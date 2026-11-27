@@ -32,4 +32,5 @@ backups/
 .neon
 
 # Playwright output
-test-results/
+test-results
+tests/e2e/reports/
