@@ -52,6 +52,11 @@ export default defineConfig({
           NODE_ENV: "development",
           DEMO_MODE: "true",
           SEED_DEMO_DATA: "true",
+          // Staging safety: no automated run may email anyone who is not on the
+          // allowlist. Empty allowlist = nothing can be sent. See
+          // src/lib/email/outbound-guard.ts.
+          E2E_OUTBOUND_MODE: process.env.E2E_OUTBOUND_MODE ?? "deny",
+          E2E_OUTBOUND_ALLOWLIST: process.env.E2E_OUTBOUND_ALLOWLIST ?? "",
         },
       },
 });

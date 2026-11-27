@@ -89,6 +89,14 @@ const schema = z.object({
   COMPANY_EMAIL_FROM: z.string().default(""),
   EMAIL_FILTER: z.string().default(""),
   EMAIL_FOLDER: z.string().default("inbox"),
+  /**
+   * Staging/E2E outbound restriction. "off" leaves normal sending untouched;
+   * "deny"/"allowlist" restricts recipients to E2E_OUTBOUND_ALLOWLIST and
+   * denies everything when that list is empty. Production refuses to start with
+   * it enabled. See lib/email/outbound-guard.ts.
+   */
+  E2E_OUTBOUND_MODE: z.string().default("off"),
+  E2E_OUTBOUND_ALLOWLIST: z.string().default(""),
 
   WEB_SEARCH_PROVIDER: z.string().default("none"),
   TAVILY_API_KEY: z.string().default(""),
@@ -210,6 +218,12 @@ export function productionConfigProblems(input: typeof env = env): ConfigProblem
 
   if (input.DEMO_MODE === "true") {
     problems.push({ variable: "DEMO_MODE", problem: "must be false in production." });
+  }
+  if ((input.E2E_OUTBOUND_MODE ?? "off").trim().toLowerCase() !== "off" && (input.E2E_OUTBOUND_MODE ?? "").trim() !== "") {
+    problems.push({
+      variable: "E2E_OUTBOUND_MODE",
+      problem: "must be off in production. A test recipient allowlist must never govern real customer or supplier mail.",
+    });
   }
   if (input.SEED_DEMO_DATA === "true") {
     problems.push({ variable: "SEED_DEMO_DATA", problem: "must be false in production." });

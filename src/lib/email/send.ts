@@ -2,6 +2,7 @@ import { env, isDemoMode } from "../env";
 import { getAccessToken, microsoftSendingEnabled } from "./oauth";
 import { getIntegration, saveIntegration } from "../integrations/store";
 import { getCurrentOrganization } from "../organization";
+import { outboundRecipientDecision } from "./outbound-guard";
 
 export type OutgoingAttachment = { filename: string; content: Buffer; contentType: string };
 
@@ -88,6 +89,14 @@ export type SendEmailResult =
       uncertain?: boolean;
     };
 
+/**
+ * Guard against a test run reaching a real supplier or customer. Inert unless
+ * E2E_OUTBOUND_MODE is set; production refuses to start with it enabled.
+ */
+function outboundDecision(to: string) {
+  return outboundRecipientDecision(to, env.E2E_OUTBOUND_MODE, env.E2E_OUTBOUND_ALLOWLIST);
+}
+
 export async function sendEmail(input: {
   to: string;
   subject: string;
@@ -96,6 +105,10 @@ export async function sendEmail(input: {
 }): Promise<SendEmailResult> {
   // Demo mode is an adapter, not a warning: no provider request is made.
   if (isDemoMode) return { ok: true, simulated: true };
+  // Checked before any provider call so a restricted staging run cannot send to
+  // an address that is not explicitly allowlisted.
+  const outbound = outboundDecision(input.to);
+  if (!outbound.allowed) return { ok: false, error: outbound.reason };
   const provider = await activeEmailProvider();
   if (provider === "none") {
     return { ok: false, error: "No company email account is connected. Connect Gmail or Microsoft 365 in Settings." };
