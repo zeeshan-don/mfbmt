@@ -34,6 +34,9 @@ export type IntegrationDiagnostic = {
   lastCheckedAt: string | null;
   lastSuccessAt: string | null;
   lastSyncAt: string | null;
+  /** The stored failure for this tenant, kept separate from the human detail so
+   * the shared health service can tell "expired" apart from "failed". */
+  lastError: string | null;
   detail: string;
   remediation: string | null;
 };
@@ -163,6 +166,7 @@ export async function getIntegrationDiagnostics(): Promise<IntegrationDiagnostic
       lastCheckedAt: row?.lastCheckedAt?.toISOString() ?? null,
       lastSuccessAt: row?.lastSuccessAt?.toISOString() ?? null,
       lastSyncAt: sync.lastSyncAt,
+      lastError: row?.lastError ?? null,
       detail: row?.lastError ?? configured.detail,
       remediation: configured.remediation,
     };

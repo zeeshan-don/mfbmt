@@ -212,3 +212,21 @@ Evidence (screenshots, traces on failure, Playwright error contexts) is written 
 **Conclusion:** the owner dashboard change is verified and safe to keep. Handover acceptance **cannot** be
 granted yet: the commercial chain is unproven from intake onward because no mailbox is connected and no
 provider has been verified. Clearing D3 and D4 is the prerequisite for Parts 4–17.
+
+---
+
+## 9. Update — follow-up remediation run
+
+- **D2 reclassified.** A real browser reproduces the flow correctly: after **Create PDF** the page redirects
+to `?pdf=1` and the **Download PDF** link appears immediately, and the PDF is persisted
+(`QT-2026-0004-v1.pdf`). The stored `pdfPath` and `pdfGeneratedAt` were confirmed in the database. There was
+no state-refresh defect in the application; the failure was this suite's headless browser keeping the
+pre-action render while the test exhausted its 120s budget. The step now asserts the link is visible and
+falls back to the refresh an owner would use, so a genuinely missing PDF still fails. The test passes in
+20.3s.
+- **D6 fixed.** Settings, Integrations and Observability now share `src/lib/integrations/health.ts`
+(`NOT_CONFIGURED` / `CONFIGURED` / `VERIFIED` / `FAILED` / `EXPIRED`). The contradictory "Not configured"
+on Observability is gone.
+- **New open defect:** `release.spec.ts` "mobile navigation, enquiry detail and sign-out" fails at the
+sign-out helper (`waitForURL(/login)`), reproducibly, **including with this run's changes stashed**, so it
+predates them. No auth code was modified here.

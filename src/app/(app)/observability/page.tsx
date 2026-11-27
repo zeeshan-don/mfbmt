@@ -1,6 +1,7 @@
 import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
 import { recentOutboundMessages } from "@/lib/outbound/messages";
+import { getIntegrationHealth } from "@/lib/integrations/health";
 import { Card, PageHeader } from "@/components/ui";
 import { reconcileOutboundAction } from "./outbound-actions";
 
@@ -11,7 +12,9 @@ export default async function ObservabilityPage() {
     db.enquiry.count({ where: { status: "NEEDS_REVIEW" } }),
     db.backgroundJob.count({ where: { status: "FAILED" } }),
     db.backgroundJob.count({ where: { status: "FAILED", deadLetteredAt: { not: null } } }),
-    db.integration.findMany({ select: { key: true, status: true, lastError: true, lastCheckedAt: true } }),
+    // Same health service as Settings and Integrations, so the three pages can
+    // never disagree about a provider's state.
+    getIntegrationHealth(),
     recentOutboundMessages(100),
   ]);
   const unknown = outbound.filter((row) => row.status === "UNKNOWN");
@@ -92,13 +95,13 @@ export default async function ObservabilityPage() {
         <div className="px-4 py-3">
           <p className="mb-2 text-sm font-semibold text-ink">Integrations</p>
           <table className="w-full text-sm">
-            <thead><tr className="text-[11px] uppercase tracking-wide text-muted"><th className="text-left">Key</th><th className="text-left">Status</th><th className="text-left">Last error</th></tr></thead>
+            <thead><tr className="text-[11px] uppercase tracking-wide text-muted"><th className="text-left">Provider</th><th className="text-left">State</th><th className="text-left">Detail</th></tr></thead>
             <tbody>
               {integrations.map((entry) => (
                 <tr key={entry.key} className="border-t border-line/70">
-                  <td className="py-1.5 text-ink">{entry.key}</td>
-                  <td className="py-1.5 text-soft">{entry.status}</td>
-                  <td className="py-1.5 text-soft">{entry.lastError ?? "—"}</td>
+                  <td className="py-1.5 text-ink">{entry.label}</td>
+                  <td className="py-1.5 text-soft">{entry.labelText}</td>
+                  <td className="py-1.5 text-soft">{entry.detail || "—"}</td>
                 </tr>
               ))}
             </tbody>

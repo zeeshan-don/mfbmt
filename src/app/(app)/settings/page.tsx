@@ -7,6 +7,7 @@ import { getWhatsAppConnection } from "@/lib/integrations/whatsapp";
 import { emailSyncState } from "@/lib/email/sync";
 import { microsoftConnectionState } from "@/lib/email/oauth";
 import { ensureIntegrations } from "@/lib/integrations/store";
+import { getIntegrationHealthByKey } from "@/lib/integrations/health";
 import { PERMISSIONS, ROLES, INTEGRATION_STATUS_LABELS } from "@/lib/constants";
 import { formatDateTime, timeAgo } from "@/lib/format";
 import { Badge, Button, Card, CardHeader, Notice, PageHeader, inputClass, statusTone, textareaClass } from "@/components/ui";
@@ -63,6 +64,9 @@ export default async function SettingsPage({
   await requireOwner();
   const flags = await searchParams;
   await ensureIntegrations();
+  // Settings, Integrations and Observability all read the same health service so
+  // the same provider can never show two different states.
+  const healthByKey = await getIntegrationHealthByKey();
 
   const [integrations, org, exclusions, rules, users, gmail, microsoft, whatsapp, storage, aiIntegration, webIntegration, limits] =
     await Promise.all([
@@ -338,8 +342,8 @@ export default async function SettingsPage({
                   <h3 className="text-sm font-semibold text-ink">{row.title}</h3>
                   <p className="mt-0.5 text-[11px] text-muted">Scopes requested: {row.scopes}.</p>
                 </div>
-                <Badge tone={statusTone(row.status)} dot>
-                  {INTEGRATION_STATUS_LABELS[row.status] ?? row.status}
+                <Badge tone={healthByKey.get(row.key)?.tone ?? statusTone(row.status)} dot>
+                  {healthByKey.get(row.key)?.labelText ?? INTEGRATION_STATUS_LABELS[row.status] ?? row.status}
                 </Badge>
               </div>
               <div className="flex-1 space-y-2 px-4 py-3">
@@ -365,14 +369,14 @@ export default async function SettingsPage({
                       href="/api/integrations/gmail/start"
                       className="inline-flex h-8 items-center rounded-control border border-line bg-surface px-2.5 text-xs text-ink hover:bg-elevated"
                     >
-                      {row.status === "CONNECTED" ? "Reconnect Gmail" : "Connect Gmail"}
+                      {healthByKey.get(row.key)?.state === "VERIFIED" ? "Reconnect Gmail" : "Connect Gmail"}
                     </a>
                   ) : (
                     <a
                       href="/api/integrations/microsoft/start"
                       className="inline-flex h-8 items-center rounded-control border border-line bg-surface px-2.5 text-xs text-ink hover:bg-elevated"
                     >
-                      {row.status === "CONNECTED" ? "Reconnect Microsoft Outlook" : "Connect Microsoft Outlook"}
+                      {healthByKey.get(row.key)?.state === "VERIFIED" ? "Reconnect Microsoft Outlook" : "Connect Microsoft Outlook"}
                     </a>
                   )
                 ) : (
@@ -553,8 +557,8 @@ export default async function SettingsPage({
                   <h3 className="text-sm font-semibold text-ink">{row.title}</h3>
                   <p className="mt-0.5 text-[11px] text-muted">{row.description}</p>
                 </div>
-                <Badge tone={statusTone(row.status)} dot>
-                  {INTEGRATION_STATUS_LABELS[row.status] ?? row.status}
+                <Badge tone={healthByKey.get(row.key)?.tone ?? statusTone(row.status)} dot>
+                  {healthByKey.get(row.key)?.labelText ?? INTEGRATION_STATUS_LABELS[row.status] ?? row.status}
                 </Badge>
               </div>
               <div className="flex-1 space-y-2 px-4 py-3">

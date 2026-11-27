@@ -1,19 +1,12 @@
 import Link from "next/link";
 import { requireOwner } from "@/lib/auth";
-import { getIntegrationDiagnostics } from "@/lib/integrations/diagnostics";
+import { INTEGRATION_HEALTH_LABELS, getIntegrationHealth } from "@/lib/integrations/health";
 import { storageReadiness } from "@/lib/storage";
 import { formatDateTime } from "@/lib/format";
 import { Badge, Button, Card, CardHeader, Notice, PageHeader, statusTone } from "@/components/ui";
 import { runDiagnosticAction } from "@/app/actions/diagnostics";
 
 export const dynamic = "force-dynamic";
-
-const STATUS_COPY: Record<string, string> = {
-  CONNECTED: "Connected and checked",
-  NEEDS_ATTENTION: "Needs attention",
-  NOT_CONFIGURED: "Not configured",
-  NOT_VERIFIED: "Not verified yet",
-};
 
 /**
  * Organization-scoped integration diagnostics. Rendering this page makes no
@@ -27,7 +20,7 @@ export default async function IntegrationsPage({
 }) {
   await requireOwner();
   const flags = await searchParams;
-  const diagnostics = await getIntegrationDiagnostics();
+  const diagnostics = await getIntegrationHealth();
   const storage = storageReadiness();
 
   return (
@@ -67,7 +60,7 @@ export default async function IntegrationsPage({
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <p className="text-sm font-medium text-ink">{integration.label}</p>
-                  <Badge tone={statusTone(integration.status)}>{STATUS_COPY[integration.status] ?? integration.status}</Badge>
+                  <Badge tone={integration.tone}>{INTEGRATION_HEALTH_LABELS[integration.state]}</Badge>
                   {integration.authenticated === true ? <Badge tone="ok">Authenticated</Badge> : null}
                   {integration.authenticated === false ? <Badge tone="warn">Not authenticated</Badge> : null}
                 </div>
