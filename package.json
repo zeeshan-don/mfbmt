@@ -26,6 +26,7 @@
     "verify:live": "tsx src/scripts/verify-live.ts",
     "setup:qstash": "tsx src/scripts/setup-qstash.ts",
     "check:golive": "tsx src/scripts/check-golive.ts",
+    "smoke:staging": "tsx src/scripts/smoke-staging.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "tsx tests/e2e/prepare.ts && playwright test",

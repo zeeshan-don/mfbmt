@@ -1,0 +1,33 @@
+name: Staging smoke
+
+# Read-only checks against a Preview deployment. No secrets are stored in this
+# repository: the URL comes from the STAGING_URL repository secret, set by an
+# administrator. The script itself refuses any production hostname.
+
+on:
+  workflow_dispatch:
+    inputs:
+      staging_url:
+        description: "Preview URL to check (leave empty to use the STAGING_URL secret)"
+        required: false
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Run read-only staging smoke test
+        env:
+          STAGING_URL: ${{ inputs.staging_url || secrets.STAGING_URL }}
+        run: npm run smoke:staging
