@@ -227,6 +227,10 @@ falls back to the refresh an owner would use, so a genuinely missing PDF still f
 - **D6 fixed.** Settings, Integrations and Observability now share `src/lib/integrations/health.ts`
 (`NOT_CONFIGURED` / `CONFIGURED` / `VERIFIED` / `FAILED` / `EXPIRED`). The contradictory "Not configured"
 on Observability is gone.
-- **New open defect:** `release.spec.ts` "mobile navigation, enquiry detail and sign-out" fails at the
-sign-out helper (`waitForURL(/login)`), reproducibly, **including with this run's changes stashed**, so it
-predates them. No auth code was modified here.
+- **Sign-out test fixed (closed).** The helper submitted with `requestSubmit()` after checking only that
+the form's `action` was non-empty. Next keeps `action="javascript:throw …"` on a server-action form even
+after it hydrates and works, so the placeholder satisfied that check and `requestSubmit()` — which bypasses
+React's submit handler — did nothing. Clicking the button like a user signs out correctly. This was a
+test-harness defect, not an authentication defect; no auth check was weakened or skipped. A second factor
+is a cold `next dev` race where a route's chunks arrive after the client navigation; the helper now retries
+once after a reload. The test passes in 29.1s.

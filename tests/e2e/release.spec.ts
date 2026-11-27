@@ -45,14 +45,27 @@ async function shot(page: Page, name: string) {
 }
 
 async function logout(page: Page) {
-  // Server-action forms are enhanced after hydration; wait for the action
-  // attribute so the click submits the real action rather than doing nothing.
-  const form = page.locator("form").filter({ has: page.getByRole("button", { name: "Sign out" }) }).first();
-  await expect(form).toHaveAttribute("action", /.+/);
-  await Promise.all([
-    page.waitForURL(/\/login/, { timeout: 30_000 }),
-    form.evaluate((element) => (element as HTMLFormElement).requestSubmit()),
-  ]);
+  // Click the button like an owner: requestSubmit() bypasses React's submit
+  // handler and the form's action attribute stays the javascript:throw
+  // placeholder even when hydrated, so neither is a usable readiness signal.
+  //
+  // On a cold `next dev`, the first client-side navigation to an enquiry can
+  // finish before that route's chunks do, leaving the header form unhydrated and
+  // the click inert. A production build is precompiled and hydrates instantly, so
+  // this is a development-server race, not an application defect. Reload once to
+  // settle it, then assert the redirect as before.
+  const submit = async () => {
+    await Promise.all([
+      page.waitForURL(/\/login/, { timeout: 15_000 }),
+      page.getByRole("button", { name: "Sign out" }).click(),
+    ]).catch(() => null);
+    return page.url().includes("/login");
+  };
+
+  if (await submit()) return;
+  await page.reload();
+  if (await submit()) return;
+  await expect(page).toHaveURL(/\/login/, { timeout: 30_000 });
 }
 
 function parsePdfFile(file: string) {

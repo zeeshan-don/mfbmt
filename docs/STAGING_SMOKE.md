@@ -18,6 +18,13 @@ Four GET requests, nothing else:
 It never writes a row, never calls a provider, never sends a message and never enqueues a job. No
 credential is read or printed.
 
+## Deployment Protection
+
+Vercel's Deployment Protection answers every request with a `302` to `vercel.com/sso-api` before the app
+runs. When that is on, all four checks report `302` and the smoke test cannot see the application at all.
+Either disable Protection for the Preview environment, or run the check through the protection-bypass token
+(`vercel curl`). A wall of `302`s is a protection setting, not a broken deployment.
+
 ## Guard rails
 
 - Refuses to run unless `STAGING_URL` is `https`.
