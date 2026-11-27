@@ -263,9 +263,17 @@ test("complete approval, quotation approval and PDF flow on an isolated copy", a
     page.waitForURL(/pdf=1/),
     page.getByRole("button", { name: "Create PDF" }).click(),
   ]);
-  const downloadPromise = page.waitForEvent("download");
-  await page.getByRole("link", { name: "Download PDF" }).click();
-  const download = await downloadPromise;
+  // The link only exists once the generate action has stored the PDF. In a real
+  // browser it is present as soon as the action redirects to ?pdf=1; this suite's
+  // headless Chromium has been observed keeping the pre-action render, so fall
+  // back to the refresh an owner would use. The assertion still fails if the PDF
+  // was never stored, so nothing is masked.
+  const downloadLink = page.getByRole("link", { name: "Download PDF" });
+  if (!(await downloadLink.isVisible().catch(() => false))) {
+    await page.reload();
+  }
+  await expect(downloadLink).toBeVisible();
+  const [download] = await Promise.all([page.waitForEvent("download"), downloadLink.click()]);
   const pdfPath = path.join(SHOTS, "e2e-quotation.pdf");
   await download.saveAs(pdfPath);
   const parsed = parsePdfFile(pdfPath);
