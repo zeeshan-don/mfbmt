@@ -352,7 +352,7 @@ export default async function OverviewPage() {
       ) : null}
 
       <div className="grid gap-6 lg:grid-cols-3">
-        <div className="lg:col-span-2">
+        <div className="min-w-0 lg:col-span-2">
           <Card>
             <CardHeader
               title="Recent enquiries"
@@ -421,7 +421,7 @@ export default async function OverviewPage() {
           </Card>
         </div>
 
-        <div className="space-y-6">
+        <div className="min-w-0 space-y-6">
           <Card>
             <CardHeader title="Sourcing activity" description="Recent supplier searches." />
             {recentSessions.length === 0 ? (
