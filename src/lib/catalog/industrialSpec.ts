@@ -130,6 +130,12 @@ const CATEGORY_ALIASES: Array<{ match: RegExp; category: IndustrialCategory }> =
   { match: /\binsulation\s*(?:kit|set|blanket|jacket)|\bcladding\s*kit/i, category: "Insulation Kits" },
   { match: /\bservices?\b|\bmachining|\bhydro\s*test|\bhydrotest|\bplating|\bndt\b|\bnon[\s-]*destructive|\bpmi\b|\bpositive\s*material|\bpassivation|\bwelding\s*service/i, category: "Services" },
   { match: /\bseal\s*kit|\bspare\s*part|\bbearings?\b|\bimpeller|\bmechanical\s*seal/i, category: "Industrial Spares" },
+  // Instrumentation and control spares are products, even when the customer
+  // only names the board, module or analyser family.
+  {
+    match: /\b(?:gas\s*chromatograph|chromatograph|analysers?|analyzers?|instrumentation|transmitters?|detectors?|thermocouples?|circuit\s*boards?|pcbs?|i\/o\b|plc\b|dcs\b|cpus?|controllers?|modules?|boards?|electronics?|electronic\s+modules?|assemblies|assembly|power\s+suppl(?:y|ies)|relays?|fuses?|probes?)\b/i,
+    category: "Industrial Spares",
+  },
   { match: /\bfitting|\belbow|\btee\b|\breducer|\bcoupling/i, category: "Fittings" },
   { match: /\bpipes?\b/i, category: "Pipes" },
   { match: /\bvalve/i, category: "Valves" },
@@ -381,10 +387,31 @@ export function extractIndustrialAttributes(
       break;
     }
     case "Industrial Spares": {
-      set("manufacturer", other.manufacturer ?? brand ?? (text.match(/\b([A-Z][A-Za-z0-9&.-]{2,30})\b/)?.[1]));
-      set("partNumber", other.partNumber ?? capture(text, /\b(?:part\s*(?:no\.?|number)|p\/n|model\s*no\.?)\s*[:#-]?\s*([A-Za-z0-9][A-Za-z0-9./_-]{1,40})/i));
-      set("model", other.model ?? capture(text, /\bmodel\s*[:#-]?\s*([A-Za-z0-9][A-Za-z0-9./ _-]{1,40})/i));
-      set("compatibleEquipment", other.compatibleEquipment ?? capture(text, /\b(?:for|compatible\s*with|fits)\s+([A-Za-z0-9][A-Za-z0-9 ./_-]{2,60})/i));
+      const labelledManufacturer =
+        capture(text, /\b(?:manufacturer|mfr|make|brand)\s*[:=]\s*([A-Za-z0-9&.,' -]{2,60})/i) ??
+        // Unlabelled uppercase maker immediately before the part-number label:
+        // "... DANIEL MEASUREMENT AND CONTROLS P/N: 2-3-0700-755".
+        capture(text, /([A-Z][A-Z&.'-]*(?:\s+(?:AND|&|[A-Z][A-Z&.'-]*)){0,5})\s+(?=P\/N\b|PART\s*(?:NO\.?|NUMBER)\b)/);
+      set("manufacturer", other.manufacturer ?? brand ?? labelledManufacturer);
+      const partNumber =
+        other.partNumber ??
+        capture(
+          text,
+          /\b(?:p\/n|part\s*(?:no\.?|number)|mfr\s*(?:part\s*)?(?:no\.?|number)|manufacturer\s*(?:part\s*)?(?:no\.?|number)|cat(?:alog(?:ue)?)?\s*(?:no\.?|number))\s*[:#-]?\s*([A-Z0-9][A-Z0-9./_-]{2,40})/i,
+        ) ??
+        text.match(/\b\d{1,3}(?:-\d{2,6}){2,3}[A-Z]?\b/)?.[0];
+      set("partNumber", partNumber?.toUpperCase());
+      set("model", other.model ?? capture(text, /\bmodel\s*(?:no\.?)?\s*[:#-]?\s*([A-Za-z0-9][A-Za-z0-9./_-]{1,40})/i));
+      const compatible =
+        other.compatibleEquipment ??
+        capture(text, /\b(?:compatible\s*with|fits|for)\s+([A-Za-z0-9][A-Za-z0-9 &./_-]{2,80})/i);
+      set(
+        "compatibleEquipment",
+        compatible
+          ?.replace(/\b(?:part\s*(?:no\.?|number)|p\/n|model\b|mfr\b|make\b|manufacturer\b).*$/i, "")
+          .replace(/[\s,;:-]+$/, "")
+          .trim(),
+      );
       set("specifications", other.specifications ?? clean(input.description));
       set("documentation", other.documentation ?? (/datasheet|drawing|manual|certificate/i.test(lower) ? "Stated" : null));
       break;

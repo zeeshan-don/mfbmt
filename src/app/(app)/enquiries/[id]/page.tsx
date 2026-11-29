@@ -665,6 +665,15 @@ export default async function EnquiryDetailPage({
                 <dt className="text-muted">Needed by</dt>
                 <dd className="text-right text-ink">{enquiry.deliveryDate ? formatDateTime(enquiry.deliveryDate) : "Not stated"}</dd>
               </div>
+              {enquiry.responseDeadline ? (
+                <div className="flex justify-between gap-3">
+                  <dt className="text-muted">Bid deadline</dt>
+                  <dd className={`text-right ${enquiry.responseDeadline.getTime() < Date.now() ? "font-medium text-danger" : "text-ink"}`}>
+                    {formatDateTime(enquiry.responseDeadline)}
+                    {enquiry.responseDeadline.getTime() < Date.now() ? " · passed" : ""}
+                  </dd>
+                </div>
+              ) : null}
               {enquiry.requestedDeliveryTimeframe ? (
                 <div className="flex justify-between gap-3">
                   <dt className="text-muted">Requested window</dt>

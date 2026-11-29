@@ -29,7 +29,7 @@ const nextConfig: NextConfig = {
   // Allows a production build to be produced and run beside a running `next dev`
   // without the two fighting over the same .next directory.
   distDir: process.env.NEXT_DIST_DIR || ".next",
-  serverExternalPackages: ["pdfkit", "pdf-parse", "exceljs", "tesseract.js", "sharp", "mupdf"],
+  serverExternalPackages: ["pdfkit", "pdf-parse", "exceljs", "tesseract.js", "sharp", "mupdf", "@kenjiuno/msgreader"],
   experimental: {
     serverActions: { bodySizeLimit: "12mb" },
   },

@@ -43,6 +43,7 @@ export type DocumentParserKind =
   | "rtf"
   | "html"
   | "eml"
+  | "msg"
   | "pptx"
   | "image"
   | "zip"
@@ -187,13 +188,13 @@ export const DOCUMENT_FORMATS: Record<DocumentFormatId, DocumentFormatInfo> = {
   MSG: {
     id: "MSG",
     label: "Outlook message",
-    parser: "unsupported",
+    parser: "msg",
     mime: "application/vnd.ms-outlook",
     extensions: [".msg"],
-    supported: false,
+    supported: true,
     ocr: false,
     vision: false,
-    tables: false,
+    tables: true,
   },
   PPTX: {
     id: "PPTX",
@@ -520,7 +521,7 @@ export function unsupportedFormatNote(format: DocumentFormatId): string {
     case "PPT":
       return "Legacy .ppt presentations are not parsed. The original file is kept; save it as .pptx or PDF and upload it again.";
     case "MSG":
-      return "Outlook .msg files are not parsed on this server. The original file is kept; export the message as .eml or PDF and upload it again.";
+      return "This Outlook .msg message could not be opened safely. The original file is kept; export it as .eml or PDF and upload it again.";
     default:
       return "This is not a supported document type for automatic reading. The original file is kept for review; ask the sender for a PDF copy.";
   }

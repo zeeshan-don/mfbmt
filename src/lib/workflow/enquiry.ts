@@ -29,6 +29,8 @@ import {
   parseEmailDisplayName,
 } from "../intake/identity";
 import { downloadWhatsAppMediaWithRetry, type WhatsAppMediaRef } from "../intake/whatsapp";
+import { parseInboundBody } from "../email/inboundBody";
+import type { ExtractedTable } from "../intake/documents-core";
 import { env } from "../env";
 
 export type IngestInput = {
@@ -40,6 +42,8 @@ export type IngestInput = {
   toPhoneNumberId?: string | null;
   subject?: string | null;
   body: string;
+  /** Original HTML body, when the mail provider supplied one. Tables are preserved. */
+  bodyHtml?: string | null;
   receivedAt?: Date;
   conversationExternalId?: string | null;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
@@ -169,7 +173,16 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
       return db.conversation.findUniqueOrThrow({ where: conversationWhere });
     });
 
-  const bodyText = excluded ? "" : input.body.slice(0, 20_000);
+  let bodyText = excluded ? "" : input.body.slice(0, 20_000);
+  let bodyTablesJson: string | null = null;
+  if (!excluded && input.bodyHtml) {
+    // The plain-text part is often a flattened copy of the same table. Keep the
+    // HTML tables separately so header-mapped quantities and part numbers reach
+    // extraction instead of an ambiguous run of cells.
+    const inbound = await parseInboundBody({ plain: bodyText, html: input.bodyHtml });
+    if (!bodyText.trim() && inbound.text) bodyText = inbound.text.slice(0, 20_000);
+    if (inbound.tables.length > 0) bodyTablesJson = stringifyJson(inbound.tables);
+  }
 
   const message = await db.message.create({
     data: {
@@ -182,6 +195,7 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
       toPhoneNumberId: input.toPhoneNumberId ?? null,
       subject: excluded ? null : (input.subject ?? null),
       body: excluded ? null : bodyText,
+      bodyTablesJson: excluded ? null : bodyTablesJson,
       bodyRetained: !excluded,
       bodyHash: excluded ? null : sha256(bodyText),
       skipReason: excluded ? `Excluded contact (${exclusion?.category}). Content not stored.` : null,
@@ -577,6 +591,7 @@ export async function extractEnquiryById(
           pages: analysis.pages,
           unreadable: analysis.unreadable,
           images: analysis.images,
+          tables: analysis.tables,
         };
         documents.push(sourceDoc);
         if (!previouslyRead.has(entry.attachmentId)) newlyExtractedDocs.push(sourceDoc);
@@ -597,6 +612,14 @@ export async function extractEnquiryById(
       }).catch(() => undefined);
     }
   }
+
+  // A rich email body carries its own tables. They are extracted once from the
+  // stored HTML and kept with the same provenance as an attachment table.
+  const bodyTables = parseJson<ExtractedTable[]>(sourceMessage?.bodyTablesJson ?? "[]", []);
+  const bodyDocument: SourceDocument | null =
+    bodyTables.length > 0
+      ? { filename: "Email body", kind: "text", text: "", tables: bodyTables }
+      : null;
 
   // Failed, partial and password-protected files all need a human look. A
   // successful OCR read is still a caveat, but it does not erase the lines.
@@ -641,7 +664,10 @@ export async function extractEnquiryById(
   // a requested delivery window, certifications, shipping instructions or even
   // genuine product lines that are absent from the attachment.
   const extractionText = enquiry.rawText;
-  const extractionDocuments = enquiry.items.length > 0 ? newlyExtractedDocs : documents;
+  const extractionDocuments = [
+    ...(enquiry.items.length > 0 ? newlyExtractedDocs : documents),
+    ...(bodyDocument ? [bodyDocument] : []),
+  ];
   let extraction = await extractEnquiry(
     {
       text: extractionText,
@@ -663,7 +689,7 @@ export async function extractEnquiryById(
           {
             text: enquiry.rawText,
             subject: sourceMessage?.subject ?? null,
-            documents,
+            documents: bodyDocument ? [...documents, bodyDocument] : documents,
           },
           { industrial: industrialSpecs, secondPass: true },
         );
@@ -761,13 +787,19 @@ export async function extractEnquiryById(
   // Incomplete attributes stay on their line (they already carry a clarification
   // question and are never sourced). Flagging the whole request for them made
   // every ordinary quotation look broken.
-  const requiresReview = items.length === 0 || unreadableFiles > 0 || extraction.source === "rule";
-
   const context = extraction.extraction.customerContext;
   const requestedDeliveryDate =
     extraction.extraction.deliveryDate && /^\d{4}-\d{2}-\d{2}/.test(extraction.extraction.deliveryDate)
       ? new Date(extraction.extraction.deliveryDate)
       : null;
+  const responseDeadline =
+    extraction.extraction.responseDeadline && /^\d{4}-\d{2}-\d{2}/.test(extraction.extraction.responseDeadline)
+      ? new Date(extraction.extraction.responseDeadline)
+      : null;
+  const deadlineExpired =
+    responseDeadline != null && responseDeadline.getTime() + 24 * 60 * 60 * 1000 < Date.now();
+  let requiresReview = items.length === 0 || unreadableFiles > 0 || extraction.source === "rule";
+  if (deadlineExpired) requiresReview = true;
 
   await db.enquiry.update({
     where: { id: enquiry.id },
@@ -778,11 +810,18 @@ export async function extractEnquiryById(
       extractedJson: stringifyJson(extraction.extraction),
       deliveryLocation: context?.deliveryLocation ?? extraction.extraction.deliveryLocation ?? undefined,
       deliveryDate: requestedDeliveryDate ?? undefined,
+      responseDeadline: responseDeadline ?? undefined,
+      responseDeadlineEvidence:
+        extraction.extraction.responseDeadlineEvidence?.quote ??
+        extraction.extraction.responseDeadlineEvidence?.value ??
+        null,
       urgency: context?.urgency ?? null,
       requestedDeliveryTimeframe: context?.requestedDeliveryTimeframe ?? null,
       customerInstructionsJson: stringifyJson(context?.instructions ?? []),
       reviewReason: requiresReview
-        ? unreadableFiles > 0
+        ? deadlineExpired
+          ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
+          : unreadableFiles > 0
           ? "Some attachments need a quick check. Please compare the products with the original document."
           : items.length === 0
             ? "No product lines could be found. Please add them or check the original document."

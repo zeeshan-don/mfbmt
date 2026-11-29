@@ -11,7 +11,7 @@ This document distinguishes implemented capabilities from work that is still req
 | Stage | Current implementation | Remaining work |
 |---|---|---|
 | Enquiry receipt | Gmail/Microsoft ingestion, customer classification and durable background jobs | Live tenant mailbox/provider smoke tests |
-| Documents | Shared document package pipeline, native extraction, OCR/vision, format detection, provenance and review status | Improve visual extraction benchmarks; legacy `.doc`, `.xls`, `.ppt`, `.msg` are not supported in this snapshot |
+| Documents | Shared document package pipeline, native extraction including Outlook `.msg` (sender, recipients, subject, date, plain/HTML/RTF body and bounded attachments), OCR/vision, format detection, provenance and review status | Improve visual extraction benchmarks; legacy `.doc`, `.xls` and `.ppt` are not supported in this snapshot |
 | Product understanding | Semantic extraction/segmentation, customer context and evidence-backed enquiry items | Validate against a representative real-world benchmark |
 | Inventory | Inventory matching, stock positions and transactional stock reservations | Confirm inventory counts and costing are maintained by the business |
 | Supplier research | Persisted iterative deep research, multi-provider web adapters, page investigation, catalogue evidence, follow-up planning and technical qualification | Live provider configuration/tests; marketplace API remains unconfigured |

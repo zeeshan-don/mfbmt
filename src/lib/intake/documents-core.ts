@@ -1425,6 +1425,208 @@ export async function extractEml(
   }
 }
 
+// ── MSG (Outlook) ──────────────────────────────────────────────────────────
+
+/** Hard limits for the OLE container and every file it carries. */
+const MAX_MSG_BYTES = 50 * 1024 * 1024;
+const MAX_MSG_ATTACHMENTS = 10;
+const MAX_MSG_ATTACHMENT_BYTES = 12 * 1024 * 1024;
+const MAX_MSG_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+/** Only the fields this module reads; the parser returns much more. */
+type OutlookMessageFields = {
+  subject?: string;
+  senderName?: string;
+  senderEmail?: string;
+  senderSmtpAddress?: string;
+  body?: string;
+  bodyHtml?: string;
+  compressedRtf?: Uint8Array;
+  recipients?: Array<{ name?: string; email?: string; smtpAddress?: string; recipType?: string }>;
+  attachments?: Array<{
+    fileName?: string;
+    contentLength?: number;
+    pidContentId?: string;
+    innerMsgContent?: true;
+  }>;
+  creationTime?: string;
+  messageDeliveryTime?: string;
+};
+
+type OutlookReader = {
+  getFileData(): OutlookMessageFields;
+  getAttachment(attachment: unknown): { fileName: string; content: Uint8Array };
+};
+
+function safeAttachmentName(name: string | undefined, fallback: string): string {
+  const base = (name ?? "")
+    .replace(/\\/g, "/")
+    .split("/")
+    .pop()
+    ?.replace(/[\u0000-\u001f]/g, "")
+    .replace(/[^\w.\-() ]+/g, "_")
+    .replace(/\s+/g, " ")
+    .trim();
+  return (base || fallback).slice(0, 120);
+}
+
+/**
+ * Reads an Outlook `.msg` file (an OLE/CFB container) with a bounded, read-only
+ * parser. Nothing is executed or rendered: the message properties and the
+ * attachment streams are decoded, menus and forms are ignored, and every nested
+ * file is capped before it is handed to the normal document readers.
+ */
+export async function extractMsg(
+  buffer: Buffer,
+  filename = "message.msg",
+  depth = 0,
+): Promise<DocumentText> {
+  if (depth > 3) {
+    return {
+      text: "",
+      pageCount: null,
+      status: "NEEDS_REVIEW",
+      note: "Nested Outlook messages exceeded the safe limit.",
+      unreadable: true,
+    };
+  }
+  if (buffer.length === 0) {
+    return {
+      text: "",
+      pageCount: null,
+      status: "FAILED",
+      note: "The Outlook message file is empty.",
+      unreadable: true,
+    };
+  }
+  if (buffer.length > MAX_MSG_BYTES) {
+    return {
+      text: "",
+      pageCount: null,
+      status: "NEEDS_REVIEW",
+      note: `The Outlook message is larger than ${Math.round(MAX_MSG_BYTES / (1024 * 1024))} MB and was not parsed.`,
+      unreadable: true,
+    };
+  }
+
+  try {
+    const { default: MsgReader } = await import("@kenjiuno/msgreader");
+    const arrayBuffer = buffer.buffer.slice(
+      buffer.byteOffset,
+      buffer.byteOffset + buffer.byteLength,
+    ) as ArrayBuffer;
+    const reader = new MsgReader(arrayBuffer) as unknown as OutlookReader;
+    const data = reader.getFileData();
+
+    const chunks: string[] = [];
+    const tables: ExtractedTable[] = [];
+    const failures: string[] = [];
+    const attachments: string[] = [];
+    let skippedInline = 0;
+
+    const plain = (data.body ?? "").replace(/\u0000/g, "").trim();
+    if (data.bodyHtml && data.bodyHtml.trim()) {
+      const html = await extractHtml(Buffer.from(data.bodyHtml, "utf8"), "message.html");
+      if (!plain && html.text.trim()) chunks.push(html.text);
+      if (html.tables?.length) tables.push(...html.tables);
+    }
+    if (plain) chunks.unshift(plain);
+
+    if (!plain && chunks.length === 0 && data.compressedRtf?.length) {
+      try {
+        const { decompressRTF } = await import("@kenjiuno/decompressrtf");
+        const rtf = Buffer.from(decompressRTF([...data.compressedRtf])).toString("latin1");
+        const rtfText = rtfToText(rtf);
+        if (rtfText.trim()) chunks.push(rtfText);
+      } catch {
+        failures.push(`${filename}: the compressed RTF body could not be read.`);
+      }
+    }
+
+    const fileAttachments = (data.attachments ?? []).filter((attachment) => !attachment.pidContentId);
+    skippedInline += (data.attachments ?? []).length - fileAttachments.length;
+    let totalBytes = 0;
+    for (const [index, attachment] of fileAttachments.entries()) {
+      if (attachments.length >= MAX_MSG_ATTACHMENTS) {
+        failures.push(
+          `Only the first ${MAX_MSG_ATTACHMENTS} attachments of this message were read. The rest are listed for review.`,
+        );
+        break;
+      }
+      const safeName = safeAttachmentName(attachment.fileName, `attachment-${index + 1}`);
+      if (attachment.innerMsgContent) {
+        failures.push(`${safeName}: embedded Outlook messages are not read automatically.`);
+        continue;
+      }
+      let content: Buffer;
+      try {
+        content = Buffer.from(reader.getAttachment(attachment).content);
+      } catch {
+        failures.push(`${safeName}: the attachment content could not be read.`);
+        continue;
+      }
+      if (content.length === 0) continue;
+      if (content.length > MAX_MSG_ATTACHMENT_BYTES) {
+        failures.push(`${safeName}: larger than the safe Outlook attachment limit.`);
+        continue;
+      }
+      if (totalBytes + content.length > MAX_MSG_TOTAL_ATTACHMENT_BYTES) {
+        failures.push(`${safeName}: attachment size limit for one message reached.`);
+        continue;
+      }
+      totalBytes += content.length;
+      attachments.push(safeName);
+
+      const detection = detectDocumentFormat(content, safeName);
+      const nested =
+        detection.format === "MSG"
+          ? await extractMsg(content, safeName, depth + 1)
+          : detection.format === "EML"
+            ? await extractEml(content, safeName, depth + 1)
+            : await extractDocumentNative(content, safeName);
+      if (nested.text.trim()) chunks.push(`--- ${safeName} ---\n${nested.text}`);
+      else if (nested.unreadable) failures.push(`${safeName}: ${nested.note ?? "could not be read"}`);
+      if (nested.tables?.length) tables.push(...nested.tables);
+    }
+
+    const text = chunks.join("\n\n").trim().slice(0, 80_000);
+    const toAddresses = (data.recipients ?? [])
+      .map((recipient) => recipient.smtpAddress ?? recipient.email ?? recipient.name ?? "")
+      .filter(Boolean)
+      .join(", ");
+    const fromAddress = data.senderSmtpAddress ?? data.senderEmail ?? null;
+    const notes = [
+      failures.length > 0 ? `Some Outlook content could not be read: ${failures.slice(0, 4).join("; ")}` : null,
+      skippedInline > 0 ? `${skippedInline} inline image(s) were skipped.` : null,
+    ].filter(Boolean);
+
+    return {
+      text,
+      pageCount: null,
+      status: text ? "TEXT_OK" : "NEEDS_REVIEW",
+      note: notes.length > 0 ? notes.join(" ") : null,
+      unreadable: !text,
+      tables,
+      metadata: {
+        subject: data.subject ?? null,
+        from: fromAddress ? `${data.senderName ?? ""} <${fromAddress}>`.trim() : (data.senderName ?? null),
+        to: toAddresses || null,
+        date: data.messageDeliveryTime ?? data.creationTime ?? null,
+        attachments: attachments.join(", ") || null,
+        inlineImagesSkipped: skippedInline,
+      },
+    };
+  } catch (error) {
+    return {
+      text: "",
+      pageCount: null,
+      status: "FAILED",
+      note: `The Outlook message could not be read (${error instanceof Error ? error.message.slice(0, 140) : "unknown error"}). The original is kept; export it as .eml or PDF.`,
+      unreadable: true,
+    };
+  }
+}
+
 // ── PPTX ───────────────────────────────────────────────────────────────────
 
 function pptxXmlToText(xml: string): string {
@@ -1735,6 +1937,8 @@ export async function extractDocumentNative(buffer: Buffer, filename: string): P
       return extractRtf(buffer);
     case "EML":
       return extractEml(buffer, filename);
+    case "MSG":
+      return extractMsg(buffer, filename);
     case "TXT":
       return extractPlainText(buffer);
     default:

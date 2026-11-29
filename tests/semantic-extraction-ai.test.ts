@@ -158,6 +158,69 @@ describe("AI semantic extraction", () => {
     expect(result.aiError).toMatch(/no product lines/i);
   });
 
+  it("keeps a specialized industrial spare that the model identified by part number", async () => {
+    completeJson.mockResolvedValue(
+      aiResult({
+        items: [
+          {
+            description: "3-2350-122",
+            quantity: 1,
+            unit: "kit",
+            category: "Industrial Spares",
+            otherSpecs: { partNumber: "3-2350-122" },
+            sourceRef: "Email body",
+            missingFields: [],
+            confidence: {},
+          },
+        ],
+      }),
+    );
+
+    const result = await extractEnquiry(
+      {
+        text: "Please quote the analogue I/O board kit, P/N: 3-2350-122, for the gas chromatograph.",
+        subject: "Instrumentation spare",
+        documents: [],
+      },
+      { industrial: true },
+    );
+
+    expect(result.source).toBe("ai");
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0].description).toBe("3-2350-122");
+    expect(result.items[0].industrialSpec?.category).toBe("Industrial Spares");
+    expect(result.items[0].industrialSpec?.attributes.partNumber).toBe("3-2350-122");
+  });
+
+  it("still rejects an RFQ reference the model returned as a product", async () => {
+    completeJson.mockResolvedValue(
+      aiResult({
+        items: [
+          {
+            description: "RFQ #AIA/30777/26 gas chromatograph items",
+            quantity: null,
+            unit: null,
+            sourceRef: "Email body",
+            missingFields: ["quantity"],
+            confidence: {},
+          },
+        ],
+      }),
+    );
+
+    const result = await extractEnquiry(
+      {
+        text: "RFQ #AIA/30777/26 gas chromatograph items. Please quote.",
+        subject: "RFQ #AIA/30777/26",
+        documents: [],
+      },
+      { industrial: true },
+    );
+
+    expect(result.items).toHaveLength(0);
+    expect(result.extraction.customerContext?.notes.join(" ")).toMatch(/RFQ #AIA\/30777\/26/i);
+  });
+
   it("caches a completed AI extraction for unchanged content", async () => {
     completeJson.mockResolvedValue(aiResult({ items: [] }));
 

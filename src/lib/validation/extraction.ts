@@ -84,6 +84,9 @@ export const ExtractionSchema = z.object({
   customerEmail: z.string().max(160).nullable().optional(),
   deliveryLocation: z.string().max(200).nullable().optional(),
   deliveryDate: z.string().max(40).nullable().optional(),
+  /** Customer's bid/quotation submission deadline (ISO date), not delivery. */
+  responseDeadline: z.string().max(40).nullable().optional(),
+  responseDeadlineEvidence: ExtractedEvidenceSchema.nullable().optional(),
   currency: z.string().length(3).nullable().optional(),
   /** Greeting, urgency, requested delivery window and instructions, kept apart from products. */
   customerContext: CustomerContextSchema.optional(),

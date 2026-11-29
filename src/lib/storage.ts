@@ -99,6 +99,7 @@ export const ALLOWED_TYPES = {
   "text/html": "text",
   "application/rtf": "text",
   "message/rfc822": "text",
+  "application/vnd.ms-outlook": "text",
   "image/jpeg": "image",
   "image/png": "image",
   "image/webp": "image",
@@ -121,6 +122,7 @@ const FAMILY_BY_FORMAT: Partial<Record<DocumentFormatId, FileFamily>> = {
   RTF: "text",
   HTML: "text",
   EML: "text",
+  MSG: "text",
   PPTX: "archive",
   JPEG: "image",
   PNG: "image",
@@ -133,7 +135,6 @@ const FAMILY_BY_FORMAT: Partial<Record<DocumentFormatId, FileFamily>> = {
   DOC: "other",
   XLS: "other",
   PPT: "other",
-  MSG: "other",
   UNKNOWN: "other",
 };
 

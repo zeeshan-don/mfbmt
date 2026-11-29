@@ -8,9 +8,13 @@ import { createHash } from "node:crypto";
 import {
   dedupeExtractedItems,
   extractCustomerContext,
+  extractResponseDeadline,
   hasProductEvidence,
   isClearlyNonProductText,
+  isReferenceNumberText,
+  normalizeDescriptionForComparison,
 } from "./segmentation";
+import type { ExtractedTable } from "../intake/documents-core";
 import { env } from "../env";
 import { completeJson, aiStatus, DATA_ONLY_RULE } from "./provider";
 import { inferCategoryFromDescription, ATTRIBUTE_LABELS, type AttributeKey } from "../catalog/categories";
@@ -41,6 +45,8 @@ export type SourceDocument = {
   pages?: Array<{ page: number; text: string; ocr?: boolean }>;
   /** Page renders or the photo itself, for the vision model. */
   images?: string[];
+  /** Tables keep header, cells and row provenance instead of flattened text. */
+  tables?: ExtractedTable[];
 };
 
 export type ExtractionInput = {
@@ -72,56 +78,279 @@ function extractAttributes(description: string) {
   return { size, material, grade, pressureRating, schedule, standard };
 }
 
+function draftFor(input: {
+  description: string;
+  quantity: number | null;
+  unit: string | null;
+  sourceRef: string;
+  quote: string;
+  partNumber?: string | null;
+  manufacturer?: string | null;
+  model?: string | null;
+  compatibleEquipment?: string | null;
+}): ItemDraft | null {
+  let description = cleanProductDescription(input.description)
+    .replace(/\s{2,}/g, " ")
+    .replace(/\[[^\]]*row\s+\d+\]\s*$/i, "")
+    .replace(/^[-–—:.,\s]+/, "")
+    .replace(/[.;,]+$/, "")
+    .trim();
+  if (description.length < 3) return null;
+  if (!/[a-z]/i.test(description)) return null;
+  if (/^sheet\s*:/i.test(description)) return null;
+  // A bare unit or family word left behind by a cell-per-line layout ("KIT",
+  // "SPARES") is a table header fragment, not a requested product.
+  if (/^(?:kits?|spares?|parts?|boards?|modules?|controllers?|assemblies|assembly|units?|components?|each|pcs|pieces?|nos?)$/i.test(description.replace(/[.,;:]+$/, "").trim())) {
+    return null;
+  }
+  if (description.split(" ").length > 40) description = description.split(" ").slice(0, 40).join(" ");
+
+  const partNumber = input.partNumber?.trim().toUpperCase() || null;
+  if (partNumber && !description.toLowerCase().includes(partNumber.toLowerCase())) {
+    description = `${description} P/N: ${partNumber}`;
+  } else if (partNumber && !/[a-z]{3,}/i.test(description)) {
+    // The description cell held only the part number; the part-number label is
+    // the product context, so it is not an arbitrary serial number.
+    description = `Spare part ${partNumber}`;
+  }
+  if (!hasProductEvidence(description) || isClearlyNonProductText(description)) return null;
+
+  const attrs = extractAttributes(description);
+  const otherSpecs: Record<string, string> = {};
+  if (partNumber) otherSpecs.partNumber = partNumber;
+  if (input.manufacturer?.trim()) otherSpecs.manufacturer = input.manufacturer.trim();
+  if (input.model?.trim()) otherSpecs.model = input.model.trim();
+  if (input.compatibleEquipment?.trim()) otherSpecs.compatibleEquipment = input.compatibleEquipment.trim();
+
+  const quantity = input.quantity && input.quantity > 0 ? input.quantity : null;
+  return {
+    description,
+    quantity,
+    unit: normalizeUnit(input.unit),
+    ...attrs,
+    brand: input.manufacturer?.trim() || null,
+    otherSpecs,
+    sourceRef: input.sourceRef,
+    evidence: [
+      { field: "description", value: description, sourceRef: input.sourceRef, quote: input.quote.slice(0, 300) },
+      ...(quantity != null
+        ? [{ field: "quantity", value: String(quantity), sourceRef: input.sourceRef, quote: input.quote.slice(0, 300) }]
+        : []),
+      ...(partNumber
+        ? [{ field: "partNumber", value: partNumber, sourceRef: input.sourceRef, quote: input.quote.slice(0, 300) }]
+        : []),
+      ...(["size", "material", "grade", "pressureRating", "schedule", "standard"] as const)
+        .filter((field) => Boolean(attrs[field]))
+        .map((field) => ({
+          field,
+          value: String(attrs[field]),
+          sourceRef: input.sourceRef,
+          quote: input.quote.slice(0, 300),
+        })),
+    ],
+    missingFields: quantity != null ? [] : ["quantity"],
+    confidence: {},
+    clarificationQuestion: null,
+  };
+}
+
+type TableColumn =
+  | "sequence"
+  | "description"
+  | "partNumber"
+  | "quantity"
+  | "unit"
+  | "manufacturer"
+  | "model"
+  | "compatibleEquipment"
+  | "specifications"
+  | "ignore";
+
+function classifyTableHeader(value: string): TableColumn {
+  const header = value
+    .toLowerCase()
+    .replace(/[^a-z0-9/ ]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!header) return "ignore";
+  if (/^(?:no|sr|s no|sno|serial|serial no|item no|item number|sl|sl no|sequence|seq|line|line no|#)$/.test(header)) {
+    return "sequence";
+  }
+  if (/^(?:description|item description|material description|goods description|product description|description of goods|material|item|product|particulars|details)$/.test(header)) {
+    return "description";
+  }
+  if (/^(?:model|model no|model number|type)$/.test(header)) return "model";
+  if (/^(?:part|part no|part number|p\/n|pn|mfr part no|mfr p\/n|manufacturer part no|catalog no|catalogue no|cat no)$/.test(header)) {
+    return "partNumber";
+  }
+  if (/^(?:qty|quantity|required qty|req qty|order qty|quantities|amount)$/.test(header)) return "quantity";
+  if (/^(?:unit|uom|u\/m|unit of measure|units)$/.test(header)) return "unit";
+  if (/^(?:make|manufacturer|mfr|brand|vendor|supplier)$/.test(header)) return "manufacturer";
+  if (/^(?:compatible equipment|equipment|application|used on|for)$/.test(header)) return "compatibleEquipment";
+  if (/^(?:specification|specifications|specs|technical specification|remarks|notes)$/.test(header)) {
+    return "specifications";
+  }
+  return "ignore";
+}
+
+function parseQuantityCell(value: string): { quantity: number | null; unit: string | null } {
+  const match = value.match(/(\d{1,4}(?:[.,]\d+)?)/);
+  const quantity = match ? Number(match[1].replace(",", ".")) : null;
+  const unit =
+    value.match(/\b(each|kit|pcs|pc|pieces?|nos?|units?|sets?|box(?:es)?|rolls?|m|kg|l|drum|bag)\b/i)?.[1] ?? null;
+  return { quantity: quantity != null && Number.isFinite(quantity) && quantity > 0 ? quantity : null, unit };
+}
+
+function partNumberIn(value: string): string | null {
+  return (
+    value.match(
+      /\b(?:p\/n|part\s*(?:no\.?|number)|mfr\s*(?:part\s*)?(?:no\.?|number)|manufacturer\s*(?:part\s*)?(?:no\.?|number))\s*[:#-]?\s*([A-Z0-9][A-Z0-9./_-]{2,40})/i,
+    )?.[1] ??
+    value.match(/\b\d{1,3}(?:-\d{2,6}){2,3}[A-Z]?\b/)?.[0] ??
+    null
+  );
+}
+
+/**
+ * Turns structured table rows into requested lines using the header names.
+ * A row/sequence number column is never read as the quantity; the quantity is
+ * taken from the quantity column (or from an explicit "01 EACH" cell).
+ */
+export function tableItems(table: ExtractedTable, filename: string): ItemDraft[] {
+  const columns = table.header.map(classifyTableHeader);
+  const described = columns.includes("description");
+  const items: ItemDraft[] = [];
+
+  for (const row of table.rows) {
+    const cells = row.cells.map((cell) => cell.replace(/\s+/g, " ").trim());
+    if (!cells.some(Boolean)) continue;
+    const pick = (column: TableColumn) => {
+      const index = columns.indexOf(column);
+      return index >= 0 ? cells[index] ?? "" : "";
+    };
+    const rowText = cells.filter(Boolean).join(" | ");
+    if (isReferenceNumberText(rowText)) continue;
+
+    let description = described ? pick("description") : "";
+    const partNumber = pick("partNumber") || partNumberIn(rowText) || "";
+    if (!description) {
+      // No usable header: the description is the longest cell that reads like
+      // a product, never the row number or a bare quantity.
+      const candidates = cells
+        .filter((cell) => cell.length >= 3 && !/^\d{1,4}(?:[.,]\d+)?$/.test(cell))
+        .filter((cell) => hasProductEvidence(cell) && !isReferenceNumberText(cell))
+        .sort((a, b) => b.length - a.length);
+      description = candidates[0] ?? "";
+    }
+    if (!description && partNumber) description = `Spare part ${partNumber}`;
+    if (!description) continue;
+
+    const quantityCell = pick("quantity");
+    let parsedQuantity = quantityCell ? parseQuantityCell(quantityCell) : { quantity: null, unit: null };
+    let unitCell = pick("unit") || parsedQuantity.unit;
+    if (parsedQuantity.quantity == null) {
+      // Some sheets put "01 EACH" in one cell with no separate unit column.
+      const embedded = `${description} ${rowText}`.match(
+        /\b(\d{1,4}(?:[.,]\d+)?)\s*(each|kit|pcs|pc|pieces?|nos?|units?|sets?|box(?:es)?|rolls?|m|kg|l|drum|bag)\b/i,
+      );
+      if (embedded) {
+        parsedQuantity = { quantity: Number(embedded[1].replace(",", ".")), unit: embedded[2] };
+        unitCell = unitCell || embedded[2];
+      }
+    }
+
+    const sourceRef = `${filename} · ${table.sheet ? `${table.sheet} ` : table.page ? `page ${table.page} ` : ""}row ${row.rowNumber}`.slice(0, 120);
+    const item = draftFor({
+      description,
+      quantity: parsedQuantity.quantity,
+      unit: unitCell,
+      sourceRef,
+      quote: rowText,
+      partNumber,
+      manufacturer: pick("manufacturer"),
+      model: pick("model"),
+      compatibleEquipment: pick("compatibleEquipment"),
+    });
+    if (item) items.push(item);
+  }
+  return items;
+}
+
+const UNIT_LINE =
+  /^(?:each|kit|pcs?|pieces?|nos?|units?|sets?|box(?:es)?|rolls?|drums?|bags?|m|mtrs?|meters?|metres?|kg|kgs?|litres?|liters?|l|ea)$/i;
+
+/**
+ * Rebuilds an e-mail table that arrives one cell per line, as Outlook pastes
+ * often do. A unit cell immediately followed by a quantity and preceded by the
+ * description is a row; the line before the description is the sequence number
+ * and is never used as the quantity.
+ */
+export function parseInterleavedRows(text: string, sourceRef: string): ItemDraft[] {
+  const lines = text
+    .replace(/\r/g, "")
+    .split(/\n/)
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  const items: ItemDraft[] = [];
+  for (let index = 1; index < lines.length - 1; index += 1) {
+    const unit = lines[index];
+    if (!UNIT_LINE.test(unit)) continue;
+    const quantityMatch = lines[index + 1].match(/^(\d{1,4})(?:[.,]0+)?$/);
+    if (!quantityMatch) continue;
+    const description = lines[index - 1];
+    if (description.length < 10) continue;
+    if (/^(?:description|item|material|product|unit|qty|quantity|no|sr)$/i.test(description)) continue;
+    if (!hasProductEvidence(description) || isClearlyNonProductText(description)) continue;
+    const item = draftFor({
+      description,
+      quantity: Number(quantityMatch[1]),
+      unit,
+      sourceRef,
+      quote: `${description}\n${unit}\n${quantityMatch[1]}`,
+      partNumber: partNumberIn(description),
+    });
+    if (item) items.push(item);
+  }
+  return items;
+}
+
+function descriptionsOverlap(a: string, b: string): boolean {
+  const left = normalizeDescriptionForComparison(a);
+  const right = normalizeDescriptionForComparison(b);
+  if (left.length < 12 || right.length < 12) return false;
+  return left.includes(right) || right.includes(left);
+}
+
 /** Rule-based line item parsing. Runs without an AI provider; lower confidence. */
 export function parseLineItems(text: string, sourceRef: string): ItemDraft[] {
+  const interleaved = parseInterleavedRows(text, sourceRef);
   const segments = splitProductSegments(text);
   const items: ItemDraft[] = [];
   for (const segment of segments) {
     const parsed = parseQuantityAndDescription(segment);
-    const quantity = parsed.quantity;
-    const unit = parsed.unit;
-    let description = cleanProductDescription(parsed.description)
-      .replace(/\s{2,}/g, " ")
-      .replace(/\[[^\]]*row\s+\d+\]\s*$/i, "")
-      .replace(/^[-–—:.,\s]+/, "")
-      .replace(/[.;,]+$/, "")
-      .trim();
-    if (description.length < 3) continue;
-    if (!/[a-z]/i.test(description)) continue;
-    if (/^sheet\s*:/i.test(description)) continue;
-    if (description.split(" ").length > 40) description = description.split(" ").slice(0, 40).join(" ");
-    // A product needs evidence of an actual item. Greetings, "I need these
-    // urgently in 3 days", signatures and loose specification fragments are
-    // retained as enquiry context, never as RFQ lines.
-    if (!hasProductEvidence(description) || isClearlyNonProductText(description)) continue;
-
-    const attrs = extractAttributes(description);
-    items.push({
-      description,
-      quantity: quantity && quantity > 0 ? quantity : null,
-      unit: normalizeUnit(unit),
-      ...attrs,
+    const item = draftFor({
+      description: parsed.description,
+      quantity: parsed.quantity,
+      unit: parsed.unit,
       sourceRef,
-      evidence: [
-        { field: "description", value: description, sourceRef, quote: segment.slice(0, 300) },
-        ...(quantity && quantity > 0
-          ? [{ field: "quantity", value: String(quantity), sourceRef, quote: segment.slice(0, 300) }]
-          : []),
-        ...(["size", "material", "grade", "pressureRating", "schedule", "standard"] as const)
-          .filter((field) => Boolean(attrs[field]))
-          .map((field) => ({
-            field,
-            value: String(attrs[field]),
-            sourceRef,
-            quote: segment.slice(0, 300),
-          })),
-      ],
-      missingFields: quantity && quantity > 0 ? [] : ["quantity"],
-      confidence: {},
-      clarificationQuestion: null,
+      quote: segment,
     });
+    if (item) items.push(item);
   }
-  return items;
+  // The interleaved reader already has the exact quantity and unit for these
+  // rows; the sentence reader sees the same description without them.
+  return [
+    ...interleaved,
+    ...items.filter(
+      (item) =>
+        !interleaved.some(
+          (row) =>
+            descriptionsOverlap(row.description, item.description) ||
+            (row.otherSpecs?.partNumber &&
+              item.description.toLowerCase().includes(String(row.otherSpecs.partNumber).toLowerCase())),
+        ),
+    ),
+  ];
 }
 
 function stripLeadingConnectors(value: string): string {
@@ -404,11 +633,27 @@ export function buildClarificationQuestion(item: ExtractedItem, missing: string[
   return `Please confirm the ${labels.map((label) => label.toLowerCase()).join(", ")} for ${name}.`;
 }
 
+function tableBlock(doc: SourceDocument): string {
+  return (doc.tables ?? [])
+    .slice(0, 5)
+    .map((table, index) => {
+      const location = table.sheet ? ` sheet="${table.sheet}"` : table.page ? ` page="${table.page}"` : "";
+      const header = table.header.length > 0
+        ? `<header>${table.header.map((cell) => `<cell>${cell}</cell>`).join("")}</header>`
+        : "";
+      const rows = table.rows.slice(0, 200).map((row) =>
+        `<row number="${row.rowNumber}">${row.cells.map((cell, cellIndex) => `<cell column="${table.header[cellIndex] ?? cellIndex + 1}">${cell}</cell>`).join("")}</row>`,
+      );
+      return `<table index="${index + 1}" source="${doc.filename}"${location}>${header}${rows.join("")}</table>`;
+    })
+    .join("\n");
+}
+
 function documentBlock(documents: SourceDocument[]): string {
   return documents
     .map(
       (doc, index) =>
-        `<document index="${index + 1}" filename="${doc.filename}" kind="${doc.kind}" unreadable="${Boolean(doc.unreadable)}">\n${doc.text.slice(0, 30000)}\n</document>`,
+        `<document index="${index + 1}" filename="${doc.filename}" kind="${doc.kind}" unreadable="${Boolean(doc.unreadable)}">\n${doc.text.slice(0, 30000)}\n${tableBlock(doc)}\n</document>`,
     )
     .join("\n\n");
 }
@@ -480,7 +725,22 @@ function sanitizeAiItems(items: ExtractedItem[], context: CustomerContext): Extr
     const description = item.description.replace(/\s+/g, " ").trim();
     if (!description) continue;
     const sourceRef = item.sourceRef?.trim() || "Email body";
-    if (!hasProductEvidence(description) || isClearlyNonProductText(description)) {
+    // A specialized industrial spare may be described mainly by its part
+    // number. It is a real product when the model returned a part number or an
+    // Industrial Spares spec; it is still rejected when the line is only an RFQ,
+    // tender, PO, serial or e-mail reference.
+    const partNumber =
+      item.industrialSpec?.attributes?.partNumber ??
+      item.otherSpecs?.partNumber ??
+      undefined;
+    const industrialSpare =
+      Boolean(partNumber) ||
+      resolveIndustrialCategory(item.category) === "Industrial Spares" ||
+      resolveIndustrialCategory(description) === "Industrial Spares";
+    const productEvidence = hasProductEvidence(description) || industrialSpare;
+    const nonProduct = isReferenceNumberText(description) ||
+      (isClearlyNonProductText(description) && !(industrialSpare && /\d/.test(description)));
+    if (!productEvidence || nonProduct) {
       // Never silently lose the text: it stays as enquiry context and asks for
       // review instead of becoming a fake product line.
       context.notes = [...new Set([...context.notes, description.slice(0, 240)])].slice(0, 8);
@@ -500,14 +760,30 @@ function sanitizeAiItems(items: ExtractedItem[], context: CustomerContext): Extr
 }
 
 function ruleItemsFor(input: ExtractionInput): ItemDraft[] {
-  const raw: ItemDraft[] = [
+  const fromTables = input.documents.flatMap((doc) =>
+    (doc.tables ?? []).flatMap((table) => tableItems(table, doc.filename)),
+  );
+  const fromText: ItemDraft[] = [
     ...parseLineItems(input.subject ?? "", "Email subject"),
     ...parseLineItems(input.text, "Email body"),
     ...input.documents.flatMap((doc) =>
       sourceBlocks(doc).flatMap((block) => parseLineItems(block.text, block.sourceRef)),
     ),
   ];
-  return dedupeExtractedItems(raw);
+  // The same row is visible once as a structured table and once as flattened
+  // page/sheet text. Keep the table reading (header-mapped quantity and unit)
+  // and drop only its textual twin, not other products from that document.
+  const textOnly = fromText.filter(
+    (item) =>
+      !fromTables.some((tableItem) => {
+        const partNumber = tableItem.otherSpecs?.partNumber;
+        if (partNumber && item.description.toLowerCase().includes(String(partNumber).toLowerCase())) {
+          return true;
+        }
+        return descriptionsOverlap(tableItem.description, item.description);
+      }),
+  );
+  return dedupeExtractedItems([...fromTables, ...textOnly]);
 }
 
 export type ExtractionOutput = {
@@ -518,7 +794,7 @@ export type ExtractionOutput = {
 };
 
 /** Bump when the prompt or the deterministic filters change. */
-export const EXTRACTION_PROMPT_VERSION = "2026-11-25.semantic.1";
+export const EXTRACTION_PROMPT_VERSION = "2026-11-29.semantic.2";
 
 /**
  * Safe in-process cache. Keyed by the exact inputs and prompt version, so an
@@ -537,7 +813,7 @@ function extractionCacheKey(input: ExtractionInput, options: { industrial?: bool
         options.secondPass ? "second" : "first",
         input.subject ?? "",
         input.text,
-        input.documents.map((doc) => [doc.filename, doc.kind, doc.text, doc.pages ?? []]),
+        input.documents.map((doc) => [doc.filename, doc.kind, doc.text, doc.pages ?? [], doc.tables ?? []]),
       ]),
     )
     .digest("hex");
@@ -572,6 +848,19 @@ export async function extractEnquiry(
     body: input.text,
     documents: documents.map((doc) => ({ filename: doc.filename, text: doc.text })),
   });
+  // The bid deadline is a separate commitment from the requested delivery
+  // date. Read it deterministically so a missing AI value never loses it.
+  const deadline = extractResponseDeadline(
+    [input.subject ?? "", input.text, ...documents.map((doc) => doc.text)].join("\n"),
+  );
+  const deadlineEvidence = deadline
+    ? {
+        field: "responseDeadline",
+        value: deadline.text,
+        sourceRef: "Email body",
+        quote: deadline.source,
+      }
+    : null;
   const cacheKey = extractionCacheKey(input, options);
   const cached = readExtractionCache(cacheKey);
   if (cached) return cached;
@@ -591,6 +880,8 @@ export async function extractEnquiry(
         classificationConfidence: 0.6,
         classificationReason: "Read with the built-in parser because no AI provider is connected.",
         customerContext: deterministicContext,
+        responseDeadline: deadline?.iso ?? null,
+        responseDeadlineEvidence: deadlineEvidence,
         items: ruleItems,
         unreadableParts: unreadable,
         notes:
@@ -619,7 +910,7 @@ export async function extractEnquiry(
       "First segment the content semantically. Then return products only where the text provides evidence of an actual requested item. " +
       secondPassNote +
       "Return JSON only matching this shape: {\"isRfq\":boolean,\"classification\":\"RFQ\"|\"AVAILABILITY\"|\"FOLLOW_UP\"|\"SUPPLIER\"|\"BUSINESS_OTHER\"|\"PERSONAL\"|\"UNCLEAR\",\"classificationConfidence\":0..1,\"classificationReason\":string," +
-      "\"customerName\":string|null,\"customerPhone\":string|null,\"customerEmail\":string|null,\"deliveryLocation\":string|null,\"deliveryDate\":string|null,\"currency\":string|null," +
+      "\"customerName\":string|null,\"customerPhone\":string|null,\"customerEmail\":string|null,\"deliveryLocation\":string|null,\"deliveryDate\":string|null,\"responseDeadline\":string|null,\"responseDeadlineEvidence\":{\"field\":string,\"value\":string,\"sourceRef\":string,\"quote\":string}|null,\"currency\":string|null," +
       "\"customerContext\":{\"greeting\":string|null,\"urgency\":string|null,\"requestedDeliveryTimeframe\":string|null,\"deliveryLocation\":string|null,\"instructions\":string[],\"commercialRequirements\":string[],\"certifications\":string[],\"notes\":string[]}," +
       "\"items\":[{\"description\":string,\"quantity\":number|null,\"unit\":string|null,\"category\":string|null,\"brand\":string|null,\"size\":string|null,\"material\":string|null,\"grade\":string|null,\"pressureRating\":string|null,\"schedule\":string|null,\"standard\":string|null,\"otherSpecs\":object,\"sourceRef\":string|null,\"evidence\":[{\"field\":string,\"value\":string,\"sourceRef\":string,\"quote\":string}],\"missingFields\":string[],\"confidence\":object}]," +
       "\"notes\":string|null,\"unreadableParts\":string[]}. " +
@@ -627,6 +918,9 @@ export async function extractEnquiry(
       "A product requires evidence of an actual requested item: a product family noun (elbow, valve, flange, pipe, gasket, fastener, chemical, spare part, tool, etc.), a part number attached to a product, and normally a quantity. A standalone technical specification (for example 'ASTM A105, 0.5in, MS') is context, not a separate product. A product heading with specifications and quantity is one product. " +
       "Read the email body and every attachment together. Do not discard the body when an attachment exists: the body may contain products, urgency, delivery dates, certifications or shipping instructions, while the attachment may contain the item table. Genuine products in the body must still be extracted. " +
       "Deduplicate the same product repeated in the body, a pasted document and attachments. Do not merge genuinely separate row items whose quantities, specifications or source positions differ. " +
+      "A table row is one product. Read its header to identify description, manufacturer, part number, model, quantity and unit columns. A sequence/serial/row-number column is not a quantity. Do not take the row number 1, 2, 3 as the requested quantity when a separate quantity column says 01 EACH or 01 KIT. " +
+      "Industrial spares may be identified by a genuine multi-segment manufacturer part number such as 2-3-0700-755 or 3-2350-122 even when the description is technical (CPU board, analogue I/O module, controller board, analyser, gas chromatograph component). Extract these as products. Never treat an RFQ number, tender number, purchase-order number, serial number or e-mail reference as a product or part number. " +
+      "Keep the customer's quotation/bid deadline separate from the requested delivery date. When the source says 'submit bid on or before November 24, 2026', set responseDeadline to 2026-11-24 and responseDeadlineEvidence to the exact wording; deliveryDate must stay null unless a delivery date is separately stated. " +
       "For each item set sourceRef to 'Email body', '<filename> page N', '<filename> · <sheet> row N', or '<filename> image'. Record evidence for each field (description, quantity, unit, size, material, grade, pressureRating, schedule, standard, brand) with field, value, sourceRef and a short quote from the source. " +
       "Extract only what the source states. Never invent sizes, materials, grades, ratings, quantities, brands, prices or delivery promises; never convert the customer's stated units. If a quantity is not stated use null and add 'quantity' to missingFields. If a description is generic (e.g. 'hammer', 'valve'), add the missing type detail to missingFields. " +
       "For fasteners, populate type, size, material, grade, standard and, when stated, thread/pitch and length. Each distinct product specification must become its own item. Keep the customer's wording in description; put recognized attributes in their own fields. Give per-field confidence between 0 and 1. If part of a document cannot be read, list it in unreadableParts. " +
@@ -654,6 +948,8 @@ export async function extractEnquiry(
         classificationConfidence: 0.5,
         classificationReason: "AI extraction unavailable; built-in parser used. Please review.",
         customerContext: deterministicContext,
+        responseDeadline: deadline?.iso ?? null,
+        responseDeadlineEvidence: deadlineEvidence,
         items: ruleItems,
         unreadableParts: documents.filter((d) => d.unreadable).map((d) => d.filename),
         notes: null,
@@ -668,11 +964,19 @@ export async function extractEnquiry(
   const customerContext = mergeCustomerContext(ai.data.customerContext, deterministicContext);
   const sanitizedItems = sanitizeAiItems(ai.data.items ?? [], customerContext);
   const items = dedupeExtractedItems(finalizeItems(sanitizedItems, options));
+  const resolvedDeadline = ai.data.responseDeadline || deadline?.iso || null;
+  const resolvedDeadlineEvidence = ai.data.responseDeadlineEvidence ?? deadlineEvidence;
   if (items.length === 0 && ruleItems.length > 0) {
     // A greeting or an unusual layout can make the model return an empty list.
     // Keep the deterministically parsed lines instead of showing an empty enquiry.
     const output: ExtractionOutput = {
-      extraction: { ...ai.data, customerContext, items: ruleItems },
+      extraction: {
+        ...ai.data,
+        customerContext,
+        items: ruleItems,
+        responseDeadline: resolvedDeadline,
+        responseDeadlineEvidence: resolvedDeadlineEvidence,
+      },
       items: ruleItems,
       source: "rule",
       aiError: "The AI returned no product lines; the built-in parser was used.",
@@ -685,6 +989,8 @@ export async function extractEnquiry(
       ...ai.data,
       customerContext,
       items,
+      responseDeadline: resolvedDeadline,
+      responseDeadlineEvidence: resolvedDeadlineEvidence,
       notes:
         ai.data.notes ??
         (items.length === 0 && (input.text.trim() || documents.some((doc) => doc.text.trim()))

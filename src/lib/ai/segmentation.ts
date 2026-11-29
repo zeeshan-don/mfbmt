@@ -40,7 +40,21 @@ export type TextSegment = {
  * not a product.
  */
 const PRODUCT_NOUN =
-  /\b(?:elbows?|tees?|reducers?|couplings?|unions?|nipples?|caps?|bends?|crosses?|bushings?|valves?|flanges?|gaskets?|pipes?|tubes?|fittings?|bolts?|nuts?|washers?|fasteners?|screws?|studs?|rods?|anchors?|bearings?|seals?|pumps?|motors?|impellers?|filters?|hoses?|clamps?|brackets?|plates?|sheets?|angles?|channels?|beams?|bars?|wires?|cables?|switches?|sockets?|lamps?|lighting|tools?|hammers?|wrenches?|drills?|saws?|chemicals?|acids?|solvents?|caustic|soda|chloride|hypochlorite|paints?|cements?|adhesives?|tapes?|insulations?|kits?|spares?|parts?|strainers?|traps?|regulators?|gauges?|meters?|sensors?|actuators?|compressors?|generators?|heaters?|coolers?|tanks?|vessels?|ladders?|scaffolds?|scaffolding|grating|mesh|studs?|flange|fastener)\b/i;
+  /\b(?:elbows?|tees?|reducers?|couplings?|unions?|nipples?|caps?|bends?|crosses?|bushings?|valves?|flanges?|gaskets?|pipes?|tubes?|fittings?|bolts?|nuts?|washers?|fasteners?|screws?|studs?|rods?|anchors?|bearings?|seals?|pumps?|motors?|impellers?|filters?|hoses?|clamps?|brackets?|plates?|sheets?|angles?|channels?|beams?|bars?|wires?|cables?|switches?|sockets?|lamps?|lighting|tools?|hammers?|wrenches?|drills?|saws?|chemicals?|acids?|solvents?|caustic|soda|chloride|hypochlorite|paints?|cements?|adhesives?|tapes?|insulations?|kits?|spares?|parts?|strainers?|traps?|regulators?|gauges?|meters?|sensors?|actuators?|compressors?|generators?|heaters?|coolers?|tanks?|vessels?|ladders?|scaffolds?|scaffolding|grating|mesh|studs?|flange|fastener|boards?|pcbs?|circuit\s*boards?|cards?|modules?|processors?|cpus?|controllers?|assemblies|assembly|transmitters?|detectors?|analysers?|analyzers?|chromatographs?|thermocouples?|probes?|relays?|fuses?|adapters?|adaptors?|terminals?|power\s+suppl(?:y|ies)|instruments?|instrumentation|electronics?|electronic\s+modules?|i\/o\s+modules?)\b/i;
+
+/** A genuine multi-segment manufacturer part number, e.g. 2-3-0700-755. */
+const MANUFACTURER_PART_NUMBER = /\b\d{1,3}(?:-\d{2,6}){2,3}[A-Z]?\b/;
+
+/** Wording that explicitly introduces a part/model identifier. */
+const PART_NUMBER_LABEL =
+  /\b(?:p\/n|part\s*(?:no\.?|number)|mfr\s*(?:part\s*)?(?:no\.?|number)|manufacturer\s*(?:part\s*)?(?:no\.?|number)|model\s*(?:no\.?|number)|cat(?:alog(?:ue)?)?\s*(?:no\.?|number))\b/i;
+
+/** An identifier attached to an explicit part-number label. */
+const LABELLED_IDENTIFIER = /\b[A-Z0-9][A-Z0-9./_-]{2,40}\b/i;
+
+/** RFQ/tender/PO/serial references, which are never products. */
+const REFERENCE_NUMBER =
+  /\b(?:rfq|r\.f\.q\.?|ref(?:erence)?|enquiry|inquiry|tender|bid\s*(?:no\.?|number)?|our\s+ref(?:erence)?|your\s+ref(?:erence)?|po|p\.o\.|invoice|serial|s\/n|tag|eqp|equipment\s*(?:no\.?|id|tag))\b\s*(?:#|no\.?|number|id|code)?\s*[:#-]?\s*[A-Z0-9][A-Z0-9/._-]{2,}/i;
 
 const FASTENER_PART = /\b(?:m\s*\d+(?:\.\d+)?(?:\s*[x×]\s*\d+(?:\.\d+)?)?|astm\s*a\d+|a\d{3}\s*(?:gr\.?|grade)?|iso\s*\d+|din\s*\d+)\b/i;
 
@@ -97,14 +111,40 @@ const PROVENANCE_MARKER =
 const DATABASE_IDENTIFIER =
   /\b(?:c[a-z0-9]{24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
 
+const REFERENCE_HEADER =
+  /^(?:rfq|r\.f\.q\.?|ref(?:erence)?|enquiry|inquiry|tender|bid\s*(?:no\.?|number)?|po|p\.o\.|invoice|serial|s\/n)\b\s*(?:#|no\.?|number)?\s*[:#-]?\s*[A-Z0-9]/i;
+
 export function hasProductEvidence(text: string): boolean {
   const value = text.replace(/\s+/g, " ").trim();
   if (value.length < 3) return false;
+  // "RFQ #AIA/30777/26 ..." is the request's own reference, even when the
+  // subject also names the equipment being requested.
+  if (REFERENCE_HEADER.test(value)) return false;
   if (PRODUCT_NOUN.test(value)) return true;
   // A part number on its own is still a product request when it follows a
   // product head such as "spare part ABC-123" or an explicit part-number label.
-  if (/\b(?:part\s*(?:no|number)|p\/n|model)\b/i.test(value) && FASTENER_PART.test(value)) return true;
+  if (PART_NUMBER_LABEL.test(value) && LABELLED_IDENTIFIER.test(value)) return true;
+  if (/(?:part\s*(?:no|number)|p\/n|model)\b/i.test(value) && FASTENER_PART.test(value)) return true;
+  // A genuine manufacturer number (2-3-0700-755) supports a product only when
+  // the line also names the equipment family or an explicit spare-part context.
+  // An arbitrary serial number or an RFQ/PO reference does not qualify alone.
+  if (
+    MANUFACTURER_PART_NUMBER.test(value) &&
+    !REFERENCE_NUMBER.test(value) &&
+    /\b(?:spares?|parts?|boards?|modules?|kits?|controllers?|cpus?|processors?|analysers?|analyzers?|chromatographs?|instruments?|equipment|assembl(?:y|ies)|components?|units?|cards?)\b/i.test(value)
+  ) {
+    return true;
+  }
   return false;
+}
+
+/** True when a short line is only an RFQ/tender/PO/serial reference. */
+export function isReferenceNumberText(text: string): boolean {
+  const value = text.replace(/\s+/g, " ").trim();
+  // A line that opens with "RFQ #...", "Tender No..." or "Our Ref..." is a
+  // reference even if its subject also names the equipment family.
+  if (REFERENCE_HEADER.test(value)) return true;
+  return REFERENCE_NUMBER.test(value) && !PRODUCT_NOUN.test(value);
 }
 
 export function isClearlyNonProductText(text: string): boolean {
@@ -113,6 +153,7 @@ export function isClearlyNonProductText(text: string): boolean {
   if (GREETING.test(value)) return true;
   if (SIGNATURE.test(value)) return true;
   if (hasProductEvidence(value)) return false;
+  if (REFERENCE_NUMBER.test(value)) return true;
   if (URGENCY.test(value)) return true;
   if (DELIVERY_TIMEFRAME.test(value)) return true;
   if (INSTRUCTION_START.test(value)) return true;
@@ -127,6 +168,59 @@ export function isClearlyNonProductText(text: string): boolean {
   }
   if (!hasProductEvidence(value) && value.split(/\s+/).length <= 6) return true;
   return false;
+}
+
+/**
+ * Customer bid/quotation deadline, kept apart from the requested delivery
+ * date. Returns the ISO date, the exact wording and whether it has passed.
+ */
+export type ResponseDeadline = {
+  iso: string;
+  text: string;
+  expired: boolean;
+  source: string;
+};
+
+const MONTHS: Record<string, number> = {
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+  may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8, sep: 9, sept: 9,
+  september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+};
+
+const DEADLINE_CUE =
+  /(?:submit(?:ted)?|quote|quotation|bid|proposal|offer|response|reply)[^\n]{0,160}?(?:on\s+or\s+before|no\s+later\s+than|not\s+later\s+than|due\s+(?:on|by)|by|before)\s+([A-Za-z]{3,9}\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}|\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\.?,?\s+\d{4}|\d{4}-\d{2}-\d{2})/i;
+
+function parseDeadlineDate(raw: string): string | null {
+  const value = raw.replace(/\b(\d{1,2})(?:st|nd|rd|th)\b/gi, "$1").replace(/,/g, " ").replace(/\s+/g, " ").trim();
+  const iso = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const monthFirst = value.match(/^([A-Za-z]{3,9})\.?\s+(\d{1,2})\s+(\d{4})$/);
+  if (monthFirst) {
+    const month = MONTHS[monthFirst[1].toLowerCase()];
+    if (!month) return null;
+    return `${monthFirst[3]}-${String(month).padStart(2, "0")}-${monthFirst[2].padStart(2, "0")}`;
+  }
+  const dayFirst = value.match(/^(\d{1,2})\s+([A-Za-z]{3,9})\.?\s+(\d{4})$/);
+  if (dayFirst) {
+    const month = MONTHS[dayFirst[2].toLowerCase()];
+    if (!month) return null;
+    return `${dayFirst[3]}-${String(month).padStart(2, "0")}-${dayFirst[1].padStart(2, "0")}`;
+  }
+  return null;
+}
+
+export function extractResponseDeadline(text: string, now = new Date()): ResponseDeadline | null {
+  const match = text.replace(/\r/g, "").match(DEADLINE_CUE);
+  if (!match) return null;
+  const iso = parseDeadlineDate(match[1]);
+  if (!iso) return null;
+  const source = match[0].replace(/\s+/g, " ").trim().slice(0, 300);
+  return {
+    iso,
+    text: match[1].replace(/\s+/g, " ").trim(),
+    expired: new Date(`${iso}T23:59:59Z`).getTime() < now.getTime(),
+    source,
+  };
 }
 
 export function classifySegment(text: string): SegmentKind {

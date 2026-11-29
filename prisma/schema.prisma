@@ -267,6 +267,8 @@ model Message {
   toPhoneNumberId          String? // WhatsApp receiving number, used for routing
   subject                  String?
   body                     String?
+  /// Structured tables read from an HTML email body (never guessed from plain text).
+  bodyTablesJson           String?
   bodyRetained             Boolean      @default(true) // false for excluded contacts
   bodyHash                 String? // SHA-256 of the body, kept as minimal audit
   skipReason               String? // set when the message was not retained
@@ -442,6 +444,10 @@ model Enquiry {
   extractedJson              String? // original extraction snapshot; owner corrections are stored separately
   deliveryLocation           String?
   deliveryDate               DateTime?
+  /// Customer's bid/quotation submission deadline. Never the delivery date.
+  responseDeadline           DateTime?
+  /// Exact wording that established the deadline, kept for review.
+  responseDeadlineEvidence   String?
   // Semantic enquiry context, kept separately from product lines. A requested
   // delivery window is a customer requirement, never a supplier lead time.
   urgency                    String?

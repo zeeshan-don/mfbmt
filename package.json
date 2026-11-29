@@ -2,6 +2,9 @@
   "name": "mfbmt-procurement-intelligence",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": "24.x"
+  },
   "description": "MFBMT Procurement Intelligence System - enquiry intake, stock check, supplier discovery, landed-cost comparison and owner approval.",
   "scripts": {
     "dev": "next dev",
@@ -50,6 +53,7 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.699.0",
     "@aws-sdk/s3-request-presigner": "^3.699.0",
+    "@kenjiuno/msgreader": "^1.29.0",
     "@prisma/client": "^6.16.2",
     "@upstash/qstash": "^2.12.2",
     "bcryptjs": "3.0.2",
