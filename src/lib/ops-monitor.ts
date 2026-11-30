@@ -129,12 +129,15 @@ export async function runOpsCheck(): Promise<{ alerted: string[] }> {
   if (worker.status !== "HEALTHY") {
     const lastWorker = await getSettingJson<string>(WORKER_KEY, "");
     if (!lastWorker || now.getTime() - new Date(lastWorker).getTime() > 60 * 60 * 1000) {
+      const modeLabel = worker.mode === "scheduled" ? "scheduled drain (cron)" : "continuous worker";
       await alertOwner({
         type: "OPS_WORKER_STALE",
         title: worker.status === "UNKNOWN" ? "Background worker has never checked in" : "Background worker is not responding",
         body: worker.lastSeenAt
-          ? `Last heartbeat: ${worker.lastSeenAt.toISOString()}. Check the worker process and its logs.`
-          : "No worker heartbeat exists. Start the worker or check its deployment.",
+          ? `Last heartbeat from the ${modeLabel}: ${worker.lastSeenAt.toISOString()} (stale after ${Math.round(
+              worker.staleAfterMs / 1000,
+            )}s). Check the scheduler or worker process and its logs.`
+          : `No worker heartbeat exists. Start the ${modeLabel} or check its deployment.`,
         link: "/activity",
       });
       await setSettingJson(WORKER_KEY, now.toISOString());

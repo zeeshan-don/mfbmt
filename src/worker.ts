@@ -1,8 +1,8 @@
 import { env, assertProductionConfig } from "./lib/env";
 import { db } from "./lib/db";
 import { runNextJob } from "./lib/workflow/process";
-import { activeTenantIds, enqueueJob, recordWorkerHeartbeat, releaseJobsForWorker } from "./lib/workflow/jobs";
-import { ensureOpsJobs } from "./lib/ops-monitor";
+import { recordWorkerHeartbeat, releaseJobsForWorker } from "./lib/workflow/jobs";
+import { ensureRecurringJobs } from "./lib/workflow/recurring";
 import {
   markWorkerFatal,
   markWorkerLoop,
@@ -10,10 +10,6 @@ import {
   startWorkerHealthServer,
 } from "./lib/worker-health";
 import type { Server } from "node:http";
-import { runWithTenant } from "./lib/tenant";
-import { JOB_TYPES } from "./lib/constants";
-import { activeEmailProvider } from "./lib/email/send";
-import { emailAutoSyncEnabled } from "./lib/email/sync";
 
 // Fail closed in production before doing any work.
 assertProductionConfig();
@@ -30,43 +26,6 @@ let activeJob = false;
 let forceTimer: NodeJS.Timeout | null = null;
 let healthServer: Server | null = null;
 let shutDown = false;
-
-async function ensureRecurringJobs() {
-  const now = Date.now();
-  // Recurring work is planned per active tenant, so each company's mailbox and
-  // expired supplier requests are handled with that company's credentials.
-  for (const organizationId of await activeTenantIds()) {
-    await runWithTenant({ organizationId, source: "internal" }, async () => {
-      // The connected mailbox is the source of truth, not EMAIL_INTAKE_PROVIDER:
-      // a mailbox connected through OAuth must be polled even when the env flag
-      // still says "none".
-      const emailProvider = await activeEmailProvider();
-      const autoSync = emailProvider === "microsoft365" ? await emailAutoSyncEnabled() : true;
-      if (env.EMAIL_AUTO_SYNC === "true" && emailProvider !== "none" && autoSync) {
-        await enqueueJob({
-          type: JOB_TYPES.SYNC_EMAIL,
-          payload: { trigger: "poll" },
-          idempotencyKey: `email-sync:${Math.floor(now / env.EMAIL_POLL_INTERVAL_MS)}`,
-          runAfter: new Date(Math.ceil(now / env.EMAIL_POLL_INTERVAL_MS) * env.EMAIL_POLL_INTERVAL_MS),
-          maxAttempts: 3,
-        });
-        await enqueueJob({
-          type: JOB_TYPES.RENEW_EMAIL_WATCH,
-          payload: {},
-          idempotencyKey: `email-watch-renew:${new Date().toISOString().slice(0, 13)}`,
-          maxAttempts: 2,
-        });
-      }
-      await enqueueJob({
-        type: JOB_TYPES.PURGE_EXPIRED,
-        payload: {},
-        idempotencyKey: `purge-expired:${new Date().toISOString().slice(0, 13)}`,
-        maxAttempts: 1,
-      });
-    });
-  }
-  await ensureOpsJobs();
-}
 
 async function shutdown(force = false): Promise<void> {
   if (shutDown) return;
@@ -93,17 +52,23 @@ async function main() {
     try {
       markWorkerLoop(false);
       // Durable liveness: the health endpoint and the app shell read this row.
-      await recordWorkerHeartbeat(workerId, { status: "polling", pollMs: env.WORKER_POLL_MS });
+      // `mode` lets liveness apply the right stale threshold for this strategy.
+      await recordWorkerHeartbeat(workerId, {
+        mode: "continuous",
+        status: "polling",
+        pollMs: env.WORKER_POLL_MS,
+      });
       if (Date.now() - lastRecurring > 60_000) {
         lastRecurring = Date.now();
         await ensureRecurringJobs();
       }
       activeJob = true;
       markWorkerLoop(true);
-      didWork = await runNextJob(workerId);
+      didWork = (await runNextJob(workerId)).ran;
       activeJob = false;
       markWorkerLoop(false);
       await recordWorkerHeartbeat(workerId, {
+        mode: "continuous",
         status: didWork ? "working" : "idle",
         pollMs: env.WORKER_POLL_MS,
       });
@@ -111,7 +76,11 @@ async function main() {
       activeJob = false;
       markWorkerLoop(false);
       console.error("[worker] loop error", error instanceof Error ? error.message : error);
-      await recordWorkerHeartbeat(workerId, { status: "error", pollMs: env.WORKER_POLL_MS }).catch(() => undefined);
+      await recordWorkerHeartbeat(workerId, {
+        mode: "continuous",
+        status: "error",
+        pollMs: env.WORKER_POLL_MS,
+      }).catch(() => undefined);
     }
     if (!didWork) {
       await new Promise((resolve) => setTimeout(resolve, env.WORKER_POLL_MS));

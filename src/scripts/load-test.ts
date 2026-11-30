@@ -129,7 +129,7 @@ async function main() {
   const jobStart = performance.now();
   while (processed + jobFailures < maxJobs) {
     const ran = await runNextJob(workerId);
-    if (!ran) break;
+    if (!ran.ran) break;
     processed += 1;
     const failed = await rawDb.backgroundJob.count({ where: { organizationId: organization.id, lockedBy: workerId, status: "FAILED" } });
     jobFailures = failed;

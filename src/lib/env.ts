@@ -39,6 +39,15 @@ const schema = z.object({
   PUSHER_SECRET: z.string().default(""),
   PUSHER_CLUSTER: z.string().default(""),
   WORKER_STALE_MS: z.coerce.number().default(120_000),
+  /**
+   * Scheduled mode (Vercel + external cron). The drain runs every few minutes and
+   * its heartbeat row is stable across invocations, so it needs a wider stale
+   * window than the continuous worker's 120s poll loop.
+   */
+  SCHEDULED_WORKER_ID: z.string().default("scheduled-worker"),
+  SCHEDULED_WORKER_STALE_MS: z.coerce.number().default(720_000),
+  SCHEDULED_DRAIN_BUDGET_MS: z.coerce.number().default(240_000),
+  SCHEDULED_MAX_JOBS: z.coerce.number().default(3),
   WORKER_HEARTBEAT_MS: z.coerce.number().default(20_000),
   WORKER_HEALTH_PORT: z.coerce.number().default(3001),
   WORKER_HEALTH_HOST: z.string().default("0.0.0.0"),

@@ -383,7 +383,7 @@ async function seedInside() {
   // Drain any jobs queued by the demo pipeline so the demo state is complete.
   for (let i = 0; i < 25; i += 1) {
     const ran = await runNextJob("seed-worker");
-    if (!ran) break;
+    if (!ran.ran) break;
   }
 
   console.log("Seed complete.");

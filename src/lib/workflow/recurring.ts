@@ -1,0 +1,58 @@
+import { env } from "../env";
+import { activeTenantIds, enqueueJob } from "./jobs";
+import { ensureOpsJobs } from "../ops-monitor";
+import { runWithTenant } from "../tenant";
+import { JOB_TYPES } from "../constants";
+import { activeEmailProvider } from "../email/send";
+import { emailAutoSyncEnabled } from "../email/sync";
+
+/**
+ * Recurring work planner.
+ *
+ * Shared by both execution strategies so a container worker and a scheduled
+ * drain plan exactly the same work:
+ *
+ *  - continuous: `src/worker.ts` calls this once a minute.
+ *  - scheduled: the bounded drain in `./scheduled.ts` calls this per invocation.
+ *
+ * Every enqueue is idempotent per (organization, idempotencyKey), so calling
+ * this every five minutes creates no duplicate jobs — repeated planning resolves
+ * to the same rows.
+ */
+export async function ensureRecurringJobs(now = Date.now()): Promise<void> {
+  // Recurring work is planned per active tenant, so each company's mailbox and
+  // expired supplier requests are handled with that company's credentials.
+  for (const organizationId of await activeTenantIds()) {
+    await runWithTenant({ organizationId, source: "internal" }, async () => {
+      // The connected mailbox is the source of truth, not EMAIL_INTAKE_PROVIDER:
+      // a mailbox connected through OAuth must be polled even when the env flag
+      // still says "none".
+      const emailProvider = await activeEmailProvider();
+      const autoSync = emailProvider === "microsoft365" ? await emailAutoSyncEnabled() : true;
+      if (env.EMAIL_AUTO_SYNC === "true" && emailProvider !== "none" && autoSync) {
+        await enqueueJob({
+          type: JOB_TYPES.SYNC_EMAIL,
+          payload: { trigger: "poll" },
+          idempotencyKey: `email-sync:${Math.floor(now / env.EMAIL_POLL_INTERVAL_MS)}`,
+          runAfter: new Date(Math.ceil(now / env.EMAIL_POLL_INTERVAL_MS) * env.EMAIL_POLL_INTERVAL_MS),
+          maxAttempts: 3,
+        });
+        await enqueueJob({
+          type: JOB_TYPES.RENEW_EMAIL_WATCH,
+          payload: {},
+          idempotencyKey: `email-watch-renew:${new Date().toISOString().slice(0, 13)}`,
+          maxAttempts: 2,
+        });
+      }
+      await enqueueJob({
+        type: JOB_TYPES.PURGE_EXPIRED,
+        payload: {},
+        idempotencyKey: `purge-expired:${new Date().toISOString().slice(0, 13)}`,
+        maxAttempts: 1,
+      });
+    });
+  }
+  // Operational checks and the daily digest use the same durable queue and keep
+  // their own idempotency keys.
+  await ensureOpsJobs(now);
+}

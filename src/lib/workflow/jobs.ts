@@ -1,6 +1,6 @@
 import { db } from "../db";
 import { rawDb } from "../db-base";
-import { stringifyJson } from "../json";
+import { parseJson, stringifyJson } from "../json";
 import { env } from "../env";
 import { JOB_STATUS, JOB_TYPES } from "../constants";
 import { getTenantId, requireTenantId } from "../tenant";
@@ -301,29 +301,58 @@ export async function recordWorkerHeartbeat(workerId: string, meta: Record<strin
   });
 }
 
+export type WorkerMode = "continuous" | "scheduled";
+
 export type WorkerLiveness = {
   status: "HEALTHY" | "STALE" | "UNKNOWN";
   lastSeenAt: Date | null;
   staleAfterMs: number;
   workersSeen: number;
+  /** Which execution strategy last checked in. Null when the registry is empty. */
+  mode: WorkerMode | null;
 };
+
+function heartbeatMode(metaJson: string): WorkerMode {
+  const meta = parseJson<Record<string, unknown>>(metaJson, {});
+  return meta.mode === "scheduled" ? "scheduled" : "continuous";
+}
+
+/** Reads the durable metadata a worker wrote with its heartbeat. */
+export async function workerHeartbeatMeta(workerId: string): Promise<Record<string, unknown>> {
+  const row = await rawDb.workerHeartbeat.findUnique({ where: { workerId } });
+  return parseJson<Record<string, unknown>>(row?.metaJson, {});
+}
 
 /**
  * Liveness comes from the worker registry, never from `BackgroundJob.heartbeatAt`
  * (which is cleared when a job completes). An empty registry is UNKNOWN, not healthy.
+ *
+ * A heartbeat may declare its execution mode. A scheduled drain runs every few
+ * minutes, so it is judged against SCHEDULED_WORKER_STALE_MS instead of the
+ * continuous worker's polling window; otherwise a healthy scheduler would be
+ * reported dead between runs. `staleAfterMs` remains the continuous threshold
+ * (and the explicit override used by callers and tests).
  */
 export async function workerLiveness(staleAfterMs = env.WORKER_STALE_MS): Promise<WorkerLiveness> {
-  const latest = await rawDb.workerHeartbeat.findFirst({ orderBy: { lastSeenAt: "desc" } });
-  if (!latest) return { status: "UNKNOWN", lastSeenAt: null, staleAfterMs, workersSeen: 0 };
-  const workersSeen = await rawDb.workerHeartbeat.count({
-    where: { lastSeenAt: { gte: new Date(Date.now() - staleAfterMs) } },
-  });
-  const age = Date.now() - latest.lastSeenAt.getTime();
+  const rows = await rawDb.workerHeartbeat.findMany({ orderBy: { lastSeenAt: "desc" }, take: 100 });
+  if (rows.length === 0) return { status: "UNKNOWN", lastSeenAt: null, staleAfterMs, workersSeen: 0, mode: null };
+
+  const now = Date.now();
+  const thresholdFor = (metaJson: string) =>
+    heartbeatMode(metaJson) === "scheduled" ? env.SCHEDULED_WORKER_STALE_MS : staleAfterMs;
+  const fresh = rows.filter((row) => now - row.lastSeenAt.getTime() <= thresholdFor(row.metaJson));
+
+  // Prefer a live continuous worker for display: it is the primary processor
+  // when both strategies are configured.
+  const active =
+    fresh.find((row) => heartbeatMode(row.metaJson) === "continuous") ?? fresh[0] ?? rows[0];
+
   return {
-    status: age <= staleAfterMs && workersSeen > 0 ? "HEALTHY" : "STALE",
-    lastSeenAt: latest.lastSeenAt,
-    staleAfterMs,
-    workersSeen,
+    status: fresh.length > 0 ? "HEALTHY" : "STALE",
+    lastSeenAt: active.lastSeenAt,
+    staleAfterMs: thresholdFor(active.metaJson),
+    workersSeen: fresh.length,
+    mode: heartbeatMode(active.metaJson),
   };
 }
 

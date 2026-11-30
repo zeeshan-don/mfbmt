@@ -13,11 +13,14 @@ import { logoutAction } from "../logout-action";
 export const dynamic = "force-dynamic";
 
 function SystemStatus({ worker }: { worker: WorkerLiveness }) {
+  // The label names the execution strategy: a container worker polls
+  // continuously, a scheduled drain runs on the external cron.
+  const label = worker.mode === "scheduled" ? "Scheduled worker" : "Worker";
   if (worker.status === "HEALTHY") {
     return (
       <span className="inline-flex items-center gap-1.5">
         <span className="h-1.5 w-1.5 rounded-full bg-ok" aria-hidden />
-        Worker active
+        {label} active
         <span className="text-muted">
           · checked {worker.lastSeenAt?.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}
         </span>
@@ -28,7 +31,7 @@ function SystemStatus({ worker }: { worker: WorkerLiveness }) {
     return (
       <span className="inline-flex items-center gap-1.5 text-warn">
         <span className="h-1.5 w-1.5 rounded-full bg-warn" aria-hidden />
-        Worker not responding
+        {label} not responding
         <span className="text-muted">
           · last seen {worker.lastSeenAt ? worker.lastSeenAt.toLocaleString("en-GB") : "never"}
         </span>

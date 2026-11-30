@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { env } from "@/lib/env";
 import { storageDriver, storageReadiness, testStorage } from "@/lib/storage";
-import { queueStats, workerLiveness } from "@/lib/workflow/jobs";
+import { queueStats, workerHeartbeatMeta, workerLiveness } from "@/lib/workflow/jobs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -49,6 +49,8 @@ export async function GET(request: Request) {
       storage: storage.ok ? "ready" : "unavailable",
     },
     worker: {
+      // "continuous" is the container worker, "scheduled" the cron-driven drain.
+      mode: worker.mode,
       lastSeenAt: worker.lastSeenAt ? worker.lastSeenAt.toISOString() : null,
       staleAfterSeconds: Math.round(worker.staleAfterMs / 1000),
     },
@@ -67,6 +69,7 @@ export async function GET(request: Request) {
         detail: probe.detail,
       };
       body.workers = worker.workersSeen;
+      body.scheduledWorker = await workerHeartbeatMeta(env.SCHEDULED_WORKER_ID).catch(() => ({}));
     } catch {
       body.queue = null;
       body.storage = { driver: storageDriver, mode: storage.mode, configured: storage.ok, ok: false, detail: "Probe failed." };

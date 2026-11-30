@@ -186,7 +186,16 @@ async function withHeartbeat<T>(jobId: string, workerId: string, run: () => Prom
   }
 }
 
-export async function runNextJob(workerId: string): Promise<boolean> {
+export type JobRunOutcome = "completed" | "retry" | "failed" | "lost" | "none";
+
+export type JobRunResult = {
+  /** True when a job was claimed and handled (successfully or not). */
+  ran: boolean;
+  jobId: string | null;
+  outcome: JobRunOutcome;
+};
+
+export async function runNextJob(workerId: string): Promise<JobRunResult> {
   await releaseExpiredJobs();
   // A worker can die after claiming an outbound message but before recording a
   // provider outcome. Sweep those expired SENDING leases into UNKNOWN here so
@@ -194,7 +203,8 @@ export async function runNextJob(workerId: string): Promise<boolean> {
   // human reconciliation instead of leaving them stuck forever.
   await recoverStaleOutboundClaims();
   const job = await claimJob(workerId);
-  if (!job) return false;
+  if (!job) return { ran: false, jobId: null, outcome: "none" };
+  let outcome: JobRunOutcome = "completed";
   try {
     // Execute inside the owning tenant so every lookup, integration credential
     // and audit entry is scoped to that company.
@@ -203,17 +213,22 @@ export async function runNextJob(workerId: string): Promise<boolean> {
     );
     if (result.ok) {
       const completed = await completeJob(job.id, workerId, result.message);
-      if (!completed) console.warn(`[worker] lost the lease for job ${job.id}; result was not written.`);
+      if (!completed) {
+        outcome = "lost";
+        console.warn(`[worker] lost the lease for job ${job.id}; result was not written.`);
+      }
     } else {
-      const outcome = await failJob(job.id, workerId, result.message);
-      if (outcome === "lost") console.warn(`[worker] lost the lease for job ${job.id}; failure was not recorded.`);
+      const failed = await failJob(job.id, workerId, result.message);
+      outcome = failed === "lost" ? "lost" : failed === "failed" ? "failed" : "retry";
+      if (failed === "lost") console.warn(`[worker] lost the lease for job ${job.id}; failure was not recorded.`);
     }
   } catch (error) {
-    const outcome = await failJob(job.id, workerId, error instanceof Error ? error.message : "Unknown job error");
-    if (outcome === "lost") console.warn(`[worker] lost the lease for job ${job.id} while handling an error.`);
+    const failed = await failJob(job.id, workerId, error instanceof Error ? error.message : "Unknown job error");
+    outcome = failed === "lost" ? "lost" : failed === "failed" ? "failed" : "retry";
+    if (failed === "lost") console.warn(`[worker] lost the lease for job ${job.id} while handling an error.`);
   }
   // Any job can change data the UI is showing. Tell the owning company's open
   // tabs to re-render, regardless of whether this attempt succeeded or failed.
   await broadcastOrgRefresh(job.organizationId, "job");
-  return true;
+  return { ran: true, jobId: job.id, outcome };
 }

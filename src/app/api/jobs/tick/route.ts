@@ -23,8 +23,8 @@ export async function POST(request: Request) {
 
   let processed = 0;
   for (let i = 0; i < 5; i += 1) {
-    const didWork = await runNextJob(`http-${process.pid}`);
-    if (!didWork) break;
+    const result = await runNextJob(`http-${process.pid}`);
+    if (!result.ran) break;
     processed += 1;
   }
   return NextResponse.json({ ok: true, processed });
