@@ -1,5 +1,10 @@
 {
   "$schema": "openapi.vercel.sh/vercel.json",
   "framework": "nextjs",
-  "regions": ["fra1"]
+  "regions": ["fra1"],
+  "functions": {
+    "src/worker.ts": {
+      "maxDuration": 600
+    }
+  }
 }
