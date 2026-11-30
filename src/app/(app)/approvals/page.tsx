@@ -2,7 +2,6 @@ import Link from "next/link";
 import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
-import { MATCH_STATUS_LABELS, label } from "@/lib/constants";
 import { formatMoney, timeAgo, truncate } from "@/lib/format";
 import { Badge, ButtonLink, Card, CardHeader, DataTable, EmptyState, Notice, PageHeader, Td, Th, statusTone } from "@/components/ui";
 import { BadgeCheck } from "lucide-react";

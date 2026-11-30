@@ -16,7 +16,7 @@ import {
 } from "./segmentation";
 import type { ExtractedTable } from "../intake/documents-core";
 import { env } from "../env";
-import { completeJson, aiStatus, DATA_ONLY_RULE } from "./provider";
+import { completeJson, aiStatus, DATA_ONLY_RULE, type AIResult } from "./provider";
 import { inferCategoryFromDescription, ATTRIBUTE_LABELS, type AttributeKey } from "../catalog/categories";
 import { isFastenerCategory, missingFastenerFields, parseFastenerSpec } from "../fasteners/spec";
 import {
@@ -55,6 +55,21 @@ export type ExtractionInput = {
   documents: SourceDocument[];
 };
 
+/**
+ * What actually happened on the multimodal path. `attempted` is true whenever
+ * original page images/photo data were sent to a model; `succeeded` is true
+ * only when that image-bearing request returned a valid result. A text-only
+ * retry never turns a failed vision read into a success.
+ */
+export type VisionReadingStatus = {
+  attempted: boolean;
+  succeeded: boolean;
+  model: string | null;
+  imageCount: number;
+  /** Set only when the image-bearing request failed. */
+  error?: string;
+};
+
 export type ItemDraft = Omit<ExtractedItem, "industrialSpec"> & {
   clarificationQuestion: string | null;
   missingFields: string[];
@@ -85,6 +100,7 @@ function draftFor(input: {
   sourceRef: string;
   quote: string;
   partNumber?: string | null;
+  oldPartNumber?: string | null;
   manufacturer?: string | null;
   model?: string | null;
   compatibleEquipment?: string | null;
@@ -105,7 +121,9 @@ function draftFor(input: {
   }
   if (description.split(" ").length > 40) description = description.split(" ").slice(0, 40).join(" ");
 
-  const partNumber = input.partNumber?.trim().toUpperCase() || null;
+  // A part number written inside the row ("THREADED ROD PART NO: NT33008") is
+  // part of the product identity even when no separate column exists.
+  const partNumber = (input.partNumber?.trim() || partNumberIn(description))?.toUpperCase() || null;
   if (partNumber && !description.toLowerCase().includes(partNumber.toLowerCase())) {
     description = `${description} P/N: ${partNumber}`;
   } else if (partNumber && !/[a-z]{3,}/i.test(description)) {
@@ -118,6 +136,7 @@ function draftFor(input: {
   const attrs = extractAttributes(description);
   const otherSpecs: Record<string, string> = {};
   if (partNumber) otherSpecs.partNumber = partNumber;
+  if (input.oldPartNumber?.trim()) otherSpecs.oldPartNumber = input.oldPartNumber.trim().toUpperCase();
   if (input.manufacturer?.trim()) otherSpecs.manufacturer = input.manufacturer.trim();
   if (input.model?.trim()) otherSpecs.model = input.model.trim();
   if (input.compatibleEquipment?.trim()) otherSpecs.compatibleEquipment = input.compatibleEquipment.trim();
@@ -158,6 +177,7 @@ type TableColumn =
   | "sequence"
   | "description"
   | "partNumber"
+  | "oldPartNumber"
   | "quantity"
   | "unit"
   | "manufacturer"
@@ -180,6 +200,9 @@ function classifyTableHeader(value: string): TableColumn {
     return "description";
   }
   if (/^(?:model|model no|model number|type)$/.test(header)) return "model";
+  if (/^(?:old|previous|former)\s*(?:part|part no|part number|p\/n|pn|catalog no|catalogue no|cat no)$/.test(header)) {
+    return "oldPartNumber";
+  }
   if (/^(?:part|part no|part number|p\/n|pn|mfr part no|mfr p\/n|manufacturer part no|catalog no|catalogue no|cat no)$/.test(header)) {
     return "partNumber";
   }
@@ -194,8 +217,14 @@ function classifyTableHeader(value: string): TableColumn {
 }
 
 function parseQuantityCell(value: string): { quantity: number | null; unit: string | null } {
-  const match = value.match(/(\d{1,4}(?:[.,]\d+)?)/);
-  const quantity = match ? Number(match[1].replace(",", ".")) : null;
+  // "1,600" and "57,000" are thousands-separated integers, not 1.6 and 57.0.
+  const thousands = value.match(/\b\d{1,3}(?:[,\s]\d{3})+\b/)?.[0];
+  const match = value.match(/(\d+(?:[.,]\d+)?)/);
+  const quantity = thousands
+    ? Number(thousands.replace(/[,\s]/g, ""))
+    : match
+      ? Number(match[1].replace(/,/g, ""))
+      : null;
   const unit =
     value.match(/\b(each|kit|pcs|pc|pieces?|nos?|units?|sets?|box(?:es)?|rolls?|m|kg|l|drum|bag)\b/i)?.[1] ?? null;
   return { quantity: quantity != null && Number.isFinite(quantity) && quantity > 0 ? quantity : null, unit };
@@ -208,6 +237,14 @@ function partNumberIn(value: string): string | null {
     )?.[1] ??
     value.match(/\b\d{1,3}(?:-\d{2,6}){2,3}[A-Z]?\b/)?.[0] ??
     null
+  );
+}
+
+function oldPartNumberIn(value: string): string | null {
+  return (
+    value.match(
+      /\b(?:old|previous|former)\s*(?:p\/?n|part\s*(?:no\.?|number)|catalog(?:ue)?\s*(?:no\.?|number))\s*[:#-]?\s*([A-Z0-9][A-Z0-9./_-]{2,40})/i,
+    )?.[1] ?? null
   );
 }
 
@@ -233,6 +270,7 @@ export function tableItems(table: ExtractedTable, filename: string): ItemDraft[]
 
     let description = described ? pick("description") : "";
     const partNumber = pick("partNumber") || partNumberIn(rowText) || "";
+    const oldPartNumber = pick("oldPartNumber") || oldPartNumberIn(rowText) || "";
     if (!description) {
       // No usable header: the description is the longest cell that reads like
       // a product, never the row number or a bare quantity.
@@ -267,6 +305,7 @@ export function tableItems(table: ExtractedTable, filename: string): ItemDraft[]
       sourceRef,
       quote: rowText,
       partNumber,
+      oldPartNumber,
       manufacturer: pick("manufacturer"),
       model: pick("model"),
       compatibleEquipment: pick("compatibleEquipment"),
@@ -407,8 +446,15 @@ function parseLeadingQuantity(value: string): { quantity: number; unit: string |
   const leading = value.match(/^(\d[\d,\.]*)\s*(pieces?|pcs?|nos?|units?|sets?|kgs?|m|meters?|metres?|boxes?|box|rolls?|drums?|bags?|litres?|liters?|tonnes?|tons?)?\b[\s.:,\-��]*(.*)$/i);
   if (!leading) return null;
   const rest = leading[3].trim();
-  const firstWord = rest.split(/\s+/)[0]?.toLowerCase() ?? "";
+  const words = rest.split(/\s+/);
+  const firstWord = words[0]?.toLowerCase() ?? "";
   const looksLikeSize = /^(inch|inches|in|mm|dn|")$/.test(firstWord) || /^\d+\/\d+$/.test(firstWord);
+  // "3 METER LENGTH", "3000 mm length" and "3 m long" state a dimension, not
+  // a requested quantity of three units.
+  const isLengthPhrase =
+    /^(m|meter|meters|metre|metres|mm|cm)$/.test(firstWord) &&
+    /^(length|long)$/i.test(words[1] ?? "");
+  if (looksLikeSize || isLengthPhrase) return null;
   if (looksLikeSize) return null;
   const quantity = Number(leading[1].replace(/,/g, ""));
   if (!Number.isFinite(quantity) || quantity <= 0) return null;
@@ -518,9 +564,29 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
             grade: item.grade,
             standard: item.standard,
             rawText: item.description,
+            // A vision model may shorten the description. The structured words
+            // it recorded explicitly still carry the stated length and finish.
+            extraText: [
+              item.otherSpecs?.length,
+              item.otherSpecs?.threadLength,
+              item.otherSpecs?.finishWording,
+              item.otherSpecs?.note,
+            ]
+              .filter((value): value is string => Boolean(value && value.trim()))
+              .join(" "),
           }))
         : item.fastenerSpec,
     };
+
+    // A diameter may only be stated as "8 MM"; the validated fastener spec is
+    // then the canonical value for the line's size field.
+    if (
+      fastenerCategory &&
+      normalized.fastenerSpec?.diameter &&
+      !/\bM\s*\d/i.test(normalized.size ?? "")
+    ) {
+      normalized.size = normalized.fastenerSpec.diameter;
+    }
 
     // For fasteners only the structured requirements decide what is missing; stale
     // generic extraction labels must not linger once the field is known.
@@ -791,29 +857,52 @@ export type ExtractionOutput = {
   items: ItemDraft[];
   source: "ai" | "rule";
   aiError?: string;
+  /** Present when original document images were available for a vision read. */
+  vision?: VisionReadingStatus;
 };
 
 /** Bump when the prompt or the deterministic filters change. */
-export const EXTRACTION_PROMPT_VERSION = "2026-11-29.semantic.2";
+export const EXTRACTION_PROMPT_VERSION = "2026-11-30.multimodal.2";
 
 /**
- * Safe in-process cache. Keyed by the exact inputs and prompt version, so an
- * unchanged workbook or email is not sent to a paid model again during a retry
- * or a second queue attempt. Only successful AI results are cached.
+ * Safe in-process cache. Keyed by the exact inputs, image content fingerprints
+ * and prompt version, so an unchanged workbook or email is not sent to a paid
+ * model again during a retry or a second queue attempt.
+ *
+ * Only successful AI results are cached, and a degraded text-only fallback is
+ * never cached: a later attempt must be able to retry the image-aware read.
  */
 const extractionCache = new Map<string, ExtractionOutput>();
 const EXTRACTION_CACHE_LIMIT = 50;
+
+/**
+ * Images are hashed rather than embedded: a data URL is megabytes of base64 and
+ * would bloat the cache key. The digest still guarantees that two different
+ * images can never share one cached extraction.
+ */
+export function imageFingerprint(dataUrl: string): string {
+  return createHash("sha256").update(dataUrl).digest("hex");
+}
 
 function extractionCacheKey(input: ExtractionInput, options: { industrial?: boolean; secondPass?: boolean }): string {
   return createHash("sha256")
     .update(
       JSON.stringify([
         EXTRACTION_PROMPT_VERSION,
+        env.AI_MODEL,
+        env.AI_VISION_MODEL,
         options.industrial ? "industrial" : "general",
         options.secondPass ? "second" : "first",
         input.subject ?? "",
         input.text,
-        input.documents.map((doc) => [doc.filename, doc.kind, doc.text, doc.pages ?? [], doc.tables ?? []]),
+        input.documents.map((doc) => [
+          doc.filename,
+          doc.kind,
+          doc.text,
+          doc.pages ?? [],
+          doc.tables ?? [],
+          (doc.images ?? []).map(imageFingerprint),
+        ]),
       ]),
     )
     .digest("hex");
@@ -822,15 +911,21 @@ function extractionCacheKey(input: ExtractionInput, options: { industrial?: bool
 function readExtractionCache(key: string): ExtractionOutput | null {
   const hit = extractionCache.get(key);
   if (!hit) return null;
+  // A degraded result is not a reusable success.
+  if (hit.vision?.attempted && !hit.vision.succeeded) return null;
   return {
     ...hit,
     extraction: JSON.parse(JSON.stringify(hit.extraction)) as ExtractionResult,
     items: JSON.parse(JSON.stringify(hit.items)) as ItemDraft[],
+    vision: hit.vision ? { ...hit.vision } : undefined,
   };
 }
 
 function writeExtractionCache(key: string, output: ExtractionOutput): void {
   if (output.source !== "ai") return;
+  // Never cache a text-only fallback for an image-bearing document: the owner's
+  // retry must actually re-run vision instead of replaying the degraded result.
+  if (output.vision?.attempted && !output.vision.succeeded) return;
   if (extractionCache.size >= EXTRACTION_CACHE_LIMIT) {
     const oldest = extractionCache.keys().next().value;
     if (oldest) extractionCache.delete(oldest);
@@ -840,7 +935,7 @@ function writeExtractionCache(key: string, output: ExtractionOutput): void {
 
 export async function extractEnquiry(
   input: ExtractionInput,
-  options: { industrial?: boolean; allowAi?: boolean; secondPass?: boolean } = {},
+  options: { industrial?: boolean; allowAi?: boolean; secondPass?: boolean; force?: boolean } = {},
 ): Promise<ExtractionOutput> {
   const documents = input.documents;
   const deterministicContext = extractCustomerContext({
@@ -862,7 +957,8 @@ export async function extractEnquiry(
       }
     : null;
   const cacheKey = extractionCacheKey(input, options);
-  const cached = readExtractionCache(cacheKey);
+  // An explicit re-run must reach the provider (and the images) again.
+  const cached = options.force ? null : readExtractionCache(cacheKey);
   if (cached) return cached;
 
   const ruleRaw = ruleItemsFor(input);
@@ -892,6 +988,7 @@ export async function extractEnquiry(
       items: ruleItems,
       source: "rule",
       aiError: options.allowAi === false ? "AI disabled for this evaluation run." : aiStatus().reason,
+      vision: { attempted: false, succeeded: false, model: null, imageCount: 0 },
     };
     return output;
   }
@@ -917,6 +1014,10 @@ export async function extractEnquiry(
       "Segmentation rules: a greeting ('Hi', 'Dear supplier') is communication context, never a product. 'Please process this urgently' is an instruction. 'Need delivery within 3 days' is a requested delivery timeframe, not a product and not a supplier lead time. 'Please confirm availability' is communication context. Payment, validity, MOQ and shipping terms are commercial requirements. Signatures and disclaimers are not products. " +
       "A product requires evidence of an actual requested item: a product family noun (elbow, valve, flange, pipe, gasket, fastener, chemical, spare part, tool, etc.), a part number attached to a product, and normally a quantity. A standalone technical specification (for example 'ASTM A105, 0.5in, MS') is context, not a separate product. A product heading with specifications and quantity is one product. " +
       "Read the email body and every attachment together. Do not discard the body when an attachment exists: the body may contain products, urgency, delivery dates, certifications or shipping instructions, while the attachment may contain the item table. Genuine products in the body must still be extracted. " +
+      "Multimodal reading: when page images or photos are attached, interpret the image itself, not only the OCR text. Use the image for layout: which column is the quantity, how a description wraps across lines, where one row ends and the next begins, and which text is page furniture. Combine the image with the OCR text and the structured tables; they may disagree. " +
+      "Table rules: a column headed QTY/QUANTITY is the quantity. When no header is visible, the rightmost purely numeric column is normally the requested quantity. Never use a dimension such as '3 METER LENGTH', '8 MM', 'M10 x 3000mm' or a line/row number as the quantity. A cell such as '1,600' or '57,000' is the integer 1600 or 57000. A description wrapped over two lines is one product, not two. Rows with the same product family but different sizes are separate items and must not be merged. Ignore page numbers, watermarks such as 'Page 3 of 9' and repeated table headers. If the image and the text disagree on a quantity or size, keep the value visible in the image, record the conflict in notes and add the field to missingFields. " +
+      "Fastener rules: threaded rod, thread rod and all-thread rod; hex nut; flat washer; spring washer; and drop-in anchor are industrial fasteners. A clearly stated metric diameter such as '8 MM', '10 MM' or 'M8' is the nominal diameter and is written M8 or M10 in the size field, while '3 METER LENGTH' is a 3000 mm length in the structured length. Preserve manufacturer part numbers exactly (for example NT33008) in otherSpecs.partNumber. " +
+      "For every fastener row the description must be the customer's FULL wording for that row, never just the family name: include the part number label, the stated size, any stated length wording and any finish or note. Examples: 'THREADED ROD PART NO: NT33008 SIZE 8 MM 3 METER LENGTH' and 'MTC Threaded Rod EG Finish M10 x 3000mm CN'. Also copy a stated length into otherSpecs.length, a stated finish wording into otherSpecs.finishWording and a short note or country token such as CN into otherSpecs.note, exactly as written. Never invent material, property class, thread pitch, standard, finish or certification: when 'EG Finish' or 'CN' is stated, keep those words as source evidence instead of guessing a canonical meaning. " +
       "Deduplicate the same product repeated in the body, a pasted document and attachments. Do not merge genuinely separate row items whose quantities, specifications or source positions differ. " +
       "A table row is one product. Read its header to identify description, manufacturer, part number, model, quantity and unit columns. A sequence/serial/row-number column is not a quantity. Do not take the row number 1, 2, 3 as the requested quantity when a separate quantity column says 01 EACH or 01 KIT. " +
       "Industrial spares may be identified by a genuine multi-segment manufacturer part number such as 2-3-0700-755 or 3-2350-122 even when the description is technical (CPU board, analogue I/O module, controller board, analyser, gas chromatograph component). Extract these as products. Never treat an RFQ number, tender number, purchase-order number, serial number or e-mail reference as a product or part number. " +
@@ -929,16 +1030,37 @@ export async function extractEnquiry(
       `<email_subject>${(input.subject ?? "").slice(0, 500)}</email_subject>\n` +
       `<customer_message>\n${input.text.slice(0, 12000)}\n</customer_message>\n\n` +
       `<attachments>\n${documentBlock(documents)}\n</attachments>`,
-    maxTokens: 4000,
+    // A photographed 20-row RFQ with per-field evidence exceeds 4000 tokens;
+    // truncation produced invalid JSON and silently degraded to the text path.
+    maxTokens: 8000,
     model: images?.length ? visionModel : undefined,
     images,
     jobType: "extraction.enquiry",
   });
-  let ai = await completeJson(aiRequest(visionImages), AIExtractionResponseSchema);
-  if (!ai.ok && visionImages.length > 0) {
-    // Vision is best-effort: a model without image support still reads the text.
+  let vision: VisionReadingStatus = {
+    attempted: false,
+    succeeded: false,
+    model: null,
+    imageCount: visionImages.length,
+  };
+  let ai: AIResult<ExtractionResult>;
+  if (visionImages.length > 0) {
+    vision = { attempted: true, succeeded: false, model: visionModel, imageCount: visionImages.length };
+    ai = await completeJson(aiRequest(visionImages), AIExtractionResponseSchema);
+    if (ai.ok) {
+      vision.succeeded = true;
+    } else {
+      // Keep the reason, then read the text alone. The retry is recorded as a
+      // degraded read; it never becomes a claim that vision succeeded.
+      vision.error = ai.error;
+      ai = await completeJson(aiRequest(undefined), AIExtractionResponseSchema);
+    }
+  } else {
     ai = await completeJson(aiRequest(undefined), AIExtractionResponseSchema);
   }
+  const visionFailureNote = vision.attempted && !vision.succeeded
+    ? `The document images could not be read by the vision model (${vision.error ?? "unknown error"}). The text was read without them; compare the lines with the original attachment.`
+    : null;
 
   if (!ai.ok) {
     const output: ExtractionOutput = {
@@ -956,7 +1078,8 @@ export async function extractEnquiry(
       },
       items: ruleItems,
       source: "rule",
-      aiError: ai.error,
+      aiError: visionFailureNote ?? ai.error,
+      vision,
     };
     return output;
   }
@@ -979,7 +1102,8 @@ export async function extractEnquiry(
       },
       items: ruleItems,
       source: "rule",
-      aiError: "The AI returned no product lines; the built-in parser was used.",
+      aiError: visionFailureNote ?? "The AI returned no product lines; the built-in parser was used.",
+      vision,
     };
     return output;
   }
@@ -999,6 +1123,8 @@ export async function extractEnquiry(
     },
     items,
     source: "ai",
+    aiError: visionFailureNote ?? undefined,
+    vision,
   };
   writeExtractionCache(cacheKey, output);
   return output;

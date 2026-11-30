@@ -186,6 +186,7 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
       brand: item.brand,
       category: item.category,
       location,
+      fastenerSpec: parseFastenerSpecJson(item.fastenerSpecJson),
     },
     limits.maxSearchQueriesPerItem,
   );

@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import { env } from "../../env";
 import type { AdapterContext, AdapterResult, QueryRun, SearchAdapter, SourcingCandidate } from "../types";
 import { extractMoq, extractPriceFromText, extractSpecsFromText, extractLeadTimeDays } from "../extract";
+import { reserveResearchOperation, settleResearchReservation } from "../research/costs";
 
 type SearchHit = { title: string; url: string; snippet: string };
 
@@ -96,6 +98,13 @@ function isFallbackError(error: unknown): boolean {
 
 type Provider = { name: string; search: (query: string) => Promise<SearchHit[]> };
 
+class BudgetStopError extends Error {
+  constructor(readonly reason: string) {
+    super(reason);
+    this.name = "BudgetStopError";
+  }
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -104,12 +113,42 @@ function delay(ms: number): Promise<void> {
  * Bounded retry for transient provider failures. Auth/quota/rate-limit errors
  * are not retried here; they fall through to the next provider instead.
  */
-async function searchWithRetry(provider: Provider, query: string): Promise<SearchHit[]> {
+async function searchWithRetry(provider: Provider, query: string, context: AdapterContext): Promise<SearchHit[]> {
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    let reservationId: string | null = null;
     try {
-      return await provider.search(query);
+      if (context.researchBudget) {
+        const queryHash = createHash("sha256").update(query).digest("hex").slice(0, 20);
+        const grant = await reserveResearchOperation({
+          context: {
+            runId: context.researchBudget.runId,
+            operationKey: `${context.researchBudget.operationPrefix}:search:${provider.name}:${queryHash}:${attempt}`,
+            service: "SEARCH",
+          },
+          provider: provider.name,
+          components: [{ billingUnit: "REQUEST", units: 1 }],
+        });
+        if (!grant.allowed) throw new BudgetStopError(grant.reason);
+        reservationId = grant.reservationId;
+      }
+      const hits = await provider.search(query);
+      if (reservationId) {
+        await settleResearchReservation({
+          reservationId,
+          responseReceived: true,
+          actualComponents: [{ billingUnit: "REQUEST", units: 1 }],
+          usage: { query, resultCount: hits.length },
+        });
+      }
+      return hits;
     } catch (error) {
+      if (reservationId) {
+        // Errors may arrive after a metered provider accepted the request, so
+        // settle conservatively instead of releasing the full reservation.
+        await settleResearchReservation({ reservationId, responseReceived: true }).catch(() => undefined);
+      }
+      if (error instanceof BudgetStopError) throw error;
       lastError = error;
       const status = (error as { status?: number })?.status;
       const transient = status == null || status >= 500;
@@ -179,7 +218,6 @@ export const webSearchAdapter: SearchAdapter = {
     return "";
   },
   async search(queries: string[], context: AdapterContext): Promise<AdapterResult> {
-    void context;
     const chain = getProviderChain();
     if (chain.length === 0) {
       return {
@@ -196,10 +234,10 @@ export const webSearchAdapter: SearchAdapter = {
     const runs: QueryRun[] = [];
     const seenUrls = new Set<string>();
     const triedProviders: string[] = [];
-    const usedProviders: string[] = [];
     const fallbackNotes: string[] = [];
     let successfulQueries = 0;
     let failedQueries = 0;
+    let budgetStopped = false;
 
     for (const provider of chain) {
       triedProviders.push(provider.name);
@@ -210,7 +248,7 @@ export const webSearchAdapter: SearchAdapter = {
       for (let index = 0; index < queries.length; index += 1) {
         const query = queries[index];
         try {
-          const hits = await searchWithRetry(provider, query);
+          const hits = await searchWithRetry(provider, query, context);
           successfulQueries += 1;
           providerRuns.push({ query, status: "OK", resultCount: hits.length });
           for (const hit of hits) {
@@ -236,6 +274,14 @@ export const webSearchAdapter: SearchAdapter = {
             });
           }
         } catch (error) {
+          if (error instanceof BudgetStopError) {
+            budgetStopped = true;
+            providerRuns.push({ query, status: "SKIPPED", resultCount: 0, error: error.reason });
+            for (const remaining of queries.slice(index + 1)) {
+              providerRuns.push({ query: remaining, status: "SKIPPED", resultCount: 0, error: "Research budget stopped before this provider call." });
+            }
+            break;
+          }
           failedQueries += 1;
           const status = (error as { status?: number })?.status;
           providerRuns.push({
@@ -265,6 +311,8 @@ export const webSearchAdapter: SearchAdapter = {
 
       runs.push(...providerRuns);
 
+      if (budgetStopped) break;
+
       if (providerCandidates.length > 0) {
         // Keep what this provider actually returned, even if it failed part-way.
         for (const candidate of providerCandidates) {
@@ -272,7 +320,6 @@ export const webSearchAdapter: SearchAdapter = {
           if (candidate.sourceUrl) seenUrls.add(candidate.sourceUrl);
           candidates.push(candidate);
         }
-        usedProviders.push(provider.name);
         break;
       }
       // A successful response with zero usable results must not stop the
@@ -305,6 +352,7 @@ export const webSearchAdapter: SearchAdapter = {
       queries: runs,
       candidates,
       note,
+      budgetStopped,
     };
   },
 };

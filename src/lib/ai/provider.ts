@@ -2,6 +2,11 @@ import { z } from "zod";
 import { env } from "../env";
 import { recordAiUsage, estimateAiCostUsd } from "./usage";
 import { aiBudgetStatus } from "../limits";
+import {
+  reserveResearchOperation,
+  settleResearchReservation,
+  type ResearchBudgetContext,
+} from "../sourcing/research/costs";
 
 /**
  * Provider abstraction: the procurement engine never talks to a model vendor
@@ -41,7 +46,16 @@ type ChatOptions = {
   /** Stable label used in the usage report, e.g. extraction/classification. */
   jobType?: string;
   enquiryId?: string | null;
+  /** Deep Research supplies this so paid calls are reserved before fetch(). */
+  researchBudget?: ResearchBudgetContext;
 };
+
+class ResearchBudgetBlockedError extends Error {
+  constructor(readonly reason: string) {
+    super(reason);
+    this.name = "ResearchBudgetBlockedError";
+  }
+}
 
 function stripFences(content: string): string {
   const fenced = content.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -71,6 +85,8 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 45_000);
+  const attemptReservations = new Map<Response, string>();
+  let attempt = 0;
   try {
     const buildBody = (includeResponseFormat: boolean) => ({
     model: options.model || env.AI_MODEL,
@@ -91,16 +107,74 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
     ],
   });
 
-  const doFetch = (includeResponseFormat: boolean) =>
-    fetch(`${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${env.AI_API_KEY}`,
-      },
-      body: JSON.stringify(buildBody(includeResponseFormat)),
-      signal: controller.signal,
-    });
+  const doFetch = async (includeResponseFormat: boolean, reservationOverride?: string | null) => {
+    let reservationId: string | null = reservationOverride ?? null;
+    if (!reservationId && options.researchBudget) {
+      const model = options.model || env.AI_MODEL;
+      const promptChars = options.system.length + options.user.length;
+      const grant = await reserveResearchOperation({
+        context: {
+          ...options.researchBudget,
+          operationKey: `${options.researchBudget.operationKey}:attempt-${attempt++}`,
+          service: options.images?.length ? "VISION" : options.researchBudget.service,
+        },
+        provider: env.AI_PROVIDER,
+        model,
+        // Char-to-token is deliberately conservative (2 chars per token plus a
+        // fixed prompt overhead). Arabic and CJK tokenise far denser than
+        // English, so a 3:1 estimate could authorize less than the real call.
+        // Provider usage settles the reservation and releases the headroom.
+        components: [
+          { billingUnit: "INPUT_TOKEN", units: Math.ceil(promptChars / 2) + 128 },
+          { billingUnit: "OUTPUT_TOKEN", units: Math.max(0, options.maxTokens ?? 2000) },
+          ...(options.images?.length ? [{ billingUnit: "IMAGE" as const, units: options.images.length }] : []),
+        ],
+      });
+      if (!grant.allowed) throw new ResearchBudgetBlockedError(grant.reason);
+      reservationId = grant.reservationId;
+    }
+    try {
+      const response = await fetch(`${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${env.AI_API_KEY}`,
+        },
+        body: JSON.stringify(buildBody(includeResponseFormat)),
+        signal: controller.signal,
+      });
+      if (reservationId) attemptReservations.set(response, reservationId);
+      return response;
+    } catch (error) {
+      // A transport failure can happen after the provider accepted a request.
+      // Retain the conservative maximum; it is safer than silently releasing it.
+      if (reservationId) {
+        await settleResearchReservation({ reservationId, responseReceived: true }).catch(() => undefined);
+      }
+      throw error;
+    }
+  };
+
+  const settleResponse = async (
+    response: Response,
+    usage?: { inputTokens: number; outputTokens: number },
+  ) => {
+    const reservationId = attemptReservations.get(response);
+    if (!reservationId) return;
+    attemptReservations.delete(response);
+    await settleResearchReservation({
+      reservationId,
+      responseReceived: true,
+      actualComponents: usage
+        ? [
+            { billingUnit: "INPUT_TOKEN", units: usage.inputTokens },
+            { billingUnit: "OUTPUT_TOKEN", units: usage.outputTokens },
+            ...(options.images?.length ? [{ billingUnit: "IMAGE" as const, units: options.images.length }] : []),
+          ]
+        : undefined,
+      usage: usage ?? {},
+    }).catch(() => undefined);
+  };
 
   let response = await doFetch(true);
 
@@ -109,24 +183,33 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
   if (!response.ok && response.status === 400) {
     const peek = await response.text().catch(() => "");
     if (/response_format|json_object|unsupported/i.test(peek)) {
-      response = await doFetch(false);
+      // The rejected attempt and the retry are one logical call. Reuse its
+      // reservation and settle once from the successful response, rather than
+      // charging the maximum reservation twice for a rejected request.
+      const retryReservation = attemptReservations.get(response) ?? null;
+      if (retryReservation) attemptReservations.delete(response);
+      response = await doFetch(false, retryReservation);
     } else {
+      await settleResponse(response);
       return { ok: false, error: `AI provider returned 400. ${sanitize(peek).slice(0, 300)}` };
     }
   }
 
   if (!response.ok) {
     const detail = await response.text().catch(() => "");
+    await settleResponse(response);
     return { ok: false, error: `AI provider returned ${response.status}. ${sanitize(detail).slice(0, 300)}` };
   }
 
     const payload = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
+      choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
       model?: string;
       usage?: { prompt_tokens?: number; completion_tokens?: number };
     };
+    const finishReason = payload.choices?.[0]?.finish_reason ?? null;
     const inputTokens = Math.max(0, Number(payload.usage?.prompt_tokens ?? 0));
     const outputTokens = Math.max(0, Number(payload.usage?.completion_tokens ?? 0));
+    await settleResponse(response, payload.usage ? { inputTokens, outputTokens } : undefined);
     const responseModel = payload.model ?? options.model ?? env.AI_MODEL;
     const content = payload.choices?.[0]?.message?.content;
     if (!content) return { ok: false, error: "AI provider returned an empty response." };
@@ -135,7 +218,13 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
     try {
       parsed = JSON.parse(stripFences(content));
     } catch {
-      return { ok: false, error: "AI response was not valid JSON." };
+      return {
+        ok: false,
+        error:
+          finishReason === "length"
+            ? "AI response was not valid JSON because the output was truncated at the token limit. Reduce the requested output or raise maxTokens."
+            : `AI response was not valid JSON${finishReason ? ` (finish_reason: ${finishReason})` : ""}.`,
+      };
     }
 
     const validated = schema.safeParse(parsed);
@@ -177,9 +266,19 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
       usage: { inputTokens, outputTokens, model: responseModel },
     };
   } catch (error) {
+    if (error instanceof ResearchBudgetBlockedError) {
+      return { ok: false, budgetBlocked: true, error: error.reason };
+    }
     const message = error instanceof Error ? error.message : "Unknown AI error";
     return { ok: false, error: controller.signal.aborted ? "AI request timed out." : message };
   } finally {
+    // JSON/schema failures after a provider response still retain a
+    // conservative settled amount rather than leaking a live reservation.
+    await Promise.all(
+      [...attemptReservations.values()].map((reservationId) =>
+        settleResearchReservation({ reservationId, responseReceived: true }).catch(() => undefined),
+      ),
+    );
     clearTimeout(timeout);
   }
 }

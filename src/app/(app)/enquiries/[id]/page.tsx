@@ -9,7 +9,6 @@ import { INDUSTRIAL_SCHEMAS, parseIndustrialSpecJson } from "@/lib/catalog/indus
 import {
   ENQUIRY_STATUS_LABELS,
   INVENTORY_STATUS_LABELS,
-  MATCH_STATUS_LABELS,
   SOURCING_STATUS_LABELS,
   CLASSIFICATIONS,
   label,
@@ -76,9 +75,6 @@ export default async function EnquiryDetailPage({
   const documentSummary = documentPackage
     ? parseJson<DocumentPackageSummary | null>(documentPackage.summaryJson, null)
     : null;
-
-  const supplierNames = await db.supplier.findMany({ select: { id: true, name: true } });
-  const supplierById = new Map(supplierNames.map((supplier) => [supplier.id, supplier.name]));
 
   const customerInstructions = parseJson<string[]>(enquiry.customerInstructionsJson ?? "[]", []);
   const approvedCount = enquiry.items.filter((item) => item.approvedOfferId).length;
@@ -617,7 +613,6 @@ export default async function EnquiryDetailPage({
                       </div>
                       {attachment.mimeType.startsWith("image/") ? (
                         <a href={`/api/files/${attachment.id}`} target="_blank" rel="noreferrer" className="mt-2 block">
-                          {/* eslint-disable-next-line @next/next/no-img-element */}
                           <img
                             src={`/api/files/${attachment.id}`}
                             alt={`Attachment ${attachment.filename}`}

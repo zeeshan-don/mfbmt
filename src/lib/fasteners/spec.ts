@@ -158,12 +158,25 @@ export function parseMetricDiameter(raw: string | null | undefined): number | nu
   return match ? Number(match[1]) : null;
 }
 
-/** Canonical diameter token: M10 stays M10, 3/8" becomes 3/8. */
+/**
+ * Canonical diameter token: M10 stays M10, 3/8" becomes 3/8, and an explicit
+ * metric millimetre diameter ("8 MM", "10mm") becomes M8/M10.
+ *
+ * A bare millimetre value is only treated as a diameter when it is a plausible
+ * fastener diameter. A 3000 mm rod length must never become "M3000".
+ */
 export function normalizeDiameter(raw: string | null | undefined): { diameter: string | null; system: "METRIC" | "IMPERIAL" | null } {
   if (!raw) return { diameter: null, system: null };
   const text = raw.trim().replace(/[“”"]/g, '"');
   const metric = text.match(/\bM\s*(\d+(?:\.\d+)?)\b/i);
   if (metric) return { diameter: `M${Number(metric[1])}`, system: "METRIC" };
+  const millimetres = text.match(/\b(\d{1,3}(?:\.\d+)?)\s*mm\b/i);
+  if (millimetres) {
+    const value = Number(millimetres[1]);
+    if (Number.isFinite(value) && value > 0 && value <= 150) {
+      return { diameter: `M${Number(value)}`, system: "METRIC" };
+    }
+  }
   const imperial = text.match(/\b(\d+\s+\d+\/\d+|\d+\/\d+|\d+\.\d+|\d+)\s*(?:in\b|inch(?:es)?\b|")/i);
   if (imperial) return { diameter: imperial[1].replace(/\s+/g, " "), system: "IMPERIAL" };
   const bareFraction = text.match(/^\s*(\d+\/\d+)\s*$/);
@@ -193,13 +206,15 @@ export function normalizeThreadSeriesValue(value: string | null | undefined): Th
 
 function parseFastenerType(text: string): FastenerType | null {
   const t = text.toLowerCase();
+  // Threaded rod is its own family: "rod", "bar" and "all-thread" never mean a
+  // hex bolt, and the rod wording must be matched before the generic screw rule.
+  if (/\b(?:threaded|thread|all[\s-]*thread)\s*(?:rods?|bars?)\b|\ball[\s-]*thread\b/.test(t)) return "THREADED_ROD";
   if (/\bu[\s-]*bolts?\b/.test(t)) return "U_BOLT";
   // "Stud bolt" is a stud assembly, not a hex bolt; check the specific type first.
   if (/\bstud\s*bolts?\b|\bstuds?\b/.test(t)) return "STUD";
   if (/\bsocket\s*(?:head)?\s*cap\s*screws?\b|\bsocket\s*head\s*screws?\b/.test(t)) return "SOCKET_HEAD_CAP_SCREW";
   if (/\bhex\s*(?:head)?\s*bolts?\b|\bhex\s*head\s*screws?\b|\bbolts?\b/.test(t)) return "HEX_BOLT";
   if (/\bmachine\s*screws?\b/.test(t)) return "MACHINE_SCREW";
-  if (/\bthreaded\s*rods?\b|\bthread\s*rods?\b|\ball\s*thread\b/.test(t)) return "THREADED_ROD";
   if (/\block\s*nuts?\b|\bnyloc\b|\bnylon\s*insert\s*nuts?\b/.test(t)) return "LOCK_NUT";
   if (/\bhex\s*nuts?\b|\bnuts?\b/.test(t)) return "HEX_NUT";
   if (/\bspring\s*washers?\b|\bwave\s*washers?\b/.test(t)) return "SPRING_WASHER";
@@ -273,11 +288,13 @@ export function parseFastenerSpec(input: {
   grade?: string | null;
   standard?: string | null;
   rawText?: string | null;
+  /** Additional stated wording (e.g. otherSpecs.length) used only for parsing. */
+  extraText?: string | null;
   packMultiple?: number | null;
   packagingUnit?: string | null;
 }): FastenerSpec {
   const description = input.description ?? "";
-  const combined = [description, input.size, input.material, input.grade, input.standard]
+  const combined = [description, input.extraText, input.size, input.material, input.grade, input.standard]
     .filter(Boolean)
     .join(" ")
     .replace(/\s+/g, " ")

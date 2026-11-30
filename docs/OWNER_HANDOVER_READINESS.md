@@ -167,3 +167,7 @@ No mock was substituted, and nothing is reported as passing.
 5. Authorise the one paid AI verification call and name its cost ceiling.
 6. Push the commits (nothing is pushed) and deploy Preview from the approved branch.
 7. Then the commercial run can start; until then it stays `NOT_RUN`.
+
+# Current checkpoint — 29 November 2026
+
+This handover is **not accepted**. The current working tree adds structured HTML-table preservation for supplier replies and customer acceptance, OEM part-number-first research and a finite AED 25 research default. `npx prisma validate`, typecheck and lint pass locally. Database-backed regression, build and live browser acceptance remain unverified because the isolated PostgreSQL service is down, Windows denied writes to the existing `.next` cache, and staging mailboxes/providers are still unavailable. See `MFBMT_DEEP_WORKFLOW_AUDIT.md` and `STATUS.md` for the authoritative limitations.

@@ -33,7 +33,8 @@ describe("QStash authorization", () => {
 
   it("rejects a request with an invalid signature", async () => {
     const { Receiver } = await import("@upstash/qstash");
-    (Receiver as any).mockImplementationOnce(() => ({
+    const mockedReceiver = Receiver as unknown as { mockImplementationOnce: (impl: () => unknown) => void };
+    mockedReceiver.mockImplementationOnce(() => ({
       verify: vi.fn().mockRejectedValue(new Error("bad signature")),
     }));
     const req = new Request("http://localhost:3000/api/cron/process-jobs", {

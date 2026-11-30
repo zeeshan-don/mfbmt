@@ -2,12 +2,13 @@ import { env, integrationEnv } from "../env";
 import { getIntegration, saveIntegration } from "./store";
 import { testWhatsAppConnection } from "./whatsapp";
 import { activeEmailProvider, testEmailConnection } from "../email/send";
-import { aiStatus, completeJson } from "../ai/provider";
+import { aiStatus } from "../ai/provider";
 import { getSearchAdapters } from "../sourcing/registry";
 import { getRate } from "../costing/fx";
 import { storageDriver, storageReadiness, testStorage } from "../storage";
-import { AIExtractionResponseSchema } from "../validation/extraction";
 import { integrationKeys, type IntegrationKey } from "../constants";
+import { runAiCapabilityDiagnostic } from "./aiCapability";
+import { getOrgLimits } from "../limits";
 
 /**
  * Organization-scoped integration diagnostics.
@@ -82,9 +83,12 @@ function configuredState(key: IntegrationKey): { configured: boolean; detail: st
       };
     case "AI_PROVIDER": {
       const status = aiStatus();
+      const visionModel = env.AI_VISION_MODEL.trim();
       return {
         configured: status.configured,
-        detail: status.configured ? `Provider ${env.AI_PROVIDER} · model ${env.AI_MODEL}.` : (status.reason ?? "AI is not configured."),
+        detail: status.configured
+          ? `Provider ${env.AI_PROVIDER} · text model ${env.AI_MODEL} · vision model ${visionModel || `${env.AI_MODEL} (AI_VISION_MODEL is blank)`}. Image reading is only reported after a live vision check.`
+          : (status.reason ?? "AI is not configured."),
         remediation: status.configured ? null : "Set AI_PROVIDER, AI_API_KEY and AI_MODEL, then run a live check.",
       };
     }
@@ -237,28 +241,26 @@ export async function runIntegrationDiagnostic(key: IntegrationKey): Promise<Liv
         return { ok: result.ok, status, detail: result.detail, liveRequest: true };
       }
       case "AI_PROVIDER": {
-        if (!aiStatus().configured) {
-          return { ok: false, status: "NOT_CONFIGURED", detail: aiStatus().reason ?? "AI is not configured.", liveRequest: false };
-        }
-        const result = await completeJson(
-          {
-            system:
-              'Return JSON only: {"isRfq":true,"classification":"RFQ","classificationConfidence":1,"classificationReason":"diagnostic","items":[],"unreadableParts":[]}',
-            user: "Connection diagnostic. Reply with the JSON shape above. Do not add any other text.",
-            maxTokens: 300,
-          },
-          AIExtractionResponseSchema,
-        );
+        // Text and vision are tested separately with a synthetic image fixture.
+        // A text completion alone never marks image reading as verified.
+        const capability = await runAiCapabilityDiagnostic();
+        const ok = capability.status === "CONNECTED";
         await saveIntegration({
           key,
-          status: result.ok ? "CONNECTED" : "NEEDS_ATTENTION",
-          lastError: result.ok ? null : result.error,
-          markSuccess: result.ok,
+          status: ok ? "CONNECTED" : "NEEDS_ATTENTION",
+          config: {
+            textCapability: capability.text.ok,
+            visionCapability: capability.vision.ok,
+            visionModel: capability.vision.model,
+            dedicatedVisionModel: capability.vision.dedicated,
+          },
+          lastError: ok ? null : capability.detail,
+          markSuccess: ok,
         });
         return {
-          ok: result.ok,
-          status: result.ok ? "CONNECTED" : "NEEDS_ATTENTION",
-          detail: result.ok ? `${env.AI_PROVIDER} · ${env.AI_MODEL} answered a minimal structured request.` : result.error,
+          ok,
+          status: ok ? "CONNECTED" : "NEEDS_ATTENTION",
+          detail: capability.detail,
           liveRequest: true,
         };
       }
@@ -269,6 +271,23 @@ export async function runIntegrationDiagnostic(key: IntegrationKey): Promise<Liv
             ok: false,
             status: "NOT_CONFIGURED",
             detail: adapter?.unavailableReason?.() ?? "Web search is not configured.",
+            liveRequest: false,
+          };
+        }
+        // A key is not proof that searching works, and a working provider is
+        // not proof that this organization may search. Check both explicitly.
+        const limits = await getOrgLimits();
+        if (!limits.webSearchEnabled) {
+          await saveIntegration({
+            key,
+            status: "NEEDS_ATTENTION",
+            lastError: "Public web search is turned off in this organization's limits.",
+          });
+          return {
+            ok: false,
+            status: "NEEDS_ATTENTION",
+            detail:
+              "Public web search is turned off in this organization's limits. Enable it in Settings before sourcing from the web.",
             liveRequest: false,
           };
         }

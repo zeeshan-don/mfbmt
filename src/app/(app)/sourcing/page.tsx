@@ -2,7 +2,7 @@ import Link from "next/link";
 import { db } from "@/lib/db";
 import { requirePermission, canSeeSupplierCosts } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
-import { MATCH_STATUS_LABELS, SOURCING_STATUS_LABELS, label } from "@/lib/constants";
+import { SOURCING_STATUS_LABELS, label } from "@/lib/constants";
 import { formatMoney, timeAgo, truncate } from "@/lib/format";
 import { Badge, ButtonLink, Card, CardHeader, DataTable, EmptyState, PageHeader, Td, Th, statusTone } from "@/components/ui";
 import { MessageSquare, Radar } from "lucide-react";

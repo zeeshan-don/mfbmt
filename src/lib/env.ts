@@ -114,7 +114,7 @@ const schema = z.object({
   DEEP_RESEARCH_MAX_CONCURRENT_PAGES: z.coerce.number().default(3),
   DEEP_RESEARCH_MAX_FOLLOWUP_AI_PASSES: z.coerce.number().default(1),
   DEEP_RESEARCH_MAX_AI_CALLS: z.coerce.number().default(12),
-  DEEP_RESEARCH_BUDGET_AED: z.coerce.number().default(0),
+  DEEP_RESEARCH_BUDGET_AED: z.coerce.number().default(25),
   DEEP_RESEARCH_MAX_PAGE_BYTES: z.coerce.number().default(750_000),
   DEEP_RESEARCH_REQUEST_TIMEOUT_MS: z.coerce.number().default(12_000),
   SUPPLIER_DAILY_SEND_LIMIT: z.coerce.number().default(20),

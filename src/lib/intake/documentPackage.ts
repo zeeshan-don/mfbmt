@@ -28,7 +28,27 @@ export type { DocumentPackageSummary } from "./documentIntelligence";
  * from being processed or the original files from being retained.
  */
 
-export const DOCUMENT_PARSER_VERSION = "2026-11-25.document-intelligence.1";
+export const DOCUMENT_PARSER_VERSION = "2026-11-30.document-intelligence.2";
+
+/**
+ * Formats whose vision input is a page render or the photo itself. These images
+ * are intentionally transient: they are never written to the database, so a
+ * stored analysis cannot carry them into a later extraction.
+ */
+const VISION_TRANSIENT_FORMATS: DocumentFormatId[] = [
+  "PDF",
+  "JPEG",
+  "PNG",
+  "WEBP",
+  "HEIC",
+  "TIFF",
+  "BMP",
+  "GIF",
+];
+
+export function visionImagesAreTransient(format: DocumentFormatId): boolean {
+  return VISION_TRANSIENT_FORMATS.includes(format);
+}
 
 export type PackageAttachment = {
   id: string;
@@ -47,6 +67,11 @@ export type ProcessDocumentPackageInput = {
   attachments?: PackageAttachment[];
   /** Explicit owner request: re-read files even when a prior result exists. */
   force?: boolean;
+  /**
+   * Rebuild transient vision images from the private stored attachment instead
+   * of reusing a text/tables-only cached analysis. Never persists base64.
+   */
+  rehydrateImages?: boolean;
 };
 
 export type ProcessedPackageDocument = {
@@ -92,9 +117,12 @@ function storedAnalysis(attachment: {
   qualityJson: string | null;
   tablesJson: string | null;
   metadataJson: string | null;
-}): AnalyzedDocument | null {
+}, options: { requireImages?: boolean } = {}): AnalyzedDocument | null {
   if (!attachment.textExtract && !attachment.tablesJson && !attachment.qualityJson) return null;
   const format = (attachment.detectedFormat ?? "UNKNOWN") as DocumentFormatId;
+  // A cached row restores text and tables only. When the caller needs vision,
+  // the original file must be re-read so page renders/photos exist again.
+  if (options.requireImages && visionImagesAreTransient(format)) return null;
   const metadata = parseJson<Record<string, unknown>>(attachment.metadataJson ?? "{}", {});
   const detection = detectionFromStored(format, metadata);
   const quality = parseJson<DocumentQuality>(attachment.qualityJson ?? "null", {
@@ -282,7 +310,7 @@ export async function processDocumentPackage(
     });
     const cached =
       existing && !input.force && existing.parserVersion === DOCUMENT_PARSER_VERSION
-        ? storedAnalysis(existing)
+        ? storedAnalysis(existing, { requireImages: input.rehydrateImages })
         : null;
 
     let analysis: AnalyzedDocument;

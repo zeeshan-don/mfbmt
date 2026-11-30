@@ -1,5 +1,7 @@
+// Keep this default identical to tests/global-setup.ts. A mismatch migrates
+// one PostgreSQL instance and then runs the suite against another.
 process.env.DATABASE_URL =
-  process.env.TEST_DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:5432/mfbmt_test?schema=public";
+  process.env.TEST_DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:5443/mfbmt_test?schema=public";
 (process.env as Record<string, string>).NODE_ENV = "test";
 process.env.AUTH_SECRET = "test-secret-value-not-for-production";
 process.env.CREDENTIAL_ENCRYPTION_KEY = "test-encryption-key-not-for-production";

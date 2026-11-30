@@ -1,4 +1,5 @@
 import { db } from "./db";
+import { env } from "./env";
 import { getCurrentOrganization } from "./organization";
 import { getSettingJson, setSettingJson } from "./settings";
 import { getRate } from "./costing/fx";
@@ -104,9 +105,14 @@ export async function aiBudgetStatus(limit?: OrgLimits): Promise<{
   });
   const usd = sum._sum.estimatedCostUsd ?? 0;
   const rate = await getRate("USD", "AED").catch(() => null);
-  const spentAed = rate ? usd * rate.rate : null;
+  // An unvalued budget must never fail open. Use the explicitly configured
+  // USD/AED peg when live FX is unavailable; if even that is unset, block and
+  // report it rather than allowing unbounded spending.
+  const fallbackRate = Number.isFinite(env.FIXED_USD_AED) && env.FIXED_USD_AED > 0 ? env.FIXED_USD_AED : null;
+  const effectiveRate = rate?.rate ?? fallbackRate;
+  const spentAed = effectiveRate == null ? null : usd * effectiveRate;
   if (spentAed == null) {
-    return { allowed: true, spentAed: null, budgetAed: limits.monthlyAiBudgetAed, warning: "NONE" };
+    return { allowed: false, spentAed: null, budgetAed: limits.monthlyAiBudgetAed, warning: "100" };
   }
   const warning = spentAed >= limits.monthlyAiBudgetAed ? "100" : spentAed >= limits.monthlyAiBudgetAed * 0.8 ? "80" : "NONE";
   return {

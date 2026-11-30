@@ -1,4 +1,9 @@
 import { expandAbbreviations, sizeToMm } from "../catalog/normalize";
+import {
+  FINISH_LABELS,
+  THREAD_LABELS,
+  type FastenerSpec,
+} from "../fasteners/spec";
 
 export type QueryInput = {
   description: string;
@@ -11,14 +16,36 @@ export type QueryInput = {
   brand?: string | null;
   category?: string | null;
   location?: string | null;
+  /** Structured fastener specification, when the line is a fastener. */
+  fastenerSpec?: FastenerSpec | null;
 };
 
 /**
  * Product-family synonyms. They make a search specific enough to reach real
  * suppliers without dropping the size, material, grade, schedule, pressure
  * class or standard the customer actually requested.
+ *
+ * Order matters: the first match wins, so the narrower fastener families come
+ * before the generic nut/washer entries.
  */
 const FAMILY_SYNONYMS: Array<{ match: RegExp; terms: string[] }> = [
+  {
+    match: /\b(?:threaded|thread|all[\s-]*thread)\s*(?:rods?|bars?)\b/i,
+    terms: ["threaded rod", "thread rod", "all thread rod"],
+  },
+  {
+    match: /\bdrop[\s-]*in\s*anchors?\b/i,
+    terms: ["drop-in anchor", "drop in anchor", "concrete anchor"],
+  },
+  {
+    match: /\bspring\s*washers?\b/i,
+    terms: ["spring washer", "disc spring washer"],
+  },
+  {
+    match: /\bflat\s*washers?\b|\bplain\s*washers?\b/i,
+    terms: ["flat washer", "plain washer"],
+  },
+  { match: /\bhex\s*nuts?\b/i, terms: ["hex nut", "hexagon nut"] },
   { match: /\belbows?\b/i, terms: ["elbow", "long radius elbow", "butt weld elbow"] },
   { match: /\btees?\b/i, terms: ["tee", "equal tee", "butt weld tee"] },
   { match: /\breducers?\b/i, terms: ["reducer", "concentric reducer"] },
@@ -50,25 +77,48 @@ function dedupeWords(value: string): string {
   return words.join(" ");
 }
 
+/**
+ * The structured fastener attributes are part of the requirement, so they stay
+ * in every query. They are only added when the extraction actually recorded
+ * them: a missing pitch or finish is never invented for the search.
+ */
+function fastenerWords(spec: FastenerSpec | null | undefined): string[] {
+  if (!spec) return [];
+  return [
+    spec.diameter,
+    spec.lengthMm != null ? `${spec.lengthMm}mm` : null,
+    spec.threadSeries ? THREAD_LABELS[spec.threadSeries] : null,
+    spec.pitchMm != null ? `${spec.pitchMm}mm pitch` : null,
+    spec.propertyClass,
+    spec.finish ? FINISH_LABELS[spec.finish] : null,
+  ].filter((value): value is string => Boolean(value && value.trim()));
+}
+
 function specWords(item: QueryInput): string {
   return [
     item.size,
+    ...fastenerWords(item.fastenerSpec),
     item.material,
+    item.material ? null : item.fastenerSpec?.material,
     item.grade,
+    item.grade ? null : item.fastenerSpec?.propertyClass,
     item.schedule,
     item.pressureRating,
     item.standard,
+    item.standard ? null : item.fastenerSpec?.standard,
     item.brand,
   ]
     .filter((value): value is string => Boolean(value && value.trim()))
     .join(" ");
 }
 
-function synonymQuery(item: QueryInput): string | null {
+function synonymQueries(item: QueryInput): string[] {
   const text = `${item.description} ${item.category ?? ""}`;
   const family = FAMILY_SYNONYMS.find((entry) => entry.match.test(text));
-  if (!family) return null;
-  return dedupeWords([family.terms[0], specWords(item)].join(" "));
+  if (!family) return [];
+  return family.terms
+    .slice(0, 2)
+    .map((term) => dedupeWords([term, specWords(item)].join(" ")));
 }
 
 /**
@@ -83,8 +133,7 @@ export function buildSearchQueries(item: QueryInput, limit = 4): string[] {
   const expanded = expandAbbreviations(core);
   if (expanded !== core) queries.push(dedupeWords(expanded));
 
-  const focused = synonymQuery(item);
-  if (focused) queries.push(focused);
+  queries.push(...synonymQueries(item));
 
   // A unit conversion gives suppliers that list either inch or metric sizes a
   // chance to match, while the deterministic matcher still compares the value.

@@ -441,6 +441,7 @@ describe("customer purchase order comparison and conversion", () => {
       fromName: "Buyer",
       subject: `RE: Quotation ${fixture.quotation.quoteNumber} [QTN-${fixture.quotation.correlationToken}]`,
       body: "Please proceed with the order as quoted.",
+      bodyHtml: "<p>Please proceed with the order as quoted.</p><table><tr><th>Item</th><th>Qty</th><th>Unit price</th></tr><tr><td>Gate valve 2 inch SS316 Class 150</td><td>5</td><td>100.00</td></tr></table>",
     };
 
     const first = await ingestCustomerAcceptanceReply(input);
@@ -452,6 +453,10 @@ describe("customer purchase order comparison and conversion", () => {
     expect(review?.status).toBe("PENDING");
     expect(review?.quotationVersion).toBe(1);
     expect(review?.subject).toContain(fixture.quotation.quoteNumber);
+    const tables = JSON.parse(review?.bodyTablesJson ?? "[]") as Array<{ header: string[]; rows: Array<{ cells: string[] }> }>;
+    expect(tables).toHaveLength(1);
+    expect(tables[0].header).toEqual(["Item", "Qty", "Unit price"]);
+    expect(tables[0].rows[0].cells).toEqual(["Gate valve 2 inch SS316 Class 150", "5", "100.00"]);
     // AI is intentionally disabled in tests: the email and its correlation are
     // still retained, and the review is marked unreadable rather than guessed.
     const extraction = JSON.parse(review!.extractionJson) as { status: string };

@@ -2,7 +2,7 @@ import { db } from "@/lib/db";
 import { requirePermission } from "@/lib/auth";
 import { isStockStale } from "@/lib/inventory/matching";
 import { timeAgo } from "@/lib/format";
-import { Badge, Button, ButtonLink, Card, CardHeader, DataTable, EmptyState, Notice, PageHeader, Td, Th, inputClass, statusTone } from "@/components/ui";
+import { Badge, Button, ButtonLink, Card, CardHeader, DataTable, EmptyState, Notice, PageHeader, Td, Th, inputClass } from "@/components/ui";
 import { Boxes, Upload } from "lucide-react";
 import { adjustStockAction, createProductAction } from "@/app/actions/inventory";
 

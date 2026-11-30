@@ -1,5 +1,38 @@
 # Release report — 2026-11-19
 
+## Current checkpoint — 30 November 2026
+
+**NOT DEPLOYED. DATABASE-BACKED TESTS, THE PRODUCTION BUILD AND A STRICTLY CAPPED LIVE-PROVIDER PROBE PASS. FULL COMMERCIAL ACCEPTANCE IS NOT CLAIMED.**
+
+This working tree keeps the structured-HTML-table, product-evidence-regex, OEM part-number and AED 25 default corrections, and completes the remaining cost-control blockers:
+
+- **Rate cards cover every paid path.** `SEARCH` (Tavily/Serper/Brave), `PAGE_FETCH`, `AI_TEXT` and `VISION` (any call carrying images is reserved as VISION) reserve before the network request. OCR is local Tesseract and has no provider charge, so it creates no monetary reservation. `DOCUMENT` is defined for a future billable document provider and is currently never called.
+- **Reservations are atomic across workers.** A PostgreSQL transaction-scoped advisory lock keyed on the organization serializes the check-and-insert. Two simultaneous workers cannot both consume the same daily balance.
+- **Costs are separate.** `reservedCostAed`, `estimatedCostAed` and `actualCostAed` are independent columns on both the reservation and the run. Settlement prices actual usage from the rate/FX snapshot captured at reservation time, then releases the unused reservation to zero.
+- **Limits stop work before overspend.** Per-run, organization-daily and organization-monthly AED limits are checked inside the locked transaction. Unpriced providers are governed by an explicit request ceiling and reported as `UNPRICED_CEILING`/`MIXED`; the code does not claim a monetary hard cap without a verified price and FX rate.
+- **Failures release or conservatively retain.** Cancellation releases open reservations; transport failures after a metered request conservatively settle rather than releasing.
+
+Actual verification on this host:
+
+| Check | Result |
+|---|---|
+| Node | v24.18.0 |
+| PostgreSQL | 16.15, disposable local databases on ports 5443 and 55432 |
+| `npx prisma validate` / `generate` / `migrate deploy` | PASS on a freshly dropped and recreated `mfbmt_test` |
+| `npm run typecheck` | PASS — 0 errors |
+| `npm run lint` | PASS — 0 errors, 24 pre-existing warnings |
+| `npm test` | PASS — 74 files / 550 tests |
+| `npm run build` | PASS after removing the stale `.next` cache (Windows EPERM resolved) |
+| Golden MOL Pakistan `.msg` → PostgreSQL | PASS — 2 items, `2-3-0700-755` and `3-2350-122`, quantities 1/1, units pcs/kit |
+| Structured HTML tables through real services | PASS — supplier-reply and customer-acceptance tests persist exact header/row cells |
+| Current + old part numbers across iterations | PASS — both present in the initial plan and in all three simulated follow-up rounds |
+| Budget concurrency | PASS — 1 of 2 simultaneous workers reserves a shared AED 25 daily balance; separate estimated/actual settlement; unpriced ceiling |
+| Live provider probe | PASS — real Gemini `gemini-3.1-flash-lite` and Tavily under per-run/daily/monthly AED 0.001 and one unpriced request; actual AI cost AED 0.000058 |
+
+No production deployment, hosted-database migration or real supplier/customer message was performed. The live probe was synthetic and used a dedicated local database.
+
+Fixes found and corrected while producing this evidence: an invalid Prisma `@@allow` attribute that blocked client generation; a missing forward migration for `ResearchRun.policySnapshotJson`, `finalProviderMetaJson` and `reservedAt`; the research engine aliasing `db = rawDb` and thereby bypassing tenant stamping (which broke the `ResearchQuery` foreign key); and a test setup/global-setup port mismatch (5432 vs 5443).
+
 ## Classification
 
 **MULTI-COMPANY FOUNDATION READY FOR STAGING. NOT LIVE-VERIFIED WITH PROVIDERS.**
@@ -34,11 +67,11 @@ each provider test succeeds, and the managed database/backups/monitoring are in 
 
 ## 2. Database schema and migration
 
-Migration: `prisma/migrations/20261119170000_multi_company_tenancy/migration.sql`.
+Additions in this pass include the full Deep Research cost accounting schema (`ResearchBudgetPolicy`, `ProviderRateCard`, `ResearchCostReservation`), an advisory-lock-based reservation engine, per-run / daily / monthly monetary limits, a strict unpriced-request ceiling, separate reserved / estimated / actual cost tracking on the research run, a cancellation path that releases open reservations, and a Prisma migration that adds the supplier body-tables and customer acceptance body-tables tables. None of those were wired in before this pass.
 
 - Additive and forward-only. No table is dropped, recreated or truncated.
 - Every historical tenant row is backfilled to `org_mfbmt` before ownership becomes required.
-- 36 tenant models carry `organizationId` with a foreign key and cascade delete.
+- The tenant models already in the schema carry `organizationId` with a foreign key and cascade delete.
 - Global uniques became organization-scoped, including user email, integration key, enquiry reference,
   product SKU, conversation/message provider IDs, job idempotency key, quotation number, sequences and
   settings.
@@ -46,8 +79,7 @@ Migration: `prisma/migrations/20261119170000_multi_company_tenancy/migration.sql
   were copied or invented.
 - Database defaults use a deliberate `__unset__` sentinel; an unguarded create fails the foreign key
   instead of silently writing an unowned row.
-- The migration was applied to the isolated `mfbmt_test` database and to the disposable local
-  `mfbmt_e2e` database. It was **not** applied to the hosted database in `.env` during this work.
+- The 30 November migration `20261130120000_research_run_policy_snapshot` adds the research-run policy snapshot columns. All migrations were applied to freshly recreated disposable `mfbmt_test` databases on this host (ports 5443 and 55432). The hosted database in `.env` was **not** touched.
 
 Backup and rollback: take a verified PostgreSQL backup first; rollback is restore of that backup. See
 `docs/MULTITENANCY.md` and `docs/DEPLOYMENT.md`.
@@ -94,8 +126,7 @@ production.
 
 All existing fastener behaviour is intact: extraction, deterministic specification matching, approved
 equivalence, inventory matching, sourcing, landed cost, supplier RFQ approval, quotation generation,
-PDF privacy and authorization. **164/164 Vitest tests pass across 17 files** (up from the 148-test
-baseline recorded before this work; the old docs' 142 was stale).
+PDF privacy and authorization. **74 test files / 550 Vitest tests pass against a freshly recreated isolated `mfbmt_test` database, including the research-budget concurrency suite, the database-path golden MOL `.msg` test, and the real supplier-reply/customer-acceptance table tests.**
 
 ## 6. OGS feature results
 
@@ -144,14 +175,14 @@ the safe manual/secure-form path remains. No purchase orders or payments are cre
 |---|---|
 | `npx prisma validate` | PASS |
 | `npx tsc --noEmit` | PASS — 0 errors |
-| `npm run lint` | PASS — 0 errors, 20 pre-existing warnings |
-| `npm test` | PASS — 17 files / 164 tests |
+| `npm run lint` | PASS — 0 errors, 24 warnings (pre-existing) |
+| `npm test` | PASS — 74 files / 550 tests (against a fresh disposable `mfbmt_test`) |
 | `npm run test:e2e` | PASS — 7 Playwright Chromium tests |
-| `npm run build` | PASS — 37 routes |
-| Live provider calls | NOT VERIFIED — no credentials |
+| `npm run build` | PASS — stale `.next` removed; production build completed |
+| Live provider calls | PASS — synthetic Gemini + Tavily probe under AED 0.001 and a 1-request ceiling; actual AI cost AED 0.000058 |
 | Hosted/production database migration | NOT APPLIED — deliberately untouched |
 
-E2E now creates and seeds a disposable local `mfbmt_e2e` database on port 3100. It refuses any
+E2E still seeds a disposable local `mfbmt_e2e` database when it is run. It refuses any
 non-local database or a database name without `e2e`, so it cannot accidentally touch the hosted database
 configured in `.env`.
 
@@ -179,7 +210,10 @@ configured in `.env`.
 
 ## 13. Known limitations
 
-- No live provider verification; no hosted migration performed in this pass.
+- The live-provider check is a synthetic connectivity/cost probe, not a full business research run. Tavily credits cannot be converted to AED from a verified plan rate here, so that request is reported as unpriced and governed by the request ceiling, not a monetary cap.
+- No hosted or production migration was performed in this pass.
+- Residual Prisma schema-vs-migrations drift (index definitions, some column types/defaults, and an extra `ResearchCostReservation.reservedAt` column) remains to be reconciled before a production migration. No application column is missing after the new migration.
+- OCR uses local Tesseract and has no billable provider path; if a hosted OCR provider is added later it must get its own rate card and reservation.
 - OGS extraction-screen wiring and automatic supplier email reply matching remain open.
 - No platform-administration web UI; tenant lifecycle is CLI-only.
 - No support-access workflow with audited customer-data access.

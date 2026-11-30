@@ -40,6 +40,10 @@ describe("semantic segmentation guardrails", () => {
     expect(hasProductEvidence("Please quote 90 pieces of ASTM A105 flanges.")).toBe(true);
     expect(hasProductEvidence("Long-radius elbow, carbon steel, ASTM A234 WPB")).toBe(true);
     expect(hasProductEvidence("2 pcs gate valve SS316 Class 150")).toBe(true);
+    expect(hasProductEvidence("Model M10 x 30 DIN 931 fastener")).toBe(true);
+    expect(hasProductEvidence("Mfr part number: 2-3-0700-755")).toBe(true);
+    expect(hasProductEvidence("RFQ AIA/30777/26")).toBe(false);
+    expect(hasProductEvidence("Serial number: 2-3-0700-755")).toBe(false);
   });
 
   it("captures urgency, delivery timeframe and instructions separately from products", () => {

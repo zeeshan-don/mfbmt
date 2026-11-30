@@ -7,6 +7,7 @@ import { getWhatsAppConnection } from "@/lib/integrations/whatsapp";
 import { emailSyncState } from "@/lib/email/sync";
 import { storageDriver } from "@/lib/storage";
 import { workerLiveness } from "@/lib/workflow/jobs";
+import { getOrgLimits } from "@/lib/limits";
 import { JOB_STATUS } from "@/lib/constants";
 import { Badge, Button, Card, CardHeader, Notice, PageHeader, statusTone } from "@/components/ui";
 import { completeOnboardingAction } from "@/app/actions/settings";
@@ -46,6 +47,10 @@ export default async function OnboardingPage({
   ]);
 
   const aiState = aiStatus();
+  // A configured key is not usable web search on its own: the organization can
+  // have public search switched off.
+  const limits = await getOrgLimits();
+  const webSearchReady = integrationEnv.webSearch() && limits.webSearchEnabled;
   const waSignup = whatsAppSignupConfig();
   const emailState = emailSyncState(gmail?.configJson ?? microsoft?.configJson ?? null);
   const mailConnected = gmail?.status === "CONNECTED" || microsoft?.status === "CONNECTED";
@@ -110,7 +115,7 @@ export default async function OnboardingPage({
       done: Boolean(aiState.configured && ai?.status === "CONNECTED"),
       status: aiState.configured ? (ai?.status === "CONNECTED" ? "CONNECTED" : "NEEDS_ATTENTION") : "NOT_CONFIGURED",
       detail: aiState.configured
-        ? `${aiState.provider} · ${aiState.model}${ai?.lastSuccessAt ? ` · last verified ${new Date(ai.lastSuccessAt).toLocaleString()}` : " · not tested yet"}. Reads descriptions; never invents quantities, specifications or prices.`
+        ? `${aiState.provider} · text ${aiState.model} · images ${env.AI_VISION_MODEL.trim() || `${aiState.model} (AI_VISION_MODEL is blank)`}${ai?.lastSuccessAt ? ` · last verified ${new Date(ai.lastSuccessAt).toLocaleString()}` : " · not tested yet"}. Image reading is verified only by a vision check; text reading never proves it. It never invents quantities, specifications or prices.`
         : `${aiState.reason ?? "Not configured."} Requests are read with the built-in parser and flagged for review.`,
       href: "/settings#integrations",
       action: "Configure AI",
@@ -118,11 +123,17 @@ export default async function OnboardingPage({
     {
       title: "6. Supplier web search",
       required: false,
-      done: Boolean(integrationEnv.webSearch()),
-      status: integrationEnv.webSearch() ? "CONNECTED" : "NOT_CONFIGURED",
-      detail: integrationEnv.webSearch()
-        ? `Providers: ${[env.TAVILY_API_KEY ? "Tavily" : null, env.SERPER_API_KEY ? "Serper" : null, env.BRAVE_SEARCH_API_KEY ? "Brave" : null].filter(Boolean).join(" → ")}. Tavily tried first, falls back on quota/auth errors.`
-        : "Without a search provider you can still add suppliers and record their quotations manually.",
+      done: webSearchReady,
+      status: webSearchReady
+        ? "CONNECTED"
+        : integrationEnv.webSearch()
+          ? "NEEDS_ATTENTION"
+          : "NOT_CONFIGURED",
+      detail: webSearchReady
+        ? `Providers: ${[env.TAVILY_API_KEY ? "Tavily" : null, env.SERPER_API_KEY ? "Serper" : null, env.BRAVE_SEARCH_API_KEY ? "Brave" : null].filter(Boolean).join(" → ")}. Tavily tried first, falls back on quota/auth errors. Run the live search check in Settings; a key alone is not proof that search works.`
+        : integrationEnv.webSearch()
+          ? "A search provider key is present, but public web search is turned off in this organization's limits. Enable it in Settings → Limits, then run the live search check."
+          : "Without a search provider you can still add suppliers and record their quotations manually.",
       href: "/settings#integrations",
       action: "Configure search",
     },

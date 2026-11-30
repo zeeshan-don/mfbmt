@@ -24,12 +24,17 @@ import {
   togglePricingRuleAction,
   deletePricingRuleAction,
   saveLimitsAction,
+  saveResearchBudgetPolicyAction,
+  saveProviderRateCardAction,
+  toggleProviderRateCardAction,
   createUserAction,
   toggleUserAction,
 } from "@/app/actions/settings";
 import { CATEGORIES } from "@/lib/catalog/categories";
 import { storageDriver } from "@/lib/storage";
 import { getOrgLimits } from "@/lib/limits";
+import { BILLABLE_SERVICES, BILLING_UNITS } from "@/lib/sourcing/research/costs";
+import { parseJson } from "@/lib/json";
 
 export const dynamic = "force-dynamic";
 
@@ -68,7 +73,7 @@ export default async function SettingsPage({
   // the same provider can never show two different states.
   const healthByKey = await getIntegrationHealthByKey();
 
-  const [integrations, org, exclusions, rules, users, gmail, microsoft, whatsapp, storage, aiIntegration, webIntegration, limits] =
+  const [integrations, org, exclusions, rules, users, gmail, microsoft, whatsapp, storage, aiIntegration, webIntegration, limits, researchBudget, rateCards] =
     await Promise.all([
       db.integration.findMany(),
       getCurrentOrganization(),
@@ -82,9 +87,21 @@ export default async function SettingsPage({
       db.integration.findFirst({ where: { key: "AI_PROVIDER" } }),
       db.integration.findFirst({ where: { key: "WEB_SEARCH" } }),
       getOrgLimits(),
+      db.researchBudgetPolicy.findFirst(),
+      db.providerRateCard.findMany({ orderBy: [{ active: "desc" }, { effectiveAt: "desc" }] }),
     ]);
 
   const ai = aiStatus();
+  // Text and image reading are separate capabilities. A stored text completion
+  // must not be shown as proof that the model can read a photographed RFQ.
+  const aiCapabilities = parseJson<{ textCapability?: boolean; visionCapability?: boolean; visionModel?: string }>(
+    aiIntegration?.configJson ?? "null",
+    {},
+  );
+  const aiVisionModel = env.AI_VISION_MODEL.trim() || `${ai.model} (AI_VISION_MODEL is blank)`;
+  const aiCapabilityDetail = ai.configured
+    ? ` · text ${aiCapabilities.textCapability === true ? "verified" : "not verified"} · images ${aiCapabilities.visionCapability === true ? `verified with ${aiCapabilities.visionModel ?? aiVisionModel}` : `not verified (${aiVisionModel})`}`
+    : "";
   const waSignup = whatsAppSignupConfig();
   const byKey = new Map(integrations.map((row) => [row.key, row]));
   const microsoftState = microsoftConnectionState(microsoft?.configJson, microsoft?.status);
@@ -117,7 +134,7 @@ export default async function SettingsPage({
       description: "Reads product lists from messages and documents and structures them. It never sets prices or approves anything.",
       status: ai.configured ? (aiIntegration?.status ?? "NEEDS_ATTENTION") : "NOT_CONFIGURED",
       detail: ai.configured
-        ? `${ai.provider} · ${ai.model}${aiIntegration?.lastSuccessAt ? ` · last verified ${timeAgo(aiIntegration.lastSuccessAt)}` : ""}`
+        ? `${ai.provider} · ${ai.model}${aiCapabilityDetail}${aiIntegration?.lastSuccessAt ? ` · last checked ${timeAgo(aiIntegration.lastSuccessAt)}` : ""}`
         : (ai.reason ?? "Not configured."),
       lastCheckedAt: aiIntegration?.lastCheckedAt,
       lastError: aiIntegration?.lastError,
@@ -859,6 +876,68 @@ export default async function SettingsPage({
             </div>
             <div className="sm:col-span-3"><Button size="sm" variant="primary">Save limits</Button></div>
           </form>
+        </Card>
+      </section>
+
+      <section id="research-billing" className="space-y-3">
+        <h2 className="text-sm font-semibold text-ink">Deep Research provider billing</h2>
+        <p className="text-xs text-muted">
+          These limits apply to paid research providers. A monetary reservation is made before every search, page fetch or AI/vision call only when every price component and AED FX rate is recorded. Otherwise a strict request ceiling applies; it is not displayed as a money cap.
+        </p>
+        <Card>
+          <CardHeader title="Organization research limits" description="AED limits cover reserved and settled provider spend across concurrent research workers." />
+          <form action={saveResearchBudgetPolicyAction} className="grid gap-3 px-4 py-4 sm:grid-cols-4">
+            <label className="block text-xs text-soft">
+              Per-run limit (AED)
+              <input name="researchPerRunAed" type="number" min={0} step="0.01" defaultValue={Number(researchBudget?.perRunAed ?? 25)} className={`${inputClass} mt-1 tabular`} />
+            </label>
+            <label className="block text-xs text-soft">
+              Daily limit (AED)
+              <input name="researchDailyAed" type="number" min={0} step="0.01" defaultValue={Number(researchBudget?.dailyAed ?? 100)} className={`${inputClass} mt-1 tabular`} />
+            </label>
+            <label className="block text-xs text-soft">
+              Monthly limit (AED)
+              <input name="researchMonthlyAed" type="number" min={0} step="0.01" defaultValue={Number(researchBudget?.monthlyAed ?? 1000)} className={`${inputClass} mt-1 tabular`} />
+            </label>
+            <label className="block text-xs text-soft">
+              Unpriced request ceiling
+              <input name="researchUnpricedRequestCeiling" type="number" min={1} max={10000} defaultValue={researchBudget?.unpricedRequestCeiling ?? 50} className={`${inputClass} mt-1 tabular`} />
+            </label>
+            <div className="sm:col-span-4"><Button size="sm" variant="primary">Save research limits</Button></div>
+          </form>
+        </Card>
+        <Card>
+          <CardHeader title="Provider rate cards" description="Enter only contracted/current provider rates and a source or verification note. A missing card or FX record deliberately falls back to the request ceiling." />
+          {rateCards.length ? (
+            <ul className="divide-y divide-line">
+              {rateCards.map((card) => (
+                <li key={card.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs">
+                  <div>
+                    <p className="font-medium text-ink">{card.provider} · {card.service} · {card.model} · {card.billingUnit}</p>
+                    <p className="text-[11px] text-muted">{Number(card.unitPrice)} {card.currency} per unit · effective {card.effectiveAt.toISOString().slice(0, 10)} · {card.sourceNote}</p>
+                  </div>
+                  <form action={toggleProviderRateCardAction}>
+                    <input type="hidden" name="id" value={card.id} />
+                    <Button size="sm" variant="ghost">{card.active ? "Deactivate" : "Reactivate"}</Button>
+                  </form>
+                </li>
+              ))}
+            </ul>
+          ) : <p className="px-4 py-3 text-xs text-warn">No verified rate card is configured. Paid research is limited by the request ceiling, not AED.</p>}
+          <details className="border-t border-line">
+            <summary className="cursor-pointer list-none px-4 py-2.5 text-xs font-medium text-accent hover:underline">Add verified rate card</summary>
+            <form action={saveProviderRateCardAction} className="grid gap-3 border-t border-line px-4 py-4 sm:grid-cols-4">
+              <label className="block text-xs text-soft">Provider<input name="provider" required placeholder="tavily / openai" className={`${inputClass} mt-1`} /></label>
+              <label className="block text-xs text-soft">Service<select name="service" className={`${inputClass} mt-1`}>{BILLABLE_SERVICES.map((service) => <option key={service} value={service}>{service}</option>)}</select></label>
+              <label className="block text-xs text-soft">Model (or *)<input name="model" defaultValue="*" className={`${inputClass} mt-1`} /></label>
+              <label className="block text-xs text-soft">Billing unit<select name="billingUnit" className={`${inputClass} mt-1`}>{BILLING_UNITS.map((unit) => <option key={unit} value={unit}>{unit}</option>)}</select></label>
+              <label className="block text-xs text-soft">Unit price<input name="unitPrice" type="number" min={0} step="0.0000000001" required className={`${inputClass} mt-1 tabular`} /></label>
+              <label className="block text-xs text-soft">Currency<input name="currency" defaultValue="USD" maxLength={3} required className={`${inputClass} mt-1`} /></label>
+              <label className="block text-xs text-soft">Effective date<input name="effectiveAt" type="date" defaultValue={new Date().toISOString().slice(0, 10)} className={`${inputClass} mt-1`} /></label>
+              <label className="block text-xs text-soft sm:col-span-4">Provider pricing URL, contract or verification note<input name="sourceNote" required className={`${inputClass} mt-1`} /></label>
+              <div className="sm:col-span-4"><Button size="sm">Save rate card</Button></div>
+            </form>
+          </details>
         </Card>
       </section>
 

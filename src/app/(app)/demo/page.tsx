@@ -1,11 +1,10 @@
-import Link from "next/link";
 import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
 import { isDemoMode } from "@/lib/env";
 import { parseJson } from "@/lib/json";
 import { FASTENER_DEMO_REFS } from "@/scripts/demo-fasteners";
-import { formatMoney, timeAgo, truncate } from "@/lib/format";
-import { Badge, Button, ButtonLink, Card, CardHeader, DataTable, EmptyState, Notice, PageHeader, Td, Th, statusTone } from "@/components/ui";
+import { formatMoney, timeAgo } from "@/lib/format";
+import { Badge, Button, ButtonLink, Card, CardHeader, EmptyState, Notice, PageHeader, statusTone } from "@/components/ui";
 import { resetDemoWalkthroughAction, simulateDemoSendAction } from "@/app/actions/demo";
 
 export const dynamic = "force-dynamic";

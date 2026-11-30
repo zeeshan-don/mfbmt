@@ -4,11 +4,13 @@ import { FlatCompat } from "@eslint/eslintrc";
 
 const compat = new FlatCompat({ baseDirectory: dirname(fileURLToPath(import.meta.url)) });
 
-export default [
+const config = [
   {
     ignores: [
       ".next/**",
       ".next-verify/**",
+      // Vercel build output is generated JavaScript, not maintained source.
+      ".vercel/**",
       "node_modules/**",
       "tmp-verify/**",
       "storage/**",
@@ -27,4 +29,12 @@ export default [
       "@next/next/no-img-element": "off",
     },
   },
+  {
+    // CommonJS scripts (plain node tooling) must use require(); the ESM rule does
+    // not apply to them.
+    files: ["**/*.cjs"],
+    rules: { "@typescript-eslint/no-require-imports": "off" },
+  },
 ];
+
+export default config;

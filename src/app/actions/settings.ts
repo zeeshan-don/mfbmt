@@ -12,14 +12,15 @@ import { syncEmailIntake, renewEmailSubscriptions, saveOutlookPreferences } from
 import { getRate } from "@/lib/costing/fx";
 import { saveIntegration } from "@/lib/integrations/store";
 import { disconnect } from "@/lib/email/oauth";
-import { AIExtractionResponseSchema } from "@/lib/validation/extraction";
-import { completeJson, aiStatus } from "@/lib/ai/provider";
+import { aiStatus } from "@/lib/ai/provider";
+import { runAiCapabilityDiagnostic } from "@/lib/integrations/aiCapability";
 import { getSearchAdapters } from "@/lib/sourcing/registry";
 import { testStorage, storageDriver } from "@/lib/storage";
 import { PERMISSIONS } from "@/lib/constants";
 import { canonicalPhone, parseEmailAddress } from "@/lib/intake/identity";
 import { retryJob } from "@/lib/workflow/jobs";
 import { getOrgLimits, saveOrgLimits } from "@/lib/limits";
+import { BILLABLE_SERVICES, BILLING_UNITS } from "@/lib/sourcing/research/costs";
 
 function str(value: FormDataEntryValue | null): string | null {
   const text = String(value ?? "").trim();
@@ -46,26 +47,37 @@ export async function testIntegrationAction(formData: FormData) {
           detail = aiStatus().reason ?? "AI provider is not configured.";
           status = "NOT_CONFIGURED";
         } else {
-          const result = await completeJson(
-            {
-              system:
-                "Return JSON only: {\"isRfq\":true,\"classification\":\"RFQ\",\"classificationConfidence\":1,\"classificationReason\":\"connection test\",\"items\":[],\"unreadableParts\":[]}",
-              user: "Connection test. Reply with the JSON shape above.",
-              maxTokens: 300,
+          const capability = await runAiCapabilityDiagnostic();
+          status = capability.status === "CONNECTED" ? "CONNECTED" : "NEEDS_ATTENTION";
+          detail = capability.detail;
+          await saveIntegration({
+            key: "AI_PROVIDER",
+            status,
+            config: {
+              textCapability: capability.text.ok,
+              visionCapability: capability.vision.ok,
+              visionModel: capability.vision.model,
+              dedicatedVisionModel: capability.vision.dedicated,
             },
-            AIExtractionResponseSchema,
-          );
-          status = result.ok ? "CONNECTED" : "NEEDS_ATTENTION";
-          detail = result.ok ? `${env.AI_PROVIDER} · ${env.AI_MODEL} answered correctly.` : result.error;
-          await saveIntegration({ key: "AI_PROVIDER", status, lastError: result.ok ? null : detail, markSuccess: result.ok });
+            lastError: status === "CONNECTED" ? null : detail,
+            markSuccess: status === "CONNECTED",
+          });
         }
         break;
       }
       case "WEB_SEARCH": {
         const adapter = getSearchAdapters().find((entry) => entry.key === "PUBLIC_WEB");
+        const searchLimits = await getOrgLimits();
         if (!adapter?.available()) {
           detail = adapter?.unavailableReason?.() ?? "Web search is not configured.";
           status = "NOT_CONFIGURED";
+        } else if (!searchLimits.webSearchEnabled) {
+          // A working provider is not enough: this organization may have turned
+          // public search off, and the check must say so instead of passing.
+          detail =
+            "The provider key is present, but public web search is turned off in this organization's limits (Settings → Limits).";
+          status = "NEEDS_ATTENTION";
+          await saveIntegration({ key: "WEB_SEARCH", status, lastError: detail });
         } else {
           const result = await adapter.search(["industrial valve supplier UAE"], {
             request: { description: "industrial valve", quantity: 1, unit: "pcs" },
@@ -379,6 +391,92 @@ export async function saveLimitsAction(formData: FormData) {
   });
   revalidateOrgPath(user.organizationId, "/settings");
   redirect("/settings?saved=1#limits");
+}
+
+/** Saves the organization-owned, all-provider Deep Research budget policy. */
+export async function saveResearchBudgetPolicyAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+  const decimal = (key: string, fallback: number, max: number) => {
+    const value = Number(String(formData.get(key) ?? ""));
+    return Number.isFinite(value) ? Math.min(max, Math.max(0, value)) : fallback;
+  };
+  const existing = await db.researchBudgetPolicy.findUnique({ where: { organizationId: user.organizationId } });
+  const data = {
+    perRunAed: decimal("researchPerRunAed", Number(existing?.perRunAed ?? 25), 100_000),
+    dailyAed: decimal("researchDailyAed", Number(existing?.dailyAed ?? 100), 1_000_000),
+    monthlyAed: decimal("researchMonthlyAed", Number(existing?.monthlyAed ?? 1000), 10_000_000),
+    unpricedRequestCeiling: Math.round(decimal("researchUnpricedRequestCeiling", existing?.unpricedRequestCeiling ?? 50, 10_000)),
+  };
+  await db.researchBudgetPolicy.upsert({
+    where: { organizationId: user.organizationId },
+    // Include the FK explicitly for Prisma's checked create type. The tenant
+    // guard also verifies/stamps this value before dispatch.
+    create: { organizationId: user.organizationId, ...data },
+    update: data,
+  });
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "sourcing.research_budget_policy.updated",
+    entityType: "ResearchBudgetPolicy",
+    entityId: user.organizationId,
+    meta: data,
+  });
+  revalidateOrgPath(user.organizationId, "/settings");
+  redirect("/settings?saved=1#research-billing");
+}
+
+/** Adds an effective-dated provider rate. A rate without a source note is refused. */
+export async function saveProviderRateCardAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+  const provider = (str(formData.get("provider")) ?? "").toLowerCase();
+  const service = String(formData.get("service") ?? "");
+  const billingUnit = String(formData.get("billingUnit") ?? "");
+  const model = str(formData.get("model")) ?? "*";
+  const currency = (str(formData.get("currency")) ?? "AED").toUpperCase();
+  const unitPrice = Number(String(formData.get("unitPrice") ?? ""));
+  const sourceNote = str(formData.get("sourceNote"));
+  if (!provider || !(BILLABLE_SERVICES as readonly string[]).includes(service) || !(BILLING_UNITS as readonly string[]).includes(billingUnit) || !/^[A-Z]{3}$/.test(currency) || !Number.isFinite(unitPrice) || unitPrice < 0 || !sourceNote) {
+    redirect("/settings?error=Enter+a+provider%2C+valid+service%2Funit%2C+non-negative+price%2C+currency+and+pricing-source+note.#research-billing");
+  }
+  const effectiveRaw = str(formData.get("effectiveAt"));
+  const effectiveAt = effectiveRaw ? new Date(`${effectiveRaw}T00:00:00.000Z`) : new Date();
+  if (Number.isNaN(effectiveAt.getTime())) redirect("/settings?error=Enter+a+valid+rate+effective+date.#research-billing");
+  const row = await db.providerRateCard.create({
+    data: { provider, service, model, billingUnit, unitPrice, currency, effectiveAt, sourceNote, active: true },
+  });
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "sourcing.provider_rate_card.created",
+    entityType: "ProviderRateCard",
+    entityId: row.id,
+    meta: { provider, service, model, billingUnit, currency, effectiveAt: effectiveAt.toISOString() },
+  });
+  revalidateOrgPath(user.organizationId, "/settings");
+  redirect("/settings?saved=1#research-billing");
+}
+
+export async function toggleProviderRateCardAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+  const id = String(formData.get("id") ?? "");
+  const row = await db.providerRateCard.findUnique({ where: { id } });
+  if (row) {
+    await db.providerRateCard.update({ where: { id: row.id }, data: { active: !row.active } });
+    await writeAudit({
+      actorId: user.id,
+      actorLabel: user.name,
+      action: "sourcing.provider_rate_card.toggled",
+      entityType: "ProviderRateCard",
+      entityId: row.id,
+      meta: { active: !row.active },
+    });
+  }
+  revalidateOrgPath(user.organizationId, "/settings");
+  redirect("/settings#research-billing");
 }
 
 export async function createUserAction(formData: FormData) {

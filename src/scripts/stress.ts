@@ -315,7 +315,7 @@ async function outboundLoad(organizationId: string) {
   };
 }
 
-async function unknownOutcomeLoad(organizationId: string) {
+async function unknownOutcomeLoad(_organizationId: string) {
   const keys = Array.from({ length: 5 }, (_, index) => `stress:${RUN}:unknown:${index}`);
   let providerCalls = 0;
   let blockedRetries = 0;

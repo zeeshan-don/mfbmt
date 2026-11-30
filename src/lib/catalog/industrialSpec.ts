@@ -110,6 +110,7 @@ export const INDUSTRIAL_SCHEMAS: Record<IndustrialCategory, IndustrialAttribute[
   "Industrial Spares": [
     { key: "manufacturer", label: "Manufacturer", required: true },
     { key: "partNumber", label: "Part number", required: true },
+    { key: "oldPartNumber", label: "Previous / old part number", required: false },
     { key: "model", label: "Model", required: false },
     { key: "compatibleEquipment", label: "Compatible equipment", required: true },
     { key: "specifications", label: "Specifications", required: true },
@@ -401,6 +402,14 @@ export function extractIndustrialAttributes(
         ) ??
         text.match(/\b\d{1,3}(?:-\d{2,6}){2,3}[A-Z]?\b/)?.[0];
       set("partNumber", partNumber?.toUpperCase());
+      set(
+        "oldPartNumber",
+        other.oldPartNumber ??
+          capture(
+            text,
+            /\b(?:old|previous|former)\s*(?:p\/?n|part\s*(?:no\.?|number)|catalog(?:ue)?\s*(?:no\.?|number))\s*[:#-]?\s*([A-Z0-9][A-Z0-9./_-]{2,40})/i,
+          )?.toUpperCase(),
+      );
       set("model", other.model ?? capture(text, /\bmodel\s*(?:no\.?)?\s*[:#-]?\s*([A-Za-z0-9][A-Za-z0-9./_-]{1,40})/i));
       const compatible =
         other.compatibleEquipment ??

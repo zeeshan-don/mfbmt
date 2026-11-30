@@ -6,7 +6,7 @@ import { db } from "@/lib/db";
 import { requireTenantId } from "@/lib/tenant";
 import { authorize, authorizeOwner } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
-import { readTabular, guessMapping, importInventory, MAPPABLE_FIELDS, type ColumnMapping } from "@/lib/inventory/import";
+import { readTabular, importInventory, MAPPABLE_FIELDS, type ColumnMapping } from "@/lib/inventory/import";
 import { assertAllowedUpload } from "@/lib/storage";
 import { normalizeUnit } from "@/lib/catalog/normalize";
 import { setSettingJson, deleteSetting } from "@/lib/settings";

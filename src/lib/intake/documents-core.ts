@@ -1092,7 +1092,9 @@ function htmlFragmentToText(fragment: string): string {
   )
     .replace(/\r/g, "")
     .split(/\n/)
-    .map((line) => line.replace(/[ \t]+/g, " ").trim())
+    // Collapse runs of spaces but keep cells separated by a tab, otherwise an
+    // HTML table is flattened into one ambiguous sentence.
+    .map((line) => line.replace(/ +/g, " ").replace(/\t+/g, "\t").trim())
     .filter(Boolean)
     .join("\n");
 }
@@ -1108,18 +1110,55 @@ export async function extractHtml(buffer: Buffer, filename = "document.html"): P
     for (const block of tableBlocks) {
       const rows: string[][] = [];
       const rowNumbers: number[] = [];
+      const headerRowIndexes = new Set<number>();
+      let explicitHeaderIndex = -1;
       const rowMatches = [...block[1].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr\s*>/gi)];
       rowMatches.slice(0, 1_000).forEach((rowMatch, rowIndex) => {
         const cells = [...rowMatch[1].matchAll(/<(td|th)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi)].map((cell) =>
           htmlFragmentToText(cell[2]).replace(/\n/g, " "),
         );
         if (cells.length > 0) {
+          // The generic header heuristic is intentionally conservative for
+          // spreadsheets, but email authors often use ordinary labels such as
+          // "Item" and "Unit price". A semantic HTML <th> is unambiguous
+          // evidence and must survive even when it has no procurement hint.
+          if (/<th\b/i.test(rowMatch[1])) {
+            headerRowIndexes.add(rows.length);
+            if (explicitHeaderIndex < 0) explicitHeaderIndex = rows.length;
+          }
           rows.push(cells);
           rowNumbers.push(rowIndex + 1);
         }
       });
       const table = tableFromRows({ source: filename, sheet: null, page: null, rows, rowNumbers });
-      if (table) tables.push({ ...table, confidence: "MEDIUM" });
+      if (table) {
+        if (explicitHeaderIndex >= 0) {
+          // A multi-row <thead> (grouped headings) spans every consecutive
+          // header row; skipping only the first one leaked the rest as data and
+          // shifted every row number.
+          let headerSpan = 1;
+          while (headerRowIndexes.has(explicitHeaderIndex + headerSpan)) headerSpan += 1;
+          const headerRows = rows.slice(explicitHeaderIndex, explicitHeaderIndex + headerSpan);
+          const headerWidth = Math.max(...headerRows.map((row) => row.length));
+          table.header = Array.from({ length: headerWidth }, (_, column) =>
+            headerRows
+              .map((row) => (row[column] ?? "").trim())
+              .filter(Boolean)
+              .join(" "),
+          );
+          table.rows = rows.slice(explicitHeaderIndex + headerSpan).map((cells, index) => ({
+            rowNumber:
+              rowNumbers[explicitHeaderIndex + headerSpan + index] ??
+              explicitHeaderIndex + headerSpan + index + 1,
+            cells: cells.map((cell) => cell.trim()),
+          }));
+          table.units = table.header.filter((cell) => /^(?:unit|uom|u\/m|mm|inch|in|kg|pcs|m|m2|m3|bar|psi)$/i.test(cell));
+          table.confidence = "HIGH";
+        } else {
+          table.confidence = "MEDIUM";
+        }
+        tables.push(table);
+      }
     }
     return {
       text,

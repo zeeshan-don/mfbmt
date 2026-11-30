@@ -1,7 +1,11 @@
 import "./load-env";
-import type { Prisma, PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import { rawDb } from "./db-base";
 import { TENANT_MODELS, TenantContextError, currentTenant, scopeTenantArgs } from "./tenant";
+
+// Re-exported for callers that already imported the unscoped client from this
+// module. The client itself lives in db-base so tenant.ts has no cycle back here.
+export { rawDb };
 
 /**
  * Tenant-safe Prisma client.

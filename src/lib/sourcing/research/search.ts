@@ -17,6 +17,7 @@ export type ResearchSearchOutcome = {
   coverage: CoverageEntry[];
   searchRequests: number;
   notes: string[];
+  budgetStopped: boolean;
 };
 
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
@@ -49,6 +50,7 @@ export async function executeResearchQueries(input: {
   const hits: ResearchSearchResult[] = [];
   const notes: string[] = [];
   let searchRequests = 0;
+  let budgetStopped = false;
 
   const perQuery = await mapLimit(input.queries, input.concurrency ?? 2, async (query) => {
     const queryHits: ResearchSearchResult[] = [];
@@ -80,6 +82,7 @@ export async function executeResearchQueries(input: {
       try {
         searchRequests += 1;
         const result = await adapter.search([query.query], input.context);
+        budgetStopped = budgetStopped || Boolean(result.budgetStopped);
         const count = result.candidates.length;
         queryHits.push({
           query,
@@ -152,5 +155,6 @@ export async function executeResearchQueries(input: {
     coverage: [...coverageMap.values()],
     searchRequests,
     notes: [...new Set(notes)],
+    budgetStopped,
   };
 }

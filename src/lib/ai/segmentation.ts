@@ -124,7 +124,7 @@ export function hasProductEvidence(text: string): boolean {
   // A part number on its own is still a product request when it follows a
   // product head such as "spare part ABC-123" or an explicit part-number label.
   if (PART_NUMBER_LABEL.test(value) && LABELLED_IDENTIFIER.test(value)) return true;
-  if (/(?:part\s*(?:no|number)|p\/n|model)\b/i.test(value) && FASTENER_PART.test(value)) return true;
+  if (/\b(?:part\s*(?:no|number)|p\/n|model)\b/i.test(value) && FASTENER_PART.test(value)) return true;
   // A genuine manufacturer number (2-3-0700-755) supports a product only when
   // the line also names the equipment family or an explicit spare-part context.
   // An arbitrary serial number or an RFQ/PO reference does not qualify alone.

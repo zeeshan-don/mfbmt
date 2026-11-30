@@ -2,7 +2,7 @@ import { execSync } from "node:child_process";
 import { PrismaClient } from "@prisma/client";
 
 const TEST_DATABASE_URL =
-  process.env.TEST_DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:5432/mfbmt_test?schema=public";
+  process.env.TEST_DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:5443/mfbmt_test?schema=public";
 
 /**
  * Prepares the isolated PostgreSQL test database.
@@ -20,7 +20,7 @@ export default async function setup() {
     throw new Error("Refusing to run tests against a development or production database. Use a dedicated test database.");
   }
 
-  execSync("npx prisma migrate deploy", {
+  execSync("npx prisma migrate deploy --schema=prisma/schema.prisma", {
     cwd: process.cwd(),
     stdio: "pipe",
     env: { ...process.env, DATABASE_URL: url, NODE_ENV: "test" },

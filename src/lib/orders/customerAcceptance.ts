@@ -2,6 +2,8 @@ import { db } from "../db";
 import { notifyOwner, writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { requireTenantId } from "../tenant";
+import { parseInboundBody } from "../email/inboundBody";
+import type { ExtractedTable } from "../intake/documents-core";
 import { processDocumentPackage } from "../intake/documentPackage";
 import { assertAllowedUpload, saveAttachmentForOrganization, storageReadiness } from "../storage";
 import { extractCustomerPurchaseOrder, type CustomerPurchaseOrder } from "../ai/customerPo";
@@ -71,6 +73,25 @@ function headerIds(value: string | null | undefined): string[] {
     .filter((part) => part.length > 3);
 }
 
+function normalizedMessageId(value: string): string {
+  // Same rule as supplier correlation: provider ids are stored without the
+  // RFC domain, so compare local parts exactly rather than by substring.
+  const raw = value.trim().replace(/^<+/, "").replace(/>+$/, "").toLowerCase();
+  const at = raw.lastIndexOf("@");
+  return at > 0 ? raw.slice(0, at) : raw;
+}
+
+function sameMessageId(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  return normalizedMessageId(a) === normalizedMessageId(b);
+}
+
+// A correlated email is only claimed by acceptance intake when it actually
+// carries a purchase order or acceptance wording. A plain reply must continue
+// through ordinary customer intake.
+const ACCEPTANCE_LANGUAGE =
+  /\b(?:accept(?:ed|ance)?|approv(?:ed|al)|confirm(?:ed|ation)?|proceed|go ahead|place (?:the|an|this) order|purchase order|order confirmation|po(?:\s*(?:number|no\.?|#))?)\b/i;
+
 function sameAddress(a: string | null | undefined, b: string | null | undefined): boolean {
   if (!a || !b) return false;
   return a.trim().toLowerCase() === b.trim().toLowerCase();
@@ -97,7 +118,7 @@ export function correlateCustomerReply(
       method = "provider_thread";
     } else if (
       candidate.providerMessageId &&
-      references.some((reference) => reference.includes(candidate.providerMessageId!) || candidate.providerMessageId!.includes(reference))
+      references.some((reference) => sameMessageId(reference, candidate.providerMessageId))
     ) {
       score = 100;
       method = "message_id_header";
@@ -209,7 +230,9 @@ export function acceptanceInputFromPurchaseOrder(input: {
   return {
     quotationId: input.quotationId,
     customerPoNumber: input.extraction.po_number,
-    customerPoReference: input.extraction.po_date,
+    // customerPoReference is the customer's own reference, not the PO date.
+    // Keep the date in the evidence instead.
+    customerPoReference: null,
     currency: input.extraction.currency,
     paymentTerms: input.extraction.payment_terms,
     deliveryTerms: input.extraction.delivery_terms,
@@ -260,6 +283,7 @@ export async function recordCustomerAcceptanceReview(input: {
   fromAddress?: string | null;
   subject?: string | null;
   bodySummary?: string | null;
+  bodyTables?: ExtractedTable[];
   attachments?: ExtractedAttachment[];
   evidence?: Record<string, unknown>;
   receivedAt?: Date;
@@ -312,6 +336,25 @@ export async function recordCustomerAcceptanceReview(input: {
         blocking: preview.blocking,
         warnings: preview.warnings,
       };
+    } else {
+      // A failed comparison must block conversion, never look like a clean
+      // acceptance with zero discrepancies.
+      comparison = {
+        discrepancies: [],
+        warnings: [],
+        blocking: [
+          {
+            code: "NOT_COMPARABLE",
+            severity: "BLOCKING",
+            quotationItemId: null,
+            description: "The customer document could not be compared with the quotation.",
+            field: "preview",
+            quoted: null,
+            requested: null,
+            message: preview.error,
+          },
+        ],
+      };
     }
   }
 
@@ -349,6 +392,7 @@ export async function recordCustomerAcceptanceReview(input: {
         extractionJson,
         comparisonJson,
         attachmentsJson,
+        bodyTablesJson: input.bodyTables?.length ? stringifyJson(input.bodyTables) : null,
         customerPoNumber: purchaseOrderData?.po_number ?? null,
       },
     });
@@ -365,6 +409,7 @@ export async function recordCustomerAcceptanceReview(input: {
           fromAddress: input.fromAddress ?? null,
           subject: input.subject?.slice(0, 300) ?? null,
           bodySummary: input.bodySummary?.slice(0, 6000) ?? null,
+          bodyTablesJson: input.bodyTables?.length ? stringifyJson(input.bodyTables) : null,
           attachmentsJson,
           extractionJson,
           comparisonJson,
@@ -420,6 +465,13 @@ export async function recordCustomerAcceptanceReview(input: {
           : `${quotation.quoteNumber}: the customer's document matches the sent quotation. Review and confirm the sales order.`,
       link: `/orders/acceptance/${reviewId}`,
     });
+  } else {
+    await notifyOwner({
+      type: "CUSTOMER_ACCEPTANCE",
+      title: "A customer reply needs acceptance review",
+      body: `${quotation.quoteNumber}: the reply matched the quotation but did not contain a readable purchase order.`,
+      link: `/orders/acceptance/${reviewId}`,
+    });
   }
 
   return {
@@ -452,13 +504,18 @@ export async function ingestCustomerAcceptanceReply(input: {
   fromName?: string | null;
   subject?: string | null;
   body: string;
+  /** Raw rich body from Gmail/Graph, retained as structured table evidence. */
+  bodyHtml?: string | null;
   receivedAt?: Date;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
 }): Promise<IngestAcceptanceResult> {
   const from = input.from.trim().toLowerCase();
   if (!from) return { handled: false, reason: "No sender address." };
+  const inbound = await parseInboundBody({ plain: input.body, html: input.bodyHtml });
+  const body = inbound.text;
+  const bodyTables = inbound.tables;
 
-  const tokens = extractCorrelationTokens("QTN", `${input.subject ?? ""}\n${input.body}`);
+  const tokens = extractCorrelationTokens("QTN", `${input.subject ?? ""}\n${body}`);
   const candidates = await db.customerQuotation.findMany({
     where: {
       status: { in: ["APPROVED", "SENT"] },
@@ -495,7 +552,7 @@ export async function ingestCustomerAcceptanceReply(input: {
     {
       fromAddress: from,
       subject: input.subject,
-      bodyText: input.body,
+      bodyText: body,
       providerThreadId: input.providerThreadId,
       internetMessageId: input.internetMessageId,
       inReplyTo: input.inReplyTo,
@@ -536,7 +593,9 @@ export async function ingestCustomerAcceptanceReply(input: {
   // Create the review first so the original email and its files have a durable
   // parent even if document processing later fails.
   const organizationId = await requireTenantId();
-  const review = await db.customerAcceptanceReview.create({
+  let duplicatedReview = false;
+  const review = await db.customerAcceptanceReview
+    .create({
     data: {
       quotationId: quotation.id,
       quotationVersion: quotation.version,
@@ -546,13 +605,40 @@ export async function ingestCustomerAcceptanceReply(input: {
       externalMessageId: input.externalMessageId,
       fromAddress: from,
       subject: input.subject?.slice(0, 300) ?? null,
-      bodySummary: input.body.slice(0, 6000),
+      bodySummary: body.slice(0, 6000),
+      bodyTablesJson: bodyTables.length > 0 ? stringifyJson(bodyTables) : null,
       extractionJson: stringifyJson({ status: "PENDING" }),
       comparisonJson: stringifyJson({ status: "PENDING" }),
       receivedAt: input.receivedAt ?? new Date(),
     },
-    select: { id: true },
-  });
+      select: { id: true },
+    })
+    .catch(async (error: unknown) => {
+      // Two concurrent deliveries of the same message race on the unique
+      // (organizationId, externalMessageId) key. Reuse the winner.
+      if ((error as { code?: string } | null)?.code === "P2002") {
+        const raced = await db.customerAcceptanceReview.findFirst({
+          where: { externalMessageId: input.externalMessageId },
+          select: { id: true },
+        });
+        if (raced) {
+          duplicatedReview = true;
+          return raced;
+        }
+      }
+      throw error;
+    });
+
+  if (duplicatedReview) {
+    return {
+      handled: true,
+      reviewId: review.id,
+      duplicate: true,
+      quotationId: quotation.id,
+      blocking: 0,
+      warnings: 0,
+    };
+  }
 
   const stored: ExtractedAttachment[] = [];
   const failures: string[] = [];
@@ -627,7 +713,8 @@ export async function ingestCustomerAcceptanceReply(input: {
 
   const extraction = await extractCustomerPurchaseOrder({
     subject: input.subject,
-    body: input.body,
+    body,
+    bodyTables,
     fromName: input.fromName,
     fromAddress: from,
     documents,
@@ -643,6 +730,15 @@ export async function ingestCustomerAcceptanceReply(input: {
     })),
   });
 
+  const isPurchaseOrder = extraction.status === "OK" && extraction.data.is_purchase_order === true;
+  if (!isPurchaseOrder && !ACCEPTANCE_LANGUAGE.test(`${input.subject ?? ""}\n${body}`)) {
+    // Do not claim a plain reply. Remove the placeholder review and let normal
+    // customer intake process the message.
+    await db.attachment.deleteMany({ where: { acceptanceReviewId: review.id } }).catch(() => ({ count: 0 }));
+    await db.customerAcceptanceReview.deleteMany({ where: { id: review.id } }).catch(() => ({ count: 0 }));
+    return { handled: false, reason: "The reply neither contained a purchase order nor acceptance wording." };
+  }
+
   const recorded = await recordCustomerAcceptanceReview({
     quotationId: quotation.id,
     extraction,
@@ -650,7 +746,8 @@ export async function ingestCustomerAcceptanceReply(input: {
     provider: input.provider,
     fromAddress: from,
     subject: input.subject,
-    bodySummary: input.body,
+    bodySummary: body,
+    bodyTables,
     attachments: stored,
     evidence: {
       providerThreadId: input.providerThreadId ?? null,

@@ -26,7 +26,22 @@ export type CategoryRule = {
 export const CATEGORIES: CategoryRule[] = [
   {
     name: "Industrial Fasteners",
-    synonyms: ["fastener", "bolt", "nut", "washer", "screw", "stud", "anchor"],
+    synonyms: [
+      "fastener",
+      "bolt",
+      "nut",
+      "washer",
+      "screw",
+      "stud",
+      "anchor",
+      "threaded rod",
+      "thread rod",
+      "all thread rod",
+      "hex nut",
+      "flat washer",
+      "spring washer",
+      "drop-in anchor",
+    ],
     required: ["size", "material", "grade"],
     optional: ["standard", "brand"],
     variantRequired: false,
@@ -138,10 +153,13 @@ export const CATEGORIES: CategoryRule[] = [
   },
 ];
 
+const FASTENER_FAMILY_TOKEN =
+  /\b(bolts?|nuts?|washers?|screws?|studs?|anchors?|fasteners?)\b|\b(?:threaded|thread|all[\s-]*thread)\s*(?:rods?|bars?)\b|\bdrop[\s-]*in\s*anchors?\b/i;
+
 export function findCategory(raw: string | null | undefined): CategoryRule | null {
   if (!raw) return null;
   const text = raw.toLowerCase();
-  if (/\b(bolts?|nuts?|washers?|screws?|studs?|anchors?|fasteners?)\b/.test(text)) {
+  if (FASTENER_FAMILY_TOKEN.test(text)) {
     const fastener = CATEGORIES.find((rule) => rule.name === "Industrial Fasteners");
     if (fastener) return fastener;
   }
@@ -155,8 +173,9 @@ export function findCategory(raw: string | null | undefined): CategoryRule | nul
 export function inferCategoryFromDescription(description: string): CategoryRule | null {
   const text = description.toLowerCase();
   // Fasteners are a distinct, safety-critical category. A stainless-steel
-  // token such as SS304 must never turn a bolt or nut into a generic fitting.
-  if (/\b(bolts?|nuts?|washers?|screws?|studs?|anchors?|fasteners?)\b/.test(text)) {
+  // token such as SS304 must never turn a bolt, nut, threaded rod or anchor into
+  // a generic fitting.
+  if (FASTENER_FAMILY_TOKEN.test(text)) {
     const fastener = CATEGORIES.find((rule) => rule.name === "Industrial Fasteners");
     if (fastener) return fastener;
   }

@@ -18,7 +18,10 @@ export const DEFAULT_RESEARCH_LIMITS: ResearchLimits = {
   maxConcurrentPages: 3,
   maxFollowUpAiPasses: 1,
   maxAiCalls: 12,
-  budgetAed: null,
+  // Production research is never unbounded. Search and AI providers may be
+  // enabled independently, so this is a conservative all-in ceiling rather
+  // than a token-only allowance.
+  budgetAed: 25,
   maxPageBytes: 750_000,
   requestTimeoutMs: 12_000,
 };
@@ -36,7 +39,10 @@ export async function getResearchLimits(overrides: Partial<ResearchLimits> = {})
     Object.entries(overrides).filter(([, value]) => value !== undefined),
   ) as Partial<ResearchLimits>;
   const merged = { ...DEFAULT_RESEARCH_LIMITS, ...stored, ...definedOverrides };
-  const envBudget = env.DEEP_RESEARCH_BUDGET_AED > 0 ? env.DEEP_RESEARCH_BUDGET_AED : null;
+  // A zero/invalid environment value must not turn a production run into an
+  // unlimited spend. The finite product default remains in force until the
+  // owner configures a different positive ceiling.
+  const envBudget = env.DEEP_RESEARCH_BUDGET_AED > 0 ? env.DEEP_RESEARCH_BUDGET_AED : DEFAULT_RESEARCH_LIMITS.budgetAed;
   return {
     maxRounds: clampInt(merged.maxRounds, env.DEEP_RESEARCH_MAX_ROUNDS, 1, 10),
     maxQueries: clampInt(merged.maxQueries, env.DEEP_RESEARCH_MAX_QUERIES, 1, 100),

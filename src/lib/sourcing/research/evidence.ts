@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { aiStatus, completeJson, DATA_ONLY_RULE } from "../../ai/provider";
+import type { ResearchBudgetContext } from "./costs";
 import {
   detectCurrency,
   extractAvailability,
@@ -322,6 +323,7 @@ export async function extractAiEvidence(input: {
   pageNumber?: number | null;
   documentLocation?: string | null;
   enquiryId?: string | null;
+  researchBudget?: ResearchBudgetContext;
 }): Promise<{
   claims: ResearchEvidenceClaim[];
   supplier: ResearchAiSupplier | null;
@@ -340,6 +342,7 @@ export async function extractAiEvidence(input: {
       maxTokens: 1_600,
       jobType: "sourcing.deep_research.evidence",
       enquiryId: input.enquiryId ?? null,
+      researchBudget: input.researchBudget,
     },
     AiEvidenceResponseSchema,
   );

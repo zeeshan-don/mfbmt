@@ -81,7 +81,6 @@ export default async function SourcingDetailPage({
   const supplierOptions = rankSuppliersForRequest(suppliers, item.category)
     .filter((entry) => entry.score >= 0)
     .map((entry) => entry.supplier);
-  const supplierById = new Map(suppliers.map((supplier) => [supplier.id, supplier]));
   const priceMemory = await priceMemoryForDescription(item.description, 6);
 
   const offers = item.offers

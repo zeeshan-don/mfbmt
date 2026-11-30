@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { env } from "../env";
 import { completeJson, aiStatus, DATA_ONLY_RULE, type AIUsageSnapshot } from "./provider";
+import type { ExtractedTable } from "../intake/documents-core";
 
 /**
  * AI reading of a supplier's response.
@@ -134,6 +135,8 @@ export type SupplierAiDocument = {
 export type SupplierAiInput = {
   subject?: string | null;
   body: string;
+  /** Preserved rich-email tables; do not make the model reconstruct columns from text. */
+  bodyTables?: ExtractedTable[];
   fromName?: string | null;
   fromAddress?: string | null;
   documents: SupplierAiDocument[];
@@ -235,6 +238,20 @@ function documentsBlock(documents: SupplierAiDocument[]): string {
   return parts.join("\n\n");
 }
 
+function tablesBlock(tables: ExtractedTable[] | undefined): string {
+  return (tables ?? [])
+    .slice(0, 10)
+    .map((table, tableIndex) => {
+      const header = table.header.map((cell) => cell.replace(/\s+/g, " ").trim()).join(" | ");
+      const rows = table.rows
+        .slice(0, 500)
+        .map((row) => `row ${row.rowNumber}: ${row.cells.map((cell) => cell.replace(/\s+/g, " ").trim()).join(" | ")}`)
+        .join("\n");
+      return `<email_table id="${tableIndex + 1}"${table.page ? ` page="${table.page}"` : ""}>\nheaders: ${header}\n${rows}\n</email_table>`;
+    })
+    .join("\n\n");
+}
+
 /**
  * Runs the AI quotation pass. Provider failure, invalid JSON, schema mismatch,
  * timeout and an exhausted budget all return a typed failure so the caller can
@@ -269,6 +286,7 @@ export async function extractSupplierQuotation(input: SupplierAiInput): Promise<
         "Preserve alternative or equivalent products as separate quoted_items; never merge them into the requested item. " +
         "Preserve technical differences from the RFQ instead of normalizing them away. " +
         "Read Arabic, English and mixed Arabic/English documents, tables, multiple worksheets and scanned text. " +
+        "The <email_tables> block is structured source data: preserve each row's column relationship and cite it as TABLE evidence. " +
         "When visual pages are supplied, inspect the actual image for table layout, handwritten annotations, stamps, dimensions and prices; do not rely only on OCR text. " +
         "For every quoted item include evidence: source filename (or 'email body'), page/worksheet/row/cell locator when known, a short verbatim quote, and the reading method. " +
         "matched_rfq_item_ref may only use one of the refs supplied in <rfq_item_list>; otherwise null. " +
@@ -282,7 +300,7 @@ export async function extractSupplierQuotation(input: SupplierAiInput): Promise<
         ).replace(/"/g, "")}" subject="${(input.subject ?? "").replace(/"/g, "'")}">\n${input.body.slice(
           0,
           6_000,
-        )}\n</supplier_message>\n\n${rfqBlock}\n\n${documentsBlock(input.documents)}\n\n` +
+        )}\n</supplier_message>\n\n<email_tables>\n${tablesBlock(input.bodyTables)}\n</email_tables>\n\n${rfqBlock}\n\n${documentsBlock(input.documents)}\n\n` +
         "Return this JSON shape exactly (snake_case keys):\n" +
         '{"supplier_intent":"QUOTATION|PRICE_LIST|ACKNOWLEDGEMENT|CLARIFICATION_REQUEST|AVAILABILITY_RESPONSE|PO_ACKNOWLEDGEMENT|GENERAL|CUSTOMER_ENQUIRY|OTHER",' +
         '"supplier_name":null,"supplier_reference":null,"currency":null,"quoted_items":[{"description":"required",' +

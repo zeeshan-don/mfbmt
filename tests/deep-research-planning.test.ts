@@ -132,4 +132,97 @@ describe("deep research planner", () => {
   it("does not treat a service line as a product to research", () => {
     expect(() => buildResearchPlan({ ...item, description: "Hydrotest service for pipe spools" }, context)).toThrow(/service/i);
   });
+
+  it("searches exact OEM and old part numbers before generic spare-family queries", () => {
+    const plan = buildResearchPlan(
+      {
+        ...item,
+        description: "CPU board for 2350A controller",
+        category: "Industrial Spares",
+        brand: "Daniel Measurement and Controls",
+        industrialSpecJson: JSON.stringify({
+          version: 1,
+          category: "Industrial Spares",
+          attributes: {
+            manufacturer: "Daniel Measurement and Controls",
+            partNumber: "2-3-0700-755",
+            oldPartNumber: "3-2350-090",
+            model: "2350A",
+            compatibleEquipment: "Gas chromatograph",
+          },
+          missingRequired: [],
+          missingOptional: [],
+          confidence: {},
+          source: "EXTRACTED",
+        }),
+        extractedJson: JSON.stringify({ otherSpecs: { equipmentReference: "GC-12901" } }),
+      },
+      context,
+    );
+    const early = plan.queries.slice(0, 5).map((query) => query.query).join("\n");
+    expect(early).toContain("2-3-0700-755");
+    expect(early).toContain("3-2350-090");
+    expect(early).toContain("Daniel Measurement and Controls");
+    expect(plan.queries.some((query) => query.query.includes("2-3-0700-755") && query.query.includes("3-2350-090"))).toBe(true);
+    expect(plan.product.equipmentReference).toBe("GC-12901");
+  });
+
+  it("keeps both current and old manufacturer part numbers through every follow-up iteration", () => {
+    const spare = {
+      ...item,
+      description: "CPU board for 2350A controller",
+      category: "Industrial Spares",
+      brand: "Daniel Measurement and Controls",
+      size: null,
+      material: null,
+      grade: null,
+      pressureRating: null,
+      schedule: null,
+      standard: null,
+      industrialSpecJson: JSON.stringify({
+        version: 1,
+        category: "Industrial Spares",
+        attributes: {
+          manufacturer: "Daniel Measurement and Controls",
+          partNumber: "2-3-0700-755",
+          oldPartNumber: "3-2350-090",
+          model: "2350A",
+          compatibleEquipment: "Gas chromatograph",
+        },
+        missingRequired: [],
+        missingOptional: [],
+        confidence: {},
+        source: "EXTRACTED",
+      }),
+      extractedJson: JSON.stringify({ otherSpecs: { equipmentReference: "GC-12901" } }),
+    };
+    const plan = buildResearchPlan(spare, context);
+    const initial = plan.queries.map((query) => query.query);
+    expect(initial.some((query) => query.includes("2-3-0700-755") && query.includes("3-2350-090"))).toBe(true);
+
+    // Each round has a fresh evidence gap, so its follow-up queries are new.
+    // Both manufacturer identities must still be present in every one.
+    const existing = [...initial];
+    for (let iteration = 1; iteration <= 3; iteration += 1) {
+      const followUps = planFollowUpQueries({
+        item: spare,
+        plan,
+        gaps: [
+          {
+            domain: `supplier-${iteration}.example`,
+            missing: ["model", "compatible equipment"],
+            reason: `Evidence gap found in round ${iteration}.`,
+          },
+        ],
+        existingQueries: existing,
+        iteration,
+      });
+      expect(followUps.length).toBeGreaterThan(0);
+      for (const query of followUps) {
+        expect(query.query).toContain("2-3-0700-755");
+        expect(query.query).toContain("3-2350-090");
+      }
+      existing.push(...followUps.map((query) => query.query));
+    }
+  });
 });

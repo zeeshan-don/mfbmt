@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { aiStatus, completeJson, DATA_ONLY_RULE, type AIUsageSnapshot } from "../../ai/provider";
+import type { ResearchBudgetContext } from "./costs";
 import { expandAbbreviations, sizeToMm } from "../../catalog/normalize";
 import { inferCategoryFromDescription } from "../../catalog/categories";
 import {
@@ -8,7 +9,7 @@ import {
   parseIndustrialSpecJson,
   schemaFor,
 } from "../../catalog/industrialSpec";
-import { parseFastenerSpecJson } from "../../fasteners/spec";
+import { FINISH_LABELS, parseFastenerSpecJson, THREAD_LABELS } from "../../fasteners/spec";
 import { parseJson } from "../../json";
 import {
   ResearchPlanSchema,
@@ -23,6 +24,8 @@ type PlannerItem = {
   id: string;
   enquiryId: string;
   description: string;
+  rawText?: string | null;
+  extractedJson?: string | null;
   category: string | null;
   brand: string | null;
   size: string | null;
@@ -54,6 +57,11 @@ type PlannerContext = {
 };
 
 const FAMILY_TERMS: Array<{ match: RegExp; family: string; terms: string[]; arabic?: string }> = [
+  { match: /\b(?:threaded|thread|all[\s-]*thread)\s*(?:rods?|bars?)\b/i, family: "Threaded rod", terms: ["threaded rod", "thread rod", "all thread rod"], arabic: "قضيب ملولب" },
+  { match: /\bdrop[\s-]*in\s*anchors?\b/i, family: "Anchor", terms: ["drop-in anchor", "drop in anchor", "concrete anchor"], arabic: "مسمار تثبيت" },
+  { match: /\bflat\s*washers?\b|\bplain\s*washers?\b/i, family: "Flat washer", terms: ["flat washer", "plain washer"], arabic: "حلقة مسطحة" },
+  { match: /\bspring\s*washers?\b/i, family: "Spring washer", terms: ["spring washer", "disc spring washer"], arabic: "حلقة زنبركية" },
+  { match: /\bhex\s*nuts?\b/i, family: "Hex nut", terms: ["hex nut", "hexagon nut"], arabic: "صامولة" },
   { match: /\belbows?\b/i, family: "Elbow", terms: ["elbow", "long radius elbow", "90 degree elbow", "butt weld elbow"], arabic: "كوع" },
   { match: /\btees?\b/i, family: "Tee", terms: ["tee", "equal tee", "butt weld tee"], arabic: "تي" },
   { match: /\breducers?\b/i, family: "Reducer", terms: ["reducer", "concentric reducer", "eccentric reducer"], arabic: "مخفض" },
@@ -145,8 +153,35 @@ function arabicRegionRelevant(location: string | null): boolean {
   );
 }
 
+function fastenerSpecText(item: PlannerItem): string[] {
+  const fastener = parseFastenerSpecJson(item.fastenerSpecJson);
+  if (!fastener) return [];
+  return [
+    fastener.diameter,
+    fastener.lengthMm != null ? `${fastener.lengthMm}mm` : null,
+    fastener.threadSeries ? THREAD_LABELS[fastener.threadSeries] : null,
+    fastener.pitchMm != null ? `${fastener.pitchMm}mm pitch` : null,
+    fastener.material,
+    fastener.propertyClass,
+    fastener.finish ? FINISH_LABELS[fastener.finish] : null,
+    fastener.standard,
+  ].filter((value): value is string => Boolean(value && value.trim()));
+}
+
 function specText(item: PlannerItem): string {
+  // OEM identity travels with every specification text, including follow-up
+  // rounds. A later search that drops the current or old manufacturer part
+  // number stops being about the requested spare, so both are always kept.
+  const oem = oemIdentifiers(item);
+  // Identifiers come first so a 300-character query cap can never truncate a
+  // requested part number out of a later round. Structured fastener attributes
+  // follow the identity so a query never loses the diameter, length or thread.
   return unique([
+    oem.partNumber,
+    oem.oldPartNumber,
+    oem.manufacturer,
+    oem.model,
+    ...fastenerSpecText(item),
     item.size,
     item.material,
     item.grade,
@@ -209,6 +244,58 @@ function fieldValue(item: PlannerItem, key: string): string | null {
   return clean(map[key]);
 }
 
+type OemIdentifiers = {
+  manufacturer: string | null;
+  partNumber: string | null;
+  oldPartNumber: string | null;
+  model: string | null;
+  compatibleEquipment: string | null;
+  equipmentReference: string | null;
+};
+
+/**
+ * Pull OEM identifiers from the versioned industrial spec first, then from the
+ * immutable extraction snapshot. The source text is used only for labelled
+ * values, so an arbitrary serial number never becomes a part number.
+ */
+function oemIdentifiers(item: PlannerItem): OemIdentifiers {
+  const industrial = parseIndustrialSpecJson(item.industrialSpecJson);
+  const attributes = industrial?.attributes ?? {};
+  const snapshot = parseJson<{ otherSpecs?: Record<string, unknown> }>(item.extractedJson, {});
+  const other = snapshot.otherSpecs ?? {};
+  const value = (...values: unknown[]): string | null => {
+    for (const candidate of values) {
+      if (typeof candidate !== "string") continue;
+      const cleaned = clean(candidate);
+      if (cleaned) return cleaned;
+    }
+    return null;
+  };
+  const source = `${item.description}\n${item.rawText ?? ""}`;
+  const labelled = (pattern: RegExp) => source.match(pattern)?.[1]?.trim() ?? null;
+  const partNumber = value(
+    attributes.partNumber,
+    other.partNumber,
+    labelled(/\b(?:p\/?n|part\s*(?:no\.?|number)|mfr\s*(?:part\s*)?(?:no\.?|number)|manufacturer\s*(?:part\s*)?(?:no\.?|number))\s*[:#-]?\s*([A-Z0-9][A-Z0-9./_-]{2,40})/i),
+  );
+  const oldPartNumber = value(
+    attributes.oldPartNumber,
+    other.oldPartNumber,
+    labelled(/\b(?:old|previous|former)\s*(?:p\/?n|part\s*(?:no\.?|number)|catalog(?:ue)?\s*(?:no\.?|number))\s*[:#-]?\s*([A-Z0-9][A-Z0-9./_-]{2,40})/i),
+  );
+  return {
+    manufacturer: value(attributes.manufacturer, other.manufacturer, item.brand),
+    partNumber: partNumber?.toUpperCase() ?? null,
+    oldPartNumber: oldPartNumber?.toUpperCase() ?? null,
+    model: value(attributes.model, other.model),
+    compatibleEquipment: value(attributes.compatibleEquipment, other.compatibleEquipment),
+    equipmentReference: value(
+      other.equipmentReference,
+      labelled(/\b(?:equipment\s*(?:ref(?:erence)?|no\.?|id|tag)|(?:mol\s*)?eqp)\s*[:#-]?\s*([A-Z0-9][A-Z0-9/., _-]{2,180})/i),
+    ),
+  };
+}
+
 function labelsForCategory(item: PlannerItem): Array<{ key: string; label: string; required: boolean }> {
   const industrial = parseIndustrialSpecJson(item.industrialSpecJson);
   const schema = industrial ? schemaFor(industrial.category) : null;
@@ -250,15 +337,26 @@ export function deriveProductUnderstanding(item: PlannerItem, context: PlannerCo
   }
 
   const delivery = deliveryLocation(item, context);
+  const oem = oemIdentifiers(item);
+  const fastener = parseFastenerSpecJson(item.fastenerSpecJson);
   return {
     productFamily: bounded(family.family, 120),
     productName: bounded(item.description, 240) ?? bounded(family.family, 240) ?? "Industrial product",
     commonTerminology: unique(family.terms).map((term) => term.slice(0, 80)),
-    material: bounded(item.material, 100) ?? bounded(industrial?.attributes.material, 100),
-    grade: bounded(item.grade, 80) ?? bounded(industrial?.attributes.grade, 80),
-    manufacturingStandard: bounded(item.standard, 120) ?? bounded(industrial?.attributes.standard, 120),
-    dimensions: bounded(industrial?.attributes.dimensions, 160) ?? bounded(industrial?.attributes.outsideDiameter, 160),
-    diameter: bounded(item.size, 80) ?? bounded(industrial?.attributes.nominalSize, 80),
+    material: bounded(item.material, 100) ?? bounded(industrial?.attributes.material, 100) ?? bounded(fastener?.material, 100),
+    grade:
+      bounded(item.grade, 80) ??
+      bounded(industrial?.attributes.grade, 80) ??
+      bounded(fastener?.propertyClass, 80),
+    manufacturingStandard:
+      bounded(item.standard, 120) ??
+      bounded(industrial?.attributes.standard, 120) ??
+      bounded(fastener?.standard, 120),
+    dimensions:
+      bounded(industrial?.attributes.dimensions, 160) ??
+      bounded(industrial?.attributes.outsideDiameter, 160) ??
+      (fastener?.lengthMm != null ? `${fastener.lengthMm} mm length` : null),
+    diameter: bounded(item.size, 80) ?? bounded(industrial?.attributes.nominalSize, 80) ?? bounded(fastener?.diameter, 80),
     scheduleOrWallThickness:
       bounded(item.schedule, 80) ??
       bounded(industrial?.attributes.schedule, 80) ??
@@ -268,8 +366,17 @@ export function deriveProductUnderstanding(item: PlannerItem, context: PlannerCo
       bounded(industrial?.attributes.pressureClass, 80) ??
       bounded(industrial?.attributes.pressureRating, 80),
     connectionType: bounded(industrial?.attributes.connection, 80) ?? bounded(industrial?.attributes.endConnection, 80),
-    finish: bounded(industrial?.attributes.finish, 80) ?? bounded(industrial?.attributes.coating, 80),
+    finish:
+      bounded(industrial?.attributes.finish, 80) ??
+      bounded(industrial?.attributes.coating, 80) ??
+      (fastener?.finish ? FINISH_LABELS[fastener.finish] : null),
     brand: bounded(item.brand, 100) ?? bounded(industrial?.attributes.manufacturer, 100),
+    manufacturer: bounded(oem.manufacturer, 160),
+    partNumber: bounded(oem.partNumber, 80),
+    oldPartNumber: bounded(oem.oldPartNumber, 80),
+    model: bounded(oem.model, 120),
+    compatibleEquipment: bounded(oem.compatibleEquipment, 240),
+    equipmentReference: bounded(oem.equipmentReference, 240),
     quantity: item.quantityToSource ?? item.quantity,
     unit: bounded(item.unit, 24) ?? "pcs",
     deliveryLocation: bounded(delivery, 200),
@@ -328,6 +435,7 @@ export function buildResearchPlan(item: PlannerItem, context: PlannerContext = {
   const product = deriveProductUnderstanding(item, context);
   const family = productFamily(item);
   const spec = specText(item);
+  const oem = oemIdentifiers(item);
   // Put the extracted specification fields first so their canonical notation
   // survives when the free-text description repeats the same words (for example
   // "schedule 40" in the description and "SCH 40" in the schedule field).
@@ -336,6 +444,65 @@ export function buildResearchPlan(item: PlannerItem, context: PlannerContext = {
   const location = product.deliveryLocation;
   const queries: ResearchQuery[] = [];
   const seen = new Set<string>();
+
+  // OEM instrumentation and control spares are researched by identity before
+  // product-family terminology. The identifier is deliberately retained in
+  // every early query; a similar number is never silently considered a match.
+  if (oem.partNumber) {
+    if (oem.manufacturer) {
+      addQuery(queries, seen, {
+        query: `"${oem.partNumber}" "${oem.manufacturer}"`,
+        productTarget: target,
+        objective: "Find the exact current manufacturer part number from the named OEM.",
+        requiredEvidence: "OEM catalogue or authorised distributor page showing the exact current part number.",
+        category: "EXACT_SPECIFICATION",
+        reason: "An exact OEM identifier is the strongest sourcing signal and must be searched before generic alternatives.",
+        location,
+      });
+    }
+    addQuery(queries, seen, {
+      query: `"${oem.partNumber}"`,
+      productTarget: target,
+      objective: "Find evidence for the exact current manufacturer part number.",
+      requiredEvidence: "Published page, datasheet or catalogue explicitly naming the exact part number.",
+      category: "EXACT_SPECIFICATION",
+      reason: "The exact part number is searched independently in case the OEM name is omitted from a listing.",
+      location,
+    });
+  }
+  if (oem.oldPartNumber) {
+    addQuery(queries, seen, {
+      query: `${oem.manufacturer ? `"${oem.manufacturer}" ` : ""}"${oem.oldPartNumber}"`,
+      productTarget: target,
+      objective: "Find the stated old part number without substituting it for the current number.",
+      requiredEvidence: "OEM or distributor evidence naming the old part number.",
+      category: "EXACT_SPECIFICATION",
+      reason: "Old part numbers are distinct commercial identities and can uncover legacy stock or supersession evidence.",
+      location,
+    });
+    if (oem.partNumber) {
+      addQuery(queries, seen, {
+        query: `"${oem.partNumber}" "${oem.oldPartNumber}"`,
+        productTarget: target,
+        objective: "Verify whether the stated current and old part numbers have a documented relationship.",
+        requiredEvidence: "OEM supersession, cross-reference or catalogue evidence naming both identifiers.",
+        category: "CATALOGUE",
+        reason: "No equivalence is assumed; the relationship must be evidenced and still requires owner approval.",
+        location,
+      });
+    }
+  }
+  if (oem.model || oem.compatibleEquipment || oem.equipmentReference) {
+    addQuery(queries, seen, {
+      query: `${oem.partNumber ? `"${oem.partNumber}" ` : ""}${oem.model ? `"${oem.model}" ` : ""}${oem.compatibleEquipment ?? ""} ${oem.equipmentReference ?? ""}`,
+      productTarget: target,
+      objective: "Find OEM catalogue evidence for the stated model and compatible equipment.",
+      requiredEvidence: "Published compatibility or equipment-reference evidence, not an inferred substitute.",
+      category: "CATALOGUE",
+      reason: "Instrumentation spares require documented model and equipment compatibility.",
+      location,
+    });
+  }
 
   addQuery(queries, seen, {
     query: `${core} supplier`,
@@ -537,7 +704,7 @@ export function planFollowUpQueries(input: {
         location: input.plan.product.deliveryLocation,
       });
       addQuery(queries, seen, {
-        query: `site:${domain} catalogue PDF ${family.terms[0]}`,
+        query: `site:${domain} catalogue PDF ${family.terms[0]} ${spec}`,
         productTarget: target,
         objective: "Find a catalogue or datasheet that may contain the unresolved attributes.",
         requiredEvidence: "Catalogue/datasheet page with the missing attributes.",
@@ -599,6 +766,7 @@ export async function augmentPlanWithAi(
     /** Called once an AI request is actually attempted, whether or not it succeeds. */
     onAttempt?: () => void;
     onUsage?: (usage: AIUsageSnapshot) => void;
+    researchBudget?: ResearchBudgetContext;
   } = {},
 ): Promise<ResearchPlan> {
   if (!aiStatus().configured) return plan;
@@ -618,6 +786,7 @@ export async function augmentPlanWithAi(
       maxTokens: 900,
       jobType: "sourcing.deep_research.plan",
       enquiryId: options.enquiryId ?? null,
+      researchBudget: options.researchBudget,
     },
     AiQuerySchema,
   );

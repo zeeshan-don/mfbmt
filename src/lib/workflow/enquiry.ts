@@ -564,6 +564,9 @@ export async function extractEnquiryById(
         enquiryId: enquiry.id,
         messageId: sourceMessage?.id ?? null,
         force: options.forceDocumentProcessing,
+        // The stored analysis keeps text and tables but never page images. Every
+        // extraction re-reads the private original so vision input exists again.
+        rehydrateImages: true,
         attachments: enquiry.attachments.map((attachment) => ({
           id: attachment.id,
           filename: attachment.filename,
@@ -674,7 +677,12 @@ export async function extractEnquiryById(
       subject: sourceMessage?.subject ?? null,
       documents: extractionDocuments,
     },
-    { industrial: industrialSpecs },
+    {
+      industrial: industrialSpecs,
+      // An explicit re-process must bypass the extraction cache so the images
+      // and the current prompt are actually used again.
+      force: options.forceDocumentProcessing,
+    },
   );
 
   // Optional second AI pass for low-confidence extractions. Only runs when the
@@ -755,7 +763,15 @@ export async function extractEnquiryById(
         sourceRef: item.sourceRef ?? null,
         clarificationQuestion: item.clarificationQuestion,
         reviewStatus: item.clarificationQuestion ? "NEEDS_CLARIFICATION" : "PENDING",
-        extractedJson: stringifyJson(item),
+        // Keep how this line was read with the line itself, so a later reviewer
+        // can tell vision extraction from a text-only fallback.
+        extractedJson: stringifyJson({
+          ...item,
+          extractionQuality: {
+            source: extraction.source,
+            vision: extraction.vision ?? null,
+          },
+        }),
         industrialSpecJson: item.industrialSpec ? stringifyJson(item.industrialSpec) : null,
         fastenerSpecJson: item.fastenerSpec ? stringifyJson(item.fastenerSpec) : null,
         fastenerType: item.fastenerSpec?.type ?? null,
@@ -798,7 +814,18 @@ export async function extractEnquiryById(
       : null;
   const deadlineExpired =
     responseDeadline != null && responseDeadline.getTime() + 24 * 60 * 60 * 1000 < Date.now();
-  let requiresReview = items.length === 0 || unreadableFiles > 0 || extraction.source === "rule";
+  // Images are the only record of a photographed or scanned RFQ. When those
+  // images were not actually read by a vision model, the lines still exist but
+  // they are not verified enough for an automatic supplier search.
+  const imageCount = documents.reduce((sum, doc) => sum + (doc.images?.length ?? 0), 0);
+  const visionVerified = extraction.source === "ai" && extraction.vision?.succeeded === true;
+  const autoSourcingBlocked = imageCount > 0 && !visionVerified;
+
+  let requiresReview =
+    items.length === 0 ||
+    unreadableFiles > 0 ||
+    extraction.source === "rule" ||
+    autoSourcingBlocked;
   if (deadlineExpired) requiresReview = true;
 
   await db.enquiry.update({
@@ -823,6 +850,8 @@ export async function extractEnquiryById(
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
           : unreadableFiles > 0
           ? "Some attachments need a quick check. Please compare the products with the original document."
+          : autoSourcingBlocked
+          ? "The page images were not verified by the AI vision model, so these lines were not sourced automatically. Compare them with the original attachment, then review and source them."
           : items.length === 0
             ? "No product lines could be found. Please add them or check the original document."
             : extraction.aiError
@@ -836,7 +865,8 @@ export async function extractEnquiryById(
   let cappedItems = 0;
   for (const item of items) {
     const missing = parseJson<string[]>(item.missingFields, []);
-    if (missing.length === 0 && item.quantityToSource > 0) {
+    // A review flag must actually stop unsafe automatic sourcing.
+    if (!autoSourcingBlocked && missing.length === 0 && item.quantityToSource > 0) {
       if (sourcingSlots <= 0) {
         cappedItems += 1;
         continue;

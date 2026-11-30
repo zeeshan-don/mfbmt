@@ -6,7 +6,7 @@ import { Card, PageHeader } from "@/components/ui";
 import { reconcileOutboundAction } from "./outbound-actions";
 
 export default async function ObservabilityPage() {
-  const user = await requireOwner();
+  await requireOwner();
   const [pendingApprovals, needsReview, failedJobs, deadLetters, integrations, outbound] = await Promise.all([
     db.approval.count({ where: { status: "PENDING" } }),
     db.enquiry.count({ where: { status: "NEEDS_REVIEW" } }),

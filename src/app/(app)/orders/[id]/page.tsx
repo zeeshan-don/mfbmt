@@ -1,11 +1,10 @@
-import Link from "next/link";
 import { randomUUID } from "node:crypto";
 import { notFound } from "next/navigation";
 import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
 import { formatDate, formatDateTime } from "@/lib/format";
 import { parseJson } from "@/lib/json";
-import { Badge, Button, ButtonLink, Card, CardHeader, DataTable, Notice, PageHeader, Td, Th, inputClass, statusTone, textareaClass } from "@/components/ui";
+import { Badge, Button, ButtonLink, Card, CardHeader, DataTable, Notice, PageHeader, Td, Th, inputClass, statusTone } from "@/components/ui";
 import { dec, money, toMoneyString } from "@/lib/orders/money";
 import { orderMetrics, deliveryAvailability } from "@/lib/orders/metrics";
 import { orderProgress, SALES_ORDER_STATUS_LABELS } from "@/lib/orders/state";

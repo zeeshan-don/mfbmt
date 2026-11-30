@@ -13,6 +13,7 @@ import {
 import { extractDocument, type DocumentText } from "../intake/documents";
 import { processDocumentPackage, type DocumentPackageSummary } from "../intake/documentPackage";
 import { requireTenantId } from "../tenant";
+import { parseInboundBody } from "../email/inboundBody";
 import { recomputeOffersForItem } from "../costing/evaluate";
 import { ensureSourcingApproval } from "./approvals";
 import { env } from "../env";
@@ -48,7 +49,7 @@ import {
  */
 
 const TOKEN_PATTERN = /\bRFQ-([A-Z0-9]{8,24})\b/i;
-const CURRENCY_PATTERN = /\b(AED|USD|EUR|GBP|SAR|QAR|OMR|KWD|BHD|INR|CNY|JPY|KRW|KRW)\b/i;
+const CURRENCY_PATTERN = /\b(AED|USD|EUR|GBP|SAR|QAR|OMR|KWD|BHD|INR|CNY|JPY|KRW)\b/i;
 
 export type ReplyCorrelationInput = {
   fromAddress: string;
@@ -83,9 +84,18 @@ export type ReplyCorrelation = {
   reasons: string[];
 };
 
+export function extractCorrelationTokens(text: string | null | undefined): string[] {
+  if (!text) return [];
+  const pattern = new RegExp(TOKEN_PATTERN.source, "gi");
+  const tokens = new Set<string>();
+  for (const match of text.matchAll(pattern)) {
+    if (match[1]) tokens.add(match[1].toUpperCase());
+  }
+  return [...tokens];
+}
+
 export function extractCorrelationToken(text: string | null | undefined): string | null {
-  if (!text) return null;
-  return text.match(TOKEN_PATTERN)?.[1]?.toUpperCase() ?? null;
+  return extractCorrelationTokens(text)[0] ?? null;
 }
 
 function headerIds(value: string | null | undefined): string[] {
@@ -94,6 +104,31 @@ function headerIds(value: string | null | undefined): string[] {
     .split(/[\s,<>]+/)
     .map((part) => part.trim())
     .filter((part) => part.length > 3);
+}
+
+function messageId(value: string | null | undefined): string {
+  // Provider ids are stored as the RFC Message-ID local part (Gmail/Graph),
+  // while headers carry the full <local@domain> form. Compare local parts
+  // exactly; never substring-match, so "msg-1" cannot match "msg-10".
+  const raw = (value ?? "").trim().replace(/^<+/, "").replace(/>+$/, "").toLowerCase();
+  const at = raw.lastIndexOf("@");
+  return at > 0 ? raw.slice(0, at) : raw;
+}
+
+function sameMessageId(a: string | null | undefined, b: string | null | undefined): boolean {
+  const left = messageId(a);
+  const right = messageId(b);
+  return Boolean(left && right && left === right);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Whole reference match, so ENQ-1 never matches ENQ-10. */
+function containsReference(text: string, reference: string | null | undefined): boolean {
+  if (!reference) return false;
+  return new RegExp(`(?:^|[^A-Za-z0-9])${escapeRegExp(reference)}(?:$|[^A-Za-z0-9])`, "i").test(text);
 }
 
 function sameAddress(a: string | null | undefined, b: string | null | undefined): boolean {
@@ -112,7 +147,7 @@ export function correlateSupplierReply(
   const subject = input.subject ?? "";
   const body = input.bodyText ?? "";
   const combined = `${subject}\n${body}`;
-  const token = extractCorrelationToken(combined);
+  const tokens = extractCorrelationTokens(combined);
   const references = [...headerIds(input.references), ...headerIds(input.inReplyTo)];
   const reasons: string[] = [];
 
@@ -125,17 +160,20 @@ export function correlateSupplierReply(
       method = "provider_thread";
     } else if (
       candidate.providerMessageId &&
-      references.some((reference) => reference.includes(candidate.providerMessageId!) || candidate.providerMessageId!.includes(reference))
+      references.some((reference) => sameMessageId(reference, candidate.providerMessageId))
     ) {
       score = 100;
       method = "message_id_header";
-    } else if (candidate.providerMessageId && input.internetMessageId && input.internetMessageId === candidate.providerMessageId) {
+    } else if (candidate.providerMessageId && sameMessageId(input.internetMessageId, candidate.providerMessageId)) {
       score = 100;
       method = "provider_message";
-    } else if (candidate.correlationToken && token && candidate.correlationToken.toUpperCase() === token) {
+    } else if (
+      candidate.correlationToken &&
+      tokens.includes(candidate.correlationToken.toUpperCase())
+    ) {
       score = 95;
       method = "rfq_token";
-    } else if (candidate.publicRef && combined.toUpperCase().includes(candidate.publicRef.toUpperCase())) {
+    } else if (containsReference(combined, candidate.publicRef)) {
       score = 80;
       method = "enquiry_reference";
     } else if (
@@ -275,19 +313,25 @@ export function extractSupplierQuoteTerms(body: string, subject?: string | null)
   const lower = text.toLowerCase();
   const confidence: Record<string, number> = {};
 
-  const currencyFromText = text.match(CURRENCY_PATTERN)?.[1]?.toUpperCase() ?? null;
+  let currency = text.match(CURRENCY_PATTERN)?.[1]?.toUpperCase() ?? null;
 
   // A unit price needs a unit/price context. A bare total or line total is never
-  // promoted to a unit price.
+  // promoted to a unit price, and a bare "rate" (tax/exchange/delivery rate) is
+  // not a price at all.
   let unitPrice: number | null = null;
   const pricePatterns: Array<RegExp> = [
     new RegExp(`\\b(?:AED|USD|EUR|GBP|SAR|QAR|OMR|KWD|BHD|INR|CNY|JPY|KRW)\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*(?:/|per)\\s*(?:pcs?|pc|kg|m|meter|metre|set|unit|litre|liter|ton|bag|drum)\\b`, "i"),
-    new RegExp(`\\b(?:unit\\s*price|price\\s*per|unit\\s*rate|rate)\\s*[:=]?\\s*(?:AED|USD|EUR|GBP|SAR|QAR|OMR|KWD|BHD|INR|CNY|JPY|KRW)?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)`, "i"),
+    new RegExp(`\\b(?:unit\\s*price|price\\s*per(?:\\s*unit)?|unit\\s*rate)\\s*[:=]?\\s*(?:AED|USD|EUR|GBP|SAR|QAR|OMR|KWD|BHD|INR|CNY|JPY|KRW)?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)`, "i"),
     new RegExp(`\\b([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*(?:AED|USD|EUR|GBP|SAR|QAR|OMR|KWD|BHD|INR|CNY|JPY|KRW)\\s*(?:/|per)\\s*(?:pcs?|pc|kg|m|meter|metre|set|unit|litre|liter|ton|bag|drum)\\b`, "i"),
   ];
   for (const pattern of pricePatterns) {
-    const value = matchNumber(text, pattern);
+    const match = text.match(pattern);
+    const value = toNumber(match?.[1]);
     if (value != null) {
+      // The currency that actually qualified this number wins over an unrelated
+      // currency mentioned earlier in the email.
+      const priceCurrency = match?.[0].match(CURRENCY_PATTERN)?.[1]?.toUpperCase() ?? null;
+      if (priceCurrency) currency = priceCurrency;
       unitPrice = value;
       confidence.unitPrice = 0.9;
       break;
@@ -394,7 +438,7 @@ export function extractSupplierQuoteTerms(body: string, subject?: string | null)
 
   const missingCommercial = missingCommercialFor({
     unitPrice,
-    currency: currencyFromText,
+    currency,
     leadTimeDays,
     shippingCost,
     taxes,
@@ -411,7 +455,7 @@ export function extractSupplierQuoteTerms(body: string, subject?: string | null)
     quoteRef,
     description,
     unitPrice,
-    currency: currencyFromText,
+    currency,
     quantityAvailable,
     moq,
     leadTimeDays: leadTimeDays != null ? Math.round(leadTimeDays) : null,
@@ -806,6 +850,8 @@ export type SupplierReplyInput = {
   fromName?: string | null;
   subject?: string | null;
   body: string;
+  /** Raw rich body from Gmail/Graph. It is parsed once and never flattened for AI extraction. */
+  bodyHtml?: string | null;
   receivedAt?: Date;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
 };
@@ -1004,11 +1050,6 @@ async function materializeOffer(input: {
     where: { id: quote.id },
     data: { status: "RESPONDED", respondedAt: input.receivedAt },
   });
-  await db.supplierOffer.update({
-    where: { id: offer.id },
-    data: { procurementQuantity: null },
-  });
-
   await recomputeOffersForItem(quote.enquiryItem.id);
   await db.enquiryItem.update({
     where: { id: quote.enquiryItem.id },
@@ -1068,13 +1109,16 @@ async function recordSupplierBounce(body: string, subject: string | null): Promi
 export async function ingestSupplierReply(input: SupplierReplyInput): Promise<SupplierReplyResult> {
   const from = input.from.trim().toLowerCase();
   if (!from) return { handled: false, reason: "No sender address." };
+  const inbound = await parseInboundBody({ plain: input.body, html: input.bodyHtml });
+  const body = inbound.text;
+  const bodyTables = inbound.tables;
 
   const supplier = await findSupplierByEmail(from);
   const looksLikeBounce =
     /mailer-daemon|postmaster|mail delivery subsystem/i.test(from) ||
     /undeliverable|delivery status notification|delivery has failed|returned mail|failure notice/i.test(input.subject ?? "");
   if (!supplier && looksLikeBounce) {
-    await recordSupplierBounce(input.body, input.subject ?? null);
+    await recordSupplierBounce(body, input.subject ?? null);
     return { handled: true, reason: "Delivery failure recorded." };
   }
 
@@ -1101,7 +1145,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     const probeDocuments: Array<{ filename: string; text: string }> = [];
     const quick = detectSupplierIntentByRules({
       subject: input.subject,
-      body: input.body,
+      body,
       documents: (input.attachments ?? []).map((file) => ({ filename: file.filename, text: "" })),
     });
     if (quick.supplierPlausible === false && (input.attachments?.length ?? 0) > 0) {
@@ -1118,7 +1162,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     }
     senderIntent = await detectSupplierIntent({
       subject: input.subject,
-      body: input.body,
+      body,
       fromName: input.fromName ?? null,
       documents: probeDocuments,
       // Unknown-sender privacy stays opt-in. A clearly priced business document
@@ -1149,7 +1193,8 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
       fromAddress: from,
       fromName: input.fromName ?? null,
       subject: input.subject?.slice(0, 300) ?? null,
-      bodySummary: input.body.slice(0, 4000),
+      bodySummary: body.slice(0, 4000),
+      bodyTablesJson: bodyTables.length > 0 ? stringifyJson(bodyTables) : null,
       attachmentsJson: "[]",
       extractionStatus: "PENDING",
       matchingStatus: "UNMATCHED",
@@ -1203,10 +1248,18 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   // reading it is the gap this pass closes.
   const attachmentReading = await readSupplierAttachments(reply.id, savedAttachments);
 
-  const unknownToken = extractCorrelationToken(`${input.subject ?? ""}\n${input.body}`);
+  const unknownTokens = extractCorrelationTokens(`${input.subject ?? ""}\n${body}`);
+  const unknownMessageIds = [
+    ...headerIds(input.internetMessageId),
+    ...headerIds(input.inReplyTo),
+    ...headerIds(input.references),
+  ];
+  // An unknown sender has no supplierId, so a strong provider header or any RFQ
+  // token must be able to select the candidate quote before correlation runs.
   const unknownStrongSignals = [
     ...(input.providerThreadId ? [{ providerThreadId: input.providerThreadId }] : []),
-    ...(unknownToken ? [{ correlationToken: unknownToken }] : []),
+    ...(unknownTokens.length > 0 ? [{ correlationToken: { in: unknownTokens } }] : []),
+    ...(unknownMessageIds.length > 0 ? [{ providerMessageId: { in: unknownMessageIds } }] : []),
   ];
   const quoteInclude = {
     supplier: { select: { name: true } },
@@ -1271,7 +1324,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     {
       fromAddress: from,
       subject: input.subject,
-      bodyText: input.body,
+      bodyText: body,
       providerThreadId: input.providerThreadId,
       internetMessageId: input.internetMessageId,
       inReplyTo: input.inReplyTo,
@@ -1280,7 +1333,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     candidates,
   );
 
-  const bodyTerms = extractSupplierQuoteTerms(input.body, input.subject);
+  const bodyTerms = extractSupplierQuoteTerms(body, input.subject);
   const merged = mergeSupplierAttachmentTerms(bodyTerms, attachmentReading.documents);
   const terms = merged.terms;
   const matchedQuote = correlation.quoteId ? quotes.find((quote) => quote.id === correlation.quoteId) : null;
@@ -1304,7 +1357,8 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   try {
     aiOutcome = await extractSupplierQuotation({
       subject: input.subject,
-      body: input.body,
+      body,
+      bodyTables,
       fromName: input.fromName ?? null,
       fromAddress: from,
       documents: aiDocuments,
@@ -1368,7 +1422,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
       {
         fromAddress: from,
         subject: input.subject,
-        bodyText: input.body,
+        bodyText: body,
         providerThreadId: input.providerThreadId,
         internetMessageId: input.internetMessageId,
         inReplyTo: input.inReplyTo,
@@ -1391,7 +1445,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
       const acknowledgement = await ingestPurchaseOrderAcknowledgement({
         supplierReplyId: reply.id,
         purchaseOrderId: poCorrelation.purchaseOrderId,
-        body: input.body,
+        body,
         receivedAt: input.receivedAt ?? new Date(),
         quotedItems: aiData?.quoted_items ?? [],
       });
@@ -1460,23 +1514,42 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     }
   }
 
+  const aiIntent = aiData?.supplier_intent ?? senderIntent?.intent ?? null;
+  const aiConfidence = aiData?.extraction_confidence ?? senderIntent?.confidence ?? null;
+  const quotedItems = aiData?.quoted_items ?? [];
+  const negativeIntent =
+    aiIntent != null &&
+    ["CUSTOMER_ENQUIRY", "OTHER", "PO_ACKNOWLEDGEMENT"].includes(aiIntent) &&
+    (aiConfidence ?? 0) >= 0.65;
+  // A supplier offer needs a commercial term. A declined, out-of-office or
+  // general reply must stay a review record, never a QUOTE_RECEIVED offer.
+  const hasQuotedCommercial = finalTerms.unitPrice != null || quotedItems.length > 0;
   let offerId: string | null = null;
+  let noOfferReason: string | null = null;
   if (correlation.status === "MATCHED" && matchedQuote) {
-    offerId = await materializeOffer({
-      replyId: reply.id,
-      quote: matchedQuote,
-      terms: finalTerms,
-      bodySummary: input.body,
-      attachmentNames: savedAttachments.map((attachment) => attachment.filename),
-      attachmentEvidence: merged.evidence,
-      attachmentProvenance: merged.provenance,
-      fieldsFromAttachments: merged.fromAttachments,
-      receivedAt: input.receivedAt ?? new Date(),
-      ai: aiData,
-      aiMerge,
-      aiStatus: aiOutcome.status,
-      senderIntent,
-    });
+    if (negativeIntent) {
+      noOfferReason = `The reply was classified as ${String(aiIntent).replaceAll("_", " ").toLowerCase()}; no supplier offer was created.`;
+    } else if (matchedQuote.items.length > 1) {
+      noOfferReason = "The reply belongs to a multi-line RFQ. Attach the quoted lines manually.";
+    } else if (!hasQuotedCommercial) {
+      noOfferReason = "The reply did not state a unit price or a quoted line; no supplier offer was created.";
+    } else {
+      offerId = await materializeOffer({
+        replyId: reply.id,
+        quote: matchedQuote,
+        terms: finalTerms,
+        bodySummary: body,
+        attachmentNames: savedAttachments.map((attachment) => attachment.filename),
+        attachmentEvidence: merged.evidence,
+        attachmentProvenance: merged.provenance,
+        fieldsFromAttachments: merged.fromAttachments,
+        receivedAt: input.receivedAt ?? new Date(),
+        ai: aiData,
+        aiMerge,
+        aiStatus: aiOutcome.status,
+        senderIntent,
+      });
+    }
   }
 
   // Once matched, link the retained files to the enquiry as well so they are
@@ -1490,9 +1563,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
 
   const attachmentFailures = [...validationFailures, ...attachmentReading.failures];
   const hasTerms =
-    finalTerms.unitPrice != null ||
-    finalTerms.description != null ||
-    (aiData?.quoted_items.length ?? 0) > 0;
+    hasQuotedCommercial || finalTerms.quantityAvailable != null || finalTerms.leadTimeDays != null;
   const extractionStatus = hasTerms
     ? "EXTRACTED"
     : savedAttachments.length > 0 && attachmentFailures.length > 0
@@ -1500,9 +1571,6 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
       : "NO_TERMS";
   const offerIds = offerId ? [offerId] : [];
   const aiError = aiOutcome.status === "OK" ? null : aiOutcome.error;
-  const aiIntent = aiData?.supplier_intent ?? senderIntent?.intent ?? null;
-  const aiConfidence = aiData?.extraction_confidence ?? senderIntent?.confidence ?? null;
-  const quotedItems = aiData?.quoted_items ?? [];
   const primaryQuotedItemIndex = aiMerge?.primaryItem ? quotedItems.indexOf(aiMerge.primaryItem) : null;
   const aiProvenance = { ...merged.provenance, ...(aiMerge?.provenance ?? {}) };
   const conflicts = aiMerge?.conflicts ?? [];
@@ -1534,6 +1602,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
           usage: aiOutcome.status === "OK" ? (aiOutcome.usage ?? null) : null,
         },
         offerIds,
+        noOfferReason,
         attachmentFailures,
         documentExtraction: merged.evidence,
         documentPackage: attachmentReading.packageSummary,
@@ -1618,6 +1687,13 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
           ? "A supplier reply needs matching"
           : "An unmatched supplier email was received",
       body: `${supplier.name}: ${(input.subject ?? "no subject").slice(0, 120)}`,
+      link: `/suppliers/replies`,
+    });
+  } else if (!offerId) {
+    await notifyOwner({
+      type: "SUPPLIER_REPLY_REVIEW",
+      title: "A supplier reply needs a manual quotation",
+      body: `${supplier.name}: ${noOfferReason ?? "No supplier offer could be created."}`,
       link: `/suppliers/replies`,
     });
   }

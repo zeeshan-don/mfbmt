@@ -97,7 +97,7 @@ Both units need write access to `STORAGE_ROOT`. The database is a separate Postg
 ### Docker sketch
 
 ```dockerfile
-FROM node:22-bookworm-slim
+FROM node:24-bookworm-slim
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci

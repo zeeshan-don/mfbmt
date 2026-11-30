@@ -12,6 +12,7 @@ import {
   pageTypeFor,
   supplierProfileFromEvidence,
 } from "./evidence";
+import type { ResearchBudgetContext } from "./costs";
 import type { ResearchLimits } from "../../validation/research";
 
 export type InvestigatedPage = {
@@ -172,6 +173,7 @@ export async function investigateResearchUrl(input: {
   aiAllowed?: boolean;
   fetchAllowed?: boolean;
   enquiryId?: string | null;
+  researchBudget?: ResearchBudgetContext;
 }): Promise<InvestigatedPage> {
   const fetchedAt = new Date();
   const domain = normalizeDomain(input.url);
@@ -329,6 +331,7 @@ export async function investigateResearchUrl(input: {
       sourceType,
       retrievedAt: fetchedAt.toISOString(),
       enquiryId: input.enquiryId ?? null,
+      researchBudget: input.researchBudget,
     }).catch(() => ({ claims: [], supplier: null, usage: undefined }));
     // AI claims are already excerpt-verified. Deduplicate by field/value so the
     // same deterministic claim is not counted twice.

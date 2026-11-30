@@ -1,5 +1,7 @@
 /** Contract shared by every supplier discovery adapter. */
 
+import type { ResearchBudgetContext } from "./research/costs";
+
 export type AdapterStatus = "OK" | "PARTIAL" | "FAILED" | "SKIPPED" | "RATE_LIMITED" | "NOT_CONFIGURED";
 
 export type QueryRun = {
@@ -34,6 +36,8 @@ export type AdapterResult = {
   note?: string;
   queries: QueryRun[];
   candidates: SourcingCandidate[];
+  /** A provider call was refused before the network request by the budget ledger. */
+  budgetStopped?: boolean;
 };
 
 export type AdapterContext = {
@@ -53,6 +57,8 @@ export type AdapterContext = {
   };
   /** True when a public page may be fetched for evidence. */
   fetchPages: boolean;
+  /** Present only for a persisted Deep Research run; adapters use it before paid calls. */
+  researchBudget?: Omit<ResearchBudgetContext, "operationKey" | "service"> & { operationPrefix: string };
 };
 
 export interface SearchAdapter {

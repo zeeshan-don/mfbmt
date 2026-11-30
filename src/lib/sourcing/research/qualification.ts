@@ -230,7 +230,7 @@ export function qualifySupplierCandidate(input: {
   const conflicting: ResearchAttributeMatch[] = [];
   let usedApprovedEquivalence = false;
 
-  const claimFor = (field: string): ResearchEvidenceRecord | undefined => {
+  const claimFor = (field: string, requestedValue?: string): ResearchEvidenceRecord | undefined => {
     const aliases: Record<string, string[]> = {
       material: ["material", "bodyMaterial", "trimMaterial"],
       bodyMaterial: ["bodyMaterial", "material"],
@@ -255,7 +255,16 @@ export function qualifySupplierCandidate(input: {
       productName: ["productName", "productFamily", "productCategory"],
     };
     const fields = aliases[field] ?? [field];
-    return usable.find((entry) => fields.includes(entry.field) && Boolean(entry.value));
+    const claims = usable.filter((entry) => fields.includes(entry.field) && Boolean(entry.value));
+    if (claims.length === 0) return undefined;
+    // A page often lists several product sizes or variants. Use the claim that
+    // actually matches the request instead of whichever was extracted first,
+    // and only report a conflict when no published value can support it.
+    if (requestedValue) {
+      const matchingClaim = claims.find((entry) => comparable(field, requestedValue, entry.value ?? ""));
+      if (matchingClaim) return matchingClaim;
+    }
+    return claims.find((entry) => entry.verificationStatus === "SUPPORTED") ?? claims[0];
   };
 
   const familyTerms = [
@@ -280,7 +289,8 @@ export function qualifySupplierCandidate(input: {
       });
       continue;
     }
-    const match = attribute.field === "productFamily" ? undefined : claimFor(attribute.field);
+    const match =
+      attribute.field === "productFamily" ? undefined : claimFor(attribute.field, attribute.value);
     if (!match || !match.value) {
       missing.push({
         field: attribute.field,

@@ -23,6 +23,7 @@ const STATUS_LABEL: Record<string, string> = {
   FOLLOW_UP: "Searching unresolved gaps",
   COMPLETED: "Research complete",
   PARTIAL: "Research partly complete",
+  PARTIAL_BUDGET_EXHAUSTED: "Budget limit reached",
   FAILED: "Research failed",
   CANCELLED: "Research cancelled",
 };
@@ -103,9 +104,15 @@ export async function DeepResearchPanel({ itemId, isOwner }: { itemId: string; i
                 {run.searchRequests} search request{run.searchRequests === 1 ? "" : "s"} · {run.pageFetches} page
                 {run.pageFetches === 1 ? "" : "s"} read · {run.documentsProcessed} document
                 {run.documentsProcessed === 1 ? "" : "s"} · {run.aiCalls} AI reading call
-                {run.aiCalls === 1 ? "" : "s"} · estimated cost {formatMoney(run.estimatedCostUsd, "USD")}
-                {run.budgetAed != null ? ` (budget ${formatMoney(run.budgetAed, "AED")})` : ""}.
+                {run.aiCalls === 1 ? "" : "s"} · reserved {formatMoney(Number(run.reservedCostAed), "AED")} · estimated{" "}
+                {formatMoney(Number(run.estimatedCostAed), "AED")} · actual {formatMoney(Number(run.actualCostAed), "AED")}
+                {run.budgetAed != null ? ` (per-run limit ${formatMoney(run.budgetAed, "AED")})` : ""}.
               </p>
+              {run.costCoverageStatus !== "MONETARY_CAPPED" ? (
+                <p className="mt-1 text-[11px] text-warn">
+                  {run.unpricedRequests} operation{run.unpricedRequests === 1 ? "" : "s"} used the strict request ceiling because a verified rate card or AED FX record was missing. This is not a monetary hard cap.
+                </p>
+              ) : null}
             </div>
             {isOwner ? (
               <div className="flex flex-wrap gap-2">
@@ -114,10 +121,10 @@ export async function DeepResearchPanel({ itemId, isOwner }: { itemId: string; i
                     <input type="hidden" name="runId" value={run.id} />
                     <Button size="sm" variant="ghost">Cancel research</Button>
                   </form>
-                ) : run.status === "PARTIAL" || run.status === "FAILED" ? (
+                ) : run.status === "PARTIAL" || run.status === "PARTIAL_BUDGET_EXHAUSTED" || run.status === "FAILED" ? (
                   <form action={resumeDeepResearchAction}>
                     <input type="hidden" name="runId" value={run.id} />
-                    <Button size="sm">Resume remaining research</Button>
+                    <Button size="sm">{run.status === "PARTIAL_BUDGET_EXHAUSTED" ? "Resume after budget adjustment" : "Resume remaining research"}</Button>
                   </form>
                 ) : null}
               </div>

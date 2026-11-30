@@ -18,7 +18,7 @@ import { broadcastOrgRefresh } from "../realtime";
  * Long handlers run with a heartbeat so their lease is renewed; if the lease is
  * lost the result is discarded rather than written over a reclaimed job.
  */
-export async function processJob(jobId: string, workerId: string): Promise<{ ok: boolean; message: string }> {
+export async function processJob(jobId: string, _workerId: string): Promise<{ ok: boolean; message: string }> {
   const job = await db.backgroundJob.findUnique({ where: { id: jobId } });
   if (!job) return { ok: false, message: "Job not found" };
   const payload = parseJson<Record<string, string>>(job.payloadJson, {});
@@ -99,11 +99,17 @@ export async function processJob(jobId: string, workerId: string): Promise<{ ok:
               maxUrls: payload.maxUrls ? Number(payload.maxUrls) : undefined,
               maxPagesPerDomain: payload.maxPagesPerDomain ? Number(payload.maxPagesPerDomain) : undefined,
               maxConcurrentPages: payload.maxConcurrentPages ? Number(payload.maxConcurrentPages) : undefined,
-              budgetAed: payload.budgetAed ? Number(payload.budgetAed) : undefined,
+              budgetAed:
+                payload.budgetAed != null && payload.budgetAed !== "" ? Number(payload.budgetAed) : undefined,
             })
           : (() => {
               throw new Error("Missing enquiryItemId");
             })();
+      if (result.alreadyRunning) {
+        // Never report success for a job that did no work. A retry can resume a
+        // stale run; a live one must be left to its current worker.
+        return { ok: false, message: `${result.message} The existing run was left untouched.` };
+      }
       return {
         ok: result.status !== "FAILED",
         message: `${result.message} Queries: ${result.queries}; pages: ${result.pages}.`,

@@ -156,6 +156,26 @@ describe("automatic supplier email reply ingestion", () => {
     expect(await db.supplierEmailReply.count()).toBe(1);
   });
 
+  it("persists structured HTML price-table cells on the actual supplier-reply path", async () => {
+    const { supplier, quote } = await setupQuote("HTML1234");
+    const result = await ingestSupplierReply({
+      provider: "MICROSOFT365",
+      externalMessageId: "<reply-html@supplier.example>",
+      providerThreadId: "thread-gulf-1",
+      from: supplier.email!,
+      subject: "Re: Quotation request [RFQ-HTML1234]",
+      body: "Please see the offer below.",
+      bodyHtml: "<table><tr><th>Description</th><th>Qty</th><th>Unit price</th><th>Currency</th></tr><tr><td>Gate valve 2 inch</td><td>10</td><td>85.00</td><td>AED</td></tr></table>",
+    });
+    expect(result.handled).toBe(true);
+    expect(result.quoteId).toBe(quote.id);
+    const reply = await db.supplierEmailReply.findUnique({ where: { id: result.replyId! } });
+    const tables = JSON.parse(reply?.bodyTablesJson ?? "[]") as Array<{ header: string[]; rows: Array<{ cells: string[] }> }>;
+    expect(tables).toHaveLength(1);
+    expect(tables[0].header).toEqual(["Description", "Qty", "Unit price", "Currency"]);
+    expect(tables[0].rows[0].cells).toEqual(["Gate valve 2 inch", "10", "85.00", "AED"]);
+  });
+
   it("ignores a sender who is not a known supplier", async () => {
     const result = await ingestSupplierReply({
       provider: "GMAIL",

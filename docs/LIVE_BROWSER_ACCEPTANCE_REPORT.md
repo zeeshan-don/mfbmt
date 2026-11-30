@@ -1,5 +1,7 @@
 # MFBMT — Live Browser Acceptance Report
 
+> Current checkpoint, 29 November 2026: this report remains **NOT ACCEPTED**. No new live-browser or provider claim was made in the current working tree; controlled mailboxes, verified providers and the isolated database remain unavailable. Code-only changes to structured inbound tables and OEM research require the blocked regression and staging sequence before any status can move to LIVE_STAGING_VERIFIED.
+
 **Run date:** 27 November 2026
 **Commit under test:** `02edcaa` (owner next-action queue) + uncommitted QA changes listed in §6
 **Verdict: NOT ACCEPTED.** The owner daily-workflow path is proven in a real browser. Every commercial

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
+import { rawDb } from "../../db-base";
 import { db } from "../../db";
-import { env } from "../../env";
 import { getCurrentOrganization } from "../../organization";
 import { getOrgLimits } from "../../limits";
 import { parseJson, stringifyJson } from "../../json";
@@ -23,6 +23,13 @@ import {
 } from "../../validation/research";
 import { getResearchLimits } from "./limits";
 import {
+  getResearchBudgetPolicy,
+  reserveResearchOperation,
+  settleResearchReservation,
+  releaseOpenResearchReservations,
+  releaseStaleResearchReservations,
+} from "./costs";
+import {
   augmentPlanWithAi,
   buildResearchPlan,
   planFollowUpQueries,
@@ -41,28 +48,12 @@ import {
   type ResearchEvidenceRecord,
 } from "./qualification";
 
-const DIRECTORY_DOMAINS = [
-  "alibaba.com",
-  "indiamart.com",
-  "made-in-china.com",
-  "tradeindia.com",
-  "thomasnet.com",
-  "europages",
-  "globalsources.com",
-  "exportersindia.com",
-  "ec21.com",
-  "tradekey.com",
-  "go4worldbusiness.com",
-  "yellowpages",
-  "linkedin.com",
-  "facebook.com",
-  "instagram.com",
-  "youtube.com",
-  "wikipedia.org",
-  "amazon.",
-  "ebay.",
-];
-const SOCIAL_OR_DIRECTORY = /(?:^|\.)(?:alibaba|indiamart|made-in-china|tradeindia|thomasnet|globalsources|exportersindia|ec21|tradekey|go4worldbusiness|linkedin|facebook|instagram|youtube|wikipedia)\./i;
+
+// Match directory/social hosts on any TLD (amazon.ae, ebay.co.uk,
+// europages.co.uk, yellowpages.ae, ...). The previous list mixed exact domains
+// with dotted suffixes that could never match a real hostname.
+const DIRECTORY_OR_SOCIAL_HOST =
+  /(?:^|\.)(?:alibaba|indiamart|made-in-china|tradeindia|thomasnet|europages|globalsources|exportersindia|ec21|tradekey|go4worldbusiness|yellowpages|linkedin|facebook|instagram|youtube|wikipedia|amazon|ebay)\.[a-z]{2,}/i;
 
 export type DeepResearchResult = {
   runId: string | null;
@@ -82,6 +73,11 @@ export type DeepResearchResult = {
   documentsProcessed: number;
   aiCalls: number;
   estimatedCostUsd: number;
+  reservedCostAed: number;
+  estimatedCostAed: number;
+  actualCostAed: number;
+  unpricedRequests: number;
+  costCoverageStatus: string;
   coverage: CoverageEntry[];
   message: string;
   alreadyRunning?: boolean;
@@ -119,6 +115,11 @@ function resultFor(status: DeepResearchResult["status"], message: string, runId:
     documentsProcessed: 0,
     aiCalls: 0,
     estimatedCostUsd: 0,
+    reservedCostAed: 0,
+    estimatedCostAed: 0,
+    actualCostAed: 0,
+    unpricedRequests: 0,
+    costCoverageStatus: "UNPRICED_CEILING",
     coverage: [],
     message,
   };
@@ -145,7 +146,7 @@ function isDirectory(url: string | null | undefined): boolean {
   if (!url) return false;
   try {
     const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
-    return DIRECTORY_DOMAINS.some((entry) => host === entry || host.endsWith(`.${entry}`)) || SOCIAL_OR_DIRECTORY.test(host);
+    return DIRECTORY_OR_SOCIAL_HOST.test(host);
   } catch {
     return false;
   }
@@ -232,6 +233,8 @@ function itemAsPlanner(item: {
   id: string;
   enquiryId: string;
   description: string;
+  rawText: string | null;
+  extractedJson: string | null;
   category: string | null;
   brand: string | null;
   size: string | null;
@@ -340,6 +343,7 @@ async function saveClaims(input: {
           runId: input.runId,
           candidateId: input.candidateId,
           field: claim.field,
+          value: claim.value ?? null,
           sourceUrl: claim.sourceUrl,
           sourceType: claim.sourceType,
         },
@@ -387,15 +391,21 @@ function mergeUnique(left: string[], right: string[]): string[] {
  * skips those and continues from the remaining budget.
  */
 export async function runDeepResearchForItem(
-  enquiryItemId: string,
+  itemId: string,
   options: ResearchRunOptions = { mode: "DEEP" },
 ): Promise<DeepResearchResult> {
   const organizationId = await requireTenantId();
-  const item = await db.enquiryItem.findUnique({
-    where: { id: enquiryItemId },
-    include: { enquiry: true },
+  // Reclaim money reserved by a worker that died before settlement. This also
+  // unblocks an organization whose daily/monthly cap was consumed by that run.
+  await releaseStaleResearchReservations({ organizationId }).catch(() => 0);
+  if (!itemId) throw new Error(`runDeepResearchForItem called with itemId=${itemId}, organizationId=${organizationId}`);
+  const item = await rawDb.enquiryItem.findFirst({
+    where: { id: itemId, organizationId },
+    include: { enquiry: true, organization: { select: { id: true } } },
   });
-  if (!item) throw new Error("Enquiry item not found");
+  if (!item) {
+    throw new Error(`Enquiry item not found for itemId ${itemId}, organizationId ${organizationId}`);
+  }
   if (item.quantityToSource <= 0) {
     return resultFor("SKIPPED", "Nothing needs to be sourced for this item.");
   }
@@ -408,19 +418,39 @@ export async function runDeepResearchForItem(
 
   if (options.resumeRunId) {
     return resumeDeepResearchRun(options.resumeRunId, options);
+  } else if (options.runId) {
+    return resumeDeepResearchRun(options.runId, options);
   }
 
   const activeKey = `deep:${organizationId}:${item.id}`;
-  const existing = await db.researchRun.findFirst({
+  const existing = await rawDb.researchRun.findFirst({
     where: { activeKey, status: { in: [...RESEARCH_ACTIVE_STATUSES] } },
     orderBy: { createdAt: "desc" },
   });
   if (existing) {
+    // A crashed worker leaves the run active but stops updating it. Claim only
+    // a run that has been silent long enough to be dead, and use a compare-and-
+    // swap so two retrying workers cannot both resume it.
+    const STALE_RUN_MS = 10 * 60_000;
+    if (existing.updatedAt.getTime() < Date.now() - STALE_RUN_MS) {
+      const claimed = await db.researchRun.updateMany({
+        where: {
+          id: existing.id,
+          updatedAt: existing.updatedAt,
+          status: { in: [...RESEARCH_ACTIVE_STATUSES] },
+        },
+        data: { status: "QUEUED", stage: "QUEUED", error: null, completedAt: null },
+      });
+      if (claimed.count > 0) {
+        await emitEvent(existing.id, "QUEUED", "Resuming research after the previous worker stopped updating.", 0, {}, "WARN");
+        return processDeepResearchRun(existing.id);
+      }
+    }
     const result = await summarizeRun(existing.id);
     return { ...result, alreadyRunning: true, message: "Research is already running for this product." };
   }
 
-  const limits = await getResearchLimits({
+  let limits = await getResearchLimits({
     maxRounds: options.maxRounds,
     maxQueries: options.maxQueries,
     maxUrls: options.maxUrls,
@@ -428,6 +458,21 @@ export async function runDeepResearchForItem(
     maxConcurrentPages: options.maxConcurrentPages,
     budgetAed: options.budgetAed,
   });
+  const budgetPolicy = await getResearchBudgetPolicy(organizationId, limits.budgetAed ?? 25);
+  // Both caps apply: a caller may lower the per-run budget, never raise the
+  // organization policy. The effective value is snapshotted on the run.
+  const perRunAed =
+    options.budgetAed == null
+      ? budgetPolicy.perRunAed
+      : Math.min(budgetPolicy.perRunAed, Math.max(0, options.budgetAed));
+  limits = await getResearchLimits({ ...limits, budgetAed: perRunAed });
+  const policySnapshot = {
+    perRunAed: limits.budgetAed,
+    dailyAed: budgetPolicy.dailyAed,
+    monthlyAed: budgetPolicy.monthlyAed,
+    unpricedRequestCeiling: budgetPolicy.unpricedRequestCeiling,
+    snapshottedAt: new Date().toISOString(),
+  };
   const org = await getCurrentOrganization().catch(() => null);
   const orgLimits = await getOrgLimits();
   const context = {
@@ -456,6 +501,7 @@ export async function runDeepResearchForItem(
         limitsJson: stringifyJson({ ...limits, webSearchEnabled: orgLimits.webSearchEnabled }),
         coverageJson: "[]",
         budgetAed: limits.budgetAed,
+        policySnapshotJson: stringifyJson(policySnapshot),
         startedAt: new Date(),
       },
     });
@@ -546,6 +592,11 @@ async function processDeepResearchRun(
       const augmented = await augmentPlanWithAi(plan, {
         maxAdditional: Math.min(8, limits.maxQueries - plan.queries.length),
         enquiryId: run.enquiryId,
+        researchBudget: {
+          runId,
+          operationKey: "ai-plan",
+          service: "AI_TEXT",
+        },
         onAttempt: () => {
           state.aiCalls += 1;
         },
@@ -657,7 +708,7 @@ async function processDeepResearchRun(
         webSearchEnabled &&
         resumableTargets.length > 0 &&
         pagesFetched < limits.maxUrls &&
-        state.estimatedCostUsd < budgetUsd(limits)
+        !state.budgetStopped
       ) {
         await db.researchRun.update({ where: { id: runId }, data: { status: "INVESTIGATING", stage: "INVESTIGATING" } });
         const resumedPages = await investigateTargets({
@@ -697,11 +748,12 @@ async function processDeepResearchRun(
         brand: item.brand,
       },
       fetchPages: true,
+      researchBudget: { runId, operationPrefix: "deep" },
     };
 
     for (let round = startRound; round <= limits.maxRounds; round += 1) {
       if (await isCancelled(runId)) return summarizeRun(runId);
-      if (state.estimatedCostUsd >= budgetUsd(limits)) {
+      if (state.budgetStopped) {
         state.budgetStopped = true;
         await emitEvent(runId, "SEARCHING", "Research budget reached; no further paid work was started.", round, {}, "WARN");
         break;
@@ -744,6 +796,7 @@ async function processDeepResearchRun(
       });
       for (const query of roundQueries) executed.add(query.query.toLowerCase());
       state.searchRequests += outcome.searchRequests;
+      state.budgetStopped = state.budgetStopped || outcome.budgetStopped;
       if (outcome.coverage.length > 0) {
         const byAdapter = new Map(state.coverage.map((entry) => [entry.adapter, entry]));
         for (const entry of outcome.coverage) {
@@ -851,7 +904,7 @@ async function processDeepResearchRun(
       if (summary.exact > 0 || summary.compatible > 0) consecutiveEmptyRounds = 0;
       else consecutiveEmptyRounds += 1;
 
-      if (state.budgetStopped || state.estimatedCostUsd >= budgetUsd(limits)) break;
+      if (state.budgetStopped) break;
 
       // A sufficient shortlist can stop early. The owner can still ask for more.
       if (summary.exact >= 2 && summary.candidates >= 3) {
@@ -890,7 +943,13 @@ async function processDeepResearchRun(
       coverage.some((entry) => entry.status === "FAILED" || entry.status === "PARTIAL");
     const noCandidates = finalCandidates.length === 0;
     const allFailed = coverage.length > 0 && coverage.every((entry) => entry.status === "FAILED" || entry.status === "NOT_CONFIGURED");
-    const status: ResearchStatus = noCandidates && allFailed ? "FAILED" : noCandidates || operationalProblem ? "PARTIAL" : "COMPLETED";
+    const status: ResearchStatus = state.budgetStopped
+      ? "PARTIAL_BUDGET_EXHAUSTED"
+      : noCandidates && allFailed
+        ? "FAILED"
+        : noCandidates || operationalProblem
+          ? "PARTIAL"
+          : "COMPLETED";
     const report = {
       product: plan.product,
       status,
@@ -920,6 +979,16 @@ async function processDeepResearchRun(
         inputTokens: state.inputTokens,
         outputTokens: state.outputTokens,
         estimatedCostUsd: state.estimatedCostUsd,
+        finalProviderMetaJson: stringifyJson({
+          status,
+          coverage,
+          providerFailures: state.providerFailures,
+          budgetStopped: state.budgetStopped,
+          searchRequests: state.searchRequests,
+          pageFetches: state.pageFetches,
+          aiCalls: state.aiCalls,
+          completedAt: new Date().toISOString(),
+        }),
         completedAt: new Date(),
         activeKey: null,
         error: status === "FAILED" ? "No configured source returned a usable supplier lead." : null,
@@ -955,6 +1024,14 @@ async function processDeepResearchRun(
           outputTokens: state.outputTokens,
           estimatedCostUsd: state.estimatedCostUsd,
           coverageJson: stringifyJson(state.coverage),
+          finalProviderMetaJson: stringifyJson({
+            status,
+            error: message,
+            coverage: state.coverage,
+            providerFailures: state.providerFailures,
+            budgetStopped: state.budgetStopped,
+            completedAt: new Date().toISOString(),
+          }),
         },
       })
       .catch(() => ({ count: 0 }));
@@ -973,6 +1050,11 @@ async function finishRun(runId: string, status: ResearchStatus, message: string)
       error: status === "FAILED" ? message : null,
       completedAt: new Date(),
       activeKey: null,
+      finalProviderMetaJson: stringifyJson({
+        status,
+        reason: message,
+        completedAt: new Date().toISOString(),
+      }),
     },
   });
   await emitEvent(runId, status, message, 0, {}, status === "FAILED" ? "ERROR" : "INFO");
@@ -1095,7 +1177,7 @@ async function investigateTargets(input: {
 
   while (pending.length > 0 && pagesFetched < input.limits.maxUrls) {
     if (await isCancelled(input.runId)) break;
-    if (input.state.estimatedCostUsd >= budgetUsd(input.limits)) {
+    if (input.state.budgetStopped) {
       budgetStopped = true;
       break;
     }
@@ -1115,6 +1197,17 @@ async function investigateTargets(input: {
 
     const investigated = await mapLimit(batch, input.limits.maxConcurrentPages, async (target) => {
       if (await isCancelled(input.runId)) return null;
+      const pageKey = createHash("sha256").update(target.url).digest("hex").slice(0, 24);
+      const pageReservation = await reserveResearchOperation({
+        context: {
+          runId: input.runId,
+          operationKey: `page:${pageKey}`,
+          service: "PAGE_FETCH",
+        },
+        provider: "public-web",
+        components: [{ billingUnit: "REQUEST", units: 1 }],
+      });
+      if (!pageReservation.allowed) return { target, result: null, budgetStopped: true };
       const aiAllowed =
         aiSlots > 0 &&
         canUseAi(
@@ -1124,19 +1217,39 @@ async function investigateTargets(input: {
           1,
         );
       if (aiAllowed) aiSlots -= 1;
-      const result = await investigateResearchUrl({
-        url: target.url,
-        familyTerms: input.plan.product.commonTerminology,
-        limits: { maxPageBytes: input.limits.maxPageBytes, requestTimeoutMs: input.limits.requestTimeoutMs },
-        aiAllowed,
-        fetchAllowed: true,
-        enquiryId: input.item.enquiryId,
-      });
-      return { target, result };
+      try {
+        const result = await investigateResearchUrl({
+          url: target.url,
+          familyTerms: input.plan.product.commonTerminology,
+          limits: { maxPageBytes: input.limits.maxPageBytes, requestTimeoutMs: input.limits.requestTimeoutMs },
+          aiAllowed,
+          fetchAllowed: true,
+          enquiryId: input.item.enquiryId,
+          researchBudget: {
+            runId: input.runId,
+            operationKey: `ai-page:${pageKey}`,
+            service: "AI_TEXT",
+          },
+        });
+        await settleResearchReservation({
+          reservationId: pageReservation.reservationId,
+          responseReceived: true,
+          actualComponents: [{ billingUnit: "REQUEST", units: 1 }],
+          usage: { url: target.url, status: result.status },
+        });
+        return { target, result, budgetStopped: false };
+      } catch (error) {
+        await settleResearchReservation({ reservationId: pageReservation.reservationId, responseReceived: true }).catch(() => undefined);
+        throw error;
+      }
     });
 
     for (const entry of investigated) {
       if (!entry) continue;
+      if (entry.budgetStopped || !entry.result) {
+        budgetStopped = true;
+        continue;
+      }
       pagesFetched += 1;
       const { target, result } = entry;
       const candidate = input.candidatesByKey.get(target.key);
@@ -1201,7 +1314,7 @@ async function investigateTargets(input: {
           estimatedCostUsd: input.state.estimatedCostUsd,
         },
       });
-      if (input.state.estimatedCostUsd >= budgetUsd(input.limits)) {
+      if (input.state.budgetStopped) {
         budgetStopped = true;
         break;
       }
@@ -1451,12 +1564,6 @@ function uniqueStrings(values: string[]): string[] {
   return [...new Set(values.map((value) => value.trim()).filter(Boolean))];
 }
 
-function budgetUsd(limits: Awaited<ReturnType<typeof getResearchLimits>>): number {
-  if (limits.budgetAed == null) return Number.POSITIVE_INFINITY;
-  const rate = env.FIXED_USD_AED > 0 ? env.FIXED_USD_AED : 3.6725;
-  return limits.budgetAed / rate;
-}
-
 function canUseAi(
   run: { aiCalls: number; estimatedCostUsd: number },
   state: RunState,
@@ -1465,10 +1572,9 @@ function canUseAi(
 ): boolean {
   if (limits.maxAiCalls <= 0) return false;
   if (run.aiCalls + additionalCalls > limits.maxAiCalls) return false;
-  if (run.estimatedCostUsd >= budgetUsd(limits)) return false;
-  // Keep the state object in the signature so callers can see that the budget
-  // is checked against the same counters that are persisted after each page.
-  return state.estimatedCostUsd < budgetUsd(limits);
+  // Monetary limits are atomically enforced at the provider call by the cost
+  // ledger. This local gate only avoids fanning out more AI work than allowed.
+  return !state.budgetStopped;
 }
 
 export async function resumeDeepResearchRun(
@@ -1476,16 +1582,27 @@ export async function resumeDeepResearchRun(
   options: ResearchRunOptions = { mode: "DEEP" },
 ): Promise<DeepResearchResult> {
   const organizationId = await requireTenantId();
+  await releaseStaleResearchReservations({ organizationId }).catch(() => 0);
   const run = await db.researchRun.findFirst({ where: { id: runId, organizationId } });
   if (!run) throw new Error("Research run not found");
   if (run.status === "CANCELLED") return summarizeRun(run.id);
-  if (!isActive(run.status) && run.status === "COMPLETED") return summarizeRun(run.id);
+  if (run.status === "COMPLETED") return summarizeRun(run.id);
+  const STALE_RUN_MS = 10 * 60_000;
+  if (isActive(run.status) && run.updatedAt.getTime() > Date.now() - STALE_RUN_MS) {
+    return {
+      ...(await summarizeRun(run.id)),
+      alreadyRunning: true,
+      message: "Research is already being processed by another worker.",
+    };
+  }
   const activeKey = run.activeKey ?? `deep:${organizationId}:${run.enquiryItemId ?? run.enquiryId}`;
   const previousLimits = parseJson<{ webSearchEnabled?: boolean }>(run.limitsJson, {});
   const webSearchEnabled = previousLimits.webSearchEnabled ?? (await getOrgLimits()).webSearchEnabled;
   try {
-    await db.researchRun.update({
-      where: { id: run.id },
+    // Compare-and-swap on updatedAt: only one worker can take over a stale or
+    // terminal run, even when two resume jobs are dispatched at the same time.
+    const claimed = await db.researchRun.updateMany({
+      where: { id: run.id, updatedAt: run.updatedAt },
       data: {
         activeKey,
         status: "QUEUED",
@@ -1505,6 +1622,13 @@ export async function resumeDeepResearchRun(
         }),
       },
     });
+    if (claimed.count === 0) {
+      return {
+        ...(await summarizeRun(run.id)),
+        alreadyRunning: true,
+        message: "Another worker already resumed this research run.",
+      };
+    }
   } catch {
     const current = await db.researchRun.findFirst({ where: { activeKey } });
     if (current && current.id !== run.id) return { ...(await summarizeRun(current.id)), alreadyRunning: true };
@@ -1527,6 +1651,9 @@ export async function cancelDeepResearchRun(runId: string): Promise<DeepResearch
       completedAt: new Date(),
       error: null,
     },
+  });
+  await releaseOpenResearchReservations(runId).catch((error: unknown) => {
+    emitEvent(runId, "CANCELLED_BUDGET_RELEASE_FAILED", (error as Error)?.message ?? "Budget reservation release failed", run.iteration, {}, "ERROR");
   });
   await emitEvent(runId, "CANCELLED", "Research cancelled by the owner. Existing results were preserved.", run.iteration, {}, "WARN");
   await writeAudit({
@@ -1567,6 +1694,11 @@ export async function summarizeRun(runId: string): Promise<DeepResearchResult> {
     documentsProcessed: run.documentsProcessed,
     aiCalls: run.aiCalls,
     estimatedCostUsd: Math.round(run.estimatedCostUsd * 1_000_000) / 1_000_000,
+    reservedCostAed: Number(run.reservedCostAed),
+    estimatedCostAed: Number(run.estimatedCostAed),
+    actualCostAed: Number(run.actualCostAed),
+    unpricedRequests: run.unpricedRequests,
+    costCoverageStatus: run.costCoverageStatus,
     coverage,
     message:
       summary.candidates === 0

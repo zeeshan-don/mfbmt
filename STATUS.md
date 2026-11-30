@@ -1,6 +1,33 @@
 # STATUS — OGS production readiness
 
-Last updated: 26 November 2026 (order financial hardening)
+## Current completion checkpoint — 29 November 2026
+
+Commit baseline: `3ab74f3a686451a49cadec15cd2136c6e35ffc9e` (clean before this pass).
+
+Implemented in the current working tree:
+
+- Removed the literal U+0008 control character from `hasProductEvidence()` and added regression coverage for labelled fastener/model identifiers, OEM part numbers and reference/serial rejection. A source-tree control-character scan now returns no matches.
+- Supplier-reply and customer-acceptance ingestion retain rich HTML tables as structured header/row/cell JSON, persist that evidence, and supply it separately to the respective extraction prompts. Gmail and Microsoft Graph both hand the original HTML to those paths.
+- OEM research plans now preserve manufacturer, current part number, old part number, model, compatible equipment and equipment reference. Current/old part-number and supersession queries are planned before generic family searches.
+- Industrial-spare schemas preserve an optional old/previous part number rather than collapsing it into the current OEM identifier.
+- Deep Research now has a finite AED 25 default, including when `DEEP_RESEARCH_BUDGET_AED` is omitted or zero. This is an immediate safety correction, not proof of a complete provider-rate-card/reservation ledger.
+
+Current validation:
+
+| Check | Result |
+| --- | --- |
+| `npx prisma generate` | PASS |
+| `npx prisma validate` | PASS |
+| `npm run typecheck` | PASS — 0 errors |
+| `npm run lint` | PASS — 0 errors, 24 existing warnings |
+| Control-character scan (`src`, `tests`, `prisma`, `docs`) | PASS — no unintended controls |
+| Focused Vitest | PASS — research-budget-concurrency 3/3; full suite 73 files / 548 tests against disposable PostgreSQL `127.0.0.1:5443/mfbmt_test` |
+| `npm run build` | PASS — production build compiled |
+| Live staging/browser/provider acceptance | BLOCKED — controlled mailboxes and verified staging providers remain unavailable, as recorded below |
+
+Do not label this checkpoint production-ready. Live commercial-browser acceptance remains unverified in this environment. The provider rate-card and atomic-reservation ledger are implemented and tested in isolation, but not proven against live AI/search/FX providers.
+
+Last updated: 30 November 2026 (research-budget rate cards, atomic reservations, cancellation release, local build unblocked)
 
 ## Order financial hardening — 26 November 2026
 

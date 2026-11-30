@@ -20,6 +20,7 @@ export const RESEARCH_STATUSES = [
   "FOLLOW_UP",
   "COMPLETED",
   "PARTIAL",
+  "PARTIAL_BUDGET_EXHAUSTED",
   "FAILED",
   "CANCELLED",
 ] as const;
@@ -107,6 +108,13 @@ export const ResearchProductUnderstandingSchema = z.object({
   connectionType: z.string().max(80).nullable(),
   finish: z.string().max(80).nullable(),
   brand: z.string().max(100).nullable(),
+  /** OEM identifiers stay distinct: an old number is never treated as an equivalent current number. */
+  manufacturer: z.string().max(160).nullable().optional(),
+  partNumber: z.string().max(80).nullable().optional(),
+  oldPartNumber: z.string().max(80).nullable().optional(),
+  model: z.string().max(120).nullable().optional(),
+  compatibleEquipment: z.string().max(240).nullable().optional(),
+  equipmentReference: z.string().max(240).nullable().optional(),
   quantity: z.number().finite().nonnegative(),
   unit: z.string().max(24),
   deliveryLocation: z.string().max(200).nullable(),
@@ -205,7 +213,7 @@ export const ResearchLimitsSchema = z.object({
   maxConcurrentPages: z.number().int().min(1).max(10),
   maxFollowUpAiPasses: z.number().int().min(0).max(5),
   maxAiCalls: z.number().int().min(0).max(50),
-  /** Per-run AI/search budget in AED. Null means the organization budget applies. */
+  /** Per-run all-provider budget in AED. Null inherits the finite organization default. */
   budgetAed: z.number().min(0).max(100_000).nullable(),
   maxPageBytes: z.number().int().min(10_000).max(2_000_000),
   requestTimeoutMs: z.number().int().min(1_000).max(60_000),
@@ -221,5 +229,7 @@ export const ResearchRunOptionsSchema = z.object({
   maxConcurrentPages: z.number().int().min(1).max(10).optional(),
   budgetAed: z.number().min(0).max(100_000).nullable().optional(),
   resumeRunId: z.string().optional(),
+  runId: z.string().optional(),
 });
+
 export type ResearchRunOptions = z.input<typeof ResearchRunOptionsSchema>;

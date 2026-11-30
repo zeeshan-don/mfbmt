@@ -308,6 +308,7 @@ async function gmailMessage(
     fromName: parseEmailDisplayName(rawFrom),
     subject,
     body: plainBody,
+    bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
     receivedAt,
     attachments: accepted,
   });
@@ -337,6 +338,7 @@ async function gmailMessage(
     fromName: parseEmailDisplayName(rawFrom),
     subject,
     body: plainBody,
+    bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
     receivedAt,
     attachments: accepted,
   });
@@ -610,6 +612,7 @@ async function graphIngest(token: string, message: GraphMessage): Promise<Messag
     fromName: message.from?.emailAddress?.name ?? null,
     subject: message.subject ?? null,
     body: bodyTextValue,
+    bodyHtml: message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
     receivedAt,
     attachments: accepted,
   });
@@ -645,6 +648,7 @@ async function graphIngest(token: string, message: GraphMessage): Promise<Messag
     fromName: message.from?.emailAddress?.name ?? null,
     subject: message.subject ?? null,
     body: bodyTextValue,
+    bodyHtml: message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
     receivedAt,
     attachments: accepted,
   });

@@ -3,7 +3,7 @@ import { requireOwner } from "@/lib/auth";
 import { INTEGRATION_HEALTH_LABELS, getIntegrationHealth } from "@/lib/integrations/health";
 import { storageReadiness } from "@/lib/storage";
 import { formatDateTime } from "@/lib/format";
-import { Badge, Button, Card, CardHeader, Notice, PageHeader, statusTone } from "@/components/ui";
+import { Badge, Button, Card, CardHeader, Notice, PageHeader } from "@/components/ui";
 import { runDiagnosticAction } from "@/app/actions/diagnostics";
 
 export const dynamic = "force-dynamic";

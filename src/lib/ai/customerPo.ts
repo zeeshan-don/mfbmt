@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { env } from "../env";
 import { DATA_ONLY_RULE, aiStatus, completeJson, type AIUsageSnapshot } from "./provider";
+import type { ExtractedTable } from "../intake/documents-core";
 
 /**
  * Customer purchase-order reading.
@@ -67,6 +68,8 @@ export type CustomerPoDocument = {
 export type CustomerPoExtractionInput = {
   subject?: string | null;
   body: string;
+  /** Preserved HTML-email tables, supplied separately from normalized body text. */
+  bodyTables?: ExtractedTable[];
   fromName?: string | null;
   fromAddress?: string | null;
   documents: CustomerPoDocument[];
@@ -140,6 +143,20 @@ function documentsBlock(documents: CustomerPoDocument[]): string {
   return parts.join("\n\n");
 }
 
+function tablesBlock(tables: ExtractedTable[] | undefined): string {
+  return (tables ?? [])
+    .slice(0, 10)
+    .map((table, tableIndex) => {
+      const header = table.header.map((cell) => cell.replace(/\s+/g, " ").trim()).join(" | ");
+      const rows = table.rows
+        .slice(0, 500)
+        .map((row) => `row ${row.rowNumber}: ${row.cells.map((cell) => cell.replace(/\s+/g, " ").trim()).join(" | ")}`)
+        .join("\n");
+      return `<email_table id="${tableIndex + 1}"${table.page ? ` page="${table.page}"` : ""}>\nheaders: ${header}\n${rows}\n</email_table>`;
+    })
+    .join("\n\n");
+}
+
 function collectVisionImages(documents: CustomerPoDocument[]): string[] {
   const seen = new Set<string>();
   const images: string[] = [];
@@ -181,6 +198,7 @@ export async function extractCustomerPurchaseOrder(input: CustomerPoExtractionIn
           "Set is_purchase_order true only when the document is an order, purchase order, signed acceptance or an unambiguous written instruction to proceed. " +
           "A request for a revised price, a question, a delivery chase or a new enquiry is not a purchase order. " +
           "Read Arabic, English and mixed documents, tables, stamps and scanned pages. " +
+          "The <email_tables> block is structured source data: preserve each row's columns and cite it as table evidence. " +
           "When visual pages are supplied, inspect the image itself for table columns, handwritten changes, stamps and signatures; do not rely only on OCR text. " +
           "quoted_item_ref may only use one of the refs supplied in <quotation_item_list>; otherwise null. Never match by price alone. " +
           "For every line include evidence: source filename (or 'email body'), page/row locator when known, and a short verbatim quote. " +
@@ -192,7 +210,7 @@ export async function extractCustomerPurchaseOrder(input: CustomerPoExtractionIn
           ).replace(/"/g, "")}" subject="${(input.subject ?? "").replace(/"/g, "'")}">\n${input.body.slice(
             0,
             6_000,
-          )}\n</customer_message>\n\n` +
+          )}\n</customer_message>\n\n<email_tables>\n${tablesBlock(input.bodyTables)}\n</email_tables>\n\n` +
           `<quotation reference="${input.quotationNumber}" currency="${input.quotationCurrency}">\n${quotationBlock}\n</quotation>\n\n` +
           `${documentsBlock(input.documents)}\n\n` +
           "Return this JSON shape exactly (snake_case keys):\n" +
