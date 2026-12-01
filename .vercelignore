@@ -2,3 +2,28 @@
 # Vercel configuration must come from project environment variables.
 .env
 .env.*
+
+# Large local artefacts that must never be traced into a serverless function.
+# A full copy of the repository under tmp-verify/ alone was 258 MB of the build.
+node_modules
+.next
+tmp
+tmp-verify
+tmp-scratch
+test-results
+playwright-report
+tests/e2e/reports
+backups
+storage
+storage-test
+prisma/dev.db
+prisma/*.db
+*.log
+eng.traineddata
+order-sample.pdf
+order-sample.xlsx
+tsconfig.tsbuildinfo
+.vercel
+.neon
+.git
+.github
