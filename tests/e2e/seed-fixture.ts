@@ -1,3 +1,7 @@
+// Must stay first: it validates TEST_E2E_DATABASE_URL and points this process
+// at the isolated E2E database before `src/lib/db` reads DATABASE_URL. Without
+// it a run with only `.env` present would seed the production database.
+import "./require-e2e-db";
 import fs from "node:fs";
 import path from "node:path";
 import { db } from "../../src/lib/db";

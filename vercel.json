@@ -1,5 +1,10 @@
 {
-  "$schema": "openapi.vercel.sh/vercel.json",
+  "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "nextjs",
-  "regions": ["fra1"]
+  "regions": ["fra1"],
+  "build": {
+    "env": {
+      "NEXT_EXPERIMENTAL_FUNCTION_BUNDLING": "1"
+    }
+  }
 }

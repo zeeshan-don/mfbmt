@@ -28,6 +28,7 @@
     "eval:extraction": "tsx src/scripts/eval-extraction.ts",
     "verify:live": "tsx src/scripts/verify-live.ts",
     "setup:qstash": "tsx src/scripts/setup-qstash.ts",
+    "check:db": "tsx src/scripts/check-db-readiness.ts",
     "check:golive": "tsx src/scripts/check-golive.ts",
     "smoke:staging": "tsx src/scripts/smoke-staging.ts",
     "test": "vitest run",

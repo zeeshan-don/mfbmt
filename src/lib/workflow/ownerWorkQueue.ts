@@ -208,11 +208,22 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date }
         enquiryItem: { select: { description: true, enquiry: { select: { id: true, publicRef: true, customerName: true } } } },
       },
     }),
+    // Select the fields this queue renders instead of reading the whole row.
+    // An `include`-only query selects every scalar column, so any column added
+    // by a newer migration but not yet applied to the target database makes the
+    // owner dashboard throw Prisma P2022 (column does not exist) instead of
+    // showing the queue. Keep this list limited to what is used below.
     db.researchRun.findMany({
       where: { status: "FAILED" },
       orderBy: { updatedAt: "desc" },
       take: 10,
-      include: { enquiry: { select: { id: true, publicRef: true, customerName: true } }, enquiryItem: { select: { id: true, description: true } } },
+      select: {
+        id: true,
+        error: true,
+        updatedAt: true,
+        enquiry: { select: { id: true, publicRef: true, customerName: true } },
+        enquiryItem: { select: { id: true, description: true } },
+      },
     }),
     db.salesOrder.findMany({
       where: { status: { notIn: ["CLOSED", "CANCELLED"] } },

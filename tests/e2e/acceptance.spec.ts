@@ -4,7 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 /**
- * Live acceptance test for systems.zeeshstudios.in
+ * Live acceptance test for a local or staging deployment (see
+ * playwright.acceptance.config.ts). Never production: this suite writes.
  *
  * Verifies that the deployed app is live and functional for a real user:
  * 1. Owner can sign in
@@ -18,8 +19,15 @@ import path from "node:path";
  * Uses real credentials but creates test data via UI (no real messages).
  */
 
-const TARGET_URL = process.env.TARGET_URL ?? "https://systems.zeeshstudios.in";
-const OWNER = { email: "owner@mfbmt.local", password: "Owner2026!Secure" };
+// Empty means "use Playwright's baseURL", which the acceptance config sets to
+// the local server and refuses to set to production.
+const TARGET_URL = (process.env.TARGET_URL ?? "").trim().replace(/\/+$/, "");
+// Matches the password `src/scripts/seed.ts` writes for demo accounts, so the
+// suite runs against the isolated seeded database. Override only for staging.
+const OWNER = {
+  email: process.env.E2E_OWNER_EMAIL ?? "owner@mfbmt.local",
+  password: process.env.E2E_OWNER_PASSWORD ?? "ChangeMe123!",
+};
 
 const RUN_ID = process.env.E2E_RUN_ID ?? new Date().toISOString().replace(/[:.]/g, "-");
 const EVIDENCE = process.env.E2E_EVIDENCE_DIR ?? path.join(process.cwd(), "tests", "e2e", "reports", RUN_ID);
@@ -58,7 +66,7 @@ async function screenshot(page: Page, name: string) {
 
 test.describe("Live app acceptance", () => {
   test("app is reachable and responds", async ({ page }) => {
-    await page.goto(TARGET_URL);
+    await page.goto(TARGET_URL || "/");
     await page.waitForLoadState("networkidle");
 
     // Should redirect to login or show login page

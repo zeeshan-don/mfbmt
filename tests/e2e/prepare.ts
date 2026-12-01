@@ -1,5 +1,6 @@
 import { execSync } from "node:child_process";
 import { PrismaClient } from "@prisma/client";
+import { requireE2eDatabaseUrl } from "./e2e-database";
 
 /**
  * Prepares a dedicated, disposable PostgreSQL schema for Playwright.
@@ -9,8 +10,9 @@ import { PrismaClient } from "@prisma/client";
  * except localhost and a schema other than `public`.
  */
 async function main() {
-  const url =
-    process.env.TEST_E2E_DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:5432/mfbmt_e2e?schema=public";
+  // Required, never defaulted: a fallback would let this script drop and reseed
+  // whatever `.env` points at, which on this project is production.
+  const url = requireE2eDatabaseUrl();
   const parsed = new URL(url);
   if (!["127.0.0.1", "localhost"].includes(parsed.hostname)) {
     throw new Error("E2E_DATABASE must be a local PostgreSQL instance.");

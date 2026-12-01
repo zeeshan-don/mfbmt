@@ -3,6 +3,7 @@ import { execFileSync, execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { db } from "../../src/lib/db";
+import { requireE2eDatabaseUrl } from "./e2e-database";
 
 const SHOTS = path.join(process.cwd(), "tmp-verify", "screenshots");
 const FIXTURE_PATH = path.join(process.cwd(), "tmp-verify", "e2e-fixture.json");
@@ -24,8 +25,14 @@ let fixture: Fixture;
 
 test.beforeAll(() => {
   fs.mkdirSync(SHOTS, { recursive: true });
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  execSync("npx tsx tests/e2e/seed-fixture.ts", { stdio: "inherit", shell: true } as any);
+  // The fixture database is resolved explicitly; see tests/e2e/e2e-database.ts.
+  const e2eDatabaseUrl = requireE2eDatabaseUrl();
+  execSync("npx tsx tests/e2e/seed-fixture.ts", {
+    stdio: "inherit",
+    shell: true,
+    env: { ...process.env, DATABASE_URL: e2eDatabaseUrl },
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  } as any);
   fixture = JSON.parse(fs.readFileSync(FIXTURE_PATH, "utf8")) as Fixture;
 });
 
