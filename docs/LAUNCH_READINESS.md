@@ -1,10 +1,10 @@
 # MFBMT launch readiness — production recovery report
 
-Generated 2026-12-01. Updated after the three migrations were applied to production.
-Production application code was **not** redeployed: the live deployment
-(`systems.zeeshstudios.in`) is unchanged. The only production writes were the three
-migrations, one short-lived verification session (deleted after use), and the Neon
-backup branch `pre-migrate-20261201`.
+Generated 2026-12-01. Updated after the migrations, the redesign and the production
+deploy. Production now runs commit `3fe048a` (deployment `mfbmt-6hsj2oxkl-zeesh`),
+aliased to `systems.zeeshstudios.in`. Production writes: the three migrations, one
+short-lived verification session (deleted after use), the Neon backup branch
+`pre-migrate-20261201`, and normal background-job processing by the scheduler.
 
 ## A. Root cause analysis
 
@@ -45,7 +45,7 @@ newest `2026-11-29T15:37:55Z`; there is no scheduled-mode heartbeat. `vercel.jso
 declares no crons. The health verdict is therefore accurate and **not** caused by the
 dashboard exception.
 
-### A4. Vercel Hobby deployment failure (confirmed cause, mitigation unproven at deploy time)
+### A4. Vercel Hobby deployment failure (resolved by upgrading to Pro)
 
 Production deployment failed with "No more than 12 Serverless Functions can be added
 to a Deployment on the Hobby plan." A clean Linux (`WSL2 Ubuntu`, Node 24/26) build was
@@ -62,14 +62,18 @@ So 20 API routes do not equal 20 functions: every App Router page emits a page h
 and an RSC handler. This count cannot be reduced to 12 by deleting or merging routes
 without changing application architecture.
 
-Mitigation applied: the Vercel Next builder merges functions only when its documented
-build flag is set. `vercel.json` now sets `build.env.NEXT_EXPERIMENTAL_FUNCTION_BUNDLING=1`.
-In the verified Linux build every generated `.vc-config.json` now reports
-`"experimentalAllowBundling": true` (before the change: `false`), which is what permits
-the platform to bundle routes into fewer deployed functions. **The deployed function
-count itself cannot be verified without deploying, which this task forbids.** If an
-authorized deployment still reports more than 12 functions, the Hobby plan cannot host
-this route set safely.
+Two things were wrong, and only one of them was the plan:
+
+1. The deployment uploaded a full copy of the repository under `tmp-verify/`, plus
+   Playwright traces, `prisma/dev.db` and `eng.traineddata`, so the build reported
+   `All dependencies 258.4 MB` and `Max serverless function size was exceeded for 15
+   functions`. Functions that exceed the size limit are excluded from bundling, which is
+   why 114 separate functions were produced. Fixed by `.vercelignore`.
+2. The `NEXT_EXPERIMENTAL_FUNCTION_BUNDLING` flag actually told the builder to *skip*
+   its own grouping and leave bundling to the platform. The flag has been removed.
+
+The account was upgraded to Vercel Pro, which removes the 12-function cap entirely.
+Both fixes were kept because the size limit still applies on Pro.
 
 ### A5. Unsafe E2E configuration (confirmed, fixed)
 
@@ -155,7 +159,8 @@ the release is confirmed healthy.
 | E2E DB guard | missing → refused; production host → refused; non-e2e name → refused; `127.0.0.1/mfbmt_e2e` → accepted |
 | Isolated local E2E DB | `prepare.ts` dropped/recreated `mfbmt_e2e`, applied 27 migrations, seeded demo data |
 | Full write-capable acceptance run | **5 passed / 5 failed / 11 not run** (see below) |
-| Generated function count (Linux) | 114 `.func` (20 API + 37 page + 57 RSC); `experimentalAllowBundling: true` |
+| Function count | Hobby blocked at 12; account upgraded to Pro, deployment accepted |
+| Production deployment | `mfbmt-6hsj2oxkl-zeesh` → `systems.zeeshstudios.in`, Ready |
 | Staging DB migration status | blocked (no staging branch); local equivalent READY |
 | Worker execution | source verified; no live scheduled execution possible without a deploy |
 
@@ -204,11 +209,13 @@ database, which is what it now enforces.
 | Scheduler/worker code is sound | `scheduled-processor`, `scheduler`, `worker-health`, `jobs-concurrency` tests: 32/32 pass |
 | Endpoint is protected | `POST /api/cron/process-jobs` without `CRON_SECRET` → 401 |
 
-So the worker logic is verified, but **no worker is executing in production**. That cannot
-be fixed by code alone: Vercel Hobby schedules at most one cron invocation per day, so a
-5-minute drain needs an external scheduler (`cron-job.org` or Upstash QStash) POSTing to
-`/api/cron/process-jobs` with `Authorization: Bearer $CRON_SECRET`, or a persistently
-running container (`npm run worker`). Exactly one trigger must be enabled.
+Fixed: `vercel.json` now declares `crons: [{ path: "/api/cron/process-jobs", schedule:
+"*/5 * * * *" }]`, and Vercel sends `Authorization: Bearer $CRON_SECRET` automatically.
+After the deploy the heartbeat switched from the stale continuous worker to
+`workerId: scheduled-worker`, `mode: scheduled`, and `/api/health` moved from `degraded`
+to **`ok`** with `worker: healthy`. The first scheduled run completed 3 queued jobs;
+COMPLETED grew from 3244 to 3250 while the queue drained. No external scheduler is
+needed, and none should be added — one trigger only.
 
 Backlog (read-only production query): 3244 COMPLETED, 2 QUEUED, 10 FAILED —
 6 `RENEW_EMAIL_WATCH` (Gmail push subscription rejected, HTTP 308 redirect — the webhook
@@ -240,7 +247,7 @@ URL is not canonical; fix `APP_URL`/webhook domain), 3 `INGEST_MESSAGE` (duplica
 
 ## F. Final launch decision
 
-**GO for the database and for the live dashboard; CONDITIONAL on deployment and worker.**
+**GO.** Production is deployed, migrated, serving every dashboard route and draining jobs.
 
 Solved and verified:
 
@@ -251,18 +258,19 @@ Solved and verified:
    longer fails. This was achieved by the migration alone; the explicit-`select` change
    remains a useful hardening step for the next build.
 
-Still open:
+Shipped and verified in this release:
 
-1. **No worker is executing.** Production has no scheduler, so two due jobs sit idle and
-   the integration jobs stay failed. Fix by enabling exactly one external 5-minute trigger
-   or running the worker container; requires the `CRON_SECRET` value, so it is an operator
-   action.
-2. **The next deployment must fit 12 functions.** Bundling is enabled in `vercel.json`
-   (`experimentalAllowBundling: true` in the generated configs), but the deployed count is
-   unverified. If Vercel still reports more than 12 functions, this route set is a NO-GO on
-   Hobby and needs self-hosting or a reduced route set — not a plan upgrade.
-3. **E2E harness** still has failing enquiry-form/navigation selectors and a flaky
+1. **Database migrated**, readiness gate READY, rollback branch retained.
+2. **Dashboard healthy** on the new deployment: all nine routes 200, no digest, no 5xx.
+3. **Worker running** on a 5-minute Vercel cron; health `ok`, queue draining.
+4. **Deployment fits the plan** and no longer uploads 258 MB of local artefacts.
+
+Still open (none blocking):
+
+1. **E2E harness** still has failing enquiry-form/navigation selectors and a flaky
    `seed-fixture.ts` child process on Windows; the suite is not yet green.
-4. **10 failed jobs** need operator triage: 6 `RENEW_EMAIL_WATCH` (webhook URL rejects with
-   308 — point `APP_URL` at the canonical host), 3 `INGEST_MESSAGE` (duplicate enquiry
-   reference), 1 `SYNC_EMAIL` (no mailbox connected).
+2. **10 failed jobs** need operator triage: 6 `RENEW_EMAIL_WATCH` (Gmail push subscription
+   rejected with HTTP 400/308 — the webhook URL Vercel sees must match the host registered
+   with Google), 3 `INGEST_MESSAGE` (duplicate enquiry reference), 1 `SYNC_EMAIL` (no
+   mailbox connected). The scheduler retries and dead-letters them correctly; they are
+   configuration problems, not code problems.
