@@ -1,7 +1,8 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import { db } from "../src/lib/db";
-import { ingestInboundMessage } from "../src/lib/workflow/enquiry";
+import { extractEnquiryById, ingestInboundMessage, processInboundMessage } from "../src/lib/workflow/enquiry";
+import { updateEnquiryItemValues } from "../src/lib/workflow/itemEdit";
 import { checkInventoryForItem } from "../src/lib/inventory/check";
 import { importInventory } from "../src/lib/inventory/import";
 import { ensureSourcingApproval, decideApproval } from "../src/lib/workflow/approvals";
@@ -103,6 +104,35 @@ describe("inbound message de-duplication", () => {
     expect(await db.message.count({ where: { externalMessageId } })).toBe(1);
   });
 
+  it("assigns distinct references to simultaneous availability enquiries and preserves them on retry", async () => {
+    const messages = ["M10 hex nuts", "M12 flat washers", "M8 threaded rods", "M10 drop-in anchors"].map((product) => ({
+      channel: "WHATSAPP" as const,
+      externalMessageId: `wa-availability-${randomUUID()}`,
+      from: "+971500000301",
+      body: `Do you have ${product} in stock?`,
+    }));
+    const ingested = await Promise.all(messages.map(ingestInboundMessage));
+    const results = await Promise.all(ingested.map(({ messageId }) => processInboundMessage(messageId!)));
+    expect(results.map(({ outcome }) => outcome)).toEqual(messages.map(() => "needs_review"));
+
+    const replay = await ingestInboundMessage(messages[0]);
+    expect(replay).toMatchObject({ duplicate: true, messageId: ingested[0].messageId });
+    expect(await processInboundMessage(replay.messageId!)).toEqual({
+      outcome: "enquiry_exists",
+      enquiryId: results[0].enquiryId,
+    });
+
+    const enquiries = await db.enquiry.findMany({
+      select: { publicRef: true, status: true },
+    });
+    expect(enquiries).toHaveLength(messages.length);
+    for (const enquiry of enquiries) {
+      expect(enquiry.publicRef).toMatch(/^ENQ-\d{4}-\d+$/);
+      expect(enquiry.status).toBe("NEEDS_REVIEW");
+    }
+    expect(new Set(enquiries.map(({ publicRef }) => publicRef)).size).toBe(messages.length);
+  });
+
   it("does not store the body of a family message or create an enquiry", async () => {
     const identifier = `+9715000002${String(Math.floor(Math.random() * 90) + 10)}`;
     await db.excludedContact.create({
@@ -123,6 +153,34 @@ describe("inbound message de-duplication", () => {
     expect(message?.enquiryId).toBeNull();
     expect(message?.processingStatus).toBe("IGNORED");
   });
+});
+
+it("retains source-row evidence through database retrieval and an owner subtype correction", async () => {
+  const description = "NUT PART NO: NT33108 SIZE 8MM";
+  const ingested = await ingestInboundMessage({
+    channel: "EMAIL",
+    externalMessageId: `evidence-${randomUUID()}`,
+    from: "buyer@example.test",
+    subject: "Request for quotation",
+    body: "Please quote the attached fasteners.",
+    attachments: [{ filename: "fasteners.csv", buffer: Buffer.from(`DESCRIPTION,QTY\n${description},2500\n`) }],
+  });
+  const { enquiryId } = await processInboundMessage(ingested.messageId);
+  expect(enquiryId).toBeTruthy();
+  expect(await extractEnquiryById(enquiryId!)).toMatchObject({ items: 1, requiresReview: true });
+
+  const item = await db.enquiryItem.findFirstOrThrow({ where: { enquiryId } });
+  expect(item).toMatchObject({ description, fastenerType: null, quantity: 2500, reviewStatus: "NEEDS_CLARIFICATION" });
+  expect(JSON.parse(item.extractedJson ?? "{}").sourceEvidence).toMatchObject({
+    originalDescription: expect.stringContaining(description),
+    rowRef: expect.stringMatching(/fasteners\.csv.*row \d+/),
+    productType: { ambiguous: true, reviewRequired: true },
+  });
+
+  await updateEnquiryItemValues({ itemId: item.id, values: { fastenerSpec: { type: "HEX_NUT" } }, confirm: true });
+  const updated = await db.enquiryItem.findUniqueOrThrow({ where: { id: item.id } });
+  expect(updated.fastenerType).toBe("HEX_NUT");
+  expect(updated.extractedJson).toBe(item.extractedJson);
 });
 
 describe("inventory availability", () => {

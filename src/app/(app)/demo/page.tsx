@@ -23,7 +23,8 @@ export default async function DemoPage({
 }: {
   searchParams: Promise<{ reset?: string; simulated?: string; error?: string }>;
 }) {
-  await requireOwner();
+  const user = await requireOwner();
+  const tz = user.organizationTimezone;
   const flags = await searchParams;
 
   if (!isDemoMode) {
@@ -103,7 +104,7 @@ export default async function DemoPage({
         <Card>
           <CardHeader
             title={`Live RFQ · ${rfq.publicRef}`}
-            description={`${rfq.customerName ?? "Sample customer"} · ${rfq.items.length} lines · ${timeAgo(rfq.createdAt)}`}
+            description={`${rfq.customerName ?? "Sample customer"} · ${rfq.items.length} lines · ${timeAgo(rfq.createdAt, tz)}`}
             action={
               <ButtonLink href={`/enquiries/${rfq.id}`} size="sm">
                 Open enquiry

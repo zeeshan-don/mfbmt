@@ -152,6 +152,7 @@ export function isClearlyNonProductText(text: string): boolean {
   if (!value) return true;
   if (GREETING.test(value)) return true;
   if (SIGNATURE.test(value)) return true;
+  if (/^(?:please quote\s+)?(?:(?:the|our)\s+)?(?:attached|enclosed)\s+(?:fasteners|items|products|materials|list|request|rfq)[.!]?$/i.test(value)) return true;
   if (hasProductEvidence(value)) return false;
   if (REFERENCE_NUMBER.test(value)) return true;
   if (URGENCY.test(value)) return true;

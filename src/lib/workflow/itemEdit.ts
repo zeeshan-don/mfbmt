@@ -140,9 +140,21 @@ export async function updateEnquiryItemValues(input: {
     }
   }
 
+  // A row-level approval clears the human-review flag but keeps the original
+  // flag history in extractedJson as evidence of what was checked.
+  const extracted = parseJson<Record<string, unknown>>(existing.extractedJson ?? "{}", {});
+  const existingRowReview = extracted.rowReview as Record<string, unknown> | undefined;
+  // Only rows that carry a review flag need their snapshot touched; ordinary
+  // line corrections must leave the original extraction exactly as it was.
+  const nextExtractedJson =
+    input.confirm && existingRowReview
+      ? stringifyJson({ ...extracted, rowReview: { ...existingRowReview, reviewed: true } })
+      : null;
+
   const updated = await db.enquiryItem.update({
     where: { id: existing.id },
     data: {
+      ...(nextExtractedJson ? { extractedJson: nextExtractedJson } : {}),
       description: merged.description,
       quantity: merged.quantity ?? 0,
       unit: merged.unit,

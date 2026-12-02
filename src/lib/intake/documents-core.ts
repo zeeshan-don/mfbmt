@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { env } from "../env";
 import { loadExcelWorkbook } from "../exceljs";
 import {
@@ -73,8 +76,78 @@ function visionModelAvailable(): boolean {
   return env.AI_PROVIDER !== "none" && Boolean(env.AI_API_KEY) && Boolean(env.AI_VISION_MODEL.trim() || env.AI_MODEL.trim());
 }
 
-function ocrOptions(): { langPath?: string } {
-  return env.OCR_LANG_PATH ? { langPath: env.OCR_LANG_PATH } : {};
+/**
+ * Tesseract options.
+ *
+ * The language data is read from a bundled directory when it exists so a
+ * serverless cold start does not download it again; otherwise Tesseract falls
+ * back to its CDN. Cache writes always go to the OS temp directory because the
+ * deployment bundle is read-only.
+ */
+function ocrOptions(): { langPath?: string; gzip?: boolean; cachePath: string } {
+  const languages = ocrLanguages().split("+");
+  const cachePath = path.join(os.tmpdir(), "mfbmt-tesseract");
+  try {
+    fs.mkdirSync(cachePath, { recursive: true });
+  } catch {
+    // The OCR call reports its own failure; never fail a job over the cache dir.
+  }
+
+  const directories = [env.OCR_LANG_PATH, process.cwd(), path.join(process.cwd(), "ocr")].filter(
+    (directory): directory is string => Boolean(directory),
+  );
+  for (const directory of directories) {
+    if (languages.every((language) => fs.existsSync(path.join(directory, `${language}.traineddata`)))) {
+      return { langPath: directory, gzip: false, cachePath };
+    }
+    if (languages.every((language) => fs.existsSync(path.join(directory, `${language}.traineddata.gz`)))) {
+      return { langPath: directory, cachePath };
+    }
+  }
+  return { cachePath };
+}
+
+type OcrWorker = {
+  recognize: (image: Buffer) => Promise<{ data: { text?: string } }>;
+  terminate: () => Promise<unknown>;
+  /** The underlying Node worker_threads.Worker, exposed by tesseract.js. */
+  worker?: { on?: (event: "error", listener: (error: unknown) => void) => void };
+};
+
+/**
+ * Runs Tesseract once and always terminates its thread.
+ *
+ * tesseract.js assigns `onerror` on a Node worker, but Node workers only emit a
+ * real `error` event. An unhandled worker crash therefore aborts the entire
+ * serverless invocation, taking every other queued job with it. Attaching a
+ * listener converts that crash into an ordinary OCR failure the caller handles.
+ */
+async function recognizeText(buffer: Buffer, languages: string): Promise<string> {
+  const Tesseract = (await import("tesseract.js")).default as unknown as {
+    createWorker: (
+      langs: string,
+      oem: undefined,
+      options: Record<string, unknown>,
+    ) => Promise<OcrWorker>;
+  };
+  const worker = await Tesseract.createWorker(languages, undefined, ocrOptions());
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const failure = new Promise<never>((_, reject) => {
+      worker.worker?.on?.("error", (error) => {
+        reject(error instanceof Error ? error : new Error(String(error)));
+      });
+    });
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("OCR timed out.")), 90_000);
+      timer.unref();
+    });
+    const result = await Promise.race([worker.recognize(buffer), failure, timeout]);
+    return (result.data.text ?? "").trim();
+  } finally {
+    if (timer) clearTimeout(timer);
+    await worker.terminate().catch(() => undefined);
+  }
 }
 
 /** Pages/photos handed to the vision model per document. */
@@ -99,22 +172,36 @@ async function toVisionImage(buffer: Buffer, mime = "image/jpeg"): Promise<strin
     };
     const sharp = sharpModule.default;
     if (sharp) {
-      const jpeg = await sharp(buffer, { limitInputPixels: 40_000_000 })
-        .rotate()
-        .resize({ width: 1600, withoutEnlargement: true, fit: "inside" })
-        .jpeg({ quality: 82 })
-        .toBuffer();
-      if (jpeg.length > 0 && jpeg.length <= MAX_VISION_IMAGE_BYTES) {
-        return `data:image/jpeg;base64,${jpeg.toString("base64")}`;
+      // Never enlarge a small image, and never drop it on the first attempt: a
+      // 20-row table is only readable when the text stays legible.
+      for (const quality of [82, 70, 58, 46, 36]) {
+        const jpeg = await sharp(buffer, { limitInputPixels: 40_000_000 })
+          .rotate()
+          .resize({ width: 1600, withoutEnlargement: true, fit: "inside" })
+          .jpeg({ quality })
+          .toBuffer();
+        if (jpeg.length > 0 && jpeg.length <= MAX_VISION_IMAGE_BYTES) {
+          return `data:image/jpeg;base64,${jpeg.toString("base64")}`;
+        }
       }
+      console.warn("[intake] image dropped from the vision read: still above the size cap", {
+        originalBytes: buffer.length,
+        capBytes: MAX_VISION_IMAGE_BYTES,
+      });
       return null;
     }
-  } catch {
-    // Fall through to the original bytes.
+  } catch (error) {
+    console.warn("[intake] image could not be prepared for the vision read", {
+      error: error instanceof Error ? error.message.slice(0, 120) : "unknown error",
+    });
   }
   if (buffer.length <= MAX_VISION_IMAGE_BYTES && /^image\/(jpeg|png|webp)$/.test(mime)) {
     return `data:${mime};base64,${buffer.toString("base64")}`;
   }
+  console.warn("[intake] image dropped from the vision read: unsupported format or above the size cap", {
+    bytes: buffer.length,
+    mime,
+  });
   return null;
 }
 
@@ -252,7 +339,6 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
         let ocrAttempts = 0;
 
         if (ocrEnabled()) {
-          const Tesseract = (await import("tesseract.js")).default;
           const limit = Math.min(lowTextPages.length, Math.max(1, env.OCR_PDF_MAX_PAGES));
           for (const lowPage of lowTextPages.slice(0, limit)) {
             try {
@@ -261,8 +347,7 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
                 const image = await toVisionImage(Buffer.from(png));
                 if (image) visionImages.push(image);
               }
-              const result = await Tesseract.recognize(Buffer.from(png), languages, ocrOptions());
-              const ocrText = (result.data.text ?? "").trim();
+              const ocrText = await recognizeText(Buffer.from(png), languages);
               ocrAttempts += 1;
               if (ocrText.length > 10) {
                 const target = workingPages.find((page) => page.page === lowPage.page);
@@ -346,7 +431,6 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
       }
 
       const languages = ocrLanguages();
-      const Tesseract = (await import("tesseract.js")).default;
       const ocrPages: Array<{ page: number; text: string; ocr: boolean }> = [];
       const limit = Math.min(pageCount, Math.max(1, env.OCR_PDF_MAX_PAGES));
       const visionImages: string[] = [];
@@ -358,8 +442,8 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
             const image = await toVisionImage(Buffer.from(png));
             if (image) visionImages.push(image);
           }
-          const result = await Tesseract.recognize(Buffer.from(png), languages, ocrOptions());
-          ocrPages.push({ page: page.page, text: (result.data.text ?? "").trim(), ocr: true });
+          const text = await recognizeText(Buffer.from(png), languages);
+          ocrPages.push({ page: page.page, text, ocr: true });
         } catch (error) {
           ocrPages.push({
             page: page.page,
@@ -822,9 +906,7 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
 
   try {
     const languages = ocrLanguages();
-    const Tesseract = (await import("tesseract.js")).default;
-    const result = await Tesseract.recognize(working, languages, ocrOptions());
-    const text = (result.data.text ?? "").trim();
+    const text = await recognizeText(working, languages);
     if (text.length < 10) {
       return {
         text,

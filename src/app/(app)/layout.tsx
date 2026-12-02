@@ -7,12 +7,13 @@ import { RealtimeRefresh } from "@/components/realtime-refresh";
 import { Badge } from "@/components/ui";
 import { isDemoMode } from "@/lib/env";
 import { workerLiveness, type WorkerLiveness } from "@/lib/workflow/jobs";
+import { formatDateTime, formatTime } from "@/lib/format";
 import { LogOut } from "lucide-react";
 import { logoutAction } from "../logout-action";
 
 export const dynamic = "force-dynamic";
 
-function SystemStatus({ worker }: { worker: WorkerLiveness }) {
+function SystemStatus({ worker, timeZone }: { worker: WorkerLiveness; timeZone?: string }) {
   // The label names the execution strategy: a container worker polls
   // continuously, a scheduled drain runs on the external cron.
   const label = worker.mode === "scheduled" ? "Scheduled worker" : "Worker";
@@ -22,7 +23,7 @@ function SystemStatus({ worker }: { worker: WorkerLiveness }) {
         <span className="h-1.5 w-1.5 rounded-full bg-ok" aria-hidden />
         {label} active
         <span className="text-muted">
-          · checked {worker.lastSeenAt?.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}
+          · checked {formatTime(worker.lastSeenAt, timeZone)}
         </span>
       </span>
     );
@@ -32,9 +33,7 @@ function SystemStatus({ worker }: { worker: WorkerLiveness }) {
       <span className="inline-flex items-center gap-1.5 text-warn">
         <span className="h-1.5 w-1.5 rounded-full bg-warn" aria-hidden />
         {label} not responding
-        <span className="text-muted">
-          · last seen {worker.lastSeenAt ? worker.lastSeenAt.toLocaleString("en-GB") : "never"}
-        </span>
+        <span className="text-muted">· last seen {formatDateTime(worker.lastSeenAt, timeZone)}</span>
       </span>
     );
   }
@@ -88,9 +87,15 @@ export default async function AppLayout({ children }: { children: React.ReactNod
               <MobileNav role={user.role} isDemo={isDemoMode} />
             </div>
             <div className="hidden items-center gap-2 text-xs text-muted lg:flex">
-              <SystemStatus worker={worker} />
+              <SystemStatus worker={worker} timeZone={user.organizationTimezone} />
               <span className="text-line">·</span>
-              {new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}
+              {new Date().toLocaleDateString("en-GB", {
+                weekday: "long",
+                day: "numeric",
+                month: "long",
+                year: "numeric",
+                timeZone: user.organizationTimezone,
+              })}
             </div>
             <div className="flex shrink-0 items-center gap-2">
               <Link
@@ -124,7 +129,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
             </div>
           </div>
           <div className="border-t border-line px-4 py-1 text-[11px] text-muted lg:hidden">
-            <SystemStatus worker={worker} />
+            <SystemStatus worker={worker} timeZone={user.organizationTimezone} />
           </div>
         </header>
         <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:py-8">{children}</main>

@@ -19,6 +19,7 @@ export default async function SupplierDetailPage({
   searchParams: Promise<{ saved?: string; error?: string }>;
 }) {
   const user = await requirePermission("suppliers.view");
+  const tz = user.organizationTimezone;
   const { id } = await params;
   const flags = await searchParams;
 
@@ -90,7 +91,7 @@ export default async function SupplierDetailPage({
             </div>
             <p className="border-t border-line px-4 py-2 text-[11px] text-muted">
               {reliability.hasHistory
-                ? `Last interaction ${timeAgo(reliability.lastInteraction)}. ${reliability.basis}.`
+                ? `Last interaction ${timeAgo(reliability.lastInteraction, tz)}. ${reliability.basis}.`
                 : "No quotations, prices or orders recorded yet. Reliability will appear as you use this supplier."}
             </p>
           </Card>
@@ -128,7 +129,7 @@ export default async function SupplierDetailPage({
                       <Td align="right">{product.unitPrice != null ? formatMoney(product.unitPrice, product.currency ?? "AED") : "—"}</Td>
                       <Td align="right">{product.moq ?? "—"}</Td>
                       <Td><span className="text-xs text-soft">{product.availability ?? "—"}</span></Td>
-                      <Td><span className="text-xs text-muted">{formatDate(product.lastSeenAt)}</span></Td>
+                      <Td><span className="text-xs text-muted">{formatDate(product.lastSeenAt, tz)}</span></Td>
                     </tr>
                   ))}
                 </tbody>
@@ -163,7 +164,7 @@ export default async function SupplierDetailPage({
                     <div>
                       <p className="text-xs text-ink">{truncate(offer.productTitle, 70)}</p>
                       <p className="text-[11px] text-muted">
-                        {offer.enquiryItem?.enquiry.publicRef ?? "—"} · quoted {formatDate(offer.quotedAt)} · {label(OFFER_STATUS_LABELS, offer.status)}
+                        {offer.enquiryItem?.enquiry.publicRef ?? "—"} · quoted {formatDate(offer.quotedAt, tz)} · {label(OFFER_STATUS_LABELS, offer.status)}
                       </p>
                     </div>
                     <div className="text-right">
@@ -192,7 +193,7 @@ export default async function SupplierDetailPage({
                 <div className="flex justify-between gap-2"><dt className="text-muted">Currencies</dt><dd className="text-ink">{parseStringArray(supplier.currencies).join(", ") || "—"}</dd></div>
                 <div className="flex justify-between gap-2"><dt className="text-muted">Payment terms</dt><dd className="text-ink">{supplier.paymentTerms ?? "—"}</dd></div>
                 <div className="flex justify-between gap-2"><dt className="text-muted">Typical lead time</dt><dd className="text-ink">{supplier.typicalLeadTimeDays != null ? `${supplier.typicalLeadTimeDays} days` : "—"}</dd></div>
-                <div className="flex justify-between gap-2"><dt className="text-muted">Last verified</dt><dd className="text-ink">{supplier.lastVerifiedAt ? formatDate(supplier.lastVerifiedAt) : "Never"}</dd></div>
+                <div className="flex justify-between gap-2"><dt className="text-muted">Last verified</dt><dd className="text-ink">{supplier.lastVerifiedAt ? formatDate(supplier.lastVerifiedAt, tz) : "Never"}</dd></div>
                 <div className="flex justify-between gap-2"><dt className="text-muted">Do not contact</dt><dd className={supplier.doNotContact ? "text-danger" : "text-ink"}>{supplier.doNotContact ? "Yes — sending blocked" : "No"}</dd></div>
                 {supplier.bouncedAt ? <div className="flex justify-between gap-2"><dt className="text-muted">Bounce</dt><dd className="text-right text-danger">{supplier.bounceReason ?? "Email bounced"}</dd></div> : null}
               </dl>

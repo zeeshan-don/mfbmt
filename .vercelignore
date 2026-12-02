@@ -2,11 +2,13 @@
 # Vercel configuration must come from project environment variables.
 .env
 .env.*
+.cloud-attachments
 
 # Large local artefacts that must never be traced into a serverless function.
 # A full copy of the repository under tmp-verify/ alone was 258 MB of the build.
 node_modules
 .next
+.next-verify
 tmp
 tmp-verify
 tmp-scratch
@@ -19,7 +21,6 @@ storage-test
 prisma/dev.db
 prisma/*.db
 *.log
-eng.traineddata
 order-sample.pdf
 order-sample.xlsx
 tsconfig.tsbuildinfo

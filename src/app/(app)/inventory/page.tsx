@@ -24,6 +24,7 @@ export default async function InventoryPage({
   }>;
 }) {
   const user = await requirePermission("inventory.view");
+  const tz = user.organizationTimezone;
   const params = await searchParams;
   const query = params.q?.trim();
 
@@ -167,7 +168,7 @@ export default async function InventoryPage({
                     </Td>
                     <Td><span className="text-xs text-soft">{product.stocks.map((s) => s.location.code).join(", ") || "—"}</span></Td>
                     <Td>
-                      <span className="text-xs text-soft">{lastUpdated ? timeAgo(lastUpdated) : "Never"}</span>
+                      <span className="text-xs text-soft">{lastUpdated ? timeAgo(lastUpdated, tz) : "Never"}</span>
                       {isOld ? <span className="mt-0.5 block"><Badge tone="warn">May be out of date</Badge></span> : null}
                     </Td>
                     {isOwner ? (

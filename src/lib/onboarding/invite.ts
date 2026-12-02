@@ -206,7 +206,7 @@ export async function invitationPreview(token: string) {
   if (!token) return null;
   const invitation = await rawDb.ownerInvitation.findUnique({
     where: { tokenHash: sha256(token) },
-    include: { organization: { select: { name: true, slug: true, status: true } } },
+    include: { organization: { select: { name: true, slug: true, status: true, timezone: true } } },
   });
   if (!invitation) return null;
   return {
@@ -216,5 +216,6 @@ export async function invitationPreview(token: string) {
     used: Boolean(invitation.usedAt),
     organizationName: invitation.organization.name,
     organizationSlug: invitation.organization.slug,
+    organizationTimezone: invitation.organization.timezone,
   };
 }

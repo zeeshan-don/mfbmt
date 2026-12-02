@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { env } from "../env";
 import { completeJson, aiStatus, DATA_ONLY_RULE, type AIUsageSnapshot } from "./provider";
+import { selectVisionModel } from "./vision-model";
 import type { ExtractedTable } from "../intake/documents-core";
 
 /**
@@ -313,7 +313,7 @@ export async function extractSupplierQuotation(input: SupplierAiInput): Promise<
       maxTokens: 4_000,
       temperature: 0,
       model: includeVision && visionImages.length > 0
-        ? (env.AI_VISION_MODEL.trim() || env.AI_MODEL)
+        ? selectVisionModel()
         : undefined,
       images: includeVision && visionImages.length > 0 ? visionImages : undefined,
       jobType: "supplier.reply.extraction",

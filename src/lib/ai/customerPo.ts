@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { env } from "../env";
 import { DATA_ONLY_RULE, aiStatus, completeJson, type AIUsageSnapshot } from "./provider";
+import { selectVisionModel } from "./vision-model";
 import type { ExtractedTable } from "../intake/documents-core";
 
 /**
@@ -222,7 +222,7 @@ export async function extractCustomerPurchaseOrder(input: CustomerPoExtractionIn
           '"confidence":null,"notes":null}',
         maxTokens: 4_000,
         temperature: 0,
-        model: includeVision && visionImages.length > 0 ? env.AI_VISION_MODEL.trim() || env.AI_MODEL : undefined,
+        model: includeVision && visionImages.length > 0 ? selectVisionModel() : undefined,
         images: includeVision && visionImages.length > 0 ? visionImages : undefined,
         jobType: "customer.purchase_order.extraction",
       },

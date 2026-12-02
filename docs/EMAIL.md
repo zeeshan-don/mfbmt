@@ -2,7 +2,7 @@
 
 Two paths are implemented:
 
-- **Gmail** — OAuth connection, history/polling sync, optional Pub/Sub push.
+- **Gmail** — OAuth connection, history/polling sync, optional Pub/Sub push. Use `/api/webhooks/gmail` on the app's canonical HTTPS origin as the Pub/Sub push endpoint. A trailing slash redirects before the request reaches the webhook.
 - **Microsoft 365 / Outlook** — OAuth connection, Graph delta sync, optional change-notification subscription renewal.
 - **Forwarding endpoint** — `POST /api/webhooks/inbound-email` with the `INBOUND_EMAIL_SECRET` shared secret,
   for providers that can post JSON.

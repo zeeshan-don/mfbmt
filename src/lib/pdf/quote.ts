@@ -1,7 +1,11 @@
 import PDFDocument from "pdfkit";
 
+import { formatDateInput } from "../format";
+
 type Org = {
   name: string;
+  /** Workspace display zone; document dates use it, not the server's UTC. */
+  timezone?: string | null;
   legalName?: string | null;
   taxRegistrationNumber?: string | null;
   /** Short brand line shown above the company name. Defaults to the name. */
@@ -55,9 +59,9 @@ function fmt(value: number, currency: string): string {
   return `${currency} ${value.toLocaleString("en-AE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
-function prettyDate(date: Date | null): string {
+function prettyDate(date: Date | null, timeZone?: string | null): string {
   if (!date) return "—";
-  return date.toISOString().slice(0, 10);
+  return formatDateInput(date, timeZone ?? undefined) || "—";
 }
 
 export async function generateQuotationPdf(input: { org: Org; quotation: Quotation }): Promise<Buffer> {
@@ -93,8 +97,8 @@ export async function generateQuotationPdf(input: { org: Org; quotation: Quotati
       });
       doc.fontSize(8.5).font("Helvetica").fillColor(MUTED);
       doc.text(`No. ${quotation.quoteNumber}`, { align: "right" });
-      doc.text(`Date: ${prettyDate(quotation.date)}`, { align: "right" });
-      doc.text(`Valid until: ${prettyDate(quotation.validityDate)}`, { align: "right" });
+      doc.text(`Date: ${prettyDate(quotation.date, org.timezone)}`, { align: "right" });
+      doc.text(`Valid until: ${prettyDate(quotation.validityDate, org.timezone)}`, { align: "right" });
 
       doc.moveDown(1.2);
       const topY = doc.y;
@@ -151,7 +155,7 @@ export async function generateQuotationPdf(input: { org: Org; quotation: Quotati
           item.leadTimeDays != null ? `Lead time: ${item.leadTimeDays} days` : null,
           item.deliveryTerms ? `Delivery terms: ${item.deliveryTerms}` : null,
           item.deliveryLocation ? `Delivery location: ${item.deliveryLocation}` : null,
-          item.validityDate ? `Line valid to: ${prettyDate(item.validityDate)}` : null,
+          item.validityDate ? `Line valid to: ${prettyDate(item.validityDate, org.timezone)}` : null,
           item.technicalNotes ? item.technicalNotes.slice(0, 160) : null,
         ].filter(Boolean).join(" · ");
         if (detail) {

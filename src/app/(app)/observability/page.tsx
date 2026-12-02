@@ -1,12 +1,14 @@
 import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
+import { formatDateTime } from "@/lib/format";
 import { recentOutboundMessages } from "@/lib/outbound/messages";
 import { getIntegrationHealth } from "@/lib/integrations/health";
 import { Card, PageHeader } from "@/components/ui";
 import { reconcileOutboundAction } from "./outbound-actions";
 
 export default async function ObservabilityPage() {
-  await requireOwner();
+  const user = await requireOwner();
+  const tz = user.organizationTimezone;
   const [pendingApprovals, needsReview, failedJobs, deadLetters, integrations, outbound] = await Promise.all([
     db.approval.count({ where: { status: "PENDING" } }),
     db.enquiry.count({ where: { status: "NEEDS_REVIEW" } }),
@@ -59,7 +61,7 @@ export default async function ObservabilityPage() {
                   </div>
                   {row.subject ? <p className="mt-1 text-xs text-soft">{row.subject}</p> : null}
                   <p className="mt-1 text-xs text-soft">
-                    Provider id: {row.providerMessageId ?? "not recorded"} · created {row.createdAt.toISOString()}
+                    Provider id: {row.providerMessageId ?? "not recorded"} · created {formatDateTime(row.createdAt, tz)}
                   </p>
                   {row.lastError ? <p className="mt-1 text-xs text-danger">{row.lastError}</p> : null}
                   {row.status === "UNKNOWN" ? (

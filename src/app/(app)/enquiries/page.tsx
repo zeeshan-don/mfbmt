@@ -24,7 +24,8 @@ export default async function EnquiriesPage({
 }: {
   searchParams: Promise<{ status?: string; q?: string; filter?: string }>;
 }) {
-  await requirePermission("enquiries.view");
+  const user = await requirePermission("enquiries.view");
+  const tz = user.organizationTimezone;
   const params = await searchParams;
   const status = params.status && params.status !== "all" ? params.status : undefined;
   const filter = params.filter;
@@ -144,7 +145,7 @@ export default async function EnquiriesPage({
                       </span>
                     </Td>
                     <Td>
-                      <span className="text-xs text-soft">{timeAgo(enquiry.Message?.receivedAt ?? enquiry.createdAt)}</span>
+                      <span className="text-xs text-soft">{timeAgo(enquiry.Message?.receivedAt ?? enquiry.createdAt, tz)}</span>
                     </Td>
                     <Td align="right">
                       <span className="tabular">{enquiry.items.length}</span>

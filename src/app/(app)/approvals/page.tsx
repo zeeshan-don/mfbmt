@@ -13,7 +13,8 @@ export default async function ApprovalsPage({
 }: {
   searchParams: Promise<{ decided?: string }>;
 }) {
-  await requireOwner();
+  const user = await requireOwner();
+  const tz = user.organizationTimezone;
   const flags = await searchParams;
 
   const approvals = await db.approval.findMany({
@@ -110,7 +111,7 @@ export default async function ApprovalsPage({
                       </span>
                     </Td>
                     <Td>
-                      <span className="text-xs text-soft">{timeAgo(approval.createdAt)}</span>
+                      <span className="text-xs text-soft">{timeAgo(approval.createdAt, tz)}</span>
                     </Td>
                     <Td>
                       <ButtonLink href={`/approvals/${approval.id}`} size="sm" variant="primary">
@@ -145,7 +146,7 @@ export default async function ApprovalsPage({
                     · {approval.enquiry?.publicRef ?? "—"}
                   </p>
                   <p className="text-[11px] text-muted">
-                    {approval.decidedBy?.name ?? "Owner"} · {timeAgo(approval.decidedAt)} {approval.reason ? `· “${truncate(approval.reason, 80)}”` : ""}
+                    {approval.decidedBy?.name ?? "Owner"} · {timeAgo(approval.decidedAt, tz)} {approval.reason ? `· “${truncate(approval.reason, 80)}”` : ""}
                   </p>
                 </div>
                 <Badge tone={statusTone(approval.status)}>{approval.status.replaceAll("_", " ").toLowerCase()}</Badge>

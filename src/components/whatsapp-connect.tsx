@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Button, Notice } from "./ui";
+import { formatDateTime } from "@/lib/format";
 
 /**
  * Meta WhatsApp Embedded Signup (JS SDK, v4) launcher.
@@ -80,6 +81,7 @@ export function WhatsAppConnect({
   status,
   lastError,
   lastCheckedAt,
+  timeZone,
 }: {
   connected: boolean;
   businessName: string | null;
@@ -87,6 +89,7 @@ export function WhatsAppConnect({
   status: string;
   lastError: string | null;
   lastCheckedAt: string | null;
+  timeZone?: string;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<{ tone: "ok" | "warn" | "danger"; text: string } | null>(null);
@@ -338,7 +341,7 @@ export function WhatsAppConnect({
           <span className="text-muted">Number:</span> {phoneNumber ?? "—"}
         </p>
         <p>
-          <span className="text-muted">Last test:</span> {lastCheckedAt ? new Date(lastCheckedAt).toLocaleString() : "Never"}
+          <span className="text-muted">Last test:</span> {lastCheckedAt ? formatDateTime(lastCheckedAt, timeZone) : "Never"}
         </p>
         {lastError ? <p className="text-warn">{lastError}</p> : null}
       </div>

@@ -3,7 +3,7 @@ import { notFound } from "next/navigation";
 import { db } from "@/lib/db";
 import { requirePermission } from "@/lib/auth";
 import { marginPct } from "@/lib/pricing/rules";
-import { formatDate, formatDateTime, formatMoney } from "@/lib/format";
+import { formatDate, formatDateInput, formatDateTime, formatMoney } from "@/lib/format";
 import { Badge, Button, ButtonLink, Card, CardHeader, Notice, PageHeader, inputClass, statusTone } from "@/components/ui";
 import { generateQuotationPdfAction, sendQuotationAction, setQuotationOutcomeAction, updateQuotationPriceAction, updateQuotationTechnicalAction, updateQuotationTermsAction } from "@/app/actions/quotations";
 
@@ -17,6 +17,7 @@ export default async function QuotationPage({
   searchParams: Promise<{ saved?: string; pdf?: string; sent?: string; error?: string }>;
 }) {
   const user = await requirePermission("quotations.view");
+  const tz = user.organizationTimezone;
   const { id } = await params;
   const flags = await searchParams;
 
@@ -53,7 +54,7 @@ export default async function QuotationPage({
       <PageHeader
         eyebrow={`${quotation.enquiry.publicRef} · version ${quotation.version}`}
         title={`Quotation ${quotation.quoteNumber}`}
-        description={`${quotation.customerName} · ${formatDate(quotation.createdAt)}`}
+        description={`${quotation.customerName} · ${formatDate(quotation.createdAt, tz)}`}
         actions={
           <>
             <ButtonLink href={`/enquiries/${quotation.enquiryId}`} variant="ghost" size="sm">Back to enquiry</ButtonLink>
@@ -220,7 +221,7 @@ export default async function QuotationPage({
                     <label className="block text-[11px] text-soft">Certification<input name="certification" defaultValue={line.certification ?? ""} className={`${inputClass} mt-1`} placeholder="EN 10204 3.1" /></label>
                     <label className="block text-[11px] text-soft">Lead time (days)<input name="leadTimeDays" inputMode="numeric" defaultValue={line.leadTimeDays ?? ""} className={`${inputClass} mt-1 tabular`} /></label>
                     <label className="block text-[11px] text-soft">Delivery terms<input name="deliveryTerms" defaultValue={line.deliveryTerms ?? ""} className={`${inputClass} mt-1`} placeholder="DAP Dubai" /></label>
-                    <label className="block text-[11px] text-soft">Line validity<input name="validityDate" type="date" defaultValue={line.validityDate ? line.validityDate.toISOString().slice(0, 10) : ""} className={`${inputClass} mt-1`} /></label>
+                    <label className="block text-[11px] text-soft">Line validity<input name="validityDate" type="date" defaultValue={formatDateInput(line.validityDate, tz)} className={`${inputClass} mt-1`} /></label>
                     <label className="block text-[11px] text-soft">Technical note<input name="technicalNotes" defaultValue={line.technicalNotes ?? ""} className={`${inputClass} mt-1`} /></label>
                     <div className="sm:col-span-3"><Button size="sm">Save technical terms</Button></div>
                   </form>
@@ -229,7 +230,7 @@ export default async function QuotationPage({
             </details>
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-4 py-3">
               <p className="text-[11px] text-muted">
-                Valid until {quotation.validityDate ? formatDate(quotation.validityDate) : "not set"} · {totalQty} unit(s).
+                Valid until {quotation.validityDate ? formatDate(quotation.validityDate, tz) : "not set"} · {totalQty} unit(s).
               </p>
               <div className="flex flex-wrap gap-2">
                 {isOwner && ["APPROVED", "SENT"].includes(quotation.status) ? (
@@ -318,7 +319,7 @@ export default async function QuotationPage({
                 </label>
                 <label className="block text-xs text-soft">Reason / note<input name="reason" defaultValue={quotation.outcomeReason ?? ""} className={`${inputClass} mt-1`} /></label>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] text-muted">{quotation.outcomeAt ? `Recorded ${formatDateTime(quotation.outcomeAt)}` : "Not recorded yet"}</span>
+                  <span className="text-[11px] text-muted">{quotation.outcomeAt ? `Recorded ${formatDateTime(quotation.outcomeAt, tz)}` : "Not recorded yet"}</span>
                   <Button size="sm">Record outcome</Button>
                 </div>
               </form>
@@ -340,14 +341,14 @@ export default async function QuotationPage({
             <div className="px-4 py-3 text-xs">
               {quotation.approvedAt ? (
                 <p className="text-soft">
-                  Approved by {quotation.approvedBy?.name ?? "owner"} on {formatDateTime(quotation.approvedAt)}.
+                  Approved by {quotation.approvedBy?.name ?? "owner"} on {formatDateTime(quotation.approvedAt, tz)}.
                 </p>
               ) : (
                 <p className="text-warn">Not approved. This quotation cannot be recorded as sent until it is approved.</p>
               )}
               {quotation.sentAt ? (
                 <p className="mt-2 text-soft">
-                  Recorded as sent on {formatDateTime(quotation.sentAt)}
+                  Recorded as sent on {formatDateTime(quotation.sentAt, tz)}
                   {quotation.sentChannel ? ` via ${quotation.sentChannel.toLowerCase()}` : ""}
                   {quotation.sentTo ? ` to ${quotation.sentTo}` : ""}.
                 </p>

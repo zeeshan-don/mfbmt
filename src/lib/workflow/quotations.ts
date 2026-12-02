@@ -564,6 +564,7 @@ export async function generateAndStoreQuotationPdf(
   const buffer = await generateQuotationPdf({
     org: {
       name: org.name,
+      timezone: org.timezone,
       legalName: org.legalName,
       taxRegistrationNumber: org.taxRegistrationNumber,
       brandLabel: org.name,

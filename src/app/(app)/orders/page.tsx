@@ -26,7 +26,8 @@ export default async function OrdersPage({
 }: {
   searchParams: Promise<{ error?: string; saved?: string; discrepancies?: string; blocking?: string }>;
 }) {
-  await requireOwner();
+  const user = await requireOwner();
+  const tz = user.organizationTimezone;
   const flags = await searchParams;
   const [orders, board, quotations, acceptances] = await Promise.all([
     salesOrderList(),
@@ -107,7 +108,7 @@ export default async function OrdersPage({
                         <span className="ml-2 font-normal text-muted">{review.quotation.customerName}</span>
                       </span>
                       <span className="mt-0.5 block truncate text-[12px] text-muted">
-                        {review.subject ?? "No subject"} · received {formatDateTime(review.receivedAt)}
+                        {review.subject ?? "No subject"} · received {formatDateTime(review.receivedAt, tz)}
                       </span>
                     </span>
                     <span className="flex shrink-0 items-center gap-2">
@@ -335,7 +336,7 @@ export default async function OrdersPage({
                   <Td align="right">
                     {order.currency} {toMoneyString(order.overdueBalance)}
                   </Td>
-                  <Td>{formatDate(order.createdAt)}</Td>
+                  <Td>{formatDate(order.createdAt, tz)}</Td>
                 </tr>
               ))}
             </tbody>

@@ -16,6 +16,7 @@ export const dynamic = "force-dynamic";
 
 export default async function OverviewPage() {
   const user = await requireUser();
+  const tz = user.organizationTimezone;
 
   const owner = user.role === "OWNER";
   const attentionStatsPromise = owner
@@ -60,7 +61,7 @@ export default async function OverviewPage() {
   ]);
   const { needsReview, pendingSourcingApprovals, clarificationItems, quoteResponses, pendingQuoteApprovals, shortLines, overdueResponses } = attentionStats;
   const [orderBoard, ownerQueue] = user.role === "OWNER"
-    ? await Promise.all([ownerDashboardSummary(), getOwnerWorkQueue({ limit: 12 })])
+    ? await Promise.all([ownerDashboardSummary(), getOwnerWorkQueue({ limit: 12, timeZone: tz })])
     : [null, { items: [] as OwnerWorkItem[], total: 0 }];
   const ownerActions = ownerQueue.items;
 
@@ -151,7 +152,7 @@ export default async function OverviewPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow={`${new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" })}`}
+        eyebrow={`${new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: tz })}`}
         title={`Good day, ${user.name.split(" ")[0]}`}
         description={user.role === "OWNER"
           ? "Start with the next actions below. Each enquiry or order appears once, with its most important outstanding step."
@@ -397,7 +398,7 @@ export default async function OverviewPage() {
                           </span>
                         </Td>
                         <Td>
-                          <span className="text-xs text-soft">{timeAgo(received)}</span>
+                          <span className="text-xs text-soft">{timeAgo(received, tz)}</span>
                         </Td>
                         <Td align="right">
                           <span className="tabular text-sm">{enquiry.items.length}</span>
@@ -448,7 +449,7 @@ export default async function OverviewPage() {
                       <p className="mt-1 text-[11px] text-muted">
                         {summary.suppliers ?? 0} supplier{(summary.suppliers ?? 0) === 1 ? "" : "s"} ·{" "}
                         {summary.results ?? 0} result{(summary.results ?? 0) === 1 ? "" : "s"} ·{" "}
-                        {timeAgo(session.startedAt)}
+                        {timeAgo(session.startedAt, tz)}
                       </p>
                     </li>
                   );
@@ -472,7 +473,7 @@ export default async function OverviewPage() {
                     <p className="text-[13px] font-medium text-ink">{quote.supplier.name}</p>
                     <p className="text-[11px] text-muted">
                       {truncate(quote.enquiryItem?.description ?? "Request", 50)} ·{" "}
-                      {quote.status === "SENT" ? `sent ${timeAgo(quote.sentAt)}` : "awaiting your approval to send"}
+                      {quote.status === "SENT" ? `sent ${timeAgo(quote.sentAt, tz)}` : "awaiting your approval to send"}
                     </p>
                   </li>
                 ))}

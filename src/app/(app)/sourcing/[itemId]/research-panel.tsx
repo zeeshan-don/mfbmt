@@ -36,7 +36,7 @@ const MATCH_LABEL: Record<string, string> = {
   NO_MATCH: "No match",
 };
 
-export async function DeepResearchPanel({ itemId, isOwner }: { itemId: string; isOwner: boolean }) {
+export async function DeepResearchPanel({ itemId, isOwner, timeZone }: { itemId: string; isOwner: boolean; timeZone?: string }) {
   const run = await db.researchRun.findFirst({
     where: { enquiryItemId: itemId },
     orderBy: { createdAt: "desc" },
@@ -91,7 +91,7 @@ export async function DeepResearchPanel({ itemId, isOwner }: { itemId: string; i
               <div className="flex flex-wrap items-center gap-2">
                 <Badge tone={statusTone(run.status)} dot>{STATUS_LABEL[run.status] ?? run.status}</Badge>
                 <Badge tone="neutral">Round {run.iteration || 0}</Badge>
-                <span className="text-[11px] text-muted">Started {timeAgo(run.startedAt)}</span>
+                <span className="text-[11px] text-muted">Started {timeAgo(run.startedAt, timeZone)}</span>
               </div>
               <p className="mt-1 text-xs text-soft">
                 {plan.product?.productName ? `Researching: ${plan.product.productName}. ` : ""}
@@ -165,7 +165,7 @@ export async function DeepResearchPanel({ itemId, isOwner }: { itemId: string; i
               <ul className="space-y-1.5">
                 {[...run.events].reverse().map((event) => (
                   <li key={event.id} className="text-[11px] text-soft">
-                    <span className="text-muted">{formatDateTime(event.createdAt)}</span> — {event.message}
+                    <span className="text-muted">{formatDateTime(event.createdAt, timeZone)}</span> — {event.message}
                   </li>
                 ))}
                 {run.events.length === 0 ? <li className="text-xs text-muted">Waiting for the first research step.</li> : null}

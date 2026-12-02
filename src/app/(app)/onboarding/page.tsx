@@ -8,6 +8,7 @@ import { emailSyncState } from "@/lib/email/sync";
 import { storageDriver } from "@/lib/storage";
 import { workerLiveness } from "@/lib/workflow/jobs";
 import { getOrgLimits } from "@/lib/limits";
+import { formatDateTime, formatTime } from "@/lib/format";
 import { JOB_STATUS } from "@/lib/constants";
 import { Badge, Button, Card, CardHeader, Notice, PageHeader, statusTone } from "@/components/ui";
 import { completeOnboardingAction } from "@/app/actions/settings";
@@ -104,7 +105,7 @@ export default async function OnboardingPage({
       done: mailConnected,
       status: mailConnected ? "CONNECTED" : "NOT_CONFIGURED",
       detail: mailConnected
-        ? `${gmail?.status === "CONNECTED" ? "Gmail" : "Microsoft 365"} · ${emailState.mode === "push" ? "push notifications" : `polling every ${Math.round(env.EMAIL_POLL_INTERVAL_MS / 1000)}s`}${emailState.lastSuccessAt ? ` · last sync ${new Date(emailState.lastSuccessAt).toLocaleString()}` : ""}`
+        ? `${gmail?.status === "CONNECTED" ? "Gmail" : "Microsoft 365"} · ${emailState.mode === "push" ? "push notifications" : `polling every ${Math.round(env.EMAIL_POLL_INTERVAL_MS / 1000)}s`}${emailState.lastSuccessAt ? ` · last sync ${formatDateTime(emailState.lastSuccessAt, org?.timezone)}` : ""}`
         : "Connect a mailbox or forward enquiries to the inbound-email endpoint. Recommended: a dedicated enquiries mailbox.",
       href: "/settings#email",
       action: "Connect email",
@@ -115,7 +116,7 @@ export default async function OnboardingPage({
       done: Boolean(aiState.configured && ai?.status === "CONNECTED"),
       status: aiState.configured ? (ai?.status === "CONNECTED" ? "CONNECTED" : "NEEDS_ATTENTION") : "NOT_CONFIGURED",
       detail: aiState.configured
-        ? `${aiState.provider} · text ${aiState.model} · images ${env.AI_VISION_MODEL.trim() || `${aiState.model} (AI_VISION_MODEL is blank)`}${ai?.lastSuccessAt ? ` · last verified ${new Date(ai.lastSuccessAt).toLocaleString()}` : " · not tested yet"}. Image reading is verified only by a vision check; text reading never proves it. It never invents quantities, specifications or prices.`
+        ? `${aiState.provider} · text ${aiState.model} · images ${env.AI_VISION_MODEL.trim() || `${aiState.model} (AI_VISION_MODEL is blank)`}${ai?.lastSuccessAt ? ` · last verified ${formatDateTime(ai.lastSuccessAt, org?.timezone)}` : " · not tested yet"}. Image reading is verified only by a vision check; text reading never proves it. It never invents quantities, specifications or prices.`
         : `${aiState.reason ?? "Not configured."} Requests are read with the built-in parser and flagged for review.`,
       href: "/settings#integrations",
       action: "Configure AI",
@@ -185,9 +186,9 @@ export default async function OnboardingPage({
       done: workerHealthy,
       status: workerHealthy ? "CONNECTED" : "NEEDS_ATTENTION",
       detail: workerHealthy
-        ? `Worker last checked in ${worker.lastSeenAt ? new Date(worker.lastSeenAt).toLocaleTimeString("en-GB") : "just now"} · ${pendingJobs} job(s) queued or running${failedJobs > 0 ? ` · ${failedJobs} failed` : ""}.`
+        ? `Worker last checked in ${worker.lastSeenAt ? formatTime(worker.lastSeenAt, org?.timezone) : "just now"} · ${pendingJobs} job(s) queued or running${failedJobs > 0 ? ` · ${failedJobs} failed` : ""}.`
         : worker.status === "STALE"
-          ? `The worker last checked in ${worker.lastSeenAt ? new Date(worker.lastSeenAt).toLocaleString("en-GB") : "never"} and is not responding. Start it with npm run worker.`
+          ? `The worker last checked in ${worker.lastSeenAt ? formatDateTime(worker.lastSeenAt, org?.timezone) : "never"} and is not responding. Start it with npm run worker.`
           : "No worker has ever checked in. Start it with npm run worker; queued work will not move until then.",
       href: "/activity",
       action: "Open activity",

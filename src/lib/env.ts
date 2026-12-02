@@ -60,6 +60,14 @@ const schema = z.object({
   AI_BASE_URL: z.string().default("https://api.openai.com/v1"),
   AI_MODEL: z.string().default("gpt-4o-mini"),
   AI_VISION_MODEL: z.string().default(""),
+  /** Per-request timeout for text calls (ms). Vision reads use AI_VISION_TIMEOUT_MS. */
+  AI_REQUEST_TIMEOUT_MS: z.coerce.number().default(45_000),
+  /** Per-request timeout for image transcription (ms). Larger than text calls. */
+  AI_VISION_TIMEOUT_MS: z.coerce.number().default(120_000),
+  /** Vercel deployment environment: production | preview | development. Used to scope
+   * deployment-specific overrides such as a Preview-only vision model. Not the same as
+   * NODE_ENV, which Vercel sets to production on both production and preview builds. */
+  VERCEL_ENV: z.string().default(""),
   /** Provider rates in USD per million tokens, used for deterministic cost evidence. */
   AI_INPUT_COST_PER_1M_USD: z.coerce.number().default(0.15),
   AI_OUTPUT_COST_PER_1M_USD: z.coerce.number().default(0.6),

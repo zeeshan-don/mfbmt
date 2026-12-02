@@ -1,1 +1,28 @@
 tmp/start-disposable-pg.sh
+
+# Local credentials and acceptance evidence
+.env
+.env.*
+!.env.example
+!.env.production.example
+.neon
+.vercel/
+.cloud-attachments/
+backups/
+tmp-verify/commercial-acceptance-*
+
+# Local build output and artefacts that must never be committed.
+node_modules/
+.next/
+.next-verify/
+storage/
+storage-test/
+test-results/
+playwright-report/
+tmp-verify/
+tsconfig.tsbuildinfo
+prisma/dev.db
+order-sample.pdf
+order-sample.xlsx
+tmp-az-login.log
+.freebuff/

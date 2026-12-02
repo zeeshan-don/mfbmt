@@ -1,5 +1,4 @@
 import { test, expect, type Page } from "@playwright/test";
-import { execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -19,9 +18,6 @@ import path from "node:path";
  * Uses real credentials but creates test data via UI (no real messages).
  */
 
-// Empty means "use Playwright's baseURL", which the acceptance config sets to
-// the local server and refuses to set to production.
-const TARGET_URL = (process.env.TARGET_URL ?? "").trim().replace(/\/+$/, "");
 // Matches the password `src/scripts/seed.ts` writes for demo accounts, so the
 // suite runs against the isolated seeded database. Override only for staging.
 const OWNER = {
@@ -34,7 +30,6 @@ const EVIDENCE = process.env.E2E_EVIDENCE_DIR ?? path.join(process.cwd(), "tests
 fs.mkdirSync(EVIDENCE, { recursive: true });
 
 const TEST_CUSTOMER = `Test Customer ${RUN_ID}`;
-const TEST_ENQUIRY_REF = `ENQ-TEST-${RUN_ID}`;
 const TEST_TEXT = "10 pcs SS316 elbow 1 inch\n5 industrial valves";
 
 test.beforeAll(() => {
@@ -42,7 +37,7 @@ test.beforeAll(() => {
 });
 
 async function login(page: Page, account: { email: string; password: string }) {
-  await page.goto(`${TARGET_URL}/login`);
+  await page.goto("/login");
   await page.waitForLoadState("networkidle");
 
   // Fill login form
@@ -66,7 +61,7 @@ async function screenshot(page: Page, name: string) {
 
 test.describe("Live app acceptance", () => {
   test("app is reachable and responds", async ({ page }) => {
-    await page.goto(TARGET_URL || "/");
+    await page.goto("/");
     await page.waitForLoadState("networkidle");
 
     // Should redirect to login or show login page
@@ -92,24 +87,24 @@ test.describe("Live app acceptance", () => {
     await login(page, OWNER);
 
     // Navigate to new enquiry page
-    await page.goto(`${TARGET_URL}/enquiries/new`);
+    await page.goto("/enquiries/new");
     await page.waitForLoadState("networkidle");
 
     // Fill the form
-    await page.fill("#customerName", TEST_CUSTOMER);
-    await page.fill("#customerPhone", `+971501234567`);
-    await page.fill("#customerEmail", `test.${RUN_ID}@example.com`);
+    await page.getByLabel("Customer name").fill(TEST_CUSTOMER);
+    await page.getByLabel("Phone").fill("+971501234567");
+    await page.getByLabel("Email").fill(`test.${RUN_ID}@example.com`);
     await page.fill("textarea[name='text']", TEST_TEXT);
 
     // Submit
     await page.getByRole("button", { name: "Add request" }).click();
 
     // Should redirect to enquiries list with success
-    await page.waitForURL(/\/enquiries/, { timeout: 10000 });
+    await page.waitForURL((url) => url.pathname === "/enquiries" && url.searchParams.get("created") === "1");
     await page.waitForLoadState("networkidle");
 
     // Verify the enquiry appears in the list
-    await expect(page.locator("text=" + TEST_CUSTOMER)).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole("link", { name: TEST_CUSTOMER, exact: true })).toBeVisible();
 
     await screenshot(page, "enquiry-created");
   });
@@ -117,11 +112,11 @@ test.describe("Live app acceptance", () => {
   test("enquiry shows in list and can be opened", async ({ page }) => {
     await login(page, OWNER);
 
-    await page.goto(`${TARGET_URL}/enquiries`);
+    await page.goto("/enquiries");
     await page.waitForLoadState("networkidle");
 
     // Find and click on the enquiry
-    const enquiryRow = page.locator("text=" + TEST_CUSTOMER).first();
+    const enquiryRow = page.getByRole("link", { name: TEST_CUSTOMER, exact: true });
     await expect(enquiryRow).toBeVisible({ timeout: 10000 });
 
     await enquiryRow.click();
@@ -129,7 +124,7 @@ test.describe("Live app acceptance", () => {
 
     // Should be on enquiry detail page
     await expect(page).not.toHaveURL(/enquiries$/);
-    await expect(page.getByText(TEST_CUSTOMER)).toBeVisible();
+    await expect(page.getByRole("heading", { name: TEST_CUSTOMER, exact: true })).toBeVisible();
 
     await screenshot(page, "enquiry-detail");
   });
@@ -138,19 +133,17 @@ test.describe("Live app acceptance", () => {
     await login(page, OWNER);
 
     // Go to enquiries list and open the test enquiry
-    await page.goto(`${TARGET_URL}/enquiries`);
+    await page.goto("/enquiries");
     await page.waitForLoadState("networkidle");
 
-    const enquiryRow = page.locator("text=" + TEST_CUSTOMER).first();
+    const enquiryRow = page.getByRole("link", { name: TEST_CUSTOMER, exact: true });
     await enquiryRow.click();
     await page.waitForLoadState("networkidle");
 
-    // Look for approval/sourcing buttons or links
-    const hasApprovalSection = await page.locator("text=Approval").first().isVisible().catch(() => false);
-    const hasSourcingSection = await page.locator("text=Sourcing").first().isVisible().catch(() => false);
-
-    // At minimum, the enquiry should be viewable
-    expect(hasApprovalSection || hasSourcingSection || true).toBeTruthy();
+    await expect(page.getByRole("heading", { name: "Requested products" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Check stock again" })).toBeVisible();
+    await page.getByRole("link", { name: "Sourcing", exact: true }).first().click();
+    await expect(page).toHaveURL(/\/sourcing(?:\?|$)/);
 
     await screenshot(page, "enquiry-workflow");
   });
@@ -158,7 +151,7 @@ test.describe("Live app acceptance", () => {
   test("dashboard shows meaningful content", async ({ page }) => {
     await login(page, OWNER);
 
-    await page.goto(`${TARGET_URL}/`);
+    await page.goto("/");
     await page.waitForLoadState("networkidle");
 
     // Dashboard should have some content
@@ -186,7 +179,7 @@ test.describe("Functional verification", () => {
     ];
 
     for (const section of sections) {
-      await page.goto(`${TARGET_URL}${section.path}`);
+      await page.goto(section.path);
       await page.waitForLoadState("networkidle");
 
       const mainContent = page.locator("main, [role='main']");
@@ -202,8 +195,9 @@ test.describe("Functional verification", () => {
     const pages = ["/", "/enquiries", "/sourcing", "/inventory", "/orders"];
 
     for (const path of pages) {
-      await page.goto(`${TARGET_URL}${path}`);
+      const response = await page.goto(path);
       await page.waitForLoadState("networkidle");
+      expect(response?.ok()).toBe(true);
 
       await expect(page.getByText("Application error")).toHaveCount(0);
       await expect(page.getByText("Error")).toHaveCount(0);

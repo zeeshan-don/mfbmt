@@ -18,7 +18,7 @@ async function main() {
     throw new Error("E2E_DATABASE must be a local PostgreSQL instance.");
   }
   const database = parsed.pathname.replace(/^\//, "");
-  if (!/e2e/i.test(database) || database === "postgres") {
+  if (!/^[a-zA-Z0-9_]+$/.test(database) || !/e2e/i.test(database)) {
     throw new Error("E2E_DATABASE must point at a dedicated local database whose name contains 'e2e'.");
   }
 

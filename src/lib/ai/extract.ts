@@ -1,8 +1,10 @@
 import {
-  AIExtractionResponseSchema,
+  AIExtractionEnvelopeSchema,
+  parseExtractedItemRow,
   type CustomerContext,
   type ExtractedItem,
   type ExtractionResult,
+  type RowReview,
 } from "../validation/extraction";
 import { createHash } from "node:crypto";
 import {
@@ -16,9 +18,12 @@ import {
 } from "./segmentation";
 import type { ExtractedTable } from "../intake/documents-core";
 import { env } from "../env";
-import { completeJson, aiStatus, DATA_ONLY_RULE, type AIResult } from "./provider";
+import { completeJson, aiStatus, DATA_ONLY_RULE, type AIUsageSnapshot } from "./provider";
+import { selectVisionModel } from "./vision-model";
+import { transcribeImageRows, type VisionRow } from "./visionTranscription";
 import { inferCategoryFromDescription, ATTRIBUTE_LABELS, type AttributeKey } from "../catalog/categories";
 import { isFastenerCategory, missingFastenerFields, parseFastenerSpec } from "../fasteners/spec";
+import { attachRowEvidence, sourceRowsFrom } from "./rowEvidence";
 import {
   buildIndustrialSpec,
   extractIndustrialAttributes,
@@ -56,16 +61,22 @@ export type ExtractionInput = {
 };
 
 /**
- * What actually happened on the multimodal path. `attempted` is true whenever
- * original page images/photo data were sent to a model; `succeeded` is true
- * only when that image-bearing request returned a valid result. A text-only
- * retry never turns a failed vision read into a success.
+ * `attempted` means the image-bearing path was selected. `succeeded` requires
+ * a validated response to that image-bearing request.
  */
 export type VisionReadingStatus = {
   attempted: boolean;
   succeeded: boolean;
   model: string | null;
   imageCount: number;
+  environment?: string;
+  provider?: string;
+  providerModel?: string;
+  reused?: boolean;
+  elapsedMs?: number;
+  includedOcrText?: boolean;
+  includedStructuredTables?: boolean;
+  usage?: AIUsageSnapshot;
   /** Set only when the image-bearing request failed. */
   error?: string;
 };
@@ -862,7 +873,7 @@ export type ExtractionOutput = {
 };
 
 /** Bump when the prompt or the deterministic filters change. */
-export const EXTRACTION_PROMPT_VERSION = "2026-11-30.multimodal.2";
+export const EXTRACTION_PROMPT_VERSION = "2026-12-03.rows.1";
 
 /**
  * Safe in-process cache. Keyed by the exact inputs, image content fingerprints
@@ -884,7 +895,7 @@ export function imageFingerprint(dataUrl: string): string {
   return createHash("sha256").update(dataUrl).digest("hex");
 }
 
-function extractionCacheKey(input: ExtractionInput, options: { industrial?: boolean; secondPass?: boolean }): string {
+function extractionCacheKey(input: ExtractionInput, options: { industrial?: boolean; secondPass?: boolean; enquiryId?: string }): string {
   return createHash("sha256")
     .update(
       JSON.stringify([
@@ -893,6 +904,7 @@ function extractionCacheKey(input: ExtractionInput, options: { industrial?: bool
         env.AI_VISION_MODEL,
         options.industrial ? "industrial" : "general",
         options.secondPass ? "second" : "first",
+        options.enquiryId ?? null,
         input.subject ?? "",
         input.text,
         input.documents.map((doc) => [
@@ -917,7 +929,7 @@ function readExtractionCache(key: string): ExtractionOutput | null {
     ...hit,
     extraction: JSON.parse(JSON.stringify(hit.extraction)) as ExtractionResult,
     items: JSON.parse(JSON.stringify(hit.items)) as ItemDraft[],
-    vision: hit.vision ? { ...hit.vision } : undefined,
+    vision: hit.vision ? { ...hit.vision, reused: true } : undefined,
   };
 }
 
@@ -933,9 +945,72 @@ function writeExtractionCache(key: string, output: ExtractionOutput): void {
   extractionCache.set(key, output);
 }
 
+/**
+ * Parses model rows one at a time. A malformed row is reported, never allowed
+ * to reject its neighbours.
+ */
+function parseModelItems(rawRows: unknown[]): { items: ExtractedItem[]; rejected: string[] } {
+  const items: ExtractedItem[] = [];
+  const rejected: string[] = [];
+  rawRows.forEach((raw, index) => {
+    const parsed = parseExtractedItemRow(raw);
+    if (parsed.ok) items.push(parsed.item);
+    else rejected.push(`Row ${index + 1}: ${parsed.error}`);
+  });
+  return { items, rejected };
+}
+
+/**
+ * Stage 2: turns a stage-1 transcription into product lines.
+ *
+ * Size, length, part number, finish wording and notes are derived by the
+ * existing deterministic parser from the transcribed description. The model is
+ * not asked for them, so it cannot invent them. A row that cannot become a
+ * product is returned as a rejection for human review.
+ */
+function buildTranscriptionItems(
+  rows: VisionRow[],
+  context: { documents: SourceDocument[]; options: { industrial?: boolean } },
+): { items: ItemDraft[]; rejected: Array<{ rowIndex: number; error: string }> } {
+  const imageDocument = context.documents.find((document) => (document.images?.length ?? 0) > 0);
+  const filename = imageDocument?.filename ?? "document";
+  const rejected: Array<{ rowIndex: number; error: string }> = [];
+  const drafted: ItemDraft[] = [];
+
+  for (const row of rows) {
+    const sourceRef = `${filename} image row ${row.rowIndex}`.slice(0, 120);
+    const item = draftFor({
+      description: row.description,
+      quantity: row.quantity,
+      unit: null,
+      sourceRef,
+      quote: row.description,
+      partNumber: partNumberIn(row.description),
+    });
+    if (!item) {
+      rejected.push({ rowIndex: row.rowIndex, error: row.description.slice(0, 160) });
+      continue;
+    }
+    const review: RowReview | undefined =
+      row.flags.length > 0
+        ? {
+            flags: row.flags,
+            reasons: row.reasons,
+            rowIndex: row.rowIndex,
+            rawDescription: row.description.slice(0, 500),
+            rawQuantity: row.quantity,
+            unsure: row.unsure,
+          }
+        : undefined;
+    drafted.push({ ...item, rowReview: review });
+  }
+
+  return { items: finalizeItems(drafted, context.options), rejected };
+}
+
 export async function extractEnquiry(
   input: ExtractionInput,
-  options: { industrial?: boolean; allowAi?: boolean; secondPass?: boolean; force?: boolean } = {},
+  options: { industrial?: boolean; allowAi?: boolean; secondPass?: boolean; force?: boolean; enquiryId?: string } = {},
 ): Promise<ExtractionOutput> {
   const documents = input.documents;
   const deterministicContext = extractCustomerContext({
@@ -958,16 +1033,25 @@ export async function extractEnquiry(
     : null;
   const cacheKey = extractionCacheKey(input, options);
   // An explicit re-run must reach the provider (and the images) again.
-  const cached = options.force ? null : readExtractionCache(cacheKey);
+  const aiConfiguration = aiStatus();
+  const cached = options.force || options.allowAi === false || !aiConfiguration.configured
+    ? null
+    : readExtractionCache(cacheKey);
   if (cached) return cached;
 
   const ruleRaw = ruleItemsFor(input);
   // Dedupe again after normalization: "0.5 inch" and "0.5in" are the same
   // requested line, but their source rows still decide whether they are truly
   // repeated or two separate rows in the same document.
-  const ruleItems = dedupeExtractedItems(finalizeItems(ruleRaw, options));
+  const sourceRows = sourceRowsFrom(
+    documents.map((doc) => ({ filename: doc.filename, text: doc.text, tables: doc.tables })),
+  );
+  const ocrText = documents.map((doc) => doc.text).join("\n");
+  const withEvidence = (items: ReturnType<typeof finalizeItems>) =>
+    attachRowEvidence(items, sourceRows, { ocrText });
+  const ruleItems = withEvidence(dedupeExtractedItems(finalizeItems(ruleRaw, options)));
 
-  if (options.allowAi === false || !aiStatus().configured) {
+  if (options.allowAi === false || !aiConfiguration.configured) {
     const unreadable = documents.filter((d) => d.unreadable).map((d) => d.filename);
     const output: ExtractionOutput = {
       extraction: {
@@ -987,7 +1071,7 @@ export async function extractEnquiry(
       },
       items: ruleItems,
       source: "rule",
-      aiError: options.allowAi === false ? "AI disabled for this evaluation run." : aiStatus().reason,
+      aiError: options.allowAi === false ? "AI disabled for this evaluation run." : aiConfiguration.reason,
       vision: { attempted: false, succeeded: false, model: null, imageCount: 0 },
     };
     return output;
@@ -996,7 +1080,103 @@ export async function extractEnquiry(
   // Page renders and photos go to the vision model. OCR text remains in the
   // prompt so the model can compare both readings.
   const visionImages = documents.flatMap((doc) => doc.images ?? []).slice(0, 6);
-  const visionModel = env.AI_VISION_MODEL.trim() || env.AI_MODEL;
+  const visionModel = selectVisionModel();
+  // Vision model selection is centralized in selectVisionModel(); see that module for
+  // the exact Preview-only / production behavior.
+
+  // ── Photographed or scanned tables: two-stage read ────────────────────────
+  // Stage 1 asks the vision model only for row wording and quantity. Stage 2
+  // derives every specification deterministically. The old single prompt asked
+  // for ~40 fields per row and could truncate or invent a row instead.
+  if (visionImages.length > 0) {
+    const started = performance.now();
+    const transcription = await transcribeImageRows({
+      images: visionImages,
+      ocrText,
+      unreadableHint: documents.some((doc) => doc.unreadable)
+        ? "Some pages were flagged as unreadable by the OCR pass; mark their rows unsure."
+        : null,
+    });
+    const vision: VisionReadingStatus = {
+      attempted: true,
+      succeeded: transcription.ok,
+      model: visionModel,
+      imageCount: visionImages.length,
+      environment: env.VERCEL_ENV || "local",
+      provider: env.AI_PROVIDER,
+      elapsedMs: Math.round(performance.now() - started),
+      includedOcrText: documents.some((doc) => doc.kind === "image" && doc.text.trim().length > 0),
+      includedStructuredTables: documents.some((doc) => (doc.tables?.length ?? 0) > 0),
+    };
+
+    if (transcription.ok) {
+      const built = buildTranscriptionItems(transcription.rows, { documents, options });
+      const rejectedRows = [
+        ...transcription.rejected.map((row) => `image row ${row.rowIndex}: ${row.error}`),
+        ...built.rejected.map((row) => `image row ${row.rowIndex}: ${row.error}`),
+      ];
+      const notes =
+        [
+          transcription.notes,
+          rejectedRows.length > 0
+            ? `${rejectedRows.length} row(s) could not be read and need a human check against the image.`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" ") || null;
+      const extraction: ExtractionResult = {
+        isRfq: true,
+        classification: "RFQ",
+        classificationConfidence: transcription.rows.length > 0 ? 0.85 : 0.4,
+        classificationReason:
+          "Read row by row from the document image with a vision transcription pass; specifications were derived from the wording.",
+        customerContext: deterministicContext,
+        responseDeadline: deadline?.iso ?? null,
+        responseDeadlineEvidence: deadlineEvidence,
+        items: built.items,
+        notes,
+        unreadableParts: [...transcription.unreadableParts, ...rejectedRows].slice(0, 40),
+        rowCountSeen: transcription.rowCountSeen,
+      };
+      const output: ExtractionOutput = { extraction, items: built.items, source: "ai", vision };
+      writeExtractionCache(cacheKey, output);
+      return output;
+    }
+
+    // The transcription failed even after the split retry. Do not ask a text
+    // model to reconstruct a table it cannot see, and never guess: keep the
+    // deterministic lines, record the failure and send the read to review.
+    vision.error = transcription.error;
+    const imageFilenames = documents
+      .filter((doc) => (doc.images?.length ?? 0) > 0)
+      .map((doc) => doc.filename);
+    // Lines parsed from the image's own OCR text are not trustworthy enough to
+    // present as products: OCR can read "3 METER LENGTH" as a quantity of 3.
+    // Text the customer typed into the email body is still kept.
+    const trustedRuleItems = ruleItems.filter(
+      (item) => !imageFilenames.some((name) => item.sourceRef?.includes(name)),
+    );
+    const output: ExtractionOutput = {
+      extraction: {
+        isRfq: true,
+        classification: "RFQ",
+        classificationConfidence: 0.4,
+        classificationReason:
+          "The document image could not be transcribed; nothing was guessed.",
+        customerContext: deterministicContext,
+        responseDeadline: deadline?.iso ?? null,
+        responseDeadlineEvidence: deadlineEvidence,
+        items: trustedRuleItems,
+        unreadableParts: documents.filter((doc) => doc.unreadable).map((doc) => doc.filename),
+        notes: `The image could not be transcribed (${transcription.error}). Compare the products with the original image; nothing was created from the unreadable image.`,
+      },
+      items: trustedRuleItems,
+      source: "rule",
+      aiError: `The document images could not be read by the vision model (${transcription.error}).`,
+      vision,
+    };
+    return output;
+  }
 
   const secondPassNote = options.secondPass
     ? " This is a verification pass: re-check every previously uncertain field against the source text and only fill values that are explicitly stated. "
@@ -1017,6 +1197,7 @@ export async function extractEnquiry(
       "Multimodal reading: when page images or photos are attached, interpret the image itself, not only the OCR text. Use the image for layout: which column is the quantity, how a description wraps across lines, where one row ends and the next begins, and which text is page furniture. Combine the image with the OCR text and the structured tables; they may disagree. " +
       "Table rules: a column headed QTY/QUANTITY is the quantity. When no header is visible, the rightmost purely numeric column is normally the requested quantity. Never use a dimension such as '3 METER LENGTH', '8 MM', 'M10 x 3000mm' or a line/row number as the quantity. A cell such as '1,600' or '57,000' is the integer 1600 or 57000. A description wrapped over two lines is one product, not two. Rows with the same product family but different sizes are separate items and must not be merged. Ignore page numbers, watermarks such as 'Page 3 of 9' and repeated table headers. If the image and the text disagree on a quantity or size, keep the value visible in the image, record the conflict in notes and add the field to missingFields. " +
       "Fastener rules: threaded rod, thread rod and all-thread rod; hex nut; flat washer; spring washer; and drop-in anchor are industrial fasteners. A clearly stated metric diameter such as '8 MM', '10 MM' or 'M8' is the nominal diameter and is written M8 or M10 in the size field, while '3 METER LENGTH' is a 3000 mm length in the structured length. Preserve manufacturer part numbers exactly (for example NT33008) in otherSpecs.partNumber. " +
+      "If only NUT is legible, keep NUT and add Product type to missingFields. Assign HEX NUT only when the HEX qualifier is legible on that same row. " +
       "For every fastener row the description must be the customer's FULL wording for that row, never just the family name: include the part number label, the stated size, any stated length wording and any finish or note. Examples: 'THREADED ROD PART NO: NT33008 SIZE 8 MM 3 METER LENGTH' and 'MTC Threaded Rod EG Finish M10 x 3000mm CN'. Also copy a stated length into otherSpecs.length, a stated finish wording into otherSpecs.finishWording and a short note or country token such as CN into otherSpecs.note, exactly as written. Never invent material, property class, thread pitch, standard, finish or certification: when 'EG Finish' or 'CN' is stated, keep those words as source evidence instead of guessing a canonical meaning. " +
       "Deduplicate the same product repeated in the body, a pasted document and attachments. Do not merge genuinely separate row items whose quantities, specifications or source positions differ. " +
       "A table row is one product. Read its header to identify description, manufacturer, part number, model, quantity and unit columns. A sequence/serial/row-number column is not a quantity. Do not take the row number 1, 2, 3 as the requested quantity when a separate quantity column says 01 EACH or 01 KIT. " +
@@ -1036,31 +1217,17 @@ export async function extractEnquiry(
     model: images?.length ? visionModel : undefined,
     images,
     jobType: "extraction.enquiry",
+    enquiryId: options.enquiryId,
   });
-  let vision: VisionReadingStatus = {
+  // Text-only documents. Photographed/scanned documents were already handled
+  // by the two-stage path above and never reach this prompt.
+  const vision: VisionReadingStatus = {
     attempted: false,
     succeeded: false,
     model: null,
     imageCount: visionImages.length,
   };
-  let ai: AIResult<ExtractionResult>;
-  if (visionImages.length > 0) {
-    vision = { attempted: true, succeeded: false, model: visionModel, imageCount: visionImages.length };
-    ai = await completeJson(aiRequest(visionImages), AIExtractionResponseSchema);
-    if (ai.ok) {
-      vision.succeeded = true;
-    } else {
-      // Keep the reason, then read the text alone. The retry is recorded as a
-      // degraded read; it never becomes a claim that vision succeeded.
-      vision.error = ai.error;
-      ai = await completeJson(aiRequest(undefined), AIExtractionResponseSchema);
-    }
-  } else {
-    ai = await completeJson(aiRequest(undefined), AIExtractionResponseSchema);
-  }
-  const visionFailureNote = vision.attempted && !vision.succeeded
-    ? `The document images could not be read by the vision model (${vision.error ?? "unknown error"}). The text was read without them; compare the lines with the original attachment.`
-    : null;
+  const ai = await completeJson(aiRequest(undefined), AIExtractionEnvelopeSchema);
 
   if (!ai.ok) {
     const output: ExtractionOutput = {
@@ -1078,15 +1245,19 @@ export async function extractEnquiry(
       },
       items: ruleItems,
       source: "rule",
-      aiError: visionFailureNote ?? ai.error,
+      aiError: ai.error,
       vision,
     };
     return output;
   }
 
+  // Each product row is validated on its own: a malformed row is reported and
+  // set aside, never allowed to reject the other rows.
+  const parsedRows = parseModelItems(ai.data.items ?? []);
   const customerContext = mergeCustomerContext(ai.data.customerContext, deterministicContext);
-  const sanitizedItems = sanitizeAiItems(ai.data.items ?? [], customerContext);
-  const items = dedupeExtractedItems(finalizeItems(sanitizedItems, options));
+  const sanitizedItems = sanitizeAiItems(parsedRows.items, customerContext);
+  const items = withEvidence(dedupeExtractedItems(finalizeItems(sanitizedItems, options)));
+  const modelRowIssues = parsedRows.rejected;
   const resolvedDeadline = ai.data.responseDeadline || deadline?.iso || null;
   const resolvedDeadlineEvidence = ai.data.responseDeadlineEvidence ?? deadlineEvidence;
   if (items.length === 0 && ruleItems.length > 0) {
@@ -1099,10 +1270,11 @@ export async function extractEnquiry(
         items: ruleItems,
         responseDeadline: resolvedDeadline,
         responseDeadlineEvidence: resolvedDeadlineEvidence,
+        unreadableParts: [...(ai.data.unreadableParts ?? []), ...modelRowIssues].slice(0, 40),
       },
       items: ruleItems,
       source: "rule",
-      aiError: visionFailureNote ?? "The AI returned no product lines; the built-in parser was used.",
+      aiError: "The AI returned no product lines; the built-in parser was used.",
       vision,
     };
     return output;
@@ -1115,15 +1287,18 @@ export async function extractEnquiry(
       items,
       responseDeadline: resolvedDeadline,
       responseDeadlineEvidence: resolvedDeadlineEvidence,
+      unreadableParts: [...(ai.data.unreadableParts ?? []), ...modelRowIssues].slice(0, 40),
       notes:
         ai.data.notes ??
+        (modelRowIssues.length > 0
+          ? `${modelRowIssues.length} product row(s) did not pass validation and were set aside for review.`
+          : null) ??
         (items.length === 0 && (input.text.trim() || documents.some((doc) => doc.text.trim()))
           ? "No product line was identified. The email text is retained as context and needs review; nothing was created as a product."
           : null),
     },
     items,
     source: "ai",
-    aiError: visionFailureNote ?? undefined,
     vision,
   };
   writeExtractionCache(cacheKey, output);

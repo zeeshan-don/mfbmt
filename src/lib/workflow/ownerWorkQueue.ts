@@ -1,4 +1,5 @@
 import { db } from "../db";
+import { formatDate } from "../format";
 
 export type OwnerWorkPriority = "urgent" | "high" | "normal";
 
@@ -83,7 +84,8 @@ function agePriority(date: Date, now: Date, overdueMs: number): OwnerWorkPriorit
  * This deliberately does not create a second mutable workflow/status table:
  * each action links to the module that owns the real transaction.
  */
-export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date }): Promise<{ items: OwnerWorkItem[]; total: number }> {
+export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; timeZone?: string }): Promise<{ items: OwnerWorkItem[]; total: number }> {
+  const timeZone = options?.timeZone;
   const now = options?.now ?? new Date();
   const threeDaysAgo = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000);
 
@@ -327,7 +329,7 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date }
       dealKey: dealKeyForEnquiry(review.quotation.enquiryId),
       kind: "CUSTOMER_ACCEPTANCE",
       title: "Review customer acceptance or PO",
-      detail: `${review.quotation.customerName} · ${review.quotation.quoteNumber} v${review.quotationVersion} · Received ${review.receivedAt.toLocaleDateString("en-GB")}.`,
+      detail: `${review.quotation.customerName} · ${review.quotation.quoteNumber} v${review.quotationVersion} · Received ${formatDate(review.receivedAt, timeZone)}.`,
       action: "Compare with quotation",
       href: `/orders/acceptance/${review.id}`,
       priority: "urgent",
@@ -356,7 +358,7 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date }
       dealKey: `order:${po.salesOrder.id}`,
       kind: "SUPPLIER_DELIVERY_OVERDUE",
       title: "Check an overdue supplier delivery",
-      detail: `${po.supplier.name} · ${po.poNumber} · ${po.salesOrder.customerName} · ${po.salesOrder.orderNumber} · Expected ${po.expectedDeliveryDate?.toLocaleDateString("en-GB") ?? "date unavailable"}.`,
+      detail: `${po.supplier.name} · ${po.poNumber} · ${po.salesOrder.customerName} · ${po.salesOrder.orderNumber} · Expected ${po.expectedDeliveryDate ? formatDate(po.expectedDeliveryDate, timeZone) : "date unavailable"}.`,
       action: "Review procurement",
       href: `/orders/${po.salesOrder.id}`,
       priority: "urgent",
@@ -400,7 +402,7 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date }
       dealKey: `order:${invoice.salesOrder.id}`,
       kind: "CUSTOMER_INVOICE_OVERDUE",
       title: "Follow up an overdue customer invoice",
-      detail: `${invoice.salesOrder.customerName} · ${invoice.invoiceNumber} · Due ${invoice.dueDate?.toLocaleDateString("en-GB") ?? "date unavailable"}.`,
+      detail: `${invoice.salesOrder.customerName} · ${invoice.invoiceNumber} · Due ${invoice.dueDate ? formatDate(invoice.dueDate, timeZone) : "date unavailable"}.`,
       action: "Review receivable",
       href: `/orders/${invoice.salesOrder.id}`,
       priority: "urgent",
@@ -415,7 +417,7 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date }
       dealKey: order ? `order:${order.id}` : `supplier-bill:${bill.id}`,
       kind: "SUPPLIER_BILL_OVERDUE",
       title: "Review an overdue supplier bill",
-      detail: `${bill.supplier.name} · ${bill.billNumber} · Due ${bill.dueDate?.toLocaleDateString("en-GB") ?? "date unavailable"}.`,
+      detail: `${bill.supplier.name} · ${bill.billNumber} · Due ${bill.dueDate ? formatDate(bill.dueDate, timeZone) : "date unavailable"}.`,
       action: "Review payable",
       href: order ? `/orders/${order.id}` : "/orders",
       priority: "urgent",
@@ -429,7 +431,7 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date }
       dealKey: dealKeyForEnquiry(quotation.enquiry.id),
       kind: "CUSTOMER_FOLLOW_UP",
       title: "Follow up with the customer",
-      detail: `${quotation.customerName} · ${quotation.quoteNumber} · Sent ${quotation.sentAt?.toLocaleDateString("en-GB") ?? "date unavailable"}; no response recorded.`,
+      detail: `${quotation.customerName} · ${quotation.quoteNumber} · Sent ${quotation.sentAt ? formatDate(quotation.sentAt, timeZone) : "date unavailable"}; no response recorded.`,
       action: "Open quotation",
       href: `/quotations/${quotation.id}`,
       priority: agePriority(quotation.sentAt ?? quotation.updatedAt, now, 7 * 24 * 60 * 60 * 1000),
@@ -472,7 +474,7 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date }
       dealKey: enquiry ? dealKeyForEnquiry(enquiry.id) : `supplier-quote:${quote.id}`,
       kind: "SUPPLIER_FOLLOW_UP",
       title: "Check a pending supplier response",
-      detail: `${quote.supplier.name} · ${quote.enquiryItem?.description ?? "RFQ"}${enquiry ? ` · ${enquiry.publicRef}` : ""} · Sent ${quote.sentAt?.toLocaleDateString("en-GB") ?? "date unavailable"}.`,
+      detail: `${quote.supplier.name} · ${quote.enquiryItem?.description ?? "RFQ"}${enquiry ? ` · ${enquiry.publicRef}` : ""} · Sent ${quote.sentAt ? formatDate(quote.sentAt, timeZone) : "date unavailable"}.`,
       action: "Review supplier request",
       href: "/sourcing?tab=responses",
       priority: "high",

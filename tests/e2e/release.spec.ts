@@ -2,8 +2,7 @@ import { test, expect, type Page } from "@playwright/test";
 import { execFileSync, execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { db } from "../../src/lib/db";
-import { requireE2eDatabaseUrl } from "./e2e-database";
+import { applyE2eDatabaseTarget } from "./e2e-database";
 
 const SHOTS = path.join(process.cwd(), "tmp-verify", "screenshots");
 const FIXTURE_PATH = path.join(process.cwd(), "tmp-verify", "e2e-fixture.json");
@@ -22,17 +21,16 @@ type Fixture = {
 };
 
 let fixture: Fixture;
+let db: typeof import("../../src/lib/db").db;
 
-test.beforeAll(() => {
+test.beforeAll(async () => {
+  applyE2eDatabaseTarget();
+  ({ db } = await import("../../src/lib/db"));
   fs.mkdirSync(SHOTS, { recursive: true });
-  // The fixture database is resolved explicitly; see tests/e2e/e2e-database.ts.
-  const e2eDatabaseUrl = requireE2eDatabaseUrl();
   execSync("npx tsx tests/e2e/seed-fixture.ts", {
     stdio: "inherit",
-    shell: true,
-    env: { ...process.env, DATABASE_URL: e2eDatabaseUrl },
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  } as any);
+    env: { ...process.env, DATABASE_URL: undefined },
+  });
   fixture = JSON.parse(fs.readFileSync(FIXTURE_PATH, "utf8")) as Fixture;
 });
 

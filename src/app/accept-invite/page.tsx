@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { invitationPreview } from "@/lib/onboarding/invite";
+import { formatDateTime } from "@/lib/format";
 import { MIN_PASSWORD_LENGTH } from "@/lib/account";
 import { Button, Notice, inputClass } from "@/components/ui";
 import { acceptInviteAction } from "@/app/actions/invite";
@@ -66,7 +67,7 @@ export default async function AcceptInvitePage({
               Invitation for <span className="font-medium text-ink">{preview.email}</span> in{" "}
               <span className="font-medium text-ink">{preview.organizationName}</span>.
               <span className="mt-1 block text-[11px] text-muted">
-                This link is single use and expires {preview.expiresAt.toISOString().slice(0, 16).replace("T", " ")} UTC.
+                This link is single use and expires {formatDateTime(preview.expiresAt, preview.organizationTimezone)}.
               </span>
             </div>
             <label className="block text-xs font-medium text-soft">

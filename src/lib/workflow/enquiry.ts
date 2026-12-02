@@ -435,10 +435,10 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
   const uncertain = classification.result.confidence < 0.65 || cls === "UNCLEAR";
   const attachmentTrouble = media.failures.length > 0;
 
-  const baseForReview = (reason: string) =>
+  const baseForReview = async (reason: string) =>
     db.enquiry.create({
       data: {
-        publicRef: "",
+        publicRef: await nextEnquiryRef(),
         channel: message.channel,
         contactId: contact?.id ?? null,
         conversationId: message.conversationId,
@@ -643,7 +643,10 @@ export async function extractEnquiryById(
     const refreshed = await db.enquiryItem.findMany({ where: { enquiryId: enquiry.id } });
     // Missing attributes are shown on the individual line, so they no longer
     // flag the whole request; only an unreadable file or an empty result does.
-    const needsReview = unreadableFiles > 0 || refreshed.length === 0;
+    const unresolvedSource = refreshed.some((item) =>
+      parseJson<string[]>(item.missingFields, []).some((field) => field === "Product type" || field === "Finish (confirm)"),
+    );
+    const needsReview = unreadableFiles > 0 || refreshed.length === 0 || unresolvedSource;
     await db.enquiry.update({
       where: { id: enquiry.id },
       data: {
@@ -653,6 +656,8 @@ export async function extractEnquiryById(
           ? (enquiry.reviewReason ??
             (unreadableFiles > 0
               ? "Some pages or files need a quick check. Please compare the products with the original document."
+              : unresolvedSource
+              ? "Some product types or finishes need confirmation against the original document."
               : "No product lines could be found in this request. Please add them or check the original document."))
           : null,
       },
@@ -679,6 +684,7 @@ export async function extractEnquiryById(
     },
     {
       industrial: industrialSpecs,
+      enquiryId: enquiry.id,
       // An explicit re-process must bypass the extraction cache so the images
       // and the current prompt are actually used again.
       force: options.forceDocumentProcessing,
@@ -687,7 +693,7 @@ export async function extractEnquiryById(
 
   // Optional second AI pass for low-confidence extractions. Only runs when the
   // owner has enabled it; the pass is kept only if it reduces missing fields.
-  if (limits.lowConfidenceSecondPass && extraction.source === "ai") {
+  if (limits.lowConfidenceSecondPass && extraction.source === "ai" && !(env.VERCEL_ENV === "preview" && extraction.vision?.attempted)) {
     const missingCount = (result: typeof extraction) =>
       (result.items ?? []).reduce((sum, item) => sum + (item.missingFields?.length ?? 0), 0);
     const hasGaps = missingCount(extraction) > 0;
@@ -699,7 +705,7 @@ export async function extractEnquiryById(
             subject: sourceMessage?.subject ?? null,
             documents: bodyDocument ? [...documents, bodyDocument] : documents,
           },
-          { industrial: industrialSpecs, secondPass: true },
+          { industrial: industrialSpecs, secondPass: true, enquiryId: enquiry.id },
         );
         if (second.source === "ai" && missingCount(second) < missingCount(extraction)) {
           extraction = second;
@@ -714,7 +720,7 @@ export async function extractEnquiryById(
     // or prompt upgrade can identify attachments that need a controlled re-run.
     await db.attachment.updateMany({
       where: { enquiryId: enquiry.id },
-      data: { promptVersion: `${EXTRACTION_PROMPT_VERSION}:${env.AI_MODEL}` },
+      data: { promptVersion: `${EXTRACTION_PROMPT_VERSION}:${extraction.vision?.model ?? env.AI_MODEL}` },
     });
   }
 
@@ -760,9 +766,10 @@ export async function extractEnquiryById(
         quantity: item.quantity ?? 0,
         missingFields: stringifyJson(item.missingFields ?? []),
         confidence: stringifyJson(item.confidence ?? {}),
-        sourceRef: item.sourceRef ?? null,
+        sourceRef: item.sourceEvidence?.rowRef ?? item.sourceRef ?? null,
         clarificationQuestion: item.clarificationQuestion,
-        reviewStatus: item.clarificationQuestion ? "NEEDS_CLARIFICATION" : "PENDING",
+        reviewStatus:
+          item.rowReview?.flags?.length || item.missingFields.length > 0 ? "NEEDS_CLARIFICATION" : "PENDING",
         // Keep how this line was read with the line itself, so a later reviewer
         // can tell vision extraction from a text-only fallback.
         extractedJson: stringifyJson({
@@ -796,6 +803,7 @@ export async function extractEnquiryById(
       added: addedItems,
       duplicatesSkipped: extraction.items.length - addedItems,
       source: extraction.source,
+      vision: extraction.vision ?? null,
     },
   });
 
@@ -820,12 +828,16 @@ export async function extractEnquiryById(
   const imageCount = documents.reduce((sum, doc) => sum + (doc.images?.length ?? 0), 0);
   const visionVerified = extraction.source === "ai" && extraction.vision?.succeeded === true;
   const autoSourcingBlocked = imageCount > 0 && !visionVerified;
+  const unresolvedSource = extraction.items.some((item) =>
+    item.sourceEvidence?.productType?.ambiguous || item.sourceEvidence?.finish?.disagreement,
+  );
 
   let requiresReview =
     items.length === 0 ||
     unreadableFiles > 0 ||
     extraction.source === "rule" ||
-    autoSourcingBlocked;
+    autoSourcingBlocked ||
+    unresolvedSource;
   if (deadlineExpired) requiresReview = true;
 
   await db.enquiry.update({
@@ -852,6 +864,8 @@ export async function extractEnquiryById(
           ? "Some attachments need a quick check. Please compare the products with the original document."
           : autoSourcingBlocked
           ? "The page images were not verified by the AI vision model, so these lines were not sourced automatically. Compare them with the original attachment, then review and source them."
+          : unresolvedSource
+          ? "Some product types or finishes need confirmation against the original document."
           : items.length === 0
             ? "No product lines could be found. Please add them or check the original document."
             : extraction.aiError
@@ -865,8 +879,15 @@ export async function extractEnquiryById(
   let cappedItems = 0;
   for (const item of items) {
     const missing = parseJson<string[]>(item.missingFields, []);
-    // A review flag must actually stop unsafe automatic sourcing.
-    if (!autoSourcingBlocked && missing.length === 0 && item.quantityToSource > 0) {
+    const rowReview = parseJson<{ rowReview?: { flags?: string[]; reviewed?: boolean } }>(
+      item.extractedJson,
+      {},
+    ).rowReview;
+    // A review flag must actually stop unsafe automatic sourcing: a row the
+    // vision pass was unsure about waits for the human, while unflagged rows
+    // continue automatically.
+    const rowNeedsReview = Boolean(rowReview?.flags?.length && !rowReview.reviewed);
+    if (!autoSourcingBlocked && !rowNeedsReview && missing.length === 0 && item.quantityToSource > 0) {
       if (sourcingSlots <= 0) {
         cappedItems += 1;
         continue;

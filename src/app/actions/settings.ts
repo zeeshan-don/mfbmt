@@ -20,6 +20,7 @@ import { PERMISSIONS } from "@/lib/constants";
 import { canonicalPhone, parseEmailAddress } from "@/lib/intake/identity";
 import { retryJob } from "@/lib/workflow/jobs";
 import { getOrgLimits, saveOrgLimits } from "@/lib/limits";
+import { resolveTimezone } from "@/lib/timezones";
 import { BILLABLE_SERVICES, BILLING_UNITS } from "@/lib/sourcing/research/costs";
 
 function str(value: FormDataEntryValue | null): string | null {
@@ -227,6 +228,9 @@ export async function saveOrganizationAction(formData: FormData) {
     whatsappApprovalAlerts: formData.get("whatsappApprovalAlerts") === "on",
     address: str(formData.get("address")),
     website: str(formData.get("website")),
+    // Only the supported business zones are accepted; anything else keeps the
+    // current value so a bad request cannot break date rendering.
+    timezone: resolveTimezone(str(formData.get("timezone")) ?? existing.timezone),
     defaultCurrency: (str(formData.get("defaultCurrency")) ?? existing.defaultCurrency).toUpperCase().slice(0, 3),
     quotationValidityDays: Number(String(formData.get("quotationValidityDays") ?? "14")) || 14,
     taxEnabled: formData.get("taxEnabled") === "on",

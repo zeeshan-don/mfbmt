@@ -18,7 +18,8 @@ export default async function IntegrationsPage({
 }: {
   searchParams: Promise<{ checked?: string; result?: string; error?: string }>;
 }) {
-  await requireOwner();
+  const user = await requireOwner();
+  const tz = user.organizationTimezone;
   const flags = await searchParams;
   const diagnostics = await getIntegrationHealth();
   const storage = storageReadiness();
@@ -67,9 +68,9 @@ export default async function IntegrationsPage({
                 <p className="mt-1 text-xs text-soft">{integration.detail}</p>
                 {integration.remediation ? <p className="mt-1 text-[11px] text-muted">{integration.remediation}</p> : null}
                 <p className="mt-1 text-[11px] text-muted">
-                  Checked {integration.lastCheckedAt ? formatDateTime(integration.lastCheckedAt) : "never"}
-                  {integration.lastSuccessAt ? ` · last success ${formatDateTime(integration.lastSuccessAt)}` : ""}
-                  {integration.lastSyncAt ? ` · last sync ${formatDateTime(integration.lastSyncAt)}` : ""}
+                  Checked {integration.lastCheckedAt ? formatDateTime(integration.lastCheckedAt, tz) : "never"}
+                  {integration.lastSuccessAt ? ` · last success ${formatDateTime(integration.lastSuccessAt, tz)}` : ""}
+                  {integration.lastSyncAt ? ` · last sync ${formatDateTime(integration.lastSyncAt, tz)}` : ""}
                 </p>
               </div>
               <form action={runDiagnosticAction}>

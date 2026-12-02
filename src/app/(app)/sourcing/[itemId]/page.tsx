@@ -57,6 +57,7 @@ export default async function SourcingDetailPage({
   }>;
 }) {
   const user = await requirePermission("sourcing.view");
+  const tz = user.organizationTimezone;
   const canViewCosts = canSeeSupplierCosts(user);
   const { itemId } = await params;
   const flags = await searchParams;
@@ -158,7 +159,7 @@ export default async function SourcingDetailPage({
       {flags.deepResumed ? <Notice tone="info">Deep research will resume from the saved work; completed searches and pages are not repeated.</Notice> : null}
       {flags.deepCancelled ? <Notice tone="info">Research cancelled. Any evidence already found has been kept.</Notice> : null}
 
-      <DeepResearchPanel itemId={item.id} isOwner={user.role === "OWNER"} />
+      <DeepResearchPanel itemId={item.id} isOwner={user.role === "OWNER"} timeZone={tz} />
 
       <div className="grid gap-4 sm:grid-cols-3">
         <Card className="px-4 py-3">
@@ -356,9 +357,9 @@ export default async function SourcingDetailPage({
                         {offer.quantityAvailable != null ? <span className="block text-[11px] text-muted">{offer.quantityAvailable} available</span> : null}
                       </td>
                       <td className="border-b border-line/70 px-3 py-2.5 align-top text-xs text-soft">
-                        {offer.quotedAt ? formatDate(offer.quotedAt) : "—"}
+                        {offer.quotedAt ? formatDate(offer.quotedAt, tz) : "—"}
                         {expired ? <span className="block text-[11px] text-danger">Expired</span> : offer.validityDate ? (
-                          <span className="block text-[11px] text-muted">Valid to {formatDate(offer.validityDate)}</span>
+                          <span className="block text-[11px] text-muted">Valid to {formatDate(offer.validityDate, tz)}</span>
                         ) : null}
                       </td>
                       <td className="border-b border-line/70 px-3 py-2.5 align-top">
@@ -414,14 +415,14 @@ export default async function SourcingDetailPage({
                     {snapshot.landed?.fx ? (
                       <p className="mt-1 text-[11px] text-muted">
                         Converted at {snapshot.landed.fx.rate} ({snapshot.landed.fx.source ?? "source not recorded"})
-                        {snapshot.landed.fx.at ? ` on ${formatDate(snapshot.landed.fx.at)}` : ""}.
+                        {snapshot.landed.fx.at ? ` on ${formatDate(snapshot.landed.fx.at, tz)}` : ""}.
                       </p>
                     ) : null}
                     {(snapshot.landed?.notes ?? []).map((note) => (
                       <p key={note} className="mt-1 text-[11px] text-muted">{note}</p>
                     ))}
                     <p className="mt-1 text-[11px] text-muted">
-                      Retrieved {offer.quotedAt ? formatDateTime(offer.quotedAt) : "unknown"}
+                      Retrieved {offer.quotedAt ? formatDateTime(offer.quotedAt, tz) : "unknown"}
                       {offer.quoteRef ? ` · reference ${offer.quoteRef}` : ""}
                     </p>
                   </div>
@@ -464,7 +465,7 @@ export default async function SourcingDetailPage({
                     <td className="border-b border-line/70 px-3 py-2 align-top text-right tabular text-xs text-ink">
                       {formatMoney(entry.unitPrice, entry.currency)}<span className="text-muted">/{entry.unit}</span>
                     </td>
-                    <td className="border-b border-line/70 px-3 py-2 align-top text-xs text-muted">{formatDate(entry.quotedAt)}</td>
+                    <td className="border-b border-line/70 px-3 py-2 align-top text-xs text-muted">{formatDate(entry.quotedAt, tz)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -537,7 +538,7 @@ export default async function SourcingDetailPage({
                   </li>
                 ))}
               </ul>
-              <p className="text-[11px] text-muted">Last checked {timeAgo(session.startedAt)}.</p>
+              <p className="text-[11px] text-muted">Last checked {timeAgo(session.startedAt, tz)}.</p>
             </div>
           )}
         </Card>
@@ -579,7 +580,7 @@ export default async function SourcingDetailPage({
                 {item.supplierQuotes.map((quote) => (
                   <p key={quote.id} className="text-[11px] text-soft">
                     {quote.supplier.name} — {quote.status === "RESPONDED" ? "replied" : quote.status === "SENT" ? "sent, waiting" : quote.status === "DRAFT" ? "drafted, waiting for your approval" : "waiting for your approval"}
-                    {quote.expiresAt ? ` · link expires ${formatDate(quote.expiresAt)}` : ""}
+                    {quote.expiresAt ? ` · link expires ${formatDate(quote.expiresAt, tz)}` : ""}
                   </p>
                 ))}
                 {item.supplierQuotes.some((quote) => quote.status === "AWAITING_APPROVAL") ? (

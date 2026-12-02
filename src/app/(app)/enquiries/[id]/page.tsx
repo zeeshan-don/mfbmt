@@ -13,7 +13,7 @@ import {
   CLASSIFICATIONS,
   label,
 } from "@/lib/constants";
-import { formatDateTime, formatMoney, formatQty, timeAgo, truncate } from "@/lib/format";
+import { formatDate, formatDateTime, formatMoney, formatQty, timeAgo, truncate } from "@/lib/format";
 import { Badge, Button, ButtonLink, Card, CardHeader, EmptyState, Notice, PageHeader, statusTone, inputClass } from "@/components/ui";
 import {
   updateItemAction,
@@ -29,6 +29,7 @@ import {
 import { FileText, Image as ImageIcon, MessageSquare, Paperclip, Search } from "lucide-react";
 import { DocumentReviewCard } from "@/components/document-review";
 import type { DocumentPackageSummary } from "@/lib/intake/documentIntelligence";
+import type { RowSourceEvidence } from "@/lib/ai/rowEvidence";
 
 export const dynamic = "force-dynamic";
 
@@ -40,6 +41,7 @@ export default async function EnquiryDetailPage({
   searchParams: Promise<{ error?: string; saved?: string; queued?: string; stock?: string }>;
 }) {
   const user = await requirePermission("enquiries.view");
+  const tz = user.organizationTimezone;
   const canViewCosts = canSeeSupplierCosts(user);
   const { id } = await params;
   const flags = await searchParams;
@@ -81,12 +83,25 @@ export default async function EnquiryDetailPage({
   const allCovered = enquiry.items.length > 0 && enquiry.items.every((item) => item.quantityToSource === 0 || item.approvedOfferId);
   const canBuildQuotation = user.role === "OWNER" && approvedCount > 0;
 
+  // Rows the vision pass was unsure about, or that failed per-row validation.
+  // They wait for a human; every row without a flag continues automatically.
+  const rowsToCheck = enquiry.items.flatMap((item) => {
+    const review = parseJson<{
+      rowReview?: { flags?: string[]; reasons?: string[]; reviewed?: boolean };
+    }>(item.extractedJson, {}).rowReview;
+    if (!review?.flags?.length || review.reviewed) return [];
+    return [{ item, flags: review.flags, reasons: review.reasons ?? [] }];
+  });
+  const originalImage = enquiry.attachments.find((attachment) =>
+    attachment.mimeType.startsWith("image/"),
+  );
+
   return (
     <div className="space-y-5">
       <PageHeader
         eyebrow={`${enquiry.publicRef} · ${enquiry.channel.toLowerCase()}${enquiry.isDemo ? " · sample data" : ""}`}
         title={enquiry.customerName || enquiry.customerPhone || "Customer enquiry"}
-        description={`Received ${formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt)}`}
+        description={`Received ${formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}`}
         actions={
           <>
             <ButtonLink href={`/enquiries`} variant="ghost" size="sm">
@@ -129,6 +144,90 @@ export default async function EnquiryDetailPage({
         </Notice>
       ) : null}
 
+      {rowsToCheck.length > 0 ? (
+        <Card>
+          <CardHeader
+            title={`${rowsToCheck.length} row${rowsToCheck.length === 1 ? "" : "s"} to check against the image`}
+            description="Only these rows are uncertain. Every other row continues automatically."
+          />
+          <div className="grid gap-3 px-4 py-3 lg:grid-cols-[1fr_auto]">
+            <div className="space-y-2">
+              {rowsToCheck.map(({ item, flags, reasons }) => (
+                <form
+                  key={item.id}
+                  action={updateItemAction}
+                  className="rounded-card border border-warn/30 bg-warn/5 px-3 py-2"
+                >
+                  <input type="hidden" name="itemId" value={item.id} />
+                  <input type="hidden" name="enquiryId" value={enquiry.id} />
+                  <input type="hidden" name="confirm" value="1" />
+                  <p className="text-[11px] text-muted">
+                    Line {item.lineNo} · {flags.join(", ").replaceAll("_", " ")}
+                  </p>
+                  <p className="mt-0.5 text-xs text-ink">{item.rawText ?? item.description}</p>
+                  {reasons.length > 0 ? (
+                    <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-warn">
+                      {reasons.slice(0, 4).map((reason) => (
+                        <li key={reason}>{reason}</li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  <div className="mt-2 grid gap-2 sm:grid-cols-[1fr_auto_auto]">
+                    <label className="block text-[11px] text-soft">
+                      Wording read from the image
+                      <input name="description" defaultValue={item.description} className={`${inputClass} mt-1`} />
+                    </label>
+                    <label className="block text-[11px] text-soft">
+                      Quantity
+                      <input
+                        name="quantity"
+                        defaultValue={item.quantity > 0 ? String(item.quantity) : ""}
+                        inputMode="decimal"
+                        className={`${inputClass} mt-1 w-28 tabular`}
+                      />
+                    </label>
+                    <label className="flex items-center gap-2 self-end pb-2 text-[11px] text-soft">
+                      <input type="checkbox" defaultChecked /> Approve row
+                    </label>
+                  </div>
+                  <div className="mt-2 flex items-center justify-between">
+                    {originalImage ? (
+                      <a
+                        href={`/api/files/${originalImage.id}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[11px] text-accent hover:underline"
+                      >
+                        Open the original image
+                      </a>
+                    ) : (
+                      <span />
+                    )}
+                    <Button size="sm" variant="primary">
+                      Save and approve row
+                    </Button>
+                  </div>
+                </form>
+              ))}
+            </div>
+            {originalImage ? (
+              <a
+                href={`/api/files/${originalImage.id}`}
+                target="_blank"
+                rel="noreferrer"
+                className="block max-w-xs"
+              >
+                <img
+                  src={`/api/files/${originalImage.id}`}
+                  alt="Original request"
+                  className="max-h-80 w-auto rounded-card border border-line object-contain"
+                />
+              </a>
+            ) : null}
+          </div>
+        </Card>
+      ) : null}
+
       <div className="grid gap-5 lg:grid-cols-3">
         <div className="space-y-4 lg:col-span-2">
           <div className="flex items-center justify-between">
@@ -161,6 +260,7 @@ export default async function EnquiryDetailPage({
             enquiry.items.map((item) => {
               const missing = parseJson<string[]>(item.missingFields, []);
               const fastener = parseFastenerSpecJson(item.fastenerSpecJson);
+              const sourceEvidence = parseJson<{ sourceEvidence?: RowSourceEvidence }>(item.extractedJson, {}).sourceEvidence;
               const industrial = parseIndustrialSpecJson(item.industrialSpecJson);
               const industrialSchema = industrial ? INDUSTRIAL_SCHEMAS[industrial.category] : null;
               const inline = parseJson<{ candidates?: unknown[]; note?: string | null }>(item.matchedStockJson, {});
@@ -196,11 +296,18 @@ export default async function EnquiryDetailPage({
                         }) || "No further specification recorded"}
                         {item.sourceRef ? ` · from ${item.sourceRef}` : ""}
                       </p>
+                      {sourceEvidence?.originalDescription ? (
+                        <details className="mt-2 text-xs text-soft">
+                          <summary className="cursor-pointer font-medium">Original row evidence</summary>
+                          <p className="mt-1 whitespace-pre-wrap break-words">{sourceEvidence.originalDescription}</p>
+                          {sourceEvidence.note ? <p className="mt-1 text-warn">{sourceEvidence.note}</p> : null}
+                        </details>
+                      ) : null}
                       {fastener ? (
                         <div className="mt-2 rounded-control border border-line bg-elevated/50 px-2.5 py-2">
                           <p className="text-[10px] font-medium uppercase tracking-wide text-muted">
                             Fastener specification · {item.specSource === "MANUAL" ? "reviewed by owner" : item.specSource === "SUPPLIER_CONFIRMED" ? "supplier confirmed" : "extracted — confirm before sourcing"}
-                            {item.specConfirmedAt ? ` · ${new Date(item.specConfirmedAt).toLocaleDateString("en-GB")}` : ""}
+                            {item.specConfirmedAt ? ` · ${formatDate(item.specConfirmedAt, tz)}` : ""}
                           </p>
                           <p className="mt-1 text-xs text-ink">
                             {fastenerSpecSummary({
@@ -252,7 +359,7 @@ export default async function EnquiryDetailPage({
                                 : item.specSource === "MANUAL"
                                   ? "corrected — confirm before sourcing"
                                   : "extracted — confirm before sourcing"}
-                            {item.specConfirmedAt ? ` · ${new Date(item.specConfirmedAt).toLocaleDateString("en-GB")}` : ""}
+                            {item.specConfirmedAt ? ` · ${formatDate(item.specConfirmedAt, tz)}` : ""}
                           </p>
                           <div className="mt-1.5 flex flex-wrap gap-1">
                             {industrialSchema.map((attribute) => {
@@ -579,7 +686,7 @@ export default async function EnquiryDetailPage({
                   {messages[0]?.body ?? enquiry.rawText ?? "No message text."}
                 </p>
                 <p className="mt-2 text-[11px] text-muted">
-                  {enquiry.channel} · {formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt)}
+                  {enquiry.channel} · {formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
                 </p>
               </div>
               <div>
@@ -658,13 +765,13 @@ export default async function EnquiryDetailPage({
               </div>
               <div className="flex justify-between gap-3">
                 <dt className="text-muted">Needed by</dt>
-                <dd className="text-right text-ink">{enquiry.deliveryDate ? formatDateTime(enquiry.deliveryDate) : "Not stated"}</dd>
+                <dd className="text-right text-ink">{enquiry.deliveryDate ? formatDateTime(enquiry.deliveryDate, tz) : "Not stated"}</dd>
               </div>
               {enquiry.responseDeadline ? (
                 <div className="flex justify-between gap-3">
                   <dt className="text-muted">Bid deadline</dt>
                   <dd className={`text-right ${enquiry.responseDeadline.getTime() < Date.now() ? "font-medium text-danger" : "text-ink"}`}>
-                    {formatDateTime(enquiry.responseDeadline)}
+                    {formatDateTime(enquiry.responseDeadline, tz)}
                     {enquiry.responseDeadline.getTime() < Date.now() ? " · passed" : ""}
                   </dd>
                 </div>
@@ -709,7 +816,7 @@ export default async function EnquiryDetailPage({
                           ? "Customer quotation approval"
                           : "Supplier message approval"}
                     </Link>
-                    <p className="text-[11px] text-muted">Requested {timeAgo(approval.createdAt)}</p>
+                    <p className="text-[11px] text-muted">Requested {timeAgo(approval.createdAt, tz)}</p>
                   </li>
                 ))}
               </ul>
@@ -722,7 +829,7 @@ export default async function EnquiryDetailPage({
               {messages.map((message) => (
                 <li key={message.id} className="px-4 py-2.5">
                   <p className="flex items-center gap-1.5 text-[11px] text-muted">
-                    <MessageSquare size={11} aria-hidden /> {message.channel.toLowerCase()} · {timeAgo(message.receivedAt)}
+                    <MessageSquare size={11} aria-hidden /> {message.channel.toLowerCase()} · {timeAgo(message.receivedAt, tz)}
                   </p>
                   <p className="mt-0.5 text-xs text-soft">
                     {message.bodyRetained ? truncate(message.body ?? "", 140) : "Message text not retained (personal contact)."}

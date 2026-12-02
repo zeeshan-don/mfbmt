@@ -8,6 +8,7 @@ import { PERMISSIONS, type Permission, type Role } from "./constants";
 import { parseStringArray } from "./json";
 import { env } from "./env";
 import { SESSION_COOKIE, clearTenantSessionCache } from "./tenant";
+import { resolveTimezone } from "./timezones";
 import { createMfaChallenge } from "./mfa";
 
 const COOKIE_NAME = SESSION_COOKIE;
@@ -24,6 +25,8 @@ export type SessionUser = {
   organizationSlug: string;
   organizationName: string;
   organizationStatus: string;
+  /** Workspace display zone; every timestamp in the app is rendered in it. */
+  organizationTimezone: string;
 };
 
 export async function hashPassword(password: string): Promise<string> {
@@ -98,6 +101,7 @@ export async function getCurrentUser(): Promise<SessionUser | null> {
     organizationSlug: organization.slug,
     organizationName: organization.name,
     organizationStatus: organization.status,
+    organizationTimezone: resolveTimezone(organization.timezone),
   };
 }
 

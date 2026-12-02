@@ -24,6 +24,7 @@ export default async function ApprovalDetailPage({
   searchParams: Promise<{ error?: string }>;
 }) {
   const user = await requireOwner();
+  const tz = user.organizationTimezone;
   const { id } = await params;
   const flags = await searchParams;
 
@@ -113,7 +114,7 @@ export default async function ApprovalDetailPage({
   return (
     <div className="space-y-5">
       <PageHeader
-        eyebrow={`${approval.enquiry?.publicRef ?? ""} · requested ${timeAgo(approval.createdAt)}`}
+        eyebrow={`${approval.enquiry?.publicRef ?? ""} · requested ${timeAgo(approval.createdAt, tz)}`}
         title={
           approval.type === "SOURCING"
             ? "Choose the supplier for this product"
@@ -134,7 +135,7 @@ export default async function ApprovalDetailPage({
       {flags.error ? <Notice tone="danger" title="Decision not recorded">{flags.error}</Notice> : null}
       {!pending ? (
         <Notice tone="info" title="Already decided">
-          This approval was {approval.status.toLowerCase().replaceAll("_", " ")} by {approval.decidedBy?.name ?? "the owner"} {timeAgo(approval.decidedAt)}.
+          This approval was {approval.status.toLowerCase().replaceAll("_", " ")} by {approval.decidedBy?.name ?? "the owner"} {timeAgo(approval.decidedAt, tz)}.
           {approval.reason ? ` Reason: ${approval.reason}` : ""}
         </Notice>
       ) : null}
@@ -161,7 +162,7 @@ export default async function ApprovalDetailPage({
             </div>
             <div>
               <p className="text-[11px] text-muted">Needed by</p>
-              <p className="text-sm text-ink">{approval.enquiry?.deliveryDate ? formatDate(approval.enquiry.deliveryDate) : "Not stated"}</p>
+              <p className="text-sm text-ink">{approval.enquiry?.deliveryDate ? formatDate(approval.enquiry.deliveryDate, tz) : "Not stated"}</p>
             </div>
           </div>
         </Card>
@@ -216,7 +217,7 @@ export default async function ApprovalDetailPage({
                         ) : null}
                         <span className="mt-1 block text-[11px] text-muted">
                           {label(OFFER_STATUS_LABELS, offer.status)} · {offer.verificationStatus === "VERIFIED" ? "confirmed by supplier" : "not confirmed by supplier"}
-                          {offer.validityDate ? ` · valid to ${formatDate(offer.validityDate)}` : ""}
+                          {offer.validityDate ? ` · valid to ${formatDate(offer.validityDate, tz)}` : ""}
                         </span>
                       </span>
                     </label>

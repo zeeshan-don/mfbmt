@@ -30,6 +30,13 @@ const nextConfig: NextConfig = {
   // without the two fighting over the same .next directory.
   distDir: process.env.NEXT_DIST_DIR || ".next",
   serverExternalPackages: ["pdfkit", "pdf-parse", "exceljs", "tesseract.js", "sharp", "mupdf", "@kenjiuno/msgreader"],
+  // Tesseract reads its WASM core and language data from disk rather than
+  // through a JS import, so Next's file tracing does not see them. Without
+  // these entries the OCR worker dies with ENOENT under /var/task and aborts
+  // the whole background-job invocation.
+  outputFileTracingIncludes: {
+    "/**": ["./node_modules/tesseract.js-core/*.wasm", "./eng.traineddata"],
+  },
   experimental: {
     serverActions: { bodySizeLimit: "12mb" },
   },

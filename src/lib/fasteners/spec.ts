@@ -216,7 +216,7 @@ function parseFastenerType(text: string): FastenerType | null {
   if (/\bhex\s*(?:head)?\s*bolts?\b|\bhex\s*head\s*screws?\b|\bbolts?\b/.test(t)) return "HEX_BOLT";
   if (/\bmachine\s*screws?\b/.test(t)) return "MACHINE_SCREW";
   if (/\block\s*nuts?\b|\bnyloc\b|\bnylon\s*insert\s*nuts?\b/.test(t)) return "LOCK_NUT";
-  if (/\bhex\s*nuts?\b|\bnuts?\b/.test(t)) return "HEX_NUT";
+  if (/\bhex\s*nuts?\b/.test(t)) return "HEX_NUT";
   if (/\bspring\s*washers?\b|\bwave\s*washers?\b/.test(t)) return "SPRING_WASHER";
   if (/\bflat\s*washers?\b|\bplain\s*washers?\b|\bwashers?\b/.test(t)) return "FLAT_WASHER";
   if (/\banchors?\b/.test(t)) return "ANCHOR";

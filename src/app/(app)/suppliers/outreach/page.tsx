@@ -14,7 +14,8 @@ export default async function SupplierOutreachPage({
 }: {
   searchParams: Promise<{ sent?: string; error?: string }>;
 }) {
-  await requireOwner();
+  const user = await requireOwner();
+  const tz = user.organizationTimezone;
   const flags = await searchParams;
   const [drafts, usage] = await Promise.all([
     db.supplierQuote.findMany({
@@ -90,7 +91,7 @@ export default async function SupplierOutreachPage({
                     <span className="mt-1 block text-xs text-soft">{truncate(draft.subject ?? "Quotation request", 110)}</span>
                     <span className="mt-1 block text-[11px] text-muted">
                       {[draft.supplier.city, draft.supplier.country].filter(Boolean).join(", ") || "Location not recorded"} ·{" "}
-                      {draft.supplier.email ?? draft.supplier.whatsapp ?? "no contact"} · drafted {formatDateTime(draft.createdAt)}
+                      {draft.supplier.email ?? draft.supplier.whatsapp ?? "no contact"} · drafted {formatDateTime(draft.createdAt, tz)}
                     </span>
                     {draft.items[0] ? (
                       <span className="mt-1 block text-[11px] text-soft">

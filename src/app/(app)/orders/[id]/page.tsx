@@ -43,7 +43,8 @@ export default async function SalesOrderPage({
   params: Promise<{ id: string }>;
   searchParams: Promise<{ saved?: string; error?: string; blocking?: string }>;
 }) {
-  await requireOwner();
+  const user = await requireOwner();
+  const tz = user.organizationTimezone;
   const { id } = await params;
   const flags = await searchParams;
 
@@ -96,7 +97,7 @@ export default async function SalesOrderPage({
       <PageHeader
         eyebrow={`${order.enquiry?.publicRef ?? "No enquiry"} · quotation ${order.quotation.quoteNumber} v${order.quotation.version}`}
         title={`Sales order ${order.orderNumber}`}
-        description={`${order.customerName} · accepted ${formatDate(order.acceptedAt)}${order.customerPoNumber ? ` · customer PO ${order.customerPoNumber}` : ""}`}
+        description={`${order.customerName} · accepted ${formatDate(order.acceptedAt, tz)}${order.customerPoNumber ? ` · customer PO ${order.customerPoNumber}` : ""}`}
         actions={
           <>
             <ButtonLink href="/orders" variant="ghost" size="sm">
@@ -159,7 +160,7 @@ export default async function SalesOrderPage({
           <p className="text-[11px] uppercase tracking-wider text-muted">Closure</p>
           <p className="mt-1 text-sm font-semibold text-ink">{closure?.readyToClose ? "All conditions met" : `${closure?.blockingReasons.length ?? 0} obligation(s) open`}</p>
           <p className="mt-1 text-[11px] text-muted">
-            {closed ? `Closed ${formatDate(order.closedAt)}` : `Unbilled ${order.currency} ${closure?.obligations.unbilledValue ?? "0.00"}`}
+            {closed ? `Closed ${formatDate(order.closedAt, tz)}` : `Unbilled ${order.currency} ${closure?.obligations.unbilledValue ?? "0.00"}`}
           </p>
         </Card>
       </div>
@@ -209,7 +210,7 @@ export default async function SalesOrderPage({
           </tbody>
         </DataTable>
         <div className="grid gap-3 border-t border-line px-4 py-3 text-[12px] text-muted sm:grid-cols-3">
-          <p>Delivery: {order.deliveryTerms ?? "not specified"} {order.agreedDeliveryDate ? `· agreed ${formatDate(order.agreedDeliveryDate)}` : ""}</p>
+          <p>Delivery: {order.deliveryTerms ?? "not specified"} {order.agreedDeliveryDate ? `· agreed ${formatDate(order.agreedDeliveryDate, tz)}` : ""}</p>
           <p>Payment: {order.paymentTerms ?? "not specified"}</p>
           <p>Address: {order.deliveryAddress ?? "not recorded"}</p>
         </div>
@@ -250,8 +251,8 @@ export default async function SalesOrderPage({
                       </p>
                       <p className="mt-0.5 text-[12px] text-muted">
                         {po.currency} {toMoneyString(po.total)} · version {po.version}
-                        {po.expectedDeliveryDate ? ` · required ${formatDate(po.expectedDeliveryDate)}` : ""}
-                        {po.sentAt ? ` · sent ${formatDateTime(po.sentAt)}` : ""}
+                        {po.expectedDeliveryDate ? ` · required ${formatDate(po.expectedDeliveryDate, tz)}` : ""}
+                        {po.sentAt ? ` · sent ${formatDateTime(po.sentAt, tz)}` : ""}
                       </p>
                     </div>
                     <Badge tone={statusTone(po.status)} dot>
@@ -319,7 +320,7 @@ export default async function SalesOrderPage({
                     <div className="rounded-card border border-warn/30 bg-warn/5 p-3">
                       <p className="text-[13px] font-medium text-ink">
                         Supplier replied: {pendingAck.outcome.replaceAll("_", " ").toLowerCase()}
-                        {pendingAck.promisedDate ? ` · promised ${formatDate(pendingAck.promisedDate)}` : ""}
+                        {pendingAck.promisedDate ? ` · promised ${formatDate(pendingAck.promisedDate, tz)}` : ""}
                       </p>
                       <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[12px] text-soft">
                         {parseJson<Array<{ code: string; detail: string }>>(pendingAck.deviationsJson, []).map((deviation, index) => (
@@ -391,7 +392,7 @@ export default async function SalesOrderPage({
                           return (
                             <li key={version.id} className="rounded border border-line/70 px-2 py-1.5">
                               <p className="text-ink">
-                                v{version.version} · {version.status.replaceAll("_", " ").toLowerCase()} · {formatDateTime(version.createdAt)}
+                                v{version.version} · {version.status.replaceAll("_", " ").toLowerCase()} · {formatDateTime(version.createdAt, tz)}
                                 {version.source === "SENT" ? " · issued to supplier" : version.source === "SUPPLIER_ACKNOWLEDGEMENT" ? " · approved supplier revision" : ""}
                               </p>
                               {version.reason ? <p className="text-muted">{version.reason}</p> : null}
@@ -420,7 +421,7 @@ export default async function SalesOrderPage({
                       <ul className="space-y-1 text-[12px] text-soft">
                         {po.receipts.map((receipt) => (
                           <li key={receipt.id}>
-                            {receipt.receiptNumber} · {formatDate(receipt.receivedAt)}
+                            {receipt.receiptNumber} · {formatDate(receipt.receivedAt, tz)}
                             {receipt.deliveryNoteRef ? ` · note ${receipt.deliveryNoteRef}` : ""} · accepted{" "}
                             {receipt.lines.reduce((total, line) => total + Number(line.quantityAccepted), 0).toFixed(4)} · rejected{" "}
                             {receipt.lines.reduce((total, line) => total + Number(line.quantityRejected), 0).toFixed(4)}
@@ -546,7 +547,7 @@ export default async function SalesOrderPage({
                                 </p>
                                 <p className="text-muted">
                                   Paid {toMoneyString(bill.paidAmount)} · outstanding {toMoneyString(balance)} · {bill.status.toLowerCase()}
-                                  {bill.dueDate ? ` · due ${formatDate(bill.dueDate)}` : ""}
+                                  {bill.dueDate ? ` · due ${formatDate(bill.dueDate, tz)}` : ""}
                                 </p>
                               </div>
                               {balance.gt(0) ? (
@@ -637,7 +638,7 @@ export default async function SalesOrderPage({
                 <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
                   <div>
                     <p className="text-ink">
-                      {delivery.deliveryNumber} · {delivery.status.toLowerCase()} · {formatDateTime(delivery.dispatchedAt)}
+                      {delivery.deliveryNumber} · {delivery.status.toLowerCase()} · {formatDateTime(delivery.dispatchedAt, tz)}
                     </p>
                     <p className="text-[12px] text-muted">
                       {delivery.lines.map((line) => `${line.salesOrderLine.description} ${Number(line.quantity).toFixed(4)} ${line.salesOrderLine.unit}`).join(" · ")}
@@ -750,8 +751,8 @@ export default async function SalesOrderPage({
                 return (
                   <tr key={invoice.id}>
                     <Td>{invoice.invoiceNumber}</Td>
-                    <Td>{formatDate(invoice.invoiceDate)}</Td>
-                    <Td>{invoice.dueDate ? formatDate(invoice.dueDate) : "—"}</Td>
+                    <Td>{formatDate(invoice.invoiceDate, tz)}</Td>
+                    <Td>{invoice.dueDate ? formatDate(invoice.dueDate, tz) : "—"}</Td>
                     <Td>
                       <Badge tone={statusTone(invoice.status)}>{invoice.status.toLowerCase()}</Badge>
                     </Td>
@@ -866,7 +867,7 @@ export default async function SalesOrderPage({
               <li key={payment.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12px]">
                 <div>
                   <p className="text-ink">
-                    {payment.paymentNumber} · {payment.currency} {toMoneyString(payment.amount)} · {payment.method.toLowerCase()} · {formatDate(payment.receivedAt)}
+                    {payment.paymentNumber} · {payment.currency} {toMoneyString(payment.amount)} · {payment.method.toLowerCase()} · {formatDate(payment.receivedAt, tz)}
                     {payment.reference ? ` · ${payment.reference}` : ""}
                   </p>
                   <p className="text-muted">
@@ -966,7 +967,7 @@ export default async function SalesOrderPage({
               {closure.policy.allowOpenDiscrepancies ? "allowed" : "blocking"}.
             </p>
             {closed ? (
-              <Notice tone="ok" title={`Closed ${formatDate(order.closedAt)}`}>
+              <Notice tone="ok" title={`Closed ${formatDate(order.closedAt, tz)}`}>
                 {order.closureOverrideReason
                   ? `Closed with an owner override: ${order.closureOverrideReason}`
                   : "Every configured closure condition was satisfied by the records."}
@@ -1031,7 +1032,7 @@ export default async function SalesOrderPage({
                   <span className="ml-2 text-muted">{event.reason ?? ""}</span>
                 </div>
                 <span className="text-muted">
-                  {event.actorLabel} · {formatDateTime(event.createdAt)}
+                  {event.actorLabel} · {formatDateTime(event.createdAt, tz)}
                 </span>
               </li>
             ))}

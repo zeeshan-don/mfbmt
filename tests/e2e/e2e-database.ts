@@ -83,7 +83,12 @@ export function requireE2eDatabaseUrl(raw: string | undefined = process.env[E2E_
  * production value can never win. Must run before anything imports
  * `src/lib/db`.
  */
+let appliedUrl: string | undefined;
+
 export function applyE2eDatabaseTarget(raw: string | undefined = process.env[E2E_DATABASE_ENV]): E2eDatabaseDescription {
+  if (raw && raw.trim() === appliedUrl && appliedUrl === process.env.DATABASE_URL) {
+    return describeE2eDatabase(appliedUrl)!;
+  }
   const url = requireE2eDatabaseUrl(raw);
   const loadEnvFile = (process as unknown as { loadEnvFile?: (path?: string) => void }).loadEnvFile;
   if (typeof loadEnvFile === "function") {
@@ -95,6 +100,7 @@ export function applyE2eDatabaseTarget(raw: string | undefined = process.env[E2E
   }
   process.env.DATABASE_URL = url;
   process.env[E2E_DATABASE_ENV] = url;
+  appliedUrl = url;
   return describeE2eDatabase(url) ?? { host: "unknown", database: "unknown" };
 }
 

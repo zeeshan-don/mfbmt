@@ -9,12 +9,14 @@ vi.mock("../src/lib/ai/provider", () => ({
 }));
 
 import { extractEnquiry, imageFingerprint, tableItems, finalizeItems } from "../src/lib/ai/extract";
+import { attachRowEvidence, sourceRowsFrom } from "../src/lib/ai/rowEvidence";
 import { env } from "../src/lib/env";
 import { normalizeDiameter, parseFastenerSpec } from "../src/lib/fasteners/spec";
 import { buildSearchQueries } from "../src/lib/sourcing/queries";
 import { buildResearchPlan, specText } from "../src/lib/sourcing/research/planner";
 import { visionImagesAreTransient } from "../src/lib/intake/documentPackage";
 import type { ExtractedTable } from "../src/lib/intake/documents-core";
+import type { ExtractedItem } from "../src/lib/validation/extraction";
 
 const baseData = {
   isRfq: true,
@@ -52,6 +54,14 @@ function aiResult(overrides: Record<string, unknown> = {}) {
   };
 }
 
+/** Stage-1 transcription response: rows only, no specifications. */
+function transcript(rows: Array<Record<string, unknown>>, overrides: Record<string, unknown> = {}) {
+  return {
+    ok: true,
+    data: { rowCountSeen: rows.length, rows, unreadableParts: [], notes: null, ...overrides },
+  };
+}
+
 const IMAGE_A = "data:image/png;base64,AAAA";
 const IMAGE_B = "data:image/png;base64,BBBB";
 
@@ -65,8 +75,12 @@ const imageDocument = (images: string[] = [IMAGE_A]) => ({
 beforeEach(() => completeJson.mockReset());
 
 describe("multimodal extraction", () => {
-  it("sends the original image with the OCR text and tables to the configured vision model", async () => {
-    completeJson.mockResolvedValue(aiResult());
+  it("sends the original image and the OCR cross-check to the configured vision model", async () => {
+    completeJson.mockResolvedValue(
+      transcript([
+        { rowIndex: 1, description: "THREADED ROD NT33008 8 MM 3 METER LENGTH", quantity: 1600, unsure: false, unsureReason: null },
+      ]),
+    );
 
     await extractEnquiry(
       {
@@ -103,26 +117,25 @@ describe("multimodal extraction", () => {
     };
     expect(request.images).toEqual([IMAGE_A]);
     expect(request.model).toBe(env.AI_VISION_MODEL.trim() || env.AI_MODEL);
-    // OCR text and the structured table travel with the image.
+    // Stage 1 reads the image and receives the OCR text as a cross-check only.
+    expect(request.user).toMatch(/<ocr_text>/);
     expect(request.user).toMatch(/THREADED ROD NT33008/);
-    expect(request.user).toMatch(/<header><cell>DESCRIPTION<\/cell><cell>QTY<\/cell><\/header>/);
-    expect(request.user).toMatch(/1,600/);
+    // Transcription asks for no specification fields and no evidence quotes.
+    expect((request as { system?: string }).system).not.toMatch(/otherSpecs/);
   });
 
-  it("records a failed vision read and a visible degraded status when only the text read succeeds", async () => {
-    completeJson
-      .mockResolvedValueOnce({ ok: false, error: "model does not support image input" })
-      .mockResolvedValueOnce(aiResult());
+  it("records a failed vision read and never re-reads the OCR text as if it were the image", async () => {
+    completeJson.mockResolvedValueOnce({ ok: false, error: "model does not support image input" });
 
     const result = await extractEnquiry(
       { text: "Please quote the attached photo.", documents: [imageDocument()] },
       { industrial: true },
     );
 
-    expect(completeJson).toHaveBeenCalledTimes(2);
-    const retry = completeJson.mock.calls[1][0] as { images?: string[] };
-    expect(retry.images).toBeUndefined();
-    expect(result.source).toBe("ai");
+    // The image cannot be split, so there is no second call, and the text model
+    // is never asked to reconstruct a table it cannot see.
+    expect(completeJson).toHaveBeenCalledTimes(1);
+    expect(result.source).toBe("rule");
     expect(result.vision).toMatchObject({
       attempted: true,
       succeeded: false,
@@ -132,8 +145,49 @@ describe("multimodal extraction", () => {
     expect(result.aiError).toMatch(/images could not be read/i);
   });
 
+  it("stops after one failed image call in Vercel Preview", async () => {
+    const previousEnvironment = env.VERCEL_ENV;
+    const previousModel = env.AI_VISION_MODEL;
+    env.VERCEL_ENV = "preview";
+    env.AI_VISION_MODEL = "owner-selected-test-vision-model";
+    completeJson.mockResolvedValueOnce({ ok: false, error: "AI provider returned 429." });
+    try {
+      const result = await extractEnquiry(
+        { text: "Controlled rate-limit case", documents: [imageDocument()] },
+        { force: true },
+      );
+      expect(completeJson).toHaveBeenCalledTimes(1);
+      expect(completeJson.mock.calls[0][0]).toMatchObject({ model: env.AI_VISION_MODEL, images: [IMAGE_A] });
+      expect(result.source).toBe("rule");
+      expect(result.vision).toMatchObject({
+        attempted: true,
+        succeeded: false,
+        environment: "preview",
+        error: "AI provider returned 429.",
+      });
+    } finally {
+      env.VERCEL_ENV = previousEnvironment;
+      env.AI_VISION_MODEL = previousModel;
+    }
+  });
+
+  it("keeps multimodal cache entries scoped to the enquiry and respects disabled AI", async () => {
+    const input = { text: "Quote attached sample", documents: [imageDocument()] };
+    completeJson.mockResolvedValue(
+      transcript([{ rowIndex: 1, description: "SS316 elbow 1 inch", quantity: 10, unsure: false, unsureReason: null }]),
+    );
+    await extractEnquiry(input, { enquiryId: "first-enquiry" });
+    const cached = await extractEnquiry(input, { enquiryId: "first-enquiry" });
+    expect(cached.vision?.reused).toBe(true);
+    expect((await extractEnquiry(input, { enquiryId: "first-enquiry", allowAi: false })).source).toBe("rule");
+    await extractEnquiry(input, { enquiryId: "second-enquiry" });
+    expect(completeJson).toHaveBeenCalledTimes(2);
+  });
+
   it("does not reuse a cache entry when the image content changed", async () => {
-    completeJson.mockResolvedValue(aiResult());
+    completeJson.mockResolvedValue(
+      transcript([{ rowIndex: 1, description: "SS316 elbow 1 inch", quantity: 10, unsure: false, unsureReason: null }]),
+    );
 
     const input = (images: string[]) => ({
       text: "Same caption, different photograph.",
@@ -152,17 +206,22 @@ describe("multimodal extraction", () => {
   it("retries the image-aware read after a degraded result instead of caching it", async () => {
     completeJson
       .mockResolvedValueOnce({ ok: false, error: "vision timeout" })
-      .mockResolvedValueOnce(aiResult())
-      .mockResolvedValueOnce({ ok: false, error: "vision timeout" })
-      .mockResolvedValueOnce(aiResult());
+      .mockResolvedValueOnce(
+        transcript([
+          { rowIndex: 1, description: "SS316 elbow 1 inch", quantity: 10, unsure: false, unsureReason: null },
+        ]),
+      );
 
     const input = { text: "Degraded read retry check.", documents: [imageDocument()] };
     const first = await extractEnquiry(input, { industrial: true });
     const second = await extractEnquiry(input, { industrial: true });
+    const third = await extractEnquiry(input, { industrial: true });
 
+    // The failure is never cached: the next attempt really retries the image.
     expect(first.vision?.succeeded).toBe(false);
-    expect(second.vision?.succeeded).toBe(false);
-    expect(completeJson).toHaveBeenCalledTimes(4);
+    expect(second.vision?.succeeded).toBe(true);
+    expect(third.vision?.reused).toBe(true);
+    expect(completeJson).toHaveBeenCalledTimes(2);
   });
 
   it("honours an explicit forced re-run", async () => {
@@ -189,9 +248,14 @@ const REFERENCE_ROWS: Array<[string, string]> = [
   ["THREADED ROD PART NO: NT33014 SIZE 14 MM 3 METER LENGTH", "100"],
   ["THREADED ROD PART NO: NT33016 SIZE 16 MM 3 METER LENGTH", "70"],
   ["THREADED ROD PART NO: NT33020 SIZE 20 MM 3 METER LENGTH", "20"],
-  ["HEX NUT PART NO: NT33108 SIZE 8MM", "2,500"],
-  ["HEX NUT PART NO: NT33110 SIZE 10", "57,000"],
-  ["HEX NUT PART NO: NT33112 SIZE 12", "8,000"],
+  // The original image has a blue TECO stamp over the start of these three rows.
+  // Tesseract OCR, a 10x crop of the pixels and a targeted vision reinspection all
+  // read "NUT" with no HEX token, so the qualifier is not in the source. The rows
+  // stay bare and are flagged as an ambiguous product type (see the
+  // "row source evidence" suite below).
+  ["NUT PART NO: NT33108 SIZE 8MM", "2,500"],
+  ["NUT PART NO: NT33110 SIZE 10", "57,000"],
+  ["NUT PART NO: NT33112 SIZE 12", "8,000"],
   ["WASHER PART NO: NT33208 SIZE 8MM", "6,000"],
   ["WASHER PART NO: NT33210 SIZE 10MM", "70,000"],
   ["WASHER PART NO: NT33212 SIZE 12", "12,000"],
@@ -199,7 +263,9 @@ const REFERENCE_ROWS: Array<[string, string]> = [
   ["MTC Threaded Rod EG Finish M12 x 3000mm CN", "179"],
   ["MTC Flat Washer EG Finish M10", "31,500"],
   ["MTC Flat Washer EG Finish M12", "5,200"],
-  ["MTC Hex Nut EG Finish M10", "15,750"],
+  ["MTC Hex Nut FG Finish M10", "15,750"],
+  // Row 18 is EG on the original: the pixels (12x crop), this row's own OCR text
+  // and a targeted reinspection all read EG. FG is row 17 only.
   ["MTC Hex Nut EG Finish M12", "2,600"],
   ["MTC Drop in Anchor EG Finish M10", "7,725"],
   ["MTC Drop in Anchor EG Finish M12", "1,300"],
@@ -236,16 +302,19 @@ describe("reference RFQ extraction (20 lines)", () => {
   });
 
   it("preserves the manufacturer part numbers exactly", () => {
-    expect(items[0].otherSpecs?.partNumber).toBe("NT33008");
-    expect(items[7].otherSpecs?.partNumber).toBe("NT33110");
-    expect(items[11].otherSpecs?.partNumber).toBe("NT33212");
+    expect(items.map((item) => item.otherSpecs?.partNumber ?? null)).toEqual([
+      "NT33008", "NT33010", "NT33012", "NT33014", "NT33016", "NT33020",
+      "NT33108", "NT33110", "NT33112", "NT33208", "NT33210", "NT33212",
+      ...Array(8).fill(null),
+    ]);
   });
 
   it("classifies threaded rod, hex nut, washer and drop-in anchor as fasteners", () => {
     expect(items.slice(0, 6).map((item) => item.fastenerSpec?.type)).toEqual(
       Array(6).fill("THREADED_ROD"),
     );
-    expect(items.slice(6, 9).map((item) => item.fastenerSpec?.type)).toEqual(Array(3).fill("HEX_NUT"));
+    expect(items.slice(6, 9).map((item) => item.fastenerSpec?.type)).toEqual(Array(3).fill(null));
+    expect(items.slice(6, 9).every((item) => item.missingFields.includes("Fastener type"))).toBe(true);
     expect(items.slice(9, 12).map((item) => item.fastenerSpec?.type)).toEqual(
       Array(3).fill("FLAT_WASHER"),
     );
@@ -267,9 +336,9 @@ describe("reference RFQ extraction (20 lines)", () => {
   it("normalizes a stated metric diameter and a 3-metre length without inventing other specs", () => {
     expect(items[0].fastenerSpec?.diameter).toBe("M8");
     expect(items[0].size).toBe("M8");
-    expect(items[0].fastenerSpec?.lengthMm).toBe(3000);
+    expect(items.slice(0, 6).map((item) => item.fastenerSpec?.lengthMm)).toEqual(Array(6).fill(3000));
     expect(items[12].fastenerSpec?.diameter).toBe("M10");
-    expect(items[12].fastenerSpec?.lengthMm).toBe(3000);
+    expect(items.slice(12, 14).map((item) => item.fastenerSpec?.lengthMm)).toEqual(Array(2).fill(3000));
     expect(items[17].fastenerSpec?.lengthMm).toBeNull();
 
     // EG Finish and CN are not mapped onto an assumed canonical finish/material.
@@ -281,10 +350,87 @@ describe("reference RFQ extraction (20 lines)", () => {
 
   it("keeps the original wording and row evidence for owner verification", () => {
     expect(items[0].description).toMatch(/THREADED ROD PART NO: NT33008 SIZE 8 MM 3 METER LENGTH/);
+    expect(items[16].description).toBe("MTC Hex Nut FG Finish M10");
+    expect(items[17].description).toBe("MTC Hex Nut EG Finish M12");
     expect(items[0].sourceRef).toMatch(/row 1/);
     expect(items[0].evidence?.some((entry) => entry.field === "quantity")).toBe(true);
     // Missing engineering data stays missing and is visible, not defaulted.
     expect(items[0].missingFields.length).toBeGreaterThan(0);
+  });
+});
+
+/**
+ * Row-level evidence over the same reference rows, transcribed from the original
+ * image. The stamp over rows 7-9 and the EG/FG tokens on rows 17-18 are the two
+ * places where the fixture used to disagree with the source.
+ */
+describe("reference RFQ row source evidence", () => {
+  const sourceRows = sourceRowsFrom([
+    {
+      filename: "whatsapp-rfq.webp",
+      text: REFERENCE_ROWS.map(([description, quantity]) => `${description} ${quantity}`).join("\n"),
+    },
+  ]);
+  // `ocrText` is the OCR transcription recorded for this image. It is passed
+  // separately so the layer compares the two readings row by row; here they agree.
+  const ocrText = REFERENCE_ROWS.map(([description, quantity]) => `${description} ${quantity}`).join("\n");
+  const evidenceItems = attachRowEvidence(
+    REFERENCE_ROWS.map(
+      ([description, quantity]): ExtractedItem => ({
+        description,
+        quantity: Number(quantity.replace(/,/g, "")),
+        unit: "pcs",
+        missingFields: [],
+        confidence: {},
+      }),
+    ),
+    sourceRows,
+    { ocrText },
+  );
+
+  it("keeps rows 7-9 as a bare nut, never a hex nut invented from the fixture", () => {
+    for (const index of [6, 7, 8]) {
+      expect(evidenceItems[index].description).toMatch(/^NUT PART NO: NT331/);
+      expect(evidenceItems[index].description).not.toMatch(/HEX/);
+    }
+  });
+
+  it("marks rows 7-9 as an ambiguous product type that requires owner review", () => {
+    for (const index of [6, 7, 8]) {
+      expect(evidenceItems[index].sourceEvidence?.productType?.stated).toBeNull();
+      expect(evidenceItems[index].sourceEvidence?.productType?.ambiguous).toBe(true);
+      expect(evidenceItems[index].sourceEvidence?.reviewRequired).toBe(true);
+      expect(evidenceItems[index].missingFields).toContain("Product type");
+    }
+  });
+
+  it("keeps row 17 on FG and row 18 on EG as the image shows", () => {
+    expect(evidenceItems[16].sourceEvidence?.finish?.originalToken).toBe("FG");
+    expect(evidenceItems[16].sourceEvidence?.finish?.ocrToken).toBe("FG");
+    expect(evidenceItems[17].sourceEvidence?.finish?.originalToken).toBe("EG");
+    expect(evidenceItems[17].sourceEvidence?.finish?.ocrToken).toBe("EG");
+  });
+
+  it("keeps rows 13-16 and 19-20 on EG", () => {
+    for (const index of [12, 13, 14, 15, 18, 19]) {
+      expect(evidenceItems[index].sourceEvidence?.finish?.originalToken).toBe("EG");
+    }
+  });
+
+  it("never infers a finish from a neighbouring row", () => {
+    // Every MTC row carries the token printed on its own line: four EG rod/washer
+    // rows, then FG, then EG, then two EG anchor rows.
+    expect(evidenceItems.slice(12, 20).map((item) => item.sourceEvidence?.finish?.originalToken)).toEqual([
+      "EG", "EG", "EG", "EG", "FG", "EG", "EG", "EG",
+    ]);
+    // A row is never flagged as disagreeing with its own OCR reading.
+    expect(evidenceItems.slice(12, 20).every((item) => item.sourceEvidence?.finish?.disagreement === false)).toBe(
+      true,
+    );
+    // The threaded-rod rows state no finish, so none is supplied from the MTC rows below.
+    expect(evidenceItems.slice(0, 12).every((item) => item.sourceEvidence?.finish?.originalToken == null)).toBe(
+      true,
+    );
   });
 });
 

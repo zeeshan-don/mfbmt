@@ -16,6 +16,7 @@ export default async function CustomerPage({
   searchParams: Promise<{ saved?: string; error?: string }>;
 }) {
   const user = await requirePermission("quotations.view");
+  const tz = user.organizationTimezone;
   const { id } = await params;
   const flags = await searchParams;
   const customer = await db.customer.findUnique({
@@ -49,7 +50,7 @@ export default async function CustomerPage({
                   <li key={quotation.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
                     <div>
                       <Link href={`/quotations/${quotation.id}`} className="text-xs font-medium text-accent hover:underline">{quotation.quoteNumber} · v{quotation.version}</Link>
-                      <p className="text-[11px] text-muted">{formatDate(quotation.createdAt)} · {quotation.items.length} line(s)</p>
+                      <p className="text-[11px] text-muted">{formatDate(quotation.createdAt, tz)} · {quotation.items.length} line(s)</p>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="tabular text-xs text-ink">{formatMoney(quotation.total, quotation.currency)}</span>
@@ -68,7 +69,7 @@ export default async function CustomerPage({
                 {customer.enquiries.map((enquiry) => (
                   <li key={enquiry.id} className="flex items-center justify-between gap-2 px-4 py-2.5">
                     <Link href={`/enquiries/${enquiry.id}`} className="text-xs text-accent hover:underline">{enquiry.publicRef}</Link>
-                    <span className="text-[11px] text-muted">{formatDate(enquiry.createdAt)} · {enquiry.status.toLowerCase()}</span>
+                    <span className="text-[11px] text-muted">{formatDate(enquiry.createdAt, tz)} · {enquiry.status.toLowerCase()}</span>
                   </li>
                 ))}
               </ul>

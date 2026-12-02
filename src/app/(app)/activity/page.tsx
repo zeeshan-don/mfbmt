@@ -22,6 +22,7 @@ const JOB_LABELS: Record<string, string> = {
 
 export default async function ActivityPage() {
   const user = await requireUser();
+  const tz = user.organizationTimezone;
 
   const [logs, jobs, notifications] = await Promise.all([
     db.auditLog.findMany({ orderBy: { createdAt: "desc" }, take: 60 }),
@@ -61,7 +62,7 @@ export default async function ActivityPage() {
                       </p>
                       <p className="text-[11px] text-muted">
                         {log.entityType}
-                        {log.entityId ? ` · ${truncate(log.entityId, 22)}` : ""} · {formatDateTime(log.createdAt)}
+                        {log.entityId ? ` · ${truncate(log.entityId, 22)}` : ""} · {formatDateTime(log.createdAt, tz)}
                       </p>
                       {Object.keys(parseJson<Record<string, unknown>>(log.metaJson, {})).length > 0 ? (
                         <p className="mt-0.5 text-[10px] text-muted">{truncate(log.metaJson, 160)}</p>
@@ -100,7 +101,7 @@ export default async function ActivityPage() {
                     </div>
                     {notification.body ? <p className="text-[11px] text-muted">{notification.body}</p> : null}
                     <div className="mt-1 flex items-center justify-between text-[10px] text-muted">
-                      <span>{timeAgo(notification.createdAt)}</span>
+                      <span>{timeAgo(notification.createdAt, tz)}</span>
                       {notification.link ? (
                         <Link href={notification.link} className="text-accent hover:underline">Open</Link>
                       ) : null}
@@ -124,7 +125,7 @@ export default async function ActivityPage() {
                       <Badge tone={statusTone(job.status)} dot>{job.status.toLowerCase()}</Badge>
                     </div>
                     <p className="text-[11px] text-muted">
-                      {timeAgo(job.createdAt)}
+                      {timeAgo(job.createdAt, tz)}
                       {job.progress ? ` · ${truncate(job.progress, 70)}` : ""}
                     </p>
                     {job.status === "FAILED" && job.lastError ? (

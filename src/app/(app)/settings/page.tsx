@@ -9,7 +9,8 @@ import { microsoftConnectionState } from "@/lib/email/oauth";
 import { ensureIntegrations } from "@/lib/integrations/store";
 import { getIntegrationHealthByKey } from "@/lib/integrations/health";
 import { PERMISSIONS, ROLES, INTEGRATION_STATUS_LABELS } from "@/lib/constants";
-import { formatDateTime, timeAgo } from "@/lib/format";
+import { formatDate, formatDateInput, formatDateTime, timeAgo } from "@/lib/format";
+import { TIMEZONE_OPTIONS } from "@/lib/timezones";
 import { Badge, Button, Card, CardHeader, Notice, PageHeader, inputClass, statusTone, textareaClass } from "@/components/ui";
 import { WhatsAppConnect } from "@/components/whatsapp-connect";
 import {
@@ -66,7 +67,8 @@ export default async function SettingsPage({
     wa?: string;
   }>;
 }) {
-  await requireOwner();
+  const user = await requireOwner();
+  const tz = user.organizationTimezone;
   const flags = await searchParams;
   await ensureIntegrations();
   // Settings, Integrations and Observability all read the same health service so
@@ -134,7 +136,7 @@ export default async function SettingsPage({
       description: "Reads product lists from messages and documents and structures them. It never sets prices or approves anything.",
       status: ai.configured ? (aiIntegration?.status ?? "NEEDS_ATTENTION") : "NOT_CONFIGURED",
       detail: ai.configured
-        ? `${ai.provider} · ${ai.model}${aiCapabilityDetail}${aiIntegration?.lastSuccessAt ? ` · last checked ${timeAgo(aiIntegration.lastSuccessAt)}` : ""}`
+        ? `${ai.provider} · ${ai.model}${aiCapabilityDetail}${aiIntegration?.lastSuccessAt ? ` · last checked ${timeAgo(aiIntegration.lastSuccessAt, tz)}` : ""}`
         : (ai.reason ?? "Not configured."),
       lastCheckedAt: aiIntegration?.lastCheckedAt,
       lastError: aiIntegration?.lastError,
@@ -293,6 +295,7 @@ export default async function SettingsPage({
               status={whatsapp?.status ?? "NOT_CONFIGURED"}
               lastError={whatsapp?.lastError ?? null}
               lastCheckedAt={whatsapp?.lastCheckedAt ?? null}
+              timeZone={tz}
             />
           )}
 
@@ -335,11 +338,11 @@ export default async function SettingsPage({
               </p>
               <p>
                 <span className="text-muted">Last successful sync:</span>{" "}
-                {emailState.lastSuccessAt ? timeAgo(new Date(emailState.lastSuccessAt)) : "Never"}
+                {emailState.lastSuccessAt ? timeAgo(new Date(emailState.lastSuccessAt), tz) : "Never"}
               </p>
               <p>
                 <span className="text-muted">Last attempt:</span>{" "}
-                {emailState.lastSyncAt ? formatDateTime(new Date(emailState.lastSyncAt)) : "—"}
+                {emailState.lastSyncAt ? formatDateTime(new Date(emailState.lastSyncAt), tz) : "—"}
               </p>
               <p>
                 <span className="text-muted">Poll interval:</span> {Math.round(env.EMAIL_POLL_INTERVAL_MS / 1000)}s
@@ -371,7 +374,7 @@ export default async function SettingsPage({
                     : "Push notifications are not configured for this mailbox, so the worker polls on a schedule."}
                 </p>
                 <p className="text-[11px] text-muted">
-                  Last successful sync: {row.lastSuccessAt ? timeAgo(row.lastSuccessAt) : "never"}
+                  Last successful sync: {row.lastSuccessAt ? timeAgo(row.lastSuccessAt, tz) : "never"}
                 </p>
                 {row.lastError ? <p className="text-[11px] text-warn">{row.lastError}</p> : null}
               </div>
@@ -480,7 +483,7 @@ export default async function SettingsPage({
               </p>
               <p>
                 <span className="text-muted">Last successful sync:</span>{" "}
-                {microsoftSyncState.lastSuccessAt ? timeAgo(new Date(microsoftSyncState.lastSuccessAt)) : "Never"}
+                {microsoftSyncState.lastSuccessAt ? timeAgo(new Date(microsoftSyncState.lastSuccessAt), tz) : "Never"}
               </p>
               <p>
                 <span className="text-muted">Last error:</span> {microsoftSyncState.lastError ?? "none"}
@@ -582,7 +585,7 @@ export default async function SettingsPage({
                 <p className="text-xs text-soft">{row.detail}</p>
                 <p className="text-[11px] text-muted">{row.setup}</p>
                 <p className="text-[11px] text-muted">
-                  {row.lastCheckedAt ? `Last checked ${timeAgo(row.lastCheckedAt)}.` : "Never tested."}
+                  {row.lastCheckedAt ? `Last checked ${timeAgo(row.lastCheckedAt, tz)}.` : "Never tested."}
                 </p>
                 {row.lastError ? <p className="text-[11px] text-warn">{row.lastError}</p> : null}
               </div>
@@ -640,6 +643,16 @@ export default async function SettingsPage({
             <label className="block text-xs text-soft">
               Default currency
               <input name="defaultCurrency" defaultValue={org?.defaultCurrency ?? "AED"} maxLength={3} className={`${inputClass} mt-1`} />
+            </label>
+            <label className="block text-xs text-soft">
+              Time zone
+              <select name="timezone" defaultValue={org?.timezone ?? "Asia/Dubai"} className={`${inputClass} mt-1`}>
+                {TIMEZONE_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
             </label>
             <label className="block text-xs text-soft">
               Quotation validity (days)
@@ -914,7 +927,7 @@ export default async function SettingsPage({
                 <li key={card.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs">
                   <div>
                     <p className="font-medium text-ink">{card.provider} · {card.service} · {card.model} · {card.billingUnit}</p>
-                    <p className="text-[11px] text-muted">{Number(card.unitPrice)} {card.currency} per unit · effective {card.effectiveAt.toISOString().slice(0, 10)} · {card.sourceNote}</p>
+                    <p className="text-[11px] text-muted">{Number(card.unitPrice)} {card.currency} per unit · effective {formatDate(card.effectiveAt, tz)} · {card.sourceNote}</p>
                   </div>
                   <form action={toggleProviderRateCardAction}>
                     <input type="hidden" name="id" value={card.id} />
@@ -933,7 +946,7 @@ export default async function SettingsPage({
               <label className="block text-xs text-soft">Billing unit<select name="billingUnit" className={`${inputClass} mt-1`}>{BILLING_UNITS.map((unit) => <option key={unit} value={unit}>{unit}</option>)}</select></label>
               <label className="block text-xs text-soft">Unit price<input name="unitPrice" type="number" min={0} step="0.0000000001" required className={`${inputClass} mt-1 tabular`} /></label>
               <label className="block text-xs text-soft">Currency<input name="currency" defaultValue="USD" maxLength={3} required className={`${inputClass} mt-1`} /></label>
-              <label className="block text-xs text-soft">Effective date<input name="effectiveAt" type="date" defaultValue={new Date().toISOString().slice(0, 10)} className={`${inputClass} mt-1`} /></label>
+              <label className="block text-xs text-soft">Effective date<input name="effectiveAt" type="date" defaultValue={formatDateInput(new Date(), tz)} className={`${inputClass} mt-1`} /></label>
               <label className="block text-xs text-soft sm:col-span-4">Provider pricing URL, contract or verification note<input name="sourceNote" required className={`${inputClass} mt-1`} /></label>
               <div className="sm:col-span-4"><Button size="sm">Save rate card</Button></div>
             </form>
@@ -955,7 +968,7 @@ export default async function SettingsPage({
                     </p>
                     <p className="text-[11px] text-muted">
                       {account.email} · {account.isActive ? "active" : "inactive"}
-                      {account.lastLoginAt ? ` · last sign-in ${formatDateTime(account.lastLoginAt)}` : ""}
+                      {account.lastLoginAt ? ` · last sign-in ${formatDateTime(account.lastLoginAt, tz)}` : ""}
                     </p>
                   </div>
                   {account.role !== ROLES.OWNER ? (

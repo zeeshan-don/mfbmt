@@ -25,7 +25,8 @@ export default async function AcceptanceReviewPage({
   params: Promise<{ id: string }>;
   searchParams: Promise<{ error?: string; saved?: string; blocking?: string }>;
 }) {
-  await requireOwner();
+  const user = await requireOwner();
+  const tz = user.organizationTimezone;
   const { id } = await params;
   const flags = await searchParams;
   const review = await acceptanceReviewById(id);
@@ -46,7 +47,7 @@ export default async function AcceptanceReviewPage({
       <PageHeader
         eyebrow={`Customer acceptance · ${review.quotation.quoteNumber} v${review.quotationVersion}`}
         title={review.quotation.customerName}
-        description={`Received ${formatDateTime(review.receivedAt)}${
+        description={`Received ${formatDateTime(review.receivedAt, tz)}${
           review.fromAddress ? ` from ${review.fromAddress}` : ""
         }. The quotation sent to this customer is the only source of commercial terms.`}
         actions={
@@ -96,7 +97,7 @@ export default async function AcceptanceReviewPage({
           </p>
           <p className="mt-1 text-[12px] text-muted">
             {review.quotation.currency} {toMoneyString(review.quotation.total)} · sent{" "}
-            {formatDate(review.quotation.sentAt)}
+            {formatDate(review.quotation.sentAt, tz)}
           </p>
         </Card>
         <Card className="p-4">
@@ -280,7 +281,7 @@ export default async function AcceptanceReviewPage({
           <div className="px-4 py-3 text-sm text-soft">
             <p>
               Status: <span className="font-medium text-ink">{review.status.toLowerCase()}</span>
-              {review.reviewedAt ? ` · ${formatDateTime(review.reviewedAt)}` : ""}
+              {review.reviewedAt ? ` · ${formatDateTime(review.reviewedAt, tz)}` : ""}
             </p>
             {review.reviewNote ? <p className="mt-1 text-[12px] text-muted">{review.reviewNote}</p> : null}
             {review.salesOrder ? (

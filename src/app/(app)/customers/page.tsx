@@ -9,6 +9,7 @@ export const dynamic = "force-dynamic";
 
 export default async function CustomersPage({ searchParams }: { searchParams: Promise<{ error?: string; q?: string }> }) {
   const user = await requirePermission("quotations.view");
+  const tz = user.organizationTimezone;
   const params = await searchParams;
   const q = params.q?.trim();
   const customers = await db.customer.findMany({
@@ -44,7 +45,7 @@ export default async function CustomersPage({ searchParams }: { searchParams: Pr
                   <Td><Badge tone={customer.tier === "STRATEGIC" ? "accent" : customer.tier === "STANDARD" ? "neutral" : "ok"}>{customer.tier.toLowerCase()}</Badge></Td>
                   <Td align="right"><span className="tabular text-xs text-soft">{customer._count.enquiries}</span></Td>
                   <Td align="right"><span className="tabular text-xs text-soft">{customer._count.quotations}</span></Td>
-                  <Td><span className="text-xs text-muted">{formatDate(customer.createdAt)}</span></Td>
+                  <Td><span className="text-xs text-muted">{formatDate(customer.createdAt, tz)}</span></Td>
                 </tr>
               ))}
             </tbody>

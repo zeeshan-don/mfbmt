@@ -156,7 +156,8 @@ export default async function SupplierRepliesPage({
 }: {
   searchParams: Promise<{ error?: string; saved?: string }>;
 }) {
-  await requireOwner();
+  const user = await requireOwner();
+  const tz = user.organizationTimezone;
   const flags = await searchParams;
 
   const replies = await db.supplierEmailReply.findMany({
@@ -294,7 +295,7 @@ export default async function SupplierRepliesPage({
               <Card key={reply.id}>
                 <CardHeader
                   title={reply.subject || "(no subject)"}
-                  description={`${reply.supplier?.name ?? reply.fromName ?? "Unknown sender"} · ${reply.fromAddress} · ${formatDateTime(reply.receivedAt)}`}
+                  description={`${reply.supplier?.name ?? reply.fromName ?? "Unknown sender"} · ${reply.fromAddress} · ${formatDateTime(reply.receivedAt, tz)}`}
                   action={
                     <div className="flex flex-wrap items-center justify-end gap-1.5">
                       <Badge tone={reply.matchingStatus === "MATCHED" ? "ok" : "warn"}>

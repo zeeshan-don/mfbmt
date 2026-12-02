@@ -2,8 +2,7 @@ import { test, expect, type Page } from "@playwright/test";
 import { execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { db } from "../../src/lib/db";
-import { requireE2eDatabaseUrl } from "./e2e-database";
+import { applyE2eDatabaseTarget } from "./e2e-database";
 
 /**
  * Part 3 of the live acceptance run: the owner's daily workflow.
@@ -24,6 +23,7 @@ fs.mkdirSync(EVIDENCE, { recursive: true });
 type QueueItem = { title: string; priority: string; detail: string; action: string; href: string };
 
 const QUEUE_SECTION = 'section[aria-labelledby="next-actions-heading"]';
+let db: typeof import("../../src/lib/db").db;
 
 test.beforeEach(({}, testInfo) => {
   // The queue is verified on the desktop project; the mobile project has its own
@@ -31,18 +31,14 @@ test.beforeEach(({}, testInfo) => {
   test.skip(testInfo.project.name === "mobile", "owner queue is exercised in the desktop project");
 });
 
-test.beforeAll(() => {
+test.beforeAll(async () => {
+  applyE2eDatabaseTarget();
+  ({ db } = await import("../../src/lib/db"));
   fs.mkdirSync(EVIDENCE, { recursive: true });
-  // Dedicated, isolated fixture data for this browser run. The database is
-  // resolved here, not inherited: a missing TEST_E2E_DATABASE_URL fails before
-  // the child process can touch whatever `.env` DATABASE_URL points at.
-  const e2eDatabaseUrl = requireE2eDatabaseUrl();
   execSync("npx tsx tests/e2e/seed-fixture.ts", {
     stdio: "inherit",
-    shell: true,
-    env: { ...process.env, DATABASE_URL: e2eDatabaseUrl },
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  } as any);
+    env: { ...process.env, DATABASE_URL: undefined },
+  });
 });
 
 test.afterAll(async () => {

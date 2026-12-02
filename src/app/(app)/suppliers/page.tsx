@@ -15,6 +15,7 @@ export default async function SuppliersPage({
   searchParams: Promise<{ q?: string; saved?: string; error?: string; imported?: string; skipped?: string }>;
 }) {
   const user =  await requirePermission("suppliers.view");
+  const tz = user.organizationTimezone;
   const params = await searchParams;
   const query = params.q?.trim();
   const isOwner = user.role === "OWNER";
@@ -103,7 +104,7 @@ export default async function SuppliersPage({
                     </span>
                   </Td>
                   <Td><Badge tone={statusTone(supplier.status)}>{supplier.status.toLowerCase()}</Badge></Td>
-                  <Td><span className="text-xs text-soft">{supplier.lastVerifiedAt ? timeAgo(supplier.lastVerifiedAt) : "Never"}</span></Td>
+                  <Td><span className="text-xs text-soft">{supplier.lastVerifiedAt ? timeAgo(supplier.lastVerifiedAt, tz) : "Never"}</span></Td>
                 </tr>
               ))}
             </tbody>

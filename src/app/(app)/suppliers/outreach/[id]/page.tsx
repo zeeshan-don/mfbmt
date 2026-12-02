@@ -16,7 +16,8 @@ export default async function SupplierDraftReviewPage({
   params: Promise<{ id: string }>;
   searchParams: Promise<{ saved?: string; error?: string }>;
 }) {
-  await requireOwner();
+  const user = await requireOwner();
+  const tz = user.organizationTimezone;
   const { id } = await params;
   const flags = await searchParams;
 
@@ -110,7 +111,7 @@ export default async function SupplierDraftReviewPage({
       <Card>
         <CardHeader
           title="Supplier-facing message"
-          description={`To ${quote.supplier.email ?? quote.supplier.whatsapp ?? "the supplier"} · created ${formatDateTime(quote.createdAt)}`}
+          description={`To ${quote.supplier.email ?? quote.supplier.whatsapp ?? "the supplier"} · created ${formatDateTime(quote.createdAt, tz)}`}
           action={<Badge tone={errors.length > 0 ? "danger" : "ok"}>{errors.length > 0 ? "Blocked" : "Ready"}</Badge>}
         />
         <form action={updateSupplierDraftAction} className="space-y-3 px-4 py-4">

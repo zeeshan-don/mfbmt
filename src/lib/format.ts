@@ -1,10 +1,15 @@
+import { resolveTimezone } from "./timezones";
+
 // Business dates are shown in the company's time zone, not the server's (UTC in production).
 const DISPLAY_TZ = process.env.BUSINESS_TIMEZONE || "Asia/Dubai";
 
-function withTimeZone<T extends Intl.DateTimeFormatOptions>(options: T): T & { timeZone?: string } {
+function withTimeZone<T extends Intl.DateTimeFormatOptions>(options: T, timeZone?: string): T & { timeZone?: string } {
+  // An explicit workspace zone is limited to the supported business zones; the
+  // deployment-wide BUSINESS_TIMEZONE keeps accepting any IANA zone.
+  const zone = timeZone ? resolveTimezone(timeZone) : DISPLAY_TZ;
   try {
-    new Intl.DateTimeFormat("en-GB", { timeZone: DISPLAY_TZ });
-    return { ...options, timeZone: DISPLAY_TZ };
+    new Intl.DateTimeFormat("en-GB", { timeZone: zone });
+    return { ...options, timeZone: zone };
   } catch {
     return options;
   }
@@ -24,13 +29,13 @@ export function formatQty(value: number | null | undefined, unit = "pcs"): strin
   return `${formatted} ${unit}`;
 }
 
-export function formatDate(value: Date | string | null | undefined): string {
+export function formatDate(value: Date | string | null | undefined, timeZone?: string): string {
   if (!value) return "—";
   const date = typeof value === "string" ? new Date(value) : value;
-  return date.toLocaleDateString("en-GB", withTimeZone({ day: "2-digit", month: "short", year: "numeric" }));
+  return date.toLocaleDateString("en-GB", withTimeZone({ day: "2-digit", month: "short", year: "numeric" }, timeZone));
 }
 
-export function formatDateTime(value: Date | string | null | undefined): string {
+export function formatDateTime(value: Date | string | null | undefined, timeZone?: string): string {
   if (!value) return "—";
   const date = typeof value === "string" ? new Date(value) : value;
   return date.toLocaleString("en-GB", withTimeZone({
@@ -38,10 +43,24 @@ export function formatDateTime(value: Date | string | null | undefined): string 
     month: "short",
     hour: "2-digit",
     minute: "2-digit",
-  }));
+  }, timeZone));
 }
 
-export function timeAgo(value: Date | string | null | undefined): string {
+/** `yyyy-mm-dd` in the workspace zone, for <input type="date"> defaults. */
+export function formatDateInput(value: Date | string | null | undefined, timeZone?: string): string {
+  if (!value) return "";
+  const date = typeof value === "string" ? new Date(value) : value;
+  return date.toLocaleDateString("en-CA", withTimeZone({ year: "numeric", month: "2-digit", day: "2-digit" }, timeZone));
+}
+
+/** Time of day in the business time zone, for live status lines. */
+export function formatTime(value: Date | string | null | undefined, timeZone?: string): string {
+  if (!value) return "—";
+  const date = typeof value === "string" ? new Date(value) : value;
+  return date.toLocaleTimeString("en-GB", withTimeZone({ hour: "2-digit", minute: "2-digit" }, timeZone));
+}
+
+export function timeAgo(value: Date | string | null | undefined, timeZone?: string): string {
   if (!value) return "—";
   const date = typeof value === "string" ? new Date(value) : value;
   const diff = Date.now() - date.getTime();
@@ -52,7 +71,7 @@ export function timeAgo(value: Date | string | null | undefined): string {
   if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
   const days = Math.floor(hours / 24);
   if (days < 30) return `${days} day${days === 1 ? "" : "s"} ago`;
-  return formatDate(date);
+  return formatDate(date, timeZone);
 }
 
 export function truncate(text: string, max = 110): string {

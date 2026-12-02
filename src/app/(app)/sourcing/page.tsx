@@ -15,6 +15,7 @@ export default async function SourcingPage({
   searchParams: Promise<{ tab?: string }>;
 }) {
   const user = await requirePermission("sourcing.view");
+  const tz = user.organizationTimezone;
   const canViewCosts = canSeeSupplierCosts(user);
   const { tab } = await searchParams;
 
@@ -107,7 +108,7 @@ export default async function SourcingPage({
                         </Td>
                       ) : null}
                       <Td>
-                        <span className="text-xs text-soft">{timeAgo(quote.respondedAt ?? quote.sentAt ?? quote.createdAt)}</span>
+                        <span className="text-xs text-soft">{timeAgo(quote.respondedAt ?? quote.sentAt ?? quote.createdAt, tz)}</span>
                       </Td>
                     </tr>
                   );
@@ -195,7 +196,7 @@ export default async function SourcingPage({
                     </Td>
                     <Td>
                       <span className="text-xs text-soft">
-                        {item.searchSessions[0] ? timeAgo(item.searchSessions[0].startedAt) : "Not searched"}
+                        {item.searchSessions[0] ? timeAgo(item.searchSessions[0].startedAt, tz) : "Not searched"}
                       </span>
                     </Td>
                   </tr>

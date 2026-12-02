@@ -1,37 +1,43 @@
 import { defineConfig, devices } from "@playwright/test";
-import { writeSuiteTarget } from "./target-safety";
+import { describeE2eDatabase, requireE2eDatabaseUrl } from "./e2e-database";
 
-const PORT = process.env.PORT ?? 3100;
+const configuredPort = process.env.PORT ?? "3100";
+if (!/^\d{1,5}$/.test(configuredPort) || Number(configuredPort) < 1 || Number(configuredPort) > 65535) {
+  throw new Error("PORT must be a valid TCP port for the isolated acceptance server.");
+}
+const PORT = Number(configuredPort);
+const TARGET_URL = `http://127.0.0.1:${PORT}`;
+for (const target of [process.env.TARGET_URL, process.env.PLAYWRIGHT_BASE_URL]) {
+  if (target?.trim() && target.trim().replace(/\/+$/, "") !== TARGET_URL) {
+    throw new Error("The write-capable Playwright suite must use its own isolated local server.");
+  }
+}
 
-/**
- * The write-capable acceptance suite.
- *
- * It signs in, approves quotations, creates enquiries and seeds fixtures. It
- * therefore must never default to the production origin: the default is the
- * local dev server, and an explicit TARGET_URL that resolves to a production
- * host is refused. Production gets its own read-only smoke config
- * (`playwright.smoke.config.ts`).
- */
-const TARGET_URL = writeSuiteTarget(process.env.TARGET_URL, `http://127.0.0.1:${PORT}`);
+const databaseUrl = requireE2eDatabaseUrl();
+const database = describeE2eDatabase(databaseUrl);
+if (!database || !["127.0.0.1", "localhost"].includes(database.host)) {
+  throw new Error("TEST_E2E_DATABASE_URL must point to an isolated local database.");
+}
 
-/**
- * This config lives inside `tests/e2e`, and Playwright resolves `testDir`
- * relative to the config file. `testDir: "."` therefore means `tests/e2e`,
- * which is where the spec files are; `"./tests/e2e"` would resolve to the
- * nonexistent `tests/e2e/tests/e2e` and match zero tests.
- */
+(process.env as Record<string, string>).NODE_ENV = "test";
+process.env.E2E_RUN_ID ??= new Date().toISOString().replace(/[:.]/g, "-");
 
-/**
- * The dev server started below must never inherit the application's
- * DATABASE_URL: on developer machines that value is the production Neon
- * database. Only an explicitly supplied E2E database is accepted, and the
- * server is refused when it is missing.
- */
-const E2E_DATABASE_URL = (process.env.TEST_E2E_DATABASE_URL ?? "").trim();
-const MISSING_E2E_DATABASE =
-  "console.error('TEST_E2E_DATABASE_URL is required to start the E2E dev server. " +
-  "Refusing to fall back to DATABASE_URL. Run `npx tsx tests/e2e/prepare.ts` against an isolated database first.');" +
-  "process.exit(1);";
+const offlineProviders = {
+  AI_PROVIDER: "none",
+  AI_API_KEY: "",
+  WEB_SEARCH_PROVIDER: "none",
+  TAVILY_API_KEY: "",
+  SERPER_API_KEY: "",
+  BRAVE_SEARCH_API_KEY: "",
+  EMAIL_INTAKE_PROVIDER: "none",
+  EXCHANGE_RATE_PROVIDER: "none",
+  STORAGE_DRIVER: "local",
+  STORAGE_ROOT: "./tmp-verify/e2e-storage",
+  QSTASH_TOKEN: "",
+  PUSHER_APP_ID: "",
+  NEXT_PUBLIC_PUSHER_KEY: "",
+  NEXT_PUBLIC_PUSHER_CLUSTER: "",
+};
 
 export default defineConfig({
   testDir: ".",
@@ -50,26 +56,25 @@ export default defineConfig({
   ],
   use: {
     baseURL: TARGET_URL,
+    ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}),
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
   },
-  webServer: process.env.PLAYWRIGHT_BASE_URL
-    ? undefined
-    : {
-        command: E2E_DATABASE_URL
-          ? `npm run dev -- -p ${PORT}`
-          : `node -e ${JSON.stringify(MISSING_E2E_DATABASE)}`,
-        url: `http://127.0.0.1:${PORT}/login`,
-        reuseExistingServer: false,
-        timeout: 180_000,
-        env: {
-          ...process.env,
-          ...(E2E_DATABASE_URL ? { DATABASE_URL: E2E_DATABASE_URL } : {}),
-          NODE_ENV: "development",
-          DEMO_MODE: "true",
-          SEED_DEMO_DATA: "true",
-          E2E_OUTBOUND_MODE: "deny",
-          E2E_OUTBOUND_ALLOWLIST: "",
-        },
-      },
+  webServer: {
+    command: `npm run dev -- --hostname 127.0.0.1 -p ${PORT}`,
+    url: `${TARGET_URL}/login`,
+    reuseExistingServer: false,
+    timeout: 180_000,
+    env: {
+      ...offlineProviders,
+      DATABASE_URL: databaseUrl,
+      APP_URL: TARGET_URL,
+      VERCEL_ENV: "",
+      NODE_ENV: "development",
+      DEMO_MODE: "true",
+      SEED_DEMO_DATA: "true",
+      E2E_OUTBOUND_MODE: "deny",
+      E2E_OUTBOUND_ALLOWLIST: "",
+    },
+  },
 });
