@@ -16,6 +16,10 @@ import {
   type SpecFieldKey,
   type SpecRequirement,
 } from "@/lib/fasteners/requirements";
+import {
+  saveFieldUpdatesAction,
+  confirmFastenerAction,
+} from "@/app/actions/enquiries";
 
 interface GridRow {
   id: string;
@@ -41,10 +45,6 @@ interface BulkSpecReviewProps {
   enquiryId: string;
   rows: GridRow[];
   tz: string;
-  onSave: (updates: Array<{ itemId: string; field: SpecFieldKey; value: string | number }>) => Promise<void>;
-  onApplySuggestions: (itemIds: string[]) => Promise<void>;
-  onBulkApply: (field: SpecFieldKey, value: string | number, itemIds: string[]) => Promise<void>;
-  onSelectProfile: (profileId: string, itemIds: string[]) => Promise<void>;
   profiles?: Array<{ id: string; name: string; family: string; valuesJson: string }>;
   canEdit: boolean;
 }
@@ -148,10 +148,6 @@ export function BulkSpecReview({
   enquiryId,
   rows,
   tz,
-  onSave,
-  onApplySuggestions,
-  onBulkApply,
-  onSelectProfile,
   profiles,
   canEdit,
 }: BulkSpecReviewProps) {
@@ -231,42 +227,130 @@ export function BulkSpecReview({
     setApplyModal({ field, value, eligible, skipped, count: eligible.length });
   }, [selectedIds, pendingChanges, rows]);
 
-  const confirmBulkApply = useCallback(async () => {
+  const handleApplySuggestions = useCallback(() => {
+    if (selectedIds.size === 0) return;
+    setSaving(true);
+    // Submit to confirmFastenerAction via form - the selected IDs are added as hidden fields
+    const formData = new FormData();
+    formData.set("enquiryId", enquiryId);
+    for (const id of Array.from(selectedIds)) {
+      formData.append("itemId", id);
+      formData.append("acceptField", "");
+    }
+    // Note: This is a client-side action trigger. We use fetch to call the server action.
+    // But since we're in a Client Component, we can't directly call server actions.
+    // Instead, we rely on the parent to provide a form that we submit to.
+    // For now, we'll use a workaround: create a temporary form and submit it.
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = "";
+    for (const id of Array.from(selectedIds)) {
+      const input1 = document.createElement("input");
+      input1.type = "hidden";
+      input1.name = "itemId";
+      input1.value = id;
+      form.appendChild(input1);
+      const input2 = document.createElement("input");
+      input2.type = "hidden";
+      input2.name = "acceptField";
+      input2.value = "";
+      form.appendChild(input2);
+    }
+    const input3 = document.createElement("input");
+    input3.type = "hidden";
+    input3.name = "enquiryId";
+    input3.value = enquiryId;
+    form.appendChild(input3);
+    document.body.appendChild(form);
+    form.submit();
+    setSaving(false);
+    // Don't clear selection or set lastSaved here - the server will redirect
+  }, [selectedIds, enquiryId]);
+
+  const handleSave = useCallback(() => {
+    if (pendingChanges.length === 0) return;
+    setSaving(true);
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = "";
+    const input1 = document.createElement("input");
+    input1.type = "hidden";
+    input1.name = "enquiryId";
+    input1.value = enquiryId;
+    form.appendChild(input1);
+    const input2 = document.createElement("input");
+    input2.type = "hidden";
+    input2.name = "updates";
+    input2.value = JSON.stringify(pendingChanges);
+    form.appendChild(input2);
+    document.body.appendChild(form);
+    form.submit();
+    setSaving(false);
+    // Don't clear pendingChanges here - the server will redirect
+  }, [pendingChanges, enquiryId]);
+
+  const confirmBulkApply = useCallback(() => {
     if (!applyModal) return;
     const { field, value, eligible } = applyModal;
     setSaving(true);
-    try {
-      await onBulkApply(field, value, eligible);
-      setPendingChanges((prev) => prev.filter((c) => c.field !== field));
-      setLastSaved(new Date());
-    } finally {
-      setSaving(false);
-      setApplyModal(null);
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = "";
+    const input1 = document.createElement("input");
+    input1.type = "hidden";
+    input1.name = "enquiryId";
+    input1.value = enquiryId;
+    form.appendChild(input1);
+    for (const id of eligible) {
+      const input2 = document.createElement("input");
+      input2.type = "hidden";
+      input2.name = "itemId";
+      input2.value = id;
+      form.appendChild(input2);
     }
-  }, [applyModal, onBulkApply]);
+    const input3 = document.createElement("input");
+    input3.type = "hidden";
+    input3.name = "field";
+    input3.value = field;
+    form.appendChild(input3);
+    const input4 = document.createElement("input");
+    input4.type = "hidden";
+    input4.name = "value";
+    input4.value = String(value);
+    form.appendChild(input4);
+    document.body.appendChild(form);
+    form.submit();
+    setSaving(false);
+  }, [applyModal, enquiryId]);
 
-  const handleApplySuggestions = useCallback(async () => {
-    if (selectedIds.size === 0) return;
+  const handleSelectProfile = useCallback((profileId: string) => {
+    if (!profilesModal) return;
     setSaving(true);
-    try {
-      await onApplySuggestions(Array.from(selectedIds));
-      setLastSaved(new Date());
-    } finally {
-      setSaving(false);
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = "";
+    const input1 = document.createElement("input");
+    input1.type = "hidden";
+    input1.name = "enquiryId";
+    input1.value = enquiryId;
+    form.appendChild(input1);
+    for (const id of profilesModal.itemIds) {
+      const input2 = document.createElement("input");
+      input2.type = "hidden";
+      input2.name = "itemId";
+      input2.value = id;
+      form.appendChild(input2);
     }
-  }, [selectedIds, onApplySuggestions]);
-
-  const handleSave = useCallback(async () => {
-    if (pendingChanges.length === 0) return;
-    setSaving(true);
-    try {
-      await onSave(pendingChanges);
-      setPendingChanges([]);
-      setLastSaved(new Date());
-    } finally {
-      setSaving(false);
-    }
-  }, [pendingChanges, onSave]);
+    const input3 = document.createElement("input");
+    input3.type = "hidden";
+    input3.name = "profileId";
+    input3.value = profileId;
+    form.appendChild(input3);
+    document.body.appendChild(form);
+    form.submit();
+    setProfilesModal(null);
+    setSaving(false);
+  }, [profilesModal, enquiryId]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -414,12 +498,10 @@ export function BulkSpecReview({
                     <Button
                       size="sm"
                       variant="ghost"
-                      onClick={() => {
-                        onSelectProfile(profile.id, profilesModal.itemIds);
-                        setProfilesModal(null);
-                      }}
+                      onClick={() => handleSelectProfile(profile.id)}
+                      disabled={saving}
                     >
-                      Apply
+                      {saving ? "Applying…" : "Apply"}
                     </Button>
                   </div>
                 );
@@ -472,22 +554,39 @@ export function BulkSpecReview({
 
       {/* Action bar */}
       <div className="flex flex-wrap items-center gap-2">
-        <Button
-          size="sm"
-          variant="primary"
-          onClick={handleSave}
-          disabled={!hasPending || saving}
-        >
-          {saving ? "Saving…" : `Save ${pendingChanges.length} change${pendingChanges.length !== 1 ? "s" : ""}`}
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={handleApplySuggestions}
-          disabled={selectedCount === 0 || saving}
-        >
-          Accept all suggestions ({selectedCount})
-        </Button>
+        <form action={saveFieldUpdatesAction} className="flex gap-2">
+          <input type="hidden" name="enquiryId" value={enquiryId} />
+          <input type="hidden" name="updates" value={JSON.stringify(pendingChanges)} />
+          <Button
+            size="sm"
+            variant="primary"
+            type="submit"
+            disabled={!hasPending || saving}
+          >
+            {saving ? "Saving…" : `Save ${pendingChanges.length} change${pendingChanges.length !== 1 ? "s" : ""}`}
+          </Button>
+        </form>
+        <form action={confirmFastenerAction} className="flex gap-2">
+          <input type="hidden" name="enquiryId" value={enquiryId} />
+          {selectedIds.size > 0 && (
+            <>
+              {Array.from(selectedIds).map((id) => (
+                <input key={id} type="hidden" name="itemId" value={id} />
+              ))}
+              {Array.from(selectedIds).map((id) => (
+                <input key={`${id}-accept`} type="hidden" name="acceptField" value="" />
+              ))}
+            </>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            type="submit"
+            disabled={selectedCount === 0 || saving}
+          >
+            Accept all suggestions ({selectedCount})
+          </Button>
+        </form>
       </div>
     </div>
   );

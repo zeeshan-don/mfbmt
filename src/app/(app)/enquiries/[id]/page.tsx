@@ -687,34 +687,6 @@ export default async function EnquiryDetailPage({
                 })}
                 tz={tz}
                 canEdit={user.role === "OWNER" || user.role === "STAFF"}
-                onSave={async (updates) => {
-                  const formData = new FormData();
-                  formData.set("enquiryId", enquiry.id);
-                  formData.set("updates", JSON.stringify(updates));
-                  await saveFieldUpdatesAction(formData);
-                }}
-                onApplySuggestions={async (itemIds) => {
-                  const formData = new FormData();
-                  formData.set("enquiryId", enquiry.id);
-                  for (const id of itemIds) formData.append("itemId", id);
-                  for (const id of itemIds) formData.append("acceptField", "");
-                  await confirmFastenerAction(formData);
-                }}
-                onBulkApply={async (field, value, itemIds) => {
-                  const formData = new FormData();
-                  formData.set("enquiryId", enquiry.id);
-                  for (const id of itemIds) formData.append("itemId", id);
-                  formData.set("field", field);
-                  formData.set("value", String(value));
-                  await bulkApplyAction(formData);
-                }}
-                onSelectProfile={async (profileId, itemIds) => {
-                  const formData = new FormData();
-                  formData.set("enquiryId", enquiry.id);
-                  for (const id of itemIds) formData.append("itemId", id);
-                  formData.set("profileId", profileId);
-                  await applyProfileAction(formData);
-                }}
                 profiles={profiles}
               />
             </Card>
