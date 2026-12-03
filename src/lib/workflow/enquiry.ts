@@ -651,8 +651,15 @@ export async function extractEnquiryById(
   });
 
   if (enquiry.items.length > 0 && newlyExtractedDocs.length === 0 && !options.forceDocumentProcessing) {
-    for (const item of enquiry.items) {
-      if (item.inventoryStatus === "UNCHECKED") await applyInventoryCheck(item.id);
+    // Inventory checks were deferred to CHECK_INVENTORY_BATCH. Only re-queue
+    // the batch if there are items that have not been checked yet.
+    const uncheckedIds = enquiry.items.filter((item) => item.inventoryStatus === "UNCHECKED").map((item) => item.id);
+    if (uncheckedIds.length > 0) {
+      await enqueueJob({
+        type: JOB_TYPES.CHECK_INVENTORY_BATCH,
+        payload: { enquiryId: enquiry.id, itemIds: uncheckedIds },
+        idempotencyKey: `inventory-batch:${enquiry.id}`,
+      });
     }
     const refreshed = await db.enquiryItem.findMany({ where: { enquiryId: enquiry.id } });
     // Missing attributes are shown on the individual line, so they no longer
@@ -762,12 +769,11 @@ export async function extractEnquiryById(
     ),
   );
   let lineNo = await db.enquiryItem.count({ where: { enquiryId: enquiry.id } }).then((count) => count + 1);
-  let addedItems = 0;
+  const createdIds: string[] = [];
   for (const item of extraction.items) {
     const key = itemDedupeKey(item);
     if (existingKeys.has(key)) continue;
     existingKeys.add(key);
-    addedItems += 1;
     const created = await db.enquiryItem.create({
       data: {
         enquiryId: enquiry.id,
@@ -815,9 +821,10 @@ export async function extractEnquiryById(
         propertyClass: item.fastenerSpec?.propertyClass ?? null,
         finish: item.fastenerSpec?.finish ?? null,
         specSource: "EXTRACTED",
+        inventoryStatus: "UNCHECKED",
       },
     });
-    await applyInventoryCheck(created.id);
+    createdIds.push(created.id);
   }
   await writeAudit({
     action: "enquiry.items_extracted",
@@ -826,8 +833,8 @@ export async function extractEnquiryById(
     actorLabel: extraction.source === "ai" ? "ai" : "rule-parser",
     meta: {
       candidates: extraction.items.length,
-      added: addedItems,
-      duplicatesSkipped: extraction.items.length - addedItems,
+      added: createdIds.length,
+      duplicatesSkipped: extraction.items.length - createdIds.length,
       source: extraction.source,
       vision: extraction.vision ?? null,
     },
@@ -919,6 +926,17 @@ export async function extractEnquiryById(
     },
   });
 
+  // Defer inventory checks to a separate batch job so extraction is not
+  // blocked by sequential per-item stock lookups. The batch job runs them in
+  // parallel with a controlled concurrency ceiling.
+  if (createdIds.length > 0) {
+    await enqueueJob({
+      type: JOB_TYPES.CHECK_INVENTORY_BATCH,
+      payload: { enquiryId: enquiry.id, itemIds: createdIds },
+      idempotencyKey: `inventory-batch:${enquiry.id}`,
+    });
+  }
+
   let sourcingSlots = limits.maxItemsPerEnquiry;
   let cappedItems = 0;
   for (const item of items) {
@@ -971,7 +989,10 @@ export async function extractEnquiryById(
   return { items: items.length, requiresReview };
 }
 
-/** Manual re-run of the inventory comparison for every line. */
+/** Manual re-run of the inventory comparison for every line. Kept sequential so
+ * the caller (a manual admin action) sees clear progress. For automatic flows,
+ * use CHECK_INVENTORY_BATCH instead.
+ */
 export async function checkEnquiryInventory(enquiryId: string) {
   const items = await db.enquiryItem.findMany({ where: { enquiryId } });
   for (const item of items) {

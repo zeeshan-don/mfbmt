@@ -9,6 +9,8 @@ import { sendSupplierQuoteRequest, sendSupplierReminder } from "./supplierQuotes
 import { JOB_TYPES } from "../constants";
 import { runWithTenant } from "../tenant";
 import { recoverStaleOutboundClaims } from "../outbound/messages";
+import { applyInventoryCheck } from "../inventory/check";
+import { env } from "../env";
 import { broadcastOrgRefresh } from "../realtime";
 
 /**
@@ -80,6 +82,16 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
       if (!payload.enquiryId) throw new Error("Missing enquiryId");
       const count = await checkEnquiryInventory(payload.enquiryId);
       return { ok: true, message: `Stock checked for ${count} line${count === 1 ? "" : "s"}` };
+    }
+    case JOB_TYPES.CHECK_INVENTORY_BATCH: {
+      if (!payload.enquiryId || !payload.itemIds || !Array.isArray(payload.itemIds)) {
+        throw new Error("Missing enquiryId or itemIds");
+      }
+      const result = await checkInventoryBatch(payload.itemIds);
+      return {
+        ok: true,
+        message: `Inventory checked for ${result.checked} item${result.checked === 1 ? "" : "s"}; ${result.failed} failed`,
+      };
     }
     case JOB_TYPES.RUN_SOURCING: {
       if (!payload.enquiryItemId) throw new Error("Missing enquiryItemId");
@@ -231,4 +243,36 @@ export async function runNextJob(workerId: string, scope?: JobScope): Promise<Jo
   // tabs to re-render, regardless of whether this attempt succeeded or failed.
   await broadcastOrgRefresh(job.organizationId, "job");
   return { ran: true, jobId: job.id, outcome };
+}
+
+/**
+ * Checks inventory for multiple enquiry items in parallel with a controlled
+ * concurrency ceiling. Each item is independent, so they can run concurrently,
+ * but unbounded parallelism would saturate the database connection pool.
+ */
+export async function checkInventoryBatch(itemIds: string[]): Promise<{ checked: number; failed: number }> {
+  if (itemIds.length === 0) return { checked: 0, failed: 0 };
+  const concurrency = Math.max(1, Math.min(env.INVENTORY_BATCH_CONCURRENCY ?? 5, 20));
+  let checked = 0;
+  let failed = 0;
+  const results = new Array<{ ok: boolean }>(itemIds.length);
+  for (let i = 0; i < itemIds.length; i += concurrency) {
+    const chunk = itemIds.slice(i, i + concurrency);
+    const promises = chunk.map(async (itemId, idx) => {
+      const slot = i + idx;
+      try {
+        await applyInventoryCheck(itemId);
+        results[slot] = { ok: true };
+      } catch (error) {
+        results[slot] = { ok: false };
+        console.error(`[inventory-batch] failed to check item ${itemId}:`, error instanceof Error ? error.message : error);
+      }
+    });
+    await Promise.all(promises);
+  }
+  for (const r of results) {
+    if (r.ok) checked += 1;
+    else failed += 1;
+  }
+  return { checked, failed };
 }
