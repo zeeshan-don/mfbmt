@@ -50,6 +50,8 @@ export type AIResult<T> =
       error: string;
       notConfigured?: boolean;
       budgetBlocked?: boolean;
+      providerStatus?: number;
+      invalidOutput?: boolean;
       /** True when the provider stopped at the token limit (`finish_reason=length`). */
       truncated?: boolean;
     };
@@ -65,6 +67,7 @@ type ChatOptions = {
   images?: string[];
   /** Per-call request timeout. Vision reads need longer than text calls. */
   timeoutMs?: number;
+  signal?: AbortSignal;
   /**
    * OpenAI-compatible reasoning effort. Gemini 3 models always think; on a
    * transcription task `low` keeps thought tokens from crowding the JSON.
@@ -94,6 +97,8 @@ function stripFences(content: string): string {
 }
 
 export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions, schema: S): Promise<AIResult<z.infer<S>>> {
+  const timeoutResult = { ok: false, error: "AI request timed out." } as const;
+  if (options.signal?.aborted) return timeoutResult;
   const status = aiStatus();
   if (!status.configured) {
     return { ok: false, notConfigured: true, error: status.reason ?? "AI is not configured." };
@@ -102,6 +107,7 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
   // Budget is deterministic: provider token cost is recorded from usage, and a
   // reached budget degrades to the rules parser instead of spending more.
   const budget = await aiBudgetStatus().catch(() => null);
+  if (options.signal?.aborted) return timeoutResult;
   if (budget && !budget.allowed) {
     return {
       ok: false,
@@ -112,6 +118,7 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? env.AI_REQUEST_TIMEOUT_MS);
+  const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
   const attemptReservations = new Map<Response, string>();
   let attempt = 0;
   try {
@@ -169,7 +176,7 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
           Authorization: `Bearer ${env.AI_API_KEY}`,
         },
         body: JSON.stringify(buildBody(includeResponseFormat)),
-        signal: controller.signal,
+        signal,
       });
       if (reservationId) attemptReservations.set(response, reservationId);
       return response;
@@ -219,22 +226,22 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
       response = await doFetch(false, retryReservation);
     } else {
       await settleResponse(response);
-      return { ok: false, error: providerFailure(response.status, peek, response.headers.get("retry-after")) };
+      return { ok: false, providerStatus: response.status, error: providerFailure(response.status, peek, response.headers.get("retry-after")) };
     }
   }
 
   // A provider 5xx/429 is worth one retry: the first attempt may be rejected
   // before any tokens are produced. The abort signal still bounds the call.
-  if (!response.ok && [429, 500, 502, 503, 504].includes(response.status) && !controller.signal.aborted) {
+  if (!response.ok && [429, 500, 502, 503, 504].includes(response.status) && !signal.aborted) {
     await settleResponse(response);
     await new Promise((resolve) => setTimeout(resolve, 1_200));
-    if (!controller.signal.aborted) response = await doFetch(true);
+    if (!signal.aborted) response = await doFetch(true);
   }
 
   if (!response.ok) {
     const detail = await response.text().catch(() => "");
     await settleResponse(response);
-    return { ok: false, error: providerFailure(response.status, detail, response.headers.get("retry-after")) };
+    return { ok: false, providerStatus: response.status, error: providerFailure(response.status, detail, response.headers.get("retry-after")) };
   }
 
     const payload = (await response.json()) as {
@@ -259,6 +266,7 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
     } catch {
       return {
         ok: false,
+        invalidOutput: true,
         truncated: finishReason === "length",
         error:
           finishReason === "length"
@@ -283,6 +291,7 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
       });
       return {
         ok: false,
+        invalidOutput: true,
         truncated: finishReason === "length",
         error: `AI response did not match the required structure (${issues.slice(0, 4).join("; ")}).`,
       };
@@ -320,7 +329,7 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
     if (error instanceof ResearchBudgetBlockedError) {
       return { ok: false, budgetBlocked: true, error: error.reason };
     }
-    return { ok: false, error: controller.signal.aborted ? "AI request timed out." : "The AI request failed." };
+    return signal.aborted ? timeoutResult : { ok: false, error: "The AI request failed." };
   } finally {
     // JSON/schema failures after a provider response still retain a
     // conservative settled amount rather than leaking a live reservation.

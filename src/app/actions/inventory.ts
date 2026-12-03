@@ -147,6 +147,7 @@ export async function previewCatalogueImportAction(formData: FormData) {
       { industrial: true },
     );
     const products = catalogueProductsFromItems(extraction.items, extraction.extraction.catalogEntries);
+    if (products.length === 0 && extraction.vision?.error) throw new Error(extraction.vision.error);
     const token = `catalogue:${Date.now().toString(36)}`;
     await setSettingJson(token, {
       filename: file.name,

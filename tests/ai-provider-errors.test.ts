@@ -62,6 +62,7 @@ it("keeps only allowlisted metadata from a provider error", async () => {
   vi.stubGlobal("fetch", fetchProvider);
   await expect(completeJson(request, z.object({}))).resolves.toEqual({
     ok: false,
+    providerStatus: 429,
     error: 'AI provider returned 429. {"retryAfterSeconds":15,"code":429,"status":"RESOURCE_EXHAUSTED"}',
   });
   expect(fetchProvider).toHaveBeenCalledTimes(1);

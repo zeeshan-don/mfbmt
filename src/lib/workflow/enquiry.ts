@@ -854,6 +854,7 @@ export async function extractEnquiryById(
   const imageCount = documents.reduce((sum, doc) => sum + (doc.images?.length ?? 0), 0);
   const visionVerified = extraction.source === "ai" && extraction.vision?.succeeded === true;
   const incompleteVision = Boolean(extraction.vision?.attempted && extraction.extraction.unreadableParts.length);
+  const hasOcrRowsToReview = extraction.items.some((item) => item.rowReview?.flags.includes("ocr_needs_verification"));
   const previousCatalog = parseJson<Partial<ExtractionResult>>(enquiry.extractedJson, {}).catalogEntries ?? [];
   const catalogEntries = new Map(previousCatalog.map((entry) => [entry.sourceRef, entry]));
   for (const entry of extraction.extraction.catalogEntries ?? []) catalogEntries.set(entry.sourceRef, entry);
@@ -897,8 +898,10 @@ export async function extractEnquiryById(
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
           : recoveredFromSaved
             ? "The page images could not be reloaded from storage, so the extracted text was recovered from a previously saved analysis. The original file needs to be read again and the products verified before sourcing."
+            : hasOcrRowsToReview
+            ? "Products were recovered with OCR. Compare the highlighted rows with the original before sourcing."
             : incompleteVision
-            ? "Some pages could not be read completely. Check the page details before sourcing."
+            ? extraction.vision?.error ?? "Some pages could not be read completely. Check the page details before sourcing."
             : items.length === 0 && catalogEntries.size > 0
             ? "Catalog details are available below. To request a quote, specify the variants and quantities you need."
             : unreadableFiles > 0

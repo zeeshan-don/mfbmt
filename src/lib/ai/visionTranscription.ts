@@ -75,7 +75,7 @@ export type VisionTranscription = {
 
 export type VisionTranscriptionResult =
   | ({ ok: true } & VisionTranscription)
-  | { ok: false; error: string; truncated: boolean; attempts: number };
+  | { ok: false; error: string; truncated: boolean; attempts: number; stopReason?: string; providerStatus?: number };
 
 /**
  * The provider envelope is deliberately loose around rows: `rows` must be an
@@ -512,22 +512,33 @@ async function requestTranscription(
   ocrText: string | null,
   unreadableHint: string | null,
   sourceRef: string | null,
+  model: string,
+  signal?: AbortSignal,
 ): Promise<AIResult<unknown>> {
   return completeJson(
     {
       system: transcriptionPrompt(unreadableHint),
       user: promptUser(ocrText, sourceRef),
       maxTokens: 8000,
-      model: selectVisionModel(),
+      model,
       images,
       // One JSON object per row is short; low effort keeps thought tokens from
       // consuming the output budget while still letting the model inspect layout.
       reasoningEffort: "low",
       timeoutMs: env.AI_VISION_TIMEOUT_MS,
+      signal,
       jobType: "extraction.vision_transcription",
     },
     RawTranscriptionSchema,
   );
+}
+
+function providerStopReason(result: Extract<AIResult<unknown>, { ok: false }>): string | undefined {
+  if (result.providerStatus === 429) return "The AI provider is rate-limiting image reads. Try again shortly.";
+  if (result.providerStatus === 401 || result.providerStatus === 403) return "The AI provider rejected the configured credentials or permissions.";
+  if (result.providerStatus === 400 || result.providerStatus === 404) return "The AI provider rejected the configured image model or request.";
+  if (result.providerStatus && result.providerStatus >= 500) return "The AI provider is temporarily unavailable. Try again shortly.";
+  if (result.notConfigured || result.budgetBlocked) return result.error;
 }
 
 /**
@@ -540,25 +551,29 @@ export async function transcribeImageRows(options: {
   ocrText?: string | null;
   unreadableHint?: string | null;
   sourceRef?: string | null;
+  model?: string;
+  signal?: AbortSignal;
 }): Promise<VisionTranscriptionResult> {
   const ocrText = options.ocrText ?? null;
   const sourceRef = options.sourceRef ?? null;
   let attempts = 0;
-  const first = await requestTranscription(options.images, ocrText, options.unreadableHint ?? null, sourceRef);
+  const signal = options.signal;
+  const model = options.model ?? selectVisionModel();
+  const first = await requestTranscription(options.images, ocrText, options.unreadableHint ?? null, sourceRef, model, signal);
   attempts += 1;
   if (first.ok) {
     const normalized = normalizeTranscription(first.data, ocrText);
     return { ok: true, ...normalized, attempts, splitRetry: false };
   }
 
-  if (options.images.length === 1) {
+  if ((first.truncated || first.invalidOutput) && !signal?.aborted && options.images.length === 1) {
     const halves = await splitImageVertically(options.images[0]);
-    if (halves) {
+    if (halves && !signal?.aborted) {
       const [topImage, bottomImage] = halves;
-      const top = await requestTranscription([topImage], ocrText, "This is the top half of the table.", sourceRef);
+      const top = await requestTranscription([topImage], ocrText, "This is the top half of the table.", sourceRef, model, signal);
       attempts += 1;
-      const bottom = top.ok
-        ? await requestTranscription([bottomImage], ocrText, "This is the bottom half of the table; do not repeat rows cut at the top edge.", sourceRef)
+      const bottom = top.ok && !signal?.aborted
+        ? await requestTranscription([bottomImage], ocrText, "This is the bottom half of the table; do not repeat rows cut at the top edge.", sourceRef, model, signal)
         : null;
       if (bottom) attempts += 1;
       if (top.ok && bottom?.ok) {
@@ -588,9 +603,10 @@ export async function transcribeImageRows(options: {
       // A half that failed means the read is incomplete; report it rather than
       // returning a partial table that looks complete.
       const halfError = !top.ok ? top.error : bottom && !bottom.ok ? bottom.error : "The split read failed.";
-      return { ok: false, error: halfError, truncated: false, attempts };
+      const failure = !top.ok ? top : bottom && !bottom.ok ? bottom : null;
+      return { ok: false, error: halfError, truncated: false, attempts, stopReason: failure ? providerStopReason(failure) : undefined, providerStatus: failure?.providerStatus };
     }
   }
 
-  return { ok: false, error: first.error, truncated: first.truncated === true, attempts };
+  return { ok: false, error: first.error, truncated: first.truncated === true, attempts, stopReason: providerStopReason(first), providerStatus: first.providerStatus };
 }

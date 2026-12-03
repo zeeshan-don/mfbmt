@@ -63,7 +63,8 @@ const schema = z.object({
   /** Per-request timeout for text calls (ms). Vision reads use AI_VISION_TIMEOUT_MS. */
   AI_REQUEST_TIMEOUT_MS: z.coerce.number().default(45_000),
   /** Per-request timeout for image transcription (ms). Larger than text calls. */
-  AI_VISION_TIMEOUT_MS: z.coerce.number().default(120_000),
+  AI_VISION_TIMEOUT_MS: z.coerce.number().int().positive().default(35_000),
+  AI_VISION_TOTAL_TIMEOUT_MS: z.coerce.number().int().positive().default(75_000),
   /** Vercel deployment environment: production | preview | development. Used to scope
    * deployment-specific overrides such as a Preview-only vision model. Not the same as
    * NODE_ENV, which Vercel sets to production on both production and preview builds. */

@@ -13,6 +13,7 @@ import { extractEnquiry } from "../src/lib/ai/extract";
 import { catalogueProductsFromItems } from "../src/lib/catalog/catalogue";
 import { normalizeTranscription, transcribeImageRows } from "../src/lib/ai/visionTranscription";
 import { ExtractionSchema, parseExtractedItemRow } from "../src/lib/validation/extraction";
+import { env } from "../src/lib/env";
 
 const IMAGE = "data:image/png;base64,AAAA";
 
@@ -187,6 +188,47 @@ describe("two-stage photographed RFQ extraction", () => {
     expect(output.extraction.unreadableParts).toEqual([expect.stringContaining("catalog.pdf page 8")]);
   });
 
+  it.each(["unavailable", "empty", "disabled"] as const)(
+    "recovers all eight WhatsApp RFQ rows when vision is %s",
+    async (mode) => {
+      if (mode === "unavailable") {
+        completeJson.mockResolvedValue({ ok: false, providerStatus: 503, error: "AI provider returned 503." });
+      } else {
+        completeJson.mockResolvedValue(transcript([]));
+      }
+      const ocr = [
+        "Line Description Size Length Finish Qty",
+        "1 Hex Bolt M8 30 mm Zinc plated 120",
+        "2 Threaded Rod M10 1000 mm Zinc plated 25",
+        "3 Hex Nut M10 — Zinc plated 200",
+        "4 Flat Washer M10 — Zinc plated 400",
+        "5 Drop-in Anchor M12 — Electro-galvanized ~~ 60",
+        "6 Socket Head Cap Screw M6 20 mm Black oxide 150",
+        "7 Hex Bolt M12 50 mm Hot-dip galvanized 80",
+        "8 Flat Washer M8 — Stainless steel 300",
+        "",
+        "Delivery: Test Warehouse, Demo City",
+        "1 Bolt missing a quantity after the footer 500",
+      ].join("\n");
+
+      const output = await extractEnquiry({
+        text: "",
+        documents: [{ filename: "whatsapp.jpeg", kind: "image", text: ocr, images: [IMAGE] }],
+      }, { force: true, allowAi: mode !== "disabled" });
+
+      expect(output.items.map((item) => item.quantity)).toEqual([120, 25, 200, 400, 60, 150, 80, 300]);
+      expect(output.items.map((item) => item.fastenerSpec?.lengthMm)).toEqual([30, 1000, null, null, null, 20, 50, null]);
+      expect(output.items[4].fastenerSpec?.finish).toBe("ZINC_PLATED");
+      expect(output.items[5].fastenerSpec?.finish).toBe("BLACK_OXIDE");
+      expect(output.items[6].fastenerSpec?.finish).toBe("HOT_DIP_GALVANIZED");
+      expect(output.items[4]).toMatchObject({ material: null, fastenerSpec: { material: null } });
+      expect(output.items[6]).toMatchObject({ material: null, fastenerSpec: { material: null } });
+      expect(output.items[7].material).toBe("STAINLESS STEEL");
+      expect(output.items.every((item) => item.rowReview?.flags.includes("ocr_needs_verification"))).toBe(true);
+      expect(output.items[0].sourceRef).toBe("whatsapp.jpeg image row 1");
+    },
+  );
+
   it("keeps all rows when one row has a numeric otherSpecs value, an empty currency or a long unit", () => {
     const rawRows = Array.from({ length: 20 }, (_, index) => ({
       description: `SS316 elbow ${index + 1} inch`,
@@ -257,6 +299,88 @@ describe("two-stage photographed RFQ extraction", () => {
     expect(normalized.rows[0].flags).toContain("quantity_looks_like_dimension");
     expect(normalized.rows[0].quantity).toBe(3000);
     expect(normalized.rows[1].flags).not.toContain("quantity_looks_like_dimension");
+  });
+
+  it("stops after the first page batch when the image provider is unavailable", async () => {
+    const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: "white" } }).png().toBuffer();
+    const image = `data:image/png;base64,${png.toString("base64")}`;
+    completeJson.mockResolvedValue({ ok: false, providerStatus: 503, error: "AI provider returned 503." });
+
+    const output = await extractEnquiry({
+      text: "",
+      documents: [{
+        filename: "catalog.pdf", kind: "pdf", text: "",
+        images: [image, image, image, image], imagePages: [1, 2, 3, 4],
+      }],
+    }, { force: true });
+
+    expect(completeJson).toHaveBeenCalledTimes(3);
+    expect(output.vision?.error).toMatch(/temporarily unavailable/);
+    expect(output.extraction.unreadableParts).toContain("catalog.pdf page 4: reading stopped before this page.");
+  });
+
+  it("uses the alternate Gemini model for failed and later pages only", async () => {
+    const previous = { provider: env.AI_PROVIDER, url: env.AI_BASE_URL, model: env.AI_VISION_MODEL };
+    env.AI_PROVIDER = "gemini";
+    env.AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
+    env.AI_VISION_MODEL = "primary-image-model";
+    completeJson
+      .mockResolvedValueOnce(transcript([{ ...row(1, "M10 hex nuts", null), role: "CATALOG" }]))
+      .mockResolvedValueOnce({ ok: false, providerStatus: 503, error: "AI provider returned 503." })
+      .mockResolvedValueOnce(transcript([]))
+      .mockResolvedValueOnce(transcript([{ ...row(1, "M12 flat washers", null), role: "CATALOG" }]))
+      .mockResolvedValueOnce(transcript([{ ...row(1, "M16 hex nuts", null), role: "CATALOG" }]));
+    try {
+      const output = await extractEnquiry({
+        text: "",
+        documents: [{
+          filename: "catalog.pdf", kind: "pdf", text: "",
+          images: [IMAGE, IMAGE, IMAGE, IMAGE], imagePages: [1, 2, 3, 4],
+        }],
+      }, { force: true });
+      expect(completeJson.mock.calls.map(([request]) => request.model)).toEqual([
+        "primary-image-model", "primary-image-model", "primary-image-model",
+        "gemini-3-flash-preview", "gemini-3-flash-preview",
+      ]);
+      expect(output.extraction.catalogEntries?.map((entry) => entry.sourceRef)).toEqual([
+        "catalog.pdf page 1 row 1", "catalog.pdf page 2 row 1", "catalog.pdf page 4 row 1",
+      ]);
+      expect(output.extraction.unreadableParts).toEqual([]);
+      expect(output.vision?.model).toBe("gemini-3-flash-preview");
+    } finally {
+      env.AI_PROVIDER = previous.provider;
+      env.AI_BASE_URL = previous.url;
+      env.AI_VISION_MODEL = previous.model;
+    }
+  });
+
+  it("returns completed pages when another page reaches the overall reading deadline", async () => {
+    const previous = env.AI_VISION_TOTAL_TIMEOUT_MS;
+    env.AI_VISION_TOTAL_TIMEOUT_MS = 30;
+    const stalledPage = ({ signal }: { signal: AbortSignal }) => new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve({ ok: false, error: "Request cancelled." }), { once: true });
+    });
+    completeJson
+      .mockResolvedValueOnce(transcript([{ ...row(1, "M12 flat washers", null), role: "CATALOG" }]))
+      .mockImplementationOnce(stalledPage)
+      .mockImplementationOnce(stalledPage);
+    try {
+      const output = await extractEnquiry({
+        text: "",
+        documents: [{
+          filename: "catalog.pdf", kind: "pdf", text: "",
+          images: [IMAGE, IMAGE, IMAGE, IMAGE], imagePages: [1, 2, 3, 4],
+        }],
+      }, { force: true });
+
+      expect(output.extraction.catalogEntries).toHaveLength(1);
+      expect(output.extraction.notes).toMatch(/time limit/);
+      expect(output.extraction.unreadableParts).toHaveLength(3);
+      expect(completeJson).toHaveBeenCalledTimes(3);
+      expect(completeJson.mock.calls[1][0].signal.aborted).toBe(true);
+    } finally {
+      env.AI_VISION_TOTAL_TIMEOUT_MS = previous;
+    }
   });
 
   it("retries a truncated response once on overlapping top and bottom halves", async () => {

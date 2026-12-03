@@ -348,7 +348,6 @@ function parseMaterial(text: string): string | null {
   const t = text.toLowerCase();
   if (/\ba4\b|316/.test(t)) return "SS316";
   if (/\ba2\b|304/.test(t)) return "SS304";
-  if (/hot[\s-]*dip\s*galv|\bhdg\b|galvani[sz]ed/.test(t)) return "MS";
   if (/alloy\s*steel/.test(t)) return "Alloy Steel";
   if (/carbon\s*steel|mild\s*steel|\bms\b/.test(t)) return "MS";
   if (/brass/.test(t)) return "Brass";

@@ -20,8 +20,8 @@ import {
 import type { ExtractedTable } from "../intake/documents-core";
 import { env } from "../env";
 import { completeJson, aiStatus, DATA_ONLY_RULE, type AIUsageSnapshot } from "./provider";
-import { selectVisionModel } from "./vision-model";
-import { transcribeImageRows, type VisionRow } from "./visionTranscription";
+import { fallbackVisionModel, selectVisionModel } from "./vision-model";
+import { transcribeImageRows, type VisionRow, type VisionTranscriptionResult } from "./visionTranscription";
 import { inferCategoryFromDescription, ATTRIBUTE_LABELS, type AttributeKey } from "../catalog/categories";
 import { isFastenerCategory, parseFastenerSpec } from "../fasteners/spec";
 import { quoteBlockingFields, quoteBlockingMessage } from "../fasteners/requirements";
@@ -93,7 +93,7 @@ export type VisionReadingStatus = {
   includedOcrText?: boolean;
   includedStructuredTables?: boolean;
   usage?: AIUsageSnapshot;
-  /** Set only when the image-bearing request failed. */
+  /** Set when a failure stopped the image read. */
   error?: string;
 };
 
@@ -111,7 +111,7 @@ function extractAttributes(description: string) {
   const size =
     description.match(/\b(?:dn\s*\d+|\d+(?:\.\d+)?\s*(?:inch|in|"|mm)|\d+\/\d+\s*(?:inch|in|")?)\b/i)?.[0] ?? null;
   const material =
-    description.match(/\b(?:ss\s*-?\s*(?:316l?|304l?)|stainless\s*steel\s*(?:316l?|304l?)|ss\s*(?:304|316)|mild\s*steel|carbon\s*steel|galvanized|pvc|upvc|ppr|hdpe|brass|cast\s*iron|ductile\s*iron|copper)\b/i)?.[0] ??
+    description.match(/\b(?:ss\s*-?\s*(?:316l?|304l?)|stainless\s*steel(?:\s*(?:316l?|304l?))?|ss\s*(?:304|316)|mild\s*steel|carbon\s*steel|galvanized|pvc|upvc|ppr|hdpe|brass|cast\s*iron|ductile\s*iron|copper)\b/i)?.[0] ??
     null;
   const grade = description.match(/\b(?:gr\.?\s*[0-9.]+\s*[a-z]?|8\.8|10\.9|12\.9|a2-70|a4-70|a4-80)\b/i)?.[0] ?? null;
   const pressureRating = description.match(/\b(?:class\s*\d+|pn\s*\d+|\d+\s*(?:bar|psi))\b/i)?.[0] ?? null;
@@ -722,6 +722,10 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
   return items.map((item) => {
     const category = categoryFor(item);
     const fastenerCategory = isFastenerCategory(category?.name) || isFastenerCategory(item.category);
+    const statedMaterial = item.material?.trim() || extractAttributes(item.description).material;
+    const material = fastenerCategory && /^(?:(?:hot[ -]*dip|electro)[ -]+)?galvani[sz]ed$/i.test(statedMaterial?.trim() ?? "")
+      ? null
+      : statedMaterial;
     // Only enabled for an INDUSTRIAL organization. The industrial schema, not
     // the generic category list, then decides which attributes are required.
     const industrialCategory =
@@ -740,7 +744,7 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
       size: fastenerCategory
         ? (extractFastenerDimension(item.description) ?? item.size)
         : normalizeSize(item.size) ?? item.size ?? extractAttributes(item.description).size,
-      material: normalizeMaterial(item.material) ?? normalizeMaterial(extractAttributes(item.description).material),
+      material: normalizeMaterial(material),
       grade: normalizeGrade(item.grade ?? extractAttributes(item.description).grade),
       pressureRating: normalizePressure(item.pressureRating ?? extractAttributes(item.description).pressureRating),
       schedule: normalizeSchedule(item.schedule ?? extractAttributes(item.description).schedule),
@@ -752,7 +756,7 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
           parseFastenerSpec({
             description: item.description,
             size: extractFastenerDimension(item.description) ?? item.size,
-            material: item.material,
+            material,
             grade: item.grade,
             standard: item.standard,
             rawText: item.description,
@@ -1055,6 +1059,55 @@ function ruleItemsFor(input: ExtractionInput): ItemDraft[] {
   return dedupeExtractedItems([...fromTables, ...textOnly]);
 }
 
+/**
+ * OCR frequently flattens each printed row into one line. Require a numbered
+ * table with a final quantity column before reading its last cell as quantity.
+ */
+function parseOcrRequestTable(text: string, sourceRef: string): ItemDraft[] {
+  const items: ItemDraft[] = [];
+  let inTable = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim().replace(/\s+/g, " ");
+    if (!line) continue;
+    if (/^(?:line(?:\s+(?:no\.?|number))?|no\.?|s\/?n|sr\.?|#)\s+(?:item\s+)?(?:description|product|item)\s+(?:.*\s)?(?:qty\.?|quantity)$/i.test(line)) {
+      inTable = true;
+      continue;
+    }
+    if (!inTable) continue;
+    const numbered = line.match(/^(\d{1,4})[.)]?\s+(.+)$/);
+    if (!numbered) {
+      inTable = false;
+      continue;
+    }
+    const cells = numbered[2].match(/^(.+?)\s+(\d+(?:,\d{3})*(?:\.\d+)?)(?:\s+([a-z.]+))?$/i);
+    if (!cells || (cells[3] && !UNIT_LINE.test(cells[3].replace(/\.$/, "")))) continue;
+    const [, wording, quantityCell, unit] = cells;
+    if (/\b(?:length|diameter|qty|grade|class|din|iso|astm|x)\s*[:=-]?$/i.test(wording)) continue;
+    const quantity = parseQuantityCell(quantityCell).quantity;
+    if (quantity == null) continue;
+    const rowIndex = Number(numbered[1]);
+    const item = draftFor({
+      description: wording.replace(/\s+[—–]\s+/g, " "),
+      quantity,
+      unit: unit ?? null,
+      sourceRef: `${sourceRef} row ${rowIndex}`.slice(0, 120),
+      quote: line,
+    });
+    if (!item) continue;
+    items.push({
+      ...item,
+      rowReview: {
+        flags: ["ocr_needs_verification"],
+        reasons: ["Read from the printed quantity column using OCR. Compare the row with the original image."],
+        rowIndex,
+        rawDescription: wording.slice(0, 500),
+        rawQuantity: quantity,
+      },
+    });
+  }
+  return items;
+}
+
 export type ExtractionOutput = {
   extraction: ExtractionResult;
   items: ItemDraft[];
@@ -1065,7 +1118,7 @@ export type ExtractionOutput = {
 };
 
 /** Bump when the prompt or the deterministic filters change. */
-export const EXTRACTION_PROMPT_VERSION = "2026-12-03.context.1";
+export const EXTRACTION_PROMPT_VERSION = "2026-12-03.context.2";
 const VISION_PAGE_CONCURRENCY = 3;
 
 /**
@@ -1316,6 +1369,18 @@ export async function extractEnquiry(
 
   if (options.allowAi === false || !aiConfiguration.configured) {
     const unreadable = documents.filter((d) => d.unreadable).map((d) => d.filename);
+    const ocrItems = documents.flatMap((doc) => {
+      if (doc.kind === "image") return parseOcrRequestTable(doc.text, `${doc.filename} image`);
+      return (doc.pages ?? []).filter((page) => page.ocr).flatMap((page) =>
+        parseOcrRequestTable(page.text, `${doc.filename} page ${page.page}`),
+      );
+    });
+    const items = dedupeExtractedItems([
+      ...finalizeItems(ocrItems, options),
+      ...ruleItems.filter((item) => !ocrItems.some((row) =>
+        row.sourceRef?.startsWith(`${item.sourceRef?.replace(/ \(OCR\)$/, "")} `),
+      )),
+    ]);
     const output: ExtractionOutput = {
       extraction: {
         isRfq: true,
@@ -1325,14 +1390,14 @@ export async function extractEnquiry(
         customerContext: deterministicContext,
         responseDeadline: deadline?.iso ?? null,
         responseDeadlineEvidence: deadlineEvidence,
-        items: ruleItems,
+        items,
         unreadableParts: unreadable,
         notes:
-          ruleItems.length === 0 && (input.text.trim() || documents.some((doc) => doc.text.trim()))
+          items.length === 0 && (input.text.trim() || documents.some((doc) => doc.text.trim()))
             ? "The built-in parser found no product line. The message text is kept as enquiry context and needs review; nothing was created as a product."
             : null,
       },
-      items: ruleItems,
+      items,
       source: "rule",
       aiError: options.allowAi === false ? "AI disabled for this evaluation run." : aiConfiguration.reason,
       vision: { attempted: false, succeeded: false, model: null, imageCount: 0 },
@@ -1353,6 +1418,16 @@ export async function extractEnquiry(
   // one page so every row can cite the page that supports it.
   if (imageRefs.length > 0) {
     const started = performance.now();
+    const controller = new AbortController();
+    const signal = controller.signal;
+    let activeModel = visionModel;
+    const alternateModel = fallbackVisionModel(visionModel);
+    const timeoutMessage = "The image reading time limit was reached. Pages already read are available for review.";
+    const timedOut = new Promise<VisionTranscriptionResult>((resolve) => {
+      signal.addEventListener("abort", () => resolve({
+        ok: false, error: timeoutMessage, truncated: false, attempts: 0,
+      }), { once: true });
+    });
     const cap = Math.max(1, Math.min(imageRefs.length, env.PDF_VISION_MAX_PAGES));
     const selected = imageRefs.slice(0, cap);
     const skipped = imageRefs.slice(cap);
@@ -1361,6 +1436,7 @@ export async function extractEnquiry(
       : null;
 
     const items: ItemDraft[] = [];
+    const ocrItems: ItemDraft[] = [];
     const catalogEntries: CatalogEntry[] = [];
     const rejectedRows: string[] = [];
     const unreadableParts: string[] = [];
@@ -1376,23 +1452,53 @@ export async function extractEnquiry(
         ? document?.text
         : document?.pages?.find((page) => page.page === reference.page)?.text;
       const where = `${reference.filename}${reference.page != null ? ` page ${reference.page}` : " image"}`;
-      const transcription = await transcribeImageRows({
+      const transcription = await Promise.race([timedOut, transcribeImageRows({
         images: [reference.image],
         ocrText: pageText,
         unreadableHint,
         sourceRef: where,
-      });
-      return { reference, where, transcription };
+        model: activeModel,
+        signal,
+      })]);
+      return { reference, where, transcription, pageText };
     };
 
     const readings: Awaited<ReturnType<typeof readPage>>[] = [];
-    for (let index = 0; index < selected.length; index += VISION_PAGE_CONCURRENCY) {
-      readings.push(...await Promise.all(selected.slice(index, index + VISION_PAGE_CONCURRENCY).map(readPage)));
+    let stopReason: string | undefined;
+    const timer = setTimeout(() => controller.abort(), env.AI_VISION_TOTAL_TIMEOUT_MS);
+    const providerUnavailable = (transcription: VisionTranscriptionResult) =>
+      !transcription.ok && [502, 503, 504].includes(transcription.providerStatus ?? 0);
+    try {
+      for (let index = 0; index < selected.length; index += VISION_PAGE_CONCURRENCY) {
+        let batch = await Promise.all(selected.slice(index, index + VISION_PAGE_CONCURRENCY).map(readPage));
+        if (alternateModel && activeModel === visionModel && !signal.aborted &&
+            batch.some(({ transcription }) => providerUnavailable(transcription))) {
+          activeModel = alternateModel;
+          batch = await Promise.all(batch.map((entry) =>
+            providerUnavailable(entry.transcription) ? readPage(entry.reference) : entry,
+          ));
+        }
+        readings.push(...batch);
+        stopReason = batch.flatMap(({ transcription }) =>
+          !transcription.ok && transcription.stopReason ? [transcription.stopReason] : [],
+        )[0] ?? (signal.aborted ? timeoutMessage : undefined);
+        if (stopReason) break;
+      }
+    } finally {
+      clearTimeout(timer);
     }
-    for (const { reference, where, transcription } of readings) {
+    for (const { reference, where, transcription, pageText } of readings) {
+      if (!transcription.ok || transcription.rows.length === 0) {
+        const recovered = parseOcrRequestTable(pageText ?? "", where);
+        if (recovered.length > 0) {
+          ocrItems.push(...finalizeItems(recovered, options));
+          unreadableParts.push(`${where}: ${recovered.length} OCR row(s) need verification against the image.`);
+        }
+      }
       if (!transcription.ok) {
         failures.push(transcription.error);
-        unreadableParts.push(`${where}: the page image could not be read (${transcription.error}).`);
+        const reason = transcription.stopReason ?? transcription.error;
+        unreadableParts.push(`${where}: ${reason}`);
         continue;
       }
       readGroups += 1;
@@ -1426,6 +1532,12 @@ export async function extractEnquiry(
       items.push(...built.items);
       rejectedRows.push(...built.rejected.map((row) => `${where} row ${row.rowIndex}: ${row.error}`));
     }
+    for (const entry of selected.slice(readings.length)) {
+      unreadableParts.push(`${entry.filename}${entry.page != null ? ` page ${entry.page}` : ""}: reading stopped before this page.`);
+    }
+    for (const entry of skipped) {
+      unreadableParts.push(`${entry.filename}${entry.page != null ? ` page ${entry.page}` : ""}: beyond the configured image reading limit.`);
+    }
 
     const textItems = ruleItems.filter((item) =>
       !documents.some((doc) => {
@@ -1443,21 +1555,19 @@ export async function extractEnquiry(
     const vision: VisionReadingStatus = {
       attempted: true,
       succeeded: readGroups > 0,
-      model: visionModel,
-      imageCount: selected.length,
+      model: activeModel,
+      imageCount: readings.length,
       environment: env.VERCEL_ENV || "local",
       provider: env.AI_PROVIDER,
       elapsedMs: Math.round(performance.now() - started),
       includedOcrText: documents.some((doc) => doc.images?.length && doc.text.trim().length > 0),
       includedStructuredTables: documents.some((doc) => (doc.tables?.length ?? 0) > 0),
+      error: stopReason,
     };
 
     if (readGroups > 0) {
       // A page that was not read is reported, never silently dropped: a 20-page
       // catalogue must not look like a complete four-page read.
-      for (const entry of skipped) {
-        unreadableParts.push(`${entry.filename}${entry.page != null ? ` page ${entry.page}` : ""}: beyond the configured image reading limit.`);
-      }
       for (const doc of documents) {
         if (doc.kind !== "pdf" || !doc.images?.length) continue;
         const imaged = new Set(doc.imagePages);
@@ -1470,8 +1580,10 @@ export async function extractEnquiry(
       const notes =
         [
           ...groupNotes,
+          activeModel !== visionModel && `The image reader switched to ${activeModel} after the primary model became unavailable.`,
+          stopReason,
           failures.length > 0
-            ? `${failures.length} image group(s) could not be read (${failures[0]}).`
+            ? `${failures.length} page image(s) could not be read.`
             : null,
           rejectedRows.length > 0
             ? `${rejectedRows.length} row(s) could not be read and need a human check against the image.`
@@ -1479,7 +1591,7 @@ export async function extractEnquiry(
         ]
           .filter(Boolean)
           .join(" ") || null;
-      const dedupedItems = dedupeExtractedItems([...items, ...textItems]);
+      const dedupedItems = dedupeExtractedItems([...items, ...ocrItems, ...textItems]);
       const catalogOnly = catalogEntries.length > 0 && dedupedItems.length === 0;
       const requestText = documents.flatMap((doc) =>
         sourceBlocks(doc).filter((block) =>
@@ -1522,37 +1634,34 @@ export async function extractEnquiry(
       return output;
     }
 
-    // No image group could be read. Do not ask a text model to reconstruct a
-    // table it cannot see, and never guess: keep the deterministic lines from
-    // the typed text, record the failure and send the read to review.
-    vision.error = failures[0] ?? "The image could not be read.";
-    const transcription = { error: vision.error };
+    // Keep typed lines and explicitly numbered OCR table rows for owner review.
+    vision.error = stopReason ?? failures[0] ?? "The image could not be read.";
     const imageFilenames = documents
       .filter((doc) => (doc.images?.length ?? 0) > 0)
       .map((doc) => doc.filename);
-    // Lines parsed from the image's own OCR text are not trustworthy enough to
-    // present as products: OCR can read "3 METER LENGTH" as a quantity of 3.
-    // Text the customer typed into the email body is still kept.
-    const trustedRuleItems = ruleItems.filter(
-      (item) => !imageFilenames.some((name) => item.sourceRef?.includes(name)),
-    );
+    const trustedRuleItems = dedupeExtractedItems([
+      ...ocrItems,
+      ...ruleItems.filter((item) => !imageFilenames.some((name) => item.sourceRef?.includes(name))),
+    ]);
     const output: ExtractionOutput = {
       extraction: {
         isRfq: true,
         classification: "RFQ",
         classificationConfidence: 0.4,
         classificationReason:
-          "The document image could not be transcribed; nothing was guessed.",
+          ocrItems.length > 0
+            ? "Product rows were recovered from the printed quantity column with OCR and need verification."
+            : "The document image could not be transcribed.",
         customerContext: deterministicContext,
         responseDeadline: deadline?.iso ?? null,
         responseDeadlineEvidence: deadlineEvidence,
         items: trustedRuleItems,
-        unreadableParts: documents.filter((doc) => doc.unreadable).map((doc) => doc.filename),
-        notes: `The image could not be transcribed (${transcription.error}). Compare the products with the original image; nothing was created from the unreadable image.`,
+        unreadableParts: [...new Set([...unreadableParts, ...documents.filter((doc) => doc.unreadable).map((doc) => doc.filename)])].slice(0, 40),
+        notes: vision.error,
       },
       items: trustedRuleItems,
       source: "rule",
-      aiError: `The document images could not be read by the vision model (${transcription.error}).`,
+      aiError: `The document images could not be read by the vision model. ${vision.error}`,
       vision,
     };
     return output;
