@@ -29,6 +29,7 @@ import { compareSourcedSuppliers } from "./aiCompare";
 import { writeAudit } from "../audit";
 import { getCurrentOrganization } from "../organization";
 import {
+  directoryHostOf,
   normalizedSourceUrl,
   summarizeMatches,
   supplierIdentity,
@@ -75,7 +76,11 @@ function candidateSpecs(candidate: SourcingCandidate, category: string | null | 
 }
 
 async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<SourcingCandidate[]> {
-  const targets = candidates.filter((c) => c.sourceUrl && c.adapter === "PUBLIC_WEB").slice(0, PAGE_FETCH_LIMIT);
+  // Directory/marketplace listing pages are not fetched: they are frequently
+  // blocked, and the listing itself is already the evidence.
+  const targets = candidates
+    .filter((c) => c.sourceUrl && c.adapter === "PUBLIC_WEB" && !directoryHostOf(c.sourceUrl))
+    .slice(0, PAGE_FETCH_LIMIT);
   for (const candidate of targets) {
     if (!candidate.sourceUrl) continue;
     const page = await fetchPublicPage(candidate.sourceUrl);
@@ -577,4 +582,222 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
           ? `${uniqueCandidates.length} listing${uniqueCandidates.length === 1 ? "" : "s"} checked across ${connectedSources} source${connectedSources === 1 ? "" : "s"}; none states a public price. Request a quotation from these suppliers for a final price.`
           : `${evidenceSupplierKeys.size} supplier candidate${evidenceSupplierKeys.size === 1 ? "" : "s"} with relevant product evidence across ${connectedSources} source${connectedSources === 1 ? "" : "s"}.`,
   };
+}
+
+function evidenceNumber(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const match = value.replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
+  if (!match) return null;
+  const parsed = Number(match[0]);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+export type ResearchPromotionResult = {
+  runId: string | null;
+  candidates: number;
+  offers: number;
+};
+
+/**
+ * Turns the outcome of an automatic deep-research run into the same commercial
+ * records a one-pass search produces: search results, supplier offers, supplier
+ * prospects and draft RFQs.
+ *
+ * Deep research previously stopped at ResearchCandidate rows, so an
+ * automatically-researched line showed no offers and could not be quoted
+ * without a second manual search. This closes that gap while keeping the
+ * qualification decision (EXACT/COMPATIBLE/POSSIBLE) that research already made:
+ * an unverified or conflicting candidate never becomes an offer.
+ *
+ * Idempotent per item: an existing offer for the same source URL is never
+ * duplicated, so a resumed or retried run cannot double the offer list.
+ */
+export async function promoteResearchCandidatesToItem(
+  itemId: string,
+  runId?: string,
+): Promise<ResearchPromotionResult> {
+  const item = await db.enquiryItem.findUnique({ where: { id: itemId }, include: { enquiry: true } });
+  if (!item) return { runId: null, candidates: 0, offers: 0 };
+  // A live run is promoted before it is marked terminal, so an explicit runId
+  // is accepted as well as the latest finished run.
+  const run = runId
+    ? await db.researchRun.findFirst({
+        where: { id: runId, enquiryItemId: itemId },
+        include: { candidates: true, evidence: true },
+      })
+    : await db.researchRun.findFirst({
+        where: {
+          enquiryItemId: itemId,
+          status: { in: ["COMPLETED", "PARTIAL", "PARTIAL_BUDGET_EXHAUSTED", "CANCELLED"] },
+        },
+        orderBy: { createdAt: "desc" },
+        include: { candidates: true, evidence: true },
+      });
+  if (!run) return { runId: null, candidates: 0, offers: 0 };
+
+  const evidenceByCandidate = new Map<string, Array<{ field: string; value: string | null; sourceUrl: string; pageTitle: string | null; excerpt: string | null }>>();
+  for (const claim of run.evidence) {
+    if (!claim.candidateId) continue;
+    const list = evidenceByCandidate.get(claim.candidateId) ?? [];
+    list.push({
+      field: claim.field,
+      value: claim.value,
+      sourceUrl: claim.sourceUrl,
+      pageTitle: claim.pageTitle,
+      excerpt: claim.excerpt,
+    });
+    evidenceByCandidate.set(claim.candidateId, list);
+  }
+
+  const candidates: SourcingCandidate[] = [];
+  const prepared: Array<{ candidate: SourcingCandidate; matchStatus: string; confidence: number }> = [];
+  for (const row of run.candidates) {
+    if (row.status === "IRRELEVANT") continue;
+    if (!["EXACT", "COMPATIBLE", "POSSIBLE"].includes(row.matchStatus)) continue;
+    const sourceUrl = row.website ?? (row.domain ? `https://${row.domain}` : null);
+    if (!sourceUrl && !row.supplierId) continue;
+    const claims = evidenceByCandidate.get(row.id) ?? [];
+    const latest = (field: string) => [...claims].reverse().find((claim) => claim.field === field)?.value ?? null;
+    const specifications: Record<string, string> = {};
+    for (const claim of claims) {
+      if (!claim.value) continue;
+      if (!["material", "size", "grade", "pressureRating", "schedule", "standard", "brand", "finish"].includes(claim.field)) continue;
+      specifications[claim.field] = claim.value;
+    }
+    const priceValue = latest("unitPrice");
+    const unitPrice = evidenceNumber(priceValue);
+    const currency = latest("currency");
+    const candidate: SourcingCandidate = {
+      adapter: "DEEP_RESEARCH",
+      sourceUrl,
+      supplierId: row.supplierId,
+      supplierName: row.canonicalName,
+      title: row.description ?? row.canonicalName,
+      snippet: claims.find((claim) => claim.excerpt)?.excerpt ?? null,
+      unitPrice,
+      currency: unitPrice != null ? currency : null,
+      moq: evidenceNumber(latest("moq")),
+      availability: latest("availability"),
+      leadTimeDays: evidenceNumber(latest("leadTimeDays")),
+      evidence: {
+        specifications,
+        researchRunId: run.id,
+        researchCandidateId: row.id,
+        qualification: parseJson<Record<string, unknown>>(row.matchJson, {}),
+        priceSource: unitPrice != null ? "Published research evidence" : "No public price",
+        priceEvidenceUrl: priceValue ? claims.find((claim) => claim.field === "unitPrice")?.sourceUrl : null,
+      },
+      retrievedAt: new Date(),
+    };
+    candidates.push(candidate);
+    prepared.push({ candidate, matchStatus: row.matchStatus, confidence: row.confidence });
+  }
+
+  if (prepared.length === 0) return { runId: run.id, candidates: 0, offers: 0 };
+
+  const session = await db.searchSession.create({
+    data: { enquiryItemId: item.id, status: "COMPLETED", completedAt: new Date() },
+  });
+  const existingOffers = await db.supplierOffer.findMany({
+    where: { enquiryItemId: item.id },
+    select: { sourceUrl: true, supplierId: true },
+  });
+  const existingUrls = new Set(existingOffers.map((offer) => normalizedSourceUrl(offer.sourceUrl)).filter(Boolean));
+  const existingSupplierIds = new Set(existingOffers.map((offer) => offer.supplierId).filter((id): id is string => Boolean(id)));
+
+  let offers = 0;
+  for (const { candidate, matchStatus, confidence } of prepared) {
+    const key = normalizedSourceUrl(candidate.sourceUrl);
+    if (key && existingUrls.has(key)) continue;
+    if (candidate.supplierId && existingSupplierIds.has(candidate.supplierId) && candidate.unitPrice == null) continue;
+
+    const result = await db.searchResult.create({
+      data: {
+        sessionId: session.id,
+        adapter: candidate.adapter,
+        sourceUrl: candidate.sourceUrl ?? null,
+        supplierId: candidate.supplierId ?? null,
+        supplierName: candidate.supplierName,
+        title: candidate.title.slice(0, 300),
+        snippet: candidate.snippet?.slice(0, 1200) ?? null,
+        priceText: candidate.unitPrice != null ? `${candidate.currency ?? ""} ${candidate.unitPrice}`.trim() : null,
+        currency: candidate.currency ?? null,
+        moq: candidate.moq ?? null,
+        availability: candidate.availability ?? null,
+        evidenceJson: stringifyJson({ ...(candidate.evidence ?? {}), quantityNeeded: item.quantityToSource }),
+        matchStatus,
+        confidence: Math.round(confidence * 100) / 100,
+        retrievedAt: candidate.retrievedAt,
+        isDemo: false,
+      },
+    });
+    if (candidate.unitPrice == null) continue;
+
+    await db.supplierOffer.create({
+      data: {
+        enquiryItemId: item.id,
+        supplierId: candidate.supplierId ?? null,
+        supplierName: candidate.supplierName,
+        searchResultId: result.id,
+        productTitle: candidate.title.slice(0, 300),
+        matchStatus,
+        unitPrice: candidate.unitPrice,
+        currency: candidate.currency ?? null,
+        quantityAvailable: null,
+        moq: candidate.moq ?? null,
+        shippingCost: null,
+        otherCharges: null,
+        taxes: null,
+        leadTimeDays: candidate.leadTimeDays ?? null,
+        deliveryLocation: null,
+        validityDate: null,
+        status: matchStatus === "POSSIBLE" ? "POSSIBLE_MATCH" : "VERIFIED",
+        sourceType: "PUBLIC_WEB",
+        sourceUrl: candidate.sourceUrl ?? null,
+        quotedAt: candidate.retrievedAt,
+        // A published listing price is not a supplier quote: it is partial
+        // commercial evidence that still needs freight, tax and unit review.
+        verificationStatus: "PARTIAL",
+        offeredSpecJson: stringifyJson(candidate.evidence?.specifications ?? {}),
+        evidenceJson: stringifyJson({
+          specifications: candidate.evidence?.specifications ?? null,
+          researchRunId: run.id,
+          priceSource: candidate.evidence?.priceSource,
+          priceEvidenceUrl: candidate.evidence?.priceEvidenceUrl,
+        }),
+        isDemo: false,
+      },
+    });
+    offers += 1;
+  }
+
+  // Draft RFQs only for businesses that actually look relevant, through the
+  // existing contact/do-not-contact approval path.
+  try {
+    await upsertProspectsAndDraftRfqs(item, candidates);
+  } catch (error) {
+    console.warn(
+      "Draft RFQ preparation after research failed:",
+      error instanceof Error ? error.message : error,
+    );
+  }
+
+  await recomputeOffersForItem(item.id);
+  const totalOffers = await db.supplierOffer.count({ where: { enquiryItemId: item.id } });
+  await db.enquiryItem.update({
+    where: { id: item.id },
+    data: { sourcingStatus: totalOffers > 0 ? "RESULTS_READY" : "NO_RESULTS" },
+  });
+  if (totalOffers > 0) {
+    // Same human-review gate the one-pass search uses: offers do not become a
+    // supplier selection without the owner's approval.
+    const { ensureSourcingApproval } = await import("../workflow/approvals");
+    await ensureSourcingApproval(item.id).catch((error: unknown) => {
+      console.warn(
+        "Sourcing approval could not be created:",
+        error instanceof Error ? error.message : error,
+      );
+    });
+  }
+  return { runId: run.id, candidates: prepared.length, offers };
 }

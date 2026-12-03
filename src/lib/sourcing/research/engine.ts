@@ -11,7 +11,11 @@ import { isServiceCategory, isServiceDescription } from "../../catalog/industria
 import { getSearchAdapters } from "../registry";
 import type { AdapterContext, CoverageEntry, SourcingCandidate } from "../types";
 import { normalizeDomain } from "../contacts";
-import { normalizedSourceUrl } from "../classification";
+import {
+  directoryHostOf,
+  normalizedSourceUrl,
+  supplierIdentity,
+} from "../classification";
 import {
   RESEARCH_ACTIVE_STATUSES,
   ResearchPlanSchema,
@@ -48,12 +52,6 @@ import {
   type ResearchEvidenceRecord,
 } from "./qualification";
 
-
-// Match directory/social hosts on any TLD (amazon.ae, ebay.co.uk,
-// europages.co.uk, yellowpages.ae, ...). The previous list mixed exact domains
-// with dotted suffixes that could never match a real hostname.
-const DIRECTORY_OR_SOCIAL_HOST =
-  /(?:^|\.)(?:alibaba|indiamart|made-in-china|tradeindia|thomasnet|europages|globalsources|exportersindia|ec21|tradekey|go4worldbusiness|yellowpages|linkedin|facebook|instagram|youtube|wikipedia|amazon|ebay)\.[a-z]{2,}/i;
 
 export type DeepResearchResult = {
   runId: string | null;
@@ -145,24 +143,26 @@ function originOf(url: string | null | undefined): string | null {
   }
 }
 
-function isDirectory(url: string | null | undefined): boolean {
-  if (!url) return false;
-  try {
-    const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
-    return DIRECTORY_OR_SOCIAL_HOST.test(host);
-  } catch {
-    return false;
-  }
-}
-
+/**
+ * Stable supplier identity for a research candidate.
+ *
+ * A directory/marketplace listing is one business, not the platform: sellers
+ * sharing alibaba.com must not collapse into a single candidate, and one
+ * seller's several listings should collapse into one supplier.
+ */
 function candidateKey(candidate: SourcingCandidate): string {
+  if (directoryHostOf(candidate.sourceUrl)) {
+    return supplierIdentity(candidate);
+  }
   const domain = normalizeDomain(candidate.sourceUrl);
   if (domain) return `domain:${domain}`;
   if (candidate.supplierId) return `supplier:${candidate.supplierId}`;
   return `name:${slug(candidate.supplierName)}`;
 }
 
+/** A directory host is never the supplier's own domain. */
 function candidateDomain(candidate: SourcingCandidate): string | null {
+  if (directoryHostOf(candidate.sourceUrl)) return null;
   return normalizeDomain(candidate.sourceUrl);
 }
 
@@ -589,6 +589,11 @@ async function processDeepResearchRun(
     where: { id: runId },
     data: { status: "PLANNING", stage: "PLANNING", planJson: stringifyJson(plan), error: null },
   });
+  // The line is being worked on. Without this the sourcing board kept showing
+  // the previous state while a background research run was already running.
+  await db.enquiryItem
+    .update({ where: { id: item.id }, data: { sourcingStatus: "SEARCHING" } })
+    .catch(() => undefined);
 
   try {
     // Optional semantic planning pass. It may add queries; it cannot remove the
@@ -640,6 +645,11 @@ async function processDeepResearchRun(
 
     const existingQueries = await db.researchQuery.findMany({ where: { runId } });
     const executed = new Set(existingQueries.map((entry) => entry.query.trim().toLowerCase()));
+    // Query-category coverage survives a resume: it is rebuilt from the
+    // persisted query rows instead of only this worker's in-memory rounds.
+    const executedCategories = new Set<string>(
+      existingQueries.map((entry) => entry.category).filter((category): category is string => Boolean(category)),
+    );
     const existingPages = await db.researchPage.findMany({ where: { runId } });
     const pageSeen = new Set(
       existingPages
@@ -799,7 +809,10 @@ async function processDeepResearchRun(
         webSearchEnabled,
         concurrency: 2,
       });
-      for (const query of roundQueries) executed.add(query.query.toLowerCase());
+      for (const query of roundQueries) {
+        executed.add(query.query.toLowerCase());
+        executedCategories.add(query.category);
+      }
       state.searchRequests += outcome.searchRequests;
       state.budgetStopped = state.budgetStopped || outcome.budgetStopped;
       if (outcome.budgetStopped && !state.budgetStopReason) state.budgetStopReason = outcome.budgetStopReason;
@@ -826,16 +839,18 @@ async function processDeepResearchRun(
       });
 
       // Turn raw results into sources and unique business candidates. Directory
-      // and social pages remain raw results; they are never presented as a
-      // supplier's own website. Start with durable targets left by an earlier
-      // interrupted run, then add this round's new leads.
+      // listings become individual supplier candidates but are not crawled;
+      // the platform itself is never the supplier. Start with durable targets
+      // left by an earlier interrupted run, then add this round's new leads.
+      const candidateCountBefore = candidatesByKey.size;
       const newTargets: Array<{ url: string; key: string; score: number }> = [...resumableTargets];
       for (const hit of outcome.hits) {
         for (const candidate of hit.candidates) {
-          if (isDirectory(candidate.sourceUrl)) {
-            await persistSource(runId, candidate, hit.provider, sourceSeen, null);
-            continue;
-          }
+          // Directory/marketplace listings are individual businesses and are
+          // recorded as their own candidates. They are not crawled (the listing
+          // page itself is the evidence and is often access-restricted), and
+          // the platform host is never used as the supplier's website.
+          const listing = Boolean(directoryHostOf(candidate.sourceUrl));
           const key = candidateKey(candidate);
           if (!key) continue;
           const row = await ensureCandidate(runId, key, candidate, candidatesByKey);
@@ -869,7 +884,7 @@ async function processDeepResearchRun(
               });
             }
           }
-          if (candidate.sourceUrl) {
+          if (candidate.sourceUrl && !listing) {
             newTargets.push({ url: candidate.sourceUrl, key, score: targetScore(candidate, plan.product.commonTerminology) });
           }
         }
@@ -908,16 +923,38 @@ async function processDeepResearchRun(
         data: { summaryJson: stringifyJson(summary) },
       });
 
-      if (summary.exact > 0 || summary.compatible > 0) consecutiveEmptyRounds = 0;
-      else consecutiveEmptyRounds += 1;
+      const newCandidates = Math.max(0, candidatesByKey.size - candidateCountBefore);
+      if (newCandidates === 0) consecutiveEmptyRounds += 1;
+      else consecutiveEmptyRounds = 0;
 
       if (state.budgetStopped) break;
 
-      // A sufficient shortlist can stop early. The owner can still ask for more.
-      if (summary.exact >= 2 && summary.candidates >= 3) {
-        await emitEvent(runId, "ANALYZING", "Enough evidence-backed candidates found; stopping early.", round, summary);
-        break;
-      }
+      // Stopping is decided by measured coverage, not by a small candidate
+      // count. The owner can still request another pass later.
+      const priceEvidence = await db.researchEvidence
+        .count({ where: { runId, field: "unitPrice", NOT: { value: null } } })
+        .catch(() => 0);
+      const snapshot: ResearchCoverageSnapshot = {
+        round,
+        maxRounds: limits.maxRounds,
+        newCandidates,
+        totalCandidates: candidatesByKey.size,
+        exact: summary.exact,
+        compatible: summary.compatible,
+        distinctDomains: new Set(
+          [...candidatesByKey.values()].map((candidate) => candidate.domain).filter(Boolean),
+        ).size,
+        executedCategories: new Set([...executedCategories]).size,
+        plannedCategories: new Set(plan.queries.map((query) => query.category)).size,
+        providersOk: state.coverage.filter((entry) => entry.status === "OK" || entry.status === "PARTIAL").length,
+        providersConfigured: Math.max(1, state.coverage.filter((entry) => entry.status !== "NOT_CONFIGURED").length),
+        priceEvidence,
+        consecutiveLowYieldRounds: consecutiveEmptyRounds,
+        remainingQueries: Math.max(0, limits.maxQueries - executed.size),
+      };
+      const decision = evaluateResearchStop(snapshot);
+      await emitEvent(runId, "ANALYZING", decision.reason, round, { ...snapshot, decision: decision.stop });
+      if (decision.stop) break;
 
       if (round < limits.maxRounds) {
         const gaps = buildEvidenceGaps(qualified, plan);
@@ -940,6 +977,19 @@ async function processDeepResearchRun(
         });
       }
     }
+
+    // Close the loop: qualified research candidates become supplier offers,
+    // prospects and draft RFQs for this line. Without this step an
+    // automatically-researched item showed no commercial records at all.
+    const promotion = await import("../engine")
+      .then((mod) => mod.promoteResearchCandidatesToItem(item.id, runId))
+      .catch((error: unknown) => {
+        console.warn(
+          "Research promotion failed:",
+          error instanceof Error ? error.message : error,
+        );
+        return null;
+      });
 
     const finalCandidates = await db.researchCandidate.findMany({ where: { runId } });
     const summary = summarizeCandidates(finalCandidates);
@@ -982,6 +1032,12 @@ async function processDeepResearchRun(
             ]
           : []),
       ],
+      commercial: {
+        offersCreated: promotion?.offers ?? 0,
+        candidatesPromoted: promotion?.candidates ?? 0,
+        note:
+          "Only exact/compatible/possible candidates become offers. A published price remains partial evidence until freight, tax and unit are confirmed.",
+      },
       generatedAt: new Date().toISOString(),
     };
     const finished = await db.researchRun.updateMany({
@@ -1156,7 +1212,9 @@ async function ensureCandidate(
       candidateKey: key,
       canonicalName: candidate.supplierName.trim().slice(0, 220) || domain || "Unknown supplier",
       domain,
-      website: originOf(candidate.sourceUrl),
+      // A marketplace storefront is not a verified company website. It stays
+      // null until the listing discloses the supplier's own domain.
+      website: directoryHostOf(candidate.sourceUrl) ? null : originOf(candidate.sourceUrl),
       description: null,
       classification: "UNKNOWN",
       country: null,
@@ -1587,6 +1645,71 @@ function summarizeCandidates(
 
 function uniqueStrings(values: string[]): string[] {
   return [...new Set(values.map((value) => value.trim()).filter(Boolean))];
+}
+
+export type ResearchCoverageSnapshot = {
+  round: number;
+  maxRounds: number;
+  /** Supplier identities added by the round that just finished. */
+  newCandidates: number;
+  totalCandidates: number;
+  exact: number;
+  compatible: number;
+  distinctDomains: number;
+  executedCategories: number;
+  plannedCategories: number;
+  providersOk: number;
+  providersConfigured: number;
+  /** Candidates with a published unit price and currency. */
+  priceEvidence: number;
+  consecutiveLowYieldRounds: number;
+  remainingQueries: number;
+};
+
+/**
+ * Decides whether research has reached useful coverage.
+ *
+ * The previous rule stopped at two exact matches and three candidates, which
+ * could freeze discovery after a single provider answered one query — before
+ * other providers, regions, directories or catalogue pages were explored. A
+ * stop must now be justified by coverage (query categories, independent
+ * providers, distinct supplier domains) or by genuine diminishing returns.
+ */
+export function evaluateResearchStop(input: ResearchCoverageSnapshot): { stop: boolean; reason: string } {
+  const categoryCoverage =
+    input.plannedCategories > 0 ? input.executedCategories / input.plannedCategories : 1;
+  const shortlist =
+    input.exact + input.compatible >= 3 &&
+    input.distinctDomains >= 4 &&
+    categoryCoverage >= 0.8 &&
+    input.providersOk >= Math.min(2, input.providersConfigured);
+
+  if (shortlist && input.priceEvidence >= 1) {
+    return {
+      stop: true,
+      reason: `Coverage target reached: ${input.exact + input.compatible} qualified suppliers across ${input.distinctDomains} domains, ${Math.round(categoryCoverage * 100)}% of planned query categories and published price evidence.`,
+    };
+  }
+  if (
+    categoryCoverage >= 1 &&
+    input.providersOk >= input.providersConfigured &&
+    input.consecutiveLowYieldRounds >= 2
+  ) {
+    return {
+      stop: true,
+      reason: `All ${input.plannedCategories} planned query categories and ${input.providersConfigured} configured provider(s) were exercised; the last ${input.consecutiveLowYieldRounds} rounds added no new supplier.`,
+    };
+  }
+  if (input.remainingQueries === 0 && input.newCandidates === 0 && input.consecutiveLowYieldRounds >= 1) {
+    return {
+      stop: true,
+      reason: "The configured query budget is exhausted and the final round added no new supplier.",
+    };
+  }
+  return {
+    stop: false,
+    reason: `Continuing: ${Math.round(categoryCoverage * 100)}% query-category coverage, ${input.providersOk}/${input.providersConfigured} providers usable, ${input.newCandidates} new supplier(s) this round.`,
+  };
 }
 
 function canUseAi(

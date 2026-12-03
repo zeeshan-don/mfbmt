@@ -151,6 +151,27 @@ export function buildSearchQueries(item: QueryInput, limit = 4): string[] {
   const location = (item.location ?? "").trim();
   queries.push(dedupeWords(`${core} supplier${location ? ` ${location}` : ""}`));
 
+  // Supplier-channel discovery. A product-first query reaches product pages;
+  // these reach the businesses that stock the product but describe themselves
+  // by role. Each keeps the critical specification, so a channel query can
+  // never widen into an unrelated product.
+  const family = FAMILY_SYNONYMS.find((entry) =>
+    entry.match.test(`${item.description} ${item.category ?? ""}`),
+  );
+  const familyTerm = family?.terms[0] ?? item.description;
+  const channelBase = dedupeWords(`${familyTerm} ${specWords(item)}`);
+  queries.push(dedupeWords(`${channelBase} manufacturer`));
+  queries.push(dedupeWords(`${channelBase} distributor stockist${location ? ` ${location}` : ""}`));
+  queries.push(dedupeWords(`${channelBase} wholesaler importer exporter`));
+  queries.push(dedupeWords(`${channelBase} catalogue PDF datasheet`));
+
+  // Directory and marketplace storefronts host many independent sellers. They
+  // are deliberately searched by product, then expanded into individual
+  // businesses during research; the platform domain is never a supplier.
+  for (const host of ["alibaba.com", "indiamart.com", "made-in-china.com"]) {
+    queries.push(dedupeWords(`site:${host} ${core}`));
+  }
+
   const unique: string[] = [];
   const seen = new Set<string>();
   for (const query of queries) {

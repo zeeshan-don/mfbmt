@@ -605,6 +605,33 @@ export function buildResearchPlan(item: PlannerItem, context: PlannerContext = {
     });
   }
 
+  // Channel-first discovery: wholesalers, importers and exporters rarely call
+  // themselves "suppliers", so a product-first query misses them.
+  addQuery(queries, seen, {
+    query: `${family.terms[0]} ${spec} wholesaler importer exporter`,
+    productTarget: target,
+    objective: "Find wholesalers, importers and exporters that carry the product.",
+    requiredEvidence: "Product range evidence and a business identity.",
+    category: "DISTRIBUTOR",
+    reason: "Wholesale and import channels are commercially distinct from brand distributors.",
+    location,
+  });
+
+  // Public B2B directories host many independent sellers behind one domain.
+  // These queries exist to be expanded into individual business listings, not
+  // to count the platform as a supplier.
+  for (const host of ["alibaba.com", "indiamart.com", "made-in-china.com"]) {
+    addQuery(queries, seen, {
+      query: `site:${host} ${family.terms[0]} ${spec}`,
+      productTarget: target,
+      objective: `Find individual ${host} storefronts offering the requested product.`,
+      requiredEvidence: "A specific seller storefront or listing with product evidence.",
+      category: "DIRECTORY",
+      reason: "Directory listings surface lesser-known exporters that no independent website search reaches.",
+      location,
+    });
+  }
+
   addQuery(queries, seen, {
     query: `${family.terms[0]} ${spec} catalogue PDF datasheet`,
     productTarget: target,
@@ -612,6 +639,16 @@ export function buildResearchPlan(item: PlannerItem, context: PlannerContext = {
     requiredEvidence: "Catalogue or datasheet with product specifications.",
     category: "CATALOGUE",
     reason: "Catalogues contain the field-level technical evidence that snippets usually lack.",
+    location,
+  });
+
+  addQuery(queries, seen, {
+    query: `${family.terms[0]} ${spec} catalogue filetype:pdf price list`,
+    productTarget: target,
+    objective: "Find a published PDF price list for the requested specification.",
+    requiredEvidence: "PDF price list that states currency and a price unit.",
+    category: "CATALOGUE",
+    reason: "Published price lists are the only public source of comparable commercial evidence.",
     location,
   });
 
@@ -739,6 +776,7 @@ const AiQuerySchema = z.object({
           "TECHNICAL_STANDARD",
           "MANUFACTURER",
           "DISTRIBUTOR",
+          "DIRECTORY",
           "REGIONAL",
           "CATALOGUE",
           "PRODUCT_CATEGORY",

@@ -959,11 +959,26 @@ export async function extractEnquiryById(
         continue;
       }
       sourcingSlots -= 1;
-      await enqueueJob({
-        type: JOB_TYPES.RUN_SOURCING,
-        payload: { enquiryItemId: item.id },
-        idempotencyKey: `sourcing:${item.id}`,
-      });
+      // Deep research is the normal automatic strategy: it searches every
+      // configured provider, expands directory listings into individual
+      // suppliers, investigates websites and catalogues, and qualifies product
+      // matches before anything is presented as an offer. QUICK remains an
+      // explicit lower-cost mode (and the fallback when web search is off,
+      // where only the internal supplier directory can be searched).
+      if (limits.sourcingMode === "QUICK" || !limits.webSearchEnabled) {
+        await enqueueJob({
+          type: JOB_TYPES.RUN_SOURCING,
+          payload: { enquiryItemId: item.id },
+          idempotencyKey: `sourcing:${item.id}`,
+        });
+      } else {
+        await enqueueJob({
+          type: JOB_TYPES.RUN_DEEP_RESEARCH,
+          payload: { enquiryItemId: item.id },
+          idempotencyKey: `deep-research:${item.id}`,
+          maxAttempts: 2,
+        });
+      }
     }
   }
   if (cappedItems > 0) {

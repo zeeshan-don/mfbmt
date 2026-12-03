@@ -61,15 +61,62 @@ export function summarizeMatches(statuses: Array<string | null | undefined>): Ma
   return summary;
 }
 
-/** A stable supplier identity: recorded supplier id, website domain, or name. */
+/**
+ * B2B directories and marketplaces host many independent businesses behind one
+ * domain. A listing is a storefront, not the platform, so these hosts must not
+ * be used as the supplier's own domain/identity.
+ */
+export const DIRECTORY_HOST_PATTERN =
+  /(?:^|\.)(?:alibaba|1688|indiamart|made-in-china|tradeindia|thomasnet|europages|globalsources|exportersindia|ec21|tradekey|go4worldbusiness|yellowpages|amazon|ebay)\.[a-z]{2,}(?:\.[a-z]{2,})?$/i;
+
+export function hostnameOf(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).hostname.replace(/^www\./i, "").toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+/** The platform host when the URL is a directory/marketplace listing page. */
+export function directoryHostOf(url: string | null | undefined): string | null {
+  const host = hostnameOf(url);
+  return host && DIRECTORY_HOST_PATTERN.test(host) ? host : null;
+}
+
+function slugify(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+}
+
+/**
+ * A stable supplier identity: recorded supplier id, website domain, or name.
+ *
+ * For a directory listing the identity is the individual business, derived
+ * from its merchant name and, when the name is only the platform, its listing
+ * path. Two sellers on the same marketplace therefore stay two suppliers, and
+ * one seller's several listings collapse to one seller.
+ */
 export function supplierIdentity(candidate: Pick<SourcingCandidate, "supplierId" | "supplierName" | "sourceUrl">): string {
   if (candidate.supplierId) return `supplier:${candidate.supplierId}`;
-  if (candidate.sourceUrl) {
-    try {
-      return `domain:${new URL(candidate.sourceUrl).hostname.replace(/^www\./i, "").toLowerCase()}`;
-    } catch {
-      // Fall through to the normalized name.
+  const host = hostnameOf(candidate.sourceUrl);
+  if (host) {
+    if (DIRECTORY_HOST_PATTERN.test(host)) {
+      const name = candidate.supplierName.trim().toLowerCase();
+      if (name && name !== host && !DIRECTORY_HOST_PATTERN.test(name)) {
+        return `directory:${host}:${slugify(candidate.supplierName)}`;
+      }
+      try {
+        const path = new URL(candidate.sourceUrl as string).pathname.replace(/\/+$/, "");
+        return `directory:${host}:${slugify(path) || "listing"}`;
+      } catch {
+        return `directory:${host}:${slugify(candidate.supplierName)}`;
+      }
     }
+    return `domain:${host}`;
   }
   return `name:${candidate.supplierName.trim().toLowerCase()}`;
 }

@@ -1,12 +1,27 @@
 import { createHash } from "node:crypto";
 import { env } from "../../env";
-import type { AdapterContext, AdapterResult, QueryRun, SearchAdapter, SourcingCandidate } from "../types";
+import type {
+  AdapterContext,
+  AdapterResult,
+  AdapterStatus,
+  ProviderRun,
+  QueryRun,
+  SearchAdapter,
+  SourcingCandidate,
+} from "../types";
 import { extractMoq, extractPriceFromText, extractSpecsFromText, extractLeadTimeDays } from "../extract";
 import { reserveResearchOperation, settleResearchReservation } from "../research/costs";
 
 type SearchHit = { title: string; url: string; snippet: string };
 
-async function tavily(query: string): Promise<SearchHit[]> {
+type ProviderOptions = {
+  /** Tavily depth. Only page-level questions pay for advanced extraction. */
+  depth: "basic" | "advanced";
+  country: string | null;
+  language: string | null;
+};
+
+async function tavily(query: string, options: ProviderOptions): Promise<SearchHit[]> {
   const response = await fetch("https://api.tavily.com/search", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -14,12 +29,15 @@ async function tavily(query: string): Promise<SearchHit[]> {
       api_key: env.TAVILY_API_KEY,
       query,
       max_results: env.SEARCH_MAX_RESULTS,
-      search_depth: "basic",
+      // Advanced depth includes page content and costs more, so it is only used
+      // when the planned query needs catalogue/price evidence rather than a
+      // discovery snippet.
+      search_depth: options.depth,
       include_answer: false,
       // Supplier pages often block direct page fetches (HTTP 403) but Tavily
       // can return the page body with the search result. That body carries the
-      // published price and specs, so keep it as evidence.
-      include_raw_content: true,
+      // published price and specs, so keep it as evidence in advanced mode.
+      include_raw_content: options.depth === "advanced",
     }),
     signal: AbortSignal.timeout(env.SEARCH_REQUEST_TIMEOUT_MS),
   });
@@ -40,11 +58,17 @@ async function tavily(query: string): Promise<SearchHit[]> {
     }));
 }
 
-async function serper(query: string): Promise<SearchHit[]> {
+async function serper(query: string, options: ProviderOptions): Promise<SearchHit[]> {
+  const body: Record<string, unknown> = { q: query, num: env.SEARCH_MAX_RESULTS };
+  // Serper's documented geo/language controls are `gl` and `hl`. Sending an
+  // unvalidated value would make the provider reject the request, so only
+  // well-formed codes are forwarded.
+  if (options.country && /^[a-z]{2}$/i.test(options.country)) body.gl = options.country.toLowerCase();
+  if (options.language && /^[a-z]{2}(-[a-z]{2})?$/i.test(options.language)) body.hl = options.language.toLowerCase();
   const response = await fetch("https://google.serper.dev/search", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-API-KEY": env.SERPER_API_KEY },
-    body: JSON.stringify({ q: query, num: env.SEARCH_MAX_RESULTS }),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(env.SEARCH_REQUEST_TIMEOUT_MS),
   });
   if (!response.ok) {
@@ -58,10 +82,15 @@ async function serper(query: string): Promise<SearchHit[]> {
     .map((r) => ({ title: r.title ?? "Product listing", url: r.link as string, snippet: r.snippet ?? "" }));
 }
 
-async function brave(query: string): Promise<SearchHit[]> {
+async function brave(query: string, options: ProviderOptions): Promise<SearchHit[]> {
   const url = new URL("https://api.search.brave.com/res/v1/web/search");
   url.searchParams.set("q", query);
   url.searchParams.set("count", String(env.SEARCH_MAX_RESULTS));
+  // Brave returns additional snippets from the same page, which often carry the
+  // specification or price the primary snippet omits.
+  url.searchParams.set("extra_snippets", "true");
+  if (options.country && /^[a-z]{2}$/i.test(options.country)) url.searchParams.set("country", options.country.toUpperCase());
+  if (options.language) url.searchParams.set("search_lang", options.language.toLowerCase());
   const response = await fetch(url, {
     headers: { Accept: "application/json", "X-Subscription-Token": env.BRAVE_SEARCH_API_KEY },
     signal: AbortSignal.timeout(env.SEARCH_REQUEST_TIMEOUT_MS),
@@ -72,12 +101,28 @@ async function brave(query: string): Promise<SearchHit[]> {
     throw err;
   }
   const payload = (await response.json()) as {
-    web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
+    web?: {
+      results?: Array<{ title?: string; url?: string; description?: string; extra_snippets?: string[] }>;
+    };
   };
   return (payload.web?.results ?? [])
     .filter((r) => r.url)
-    .map((r) => ({ title: r.title ?? "Product listing", url: r.url as string, snippet: r.description ?? "" }));
+    .map((r) => ({
+      title: r.title ?? "Product listing",
+      url: r.url as string,
+      // Extra snippets are appended, not substituted: the primary snippet stays
+      // the primary evidence and the extras are additional context.
+      snippet: [r.description ?? "", ...(r.extra_snippets ?? [])].filter(Boolean).join("\n"),
+    }));
 }
+
+/**
+ * B2B directory and marketplace hosts. A listing on one of these domains is a
+ * storefront, not the platform itself, so the platform hostname must never
+ * become the supplier identity.
+ */
+const DIRECTORY_HOST =
+  /(?:^|\.)(?:alibaba|1688|indiamart|made-in-china|tradeindia|thomasnet|europages|globalsources|exportersindia|ec21|tradekey|go4worldbusiness|yellowpages|amazon|ebay)\.[a-z]{2,}(?:\.[a-z]{2,})?$/i;
 
 function hostOf(url: string): string {
   try {
@@ -85,6 +130,31 @@ function hostOf(url: string): string {
   } catch {
     return "Unknown supplier";
   }
+}
+
+function directoryHost(url: string): string | null {
+  const host = hostOf(url);
+  return DIRECTORY_HOST.test(host) ? host.toLowerCase() : null;
+}
+
+/**
+ * A merchant name for a directory listing. The search title usually names the
+ * business ("Shenzhen Fastener Co., Ltd - Alibaba.com"); strip the platform
+ * suffix rather than attributing the listing to the marketplace domain.
+ */
+function supplierNameFromHit(hit: SearchHit): string {
+  const host = hostOf(hit.url);
+  if (!directoryHost(hit.url)) return host;
+  const cleaned = hit.title
+    .replace(/\s*[|\-–—:]\s*[^|\-–—:]{0,40}$/i, (suffix) =>
+      /alibaba|1688|indiamart|made-in-china|tradeindia|thomasnet|europages|globalsources|exportersindia|ec21|tradekey|go4worldbusiness|amazon|ebay/i.test(
+        suffix,
+      )
+        ? ""
+        : suffix,
+    )
+    .trim();
+  return cleaned.length >= 3 ? cleaned.slice(0, 200) : host;
 }
 
 /**
@@ -106,7 +176,7 @@ function isFallbackError(error: unknown): boolean {
   return false;
 }
 
-type Provider = { name: string; search: (query: string) => Promise<SearchHit[]> };
+type Provider = { name: string; search: (query: string, options: ProviderOptions) => Promise<SearchHit[]> };
 
 class BudgetStopError extends Error {
   constructor(readonly reason: string) {
@@ -125,6 +195,11 @@ function delay(ms: number): Promise<void> {
  */
 async function searchWithRetry(provider: Provider, query: string, context: AdapterContext): Promise<SearchHit[]> {
   let lastError: unknown;
+  const options: ProviderOptions = {
+    depth: context.searchDepth === "advanced" ? "advanced" : "basic",
+    country: context.country ?? null,
+    language: context.language ?? null,
+  };
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let reservationId: string | null = null;
     try {
@@ -142,7 +217,7 @@ async function searchWithRetry(provider: Provider, query: string, context: Adapt
         if (!grant.allowed) throw new BudgetStopError(grant.reason);
         reservationId = grant.reservationId;
       }
-      const hits = await provider.search(query);
+      const hits = await provider.search(query, options);
       if (reservationId) {
         await settleResearchReservation({
           reservationId,
@@ -170,7 +245,7 @@ async function searchWithRetry(provider: Provider, query: string, context: Adapt
 }
 
 /**
- * Build the provider chain in priority order: Tavily → Serper → Brave.
+ * Build the provider list in priority order: Tavily → Serper → Brave.
  * Only providers with configured API keys are included.
  * If WEB_SEARCH_PROVIDER is explicitly set to a single provider, only that
  * provider is used (no fallback) — unless backup keys are also configured,
@@ -213,6 +288,56 @@ function getProviderChain(): Provider[] {
   return chain;
 }
 
+type ProviderCall = {
+  provider: Provider;
+  hits: SearchHit[];
+  status: AdapterStatus;
+  error?: string;
+  httpStatus?: number;
+  latencyMs: number;
+  budgetStopped: boolean;
+};
+
+async function callProvider(provider: Provider, query: string, context: AdapterContext): Promise<ProviderCall> {
+  const startedAt = Date.now();
+  try {
+    const hits = await searchWithRetry(provider, query, context);
+    return { provider, hits, status: "OK", latencyMs: Date.now() - startedAt, budgetStopped: false };
+  } catch (error) {
+    if (error instanceof BudgetStopError) {
+      return {
+        provider,
+        hits: [],
+        status: "SKIPPED",
+        error: error.reason,
+        latencyMs: Date.now() - startedAt,
+        budgetStopped: true,
+      };
+    }
+    return {
+      provider,
+      hits: [],
+      status: "FAILED",
+      error: error instanceof Error ? error.message.slice(0, 160) : "Search failed",
+      httpStatus: (error as { status?: number })?.status,
+      latencyMs: Date.now() - startedAt,
+      budgetStopped: false,
+    };
+  }
+}
+
+function priceFields(hit: SearchHit) {
+  const text = `${hit.title} ${hit.snippet}`;
+  const price = extractPriceFromText(text);
+  const specs = extractSpecsFromText(text);
+  return {
+    price,
+    specs,
+    moq: extractMoq(text),
+    leadTimeDays: extractLeadTimeDays(text),
+  };
+}
+
 export const webSearchAdapter: SearchAdapter = {
   key: "PUBLIC_WEB",
   label: "Public web search",
@@ -240,119 +365,202 @@ export const webSearchAdapter: SearchAdapter = {
       };
     }
 
+    // AGGREGATE is the deep-research strategy: every configured index answers
+    // every query and the result sets are merged. FALLBACK keeps the cheap
+    // one-provider-per-query behaviour for a single quick lookup.
+    const aggregate = context.providerStrategy === "AGGREGATE";
+
     const candidates: SourcingCandidate[] = [];
     const runs: QueryRun[] = [];
-    const seenUrls = new Set<string>();
+    const providerRuns: ProviderRun[] = [];
+    const seenUrls = new Map<string, SourcingCandidate>();
     const triedProviders: string[] = [];
     const fallbackNotes: string[] = [];
     let successfulQueries = 0;
     let failedQueries = 0;
+    // Provider-level failures must be visible even when another index answered:
+    // a run with two of three providers down is not a complete search.
+    let providerFailures = 0;
     let budgetStopped = false;
+    let budgetStopReason: string | null = null;
 
-    for (const provider of chain) {
-      triedProviders.push(provider.name);
-      const providerRuns: QueryRun[] = [];
-      const providerCandidates: SourcingCandidate[] = [];
-      const providerSeen = new Set<string>();
+    const mergeHit = (hit: SearchHit, providerName: string, query: string, rank: number) => {
+      const key = hit.url;
+      const existing = seenUrls.get(key);
+      if (existing) {
+        // The same URL found by a second index is one supplier page, not extra
+        // evidence. Record which providers corroborated it instead of creating
+        // a duplicate listing.
+        const alsoFoundBy = Array.isArray(existing.evidence?.alsoFoundBy)
+          ? (existing.evidence?.alsoFoundBy as string[])
+          : [];
+        existing.evidence = {
+          ...(existing.evidence ?? {}),
+          alsoFoundBy: [...new Set([...alsoFoundBy, providerName])],
+        };
+        return;
+      }
+      const fields = priceFields(hit);
+      const directory = directoryHost(hit.url);
+      const candidate: SourcingCandidate = {
+        adapter: webSearchAdapter.key,
+        sourceUrl: hit.url,
+        supplierName: supplierNameFromHit(hit),
+        title: hit.title,
+        snippet: hit.snippet,
+        priceText: fields.price.priceText,
+        unitPrice: fields.price.unitPrice,
+        currency: fields.price.currency,
+        moq: fields.moq,
+        availability: fields.specs.availability ?? null,
+        leadTimeDays: fields.leadTimeDays,
+        evidence: {
+          specifications: fields.specs,
+          provider: providerName,
+          query,
+          providerRank: rank,
+          discoveredAt: new Date().toISOString(),
+          ...(directory ? { directoryPlatform: directory, listingType: "DIRECTORY_LISTING" } : {}),
+        },
+        retrievedAt: new Date(),
+      };
+      seenUrls.set(key, candidate);
+      candidates.push(candidate);
+    };
 
-      for (let index = 0; index < queries.length; index += 1) {
-        const query = queries[index];
-        try {
-          const hits = await searchWithRetry(provider, query, context);
-          successfulQueries += 1;
-          providerRuns.push({ query, status: "OK", resultCount: hits.length });
-          for (const hit of hits) {
-            if (providerSeen.has(hit.url)) continue;
-            providerSeen.add(hit.url);
-            const text = `${hit.title} ${hit.snippet}`;
-            const price = extractPriceFromText(text);
-            const specs = extractSpecsFromText(text);
-            providerCandidates.push({
-              adapter: webSearchAdapter.key,
-              sourceUrl: hit.url,
-              supplierName: hostOf(hit.url),
-              title: hit.title,
-              snippet: hit.snippet,
-              priceText: price.priceText,
-              unitPrice: price.unitPrice,
-              currency: price.currency,
-              moq: extractMoq(text),
-              availability: specs.availability ?? null,
-              leadTimeDays: extractLeadTimeDays(text),
-              evidence: { specifications: specs, provider: provider.name, query },
-              retrievedAt: new Date(),
-            });
-          }
-        } catch (error) {
-          if (error instanceof BudgetStopError) {
+    if (!aggregate) {
+      // FALLBACK: complete every query on the highest-priority provider; only
+      // move to the next provider when that one yields no usable candidate.
+      // This is the cheap lookup mode and must stay cost-bounded.
+      for (const provider of chain) {
+        if (!triedProviders.includes(provider.name)) triedProviders.push(provider.name);
+        const beforeProvider = candidates.length;
+        for (let index = 0; index < queries.length; index += 1) {
+          const query = queries[index];
+          const call = await callProvider(provider, query, context);
+          providerRuns.push({
+            provider: provider.name,
+            query,
+            status: call.status,
+            resultCount: call.hits.length,
+            latencyMs: call.latencyMs,
+            error: call.error,
+          });
+          if (call.budgetStopped) {
             budgetStopped = true;
-            providerRuns.push({ query, status: "SKIPPED", resultCount: 0, error: error.reason });
-            for (const remaining of queries.slice(index + 1)) {
-              providerRuns.push({ query: remaining, status: "SKIPPED", resultCount: 0, error: "Research budget stopped before this provider call." });
-            }
+            budgetStopReason = call.error ?? "Research budget stopped before this provider call.";
+            runs.push({ query, status: "SKIPPED", resultCount: 0, error: budgetStopReason });
             break;
           }
-          failedQueries += 1;
-          const status = (error as { status?: number })?.status;
+          if (call.status === "FAILED") {
+            failedQueries += 1;
+            providerFailures += 1;
+            runs.push({ query, status: "FAILED", resultCount: 0, error: call.error });
+            if (isFallbackError({ status: call.httpStatus })) {
+              // The provider cannot serve this run: move to the next configured
+              // source. The unattempted queries stay explicitly skipped.
+              fallbackNotes.push(`${provider.name} failed; next configured source was tried.`);
+              for (const remaining of queries.slice(index + 1)) {
+                runs.push({ query: remaining, status: "SKIPPED", resultCount: 0, error: "Provider unavailable; next source used." });
+              }
+              break;
+            }
+            continue;
+          }
+          successfulQueries += 1;
+          call.hits.forEach((hit, rank) => mergeHit(hit, provider.name, query, rank + 1));
+          runs.push({ query, status: "OK", resultCount: call.hits.length });
+        }
+        if (budgetStopped) break;
+        if (candidates.length > beforeProvider) break;
+        // A successful response with zero usable results must not stop the
+        // fallback chain: another provider may have different coverage.
+        if (chain.indexOf(provider) < chain.length - 1) {
+          fallbackNotes.push(`${provider.name} returned no usable results; next configured source was tried.`);
+        }
+      }
+    } else {
+      for (let index = 0; index < queries.length; index += 1) {
+        const query = queries[index];
+        if (budgetStopped) {
+          runs.push({
+            query,
+            status: "SKIPPED",
+            resultCount: 0,
+            error: budgetStopReason ?? "Research budget stopped before this provider call.",
+          });
+          continue;
+        }
+
+        // Bounded fan-out: the chain is at most three providers, and each one
+        // is an independent request. One slow provider must not hide the
+        // results of the others, so failures are isolated per provider.
+        for (const provider of chain) {
+          if (!triedProviders.includes(provider.name)) triedProviders.push(provider.name);
+        }
+        const calls = await Promise.all(chain.map((provider) => callProvider(provider, query, context)));
+        let querySuccesses = 0;
+        for (const call of calls) {
           providerRuns.push({
+            provider: call.provider.name,
+            query,
+            status: call.status,
+            resultCount: call.hits.length,
+            latencyMs: call.latencyMs,
+            error: call.error,
+          });
+          if (call.budgetStopped) {
+            budgetStopped = true;
+            budgetStopReason = call.error ?? "Research budget stopped before this provider call.";
+            continue;
+          }
+          if (call.status === "FAILED") {
+            providerFailures += 1;
+            fallbackNotes.push(
+              `${call.provider.name} failed (${call.error ?? "network/timeout"}); other configured sources still ran.`,
+            );
+            continue;
+          }
+          querySuccesses += 1;
+          call.hits.forEach((hit, rank) => mergeHit(hit, call.provider.name, query, rank + 1));
+        }
+        if (querySuccesses > 0) {
+          successfulQueries += 1;
+          runs.push({ query, status: "OK", resultCount: calls.reduce((sum, call) => sum + call.hits.length, 0) });
+        } else if (!budgetStopped) {
+          failedQueries += 1;
+          runs.push({
             query,
             status: "FAILED",
             resultCount: 0,
-            error: error instanceof Error ? error.message.slice(0, 160) : "Search failed",
+            error: calls.find((call) => call.error)?.error ?? "No provider returned results",
           });
-          if (isFallbackError(error)) {
-            fallbackNotes.push(
-              `${provider.name} failed (${status ?? "network/timeout"}); next configured source was tried.`,
-            );
-            // Every query still has an explicit status. The unattempted ones
-            // are recorded as skipped rather than silently missing.
-            for (const remaining of queries.slice(index + 1)) {
-              providerRuns.push({
-                query: remaining,
-                status: "SKIPPED",
-                resultCount: 0,
-                error: "Provider unavailable; next source used.",
-              });
-            }
-            break;
-          }
+        } else {
+          runs.push({ query, status: "SKIPPED", resultCount: 0, error: budgetStopReason ?? undefined });
         }
-      }
-
-      runs.push(...providerRuns);
-
-      if (budgetStopped) break;
-
-      if (providerCandidates.length > 0) {
-        // Keep what this provider actually returned, even if it failed part-way.
-        for (const candidate of providerCandidates) {
-          if (candidate.sourceUrl && seenUrls.has(candidate.sourceUrl)) continue;
-          if (candidate.sourceUrl) seenUrls.add(candidate.sourceUrl);
-          candidates.push(candidate);
-        }
-        break;
-      }
-      // A successful response with zero usable results must not stop the
-      // fallback chain: another provider may have different coverage.
-      if (chain.indexOf(provider) < chain.length - 1) {
-        fallbackNotes.push(`${provider.name} returned no usable results; next configured source was tried.`);
       }
     }
 
-    const status =
-      successfulQueries > 0 && failedQueries > 0
-        ? "PARTIAL"
-        : successfulQueries > 0
-          ? "OK"
-          : failedQueries > 0
-            ? "FAILED"
-            : "SKIPPED";
+    // De-duplicate the fallback diagnostic rows so one line is not repeated per
+    // query and provider.
+    const uniqueFallbackNotes = [...new Set(fallbackNotes)];
+
+    const status: AdapterStatus =
+      budgetStopped && successfulQueries === 0
+        ? "SKIPPED"
+        : successfulQueries > 0 && (failedQueries > 0 || providerFailures > 0)
+          ? "PARTIAL"
+          : successfulQueries > 0
+            ? "OK"
+            : failedQueries > 0
+              ? "FAILED"
+              : "SKIPPED";
 
     const note =
       candidates.length === 0 && successfulQueries > 0
-        ? `Searches ran on ${[...new Set(triedProviders)].join(", ")} but returned no usable supplier results. ${fallbackNotes.join(" ")}`.trim()
-        : fallbackNotes.length > 0
-          ? fallbackNotes.join(" ")
+        ? `Searches ran on ${[...new Set(triedProviders)].join(", ")} but returned no usable supplier results. ${uniqueFallbackNotes.join(" ")}`.trim()
+        : uniqueFallbackNotes.length > 0
+          ? uniqueFallbackNotes.join(" ")
           : undefined;
 
     return {
@@ -362,6 +570,7 @@ export const webSearchAdapter: SearchAdapter = {
       queries: runs,
       candidates,
       note,
+      providerRuns,
       budgetStopped,
     };
   },

@@ -145,6 +145,11 @@ export async function upsertProspectsAndDraftRfqs(
 ): Promise<{ prospects: number; drafts: number }> {
   let prospects = 0;
   let drafts = 0;
+  // Multi-supplier RFQ preparation is an owner control, not a hidden constant:
+  // a serious tender may need several suppliers approached, while the approval
+  // gate and contact checks still apply to every draft.
+  const limits = await getOrgLimits();
+  const draftLimit = Math.max(0, Math.min(20, limits.maxDraftRfqsPerItem));
   for (const candidate of candidates.slice(0, 20)) {
     try {
       const result = await upsertProspectFromCandidate(candidate, item.category);
@@ -156,7 +161,7 @@ export async function upsertProspectsAndDraftRfqs(
       // no comparison ran, behaviour is unchanged.
       const aiAssessment = candidate.evidence?.aiComparison as { recommended?: boolean } | undefined;
       if (aiAssessment && aiAssessment.recommended === false) continue;
-      if (candidate.unitPrice != null || drafts >= 3) continue;
+      if (candidate.unitPrice != null || drafts >= draftLimit) continue;
       const supplier = await db.supplier.findUnique({
         where: { id: result.supplierId },
         select: { id: true, email: true, phone: true, whatsapp: true, doNotContact: true, status: true, identityStatus: true },
@@ -176,7 +181,6 @@ export async function upsertProspectsAndDraftRfqs(
       });
       if (draft.ok) {
         drafts += 1;
-        const limits = await getOrgLimits();
         if (limits.supplierAutoSendVerified && supplier.status === "ACTIVE" && supplier.identityStatus === "VERIFIED") {
           const owner = await db.user.findFirst({ where: { role: "OWNER", isActive: true }, select: { id: true, name: true } });
           if (owner) {

@@ -404,6 +404,8 @@ export async function saveLimitsAction(formData: FormData) {
   const saved = await saveOrgLimits({
     maxItemsPerEnquiry: number("maxItemsPerEnquiry", current.maxItemsPerEnquiry),
     maxSearchQueriesPerItem: number("maxSearchQueriesPerItem", current.maxSearchQueriesPerItem),
+    sourcingMode: formData.get("sourcingMode") === "QUICK" ? "QUICK" : "DEEP",
+    maxDraftRfqsPerItem: number("maxDraftRfqsPerItem", current.maxDraftRfqsPerItem),
     webSearchEnabled: formData.get("webSearchEnabled") === "on",
     monthlyAiBudgetAed: number("monthlyAiBudgetAed", current.monthlyAiBudgetAed),
     monthlyEnquiryAllowance: number("monthlyEnquiryAllowance", current.monthlyEnquiryAllowance),

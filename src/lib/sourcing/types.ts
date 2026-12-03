@@ -29,6 +29,20 @@ export type SourcingCandidate = {
   isDemo?: boolean;
 };
 
+/**
+ * One (provider, query) call. Kept separately from QueryRun because a single
+ * adapter can front several independent indexes; without this, provider value
+ * and latency could not be measured per index.
+ */
+export type ProviderRun = {
+  provider: string;
+  query: string;
+  status: AdapterStatus;
+  resultCount: number;
+  latencyMs: number;
+  error?: string;
+};
+
 export type AdapterResult = {
   adapter: string;
   label: string;
@@ -36,6 +50,8 @@ export type AdapterResult = {
   note?: string;
   queries: QueryRun[];
   candidates: SourcingCandidate[];
+  /** Per-provider call log when the adapter fronts more than one index. */
+  providerRuns?: ProviderRun[];
   /** A provider call was refused before the network request by the budget ledger. */
   budgetStopped?: boolean;
 };
@@ -57,6 +73,21 @@ export type AdapterContext = {
   };
   /** True when a public page may be fetched for evidence. */
   fetchPages: boolean;
+  /**
+   * How independent search providers are combined for one query.
+   *
+   * FALLBACK (default) stops at the first provider that returns usable
+   * results — cheap, and right for a one-shot lookup. AGGREGATE asks every
+   * configured provider and merges the result sets, which is the only mode in
+   * which a second index can contribute suppliers the first one missed.
+   */
+  providerStrategy?: "FALLBACK" | "AGGREGATE";
+  /** Tavily depth. "advanced" is reserved for queries that need page evidence. */
+  searchDepth?: "basic" | "advanced";
+  /** ISO-3166 alpha-2 country used for provider geo-targeting, when supported. */
+  country?: string | null;
+  /** Search language used for provider language targeting, when supported. */
+  language?: string | null;
   /** Present only for a persisted Deep Research run; adapters use it before paid calls. */
   researchBudget?: Omit<ResearchBudgetContext, "operationKey" | "service"> & { operationPrefix: string };
 };

@@ -7,6 +7,15 @@ import { getRate } from "./costing/fx";
 export type OrgLimits = {
   maxItemsPerEnquiry: number;
   maxSearchQueriesPerItem: number;
+  /**
+   * Automatic sourcing strategy for eligible lines.
+   *
+   * DEEP (default) runs the multi-stage supplier-research workflow; QUICK keeps
+   * the cheaper one-pass search. Both obey the same organization budget policy.
+   */
+  sourcingMode: "DEEP" | "QUICK";
+  /** Supplier RFQ drafts prepared per sourced line (always approval-gated). */
+  maxDraftRfqsPerItem: number;
   webSearchEnabled: boolean;
   monthlyAiBudgetAed: number;
   monthlyEnquiryAllowance: number;
@@ -18,7 +27,13 @@ export type OrgLimits = {
 
 const GENERAL_DEFAULTS: OrgLimits = {
   maxItemsPerEnquiry: 5,
-  maxSearchQueriesPerItem: 2,
+  // A supplier-discovery pass needs distinct query intents: exact
+  // specification, terminology, manufacturer, distributor, region, catalogue
+  // and directory/storefront discovery. Two or three phrases never covered
+  // that, which is why shallow runs returned 0-1 suppliers.
+  maxSearchQueriesPerItem: 6,
+  sourcingMode: "DEEP",
+  maxDraftRfqsPerItem: 5,
   webSearchEnabled: true,
   monthlyAiBudgetAed: 100,
   monthlyEnquiryAllowance: 500,
@@ -30,7 +45,7 @@ const GENERAL_DEFAULTS: OrgLimits = {
 
 const OGS_DEFAULTS: OrgLimits = {
   ...GENERAL_DEFAULTS,
-  maxSearchQueriesPerItem: 3,
+  maxSearchQueriesPerItem: 8,
   monthlyAiBudgetAed: 250,
   monthlyEnquiryAllowance: 1_200,
 };
@@ -55,7 +70,9 @@ export async function getOrgLimits(): Promise<OrgLimits> {
   ]);
   return {
     maxItemsPerEnquiry: clampNumber(stored.maxItemsPerEnquiry, defaults.maxItemsPerEnquiry, 1, 50),
-    maxSearchQueriesPerItem: clampNumber(stored.maxSearchQueriesPerItem, defaults.maxSearchQueriesPerItem, 1, 10),
+    maxSearchQueriesPerItem: clampNumber(stored.maxSearchQueriesPerItem, defaults.maxSearchQueriesPerItem, 1, 20),
+    sourcingMode: stored.sourcingMode === "QUICK" ? "QUICK" : "DEEP",
+    maxDraftRfqsPerItem: clampNumber(stored.maxDraftRfqsPerItem, defaults.maxDraftRfqsPerItem, 0, 20),
     webSearchEnabled: typeof stored.webSearchEnabled === "boolean" ? stored.webSearchEnabled : defaults.webSearchEnabled,
     monthlyAiBudgetAed: clampNumber(stored.monthlyAiBudgetAed, defaults.monthlyAiBudgetAed, 0, 100_000),
     monthlyEnquiryAllowance: clampNumber(stored.monthlyEnquiryAllowance, defaults.monthlyEnquiryAllowance, 0, 100_000),
@@ -72,7 +89,9 @@ export async function saveOrgLimits(input: Partial<OrgLimits>): Promise<OrgLimit
     ...current,
     ...input,
     maxItemsPerEnquiry: clampNumber(input.maxItemsPerEnquiry ?? current.maxItemsPerEnquiry, current.maxItemsPerEnquiry, 1, 50),
-    maxSearchQueriesPerItem: clampNumber(input.maxSearchQueriesPerItem ?? current.maxSearchQueriesPerItem, current.maxSearchQueriesPerItem, 1, 10),
+    maxSearchQueriesPerItem: clampNumber(input.maxSearchQueriesPerItem ?? current.maxSearchQueriesPerItem, current.maxSearchQueriesPerItem, 1, 20),
+    sourcingMode: input.sourcingMode === "QUICK" ? "QUICK" : input.sourcingMode === "DEEP" ? "DEEP" : current.sourcingMode,
+    maxDraftRfqsPerItem: clampNumber(input.maxDraftRfqsPerItem ?? current.maxDraftRfqsPerItem, current.maxDraftRfqsPerItem, 0, 20),
     monthlyAiBudgetAed: clampNumber(input.monthlyAiBudgetAed ?? current.monthlyAiBudgetAed, current.monthlyAiBudgetAed, 0, 100_000),
     monthlyEnquiryAllowance: clampNumber(input.monthlyEnquiryAllowance ?? current.monthlyEnquiryAllowance, current.monthlyEnquiryAllowance, 0, 100_000),
     searchCacheTtlDays: clampNumber(input.searchCacheTtlDays ?? current.searchCacheTtlDays, current.searchCacheTtlDays, 1, 90),

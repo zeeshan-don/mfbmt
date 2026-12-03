@@ -891,9 +891,20 @@ export default async function SettingsPage({
               Maximum items sourced per enquiry
               <input name="maxItemsPerEnquiry" type="number" min={1} max={50} defaultValue={limits.maxItemsPerEnquiry} className={`${inputClass} mt-1 tabular`} />
             </label>
-            <label className="block text-xs text-soft">
-              Maximum search queries per item
-              <input name="maxSearchQueriesPerItem" type="number" min={1} max={10} defaultValue={limits.maxSearchQueriesPerItem} className={`${inputClass} mt-1 tabular`} />
+                        <label className="block text-xs text-soft">
+              Maximum search queries per item
+              <input name="maxSearchQueriesPerItem" type="number" min={1} max={20} defaultValue={limits.maxSearchQueriesPerItem} className={`${inputClass} mt-1 tabular`} />
+            </label>
+            <label className="block text-xs text-soft">
+              Automatic sourcing depth
+              <select name="sourcingMode" defaultValue={limits.sourcingMode} className={`${inputClass} mt-1`}>
+                <option value="DEEP">Deep research (all providers, sites, catalogues)</option>
+                <option value="QUICK">Quick search (one pass, lowest cost)</option>
+              </select>
+            </label>
+            <label className="block text-xs text-soft">
+              Maximum supplier RFQ drafts per item
+              <input name="maxDraftRfqsPerItem" type="number" min={0} max={20} defaultValue={limits.maxDraftRfqsPerItem} className={`${inputClass} mt-1 tabular`} />
             </label>
             <label className="block text-xs text-soft">
               Monthly AI budget (AED)

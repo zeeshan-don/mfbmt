@@ -3,6 +3,9 @@ import type { ResearchQuery } from "../../validation/research";
 
 export type ResearchSearchResult = {
   query: ResearchQuery;
+  /** The adapter that served this row (PUBLIC_WEB, INTERNAL_SUPPLIERS, ...). */
+  adapterKey: string;
+  /** The actual index that answered, when the adapter fronts several. */
   provider: string;
   providerLabel: string;
   status: string;
@@ -39,10 +42,35 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
   return results;
 }
 
+const COUNTRY_BY_REGION: Array<{ match: RegExp; country: string }> = [
+  { match: /\b(uae|united arab emirates|dubai|sharjah|abu dhabi|ajman)\b/i, country: "AE" },
+  { match: /\b(saudi|ksa|riyadh|jeddah|dammam)\b/i, country: "SA" },
+  { match: /\b(qatar|doha)\b/i, country: "QA" },
+  { match: /\b(kuwait)\b/i, country: "KW" },
+  { match: /\b(oman|muscat)\b/i, country: "OM" },
+  { match: /\b(bahrain|manama)\b/i, country: "BH" },
+  { match: /\b(india|mumbai|chennai|gujarat)\b/i, country: "IN" },
+  { match: /\b(china|shanghai|shenzhen|ningbo)\b/i, country: "CN" },
+];
+
+function countryFor(location: string | null | undefined): string | null {
+  if (!location) return null;
+  return COUNTRY_BY_REGION.find((entry) => entry.match.test(location))?.country ?? null;
+}
+
+/** Arabic-language supplier pages are expected when the query itself is Arabic. */
+function languageFor(query: string): string | null {
+  return /[\u0600-\u06FF]/.test(query) ? "ar" : null;
+}
+
 /**
  * Runs planned queries against every connected adapter. Each query/provider
  * pair keeps its own status, so a failed provider is never hidden behind a
  * working one and a raw search-result count is never shown as a supplier count.
+ *
+ * Deep research always asks every configured index (AGGREGATE). The previous
+ * fallback behaviour meant a second provider was only consulted when the first
+ * returned nothing, so a one-result Tavily response could end discovery.
  */
 export async function executeResearchQueries(input: {
   queries: ResearchQuery[];
@@ -50,18 +78,33 @@ export async function executeResearchQueries(input: {
   adapters: SearchAdapter[];
   webSearchEnabled: boolean;
   concurrency?: number;
+  /** Delivery country used for provider geo-targeting. */
+  country?: string | null;
 }): Promise<ResearchSearchOutcome> {
   const hits: ResearchSearchResult[] = [];
   const notes: string[] = [];
   let searchRequests = 0;
+  let providerCalls = 0;
   let budgetStopped = false;
 
   const perQuery = await mapLimit(input.queries, input.concurrency ?? 2, async (query) => {
     const queryHits: ResearchSearchResult[] = [];
+    const country = countryFor(query.location) ?? (countryFor(input.context.request.description) ?? input.country ?? null);
+    const queryContext: AdapterContext = {
+      ...input.context,
+      providerStrategy: "AGGREGATE",
+      // Advanced depth pulls page content, which is what a catalogue or price
+      // question needs. Discovery-only queries stay on the cheaper basic depth.
+      searchDepth:
+        query.category === "CATALOGUE" || query.category === "EXACT_SPECIFICATION" ? "advanced" : "basic",
+      country,
+      language: languageFor(query.query),
+    };
     for (const adapter of input.adapters) {
       if (adapter.key === "PUBLIC_WEB" && !input.webSearchEnabled) {
         queryHits.push({
           query,
+          adapterKey: adapter.key,
           provider: adapter.key,
           providerLabel: adapter.label,
           status: "NOT_CONFIGURED",
@@ -74,6 +117,7 @@ export async function executeResearchQueries(input: {
       if (!adapter.available()) {
         queryHits.push({
           query,
+          adapterKey: adapter.key,
           provider: adapter.key,
           providerLabel: adapter.label,
           status: "NOT_CONFIGURED",
@@ -85,7 +129,7 @@ export async function executeResearchQueries(input: {
       }
       try {
         searchRequests += 1;
-        const result = await adapter.search([query.query], input.context);
+        const result = await adapter.search([query.query], queryContext);
         budgetStopped = budgetStopped || Boolean(result.budgetStopped);
         const count = result.candidates.length;
         // An adapter that refused a call before the network request carries
@@ -94,28 +138,57 @@ export async function executeResearchQueries(input: {
         const refusalReason = result.budgetStopped
           ? result.queries.find((row) => row.error)?.error
           : undefined;
-        queryHits.push({
-          query,
-          provider: adapter.key,
-          providerLabel: adapter.label,
-          status: result.status,
-          resultCount: count,
-          error: result.note ?? refusalReason,
-          candidates: result.candidates.map((candidate) => ({
-            ...candidate,
-            evidence: {
-              ...(candidate.evidence ?? {}),
-              discoveryProvider: String(candidate.evidence?.provider ?? adapter.key),
-              discoveryQuery: query.query,
-              researchCategory: query.category,
-              researchObjective: query.objective,
-            },
-          })),
-        });
+        const mappedCandidates = result.candidates.map((candidate) => ({
+          ...candidate,
+          evidence: {
+            ...(candidate.evidence ?? {}),
+            discoveryProvider: String(candidate.evidence?.provider ?? adapter.key),
+            discoveryQuery: query.query,
+            researchCategory: query.category,
+            researchObjective: query.objective,
+            aggregator: adapter.key,
+          },
+        }));
+
+        // Per-provider rows keep provider value measurable. The candidates are
+        // attached once (to the first row) because they are already merged and
+        // carry their own provider attribution.
+        if (result.providerRuns && result.providerRuns.length > 0) {
+          result.providerRuns.forEach((run, index) => {
+            queryHits.push({
+              query,
+              adapterKey: adapter.key,
+              provider: run.provider,
+              providerLabel: `${adapter.label} · ${run.provider}`,
+              status: run.status,
+              resultCount: run.resultCount,
+              error: run.error,
+              candidates: index === 0 ? mappedCandidates : [],
+            });
+            if (adapter.key !== "INTERNAL_SUPPLIERS" && ["OK", "PARTIAL", "FAILED"].includes(run.status)) {
+              providerCalls += 1;
+            }
+          });
+        } else {
+          queryHits.push({
+            query,
+            adapterKey: adapter.key,
+            provider: adapter.key,
+            providerLabel: adapter.label,
+            status: result.status,
+            resultCount: count,
+            error: result.note ?? refusalReason,
+            candidates: mappedCandidates,
+          });
+          if (adapter.key !== "INTERNAL_SUPPLIERS" && ["OK", "PARTIAL", "FAILED"].includes(result.status)) {
+            providerCalls += 1;
+          }
+        }
         if (result.note) notes.push(`${adapter.label}: ${result.note}`);
       } catch (error) {
         queryHits.push({
           query,
+          adapterKey: adapter.key,
           provider: adapter.key,
           providerLabel: adapter.label,
           status: "FAILED",
@@ -132,7 +205,7 @@ export async function executeResearchQueries(input: {
 
   const coverageMap = new Map<string, CoverageEntry>();
   for (const adapter of input.adapters) {
-    const rows = hits.filter((hit) => hit.provider === adapter.key);
+    const rows = hits.filter((hit) => hit.adapterKey === adapter.key);
     const statuses = new Set(rows.map((row) => row.status));
     const status = statuses.has("OK")
       ? statuses.has("FAILED") || statuses.has("PARTIAL")
@@ -167,8 +240,6 @@ export async function executeResearchQueries(input: {
     notes: [...new Set(notes)],
     budgetStopped,
     budgetStopReason: hits.find((hit) => hit.status === "SKIPPED" && hit.error)?.error ?? null,
-    providerCalls: hits.filter(
-      (hit) => hit.provider !== "INTERNAL_SUPPLIERS" && ["OK", "PARTIAL", "FAILED"].includes(hit.status),
-    ).length,
+    providerCalls,
   };
 }

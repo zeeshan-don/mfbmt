@@ -333,4 +333,95 @@ describe("end-to-end deep research with a connected web source", () => {
     expect(run?.pages.some((page) => page.url.includes("pressure"))).toBe(true);
     expect(run?.queries.some((query) => query.category === "FOLLOW_UP")).toBe(true);
   });
+
+  it("promotes qualified research candidates into supplier offers for the line", async () => {
+    const org = `org_deep_promote_${RUN}`;
+    organizationIds.push(org);
+    await rawDb.organization.create({
+      data: {
+        id: org,
+        slug: `deep-promote-${RUN}`,
+        name: "Deep Promotion Test",
+        country: "AE",
+        defaultCurrency: "AED",
+        status: "ACTIVE",
+      },
+    });
+    const enquiry = await rawDb.enquiry.create({
+      data: {
+        organizationId: org,
+        publicRef: `ENQ-DEEP-PROMOTE-${RUN}`,
+        channel: "MANUAL",
+        rawText: "Carbon steel long radius elbow 6 inch ASTM A234 WPB schedule 40 class 150",
+        deliveryLocation: "Dubai, UAE",
+        status: "SOURCING",
+      },
+    });
+    const item = await rawDb.enquiryItem.create({
+      data: {
+        organizationId: org,
+        enquiryId: enquiry.id,
+        description: "Carbon steel long radius elbow",
+        category: "Pipe Fittings",
+        size: "6 inch",
+        material: "Carbon Steel",
+        grade: "WPB",
+        pressureRating: "Class 150",
+        schedule: "SCH 40",
+        standard: "ASTM A234",
+        quantity: 10,
+        quantityToSource: 10,
+        unit: "pcs",
+        missingFields: "[]",
+      },
+    });
+
+    const pricedHtml = `<!doctype html><html><head><title>Gulf Fittings — Carbon Steel Elbow</title></head>
+<body><h1>Carbon steel long radius elbow</h1>
+<p>Carbon Steel ASTM A234 WPB 6 inch schedule 40 class 150 butt weld.</p>
+<p>Price: USD 12.50 per piece. MOQ 5 pcs. Lead time 7 days.</p>
+<a href="/contact">Contact</a></body></html>`;
+
+    fetchMock.mockImplementation(async (url) => {
+      const body = String(url).includes("/contact")
+        ? "<html><title>Contact</title><body>Contact our sales office in Dubai.</body></html>"
+        : pricedHtml;
+      return {
+        ok: true,
+        status: "OK",
+        finalUrl: String(url),
+        contentType: "text/html",
+        body: Buffer.from(body),
+        text: body.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim(),
+        links: ["/contact"],
+        truncated: false,
+      };
+    });
+
+    const result = await runWithTenant({ organizationId: org, source: "test" }, () =>
+      runDeepResearchForItem(item.id, { maxQueries: 6, maxRounds: 1, maxUrls: 3 }),
+    );
+    expect(result.exact).toBe(1);
+
+    // The automatic deep-research run must leave the same commercial records a
+    // one-pass search would: a search result, an offer and an updated line.
+    const offers = await rawDb.supplierOffer.findMany({ where: { enquiryItemId: item.id } });
+    expect(offers).toHaveLength(1);
+    expect(offers[0].matchStatus).toBe("EXACT");
+    expect(offers[0].unitPrice).toBe(12.5);
+    expect(offers[0].currency).toBe("USD");
+    expect(offers[0].verificationStatus).toBe("PARTIAL");
+
+    // The line moves to the normal owner approval gate, exactly as it does
+    // after a one-pass search with offers.
+    const stored = await rawDb.enquiryItem.findUnique({ where: { id: item.id } });
+    expect(stored?.sourcingStatus).toBe("AWAITING_APPROVAL");
+
+    // Retried promotion is idempotent: the same source URL is not duplicated.
+    const { promoteResearchCandidatesToItem } = await import("../src/lib/sourcing/engine");
+    await runWithTenant({ organizationId: org, source: "test" }, () =>
+      promoteResearchCandidatesToItem(item.id, result.runId ?? undefined),
+    );
+    expect(await rawDb.supplierOffer.count({ where: { enquiryItemId: item.id } })).toBe(1);
+  });
 });
