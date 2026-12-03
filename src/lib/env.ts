@@ -48,6 +48,12 @@ const schema = z.object({
   SCHEDULED_WORKER_STALE_MS: z.coerce.number().default(720_000),
   SCHEDULED_DRAIN_BUDGET_MS: z.coerce.number().default(240_000),
   SCHEDULED_MAX_JOBS: z.coerce.number().default(20),
+  /**
+   * Minutes between scheduled drain runs. Must match the cron schedule in
+   * vercel.json (a step schedule every N minutes); the UI uses it to show the
+   * next run time.
+   */
+  SCHEDULED_INTERVAL_MINUTES: z.coerce.number().default(2),
   WORKER_HEARTBEAT_MS: z.coerce.number().default(20_000),
   INVENTORY_BATCH_CONCURRENCY: z.coerce.number().default(5),
   WORKER_HEALTH_PORT: z.coerce.number().default(3001),

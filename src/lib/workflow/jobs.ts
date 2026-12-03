@@ -367,6 +367,71 @@ export async function workerLiveness(staleAfterMs = env.WORKER_STALE_MS): Promis
   };
 }
 
+/**
+ * Next fire time for a `*\/N * * * *` cron, aligned to UTC minute boundaries
+ * (which is how Vercel and QStash schedule). Always in the future, so a page
+ * rendered just after a run shows the following one rather than "now".
+ */
+export function nextCronRunAt(now: Date, everyMinutes: number): Date {
+  const interval = Math.max(1, Math.min(Math.floor(everyMinutes) || 1, 60));
+  const next = new Date(now.getTime());
+  next.setUTCSeconds(0, 0);
+  next.setUTCMinutes(next.getUTCMinutes() + 1);
+  // At most `interval` steps, so an interval that does not divide 60 still ends.
+  for (let step = 0; step < 60 && next.getUTCMinutes() % interval !== 0; step += 1) {
+    next.setUTCMinutes(next.getUTCMinutes() + 1);
+  }
+  return next;
+}
+
+export type WorkerSchedule = {
+  mode: WorkerMode | null;
+  status: WorkerLiveness["status"];
+  lastSeenAt: Date | null;
+  /** Null for a continuous worker: it polls instead of waiting for a schedule. */
+  nextRunAt: Date | null;
+  /** Set only in scheduled mode. */
+  intervalMinutes: number | null;
+  /** Set only in continuous mode, from the worker's own heartbeat metadata. */
+  pollMs: number | null;
+};
+
+/**
+ * What the UI needs to explain the worker's cadence: when it last ran, and when
+ * the next run is due. A continuous worker has no next run, so its poll interval
+ * is reported instead.
+ */
+export async function workerSchedule(now: Date = new Date()): Promise<WorkerSchedule> {
+  const liveness = await workerLiveness();
+  const intervalMinutes = Math.max(1, Math.min(Math.floor(env.SCHEDULED_INTERVAL_MINUTES) || 1, 60));
+
+  if (liveness.mode === "continuous") {
+    const row = await rawDb.workerHeartbeat
+      .findFirst({ orderBy: { lastSeenAt: "desc" }, select: { metaJson: true } })
+      .catch(() => null);
+    const pollMs = Number(parseJson<Record<string, unknown>>(row?.metaJson, {}).pollMs) || null;
+    return {
+      mode: "continuous",
+      status: liveness.status,
+      lastSeenAt: liveness.lastSeenAt,
+      nextRunAt: null,
+      intervalMinutes: null,
+      pollMs,
+    };
+  }
+
+  // Scheduled mode, and the empty-registry case: the deployment still runs on
+  // the cron, so the next fire time is meaningful even before the first run.
+  return {
+    mode: liveness.mode ?? "scheduled",
+    status: liveness.status,
+    lastSeenAt: liveness.lastSeenAt,
+    nextRunAt: nextCronRunAt(now, intervalMinutes),
+    intervalMinutes,
+    pollMs: null,
+  };
+}
+
 /** Tenants with queued work, used by the worker's recurring-job planner. */
 export async function activeTenantIds(): Promise<string[]> {
   const organizations = await rawDb.organization.findMany({

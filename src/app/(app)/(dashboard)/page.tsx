@@ -4,12 +4,13 @@ import { requireUser } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
 import { timeAgo, truncate } from "@/lib/format";
 import { ENQUIRY_STATUS_LABELS, label } from "@/lib/constants";
-import { queueStats, workerLiveness } from "@/lib/workflow/jobs";
+import { queueStats, workerSchedule } from "@/lib/workflow/jobs";
 import { getMonthlyUsage } from "@/lib/usage";
 import { getOrgLimits, aiBudgetStatus } from "@/lib/limits";
 import { ownerDashboardSummary } from "@/lib/orders/dashboard";
 import { getOwnerWorkQueue, type OwnerWorkItem } from "@/lib/workflow/ownerWorkQueue";
 import { Badge, Card, CardHeader, DataTable, EmptyState, PageHeader, Td, Th, statusTone } from "@/components/ui";
+import { WorkerRunTimer } from "@/components/worker-run-timer";
 import { AlertTriangle, BadgeCheck, Boxes, Inbox, MessageSquare, Radar } from "lucide-react";
 
 export const dynamic = "force-dynamic";
@@ -57,7 +58,7 @@ export default async function OverviewPage() {
           include: { supplier: { select: { name: true } }, enquiryItem: { select: { description: true } } },
         }),
     queueStats(),
-    workerLiveness(),
+    workerSchedule(),
   ]);
   const { needsReview, pendingSourcingApprovals, clarificationItems, quoteResponses, pendingQuoteApprovals, shortLines, overdueResponses } = attentionStats;
   const [orderBoard, ownerQueue] = user.role === "OWNER"
@@ -510,6 +511,17 @@ export default async function OverviewPage() {
                   <Badge tone="neutral">Unknown</Badge>
                 )}
               </li>
+              <li className="flex items-center justify-between gap-3 px-4 py-2.5">
+                <span className="shrink-0 text-soft">Next run</span>
+                <WorkerRunTimer
+                  mode={worker.mode}
+                  status={worker.status}
+                  lastSeenAt={worker.lastSeenAt ? worker.lastSeenAt.toISOString() : null}
+                  nextRunAt={worker.nextRunAt ? worker.nextRunAt.toISOString() : null}
+                  intervalMinutes={worker.intervalMinutes}
+                  pollMs={worker.pollMs}
+                />
+              </li>
               <li className="flex items-center justify-between px-4 py-2.5">
                 <span className="text-soft">Jobs waiting / running</span>
                 <span className="tabular text-ink">{queue.queued} / {queue.processing}</span>
@@ -523,7 +535,16 @@ export default async function OverviewPage() {
             </ul>
             {worker.status !== "HEALTHY" ? (
               <p className="border-t border-line px-4 py-2.5 text-[11px] text-warn">
-                Queued work will not move until <code className="rounded bg-elevated px-1">npm run worker</code> is running.
+                {worker.mode === "continuous" ? (
+                  <>
+                    Queued work will not move until <code className="rounded bg-elevated px-1">npm run worker</code> is running.
+                  </>
+                ) : (
+                  <>
+                    No scheduled run has been recorded yet. Queued work starts on the next cron run; check that the scheduler
+                    is enabled.
+                  </>
+                )}
               </p>
             ) : null}
           </Card>
