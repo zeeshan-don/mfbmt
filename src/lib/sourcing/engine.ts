@@ -2,6 +2,7 @@ import { db } from "../db";
 import { parseJson, stringifyJson } from "../json";
 import { matchProduct } from "../inventory/matching";
 import { parseFastenerSpec, parseFastenerSpecJson } from "../fasteners/spec";
+import { canQuoteFastener } from "../fasteners/requirements";
 import {
   industrialSpecFromFields,
   parseIndustrialSpecJson,
@@ -12,10 +13,12 @@ import { isServiceCategory, isServiceDescription } from "../catalog/industrialSp
 import { getSearchAdapters } from "./registry";
 import { fetchPublicPage } from "./pages";
 import {
+  detectCurrency,
   extractLeadTimeDays,
   extractMoq,
   extractPriceFromText,
   extractSpecsFromText,
+  extractStructuredPriceFromHtml,
 } from "./extract";
 import type { AdapterContext, CoverageEntry, SourcingCandidate } from "./types";
 import { getOrgLimits } from "../limits";
@@ -80,7 +83,18 @@ async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<
       candidate.evidence = { ...(candidate.evidence ?? {}), pageFetch: page.status, pageNote: page.note };
       continue;
     }
-    const price = extractPriceFromText(page.text);
+    // Many supplier product pages publish their price only in JSON-LD, Open
+    // Graph or microdata. htmlToText strips scripts, so read those blocks too.
+    const structured = extractStructuredPriceFromHtml(page.html);
+    const visible = extractPriceFromText(page.text);
+    const price =
+      structured.unitPrice != null
+        ? {
+            unitPrice: structured.unitPrice,
+            currency: structured.currency,
+            priceText: structured.priceText,
+          }
+        : visible;
     const specs = extractSpecsFromText(`${candidate.title}\n${page.text.slice(0, 8000)}`);
     const publicContacts = extractPublicContacts(page.text, page.finalUrl, page.links);
     candidate.evidence = {
@@ -92,7 +106,7 @@ async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<
     };
     if (candidate.unitPrice == null && price.unitPrice != null) {
       candidate.unitPrice = price.unitPrice;
-      candidate.currency = price.currency ?? candidate.currency;
+      candidate.currency = price.currency ?? candidate.currency ?? detectCurrency(page.text);
       candidate.priceText = price.priceText;
     }
     if (candidate.moq == null) candidate.moq = extractMoq(page.text);
@@ -121,8 +135,11 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
   const item = await db.enquiryItem.findUnique({ where: { id: enquiryItemId }, include: { enquiry: true } });
   if (!item) throw new Error("Enquiry item not found");
 
-  const missing = parseJson<string[]>(item.missingFields, []);
-  if (missing.length > 0) {
+  // Only size/thread/length gaps make a meaningful comparable quote
+  // impossible. A missing material or property class is asked of the supplier
+  // instead of silently leaving the line queued for ever.
+  const requestedSpec = parseFastenerSpecJson(item.fastenerSpecJson);
+  if (requestedSpec && !canQuoteFastener(requestedSpec)) {
     await db.enquiryItem.update({ where: { id: item.id }, data: { sourcingStatus: "NOT_STARTED" } });
     return {
       sessionId: null,
@@ -131,7 +148,7 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
       results: 0,
       offers: 0,
       suppliers: 0,
-      message: "More product details are needed before suppliers can be searched.",
+      message: "Confirm the size and thread before a supplier can quote a comparable part.",
     };
   }
   if (isServiceCategory(item.category) || isServiceDescription(item.description)) {
@@ -425,6 +442,10 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
     });
 
     if (match.status === "NO_MATCH") continue;
+    // A listing without any stated price is evidence, not a supplier offer. A
+    // row with no price would otherwise show "missing price, currency, freight"
+    // forever and could never produce a final price.
+    if (candidate.unitPrice == null) continue;
 
     const status =
       match.status === "EXACT" || match.status === "EQUIVALENT"
@@ -553,7 +574,7 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
       uniqueCandidates.length === 0
         ? "The search ran but returned no supplier listing to check. This does not prove that no supplier exists."
         : offerCount === 0
-          ? `${uniqueCandidates.length} listing${uniqueCandidates.length === 1 ? "" : "s"} checked across ${connectedSources} source${connectedSources === 1 ? "" : "s"}; none provides verifiable evidence for this specification.`
+          ? `${uniqueCandidates.length} listing${uniqueCandidates.length === 1 ? "" : "s"} checked across ${connectedSources} source${connectedSources === 1 ? "" : "s"}; none states a public price. Request a quotation from these suppliers for a final price.`
           : `${evidenceSupplierKeys.size} supplier candidate${evidenceSupplierKeys.size === 1 ? "" : "s"} with relevant product evidence across ${connectedSources} source${connectedSources === 1 ? "" : "s"}.`,
   };
 }

@@ -110,7 +110,9 @@ export async function recomputeOffersForItem(enquiryItemId: string) {
             entry.evaluation.blockers.length > 0
               ? entry.evaluation.blockers.join(" ")
               : entry.evaluation.eligible && !entry.evaluation.rankable
-                ? `Cost information is incomplete: ${entry.offer.landed.missing.join(", ")}.`
+                ? entry.offer.landed.knownTotal != null
+                  ? "Indicative price only; the final landed price needs supplier confirmation."
+                  : "No confirmed price yet; ask the supplier for a quotation."
                 : null,
         },
       });

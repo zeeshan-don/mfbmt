@@ -29,6 +29,12 @@ export type LandedCost = {
   otherCharges: number | null;
   taxes: number | null;
   total: number | null;
+  /**
+   * Sum of the components that are actually known (for example the product
+   * cost when freight is not stated). It is a visible indicative amount, never
+   * the final landed price and never used for ranking.
+   */
+  knownTotal: number | null;
   /** Cost per requested unit, including overbuy but excluding unallocated freight. */
   effectiveUnitCost: number | null;
   onlyProductCost: boolean;
@@ -117,6 +123,12 @@ export function computeLandedCost(input: LandedCostInput): LandedCost {
   const total = allKnown
     ? round2(components.reduce<number>((sum, value) => sum + (value ?? 0), 0))
     : null;
+  const knownTotal =
+    productCost != null
+      ? round2(
+          components.reduce<number>((sum, value) => sum + (value ?? 0), 0),
+        )
+      : null;
 
   const complete = missing.length === 0 && total != null;
 
@@ -139,6 +151,7 @@ export function computeLandedCost(input: LandedCostInput): LandedCost {
     otherCharges,
     taxes,
     total,
+    knownTotal,
     effectiveUnitCost,
     onlyProductCost: complete && input.shippingCost === 0 && input.otherCharges === 0,
     complete,

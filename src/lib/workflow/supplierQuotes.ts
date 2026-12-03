@@ -8,6 +8,7 @@ import { sendWhatsAppText } from "../intake/whatsapp";
 import { activeEmailProvider, sendEmail } from "../email/send";
 import { getWhatsAppCredentials } from "../integrations/whatsapp";
 import { parseFastenerSpec, parseFastenerSpecJson } from "../fasteners/spec";
+import { rfqClarifications } from "../fasteners/requirements";
 import { industrialSpecFromFields, parseIndustrialSpecJson } from "../catalog/industrialSpec";
 import { getCurrentOrganization } from "../organization";
 import { supplierSendGuard } from "../suppliers/sendGuard";
@@ -65,6 +66,8 @@ function rfqItemFor(item: {
   quantity: number;
   unit: string;
   missingFields: string;
+  /** Product-specific clarification wording; replaces generic labels when set. */
+  clarifications?: string[] | null;
 }): SupplierRfqItem {
   return {
     description: item.description,
@@ -77,7 +80,7 @@ function rfqItemFor(item: {
     schedule: item.schedule,
     standard: item.standard,
     brand: item.brand,
-    missingFields: parseJson<string[]>(item.missingFields, []),
+    missingFields: item.clarifications ?? parseJson<string[]>(item.missingFields, []),
     sourceRef: null,
   };
 }
@@ -127,7 +130,9 @@ export async function createSupplierQuoteRequest(input: {
   // no access by itself.
   const correlationToken = crypto.randomBytes(8).toString("hex").toUpperCase();
   const organization = await getCurrentOrganization();
+  const requestedFastenerSpec = parseFastenerSpecJson(item.fastenerSpecJson);
   const rfqItem = rfqItemFor({
+    clarifications: requestedFastenerSpec ? rfqClarifications(requestedFastenerSpec) : null,
     description: item.description,
     size: item.size,
     material: item.material,
@@ -616,6 +621,8 @@ export type SupplierResponseInput = {
   moq?: number | null;
   quantityAvailable?: number | null;
   leadTimeDays?: number | null;
+  /** "DELIVERED" means the unit price already includes delivery. */
+  priceBasis?: "DELIVERED" | "EX_WORKS" | null;
   shippingCost?: number | null;
   otherCharges?: number | null;
   taxes?: number | null;
@@ -741,6 +748,10 @@ export async function recordSupplierResponse(
     input.validityDays && input.validityDays > 0
       ? new Date(Date.now() + input.validityDays * 24 * 60 * 60 * 1000)
       : null;
+  // A supplier who states a delivered price is not asked for a separate
+  // freight line: the price already covers it. An ex-works quote keeps an
+  // unstated freight line genuinely unknown.
+  const delivered = input.priceBasis === "DELIVERED";
 
   const offer = await db.supplierOffer.create({
     data: {
@@ -753,9 +764,9 @@ export async function recordSupplierResponse(
       currency: input.currency.toUpperCase(),
       quantityAvailable: input.quantityAvailable ?? null,
       moq: input.moq ?? null,
-      shippingCost: input.shippingCost ?? null,
-      otherCharges: input.otherCharges ?? null,
-      taxes: input.taxes ?? null,
+      shippingCost: delivered ? input.shippingCost ?? 0 : input.shippingCost ?? null,
+      otherCharges: delivered ? input.otherCharges ?? 0 : input.otherCharges ?? null,
+      taxes: delivered ? input.taxes ?? 0 : input.taxes ?? null,
       leadTimeDays: input.leadTimeDays != null ? Math.round(input.leadTimeDays) : null,
       deliveryLocation: input.deliveryLocation ?? null,
       paymentTerms: input.paymentTerms ?? null,
@@ -772,6 +783,7 @@ export async function recordSupplierResponse(
         receivedAt: new Date().toISOString(),
         availability: input.availability ?? null,
         notes: input.notes ?? null,
+        priceBasis: delivered ? "DELIVERED" : "EX_WORKS",
         statedSpecs: {
           description: input.offeredDescription ?? null,
           size: input.size ?? null,
@@ -801,9 +813,9 @@ export async function recordSupplierResponse(
       currency: input.currency.toUpperCase(),
       moq: input.moq ?? null,
       leadTimeDays: input.leadTimeDays != null ? Math.round(input.leadTimeDays) : null,
-      shippingCost: input.shippingCost ?? null,
-      otherCharges: input.otherCharges ?? null,
-      taxes: input.taxes ?? null,
+      shippingCost: delivered ? input.shippingCost ?? 0 : input.shippingCost ?? null,
+      otherCharges: delivered ? input.otherCharges ?? 0 : input.otherCharges ?? null,
+      taxes: delivered ? input.taxes ?? 0 : input.taxes ?? null,
       validityDate,
       notes: input.notes ?? null,
     },

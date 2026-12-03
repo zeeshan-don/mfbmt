@@ -11,7 +11,7 @@ import { decideApprovalAction } from "@/app/actions/approvals";
 export const dynamic = "force-dynamic";
 
 type Snapshot = {
-  landed?: { total?: number | null; effectiveQuantity?: number; complete?: boolean; missing?: string[]; notes?: string[] };
+  landed?: { total?: number | null; knownTotal?: number | null; effectiveQuantity?: number; complete?: boolean; missing?: string[]; notes?: string[] };
   evaluation?: { rank?: number | null; eligible?: boolean; blockers?: string[]; reasons?: string[] };
   targetCurrency?: string;
 };
@@ -209,7 +209,11 @@ export default async function ApprovalDetailPage({
                           {offer.leadTimeDays != null ? ` · ${offer.leadTimeDays} days` : " · lead time not stated"}
                           {" · "}
                           <span className={offer.snapshot.landed?.complete ? "font-medium text-ink" : "text-warn"}>
-                            estimated total {offer.snapshot.landed?.total != null ? formatMoney(offer.snapshot.landed.total, currency) : "incomplete"}
+                            {offer.snapshot.landed?.total != null ? "estimated" : "known"} total{" "}
+                            {formatMoney(
+                              offer.snapshot.landed?.total ?? offer.snapshot.landed?.knownTotal ?? null,
+                              currency,
+                            )}
                           </span>
                         </span>
                         {offer.ineligibilityReason ? (

@@ -13,6 +13,7 @@ import {
 import { matchProduct } from "../src/lib/inventory/matching";
 import { runSourcingForItem } from "../src/lib/sourcing/engine";
 import { parseJson } from "../src/lib/json";
+import { parseFastenerSpec } from "../src/lib/fasteners/spec";
 
 const RUN = randomUUID().slice(0, 8);
 const organizationIds: string[] = [];
@@ -46,6 +47,53 @@ const context = {
   },
   fetchPages: false,
 };
+
+describe("risk-based sourcing for photographed fasteners", () => {
+  it("runs a threaded rod whose material still needs confirmation instead of leaving it queued", async () => {
+    const org = await makeOrganization("rod");
+    const result = await runWithTenant({ organizationId: org, source: "test" }, async () => {
+      const description = "THREADED ROD PART NO: NT33008 SIZE 8 MM 3 METER LENGTH EG Finish";
+      const spec = parseFastenerSpec({ description });
+      const enquiry = await rawDb.enquiry.create({
+        data: {
+          organizationId: org,
+          publicRef: `ENQ-ROD-${RUN}`,
+          channel: "MANUAL",
+          rawText: description,
+          status: "SOURCING",
+        },
+      });
+      const item = await rawDb.enquiryItem.create({
+        data: {
+          organizationId: org,
+          enquiryId: enquiry.id,
+          description,
+          category: "Industrial Fasteners",
+          size: spec.diameter,
+          unit: "pcs",
+          quantity: 1600,
+          quantityToSource: 1600,
+          missingFields: JSON.stringify(["Material", "Property class"]),
+          reviewStatus: "NEEDS_CLARIFICATION",
+          fastenerSpecJson: JSON.stringify(spec),
+          fastenerType: spec.type,
+          diameter: spec.diameter,
+          threadSeries: spec.threadSeries,
+          lengthMm: spec.lengthMm,
+          finish: spec.finish,
+        },
+      });
+      const run = await runSourcingForItem(item.id);
+      const stored = await rawDb.enquiryItem.findUnique({ where: { id: item.id } });
+      return { run, stored };
+    });
+
+    expect(result.run.status).not.toBe("SKIPPED");
+    expect(result.run.message).not.toMatch(/more product details/i);
+    expect(result.stored?.sourcingStatus).not.toBe("NOT_STARTED");
+    expect(result.stored?.sourcingStatus).not.toBe("QUEUED");
+  });
+});
 
 afterAll(async () => {
   await rawDb.organization.deleteMany({ where: { id: { in: organizationIds } } });

@@ -96,6 +96,17 @@ export async function recordManualOfferAction(formData: FormData) {
   );
 
   const validityRaw = str(formData.get("validityDate"));
+  // The owner states what the supplier's price covers. "Delivered" means the
+  // unit price already includes delivery, so an unstated freight line is not an
+  // unknown charge. "Ex-works" keeps an unstated freight line genuinely
+  // unknown, and the landed price stays incomplete.
+  const priceBasis = str(formData.get("priceBasis")) === "DELIVERED" ? "DELIVERED" : "EX_WORKS";
+  const shippingCost =
+    priceBasis === "DELIVERED" ? num(formData.get("shippingCost")) ?? 0 : num(formData.get("shippingCost"));
+  const otherCharges =
+    priceBasis === "DELIVERED" ? num(formData.get("otherCharges")) ?? 0 : num(formData.get("otherCharges"));
+  const supplierTaxes =
+    priceBasis === "DELIVERED" ? num(formData.get("taxes")) ?? 0 : num(formData.get("taxes"));
 
   await db.supplierOffer.create({
     data: {
@@ -107,9 +118,9 @@ export async function recordManualOfferAction(formData: FormData) {
       unitPrice,
       currency,
       moq: num(formData.get("moq")),
-      shippingCost: num(formData.get("shippingCost")),
-      otherCharges: num(formData.get("otherCharges")),
-      taxes: num(formData.get("taxes")),
+      shippingCost,
+      otherCharges,
+      taxes: supplierTaxes,
       leadTimeDays: num(formData.get("leadTimeDays")),
       quantityAvailable: num(formData.get("quantityAvailable")),
       validityDate: validityRaw ? new Date(validityRaw) : null,
@@ -126,7 +137,11 @@ export async function recordManualOfferAction(formData: FormData) {
         match,
         supplierConfirmedSpec: true,
         confirmedAt: new Date().toISOString(),
-        note: "Price entered by your company from a supplier communication.",
+        priceBasis,
+        note:
+          priceBasis === "DELIVERED"
+            ? "Price entered by your company; the supplier's price includes delivery."
+            : "Price entered by your company; freight is not included in the supplier's price.",
       }),
       offeredSpecJson: stringifyJson(offeredSpec),
     },

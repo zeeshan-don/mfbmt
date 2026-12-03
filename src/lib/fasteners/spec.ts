@@ -79,6 +79,35 @@ export const FINISH_LABELS: Record<FastenerFinish, string> = {
   OTHER: "Other",
 };
 
+export type SpecProvenanceStatus = "EXTRACTED" | "SUGGESTED" | "CONFIRMED";
+
+/** Who confirmed a field, when, and from which source. */
+export type SpecFieldProvenance = {
+  status: SpecProvenanceStatus;
+  /** The value read from the customer's original request, never overwritten. */
+  originalValue: string | null;
+  suggestedValue: string | null;
+  suggestedBy: string | null;
+  suggestedAt: string | null;
+  confirmedBy: string | null;
+  confirmedById: string | null;
+  confirmedAt: string | null;
+  source: "CUSTOMER" | "OWNER" | "SUPPLIER" | "RULE" | "AI" | null;
+  note: string | null;
+};
+
+/** Append-only record of what changed, by whom, when and from where. */
+export type SpecHistoryEntry = {
+  at: string;
+  actor: string;
+  actorId: string | null;
+  action: "CONFIRMED" | "CORRECTED" | "SUGGESTION_ACCEPTED";
+  field: string;
+  value: string | null;
+  previousValue: string | null;
+  note: string | null;
+};
+
 export type FastenerSpec = {
   version: number;
   type: FastenerType | null;
@@ -97,6 +126,10 @@ export type FastenerSpec = {
   packMultiple: number | null;
   packagingUnit: string | null;
   rawText: string | null;
+  /** Per-field provenance. Suggestions never satisfy a requirement. */
+  provenance?: Record<string, SpecFieldProvenance>;
+  /** Confirmation and correction history, oldest first. */
+  history?: SpecHistoryEntry[];
 };
 
 const numberOrNull = z.number().finite().positive().nullable();
@@ -119,6 +152,37 @@ export const FastenerSpecSchema = z.object({
   packMultiple: numberOrNull.default(null),
   packagingUnit: z.string().max(40).nullable().default(null),
   rawText: z.string().max(1000).nullable().default(null),
+  provenance: z
+    .record(
+      z.string(),
+      z.object({
+        status: z.enum(["EXTRACTED", "SUGGESTED", "CONFIRMED"]),
+        originalValue: z.string().max(400).nullable().default(null),
+        suggestedValue: z.string().max(400).nullable().default(null),
+        suggestedBy: z.string().max(120).nullable().default(null),
+        suggestedAt: z.string().max(40).nullable().default(null),
+        confirmedBy: z.string().max(160).nullable().default(null),
+        confirmedById: z.string().max(80).nullable().default(null),
+        confirmedAt: z.string().max(40).nullable().default(null),
+        source: z.enum(["CUSTOMER", "OWNER", "SUPPLIER", "RULE", "AI"]).nullable().default(null),
+        note: z.string().max(400).nullable().default(null),
+      }),
+    )
+    .optional(),
+  history: z
+    .array(
+      z.object({
+        at: z.string().max(40),
+        actor: z.string().max(160),
+        actorId: z.string().max(80).nullable().default(null),
+        action: z.enum(["CONFIRMED", "CORRECTED", "SUGGESTION_ACCEPTED"]),
+        field: z.string().max(60),
+        value: z.string().max(400).nullable().default(null),
+        previousValue: z.string().max(400).nullable().default(null),
+        note: z.string().max(400).nullable().default(null),
+      }),
+    )
+    .optional(),
 });
 
 export const FastenerSpecEnvelopeSchema = z.object({
@@ -147,7 +211,7 @@ export const EMPTY_FASTENER_SPEC: FastenerSpec = {
 };
 
 /** Coarse metric pitch table (ISO 261). Used only to label an explicitly stated pitch. */
-const COARSE_PITCH: Record<number, number> = {
+export const COARSE_PITCH: Record<number, number> = {
   3: 0.5, 4: 0.7, 5: 0.8, 6: 1, 8: 1.25, 10: 1.5, 12: 1.75, 14: 2, 16: 2, 18: 2.5, 20: 2.5, 22: 2.5, 24: 3,
   27: 3, 30: 3.5, 33: 3.5, 36: 4, 42: 4.5, 48: 5,
 };
@@ -227,7 +291,7 @@ function parseFastenerType(text: string): FastenerType | null {
 function parseFinish(text: string): FastenerFinish | null {
   const t = text.toLowerCase();
   if (/hot[\s-]*dip\s*galv|\bhdg\b/.test(t)) return "HOT_DIP_GALVANIZED";
-  if (/zinc\s*plat|electro[\s-]*zinc|galvani[sz]ed(?!.*hot)|white\s*zinc|\bzn\b/.test(t)) return "ZINC_PLATED";
+  if (/zinc\s*plat|electro[\s-]*zinc|electro[\s-]*galv|galvani[sz]ed(?!.*hot)|white\s*zinc|\bzn\b|\beg\b/.test(t)) return "ZINC_PLATED";
   if (/black\s*oxide|blackened/.test(t)) return "BLACK_OXIDE";
   if (/dacromet|geomet/.test(t)) return "DACROMET";
   if (/passivat/.test(t)) return "PASSIVATED";

@@ -12,6 +12,21 @@ import { JOB_TYPES } from "@/lib/constants";
 import { extractEnquiryById } from "@/lib/workflow/enquiry";
 import { createQuotationDraft } from "@/lib/workflow/quotations";
 import { markAttachmentPageUnreadable } from "@/lib/intake/documentReview";
+import { stringifyJson } from "@/lib/json";
+import {
+  evaluateFastenerReadiness,
+  confirmedFieldsFromInput,
+  suggestFastenerValues,
+  canQuoteFastener,
+  withConfirmedFields,
+  type SpecFieldKey,
+} from "@/lib/fasteners/requirements";
+import {
+  missingFastenerFields,
+  parseFastenerSpec,
+  parseFastenerSpecJson,
+  type FastenerType,
+} from "@/lib/fasteners/spec";
 
 function str(value: FormDataEntryValue | null): string | null {
   const text = String(value ?? "").trim();
@@ -88,6 +103,153 @@ export async function updateItemAction(formData: FormData) {
   redirect(`/enquiries/${enquiryId}?saved=1`);
 }
 
+const CONFIRMABLE_FIELDS: SpecFieldKey[] = [
+  "type",
+  "diameter",
+  "threadSeries",
+  "lengthMm",
+  "pitchMm",
+  "material",
+  "propertyClass",
+  "finish",
+  "standard",
+];
+
+/**
+ * Records an explicit customer confirmation (taken by our team) or a correction
+ * of a fastener line. A suggestion only becomes a value when a person accepts it
+ * here, and the original extracted value is preserved in the provenance history.
+ */
+export async function confirmFastenerAction(formData: FormData) {
+  const user = await authorize("enquiries.review");
+  if (!user) redirect("/login");
+  const itemId = String(formData.get("itemId") ?? "");
+  const enquiryId = String(formData.get("enquiryId") ?? "");
+  if (!itemId || !enquiryId) redirect(`/enquiries/${enquiryId}?error=Missing+product+line`);
+
+  const item = await db.enquiryItem.findUnique({ where: { id: itemId } });
+  if (!item) redirect(`/enquiries/${enquiryId}?error=Product+line+not+found`);
+
+  const existing = parseFastenerSpecJson(item.fastenerSpecJson);
+  const base =
+    existing ??
+    parseFastenerSpec({
+      description: item.description,
+      size: item.size,
+      material: item.material,
+      grade: item.grade,
+      standard: item.standard,
+    });
+
+  const rawType = str(formData.get("fastenerType"));
+  const type = (rawType as FastenerType | null) ?? base.type;
+  const fields = confirmedFieldsFromInput(
+    {
+      type,
+      diameter: formData.get("fastenerDiameter"),
+      threadSeries: formData.get("threadSeries"),
+      pitchMm: formData.get("pitchMm"),
+      lengthMm: formData.get("lengthMm"),
+      material: formData.get("material"),
+      propertyClass: formData.get("propertyClass"),
+      finish: formData.get("finish"),
+      standard: formData.get("standard"),
+    },
+    type,
+  );
+
+  // An accepted suggestion is re-derived on the server. A posted value is never
+  // trusted, so a suggestion cannot be smuggled in as a confirmed value.
+  const acceptFields = formData
+    .getAll("acceptField")
+    .map((value) => String(value))
+    .filter((value): value is SpecFieldKey => CONFIRMABLE_FIELDS.includes(value as SpecFieldKey));
+  const acceptedSuggestions: SpecFieldKey[] = [];
+  if (acceptFields.length > 0) {
+    const suggestions = suggestFastenerValues({ ...base, ...fields, type });
+    for (const field of acceptFields) {
+      const suggestion = suggestions.find((entry) => entry.field === field);
+      if (!suggestion) continue;
+      const key = suggestion.field;
+      if (key === "pitchMm") {
+        (fields as Record<string, unknown>)[key] = Number(suggestion.value.replace(/[^\d.]/g, ""));
+      } else {
+        (fields as Record<string, unknown>)[key] = suggestion.value;
+      }
+      acceptedSuggestions.push(key);
+    }
+  }
+
+  const explicitConfirmation =
+    String(formData.get("customerConfirmed") ?? "") === "1" || acceptedSuggestions.length > 0;
+  if (Object.keys(fields).length === 0) {
+    redirect(`/enquiries/${enquiryId}?error=Nothing+was+confirmed`);
+  }
+  // A confirmation box is never pre-ticked. This refuses a silent confirmation
+  // submitted without the customer's or owner's explicit action.
+  if (!explicitConfirmation) {
+    redirect(
+      `/enquiries/${enquiryId}?error=${encodeURIComponent("Tick the confirmation box to record a customer confirmation, or use a suggestion.")}`,
+    );
+  }
+
+  const next = withConfirmedFields({
+    spec: base,
+    fields,
+    actor: { id: user.id, name: user.name },
+    source: "CUSTOMER",
+    acceptedSuggestions,
+  });
+  const readiness = evaluateFastenerReadiness(next);
+  const missing = missingFastenerFields(next);
+  const confirmedAt = new Date();
+
+  await db.enquiryItem.update({
+    where: { id: item.id },
+    data: {
+      description: str(formData.get("description")) ?? item.description,
+      quantity: optionalNumber(formData.get("quantity")) ?? item.quantity,
+      material: next.material ?? null,
+      grade: next.propertyClass ?? null,
+      fastenerSpecJson: stringifyJson(next),
+      fastenerType: next.type ?? null,
+      diameter: next.diameter ?? null,
+      threadSeries: next.threadSeries ?? null,
+      pitchMm: next.pitchMm ?? null,
+      lengthMm: next.lengthMm ?? null,
+      propertyClass: next.propertyClass ?? null,
+      finish: next.finish ?? null,
+      missingFields: stringifyJson(missing),
+      clarificationQuestion:
+        readiness.level === "READY_FOR_RFQ"
+          ? null
+          : readiness.quoteMissing.length > 0
+            ? `Before a comparable quotation: please confirm ${readiness.quoteMissing.map((field) => field.label.toLowerCase()).join(", ")}.`
+            : `The supplier can quote provisionally. Please confirm ${readiness.purchaseMissing.map((field) => field.label.toLowerCase()).join(", ")} before an order is placed.`,
+      reviewStatus: readiness.level === "READY_FOR_RFQ" ? "CONFIRMED" : "NEEDS_CLARIFICATION",
+      specSource: "MANUAL",
+      specConfirmedAt: confirmedAt,
+    },
+  });
+  await applyInventoryCheck(item.id);
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "enquiry_item.spec_confirmed",
+    entityType: "EnquiryItem",
+    entityId: item.id,
+    meta: {
+      enquiryId,
+      level: readiness.level,
+      confirmedFields: Object.keys(fields),
+      acceptedSuggestions,
+      stillMissing: missing,
+    },
+  });
+  revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
+  redirect(`/enquiries/${enquiryId}?spec=confirmed`);
+}
+
 export async function recheckStockAction(formData: FormData) {
   const user = await authorize("enquiries.review");
   if (!user) redirect("/login");
@@ -114,6 +276,12 @@ export async function runSourcingAction(formData: FormData) {
   if (!item) redirect(`/enquiries/${enquiryId}?error=Product+line+not+found`);
   if (item.quantityToSource <= 0) {
     redirect(`/enquiries/${enquiryId}?error=This+product+is+covered+by+stock`);
+  }
+  const requestedSpec = parseFastenerSpecJson(item.fastenerSpecJson);
+  if (requestedSpec && !canQuoteFastener(requestedSpec)) {
+    redirect(
+      `/enquiries/${enquiryId}?error=${encodeURIComponent("Confirm the size and thread before a supplier can quote a comparable part.")}`,
+    );
   }
   await enqueueJob({
     type: JOB_TYPES.RUN_SOURCING,

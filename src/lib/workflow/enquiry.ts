@@ -2,6 +2,8 @@ import { db } from "../db";
 import { writeAudit } from "../audit";
 import { sha256 } from "../crypto";
 import { parseJson, stringifyJson } from "../json";
+import { canQuoteFastener } from "../fasteners/requirements";
+import { parseFastenerSpecJson } from "../fasteners/spec";
 import { classifyMessage } from "../ai/classify";
 import { extractEnquiry, EXTRACTION_PROMPT_VERSION, type SourceDocument } from "../ai/extract";
 import { itemDedupeKey } from "../ai/segmentation";
@@ -878,7 +880,6 @@ export async function extractEnquiryById(
   let sourcingSlots = limits.maxItemsPerEnquiry;
   let cappedItems = 0;
   for (const item of items) {
-    const missing = parseJson<string[]>(item.missingFields, []);
     const rowReview = parseJson<{ rowReview?: { flags?: string[]; reviewed?: boolean } }>(
       item.extractedJson,
       {},
@@ -887,7 +888,12 @@ export async function extractEnquiryById(
     // vision pass was unsure about waits for the human, while unflagged rows
     // continue automatically.
     const rowNeedsReview = Boolean(rowReview?.flags?.length && !rowReview.reviewed);
-    if (!autoSourcingBlocked && !rowNeedsReview && missing.length === 0 && item.quantityToSource > 0) {
+    // A missing material or property class does not stop a provisional supplier
+    // quotation; it stops the purchase later. Only size/thread/length gaps make
+    // even a meaningful quote impossible.
+    const requestedSpec = parseFastenerSpecJson(item.fastenerSpecJson);
+    const canQuote = !requestedSpec || canQuoteFastener(requestedSpec);
+    if (!autoSourcingBlocked && !rowNeedsReview && canQuote && item.quantityToSource > 0) {
       if (sourcingSlots <= 0) {
         cappedItems += 1;
         continue;

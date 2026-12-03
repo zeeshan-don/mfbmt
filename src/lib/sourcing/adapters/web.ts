@@ -16,6 +16,10 @@ async function tavily(query: string): Promise<SearchHit[]> {
       max_results: env.SEARCH_MAX_RESULTS,
       search_depth: "basic",
       include_answer: false,
+      // Supplier pages often block direct page fetches (HTTP 403) but Tavily
+      // can return the page body with the search result. That body carries the
+      // published price and specs, so keep it as evidence.
+      include_raw_content: true,
     }),
     signal: AbortSignal.timeout(env.SEARCH_REQUEST_TIMEOUT_MS),
   });
@@ -24,10 +28,16 @@ async function tavily(query: string): Promise<SearchHit[]> {
     err.status = response.status;
     throw err;
   }
-  const payload = (await response.json()) as { results?: Array<{ title?: string; url?: string; content?: string }> };
+  const payload = (await response.json()) as {
+    results?: Array<{ title?: string; url?: string; content?: string; raw_content?: string | null }>;
+  };
   return (payload.results ?? [])
     .filter((r) => r.url)
-    .map((r) => ({ title: r.title ?? "Product listing", url: r.url as string, snippet: r.content ?? "" }));
+    .map((r) => ({
+      title: r.title ?? "Product listing",
+      url: r.url as string,
+      snippet: `${r.content ?? ""}\n${r.raw_content ?? ""}`.slice(0, 12_000),
+    }));
 }
 
 async function serper(query: string): Promise<SearchHit[]> {

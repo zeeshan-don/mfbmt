@@ -341,8 +341,9 @@ describe("reference RFQ extraction (20 lines)", () => {
     expect(items.slice(12, 14).map((item) => item.fastenerSpec?.lengthMm)).toEqual(Array(2).fill(3000));
     expect(items[17].fastenerSpec?.lengthMm).toBeNull();
 
-    // EG Finish and CN are not mapped onto an assumed canonical finish/material.
-    expect(items[12].fastenerSpec?.finish).toBeNull();
+    // "EG Finish" states electro-galvanized, which is zinc plating. Country of
+    // origin (CN) is not a material, so it is never mapped onto one.
+    expect(items[12].fastenerSpec?.finish).toBe("ZINC_PLATED");
     expect(items[12].fastenerSpec?.material).toBeNull();
     expect(items[12].description).toMatch(/EG Finish/);
     expect(items[12].description).toMatch(/CN/);

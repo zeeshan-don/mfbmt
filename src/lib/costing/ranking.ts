@@ -83,7 +83,11 @@ export function evaluateOffer(offer: RankableOffer, input: RankInput): Evaluatio
   }
 
   if (offer.landed.missing.length > 0) {
-    reasons.push(`Cost is incomplete: ${offer.landed.missing.join(", ").toLowerCase()} not known.`);
+    reasons.push(
+      offer.landed.knownTotal != null
+        ? "The price is indicative; freight or supplier charges still need confirmation."
+        : "No supplier price is stated yet.",
+    );
   }
 
   const eligible = blockers.length === 0;

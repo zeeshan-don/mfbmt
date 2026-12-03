@@ -134,6 +134,8 @@ export async function submitSupplierResponseAction(formData: FormData) {
     moq: optionalNumber(formData.get("moq")),
     quantityAvailable: optionalNumber(formData.get("quantityAvailable")),
     leadTimeDays: optionalNumber(formData.get("leadTimeDays")),
+    priceBasis:
+      String(formData.get("priceBasis") ?? "") === "EX_WORKS" ? "EX_WORKS" : "DELIVERED",
     shippingCost: optionalNumber(formData.get("shippingCost")),
     otherCharges: optionalNumber(formData.get("otherCharges")),
     taxes: optionalNumber(formData.get("taxes")),

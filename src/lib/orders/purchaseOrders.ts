@@ -12,6 +12,8 @@ import { lockPurchaseOrder, lockSalesOrder, OrderLockError } from "./locks";
 import { recordOrderEvent, transitionPurchaseOrder } from "./events";
 import { refreshSalesOrderStatus } from "./state";
 import { correlationReference, correlationTokenFor } from "./tokens";
+import { parseFastenerSpecJson } from "../fasteners/spec";
+import { evaluateFastenerReadiness } from "../fasteners/requirements";
 
 /**
  * Supplier purchase orders.
@@ -123,7 +125,10 @@ export async function procurementPlan(salesOrderId: string): Promise<{
   const enquiryItemIds = order.lines.map((line) => line.enquiryItemId).filter((id): id is string => Boolean(id));
   const [items, offers] = await Promise.all([
     enquiryItemIds.length
-      ? db.enquiryItem.findMany({ where: { id: { in: enquiryItemIds } }, select: { id: true, approvedOfferId: true } })
+      ? db.enquiryItem.findMany({
+          where: { id: { in: enquiryItemIds } },
+          select: { id: true, approvedOfferId: true, fastenerSpecJson: true },
+        })
       : Promise.resolve([]),
     enquiryItemIds.length
       ? db.supplierOffer.findMany({
@@ -133,6 +138,12 @@ export async function procurementPlan(salesOrderId: string): Promise<{
       : Promise.resolve([]),
   ]);
   const approvedByItem = new Map(items.map((item) => [item.id, item.approvedOfferId]));
+  const readinessByItem = new Map(
+    items.map((item) => {
+      const spec = parseFastenerSpecJson(item.fastenerSpecJson);
+      return [item.id, spec ? evaluateFastenerReadiness(spec) : null] as const;
+    }),
+  );
   const now = new Date();
 
   const lines = await Promise.all(
@@ -161,8 +172,13 @@ export async function procurementPlan(salesOrderId: string): Promise<{
       const procureQuantity = Number(line.procureQuantity);
       const candidateOffers = offers.filter((offer) => offer.enquiryItemId === line.enquiryItemId);
       const approvedOfferId = line.enquiryItemId ? approvedByItem.get(line.enquiryItemId) ?? line.supplierOfferId : line.supplierOfferId;
+      const requestReadiness = line.enquiryItemId ? readinessByItem.get(line.enquiryItemId) ?? null : null;
+      const requestBlocker =
+        requestReadiness?.purchaseBlocked
+          ? `Confirm ${requestReadiness.purchaseMissing.map((field) => field.label.toLowerCase()).join(", ") || "the unresolved specification"} before a purchase order is raised.`
+          : null;
       const mapOffer = (offer: (typeof offers)[number]) => {
-        const blocker = supplierOfferBlocker(offer as OfferForPurchase, now);
+        const blocker = supplierOfferBlocker(offer as OfferForPurchase, now) ?? requestBlocker;
         return {
           id: offer.id,
           supplierId: offer.supplierId,
@@ -286,6 +302,18 @@ export async function createSupplierPurchaseOrders(input: {
     const blocker = supplierOfferBlocker(offer as OfferForPurchase);
     if (blocker) {
       return { ok: false, error: `${offer.supplier?.name ?? offer.supplierName}: ${blocker}` };
+    }
+    const requestedItem = await db.enquiryItem.findUnique({
+      where: { id: offer.enquiryItemId },
+      select: { fastenerSpecJson: true },
+    });
+    const requestedSpec = parseFastenerSpecJson(requestedItem?.fastenerSpecJson);
+    const readiness = requestedSpec ? evaluateFastenerReadiness(requestedSpec) : null;
+    if (readiness?.purchaseBlocked) {
+      return {
+        ok: false,
+        error: `Confirm ${readiness.purchaseMissing.map((field) => field.label.toLowerCase()).join(", ") || "the unresolved specification"} with the customer or supplier before raising a purchase order. A provisional quotation does not need them.`,
+      };
     }
 
     const planLine = plan.lines.find((candidate) => candidate.salesOrderLineId === line.id);

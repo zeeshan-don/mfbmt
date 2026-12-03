@@ -84,7 +84,14 @@ export default async function SupplierResponsePage({
                 <input name="leadTimeDays" inputMode="numeric" className={`${inputClass} mt-1 tabular`} />
               </label>
               <label className="block text-xs text-soft">
-                Shipping charges
+                Does your price include delivery? *
+                <select name="priceBasis" defaultValue="DELIVERED" className={`${inputClass} mt-1`}>
+                  <option value="DELIVERED">Yes — the unit price includes delivery</option>
+                  <option value="EX_WORKS">No — freight is extra / not stated</option>
+                </select>
+              </label>
+              <label className="block text-xs text-soft">
+                Shipping charges (leave blank when included)
                 <input name="shippingCost" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
               </label>
               <label className="block text-xs text-soft">

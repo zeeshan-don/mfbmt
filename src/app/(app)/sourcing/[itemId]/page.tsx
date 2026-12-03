@@ -18,6 +18,8 @@ import { DeepResearchPanel } from "./research-panel";
 import { priceMemoryForDescription } from "@/lib/pricing/memory";
 import { rankSuppliersForRequest } from "@/lib/suppliers/ranking";
 import { CheckCircle2, ExternalLink, Info } from "lucide-react";
+import { parseFastenerSpecJson } from "@/lib/fasteners/spec";
+import { evaluateFastenerReadiness } from "@/lib/fasteners/requirements";
 
 export const dynamic = "force-dynamic";
 
@@ -30,6 +32,7 @@ type Snapshot = {
     otherCharges?: number | null;
     taxes?: number | null;
     total?: number | null;
+    knownTotal?: number | null;
     complete?: boolean;
     missing?: string[];
     notes?: string[];
@@ -100,6 +103,8 @@ export default async function SourcingDetailPage({
   const recommended = offers.find((entry) => entry.snapshot.evaluation?.rank === 1);
   const eligibleOffers = offers.filter((entry) => entry.snapshot.evaluation?.eligible);
   const approvedOffer = item.offers.find((offer) => offer.id === item.approvedOfferId);
+  const fastenerSpec = parseFastenerSpecJson(item.fastenerSpecJson);
+  const readiness = fastenerSpec ? evaluateFastenerReadiness(fastenerSpec) : null;
   const session = item.searchSessions[0];
   const coverage = parseJson<Array<{ adapter: string; label: string; status: string; queries: number; results: number; note?: string }>>(
     session?.sourcesJson ?? "[]",
@@ -177,6 +182,16 @@ export default async function SourcingDetailPage({
         </Card>
       </div>
 
+      {readiness?.purchaseBlocked ? (
+        <Notice tone="warn" title="Provisional quote only — confirm before ordering">
+          A supplier can quote this line, but a purchase commitment waits until these details are confirmed{" "}
+          {readiness.purchaseMissing.length > 0
+            ? `: ${readiness.purchaseMissing.map((field) => field.label.toLowerCase()).join(", ")}`
+            : "."}{" "}
+          The supplier request asks for clarification instead of guessing.
+        </Notice>
+      ) : null}
+
       {approvedOffer ? (
         <div className="flex flex-wrap items-center gap-2 rounded-card border border-ok/30 bg-ok/5 px-4 py-3 text-sm">
           <CheckCircle2 size={15} className="text-ok" aria-hidden />
@@ -208,10 +223,17 @@ export default async function SourcingDetailPage({
               <p className="mt-1 text-base font-semibold text-ink">{recommended.offer.supplierName}</p>
               {canViewCosts ? (
                 <p className="text-sm tabular text-ink">
-                  Estimated total {formatMoney(recommended.snapshot.landed?.total ?? null, currency)}
+                  {recommended.snapshot.landed?.total != null ? "Estimated total" : "Known cost"}{" "}
+                  {formatMoney(
+                    recommended.snapshot.landed?.total ?? recommended.snapshot.landed?.knownTotal ?? null,
+                    currency,
+                  )}
                   <span className="ml-1 text-xs font-normal text-muted">
                     {" "}for {recommended.snapshot.landed?.effectiveQuantity ?? item.quantityToSource} {item.unit}
                   </span>
+                  {recommended.snapshot.landed?.total == null ? (
+                    <span className="ml-1 text-xs text-warn">· final price after freight confirmation</span>
+                  ) : null}
                 </p>
               ) : (
                 <p className="text-xs text-muted">Supplier costs are visible to the owner only.</p>
@@ -231,7 +253,7 @@ export default async function SourcingDetailPage({
                 ))}
               </ul>
             </div>
-            {isOwner ? (
+            {isOwner && !readiness?.purchaseBlocked ? (
               <form action={approveOfferAction} className="shrink-0">
                 <input type="hidden" name="itemId" value={item.id} />
                 <input type="hidden" name="offerId" value={recommended.offer.id} />
@@ -239,6 +261,10 @@ export default async function SourcingDetailPage({
                   Approve this supplier
                 </Button>
               </form>
+            ) : isOwner ? (
+              <p className="max-w-[220px] text-[11px] text-muted">
+                Confirm the unresolved specification details before approving a supplier for purchase.
+              </p>
             ) : (
               <p className="text-[11px] text-muted">Only the owner can approve a supplier.</p>
             )}
@@ -343,11 +369,19 @@ export default async function SourcingDetailPage({
                             {offer.shippingCost != null ? formatMoney(offer.shippingCost, offer.currency ?? currency) : <span className="text-warn">Unknown</span>}
                           </td>
                           <td className="border-b border-line/70 px-3 py-2.5 align-top text-right tabular whitespace-nowrap">
-                            <span className={snapshot.landed?.complete ? "font-medium text-ink" : "text-warn"}>
-                              {snapshot.landed?.total != null ? formatMoney(snapshot.landed.total, currency) : "Incomplete"}
+                            <span className={snapshot.landed?.complete ? "font-medium text-ink" : "font-medium text-warn"}>
+                              {snapshot.landed?.total != null
+                                ? formatMoney(snapshot.landed.total, currency)
+                                : snapshot.landed?.knownTotal != null
+                                  ? `${formatMoney(snapshot.landed.knownTotal, currency)} known`
+                                  : "No price stated"}
                             </span>
-                            {!snapshot.landed?.complete && (snapshot.landed?.missing?.length ?? 0) > 0 ? (
-                              <span className="mt-0.5 block text-[10px] text-muted">Missing {snapshot.landed?.missing?.join(", ").toLowerCase()}</span>
+                            {!snapshot.landed?.complete ? (
+                              <span className="mt-0.5 block text-[10px] text-muted">
+                                {snapshot.landed?.knownTotal != null
+                                  ? "Indicative; final price after freight is confirmed"
+                                  : "Ask the supplier for a price"}
+                              </span>
                             ) : null}
                           </td>
                         </>
@@ -371,7 +405,7 @@ export default async function SourcingDetailPage({
                         )}
                       </td>
                       <td className="border-b border-line/70 px-3 py-2.5 align-top">
-                        {isOwner && offer.isEligible ? (
+                        {isOwner && offer.isEligible && !readiness?.purchaseBlocked ? (
                           <form action={approveOfferAction}>
                             <input type="hidden" name="itemId" value={item.id} />
                             <input type="hidden" name="offerId" value={offer.id} />
@@ -631,15 +665,22 @@ export default async function SourcingDetailPage({
               <input name="moq" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
             </label>
             <label className="block text-xs text-soft">
-              Shipping cost
+              Price basis *
+              <select name="priceBasis" defaultValue="DELIVERED" className={`${inputClass} mt-1`}>
+                <option value="DELIVERED">Delivered — the price includes delivery</option>
+                <option value="EX_WORKS">Ex-works — freight is extra / not stated</option>
+              </select>
+            </label>
+            <label className="block text-xs text-soft">
+              Shipping cost (leave blank when included)
               <input name="shippingCost" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
             </label>
             <label className="block text-xs text-soft">
-              Other charges
+              Other charges (leave blank when included)
               <input name="otherCharges" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
             </label>
             <label className="block text-xs text-soft">
-              Taxes (if quoted separately)
+              Taxes (leave blank when included)
               <input name="taxes" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
             </label>
             <label className="block text-xs text-soft">

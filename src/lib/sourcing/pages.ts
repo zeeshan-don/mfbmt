@@ -273,7 +273,7 @@ export async function fetchPublicResource(
 }
 
 export async function fetchPublicPage(raw: string): Promise<
-  | { ok: true; text: string; status: "OK"; finalUrl: string; links: string[] }
+  | { ok: true; text: string; html: string; status: "OK"; finalUrl: string; links: string[] }
   | FetchFailure
 > {
   let current = raw;
@@ -332,7 +332,14 @@ export async function fetchPublicPage(raw: string): Promise<
       const links = [...html.matchAll(/<a\b[^>]*href=["']([^"']+)["']/gi)]
         .map((match) => match[1])
         .slice(0, 100);
-      return { ok: true, text: htmlToText(html).slice(0, 60_000), status: "OK", finalUrl: current, links };
+      return {
+        ok: true,
+        text: htmlToText(html).slice(0, 60_000),
+        html,
+        status: "OK",
+        finalUrl: current,
+        links,
+      };
     } catch (error) {
       return {
         ok: false,

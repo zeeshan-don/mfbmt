@@ -4,6 +4,8 @@ import { parseJson, stringifyJson } from "../json";
 import { enqueueJob } from "./jobs";
 import { sendSupplierQuoteRequest } from "./supplierQuotes";
 import { JOB_TYPES } from "../constants";
+import { parseFastenerSpecJson } from "../fasteners/spec";
+import { evaluateFastenerReadiness } from "../fasteners/requirements";
 import { marginPct } from "../pricing/rules";
 import { approveSupplierPurchaseOrder } from "../orders/purchaseOrders";
 import {
@@ -398,6 +400,22 @@ export async function decideApproval(input: {
 
     let chosenOfferId: string | null = null;
     if (input.decision === "APPROVED") {
+      // Approving a supplier commits the product to an order. Missing material,
+      // property class or finish can change compatibility, so they must be
+      // confirmed first; a provisional quotation does not need them.
+      const spec = parseFastenerSpecJson(item.fastenerSpecJson);
+      if (spec) {
+        const readiness = evaluateFastenerReadiness(spec);
+        if (readiness.purchaseBlocked) {
+          return {
+            ok: false,
+            error:
+              readiness.purchaseMissing.length > 0
+                ? `Confirm ${readiness.purchaseMissing.map((field) => field.label.toLowerCase()).join(", ")} with the customer or supplier before committing to purchase. A provisional quotation does not need them.`
+                : "Confirm the missing specification details before committing to purchase.",
+          };
+        }
+      }
       const offer =
         item.offers.find((candidate) => candidate.id === input.selectedOfferId) ??
         item.offers

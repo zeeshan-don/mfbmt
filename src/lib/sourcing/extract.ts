@@ -48,6 +48,87 @@ export function extractPriceFromText(text: string): {
   return { unitPrice: null, currency: null, priceText: null };
 }
 
+function numericPrice(raw: unknown): number | null {
+  if (typeof raw === "number") return Number.isFinite(raw) && raw > 0 ? raw : null;
+  if (typeof raw !== "string") return null;
+  return parseNumber(raw.replace(/[^0-9.,]/g, ""));
+}
+
+/**
+ * Reads a published price from structured data (schema.org JSON-LD, Open Graph
+ * or product microdata) on the supplier's own page. It only reads what the page
+ * publishes; a page without structured price data returns null.
+ */
+export function extractStructuredPriceFromHtml(html: string): {
+  unitPrice: number | null;
+  currency: string | null;
+  priceText: string | null;
+} {
+  const found: Array<{ price: number | null; currency: string | null; label: string }> = [];
+  const walk = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const entry of value) walk(entry);
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    const record = value as Record<string, unknown>;
+    if (record.price != null) {
+      const price = numericPrice(record.price);
+      const currency = typeof record.priceCurrency === "string" ? record.priceCurrency.toUpperCase() : null;
+      if (price != null) found.push({ price, currency, label: "Published structured price" });
+    }
+    if (record.lowPrice != null) {
+      const price = numericPrice(record.lowPrice);
+      const currency = typeof record.priceCurrency === "string" ? record.priceCurrency.toUpperCase() : null;
+      if (price != null) found.push({ price, currency, label: "Published starting price" });
+    }
+    for (const entry of Object.values(record)) walk(entry);
+  };
+
+  for (const match of html.matchAll(/<script[^>]+application\/ld\+json[^>]*>([\s\S]*?)<\/script>/gi)) {
+    const payload = match[1]?.trim();
+    if (!payload) continue;
+    try {
+      walk(JSON.parse(payload));
+    } catch {
+      // A broken JSON-LD block is ignored; the visible page text is still read.
+    }
+    if (found.length > 0) {
+      const first = found[0];
+      return {
+        unitPrice: first.price,
+        currency: first.currency ?? detectCurrency(html),
+        priceText: `${first.label}: ${first.currency ?? ""} ${first.price}`.trim(),
+      };
+    }
+  }
+
+  const meta = (names: string[]): string | null => {
+    for (const name of names) {
+      const pattern = new RegExp(
+        `<meta[^>]+(?:property|name|itemprop)=["']${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["'][^>]+content=["']([^"']+)["']`,
+        "i",
+      );
+      const match = html.match(pattern);
+      if (match?.[1]) return match[1];
+    }
+    return null;
+  };
+  const metaPrice = meta(["product:price:amount", "og:price:amount"]);
+  const metaCurrency = meta(["product:price:currency", "og:price:currency"]);
+  const microPrice = html.match(/itemprop=["']price["'][^>]*(?:content|value)=["']([0-9][0-9.,]*)["']/i)?.[1] ?? null;
+  const value = numericPrice(metaPrice ?? microPrice);
+  if (value != null) {
+    const currency = metaCurrency?.toUpperCase() ?? detectCurrency(html);
+    return {
+      unitPrice: value,
+      currency,
+      priceText: `Published price: ${currency ?? ""} ${value}`.trim(),
+    };
+  }
+  return { unitPrice: null, currency: null, priceText: null };
+}
+
 export function extractMoq(text: string): number | null {
   const match =
     text.match(/(?:moq|minimum(?:\s*order)?(?:\s*quantity)?)\s*(?:of|:)?\s*([0-9][0-9,]*)/i) ??

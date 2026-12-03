@@ -4,7 +4,9 @@ import { db } from "@/lib/db";
 import { requirePermission, canSeeSupplierCosts } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
 import { buildSpecSummary } from "@/lib/catalog/normalize";
-import { fastenerSpecSummary, parseFastenerSpecJson, lengthApplies, FASTENER_TYPE_LABELS } from "@/lib/fasteners/spec";
+import { parseFastenerSpecJson } from "@/lib/fasteners/spec";
+import { evaluateFastenerReadiness } from "@/lib/fasteners/requirements";
+import { FastenerReview } from "@/components/fastener-review";
 import { INDUSTRIAL_SCHEMAS, parseIndustrialSpecJson } from "@/lib/catalog/industrialSpec";
 import {
   ENQUIRY_STATUS_LABELS,
@@ -260,6 +262,7 @@ export default async function EnquiryDetailPage({
             enquiry.items.map((item) => {
               const missing = parseJson<string[]>(item.missingFields, []);
               const fastener = parseFastenerSpecJson(item.fastenerSpecJson);
+              const readiness = fastener ? evaluateFastenerReadiness(fastener) : null;
               const sourceEvidence = parseJson<{ sourceEvidence?: RowSourceEvidence }>(item.extractedJson, {}).sourceEvidence;
               const industrial = parseIndustrialSpecJson(item.industrialSpecJson);
               const industrialSchema = industrial ? INDUSTRIAL_SCHEMAS[industrial.category] : null;
@@ -304,49 +307,17 @@ export default async function EnquiryDetailPage({
                         </details>
                       ) : null}
                       {fastener ? (
-                        <div className="mt-2 rounded-control border border-line bg-elevated/50 px-2.5 py-2">
-                          <p className="text-[10px] font-medium uppercase tracking-wide text-muted">
-                            Fastener specification · {item.specSource === "MANUAL" ? "reviewed by owner" : item.specSource === "SUPPLIER_CONFIRMED" ? "supplier confirmed" : "extracted — confirm before sourcing"}
-                            {item.specConfirmedAt ? ` · ${formatDate(item.specConfirmedAt, tz)}` : ""}
-                          </p>
-                          <p className="mt-1 text-xs text-ink">
-                            {fastenerSpecSummary({
-                              ...fastener,
-                              lengthMm: missing.includes("Length") ? null : fastener.lengthMm,
-                            })}
-                          </p>
-                          <div className="mt-1.5 flex flex-wrap gap-1">
-                            {([
-                              ["Type", fastener.type ? FASTENER_TYPE_LABELS[fastener.type] : null],
-                              ["Diameter", fastener.diameter],
-                              ["Thread", fastener.threadSeries],
-                              ["Pitch", fastener.pitchMm != null ? `${fastener.pitchMm} mm` : null],
-                              [
-                                "Length",
-                                lengthApplies(fastener.type)
-                                  ? missing.includes("Length")
-                                    ? null
-                                    : fastener.lengthMm != null
-                                      ? `${fastener.lengthMm} mm`
-                                      : null
-                                  : null,
-                              ],
-                              ["Material", fastener.material],
-                              ["Class", fastener.propertyClass],
-                              ["Finish", fastener.finish],
-                              ["Standard", fastener.standard],
-                            ] as const)
-                              .filter(([labelText]) => labelText !== "Length" || lengthApplies(fastener.type))
-                              .map(([labelText, value]) => (
-                              <span
-                                key={labelText}
-                                className={`rounded border px-1.5 py-0.5 text-[10px] ${value ? "border-line text-soft" : "border-warn/40 bg-warn/5 text-warn"}`}
-                              >
-                                {labelText}: {value ?? "missing"}
-                              </span>
-                            ))}
-                          </div>
-                        </div>
+                        <FastenerReview
+                          enquiryId={enquiry.id}
+                          itemId={item.id}
+                          description={item.description}
+                          quantity={item.quantity}
+                          unit={item.unit}
+                          spec={fastener}
+                          specSource={item.specSource}
+                          specConfirmedAt={item.specConfirmedAt}
+                          tz={tz}
+                        />
                       ) : null}
                       {industrial && industrialSchema ? (
                         <div className="mt-2 rounded-control border border-line bg-elevated/50 px-2.5 py-2">
@@ -415,10 +386,14 @@ export default async function EnquiryDetailPage({
 
                   {missing.length > 0 ? (
                     <div className="border-t border-warn/20 bg-warn/5 px-4 py-3">
-                      <p className="text-xs font-medium text-ink">Missing details</p>
+                      <p className="text-xs font-medium text-ink">Still to confirm</p>
                       <p className="mt-0.5 text-xs text-soft">{item.clarificationQuestion ?? `Missing: ${missing.join(", ")}`}</p>
                       <p className="mt-1 text-[11px] text-muted">
-                        Suppliers are not searched until these details are confirmed, so a wrong product is never bought on price alone.
+                        {fastener && readiness?.canQuote
+                          ? "A provisional supplier quotation can be requested now. The RFQ will ask the supplier to clarify these details, and no order is placed until they are confirmed."
+                          : fastener
+                            ? "A comparable quotation needs these details first. They are not guessed."
+                            : "A supplier quote uses the details you confirm here, so a wrong product is never bought on price alone."}
                       </p>
                     </div>
                   ) : null}
@@ -456,7 +431,7 @@ export default async function EnquiryDetailPage({
                           Compare suppliers
                         </ButtonLink>
                       </div>
-                    ) : item.quantityToSource > 0 && missing.length === 0 ? (
+                    ) : item.quantityToSource > 0 && (!fastener || readiness?.canQuote) ? (
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <p className="text-xs text-muted">
                           {item.sourcingStatus === "SEARCHING" || item.sourcingStatus === "QUEUED"
@@ -506,82 +481,39 @@ export default async function EnquiryDetailPage({
                           Unit
                           <input name="unit" defaultValue={item.unit} className={`${inputClass} mt-1`} />
                         </label>
-                        <label className="block text-xs text-soft">
-                          Size
-                          <input name="size" defaultValue={item.size ?? ""} className={`${inputClass} mt-1`} placeholder="1 inch / DN25" />
-                        </label>
-                        <label className="block text-xs text-soft">
-                          Material
-                          <input name="material" defaultValue={item.material ?? ""} className={`${inputClass} mt-1`} placeholder="SS316" />
-                        </label>
-                        <label className="block text-xs text-soft">
-                          Grade
-                          <input name="grade" defaultValue={item.grade ?? ""} className={`${inputClass} mt-1`} />
-                        </label>
-                        <label className="block text-xs text-soft">
-                          Pressure rating
-                          <input name="pressureRating" defaultValue={item.pressureRating ?? ""} className={`${inputClass} mt-1`} placeholder="Class 150" />
-                        </label>
-                        <label className="block text-xs text-soft">
-                          Schedule
-                          <input name="schedule" defaultValue={item.schedule ?? ""} className={`${inputClass} mt-1`} placeholder="Sch 40" />
-                        </label>
-                        <label className="block text-xs text-soft">
-                          Standard
-                          <input name="standard" defaultValue={item.standard ?? ""} className={`${inputClass} mt-1`} />
-                        </label>
-                        <label className="block text-xs text-soft">
-                          Brand
-                          <input name="brand" defaultValue={item.brand ?? ""} className={`${inputClass} mt-1`} />
-                        </label>
+                        {fastener ? null : (
+                          <>
+                            <label className="block text-xs text-soft">
+                              Size
+                              <input name="size" defaultValue={item.size ?? ""} className={`${inputClass} mt-1`} placeholder="1 inch / DN25" />
+                            </label>
+                            <label className="block text-xs text-soft">
+                              Material
+                              <input name="material" defaultValue={item.material ?? ""} className={`${inputClass} mt-1`} placeholder="SS316" />
+                            </label>
+                            <label className="block text-xs text-soft">
+                              Grade
+                              <input name="grade" defaultValue={item.grade ?? ""} className={`${inputClass} mt-1`} />
+                            </label>
+                            <label className="block text-xs text-soft">
+                              Pressure rating
+                              <input name="pressureRating" defaultValue={item.pressureRating ?? ""} className={`${inputClass} mt-1`} placeholder="Class 150" />
+                            </label>
+                            <label className="block text-xs text-soft">
+                              Schedule
+                              <input name="schedule" defaultValue={item.schedule ?? ""} className={`${inputClass} mt-1`} placeholder="Sch 40" />
+                            </label>
+                            <label className="block text-xs text-soft">
+                              Standard
+                              <input name="standard" defaultValue={item.standard ?? ""} className={`${inputClass} mt-1`} />
+                            </label>
+                            <label className="block text-xs text-soft">
+                              Brand
+                              <input name="brand" defaultValue={item.brand ?? ""} className={`${inputClass} mt-1`} />
+                            </label>
+                          </>
+                        )}
                       </div>
-                      <fieldset className="rounded-control border border-line px-3 py-2">
-                        <legend className="px-1 text-[11px] font-medium text-muted">Fastener specification (when applicable)</legend>
-                        <div className="grid gap-2 sm:grid-cols-2">
-                          <label className="block text-xs text-soft">
-                            Fastener type
-                            <select name="fastenerType" defaultValue={item.fastenerType ?? fastener?.type ?? ""} className={`${inputClass} mt-1`}>
-                              <option value="">Not set</option>
-                              {Object.entries(FASTENER_TYPE_LABELS).map(([value, text]) => (
-                                <option key={value} value={value}>{text}</option>
-                              ))}
-                            </select>
-                          </label>
-                          <label className="block text-xs text-soft">
-                            Diameter
-                            <input name="fastenerDiameter" defaultValue={fastener?.diameter ?? item.diameter ?? ""} placeholder="M10 / 3/8" className={`${inputClass} mt-1`} />
-                          </label>
-                          <label className="block text-xs text-soft">
-                            Thread system
-                            <select name="threadSeries" defaultValue={item.threadSeries ?? fastener?.threadSeries ?? ""} className={`${inputClass} mt-1`}>
-                              <option value="">Not set</option>
-                              {["METRIC_COARSE", "METRIC_FINE", "UNC", "UNF", "BSP", "NPT"].map((value) => (
-                                <option key={value} value={value}>{value.replaceAll("_", " ").toLowerCase()}</option>
-                              ))}
-                            </select>
-                          </label>
-                          <label className="block text-xs text-soft">
-                            Pitch (mm)
-                            <input name="pitchMm" defaultValue={item.pitchMm != null ? String(item.pitchMm) : ""} inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
-                          </label>
-                          <label className="block text-xs text-soft">
-                            Length (mm)
-                            <input name="lengthMm" defaultValue={item.lengthMm != null ? String(item.lengthMm) : ""} inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
-                          </label>
-                          <label className="block text-xs text-soft">
-                            Property class
-                            <input name="propertyClass" defaultValue={item.propertyClass ?? fastener?.propertyClass ?? ""} placeholder="8.8 / 10.9 / A2-70" className={`${inputClass} mt-1`} />
-                          </label>
-                          <label className="block text-xs text-soft">
-                            Finish
-                            <input name="finish" defaultValue={item.finish ?? fastener?.finish ?? ""} placeholder="ZINC_PLATED / HOT_DIP_GALVANIZED" className={`${inputClass} mt-1`} />
-                          </label>
-                          <label className="flex items-center gap-2 self-end pb-2 text-xs text-soft">
-                            <input type="checkbox" name="confirm" value="1" />
-                            I have checked these details against the customer request
-                          </label>
-                        </div>
-                      </fieldset>
                       {industrialSchema && industrial ? (
                         <fieldset className="rounded-control border border-line px-3 py-2">
                           <legend className="px-1 text-[11px] font-medium text-muted">

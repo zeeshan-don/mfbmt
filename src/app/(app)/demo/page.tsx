@@ -157,7 +157,7 @@ export default async function DemoPage({
                             })
                             .map((offer) => {
                               const snapshot = parseJson<{
-                                landed?: { total?: number | null; complete?: boolean; missing?: string[]; excessQuantity?: number };
+                                landed?: { total?: number | null; knownTotal?: number | null; complete?: boolean; missing?: string[]; excessQuantity?: number };
                                 evaluation?: { rank?: number | null };
                               }>(offer.landedCostJson, {});
                               return (
@@ -169,7 +169,11 @@ export default async function DemoPage({
                                   <td className="py-1.5 pr-3 text-right tabular">{offer.unitPrice != null ? formatMoney(offer.unitPrice, offer.currency ?? "AED") : "—"}</td>
                                   <td className="py-1.5 pr-3 text-right tabular">{offer.moq ?? "—"}</td>
                                   <td className="py-1.5 pr-3 text-right tabular">
-                                    {snapshot.landed?.total != null ? formatMoney(snapshot.landed.total, "AED") : "Incomplete"}
+                                    {snapshot.landed?.total != null
+                                      ? formatMoney(snapshot.landed.total, "AED")
+                                      : snapshot.landed?.knownTotal != null
+                                        ? `${formatMoney(snapshot.landed.knownTotal, "AED")} known`
+                                        : "No price stated"}
                                   </td>
                                   <td className="py-1.5 text-muted">
                                     {offer.ineligibilityReason ??

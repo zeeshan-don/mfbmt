@@ -43,6 +43,13 @@ describe("landed cost", () => {
     expect(cost.total).toBeNull();
   });
 
+  it("shows the known product cost when freight is not stated", () => {
+    const cost = landed({ shippingCost: null });
+    expect(cost.total).toBeNull();
+    expect(cost.knownTotal).toBe(120);
+    expect(cost.knownTotal).not.toBe(cost.total);
+  });
+
   it("will not compare currencies without a recorded exchange rate", () => {
     const cost = landed({ currency: "USD", shippingCost: 0, fxRate: null });
     expect(cost.complete).toBe(false);
