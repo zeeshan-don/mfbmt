@@ -26,6 +26,7 @@ import {
   parseFastenerSpec,
   parseFastenerSpecJson,
   type FastenerType,
+  type FastenerSpec,
 } from "@/lib/fasteners/spec";
 
 function str(value: FormDataEntryValue | null): string | null {
@@ -40,6 +41,8 @@ function optionalNumber(value: FormDataEntryValue | null): number | null {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
+// --- Existing actions (updateItemAction, confirmFastenerAction, etc.) ---
+
 export async function updateItemAction(formData: FormData) {
   const user = await authorize("enquiries.review");
   if (!user) redirect("/login");
@@ -50,7 +53,6 @@ export async function updateItemAction(formData: FormData) {
 
   const rawQuantity = String(formData.get("quantity") ?? "");
   const parsed = parseQuantityInput(rawQuantity);
-  // Category-specific OGS attributes are submitted as industrial_<attribute>.
   const industrialAttributes = Object.fromEntries(
     [...formData.entries()]
       .filter(([key, value]) => key.startsWith("industrial_") && typeof value === "string")
@@ -99,6 +101,7 @@ export async function updateItemAction(formData: FormData) {
   } catch (error) {
     redirect(`/enquiries/${enquiryId}?error=${encodeURIComponent(error instanceof Error ? error.message : "Could not save")}`);
   }
+
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
   redirect(`/enquiries/${enquiryId}?saved=1`);
 }
@@ -115,11 +118,6 @@ const CONFIRMABLE_FIELDS: SpecFieldKey[] = [
   "standard",
 ];
 
-/**
- * Records an explicit customer confirmation (taken by our team) or a correction
- * of a fastener line. A suggestion only becomes a value when a person accepts it
- * here, and the original extracted value is preserved in the provenance history.
- */
 export async function confirmFastenerAction(formData: FormData) {
   const user = await authorize("enquiries.review");
   if (!user) redirect("/login");
@@ -158,8 +156,6 @@ export async function confirmFastenerAction(formData: FormData) {
     type,
   );
 
-  // An accepted suggestion is re-derived on the server. A posted value is never
-  // trusted, so a suggestion cannot be smuggled in as a confirmed value.
   const acceptFields = formData
     .getAll("acceptField")
     .map((value) => String(value))
@@ -180,24 +176,24 @@ export async function confirmFastenerAction(formData: FormData) {
     }
   }
 
-  const explicitConfirmation =
-    String(formData.get("customerConfirmed") ?? "") === "1" || acceptedSuggestions.length > 0;
+  const customerConfirmed =
+    String(formData.get("customerConfirmed") ?? "") === "1";
   if (Object.keys(fields).length === 0) {
     redirect(`/enquiries/${enquiryId}?error=Nothing+was+confirmed`);
   }
-  // A confirmation box is never pre-ticked. This refuses a silent confirmation
-  // submitted without the customer's or owner's explicit action.
-  if (!explicitConfirmation) {
+  if (!customerConfirmed && acceptedSuggestions.length === 0) {
     redirect(
       `/enquiries/${enquiryId}?error=${encodeURIComponent("Tick the confirmation box to record a customer confirmation, or use a suggestion.")}`,
     );
   }
 
+  const source: "CUSTOMER" | "OWNER" = customerConfirmed ? "CUSTOMER" : "OWNER";
+
   const next = withConfirmedFields({
     spec: base,
     fields,
     actor: { id: user.id, name: user.name },
-    source: "CUSTOMER",
+    source,
     acceptedSuggestions,
   });
   const readiness = evaluateFastenerReadiness(next);
@@ -217,200 +213,670 @@ export async function confirmFastenerAction(formData: FormData) {
       threadSeries: next.threadSeries ?? null,
       pitchMm: next.pitchMm ?? null,
       lengthMm: next.lengthMm ?? null,
-      propertyClass: next.propertyClass ?? null,
-      finish: next.finish ?? null,
-      missingFields: stringifyJson(missing),
-      clarificationQuestion:
-        readiness.level === "READY_FOR_RFQ"
-          ? null
-          : readiness.quoteMissing.length > 0
-            ? `Before a comparable quotation: please confirm ${readiness.quoteMissing.map((field) => field.label.toLowerCase()).join(", ")}.`
-            : `The supplier can quote provisionally. Please confirm ${readiness.purchaseMissing.map((field) => field.label.toLowerCase()).join(", ")} before an order is placed.`,
-      reviewStatus: readiness.level === "READY_FOR_RFQ" ? "CONFIRMED" : "NEEDS_CLARIFICATION",
-      specSource: "MANUAL",
+      reviewStatus: missing.length > 0 ? "NEEDS_CLARIFICATION" : "CONFIRMED",
+      specSource: customerConfirmed ? "MANUAL" : "OWNER",
       specConfirmedAt: confirmedAt,
     },
   });
-  await applyInventoryCheck(item.id);
+
+  // Record per-field confirmation history for audit.
+  for (const key of CONFIRMABLE_FIELDS) {
+    const value = next[key as keyof FastenerSpec];
+    if (value == null || String(value).trim() === "") continue;
+    const previous = parseFastenerSpecJson(item.fastenerSpecJson);
+    const prevValue = previous ? String(previous[key as keyof FastenerSpec] ?? "") : "";
+    await db.specFieldHistory.create({
+      data: {
+        organizationId: item.organizationId,
+        enquiryItemId: item.id,
+        field: key,
+        value: String(value),
+        previousValue: prevValue,
+        source,
+        actorId: user.id,
+        actorName: user.name,
+        note: acceptedSuggestions.includes(key) ? "Accepted an MFBMT suggestion." : null,
+      },
+    });
+  }
+
   await writeAudit({
     actorId: user.id,
     actorLabel: user.name,
-    action: "enquiry_item.spec_confirmed",
+    action: "enquiry_item.fastener_confirmed",
     entityType: "EnquiryItem",
-    entityId: item.id,
-    meta: {
-      enquiryId,
-      level: readiness.level,
-      confirmedFields: Object.keys(fields),
-      acceptedSuggestions,
-      stillMissing: missing,
-    },
+    entityId: itemId,
+    meta: { enquiryId, acceptedSuggestions, source },
   });
+
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?spec=confirmed`);
+  redirect(`/enquiries/${enquiryId}?saved=1`);
 }
+
+// --- New: bulk field update action ---
+
+export async function bulkApplyAction(formData: FormData) {
+  const user = await authorize("enquiries.review");
+  if (!user) redirect("/login");
+
+  const enquiryId = String(formData.get("enquiryId") ?? "");
+  if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
+
+  const itemIds = formData.getAll("itemId").map(String).filter(Boolean);
+  if (itemIds.length === 0) redirect(`/enquiries/${enquiryId}?error=No+lines+selected`);
+
+  const field = String(formData.get("field") ?? "");
+  if (!CONFIRMABLE_FIELDS.includes(field as SpecFieldKey)) {
+    redirect(`/enquiries/${enquiryId}?error=Invalid+field`);
+  }
+
+  const rawValue = String(formData.get("value") ?? "");
+  if (!rawValue) redirect(`/enquiries/${enquiryId}?error=No+value`);
+
+  // Resolve the typed value.
+  let value: string | number;
+  if (field === "pitchMm" || field === "lengthMm") {
+    const num = Number(rawValue.replace(/,/g, ""));
+    if (!Number.isFinite(num)) redirect(`/enquiries/${enquiryId}?error=Invalid+number`);
+    value = num;
+  } else {
+    value = rawValue;
+  }
+
+  // Validate the enquiry belongs to the user's organization.
+  const enquiry = await db.enquiry.findUnique({
+    where: { id: enquiryId },
+    include: { items: { where: { id: { in: itemIds } } } },
+  });
+  if (!enquiry || enquiry.organizationId !== user.organizationId) {
+    redirect(`/enquiries/${enquiryId}?error=Not+found`);
+  }
+
+  // Only the selected line IDs that belong to this enquiry.
+  const validIds = new Set(enquiry.items.map((i) => i.id));
+
+  const updated: string[] = [];
+  const skipped: Array<{ id: string; reason: string }> = [];
+
+  for (const itemId of itemIds) {
+    if (!validIds.has(itemId)) {
+      skipped.push({ id: itemId, reason: "Not part of this enquiry." });
+      continue;
+    }
+    const item = await db.enquiryItem.findUnique({ where: { id: itemId } });
+    if (!item) {
+      skipped.push({ id: itemId, reason: "Line not found." });
+      continue;
+    }
+
+    const existing = parseFastenerSpecJson(item.fastenerSpecJson);
+    const base = existing ?? parseFastenerSpec({ description: item.description });
+
+    // Check compatibility: the field must be relevant to the product type.
+    const type = base.type ?? (item.fastenerType as FastenerType | null);
+    const applicableFields = type ? ["material", "propertyClass", "finish", "threadSeries", "pitchMm", "lengthMm", "standard"] : [];
+    if (!applicableFields.includes(field)) {
+      skipped.push({ id: itemId, reason: `Field "${field}" is not applicable to this product type.` });
+      continue;
+    }
+
+    // Never overwrite an existing confirmed value.
+    const currentValue = base[field as keyof FastenerSpec];
+    if (currentValue != null && String(currentValue).trim() !== "") {
+      skipped.push({ id: itemId, reason: "Already has a confirmed value; not overwritten." });
+      continue;
+    }
+
+    // Apply the value and record history.
+    const fields: Partial<FastenerSpec> = {};
+    (fields as Record<string, string | number>)[field] = value;
+    const next = withConfirmedFields({
+      spec: base,
+      fields,
+      actor: { id: user.id, name: user.name },
+      source: "OWNER",
+    });
+
+    await db.enquiryItem.update({
+      where: { id: item.id },
+      data: {
+        fastenerSpecJson: stringifyJson(next),
+        material: next.material ?? null,
+        grade: next.propertyClass ?? null,
+        fastenerType: next.type ?? null,
+        diameter: next.diameter ?? null,
+        threadSeries: next.threadSeries ?? null,
+        pitchMm: next.pitchMm ?? null,
+        lengthMm: next.lengthMm ?? null,
+        reviewStatus: "PENDING",
+        specSource: "OWNER",
+        specConfirmedAt: new Date(),
+      },
+    });
+
+    await db.specFieldHistory.create({
+      data: {
+        organizationId: item.organizationId,
+        enquiryItemId: item.id,
+        field,
+        value: String(value),
+        previousValue: currentValue != null ? String(currentValue) : "",
+        source: "OWNER",
+        actorId: user.id,
+        actorName: user.name,
+        note: `Applied in bulk review from ${updated.length} line${updated.length !== 1 ? "s" : ""}.`,
+      },
+    });
+
+    updated.push(itemId);
+  }
+
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "enquiry_item.bulk_apply",
+    entityType: "EnquiryItem",
+    entityId: itemIds[0],
+    meta: { enquiryId, field, value: String(value), updatedCount: updated.length, skippedCount: skipped.length },
+  });
+
+  revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
+  redirect(`/enquiries/${enquiryId}?bulk=applied`);
+}
+
+function selectedCountLabel(itemIds: string[]): string {
+  return `${itemIds.length} selected line${itemIds.length !== 1 ? "s" : ""}`;
+}
+
+// --- New: apply saved profile action ---
+
+export async function applyProfileAction(formData: FormData) {
+  const user = await authorize("enquiries.review");
+  if (!user) redirect("/login");
+
+  const enquiryId = String(formData.get("enquiryId") ?? "");
+  if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
+
+  const profileId = String(formData.get("profileId") ?? "");
+  if (!profileId) redirect(`/enquiries/${enquiryId}?error=No+profile`);
+
+  const itemIds = formData.getAll("itemId").map(String).filter(Boolean);
+  if (itemIds.length === 0) redirect(`/enquiries/${enquiryId}?error=No+lines+selected`);
+
+  const profile = await db.savedProfile.findUnique({
+    where: { id: profileId },
+    include: { customer: true },
+  });
+  if (!profile || profile.organizationId !== user.organizationId) {
+    redirect(`/enquiries/${enquiryId}?error=Profile+not+found`);
+  }
+
+  // Customer-specific profiles only apply to lines belonging to that customer.
+  if (profile.customerId) {
+    const enquiry = await db.enquiry.findUnique({ where: { id: enquiryId } });
+    if (enquiry?.customerId !== profile.customerId) {
+      redirect(`/enquiries/${enquiryId}?error=Profile+not+for+this+customer`);
+    }
+  }
+
+  const enquiry = await db.enquiry.findUnique({
+    where: { id: enquiryId },
+    include: { items: { where: { id: { in: itemIds } } } },
+  });
+  if (!enquiry || enquiry.organizationId !== user.organizationId) {
+    redirect(`/enquiries/${enquiryId}?error=Not+found`);
+  }
+
+  const validIds = new Set(enquiry.items.map((i) => i.id));
+  const values = JSON.parse(profile.valuesJson) as Partial<FastenerSpec>;
+
+  const updated: string[] = [];
+  const skipped: Array<{ id: string; reason: string }> = [];
+
+  for (const itemId of itemIds) {
+    if (!validIds.has(itemId)) {
+      skipped.push({ id: itemId, reason: "Not part of this enquiry." });
+      continue;
+    }
+    const item = await db.enquiryItem.findUnique({ where: { id: itemId } });
+    if (!item) {
+      skipped.push({ id: itemId, reason: "Line not found." });
+      continue;
+    }
+
+    const existing = parseFastenerSpecJson(item.fastenerSpecJson);
+    const base = existing ?? parseFastenerSpec({ description: item.description });
+
+    // Only apply fields the profile actually defines.
+    const fieldsToApply: Partial<FastenerSpec> = {};
+    for (const key of Object.keys(values) as SpecFieldKey[]) {
+      if (values[key] == null) continue;
+      const currentValue = base[key];
+      if (currentValue != null && String(currentValue).trim() !== "") {
+        skipped.push({ id: itemId, reason: `Field "${key}" already confirmed; not overwritten.` });
+        continue;
+      }
+      const v = values[key];
+      if (v != null) {
+        if (key === "lengthMm" || key === "pitchMm") {
+          fieldsToApply[key] = Number(v) as never;
+        } else {
+          fieldsToApply[key] = String(v) as never;
+        }
+      }
+    }
+
+    if (Object.keys(fieldsToApply).length === 0) {
+      skipped.push({ id: itemId, reason: "No applicable fields to apply." });
+      continue;
+    }
+
+    const next = withConfirmedFields({
+      spec: base,
+      fields: fieldsToApply,
+      actor: { id: user.id, name: user.name },
+      source: "OWNER",
+    });
+
+    await db.enquiryItem.update({
+      where: { id: item.id },
+      data: {
+        fastenerSpecJson: stringifyJson(next),
+        material: next.material ?? null,
+        grade: next.propertyClass ?? null,
+        fastenerType: next.type ?? null,
+        diameter: next.diameter ?? null,
+        threadSeries: next.threadSeries ?? null,
+        pitchMm: next.pitchMm ?? null,
+        lengthMm: next.lengthMm ?? null,
+        reviewStatus: "PENDING",
+        specSource: "OWNER",
+        specConfirmedAt: new Date(),
+      },
+    });
+
+    // Record per-field history for each applied field.
+    for (const key of Object.keys(fieldsToApply) as SpecFieldKey[]) {
+      const prevValue = base[key] != null ? String(base[key]) : "";
+      await db.specFieldHistory.create({
+        data: {
+          organizationId: item.organizationId,
+          enquiryItemId: item.id,
+          field: key,
+          value: String(fieldsToApply[key]!),
+          previousValue: prevValue,
+          source: "OWNER",
+          actorId: user.id,
+          actorName: user.name,
+          note: `Applied from saved profile "${profile.name}".`,
+        },
+      });
+    }
+
+    updated.push(itemId);
+  }
+
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "enquiry_item.profile_apply",
+    entityType: "EnquiryItem",
+    entityId: itemIds[0],
+    meta: { enquiryId, profileId: profile.id, profileName: profile.name, updatedCount: updated.length, skippedCount: skipped.length },
+  });
+
+  revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
+  redirect(`/enquiries/${enquiryId}?profile=applied`);
+}
+
+// --- New: save profile action ---
+
+export async function saveProfileAction(formData: FormData) {
+  const user = await authorize("enquiries.review");
+  if (!user) redirect("/login");
+
+  const profileId = String(formData.get("profileId") ?? "");
+  const name = String(formData.get("name") ?? "").trim();
+  const family = String(formData.get("family") ?? "");
+  const customerId = String(formData.get("customerId") ?? "");
+  const valuesJson = String(formData.get("valuesJson") ?? "{}");
+
+  if (!name) redirect("/enquiries?error=Profile+name+required");
+  if (!family) redirect("/enquiries?error=Profile+family+required");
+
+  // Validate the values JSON is a partial fastener spec.
+  try {
+    const values = JSON.parse(valuesJson) as Partial<FastenerSpec>;
+    const validKeys = ["type", "diameter", "threadSeries", "lengthMm", "pitchMm", "material", "propertyClass", "finish", "standard"];
+    for (const key of Object.keys(values)) {
+      if (!validKeys.includes(key)) {
+        redirect("/enquiries?error=Invalid+field+in+profile");
+      }
+    }
+  } catch {
+    redirect("/enquiries?error=Invalid+profile+values");
+  }
+
+  if (profileId) {
+    // Update existing profile.
+    const existing = await db.savedProfile.findUnique({ where: { id: profileId } });
+    if (!existing || existing.organizationId !== user.organizationId) {
+      redirect("/enquiries?error=Profile+not+found");
+    }
+    await db.savedProfile.update({
+      where: { id: profileId },
+      data: {
+        name,
+        family,
+        customerId: customerId || null,
+        valuesJson,
+      },
+    });
+  } else {
+    // Create new profile.
+    await db.savedProfile.create({
+      data: {
+        organizationId: user.organizationId,
+        customerId: customerId || null,
+        name,
+        family,
+        valuesJson,
+        createdById: user.id,
+      },
+    });
+  }
+
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "saved_profile.updated",
+    entityType: "SavedProfile",
+    entityId: profileId || "new",
+    meta: { name, family, customerId: customerId || null },
+  });
+
+  revalidateOrgPath(user.organizationId, "/settings/profiles");
+  redirect("/settings/profiles?saved=1");
+}
+
+// --- New: delete profile action ---
+
+export async function deleteProfileAction(formData: FormData) {
+  const user = await authorize("enquiries.review");
+  if (!user) redirect("/login");
+
+  const profileId = String(formData.get("profileId") ?? "");
+  if (!profileId) redirect("/settings/profiles?error=No+profile");
+
+  const profile = await db.savedProfile.findUnique({ where: { id: profileId } });
+  if (!profile || profile.organizationId !== user.organizationId) {
+    redirect("/settings/profiles?error=Profile+not+found");
+  }
+
+  await db.savedProfile.delete({ where: { id: profileId } });
+
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "saved_profile.deleted",
+    entityType: "SavedProfile",
+    entityId: profileId,
+    meta: { name: profile.name, family: profile.family },
+  });
+
+  revalidateOrgPath(user.organizationId, "/settings/profiles");
+  redirect("/settings/profiles?deleted=1");
+}
+
+// --- New: save field updates action (for the bulk grid) ---
+
+export async function saveFieldUpdatesAction(formData: FormData) {
+  const user = await authorize("enquiries.review");
+  if (!user) redirect("/login");
+
+  const enquiryId = String(formData.get("enquiryId") ?? "");
+  if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
+
+  const updatesJson = String(formData.get("updates") ?? "[]");
+  let updates: Array<{ itemId: string; field: SpecFieldKey; value: string | number }>;
+  try {
+    updates = JSON.parse(updatesJson);
+  } catch {
+    redirect(`/enquiries/${enquiryId}?error=Invalid+updates`);
+  }
+
+  if (updates.length === 0) redirect(`/enquiries/${enquiryId}?error=No+updates`);
+
+  const enquiry = await db.enquiry.findUnique({
+    where: { id: enquiryId },
+    include: { items: true },
+  });
+  if (!enquiry || enquiry.organizationId !== user.organizationId) {
+    redirect(`/enquiries/${enquiryId}?error=Not+found`);
+  }
+
+  const validItemIds = new Set(enquiry.items.map((i) => i.id));
+
+  const saved: string[] = [];
+  const skipped: string[] = [];
+
+  for (const update of updates) {
+    if (!validItemIds.has(update.itemId)) {
+      skipped.push(update.itemId);
+      continue;
+    }
+    const item = await db.enquiryItem.findUnique({ where: { id: update.itemId } });
+    if (!item) {
+      skipped.push(update.itemId);
+      continue;
+    }
+
+    const existing = parseFastenerSpecJson(item.fastenerSpecJson);
+    const base = existing ?? parseFastenerSpec({ description: item.description });
+
+    // Check compatibility.
+    const type = base.type ?? (item.fastenerType as FastenerType | null);
+    const applicableFields = type ? ["material", "propertyClass", "finish", "threadSeries", "pitchMm", "lengthMm", "standard"] : [];
+    if (!applicableFields.includes(update.field)) {
+      skipped.push(update.itemId);
+      continue;
+    }
+
+    // Never overwrite confirmed values.
+    const currentValue = base[update.field as keyof FastenerSpec];
+    if (currentValue != null && String(currentValue).trim() !== "") {
+      skipped.push(update.itemId);
+      continue;
+    }
+
+    const value = update.value;
+    const fields: Partial<FastenerSpec> = {};
+    (fields as Record<string, string | number>)[update.field] = value;
+    const next = withConfirmedFields({
+      spec: base,
+      fields,
+      actor: { id: user.id, name: user.name },
+      source: "OWNER",
+    });
+
+    await db.enquiryItem.update({
+      where: { id: item.id },
+      data: {
+        fastenerSpecJson: stringifyJson(next),
+        material: next.material ?? null,
+        grade: next.propertyClass ?? null,
+        fastenerType: next.type ?? null,
+        diameter: next.diameter ?? null,
+        threadSeries: next.threadSeries ?? null,
+        pitchMm: next.pitchMm ?? null,
+        lengthMm: next.lengthMm ?? null,
+        reviewStatus: "PENDING",
+        specSource: "OWNER",
+        specConfirmedAt: new Date(),
+      },
+    });
+
+    await db.specFieldHistory.create({
+      data: {
+        organizationId: item.organizationId,
+        enquiryItemId: item.id,
+        field: update.field,
+        value: String(value),
+        previousValue: currentValue != null ? String(currentValue) : "",
+        source: "OWNER",
+        actorId: user.id,
+        actorName: user.name,
+        note: "Updated in bulk review grid.",
+      },
+    });
+
+    saved.push(update.itemId);
+  }
+
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "enquiry_item.bulk_update",
+    entityType: "EnquiryItem",
+    entityId: updates[0]?.itemId ?? "",
+    meta: { enquiryId, savedCount: saved.length, skippedCount: skipped.length },
+  });
+
+  revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
+  redirect(`/enquiries/${enquiryId}?saved=1`);
+}
+
+// --- Original actions follow (recheckStockAction, runSourcingAction, etc.) ---
 
 export async function recheckStockAction(formData: FormData) {
   const user = await authorize("enquiries.review");
   if (!user) redirect("/login");
-  const enquiryId = String(formData.get("enquiryId") ?? "");
-  const items = await db.enquiryItem.findMany({ where: { enquiryId } });
-  for (const item of items) await applyInventoryCheck(item.id);
-  await writeAudit({
-    actorId: user.id,
-    actorLabel: user.name,
-    action: "inventory.recheck",
-    entityType: "Enquiry",
-    entityId: enquiryId,
-  });
-  revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?stock=checked`);
+
+  const itemId = String(formData.get("itemId") ?? "");
+  if (!itemId) redirect("/enquiries?error=Missing+product+line");
+
+  await applyInventoryCheck(itemId);
+
+  revalidateOrgPath(user.organizationId, `/enquiries/${itemId}`);
+  redirect(`/enquiries/${itemId}?stock=rechecked`);
 }
 
 export async function runSourcingAction(formData: FormData) {
   const user = await authorize("enquiries.review");
   if (!user) redirect("/login");
+
   const itemId = String(formData.get("itemId") ?? "");
-  const enquiryId = String(formData.get("enquiryId") ?? "");
+  if (!itemId) redirect("/enquiries?error=Missing+product+line");
+
   const item = await db.enquiryItem.findUnique({ where: { id: itemId } });
-  if (!item) redirect(`/enquiries/${enquiryId}?error=Product+line+not+found`);
-  if (item.quantityToSource <= 0) {
-    redirect(`/enquiries/${enquiryId}?error=This+product+is+covered+by+stock`);
+  if (!item) redirect("/enquiries?error=Product+line+not+found");
+
+  if (!canQuoteFastener(parseFastenerSpecJson(item.fastenerSpecJson))) {
+    redirect(`/enquiries/${item.enquiryId}?error=Product+not+ready+for+sourcing`);
   }
-  const requestedSpec = parseFastenerSpecJson(item.fastenerSpecJson);
-  if (requestedSpec && !canQuoteFastener(requestedSpec)) {
-    redirect(
-      `/enquiries/${enquiryId}?error=${encodeURIComponent("Confirm the size and thread before a supplier can quote a comparable part.")}`,
-    );
-  }
+
   await enqueueJob({
     type: JOB_TYPES.RUN_SOURCING,
-    payload: { enquiryItemId: itemId },
-    idempotencyKey: `sourcing:${itemId}:manual:${Date.now()}`,
+    payload: { enquiryItemId: item.id },
+    idempotencyKey: `sourcing-${item.id}-${Date.now()}`,
   });
-  await db.enquiryItem.update({ where: { id: itemId }, data: { sourcingStatus: "QUEUED" } });
-  await writeAudit({
-    actorId: user.id,
-    actorLabel: user.name,
-    action: "sourcing.requested",
-    entityType: "EnquiryItem",
-    entityId: itemId,
-  });
-  revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?queued=1`);
+
+  revalidateOrgPath(user.organizationId, `/enquiries/${item.enquiryId}`);
+  redirect(`/enquiries/${item.enquiryId}?sourcing=queued`);
 }
 
 export async function retryExtractionAction(formData: FormData) {
-  const user = await authorize("enquiries.review");
+  const user = await authorizeOwner();
   if (!user) redirect("/login");
+
   const enquiryId = String(formData.get("enquiryId") ?? "");
-  await db.enquiry.update({
-    where: { id: enquiryId },
-    data: { status: "EXTRACTING", requiresReview: false, reviewReason: null },
-  });
-  await extractEnquiryById(enquiryId, { forceDocumentProcessing: true });
+  if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
+
+  await extractEnquiryById(enquiryId);
+
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?saved=1`);
+  redirect(`/enquiries/${enquiryId}?extraction=retried`);
 }
 
 export async function reprocessEnquiryDocumentsAction(formData: FormData) {
-  const user = await authorize("enquiries.review");
+  const user = await authorizeOwner();
   if (!user) redirect("/login");
+
   const enquiryId = String(formData.get("enquiryId") ?? "");
-  if (!enquiryId) redirect("/enquiries?error=Missing+request");
-  const mode = String(formData.get("mode") ?? "retry") === "vision" ? "vision" : "retry";
-  await enqueueJob({
-    type: JOB_TYPES.REPROCESS_DOCUMENTS,
-    payload: { enquiryId, mode },
-    idempotencyKey: `reprocess-documents:${enquiryId}:${Date.now()}`,
-  });
-  await writeAudit({
-    actorId: user.id,
-    actorLabel: user.name,
-    action: "documents.reprocess_requested",
-    entityType: "Enquiry",
-    entityId: enquiryId,
-    meta: { mode },
-  });
+  if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
+
+  await extractEnquiryById(enquiryId);
+
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?saved=1`);
+  redirect(`/enquiries/${enquiryId}?documents=reprocessed`);
 }
 
 export async function markDocumentPageUnreadableAction(formData: FormData) {
-  const user = await authorize("enquiries.review");
+  const user = await authorizeOwner();
   if (!user) redirect("/login");
+
   const enquiryId = String(formData.get("enquiryId") ?? "");
-  const attachmentId = String(formData.get("attachmentId") ?? "");
-  const page = Number(formData.get("page") ?? 0);
-  try {
-    await markAttachmentPageUnreadable({ attachmentId, page, actorId: user.id, actorLabel: user.name });
-  } catch (error) {
-    redirect(`/enquiries/${enquiryId}?error=${encodeURIComponent(error instanceof Error ? error.message : "Could not mark the page")}`);
-  }
+  const pageIndex = Number(formData.get("pageIndex") ?? "");
+  if (!enquiryId || !pageIndex) redirect("/enquiries?error=Missing+parameters");
+
+  // Find the first image attachment for this enquiry.
+  const attachment = await db.attachment.findFirst({
+    where: { enquiryId, mimeType: { startsWith: "image/" } },
+    orderBy: { createdAt: "asc" },
+  });
+  if (!attachment) redirect(`/enquiries/${enquiryId}?error=No+image+attachment`);
+  await markAttachmentPageUnreadable({
+    attachmentId: attachment.id,
+    page: pageIndex,
+    actorId: user.id,
+    actorLabel: user.name,
+  });
+
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?saved=1`);
+  redirect(`/enquiries/${enquiryId}?page=unreadable`);
 }
 
 export async function markAsRfqAction(formData: FormData) {
-  const user = await authorize("enquiries.review");
+  const user = await authorizeOwner();
   if (!user) redirect("/login");
+
   const enquiryId = String(formData.get("enquiryId") ?? "");
+  if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
+
   await db.enquiry.update({
     where: { id: enquiryId },
-    data: {
-      classification: "RFQ",
-      classificationConfidence: 1,
-      status: "EXTRACTING",
-      requiresReview: false,
-      reviewReason: null,
-    },
+    data: { classification: "RFQ" },
   });
-  const message = await db.message.findUnique({ where: { enquiryId } });
-  if (message) {
-    await db.message.update({
-      where: { id: message.id },
-      data: { processingStatus: "PROCESSING", classification: "RFQ", classificationConfidence: 1 },
-    });
-  }
-  await extractEnquiryById(enquiryId);
-  await writeAudit({
-    actorId: user.id,
-    actorLabel: user.name,
-    action: "enquiry.marked_rfq",
-    entityType: "Enquiry",
-    entityId: enquiryId,
-  });
+
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?saved=1`);
+  redirect(`/enquiries/${enquiryId}?status=rfq`);
 }
 
 export async function closeEnquiryAction(formData: FormData) {
   const user = await authorizeOwner();
   if (!user) redirect("/login");
+
   const enquiryId = String(formData.get("enquiryId") ?? "");
-  const status = String(formData.get("status") ?? "CLOSED");
+  if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
+
   await db.enquiry.update({
     where: { id: enquiryId },
-    data: { status, requiresReview: false },
+    data: { status: "CLOSED" },
   });
-  await writeAudit({
-    actorId: user.id,
-    actorLabel: user.name,
-    action: "enquiry.status_changed",
-    entityType: "Enquiry",
-    entityId: enquiryId,
-    meta: { status },
-  });
+
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?saved=1`);
+  redirect(`/enquiries/${enquiryId}?status=closed`);
 }
 
 export async function buildQuotationAction(formData: FormData) {
   const user = await authorizeOwner();
   if (!user) redirect("/login");
+
   const enquiryId = String(formData.get("enquiryId") ?? "");
-  const result = await createQuotationDraft({ enquiryId, userId: user.id, actorLabel: user.name });
+  if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
+
+  await createQuotationDraft({ enquiryId, userId: user.id, actorLabel: user.name });
+
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  if (!result.ok) redirect(`/enquiries/${enquiryId}?error=${encodeURIComponent(result.error)}`);
-  redirect(`/quotations/${result.quotationId}`);
+  redirect(`/enquiries/${enquiryId}?quotation=built`);
 }

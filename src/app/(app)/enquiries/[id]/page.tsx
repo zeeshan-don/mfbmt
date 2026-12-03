@@ -4,9 +4,10 @@ import { db } from "@/lib/db";
 import { requirePermission, canSeeSupplierCosts } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
 import { buildSpecSummary } from "@/lib/catalog/normalize";
-import { parseFastenerSpecJson } from "@/lib/fasteners/spec";
+import { parseFastenerSpecJson, missingFastenerFields } from "@/lib/fasteners/spec";
 import { evaluateFastenerReadiness } from "@/lib/fasteners/requirements";
 import { FastenerReview } from "@/components/fastener-review";
+import { BulkSpecReview } from "@/components/bulk-spec-review";
 import { INDUSTRIAL_SCHEMAS, parseIndustrialSpecJson } from "@/lib/catalog/industrialSpec";
 import {
   ENQUIRY_STATUS_LABELS,
@@ -19,6 +20,10 @@ import { formatDate, formatDateTime, formatMoney, formatQty, timeAgo, truncate }
 import { Badge, Button, ButtonLink, Card, CardHeader, EmptyState, Notice, PageHeader, statusTone, inputClass } from "@/components/ui";
 import {
   updateItemAction,
+  saveFieldUpdatesAction,
+  confirmFastenerAction,
+  bulkApplyAction,
+  applyProfileAction,
   recheckStockAction,
   runSourcingAction,
   retryExtractionAction,
@@ -76,6 +81,10 @@ export default async function EnquiryDetailPage({
         orderBy: { createdAt: "desc" },
       })
     : null;
+  const profiles = await db.savedProfile.findMany({
+    where: { organizationId: enquiry.organizationId },
+    orderBy: { createdAt: "desc" },
+  });
   const documentSummary = documentPackage
     ? parseJson<DocumentPackageSummary | null>(documentPackage.summaryJson, null)
     : null;
@@ -124,6 +133,49 @@ export default async function EnquiryDetailPage({
       {flags.saved ? <Notice tone="ok">Saved.</Notice> : null}
       {flags.queued ? <Notice tone="info">Supplier search queued. Results will appear here shortly.</Notice> : null}
       {flags.stock ? <Notice tone="info">Stock has been checked again.</Notice> : null}
+
+      {/* Review workflow summary */}
+      {enquiry.items.length > 0 ? (
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {(() => {
+            const total = enquiry.items.length;
+            const withFastenerSpec = enquiry.items.filter((item) => parseFastenerSpecJson(item.fastenerSpecJson)).length;
+            const confirmed = enquiry.items.filter((item) => item.reviewStatus === "CONFIRMED").length;
+            const needsClarification = enquiry.items.filter((item) => item.reviewStatus === "NEEDS_CLARIFICATION").length;
+            const missingCritical = enquiry.items.filter((item) => {
+              const fastener = parseFastenerSpecJson(item.fastenerSpecJson);
+              if (!fastener) return false;
+              const missing = missingFastenerFields(fastener);
+              return missing.some((f) => f === "Material" || f === "Property class" || f === "Type");
+            }).length;
+            const withSuggestions = enquiry.items.filter((item) => {
+              const fastener = parseFastenerSpecJson(item.fastenerSpecJson);
+              if (!fastener) return false;
+              return Object.values(fastener.provenance ?? {}).some((p) => p.status === "SUGGESTED");
+            }).length;
+            return (
+              <>
+                <div className="rounded-control border border-line bg-elevated/50 px-3 py-2">
+                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted">Total product lines</p>
+                  <p className="text-lg font-semibold text-ink">{total}</p>
+                </div>
+                <div className="rounded-control border border-line bg-elevated/50 px-3 py-2">
+                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted">Ready for supplier RFQ</p>
+                  <p className="text-lg font-semibold tabular text-ink">{confirmed}</p>
+                </div>
+                <div className="rounded-control border border-line bg-elevated/50 px-3 py-2">
+                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted">Needs clarification</p>
+                  <p className="text-lg font-semibold tabular text-warn">{needsClarification}</p>
+                </div>
+                <div className="rounded-control border border-line bg-elevated/50 px-3 py-2">
+                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted">Missing critical info</p>
+                  <p className="text-lg font-semibold tabular text-warn">{missingCritical}</p>
+                </div>
+              </>
+            );
+          })()}
+        </div>
+      ) : null}
 
       {enquiry.requiresReview && enquiry.reviewReason ? (
         <Notice tone="warn" title="This request needs a check">
@@ -549,6 +601,72 @@ export default async function EnquiryDetailPage({
               );
             })
           )}
+
+          {/* Bulk specification review grid for high-volume RFQs. */}
+          {enquiry.items.length > 0 && enquiry.items.some((item) => parseFastenerSpecJson(item.fastenerSpecJson)) ? (
+            <Card>
+              <CardHeader
+                title="Bulk specification review"
+                description="Review all fastener lines in one editable table. Select multiple rows and apply common values in batches."
+              />
+              <BulkSpecReview
+                enquiryId={enquiry.id}
+                rows={enquiry.items.map((item) => {
+                  const fastener = parseFastenerSpecJson(item.fastenerSpecJson);
+                  return {
+                    id: item.id,
+                    lineNo: item.lineNo,
+                    description: item.description,
+                    quantity: item.quantity,
+                    unit: item.unit,
+                    spec: fastener ?? { version: 1, type: null, diameter: null, diameterSystem: null, threadSeries: null, pitchMm: null, lengthMm: null, headType: null, driveType: null, material: null, propertyClass: null, finish: null, standard: null, certification: null, packMultiple: null, packagingUnit: null, rawText: null },
+                    specSource: item.specSource,
+                    specConfirmedAt: item.specConfirmedAt,
+                    fastenerType: item.fastenerType,
+                    diameter: item.diameter,
+                    threadSeries: item.threadSeries,
+                    pitchMm: item.pitchMm,
+                    lengthMm: item.lengthMm,
+                    material: item.material,
+                    propertyClass: item.propertyClass,
+                    finish: item.finish,
+                    standard: item.standard,
+                  };
+                })}
+                tz={tz}
+                canEdit={user.role === "OWNER" || user.role === "STAFF"}
+                onSave={async (updates) => {
+                  const formData = new FormData();
+                  formData.set("enquiryId", enquiry.id);
+                  formData.set("updates", JSON.stringify(updates));
+                  await saveFieldUpdatesAction(formData);
+                }}
+                onApplySuggestions={async (itemIds) => {
+                  const formData = new FormData();
+                  formData.set("enquiryId", enquiry.id);
+                  for (const id of itemIds) formData.append("itemId", id);
+                  for (const id of itemIds) formData.append("acceptField", "");
+                  await confirmFastenerAction(formData);
+                }}
+                onBulkApply={async (field, value, itemIds) => {
+                  const formData = new FormData();
+                  formData.set("enquiryId", enquiry.id);
+                  for (const id of itemIds) formData.append("itemId", id);
+                  formData.set("field", field);
+                  formData.set("value", String(value));
+                  await bulkApplyAction(formData);
+                }}
+                onSelectProfile={async (profileId, itemIds) => {
+                  const formData = new FormData();
+                  formData.set("enquiryId", enquiry.id);
+                  for (const id of itemIds) formData.append("itemId", id);
+                  formData.set("profileId", profileId);
+                  await applyProfileAction(formData);
+                }}
+                profiles={profiles}
+              />
+            </Card>
+          ) : null}
 
           {enquiry.items.length > 0 ? (
             <Card>

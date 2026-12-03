@@ -436,6 +436,25 @@ export function parseFastenerSpec(input: {
   ) {
     lengthMm = null;
   }
+  // "Hex Bolt M8 30 mm" and "Threaded Rod M10 1000 mm" state the size and
+  // length with a space, not an x. A second number after the diameter is a
+  // length when it is a plausible length (>= 5 mm); anything smaller is a
+  // pitch and must not be repurposed as length.
+  if (lengthMm == null) {
+    const spaceLength = text.match(/\bM\s*(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s*mm\b/i);
+    if (spaceLength && Number(spaceLength[2]) >= 5) {
+      lengthMm = Number(spaceLength[2]);
+      // Disambiguate against a pitch stated between diameter and length.
+      if (
+        pitchMm != null &&
+        spaceLength[1] &&
+        Math.abs(Number(spaceLength[1]) - pitchMm) < 0.001 &&
+        !hasThirdDimension
+      ) {
+        lengthMm = null;
+      }
+    }
+  }
   if (lengthMm == null) {
     const mmLength = text.match(/\b(?:length|len|l)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*mm\b/i);
     if (mmLength) lengthMm = Number(mmLength[1]);

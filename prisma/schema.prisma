@@ -133,6 +133,8 @@ model Organization {
   orderStatusEvents        OrderStatusEvent[]
   orderDiscrepancies       OrderDiscrepancy[]
   customerAcceptanceReviews CustomerAcceptanceReview[]
+  savedProfiles              SavedProfile[]
+  specFieldHistories         SpecFieldHistory[]
 
   @@index([status])
 }
@@ -564,6 +566,7 @@ model EnquiryItem {
   @@index([fastenerType, diameter])
   @@index([organizationId])
   @@index([sourcingStatus])
+  specFieldHistories        SpecFieldHistory[]
 }
 
 model Product {
@@ -1075,6 +1078,53 @@ model SearchSession {
   @@index([organizationId])
 }
 
+/** Per-field confirmation history for fastener specifications.
+ * Records every confirmed, corrected, or suggestion-accepted value with its
+ * provenance source (CUSTOMER | OWNER | SUPPLIER | PROFILE) so bulk operations
+ * and the review grid can show exactly what changed and why.
+ */
+model SpecFieldHistory {
+  id             String   @id @default(cuid())
+  organizationId String   @default("__unset__")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryItemId  String
+  enquiryItem    EnquiryItem    @relation(fields: [enquiryItemId], references: [id], onDelete: Cascade)
+  field          String   // SpecFieldKey: type, diameter, threadSeries, lengthMm, pitchMm, material, propertyClass, finish, standard
+  value          String   // display value at time of change
+  previousValue  String?  // value before this change (empty string if previously unset)
+  source         String   // CUSTOMER | OWNER | SUPPLIER | PROFILE
+  actorId        String   // who/what initiated the change
+  actorName      String   // human label for the actor
+  note           String?  // free-text reason, e.g. "Accepted an MFBMT suggestion."
+  createdAt      DateTime @default(now())
+
+  @@index([enquiryItemId, field])
+  @@index([organizationId, createdAt])
+}
+
+/** Reusable specification profiles that can be applied to matching product lines.
+ * Profiles are either organization-wide or scoped to a specific customer.
+ * Applying a profile prefills values but does not bypass explicit confirmation.
+ */
+model SavedProfile {
+  id             String   @id @default(cuid())
+  organizationId String   @default("__unset__")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  customerId     String?  // scope to a specific customer; null = organization-wide
+  customer       Customer?  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  name           String   // human-readable profile name
+  family         String   // fastener family: bolt | nut | washer | threadedRod | screw | stud | other
+  sourceLabel    String   @default("PROFILE") // shown in provenance when applied
+  valuesJson     String   // JSON Partial<FastenerSpec>; only populates the fields the profile defines
+  description    String?
+  createdById    String
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([organizationId, family])
+  @@index([organizationId, customerId])
+}
+
 model SearchQuery {
   id             String        @id @default(cuid())
   organizationId String        @default("__unset__")
@@ -1281,6 +1331,7 @@ model Customer {
   salesOrders    SalesOrder[]
   invoices       CustomerInvoice[]
   payments       CustomerPayment[]
+  savedProfiles  SavedProfile[]
 
   @@index([organizationId, name])
   @@index([organizationId, email])
