@@ -580,7 +580,14 @@ export async function extractEnquiryById(
       });
       for (const entry of packageResult.documents) {
         const analysis = entry.analysis;
-        if (!analysis.text && !analysis.unreadable && !(analysis.images?.length ?? 0)) continue;
+        // Always include documents that carry usable text or tables, even when
+        // the original image could not be reloaded and the analysis was
+        // recovered from a previously persisted result. The vision pass did
+        // not succeed, so the enquiry will be marked for human review below.
+        const hasUsableText = analysis.text && analysis.text.trim().length > 0;
+        const hasTables = (analysis.tables?.length ?? 0) > 0;
+        const hasImages = (analysis.images?.length ?? 0) > 0;
+        if (!hasUsableText && !hasTables && !hasImages) continue;
         const sourceDoc: SourceDocument = {
           filename: entry.filename,
           kind:
@@ -597,6 +604,9 @@ export async function extractEnquiryById(
           unreadable: analysis.unreadable,
           images: analysis.images,
           tables: analysis.tables,
+          // Record whether this document's text was recovered from a saved
+          // analysis because the original image could not be reloaded.
+          recoveredFromSaved: Boolean(analysis.unreadable) && Boolean(hasUsableText) && !hasImages,
         };
         documents.push(sourceDoc);
         if (!previouslyRead.has(entry.attachmentId)) newlyExtractedDocs.push(sourceDoc);
@@ -648,7 +658,11 @@ export async function extractEnquiryById(
     const unresolvedSource = refreshed.some((item) =>
       parseJson<string[]>(item.missingFields, []).some((field) => field === "Product type" || field === "Finish (confirm)"),
     );
-    const needsReview = unreadableFiles > 0 || refreshed.length === 0 || unresolvedSource;
+    // Even when items already exist, if any document was recovered from a saved
+    // analysis because the original image could not be reloaded, the enquiry
+    // must still be flagged for human review.
+    const hasRecoveredDocuments = documents.some((doc) => doc.recoveredFromSaved === true);
+    const needsReview = unreadableFiles > 0 || refreshed.length === 0 || unresolvedSource || hasRecoveredDocuments;
     await db.enquiry.update({
       where: { id: enquiry.id },
       data: {
@@ -656,7 +670,9 @@ export async function extractEnquiryById(
         requiresReview: needsReview,
         reviewReason: needsReview
           ? (enquiry.reviewReason ??
-            (unreadableFiles > 0
+            (hasRecoveredDocuments
+              ? "The page images could not be reloaded from storage, so the extracted text was recovered from a previously saved analysis. The original file needs to be read again and the products verified before sourcing."
+              : unreadableFiles > 0
               ? "Some pages or files need a quick check. Please compare the products with the original document."
               : unresolvedSource
               ? "Some product types or finishes need confirmation against the original document."
@@ -779,6 +795,12 @@ export async function extractEnquiryById(
           extractionQuality: {
             source: extraction.source,
             vision: extraction.vision ?? null,
+            // When the original image could not be reloaded and text was
+            // recovered from a saved analysis, record that so the reviewer
+            // knows this line was not verified by a fresh vision read.
+            recoveredFromSaved: extractionDocuments.some(
+              (doc) => doc.recoveredFromSaved === true && doc.text.includes(item.sourceRef ?? ""),
+            ) || documents.some((doc) => doc.recoveredFromSaved === true),
           },
         }),
         industrialSpecJson: item.industrialSpec ? stringifyJson(item.industrialSpec) : null,
@@ -829,7 +851,12 @@ export async function extractEnquiryById(
   // they are not verified enough for an automatic supplier search.
   const imageCount = documents.reduce((sum, doc) => sum + (doc.images?.length ?? 0), 0);
   const visionVerified = extraction.source === "ai" && extraction.vision?.succeeded === true;
-  const autoSourcingBlocked = imageCount > 0 && !visionVerified;
+  // A document whose text was recovered from a saved analysis because the
+  // original image could not be reloaded must not be treated as vision-
+  // verified. The enquiry needs human review and automatic sourcing stays
+  // blocked until someone confirms the original file can be read again.
+  const recoveredFromSaved = documents.some((doc) => doc.recoveredFromSaved === true);
+  const autoSourcingBlocked = (imageCount > 0 || recoveredFromSaved) && !visionVerified;
   const unresolvedSource = extraction.items.some((item) =>
     item.sourceEvidence?.productType?.ambiguous || item.sourceEvidence?.finish?.disagreement,
   );
@@ -862,17 +889,19 @@ export async function extractEnquiryById(
       reviewReason: requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
-          : unreadableFiles > 0
-          ? "Some attachments need a quick check. Please compare the products with the original document."
-          : autoSourcingBlocked
-          ? "The page images were not verified by the AI vision model, so these lines were not sourced automatically. Compare them with the original attachment, then review and source them."
-          : unresolvedSource
-          ? "Some product types or finishes need confirmation against the original document."
-          : items.length === 0
-            ? "No product lines could be found. Please add them or check the original document."
-            : extraction.aiError
-              ? "Products were read without AI assistance. Please check them before sourcing."
-              : "Please check the extracted products."
+          : recoveredFromSaved
+            ? "The page images could not be reloaded from storage, so the extracted text was recovered from a previously saved analysis. The original file needs to be read again and the products verified before sourcing."
+            : unreadableFiles > 0
+            ? "Some attachments need a quick check. Please compare the products with the original document."
+            : autoSourcingBlocked
+              ? "The page images were not verified by the AI vision model, so these lines were not sourced automatically. Compare them with the original attachment, then review and source them."
+              : unresolvedSource
+                ? "Some product types or finishes need confirmation against the original document."
+                : items.length === 0
+                  ? "No product lines could be found. Please add them or check the original document."
+                  : extraction.aiError
+                    ? "Products were read without AI assistance. Please check them before sourcing."
+                    : "Please check the extracted products."
         : null,
     },
   });

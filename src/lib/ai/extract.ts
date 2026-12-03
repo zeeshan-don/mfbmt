@@ -52,6 +52,13 @@ export type SourceDocument = {
   images?: string[];
   /** Tables keep header, cells and row provenance instead of flattened text. */
   tables?: ExtractedTable[];
+  /**
+   * True when this document's text was recovered from a previously persisted
+   * analysis because the original image could not be reloaded from storage.
+   * The vision pass did not actually read the file, so the enquiry must be
+   * flagged for human review and automatic sourcing must remain blocked.
+   */
+  recoveredFromSaved?: boolean;
 };
 
 export type ExtractionInput = {

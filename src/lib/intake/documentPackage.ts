@@ -308,6 +308,9 @@ export async function processDocumentPackage(
         parserVersion: true,
       },
     });
+    // When force is false and the parser version matches, prefer a cached
+    // analysis. During image rehydration a cached row restores text and tables
+    // only; the original file must be re-read for vision input.
     const cached =
       existing && !input.force && existing.parserVersion === DOCUMENT_PARSER_VERSION
         ? storedAnalysis(existing, { requireImages: input.rehydrateImages })
@@ -324,14 +327,41 @@ export async function processDocumentPackage(
         });
       } catch (error) {
         const safe = friendlyDocumentError(error);
-        analysis = failedAnalysis(attachment.filename, safe.message);
-        console.error("[document-processing]", {
-          traceId: pkg.id,
-          attachmentId: attachment.id,
-          filename: attachment.filename,
-          stage: "storage-read",
-          code: safe.code,
-        });
+        // When image rehydration fails, check whether a previously successful
+        // analysis exists in the database. If persisted text or structured
+        // tables are available, fall back to that analysis rather than
+        // replacing usable extracted content with an empty failedAnalysis.
+        // This preserves the original textExtract, tablesJson, page count, and
+        // useful metadata, while clearly recording that the original image
+        // could not be reloaded.
+        const savedAnalysis = existing && !input.force
+          ? storedAnalysis(existing, { requireImages: false })
+          : null;
+        if (savedAnalysis && (savedAnalysis.text || (savedAnalysis.tables?.length ?? 0) > 0)) {
+          analysis = savedAnalysis;
+          analysis.note = [analysis.note, "The original image could not be reloaded from storage; previously extracted text and tables are reused."].filter(Boolean).join(" ");
+          analysis.processingStatus = "NEEDS_REVIEW";
+          analysis.processingStage = "VALIDATED";
+          analysis.unreadable = true;
+          analysis.images = undefined;
+          console.error("[document-processing]", {
+            traceId: pkg.id,
+            attachmentId: attachment.id,
+            filename: attachment.filename,
+            stage: "storage-read",
+            code: safe.code,
+            fallbackToSaved: true,
+          });
+        } else {
+          analysis = failedAnalysis(attachment.filename, safe.message);
+          console.error("[document-processing]", {
+            traceId: pkg.id,
+            attachmentId: attachment.id,
+            filename: attachment.filename,
+            stage: "storage-read",
+            code: safe.code,
+          });
+        }
       }
     }
 
