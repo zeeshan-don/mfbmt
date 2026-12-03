@@ -172,6 +172,24 @@ describe("supplier RFQ draft validation", () => {
     expect(findings.filter((finding) => finding.code === "CONTRADICTORY_SPECIFICATION").length).toBeGreaterThan(0);
   });
 
+  it.each([
+    ["M10", false],
+    ["M 10", false],
+    ["M12", true],
+  ])("compares the bolt diameter with %s, without using its pitch or length", (size, contradictory) => {
+    const findings = validateSupplierRfqDraft({
+      subject: "RFQ",
+      body: "1. Hex bolt ISO 4017 M10 x 1.5 x 30 mm, metric coarse, 1.5 mm pitch, carbon steel, class 8.8, zinc plated — 1 pcs",
+      items: [{
+        description: "Hex bolt ISO 4017 M10 x 1.5 x 30 mm, metric coarse, 1.5 mm pitch, carbon steel, class 8.8, zinc plated",
+        quantity: 1,
+        unit: "pcs",
+        size,
+      }],
+    });
+    expect(findings.some((finding) => finding.code === "CONTRADICTORY_SPECIFICATION")).toBe(contradictory);
+  });
+
   it("merges deterministic and semantic findings without dropping either", () => {
     const merged = mergeRfqFindings(
       [{ code: "MISSING_QUANTITY", severity: "error", message: "No quantity." }],

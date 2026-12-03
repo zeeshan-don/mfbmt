@@ -15,6 +15,7 @@ import { Badge, Button, Card, CardHeader, Notice, PageHeader, inputClass, status
 import { WhatsAppConnect } from "@/components/whatsapp-connect";
 import {
   testIntegrationAction,
+  processPreviewJobsAction,
   syncEmailNowAction,
   saveOutlookPreferencesAction,
   disconnectEmailAction,
@@ -38,6 +39,7 @@ import { BILLABLE_SERVICES, BILLING_UNITS } from "@/lib/sourcing/research/costs"
 import { parseJson } from "@/lib/json";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 type IntegrationRow = {
   key: string;
@@ -65,6 +67,7 @@ export default async function SettingsPage({
     sending?: string;
     mailbox?: string;
     wa?: string;
+    previewDrain?: string;
   }>;
 }) {
   const user = await requireOwner();
@@ -239,6 +242,16 @@ export default async function SettingsPage({
         title="Settings"
         description="Connections, company details, inventory policy, pricing rules, excluded contacts and staff access."
       />
+
+      {env.VERCEL_ENV === "preview" ? (
+        <Card>
+          <CardHeader title="Preview worker" description="Process queued intake, inventory and sourcing jobs for this workspace." />
+          {flags.previewDrain ? <Notice tone="info">Worker run accepted. Check the job status for results.</Notice> : null}
+          <form action={processPreviewJobsAction}>
+            <Button type="submit">Process Preview jobs</Button>
+          </form>
+        </Card>
+      ) : null}
 
       {flags.error ? <Notice tone="danger" title="Could not save">{flags.error}</Notice> : null}
       {flags.saved ? <Notice tone="ok">Settings saved.</Notice> : null}

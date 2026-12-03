@@ -210,7 +210,9 @@ async function toVisionImage(buffer: Buffer, mime = "image/jpeg"): Promise<strin
  * orientation is applied, a high-resolution page is kept, and contrast is
  * improved without replacing the original bytes.
  */
-async function prepareImageForOcr(buffer: Buffer): Promise<{ buffer: Buffer; note: string | null; width: number | null; height: number | null }> {
+async function prepareImageForOcr(
+  buffer: Buffer,
+): Promise<{ buffer: Buffer; note: string | null; width: number | null; height: number | null; decoded: boolean }> {
   try {
     const sharpModule = (await import("sharp")) as unknown as {
       default?: (input: Buffer, options?: Record<string, unknown>) => {
@@ -227,7 +229,9 @@ async function prepareImageForOcr(buffer: Buffer): Promise<{ buffer: Buffer; not
       };
     };
     const sharp = sharpModule.default;
-    if (!sharp) return { buffer, note: null, width: null, height: null };
+    // No decoder available: report `decoded` as true so the caller keeps its
+    // historical behaviour instead of blocking OCR on a missing optional dep.
+    if (!sharp) return { buffer, note: null, width: null, height: null, decoded: true };
     const image = sharp(buffer, { limitInputPixels: 40_000_000 });
     const metadata = await image.metadata();
     const png = await image
@@ -242,9 +246,14 @@ async function prepareImageForOcr(buffer: Buffer): Promise<{ buffer: Buffer; not
       note: metadata.pages && metadata.pages > 1 ? `Only the first frame of this ${metadata.pages}-frame image was read.` : null,
       width: metadata.width ?? null,
       height: metadata.height ?? null,
+      decoded: true,
     };
   } catch {
-    return { buffer, note: null, width: null, height: null };
+    // The bytes could not be decoded into pixels (truncated upload, corrupt
+    // container, unsupported encoding). Returning them unchanged is NOT safe:
+    // handing them to tesseract makes its worker thread throw outside the
+    // promise chain, which aborts the whole serverless invocation.
+    return { buffer, note: null, width: null, height: null, decoded: false };
   }
 }
 
@@ -860,6 +869,39 @@ async function convertHeic(buffer: Buffer): Promise<Buffer | null> {
   }
 }
 
+/**
+ * OCR gets its own budget, smaller than the whole document parse.
+ *
+ * A recognizer that stalls (cold WASM start, a language-data download, a very
+ * large photo) must not consume the entire parse budget: when it does, the
+ * outer timeout discards the vision image that was already prepared and the
+ * attachment is reported as unreadable even though the AI could have read it.
+ * Timing out here instead falls through to the existing catch block, which
+ * keeps the prepared image for the vision read.
+ */
+const OCR_STALL_MS = 20_000;
+
+async function recognizeTextWithinBudget(buffer: Buffer, languages: string): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stall = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("OCR timed out.")), OCR_STALL_MS);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([recognizeText(buffer, languages), stall]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Confirms the decoder can actually open these bytes.
+ *
+ * Format detection reads magic numbers only, so a truncated or corrupted WebP
+ * (a partial download, a screenshot tool that wrote a bad container) is still
+ * identified as WebP. Without this check it reached tesseract and failed with
+ * an unrelated decoder error. Returns null when the pixels cannot be decoded.
+ */
 export async function extractImage(buffer: Buffer): Promise<DocumentText> {
   const detection = detectDocumentFormat(buffer, "image.jpg");
   let working = buffer;
@@ -883,14 +925,36 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
   }
 
   // Normalize orientation, contrast and size before OCR. This also converts
-  // TIFF/BMP/GIF frames into a format Tesseract can read reliably.
+  // TIFF/BMP/GIF/WebP frames into PNG, which is what makes every supported
+  // raster format safe to recognize.
   const prepared = await prepareImageForOcr(working);
   working = prepared.buffer;
   conversionNote = prepared.note;
-  width = prepared.width;
-  height = prepared.height;
+  width = prepared.width ?? null;
+  height = prepared.height ?? null;
 
-  const photo = await toVisionImage(buffer);
+  // Corrupted or unsupported pixels must never reach the recognizer. Tesseract
+  // reports decode failures by throwing from its worker thread, outside the
+  // promise returned by recognize(), which terminates the process. The document
+  // is reported instead, and the original bytes stay attached for review.
+  if (!prepared.decoded) {
+    const fallbackImage = await toVisionImage(buffer);
+    return {
+      text: "",
+      pageCount: 1,
+      status: "NEEDS_REVIEW",
+      note: `This ${detection.info.label} could not be decoded, so it may be corrupted or use an unsupported encoding. The original file is kept; re-send it as a JPEG or PNG if it still needs to be read.`,
+      unreadable: true,
+      images: fallbackImage ? [fallbackImage] : undefined,
+      format: detection.format,
+      metadata: { width: null, height: null },
+    };
+  }
+
+  // Prefer the normalized copy: it is already oriented and re-encoded, which is
+  // the most reliable input for the vision model across every raster format.
+  // The second call preserves the long-standing fallback for byte-level images.
+  const photo = (await toVisionImage(working, "image/png")) ?? (await toVisionImage(buffer));
   if (!ocrEnabled()) {
     return {
       text: "",
@@ -906,7 +970,7 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
 
   try {
     const languages = ocrLanguages();
-    const text = await recognizeText(working, languages);
+    const text = await recognizeTextWithinBudget(working, languages);
     if (text.length < 10) {
       return {
         text,

@@ -2,6 +2,7 @@
 
 import { revalidateOrgPath } from "@/lib/revalidate";
 import { redirect } from "next/navigation";
+import { after } from "next/server";
 import { db } from "@/lib/db";
 import { authorizeOwner, hashPassword } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
@@ -16,12 +17,37 @@ import { aiStatus } from "@/lib/ai/provider";
 import { runAiCapabilityDiagnostic } from "@/lib/integrations/aiCapability";
 import { getSearchAdapters } from "@/lib/sourcing/registry";
 import { testStorage, storageDriver } from "@/lib/storage";
-import { PERMISSIONS } from "@/lib/constants";
+import { JOB_TYPES, PERMISSIONS } from "@/lib/constants";
 import { canonicalPhone, parseEmailAddress } from "@/lib/intake/identity";
 import { retryJob } from "@/lib/workflow/jobs";
+import { drainScheduledWork, newScheduledInvocationId } from "@/lib/workflow/scheduled";
 import { getOrgLimits, saveOrgLimits } from "@/lib/limits";
 import { resolveTimezone } from "@/lib/timezones";
 import { BILLABLE_SERVICES, BILLING_UNITS } from "@/lib/sourcing/research/costs";
+
+export async function processPreviewJobsAction() {
+  if (env.VERCEL_ENV !== "preview") return;
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+  const invocationId = newScheduledInvocationId();
+  after(async () => {
+    await drainScheduledWork({
+      invocationId,
+      scope: {
+        organizationId: user.organizationId,
+        types: [
+          JOB_TYPES.INGEST_MESSAGE,
+          JOB_TYPES.EXTRACT_ENQUIRY,
+          JOB_TYPES.REPROCESS_DOCUMENTS,
+          JOB_TYPES.CHECK_INVENTORY,
+          JOB_TYPES.RUN_SOURCING,
+          JOB_TYPES.RUN_DEEP_RESEARCH,
+        ],
+      },
+    });
+  });
+  redirect("/settings?previewDrain=1");
+}
 
 function str(value: FormDataEntryValue | null): string | null {
   const text = String(value ?? "").trim();

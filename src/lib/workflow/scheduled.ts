@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { env } from "../env";
 import { ensureRecurringJobs } from "./recurring";
-import { recordWorkerHeartbeat, releaseExpiredJobs, workerHeartbeatMeta } from "./jobs";
+import { recordWorkerHeartbeat, releaseExpiredJobs, workerHeartbeatMeta, type JobScope } from "./jobs";
 import { runNextJob } from "./process";
 
 /**
@@ -42,6 +42,8 @@ export type ScheduledRunStats = {
 
 export type DrainOptions = {
   invocationId: string;
+  /** A manual Preview drain processes only the selected tenant and job types. */
+  scope?: JobScope;
   /** Internal processing budget. Clamped to SCHEDULED_DRAIN_BUDGET_MS. */
   budgetMs?: number;
   /** Maximum jobs claimed by this invocation. Clamped to SCHEDULED_MAX_JOBS. */
@@ -92,18 +94,20 @@ export async function drainScheduledWork(options: DrainOptions): Promise<Schedul
   }).catch(() => undefined);
 
   try {
-    try {
-      await plan(now());
-      recurringPlanned = true;
-    } catch (planError) {
-      error = safeMessage(planError);
-      console.error(`[scheduled] recurring planning failed for ${options.invocationId}: ${error}`);
+    if (!options.scope) {
+      try {
+        await plan(now());
+        recurringPlanned = true;
+      } catch (planError) {
+        error = safeMessage(planError);
+        console.error(`[scheduled] recurring planning failed for ${options.invocationId}: ${error}`);
+      }
     }
 
     // One explicit sweep so the run records what it recovered; `runNextJob`
     // performs the same idempotent sweep before every claim.
     try {
-      const sweep = await releaseExpiredJobs();
+      const sweep = await releaseExpiredJobs(options.scope);
       recovered = sweep.requeued + sweep.failed;
     } catch (sweepError) {
       error = safeMessage(sweepError);
@@ -115,7 +119,7 @@ export async function drainScheduledWork(options: DrainOptions): Promise<Schedul
         budgetReached = true;
         break;
       }
-      const result = await runNextJob(options.invocationId);
+      const result = await runNextJob(options.invocationId, options.scope);
       if (!result.ran) break;
       claimed += 1;
       if (result.outcome === "completed") completed += 1;

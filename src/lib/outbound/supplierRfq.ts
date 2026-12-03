@@ -15,6 +15,7 @@ import {
   normalizeUnit,
   sizeToMm,
 } from "../catalog/normalize";
+import { parseMetricDiameter } from "../fasteners/spec";
 
 /**
  * Supplier-facing RFQ composition.
@@ -447,8 +448,17 @@ export function validateSupplierRfqDraft(
         itemIndex: index,
       });
     }
-    const describedSize = description.match(/\b\d+(?:\.\d+)?\s*(?:in|inch|mm)\b/i)?.[0];
-    if (item.size && describedSize && normalizeSize(item.size) !== normalizeSize(describedSize)) {
+    const recordedDiameter = parseMetricDiameter(item.size);
+    // A metric thread designation identifies the diameter. Nearby millimetre
+    // values can describe the pitch or length of the same fastener.
+    const describedDiameter = parseMetricDiameter(description);
+    const describedSize = recordedDiameter == null
+      ? description.match(/\b\d+(?:\.\d+)?\s*(?:in|inch|mm)\b/i)?.[0]
+      : describedDiameter == null ? null : `M${describedDiameter}`;
+    const sizeMismatch = recordedDiameter == null
+      ? normalizeSize(item.size) !== normalizeSize(describedSize)
+      : recordedDiameter !== describedDiameter;
+    if (item.size && describedSize && sizeMismatch) {
       findings.push({
         code: "CONTRADICTORY_SPECIFICATION",
         severity: "error",
@@ -529,6 +539,7 @@ export async function reviewSupplierRfqWithAi(input: {
       system:
         "You review a supplier-facing request for quotation from a procurement company. Judge only the text supplied. " +
         "Flag, as errors: internal catalogue or sourcing wording, duplicated product lines, repeated links, dangling specification fragments, empty specification labels, malformed units, missing quantities, contradictory specifications, internal identifiers and unsupported technical claims. " +
+        "In a metric fastener designation such as M10 x 1.5 x 30 mm, M10 is the thread diameter, 1.5 is the pitch and 30 mm is the length. Compare like dimensions. " +
         "Flag as warnings: unprofessional or excessively verbose wording and missing clarification questions. " +
         "Never add, infer or request a specification value, price, grade or standard that is not already in the draft. Do not rewrite the draft. " +
         'Reply with JSON only: {"findings":[{"severity":"error"|"warning","code":string,"message":string,"itemIndex":number?}],"summary":string}. ' +

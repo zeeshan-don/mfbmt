@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { db } from "../db";
 import { rawDb } from "../db-base";
 import { parseJson, stringifyJson } from "../json";
@@ -6,6 +7,13 @@ import { JOB_STATUS, JOB_TYPES } from "../constants";
 import { getTenantId, requireTenantId } from "../tenant";
 
 export type JobType = (typeof JOB_TYPES)[keyof typeof JOB_TYPES];
+
+export type JobScope = { organizationId: string; types: readonly [JobType, ...JobType[]] };
+
+function jobScopeFilter(scope?: JobScope): Prisma.Sql {
+  if (!scope) return Prisma.empty;
+  return Prisma.sql`AND "organizationId" = ${scope.organizationId} AND "type" IN (${Prisma.join(scope.types)})`;
+}
 
 /**
  * Durable job queue with leases.
@@ -58,7 +66,7 @@ export async function enqueueJob(input: {
  * there is no second hard-coded retry count. Exhausted jobs are dead-lettered.
  * This is a system-wide sweep, so it intentionally uses the unscoped client.
  */
-export async function releaseExpiredJobs(): Promise<{ requeued: number; failed: number }> {
+export async function releaseExpiredJobs(scope?: JobScope): Promise<{ requeued: number; failed: number }> {
   const requeued = await rawDb.$executeRaw`
     UPDATE "BackgroundJob"
        SET status = 'QUEUED',
@@ -68,6 +76,7 @@ export async function releaseExpiredJobs(): Promise<{ requeued: number; failed: 
            "heartbeatAt" = NULL,
            progress = 'Recovered after the previous worker stopped'
      WHERE status = 'PROCESSING'
+       ${jobScopeFilter(scope)}
        AND attempts < "maxAttempts"
        AND COALESCE("leaseExpiresAt", "lockedAt" + make_interval(secs => ${Math.round(LEASE_MS() / 1000)})) < now()
   `;
@@ -82,6 +91,7 @@ export async function releaseExpiredJobs(): Promise<{ requeued: number; failed: 
            "heartbeatAt" = NULL,
            progress = 'Stopped before this job finished — needs a manual retry'
      WHERE status = 'PROCESSING'
+       ${jobScopeFilter(scope)}
        AND attempts >= "maxAttempts"
        AND COALESCE("leaseExpiresAt", "lockedAt" + make_interval(secs => ${Math.round(LEASE_MS() / 1000)})) < now()
   `;
@@ -99,7 +109,7 @@ export type ClaimedJob = {
 };
 
 /** Atomically claims the next due job across all organizations. */
-export async function claimJob(workerId: string): Promise<ClaimedJob | null> {
+export async function claimJob(workerId: string, scope?: JobScope): Promise<ClaimedJob | null> {
   const leaseSeconds = Math.round(LEASE_MS() / 1000);
   const rows = await rawDb.$queryRaw<Array<{ id: string }>>`
     UPDATE "BackgroundJob"
@@ -112,6 +122,7 @@ export async function claimJob(workerId: string): Promise<ClaimedJob | null> {
      WHERE id = (
        SELECT id FROM "BackgroundJob"
         WHERE status = 'QUEUED' AND "runAfter" <= now() AND attempts < "maxAttempts"
+          ${jobScopeFilter(scope)}
         ORDER BY "runAfter" ASC, "createdAt" ASC
         FOR UPDATE SKIP LOCKED
         LIMIT 1

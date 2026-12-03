@@ -22,6 +22,7 @@ import {
 import { ensureRecurringJobs } from "../src/lib/workflow/recurring";
 import { acceptScheduledRun } from "../src/lib/workflow/schedule-endpoint";
 import { JOB_TYPES } from "../src/lib/constants";
+import { runWithTenant } from "../src/lib/tenant";
 
 const noRecurring = async () => undefined;
 
@@ -53,11 +54,17 @@ async function enqueuePurge(count: number) {
 
 beforeEach(async () => {
   await db.backgroundJob.deleteMany();
+  await runWithTenant({ organizationId: "org_ogs", source: "internal" }, () =>
+    db.backgroundJob.deleteMany({ where: { idempotencyKey: { startsWith: "preview-" } } }),
+  );
   await db.workerHeartbeat.deleteMany();
 });
 
 afterEach(async () => {
   await db.backgroundJob.deleteMany();
+  await runWithTenant({ organizationId: "org_ogs", source: "internal" }, () =>
+    db.backgroundJob.deleteMany({ where: { idempotencyKey: { startsWith: "preview-" } } }),
+  );
   await db.workerHeartbeat.deleteMany();
   env.CRON_SECRET = "";
 });
@@ -135,6 +142,33 @@ describe("scheduled cron route", () => {
 });
 
 describe("bounded scheduled drain", () => {
+  it("does not plan recurring work or claim other tenants and job types during a Preview drain", async () => {
+    const [otherType] = await enqueuePurge(1);
+    const enqueue = () => enqueueJob({
+      type: JOB_TYPES.CHECK_INVENTORY,
+      payload: {},
+      idempotencyKey: `preview-${randomUUID()}`,
+    });
+    const own = await enqueue();
+    const otherTenant = await runWithTenant({ organizationId: "org_ogs", source: "internal" }, enqueue);
+    const recurring = vi.fn(noRecurring);
+    const result = await drainScheduledWork({
+      invocationId: newScheduledInvocationId(),
+      scope: { organizationId: "org_mfbmt", types: [JOB_TYPES.CHECK_INVENTORY] },
+      recurring,
+    });
+
+    expect(result.claimed).toBe(1);
+    expect(result.retried).toBe(1);
+    expect(recurring).not.toHaveBeenCalled();
+    expect(await db.backgroundJob.findUnique({ where: { id: own.id } })).toMatchObject({ attempts: 1 });
+    expect(await db.backgroundJob.findUnique({ where: { id: otherType } })).toMatchObject({ attempts: 0 });
+    const untouched = await runWithTenant({ organizationId: "org_ogs", source: "internal" }, () =>
+      db.backgroundJob.findUnique({ where: { id: otherTenant.id } }),
+    );
+    expect(untouched).toMatchObject({ attempts: 0 });
+  });
+
   it("processes due jobs sequentially and stops at the job cap", async () => {
     const ids = await enqueuePurge(5);
     const invocationId = newScheduledInvocationId();

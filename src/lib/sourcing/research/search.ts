@@ -18,6 +18,10 @@ export type ResearchSearchOutcome = {
   searchRequests: number;
   notes: string[];
   budgetStopped: boolean;
+  /** Provider-level reason the budget refused a call, kept for the run record. */
+  budgetStopReason: string | null;
+  /** Calls that actually reached a paid provider (internal directory excluded). */
+  providerCalls: number;
 };
 
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
@@ -84,13 +88,19 @@ export async function executeResearchQueries(input: {
         const result = await adapter.search([query.query], input.context);
         budgetStopped = budgetStopped || Boolean(result.budgetStopped);
         const count = result.candidates.length;
+        // An adapter that refused a call before the network request carries
+        // the refusal on its query rows; that reason must reach the run record
+        // instead of being lost behind a bare "skipped" status.
+        const refusalReason = result.budgetStopped
+          ? result.queries.find((row) => row.error)?.error
+          : undefined;
         queryHits.push({
           query,
           provider: adapter.key,
           providerLabel: adapter.label,
           status: result.status,
           resultCount: count,
-          error: result.note,
+          error: result.note ?? refusalReason,
           candidates: result.candidates.map((candidate) => ({
             ...candidate,
             evidence: {
@@ -156,5 +166,9 @@ export async function executeResearchQueries(input: {
     searchRequests,
     notes: [...new Set(notes)],
     budgetStopped,
+    budgetStopReason: hits.find((hit) => hit.status === "SKIPPED" && hit.error)?.error ?? null,
+    providerCalls: hits.filter(
+      (hit) => hit.provider !== "INTERNAL_SUPPLIERS" && ["OK", "PARTIAL", "FAILED"].includes(hit.status),
+    ).length,
   };
 }

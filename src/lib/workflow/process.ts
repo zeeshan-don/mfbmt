@@ -1,6 +1,6 @@
 import { db } from "../db";
 import { parseJson } from "../json";
-import { claimJob, completeJob, failJob, heartbeatJob, releaseExpiredJobs, LEASE_MS } from "./jobs";
+import { claimJob, completeJob, failJob, heartbeatJob, releaseExpiredJobs, LEASE_MS, type JobScope } from "./jobs";
 import { processInboundMessage, extractEnquiryById, checkEnquiryInventory } from "./enquiry";
 import { ensureSourcingApproval } from "./approvals";
 import { runSourcingForItem } from "../sourcing/engine";
@@ -195,14 +195,14 @@ export type JobRunResult = {
   outcome: JobRunOutcome;
 };
 
-export async function runNextJob(workerId: string): Promise<JobRunResult> {
-  await releaseExpiredJobs();
+export async function runNextJob(workerId: string, scope?: JobScope): Promise<JobRunResult> {
+  await releaseExpiredJobs(scope);
   // A worker can die after claiming an outbound message but before recording a
   // provider outcome. Sweep those expired SENDING leases into UNKNOWN here so
   // both the long-running worker and the QStash watchdog make them visible for
   // human reconciliation instead of leaving them stuck forever.
-  await recoverStaleOutboundClaims();
-  const job = await claimJob(workerId);
+  if (!scope) await recoverStaleOutboundClaims();
+  const job = await claimJob(workerId, scope);
   if (!job) return { ran: false, jobId: null, outcome: "none" };
   let outcome: JobRunOutcome = "completed";
   try {

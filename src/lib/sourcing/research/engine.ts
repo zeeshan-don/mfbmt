@@ -93,6 +93,9 @@ type RunState = {
   estimatedCostUsd: number;
   providerFailures: string[];
   budgetStopped: boolean;
+  /** Why the budget refused a call, and whether any paid call actually ran. */
+  budgetStopReason: string | null;
+  providerCalls: number;
   coverage: CoverageEntry[];
 };
 
@@ -565,6 +568,8 @@ async function processDeepResearchRun(
     estimatedCostUsd: run.estimatedCostUsd,
     providerFailures: [],
     budgetStopped: false,
+    budgetStopReason: null,
+    providerCalls: 0,
     coverage: parseJson<CoverageEntry[]>(run.coverageJson, []),
   };
   const storedPlan = initial.plan ? null : parseJson<unknown>(run.planJson, null);
@@ -797,6 +802,8 @@ async function processDeepResearchRun(
       for (const query of roundQueries) executed.add(query.query.toLowerCase());
       state.searchRequests += outcome.searchRequests;
       state.budgetStopped = state.budgetStopped || outcome.budgetStopped;
+      if (outcome.budgetStopped && !state.budgetStopReason) state.budgetStopReason = outcome.budgetStopReason;
+      state.providerCalls += outcome.providerCalls;
       if (outcome.coverage.length > 0) {
         const byAdapter = new Map(state.coverage.map((entry) => [entry.adapter, entry]));
         for (const entry of outcome.coverage) {
@@ -943,8 +950,15 @@ async function processDeepResearchRun(
       coverage.some((entry) => entry.status === "FAILED" || entry.status === "PARTIAL");
     const noCandidates = finalCandidates.length === 0;
     const allFailed = coverage.length > 0 && coverage.every((entry) => entry.status === "FAILED" || entry.status === "NOT_CONFIGURED");
+    // A reservation refusal before the first paid call means no research ran at
+    // all. Calling that "partial" hides a configuration problem behind a status
+    // that reads like work was done, so it is reported as a failure with the
+    // provider's own reason.
+    const blockedBeforeAnyCall = state.budgetStopped && state.providerCalls === 0;
     const status: ResearchStatus = state.budgetStopped
-      ? "PARTIAL_BUDGET_EXHAUSTED"
+      ? blockedBeforeAnyCall
+        ? "FAILED"
+        : "PARTIAL_BUDGET_EXHAUSTED"
       : noCandidates && allFailed
         ? "FAILED"
         : noCandidates || operationalProblem
@@ -960,7 +974,13 @@ async function processDeepResearchRun(
         "A published catalogue does not prove stock, price or availability.",
         "Marketplace access is only included when an approved API integration is configured.",
         ...state.providerFailures.map((failure) => `${failure} failed or was partially unavailable.`),
-        ...(state.budgetStopped ? ["The configured research budget stopped the run before all possible rounds."] : []),
+        ...(state.budgetStopped
+          ? [
+              blockedBeforeAnyCall
+                ? `No research call was made: ${state.budgetStopReason ?? "the configured budget refused the first provider call."}`
+                : "The configured research budget stopped the run before all possible rounds.",
+            ]
+          : []),
       ],
       generatedAt: new Date().toISOString(),
     };
@@ -991,7 +1011,12 @@ async function processDeepResearchRun(
         }),
         completedAt: new Date(),
         activeKey: null,
-        error: status === "FAILED" ? "No configured source returned a usable supplier lead." : null,
+        error:
+          status === "FAILED"
+            ? blockedBeforeAnyCall
+              ? state.budgetStopReason ?? "The research budget refused the first provider call."
+              : "No configured source returned a usable supplier lead."
+            : null,
       },
     });
     if (finished.count === 0) return summarizeRun(runId);
