@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { finalizeItems, parseLineItems } from "../src/lib/ai/extract";
+import { evaluateFastenerReadiness } from "../src/lib/fasteners/requirements";
 
 const EXACT_MESSAGE =
   "We need 2,000 pieces of M8 x 40mm hex head bolts, DIN 933, stainless steel SS304, metric coarse thread with 1.25mm pitch. Plain finish. Please quote your best price and delivery time. Also quote 2,000 hex nuts M8, DIN 934, stainless steel SS304, A2-70 grade, metric coarse thread, 1.25mm pitch, plain finish. These should be compatible with the bolts above.";
@@ -20,7 +21,12 @@ describe("fastener extraction regression", () => {
     expect(bolt.finish).toBe("PLAIN");
     expect(bolt.standard).toBe("DIN 933");
     expect(items[0].quantity).toBe(2000);
-    expect(items[0].missingFields).toContain("Property class");
+    expect(items[0].missingFields).toEqual([]);
+    expect(evaluateFastenerReadiness(bolt)).toMatchObject({
+      canQuote: true,
+      purchaseBlocked: true,
+      purchaseMissing: [{ key: "propertyClass" }],
+    });
 
     const nut = items[1].fastenerSpec!;
     expect(nut.type).toBe("HEX_NUT");
@@ -70,7 +76,8 @@ describe("fastener extraction regression", () => {
   it("does not invent a missing property class", () => {
     const [item] = finalizeItems(parseLineItems("1 hex bolt M8 x 40mm SS304 plain finish", "message"));
     expect(item.fastenerSpec?.propertyClass).toBeNull();
-    expect(item.missingFields).toContain("Property class");
+    expect(item.missingFields).toEqual([]);
+    expect(item.clarificationQuestion).toBeNull();
   });
 
   it("parses quantity stated as 2,000 pieces", () => {

@@ -33,9 +33,7 @@ describe("fastener specification parsing", () => {
   it("does not invent an unstated pitch, property class or length", () => {
     const spec = parseFastenerSpec({ description: "Hex bolt M10 zinc plated carbon steel" });
     const missing = missingFastenerFields(spec);
-    expect(missing).toContain("Thread pitch");
-    expect(missing).toContain("Length");
-    expect(missing).toContain("Property class");
+    expect(missing).toEqual(["Length", "Property class"]);
     expect(spec.pitchMm).toBeNull();
     expect(spec.lengthMm).toBeNull();
     expect(spec.propertyClass).toBeNull();

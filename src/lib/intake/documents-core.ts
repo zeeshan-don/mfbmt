@@ -44,6 +44,8 @@ export type DocumentText = {
   encrypted?: boolean;
   /** Structured tables preserve page/sheet/slide and row provenance. */
   tables?: ExtractedTable[];
+  /** Page number of each entry in `images`, in the same order (null for a photo). */
+  imagePages?: Array<number | null>;
   metadata?: Record<string, string | number | boolean | null>;
 };
 
@@ -150,8 +152,13 @@ async function recognizeText(buffer: Buffer, languages: string): Promise<string>
   }
 }
 
-/** Pages/photos handed to the vision model per document. */
-const MAX_VISION_IMAGES = 4;
+/**
+ * Pages/photos handed to the vision model per document. Bounded by configuration
+ * so a long catalogue is read page by page instead of being cut off at four.
+ */
+function maxVisionImages(): number {
+  return Math.max(1, env.PDF_VISION_MAX_PAGES);
+}
 const MAX_VISION_IMAGE_BYTES = 1_500_000;
 
 /**
@@ -344,18 +351,24 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
         const languages = ocrLanguages();
         const workingPages = textPages.map((page) => ({ page: page.page, text: page.text, ocr: false }));
         const visionImages: string[] = [];
+        const visionPages: number[] = [];
         let ocrUsed = false;
         let ocrAttempts = 0;
 
         if (ocrEnabled()) {
           const limit = Math.min(lowTextPages.length, Math.max(1, env.OCR_PDF_MAX_PAGES));
-          for (const lowPage of lowTextPages.slice(0, limit)) {
+          const visionLimit = visionModelAvailable() ? maxVisionImages() : 0;
+          for (const [index, lowPage] of lowTextPages.slice(0, Math.max(limit, visionLimit)).entries()) {
             try {
               const png = tasks.drawPageAsPNG(document, lowPage.page - 1, 200);
-              if (visionImages.length < MAX_VISION_IMAGES) {
+              if (index < visionLimit) {
                 const image = await toVisionImage(Buffer.from(png));
-                if (image) visionImages.push(image);
+                if (image) {
+                  visionImages.push(image);
+                  visionPages.push(lowPage.page);
+                }
               }
+              if (index >= limit) continue;
               const ocrText = await recognizeText(Buffer.from(png), languages);
               ocrAttempts += 1;
               if (ocrText.length > 10) {
@@ -371,11 +384,14 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
             }
           }
         } else if (visionModelAvailable()) {
-          for (const lowPage of lowTextPages.slice(0, MAX_VISION_IMAGES)) {
+          for (const lowPage of lowTextPages.slice(0, maxVisionImages())) {
             try {
               const png = tasks.drawPageAsPNG(document, lowPage.page - 1, 200);
               const image = await toVisionImage(Buffer.from(png));
-              if (image) visionImages.push(image);
+              if (image) {
+                visionImages.push(image);
+                visionPages.push(lowPage.page);
+              }
             } catch {
               // Leave the page for manual review.
             }
@@ -402,55 +418,78 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
           languages: ocrUsed ? languages : undefined,
           ocrUsed,
           images: visionImages.length > 0 ? visionImages : undefined,
+          imagePages: visionPages.length > 0 ? visionPages : undefined,
           metadata: {
             skippedPages: declaredPageCount - pageCount,
             lowTextPages: stillLow.map((page) => page.page).join(", ") || null,
+            visionSkippedPages:
+              lowTextPages.length > visionImages.length
+                ? lowTextPages
+                    .slice(visionImages.length)
+                    .map((page) => page.page)
+                    .join(", ")
+                : null,
           },
         };
       }
 
-      if (!ocrEnabled()) {
-        // If a vision model is configured, send the rendered pages to it rather
-        // than rejecting a valid scan because local OCR is off.
+      if (!ocrEnabled() || (visionModelAvailable() && pageCount <= maxVisionImages())) {
+        // A full visual read preserves layout without spending the native
+        // parser's time budget on a second, independent OCR pass.
         const visionImages: string[] = [];
+        const visionPages: number[] = [];
         if (visionModelAvailable()) {
-          const limit = Math.min(pageCount, MAX_VISION_IMAGES);
+          const limit = Math.min(pageCount, maxVisionImages());
           for (let index = 0; index < limit; index += 1) {
             try {
               const png = tasks.drawPageAsPNG(document, index, 200);
               const image = await toVisionImage(Buffer.from(png));
-              if (image) visionImages.push(image);
+              if (image) {
+                visionImages.push(image);
+                visionPages.push(index + 1);
+              }
             } catch {
               // Leave unrendered pages to the text path.
             }
           }
         }
-        return {
+        if (!ocrEnabled() || visionImages.length === pageCount) return {
           text: textPages.map((page) => page.text).join("\n").trim(),
           pageCount,
           status: "NEEDS_REVIEW",
           note: `${visionImages.length > 0
-            ? "This PDF has no text layer. The page images were sent to the AI to read."
+            ? visionImages.length < pageCount
+              ? `This PDF has no text layer. ${visionImages.length} of ${pageCount} page images were sent to the AI to read; the remaining pages were not read and the extraction is incomplete.`
+              : "This PDF has no text layer. Every page image is ready for AI reading."
             : "This PDF has no readable text layer (it is a scan or a photo). Photo and scan reading is turned off, so nothing was assumed. Turn on OCR in Settings or enter the items manually."}${pageCapNote}`,
           unreadable: visionImages.length === 0,
           pages: textPages.map((page) => ({ page: page.page, text: page.text, ocr: false })),
           images: visionImages.length > 0 ? visionImages : undefined,
-          metadata: { skippedPages: declaredPageCount - pageCount },
+          imagePages: visionPages.length > 0 ? visionPages : undefined,
+          metadata: {
+            skippedPages: declaredPageCount - pageCount + Math.max(0, pageCount - visionImages.length),
+          },
         };
       }
 
       const languages = ocrLanguages();
       const ocrPages: Array<{ page: number; text: string; ocr: boolean }> = [];
       const limit = Math.min(pageCount, Math.max(1, env.OCR_PDF_MAX_PAGES));
+      const visionLimit = visionModelAvailable() ? Math.min(pageCount, maxVisionImages()) : 0;
       const visionImages: string[] = [];
+      const visionPages: number[] = [];
 
-      for (const page of textPages.slice(0, limit)) {
+      for (const [index, page] of textPages.slice(0, Math.max(limit, visionLimit)).entries()) {
         try {
           const png = tasks.drawPageAsPNG(document, page.page - 1, 200);
-          if (visionImages.length < MAX_VISION_IMAGES) {
+          if (index < visionLimit) {
             const image = await toVisionImage(Buffer.from(png));
-            if (image) visionImages.push(image);
+            if (image) {
+              visionImages.push(image);
+              visionPages.push(page.page);
+            }
           }
+          if (index >= limit) continue;
           const text = await recognizeText(Buffer.from(png), languages);
           ocrPages.push({ page: page.page, text, ocr: true });
         } catch (error) {
@@ -468,6 +507,17 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
 
       const ocrText = ocrPages.map((page) => `[page ${page.page}]\n${page.text}`).join("\n\n");
       const readable = ocrPages.some((page) => page.text.replace(/\[page .*?\]/g, "").trim().length > 10);
+      // Pages beyond the OCR cap are part of the document but were not read. Say
+      // which ones, so a 20-page catalogue is never presented as complete.
+      const coveredPages = new Set([
+        ...visionPages,
+        ...ocrPages.filter((page) => page.ocr && page.text.trim().length > 10).map((page) => page.page),
+      ]);
+      const unreadPages = textPages.filter((page) => !coveredPages.has(page.page)).map((page) => page.page);
+      const ocrCapNote =
+        unreadPages.length > 0
+          ? ` Pages ${unreadPages.join(", ")} have neither readable OCR nor a page image. Check these pages and reprocess the document.`
+          : "";
 
       return {
         text: ocrText,
@@ -475,12 +525,19 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
         status: readable ? "OCR_USED" : "NEEDS_REVIEW",
         note: `${readable
           ? `This PDF had no text layer, so ${ocrPages.length} page(s) were read with OCR (${languages}). Check quantities and technical details against the original scan.`
-          : "The PDF pages could not be read even with OCR. Nothing was assumed; please enter the items manually."}${pageCapNote}`,
-        unreadable: !readable,
+          : visionImages.length > 0
+            ? "The PDF has no readable text layer. Page images are available for AI reading."
+            : "The PDF pages could not be read with OCR."}${ocrCapNote}${pageCapNote}`,
+        unreadable: !readable && visionImages.length === 0,
         pages: ocrPages,
         languages,
         ocrUsed: true,
         images: visionImages.length > 0 ? visionImages : undefined,
+        imagePages: visionPages.length > 0 ? visionPages : undefined,
+        metadata: {
+          unreadPages: unreadPages.join(", ") || null,
+          skippedPages: declaredPageCount - pageCount,
+        },
       };
     } catch (error) {
       // Fall through to pdf-parse before giving up.

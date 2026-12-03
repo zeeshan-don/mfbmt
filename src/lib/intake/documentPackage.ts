@@ -28,7 +28,7 @@ export type { DocumentPackageSummary } from "./documentIntelligence";
  * from being processed or the original files from being retained.
  */
 
-export const DOCUMENT_PARSER_VERSION = "2026-11-30.document-intelligence.2";
+export const DOCUMENT_PARSER_VERSION = "2026-12-03.document-intelligence.3";
 
 /**
  * Formats whose vision input is a page render or the photo itself. These images

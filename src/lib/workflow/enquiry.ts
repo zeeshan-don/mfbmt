@@ -21,6 +21,7 @@ import { enqueueJob } from "./jobs";
 import { nextEnquiryRef } from "./sequences";
 import { JOB_TYPES } from "../constants";
 import { normalizeUnit } from "../catalog/normalize";
+import type { ExtractionResult } from "../validation/extraction";
 import {
   canonicalPhone,
   findExclusion,
@@ -603,6 +604,7 @@ export async function extractEnquiryById(
           pages: analysis.pages,
           unreadable: analysis.unreadable,
           images: analysis.images,
+          imagePages: analysis.imagePages,
           tables: analysis.tables,
           // Record whether this document's text was recovered from a saved
           // analysis because the original image could not be reloaded.
@@ -648,7 +650,7 @@ export async function extractEnquiryById(
     },
   });
 
-  if (enquiry.items.length > 0 && newlyExtractedDocs.length === 0) {
+  if (enquiry.items.length > 0 && newlyExtractedDocs.length === 0 && !options.forceDocumentProcessing) {
     for (const item of enquiry.items) {
       if (item.inventoryStatus === "UNCHECKED") await applyInventoryCheck(item.id);
     }
@@ -691,7 +693,7 @@ export async function extractEnquiryById(
   // genuine product lines that are absent from the attachment.
   const extractionText = enquiry.rawText;
   const extractionDocuments = [
-    ...(enquiry.items.length > 0 ? newlyExtractedDocs : documents),
+    ...(enquiry.items.length > 0 && !options.forceDocumentProcessing ? newlyExtractedDocs : documents),
     ...(bodyDocument ? [bodyDocument] : []),
   ];
   let extraction = await extractEnquiry(
@@ -851,12 +853,16 @@ export async function extractEnquiryById(
   // they are not verified enough for an automatic supplier search.
   const imageCount = documents.reduce((sum, doc) => sum + (doc.images?.length ?? 0), 0);
   const visionVerified = extraction.source === "ai" && extraction.vision?.succeeded === true;
+  const incompleteVision = Boolean(extraction.vision?.attempted && extraction.extraction.unreadableParts.length);
+  const previousCatalog = parseJson<Partial<ExtractionResult>>(enquiry.extractedJson, {}).catalogEntries ?? [];
+  const catalogEntries = new Map(previousCatalog.map((entry) => [entry.sourceRef, entry]));
+  for (const entry of extraction.extraction.catalogEntries ?? []) catalogEntries.set(entry.sourceRef, entry);
   // A document whose text was recovered from a saved analysis because the
   // original image could not be reloaded must not be treated as vision-
   // verified. The enquiry needs human review and automatic sourcing stays
   // blocked until someone confirms the original file can be read again.
   const recoveredFromSaved = documents.some((doc) => doc.recoveredFromSaved === true);
-  const autoSourcingBlocked = (imageCount > 0 || recoveredFromSaved) && !visionVerified;
+  const autoSourcingBlocked = incompleteVision || ((imageCount > 0 || recoveredFromSaved) && !visionVerified);
   const unresolvedSource = extraction.items.some((item) =>
     item.sourceEvidence?.productType?.ambiguous || item.sourceEvidence?.finish?.disagreement,
   );
@@ -875,7 +881,7 @@ export async function extractEnquiryById(
       status: requiresReview ? "NEEDS_REVIEW" : "READY",
       requiresReview,
       extractionConfidence: extraction.extraction.classificationConfidence,
-      extractedJson: stringifyJson(extraction.extraction),
+      extractedJson: stringifyJson({ ...extraction.extraction, catalogEntries: [...catalogEntries.values()] }),
       deliveryLocation: context?.deliveryLocation ?? extraction.extraction.deliveryLocation ?? undefined,
       deliveryDate: requestedDeliveryDate ?? undefined,
       responseDeadline: responseDeadline ?? undefined,
@@ -891,6 +897,10 @@ export async function extractEnquiryById(
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
           : recoveredFromSaved
             ? "The page images could not be reloaded from storage, so the extracted text was recovered from a previously saved analysis. The original file needs to be read again and the products verified before sourcing."
+            : incompleteVision
+            ? "Some pages could not be read completely. Check the page details before sourcing."
+            : items.length === 0 && catalogEntries.size > 0
+            ? "Catalog details are available below. To request a quote, specify the variants and quantities you need."
             : unreadableFiles > 0
             ? "Some attachments need a quick check. Please compare the products with the original document."
             : autoSourcingBlocked

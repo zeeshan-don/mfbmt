@@ -298,6 +298,33 @@ export type FastenerReadiness = {
 };
 
 /**
+ * A plain-language explanation of exactly what prevents a comparable quotation.
+ *
+ * The message names the fields that are genuinely missing, so a line whose only
+ * quote-blocking gap is the length is told that the length is missing rather
+ * than an unrelated sentence about nominal size and thread.
+ */
+export function quoteBlockingMessage(spec: FastenerSpec): string {
+  const profile = fastenerProfile(spec.type);
+  const missingFields = missing(profile.quoteRequired, spec);
+  if (missingFields.length === 0) return "";
+  const product = profile.label.toLowerCase();
+  const labels = missingFields.map((field) => field.label.toLowerCase());
+  if (labels.length === 1) {
+    const label = labels[0];
+    return `${product.charAt(0).toUpperCase()}${product.slice(1)} ${label} is missing. Please confirm the required ${label} before requesting a comparable quotation.`;
+  }
+  const last = labels[labels.length - 1];
+  const head = labels.slice(0, -1).join(", ");
+  return `${product.charAt(0).toUpperCase()}${product.slice(1)} ${head} and ${last} are missing. Please confirm them before requesting a comparable quotation.`;
+}
+
+/** The fields that genuinely block a comparable quotation for this product. */
+export function quoteBlockingFields(spec: FastenerSpec): SpecRequirement[] {
+  return missing(fastenerProfile(spec.type).quoteRequired, spec);
+}
+
+/**
  * Risk-based readiness. Irrelevant fields (such as a pipe pressure rating or
  * schedule) are never part of a fastener profile, so they can never block it.
  */
@@ -316,8 +343,7 @@ export function evaluateFastenerReadiness(spec: FastenerSpec): FastenerReadiness
         (field) => !quoteMissing.some((missingField) => missingField.key === field.key),
       ),
       purchaseMissing,
-      plainLanguage:
-        "We need the nominal size and thread before a supplier can quote a comparable part.",
+      plainLanguage: quoteBlockingMessage(spec),
     };
   }
 

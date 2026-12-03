@@ -10,6 +10,13 @@ import { readTabular, importInventory, MAPPABLE_FIELDS, type ColumnMapping } fro
 import { assertAllowedUpload } from "@/lib/storage";
 import { normalizeUnit } from "@/lib/catalog/normalize";
 import { setSettingJson, deleteSetting } from "@/lib/settings";
+import { analyzeDocument } from "@/lib/intake/documentIntelligence";
+import { extractEnquiry } from "@/lib/ai/extract";
+import {
+  catalogueProductsFromItems,
+  importCatalogueProducts,
+  type CatalogueProduct,
+} from "@/lib/catalog/catalogue";
 
 export async function previewInventoryImportAction(formData: FormData) {
   const user = await authorizeOwner();
@@ -90,6 +97,116 @@ export async function runInventoryImportAction(formData: FormData) {
     destination = `/inventory?${params.toString()}`;
   } catch (error) {
     destination = `/inventory/import?token=${token}&error=${encodeURIComponent(error instanceof Error ? error.message : "Import failed")}`;
+  }
+  redirect(destination);
+}
+
+/**
+ * Reads a PDF or image product catalogue.
+ *
+ * This is a separate workflow from the spreadsheet importer: a catalogue states
+ * products and specifications, not stock. Nothing is written to inventory until
+ * the owner confirms the preview.
+ */
+export async function previewCatalogueImportAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+
+  const file = formData.get("file");
+  if (!(file instanceof File) || file.size === 0) redirect("/inventory/catalogue?error=Choose+a+catalogue+file");
+
+  const buffer = Buffer.from(await file.arrayBuffer());
+  const check = assertAllowedUpload(buffer, file.name);
+  if (!check.ok) redirect(`/inventory/catalogue?error=${encodeURIComponent(check.error)}`);
+
+  let destination: string;
+  try {
+    const analyzed = await analyzeDocument(buffer, file.name);
+    const isPdf = analyzed.format === "PDF";
+    const isImage = ["JPEG", "PNG", "WEBP", "HEIC", "TIFF", "BMP", "GIF"].includes(analyzed.format);
+    if (!isPdf && !isImage && !(analyzed.tables?.length ?? 0)) {
+      throw new Error("Upload a PDF or an image of the catalogue. Spreadsheets use the inventory importer.");
+    }
+    const extraction = await extractEnquiry(
+      {
+        text: "",
+        documents: [
+          {
+            filename: file.name,
+            kind: isPdf ? "pdf" : isImage ? "image" : "excel",
+            text: analyzed.text,
+            pageCount: analyzed.pageCount,
+            pages: analyzed.pages,
+            images: analyzed.images,
+            imagePages: analyzed.imagePages,
+            tables: analyzed.tables,
+            unreadable: analyzed.unreadable,
+          },
+        ],
+      },
+      { industrial: true },
+    );
+    const products = catalogueProductsFromItems(extraction.items, extraction.extraction.catalogEntries);
+    const token = `catalogue:${Date.now().toString(36)}`;
+    await setSettingJson(token, {
+      filename: file.name,
+      products,
+      notes: [
+        analyzed.note,
+        extraction.extraction.notes,
+        ...extraction.extraction.unreadableParts,
+        extraction.aiError,
+      ].filter(Boolean),
+      usedVision: Boolean(extraction.vision?.succeeded),
+    });
+    destination = `/inventory/catalogue?token=${token}`;
+  } catch (error) {
+    destination = `/inventory/catalogue?error=${encodeURIComponent(
+      error instanceof Error ? error.message.slice(0, 200) : "Could not read the catalogue",
+    )}`;
+  }
+  redirect(destination);
+}
+
+export async function runCatalogueImportAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+
+  const token = String(formData.get("token") ?? "");
+  const setting = token ? await db.appSetting.findFirst({ where: { key: token } }) : null;
+  if (!setting) redirect("/inventory/catalogue?error=This+catalogue+read+has+expired.+Upload+it+again.");
+
+  let destination: string;
+  try {
+    const parsed = JSON.parse(setting.value) as { filename: string; products: CatalogueProduct[] };
+    const report = await importCatalogueProducts(parsed.products, {
+      catalogueName: parsed.filename,
+      userId: user.id,
+    });
+    await deleteSetting(token);
+    await writeAudit({
+      actorId: user.id,
+      actorLabel: user.name,
+      action: "inventory.catalogue_imported",
+      entityType: "Inventory",
+      meta: { filename: parsed.filename, ...report },
+    });
+    const params = new URLSearchParams({
+      imported: String(report.created + report.updated),
+      created: String(report.created),
+      updated: String(report.updated),
+      stockUnknown: String(report.stockUnknown),
+    });
+    if (report.errors.length > 0) {
+      params.set("errors", String(report.errors.length));
+      params.set("firstError", report.errors[0].message);
+    }
+    revalidateOrgPath(user.organizationId, "/inventory");
+    destination = `/inventory?${params.toString()}`;
+  } catch (error) {
+    destination = `/inventory/catalogue?token=${token}&error=${encodeURIComponent(
+      error instanceof Error ? error.message.slice(0, 200) : "Catalogue import failed",
+    )}`;
   }
   redirect(destination);
 }

@@ -44,8 +44,7 @@ export const FINISHES = [
 ] as const;
 export type FastenerFinish = (typeof FINISHES)[number];
 
-export const FASTENER_TYPE_LABELS: Record<FastenerType, string> = {
-  HEX_BOLT: "Hex bolt",
+export const FASTENER_TYPE_LABELS: Record<FastenerType, string> = {  HEX_BOLT: "Hex bolt",
   U_BOLT: "U-bolt",
   SOCKET_HEAD_CAP_SCREW: "Socket head cap screw",
   MACHINE_SCREW: "Machine screw",
@@ -57,6 +56,21 @@ export const FASTENER_TYPE_LABELS: Record<FastenerType, string> = {
   SPRING_WASHER: "Spring washer",
   ANCHOR: "Anchor",
   OTHER: "Other fastener",
+};
+
+/** Wording that establishes each family in a customer's own description. */
+const FASTENER_TYPE_WORDING: Partial<Record<FastenerType, string>> = {
+  HEX_BOLT: "bolt",
+  U_BOLT: "u-bolt",
+  SOCKET_HEAD_CAP_SCREW: "socket",
+  MACHINE_SCREW: "machine screw",
+  STUD: "stud",
+  THREADED_ROD: "threaded rod",
+  HEX_NUT: "nut",
+  LOCK_NUT: "lock nut",
+  FLAT_WASHER: "washer",
+  SPRING_WASHER: "spring washer",
+  ANCHOR: "anchor",
 };
 
 export const THREAD_LABELS: Record<ThreadSeries, string> = {
@@ -126,6 +140,10 @@ export type FastenerSpec = {
   packMultiple: number | null;
   packagingUnit: string | null;
   rawText: string | null;
+  /** Finish wording the source used that is not a supported canonical finish. */
+  rawFinishToken: string | null;
+  /** Ambiguities found while reading, for the reviewer. Never a value. */
+  reviewNotes?: string[];
   /** Per-field provenance. Suggestions never satisfy a requirement. */
   provenance?: Record<string, SpecFieldProvenance>;
   /** Confirmation and correction history, oldest first. */
@@ -152,6 +170,14 @@ export const FastenerSpecSchema = z.object({
   packMultiple: numberOrNull.default(null),
   packagingUnit: z.string().max(40).nullable().default(null),
   rawText: z.string().max(1000).nullable().default(null),
+  /**
+   * A finish word read from the row that is not a supported canonical finish
+   * ("MS Black", "EG"). Kept verbatim so a reviewer can interpret it instead of
+   * the parser quietly equating it with a different coating.
+   */
+  rawFinishToken: z.string().max(60).nullable().default(null),
+  /** Ambiguities found while reading, shown to a reviewer. Never a value. */
+  reviewNotes: z.array(z.string().max(200)).max(10).optional(),
   provenance: z
     .record(
       z.string(),
@@ -208,6 +234,8 @@ export const EMPTY_FASTENER_SPEC: FastenerSpec = {
   packMultiple: null,
   packagingUnit: null,
   rawText: null,
+  rawFinishToken: null,
+  reviewNotes: [],
 };
 
 /** Coarse metric pitch table (ISO 261). Used only to label an explicitly stated pitch. */
@@ -276,7 +304,11 @@ function parseFastenerType(text: string): FastenerType | null {
   if (/\bu[\s-]*bolts?\b/.test(t)) return "U_BOLT";
   // "Stud bolt" is a stud assembly, not a hex bolt; check the specific type first.
   if (/\bstud\s*bolts?\b|\bstuds?\b/.test(t)) return "STUD";
-  if (/\bsocket\s*(?:head)?\s*cap\s*screws?\b|\bsocket\s*head\s*screws?\b/.test(t)) return "SOCKET_HEAD_CAP_SCREW";
+  // "Allen key bolt" / "hex socket screw" are the trade wording for a socket
+  // head cap screw, whichever noun follows, so this must beat the plain-bolt rule.
+  if (/\b(?:allen\s*(?:key\s*)?(?:bolts?|screws?)|hex\s*socket\s*(?:bolts?|screws?)|socket\s*(?:head)?\s*(?:cap\s*)?screws?|socket\s*head\s*bolts?)\b/.test(t)) {
+    return "SOCKET_HEAD_CAP_SCREW";
+  }
   if (/\bhex\s*(?:head)?\s*bolts?\b|\bhex\s*head\s*screws?\b|\bbolts?\b/.test(t)) return "HEX_BOLT";
   if (/\bmachine\s*screws?\b/.test(t)) return "MACHINE_SCREW";
   if (/\block\s*nuts?\b|\bnyloc\b|\bnylon\s*insert\s*nuts?\b/.test(t)) return "LOCK_NUT";
@@ -341,6 +373,95 @@ function parseCertification(text: string): string | null {
   return null;
 }
 
+type DiameterResolution = {
+  diameter: string | null;
+  system: "METRIC" | "IMPERIAL" | null;
+  token: string | null;
+  notes: string[];
+};
+
+/**
+ * Resolves the nominal diameter from an explicit size field and from wording.
+ *
+ * A bare millimetre or inch number is the hard case. For a part with no length
+ * (a nut, a washer) it is the size. For a bolt, screw or rod it is usually the
+ * length, so it only becomes the diameter when it is explicitly labelled or
+ * stated as an M-size / inch thread callout. A number alone is never inflated
+ * into a size ("Hex Bolt 30 mm" must not become M30).
+ */
+export function resolveDiameter(
+  size: string | null | undefined,
+  text: string,
+  hasLength: boolean,
+): DiameterResolution {
+  const notes: string[] = [];
+  const fromField = normalizeDiameter(size ?? "");
+  if (fromField.diameter) {
+    return { diameter: fromField.diameter, system: fromField.system, token: (size ?? "").trim() || null, notes };
+  }
+  const metric = text.match(/\bM\s*(\d+(?:\.\d+)?)\b/i);
+  const inchThread = text.match(/\b(\d+\s+\d+\/\d+|\d+\/\d+)\s*-\s*\d+\s*(?:UNC|UNF|UN|BSW|BSF)\b/i);
+  const inchTokens = [...text.matchAll(/\b(\d+\s+\d+\/\d+|\d+\/\d+|\d+(?:\.\d+)?)\s*(?:in\b|inch(?:es)?\b|")/gi)];
+  const metricBare = text.match(/\b(\d{1,3}(?:\.\d+)?)\s*mm\b/i);
+
+  if (metric) {
+    if (inchTokens.length > 0) {
+      notes.push(
+        `The description states both a metric size (${metric[0].trim()}) and an imperial size (${inchTokens[0][0].trim()}); the metric size was used. Confirm which is the thread size.`,
+      );
+    }
+    return { diameter: `M${Number(metric[1])}`, system: "METRIC", token: metric[0].trim(), notes };
+  }
+  if (inchThread) {
+    return {
+      diameter: inchThread[1].replace(/\s+/g, " "),
+      system: "IMPERIAL",
+      token: inchThread[0].trim(),
+      notes,
+    };
+  }
+  // An imperial size is only the diameter when it is the first of several inch
+  // tokens or the part has no length: a lone "2 in" on a bolt is its length.
+  if (inchTokens.length > 0 && (!hasLength || inchTokens.length > 1)) {
+    const token = inchTokens[0];
+    return {
+      diameter: token[1].replace(/\s+/g, " "),
+      system: "IMPERIAL",
+      token: token[0].trim(),
+      notes,
+    };
+  }
+  if (metricBare) {
+    const value = Number(metricBare[1]);
+    const labelled = new RegExp(
+      `\\b(?:dia|diameter|size|thread|bore)\\b[^0-9]{0,12}${metricBare[1].replace(".", "\\.")}\\s*mm`,
+      "i",
+    ).test(text);
+    if (Number.isFinite(value) && value > 0 && value <= 150 && (!hasLength || labelled)) {
+      return { diameter: `M${Number(value)}`, system: "METRIC", token: metricBare[0].trim(), notes };
+    }
+  }
+  return { diameter: null, system: null, token: null, notes };
+}
+
+/** "3/8" or "1 1/2" inches, as millimetres rounded to two decimals. */
+export function imperialToMm(value: string): number | null {
+  const text = value.trim().replace(/\s+/g, " ");
+  const whole = text.match(/^(\d+)\s+(\d+)\/(\d+)$/);
+  if (whole) {
+    const denominator = Number(whole[3]);
+    if (!denominator) return null;
+    return Math.round((Number(whole[1]) + Number(whole[2]) / denominator) * 25.4 * 100) / 100;
+  }
+  if (text.includes("/")) {
+    const [numerator, denominator] = text.split("/").map(Number);
+    if (!denominator) return null;
+    return Math.round((numerator / denominator) * 25.4 * 100) / 100;
+  }
+  const numeric = Number(text);
+  return Number.isFinite(numeric) ? Math.round(numeric * 25.4 * 100) / 100 : null;
+}
+
 /**
  * Deterministic extraction from a description plus optional structured fields.
  * It only records what the text states; nothing is defaulted.
@@ -367,26 +488,39 @@ export function parseFastenerSpec(input: {
 
   const type = parseFastenerType(text);
 
-  // Diameter: explicit M-size first, then an inch thread callout (3/8-16 UNC),
-  // then a general inch size.
-  let { diameter, system } = normalizeDiameter(input.size ?? "");
-  if (!diameter) {
-    const inchThread = text.match(/\b(\d+\/\d+)\s*-\s*\d+\s*(?:UNC|UNF|UN|BSW|BSF)\b/i);
-    if (inchThread) {
-      diameter = inchThread[1];
-      system = "IMPERIAL";
-    }
-  }
-  if (!diameter) ({ diameter, system } = normalizeDiameter(text));
+  const reviewNotes: string[] = [];
+  // Diameter: an explicit size label, an M-size, or an inch thread callout. A
+  // bare millimetre number on a length-bearing part is its length, never a size.
+  const resolved = resolveDiameter(input.size, text, lengthApplies(type));
+  const diameter = resolved.diameter;
+  const system = resolved.system;
+  reviewNotes.push(...resolved.notes);
 
-  // Thread series.
+  // Thread series. An explicit series word is customer-stated; the coarse metric
+  // family inferred from an "M" size is only a convention and stays SUGGESTED.
   let threadSeries: ThreadSeries | null = null;
-  if (/\bUNC\b/i.test(text)) threadSeries = "UNC";
-  else if (/\bUNF\b/i.test(text)) threadSeries = "UNF";
-  else if (/\bBSP(?:T|P)?\b/i.test(text)) threadSeries = "BSP";
-  else if (/\bNPT\b/i.test(text)) threadSeries = "NPT";
-  else if (/\bmetric\s*fine\b|\bfine\s*(?:thread|pitch)\b/i.test(text)) threadSeries = "METRIC_FINE";
-  else if (system === "METRIC" || /\bmetric\b/i.test(text)) threadSeries = "METRIC_COARSE";
+  let statedThreadToken: string | null = null;
+  if (/\bUNC\b/i.test(text)) {
+    threadSeries = "UNC";
+    statedThreadToken = "UNC";
+  } else if (/\bUNF\b/i.test(text)) {
+    threadSeries = "UNF";
+    statedThreadToken = "UNF";
+  } else if (/\bBSP(?:T|P)?\b/i.test(text)) {
+    threadSeries = "BSP";
+    statedThreadToken = text.match(/\bBSP(?:T|P)?\b/i)?.[0] ?? "BSP";
+  } else if (/\bNPT\b/i.test(text)) {
+    threadSeries = "NPT";
+    statedThreadToken = "NPT";
+  } else if (/\bmetric\s*fine\b|\bfine\s*(?:thread|pitch)\b/i.test(text)) {
+    threadSeries = "METRIC_FINE";
+    statedThreadToken = text.match(/\bmetric\s*fine\b|\bfine\s*(?:thread|pitch)\b/i)?.[0] ?? "fine";
+  } else if (/\b(?:metric\s*)?coarse\b/i.test(text)) {
+    threadSeries = "METRIC_COARSE";
+    statedThreadToken = text.match(/\b(?:metric\s*)?coarse\b/i)?.[0] ?? "coarse";
+  } else if (system === "METRIC" || /\bmetric\b/i.test(text)) {
+    threadSeries = "METRIC_COARSE";
+  }
 
   // Pitch: "M10 x 1.5 x 30", "M10-1.5", "1.5 mm pitch", "pitch 1.5",
   // "1.25mm pitch" or "1.25 mm pitch".
@@ -479,6 +613,29 @@ export function parseFastenerSpec(input: {
     const plainX = text.match(/\bx\s*(\d+(?:\.\d+)?)\s*mm\b/i);
     if (plainX) lengthMm = Number(plainX[1]);
   }
+  // A length written without any "x": "Hex Bolt 30 mm", "Socket Screw 40 mm".
+  // The diameter and pitch readings are excluded, so no dimension is counted
+  // twice, and the token must be a plausible length for a fastener.
+  if (lengthMm == null && lengthApplies(type)) {
+    const diameterNumber = diameter?.match(/(\d+(?:\.\d+)?)/)?.[1];
+    const tokens = [...text.matchAll(/\b(\d{1,4}(?:\.\d+)?)\s*mm\b/gi)]
+      .map((token) => ({ value: Number(token[1]), raw: token[0].trim() }))
+      .filter((entry) => Number.isFinite(entry.value) && entry.value >= 5 && entry.value <= 6000)
+      .filter((entry) => diameterNumber == null || entry.value !== Number(diameterNumber))
+      .filter((entry) => pitchMm == null || Math.abs(entry.value - pitchMm) > 0.001)
+      .filter((entry) => !/\b(?:din|iso|astm|en|bs|ansi)\s*$/i.test(text.slice(0, Math.max(0, text.indexOf(entry.raw)))));
+    const last = tokens.at(-1);
+    if (last) lengthMm = last.value;
+  }
+  // Imperial lengths without an "x": "1/2-13 UNC Hex Bolt 2 in".
+  if (lengthMm == null && lengthApplies(type) && system === "IMPERIAL") {
+    const tokens = [...text.matchAll(/\b(\d+(?:\s+\d+\/\d+)?|\d+\/\d+)\s*(?:in\b|inch(?:es)?\b|")/gi)]
+      .map((token) => ({ value: token[1], raw: token[0].trim() }))
+      .filter((entry) => entry.value.replace(/\s+/g, " ") !== (diameter ?? "").replace(/\s+/g, " "));
+    const last = tokens.at(-1);
+    const converted = last ? imperialToMm(last.value) : null;
+    if (converted != null && converted >= 5) lengthMm = converted;
+  }
 
   // A stated pitch that equals the coarse pitch for the diameter keeps the coarse label.
   if (threadSeries === "METRIC_COARSE" && pitchMm != null && diameter) {
@@ -516,9 +673,77 @@ export function parseFastenerSpec(input: {
   // Nuts, washers and similar parts have no length. A trailing number after the
   // diameter is the thread pitch, so never present it as a length.
   if (!lengthApplies(type)) lengthMm = null;
+  if (!threadApplies(type)) pitchMm = null;
 
   const material = parseMaterial(`${input.material ?? ""} ${input.grade ?? ""} ${text}`);
   const propertyClass = parsePropertyClass(`${input.grade ?? ""} ${text}`) ?? parsePropertyClass(text);
+  const finish = parseFinish(text);
+  const standard = input.standard
+    ? parseStandard(input.standard) ?? input.standard.toUpperCase()
+    : parseStandard(text);
+  const certification = parseCertification(text);
+  // A finish word MFBMT cannot map to a supported coating is preserved exactly as
+  // written ("MS Black", "EG") so a reviewer interprets it. It is never equated
+  // with a different finish.
+  const rawFinishToken = finish
+    ? null
+    : text.match(/\b(?:black|white|yellow|blue|bright|self[\s-]*colou?r|eg|fg|zp|zn|hdg|plain|uncoated)\b/i)?.[0] ?? null;
+
+  const tokenFor = (value: string | null): string | null => {
+    if (!value) return null;
+    const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s*");
+    try {
+      return text.match(new RegExp(escaped, "i"))?.[0] ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const lengthToken =
+    lengthMm != null
+      ? text.match(new RegExp(`\\b${String(lengthMm).replace(".", "\\.")}\\s*(?:mm|m(?:eter|etre)?s?)\\b`, "i"))?.[0] ??
+        `${lengthMm} mm`
+      : null;
+
+  const provenance: Record<string, SpecFieldProvenance> = {};
+  const mark = (
+    key: string,
+    value: string | number | null,
+    original: string | null,
+    status: SpecProvenanceStatus,
+    note: string | null,
+  ) => {
+    if (value == null || String(value).trim() === "") return;
+    provenance[key] = {
+      status,
+      originalValue: original ?? String(value),
+      suggestedValue: status === "SUGGESTED" ? String(value) : null,
+      suggestedBy: status === "SUGGESTED" ? "MFBMT reading rule" : null,
+      suggestedAt: null,
+      confirmedBy: null,
+      confirmedById: null,
+      confirmedAt: null,
+      source: status === "SUGGESTED" ? "RULE" : "CUSTOMER",
+      note,
+    };
+  };
+  mark("type", type, tokenFor(type ? FASTENER_TYPE_WORDING[type] ?? null : null), "EXTRACTED", null);
+  mark("diameter", diameter, resolved.token, "EXTRACTED", null);
+  mark(
+    "threadSeries",
+    threadSeries,
+    statedThreadToken ?? (diameter ? `${diameter} (metric)` : null),
+    statedThreadToken ? "EXTRACTED" : "SUGGESTED",
+    statedThreadToken
+      ? null
+      : "The metric thread family was inferred from the nominal size, not stated as coarse or fine. Confirm it before purchase.",
+  );
+  mark("pitchMm", pitchMm, pitchMm != null ? tokenFor(String(pitchMm)) : null, "EXTRACTED", null);
+  mark("lengthMm", lengthMm, lengthToken, "EXTRACTED", null);
+  mark("material", material, tokenFor(material), "EXTRACTED", null);
+  mark("propertyClass", propertyClass, tokenFor(propertyClass), "EXTRACTED", null);
+  mark("finish", finish, rawFinishToken ?? (finish ? tokenFor(finish) : null), "EXTRACTED", null);
+  mark("standard", standard, tokenFor(standard), "EXTRACTED", null);
+  mark("certification", certification, tokenFor(certification), "EXTRACTED", null);
 
   return {
     version: FASTENER_SPEC_VERSION,
@@ -532,12 +757,15 @@ export function parseFastenerSpec(input: {
     driveType,
     material,
     propertyClass,
-    finish: parseFinish(text),
-    standard: input.standard ? parseStandard(input.standard) ?? input.standard.toUpperCase() : parseStandard(text),
-    certification: parseCertification(text),
+    finish,
+    standard,
+    certification,
     packMultiple: input.packMultiple ?? null,
     packagingUnit: input.packagingUnit ?? null,
     rawText: input.rawText ?? null,
+    rawFinishToken,
+    reviewNotes,
+    provenance,
   };
 }
 
@@ -590,11 +818,11 @@ export function missingFastenerFields(spec: FastenerSpec): string[] {
   if (!spec.diameter) missing.push("Diameter");
   if (threadApplies(spec.type)) {
     if (!spec.threadSeries) missing.push("Thread system");
-    // A metric pitch must be stated. UNC/UNF/BSP/NPT define their thread by the
-    // series and nominal size, so a millimetre pitch is not applicable there.
-    const needsMetricPitch =
-      spec.threadSeries === "METRIC_COARSE" || spec.threadSeries === "METRIC_FINE" || spec.threadSeries == null;
-    if (needsMetricPitch && spec.pitchMm == null) missing.push("Thread pitch");
+    // The pitch is deliberately NOT required here. A metric thread callout is
+    // defined by its nominal size plus the coarse/fine family, and every
+    // product profile treats an explicit pitch as optional. Requiring it here
+    // made `missingFastenerFields()` disagree with `evaluateFastenerReadiness()`
+    // and blocked ordinary "M10 x 30" bolts from being quoted.
   }
   if (lengthApplies(spec.type) && spec.lengthMm == null) missing.push("Length");
   if (!spec.material) missing.push("Material");

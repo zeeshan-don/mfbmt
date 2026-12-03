@@ -10,6 +10,7 @@ vi.mock("../src/lib/ai/provider", () => ({
 
 import sharp from "sharp";
 import { extractEnquiry } from "../src/lib/ai/extract";
+import { catalogueProductsFromItems } from "../src/lib/catalog/catalogue";
 import { normalizeTranscription, transcribeImageRows } from "../src/lib/ai/visionTranscription";
 import { ExtractionSchema, parseExtractedItemRow } from "../src/lib/validation/extraction";
 
@@ -80,12 +81,110 @@ describe("two-stage photographed RFQ extraction", () => {
       expect(item?.quantity, expected.description).toBe(expected.quantity);
     }
 
-    // The model was asked only for row wording and quantity.
     const request = completeJson.mock.calls[0][0] as { system: string; user: string; images: string[] };
     expect(request.images).toEqual([IMAGE]);
-    expect(request.system).not.toMatch(/otherSpecs|evidence/);
+    expect(request.system).toMatch(/sectionHeading/);
+    expect(request.system).toMatch(/evidence/);
     expect(request.system).toMatch(/Never use a dimension as the quantity/);
     expect(request.system).toMatch(/data-only/);
+  });
+
+  it("reads the catalog’s headings and variants without turning grades into order quantities", async () => {
+    const product = {
+      ...row(4, "Threaded (5mm – 48mm) (Thick) | Length (300mm)", 8.8),
+      role: "CATALOG",
+      sectionHeading: "Full Threaded Bolts DIN 993",
+      rowText: "Threaded (5mm – 48mm) (Thick) | Length (300mm) | Zinc Plated | Gr 8.8",
+      attributes: {
+        size: { value: "5mm – 48mm", evidence: "Threaded (5mm – 48mm)" },
+        length: { value: "300mm", evidence: "Length (300mm)" },
+        finish: { value: "Zinc Plated", evidence: "Zinc Plated" },
+        grade: { value: "Gr 8.8", evidence: "Gr 8.8" },
+        standard: { value: "DIN 993", evidence: "Full Threaded Bolts DIN 993" },
+        material: { value: "SS316", evidence: "Zinc Plated" },
+      },
+    };
+    completeJson.mockResolvedValueOnce(transcript([])).mockResolvedValueOnce(transcript([product]));
+
+    const output = await extractEnquiry({
+      text: "",
+      documents: [{
+        filename: "HAMZA-FASTENERS-CATALOG.pdf",
+        kind: "pdf",
+        text: "",
+        images: [IMAGE, "data:image/png;base64,BBBB"],
+        imagePages: [1, 4],
+      }],
+    }, { force: true });
+
+    expect(output.items).toEqual([]);
+    expect(output.extraction.isRfq).toBe(false);
+    expect(output.extraction.catalogEntries).toHaveLength(1);
+    const entry = output.extraction.catalogEntries?.[0];
+    expect(entry).toMatchObject({
+      heading: product.sectionHeading,
+      sourceRef: "HAMZA-FASTENERS-CATALOG.pdf page 4 row 4",
+      attributes: {
+        size: product.attributes.size,
+        length: product.attributes.length,
+        finish: product.attributes.finish,
+        grade: product.attributes.grade,
+        standard: product.attributes.standard,
+      },
+    });
+    expect(entry?.attributes.material).toBeUndefined();
+    expect(entry?.reviewNotes.join(" ")).not.toMatch(/quantity/i);
+    expect(catalogueProductsFromItems(output.items, output.extraction.catalogEntries)).toMatchObject([{
+      size: "5mm – 48mm",
+      grade: "Gr 8.8",
+      standard: "DIN 993",
+      stock: { state: "UNKNOWN", quantity: null },
+      fastenerSpec: null,
+    }]);
+    expect(completeJson.mock.calls.map(([request]) => request.images)).toEqual([[IMAGE], ["data:image/png;base64,BBBB"]]);
+  });
+
+  it("uses the RFQ section heading and quantity unit and preserves a written product", async () => {
+    completeJson.mockResolvedValueOnce(transcript([{
+      ...row(1, "M10 x 30 mm", 25),
+      role: "REQUEST",
+      sectionHeading: "Hex bolts DIN 931",
+      rowText: "M10 x 30 mm | 25 | KG",
+      attributes: { unit: { value: "KG", evidence: "KG" } },
+    }]));
+    const output = await extractEnquiry({
+      text: "Need 50 pcs flat washer M12",
+      documents: [{ filename: "rfq.pdf", kind: "pdf", text: "", images: [IMAGE], imagePages: [2] }],
+    }, { force: true });
+
+    expect(output.items).toHaveLength(2);
+    expect(output.items.find((item) => item.unit === "kg")).toMatchObject({
+      quantity: 25,
+      sourceRef: "rfq.pdf page 2 row 1",
+      fastenerSpec: { diameter: "M10", lengthMm: 30, standard: "DIN 931" },
+      missingFields: [],
+    });
+    expect(output.items.some((item) => item.quantity === 50)).toBe(true);
+  });
+
+  it("preserves catalog entries and identifies a page whose read failed", async () => {
+    completeJson
+      .mockResolvedValueOnce(transcript([{ ...row(1, "M12 flat washers", null), role: "CATALOG" }]))
+      .mockResolvedValueOnce({ ok: false, error: "Image read failed." });
+
+    const output = await extractEnquiry({
+      text: "",
+      documents: [{
+        filename: "catalog.pdf",
+        kind: "pdf",
+        text: "",
+        images: [IMAGE, "data:image/png;base64,BBBB"],
+        imagePages: [7, 8],
+      }],
+    }, { force: true });
+
+    expect(output.extraction.catalogEntries).toHaveLength(1);
+    expect(output.extraction.unreadableParts).toEqual([expect.stringContaining("catalog.pdf page 8")]);
   });
 
   it("keeps all rows when one row has a numeric otherSpecs value, an empty currency or a long unit", () => {

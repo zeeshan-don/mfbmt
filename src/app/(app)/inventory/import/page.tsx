@@ -31,7 +31,16 @@ export default async function InventoryImportPage({
       <PageHeader
         title="Import inventory"
         description="Upload your stock spreadsheet, map the columns once, and confirm the rows. No fixed template is required."
-        actions={<ButtonLink href="/inventory" size="sm" variant="ghost">Back to inventory</ButtonLink>}
+        actions={
+          <div className="flex items-center gap-2">
+            <ButtonLink href="/inventory/catalogue" size="sm" variant="ghost">
+              Reading a product catalogue?
+            </ButtonLink>
+            <ButtonLink href="/inventory" size="sm" variant="ghost">
+              Back to inventory
+            </ButtonLink>
+          </div>
+        }
       />
 
       {params.error ? <Notice tone="danger" title="Import problem">{params.error}</Notice> : null}

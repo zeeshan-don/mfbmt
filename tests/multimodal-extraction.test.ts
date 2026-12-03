@@ -356,7 +356,8 @@ describe("reference RFQ extraction (20 lines)", () => {
     expect(items[0].sourceRef).toMatch(/row 1/);
     expect(items[0].evidence?.some((entry) => entry.field === "quantity")).toBe(true);
     // Missing engineering data stays missing and is visible, not defaulted.
-    expect(items[0].missingFields.length).toBeGreaterThan(0);
+    expect(items[0].fastenerSpec).toMatchObject({ material: null, propertyClass: null, finish: null });
+    expect(items[0].missingFields).toEqual([]);
   });
 });
 

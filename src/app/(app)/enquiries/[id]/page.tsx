@@ -4,7 +4,7 @@ import { db } from "@/lib/db";
 import { requirePermission, canSeeSupplierCosts } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
 import { buildSpecSummary } from "@/lib/catalog/normalize";
-import { parseFastenerSpecJson, missingFastenerFields } from "@/lib/fasteners/spec";
+import { EMPTY_FASTENER_SPEC, parseFastenerSpecJson, missingFastenerFields } from "@/lib/fasteners/spec";
 import { evaluateFastenerReadiness } from "@/lib/fasteners/requirements";
 import { FastenerReview } from "@/components/fastener-review";
 import { BulkSpecReview } from "@/components/bulk-spec-review";
@@ -37,8 +37,10 @@ import { FileText, Image as ImageIcon, MessageSquare, Paperclip, Search } from "
 import { DocumentReviewCard } from "@/components/document-review";
 import type { DocumentPackageSummary } from "@/lib/intake/documentIntelligence";
 import type { RowSourceEvidence } from "@/lib/ai/rowEvidence";
+import type { ExtractionResult } from "@/lib/validation/extraction";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 export default async function EnquiryDetailPage({
   params,
@@ -88,6 +90,12 @@ export default async function EnquiryDetailPage({
   const documentSummary = documentPackage
     ? parseJson<DocumentPackageSummary | null>(documentPackage.summaryJson, null)
     : null;
+  const reading = parseJson<Partial<ExtractionResult>>(enquiry.extractedJson, {});
+  const catalogEntries = reading.catalogEntries ?? [];
+  const catalogColumns = [
+    ["size", "Size"], ["length", "Length"], ["material", "Material"],
+    ["grade", "Grade"], ["finish", "Finish"], ["standard", "Standard"],
+  ] as const;
 
   const customerInstructions = parseJson<string[]>(enquiry.customerInstructionsJson ?? "[]", []);
   const approvedCount = enquiry.items.filter((item) => item.approvedOfferId).length;
@@ -282,6 +290,48 @@ export default async function EnquiryDetailPage({
         </Card>
       ) : null}
 
+      {catalogEntries.length > 0 ? (
+        <Card>
+          <CardHeader title="Catalog products" description={`${catalogEntries.length} variants read from the attached catalog`} />
+          <div className="overflow-x-auto px-4 pb-4">
+            <table className="w-full text-left text-xs">
+              <thead className="text-soft">
+                <tr>
+                  <th scope="col" className="px-2 py-2 font-medium">Product and source</th>
+                  {catalogColumns.map(([key, label]) => (
+                    <th scope="col" key={key} className="px-2 py-2 font-medium">{label}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {catalogEntries.map((entry) => (
+                  <tr key={entry.sourceRef} className="border-t border-line align-top">
+                    <td className="min-w-56 px-2 py-2">
+                      {entry.heading && <div className="font-medium text-ink">{entry.heading}</div>}
+                      <div>{entry.description}</div>
+                      <details className="mt-1 text-soft">
+                        <summary className="cursor-pointer">{entry.sourceRef}</summary>
+                        <div>{entry.rowText}</div>
+                        {Object.entries(entry.attributes)
+                          .filter(([key]) => !catalogColumns.some(([column]) => column === key))
+                          .map(([key, attribute]) => <div key={key}>{attribute.value}</div>)}
+                        {entry.reviewNotes.map((note) => <div key={note}>{note}</div>)}
+                      </details>
+                    </td>
+                    {catalogColumns.map(([key]) => (
+                      <td key={key} title={entry.attributes[key]?.evidence} className="px-2 py-2">
+                        {entry.attributes[key]?.value ?? "—"}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {reading.unreadableParts?.map((part) => <p key={part} className="mt-2 text-xs text-soft">{part}</p>)}
+          </div>
+        </Card>
+      ) : null}
+
       <div className="grid gap-5 lg:grid-cols-3">
         <div className="space-y-4 lg:col-span-2">
           <div className="flex items-center justify-between">
@@ -294,7 +344,9 @@ export default async function EnquiryDetailPage({
             </div>
           </div>
 
-          {enquiry.items.length === 0 ? (
+          {enquiry.items.length === 0 && catalogEntries.length > 0 ? (
+            <p className="text-sm text-soft">Specify the catalog variants and quantities you need for a quote.</p>
+          ) : enquiry.items.length === 0 ? (
             <Card>
               <EmptyState
                 icon={<Search size={18} aria-hidden />}
@@ -619,7 +671,7 @@ export default async function EnquiryDetailPage({
                     description: item.description,
                     quantity: item.quantity,
                     unit: item.unit,
-                    spec: fastener ?? { version: 1, type: null, diameter: null, diameterSystem: null, threadSeries: null, pitchMm: null, lengthMm: null, headType: null, driveType: null, material: null, propertyClass: null, finish: null, standard: null, certification: null, packMultiple: null, packagingUnit: null, rawText: null },
+                    spec: fastener ?? EMPTY_FASTENER_SPEC,
                     specSource: item.specSource,
                     specConfirmedAt: item.specConfirmedAt,
                     fastenerType: item.fastenerType,
@@ -722,7 +774,7 @@ export default async function EnquiryDetailPage({
           <DocumentReviewCard
             attachments={enquiry.attachments}
             summary={documentSummary}
-            productCount={enquiry.items.length}
+            productCount={enquiry.items.length + catalogEntries.length}
             action={reprocessEnquiryDocumentsAction}
             pageFlagAction={markDocumentPageUnreadableAction}
             idField="enquiryId"

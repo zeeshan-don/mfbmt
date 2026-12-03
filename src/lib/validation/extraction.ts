@@ -209,6 +209,16 @@ export const ExtractedItemSchema = z.object({
 });
 export type ExtractedItem = z.infer<typeof ExtractedItemSchema>;
 
+const CatalogEntrySchema = z.object({
+  sourceRef: z.string().min(1),
+  heading: z.string().nullable(),
+  description: z.string().min(1),
+  rowText: z.string().min(1),
+  attributes: z.record(z.object({ value: z.string(), evidence: z.string() })),
+  reviewNotes: z.array(z.string()),
+});
+export type CatalogEntry = z.infer<typeof CatalogEntrySchema>;
+
 export const ExtractionSchema = z.object({
   isRfq: z.boolean(),
   classification: z.enum(CLASSIFICATION_VALUES),
@@ -232,6 +242,7 @@ export const ExtractionSchema = z.object({
   /** Greeting, urgency, requested delivery window and instructions, kept apart from products. */
   customerContext: CustomerContextSchema.optional().catch(undefined),
   items: z.array(ExtractedItemSchema).default([]),
+  catalogEntries: z.array(CatalogEntrySchema).optional(),
   notes: z.string().max(1000).nullable().optional(),
   unreadableParts: tolerantStringArray(300, 40).default([]),
   /** How many rows the vision model believed it saw, for the mismatch check. */

@@ -18,11 +18,11 @@ import {
   confirmedFieldsFromInput,
   suggestFastenerValues,
   canQuoteFastener,
+  quoteBlockingMessage,
   withConfirmedFields,
   type SpecFieldKey,
 } from "@/lib/fasteners/requirements";
 import {
-  missingFastenerFields,
   parseFastenerSpec,
   parseFastenerSpecJson,
   type FastenerType,
@@ -197,7 +197,9 @@ export async function confirmFastenerAction(formData: FormData) {
     acceptedSuggestions,
   });
   const readiness = evaluateFastenerReadiness(next);
-  const missing = missingFastenerFields(next);
+  // Only quote-blocking fields change the review status. Material, property class
+  // and finish stay clarification items and never block a provisional quotation.
+  const missing = readiness.quoteMissing.map((field) => field.label);
   const confirmedAt = new Date();
 
   await db.enquiryItem.update({
@@ -771,8 +773,13 @@ export async function runSourcingAction(formData: FormData) {
   const item = await db.enquiryItem.findUnique({ where: { id: itemId } });
   if (!item) redirect("/enquiries?error=Product+line+not+found");
 
-  if (!canQuoteFastener(parseFastenerSpecJson(item.fastenerSpecJson))) {
-    redirect(`/enquiries/${item.enquiryId}?error=Product+not+ready+for+sourcing`);
+  const requestedSpec = parseFastenerSpecJson(item.fastenerSpecJson);
+  if (!canQuoteFastener(requestedSpec)) {
+    const message =
+      requestedSpec && quoteBlockingMessage(requestedSpec)
+        ? quoteBlockingMessage(requestedSpec)
+        : "This product needs a confirmed specification before sourcing.";
+    redirect(`/enquiries/${item.enquiryId}?error=${encodeURIComponent(message)}`);
   }
 
   await enqueueJob({
@@ -805,7 +812,7 @@ export async function reprocessEnquiryDocumentsAction(formData: FormData) {
   const enquiryId = String(formData.get("enquiryId") ?? "");
   if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
 
-  await extractEnquiryById(enquiryId);
+  await extractEnquiryById(enquiryId, { forceDocumentProcessing: true });
 
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
   redirect(`/enquiries/${enquiryId}?documents=reprocessed`);

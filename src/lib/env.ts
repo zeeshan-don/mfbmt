@@ -143,6 +143,13 @@ const schema = z.object({
   /** Directory containing pre-baked Tesseract language files (Docker worker). */
   OCR_LANG_PATH: z.string().default(""),
   OCR_PDF_MAX_PAGES: z.coerce.number().default(10),
+  /**
+   * How many page images one document may send to the vision model. Each image
+   * is read in its own request once there are several, so this is also the
+   * per-document ceiling on vision calls. Pages beyond it are reported as not
+   * read, never silently dropped.
+   */
+  PDF_VISION_MAX_PAGES: z.coerce.number().default(20),
   /** A hung parser is reported instead of holding a worker open indefinitely. */
   DOCUMENT_PARSER_TIMEOUT_MS: z.coerce.number().default(30_000),
 

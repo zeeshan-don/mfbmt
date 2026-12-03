@@ -1,6 +1,7 @@
 import {
   AIExtractionEnvelopeSchema,
   parseExtractedItemRow,
+  type CatalogEntry,
   type CustomerContext,
   type ExtractedItem,
   type ExtractionResult,
@@ -22,7 +23,8 @@ import { completeJson, aiStatus, DATA_ONLY_RULE, type AIUsageSnapshot } from "./
 import { selectVisionModel } from "./vision-model";
 import { transcribeImageRows, type VisionRow } from "./visionTranscription";
 import { inferCategoryFromDescription, ATTRIBUTE_LABELS, type AttributeKey } from "../catalog/categories";
-import { isFastenerCategory, missingFastenerFields, parseFastenerSpec } from "../fasteners/spec";
+import { isFastenerCategory, parseFastenerSpec } from "../fasteners/spec";
+import { quoteBlockingFields, quoteBlockingMessage } from "../fasteners/requirements";
 import { attachRowEvidence, sourceRowsFrom } from "./rowEvidence";
 import {
   buildIndustrialSpec,
@@ -50,6 +52,13 @@ export type SourceDocument = {
   pages?: Array<{ page: number; text: string; ocr?: boolean }>;
   /** Page renders or the photo itself, for the vision model. */
   images?: string[];
+  /**
+   * The original page number of each entry in `images`, in the same order.
+   * `null` for a photo or an embedded picture with no page of its own. This is
+   * what lets a row cite "<file> page 7" instead of being attributed to the
+   * first attachment.
+   */
+  imagePages?: Array<number | null>;
   /** Tables keep header, cells and row provenance instead of flattened text. */
   tables?: ExtractedTable[];
   /**
@@ -122,6 +131,8 @@ function draftFor(input: {
   manufacturer?: string | null;
   model?: string | null;
   compatibleEquipment?: string | null;
+  /** Stated attribute wording from sibling columns or a section heading. */
+  attributeText?: string | null;
 }): ItemDraft | null {
   let description = cleanProductDescription(input.description)
     .replace(/\s{2,}/g, " ")
@@ -158,6 +169,10 @@ function draftFor(input: {
   if (input.manufacturer?.trim()) otherSpecs.manufacturer = input.manufacturer.trim();
   if (input.model?.trim()) otherSpecs.model = input.model.trim();
   if (input.compatibleEquipment?.trim()) otherSpecs.compatibleEquipment = input.compatibleEquipment.trim();
+  // Attribute columns ("Type / Finish", "Quality / Grade") and the section
+  // heading are stated source wording. They are handed to the deterministic
+  // parsers instead of being discarded, and the description stays untouched.
+  if (input.attributeText?.trim()) otherSpecs.stated = input.attributeText.trim().slice(0, 300);
 
   const quantity = input.quantity && input.quantity > 0 ? input.quantity : null;
   return {
@@ -202,36 +217,137 @@ type TableColumn =
   | "model"
   | "compatibleEquipment"
   | "specifications"
+  | "size"
+  | "length"
+  | "thread"
+  | "material"
+  | "grade"
+  | "finish"
+  | "standard"
   | "ignore";
 
-function classifyTableHeader(value: string): TableColumn {
-  const header = value
-    .toLowerCase()
-    .replace(/[^a-z0-9/ ]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+/** Attribute a column states, used for composite headings and spec cells. */
+export type TableHeaderAttribute =
+  | "description"
+  | "size"
+  | "length"
+  | "diameter"
+  | "thread"
+  | "material"
+  | "grade"
+  | "propertyClass"
+  | "finish"
+  | "coating"
+  | "standard"
+  | "certification"
+  | "quantity"
+  | "partNumber"
+  | "type"
+  | "specification";
+
+export type TableHeaderReading = {
+  /** The primary role of the column. */
+  column: TableColumn;
+  /** Every attribute named by the heading, including a composite's halves. */
+  attributes: TableHeaderAttribute[];
+};
+
+function classifySegment(header: string): TableColumn {
   if (!header) return "ignore";
   if (/^(?:no|sr|s no|sno|serial|serial no|item no|item number|sl|sl no|sequence|seq|line|line no|#)$/.test(header)) {
     return "sequence";
   }
-  if (/^(?:description|item description|material description|goods description|product description|description of goods|material|item|product|particulars|details)$/.test(header)) {
+  if (/^(?:description|desc|item description|material description|goods description|product description|description of goods|material|item|product|particulars|details|name|item name|product name)$/.test(header)) {
     return "description";
   }
-  if (/^(?:model|model no|model number|type)$/.test(header)) return "model";
+  if (/^(?:model|model no|model number)$/.test(header)) return "model";
   if (/^(?:old|previous|former)\s*(?:part|part no|part number|p\/n|pn|catalog no|catalogue no|cat no)$/.test(header)) {
     return "oldPartNumber";
   }
-  if (/^(?:part|part no|part number|p\/n|pn|mfr part no|mfr p\/n|manufacturer part no|catalog no|catalogue no|cat no)$/.test(header)) {
+  if (/^(?:part|part no|part number|p\/n|pn|mfr part no|mfr p\/n|manufacturer part no|catalog no|catalogue no|cat no|sku|code|product code|item code)$/.test(header)) {
     return "partNumber";
   }
-  if (/^(?:qty|quantity|required qty|req qty|order qty|quantities|amount)$/.test(header)) return "quantity";
-  if (/^(?:unit|uom|u\/m|unit of measure|units)$/.test(header)) return "unit";
+  if (/^(?:qty|quantity|required qty|req qty|order qty|quantities|amount|stock|on hand)$/.test(header)) return "quantity";
+  if (/^(?:unit|uom|u\/m|unit of measure|units|packing|pack)$/.test(header)) return "unit";
   if (/^(?:make|manufacturer|mfr|brand|vendor|supplier)$/.test(header)) return "manufacturer";
   if (/^(?:compatible equipment|equipment|application|used on|for)$/.test(header)) return "compatibleEquipment";
-  if (/^(?:specification|specifications|specs|technical specification|remarks|notes)$/.test(header)) {
+  if (/^(?:size|sizes|dimension|dimensions|dia|diameter|nominal size|thread size)$/.test(header)) return "size";
+  if (/^(?:length|len|length mm|length \(mm\))$/.test(header)) return "length";
+  if (/^(?:thread|threads|thread type|thread system|thread series|pitch|tpi)$/.test(header)) return "thread";
+  if (/^(?:material|materials|matl|grade of material)$/.test(header)) return "material";
+  if (/^(?:grade|quality|property class|class|gr|gr\.)$/.test(header)) return "grade";
+  if (/^(?:finish|finishes|coating|plating|surface|surface finish|type)$/.test(header)) return "finish";
+  if (/^(?:standard|standards|spec|specification|specifications|specs|technical specification|remarks|notes|description \/ spec)$/.test(header)) {
     return "specifications";
   }
   return "ignore";
+}
+
+function attributeForSegment(header: string): TableHeaderAttribute | null {
+  if (/^(?:description|desc|item description|goods description|product description|material description|particulars|details|name|item name|product name)$/.test(header)) return "description";
+  if (/^(?:size|sizes|dimension|dimensions|nominal size|thread size)$/.test(header)) return "size";
+  if (/^(?:diameter|dia)$/.test(header)) return "diameter";
+  if (/^(?:length|len|length mm|length \(mm\))$/.test(header)) return "length";
+  if (/^(?:thread|threads|thread type|thread system|thread series|pitch|tpi)$/.test(header)) return "thread";
+  if (/^(?:material|materials|matl)$/.test(header)) return "material";
+  if (/^(?:grade|quality|property class|class|gr|gr\.)$/.test(header)) return "propertyClass";
+  if (/^(?:finish|finishes|surface|surface finish|type)$/.test(header)) return "finish";
+  if (/^(?:coating|plating)$/.test(header)) return "coating";
+  if (/^(?:standard|standards)$/.test(header)) return "standard";
+  if (/^(?:certification|certificate|cert|approval)$/.test(header)) return "certification";
+  if (/^(?:qty|quantity|stock|on hand)$/.test(header)) return "quantity";
+  if (/^(?:part|part no|part number|p\/n|pn|sku|code|product code|item code|cat no|catalog no|catalogue no)$/.test(header)) return "partNumber";
+  if (/^(?:spec|specification|specifications|specs|technical specification|remarks|notes)$/.test(header)) return "specification";
+  return null;
+}
+
+/**
+ * Reads a catalogue heading, including composite and grouped headings.
+ *
+ * Real industrial catalogues write "Description / Size", "Type / Finish" or
+ * "Quality / Grade" in one cell, and a multi-row heading stacks a group name
+ * over its sub-columns. Splitting the heading on its separators means the
+ * description column is recognised instead of ignored, and the second half of a
+ * composite is recorded as a stated attribute instead of being lost.
+ */
+export function classifyTableHeaderDetailed(value: string): TableHeaderReading {
+  const segments = String(value ?? "")
+    .toLowerCase()
+    .split(/[/|\u2022\u00b7\n\r]+|&|\band\b|\+/)
+    .map((segment) => segment.replace(/[^a-z0-9/ ]+/g, " ").replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  if (segments.length === 0) return { column: "ignore", attributes: [] };
+
+  const attributes: TableHeaderAttribute[] = [];
+  for (const segment of segments) {
+    const attribute = attributeForSegment(segment);
+    if (attribute && !attributes.includes(attribute)) attributes.push(attribute);
+  }
+  // The first segment that names a role is the column's primary role. When no
+  // segment names one, the whole heading is tried as a phrase (e.g. "unit price").
+  let column: TableColumn = "ignore";
+  for (const segment of segments) {
+    const classified = classifySegment(segment);
+    if (classified !== "ignore") {
+      column = classified;
+      break;
+    }
+  }
+  if (column === "ignore") {
+    const whole = segments.join(" ");
+    column = classifySegment(whole);
+  }
+  if (column === "ignore") {
+    // A heading that only names product attributes is still a specification
+    // column; ignoring it would silently drop the data in its cells.
+    if (attributes.length > 0) column = "specifications";
+  }
+  return { column, attributes };
+}
+
+/** Primary role of a heading, for callers that do not need its attributes. */
+export function classifyTableHeader(value: string): TableColumn {
+  return classifyTableHeaderDetailed(value).column;
 }
 
 function parseQuantityCell(value: string): { quantity: number | null; unit: string | null } {
@@ -271,14 +387,59 @@ function oldPartNumberIn(value: string): string | null {
  * A row/sequence number column is never read as the quantity; the quantity is
  * taken from the quantity column (or from an explicit "01 EACH" cell).
  */
+/**
+ * A catalogue row that carries only a heading ("FULL THREADED BOLTS DIN 933").
+ * It describes the rows below it and is not itself a requested product.
+ */
+function isSectionHeading(value: string): boolean {
+  const text = value.trim();
+  if (text.length < 4 || text.length > 90) return false;
+  if (!/[a-z]/i.test(text)) return false;
+  if (/\b\d+(?:\.\d+)?\s*(?:mm|m|in|inch|pcs|nos)\b/i.test(text)) return false;
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length < 2) return false;
+  // A quantity or a bare number is never a heading.
+  if (/^[\d\s.,/-]+$/.test(text)) return false;
+  return true;
+}
+
 export function tableItems(table: ExtractedTable, filename: string): ItemDraft[] {
-  const columns = table.header.map(classifyTableHeader);
-  const described = columns.includes("description");
+  const readings = table.header.map(classifyTableHeaderDetailed);
+  const columns = readings.map((reading) => reading.column);
+  const descriptionIndex =
+    columns.indexOf("description") >= 0
+      ? columns.indexOf("description")
+      : readings.findIndex((reading) => reading.attributes.includes("description"));
+  const described = descriptionIndex >= 0;
+  // Columns that state an attribute (a composite's second half, or a plain
+  // "Finish" / "Quality / Grade" column). Their cells are stated specification
+  // wording for the row, so they must reach the parser rather than be dropped.
+  const specIndices = readings
+    .map((reading, index) => ({ reading, index }))
+    .filter(({ reading, index }) => {
+      if (index === descriptionIndex) return false;
+      if (reading.column === "specifications") return true;
+      return reading.attributes.some((attribute) =>
+        ["size", "length", "diameter", "thread", "material", "propertyClass", "finish", "coating", "standard", "certification", "type"].includes(
+          attribute,
+        ),
+      );
+    })
+    .map(({ index }) => index);
   const items: ItemDraft[] = [];
+  let section: string | null = null;
 
   for (const row of table.rows) {
     const cells = row.cells.map((cell) => cell.replace(/\s+/g, " ").trim());
     if (!cells.some(Boolean)) continue;
+    // A heading only applies to the rows beneath it, until the next heading.
+    if (table.header.length > 1) {
+      const populated = cells.filter(Boolean);
+      if (populated.length === 1 && isSectionHeading(populated[0])) {
+        section = populated[0];
+        continue;
+      }
+    }
     const pick = (column: TableColumn) => {
       const index = columns.indexOf(column);
       return index >= 0 ? cells[index] ?? "" : "";
@@ -286,7 +447,7 @@ export function tableItems(table: ExtractedTable, filename: string): ItemDraft[]
     const rowText = cells.filter(Boolean).join(" | ");
     if (isReferenceNumberText(rowText)) continue;
 
-    let description = described ? pick("description") : "";
+    let description = described ? cells[descriptionIndex] ?? "" : "";
     const partNumber = pick("partNumber") || partNumberIn(rowText) || "";
     const oldPartNumber = pick("oldPartNumber") || oldPartNumberIn(rowText) || "";
     if (!description) {
@@ -315,6 +476,18 @@ export function tableItems(table: ExtractedTable, filename: string): ItemDraft[]
       }
     }
 
+    // A catalogue row often reads only "Threaded, 5-48 mm": the family lives in
+    // the section heading above it. The row's own wording is kept intact (and in
+    // the evidence quote); the heading supplies the product identity.
+    if (section && !hasProductEvidence(description)) {
+      description = `${section} — ${description}`;
+    }
+    const attributeText = [
+      section,
+      ...specIndices.map((index) => cells[index]).filter(Boolean),
+    ]
+      .filter(Boolean)
+      .join(" · ") || null;
     const sourceRef = `${filename} · ${table.sheet ? `${table.sheet} ` : table.page ? `page ${table.page} ` : ""}row ${row.rowNumber}`.slice(0, 120);
     const item = draftFor({
       description,
@@ -327,6 +500,7 @@ export function tableItems(table: ExtractedTable, filename: string): ItemDraft[]
       manufacturer: pick("manufacturer"),
       model: pick("model"),
       compatibleEquipment: pick("compatibleEquipment"),
+      attributeText,
     });
     if (item) items.push(item);
   }
@@ -589,6 +763,9 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
               item.otherSpecs?.threadLength,
               item.otherSpecs?.finishWording,
               item.otherSpecs?.note,
+              // Attributes the vision pass read off the row, in labelled form.
+              item.otherSpecs?.stated,
+              item.otherSpecs?.thread,
             ]
               .filter((value): value is string => Boolean(value && value.trim()))
               .join(" "),
@@ -613,9 +790,10 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
     if (normalized.quantity != null && !normalized.unit) missing.add("unit");
 
     if (fastenerCategory && normalized.fastenerSpec) {
-      // Fasteners have their own required attributes. Generic size/material/grade
-      // labels are replaced so the owner sees the exact missing engineering field.
-      for (const field of missingFastenerFields(normalized.fastenerSpec)) missing.add(field);
+      // Only quote-blocking fields are reported as missing. Material, property
+      // class and finish are clarification fields: they are recorded and asked
+      // for in the RFQ, but they must never block a provisional quotation.
+      for (const field of quoteBlockingFields(normalized.fastenerSpec)) missing.add(field.label);
     } else if (category && !industrialCategory) {
       for (const key of category.required) {
         if (!attributeValue(normalized, key)) missing.add(ATTRIBUTE_LABELS[key]);
@@ -657,15 +835,22 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
     }
 
     const quantityMissing = normalized.quantity == null || !(normalized.quantity > 0);
+    // A fastener's question names the field that genuinely blocks the quotation,
+    // so a missing length never surfaces an unrelated message about size and thread.
+    const fastenerQuestion =
+      fastenerCategory && normalized.fastenerSpec && normalized.fastenerSpec.type
+        ? quoteBlockingMessage(normalized.fastenerSpec) || null
+        : null;
     return {
       ...normalized,
       missingFields: [...missing],
       industrialSpec,
       clarificationQuestion:
-        industrialSpec && !quantityMissing
+        fastenerQuestion ??
+        (industrialSpec && !quantityMissing
           ? industrialClarificationQuestion(industrialSpec, normalized.description) ??
             buildClarificationQuestion(normalized, [...missing])
-          : buildClarificationQuestion(normalized, [...missing]),
+          : buildClarificationQuestion(normalized, [...missing])),
     };
   });
 }
@@ -880,7 +1065,8 @@ export type ExtractionOutput = {
 };
 
 /** Bump when the prompt or the deterministic filters change. */
-export const EXTRACTION_PROMPT_VERSION = "2026-12-03.rows.1";
+export const EXTRACTION_PROMPT_VERSION = "2026-12-03.context.1";
+const VISION_PAGE_CONCURRENCY = 3;
 
 /**
  * Safe in-process cache. Keyed by the exact inputs, image content fingerprints
@@ -967,32 +1153,71 @@ function parseModelItems(rawRows: unknown[]): { items: ExtractedItem[]; rejected
   return { items, rejected };
 }
 
+/** Every image with the file and page it came from. */
+export type ImageReference = { image: string; filename: string; page: number | null };
+
 /**
- * Stage 2: turns a stage-1 transcription into product lines.
+ * Flattens the images of every document while keeping their provenance. Images
+ * from different attachments must never share one source reference.
+ */
+export function imageReferences(documents: SourceDocument[]): ImageReference[] {
+  return documents.flatMap((doc) =>
+    (doc.images ?? []).map((image, index) => ({
+      image,
+      filename: doc.filename,
+      page: doc.imagePages?.[index] ?? null,
+    })),
+  );
+}
+
+/**
+ * Stage 2: turns a stage-1 read into product lines.
  *
- * Size, length, part number, finish wording and notes are derived by the
- * existing deterministic parser from the transcribed description. The model is
- * not asked for them, so it cannot invent them. A row that cannot become a
- * product is returned as a rejection for human review.
+ * The model's wording is kept as the description and its evidence-backed
+ * attributes become structured fields; the deterministic parsers then normalise
+ * them into the fastener specification and the industrial schema. A value the
+ * model stated but the row does not support was already dropped in stage 1, so
+ * nothing here needs to trust the model. A row that cannot become a product is
+ * returned as a rejection for human review.
  */
 function buildTranscriptionItems(
   rows: VisionRow[],
-  context: { documents: SourceDocument[]; options: { industrial?: boolean } },
+  context: {
+    documents: SourceDocument[];
+    options: { industrial?: boolean };
+    image?: { filename: string; page: number | null };
+  },
 ): { items: ItemDraft[]; rejected: Array<{ rowIndex: number; error: string }> } {
   const imageDocument = context.documents.find((document) => (document.images?.length ?? 0) > 0);
-  const filename = imageDocument?.filename ?? "document";
+  const filename = context.image?.filename ?? imageDocument?.filename ?? "document";
+  const page = context.image?.page ?? null;
+  const location = page != null ? ` page ${page}` : " image";
   const rejected: Array<{ rowIndex: number; error: string }> = [];
   const drafted: ItemDraft[] = [];
 
   for (const row of rows) {
-    const sourceRef = `${filename} image row ${row.rowIndex}`.slice(0, 120);
+    const sourceRef = `${filename}${location} row ${row.rowIndex}`.slice(0, 120);
+    const attrs = row.attributes;
+    const stated: string[] = [];
+    if (attrs.size) stated.push(`size ${attrs.size.value}`);
+    if (attrs.length) stated.push(`length ${attrs.length.value}`);
+    if (attrs.thread) stated.push(`thread ${attrs.thread.value}`);
+    if (attrs.material) stated.push(`material ${attrs.material.value}`);
+    if (attrs.grade) stated.push(`grade ${attrs.grade.value}`);
+    if (attrs.finish) stated.push(`finish ${attrs.finish.value}`);
+    if (attrs.standard) stated.push(`standard ${attrs.standard.value}`);
+    if (attrs.certification) stated.push(`certification ${attrs.certification.value}`);
+
     const item = draftFor({
-      description: row.description,
+      description: row.sectionHeading && !hasProductEvidence(row.description)
+        ? `${row.sectionHeading} — ${row.description}`
+        : row.description,
       quantity: row.quantity,
-      unit: null,
+      unit: attrs.unit?.value ?? null,
       sourceRef,
-      quote: row.description,
-      partNumber: partNumberIn(row.description),
+      quote: row.rowText,
+      partNumber: attrs.partNumber?.value.toUpperCase() ?? partNumberIn(row.description),
+      attributeText: [row.sectionHeading, ...stated].filter(Boolean).join("; "),
     });
     if (!item) {
       rejected.push({ rowIndex: row.rowIndex, error: row.description.slice(0, 160) });
@@ -1009,7 +1234,38 @@ function buildTranscriptionItems(
             unsure: row.unsure,
           }
         : undefined;
-    drafted.push({ ...item, rowReview: review });
+
+    const otherSpecs: Record<string, string> = { ...(item.otherSpecs ?? {}) };
+    if (attrs.partNumber) otherSpecs.partNumber = attrs.partNumber.value.toUpperCase();
+    if (attrs.productFamily) otherSpecs.productFamily = attrs.productFamily.value;
+    if (attrs.length) otherSpecs.length = attrs.length.value;
+    if (attrs.thread) otherSpecs.thread = attrs.thread.value;
+    if (attrs.finish) otherSpecs.finishWording = attrs.finish.value;
+    if (attrs.unit) otherSpecs.statedUnit = attrs.unit.value;
+    for (const [label, entry] of Object.entries(row.extraAttributes).slice(0, 8)) {
+      otherSpecs[label.slice(0, 40)] = entry.value.slice(0, 200);
+    }
+
+    const evidence = [...(item.evidence ?? [])];
+    for (const key of Object.keys(attrs) as Array<keyof typeof attrs>) {
+      const attribute = attrs[key];
+      if (!attribute) continue;
+      evidence.push({ field: String(key), value: attribute.value, sourceRef, quote: attribute.evidence });
+    }
+    for (const [label, entry] of Object.entries(row.extraAttributes)) {
+      evidence.push({ field: label.slice(0, 40), value: entry.value, sourceRef, quote: entry.evidence });
+    }
+
+    drafted.push({
+      ...item,
+      material: item.material ?? attrs.material?.value ?? null,
+      grade: item.grade ?? attrs.grade?.value ?? null,
+      standard: item.standard ?? attrs.standard?.value ?? null,
+      size: item.size ?? attrs.size?.value ?? null,
+      otherSpecs,
+      evidence: evidence.slice(0, 30),
+      rowReview: review,
+    });
   }
 
   return { items: finalizeItems(drafted, context.options), rejected };
@@ -1086,74 +1342,191 @@ export async function extractEnquiry(
 
   // Page renders and photos go to the vision model. OCR text remains in the
   // prompt so the model can compare both readings.
-  const visionImages = documents.flatMap((doc) => doc.images ?? []).slice(0, 6);
   const visionModel = selectVisionModel();
   // Vision model selection is centralized in selectVisionModel(); see that module for
   // the exact Preview-only / production behavior.
+  const imageRefs = imageReferences(documents);
 
-  // ── Photographed or scanned tables: two-stage read ────────────────────────
-  // Stage 1 asks the vision model only for row wording and quantity. Stage 2
-  // derives every specification deterministically. The old single prompt asked
-  // for ~40 fields per row and could truncate or invent a row instead.
-  if (visionImages.length > 0) {
+  // ── Photographed, scanned or catalogue pages: two-stage read ──────────────
+  // Stage 1 reads the layout and returns row wording plus evidence-backed
+  // attributes. Stage 2 normalises them deterministically. Each request carries
+  // one page so every row can cite the page that supports it.
+  if (imageRefs.length > 0) {
     const started = performance.now();
-    const transcription = await transcribeImageRows({
-      images: visionImages,
-      ocrText,
-      unreadableHint: documents.some((doc) => doc.unreadable)
-        ? "Some pages were flagged as unreadable by the OCR pass; mark their rows unsure."
-        : null,
-    });
+    const cap = Math.max(1, Math.min(imageRefs.length, env.PDF_VISION_MAX_PAGES));
+    const selected = imageRefs.slice(0, cap);
+    const skipped = imageRefs.slice(cap);
+    const unreadableHint = documents.some((doc) => doc.unreadable)
+      ? "Some pages were flagged as unreadable by the OCR pass; mark their rows unsure."
+      : null;
+
+    const items: ItemDraft[] = [];
+    const catalogEntries: CatalogEntry[] = [];
+    const rejectedRows: string[] = [];
+    const unreadableParts: string[] = [];
+    const groupNotes: string[] = [];
+    const failures: string[] = [];
+    const catalogSources = new Set<ImageReference>();
+    let rowCountSeen: number | null = null;
+    let readGroups = 0;
+
+    const readPage = async (reference: ImageReference) => {
+      const document = documents.find((doc) => doc.images?.includes(reference.image) && doc.filename === reference.filename);
+      const pageText = reference.page == null
+        ? document?.text
+        : document?.pages?.find((page) => page.page === reference.page)?.text;
+      const where = `${reference.filename}${reference.page != null ? ` page ${reference.page}` : " image"}`;
+      const transcription = await transcribeImageRows({
+        images: [reference.image],
+        ocrText: pageText,
+        unreadableHint,
+        sourceRef: where,
+      });
+      return { reference, where, transcription };
+    };
+
+    const readings: Awaited<ReturnType<typeof readPage>>[] = [];
+    for (let index = 0; index < selected.length; index += VISION_PAGE_CONCURRENCY) {
+      readings.push(...await Promise.all(selected.slice(index, index + VISION_PAGE_CONCURRENCY).map(readPage)));
+    }
+    for (const { reference, where, transcription } of readings) {
+      if (!transcription.ok) {
+        failures.push(transcription.error);
+        unreadableParts.push(`${where}: the page image could not be read (${transcription.error}).`);
+        continue;
+      }
+      readGroups += 1;
+      if (transcription.rowCountSeen != null) {
+        rowCountSeen = (rowCountSeen ?? 0) + transcription.rowCountSeen;
+      }
+      unreadableParts.push(...transcription.unreadableParts.map((part) => `${where}: ${part}`));
+      if (transcription.notes) groupNotes.push(transcription.notes);
+      rejectedRows.push(
+        ...transcription.rejected.map((row) => `${where} row ${row.rowIndex}: ${row.error}`),
+      );
+      if (transcription.rows.length > 0 && transcription.rows.every((row) => row.reference)) {
+        catalogSources.add(reference);
+      }
+      for (const row of transcription.rows) {
+        if (!row.reference) continue;
+        catalogEntries.push({
+          sourceRef: `${where} row ${row.rowIndex}`,
+          heading: row.sectionHeading,
+          description: row.description,
+          rowText: row.rowText,
+          attributes: { ...row.extraAttributes, ...row.attributes },
+          reviewNotes: row.reasons,
+        });
+      }
+      const built = buildTranscriptionItems(transcription.rows.filter((row) => !row.reference), {
+        documents,
+        options,
+        image: reference,
+      });
+      items.push(...built.items);
+      rejectedRows.push(...built.rejected.map((row) => `${where} row ${row.rowIndex}: ${row.error}`));
+    }
+
+    const textItems = ruleItems.filter((item) =>
+      !documents.some((doc) => {
+        if (!doc.images?.length) return false;
+        if (item.sourceRef === doc.filename) return true;
+        const pageRef = item.sourceRef?.startsWith(`${doc.filename} page `)
+          ? item.sourceRef.slice(doc.filename.length + 6).match(/^\d+\b/)?.[0]
+          : item.sourceRef?.startsWith(`${doc.filename} · page `)
+            ? item.sourceRef.slice(doc.filename.length + 8).match(/^\d+\b/)?.[0]
+            : null;
+        return pageRef != null && (doc.imagePages?.includes(Number(pageRef)) ||
+          doc.pages?.some((page) => page.page === Number(pageRef) && page.ocr));
+      }),
+    );
     const vision: VisionReadingStatus = {
       attempted: true,
-      succeeded: transcription.ok,
+      succeeded: readGroups > 0,
       model: visionModel,
-      imageCount: visionImages.length,
+      imageCount: selected.length,
       environment: env.VERCEL_ENV || "local",
       provider: env.AI_PROVIDER,
       elapsedMs: Math.round(performance.now() - started),
-      includedOcrText: documents.some((doc) => doc.kind === "image" && doc.text.trim().length > 0),
+      includedOcrText: documents.some((doc) => doc.images?.length && doc.text.trim().length > 0),
       includedStructuredTables: documents.some((doc) => (doc.tables?.length ?? 0) > 0),
     };
 
-    if (transcription.ok) {
-      const built = buildTranscriptionItems(transcription.rows, { documents, options });
-      const rejectedRows = [
-        ...transcription.rejected.map((row) => `image row ${row.rowIndex}: ${row.error}`),
-        ...built.rejected.map((row) => `image row ${row.rowIndex}: ${row.error}`),
-      ];
+    if (readGroups > 0) {
+      // A page that was not read is reported, never silently dropped: a 20-page
+      // catalogue must not look like a complete four-page read.
+      for (const entry of skipped) {
+        unreadableParts.push(`${entry.filename}${entry.page != null ? ` page ${entry.page}` : ""}: beyond the configured image reading limit.`);
+      }
+      for (const doc of documents) {
+        if (doc.kind !== "pdf" || !doc.images?.length) continue;
+        const imaged = new Set(doc.imagePages);
+        const native = new Set(doc.pages?.filter((page) => !page.ocr && page.text.trim().length > 0).map((page) => page.page));
+        const missed = (doc.pages ?? []).filter((page) => !imaged.has(page.page) && !native.has(page.page));
+        if (missed.length > 0) {
+          unreadableParts.push(`${doc.filename}: pages ${missed.map((page) => page.page).join(", ")} could not be read visually.`);
+        }
+      }
       const notes =
         [
-          transcription.notes,
+          ...groupNotes,
+          failures.length > 0
+            ? `${failures.length} image group(s) could not be read (${failures[0]}).`
+            : null,
           rejectedRows.length > 0
             ? `${rejectedRows.length} row(s) could not be read and need a human check against the image.`
             : null,
         ]
           .filter(Boolean)
           .join(" ") || null;
+      const dedupedItems = dedupeExtractedItems([...items, ...textItems]);
+      const catalogOnly = catalogEntries.length > 0 && dedupedItems.length === 0;
+      const requestText = documents.flatMap((doc) =>
+        sourceBlocks(doc).filter((block) =>
+          ![...catalogSources].some((entry) => entry.filename === doc.filename &&
+            (entry.page == null || block.sourceRef === doc.filename ||
+              block.sourceRef === `${doc.filename} page ${entry.page}` ||
+              block.sourceRef === `${doc.filename} page ${entry.page} (OCR)`)),
+        ).map((block) => ({ filename: doc.filename, text: block.text })),
+      );
+      const customerContext = catalogSources.size === 0
+        ? deterministicContext
+        : extractCustomerContext({ subject: input.subject, body: input.text, documents: requestText });
+      const requestDeadline = catalogSources.size === 0
+        ? deadline
+        : extractResponseDeadline([input.subject ?? "", input.text, ...requestText.map((doc) => doc.text)].join("\n"));
       const extraction: ExtractionResult = {
-        isRfq: true,
-        classification: "RFQ",
-        classificationConfidence: transcription.rows.length > 0 ? 0.85 : 0.4,
+        isRfq: !catalogOnly,
+        classification: catalogOnly ? "BUSINESS_OTHER" : "RFQ",
+        classificationConfidence: dedupedItems.length > 0 || catalogOnly ? 0.85 : 0.4,
         classificationReason:
-          "Read row by row from the document image with a vision transcription pass; specifications were derived from the wording.",
-        customerContext: deterministicContext,
-        responseDeadline: deadline?.iso ?? null,
-        responseDeadlineEvidence: deadlineEvidence,
-        items: built.items,
+          catalogOnly
+            ? "The document lists catalog variants and provides no requested products."
+            : "Read requested products from the page images and written enquiry.",
+        customerContext,
+        responseDeadline: requestDeadline?.iso ?? null,
+        responseDeadlineEvidence: requestDeadline
+          ? { field: "responseDeadline", value: requestDeadline.text, sourceRef: "Email body", quote: requestDeadline.source }
+          : null,
+        items: dedupedItems,
+        catalogEntries,
         notes,
-        unreadableParts: [...transcription.unreadableParts, ...rejectedRows].slice(0, 40),
-        rowCountSeen: transcription.rowCountSeen,
+        unreadableParts: [...new Set([...unreadableParts, ...rejectedRows])].slice(0, 40),
+        rowCountSeen,
       };
-      const output: ExtractionOutput = { extraction, items: built.items, source: "ai", vision };
-      writeExtractionCache(cacheKey, output);
+      const output: ExtractionOutput = { extraction, items: dedupedItems, source: "ai", vision };
+      // A partial read is not a reusable complete success.
+      if (extraction.unreadableParts.length === 0 && (rowCountSeen == null || rowCountSeen <= items.length + catalogEntries.length)) {
+        writeExtractionCache(cacheKey, output);
+      }
       return output;
     }
 
-    // The transcription failed even after the split retry. Do not ask a text
-    // model to reconstruct a table it cannot see, and never guess: keep the
-    // deterministic lines, record the failure and send the read to review.
-    vision.error = transcription.error;
+    // No image group could be read. Do not ask a text model to reconstruct a
+    // table it cannot see, and never guess: keep the deterministic lines from
+    // the typed text, record the failure and send the read to review.
+    vision.error = failures[0] ?? "The image could not be read.";
+    const transcription = { error: vision.error };
     const imageFilenames = documents
       .filter((doc) => (doc.images?.length ?? 0) > 0)
       .map((doc) => doc.filename);
@@ -1232,7 +1605,7 @@ export async function extractEnquiry(
     attempted: false,
     succeeded: false,
     model: null,
-    imageCount: visionImages.length,
+    imageCount: imageRefs.length,
   };
   const ai = await completeJson(aiRequest(undefined), AIExtractionEnvelopeSchema);
 
