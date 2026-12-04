@@ -62,7 +62,7 @@ the tenant itself (the number sequence allocator does).
 
 ## Authentication and roles
 
-- Sign-in requires a workspace slug (`/login?org=ogs`), the user's email and password. The same email
+- Sign-in requires a workspace slug (`/login?workspace=ogs`), the user's email and password. The same email
   can exist in two companies without ambiguity; a bare email matching several companies is refused.
 - `OWNER` and `STAFF` roles are enforced per organization.
 - Suspended organizations cannot sign in, and all their sessions are deleted when suspended.

@@ -15,6 +15,8 @@ const config = [
       "tmp-verify/**",
       "storage/**",
       "storage-test/**",
+      "test-results/**",
+      "playwright-report/**",
       "prisma/migrations/**",
       "next-env.d.ts",
       "**/*.d.ts",

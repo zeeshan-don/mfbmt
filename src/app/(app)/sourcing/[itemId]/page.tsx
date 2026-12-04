@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Suspense } from "react";
 import { notFound } from "next/navigation";
 import { db } from "@/lib/db";
 import { getCurrentOrganization } from "@/lib/organization";
@@ -57,6 +58,7 @@ export default async function SourcingDetailPage({
     deepQueued?: string;
     deepCancelled?: string;
     deepResumed?: string;
+    allResearchCandidates?: string;
   }>;
 }) {
   const user = await requirePermission("sourcing.view");
@@ -164,7 +166,9 @@ export default async function SourcingDetailPage({
       {flags.deepResumed ? <Notice tone="info">Deep research will resume from the saved work; completed searches and pages are not repeated.</Notice> : null}
       {flags.deepCancelled ? <Notice tone="info">Research cancelled. Any evidence already found has been kept.</Notice> : null}
 
-      <DeepResearchPanel itemId={item.id} isOwner={user.role === "OWNER"} timeZone={tz} />
+      <Suspense fallback={<Card><CardHeader title="Supplier research" description="Loading search results and evidence…" /></Card>}>
+        <DeepResearchPanel itemId={item.id} isOwner={user.role === "OWNER"} timeZone={tz} showAll={flags.allResearchCandidates === "1"} />
+      </Suspense>
 
       <div className="grid gap-4 sm:grid-cols-3">
         <Card className="px-4 py-3">

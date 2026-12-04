@@ -64,14 +64,19 @@ describe("queue priority and fair share", () => {
     expect(jobs).toHaveLength(14);
   });
 
-  it("caps expensive research separately from routine work", async () => {
+  it("keeps the intake lane free even when research is the only queued work", async () => {
+    const research = await enqueue("RUN_DEEP_RESEARCH");
+    expect(await claimJob("intake-lane", undefined, true)).toBeNull();
+    const intake = await enqueue("EXTRACT_ENQUIRY");
+    expect((await claimJob("intake-lane", undefined, true))?.id).toBe(intake.id);
+    expect((await claimJob("research-lane"))?.id).toBe(research.id);
+  });
+
+  it("caps expensive research separately from routine work under simultaneous claims", async () => {
     for (let index = 0; index < 6; index += 1) await enqueue("RUN_DEEP_RESEARCH");
 
-    const researchClaims = [];
-    for (let index = 0; index < 4; index += 1) {
-      const job = await claimJob(`worker-research-${index}`);
-      if (job && job.type === "RUN_DEEP_RESEARCH") researchClaims.push(job.id);
-    }
+    const simultaneous = await Promise.all(Array.from({ length: 6 }, (_, index) => claimJob("worker-research-" + index)));
+    const researchClaims = simultaneous.filter((job) => job?.type === "RUN_DEEP_RESEARCH");
     expect(researchClaims).toHaveLength(4);
 
     const blocked = await claimJob("worker-research-blocked");

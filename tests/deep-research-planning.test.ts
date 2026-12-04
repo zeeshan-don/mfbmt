@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildResearchPlan, planFollowUpQueries } from "../src/lib/sourcing/research/planner";
+import { buildResearchPlan, planFollowUpQueries, planWiderDiscovery } from "../src/lib/sourcing/research/planner";
 import { ResearchPlanSchema } from "../src/lib/validation/research";
 
 const item = {
@@ -31,6 +31,14 @@ const context = {
 };
 
 describe("deep research planner", () => {
+  it("preserves an unfamiliar product name when broadening discovery", () => {
+    const product = { ...item, description: "PX-900 kiln seal cartridge", category: null, brand: null, size: null, material: null, grade: null, pressureRating: null, schedule: null, standard: null };
+    const plan = buildResearchPlan(product, context);
+    const broadened = planWiderDiscovery(product, plan, []);
+    expect(broadened.some((query) => query.location === "International")).toBe(true);
+    expect(broadened.every((query) => query.query.includes(product.description))).toBe(true);
+  });
+
   it("keeps the exact technical specification in the exact query", () => {
     const plan = buildResearchPlan(item, context);
     expect(ResearchPlanSchema.safeParse(plan).success).toBe(true);

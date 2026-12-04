@@ -31,7 +31,7 @@ const GENERAL_DEFAULTS: OrgLimits = {
   // specification, terminology, manufacturer, distributor, region, catalogue
   // and directory/storefront discovery. Two or three phrases never covered
   // that, which is why shallow runs returned 0-1 suppliers.
-  maxSearchQueriesPerItem: 6,
+  maxSearchQueriesPerItem: 8,
   sourcingMode: "DEEP",
   maxDraftRfqsPerItem: 5,
   webSearchEnabled: true,

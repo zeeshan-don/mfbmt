@@ -276,14 +276,14 @@ export type JobRunResult = {
   outcome: JobRunOutcome;
 };
 
-export async function runNextJob(workerId: string, scope?: JobScope): Promise<JobRunResult> {
+export async function runNextJob(workerId: string, scope?: JobScope, excludeResearch = false): Promise<JobRunResult> {
   await releaseExpiredJobs(scope);
   // A worker can die after claiming an outbound message but before recording a
   // provider outcome. Sweep those expired SENDING leases into UNKNOWN here so
   // both the long-running worker and the QStash watchdog make them visible for
   // human reconciliation instead of leaving them stuck forever.
   if (!scope) await recoverStaleOutboundClaims();
-  const job = await claimJob(workerId, scope);
+  const job = await claimJob(workerId, scope, excludeResearch);
   if (!job) return { ran: false, jobId: null, outcome: "none" };
   let outcome: JobRunOutcome = "completed";
   const payload = parseJson<Record<string, string>>(job.payloadJson, {});

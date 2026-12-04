@@ -149,11 +149,15 @@ export type ClaimedJob = {
  * fair-share gates stop a single tenant from occupying the worker: a tenant
  * total and a tighter tenant research ceiling.
  */
-export async function claimJob(workerId: string, scope?: JobScope): Promise<ClaimedJob | null> {
+export async function claimJob(workerId: string, scope?: JobScope, excludeResearch = false): Promise<ClaimedJob | null> {
   const leaseSeconds = Math.round(LEASE_MS() / 1000);
   const tenantLimit = Math.max(1, env.JOB_TENANT_CONCURRENCY);
   const researchLimit = Math.max(1, Math.min(env.JOB_TENANT_RESEARCH_CONCURRENCY, tenantLimit));
-  const rows = await rawDb.$queryRaw<Array<{ id: string }>>`
+  // Serialize the count-and-claim statement across lanes. The advisory lock is
+  // released when the claim commits, before any job starts running.
+  const rows = await rawDb.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(73109, 1)`;
+    return tx.$queryRaw<Array<{ id: string }>>`
     UPDATE "BackgroundJob"
        SET status = 'PROCESSING',
            "lockedBy" = ${workerId},
@@ -165,6 +169,7 @@ export async function claimJob(workerId: string, scope?: JobScope): Promise<Clai
        SELECT j.id FROM "BackgroundJob" j
         WHERE j.status = 'QUEUED' AND j."runAfter" <= now() AND j.attempts < j."maxAttempts"
           ${scope ? Prisma.sql`AND j."organizationId" = ${scope.organizationId} AND j."type" IN (${Prisma.join(scope.types)})` : Prisma.empty}
+          ${excludeResearch ? Prisma.sql`AND j.type NOT IN ('RUN_DEEP_RESEARCH', 'RUN_SOURCING')` : Prisma.empty}
           AND (
             SELECT count(*) FROM "BackgroundJob" busy
              WHERE busy."organizationId" = j."organizationId" AND busy.status = 'PROCESSING'
@@ -189,7 +194,8 @@ export async function claimJob(workerId: string, scope?: JobScope): Promise<Clai
         LIMIT 1
      )
      RETURNING id
-  `;
+    `;
+  });
   const id = rows[0]?.id;
   if (!id) return null;
   const job = await rawDb.backgroundJob.findUnique({ where: { id } });

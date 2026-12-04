@@ -1,11 +1,11 @@
 import { NextResponse } from "next/server";
-import { requireOwner } from "@/lib/auth";
+import { authorizePlatformAdmin } from "@/lib/auth";
 import { getMonthlyUsage, usageCsv, usagePdf } from "@/lib/usage";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
-  await requireOwner();
+  if (!await authorizePlatformAdmin()) return new NextResponse("Not found", { status: 404 });
   const url = new URL(request.url);
   const month = url.searchParams.get("month") ?? undefined;
   const format = url.searchParams.get("format") === "pdf" ? "pdf" : "csv";

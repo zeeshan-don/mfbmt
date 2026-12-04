@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { rawDb } from "../src/lib/db-base";
 import { runWithTenant } from "../src/lib/tenant";
 
+const searchScenario = vi.hoisted(() => ({ widen: false }));
+
 vi.mock("../src/lib/sourcing/registry", () => ({
   getSearchAdapters: () => [
     {
@@ -10,6 +12,18 @@ vi.mock("../src/lib/sourcing/registry", () => ({
       label: "Public web search",
       available: () => true,
       search: async (queries: string[]) => {
+        if (searchScenario.widen) {
+          const hits = queries[0].includes("manufacturer export catalogue") ? 6 : 0;
+          return {
+            adapter: "PUBLIC_WEB", label: "Public web search", status: "OK",
+            queries: queries.map((query) => ({ query, status: "OK", resultCount: hits })),
+            candidates: Array.from({ length: hits }, (_, index) => ({
+              adapter: "PUBLIC_WEB", sourceUrl: "https://exporter-" + index + ".example/products/elbow",
+              supplierName: "Exporter " + index, title: "Carbon steel elbow ASTM A234 WPB",
+              snippet: "6 inch schedule 40 class 150 butt weld elbow", retrievedAt: new Date(),
+            })),
+          };
+        }
         const isFollowUp = queries.some((query) => query.toLowerCase().includes("site:gulf-fittings.example"));
         const sourceUrl = isFollowUp
           ? "https://gulf-fittings.example/products/elbow-pressure"
@@ -80,6 +94,7 @@ function productResource() {
 
 beforeEach(() => {
   fetchMock.mockReset();
+  searchScenario.widen = false;
 });
 
 afterAll(async () => {
@@ -160,6 +175,8 @@ describe("end-to-end deep research with a connected web source", () => {
     expect(result.coverage.length).toBeGreaterThan(0);
     expect(run?.candidates).toHaveLength(1);
     expect(run?.candidates[0].matchStatus).toBe("EXACT");
+    expect(JSON.parse(run?.reportJson ?? "{}").coverageTarget).toMatchObject({ min: 15, max: 20, reached: false });
+    expect(run?.pages.length).toBeLessThanOrEqual(6);
     expect(run?.candidates[0].domain).toBe("gulf-fittings.example");
     expect(run?.pages.some((page) => page.status === "FETCHED" && page.pageType === "PRODUCT")).toBe(true);
     // Contact pages are useful for contact extraction but must not count as
@@ -175,6 +192,33 @@ describe("end-to-end deep research with a connected web source", () => {
     expect(run?.queries.some((query) => query.category === "EXACT_SPECIFICATION")).toBe(true);
     // No supplier quote, RFQ or message is created automatically.
     expect(await rawDb.supplierQuote.count({ where: { organizationId: org } })).toBe(0);
+  });
+
+  it("widens after an empty first round and reports six evidence-backed suppliers", async () => {
+    searchScenario.widen = true;
+    const org = "org_wide_web_" + RUN;
+    organizationIds.push(org);
+    await rawDb.organization.create({ data: { id: org, slug: "wide-web-" + RUN, name: "Wider research fixture", country: "AE" } });
+    const enquiry = await rawDb.enquiry.create({ data: { organizationId: org, publicRef: "ENQ-WIDE-" + RUN, channel: "MANUAL", rawText: "Elbow ASTM A234 WPB", deliveryLocation: "Dubai, UAE" } });
+    const item = await rawDb.enquiryItem.create({ data: {
+      organizationId: org, enquiryId: enquiry.id, description: "Carbon steel long radius elbow", category: "Pipe Fittings",
+      size: "6 inch", material: "Carbon Steel", grade: "WPB", pressureRating: "Class 150", schedule: "SCH 40", standard: "ASTM A234",
+      quantity: 10, quantityToSource: 10, unit: "pcs", missingFields: "[]",
+    } });
+    fetchMock.mockImplementation(async (url) => ({ ...productResource(), finalUrl: String(url), links: [] }));
+
+    const result = await runWithTenant({ organizationId: org, source: "test" }, () =>
+      runDeepResearchForItem(item.id, { maxQueries: 16, maxRounds: 3, maxUrls: 10, maxConcurrentPages: 3 }),
+    );
+    const run = await rawDb.researchRun.findUniqueOrThrow({ where: { id: result.runId! }, include: { queries: true, pages: true } });
+    expect(run.queries.filter((query) => query.iteration === 1).every((query) => query.resultCount === 0)).toBe(true);
+    expect(run.queries.some((query) => query.iteration === 2 && query.query.includes("manufacturer export catalogue"))).toBe(true);
+    expect(run.pages.length).toBeLessThanOrEqual(10);
+    expect(result.exact).toBe(6);
+    const report = JSON.parse(run.reportJson);
+    expect(report.coverageTarget).toEqual({ min: 15, max: 20, reached: false });
+    expect(report.shortlist).toHaveLength(6);
+    expect(report.shortlist[0].qualification.explanation).toBeTruthy();
   });
 
   it("runs an evidence-gap follow-up round and resolves a missing pressure class", async () => {

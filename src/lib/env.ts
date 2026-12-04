@@ -48,6 +48,7 @@ const schema = z.object({
   SCHEDULED_WORKER_STALE_MS: z.coerce.number().default(720_000),
   SCHEDULED_DRAIN_BUDGET_MS: z.coerce.number().default(240_000),
   SCHEDULED_MAX_JOBS: z.coerce.number().default(20),
+  SCHEDULED_JOB_CONCURRENCY: z.coerce.number().int().min(1).max(6).default(3),
   /**
    * Minutes between scheduled drain runs. Must match the cron schedule in
    * vercel.json (a step schedule every N minutes); the UI uses it to show the
@@ -146,7 +147,7 @@ const schema = z.object({
   TAVILY_API_KEY: z.string().default(""),
   SERPER_API_KEY: z.string().default(""),
   BRAVE_SEARCH_API_KEY: z.string().default(""),
-  SEARCH_MAX_RESULTS: z.coerce.number().default(8),
+  SEARCH_MAX_RESULTS: z.coerce.number().default(10),
   SEARCH_REQUEST_TIMEOUT_MS: z.coerce.number().default(15000),
   SEARCH_MAX_QUERIES: z.coerce.number().default(4),
   SEARCH_PAGE_FETCH_LIMIT: z.coerce.number().default(5),
@@ -197,6 +198,7 @@ const schema = z.object({
 
   MAX_UPLOAD_MB: z.coerce.number().default(15),
   UPLOAD_LINK_TTL_MINUTES: z.coerce.number().default(10),
+  PLATFORM_ADMIN_USER_IDS: z.string().default(""),
   AUTH_SESSION_DAYS: z.coerce.number().default(7),
 });
 

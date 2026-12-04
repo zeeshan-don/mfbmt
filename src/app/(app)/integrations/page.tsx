@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { requireOwner } from "@/lib/auth";
+import { requirePlatformAdmin } from "@/lib/auth";
 import { INTEGRATION_HEALTH_LABELS, getIntegrationHealth } from "@/lib/integrations/health";
 import { storageReadiness } from "@/lib/storage";
 import { formatDateTime } from "@/lib/format";
@@ -18,7 +18,7 @@ export default async function IntegrationsPage({
 }: {
   searchParams: Promise<{ checked?: string; result?: string; error?: string }>;
 }) {
-  const user = await requireOwner();
+  const user = await requirePlatformAdmin();
   const tz = user.organizationTimezone;
   const flags = await searchParams;
   const diagnostics = await getIntegrationHealth();

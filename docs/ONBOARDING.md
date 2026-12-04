@@ -1,14 +1,13 @@
 # Owner onboarding
 
-Open **/onboarding** after the first sign-in. The checklist reflects verified state, not a decorative
-completion flag.
+After accepting the invitation, sign in to open the setup checklist. Use **Settings → Setup checklist** to return later.
 
 | Step | What counts as done |
 |---|---|
-| Company details | Legal name/address/email and either TRN or legal name are recorded |
+| Company details | Company address and email are recorded, plus either a legal name or a TRN |
 | Owner account | Signed in as an owner |
-| WhatsApp | A real per-account connection exists (`CONNECTED`) |
-| Email | Gmail or Microsoft 365 reports `CONNECTED` |
+| WhatsApp or email | Connect at least one channel. WhatsApp requires a real per-account connection (`CONNECTED`) |
+| Email | Gmail or Microsoft 365 counts as the communication channel when it reports `CONNECTED` |
 | AI document reading | Provider configured **and** the stored integration has been tested successfully |
 | Supplier web search | A provider and its key are configured |
 | Inventory or sourcing-first | Stock imported/configured **or** the organization policy is `SOURCING_FIRST` |
@@ -35,25 +34,28 @@ If the worker is not running:
 two walkthrough enquiries. The password is displayed only on the demo sign-in page; it is never printed by
 the seed and never available in production builds. Replace the demo accounts and password before real use.
 
-## Multi-company update (2026-11-19)
+## Create a client workspace
 
-Provision the tenant first with `ORG_ACTION=create ORG_SLUG=<slug> ORG_NAME="<legal name>" npm run
-provision:org`, then invite the owner with `ORG_SLUG=<slug> npm run provision:owner`. The owner signs
-in at `/login?org=<slug>` and completes legal identity, TRN, address, currency, timezone, tax, terms,
-quotation prefix, categories, inventory, suppliers, WhatsApp, email, AI/search and pricing. Nothing is
-pre-filled with fake data and no integration is marked connected without a successful provider test.
-A full checklist and the operator-only provisioning limits are in `docs/MULTITENANCY.md`.
+From PowerShell, use the intended database and set the public origin before creating the workspace and first owner invitation together.
 
-## Secure OGS owner invitation (21 November 2026)
+```powershell
+$env:APP_URL = "https://systems.zeeshstudios.in"
+npm run operator -- create-org --name "<client legal name>" --slug "<workspace-slug>" --owner-email "<approved-owner-email>" --owner-name "<approved-owner-name>"
+```
 
-The preferred provisioning flow creates a one-time invitation; it does not set or print an initial password. The token is stored only as a hash, expires, and is written to a `0600` file for handoff (default `owner-invite-ogs.txt`). The invitee opens `/accept-invite?token=...` and sets their own password.
+The command prints a single-use link. Share it privately with the approved owner. For a workspace that already exists, use the invitation command below.
 
-```bash
-ORG_SLUG=ogs \
-CONFIRM_ORGANIZATION=ogs \
-OWNER_EMAIL='<approved-ogs-owner-email>' \
-OWNER_NAME='<approved-ogs-owner-name>' \
+## Invite the first owner of an existing workspace
+
+Create a one-time invitation for the owner. A replacement invitation invalidates earlier unused links for that workspace. The token is stored only as a hash, expires after 72 hours, and is written to a `0600` file for handoff (default `owner-invite-<workspace-slug>.txt`). The invitee opens the link and chooses their password. On the following sign-in, the workspace is prefilled and the owner is taken to the setup checklist.
+
+```powershell
+$env:APP_URL = "https://systems.zeeshstudios.in"
+$env:ORG_SLUG = "<workspace-slug>"
+$env:CONFIRM_ORGANIZATION = $env:ORG_SLUG
+$env:OWNER_EMAIL = "<approved-owner-email>"
+$env:OWNER_NAME = "<approved-owner-name>"
 npm run provision:owner:invite
 ```
 
-The script masks any manual password prompt, verifies the organization exists and is ACTIVE, and refuses to reset an existing owner. If the email already belongs to another tenant (including MFBMT), it stops with a conflict instead of reusing or moving that account. An existing MFBMT owner is never touched. Do not run this for the real OGS owner until the owner has supplied and approved those details.
+The workspace must be active and the email must be available. If the workspace already has an owner, use the account recovery process. Keep the invitation file private and remove your copy after handoff.

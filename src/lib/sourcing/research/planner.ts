@@ -765,6 +765,31 @@ export function planFollowUpQueries(input: {
   return queries.slice(0, Math.max(1, 6));
 }
 
+/** Broaden discovery while retaining the product identity and supplied specifications. */
+export function planWiderDiscovery(item: PlannerItem, plan: ResearchPlan, existingQueries: string[]): ResearchQuery[] {
+  const seen = new Set(existingQueries.map((query) => query.toLowerCase()));
+  const queries: ResearchQuery[] = [];
+  const location = plan.product.deliveryLocation;
+  const markets = arabicRegionRelevant(location) ? ["Saudi Arabia", "India", "China"] : ["India", "China", "United Arab Emirates"];
+  const target = unique([specText(item), plan.product.productName.slice(0, 120)]).join(" ");
+  const channels = [
+    { location: "International", query: target + " manufacturer export catalogue", category: "MANUFACTURER" as const },
+    ...markets.map((market) => ({ location: market, query: target + " industrial distributor " + market, category: "REGIONAL" as const })),
+    { location: "International", query: target + " authorised wholesaler stockist technical datasheet", category: "DISTRIBUTOR" as const },
+    { location: "International", query: target + " product catalogue filetype:pdf", category: "CATALOGUE" as const },
+  ];
+  for (const channel of channels) {
+    addQuery(queries, seen, {
+      ...channel,
+      productTarget: plan.product.productName,
+      objective: "Find additional suppliers outside the initial delivery market or sales channel.",
+      reason: "The shortlist needs more evidence-backed suppliers.",
+      requiredEvidence: "Supplier identity, published product specifications and delivery or contact evidence where available.",
+    });
+  }
+  return queries;
+}
+
 const AiQuerySchema = z.object({
   queries: z
     .array(

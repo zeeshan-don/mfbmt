@@ -48,6 +48,8 @@ export type DrainOptions = {
   budgetMs?: number;
   /** Maximum jobs claimed by this invocation. Clamped to SCHEDULED_MAX_JOBS. */
   maxJobs?: number;
+  /** Parallel job slots within this invocation. */
+  concurrency?: number;
   /** Injected in tests so the budget boundary is deterministic. */
   now?: () => number;
   /** Injected in tests to avoid planning real recurring work. */
@@ -73,6 +75,7 @@ export async function drainScheduledWork(options: DrainOptions): Promise<Schedul
   const startedAt = new Date(now());
   const budgetMs = Math.max(1_000, Math.min(options.budgetMs ?? env.SCHEDULED_DRAIN_BUDGET_MS, env.SCHEDULED_DRAIN_BUDGET_MS));
   const maxJobs = Math.max(1, Math.min(options.maxJobs ?? env.SCHEDULED_MAX_JOBS, 50));
+  const concurrency = Math.max(1, Math.min(options.concurrency ?? env.SCHEDULED_JOB_CONCURRENCY, maxJobs, 6));
   const deadline = startedAt.getTime() + budgetMs;
   const plan = options.recurring ?? ensureRecurringJobs;
 
@@ -114,19 +117,32 @@ export async function drainScheduledWork(options: DrainOptions): Promise<Schedul
       console.error(`[scheduled] lease recovery failed for ${options.invocationId}: ${error}`);
     }
 
-    while (claimed < maxJobs) {
-      if (now() >= deadline) {
-        budgetReached = true;
-        break;
+    let inFlight = 0;
+    async function drainLane(index: number) {
+      // Reserve one lane for intake, quoting and other jobs that operators are waiting on.
+      const excludeResearch = concurrency > 1 && index === concurrency - 1 && !options.scope;
+      while (claimed + inFlight < maxJobs) {
+        if (now() >= deadline) {
+          budgetReached = true;
+          return;
+        }
+        inFlight += 1;
+        try {
+          const result = await runNextJob(options.invocationId + "-" + index, options.scope, excludeResearch);
+          if (!result.ran) return;
+          claimed += 1;
+          if (result.outcome === "completed") completed += 1;
+          else if (result.outcome === "retry") retried += 1;
+          else if (result.outcome === "failed") deadLettered += 1;
+          else if (result.outcome === "lost") lostLease += 1;
+        } finally {
+          inFlight -= 1;
+        }
       }
-      const result = await runNextJob(options.invocationId, options.scope);
-      if (!result.ran) break;
-      claimed += 1;
-      if (result.outcome === "completed") completed += 1;
-      else if (result.outcome === "retry") retried += 1;
-      else if (result.outcome === "failed") deadLettered += 1;
-      else if (result.outcome === "lost") lostLease += 1;
     }
+    const lanes = await Promise.allSettled(Array.from({ length: concurrency }, (_, index) => drainLane(index)));
+    const failure = lanes.find((lane) => lane.status === "rejected");
+    if (failure?.status === "rejected") throw failure.reason;
   } catch (runError) {
     error = safeMessage(runError);
     console.error(`[scheduled] drain failed for ${options.invocationId}: ${error}`);
@@ -152,7 +168,7 @@ export async function drainScheduledWork(options: DrainOptions): Promise<Schedul
     mode: "scheduled",
     status: error ? "error" : "idle",
     invocationId: options.invocationId,
-    budget: { budgetMs, maxJobs },
+    budget: { budgetMs, maxJobs, concurrency },
     lastRun: stats,
     lastSuccessfulRunAt: error ? previous.lastSuccessfulRunAt : stats.finishedAt,
   }).catch(() => undefined);

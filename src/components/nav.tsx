@@ -28,6 +28,7 @@ type NavItem = {
   icon: typeof LayoutDashboard;
   ownerOnly?: boolean;
   demoOnly?: boolean;
+  platformOnly?: boolean;
 };
 
 const items: NavItem[] = [
@@ -42,17 +43,17 @@ const items: NavItem[] = [
   { href: "/orders", label: "Sales orders", icon: PackageCheck, ownerOnly: true },
   { href: "/activity", label: "Activity", icon: Activity },
   { href: "/learning", label: "Business learning", icon: Brain, ownerOnly: true },
-  { href: "/usage", label: "Usage & cost", icon: BarChart3, ownerOnly: true },
+  { href: "/usage", label: "Usage & cost", icon: BarChart3, platformOnly: true },
   { href: "/reports", label: "Reports", icon: BarChart3, ownerOnly: true },
-  { href: "/integrations", label: "Integrations", icon: PlugZap, ownerOnly: true },
+  { href: "/integrations", label: "Diagnostics", icon: PlugZap, platformOnly: true },
   { href: "/settings", label: "Settings", icon: Settings, ownerOnly: true },
   { href: "/account", label: "My account", icon: UserRound },
   { href: "/demo", label: "Demo walkthrough", icon: PlayCircle, demoOnly: true, ownerOnly: true },
 ];
 
-export function visibleNavItems(role: string, isDemo = false) {
+export function visibleNavItems(role: string, isDemo = false, platformAdmin = false) {
   return items.filter(
-    (item) => (!item.ownerOnly || role === "OWNER") && (!item.demoOnly || isDemo),
+    (item) => (!item.ownerOnly || role === "OWNER") && (!item.demoOnly || isDemo) && (!item.platformOnly || platformAdmin),
   );
 }
 
@@ -75,9 +76,9 @@ function PendingIndicator() {
   return pending ? <Loader2 size={12} className="animate-spin" aria-hidden /> : null;
 }
 
-export function MobileNav({ role, isDemo = false }: { role: string; isDemo?: boolean }) {
+export function MobileNav({ role, isDemo = false, platformAdmin = false }: { role: string; isDemo?: boolean; platformAdmin?: boolean }) {
   const pathname = usePathname();
-  const navItems = visibleNavItems(role, isDemo);
+  const navItems = visibleNavItems(role, isDemo, platformAdmin);
   const current = activeHref(pathname, navItems);
   return (
     <nav aria-label="Main" className="flex gap-1 overflow-x-auto text-xs">
@@ -102,9 +103,9 @@ export function MobileNav({ role, isDemo = false }: { role: string; isDemo?: boo
   );
 }
 
-export function SideNav({ role, isDemo = false }: { role: string; isDemo?: boolean }) {
+export function SideNav({ role, isDemo = false, platformAdmin = false }: { role: string; isDemo?: boolean; platformAdmin?: boolean }) {
   const pathname = usePathname();
-  const navItems = visibleNavItems(role, isDemo);
+  const navItems = visibleNavItems(role, isDemo, platformAdmin);
   const current = activeHref(pathname, navItems);
   return (
     <nav aria-label="Main" className="flex flex-col gap-0.5">

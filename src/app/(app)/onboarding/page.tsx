@@ -1,12 +1,10 @@
 import { db } from "@/lib/db";
-import { getCurrentOrganization } from "@/lib/organization";
+import { getOnboardingReadiness } from "@/lib/onboarding/readiness";
 import { requireOwner } from "@/lib/auth";
 import { env, integrationEnv, whatsAppSignupConfig } from "@/lib/env";
 import { aiStatus } from "@/lib/ai/provider";
-import { getWhatsAppConnection } from "@/lib/integrations/whatsapp";
 import { emailSyncState } from "@/lib/email/sync";
 import { storageDriver } from "@/lib/storage";
-import { workerLiveness } from "@/lib/workflow/jobs";
 import { getOrgLimits } from "@/lib/limits";
 import { formatDateTime, formatTime } from "@/lib/format";
 import { JOB_STATUS } from "@/lib/constants";
@@ -28,24 +26,19 @@ type Step = {
 export default async function OnboardingPage({
   searchParams,
 }: {
-  searchParams: Promise<{ done?: string }>;
+  searchParams: Promise<{ incomplete?: string }>;
 }) {
   await requireOwner();
   const flags = await searchParams;
 
-  const [org, whatsapp, gmail, microsoft, ai, products, suppliers, exclusions, rules, jobs, worker] = await Promise.all([
-    getCurrentOrganization(),
-    getWhatsAppConnection(),
-    db.integration.findFirst({ where: { key: "GMAIL" } }),
-    db.integration.findFirst({ where: { key: "MICROSOFT365" } }),
+  const [readiness, ai, suppliers, exclusions, jobs] = await Promise.all([
+    getOnboardingReadiness(),
     db.integration.findFirst({ where: { key: "AI_PROVIDER" } }),
-    db.product.count(),
     db.supplier.count(),
     db.excludedContact.count(),
-    db.pricingRule.count({ where: { isActive: true } }),
     db.backgroundJob.groupBy({ by: ["status"], _count: { _all: true } }),
-    workerLiveness(),
   ]);
+  const { org, whatsapp, mailbox, products, rules, worker, companyComplete, sourcingFirst, inventoryConfigured, workerHealthy, canComplete } = readiness;
 
   const aiState = aiStatus();
   // A configured key is not usable web search on its own: the organization can
@@ -53,18 +46,12 @@ export default async function OnboardingPage({
   const limits = await getOrgLimits();
   const webSearchReady = integrationEnv.webSearch() && limits.webSearchEnabled;
   const waSignup = whatsAppSignupConfig();
-  const emailState = emailSyncState(gmail?.configJson ?? microsoft?.configJson ?? null);
-  const mailConnected = gmail?.status === "CONNECTED" || microsoft?.status === "CONNECTED";
+  const emailState = emailSyncState(mailbox?.configJson ?? null);
+  const mailConnected = Boolean(mailbox);
   const failedJobs = jobs.find((row) => row.status === JOB_STATUS.FAILED)?._count._all ?? 0;
   const pendingJobs = jobs
     .filter((row) => row.status === JOB_STATUS.QUEUED || row.status === JOB_STATUS.PROCESSING)
     .reduce((total, row) => total + row._count._all, 0);
-  const sourcingFirst = org?.inventoryMode === "SOURCING_FIRST";
-  const workerHealthy = worker.status === "HEALTHY";
-
-  const companyComplete = Boolean(org?.address && org?.email && (org?.taxRegistrationNumber || org?.legalName));
-  const inventoryConfigured = sourcingFirst || Boolean(org?.inventoryConfiguredAt) || products > 0;
-
   const steps: Step[] = [
     {
       title: "1. Company details and quotation settings",
@@ -87,15 +74,15 @@ export default async function OnboardingPage({
       action: "Manage people",
     },
     {
-      title: "3. WhatsApp Business",
-      required: true,
+      title: mailConnected ? "3. WhatsApp Business" : "3. WhatsApp Business or email intake",
+      required: !mailConnected,
       done: Boolean(whatsapp?.connected),
-      status: whatsapp?.status ?? "NOT_CONFIGURED",
+      status: whatsapp?.connected ? "CONNECTED" : whatsapp?.status === "CONNECTED" ? "NEEDS_ATTENTION" : whatsapp?.status ?? "NOT_CONFIGURED",
       detail: whatsapp?.connected
         ? `${whatsapp.businessName ?? "Connected business"} · ${whatsapp.phoneNumber ?? ""}`
         : waSignup.configured
-          ? "Use Connect WhatsApp to run Meta Embedded Signup for your company's own number."
-          : `Meta app configuration is incomplete (${waSignup.missing.join(", ")}).`,
+          ? "Connect your company number through Meta Embedded Signup, or connect Gmail or Microsoft 365 below."
+          : `To complete this step, connect Gmail or Microsoft 365 below. Meta app configuration is incomplete (${waSignup.missing.join(", ")}).`,
       href: "/settings#whatsapp",
       action: "Connect WhatsApp",
     },
@@ -105,8 +92,8 @@ export default async function OnboardingPage({
       done: mailConnected,
       status: mailConnected ? "CONNECTED" : "NOT_CONFIGURED",
       detail: mailConnected
-        ? `${gmail?.status === "CONNECTED" ? "Gmail" : "Microsoft 365"} · ${emailState.mode === "push" ? "push notifications" : `polling every ${Math.round(env.EMAIL_POLL_INTERVAL_MS / 1000)}s`}${emailState.lastSuccessAt ? ` · last sync ${formatDateTime(emailState.lastSuccessAt, org?.timezone)}` : ""}`
-        : "Connect a mailbox or forward enquiries to the inbound-email endpoint. Recommended: a dedicated enquiries mailbox.",
+        ? `${mailbox?.key === "GMAIL" ? "Gmail" : "Microsoft 365"} · ${emailState.mode === "push" ? "push notifications" : `polling every ${Math.round(env.EMAIL_POLL_INTERVAL_MS / 1000)}s`}${emailState.lastSuccessAt ? ` · last sync ${formatDateTime(emailState.lastSuccessAt, org?.timezone)}` : ""}`
+        : "You can connect Gmail or Microsoft 365 to satisfy the communication requirement instead of WhatsApp.",
       href: "/settings#email",
       action: "Connect email",
     },
@@ -212,7 +199,7 @@ export default async function OnboardingPage({
         }
       />
 
-      {flags.done ? <Notice tone="ok">Setup marked complete.</Notice> : null}
+      {flags.incomplete === "1" ? <Notice tone="warn">Complete the required steps before marking setup complete.</Notice> : null}
 
       <Notice tone={requiredOutstanding.length === 0 ? "ok" : "warn"} title={
         requiredOutstanding.length === 0
@@ -271,7 +258,7 @@ export default async function OnboardingPage({
             </p>
           ) : null}
           <form action={completeOnboardingAction}>
-            <Button variant="primary" size="sm" disabled={requiredOutstanding.length > 0}>
+            <Button variant="primary" size="sm" disabled={!canComplete}>
               Mark setup complete
             </Button>
           </form>

@@ -34,7 +34,7 @@ describe("deep research stopping policy", () => {
     const decision = evaluateResearchStop(
       snapshot({
         exact: 2,
-        compatible: 2,
+        compatible: 3,
         distinctDomains: 5,
         executedCategories: 7,
         plannedCategories: 8,
@@ -49,6 +49,7 @@ describe("deep research stopping policy", () => {
   it("stops on diminishing returns only after every category and provider was exercised", () => {
     const decision = evaluateResearchStop(
       snapshot({
+        round: 3,
         exact: 0,
         compatible: 1,
         distinctDomains: 1,
@@ -62,6 +63,11 @@ describe("deep research stopping policy", () => {
     );
     expect(decision.stop).toBe(true);
     expect(decision.reason).toMatch(/no new supplier/i);
+  });
+
+  it("widens even after two unproductive rounds when the shortlist is below five", () => {
+    const decision = evaluateResearchStop(snapshot({ round: 2, exact: 0, executedCategories: 8, providersOk: 3, consecutiveLowYieldRounds: 2 }));
+    expect(decision.stop).toBe(false);
   });
 
   it("keeps going while a provider or query category is still unexplored", () => {

@@ -3,14 +3,20 @@
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { login } from "@/lib/auth";
-import { db } from "@/lib/db";
 import { writeAudit } from "@/lib/audit";
 
 export async function loginAction(formData: FormData) {
   const email = String(formData.get("email") ?? "").trim();
   const password = String(formData.get("password") ?? "");
   const workspace = String(formData.get("workspace") ?? "").trim();
-  if (!email || !password) redirect("/login?error=Enter+your+email+and+password.");
+  const invited = formData.get("invited") === "1";
+  function retry(error: string): never {
+    const params = new URLSearchParams({ error });
+    if (workspace) params.set("workspace", workspace);
+    if (invited) params.set("invited", "1");
+    redirect("/login?" + params);
+  }
+  if (!email || !password) retry("Enter your email and password.");
 
   const headerList = await headers();
   const result = await login(email, password, {
@@ -19,13 +25,14 @@ export async function loginAction(formData: FormData) {
     workspace: workspace || undefined,
   });
 
-  if (!result.ok) redirect(`/login?error=${encodeURIComponent(result.error)}`);
+  if (!result.ok) return retry(result.error);
 
   if (result.mfaRequired) {
     redirect(`/login/mfa?token=${encodeURIComponent(result.challengeToken)}`);
   }
 
   await writeAudit({
+    organizationId: result.user.organizationId,
     actorId: result.user.id,
     actorLabel: result.user.name,
     action: "auth.login",
@@ -33,6 +40,7 @@ export async function loginAction(formData: FormData) {
     entityId: result.user.id,
   });
 
-  const mustChange = await db.user.findUnique({ where: { id: result.user.id }, select: { mustChangePassword: true } });
-  redirect(mustChange?.mustChangePassword ? "/account?first=1" : "/");
+  if (result.user.mustChangePassword) redirect("/account?first=1");
+  if (invited && result.user.role === "OWNER" && !result.user.organization.onboardingCompletedAt) redirect("/onboarding");
+  redirect("/");
 }

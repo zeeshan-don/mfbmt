@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { db } from "@/lib/db";
 import { parseJson } from "@/lib/json";
 import { formatDateTime, formatMoney, timeAgo, truncate } from "@/lib/format";
@@ -36,17 +37,21 @@ const MATCH_LABEL: Record<string, string> = {
   NO_MATCH: "No match",
 };
 
-export async function DeepResearchPanel({ itemId, isOwner, timeZone }: { itemId: string; isOwner: boolean; timeZone?: string }) {
+export async function DeepResearchPanel({ itemId, isOwner, timeZone, showAll }: { itemId: string; isOwner: boolean; timeZone?: string; showAll?: boolean }) {
   const run = await db.researchRun.findFirst({
     where: { enquiryItemId: itemId },
     orderBy: { createdAt: "desc" },
     include: {
       candidates: {
-        orderBy: [{ matchStatus: "asc" }, { confidence: "desc" }],
+        orderBy: [{ confidence: "desc" }, { evidenceCount: "desc" }, { canonicalName: "asc" }],
+        ...(showAll ? {} : { take: 20 }),
         include: { evidence: { orderBy: { createdAt: "asc" }, take: 30 } },
       },
       queries: { orderBy: [{ iteration: "asc" }, { createdAt: "asc" }] },
-      pages: { orderBy: { createdAt: "asc" } },
+      pages: {
+        orderBy: { createdAt: "asc" },
+        select: { id: true, status: true, pageType: true, finalUrl: true, url: true, title: true, pageCount: true, documentLocation: true },
+      },
       events: { orderBy: { createdAt: "desc" }, take: 8 },
     },
   });
@@ -54,10 +59,15 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone }: { itemId:
   const coverage = parseJson<CoverageEntry[]>(run?.coverageJson ?? "[]", []);
   const summary = parseJson<Record<string, number>>(run?.summaryJson ?? "{}", {});
   const plan = parseJson<{ product?: { productName?: string; unknownSpecifications?: string[] } }>(run?.planJson ?? "{}", {});
+  const report = parseJson<{
+    coverageTarget?: { min: number; max: number; reached: boolean };
+    stopReason?: string;
+    shortlist?: Array<{ id: string; canonicalName: string; country: string | null; matchStatus: string }>;
+  }>(run?.reportJson ?? "{}", {});
   const active = run ? ["QUEUED", "PLANNING", "SEARCHING", "INVESTIGATING", "ANALYZING", "FOLLOW_UP"].includes(run.status) : false;
 
   return (
-    <Card>
+    <Card id="supplier-research">
       <CardHeader
         title="Supplier research"
         description="Quick Search returns leads. Deep Research follows evidence across supplier websites, catalogues and PDFs, then tells you why each supplier matches and what is still unknown."
@@ -131,7 +141,27 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone }: { itemId:
             ) : null}
           </div>
 
+          {!active && report.coverageTarget ? (
+            <Notice tone={report.coverageTarget.reached ? "ok" : "warn"} title={report.coverageTarget.reached ? "Supplier shortlist ready" : "Supplier shortlist below target"}>
+              {summary.suppliersWithEvidence ?? 0} exact or compatible suppliers found. The target is {report.coverageTarget.min}–{report.coverageTarget.max} per product. {report.stopReason}
+            </Notice>
+          ) : null}
           {run.error ? <Notice tone="warn" title="Research stopped early">{run.error}</Notice> : null}
+          {isOwner && !active && /unpriced request ceiling/i.test((run.error ?? "") + " " + (report.stopReason ?? "")) ? (
+            <Notice tone="warn" title="Provider pricing needed to continue">
+              Add the current provider rates and any required currency conversion under <Link href="/settings#research-billing" className="font-medium underline">Research billing</Link>.
+            </Notice>
+          ) : null}
+          {report.shortlist?.length ? (
+            <ol aria-label="Ranked supplier shortlist" className="divide-y divide-line rounded-card border border-line px-3">
+              {report.shortlist.map((supplier) => (
+                <li key={supplier.id} className="flex items-center justify-between gap-3 py-2 text-xs">
+                  <a href={"#research-supplier-" + supplier.id} className="font-medium text-accent hover:underline">{supplier.canonicalName}</a>
+                  <span className="text-muted">{MATCH_LABEL[supplier.matchStatus]}{supplier.country ? " · " + supplier.country : ""}</span>
+                </li>
+              ))}
+            </ol>
+          ) : null}
 
           <div className="grid gap-3 lg:grid-cols-2">
             <div className="rounded-card border border-line p-3">
@@ -198,7 +228,10 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone }: { itemId:
           </div>
 
           <div>
-            <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-muted">Evidence-backed supplier candidates</p>
+            <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-muted">Top supplier candidates</p>
+            {(summary.candidates ?? 0) > run.candidates.length ? (
+              <p className="mb-2 text-xs text-muted">Showing the top {run.candidates.length} of {summary.candidates} supplier candidates, ranked by match confidence and evidence. <Link href="?allResearchCandidates=1#supplier-research" className="text-accent hover:underline">Show all candidates</Link></p>
+            ) : null}
             {run.candidates.length === 0 ? (
               <p className="text-xs text-muted">
                 No candidate has been qualified yet. Raw search results are not supplier counts, and this does not prove
@@ -213,7 +246,7 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone }: { itemId:
                     ? (parsedContacts as Array<{ type: string; value: string; sourceUrl: string }>)
                     : [];
                   return (
-                    <details key={candidate.id} className="rounded-card border border-line px-3 py-2">
+                    <details key={candidate.id} id={"research-supplier-" + candidate.id} className="rounded-card border border-line px-3 py-2">
                       <summary className="cursor-pointer list-none">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div>

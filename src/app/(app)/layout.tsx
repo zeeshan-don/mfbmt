@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { requireUser } from "@/lib/auth";
+import { canViewPlatformCosts, requireUser } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { SideNav, MobileNav } from "@/components/nav";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -68,7 +68,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
           </span>
           <span className="mt-1 block text-[10px] text-muted">Workspace: {user.organizationSlug}</span>
         </Link>
-        <SideNav role={user.role} isDemo={isDemoMode} />
+        <SideNav role={user.role} isDemo={isDemoMode} platformAdmin={canViewPlatformCosts(user)} />
         <div className="mt-auto space-y-2 px-2 pt-6">
           {isDemoMode ? <Badge tone="warn">Demo mode — sample data</Badge> : null}
           <p className="text-[11px] leading-relaxed text-muted">
@@ -84,7 +84,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
               <Link href="/" className="max-w-[9rem] shrink-0 truncate text-[11px] font-semibold uppercase tracking-[0.16em] text-accent">
                 {organization?.name ?? "Procurement"}
               </Link>
-              <MobileNav role={user.role} isDemo={isDemoMode} />
+              <MobileNav role={user.role} isDemo={isDemoMode} platformAdmin={canViewPlatformCosts(user)} />
             </div>
             <div className="hidden items-center gap-2 text-xs text-muted lg:flex">
               <SystemStatus worker={worker} timeZone={user.organizationTimezone} />

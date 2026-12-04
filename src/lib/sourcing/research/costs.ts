@@ -353,22 +353,22 @@ export async function reserveResearchOperation(input: {
     });
     const { daily, monthly } = starts(now);
     if (priced.covered) {
+      // Aggregate the ledger in PostgreSQL. Each window returns at most two
+      // rows even as the organization processes more enquiries.
+      function committedByStatus(window: Prisma.ResearchCostReservationWhereInput) {
+        return tx.researchCostReservation.groupBy({
+          by: ["status"],
+          where: { ...window, monetaryCovered: true, status: { in: ["RESERVED", "SETTLED"] } },
+          _sum: { reservedCostAed: true, actualCostAed: true },
+        });
+      }
       const [runSpent, dailySpent, monthlySpent] = await Promise.all([
-        tx.researchCostReservation.findMany({
-          where: { runId: run.id, monetaryCovered: true, status: { in: ["RESERVED", "SETTLED"] } },
-          select: { status: true, reservedCostAed: true, actualCostAed: true },
-        }),
-        tx.researchCostReservation.findMany({
-          where: { organizationId: run.organizationId, monetaryCovered: true, status: { in: ["RESERVED", "SETTLED"] }, createdAt: { gte: daily } },
-          select: { status: true, reservedCostAed: true, actualCostAed: true },
-        }),
-        tx.researchCostReservation.findMany({
-          where: { organizationId: run.organizationId, monetaryCovered: true, status: { in: ["RESERVED", "SETTLED"] }, createdAt: { gte: monthly } },
-          select: { status: true, reservedCostAed: true, actualCostAed: true },
-        }),
+        committedByStatus({ runId: run.id }),
+        committedByStatus({ organizationId: run.organizationId, createdAt: { gte: daily } }),
+        committedByStatus({ organizationId: run.organizationId, createdAt: { gte: monthly } }),
       ]);
-      const committedCost = (rows: Array<{ status: string; reservedCostAed: Prisma.Decimal; actualCostAed: Prisma.Decimal | null }>) =>
-        money(rows.reduce((sum, row) => sum + (row.status === "RESERVED" ? numberValue(row.reservedCostAed) : numberValue(row.actualCostAed)), 0));
+      const committedCost = (rows: typeof runSpent) => money(rows.reduce((sum, row) =>
+        sum + numberValue(row.status === "RESERVED" ? row._sum.reservedCostAed : row._sum.actualCostAed), 0));
       const dailyLimit = policy.dailyAed;
       const monthlyLimit = policy.monthlyAed;
       const amount = priced.knownEstimateAed;

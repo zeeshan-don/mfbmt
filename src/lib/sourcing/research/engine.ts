@@ -21,6 +21,7 @@ import {
   ResearchPlanSchema,
   type ResearchEvidenceClaim,
   type ResearchPlan,
+  type ResearchQualification,
   type ResearchQuery,
   type ResearchRunOptions,
   type ResearchStatus,
@@ -37,6 +38,7 @@ import {
   augmentPlanWithAi,
   buildResearchPlan,
   planFollowUpQueries,
+  planWiderDiscovery,
   type FollowUpGap,
   type PlannerItem,
 } from "./planner";
@@ -52,6 +54,9 @@ import {
   type ResearchEvidenceRecord,
 } from "./qualification";
 
+
+export const MIN_RESEARCH_MATCHES = 15;
+export const RESEARCH_SHORTLIST_SIZE = 20;
 
 export type DeepResearchResult = {
   runId: string | null;
@@ -596,11 +601,12 @@ async function processDeepResearchRun(
     .catch(() => undefined);
 
   try {
-    // Optional semantic planning pass. It may add queries; it cannot remove the
-    // deterministic ones or exceed the run budget.
-    if (plan.source === "DETERMINISTIC" && canUseAi(run, state, limits, 1)) {
+    // Only sparse late rounds pay for semantic query planning.
+    let aiFollowUpQueries: ResearchQuery[] = [];
+    const augmentIfSparse = async () => {
+      if (plan.source !== "DETERMINISTIC" || !canUseAi({ ...run, aiCalls: state.aiCalls }, state, limits)) return;
       const augmented = await augmentPlanWithAi(plan, {
-        maxAdditional: Math.min(8, limits.maxQueries - plan.queries.length),
+        maxAdditional: Math.min(3, limits.maxQueries - executed.size - 3),
         enquiryId: run.enquiryId,
         researchBudget: {
           runId,
@@ -618,6 +624,7 @@ async function processDeepResearchRun(
       });
       if (augmented.queries.length > plan.queries.length) {
         const added = augmented.queries.length - plan.queries.length;
+        aiFollowUpQueries = augmented.queries.filter((query) => !plan.queries.some((existing) => existing.query === query.query));
         plan = augmented;
         await db.researchRun.update({
           where: { id: runId },
@@ -641,7 +648,7 @@ async function processDeepResearchRun(
           },
         });
       }
-    }
+    };
 
     const existingQueries = await db.researchQuery.findMany({ where: { runId } });
     const executed = new Set(existingQueries.map((entry) => entry.query.trim().toLowerCase()));
@@ -702,23 +709,19 @@ async function processDeepResearchRun(
       }
     }
 
+    const plannerItem = itemAsPlanner(item);
     const totalPagesSoFar = existingPages.length;
     let pagesFetched = totalPagesSoFar;
-    const initialQueriesRemain = plan.queries.some((query) => !executed.has(query.query.toLowerCase()));
-    const startRound = initialQueriesRemain || existingQueries.length === 0 ? 1 : Math.max(2, run.iteration);
+    const initialRoundCap = limits.maxRounds === 1 ? limits.maxQueries : Math.min(8, Math.max(1, Math.floor(limits.maxQueries * 0.7)));
+    const initialQueriesRemain = plan.queries.slice(0, initialRoundCap).some((query) => !executed.has(query.query.toLowerCase()));
+    const startRound = existingQueries.length === 0 || (run.iteration < 2 && initialQueriesRemain) ? 1 : Math.max(2, run.iteration);
     let followUpQueries: ResearchQuery[] = [];
     if (startRound > 1) {
       // The previous worker stopped after its first round. Rebuild the evidence
       // gaps from saved candidates before continuing, so follow-ups are not lost
       // just because the in-memory list of gaps did not survive the interruption.
       const savedQualification = await refreshCandidateQualifications(runId, item, plan);
-      followUpQueries = planFollowUpQueries({
-        item: itemAsPlanner(item),
-        plan,
-        gaps: buildEvidenceGaps(savedQualification, plan),
-        existingQueries: [...executed],
-        iteration: startRound,
-      });
+      followUpQueries = planNextRound(savedQualification, plan, startRound);
       if (
         webSearchEnabled &&
         resumableTargets.length > 0 &&
@@ -740,12 +743,24 @@ async function processDeepResearchRun(
           pagesFetched,
         });
         pagesFetched = resumedPages.pagesFetched;
+        resumableTargets.splice(0, resumableTargets.length, ...resumedPages.pending);
         state.budgetStopped = state.budgetStopped || resumedPages.budgetStopped;
         if (await isCancelled(runId)) return summarizeRun(runId);
-        await refreshCandidateQualifications(runId, item, plan);
+        followUpQueries = planNextRound(await refreshCandidateQualifications(runId, item, plan), plan, startRound);
       }
     }
+    function planNextRound(candidates: Awaited<ReturnType<typeof refreshCandidateQualifications>>, currentPlan: ResearchPlan, iteration: number) {
+      const gaps = planFollowUpQueries({ item: plannerItem, plan: currentPlan, gaps: buildEvidenceGaps(candidates, currentPlan), existingQueries: [...executed], iteration });
+      const remaining = currentPlan.queries.filter((query) => !executed.has(query.query.toLowerCase()));
+      const needsMore = summarizeCandidates(candidates).suppliersWithEvidence < MIN_RESEARCH_MATCHES;
+      const wider = needsMore ? planWiderDiscovery(plannerItem, currentPlan, [...executed, ...remaining.map((query) => query.query)]) : [];
+      const first = needsMore ? [...gaps.slice(0, 2), ...wider.slice(0, 3)] : gaps;
+      const ordered = [...first, ...aiFollowUpQueries, ...remaining, ...wider, ...gaps];
+      return [...new Map(ordered.map((query) => [query.query.toLowerCase(), query])).values()];
+    }
+
     let consecutiveEmptyRounds = 0;
+    let stopReason = "The configured search rounds finished.";
 
     const adapters = getSearchAdapters();
     const searchContext: AdapterContext = {
@@ -775,8 +790,8 @@ async function processDeepResearchRun(
       }
       const remainingQueryBudget = Math.max(0, limits.maxQueries - executed.size);
       if (remainingQueryBudget === 0) {
-        state.budgetStopped = true;
-        await emitEvent(runId, "SEARCHING", "Query budget reached; stopping before another round.", round, {
+        stopReason = "The configured query limit was reached.";
+        await emitEvent(runId, "SEARCHING", "Query limit reached; stopping before another round.", round, {
           executed: executed.size,
           maxQueries: limits.maxQueries,
         }, "WARN");
@@ -786,13 +801,15 @@ async function processDeepResearchRun(
       // Reserve part of the query budget for evidence-gap follow-ups. Otherwise
       // an exhaustive first round can consume the cap and make the workflow
       // indistinguishable from a one-shot search.
-      const initialRoundCap = Math.max(1, Math.floor(limits.maxQueries * 0.7));
-      const roundBudget = round === 1 ? Math.min(remainingQueryBudget, initialRoundCap) : remainingQueryBudget;
+      const roundBudget = Math.min(remainingQueryBudget, round === 1 ? initialRoundCap : round < limits.maxRounds ? 6 : remainingQueryBudget);
       const roundQueries =
         round === 1
-          ? plan.queries.filter((query) => !executed.has(query.query.toLowerCase())).slice(0, roundBudget)
+          ? plan.queries.slice(0, initialRoundCap).filter((query) => !executed.has(query.query.toLowerCase())).slice(0, roundBudget)
           : followUpQueries.filter((query) => !executed.has(query.query.toLowerCase())).slice(0, roundBudget);
-      if (roundQueries.length === 0) break;
+      if (roundQueries.length === 0) {
+        stopReason = "No unused discovery or evidence query remained.";
+        break;
+      }
 
       await db.researchRun.update({
         where: { id: runId },
@@ -807,7 +824,7 @@ async function processDeepResearchRun(
         context: searchContext,
         adapters,
         webSearchEnabled,
-        concurrency: 2,
+        concurrency: 3,
       });
       for (const query of roundQueries) {
         executed.add(query.query.toLowerCase());
@@ -900,6 +917,7 @@ async function processDeepResearchRun(
           plan,
           item,
           limits,
+          pageLimit: round === limits.maxRounds || executed.size >= limits.maxQueries ? limits.maxUrls : Math.max(1, Math.floor(limits.maxUrls * (round === 1 ? 0.65 : 0.85))),
           pageSeen,
           domainAttempts,
           evidenceSeen,
@@ -908,6 +926,7 @@ async function processDeepResearchRun(
           pagesFetched,
         });
         pagesFetched = result.pagesFetched;
+        resumableTargets.splice(0, resumableTargets.length, ...result.pending);
         state.budgetStopped = state.budgetStopped || result.budgetStopped;
       }
 
@@ -928,6 +947,10 @@ async function processDeepResearchRun(
       else consecutiveEmptyRounds = 0;
 
       if (state.budgetStopped) break;
+      if (!webSearchEnabled) {
+        stopReason = "Public web search is disabled in this workspace.";
+        break;
+      }
 
       // Stopping is decided by measured coverage, not by a small candidate
       // count. The owner can still request another pass later.
@@ -954,18 +977,17 @@ async function processDeepResearchRun(
       };
       const decision = evaluateResearchStop(snapshot);
       await emitEvent(runId, "ANALYZING", decision.reason, round, { ...snapshot, decision: decision.stop });
-      if (decision.stop) break;
+      if (decision.stop) {
+        stopReason = decision.reason;
+        break;
+      }
 
       if (round < limits.maxRounds) {
         const gaps = buildEvidenceGaps(qualified, plan);
-        followUpQueries = planFollowUpQueries({
-          item: itemAsPlanner(item),
-          plan,
-          gaps,
-          existingQueries: [...executed],
-          iteration: round + 1,
-        });
+        if (round === 2 && summary.suppliersWithEvidence < MIN_RESEARCH_MATCHES && limits.maxQueries - executed.size >= 5) await augmentIfSparse();
+        followUpQueries = planNextRound(qualified, plan, round + 1);
         if (followUpQueries.length === 0) {
+          stopReason = "No unused discovery or evidence query remained.";
           if (consecutiveEmptyRounds > 0) {
             await emitEvent(runId, "FOLLOW_UP", "No meaningful follow-up query remains.", round, summary);
           }
@@ -1014,7 +1036,19 @@ async function processDeepResearchRun(
         : noCandidates || operationalProblem
           ? "PARTIAL"
           : "COMPLETED";
+    const shortlist = finalCandidates
+      .filter((candidate) => ["EXACT", "COMPATIBLE"].includes(candidate.matchStatus) && candidate.status !== "IRRELEVANT")
+      .sort((a, b) => b.confidence - a.confidence || b.evidenceCount - a.evidenceCount || a.canonicalName.localeCompare(b.canonicalName))
+      .slice(0, RESEARCH_SHORTLIST_SIZE)
+      .map(({ id, canonicalName, country, website, matchStatus, evidenceCount, matchJson, contactJson }) => ({
+        id, canonicalName, country, website, matchStatus, evidenceCount,
+        qualification: parseJson<Partial<ResearchQualification>>(matchJson, {}),
+        contacts: parseJson<unknown[]>(contactJson, []),
+      }));
     const report = {
+      shortlist,
+      coverageTarget: { min: MIN_RESEARCH_MATCHES, max: RESEARCH_SHORTLIST_SIZE, reached: shortlist.length >= MIN_RESEARCH_MATCHES },
+      stopReason: state.budgetStopped ? state.budgetStopReason ?? "The configured provider budget stopped the search." : stopReason,
       product: plan.product,
       status,
       summary,
@@ -1244,28 +1278,37 @@ async function investigateTargets(input: {
   plan: ResearchPlan;
   item: NonNullable<Awaited<ReturnType<typeof db.enquiryItem.findUnique>>> & { enquiry: { deliveryLocation: string | null; requestedDeliveryTimeframe: string | null; urgency: string | null } };
   limits: Awaited<ReturnType<typeof getResearchLimits>>;
+  pageLimit?: number;
   pageSeen: Set<string>;
   domainAttempts: Map<string, number>;
   evidenceSeen: Set<string>;
   candidatesByKey: Map<string, { id: string; candidateKey: string; canonicalName: string; domain: string | null; website: string | null; description: string | null; classification: string | null; country: string | null; city: string | null; contactJson: string; productCategoriesJson: string; capabilitiesJson: string; certificationsJson: string; aliasesJson: string; branchesJson: string; matchStatus: string; matchJson: string; confidence: number; evidenceCount: number; pageCount: number; supplierId: string | null; status: string }>;
   state: RunState;
   pagesFetched: number;
-}): Promise<{ pagesFetched: number; budgetStopped: boolean }> {
-  const pending = [...input.targets].sort((a, b) => b.score - a.score);
+}): Promise<{ pagesFetched: number; budgetStopped: boolean; pending: typeof input.targets }> {
+  const ceiling = input.pageLimit ?? input.limits.maxUrls;
+  const scored = [...input.targets].sort((a, b) => b.score - a.score);
+  const firstTargets = new Map<string, (typeof scored)[number]>();
+  for (const target of scored) {
+    const url = normalizedSourceUrl(target.url);
+    if (!url || input.pageSeen.has(url) || firstTargets.has(target.key)) continue;
+    firstTargets.set(target.key, target);
+  }
+  const pending = [...firstTargets.values(), ...scored.filter((target) => firstTargets.get(target.key) !== target)];
   let pagesFetched = input.pagesFetched;
   let budgetStopped = false;
   // Reserve AI calls per page before concurrent work starts, so a batch cannot
   // exceed maxAiCalls simply because several pages fan out at once.
   let aiSlots = Math.max(0, input.limits.maxAiCalls - input.state.aiCalls);
 
-  while (pending.length > 0 && pagesFetched < input.limits.maxUrls) {
+  while (pending.length > 0 && pagesFetched < ceiling) {
     if (await isCancelled(input.runId)) break;
     if (input.state.budgetStopped) {
       budgetStopped = true;
       break;
     }
     const batch: Array<{ url: string; key: string }> = [];
-    while (batch.length < input.limits.maxConcurrentPages && pending.length > 0 && pagesFetched < input.limits.maxUrls) {
+    while (batch.length < input.limits.maxConcurrentPages && pending.length > 0 && pagesFetched + batch.length < ceiling) {
       const target = pending.shift();
       if (!target) break;
       const normalized = normalizedSourceUrl(target.url);
@@ -1290,7 +1333,7 @@ async function investigateTargets(input: {
         provider: "public-web",
         components: [{ billingUnit: "REQUEST", units: 1 }],
       });
-      if (!pageReservation.allowed) return { target, result: null, budgetStopped: true };
+      if (!pageReservation.allowed) return { target, result: null, budgetStopped: true, budgetReason: pageReservation.reason };
       const aiAllowed =
         aiSlots > 0 &&
         canUseAi(
@@ -1331,6 +1374,7 @@ async function investigateTargets(input: {
       if (!entry) continue;
       if (entry.budgetStopped || !entry.result) {
         budgetStopped = true;
+        input.state.budgetStopReason ??= entry.budgetReason ?? null;
         continue;
       }
       pagesFetched += 1;
@@ -1405,7 +1449,7 @@ async function investigateTargets(input: {
     if (budgetStopped) break;
   }
 
-  return { pagesFetched, budgetStopped };
+  return { pagesFetched, budgetStopped, pending };
 }
 
 async function persistPage(runId: string, candidateKeyValue: string, result: InvestigatedPage): Promise<{ id: string }> {
@@ -1519,14 +1563,16 @@ async function refreshCandidateQualifications(
     evidenceByCandidate.set(claim.candidateId, list);
   }
 
-  const output: Array<{ id: string; matchStatus: string; missingAttributes: string[]; domain: string | null; canonicalName: string }> = [];
-  for (const candidate of candidates) {
+  const pagesByCandidate = new Map<string, typeof pages>();
+  for (const page of pages) {
+    if (!page.candidateKey || !["PRODUCT", "CATALOGUE", "CERTIFICATION", "LOCATION"].includes(page.pageType)) continue;
+    const related = pagesByCandidate.get(page.candidateKey) ?? [];
+    related.push(page);
+    pagesByCandidate.set(page.candidateKey, related);
+  }
+  return mapLimit(candidates, 4, async (candidate) => {
     const claims = evidenceByCandidate.get(candidate.id) ?? [];
-    const pageEvidence = pages.filter(
-      (page) =>
-        page.candidateKey === candidate.candidateKey &&
-        ["PRODUCT", "CATALOGUE", "CERTIFICATION", "LOCATION"].includes(page.pageType),
-    );
+    const pageEvidence = pagesByCandidate.get(candidate.candidateKey) ?? [];
     const familyTerms = plan.product.commonTerminology;
     const hasFamilyEvidence =
       pageEvidence.some((page) => {
@@ -1556,25 +1602,24 @@ async function refreshCandidateQualifications(
       hasFamilyEvidence,
       equivalences,
     });
-    await db.researchCandidate.update({
-      where: { id: candidate.id },
-      data: {
-        matchStatus: qualification.status,
-        matchJson: stringifyJson(qualification),
-        confidence: qualification.confidence,
-        evidenceCount: claims.length,
-        pageCount: pageEvidence.length,
-      },
-    });
-    output.push({
+    const data = {
+      matchStatus: qualification.status,
+      matchJson: stringifyJson(qualification),
+      confidence: qualification.confidence,
+      evidenceCount: claims.length,
+      pageCount: pageEvidence.length,
+    };
+    if (Object.entries(data).some(([field, value]) => candidate[field as keyof typeof data] !== value)) {
+      await db.researchCandidate.update({ where: { id: candidate.id }, data });
+    }
+    return {
       id: candidate.id,
       matchStatus: qualification.status,
       missingAttributes: qualification.missingAttributes.map((entry) => entry.label),
       domain: candidate.domain,
       canonicalName: candidate.canonicalName,
-    });
-  }
-  return output;
+    };
+  });
 }
 
 function buildEvidenceGaps(
@@ -1679,21 +1724,22 @@ export function evaluateResearchStop(input: ResearchCoverageSnapshot): { stop: b
   const categoryCoverage =
     input.plannedCategories > 0 ? input.executedCategories / input.plannedCategories : 1;
   const shortlist =
-    input.exact + input.compatible >= 3 &&
+    input.exact + input.compatible >= MIN_RESEARCH_MATCHES &&
     input.distinctDomains >= 4 &&
     categoryCoverage >= 0.8 &&
     input.providersOk >= Math.min(2, input.providersConfigured);
 
-  if (shortlist && input.priceEvidence >= 1) {
+  if (shortlist && (input.priceEvidence >= 1 || input.exact + input.compatible >= RESEARCH_SHORTLIST_SIZE || input.round >= 2)) {
     return {
       stop: true,
-      reason: `Coverage target reached: ${input.exact + input.compatible} qualified suppliers across ${input.distinctDomains} domains, ${Math.round(categoryCoverage * 100)}% of planned query categories and published price evidence.`,
+      reason: `Coverage target reached: ${input.exact + input.compatible} qualified suppliers across ${input.distinctDomains} domains, ${Math.round(categoryCoverage * 100)}% of planned query categories.`,
     };
   }
   if (
     categoryCoverage >= 1 &&
     input.providersOk >= input.providersConfigured &&
-    input.consecutiveLowYieldRounds >= 2
+    input.consecutiveLowYieldRounds >= 2 &&
+    (input.exact + input.compatible >= MIN_RESEARCH_MATCHES || input.round >= input.maxRounds)
   ) {
     return {
       stop: true,

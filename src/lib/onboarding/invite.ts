@@ -1,5 +1,4 @@
 import { rawDb } from "../db-base";
-import { db } from "../db";
 import { hashPassword } from "../auth";
 import { passwordProblem } from "../account";
 import { sha256, randomToken } from "../crypto";
@@ -55,53 +54,50 @@ export async function createOwnerInvitation(input: {
       ? await rawDb.organization.findUnique({ where: { slug: input.organizationSlug.trim().toLowerCase() } })
       : null;
   if (!organization) return { ok: false, error: "The organization was not found. Pass an explicit organization slug." };
-  if (organization.status !== "ACTIVE") {
-    return { ok: false, error: `Organization ${organization.slug} is ${organization.status}, not active.` };
-  }
+  return rawDb.$transaction(async (tx) => {
+    const [current] = await tx.$queryRaw<Array<{ status: string }>>`SELECT status FROM "Organization" WHERE id = ${organization.id} FOR UPDATE`;
+    if (current?.status !== "ACTIVE") return { ok: false as const, error: "This workspace is not active." };
 
-  // The email is unique per organization, not globally. An address that belongs
-  // to another tenant must never be silently reused or moved.
-  const existingUsers = await rawDb.user.findMany({
-    where: { email },
-    select: { id: true, organizationId: true, role: true, organization: { select: { slug: true } } },
-  });
-  const inThisOrganization = existingUsers.find((user) => user.organizationId === organization.id);
-  if (inThisOrganization) {
-    return {
-      ok: false,
-      error: `This email already has an account in ${organization.slug}. Use the password-reset flow instead of an owner invitation.`,
-    };
-  }
-  const inAnotherOrganization = existingUsers.find((user) => user.organizationId !== organization.id);
-  if (inAnotherOrganization) {
-    return {
-      ok: false,
-      error:
-        `This email already belongs to another workspace (${inAnotherOrganization.organization.slug}). ` +
-        "Do not reuse an existing account across tenants; use a different address.",
-    };
-  }
-
-  const existingOwner = await rawDb.user.findFirst({
-    where: { organizationId: organization.id, role: "OWNER" },
-    select: { email: true },
-  });
-  if (existingOwner) {
-    return {
-      ok: false,
-      error: `An owner already exists in ${organization.slug} (${existingOwner.email}). Invitations never reset an existing owner.`,
-    };
-  }
-
-  const token = randomToken(32);
-  const expiresAt = new Date(Date.now() + INVITATION_TTL_HOURS * 60 * 60 * 1000);
-
-  return runWithTenant({ organizationId: organization.id, source: "internal" }, async () => {
-    // Remove only unused, expired invitations for the same address in this tenant.
-    await db.ownerInvitation.deleteMany({
-      where: { email, usedAt: null, expiresAt: { lt: new Date() } },
+    // The email is unique per organization, not globally. An address that belongs
+    // to another tenant must never be silently reused or moved.
+    const existingUsers = await tx.user.findMany({
+      where: { email },
+      select: { id: true, organizationId: true, role: true, organization: { select: { slug: true } } },
     });
-    const invitation = await db.ownerInvitation.create({
+    const inThisOrganization = existingUsers.find((user) => user.organizationId === organization.id);
+    if (inThisOrganization) {
+      return {
+        ok: false as const,
+        error: `This email already has an account in ${organization.slug}. Use the password-reset flow instead of an owner invitation.`,
+      };
+    }
+    const inAnotherOrganization = existingUsers.find((user) => user.organizationId !== organization.id);
+    if (inAnotherOrganization) {
+      return {
+        ok: false as const,
+        error:
+          `This email already belongs to another workspace (${inAnotherOrganization.organization.slug}). ` +
+          "Do not reuse an existing account across tenants; use a different address.",
+      };
+    }
+
+    const existingOwner = await tx.user.findFirst({
+      where: { organizationId: organization.id, role: "OWNER" },
+      select: { email: true },
+    });
+    if (existingOwner) {
+      return {
+        ok: false as const,
+        error: `An owner already exists in ${organization.slug} (${existingOwner.email}). Invitations never reset an existing owner.`,
+      };
+    }
+
+    const token = randomToken(32);
+    const expiresAt = new Date(Date.now() + INVITATION_TTL_HOURS * 60 * 60 * 1000);
+
+    // Replacement links invalidate earlier unused owner invitations for this workspace.
+    await tx.ownerInvitation.deleteMany({ where: { organizationId: organization.id, role: "OWNER", usedAt: null } });
+    const invitation = await tx.ownerInvitation.create({
       data: {
         organizationId: organization.id,
         email,
@@ -112,12 +108,15 @@ export async function createOwnerInvitation(input: {
         createdByLabel: input.createdByLabel ?? "provisioning",
       },
     });
-    await writeAudit({
-      action: "auth.owner_invitation_created",
-      entityType: "OwnerInvitation",
-      entityId: invitation.id,
-      actorLabel: input.createdByLabel ?? "provisioning",
-      meta: { email, organizationSlug: organization.slug, expiresAt: expiresAt.toISOString() },
+    await tx.auditLog.create({
+      data: {
+        organizationId: organization.id,
+        action: "auth.owner_invitation_created",
+        entityType: "OwnerInvitation",
+        entityId: invitation.id,
+        actorLabel: input.createdByLabel ?? "provisioning",
+        metaJson: JSON.stringify({ email, organizationSlug: organization.slug, expiresAt: expiresAt.toISOString() }),
+      },
     });
     return {
       ok: true as const,
@@ -130,6 +129,8 @@ export async function createOwnerInvitation(input: {
     };
   });
 }
+
+class InvitationProblem extends Error {}
 
 export type AcceptInvitationResult = { ok: true; userId: string } | { ok: false; error: string };
 
@@ -167,12 +168,17 @@ export async function acceptOwnerInvitation(input: {
 
   return runWithTenant({ organizationId: invitation.organizationId, source: "internal" }, async () => {
     const passwordHash = await hashPassword(input.password);
-    const user = await db.$transaction(async (tx) => {
+    const user = await rawDb.$transaction(async (tx) => {
+      const [current] = await tx.$queryRaw<Array<{ status: string }>>`SELECT status FROM "Organization" WHERE id = ${organization.id} FOR UPDATE`;
+      if (current?.status !== "ACTIVE") throw new InvitationProblem("This workspace is not active. Contact the platform administrator.");
+      if (invitation.role === "OWNER" && await tx.user.findFirst({ where: { organizationId: organization.id, role: "OWNER" }, select: { id: true } })) {
+        throw new InvitationProblem("An owner already exists in this workspace.");
+      }
       const claimed = await tx.ownerInvitation.updateMany({
         where: { id: invitation.id, usedAt: null, expiresAt: { gt: new Date() } },
         data: { usedAt: new Date() },
       });
-      if (claimed.count === 0) throw new Error("This invitation was already used or has expired.");
+      if (claimed.count === 0) throw new InvitationProblem("This invitation was replaced, used or has expired.");
       return tx.user.create({
         data: {
           organizationId: invitation.organizationId,
@@ -198,7 +204,7 @@ export async function acceptOwnerInvitation(input: {
     return { ok: true as const, userId: user.id };
   }).catch((error) => ({
     ok: false as const,
-    error: error instanceof Error ? error.message : "The invitation could not be accepted.",
+    error: error instanceof InvitationProblem ? error.message : "The invitation could not be accepted. Try again or contact the platform administrator.",
   }));
 }
 

@@ -106,6 +106,18 @@ describe("secure OGS owner onboarding", () => {
     if (!invitation.ok) expect(invitation.error).toMatch(/already exists|never reset/i);
   });
 
+  it("replaces outstanding owner invitations when reissued for a different address", async () => {
+    const organization = await makeOrganization("replace");
+    const original = await createOwnerInvitation({ organizationId: organization.id, email: "first-" + randomUUID() + "@example.com", name: "First Owner" });
+    const replacement = await createOwnerInvitation({ organizationId: organization.id, email: "second-" + randomUUID() + "@example.com", name: "Second Owner" });
+    if (!original.ok || !replacement.ok) throw new Error("Could not issue owner invitations for the fixture.");
+
+    const password = "Str0ng-Owner-Pass-2026";
+    expect(await acceptOwnerInvitation({ token: original.token, password })).toMatchObject({ ok: false });
+    expect(await acceptOwnerInvitation({ token: replacement.token, password })).toMatchObject({ ok: true });
+    expect(await rawDb.user.count({ where: { organizationId: organization.id, role: "OWNER" } })).toBe(1);
+  });
+
   it("rejects an expired invitation", async () => {
     const organization = await makeOrganization("expired");
     const email = `invite-fixture-${randomUUID()}@example.com`;

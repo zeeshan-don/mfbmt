@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { authorizeOwner } from "@/lib/auth";
+import { authorizePlatformAdmin } from "@/lib/auth";
 import { integrationKeys, type IntegrationKey } from "@/lib/constants";
 import { getIntegrationDiagnostics, runIntegrationDiagnostic } from "@/lib/integrations/diagnostics";
 import { storageReadiness } from "@/lib/storage";
@@ -15,8 +15,8 @@ export const dynamic = "force-dynamic";
  * contains credentials.
  */
 export async function GET() {
-  const user = await authorizeOwner();
-  if (!user) return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+  const user = await authorizePlatformAdmin();
+  if (!user) return new NextResponse("Not found", { status: 404 });
 
   return NextResponse.json(
     {
@@ -29,8 +29,8 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
-  const user = await authorizeOwner();
-  if (!user) return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+  const user = await authorizePlatformAdmin();
+  if (!user) return new NextResponse("Not found", { status: 404 });
 
   const body = (await request.json().catch(() => ({}))) as { key?: string };
   const key = String(body.key ?? "") as IntegrationKey;

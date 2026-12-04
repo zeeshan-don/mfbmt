@@ -6,8 +6,7 @@ const SETTINGS_KEY = "sourcing.deepResearch.limits";
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
   const parsed = typeof value === "number" ? value : Number(value);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.min(max, Math.max(min, Math.round(parsed)));
+  return Math.min(max, Math.max(min, Math.round(Number.isFinite(parsed) ? parsed : fallback)));
 }
 
 export const DEFAULT_RESEARCH_LIMITS: ResearchLimits = {
@@ -38,7 +37,7 @@ export async function getResearchLimits(overrides: Partial<ResearchLimits> = {})
   const definedOverrides = Object.fromEntries(
     Object.entries(overrides).filter(([, value]) => value !== undefined),
   ) as Partial<ResearchLimits>;
-  const merged = { ...DEFAULT_RESEARCH_LIMITS, ...stored, ...definedOverrides };
+  const merged = { ...stored, ...definedOverrides };
   // A zero/invalid environment value must not turn a production run into an
   // unlimited spend. The finite product default remains in force until the
   // owner configures a different positive ceiling.

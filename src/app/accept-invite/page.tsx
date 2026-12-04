@@ -18,7 +18,7 @@ export default async function AcceptInvitePage({
   searchParams: Promise<{ token?: string; error?: string }>;
 }) {
   const flags = await searchParams;
-  const token = flags.token ?? "";
+  const token = typeof flags.token === "string" ? flags.token : "";
   const preview = token ? await invitationPreview(token) : null;
   const expired = preview ? preview.expiresAt.getTime() < Date.now() : false;
 
@@ -52,7 +52,7 @@ export default async function AcceptInvitePage({
             <Notice tone="warn" title="This invitation was already used">
               Sign in with the password you chose, or use the password-reset link if you need a new one.
             </Notice>
-            <Link href="/login" className="text-xs text-accent hover:underline">
+            <Link href={{ pathname: "/login", query: { workspace: preview.organizationSlug } }} className="text-xs text-accent hover:underline">
               Back to sign in
             </Link>
           </div>

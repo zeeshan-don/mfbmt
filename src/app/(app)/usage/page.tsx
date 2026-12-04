@@ -1,4 +1,4 @@
-import { requireOwner } from "@/lib/auth";
+import { requirePlatformAdmin } from "@/lib/auth";
 import { getMonthlyUsage } from "@/lib/usage";
 import { getOrgLimits, aiBudgetStatus, enquiryAllowanceStatus } from "@/lib/limits";
 import { Badge, Card, CardHeader, PageHeader, Notice } from "@/components/ui";
@@ -11,7 +11,7 @@ function money(value: number | null, currency = "AED") {
 }
 
 export default async function UsagePage({ searchParams }: { searchParams: Promise<{ month?: string }> }) {
-  await requireOwner();
+  await requirePlatformAdmin();
   const { month } = await searchParams;
   const [usage, limits, budget, allowance] = await Promise.all([
     getMonthlyUsage(month),

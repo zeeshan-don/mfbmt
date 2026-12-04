@@ -8,11 +8,12 @@ import { Button, Notice, inputClass } from "@/components/ui";
 export default async function LoginPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; workspace?: string }>;
+  searchParams: Promise<{ error?: string; workspace?: string; org?: string; invited?: string }>;
 }) {
   const user = await getCurrentUser();
   if (user) redirect("/");
-  const { error, workspace } = await searchParams;
+  const { error, invited, workspace: selected, org } = await searchParams;
+  const workspace = typeof selected === "string" ? selected : typeof org === "string" ? org : undefined;
   const organization = workspace
     ? await db.organization.findUnique({ where: { slug: workspace.trim().toLowerCase() } })
     : null;
@@ -31,6 +32,8 @@ export default async function LoginPage({
         </div>
 
         <form action={loginAction} className="panel space-y-4 p-5 shadow-panel">
+          {invited === "1" ? <input type="hidden" name="invited" value="1" /> : null}
+          {invited === "1" && !error ? <Notice tone="ok">Owner account created. Sign in to set up your workspace.</Notice> : null}
           {error ? (
             <Notice tone="danger" title="Could not sign in">
               {error}

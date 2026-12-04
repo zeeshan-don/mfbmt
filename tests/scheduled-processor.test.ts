@@ -169,7 +169,7 @@ describe("bounded scheduled drain", () => {
     expect(untouched).toMatchObject({ attempts: 0 });
   });
 
-  it("processes due jobs sequentially and stops at the job cap", async () => {
+  it("processes due jobs and stops at the shared job cap", async () => {
     const ids = await enqueuePurge(5);
     const invocationId = newScheduledInvocationId();
 
@@ -215,6 +215,7 @@ describe("bounded scheduled drain", () => {
       invocationId: newScheduledInvocationId(),
       budgetMs: 1_000,
       maxJobs: 10,
+      concurrency: 1,
       now,
       recurring: noRecurring,
     });

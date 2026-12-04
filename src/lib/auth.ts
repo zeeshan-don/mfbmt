@@ -1,7 +1,7 @@
 import bcrypt from "bcryptjs";
 import { writeAudit } from "./audit";
 import { cookies } from "next/headers";
-import { redirect } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { randomBytes, createHash } from "node:crypto";
 import { rawDb } from "./db-base";
 import { PERMISSIONS, type Permission, type Role } from "./constants";
@@ -126,6 +126,22 @@ export async function requirePermission(permission: Permission): Promise<Session
 
 export function can(user: SessionUser, permission: Permission): boolean {
   return user.role === "OWNER" || user.permissions.includes(permission);
+}
+
+/** Deployment-managed grants keyed by immutable account ID. Workspace roles cannot grant this. */
+export function canViewPlatformCosts(user: Pick<SessionUser, "id"> | null): boolean {
+  return Boolean(user && env.PLATFORM_ADMIN_USER_IDS.split(",").some((id) => id.trim() === user.id));
+}
+
+export async function authorizePlatformAdmin(): Promise<SessionUser | null> {
+  const user = await getCurrentUser();
+  return canViewPlatformCosts(user) ? user : null;
+}
+
+export async function requirePlatformAdmin(): Promise<SessionUser> {
+  const user = await authorizePlatformAdmin();
+  if (!user) notFound();
+  return user;
 }
 
 /** Only the owner may see supplier cost, margin and decision controls. */

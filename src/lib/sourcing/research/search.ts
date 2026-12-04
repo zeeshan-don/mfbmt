@@ -89,7 +89,9 @@ export async function executeResearchQueries(input: {
 
   const perQuery = await mapLimit(input.queries, input.concurrency ?? 2, async (query) => {
     const queryHits: ResearchSearchResult[] = [];
-    const country = countryFor(query.location) ?? (countryFor(input.context.request.description) ?? input.country ?? null);
+    const country = query.location === "International"
+      ? null
+      : countryFor(query.location) ?? countryFor(input.context.request.description) ?? input.country ?? null;
     const queryContext: AdapterContext = {
       ...input.context,
       providerStrategy: "AGGREGATE",
@@ -101,6 +103,8 @@ export async function executeResearchQueries(input: {
       language: languageFor(query.query),
     };
     for (const adapter of input.adapters) {
+      const internal = adapter.key === "INTERNAL_SUPPLIERS";
+      if (internal && query !== input.queries[0]) continue;
       if (adapter.key === "PUBLIC_WEB" && !input.webSearchEnabled) {
         queryHits.push({
           query,
@@ -129,7 +133,9 @@ export async function executeResearchQueries(input: {
       }
       try {
         searchRequests += 1;
-        const result = await adapter.search([query.query], queryContext);
+        // Search the tenant catalogue once per round using the planned terms.
+        const searchTerms = internal ? input.queries.map((entry) => entry.query) : [query.query];
+        const result = await adapter.search(searchTerms, queryContext);
         budgetStopped = budgetStopped || Boolean(result.budgetStopped);
         const count = result.candidates.length;
         // An adapter that refused a call before the network request carries

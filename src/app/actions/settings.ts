@@ -4,7 +4,7 @@ import { revalidateOrgPath } from "@/lib/revalidate";
 import { redirect } from "next/navigation";
 import { after } from "next/server";
 import { db } from "@/lib/db";
-import { authorizeOwner, hashPassword } from "@/lib/auth";
+import { authorizeOwner, canViewPlatformCosts, hashPassword, requirePlatformAdmin } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
 import { env } from "@/lib/env";
 import { testWhatsAppConnection } from "@/lib/integrations/whatsapp";
@@ -22,6 +22,7 @@ import { canonicalPhone, parseEmailAddress } from "@/lib/intake/identity";
 import { retryJob } from "@/lib/workflow/jobs";
 import { drainScheduledWork, newScheduledInvocationId } from "@/lib/workflow/scheduled";
 import { getOrgLimits, saveOrgLimits } from "@/lib/limits";
+import { getOnboardingReadiness } from "@/lib/onboarding/readiness";
 import { resolveTimezone } from "@/lib/timezones";
 import { BILLABLE_SERVICES, BILLING_UNITS } from "@/lib/sourcing/research/costs";
 
@@ -58,6 +59,7 @@ export async function testIntegrationAction(formData: FormData) {
   const user = await authorizeOwner();
   if (!user) redirect("/login");
   const key = String(formData.get("key") ?? "");
+  if (["AI_PROVIDER", "WEB_SEARCH", "EXCHANGE_RATE", "STORAGE"].includes(key)) await requirePlatformAdmin();
   let status: string = "NEEDS_ATTENTION";
   let detail = "";
 
@@ -407,7 +409,9 @@ export async function saveLimitsAction(formData: FormData) {
     sourcingMode: formData.get("sourcingMode") === "QUICK" ? "QUICK" : "DEEP",
     maxDraftRfqsPerItem: number("maxDraftRfqsPerItem", current.maxDraftRfqsPerItem),
     webSearchEnabled: formData.get("webSearchEnabled") === "on",
-    monthlyAiBudgetAed: number("monthlyAiBudgetAed", current.monthlyAiBudgetAed),
+    ...(canViewPlatformCosts(user) && formData.has("monthlyAiBudgetAed")
+      ? { monthlyAiBudgetAed: number("monthlyAiBudgetAed", current.monthlyAiBudgetAed) }
+      : {}),
     monthlyEnquiryAllowance: number("monthlyEnquiryAllowance", current.monthlyEnquiryAllowance),
     searchCacheTtlDays: number("searchCacheTtlDays", current.searchCacheTtlDays),
     lowConfidenceSecondPass: formData.get("lowConfidenceSecondPass") === "on",
@@ -427,8 +431,7 @@ export async function saveLimitsAction(formData: FormData) {
 
 /** Saves the organization-owned, all-provider Deep Research budget policy. */
 export async function saveResearchBudgetPolicyAction(formData: FormData) {
-  const user = await authorizeOwner();
-  if (!user) redirect("/login");
+  const user = await requirePlatformAdmin();
   const decimal = (key: string, fallback: number, max: number) => {
     const value = Number(String(formData.get(key) ?? ""));
     return Number.isFinite(value) ? Math.min(max, Math.max(0, value)) : fallback;
@@ -461,8 +464,7 @@ export async function saveResearchBudgetPolicyAction(formData: FormData) {
 
 /** Adds an effective-dated provider rate. A rate without a source note is refused. */
 export async function saveProviderRateCardAction(formData: FormData) {
-  const user = await authorizeOwner();
-  if (!user) redirect("/login");
+  const user = await requirePlatformAdmin();
   const provider = (str(formData.get("provider")) ?? "").toLowerCase();
   const service = String(formData.get("service") ?? "");
   const billingUnit = String(formData.get("billingUnit") ?? "");
@@ -492,8 +494,7 @@ export async function saveProviderRateCardAction(formData: FormData) {
 }
 
 export async function toggleProviderRateCardAction(formData: FormData) {
-  const user = await authorizeOwner();
-  if (!user) redirect("/login");
+  const user = await requirePlatformAdmin();
   const id = String(formData.get("id") ?? "");
   const row = await db.providerRateCard.findUnique({ where: { id } });
   if (row) {
@@ -580,17 +581,20 @@ export async function retryJobAction(formData: FormData) {
 export async function completeOnboardingAction() {
   const user = await authorizeOwner();
   if (!user) redirect("/login");
-  const org = await db.organization.findUnique({ where: { id: user.organizationId } });
-  if (org) {
-    await db.organization.update({ where: { id: org.id }, data: { onboardingCompletedAt: new Date() } });
-  }
+  const { org, canComplete } = await getOnboardingReadiness();
+  if (!org || !canComplete) redirect("/onboarding?incomplete=1");
+  const completed = await db.organization.updateMany({
+    where: { id: org.id, onboardingCompletedAt: null },
+    data: { onboardingCompletedAt: new Date() },
+  });
+  if (!completed.count) redirect("/onboarding");
   await writeAudit({
     actorId: user.id,
     actorLabel: user.name,
     action: "onboarding.completed",
     entityType: "Organization",
-    entityId: org?.id ?? "new",
+    entityId: org.id,
   });
   revalidateOrgPath(user.organizationId, "/onboarding");
-  redirect("/?onboarded=1");
+  redirect("/onboarding");
 }
