@@ -112,11 +112,14 @@ export function parseWhatsAppWebhook(payload: WebhookPayload): {
         });
       }
 
-      const contactName = value.contacts?.[0]?.profile?.name;
+      const contacts = value.contacts ?? [];
       for (const message of value.messages ?? []) {
+        const from = String(message.from ?? "");
+        const contactName =
+          contacts.find((contact) => String(contact?.wa_id ?? "") === from)?.profile?.name ??
+          contacts[0]?.profile?.name;
         const type = String(message.type ?? "unknown");
         const externalId = String(message.id ?? "");
-        const from = String(message.from ?? "");
         if (!externalId || !from) continue;
         const timestampRaw = Number(message.timestamp ?? 0);
         const timestamp = timestampRaw ? new Date(timestampRaw * 1000) : new Date();

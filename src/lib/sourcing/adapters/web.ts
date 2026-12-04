@@ -357,8 +357,16 @@ export const webSearchAdapter: SearchAdapter = {
     // Repeated identical searches (including Deep Research rounds for the same
     // product) are served from the organization search cache instead of hitting
     // the paid provider again.
-    const cacheKey = searchCacheKey(webSearchAdapter.key, queries, { request: context.request as unknown as Record<string, unknown> });
-    const cached = await readSearchCache(cacheKey);
+    const cacheKey = searchCacheKey(webSearchAdapter.key, queries, {
+      request: context.request as unknown as Record<string, unknown>,
+      providerStrategy: context.providerStrategy ?? "FALLBACK",
+      fetchPages: Boolean(context.fetchPages),
+    });
+    // Keep caching out of automated tests so mocked providers do not leak
+    // results between cases, and keep it short-lived so prices/availability
+    // do not go stale.
+    const cachingEnabled = process.env.NODE_ENV !== "test";
+    const cached = cachingEnabled ? await readSearchCache(cacheKey) : null;
     if (cached) {
       return {
         adapter: webSearchAdapter.key,
@@ -582,8 +590,8 @@ export const webSearchAdapter: SearchAdapter = {
           ? uniqueFallbackNotes.join(" ")
           : undefined;
 
-    if (candidates.length > 0 && (status === "OK" || status === "PARTIAL") && !budgetStopped) {
-      await writeSearchCache(cacheKey, candidates, 7).catch(() => undefined);
+    if (cachingEnabled && candidates.length > 0 && (status === "OK" || status === "PARTIAL") && !budgetStopped) {
+      await writeSearchCache(cacheKey, candidates, 1).catch(() => undefined);
     }
 
     return {

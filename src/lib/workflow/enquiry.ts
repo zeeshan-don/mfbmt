@@ -509,7 +509,7 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     return { outcome: "enquiry_created", enquiryId: enquiry.id };
   }
 
-  if (cls === "AVAILABILITY" || cls === "UNCLEAR") {
+  if (cls === "AVAILABILITY" || (cls === "UNCLEAR" && attachmentCount > 0)) {
     const enquiry = await baseForReview(
       cls === "AVAILABILITY"
         ? "This asks about availability rather than asking for a quotation. Confirm if you want to prepare a quotation."

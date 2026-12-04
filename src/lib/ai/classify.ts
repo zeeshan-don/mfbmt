@@ -161,13 +161,23 @@ export function ruleClassify(input: ClassifyInput): ClassificationResult {
     };
   }
 
-  if (productScore > 0 && hasQuantity) {
+  if (productScore > 0 && hasQuantity && rfqScore > 0) {
     return {
       classification: "RFQ",
-      confidence: 0.55,
-      reason: "Products and quantities were mentioned but the request is not explicit.",
+      confidence: 0.7,
+      reason: "Products, quantities and a pricing request were mentioned.",
       mentionsProducts: true,
       isQuotationRequest: true,
+    };
+  }
+
+  if (productScore > 0 && hasQuantity) {
+    return {
+      classification: "UNCLEAR",
+      confidence: 0.4,
+      reason: "Products and quantities were mentioned, but the message does not clearly ask for a quotation.",
+      mentionsProducts: true,
+      isQuotationRequest: false,
     };
   }
 
@@ -216,7 +226,8 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
       system:
         "You classify inbound messages for an industrial building-materials trading company in the UAE. " +
         "Decide whether a message is a genuine customer request for quotation (RFQ). " +
-        "A product mention alone is not an RFQ. Availability questions, invoices, order follow-ups, supplier offers, family/personal messages and unclear messages are NOT RFQs. " +
+        "A product mention alone is not an RFQ. Availability questions, invoices, order follow-ups, supplier offers, family/personal messages, greetings, thanks and unclear messages are NOT RFQs. " +
+        "Only classify RFQ when the sender is clearly asking for a price, quotation, offer or RFQ, or when an attachment contains a product list/BOQ. " +
         "If the message includes an attachment, a short greeting or a line like 'I urgently need these items' is a quotation request; read the attachment instead of treating the greeting as personal. " +
         "Reply with JSON only: {\"classification\": one of RFQ|AVAILABILITY|FOLLOW_UP|SUPPLIER|BUSINESS_OTHER|PERSONAL|UNCLEAR, \"reason\": short business explanation, \"confidence\": 0..1, \"mentionsProducts\": boolean, \"isQuotationRequest\": boolean, \"customerName\": string|null, \"customerPhone\": string|null, \"customerEmail\": string|null}. " +
         DATA_ONLY_RULE,
@@ -242,6 +253,15 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
     mentionsProducts: ai.data.mentionsProducts,
     isQuotationRequest: ai.data.isQuotationRequest,
   };
+
+  // A text-only RFQ needs a reasonably clear signal. Do not let a free/weak
+  // model turn greetings, follow-ups or vague messages into RFQs.
+  if (result.classification === "RFQ" && !input.hasAttachments && result.confidence < 0.7) {
+    result.classification = "UNCLEAR";
+    result.confidence = Math.min(result.confidence, 0.4);
+    result.reason = "The message does not clearly ask for a quotation.";
+    result.isQuotationRequest = false;
+  }
 
   // An attached document is the request. A greeting must never let the model
   // discard a spreadsheet or PDF before its contents are read.
