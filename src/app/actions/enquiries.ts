@@ -774,7 +774,10 @@ export async function runSourcingAction(formData: FormData) {
   if (!item) redirect("/enquiries?error=Product+line+not+found");
 
   const requestedSpec = parseFastenerSpecJson(item.fastenerSpecJson);
-  if (!canQuoteFastener(requestedSpec)) {
+  // Fastener lines still need a confirmed fastener spec. Other product lines
+  // (valves, pipes, fittings, chemicals, etc.) can be sourced from their
+  // description and generic attributes without a fastener spec.
+  if (item.fastenerSpecJson && !canQuoteFastener(requestedSpec)) {
     const message =
       requestedSpec && quoteBlockingMessage(requestedSpec)
         ? quoteBlockingMessage(requestedSpec)
