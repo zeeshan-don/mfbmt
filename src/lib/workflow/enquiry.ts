@@ -421,6 +421,7 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     hasAttachments: attachmentCount > 0,
     senderKind: contact?.kind,
     excludedCategory: null,
+    organizationId: message.organizationId,
     allowAi,
   });
 

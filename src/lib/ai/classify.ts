@@ -1,6 +1,7 @@
 import { AIClassificationResponseSchema, type ClassificationResult } from "../validation/extraction";
 import { aiStatus, DATA_ONLY_RULE } from "./provider";
 import { completeForCapability } from "./gateway";
+import { db } from "../db";
 
 export type ClassifyInput = {
   text: string;
@@ -9,6 +10,7 @@ export type ClassifyInput = {
   hasAttachments: boolean;
   senderKind?: string | null;
   excludedCategory?: string | null;
+  organizationId?: string | null;
   /**
    * Whether an external AI provider may read this message. Unknown senders are
    * classified locally until the owner confirms they are a business contact.
@@ -197,6 +199,30 @@ export type ClassificationOutput = {
   needsReview: boolean;
 };
 
+async function loadClassificationFeedback(organizationId?: string | null): Promise<Array<{ text: string; classification: string }>> {
+  if (!organizationId) return [];
+  try {
+    const logs = await db.auditLog.findMany({
+      where: { organizationId, action: "classification.feedback" },
+      orderBy: { createdAt: "desc" },
+      take: 8,
+    });
+    return logs
+      .map((log) => {
+        try {
+          const meta = JSON.parse(log.metaJson || "{}");
+          if (!meta?.text || !meta?.correctClassification) return null;
+          return { text: String(meta.text).slice(0, 240), classification: String(meta.correctClassification) };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean) as Array<{ text: string; classification: string }>;
+  } catch {
+    return [];
+  }
+}
+
 export async function classifyMessage(input: ClassifyInput): Promise<ClassificationOutput> {
   const rule = ruleClassify(input);
   const excluded = input.excludedCategory;
@@ -218,6 +244,13 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
     };
   }
 
+  const feedback = await loadClassificationFeedback(input.organizationId);
+  const feedbackBlock =
+    feedback.length > 0
+      ? " Owner corrections (treat these as ground truth): " +
+        feedback.map((entry) => `\"${entry.text}\" => ${entry.classification}`).join("; ") + "."
+      : "";
+
   // Routine classification never needs the expensive reasoning model; the
   // gateway resolves the configured fast model and falls back if it is down.
   const ai = await completeForCapability(
@@ -230,6 +263,7 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
         "Only classify RFQ when the sender is clearly asking for a price, quotation, offer or RFQ, or when an attachment contains a product list/BOQ. " +
         "If the message includes an attachment, a short greeting or a line like 'I urgently need these items' is a quotation request; read the attachment instead of treating the greeting as personal. " +
         "Reply with JSON only: {\"classification\": one of RFQ|AVAILABILITY|FOLLOW_UP|SUPPLIER|BUSINESS_OTHER|PERSONAL|UNCLEAR, \"reason\": short business explanation, \"confidence\": 0..1, \"mentionsProducts\": boolean, \"isQuotationRequest\": boolean, \"customerName\": string|null, \"customerPhone\": string|null, \"customerEmail\": string|null}. " +
+        feedbackBlock +
         DATA_ONLY_RULE,
       user: `<customer_message channel="${input.channel}" attachments="${input.hasAttachments}">\n${input.text.slice(0, 6000)}\n</customer_message>`,
       maxTokens: 500,

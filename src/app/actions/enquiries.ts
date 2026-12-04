@@ -850,9 +850,23 @@ export async function markAsRfqAction(formData: FormData) {
   const enquiryId = String(formData.get("enquiryId") ?? "");
   if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
 
+  const enquiry = await db.enquiry.findUnique({ where: { id: enquiryId } });
+  if (!enquiry || enquiry.organizationId !== user.organizationId) {
+    redirect(`/enquiries/${enquiryId}?error=Not+found`);
+  }
+
   await db.enquiry.update({
     where: { id: enquiryId },
     data: { classification: "RFQ" },
+  });
+
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "classification.feedback",
+    entityType: "Enquiry",
+    entityId: enquiryId,
+    meta: { text: enquiry.rawText, correctClassification: "RFQ" },
   });
 
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
@@ -866,13 +880,32 @@ export async function closeEnquiryAction(formData: FormData) {
   const enquiryId = String(formData.get("enquiryId") ?? "");
   if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
 
+  const enquiry = await db.enquiry.findUnique({ where: { id: enquiryId } });
+  if (!enquiry || enquiry.organizationId !== user.organizationId) {
+    redirect(`/enquiries/${enquiryId}?error=Not+found`);
+  }
+
+  const requestedStatus = String(formData.get("status") ?? "CLOSED");
+  const nextStatus = requestedStatus === "IGNORED" ? "IGNORED" : "CLOSED";
+
   await db.enquiry.update({
     where: { id: enquiryId },
-    data: { status: "CLOSED" },
+    data: { status: nextStatus },
   });
 
+  if (nextStatus === "IGNORED") {
+    await writeAudit({
+      actorId: user.id,
+      actorLabel: user.name,
+      action: "classification.feedback",
+      entityType: "Enquiry",
+      entityId: enquiryId,
+      meta: { text: enquiry.rawText, correctClassification: "NOT_RFQ" },
+    });
+  }
+
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?status=closed`);
+  redirect(`/enquiries/${enquiryId}?status=${nextStatus.toLowerCase()}`);
 }
 
 export async function buildQuotationAction(formData: FormData) {
