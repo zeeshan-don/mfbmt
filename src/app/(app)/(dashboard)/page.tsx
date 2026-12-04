@@ -9,6 +9,7 @@ import { getMonthlyUsage } from "@/lib/usage";
 import { getOrgLimits, aiBudgetStatus } from "@/lib/limits";
 import { ownerDashboardSummary } from "@/lib/orders/dashboard";
 import { getOwnerWorkQueue, type OwnerWorkItem } from "@/lib/workflow/ownerWorkQueue";
+import { dismissWorkItemAction, dismissAllWorkItemsAction } from "@/app/actions/workQueue";
 import { Badge, Card, CardHeader, DataTable, EmptyState, PageHeader, Td, Th, statusTone } from "@/components/ui";
 import { WorkerRunTimer } from "@/components/worker-run-timer";
 import { AlertTriangle, BadgeCheck, Boxes, Inbox, MessageSquare, Radar } from "lucide-react";
@@ -64,7 +65,7 @@ export default async function OverviewPage() {
   ]);
   const { needsReview, pendingSourcingApprovals, clarificationItems, quoteResponses, pendingQuoteApprovals, shortLines, overdueResponses } = attentionStats;
   const [orderBoard, ownerQueue] = user.role === "OWNER"
-    ? await Promise.all([ownerDashboardSummary(), getOwnerWorkQueue({ limit: 12, timeZone: tz })])
+    ? await Promise.all([ownerDashboardSummary(), getOwnerWorkQueue({ limit: 12, timeZone: tz, userId: user.id })])
     : [null, { items: [] as OwnerWorkItem[], total: 0 }];
   const ownerActions = ownerQueue.items;
 
@@ -175,7 +176,20 @@ export default async function OverviewPage() {
             <h2 id="next-actions-heading" className="text-sm font-semibold text-ink">
               Your next actions
             </h2>
-            <span className="text-[11px] text-muted">Live from enquiries, approvals and orders</span>
+            <div className="flex items-center gap-2">
+              {ownerActions.length > 0 ? (
+                <form action={dismissAllWorkItemsAction}>
+                  <button
+                    type="submit"
+                    className="text-[11px] font-medium text-soft hover:text-danger"
+                    title="Remove all next actions from this list"
+                  >
+                    Remove all
+                  </button>
+                </form>
+              ) : null}
+              <span className="text-[11px] text-muted">Live from enquiries, approvals and orders</span>
+            </div>
           </div>
           <Card>
             {ownerActions.length === 0 ? (
@@ -198,12 +212,25 @@ export default async function OverviewPage() {
                         </span>
                         <span className="mt-1 block text-xs text-muted">{item.detail}</span>
                       </span>
-                      <Link
-                        href={item.href}
-                        className="inline-flex shrink-0 items-center rounded-control border border-accent/30 bg-accent/5 px-3 py-2 text-xs font-medium text-accent hover:bg-accent/10"
-                      >
-                        {item.action} <span className="ml-1" aria-hidden>→</span>
-                      </Link>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <form action={dismissWorkItemAction}>
+                          <input type="hidden" name="itemKey" value={item.id} />
+                          <button
+                            type="submit"
+                            className="inline-flex h-8 items-center rounded-control border border-line bg-surface px-2 text-xs text-soft hover:bg-elevated hover:text-danger"
+                            title="Remove this notification"
+                            aria-label="Remove this notification"
+                          >
+                            Remove
+                          </button>
+                        </form>
+                        <Link
+                          href={item.href}
+                          className="inline-flex shrink-0 items-center rounded-control border border-accent/30 bg-accent/5 px-3 py-2 text-xs font-medium text-accent hover:bg-accent/10"
+                        >
+                          {item.action} <span className="ml-1" aria-hidden>→</span>
+                        </Link>
+                      </div>
                     </div>
                   </li>
                 ))}

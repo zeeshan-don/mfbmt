@@ -84,7 +84,7 @@ function agePriority(date: Date, now: Date, overdueMs: number): OwnerWorkPriorit
  * This deliberately does not create a second mutable workflow/status table:
  * each action links to the module that owns the real transaction.
  */
-export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; timeZone?: string }): Promise<{ items: OwnerWorkItem[]; total: number }> {
+export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; timeZone?: string; userId?: string }): Promise<{ items: OwnerWorkItem[]; total: number }> {
   const timeZone = options?.timeZone;
   const now = options?.now ?? new Date();
   const threeDaysAgo = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000);
@@ -235,6 +235,15 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
       select: { id: true, enquiryId: true, orderNumber: true, customerName: true, status: true, updatedAt: true },
     }),
   ]);
+
+  let dismissedKeys = new Set<string>();
+  if (options?.userId && typeof (db as { dismissedWorkItem?: { findMany?: unknown } }).dismissedWorkItem?.findMany === "function") {
+    const rows = await (db as unknown as { dismissedWorkItem: { findMany: (args: unknown) => Promise<Array<{ itemKey: string }>> } }).dismissedWorkItem.findMany({
+      where: { userId: options.userId },
+      select: { itemKey: true },
+    });
+    dismissedKeys = new Set(rows.map((row) => row.itemKey));
+  }
 
   const dealKeyForEnquiry = createEnquiryDealKeyResolver(activeOrders);
   let items: OwnerWorkItem[] = [];
@@ -529,9 +538,14 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
   if (reviewItems.length > 1) {
     const otherItems = items.filter((item) => item.kind !== "ENQUIRY_REVIEW");
     const earliest = reviewItems.reduce((a, b) => (a.createdAt.getTime() <= b.createdAt.getTime() ? a : b)).createdAt;
+    const reviewIds = reviewItems
+      .map((item) => item.id.replace(/^enquiry-review:/, ""))
+      .sort()
+      .join(",");
+    const aggregatedKey = `enquiry-review:all:${reviewItems.length}:${reviewIds}`;
     const aggregated: OwnerWorkItem = {
-      id: "enquiry-review:all",
-      dealKey: "enquiry-review:all",
+      id: aggregatedKey,
+      dealKey: aggregatedKey,
       kind: "ENQUIRY_REVIEW",
       title: "Review customer requests",
       detail: `${reviewItems.length} enquiries need review · Confirm extracted requirements before sourcing.`,
@@ -542,6 +556,8 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
     };
     items = [...otherItems, aggregated];
   }
+
+  items = items.filter((item) => !dismissedKeys.has(item.id));
 
   const uniqueDealCount = new Set(items.map((item) => item.dealKey)).size;
   return {

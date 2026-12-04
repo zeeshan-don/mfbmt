@@ -138,6 +138,7 @@ model Organization {
   customerAcceptanceReviews CustomerAcceptanceReview[]
   savedProfiles              SavedProfile[]
   specFieldHistories         SpecFieldHistory[]
+  dismissedWorkItems         DismissedWorkItem[]
 
   @@index([status])
 }
@@ -171,6 +172,7 @@ model User {
   pricingExceptions      CustomerQuotation[] @relation("PricingExceptionApprover")
   auditLogs              AuditLog[]
   notifications          Notification[]
+  dismissedWorkItems     DismissedWorkItem[]
   movements              InventoryMovement[]
 
   @@unique([organizationId, email])
@@ -1748,7 +1750,19 @@ model Notification {
   @@index([organizationId])
 }
 
-/// Provider-reported token usage. Cost is deterministic (configured rates), not AI-estimated.
+model DismissedWorkItem {
+  id             String   @id @default(cuid())
+  organizationId String   @default("__unset__")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  itemKey        String
+  dismissedAt    DateTime @default(now())
+
+  @@unique([userId, itemKey])
+  @@index([organizationId, userId])
+}
+
 model AiUsage {
   id               String       @id @default(cuid())
   organizationId   String       @default("__unset__")
