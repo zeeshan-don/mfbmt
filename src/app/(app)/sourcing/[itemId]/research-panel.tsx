@@ -166,7 +166,7 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone, showAll }: 
           <div className="grid gap-3 lg:grid-cols-2">
             <div className="rounded-card border border-line p-3">
               <p className="mb-2 flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-muted">
-                <Globe2 size={12} aria-hidden /> Sources actually searched
+                <Globe2 size={12} aria-hidden /> Supplier sources
               </p>
               {coverage.length === 0 ? (
                 <p className="text-xs text-muted">No source coverage recorded yet.</p>
@@ -177,10 +177,15 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone, showAll }: 
                       <span className="text-soft">
                         {entry.label}: {entry.queries} quer{entry.queries === 1 ? "y" : "ies"}, {entry.results} result
                         {entry.results === 1 ? "" : "s"}
+                        {entry.providerRequests !== undefined
+                          ? ` · ${entry.providerRequests} live requests · ${entry.reusedProviderResponses ?? 0} reused`
+                          : ""}
                         {entry.note ? ` — ${truncate(entry.note, 140)}` : ""}
                       </span>
                       <Badge tone={statusTone(entry.status)}>
-                        {entry.status === "OK" ? "Searched" : entry.status === "PARTIAL" ? "Partly searched" : entry.status === "NOT_CONFIGURED" ? "Not connected" : entry.status.toLowerCase()}
+                        {entry.status === "OK"
+                          ? entry.providerRequests === 0 && entry.reusedProviderResponses ? "Reused" : "Searched"
+                          : entry.status === "PARTIAL" ? "Partly searched" : entry.status === "NOT_CONFIGURED" ? "Not connected" : entry.status.toLowerCase()}
                       </Badge>
                     </li>
                   ))}

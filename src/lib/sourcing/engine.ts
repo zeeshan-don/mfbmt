@@ -22,7 +22,8 @@ import {
 } from "./extract";
 import type { AdapterContext, CoverageEntry, SourcingCandidate } from "./types";
 import { getOrgLimits } from "../limits";
-import { readSearchCache, searchCacheKey, writeSearchCache } from "./cache";
+import { PAGE_TTL_MS, reuseSourcingWork, supplierResourceKey } from "./sharedWork";
+import { productDiscoveryDescription } from "./productSearch";
 import { extractPublicContacts } from "./contacts";
 import { upsertProspectsAndDraftRfqs } from "../suppliers/prospects";
 import { compareSourcedSuppliers } from "./aiCompare";
@@ -86,15 +87,35 @@ async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<
     .slice(0, PAGE_FETCH_LIMIT);
   for (const candidate of targets) {
     if (!candidate.sourceUrl) continue;
-    const page = await fetchPublicPage(candidate.sourceUrl);
+    const url = candidate.sourceUrl;
+    const { value: page, reused } = await reuseSourcingWork(
+      "QUICK_PAGE",
+      supplierResourceKey(url),
+      async () => {
+        const fetched = await fetchPublicPage(url);
+        if (!fetched.ok) return fetched;
+        return {
+          ok: true as const,
+          text: fetched.text.slice(0, 8_000),
+          structuredPrice: extractStructuredPriceFromHtml(fetched.html),
+          visiblePrice: extractPriceFromText(fetched.text),
+          currency: detectCurrency(fetched.text),
+          moq: extractMoq(fetched.text),
+          leadTimeDays: extractLeadTimeDays(fetched.text),
+          publicContacts: extractPublicContacts(fetched.text, fetched.finalUrl, fetched.links),
+          retrievedAt: new Date().toISOString(),
+        };
+      },
+      (value) => value.ok ? PAGE_TTL_MS : 0,
+    );
     if (!page.ok) {
       candidate.evidence = { ...(candidate.evidence ?? {}), pageFetch: page.status, pageNote: page.note };
       continue;
     }
     // Many supplier product pages publish their price only in JSON-LD, Open
     // Graph or microdata. htmlToText strips scripts, so read those blocks too.
-    const structured = extractStructuredPriceFromHtml(page.html);
-    const visible = extractPriceFromText(page.text);
+    const structured = page.structuredPrice;
+    const visible = page.visiblePrice;
     const price =
       structured.unitPrice != null
         ? {
@@ -104,22 +125,24 @@ async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<
           }
         : visible;
     const specs = extractSpecsFromText(`${candidate.title}\n${page.text.slice(0, 8000)}`);
-    const publicContacts = extractPublicContacts(page.text, page.finalUrl, page.links);
     candidate.evidence = {
       ...(candidate.evidence ?? {}),
       specifications: specs,
       pageFetch: "OK",
       pageExcerpt: page.text.slice(0, 600),
-      publicContacts,
+      publicContacts: page.publicContacts,
+      pageRetrievedAt: page.retrievedAt,
+      pageReused: reused,
     };
     if (candidate.unitPrice == null && price.unitPrice != null) {
       candidate.unitPrice = price.unitPrice;
-      candidate.currency = price.currency ?? candidate.currency ?? detectCurrency(page.text);
+      candidate.currency = price.currency ?? candidate.currency ?? page.currency;
       candidate.priceText = price.priceText;
+      candidate.retrievedAt = new Date(page.retrievedAt);
     }
-    if (candidate.moq == null) candidate.moq = extractMoq(page.text);
+    if (candidate.moq == null) candidate.moq = page.moq;
     if (candidate.availability == null) candidate.availability = specs.availability ?? null;
-    if (candidate.leadTimeDays == null) candidate.leadTimeDays = extractLeadTimeDays(page.text);
+    if (candidate.leadTimeDays == null) candidate.leadTimeDays = page.leadTimeDays;
   }
   return candidates;
 }
@@ -201,7 +224,7 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
   // query keeps the product's critical technical attributes.
   const queries = buildSearchQueries(
     {
-      description: item.description,
+      description: await productDiscoveryDescription(item.description),
       size: item.size,
       material: item.material,
       grade: item.grade,
@@ -230,6 +253,7 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
       brand: item.brand,
     },
     fetchPages: true,
+    searchCacheTtlDays: limits.searchCacheTtlDays,
   };
 
   const coverage: CoverageEntry[] = [];
@@ -238,17 +262,6 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
   for (const adapter of getSearchAdapters()) {
     if (adapter.key === "PUBLIC_WEB" && !limits.webSearchEnabled) {
       coverage.push({ adapter: adapter.key, label: adapter.label, status: "NOT_CONFIGURED", queries: queries.length, results: 0, note: "Web search is disabled in this organization's limits." });
-      continue;
-    }
-    // The supplier directory is live business data: a cached result could point
-    // at a deleted supplier or hide a newly recorded product. Only public
-    // provider responses are cached.
-    const cacheEnabled = adapter.key !== "INTERNAL_SUPPLIERS";
-    const cacheKey = searchCacheKey(adapter.key, queries, context.request as unknown as Record<string, unknown>);
-    const cached = cacheEnabled ? await readSearchCache(cacheKey) : null;
-    if (cached) {
-      candidates.push(...cached);
-      coverage.push({ adapter: adapter.key, label: adapter.label, status: "OK", queries: queries.length, results: cached.length, note: "Served from the organization search cache." });
       continue;
     }
     if (!adapter.available()) {
@@ -293,11 +306,12 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
         queries: result.queries.filter((query) => query.status === "OK" || query.status === "FAILED").length,
         results: result.candidates.length,
         note: result.note,
+        ...(result.providerRuns && {
+          providerRequests: result.providerRuns.reduce((sum, run) => sum + (run.requests ?? 0), 0),
+          reusedProviderResponses: result.providerRuns.filter((run) => run.reused).length,
+        }),
       });
       candidates.push(...result.candidates);
-      if (cacheEnabled && result.status === "OK") {
-        await writeSearchCache(cacheKey, result.candidates, limits.searchCacheTtlDays);
-      }
     } catch (error) {
       const message = error instanceof Error ? error.message.slice(0, 300) : "Adapter failed";
       coverage.push({
@@ -656,17 +670,11 @@ export async function promoteResearchCandidatesToItem(
       });
   if (!run) return { runId: null, candidates: 0, offers: 0 };
 
-  const evidenceByCandidate = new Map<string, Array<{ field: string; value: string | null; sourceUrl: string; pageTitle: string | null; excerpt: string | null }>>();
+  const evidenceByCandidate = new Map<string, typeof run.evidence>();
   for (const claim of run.evidence) {
     if (!claim.candidateId) continue;
     const list = evidenceByCandidate.get(claim.candidateId) ?? [];
-    list.push({
-      field: claim.field,
-      value: claim.value,
-      sourceUrl: claim.sourceUrl,
-      pageTitle: claim.pageTitle,
-      excerpt: claim.excerpt,
-    });
+    list.push(claim);
     evidenceByCandidate.set(claim.candidateId, list);
   }
 
@@ -677,17 +685,22 @@ export async function promoteResearchCandidatesToItem(
     if (!["EXACT", "COMPATIBLE", "POSSIBLE"].includes(row.matchStatus)) continue;
     const sourceUrl = row.website ?? (row.domain ? `https://${row.domain}` : null);
     if (!sourceUrl && !row.supplierId) continue;
-    const claims = evidenceByCandidate.get(row.id) ?? [];
-    const latest = (field: string) => [...claims].reverse().find((claim) => claim.field === field)?.value ?? null;
+    const claims = (evidenceByCandidate.get(row.id) ?? []).sort((a, b) =>
+      a.retrievedAt.getTime() - b.retrievedAt.getTime() || a.createdAt.getTime() - b.createdAt.getTime(),
+    );
+    const latest = (field: string) => claims.findLast((claim) => claim.field === field);
     const specifications: Record<string, string> = {};
     for (const claim of claims) {
       if (!claim.value) continue;
       if (!["material", "size", "grade", "pressureRating", "schedule", "standard", "brand", "finish"].includes(claim.field)) continue;
       specifications[claim.field] = claim.value;
     }
-    const priceValue = latest("unitPrice");
-    const unitPrice = evidenceNumber(priceValue);
-    const currency = latest("currency");
+    const priceClaim = latest("unitPrice");
+    const unitPrice = evidenceNumber(priceClaim?.value);
+    const currency = priceClaim && claims.findLast((claim) =>
+      claim.field === "currency" && claim.sourceUrl === priceClaim.sourceUrl &&
+      claim.retrievedAt.getTime() === priceClaim.retrievedAt.getTime(),
+    )?.value;
     const candidate: SourcingCandidate = {
       adapter: "DEEP_RESEARCH",
       sourceUrl,
@@ -697,18 +710,18 @@ export async function promoteResearchCandidatesToItem(
       snippet: claims.find((claim) => claim.excerpt)?.excerpt ?? null,
       unitPrice,
       currency: unitPrice != null ? currency : null,
-      moq: evidenceNumber(latest("moq")),
-      availability: latest("availability"),
-      leadTimeDays: evidenceNumber(latest("leadTimeDays")),
+      moq: evidenceNumber(latest("moq")?.value),
+      availability: latest("availability")?.value,
+      leadTimeDays: evidenceNumber(latest("leadTimeDays")?.value),
       evidence: {
         specifications,
         researchRunId: run.id,
         researchCandidateId: row.id,
         qualification: parseJson<Record<string, unknown>>(row.matchJson, {}),
         priceSource: unitPrice != null ? "Published research evidence" : "No public price",
-        priceEvidenceUrl: priceValue ? claims.find((claim) => claim.field === "unitPrice")?.sourceUrl : null,
+        priceEvidenceUrl: unitPrice != null ? priceClaim?.sourceUrl : null,
       },
-      retrievedAt: new Date(),
+      retrievedAt: (unitPrice != null ? priceClaim?.retrievedAt : claims.at(-1)?.retrievedAt) ?? run.startedAt,
     };
     candidates.push(candidate);
     prepared.push({ candidate, matchStatus: row.matchStatus, confidence: row.confidence });

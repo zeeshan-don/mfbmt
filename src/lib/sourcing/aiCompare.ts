@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { completeJson, aiStatus, DATA_ONLY_RULE } from "../ai/provider";
+import { env } from "../env";
+import { PAGE_TTL_MS, reuseSourcingWork } from "./sharedWork";
 import type { SourcingCandidate } from "./types";
 
 export const AiSupplierComparisonSchema = z.object({
@@ -60,9 +62,6 @@ export async function compareSourcedSuppliers(input: {
   if (!aiStatus().configured) return null;
   if (input.candidates.length === 0) return null;
 
-  const budget = await import("../limits").then((m) => m.aiBudgetStatus()).catch(() => null);
-  if (budget && !budget.allowed) return null;
-
   const candidateBlocks = input.candidates.slice(0, 20).map((candidate, index) => {
     const specs = (candidate.evidence?.specifications ?? {}) as Record<string, unknown>;
     const pageExcerpt = typeof candidate.evidence?.pageExcerpt === "string" ? (candidate.evidence.pageExcerpt as string).slice(0, 1200) : "";
@@ -105,22 +104,24 @@ export async function compareSourcedSuppliers(input: {
     candidateBlocks.join("\n\n"),
   ].join("\n");
 
-  const result = await completeJson(
-    {
-      system:
-        "You compare sourced supplier candidates against a required industrial product specification for a procurement company. " +
-        "You may only use the evidence supplied (title, snippet, page excerpt, extracted specs, price, MOQ, lead time). " +
-        "Never invent a price, stock level, lead time, certification, equivalence or availability. " +
-        "If evidence is missing or unclear, mark specAlignment as UNKNOWN and recommended as false. " +
-        "A candidate is recommended only when its visible evidence shows the requested product/species and a usable contact or RFQ path. " +
-        "Reply with JSON only: {\"shortlist\":[{\"supplier\":string,\"domain\":string|null,\"recommended\":boolean,\"specAlignment\":\"MATCH\"|\"PARTIAL\"|\"UNKNOWN\"|\"MISMATCH\",\"reason\":string}],\"summary\":string}. " +
-        DATA_ONLY_RULE,
-      user: `<candidates>\n${user}\n</candidates>`,
-      maxTokens: 1200,
-      jobType: "sourcing.ai_compare",
-      enquiryId: input.enquiryId ?? null,
-    },
-    AiSupplierComparisonSchema,
+  const prompt = {
+    system:
+      "You compare sourced supplier candidates against a required industrial product specification for a procurement company. " +
+      "You may only use the evidence supplied (title, snippet, page excerpt, extracted specs, price, MOQ, lead time). " +
+      "Never invent a price, stock level, lead time, certification, equivalence or availability. " +
+      "If evidence is missing or unclear, mark specAlignment as UNKNOWN and recommended as false. " +
+      "A candidate is recommended only when its visible evidence shows the requested product/species and a usable contact or RFQ path. " +
+      "Reply with JSON only: {\"shortlist\":[{\"supplier\":string,\"domain\":string|null,\"recommended\":boolean,\"specAlignment\":\"MATCH\"|\"PARTIAL\"|\"UNKNOWN\"|\"MISMATCH\",\"reason\":string}],\"summary\":string}. " +
+      DATA_ONLY_RULE,
+    user: `<candidates>\n${user}\n</candidates>`,
+    maxTokens: 1200,
+    jobType: "sourcing.ai_compare",
+  };
+  const { value: result } = await reuseSourcingWork(
+    "COMPARE_AI",
+    { provider: env.AI_PROVIDER, model: env.AI_MODEL, endpoint: env.AI_BASE_URL, prompt },
+    () => completeJson({ ...prompt, enquiryId: input.enquiryId ?? null }, AiSupplierComparisonSchema),
+    (value) => value.ok ? PAGE_TTL_MS : 0,
   );
 
   if (!result.ok) return null;

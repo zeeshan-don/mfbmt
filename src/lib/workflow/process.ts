@@ -246,6 +246,7 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
       });
       // Progress is a short-lived audit trail, not permanent storage.
       const purged = await purgeProgressEvents(new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000));
+      await db.searchCache.deleteMany({ where: { expiresAt: { lt: now } } });
       return { ok: true, message: `Expired ${expired.count} supplier request(s); removed ${purged} old progress event(s).` };
     }
     default:

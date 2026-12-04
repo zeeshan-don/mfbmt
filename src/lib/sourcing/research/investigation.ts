@@ -14,6 +14,8 @@ import {
 } from "./evidence";
 import type { ResearchBudgetContext } from "./costs";
 import type { ResearchLimits } from "../../validation/research";
+import { env } from "../../env";
+import { PAGE_TTL_MS, reuseSourcingWork, supplierResourceKey } from "../sharedWork";
 
 export type InvestigatedPage = {
   url: string;
@@ -35,6 +37,7 @@ export type InvestigatedPage = {
   evidence: ResearchEvidenceClaim[];
   supplier: ResearchSupplierProfile | null;
   aiUsage?: { inputTokens: number; outputTokens: number; model: string };
+  pageReused?: boolean;
   note?: string;
 };
 
@@ -162,11 +165,7 @@ function claimsForDocument(
       });
 }
 
-/**
- * Investigates one URL through the safe public fetch layer. Search snippets are
- * never fetched this way and never become strong evidence.
- */
-export async function investigateResearchUrl(input: {
+type InvestigationInput = {
   url: string;
   familyTerms: string[];
   limits: Pick<ResearchLimits, "maxPageBytes" | "requestTimeoutMs">;
@@ -174,8 +173,38 @@ export async function investigateResearchUrl(input: {
   fetchAllowed?: boolean;
   enquiryId?: string | null;
   researchBudget?: ResearchBudgetContext;
-}): Promise<InvestigatedPage> {
-  const fetchedAt = new Date();
+  /** Reserve budget only if this worker needs to fetch the resource. */
+  beforeFetch?: () => Promise<void>;
+  canRequestAi?: () => boolean;
+};
+
+async function readResearchDocument(input: InvestigationInput) {
+  await input.beforeFetch?.();
+  const resource = await fetchPublicResource(input.url, {
+    maxBytes: input.limits.maxPageBytes,
+    timeoutMs: input.limits.requestTimeoutMs,
+  });
+  if (!resource.ok) return resource;
+  const { finalUrl, contentType, body } = resource;
+  const sourceType = sourceTypeFor(contentType, finalUrl);
+  const document = sourceType === "PAGE" ? null : await extractDocument(body, finalUrl.split("/").pop() ?? "document");
+  return {
+    ok: true as const,
+    finalUrl,
+    contentType,
+    sourceType,
+    contentHash: createHash("sha256").update(body).digest("hex"),
+    text: document?.text ?? resource.text,
+    pageCount: document?.pageCount ?? null,
+    note: document?.note ?? undefined,
+    links: resource.links,
+    htmlTitle: sourceType === "PAGE" ? htmlTitle(body.toString("utf8")) : null,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+/** Investigates public evidence and qualifies it against the current product. */
+export async function investigateResearchUrl(input: InvestigationInput): Promise<InvestigatedPage> {
   const domain = normalizeDomain(input.url);
   if (input.fetchAllowed === false) {
     return {
@@ -193,7 +222,7 @@ export async function investigateResearchUrl(input: {
       links: [],
       documentLocation: null,
       pageCount: null,
-      fetchedAt,
+      fetchedAt: new Date(),
       promptInjectionSuspected: false,
       evidence: [],
       supplier: null,
@@ -201,10 +230,15 @@ export async function investigateResearchUrl(input: {
     };
   }
 
-  const resource = await fetchPublicResource(input.url, {
-    maxBytes: input.limits.maxPageBytes,
-    timeoutMs: input.limits.requestTimeoutMs,
-  });
+  const { value: resource, reused: pageReused } = await reuseSourcingWork(
+    "RESEARCH_PAGE",
+    {
+      url: supplierResourceKey(input.url), maxBytes: input.limits.maxPageBytes,
+      ocrProvider: env.OCR_PROVIDER, ocrLanguages: env.OCR_LANGUAGES,
+    },
+    () => readResearchDocument(input),
+    (value) => value.ok && value.text.trim() && value.text.length <= 180_000 ? PAGE_TTL_MS : 0,
+  );
   if (!resource.ok) {
     return {
       url: input.url,
@@ -221,7 +255,7 @@ export async function investigateResearchUrl(input: {
       links: [],
       documentLocation: null,
       pageCount: null,
-      fetchedAt,
+      fetchedAt: new Date(),
       promptInjectionSuspected: false,
       evidence: [],
       supplier: null,
@@ -229,47 +263,35 @@ export async function investigateResearchUrl(input: {
     };
   }
 
-  const contentType = resource.contentType;
-  const sourceType = sourceTypeFor(contentType, resource.finalUrl);
-  const contentHash = createHash("sha256").update(resource.body).digest("hex");
-  let text = resource.text;
-  let pageCount: number | null = null;
-  let note: string | undefined;
-  const links: string[] = resource.links;
-
-  if (sourceType !== "PAGE") {
-    const document = await extractDocument(resource.body, resource.finalUrl.split("/").pop() ?? "document");
-    text = document.text;
-    pageCount = document.pageCount;
-    note = document.note ?? undefined;
-    if (!text.trim()) {
-      return {
-        url: input.url,
-        finalUrl: resource.finalUrl,
-        domain,
-        title: resource.finalUrl.split("/").pop() ?? null,
-        pageType: "CATALOGUE",
-        status: "FAILED",
-        httpStatus: 200,
-        contentType,
-        contentHash,
-        excerpt: null,
-        text: null,
-        links: [],
-        documentLocation: null,
-        pageCount,
-        fetchedAt,
-        promptInjectionSuspected: false,
-        evidence: [],
-        supplier: null,
-        note: note ?? "The document had no readable text; nothing was inferred.",
-      };
-    }
+  const { contentType, sourceType, contentHash, text, pageCount, note, links } = resource;
+  const fetchedAt = new Date(resource.fetchedAt);
+  if (sourceType !== "PAGE" && !text.trim()) {
+    return {
+      url: input.url,
+      finalUrl: resource.finalUrl,
+      domain,
+      title: resource.finalUrl.split("/").pop() ?? null,
+      pageType: "CATALOGUE",
+      status: "FAILED",
+      httpStatus: 200,
+      contentType,
+      contentHash,
+      excerpt: null,
+      text: null,
+      links: [],
+      documentLocation: null,
+      pageCount,
+      fetchedAt,
+      promptInjectionSuspected: false,
+      evidence: [],
+      supplier: null,
+      note: note ?? "The document had no readable text; nothing was inferred.",
+    };
   }
 
   const title =
     sourceType === "PAGE"
-      ? htmlTitle(resource.body.toString("utf8")) ?? titleFromText(text, resource.finalUrl)
+      ? resource.htmlTitle ?? titleFromText(text, resource.finalUrl)
       : resource.finalUrl.split("/").pop()?.replace(/[-_]+/g, " ") ?? "Supplier document";
 
   if (!pageIsRelevant(resource.finalUrl, title, text, input.familyTerms)) {
@@ -289,6 +311,7 @@ export async function investigateResearchUrl(input: {
       documentLocation: null,
       pageCount,
       fetchedAt,
+      pageReused,
       promptInjectionSuspected: containsPromptInjection(text),
       evidence: [],
       supplier: null,
@@ -332,6 +355,7 @@ export async function investigateResearchUrl(input: {
       retrievedAt: fetchedAt.toISOString(),
       enquiryId: input.enquiryId ?? null,
       researchBudget: input.researchBudget,
+      canRequestAi: input.canRequestAi,
     }).catch(() => ({ claims: [], supplier: null, usage: undefined }));
     // AI claims are already excerpt-verified. Deduplicate by field/value so the
     // same deterministic claim is not counted twice.
@@ -381,6 +405,7 @@ export async function investigateResearchUrl(input: {
     documentLocation: sourceType === "PDF" ? "PDF document" : sourceType === "SPREADSHEET" ? "Spreadsheet" : null,
     pageCount,
     fetchedAt,
+    pageReused,
     promptInjectionSuspected: injection,
     evidence,
     supplier,

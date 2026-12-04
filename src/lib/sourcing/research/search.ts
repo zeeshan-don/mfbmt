@@ -11,6 +11,8 @@ export type ResearchSearchResult = {
   status: string;
   resultCount: number;
   error?: string;
+  providerRequests?: number;
+  reused?: boolean;
   candidates: SourcingCandidate[];
 };
 
@@ -168,11 +170,13 @@ export async function executeResearchQueries(input: {
               providerLabel: `${adapter.label} · ${run.provider}`,
               status: run.status,
               resultCount: run.resultCount,
-              error: run.error,
+              error: run.error ?? (run.reused ? "Reused provider response from the organization search cache." : undefined),
+              providerRequests: run.requests,
+              reused: run.reused,
               candidates: index === 0 ? mappedCandidates : [],
             });
-            if (adapter.key !== "INTERNAL_SUPPLIERS" && ["OK", "PARTIAL", "FAILED"].includes(run.status)) {
-              providerCalls += 1;
+            if (adapter.key !== "INTERNAL_SUPPLIERS") {
+              providerCalls += run.requests ?? (["OK", "PARTIAL", "FAILED"].includes(run.status) ? 1 : 0);
             }
           });
         } else {
@@ -230,6 +234,10 @@ export async function executeResearchQueries(input: {
       status,
       queries: rows.filter((row) => ["OK", "FAILED", "PARTIAL"].includes(row.status)).length,
       results: rows.reduce((sum, row) => sum + row.resultCount, 0),
+      ...(adapter.key === "PUBLIC_WEB" && {
+        providerRequests: rows.reduce((sum, row) => sum + (row.providerRequests ?? 0), 0),
+        reusedProviderResponses: rows.filter((row) => row.reused).length,
+      }),
       note:
         status === "NOT_CONFIGURED"
           ? rows.find((row) => row.error)?.error

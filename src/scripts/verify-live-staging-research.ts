@@ -151,6 +151,7 @@ async function main() {
         {
           request: { description: "industrial valve", quantity: 1, unit: "EACH" },
           fetchPages: false,
+          forceLiveSearch: true,
           researchBudget: { runId: run.id, operationPrefix: "live-search" },
         },
       );

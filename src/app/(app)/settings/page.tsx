@@ -925,7 +925,7 @@ export default async function SettingsPage({
               <input name="slaOverdueHours" type="number" min={1} max={720} defaultValue={limits.slaOverdueHours} className={`${inputClass} mt-1 tabular`} />
             </label>
             <label className="block text-xs text-soft">
-              Search/page cache TTL (days)
+              Search cache TTL (days, up to 2 for public search)
               <input name="searchCacheTtlDays" type="number" min={1} max={90} defaultValue={limits.searchCacheTtlDays} className={`${inputClass} mt-1 tabular`} />
             </label>
             <div className="space-y-2 pt-5">

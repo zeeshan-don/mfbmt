@@ -41,6 +41,9 @@ export type ProviderRun = {
   resultCount: number;
   latencyMs: number;
   error?: string;
+  /** Outbound attempts, including retries. Zero for cache and budget refusals. */
+  requests?: number;
+  reused?: boolean;
 };
 
 export type AdapterResult = {
@@ -88,6 +91,10 @@ export type AdapterContext = {
   country?: string | null;
   /** Search language used for provider language targeting, when supported. */
   language?: string | null;
+  /** Organization freshness preference for reusable public search evidence. */
+  searchCacheTtlDays?: number;
+  /** Integration diagnostics must contact the configured provider. */
+  forceLiveSearch?: boolean;
   /** Present only for a persisted Deep Research run; adapters use it before paid calls. */
   researchBudget?: Omit<ResearchBudgetContext, "operationKey" | "service"> & { operationPrefix: string };
 };
@@ -108,4 +115,6 @@ export type CoverageEntry = {
   queries: number;
   results: number;
   note?: string;
+  providerRequests?: number;
+  reusedProviderResponses?: number;
 };

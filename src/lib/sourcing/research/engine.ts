@@ -9,6 +9,7 @@ import { writeAudit } from "../../audit";
 import { estimateAiCostUsd } from "../../ai/usage";
 import { isServiceCategory, isServiceDescription } from "../../catalog/industrialSpec";
 import { getSearchAdapters } from "../registry";
+import { productDiscoveryDescription } from "../productSearch";
 import type { AdapterContext, CoverageEntry, SourcingCandidate } from "../types";
 import { normalizeDomain } from "../contacts";
 import {
@@ -191,6 +192,10 @@ function mergeCoverage(previous: CoverageEntry, next: CoverageEntry): CoverageEn
     status,
     queries: previous.queries + next.queries,
     results: previous.results + next.results,
+    ...(next.providerRequests !== undefined && {
+      providerRequests: (previous.providerRequests ?? 0) + next.providerRequests,
+      reusedProviderResponses: (previous.reusedProviderResponses ?? 0) + (next.reusedProviderResponses ?? 0),
+    }),
     note: next.note ?? previous.note,
   };
 }
@@ -492,7 +497,9 @@ export async function runDeepResearchForItem(
     ),
     maxQueries: limits.maxQueries,
   };
-  const plan = buildResearchPlan(itemAsPlanner(item), context);
+  const plannerItem = itemAsPlanner(item);
+  plannerItem.discoveryDescription = await productDiscoveryDescription(item.description);
+  const plan = buildResearchPlan(plannerItem, context);
 
   let run;
   try {
@@ -561,8 +568,8 @@ async function processDeepResearchRun(
   // A resumed historical run may have an incomplete limits snapshot. Rebuild it
   // through the same clamp/settings path so it cannot become unbounded.
   const limits = await getResearchLimits(storedLimits);
-  const webSearchEnabled =
-    initial.webSearchEnabled ?? storedLimits.webSearchEnabled ?? (await getOrgLimits()).webSearchEnabled;
+  const orgLimits = await getOrgLimits();
+  const webSearchEnabled = initial.webSearchEnabled ?? storedLimits.webSearchEnabled ?? orgLimits.webSearchEnabled;
   const state: RunState = {
     searchRequests: run.searchRequests,
     pageFetches: run.pageFetches,
@@ -580,10 +587,12 @@ async function processDeepResearchRun(
   const storedPlan = initial.plan ? null : parseJson<unknown>(run.planJson, null);
   const parsedPlan = storedPlan ? ResearchPlanSchema.safeParse(storedPlan) : null;
   const orgForPlan = initial.plan || parsedPlan?.success ? null : await getCurrentOrganization().catch(() => null);
+  const plannerItem = itemAsPlanner(item);
+  plannerItem.discoveryDescription = await productDiscoveryDescription(item.description);
   let plan: ResearchPlan =
     initial.plan ??
     (parsedPlan?.success ? parsedPlan.data : null) ??
-    buildResearchPlan(itemAsPlanner(item), {
+    buildResearchPlan(plannerItem, {
       location: orgForPlan?.country === "AE" ? "UAE" : (orgForPlan?.country ?? null),
       deliveryLocation: item.enquiry.deliveryLocation,
       deliveryTimeframe: item.enquiry.requestedDeliveryTimeframe,
@@ -709,7 +718,6 @@ async function processDeepResearchRun(
       }
     }
 
-    const plannerItem = itemAsPlanner(item);
     const totalPagesSoFar = existingPages.length;
     let pagesFetched = totalPagesSoFar;
     const initialRoundCap = limits.maxRounds === 1 ? limits.maxQueries : Math.min(8, Math.max(1, Math.floor(limits.maxQueries * 0.7)));
@@ -778,6 +786,7 @@ async function processDeepResearchRun(
         brand: item.brand,
       },
       fetchPages: true,
+      searchCacheTtlDays: orgLimits.searchCacheTtlDays,
       researchBudget: { runId, operationPrefix: "deep" },
     };
 
@@ -877,7 +886,7 @@ async function processDeepResearchRun(
             title: candidate.title,
             snippet: candidate.snippet ?? null,
             url: candidate.sourceUrl ?? `internal://supplier/${candidate.supplierId ?? key}`,
-            provider: hit.provider,
+            provider: String(candidate.evidence?.provider ?? hit.provider),
             retrievedAt: candidate.retrievedAt,
           });
           if (snippets.length > 0) {
@@ -1026,7 +1035,8 @@ async function processDeepResearchRun(
     // all. Calling that "partial" hides a configuration problem behind a status
     // that reads like work was done, so it is reported as a failure with the
     // provider's own reason.
-    const blockedBeforeAnyCall = state.budgetStopped && state.providerCalls === 0;
+    const blockedBeforeAnyCall = state.budgetStopped && state.providerCalls === 0 && noCandidates &&
+      !coverage.some((entry) => (entry.providerRequests ?? 0) > 0 || (entry.reusedProviderResponses ?? 0) > 0);
     const status: ResearchStatus = state.budgetStopped
       ? blockedBeforeAnyCall
         ? "FAILED"
@@ -1272,6 +1282,8 @@ async function ensureCandidate(
   return row;
 }
 
+class PageBudgetStop extends Error {}
+
 async function investigateTargets(input: {
   runId: string;
   targets: Array<{ url: string; key: string; score: number }>;
@@ -1324,32 +1336,30 @@ async function investigateTargets(input: {
     const investigated = await mapLimit(batch, input.limits.maxConcurrentPages, async (target) => {
       if (await isCancelled(input.runId)) return null;
       const pageKey = createHash("sha256").update(target.url).digest("hex").slice(0, 24);
-      const pageReservation = await reserveResearchOperation({
-        context: {
-          runId: input.runId,
-          operationKey: `page:${pageKey}`,
-          service: "PAGE_FETCH",
-        },
-        provider: "public-web",
-        components: [{ billingUnit: "REQUEST", units: 1 }],
-      });
-      if (!pageReservation.allowed) return { target, result: null, budgetStopped: true, budgetReason: pageReservation.reason };
-      const aiAllowed =
-        aiSlots > 0 &&
-        canUseAi(
-          { aiCalls: input.state.aiCalls, estimatedCostUsd: input.state.estimatedCostUsd },
-          input.state,
-          input.limits,
-          1,
-        );
-      if (aiAllowed) aiSlots -= 1;
+      let reservationId: string | undefined;
+      let aiAttempted = false;
       try {
         const result = await investigateResearchUrl({
           url: target.url,
           familyTerms: input.plan.product.commonTerminology,
           limits: { maxPageBytes: input.limits.maxPageBytes, requestTimeoutMs: input.limits.requestTimeoutMs },
-          aiAllowed,
+          aiAllowed: input.limits.maxAiCalls > 0,
           fetchAllowed: true,
+          beforeFetch: async () => {
+            const grant = await reserveResearchOperation({
+              context: { runId: input.runId, operationKey: `page:${pageKey}`, service: "PAGE_FETCH" },
+              provider: "public-web",
+              components: [{ billingUnit: "REQUEST", units: 1 }],
+            });
+            if (!grant.allowed) throw new PageBudgetStop(grant.reason);
+            reservationId = grant.reservationId;
+          },
+          canRequestAi: () => {
+            if (aiSlots <= 0 || input.state.budgetStopped) return false;
+            aiSlots -= 1;
+            aiAttempted = true;
+            return true;
+          },
           enquiryId: input.item.enquiryId,
           researchBudget: {
             runId: input.runId,
@@ -1357,19 +1367,23 @@ async function investigateTargets(input: {
             service: "AI_TEXT",
           },
         });
-        await settleResearchReservation({
-          reservationId: pageReservation.reservationId,
-          responseReceived: true,
-          actualComponents: [{ billingUnit: "REQUEST", units: 1 }],
-          usage: { url: target.url, status: result.status },
-        });
-        return { target, result, budgetStopped: false };
+        if (reservationId) {
+          await settleResearchReservation({
+            reservationId,
+            responseReceived: true,
+            actualComponents: [{ billingUnit: "REQUEST", units: 1 }],
+            usage: { url: target.url, status: result.status },
+          });
+        }
+        return { target, result, aiAttempted, budgetStopped: false };
       } catch (error) {
-        await settleResearchReservation({ reservationId: pageReservation.reservationId, responseReceived: true }).catch(() => undefined);
+        if (error instanceof PageBudgetStop) return { target, result: null, budgetStopped: true, budgetReason: error.message };
+        if (reservationId) await settleResearchReservation({ reservationId, responseReceived: true }).catch(() => undefined);
         throw error;
       }
     });
 
+    let reusedPages = 0;
     for (const entry of investigated) {
       if (!entry) continue;
       if (entry.budgetStopped || !entry.result) {
@@ -1383,6 +1397,7 @@ async function investigateTargets(input: {
       if (!candidate) continue;
 
       const page = await persistPage(input.runId, target.key, result);
+      if (result.pageReused) reusedPages += 1;
       if (result.status === "FETCHED") {
         input.state.pageFetches += 1;
         const contentType = result.contentType ?? "";
@@ -1392,8 +1407,8 @@ async function investigateTargets(input: {
         ) {
           input.state.documentsProcessed += 1;
         }
+        if (entry.aiAttempted || result.aiUsage) input.state.aiCalls += 1;
         if (result.aiUsage) {
-          input.state.aiCalls += 1;
           input.state.inputTokens += result.aiUsage.inputTokens;
           input.state.outputTokens += result.aiUsage.outputTokens;
           input.state.estimatedCostUsd += estimateAiCostUsd(result.aiUsage.inputTokens, result.aiUsage.outputTokens);
@@ -1445,6 +1460,9 @@ async function investigateTargets(input: {
         budgetStopped = true;
         break;
       }
+    }
+    if (reusedPages > 0) {
+      await emitEvent(input.runId, "INVESTIGATING", "Reused supplier page evidence.", 0, { reusedPages });
     }
     if (budgetStopped) break;
   }

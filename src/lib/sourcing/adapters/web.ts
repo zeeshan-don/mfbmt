@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { env } from "../../env";
-import { readSearchCache, searchCacheKey, writeSearchCache } from "../cache";
+import { DISCOVERY_TTL_MS, reuseSourcingWork } from "../sharedWork";
 import type {
   AdapterContext,
   AdapterResult,
@@ -194,13 +194,10 @@ function delay(ms: number): Promise<void> {
  * Bounded retry for transient provider failures. Auth/quota/rate-limit errors
  * are not retried here; they fall through to the next provider instead.
  */
-async function searchWithRetry(provider: Provider, query: string, context: AdapterContext): Promise<SearchHit[]> {
+async function searchWithRetry(
+  provider: Provider, query: string, context: AdapterContext, options: ProviderOptions, onRequest: () => void,
+): Promise<SearchHit[]> {
   let lastError: unknown;
-  const options: ProviderOptions = {
-    depth: context.searchDepth === "advanced" ? "advanced" : "basic",
-    country: context.country ?? null,
-    language: context.language ?? null,
-  };
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let reservationId: string | null = null;
     try {
@@ -218,6 +215,7 @@ async function searchWithRetry(provider: Provider, query: string, context: Adapt
         if (!grant.allowed) throw new BudgetStopError(grant.reason);
         reservationId = grant.reservationId;
       }
+      onRequest();
       const hits = await provider.search(query, options);
       if (reservationId) {
         await settleResearchReservation({
@@ -297,13 +295,40 @@ type ProviderCall = {
   httpStatus?: number;
   latencyMs: number;
   budgetStopped: boolean;
+  requests: number;
+  reused?: boolean;
+  retrievedAt?: Date;
 };
 
 async function callProvider(provider: Provider, query: string, context: AdapterContext): Promise<ProviderCall> {
   const startedAt = Date.now();
+  let requests = 0;
+  const options: ProviderOptions = {
+    depth: provider.name === "tavily" && context.searchDepth === "advanced" ? "advanced" : "basic",
+    country: provider.name !== "tavily" && /^[a-z]{2}$/i.test(context.country ?? "")
+      ? context.country!.toLowerCase()
+      : null,
+    language: provider.name === "brave" ||
+      (provider.name === "serper" && /^[a-z]{2}(-[a-z]{2})?$/i.test(context.language ?? ""))
+      ? context.language?.toLowerCase() ?? null
+      : null,
+  };
   try {
-    const hits = await searchWithRetry(provider, query, context);
-    return { provider, hits, status: "OK", latencyMs: Date.now() - startedAt, budgetStopped: false };
+    const perform = async () => ({
+      hits: await searchWithRetry(provider, query, context, options, () => { requests += 1; }),
+      retrievedAt: new Date().toISOString(),
+    });
+    const positiveTtl = Math.min(DISCOVERY_TTL_MS, (context.searchCacheTtlDays ?? 2) * 86_400_000);
+    const { value, reused } = context.forceLiveSearch ? { value: await perform(), reused: false } : await reuseSourcingWork(
+      "PROVIDER_SEARCH",
+      { provider: provider.name, query, options, count: env.SEARCH_MAX_RESULTS, positiveTtl },
+      perform,
+      ({ hits }) => hits.length ? positiveTtl : 5 * 60 * 1_000,
+    );
+    return {
+      provider, hits: value.hits, status: "OK", latencyMs: Date.now() - startedAt,
+      budgetStopped: false, requests, reused, retrievedAt: new Date(value.retrievedAt),
+    };
   } catch (error) {
     if (error instanceof BudgetStopError) {
       return {
@@ -313,6 +338,7 @@ async function callProvider(provider: Provider, query: string, context: AdapterC
         error: error.reason,
         latencyMs: Date.now() - startedAt,
         budgetStopped: true,
+        requests,
       };
     }
     return {
@@ -323,6 +349,7 @@ async function callProvider(provider: Provider, query: string, context: AdapterC
       httpStatus: (error as { status?: number })?.status,
       latencyMs: Date.now() - startedAt,
       budgetStopped: false,
+      requests,
     };
   }
 }
@@ -354,32 +381,6 @@ export const webSearchAdapter: SearchAdapter = {
     return "";
   },
   async search(queries: string[], context: AdapterContext): Promise<AdapterResult> {
-    // Repeated identical searches (including Deep Research rounds for the same
-    // product) are served from the organization search cache instead of hitting
-    // the paid provider again.
-    const cacheKey = searchCacheKey(webSearchAdapter.key, queries, {
-      request: context.request as unknown as Record<string, unknown>,
-      providerStrategy: context.providerStrategy ?? "FALLBACK",
-      fetchPages: Boolean(context.fetchPages),
-    });
-    // Keep caching out of automated tests so mocked providers do not leak
-    // results between cases, and keep it short-lived so prices/availability
-    // do not go stale.
-    const cachingEnabled = process.env.NODE_ENV !== "test";
-    const cached = cachingEnabled ? await readSearchCache(cacheKey) : null;
-    if (cached) {
-      return {
-        adapter: webSearchAdapter.key,
-        label: webSearchAdapter.label,
-        status: "OK",
-        queries: queries.map((query) => ({ query, status: "OK" as const, resultCount: cached.length })),
-        candidates: cached,
-        note: "Served from the organization search cache.",
-        providerRuns: [],
-        budgetStopped: false,
-      };
-    }
-
     const chain = getProviderChain();
     if (chain.length === 0) {
       return {
@@ -411,7 +412,7 @@ export const webSearchAdapter: SearchAdapter = {
     let budgetStopped = false;
     let budgetStopReason: string | null = null;
 
-    const mergeHit = (hit: SearchHit, providerName: string, query: string, rank: number) => {
+    const mergeHit = (hit: SearchHit, providerName: string, query: string, rank: number, retrievedAt: Date) => {
       const key = hit.url;
       const existing = seenUrls.get(key);
       if (existing) {
@@ -446,10 +447,10 @@ export const webSearchAdapter: SearchAdapter = {
           provider: providerName,
           query,
           providerRank: rank,
-          discoveredAt: new Date().toISOString(),
+          discoveredAt: retrievedAt.toISOString(),
           ...(directory ? { directoryPlatform: directory, listingType: "DIRECTORY_LISTING" } : {}),
         },
-        retrievedAt: new Date(),
+        retrievedAt,
       };
       seenUrls.set(key, candidate);
       candidates.push(candidate);
@@ -472,6 +473,8 @@ export const webSearchAdapter: SearchAdapter = {
             resultCount: call.hits.length,
             latencyMs: call.latencyMs,
             error: call.error,
+            requests: call.requests,
+            reused: call.reused,
           });
           if (call.budgetStopped) {
             budgetStopped = true;
@@ -495,7 +498,7 @@ export const webSearchAdapter: SearchAdapter = {
             continue;
           }
           successfulQueries += 1;
-          call.hits.forEach((hit, rank) => mergeHit(hit, provider.name, query, rank + 1));
+          call.hits.forEach((hit, rank) => mergeHit(hit, provider.name, query, rank + 1, call.retrievedAt!));
           runs.push({ query, status: "OK", resultCount: call.hits.length });
         }
         if (budgetStopped) break;
@@ -535,6 +538,8 @@ export const webSearchAdapter: SearchAdapter = {
             resultCount: call.hits.length,
             latencyMs: call.latencyMs,
             error: call.error,
+            requests: call.requests,
+            reused: call.reused,
           });
           if (call.budgetStopped) {
             budgetStopped = true;
@@ -549,7 +554,7 @@ export const webSearchAdapter: SearchAdapter = {
             continue;
           }
           querySuccesses += 1;
-          call.hits.forEach((hit, rank) => mergeHit(hit, call.provider.name, query, rank + 1));
+          call.hits.forEach((hit, rank) => mergeHit(hit, call.provider.name, query, rank + 1, call.retrievedAt!));
         }
         if (querySuccesses > 0) {
           successfulQueries += 1;
@@ -583,16 +588,18 @@ export const webSearchAdapter: SearchAdapter = {
               ? "FAILED"
               : "SKIPPED";
 
-    const note =
+    const routingNote =
       candidates.length === 0 && successfulQueries > 0
         ? `Searches ran on ${[...new Set(triedProviders)].join(", ")} but returned no usable supplier results. ${uniqueFallbackNotes.join(" ")}`.trim()
         : uniqueFallbackNotes.length > 0
           ? uniqueFallbackNotes.join(" ")
           : undefined;
 
-    if (cachingEnabled && candidates.length > 0 && (status === "OK" || status === "PARTIAL") && !budgetStopped) {
-      await writeSearchCache(cacheKey, candidates, 1).catch(() => undefined);
-    }
+    const reused = providerRuns.filter((run) => run.reused).length;
+    const note = [
+      routingNote,
+      reused ? `${reused} provider responses reused from the organization search cache.` : null,
+    ].filter(Boolean).join(" ") || undefined;
 
     return {
       adapter: webSearchAdapter.key,

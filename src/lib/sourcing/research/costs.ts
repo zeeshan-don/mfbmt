@@ -280,12 +280,16 @@ export async function reserveResearchOperation(input: {
       select: {
         id: true,
         organizationId: true,
+        status: true,
         budgetAed: true,
         reservedAt: true,
         policySnapshotJson: true,
       },
     });
     if (!run) return { allowed: false as const, reason: "Research run no longer exists.", budgetKind: "PER_RUN" as const };
+    if (run.status === "CANCELLED") {
+      return { allowed: false as const, reason: "Research was cancelled before the provider request.", budgetKind: "PER_RUN" as const };
+    }
     // Transaction-scoped advisory lock serializes reservations across distinct
     // workers and Prisma clients for this organization.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`mfbmt:research-budget:${run.organizationId}`}))`;

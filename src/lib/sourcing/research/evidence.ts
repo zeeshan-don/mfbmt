@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { aiStatus, completeJson, DATA_ONLY_RULE } from "../../ai/provider";
+import { env } from "../../env";
+import { PAGE_TTL_MS, reuseSourcingWork } from "../sharedWork";
 import type { ResearchBudgetContext } from "./costs";
 import {
   detectCurrency,
@@ -324,29 +326,37 @@ export async function extractAiEvidence(input: {
   documentLocation?: string | null;
   enquiryId?: string | null;
   researchBudget?: ResearchBudgetContext;
+  canRequestAi?: () => boolean;
 }): Promise<{
   claims: ResearchEvidenceClaim[];
   supplier: ResearchAiSupplier | null;
   usage?: { inputTokens: number; outputTokens: number; model: string };
 }> {
   if (!aiStatus().configured || input.text.trim().length < 30) return { claims: [], supplier: null };
-  const result = await completeJson(
-    {
-      system:
-        "You read one publicly fetched supplier page for procurement research. Extract only facts explicitly stated on the page. " +
-        "Never infer stock, price, lead time, certification, a standard equivalence or a technical attribute that is not written. " +
-        "Every claim must include a short excerpt copied verbatim from the page. Omit anything uncertain. " +
-        "Return JSON only: {\"supplier\":{\"name\":string|null,\"classification\":\"MANUFACTURER\"|\"DISTRIBUTOR\"|\"STOCKIST\"|\"TRADER\"|\"UNKNOWN\",\"description\":string|null,\"countries\":string[],\"locations\":string[],\"productCategories\":string[],\"capabilities\":string[],\"certifications\":string[]},\"claims\":[{\"field\":string,\"value\":string,\"excerpt\":string,\"claim\":string}]}. " +
-        DATA_ONLY_RULE,
-      user: `<document url="${input.sourceUrl}">${input.text.slice(0, 18_000)}</document>`,
-      maxTokens: 1_600,
-      jobType: "sourcing.deep_research.evidence",
-      enquiryId: input.enquiryId ?? null,
-      researchBudget: input.researchBudget,
+  const prompt = {
+    system:
+      "You read one publicly fetched supplier page for procurement research. Extract only facts explicitly stated on the page. " +
+      "Never infer stock, price, lead time, certification, a standard equivalence or a technical attribute that is not written. " +
+      "Every claim must include a short excerpt copied verbatim from the page. Omit anything uncertain. " +
+      "Return JSON only: {\"supplier\":{\"name\":string|null,\"classification\":\"MANUFACTURER\"|\"DISTRIBUTOR\"|\"STOCKIST\"|\"TRADER\"|\"UNKNOWN\",\"description\":string|null,\"countries\":string[],\"locations\":string[],\"productCategories\":string[],\"capabilities\":string[],\"certifications\":string[]},\"claims\":[{\"field\":string,\"value\":string,\"excerpt\":string,\"claim\":string}]}. " +
+      DATA_ONLY_RULE,
+    user: `<document url="${input.sourceUrl}">${input.text.slice(0, 18_000)}</document>`,
+    maxTokens: 1_600,
+    jobType: "sourcing.deep_research.evidence",
+  };
+  const { value: result, reused } = await reuseSourcingWork(
+    "PAGE_AI",
+    { provider: env.AI_PROVIDER, model: env.AI_MODEL, endpoint: env.AI_BASE_URL, prompt },
+    async () => {
+      if (input.canRequestAi?.() === false) return null;
+      return completeJson(
+        { ...prompt, enquiryId: input.enquiryId ?? null, researchBudget: input.researchBudget },
+        AiEvidenceResponseSchema,
+      );
     },
-    AiEvidenceResponseSchema,
+    (value) => value?.ok ? PAGE_TTL_MS : 0,
   );
-  if (!result.ok) return { claims: [], supplier: null };
+  if (!result?.ok) return { claims: [], supplier: null };
   const retrievedAt = input.retrievedAt ?? new Date().toISOString();
   const lowerText = input.text.toLowerCase();
   const claims: ResearchEvidenceClaim[] = [];
@@ -387,7 +397,7 @@ export async function extractAiEvidence(input: {
           certifications: result.data.supplier.certifications,
         }
       : null,
-    usage: result.usage,
+    usage: reused ? undefined : result.usage,
   };
 }
 

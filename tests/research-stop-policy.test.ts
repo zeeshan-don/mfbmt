@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { evaluateResearchStop, type ResearchCoverageSnapshot } from "../src/lib/sourcing/research/engine";
+import { evaluateResearchStop, MIN_RESEARCH_MATCHES, type ResearchCoverageSnapshot } from "../src/lib/sourcing/research/engine";
 
 function snapshot(overrides: Partial<ResearchCoverageSnapshot> = {}): ResearchCoverageSnapshot {
   return {
@@ -31,17 +31,18 @@ describe("deep research stopping policy", () => {
   });
 
   it("stops when qualified suppliers, domains, categories and price evidence are covered", () => {
-    const decision = evaluateResearchStop(
-      snapshot({
-        exact: 2,
-        compatible: 3,
-        distinctDomains: 5,
-        executedCategories: 7,
-        plannedCategories: 8,
-        providersOk: 2,
-        priceEvidence: 1,
-      }),
-    );
+    const covered = snapshot({
+      totalCandidates: MIN_RESEARCH_MATCHES,
+      exact: 2,
+      compatible: MIN_RESEARCH_MATCHES - 2,
+      distinctDomains: 5,
+      executedCategories: 7,
+      plannedCategories: 8,
+      providersOk: 2,
+      priceEvidence: 1,
+    });
+    expect(evaluateResearchStop({ ...covered, compatible: covered.compatible - 1 }).stop).toBe(false);
+    const decision = evaluateResearchStop(covered);
     expect(decision.stop).toBe(true);
     expect(decision.reason).toMatch(/coverage target/i);
   });
@@ -65,7 +66,7 @@ describe("deep research stopping policy", () => {
     expect(decision.reason).toMatch(/no new supplier/i);
   });
 
-  it("widens even after two unproductive rounds when the shortlist is below five", () => {
+  it("widens even after two unproductive rounds when the shortlist is below target", () => {
     const decision = evaluateResearchStop(snapshot({ round: 2, exact: 0, executedCategories: 8, providersOk: 3, consecutiveLowYieldRounds: 2 }));
     expect(decision.stop).toBe(false);
   });

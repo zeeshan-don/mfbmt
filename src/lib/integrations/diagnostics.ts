@@ -294,6 +294,7 @@ export async function runIntegrationDiagnostic(key: IntegrationKey): Promise<Liv
         const result = await adapter.search(["industrial valve supplier UAE"], {
           request: { description: "industrial valve", quantity: 1, unit: "pcs" },
           fetchPages: false,
+          forceLiveSearch: true,
         });
         const ok = result.status === "OK";
         await saveIntegration({ key, status: ok ? "CONNECTED" : "NEEDS_ATTENTION", lastError: ok ? null : (result.note ?? null), markSuccess: ok });

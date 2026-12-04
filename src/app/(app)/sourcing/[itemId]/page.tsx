@@ -21,6 +21,7 @@ import { rankSuppliersForRequest } from "@/lib/suppliers/ranking";
 import { CheckCircle2, ExternalLink, Info } from "lucide-react";
 import { parseFastenerSpecJson } from "@/lib/fasteners/spec";
 import { evaluateFastenerReadiness } from "@/lib/fasteners/requirements";
+import type { CoverageEntry } from "@/lib/sourcing/types";
 
 export const dynamic = "force-dynamic";
 
@@ -108,7 +109,7 @@ export default async function SourcingDetailPage({
   const fastenerSpec = parseFastenerSpecJson(item.fastenerSpecJson);
   const readiness = fastenerSpec ? evaluateFastenerReadiness(fastenerSpec) : null;
   const session = item.searchSessions[0];
-  const coverage = parseJson<Array<{ adapter: string; label: string; status: string; queries: number; results: number; note?: string }>>(
+  const coverage = parseJson<CoverageEntry[]>(
     session?.sourcesJson ?? "[]",
     [],
   );
@@ -562,12 +563,15 @@ export default async function SourcingDetailPage({
                       <p className="text-[11px] text-muted">
                         {entry.queries} search{entry.queries === 1 ? "" : "es"} · {entry.results} result
                         {entry.results === 1 ? "" : "s"}
+                        {entry.providerRequests !== undefined
+                          ? ` · ${entry.providerRequests} live requests · ${entry.reusedProviderResponses ?? 0} reused`
+                          : ""}
                         {entry.note ? ` · ${entry.note}` : ""}
                       </p>
                     </div>
                     <Badge tone={statusTone(entry.status)}>
                       {entry.status === "OK"
-                        ? "Searched"
+                        ? entry.providerRequests === 0 && entry.reusedProviderResponses ? "Reused" : "Searched"
                         : entry.status === "PARTIAL"
                           ? "Partly searched"
                           : entry.status === "NOT_CONFIGURED"

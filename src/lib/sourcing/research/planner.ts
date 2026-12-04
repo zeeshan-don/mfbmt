@@ -11,6 +11,8 @@ import {
 } from "../../catalog/industrialSpec";
 import { FINISH_LABELS, parseFastenerSpecJson, THREAD_LABELS } from "../../fasteners/spec";
 import { parseJson } from "../../json";
+import { env } from "../../env";
+import { DISCOVERY_TTL_MS, reuseSourcingWork } from "../sharedWork";
 import {
   ResearchPlanSchema,
   ResearchQuerySchema,
@@ -24,6 +26,7 @@ type PlannerItem = {
   id: string;
   enquiryId: string;
   description: string;
+  discoveryDescription?: string;
   rawText?: string | null;
   extractedJson?: string | null;
   category: string | null;
@@ -128,7 +131,7 @@ function dedupeWords(value: string): string {
 }
 
 function productFamily(item: PlannerItem): { family: string; terms: string[]; arabic?: string } {
-  const text = `${item.description} ${item.category ?? ""}`;
+  const text = `${item.discoveryDescription ?? item.description} ${item.category ?? ""}`;
   return FAMILY_TERMS.find((entry) => entry.match.test(text)) ?? {
     family: clean(item.category) ?? "Industrial product",
     terms: [clean(item.category) ?? "industrial product"],
@@ -439,7 +442,7 @@ export function buildResearchPlan(item: PlannerItem, context: PlannerContext = {
   // Put the extracted specification fields first so their canonical notation
   // survives when the free-text description repeats the same words (for example
   // "schedule 40" in the description and "SCH 40" in the schedule field).
-  const core = dedupeWords(`${spec} ${product.productName}`);
+  const core = dedupeWords(`${spec} ${bounded(item.discoveryDescription, 240) ?? product.productName}`);
   const target = product.productName;
   const location = product.deliveryLocation;
   const queries: ResearchQuery[] = [];
@@ -771,7 +774,7 @@ export function planWiderDiscovery(item: PlannerItem, plan: ResearchPlan, existi
   const queries: ResearchQuery[] = [];
   const location = plan.product.deliveryLocation;
   const markets = arabicRegionRelevant(location) ? ["Saudi Arabia", "India", "China"] : ["India", "China", "United Arab Emirates"];
-  const target = unique([specText(item), plan.product.productName.slice(0, 120)]).join(" ");
+  const target = unique([specText(item), (item.discoveryDescription ?? plan.product.productName).slice(0, 120)]).join(" ");
   const channels = [
     { location: "International", query: target + " manufacturer export catalogue", category: "MANUFACTURER" as const },
     ...markets.map((market) => ({ location: market, query: target + " industrial distributor " + market, category: "REGIONAL" as const })),
@@ -835,25 +838,34 @@ export async function augmentPlanWithAi(
   if (!aiStatus().configured) return plan;
   const maxAdditional = Math.max(0, Math.min(options.maxAdditional ?? 8, 12));
   if (maxAdditional === 0) return plan;
-  options.onAttempt?.();
-  const result = await completeJson(
-    {
-      system:
-        "You plan focused supplier-discovery searches for an industrial procurement RFQ. " +
-        "You may only use the supplied product specification. Do not invent attributes, standards, brands, stock or supplier names. " +
-        "Return queries that have a distinct research purpose: exact specification, common terminology, standard, manufacturer, distributor, region, catalogue/PDF, or category page. " +
-        "Do not generate near-duplicates. Never remove or weaken a critical attribute. " +
-        "Return JSON only: {\"queries\":[{\"query\":string,\"category\":\"EXACT_SPECIFICATION\"|\"COMMON_TERMINOLOGY\"|\"TECHNICAL_STANDARD\"|\"MANUFACTURER\"|\"DISTRIBUTOR\"|\"REGIONAL\"|\"CATALOGUE\"|\"PRODUCT_CATEGORY\"|\"ALTERNATIVE\"|\"FOLLOW_UP\",\"objective\":string,\"reason\":string,\"requiredEvidence\":string}]}. " +
-        DATA_ONLY_RULE,
-      user: `<rfq>${JSON.stringify(plan.product)}</rfq>`,
-      maxTokens: 900,
-      jobType: "sourcing.deep_research.plan",
-      enquiryId: options.enquiryId ?? null,
-      researchBudget: options.researchBudget,
+  // This pass finds suppliers for the specification. The enquiry's quantity
+  // remains on plan.product for qualification, MOQ and the draft RFQ.
+  const { quantity: _orderQuantity, ...searchProduct } = plan.product;
+  const prompt = {
+    system:
+      "You plan focused supplier-discovery searches for an industrial procurement RFQ. " +
+      "You may only use the supplied product specification. Do not invent attributes, standards, brands, stock or supplier names. " +
+      "Return queries that have a distinct research purpose: exact specification, common terminology, standard, manufacturer, distributor, region, catalogue/PDF, or category page. " +
+      "Do not generate near-duplicates. Never remove or weaken a critical attribute. " +
+      "Return JSON only: {\"queries\":[{\"query\":string,\"category\":\"EXACT_SPECIFICATION\"|\"COMMON_TERMINOLOGY\"|\"TECHNICAL_STANDARD\"|\"MANUFACTURER\"|\"DISTRIBUTOR\"|\"REGIONAL\"|\"CATALOGUE\"|\"PRODUCT_CATEGORY\"|\"ALTERNATIVE\"|\"FOLLOW_UP\",\"objective\":string,\"reason\":string,\"requiredEvidence\":string}]}. " +
+      DATA_ONLY_RULE,
+    user: `<rfq>${JSON.stringify(searchProduct)}</rfq>`,
+    maxTokens: 900,
+    jobType: "sourcing.deep_research.plan",
+  };
+  const { value: result, reused } = await reuseSourcingWork(
+    "QUERY_AI",
+    { provider: env.AI_PROVIDER, model: env.AI_MODEL, endpoint: env.AI_BASE_URL, prompt },
+    async () => {
+      options.onAttempt?.();
+      return completeJson(
+        { ...prompt, enquiryId: options.enquiryId ?? null, researchBudget: options.researchBudget },
+        AiQuerySchema,
+      );
     },
-    AiQuerySchema,
+    (value) => value.ok ? DISCOVERY_TTL_MS : 0,
   );
-  if (result.ok && result.usage) options.onUsage?.(result.usage);
+  if (!reused && result.ok && result.usage) options.onUsage?.(result.usage);
   if (!result.ok) return plan;
   const seen = new Set(plan.queries.map((query) => query.query.toLowerCase()));
   const extra: ResearchQuery[] = [];
