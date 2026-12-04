@@ -56,6 +56,13 @@ const schema = z.object({
   SCHEDULED_INTERVAL_MINUTES: z.coerce.number().default(2),
   WORKER_HEARTBEAT_MS: z.coerce.number().default(20_000),
   INVENTORY_BATCH_CONCURRENCY: z.coerce.number().default(5),
+  /**
+   * Per-tenant fair-share limits for the durable queue. One busy company can
+   * never occupy every worker slot, and expensive research is capped separately
+   * from cheap, fast jobs so a single RFQ cannot starve the rest of the system.
+   */
+  JOB_TENANT_CONCURRENCY: z.coerce.number().default(12),
+  JOB_TENANT_RESEARCH_CONCURRENCY: z.coerce.number().default(4),
   WORKER_HEALTH_PORT: z.coerce.number().default(3001),
   WORKER_HEALTH_HOST: z.string().default("0.0.0.0"),
   BUSINESS_TIMEZONE: z.string().default("Asia/Dubai"),
@@ -67,6 +74,18 @@ const schema = z.object({
   AI_BASE_URL: z.string().default("https://api.openai.com/v1"),
   AI_MODEL: z.string().default("gpt-4o-mini"),
   AI_VISION_MODEL: z.string().default(""),
+  /**
+   * Central AI gateway model routing. Each capability may be pointed at a
+   * different model without touching business logic; an unset capability falls
+   * back to AI_MODEL (and vision falls back to AI_VISION_MODEL).
+   */
+  AI_MODEL_ROUTINE: z.string().default(""),
+  AI_MODEL_REASONING: z.string().default(""),
+  AI_MODEL_ESCALATION: z.string().default(""),
+  /** Consecutive provider failures before the breaker opens for that model. */
+  AI_BREAKER_FAILURE_THRESHOLD: z.coerce.number().int().positive().default(5),
+  /** How long an open breaker rejects calls before a single probe is allowed. */
+  AI_BREAKER_RESET_MS: z.coerce.number().int().positive().default(60_000),
   /** Per-request timeout for text calls (ms). Vision reads use AI_VISION_TIMEOUT_MS. */
   AI_REQUEST_TIMEOUT_MS: z.coerce.number().default(45_000),
   /** Per-request timeout for image transcription (ms). Larger than text calls. */

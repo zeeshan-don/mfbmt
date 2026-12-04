@@ -13,6 +13,12 @@ export type AiUsageInput = {
   enquiryId?: string | null;
   success?: boolean;
   error?: string | null;
+  /** Gateway routing evidence. All optional so existing callers are unchanged. */
+  capability?: string | null;
+  latencyMs?: number | null;
+  retryCount?: number;
+  fallbackReason?: string | null;
+  traceId?: string | null;
 };
 
 export function estimateAiCostUsd(inputTokens: number, outputTokens: number): number {
@@ -41,6 +47,14 @@ export async function recordAiUsage(input: AiUsageInput): Promise<void> {
         enquiryId: input.enquiryId ?? null,
         success: input.success ?? true,
         error: input.error?.slice(0, 500) ?? null,
+        capability: input.capability?.slice(0, 40) ?? null,
+        latencyMs:
+          input.latencyMs === undefined || input.latencyMs === null
+            ? null
+            : Math.max(0, Math.trunc(input.latencyMs)),
+        retryCount: Math.max(0, Math.trunc(input.retryCount ?? 0)),
+        fallbackReason: input.fallbackReason?.slice(0, 200) ?? null,
+        traceId: input.traceId?.slice(0, 80) ?? null,
       },
     });
   } catch (error) {

@@ -12,6 +12,7 @@ import { recoverStaleOutboundClaims } from "../outbound/messages";
 import { applyInventoryCheck } from "../inventory/check";
 import { env } from "../env";
 import { broadcastOrgRefresh } from "../realtime";
+import { recordProgress, purgeProgressEvents, PROGRESS_STATES, type ProgressState } from "./progress";
 
 /**
  * Executes one job. Handlers are idempotent: a retried job must not duplicate
@@ -20,10 +21,62 @@ import { broadcastOrgRefresh } from "../realtime";
  * Long handlers run with a heartbeat so their lease is renewed; if the lease is
  * lost the result is discarded rather than written over a reclaimed job.
  */
+/** The enquiry a job is about, so progress lands on the page the owner is watching. */
+async function enquiryIdForJob(payload: Record<string, string>): Promise<string | null> {
+  if (payload.enquiryId) return payload.enquiryId;
+  if (!payload.enquiryItemId) return null;
+  const item = await db.enquiryItem
+    .findUnique({ where: { id: payload.enquiryItemId }, select: { enquiryId: true } })
+    .catch(() => null);
+  return item?.enquiryId ?? null;
+}
+
+function startedState(type: string): ProgressState {
+  switch (type) {
+    case JOB_TYPES.EXTRACT_ENQUIRY:
+    case JOB_TYPES.REPROCESS_DOCUMENTS:
+    case JOB_TYPES.INGEST_MESSAGE:
+      return PROGRESS_STATES.EXTRACTING;
+    case JOB_TYPES.CHECK_INVENTORY:
+    case JOB_TYPES.CHECK_INVENTORY_BATCH:
+      return PROGRESS_STATES.INVENTORY;
+    case JOB_TYPES.RUN_SOURCING:
+      return PROGRESS_STATES.SOURCING;
+    case JOB_TYPES.RUN_DEEP_RESEARCH:
+      return PROGRESS_STATES.RESEARCHING;
+    default:
+      return PROGRESS_STATES.RECEIVED;
+  }
+}
+
+const STARTED_MESSAGES: Partial<Record<string, string>> = {
+  [JOB_TYPES.EXTRACT_ENQUIRY]: "Reading the request and its documents",
+  [JOB_TYPES.REPROCESS_DOCUMENTS]: "Re-reading the attached documents",
+  [JOB_TYPES.INGEST_MESSAGE]: "Message received — reading it",
+  [JOB_TYPES.CHECK_INVENTORY]: "Checking stock",
+  [JOB_TYPES.CHECK_INVENTORY_BATCH]: "Checking stock for the extracted products",
+  [JOB_TYPES.RUN_SOURCING]: "Searching suppliers",
+  [JOB_TYPES.RUN_DEEP_RESEARCH]: "Researching suppliers in depth",
+};
+
 export async function processJob(jobId: string, _workerId: string): Promise<{ ok: boolean; message: string }> {
   const job = await db.backgroundJob.findUnique({ where: { id: jobId } });
   if (!job) return { ok: false, message: "Job not found" };
   const payload = parseJson<Record<string, string>>(job.payloadJson, {});
+
+  // One durable checkpoint when work starts. Failures here never affect the job.
+  if (!job.type.startsWith("OPS_")) {
+    const enquiryId = await enquiryIdForJob(payload);
+    const message = STARTED_MESSAGES[job.type];
+    if (message) {
+      await recordProgress({
+        state: startedState(job.type),
+        message,
+        jobId: job.id,
+        enquiryId,
+      });
+    }
+  }
 
   switch (job.type) {
     case JOB_TYPES.INGEST_MESSAGE: {
@@ -171,13 +224,29 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
             : `AI reading pass unavailable: ${result.status}`,
       };
     }
+    case JOB_TYPES.DRAIN_LEARNING: {
+      // The durable consumer for the learning-event outbox. Bounded per run; the
+      // job is re-enqueued on the recurring schedule, so a backlog drains over
+      // several passes instead of one unbounded batch.
+      const { drainLearningEvents } = await import("../learning/processor");
+      const result = await drainLearningEvents({
+        organizationId: job.organizationId,
+        limit: payload.limit ? Number(payload.limit) : 25,
+      });
+      return {
+        ok: true,
+        message: `Learning: ${result.processed} processed, ${result.failed} failed, ${result.remaining} remaining.`,
+      };
+    }
     case JOB_TYPES.PURGE_EXPIRED: {
       const now = new Date();
       const expired = await db.supplierQuote.updateMany({
         where: { status: { in: ["REQUESTED", "AWAITING_APPROVAL", "SENT"] }, expiresAt: { lt: now } },
         data: { status: "EXPIRED" },
       });
-      return { ok: true, message: `Expired ${expired.count} supplier request(s).` };
+      // Progress is a short-lived audit trail, not permanent storage.
+      const purged = await purgeProgressEvents(new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000));
+      return { ok: true, message: `Expired ${expired.count} supplier request(s); removed ${purged} old progress event(s).` };
     }
     default:
       return { ok: false, message: `Unknown job type ${job.type}` };
@@ -217,6 +286,8 @@ export async function runNextJob(workerId: string, scope?: JobScope): Promise<Jo
   const job = await claimJob(workerId, scope);
   if (!job) return { ran: false, jobId: null, outcome: "none" };
   let outcome: JobRunOutcome = "completed";
+  const payload = parseJson<Record<string, string>>(job.payloadJson, {});
+  const enquiryId = await enquiryIdForJob(payload).catch(() => null);
   try {
     // Execute inside the owning tenant so every lookup, integration credential
     // and audit entry is scoped to that company.
@@ -228,16 +299,42 @@ export async function runNextJob(workerId: string, scope?: JobScope): Promise<Jo
       if (!completed) {
         outcome = "lost";
         console.warn(`[worker] lost the lease for job ${job.id}; result was not written.`);
+      } else {
+        await recordProgress({
+          state: PROGRESS_STATES.DONE,
+          message: result.message,
+          jobId: job.id,
+          enquiryId,
+          detail: { type: job.type },
+        });
       }
     } else {
       const failed = await failJob(job.id, workerId, result.message);
       outcome = failed === "lost" ? "lost" : failed === "failed" ? "failed" : "retry";
       if (failed === "lost") console.warn(`[worker] lost the lease for job ${job.id}; failure was not recorded.`);
+      if (outcome === "failed") {
+        await recordProgress({
+          state: PROGRESS_STATES.FAILED,
+          message: result.message,
+          jobId: job.id,
+          enquiryId,
+          detail: { type: job.type },
+        });
+      }
     }
   } catch (error) {
     const failed = await failJob(job.id, workerId, error instanceof Error ? error.message : "Unknown job error");
     outcome = failed === "lost" ? "lost" : failed === "failed" ? "failed" : "retry";
     if (failed === "lost") console.warn(`[worker] lost the lease for job ${job.id} while handling an error.`);
+    if (outcome === "failed") {
+      await recordProgress({
+        state: PROGRESS_STATES.FAILED,
+        message: error instanceof Error ? error.message : "The job failed.",
+        jobId: job.id,
+        enquiryId,
+        detail: { type: job.type },
+      });
+    }
   }
   // Any job can change data the UI is showing. Tell the owning company's open
   // tabs to re-render, regardless of whether this attempt succeeded or failed.

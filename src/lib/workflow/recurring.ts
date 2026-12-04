@@ -50,6 +50,17 @@ export async function ensureRecurringJobs(now = Date.now()): Promise<void> {
         idempotencyKey: `purge-expired:${new Date().toISOString().slice(0, 13)}`,
         maxAttempts: 1,
       });
+      // Learning is materialised from the durable event log by a bounded,
+      // idempotent drain. A backlog is worked off across successive runs, and a
+      // failed pass simply leaves the events recorded for the next one.
+      const learningSlot = Math.floor(now / 300_000);
+      await enqueueJob({
+        type: JOB_TYPES.DRAIN_LEARNING,
+        payload: {},
+        idempotencyKey: `learning-drain:${learningSlot}`,
+        runAfter: new Date(learningSlot * 300_000),
+        maxAttempts: 3,
+      });
     });
   }
   // Operational checks and the daily digest use the same durable queue and keep

@@ -8,6 +8,7 @@ import { orderMetrics } from "./metrics";
 import { recordOrderEvent } from "./events";
 import { refreshSalesOrderStatus } from "./state";
 import { lockSalesOrder, lockStockForProduct, OrderLockError } from "./locks";
+import { recordLearningEvent } from "../learning/events";
 
 /**
  * Customer dispatch and delivery.
@@ -272,6 +273,46 @@ export async function recordProofOfDelivery(input: {
       meta: { deliveryId: delivery.id, receivedBy: input.receivedBy ?? null, proofPath: input.proofPath ?? null, notes: input.notes ?? null },
     });
     await refreshSalesOrderStatus(tx, delivery.salesOrderId, { id: input.userId, label: input.actorLabel });
+
+    // Durable outbox: a proved delivery is the only evidence treated as an
+    // actual fulfilment outcome. It is recorded atomically with the delivery so
+    // it cannot be lost, and the supplier is attached only when the approved
+    // sourcing offer on the order line identifies it.
+    try {
+      const sourcedLines = await tx.salesOrderLine.findMany({
+        where: { salesOrderId: delivery.salesOrderId },
+        include: { enquiryItem: { include: { offers: true } } },
+      });
+      const sourcedLine = sourcedLines.find((line) => line.enquiryItem?.approvedOfferId);
+      const approvedOfferId = sourcedLine?.enquiryItem?.approvedOfferId ?? null;
+      const approvedOffer = approvedOfferId
+        ? sourcedLine?.enquiryItem?.offers.find((offer) => offer.id === approvedOfferId)
+        : undefined;
+
+      if (sourcedLine?.enquiryItem && approvedOffer?.supplierId) {
+        await recordLearningEvent(
+          {
+            type: "DELIVERY_PROVED",
+            organizationId: delivery.organizationId,
+            sourceEnquiryId: sourcedLine.enquiryItem.enquiryId,
+            sourceEnquiryItemId: sourcedLine.enquiryItem.id,
+            supplierId: approvedOffer.supplierId,
+            actorLabel: input.actorLabel,
+            refs: [delivery.id],
+            payloadJson: {
+              deliveryId: delivery.id,
+              deliveredAt: deliveredAt.toISOString(),
+              receivedBy: input.receivedBy ?? null,
+              proofPath: input.proofPath ?? null,
+            },
+          },
+          tx,
+        );
+      }
+    } catch (learningErr) {
+      console.warn("[learning] failed to record DELIVERY_PROVED:", learningErr);
+    }
+
     return true;
   });
   if (!applied) return { ok: false, error: "This delivery was already recorded as delivered." };

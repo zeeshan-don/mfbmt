@@ -19,7 +19,8 @@ import {
 } from "./segmentation";
 import type { ExtractedTable } from "../intake/documents-core";
 import { env } from "../env";
-import { completeJson, aiStatus, DATA_ONLY_RULE, type AIUsageSnapshot } from "./provider";
+import { aiStatus, DATA_ONLY_RULE, type AIUsageSnapshot } from "./provider";
+import { completeForCapability } from "./gateway";
 import { fallbackVisionModel, selectVisionModel } from "./vision-model";
 import { transcribeImageRows, type VisionRow, type VisionTranscriptionResult } from "./visionTranscription";
 import { inferCategoryFromDescription, ATTRIBUTE_LABELS, type AttributeKey } from "../catalog/categories";
@@ -1716,7 +1717,9 @@ export async function extractEnquiry(
     model: null,
     imageCount: imageRefs.length,
   };
-  const ai = await completeJson(aiRequest(undefined), AIExtractionEnvelopeSchema);
+  // Routine extraction: the gateway picks the configured fast model and fails
+  // over only when the provider is transiently unavailable.
+  const ai = await completeForCapability("routine", aiRequest(undefined), AIExtractionEnvelopeSchema);
 
   if (!ai.ok) {
     const output: ExtractionOutput = {

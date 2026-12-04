@@ -1,5 +1,6 @@
 import { AIClassificationResponseSchema, type ClassificationResult } from "../validation/extraction";
-import { completeJson, aiStatus, DATA_ONLY_RULE } from "./provider";
+import { aiStatus, DATA_ONLY_RULE } from "./provider";
+import { completeForCapability } from "./gateway";
 
 export type ClassifyInput = {
   text: string;
@@ -207,7 +208,10 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
     };
   }
 
-  const ai = await completeJson(
+  // Routine classification never needs the expensive reasoning model; the
+  // gateway resolves the configured fast model and falls back if it is down.
+  const ai = await completeForCapability(
+    "routine",
     {
       system:
         "You classify inbound messages for an industrial building-materials trading company in the UAE. " +

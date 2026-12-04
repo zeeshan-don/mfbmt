@@ -2,6 +2,7 @@ import { db } from "../db";
 import { stringifyJson, parseJson } from "../json";
 import { finalizeItems } from "../ai/extract";
 import { inferCategoryFromDescription } from "../catalog/categories";
+import { recordLearningEvent, productCorrectionEventPayload } from "../learning";
 import { normalizeUnit, parseQuantity } from "../catalog/normalize";
 import {
   industrialClarificationQuestion,
@@ -78,6 +79,7 @@ export async function updateEnquiryItemValues(input: {
 
   // An owner correction is authoritative for the fields supplied; unfilled fields
   // keep the structured values the line already had.
+
   if (input.values.fastenerSpec) {
     const parsed = parseFastenerSpec({
       description: merged.description,
@@ -151,7 +153,8 @@ export async function updateEnquiryItemValues(input: {
       ? stringifyJson({ ...extracted, rowReview: { ...existingRowReview, reviewed: true } })
       : null;
 
-  const updated = await db.enquiryItem.update({
+  const { updated } = await db.$transaction(async (tx) => {
+    const updated = await tx.enquiryItem.update({
     where: { id: existing.id },
     data: {
       ...(nextExtractedJson ? { extractedJson: nextExtractedJson } : {}),
@@ -187,6 +190,49 @@ export async function updateEnquiryItemValues(input: {
           : existing.specSource,
       specConfirmedAt: input.confirm ? new Date() : existing.specConfirmedAt,
     },
+    });
+
+    // Durable outbox: the learning event is written in the *same transaction* as
+    // the corrected line. A crash after commit can no longer lose the event, and
+    // a learning failure can never roll the owner's correction back.
+    const correctionPayload = productCorrectionEventPayload(
+      {
+        description: existing.description,
+        material: existing.material,
+        grade: existing.grade,
+        standard: existing.standard,
+        size: existing.size,
+        brand: existing.brand,
+      },
+      {
+        description: updated.description,
+        material: updated.material,
+        grade: updated.grade,
+        standard: updated.standard,
+        size: updated.size,
+        brand: updated.brand,
+      },
+    );
+    try {
+      await recordLearningEvent(
+        {
+          type: "PRODUCT_CORRECTED",
+          organizationId: existing.organizationId,
+          sourceEnquiryId: existing.enquiryId,
+          sourceEnquiryItemId: existing.id,
+          actorLabel: "owner",
+          // Different corrections to the same line are distinct events; an exact
+          // replay of the same correction is deduplicated.
+          refs: [JSON.stringify(correctionPayload)],
+          payloadJson: correctionPayload,
+        },
+        tx,
+      );
+    } catch (learningErr) {
+      console.warn("[learning] failed to record PRODUCT_CORRECTED:", learningErr);
+    }
+
+    return { updated };
   });
 
   return { item: updated, missing };

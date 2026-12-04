@@ -14,6 +14,7 @@ import {
   reserveQuotationStockInTransaction,
   type InsufficientStockLine,
 } from "../inventory/reservations";
+import { recordLearningEvent } from "../learning";
 
 export type ApprovalDecision = "APPROVED" | "REJECTED" | "CHANGES_REQUESTED";
 
@@ -399,6 +400,7 @@ export async function decideApproval(input: {
     if (!item) return { ok: false, error: "The related product line no longer exists." };
 
     let chosenOfferId: string | null = null;
+    let chosenSupplierId: string | null = null;
     if (input.decision === "APPROVED") {
       // Approving a supplier commits the product to an order. Missing material,
       // property class or finish can change compatibility, so they must be
@@ -439,6 +441,7 @@ export async function decideApproval(input: {
         return { ok: false, error: "This supplier quotation has expired. Request a fresh quotation first." };
       }
       chosenOfferId = offer.id;
+      chosenSupplierId = offer.supplierId;
     }
 
     const applied = await db.$transaction(async (tx) => {
@@ -459,6 +462,28 @@ export async function decideApproval(input: {
             ? { approvedOfferId: chosenOfferId, sourcingStatus: "APPROVED" }
             : { sourcingStatus: "RESULTS_READY" },
       });
+
+      // Durable outbox: the supplier decision is recorded atomically with the
+      // approval, so a crash after commit cannot lose it. A learning failure is
+      // swallowed — the owner's decision is what must survive.
+      if (chosenSupplierId) {
+        try {
+          await recordLearningEvent(
+            {
+              type: input.decision === "APPROVED" ? "SUPPLIER_SELECTED" : "SUPPLIER_REJECTED",
+              organizationId: item.enquiry.organizationId,
+              sourceEnquiryId: item.enquiryId,
+              sourceEnquiryItemId: item.id,
+              supplierId: chosenSupplierId,
+              actorLabel: input.actorLabel ?? "owner",
+              payloadJson: { reason: input.reason?.trim() ?? null },
+            },
+            tx,
+          );
+        } catch (learningErr) {
+          console.warn("[learning] failed to record supplier decision:", learningErr);
+        }
+      }
       return true;
     });
     if (!applied) return { ok: false, error: "This item has already been decided." };
@@ -486,7 +511,7 @@ export async function decideApproval(input: {
         selectedOfferId: chosenOfferId,
         overrideOfIneligible: Boolean(
           input.decision === "APPROVED" &&
-            !item.offers.find((offer) => offer.id === chosenOfferId)?.isEligible,
+            !item.offers.find((candidate) => candidate.id === chosenOfferId)?.isEligible,
         ),
       },
     });

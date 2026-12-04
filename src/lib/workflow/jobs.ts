@@ -30,12 +30,44 @@ function jobScopeFilter(scope?: JobScope): Prisma.Sql {
 
 export const LEASE_MS = () => Math.max(60_000, env.WORKER_STALE_MS);
 
+/**
+ * Default claim priority per job type. Higher runs first.
+ *
+ * The point is responsiveness, not throughput: work the owner is waiting on
+ * (an outbound supplier email, an acknowledgement, a quotation build) must not
+ * sit behind a hundred deep-research jobs.
+ */
+export const JOB_PRIORITY: Record<string, number> = {
+  SEND_SUPPLIER_RFQ: 90,
+  SUPPLIER_REMINDER: 85,
+  BUILD_QUOTATION: 80,
+  INGEST_MESSAGE: 70,
+  EXTRACT_ENQUIRY: 65,
+  EXTRACT_SUPPLIER_REPLY: 60,
+  REPROCESS_DOCUMENTS: 55,
+  CHECK_INVENTORY: 50,
+  CHECK_INVENTORY_BATCH: 45,
+  SYNC_EMAIL: 40,
+  RENEW_EMAIL_WATCH: 35,
+  OPS_CHECK: 30,
+  OPS_DIGEST: 30,
+  RUN_SOURCING: 20,
+  RUN_DEEP_RESEARCH: 10,
+  PURGE_EXPIRED: 0,
+};
+
+export function defaultJobPriority(type: string): number {
+  return JOB_PRIORITY[type] ?? 30;
+}
+
 export async function enqueueJob(input: {
   type: JobType;
   payload: Record<string, unknown>;
   idempotencyKey: string;
   runAfter?: Date;
   maxAttempts?: number;
+  /** Overrides the per-type default priority. */
+  priority?: number;
 }): Promise<{ id: string; created: boolean }> {
   const organizationId = await requireTenantId();
   // ON CONFLICT DO NOTHING on (organizationId, idempotencyKey) is the only
@@ -50,6 +82,7 @@ export async function enqueueJob(input: {
         idempotencyKey: input.idempotencyKey,
         runAfter: input.runAfter ?? new Date(),
         maxAttempts: input.maxAttempts ?? 4,
+        priority: input.priority ?? defaultJobPriority(input.type),
       },
     ],
     skipDuplicates: true,
@@ -108,9 +141,18 @@ export type ClaimedJob = {
   lockedBy: string;
 };
 
-/** Atomically claims the next due job across all organizations. */
+/**
+ * Atomically claims the next due job across all organizations.
+ *
+ * Ordering is `priority DESC`, then the tenant's oldest due job, then FIFO, so
+ * interactive work wins and one company's flood cannot starve another. Two
+ * fair-share gates stop a single tenant from occupying the worker: a tenant
+ * total and a tighter tenant research ceiling.
+ */
 export async function claimJob(workerId: string, scope?: JobScope): Promise<ClaimedJob | null> {
   const leaseSeconds = Math.round(LEASE_MS() / 1000);
+  const tenantLimit = Math.max(1, env.JOB_TENANT_CONCURRENCY);
+  const researchLimit = Math.max(1, Math.min(env.JOB_TENANT_RESEARCH_CONCURRENCY, tenantLimit));
   const rows = await rawDb.$queryRaw<Array<{ id: string }>>`
     UPDATE "BackgroundJob"
        SET status = 'PROCESSING',
@@ -120,10 +162,29 @@ export async function claimJob(workerId: string, scope?: JobScope): Promise<Clai
            "leaseExpiresAt" = now() + make_interval(secs => ${leaseSeconds}),
            attempts = attempts + 1
      WHERE id = (
-       SELECT id FROM "BackgroundJob"
-        WHERE status = 'QUEUED' AND "runAfter" <= now() AND attempts < "maxAttempts"
-          ${jobScopeFilter(scope)}
-        ORDER BY "runAfter" ASC, "createdAt" ASC
+       SELECT j.id FROM "BackgroundJob" j
+        WHERE j.status = 'QUEUED' AND j."runAfter" <= now() AND j.attempts < j."maxAttempts"
+          ${scope ? Prisma.sql`AND j."organizationId" = ${scope.organizationId} AND j."type" IN (${Prisma.join(scope.types)})` : Prisma.empty}
+          AND (
+            SELECT count(*) FROM "BackgroundJob" busy
+             WHERE busy."organizationId" = j."organizationId" AND busy.status = 'PROCESSING'
+          ) < ${tenantLimit}
+          AND (
+            j.type NOT IN ('RUN_DEEP_RESEARCH', 'RUN_SOURCING')
+            OR (
+              SELECT count(*) FROM "BackgroundJob" research
+               WHERE research."organizationId" = j."organizationId"
+                 AND research.status = 'PROCESSING'
+                 AND research.type IN ('RUN_DEEP_RESEARCH', 'RUN_SOURCING')
+            ) < ${researchLimit}
+          )
+        ORDER BY j.priority DESC,
+          (
+            SELECT min(head."createdAt") FROM "BackgroundJob" head
+             WHERE head."organizationId" = j."organizationId"
+               AND head.status = 'QUEUED' AND head."runAfter" <= now()
+          ) ASC,
+          j."runAfter" ASC, j."createdAt" ASC
         FOR UPDATE SKIP LOCKED
         LIMIT 1
      )

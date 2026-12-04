@@ -38,6 +38,7 @@ import { DocumentReviewCard } from "@/components/document-review";
 import type { DocumentPackageSummary } from "@/lib/intake/documentIntelligence";
 import type { RowSourceEvidence } from "@/lib/ai/rowEvidence";
 import type { ExtractionResult } from "@/lib/validation/extraction";
+import { recentProgressForEnquiry } from "@/lib/workflow/progress";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -114,6 +115,9 @@ export default async function EnquiryDetailPage({
   const originalImage = enquiry.attachments.find((attachment) =>
     attachment.mimeType.startsWith("image/"),
   );
+  // Durable checkpoints written by the worker. One indexed read, newest last, so
+  // the owner sees what the system is doing instead of a blank spinner.
+  const progress = await recentProgressForEnquiry(user.organizationId, enquiry.id, 6);
 
   return (
     <div className="space-y-5">
@@ -141,6 +145,32 @@ export default async function EnquiryDetailPage({
       {flags.saved ? <Notice tone="ok">Saved.</Notice> : null}
       {flags.queued ? <Notice tone="info">Supplier search queued. Results will appear here shortly.</Notice> : null}
       {flags.stock ? <Notice tone="info">Stock has been checked again.</Notice> : null}
+
+      {progress.length > 0 ? (
+        <section aria-label="Processing progress" className="rounded-control border border-line bg-elevated/40 px-4 py-3">
+          <p className="text-[10px] font-medium uppercase tracking-wide text-muted">Processing progress</p>
+          <ol className="mt-2 space-y-1.5">
+            {progress.map((event, index) => (
+              <li key={event.id} className="flex items-start gap-2 text-xs">
+                <span
+                  aria-hidden
+                  className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
+                    event.state === "FAILED"
+                      ? "bg-danger"
+                      : index === progress.length - 1
+                        ? "bg-accent"
+                        : "bg-line"
+                  }`}
+                />
+                <span className="text-ink">{event.message}</span>
+                <time className="ml-auto shrink-0 text-muted" dateTime={event.createdAt.toISOString()}>
+                  {timeAgo(event.createdAt, tz)}
+                </time>
+              </li>
+            ))}
+          </ol>
+        </section>
+      ) : null}
 
       {/* Review workflow summary */}
       {enquiry.items.length > 0 ? (

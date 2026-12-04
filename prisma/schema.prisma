@@ -103,6 +103,9 @@ model Organization {
   ownerInvitations         OwnerInvitation[]
   mfaChallenges            MfaChallenge[]
   backgroundJobs           BackgroundJob[]
+  jobProgressEvents        JobProgressEvent[]
+  learningEvents           LearningEvent[]
+  knowledgeRecords         KnowledgeRecord[]
   webhookEvents            WebhookEvent[]
   numberSequences          NumberSequence[]
   auditLogs                AuditLog[]
@@ -1546,6 +1549,9 @@ model BackgroundJob {
   maxAttempts    Int          @default(3)
   idempotencyKey String
   progress       String?
+  /// Higher values are claimed first. Interactive work (a supplier email the
+  /// owner just sent) outranks bulk research so the queue never feels stalled.
+  priority       Int          @default(0)
   runAfter       DateTime     @default(now())
   lockedAt       DateTime?
   lockedBy       String?
@@ -1558,9 +1564,106 @@ model BackgroundJob {
 
   @@unique([organizationId, idempotencyKey])
   @@index([status, runAfter])
+  @@index([status, priority, runAfter])
   @@index([status, leaseExpiresAt])
   @@index([organizationId, status])
   @@index([organizationId])
+}
+
+/// One durable business event the learning engine may learn from.
+///
+/// `dedupeKey` makes recording idempotent: a webhook retry, a repeated job or a
+/// replayed action can never create the same learning twice.
+model LearningEvent {
+  id             String       @id @default(cuid())
+  organizationId String       @default("__unset__")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  type           String
+  dedupeKey      String
+  /// The business row this event was derived from (audit entry, approval, delivery…).
+  sourceEventId  String?
+  enquiryId      String?
+  enquiryItemId  String?
+  supplierId     String?
+  actorLabel     String       @default("system")
+  payloadJson    String       @default("{}")
+  status         String       @default("RECORDED") // RECORDED | PROCESSED | SKIPPED | FAILED
+  /// Processing attempts; a failed event is retried with backoff up to a cap.
+  attempts       Int          @default(0)
+  processedAt    DateTime?
+  lastError      String?
+  createdAt      DateTime     @default(now())
+
+  @@unique([organizationId, dedupeKey])
+  @@index([organizationId, createdAt])
+  @@index([organizationId, status, attempts])
+  @@index([enquiryId])
+  @@index([enquiryItemId])
+  @@index([supplierId])
+  @@index([sourceEventId])
+}
+
+/// Verified or candidate business knowledge with provenance and versioning.
+///
+/// The original extraction is never rewritten; a correction creates a new record
+/// that supersedes the previous one while the old row stays for audit.
+model KnowledgeRecord {
+  id               String            @id @default(cuid())
+  organizationId   String            @default("__unset__")
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  kind             String
+  status           String            @default("INFERRED")
+  scope            String            @default("TENANT")
+  scopeRef         String?
+  subjectKey       String
+  attribute        String?
+  valueJson        String            @default("{}")
+  originalValueJson String?
+  confidence       Float             @default(0)
+  evidenceJson     String            @default("[]")
+  sourceEventId    String?
+  sourceEnquiryId  String?
+  version          Int               @default(1)
+  supersededById   String?           @unique
+  supersededBy     KnowledgeRecord?  @relation("KnowledgeSupersession", fields: [supersededById], references: [id], onDelete: SetNull)
+  supersedes       KnowledgeRecord[] @relation("KnowledgeSupersession")
+  approvedById     String?
+  approvedAt       DateTime?
+  lastVerifiedAt   DateTime?
+  expiresAt        DateTime?
+  createdByLabel   String            @default("system")
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  @@index([organizationId, kind, subjectKey])
+  @@index([organizationId, status])
+  @@index([organizationId, scope, scopeRef])
+  @@index([sourceEventId])
+  @@index([sourceEnquiryId])
+  @@index([organizationId, createdAt])
+}
+
+/// Durable, monotonically ordered progress for one processing job.
+///
+/// Progress lives in PostgreSQL rather than in a provider push, so a browser
+/// that reconnects (or a tab opened half an hour later) can replay everything
+/// from its last event id, and a dropped connection never affects processing.
+model JobProgressEvent {
+  id             BigInt       @id @default(autoincrement())
+  organizationId String       @default("__unset__")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  jobId          String?
+  enquiryId      String?
+  /// Machine state: RECEIVED | EXTRACTING | SOURCING | RESEARCHING | REVIEW | DONE | FAILED
+  state          String
+  message        String
+  detailJson     String       @default("{}")
+  createdAt      DateTime     @default(now())
+
+  @@index([organizationId, id])
+  @@index([enquiryId, id])
+  @@index([jobId])
+  @@index([createdAt])
 }
 
 /// Durable webhook receipt. A provider delivery is acknowledged only after its
@@ -1648,10 +1751,17 @@ model AiUsage {
   enquiryId        String?
   success          Boolean      @default(true)
   error            String?
+  /// Capability the gateway routed to (routine | vision | reasoning | escalation).
+  capability       String?
+  latencyMs        Int?
+  retryCount       Int          @default(0)
+  fallbackReason   String?
+  traceId          String?
   createdAt        DateTime     @default(now())
 
   @@index([organizationId, createdAt])
   @@index([organizationId, jobType])
+  @@index([traceId])
 }
 
 /// Organization-scoped search/page cache. Keys include the normalized query.

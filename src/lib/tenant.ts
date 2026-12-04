@@ -83,6 +83,7 @@ export const TENANT_MODELS = new Set([
   "MaterialEquivalence",
   "Integration",
   "BackgroundJob",
+  "JobProgressEvent",
   "WebhookEvent",
   "NumberSequence",
   "AuditLog",
@@ -113,6 +114,8 @@ export const TENANT_MODELS = new Set([
   "SupplierPayment",
   "OrderStatusEvent",
   "OrderDiscrepancy",
+  "LearningEvent",
+  "KnowledgeRecord",
 ]);
 
 export class TenantContextError extends Error {

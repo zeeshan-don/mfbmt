@@ -78,7 +78,17 @@ type ChatOptions = {
   enquiryId?: string | null;
   /** Deep Research supplies this so paid calls are reserved before fetch(). */
   researchBudget?: ResearchBudgetContext;
+  /** Routing evidence written by the AI gateway. */
+  capability?: string;
+  traceId?: string;
+  retryCount?: number;
+  fallbackReason?: string | null;
 };
+
+/** Monotonic enough for request correlation; never derived from customer data. */
+export function newTraceId(): string {
+  return `ai-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
 
 class ResearchBudgetBlockedError extends Error {
   constructor(readonly reason: string) {
@@ -97,6 +107,8 @@ function stripFences(content: string): string {
 }
 
 export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions, schema: S): Promise<AIResult<z.infer<S>>> {
+  const startedAt = Date.now();
+  const traceId = options.traceId ?? newTraceId();
   const timeoutResult = { ok: false, error: "AI request timed out." } as const;
   if (options.signal?.aborted) return timeoutResult;
   const status = aiStatus();
@@ -305,6 +317,11 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
         outputTokens,
         estimatedCostUsd: estimateAiCostUsd(inputTokens, outputTokens),
         enquiryId: options.enquiryId ?? null,
+        capability: options.capability ?? null,
+        latencyMs: Date.now() - startedAt,
+        retryCount: options.retryCount ?? 0,
+        fallbackReason: options.fallbackReason ?? null,
+        traceId,
       });
     } else {
       // Some gateways omit usage. Record the call with unknown cost rather than
@@ -317,6 +334,11 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
         outputTokens: 0,
         estimatedCostUsd: null,
         enquiryId: options.enquiryId ?? null,
+        capability: options.capability ?? null,
+        latencyMs: Date.now() - startedAt,
+        retryCount: options.retryCount ?? 0,
+        fallbackReason: options.fallbackReason ?? null,
+        traceId,
       });
     }
     return {

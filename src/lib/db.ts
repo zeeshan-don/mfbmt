@@ -91,14 +91,33 @@ function tenantModel(model: string): AnyRecord {
         if (typeof operation !== "string") return undefined;
         if (operation === "then") return undefined;
         return async (...args: unknown[]) => {
-          const client = cachedScopedClient(await tenantId(`${model}.${operation}`));
-          const delegate = (client as unknown as AnyRecord)[model] as AnyRecord;
-          const method = delegate[operation] as (...params: unknown[]) => Promise<unknown>;
-          return method.apply(delegate, args);
+          const startedAt = performance.now();
+          try {
+            const client = cachedScopedClient(await tenantId(`${model}.${operation}`));
+            const delegate = (client as unknown as AnyRecord)[model] as AnyRecord;
+            const method = delegate[operation] as (...params: unknown[]) => Promise<unknown>;
+            return await method.apply(delegate, args);
+          } finally {
+            queryObserver?.({ model, operation, durationMs: performance.now() - startedAt });
+          }
         };
       },
     },
   );
+}
+
+/**
+ * Query observation hook for benchmarking and diagnostics.
+ *
+ * It records the model/operation and duration of each query dispatched through
+ * the tenant facade. Production never installs an observer, so the cost is a
+ * single null check per query.
+ */
+export type QueryObservation = { model: string; operation: string; durationMs: number };
+let queryObserver: ((observation: QueryObservation) => void) | null = null;
+
+export function observeQueries(observer: ((observation: QueryObservation) => void) | null): void {
+  queryObserver = observer;
 }
 
 const modelFacades = new Map<string, AnyRecord>();

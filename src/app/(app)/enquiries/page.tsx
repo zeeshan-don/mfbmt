@@ -22,7 +22,7 @@ const FILTERS = [
 export default async function EnquiriesPage({
   searchParams,
 }: {
-  searchParams: Promise<{ status?: string; q?: string; filter?: string }>;
+  searchParams: Promise<{ status?: string; q?: string; filter?: string; after?: string }>;
 }) {
   const user = await requirePermission("enquiries.view");
   const tz = user.organizationTimezone;
@@ -30,6 +30,9 @@ export default async function EnquiriesPage({
   const status = params.status && params.status !== "all" ? params.status : undefined;
   const filter = params.filter;
   const query = params.q?.trim();
+  // Keyset pagination: the page never asks the database for an offset it has to
+  // count through, and the tenant guard keeps the cursor inside this company.
+  const after = params.after?.trim();
   const limits = await getOrgLimits();
   const overdueBefore = new Date(Date.now() - limits.slaOverdueHours * 60 * 60 * 1000);
 
@@ -55,6 +58,7 @@ export default async function EnquiriesPage({
     },
     orderBy: { createdAt: "desc" },
     take: 60,
+    ...(after ? { cursor: { id: after }, skip: 1 } : {}),
     include: {
       items: { select: { id: true, description: true, inventoryStatus: true, sourcingStatus: true, missingFields: true } },
       quotations: { select: { id: true, status: true, quoteNumber: true }, orderBy: { version: "desc" }, take: 1 },
@@ -191,10 +195,27 @@ export default async function EnquiriesPage({
         )}
       </Card>
 
-      <p className="text-[11px] text-muted">
-        Showing {enquiries.length} enquir{enquiries.length === 1 ? "y" : "ies"}.{" "}
-        {enquiries[0] ? `Latest: ${truncate(enquiries[0].rawText, 80)}` : ""}
-      </p>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
+        <p>
+          Showing {enquiries.length} enquir{enquiries.length === 1 ? "y" : "ies"}.{" "}
+          {enquiries[0] ? `Latest: ${truncate(enquiries[0].rawText, 80)}` : ""}
+        </p>
+        {enquiries.length === 60 ? (
+          <Link
+            href={(() => {
+              const next = new URLSearchParams();
+              if (status) next.set("status", status);
+              if (filter) next.set("filter", filter);
+              if (query) next.set("q", query);
+              next.set("after", enquiries[enquiries.length - 1].id);
+              return `/enquiries?${next.toString()}`;
+            })()}
+            className="rounded-control border border-line bg-surface px-2.5 py-1.5 text-xs text-ink hover:bg-elevated"
+          >
+            Older enquiries
+          </Link>
+        ) : null}
+      </div>
     </div>
   );
 }

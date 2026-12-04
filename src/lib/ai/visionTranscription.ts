@@ -286,20 +286,28 @@ function normalizeRow(
   const grounded = coerceVisionAttributes(source.attributes, [rowText, sectionHeading].filter(Boolean).join("\n"));
   const extraRaw = source.extraAttributes;
   const extraAttributes = grounded.extraAttributes;
-  if (extraRaw && typeof extraRaw === "object" && !Array.isArray(extraRaw)) {
-    // A map-shaped extraAttributes is handled by coerceVisionAttributes; the
-    // array shape carries its label inside each entry.
-    for (const [label, entry] of Object.entries(extraRaw as Record<string, unknown>)) {
-      const name = textOf(label, 40);
-      if (!name || extraAttributes[name]) continue;
-      const record = (entry ?? {}) as Record<string, unknown>;
-      const value = textOf(record.value ?? entry, 120);
-      const evidence = textOf(record.evidence, 240);
-      if (value && isGroundedInRow(evidence ?? value, rowText) && isGroundedInRow(value, evidence ?? value)) {
-        extraAttributes[name] = { value, evidence: evidence ?? value };
-      } else if (value) {
-        grounded.dropped.push(`extra:${name}`);
-      }
+  // Two shapes are accepted: a map keyed by label, and an array whose entries
+  // carry the label. Both are grounded the same way, and an ungrounded value
+  // is dropped with a flag instead of being trusted.
+  const extraEntries: Array<[unknown, unknown]> = Array.isArray(extraRaw)
+    ? extraRaw.map((entry) => [
+        (entry as Record<string, unknown> | null)?.label ??
+          (entry as Record<string, unknown> | null)?.name,
+        entry,
+      ])
+    : extraRaw && typeof extraRaw === "object"
+      ? Object.entries(extraRaw as Record<string, unknown>)
+      : [];
+  for (const [label, entry] of extraEntries) {
+    const name = textOf(label, 40);
+    if (!name || extraAttributes[name]) continue;
+    const record = (entry ?? {}) as Record<string, unknown>;
+    const value = textOf(record.value ?? entry, 120);
+    const evidence = textOf(record.evidence, 240);
+    if (value && isGroundedInRow(evidence ?? value, rowText) && isGroundedInRow(value, evidence ?? value)) {
+      extraAttributes[name] = { value, evidence: evidence ?? value };
+    } else if (value) {
+      grounded.dropped.push(`extra:${name}`);
     }
   }
 

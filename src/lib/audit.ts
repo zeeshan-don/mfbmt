@@ -4,6 +4,8 @@ import { getTenantId, TenantContextError } from "./tenant";
 import { getCurrentOrganization } from "./organization";
 import { stringifyJson } from "./json";
 import { outboundOperationKey, sendOutboundOnce } from "./outbound/messages";
+import { recordLearningEvent } from "./learning/events";
+import type { LearningEventType } from "./learning/types";
 
 export async function writeAudit(input: {
   actorId?: string | null;
@@ -28,6 +30,8 @@ export async function writeAudit(input: {
   };
   try {
     await db.auditLog.create({ data: { ...data, organizationId: organizationId ?? undefined } });
+    // Record a durable learning event for actions that the learning engine cares about.
+    await maybeRecordLearningEventForAction(input);
   } catch (error) {
     // Sign-in failures happen before a tenant is known. They are still audited,
     // with a null organization, using the unscoped client.
@@ -175,5 +179,43 @@ export async function notifyOwner(input: {
     }
   } catch (error) {
     console.error("[notify] failed", input.type, error);
+  }
+}
+
+/**
+ * When an audit entry corresponds to a learning-relevant action, record a
+ * durable learning event for it. This keeps events tied to the same transaction
+ * as the audit, and makes the learning dashboard traceable from audit records.
+ */
+async function maybeRecordLearningEventForAction(input: {
+  action: string;
+  entityType?: string | null;
+  entityId?: string | null;
+  meta?: Record<string, unknown>;
+  organizationId?: string | null;
+}) {
+  const tenantId = input.organizationId ?? getTenantId();
+  if (!tenantId) return;
+
+  const eventMap: Record<string, { type: LearningEventType; metaKey?: string }> = {
+    "quotation.approved": { type: "CUSTOMER_QUOTATION_ACCEPTED" },
+    "quotation.rejected": { type: "CUSTOMER_QUOTATION_REJECTED" },
+    "purchase_order.approved": { type: "ORDER_CREATED" },
+    "purchase_order.rejected": { type: "SUPPLIER_REJECTED" },
+    "delivery.proof_recorded": { type: "DELIVERY_PROVED" },
+  };
+
+  const event = eventMap[input.action];
+  if (!event) return;
+
+  try {
+    await recordLearningEvent({
+      type: event.type,
+      organizationId: tenantId,
+      sourceEventId: input.entityId ?? undefined,
+      payloadJson: input.meta ?? {},
+    });
+  } catch (learningErr) {
+    console.warn("[learning] failed to record event for audit action:", input.action, learningErr);
   }
 }

@@ -18,6 +18,7 @@ import {
   BarChart3,
   Send,
   PackageCheck,
+  Brain,
   Loader2,
 } from "lucide-react";
 
@@ -40,6 +41,7 @@ const items: NavItem[] = [
   { href: "/approvals", label: "Approvals", icon: BadgeCheck, ownerOnly: true },
   { href: "/orders", label: "Sales orders", icon: PackageCheck, ownerOnly: true },
   { href: "/activity", label: "Activity", icon: Activity },
+  { href: "/learning", label: "Business learning", icon: Brain, ownerOnly: true },
   { href: "/usage", label: "Usage & cost", icon: BarChart3, ownerOnly: true },
   { href: "/reports", label: "Reports", icon: BarChart3, ownerOnly: true },
   { href: "/integrations", label: "Integrations", icon: PlugZap, ownerOnly: true },
