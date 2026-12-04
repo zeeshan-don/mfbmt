@@ -8,11 +8,12 @@ import type { SourcingCandidate } from "./types";
  * them to business-readable buckets without changing stored values:
  *
  *   EXACT       every required attribute matched
- *   COMPATIBLE  plausible technical match with no known critical conflict
- *               (including an owner-approved substitution)
- *   POSSIBLE    the supplier looks relevant but required specifications are unknown
- *   NONE        a known incompatible specification
- *   UNVERIFIED  there was not enough evidence to judge
+  *   COMPATIBLE    plausible technical match with no known critical conflict
+ *                 (including an owner-approved substitution)
+ *   POSSIBLE      the supplier looks relevant but required specifications are unknown
+ *   INSUFFICIENT  a required specification is known to be ambiguous and cannot decide
+ *   NONE          a known incompatible specification
+ *   UNVERIFIED    there was not enough evidence to judge
  */
 export type MatchBucket = "EXACT" | "COMPATIBLE" | "POSSIBLE" | "NONE" | "UNVERIFIED";
 

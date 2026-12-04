@@ -213,24 +213,23 @@ export async function updateEnquiryItemValues(input: {
         brand: updated.brand,
       },
     );
-    try {
-      await recordLearningEvent(
-        {
-          type: "PRODUCT_CORRECTED",
-          organizationId: existing.organizationId,
-          sourceEnquiryId: existing.enquiryId,
-          sourceEnquiryItemId: existing.id,
-          actorLabel: "owner",
-          // Different corrections to the same line are distinct events; an exact
-          // replay of the same correction is deduplicated.
-          refs: [JSON.stringify(correctionPayload)],
-          payloadJson: correctionPayload,
-        },
-        tx,
-      );
-    } catch (learningErr) {
-      console.warn("[learning] failed to record PRODUCT_CORRECTED:", learningErr);
-    }
+    // Written in the same transaction, without a swallowed error: if the event
+    // cannot be persisted, the correction does not commit. The consumer runs
+    // asynchronously, so a worker outage still never blocks the owner.
+    await recordLearningEvent(
+      {
+        type: "PRODUCT_CORRECTED",
+        organizationId: existing.organizationId,
+        sourceEnquiryId: existing.enquiryId,
+        sourceEnquiryItemId: existing.id,
+        actorLabel: "owner",
+        // Different corrections to the same line are distinct events; an exact
+        // replay of the same correction is deduplicated.
+        refs: [JSON.stringify(correctionPayload)],
+        payloadJson: correctionPayload,
+      },
+      tx,
+    );
 
     return { updated };
   });

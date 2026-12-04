@@ -10,7 +10,11 @@ import {
   deactivateKnowledgeRecord,
 } from "@/lib/learning/knowledge";
 import { KNOWLEDGE_STATUS_WITH_RANK } from "@/lib/learning/types";
-import { drainLearningEvents, learningEventStats } from "@/lib/learning/processor";
+import {
+  drainLearningEvents,
+  learningEventStats,
+  retryLearningEvent,
+} from "@/lib/learning/processor";
 
 export const dynamic = "force-dynamic";
 
@@ -110,6 +114,23 @@ export async function POST(req: NextRequest) {
   }
 
   const actorLabel = user.name ?? user.email;
+
+  // Operator recovery: re-queue a failed or quarantined event after its cause
+  // has been corrected. Reprocessing stays idempotent.
+  if (action === "retry") {
+    const requeued = await retryLearningEvent({
+      organizationId: user.organizationId,
+      eventId: knowledgeId,
+      actorLabel: user.name ?? user.email,
+    });
+    if (!requeued) {
+      return NextResponse.json(
+        { error: "Only a failed or quarantined event can be re-queued" },
+        { status: 409 },
+      );
+    }
+    return NextResponse.json({ ok: true, id: knowledgeId, status: "RECORDED" });
+  }
 
   let record;
   switch (action) {

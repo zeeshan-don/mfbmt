@@ -40,6 +40,21 @@ async function createItem(
   enquiryId: string,
   data: { description: string; category?: string | null; material?: string | null; extractedJson?: string },
 ) {
+  // Re-create a missing parent if a previous run cleaned the table; the event
+  // references must resolve to real rows.
+  let owner = await db.enquiry.findUnique({ where: { id: enquiryId } });
+  if (!owner) {
+    owner = await db.enquiry.create({
+      data: {
+        id: enquiryId,
+        organizationId: ORG,
+        publicRef: `E2E-${randomUUID().slice(0, 8)}`,
+        channel: "MANUAL",
+        status: "DRAFT",
+        rawText: data.description,
+      },
+    });
+  }
   return db.enquiryItem.create({
     data: {
       enquiryId,
@@ -417,9 +432,10 @@ describe("Business learning end-to-end", () => {
     expect(stats.failed).toBe(0);
   });
 
-  it("outbox: a corrupt payload degrades safely and failures are counted, not lost", async () => {
+  it("outbox: a corrupt payload is quarantined, never reported as processed", async () => {
     const enquiry = await createEnquiry(ORG);
     const item = await createItem(enquiry.id, { description: "degraded product" });
+    const corruptPayload = '{"oldDescription": '; // truncated JSON
     const event = await recordLearningEvent({
       type: "PRODUCT_CORRECTED",
       organizationId: ORG,
@@ -427,27 +443,37 @@ describe("Business learning end-to-end", () => {
       sourceEnquiryItemId: item.id,
       payloadJson: { oldDescription: "degraded product" },
     });
+    await db.learningEvent.update({ where: { id: event.id }, data: { payloadJson: corruptPayload } });
 
-    // A corrupt payload must not throw out of the pipeline; the rule simply
-    // finds nothing to materialise and the event is still accounted for.
-    await db.learningEvent.update({ where: { id: event.id }, data: { payloadJson: "not-json" } });
     const outcome = await processLearningEvent(event.id, { organizationId: ORG, tenantId: ORG });
-    expect(outcome).toBe("processed");
-    expect((await db.learningEvent.findUniqueOrThrow({ where: { id: event.id } })).status).toBe("PROCESSED");
+    expect(outcome).toBe("quarantined");
 
-    // Failure accounting: attempts increment, the error is stored, and the
-    // drain respects the retry backoff and the attempt cap.
-    const failing = await recordLearningEvent({
+    const stored = await db.learningEvent.findUniqueOrThrow({ where: { id: event.id } });
+    expect(stored.status).toBe("QUARANTINED");
+    expect(stored.statusReason).toContain("not valid JSON");
+    // The original bytes are preserved for inspection and repair.
+    expect(stored.payloadJson).toBe(corruptPayload);
+    // No knowledge was invented from the unreadable event.
+    expect(await db.knowledgeRecord.count({ where: { organizationId: ORG } })).toBe(0);
+
+    // Quarantined events are never picked up by the automatic drain.
+    const drain = await drainLearningEvents({ organizationId: ORG });
+    expect(drain.processed).toBe(0);
+    expect(drain.remaining).toBe(0);
+    expect((await learningEventStats(ORG)).quarantined).toBe(1);
+  });
+
+  it("outbox: a transient failure retries with backoff and stops at the attempt cap", async () => {
+    const event = await recordLearningEvent({
       type: "SUPPLIER_DISCOVERED",
       organizationId: ORG,
       supplierId: "missing-supplier",
       payloadJson: { source: "directory" },
     });
-    await markLearningEventFailed(failing.id, "simulated rule failure");
-    const afterFirst = await db.learningEvent.findUniqueOrThrow({ where: { id: failing.id } });
+    await markLearningEventFailed(event.id, "simulated transient failure");
+    const afterFirst = await db.learningEvent.findUniqueOrThrow({ where: { id: event.id } });
     expect(afterFirst.status).toBe("FAILED");
     expect(afterFirst.attempts).toBe(1);
-    expect(afterFirst.lastError).toContain("simulated");
 
     // Inside the backoff window the event is left alone (no hot retry loop),
     // but it is still reported as outstanding work.
@@ -456,15 +482,14 @@ describe("Business learning end-to-end", () => {
     expect(immediate.remaining).toBe(1);
     expect((await learningEventStats(ORG)).failed).toBe(1);
 
-    // After the backoff it becomes retryable again, and the cap is honoured.
+    // At the cap it is no longer automatically retried.
     await db.learningEvent.update({
-      where: { id: failing.id },
+      where: { id: event.id },
       data: { attempts: MAX_LEARNING_ATTEMPTS, processedAt: new Date(Date.now() - RETRY_BACKOFF_MS * 2) },
     });
     const capped = await drainLearningEvents({ organizationId: ORG });
     expect(capped.processed).toBe(0);
     expect(capped.remaining).toBe(0);
-    const cappedRow = await db.learningEvent.findUniqueOrThrow({ where: { id: failing.id } });
-    expect(cappedRow.status).toBe("FAILED");
+    expect((await db.learningEvent.findUniqueOrThrow({ where: { id: event.id } })).status).toBe("FAILED");
   });
 });

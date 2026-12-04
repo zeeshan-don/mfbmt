@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS "KnowledgeRecord" (
   "originalValueJson" TEXT,
   "confidence" DOUBLE PRECISION NOT NULL DEFAULT 0,
   "evidenceJson" TEXT NOT NULL DEFAULT '[]',
+  "sourceEventId" TEXT,
   "sourceEnquiryId" TEXT,
   "version" INTEGER NOT NULL DEFAULT 1,
   "supersededById" TEXT,

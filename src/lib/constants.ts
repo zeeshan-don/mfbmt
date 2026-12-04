@@ -55,8 +55,11 @@ export const SOURCING_STATUS_LABELS: Record<string, string> = {
   RESULTS_READY: "Options ready",
   AWAITING_APPROVAL: "Awaiting approval",
   APPROVED: "Approved",
-  NO_RESULTS: "No supplier price found",
+  NOT_CONFIGURED: "Search not configured",
   FAILED: "Search failed",
+  NO_RESULTS: "No supplier price found",
+  SUPPLIER_FOUND_QUOTE_NEEDED: "Supplier found — quote needed",
+  OPTIONS_READY: "Options ready",
   NOT_REQUIRED: "Covered by stock",
 };
 
@@ -72,6 +75,7 @@ export const OFFER_STATUS_LABELS: Record<string, string> = {
   DISCOVERED: "Supplier discovered",
   LISTING_FOUND: "Product listing found",
   POSSIBLE_MATCH: "Possible match — not verified",
+  LEAD: "Lead — request a quote",
   VERIFIED: "Specification verified",
   CONTACTED: "Supplier contacted",
   QUOTE_RECEIVED: "Quotation received",

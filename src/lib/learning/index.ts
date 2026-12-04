@@ -1,8 +1,11 @@
-import { processLearningEvent as processLearningEventInternal } from "./rules";
+import {
+  processLearningEvent as processLearningEventInternal,
+  type LearningOutcome,
+} from "./rules";
 
 // ─── Event processing ─────────────────────────────────────────────────────────
 
-export type ProcessResult = "processed" | "skipped" | "failed";
+export type ProcessResult = LearningOutcome;
 
 export async function processLearningEvent(
   eventId: string,

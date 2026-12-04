@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import { requireOwner } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
-import { KnowledgeKindBadge, KnowledgeStatusBadge } from "@/components/knowledge-badge";
+import { EventStatusBadge, KnowledgeKindBadge, KnowledgeStatusBadge } from "@/components/knowledge-badge";
 import { Card, CardHeader, DataTable, EmptyState, Notice, PageHeader, Td, Th } from "@/components/ui";
 import {
   knowledgeCounts,
@@ -47,6 +47,8 @@ export default async function LearningDashboardPage() {
         enquiryId: true,
         supplierId: true,
         actorLabel: true,
+        attempts: true,
+        statusReason: true,
         lastError: true,
         createdAt: true,
       },
@@ -83,12 +85,36 @@ export default async function LearningDashboardPage() {
           <CardHeader title="Awaiting processing" description="Recorded events the consumer has not reached yet." />
           <p className="px-4 pb-4 text-2xl font-semibold text-ink">{pipeline.pending}</p>
           <p className="px-4 pb-4 text-[11px] text-muted">
-            {pipeline.failed > 0
-              ? `${pipeline.failed} failed event${pipeline.failed === 1 ? "" : "s"} waiting for retry`
-              : "No failed events"}
+            {pipeline.retrying > 0
+              ? `${pipeline.retrying} retrying`
+              : pipeline.inFlight > 0
+                ? `${pipeline.inFlight} in flight`
+                : "Nothing in flight"}
           </p>
         </Card>
       </div>
+
+      <Card>
+        <CardHeader
+          title="Pipeline health"
+          description="A quarantined event is a permanent failure and is never counted as learned."
+        />
+        <div className="grid gap-3 px-4 pb-4 sm:grid-cols-2 lg:grid-cols-4">
+          <PipelineStat label="Processed" value={pipeline.processed} hint="Knowledge materialised" />
+          <PipelineStat label="No-op" value={pipeline.noop} hint="Valid, intentionally no rule" />
+          <PipelineStat label="Quarantined" value={pipeline.quarantined} hint="Needs an operator" />
+          <PipelineStat label="Failed (retrying)" value={pipeline.failed} hint={`${pipeline.totalAttempts} total retries`} />
+        </div>
+        <p className="px-4 pb-4 text-[11px] text-muted">
+          {pipeline.oldestPendingAt
+            ? `Oldest pending event: ${formatDateTime(pipeline.oldestPendingAt, tz)} (${Math.round(pipeline.lagMs / 60000)} min lag). `
+            : "No pending events. "}
+          {pipeline.lastProcessedAt
+            ? `Last successful drain: ${formatDateTime(pipeline.lastProcessedAt, tz)}. `
+            : "No successful drain yet. "}
+          {pipeline.processedLastHour} processed in the last hour.
+        </p>
+      </Card>
 
       <Card>
         <CardHeader title="By trust status" description="How much of the current knowledge is usable without review." />
@@ -161,6 +187,8 @@ export default async function LearningDashboardPage() {
               <tr>
                 <Th>Type</Th>
                 <Th>Processing</Th>
+                <Th align="right">Tries</Th>
+                <Th>Reason</Th>
                 <Th>Enquiry</Th>
                 <Th>Supplier</Th>
                 <Th>Actor</Th>
@@ -171,11 +199,14 @@ export default async function LearningDashboardPage() {
               {events.map((event) => (
                 <tr key={event.id}>
                   <Td><span className="font-mono text-[11px] text-ink">{event.type}</span></Td>
+                  <Td><EventStatusBadge status={event.status} /></Td>
+                  <Td align="right">
+                    <span className="text-xs tabular text-muted">{event.attempts}</span>
+                  </Td>
                   <Td>
-                    <KnowledgeStatusBadge status={event.status} />
-                    {event.lastError ? (
-                      <span className="ml-2 text-[11px] text-danger">{event.lastError.slice(0, 60)}</span>
-                    ) : null}
+                    <span className="text-[11px] text-muted" title={event.lastError ?? undefined}>
+                      {(event.statusReason ?? event.lastError ?? "—").slice(0, 60)}
+                    </span>
                   </Td>
                   <Td><span className="text-xs text-muted">{event.enquiryId ? event.enquiryId.slice(0, 12) : "—"}</span></Td>
                   <Td><span className="text-xs text-muted">{event.supplierId ? event.supplierId.slice(0, 12) : "—"}</span></Td>
@@ -187,6 +218,16 @@ export default async function LearningDashboardPage() {
           </DataTable>
         )}
       </Card>
+    </div>
+  );
+}
+
+function PipelineStat({ label, value, hint }: { label: string; value: number; hint: string }) {
+  return (
+    <div className="rounded-lg border border-line px-3 py-2.5">
+      <p className="text-[11px] uppercase tracking-wide text-muted">{label}</p>
+      <p className="text-xl font-semibold text-ink">{value}</p>
+      <p className="text-[11px] text-muted">{hint}</p>
     </div>
   );
 }

@@ -467,22 +467,20 @@ export async function decideApproval(input: {
       // approval, so a crash after commit cannot lose it. A learning failure is
       // swallowed — the owner's decision is what must survive.
       if (chosenSupplierId) {
-        try {
-          await recordLearningEvent(
-            {
-              type: input.decision === "APPROVED" ? "SUPPLIER_SELECTED" : "SUPPLIER_REJECTED",
-              organizationId: item.enquiry.organizationId,
-              sourceEnquiryId: item.enquiryId,
-              sourceEnquiryItemId: item.id,
-              supplierId: chosenSupplierId,
-              actorLabel: input.actorLabel ?? "owner",
-              payloadJson: { reason: input.reason?.trim() ?? null },
-            },
-            tx,
-          );
-        } catch (learningErr) {
-          console.warn("[learning] failed to record supplier decision:", learningErr);
-        }
+        // Same transaction, no swallowed error: an approval that commits always
+        // has its durable supplier event. Processing happens asynchronously.
+        await recordLearningEvent(
+          {
+            type: input.decision === "APPROVED" ? "SUPPLIER_SELECTED" : "SUPPLIER_REJECTED",
+            organizationId: item.enquiry.organizationId,
+            sourceEnquiryId: item.enquiryId,
+            sourceEnquiryItemId: item.id,
+            supplierId: chosenSupplierId,
+            actorLabel: input.actorLabel ?? "owner",
+            payloadJson: { reason: input.reason?.trim() ?? null },
+          },
+          tx,
+        );
       }
       return true;
     });

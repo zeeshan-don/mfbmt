@@ -45,6 +45,27 @@ export function KnowledgeKindBadge({ kind }: { kind: string }) {
   return <span className={`${PILL} ${KIND_CLASSES[kind as KnowledgeKind] ?? "bg-gray-100 text-gray-700"}`}>{label}</span>;
 }
 
+/** Event pipeline states. SKIPPED is a success (valid, no rule); QUARANTINED is
+ * a permanent failure and is shown in red, never as success. */
+const EVENT_STATUS_CLASSES: Record<string, string> = {
+  RECORDED: "bg-blue-100 text-blue-800",
+  PROCESSED: "bg-green-100 text-green-800",
+  SKIPPED: "bg-gray-100 text-gray-600",
+  FAILED: "bg-amber-100 text-amber-800",
+  QUARANTINED: "bg-red-100 text-red-800",
+};
+
+export function EventStatusBadge({ status }: { status: string }) {
+  return (
+    <span
+      className={`${PILL} ${EVENT_STATUS_CLASSES[status] ?? "bg-gray-100 text-gray-600"}`}
+      title={status}
+    >
+      {status.toLowerCase()}
+    </span>
+  );
+}
+
 export function KnowledgeStatusBadge({ status }: { status: string }) {
   return (
     <span

@@ -1587,11 +1587,19 @@ model LearningEvent {
   supplierId     String?
   actorLabel     String       @default("system")
   payloadJson    String       @default("{}")
-  status         String       @default("RECORDED") // RECORDED | PROCESSED | SKIPPED | FAILED
+  /// RECORDED (pending) | PROCESSED (knowledge materialised) | SKIPPED (valid,
+  /// intentionally no learning rule) | FAILED (transient, retried with backoff)
+  /// | QUARANTINED (permanent: malformed, unsupported, or retries exhausted).
+  status         String       @default("RECORDED")
   /// Processing attempts; a failed event is retried with backoff up to a cap.
   attempts       Int          @default(0)
+  /// Consumer lease: held while a worker is processing this event. An expired
+  /// lease means the worker died and the event may be reclaimed.
+  lockedUntil    DateTime?
   processedAt    DateTime?
   lastError      String?
+  /// Why an event was skipped or quarantined, in operator-readable form.
+  statusReason   String?
   createdAt      DateTime     @default(now())
 
   @@unique([organizationId, dedupeKey])
@@ -1601,6 +1609,7 @@ model LearningEvent {
   @@index([enquiryItemId])
   @@index([supplierId])
   @@index([sourceEventId])
+  @@index([organizationId, status, lockedUntil])
 }
 
 /// Verified or candidate business knowledge with provenance and versioning.

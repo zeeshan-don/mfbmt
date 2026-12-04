@@ -37,7 +37,7 @@ import {
 
 const PAGE_FETCH_LIMIT = 5;
 
-function candidateSpecs(candidate: SourcingCandidate, category: string | null | undefined) {
+export function candidateSpecs(candidate: SourcingCandidate, category: string | null | undefined) {
   const stored = parseJson<Record<string, unknown>>(
     typeof candidate.evidence?.specs === "string" ? (candidate.evidence.specs as string) : "{}",
     {},
@@ -46,6 +46,9 @@ function candidateSpecs(candidate: SourcingCandidate, category: string | null | 
   const pick = (key: string) =>
     (extracted[key] as string | undefined) ?? (stored[key] as string | undefined) ?? null;
   const description = `${candidate.title} ${candidate.snippet ?? ""}`.slice(0, 400);
+  // The product type is decided by the listing title, not by descriptive
+  // mentions ("suitable for bolts") in the snippet.
+  const typeDescription = candidate.title;
   return {
     description,
     material: pick("material"),
@@ -66,7 +69,7 @@ function candidateSpecs(candidate: SourcingCandidate, category: string | null | 
       brand: pick("brand"),
     }),
     fastenerSpec: parseFastenerSpec({
-      description,
+      description: typeDescription,
       size: pick("size"),
       material: pick("material"),
       grade: pick("grade"),
@@ -447,13 +450,10 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
     });
 
     if (match.status === "NO_MATCH") continue;
-    // A listing without any stated price is evidence, not a supplier offer. A
-    // row with no price would otherwise show "missing price, currency, freight"
-    // forever and could never produce a final price.
-    if (candidate.unitPrice == null) continue;
 
-    const status =
-      match.status === "EXACT" || match.status === "EQUIVALENT"
+    const status = candidate.unitPrice == null
+      ? "LEAD"
+      : match.status === "EXACT" || match.status === "EQUIVALENT"
         ? "VERIFIED"
         : match.status === "POSSIBLE"
           ? "POSSIBLE_MATCH"
@@ -560,10 +560,25 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
     },
   });
 
+  // Determine sourcing status with honest labels
+  // okAdapters and failedAdapters are already computed above (lines 517-518)
+  let sourcingStatus: string;
+  if (failedAdapters > 0) {
+    sourcingStatus = "FAILED";
+  } else if (offerCount > 0 && okAdapters > 0) {
+    sourcingStatus = "SUPPLIER_FOUND_QUOTE_NEEDED";
+  } else if (offerCount > 0) {
+    sourcingStatus = "OPTIONS_READY";
+  } else if (coverage.some((c) => c.status === "NOT_CONFIGURED")) {
+    sourcingStatus = "NOT_CONFIGURED";
+  } else {
+    sourcingStatus = "NO_RESULTS";
+  }
+
   await db.enquiryItem.update({
     where: { id: item.id },
     data: {
-      sourcingStatus: offerCount > 0 ? "RESULTS_READY" : "NO_RESULTS",
+      sourcingStatus,
     },
   });
 
@@ -731,7 +746,13 @@ export async function promoteResearchCandidatesToItem(
         isDemo: false,
       },
     });
-    if (candidate.unitPrice == null) continue;
+    const status = candidate.unitPrice == null
+      ? "LEAD"
+      : matchStatus === "EXACT" || matchStatus === "EQUIVALENT"
+        ? "VERIFIED"
+        : matchStatus === "POSSIBLE"
+          ? "POSSIBLE_MATCH"
+          : "LISTING_FOUND";
 
     await db.supplierOffer.create({
       data: {
@@ -751,13 +772,13 @@ export async function promoteResearchCandidatesToItem(
         leadTimeDays: candidate.leadTimeDays ?? null,
         deliveryLocation: null,
         validityDate: null,
-        status: matchStatus === "POSSIBLE" ? "POSSIBLE_MATCH" : "VERIFIED",
+        status,
         sourceType: "PUBLIC_WEB",
         sourceUrl: candidate.sourceUrl ?? null,
         quotedAt: candidate.retrievedAt,
         // A published listing price is not a supplier quote: it is partial
         // commercial evidence that still needs freight, tax and unit review.
-        verificationStatus: "PARTIAL",
+        verificationStatus: candidate.unitPrice != null ? "PARTIAL" : "UNVERIFIED",
         offeredSpecJson: stringifyJson(candidate.evidence?.specifications ?? {}),
         evidenceJson: stringifyJson({
           specifications: candidate.evidence?.specifications ?? null,
@@ -784,9 +805,25 @@ export async function promoteResearchCandidatesToItem(
 
   await recomputeOffersForItem(item.id);
   const totalOffers = await db.supplierOffer.count({ where: { enquiryItemId: item.id } });
+  // Determine sourcing status with honest labels
+  let sourcingStatus: string;
+  if (totalOffers > 0 && run.status === "COMPLETED") {
+    sourcingStatus = "SUPPLIER_FOUND_QUOTE_NEEDED";
+  } else if (totalOffers > 0) {
+    sourcingStatus = "OPTIONS_READY";
+  } else if (run.status === "FAILED") {
+    sourcingStatus = "FAILED";
+  } else if (run.status === "NOT_CONFIGURED" || run.status === "PARTIAL_BUDGET_EXHAUSTED") {
+    sourcingStatus = "NOT_CONFIGURED";
+  } else {
+    sourcingStatus = "NO_RESULTS";
+  }
+
   await db.enquiryItem.update({
     where: { id: item.id },
-    data: { sourcingStatus: totalOffers > 0 ? "RESULTS_READY" : "NO_RESULTS" },
+    data: {
+      sourcingStatus,
+    },
   });
   if (totalOffers > 0) {
     // Same human-review gate the one-pass search uses: offers do not become a

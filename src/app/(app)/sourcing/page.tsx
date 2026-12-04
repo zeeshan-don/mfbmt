@@ -151,7 +151,22 @@ export default async function SourcingPage({
               </tr>
             </thead>
             <tbody>
-              {items.map((item) => {
+              {(() => {
+                const normalizedKey = (i: (typeof items)[number]) =>
+                  [i.description, i.size, i.material, i.grade, i.pressureRating, i.schedule, i.standard, i.brand]
+                    .filter(Boolean)
+                    .join("|")
+                    .toLowerCase()
+                    .replace(/\s+/g, " ")
+                    .trim();
+                const keyCounts = new Map<string, number>();
+                for (const i of items) {
+                  const k = normalizedKey(i);
+                  keyCounts.set(k, (keyCounts.get(k) ?? 0) + 1);
+                }
+                return items.map((item) => {
+                  const specKey = normalizedKey(item);
+                  const sameItemCount = keyCounts.get(specKey) ?? 1;
                 const eligible = item.offers
                   .filter((offer) => offer.isEligible)
                   .map((offer) => {
@@ -173,6 +188,9 @@ export default async function SourcingPage({
                       <span className="mt-0.5 block text-[11px] text-muted">
                         {[item.size, item.material, item.grade, item.pressureRating].filter(Boolean).join(" · ") || "No specification"}
                       </span>
+                      {sameItemCount > 1 ? (
+                        <span className="mt-0.5 block text-[11px] text-accent">Same item, {sameItemCount} enquiries</span>
+                      ) : null}
                     </Td>
                     <Td>
                       <Link href={`/enquiries/${item.enquiry.id}`} className="text-xs text-soft hover:text-accent">
@@ -201,7 +219,8 @@ export default async function SourcingPage({
                     </Td>
                   </tr>
                 );
-              })}
+              });
+              })()}
             </tbody>
           </DataTable>
         )}

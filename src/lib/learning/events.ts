@@ -1,6 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import { db } from "../db";
 import { getTenantId, runWithTenant } from "../tenant";
+import { MAX_LEARNING_ATTEMPTS } from "./constants";
 import type { LearningEventType } from "./types";
 
 /** Deterministic identifiers that let us replay or retry an event safely. */
@@ -98,21 +99,33 @@ export async function recordLearningEvent(
     : write();
 }
 
-export async function markLearningEventProcessed(id: string, error?: string): Promise<void> {
+/** Terminal states: a replay must never re-materialise or reset these. */
+export const TERMINAL_LEARNING_STATUSES = ["PROCESSED", "SKIPPED", "QUARANTINED"] as const;
+
+export async function markLearningEventProcessed(id: string): Promise<void> {
   await db.learningEvent.update({
     where: { id },
     data: {
       status: "PROCESSED",
       processedAt: new Date(),
-      lastError: error ?? null,
+      lockedUntil: null,
+      lastError: null,
+      statusReason: null,
     },
   });
 }
 
+/** A valid event with no applicable learning rule. Success, not failure. */
 export async function markLearningEventSkipped(id: string, reason: string): Promise<void> {
   await db.learningEvent.update({
     where: { id },
-    data: { status: "SKIPPED", processedAt: new Date(), lastError: reason },
+    data: {
+      status: "SKIPPED",
+      processedAt: new Date(),
+      lockedUntil: null,
+      statusReason: reason.slice(0, 500),
+      lastError: null,
+    },
   });
 }
 
@@ -125,10 +138,69 @@ export async function markLearningEventFailed(id: string, error: string): Promis
     data: {
       status: "FAILED",
       processedAt: new Date(),
+      lockedUntil: null,
       lastError: error.slice(0, 2000),
+      statusReason: null,
       attempts: { increment: 1 },
     },
   });
+}
+
+/**
+ * Permanent failure: the payload can never succeed as written. Quarantined
+ * events are never retried automatically; an operator inspects or repairs the
+ * payload and re-queues it explicitly.
+ */
+export async function markLearningEventQuarantined(id: string, reason: string): Promise<void> {
+  await db.learningEvent.update({
+    where: { id },
+    data: {
+      status: "QUARANTINED",
+      processedAt: new Date(),
+      lockedUntil: null,
+      lastError: reason.slice(0, 2000),
+      statusReason: reason.slice(0, 500),
+    },
+  });
+}
+
+/**
+ * Claim an event for one worker. The conditional update is the lock: two
+ * concurrent drains race on the same row and exactly one wins. A lease that is
+ * never released (worker crash) expires and the event becomes claimable again.
+ */
+export async function claimLearningEvent(id: string, leaseMs: number): Promise<boolean> {
+  const now = new Date();
+  const result = await db.learningEvent.updateMany({
+    where: {
+      id,
+      status: { in: ["RECORDED", "FAILED"] },
+      attempts: { lt: MAX_LEARNING_ATTEMPTS },
+      OR: [{ lockedUntil: null }, { lockedUntil: { lt: now } }],
+    },
+    data: { lockedUntil: new Date(now.getTime() + leaseMs) },
+  });
+  return result.count === 1;
+}
+
+/**
+ * Operator action: return a failed or quarantined event to the queue after the
+ * cause has been fixed. Idempotent materialisation means a replay cannot create
+ * duplicate knowledge.
+ */
+export async function requeueLearningEvent(id: string, actorLabel: string): Promise<boolean> {
+  const result = await db.learningEvent.updateMany({
+    where: { id, status: { in: ["FAILED", "QUARANTINED"] } },
+    data: {
+      status: "RECORDED",
+      attempts: 0,
+      lastError: null,
+      statusReason: `Re-queued by ${actorLabel}`,
+      lockedUntil: null,
+      processedAt: null,
+    },
+  });
+  return result.count === 1;
 }
 
 /** Paginated recent events for one tenant, for the learning dashboard. */
@@ -151,12 +223,16 @@ export async function listLearningEvents({
         id: true,
         type: true,
         status: true,
+        attempts: true,
+        statusReason: true,
+        lastError: true,
         enquiryId: true,
         enquiryItemId: true,
         supplierId: true,
         actorLabel: true,
         payloadJson: true,
         createdAt: true,
+        processedAt: true,
       },
     }),
   );

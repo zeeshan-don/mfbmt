@@ -276,6 +276,60 @@ export function normalizeDiameter(raw: string | null | undefined): { diameter: s
   return { diameter: null, system: null };
 }
 
+/**
+ * Extracts a reliable thread designation from free text, ignoring across-flats
+ * sizes, wrench sizes, head dimensions, lengths, quantities, prices and part
+ * numbers. Returns null when no reliable designation is present.
+ */
+export type ThreadDesignation = {
+  diameter: string;
+  system: "METRIC" | "IMPERIAL";
+};
+
+export function extractThreadDesignation(text: string | null | undefined): ThreadDesignation | null {
+  if (!text) return null;
+  const s = String(text);
+  // Imperial thread callout: 1/4-20 UNC, 3/8-16, etc.
+  const imperialDash = s.match(/\b(\d+\s+\d+\/\d+|\d+\/\d+)\s*-\s*\d+\b/);
+  if (imperialDash) {
+    return { diameter: imperialDash[1].replace(/\s+/g, " "), system: "IMPERIAL" };
+  }
+  // Metric M-prefix: M10, M10-1.5, M10x1.5, M10 x 50.
+  const metricM = s.match(/\bM\s*(\d+(?:\.\d+)?)(?![\d.])/i);
+  if (metricM) {
+    return { diameter: `M${Number(metricM[1])}`, system: "METRIC" };
+  }
+  // Metric dash pitch without M prefix: "10-1.50 Hex Nut".
+  const metricDash = s.match(/\b(\d{1,3})\s*-\s*(\d+\.\d+)\b/);
+  if (metricDash) {
+    const pitch = Number(metricDash[2]);
+    if (pitch > 0 && pitch <= 4) {
+      const diam = Number(metricDash[1]);
+      if (diam > 0 && diam <= 150) {
+        return { diameter: `M${diam}`, system: "METRIC" };
+      }
+    }
+  }
+  // Metric millimetre diameter only when explicitly labelled or "Metric" stated.
+  if (/\bmetric\b/i.test(s)) {
+    const mm = s.match(/\b(\d{1,3}(?:\.\d+)?)\s*mm\b/i);
+    if (mm) {
+      const value = Number(mm[1]);
+      if (Number.isFinite(value) && value > 0 && value <= 150) {
+        return { diameter: `M${Number(value)}`, system: "METRIC" };
+      }
+    }
+  }
+  const labelled = s.match(/\b(?:dia(?:meter)?|size|thread)\b[^0-9]{0,12}(\d{1,3}(?:\.\d+)?)\s*mm\b/i);
+  if (labelled) {
+    const value = Number(labelled[1]);
+    if (Number.isFinite(value) && value > 0 && value <= 150) {
+      return { diameter: `M${Number(value)}`, system: "METRIC" };
+    }
+  }
+  return null;
+}
+
 export function normalizeFinishValue(value: string | null | undefined): FastenerFinish | null {
   if (!value) return null;
   const upper = value.trim().toUpperCase().replace(/[\s-]+/g, "_");
@@ -298,25 +352,33 @@ export function normalizeThreadSeriesValue(value: string | null | undefined): Th
 
 function parseFastenerType(text: string): FastenerType | null {
   const t = text.toLowerCase();
-  // Threaded rod is its own family: "rod", "bar" and "all-thread" never mean a
-  // hex bolt, and the rod wording must be matched before the generic screw rule.
-  if (/\b(?:threaded|thread|all[\s-]*thread)\s*(?:rods?|bars?)\b|\ball[\s-]*thread\b/.test(t)) return "THREADED_ROD";
-  if (/\bu[\s-]*bolts?\b/.test(t)) return "U_BOLT";
-  // "Stud bolt" is a stud assembly, not a hex bolt; check the specific type first.
-  if (/\bstud\s*bolts?\b|\bstuds?\b/.test(t)) return "STUD";
-  // "Allen key bolt" / "hex socket screw" are the trade wording for a socket
-  // head cap screw, whichever noun follows, so this must beat the plain-bolt rule.
-  if (/\b(?:allen\s*(?:key\s*)?(?:bolts?|screws?)|hex\s*socket\s*(?:bolts?|screws?)|socket\s*(?:head)?\s*(?:cap\s*)?screws?|socket\s*head\s*bolts?)\b/.test(t)) {
-    return "SOCKET_HEAD_CAP_SCREW";
+  // Compound fastener phrases are checked first, in priority order, so that a
+  // supplier domain or descriptive mention ("Boltsandnuts.Com", "suitable for
+  // bolts") cannot override the product type the title actually names.
+  const compounds: Array<[RegExp, FastenerType]> = [
+    [/\b(?:threaded|thread|all[\s-]*thread)\s*(?:rods?|bars?)\b|\ball[\s-]*thread\b/, "THREADED_ROD"],
+    [/\bu[\s-]*bolts?\b/, "U_BOLT"],
+    [/\bstud\s*bolts?\b|\bstuds?\b/, "STUD"],
+    [/\b(?:allen\s*(?:key\s*)?(?:bolts?|screws?)|hex\s*socket\s*(?:bolts?|screws?)|socket\s*(?:head)?\s*(?:cap\s*)?screws?|socket\s*head\s*bolts?)\b/, "SOCKET_HEAD_CAP_SCREW"],
+    [/\bhex\s*(?:head)?\s*bolts?\b|\bhex\s*head\s*screws?\b/, "HEX_BOLT"],
+    [/\bmachine\s*screws?\b/, "MACHINE_SCREW"],
+    [/\block\s*nuts?\b|\bnyloc\b|\bnylon\s*insert\s*nuts?\b/, "LOCK_NUT"],
+    [/\bhex\s*nuts?\b/, "HEX_NUT"],
+    [/\bspring\s*washers?\b|\bwave\s*washers?\b/, "SPRING_WASHER"],
+    [/\bflat\s*washers?\b|\bplain\s*washers?\b/, "FLAT_WASHER"],
+    [/\banchors?\b/, "ANCHOR"],
+  ];
+  for (const [re, type] of compounds) {
+    if (re.test(t)) return type;
   }
-  if (/\bhex\s*(?:head)?\s*bolts?\b|\bhex\s*head\s*screws?\b|\bbolts?\b/.test(t)) return "HEX_BOLT";
-  if (/\bmachine\s*screws?\b/.test(t)) return "MACHINE_SCREW";
-  if (/\block\s*nuts?\b|\bnyloc\b|\bnylon\s*insert\s*nuts?\b/.test(t)) return "LOCK_NUT";
-  if (/\bhex\s*nuts?\b/.test(t)) return "HEX_NUT";
-  if (/\bspring\s*washers?\b|\bwave\s*washers?\b/.test(t)) return "SPRING_WASHER";
-  if (/\bflat\s*washers?\b|\bplain\s*washers?\b|\bwashers?\b/.test(t)) return "FLAT_WASHER";
-  if (/\banchors?\b/.test(t)) return "ANCHOR";
-  if (/\bfasteners?\b|\bscrews?\b/.test(t)) return "OTHER";
+  // Generic single-word fallbacks, only when no compound phrase matched.
+  // A bare "NUT"/"BOLT" word is not a reliable product type on its own, so
+  // only an explicit bolt wording falls back to a hex bolt; a bare nut stays
+  // ambiguous and is reported as a missing type instead of being guessed.
+  if (/\bbolts?\b/.test(t)) return "HEX_BOLT";
+  if (/\bscrews?\b/.test(t)) return "OTHER";
+  if (/\bwashers?\b/.test(t)) return "FLAT_WASHER";
+  if (/\bfasteners?\b/.test(t)) return "OTHER";
   return null;
 }
 
@@ -395,9 +457,22 @@ export function resolveDiameter(
 ): DiameterResolution {
   const notes: string[] = [];
   const fromField = normalizeDiameter(size ?? "");
-  if (fromField.diameter) {
-    return { diameter: fromField.diameter, system: fromField.system, token: (size ?? "").trim() || null, notes };
+  // A size field is only trusted when it carries a reliable thread designation.
+  // A bare millimetre value ("17 mm") is frequently an across-flats or head
+  // dimension, not a thread size, so it stays untrusted unless explicitly
+  // labelled as a diameter/thread/metric size.
+  const rawSize = (size ?? "").trim();
+  const sizeReliable =
+    !!fromField.diameter &&
+    (/\bM\s*\d/i.test(rawSize) ||
+      /\d+\s*\/\s*\d/.test(rawSize) ||
+      /\b(?:in|inch(?:es)?|")\b/i.test(rawSize) ||
+      /\b(?:metric|dia(?:meter)?|size|thread)\b/i.test(rawSize));
+  if (sizeReliable) {
+    return { diameter: fromField.diameter, system: fromField.system, token: rawSize || null, notes };
   }
+  const sizeBareMm = rawSize.match(/(\d{1,3}(?:\.\d+)?)\s*mm/i)?.[1] ?? null;
+  const sizeBareUnreliable = !!sizeBareMm && !sizeReliable && !!fromField.diameter;
   const metric = text.match(/\bM\s*(\d+(?:\.\d+)?)\b/i);
   const inchThread = text.match(/\b(\d+\s+\d+\/\d+|\d+\/\d+)\s*-\s*\d+\s*(?:UNC|UNF|UN|BSW|BSF)\b/i);
   const inchTokens = [...text.matchAll(/\b(\d+\s+\d+\/\d+|\d+\/\d+|\d+(?:\.\d+)?)\s*(?:in\b|inch(?:es)?\b|")/gi)];
@@ -433,10 +508,18 @@ export function resolveDiameter(
   if (metricBare) {
     const value = Number(metricBare[1]);
     const labelled = new RegExp(
-      `\\b(?:dia|diameter|size|thread|bore)\\b[^0-9]{0,12}${metricBare[1].replace(".", "\\.")}\\s*mm`,
+      `\\b(?:dia|diameter|size|thread|bore|metric)\\b[^0-9]{0,12}${metricBare[1].replace(".", "\\.")}\\s*mm`,
       "i",
-    ).test(text);
-    if (Number.isFinite(value) && value > 0 && value <= 150 && (!hasLength || labelled)) {
+    ).test(text) || /\bmetric\b/i.test(text);
+    const fromUnreliableSize =
+      sizeBareUnreliable && String(value) === String(sizeBareMm) && !labelled;
+    if (
+      Number.isFinite(value) &&
+      value > 0 &&
+      value <= 150 &&
+      (!hasLength || labelled) &&
+      !fromUnreliableSize
+    ) {
       return { diameter: `M${Number(value)}`, system: "METRIC", token: metricBare[0].trim(), notes };
     }
   }

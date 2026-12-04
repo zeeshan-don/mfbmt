@@ -403,6 +403,9 @@ export default async function SourcingDetailPage({
                         ) : (
                           <span className="mt-1 block max-w-[190px] text-[11px] text-muted">{offer.ineligibilityReason ?? "Not eligible"}</span>
                         )}
+                        {!offer.isEligible && offer.unitPrice != null && item.quantityToSource > 0 ? (
+                          <span className="mt-1 block text-[11px] text-warn">Estimate, not approved</span>
+                        ) : null}
                       </td>
                       <td className="border-b border-line/70 px-3 py-2.5 align-top">
                         {isOwner && offer.isEligible && !readiness?.purchaseBlocked ? (

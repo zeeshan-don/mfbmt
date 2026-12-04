@@ -278,39 +278,37 @@ export async function recordProofOfDelivery(input: {
     // actual fulfilment outcome. It is recorded atomically with the delivery so
     // it cannot be lost, and the supplier is attached only when the approved
     // sourcing offer on the order line identifies it.
-    try {
-      const sourcedLines = await tx.salesOrderLine.findMany({
-        where: { salesOrderId: delivery.salesOrderId },
-        include: { enquiryItem: { include: { offers: true } } },
-      });
-      const sourcedLine = sourcedLines.find((line) => line.enquiryItem?.approvedOfferId);
-      const approvedOfferId = sourcedLine?.enquiryItem?.approvedOfferId ?? null;
-      const approvedOffer = approvedOfferId
-        ? sourcedLine?.enquiryItem?.offers.find((offer) => offer.id === approvedOfferId)
-        : undefined;
+    const sourcedLines = await tx.salesOrderLine.findMany({
+      where: { salesOrderId: delivery.salesOrderId },
+      include: { enquiryItem: { include: { offers: true } } },
+    });
+    const sourcedLine = sourcedLines.find((line) => line.enquiryItem?.approvedOfferId);
+    const approvedOfferId = sourcedLine?.enquiryItem?.approvedOfferId ?? null;
+    const approvedOffer = approvedOfferId
+      ? sourcedLine?.enquiryItem?.offers.find((offer) => offer.id === approvedOfferId)
+      : undefined;
 
-      if (sourcedLine?.enquiryItem && approvedOffer?.supplierId) {
-        await recordLearningEvent(
-          {
-            type: "DELIVERY_PROVED",
-            organizationId: delivery.organizationId,
-            sourceEnquiryId: sourcedLine.enquiryItem.enquiryId,
-            sourceEnquiryItemId: sourcedLine.enquiryItem.id,
-            supplierId: approvedOffer.supplierId,
-            actorLabel: input.actorLabel,
-            refs: [delivery.id],
-            payloadJson: {
-              deliveryId: delivery.id,
-              deliveredAt: deliveredAt.toISOString(),
-              receivedBy: input.receivedBy ?? null,
-              proofPath: input.proofPath ?? null,
-            },
+    if (sourcedLine?.enquiryItem && approvedOffer?.supplierId) {
+      // Same transaction, no swallowed error: a proved delivery always carries
+      // durable, recoverable evidence of the outcome and its supplier linkage.
+      await recordLearningEvent(
+        {
+          type: "DELIVERY_PROVED",
+          organizationId: delivery.organizationId,
+          sourceEnquiryId: sourcedLine.enquiryItem.enquiryId,
+          sourceEnquiryItemId: sourcedLine.enquiryItem.id,
+          supplierId: approvedOffer.supplierId,
+          actorLabel: input.actorLabel,
+          refs: [delivery.id],
+          payloadJson: {
+            deliveryId: delivery.id,
+            deliveredAt: deliveredAt.toISOString(),
+            receivedBy: input.receivedBy ?? null,
+            proofPath: input.proofPath ?? null,
           },
-          tx,
-        );
-      }
-    } catch (learningErr) {
-      console.warn("[learning] failed to record DELIVERY_PROVED:", learningErr);
+        },
+        tx,
+      );
     }
 
     return true;
