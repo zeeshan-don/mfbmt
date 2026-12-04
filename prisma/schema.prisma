@@ -483,6 +483,8 @@ model Enquiry {
   requiresReview             Boolean             @default(false)
   reviewReason               String?
   isDemo                     Boolean             @default(false)
+  archivedAt                 DateTime?
+  archivedBy                 String?
   createdById                String?
   createdAt                  DateTime            @default(now())
   updatedAt                  DateTime            @updatedAt

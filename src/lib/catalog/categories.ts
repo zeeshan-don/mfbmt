@@ -137,7 +137,7 @@ export const CATEGORIES: CategoryRule[] = [
   },
   {
     name: "Industrial Services",
-    synonyms: ["machining", "hydrotest", "hydro test", "plating", "ndt", "pmi", "passivation", "welding service"],
+    synonyms: ["machining", "hydrotest", "hydro test", "plating", "galvanizing", "hot dip galvanizing", "electro galvanizing", "ptfe coating", "ceramic coating", "coating service", "pwht", "post weld heat treatment", "heat treatment", "impact testing", "tensile testing", "ndt", "pmi", "passivation", "welding service"],
     required: ["typeVariant"],
     optional: ["standard"],
     variantRequired: true,

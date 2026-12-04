@@ -38,6 +38,7 @@ export default async function EnquiriesPage({
 
   const enquiries = await db.enquiry.findMany({
     where: {
+      archivedAt: null,
       ...(status ? { status } : {}),
       ...(filter === "clarify" ? { items: { some: { reviewStatus: "NEEDS_CLARIFICATION" } } } : {}),
       ...(filter === "waiting_supplier" ? { items: { some: { supplierQuotes: { some: { status: "SENT" } } } } } : {}),

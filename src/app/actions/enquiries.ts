@@ -923,3 +923,33 @@ export async function buildQuotationAction(formData: FormData) {
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
   redirect(`/enquiries/${enquiryId}?quotation=built`);
 }
+
+export async function archiveEnquiryAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+
+  const enquiryId = String(formData.get("enquiryId") ?? "");
+  if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
+
+  const enquiry = await db.enquiry.findUnique({ where: { id: enquiryId } });
+  if (!enquiry || enquiry.organizationId !== user.organizationId) {
+    redirect(`/enquiries?error=Not+found`);
+  }
+
+  await db.enquiry.update({
+    where: { id: enquiryId },
+    data: { archivedAt: new Date(), archivedBy: user.id },
+  });
+
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "enquiry.archived",
+    entityType: "Enquiry",
+    entityId: enquiryId,
+    meta: { publicRef: enquiry.publicRef, customerName: enquiry.customerName },
+  });
+
+  revalidateOrgPath(user.organizationId, "/enquiries");
+  redirect("/enquiries?archived=1");
+}

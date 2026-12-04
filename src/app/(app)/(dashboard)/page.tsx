@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { db } from "@/lib/db";
-import { requireUser } from "@/lib/auth";
+import { requireUser, canViewPlatformCosts } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
 import { timeAgo, truncate } from "@/lib/format";
 import { ENQUIRY_STATUS_LABELS, label } from "@/lib/constants";
@@ -17,6 +17,7 @@ export const dynamic = "force-dynamic";
 
 export default async function OverviewPage() {
   const user = await requireUser();
+  const isPlatformAdmin = canViewPlatformCosts(user);
   const tz = user.organizationTimezone;
 
   const owner = user.role === "OWNER";
@@ -37,6 +38,7 @@ export default async function OverviewPage() {
   const [attentionStats, recentEnquiries, recentSessions, pendingQuoteRequests, queue, worker] = await Promise.all([
     attentionStatsPromise,
     db.enquiry.findMany({
+      where: { archivedAt: null },
       orderBy: { createdAt: "desc" },
       take: 6,
       include: {
@@ -118,7 +120,13 @@ export default async function OverviewPage() {
     },
   ].filter((item) => item.count > 0);
 
-  const [usage, limits, sentQuotes] = await Promise.all([
+  const weekStart = new Date();
+  const dayOfWeek = weekStart.getUTCDay();
+  const daysSinceMonday = dayOfWeek === 0 ? 6 : dayOfWeek - 1;
+  weekStart.setUTCDate(weekStart.getUTCDate() - daysSinceMonday);
+  weekStart.setUTCHours(0, 0, 0, 0);
+
+  const [usage, limits, sentQuotes, researchRunsThisWeek] = await Promise.all([
     getMonthlyUsage(),
     getOrgLimits(),
     db.customerQuotation.findMany({
@@ -127,8 +135,9 @@ export default async function OverviewPage() {
       take: 100,
       select: { sentAt: true, enquiry: { select: { createdAt: true } } },
     }),
+    db.researchRun.count({ where: { createdAt: { gte: weekStart } } }),
   ]);
-  const budget = await aiBudgetStatus(limits);
+  const budget = isPlatformAdmin ? await aiBudgetStatus(limits) : null;
 
   const quoteDurationsDays = sentQuotes
     .map((q) => (q.sentAt && q.enquiry?.createdAt ? (q.sentAt.getTime() - q.enquiry.createdAt.getTime()) / 86_400_000 : null))
@@ -256,28 +265,39 @@ export default async function OverviewPage() {
           <span className="text-[11px] text-muted">Live from your records</span>
         </div>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {[
-            [
-              "Enquiries received",
-              usage.enquiriesReceived,
-              limits.monthlyEnquiryAllowance > 0 ? `of ${limits.monthlyEnquiryAllowance} allowance` : "no allowance set",
-            ],
-            [
-              "Quotations sent",
-              usage.quotationsSent,
-              "sent this month",
-            ],
-            [
-              "Median time to quote",
-              medianTimeToQuoteDays == null ? "—" : `${medianTimeToQuoteDays.toFixed(1)} days`,
-              sentQuotes.length > 0 ? `from ${sentQuotes.length} sent quotation(s)` : "no sent quotations yet",
-            ],
-            [
-              "AI spend",
-              budget.spentAed == null ? "Incomplete" : `${budget.spentAed.toFixed(0)} / ${budget.budgetAed.toFixed(0)} AED`,
-              budget.warning === "100" ? "budget reached" : budget.warning === "80" ? "80% used" : "within budget",
-            ],
-          ].map(([label, value, detail]) => (
+          {(() => {
+            const cards: Array<[string, string | number, string]> = [
+              [
+                "Enquiries received",
+                usage.enquiriesReceived,
+                limits.monthlyEnquiryAllowance > 0 ? `of ${limits.monthlyEnquiryAllowance} allowance` : "no allowance set",
+              ],
+              [
+                "Quotations sent",
+                usage.quotationsSent,
+                "sent this month",
+              ],
+              [
+                "Median time to quote",
+                sentQuotes.length >= 5 && medianTimeToQuoteDays != null ? `${medianTimeToQuoteDays.toFixed(1)} days` : "—",
+                sentQuotes.length >= 5 ? `from ${sentQuotes.length} sent quotation(s)` : `needs at least 5 sent quotations (have ${sentQuotes.length})`,
+              ],
+            ];
+            if (isPlatformAdmin) {
+              cards.push([
+                "AI spend",
+                budget?.spentAed == null ? "Incomplete" : `${budget.spentAed.toFixed(0)} / ${budget.budgetAed.toFixed(0)} AED`,
+                budget?.warning === "100" ? "budget reached" : budget?.warning === "80" ? "80% used" : "within budget",
+              ]);
+            } else {
+              cards.push([
+                "Research runs this week",
+                `${researchRunsThisWeek} of ${limits.monthlyEnquiryAllowance}`,
+                `${researchRunsThisWeek} run${researchRunsThisWeek === 1 ? "" : "s"} started this week`,
+              ]);
+            }
+            return cards;
+          })().map(([label, value, detail]) => (
             <Card key={label} className="p-4">
               <p className="text-[11px] font-medium uppercase tracking-wide text-muted">{label}</p>
               <p className="mt-2 text-2xl font-semibold tabular text-ink">{value}</p>
@@ -522,16 +542,20 @@ export default async function OverviewPage() {
                   pollMs={worker.pollMs}
                 />
               </li>
-              <li className="flex items-center justify-between px-4 py-2.5">
-                <span className="text-soft">Jobs waiting / running</span>
-                <span className="tabular text-ink">{queue.queued} / {queue.processing}</span>
-              </li>
-              <li className="flex items-center justify-between px-4 py-2.5">
-                <span className="text-soft">Failed jobs</span>
-                <Link href="/activity" className={queue.failed > 0 ? "tabular text-danger hover:underline" : "tabular text-ink"}>
-                  {queue.failed}
-                </Link>
-              </li>
+              {isPlatformAdmin ? (
+                <>
+                  <li className="flex items-center justify-between px-4 py-2.5">
+                    <span className="text-soft">Jobs waiting / running</span>
+                    <span className="tabular text-ink">{queue.queued} / {queue.processing}</span>
+                  </li>
+                  <li className="flex items-center justify-between px-4 py-2.5">
+                    <span className="text-soft">Failed jobs</span>
+                    <Link href="/activity" className={queue.failed > 0 ? "tabular text-danger hover:underline" : "tabular text-ink"}>
+                      {queue.failed}
+                    </Link>
+                  </li>
+                </>
+              ) : null}
             </ul>
             {worker.status !== "HEALTHY" ? (
               <p className="border-t border-line px-4 py-2.5 text-[11px] text-warn">

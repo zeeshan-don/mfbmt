@@ -517,12 +517,18 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
   const okAdapters = coverage.filter((c) => c.status === "OK" || c.status === "PARTIAL").length;
   const failedAdapters = coverage.filter((c) => c.status === "FAILED").length;
   const partialAdapters = coverage.filter((c) => c.status === "PARTIAL").length;
+  // An optional connector that is not configured (the B2B marketplace) does
+  // not make a run "partial". Partial only applies when a configured source
+  // failed or returned an error.
+  const hasBlockingNotConfigured = coverage.some(
+    (c) => c.status === "NOT_CONFIGURED" && c.adapter !== "B2B_MARKETPLACE",
+  );
   const sessionStatus =
     okAdapters === 0 && failedAdapters > 0
       ? "FAILED"
       : failedAdapters > 0 ||
           partialAdapters > 0 ||
-          coverage.some((c) => c.status === "NOT_CONFIGURED") ||
+          hasBlockingNotConfigured ||
           okAdapters === 0
         ? "PARTIAL"
         : "COMPLETED";
@@ -569,7 +575,7 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
     sourcingStatus = "SUPPLIER_FOUND_QUOTE_NEEDED";
   } else if (offerCount > 0) {
     sourcingStatus = "OPTIONS_READY";
-  } else if (coverage.some((c) => c.status === "NOT_CONFIGURED")) {
+  } else if (coverage.some((c) => c.status === "NOT_CONFIGURED" && c.adapter !== "B2B_MARKETPLACE")) {
     sourcingStatus = "NOT_CONFIGURED";
   } else {
     sourcingStatus = "NO_RESULTS";

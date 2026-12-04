@@ -92,6 +92,7 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
   const [enquiries, approvals, offers, acceptances, purchaseOrders, overduePurchaseOrders, acknowledgements, discrepancies, overdueInvoices, overdueBills, customerQuotes, draftCustomerQuotes, approvedCustomerQuotes, supplierQuotes, failedResearch, activeOrders] = await Promise.all([
     db.enquiry.findMany({
       where: {
+        archivedAt: null,
         status: { notIn: ["CLOSED", "IGNORED", "REJECTED"] },
         OR: [
           { status: "NEEDS_REVIEW" },
@@ -236,7 +237,7 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
   ]);
 
   const dealKeyForEnquiry = createEnquiryDealKeyResolver(activeOrders);
-  const items: OwnerWorkItem[] = [];
+  let items: OwnerWorkItem[] = [];
   const add = (item: OwnerWorkItem) => items.push(item);
 
   for (const enquiry of enquiries) {
@@ -521,6 +522,25 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
       priority: next.priority,
       createdAt: order.updatedAt,
     });
+  }
+
+  // Group repeated "Review the customer request" actions into one row.
+  const reviewItems = items.filter((item) => item.kind === "ENQUIRY_REVIEW");
+  if (reviewItems.length > 1) {
+    const otherItems = items.filter((item) => item.kind !== "ENQUIRY_REVIEW");
+    const earliest = reviewItems.reduce((a, b) => (a.createdAt.getTime() <= b.createdAt.getTime() ? a : b)).createdAt;
+    const aggregated: OwnerWorkItem = {
+      id: "enquiry-review:all",
+      dealKey: "enquiry-review:all",
+      kind: "ENQUIRY_REVIEW",
+      title: "Review customer requests",
+      detail: `${reviewItems.length} enquiries need review · Confirm extracted requirements before sourcing.`,
+      action: "Review all",
+      href: "/enquiries?status=NEEDS_REVIEW",
+      priority: "high",
+      createdAt: earliest,
+    };
+    items = [...otherItems, aggregated];
   }
 
   const uniqueDealCount = new Set(items.map((item) => item.dealKey)).size;
