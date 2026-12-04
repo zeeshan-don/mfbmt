@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { env } from "../../env";
+import { readSearchCache, searchCacheKey, writeSearchCache } from "../cache";
 import type {
   AdapterContext,
   AdapterResult,
@@ -353,6 +354,24 @@ export const webSearchAdapter: SearchAdapter = {
     return "";
   },
   async search(queries: string[], context: AdapterContext): Promise<AdapterResult> {
+    // Repeated identical searches (including Deep Research rounds for the same
+    // product) are served from the organization search cache instead of hitting
+    // the paid provider again.
+    const cacheKey = searchCacheKey(webSearchAdapter.key, queries, { request: context.request as unknown as Record<string, unknown> });
+    const cached = await readSearchCache(cacheKey);
+    if (cached) {
+      return {
+        adapter: webSearchAdapter.key,
+        label: webSearchAdapter.label,
+        status: "OK",
+        queries: queries.map((query) => ({ query, status: "OK" as const, resultCount: cached.length })),
+        candidates: cached,
+        note: "Served from the organization search cache.",
+        providerRuns: [],
+        budgetStopped: false,
+      };
+    }
+
     const chain = getProviderChain();
     if (chain.length === 0) {
       return {
@@ -562,6 +581,10 @@ export const webSearchAdapter: SearchAdapter = {
         : uniqueFallbackNotes.length > 0
           ? uniqueFallbackNotes.join(" ")
           : undefined;
+
+    if (candidates.length > 0 && (status === "OK" || status === "PARTIAL") && !budgetStopped) {
+      await writeSearchCache(cacheKey, candidates, 7).catch(() => undefined);
+    }
 
     return {
       adapter: webSearchAdapter.key,
