@@ -30,7 +30,7 @@ const SUPPLIER_WORDS = [
 ];
 const RFQ_WORDS = [
   "quote", "quotation", "quotation request", "rfq", "enquiry", "inquiry", "requirement",
-  "require", "required", "need", "please price", "price for", "provide price", "best price for",
+  "require", "required", "need", "please price", "price for", "price of", "what is the price", "provide price", "best price for",
   "send us your offer", "rate for", "budgetary",
 ];
 const AVAILABILITY_WORDS = ["do you have", "do you stock", "in stock", "availability", "is this available", "have you got"];
@@ -83,6 +83,7 @@ export function ruleClassify(input: ClassifyInput): ClassificationResult {
   const supplierScore = countMatches(text, SUPPLIER_WORDS);
   const businessScore = countMatches(text, NON_RFQ_BUSINESS);
   const hasQuantity = /\b\d+\s*(pcs|pc|pieces?|nos?|units?|kg|m|sets?|box(es)?)\b/i.test(text);
+  const hasSpec = /\b\d+\s*[x×]\s*\d+/.test(text);
 
   if (personalScore > 0 && productScore === 0 && rfqScore === 0) {
     return {
@@ -133,7 +134,7 @@ export function ruleClassify(input: ClassifyInput): ClassificationResult {
     };
   }
 
-  if (rfqScore > 0 && (productScore > 0 || hasQuantity || input.hasAttachments)) {
+  if (rfqScore > 0 && (productScore > 0 || hasQuantity || hasSpec || input.hasAttachments)) {
     return {
       classification: "RFQ",
       confidence: hasQuantity && productScore > 0 ? 0.85 : 0.7,

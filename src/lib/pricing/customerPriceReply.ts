@@ -45,7 +45,18 @@ export function validReplyQuantity(quantity: number): boolean {
 export function explicitPriceRequest(text: string): { product: string; quantity: number; unit: string } | null {
   if (/[\r\n]/.test(text) || text.length > 450) return null;
   const match = text.trim().match(/^(?:hello[!, ]+|hi[!, ]+)?(?:please\s+)?(?:price(?:\s+for|\s+of)?|how\s+much\s+for)\s*[:\-]?\s*(\d{1,6})(?:\s+(pcs|pieces?|kg|m|litres?|l|boxes?|sets?|bags?|drums?|rolls?|cartons?|pairs?)\s+(?:of\s+)?|\s*[x×]\s*)\s*(?:sku\s*[:#]?\s+)?(.+?)[?!]?$/i);
-  if (!match) return null;
+  if (!match) {
+    // A price check without an explicit quantity ("What is the price of X?")
+    // is still an unambiguous single-product request; quote one piece.
+    const priceOf = text.trim().match(/^(?:hello[!, ]+|hi[!, ]+)?(?:what(?:'s| is)?\s+the\s+)?price\s+of\s+(.+?)[?!]?$/i);
+    if (priceOf) {
+      const product = priceOf[1].trim();
+      if (product && product.length <= 200) {
+        return { quantity: 1, unit: "pcs", product };
+      }
+    }
+    return null;
+  }
   const quantity = Number(match[1]);
   if (!validReplyQuantity(quantity)) return null;
   return { quantity, unit: normalizeUnit(match[2]), product: match[3].trim() };

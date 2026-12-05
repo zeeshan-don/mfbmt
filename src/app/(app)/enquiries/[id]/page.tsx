@@ -49,7 +49,7 @@ export default async function EnquiryDetailPage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ error?: string; saved?: string; queued?: string; stock?: string; deleted?: string }>;
+  searchParams: Promise<{ error?: string; saved?: string; queued?: string; stock?: string; deleted?: string; quotation?: string }>;
 }) {
   const user = await requirePermission("enquiries.view");
   const tz = user.organizationTimezone;
@@ -162,6 +162,7 @@ export default async function EnquiryDetailPage({
       {flags.queued ? <Notice tone="info">Supplier search queued. Results will appear here shortly.</Notice> : null}
       {flags.stock ? <Notice tone="info">Stock has been checked again.</Notice> : null}
       {flags.deleted ? <Notice tone="ok">Enquiry deleted.</Notice> : null}
+      {flags.quotation ? <Notice tone="ok">Invoice quotation prepared. Review and approve it below.</Notice> : null}
 
       {progress.length > 0 ? (
         <section aria-label="Processing progress" className="rounded-control border border-line bg-elevated/40 px-4 py-3">
@@ -958,6 +959,50 @@ export default async function EnquiryDetailPage({
                 </li>
               ))}
             </ul>
+          </Card>
+
+          <Card>
+            <CardHeader
+              title="Generate invoice"
+              description="Create a customer quotation invoice from this conversation. Costs are calculated from your stock and approved sourcing; you can edit prices before approval."
+            />
+            <div className="space-y-3 px-4 py-3">
+              {enquiry.quotations.length > 0 ? (
+                <ul className="divide-y divide-line">
+                  {enquiry.quotations.map((quotation) => (
+                    <li key={quotation.id} className="flex items-center justify-between gap-3 py-2">
+                      <div>
+                        <Link href={`/quotations/${quotation.id}`} className="text-sm font-medium text-ink hover:text-accent">
+                          {quotation.quoteNumber}
+                        </Link>
+                        <p className="text-[11px] text-muted">
+                          Version {quotation.version} · {formatMoney(quotation.total, quotation.currency)} ·{" "}
+                          {quotation.status.replaceAll("_", " ").toLowerCase()}
+                        </p>
+                      </div>
+                      <ButtonLink href={`/quotations/${quotation.id}`} size="sm">
+                        Open
+                      </ButtonLink>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {user.role === "OWNER" && enquiry.items.length > 0 ? (
+                <form action={buildQuotationAction}>
+                  <input type="hidden" name="enquiryId" value={enquiry.id} />
+                  <Button size="sm" variant="primary">
+                    Generate invoice
+                  </Button>
+                </form>
+              ) : user.role !== "OWNER" ? (
+                <p className="text-xs text-muted">Only an owner can generate an invoice.</p>
+              ) : null}
+              {!allCovered && enquiry.items.length > 0 ? (
+                <p className="text-[11px] text-muted">
+                  Some products have no approved supplier yet. The invoice can still be prepared and priced manually.
+                </p>
+              ) : null}
+            </div>
           </Card>
         </div>
       </div>
