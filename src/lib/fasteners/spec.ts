@@ -352,16 +352,16 @@ export function normalizeThreadSeriesValue(value: string | null | undefined): Th
 
 function parseFastenerType(text: string): FastenerType | null {
   const t = text.toLowerCase();
-  // Hamza Fasteners workbook abbreviations. FT/HT sheets are hex bolts, AB is an
-  // Allen (socket head) bolt, and CSK is a countersunk Allen/machine screw.
-  if (/\bft\b|\bht\b/.test(t) && !/\bnut\b|\bwasher\b|\bscrew\b|\brod\b|\bbar\b|\bpin\b/.test(t)) {
-    return "HEX_BOLT";
-  }
-  if (/\bab\b/.test(t)) return "SOCKET_HEAD_CAP_SCREW";
-  if (/\bcsk\b/.test(t)) {
-    if (/\ballen\b/.test(t)) return "SOCKET_HEAD_CAP_SCREW";
+  // Hamza Fasteners workbook abbreviations. AB is an Allen (socket head) bolt,
+  // CSK is a countersunk Allen/machine screw, and FT/HT sheets are hex bolts
+  // unless the row is explicitly a screw/nut/washer/rod/bar/pin.
+  if (/(?<![a-z])ab\b/.test(t)) return "SOCKET_HEAD_CAP_SCREW";
+  if (/(?<![a-z])csk\b/.test(t)) {
     if (/\bmc\b|\bmachine\b/.test(t)) return "MACHINE_SCREW";
     return "SOCKET_HEAD_CAP_SCREW";
+  }
+  if (/(?<![a-z])(?:ft|ht)\b/.test(t) && !/\bnut\b|\bwasher\b|\bscrew\b|\brod\b|\bbar\b|\bpin\b|\bcsk\b|\ballen\b/.test(t)) {
+    return "HEX_BOLT";
   }
   // Compound fastener phrases are checked first, in priority order, so that a
   // supplier domain or descriptive mention ("Boltsandnuts.Com", "suitable for
@@ -410,7 +410,7 @@ function parsePropertyClass(text: string): string | null {
   const t = text.toUpperCase();
   const stainless = t.match(/\b(A[24])\s*[- ]?\s*(50|70|80)\b/);
   if (stainless) return `${stainless[1]}-${stainless[2]}`;
-  const metric = t.match(/\b(4\.[68]|5\.6|5\.8|8\.8|10\.9|12\.9)\b/);
+  const metric = t.match(/(?<!\d)(4\.[68]|5\.6|5\.8|8\.8|10\.9|12\.9)(?!\d)/);
   if (metric) return metric[1];
   const astm = t.match(/\b(?:ASTM\s*)?A(193|194|320|325|490)\s*(?:GR(?:ADE)?\.?\s*)?(B\dM?|L\dM?|2HM?|8M?|7|4)\b/);
   if (astm) return `A${astm[1]} ${astm[2]}`;
@@ -687,7 +687,9 @@ export function parseFastenerSpec(input: {
   let lengthMm: number | null = null;
   // An explicit metre length (threaded rod is commonly sold in 1 m lengths).
   // `m(?!m)` avoids matching the "mm" in a millimetre callout.
-  const metreLength = text.match(/\b(\d+(?:\.\d+)?)\s*m(?:eter|etre)?s?(?!m)\b/i);
+  // "m"/"meter" means metres, but "MS" is mild steel and must never be
+  // read as a length in metres.
+  const metreLength = text.match(/\b(\d+(?:\.\d+)?)\s*(?:meters?|metres?|m)\b/i);
   if (metreLength) lengthMm = Math.round(Number(metreLength[1]) * 1000 * 100) / 100;
   const xLength = text.match(/\bM\s*\d+(?:\.\d+)?(?:\s*[x×X-]\s*\d+(?:\.\d+)?)?\s*[x×X]\s*(\d+(?:\.\d+)?)\s*(mm)?\b/i);
   if (lengthMm == null && xLength) lengthMm = Number(xLength[1]);
@@ -1188,29 +1190,30 @@ export function compareFastenerSpecs(
       out,
     );
   }
-  if (requested.headType) {
+  // Head type is only a hard check when both sides state it.
+  if (requested.headType && offered.headType) {
     fieldResult("Head type", requested.headType, offered.headType, sameStandard(requested.headType, offered.headType), out);
   }
-  if (requested.driveType) {
+  if (requested.driveType && offered.driveType) {
     fieldResult("Drive", requested.driveType, offered.driveType, sameStandard(requested.driveType, offered.driveType), out);
   }
-  if (requested.certification) {
+  if (requested.certification && offered.certification) {
     fieldResult(
       "Certification",
       requested.certification,
       offered.certification,
-      offered.certification != null && requested.certification.toLowerCase() === offered.certification.toLowerCase(),
+      requested.certification.toLowerCase() === offered.certification.toLowerCase(),
       out,
     );
   }
 
   // A hard conflict always wins: no equivalence may hide a wrong pitch, grade,
-  // finish, length, thread or standard. Missing data is never assumed.
-  const requestMissing = missingFastenerFields(requested);
+  // finish, length, thread or standard. Missing data on the offer for an
+  // attribute the request did state is still INSUFFICIENT, but a request that
+  // simply did not state an optional attribute is not incomplete for matching.
   if (out.mismatches.length > 0) {
     out.status = "NO_MATCH";
-  } else if (requestMissing.length > 0 || out.missing.length > 0) {
-    out.missing.push(...requestMissing.filter((field) => !out.missing.includes(field)));
+  } else if (out.missing.length > 0) {
     out.status = "INSUFFICIENT";
   } else {
     out.status = out.usedEquivalence ? "EQUIVALENT" : "EXACT";

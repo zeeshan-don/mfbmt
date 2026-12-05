@@ -1,6 +1,6 @@
 import { db } from "../db";
 import { parseJson, stringifyJson } from "../json";
-import { parseFastenerSpecJson } from "../fasteners/spec";
+import { parseFastenerSpec, parseFastenerSpecJson } from "../fasteners/spec";
 import {
   industrialSpecFromFields,
   parseIndustrialSpecJson,
@@ -134,17 +134,70 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
     };
   }
 
-  const tokens = searchTokens(item.description);
-  const orFilters = tokens.flatMap((token) => [
-    { name: { contains: token, mode: "insensitive" as const } },
-    { sku: { contains: token, mode: "insensitive" as const } },
-    { category: { contains: token, mode: "insensitive" as const } },
-  ]);
-  const products = await db.product.findMany({
-    where: orFilters.length > 0 ? { OR: orFilters } : {},
-    include: { stocks: true },
-    take: 200,
-  });
+  // Fastener requests are matched deterministically on their structured
+  // specification. Hamza stock lines are stored under terse names such as
+  // "MS 8.8 FT 8x30", which share almost no words with an RFQ line such as
+  // "MS Hex Bolt, Grade 8.8, Full Thread, DIN 933", so a description-token
+  // search returns nothing. Load the catalogue (scoped to the same category
+  // when it is known) and let the spec comparator decide.
+  const requestedSpec =
+    parseFastenerSpecJson(item.fastenerSpecJson) ??
+    parseFastenerSpec({
+      description: item.description,
+      size: item.size,
+      material: item.material,
+      grade: item.grade,
+      standard: item.standard,
+    });
+  const requestedFastener = Boolean(requestedSpec?.type) || /fastener/i.test(item.category ?? "");
+
+  let products: Array<{
+    id: string;
+    sku: string;
+    name: string;
+    category: string | null;
+    brand: string | null;
+    size: string | null;
+    material: string | null;
+    grade: string | null;
+    pressureRating: string | null;
+    schedule: string | null;
+    standard: string | null;
+    unit: string;
+    specs: string;
+    fastenerSpecJson: string | null;
+    industrialSpecJson: string | null;
+    stocks: Array<{ quantityOnHand: number; quantityReserved: number; lastUpdatedAt: Date }>;
+  }>;
+
+  if (requestedFastener) {
+    products = await db.product.findMany({
+      where: item.category ? { category: item.category } : {},
+      include: { stocks: true },
+      take: 5000,
+    });
+    if (products.length === 0) {
+      products = await db.product.findMany({ include: { stocks: true }, take: 5000 });
+    }
+  } else {
+    const tokens = searchTokens(item.description);
+    const orFilters = tokens.flatMap((token) => [
+      { name: { contains: token, mode: "insensitive" as const } },
+      { sku: { contains: token, mode: "insensitive" as const } },
+      { category: { contains: token, mode: "insensitive" as const } },
+    ]);
+    products = await db.product.findMany({
+      where: orFilters.length > 0 ? { OR: orFilters } : {},
+      include: { stocks: true },
+      take: 200,
+    });
+    // Fall back to a full catalogue scan when wording differs enough that no
+    // token matched, so a product is not reported missing merely because its
+    // description uses different terminology.
+    if (products.length === 0) {
+      products = await db.product.findMany({ include: { stocks: true }, take: 5000 });
+    }
+  }
 
   const equivalences = await loadEquivalences();
 
