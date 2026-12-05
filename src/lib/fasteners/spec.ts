@@ -1097,14 +1097,15 @@ export function compareFastenerSpecs(
       requested.threadSeries === offered.threadSeries,
       out,
     );
-    if (requested.pitchMm != null || offered.pitchMm != null) {
+    // Thread pitch is only a hard check when both sides state it. A coarse
+    // metric bolt is fully defined by its diameter, and Hamza stock lines often
+    // omit the pitch, so a missing pitch never blocks an otherwise exact match.
+    if (requested.pitchMm != null && offered.pitchMm != null) {
       fieldResult(
         "Thread pitch",
-        requested.pitchMm != null ? `${requested.pitchMm} mm` : null,
-        offered.pitchMm != null ? `${offered.pitchMm} mm` : null,
-        requested.pitchMm != null &&
-          offered.pitchMm != null &&
-          Math.abs(requested.pitchMm - offered.pitchMm) < 0.001,
+        `${requested.pitchMm} mm`,
+        `${offered.pitchMm} mm`,
+        Math.abs(requested.pitchMm - offered.pitchMm) < 0.001,
         out,
       );
     }
@@ -1175,8 +1176,10 @@ export function compareFastenerSpecs(
     );
   }
 
-  // A standard matters only when the customer stated one.
-  if (requested.standard) {
+  // A standard is only a hard check when both sides state it. Hamza stock lines
+  // often omit it from the product name even though the workbook title carries
+  // it, so a missing standard never blocks an otherwise exact match.
+  if (requested.standard && offered.standard) {
     fieldResult(
       "Standard",
       requested.standard,
