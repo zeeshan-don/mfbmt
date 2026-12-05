@@ -959,8 +959,10 @@ export function missingFastenerFields(spec: FastenerSpec): string[] {
     // and blocked ordinary "M10 x 30" bolts from being quoted.
   }
   if (lengthApplies(spec.type) && spec.lengthMm == null) missing.push("Length");
-  if (!spec.material) missing.push("Material");
-  if (!spec.propertyClass) missing.push("Property class");
+  // Material and property class are CLARIFY attributes, not quote-blocking ones:
+  // a supplier can give a provisional price without them, and they are asked
+  // about separately. Treating them as missing made exact catalogue matches
+  // look incomplete and blocked stock from being counted.
   // Finish is often absent from imported stock and from terse customer requests.
   // A missing finish is recorded as "Not specified"/null instead of blocking.
   return missing;
