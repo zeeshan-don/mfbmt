@@ -228,6 +228,25 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
   const rule = ruleClassify(input);
   const excluded = input.excludedCategory;
 
+  // An unambiguous single-product price request must stay an RFQ even when
+  // the AI model would otherwise relabel it as availability or unclear.
+  if (!excluded || !["FAMILY", "PERSONAL", "OTHER"].includes(excluded)) {
+    const { explicitPriceRequest } = await import("../pricing/customerPriceReply");
+    if (explicitPriceRequest(input.text ?? "") !== null) {
+      return {
+        result: {
+          classification: "RFQ",
+          confidence: 0.9,
+          reason: "Unambiguous price request.",
+          mentionsProducts: true,
+          isQuotationRequest: true,
+        },
+        source: "rule",
+        needsReview: false,
+      };
+    }
+  }
+
   // Hard stop for excluded personal contacts: never call the model with their text.
   if (excluded === "FAMILY" || excluded === "PERSONAL" || excluded === "OTHER") {
     return { result: rule, source: "rule", needsReview: false };
