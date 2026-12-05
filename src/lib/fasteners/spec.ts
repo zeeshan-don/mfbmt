@@ -352,6 +352,17 @@ export function normalizeThreadSeriesValue(value: string | null | undefined): Th
 
 function parseFastenerType(text: string): FastenerType | null {
   const t = text.toLowerCase();
+  // Hamza Fasteners workbook abbreviations. FT/HT sheets are hex bolts, AB is an
+  // Allen (socket head) bolt, and CSK is a countersunk Allen/machine screw.
+  if (/\bft\b|\bht\b/.test(t) && !/\bnut\b|\bwasher\b|\bscrew\b|\brod\b|\bbar\b|\bpin\b/.test(t)) {
+    return "HEX_BOLT";
+  }
+  if (/\bab\b/.test(t)) return "SOCKET_HEAD_CAP_SCREW";
+  if (/\bcsk\b/.test(t)) {
+    if (/\ballen\b/.test(t)) return "SOCKET_HEAD_CAP_SCREW";
+    if (/\bmc\b|\bmachine\b/.test(t)) return "MACHINE_SCREW";
+    return "SOCKET_HEAD_CAP_SCREW";
+  }
   // Compound fastener phrases are checked first, in priority order, so that a
   // supplier domain or descriptive mention ("Boltsandnuts.Com", "suitable for
   // bolts") cannot override the product type the title actually names.
@@ -377,7 +388,9 @@ function parseFastenerType(text: string): FastenerType | null {
   // ambiguous and is reported as a missing type instead of being guessed.
   if (/\bbolts?\b/.test(t)) return "HEX_BOLT";
   if (/\bscrews?\b/.test(t)) return "OTHER";
+  if (/\bnuts?\b/.test(t)) return "HEX_NUT";
   if (/\bwashers?\b/.test(t)) return "FLAT_WASHER";
+  if (/\brods?\b|\bbars?\b/.test(t)) return "THREADED_ROD";
   if (/\bfasteners?\b/.test(t)) return "OTHER";
   return null;
 }
@@ -401,7 +414,7 @@ function parsePropertyClass(text: string): string | null {
   if (metric) return metric[1];
   const astm = t.match(/\b(?:ASTM\s*)?A(193|194|320|325|490)\s*(?:GR(?:ADE)?\.?\s*)?(B\dM?|L\dM?|2HM?|8M?|7|4)\b/);
   if (astm) return `A${astm[1]} ${astm[2]}`;
-  const grade = t.match(/\b(?:GR(?:ADE)?\.?|CLASS)\s*(\d+(?:\.\d+)?)\b/);
+  const grade = t.match(/\b(?:GR(?:ADE)?\.?|CLASS)\s*[- ]?\s*(\d+(?:\.\d+)?)\b/);
   if (grade) return grade[1];
   return null;
 }
@@ -412,6 +425,7 @@ function parseMaterial(text: string): string | null {
   if (/\ba2\b|304/.test(t)) return "SS304";
   if (/alloy\s*steel/.test(t)) return "Alloy Steel";
   if (/carbon\s*steel|mild\s*steel|\bms\b/.test(t)) return "MS";
+  if (/\bgi\b|galvan/.test(t)) return "GI";
   if (/brass/.test(t)) return "Brass";
   // Never turn an arbitrary description into a material value.
   return null;
@@ -545,6 +559,38 @@ export function imperialToMm(value: string): number | null {
 }
 
 /**
+ * Rewrite bare Hamza Fasteners size shorthands ("33x150", "1/4X1-1/2",
+ * "10x1.25x25") into the forms the deterministic parser already understands.
+ * Standard "M10 x 1.5 x 30" callouts are left untouched.
+ */
+function normalizeHamzaSizeText(text: string): string {
+  // Hamza sometimes writes a metric size with a lowercase m ("m30x3").
+  text = text.replace(/\bm(\d+(?:\.\d+)?)\s*([xX×])/gi, "M$1 $2");
+  return text.replace(
+    /(\s*)([\d./-]+)\s*[xX×]\s*([\d./-]+)(?:\s*[xX×]\s*([\d./-]+))?/g,
+    (m, pre, a, b, c, offset, string) => {
+      const before = string.slice(0, offset).trimEnd();
+      if (/[xX×Mm]$/.test(before)) return m;
+      if (/\bM\d/i.test(m) || /mm|in\b/i.test(m)) return m;
+      if (!/^[\d./-]+$/.test(a) || !/^[\d./-]+$/.test(b)) return m;
+      if (c && !/^[\d./-]+$/.test(c)) return m;
+      const imperial = /[\/]/.test(a + b + (c || "")) || /-/.test(a + b + (c || ""));
+      if (imperial) {
+        const da = a.replace(/-/g, " ");
+        const db = b.replace(/-/g, " ");
+        if (c) {
+          const dc = c.replace(/-/g, " ");
+          return `${pre}${da} in x ${db} in x ${dc} in`;
+        }
+        return `${pre}${da} in x ${db} in`;
+      }
+      if (c) return `${pre}M${a} x ${b} x ${c} mm`;
+      return `${pre}M${a} x ${b} mm`;
+    },
+  );
+}
+
+/**
  * Deterministic extraction from a description plus optional structured fields.
  * It only records what the text states; nothing is defaulted.
  */
@@ -566,7 +612,11 @@ export function parseFastenerSpec(input: {
     .join(" ")
     .replace(/\s+/g, " ")
     .trim();
-  const text = combined;
+  // Hamza Fasteners' stock workbook stores dimensions as bare shorthands such as
+  // "33x150", "1/4X1-1/2" or "10x1.25x25". Rewrite them into the forms the
+  // deterministic parser already understands so the workbook stays the source
+  // of truth for product attributes and terminology.
+  const text = normalizeHamzaSizeText(combined);
 
   const type = parseFastenerType(text);
 
