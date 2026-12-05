@@ -168,6 +168,16 @@ export default async function OverviewPage() {
         description={user.role === "OWNER"
           ? "Start with the next actions below. Each enquiry or order appears once, with its most important outstanding step."
           : "Here is what needs your attention today. Numbers are live from your enquiries, inventory and sourcing."}
+        actions={
+          <WorkerRunTimer
+            mode={worker.mode}
+            status={worker.status}
+            lastSeenAt={worker.lastSeenAt ? worker.lastSeenAt.toISOString() : null}
+            nextRunAt={worker.nextRunAt ? worker.nextRunAt.toISOString() : null}
+            intervalMinutes={worker.intervalMinutes}
+            pollMs={worker.pollMs}
+          />
+        }
       />
 
       {user.role === "OWNER" ? (
