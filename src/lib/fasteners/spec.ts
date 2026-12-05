@@ -388,7 +388,7 @@ function parseFastenerType(text: string): FastenerType | null {
   // ambiguous and is reported as a missing type instead of being guessed.
   if (/\bbolts?\b/.test(t)) return "HEX_BOLT";
   if (/\bscrews?\b/.test(t)) return "OTHER";
-  if (/\bnuts?\b/.test(t)) return "HEX_NUT";
+  if (/\bnuts?\b/.test(t) && !/\bpart\s*no\b|\bp\/n\b/i.test(t)) return "HEX_NUT";
   if (/\bwashers?\b/.test(t)) return "FLAT_WASHER";
   if (/\brods?\b|\bbars?\b/.test(t)) return "THREADED_ROD";
   if (/\bfasteners?\b/.test(t)) return "OTHER";

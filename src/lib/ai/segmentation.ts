@@ -1,4 +1,5 @@
 import type { CustomerContext, ExtractedItem } from "../validation/extraction";
+import { parseFastenerSpec } from "../fasteners/spec";
 
 /**
  * Semantic pre-processing for enquiry text.
@@ -121,6 +122,15 @@ export function hasProductEvidence(text: string): boolean {
   // subject also names the equipment being requested.
   if (REFERENCE_HEADER.test(value)) return false;
   if (PRODUCT_NOUN.test(value)) return true;
+  // Terse fastener catalogue lines such as "MS 8.8 FT 8X30" name a product
+  // even though they contain no common noun. The stock sheet and RFQs often
+  // use exactly this shorthand, so accept it as product evidence.
+  try {
+    const fastenerSpec = parseFastenerSpec({ description: value });
+    if (fastenerSpec?.type && fastenerSpec?.diameter) return true;
+  } catch {
+    // Fall through to the normal evidence rules.
+  }
   // A part number on its own is still a product request when it follows a
   // product head such as "spare part ABC-123" or an explicit part-number label.
   if (PART_NUMBER_LABEL.test(value) && LABELLED_IDENTIFIER.test(value)) return true;
