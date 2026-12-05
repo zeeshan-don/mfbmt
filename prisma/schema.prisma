@@ -22,6 +22,10 @@ model Organization {
   approvedSellingPrices ApprovedSellingPrice[]
   whatsAppPriceMessages WhatsAppPriceMessage[]
   customerPriceReplies CustomerPriceReply[]
+  assistantConversations  AssistantConversation[]
+  assistantMessages       AssistantMessage[]
+  assistantPendingActions AssistantPendingAction[]
+  assistantJobWatches     AssistantJobWatch[]
   id                     String    @id @default(cuid())
   slug                   String    @unique
   name                   String // trading / display name
@@ -177,6 +181,9 @@ model User {
   notifications          Notification[]
   dismissedWorkItems     DismissedWorkItem[]
   movements              InventoryMovement[]
+  assistantConversations  AssistantConversation[]
+  assistantPendingActions AssistantPendingAction[]
+  assistantJobWatches     AssistantJobWatch[]
 
   @@unique([organizationId, email])
   @@index([organizationId, role, isActive])
@@ -468,6 +475,8 @@ model Enquiry {
   customerEmail              String?
   salesOrders                SalesOrder[]
   rawText                    String
+  /// Owner-only internal notes. Never printed on customer or supplier documents.
+  internalNotes              String?             @db.Text
   extractedJson              String? // original extraction snapshot; owner corrections are stored separately
   deliveryLocation           String?
   deliveryDate               DateTime?
@@ -2554,4 +2563,94 @@ model CustomerPriceReply {
   updatedAt        DateTime     @updatedAt
 
   @@index([organizationId, status, createdAt])
+}
+
+/// One owner/AI operations conversation. Every row is tenant-scoped and
+/// belongs to the owner who started it; staff accounts cannot open or continue
+/// an owner's conversation.
+model AssistantConversation {
+  id             String                 @id @default(cuid())
+  organizationId String                 @default("__unset__")
+  organization   Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title          String                 @default("New conversation")
+  status         String                 @default("OPEN") // OPEN | ARCHIVED
+  lastMessageAt  DateTime               @default(now())
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+  messages       AssistantMessage[]
+  pendingActions AssistantPendingAction[]
+  jobWatches     AssistantJobWatch[]
+
+  @@index([organizationId, userId, lastMessageAt])
+  @@index([organizationId, status])
+  @@index([organizationId])
+}
+
+/// One turn in a conversation. `stepsJson` records the tools that ran, their
+/// real outcome and the record links they returned. It never contains secrets.
+model AssistantMessage {
+  id               String                 @id @default(cuid())
+  organizationId  String                 @default("__unset__")
+  organization    Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversationId  String
+  conversation    AssistantConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role            String                 @default("OWNER") // OWNER | ASSISTANT | SYSTEM
+  content         String                 @db.Text
+  stepsJson       String                 @default("[]") @db.Text
+  traceId         String?
+  createdAt       DateTime               @default(now())
+
+  @@index([organizationId, conversationId, createdAt])
+  @@index([organizationId])
+}
+
+/// A consequential action the assistant has prepared but not executed. It is
+/// bound to the owner who must confirm it and is single-use.
+model AssistantPendingAction {
+  id              String                 @id @default(cuid())
+  organizationId String                 @default("__unset__")
+  organization   Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversationId String
+  conversation   AssistantConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  toolName       String
+  title          String
+  argsJson       String                 @db.Text
+  preview        String                 @db.Text
+  status         String                 @default("PENDING") // PENDING | EXECUTING | COMPLETED | FAILED | CANCELLED | EXPIRED
+  resultJson     String?                @db.Text
+  error          String?
+  confirmedAt    DateTime?
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+
+  @@index([organizationId, conversationId, status])
+  @@index([organizationId, userId, status])
+  @@index([organizationId])
+}
+
+/// Gives one background job a durable completion/failure notification target.
+/// The worker writes the final assistant message and in-app notification, so the
+/// owner does not need to keep polling the conversation.
+model AssistantJobWatch {
+  id               String                 @id @default(cuid())
+  organizationId  String                 @default("__unset__")
+  organization    Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversationId  String
+  conversation    AssistantConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  jobId           String
+  userId          String
+  user            User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  status          String                 @default("WATCHING") // WATCHING | NOTIFIED | CANCELLED
+  notifiedAt      DateTime?
+  createdAt       DateTime               @default(now())
+  updatedAt       DateTime               @updatedAt
+
+  @@unique([conversationId, jobId])
+  @@index([organizationId, jobId, status])
+  @@index([organizationId, userId, status])
+  @@index([organizationId])
 }

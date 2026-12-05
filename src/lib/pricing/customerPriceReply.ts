@@ -11,6 +11,7 @@ import { sha256 } from "../crypto";
 import { writeAudit } from "../audit";
 import { env } from "../env";
 import { outboundRecipientDecision } from "../email/outbound-guard";
+import { sendEmail } from "../email/send";
 import { enqueueJob } from "../workflow/jobs";
 import { JOB_TYPES } from "../constants";
 import { getRelevantCustomerPriceHistory } from "./customerPriceHistory";
@@ -154,11 +155,14 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
     where: { enquiryId },
     include: { enquiry: { include: { items: true } }, _count: { select: { attachments: true } } },
   });
-  if (!message?.enquiry || message.enquiry.isDemo || message.enquiry.archivedAt || message.channel !== "WHATSAPP" ||
-      message.direction !== "INBOUND" || message.classification !== "RFQ" || !message.toPhoneNumberId ||
+  const isWhatsApp = message?.channel === "WHATSAPP";
+  const isEmail = message?.channel === "EMAIL";
+  if (!message?.enquiry || message.enquiry.isDemo || message.enquiry.archivedAt || (!isWhatsApp && !isEmail) ||
+      message.direction !== "INBOUND" || message.classification !== "RFQ" ||
       !message.bodyRetained || !message.body || message._count.attachments > 0 ||
-      !parseJson<{ whatsappPriceEligible?: boolean }>(message.rawMeta, {}).whatsappPriceEligible ||
       !isRecentMessage(message.receivedAt)) return null;
+  if (isWhatsApp && (!message.toPhoneNumberId || !parseJson<{ whatsappPriceEligible?: boolean }>(message.rawMeta, {}).whatsappPriceEligible)) return null;
+  if (isEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(message.fromAddress)) return null;
 
   const exact = explicitPriceRequest(message.body);
   const items = message.enquiry.items;
@@ -175,7 +179,7 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
   // This never sends anything and never replaces the approved price below.
   const history = await getRelevantCustomerPriceHistory({
     customerId: message.enquiry.customerId,
-    customerPhone: message.fromAddress,
+    customerPhone: isEmail ? null : message.fromAddress,
     product: request.product,
     quantity: request.quantity,
     unit: request.unit,
@@ -244,7 +248,7 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
     data: { ...data, exactTextMatch: false },
   });
   const draft = await db.customerPriceReply.findFirst({ where: { messageId: message.id } });
-  if (draft?.status === "DRAFT" && mode === "AUTO" && draft.exactTextMatch && snapshot.price.autoReply && !refresh) {
+  if (isWhatsApp && draft?.status === "DRAFT" && mode === "AUTO" && draft.exactTextMatch && snapshot.price.autoReply && !refresh) {
     await enqueueJob({
       type: JOB_TYPES.WHATSAPP_PRICE_REPLY, payload: { replyId: draft.id, enquiryId },
       idempotencyKey: `whatsapp-price:${draft.id}`, runAfter: new Date(Date.now() + AUTO_WAIT_MS), maxAttempts: 2,
@@ -344,6 +348,44 @@ export async function sendCustomerPriceReply(id: string, expectedReview: string 
     });
   }
   return { ok: sent, detail: result.detail };
+}
+
+/** Sends an approved price reply by email (draft -> sent). Safe: DRAFT mode only, human review required. */
+export async function sendCustomerPriceReplyEmail(id: string, expectedReview: string | null) {
+  const draft = await db.customerPriceReply.findFirst({
+    where: { id },
+    include: { message: { include: { enquiry: true, conversation: { include: { contact: true } } } } },
+  });
+  if (!draft || draft.status !== "DRAFT") return { ok: false, detail: "The draft is no longer available." };
+  const mode = await priceReplyMode();
+  if (mode === "OFF") return { ok: false, detail: "Price replies are disabled." };
+  if (expectedReview !== null && priceReplyReviewKey(draft) !== expectedReview) {
+    return { ok: false, detail: "The draft changed. Review and refresh it before sending." };
+  }
+  const { message } = draft;
+  if (message.channel !== "EMAIL" || message.direction !== "INBOUND" || message.classification !== "RFQ") {
+    return { ok: false, detail: "This draft is not an email price reply." };
+  }
+  if (message.enquiry?.archivedAt || message.enquiry?.isDemo) {
+    return { ok: false, detail: "The enquiry is no longer eligible." };
+  }
+  const recipient = message.fromAddress;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
+    return { ok: false, detail: "The recipient email address is not valid." };
+  }
+  const snapshot = await approvedPrice(draft.productId, draft.unit, draft.quantity);
+  if (!snapshot || snapshot.body !== draft.body || snapshot.price.updatedAt.getTime() !== draft.priceVersion.getTime()) {
+    return { ok: false, detail: "The approved price changed. Review and refresh the draft." };
+  }
+  const subject = message.subject ? `Re: ${message.subject}` : "Price reply";
+  const result = await sendEmail({ to: recipient, subject, text: draft.body });
+  if (result.ok) {
+    await db.customerPriceReply.updateMany({ where: { id, status: "DRAFT" }, data: { status: "SENT", lastDetail: "Sent by email." } });
+    await writeAudit({ action: "email.price_reply_sent", entityType: "CustomerPriceReply", entityId: id, meta: { recipient } });
+    return { ok: true, detail: "Price reply sent by email." };
+  }
+  await db.customerPriceReply.updateMany({ where: { id, status: "DRAFT" }, data: { lastDetail: result.error } });
+  return { ok: false, detail: result.error };
 }
 
 /** The affirmative reply requests staff follow-up, with no new outbound send. */

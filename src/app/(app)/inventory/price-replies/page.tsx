@@ -8,7 +8,7 @@ import { Button, ButtonLink, Card, CardHeader, inputClass, Notice, PageHeader } 
 import { HISTORY_SETTING } from "@/lib/pricing/whatsAppHistory";
 import { priceReplyMode, priceReplyReviewKey } from "@/lib/pricing/customerPriceReply";
 import {
-  addHistoricalPriceExcerptAction, disableApprovedSellingPrice, queuePriceHistoryReview, refreshPriceReplyAction, replyWithApprovedPrice, requestPriceHistoryAction,
+  addHistoricalPriceExcerptAction, disableApprovedSellingPrice, queuePriceHistoryReview, refreshPriceReplyAction, replyWithApprovedPrice, replyWithApprovedPriceEmail, requestPriceHistoryAction,
   reviewPriceHistoryAction, saveApprovedSellingPrice, savePriceReplySettings,
 } from "@/app/actions/priceReplies";
 
@@ -26,7 +26,7 @@ export default async function InventoryPriceRepliesPage({ searchParams }: {
     getSettingJson(HISTORY_SETTING, false),
     db.approvedSellingPrice.findMany({ include: { product: true }, orderBy: [{ active: "desc" }, { updatedAt: "desc" }], take: 40 }),
     db.customerPriceReply.findMany({
-      include: { message: { select: { body: true, enquiryId: true, receivedAt: true } } },
+      include: { message: { select: { body: true, enquiryId: true, receivedAt: true, channel: true, subject: true } } },
       orderBy: { createdAt: "desc" }, take: 30,
     }),
     db.whatsAppPriceMessage.findMany({
@@ -82,7 +82,7 @@ export default async function InventoryPriceRepliesPage({ searchParams }: {
       </Card>
 
       <Card>
-        <CardHeader title="Recent price replies" description="Review the original request and exact outgoing text before sending. A staff reply or newer request can block sending." />
+        <CardHeader title="Recent price replies" description="Drafts appear here automatically after a customer price request. Review the original request and the exact outgoing text, then click Approve and send (WhatsApp) or Send price reply by email. A staff reply or newer request can block sending." />
         <div className="space-y-4 px-4 py-4">
           {replies.length === 0 && <p className="text-sm text-soft">No price replies have been prepared yet.</p>}
           {replies.map((draft) => (
@@ -94,15 +94,26 @@ export default async function InventoryPriceRepliesPage({ searchParams }: {
               {draft.quotationRequestedAt && <p className="text-sm font-medium">Customer requested a formal quotation.</p>}
               <pre className="whitespace-pre-wrap break-words rounded-control bg-bg p-3 font-sans text-sm">{draft.body}</pre>
               {draft.lastDetail && <p className="text-sm text-soft">{draft.lastDetail}</p>}
-              {draft.status === "DRAFT" && <div className="flex flex-wrap gap-2">
-                <form action={replyWithApprovedPrice}>
-                  <input type="hidden" name="id" value={draft.id} />
-                  <input type="hidden" name="reviewKey" value={priceReplyReviewKey(draft)} />
-                  <Button size="sm" variant="primary">Approve and send</Button>
-                </form>
+              {draft.status === "DRAFT" && <div className="space-y-2">
+                <p className="text-[11px] text-muted">Sending uses the exact text shown above. The draft is never sent automatically; you must click the button below.</p>
+                <div className="flex flex-wrap gap-2">
+                {draft.message.channel === "EMAIL" ? (
+                  <form action={replyWithApprovedPriceEmail}>
+                    <input type="hidden" name="id" value={draft.id} />
+                    <input type="hidden" name="reviewKey" value={priceReplyReviewKey(draft)} />
+                    <Button size="sm" variant="primary">Send price reply by email</Button>
+                  </form>
+                ) : (
+                  <form action={replyWithApprovedPrice}>
+                    <input type="hidden" name="id" value={draft.id} />
+                    <input type="hidden" name="reviewKey" value={priceReplyReviewKey(draft)} />
+                    <Button size="sm" variant="primary">Approve and send</Button>
+                  </form>
+                )}
                 <form action={refreshPriceReplyAction}>
                   <input type="hidden" name="id" value={draft.id} /><Button size="sm" variant="ghost">Refresh approved price</Button>
                 </form>
+              </div>
               </div>}
             </article>
           ))}

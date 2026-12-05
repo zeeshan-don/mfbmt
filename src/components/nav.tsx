@@ -20,6 +20,7 @@ import {
   PackageCheck,
   Brain,
   Loader2,
+  Sparkles,
 } from "lucide-react";
 
 type NavItem = {
@@ -33,6 +34,7 @@ type NavItem = {
 
 const items: NavItem[] = [
   { href: "/", label: "Overview", icon: LayoutDashboard },
+  { href: "/assistant", label: "Assistant", icon: Sparkles, ownerOnly: true },
   { href: "/enquiries", label: "Enquiries", icon: Inbox },
   { href: "/sourcing", label: "Sourcing", icon: Radar },
   { href: "/inventory", label: "Inventory", icon: Boxes },

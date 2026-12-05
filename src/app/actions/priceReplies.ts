@@ -9,7 +9,7 @@ import { writeAudit } from "@/lib/audit";
 import { requestWhatsAppPriceHistory } from "@/lib/integrations/whatsapp";
 import { addHistoricalPriceExcerpt, HISTORY_SETTING, reviewWhatsAppPriceMessage } from "@/lib/pricing/whatsAppHistory";
 import {
-  parseAedFils, prepareCustomerPriceReply, priceReplyMode, PRICE_REPLY_SETTING, sendCustomerPriceReply, validReplyQuantity,
+  parseAedFils, prepareCustomerPriceReply, priceReplyMode, PRICE_REPLY_SETTING, sendCustomerPriceReply, sendCustomerPriceReplyEmail, validReplyQuantity,
 } from "@/lib/pricing/customerPriceReply";
 import { enqueueJob } from "@/lib/workflow/jobs";
 import { JOB_TYPES } from "@/lib/constants";
@@ -124,6 +124,19 @@ export async function replyWithApprovedPrice(data: FormData) {
     actorId: owner.id, actorLabel: owner.name, meta: { sent: sent.ok },
   });
   return result(sent.ok, sent.ok ? "Price reply accepted." : sent.detail);
+}
+
+export async function replyWithApprovedPriceEmail(data: FormData) {
+  const owner = await requireOwner();
+  const id = value(data, "id");
+  const key = value(data, "reviewKey");
+  if (!id || !/^[a-f0-9]{64}$/.test(key)) return result(false, "Open and review the draft before sending.");
+  const sent = await sendCustomerPriceReplyEmail(id, key);
+  await writeAudit({
+    action: "email.price_reply_reviewed", entityType: "CustomerPriceReply", entityId: id,
+    actorId: owner.id, actorLabel: owner.name, meta: { sent: sent.ok },
+  });
+  return result(sent.ok, sent.ok ? "Price reply sent by email." : sent.detail);
 }
 
 export async function refreshPriceReplyAction(data: FormData) {

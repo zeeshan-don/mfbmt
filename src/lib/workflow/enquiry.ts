@@ -1015,7 +1015,7 @@ export async function extractEnquiryById(
     });
   }
 
-  if (sourceMessage?.channel === "WHATSAPP" && enquiry.attachments.length === 0) {
+  if ((sourceMessage?.channel === "WHATSAPP" || sourceMessage?.channel === "EMAIL") && enquiry.attachments.length === 0) {
     const { prepareCustomerPriceReply } = await import("../pricing/customerPriceReply");
     await prepareCustomerPriceReply(enquiry.id).catch(async () => {
       await writeAudit({ action: "whatsapp.price_reply_draft_failed", entityType: "Enquiry", entityId: enquiry.id, actorLabel: "system" });

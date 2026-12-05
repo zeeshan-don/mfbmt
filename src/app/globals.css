@@ -84,6 +84,98 @@ summary {
   border-bottom: 1px solid rgb(var(--line));
 }
 
+/* MFBMT AI: a calm, dark command surface with restrained ambient light. */
+.assistant-surface {
+  isolation: isolate;
+  background:
+    radial-gradient(60rem 38rem at 50% -16%, rgb(var(--accent) / 0.11), transparent 64%),
+    radial-gradient(42rem 28rem at 92% 6%, rgb(var(--accent2) / 0.06), transparent 66%);
+}
+
+.assistant-composer {
+  border: 1px solid rgb(var(--line) / 0.9);
+  border-radius: 1.4rem;
+  background: linear-gradient(180deg, rgb(var(--surface) / 0.94), rgb(var(--surface) / 0.72));
+  box-shadow:
+    0 1px 0 0 rgb(255 255 255 / 0.05) inset,
+    0 20px 60px -34px rgb(0 0 0 / 0.85);
+  backdrop-filter: blur(18px);
+  transition: border-color 200ms ease, box-shadow 200ms ease;
+}
+
+.assistant-composer--compact {
+  border-radius: 1.15rem;
+}
+
+.assistant-composer:focus-within {
+  border-color: rgb(var(--accent) / 0.5);
+  box-shadow:
+    0 1px 0 0 rgb(255 255 255 / 0.06) inset,
+    0 0 0 1px rgb(var(--accent) / 0.14),
+    0 24px 70px -36px rgb(var(--accent) / 0.5);
+}
+
+.assistant-confirm {
+  background-image: linear-gradient(145deg, rgb(var(--accent2)), rgb(var(--accent)));
+  color: #07101f;
+  box-shadow:
+    0 6px 18px -9px rgb(var(--accent) / 0.6),
+    0 0 0 1px rgb(var(--accent2) / 0.2) inset;
+  transition: transform 150ms ease, filter 200ms ease, box-shadow 200ms ease;
+}
+
+.assistant-confirm:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.assistant-confirm:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.assistant-send {
+  background-image: linear-gradient(145deg, rgb(var(--accent2)), rgb(var(--accent)));
+  color: #07101f;
+  box-shadow:
+    0 6px 18px -8px rgb(var(--accent) / 0.65),
+    0 0 0 1px rgb(var(--accent2) / 0.18) inset;
+  transition: transform 150ms ease, filter 200ms ease, box-shadow 200ms ease;
+}
+
+.assistant-send:hover:not(:disabled) {
+  filter: brightness(1.07);
+  box-shadow:
+    0 8px 22px -8px rgb(var(--accent) / 0.7),
+    0 0 0 1px rgb(var(--accent2) / 0.22) inset;
+}
+
+.assistant-send:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.assistant-send:disabled {
+  filter: grayscale(0.35);
+  opacity: 0.45;
+  box-shadow: none;
+}
+
+.assistant-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--line)) transparent;
+}
+
+.assistant-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.assistant-scroll::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgb(var(--line));
+}
+
+.assistant-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
 /* Restrained accent halo, used for the selected nav item and primary focus only. */
 .halo {
   box-shadow: 0 0 0 1px rgb(var(--accent2) / 0.25), 0 0 12px -4px rgb(var(--accent2) / 0.45);

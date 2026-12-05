@@ -12,7 +12,9 @@ export default defineConfig({
   },
   test: {
     environment: "node",
-    globalSetup: ["./tests/global-setup.ts"],
+    // Pure unit suites can opt out of the PostgreSQL fixture with SKIP_TEST_DB=1.
+    // Database-backed suites keep the setup by default.
+    globalSetup: process.env.SKIP_TEST_DB === "1" ? [] : ["./tests/global-setup.ts"],
     setupFiles: ["./tests/setup.ts"],
     include: ["tests/**/*.test.ts"],
     fileParallelism: false,

@@ -324,6 +324,13 @@ export async function runNextJob(workerId: string, scope?: JobScope, excludeRese
           enquiryId,
           detail: { type: job.type },
         });
+        await runWithTenant({ organizationId: job.organizationId, source: "job" }, () =>
+          import("../assistant/notify")
+            .then(({ notifyAssistantJobWatchers }) =>
+              notifyAssistantJobWatchers({ jobId: job.id, status: "COMPLETED", message: result.message }),
+            )
+            .catch(() => 0),
+        );
       }
     } else {
       const failed = await failJob(job.id, workerId, result.message);
@@ -337,6 +344,13 @@ export async function runNextJob(workerId: string, scope?: JobScope, excludeRese
           enquiryId,
           detail: { type: job.type },
         });
+        await runWithTenant({ organizationId: job.organizationId, source: "job" }, () =>
+          import("../assistant/notify")
+            .then(({ notifyAssistantJobWatchers }) =>
+              notifyAssistantJobWatchers({ jobId: job.id, status: "FAILED", message: result.message }),
+            )
+            .catch(() => 0),
+        );
       }
     }
   } catch (error) {
@@ -351,6 +365,17 @@ export async function runNextJob(workerId: string, scope?: JobScope, excludeRese
         enquiryId,
         detail: { type: job.type },
       });
+      await runWithTenant({ organizationId: job.organizationId, source: "job" }, () =>
+        import("../assistant/notify")
+          .then(({ notifyAssistantJobWatchers }) =>
+            notifyAssistantJobWatchers({
+              jobId: job.id,
+              status: "FAILED",
+              message: error instanceof Error ? error.message : "The job failed.",
+            }),
+          )
+          .catch(() => 0),
+      );
     }
   }
   // Any job can change data the UI is showing. Tell the owning company's open
