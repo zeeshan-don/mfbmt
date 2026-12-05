@@ -84,7 +84,7 @@ summary {
   border-bottom: 1px solid rgb(var(--line));
 }
 
-/* MFBMT AI: a calm, dark command surface with restrained ambient light. */
+/* Orchestrator: a calm, dark command surface with restrained ambient light. */
 .assistant-surface {
   isolation: isolate;
   background:

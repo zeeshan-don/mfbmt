@@ -37,7 +37,7 @@ function AssistantTopBar({
         </span>
         <div className="min-w-0">
           <p className="truncate text-[11px] font-semibold uppercase tracking-[0.2em] text-ink">
-            MFBMT AI
+            Orchestrator
           </p>
           <p className="truncate text-[10px] text-muted">
             {configured ? "Connected to your workspace" : "Planner not configured"}
@@ -228,7 +228,7 @@ export default async function AssistantPage({
                               >
                                 <Sparkles size={10} />
                               </span>
-                              <span className="font-medium text-soft">MFBMT AI</span>
+                                                             <span className="font-medium text-soft">Orchestrator</span>
                               <span aria-hidden>·</span>
                               <AssistantTime
                                 value={message.createdAt}

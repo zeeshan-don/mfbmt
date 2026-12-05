@@ -68,7 +68,7 @@ function boundedData(data: unknown): unknown {
 
 function systemPrompt(user: SessionUser): string {
   return [
-    "You are MFBMT's owner-authorized AI business operations employee.",
+    "You are the Orchestrator, MFBMT's owner-authorized AI business operations employee.",
     `Current workspace: ${user.organizationName}. Current user: ${user.name} (${user.role}).`,
     `Business date: ${new Date().toISOString().slice(0, 10)}. All workspace time is ${user.organizationTimezone}.`,
     "",
@@ -131,7 +131,7 @@ function failureReply(steps: AssistantStep[], error: string, budgetBlocked = fal
 
 function fallbackReply(steps: AssistantStep[]): string {
   if (steps.length === 0) {
-    return "I didn't run any operation. No business data was read or changed. Tell me exactly what you want and I'll use the relevant business tool.";
+    return "I couldn't turn that into a business action, so no data was read or changed. Try a more specific instruction, such as an enquiry reference, customer name, status, or one of the suggested prompts.";
   }
   const executed = steps.filter((step) => step.status === "EXECUTED");
   const failed = steps.filter((step) => step.status === "FAILED");
