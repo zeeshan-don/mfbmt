@@ -953,3 +953,36 @@ export async function archiveEnquiryAction(formData: FormData) {
   revalidateOrgPath(user.organizationId, "/enquiries");
   redirect("/enquiries?archived=1");
 }
+
+
+export async function deleteEnquiryAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+
+  const enquiryId = String(formData.get("enquiryId") ?? "").trim();
+  if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
+  if (String(formData.get("confirm") ?? "") !== "on") redirect(`/enquiries/${enquiryId}?error=Tick+the+confirmation+box+to+delete`);
+
+  const enquiry = await db.enquiry.findUnique({ where: { id: enquiryId }, select: { id: true, publicRef: true } });
+  if (!enquiry) redirect("/enquiries?error=Enquiry+not+found");
+
+  // Unlink records that do not cascade automatically, then delete the enquiry.
+  await db.message.updateMany({ where: { enquiryId }, data: { enquiryId: null } });
+  await db.attachment.updateMany({ where: { enquiryId }, data: { enquiryId: null } });
+  await db.approval.updateMany({ where: { enquiryId }, data: { enquiryId: null } });
+  await db.salesOrder.updateMany({ where: { enquiryId }, data: { enquiryId: null } });
+
+  await db.enquiry.delete({ where: { id: enquiryId } });
+
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "enquiry.deleted",
+    entityType: "Enquiry",
+    entityId: enquiryId,
+    meta: { publicRef: enquiry.publicRef },
+  });
+
+  revalidateOrgPath(user.organizationId, "/enquiries");
+  redirect("/enquiries?deleted=1");
+}

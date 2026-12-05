@@ -32,6 +32,7 @@ import {
   markAsRfqAction,
   closeEnquiryAction,
   buildQuotationAction,
+  deleteEnquiryAction,
 } from "@/app/actions/enquiries";
 import { FileText, Image as ImageIcon, MessageSquare, Paperclip, Search } from "lucide-react";
 import { DocumentReviewCard } from "@/components/document-review";
@@ -48,7 +49,7 @@ export default async function EnquiryDetailPage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ error?: string; saved?: string; queued?: string; stock?: string }>;
+  searchParams: Promise<{ error?: string; saved?: string; queued?: string; stock?: string; deleted?: string }>;
 }) {
   const user = await requirePermission("enquiries.view");
   const tz = user.organizationTimezone;
@@ -133,6 +134,21 @@ export default async function EnquiryDetailPage({
             <Badge tone={statusTone(enquiry.status)} dot>
               {label(ENQUIRY_STATUS_LABELS, enquiry.status)}
             </Badge>
+            {user.role === "OWNER" ? (
+              <form action={deleteEnquiryAction}>
+                <input type="hidden" name="enquiryId" value={enquiry.id} />
+                <label className="flex items-center gap-2 text-xs text-soft">
+                  <input type="checkbox" name="confirm" required />
+                  Confirm delete
+                </label>
+                <button
+                  type="submit"
+                  className="inline-flex items-center justify-center rounded-control border border-danger/40 px-3 py-1.5 text-xs font-medium text-danger hover:bg-danger/10"
+                >
+                  Delete enquiry
+                </button>
+              </form>
+            ) : null}
           </>
         }
       />
@@ -145,6 +161,7 @@ export default async function EnquiryDetailPage({
       {flags.saved ? <Notice tone="ok">Saved.</Notice> : null}
       {flags.queued ? <Notice tone="info">Supplier search queued. Results will appear here shortly.</Notice> : null}
       {flags.stock ? <Notice tone="info">Stock has been checked again.</Notice> : null}
+      {flags.deleted ? <Notice tone="ok">Enquiry deleted.</Notice> : null}
 
       {progress.length > 0 ? (
         <section aria-label="Processing progress" className="rounded-control border border-line bg-elevated/40 px-4 py-3">
