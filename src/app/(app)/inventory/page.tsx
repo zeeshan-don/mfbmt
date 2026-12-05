@@ -38,14 +38,21 @@ export default async function InventoryPage({
           ],
         }
       : undefined,
-    orderBy: { updatedAt: "desc" },
+    orderBy: [{ name: "asc" }, { sku: "asc" }],
     take: 200,
     include: { stocks: { include: { location: true } } },
   });
 
   const productCount = await db.product.count();
+  const stockTotals = await db.inventoryStock.aggregate({
+    _sum: { quantityOnHand: true, quantityReserved: true },
+  });
+  const availableTotal = Math.max(
+    0,
+    (stockTotals._sum.quantityOnHand ?? 0) - (stockTotals._sum.quantityReserved ?? 0),
+  );
   const stale = products.filter((product) => product.stocks.length === 0 || product.stocks.some((stock) => isStockStale(stock.lastUpdatedAt)));
-  const availableTotal = products.reduce(
+  const shownAvailableTotal = products.reduce(
     (sum, product) =>
       sum + product.stocks.reduce((inner, stock) => inner + Math.max(0, stock.quantityOnHand - stock.quantityReserved), 0),
     0,
@@ -85,8 +92,9 @@ export default async function InventoryPage({
           <p className="text-xl font-semibold tabular text-ink">{productCount}</p>
         </Card>
         <Card className="px-4 py-3">
-          <p className="text-[11px] text-muted">Available units (shown products)</p>
+          <p className="text-[11px] text-muted">Available units (all products)</p>
           <p className="text-xl font-semibold tabular text-ink">{availableTotal.toLocaleString("en-AE")}</p>
+          <p className="text-[11px] text-muted">{shownAvailableTotal.toLocaleString("en-AE")} in the {products.length} shown</p>
         </Card>
         <Card className="px-4 py-3">
           <p className="text-[11px] text-muted">With old stock updates</p>
