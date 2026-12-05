@@ -60,9 +60,12 @@ export default async function InventoryPage({
         description="What your company has on hand. Stock is checked before any supplier is contacted."
         actions={
           isOwner ? (
-            <ButtonLink href="/inventory/import" variant="primary">
-              <Upload size={14} aria-hidden /> Import spreadsheet
-            </ButtonLink>
+            <>
+              <ButtonLink href="/inventory/price-replies">WhatsApp price replies</ButtonLink>
+              <ButtonLink href="/inventory/import" variant="primary">
+                <Upload size={14} aria-hidden /> Import spreadsheet
+              </ButtonLink>
+            </>
           ) : null
         }
       />

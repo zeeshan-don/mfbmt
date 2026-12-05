@@ -8,6 +8,7 @@ import { resolveWhatsAppOrganization } from "@/lib/integrations/whatsapp";
 import { writeAudit } from "@/lib/audit";
 import { runWithTenant } from "@/lib/tenant";
 import { broadcastOrgRefresh } from "@/lib/realtime";
+import { parseWhatsAppPriceHistory, storeWhatsAppPriceHistory } from "@/lib/pricing/whatsAppHistory";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -74,6 +75,22 @@ export async function POST(request: Request) {
     }
     return orgCache.get(phoneNumberId) ?? null;
   };
+
+  // Separate review storage. Historical messages and staff echoes never run intake.
+  const historyByNumber = new Map<string, ReturnType<typeof parseWhatsAppPriceHistory>>();
+  for (const row of parseWhatsAppPriceHistory(payload as Parameters<typeof parseWhatsAppPriceHistory>[0])) {
+    const group = historyByNumber.get(row.businessPhoneId) ?? [];
+    group.push(row);
+    historyByNumber.set(row.businessPhoneId, group);
+  }
+  try {
+    for (const [phoneNumberId, rows] of historyByNumber) {
+      const organizationId = await organizationFor(phoneNumberId);
+      if (organizationId) await runWithTenant({ organizationId, source: "webhook" }, () => storeWhatsAppPriceHistory(rows));
+    }
+  } catch {
+    return NextResponse.json({ error: "Review history storage failed; retry." }, { status: 503 });
+  }
 
   for (const status of parsed.statuses) {
     const organizationId = await organizationFor(status.phoneNumberId);
@@ -169,6 +186,8 @@ export async function POST(request: Request) {
           toPhoneNumberId: message.toPhoneNumberId ?? null,
           body: exclusion.excluded ? "" : message.text,
           receivedAt: message.timestamp,
+          whatsappPriceEligible: !exclusion.excluded && message.type === "text" && message.hasProviderTimestamp,
+          whatsappReplyToId: !exclusion.excluded ? message.replyToMessageId : undefined,
           mediaRefs: exclusion.excluded ? [] : message.media ? [message.media] : [],
         });
 

@@ -24,6 +24,8 @@ export type ParsedWhatsAppMessage = {
   fromName?: string;
   toPhoneNumberId?: string | null;
   timestamp: Date;
+  hasProviderTimestamp: boolean;
+  replyToMessageId?: string;
   type: string;
   text: string;
   media?: WhatsAppMediaRef;
@@ -91,6 +93,7 @@ export function parseWhatsAppWebhook(payload: WebhookPayload): {
 
   for (const entry of payload.entry ?? []) {
     for (const change of entry.changes ?? []) {
+      if (change.field && change.field !== "messages") continue;
       const value = change.value;
       if (!value) continue;
       const receivingPhoneNumberId = value.metadata?.phone_number_id ?? null;
@@ -163,6 +166,10 @@ export function parseWhatsAppWebhook(payload: WebhookPayload): {
           contactName,
           toPhoneNumberId: receivingPhoneNumberId,
           timestamp,
+          hasProviderTimestamp: timestampRaw > 0 && Number.isFinite(timestamp.getTime()),
+          replyToMessageId: typeof (message.context as { id?: unknown } | undefined)?.id === "string"
+            ? (message.context as { id: string }).id.slice(0, 250)
+            : undefined,
           type,
           text,
           media,
@@ -241,13 +248,18 @@ export type SendResult = {
  * message; outside that window an approved template is required and this
  * function reports that instead of pretending the message was delivered.
  */
-export async function sendWhatsAppText(to: string, body: string): Promise<SendResult> {
+export async function sendWhatsAppText(
+  to: string, body: string, options?: { expectedPhoneNumberId?: string; replyToMessageId?: string },
+): Promise<SendResult> {
   if (isDemoMode) {
     return { ok: true, simulated: true, detail: "Demo simulation — no WhatsApp message was sent.", messageId: "demo-simulated" };
   }
   const credentials = await getWhatsAppCredentials();
   if (!credentials) {
     return { ok: false, detail: "WhatsApp is not connected. Connect the business account in Settings." };
+  }
+  if (options?.expectedPhoneNumberId && credentials.phoneNumberId !== options.expectedPhoneNumberId) {
+    return { ok: false, detail: "The WhatsApp number changed before the reply could be sent." };
   }
   const digits = to.replace(/[^\d]/g, "");
   if (digits.length < 8) return { ok: false, detail: "The recipient number is not valid." };
@@ -266,6 +278,7 @@ export async function sendWhatsAppText(to: string, body: string): Promise<SendRe
           recipient_type: "individual",
           to: digits,
           type: "text",
+          ...(options?.replyToMessageId && { context: { message_id: options.replyToMessageId } }),
           text: { preview_url: false, body: body.slice(0, 4096) },
         }),
         signal: AbortSignal.timeout(20_000),

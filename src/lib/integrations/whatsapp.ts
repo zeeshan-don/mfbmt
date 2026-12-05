@@ -3,6 +3,8 @@ import { signPayload, verifySignedPayload, tryDecryptSecret } from "../crypto";
 import { rawDb } from "../db-base";
 import { getIntegration, readSecretsDetailed, saveIntegration, clearIntegration } from "./store";
 import { parseJson } from "../json";
+import { db } from "../db";
+import { setSettingJson } from "../settings";
 
 /**
  * Meta WhatsApp Business Embedded Signup (JS SDK / v4) + Coexistence.
@@ -487,6 +489,40 @@ export async function getWhatsAppCredentials(): Promise<{
     phoneNumberId: secrets.PHONE_NUMBER_ID,
     wabaId: secrets.WABA_ID,
   };
+}
+
+/** Owner-triggered, one-time Coexistence history request for this onboarding. */
+export async function requestWhatsAppPriceHistory(): Promise<{ ok: boolean; detail: string }> {
+  const [integration, connection, credentials] = await Promise.all([
+    getIntegration("WHATSAPP"), getWhatsAppConnection(), getWhatsAppCredentials(),
+  ]);
+  const config = parseJson<{ signedUpAt?: string }>(integration?.configJson, {});
+  const signedUpAt = new Date(config.signedUpAt ?? "").getTime();
+  const age = Date.now() - signedUpAt;
+  if (!connection?.connected || !connection.coexistence || !credentials) {
+    return { ok: false, detail: "Connect a WhatsApp Business number using Coexistence first." };
+  }
+  if (!Number.isFinite(age) || age < 0 || age >= 24 * 60 * 60 * 1_000) {
+    return { ok: false, detail: "Meta's 24-hour onboarding history window is closed. Existing conversation capture can stay connected." };
+  }
+  await setSettingJson("pricing.whatsapp.reviewHistory", true);
+  const key = `pricing.whatsapp.historyRequest:${credentials.phoneNumberId}:${signedUpAt}`;
+  const claim = await db.appSetting.createMany({ data: [{ key, value: '{"status":"REQUESTING"}' }], skipDuplicates: true });
+  if (claim.count === 0) return { ok: false, detail: "This onboarding already has a history request. Check the review list for received messages." };
+  const result = await graphJson<{ request_id?: string }>(
+    graphUrl(`${encodeURIComponent(credentials.phoneNumberId)}/smb_app_data`),
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${credentials.accessToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ messaging_product: "whatsapp", sync_type: "history" }),
+    },
+  );
+  // A lost response may still have started the one-time import.
+  const requestId = result.ok ? result.data?.request_id ?? null : null;
+  await setSettingJson(key, { status: requestId ? "REQUESTED" : "CHECK_WITH_META", requestId });
+  return requestId
+    ? { ok: true, detail: "History requested. Shared text messages will appear for review as Meta delivers them." }
+    : { ok: false, detail: "Meta did not confirm the history request. Check the connection and history sharing before any retry." };
 }
 
 /**

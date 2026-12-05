@@ -39,6 +39,7 @@ export const LEASE_MS = () => Math.max(60_000, env.WORKER_STALE_MS);
  */
 export const JOB_PRIORITY: Record<string, number> = {
   SEND_SUPPLIER_RFQ: 90,
+  WHATSAPP_PRICE_REPLY: 75,
   SUPPLIER_REMINDER: 85,
   BUILD_QUOTATION: 80,
   INGEST_MESSAGE: 70,

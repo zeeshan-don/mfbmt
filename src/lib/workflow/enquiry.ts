@@ -52,6 +52,8 @@ export type IngestInput = {
   attachments?: Array<{ filename: string; buffer: Buffer }>;
   /** WhatsApp media that has not been downloaded yet. Resolved by the worker. */
   mediaRefs?: WhatsAppMediaRef[];
+  whatsappPriceEligible?: boolean;
+  whatsappReplyToId?: string;
 };
 
 export type IngestResult = {
@@ -208,6 +210,8 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
         channel: input.channel,
         excludedCategory: excluded ? (exclusion?.category ?? null) : null,
         pendingMedia: excluded ? [] : (input.mediaRefs ?? []),
+        whatsappPriceEligible: input.channel === "WHATSAPP" && !excluded && input.whatsappPriceEligible === true ? true : undefined,
+        whatsappReplyToId: input.channel === "WHATSAPP" && !excluded ? input.whatsappReplyToId : undefined,
       }),
     },
   });
@@ -394,6 +398,15 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     return { outcome: "ignored_personal" };
   }
 
+  const replyMeta = parseJson<{ whatsappPriceEligible?: boolean; whatsappReplyToId?: string }>(message.rawMeta, {});
+  if (message.channel === "WHATSAPP" && replyMeta.whatsappPriceEligible && replyMeta.whatsappReplyToId &&
+      message.body && /^(?:yes(?:\s*[,!]?\s*please)?|please (?:send|prepare) (?:a |the )?(?:formal )?quot(?:ation|e))[.!]?$/i.test(message.body.trim())) {
+    const { recordFormalQuotationRequest } = await import("../pricing/customerPriceReply");
+    if (await recordFormalQuotationRequest(message, replyMeta.whatsappReplyToId)) {
+      await db.message.update({ where: { id: message.id }, data: { processingStatus: "PROCESSED", classification: "FOLLOW_UP" } });
+      return { outcome: "formal_quotation_requested" };
+    }
+  }
   const media = await resolvePendingMedia(message);
   if (media.failures.length > 0) {
     await writeAudit({
@@ -1002,6 +1015,12 @@ export async function extractEnquiryById(
     });
   }
 
+  if (sourceMessage?.channel === "WHATSAPP" && enquiry.attachments.length === 0) {
+    const { prepareCustomerPriceReply } = await import("../pricing/customerPriceReply");
+    await prepareCustomerPriceReply(enquiry.id).catch(async () => {
+      await writeAudit({ action: "whatsapp.price_reply_draft_failed", entityType: "Enquiry", entityId: enquiry.id, actorLabel: "system" });
+    });
+  }
   return { items: items.length, requiresReview };
 }
 

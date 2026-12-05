@@ -19,6 +19,9 @@ datasource db {
 /// A company. This is the tenant boundary: business reads and writes are scoped
 /// to the authenticated user's organization, never to an id from the browser.
 model Organization {
+  approvedSellingPrices ApprovedSellingPrice[]
+  whatsAppPriceMessages WhatsAppPriceMessage[]
+  customerPriceReplies CustomerPriceReply[]
   id                     String    @id @default(cuid())
   slug                   String    @unique
   name                   String // trading / display name
@@ -270,6 +273,7 @@ model Conversation {
 }
 
 model Message {
+  customerPriceReply CustomerPriceReply?
   id                       String       @id @default(cuid())
   organizationId           String       @default("__unset__")
   organization             Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
@@ -577,6 +581,8 @@ model EnquiryItem {
 }
 
 model Product {
+  approvedSellingPrice ApprovedSellingPrice?
+  customerPriceReplies CustomerPriceReply[]
   id                 String                 @id @default(cuid())
   organizationId     String                 @default("__unset__")
   organization       Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
@@ -2484,4 +2490,68 @@ model OrderDiscrepancy {
   @@index([organizationId, status])
   @@index([entityType, entityId])
   @@index([salesOrderId])
+}
+/// An owner-approved public selling price for one inventory SKU and unit.
+model ApprovedSellingPrice {
+  id             String       @id @default(cuid())
+  organizationId String       @default("__unset__")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  productId      String       @unique
+  product        Product      @relation(fields: [productId], references: [id], onDelete: Cascade)
+  unit           String
+  amountFils     Int
+  taxTreatment   String
+  validUntil     DateTime
+  quantityLimit  Int?
+  autoReply      Boolean      @default(false)
+  active         Boolean      @default(true)
+  approvedById   String
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@index([organizationId])
+}
+
+/// Imported WhatsApp text and staff echoes. These rows never enter live intake.
+model WhatsAppPriceMessage {
+  id                String       @id @default(cuid())
+  organizationId    String       @default("__unset__")
+  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  businessPhoneId   String
+  peerKey           String
+  externalMessageId String
+  origin            String
+  direction         String
+  body              String?      @db.Text
+  occurredAt        DateTime
+  reviewStatus      String       @default("UNREVIEWED")
+  observationsJson  String       @default("[]") @db.Text
+  createdAt         DateTime     @default(now())
+
+  @@unique([organizationId, businessPhoneId, externalMessageId])
+  @@index([organizationId, businessPhoneId, peerKey, occurredAt])
+  @@index([organizationId, direction, occurredAt])
+}
+
+/// A reply is tied to its initiating live message and priced SKU.
+model CustomerPriceReply {
+  id               String       @id @default(cuid())
+  organizationId   String       @default("__unset__")
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  messageId        String       @unique
+  message          Message      @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  productId        String
+  product          Product      @relation(fields: [productId], references: [id], onDelete: Cascade)
+  quantity         Int
+  unit             String
+  priceVersion     DateTime
+  body             String       @db.Text
+  exactTextMatch   Boolean      @default(false)
+  status           String       @default("DRAFT")
+  lastDetail       String?
+  quotationRequestedAt DateTime?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@index([organizationId, status, createdAt])
 }

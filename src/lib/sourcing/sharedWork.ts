@@ -4,7 +4,7 @@ import { sha256 } from "../crypto";
 import { rawDb } from "../db-base";
 import { currentTenant, getTenantContext } from "../tenant";
 
-type WorkKind = "PROVIDER_SEARCH" | "QUICK_PAGE" | "RESEARCH_PAGE" | "PAGE_AI" | "QUERY_AI" | "COMPARE_AI";
+type WorkKind = "PROVIDER_SEARCH" | "QUICK_PAGE" | "RESEARCH_PAGE" | "PAGE_AI" | "QUERY_AI" | "COMPARE_AI" | "PRICE_HISTORY_REVIEW";
 type SharedResult<T> = { value: T; reused: boolean };
 
 export const DISCOVERY_TTL_MS = 48 * 60 * 60 * 1_000;

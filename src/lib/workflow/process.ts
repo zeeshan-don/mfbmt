@@ -185,6 +185,19 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
       const result = await sendSupplierQuoteRequest(payload.supplierQuoteId);
       return { ok: result.ok, message: result.detail };
     }
+    case JOB_TYPES.WHATSAPP_PRICE_REPLY: {
+      if (!payload.replyId) throw new Error("Missing replyId");
+      const { sendCustomerPriceReply } = await import("../pricing/customerPriceReply");
+      const result = await sendCustomerPriceReply(payload.replyId, null);
+      // A withheld or uncertain reply belongs in the owner review list.
+      return { ok: true, message: result.detail };
+    }
+    case JOB_TYPES.REVIEW_WHATSAPP_PRICE_HISTORY: {
+      if (!payload.priceMessageId) throw new Error("Missing priceMessageId");
+      const { reviewWhatsAppPriceMessage } = await import("../pricing/whatsAppHistory");
+      const reviewed = await reviewWhatsAppPriceMessage(payload.priceMessageId);
+      return { ok: true, message: reviewed ? "Historical prices reviewed" : "No historical price review completed" };
+    }
     case JOB_TYPES.SUPPLIER_REMINDER: {
       if (!payload.supplierQuoteId) throw new Error("Missing supplierQuoteId");
       const result = await sendSupplierReminder(payload.supplierQuoteId);
@@ -246,6 +259,9 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
       });
       // Progress is a short-lived audit trail, not permanent storage.
       const purged = await purgeProgressEvents(new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000));
+      await db.whatsAppPriceMessage.deleteMany({
+        where: { occurredAt: { lt: new Date(now.getTime() - 183 * 24 * 60 * 60 * 1_000) } },
+      });
       await db.searchCache.deleteMany({ where: { expiresAt: { lt: now } } });
       return { ok: true, message: `Expired ${expired.count} supplier request(s); removed ${purged} old progress event(s).` };
     }
