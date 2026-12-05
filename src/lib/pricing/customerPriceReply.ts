@@ -14,6 +14,7 @@ import { outboundRecipientDecision } from "../email/outbound-guard";
 import { enqueueJob } from "../workflow/jobs";
 import { JOB_TYPES } from "../constants";
 import { getRelevantCustomerPriceHistory } from "./customerPriceHistory";
+import { productSearchText, requiredSearchTokens, searchThreshold, searchTokens, tokenOverlap } from "../catalog/search";
 export { getRelevantCustomerPriceHistory } from "./customerPriceHistory";
 import { whatsappDigits, whatsappPeerKey } from "./whatsAppHistory";
 
@@ -77,10 +78,36 @@ async function matchingProduct(value: string) {
   )])];
   const matches = await db.product.findMany({
     where: { isDemo: false, OR: [{ sku: { equals: value, mode: "insensitive" } }, { name: { in: names, mode: "insensitive" } }] },
-    select: { id: true },
+    select: { id: true, name: true, sku: true },
     take: 2,
   });
-  return matches.length === 1 ? matches[0] : null;
+  if (matches.length === 1) return { id: matches[0].id };
+
+  // Fallback: tolerate wording differences between a customer's description
+  // (for example "MS 8.8 FULL THREAD BOLT (DIN-933) 6x12") and the stored
+  // product name ("MS 8.8 FT 6x12") by matching on normalised search tokens.
+  // Ambiguous results (more than one product with the same best score) still
+  // resolve to null so callers keep asking for clarification.
+  const queryTokens = searchTokens(value);
+  if (queryTokens.length === 0) return null;
+  const required = requiredSearchTokens(queryTokens);
+  const threshold = searchThreshold(queryTokens);
+  const candidates = await db.product.findMany({
+    where: { isDemo: false },
+    select: { id: true, name: true, sku: true },
+  });
+  const scored = candidates
+    .map((product) => {
+      const textTokens = searchTokens(productSearchText(product));
+      return { product, textTokens, score: tokenOverlap(queryTokens, textTokens) };
+    })
+    .filter((entry) => required.every((token) => entry.textTokens.includes(token)))
+    .filter((entry) => entry.score >= threshold)
+    .sort((a, b) => b.score - a.score || a.product.name.localeCompare(b.product.name));
+  if (scored.length === 0) return null;
+  const bestScore = scored[0].score;
+  const best = scored.filter((entry) => entry.score === bestScore);
+  return best.length === 1 ? { id: best[0].product.id } : null;
 }
 
 async function approvedPrice(productId: string, unit: string, quantity: number) {

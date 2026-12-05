@@ -909,7 +909,8 @@ export function missingFastenerFields(spec: FastenerSpec): string[] {
   if (lengthApplies(spec.type) && spec.lengthMm == null) missing.push("Length");
   if (!spec.material) missing.push("Material");
   if (!spec.propertyClass) missing.push("Property class");
-  if (!spec.finish) missing.push("Finish");
+  // Finish is often absent from imported stock and from terse customer requests.
+  // A missing finish is recorded as "Not specified"/null instead of blocking.
   return missing;
 }
 
@@ -1111,13 +1112,18 @@ export function compareFastenerSpecs(
     out,
   );
 
-  fieldResult(
-    "Finish",
-    requested.finish ? FINISH_LABELS[requested.finish] : null,
-    offered.finish ? FINISH_LABELS[offered.finish] : null,
-    requested.finish === offered.finish,
-    out,
-  );
+  // A missing finish is treated as "not specified" on either side: it never
+  // blocks a match and never becomes an INSUFFICIENT data point. A finish that
+  // is stated on both sides and differs is still a real mismatch.
+  if (requested.finish && offered.finish) {
+    fieldResult(
+      "Finish",
+      FINISH_LABELS[requested.finish],
+      FINISH_LABELS[offered.finish],
+      requested.finish === offered.finish,
+      out,
+    );
+  }
 
   // A standard matters only when the customer stated one.
   if (requested.standard) {

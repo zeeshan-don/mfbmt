@@ -134,87 +134,87 @@ export const FASTENER_PROFILES: Record<FastenerType, FastenerProfile> = {
   THREADED_ROD: {
     label: "Threaded rod",
     quoteRequired: [REQ.type, REQ.diameter, REQ.threadSeries, { ...REQ.length, why: LENGTH_WHY }],
-    quoteClarify: [REQ.material, REQ.propertyClass, REQ.finish],
-    purchaseRequired: [REQ.material, REQ.propertyClass, REQ.finish],
+    quoteClarify: [REQ.material, REQ.propertyClass],
+    purchaseRequired: [REQ.material, REQ.propertyClass],
     optional: [REQ.pitch, REQ.standard, REQ.certification],
   },
   HEX_BOLT: {
     label: "Hex bolt",
     quoteRequired: [REQ.type, REQ.diameter, REQ.threadSeries, { ...REQ.length, why: LENGTH_WHY }],
-    quoteClarify: [REQ.material, REQ.propertyClass, REQ.finish],
-    purchaseRequired: [REQ.material, REQ.propertyClass, REQ.finish],
+    quoteClarify: [REQ.material, REQ.propertyClass],
+    purchaseRequired: [REQ.material, REQ.propertyClass],
     optional: [REQ.pitch, REQ.standard, REQ.certification],
   },
   U_BOLT: {
     label: "U-bolt",
     quoteRequired: [REQ.type, REQ.diameter, REQ.threadSeries, { ...REQ.length, why: LENGTH_WHY }],
-    quoteClarify: [REQ.material, REQ.propertyClass, REQ.finish],
-    purchaseRequired: [REQ.material, REQ.propertyClass, REQ.finish],
+    quoteClarify: [REQ.material, REQ.propertyClass],
+    purchaseRequired: [REQ.material, REQ.propertyClass],
     optional: [REQ.pitch, REQ.standard, REQ.certification],
   },
   SOCKET_HEAD_CAP_SCREW: {
     label: "Socket head cap screw",
     quoteRequired: [REQ.type, REQ.diameter, REQ.threadSeries, { ...REQ.length, why: LENGTH_WHY }],
-    quoteClarify: [REQ.material, REQ.propertyClass, REQ.finish],
-    purchaseRequired: [REQ.material, REQ.propertyClass, REQ.finish],
+    quoteClarify: [REQ.material, REQ.propertyClass],
+    purchaseRequired: [REQ.material, REQ.propertyClass],
     optional: [REQ.pitch, REQ.standard, REQ.driveType, REQ.certification],
   },
   MACHINE_SCREW: {
     label: "Machine screw",
     quoteRequired: [REQ.type, REQ.diameter, REQ.threadSeries, { ...REQ.length, why: LENGTH_WHY }],
-    quoteClarify: [REQ.material, REQ.propertyClass, REQ.finish],
-    purchaseRequired: [REQ.material, REQ.propertyClass, REQ.finish],
+    quoteClarify: [REQ.material, REQ.propertyClass],
+    purchaseRequired: [REQ.material, REQ.propertyClass],
     optional: [REQ.pitch, REQ.standard, REQ.headType, REQ.driveType, REQ.certification],
   },
   STUD: {
     label: "Stud",
     quoteRequired: [REQ.type, REQ.diameter, REQ.threadSeries, { ...REQ.length, why: LENGTH_WHY }],
-    quoteClarify: [REQ.material, REQ.propertyClass, REQ.finish],
-    purchaseRequired: [REQ.material, REQ.propertyClass, REQ.finish],
+    quoteClarify: [REQ.material, REQ.propertyClass],
+    purchaseRequired: [REQ.material, REQ.propertyClass],
     optional: [REQ.pitch, REQ.standard, REQ.certification],
   },
   HEX_NUT: {
     label: "Hex nut",
     quoteRequired: [REQ.type, REQ.diameter, REQ.threadSeries],
-    quoteClarify: [REQ.material, REQ.propertyClass, REQ.finish],
-    purchaseRequired: [REQ.material, REQ.propertyClass, REQ.finish],
+    quoteClarify: [REQ.material, REQ.propertyClass],
+    purchaseRequired: [REQ.material, REQ.propertyClass],
     optional: [REQ.pitch, REQ.standard, REQ.certification],
   },
   LOCK_NUT: {
     label: "Lock nut",
     quoteRequired: [REQ.type, REQ.diameter, REQ.threadSeries],
-    quoteClarify: [REQ.material, REQ.propertyClass, REQ.finish],
-    purchaseRequired: [REQ.material, REQ.propertyClass, REQ.finish],
+    quoteClarify: [REQ.material, REQ.propertyClass],
+    purchaseRequired: [REQ.material, REQ.propertyClass],
     optional: [REQ.pitch, REQ.standard, REQ.certification],
   },
   FLAT_WASHER: {
     label: "Flat washer",
     quoteRequired: [REQ.type, REQ.diameter],
-    quoteClarify: [REQ.material, REQ.finish, REQ.standard],
-    purchaseRequired: [REQ.material, REQ.finish],
+    quoteClarify: [REQ.material, REQ.standard],
+    purchaseRequired: [REQ.material],
     optional: [REQ.propertyClass, REQ.certification],
   },
   SPRING_WASHER: {
     label: "Spring washer",
     quoteRequired: [REQ.type, REQ.diameter],
-    quoteClarify: [REQ.material, REQ.finish, REQ.standard],
-    purchaseRequired: [REQ.material, REQ.finish],
+    quoteClarify: [REQ.material, REQ.standard],
+    purchaseRequired: [REQ.material],
     optional: [REQ.propertyClass, REQ.certification],
   },
   ANCHOR: {
     label: "Drop-in anchor",
     quoteRequired: [REQ.type, REQ.diameter, { ...REQ.length, why: LENGTH_WHY }],
-    quoteClarify: [REQ.material, REQ.finish, REQ.propertyClass],
+    quoteClarify: [REQ.material, REQ.propertyClass],
     // Load capacity, base material and installation conditions cannot be
     // inferred from the nominal size; they must be confirmed before purchase.
-    purchaseRequired: [REQ.material, REQ.finish],
+    purchaseRequired: [REQ.material],
     optional: [REQ.standard, REQ.certification],
   },
   OTHER: {
     label: "Other fastener",
     quoteRequired: [REQ.type, REQ.diameter],
-    quoteClarify: [REQ.material, REQ.propertyClass, REQ.finish],
-    purchaseRequired: [REQ.material, REQ.propertyClass, REQ.finish],
+    quoteClarify: [REQ.material, REQ.propertyClass],
+    purchaseRequired: [REQ.material, REQ.propertyClass],
     optional: [REQ.pitch, REQ.length, REQ.standard, REQ.certification],
   },
 };
@@ -222,8 +222,8 @@ export const FASTENER_PROFILES: Record<FastenerType, FastenerProfile> = {
 const FALLBACK_PROFILE: FastenerProfile = {
   label: "Product",
   quoteRequired: [REQ.type, REQ.diameter],
-  quoteClarify: [REQ.material, REQ.propertyClass, REQ.finish],
-  purchaseRequired: [REQ.material, REQ.propertyClass, REQ.finish],
+  quoteClarify: [REQ.material, REQ.propertyClass],
+  purchaseRequired: [REQ.material, REQ.propertyClass],
   optional: [REQ.pitch, REQ.length, REQ.standard, REQ.certification],
 };
 
@@ -253,6 +253,8 @@ export function relevantSpecFields(type: FastenerType | null): SpecRequirement[]
       (field) => field.key,
     ),
   );
+  // Finish is never a blocker, but it is still shown as "Not specified" when absent.
+  included.add("finish");
   return ordered.filter((field) => included.has(field.key));
 }
 

@@ -1,6 +1,7 @@
 import { db } from "@/lib/db";
 import { requirePermission } from "@/lib/auth";
 import { isStockStale } from "@/lib/inventory/matching";
+import { productSearchText, requiredSearchTokens, searchThreshold, searchTokens, tokenOverlap } from "@/lib/catalog/search";
 import { timeAgo } from "@/lib/format";
 import { Badge, Button, ButtonLink, Card, CardHeader, DataTable, EmptyState, Notice, PageHeader, Td, Th, inputClass } from "@/components/ui";
 import { Boxes, Upload } from "lucide-react";
@@ -28,20 +29,31 @@ export default async function InventoryPage({
   const params = await searchParams;
   const query = params.q?.trim();
 
-  const products = await db.product.findMany({
-    where: query
-      ? {
-          OR: [
-            { name: { contains: query } },
-            { sku: { contains: query } },
-            { category: { contains: query } },
-          ],
-        }
-      : undefined,
+  const allProducts = await db.product.findMany({
     orderBy: [{ name: "asc" }, { sku: "asc" }],
-    take: 200,
     include: { stocks: { include: { location: true } } },
   });
+
+  let products = allProducts;
+  if (query) {
+    const queryTokens = searchTokens(query);
+    const required = requiredSearchTokens(queryTokens);
+    const threshold = searchThreshold(queryTokens);
+    products = allProducts
+      .map((product) => {
+        const textTokens = searchTokens(productSearchText(product));
+        return { product, textTokens, score: tokenOverlap(queryTokens, textTokens) };
+      })
+      .filter((entry) => required.every((token) => entry.textTokens.includes(token)))
+      .filter((entry) => entry.score >= threshold)
+      .sort((a, b) =>
+        b.score - a.score || a.product.name.localeCompare(b.product.name) || a.product.sku.localeCompare(b.product.sku),
+      )
+      .map((entry) => entry.product)
+      .slice(0, 200);
+  } else {
+    products = allProducts.slice(0, 200);
+  }
 
   const productCount = await db.product.count();
   const stockTotals = await db.inventoryStock.aggregate({
