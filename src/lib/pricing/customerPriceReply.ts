@@ -127,7 +127,7 @@ async function previousQuotationPrice(
   customerId: string | null,
   unit: string,
   quantity: number,
-): Promise<{ amountFils: number; createdAt: Date; quoteNumber: string } | null> {
+): Promise<{ amountFils: number; createdAt: Date; quoteNumber: string; status: string; validityDate: Date | null } | null> {
   let customerName: string | null = null;
   if (customerId) {
     try {
@@ -144,7 +144,7 @@ async function previousQuotationPrice(
       include: { items: true },
     });
     const productTokens = searchTokens(`${product.name} ${product.sku}`);
-    let best: { amountFils: number; createdAt: Date; quoteNumber: string } | null = null;
+    let best: { amountFils: number; createdAt: Date; quoteNumber: string; status: string; validityDate: Date | null } | null = null;
     for (const q of quotations) {
       for (const item of q.items) {
         if (item.unitPrice == null) continue;
@@ -154,7 +154,7 @@ async function previousQuotationPrice(
         if (productTokens.length > 0 && overlap < 0.4) continue;
         const createdAt = q.createdAt;
         if (!best || createdAt > best.createdAt) {
-          best = { amountFils: Math.round(item.unitPrice * 100), createdAt, quoteNumber: q.quoteNumber };
+          best = { amountFils: Math.round(item.unitPrice * 100), createdAt, quoteNumber: q.quoteNumber, status: q.status, validityDate: q.validityDate };
         }
       }
     }
@@ -279,7 +279,18 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
   const priceBody = snapshot
     ? snapshot.body
     : `${renderPriceReply({ product: productRecord.name, quantity: request.quantity, unit: request.unit, amountFils: quotationFallback!.amountFils, taxTreatment: "EXCLUDED" })}\n\nNote: price based on previous quotation ${quotationFallback!.quoteNumber} dated ${quotationFallback!.createdAt.toISOString().slice(0, 10)}. Subject to confirmation.`;
-  const autoReply = snapshot ? snapshot.price.autoReply : false;
+
+  // Automation: allow auto-send of quotation-based replies only when the
+  // quotation is recent, still valid, and was actually sent/approved.
+  const quotationAutoEligible = usedQuotation && (() => {
+    const q = quotationFallback!;
+    const ageDays = (Date.now() - q.createdAt.getTime()) / 86400000;
+    if (ageDays > 30) return false;
+    if (q.validityDate && q.validityDate.getTime() < Date.now()) return false;
+    if (!["APPROVED", "SENT"].includes(q.status)) return false;
+    return true;
+  })();
+  const autoReply = snapshot ? snapshot.price.autoReply : quotationAutoEligible;
 
   await writeAudit({
     action: "whatsapp.price_reply_prepared",
@@ -300,7 +311,7 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
   });
   const data = {
     productId: product.id, quantity: request.quantity, unit: request.unit,
-    priceVersion, body: priceBody, exactTextMatch: Boolean(exact) && !usedQuotation, lastDetail: null,
+    priceVersion, body: priceBody, exactTextMatch: Boolean(exact), lastDetail: null,
   };
   await db.customerPriceReply.createMany({ data: [{ messageId: message.id, ...data }], skipDuplicates: true });
   if (refresh) await db.customerPriceReply.updateMany({
