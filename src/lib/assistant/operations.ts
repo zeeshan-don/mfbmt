@@ -2,7 +2,7 @@ import type { AssistantTool } from "./tools";
 import { db } from "../db";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
-import { formatMoney, formatQty } from "../format";
+import { formatMoney, formatQty, truncate } from "../format";
 import { normalizeUnit } from "../catalog/normalize";
 import { isStockStale } from "../inventory/matching";
 import { getIntegrationHealth } from "../integrations/health";
@@ -1618,4 +1618,215 @@ export const OPERATION_TOOLS: AssistantTool[] = [
       };
     },
   },
+  {
+    name: "approvals.search",
+    title: "Search owner approvals",
+    description:
+      "List owner approval requests (supplier options, supplier RFQs, customer quotations, purchase orders, reminders) by status and type, with the related enquiry.",
+    category: "READ",
+    parameters: {
+      type: "object",
+      properties: {
+        status: {
+          type: "string",
+          description: "Approval status filter. Defaults to PENDING.",
+          enum: ["PENDING", "APPROVED", "REJECTED", "CHANGES_REQUESTED", "CANCELLED"],
+        },
+        type: {
+          type: "string",
+          description: "Optional approval type filter.",
+          enum: ["SOURCING", "SUPPLIER_QUOTE_SEND", "SUPPLIER_REMINDER", "CUSTOMER_QUOTATION", "SUPPLIER_PO", "PRICING_OVERRIDE"],
+        },
+        enquiryReference: { type: "string", description: "Optional enquiry public reference or id to narrow the list.", maxLength: 80 },
+        limit: { type: "number", description: "Maximum approvals, 1-100 (default 30)." },
+      },
+    },
+    async execute(args) {
+      const status = textArg(args, "status") ?? "PENDING";
+      const type = textArg(args, "type");
+      const enquiryReference = textArg(args, "enquiryReference");
+      const limit = Math.min(100, Math.max(1, Math.round(numberArg(args, "limit") ?? 30)));
+      let enquiryId: string | null = null;
+      if (enquiryReference) {
+        const enquiry = await db.enquiry.findFirst({
+          where: { OR: [{ id: enquiryReference }, { publicRef: { equals: enquiryReference, mode: "insensitive" } }] },
+          select: { id: true },
+        });
+        enquiryId = enquiry?.id ?? null;
+      }
+      const rows = await db.approval.findMany({
+        where: {
+          status,
+          ...(type ? { type } : {}),
+          ...(enquiryId ? { enquiryId } : {}),
+        },
+        orderBy: { createdAt: "asc" },
+        take: limit,
+        include: { enquiry: { select: { id: true, publicRef: true, customerName: true } } },
+      });
+      if (rows.length === 0) {
+        return { ok: true, summary: `No ${status.toLowerCase()} approval matched.`, link: "/approvals", data: [] };
+      }
+      const lines = rows.map((approval) => {
+        const payload = parseJson<Record<string, unknown>>(approval.payloadJson, {});
+        const detail =
+          (payload.description as string) ??
+          (payload.quoteNumber as string) ??
+          (payload.body as string) ??
+          (payload.supplierName as string) ??
+          "";
+        return `${approval.type} — ${approval.enquiry?.publicRef ?? "—"} — ${detail ? truncate(detail, 60) : approval.id}`;
+      });
+      return {
+        ok: true,
+        summary: `${rows.length} ${status.toLowerCase()} approval${rows.length === 1 ? "" : "s"}:\n${lines.join("\n")}`,
+        link: "/approvals",
+        data: rows.map((approval) => ({
+          id: approval.id,
+          type: approval.type,
+          status: approval.status,
+          entityId: approval.entityId,
+          enquiryId: approval.enquiryId,
+          enquiryRef: approval.enquiry?.publicRef ?? null,
+          customerName: approval.enquiry?.customerName ?? null,
+          createdAt: approval.createdAt.toISOString(),
+          payload: parseJson<Record<string, unknown>>(approval.payloadJson, {}),
+        })),
+      };
+    },
+  },
+  {
+    name: "approvals.approveAll",
+    title: "Approve pending owner approvals in bulk",
+    description:
+      "Approve (or reject) every pending owner approval matching the filters — supplier options, supplier RFQs, customer quotations, purchase orders and reminders — in one step. Use when the owner says to approve those permissions in bulk. Each decision is audited and downstream work (sending, sourcing) proceeds. Requires an explicit owner instruction.",
+    category: "WRITE",
+    parameters: {
+      type: "object",
+      properties: {
+        decision: {
+          type: "string",
+          description: "Owner decision to apply to all matched approvals.",
+          enum: ["APPROVED", "REJECTED"],
+        },
+        type: {
+          type: "string",
+          description: "Optional approval type filter. Omit to approve every pending type.",
+          enum: ["SOURCING", "SUPPLIER_QUOTE_SEND", "SUPPLIER_REMINDER", "CUSTOMER_QUOTATION", "SUPPLIER_PO", "PRICING_OVERRIDE"],
+        },
+        enquiryReference: { type: "string", description: "Optional enquiry public reference or id to narrow the approvals.", maxLength: 80 },
+        reason: { type: "string", description: "Optional decision note recorded for all approvals.", maxLength: 500 },
+        limit: { type: "number", description: "Maximum approvals to decide in one run, 1-100 (default 50)." },
+      },
+    },
+    async execute(args, context) {
+      const decision = (textArg(args, "decision") ?? "APPROVED") as "APPROVED" | "REJECTED";
+      if (decision !== "APPROVED" && decision !== "REJECTED") {
+        return { ok: false, error: "Decision must be APPROVED or REJECTED." };
+      }
+      const type = textArg(args, "type");
+      const enquiryReference = textArg(args, "enquiryReference");
+      const reason = textArg(args, "reason") ?? "Approved in bulk by the owner via the AI assistant.";
+      const limit = Math.min(100, Math.max(1, Math.round(numberArg(args, "limit") ?? 50)));
+      let enquiryId: string | null = null;
+      if (enquiryReference) {
+        const enquiry = await db.enquiry.findFirst({
+          where: { OR: [{ id: enquiryReference }, { publicRef: { equals: enquiryReference, mode: "insensitive" } }] },
+          select: { id: true },
+        });
+        enquiryId = enquiry?.id ?? null;
+        if (enquiryReference && !enquiryId) {
+          return { ok: false, error: `No enquiry matches "${enquiryReference}".` };
+        }
+      }
+      const approvals = await db.approval.findMany({
+        where: {
+          status: "PENDING",
+          ...(type ? { type } : {}),
+          ...(enquiryId ? { enquiryId } : {}),
+        },
+        orderBy: { createdAt: "asc" },
+        take: limit,
+      });
+      if (approvals.length === 0) {
+        return { ok: true, summary: "No pending owner approval matched those filters. Nothing was changed.", link: "/approvals", data: { decided: 0, failed: 0 } };
+      }
+      let decided = 0;
+      const failures: string[] = [];
+      const decidedIds: string[] = [];
+      for (const approval of approvals) {
+        try {
+          const result = await decideApproval({
+            approvalId: approval.id,
+            decision: decision === "APPROVED" ? "APPROVED" : "REJECTED",
+            userId: context.user.id,
+            actorLabel: context.user.name,
+            reason,
+            selectedOfferId: null,
+          });
+          if (result.ok) {
+            decided += 1;
+            decidedIds.push(approval.id);
+          } else {
+            failures.push(`${approval.type} ${approval.id.slice(0, 8)}: ${result.error}`);
+          }
+        } catch (error) {
+          failures.push(
+            `${approval.type} ${approval.id.slice(0, 8)}: ${error instanceof Error ? error.message : "unexpected error"}`,
+          );
+        }
+      }
+      const summary = [
+        `Decided ${decided} of ${approvals.length} pending approval${approvals.length === 1 ? "" : "s"} as ${decision.toLowerCase()}.`,
+        failures.length ? `Failed: ${failures.join("; ")}` : "No failures.",
+      ].join(" ");
+      await writeAudit({
+        actorId: context.user.id,
+        actorLabel: context.user.name,
+        action: "approvals.bulk_decided",
+        entityType: "Approval",
+        entityId: context.conversationId,
+        meta: { decision, type: type ?? "ALL", enquiryId, decided, failed: failures.length, decidedIds, source: "OWNER_ASSISTANT" },
+      });
+      return {
+        ok: true,
+        summary,
+        link: "/approvals",
+        data: { decided, failed: failures.length, total: approvals.length, decidedIds, failures },
+      };
+    },
+  },
 ];
+
+// Aliases for the bulk approval tool so natural phrasing ("approve those
+// permissions", "approve all pending approvals") resolves regardless of the
+// exact tool name the planner chooses.
+const _approveAllBase = OPERATION_TOOLS.find((t) => t.name === "approvals.approveAll");
+const _searchBase = OPERATION_TOOLS.find((t) => t.name === "approvals.search");
+if (_approveAllBase) {
+  for (const alias of [
+    { name: "approvals.approve", title: "Approve pending owner approvals" },
+    { name: "approvals.bulkApprove", title: "Approve pending owner approvals in bulk" },
+    { name: "approvals.approvePending", title: "Approve pending owner approvals" },
+    { name: "approvals.approveAllPending", title: "Approve all pending owner approvals" },
+    { name: "approvals.decide", title: "Decide pending owner approvals" },
+    { name: "approvals.bulkDecide", title: "Decide pending owner approvals in bulk" },
+    { name: "approvals.approvePermissions", title: "Approve permissions in bulk" },
+    { name: "permissions.approveAll", title: "Approve permissions in bulk" },
+    { name: "permissions.approve", title: "Approve permissions in bulk" },
+  ]) {
+    if (!OPERATION_TOOLS.some((t) => t.name === alias.name)) {
+      OPERATION_TOOLS.push({ ..._approveAllBase, name: alias.name, title: alias.title });
+    }
+  }
+}
+if (_searchBase) {
+  for (const alias of [
+    { name: "approvals.list", title: "List owner approvals" },
+    { name: "approvals.pending", title: "List pending owner approvals" },
+  ]) {
+    if (!OPERATION_TOOLS.some((t) => t.name === alias.name)) {
+      OPERATION_TOOLS.push({ ..._searchBase, name: alias.name, title: alias.title });
+    }
+  }
+}

@@ -91,6 +91,16 @@ export function resolveIntent(instruction: string): ResolvedIntent | null {
     return { tool: "quotations.search", args: { status: "AWAITING_APPROVAL", limit: 30 }, reason: "quotations awaiting approval intent" };
   }
 
+  // ── Bulk approve owner approvals / permissions ───────────────────────────
+  if (
+    /\b(approve|decide)\b/i.test(lower) &&
+    /\b(all|bulk|pending|permissions?|approvals?|them|these)\b/i.test(lower)
+  ) {
+    if (!/\b(quotation|quote|po|purchase order)\s+[A-Za-z0-9-]+/i.test(lower)) {
+      return { tool: "approvals.approveAll", args: { decision: "APPROVED", limit: 50 }, reason: "bulk approve approvals intent" };
+    }
+  }
+
   // ── Enquiries ───────────────────────────────────────────────────────────
   if (/\b(enquir|rfq|enquiry|enquiries)\b/i.test(lower) && /\b(find|show|list|search|pending|today|which|what)\b/i.test(lower)) {
     // Avoid hijacking action instructions like "send a quotation for the RFQ".
