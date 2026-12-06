@@ -138,6 +138,19 @@ async function previousQuotationPrice(
     } catch { /* ignore */ }
   }
   if (!customerName) return null;
+  // Stock check: never quote a price when there isn't enough stock to fulfil.
+  try {
+    const prod = await db.product.findFirst({
+      where: { id: product.id, isDemo: false },
+      include: { stocks: true },
+    });
+    const now = new Date();
+    const stock = (prod?.stocks ?? []).reduce((sum: number, row: any) => sum +
+      (row.organizationId === prod?.organizationId && !isStockStale(row.lastUpdatedAt, now)
+        ? availableQuantity(row.quantityOnHand, row.quantityReserved)
+        : 0), 0);
+    if (stock < quantity) return null;
+  } catch { return null; }
   try {
     const quotations = await db.customerQuotation.findMany({
       where: { customerName: { contains: customerName, mode: "insensitive" } },
@@ -268,6 +281,35 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
     select: { id: true, name: true, sku: true },
   });
   if (!productRecord) return null;
+
+  // If the item isn't available, don't quote a price. Instead kick off
+  // sourcing so supplier options can be gathered and a quotation sent later.
+  try {
+    const fullProduct = await db.product.findFirst({ where: { id: product.id }, include: { stocks: true } });
+    const now = new Date();
+    const stock = (fullProduct?.stocks ?? []).reduce((sum, row) => sum +
+      (row.organizationId === fullProduct?.organizationId && !isStockStale(row.lastUpdatedAt, now)
+        ? availableQuantity(row.quantityOnHand, row.quantityReserved)
+        : 0), 0);
+    if (stock < request.quantity) {
+      const enquiryItem = items.length === 1 ? items[0] : null;
+      if (enquiryItem && ["NOT_STARTED", "FAILED", "NO_RESULTS"].includes(enquiryItem.sourcingStatus)) {
+        await enqueueJob({
+          type: JOB_TYPES.RUN_SOURCING,
+          payload: { enquiryItemId: enquiryItem.id },
+          idempotencyKey: `price-reply-sourcing:${enquiryItem.id}:${enquiryItem.updatedAt.toISOString()}`,
+          maxAttempts: 4,
+        });
+      }
+      await writeAudit({
+        action: "whatsapp.price_reply_no_stock",
+        entityType: "CustomerPriceReply",
+        entityId: message.id,
+        meta: { productId: product.id, quantity: request.quantity, unit: request.unit, stock, sourcingQueued: !!enquiryItem },
+      });
+      return null;
+    }
+  } catch { /* best-effort */ }
 
   const snapshot = await approvedPrice(product.id, request.unit, request.quantity);
   const quotationFallback = !snapshot
