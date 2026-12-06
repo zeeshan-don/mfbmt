@@ -122,6 +122,48 @@ async function matchingProduct(value: string) {
   return best.length === 1 ? { id: best[0].product.id } : null;
 }
 
+async function previousQuotationPrice(
+  product: { id: string; name: string; sku: string },
+  customerId: string | null,
+  unit: string,
+  quantity: number,
+): Promise<{ amountFils: number; createdAt: Date; quoteNumber: string } | null> {
+  let customerName: string | null = null;
+  if (customerId) {
+    try {
+      const c = await db.customer.findFirst({ where: { id: customerId }, select: { name: true } });
+      customerName = c?.name ?? null;
+    } catch { /* ignore */ }
+  }
+  if (!customerName) return null;
+  try {
+    const quotations = await db.customerQuotation.findMany({
+      where: { customerName: { contains: customerName, mode: "insensitive" } },
+      orderBy: { createdAt: "desc" },
+      take: 15,
+      include: { items: true },
+    });
+    const productTokens = searchTokens(`${product.name} ${product.sku}`);
+    let best: { amountFils: number; createdAt: Date; quoteNumber: string } | null = null;
+    for (const q of quotations) {
+      for (const item of q.items) {
+        if (item.unitPrice == null) continue;
+        if (normalizeUnit(item.unit) !== unit) continue;
+        const itemTokens = searchTokens(item.description);
+        const overlap = tokenOverlap(productTokens, itemTokens);
+        if (productTokens.length > 0 && overlap < 0.4) continue;
+        const createdAt = q.createdAt;
+        if (!best || createdAt > best.createdAt) {
+          best = { amountFils: Math.round(item.unitPrice * 100), createdAt, quoteNumber: q.quoteNumber };
+        }
+      }
+    }
+    return best;
+  } catch {
+    return null;
+  }
+}
+
 async function approvedPrice(productId: string, unit: string, quantity: number) {
   if (!validReplyQuantity(quantity) || !units[unit]) return null;
   const product = await db.product.findFirst({
@@ -219,8 +261,25 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
   }
   if (!product) return null;
 
+  const productRecord = await db.product.findFirst({
+    where: { id: product.id },
+    select: { id: true, name: true, sku: true },
+  });
+  if (!productRecord) return null;
+
   const snapshot = await approvedPrice(product.id, request.unit, request.quantity);
-  if (!snapshot) return null;
+  const quotationFallback = !snapshot
+    ? await previousQuotationPrice(productRecord, message.enquiry.customerId, request.unit, request.quantity)
+    : null;
+  if (!snapshot && !quotationFallback) return null;
+
+  const usedQuotation = !snapshot && !!quotationFallback;
+  const priceAmountFils = snapshot ? snapshot.price.amountFils : quotationFallback!.amountFils;
+  const priceVersion = snapshot ? snapshot.price.updatedAt : quotationFallback!.createdAt;
+  const priceBody = snapshot
+    ? snapshot.body
+    : `${renderPriceReply({ product: productRecord.name, quantity: request.quantity, unit: request.unit, amountFils: quotationFallback!.amountFils, taxTreatment: "EXCLUDED" })}\n\nNote: price based on previous quotation ${quotationFallback!.quoteNumber} dated ${quotationFallback!.createdAt.toISOString().slice(0, 10)}. Subject to confirmation.`;
+  const autoReply = snapshot ? snapshot.price.autoReply : false;
 
   await writeAudit({
     action: "whatsapp.price_reply_prepared",
@@ -230,7 +289,8 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
       productId: product.id,
       quantity: request.quantity,
       unit: request.unit,
-      priceSource: "APPROVED_SELLING_PRICE",
+      priceSource: usedQuotation ? "PREVIOUS_QUOTATION" : "APPROVED_SELLING_PRICE",
+      quotationRef: usedQuotation ? quotationFallback!.quoteNumber : null,
       historicalRecords: history.length,
       historicalAffectedReply: history.length > 0,
       historicalEvidence: history.slice(0, 5).map((row) => ({
@@ -240,7 +300,7 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
   });
   const data = {
     productId: product.id, quantity: request.quantity, unit: request.unit,
-    priceVersion: snapshot.price.updatedAt, body: snapshot.body, exactTextMatch: Boolean(exact), lastDetail: null,
+    priceVersion, body: priceBody, exactTextMatch: Boolean(exact) && !usedQuotation, lastDetail: null,
   };
   await db.customerPriceReply.createMany({ data: [{ messageId: message.id, ...data }], skipDuplicates: true });
   if (refresh) await db.customerPriceReply.updateMany({
@@ -248,7 +308,7 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
     data: { ...data, exactTextMatch: false },
   });
   const draft = await db.customerPriceReply.findFirst({ where: { messageId: message.id } });
-  if (isWhatsApp && draft?.status === "DRAFT" && mode === "AUTO" && draft.exactTextMatch && snapshot.price.autoReply && !refresh) {
+  if (isWhatsApp && draft?.status === "DRAFT" && mode === "AUTO" && draft.exactTextMatch && autoReply && !refresh) {
     await enqueueJob({
       type: JOB_TYPES.WHATSAPP_PRICE_REPLY, payload: { replyId: draft.id, enquiryId },
       idempotencyKey: `whatsapp-price:${draft.id}`, runAfter: new Date(Date.now() + AUTO_WAIT_MS), maxAttempts: 2,
