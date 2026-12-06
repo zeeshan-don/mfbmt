@@ -240,6 +240,44 @@ function enquiryLineSummary(items: Array<{ inventoryStatus: string; sourcingStat
 export const ASSISTANT_TOOLS: AssistantTool[] = [
   ...OPERATION_TOOLS,
   {
+    name: "email.syncNow",
+    title: "Sync email now",
+    description:
+      "Trigger an immediate email synchronization for the connected mailbox (Gmail, Microsoft 365 or Zoho Mail). Reuses incremental cursors; does not re-download the whole mailbox. Requires your confirmation for large syncs? No — runs immediately and returns counts.",
+    category: "WRITE",
+    parameters: {
+      type: "object",
+      properties: {
+        trigger: { type: "string", description: "Sync trigger label.", enum: ["manual", "poll"] },
+      },
+    },
+    async execute(args, context) {
+      const { runWithTenant } = await import("../tenant");
+      const { syncEmailIntake } = await import("../email/sync");
+      const trigger = (args.trigger === "poll" ? "poll" : "manual") as "poll" | "manual";
+      const result = await runWithTenant({ organizationId: context.user.organizationId, source: "explicit" }, async () =>
+        syncEmailIntake({ trigger }),
+      );
+      await writeAudit({
+        actorId: context.user.id,
+        actorLabel: context.user.name,
+        action: "email.sync_requested",
+        entityType: "Integration",
+        entityId: "EMAIL",
+        meta: { trigger, ok: result.ok, processed: result.processed, skipped: result.skipped, failed: result.failed },
+      });
+      if (!result.ok) {
+        return { ok: false, error: result.detail, link: "/settings" };
+      }
+      return {
+        ok: true,
+        summary: `Email sync finished: ${result.processed} processed, ${result.skipped} skipped, ${result.failed} failed. ${result.detail}`,
+        link: "/settings",
+        data: { processed: result.processed, skipped: result.skipped, failed: result.failed, detail: result.detail },
+      };
+    },
+  },
+  {
     name: "business.overview",
     title: "Business overview",
     description:
@@ -1650,6 +1688,68 @@ export const ASSISTANT_TOOLS: AssistantTool[] = [
         meta: { processed: pending.length, prepared: prepared.length, sourcing: new Set(sourcingQueued).size, failed: failed.length },
       });
       return { ok: true, summary, link: "/enquiries", data: { prepared, sourcingQueued: [...new Set(sourcingQueued)], failed } };
+    },
+  },
+  {
+    name: "priceReplies.getMode",
+    title: "Read the price-reply mode",
+    description:
+      "Read the current workspace price-reply mode (OFF, DRAFT or AUTO) and explain what it does.",
+    category: "READ",
+    parameters: { type: "object", properties: {} },
+    async execute() {
+      const { priceReplyMode } = await import("../pricing/customerPriceReply");
+      const mode = await priceReplyMode();
+      const explanation =
+        mode === "OFF"
+          ? "Automatic price replies are disabled; nothing is sent."
+          : mode === "DRAFT"
+            ? "Price replies are prepared as drafts for your review before sending."
+            : "Price replies are sent automatically when stock and approved pricing match exactly.";
+      return {
+        ok: true,
+        summary: `Current price-reply mode: ${mode}. ${explanation}`,
+        link: "/inventory/price-replies",
+        data: { mode },
+      };
+    },
+  },
+  {
+    name: "priceReplies.setMode",
+    title: "Change the price-reply mode",
+    description:
+      "Change the workspace price-reply mode (OFF, DRAFT or AUTO). AUTO requires your confirmation and keeps all existing safety checks (exact match, approved price, current stock). Requires your confirmation.",
+    category: "CONSEQUENTIAL",
+    parameters: {
+      type: "object",
+      properties: {
+        mode: { type: "string", description: "New mode.", enum: ["OFF", "DRAFT", "AUTO"] },
+      },
+      required: ["mode"],
+    },
+    preview(args) {
+      return `Change price-reply mode to ${String(args.mode)}.`;
+    },
+    async execute(args, context) {
+      const mode = String(args.mode) as "OFF" | "DRAFT" | "AUTO";
+      if (!["OFF", "DRAFT", "AUTO"].includes(mode)) return { ok: false, error: "Mode must be OFF, DRAFT or AUTO." };
+      const { setSettingJson } = await import("../settings");
+      const { PRICE_REPLY_SETTING } = await import("../pricing/customerPriceReply");
+      await setSettingJson(PRICE_REPLY_SETTING, mode);
+      await writeAudit({
+        actorId: context.user.id,
+        actorLabel: context.user.name,
+        action: "whatsapp.price_reply_settings",
+        entityType: "AppSetting",
+        entityId: PRICE_REPLY_SETTING,
+        meta: { mode, source: "OWNER_ASSISTANT" },
+      });
+      return {
+        ok: true,
+        summary: `Price-reply mode saved as ${mode}.`,
+        link: "/inventory/price-replies",
+        data: { mode },
+      };
     },
   },
   {

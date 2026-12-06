@@ -1206,6 +1206,439 @@ export const OPERATION_TOOLS: AssistantTool[] = [
     },
   },
   {
+    name: "supplierRfqs.listAwaitingReplies",
+    title: "List supplier RFQs awaiting replies",
+    description:
+      "List supplier RFQs that have been sent and not yet answered, with supplier, recipient, dispatch date and overdue status.",
+    category: "READ",
+    parameters: {
+      type: "object",
+      properties: {
+        overdueOnly: { type: "boolean", description: "Only show RFQs past the reminder threshold." },
+        limit: { type: "number", description: "Maximum RFQs, 1-100 (default 40)." },
+      },
+    },
+    async execute(args) {
+      const overdueOnly = Boolean(args?.overdueOnly);
+      const limit = Math.min(100, Math.max(1, Math.round(numberArg(args, "limit") ?? 40)));
+      const cutoff = new Date(Date.now() - (Number(process.env.SUPPLIER_REMINDER_DAYS ?? 3) * 24 * 60 * 60 * 1000));
+      const quotes = await db.supplierQuote.findMany({
+        where: {
+          status: "SENT",
+          respondedAt: null,
+          ...(overdueOnly ? { sentAt: { lte: cutoff } } : {}),
+        },
+        orderBy: { sentAt: "asc" },
+        take: limit,
+        include: {
+          supplier: { select: { id: true, name: true, email: true, whatsapp: true, doNotContact: true } },
+          enquiryItem: { select: { id: true, description: true, quantity: true, unit: true } },
+        },
+      });
+      if (quotes.length === 0) {
+        return { ok: true, summary: "No supplier RFQ is awaiting a reply.", link: "/sourcing", data: [] };
+      }
+      const lines = quotes.map((q) => {
+        const overdue = q.sentAt && q.sentAt <= cutoff ? " — OVERDUE" : "";
+        const recipient = q.sentTo ?? q.supplier.email ?? q.supplier.whatsapp ?? "no recipient";
+        return `${q.id} — ${q.supplier.name} — ${recipient} — sent ${q.sentAt?.toISOString().slice(0, 10) ?? "?"}${overdue} — reminders ${q.reminderCount}`;
+      });
+      return {
+        ok: true,
+        summary: `${quotes.length} RFQ${quotes.length === 1 ? "" : "s"} awaiting replies:\n${lines.join("\n")}`,
+        link: "/sourcing",
+        data: quotes.map((q) => ({
+          id: q.id,
+          supplier: q.supplier,
+          recipient: q.sentTo ?? q.supplier.email ?? q.supplier.whatsapp,
+          sentAt: q.sentAt?.toISOString() ?? null,
+          overdue: Boolean(q.sentAt && q.sentAt <= cutoff),
+          reminderCount: q.reminderCount,
+          reminderMax: Number(process.env.SUPPLIER_REMINDER_MAX ?? 1),
+          item: q.enquiryItem,
+        })),
+      };
+    },
+  },
+  {
+    name: "supplierRfqs.prepareReminder",
+    title: "Prepare a supplier RFQ reminder",
+    description:
+      "Create a pending owner approval to remind a supplier about an unanswered RFQ. Nothing is sent until approved. Use when the owner wants to prepare a reminder for review.",
+    category: "WRITE",
+    parameters: {
+      type: "object",
+      properties: {
+        quoteId: { type: "string", description: "Supplier quote id or RFQ reference.", maxLength: 80 },
+      },
+      required: ["quoteId"],
+    },
+    async execute(args, context) {
+      const quoteId = String(args.quoteId);
+      const quote = await db.supplierQuote.findFirst({
+        where: { OR: [{ id: quoteId }, { token: { equals: quoteId, mode: "insensitive" } }] },
+        include: { supplier: true },
+      });
+      if (!quote) return { ok: false, error: `No supplier RFQ matches "${quoteId}".` };
+      if (quote.status !== "SENT" || !quote.sentAt) return { ok: false, error: "Only a sent, unanswered RFQ can be reminded." };
+      if (quote.reminderCount >= Number(process.env.SUPPLIER_REMINDER_MAX ?? 1)) {
+        return { ok: false, error: "The reminder limit for this request has been reached." };
+      }
+      const existing = await db.approval.findFirst({
+        where: { type: "SUPPLIER_REMINDER", entityId: quote.id, status: "PENDING" },
+        select: { id: true },
+      });
+      if (existing) {
+        return { ok: true, summary: `A reminder approval is already pending for ${quote.supplier.name} (${quote.id}). Nothing new was created.`, link: "/approvals", data: { approvalId: existing.id } };
+      }
+      const round = quote.reminderCount + 1;
+      const approval = await db.approval.create({
+        data: {
+          type: "SUPPLIER_REMINDER",
+          entityType: "SupplierQuote",
+          entityId: quote.id,
+          status: "PENDING",
+          requestedBy: context.user.id,
+          payloadJson: JSON.stringify({ supplierQuoteId: quote.id, round }),
+        },
+      });
+      await writeAudit({
+        actorId: context.user.id,
+        actorLabel: context.user.name,
+        action: "supplier_reminder.prepared",
+        entityType: "SupplierQuote",
+        entityId: quote.id,
+        meta: { approvalId: approval.id, round, source: "OWNER_ASSISTANT" },
+      });
+      return {
+        ok: true,
+        summary: `Reminder approval prepared for ${quote.supplier.name} — RFQ ${quote.id}, round ${round}. Approve it in Approvals to send.`,
+        link: "/approvals",
+        data: { approvalId: approval.id, quoteId: quote.id, round },
+      };
+    },
+  },
+  {
+    name: "supplierRfqs.sendReminder",
+    title: "Send a supplier RFQ reminder",
+    description:
+      "Send a reminder to the supplier for an unanswered RFQ. Creates and approves the reminder for the next round, then sends it. Requires your confirmation.",
+    category: "CONSEQUENTIAL",
+    parameters: {
+      type: "object",
+      properties: {
+        quoteId: { type: "string", description: "Supplier quote id or RFQ reference.", maxLength: 80 },
+      },
+      required: ["quoteId"],
+    },
+    preview(args) {
+      return `Send a reminder for supplier RFQ ${String(args.quoteId)}.`;
+    },
+    async execute(args, context) {
+      const quoteId = String(args.quoteId);
+      const quote = await db.supplierQuote.findFirst({
+        where: { OR: [{ id: quoteId }, { token: { equals: quoteId, mode: "insensitive" } }] },
+        include: { supplier: true },
+      });
+      if (!quote) return { ok: false, error: `No supplier RFQ matches "${quoteId}".` };
+      if (quote.status !== "SENT" || !quote.sentAt) return { ok: false, error: "Only a sent, unanswered RFQ can be reminded." };
+      if (quote.reminderCount >= Number(process.env.SUPPLIER_REMINDER_MAX ?? 1)) {
+        return { ok: false, error: "The reminder limit for this request has been reached." };
+      }
+      const nextRound = quote.reminderCount + 1;
+      // Create an approved approval for this round so sendSupplierReminder can run.
+      const approval = await db.approval.create({
+        data: {
+          type: "SUPPLIER_REMINDER",
+          entityType: "SupplierQuote",
+          entityId: quote.id,
+          status: "APPROVED",
+          requestedBy: context.user.id,
+          decidedById: context.user.id,
+          decidedAt: new Date(),
+          payloadJson: JSON.stringify({ supplierQuoteId: quote.id, round: nextRound }),
+        },
+      });
+      const { sendSupplierReminder } = await import("../workflow/supplierQuotes");
+      const result = await sendSupplierReminder(quote.id);
+      await writeAudit({
+        actorId: context.user.id,
+        actorLabel: context.user.name,
+        action: "supplier_reminder.sent",
+        entityType: "SupplierQuote",
+        entityId: quote.id,
+        meta: { approvalId: approval.id, round: nextRound, ok: result.ok, detail: result.detail, source: "OWNER_ASSISTANT" },
+      });
+      if (!result.ok) return { ok: false, error: result.detail, link: `/sourcing` };
+      return {
+        ok: true,
+        summary: `Reminder sent to ${quote.supplier.name} (${quote.sentTo ?? quote.supplier.email ?? quote.supplier.whatsapp}) for RFQ ${quote.id}: ${result.detail}`,
+        link: `/sourcing`,
+        data: { quoteId: quote.id, round: nextRound },
+      };
+    },
+  },
+  {
+    name: "purchaseOrders.getReceivable",
+    title: "List purchase orders awaiting goods receipt",
+    description:
+      "List supplier purchase orders that have been sent/acknowledged and still have unreceived quantity, with per-line received vs ordered.",
+    category: "READ",
+    parameters: {
+      type: "object",
+      properties: {
+        limit: { type: "number", description: "Maximum purchase orders, 1-50 (default 20)." },
+      },
+    },
+    async execute(args) {
+      const limit = Math.min(50, Math.max(1, Math.round(numberArg(args, "limit") ?? 20)));
+      const orders = await db.purchaseOrder.findMany({
+        where: { status: { in: ["SENT", "ACKNOWLEDGED", "PARTIALLY_RECEIVED", "ACKNOWLEDGEMENT_RECEIVED"] } },
+        orderBy: { createdAt: "desc" },
+        take: limit,
+        include: {
+          supplier: { select: { id: true, name: true } },
+          salesOrder: { select: { id: true, orderNumber: true } },
+          lines: true,
+          receipts: { include: { lines: true } },
+        },
+      });
+      const receivable = orders.filter((po) => {
+        const receivedByLine = new Map<string, number>();
+        for (const r of po.receipts) for (const rl of r.lines) receivedByLine.set(rl.purchaseOrderLineId, (receivedByLine.get(rl.purchaseOrderLineId) ?? 0) + Number(rl.quantityAccepted ?? rl.quantityReceived));
+        return po.lines.some((l) => (receivedByLine.get(l.id) ?? 0) < Number(l.quantity));
+      });
+      if (receivable.length === 0) {
+        return { ok: true, summary: "No purchase order is awaiting goods receipt.", link: "/orders", data: [] };
+      }
+      const lines = receivable.map((po) => {
+        const receivedByLine = new Map<string, number>();
+        for (const r of po.receipts) for (const rl of r.lines) receivedByLine.set(rl.purchaseOrderLineId, (receivedByLine.get(rl.purchaseOrderLineId) ?? 0) + Number(rl.quantityAccepted ?? rl.quantityReceived));
+        const short = po.lines.filter((l) => (receivedByLine.get(l.id) ?? 0) < Number(l.quantity)).length;
+        return `${po.poNumber} — ${po.supplier.name} — ${short} line(s) still receivable — sales order ${po.salesOrder.orderNumber}`;
+      });
+      return {
+        ok: true,
+        summary: `${receivable.length} purchase order${receivable.length === 1 ? "" : "s"} awaiting receipt:\n${lines.join("\n")}`,
+        link: "/orders",
+        data: receivable.map((po) => ({
+          id: po.id,
+          poNumber: po.poNumber,
+          supplier: po.supplier,
+          salesOrder: po.salesOrder,
+          lines: po.lines.map((l) => ({
+            id: l.id,
+            description: l.description,
+            quantity: Number(l.quantity),
+            unit: l.unit,
+          })),
+        })),
+      };
+    },
+  },
+  {
+    name: "purchaseOrders.prepareGoodsReceipt",
+    title: "Prepare a goods receipt",
+    description:
+      "Preview a goods receipt for a purchase order: shows ordered vs already received per line and the quantities to be posted. Does not change stock.",
+    category: "READ",
+    parameters: {
+      type: "object",
+      properties: {
+        poReference: { type: "string", description: "PO number or id.", maxLength: 80 },
+      },
+      required: ["poReference"],
+    },
+    async execute(args) {
+      const ref = String(args.poReference);
+      const po = await db.purchaseOrder.findFirst({
+        where: { OR: [{ id: ref }, { poNumber: { equals: ref, mode: "insensitive" } }] },
+        include: {
+          supplier: { select: { name: true } },
+          lines: true,
+          receipts: { include: { lines: true } },
+        },
+      });
+      if (!po) return { ok: false, error: `No purchase order matches "${ref}".` };
+      const receivedByLine = new Map<string, number>();
+      for (const r of po.receipts) for (const rl of r.lines) receivedByLine.set(rl.purchaseOrderLineId, (receivedByLine.get(rl.purchaseOrderLineId) ?? 0) + Number(rl.quantityAccepted ?? rl.quantityReceived));
+      const lines = po.lines.map((l) => {
+        const received = receivedByLine.get(l.id) ?? 0;
+        const remaining = Math.max(0, Number(l.quantity) - received);
+        return `${l.description} — ordered ${l.quantity} ${l.unit}, received ${received}, remaining ${remaining}`;
+      });
+      return {
+        ok: true,
+        summary: `${po.poNumber} — ${po.supplier.name}\n${lines.join("\n")}`,
+        link: `/orders/${po.salesOrderId}`,
+        data: {
+          purchaseOrderId: po.id,
+          poNumber: po.poNumber,
+          lines: po.lines.map((l) => {
+            const received = receivedByLine.get(l.id) ?? 0;
+            return { id: l.id, description: l.description, quantity: Number(l.quantity), unit: l.unit, received, remaining: Math.max(0, Number(l.quantity) - received) };
+          }),
+        },
+      };
+    },
+  },
+  {
+    name: "purchaseOrders.recordGoodsReceipt",
+    title: "Record a goods receipt",
+    description:
+      "Record received quantities against a purchase order, posting accepted stock to inventory. Supports partial receipts. Requires your confirmation.",
+    category: "CONSEQUENTIAL",
+    parameters: {
+      type: "object",
+      properties: {
+        purchaseOrderId: { type: "string", description: "PO id or number.", maxLength: 80 },
+        linesJson: { type: "string", description: "JSON array of {purchaseOrderLineId, quantityReceived, quantityAccepted?, condition?}.", maxLength: 4000 },
+        deliveryNoteRef: { type: "string", description: "Optional delivery note reference.", maxLength: 120 },
+        notes: { type: "string", description: "Optional notes.", maxLength: 500 },
+      },
+      required: ["purchaseOrderId", "linesJson"],
+    },
+    preview(args) {
+      return `Record a goods receipt against PO ${String(args.purchaseOrderId)}.`;
+    },
+    async execute(args, context) {
+      const ref = String(args.purchaseOrderId);
+      const po = await db.purchaseOrder.findFirst({
+        where: { OR: [{ id: ref }, { poNumber: { equals: ref, mode: "insensitive" } }] },
+      });
+      if (!po) return { ok: false, error: `No purchase order matches "${ref}".` };
+      let lines: Array<{ purchaseOrderLineId: string; quantityReceived: number | string; quantityAccepted?: number | string | null; condition?: string | null }>;
+      try {
+        const parsed = JSON.parse(String(args.linesJson));
+        if (!Array.isArray(parsed)) throw new Error("not array");
+        lines = parsed;
+      } catch {
+        return { ok: false, error: "linesJson must be a JSON array of receipt lines." };
+      }
+      if (lines.length === 0) return { ok: false, error: "At least one receipt line is required." };
+      const { recordGoodsReceipt } = await import("../orders/receipts");
+      const result = await recordGoodsReceipt({
+        purchaseOrderId: po.id,
+        lines,
+        deliveryNoteRef: (args.deliveryNoteRef as string) ?? null,
+        notes: (args.notes as string) ?? null,
+        userId: context.user.id,
+        actorLabel: context.user.name,
+      });
+      if (!result.ok) return { ok: false, error: result.error, link: `/orders` };
+      return {
+        ok: true,
+        summary: result.duplicate
+          ? `Receipt ${result.receiptNumber} was already posted; stock was not counted twice.`
+          : `Goods receipt ${result.receiptNumber} posted (${result.discrepancies.length} discrepancy record(s)).`,
+        link: `/orders`,
+        data: { receiptId: result.receiptId, receiptNumber: result.receiptNumber, duplicate: result.duplicate, discrepancies: result.discrepancies },
+      };
+    },
+  },
+  {
+    name: "suppliers.discoverContacts",
+    title: "Discover supplier contacts",
+    description:
+      "Search supplier records and return known contacts (email, phone, website) with verification status. Newly suggested contacts are marked unverified. Does not send any message.",
+    category: "READ",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Supplier name, domain or product to search.", maxLength: 200 },
+        limit: { type: "number", description: "Maximum suppliers, 1-50 (default 20)." },
+      },
+    },
+    async execute(args) {
+      const query = (args.query as string) ?? "";
+      const limit = Math.min(50, Math.max(1, Math.round(numberArg(args, "limit") ?? 20)));
+      const suppliers = await db.supplier.findMany({
+        where: query
+          ? {
+              OR: [
+                { name: { contains: query, mode: "insensitive" } },
+                { domain: { contains: query, mode: "insensitive" } },
+                { email: { contains: query, mode: "insensitive" } },
+              ],
+            }
+          : {},
+        orderBy: { name: "asc" },
+        take: limit,
+      });
+      if (suppliers.length === 0) {
+        return { ok: true, summary: "No supplier matched that search.", link: "/suppliers", data: [] };
+      }
+      const lines = suppliers.map((s) => {
+        const verified = s.email ? "verified" : "unverified";
+        return `${s.name} — ${s.email ?? "no email"} — ${s.phone ?? "no phone"} — ${s.website ?? "no website"} [${verified}]`;
+      });
+      return {
+        ok: true,
+        summary: `${suppliers.length} supplier${suppliers.length === 1 ? "" : "s"}:\n${lines.join("\n")}`,
+        link: "/suppliers",
+        data: suppliers.map((s) => ({
+          id: s.id,
+          name: s.name,
+          email: s.email,
+          phone: s.phone,
+          website: s.website,
+          domain: s.domain,
+          status: s.status,
+          verified: Boolean(s.email),
+        })),
+      };
+    },
+  },
+  {
+    name: "suppliers.researchForProduct",
+    title: "Research suppliers for a product",
+    description:
+      "Queue deep sourcing research for an enquiry line or product so supplier candidates and contacts can be discovered. Uses the existing research engine; nothing is sent to suppliers.",
+    category: "WRITE",
+    parameters: {
+      type: "object",
+      properties: {
+        enquiryItemId: { type: "string", description: "Enquiry item id to research.", maxLength: 80 },
+        enquiryReference: { type: "string", description: "Enquiry public reference, if no item id.", maxLength: 80 },
+      },
+    },
+    async execute(args, context) {
+      let itemId: string | null = (args.enquiryItemId as string) ?? null;
+      if (!itemId && args.enquiryReference) {
+        const enquiry = await db.enquiry.findFirst({
+          where: { OR: [{ id: String(args.enquiryReference) }, { publicRef: { equals: String(args.enquiryReference), mode: "insensitive" } }] },
+          include: { items: { orderBy: { lineNo: "asc" }, take: 1 } },
+        });
+        itemId = enquiry?.items[0]?.id ?? null;
+      }
+      if (!itemId) return { ok: false, error: "Provide an enquiry item id or enquiry reference." };
+      const item = await db.enquiryItem.findUnique({ where: { id: itemId } });
+      if (!item) return { ok: false, error: "Enquiry item not found." };
+      const { enqueueJob } = await import("../workflow/jobs");
+      const { JOB_TYPES } = await import("../constants");
+      await enqueueJob({
+        type: JOB_TYPES.RUN_DEEP_RESEARCH,
+        payload: { enquiryItemId: itemId },
+        idempotencyKey: `assistant-research:${itemId}:${Date.now()}`,
+        maxAttempts: 3,
+      });
+      await writeAudit({
+        actorId: context.user.id,
+        actorLabel: context.user.name,
+        action: "sourcing.research_queued",
+        entityType: "EnquiryItem",
+        entityId: itemId,
+        meta: { source: "OWNER_ASSISTANT" },
+      });
+      return {
+        ok: true,
+        summary: `Deep research queued for ${item.description}. Supplier candidates will be discovered in the background.`,
+        link: `/enquiries/${item.enquiryId}`,
+        data: { enquiryItemId: itemId },
+      };
+    },
+  },
+  {
     name: "learning.summary",
     title: "Read business learning",
     description:

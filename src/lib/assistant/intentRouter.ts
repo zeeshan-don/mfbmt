@@ -101,6 +101,37 @@ export function resolveIntent(instruction: string): ResolvedIntent | null {
     }
   }
 
+  // ── Email sync on demand ────────────────────────────────────────────────
+  if (/\b(sync|fetch|refresh|pull)\b/i.test(lower) && /\b(email|mail|mailbox|inbox|gmail|outlook|zoho)\b/i.test(lower)) {
+    return { tool: "email.syncNow", args: { trigger: "manual" }, reason: "email sync intent" };
+  }
+
+  // ── Price-reply mode ────────────────────────────────────────────────────
+  if (/\bprice repl/i.test(lower) && /\bmode\b/i.test(lower)) {
+    if (/\b(auto)\b/i.test(lower) && /\b(enable|turn on|switch to|set|change)\b/i.test(lower)) {
+      return { tool: "priceReplies.setMode", args: { mode: "AUTO" }, reason: "price reply mode intent" };
+    }
+    if (/\b(draft)\b/i.test(lower) && /\b(enable|turn on|switch to|set|change)\b/i.test(lower)) {
+      return { tool: "priceReplies.setMode", args: { mode: "DRAFT" }, reason: "price reply mode intent" };
+    }
+    if (/\b(off)\b/i.test(lower) && /\b(turn off|disable|set|change|switch)\b/i.test(lower)) {
+      return { tool: "priceReplies.setMode", args: { mode: "OFF" }, reason: "price reply mode intent" };
+    }
+    return { tool: "priceReplies.getMode", args: {}, reason: "price reply mode read intent" };
+  }
+
+  // ── Supplier RFQs awaiting replies ──────────────────────────────────────
+  if (/\b(supplier|rfq)\b/i.test(lower) && /\b(await|waiting|pending|haven'?t replied|not replied|overdue|unanswered)\b/i.test(lower)) {
+    const overdueOnly = /\boverdue\b/i.test(lower);
+    return { tool: "supplierRfqs.listAwaitingReplies", args: { overdueOnly, limit: 40 }, reason: "supplier rfq awaiting replies intent" };
+  }
+
+  // ── Supplier contact discovery ──────────────────────────────────────────
+  if (/\b(supplier|suppliers)\b/i.test(lower) && /\b(discover|find|search|research)\b/i.test(lower) && /\b(contact|contacts|email|emails|phone)\b/i.test(lower)) {
+    const q = lower.replace(/\b(find|search|discover|research|supplier|suppliers|contacts?|emails?|phones?)\b/gi, "").trim();
+    return { tool: "suppliers.discoverContacts", args: { query: q.slice(0, 200), limit: 40 }, reason: "supplier contact discovery intent" };
+  }
+
   // ── Enquiries ───────────────────────────────────────────────────────────
   if (/\b(enquir|rfq|enquiry|enquiries)\b/i.test(lower) && /\b(find|show|list|search|pending|today|which|what)\b/i.test(lower)) {
     // Avoid hijacking action instructions like "send a quotation for the RFQ".

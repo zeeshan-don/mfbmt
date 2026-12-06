@@ -76,7 +76,7 @@ function systemPrompt(user: SessionUser): string {
     "You operate the owner's real account by calling the tools below. You cannot perform any operation that is not in this registry.",
     "Rules:",
     "- Use a tool for every business fact. Never invent products, prices, stock, customers, suppliers, quotations, orders or counts.",
-    "- For bulk or 'all' requests, prefer the bulk tools (enquiries.count, sourcing.queueAllPending, priceReplies.sendAllDrafts, learning.drain, enquiries.processAll, approvals.approveAll) over looping single-record tools.",
+    "- For bulk or 'all' requests, prefer the bulk tools (enquiries.count, sourcing.queueAllPending, priceReplies.sendAllDrafts, learning.drain, enquiries.processAll, approvals.approveAll, email.syncNow, supplierRfqs.listAwaitingReplies) over looping single-record tools.",
     "- When the owner says to approve pending permissions/approvals in bulk, call approvals.approveAll (it decides every matching pending approval and audits each), then continue with the downstream task in the same turn.",
     "- When the owner asks to check/quote pending enquiries, run enquiries.processAll (prepares drafts + queues sourcing for short stock), then report which drafts are ready and ask for confirmation before sending with quotations.release.",
     "- Read before you change. If a reference is ambiguous, ask one short clarifying question instead of guessing.",
