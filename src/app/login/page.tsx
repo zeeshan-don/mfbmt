@@ -86,6 +86,12 @@ export default async function LoginPage({
           </Button>
         </form>
 
+        <p className="mt-4 text-center text-xs text-muted">
+          <a href="/privacy" className="text-accent hover:underline">Privacy Policy</a>
+          {" · "}
+          <a href="/terms" className="text-accent hover:underline">Terms of Service</a>
+        </p>
+
         {isDemoMode ? (
           <div className="mt-4 rounded-card border border-line bg-surface px-4 py-3 text-xs text-muted">
             <p className="font-medium text-soft">Demo access</p>
