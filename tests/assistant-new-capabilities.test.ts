@@ -87,7 +87,7 @@ describe("priceReplies.setMode round-trip", () => {
     const read = assistantTool("priceReplies.getMode")!;
     const r2 = await read.execute({}, { user: owner } as never);
     expect(r2.ok).toBe(true);
-    expect(r2.data?.mode ?? r2.summary).toContain("DRAFT");
+    expect(((r2 as { data?: { mode?: string } }).data?.mode) ?? (r2 as { summary?: string }).summary).toContain("DRAFT");
   });
 });
 

@@ -172,13 +172,13 @@ describe("partial goods receipt + duplicate idempotency", () => {
       { user: owner } as never,
     );
     expect(first.ok).toBe(true);
-    expect(first.data?.duplicate).toBe(false);
+    expect((first as { data?: { duplicate?: boolean } }).data?.duplicate).toBe(false);
 
     // remaining should be 6
     const prep = assistantTool("purchaseOrders.prepareGoodsReceipt")!;
     const p = await prep.execute({ poReference: seedData.poNumber }, { user: owner } as never);
     expect(p.ok).toBe(true);
-    expect(p.data.lines[0].remaining).toBe(6);
+    expect((p as { data?: { lines?: { remaining?: number }[] } }).data?.lines?.[0]?.remaining).toBe(6);
 
     // duplicate replay (same payload) -> duplicate true
     const dup = await tool.execute(
@@ -186,7 +186,7 @@ describe("partial goods receipt + duplicate idempotency", () => {
       { user: owner } as never,
     );
     expect(dup.ok).toBe(true);
-    expect(dup.data?.duplicate).toBe(true);
+    expect((dup as { data?: { duplicate?: boolean } }).data?.duplicate).toBe(true);
   });
 });
 
@@ -212,7 +212,7 @@ describe("excess received quantity creates discrepancy", () => {
     );
     expect(r.ok).toBe(true);
     // excess should produce at least one discrepancy record
-    expect(Array.isArray(r.data?.discrepancies)).toBe(true);
+    expect(Array.isArray((r as { data?: { discrepancies?: unknown[] } }).data?.discrepancies)).toBe(true);
   });
 });
 
@@ -225,7 +225,7 @@ describe("supplier already replied is excluded", () => {
     const list = assistantTool("supplierRfqs.listAwaitingReplies")!;
     const r = await list.execute({ limit: 50 }, { user: owner } as never);
     expect(r.ok).toBe(true);
-    const ids = (r.data ?? []).map((q: { id: string }) => q.id);
+    const ids = (((r as { data?: unknown }).data ?? []) as { id: string }[]).map((q: { id: string }) => q.id);
     expect(ids).not.toContain(seedData.quoteId);
 
     const prep = assistantTool("supplierRfqs.prepareReminder")!;
@@ -275,7 +275,7 @@ describe("unverified supplier contacts flagged", () => {
     const tool = assistantTool("suppliers.discoverContacts")!;
     const r = await tool.execute({ query: `DSCUNV-${RUN}`, limit: 5 }, { user: owner } as never);
     expect(r.ok).toBe(true);
-    const rows = r.data ?? [];
+    const rows = ((r as { data?: unknown }).data ?? []) as { verified?: boolean }[];
     expect(rows.length).toBeGreaterThan(0);
     expect(rows[0].verified).toBe(false);
   });
@@ -288,7 +288,7 @@ describe("AUTO mode save", () => {
     expect(r.ok).toBe(true);
     const read = assistantTool("priceReplies.getMode")!;
     const r2 = await read.execute({}, { user: owner } as never);
-    expect(r2.summary).toContain("AUTO");
+    expect((r2 as { summary?: string }).summary).toContain("AUTO");
     // restore
     await tool.execute({ mode: "DRAFT" }, { user: owner } as never);
   });
