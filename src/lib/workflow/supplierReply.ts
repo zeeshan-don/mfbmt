@@ -840,7 +840,7 @@ export function mergeSupplierAttachmentTerms(
 // ── Ingestion ───────────────────────────────────────────────────────────────
 
 export type SupplierReplyInput = {
-  provider: "GMAIL" | "MICROSOFT365";
+  provider: "GMAIL" | "MICROSOFT365" | "ZOHO_MAIL";
   externalMessageId: string;
   providerThreadId?: string | null;
   internetMessageId?: string | null;

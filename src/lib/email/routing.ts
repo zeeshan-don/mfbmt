@@ -12,7 +12,7 @@ import { timingSafeEqual } from "../crypto";
  * guesses between companies.
  */
 export async function resolveEmailOrganization(
-  provider: "GMAIL" | "MICROSOFT365",
+  provider: "GMAIL" | "MICROSOFT365" | "ZOHO_MAIL",
   accountEmail?: string | null,
 ): Promise<string | null> {
   const integrations = await rawDb.integration.findMany({

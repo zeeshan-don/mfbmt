@@ -46,6 +46,7 @@ const LABELS: Record<IntegrationKey, string> = {
   WHATSAPP: "WhatsApp Business",
   GMAIL: "Gmail",
   MICROSOFT365: "Microsoft 365 / Outlook",
+  ZOHO_MAIL: "Zoho Mail",
   AI_PROVIDER: "AI reading service",
   WEB_SEARCH: "Web search",
   OCR: "Document text reading (OCR)",
@@ -80,6 +81,12 @@ function configuredState(key: IntegrationKey): { configured: boolean; detail: st
         remediation: integrationEnv.microsoft()
           ? null
           : "Register an Azure app and set MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET.",
+      };
+    case "ZOHO_MAIL":
+      return {
+        configured: integrationEnv.zoho(),
+        detail: integrationEnv.zoho() ? "Zoho OAuth client is present." : "ZOHO_CLIENT_ID/SECRET are not set.",
+        remediation: integrationEnv.zoho() ? null : "Create a Zoho OAuth client and set ZOHO_CLIENT_ID and ZOHO_CLIENT_SECRET.",
       };
     case "AI_PROVIDER": {
       const status = aiStatus();
@@ -200,16 +207,18 @@ export async function runIntegrationDiagnostic(key: IntegrationKey): Promise<Liv
   try {
     switch (key) {
       case "GMAIL":
-      case "MICROSOFT365": {
+      case "MICROSOFT365":
+      case "ZOHO_MAIL": {
         const result = await testEmailConnection();
-        const expected = key === "GMAIL" ? "gmail" : "microsoft365";
+        const expected =
+          key === "GMAIL" ? "gmail" : key === "MICROSOFT365" ? "microsoft365" : "zoho";
         // testEmailConnection checks whichever mailbox is connected. A Gmail
         // result must never be recorded as a Microsoft 365 success (or vice versa).
         const actual = await activeEmailProvider();
         const matches = result.ok && actual === expected;
         const status: IntegrationDiagnostic["status"] = matches ? "CONNECTED" : "NEEDS_ATTENTION";
         const mismatchDetail = result.ok
-          ? `The connected mailbox is ${actual === "none" ? "not connected" : actual === "gmail" ? "Gmail" : "Microsoft 365"}.`
+          ? `The connected mailbox is ${actual === "none" ? "not connected" : actual === "gmail" ? "Gmail" : actual === "microsoft365" ? "Microsoft 365" : "Zoho Mail"}.`
           : result.detail;
         await saveIntegration({
           key,

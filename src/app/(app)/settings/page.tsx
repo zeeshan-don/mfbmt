@@ -217,6 +217,7 @@ export default async function SettingsPage({
   const oauthConfigured = {
     gmail: Boolean(env.GMAIL_CLIENT_ID && env.GMAIL_CLIENT_SECRET),
     microsoft: Boolean(env.MICROSOFT_CLIENT_ID && env.MICROSOFT_CLIENT_SECRET),
+    zoho: Boolean(env.ZOHO_CLIENT_ID && env.ZOHO_CLIENT_SECRET),
   };
 
   const emailRows = [
@@ -245,6 +246,19 @@ export default async function SettingsPage({
       push: integrationEnv.graphPush(),
       configured: oauthConfigured.microsoft,
       provider: "microsoft" as const,
+    },
+    {
+      key: "ZOHO_MAIL" as const,
+      title: "Zoho Mail",
+      status: byKey.get("ZOHO_MAIL")?.status ?? "NOT_CONFIGURED",
+      account: byKey.get("ZOHO_MAIL")?.accountLabel ?? null,
+      lastCheckedAt: byKey.get("ZOHO_MAIL")?.lastCheckedAt ?? null,
+      lastSuccessAt: byKey.get("ZOHO_MAIL")?.lastSuccessAt ?? null,
+      lastError: byKey.get("ZOHO_MAIL")?.lastError ?? null,
+      scopes: "ZohoMail.messages.ALL, ZohoMail.accounts.READ",
+      push: false,
+      configured: oauthConfigured.zoho,
+      provider: "zoho" as const,
     },
   ];
 
@@ -421,6 +435,13 @@ export default async function SettingsPage({
                     >
                       {healthByKey.get(row.key)?.state === "VERIFIED" ? "Reconnect Gmail" : "Connect Gmail"}
                     </a>
+                  ) : row.provider === "zoho" ? (
+                    <a
+                      href="/api/integrations/zoho/start"
+                      className="inline-flex h-8 items-center rounded-control border border-line bg-surface px-2.5 text-xs text-ink hover:bg-elevated"
+                    >
+                      {healthByKey.get(row.key)?.state === "VERIFIED" ? "Reconnect Zoho Mail" : "Connect Zoho Mail"}
+                    </a>
                   ) : (
                     <a
                       href="/api/integrations/microsoft/start"
@@ -431,7 +452,7 @@ export default async function SettingsPage({
                   )
                 ) : (
                   <span className="text-[11px] text-muted">
-                    OAuth client not configured ({row.provider === "gmail" ? "GMAIL_CLIENT_ID" : "MICROSOFT_CLIENT_ID"}).
+                    OAuth client not configured ({row.provider === "gmail" ? "GMAIL_CLIENT_ID" : row.provider === "zoho" ? "ZOHO_CLIENT_ID" : "MICROSOFT_CLIENT_ID"}).
                   </span>
                 )}
                 {row.status === "CONNECTED" ? (

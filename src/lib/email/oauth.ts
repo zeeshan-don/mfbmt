@@ -607,7 +607,12 @@ export async function getAccessToken(
  * credentials/cursors and stops further scheduling. Historical enquiries,
  * replies, quotations and attachments are never deleted.
  */
-export async function disconnect(provider: "gmail" | "microsoft") {
+export async function disconnect(provider: "gmail" | "microsoft" | "zoho") {
+  if (provider === "zoho") {
+    const { disconnectZoho } = await import("./zoho");
+    await disconnectZoho();
+    return;
+  }
   const key = provider === "gmail" ? "GMAIL" : "MICROSOFT365";
   const integration = await getIntegration(key);
   const config = parseJson<{ subscriptionId?: string }>(integration?.configJson ?? "{}", {});

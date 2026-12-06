@@ -156,6 +156,7 @@ export const integrationKeys = [
   "WHATSAPP",
   "GMAIL",
   "MICROSOFT365",
+  "ZOHO_MAIL",
   "AI_PROVIDER",
   "WEB_SEARCH",
   "OCR",

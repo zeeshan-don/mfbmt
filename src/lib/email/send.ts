@@ -1,5 +1,6 @@
 import { env, isDemoMode } from "../env";
 import { getAccessToken, microsoftSendingEnabled } from "./oauth";
+import { getZohoAccessToken, zohoSendEmail, zohoMailboxProfile, testZohoConnection } from "./zoho";
 import { getIntegration, saveIntegration } from "../integrations/store";
 import { getCurrentOrganization } from "../organization";
 import { outboundRecipientDecision } from "./outbound-guard";
@@ -7,17 +8,21 @@ import { outboundRecipientDecision } from "./outbound-guard";
 export type OutgoingAttachment = { filename: string; content: Buffer; contentType: string };
 
 /** Which mailbox is actually connected, independent of a stale env setting. */
-export async function activeEmailProvider(): Promise<"gmail" | "microsoft365" | "none"> {
-  const [gmail, microsoft] = await Promise.all([
+export async function activeEmailProvider(): Promise<"gmail" | "microsoft365" | "zoho" | "none"> {
+  const [gmail, microsoft, zoho] = await Promise.all([
     getIntegration("GMAIL"),
     getIntegration("MICROSOFT365"),
+    getIntegration("ZOHO_MAIL"),
   ]);
   const gmailReady = gmail?.status === "CONNECTED" && Boolean(env.GMAIL_CLIENT_ID);
   const microsoftReady = microsoft?.status === "CONNECTED" && Boolean(env.MICROSOFT_CLIENT_ID);
+  const zohoReady = zoho?.status === "CONNECTED" && Boolean(env.ZOHO_CLIENT_ID);
   if (env.EMAIL_INTAKE_PROVIDER === "gmail" && gmailReady) return "gmail";
   if (env.EMAIL_INTAKE_PROVIDER === "microsoft365" && microsoftReady) return "microsoft365";
+  if (env.EMAIL_INTAKE_PROVIDER === "zoho" && zohoReady) return "zoho";
   if (gmailReady) return "gmail";
   if (microsoftReady) return "microsoft365";
+  if (zohoReady) return "zoho";
   return "none";
 }
 
@@ -221,13 +226,30 @@ export async function sendEmail(input: {
     }
     return { ok: true };
   } catch (error) {
-    // The request was already dispatched; a network/timeout failure is an
-    // ambiguous provider outcome, not proof that nothing was sent.
     return {
       ok: false,
       error: error instanceof Error ? error.message : "Email send failed.",
       uncertain: true,
     };
+  }
+
+  if (provider === "zoho") {
+    const token = await getZohoAccessToken();
+    if (!token) return { ok: false, error: "Zoho Mail needs to be reconnected in Settings." };
+    const profile = await zohoMailboxProfile(token as string);
+    if (!profile) return { ok: false, error: "Zoho Mail needs to be reconnected in Settings." };
+    const result = await zohoSendEmail({
+      token: token as string,
+      accountId: (profile as { accountId: string }).accountId,
+      from: fromAddress,
+      to: input.to,
+      subject: input.subject,
+      text: input.text,
+      inReplyTo: input.inReplyTo,
+      references: input.references,
+    });
+    if (!result.ok) return { ok: false, error: (result as { error: string }).error, uncertain: (result as { uncertain?: boolean }).uncertain };
+    return { ok: true, providerIds: { messageId: (result as { messageId?: string }).messageId } };
   }
 }
 
@@ -245,9 +267,15 @@ export async function testEmailConnection(): Promise<{ ok: boolean; detail: stri
     const response = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/profile", {
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (!response.ok) return { ok: false, detail: `Gmail returned HTTP ${response.status}.` };
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      return { ok: false, detail: `Gmail returned HTTP ${response.status}${body ? `: ${body.slice(0, 300)}` : ""}.` };
+    }
     const profile = (await response.json()) as { emailAddress?: string };
     return { ok: true, detail: `Connected to ${profile.emailAddress ?? "the mailbox"}.`, account: profile.emailAddress };
+  }
+  if (provider === "zoho") {
+    return testZohoConnection();
   }
   const token = await getAccessToken("microsoft");
   if (!token) return { ok: false, detail: "Microsoft 365 is not connected or its authorisation expired." };

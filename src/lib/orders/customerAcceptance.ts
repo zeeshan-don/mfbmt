@@ -494,7 +494,7 @@ export type IngestAcceptanceResult =
  * customer intake continues unchanged when no strong correlation exists.
  */
 export async function ingestCustomerAcceptanceReply(input: {
-  provider: "GMAIL" | "MICROSOFT365";
+  provider: "GMAIL" | "MICROSOFT365" | "ZOHO_MAIL";
   externalMessageId: string;
   providerThreadId?: string | null;
   internetMessageId?: string | null;

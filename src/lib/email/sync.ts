@@ -8,6 +8,7 @@ import { assertAllowedUpload } from "../storage";
 import { writeAudit } from "../audit";
 import { parseEmailAddress, parseEmailDisplayName } from "../intake/identity";
 import { activeEmailProvider } from "./send";
+import { getZohoAccessToken, syncZohoInbox, zohoMailboxProfile } from "./zoho";
 import { graphClientState } from "./routing";
 import { requireTenantId } from "../tenant";
 import { ingestSupplierReply } from "../workflow/supplierReply";
@@ -151,10 +152,16 @@ export async function syncEmailIntake(
     const provider = await activeEmailProvider();
     if (provider === "none") return emptyResult("No mailbox is connected.");
 
-    const integrationKey = provider === "gmail" ? "GMAIL" : "MICROSOFT365";
+    const integrationKey =
+      provider === "gmail" ? "GMAIL" : provider === "microsoft365" ? "MICROSOFT365" : "ZOHO_MAIL";
     const integration = await getIntegration(integrationKey);
     const config = parseJson<EmailConfig>(integration?.configJson ?? "{}", {});
-    const token = await getAccessToken(provider === "gmail" ? "gmail" : "microsoft");
+    const token =
+      provider === "gmail"
+        ? await getAccessToken("gmail")
+        : provider === "microsoft365"
+          ? await getAccessToken("microsoft")
+          : await getZohoAccessToken();
     if (!token) {
       await saveIntegration({
         key: integrationKey,
@@ -168,7 +175,9 @@ export async function syncEmailIntake(
     const result =
       provider === "gmail"
         ? await syncGmail(token, config, trigger)
-        : await syncGraph(token, config, trigger);
+        : provider === "microsoft365"
+          ? await syncGraph(token, config, trigger)
+          : await syncZoho(token, config, trigger);
 
     const now = new Date().toISOString();
     const stats = result.stats ? addStats(config.stats, result.stats) : (config.stats ?? EMPTY_STATS);
@@ -391,12 +400,13 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string): P
     cache: "no-store",
   });
   if (!profile.ok) {
+    const body = await profile.text().catch(() => "");
     return {
       ok: false,
       processed,
       skipped,
       failed,
-      detail: `Gmail profile request failed (HTTP ${profile.status}).`,
+      detail: `Gmail profile request failed (HTTP ${profile.status})${body ? `: ${body.slice(0, 300)}` : ""}.`,
       nextConfig: config,
     };
   }
@@ -987,11 +997,20 @@ async function ensureGraphSubscription(
 export async function renewEmailSubscriptions(): Promise<{ ok: boolean; detail: string }> {
   const provider = await activeEmailProvider();
   if (provider === "none") return { ok: false, detail: "No mailbox is connected." };
-  const key = provider === "gmail" ? "GMAIL" : "MICROSOFT365";
+  const key = provider === "gmail" ? "GMAIL" : provider === "microsoft365" ? "MICROSOFT365" : "ZOHO_MAIL";
   const integration = await getIntegration(key);
   const config = parseJson<EmailConfig>(integration?.configJson ?? "{}", {});
-  const token = await getAccessToken(provider === "gmail" ? "gmail" : "microsoft");
+  const token =
+    provider === "gmail"
+      ? await getAccessToken("gmail")
+      : provider === "microsoft365"
+        ? await getAccessToken("microsoft")
+        : await getZohoAccessToken();
   if (!token) return { ok: false, detail: "Mailbox authorisation expired. Reconnect the mailbox." };
+
+  if (provider === "zoho") {
+    return { ok: true, detail: "Zoho Mail has no push channel to renew; polling is used." };
+  }
 
   if (provider === "gmail") {
     const watch = await ensureGmailWatch(token);
@@ -1031,6 +1050,59 @@ export async function renewEmailSubscriptions(): Promise<{ ok: boolean; detail: 
     markSuccess: true,
   });
   return { ok: true, detail: subscription.detail };
+}
+
+async function syncZoho(token: string, config: EmailConfig, trigger: string): Promise<InternalSyncResult> {
+  let processed = 0;
+  let skipped = 0;
+  let failed = 0;
+  const failures: string[] = [];
+
+  const profile = await zohoMailboxProfile(token);
+  if (!profile) {
+    return {
+      ok: false,
+      processed,
+      skipped,
+      failed,
+      detail: "Zoho Mail did not return the mailbox identity.",
+      nextConfig: config,
+    };
+  }
+  const accountEmail = profile.mailboxEmail;
+
+  const max = env.EMAIL_MAX_MESSAGES_PER_RUN;
+  const out = await syncZohoInbox({ token, accountId: profile.accountId, config: config as Record<string, unknown>, maxMessages: max });
+  processed = out.processed;
+  skipped = out.skipped;
+  failed = out.failed;
+  failures.push(...out.failures);
+
+  const nextConfig: Partial<EmailConfig> = {
+    accountEmail,
+    lastSyncAt: new Date().toISOString(),
+  };
+
+  const ok = failed === 0 && failures.length === 0;
+  return {
+    ok,
+    processed,
+    skipped,
+    failed,
+    detail: ok
+      ? `Checked ${out.scanned} message(s) in Zoho Mail: ${processed} new, ${skipped} already seen.`
+      : `Checked ${out.scanned} message(s): ${processed} new, ${skipped} seen, ${failed} failed. ${failures.slice(0, 2).join(" ")}`,
+    nextConfig,
+    stats: {
+      messagesScanned: out.scanned,
+      enquiriesCreated: 0,
+      supplierReplies: 0,
+      messagesIgnored: 0,
+      attachmentsProcessed: 0,
+      attachmentsFailed: 0,
+    },
+    initialCompleted: true,
+  };
 }
 
 export function emailSyncState(configJson: string | null | undefined) {

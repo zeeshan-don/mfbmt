@@ -127,7 +127,8 @@ export async function testIntegrationAction(formData: FormData) {
         break;
       }
       case "GMAIL":
-      case "MICROSOFT365": {
+      case "MICROSOFT365":
+      case "ZOHO_MAIL": {
         const result = await testEmailConnection();
         status = result.ok ? "CONNECTED" : "NEEDS_ATTENTION";
         detail = result.detail;
@@ -136,7 +137,7 @@ export async function testIntegrationAction(formData: FormData) {
           detail = `${result.detail} ${renewed.detail}`;
         }
         await saveIntegration({
-          key: key as "GMAIL" | "MICROSOFT365",
+          key: key as "GMAIL" | "MICROSOFT365" | "ZOHO_MAIL",
           status: result.ok ? "CONNECTED" : "NEEDS_ATTENTION",
           accountLabel: result.account ?? null,
           lastError: result.ok ? null : detail,
@@ -227,14 +228,14 @@ export async function saveOutlookPreferencesAction(formData: FormData) {
 export async function disconnectEmailAction(formData: FormData) {
   const user = await authorizeOwner();
   if (!user) redirect("/login");
-  const provider = String(formData.get("provider") ?? "gmail") as "gmail" | "microsoft";
+  const provider = String(formData.get("provider") ?? "gmail") as "gmail" | "microsoft" | "zoho";
   await disconnect(provider);
   await writeAudit({
     actorId: user.id,
     actorLabel: user.name,
     action: "integration.disconnected",
     entityType: "Integration",
-    entityId: provider === "gmail" ? "GMAIL" : "MICROSOFT365",
+    entityId: provider === "gmail" ? "GMAIL" : provider === "microsoft" ? "MICROSOFT365" : "ZOHO_MAIL",
   });
   revalidateOrgPath(user.organizationId, "/settings");
   redirect("/settings?disconnected=1#integrations");

@@ -8,6 +8,7 @@ const NAMES: Record<IntegrationKey, string> = {
   WHATSAPP: "WhatsApp Business",
   GMAIL: "Gmail",
   MICROSOFT365: "Microsoft 365 / Outlook",
+  ZOHO_MAIL: "Zoho Mail",
   AI_PROVIDER: "AI reading service",
   WEB_SEARCH: "Web search",
   OCR: "Document text reading",
