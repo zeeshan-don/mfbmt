@@ -31,7 +31,7 @@ export default async function InventoryPage({
 
   const allProducts = await db.product.findMany({
     orderBy: [{ name: "asc" }, { sku: "asc" }],
-    include: { stocks: { include: { location: true } } },
+    include: { stocks: { include: { location: true } }, approvedSellingPrice: true },
   });
 
   let products = allProducts;
@@ -146,13 +146,14 @@ export default async function InventoryPage({
             action={isOwner ? <ButtonLink href="/inventory/import" variant="primary">Import inventory</ButtonLink> : undefined}
           />
         ) : (
-          <DataTable minWidth={980}>
+          <DataTable minWidth={1080}>
             <thead>
               <tr>
                 <Th>Code</Th>
                 <Th>Product</Th>
                 <Th>Specification</Th>
                 <Th align="right">Available</Th>
+                <Th align="right">Approved price</Th>
                 <Th>Location</Th>
                 <Th>Updated</Th>
                 {isOwner ? <Th>Change</Th> : null}
@@ -188,6 +189,16 @@ export default async function InventoryPage({
                     <Td align="right">
                       <span className="font-medium tabular">{available.toLocaleString("en-AE")}</span>
                       <span className="block text-[11px] text-muted">{product.unit}</span>
+                    </Td>
+                    <Td align="right">
+                      {product.approvedSellingPrice?.active ? (
+                        <>
+                          <span className="font-medium tabular">{ (product.approvedSellingPrice.amountFils / 100).toFixed(2) }</span>
+                          <span className="block text-[11px] text-muted">AED / {product.approvedSellingPrice.unit}</span>
+                        </>
+                      ) : (
+                        <span className="text-xs text-soft">—</span>
+                      )}
                     </Td>
                     <Td><span className="text-xs text-soft">{product.stocks.map((s) => s.location.code).join(", ") || "—"}</span></Td>
                     <Td>
