@@ -35,6 +35,8 @@ function buildMime(input: {
   subject: string;
   text: string;
   attachments: OutgoingAttachment[];
+  inReplyTo?: string;
+  references?: string;
 }): string {
   const boundary = `mfbmt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   const headers = [
@@ -43,6 +45,8 @@ function buildMime(input: {
     `Subject: ${encodeHeader(input.subject)}`,
     "MIME-Version: 1.0",
   ];
+  if (input.inReplyTo) headers.push(`In-Reply-To: ${encodeHeader(input.inReplyTo)}`);
+  if (input.references) headers.push(`References: ${encodeHeader(input.references)}`);
 
   if (input.attachments.length === 0) {
     return [
@@ -102,6 +106,12 @@ export async function sendEmail(input: {
   subject: string;
   text: string;
   attachments?: OutgoingAttachment[];
+  /** Gmail/Graph thread id to keep the message in the original conversation. */
+  threadId?: string;
+  /** RFC 5322 Message-ID being replied to (for In-Reply-To header). */
+  inReplyTo?: string;
+  /** RFC 5322 References header (space-separated Message-IDs). */
+  references?: string;
 }): Promise<SendEmailResult> {
   // Demo mode is an adapter, not a warning: no provider request is made.
   if (isDemoMode) return { ok: true, simulated: true };
@@ -132,12 +142,16 @@ export async function sendEmail(input: {
           subject: input.subject,
           text: input.text,
           attachments: input.attachments ?? [],
+          inReplyTo: input.inReplyTo,
+          references: input.references,
         }),
       ).toString("base64url");
+      const gmailBody: { raw: string; threadId?: string } = { raw };
+      if (input.threadId) gmailBody.threadId = input.threadId;
       const response = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ raw }),
+        body: JSON.stringify(gmailBody),
       });
       if (!response.ok) {
         const detail = (await response.json().catch(() => ({}))) as { error?: { message?: string } };
@@ -171,6 +185,10 @@ export async function sendEmail(input: {
           subject: input.subject,
           body: { contentType: "Text", content: input.text },
           toRecipients: [{ emailAddress: { address: input.to } }],
+          internetMessageHeaders: [
+            ...(input.inReplyTo ? [{ name: "In-Reply-To", value: input.inReplyTo }] : []),
+            ...(input.references ? [{ name: "References", value: input.references }] : []),
+          ],
           attachments: (input.attachments ?? []).map((attachment) => ({
             "@odata.type": "#microsoft.graph.fileAttachment",
             name: attachment.filename,

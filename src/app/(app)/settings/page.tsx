@@ -36,7 +36,6 @@ import {
 import { saveProfileAction,
   deleteProfileAction,
 } from "@/app/actions/enquiries";
-import { parseJson } from "@/lib/json";
 import { CATEGORIES } from "@/lib/catalog/categories";
 import { storageDriver } from "@/lib/storage";
 import { getOrgLimits } from "@/lib/limits";
@@ -122,14 +121,6 @@ export default async function SettingsPage({
   const ai = aiStatus();
   // Text and image reading are separate capabilities. A stored text completion
   // must not be shown as proof that the model can read a photographed RFQ.
-  const aiCapabilities = parseJson<{ textCapability?: boolean; visionCapability?: boolean; visionModel?: string }>(
-    aiIntegration?.configJson ?? "null",
-    {},
-  );
-  const aiVisionModel = env.AI_VISION_MODEL.trim() || `${ai.model} (AI_VISION_MODEL is blank)`;
-  const aiCapabilityDetail = ai.configured
-    ? ` · text ${aiCapabilities.textCapability === true ? "verified" : "not verified"} · images ${aiCapabilities.visionCapability === true ? `verified with ${aiCapabilities.visionModel ?? aiVisionModel}` : `not verified (${aiVisionModel})`}`
-    : "";
   const waSignup = whatsAppSignupConfig();
   const byKey = new Map(integrations.map((row) => [row.key, row]));
   const microsoftState = microsoftConnectionState(microsoft?.configJson, microsoft?.status);
@@ -161,9 +152,7 @@ export default async function SettingsPage({
       title: "AI reading service",
       description: "Reads product lists from messages and documents and structures them. It never sets prices or approves anything.",
       status: ai.configured ? (aiIntegration?.status ?? "NEEDS_ATTENTION") : "NOT_CONFIGURED",
-      detail: ai.configured
-        ? `${ai.provider} · ${ai.model}${aiCapabilityDetail}${aiIntegration?.lastSuccessAt ? ` · last checked ${timeAgo(aiIntegration.lastSuccessAt, tz)}` : ""}`
-        : (ai.reason ?? "Not configured."),
+      detail: ai.configured ? "Configured." : (ai.reason ?? "Not configured."),
       lastCheckedAt: aiIntegration?.lastCheckedAt,
       lastError: aiIntegration?.lastError,
       setup:
@@ -623,8 +612,6 @@ export default async function SettingsPage({
                 </Badge>
               </div>
               <div className="flex-1 space-y-2 px-4 py-3">
-                <p className="text-xs text-soft">{row.detail}</p>
-                <p className="text-[11px] text-muted">{row.setup}</p>
                 <p className="text-[11px] text-muted">
                   {row.lastCheckedAt ? `Last checked ${timeAgo(row.lastCheckedAt, tz)}.` : "Never tested."}
                 </p>

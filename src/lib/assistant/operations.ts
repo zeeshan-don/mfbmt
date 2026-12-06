@@ -8,6 +8,8 @@ import { isStockStale } from "../inventory/matching";
 import { getIntegrationHealth } from "../integrations/health";
 import { normalizeDomain } from "../sourcing/contacts";
 import { decideApproval } from "../workflow/approvals";
+import { enqueueJob } from "../workflow/jobs";
+import { JOB_TYPES } from "../constants";
 import { generateAndStoreQuotationPdf } from "../workflow/quotations";
 import {
   approveSupplierPurchaseOrder,
@@ -1257,6 +1259,33 @@ export const OPERATION_TOOLS: AssistantTool[] = [
           })),
           timeZone: context.user.organizationTimezone,
         },
+      };
+    },
+  },
+  {
+    name: "learning.drain",
+    title: "Drain the learning queue",
+    description:
+      "Queue the business learning engine to process recorded learning events into knowledge records. Does not approve anything; owner approval still applies.",
+    category: "WRITE",
+    parameters: { type: "object", properties: {} },
+    async execute(_args, context) {
+      const job = await enqueueJob({ type: JOB_TYPES.DRAIN_LEARNING, payload: {}, idempotencyKey: `assistant-learning-drain:${Date.now()}`, maxAttempts: 2 });
+      await writeAudit({
+        actorId: context.user.id,
+        actorLabel: context.user.name,
+        action: "learning.assistant_drained",
+        entityType: "LearningEvent",
+        entityId: "bulk",
+        meta: { jobId: job.id, created: job.created, source: "OWNER_ASSISTANT" },
+      });
+      return {
+        ok: true,
+        summary: job.created
+          ? `Learning drain queued (job ${job.id}).`
+          : `A learning drain is already queued or running (job ${job.id}).`,
+        link: "/learning",
+        data: { jobId: job.id, created: job.created },
       };
     },
   },
