@@ -1580,6 +1580,79 @@ export const ASSISTANT_TOOLS: AssistantTool[] = [
     },
   },
   {
+    name: "enquiries.processAll",
+    title: "Process all pending enquiries into quotations",
+    description:
+      "For every pending enquiry (NEW/READY), prepare a quotation draft using approved pricing and queue sourcing for any unpriced lines. Drafts stay DRAFT/AWAITING_APPROVAL and are never sent by this tool; the owner confirms sending. Returns counts and which enquiries still need sourcing or approval.",
+    category: "WRITE",
+    parameters: {
+      type: "object",
+      properties: {
+        limit: { type: "number", description: "Maximum enquiries to process, 1-50 (default 20)." },
+      },
+    },
+    async execute(args, context) {
+      const limit = Math.min(50, Math.max(1, Math.round(numberArg(args, "limit") ?? 20)));
+      const pending = await db.enquiry.findMany({
+        where: { archivedAt: null, status: { in: ["NEW", "READY", "EXTRACTING"] } },
+        orderBy: { createdAt: "asc" },
+        take: limit,
+        include: { items: true },
+      });
+      if (pending.length === 0) {
+        return { ok: true, summary: "No pending enquiries to process.", link: "/enquiries", data: [] };
+      }
+      const prepared: string[] = [];
+      const sourcingQueued: string[] = [];
+      const failed: Array<{ ref: string; error: string }> = [];
+      for (const enquiry of pending) {
+        if (enquiry.items.length === 0) continue;
+        const result = await createQuotationDraft({
+          enquiryId: enquiry.id,
+          userId: context.user.id,
+          actorLabel: context.user.name,
+        });
+        if (!result.ok) {
+          failed.push({ ref: enquiry.publicRef, error: result.error });
+          continue;
+        }
+        prepared.push(enquiry.publicRef);
+        // queue sourcing for unpriced lines
+        const candidates = enquiry.items.filter(
+          (item) => item.quantityToSource > 0 && ["NOT_STARTED", "FAILED", "NO_RESULTS"].includes(item.sourcingStatus),
+        );
+        for (const item of candidates) {
+          try {
+            await enqueueJob({
+              type: JOB_TYPES.RUN_SOURCING,
+              payload: { enquiryItemId: item.id },
+              idempotencyKey: `assistant-processall:${item.id}:${item.updatedAt.toISOString()}`,
+              maxAttempts: 4,
+            });
+            sourcingQueued.push(enquiry.publicRef);
+          } catch (error) {
+            failed.push({ ref: enquiry.publicRef, error: error instanceof Error ? error.message : "Could not queue sourcing" });
+          }
+        }
+      }
+      const summary =
+        `Processed ${pending.length} pending enquir${pending.length === 1 ? "y" : "ies"}:\n` +
+        `- Drafts prepared: ${prepared.length} (${prepared.join(", ") || "none"})\n` +
+        `- Sourcing queued: ${new Set(sourcingQueued).size} enquir${new Set(sourcingQueued).size === 1 ? "y" : "ies"}\n` +
+        (failed.length ? `- Failed: ${failed.length} (${failed.map((f) => f.ref + ": " + f.error).join("; ")})\n` : "") +
+        `Drafts are awaiting your approval. Confirm sending with quotations.release.`;
+      await writeAudit({
+        actorId: context.user.id,
+        actorLabel: context.user.name,
+        action: "enquiries.process_all",
+        entityType: "Enquiry",
+        entityId: "bulk",
+        meta: { processed: pending.length, prepared: prepared.length, sourcing: new Set(sourcingQueued).size, failed: failed.length },
+      });
+      return { ok: true, summary, link: "/enquiries", data: { prepared, sourcingQueued: [...new Set(sourcingQueued)], failed } };
+    },
+  },
+  {
     name: "priceReplies.list",
     title: "Read WhatsApp/email price replies",
     description:

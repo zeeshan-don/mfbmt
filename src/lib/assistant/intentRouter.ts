@@ -78,6 +78,14 @@ export function resolveIntent(instruction: string): ResolvedIntent | null {
     return { tool: "messages.needsAttention", args: { days, limit: 20 }, reason: "unanswered messages intent" };
   }
 
+  // ── Process all pending enquiries into quotations ────────────────────────
+  if (
+    /\b(enquir|rfq|enquiry|enquiries)\b/i.test(lower) &&
+    /\b(process|quote (them|all|pending)|prepare (quotations?|drafts?)|all pending)\b/i.test(lower)
+  ) {
+    return { tool: "enquiries.processAll", args: { limit: 30 }, reason: "process all pending enquiries intent" };
+  }
+
   // ── Quotations awaiting approval ────────────────────────────────────────
   if (/\bquotation(s)?\b/i.test(lower) && /\b(await|waiting|pending|approval)\b/i.test(lower)) {
     return { tool: "quotations.search", args: { status: "AWAITING_APPROVAL", limit: 30 }, reason: "quotations awaiting approval intent" };

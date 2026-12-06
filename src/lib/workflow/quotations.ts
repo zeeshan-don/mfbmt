@@ -776,10 +776,22 @@ export async function sendApprovedQuotation(input: {
         };
       }
       if (input.channel === "EMAIL") {
+        // Thread the reply to the original customer email when we can resolve it.
+        let threadId: string | undefined;
+        try {
+          const sourceMessage = await db.message.findFirst({
+            where: { enquiryId: quotation.enquiryId },
+            include: { conversation: true },
+          });
+          threadId = sourceMessage?.conversation?.externalId ?? undefined;
+        } catch {
+          threadId = undefined;
+        }
         const sent = await sendEmail({
           to,
           subject,
           text: body,
+          threadId,
           attachments: [{ filename: `${quotation.quoteNumber}.pdf`, content: pdf, contentType: "application/pdf" }],
         });
         if (sent.ok) {

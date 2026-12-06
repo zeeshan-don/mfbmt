@@ -28,6 +28,11 @@ describe("deterministic intent router", () => {
     expect(r2?.args.threshold).toBe(0);
   });
 
+  it("routes process-all and low-stock phrasings", () => {
+    expect(resolveIntent("Check all pending enquiries and quote them")?.tool).toBe("enquiries.processAll");
+    expect(resolveIntent("Process pending enquiries and prepare quotations")?.tool).toBe("enquiries.processAll");
+  });
+
   it("routes enquiries, quotations, messages and jobs", () => {
     expect(resolveIntent("Show today's pending enquiries")?.tool).toBe("enquiries.search");
     expect(resolveIntent("Find quotations awaiting approval")?.tool).toBe("quotations.search");
