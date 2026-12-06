@@ -22,8 +22,10 @@ import { whatsappDigits, whatsappPeerKey } from "./whatsAppHistory";
 export const PRICE_REPLY_SETTING = "pricing.whatsapp.replyMode";
 type Mode = "OFF" | "DRAFT" | "AUTO";
 export async function priceReplyMode(): Promise<Mode> {
-  const mode = await getSettingJson<unknown>(PRICE_REPLY_SETTING, "OFF");
-  return mode === "AUTO" || mode === "DRAFT" ? mode : "OFF";
+  const mode = await getSettingJson<unknown>(PRICE_REPLY_SETTING, "DRAFT");
+  if (mode === "OFF") return "OFF";
+  if (mode === "AUTO") return "AUTO";
+  return "DRAFT";
 }
 const WINDOW_MS = 24 * 60 * 60 * 1_000;
 const AUTO_WAIT_MS = 60_000;
