@@ -1,10 +1,12 @@
 import { db } from "../db";
 import { getTenantId } from "../tenant";
 import { whatsappDigits, whatsappPeerKey } from "./whatsAppHistory";
+import { extractPriceFromText } from "../sourcing/extract";
 
 export type CustomerPriceHistorySource =
   | "APPROVED_SELLING_PRICE"
   | "WHATSAPP_PRICE_OBSERVATION"
+  | "EMAIL_PRICE_OBSERVATION"
   | "KNOWLEDGE_RECORD";
 
 export type CustomerPriceHistoryRecord = {
@@ -247,6 +249,113 @@ export async function getRelevantCustomerPriceHistory(input: unknown = {}, ...re
     } catch {
       // Historical retrieval must never throw into the live reply path.
     }
+  }
+
+  // Email price observations: scan stored inbound/outbound email messages
+  // involving this customer for prior quoted prices. Context only; never a
+  // current price. Best-effort and bounded to recent mail.
+  try {
+    // Resolve customer email addresses for matching.
+    const customerEmails = new Set<string>();
+    if (customerId) {
+      try {
+        const customer = await db.customer.findFirst({
+          where: { id: customerId },
+          select: { email: true, contacts: { select: { email: true } } },
+        });
+        if (customer?.email) customerEmails.add(customer.email.toLowerCase());
+        for (const c of customer?.contacts ?? []) if (c.email) customerEmails.add(c.email.toLowerCase());
+      } catch { /* ignore */ }
+    }
+    if (customerPhone) {
+      try {
+        const customers = await db.customer.findMany({
+          where: { organizationId, phone: customerPhone },
+          select: { email: true, contacts: { select: { email: true } } },
+          take: 3,
+        });
+        for (const c of customers) {
+          if (c.email) customerEmails.add(c.email.toLowerCase());
+          for (const cc of c.contacts) if (cc.email) customerEmails.add(cc.email.toLowerCase());
+        }
+      } catch { /* ignore */ }
+    }
+
+    const productTokens = (requestedProduct ?? productText ?? "")
+      .toLowerCase()
+      .split(/[^a-z0-9.]+/)
+      .filter((t) => t.length >= 3);
+
+    if (customerEmails.size === 0) {
+      // No customer email to match against; skip email scanning to avoid noise.
+    } else {
+    const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+    const emailMessages = await db.message.findMany({
+      where: {
+        organizationId,
+        channel: "EMAIL",
+        bodyRetained: true,
+        body: { not: null },
+        receivedAt: { gte: ninetyDaysAgo },
+      },
+      select: { id: true, fromAddress: true, toAddress: true, body: true, receivedAt: true, direction: true, subject: true },
+      orderBy: { receivedAt: "desc" },
+      take: 100,
+    });
+
+    const filtered = emailMessages.filter((msg) => {
+      const from = (msg.fromAddress ?? "").toLowerCase();
+      const to = (msg.toAddress ?? "").toLowerCase();
+      const involvesCustomer = [...customerEmails].some((e) => from.includes(e) || to.includes(e));
+      if (!involvesCustomer) return false;
+      if (productTokens.length === 0) return true;
+      const body = (msg.body ?? "").toLowerCase();
+      const subj = (msg.subject ?? "").toLowerCase();
+      return productTokens.some((t) => body.includes(t) || subj.includes(t));
+    });
+
+    for (const msg of filtered.slice(0, 20)) {
+      const body = msg.body ?? "";
+      if (productTokens.length > 0 && !productTokens.some((t) => body.toLowerCase().includes(t))) {
+        // Still allow if subject contains token.
+        const subj = (msg.subject ?? "").toLowerCase();
+        if (!productTokens.some((t) => subj.includes(t))) continue;
+      }
+      const extracted = extractPriceFromText(body);
+      if (extracted.unitPrice == null) continue;
+      const currency = extracted.currency ?? "AED";
+      const amountFils = Math.round(extracted.unitPrice * 100);
+      const directionLabel = msg.direction === "OUTBOUND" ? "sent" : "received";
+      records.push({
+        id: `email:${msg.id}`,
+        organizationId,
+        source: "EMAIL_PRICE_OBSERVATION",
+        customerId,
+        customerKey,
+        peerKey,
+        productId: null,
+        sku: null,
+        productName: productText ?? null,
+        approved: false,
+        approvalStatus: "CONTEXT",
+        canBeCurrentPrice: false,
+        applicable: false,
+        priceText: extracted.priceText ?? `${currency} ${extracted.unitPrice}`,
+        amountFils,
+        currency,
+        unit: null,
+        quantity: null,
+        quantityLimit: null,
+        observedAt: msg.receivedAt,
+        validUntil: null,
+        rank: 7,
+        matchType: productTokens.length > 0 ? "FUZZY" : "CONTEXT",
+        evidence: `Email ${directionLabel} ${msg.receivedAt.toISOString().slice(0, 10)}: ${(msg.subject ?? "").slice(0, 80)}`,
+      });
+    }
+    }
+  } catch {
+    // Best-effort only.
   }
 
   // Optional approved knowledge records for customer-specific terms.
