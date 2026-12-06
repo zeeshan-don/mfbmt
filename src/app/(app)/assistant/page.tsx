@@ -161,7 +161,7 @@ export default async function AssistantPage({
                 <p className="mx-auto mt-3 flex max-w-md items-start justify-center gap-1.5 text-center text-[11px] leading-relaxed text-warn">
                   <AlertCircle size={12} aria-hidden className="mt-0.5 shrink-0" />
                   <span>
-                    The planner isn&apos;t connected. Add a provider in Settings to run
+                    The planner isn&apos;t connected. Configure AI to run
                     instructions.
                   </span>
                 </p>
@@ -175,7 +175,7 @@ export default async function AssistantPage({
 
             {ai.configured ? (
               <p className="mx-auto mt-10 max-w-lg text-center text-[10px] leading-relaxed text-muted/80">
-                Planner {ai.model} · owner-authorized · tenant scoped
+                Owner-authorized · tenant scoped
               </p>
             ) : null}
           </section>
@@ -311,8 +311,8 @@ export default async function AssistantPage({
                   ) : (
                     <p className="mt-2 flex items-center gap-1.5 text-[10px] text-warn">
                       <AlertCircle size={11} aria-hidden />
-                      The planner isn&apos;t connected, so instructions cannot run. Add a provider in
-                      Settings.
+                      The planner isn&apos;t connected, so instructions cannot run. Configure AI
+                      to enable it.
                     </p>
                   )}
                 </div>
