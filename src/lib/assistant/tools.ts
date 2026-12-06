@@ -741,46 +741,113 @@ export const ASSISTANT_TOOLS: AssistantTool[] = [
     parameters: {
       type: "object",
       properties: {
-        threshold: { type: "number", description: "Available quantity threshold (default 10)." },
-        limit: { type: "number", description: "Maximum products, 1-100 (default 40)." },
+        threshold: { type: "number", description: "Available quantity threshold (default 10). Products/warehouses at or below this value are listed." },
+        limit: { type: "number", description: "Maximum product/warehouse rows, 1-200 (default 100)." },
+        includeUnknown: { type: "boolean", description: "Include products that have no recorded stock rows (unknown stock)." },
+        onlyUnknown: { type: "boolean", description: "List only products with no recorded stock rows (unknown stock)." },
       },
     },
     async execute(args) {
       const threshold = Math.max(0, numberArg(args, "threshold") ?? 10);
-      const limit = Math.min(100, Math.max(1, Math.round(numberArg(args, "limit") ?? 40)));
+      const limit = Math.min(200, Math.max(1, Math.round(numberArg(args, "limit") ?? 100)));
+      const includeUnknown = Boolean(args && (args as Record<string, unknown>).includeUnknown);
+      const onlyUnknown = Boolean(args && (args as Record<string, unknown>).onlyUnknown);
       const products = await db.product.findMany({
-        include: { stocks: true },
+        include: { stocks: { include: { location: true } } },
         orderBy: { name: "asc" },
-        take: 2000,
+        take: 5000,
       });
-      const rows = products
-        .map((product) => ({ product, ...stockState(product) }))
-        .filter((row) => row.available <= threshold)
-        .sort((a, b) => a.available - b.available)
-        .slice(0, limit)
-        .map((row) => ({
-          id: row.product.id,
-          sku: row.product.sku,
-          name: row.product.name,
-          unit: row.product.unit,
-          available: row.available,
-          stale: row.stale,
-        }));
-      if (rows.length === 0) {
-        return {
-          ok: true,
-          summary: `No product is at or below ${threshold} available.`,
-          link: "/inventory",
-          data: [],
-        };
+      type Row = {
+        productId: string;
+        sku: string;
+        name: string;
+        specs: string;
+        unit: string;
+        warehouse: string;
+        warehouseCode: string | null;
+        quantity: number | null;
+        threshold: number;
+        status: "ZERO" | "LOW" | "UNKNOWN" | "STALE";
+        stale: boolean;
+      };
+      const rows: Row[] = [];
+      let zeroProducts = 0;
+      let unknownProducts = 0;
+      const warehouses = new Set<string>();
+      const affectedProducts = new Set<string>();
+      for (const product of products) {
+        const specs = product.specs && product.specs !== "{}" ? product.specs : "";
+        if (product.stocks.length === 0) {
+          // No recorded stock row: inventory is unknown, not zero.
+          unknownProducts += 1;
+          if (onlyUnknown || includeUnknown) {
+            rows.push({
+              productId: product.id,
+              sku: product.sku,
+              name: product.name,
+              specs,
+              unit: product.unit,
+              warehouse: "(no location recorded)",
+              warehouseCode: null,
+              quantity: null,
+              threshold,
+              status: "UNKNOWN",
+              stale: true,
+            });
+            affectedProducts.add(product.id);
+          }
+          continue;
+        }
+        let productIsZero = true;
+        for (const stock of product.stocks) {
+          const available = availableQuantity(stock.quantityOnHand, stock.quantityReserved);
+          const stale = isStockStale(stock.lastUpdatedAt);
+          if (available > 0) productIsZero = false;
+          if (available <= threshold) {
+            rows.push({
+              productId: product.id,
+              sku: product.sku,
+              name: product.name,
+              specs,
+              unit: product.unit,
+              warehouse: stock.location?.name ?? "Unknown location",
+              warehouseCode: stock.location?.code ?? null,
+              quantity: available,
+              threshold,
+              status: available === 0 ? "ZERO" : stale ? "STALE" : "LOW",
+              stale,
+            });
+            affectedProducts.add(product.id);
+            warehouses.add(stock.location?.name ?? "Unknown location");
+          }
+        }
+        if (productIsZero && product.stocks.length > 0) zeroProducts += 1;
       }
+      // Filter by onlyUnknown already handled by not pushing others; but if onlyUnknown, drop low rows.
+      const filtered = onlyUnknown ? rows.filter((r) => r.status === "UNKNOWN") : rows;
+      const sorted = filtered
+        .sort((a, b) => (a.quantity ?? -1) - (b.quantity ?? -1))
+        .slice(0, limit);
+      if (sorted.length === 0) {
+        const msg = onlyUnknown
+          ? "No product has missing stock information."
+          : `No product/warehouse combination is at or below ${threshold} available.`;
+        return { ok: true, summary: msg, link: "/inventory", data: [] };
+      }
+      const lines = sorted.map((r) => {
+        const qty = r.quantity == null ? "unknown" : formatQty(r.quantity, r.unit);
+        const loc = r.warehouseCode ? `${r.warehouse} (${r.warehouseCode})` : r.warehouse;
+        return `${r.name} (${r.sku}) — ${loc} — ${qty}${r.stale ? " — stock not verified recently" : ""} [${r.status}]`;
+      });
+      const summary =
+        `${sorted.length} product/warehouse row${sorted.length === 1 ? "" : "s"} at or below ${threshold} (or unknown):\n` +
+        lines.join("\n") +
+        `\n\nSummary: ${affectedProducts.size} affected product(s), ${warehouses.size} affected warehouse(s), ${zeroProducts} zero-stock product(s), ${unknownProducts} unknown-stock product(s).`;
       return {
         ok: true,
-        summary: `${rows.length} product${rows.length === 1 ? "" : "s"} at or below ${threshold} available:\n${rows
-          .map((row) => `${row.name} (${row.sku}) — ${formatQty(row.available, row.unit)}`)
-          .join("\n")}`,
+        summary,
         link: "/inventory",
-        data: rows,
+        data: sorted,
       };
     },
   },

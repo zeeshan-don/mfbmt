@@ -11,6 +11,7 @@ import {
   validateToolArguments,
 } from "./tools";
 import { assistantPlanSchema } from "./plan";
+import { resolveIntent } from "./intentRouter";
 
 export { assistantPlanSchema } from "./plan";
 export type { AssistantPlan } from "./plan";
@@ -136,7 +137,7 @@ function failureReply(steps: AssistantStep[], error: string, budgetBlocked = fal
 
 function fallbackReply(steps: AssistantStep[]): string {
   if (steps.length === 0) {
-    return "I couldn't turn that into a business action, so no data was read or changed. Try a more specific instruction, such as an enquiry reference, customer name, status, or one of the suggested prompts.";
+    return "I couldn't map that to a supported operation. Could you rephrase, or name the record (enquiry reference, customer, product/SKU) you want me to act on?";
   }
   const executed = steps.filter((step) => step.status === "EXECUTED");
   const failed = steps.filter((step) => step.status === "FAILED");
@@ -237,6 +238,16 @@ export async function runAssistantTurn(input: {
     let reply: string | null = null;
 
     for (let planningStep = 0; planningStep < MAX_PLANNING_STEPS; planningStep += 1) {
+      // Deterministic intent router: handle obvious read-only requests without
+      // an AI call. Only on the first step, before any tool has run.
+      let routedPlan: { message: string | null; actions: Array<{ tool: string; args: Record<string, unknown> }>; done: boolean } | null = null;
+      if (planningStep === 0 && steps.length === 0) {
+        const routed = resolveIntent(instruction);
+        if (routed) {
+          routedPlan = { message: null, actions: [{ tool: routed.tool, args: routed.args }], done: false };
+        }
+      }
+
       const userPrompt = [
         historyText(history),
         "",
@@ -250,31 +261,35 @@ export async function runAssistantTurn(input: {
         "Return JSON only, as one object matching the required schema: {\"message\":string|null,\"actions\":[{\"tool\":string,\"args\":object}],\"done\":boolean}.",
       ].join("\n");
 
-      const planned = await completeForCapability(
-        "reasoning",
-        {
-          system: systemPrompt(input.user),
-          user: userPrompt,
-          maxTokens: 2500,
-          temperature: 0.1,
-          timeoutMs: 60_000,
-          jobType: "assistant.planning",
-          traceId: turnTraceId,
-        },
-        assistantPlanSchema,
-      );
-
-      if (!planned.ok) {
-        reply = failureReply(
-          steps,
-          planned.error,
-          Boolean(planned.budgetBlocked),
-          Boolean(planned.notConfigured),
+      let plan: { message: string | null; actions: Array<{ tool: string; args: Record<string, unknown> }>; done: boolean };
+      if (routedPlan) {
+        plan = routedPlan;
+      } else {
+        const planned = await completeForCapability(
+          "reasoning",
+          {
+            system: systemPrompt(input.user),
+            user: userPrompt,
+            maxTokens: 2500,
+            temperature: 0.1,
+            timeoutMs: 60_000,
+            jobType: "assistant.planning",
+            traceId: turnTraceId,
+          },
+          assistantPlanSchema,
         );
-        break;
-      }
 
-      const plan = planned.data;
+        if (!planned.ok) {
+          reply = failureReply(
+            steps,
+            planned.error,
+            Boolean(planned.budgetBlocked),
+            Boolean(planned.notConfigured),
+          );
+          break;
+        }
+        plan = planned.data;
+      }
       if (plan.actions.length === 0) {
         reply = (plan.message ?? "").trim() || fallbackReply(steps);
         break;
