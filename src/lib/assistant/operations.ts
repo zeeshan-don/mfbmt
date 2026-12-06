@@ -1393,7 +1393,7 @@ export const OPERATION_TOOLS: AssistantTool[] = [
     async execute(args) {
       const limit = Math.min(50, Math.max(1, Math.round(numberArg(args, "limit") ?? 20)));
       const orders = await db.purchaseOrder.findMany({
-        where: { status: { in: ["SENT", "ACKNOWLEDGED", "PARTIALLY_RECEIVED", "ACKNOWLEDGEMENT_RECEIVED"] } },
+        where: { status: { in: ["SENT", "ACKNOWLEDGED", "PARTIALLY_ACKNOWLEDGED", "PARTIALLY_RECEIVED"] } },
         orderBy: { createdAt: "desc" },
         take: limit,
         include: {
@@ -1584,7 +1584,7 @@ export const OPERATION_TOOLS: AssistantTool[] = [
           website: s.website,
           domain: s.domain,
           status: s.status,
-          verified: Boolean(s.email),
+          verified: s.identityStatus === "VERIFIED" || s.identityStatus === "CONTACT_CONFIRMED",
         })),
       };
     },
