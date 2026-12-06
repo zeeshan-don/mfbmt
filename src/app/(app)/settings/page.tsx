@@ -3,7 +3,6 @@ import { db } from "@/lib/db";
 import { getCurrentOrganization } from "@/lib/organization";
 import { requireOwner } from "@/lib/auth";
 import { env, integrationEnv, whatsAppSignupConfig, MAX_UPLOAD_MB } from "@/lib/env";
-import { aiStatus } from "@/lib/ai/provider";
 import { getWhatsAppConnection } from "@/lib/integrations/whatsapp";
 import { emailSyncState } from "@/lib/email/sync";
 import { microsoftConnectionState } from "@/lib/email/oauth";
@@ -93,7 +92,6 @@ export default async function SettingsPage({
     microsoft,
     whatsapp,
     storage,
-    aiIntegration,
     webIntegration,
     limits,
     researchBudget,
@@ -109,7 +107,6 @@ export default async function SettingsPage({
       db.integration.findFirst({ where: { key: "MICROSOFT365" } }),
       getWhatsAppConnection(),
       db.integration.findFirst({ where: { key: "STORAGE" } }),
-      db.integration.findFirst({ where: { key: "AI_PROVIDER" } }),
       db.integration.findFirst({ where: { key: "WEB_SEARCH" } }),
       getOrgLimits(),
       db.researchBudgetPolicy.findFirst(),
@@ -118,7 +115,6 @@ export default async function SettingsPage({
       db.customer.findMany({ where: { organizationId: orgId }, orderBy: { name: "asc" } }),
         ]);
 
-  const ai = aiStatus();
   // Text and image reading are separate capabilities. A stored text completion
   // must not be shown as proof that the model can read a photographed RFQ.
   const waSignup = whatsAppSignupConfig();
@@ -147,17 +143,6 @@ export default async function SettingsPage({
   ]);
 
   const rows: IntegrationRow[] = [
-    {
-      key: "AI_PROVIDER",
-      title: "AI reading service",
-      description: "Reads product lists from messages and documents and structures them. It never sets prices or approves anything.",
-      status: ai.configured ? (aiIntegration?.status ?? "NEEDS_ATTENTION") : "NOT_CONFIGURED",
-      detail: ai.configured ? "Configured." : (ai.reason ?? "Not configured."),
-      lastCheckedAt: aiIntegration?.lastCheckedAt,
-      lastError: aiIntegration?.lastError,
-      setup:
-        "Set AI_PROVIDER, AI_API_KEY and AI_MODEL in .env. Without it, requests are read with the built-in parser and flagged for review.",
-    },
     {
       key: "WEB_SEARCH",
       title: "Web search",

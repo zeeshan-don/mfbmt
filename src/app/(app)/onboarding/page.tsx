@@ -103,7 +103,7 @@ export default async function OnboardingPage({
       done: Boolean(aiState.configured && ai?.status === "CONNECTED"),
       status: aiState.configured ? (ai?.status === "CONNECTED" ? "CONNECTED" : "NEEDS_ATTENTION") : "NOT_CONFIGURED",
       detail: aiState.configured
-        ? `${aiState.provider} · text ${aiState.model} · images ${env.AI_VISION_MODEL.trim() || `${aiState.model} (AI_VISION_MODEL is blank)`}${ai?.lastSuccessAt ? ` · last verified ${formatDateTime(ai.lastSuccessAt, org?.timezone)}` : " · not tested yet"}. Image reading is verified only by a vision check; text reading never proves it. It never invents quantities, specifications or prices.`
+        ? `Configured. Image reading is verified only by a vision check; text reading never proves it. It never invents quantities, specifications or prices.`
         : `${aiState.reason ?? "Not configured."} Requests are read with the built-in parser and flagged for review.`,
       href: "/settings#integrations",
       action: "Configure AI",
