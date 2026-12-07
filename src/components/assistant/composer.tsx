@@ -15,6 +15,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { sendAssistantMessageAction } from "@/app/actions/assistant";
+import { AssistantThinkingLoader } from "./thinking-loader";
 
 type ComposerVariant = "landing" | "conversation";
 
@@ -76,6 +77,7 @@ export function AssistantComposer({
             : "assistant-composer assistant-composer--compact relative"
         }
       >
+        <AssistantThinkingLoader />
         <label htmlFor={id} className="sr-only">
           Instruction
         </label>
