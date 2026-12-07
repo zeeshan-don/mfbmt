@@ -162,7 +162,7 @@ async function previousQuotationPrice(
     let best: { amountFils: number; createdAt: Date; quoteNumber: string; status: string; validityDate: Date | null } | null = null;
     for (const q of quotations) {
       for (const item of q.items) {
-        if (item.unitPrice == null) continue;
+        if (item.unitPrice == null || item.unitPrice <= 0) continue;
         if (normalizeUnit(item.unit) !== unit) continue;
         const itemTokens = searchTokens(item.description);
         const overlap = tokenOverlap(productTokens, itemTokens);

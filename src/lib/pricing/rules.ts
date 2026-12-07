@@ -39,12 +39,17 @@ export function sellingPriceFromCost(
   rule: PricingRuleLike | null,
   manualPrice?: number | null,
 ): number | null {
-  if (manualPrice != null && Number.isFinite(manualPrice) && manualPrice >= 0) return round2(manualPrice);
+  if (manualPrice != null) {
+    if (!Number.isFinite(manualPrice) || manualPrice <= 0) return null;
+    return round2(manualPrice);
+  }
   if (cost == null || !Number.isFinite(cost)) return null;
   if (!rule) return null;
-  if (rule.type === "PERCENT_MARKUP") return round2(cost * (1 + rule.value / 100));
-  if (rule.type === "FIXED_MARKUP") return round2(cost + rule.value);
-  return null; // MANUAL rules require an explicit price
+  let price: number | null = null;
+  if (rule.type === "PERCENT_MARKUP") price = round2(cost * (1 + rule.value / 100));
+  else if (rule.type === "FIXED_MARKUP") price = round2(cost + rule.value);
+  if (price == null || !Number.isFinite(price) || price <= 0) return null;
+  return price; // MANUAL rules require an explicit price
 }
 
 export function marginPct(cost: number | null, price: number | null): number | null {

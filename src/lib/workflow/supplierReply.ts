@@ -990,7 +990,7 @@ async function materializeOffer(input: {
       supplierName: quote.supplier.name,
       productTitle: (terms.description ?? quote.enquiryItem.description).slice(0, 300),
       matchStatus: match.status,
-      unitPrice: terms.unitPrice,
+      unitPrice: terms.unitPrice != null && terms.unitPrice > 0 ? terms.unitPrice : null,
       currency: terms.currency,
       quantityAvailable: terms.quantityAvailable,
       moq: terms.moq,
@@ -1065,7 +1065,7 @@ async function materializeOffer(input: {
       offerId: offer.id,
       supplierQuoteId: quote.id,
       matchStatus: match.status,
-      unitPrice: terms.unitPrice,
+      unitPrice: terms.unitPrice != null && terms.unitPrice > 0 ? terms.unitPrice : null,
       currency: terms.currency,
     },
   });
@@ -1985,7 +1985,7 @@ export async function enrichSupplierReplyAi(replyId: string): Promise<{
     await db.supplierOffer.update({
       where: { id: offerId },
       data: {
-        unitPrice: offer.unitPrice ?? aiMerge.terms.unitPrice,
+        unitPrice: offer.unitPrice != null && offer.unitPrice > 0 ? offer.unitPrice : aiMerge.terms.unitPrice != null && aiMerge.terms.unitPrice > 0 ? aiMerge.terms.unitPrice : null,
         currency: offer.currency ?? aiMerge.terms.currency,
         quantityAvailable: offer.quantityAvailable ?? aiMerge.terms.quantityAvailable,
         moq: offer.moq ?? aiMerge.terms.moq,

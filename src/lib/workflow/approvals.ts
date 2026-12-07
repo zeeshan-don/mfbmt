@@ -153,7 +153,7 @@ export async function decideApproval(input: {
           });
         }
       }
-      const unpriced = quotation.items.filter((item) => item.unitPrice == null);
+      const unpriced = quotation.items.filter((item) => item.unitPrice == null || item.unitPrice <= 0);
       if (unpriced.length > 0 && !input.reason?.trim()) {
         return {
           ok: false,

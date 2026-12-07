@@ -159,7 +159,7 @@ export async function createQuotationDraft(input: {
 
     const rule = resolvePricingRule(rules, item.category, customer?.tier ?? "STANDARD");
     const price = sellingPriceFromCost(unitCost, rule, null);
-    if (price == null) unpriced.push(item.description);
+    if (price == null || price <= 0) unpriced.push(item.description);
 
     lineDrafts.push({
       enquiryItemId: item.id,
@@ -177,9 +177,9 @@ export async function createQuotationDraft(input: {
       quantity,
       unit: item.unit,
       costPrice: unitCost,
-      unitPrice: price,
-      lineTotal: price != null ? round2(price * quantity) : null,
-      priceStatus: price != null ? "PRICED" : "UNPRICED",
+      unitPrice: price != null && price > 0 ? price : null,
+      lineTotal: price != null && price > 0 ? round2(price * quantity) : null,
+      priceStatus: price != null && price > 0 ? "PRICED" : "UNPRICED",
       costStatus,
       pricingSource: price != null ? "RULE" : null,
       stockQuantity,
@@ -464,8 +464,8 @@ export async function updateQuotationLinePrice(input: {
   if (!line) return { ok: false, error: "Quotation line not found." };
 
   const price = input.unitPrice;
-  if (price != null && (!Number.isFinite(price) || price < 0)) {
-    return { ok: false, error: "Enter a valid price." };
+  if (price != null && (!Number.isFinite(price) || price <= 0)) {
+    return { ok: false, error: "Enter a price greater than zero." };
   }
 
   const isOverride = line.unitPrice != null || price == null;
@@ -479,7 +479,7 @@ export async function updateQuotationLinePrice(input: {
     data: {
       unitPrice: price,
       lineTotal,
-      priceStatus: price != null ? "PRICED" : "UNPRICED",
+      priceStatus: price != null && price > 0 ? "PRICED" : "UNPRICED",
       pricingSource: price != null ? "OWNER_OVERRIDE" : null,
       overrideReason: input.reason?.trim() ?? null,
       overrideById: input.userId,
@@ -519,7 +519,7 @@ export function lineEconomics(line: {
     costKnown: line.costPrice != null,
     marginPct: marginPct(line.costPrice, line.unitPrice),
     lineTotal: line.lineTotal,
-    priced: line.unitPrice != null,
+    priced: line.unitPrice != null && line.unitPrice > 0,
   };
 }
 
@@ -529,7 +529,7 @@ export async function quotationPricingState(quotationId: string) {
     include: { items: true },
   });
   if (!quotation) return null;
-  const unpriced = quotation.items.filter((item) => item.unitPrice == null);
+  const unpriced = quotation.items.filter((item) => item.unitPrice == null || item.unitPrice <= 0);
   return {
     quotation,
     unpriced,
@@ -547,10 +547,10 @@ export async function generateAndStoreQuotationPdf(
     include: { items: true, enquiry: true },
   });
   if (!quotation) return { ok: false, error: "Quotation not found." };
-  if (quotation.items.some((item) => item.unitPrice == null)) {
+  if (quotation.items.some((item) => item.unitPrice == null || item.unitPrice <= 0)) {
     return {
       ok: false,
-      error: "This quotation still has unpriced lines. Price every line before creating the customer PDF.",
+      error: "This quotation still has unpriced or zero-priced lines. Price every line before creating the customer PDF.",
     };
   }
   if (quotation.status === "DRAFT" || quotation.status === "AWAITING_APPROVAL") {
@@ -650,8 +650,8 @@ export async function sendApprovedQuotation(input: {
   if (quotation.status !== "APPROVED") {
     return { ok: false, error: "The quotation must be approved before it can be released." };
   }
-  if (quotation.items.some((item) => item.unitPrice == null)) {
-    return { ok: false, error: "This quotation has unpriced lines and cannot be released." };
+  if (quotation.items.some((item) => item.unitPrice == null || item.unitPrice <= 0)) {
+    return { ok: false, error: "This quotation has unpriced or zero-priced lines and cannot be released." };
   }
   const org = await db.organization.findUnique({ where: { id: quotation.organizationId } });
   const floorProblem = marginFloorProblem({ quotation, minMarginPct: org?.minMarginPct ?? 0, exceptionReason: quotation.marginExceptionReason });

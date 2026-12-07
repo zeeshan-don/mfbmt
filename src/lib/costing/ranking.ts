@@ -48,7 +48,7 @@ export function evaluateOffer(offer: RankableOffer, input: RankInput): Evaluatio
   else blockers.push("This offer does not match the requested specification.");
 
   if (offer.supplierStatus === "BLOCKED") blockers.push("Supplier is blocked.");
-  if (offer.unitPrice == null) blockers.push("No price is published or confirmed.");
+  if (offer.unitPrice == null || offer.unitPrice <= 0) blockers.push("No price is published or confirmed.");
   if (!offer.landed.currencyKnown) blockers.push("The offer does not state a currency.");
 
   if (offer.quantityAvailable != null && offer.quantityAvailable < input.requiredQuantity) {

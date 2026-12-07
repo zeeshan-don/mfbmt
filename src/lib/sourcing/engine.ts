@@ -465,7 +465,7 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
 
     if (match.status === "NO_MATCH") continue;
 
-    const status = candidate.unitPrice == null
+    const status = candidate.unitPrice == null || candidate.unitPrice <= 0
       ? "LEAD"
       : match.status === "EXACT" || match.status === "EQUIVALENT"
         ? "VERIFIED"
@@ -481,7 +481,7 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
         searchResultId: result.id,
         productTitle: candidate.title.slice(0, 300),
         matchStatus: match.status,
-        unitPrice: candidate.unitPrice ?? null,
+        unitPrice: candidate.unitPrice != null && candidate.unitPrice > 0 ? candidate.unitPrice : null,
         currency: candidate.currency ?? null,
         quantityAvailable: null,
         moq: candidate.moq ?? null,
@@ -765,7 +765,7 @@ export async function promoteResearchCandidatesToItem(
         isDemo: false,
       },
     });
-    const status = candidate.unitPrice == null
+    const status = candidate.unitPrice == null || candidate.unitPrice <= 0
       ? "LEAD"
       : matchStatus === "EXACT" || matchStatus === "EQUIVALENT"
         ? "VERIFIED"
@@ -781,7 +781,7 @@ export async function promoteResearchCandidatesToItem(
         searchResultId: result.id,
         productTitle: candidate.title.slice(0, 300),
         matchStatus,
-        unitPrice: candidate.unitPrice,
+        unitPrice: candidate.unitPrice != null && candidate.unitPrice > 0 ? candidate.unitPrice : null,
         currency: candidate.currency ?? null,
         quantityAvailable: null,
         moq: candidate.moq ?? null,
