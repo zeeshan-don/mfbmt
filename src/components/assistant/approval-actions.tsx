@@ -1,8 +1,9 @@
 "use client";
 
 import { useFormStatus } from "react-dom";
-import { Check, Loader2, X } from "lucide-react";
+import { Check, X } from "lucide-react";
 import { Button } from "@/components/ui";
+import { HexNutSpinner } from "./thinking-loader";
 import {
   cancelAssistantActionAction,
   confirmAssistantActionAction,
@@ -19,7 +20,7 @@ function ConfirmButton() {
       disabled={pending}
     >
       {pending ? (
-        <Loader2 size={14} className="animate-spin" aria-hidden />
+        <HexNutSpinner label="Running" />
       ) : (
         <Check size={14} aria-hidden />
       )}
@@ -33,7 +34,7 @@ function CancelButton() {
   return (
     <Button type="submit" size="sm" variant="ghost" disabled={pending}>
       {pending ? (
-        <Loader2 size={14} className="animate-spin" aria-hidden />
+        <HexNutSpinner label="Cancelling" />
       ) : (
         <X size={14} aria-hidden />
       )}

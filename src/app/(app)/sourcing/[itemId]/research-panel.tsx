@@ -14,6 +14,7 @@ import {
 import type { CoverageEntry } from "@/lib/sourcing/types";
 import type { ResearchQualification } from "@/lib/validation/research";
 import { ExternalLink, FlaskConical, GitBranch, Globe2 } from "lucide-react";
+import { FastenerAssembly } from "@/components/assistant/thinking-loader";
 
 const STATUS_LABEL: Record<string, string> = {
   QUEUED: "Waiting to start",
@@ -95,12 +96,19 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone, showAll }: 
           </p>
         </div>
       ) : (
-        <div className="space-y-4 px-4 py-4">
+        <div className="space-y-4 px-4 py-4" aria-busy={active}>
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <Badge tone={statusTone(run.status)} dot>{STATUS_LABEL[run.status] ?? run.status}</Badge>
                 <Badge tone="neutral">Round {run.iteration || 0}</Badge>
+                {active ? (
+                  <FastenerAssembly
+                    stage={run.status}
+                    className="fastener-assembly--inline"
+                    aria-label="Supplier research in progress"
+                  />
+                ) : null}
                 <span className="text-[11px] text-muted">Started {timeAgo(run.startedAt, timeZone)}</span>
               </div>
               <p className="mt-1 text-xs text-soft">
@@ -110,14 +118,22 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone, showAll }: 
                 {summary.compatible ?? 0} compatible · {summary.possible ?? 0} possible ·{" "}
                 {summary.unverified ?? 0} unverified.
               </p>
-              <p className="mt-1 text-[11px] text-muted">
-                {run.searchRequests} search request{run.searchRequests === 1 ? "" : "s"} · {run.pageFetches} page
-                {run.pageFetches === 1 ? "" : "s"} read · {run.documentsProcessed} document
-                {run.documentsProcessed === 1 ? "" : "s"} · {run.aiCalls} AI reading call
-                {run.aiCalls === 1 ? "" : "s"} · reserved {formatMoney(Number(run.reservedCostAed), "AED")} · estimated{" "}
-                {formatMoney(Number(run.estimatedCostAed), "AED")} · actual {formatMoney(Number(run.actualCostAed), "AED")}
-                {run.budgetAed != null ? ` (per-run limit ${formatMoney(run.budgetAed, "AED")})` : ""}.
-              </p>
+              {isOwner ? (
+                <p className="mt-1 text-[11px] text-muted">
+                  {run.searchRequests} search request{run.searchRequests === 1 ? "" : "s"} · {run.pageFetches} page
+                  {run.pageFetches === 1 ? "" : "s"} read · {run.documentsProcessed} document
+                  {run.documentsProcessed === 1 ? "" : "s"} · {run.aiCalls} AI reading call
+                  {run.aiCalls === 1 ? "" : "s"} · reserved {formatMoney(Number(run.reservedCostAed), "AED")} · estimated{" "}
+                  {formatMoney(Number(run.estimatedCostAed), "AED")} · actual {formatMoney(Number(run.actualCostAed), "AED")}
+                  {run.budgetAed != null ? ` (per-run limit ${formatMoney(run.budgetAed, "AED")})` : ""}.
+                </p>
+              ) : (
+                <p className="mt-1 text-[11px] text-muted">
+                  {run.searchRequests} search request{run.searchRequests === 1 ? "" : "s"} · {run.pageFetches} page
+                  {run.pageFetches === 1 ? "" : "s"} read · {run.documentsProcessed} document
+                  {run.documentsProcessed === 1 ? "" : "s"}.
+                </p>
+              )}
               {run.costCoverageStatus !== "MONETARY_CAPPED" ? (
                 <p className="mt-1 text-[11px] text-warn">
                   {run.unpricedRequests} operation{run.unpricedRequests === 1 ? "" : "s"} used the strict request ceiling because a verified rate card or AED FX record was missing. This is not a monetary hard cap.
@@ -146,7 +162,13 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone, showAll }: 
               {summary.suppliersWithEvidence ?? 0} exact or compatible suppliers found. The target is {report.coverageTarget.min}–{report.coverageTarget.max} per product. {report.stopReason}
             </Notice>
           ) : null}
-          {run.error ? <Notice tone="warn" title="Research stopped early">{run.error}</Notice> : null}
+          {run.error ? (
+            isOwner ? (
+              <Notice tone="warn" title="Research stopped early">{run.error}</Notice>
+            ) : (
+              <Notice tone="warn" title="Research stopped early">Still working, this can take a few minutes.</Notice>
+            )
+          ) : null}
           {isOwner && !active && /unpriced request ceiling/i.test((run.error ?? "") + " " + (report.stopReason ?? "")) ? (
             <Notice tone="warn" title="Provider pricing needed to continue">
               Add the current provider rates and any required currency conversion under <Link href="/settings#research-billing" className="font-medium underline">Research billing</Link>.
@@ -168,7 +190,9 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone, showAll }: 
               <p className="mb-2 flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-muted">
                 <Globe2 size={12} aria-hidden /> Supplier sources
               </p>
-              {coverage.length === 0 ? (
+              {!isOwner ? (
+                <p className="text-xs text-muted">Source coverage is available to the owner.</p>
+              ) : coverage.length === 0 ? (
                 <p className="text-xs text-muted">No source coverage recorded yet.</p>
               ) : (
                 <ul className="space-y-2">
@@ -197,14 +221,18 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone, showAll }: 
               <p className="mb-2 flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-muted">
                 <GitBranch size={12} aria-hidden /> Research trail
               </p>
-              <ul className="space-y-1.5">
-                {[...run.events].reverse().map((event) => (
-                  <li key={event.id} className="text-[11px] text-soft">
-                    <span className="text-muted">{formatDateTime(event.createdAt, timeZone)}</span> — {event.message}
-                  </li>
-                ))}
-                {run.events.length === 0 ? <li className="text-xs text-muted">Waiting for the first research step.</li> : null}
-              </ul>
+              {!isOwner ? (
+                <p className="text-xs text-muted">Research details are available to the owner.</p>
+              ) : (
+                <ul className="space-y-1.5">
+                  {[...run.events].reverse().map((event) => (
+                    <li key={event.id} className="text-[11px] text-soft">
+                      <span className="text-muted">{formatDateTime(event.createdAt, timeZone)}</span> — {event.message}
+                    </li>
+                  ))}
+                  {run.events.length === 0 ? <li className="text-xs text-muted">Waiting for the first research step.</li> : null}
+                </ul>
+              )}
             </div>
           </div>
 
@@ -222,7 +250,7 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone, showAll }: 
                     </div>
                     <p className="text-muted">
                       {query.category?.replaceAll("_", " ").toLowerCase()} · {query.objective}
-                      {query.provider ? ` · ${query.provider}` : ""}
+                      {isOwner && query.provider ? ` · ${query.provider}` : ""}
                       {query.resultCount ? ` · ${query.resultCount} result(s)` : ""}
                     </p>
                     {query.reason ? <p className="text-muted">Why: {query.reason}</p> : null}
