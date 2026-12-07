@@ -123,6 +123,12 @@ export function verifyMicrosoftOAuthState(input: {
   return { ok: true, data };
 }
 
+export function microsoftRedirectUri(): string {
+  const configured = (env.MICROSOFT_REDIRECT_URI ?? "").trim();
+  if (configured) return configured;
+  return `${(env.APP_URL ?? "").replace(/\/+$/, "")}/api/integrations/microsoft/callback`;
+}
+
 export function microsoftAuthorizeUrl(input: {
   state: string;
   codeChallenge: string;
@@ -133,7 +139,7 @@ export function microsoftAuthorizeUrl(input: {
     `https://login.microsoftonline.com/${encodeURIComponent(env.MICROSOFT_TENANT_ID || "common")}/oauth2/v2.0/authorize`,
   );
   url.searchParams.set("client_id", env.MICROSOFT_CLIENT_ID);
-  url.searchParams.set("redirect_uri", env.MICROSOFT_REDIRECT_URI);
+  url.searchParams.set("redirect_uri", microsoftRedirectUri());
   url.searchParams.set("response_type", "code");
   url.searchParams.set("response_mode", "query");
   url.searchParams.set("scope", microsoftScopes(input.intent).join(" "));
@@ -153,12 +159,18 @@ export function microsoftConfigured(): boolean {
 
 // ── Gmail (unchanged behaviour) ─────────────────────────────────────────────
 
+export function gmailRedirectUri(): string {
+  const configured = (env.GMAIL_REDIRECT_URI ?? "").trim();
+  if (configured) return configured;
+  return `${(env.APP_URL ?? "").replace(/\/+$/, "")}/api/integrations/gmail/callback`;
+}
+
 export function buildAuthUrl(provider: "gmail" | "microsoft", state: string): string | null {
   if (provider === "gmail") {
     if (!env.GMAIL_CLIENT_ID || !env.GMAIL_CLIENT_SECRET) return null;
     const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
     url.searchParams.set("client_id", env.GMAIL_CLIENT_ID);
-    url.searchParams.set("redirect_uri", env.GMAIL_REDIRECT_URI);
+    url.searchParams.set("redirect_uri", gmailRedirectUri());
     url.searchParams.set("response_type", "code");
     url.searchParams.set("scope", SCOPES.gmail.join(" "));
     url.searchParams.set("access_type", "offline");
@@ -204,7 +216,7 @@ export async function exchangeCode(provider: "gmail" | "microsoft", code: string
     code,
     client_id: env.GMAIL_CLIENT_ID,
     client_secret: env.GMAIL_CLIENT_SECRET,
-    redirect_uri: env.GMAIL_REDIRECT_URI,
+    redirect_uri: gmailRedirectUri(),
     grant_type: "authorization_code",
   });
   if (!tokens.access_token) {
@@ -297,7 +309,7 @@ export async function exchangeMicrosoftCode(input: {
     client_id: env.MICROSOFT_CLIENT_ID,
     client_secret: env.MICROSOFT_CLIENT_SECRET,
     code: input.code,
-    redirect_uri: env.MICROSOFT_REDIRECT_URI,
+    redirect_uri: microsoftRedirectUri(),
     grant_type: "authorization_code",
     code_verifier: input.codeVerifier,
     scope: requestedScopes.join(" "),

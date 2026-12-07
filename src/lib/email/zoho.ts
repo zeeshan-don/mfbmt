@@ -27,11 +27,17 @@ function apiUrl(): string {
   return env.ZOHO_API_URL.replace(/\/$/, "");
 }
 
+export function zohoRedirectUri(): string {
+  const configured = (env.ZOHO_REDIRECT_URI ?? "").trim();
+  if (configured) return configured;
+  return `${(env.APP_URL ?? "").replace(/\/+$/, "")}/api/integrations/zoho/callback`;
+}
+
 export function zohoAuthorizeUrl(input: { state: string; loginHint?: string | null }): string {
   const url = new URL(`${accountsUrl()}/oauth/v2/auth`);
   url.searchParams.set("client_id", env.ZOHO_CLIENT_ID);
   url.searchParams.set("response_type", "code");
-  url.searchParams.set("redirect_uri", env.ZOHO_REDIRECT_URI);
+  url.searchParams.set("redirect_uri", zohoRedirectUri());
   url.searchParams.set("scope", "ZohoMail.messages.ALL,ZohoMail.accounts.READ");
   url.searchParams.set("access_type", "offline");
   url.searchParams.set("prompt", "consent");
@@ -69,7 +75,7 @@ export async function exchangeZohoCode(code: string): Promise<
     code,
     client_id: env.ZOHO_CLIENT_ID,
     client_secret: env.ZOHO_CLIENT_SECRET,
-    redirect_uri: env.ZOHO_REDIRECT_URI,
+    redirect_uri: zohoRedirectUri(),
     grant_type: "authorization_code",
   });
   if (!tokens.access_token) {
