@@ -425,7 +425,7 @@ function parseMaterial(text: string): string | null {
   if (/\ba2\b|304/.test(t)) return "SS304";
   if (/alloy\s*steel/.test(t)) return "Alloy Steel";
   if (/carbon\s*steel|mild\s*steel|\bms\b/.test(t)) return "MS";
-  if (/\bgi\b|galvan/.test(t)) return "GI";
+  if (/\bgi\b/.test(t)) return "GI";
   if (/brass/.test(t)) return "Brass";
   // Never turn an arbitrary description into a material value.
   return null;

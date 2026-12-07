@@ -88,7 +88,7 @@ export function normalizeMaterial(material: string | null | undefined): string |
     return /304l/.test(text) ? "SS304L" : "SS304";
   }
   if (/(ms|mildsteel|carbonsteel|cs)\b/.test(text) || /carbon/.test(text)) return "MS";
-  if (/gi|galvan/.test(text)) return "GI";
+  if (/\bgi\b/.test(text) || text === "galvanizediron") return "GI";
   if (/pvc|upvc/.test(text)) return "PVC";
   if (/ppr/.test(text)) return "PPR";
   if (/hdpe/.test(text)) return "HDPE";
