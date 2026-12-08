@@ -257,11 +257,17 @@ async function gmailMessage(
   token: string,
   id: string,
 ): Promise<{ ok: true; ingested: boolean } | { ok: false; error: string }> {
-  const response = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=full`, {
+  const fetchMessage = async () => fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=full`, {
     headers: { Authorization: `Bearer ${token}` },
     cache: "no-store",
   });
-  if (!response.ok) return { ok: false, error: `Gmail message fetch failed (HTTP ${response.status}).` };
+  let response = await fetchMessage();
+  // Transient 403 (rate/quota) or 429: retry once after a short backoff.
+  if (!response.ok && (response.status === 403 || response.status === 429)) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    response = await fetchMessage();
+  }
+  if (!response.ok) { const body = await response.text().catch(() => ""); return { ok: false, error: `Gmail message fetch failed (HTTP ${response.status})${body ? `: ${body.slice(0, 300)}` : ""}.` }; }
 
   const message = (await response.json()) as {
     id: string;
@@ -509,8 +515,12 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string): P
     }
   }
 
+  // Never advance the cursor past messages that failed: keeping the previous
+  // historyId replays them on the next run (deduplication prevents duplicates).
+  // Mirrors the Graph sync behaviour and prevents a transient 403 from making
+  // messages permanently unreadable.
   const nextConfig: Partial<EmailConfig> = {
-    historyId: currentHistoryId ?? config.historyId,
+    historyId: failed === 0 ? (currentHistoryId ?? config.historyId) : config.historyId,
     accountEmail: profileData.emailAddress ?? config.accountEmail,
   };
   // Keep the watch alive whenever a sync runs; the renewal job does the same.

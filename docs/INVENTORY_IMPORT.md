@@ -27,7 +27,7 @@ Quantities are **set**, not added. Importing the same file twice is therefore sa
 
 ## Supported files
 
-- `.xlsx` (first worksheet)
+- `.xlsx` (all worksheets with a matching header row are combined)
 - `.csv` (UTF-8, comma separated; a UTF-8 BOM is handled)
 
 Old `.xls` files must be re-saved as `.xlsx`. Maximum upload size is `MAX_UPLOAD_MB` (15 MB by default).

@@ -47,7 +47,7 @@ export default async function InventoryImportPage({
 
       {!parsed ? (
         <Card>
-          <CardHeader title="Upload a spreadsheet" description="Excel (.xlsx) or CSV. The first sheet is used." />
+          <CardHeader title="Upload a spreadsheet" description="Excel (.xlsx) or CSV. Every sheet with a matching header row is combined; sheets with a different layout are skipped." />
           <form action={previewInventoryImportAction} className="space-y-3 px-4 py-4">
             <label className="block text-xs text-soft">
               File

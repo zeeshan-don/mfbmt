@@ -109,16 +109,42 @@ export async function readTabular(buffer: Buffer): Promise<TabularData> {
   }
   if (family === "excel") {
     const workbook = await loadExcelWorkbook(buffer);
-    const sheet = workbook.worksheets[0];
-    if (!sheet) throw new Error("The spreadsheet has no worksheets.");
-    const rows: string[][] = [];
-    sheet.eachRow({ includeEmpty: false }, (row) => {
-      const values: string[] = [];
-      row.eachCell({ includeEmpty: true }, (cell) => values.push(cellToString(cell.value).trim()));
-      rows.push(values);
-    });
-    const { headers, dataRows } = splitHeaderRow(rows);
-    return { headers, rows: dataRows, sheetName: sheet.name };
+    if (workbook.worksheets.length === 0) throw new Error("The spreadsheet has no worksheets.");
+
+    // Stock is often split across several worksheets (one per category, store
+    // or month). Read every worksheet, detect its header row independently,
+    // and combine the ones that share the same header layout so a single
+    // column mapping covers the whole workbook. Sheets with a different
+    // layout are skipped rather than corrupting the combined mapping.
+    const sheets: Array<{ name: string; headers: string[]; rows: string[][] }> = [];
+    for (const sheet of workbook.worksheets) {
+      const rows: string[][] = [];
+      sheet.eachRow({ includeEmpty: false }, (row) => {
+        const values: string[] = [];
+        row.eachCell({ includeEmpty: true }, (cell) => values.push(cellToString(cell.value).trim()));
+        rows.push(values);
+      });
+      if (rows.length === 0) continue;
+      const { headers, dataRows } = splitHeaderRow(rows);
+      if (headers.length === 0 || dataRows.length === 0) continue;
+      sheets.push({ name: sheet.name, headers, rows: dataRows });
+    }
+    if (sheets.length === 0) throw new Error("The spreadsheet has no readable worksheets.");
+
+    const primary = sheets[0];
+    const combinedRows: string[][] = [...primary.rows];
+    const combinedNames: string[] = [primary.name];
+    for (const sheet of sheets.slice(1)) {
+      if (sheet.headers.length !== primary.headers.length) continue;
+      if (!sheet.headers.every((h, i) => h === primary.headers[i])) continue;
+      combinedRows.push(...sheet.rows);
+      combinedNames.push(sheet.name);
+    }
+    const sheetName =
+      combinedNames.length > 1
+        ? `${combinedNames[0]} (+${combinedNames.length - 1} more)`
+        : combinedNames[0];
+    return { headers: primary.headers, rows: combinedRows, sheetName };
   }
   throw new Error("Upload an Excel (.xlsx) or CSV file for inventory import.");
 }
