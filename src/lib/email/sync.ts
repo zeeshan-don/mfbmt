@@ -262,12 +262,40 @@ async function gmailMessage(
     cache: "no-store",
   });
   let response = await fetchMessage();
-  // Transient 403 (rate/quota) or 429: retry once after a short backoff.
-  if (!response.ok && (response.status === 403 || response.status === 429)) {
-    await new Promise((resolve) => setTimeout(resolve, 2000));
+  // Transient 403 (rate/quota) or 429: retry with backoff, honouring Retry-After.
+  for (let attempt = 0; attempt < 3 && !response.ok && (response.status === 403 || response.status === 429); attempt++) {
+    let waitMs = 1000 * Math.pow(2, attempt);
+    const retryAfter = response.headers.get("retry-after");
+    if (retryAfter) {
+      const seconds = Number(retryAfter);
+      if (Number.isFinite(seconds) && seconds >= 0) {
+        waitMs = Math.min(seconds * 1000, 15_000);
+      } else {
+        const date = Date.parse(retryAfter);
+        if (!Number.isNaN(date)) waitMs = Math.min(Math.max(0, date - Date.now()), 15_000);
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
     response = await fetchMessage();
   }
-  if (!response.ok) { const body = await response.text().catch(() => ""); return { ok: false, error: `Gmail message fetch failed (HTTP ${response.status})${body ? `: ${body.slice(0, 300)}` : ""}.` }; }
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    let detail = body.trim();
+    try {
+      const json = JSON.parse(detail) as { error?: { message?: string; errors?: Array<{ message?: string; reason?: string }> } };
+      detail =
+        json?.error?.message ||
+        json?.error?.errors?.[0]?.message ||
+        (json?.error?.errors?.[0]?.reason ? `reason: ${json.error.errors[0].reason}` : "") ||
+        detail;
+    } catch {
+      // keep raw body
+    }
+    return {
+      ok: false,
+      error: `Gmail message fetch failed (HTTP ${response.status})${detail ? `: ${detail.slice(0, 300)}` : ""}.`,
+    };
+  }
 
   const message = (await response.json()) as {
     id: string;
@@ -437,12 +465,13 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string): P
           break;
         }
         if (!response.ok) {
+          const body = await response.text().catch(() => "");
           return {
             ok: false,
             processed,
             skipped,
             failed,
-            detail: `Gmail history request failed (HTTP ${response.status}).`,
+            detail: `Gmail history request failed (HTTP ${response.status})${body ? `: ${body.slice(0, 300)}` : ""}.`,
             nextConfig: config,
           };
         }
@@ -474,12 +503,13 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string): P
         if (pageToken) url.searchParams.set("pageToken", pageToken);
         const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
         if (!response.ok) {
+          const body = await response.text().catch(() => "");
           return {
             ok: false,
             processed,
             skipped,
             failed,
-            detail: `Gmail list failed (HTTP ${response.status}).`,
+            detail: `Gmail list failed (HTTP ${response.status})${body ? `: ${body.slice(0, 300)}` : ""}.`,
             nextConfig: config,
           };
         }
@@ -499,20 +529,28 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string): P
   }
 
   const unique = [...new Set(ids)].slice(0, env.EMAIL_MAX_MESSAGES_PER_RUN);
-  for (const id of unique) {
+  let rateLimited = false;
+  for (let i = 0; i < unique.length; i++) {
+    const id = unique[i];
     try {
       const outcome = await gmailMessage(token, id);
       if (!outcome.ok) {
         failed += 1;
         failures.push(outcome.error);
-        continue;
+        if (/quotaExceeded|dailyLimitExceeded|rateLimitExceeded|userRateLimitExceeded/i.test(outcome.error)) {
+          rateLimited = true;
+        }
+      } else {
+        if (outcome.ingested) processed += 1;
+        else skipped += 1;
       }
-      if (outcome.ingested) processed += 1;
-      else skipped += 1;
     } catch (error) {
       failed += 1;
       failures.push(error instanceof Error ? error.message : "Gmail message failed.");
     }
+    if (rateLimited) break;
+    // Gentle pacing to stay under Gmail's per-user rate limit.
+    if (i < unique.length - 1) await new Promise((resolve) => setTimeout(resolve, 120));
   }
 
   // Never advance the cursor past messages that failed: keeping the previous
