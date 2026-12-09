@@ -170,7 +170,7 @@ it("retains source-row evidence through database retrieval and an owner subtype 
   expect(await extractEnquiryById(enquiryId!)).toMatchObject({ items: 1, requiresReview: true });
 
   const item = await db.enquiryItem.findFirstOrThrow({ where: { enquiryId } });
-  expect(item).toMatchObject({ description, fastenerType: null, quantity: 2500, reviewStatus: "NEEDS_CLARIFICATION" });
+  expect(item).toMatchObject({ description, fastenerType: null, quantity: 2500, reviewStatus: "PENDING" });
   expect(JSON.parse(item.extractedJson ?? "{}").sourceEvidence).toMatchObject({
     originalDescription: expect.stringContaining(description),
     rowRef: expect.stringMatching(/fasteners\.csv.*row \d+/),

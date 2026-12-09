@@ -22,6 +22,9 @@ export type OrgLimits = {
   searchCacheTtlDays: number;
   lowConfidenceSecondPass: boolean;
   supplierAutoSendVerified: boolean;
+  sourcingAutoApprove: boolean;
+  sourcingAutoApproveValueLimitAed: number;
+  sourcingAutoApproveEnquiryTotalAed: number;
   slaOverdueHours: number;
 };
 
@@ -40,6 +43,9 @@ const GENERAL_DEFAULTS: OrgLimits = {
   searchCacheTtlDays: 7,
   lowConfidenceSecondPass: false,
   supplierAutoSendVerified: false,
+  sourcingAutoApprove: false,
+  sourcingAutoApproveValueLimitAed: 5000,
+  sourcingAutoApproveEnquiryTotalAed: 20000,
   slaOverdueHours: 48,
 };
 
@@ -80,6 +86,9 @@ export async function getOrgLimits(): Promise<OrgLimits> {
     searchCacheTtlDays: clampNumber(stored.searchCacheTtlDays, defaults.searchCacheTtlDays, 1, 90),
     lowConfidenceSecondPass: stored.lowConfidenceSecondPass === true,
     supplierAutoSendVerified: stored.supplierAutoSendVerified === true,
+    sourcingAutoApprove: stored.sourcingAutoApprove === true,
+    sourcingAutoApproveValueLimitAed: clampNumber(stored.sourcingAutoApproveValueLimitAed, 5000, 0, 1_000_000),
+    sourcingAutoApproveEnquiryTotalAed: clampNumber(stored.sourcingAutoApproveEnquiryTotalAed, 20000, 0, 10_000_000),
   };
 }
 
@@ -96,6 +105,9 @@ export async function saveOrgLimits(input: Partial<OrgLimits>): Promise<OrgLimit
     monthlyEnquiryAllowance: clampNumber(input.monthlyEnquiryAllowance ?? current.monthlyEnquiryAllowance, current.monthlyEnquiryAllowance, 0, 100_000),
     searchCacheTtlDays: clampNumber(input.searchCacheTtlDays ?? current.searchCacheTtlDays, current.searchCacheTtlDays, 1, 90),
     supplierAutoSendVerified: input.supplierAutoSendVerified ?? current.supplierAutoSendVerified,
+    sourcingAutoApprove: input.sourcingAutoApprove ?? current.sourcingAutoApprove,
+    sourcingAutoApproveValueLimitAed: clampNumber(input.sourcingAutoApproveValueLimitAed ?? current.sourcingAutoApproveValueLimitAed, current.sourcingAutoApproveValueLimitAed, 0, 1_000_000),
+    sourcingAutoApproveEnquiryTotalAed: clampNumber(input.sourcingAutoApproveEnquiryTotalAed ?? current.sourcingAutoApproveEnquiryTotalAed, current.sourcingAutoApproveEnquiryTotalAed, 0, 10_000_000),
     slaOverdueHours: clampNumber(input.slaOverdueHours ?? current.slaOverdueHours, current.slaOverdueHours, 1, 720),
   };
   await setSettingJson(LIMITS_KEY, next);

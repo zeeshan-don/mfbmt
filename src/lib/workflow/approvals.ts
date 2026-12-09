@@ -48,6 +48,131 @@ export async function ensureSourcingApproval(enquiryItemId: string): Promise<str
       return rankA - rankB;
     });
 
+  // Standing auto-approve policy: when enabled, the best eligible offer is
+  // approved automatically so there is no per-item click. Purchases are still
+  // gated on confirmed size/thread/length.
+  const { getOrgLimits } = await import("../limits");
+  const limits = await getOrgLimits().catch(() => null);
+  if (limits?.sourcingAutoApprove && offers.length > 0) {
+    const spec = parseFastenerSpecJson(item.fastenerSpecJson);
+    const readiness = spec ? (await import("../fasteners/requirements")).evaluateFastenerReadiness(spec) : null;
+    const purchaseBlocked = Boolean(readiness?.purchaseBlocked);
+    if (!purchaseBlocked) {
+      const best =
+        item.offers
+          .filter((candidate) => candidate.isEligible)
+          .sort((a, b) => {
+            const rankOf = (candidate: (typeof item.offers)[number]) => {
+              const snapshot = parseJson<{ evaluation?: { rank?: number } }>(candidate.landedCostJson, {});
+              return snapshot.evaluation?.rank ?? 999;
+            };
+            return rankOf(a) - rankOf(b);
+          })[0] ?? null;
+      if (best && best.supplierId) {
+        // Restrict auto-approve to suppliers with proven history, verified identity,
+        // within the configured value limit, and not materially above their history.
+        const supplier = await db.supplier.findUnique({
+          where: { id: best.supplierId },
+          select: { id: true, status: true, identityStatus: true, email: true },
+        });
+        const verified = supplier?.status === "ACTIVE" && supplier.identityStatus === "VERIFIED" && !!supplier.email;
+        // Proven history = a priced reply (RESPONDED) or a PO. Declines do not
+        // qualify. Prefer the same product family when the item has a category.
+        const priorResponded = await db.supplierQuote.count({
+          where: { supplierId: best.supplierId, status: "RESPONDED" },
+        });
+        const priorWonPo = await db.purchaseOrder.count({ where: { supplierId: best.supplierId } });
+        let sameFamily = true;
+        if (item.category) {
+          const familyQuotes = await db.supplierQuote.count({
+            where: {
+              supplierId: best.supplierId,
+              status: "RESPONDED",
+              enquiryItem: { category: item.category },
+            },
+          });
+          sameFamily = familyQuotes > 0;
+        }
+        const provenHistory = (priorResponded > 0 || priorWonPo > 0) && sameFamily;
+        const value = (best.unitPrice ?? 0) * (item.quantityToSource ?? 0);
+        const withinLimit = limits.sourcingAutoApproveValueLimitAed <= 0 || value <= limits.sourcingAutoApproveValueLimitAed;
+        // Per-enquiry total limit.
+        const approvedSoFar = await db.enquiryItem.findMany({
+          where: { enquiryId: item.enquiryId, sourcingStatus: "APPROVED", approvedOfferId: { not: null } },
+          select: { approvedOfferId: true, quantityToSource: true },
+        });
+        let approvedTotal = 0;
+        for (const row of approvedSoFar) {
+          const offer = await db.supplierOffer.findUnique({ where: { id: row.approvedOfferId as string }, select: { unitPrice: true } });
+          approvedTotal += (offer?.unitPrice ?? 0) * (row.quantityToSource ?? 0);
+        }
+        const withinEnquiryTotal =
+          limits.sourcingAutoApproveEnquiryTotalAed <= 0 ||
+          approvedTotal + value <= limits.sourcingAutoApproveEnquiryTotalAed;
+        // Price-vs-history: without a comparable historical price series we keep
+        // the conservative rule (proven history + within value limit). A future
+        // mailbox-history import can tighten this.
+        const ok = verified && provenHistory && withinLimit && withinEnquiryTotal;
+        if (!ok) {
+          // Fall through to normal pending approval.
+        } else {
+        const owner = await db.user.findFirst({ where: { role: "OWNER", isActive: true }, select: { id: true, name: true } });
+        if (owner) {
+          const approval = await db.approval.create({
+            data: {
+              type: "SOURCING",
+              entityType: "EnquiryItem",
+              entityId: item.id,
+              enquiryId: item.enquiryId,
+              status: "APPROVED",
+              requestedBy: "standing auto-approve policy",
+              decidedById: owner.id,
+              decidedAt: new Date(),
+              reason: "Owner enabled auto-approve sourcing; recorded standing approval.",
+              payloadJson: stringifyJson({ description: item.description, quantityToSource: item.quantityToSource, quantityFromStock: item.quantityFromStock, offers, selectedOfferId: best.id }),
+            },
+          });
+          await db.enquiryItem.update({
+            where: { id: item.id },
+            data: { approvedOfferId: best.id, sourcingStatus: "APPROVED" },
+          });
+          const remaining = await db.enquiryItem.count({
+            where: { enquiryId: item.enquiryId, sourcingStatus: { in: ["AWAITING_APPROVAL", "RESULTS_READY", "SEARCHING", "QUEUED"] } },
+          });
+          await db.enquiry.update({
+            where: { id: item.enquiryId },
+            data: { status: remaining === 0 ? "APPROVED" : "AWAITING_APPROVAL" },
+          });
+          await writeAudit({
+            actorId: owner.id,
+            actorLabel: "auto-approve-policy",
+            action: "approval.approved",
+            entityType: "SOURCING",
+            entityId: item.id,
+            meta: { approvalId: approval.id, selectedOfferId: best.id, policy: "sourcingAutoApprove" },
+          });
+          // Record learning event best-effort.
+          try {
+            const { recordLearningEvent } = await import("../learning");
+            await recordLearningEvent({
+              type: "SUPPLIER_SELECTED",
+              organizationId: item.enquiry.organizationId,
+              sourceEnquiryId: item.enquiryId,
+              sourceEnquiryItemId: item.id,
+              supplierId: best.supplierId ?? undefined,
+              actorLabel: "auto-approve-policy",
+              payloadJson: { reason: "sourcingAutoApprove" },
+            });
+          } catch {
+            // learning is best-effort
+          }
+          return null;
+        }
+      }
+    }
+  }
+  }
+
   let approval: { id: string };
   try {
     approval = await db.approval.create({

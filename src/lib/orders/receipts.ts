@@ -431,7 +431,7 @@ export async function recordGoodsReceipt(input: RecordGoodsReceiptInput): Promis
     if (discrepancies.length > 0) {
       await notifyOwner({
         type: "GOODS_RECEIPT_DISCREPANCY",
-        title: "A goods receipt has a discrepancy",
+        title: "A delivery receipt has a discrepancy",
         body: `${po.poNumber} — ${discrepancies.length} issue(s) need review. Rejected quantity was not added to usable stock.`,
         link: `/orders/${po.salesOrderId}`,
       });

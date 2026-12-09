@@ -54,6 +54,10 @@ export type AIResult<T> =
       invalidOutput?: boolean;
       /** True when the provider stopped at the token limit (`finish_reason=length`). */
       truncated?: boolean;
+      /** Neutral failure kind (rate_limit, timeout, server_error, invalid_output, not_configured, budget_blocked). */
+      failureKind?: string;
+      /** True when the failure is a per-day quota; such failures must not be retried automatically. */
+      dailyQuota?: boolean;
     };
 
 type ChatOptions = {
@@ -109,11 +113,11 @@ function stripFences(content: string): string {
 export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions, schema: S): Promise<AIResult<z.infer<S>>> {
   const startedAt = Date.now();
   const traceId = options.traceId ?? newTraceId();
-  const timeoutResult = { ok: false, error: "AI request timed out." } as const;
+  const timeoutResult = { ok: false, error: "AI request timed out.", failureKind: "timeout" } as const;
   if (options.signal?.aborted) return timeoutResult;
   const status = aiStatus();
   if (!status.configured) {
-    return { ok: false, notConfigured: true, error: status.reason ?? "AI is not configured." };
+    return { ok: false, notConfigured: true, error: status.reason ?? "AI is not configured.", failureKind: "not_configured" };
   }
 
   // Budget is deterministic: provider token cost is recorded from usage, and a
@@ -125,6 +129,7 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
       ok: false,
       budgetBlocked: true,
       error: `Monthly AI budget reached (${budget.spentAed?.toFixed(2) ?? "unknown"} of ${budget.budgetAed} AED). The built-in parser will be used.`,
+      failureKind: "budget_blocked",
     };
   }
 
@@ -238,7 +243,13 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
       response = await doFetch(false, retryReservation);
     } else {
       await settleResponse(response);
-      return { ok: false, providerStatus: response.status, error: providerFailure(response.status, peek, response.headers.get("retry-after")) };
+      return {
+        ok: false,
+        providerStatus: response.status,
+        error: providerFailure(response.status, peek, response.headers.get("retry-after")),
+        failureKind: "provider_error",
+        dailyQuota: false,
+      };
     }
   }
 
@@ -253,7 +264,15 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
   if (!response.ok) {
     const detail = await response.text().catch(() => "");
     await settleResponse(response);
-    return { ok: false, providerStatus: response.status, error: providerFailure(response.status, detail, response.headers.get("retry-after")) };
+    const retryAfter = response.headers.get("retry-after");
+    const retryAfterSeconds = retryAfter && /^\d{1,9}$/.test(retryAfter) ? Number(retryAfter) : 0;
+    return {
+      ok: false,
+      providerStatus: response.status,
+      error: providerFailure(response.status, detail, retryAfter),
+      failureKind: response.status >= 500 ? "server_error" : response.status === 429 ? "rate_limit" : "provider_error",
+      dailyQuota: response.status === 429 && (/per.?day|daily/i.test(detail) || retryAfterSeconds > 3600),
+    };
   }
 
     const payload = (await response.json()) as {
@@ -270,7 +289,7 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
       : undefined;
     const responseModel = providerModel ?? options.model ?? env.AI_MODEL;
     const content = payload.choices?.[0]?.message?.content;
-    if (!content) return { ok: false, error: "AI provider returned an empty response." };
+    if (!content) return { ok: false, error: "AI provider returned an empty response.", failureKind: "invalid_output" };
 
     let parsed: unknown;
     try {
@@ -284,6 +303,7 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
           finishReason === "length"
             ? "AI response was not valid JSON because the output was truncated at the token limit. Reduce the requested output or raise maxTokens."
             : "AI response was not valid JSON.",
+        failureKind: "invalid_output",
       };
     }
 
@@ -306,6 +326,7 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
         invalidOutput: true,
         truncated: finishReason === "length",
         error: `AI response did not match the required structure (${issues.slice(0, 4).join("; ")}).`,
+        failureKind: "invalid_output",
       };
     }
     if (payload.usage) {
@@ -349,9 +370,9 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
     };
   } catch (error) {
     if (error instanceof ResearchBudgetBlockedError) {
-      return { ok: false, budgetBlocked: true, error: error.reason };
+      return { ok: false, budgetBlocked: true, error: error.reason, failureKind: "budget_blocked" };
     }
-    return signal.aborted ? timeoutResult : { ok: false, error: "The AI request failed." };
+    return signal.aborted ? timeoutResult : { ok: false, error: "The AI request failed.", failureKind: "server_error" };
   } finally {
     // JSON/schema failures after a provider response still retain a
     // conservative settled amount rather than leaking a live reservation.

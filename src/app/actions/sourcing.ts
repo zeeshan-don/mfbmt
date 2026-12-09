@@ -170,7 +170,11 @@ export async function approveOfferAction(formData: FormData) {
   const reason = str(formData.get("reason"));
 
   const approvalId = await ensureSourcingApproval(itemId);
-  if (!approvalId) redirect(`/sourcing/${itemId}?error=Could+not+create+approval`);
+  if (!approvalId) {
+    const item = await db.enquiryItem.findUnique({ where: { id: itemId }, select: { sourcingStatus: true } });
+    if (item?.sourcingStatus === "APPROVED") redirect(`/sourcing/${itemId}?approved=1`);
+    redirect(`/sourcing/${itemId}?error=Could+not+create+approval`);
+  }
 
   const result = await decideApproval({
     approvalId,

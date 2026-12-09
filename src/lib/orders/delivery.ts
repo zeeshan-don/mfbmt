@@ -326,7 +326,7 @@ export async function recordProofOfDelivery(input: {
   if (!input.proofPath?.trim()) {
     await notifyOwner({
       type: "PROOF_OF_DELIVERY_MISSING",
-      title: "Delivery marked delivered without a document",
+      title: "A delivery was marked complete without proof",
       body: `${delivery.deliveryNumber} was marked delivered but no signed proof file was recorded.`,
       link: `/orders/${delivery.salesOrderId}`,
     });

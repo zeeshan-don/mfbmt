@@ -49,6 +49,17 @@ export async function writeAudit(input: {
   }
 }
 
+/**
+ * Notification types that are routine/informational rather than actionable. They are
+ * still recorded (and emailed where relevant) but do not surface in the Alerts
+ * badge or the Alerts list, so owners only see things that need attention.
+ */
+export const ROUTINE_ALERT_TYPES = new Set<string>([
+  "ENQUIRY_READY",
+  "SOURCING_LIMIT",
+  "OPS_DAILY_DIGEST",
+]);
+
 export async function notifyOwner(input: {
   type: string;
   title: string;

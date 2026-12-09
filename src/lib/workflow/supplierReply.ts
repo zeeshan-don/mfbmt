@@ -1092,7 +1092,7 @@ async function recordSupplierBounce(body: string, subject: string | null): Promi
     });
     await notifyOwner({
       type: "SUPPLIER_BOUNCE",
-      title: `Supplier email bounced: ${supplier.name}`,
+      title: `An email to ${supplier.name} could not be delivered`,
       body: `${supplier.email ?? "The supplier address"} is now blocked from sending until the address is corrected.`,
       link: `/suppliers/${supplier.id}`,
     });
@@ -1671,7 +1671,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   if (!supplier) {
     await notifyOwner({
       type: "SUPPLIER_REPLY_UNKNOWN",
-      title: "A possible supplier quotation needs review",
+      title: "A possible supplier price needs review",
       body: `${input.fromName ?? from}: ${(input.subject ?? "no subject").slice(0, 120)} — ${String(
         aiIntent ?? "supplier message",
       )
@@ -1692,7 +1692,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   } else if (!offerId) {
     await notifyOwner({
       type: "SUPPLIER_REPLY_REVIEW",
-      title: "A supplier reply needs a manual quotation",
+      title: "A supplier reply needs a manual price",
       body: `${supplier.name}: ${noOfferReason ?? "No supplier offer could be created."}`,
       link: `/suppliers/replies`,
     });

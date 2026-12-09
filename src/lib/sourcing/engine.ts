@@ -2,7 +2,6 @@ import { db } from "../db";
 import { parseJson, stringifyJson } from "../json";
 import { matchProduct } from "../inventory/matching";
 import { parseFastenerSpec, parseFastenerSpecJson } from "../fasteners/spec";
-import { canQuoteFastener } from "../fasteners/requirements";
 import {
   industrialSpecFromFields,
   parseIndustrialSpecJson,
@@ -166,22 +165,9 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
   const item = await db.enquiryItem.findUnique({ where: { id: enquiryItemId }, include: { enquiry: true } });
   if (!item) throw new Error("Enquiry item not found");
 
-  // Only size/thread/length gaps make a meaningful comparable quote
-  // impossible. A missing material or property class is asked of the supplier
-  // instead of silently leaving the line queued for ever.
-  const requestedSpec = parseFastenerSpecJson(item.fastenerSpecJson);
-  if (requestedSpec && !canQuoteFastener(requestedSpec)) {
-    await db.enquiryItem.update({ where: { id: item.id }, data: { sourcingStatus: "NOT_STARTED" } });
-    return {
-      sessionId: null,
-      status: "SKIPPED",
-      coverage: [],
-      results: 0,
-      offers: 0,
-      suppliers: 0,
-      message: "Confirm the size and thread before a supplier can quote a comparable part.",
-    };
-  }
+  // Missing specs are not a blocker for sourcing: the supplier can quote
+  // provisionally and the RFQ carries clarification questions for whatever is
+  // unresolved. Only service lines and zero-quantity lines are skipped.
   if (isServiceCategory(item.category) || isServiceDescription(item.description)) {
     await db.enquiryItem.update({
       where: { id: item.id },

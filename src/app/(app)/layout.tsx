@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { canViewPlatformCosts, requireUser } from "@/lib/auth";
 import { db } from "@/lib/db";
+import { ROUTINE_ALERT_TYPES } from "@/lib/audit";
 import { SideNav, MobileNav } from "@/components/nav";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { RealtimeRefresh } from "@/components/realtime-refresh";
@@ -49,7 +50,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   const user = await requireUser();
   const [organization, unread, worker] = await Promise.all([
     db.organization.findUnique({ where: { id: user.organizationId } }),
-    db.notification.count({ where: { isRead: false, ...(user.role === "OWNER" ? {} : { userId: user.id }) } }),
+    db.notification.count({ where: { isRead: false, type: { notIn: [...ROUTINE_ALERT_TYPES] }, ...(user.role === "OWNER" ? {} : { userId: user.id }) } }),
     workerLiveness(),
   ]);
 

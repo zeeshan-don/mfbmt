@@ -32,9 +32,6 @@ import {
   createUserAction,
   toggleUserAction,
 } from "@/app/actions/settings";
-import { saveProfileAction,
-  deleteProfileAction,
-} from "@/app/actions/enquiries";
 import { CATEGORIES } from "@/lib/catalog/categories";
 import { storageDriver } from "@/lib/storage";
 import { getOrgLimits } from "@/lib/limits";
@@ -928,8 +925,20 @@ export default async function SettingsPage({
                 <input type="checkbox" name="supplierAutoSendVerified" defaultChecked={limits.supplierAutoSendVerified} />
                 Auto-send drafted RFQs only to verified suppliers
               </label>
+              <label className="flex items-center gap-2 text-xs text-soft">
+                <input type="checkbox" name="sourcingAutoApprove" defaultChecked={limits.sourcingAutoApprove} />
+                Auto-approve sourcing results (no per-item click)
+              </label>
+              <label className="block text-xs text-soft">
+                Auto-approve value limit (AED per line)
+                <input name="sourcingAutoApproveValueLimitAed" type="number" min={0} max={1000000} defaultValue={limits.sourcingAutoApproveValueLimitAed} className={`${inputClass} mt-1 tabular`} />
+              </label>
+              <label className="block text-xs text-soft">
+                Auto-approve total limit (AED per enquiry)
+                <input name="sourcingAutoApproveEnquiryTotalAed" type="number" min={0} max={10000000} defaultValue={limits.sourcingAutoApproveEnquiryTotalAed} className={`${inputClass} mt-1 tabular`} />
+              </label>
               <p className="text-[11px] text-muted">
-                Off by default. When on, each automatic send is recorded against this standing owner policy and still obeys do-not-contact, bounce and daily limits.
+                Off by default. When on, the best supplier option is approved automatically only for verified suppliers with prior replies or wins, within this value limit, and with clear specs. New suppliers, over-limit, high-price or unclear-spec lines still need approval. No emails are sent and no orders are created by auto-approval; it only selects the supplier option for the quotation. Every automatic approval is logged with the rule that fired it.
               </p>
             </div>
             <div className="sm:col-span-3"><Button size="sm" variant="primary">Save limits</Button></div>

@@ -64,6 +64,24 @@ it("keeps only allowlisted metadata from a provider error", async () => {
     ok: false,
     providerStatus: 429,
     error: 'AI provider returned 429. {"retryAfterSeconds":15,"code":429,"status":"RESOURCE_EXHAUSTED"}',
+    failureKind: "rate_limit",
+    dailyQuota: false,
+  });
+  expect(fetchProvider).toHaveBeenCalledTimes(1);
+});
+
+it("marks a Google per-day quota 429 as a daily quota failure", async () => {
+  const response = Response.json(
+    [{ error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "Quota exceeded for metric generate_content_free_tier_requests, limit 1500, model gemini-3.1-flash-lite. QuotaFailure PerDay", details: [{ "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ quotaMetric: "generativelanguage.googleapis.com/generate_content_free_tier_requests", quotaId: "GenerateContentInputTokensPerDayPerProjectPerModel-FreeTier", quotaValue: "1500" }] }] } }],
+    { status: 429, headers: { "Retry-After": "86400" } },
+  );
+  const fetchProvider = vi.fn().mockResolvedValue(response);
+  vi.stubGlobal("fetch", fetchProvider);
+  await expect(completeJson(request, z.object({}))).resolves.toMatchObject({
+    ok: false,
+    providerStatus: 429,
+    failureKind: "rate_limit",
+    dailyQuota: true,
   });
   expect(fetchProvider).toHaveBeenCalledTimes(1);
 });

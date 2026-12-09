@@ -417,6 +417,9 @@ export async function saveLimitsAction(formData: FormData) {
     searchCacheTtlDays: number("searchCacheTtlDays", current.searchCacheTtlDays),
     lowConfidenceSecondPass: formData.get("lowConfidenceSecondPass") === "on",
     supplierAutoSendVerified: formData.get("supplierAutoSendVerified") === "on",
+    sourcingAutoApprove: formData.get("sourcingAutoApprove") === "on",
+    sourcingAutoApproveValueLimitAed: number("sourcingAutoApproveValueLimitAed", current.sourcingAutoApproveValueLimitAed),
+    sourcingAutoApproveEnquiryTotalAed: number("sourcingAutoApproveEnquiryTotalAed", current.sourcingAutoApproveEnquiryTotalAed),
     slaOverdueHours: number("slaOverdueHours", current.slaOverdueHours),
   });
   await writeAudit({

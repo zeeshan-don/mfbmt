@@ -114,10 +114,10 @@ export async function runOpsCheck(): Promise<{ alerted: string[] }> {
   if (deadLetters.length > 0) {
     await alertOwner({
       type: "OPS_DEAD_LETTER",
-      title: `${deadLetters.length} job${deadLetters.length === 1 ? "" : "s"} need a retry`,
+      title: `${deadLetters.length} task${deadLetters.length === 1 ? "" : "s"} could not finish and need a retry`,
       body: deadLetters
         .slice(0, 5)
-        .map((job) => `${job.type}: ${(job.lastError ?? "no error recorded").slice(0, 160)}`)
+        .map((job) => `${job.type.replaceAll("_", " ").toLowerCase()}: ${(job.lastError ?? "no detail recorded").slice(0, 160)}`)
         .join("\n"),
       link: "/activity",
     });
@@ -132,7 +132,7 @@ export async function runOpsCheck(): Promise<{ alerted: string[] }> {
       const modeLabel = worker.mode === "scheduled" ? "scheduled drain (cron)" : "continuous worker";
       await alertOwner({
         type: "OPS_WORKER_STALE",
-        title: worker.status === "UNKNOWN" ? "Background worker has never checked in" : "Background worker is not responding",
+        title: worker.status === "UNKNOWN" ? "The background worker has not started" : "The background worker is not responding",
         body: worker.lastSeenAt
           ? `Last heartbeat from the ${modeLabel}: ${worker.lastSeenAt.toISOString()} (stale after ${Math.round(
               worker.staleAfterMs / 1000,
@@ -155,9 +155,9 @@ export async function runOpsCheck(): Promise<{ alerted: string[] }> {
     if (!lastIntegration || now.getTime() - new Date(lastIntegration).getTime() > 60 * 60 * 1000) {
       await alertOwner({
         type: "OPS_INTEGRATION_FAILING",
-        title: `${failing.length} integration${failing.length === 1 ? "" : "s"} need attention`,
+        title: `${failing.length} connected service${failing.length === 1 ? "" : "s"} need attention`,
         body: failing
-          .map((integration) => `${integration.key}: ${(integration.lastError ?? "").slice(0, 160)}`)
+          .map((integration) => `${integration.key}: ${(integration.lastError ?? "no detail").slice(0, 160)}`)
           .join("\n"),
         link: "/integrations",
       });
@@ -172,11 +172,11 @@ export async function runOpsCheck(): Promise<{ alerted: string[] }> {
   if ((allowance.warning !== "NONE" || budget.warning !== "NONE") && lastLimitWarning !== warningKey) {
     await alertOwner({
       type: "OPS_LIMIT_WARNING",
-      title: allowance.warning === "100" || budget.warning === "100" ? "A monthly usage limit was reached" : "A monthly usage limit is at 80%",
+      title: allowance.warning === "100" || budget.warning === "100" ? "You have reached a monthly usage limit" : "A monthly usage limit is at 80%",
       body: [
-        `Enquiries: ${allowance.used} of ${allowance.allowance}.`,
-        `AI budget: ${budget.spentAed == null ? "rate unavailable" : `${budget.spentAed.toFixed(2)} of ${budget.budgetAed} AED`}.`,
-        "Review Settings → Cost and volume limits. Sourcing and AI fall back safely; no work is silently discarded.",
+        `Enquiries used: ${allowance.used} of ${allowance.allowance}.`,
+        `AI budget used: ${budget.spentAed == null ? "not available" : `${budget.spentAed.toFixed(2)} of ${budget.budgetAed} AED`}.`,
+        "You can raise limits in Settings → Cost and volume. Sourcing and AI keep working safely; no work is lost.",
       ].join("\n"),
       link: "/usage",
     });
@@ -216,8 +216,8 @@ export async function runOpsCheck(): Promise<{ alerted: string[] }> {
     });
     await alertOwner({
       type: "SUPPLIER_REMINDER_APPROVAL",
-      title: "A supplier reminder needs your approval",
-      body: `Supplier request ${quote.id} has been unanswered. Approve reminder ${round} or reject it; nothing is sent automatically.`,
+      title: "A follow-up to a supplier needs your approval",
+      body: `A supplier has not replied to a request. Approve sending reminder ${round}, or reject it. Nothing is sent automatically.`,
       link: `/approvals/${approval.id}`,
     });
   }
@@ -253,7 +253,7 @@ export async function sendDailyDigest(): Promise<{ sent: boolean }> {
   ];
   await alertOwner({
     type: "OPS_DAILY_DIGEST",
-    title: "Daily procurement digest",
+    title: "Daily summary",
     body: lines.join("\n"),
     link: "/approvals",
   });

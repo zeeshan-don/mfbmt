@@ -255,6 +255,118 @@ export async function confirmFastenerAction(formData: FormData) {
   redirect(`/enquiries/${enquiryId}?saved=1`);
 }
 
+// --- New: bulk acceptance of suggestions ---
+
+/**
+ * Accepts MFBMT's own suggestions for several selected lines at once. These are
+ * proposals, never customer-confirmed facts, so every applied field is recorded
+ * with its source and per-field history exactly like the single-line
+ * "Use this value" action.
+ */
+export async function acceptSuggestionsAction(formData: FormData) {
+  const user = await authorize("enquiries.review");
+  if (!user) redirect("/login");
+
+  const enquiryId = String(formData.get("enquiryId") ?? "");
+  if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
+
+  const itemIds = formData.getAll("itemId").map(String).filter(Boolean);
+  if (itemIds.length === 0) redirect(`/enquiries/${enquiryId}?error=No+lines+selected`);
+
+  const enquiry = await db.enquiry.findUnique({
+    where: { id: enquiryId },
+    include: { items: { where: { id: { in: itemIds } } } },
+  });
+  if (!enquiry || enquiry.organizationId !== user.organizationId) {
+    redirect(`/enquiries/${enquiryId}?error=Not+found`);
+  }
+
+  let acceptedLines = 0;
+  let appliedFields = 0;
+
+  for (const item of enquiry.items) {
+    const existing = parseFastenerSpecJson(item.fastenerSpecJson);
+    const base = existing ?? parseFastenerSpec({ description: item.description });
+    const type = base.type ?? (item.fastenerType as FastenerType | null);
+    if (!type) continue;
+
+    const suggestions = suggestFastenerValues({ ...base, type });
+    if (suggestions.length === 0) continue;
+
+    const fields: Partial<FastenerSpec> = {};
+    for (const suggestion of suggestions) {
+      (fields as Record<string, string | number>)[suggestion.field] =
+        suggestion.field === "pitchMm" || suggestion.field === "lengthMm"
+          ? Number(suggestion.value.replace(/[^\d.]/g, ""))
+          : suggestion.value;
+    }
+
+    const next = withConfirmedFields({
+      spec: base,
+      fields,
+      actor: { id: user.id, name: user.name },
+      source: "OWNER",
+      acceptedSuggestions: suggestions.map((suggestion) => suggestion.field),
+    });
+    const readiness = evaluateFastenerReadiness(next);
+
+    await db.enquiryItem.update({
+      where: { id: item.id },
+      data: {
+        material: next.material ?? null,
+        grade: next.propertyClass ?? null,
+        fastenerSpecJson: stringifyJson(next),
+        fastenerType: next.type ?? null,
+        diameter: next.diameter ?? null,
+        threadSeries: next.threadSeries ?? null,
+        pitchMm: next.pitchMm ?? null,
+        lengthMm: next.lengthMm ?? null,
+        reviewStatus: readiness.quoteMissing.length > 0 ? "NEEDS_CLARIFICATION" : "CONFIRMED",
+        specSource: "OWNER",
+        specConfirmedAt: new Date(),
+      },
+    });
+
+    for (const suggestion of suggestions) {
+      const value = next[suggestion.field as keyof FastenerSpec];
+      if (value == null || String(value).trim() === "") continue;
+      await db.specFieldHistory.create({
+        data: {
+          organizationId: item.organizationId,
+          enquiryItemId: item.id,
+          field: suggestion.field,
+          value: String(value),
+          previousValue: "",
+          source: "OWNER",
+          actorId: user.id,
+          actorName: user.name,
+          note: "Accepted an MFBMT suggestion in the bulk review grid.",
+        },
+      });
+      appliedFields += 1;
+    }
+
+    acceptedLines += 1;
+  }
+
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "enquiry_item.bulk_suggestion_accepted",
+    entityType: "Enquiry",
+    entityId: enquiryId,
+    meta: { enquiryId, selected: itemIds.length, acceptedLines, appliedFields },
+  });
+
+  revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
+  if (acceptedLines === 0) {
+    redirect(
+      `/enquiries/${enquiryId}?error=${encodeURIComponent("No suggestions were available for the selected lines.")}`,
+    );
+  }
+  redirect(`/enquiries/${enquiryId}?saved=1`);
+}
+
 // --- New: bulk field update action ---
 
 export async function bulkApplyAction(formData: FormData) {
@@ -745,6 +857,11 @@ export async function saveFieldUpdatesAction(formData: FormData) {
   });
 
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
+  if (saved.length === 0) {
+    redirect(
+      `/enquiries/${enquiryId}?error=${encodeURIComponent("Nothing was saved: a recorded value is never overwritten from the bulk grid.")}`,
+    );
+  }
   redirect(`/enquiries/${enquiryId}?saved=1`);
 }
 

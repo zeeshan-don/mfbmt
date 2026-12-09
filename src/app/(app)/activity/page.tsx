@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { db } from "@/lib/db";
 import { requireUser } from "@/lib/auth";
+import { ROUTINE_ALERT_TYPES } from "@/lib/audit";
 import { parseJson } from "@/lib/json";
 import { formatDateTime, timeAgo, truncate } from "@/lib/format";
 import { Badge, Button, Card, CardHeader, EmptyState, PageHeader, statusTone } from "@/components/ui";
@@ -28,7 +29,10 @@ export default async function ActivityPage() {
     db.auditLog.findMany({ orderBy: { createdAt: "desc" }, take: 60 }),
     db.backgroundJob.findMany({ orderBy: { createdAt: "desc" }, take: 15 }),
     db.notification.findMany({
-      where: user.role === "OWNER" ? {} : { userId: user.id },
+      where: {
+        ...(user.role === "OWNER" ? {} : { userId: user.id }),
+        type: { notIn: [...ROUTINE_ALERT_TYPES] },
+      },
       orderBy: { createdAt: "desc" },
       take: 30,
     }),

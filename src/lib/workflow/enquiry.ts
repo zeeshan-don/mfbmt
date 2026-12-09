@@ -2,8 +2,6 @@ import { db } from "../db";
 import { writeAudit } from "../audit";
 import { sha256 } from "../crypto";
 import { parseJson, stringifyJson } from "../json";
-import { canQuoteFastener } from "../fasteners/requirements";
-import { parseFastenerSpecJson } from "../fasteners/spec";
 import { classifyMessage } from "../ai/classify";
 import { extractEnquiry, EXTRACTION_PROMPT_VERSION, type SourceDocument } from "../ai/extract";
 import { itemDedupeKey } from "../ai/segmentation";
@@ -783,11 +781,16 @@ export async function extractEnquiryById(
     ),
   );
   let lineNo = await db.enquiryItem.count({ where: { enquiryId: enquiry.id } }).then((count) => count + 1);
+  const existingDescriptions = new Set(enquiry.items.map((row) => row.description.trim().toLowerCase()));
   const createdIds: string[] = [];
   for (const item of extraction.items) {
     const key = itemDedupeKey(item);
     if (existingKeys.has(key)) continue;
+    // On a forced re-extraction (e.g. after an AI rate limit), skip lines whose
+    // description already exists so a successful retry does not duplicate them.
+    if (options.forceDocumentProcessing && existingDescriptions.has(item.description.trim().toLowerCase())) continue;
     existingKeys.add(key);
+    existingDescriptions.add(item.description.trim().toLowerCase());
     const created = await db.enquiryItem.create({
       data: {
         enquiryId: enquiry.id,
@@ -809,7 +812,7 @@ export async function extractEnquiryById(
         sourceRef: item.sourceEvidence?.rowRef ?? item.sourceRef ?? null,
         clarificationQuestion: item.clarificationQuestion,
         reviewStatus:
-          item.rowReview?.flags?.length || item.missingFields.length > 0 ? "NEEDS_CLARIFICATION" : "PENDING",
+          item.rowReview?.flags?.length ? "NEEDS_CLARIFICATION" : "PENDING",
         // Keep how this line was read with the line itself, so a later reviewer
         // can tell vision extraction from a text-only fallback.
         extractedJson: stringifyJson({
@@ -888,13 +891,24 @@ export async function extractEnquiryById(
   const unresolvedSource = extraction.items.some((item) =>
     item.sourceEvidence?.productType?.ambiguous || item.sourceEvidence?.finish?.disagreement,
   );
+  // A rate-limited or timed-out AI pass is transient: the enquiry should keep
+  // going on the rule-based fallback and be retried automatically once the
+  // provider recovers, instead of being parked for human review. Per-day quotas
+  // are NOT retried (they will not reset within the retry window).
+  const isTransientAiFailure =
+    extraction.source === "rule" &&
+    !!extraction.aiError &&
+    !extraction.dailyQuota &&
+    (extraction.aiFailureKind === "rate_limit" ||
+      extraction.aiFailureKind === "timeout" ||
+      extraction.aiFailureKind === "server_error" ||
+      /rate|429|timeout|timed out|502|503|504|unavailable|quota|limit/i.test(extraction.aiError));
 
   let requiresReview =
     items.length === 0 ||
     unreadableFiles > 0 ||
-    extraction.source === "rule" ||
-    autoSourcingBlocked ||
-    unresolvedSource;
+    (extraction.source === "rule" && !isTransientAiFailure) ||
+    autoSourcingBlocked;
   if (deadlineExpired) requiresReview = true;
 
   await db.enquiry.update({
@@ -943,6 +957,50 @@ export async function extractEnquiryById(
   // Defer inventory checks to a separate batch job so extraction is not
   // blocked by sequential per-item stock lookups. The batch job runs them in
   // parallel with a controlled concurrency ceiling.
+
+  // When the AI was rate-limited or timed out, schedule an automatic retry so
+  // the enquiry is re-read once the provider recovers, instead of staying on
+  // the rule-based fallback. The retry runs forced re-extraction. Per-day quotas
+  // are never retried. Attempts are capped and use exponential backoff.
+  if (isTransientAiFailure) {
+    try {
+      const existingRetries = await db.backgroundJob.count({
+        where: {
+          type: JOB_TYPES.EXTRACT_ENQUIRY,
+          status: { in: ["QUEUED", "PROCESSING", "FAILED"] },
+          payloadJson: { contains: enquiry.id },
+        },
+      });
+      if (existingRetries < 4) {
+        const attempt = existingRetries + 1;
+        const delayMs = Math.min(15 * 60 * 1000, 5 * 60 * 1000 * Math.pow(2, attempt - 1));
+        const bucket = Math.floor(Date.now() / 300_000);
+        await enqueueJob({
+          type: JOB_TYPES.EXTRACT_ENQUIRY,
+          payload: { enquiryId: enquiry.id, forceDocumentProcessing: true },
+          idempotencyKey: `reextract:${enquiry.id}:${bucket}`,
+          runAfter: new Date(Date.now() + delayMs),
+          maxAttempts: 4,
+        });
+      } else {
+        // Retries exhausted: surface a neutral alert so the owner can intervene.
+        try {
+          const { notifyOwner } = await import("../audit");
+          await notifyOwner({
+            type: "ENQUIRY_REVIEW",
+            title: "An enquiry could not be read automatically",
+            body: "Automatic retries were exhausted. Please review the request manually.",
+            link: `/enquiries/${enquiry.id}`,
+          });
+        } catch {
+          // best-effort
+        }
+      }
+    } catch (error) {
+      console.warn("[enquiry] could not enqueue AI retry:", error instanceof Error ? error.message : error);
+    }
+  }
+
   if (createdIds.length > 0) {
     await enqueueJob({
       type: JOB_TYPES.CHECK_INVENTORY_BATCH,
@@ -962,12 +1020,10 @@ export async function extractEnquiryById(
     // vision pass was unsure about waits for the human, while unflagged rows
     // continue automatically.
     const rowNeedsReview = Boolean(rowReview?.flags?.length && !rowReview.reviewed);
-    // A missing material or property class does not stop a provisional supplier
-    // quotation; it stops the purchase later. Only size/thread/length gaps make
-    // even a meaningful quote impossible.
-    const requestedSpec = parseFastenerSpecJson(item.fastenerSpecJson);
-    const canQuote = !requestedSpec || canQuoteFastener(requestedSpec);
-    if (!autoSourcingBlocked && !rowNeedsReview && canQuote && item.quantityToSource > 0) {
+    // Missing specs are not a blocker: the supplier can quote provisionally and
+    // the RFQ carries clarification questions for whatever is unresolved. Only
+    // a vision/review gate or a zero quantity stops automatic sourcing.
+    if (!autoSourcingBlocked && !rowNeedsReview && item.quantityToSource > 0) {
       if (sourcingSlots <= 0) {
         cappedItems += 1;
         continue;
@@ -995,21 +1051,19 @@ export async function extractEnquiryById(
       }
     }
   }
+  // Sourcing-cap overflow is informational; it is already visible on the enquiry
+  // page, so we do not raise an alert for it.
   if (cappedItems > 0) {
-    const { notifyOwner } = await import("../audit");
-    await notifyOwner({
-      type: "SOURCING_LIMIT",
-      title: "Sourcing limit reached for an enquiry",
-      body: `${cappedItems} extra item${cappedItems === 1 ? " was" : "s were"} kept for review but not sourced automatically. The configured limit is ${limits.maxItemsPerEnquiry} items per enquiry.`,
-      link: `/enquiries/${enquiry.id}`,
-    });
+    console.info(`[enquiry] ${cappedItems} item(s) kept for review (not auto-sourced) on enquiry ${enquiry.id}`);
   }
 
-  if (items.length > 0) {
+  // Only alert when the enquiry actually needs a human decision. Auto-sourced
+  // enquiries are visible in the enquiries list and need no alert.
+  if (items.length > 0 && requiresReview) {
     const { notifyOwner } = await import("../audit");
     await notifyOwner({
-      type: requiresReview ? "ENQUIRY_REVIEW" : "ENQUIRY_READY",
-      title: requiresReview ? "A new enquiry needs your review" : "A new enquiry is ready",
+      type: "ENQUIRY_REVIEW",
+      title: "A new enquiry needs your review",
       body: `${items.length} product${items.length === 1 ? "" : "s"} read from the request.`,
       link: `/enquiries/${enquiry.id}`,
     });

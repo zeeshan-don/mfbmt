@@ -96,6 +96,8 @@ export type VisionReadingStatus = {
   usage?: AIUsageSnapshot;
   /** Set when a failure stopped the image read. */
   error?: string;
+  /** True when the failure is a per-day quota. */
+  dailyQuota?: boolean;
 };
 
 export type ItemDraft = Omit<ExtractedItem, "industrialSpec"> & {
@@ -1114,12 +1116,16 @@ export type ExtractionOutput = {
   items: ItemDraft[];
   source: "ai" | "rule";
   aiError?: string;
+  /** Neutral failure kind for retry decisions; never a provider name. */
+  aiFailureKind?: string;
+  /** True when the failure is a per-day quota; such failures are not retried automatically. */
+  dailyQuota?: boolean;
   /** Present when original document images were available for a vision read. */
   vision?: VisionReadingStatus;
 };
 
 /** Bump when the prompt or the deterministic filters change. */
-export const EXTRACTION_PROMPT_VERSION = "2026-12-03.context.2";
+export const EXTRACTION_PROMPT_VERSION = "2026-12-09.context.3";
 const VISION_PAGE_CONCURRENCY = 3;
 
 /**
@@ -1323,6 +1329,67 @@ function buildTranscriptionItems(
   }
 
   return { items: finalizeItems(drafted, context.options), rejected };
+}
+
+/**
+ * Deterministically expand combined fastener shorthand into separate items.
+ * "N+W" / "NUT+WASHER" / "BOLT+NUT+WASHER" / "N & W" are 1:1; "double nut" /
+ * "double washer" multiply that component by 2 per base unit. Ambiguous
+ * multipliers are flagged for review instead of being guessed.
+ */
+export function expandCombinedFasteners(items: ItemDraft[]): ItemDraft[] {
+  const out: ItemDraft[] = [];
+  for (const item of items) {
+    const desc = (item.description ?? "").toLowerCase();
+    const ambiguousDouble = /\bdouble\b/.test(desc) && !/\bdouble\s+(nut|washer)\b/.test(desc);
+    if (ambiguousDouble) {
+      out.push({
+        ...item,
+        missingFields: [...item.missingFields, "quantity"],
+        rowReview: { flags: ["quantity_ambiguous"], reasons: ["ambiguous multiplier"], reviewed: false },
+      });
+      continue;
+    }
+    const hasShorthand =
+      /\bn\s*\+\s*w\b/.test(desc) ||
+      /\bnut\s*\+\s*washer\b/.test(desc) ||
+      /\bbolt\s*\+\s*nut\s*\+\s*washer\b/.test(desc) ||
+      /\bn\s*&\s*w\b/.test(desc) ||
+      /\bdouble\s+(nut|washer)\b/.test(desc) ||
+      /\bn\s*\+\s*nut\b/.test(desc);
+    if (!hasShorthand) {
+      out.push(item);
+      continue;
+    }
+    const baseQty = item.quantity ?? 1;
+    const ambiguous = /\bdouble\b/.test(desc) && !/\bdouble\s+(nut|washer)\b/.test(desc);
+    const components: Array<{ kind: "bolt" | "nut" | "washer"; multiplier: number }> = [];
+    const hasBolt = /\b(bolts?|b)\b/.test(desc);
+    const hasNut = /\b(nuts?|n)\b/.test(desc);
+    const hasWasher = /\b(washers?|w)\b/.test(desc);
+    if (hasBolt) components.push({ kind: "bolt", multiplier: 1 });
+    if (hasNut) components.push({ kind: "nut", multiplier: /\bdouble\s+nut\b/.test(desc) ? 2 : 1 });
+    if (hasWasher) components.push({ kind: "washer", multiplier: /\bdouble\s+washer\b/.test(desc) ? 2 : 1 });
+    // If no components detected, keep original.
+    if (components.length === 0) {
+      out.push(item);
+      continue;
+    }
+    // Deduplicate components (e.g. "nut" matched twice).
+    const seen = new Set<string>();
+    const unique = components.filter((c) => (seen.has(c.kind) ? false : (seen.add(c.kind), true)));
+    for (const comp of unique) {
+      const newItem: ItemDraft = {
+        ...item,
+        description: comp.kind.toUpperCase(),
+        quantity: baseQty * comp.multiplier,
+        missingFields: ambiguous ? [...item.missingFields, "quantity"] : item.missingFields,
+        rowReview: ambiguous ? { flags: ["quantity_ambiguous"], reasons: ["ambiguous multiplier"], reviewed: false } : item.rowReview,
+      };
+      out.push(newItem);
+    }
+  }
+  return out;
 }
 
 export async function extractEnquiry(
@@ -1564,6 +1631,7 @@ export async function extractEnquiry(
       includedOcrText: documents.some((doc) => doc.images?.length && doc.text.trim().length > 0),
       includedStructuredTables: documents.some((doc) => (doc.tables?.length ?? 0) > 0),
       error: stopReason,
+      dailyQuota: /per.?day|daily/i.test(stopReason ?? ""),
     };
 
     if (readGroups > 0) {
@@ -1663,6 +1731,8 @@ export async function extractEnquiry(
       items: trustedRuleItems,
       source: "rule",
       aiError: `The document images could not be read by the vision model. ${vision.error}`,
+      aiFailureKind: vision.dailyQuota ? "rate_limit" : "vision_error",
+      dailyQuota: vision.dailyQuota,
       vision,
     };
     return output;
@@ -1687,6 +1757,7 @@ export async function extractEnquiry(
       "Multimodal reading: when page images or photos are attached, interpret the image itself, not only the OCR text. Use the image for layout: which column is the quantity, how a description wraps across lines, where one row ends and the next begins, and which text is page furniture. Combine the image with the OCR text and the structured tables; they may disagree. " +
       "Table rules: a column headed QTY/QUANTITY is the quantity. When no header is visible, the rightmost purely numeric column is normally the requested quantity. Never use a dimension such as '3 METER LENGTH', '8 MM', 'M10 x 3000mm' or a line/row number as the quantity. A cell such as '1,600' or '57,000' is the integer 1600 or 57000. A description wrapped over two lines is one product, not two. Rows with the same product family but different sizes are separate items and must not be merged. Ignore page numbers, watermarks such as 'Page 3 of 9' and repeated table headers. If the image and the text disagree on a quantity or size, keep the value visible in the image, record the conflict in notes and add the field to missingFields. " +
       "Fastener rules: threaded rod, thread rod and all-thread rod; hex nut; flat washer; spring washer; and drop-in anchor are industrial fasteners. A clearly stated metric diameter such as '8 MM', '10 MM' or 'M8' is the nominal diameter and is written M8 or M10 in the size field, while '3 METER LENGTH' is a 3000 mm length in the structured length. Preserve manufacturer part numbers exactly (for example NT33008) in otherSpecs.partNumber. " +
+      "Combined shorthand such as 'N+W', 'NUT+WASHER', 'BOLT+NUT+WASHER' or 'N & W' is a 1:1 shorthand: extract each component as its own item with the SAME quantity as the bolt. The word 'double' is a multiplier: 'double nut' / 'double washer' means 2 of that component per bolt, so a line of 100 bolts with 'double nut' and 'double washer' becomes 100 bolts, 200 nuts and 200 washers. When the multiplier is ambiguous (for example 'double' without a clear base quantity, or 'double' applied to an unclear component), do not guess: extract the component with the base quantity, add 'quantity' to its missingFields and mark it for review. Keep the original combined wording in each item's description. " +
       "If only NUT is legible, keep NUT and add Product type to missingFields. Assign HEX NUT only when the HEX qualifier is legible on that same row. " +
       "For every fastener row the description must be the customer's FULL wording for that row, never just the family name: include the part number label, the stated size, any stated length wording and any finish or note. Examples: 'THREADED ROD PART NO: NT33008 SIZE 8 MM 3 METER LENGTH' and 'MTC Threaded Rod EG Finish M10 x 3000mm CN'. Also copy a stated length into otherSpecs.length, a stated finish wording into otherSpecs.finishWording and a short note or country token such as CN into otherSpecs.note, exactly as written. Never invent material, property class, thread pitch, standard, finish or certification: when 'EG Finish' or 'CN' is stated, keep those words as source evidence instead of guessing a canonical meaning. " +
       "Deduplicate the same product repeated in the body, a pasted document and attachments. Do not merge genuinely separate row items whose quantities, specifications or source positions differ. " +
@@ -1738,6 +1809,8 @@ export async function extractEnquiry(
       items: ruleItems,
       source: "rule",
       aiError: ai.error,
+      aiFailureKind: ai.failureKind,
+      dailyQuota: ai.dailyQuota,
       vision,
     };
     return output;
@@ -1748,7 +1821,7 @@ export async function extractEnquiry(
   const parsedRows = parseModelItems(ai.data.items ?? []);
   const customerContext = mergeCustomerContext(ai.data.customerContext, deterministicContext);
   const sanitizedItems = sanitizeAiItems(parsedRows.items, customerContext);
-  const items = withEvidence(dedupeExtractedItems(finalizeItems(sanitizedItems, options)));
+  const items = expandCombinedFasteners(withEvidence(dedupeExtractedItems(finalizeItems(sanitizedItems, options))));
   const modelRowIssues = parsedRows.rejected;
   const resolvedDeadline = ai.data.responseDeadline || deadline?.iso || null;
   const resolvedDeadlineEvidence = ai.data.responseDeadlineEvidence ?? deadlineEvidence;
