@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { normalizeMaterial, normalizePressure, normalizeSchedule, normalizeSize, sizeToMm } from "./normalize";
+import { lookupPipeDimensions } from "./pipeDimensions";
 
 /**
  * Configurable industrial product specifications for OGS.
@@ -284,7 +285,7 @@ export function extractIndustrialAttributes(
   const grade = clean(input.grade) ?? text.match(/\b(?:uns\s*[a-z]\d{4,5}|gr\.?\s*[0-9a-z.]+|astm\s*a\d+(?:\s*(?:gr\.?|grade)\s*[a-z0-9]+)?|a\d{3}\s*(?:gr\.?|grade)?\s*[a-z]?|a194\s*(?:gr\.?|grade)?\s*(?:2hm?|8m?|7|4))\b/i)?.[0];
   const pressure = clean(input.pressureRating) ?? text.match(/\b(?:class\s*(?:150|300|400|600|900|1500|2500)|pn\s*\d+|\d+(?:\.\d+)?\s*(?:bar|psi))\b/i)?.[0];
   const schedule = clean(input.schedule) ?? text.match(/\b(?:sch\s*-?\s*\d+|schedule\s*\d+)\b/i)?.[0];
-  const standard = clean(input.standard) ?? text.match(/\b(?:asme\s*[a-z]?\d+(?:\.\d+)?|ansi\s*[a-z]?\d+(?:\.\d+)?|astm\s*[a-z]\d+|api\s*\d+[a-z]?|din\s*\d+|bs\s*\d+|en\s*\d+|iso\s*\d+|nace\s*mr\d+)\b/i)?.[0];
+  const standard = clean(input.standard) ?? text.match(/\b(?:asme\s*[a-z]?\d+(?:\.\d+)?|ansi\s*[a-z]?\d+(?:\.\d+)?|astm\s*[a-z]\d+|api\s*\d+[a-z]?|din\s*\d+|bs\s*\d+|en\s*\d+|iso\s*\d+|nace\s*mr\d+|mss\s*sp[-\s]?\d+)\b/i)?.[0];
   const brand = clean(input.brand) ?? clean(other.brand);
 
   const set = (key: string, value: string | null | undefined) => {
@@ -294,16 +295,27 @@ export function extractIndustrialAttributes(
 
   switch (category) {
     case "Pipes": {
+      const pipeDimensions = lookupPipeDimensions(size, schedule);
       set("material", material);
       set("grade", grade);
       set("nominalSize", size);
       set("schedule", schedule);
       set("standard", standard);
-      set("outsideDiameter", other.outsideDiameter ?? capture(text, /\b(?:od|outside\s*diameter)\s*[:=]?\s*([\d.,]+\s*mm)/i));
-      set("wallThickness", other.wallThickness ?? capture(text, /\b(?:wt|wall\s*thickness|thickness)\s*[:=]?\s*([\d.,]+\s*mm)/i));
+      set(
+        "outsideDiameter",
+        other.outsideDiameter ??
+          capture(text, /\b(?:od|outside\s*diameter)\s*[:=]?\s*([\d.,]+\s*mm)/i) ??
+          (pipeDimensions ? `${pipeDimensions.outsideDiameterMm} mm` : null),
+      );
+      set(
+        "wallThickness",
+        other.wallThickness ??
+          capture(text, /\b(?:wt|wall\s*thickness|thickness)\s*[:=]?\s*([\d.,]+\s*mm)/i) ??
+          (pipeDimensions ? `${pipeDimensions.wallThicknessMm} mm` : null),
+      );
       set("length", other.length ?? capture(text, /\b(?:length|long)\s*[:=]?\s*([\d.,]+\s*(?:m|mm|ft))/i));
-      set("manufacturingType", other.manufacturingType ?? (/seamless/i.test(lower) ? "Seamless" : /erw|welded/i.test(lower) ? "Welded" : null));
-      set("endPreparation", other.endPreparation ?? (/\bbw\b|butt\s*weld|bevel/i.test(lower) ? "Bevelled" : /\bpe\b|plain\s*end/i.test(lower) ? "Plain end" : /\bthd\b|thread/i.test(lower) ? "Threaded" : /\bsw\b|socket/i.test(lower) ? "Socket" : null));
+      set("manufacturingType", other.manufacturingType ?? (/seamless|\bsmls\b/i.test(lower) ? "Seamless" : /erw|welded/i.test(lower) ? "Welded" : null));
+      set("endPreparation", other.endPreparation ?? (/\bbw\b|butt\s*weld|bevel|\bbe\b/i.test(lower) ? "Bevelled" : /\bpe\b|plain\s*end/i.test(lower) ? "Plain end" : /\bthd\b|thread/i.test(lower) ? "Threaded" : /\bsw\b|socket/i.test(lower) ? "Socket" : null));
       set("coating", other.coating ?? (/galvan/i.test(lower) ? "Galvanized" : /epoxy|fbe/i.test(lower) ? "Epoxy/FBE" : /paint/i.test(lower) ? "Painted" : null));
       set("certification", other.certification ?? (/en\s*10204\s*3\.1/i.test(lower) ? "EN 10204 3.1" : /mill\s*certificate/i.test(lower) ? "Mill certificate" : null));
       set("lengthBasis", other.lengthBasis ?? (/double\s*random/i.test(lower) ? "Double random" : /random\s*length/i.test(lower) ? "Random length" : /per\s*(?:meter|metre|m)\b/i.test(lower) ? "Per metre" : /per\s*(?:length|joint)\b/i.test(lower) ? "Per length" : null));
@@ -311,10 +323,10 @@ export function extractIndustrialAttributes(
       break;
     }
     case "Valves": {
-      set("valveType", other.valveType ?? (lower.match(/\b(gate|ball|globe|check|butterfly|needle|plug|diaphragm|safety|relief)\s+valve\b/i)?.[1]));
+      set("valveType", other.valveType ?? (lower.match(/\b(gate|ball|globe|check|butterfly|needle|plug|diaphragm|safety|relief)\b/i)?.[1] ?? (/\bvlv[-\s]?gate\b/i.test(lower) ? "gate" : null)));
       set("size", size);
       set("pressureClass", pressure);
-      set("endConnection", other.endConnection ?? (/butt\s*weld|\bbw\b/i.test(lower) ? "Butt weld" : /socket\s*weld|\bsw\b/i.test(lower) ? "Socket weld" : /flang/i.test(lower) ? "Flanged" : /thread|npt/i.test(lower) ? "Threaded" : null));
+      set("endConnection", other.endConnection ?? (/flg[-\s]?rf|flanged/i.test(lower) ? "Flanged" : /butt\s*weld|\bbw\b|\bbe\b/i.test(lower) ? "Butt weld" : /socket\s*weld|\bsw\b/i.test(lower) ? "Socket weld" : /thread|npt/i.test(lower) ? "Threaded" : null));
       set("bodyMaterial", clean(input.material) ?? other.bodyMaterial ?? material);
       set("trimMaterial", other.trimMaterial ?? capture(text, /\btrim\s*[:=]?\s*([a-z0-9 /-]{2,30})/i));
       set("operation", other.operation ?? (/hand\s*wheel|handwheel/i.test(lower) ? "Handwheel" : /lever/i.test(lower) ? "Lever" : /pneumatic/i.test(lower) ? "Pneumatic" : /electric|motor/i.test(lower) ? "Electric" : null));
@@ -323,7 +335,7 @@ export function extractIndustrialAttributes(
       break;
     }
     case "Flanges": {
-      set("flangeType", other.flangeType ?? (/weld\s*neck|\bwn\b/i.test(lower) ? "Weld neck" : /slip[\s-]*on|\bso\b/i.test(lower) ? "Slip on" : /blind/i.test(lower) ? "Blind" : /lap\s*joint/i.test(lower) ? "Lap joint" : /thread/i.test(lower) ? "Threaded" : /socket/i.test(lower) ? "Socket weld" : null));
+      set("flangeType", other.flangeType ?? (/blind|\bbld\b/i.test(lower) ? "Blind" : /weld\s*neck|\bwn\b/i.test(lower) ? "Weld neck" : /slip[\s-]*on|\bso\b/i.test(lower) ? "Slip on" : /lap\s*joint/i.test(lower) ? "Lap joint" : /thread/i.test(lower) ? "Threaded" : /socket|\bsw\b/i.test(lower) ? "Socket weld" : null));
       set("nominalSize", size);
       set("pressureClass", pressure);
       set("facing", other.facing ?? (/\brtj\b|ring\s*type\s*joint/i.test(lower) ? "RTJ" : /\bff\b|flat\s*face/i.test(lower) ? "FF" : /\brf\b|raised\s*face/i.test(lower) ? "RF" : null));
@@ -334,12 +346,12 @@ export function extractIndustrialAttributes(
       break;
     }
     case "Fittings": {
-      set("fittingType", other.fittingType ?? (lower.match(/\b(elbow|tee|reducer|coupling|union|cap|nipple|bend|cross|plug|bushing)\b/i)?.[1]));
+      set("fittingType", other.fittingType ?? (lower.match(/\b(elbow|tee|reducer|coupling|union|cap|nipple|bend|cross|plug|bushing|sockolet|threadolet|weldolet|olet)\b/i)?.[1] ?? (/el[-\s]?90|el[-\s]?45/i.test(lower) ? "elbow" : /eq[-\s]?tee|red[-\s]?tee/i.test(lower) ? "tee" : null)));
       set("size", size);
       set("schedule", schedule);
       set("material", material);
       set("grade", grade);
-      set("connection", other.connection ?? (/butt\s*weld|\bbw\b/i.test(lower) ? "Butt weld" : /socket\s*weld|\bsw\b/i.test(lower) ? "Socket weld" : /flang/i.test(lower) ? "Flanged" : /thread|npt/i.test(lower) ? "Threaded" : null));
+      set("connection", other.connection ?? (/butt\s*weld|\bbw\b|\bbe\b/i.test(lower) ? "Butt weld" : /socket\s*weld|\bsw\b/i.test(lower) ? "Socket weld" : /flang/i.test(lower) ? "Flanged" : /thread|npt/i.test(lower) ? "Threaded" : null));
       set("standard", standard);
       break;
     }

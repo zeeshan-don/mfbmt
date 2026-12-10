@@ -114,11 +114,13 @@ function extractAttributes(description: string) {
   const size =
     description.match(/\b(?:dn\s*\d+|\d+(?:\.\d+)?\s*(?:inch|in|"|mm)|\d+\/\d+\s*(?:inch|in|")?)\b/i)?.[0] ?? null;
   const material =
-    description.match(/\b(?:ss\s*-?\s*(?:316l?|304l?)|stainless\s*steel(?:\s*(?:316l?|304l?))?|ss\s*(?:304|316)|mild\s*steel|carbon\s*steel|galvanized|pvc|upvc|ppr|hdpe|brass|cast\s*iron|ductile\s*iron|copper)\b/i)?.[0] ??
+    description.match(/\b(?:ss\s*-?\s*(?:316l?|304l?)|stainless\s*steel(?:\s*(?:316l?|304l?))?|ss\s*(?:304|316)|mild\s*steel|carbon\s*steel|galvanized|pvc|upvc|ppr|hdpe|brass|cast\s*iron|ductile\s*iron|copper|a\d{3,4}[a-z]*)\b/i)?.[0] ??
     null;
-  const grade = description.match(/\b(?:gr\.?\s*[0-9.]+\s*[a-z]?|8\.8|10\.9|12\.9|a2-70|a4-70|a4-80)\b/i)?.[0] ?? null;
-  const pressureRating = description.match(/\b(?:class\s*\d+|pn\s*\d+|\d+\s*(?:bar|psi))\b/i)?.[0] ?? null;
-  const schedule = description.match(/\b(?:sch\s*-?\s*\d+|schedule\s*\d+)\b/i)?.[0] ?? null;
+  const grade =
+    description.match(/\b(?:gr\.?\s*[0-9.]+\s*[a-z]?|8\.8|10\.9|12\.9|a2-70|a4-70|a4-80|a\d{3,4}[a-z]*(?:[- ](?:gr\.?\s*)?[a-z0-9][a-z0-9 .]*)?)\b/i)?.[0] ?? null;
+    const pressureRating =
+    description.match(/\b(?:cl(?:ass)?\s*\d+|pn\s*\d+|\d+\s*(?:bar|psi))\b/i)?.[0] ?? null;
+  const schedule = description.match(/\b(?:sch\s*-?\s*\d+|schedule\s*\d+|s[-\s]?(?:40|80|10|20|30|60|120|160|xs|xxs))\b/i)?.[0] ?? null;
   const standard = description.match(/\b(?:asme\s*b16\.\d+|ansi\s*b16\.\d+|astm\s*a\d+|din\s*\d+|bs\s*\d+|en\s*\d+)\b/i)?.[0] ?? null;
   return { size, material, grade, pressureRating, schedule, standard };
 }
@@ -134,6 +136,10 @@ function draftFor(input: {
   manufacturer?: string | null;
   model?: string | null;
   compatibleEquipment?: string | null;
+  /** Structured primary size from a dedicated column (e.g. End1Size). */
+  sizeOverride?: string | null;
+  /** Structured secondary size from a dedicated column (e.g. End2Size). */
+  secondarySize?: string | null;
   /** Stated attribute wording from sibling columns or a section heading. */
   attributeText?: string | null;
 }): ItemDraft | null {
@@ -163,10 +169,16 @@ function draftFor(input: {
     // the product context, so it is not an arbitrary serial number.
     description = `Spare part ${partNumber}`;
   }
-  if (!hasProductEvidence(description) || isClearlyNonProductText(description)) return null;
+  if (!hasProductEvidence(description) || isClearlyNonProductText(description)) { return null; }
 
   const attrs = extractAttributes(description);
+  if (input.sizeOverride?.trim()) {
+    attrs.size = normalizeSize(input.sizeOverride.trim()) ?? input.sizeOverride.trim();
+  }
   const otherSpecs: Record<string, string> = {};
+  if (input.secondarySize?.trim()) {
+    otherSpecs.secondarySize = normalizeSize(input.secondarySize.trim()) ?? input.secondarySize.trim();
+  }
   if (partNumber) otherSpecs.partNumber = partNumber;
   if (input.oldPartNumber?.trim()) otherSpecs.oldPartNumber = input.oldPartNumber.trim().toUpperCase();
   if (input.manufacturer?.trim()) otherSpecs.manufacturer = input.manufacturer.trim();
@@ -221,6 +233,7 @@ type TableColumn =
   | "compatibleEquipment"
   | "specifications"
   | "size"
+  | "secondarySize"
   | "length"
   | "thread"
   | "material"
@@ -233,6 +246,7 @@ type TableColumn =
 export type TableHeaderAttribute =
   | "description"
   | "size"
+  | "secondarySize"
   | "length"
   | "diameter"
   | "thread"
@@ -257,9 +271,11 @@ export type TableHeaderReading = {
 
 function classifySegment(header: string): TableColumn {
   if (!header) return "ignore";
-  if (/^(?:no|sr|s no|sno|serial|serial no|item no|item number|sl|sl no|sequence|seq|line|line no|#)$/.test(header)) {
+  if (/^(?:no|sr|s\.?\s*no\.?|sno|serial|serial\.?\s*no\.?|item no|item number|sl|sl\.?\s*no\.?|sequence|seq|line|line no|#)$/.test(header)) {
     return "sequence";
   }
+  if (/end\s*2\s*size|secondary\s*size|size\s*2/.test(header)) return "secondarySize";
+  if (/end\s*1\s*size|primary\s*size|size\s*1/.test(header)) return "size";
   if (/^(?:description|desc|item description|material description|goods description|product description|description of goods|material|item|product|particulars|details|name|item name|product name)$/.test(header)) {
     return "description";
   }
@@ -270,7 +286,8 @@ function classifySegment(header: string): TableColumn {
   if (/^(?:part|part no|part number|p\/n|pn|mfr part no|mfr p\/n|manufacturer part no|catalog no|catalogue no|cat no|sku|code|product code|item code)$/.test(header)) {
     return "partNumber";
   }
-  if (/^(?:qty|quantity|required qty|req qty|order qty|quantities|amount|stock|on hand)$/.test(header)) return "quantity";
+  if (/^(?:qty|quantity|required qty|req\.?\s*qty|order qty|quantities|amount|stock|on hand)$/.test(header)) return "quantity";
+  if (/remark|note|comment/.test(header)) return "specifications";
   if (/^(?:unit|uom|u\/m|unit of measure|units|packing|pack)$/.test(header)) return "unit";
   if (/^(?:make|manufacturer|mfr|brand|vendor|supplier)$/.test(header)) return "manufacturer";
   if (/^(?:compatible equipment|equipment|application|used on|for)$/.test(header)) return "compatibleEquipment";
@@ -288,6 +305,8 @@ function classifySegment(header: string): TableColumn {
 
 function attributeForSegment(header: string): TableHeaderAttribute | null {
   if (/^(?:description|desc|item description|goods description|product description|material description|particulars|details|name|item name|product name)$/.test(header)) return "description";
+  if (/end\s*2\s*size|secondary\s*size|size\s*2/.test(header)) return "secondarySize";
+  if (/end\s*1\s*size|primary\s*size|size\s*1/.test(header)) return "size";
   if (/^(?:size|sizes|dimension|dimensions|nominal size|thread size)$/.test(header)) return "size";
   if (/^(?:diameter|dia)$/.test(header)) return "diameter";
   if (/^(?:length|len|length mm|length \(mm\))$/.test(header)) return "length";
@@ -503,6 +522,8 @@ export function tableItems(table: ExtractedTable, filename: string): ItemDraft[]
       manufacturer: pick("manufacturer"),
       model: pick("model"),
       compatibleEquipment: pick("compatibleEquipment"),
+      sizeOverride: pick("size"),
+      secondarySize: pick("secondarySize"),
       attributeText,
     });
     if (item) items.push(item);

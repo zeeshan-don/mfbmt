@@ -48,12 +48,13 @@ describe("OGS industrial extraction", () => {
     expect(spec?.attributes.schedule).toBeTruthy();
     expect(spec?.attributes.standard).toBeTruthy();
     expect(spec?.attributes.endPreparation).toBeTruthy();
-    // Not stated anywhere: must be reported missing, never invented.
-    expect(spec?.attributes.outsideDiameter).toBeUndefined();
-    expect(spec?.attributes.wallThickness).toBeUndefined();
-    expect(spec?.missingRequired).toEqual(expect.arrayContaining(["Outside diameter", "Wall thickness"]));
-    expect(item.missingFields).toEqual(expect.arrayContaining(["Outside diameter", "Wall thickness"]));
-    expect(item.clarificationQuestion).toMatch(/outside diameter|wall thickness/i);
+    // Derived from the ASME B36.10M table for NPS 6 / Schedule 40, not invented.
+    expect(spec?.attributes.outsideDiameter).toBe("168.3 mm");
+    expect(spec?.attributes.wallThickness).toBe("7.11 mm");
+    expect(spec?.missingRequired).not.toContain("Outside diameter");
+    expect(spec?.missingRequired).not.toContain("Wall thickness");
+    expect(item.missingFields).not.toContain("Outside diameter");
+    expect(item.missingFields).not.toContain("Wall thickness");
   });
 
   it("preserves the customer's original wording and source reference", () => {

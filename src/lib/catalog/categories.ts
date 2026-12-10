@@ -49,7 +49,7 @@ export const CATEGORIES: CategoryRule[] = [
   },
   {
     name: "Pipe Fittings",
-    synonyms: ["elbow", "tee", "reducer", "coupling", "union", "nipple", "cap", "bend", "fitting"],
+    synonyms: ["elbow", "tee", "reducer", "coupling", "union", "nipple", "cap", "bend", "fitting", "el-90", "el-45", "eq-tee", "red-tee", "sockolet", "threadolet", "weldolet", "olet"],
     required: ["size", "material"],
     optional: ["pressureRating", "schedule", "standard", "brand"],
     variantRequired: false,
@@ -57,7 +57,7 @@ export const CATEGORIES: CategoryRule[] = [
   },
   {
     name: "Valves",
-    synonyms: ["valve", "gate valve", "ball valve", "globe valve", "check valve", "butterfly"],
+    synonyms: ["valve", "gate valve", "ball valve", "globe valve", "check valve", "butterfly", "vlv", "gate"],
     required: ["size", "material", "pressureRating", "typeVariant"],
     optional: ["standard", "brand"],
     variantRequired: true,
@@ -65,7 +65,7 @@ export const CATEGORIES: CategoryRule[] = [
   },
   {
     name: "Flanges",
-    synonyms: ["flange", "weld neck", "slip on", "blind flange"],
+    synonyms: ["flange", "weld neck", "slip on", "blind flange", "flg", "wn flg", "sw flg", "blind flg"],
     required: ["size", "pressureRating", "material"],
     optional: ["standard", "schedule"],
     variantRequired: false,
@@ -142,6 +142,14 @@ export const CATEGORIES: CategoryRule[] = [
     optional: ["standard"],
     variantRequired: true,
     searchHints: [],
+  },
+  {
+    name: "Pipes & Tubing",
+    synonyms: ["pipe", "pipes", "piping", "tube", "tubing", "tubular", "pipework"],
+    required: ["size", "material"],
+    optional: ["schedule", "pressureRating", "standard", "grade"],
+    variantRequired: false,
+    searchHints: ["pipe", "tubing", "carbon steel pipe"],
   },
   {
     name: "Other Industrial Supplies",

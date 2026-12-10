@@ -11,6 +11,10 @@ export type ClassifyInput = {
   senderKind?: string | null;
   excludedCategory?: string | null;
   organizationId?: string | null;
+  /** Sender address, used to detect automated/marketing mail. */
+  from?: string | null;
+  /** Selected email headers, used to detect automated/marketing mail. */
+  headers?: Record<string, string> | null;
   /**
    * Whether an external AI provider may read this message. Unknown senders are
    * classified locally until the owner confirms they are a business contact.
@@ -35,6 +39,12 @@ const RFQ_WORDS = [
 ];
 const AVAILABILITY_WORDS = ["do you have", "do you stock", "in stock", "availability", "is this available", "have you got"];
 const NON_RFQ_BUSINESS = ["invoice", "payment", "delivery note", "statement", "ledger", "cheque", "vat", "trn"];
+const MARKETING_WORDS = [
+  "unsubscribe", "opt out", "opt-out", "view in browser", "view this email in your browser",
+  "manage preferences", "email preferences", "newsletter", "campaign", "webinar", "digest",
+  "promotional", "marketing", "mailing list", "subscription", "weekly update", "monthly update",
+  "no longer want to receive", "update your preferences",
+];
 const PRODUCT_HINTS = [
   "elbow", "valve", "flange", "gasket", "hose", "fitting", "bolt", "nut", "washer", "pipe",
   "ss", "stainless", "pvc", "ppr", "hdpe", "steel", "hammer", "coupling", "tee", "reducer",
@@ -44,6 +54,37 @@ const PRODUCT_HINTS = [
 
 function countMatches(text: string, words: string[]): number {
   return words.reduce((acc, word) => (text.includes(word) ? acc + 1 : acc), 0);
+}
+
+/** True when the sender/header/body signals an automated or marketing email. */
+export function isAutomatedOrMarketingEmail(input: {
+  text?: string | null;
+  subject?: string | null;
+  from?: string | null;
+  headers?: Record<string, string> | null;
+}): boolean {
+  const text = `${input.subject ?? ""}\n${input.text ?? ""}`.toLowerCase();
+  const from = (input.from ?? "").toLowerCase();
+  const headers = input.headers ?? {};
+  const headerLower: Record<string, string> = {};
+  for (const key of Object.keys(headers)) headerLower[key.toLowerCase()] = String(headers[key] ?? "").toLowerCase();
+
+  let score = countMatches(text, MARKETING_WORDS);
+  const automatedSender =
+    /(no-?reply|donotreply|do-not-reply|mailer-daemon|postmaster|notifications?@|newsletter@|marketing@|updates@|digest@)/i.test(from);
+  if (automatedSender) score += 2;
+  const listUnsubscribe = headerLower["list-unsubscribe"];
+  if (listUnsubscribe) score += 2;
+  const autoSubmitted = headerLower["auto-submitted"];
+  if (autoSubmitted && !/no/i.test(autoSubmitted)) score += 2;
+  const precedence = headerLower["precedence"];
+  if (precedence && /bulk|list|junk/i.test(precedence)) score += 2;
+
+  const rfqScore = countMatches(text, RFQ_WORDS);
+  // Strong marketing signal with no quotation intent.
+  if (score >= 2 && rfqScore === 0) return true;
+  if (score >= 4) return true;
+  return false;
 }
 
 /**
@@ -83,6 +124,22 @@ export function ruleClassify(input: ClassifyInput): ClassificationResult {
   const supplierScore = countMatches(text, SUPPLIER_WORDS);
   const businessScore = countMatches(text, NON_RFQ_BUSINESS);
   const hasQuantity = /\b\d+\s*(pcs|pc|pieces?|nos?|units?|kg|m|sets?|box(es)?)\b/i.test(text);
+
+  const marketing = isAutomatedOrMarketingEmail({
+    text: input.text,
+    subject: input.subject,
+    from: input.from,
+    headers: input.headers,
+  });
+  if (marketing && rfqScore === 0) {
+    return {
+      classification: "BUSINESS_OTHER",
+      confidence: 0.9,
+      reason: "This looks like a marketing or automated email, not a quotation request.",
+      mentionsProducts: false,
+      isQuotationRequest: false,
+    };
+  }
   const hasSpec = /\b\d+\s*[x×]\s*\d+/.test(text);
 
   if (personalScore > 0 && productScore === 0 && rfqScore === 0) {
@@ -228,6 +285,30 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
   const rule = ruleClassify(input);
   const excluded = input.excludedCategory;
 
+  const lowerText = `${input.subject ?? ""}\n${input.text ?? ""}`.toLowerCase();
+  const rfqScore = countMatches(lowerText, RFQ_WORDS);
+  const marketing = isAutomatedOrMarketingEmail({
+    text: input.text,
+    subject: input.subject,
+    from: input.from,
+    headers: input.headers,
+  });
+  // A marketing/automated email is never a quotation request, even when the
+  // model (or a product word) would otherwise label it as one.
+  if (marketing && rfqScore === 0) {
+    return {
+      result: {
+        classification: "BUSINESS_OTHER",
+        confidence: 0.9,
+        reason: "This looks like a marketing or automated email, not a quotation request.",
+        mentionsProducts: false,
+        isQuotationRequest: false,
+      },
+      source: "rule",
+      needsReview: false,
+    };
+  }
+
   // An unambiguous single-product price request must stay an RFQ even when
   // the AI model would otherwise relabel it as availability or unclear.
   if (!excluded || !["FAMILY", "PERSONAL", "OTHER"].includes(excluded)) {
@@ -329,6 +410,15 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
     result.reason = "An attachment was received, so this is treated as a quotation request.";
     result.mentionsProducts = true;
     result.isQuotationRequest = true;
+  }
+
+  // Marketing/automated mail must never become an RFQ, even if the model says so.
+  if (marketing && rfqScore === 0 && result.classification === "RFQ") {
+    result.classification = "BUSINESS_OTHER";
+    result.confidence = 0.9;
+    result.reason = "This looks like a marketing or automated email, not a quotation request.";
+    result.mentionsProducts = false;
+    result.isQuotationRequest = false;
   }
 
   // Safety: an RFQ must be consistent with the message actually asking for pricing.

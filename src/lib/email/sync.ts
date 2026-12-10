@@ -398,6 +398,12 @@ async function gmailMessage(
     return { ok: true, ingested: !acceptance.duplicate };
   }
 
+  const gmailHeaders: Record<string, string> = {};
+  for (const name of ["List-Unsubscribe", "List-Unsubscribe-Post", "Auto-Submitted", "Precedence", "X-Mailer", "X-Campaign", "X-Mailgun-Sid"]) {
+    const value = header(payload, name);
+    if (value) gmailHeaders[name] = value;
+  }
+
   const result = await ingestInboundMessage({
     channel: "EMAIL",
     externalMessageId: messageId,
@@ -409,6 +415,7 @@ async function gmailMessage(
     receivedAt,
     conversationExternalId: message.threadId ?? null,
     attachments: accepted,
+    headers: gmailHeaders,
   });
 
   if (attachmentFailures.length > 0) {
@@ -729,6 +736,15 @@ async function graphIngest(token: string, message: GraphMessage): Promise<Messag
     };
   }
 
+  const graphHeaders: Record<string, string> = {};
+  for (const h of message.internetMessageHeaders ?? []) {
+    if (!h.name) continue;
+    const lower = h.name.toLowerCase();
+    if (["list-unsubscribe", "list-unsubscribe-post", "auto-submitted", "precedence", "x-mailer", "x-campaign"].includes(lower)) {
+      graphHeaders[h.name] = h.value ?? "";
+    }
+  }
+
   const result = await ingestInboundMessage({
     channel: "EMAIL",
     externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
@@ -741,6 +757,7 @@ async function graphIngest(token: string, message: GraphMessage): Promise<Messag
     receivedAt,
     conversationExternalId: message.conversationId ?? null,
     attachments: accepted,
+    headers: graphHeaders,
   });
 
   if (attachmentFailures.length > 0) {

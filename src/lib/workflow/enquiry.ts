@@ -6,6 +6,9 @@ import { classifyMessage } from "../ai/classify";
 import { extractEnquiry, EXTRACTION_PROMPT_VERSION, type SourceDocument } from "../ai/extract";
 import { itemDedupeKey } from "../ai/segmentation";
 import { processDocumentPackage } from "../intake/documentPackage";
+import type { ProcessDocumentPackageResult } from "../intake/documentPackage";
+import { buildManifestFromSources, understandDocumentPacket, buildShadowComparison } from "../intake/documentUnderstanding";
+import { filterSupportedInferences, inferMissingAttributes } from "../ai/attributeInference";
 import {
   assertAllowedUpload,
   saveAttachmentForOrganization,
@@ -45,6 +48,8 @@ export type IngestInput = {
   body: string;
   /** Original HTML body, when the mail provider supplied one. Tables are preserved. */
   bodyHtml?: string | null;
+  /** Selected email headers (e.g. List-Unsubscribe, Auto-Submitted, Precedence). */
+  headers?: Record<string, string> | null;
   receivedAt?: Date;
   conversationExternalId?: string | null;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
@@ -207,6 +212,7 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
       rawMeta: stringifyJson({
         channel: input.channel,
         excludedCategory: excluded ? (exclusion?.category ?? null) : null,
+        emailHeaders: excluded ? null : (input.headers ?? null),
         pendingMedia: excluded ? [] : (input.mediaRefs ?? []),
         whatsappPriceEligible: input.channel === "WHATSAPP" && !excluded && input.whatsappPriceEligible === true ? true : undefined,
         whatsappReplyToId: input.channel === "WHATSAPP" && !excluded ? input.whatsappReplyToId : undefined,
@@ -396,7 +402,7 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     return { outcome: "ignored_personal" };
   }
 
-  const replyMeta = parseJson<{ whatsappPriceEligible?: boolean; whatsappReplyToId?: string }>(message.rawMeta, {});
+  const replyMeta = parseJson<{ whatsappPriceEligible?: boolean; whatsappReplyToId?: string; emailHeaders?: Record<string, string> | null }>(message.rawMeta, {});
   if (message.channel === "WHATSAPP" && replyMeta.whatsappPriceEligible && replyMeta.whatsappReplyToId &&
       message.body && /^(?:yes(?:\s*[,!]?\s*please)?|please (?:send|prepare) (?:a |the )?(?:formal )?quot(?:ation|e))[.!]?$/i.test(message.body.trim())) {
     const { recordFormalQuotationRequest } = await import("../pricing/customerPriceReply");
@@ -433,6 +439,8 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     senderKind: contact?.kind,
     excludedCategory: null,
     organizationId: message.organizationId,
+    from: message.fromAddress,
+    headers: replyMeta.emailHeaders ?? null,
     allowAi,
   });
 
@@ -572,9 +580,10 @@ export async function extractEnquiryById(
   const documents: SourceDocument[] = [];
   const newlyExtractedDocs: SourceDocument[] = [];
 
+  let packageResult: ProcessDocumentPackageResult | null = null;
   if (enquiry.attachments.length > 0) {
     try {
-      const packageResult = await processDocumentPackage({
+      packageResult = await processDocumentPackage({
         key: `enquiry:${enquiry.id}`,
         enquiryId: enquiry.id,
         messageId: sourceMessage?.id ?? null,
@@ -754,6 +763,116 @@ export async function extractEnquiryById(
       }
     }
   }
+  // Shadow-mode packet understanding: runs in parallel with the existing
+  // extraction and never authorizes production records. It runs after
+  // extraction so the comparison can cite the lines that were just produced.
+  if (packageResult && extraction.source === "ai" && documents.length > 0) {
+    try {
+      const manifest = buildManifestFromSources({
+        enquiryId: enquiry.id,
+        email: {
+          id: sourceMessage?.id,
+          sender: sourceMessage?.fromAddress ?? undefined,
+          subject: sourceMessage?.subject ?? undefined,
+          body: enquiry.rawText ?? undefined,
+        },
+        attachments: enquiry.attachments.map((attachment) => {
+          const doc = documents.find((entry) => entry.filename === attachment.filename);
+          return {
+            id: attachment.id,
+            filename: attachment.filename,
+            mimeType: attachment.mimeType,
+            sha256: attachment.sha256,
+            sizeBytes: attachment.sizeBytes,
+            format: doc?.kind?.toUpperCase(),
+            pageCount: doc?.pageCount ?? null,
+            tables: doc?.tables,
+            text: doc?.text,
+          };
+        }),
+      });
+      const planResult = await understandDocumentPacket(manifest, {
+        jobType: "document.understanding.shadow",
+        enquiryId: enquiry.id,
+      });
+      if (planResult.ok) {
+        const comparison = buildShadowComparison({
+          existingExtractionItemCount: extraction.items.length,
+          plan: planResult.data,
+          allDocumentIds: manifest.attachments.map((attachment) => attachment.id),
+        });
+        const pkg = await db.documentPackage.findUnique({ where: { id: packageResult.packageId }, select: { summaryJson: true } });
+        const summary = parseJson<Record<string, unknown>>(pkg?.summaryJson ?? "{}", {});
+        await db.documentPackage.update({
+          where: { id: packageResult.packageId },
+          data: { summaryJson: stringifyJson({ ...summary, understandingPlan: planResult.data, shadowComparison: comparison }) },
+        });
+      }
+    } catch (error) {
+      console.error("[enquiry] shadow document understanding failed", {
+        enquiryId: enquiry.id,
+        error: error instanceof Error ? error.message.slice(0, 200) : "unknown",
+      });
+    }
+  }
+
+  // Shadow-mode attribute inference: the LLM may propose values for genuinely
+  // missing industrial attributes, but the proposals are stored for comparison
+  // only. They never mutate the extracted line or authorize sourcing.
+  if (packageResult && extraction.source === "ai" && extraction.items.length > 0) {
+    try {
+      const candidates = extraction.items
+        .map((item, index) => ({
+          index,
+          description: item.description,
+          category: item.industrialSpec?.category ?? item.category ?? null,
+          missingFields: item.missingFields ?? [],
+          knownAttributes: item.industrialSpec?.attributes ?? {},
+          sourceText: item.sourceEvidence?.originalDescription ?? item.sourceRef ?? null,
+        }))
+        .filter((candidate) => candidate.missingFields.length > 0);
+      if (candidates.length > 0) {
+        const inference = await inferMissingAttributes(candidates, {
+          jobType: "attributes.inference.shadow",
+          enquiryId: enquiry.id,
+        });
+        if (inference.ok) {
+          const proposals = candidates.flatMap((candidate) =>
+            filterSupportedInferences(candidate, inference.data).map((attribute) => ({
+              index: candidate.index,
+              description: candidate.description,
+              ...attribute,
+            })),
+          );
+          const pkg = await db.documentPackage.findUnique({
+            where: { id: packageResult.packageId },
+            select: { summaryJson: true },
+          });
+          const summary = parseJson<Record<string, unknown>>(pkg?.summaryJson ?? "{}", {});
+          await db.documentPackage.update({
+            where: { id: packageResult.packageId },
+            data: {
+              summaryJson: stringifyJson({
+                ...summary,
+                attributeInferenceShadow: {
+                  candidates: candidates.length,
+                  accepted: proposals.length,
+                  proposals,
+                  shadowOnly: true,
+                },
+              }),
+            },
+          });
+        }
+      }
+    } catch (error) {
+      console.error("[enquiry] shadow attribute inference failed", {
+        enquiryId: enquiry.id,
+        error: error instanceof Error ? error.message.slice(0, 200) : "unknown",
+      });
+    }
+  }
+
   if (enquiry.attachments.length > 0) {
     // Record which semantic prompt produced the product lines, so a later model
     // or prompt upgrade can identify attachments that need a controlled re-run.
@@ -767,7 +886,7 @@ export async function extractEnquiryById(
   // lines and add only genuinely new requests.
   const existingKeys = new Set(
     enquiry.items.map((item) =>
-      itemDedupeKey({
+      `${itemDedupeKey({
         description: item.description,
         quantity: item.quantity,
         unit: item.unit,
@@ -777,20 +896,21 @@ export async function extractEnquiryById(
         pressureRating: item.pressureRating,
         schedule: item.schedule,
         standard: item.standard,
-      }),
+      })}|${item.sourceRef ?? ""}`,
     ),
   );
   let lineNo = await db.enquiryItem.count({ where: { enquiryId: enquiry.id } }).then((count) => count + 1);
-  const existingDescriptions = new Set(enquiry.items.map((row) => row.description.trim().toLowerCase()));
+  const existingSourceRefs = new Set(enquiry.items.map((row) => row.sourceRef).filter(Boolean));
   const createdIds: string[] = [];
   for (const item of extraction.items) {
-    const key = itemDedupeKey(item);
+    const key = `${itemDedupeKey(item)}|${item.sourceRef ?? ""}`;
     if (existingKeys.has(key)) continue;
-    // On a forced re-extraction (e.g. after an AI rate limit), skip lines whose
-    // description already exists so a successful retry does not duplicate them.
-    if (options.forceDocumentProcessing && existingDescriptions.has(item.description.trim().toLowerCase())) continue;
+    // On a forced re-extraction, skip only lines whose source reference was
+    // already persisted, so a successful retry does not duplicate a row while
+    // genuinely separate source rows are preserved.
+    if (options.forceDocumentProcessing && item.sourceRef && existingSourceRefs.has(item.sourceRef)) continue;
     existingKeys.add(key);
-    existingDescriptions.add(item.description.trim().toLowerCase());
+    if (item.sourceRef) existingSourceRefs.add(item.sourceRef);
     const created = await db.enquiryItem.create({
       data: {
         enquiryId: enquiry.id,

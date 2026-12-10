@@ -41,7 +41,7 @@ export type TextSegment = {
  * not a product.
  */
 const PRODUCT_NOUN =
-  /\b(?:elbows?|tees?|reducers?|couplings?|unions?|nipples?|caps?|bends?|crosses?|bushings?|valves?|flanges?|gaskets?|pipes?|tubes?|fittings?|bolts?|nuts?|washers?|fasteners?|screws?|studs?|rods?|anchors?|bearings?|seals?|pumps?|motors?|impellers?|filters?|hoses?|clamps?|brackets?|plates?|sheets?|angles?|channels?|beams?|bars?|wires?|cables?|switches?|sockets?|lamps?|lighting|tools?|hammers?|wrenches?|drills?|saws?|chemicals?|acids?|solvents?|caustic|soda|chloride|hypochlorite|paints?|cements?|adhesives?|tapes?|insulations?|kits?|spares?|parts?|strainers?|traps?|regulators?|gauges?|meters?|sensors?|actuators?|compressors?|generators?|heaters?|coolers?|tanks?|vessels?|ladders?|scaffolds?|scaffolding|grating|mesh|studs?|flange|fastener|boards?|pcbs?|circuit\s*boards?|cards?|modules?|processors?|cpus?|controllers?|assemblies|assembly|transmitters?|detectors?|analysers?|analyzers?|chromatographs?|thermocouples?|probes?|relays?|fuses?|adapters?|adaptors?|terminals?|power\s+suppl(?:y|ies)|instruments?|instrumentation|electronics?|electronic\s+modules?|i\/o\s+modules?|safety\s*(?:equipment|products?|gear|helmet|shoes?|gloves?|goggles?)?|lifting\s*(?:equipment|gear|slings?|hoists?|chains?)?|welding\s*(?:equipment|machines?|consumables?)?|consumables?)\b/i;
+  /\b(?:elbows?|tees?|reducers?|couplings?|unions?|nipples?|caps?|bends?|crosses?|bushings?|valves?|vlvs?|flanges?|flgs?|gaskets?|pipes?|tubes?|fittings?|plugs?|sockolets?|threadolets?|weldolets?|olets?|el-90|el-45|blnd|spacer|rings?|plans?|bolts?|nuts?|washers?|fasteners?|screws?|studs?|rods?|anchors?|bearings?|seals?|pumps?|motors?|impellers?|filters?|hoses?|clamps?|brackets?|plates?|sheets?|angles?|channels?|beams?|bars?|wires?|cables?|switches?|sockets?|lamps?|lighting|tools?|hammers?|wrenches?|drills?|saws?|chemicals?|acids?|solvents?|caustic|soda|chloride|hypochlorite|paints?|cements?|adhesives?|tapes?|insulations?|kits?|spares?|parts?|strainers?|traps?|regulators?|gauges?|meters?|sensors?|actuators?|compressors?|generators?|heaters?|coolers?|tanks?|vessels?|ladders?|scaffolds?|scaffolding|grating|mesh|studs?|flange|fastener|boards?|pcbs?|circuit\s*boards?|cards?|modules?|processors?|cpus?|controllers?|assemblies|assembly|transmitters?|detectors?|analysers?|analyzers?|chromatographs?|thermocouples?|probes?|relays?|fuses?|adapters?|adaptors?|terminals?|power\s+suppl(?:y|ies)|instruments?|instrumentation|electronics?|electronic\s+modules?|i\/o\s+modules?|safety\s*(?:equipment|products?|gear|helmet|shoes?|gloves?|goggles?)?|lifting\s*(?:equipment|gear|slings?|hoists?|chains?)?|welding\s*(?:equipment|machines?|consumables?)?|consumables?)\b/i;
 
 /** A genuine multi-segment manufacturer part number, e.g. 2-3-0700-755. */
 const MANUFACTURER_PART_NUMBER = /\b\d{1,3}(?:-\d{2,6}){2,3}[A-Z]?\b/;
@@ -163,6 +163,10 @@ export function isClearlyNonProductText(text: string): boolean {
   if (GREETING.test(value)) return true;
   if (SIGNATURE.test(value)) return true;
   if (/^(?:please quote\s+)?(?:(?:the|our)\s+)?(?:attached|enclosed)\s+(?:fasteners|items|products|materials|list|request|rfq)[.!]?$/i.test(value)) return true;
+  if (/\b(?:i am|we are|please)\s+(?:attaching|attached|enclosing|enclosed|sending)\b/i.test(value)) return true;
+  if (/\b(?:one more|another)\s+(?:enquiry|inquiry|rfq|request|attachment)\b/i.test(value)) return true;
+  if (/\bcheck\s+this\s+one\b/i.test(value)) return true;
+  if (/\battached\s+(?:enquiry|inquiry|rfq|spreadsheet|excel|pdf|file)\b/i.test(value)) return true;
   if (hasProductEvidence(value)) return false;
   if (REFERENCE_NUMBER.test(value)) return true;
   if (URGENCY.test(value)) return true;
