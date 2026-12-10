@@ -43,7 +43,7 @@ const GENERAL_DEFAULTS: OrgLimits = {
   searchCacheTtlDays: 7,
   lowConfidenceSecondPass: false,
   supplierAutoSendVerified: false,
-  sourcingAutoApprove: true,
+  sourcingAutoApprove: false,
   sourcingAutoApproveValueLimitAed: 5000,
   sourcingAutoApproveEnquiryTotalAed: 20000,
   slaOverdueHours: 48,
@@ -86,7 +86,7 @@ export async function getOrgLimits(): Promise<OrgLimits> {
     searchCacheTtlDays: clampNumber(stored.searchCacheTtlDays, defaults.searchCacheTtlDays, 1, 90),
     lowConfidenceSecondPass: stored.lowConfidenceSecondPass === true,
     supplierAutoSendVerified: stored.supplierAutoSendVerified === true,
-    sourcingAutoApprove: stored.sourcingAutoApprove === undefined ? true : stored.sourcingAutoApprove === true,
+    sourcingAutoApprove: stored.sourcingAutoApprove === undefined ? false : stored.sourcingAutoApprove === true,
     sourcingAutoApproveValueLimitAed: clampNumber(stored.sourcingAutoApproveValueLimitAed, 5000, 0, 1_000_000),
     sourcingAutoApproveEnquiryTotalAed: clampNumber(stored.sourcingAutoApproveEnquiryTotalAed, 20000, 0, 10_000_000),
   };
