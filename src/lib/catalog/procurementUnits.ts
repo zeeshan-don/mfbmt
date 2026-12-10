@@ -19,5 +19,6 @@ export function procurementQuantity(raw: string | null | undefined): { quantity:
     ? Number(numerator.replace(/[, ]/g, ""))
     : Number(numerator.replace(",", "."));
   const quantity = denominator === undefined ? numeric : numeric / Number(denominator);
-  return { quantity: Number.isFinite(quantity) && quantity > 0 ? quantity : null, unit };
+  const cleaned = Number.isFinite(quantity) ? Number(quantity.toFixed(10)) : quantity;
+  return { quantity: Number.isFinite(cleaned) && cleaned > 0 ? cleaned : null, unit };
 }

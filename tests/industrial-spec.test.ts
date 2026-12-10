@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compareIndustrialSpec, requiredAttributes, resolveIndustrialCategory } from "../src/lib/catalog/industrialSpec";
+import { compareIndustrialSpec, industrialSpecFromFields, requiredAttributes, resolveIndustrialCategory } from "../src/lib/catalog/industrialSpec";
 
 const PIPE = {
   material: "Carbon Steel",
@@ -13,6 +13,20 @@ const PIPE = {
 };
 
 describe("OGS industrial specifications", () => {
+  it("retains both tee dimensions and requires both for an exact industrial match", () => {
+    const description = "Reducing tee";
+    const requested = industrialSpecFromFields("Fittings", {
+      description, size: "3 in", otherSpecs: { secondarySize: "2 in" },
+      schedule: "SCH 40", material: "Carbon steel", grade: "WPB", standard: "ASME B16.9",
+    })!.attributes;
+    requested.connection = "Butt weld";
+    expect(requested.secondarySize).toBe("2 in");
+    expect(industrialSpecFromFields("Fittings", { description: "Butt weld tee 3 × 2 inches" })?.attributes)
+      .toMatchObject({ size: "3 inches", secondarySize: "2 inches" });
+    expect(compareIndustrialSpec("Fittings", requested, { ...requested, secondarySize: "2 inches" }).status).toBe("EXACT");
+    expect(compareIndustrialSpec("Fittings", requested, { ...requested, secondarySize: "3 in" }).status).toBe("NO_MATCH");
+    expect(compareIndustrialSpec("Fittings", requested, { ...requested, secondarySize: null }).missing).toContain("Secondary size");
+  });
   it("recognises OGS catalogue categories", () => {
     expect(resolveIndustrialCategory("Pipe Fittings")).toBe("Fittings");
     expect(resolveIndustrialCategory("Industrial Valves")).toBe("Valves");

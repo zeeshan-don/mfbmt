@@ -125,7 +125,7 @@ function readQuantity(row: WorkbookRow, columns: Column[], target: Column | unde
       (typeof input.value !== "number" || !Number.isFinite(input.value) || input.value < 0)));
     const numericInputs = result.components.flatMap(({ cell: input }) =>
       typeof input?.value === "number" ? [input.value] : []);
-    const sum = numericInputs.reduce((total, value) => total + value, 0);
+    const sum = Number(numericInputs.reduce((total, value) => total + value, 0).toFixed(10));
     if (typeof cell.value === "number" && Number.isFinite(cell.value) && cell.value > 0) {
       return { ...result, quantity: cell.value, quantityMethod: "formula_cache",
         ...(invalidInput || (allowed && numericInputs.length > 0 && Math.abs(cell.value - sum) > 1e-9 * Math.max(1, cell.value))

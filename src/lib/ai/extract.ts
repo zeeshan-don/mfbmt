@@ -31,6 +31,7 @@ import { attachRowEvidence, sourceRowsFrom } from "./rowEvidence";
 import {
   buildIndustrialSpec,
   extractIndustrialAttributes,
+  extractIndustrialAttributesWithProvenance,
   industrialClarificationQuestion,
   resolveIndustrialCategory,
   type IndustrialSpec,
@@ -113,6 +114,8 @@ export type ItemDraft = Omit<ExtractedItem, "industrialSpec"> & {
   industrialSpec?: IndustrialSpec | null;
 };
 
+import { extractTechnicalStandard } from "@/lib/catalog/standards";
+
 const NARRATIVE_LINE =
   /^(please|pls|kindly|quote|quotation|rfq|request(ing)?|regards|thanks|thank you|dear|hi|hello|subject|urgent|asap|attached|delivery|we need|we require|need|required)\b/i;
 
@@ -127,7 +130,7 @@ function extractAttributes(description: string) {
     const pressureRating =
     description.match(/\b(?:cl(?:ass)?\s*\d+|pn\s*\d+|\d+\s*(?:bar|psi))\b/i)?.[0] ?? null;
   const schedule = description.match(/\b(?:sch\s*-?\s*\d+|schedule\s*\d+|s[-\s]?(?:40|80|10|20|30|60|120|160|xs|xxs))\b/i)?.[0] ?? null;
-  const standard = description.match(/\b(?:asme\s*b16\.\d+|ansi\s*b16\.\d+|astm\s*a\d+|din\s*\d+|bs\s*\d+|en\s*\d+)\b/i)?.[0] ?? null;
+  const standard = extractTechnicalStandard(description);
   return { size, material, grade, pressureRating, schedule, standard };
 }
 
@@ -834,22 +837,23 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
     if (industrialCategory) {
       normalized.category = industrialCategory;
       if (true) {
+        const extracted = extractIndustrialAttributesWithProvenance(industrialCategory, {
+          description: normalized.description,
+          size: normalized.size,
+          material: normalized.material,
+          grade: normalized.grade,
+          pressureRating: normalized.pressureRating,
+          schedule: normalized.schedule,
+          standard: normalized.standard,
+          brand: normalized.brand,
+          quantity: normalized.quantity,
+          unit: normalized.unit,
+          otherSpecs: normalized.otherSpecs,
+        });
         industrialSpec = buildIndustrialSpec(
           industrialCategory,
-          extractIndustrialAttributes(industrialCategory, {
-            description: normalized.description,
-            size: normalized.size,
-            material: normalized.material,
-            grade: normalized.grade,
-            pressureRating: normalized.pressureRating,
-            schedule: normalized.schedule,
-            standard: normalized.standard,
-            brand: normalized.brand,
-            quantity: normalized.quantity,
-            unit: normalized.unit,
-            otherSpecs: normalized.otherSpecs,
-          }),
-          { confidence: normalized.confidence ?? {} },
+          extracted.attributes,
+          { confidence: normalized.confidence ?? {}, attributeProvenance: extracted.provenance },
         );
         for (const label of industrialSpec.missingRequired) {
           // Avoid duplicate labels that differ only by case ("Size" vs "size").

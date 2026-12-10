@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { normalizeMaterial, normalizePressure, normalizeSchedule, normalizeSize, sizeToMm } from "./normalize";
 import { lookupPipeDimensions } from "./pipeDimensions";
+import { extractTechnicalStandard, normalizeStandardKey } from "./standards";
 
 /**
  * Configurable industrial product specifications for OGS.
@@ -72,6 +73,7 @@ export const INDUSTRIAL_SCHEMAS: Record<IndustrialCategory, IndustrialAttribute[
   Fittings: [
     { key: "fittingType", label: "Fitting type", required: true },
     { key: "size", label: "Size", required: true },
+    { key: "secondarySize", label: "Secondary size", required: false },
     { key: "schedule", label: "Schedule", required: true },
     { key: "material", label: "Material", required: true },
     { key: "grade", label: "Grade", required: true },
@@ -181,10 +183,27 @@ export function requiredAttributes(category: string | null | undefined): Industr
 
 export const INDUSTRIAL_SPEC_VERSION = 1 as const;
 
+export const ATTRIBUTE_PROVENANCE_SOURCES = [
+  "CUSTOMER_STATED",
+  "SUPPLIER_STATED",
+  "DOCUMENT_EXTRACTED",
+  "DERIVED_FROM_STANDARD",
+  "OWNER_CONFIRMED",
+  "UNKNOWN",
+] as const;
+export type AttributeProvenanceSource = (typeof ATTRIBUTE_PROVENANCE_SOURCES)[number];
+
+export const AttributeProvenanceSchema = z.object({
+  source: z.enum(ATTRIBUTE_PROVENANCE_SOURCES),
+  ref: z.string().optional(),
+});
+export type AttributeProvenance = z.infer<typeof AttributeProvenanceSchema>;
+
 export const IndustrialSpecSchema = z.object({
   version: z.literal(INDUSTRIAL_SPEC_VERSION),
   category: z.enum(["Pipes", "Valves", "Flanges", "Fittings", "Gaskets", "Insulation Kits", "Chemicals", "Industrial Spares", "Services"]),
   attributes: z.record(z.string(), z.string()),
+  attributeProvenance: z.record(z.string(), AttributeProvenanceSchema).optional(),
   missingRequired: z.array(z.string()).default([]),
   missingOptional: z.array(z.string()).default([]),
   confidence: z.record(z.number().min(0).max(1)).default({}),
@@ -227,6 +246,7 @@ function sameValue(attribute: IndustrialAttribute, requested: string, offered: s
   }
   switch (attribute.key) {
     case "size":
+    case "secondarySize":
       return (normalizeSize(requested) ?? "").toUpperCase() === (normalizeSize(offered) ?? "").toUpperCase();
     case "schedule":
       return normalizeSchedule(requested) === normalizeSchedule(offered);
@@ -236,6 +256,25 @@ function sameValue(attribute: IndustrialAttribute, requested: string, offered: s
     case "bodyMaterial":
     case "trimMaterial":
       return normalizeMaterial(requested) === normalizeMaterial(offered);
+    case "standard":
+      return normalizeStandardKey(requested) === normalizeStandardKey(offered);
+    case "fittingType": {
+      const a = requested.replace(/\s+/g, " ").trim().toUpperCase();
+      const b = offered.replace(/\s+/g, " ").trim().toUpperCase();
+      if (a === b) return true;
+      // "REDUCING TEE" vs "EQUAL TEE" is a direct mismatch; bare "TEE" matches the family
+      // while branch equivalence is verified strictly by the secondarySize check.
+      if ((a === "EQUAL TEE" && b === "REDUCING TEE") || (a === "REDUCING TEE" && b === "EQUAL TEE")) {
+        return false;
+      }
+      if (
+        (a === "TEE" && (b === "REDUCING TEE" || b === "EQUAL TEE")) ||
+        (b === "TEE" && (a === "REDUCING TEE" || a === "EQUAL TEE"))
+      ) {
+        return true;
+      }
+      return false;
+    }
     default:
       return requested.replace(/\s+/g, " ").toUpperCase() === offered.replace(/\s+/g, " ").toUpperCase();
   }
@@ -261,6 +300,48 @@ function clean(value: string | null | undefined): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function extractCompoundDimensions(
+  text: string,
+  sizeInput?: string | null,
+): { primary: string; secondary: string } | null {
+  const candidates = [sizeInput, text].filter((s): s is string => typeof s === "string" && s.trim().length > 0);
+  const pattern =
+    /\b(dn|nps)?\s*(\d+(?:\.\d+|\/\d+)?)\s*(inch(?:es)?|in\b|mm\b|"|')?\s*[x×]\s*(dn|nps)?\s*(\d+(?:\.\d+|\/\d+)?)\s*(inch(?:es)?|in\b|mm\b|"|')?/i;
+
+  for (const source of candidates) {
+    const m = source.match(pattern);
+    if (!m) continue;
+    const prefix1 = m[1]?.toUpperCase() ?? "";
+    const num1 = m[2];
+    const unit1 = m[3];
+    const prefix2 = m[4]?.toUpperCase() ?? (prefix1 && !unit1 && !m[6] ? prefix1 : "");
+    const num2 = m[5];
+    const unit2 = m[6];
+
+    // Require either a unit, DN/NPS prefix, fraction, or fitting/reducing context
+    const hasDimensionMarker =
+      Boolean(prefix1 || prefix2 || unit1 || unit2) ||
+      num1.includes("/") ||
+      num2.includes("/") ||
+      source === sizeInput ||
+      /\b(?:reduc(?:ing|er)|tee|bushing|cross|swage|olet)\b/i.test(source);
+    if (!hasDimensionMarker) continue;
+
+    const resolvedUnit1 = unit1 ?? unit2 ?? "";
+    const resolvedUnit2 = unit2 ?? unit1 ?? "";
+    const primary = `${prefix1 ? `${prefix1} ` : ""}${num1}${resolvedUnit1 ? ` ${resolvedUnit1}` : ""}`
+      .replace(/\s+/g, " ")
+      .trim();
+    const secondary = `${prefix2 ? `${prefix2} ` : ""}${num2}${resolvedUnit2 ? ` ${resolvedUnit2}` : ""}`
+      .replace(/\s+/g, " ")
+      .trim();
+    if (primary && secondary) {
+      return { primary, secondary };
+    }
+  }
+  return null;
+}
+
 export type IndustrialAttributeInput = {
   description: string;
   extraText?: string | null;
@@ -274,51 +355,107 @@ export type IndustrialAttributeInput = {
   quantity?: number | null;
   unit?: string | null;
   otherSpecs?: Record<string, string> | null;
+  explicitlyCleared?: Iterable<string>;
+  attributeProvenance?: Record<string, AttributeProvenance>;
+  provenanceDefault?: AttributeProvenanceSource;
 };
 
-/** Extracts the attributes a category schema asks for, when the source states them. */
-export function extractIndustrialAttributes(
+export type ExtractedAttributesResult = {
+  attributes: Record<string, string>;
+  provenance: Record<string, AttributeProvenance>;
+};
+
+export function extractIndustrialAttributesWithProvenance(
   category: IndustrialCategory,
   input: IndustrialAttributeInput,
-): Record<string, string> {
+): ExtractedAttributesResult {
   const text = `${input.description} ${input.extraText ?? ""}`.replace(/\s+/g, " ").trim();
   const lower = text.toLowerCase();
   const other = input.otherSpecs ?? {};
+  const cleared = new Set(input.explicitlyCleared ?? []);
   const attrs: Record<string, string> = {};
+  const provenance: Record<string, AttributeProvenance> = {};
+  const baseSource: AttributeProvenanceSource = input.provenanceDefault ?? "DOCUMENT_EXTRACTED";
 
-  const size = clean(input.size) ?? text.match(/\b(?:nps\s*\d+(?:\.\d+)?|dn\s*\d+|\d+(?:\.\d+)?\s*(?:inch|in|"|mm)|\d+\/\d+(?:\s*(?:inch|in|"))?)\b/i)?.[0];
-  const material = clean(input.material) ?? text.match(/\b(?:ss\s*-?\s*(?:316l?|304l?)|stainless\s*steel(?:\s*(?:316l?|304l?))?|carbon\s*steel|mild\s*steel|cast\s*iron|ductile\s*iron|copper|brass|pvc|upvc|ppr|hdpe|alloy\s*steel|monel|duplex|incoloy|inconel|graphite|ptfe|teflon)\b/i)?.[0];
-  const grade = clean(input.grade) ?? text.match(/\b(?:uns\s*[a-z]\d{4,5}|gr\.?\s*[0-9a-z.]+|astm\s*a\d+(?:\s*(?:gr\.?|grade)\s*[a-z0-9]+)?|a\d{3}\s*(?:gr\.?|grade)?\s*[a-z]?|a194\s*(?:gr\.?|grade)?\s*(?:2hm?|8m?|7|4))\b/i)?.[0];
-  const pressure = clean(input.pressureRating) ?? text.match(/\b(?:class\s*(?:150|300|400|600|900|1500|2500)|pn\s*\d+|\d+(?:\.\d+)?\s*(?:bar|psi))\b/i)?.[0];
-  const schedule = clean(input.schedule) ?? text.match(/\b(?:sch\s*-?\s*\d+|schedule\s*\d+)\b/i)?.[0];
-  const standard = clean(input.standard) ?? text.match(/\b(?:asme\s*[a-z]?\d+(?:\.\d+)?|ansi\s*[a-z]?\d+(?:\.\d+)?|astm\s*[a-z]\d+|api\s*\d+[a-z]?|din\s*\d+|bs\s*\d+|en\s*\d+|iso\s*\d+|nace\s*mr\d+|mss\s*sp[-\s]?\d+)\b/i)?.[0];
-  const brand = clean(input.brand) ?? clean(other.brand);
+  const isCleared = (key: string) => cleared.has(key);
 
-  const set = (key: string, value: string | null | undefined) => {
+  const size = isCleared("size") || isCleared("nominalSize")
+    ? undefined
+    : (clean(input.size) ??
+      clean(other.nominalSize) ??
+      clean(other.size) ??
+      text.match(/\b(?:nps\s*\d+(?:\.\d+|\/\d+)?|dn\s*\d+|\d+(?:\.\d+|\/\d+)?\s*(?:inch(?:es)?|in\b|"|mm))\b/i)?.[0]);
+  const material = isCleared("material") && isCleared("bodyMaterial")
+    ? undefined
+    : (clean(input.material) ??
+      clean(other.material) ??
+      clean(other.bodyMaterial) ??
+      text.match(/\b(?:ss\s*-?\s*(?:316l?|304l?)|stainless\s*steel(?:\s*(?:316l?|304l?))?|carbon\s*steel|mild\s*steel|cast\s*iron|ductile\s*iron|copper|brass|pvc|upvc|ppr|hdpe|alloy\s*steel|monel|duplex|incoloy|inconel|graphite|ptfe|teflon)\b/i)?.[0]);
+  const grade = isCleared("grade")
+    ? undefined
+    : (clean(input.grade) ??
+      clean(other.grade) ??
+      text.match(/\b(?:uns\s*[a-z]\d{4,5}|wp[a-z]\b|wpl\d+\b|gr\.?\s*[0-9a-z.]+|astm\s*a\d+(?:\s*(?:gr\.?|grade)\s*[a-z0-9]+)?|a\d{3}\s*(?:gr\.?|grade)?\s*[a-z]?|a194\s*(?:gr\.?|grade)?\s*(?:2hm?|8m?|7|4))\b/i)?.[0]);
+  const pressure = isCleared("pressureClass") && isCleared("pressureRating")
+    ? undefined
+    : (clean(input.pressureRating) ??
+      clean(other.pressureClass) ??
+      clean(other.pressureRating) ??
+      text.match(/\b(?:class\s*(?:150|300|400|600|900|1500|2500)|pn\s*\d+|\d+(?:\.\d+)?\s*(?:bar|psi))\b/i)?.[0]);
+  const schedule = isCleared("schedule")
+    ? undefined
+    : (clean(input.schedule) ??
+      clean(other.schedule) ??
+      text.match(/\b(?:sch\s*-?\s*(?:\d+[sS]?|std|xs|xxs)|schedule\s*(?:\d+[sS]?|std|xs|xxs))\b/i)?.[0]);
+  const standard = isCleared("standard")
+    ? undefined
+    : (clean(input.standard) ??
+      clean(other.standard) ??
+      extractTechnicalStandard(text) ??
+      undefined);
+  const brand = isCleared("brand") && isCleared("manufacturer")
+    ? undefined
+    : (clean(input.brand) ?? clean(other.brand) ?? clean(other.manufacturer));
+
+  const set = (
+    key: string,
+    value: string | null | undefined,
+    prov?: AttributeProvenance,
+  ) => {
+    if (isCleared(key)) return;
     const cleaned = clean(value);
-    if (cleaned) attrs[key] = cleaned;
+    if (cleaned) {
+      attrs[key] = cleaned;
+      provenance[key] = prov ?? input.attributeProvenance?.[key] ?? { source: baseSource };
+    }
   };
 
   switch (category) {
     case "Pipes": {
-      const pipeDimensions = lookupPipeDimensions(size, schedule);
+      const pipeDimensions = !isCleared("nominalSize") && !isCleared("schedule") ? lookupPipeDimensions(size, schedule) : null;
+      const statedOd = other.outsideDiameter ?? capture(text, /\b(?:od|outside\s*diameter)\s*[:=]?\s*([\d.,]+\s*mm)/i);
+      const statedWt = other.wallThickness ?? capture(text, /\b(?:wt|wall\s*thickness|thickness)\s*[:=]?\s*([\d.,]+\s*mm)/i);
       set("material", material);
       set("grade", grade);
       set("nominalSize", size);
       set("schedule", schedule);
       set("standard", standard);
-      set(
-        "outsideDiameter",
-        other.outsideDiameter ??
-          capture(text, /\b(?:od|outside\s*diameter)\s*[:=]?\s*([\d.,]+\s*mm)/i) ??
-          (pipeDimensions ? `${pipeDimensions.outsideDiameterMm} mm` : null),
-      );
-      set(
-        "wallThickness",
-        other.wallThickness ??
-          capture(text, /\b(?:wt|wall\s*thickness|thickness)\s*[:=]?\s*([\d.,]+\s*mm)/i) ??
-          (pipeDimensions ? `${pipeDimensions.wallThicknessMm} mm` : null),
-      );
+      if (statedOd) {
+        set("outsideDiameter", statedOd);
+      } else if (pipeDimensions) {
+        set("outsideDiameter", `${pipeDimensions.outsideDiameterMm} mm`, {
+          source: "DERIVED_FROM_STANDARD",
+          ref: "ASME B36.10M / B36.19M",
+        });
+      }
+      if (statedWt) {
+        set("wallThickness", statedWt);
+      } else if (pipeDimensions) {
+        set("wallThickness", `${pipeDimensions.wallThicknessMm} mm`, {
+          source: "DERIVED_FROM_STANDARD",
+          ref: "ASME B36.10M / B36.19M",
+        });
+      }
       set("length", other.length ?? capture(text, /\b(?:length|long)\s*[:=]?\s*([\d.,]+\s*(?:m|mm|ft))/i));
       set("manufacturingType", other.manufacturingType ?? (/seamless|\bsmls\b/i.test(lower) ? "Seamless" : /erw|welded/i.test(lower) ? "Welded" : null));
       set("endPreparation", other.endPreparation ?? (/\bbw\b|butt\s*weld|bevel|\bbe\b/i.test(lower) ? "Bevelled" : /\bpe\b|plain\s*end/i.test(lower) ? "Plain end" : /\bthd\b|thread/i.test(lower) ? "Threaded" : /\bsw\b|socket/i.test(lower) ? "Socket" : null));
@@ -333,10 +470,10 @@ export function extractIndustrialAttributes(
       set("size", size);
       set("pressureClass", pressure);
       set("endConnection", other.endConnection ?? (/flg[-\s]?rf|flanged/i.test(lower) ? "Flanged" : /butt\s*weld|\bbw\b|\bbe\b/i.test(lower) ? "Butt weld" : /socket\s*weld|\bsw\b/i.test(lower) ? "Socket weld" : /thread|npt/i.test(lower) ? "Threaded" : null));
-      set("bodyMaterial", clean(input.material) ?? other.bodyMaterial ?? material);
+      set("bodyMaterial", isCleared("bodyMaterial") ? undefined : (clean(input.material) ?? clean(other.bodyMaterial) ?? material));
       set("trimMaterial", other.trimMaterial ?? capture(text, /\btrim\s*[:=]?\s*([a-z0-9 /-]{2,30})/i));
       set("operation", other.operation ?? (/hand\s*wheel|handwheel/i.test(lower) ? "Handwheel" : /lever/i.test(lower) ? "Lever" : /pneumatic/i.test(lower) ? "Pneumatic" : /electric|motor/i.test(lower) ? "Electric" : null));
-      set("standard", standard ?? other.standard);
+      set("standard", standard);
       set("testing", other.testing ?? (/api\s*598/i.test(lower) ? "API 598" : null));
       break;
     }
@@ -352,8 +489,18 @@ export function extractIndustrialAttributes(
       break;
     }
     case "Fittings": {
-      set("fittingType", other.fittingType ?? (lower.match(/\b(elbow|tee|reducer|coupling|union|cap|nipple|bend|cross|plug|bushing|sockolet|threadolet|weldolet|olet)\b/i)?.[1] ?? (/el[-\s]?90|el[-\s]?45/i.test(lower) ? "elbow" : /eq[-\s]?tee|red[-\s]?tee/i.test(lower) ? "tee" : null)));
-      set("size", size);
+      const dimensions = extractCompoundDimensions(text, input.size);
+      const fittingType =
+        other.fittingType ??
+        (/\breduc(?:ing|ed)\s+tee\b|\bred[-\s]?tee\b/i.test(lower)
+          ? "reducing tee"
+          : /\bequal\s+tee\b|\beq[-\s]?tee\b/i.test(lower)
+            ? "equal tee"
+            : (lower.match(/\b(elbow|tee|reducer|coupling|union|cap|nipple|bend|cross|plug|bushing|sockolet|threadolet|weldolet|olet)\b/i)?.[1] ??
+              (/el[-\s]?90|el[-\s]?45/i.test(lower) ? "elbow" : null)));
+      set("fittingType", fittingType);
+      set("size", clean(other.size) ?? (dimensions && clean(input.size)?.match(/[x×]/i) ? dimensions.primary : clean(input.size)) ?? dimensions?.primary ?? size);
+      set("secondarySize", isCleared("secondarySize") ? undefined : (clean(other.secondarySize) ?? dimensions?.secondary ?? null));
       set("schedule", schedule);
       set("material", material);
       set("grade", grade);
@@ -399,7 +546,7 @@ export function extractIndustrialAttributes(
       set("physicalForm", other.physicalForm ?? (lower.match(/\b(flakes?|powder|liquid|granules?|pellets?|crystals?|solution|gas)\b/i)?.[1]));
       set("packaging", other.packaging ?? text.match(/\b(\d+(?:\.\d+)?\s*(?:kg|g|l|litre|liter|ml)\s*(?:bag|drum|ibc|tanker|bottle|can|container)?|\d+\s*(?:bag|drum|ibc|tanker|bottle|can)s?)\b/i)?.[0]);
       if (input.quantity != null && input.quantity > 0) set("quantity", String(input.quantity));
-      set("unit", clean(input.unit));
+      set("unit", clean(other.unit) ?? clean(input.unit));
       set("sds", other.sds ?? (/\bsds\b|\bmsds\b|safety\s*data\s*sheet/i.test(lower) ? "Stated" : null));
       set("coa", other.coa ?? (/\bcoa\b|certificate\s*of\s*analysis/i.test(lower) ? "Stated" : null));
       set("hazardClass", other.hazardClass);
@@ -408,8 +555,6 @@ export function extractIndustrialAttributes(
     case "Industrial Spares": {
       const labelledManufacturer =
         capture(text, /\b(?:manufacturer|mfr|make|brand)\s*[:=]\s*([A-Za-z0-9&.,' -]{2,60})/i) ??
-        // Unlabelled uppercase maker immediately before the part-number label:
-        // "... DANIEL MEASUREMENT AND CONTROLS P/N: 2-3-0700-755".
         capture(text, /([A-Z][A-Z&.'-]*(?:\s+(?:AND|&|[A-Z][A-Z&.'-]*)){0,5})\s+(?=P\/N\b|PART\s*(?:NO\.?|NUMBER)\b)/);
       set("manufacturer", other.manufacturer ?? brand ?? labelledManufacturer);
       const partNumber =
@@ -445,19 +590,42 @@ export function extractIndustrialAttributes(
     }
   }
 
-  return attrs;
+  return { attributes: attrs, provenance };
+}
+
+/** Extracts the attributes a category schema asks for, when the source states them. */
+export function extractIndustrialAttributes(
+  category: IndustrialCategory,
+  input: IndustrialAttributeInput,
+): Record<string, string> {
+  return extractIndustrialAttributesWithProvenance(category, input).attributes;
 }
 
 export function buildIndustrialSpec(
   category: IndustrialCategory,
   attributes: Record<string, string | null | undefined>,
-  options: { source?: IndustrialSpec["source"]; confidence?: Record<string, number> } = {},
+  options: {
+    source?: IndustrialSpec["source"];
+    confidence?: Record<string, number>;
+    attributeProvenance?: Record<string, AttributeProvenance>;
+  } = {},
 ): IndustrialSpec {
   const schema = INDUSTRIAL_SCHEMAS[category];
   const present: Record<string, string> = {};
+  const provenance: Record<string, AttributeProvenance> = {};
+  const fallbackSource: AttributeProvenanceSource =
+    options.source === "MANUAL"
+      ? "OWNER_CONFIRMED"
+      : options.source === "SUPPLIER_CONFIRMED"
+        ? "SUPPLIER_STATED"
+        : "DOCUMENT_EXTRACTED";
+
   for (const attribute of schema) {
     const value = clean(attributes[attribute.key]);
-    if (value) present[attribute.key] = value;
+    if (value) {
+      present[attribute.key] = value;
+      provenance[attribute.key] = options.attributeProvenance?.[attribute.key] ?? { source: fallbackSource };
+    }
   }
   const missingRequired = schema
     .filter((attribute) => attribute.required && !present[attribute.key])
@@ -470,6 +638,7 @@ export function buildIndustrialSpec(
     version: INDUSTRIAL_SPEC_VERSION,
     category,
     attributes: present,
+    attributeProvenance: provenance,
     missingRequired,
     missingOptional,
     confidence: options.confidence ?? {},
@@ -485,7 +654,22 @@ export function industrialSpecFromFields(
 ): IndustrialSpec | null {
   const resolved = resolveIndustrialCategory(category);
   if (!resolved) return null;
-  return buildIndustrialSpec(resolved, extractIndustrialAttributes(resolved, input), options);
+  const source = options.source ?? "EXTRACTED";
+  const provenanceDefault: AttributeProvenanceSource =
+    input.provenanceDefault ??
+    (source === "MANUAL"
+      ? "OWNER_CONFIRMED"
+      : source === "SUPPLIER_CONFIRMED"
+        ? "SUPPLIER_STATED"
+        : "DOCUMENT_EXTRACTED");
+  const { attributes, provenance } = extractIndustrialAttributesWithProvenance(resolved, {
+    ...input,
+    provenanceDefault,
+  });
+  return buildIndustrialSpec(resolved, attributes, {
+    source,
+    attributeProvenance: provenance,
+  });
 }
 
 /** Customer clarification for missing required industrial attributes. */
@@ -526,7 +710,36 @@ export function compareIndustrialSpec(
   for (const attribute of schema) {
     const requiredValue = text(requested[attribute.key]);
     const offeredValue = text(offered[attribute.key]);
-    if (!attribute.required) continue;
+
+    // Multi-dimensional guard (e.g. equal tee vs reducing tee):
+    // If offered specifies secondarySize (reducing tee/reducer) when requested has no secondarySize,
+    // verify offered.secondarySize matches requested.size; otherwise reject as incompatible.
+    if (attribute.key === "secondarySize") {
+      const requestedSize = text(requested.size);
+      const offeredFitting = text(offered.fittingType).toLowerCase();
+      if (!requiredValue) {
+        if (offeredValue) {
+          if (requestedSize && sameValue(attribute, requestedSize, offeredValue)) {
+            reasons.push(`Secondary size matches equal size (${offeredValue})`);
+          } else {
+            mismatches.push(
+              `Secondary size differs: requested equal${requestedSize ? ` (${requestedSize})` : ""}, offered ${offeredValue}`,
+            );
+          }
+        }
+        continue;
+      }
+      if (!offeredValue) {
+        if (/\bequal\b/i.test(offeredFitting)) {
+          mismatches.push(`Secondary size differs: requested ${requiredValue}, offered equal fitting`);
+        } else {
+          missing.push(attribute.label);
+        }
+        continue;
+      }
+    }
+
+    if (!attribute.required && attribute.key !== "secondarySize") continue;
     if (!requiredValue) {
       missing.push(attribute.label);
       continue;

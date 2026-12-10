@@ -116,6 +116,47 @@ export async function updateEnquiryItemValues(input: {
   const existingIndustrial = parseIndustrialSpecJson(existing.industrialSpecJson);
   let industrialSpec = existingIndustrial;
   if (existingIndustrial) {
+    // Distinguish "not supplied" from "explicitly cleared". A form field that
+    // is present but blank is an intentional deletion, never an omission.
+    const suppliedIndustrial = input.values.industrialAttributes ?? {};
+    const clearedIndustrial = new Set<string>();
+    for (const [key, value] of Object.entries(suppliedIndustrial)) {
+      if (value == null || (typeof value === "string" && value.trim() === "")) {
+        clearedIndustrial.add(key);
+      }
+    }
+    // Generic fields that were explicitly cleared must also drop their
+    // industrial counterparts instead of being re-derived from the description.
+    if (input.values.size === null) {
+      clearedIndustrial.add("size");
+      clearedIndustrial.add("nominalSize");
+    }
+    if (input.values.material === null) {
+      clearedIndustrial.add("material");
+      clearedIndustrial.add("bodyMaterial");
+    }
+    if (input.values.grade === null) clearedIndustrial.add("grade");
+    if (input.values.pressureRating === null) {
+      clearedIndustrial.add("pressureRating");
+      clearedIndustrial.add("pressureClass");
+    }
+    if (input.values.schedule === null) clearedIndustrial.add("schedule");
+    if (input.values.standard === null) clearedIndustrial.add("standard");
+    if (input.values.brand === null) {
+      clearedIndustrial.add("brand");
+      clearedIndustrial.add("manufacturer");
+    }
+
+    const mergedIndustrialAttrs: Record<string, string> = { ...existingIndustrial.attributes };
+    for (const [key, value] of Object.entries(suppliedIndustrial)) {
+      if (value == null || (typeof value === "string" && value.trim() === "")) {
+        delete mergedIndustrialAttrs[key];
+      } else {
+        mergedIndustrialAttrs[key] = String(value).trim();
+      }
+    }
+    for (const key of clearedIndustrial) delete mergedIndustrialAttrs[key];
+
     industrialSpec = industrialSpecFromFields(
       existingIndustrial.category,
       {
@@ -129,14 +170,10 @@ export async function updateEnquiryItemValues(input: {
         brand: merged.brand,
         quantity: merged.quantity,
         unit: merged.unit,
-        otherSpecs: Object.fromEntries(
-          Object.entries({
-            ...existingIndustrial.attributes,
-            ...(input.values.industrialAttributes ?? {}),
-          }).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].trim().length > 0),
-        ),
+        otherSpecs: mergedIndustrialAttrs,
+        explicitlyCleared: clearedIndustrial,
       },
-      { source: input.values.industrialAttributes || input.confirm ? "MANUAL" : "EXTRACTED" },
+      { source: "MANUAL" },
     );
     for (const label of industrialSpec?.missingRequired ?? []) {
       if (!missing.some((entry) => entry.toLowerCase() === label.toLowerCase())) missing.push(label);
