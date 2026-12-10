@@ -46,6 +46,8 @@ export type DocumentQualityIssue = {
     | "PASSWORD_PROTECTED"
     | "UNSUPPORTED_FORMAT"
     | "TABLE_SHAPE"
+    | "PDF_TABLE_REVIEW"
+    | "PDF_TEXT_EXTRACTION_ERROR"
     | "SKIPPED_PAGES"
     | "OCR_CAVEAT"
     | "PARSER_CAVEAT";
@@ -240,6 +242,15 @@ function qualityFor(
   }
 
   const skippedPages = Number(parsed.metadata?.skippedPages ?? 0);
+  for (const [key, code, label] of [
+    ["tableReviewPages", "PDF_TABLE_REVIEW", "Table layout needs review on page(s)"],
+    ["textFailurePages", "PDF_TEXT_EXTRACTION_ERROR", "Native text could not be read on page(s)"],
+  ] as const) {
+    const pageList = parsed.metadata?.[key];
+    if (typeof pageList === "string" && pageList) {
+      issues.push({ code, severity: "WARNING", message: `${label} ${pageList}. Check the original attachment.` });
+    }
+  }
   if (Number.isFinite(skippedPages) && skippedPages > 0) {
     issues.push({
       code: "SKIPPED_PAGES",
@@ -298,13 +309,14 @@ function processingState(
 ): { status: DocumentProcessingStatus; stage: DocumentProcessingStage } {
   if (detection.encrypted) return { status: "PASSWORD_PROTECTED", stage: "VALIDATED" };
   if (!detection.info.supported) return { status: "UNSUPPORTED", stage: "VALIDATED" };
-  if (parsed.status === "FAILED" || quality.status === "FAILED") return { status: "FAILED", stage: "VALIDATED" };
+  if (parsed.status === "FAILED") return { status: "FAILED", stage: "VALIDATED" };
   const stage: DocumentProcessingStage = parsed.ocrUsed
     ? "OCR"
     : (parsed.images?.length ?? 0) > 0
       ? "VISION_READY"
       : "NATIVE";
   if (parsed.status === "NEEDS_REVIEW") return { status: "NEEDS_REVIEW", stage };
+  if (quality.status === "FAILED") return { status: "FAILED", stage: "VALIDATED" };
   if (quality.status === "PARTIAL" || quality.status === "POOR") return { status: "PARTIAL", stage };
   return { status: "COMPLETED", stage };
 }
@@ -329,6 +341,7 @@ export async function analyzeDocument(
   filename: string,
   options: AnalyzeDocumentOptions = {},
 ): Promise<AnalyzedDocument> {
+  const started = performance.now();
   const detection = detectDocumentFormat(buffer, filename, options.declaredMime);
   const timeoutMs = options.timeoutMs ?? env.DOCUMENT_PARSER_TIMEOUT_MS;
 
@@ -346,6 +359,7 @@ export async function analyzeDocument(
     const state = processingState(parsed, detection, quality);
     return {
       ...parsed,
+      metadata: { nativeProcessingMs: Math.round(performance.now() - started), sizeBytes: buffer.length },
       format: detection.format,
       detectedMime: detection.mime,
       extensionMismatch: detection.extensionMismatch,
@@ -370,7 +384,6 @@ export async function analyzeDocument(
       format: detection.format,
       stage: "native",
       code: safe.code,
-      error: error instanceof Error ? error.message.slice(0, 300) : "unknown",
     });
     parsed = {
       text: "",
@@ -393,6 +406,7 @@ export async function analyzeDocument(
     metadata: {
       ...(parsed.metadata ?? {}),
       sizeBytes: buffer.length,
+      nativeProcessingMs: Math.round(performance.now() - started),
       encrypted: detection.encrypted,
     },
   };
@@ -467,8 +481,12 @@ export function summarizeDocumentPackage(
   for (const document of documents) {
     const { analysis } = document;
     formatCounts.set(analysis.format, (formatCounts.get(analysis.format) ?? 0) + 1);
-    pagesProcessed += analysis.pageCount ?? analysis.pages?.length ?? 0;
-    worksheetsProcessed += Number(analysis.metadata?.worksheets ?? 0);
+    const pageSources = new Set([
+      ...(analysis.pages ?? []).filter((page) => page.text.trim()).map((page) => page.page),
+      ...(analysis.imagePages ?? []).filter((page): page is number => page != null),
+    ]);
+    pagesProcessed += analysis.pages ? pageSources.size : analysis.unreadable ? 0 : analysis.pageCount ?? 0;
+    worksheetsProcessed += Math.max(0, Number(analysis.metadata?.worksheets ?? 0) - Number(analysis.metadata?.skippedSheets ?? 0));
     slidesProcessed += Number(analysis.metadata?.slides ?? 0);
     ocrPages += analysis.pages?.filter((page) => page.ocr).length ?? 0;
     visionPages += analysis.images?.length ?? 0;

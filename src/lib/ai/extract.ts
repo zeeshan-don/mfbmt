@@ -928,17 +928,21 @@ export function buildClarificationQuestion(item: ExtractedItem, missing: string[
 }
 
 function tableBlock(doc: SourceDocument): string {
+  const escape = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
   return (doc.tables ?? [])
     .slice(0, 5)
     .map((table, index) => {
-      const location = table.sheet ? ` sheet="${table.sheet}"` : table.page ? ` page="${table.page}"` : "";
+      const location = table.sheet ? ` sheet="${escape(table.sheet)}"` : table.page ? ` page="${table.page}"` : "";
       const header = table.header.length > 0
-        ? `<header>${table.header.map((cell) => `<cell>${cell}</cell>`).join("")}</header>`
+        ? `<header>${table.header.map((cell) => `<cell>${escape(cell)}</cell>`).join("")}</header>`
         : "";
       const rows = table.rows.slice(0, 200).map((row) =>
-        `<row number="${row.rowNumber}">${row.cells.map((cell, cellIndex) => `<cell column="${table.header[cellIndex] ?? cellIndex + 1}">${cell}</cell>`).join("")}</row>`,
+        `<row number="${row.rowNumber}">${row.cells.map((cell, cellIndex) => `<cell column="${escape(table.header[cellIndex] || String(cellIndex + 1))}">${escape(cell)}</cell>`).join("")}</row>`,
       );
-      return `<table index="${index + 1}" source="${doc.filename}"${location}>${header}${rows.join("")}</table>`;
+      const title = table.pdf?.title ? ` title="${escape(table.pdf.title)}"` : "";
+      const section = table.pdf?.section ? ` section="${escape(table.pdf.section)}"` : "";
+      return `<table index="${index + 1}" source="${escape(doc.filename)}"${location}${title}${section} rows_omitted="${Math.max(0, table.rows.length - 200)}">${header}${rows.join("")}</table>`;
     })
     .join("\n");
 }
@@ -947,7 +951,7 @@ function documentBlock(documents: SourceDocument[]): string {
   return documents
     .map(
       (doc, index) =>
-        `<document index="${index + 1}" filename="${doc.filename}" kind="${doc.kind}" unreadable="${Boolean(doc.unreadable)}">\n${doc.text.slice(0, 30000)}\n${tableBlock(doc)}\n</document>`,
+        `<document index="${index + 1}" filename="${doc.filename}" kind="${doc.kind}" unreadable="${Boolean(doc.unreadable)}" text_truncated="${doc.text.length > 30000}" tables_omitted="${Math.max(0, (doc.tables?.length ?? 0) - 5)}">\n${doc.text.slice(0, 30000)}\n${tableBlock(doc)}\n</document>`,
     )
     .join("\n\n");
 }
@@ -1783,7 +1787,7 @@ export async function extractEnquiry(
       "Industrial spares may be identified by a genuine multi-segment manufacturer part number such as 2-3-0700-755 or 3-2350-122 even when the description is technical (CPU board, analogue I/O module, controller board, analyser, gas chromatograph component). Extract these as products. Never treat an RFQ number, tender number, purchase-order number, serial number or e-mail reference as a product or part number. " +
       "Keep the customer's quotation/bid deadline separate from the requested delivery date. When the source says 'submit bid on or before November 24, 2026', set responseDeadline to 2026-11-24 and responseDeadlineEvidence to the exact wording; deliveryDate must stay null unless a delivery date is separately stated. " +
       "For each item set sourceRef to 'Email body', '<filename> page N', '<filename> · <sheet> row N', or '<filename> image'. Record evidence for each field (description, quantity, unit, size, material, grade, pressureRating, schedule, standard, brand) with field, value, sourceRef and a short quote from the source. " +
-      "Extract only what the source states. Never invent sizes, materials, grades, ratings, quantities, brands, prices or delivery promises; never convert the customer's stated units. If a quantity is not stated use null and add 'quantity' to missingFields. If a description is generic (e.g. 'hammer', 'valve'), add the missing type detail to missingFields. " +
+      "Extract only what the source states. Keep observations and source quotes distinct from normalized fields. Report suspected issues and confirmed source discrepancies separately in notes. Treat omitted context and unverified technical requirements as unknown. Never invent sizes, materials, grades, ratings, quantities, brands, prices or delivery promises; never convert the customer's stated units. If a quantity is not stated use null and add 'quantity' to missingFields. If a description is generic (e.g. 'hammer', 'valve'), add the missing type detail to missingFields. " +
       "For fasteners, populate type, size, material, grade, standard and, when stated, thread/pitch and length. Each distinct product specification must become its own item. Keep the customer's wording in description; put recognized attributes in their own fields. Give per-field confidence between 0 and 1. If part of a document cannot be read, list it in unreadableParts. " +
       DATA_ONLY_RULE,
     user:

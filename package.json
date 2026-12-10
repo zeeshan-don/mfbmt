@@ -26,6 +26,7 @@
     "check:config": "tsx src/scripts/check-config.ts",
     "check:storage": "tsx src/scripts/check-storage.ts",
     "eval:extraction": "tsx src/scripts/eval-extraction.ts",
+    "repro:procurement-workbooks": "tsx scripts/repro-procurement-workbooks.ts",
     "verify:live": "tsx src/scripts/verify-live.ts",
     "setup:qstash": "tsx src/scripts/setup-qstash.ts",
     "check:db": "tsx src/scripts/check-db-readiness.ts",

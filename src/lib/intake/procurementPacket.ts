@@ -2,7 +2,9 @@ import { finalizeItems, parseLineItems, type ExtractionOutput, type ItemDraft, t
 import { attachRowEvidence } from "../ai/rowEvidence";
 import { extractCustomerContext, extractResponseDeadline, hasProductEvidence, parseStatedDate, normalizeDescriptionForComparison } from "../ai/segmentation";
 import { resolveIndustrialCategory } from "../catalog/industrialSpec";
+import { normalizeSize } from "../catalog/normalize";
 import { readDemandTable, type DemandRow } from "./procurementTable";
+import { indexTechnicalClauses, rankTechnicalClauses, type ClauseCandidate } from "./technicalClauses";
 
 type Role = "PROCUREMENT_DEMAND" | "TECHNICAL_REFERENCE" | "CORRESPONDENCE" | "UNKNOWN";
 type Decision = {
@@ -12,9 +14,10 @@ type Decision = {
   confidence: number;
   rationale: string;
   decision: "EXTRACT_ROWS" | "READ_DEMAND" | "ENRICH_ONLY" | "CONTEXT_ONLY" | "REVIEW" | "SKIP";
+  documentType?: "TECHNICAL_SPECIFICATION";
 };
 
-type SourceRow = DemandRow & { sourceDocumentId: string; filename: string; key: string };
+type SourceRow = DemandRow & { sourceDocumentId: string; filename: string; key: string; tableId?: string };
 
 export type FieldProvenance = {
   field: string;
@@ -33,6 +36,7 @@ export type PacketItem = ItemDraft & {
   sourceKey: string;
   procurementEvidence: SourceRow;
   technicalEvidence: FieldProvenance[];
+  technicalCandidates: ClauseCandidate[];
   procurementIssues: string[];
 };
 
@@ -55,8 +59,10 @@ export function classifyProcurementPacket(
   const issues: string[] = [];
   for (const document of documents) {
     const sourceDocumentId = document.id ?? document.filename;
-    const decision = (role: Role, confidence: number, rationale: string, outcome: Decision["decision"]) => {
-      decisions.push({ sourceDocumentId, filename: document.filename, role, confidence, rationale, decision: outcome });
+    const decision = (role: Role, confidence: number, rationale: string, outcome: Decision["decision"],
+      documentType?: Decision["documentType"]) => {
+      decisions.push({ sourceDocumentId, filename: document.filename, role, confidence, rationale, decision: outcome,
+        ...(documentType ? { documentType } : {}) });
       if (outcome === "REVIEW") issues.push(`${document.filename}: ${rationale}`);
     };
     const preamble = document.text.slice(0, 14000);
@@ -74,7 +80,9 @@ export function classifyProcurementPacket(
       const conflicting = schedules.length > 0 && directlyRequested && document.kind === "excel";
       decision("TECHNICAL_REFERENCE", conflicting ? 0.65 : 0.95,
         conflicting ? "Order schedule and technical-reference signals conflict." : "Technical title and standards or normative language identify supporting material.",
-        conflicting ? "REVIEW" : "ENRICH_ONLY");
+        conflicting ? "REVIEW" : "ENRICH_ONLY",
+        /\btechnical specification\b|\b(?:piping and pipeline valves)\b/i.test(preamble) && normative.test(preamble)
+          ? "TECHNICAL_SPECIFICATION" : undefined);
       continue;
     }
     if (examplesOnly || (sample.test(preamble.slice(0, 450)) && !directlyRequested)) {
@@ -90,7 +98,9 @@ export function classifyProcurementPacket(
       for (const { table, rows: entries } of schedules) {
         for (const row of entries) rows.push({
           ...row, sourceDocumentId, filename: document.filename,
-          key: JSON.stringify([sourceDocumentId, table.sheet, table.page, table.slide, row.rowNumber]),
+          ...(table.pdf ? { tableId: table.id } : {}),
+          key: JSON.stringify([sourceDocumentId, table.sheet, table.page, table.slide, row.rowNumber,
+            ...(table.pdf ? [table.id] : [])]),
         });
       }
       const unmapped = sheets.filter((sheet) => !sheet.recognized && !sample.test(sheet.table.sheet ?? "") &&
@@ -117,6 +127,20 @@ export function classifyProcurementPacket(
 }
 
 const valueOf = (row: SourceRow, field: string) => row.fields[field]?.value?.toString().trim() || null;
+
+function sourceSpecs(row: SourceRow): Record<string, string> {
+  const specs: Record<string, string> = {};
+  for (const [header, cell] of Object.entries(row.otherFields ?? {})) {
+    const value = cell.value == null ? "" : String(cell.value).trim();
+    if (!value) continue;
+    const name = header.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "column";
+    let key = `source_${name}`;
+    const suffix = `_${cell.address.toLowerCase().replace(/[^a-z0-9]+/g, "_")}`;
+    while (Object.hasOwn(specs, key)) key += suffix;
+    specs[key] = value;
+  }
+  return specs;
+}
 
 function statedSize(row: SourceRow): string | null {
   const value = valueOf(row, "size");
@@ -151,7 +175,8 @@ function equivalent(field: string, left: string, right: string): boolean {
   const canonical = (value: string) => value.toLowerCase().replace(/["”]/g, "in")
     .replace(field === "pressureRating" ? /\b(?:class|cl)\b|#/g : /\b(?:astm)\b/g, "")
     .replace(/[^a-z0-9./]/g, "");
-  return canonical(left) === canonical(right);
+  return canonical(field === "size" ? normalizeSize(left) ?? left : left) ===
+    canonical(field === "size" ? normalizeSize(right) ?? right : right);
 }
 
 function technicalLink(row: SourceRow) {
@@ -224,9 +249,10 @@ function technicalEvidence(row: SourceRow, baseline: ItemDraft, references: Sour
   return evidence;
 }
 
-function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: Set<string>): PacketItem {
+function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: Set<string>, clauses: ClauseCandidate[]): PacketItem {
   const description = row.description.trim() ? row.description : `Unspecified product (row ${row.rowNumber})`;
-  const sourceRef = [row.filename, row.sheet ? `sheet "${row.sheet}"` : null, row.page ? `page ${row.page}` : null, `row ${row.rowNumber}`].filter(Boolean).join(" ");
+  const sourceRef = [row.filename, row.sheet ? `sheet "${row.sheet}"` : null, row.page ? `page ${row.page}` : null,
+    row.tableId ? `table ${row.tableId.split(":").at(-1)}` : null, `row ${row.rowNumber}`].filter(Boolean).join(" ");
   const category = demandCategory(description);
   const material = valueOf(row, "material") ?? description.match(/\b(?:A351\s+(?:CF8M|CF3M|CF8|CF3)|(?:SS\s*)?(?:316L|304L)|A216\s+WCB)\b/i)?.[0];
   const input = {
@@ -234,9 +260,16 @@ function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: S
     size: statedSize(row), material, grade: valueOf(row, "grade"),
     pressureRating: valueOf(row, "pressureRating") ?? description.match(/\b\d{2,4}\s*#/)?.[0],
     standard: valueOf(row, "standard"), schedule: valueOf(row, "schedule"),
-    otherSpecs: Object.fromEntries(Object.entries({
-      certification: valueOf(row, "certification"), endConnection: valueOf(row, "endConnection"), partNumber: valueOf(row, "partNumber"),
-    }).filter((entry): entry is [string, string] => Boolean(entry[1]))),
+    otherSpecs: Object.fromEntries([
+      ...Object.entries({
+        certification: valueOf(row, "certification"),
+        endConnection: valueOf(row, "endConnection"),
+        partNumber: valueOf(row, "partNumber"),
+        secondarySize: valueOf(row, "secondarySize"),
+        missingDrawing: valueOf(row, "missingDrawing"),
+      }).filter((entry): entry is [string, string] => Boolean(entry[1])),
+      ...Object.entries(sourceSpecs(row)),
+    ]),
     missingFields: row.description.trim() ? [] : ["Product identity"],
     confidence: { description: row.description.trim() ? 0.98 : 0.2, quantity: row.quantity == null ? 0 : 0.96, unit: row.unit == null ? 0 : 0.96 },
   };
@@ -254,16 +287,16 @@ function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: S
     },
   }], options);
   const [normalized] = attachRowEvidence([finalized], [{ ref: sourceRef, text: description }]);
-  if (/^DN\s/i.test(statedSize(row) ?? "")) {
-    normalized.size = statedSize(row);
-  }
+  if (input.size) normalized.size = /^DN\s/i.test(input.size) ? input.size : normalizeSize(input.size) ?? input.size;
   const procurementIssues = [...row.issues];
   for (const entry of linked) if (entry.decision === "conflict") procurementIssues.push(`technical_conflict:${entry.field}`);
   if (!category && normalized.category === "Other Industrial Supplies") procurementIssues.push("category_uncertain");
   const review = procurementIssues.filter((issue) => !["quantity_missing_or_invalid", "unit_missing_or_invalid"].includes(issue));
   return {
     ...normalized, description, sourceEvidence: normalized.sourceEvidence ? { ...normalized.sourceEvidence, originalDescription: row.description } : undefined, category: category ?? normalized.category, sourceKey: row.key,
-    procurementEvidence: row, technicalEvidence: linked, procurementIssues: [...new Set(procurementIssues)],
+    procurementEvidence: row, technicalEvidence: linked,
+    technicalCandidates: rankTechnicalClauses(description, category, clauses),
+    procurementIssues: [...new Set(procurementIssues)],
     ...(review.length ? { rowReview: { flags: [...new Set(review)], reasons: [...new Set(review)], rowIndex: row.rowNumber, unsure: true } } : {}),
   };
 }
@@ -286,7 +319,12 @@ export function verifyProcurementRows(rows: SourceRow[], items: PacketItem[], re
     if (item.quantity !== row.quantity) flag("quantity_source_mismatch");
     if ((item.unit ?? null) !== row.unit) flag("unit_source_mismatch");
     if (valueOf(row, "size") && (!item.size || !equivalent("size", item.size, statedSize(row) ?? ""))) flag("size_source_mismatch");
+    if (valueOf(row, "secondarySize") && item.otherSpecs?.secondarySize !== valueOf(row, "secondarySize")) flag("secondary_size_source_mismatch");
+    if (valueOf(row, "missingDrawing") && item.otherSpecs?.missingDrawing !== valueOf(row, "missingDrawing")) flag("missing_drawing_source_mismatch");
     if (valueOf(row, "certification") && item.otherSpecs?.certification !== valueOf(row, "certification")) flag("certification_source_mismatch");
+    for (const [key, value] of Object.entries(sourceSpecs(row))) {
+      if (item.otherSpecs?.[key] !== value) flag(`source_field_mismatch:${key}`);
+    }
     const expected = demandCategory(row.description);
     if (expected && expected !== item.category) flag("category_source_mismatch");
     if (references) {
@@ -310,7 +348,8 @@ export function extractProcurementRows(packet: ReturnType<typeof classifyProcure
     if (value) tagCounts.set(value, (tagCounts.get(value) ?? 0) + 1);
   }
   const uniqueTags = new Set([...tagCounts].filter(([, count]) => count === 1).map(([tag]) => tag));
-  const candidates = packet.rows.map((row) => finalizeRow(row, packet.references, uniqueTags));
+  const clauses = indexTechnicalClauses(packet.references);
+  const candidates = packet.rows.map((row) => finalizeRow(row, packet.references, uniqueTags, clauses));
   const verification = verifyProcurementRows(packet.rows, candidates, packet.references);
   const supplied = new Set<string>();
   const items = candidates.filter((item) => {

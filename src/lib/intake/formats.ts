@@ -73,7 +73,7 @@ export const DOCUMENT_FORMATS: Record<DocumentFormatId, DocumentFormatInfo> = {
     supported: true,
     ocr: true,
     vision: true,
-    tables: false,
+    tables: true,
   },
   DOCX: {
     id: "DOCX",

@@ -3,23 +3,25 @@ import sharp from "sharp";
 import { describe, expect, it } from "vitest";
 import { analyzeDocument } from "../src/lib/intake/documentIntelligence";
 import { withConnectionTimeouts } from "../src/lib/db-base";
+import { env } from "../src/lib/env";
 
 const RFQ_WEBP = ".cloud-attachments/40f4cdf9a0ce9455aca6d80889334e1594eeef92f1f026ad14b3e6468c3b3a81.webp";
 
 describe("WebP attachment processing", () => {
   it("reads a real WebP RFQ photo instead of reporting it unreadable", async () => {
     const buffer = readFileSync(RFQ_WEBP);
-    const analysis = await analyzeDocument(buffer, "whatsapp-rfq.webp", { declaredMime: "image/webp" });
+    const previous = env.OCR_PROVIDER;
+    env.OCR_PROVIDER = "tesseract";
+    const analysis = await analyzeDocument(buffer, "whatsapp-rfq.webp", { declaredMime: "image/webp" })
+      .finally(() => { env.OCR_PROVIDER = previous; });
 
     // Format detection must survive the whole pipeline, not just the first bytes.
     expect(analysis.format).toBe("WEBP");
     expect(analysis.pageCount).toBe(1);
-    // A photo is either recognised by OCR or handed to the vision model. What it
-    // must never do is come back empty with no way to read it.
-    const hasText = analysis.text.trim().length > 0;
-    const hasVisionImage = (analysis.images?.length ?? 0) > 0;
-    expect(hasText || hasVisionImage).toBe(true);
-    expect(analysis.unreadable).toBe(hasText ? false : analysis.unreadable);
+    expect(analysis.ocrUsed).toBe(true);
+    expect(analysis.text.trim().length).toBeGreaterThan(10);
+    expect(analysis.unreadable).toBe(false);
+    expect(analysis.images).toBeUndefined();
   }, 60_000);
 
   it("reports a corrupted WebP without crashing the process", async () => {

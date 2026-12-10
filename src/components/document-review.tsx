@@ -18,6 +18,8 @@ export type ReviewAttachment = {
   qualityJson: string | null;
   tablesJson: string | null;
   textExtract: string | null;
+  metadataJson?: string | null;
+  parserVersion?: string | null;
 };
 
 const STATUS_LABELS: Record<string, string> = {
@@ -84,6 +86,31 @@ export function DocumentReviewCard({
   if (attachments.length === 0) return null;
   const issues = summary?.missingInformation ?? [];
   const tables = summary?.tablesExtracted ?? attachments.reduce((sum, attachment) => sum + tablesFor(attachment).length, 0);
+  const diagnosticReport = {
+    reportVersion: summary?.version ?? null,
+    packageStatus: summary?.status ?? null,
+    productCount: productCount ?? null,
+    attachments: attachments.map((attachment, index) => {
+      const quality = qualityFor(attachment);
+      const metadata = parseJson<{ nativeProcessingMs?: number }>(attachment.metadataJson ?? "{}", {});
+      return {
+        index: index + 1,
+        uploadedBytes: attachment.sizeBytes,
+        identifiedFormat: attachment.detectedFormat && Object.hasOwn(DOCUMENT_FORMATS, attachment.detectedFormat)
+          ? attachment.detectedFormat : null,
+        extractionStatus: attachment.extractionStatus,
+        processingStatus: attachment.processingStatus,
+        parserVersion: attachment.parserVersion ?? null,
+        nativeProcessingMs: typeof metadata.nativeProcessingMs === "number" ? metadata.nativeProcessingMs : null,
+        pages: quality?.pages.length ?? null,
+        ocrPages: quality?.pages.filter((page) => page.ocr).length ?? null,
+        reconstructedTables: quality?.tables ?? null,
+        reconstructedRows: quality?.tableRows ?? null,
+        extractedTextStored: Boolean(attachment.textExtract),
+        issues: quality?.issues.map(({ code, severity, page }) => ({ code, severity, page })) ?? [],
+      };
+    }),
+  };
 
   return (
     <Card>
@@ -97,6 +124,11 @@ export function DocumentReviewCard({
         }
       />
       <div className="space-y-3 px-4 py-3">
+        <a className="text-xs text-accent hover:underline"
+          download="ingestion-diagnostics.json"
+          href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(diagnosticReport, null, 2))}`}>
+          Download ingestion diagnostics
+        </a>
         <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
           {[
             ["Files", String(summary?.attachmentCount ?? attachments.length)],
@@ -205,13 +237,14 @@ export function DocumentReviewCard({
                 {attachmentTables.length > 0 ? (
                   <details className="mt-2 rounded-control border border-line px-2 py-1">
                     <summary className="cursor-pointer text-[11px] font-medium text-soft">
-                      View extracted tables ({attachmentTables.length})
+                      Preview extracted tables ({Math.min(attachmentTables.length, 4)} of {attachmentTables.length})
                     </summary>
                     <div className="mt-1 space-y-2">
                       {attachmentTables.slice(0, 4).map((table) => (
                         <div key={table.id} className="overflow-auto rounded border border-line">
                           <p className="bg-elevated/60 px-2 py-1 text-[10px] text-muted">
-                            {table.sheet ? `Sheet ${table.sheet}` : table.slide ? `Slide ${table.slide}` : "Table"}
+                            {table.pdf?.title ?? (table.sheet ? `Sheet ${table.sheet}` : table.slide ? `Slide ${table.slide}` : "Table")}
+                            {table.pdf?.section ? ` · ${table.pdf.section}` : ""}
                             {table.page ? ` · page ${table.page}` : ""} · {table.rows.length} row(s)
                           </p>
                           <table className="min-w-full text-left text-[10px]">
@@ -238,6 +271,12 @@ export function DocumentReviewCard({
                               ))}
                             </tbody>
                           </table>
+                          {table.rows.length > 6 ? (
+                            <p className="px-2 py-1 text-[10px] text-muted">Showing the first six rows.</p>
+                          ) : null}
+                          {table.pdf?.notes?.map((note, index) => (
+                            <p key={`note-${index}`} className="px-2 py-1 text-[10px] text-muted">{note}</p>
+                          ))}
                         </div>
                       ))}
                     </div>

@@ -28,7 +28,7 @@ export type { DocumentPackageSummary } from "./documentIntelligence";
  * from being processed or the original files from being retained.
  */
 
-export const DOCUMENT_PARSER_VERSION = "2026-12-10.procurement-evidence.1";
+export const DOCUMENT_PARSER_VERSION = "2026-12-10.procurement-evidence.3";
 
 /**
  * Formats whose vision input is a page render or the photo itself. These images
@@ -123,7 +123,8 @@ function storedAnalysis(attachment: {
   // A cached row restores text and tables only. When the caller needs vision,
   // the original file must be re-read so page renders/photos exist again.
   if (options.requireImages && visionImagesAreTransient(format)) return null;
-  const metadata = parseJson<Record<string, unknown>>(attachment.metadataJson ?? "{}", {});
+  const { pageEvidence, ...metadata } = parseJson<Record<string, unknown>>(attachment.metadataJson ?? "{}", {});
+  const pages = Array.isArray(pageEvidence) ? pageEvidence as AnalyzedDocument["pages"] : undefined;
   const detection = detectionFromStored(format, metadata);
   const quality = parseJson<DocumentQuality>(attachment.qualityJson ?? "null", {
     status: "FAILED",
@@ -139,7 +140,9 @@ function storedAnalysis(attachment: {
   return {
     text: attachment.textExtract ?? "",
     pageCount: attachment.pageCount,
+    pages,
     status,
+    ocrUsed: pages?.some((page) => page.ocr) || status === "OCR_USED",
     note: attachment.extractionNote,
     unreadable: status === "FAILED" || attachment.processingStatus === "NEEDS_REVIEW",
     format,
@@ -154,12 +157,13 @@ function storedAnalysis(attachment: {
   };
 }
 
-function failedAnalysis(filename: string, message: string): AnalyzedDocument {
+function failedAnalysis(message: string): AnalyzedDocument {
   const info = DOCUMENT_FORMATS.UNKNOWN;
   return {
     text: "",
     pageCount: null,
     status: "FAILED",
+    metadata: { failureCode: "FILE_READ_ERROR" },
     note: message,
     unreadable: true,
     format: "UNKNOWN",
@@ -317,6 +321,7 @@ export async function processDocumentPackage(
         : null;
 
     let analysis: AnalyzedDocument;
+    let parserVersion: string | null = DOCUMENT_PARSER_VERSION;
     if (cached) {
       analysis = cached;
     } else {
@@ -326,6 +331,7 @@ export async function processDocumentPackage(
           declaredMime: attachment.mimeType,
         });
       } catch (error) {
+        parserVersion = existing?.parserVersion ?? null;
         const safe = friendlyDocumentError(error);
         // When image rehydration fails, check whether a previously successful
         // analysis exists in the database. If persisted text or structured
@@ -347,19 +353,17 @@ export async function processDocumentPackage(
           console.error("[document-processing]", {
             traceId: pkg.id,
             attachmentId: attachment.id,
-            filename: attachment.filename,
             stage: "storage-read",
-            code: safe.code,
+            code: "FILE_READ_ERROR",
             fallbackToSaved: true,
           });
         } else {
-          analysis = failedAnalysis(attachment.filename, safe.message);
+          analysis = failedAnalysis(safe.message);
           console.error("[document-processing]", {
             traceId: pkg.id,
             attachmentId: attachment.id,
-            filename: attachment.filename,
             stage: "storage-read",
-            code: safe.code,
+            code: "FILE_READ_ERROR",
           });
         }
       }
@@ -387,32 +391,32 @@ export async function processDocumentPackage(
           tablesJson: stringifyJson(analysis.tables ?? []),
           metadataJson: stringifyJson({
             ...(analysis.metadata ?? {}),
+            ...(analysis.pages?.length ? { pageEvidence: analysis.pages } : {}),
             extension: analysis.detection.extension,
             extensionMismatch: analysis.detection.extensionMismatch,
             declaredMimeMismatch: analysis.detection.declaredMimeMismatch,
             encrypted: analysis.detection.encrypted,
             detectionNote: analysis.detection.note,
           }),
-          parserVersion: DOCUMENT_PARSER_VERSION,
+          parserVersion,
           processedAt: new Date(),
           failureCode: failureStatus
             ? analysis.processingStatus === "UNSUPPORTED"
               ? "UNSUPPORTED_FORMAT"
               : analysis.processingStatus === "PASSWORD_PROTECTED"
                 ? "PASSWORD_PROTECTED"
-                : "EXTRACTION_FAILED"
+                : typeof analysis.metadata?.failureCode === "string" ? analysis.metadata.failureCode : "EXTRACTION_FAILED"
             : null,
           failureMessage: failureStatus
             ? analysis.note?.slice(0, 300) ?? "The file could not be read."
             : null,
         },
       });
-    } catch (error) {
+    } catch {
       // The original attachment must never disappear because its derived state
       // could not be written. Keep going with the rest of the package.
       console.error("[document-processing] failed to persist attachment state", {
         attachmentId: attachment.id,
-        error: error instanceof Error ? error.message.slice(0, 200) : "unknown",
       });
     }
   }

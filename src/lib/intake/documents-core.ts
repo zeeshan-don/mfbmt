@@ -4,6 +4,7 @@ import path from "node:path";
 import { env } from "../env";
 import { loadExcelWorkbook } from "../exceljs";
 import { captureWorkbookCell, type WorkbookRow } from "./workbookEvidence";
+import { readPdfTables } from "./pdfTables";
 import {
   detectDocumentFormat,
   unsupportedFormatNote,
@@ -21,6 +22,15 @@ export type ExtractedTable = {
   units: string[];
   confidence: "HIGH" | "MEDIUM" | "LOW";
   workbook?: { rows: WorkbookRow[]; hidden: boolean };
+  pdf?: {
+    bounds: { left: number; right: number; top: number; bottom: number };
+    tableNumber: string | null;
+    title: string | null;
+    headerRows: string[][];
+    section?: string;
+    notes?: string[];
+    continuedFrom?: string;
+  };
 };
 
 export type DocumentText = {
@@ -112,7 +122,7 @@ function ocrOptions(): { langPath?: string; gzip?: boolean; cachePath: string } 
 }
 
 type OcrWorker = {
-  recognize: (image: Buffer) => Promise<{ data: { text?: string } }>;
+  recognize: (image: Buffer) => Promise<{ data: { text?: string; confidence?: number } }>;
   terminate: () => Promise<unknown>;
   /** The underlying Node worker_threads.Worker, exposed by tesseract.js. */
   worker?: { on?: (event: "error", listener: (error: unknown) => void) => void };
@@ -126,7 +136,7 @@ type OcrWorker = {
  * serverless invocation, taking every other queued job with it. Attaching a
  * listener converts that crash into an ordinary OCR failure the caller handles.
  */
-async function recognizeText(buffer: Buffer, languages: string): Promise<string> {
+async function recognizeOcr(buffer: Buffer, languages: string): Promise<{ text: string; confidence: number | null }> {
   const Tesseract = (await import("tesseract.js")).default as unknown as {
     createWorker: (
       langs: string,
@@ -147,7 +157,11 @@ async function recognizeText(buffer: Buffer, languages: string): Promise<string>
       timer.unref();
     });
     const result = await Promise.race([worker.recognize(buffer), failure, timeout]);
-    return (result.data.text ?? "").trim();
+    const confidence = result.data.confidence;
+    return {
+      text: (result.data.text ?? "").trim(),
+      confidence: typeof confidence === "number" && confidence >= 0 && confidence <= 100 ? confidence : null,
+    };
   } finally {
     if (timer) clearTimeout(timer);
     await worker.terminate().catch(() => undefined);
@@ -170,23 +184,15 @@ const MAX_VISION_IMAGE_BYTES = 1_500_000;
  */
 async function toVisionImage(buffer: Buffer, mime = "image/jpeg"): Promise<string | null> {
   try {
-    const sharpModule = (await import("sharp")) as unknown as {
-      default?: (input: Buffer, options?: Record<string, unknown>) => {
-        rotate: () => {
-          resize: (options: Record<string, unknown>) => {
-            jpeg: (options: Record<string, unknown>) => { toBuffer: () => Promise<Buffer> };
-          };
-        };
-      };
-    };
-    const sharp = sharpModule.default;
+    const { default: sharp } = await import("sharp");
     if (sharp) {
       // Never enlarge a small image, and never drop it on the first attempt: a
       // 20-row table is only readable when the text stays legible.
       for (const quality of [82, 70, 58, 46, 36]) {
         const jpeg = await sharp(buffer, { limitInputPixels: 40_000_000 })
           .rotate()
-          .resize({ width: 1600, withoutEnlargement: true, fit: "inside" })
+          .resize({ width: 1600, height: 2400, withoutEnlargement: true, fit: "inside" })
+          .flatten({ background: "#fff" })
           .jpeg({ quality })
           .toBuffer();
         if (jpeg.length > 0 && jpeg.length <= MAX_VISION_IMAGE_BYTES) {
@@ -199,12 +205,10 @@ async function toVisionImage(buffer: Buffer, mime = "image/jpeg"): Promise<strin
       });
       return null;
     }
-  } catch (error) {
-    console.warn("[intake] image could not be prepared for the vision read", {
-      error: error instanceof Error ? error.message.slice(0, 120) : "unknown error",
-    });
+  } catch {
+    return null;
   }
-  if (buffer.length <= MAX_VISION_IMAGE_BYTES && /^image\/(jpeg|png|webp)$/.test(mime)) {
+  if (buffer.length <= MAX_VISION_IMAGE_BYTES && detectDocumentFormat(buffer, "").mime === mime && /^image\/(jpeg|png|webp)$/.test(mime)) {
     return `data:${mime};base64,${buffer.toString("base64")}`;
   }
   console.warn("[intake] image dropped from the vision read: unsupported format or above the size cap", {
@@ -223,29 +227,13 @@ async function prepareImageForOcr(
   buffer: Buffer,
 ): Promise<{ buffer: Buffer; note: string | null; width: number | null; height: number | null; decoded: boolean }> {
   try {
-    const sharpModule = (await import("sharp")) as unknown as {
-      default?: (input: Buffer, options?: Record<string, unknown>) => {
-        metadata: () => Promise<{ width?: number; height?: number; pages?: number; format?: string }>;
-        rotate: () => {
-          resize: (options: Record<string, unknown>) => {
-            grayscale: () => {
-              normalize: () => {
-                png: () => { toBuffer: () => Promise<Buffer> };
-              };
-            };
-          };
-        };
-      };
-    };
-    const sharp = sharpModule.default;
-    // No decoder available: report `decoded` as true so the caller keeps its
-    // historical behaviour instead of blocking OCR on a missing optional dep.
-    if (!sharp) return { buffer, note: null, width: null, height: null, decoded: true };
+    const { default: sharp } = await import("sharp");
     const image = sharp(buffer, { limitInputPixels: 40_000_000 });
     const metadata = await image.metadata();
     const png = await image
       .rotate()
       .resize({ width: 2400, height: 2400, fit: "inside", withoutEnlargement: true })
+      .flatten({ background: "#fff" })
       .grayscale()
       .normalize()
       .png()
@@ -253,8 +241,8 @@ async function prepareImageForOcr(
     return {
       buffer: png,
       note: metadata.pages && metadata.pages > 1 ? `Only the first frame of this ${metadata.pages}-frame image was read.` : null,
-      width: metadata.width ?? null,
-      height: metadata.height ?? null,
+      width: metadata.autoOrient?.width ?? metadata.width ?? null,
+      height: metadata.autoOrient?.height ?? metadata.height ?? null,
       decoded: true,
     };
   } catch {
@@ -274,9 +262,7 @@ async function loadPdfParse() {
 }
 
 type MupdfTasks = {
-  loadPDF: (data: Uint8Array) => { countPages: () => number };
-  getPageText: (document: unknown, pageNumber: number) => string;
-  drawPageAsPNG: (document: unknown, pageNumber: number, dpi: number) => Uint8Array;
+  loadPDF: (data: Uint8Array) => import("mupdf").PDFDocument;
 };
 
 /**
@@ -300,15 +286,32 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
   }
 
   let tasks: MupdfTasks | null = null;
+  let pdf: typeof import("mupdf") | null = null;
   try {
     tasks = (await import("mupdf/tasks")) as unknown as MupdfTasks;
+    pdf = await import("mupdf");
   } catch {
     tasks = null;
   }
 
-  if (tasks) {
+  if (tasks && pdf) {
+    let document: import("mupdf").PDFDocument | undefined;
     try {
-      const document = tasks.loadPDF(new Uint8Array(buffer));
+      document = tasks.loadPDF(new Uint8Array(buffer));
+      const opened = document;
+      const colorspace = pdf.ColorSpace.DeviceRGB;
+      const renderPage = (index: number, dpi: number) => {
+        const page = opened.loadPage(index);
+        try {
+          const [x1, y1, x2, y2] = page.getBounds();
+          const scale = Math.min(dpi / 72, 2800 / Math.max(x2 - x1, y2 - y1));
+          const pixmap = page.toPixmap([scale, 0, 0, scale, 0, 0], colorspace, false);
+          try { return Buffer.from(pixmap.asPNG()); }
+          finally { pixmap.destroy(); }
+        } finally {
+          page.destroy();
+        }
+      };
       const declaredPageCount = document.countPages();
       const pageCount = Math.min(declaredPageCount, MAX_PDF_PAGES);
       const pageCapNote =
@@ -316,16 +319,50 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
           ? ` Only the first ${pageCount} of ${declaredPageCount} pages were read; the remaining pages are kept in the original file and need review.`
           : "";
       const textPages: Array<{ page: number; text: string }> = [];
+      const tables: ExtractedTable[] = [];
+      const tableReviewPages: number[] = [];
+      const textFailurePages: number[] = [];
+      let section: string | undefined;
       // MuPDF page indexes are zero-based. Passing a 1-based number silently
       // skipped page 1 and shifted every page reference, so the index is
       // converted explicitly and the human page number is kept for citations.
       for (let index = 0; index < pageCount; index += 1) {
         const page = index + 1;
         let pageText = "";
+        let nativePage: import("mupdf").PDFPage | undefined;
+        let layout: import("mupdf").StructuredText | undefined;
         try {
-          pageText = (tasks.getPageText(document, index) ?? "").replace(/\u0000/g, "").trim();
+          nativePage = document.loadPage(index);
+          layout = nativePage.toStructuredText();
+          pageText = layout.asText().replace(/\u0000/g, "").trim();
         } catch {
-          pageText = "";
+          textFailurePages.push(page);
+        }
+        try {
+          const heading = pageText.split("\n").map((line) => line.trim()).find((line) =>
+            /^(?:\d+(?:\.\d+)*\s+|APPENDIX\s+\d+\s*[-–:]?\s+)[A-Z][A-Z /,&()\d-]{3,}$/.test(line));
+          if (heading) section = heading;
+          if (nativePage && layout && pageText.length >= MIN_CHARS_PER_PAGE) {
+            const result = readPdfTables(nativePage, pdf, layout.asJSON(), page);
+            for (const table of result.tables) {
+              if (table.pdf) {
+                if (section) table.pdf.section = section;
+                const previous = tables.findLast((candidate) => candidate.page === page - 1 && candidate.pdf &&
+                  candidate.header.length > 1 && candidate.header.every(Boolean) &&
+                  JSON.stringify(candidate.header) === JSON.stringify(table.header) &&
+                  candidate.pdf.section === table.pdf?.section &&
+                  table.pdf?.tableNumber != null && candidate.pdf.tableNumber === table.pdf.tableNumber);
+                if (previous) table.pdf.continuedFrom = previous.id;
+              }
+              tables.push(table);
+            }
+            if (result.needsReview) tableReviewPages.push(page);
+          }
+        } catch {
+          tableReviewPages.push(page);
+        } finally {
+          layout?.destroy();
+          nativePage?.destroy();
         }
         textPages.push({ page, text: pageText });
       }
@@ -333,8 +370,33 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
       const totalTextLength = textPages.reduce((sum, page) => sum + page.text.length, 0);
       const meaningful = totalTextLength >= MIN_MEANINGFUL_CHARS && totalTextLength / pageCount >= MIN_CHARS_PER_PAGE;
       const lowTextPages = textPages.filter((page) => page.text.length < MIN_CHARS_PER_PAGE);
+      const pageMetadata = {
+        declaredPageCount, skippedPages: declaredPageCount - pageCount,
+        tableReviewPages: tableReviewPages.join(", ") || null,
+        textFailurePages: textFailurePages.join(", ") || null,
+        documentNumber: textPages[0]?.text.match(/DOCUMENT NO\.?:\s*([^\n]+)/i)?.[1]?.trim() ?? null,
+        revision: textPages[0]?.text.match(/^\s*(?:REV(?:ISION)?\.?|R)\s*:\s*([A-Z0-9.]+)\s*$/im)?.[1] ?? null,
+        issueDate: /\bDATE\s*:/i.test(textPages[0]?.text ?? "")
+          ? textPages[0]?.text.match(/\b\d{1,2}[/-]\d{1,2}[/-]\d{4}\b/)?.[0] ?? null : null,
+      };
+      const addTableReviewImages = async (images: string[], pages: number[]) => {
+        if (!visionModelAvailable()) return;
+        for (const page of tableReviewPages) {
+          if (images.length >= maxVisionImages()) break;
+          if (pages.includes(page)) continue;
+          try {
+            const image = await toVisionImage(renderPage(page - 1, 160));
+            if (image) { images.push(image); pages.push(page); }
+          } catch {
+            // The review page remains available in the original attachment.
+          }
+        }
+      };
 
       if (meaningful && lowTextPages.length === 0) {
+        const images: string[] = [];
+        const imagePages: number[] = [];
+        await addTableReviewImages(images, imagePages);
         return {
           text: textPages.map((page) => `[page ${page.page}]\n${page.text}`).join("\n\n"),
           pageCount,
@@ -342,7 +404,8 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
           note: pageCapNote.trim() || null,
           unreadable: false,
           pages: textPages.map((page) => ({ page: page.page, text: page.text, ocr: false })),
-          metadata: { skippedPages: declaredPageCount - pageCount },
+          tables, metadata: pageMetadata,
+          ...(images.length ? { images, imagePages } : {}),
         };
       }
 
@@ -362,7 +425,7 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
           const visionLimit = visionModelAvailable() ? maxVisionImages() : 0;
           for (const [index, lowPage] of lowTextPages.slice(0, Math.max(limit, visionLimit)).entries()) {
             try {
-              const png = tasks.drawPageAsPNG(document, lowPage.page - 1, 200);
+              const png = renderPage(lowPage.page - 1, 200);
               if (index < visionLimit) {
                 const image = await toVisionImage(Buffer.from(png));
                 if (image) {
@@ -371,9 +434,9 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
                 }
               }
               if (index >= limit) continue;
-              const ocrText = await recognizeText(Buffer.from(png), languages);
+              const { text: ocrText, confidence } = await recognizeTextWithinBudget(png, languages);
               ocrAttempts += 1;
-              if (ocrText.length > 10) {
+              if (ocrText.length > 10 && (confidence == null || confidence >= 45)) {
                 const target = workingPages.find((page) => page.page === lowPage.page);
                 if (target) {
                   target.text = ocrText;
@@ -388,7 +451,7 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
         } else if (visionModelAvailable()) {
           for (const lowPage of lowTextPages.slice(0, maxVisionImages())) {
             try {
-              const png = tasks.drawPageAsPNG(document, lowPage.page - 1, 200);
+              const png = renderPage(lowPage.page - 1, 200);
               const image = await toVisionImage(Buffer.from(png));
               if (image) {
                 visionImages.push(image);
@@ -401,6 +464,8 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
         }
 
         const stillLow = workingPages.filter((page) => page.text.trim().length < MIN_CHARS_PER_PAGE);
+        const visionSkippedPages = lowTextPages.filter(({ page }) => !visionPages.includes(page)).map(({ page }) => page);
+        await addTableReviewImages(visionImages, visionPages);
         const noteParts = [
           ocrUsed
             ? `This PDF mixes digital and scanned pages. ${ocrAttempts} low-text page(s) were read with OCR (${languages}); check those pages against the original.`
@@ -421,16 +486,11 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
           ocrUsed,
           images: visionImages.length > 0 ? visionImages : undefined,
           imagePages: visionPages.length > 0 ? visionPages : undefined,
+          tables,
           metadata: {
-            skippedPages: declaredPageCount - pageCount,
+            ...pageMetadata,
             lowTextPages: stillLow.map((page) => page.page).join(", ") || null,
-            visionSkippedPages:
-              lowTextPages.length > visionImages.length
-                ? lowTextPages
-                    .slice(visionImages.length)
-                    .map((page) => page.page)
-                    .join(", ")
-                : null,
+            visionSkippedPages: visionSkippedPages.join(", ") || null,
           },
         };
       }
@@ -444,7 +504,7 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
           const limit = Math.min(pageCount, maxVisionImages());
           for (let index = 0; index < limit; index += 1) {
             try {
-              const png = tasks.drawPageAsPNG(document, index, 200);
+              const png = renderPage(index, 200);
               const image = await toVisionImage(Buffer.from(png));
               if (image) {
                 visionImages.push(image);
@@ -483,7 +543,7 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
 
       for (const [index, page] of textPages.slice(0, Math.max(limit, visionLimit)).entries()) {
         try {
-          const png = tasks.drawPageAsPNG(document, page.page - 1, 200);
+          const png = renderPage(page.page - 1, 200);
           if (index < visionLimit) {
             const image = await toVisionImage(Buffer.from(png));
             if (image) {
@@ -492,18 +552,15 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
             }
           }
           if (index >= limit) continue;
-          const text = await recognizeText(Buffer.from(png), languages);
-          ocrPages.push({ page: page.page, text, ocr: true });
-        } catch (error) {
+          const { text, confidence } = await recognizeTextWithinBudget(png, languages);
+          const reliable = text.length > 10 && (confidence == null || confidence >= 45);
+          ocrPages.push({ page: page.page, text: reliable ? text : page.text, ocr: reliable });
+        } catch {
           ocrPages.push({
             page: page.page,
             text: page.text,
             ocr: false,
           });
-          ocrPages[ocrPages.length - 1].text +=
-            `\n[page ${page.page} could not be read automatically: ${
-              error instanceof Error ? error.message.slice(0, 100) : "OCR unavailable"
-            }]`;
         }
       }
 
@@ -533,42 +590,43 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
         unreadable: !readable && visionImages.length === 0,
         pages: ocrPages,
         languages,
-        ocrUsed: true,
+        ocrUsed: ocrPages.some((page) => page.ocr),
         images: visionImages.length > 0 ? visionImages : undefined,
         imagePages: visionPages.length > 0 ? visionPages : undefined,
         metadata: {
           unreadPages: unreadPages.join(", ") || null,
+          declaredPageCount,
           skippedPages: declaredPageCount - pageCount,
         },
       };
-    } catch (error) {
+    } catch {
       // Fall through to pdf-parse before giving up.
-      const fallbackNote = error instanceof Error ? error.message.slice(0, 140) : "unknown error";
       try {
         const pdfParse = await loadPdfParse();
         const parsed = await pdfParse(buffer);
         const text = (parsed.text ?? "").replace(/\u0000/g, "").trim();
         if (text.length >= MIN_MEANINGFUL_CHARS) {
-          return { text, pageCount: parsed.numpages || 1, status: "TEXT_OK", note: null, unreadable: false };
+          return { text, pageCount: parsed.numpages || 1, status: "NEEDS_REVIEW",
+            note: "Only flat PDF text could be recovered. Check page locations and tables in the original.", unreadable: false };
         }
         return {
           text,
           pageCount: parsed.numpages || 1,
           status: "NEEDS_REVIEW",
-          note: `The PDF has no readable text layer and could not be rendered for OCR (${fallbackNote}). Please review or enter the items manually.`,
+          note: "The PDF has no readable text layer and could not be rendered for OCR. Review the original or enter the items manually.",
           unreadable: true,
         };
-      } catch (fallbackError) {
+      } catch {
         return {
           text: "",
           pageCount: null,
           status: "FAILED",
-          note: `The PDF could not be opened (${
-            fallbackError instanceof Error ? fallbackError.message.slice(0, 140) : "unknown error"
-          }).`,
+          note: "The PDF could not be opened. Upload a valid PDF or export a fresh copy.",
           unreadable: true,
         };
       }
+    } finally {
+      document?.destroy();
     }
   }
 
@@ -578,7 +636,8 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
     const text = (parsed.text ?? "").replace(/\u0000/g, "").trim();
     const pages = parsed.numpages || 1;
     if (text.length >= MIN_MEANINGFUL_CHARS && text.length / pages >= MIN_CHARS_PER_PAGE) {
-      return { text, pageCount: pages, status: "TEXT_OK", note: null, unreadable: false };
+      return { text, pageCount: pages, status: "NEEDS_REVIEW",
+        note: "Only flat PDF text could be recovered. Check page locations and tables in the original.", unreadable: false };
     }
     return {
       text,
@@ -587,12 +646,12 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
       note: "This PDF has no readable text layer and the PDF renderer needed for OCR is unavailable. Please review the document or enter the items manually.",
       unreadable: true,
     };
-  } catch (error) {
+  } catch {
     return {
       text: "",
       pageCount: null,
       status: "FAILED",
-      note: `The PDF could not be opened (${error instanceof Error ? error.message.slice(0, 140) : "unknown error"}).`,
+      note: "The PDF could not be opened. Upload a valid PDF or export a fresh copy.",
       unreadable: true,
     };
   }
@@ -619,8 +678,13 @@ const HEADER_HINTS: Record<string, string[]> = {
   description: ["description", "product", "particular", "material description", "goods", "item description", "description of goods", "part name", "product name", "item name", "article"],
   quantity: ["qty", "quantity", "required qty", "order qty", "req qty", "required quantity"],
   unit: ["unit", "uom", "u/m", "units"],
-  size: ["size", "dimension", "dia", "diameter", "n.b", "nb"],
+  // Put secondarySize before size: both End1Size and End2Size contain "size",
+  // and the broad size hint must not consume the secondary column first.
+  secondarySize: ["end2size", "end 2 size", "secondary size", "size 2"],
+  size: ["nps", "dn", "nb", "end1size", "end 1 size", "primary size", "size 1", "size", "dimension", "dia", "diameter", "n.b"],
   material: ["material", "grade material", "spec material", "moc"],
+  certification: ["mtc certification", "material test certificate", "certification", "certificate", "mtc"],
+  endConnection: ["end connection", "connection"],
   grade: ["grade", "class", "gr"],
   pressureRating: ["pressure", "rating", "pn", "pressure rating", "class rating"],
   schedule: ["schedule", "sch", "thickness"],
@@ -700,7 +764,7 @@ function rowsToLines(rows: string[][], sheetName: string, rowNumbers?: number[])
       if (headerScore(row) >= 3 && !/\d/.test(row.join(""))) continue;
       const quantity = pick("quantity");
       const unit = pick("unit");
-      const extras = ["size", "material", "grade", "pressureRating", "schedule", "standard", "brand"]
+      const extras = ["size", "secondarySize", "material", "grade", "pressureRating", "schedule", "standard", "certification", "endConnection", "brand"]
         .map((field) => pick(field))
         .filter(Boolean)
         .join(" ");
@@ -868,13 +932,14 @@ export async function extractExcel(buffer: Buffer): Promise<DocumentText> {
       tables,
       metadata: { worksheets: workbook.worksheets.length, skippedSheets, skippedRows, formulaCount },
     };
-  } catch (error) {
+  } catch {
     return {
       text: "",
       pageCount: null,
       status: "FAILED",
-      note: `The spreadsheet could not be read (${error instanceof Error ? error.message.slice(0, 140) : "unknown error"}). If it is an old .xls file, save it as .xlsx or .csv.`,
+      note: "The workbook could not be opened. Export a fresh .xlsx or .csv copy and retry.",
       unreadable: true,
+      metadata: { failureCode: "WORKBOOK_PARSE_ERROR" },
     };
   }
 }
@@ -950,14 +1015,14 @@ async function convertHeic(buffer: Buffer): Promise<Buffer | null> {
  */
 const OCR_STALL_MS = 20_000;
 
-async function recognizeTextWithinBudget(buffer: Buffer, languages: string): Promise<string> {
+async function recognizeTextWithinBudget(buffer: Buffer, languages: string): ReturnType<typeof recognizeOcr> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const stall = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error("OCR timed out.")), OCR_STALL_MS);
     timer.unref?.();
   });
   try {
-    return await Promise.race([recognizeText(buffer, languages), stall]);
+    return await Promise.race([recognizeOcr(buffer, languages), stall]);
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -1007,14 +1072,12 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
   // promise returned by recognize(), which terminates the process. The document
   // is reported instead, and the original bytes stay attached for review.
   if (!prepared.decoded) {
-    const fallbackImage = await toVisionImage(buffer);
     return {
       text: "",
       pageCount: 1,
       status: "NEEDS_REVIEW",
       note: `This ${detection.info.label} could not be decoded, so it may be corrupted or use an unsupported encoding. The original file is kept; re-send it as a JPEG or PNG if it still needs to be read.`,
       unreadable: true,
-      images: fallbackImage ? [fallbackImage] : undefined,
       format: detection.format,
       metadata: { width: null, height: null },
     };
@@ -1023,7 +1086,8 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
   // Prefer the normalized copy: it is already oriented and re-encoded, which is
   // the most reliable input for the vision model across every raster format.
   // The second call preserves the long-standing fallback for byte-level images.
-  const photo = (await toVisionImage(working, "image/png")) ?? (await toVisionImage(buffer));
+  const photo = visionModelAvailable() ? await toVisionImage(buffer, detection.mime) ??
+    await toVisionImage(working, "image/png") : null;
   if (!ocrEnabled()) {
     return {
       text: "",
@@ -1039,17 +1103,17 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
 
   try {
     const languages = ocrLanguages();
-    const text = await recognizeTextWithinBudget(working, languages);
-    if (text.length < 10) {
+    const { text, confidence } = await recognizeTextWithinBudget(working, languages);
+    if (text.length < 10 || (confidence != null && confidence < 45)) {
       return {
         text,
         pageCount: 1,
         status: "NEEDS_REVIEW",
-        note: `${conversionNote ? `${conversionNote} ` : ""}Text recognition found little in the image, so it was passed to the AI to read directly.`,
+        note: `${conversionNote ? `${conversionNote} ` : ""}Text recognition returned too little reliable text. ${photo ? "A page image is available for vision review." : "Check the original or send a clearer image."}`,
         unreadable: true,
         images: photo ? [photo] : undefined,
         format: detection.format,
-        metadata: { width, height },
+        metadata: { width, height, ocrConfidence: confidence },
       };
     }
     const arabic = languages.includes("ara");
@@ -1065,14 +1129,14 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
       ocrUsed: true,
       images: photo ? [photo] : undefined,
       format: detection.format,
-      metadata: { width, height },
+      metadata: { width, height, ocrConfidence: confidence },
     };
   } catch (error) {
     return {
       text: "",
       pageCount: 1,
       status: "NEEDS_REVIEW",
-      note: `The image could not be read automatically (${error instanceof Error ? error.message.slice(0, 120) : "OCR unavailable"}). ${
+      note: `Text recognition could not read this image. ${
         /fetch|network|download/i.test(error instanceof Error ? error.message : "")
           ? "OCR language data needs to be downloaded once; check the server's internet access."
           : ""

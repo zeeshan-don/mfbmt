@@ -4,7 +4,7 @@ import JSZip from "jszip";
 import { db } from "@/lib/db";
 import { detectDocumentFormat } from "@/lib/intake/formats";
 import { analyzeDocument } from "@/lib/intake/documentIntelligence";
-import { processDocumentPackage } from "@/lib/intake/documentPackage";
+import { DOCUMENT_PARSER_VERSION, processDocumentPackage } from "@/lib/intake/documentPackage";
 import { saveAttachmentForOrganization } from "@/lib/storage";
 import { extractEnquiryById } from "@/lib/workflow/enquiry";
 
@@ -216,6 +216,21 @@ describe("document packages", () => {
 
     const pkg = await db.documentPackage.findFirstOrThrow({ where: { key: `test:${enquiry.id}` } });
     expect(pkg.status).toBe("PARTIAL");
+
+    await db.attachment.update({ where: { id: first.id }, data: {
+      parserVersion: "old-test-parser",
+      textExtract: "old extraction",
+    } });
+    const rerun = await processDocumentPackage({
+      key: `test:${enquiry.id}`,
+      enquiryId: enquiry.id,
+      attachments: [{ id: first.id, filename: first.filename, mimeType: first.mimeType,
+        storagePath: first.storagePath, sha256: first.sha256 }],
+    });
+    expect(rerun.documents[0].analysis.text).toContain("Gate valve");
+    const refreshed = await db.attachment.findUniqueOrThrow({ where: { id: first.id } });
+    expect(refreshed.parserVersion).toBe(DOCUMENT_PARSER_VERSION);
+    expect(refreshed.sha256).toBe(first.sha256);
   });
 
   it("processes a customer PDF and CSV together without losing either source", async () => {

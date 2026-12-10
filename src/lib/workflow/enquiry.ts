@@ -776,6 +776,7 @@ export async function extractEnquiryById(
               extractedJson: stringifyJson({
                 ...parseJson<Record<string, unknown>>(prior.extractedJson, {}),
                 procurementEvidence: sourceRow.procurementEvidence, technicalEvidence: sourceRow.technicalEvidence,
+                technicalCandidates: sourceRow.technicalCandidates,
                 procurementIssues: sourceRow.procurementIssues, rowReview: sourceRow.rowReview,
               }),
             } : {}),

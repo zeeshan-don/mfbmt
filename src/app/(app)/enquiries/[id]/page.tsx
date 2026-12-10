@@ -914,11 +914,24 @@ export default async function EnquiryDetailPage({
                                 {" · "}{cell.value == null ? "empty" : String(cell.value)}{cell.formula ? ` · =${cell.formula}` : ""}
                               </li>
                             ))}
+                            {Object.entries(row.otherFields ?? {}).filter(([, cell]) => cell.value != null || cell.formula).map(([header, cell]) => (
+                              <li key={header}>{header} · {cell.address} · {cell.value == null ? "empty" : String(cell.value)}
+                                {cell.formula ? ` · =${cell.formula}` : ""}
+                              </li>
+                            ))}
                             {row.components.map((input) => (
                               <li key={input.address}>{input.header} · {input.address} · {String(input.cell?.value ?? "empty")}</li>
                             ))}
                             {proof.technicalEvidence?.map((entry, index) => (
                               <li key={index}>{entry.field} · {entry.filename}, page {entry.page} · {entry.section} · {entry.quote} ({entry.decision})</li>
+                            ))}
+                            {proof.technicalCandidates?.map((entry, index) => (
+                              <li key={`candidate-${index}`}>
+                                Applicability unverified · {entry.documentNumber ?? entry.filename}
+                                {entry.revision ? ` rev. ${entry.revision}` : ""}, page {entry.page}
+                                {entry.section ? ` · ${entry.section}` : ""}
+                                {entry.tableRow ? ` · table row ${entry.tableRow}` : ""} · {entry.excerpt}
+                              </li>
                             ))}
                           </ul>
                         </details>

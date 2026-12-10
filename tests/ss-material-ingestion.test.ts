@@ -1,49 +1,93 @@
 import { describe, expect, it } from "vitest";
-import fs from "node:fs";
+import ExcelJS from "exceljs";
 import { extractExcel } from "../src/lib/intake/documents-core";
-import { tableItems, finalizeItems } from "../src/lib/ai/extract";
+import { readDemandTable } from "../src/lib/intake/procurementTable";
+import type { ExtractedTable } from "../src/lib/intake/documents-core";
+import type { WorkbookCell, WorkbookRow } from "../src/lib/intake/workbookEvidence";
 
-const WORKBOOK = "C:/Users/mazee/Downloads/SS MATERIAL.xlsx";
+function workbookTable(sheet: string, sourceRows: Array<{ rowNumber: number; values: Array<string | number | null> }>): ExtractedTable {
+  const workbookRows: WorkbookRow[] = sourceRows.map(({ rowNumber, values }) => {
+    const cells: Record<number, WorkbookCell> = {};
+    values.forEach((value, index) => {
+      if (value == null) return;
+      cells[index + 1] = {
+        address: `${String.fromCharCode(65 + index)}${rowNumber}`,
+        value,
+      };
+    });
+    return { rowNumber, cells };
+  });
+  return {
+    id: `fixture:${sheet}`,
+    source: "fixture.xlsx",
+    page: null,
+    sheet,
+    slide: null,
+    header: [],
+    rows: [],
+    units: [],
+    confidence: "HIGH",
+    workbook: { rows: workbookRows, hidden: false },
+  };
+}
 
-describe("SS MATERIAL ingestion", () => {
-  it("preserves all 47 source rows and structured attributes", async () => {
-    if (!fs.existsSync(WORKBOOK)) return;
-    const buf = fs.readFileSync(WORKBOOK);
-    const doc = await extractExcel(buf);
-    const table = doc.tables![0];
-    expect(table.rows.length).toBe(47);
-    const items = finalizeItems(tableItems(table, "SS MATERIAL.xlsx"));
-    expect(items.length).toBe(47);
-    // End1Size preserved
-    expect(items[0].size).toBe("3");
-    // End2Size preserved for reducing tee
-    const red = items.find((i) => /RED-TEE.*S-40 x S-80/i.test(i.description));
-    expect(red?.size).toBe("3");
-    expect(red?.otherSpecs?.secondarySize).toBe("2");
-    // fractional quantity preserved
-    const frac = items.find((i) => i.quantity === 421.61 || i.quantity === 421.60999999999984);
-    expect(frac).toBeTruthy();
-    // units preserved
-    expect(new Set(items.map((i) => i.unit))).toContain("m");
-    // pipes classified consistently
-    expect(items.filter((i) => /^PIPE,/i.test(i.description)).every((i) => i.category === "Pipes & Tubing")).toBe(true);
-    // every row has provenance
-    expect(items.every((i) => typeof i.sourceRef === "string" && i.sourceRef.includes("row"))).toBe(true);
-    // distinct source rows not merged
-    const descCounts = new Map<string, number>();
-    for (const i of items) descCounts.set(i.description, (descCounts.get(i.description) ?? 0) + 1);
-    const dupDesc = [...descCounts.entries()].find(([, c]) => c > 1);
-    expect(dupDesc).toBeTruthy();
+describe("SS MATERIAL workbook layout", () => {
+  it("native Excel extraction preserves both size columns in its table and row parser", async () => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet("Sheet1");
+    sheet.addRows([
+      ["S. No.", "Material Description ", "End1Size", "End2Size", "Req.  Qty", "Unit"],
+      [1, "RED-TEE, BE, ASME B16.9, A420-WPL6, SMLS, S-40 x S-80", 3, 2, 4, "Pcs"],
+    ]);
+    const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
+    const document = await extractExcel(buffer);
+    const extracted = document.tables?.[0];
+
+    expect(document.status).toBe("TEXT_OK");
+    expect(extracted?.header).toEqual(["S. No.", "Material Description", "End1Size", "End2Size", "Req.  Qty", "Unit"]);
+    expect(extracted?.rows).toHaveLength(1);
+    const parsed = readDemandTable(extracted!);
+    expect(parsed.rows[0].fields.size?.value).toBe(3);
+    expect(parsed.rows[0].fields.secondarySize?.value).toBe(2);
+    expect(document.text).toContain("3 2");
   });
 
-  it("derives pipe outside diameter and wall thickness from ASME B36.10M", async () => {
-    if (!fs.existsSync(WORKBOOK)) return;
-    const doc = await extractExcel(fs.readFileSync(WORKBOOK));
-    const items = finalizeItems(tableItems(doc.tables![0], "SS MATERIAL.xlsx"), { industrial: true });
-    const sixInch = items.find((i) => /^PIPE, BE/i.test(i.description) && i.size === "6");
-    expect(sixInch?.industrialSpec?.attributes.outsideDiameter).toBe("168.3 mm");
-    expect(sixInch?.industrialSpec?.attributes.wallThickness).toBe("7.11 mm");
-    expect(sixInch?.missingFields).not.toContain("Outside diameter");
-    expect(sixInch?.missingFields).not.toContain("Wall thickness");
+  it("maps End1Size and End2Size without losing the reducing dimension", () => {
+    const table = workbookTable("Sheet1", [
+      { rowNumber: 1, values: ["S. No.", "Material Description ", "End1Size", "End2Size", "Req.  Qty", "Unit", null, "UNIT PRICE", "TOTAL", "VENDORS'S REMARKS"] },
+      { rowNumber: 2, values: [1, "RED-TEE, BE, ASME B16.9, A420-WPL6, SMLS, S-40", 6, 3, 22, "Pcs", null, null, null, null] },
+      { rowNumber: 3, values: [2, "RED-TEE, BE, ASME B16.9, A420-WPL6, SMLS, S-40 x S-80", 3, 2, 4, "Pcs", null, null, null, null] },
+    ]);
+
+    const result = readDemandTable(table);
+    expect(result.recognized).toBe(true);
+    expect(result.rows).toHaveLength(2);
+    expect(result.rows[0].fields.size?.value).toBe(6);
+    expect(result.rows[0].fields.secondarySize?.value).toBe(3);
+    expect(result.rows[1].fields.size?.value).toBe(3);
+    expect(result.rows[1].fields.secondarySize?.value).toBe(2);
+    expect(result.rows[1].quantity).toBe(4);
+    expect(result.rows[1].unit).toBe("pcs");
+  });
+
+  it("retains customer-defined columns instead of silently discarding them", () => {
+    const table = workbookTable("Manual Valves", [
+      { rowNumber: 2, values: ["Sr. No.", "NPS (IN)", "DESCRIPTION", "3-T-0402", "3-T-0452", "MISSING DRAWING", "MTC Certification", "Final QTY"] },
+      { rowNumber: 3, values: [1, '3/4"', "GATE VALVE, 800# SW × NPTF, API 602", null, null, 3, 3.2, 3] },
+      { rowNumber: 4, values: [2, '2"', "BALL VALVE, API 6D", 1, 1, null, 3.2, 2] },
+    ]);
+
+    const result = readDemandTable(table);
+    expect(result.recognized).toBe(true);
+    expect(result.rows).toHaveLength(2);
+    expect(result.rows[0].fields.size?.value).toBe('3/4"');
+    expect(result.rows[0].fields.missingDrawing?.value).toBe(3);
+    expect(result.rows[0].fields.certification?.value).toBe(3.2);
+    expect(result.rows[0].otherFields?.["3-T-0402"]?.value).toBeNull();
+    expect(result.rows[1].otherFields?.["3-T-0402"]?.value).toBe(1);
+    expect(result.rows[1].otherFields?.["3-T-0452"]?.value).toBe(1);
+    // The source workbook has no UOM column. Do not invent EA/pcs.
+    expect(result.rows.every((row) => row.unit === null)).toBe(true);
+    expect(result.rows.every((row) => row.issues.includes("unit_missing_or_invalid"))).toBe(true);
   });
 });

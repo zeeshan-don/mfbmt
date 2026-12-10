@@ -55,10 +55,11 @@ export function sizeToMm(size: string | null | undefined): number | null {
   if (mmMatch) return Number(mmMatch[1].replace(",", ""));
   const dnMatch = text.match(/\bdn\s*(\d+(?:\.\d+)?)/);
   if (dnMatch) return Number(dnMatch[1]);
-  const inchMatch = text.match(/(\d+)?\s*(\d\/\d+)?\s*(?:in\b|inch(?:es)?\b|")/);
+  const inchMatch = text.match(/(?<![\d./])(?:(\d+)[ -]+(\d\/\d+)|(\d\/\d+)|(\d+(?:\.\d+)?))\s*(?:in\b|inch(?:es)?\b)/);
   if (inchMatch) {
-    const whole = inchMatch[1] ? Number(inchMatch[1]) : 0;
-    const frac = inchMatch[2] ? FRACTIONS[inchMatch[2]] ?? null : 0;
+    const whole = Number(inchMatch[1] ?? inchMatch[4] ?? 0);
+    const fraction = inchMatch[2] ?? inchMatch[3];
+    const frac = fraction ? FRACTIONS[fraction] ?? null : 0;
     if (frac === null) return null;
     const inches = whole + frac;
     if (inches > 0) return Math.round(inches * 25.4 * 100) / 100;

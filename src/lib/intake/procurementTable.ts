@@ -16,6 +16,8 @@ export type DemandRow = {
   rowNumber: number;
   description: string;
   fields: Record<string, WorkbookCell>;
+  /** Non-standard/project columns are retained verbatim instead of being discarded. */
+  otherFields?: Record<string, WorkbookCell>;
   headers: Column[];
   quantity: number | null;
   quantityMethod: "numeric" | "delimited_quantity" | "formula_cache" | "calculated" | "unresolved";
@@ -30,7 +32,11 @@ const fieldNames: Record<string, RegExp> = {
   scheduleReference: /^(?:schedule|drawing|datasheet|document) (?:ref|reference|no|number)$/,
   tag: /^(?:tag|equipment tag|valve tag)(?: no| number| #)?$/,
   partNumber: /^(?:part|material)(?: no| number| code)|^sku$/,
-  size: /^(?:nps|dn|nb|size|diameter|nominal (?:pipe )?size|dimension)$/,
+  // End1Size / End2Size are common MTO headers. Keep their values separate:
+  // End1Size is the primary size; End2Size is the secondary/reducing size.
+  size: /^(?:nps|dn|nb|size|diameter|nominal (?:pipe )?size|dimension|end ?1 ?size|primary size|size ?1)$/,
+  secondarySize: /^(?:end ?2 ?size|secondary size|size ?2)$/,
+  missingDrawing: /^(?:missing drawing|drawing missing)$/,
   unit: /^(?:unit|units|uom|u m|unit of measure)$/,
   certification: /^(?:(?:mtc|material test) )?(?:certification|certificate|cert)|^mtc$/,
   material: /^(?:body )?material$|^moc$/,
@@ -106,7 +112,8 @@ function readQuantity(row: WorkbookRow, columns: Column[], target: Column | unde
     const allowed = refs?.every((index) => {
       const column = columns.find((entry) => entry.index === index);
       return column && index !== target.index &&
-        (column.field === "quantity" || (column.field === "other" && /^(?:missing drawing|(?:qty|quantity)\b.*|\d+-[a-z]+-\d+[a-z0-9-]*)$/i.test(column.header.trim())));
+        (column.field === "quantity" || column.field === "missingDrawing" ||
+          (column.field === "other" && /^(?:(?:qty|quantity)\b.*|\d+-[a-z]+-\d+[a-z0-9-]*)$/i.test(column.header.trim())));
     });
     result.components = (refs ?? []).flatMap((index) => {
       const column = columns.find((entry) => entry.index === index);
@@ -155,12 +162,14 @@ export function readDemandTable(table: ExtractedTable, delimited = false): { row
   const demand: DemandRow[] = [];
   const issues = new Set<string>();
   let columns: Column[] = [];
+  let mappedIndices = new Set<number>();
   for (let offset = 0; offset < rows.length; offset += 1) {
     const row = rows[offset];
     const next = rows[offset + 1]?.rowNumber === row.rowNumber + 1 ? rows[offset + 1] : undefined;
     const mapped = mapColumns(row, next);
     if (isHeader(mapped)) {
       columns = mapped;
+      mappedIndices = new Set(columns.map((column) => column.index));
       if (next && mapped.some((column) => column.headerCells.length > 1) &&
         Object.values(next.cells).every((cell) => !text(cell).trim() || cell.mergedFrom || procurementUnit(text(cell).replace(/^\((.*)\)$/, "$1")))) offset += 1;
       continue;
@@ -174,7 +183,7 @@ export function readDemandTable(table: ExtractedTable, delimited = false): { row
     const totals = columns.filter((column) => column.field === "finalQuantity");
     const qtyColumns = totals.length ? totals : columns.filter((column) => column.field === "quantity");
     const target = qtyColumns.length === 1 ? qtyColumns[0] : undefined;
-    if (Object.values(row.cells).some((cell) => summaryRow.test(text(cell).trim())) && !identity) continue;
+    if (!description.trim() && !identity && Object.values(row.cells).some((cell) => summaryRow.test(text(cell).trim()))) continue;
     if ((!description.trim() || summaryRow.test(description.trim())) && !identity && !(target && row.cells[target.index]?.value != null)) continue;
     if (summaryRow.test(description.trim())) continue;
     const reading = readQuantity(row, columns, target, delimited);
@@ -186,14 +195,25 @@ export function readDemandTable(table: ExtractedTable, delimited = false): { row
     if (reading.issue) rowIssues.add(reading.issue);
     if (reading.quantity == null) rowIssues.add("quantity_missing_or_invalid");
     const fields: Record<string, WorkbookCell> = {};
+    const otherFields: Record<string, WorkbookCell> = Object.create(null);
+    const preserve = (header: string, cell: WorkbookCell) => {
+      let key = header;
+      while (Object.hasOwn(otherFields, key)) key += ` [${cell.address}]`;
+      otherFields[key] = cell;
+    };
     for (const col of columns) {
       const name = col === target ? "quantity" : col.field;
-      if (col.field === "other" || (col !== target && ["quantity", "finalQuantity"].includes(col.field))) continue;
       const headerCell = col.headerCells[0];
-      fields[name] ??= row.cells[col.index] ?? {
+      const sourceCell = row.cells[col.index] ?? {
         address: headerCell.address.replace(/\d+$/, String(row.rowNumber)), value: null,
         ...(headerCell.hidden ? { hidden: true } : {}),
       };
+      if (name === "other" || (col !== target && ["quantity", "finalQuantity"].includes(col.field)) || fields[name]) {
+        preserve(col.header, sourceCell);
+      } else fields[name] = sourceCell;
+    }
+    for (const [index, cell] of Object.entries(row.cells)) {
+      if (!mappedIndices.has(Number(index)) && (cell.value != null || cell.formula)) preserve(`Column ${index}`, cell);
     }
     const statedUnit = procurementUnit(text(fields.unit));
     const candidates = [...new Set([statedUnit, reading.inlineUnit, target?.unit].filter(Boolean))];
@@ -202,7 +222,7 @@ export function readDemandTable(table: ExtractedTable, delimited = false): { row
     if (!unit) rowIssues.add(candidates.length > 1 ? "unit_conflict" : "unit_missing_or_invalid");
     if (rowIssues.has("ambiguous_column_mapping")) issues.add("ambiguous_column_mapping");
     demand.push({ sheet: table.sheet, page: table.page, rowNumber: row.rowNumber, description, fields,
-      headers: columns, quantity: reading.quantity, quantityMethod: reading.quantityMethod, components: reading.components,
+      otherFields, headers: columns, quantity: reading.quantity, quantityMethod: reading.quantityMethod, components: reading.components,
       unit, issues: [...rowIssues] });
   }
   return { rows: demand, recognized: Boolean(columns.length), issues: [...issues] };
