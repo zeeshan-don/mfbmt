@@ -938,7 +938,7 @@ export default async function SettingsPage({
                 <input name="sourcingAutoApproveEnquiryTotalAed" type="number" min={0} max={10000000} defaultValue={limits.sourcingAutoApproveEnquiryTotalAed} className={`${inputClass} mt-1 tabular`} />
               </label>
               <p className="text-[11px] text-muted">
-                Off by default. When on, the best supplier option is approved automatically only for verified suppliers with prior replies or wins, within this value limit, and with clear specs. New suppliers, over-limit, high-price or unclear-spec lines still need approval. No emails are sent and no orders are created by auto-approval; it only selects the supplier option for the quotation. Every automatic approval is logged with the rule that fired it.
+On by default. When on, the best supplier option is approved automatically only for verified suppliers with prior replies or wins, within this value limit, and with clear specs. New suppliers, over-limit, high-price or unclear-spec lines still need approval. No emails are sent and no orders are created by auto-approval; it only selects the supplier option for the quotation. Every automatic approval is logged with the rule that fired it.
               </p>
             </div>
             <div className="sm:col-span-3"><Button size="sm" variant="primary">Save limits</Button></div>
