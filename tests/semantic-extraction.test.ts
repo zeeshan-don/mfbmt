@@ -104,7 +104,7 @@ describe("enquiry extraction with greetings and attachments", () => {
     expect(result.items.map((item) => item.quantity)).toEqual([90, 40]);
   });
 
-  it("reads a product stated only in the subject", async () => {
+  it("keeps a quantified subject as correspondence", async () => {
     const result = await extractEnquiry(
       {
         subject: "Urgent RFQ: 90 pcs long radius elbow ASTM A234 WPB",
@@ -113,9 +113,7 @@ describe("enquiry extraction with greetings and attachments", () => {
       },
       { allowAi: false },
     );
-    expect(result.items).toHaveLength(1);
-    expect(result.items[0].description).toMatch(/long radius elbow/i);
-    expect(result.items[0].sourceRef).toBe("Email subject");
+    expect(result.items).toHaveLength(0);
   });
 
   it("keeps the body product when an attachment is present", async () => {

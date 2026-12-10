@@ -1,3 +1,7 @@
+import { currentInventoryCoverage } from "../inventory/currentCoverage";
+import { inventoryCoverage } from "../inventory/coverage";
+import { activeProcurementLines } from "./procurementReadiness";
+import { procurementUnit } from "../catalog/procurementUnits";
 import { db } from "../db";
 import { getCurrentOrganization } from "../organization";
 import { writeAudit, notifyOwner } from "../audit";
@@ -79,7 +83,7 @@ export async function createQuotationDraft(input: {
   const enquiry = await db.enquiry.findUnique({
     where: { id: input.enquiryId },
     include: {
-      items: { include: { offers: true } },
+      items: { where: activeProcurementLines, include: { offers: true } },
       quotations: { orderBy: { version: "desc" }, include: { items: true } },
       customer: true,
     },
@@ -87,6 +91,9 @@ export async function createQuotationDraft(input: {
   if (!enquiry) return { ok: false, error: "Enquiry not found." };
   if (enquiry.items.length === 0) return { ok: false, error: "There are no products to quote." };
 
+  if (enquiry.items.some((item) => item.quantity == null || item.quantity <= 0 || !procurementUnit(item.unit))) {
+    return { ok: false, error: "Confirm a positive quantity and a valid unit for every product before preparing a quotation." };
+  }
   const existing = enquiry.quotations.find((q) => q.status === "DRAFT" || q.status === "AWAITING_APPROVAL");
   if (existing) return { ok: true, quotationId: existing.id, unpriced: [], complianceWarnings: [] };
 
@@ -112,11 +119,12 @@ export async function createQuotationDraft(input: {
   const complianceWarnings: string[] = [];
   const lineDrafts: LineDraft[] = [];
 
-  for (const item of enquiry.items) {
+  for (const item of await currentInventoryCoverage(enquiry.items)) {
     const offer = item.offers.find((candidate) => candidate.id === item.approvedOfferId) ?? null;
-    const stockQuantity = Math.max(0, item.quantityFromStock);
-    const procureQuantity = Math.max(0, item.quantityToSource);
-    const quantity = item.quantity > 0 ? item.quantity : stockQuantity + procureQuantity;
+    const { fromStock: stockQuantity, toSource: procureQuantity } = inventoryCoverage(item);
+    const quantity = item.quantity;
+    const unit = procurementUnit(item.unit);
+    if (quantity == null || procureQuantity == null || !unit) continue;
 
     let procureUnitCost: number | null = null;
     let costStatus: LineDraft["costStatus"] = "UNKNOWN";
@@ -175,7 +183,7 @@ export async function createQuotationDraft(input: {
         brand: item.brand,
       }),
       quantity,
-      unit: item.unit,
+      unit,
       costPrice: unitCost,
       unitPrice: price != null && price > 0 ? price : null,
       lineTotal: price != null && price > 0 ? round2(price * quantity) : null,

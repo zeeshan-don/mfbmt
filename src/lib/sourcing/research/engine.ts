@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { rawDb } from "../../db-base";
+import { currentInventoryCoverage } from "../../inventory/currentCoverage";
+import { supplierSearchEligibility } from "../../workflow/supplierSearchEligibility";
 import { db } from "../../db";
 import { getCurrentOrganization } from "../../organization";
 import { getOrgLimits } from "../../limits";
@@ -7,7 +9,6 @@ import { parseJson, stringifyJson } from "../../json";
 import { requireTenantId } from "../../tenant";
 import { writeAudit } from "../../audit";
 import { estimateAiCostUsd } from "../../ai/usage";
-import { isServiceCategory, isServiceDescription } from "../../catalog/industrialSpec";
 import { getSearchAdapters } from "../registry";
 import { productDiscoveryDescription } from "../productSearch";
 import type { AdapterContext, CoverageEntry, SourcingCandidate } from "../types";
@@ -256,9 +257,9 @@ function itemAsPlanner(item: {
   pressureRating: string | null;
   schedule: string | null;
   standard: string | null;
-  quantity: number;
+  quantity: number | null;
   quantityToSource: number;
-  unit: string;
+  unit: string | null;
   missingFields: string;
   industrialSpecJson: string | null;
   fastenerSpecJson: string | null;
@@ -412,19 +413,23 @@ export async function runDeepResearchForItem(
   // unblocks an organization whose daily/monthly cap was consumed by that run.
   await releaseStaleResearchReservations({ organizationId }).catch(() => 0);
   if (!itemId) throw new Error(`runDeepResearchForItem called with itemId=${itemId}, organizationId=${organizationId}`);
-  const item = await rawDb.enquiryItem.findFirst({
+  const storedItem = await rawDb.enquiryItem.findFirst({
     where: { id: itemId, organizationId },
     include: { enquiry: true, organization: { select: { id: true } } },
   });
-  if (!item) {
+  if (!storedItem) {
     throw new Error(`Enquiry item not found for itemId ${itemId}, organizationId ${organizationId}`);
   }
-  if (item.quantityToSource <= 0) {
-    return resultFor("SKIPPED", "Nothing needs to be sourced for this item.");
+  const [current] = await currentInventoryCoverage([storedItem]);
+  const eligibility = supplierSearchEligibility(current);
+  if (!eligibility.eligible || eligibility.toSource == null) {
+    await db.enquiryItem.updateMany({ where: { id: storedItem.id, sourcingStatus: "QUEUED" },
+      data: { sourcingStatus: eligibility.covered ? "NOT_REQUIRED" : "NOT_STARTED" } });
+    return resultFor("SKIPPED", eligibility.covered ? "Verified stock covers this item."
+      : eligibility.service ? "This is a service line. Price it manually."
+      : "The product needs clarification or source review before sourcing.");
   }
-  if (isServiceCategory(item.category) || isServiceDescription(item.description)) {
-    return resultFor("SKIPPED", "This is a service line. Price it manually; supplier product research is not used.");
-  }
+  const item = { ...storedItem, quantityToSource: eligibility.toSource };
   if (item.enquiry.status === "IGNORED" || item.enquiry.status === "REJECTED") {
     return resultFor("SKIPPED", "The enquiry is not an active sourcing request.");
   }
@@ -556,11 +561,18 @@ async function processDeepResearchRun(
   if (!run) throw new Error("Research run not found");
   if (run.status === "CANCELLED") return summarizeRun(run.id);
 
-  const item = run.enquiryItem;
-  if (!item) {
+  const storedItem = run.enquiryItem;
+  if (!storedItem) {
     await finishRun(runId, "FAILED", "The RFQ line no longer exists.");
     return summarizeRun(runId);
   }
+  const [current] = await currentInventoryCoverage([storedItem]);
+  const eligibility = supplierSearchEligibility(current);
+  if (!eligibility.eligible || eligibility.toSource == null) {
+    await finishRun(runId, "CANCELLED", "This line is no longer eligible for supplier research.");
+    return summarizeRun(runId);
+  }
+  const item = { ...storedItem, quantityToSource: eligibility.toSource };
   const storedLimits = parseJson<Partial<Awaited<ReturnType<typeof getResearchLimits>>> & { webSearchEnabled?: boolean }>(
     run.limitsJson,
     {},
@@ -775,7 +787,7 @@ async function processDeepResearchRun(
       request: {
         description: item.description,
         quantity: item.quantityToSource,
-        unit: item.unit,
+        unit: item.unit ?? "",
         category: item.category,
         material: item.material,
         size: item.size,
@@ -1799,6 +1811,10 @@ export async function resumeDeepResearchRun(
   if (!run) throw new Error("Research run not found");
   if (run.status === "CANCELLED") return summarizeRun(run.id);
   if (run.status === "COMPLETED") return summarizeRun(run.id);
+  if (run.enquiryItemId) {
+    const item = await db.enquiryItem.findUnique({ where: { id: run.enquiryItemId } });
+    if (!item || !supplierSearchEligibility(item).eligible) return resultFor("SKIPPED", "The product needs clarification or source review before sourcing.");
+  }
   const STALE_RUN_MS = 10 * 60_000;
   if (isActive(run.status) && run.updatedAt.getTime() > Date.now() - STALE_RUN_MS) {
     return {
@@ -1929,9 +1945,8 @@ export async function runDeepResearchForEnquiry(
   options: ResearchRunOptions = { mode: "DEEP" },
 ): Promise<DeepResearchResult[]> {
   const items = await db.enquiryItem.findMany({
-    where: { enquiryId, quantityToSource: { gt: 0 } },
+    where: { enquiryId, retiredAt: null, quantity: { gt: 0 } },
     orderBy: { lineNo: "asc" },
-    select: { id: true },
   });
   const results: DeepResearchResult[] = [];
   let cursor = 0;

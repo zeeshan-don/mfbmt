@@ -1,3 +1,4 @@
+import { inventoryCoverage } from "../inventory/coverage";
 import { db } from "../db";
 import { getCurrentOrganization } from "../organization";
 import { stringifyJson } from "../json";
@@ -31,7 +32,10 @@ export async function recomputeOffersForItem(enquiryItemId: string) {
 
   const org = await getCurrentOrganization();
   const targetCurrency = (item.enquiry.currency || org?.defaultCurrency || "AED").toUpperCase();
-  const requiredQuantity = item.quantityToSource > 0 ? item.quantityToSource : item.quantity;
+  const requiredQuantity = inventoryCoverage(item).toSource;
+  if (requiredQuantity == null || requiredQuantity <= 0) {
+    return { targetCurrency, requiredQuantity, ranked: [], summary: summariseRanking([]), hasRankableOffer: false, hasAnyOffer: false };
+  }
 
   const rateCache = new Map<string, Awaited<ReturnType<typeof getRate>>>();
   const rankables: Array<RankableOffer & { offerId: string }> = [];

@@ -229,7 +229,7 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
   const request = exact ?? (item && item.reviewStatus !== "NEEDS_CLARIFICATION" && item.reviewStatus !== "REJECTED"
     ? { product: item.description, quantity: item.quantity, unit: normalizeUnit(item.unit) }
     : null);
-  if (!request || (!exact && items.length !== 1)) return null;
+  if (!request || request.quantity == null || request.quantity <= 0 || (!exact && items.length !== 1)) return null;
 
   const customerKey = whatsappDigits(message.fromAddress);
   // Retrieve a small, relevant slice of historical commercial observations.

@@ -57,6 +57,7 @@ export const SOURCING_STATUS_LABELS: Record<string, string> = {
   APPROVED: "Approved",
   NOT_CONFIGURED: "Search not configured",
   FAILED: "Search failed",
+  LEADS_READY: "Supplier leads ready",
   NO_RESULTS: "No supplier price found",
   SUPPLIER_FOUND_QUOTE_NEEDED: "Supplier found — quote needed",
   OPTIONS_READY: "Options ready",

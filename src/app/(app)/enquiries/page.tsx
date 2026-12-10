@@ -1,7 +1,7 @@
 import Link from "next/link";
+import { activeProcurementLines, procurementSummary } from "@/lib/workflow/procurementReadiness";
 import { db } from "@/lib/db";
 import { requirePermission } from "@/lib/auth";
-import { parseJson } from "@/lib/json";
 import { ENQUIRY_STATUS_LABELS, SOURCING_STATUS_LABELS, label } from "@/lib/constants";
 import { timeAgo, truncate } from "@/lib/format";
 import { Badge, Card, DataTable, EmptyState, PageHeader, Td, Th, statusTone, inputClass, ButtonLink } from "@/components/ui";
@@ -40,7 +40,7 @@ export default async function EnquiriesPage({
     where: {
       archivedAt: null,
       ...(status ? { status } : {}),
-      ...(filter === "clarify" ? { items: { some: { reviewStatus: "NEEDS_CLARIFICATION" } } } : {}),
+      ...(filter === "clarify" ? { items: { some: { retiredAt: null, OR: [{ reviewStatus: "NEEDS_CLARIFICATION" }, { quantity: null }, { unit: null }, { missingFields: { not: "[]" } }] } } } : {}),
       ...(filter === "waiting_supplier" ? { items: { some: { supplierQuotes: { some: { status: "SENT" } } } } } : {}),
       ...(filter === "ready_to_quote" ? { status: "APPROVED" } : {}),
       ...(filter === "overdue"
@@ -61,7 +61,7 @@ export default async function EnquiriesPage({
     take: 60,
     ...(after ? { cursor: { id: after }, skip: 1 } : {}),
     include: {
-      items: { select: { id: true, description: true, inventoryStatus: true, sourcingStatus: true, missingFields: true } },
+      items: { where: activeProcurementLines, select: { id: true, description: true, category: true, inventoryStatus: true, sourcingStatus: true, missingFields: true, quantity: true, unit: true, reviewStatus: true, extractedJson: true, fastenerSpecJson: true } },
       quotations: { select: { id: true, status: true, quoteNumber: true }, orderBy: { version: "desc" }, take: 1 },
       Message: { select: { receivedAt: true } },
     },
@@ -131,7 +131,7 @@ export default async function EnquiriesPage({
             </thead>
             <tbody>
               {enquiries.map((enquiry) => {
-                const missing = enquiry.items.filter((item) => parseJson<string[]>(item.missingFields, []).length > 0).length;
+                const missing = procurementSummary(enquiry.items).needsClarification;
                 const inStock = enquiry.items.filter((item) => item.inventoryStatus === "AVAILABLE").length;
                 const partial = enquiry.items.filter((item) => item.inventoryStatus === "PARTIAL").length;
                 const sourcing = enquiry.items.filter((item) => item.sourcingStatus !== "NOT_REQUIRED").length;

@@ -1,3 +1,7 @@
+import { currentInventoryCoverage } from "../inventory/currentCoverage";
+import { inventoryCoverage } from "../inventory/coverage";
+import { procurementReadiness } from "./procurementReadiness";
+import { procurementUnit } from "../catalog/procurementUnits";
 import { db } from "../db";
 import { matchProduct } from "../inventory/matching";
 import { env, isDemoMode } from "../env";
@@ -66,6 +70,7 @@ function rfqItemFor(item: {
   quantity: number;
   unit: string;
   missingFields: string;
+  technicalRequirements?: Record<string, string>;
   /** Product-specific clarification wording; replaces generic labels when set. */
   clarifications?: string[] | null;
 }): SupplierRfqItem {
@@ -80,6 +85,7 @@ function rfqItemFor(item: {
     schedule: item.schedule,
     standard: item.standard,
     brand: item.brand,
+    technicalRequirements: item.technicalRequirements,
     missingFields: item.clarifications ?? parseJson<string[]>(item.missingFields, []),
     sourceRef: null,
   };
@@ -106,6 +112,14 @@ export async function createSupplierQuoteRequest(input: {
   ]);
   if (!supplier) return { ok: false, error: "Supplier not found." };
   if (!item) return { ok: false, error: "Product line not found." };
+  const readiness = procurementReadiness(item);
+  const unit = procurementUnit(item.unit);
+  const [current] = await currentInventoryCoverage([item]);
+  const quantity = inventoryCoverage(current).toSource;
+  if (!readiness.canRequest || !unit || quantity == null) {
+    return { ok: false, error: `Product needs clarification or source review before requesting a supplier RFQ. ${readiness.reasons.join(", ")}`.trim() };
+  }
+  if (quantity <= 0) return { ok: false, error: "Verified stock covers the requested quantity." };
   if (!supplier.email && !supplier.whatsapp) {
     return { ok: false, error: "This supplier has no email or WhatsApp number recorded." };
   }
@@ -131,7 +145,17 @@ export async function createSupplierQuoteRequest(input: {
   const correlationToken = crypto.randomBytes(8).toString("hex").toUpperCase();
   const organization = await getCurrentOrganization();
   const requestedFastenerSpec = parseFastenerSpecJson(item.fastenerSpecJson);
+  const attributes = parseIndustrialSpecJson(item.industrialSpecJson)?.attributes ?? {};
+  const source = parseJson<{ otherSpecs?: Record<string, string> }>(item.extractedJson, {});
+  const technicalRequirements = Object.fromEntries(Object.entries({
+    endConnection: attributes.endConnection ?? attributes.connection,
+    trimMaterial: attributes.trimMaterial,
+    operation: attributes.operation,
+    testing: attributes.testing,
+    certification: attributes.certification ?? source.otherSpecs?.certification,
+  }).flatMap(([field, value]) => value ? [[field, value]] : []));
   const rfqItem = rfqItemFor({
+    technicalRequirements,
     clarifications: requestedFastenerSpec ? rfqClarifications(requestedFastenerSpec) : null,
     description: item.description,
     size: item.size,
@@ -141,8 +165,8 @@ export async function createSupplierQuoteRequest(input: {
     schedule: item.schedule,
     standard: item.standard,
     brand: item.brand,
-    quantity: item.quantityToSource || item.quantity,
-    unit: item.unit,
+    quantity,
+    unit,
     missingFields: item.missingFields,
   });
 
@@ -194,8 +218,8 @@ export async function createSupplierQuoteRequest(input: {
         create: [
           {
             description: composed.items[0]?.description ?? item.description,
-            quantity: item.quantityToSource || item.quantity,
-            unit: item.unit,
+            quantity,
+            unit,
             notes: composed.items[0]?.specification ?? null,
           },
         ],
@@ -281,6 +305,18 @@ export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise
   });
   if (!approval) return { ok: false, detail: "This request has not been approved for sending." };
   if (quote.status === "RESPONDED") return { ok: true, detail: "The supplier already responded." };
+
+  if (quote.enquiryItemId) {
+    const current = await db.enquiryItem.findUnique({ where: { id: quote.enquiryItemId } });
+    if (!current || !procurementReadiness(current).canRequest) {
+      return { ok: false, detail: "The product requires clarification or source review before this RFQ can be sent." };
+    }
+    const [verified] = await currentInventoryCoverage([current]);
+    if (quote.items.some((line) => line.quantity !== inventoryCoverage(verified).toSource ||
+      procurementUnit(line.unit) !== procurementUnit(current.unit))) {
+      return { ok: false, detail: "The demand quantity or unit changed. Prepare a fresh supplier request." };
+    }
+  }
 
   // Final gate before any provider call. This also protects drafts created
   // before the composer was fixed: contaminated or internally-worded messages

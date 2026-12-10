@@ -4,8 +4,7 @@ import type { ResearchBudgetContext } from "./costs";
 import { expandAbbreviations, sizeToMm } from "../../catalog/normalize";
 import { inferCategoryFromDescription } from "../../catalog/categories";
 import {
-  isServiceCategory,
-  isServiceDescription,
+  isServiceRequest,
   parseIndustrialSpecJson,
   schemaFor,
 } from "../../catalog/industrialSpec";
@@ -37,9 +36,9 @@ type PlannerItem = {
   pressureRating: string | null;
   schedule: string | null;
   standard: string | null;
-  quantity: number;
+  quantity: number | null;
   quantityToSource?: number;
-  unit: string;
+  unit: string | null;
   missingFields: string;
   industrialSpecJson: string | null;
   fastenerSpecJson: string | null;
@@ -380,7 +379,7 @@ export function deriveProductUnderstanding(item: PlannerItem, context: PlannerCo
     model: bounded(oem.model, 120),
     compatibleEquipment: bounded(oem.compatibleEquipment, 240),
     equipmentReference: bounded(oem.equipmentReference, 240),
-    quantity: item.quantityToSource ?? item.quantity,
+    quantity: item.quantityToSource ?? item.quantity ?? 0,
     unit: bounded(item.unit, 24) ?? "pcs",
     deliveryLocation: bounded(delivery, 200),
     deliveryTimeframe:
@@ -432,7 +431,7 @@ function addQuery(
  * in to make a query look more precise.
  */
 export function buildResearchPlan(item: PlannerItem, context: PlannerContext = {}): ResearchPlan {
-  if (isServiceCategory(item.category) || isServiceDescription(item.description)) {
+  if (isServiceRequest(item.category, item.description)) {
     throw new Error("Services are not sourced as products; research was not started.");
   }
   const product = deriveProductUnderstanding(item, context);

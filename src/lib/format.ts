@@ -23,10 +23,10 @@ export function formatMoney(value: number | null | undefined, currency = "AED"):
   })}`;
 }
 
-export function formatQty(value: number | null | undefined, unit = "pcs"): string {
+export function formatQty(value: number | null | undefined, unit: string | null = "pcs"): string {
   if (value == null || !Number.isFinite(value)) return "—";
   const formatted = Number.isInteger(value) ? value.toString() : value.toFixed(2).replace(/\.?0+$/, "");
-  return `${formatted} ${unit}`;
+  return unit ? `${formatted} ${unit}` : formatted;
 }
 
 export function formatDate(value: Date | string | null | undefined, timeZone?: string): string {

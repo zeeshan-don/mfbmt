@@ -537,8 +537,10 @@ model EnquiryItem {
   pressureRating        String?
   schedule              String?
   standard              String?
-  unit                  String                  @default("pcs")
-  quantity              Float
+  unit                  String?                 @default("pcs")
+  quantity              Float?
+  sourceKey             String?
+  retiredAt             DateTime?
   missingFields         String                  @default("[]") // JSON string[]
   confidence            String                  @default("{}") // JSON record<field, 0..1>
   sourceRef             String? // page 2 / sheet "Sheet1" row 14 / message
@@ -582,6 +584,8 @@ model EnquiryItem {
   researchRuns          ResearchRun[]
 
   @@index([enquiryId])
+  @@unique([enquiryId, sourceKey])
+  @@index([organizationId, enquiryId, retiredAt])
   @@index([organizationId, sourcingStatus])
   @@index([fastenerType, diameter])
   @@index([organizationId])

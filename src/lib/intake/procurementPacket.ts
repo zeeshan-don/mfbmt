@@ -1,0 +1,360 @@
+import { finalizeItems, parseLineItems, type ExtractionOutput, type ItemDraft, type SourceDocument } from "../ai/extract";
+import { attachRowEvidence } from "../ai/rowEvidence";
+import { extractCustomerContext, extractResponseDeadline, hasProductEvidence, parseStatedDate, normalizeDescriptionForComparison } from "../ai/segmentation";
+import { resolveIndustrialCategory } from "../catalog/industrialSpec";
+import { readDemandTable, type DemandRow } from "./procurementTable";
+
+type Role = "PROCUREMENT_DEMAND" | "TECHNICAL_REFERENCE" | "CORRESPONDENCE" | "UNKNOWN";
+type Decision = {
+  sourceDocumentId: string;
+  filename: string;
+  role: Role;
+  confidence: number;
+  rationale: string;
+  decision: "EXTRACT_ROWS" | "READ_DEMAND" | "ENRICH_ONLY" | "CONTEXT_ONLY" | "REVIEW" | "SKIP";
+};
+
+type SourceRow = DemandRow & { sourceDocumentId: string; filename: string; key: string };
+
+export type FieldProvenance = {
+  field: string;
+  originalValue: string | null;
+  value: string;
+  sourceDocumentId: string;
+  filename: string;
+  page: number;
+  section: string;
+  quote: string;
+  confidence: number;
+  decision: "stated" | "validated" | "conflict";
+};
+
+export type PacketItem = ItemDraft & {
+  sourceKey: string;
+  procurementEvidence: SourceRow;
+  technicalEvidence: FieldProvenance[];
+  procurementIssues: string[];
+};
+
+const specification = /technical specification|engineering standard|piping and pipeline valves|scope of this specification|manufacturer(?:'s)? catalog(?:ue)?|installation requirements|inspection and testing/i;
+const normative = /\b(?:shall|must comply|applicable standards|table of contents|design requirements|normative references)\b/i;
+const orderContext = /\b(?:material take[ -]?off|bill of quantit(?:y|ies)|purchase order|rfq (?:schedule|line items)|procurement schedule|material requisition|mto|boq)\b/i;
+const sample = /(?:^|[\s(])(?:sample|example|illustrative|template|catalogue|catalog)\b/i;
+
+export function classifyProcurementPacket(
+  documents: SourceDocument[],
+  email: { id: string; body: string; subject?: string | null },
+) {
+  const decisions: Decision[] = [{
+    sourceDocumentId: email.id, filename: "Email", role: "CORRESPONDENCE", confidence: 0.99,
+    rationale: "Message metadata identifies the subject and body as correspondence.", decision: "CONTEXT_ONLY",
+  }];
+  const rows: SourceRow[] = [];
+  const demandDocuments: SourceDocument[] = [];
+  const references: SourceDocument[] = [];
+  const issues: string[] = [];
+  for (const document of documents) {
+    const sourceDocumentId = document.id ?? document.filename;
+    const decision = (role: Role, confidence: number, rationale: string, outcome: Decision["decision"]) => {
+      decisions.push({ sourceDocumentId, filename: document.filename, role, confidence, rationale, decision: outcome });
+      if (outcome === "REVIEW") issues.push(`${document.filename}: ${rationale}`);
+    };
+    const preamble = document.text.slice(0, 14000);
+    const isReference = specification.test(preamble) && (normative.test(preamble) || /catalog/i.test(preamble));
+    const delimited = document.kind !== "excel" || ["CSV", "TSV"].includes(document.format ?? "");
+    const sheets = (document.tables ?? []).filter((table) => delimited || table.workbook).map((table) => ({ table, ...readDemandTable(table, delimited) }));
+    const schedules = sheets.filter((sheet) => sheet.rows.length > 0 && !sample.test(sheet.table.sheet ?? ""));
+    const examplesOnly = sheets.some((sheet) => sheet.rows.length > 0) && schedules.length === 0;
+    const forwarded = document.format === "MSG" || document.format === "EML";
+    const messageSubject = typeof document.metadata?.subject === "string" ? document.metadata.subject : "";
+    const directlyRequested = orderContext.test(preamble) ||
+      /\b(?:request for quot(?:ation|e)|rfq\s*(?:#|no\b))/i.test(`${messageSubject} ${preamble}`);
+    if (isReference) {
+      references.push(document);
+      const conflicting = schedules.length > 0 && directlyRequested && document.kind === "excel";
+      decision("TECHNICAL_REFERENCE", conflicting ? 0.65 : 0.95,
+        conflicting ? "Order schedule and technical-reference signals conflict." : "Technical title and standards or normative language identify supporting material.",
+        conflicting ? "REVIEW" : "ENRICH_ONLY");
+      continue;
+    }
+    if (examplesOnly || (sample.test(preamble.slice(0, 450)) && !directlyRequested)) {
+      decision("TECHNICAL_REFERENCE", 0.88, "The document identifies its tables as examples, templates or catalogue material.", "SKIP");
+      continue;
+    }
+    if (schedules.length && (document.kind === "excel" || directlyRequested)) {
+      const ambiguous = schedules.some((sheet) => sheet.issues.length > 0);
+      decision("PROCUREMENT_DEMAND", ambiguous ? 0.79 : 0.96,
+        ambiguous ? "Demand rows are identifiable, but multiple columns claim the same role." : "A populated schedule maps product descriptions to a requested quantity column.",
+        "EXTRACT_ROWS");
+      if (ambiguous) issues.push(`${document.filename}: ambiguous schedule columns.`);
+      for (const { table, rows: entries } of schedules) {
+        for (const row of entries) rows.push({
+          ...row, sourceDocumentId, filename: document.filename,
+          key: JSON.stringify([sourceDocumentId, table.sheet, table.page, table.slide, row.rowNumber]),
+        });
+      }
+      const unmapped = sheets.filter((sheet) => !sheet.recognized && !sample.test(sheet.table.sheet ?? "") &&
+        (orderContext.test(sheet.table.sheet ?? "") || (sheet.table.workbook?.rows.length ?? 0) > 2));
+      if (unmapped.length) issues.push(`${document.filename}: check unmapped sheets (${unmapped.map(({ table }) => table.sheet).join(", ")}).`);
+      continue;
+    }
+    const flattenedSchedule = /\b(?:description|particulars)\b.{0,180}\b(?:qty|quantity)\b/i.test(preamble.replace(/\n/g, " "));
+    const explicitLines = /\b(?:quote|rfq|enquir|offer)\w*\b/i.test(`${email.subject ?? ""} ${email.body}`) &&
+      preamble.split(/\r?\n/).some((line) =>
+        /^\s*\d+(?:[.,]\d+)?\s+(?:pcs?|each|nos|ea|sets?|kg|lot)\b/i.test(line) && hasProductEvidence(line));
+    if (document.kind !== "excel" && ((directlyRequested && flattenedSchedule) || (explicitLines && !forwarded)) && !sample.test(preamble.slice(0, 450))) {
+      demandDocuments.push(document);
+      decision("PROCUREMENT_DEMAND", 0.85, "A demand schedule or explicitly quantified product line supports a document demand reading.", "READ_DEMAND");
+      continue;
+    }
+    if (forwarded) {
+      decision("CORRESPONDENCE", 0.97, "Forwarded message without an identifiable procurement schedule.", "CONTEXT_ONLY");
+      continue;
+    }
+    decision("UNKNOWN", 0.35, "No sufficiently clear procurement schedule or technical-reference structure was found.", "REVIEW");
+  }
+  return { decisions, rows, demandDocuments, references, issues };
+}
+
+const valueOf = (row: SourceRow, field: string) => row.fields[field]?.value?.toString().trim() || null;
+
+function statedSize(row: SourceRow): string | null {
+  const value = valueOf(row, "size");
+  const unit = row.headers.find((column) => column.field === "size")?.unit;
+  if (value && /^(?:\d+(?:\.\d+)?(?:[ -]\d+\/\d+)?|\d+\/\d+)$/.test(value) && unit) return unit === "DN" ? `DN ${value}` : `${value} ${unit}`;
+  return value;
+}
+
+function demandCategory(description: string): string | null {
+  if (/\b(?:pipes?|tubing|tubes?)\b/i.test(description) && !/\b(?:valves?|fittings?|elbow|tee|reducer|flanges?|gaskets?)\b/i.test(description)) return "Pipes";
+  if (/\b(?:valves?|vlv)\b/i.test(description) && !/\b(?:gaskets?|insulation kits?|valve spares?)\b/i.test(description)) return "Valves";
+  if (/\b(?:pumps?)\b/i.test(description)) return "Pumps";
+  if (/\b(?:transmitters?|thermocouples?|flowmeters?|gauges?|instrumentation)\b/i.test(description)) return "Instrumentation";
+  if (/\b(?:electrical|circuit breakers?|cables?|relays?|fuses?)\b/i.test(description)) return "Electrical";
+  if (/\b(?:compressors?|heat exchangers?|equipment)\b/i.test(description)) return "Equipment";
+  return resolveIndustrialCategory(description);
+}
+
+const technicalFields = {
+  standard: "applicable standard|design standard|standard",
+  material: "body material|material",
+  pressureRating: "pressure class|pressure rating",
+  size: "nps|size|nominal size",
+  endConnection: "end connection|connection",
+  trimMaterial: "trim material",
+  testing: "inspection and testing|testing",
+  certification: "certification|certificate",
+  operation: "operation",
+};
+
+function equivalent(field: string, left: string, right: string): boolean {
+  const canonical = (value: string) => value.toLowerCase().replace(/["”]/g, "in")
+    .replace(field === "pressureRating" ? /\b(?:class|cl)\b|#/g : /\b(?:astm)\b/g, "")
+    .replace(/[^a-z0-9./]/g, "");
+  return canonical(left) === canonical(right);
+}
+
+function technicalLink(row: SourceRow) {
+  const tag = valueOf(row, "tag") ?? valueOf(row, "partNumber");
+  if (tag && /^[A-Z0-9][A-Z0-9._/-]{2,79}$/i.test(tag) && !/^\d+$/.test(tag)) {
+    return { key: tag.toUpperCase(), label: "equipment tag|valve tag|tag|part (?:no\\.?|number)", value: tag };
+  }
+  const item = valueOf(row, "itemNumber");
+  const schedule = valueOf(row, "scheduleReference");
+  if (item && /^[A-Z0-9._/-]{1,30}$/i.test(item) && schedule && /^[A-Z0-9._/-]{3,70}$/i.test(schedule)) {
+    return { key: JSON.stringify([schedule.toUpperCase(), item.toUpperCase()]),
+      label: "item (?:no\\.?|number)|line (?:no\\.?|number)|item", value: item, schedule };
+  }
+  return null;
+}
+
+function technicalEvidence(row: SourceRow, baseline: ItemDraft, references: SourceDocument[], uniqueTags: Set<string>) {
+  const link = technicalLink(row);
+  if (!link || !uniqueTags.has(link.key)) return [];
+
+  const evidence: FieldProvenance[] = [];
+  const escaped = link.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const anchor = new RegExp(`^\\s*(?:${link.label})\\s*[:=]\\s*${escaped}\\s*$`, "im");
+  const stated = { ...baseline, ...baseline.industrialSpec?.attributes, ...baseline.otherSpecs } as Record<string, unknown>;
+  for (const doc of references) {
+    for (const { page, text } of doc.pages ?? []) {
+      if (sample.test(text)) continue;
+      for (const section of text.split(/\n\s*\n/)) {
+        const lines = section.trim().split(/\r?\n/);
+        const labels = lines.filter((line) => new RegExp(`^\\s*(?:${link.label})\\s*[:=]`, "i").test(line));
+        if (!anchor.test(section) || labels.length !== 1) continue;
+        if (link.schedule && !lines.some((line) =>
+          line.match(/^\s*(?:schedule|drawing|datasheet|document) (?:ref|reference|no|number)\s*[:=]\s*(.*?)\s*$/i)?.[1].toUpperCase() === link.schedule.toUpperCase()
+        )) continue;
+        const sectionLabel = labels[0].trim();
+        const identity = lines.find((line) => /^\s*(?:valve type|item description|description)\s*:/i.test(line));
+        if (identity) {
+          const statedIdentity = identity.slice(identity.indexOf(":") + 1).trim();
+          const tokens = normalizeDescriptionForComparison(statedIdentity).split(" ").filter(Boolean);
+          const sourceTokens = new Set(normalizeDescriptionForComparison(baseline.description).split(" "));
+          const similarity = tokens.filter((token) => sourceTokens.has(token)).length / Math.max(1, tokens.length);
+          const statedCategory = demandCategory(statedIdentity);
+          if (similarity < 0.6 || (statedCategory && baseline.category && statedCategory !== baseline.category)) {
+            evidence.push({ field: "product_identity", value: statedIdentity, originalValue: baseline.description,
+              sourceDocumentId: doc.id ?? doc.filename, filename: doc.filename, page, section: sectionLabel, quote: identity.trim(),
+              confidence: 0.94, decision: "conflict" });
+            continue;
+          }
+        }
+        for (const [field, aliases] of Object.entries(technicalFields)) {
+          const pattern = new RegExp(`^\\s*(?:${aliases})\\s*[:=]\\s*(\\S.{0,155}?)\\s*$`, "i");
+          for (const line of lines) {
+            const value = line.match(pattern)?.[1];
+            if (!value || /\b(?:refer to|see (?:section|table)|as applicable|to be confirmed|n\/?a)\b/i.test(value)) continue;
+            const original = stated[field];
+            const originalValue = typeof original === "string" && original ? original : null;
+            evidence.push({ field, value, originalValue, sourceDocumentId: doc.id ?? doc.filename, filename: doc.filename, page,
+              section: sectionLabel, quote: line.trim(), confidence: 0.94,
+              decision: originalValue ? equivalent(field, originalValue, value) ? "validated" : "conflict" : "stated" });
+          }
+        }
+      }
+    }
+  }
+  for (const entry of evidence) {
+    if (evidence.some((other) => other.field === entry.field && (!equivalent(entry.field, entry.value, other.value) || other.decision === "conflict"))) {
+      entry.decision = "conflict";
+    }
+  }
+  return evidence;
+}
+
+function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: Set<string>): PacketItem {
+  const description = row.description.trim() ? row.description : `Unspecified product (row ${row.rowNumber})`;
+  const sourceRef = [row.filename, row.sheet ? `sheet "${row.sheet}"` : null, row.page ? `page ${row.page}` : null, `row ${row.rowNumber}`].filter(Boolean).join(" ");
+  const category = demandCategory(description);
+  const material = valueOf(row, "material") ?? description.match(/\b(?:A351\s+(?:CF8M|CF3M|CF8|CF3)|(?:SS\s*)?(?:316L|304L)|A216\s+WCB)\b/i)?.[0];
+  const input = {
+    description, quantity: row.quantity, unit: row.unit, sourceRef, category,
+    size: statedSize(row), material, grade: valueOf(row, "grade"),
+    pressureRating: valueOf(row, "pressureRating") ?? description.match(/\b\d{2,4}\s*#/)?.[0],
+    standard: valueOf(row, "standard"), schedule: valueOf(row, "schedule"),
+    otherSpecs: Object.fromEntries(Object.entries({
+      certification: valueOf(row, "certification"), endConnection: valueOf(row, "endConnection"), partNumber: valueOf(row, "partNumber"),
+    }).filter((entry): entry is [string, string] => Boolean(entry[1]))),
+    missingFields: row.description.trim() ? [] : ["Product identity"],
+    confidence: { description: row.description.trim() ? 0.98 : 0.2, quantity: row.quantity == null ? 0 : 0.96, unit: row.unit == null ? 0 : 0.96 },
+  };
+  const options = { strictUnits: true, industrial: true };
+  const [baseline] = finalizeItems([input], options);
+  const linked = technicalEvidence(row, baseline, references, uniqueTags);
+  const support = Object.fromEntries(linked.filter((entry) => entry.decision === "stated").map((entry) => [entry.field, entry.value]));
+  // Size remains a demand attribute. A tagged datasheet may validate a stated size.
+  const [finalized] = finalizeItems([{
+    ...input, material: input.material ?? support.material, standard: input.standard ?? support.standard,
+    pressureRating: input.pressureRating ?? support.pressureRating,
+    otherSpecs: {
+      ...Object.fromEntries(Object.entries(support).filter(([field]) => ["endConnection", "trimMaterial", "testing", "certification", "operation"].includes(field))),
+      ...input.otherSpecs,
+    },
+  }], options);
+  const [normalized] = attachRowEvidence([finalized], [{ ref: sourceRef, text: description }]);
+  if (/^DN\s/i.test(statedSize(row) ?? "")) {
+    normalized.size = statedSize(row);
+  }
+  const procurementIssues = [...row.issues];
+  for (const entry of linked) if (entry.decision === "conflict") procurementIssues.push(`technical_conflict:${entry.field}`);
+  if (!category && normalized.category === "Other Industrial Supplies") procurementIssues.push("category_uncertain");
+  const review = procurementIssues.filter((issue) => !["quantity_missing_or_invalid", "unit_missing_or_invalid"].includes(issue));
+  return {
+    ...normalized, description, sourceEvidence: normalized.sourceEvidence ? { ...normalized.sourceEvidence, originalDescription: row.description } : undefined, category: category ?? normalized.category, sourceKey: row.key,
+    procurementEvidence: row, technicalEvidence: linked, procurementIssues: [...new Set(procurementIssues)],
+    ...(review.length ? { rowReview: { flags: [...new Set(review)], reasons: [...new Set(review)], rowIndex: row.rowNumber, unsure: true } } : {}),
+  };
+}
+
+export function verifyProcurementRows(rows: SourceRow[], items: PacketItem[], references?: SourceDocument[]) {
+  const sources = new Map(rows.map((row) => [row.key, row]));
+  const seen = new Set<string>();
+  const issues: Array<{ key: string; code: string }> = [];
+  for (const item of items) {
+    const row = sources.get(item.sourceKey);
+    const flag = (code: string) => issues.push({ key: item.sourceKey, code });
+    if (seen.has(item.sourceKey)) flag("duplicate_source_row");
+    seen.add(item.sourceKey);
+    if (!row) {
+      flag("unsupported_source_row");
+      continue;
+    }
+    if (item.procurementEvidence.sourceDocumentId !== row.sourceDocumentId || item.procurementEvidence.rowNumber !== row.rowNumber ||
+      item.procurementEvidence.sheet !== row.sheet || (row.description.trim() && item.description !== row.description)) flag("row_mapping_mismatch");
+    if (item.quantity !== row.quantity) flag("quantity_source_mismatch");
+    if ((item.unit ?? null) !== row.unit) flag("unit_source_mismatch");
+    if (valueOf(row, "size") && (!item.size || !equivalent("size", item.size, statedSize(row) ?? ""))) flag("size_source_mismatch");
+    if (valueOf(row, "certification") && item.otherSpecs?.certification !== valueOf(row, "certification")) flag("certification_source_mismatch");
+    const expected = demandCategory(row.description);
+    if (expected && expected !== item.category) flag("category_source_mismatch");
+    if (references) {
+      const key = technicalLink(row)?.value;
+      if (item.technicalEvidence.some((entry) => {
+        const document = references.find((reference) => (reference.id ?? reference.filename) === entry.sourceDocumentId);
+        const page = document?.pages?.find((source) => source.page === entry.page);
+        return !key || !page || sample.test(page.text) || !entry.section.toUpperCase().endsWith(key.toUpperCase()) ||
+          !page.text.includes(entry.section) || !page.text.includes(entry.quote);
+      })) flag("unsupported_technical_evidence");
+    }
+  }
+  for (const row of rows) if (!seen.has(row.key)) issues.push({ key: row.key, code: "missing_source_row" });
+  return issues;
+}
+
+export function extractProcurementRows(packet: ReturnType<typeof classifyProcurementPacket>) {
+  const tagCounts = new Map<string, number>();
+  for (const row of packet.rows) {
+    const value = technicalLink(row)?.key;
+    if (value) tagCounts.set(value, (tagCounts.get(value) ?? 0) + 1);
+  }
+  const uniqueTags = new Set([...tagCounts].filter(([, count]) => count === 1).map(([tag]) => tag));
+  const candidates = packet.rows.map((row) => finalizeRow(row, packet.references, uniqueTags));
+  const verification = verifyProcurementRows(packet.rows, candidates, packet.references);
+  const supplied = new Set<string>();
+  const items = candidates.filter((item) => {
+    const codes = verification.filter((issue) => issue.key === item.sourceKey).map((issue) => issue.code);
+    if (supplied.has(item.sourceKey) || codes.includes("unsupported_source_row")) return false;
+    supplied.add(item.sourceKey);
+    if (codes.length) {
+      item.procurementIssues.push(...codes);
+      item.rowReview = { flags: [...(item.rowReview?.flags ?? []), ...codes], reasons: codes, unsure: true };
+    }
+    return true;
+  });
+  return { items, verification, rejectedCandidates: candidates.filter((candidate) => !items.includes(candidate)) };
+}
+
+export function correspondenceExtraction(email: { id: string; body: string; subject?: string | null }, items: ItemDraft[]): ExtractionOutput {
+  const context = extractCustomerContext({ body: email.body, subject: email.subject });
+  const date = (line: string | undefined) => {
+    if (!line) return null;
+    const iso = parseStatedDate(line);
+    const parsed = iso ? new Date(iso) : null;
+    return iso && parsed && Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === iso ? iso : null;
+  };
+  const bodyDeadline = extractResponseDeadline(email.body);
+  const deadline = bodyDeadline ?? extractResponseDeadline(email.subject ?? "");
+  const field = (label: string) => email.body.match(new RegExp(`^(?:${label})\\s*[:–-]\\s*(.+)$`, "im"))?.[1].trim() ?? null;
+  const delivery = field("required[- ]by|delivery date|required delivery date");
+  const projectName = field("project(?: name)?|tender(?: title)?");
+  const customerName = field("customer(?: name)?|client");
+  return {
+    source: "structured", items,
+    extraction: {
+      isRfq: true, classification: "RFQ", classificationConfidence: items.length ? 0.96 : 0.55,
+      classificationReason: "Procurement demand sourced from verified schedules. Correspondence kept as enquiry context.",
+      items, unreadableParts: [], customerContext: { ...context, deliveryLocation: field("delivery(?: location| site| address)") ?? context.deliveryLocation, projectName, messageId: email.id },
+      customerName, deliveryDate: date(delivery ?? undefined),
+      responseDeadline: deadline?.iso ?? null,
+      responseDeadlineEvidence: deadline ? { field: "responseDeadline", value: deadline.text,
+        sourceRef: `${email.id} ${bodyDeadline ? "body" : "subject"}`, quote: deadline.source } : null,
+    },
+  };
+}
+
+/** Preserve direct purchase requests in message-only workflows. */
+export function hasExplicitMessageDemand(body: string): boolean {
+  return parseLineItems(body, "Email body").some((item) => item.quantity != null && item.quantity > 0);
+}

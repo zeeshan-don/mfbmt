@@ -67,7 +67,7 @@ async function createClone(ref: string, customerName: string) {
             // no matched inventory product; copying a stock quantity without a
             // product would make the new reservation gate reject the approval.
             quantityFromStock: 0,
-            quantityToSource: line.quantity,
+            quantityToSource: line.quantity ?? 0,
             inventoryStatus: "NONE",
             sourcingStatus: "AWAITING_APPROVAL",
             reviewStatus: "CONFIRMED",

@@ -156,6 +156,12 @@ export function isServiceCategory(category: string | null | undefined): boolean 
   return resolveIndustrialCategory(category) === "Services" || /\bservices?\b/i.test(category ?? "");
 }
 
+/** Recognizes explicit service work without interpreting product test requirements as service demand. */
+export function isServiceRequest(category: string | null | undefined, description: string | null | undefined): boolean {
+  return isServiceCategory(category) ||
+    ((!category || /\bservices?\s+(?:for|on|of)\b/i.test(description ?? "")) && isServiceDescription(description));
+}
+
 export function resolveIndustrialCategory(category: string | null | undefined): IndustrialCategory | null {
   if (!category) return null;
   for (const alias of CATEGORY_ALIASES) {

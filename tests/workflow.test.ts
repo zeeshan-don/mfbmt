@@ -163,14 +163,14 @@ it("retains source-row evidence through database retrieval and an owner subtype 
     from: "buyer@example.test",
     subject: "Request for quotation",
     body: "Please quote the attached fasteners.",
-    attachments: [{ filename: "fasteners.csv", buffer: Buffer.from(`DESCRIPTION,QTY\n${description},2500\n`) }],
+    attachments: [{ filename: "fasteners.csv", buffer: Buffer.from(`DESCRIPTION,QTY,UOM\n${description},2500,PCS\n`) }],
   });
   const { enquiryId } = await processInboundMessage(ingested.messageId);
   expect(enquiryId).toBeTruthy();
   expect(await extractEnquiryById(enquiryId!)).toMatchObject({ items: 1, requiresReview: true });
 
   const item = await db.enquiryItem.findFirstOrThrow({ where: { enquiryId } });
-  expect(item).toMatchObject({ description, fastenerType: null, quantity: 2500, reviewStatus: "PENDING" });
+  expect(item).toMatchObject({ description, fastenerType: null, quantity: 2500, reviewStatus: "NEEDS_CLARIFICATION" });
   expect(JSON.parse(item.extractedJson ?? "{}").sourceEvidence).toMatchObject({
     originalDescription: expect.stringContaining(description),
     rowRef: expect.stringMatching(/fasteners\.csv.*row \d+/),
@@ -251,7 +251,7 @@ describe("inventory availability", () => {
     expect(outcome.note).toMatch(/does not match the requested specification/i);
   });
 
-  it("asks for details instead of checking stock for an incomplete line", async () => {
+  it("preserves the shortage while requesting details for an incomplete line", async () => {
     const item = await makeEnquiryItem({ quantity: 5, prefix: "clarify" });
     await db.enquiryItem.update({
       where: { id: item.id },
@@ -259,7 +259,8 @@ describe("inventory availability", () => {
     });
     const outcome = await checkInventoryForItem(item.id);
     expect(outcome.status).toBe("CLARIFY");
-    expect(outcome.toSource).toBe(0);
+    expect(outcome.fromStock).toBe(0);
+    expect(outcome.toSource).toBe(5);
   });
 });
 

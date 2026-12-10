@@ -91,6 +91,7 @@ const UNITS: Record<string, UnitDefinition> = {
   packs: { dimension: "count", toBase: null },
   pallet: { dimension: "count", toBase: null },
   pallets: { dimension: "count", toBase: null },
+  kit: { dimension: "count", toBase: null },
   lot: { dimension: "count", toBase: null },
   length: { dimension: "count", toBase: null },
   lengths: { dimension: "count", toBase: null },
@@ -101,7 +102,7 @@ export function normalizeUnit(unit: string): string {
 }
 
 export function isKnownUnit(unit: string): boolean {
-  return normalizeUnit(unit) in UNITS;
+  return Object.hasOwn(UNITS, normalizeUnit(unit));
 }
 
 /** A unit that can be converted using its own fixed factor (e.g. m, kg, pcs). */

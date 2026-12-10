@@ -18,6 +18,7 @@ import {
   normalizeDescriptionForComparison,
 } from "./segmentation";
 import type { ExtractedTable } from "../intake/documents-core";
+import { procurementQuantity, procurementUnit } from "../catalog/procurementUnits";
 import { env } from "../env";
 import { aiStatus, DATA_ONLY_RULE, type AIUsageSnapshot } from "./provider";
 import { completeForCapability } from "./gateway";
@@ -44,6 +45,9 @@ import {
 } from "../catalog/normalize";
 
 export type SourceDocument = {
+  id?: string;
+  format?: string;
+  metadata?: Record<string, string | number | boolean | null>;
   filename: string;
   kind: "pdf" | "excel" | "image" | "text" | "other";
   text: string;
@@ -75,6 +79,8 @@ export type ExtractionInput = {
   text: string;
   subject?: string | null;
   documents: SourceDocument[];
+  /** Email context can be read without treating the message as demand. */
+  correspondenceOnly?: boolean;
 };
 
 /**
@@ -193,7 +199,7 @@ function draftFor(input: {
   return {
     description,
     quantity,
-    unit: normalizeUnit(input.unit),
+    unit: input.unit,
     ...attrs,
     brand: input.manufacturer?.trim() || null,
     otherSpecs,
@@ -373,17 +379,7 @@ export function classifyTableHeader(value: string): TableColumn {
 }
 
 function parseQuantityCell(value: string): { quantity: number | null; unit: string | null } {
-  // "1,600" and "57,000" are thousands-separated integers, not 1.6 and 57.0.
-  const thousands = value.match(/\b\d{1,3}(?:[,\s]\d{3})+\b/)?.[0];
-  const match = value.match(/(\d+(?:[.,]\d+)?)/);
-  const quantity = thousands
-    ? Number(thousands.replace(/[,\s]/g, ""))
-    : match
-      ? Number(match[1].replace(/,/g, ""))
-      : null;
-  const unit =
-    value.match(/\b(each|kit|pcs|pc|pieces?|nos?|units?|sets?|box(?:es)?|rolls?|m|kg|l|drum|bag)\b/i)?.[1] ?? null;
-  return { quantity: quantity != null && Number.isFinite(quantity) && quantity > 0 ? quantity : null, unit };
+  return procurementQuantity(value);
 }
 
 function partNumberIn(value: string): string | null {
@@ -490,7 +486,7 @@ export function tableItems(table: ExtractedTable, filename: string): ItemDraft[]
     if (parsedQuantity.quantity == null) {
       // Some sheets put "01 EACH" in one cell with no separate unit column.
       const embedded = `${description} ${rowText}`.match(
-        /\b(\d{1,4}(?:[.,]\d+)?)\s*(each|kit|pcs|pc|pieces?|nos?|units?|sets?|box(?:es)?|rolls?|m|kg|l|drum|bag)\b/i,
+        /\b(\d{1,4}(?:[.,]\d+)?)\s+(each|kit|pcs|pc|pieces?|nos?|units?|sets?|box(?:es)?|rolls?|m|kg|l|drum|bag)\b/i,
       );
       if (embedded) {
         parsedQuantity = { quantity: Number(embedded[1].replace(",", ".")), unit: embedded[2] };
@@ -662,6 +658,7 @@ function parseLeadingQuantity(value: string): { quantity: number; unit: string |
   const leading = value.match(/^(\d[\d,\.]*)\s*(pieces?|pcs?|nos?|units?|sets?|kgs?|m|meters?|metres?|boxes?|box|rolls?|drums?|bags?|litres?|liters?|tonnes?|tons?)?\b[\s.:,\-��]*(.*)$/i);
   if (!leading) return null;
   const rest = leading[3].trim();
+  if (/^[#"/”]/.test(rest)) return null;
   const words = rest.split(/\s+/);
   const firstWord = words[0]?.toLowerCase() ?? "";
   const looksLikeSize = /^(inch|inches|in|mm|dn|")$/.test(firstWord) || /^\d+\/\d+$/.test(firstWord);
@@ -742,7 +739,7 @@ function categoryFor(item: ExtractedItem) {
  * schemas without changing MFBMT's existing generic category requirements or
  * its versioned fastener matcher.
  */
-export function finalizeItems(items: ExtractedItem[], options: { industrial?: boolean } = {}): ItemDraft[] {
+export function finalizeItems(items: ExtractedItem[], options: { industrial?: boolean; strictUnits?: boolean } = {}): ItemDraft[] {
   return items.map((item) => {
     const category = categoryFor(item);
     const fastenerCategory = isFastenerCategory(category?.name) || isFastenerCategory(item.category);
@@ -764,7 +761,7 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
     const normalized: ExtractedItem = {
       ...item,
       description: item.description.trim().replace(/\s{2,}/g, " "),
-      unit: normalizeUnit(item.unit),
+      unit: options.strictUnits ? procurementUnit(item.unit) : normalizeUnit(item.unit),
       size: fastenerCategory
         ? (extractFastenerDimension(item.description) ?? item.size)
         : normalizeSize(item.size) ?? item.size ?? extractAttributes(item.description).size,
@@ -815,7 +812,7 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
     // generic extraction labels must not linger once the field is known.
     const missing = new Set<string>(fastenerCategory ? [] : (item.missingFields ?? []));
     if (normalized.quantity == null || !(normalized.quantity > 0)) missing.add("quantity");
-    if (normalized.quantity != null && !normalized.unit) missing.add("unit");
+    if (!normalized.unit) missing.add("unit");
 
     if (fastenerCategory && normalized.fastenerSpec) {
       // Only quote-blocking fields are reported as missing. Material, property
@@ -1022,6 +1019,7 @@ function sanitizeAiItems(items: ExtractedItem[], context: CustomerContext): Extr
     const description = item.description.replace(/\s+/g, " ").trim();
     if (!description) continue;
     const sourceRef = item.sourceRef?.trim() || "Email body";
+    if (/^email subject\b/i.test(sourceRef)) continue;
     // A specialized industrial spare may be described mainly by its part
     // number. It is a real product when the model returned a part number or an
     // Industrial Spares spec; it is still rejected when the line is only an RFQ,
@@ -1061,8 +1059,7 @@ function ruleItemsFor(input: ExtractionInput): ItemDraft[] {
     (doc.tables ?? []).flatMap((table) => tableItems(table, doc.filename)),
   );
   const fromText: ItemDraft[] = [
-    ...parseLineItems(input.subject ?? "", "Email subject"),
-    ...parseLineItems(input.text, "Email body"),
+    ...(input.correspondenceOnly ? [] : parseLineItems(input.text, "Email body")),
     ...input.documents.flatMap((doc) =>
       sourceBlocks(doc).flatMap((block) => parseLineItems(block.text, block.sourceRef)),
     ),
@@ -1135,7 +1132,7 @@ function parseOcrRequestTable(text: string, sourceRef: string): ItemDraft[] {
 export type ExtractionOutput = {
   extraction: ExtractionResult;
   items: ItemDraft[];
-  source: "ai" | "rule";
+  source: "ai" | "rule" | "structured";
   aiError?: string;
   /** Neutral failure kind for retry decisions; never a provider name. */
   aiFailureKind?: string;
@@ -1146,7 +1143,7 @@ export type ExtractionOutput = {
 };
 
 /** Bump when the prompt or the deterministic filters change. */
-export const EXTRACTION_PROMPT_VERSION = "2026-12-09.context.3";
+export const EXTRACTION_PROMPT_VERSION = "2026-12-10.procurement-packet.1";
 const VISION_PAGE_CONCURRENCY = 3;
 
 /**
@@ -1415,7 +1412,7 @@ export function expandCombinedFasteners(items: ItemDraft[]): ItemDraft[] {
 
 export async function extractEnquiry(
   input: ExtractionInput,
-  options: { industrial?: boolean; allowAi?: boolean; secondPass?: boolean; force?: boolean; enquiryId?: string } = {},
+  options: { industrial?: boolean; strictUnits?: boolean; allowAi?: boolean; secondPass?: boolean; force?: boolean; enquiryId?: string } = {},
 ): Promise<ExtractionOutput> {
   const documents = input.documents;
   const deterministicContext = extractCustomerContext({

@@ -86,7 +86,7 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
     }
     case JOB_TYPES.EXTRACT_ENQUIRY: {
       if (!payload.enquiryId) throw new Error("Missing enquiryId");
-      const result = await extractEnquiryById(payload.enquiryId);
+      const result = await extractEnquiryById(payload.enquiryId, { forceDocumentProcessing: String(payload.forceDocumentProcessing) === "true" });
       return {
         ok: true,
         message: `${result.items} product line${result.items === 1 ? "" : "s"} extracted${
@@ -148,7 +148,7 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
     }
     case JOB_TYPES.RUN_SOURCING: {
       if (!payload.enquiryItemId) throw new Error("Missing enquiryItemId");
-      const result = await runSourcingForItem(payload.enquiryItemId);
+      const result = await runSourcingForItem(payload.enquiryItemId, { discoveryOnly: String(payload.discoveryOnly) === "true" });
       if (result.offers > 0) {
         await ensureSourcingApproval(payload.enquiryItemId);
       }
@@ -377,6 +377,14 @@ export async function runNextJob(workerId: string, scope?: JobScope, excludeRese
           .catch(() => 0),
       );
     }
+  }
+  if (outcome === "failed" && payload.enquiryItemId &&
+      (job.type === JOB_TYPES.RUN_SOURCING || job.type === JOB_TYPES.RUN_DEEP_RESEARCH)) {
+    await runWithTenant({ organizationId: job.organizationId, source: "job" }, () =>
+      db.enquiryItem.updateMany({
+        where: { id: payload.enquiryItemId, sourcingStatus: { in: ["QUEUED", "SEARCHING"] } },
+        data: { sourcingStatus: "FAILED" },
+      })).catch(() => undefined);
   }
   // Any job can change data the UI is showing. Tell the owning company's open
   // tabs to re-render, regardless of whether this attempt succeeded or failed.

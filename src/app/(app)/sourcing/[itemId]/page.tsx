@@ -1,6 +1,8 @@
 import Link from "next/link";
 import { Suspense } from "react";
 import { notFound } from "next/navigation";
+import { currentInventoryCoverage } from "@/lib/inventory/currentCoverage";
+import { supplierSearchEligibility } from "@/lib/workflow/supplierSearchEligibility";
 import { db } from "@/lib/db";
 import { getCurrentOrganization } from "@/lib/organization";
 import { requirePermission, canSeeSupplierCosts } from "@/lib/auth";
@@ -76,12 +78,14 @@ export default async function SourcingDetailPage({
       searchSessions: {
         orderBy: { startedAt: "desc" },
         take: 2,
-        include: { queries: true },
+        include: { queries: true, results: { take: 20, orderBy: { confidence: "desc" } } },
       },
       supplierQuotes: { include: { supplier: true }, orderBy: { createdAt: "desc" } },
     },
   });
-  if (!item) notFound();
+  if (!item || item.retiredAt || item.reviewStatus === "REJECTED") notFound();
+  const [current] = await currentInventoryCoverage([item]);
+  const supplierSearch = supplierSearchEligibility(current);
 
   const org = await getCurrentOrganization();
   const suppliers = await db.supplier.findMany({ where: { status: { not: "BLOCKED" } }, orderBy: { name: "asc" } });
@@ -178,12 +182,12 @@ export default async function SourcingDetailPage({
         </Card>
         <Card className="px-4 py-3">
           <p className="text-[11px] text-muted">Available from your stock</p>
-          <p className="text-lg font-semibold tabular text-ink">{formatQty(item.quantityFromStock, item.unit)}</p>
-          <p className="text-[11px] text-muted">{label(INVENTORY_STATUS_LABELS, item.inventoryStatus)}</p>
+          <p className="text-lg font-semibold tabular text-ink">{formatQty(supplierSearch.fromStock, item.unit)}</p>
+          <p className="text-[11px] text-muted">{label(INVENTORY_STATUS_LABELS, supplierSearch.status)}</p>
         </Card>
         <Card className="px-4 py-3">
           <p className="text-[11px] text-muted">Quantity to buy</p>
-          <p className="text-lg font-semibold tabular text-ink">{formatQty(item.quantityToSource, item.unit)}</p>
+          <p className="text-lg font-semibold tabular text-ink">{formatQty(supplierSearch.toSource, item.unit)}</p>
         </Card>
       </div>
 
@@ -554,6 +558,18 @@ export default async function SourcingDetailPage({
                   Your supplier records returned no matching products. That means no matching supplier product is recorded
                   in your directory — not that no supplier exists. Add supplier products or rely on public search.
                 </p>
+              ) : null}
+              {item.sourcingStatus === "LEADS_READY" ? (
+                <ul className="space-y-2" aria-label="Supplier leads">
+                  {session.results.map((result) => (
+                    <li key={result.id} className="text-xs text-soft">
+                      <strong>{result.supplierName}</strong> · {result.title}
+                      {result.sourceUrl && /^https?:\/\//i.test(result.sourceUrl) ? (
+                        <a className="ml-2 underline" href={result.sourceUrl} rel="noreferrer">Source</a>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
               ) : null}
               <ul className="space-y-2">
                 {coverage.map((entry) => (

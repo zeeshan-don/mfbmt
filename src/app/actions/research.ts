@@ -2,6 +2,7 @@
 
 import { randomUUID } from "node:crypto";
 import { redirect } from "next/navigation";
+import { queueSupplierSearch } from "@/lib/workflow/queueSupplierSearch";
 import { db } from "@/lib/db";
 import { authorizeOwner } from "@/lib/auth";
 import { revalidateOrgPath } from "@/lib/revalidate";
@@ -32,14 +33,8 @@ export async function startDeepResearchAction(formData: FormData) {
   const itemId = str(formData.get("itemId"));
   const item = await db.enquiryItem.findUnique({ where: { id: itemId }, include: { enquiry: true } });
   if (!item) redirect("/sourcing?error=Product+line+not+found");
-  if (item.quantityToSource <= 0) redirect(`/sourcing/${itemId}?error=Nothing+needs+sourcing`);
-
-  await enqueueJob({
-    type: JOB_TYPES.RUN_DEEP_RESEARCH,
-    payload: { enquiryItemId: item.id },
-    idempotencyKey: `deep-research:${item.id}:${randomUUID()}`,
-    maxAttempts: 2,
-  });
+  const result = await queueSupplierSearch(item.id, "DEEP");
+  if (!result.ok) redirect(`/sourcing/${itemId}?error=${encodeURIComponent(result.error)}`);
 
   await writeAudit({
     actorId: user.id,

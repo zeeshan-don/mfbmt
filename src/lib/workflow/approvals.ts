@@ -1,3 +1,5 @@
+import { queueSupplierSearch } from "./queueSupplierSearch";
+import { activeProcurementLines, procurementReadiness } from "./procurementReadiness";
 import { db } from "../db";
 import { writeAudit, notifyOwner } from "../audit";
 import { parseJson, stringifyJson } from "../json";
@@ -23,7 +25,7 @@ export async function ensureSourcingApproval(enquiryItemId: string): Promise<str
     where: { id: enquiryItemId },
     include: { enquiry: true, offers: true },
   });
-  if (!item) return null;
+  if (!item || !procurementReadiness(item).canRequest) return null;
   const existing = await db.approval.findFirst({
     where: { type: "SOURCING", entityId: item.id, status: "PENDING" },
   });
@@ -98,7 +100,7 @@ export async function ensureSourcingApproval(enquiryItemId: string): Promise<str
         const withinLimit = limits.sourcingAutoApproveValueLimitAed <= 0 || value <= limits.sourcingAutoApproveValueLimitAed;
         // Per-enquiry total limit.
         const approvedSoFar = await db.enquiryItem.findMany({
-          where: { enquiryId: item.enquiryId, sourcingStatus: "APPROVED", approvedOfferId: { not: null } },
+          where: { enquiryId: item.enquiryId, ...activeProcurementLines, sourcingStatus: "APPROVED", approvedOfferId: { not: null } },
           select: { approvedOfferId: true, quantityToSource: true },
         });
         let approvedTotal = 0;
@@ -137,7 +139,7 @@ export async function ensureSourcingApproval(enquiryItemId: string): Promise<str
             data: { approvedOfferId: best.id, sourcingStatus: "APPROVED" },
           });
           const remaining = await db.enquiryItem.count({
-            where: { enquiryId: item.enquiryId, sourcingStatus: { in: ["AWAITING_APPROVAL", "RESULTS_READY", "SEARCHING", "QUEUED"] } },
+            where: { enquiryId: item.enquiryId, ...activeProcurementLines, sourcingStatus: { in: ["AWAITING_APPROVAL", "RESULTS_READY", "SEARCHING", "QUEUED"] } },
           });
           await db.enquiry.update({
             where: { id: item.enquiryId },
@@ -522,7 +524,7 @@ export async function decideApproval(input: {
       where: { id: approval.entityId },
       include: { offers: true, enquiry: true },
     });
-    if (!item) return { ok: false, error: "The related product line no longer exists." };
+    if (!item || !procurementReadiness(item).canRequest) return { ok: false, error: "The related product line needs clarification or source review." };
 
     let chosenOfferId: string | null = null;
     let chosenSupplierId: string | null = null;
@@ -713,12 +715,6 @@ export async function decideApproval(input: {
 
 /** Requests another supplier search for the same item (owner action). */
 export async function requestAnotherSearch(enquiryItemId: string) {
-  const item = await db.enquiryItem.findUnique({ where: { id: enquiryItemId } });
-  if (!item) throw new Error("Item not found");
-  await enqueueJob({
-    type: JOB_TYPES.RUN_SOURCING,
-    payload: { enquiryItemId },
-    idempotencyKey: `sourcing:${enquiryItemId}:manual:${Date.now()}`,
-  });
-  await db.enquiryItem.update({ where: { id: enquiryItemId }, data: { sourcingStatus: "QUEUED" } });
+  const result = await queueSupplierSearch(enquiryItemId);
+  if (!result.ok) throw new Error(result.error);
 }

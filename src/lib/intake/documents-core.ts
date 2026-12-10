@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { env } from "../env";
 import { loadExcelWorkbook } from "../exceljs";
+import { captureWorkbookCell, type WorkbookRow } from "./workbookEvidence";
 import {
   detectDocumentFormat,
   unsupportedFormatNote,
@@ -19,6 +20,7 @@ export type ExtractedTable = {
   rows: Array<{ rowNumber: number; cells: string[]; merged?: boolean }>;
   units: string[];
   confidence: "HIGH" | "MEDIUM" | "LOW";
+  workbook?: { rows: WorkbookRow[]; hidden: boolean };
 };
 
 export type DocumentText = {
@@ -795,24 +797,31 @@ export async function extractExcel(buffer: Buffer): Promise<DocumentText> {
     for (const sheet of sheets) {
       const rows: string[][] = [];
       const rowNumbers: number[] = [];
+      const workbookRows: WorkbookRow[] = [];
       const maxRows = Math.min(sheet.rowCount, MAX_XLSX_ROWS);
       skippedRows += Math.max(0, sheet.rowCount - maxRows);
       for (let rowNumber = 1; rowNumber <= maxRows; rowNumber += 1) {
         const row = sheet.getRow(rowNumber);
         if (!row || row.cellCount === 0) continue;
         const values: string[] = [];
+        const cells: WorkbookRow["cells"] = {};
         row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
           const value = cell.value;
           if (value && typeof value === "object" && "formula" in value) formulaCount += 1;
           cellCount += 1;
           if (cellCount > MAX_XLSX_CELLS) return;
-          values[colNumber - 1] = cellToString(value).toString().trim();
+          const display = cellToString(value);
+          if (value != null || cell.isMerged) cells[colNumber] = captureWorkbookCell(cell, display);
+          values[colNumber - 1] = display.trim();
         });
         if (cellCount > MAX_XLSX_CELLS) {
           skippedRows += Math.max(0, maxRows - rowNumber);
           break;
         }
         while (values.length > 0 && values[values.length - 1] === undefined) values.pop();
+        if (Object.keys(cells).length) {
+          workbookRows.push({ rowNumber, hidden: row.hidden || undefined, cells });
+        }
         if (values.some((value) => (value ?? "").trim().length > 0)) {
           rows.push(values.map((value) => value ?? ""));
           rowNumbers.push(rowNumber);
@@ -823,7 +832,12 @@ export async function extractExcel(buffer: Buffer): Promise<DocumentText> {
       if (rowUncertain) uncertain = true;
       if (text) chunks.push(`Sheet: ${sheet.name}\n${text}`);
       const table = tableFromRows({ source: "workbook.xlsx", sheet: sheet.name, rows, rowNumbers });
-      if (table) tables.push(table);
+      if (table) {
+        const width = Math.max(table.header.length, ...table.rows.map((row) => row.cells.length));
+        table.rows = table.rows.map((row) => ({ ...row, cells: Array.from({ length: width }, (_, index) => row.cells[index] ?? "") }));
+        table.workbook = { rows: workbookRows, hidden: sheet.state !== "visible" };
+        tables.push(table);
+      }
     }
 
     if (chunks.length === 0) {
@@ -842,17 +856,15 @@ export async function extractExcel(buffer: Buffer): Promise<DocumentText> {
       uncertain ? "No product/quantity headers were recognised, so every row was read as-is." : null,
       skippedSheets > 0 ? `${skippedSheets} worksheet(s) beyond the safe processing limit were not read.` : null,
       skippedRows > 0 ? `${skippedRows} row(s) beyond the safe processing limit were not read.` : null,
-      formulaCount > 0 ? `${formulaCount} formula cell(s) used the cached calculated value; an empty cached result is not treated as zero.` : null,
+      formulaCount > 0 ? `${formulaCount} formula cell(s) were found. Cached values and formula inputs are kept with the source cells.` : null,
     ].filter(Boolean);
 
     return {
       text: chunks.join("\n\n"),
       pageCount: workbook.worksheets.length,
-      // Every row was read either way. An unrecognised layout is a caveat, not
-      // an unreadable file, so it must not hold the extraction back.
-      status: "TEXT_OK",
+      status: skippedSheets || skippedRows ? "NEEDS_REVIEW" : "TEXT_OK",
       note: notes.length > 0 ? notes.join(" ") : null,
-      unreadable: false,
+      unreadable: Boolean(skippedSheets || skippedRows),
       tables,
       metadata: { worksheets: workbook.worksheets.length, skippedSheets, skippedRows, formulaCount },
     };

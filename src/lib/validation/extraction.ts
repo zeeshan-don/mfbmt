@@ -104,6 +104,8 @@ const tolerantConfidence = z.preprocess((value) => {
  * pipeline fills a deterministic context for it.
  */
 export const CustomerContextSchema = z.object({
+  projectName: optionalBounded(200),
+  messageId: optionalBounded(200),
   greeting: optionalBounded(200),
   urgency: optionalBounded(120),
   requestedDeliveryTimeframe: optionalBounded(160),

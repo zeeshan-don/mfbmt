@@ -10,7 +10,7 @@ import { parseJson } from "@/lib/json";
 
 import { buildSpecSummary } from "@/lib/catalog/normalize";
 
-import { EMPTY_FASTENER_SPEC, parseFastenerSpecJson, missingFastenerFields } from "@/lib/fasteners/spec";
+import { EMPTY_FASTENER_SPEC, parseFastenerSpecJson } from "@/lib/fasteners/spec";
 
 import { evaluateFastenerReadiness } from "@/lib/fasteners/requirements";
 
@@ -34,6 +34,12 @@ import {
 
 } from "@/lib/constants";
 
+import { currentInventoryCoverage } from "@/lib/inventory/currentCoverage";
+import { inventoryCoverage } from "@/lib/inventory/coverage";
+import { supplierSearchEligibility } from "@/lib/workflow/supplierSearchEligibility";
+import { SupplierSearchControl } from "@/components/supplier-search-control";
+import { activeProcurementLines, procurementReadiness, procurementSummary } from "@/lib/workflow/procurementReadiness";
+import type { PacketItem, classifyProcurementPacket } from "@/lib/intake/procurementPacket";
 import { formatDate, formatDateTime, formatMoney, formatQty, timeAgo, truncate } from "@/lib/format";
 
 import { Badge, Button, ButtonLink, Card, CardHeader, EmptyState, Notice, PageHeader, statusTone, inputClass } from "@/components/ui";
@@ -110,14 +116,14 @@ export default async function EnquiryDetailPage({
 
 
 
-  const enquiry = await db.enquiry.findUnique({
+  const storedEnquiry = await db.enquiry.findUnique({
 
     where: { id },
 
     include: {
 
       items: {
-
+        where: activeProcurementLines,
         orderBy: { lineNo: "asc" },
 
         include: {
@@ -142,7 +148,8 @@ export default async function EnquiryDetailPage({
 
 
 
-  if (!enquiry) notFound();
+  if (!storedEnquiry) notFound();
+  const enquiry = { ...storedEnquiry, items: await currentInventoryCoverage(storedEnquiry.items) };
 
 
 
@@ -196,11 +203,17 @@ export default async function EnquiryDetailPage({
 
 
 
+  const procurementContext = parseJson<{
+    procurement?: Pick<ReturnType<typeof classifyProcurementPacket>, "issues"> & {
+      roles?: ReturnType<typeof classifyProcurementPacket>["decisions"];
+    };
+    customerContext?: { projectName?: string | null; certifications?: string[] };
+  }>(enquiry.extractedJson, {});
   const customerInstructions = parseJson<string[]>(enquiry.customerInstructionsJson ?? "[]", []);
 
   const approvedCount = enquiry.items.filter((item) => item.approvedOfferId).length;
 
-  const allCovered = enquiry.items.length > 0 && enquiry.items.every((item) => item.quantityToSource === 0 || item.approvedOfferId);
+  const allCovered = enquiry.items.length > 0 && enquiry.items.every((item) => procurementReadiness(item).canRequest && (inventoryCoverage(item).covered || item.approvedOfferId));
 
   const canBuildQuotation = user.role === "OWNER" && approvedCount > 0;
 
@@ -386,35 +399,7 @@ export default async function EnquiryDetailPage({
 
           {(() => {
 
-            const total = enquiry.items.length;
-
-            const withFastenerSpec = enquiry.items.filter((item) => parseFastenerSpecJson(item.fastenerSpecJson)).length;
-
-            const confirmed = enquiry.items.filter((item) => item.reviewStatus === "CONFIRMED").length;
-
-            const needsClarification = enquiry.items.filter((item) => item.reviewStatus === "NEEDS_CLARIFICATION").length;
-
-            const missingCritical = enquiry.items.filter((item) => {
-
-              const fastener = parseFastenerSpecJson(item.fastenerSpecJson);
-
-              if (!fastener) return false;
-
-              const missing = missingFastenerFields(fastener);
-
-              return missing.some((f) => f === "Material" || f === "Property class" || f === "Type");
-
-            }).length;
-
-            const withSuggestions = enquiry.items.filter((item) => {
-
-              const fastener = parseFastenerSpecJson(item.fastenerSpecJson);
-
-              if (!fastener) return false;
-
-              return Object.values(fastener.provenance ?? {}).some((p) => p.status === "SUGGESTED");
-
-            }).length;
+            const { total, readyForRfq, needsClarification, missingCritical } = procurementSummary(enquiry.items);
 
             return (
 
@@ -432,7 +417,7 @@ export default async function EnquiryDetailPage({
 
                   <p className="text-[10px] font-medium uppercase tracking-wide text-muted">Ready for supplier RFQ</p>
 
-                  <p className="text-lg font-semibold tabular text-ink">{confirmed}</p>
+                  <p className="text-lg font-semibold tabular text-ink">{readyForRfq}</p>
 
                 </div>
 
@@ -464,6 +449,20 @@ export default async function EnquiryDetailPage({
 
 
 
+      {procurementContext.procurement?.roles?.length ? (
+        <details className="rounded-control border border-line p-4 text-sm text-soft">
+          <summary className="cursor-pointer font-medium text-ink">Document roles and review evidence</summary>
+          <ul className="mt-2 space-y-2">
+            {procurementContext.procurement.roles.map((entry) => (
+              <li key={entry.sourceDocumentId}>
+                <strong>{entry.filename}</strong> · {entry.role.toLowerCase().replaceAll("_", " ")} ({Math.round(entry.confidence * 100)}%)
+                <p>{entry.rationale}</p>
+              </li>
+            ))}
+            {procurementContext.procurement.issues.map((issue) => <li key={issue} className="text-warn">{issue}</li>)}
+          </ul>
+        </details>
+      ) : null}
       {enquiry.requiresReview && enquiry.reviewReason ? (
 
         <Notice tone="warn" title="This request needs a check">
@@ -580,7 +579,7 @@ export default async function EnquiryDetailPage({
 
                         name="quantity"
 
-                        defaultValue={item.quantity > 0 ? String(item.quantity) : ""}
+                        defaultValue={item.quantity != null && item.quantity > 0 ? String(item.quantity) : ""}
 
                         inputMode="decimal"
 
@@ -822,7 +821,11 @@ export default async function EnquiryDetailPage({
 
             enquiry.items.map((item) => {
 
-              const missing = parseJson<string[]>(item.missingFields, []);
+              const lineReadiness = procurementReadiness(item);
+              const supplierSearch = supplierSearchEligibility(item);
+              const missing = lineReadiness.missingFields;
+              const proof = parseJson<Partial<PacketItem>>(item.extractedJson, {});
+              const row = proof.procurementEvidence;
 
               const fastener = parseFastenerSpecJson(item.fastenerSpecJson);
 
@@ -900,6 +903,26 @@ export default async function EnquiryDetailPage({
 
                       </p>
 
+                      {row ? (
+                        <details className="mt-2 text-xs text-soft">
+                          <summary className="cursor-pointer font-medium">Procurement source evidence</summary>
+                          <p className="mt-1 whitespace-pre-wrap break-words">{row.description}</p>
+                          <p>Quantity reading: {row.quantityMethod.replaceAll("_", " ")}</p>
+                          <ul className="mt-1 space-y-1">
+                            {Object.entries(row.fields).map(([field, cell]) => (
+                              <li key={field}>{field} · {cell.address}{cell.mergedFrom ? ` (merged from ${cell.mergedFrom})` : ""}
+                                {" · "}{cell.value == null ? "empty" : String(cell.value)}{cell.formula ? ` · =${cell.formula}` : ""}
+                              </li>
+                            ))}
+                            {row.components.map((input) => (
+                              <li key={input.address}>{input.header} · {input.address} · {String(input.cell?.value ?? "empty")}</li>
+                            ))}
+                            {proof.technicalEvidence?.map((entry, index) => (
+                              <li key={index}>{entry.field} · {entry.filename}, page {entry.page} · {entry.section} · {entry.quote} ({entry.decision})</li>
+                            ))}
+                          </ul>
+                        </details>
+                      ) : null}
                       {sourceEvidence?.originalDescription ? (
 
                         <details className="mt-2 text-xs text-soft">
@@ -1014,9 +1037,9 @@ export default async function EnquiryDetailPage({
 
                     <div className="flex flex-wrap items-center gap-1.5">
 
-                      <Badge tone={statusTone(item.inventoryStatus)}>
+                      <Badge tone={statusTone(supplierSearch.status)}>
 
-                        {label(INVENTORY_STATUS_LABELS, item.inventoryStatus)}
+                        {label(INVENTORY_STATUS_LABELS, supplierSearch.status)}
 
                       </Badge>
 
@@ -1048,7 +1071,7 @@ export default async function EnquiryDetailPage({
 
                       <p className="text-[11px] text-muted">From your stock</p>
 
-                      <p className="text-sm font-medium tabular text-ink">{formatQty(item.quantityFromStock, item.unit)}</p>
+                      <p className="text-sm font-medium tabular text-ink">{formatQty(supplierSearch.fromStock, item.unit)}</p>
 
                       {item.stockIsStale ? (
 
@@ -1062,7 +1085,7 @@ export default async function EnquiryDetailPage({
 
                       <p className="text-[11px] text-muted">To buy from a supplier</p>
 
-                      <p className="text-sm font-medium tabular text-ink">{formatQty(item.quantityToSource, item.unit)}</p>
+                      <p className="text-sm font-medium tabular text-ink">{formatQty(supplierSearch.toSource, item.unit)}</p>
 
                     </div>
 
@@ -1070,6 +1093,12 @@ export default async function EnquiryDetailPage({
 
 
 
+                  {lineReadiness.status === "NEEDS_REVIEW" ? (
+                    <div className="border-t border-warn/20 bg-warn/5 px-4 py-3 text-xs text-ink">
+                      <p className="font-medium">Source review needed</p>
+                      <ul className="mt-1">{lineReadiness.reasons.map((reason) => <li key={reason}>{reason.replaceAll("_", " ").replace(":", " · ")}</li>)}</ul>
+                    </div>
+                  ) : null}
                   {missing.length > 0 ? (
 
                     <div className="border-t border-warn/20 bg-warn/5 px-4 py-3">
@@ -1164,53 +1193,15 @@ export default async function EnquiryDetailPage({
 
                       </div>
 
-                    ) : item.quantityToSource > 0 && (!fastener || readiness?.canQuote) ? (
+                    ) : null}
 
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-
-                        <p className="text-xs text-muted">
-
-                          {item.sourcingStatus === "SEARCHING" || item.sourcingStatus === "QUEUED"
-
-                            ? "Searching connected supplier sources…"
-
-                            : item.sourcingStatus === "NO_RESULTS"
-
-                              ? "No verifiable supplier offer was found for this item yet."
-
-                              : "No supplier search has run for this item."}
-
-                        </p>
-
-                        <form action={runSourcingAction}>
-
-                          <input type="hidden" name="itemId" value={item.id} />
-
-                          <input type="hidden" name="enquiryId" value={enquiry.id} />
-
-                          <Button size="sm">Search suppliers</Button>
-
-                        </form>
-
-                      </div>
-
-                    ) : (
-
-                      <p className="text-xs text-muted">
-
-                        {missing.length > 0
-
-                          ? "Add the missing details before a supplier search or stock promise can be made."
-
-                          : item.quantityToSource === 0
-
-                            ? "Covered by your stock — no supplier search needed."
-
-                            : "Add the missing details to start a supplier search."}
-
-                      </p>
-
-                    )}
+                    <SupplierSearchControl
+                      state={supplierSearch}
+                      enquiryId={enquiry.id}
+                      itemId={item.id}
+                      leadsAvailable={item.sourcingStatus === "LEADS_READY"}
+                      action={runSourcingAction}
+                    />
 
                   </div>
 
@@ -1252,7 +1243,7 @@ export default async function EnquiryDetailPage({
 
                           Quantity
 
-                          <input name="quantity" defaultValue={String(item.quantity)} className={`${inputClass} mt-1 tabular`} inputMode="decimal" />
+                          <input name="quantity" defaultValue={String(item.quantity ?? "")} className={`${inputClass} mt-1 tabular`} inputMode="decimal" />
 
                         </label>
 
@@ -1260,7 +1251,7 @@ export default async function EnquiryDetailPage({
 
                           Unit
 
-                          <input name="unit" defaultValue={item.unit} className={`${inputClass} mt-1`} />
+                          <input name="unit" defaultValue={item.unit ?? ""} className={`${inputClass} mt-1`} />
 
                         </label>
 
@@ -1765,6 +1756,13 @@ export default async function EnquiryDetailPage({
                 <dt className="text-muted">Delivery location</dt>
 
                 <dd className="text-right text-ink">{enquiry.deliveryLocation ?? "Not stated"}</dd>
+                {procurementContext.customerContext?.projectName ? <>
+                  <dt>Project</dt><dd className="text-right text-ink">{procurementContext.customerContext.projectName}</dd>
+                </> : null}
+                {procurementContext.customerContext?.certifications?.length ? <>
+                  <dt>Customer certifications</dt>
+                  <dd className="text-right text-ink">{procurementContext.customerContext.certifications.join(", ")}</dd>
+                </> : null}
 
               </div>
 

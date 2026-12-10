@@ -455,13 +455,14 @@ export function matchProduct(
 
 /** Available stock = on hand - reserved. Never negative. */
 export function availableQuantity(onHand: number, reserved: number): number {
-  return Math.max(0, (Number.isFinite(onHand) ? onHand : 0) - (Number.isFinite(reserved) ? reserved : 0));
+  if (!Number.isFinite(onHand) || !Number.isFinite(reserved) || reserved < 0) return 0;
+  return Math.max(0, onHand - reserved);
 }
 
 /** Splits a requirement: only the genuine shortage is sourced. */
 export function stockSplit(requested: number, available: number): { fromStock: number; toSource: number } {
-  const safeRequested = Math.max(0, requested || 0);
-  const safeAvailable = Math.max(0, available || 0);
+  const safeRequested = Number.isFinite(requested) ? Math.max(0, requested) : 0;
+  const safeAvailable = Number.isFinite(available) ? Math.max(0, available) : 0;
   const fromStock = Math.min(safeRequested, safeAvailable);
   return { fromStock, toSource: Math.max(0, safeRequested - fromStock) };
 }

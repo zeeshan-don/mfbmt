@@ -1,3 +1,6 @@
+import { procurementUnit } from "../catalog/procurementUnits";
+import { procurementReadiness } from "../workflow/procurementReadiness";
+import { requireTenantId } from "../tenant";
 import { db } from "../db";
 import { parseJson, stringifyJson } from "../json";
 import { parseFastenerSpec, parseFastenerSpecJson } from "../fasteners/spec";
@@ -43,7 +46,7 @@ export type InventoryStatus = "AVAILABLE" | "PARTIAL" | "NONE" | "CLARIFY" | "NO
 export type InventoryCheckOutcome = {
   status: InventoryStatus;
   fromStock: number;
-  toSource: number;
+  toSource: number | null;
   matchedProductId: string | null;
   matchStatus: MatchResult["status"] | null;
   stale: boolean;
@@ -63,10 +66,11 @@ export async function loadEquivalences(): Promise<Array<EquivalenceRule & { reas
 }
 
 async function inventoryConfigured(): Promise<{ configured: boolean; sourcingFirst: boolean }> {
+  const organizationId = await requireTenantId();
   const [products, stocks, org] = await Promise.all([
     db.product.count(),
     db.inventoryStock.count(),
-    db.organization.findFirst({ select: { inventoryMode: true, inventoryConfiguredAt: true } }),
+    db.organization.findUnique({ where: { id: organizationId }, select: { inventoryMode: true, inventoryConfiguredAt: true } }),
   ]);
   const sourcingFirst = org?.inventoryMode === "SOURCING_FIRST";
   const configured = (products > 0 && stocks > 0) || Boolean(org?.inventoryConfiguredAt) || sourcingFirst;
@@ -82,8 +86,8 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
   const item = await db.enquiryItem.findUnique({ where: { id: itemId } });
   if (!item) throw new Error("Enquiry item not found");
 
-  const missing = parseJson<string[]>(item.missingFields, []);
-  if (missing.length > 0 || !(item.quantity > 0)) {
+  const unit = procurementUnit(item.unit);
+  if (!procurementReadiness(item).canRequest || item.quantity == null || !unit) {
     const provisionalTokens = searchTokens(item.description);
     const provisional = provisionalTokens.length
       ? await db.product.findMany({
@@ -109,7 +113,7 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
     return {
       status: "CLARIFY",
       fromStock: 0,
-      toSource: 0,
+      toSource: item.quantity != null && Number.isFinite(item.quantity) && item.quantity > 0 ? item.quantity : null,
       matchedProductId: null,
       matchStatus: null,
       stale: false,
@@ -245,19 +249,17 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
         },
         { equivalences },
       );
-      const available = product.stocks.reduce(
-        (sum, stock) => sum + availableQuantity(stock.quantityOnHand, stock.quantityReserved),
-        0,
+      const current = product.stocks.filter((stock) => !isStockStale(stock.lastUpdatedAt));
+      const available = current.reduce(
+        (sum, stock) => sum + availableQuantity(stock.quantityOnHand, stock.quantityReserved), 0,
       );
-      const stale =
-        product.stocks.length === 0 ||
-        product.stocks.some((stock) => isStockStale(stock.lastUpdatedAt));
+      const stale = current.length === 0;
       return { product, match, available, stale };
     })
     .sort((a, b) => {
       const rank = { EXACT: 0, EQUIVALENT: 1, POSSIBLE: 2, INSUFFICIENT: 3, NO_MATCH: 4 };
       const diff = rank[a.match.status] - rank[b.match.status];
-      return diff !== 0 ? diff : b.match.score - a.match.score;
+      return diff !== 0 ? diff : b.match.score - a.match.score || b.available - a.available;
     });
 
   const candidates = scored
@@ -316,9 +318,9 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
   // Convert the matched product's available stock into the requested unit when
   // the units differ. Incompatible units mean the stock cannot be counted.
   const convertedAvailable =
-    usable.product.unit === item.unit
+    procurementUnit(usable.product.unit) === unit
       ? usable.available
-      : convertQuantity(usable.available, usable.product.unit, item.unit);
+      : convertQuantity(usable.available, usable.product.unit, unit);
   const effectiveAvailable = convertedAvailable == null ? 0 : convertedAvailable;
   const split = stockSplit(item.quantity, sourcingFirst ? 0 : effectiveAvailable);
 
@@ -335,7 +337,7 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
           ? `${usable.product.sku} matches the request and your company's stock is confirmed at zero.`
           : sourcingFirst
             ? "The company is configured to source first, so nothing was taken from stock for this item."
-            : null,
+            : convertedAvailable == null ? "The matching stock uses an incompatible unit." : null,
       candidates,
     };
   }
@@ -357,15 +359,16 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
 
 /** Persists an inventory check result onto the enquiry item. */
 export async function applyInventoryCheck(itemId: string) {
-  const existing = await db.enquiryItem.findUnique({ where: { id: itemId }, select: { quantity: true } });
+  const existing = await db.enquiryItem.findUnique({ where: { id: itemId }, select: { retiredAt: true, reviewStatus: true, updatedAt: true, sourcingStatus: true } });
   if (!existing) throw new Error("Enquiry item not found");
+  if (existing.retiredAt || existing.reviewStatus === "REJECTED") return null;
   const outcome = await checkInventoryForItem(itemId);
   const item = await db.enquiryItem.update({
-    where: { id: itemId },
+    where: { id: itemId, updatedAt: existing.updatedAt, retiredAt: null },
     data: {
       inventoryStatus: outcome.status,
       quantityFromStock: outcome.fromStock,
-      quantityToSource: outcome.status === "CLARIFY" ? existing.quantity : outcome.toSource,
+      quantityToSource: outcome.toSource ?? 0,
       matchedProductId: outcome.matchedProductId,
       inventoryCheckedAt: new Date(),
       stockIsStale: outcome.stale,
@@ -382,10 +385,8 @@ export async function applyInventoryCheck(itemId: string) {
         })),
         note: outcome.note,
       }),
-      sourcingStatus:
-        outcome.toSource > 0 || outcome.status === "CLARIFY" || outcome.status === "NOT_CONFIGURED"
-          ? "NOT_STARTED"
-          : "NOT_REQUIRED",
+      sourcingStatus: outcome.status === "AVAILABLE" ? "NOT_REQUIRED"
+        : existing.sourcingStatus === "NOT_REQUIRED" ? "NOT_STARTED" : existing.sourcingStatus,
     },
   });
   return { outcome, item };

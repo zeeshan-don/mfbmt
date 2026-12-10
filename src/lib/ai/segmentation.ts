@@ -203,9 +203,9 @@ const MONTHS: Record<string, number> = {
 };
 
 const DEADLINE_CUE =
-  /(?:submit(?:ted)?|quote|quotation|bid|proposal|offer|response|reply)[^\n]{0,160}?(?:on\s+or\s+before|no\s+later\s+than|not\s+later\s+than|due\s+(?:on|by)|by|before)\s+([A-Za-z]{3,9}\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}|\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\.?,?\s+\d{4}|\d{4}-\d{2}-\d{2})/i;
+  /(?:submit(?:ted)?|quote|quotation|bid|proposal|offer|response|reply)[^\n]{0,160}?(?:on\s+or\s+before|no\s+later\s+than|not\s+later\s+than|due\s+(?:on|by)|by|before|deadline\s*[:–-])\s*([A-Za-z]{3,9}\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}|\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\.?,?\s+\d{4}|\d{4}-\d{2}-\d{2})/i;
 
-function parseDeadlineDate(raw: string): string | null {
+export function parseStatedDate(raw: string): string | null {
   const value = raw.replace(/\b(\d{1,2})(?:st|nd|rd|th)\b/gi, "$1").replace(/,/g, " ").replace(/\s+/g, " ").trim();
   const iso = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
@@ -227,8 +227,9 @@ function parseDeadlineDate(raw: string): string | null {
 export function extractResponseDeadline(text: string, now = new Date()): ResponseDeadline | null {
   const match = text.replace(/\r/g, "").match(DEADLINE_CUE);
   if (!match) return null;
-  const iso = parseDeadlineDate(match[1]);
-  if (!iso) return null;
+  const iso = parseStatedDate(match[1]);
+  const date = iso ? new Date(iso) : null;
+  if (!iso || !date || !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== iso) return null;
   const source = match[0].replace(/\s+/g, " ").trim().slice(0, 300);
   return {
     iso,

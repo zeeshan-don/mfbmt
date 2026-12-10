@@ -69,12 +69,12 @@ export async function enqueueJob(input: {
   maxAttempts?: number;
   /** Overrides the per-type default priority. */
   priority?: number;
-}): Promise<{ id: string; created: boolean }> {
+}, client: Pick<Prisma.TransactionClient, "backgroundJob"> = db): Promise<{ id: string; created: boolean }> {
   const organizationId = await requireTenantId();
   // ON CONFLICT DO NOTHING on (organizationId, idempotencyKey) is the only
   // duplicate path. Any connection/write failure still throws instead of
   // looking like an existing job.
-  const inserted = await db.backgroundJob.createMany({
+  const inserted = await client.backgroundJob.createMany({
     data: [
       {
         organizationId,
@@ -88,7 +88,7 @@ export async function enqueueJob(input: {
     ],
     skipDuplicates: true,
   });
-  const job = await db.backgroundJob.findUnique({
+  const job = await client.backgroundJob.findUnique({
     where: { organizationId_idempotencyKey: { organizationId, idempotencyKey: input.idempotencyKey } },
   });
   if (!job) throw new Error("Could not enqueue the background job.");

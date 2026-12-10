@@ -5,10 +5,10 @@ import { redirect } from "next/navigation";
 import { db } from "@/lib/db";
 import { authorize, authorizeOwner } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
+import { queueSupplierSearch } from "@/lib/workflow/queueSupplierSearch";
+import { activeProcurementLines } from "@/lib/workflow/procurementReadiness";
 import { updateEnquiryItemValues, parseQuantityInput } from "@/lib/workflow/itemEdit";
 import { applyInventoryCheck } from "@/lib/inventory/check";
-import { enqueueJob } from "@/lib/workflow/jobs";
-import { JOB_TYPES } from "@/lib/constants";
 import { extractEnquiryById } from "@/lib/workflow/enquiry";
 import { createQuotationDraft } from "@/lib/workflow/quotations";
 import { markAttachmentPageUnreadable } from "@/lib/intake/documentReview";
@@ -17,8 +17,6 @@ import {
   evaluateFastenerReadiness,
   confirmedFieldsFromInput,
   suggestFastenerValues,
-  canQuoteFastener,
-  quoteBlockingMessage,
   withConfirmedFields,
   type SpecFieldKey,
 } from "@/lib/fasteners/requirements";
@@ -65,7 +63,7 @@ export async function updateItemAction(formData: FormData) {
       values: {
         description: str(formData.get("description")) ?? undefined,
         quantity: parsed.quantity,
-        unit: str(formData.get("unit")) ?? undefined,
+        unit: formData.has("unit") ? String(formData.get("unit") ?? "") : parsed.unit ?? undefined,
         category: str(formData.get("category")),
         brand: str(formData.get("brand")),
         size: str(formData.get("size")),
@@ -763,7 +761,7 @@ export async function saveFieldUpdatesAction(formData: FormData) {
 
   const enquiry = await db.enquiry.findUnique({
     where: { id: enquiryId },
-    include: { items: true },
+    include: { items: { where: activeProcurementLines } },
   });
   if (!enquiry || enquiry.organizationId !== user.organizationId) {
     redirect(`/enquiries/${enquiryId}?error=Not+found`);
@@ -887,29 +885,14 @@ export async function runSourcingAction(formData: FormData) {
   const itemId = String(formData.get("itemId") ?? "");
   if (!itemId) redirect("/enquiries?error=Missing+product+line");
 
-  const item = await db.enquiryItem.findUnique({ where: { id: itemId } });
-  if (!item) redirect("/enquiries?error=Product+line+not+found");
-
-  const requestedSpec = parseFastenerSpecJson(item.fastenerSpecJson);
-  // Fastener lines still need a confirmed fastener spec. Other product lines
-  // (valves, pipes, fittings, chemicals, etc.) can be sourced from their
-  // description and generic attributes without a fastener spec.
-  if (item.fastenerSpecJson && !canQuoteFastener(requestedSpec)) {
-    const message =
-      requestedSpec && quoteBlockingMessage(requestedSpec)
-        ? quoteBlockingMessage(requestedSpec)
-        : "This product needs a confirmed specification before sourcing.";
-    redirect(`/enquiries/${item.enquiryId}?error=${encodeURIComponent(message)}`);
+  const result = await queueSupplierSearch(itemId);
+  if (!result.ok) {
+    const enquiryId = String(formData.get("enquiryId") ?? "");
+    redirect(`/enquiries/${enquiryId}?error=${encodeURIComponent(result.error)}`);
   }
+  revalidateOrgPath(user.organizationId, `/enquiries/${result.enquiryId}`);
+  redirect(`/enquiries/${result.enquiryId}?sourcing=queued`);
 
-  await enqueueJob({
-    type: JOB_TYPES.RUN_SOURCING,
-    payload: { enquiryItemId: item.id },
-    idempotencyKey: `sourcing-${item.id}-${Date.now()}`,
-  });
-
-  revalidateOrgPath(user.organizationId, `/enquiries/${item.enquiryId}`);
-  redirect(`/enquiries/${item.enquiryId}?sourcing=queued`);
 }
 
 export async function retryExtractionAction(formData: FormData) {

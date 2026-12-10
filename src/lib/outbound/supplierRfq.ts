@@ -15,6 +15,7 @@ import {
   normalizeUnit,
   sizeToMm,
 } from "../catalog/normalize";
+import { procurementUnit } from "../catalog/procurementUnits";
 import { parseMetricDiameter } from "../fasteners/spec";
 
 /**
@@ -37,6 +38,7 @@ export type SupplierRfqItem = {
   schedule?: string | null;
   standard?: string | null;
   brand?: string | null;
+  technicalRequirements?: Record<string, string>;
   missingFields?: string[] | null;
   /** Internal sourcing notes. Never rendered. */
   internalNotes?: string | null;
@@ -87,7 +89,7 @@ function clean(value: string | null | undefined): string | null {
 }
 
 function normalizeQuantity(value: number | null | undefined): number | null {
-  return value != null && Number.isFinite(value) && value > 0 ? Math.round(value * 1000) / 1000 : null;
+  return value != null && Number.isFinite(value) && value > 0 ? value : null;
 }
 
 function normalizedSpecValue(field: string, value: string | null): string | null {
@@ -171,6 +173,7 @@ function specParts(item: SupplierRfqItem, description: string): string[] {
     { field: "pressureRating", value: clean(item.pressureRating) },
     { field: "standard", value: clean(item.standard) },
     { field: "brand", value: clean(item.brand) },
+    ...Object.entries(item.technicalRequirements ?? {}).map(([field, value]) => ({ field, value: clean(value) })),
   ];
 
   const parts: string[] = [];
@@ -216,7 +219,7 @@ export function buildSupplierRfqLines(items: SupplierRfqItem[]): SupplierRfqDraf
   for (const item of items) {
     const description = cleanSupplierDescription(item.description, item);
     const quantity = normalizeQuantity(item.quantity) ?? 0;
-    const unit = normalizeUnit(item.unit ?? null);
+    const unit = procurementUnit(item.unit) ?? "";
     const parts = specParts(item, description);
     const key = itemKey(item, description, parts);
     const existing = kept.find((entry) => entry.key === key);
@@ -416,6 +419,10 @@ export function validateSupplierRfqDraft(
         message: `Item ${index + 1} does not name a requested product and must not be quoted as one.`,
         itemIndex: index,
       });
+    }
+    if (!procurementUnit(item.unit)) {
+      findings.push({ code: "MISSING_OR_INVALID_UNIT", severity: "error",
+        message: `Item ${index + 1} needs a recognized quantity unit.`, itemIndex: index });
     }
     if (normalizeQuantity(item.quantity) == null) {
       findings.push({

@@ -28,7 +28,7 @@ export type { DocumentPackageSummary } from "./documentIntelligence";
  * from being processed or the original files from being retained.
  */
 
-export const DOCUMENT_PARSER_VERSION = "2026-12-03.document-intelligence.3";
+export const DOCUMENT_PARSER_VERSION = "2026-12-10.procurement-evidence.1";
 
 /**
  * Formats whose vision input is a page render or the photo itself. These images
@@ -334,12 +334,12 @@ export async function processDocumentPackage(
         // This preserves the original textExtract, tablesJson, page count, and
         // useful metadata, while clearly recording that the original image
         // could not be reloaded.
-        const savedAnalysis = existing && !input.force
+        const savedAnalysis = existing
           ? storedAnalysis(existing, { requireImages: false })
           : null;
         if (savedAnalysis && (savedAnalysis.text || (savedAnalysis.tables?.length ?? 0) > 0)) {
           analysis = savedAnalysis;
-          analysis.note = [analysis.note, "The original image could not be reloaded from storage; previously extracted text and tables are reused."].filter(Boolean).join(" ");
+          analysis.note = [analysis.note, "The original file could not be reloaded from storage; previously extracted text and tables are reused."].filter(Boolean).join(" ");
           analysis.processingStatus = "NEEDS_REVIEW";
           analysis.processingStage = "VALIDATED";
           analysis.unreadable = true;

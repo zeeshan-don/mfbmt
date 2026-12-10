@@ -112,6 +112,7 @@ describe("fastener stock matching", () => {
     });
     const outcome = await checkInventoryForItem(item.id);
     expect(outcome.status).toBe("CLARIFY");
-    expect(outcome.toSource).toBe(0);
+    expect(outcome.fromStock).toBe(0);
+    expect(outcome.toSource).toBe(50);
   });
 });

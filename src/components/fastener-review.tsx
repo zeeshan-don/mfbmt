@@ -104,8 +104,8 @@ export function FastenerReview({
   enquiryId: string;
   itemId: string;
   description: string;
-  quantity: number;
-  unit: string;
+  quantity: number | null;
+  unit: string | null;
   spec: FastenerSpec;
   specSource: string;
   specConfirmedAt: Date | null;
@@ -204,7 +204,7 @@ export function FastenerReview({
               Quantity
               <input
                 name="quantity"
-                defaultValue={String(quantity)}
+                defaultValue={String(quantity ?? "")}
                 className={`${inputClass} mt-1 tabular`}
                 inputMode="decimal"
               />
@@ -216,7 +216,7 @@ export function FastenerReview({
               </label>
             ))}
           </div>
-          <p className="text-[11px] text-muted">Unit: {unit}. Only these fields apply to this product.</p>
+          <p className="text-[11px] text-muted">Unit: {unit ?? "to confirm"}. Only these fields apply to this product.</p>
           <label className="flex items-start gap-2 text-xs text-soft">
             <input type="checkbox" name="customerConfirmed" value="1" className="mt-0.5" />
             The customer confirmed or corrected these details. Leave this unticked for a suggestion.

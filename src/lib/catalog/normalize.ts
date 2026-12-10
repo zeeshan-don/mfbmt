@@ -8,9 +8,10 @@ const UNIT_MAP: Record<string, string> = {
   each: "pcs", unit: "pcs", units: "pcs", qty: "pcs",
   kg: "kg", kgs: "kg", kilogram: "kg", kilograms: "kg",
   m: "m", mtr: "m", mtrs: "m", meter: "m", meters: "m", metre: "m", metres: "m",
-  box: "box", boxes: "box", set: "set", sets: "set", pair: "pair", pairs: "pair",
+  box: "box", boxes: "box", set: "set", sets: "set", kit: "kit", kits: "kit", pair: "pair", pairs: "pair",
   roll: "roll", rolls: "roll", coil: "coil", ltr: "l", l: "l", litre: "l", liter: "l",
   bundle: "bundle", carton: "carton", drum: "drum", bag: "bag", bags: "bag",
+  litres: "l", liters: "l", lt: "l", lots: "lot",
   m2: "m2", sqm: "m2", ft: "ft", feet: "ft", inch: "in", in: "in",
 };
 
@@ -20,15 +21,15 @@ export function normalizeUnit(raw: string | null | undefined): string {
   return UNIT_MAP[key] ?? (key.replace(/[^a-z0-9/]/g, "").slice(0, 12) || "pcs");
 }
 
-const NUMERIC = /(\d+(?:[.,]\d+)?)/;
+const NUMERIC = /^(\d+(?:[.,]\d+)?)((?:\s+[a-z][a-z0-9 ]*)?)$/i;
 
 /** Parses "20 pcs", "10", "5 nos" and returns a positive quantity when explicit. */
 export function parseQuantity(raw: string | null | undefined): { quantity: number | null; unit: string | null } {
   if (!raw) return { quantity: null, unit: null };
   const text = raw.toLowerCase();
-  const match = text.match(NUMERIC);
+  const match = text.trim().match(NUMERIC);
   const quantity = match ? Number(match[1].replace(",", "")) : null;
-  const unitMatch = text.match(
+  const unitMatch = match?.[2].trim().match(
     /\b(pcs|pc|pieces?|nos?|ea|each|units?|kgs?|mtrs?|met(?:er|re)s?|box(?:es)?|sets?|rolls?|litres?|liters?|bundles?|cartons?)\b/,
   );
   return {
@@ -108,7 +109,7 @@ export function normalizeGrade(grade: string | null | undefined): string | null 
 export function normalizePressure(pressure: string | null | undefined): string | null {
   if (!pressure) return null;
   const text = pressure.toUpperCase().replace(/\s+/g, "");
-  const classMatch = text.match(/(150|300|400|600|900|1500|2500)#?/);
+  const classMatch = text.match(/^(?:CLASS|CL)?(150|300|400|600|800|900|1500|2500)#?$/);
   if (classMatch) return `CLASS${classMatch[1]}`;
   const pnMatch = text.match(/PN\s?(\d+)/);
   if (pnMatch) return `PN${pnMatch[1]}`;

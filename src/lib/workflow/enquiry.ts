@@ -3,12 +3,14 @@ import { writeAudit } from "../audit";
 import { sha256 } from "../crypto";
 import { parseJson, stringifyJson } from "../json";
 import { classifyMessage } from "../ai/classify";
-import { extractEnquiry, EXTRACTION_PROMPT_VERSION, type SourceDocument } from "../ai/extract";
+import { extractEnquiry, EXTRACTION_PROMPT_VERSION, type SourceDocument, type ItemDraft } from "../ai/extract";
 import { itemDedupeKey } from "../ai/segmentation";
 import { processDocumentPackage } from "../intake/documentPackage";
 import type { ProcessDocumentPackageResult } from "../intake/documentPackage";
-import { buildManifestFromSources, understandDocumentPacket, buildShadowComparison } from "../intake/documentUnderstanding";
-import { filterSupportedInferences, inferMissingAttributes } from "../ai/attributeInference";
+import { classifyProcurementPacket, correspondenceExtraction, extractProcurementRows, hasExplicitMessageDemand, type PacketItem } from "../intake/procurementPacket";
+import { activeProcurementLines, procurementReadiness, procurementSummary } from "./procurementReadiness";
+import { readDemandTable } from "../intake/procurementTable";
+import { procurementUnit } from "../catalog/procurementUnits";
 import {
   assertAllowedUpload,
   saveAttachmentForOrganization,
@@ -16,12 +18,12 @@ import {
 } from "../storage";
 import { requireTenantId } from "../tenant";
 import { getCurrentOrganization } from "../organization";
+import { supplierSearchEligibility } from "./supplierSearchEligibility";
 import { applyInventoryCheck } from "../inventory/check";
 import { getOrgLimits } from "../limits";
 import { enqueueJob } from "./jobs";
 import { nextEnquiryRef } from "./sequences";
 import { JOB_TYPES } from "../constants";
-import { normalizeUnit } from "../catalog/normalize";
 import type { ExtractionResult } from "../validation/extraction";
 import {
   canonicalPhone,
@@ -567,18 +569,18 @@ export async function extractEnquiryById(
 ): Promise<{ items: number; requiresReview: boolean }> {
   const enquiry = await db.enquiry.findUnique({
     where: { id: enquiryId },
-    include: { attachments: true, items: true },
+    include: { attachments: { orderBy: [{ createdAt: "asc" }, { id: "asc" }] }, items: { where: activeProcurementLines } },
   });
   if (!enquiry) throw new Error("Enquiry not found");
 
-  await db.enquiry.update({ where: { id: enquiry.id }, data: { status: "EXTRACTING" } });
+  const updateEnquiryStatus = ["NEW", "EXTRACTING", "NEEDS_REVIEW", "READY"].includes(enquiry.status);
+  if (updateEnquiryStatus) await db.enquiry.updateMany({
+    where: { id: enquiry.id, status: { in: ["NEW", "EXTRACTING", "NEEDS_REVIEW", "READY"] } },
+    data: { status: "EXTRACTING" },
+  });
 
   const sourceMessage = await db.message.findUnique({ where: { enquiryId: enquiry.id } });
-  const previouslyRead = new Set(
-    enquiry.attachments.filter((attachment) => Boolean(attachment.textExtract)).map((attachment) => attachment.id),
-  );
   const documents: SourceDocument[] = [];
-  const newlyExtractedDocs: SourceDocument[] = [];
 
   let packageResult: ProcessDocumentPackageResult | null = null;
   if (enquiry.attachments.length > 0) {
@@ -607,10 +609,11 @@ export async function extractEnquiryById(
         // recovered from a previously persisted result. The vision pass did
         // not succeed, so the enquiry will be marked for human review below.
         const hasUsableText = analysis.text && analysis.text.trim().length > 0;
-        const hasTables = (analysis.tables?.length ?? 0) > 0;
         const hasImages = (analysis.images?.length ?? 0) > 0;
-        if (!hasUsableText && !hasTables && !hasImages) continue;
         const sourceDoc: SourceDocument = {
+          id: entry.attachmentId,
+          format: analysis.format,
+          metadata: analysis.metadata,
           filename: entry.filename,
           kind:
             analysis.format === "PDF"
@@ -632,7 +635,6 @@ export async function extractEnquiryById(
           recoveredFromSaved: Boolean(analysis.unreadable) && Boolean(hasUsableText) && !hasImages,
         };
         documents.push(sourceDoc);
-        if (!previouslyRead.has(entry.attachmentId)) newlyExtractedDocs.push(sourceDoc);
       }
     } catch (error) {
       // The message and original files must survive a package-level failure.
@@ -651,228 +653,80 @@ export async function extractEnquiryById(
     }
   }
 
-  // A rich email body carries its own tables. They are extracted once from the
-  // stored HTML and kept with the same provenance as an attachment table.
-  const bodyTables = parseJson<ExtractedTable[]>(sourceMessage?.bodyTablesJson ?? "[]", []);
-  const bodyDocument: SourceDocument | null =
-    bodyTables.length > 0
-      ? { filename: "Email body", kind: "text", text: "", tables: bodyTables }
-      : null;
-
-  // Failed, partial and password-protected files all need a human look. A
-  // successful OCR read is still a caveat, but it does not erase the lines.
+  const email = { id: sourceMessage?.id ?? enquiry.id, body: enquiry.rawText, subject: sourceMessage?.subject };
+  const recoveredSource = documents.some((doc) => doc.recoveredFromSaved === true || !doc.text && doc.unreadable);
+  const packet = classifyProcurementPacket(documents, email);
+  const structured = extractProcurementRows(packet);
+  const hasAttachments = enquiry.attachments.length > 0;
+  if (hasAttachments && !packageResult) packet.issues.push("The document package could not be read.");
   const unreadableFiles = await db.attachment.count({
-    where: {
-      enquiryId: enquiry.id,
-      OR: [
-        { extractionStatus: "FAILED" },
-        { processingStatus: { in: ["FAILED", "PARTIAL", "NEEDS_REVIEW", "PASSWORD_PROTECTED"] } },
-      ],
-    },
+    where: { enquiryId: enquiry.id, OR: [
+      { extractionStatus: "FAILED" },
+      { processingStatus: { in: ["FAILED", "PARTIAL", "NEEDS_REVIEW", "PASSWORD_PROTECTED", "UNSUPPORTED"] } },
+    ] },
   });
-
-  if (enquiry.items.length > 0 && newlyExtractedDocs.length === 0 && !options.forceDocumentProcessing) {
-    // Inventory checks were deferred to CHECK_INVENTORY_BATCH. Only re-queue
-    // the batch if there are items that have not been checked yet.
-    const uncheckedIds = enquiry.items.filter((item) => item.inventoryStatus === "UNCHECKED").map((item) => item.id);
-    if (uncheckedIds.length > 0) {
-      await enqueueJob({
-        type: JOB_TYPES.CHECK_INVENTORY_BATCH,
-        payload: { enquiryId: enquiry.id, itemIds: uncheckedIds },
-        idempotencyKey: `inventory-batch:${enquiry.id}`,
-      });
-    }
-    const refreshed = await db.enquiryItem.findMany({ where: { enquiryId: enquiry.id } });
-    // Missing attributes are shown on the individual line, so they no longer
-    // flag the whole request; only an unreadable file or an empty result does.
-    const unresolvedSource = refreshed.some((item) =>
-      parseJson<string[]>(item.missingFields, []).some((field) => field === "Product type" || field === "Finish (confirm)"),
-    );
-    // Even when items already exist, if any document was recovered from a saved
-    // analysis because the original image could not be reloaded, the enquiry
-    // must still be flagged for human review.
-    const hasRecoveredDocuments = documents.some((doc) => doc.recoveredFromSaved === true);
-    const needsReview = unreadableFiles > 0 || refreshed.length === 0 || unresolvedSource || hasRecoveredDocuments;
-    await db.enquiry.update({
-      where: { id: enquiry.id },
-      data: {
-        status: needsReview ? "NEEDS_REVIEW" : "READY",
-        requiresReview: needsReview,
-        reviewReason: needsReview
-          ? (enquiry.reviewReason ??
-            (hasRecoveredDocuments
-              ? "The page images could not be reloaded from storage, so the extracted text was recovered from a previously saved analysis. The original file needs to be read again and the products verified before sourcing."
-              : unreadableFiles > 0
-              ? "Some pages or files need a quick check. Please compare the products with the original document."
-              : unresolvedSource
-              ? "Some product types or finishes need confirmation against the original document."
-              : "No product lines could be found in this request. Please add them or check the original document."))
-          : null,
-      },
-    });
-    return { items: refreshed.length, requiresReview: needsReview };
-  }
-
+  // Only actual message-only purchase requests and email line-item tables take
+  // the existing conversational path. Attachment correspondence supplies context.
+  const bodyTables = hasAttachments ? [] : parseJson<ExtractedTable[]>(sourceMessage?.bodyTablesJson ?? "[]", [])
+    .filter((table) => readDemandTable(table, true).rows.length > 0);
+  const directMessage = !hasAttachments && (hasExplicitMessageDemand(email.body) || bodyTables.length > 0);
+  const extractionDocuments = [
+    ...packet.demandDocuments,
+    ...(bodyTables.length > 0 ? [{ filename: "Email body", kind: "text" as const, text: "", tables: bodyTables }] : []),
+  ];
   const organization = await getCurrentOrganization();
   const industrialSpecs = organization?.procurementProfile === "INDUSTRIAL";
   const limits = await getOrgLimits();
-  // The body is never dropped when an attachment exists: it may carry urgency,
-  // a requested delivery window, certifications, shipping instructions or even
-  // genuine product lines that are absent from the attachment.
-  const extractionText = enquiry.rawText;
-  const extractionDocuments = [
-    ...(enquiry.items.length > 0 && !options.forceDocumentProcessing ? newlyExtractedDocs : documents),
-    ...(bodyDocument ? [bodyDocument] : []),
-  ];
-  let extraction = await extractEnquiry(
-    {
-      text: extractionText,
-      subject: sourceMessage?.subject ?? null,
-      documents: extractionDocuments,
+  const useLegacyReader = packet.demandDocuments.length > 0 || directMessage;
+  let legacy = useLegacyReader
+    ? await extractEnquiry({
+        text: directMessage ? email.body : "", subject: null, documents: extractionDocuments,
+        correspondenceOnly: !directMessage,
+      }, { industrial: industrialSpecs, strictUnits: true, enquiryId: enquiry.id, force: options.forceDocumentProcessing })
+    : null;
+  if (legacy?.source === "ai" && limits.lowConfidenceSecondPass && !(env.VERCEL_ENV === "preview" && legacy.vision?.attempted)) {
+    const missing = (items: ItemDraft[]) => items.reduce((sum, item) => sum + item.missingFields.length, 0);
+    if (missing(legacy.items)) {
+      const candidate = await extractEnquiry({
+        text: directMessage ? email.body : "", subject: null, documents: extractionDocuments,
+        correspondenceOnly: !directMessage,
+      }, { industrial: industrialSpecs, strictUnits: true, enquiryId: enquiry.id, secondPass: true }).catch(() => null);
+      if (candidate?.source === "ai" && missing(candidate.items) < missing(legacy.items)) legacy = candidate;
+    }
+  }
+  const contextResult = correspondenceExtraction(email, structured.items);
+  const acceptedLegacy = legacy?.items.filter((item) => {
+    const reference = item.sourceEvidence?.rowRef ?? item.sourceRef ?? "";
+    return (directMessage && /^Email body(?:$| row| table)/i.test(reference)) ||
+      packet.demandDocuments.some((doc) => reference === doc.filename || reference.startsWith(`${doc.filename} `));
+  }) ?? [];
+  if (legacy && acceptedLegacy.length < legacy.items.length) packet.issues.push("Some demand candidates could not be traced to a permitted source.");
+  const extraction = legacy ? {
+    ...legacy,
+    items: [...structured.items, ...acceptedLegacy],
+    extraction: {
+      ...legacy.extraction,
+      ...contextResult.extraction,
+      customerContext: contextResult.extraction.customerContext,
+      items: [...structured.items, ...acceptedLegacy],
+      catalogEntries: legacy.extraction.catalogEntries,
+      unreadableParts: legacy.extraction.unreadableParts,
     },
-    {
-      industrial: industrialSpecs,
-      enquiryId: enquiry.id,
-      // An explicit re-process must bypass the extraction cache so the images
-      // and the current prompt are actually used again.
-      force: options.forceDocumentProcessing,
-    },
-  );
-
-  // Optional second AI pass for low-confidence extractions. Only runs when the
-  // owner has enabled it; the pass is kept only if it reduces missing fields.
-  if (limits.lowConfidenceSecondPass && extraction.source === "ai" && !(env.VERCEL_ENV === "preview" && extraction.vision?.attempted)) {
-    const missingCount = (result: typeof extraction) =>
-      (result.items ?? []).reduce((sum, item) => sum + (item.missingFields?.length ?? 0), 0);
-    const hasGaps = missingCount(extraction) > 0;
-    if (hasGaps) {
-      try {
-        const second = await extractEnquiry(
-          {
-            text: enquiry.rawText,
-            subject: sourceMessage?.subject ?? null,
-            documents: bodyDocument ? [...documents, bodyDocument] : documents,
-          },
-          { industrial: industrialSpecs, secondPass: true, enquiryId: enquiry.id },
-        );
-        if (second.source === "ai" && missingCount(second) < missingCount(extraction)) {
-          extraction = second;
-        }
-      } catch {
-        // The first pass result is retained.
-      }
-    }
+  } : contextResult;
+  const packetEvidence = {
+    roles: [...packet.decisions, ...(packageResult?.summary.duplicates ?? []).flatMap((duplicate) => {
+      const original = packet.decisions.find((entry) => entry.sourceDocumentId === duplicate.duplicateOf);
+      return original ? [{ ...original, sourceDocumentId: duplicate.attachmentId, filename: duplicate.filename,
+        decision: "SKIP", rationale: `Duplicate of document ${duplicate.duplicateOf}.` }] : [];
+    })], issues: packet.issues, verification: structured.verification,
+    rejectedCandidates: [...structured.rejectedCandidates, ...(legacy?.items.filter((item) => !acceptedLegacy.includes(item)) ?? [])],
+  };
+  if (packageResult) {
+    await db.documentPackage.update({
+      where: { id: packageResult.packageId },
+      data: { summaryJson: stringifyJson({ ...packageResult.summary, procurement: packetEvidence }) },
+    });
   }
-  // Shadow-mode packet understanding: runs in parallel with the existing
-  // extraction and never authorizes production records. It runs after
-  // extraction so the comparison can cite the lines that were just produced.
-  if (packageResult && extraction.source === "ai" && documents.length > 0) {
-    try {
-      const manifest = buildManifestFromSources({
-        enquiryId: enquiry.id,
-        email: {
-          id: sourceMessage?.id,
-          sender: sourceMessage?.fromAddress ?? undefined,
-          subject: sourceMessage?.subject ?? undefined,
-          body: enquiry.rawText ?? undefined,
-        },
-        attachments: enquiry.attachments.map((attachment) => {
-          const doc = documents.find((entry) => entry.filename === attachment.filename);
-          return {
-            id: attachment.id,
-            filename: attachment.filename,
-            mimeType: attachment.mimeType,
-            sha256: attachment.sha256,
-            sizeBytes: attachment.sizeBytes,
-            format: doc?.kind?.toUpperCase(),
-            pageCount: doc?.pageCount ?? null,
-            tables: doc?.tables,
-            text: doc?.text,
-          };
-        }),
-      });
-      const planResult = await understandDocumentPacket(manifest, {
-        jobType: "document.understanding.shadow",
-        enquiryId: enquiry.id,
-      });
-      if (planResult.ok) {
-        const comparison = buildShadowComparison({
-          existingExtractionItemCount: extraction.items.length,
-          plan: planResult.data,
-          allDocumentIds: manifest.attachments.map((attachment) => attachment.id),
-        });
-        const pkg = await db.documentPackage.findUnique({ where: { id: packageResult.packageId }, select: { summaryJson: true } });
-        const summary = parseJson<Record<string, unknown>>(pkg?.summaryJson ?? "{}", {});
-        await db.documentPackage.update({
-          where: { id: packageResult.packageId },
-          data: { summaryJson: stringifyJson({ ...summary, understandingPlan: planResult.data, shadowComparison: comparison }) },
-        });
-      }
-    } catch (error) {
-      console.error("[enquiry] shadow document understanding failed", {
-        enquiryId: enquiry.id,
-        error: error instanceof Error ? error.message.slice(0, 200) : "unknown",
-      });
-    }
-  }
-
-  // Shadow-mode attribute inference: the LLM may propose values for genuinely
-  // missing industrial attributes, but the proposals are stored for comparison
-  // only. They never mutate the extracted line or authorize sourcing.
-  if (packageResult && extraction.source === "ai" && extraction.items.length > 0) {
-    try {
-      const candidates = extraction.items
-        .map((item, index) => ({
-          index,
-          description: item.description,
-          category: item.industrialSpec?.category ?? item.category ?? null,
-          missingFields: item.missingFields ?? [],
-          knownAttributes: item.industrialSpec?.attributes ?? {},
-          sourceText: item.sourceEvidence?.originalDescription ?? item.sourceRef ?? null,
-        }))
-        .filter((candidate) => candidate.missingFields.length > 0);
-      if (candidates.length > 0) {
-        const inference = await inferMissingAttributes(candidates, {
-          jobType: "attributes.inference.shadow",
-          enquiryId: enquiry.id,
-        });
-        if (inference.ok) {
-          const proposals = candidates.flatMap((candidate) =>
-            filterSupportedInferences(candidate, inference.data).map((attribute) => ({
-              index: candidate.index,
-              description: candidate.description,
-              ...attribute,
-            })),
-          );
-          const pkg = await db.documentPackage.findUnique({
-            where: { id: packageResult.packageId },
-            select: { summaryJson: true },
-          });
-          const summary = parseJson<Record<string, unknown>>(pkg?.summaryJson ?? "{}", {});
-          await db.documentPackage.update({
-            where: { id: packageResult.packageId },
-            data: {
-              summaryJson: stringifyJson({
-                ...summary,
-                attributeInferenceShadow: {
-                  candidates: candidates.length,
-                  accepted: proposals.length,
-                  proposals,
-                  shadowOnly: true,
-                },
-              }),
-            },
-          });
-        }
-      }
-    } catch (error) {
-      console.error("[enquiry] shadow attribute inference failed", {
-        enquiryId: enquiry.id,
-        error: error instanceof Error ? error.message.slice(0, 200) : "unknown",
-      });
-    }
-  }
-
   if (enquiry.attachments.length > 0) {
     // Record which semantic prompt produced the product lines, so a later model
     // or prompt upgrade can identify attachments that need a controlled re-run.
@@ -882,39 +736,62 @@ export async function extractEnquiryById(
     });
   }
 
-  // A later attachment may repeat the original request. Keep the existing
-  // lines and add only genuinely new requests.
-  const existingKeys = new Set(
-    enquiry.items.map((item) =>
-      `${itemDedupeKey({
-        description: item.description,
-        quantity: item.quantity,
-        unit: item.unit,
-        size: item.size,
-        material: item.material,
-        grade: item.grade,
-        pressureRating: item.pressureRating,
-        schedule: item.schedule,
-        standard: item.standard,
-      })}|${item.sourceRef ?? ""}`,
-    ),
-  );
-  let lineNo = await db.enquiryItem.count({ where: { enquiryId: enquiry.id } }).then((count) => count + 1);
-  const existingSourceRefs = new Set(enquiry.items.map((row) => row.sourceRef).filter(Boolean));
-  const createdIds: string[] = [];
-  for (const item of extraction.items) {
-    const key = `${itemDedupeKey(item)}|${item.sourceRef ?? ""}`;
-    if (existingKeys.has(key)) continue;
-    // On a forced re-extraction, skip only lines whose source reference was
-    // already persisted, so a successful retry does not duplicate a row while
-    // genuinely separate source rows are preserved.
-    if (options.forceDocumentProcessing && item.sourceRef && existingSourceRefs.has(item.sourceRef)) continue;
-    existingKeys.add(key);
-    if (item.sourceRef) existingSourceRefs.add(item.sourceRef);
-    const created = await db.enquiryItem.create({
-      data: {
-        enquiryId: enquiry.id,
-        lineNo: lineNo++,
+  const persisted = await db.$transaction(async (tx) => {
+    // A write to the tenant-scoped parent locks this enquiry before reading or
+    // assigning line numbers. Both normal retries and forced reads use this lock.
+    await tx.enquiry.update({ where: { id: enquiry.id }, data: { updatedAt: new Date() } });
+    const currentAttachments = await tx.attachment.findMany({ where: { enquiryId: enquiry.id }, select: { id: true, sha256: true, contentVersion: true } });
+    const attachmentVersions = new Map(enquiry.attachments.map((document) => [document.id, document]));
+    if (currentAttachments.length !== attachmentVersions.size || currentAttachments.some((document) => {
+      const previous = attachmentVersions.get(document.id);
+      return document.sha256 !== previous?.sha256 || document.contentVersion !== previous?.contentVersion;
+    })) throw new Error("Enquiry documents changed during extraction. Retry with the current packet.");
+    const existing = await tx.enquiryItem.findMany({ where: { enquiryId: enquiry.id } });
+    const byKey = new Map(existing.flatMap((line) => line.sourceKey ? [[line.sourceKey, line] as const] : []));
+    const retained = new Set<string>();
+    const createdIds: string[] = [];
+    let lineNo = existing.reduce((largest, line) => Math.max(largest, line.lineNo), 0) + 1;
+    for (const item of extraction.items) {
+      const sourceRow = "sourceKey" in item ? item as PacketItem : null;
+      const key = sourceRow?.sourceKey ?? JSON.stringify(["legacy", item.sourceRef, itemDedupeKey(item)]);
+      const ref = item.sourceEvidence?.rowRef ?? item.sourceRef ?? null;
+      // Only a unique, exact row locator can migrate an older owner correction.
+      const oldLocator = sourceRow?.procurementEvidence;
+      const alternateRef = oldLocator?.sheet ? `${oldLocator.filename} · ${oldLocator.sheet} row ${oldLocator.rowNumber}` : null;
+      const historical = !sourceRow || !ref ? [] : existing.filter((line) => !line.retiredAt && !line.sourceKey &&
+        (line.sourceRef === ref || (alternateRef && line.sourceRef === alternateRef)));
+      const prior = byKey.get(key) ?? (historical.length === 1 ? historical[0] : undefined);
+      const reviewed = prior && (prior.specSource !== "EXTRACTED" || prior.specConfirmedAt != null || prior.reviewStatus === "CONFIRMED");
+      if (prior) retained.add(prior.id);
+      if (prior?.reviewStatus === "REJECTED") continue;
+      // A failed reload must not replace an existing reading with an incomplete
+      // snapshot or remove previously corroborated technical fields.
+      if (prior?.sourceKey && (unreadableFiles > 0 && recoveredSource)) continue;
+      if (reviewed) {
+        if (prior.sourceKey !== key || prior.retiredAt) {
+          await tx.enquiryItem.update({ where: { id: prior.id }, data: {
+            sourceKey: key, retiredAt: null,
+            ...(sourceRow && !prior.sourceKey ? {
+              sourceRef: ref,
+              extractedJson: stringifyJson({
+                ...parseJson<Record<string, unknown>>(prior.extractedJson, {}),
+                procurementEvidence: sourceRow.procurementEvidence, technicalEvidence: sourceRow.technicalEvidence,
+                procurementIssues: sourceRow.procurementIssues, rowReview: sourceRow.rowReview,
+              }),
+            } : {}),
+          } });
+        }
+        continue;
+      }
+      // Legacy manual/AI workflows only append new evidence. Verified schedule
+      // rows can be refreshed because they have a stable, immutable source key.
+      if (!sourceRow && (prior || existing.some((line) => !line.retiredAt && line.sourceRef === ref &&
+          (options.forceDocumentProcessing || itemDedupeKey(line) === itemDedupeKey(item))))) continue;
+      const missingFields = procurementReadiness({
+        description: item.description, quantity: item.quantity, unit: procurementUnit(item.unit),
+        missingFields: stringifyJson(item.missingFields),
+      }).missingFields;
+      const data = {
         description: item.description,
         rawText: item.sourceRef ?? null,
         category: item.category ?? null,
@@ -925,18 +802,19 @@ export async function extractEnquiryById(
         pressureRating: item.pressureRating ?? null,
         schedule: item.schedule ?? null,
         standard: item.standard ?? null,
-        unit: normalizeUnit(item.unit),
-        quantity: item.quantity ?? 0,
-        missingFields: stringifyJson(item.missingFields ?? []),
+        unit: procurementUnit(item.unit),
+        quantity: item.quantity,
+        missingFields: stringifyJson(missingFields),
         confidence: stringifyJson(item.confidence ?? {}),
         sourceRef: item.sourceEvidence?.rowRef ?? item.sourceRef ?? null,
         clarificationQuestion: item.clarificationQuestion,
         reviewStatus:
-          item.rowReview?.flags?.length ? "NEEDS_CLARIFICATION" : "PENDING",
+          item.rowReview?.flags?.length ? "NEEDS_REVIEW" : missingFields.length ? "NEEDS_CLARIFICATION" : "PENDING",
         // Keep how this line was read with the line itself, so a later reviewer
         // can tell vision extraction from a text-only fallback.
         extractedJson: stringifyJson({
           ...item,
+          messageId: /^Email body/i.test(item.sourceRef ?? "") ? sourceMessage?.id ?? null : undefined,
           extractionQuality: {
             source: extraction.source,
             vision: extraction.vision ?? null,
@@ -958,11 +836,46 @@ export async function extractEnquiryById(
         propertyClass: item.fastenerSpec?.propertyClass ?? null,
         finish: item.fastenerSpec?.finish ?? null,
         specSource: "EXTRACTED",
-        inventoryStatus: "UNCHECKED",
-      },
-    });
-    createdIds.push(created.id);
-  }
+      };
+      if (prior?.extractedJson && prior.extractedJson !== data.extractedJson) {
+        await tx.auditLog.create({ data: {
+          action: "enquiry_item.extraction_superseded", actorLabel: "rule-parser", entityType: "EnquiryItem",
+          entityId: prior.id, metaJson: stringifyJson({ priorExtraction: prior.extractedJson }),
+        } });
+      }
+      const updated = prior && prior.extractedJson === data.extractedJson && prior.retiredAt == null
+        ? prior
+        : prior ? await tx.enquiryItem.update({
+            where: { id: prior.id },
+            data: { ...data, sourceKey: key, retiredAt: null, inventoryStatus: "UNCHECKED",
+              inventoryCheckedAt: null, quantityFromStock: 0, quantityToSource: item.quantity ?? 0,
+              matchedProductId: null, stockMatchStatus: null },
+          })
+          : await tx.enquiryItem.create({ data: { ...data, enquiryId: enquiry.id, lineNo: lineNo++, sourceKey: key, quantityToSource: item.quantity ?? 0 } });
+      retained.add(updated.id);
+      byKey.set(key, updated);
+      if (updated.inventoryStatus === "UNCHECKED") createdIds.push(updated.id);
+    }
+    // Retire superseded machine-generated candidates only after a complete
+    // source reading. Preserve old records and their dependent audit history.
+    if (structured.items.length && !structured.verification.length) {
+      const completePacket = unreadableFiles === 0 && !packet.issues.length;
+      const excludedSources = packet.decisions.filter((role) => role.decision === "ENRICH_ONLY" || role.decision === "SKIP");
+      const stale = existing.filter((line) => {
+        if (line.retiredAt || retained.has(line.id) || !line.extractedJson || !(line.sourceKey || line.sourceRef)) return false;
+        const ref = line.sourceRef ?? "";
+        return completePacket || /^Email (?:subject|body)(?:$|[ :])/i.test(ref) ||
+          excludedSources.some(({ filename }) => ref === filename || ref.startsWith(`${filename} `));
+      });
+      if (stale.length) {
+        await tx.enquiryItem.updateMany({
+          where: { id: { in: stale.map((line) => line.id) } }, data: { retiredAt: new Date() },
+        });
+      }
+    }
+    return { createdIds, items: await tx.enquiryItem.findMany({ where: { enquiryId: enquiry.id, ...activeProcurementLines } }) };
+  }, { timeout: 60_000 });
+  const { createdIds, items } = persisted;
   await writeAudit({
     action: "enquiry.items_extracted",
     entityType: "Enquiry",
@@ -977,10 +890,7 @@ export async function extractEnquiryById(
     },
   });
 
-  const items = await db.enquiryItem.findMany({ where: { enquiryId: enquiry.id } });
-  // Incomplete attributes stay on their line (they already carry a clarification
-  // question and are never sourced). Flagging the whole request for them made
-  // every ordinary quotation look broken.
+  const summary = procurementSummary(items);
   const context = extraction.extraction.customerContext;
   const requestedDeliveryDate =
     extraction.extraction.deliveryDate && /^\d{4}-\d{2}-\d{2}/.test(extraction.extraction.deliveryDate)
@@ -995,7 +905,7 @@ export async function extractEnquiryById(
   // Images are the only record of a photographed or scanned RFQ. When those
   // images were not actually read by a vision model, the lines still exist but
   // they are not verified enough for an automatic supplier search.
-  const imageCount = documents.reduce((sum, doc) => sum + (doc.images?.length ?? 0), 0);
+  const imageCount = extractionDocuments.reduce((sum, doc) => sum + (doc.images?.length ?? 0), 0);
   const visionVerified = extraction.source === "ai" && extraction.vision?.succeeded === true;
   const incompleteVision = Boolean(extraction.vision?.attempted && extraction.extraction.unreadableParts.length);
   const hasOcrRowsToReview = extraction.items.some((item) => item.rowReview?.flags.includes("ocr_needs_verification"));
@@ -1026,7 +936,8 @@ export async function extractEnquiryById(
 
   let requiresReview =
     items.length === 0 ||
-    unreadableFiles > 0 ||
+    unreadableFiles > 0 || packet.issues.length > 0 || structured.verification.length > 0 ||
+    summary.needsClarification > 0 || summary.needsReview > 0 ||
     (extraction.source === "rule" && !isTransientAiFailure) ||
     autoSourcingBlocked;
   if (deadlineExpired) requiresReview = true;
@@ -1034,10 +945,11 @@ export async function extractEnquiryById(
   await db.enquiry.update({
     where: { id: enquiry.id },
     data: {
-      status: requiresReview ? "NEEDS_REVIEW" : "READY",
+      status: updateEnquiryStatus ? (requiresReview ? "NEEDS_REVIEW" : "READY") : undefined,
       requiresReview,
       extractionConfidence: extraction.extraction.classificationConfidence,
-      extractedJson: stringifyJson({ ...extraction.extraction, catalogEntries: [...catalogEntries.values()] }),
+      extractedJson: stringifyJson({ ...extraction.extraction, procurement: packetEvidence, catalogEntries: [...catalogEntries.values()] }),
+      customerName: enquiry.customerName ?? extraction.extraction.customerName ?? undefined,
       deliveryLocation: context?.deliveryLocation ?? extraction.extraction.deliveryLocation ?? undefined,
       deliveryDate: requestedDeliveryDate ?? undefined,
       responseDeadline: responseDeadline ?? undefined,
@@ -1051,6 +963,8 @@ export async function extractEnquiryById(
       reviewReason: requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
+          : packet.issues.length || structured.verification.length
+            ? "Some document roles or source mappings need review. Check the recorded procurement evidence."
           : recoveredFromSaved
             ? "The page images could not be reloaded from storage, so the extracted text was recovered from a previously saved analysis. The original file needs to be read again and the products verified before sourcing."
             : hasOcrRowsToReview
@@ -1067,6 +981,8 @@ export async function extractEnquiryById(
                 ? "Some product types or finishes need confirmation against the original document."
                 : items.length === 0
                   ? "No product lines could be found. Please add them or check the original document."
+                  : summary.needsClarification || summary.needsReview
+                    ? "One or more product lines need clarification or source review."
                   : extraction.aiError
                     ? "Products were read without AI assistance. Please check them before sourcing."
                     : "Please check the extracted products."
@@ -1125,25 +1041,15 @@ export async function extractEnquiryById(
     await enqueueJob({
       type: JOB_TYPES.CHECK_INVENTORY_BATCH,
       payload: { enquiryId: enquiry.id, itemIds: createdIds },
-      idempotencyKey: `inventory-batch:${enquiry.id}`,
+      idempotencyKey: `inventory-batch:${enquiry.id}:${sha256([...createdIds].sort().join(","))}`,
     });
   }
 
   let sourcingSlots = limits.maxItemsPerEnquiry;
   let cappedItems = 0;
   for (const item of items) {
-    const rowReview = parseJson<{ rowReview?: { flags?: string[]; reviewed?: boolean } }>(
-      item.extractedJson,
-      {},
-    ).rowReview;
-    // A review flag must actually stop unsafe automatic sourcing: a row the
-    // vision pass was unsure about waits for the human, while unflagged rows
-    // continue automatically.
-    const rowNeedsReview = Boolean(rowReview?.flags?.length && !rowReview.reviewed);
-    // Missing specs are not a blocker: the supplier can quote provisionally and
-    // the RFQ carries clarification questions for whatever is unresolved. Only
-    // a vision/review gate or a zero quantity stops automatic sourcing.
-    if (!autoSourcingBlocked && !rowNeedsReview && item.quantityToSource > 0) {
+    const eligibility = supplierSearchEligibility(item);
+    if (!autoSourcingBlocked && !packet.issues.length && eligibility.eligible && eligibility.status !== "UNCHECKED") {
       if (sourcingSlots <= 0) {
         cappedItems += 1;
         continue;
@@ -1203,7 +1109,7 @@ export async function extractEnquiryById(
  * use CHECK_INVENTORY_BATCH instead.
  */
 export async function checkEnquiryInventory(enquiryId: string) {
-  const items = await db.enquiryItem.findMany({ where: { enquiryId } });
+  const items = await db.enquiryItem.findMany({ where: { enquiryId, ...activeProcurementLines } });
   for (const item of items) {
     await applyInventoryCheck(item.id);
   }

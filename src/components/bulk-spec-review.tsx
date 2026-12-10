@@ -27,8 +27,8 @@ interface GridRow {
   id: string;
   lineNo: number;
   description: string;
-  quantity: number;
-  unit: string;
+  quantity: number | null;
+  unit: string | null;
   spec: FastenerSpec;
   specSource: string;
   specConfirmedAt: Date | null;
@@ -161,7 +161,7 @@ function GridRowComponent({
         </div>
       </td>
       <td className="border-r border-line px-1.5 py-1 text-[11px] text-soft tabular">
-        {formatQty(row.quantity)} {row.unit}
+        {formatQty(row.quantity, row.unit)}
       </td>
       {columns.map((field) => {
         const savedValue = specFieldValue(spec, field.key);

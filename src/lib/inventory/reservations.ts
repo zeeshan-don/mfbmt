@@ -2,7 +2,9 @@ import type { Prisma } from "@prisma/client";
 import { db } from "../db";
 import { rawDb } from "../db-base";
 import { parseJson, stringifyJson } from "../json";
-import { availableQuantity } from "./matching";
+import { availableQuantity, STALE_STOCK_DAYS } from "./matching";
+import { convertQuantity } from "../catalog/units";
+import { procurementUnit } from "../catalog/procurementUnits";
 
 /**
  * Inventory reservations.
@@ -109,6 +111,13 @@ export async function reserveQuotationStockInTransaction(
   });
   const enquiryById = new Map(enquiryItems.map((item) => [item.id, item]));
 
+  const productIds = [...new Set(enquiryItems.flatMap((item) => item.matchedProductId ? [item.matchedProductId] : []))];
+  const products = await tx.product.findMany({
+    where: { id: { in: productIds }, organizationId: input.organizationId }, select: { id: true, unit: true },
+  });
+  const units = new Map(products.map((product) => [product.id, procurementUnit(product.unit)]));
+  const plannedByStock = new Map<string, number>();
+  const cutoff = new Date(Date.now() - STALE_STOCK_DAYS * 86_400_000);
   const created: ReservationLineResult[] = [];
   const duplicates: ReservationLineResult[] = [];
   const failures: InsufficientStockLine[] = [];
@@ -119,6 +128,12 @@ export async function reserveQuotationStockInTransaction(
     allocations: ReservationAllocation[];
   }> = [];
 
+  // Consistent lock order across approvals that cover overlapping products.
+  stockLines.sort((left, right) =>
+    (enquiryById.get(left.enquiryItemId ?? "")?.matchedProductId ?? "").localeCompare(
+      enquiryById.get(right.enquiryItemId ?? "")?.matchedProductId ?? "",
+    ) || left.id.localeCompare(right.id),
+  );
   for (const line of stockLines) {
     const required = Number(line.stockQuantity ?? 0);
     const enquiryItem = line.enquiryItemId ? enquiryById.get(line.enquiryItemId) : undefined;
@@ -161,6 +176,15 @@ export async function reserveQuotationStockInTransaction(
       continue;
     }
 
+    const productUnit = units.get(productId);
+    const requestedUnit = procurementUnit(line.unit);
+    const stockRequired = requestedUnit && productUnit ? convertQuantity(required, requestedUnit, productUnit) : null;
+    if (stockRequired == null || stockRequired <= 0) {
+      failures.push({ quotationItemId: line.id, enquiryItemId: line.enquiryItemId, productId,
+        description, required, available: 0, reason: "The quotation unit cannot be converted to the matching inventory unit." });
+      continue;
+    }
+
     // Lock every eligible stock row for this product. The join enforces that
     // the location itself belongs to the same tenant.
     const rows = await tx.$queryRaw<LockedStockRow[]>`
@@ -170,22 +194,24 @@ export async function reserveQuotationStockInTransaction(
           ON l.id = s."locationId" AND l."organizationId" = s."organizationId"
        WHERE s."organizationId" = ${input.organizationId}
          AND s."productId" = ${productId}
+         AND s."lastUpdatedAt" >= ${cutoff}
          AND (s."quantityOnHand" - s."quantityReserved") > 0
-       ORDER BY (s."quantityOnHand" - s."quantityReserved") DESC, s."locationId" ASC
+       ORDER BY s.id ASC
        FOR UPDATE OF s
     `;
 
-    let remaining = required;
+    let remaining = stockRequired;
     let available = 0;
     const allocations: ReservationAllocation[] = [];
     for (const row of rows) {
-      const free = availableQuantity(row.quantityOnHand, row.quantityReserved);
+      const free = availableQuantity(row.quantityOnHand, row.quantityReserved + (plannedByStock.get(row.id) ?? 0));
       available += free;
       if (remaining <= 0) continue;
       const take = Math.min(remaining, free);
       if (take > 0) {
         allocations.push({ locationId: row.locationId, quantity: take });
         remaining -= take;
+        plannedByStock.set(row.id, (plannedByStock.get(row.id) ?? 0) + take);
       }
     }
 
@@ -221,13 +247,13 @@ export async function reserveQuotationStockInTransaction(
         productId,
         description,
         required,
-        available,
+        available: convertQuantity(available, productUnit!, requestedUnit!) ?? 0,
         reason: "Not enough unreserved stock across eligible locations.",
       });
       continue;
     }
 
-    plans.push({ line, productId, required, allocations });
+    plans.push({ line, productId, required: stockRequired, allocations });
   }
 
   if (failures.length > 0) throw new InsufficientStockError(failures);
@@ -305,8 +331,7 @@ export async function reserveQuotationStockInTransaction(
     for (const allocation of plan.allocations) {
       const updated = await tx.$executeRaw`
         UPDATE "InventoryStock"
-           SET "quantityReserved" = "quantityReserved" + ${allocation.quantity},
-               "lastUpdatedAt" = now()
+           SET "quantityReserved" = "quantityReserved" + ${allocation.quantity}
          WHERE "organizationId" = ${input.organizationId}
            AND "productId" = ${plan.productId}
            AND "locationId" = ${allocation.locationId}
@@ -391,8 +416,7 @@ export async function releaseReservationInTransaction(
     if (!Number.isFinite(quantity) || quantity <= 0) continue;
     await tx.$executeRaw`
       UPDATE "InventoryStock"
-         SET "quantityReserved" = GREATEST(0, "quantityReserved" - ${quantity}),
-             "lastUpdatedAt" = now()
+         SET "quantityReserved" = GREATEST(0, "quantityReserved" - ${quantity})
        WHERE "organizationId" = ${input.organizationId}
          AND "productId" = ${reservation.productId}
          AND "locationId" = ${allocation.locationId}

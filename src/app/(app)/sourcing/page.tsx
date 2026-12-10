@@ -1,4 +1,6 @@
 import Link from "next/link";
+import { supplierSearchEligibility } from "@/lib/workflow/supplierSearchEligibility";
+import { activeProcurementLines } from "@/lib/workflow/procurementReadiness";
 import { db } from "@/lib/db";
 import { requirePermission, canSeeSupplierCosts } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
@@ -21,7 +23,7 @@ export default async function SourcingPage({
 
   const [items, responses] = await Promise.all([
     db.enquiryItem.findMany({
-      where: { OR: [{ quantityToSource: { gt: 0 } }, { offers: { some: {} } }] },
+      where: { ...activeProcurementLines, OR: [{ quantity: { gt: 0 }, inventoryStatus: { not: "AVAILABLE" } }, { offers: { some: {} } }] },
       orderBy: { updatedAt: "desc" },
       take: 40,
       include: {
@@ -197,7 +199,7 @@ export default async function SourcingPage({
                         {item.enquiry.customerName ?? item.enquiry.publicRef}
                       </Link>
                     </Td>
-                    <Td align="right">{item.quantityToSource} {item.unit}</Td>
+                    <Td align="right">{supplierSearchEligibility(item).toSource ?? "—"} {item.unit}</Td>
                     <Td align="right">
                       {item.offers.length}
                       {exact > 0 ? <span className="block text-[11px] text-ok">{exact} exact</span> : null}

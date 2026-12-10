@@ -3,7 +3,8 @@ import { stringifyJson, parseJson } from "../json";
 import { finalizeItems } from "../ai/extract";
 import { inferCategoryFromDescription } from "../catalog/categories";
 import { recordLearningEvent, productCorrectionEventPayload } from "../learning";
-import { normalizeUnit, parseQuantity } from "../catalog/normalize";
+import { procurementQuantity, procurementUnit } from "../catalog/procurementUnits";
+import { procurementSummary, activeProcurementLines } from "./procurementReadiness";
 import {
   industrialClarificationQuestion,
   industrialSpecFromFields,
@@ -45,12 +46,12 @@ export async function updateEnquiryItemValues(input: {
   confirm?: boolean;
 }) {
   const existing = await db.enquiryItem.findUnique({ where: { id: input.itemId } });
-  if (!existing) throw new Error("Product line not found");
+  if (!existing || existing.retiredAt || existing.reviewStatus === "REJECTED") throw new Error("Product line not found");
 
   const merged = {
     description: (input.values.description ?? existing.description).trim(),
     quantity: input.values.quantity !== undefined ? input.values.quantity : existing.quantity,
-    unit: normalizeUnit(input.values.unit ?? existing.unit),
+    unit: procurementUnit(input.values.unit ?? existing.unit),
     category:
       input.values.category ?? existing.category ?? inferCategoryFromDescription(existing.description)?.name ?? null,
     brand: input.values.brand !== undefined ? input.values.brand : existing.brand,
@@ -105,7 +106,7 @@ export async function updateEnquiryItemValues(input: {
     });
   }
 
-  const [finalized] = finalizeItems([{ ...merged, fastenerSpec: merged.fastenerSpec ?? undefined }]);
+  const [finalized] = finalizeItems([{ ...merged, fastenerSpec: merged.fastenerSpec ?? undefined }], { strictUnits: true, industrial: Boolean(existing.industrialSpecJson) });
   const missing = [...(finalized?.missingFields ?? [])];
   const spec = finalized?.fastenerSpec ?? merged.fastenerSpec ?? null;
 
@@ -159,7 +160,7 @@ export async function updateEnquiryItemValues(input: {
     data: {
       ...(nextExtractedJson ? { extractedJson: nextExtractedJson } : {}),
       description: merged.description,
-      quantity: merged.quantity ?? 0,
+      quantity: merged.quantity,
       unit: merged.unit,
       category: merged.category,
       brand: merged.brand,
@@ -231,6 +232,16 @@ export async function updateEnquiryItemValues(input: {
       tx,
     );
 
+    const lines = await tx.enquiryItem.findMany({ where: { enquiryId: existing.enquiryId, ...activeProcurementLines } });
+    const enquiry = await tx.enquiry.findUnique({ where: { id: existing.enquiryId } });
+    const packet = parseJson<{ procurement?: { issues?: unknown[]; verification?: unknown[] } }>(enquiry?.extractedJson, {}).procurement;
+    if (enquiry && packet && ["READY", "NEEDS_REVIEW"].includes(enquiry.status)) {
+      const summary = procurementSummary(lines);
+      const externalReview = Boolean(packet.issues?.length || packet.verification?.length || (enquiry.responseDeadline && enquiry.responseDeadline.getTime() + 86_400_000 < Date.now()));
+      const needsReview = externalReview || !summary.total || summary.needsClarification > 0 || summary.needsReview > 0;
+      await tx.enquiry.update({ where: { id: existing.enquiryId }, data: { status: needsReview ? "NEEDS_REVIEW" : "READY", requiresReview: needsReview,
+        reviewReason: needsReview ? enquiry.reviewReason ?? "One or more product lines need clarification or source review." : null } });
+    }
     return { updated };
   });
 
@@ -239,9 +250,5 @@ export async function updateEnquiryItemValues(input: {
 
 /** Converts a stored "quantity" field from the form, accepting "10 pcs" too. */
 export function parseQuantityInput(raw: string): { quantity: number | null; unit: string | null } {
-  const direct = Number(raw.replace(",", "").trim());
-  if (Number.isFinite(direct) && raw.trim() !== "" && /^\d+(?:[.,]\d+)?$/.test(raw.trim())) {
-    return { quantity: direct, unit: null };
-  }
-  return parseQuantity(raw);
+  return procurementQuantity(raw);
 }

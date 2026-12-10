@@ -1,3 +1,6 @@
+import { currentInventoryCoverage } from "../inventory/currentCoverage";
+import { supplierSearchEligibility } from "../workflow/supplierSearchEligibility";
+import { procurementUnit } from "../catalog/procurementUnits";
 import { db } from "../db";
 import { parseJson, stringifyJson } from "../json";
 import { matchProduct } from "../inventory/matching";
@@ -8,7 +11,6 @@ import {
 } from "../catalog/industrialSpec";
 import { recomputeOffersForItem } from "../costing/evaluate";
 import { buildSearchQueries } from "./queries";
-import { isServiceCategory, isServiceDescription } from "../catalog/industrialSpec";
 import { getSearchAdapters } from "./registry";
 import { fetchPublicPage } from "./pages";
 import {
@@ -161,14 +163,22 @@ export type SourcingRunResult = {
  * keeps its source evidence; anything that cannot be verified is labelled as
  * such rather than promoted to a confirmed offer.
  */
-export async function runSourcingForItem(enquiryItemId: string): Promise<SourcingRunResult> {
-  const item = await db.enquiryItem.findUnique({ where: { id: enquiryItemId }, include: { enquiry: true } });
-  if (!item) throw new Error("Enquiry item not found");
+export async function runSourcingForItem(enquiryItemId: string, options: { discoveryOnly?: boolean } = {}): Promise<SourcingRunResult> {
+  const stored = await db.enquiryItem.findUnique({ where: { id: enquiryItemId }, include: { enquiry: true } });
+  if (!stored) throw new Error("Enquiry item not found");
+  const [item] = await currentInventoryCoverage([stored]);
 
-  // Missing specs are not a blocker for sourcing: the supplier can quote
-  // provisionally and the RFQ carries clarification questions for whatever is
-  // unresolved. Only service lines and zero-quantity lines are skipped.
-  if (isServiceCategory(item.category) || isServiceDescription(item.description)) {
+  const unit = procurementUnit(item.unit);
+  const state = supplierSearchEligibility(item);
+  const discoveryOnly = options.discoveryOnly === true && state.discoveryOnly;
+  const quantity = state.toSource;
+  if ((!state.eligible && !discoveryOnly && !state.covered && !state.service) || !unit || quantity == null) {
+    await db.enquiryItem.updateMany({ where: { id: item.id, sourcingStatus: "QUEUED" }, data: { sourcingStatus: "NOT_STARTED" } });
+    return { sessionId: null, status: "SKIPPED", coverage: [], results: 0, offers: 0, suppliers: 0,
+      message: `Resolve the product's procurement requirements before sourcing. ${state.reasons.join(", ")}`.trim() };
+  }
+
+  if (state.service) {
     await db.enquiryItem.update({
       where: { id: item.id },
       data: { sourcingStatus: "NOT_REQUIRED", clarificationQuestion: "Service line — quote manually. Services are not sourced as products." },
@@ -183,7 +193,7 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
       message: "This is a service line. Price it manually; supplier product search is not used.",
     };
   }
-  if (item.quantityToSource <= 0) {
+  if (quantity <= 0) {
     await db.enquiryItem.update({ where: { id: item.id }, data: { sourcingStatus: "NOT_REQUIRED" } });
     return {
       sessionId: null,
@@ -227,8 +237,8 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
   const context: AdapterContext = {
     request: {
       description: item.description,
-      quantity: item.quantityToSource,
-      unit: item.unit,
+      quantity,
+      unit,
       category: item.category,
       material: item.material,
       size: item.size,
@@ -440,7 +450,7 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
         evidenceJson: stringifyJson({
           ...(candidate.evidence ?? {}),
           match: { status: match.status, reasons: match.reasons, mismatches: match.mismatches, missing: match.missing },
-          quantityNeeded: item.quantityToSource,
+          quantityNeeded: quantity,
         }),
         matchStatus: match.status,
         confidence: Math.round(match.score * 100) / 100,
@@ -449,7 +459,7 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
       },
     });
 
-    if (match.status === "NO_MATCH") continue;
+    if (discoveryOnly || match.status === "NO_MATCH") continue;
 
     const status = candidate.unitPrice == null || candidate.unitPrice <= 0
       ? "LEAD"
@@ -502,7 +512,7 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
   try {
     // Draft RFQs only go to suppliers whose listing provides relevant product
     // evidence; an unrelated web result is not a discovered supplier.
-    await upsertProspectsAndDraftRfqs(
+    if (!discoveryOnly) await upsertProspectsAndDraftRfqs(
       item,
       relevant.map((entry) => entry.candidate),
     );
@@ -552,7 +562,8 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
     noMatchResults: matchCounts.none,
     unverifiedResults: matchCounts.unverified,
     rankableOffers: evaluation.ranked.filter((entry) => entry.evaluation.rankable).length,
-    quantityNeeded: item.quantityToSource,
+    quantityNeeded: quantity,
+    discoveryOnly,
     currency: evaluation.targetCurrency,
   };
 
@@ -571,6 +582,8 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
   let sourcingStatus: string;
   if (failedAdapters > 0) {
     sourcingStatus = "FAILED";
+  } else if (discoveryOnly && uniqueCandidates.length > 0) {
+    sourcingStatus = "LEADS_READY";
   } else if (offerCount > 0 && okAdapters > 0) {
     sourcingStatus = "SUPPLIER_FOUND_QUOTE_NEEDED";
   } else if (offerCount > 0) {
@@ -597,7 +610,8 @@ export async function runSourcingForItem(enquiryItemId: string): Promise<Sourcin
     offers: offerCount,
     suppliers: evidenceSupplierKeys.size,
     message:
-      uniqueCandidates.length === 0
+      discoveryOnly && uniqueCandidates.length > 0 ? `${uniqueCandidates.length} supplier leads saved for review.`
+        : uniqueCandidates.length === 0
         ? "The search ran but returned no supplier listing to check. This does not prove that no supplier exists."
         : offerCount === 0
           ? `${uniqueCandidates.length} listing${uniqueCandidates.length === 1 ? "" : "s"} checked across ${connectedSources} source${connectedSources === 1 ? "" : "s"}; none states a public price. Request a quotation from these suppliers for a final price.`
