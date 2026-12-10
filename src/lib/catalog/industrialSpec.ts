@@ -72,6 +72,7 @@ export const INDUSTRIAL_SCHEMAS: Record<IndustrialCategory, IndustrialAttribute[
   Fittings: [
     { key: "fittingType", label: "Fitting type", required: true },
     { key: "size", label: "Size", required: true },
+    { key: "secondarySize", label: "Secondary size", required: false },
     { key: "schedule", label: "Schedule", required: true },
     { key: "material", label: "Material", required: true },
     { key: "grade", label: "Grade", required: true },
@@ -227,6 +228,7 @@ function sameValue(attribute: IndustrialAttribute, requested: string, offered: s
   }
   switch (attribute.key) {
     case "size":
+    case "secondarySize":
       return (normalizeSize(requested) ?? "").toUpperCase() === (normalizeSize(offered) ?? "").toUpperCase();
     case "schedule":
       return normalizeSchedule(requested) === normalizeSchedule(offered);
@@ -352,8 +354,10 @@ export function extractIndustrialAttributes(
       break;
     }
     case "Fittings": {
+      const dimensions = text.match(/\b(\d+(?:\.\d+|\/\d+)?)\s*(inch(?:es)?|in\b|mm\b|")?\s*[x×]\s*(\d+(?:\.\d+|\/\d+)?)\s*(inch(?:es)?|in\b|mm\b|")/i);
       set("fittingType", other.fittingType ?? (lower.match(/\b(elbow|tee|reducer|coupling|union|cap|nipple|bend|cross|plug|bushing|sockolet|threadolet|weldolet|olet)\b/i)?.[1] ?? (/el[-\s]?90|el[-\s]?45/i.test(lower) ? "elbow" : /eq[-\s]?tee|red[-\s]?tee/i.test(lower) ? "tee" : null)));
-      set("size", size);
+      set("size", clean(input.size) ?? (dimensions ? `${dimensions[1]} ${dimensions[2] ?? dimensions[4]}` : size));
+      set("secondarySize", other.secondarySize ?? (dimensions ? `${dimensions[3]} ${dimensions[4]}` : null));
       set("schedule", schedule);
       set("material", material);
       set("grade", grade);
@@ -526,7 +530,7 @@ export function compareIndustrialSpec(
   for (const attribute of schema) {
     const requiredValue = text(requested[attribute.key]);
     const offeredValue = text(offered[attribute.key]);
-    if (!attribute.required) continue;
+    if (!attribute.required && !(attribute.key === "secondarySize" && requiredValue)) continue;
     if (!requiredValue) {
       missing.push(attribute.label);
       continue;
