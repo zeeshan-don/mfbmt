@@ -6,6 +6,7 @@ import { marginPct } from "@/lib/pricing/rules";
 import { formatDate, formatDateInput, formatDateTime, formatMoney } from "@/lib/format";
 import { Badge, Button, ButtonLink, Card, CardHeader, Notice, PageHeader, inputClass, statusTone } from "@/components/ui";
 import { generateQuotationPdfAction, sendQuotationAction, setQuotationOutcomeAction, updateQuotationPriceAction, updateQuotationTechnicalAction, updateQuotationTermsAction } from "@/app/actions/quotations";
+import { PriceSaveForm } from "@/components/price-save-form";
 
 export const dynamic = "force-dynamic";
 
@@ -143,18 +144,12 @@ export default async function QuotationPage({
                       <td className="border-b border-line/70 px-3 py-2.5 text-right align-top tabular">{formatMoney(line.lineTotal, quotation.currency)}</td>
                       {canPrice ? (
                         <td className="border-b border-line/70 px-3 py-2 align-top">
-                          <form action={updateQuotationPriceAction} className="flex items-center justify-end gap-1">
-                            <input type="hidden" name="quotationId" value={quotation.id} />
-                            <input type="hidden" name="itemId" value={line.id} />
-                            <input
-                              name="unitPrice"
-                              defaultValue={line.unitPrice ?? ""}
-                              inputMode="decimal"
-                              aria-label={`Selling price for ${line.description}`}
-                              className={`${inputClass} h-8 w-24 tabular`}
-                            />
-                            <Button size="sm">Save</Button>
-                          </form>
+                          <PriceSaveForm
+                            action={updateQuotationPriceAction}
+                            quotationId={quotation.id}
+                            itemId={line.id}
+                            defaultValue={line.unitPrice ?? ""}
+                          />
                         </td>
                       ) : null}
                     </tr>

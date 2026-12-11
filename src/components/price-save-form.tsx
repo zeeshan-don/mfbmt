@@ -1,0 +1,49 @@
+"use client";
+
+import { useTransition } from "react";
+import { Button, inputClass } from "@/components/ui";
+
+interface PriceSaveFormProps {
+  action: (formData: FormData) => void | Promise<void>;
+  quotationId: string;
+  itemId: string;
+  defaultValue: string | number | null;
+}
+
+export function PriceSaveForm({ action, quotationId, itemId, defaultValue }: PriceSaveFormProps) {
+  const [pending, startTransition] = useTransition();
+
+  function submit(form: HTMLFormElement) {
+    startTransition(() => {
+      action(new FormData(form));
+    });
+  }
+
+  return (
+    <form
+      action={action}
+      className="flex items-center justify-end gap-1"
+      onSubmit={(e) => {
+        e.preventDefault();
+        submit(e.currentTarget);
+      }}
+    >
+      <input type="hidden" name="quotationId" value={quotationId} />
+      <input type="hidden" name="itemId" value={itemId} />
+      <input
+        name="unitPrice"
+        defaultValue={defaultValue ?? ""}
+        inputMode="decimal"
+        aria-label="Selling price"
+        className={`${inputClass} h-8 w-24 tabular`}
+        onBlur={(e) => {
+          const form = e.currentTarget.form;
+          if (form) submit(form);
+        }}
+      />
+      <Button size="sm" type="submit" disabled={pending}>
+        {pending ? "…" : "Save"}
+      </Button>
+    </form>
+  );
+}

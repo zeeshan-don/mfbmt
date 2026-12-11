@@ -34,7 +34,7 @@ export async function updateQuotationPriceAction(formData: FormData) {
   });
   revalidateOrgPath(user.organizationId, `/quotations/${quotationId}`);
   if (!result.ok) redirect(`/quotations/${quotationId}?error=${encodeURIComponent(result.error ?? "Could not update the price")}`);
-  redirect(`/quotations/${quotationId}?saved=1`);
+  // Avoid a full page reload after each price save; revalidation refreshes the data in place.
 }
 
 export async function updateQuotationTechnicalAction(formData: FormData) {
