@@ -50,7 +50,6 @@ async function shutdown(force = false): Promise<void> {
 }
 
 async function runLane(index: number): Promise<void> {
-  let lastRecurring = 0;
   while (!stopping) {
     let didWork = false;
     activeJobs += 1;
