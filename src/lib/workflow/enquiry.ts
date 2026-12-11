@@ -758,6 +758,7 @@ export async function extractEnquiryById(
   // attachment, worksheet, drawing or forwarded email), connect it instead of
   // leaving it as a clarification. Only attributes that are currently absent
   // are filled, so the original extraction is never overwritten.
+  try {
   for (const item of extraction.items) {
     const spec = item.industrialSpec;
     if (!spec) continue;
@@ -787,7 +788,7 @@ export async function extractEnquiryById(
         .filter((attribute) => resolved.filledKeys.includes(attribute.key))
         .map((attribute) => attribute.label.toLowerCase()),
     );
-    item.missingFields = item.missingFields.filter((field) => !filledLabels.has(field.trim().toLowerCase()));
+    item.missingFields = (Array.isArray(item.missingFields) ? item.missingFields : []).filter((field) => !filledLabels.has(field.trim().toLowerCase()));
     for (const key of resolved.filledKeys) {
       const value = resolved.spec.attributes[key];
       if (!value) continue;
@@ -802,7 +803,13 @@ export async function extractEnquiryById(
     }
     const question = industrialClarificationQuestion(resolved.spec, item.description);
     if (question) item.clarificationQuestion = question;
-    else if (item.missingFields.length === 0) item.clarificationQuestion = null;
+    else if (Array.isArray(item.missingFields) && item.missingFields.length === 0) item.clarificationQuestion = null;
+  }
+  } catch (error) {
+    console.error("[enquiry] package evidence resolution failed", {
+      enquiryId: enquiry.id,
+      error: error instanceof Error ? error.message.slice(0, 200) : "unknown",
+    });
   }
 
   const persisted = await db.$transaction(async (tx) => {
