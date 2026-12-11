@@ -486,7 +486,7 @@ export async function runSourcingForItem(enquiryItemId: string, options: { disco
       },
     });
 
-    if (discoveryOnly || match.status === "NO_MATCH") continue;
+    if (discoveryOnly) continue;
 
     const status = candidate.unitPrice == null || candidate.unitPrice <= 0
       ? "LEAD"
