@@ -1,6 +1,6 @@
 "use client";
 
-import { useTransition } from "react";
+import { useRef, useTransition } from "react";
 import { Button, inputClass } from "@/components/ui";
 
 interface PriceSaveFormProps {
@@ -12,8 +12,13 @@ interface PriceSaveFormProps {
 
 export function PriceSaveForm({ action, quotationId, itemId, defaultValue }: PriceSaveFormProps) {
   const [pending, startTransition] = useTransition();
+  const lastValue = useRef<string>(String(defaultValue ?? ""));
 
   function submit(form: HTMLFormElement) {
+    const input = form.elements.namedItem("unitPrice") as HTMLInputElement | null;
+    const value = input?.value ?? "";
+    if (value === lastValue.current) return;
+    lastValue.current = value;
     startTransition(() => {
       action(new FormData(form));
     });
