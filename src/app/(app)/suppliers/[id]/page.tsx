@@ -197,6 +197,26 @@ export default async function SupplierDetailPage({
                 <div className="flex justify-between gap-2"><dt className="text-muted">Do not contact</dt><dd className={supplier.doNotContact ? "text-danger" : "text-ink"}>{supplier.doNotContact ? "Yes — sending blocked" : "No"}</dd></div>
                 {supplier.bouncedAt ? <div className="flex justify-between gap-2"><dt className="text-muted">Bounce</dt><dd className="text-right text-danger">{supplier.bounceReason ?? "Email bounced"}</dd></div> : null}
               </dl>
+              {supplier.contacts.length > 0 ? (
+                <div className="border-t border-line pt-2">
+                  <p className="mb-1 text-[11px] font-medium uppercase tracking-wide text-muted">Recorded contacts</p>
+                  <ul className="space-y-1">
+                    {supplier.contacts.map((contact) => (
+                      <li key={contact.id} className="text-[11px] text-soft">
+                        {contact.email ? <span className="break-all text-ink">{contact.email}</span> : null}
+                        {contact.email && contact.phone ? <span className="text-muted"> · </span> : null}
+                        {contact.phone ? <span>{contact.phone}</span> : null}
+                        {contact.sourceUrl ? (
+                          <a href={contact.sourceUrl} target="_blank" rel="noreferrer nofollow" className="ml-1 text-accent hover:underline">
+                            source
+                          </a>
+                        ) : null}
+                        {!contact.email && !contact.phone ? <span className="text-muted">No contact details</span> : null}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
               {supplier.notes ? <p className="rounded-card border border-line bg-bg p-2 text-[11px] text-soft">{supplier.notes}</p> : null}
             </div>
           </Card>

@@ -11,6 +11,7 @@ import type {
   SourcingCandidate,
 } from "../types";
 import { extractMoq, extractPriceFromText, extractSpecsFromText, extractLeadTimeDays } from "../extract";
+import { extractPublicContacts } from "../contacts";
 import { reserveResearchOperation, settleResearchReservation } from "../research/costs";
 
 type SearchHit = { title: string; url: string; snippet: string };
@@ -124,6 +125,18 @@ async function brave(query: string, options: ProviderOptions): Promise<SearchHit
  */
 const DIRECTORY_HOST =
   /(?:^|\.)(?:alibaba|1688|indiamart|made-in-china|tradeindia|thomasnet|europages|globalsources|exportersindia|ec21|tradekey|go4worldbusiness|yellowpages|amazon|ebay)\.[a-z]{2,}(?:\.[a-z]{2,})?$/i;
+
+/**
+ * Hosts that are never suppliers: source-control hosts, forums, video sites,
+ * document hosts, social networks and blogs. Keeping them out of the supplier
+ * list stops useless records such as "github.com" from being created.
+ */
+const BLOCKED_HOST =
+  /(?:^|\.)(?:github\.com|gitlab\.com|bitbucket\.org|stackoverflow\.com|stackexchange\.com|reddit\.com|youtube\.com|youtu\.be|medium\.com|scribd\.com|zauba\.com|wikipedia\.org|wikimedia\.org|quora\.com|pinterest\.com|facebook\.com|twitter\.com|x\.com|instagram\.com|linkedin\.com|tiktok\.com|tumblr\.com|blogspot\.com|wordpress\.com)$/i;
+
+function isBlockedHost(host: string): boolean {
+  return BLOCKED_HOST.test(host.toLowerCase());
+}
 
 function hostOf(url: string): string {
   try {
@@ -414,6 +427,9 @@ export const webSearchAdapter: SearchAdapter = {
 
     const mergeHit = (hit: SearchHit, providerName: string, query: string, rank: number, retrievedAt: Date) => {
       const key = hit.url;
+      const host = hostOf(hit.url);
+      if (isBlockedHost(host)) return;
+
       const existing = seenUrls.get(key);
       if (existing) {
         // The same URL found by a second index is one supplier page, not extra
@@ -448,6 +464,7 @@ export const webSearchAdapter: SearchAdapter = {
           query,
           providerRank: rank,
           discoveredAt: retrievedAt.toISOString(),
+          publicContacts: extractPublicContacts(`${hit.title}\n${hit.snippet}`, hit.url, []),
           ...(directory ? { directoryPlatform: directory, listingType: "DIRECTORY_LISTING" } : {}),
         },
         retrievedAt,

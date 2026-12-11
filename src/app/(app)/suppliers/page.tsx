@@ -27,6 +27,7 @@ export default async function SuppliersPage({
     orderBy: { name: "asc" },
     take: 200,
     include: {
+      contacts: { select: { email: true, phone: true }, take: 5 },
       _count: { select: { products: true, offers: true, quotes: true } },
     },
   });
@@ -94,7 +95,7 @@ export default async function SuppliersPage({
                   </Td>
                   <Td><span className="text-xs text-soft">{[supplier.city, supplier.country].filter(Boolean).join(", ") || "—"}</span></Td>
                   <Td>
-                    <span className="text-xs text-soft">{supplier.email ?? supplier.phone ?? "—"}</span>
+                    <span className="text-xs text-soft">{supplier.email ?? supplier.contacts?.find((c) => c.email)?.email ?? supplier.phone ?? supplier.contacts?.find((c) => c.phone)?.phone ?? "—"}</span>
                     {supplier.whatsapp ? <span className="block text-[11px] text-muted">WhatsApp {supplier.whatsapp}</span> : null}
                   </Td>
                   <Td><span className="text-[11px] text-soft">{parseStringArray(supplier.categories).slice(0, 3).join(", ") || "—"}</span></Td>
