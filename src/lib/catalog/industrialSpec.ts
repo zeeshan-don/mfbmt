@@ -222,9 +222,32 @@ const OPTIONAL_LABELS = new Set([
   "unit",
 ]);
 
-export function isProcurementBlocking(category: string | null | undefined, field: string): boolean {
+export function isProcurementBlocking(
+  category: string | null | undefined,
+  field: string,
+  description?: string | null,
+): boolean {
   const resolved = resolveIndustrialCategory(category);
   const normalized = normalizeField(field);
+  // Schedule is essential for butt-weld/schedule-rated fittings, but not for
+  // pressure-class-rated forged fittings (socket weld, threaded, Class xxxx).
+  if (resolved === "Fittings" && normalized === "schedule") {
+    const text = (description ?? "").toLowerCase();
+    const pressureClassForged =
+      /(?:^|[^a-z])cl[ 	]*[0-9]/.test(text) ||
+      /(?:^|[^a-z])class[ 	]*[0-9]/.test(text) ||
+      /(^|[^a-z])sw([^a-z]|$)/.test(text) ||
+      /socket[ 	]+weld/.test(text) ||
+      /mnpt/.test(text) ||
+      /threaded/.test(text) ||
+      /npt/.test(text);
+    const buttWeld =
+      /(^|[^a-z])bw([^a-z]|$)/.test(text) ||
+      /butt[ 	]+weld/.test(text) ||
+      /sch/.test(text) ||
+      /schedule/.test(text);
+    if (pressureClassForged && !buttWeld) return false;
+  }
   if (!resolved) {
     return !OPTIONAL_LABELS.has(normalized);
   }
@@ -743,7 +766,7 @@ export function industrialSpecFromFields(
 
 /** Customer clarification for missing required industrial attributes. */
 export function industrialClarificationQuestion(spec: IndustrialSpec, description?: string): string | null {
-  const blocking = spec.missingRequired.filter((label) => isProcurementBlocking(spec.category, label));
+  const blocking = spec.missingRequired.filter((label) => isProcurementBlocking(spec.category, label, description));
   if (blocking.length === 0) return null;
   const subject = (description ?? spec.attributes.productName ?? spec.category)
     .split(/\s+/)

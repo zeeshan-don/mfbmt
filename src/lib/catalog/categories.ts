@@ -49,7 +49,7 @@ export const CATEGORIES: CategoryRule[] = [
   },
   {
     name: "Pipe Fittings",
-    synonyms: ["elbow", "tee", "reducer", "coupling", "union", "nipple", "cap", "bend", "fitting", "el-90", "el-45", "eq-tee", "red-tee", "sockolet", "threadolet", "weldolet", "olet"],
+    synonyms: ["elbow", "tee", "reducer", "coupling", "union", "nipple", "cap", "bend", "fitting", "el-90", "el-45", "eq-tee", "red-tee", "sockolet", "threadolet", "weldolet", "olet", "plug", "pipe plug", "threaded plug", "hex plug", "round head plug"],
     required: ["size", "material"],
     optional: ["pressureRating", "schedule", "standard", "brand"],
     variantRequired: false,
@@ -65,7 +65,7 @@ export const CATEGORIES: CategoryRule[] = [
   },
   {
     name: "Flanges",
-    synonyms: ["flange", "weld neck", "slip on", "blind flange", "flg", "wn flg", "sw flg", "blind flg"],
+    synonyms: ["flange", "weld neck", "slip on", "blind flange", "flg", "wn flg", "sw flg", "blind flg", "plan blind", "plan-blnd", "spacer ring", "spcr-rng", "spcr", "line blank", "blank flange"],
     required: ["size", "pressureRating", "material"],
     optional: ["standard", "schedule"],
     variantRequired: false,

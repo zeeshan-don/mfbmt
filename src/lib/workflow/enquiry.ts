@@ -802,7 +802,7 @@ export async function extractEnquiryById(
       else if ((key === "manufacturer" || key === "brand") && !item.brand) item.brand = value;
     }
     const blockingMissing = (resolved.spec.missingRequired ?? []).filter((label) =>
-      isProcurementBlocking(resolved.spec.category, label),
+      isProcurementBlocking(resolved.spec.category, label, item.description),
     );
     if (blockingMissing.length > 0) {
       const subject = (item.description ?? resolved.spec.attributes.productName ?? resolved.spec.category)

@@ -208,7 +208,7 @@ export function evaluateProcurementSufficiency(
       continue;
     }
 
-    if (isProcurementBlocking(specCategory, field)) {
+    if (isProcurementBlocking(specCategory, field, line.description)) {
       blockingMissing.push(field);
     } else {
       ignoredOptional.push(field);

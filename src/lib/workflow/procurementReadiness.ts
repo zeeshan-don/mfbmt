@@ -50,7 +50,7 @@ export function procurementReadiness(line: ReviewLine) {
     if (ignoredOptional.has(normalized)) continue;
     if (foundInPackage.has(normalized)) continue;
     if (resolvedOnLine.has(normalized)) continue;
-    if (!isProcurementBlocking(line.category, label)) continue;
+    if (!isProcurementBlocking(line.category, label, line.description)) continue;
     missing.set(normalized, label);
   }
   for (const { label } of fastenerReadiness?.quoteMissing ?? []) missing.set(label.toLowerCase(), label);
