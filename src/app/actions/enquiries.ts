@@ -895,6 +895,26 @@ export async function runSourcingAction(formData: FormData) {
 
 }
 
+export async function cancelSourcingAction(formData: FormData) {
+  const user = await authorize("enquiries.review");
+  if (!user) redirect("/login");
+
+  const itemId = String(formData.get("itemId") ?? "");
+  const enquiryId = String(formData.get("enquiryId") ?? "");
+  if (!itemId) redirect(`/enquiries/${enquiryId}?error=Missing+product+line`);
+
+  const item = await db.enquiryItem.findUnique({ where: { id: itemId }, select: { sourcingStatus: true, enquiryId: true } });
+  if (!item) redirect(`/enquiries/${enquiryId}?error=Product+line+not+found`);
+  const targetEnquiryId = enquiryId || item.enquiryId;
+
+  if (item.sourcingStatus === "QUEUED" || item.sourcingStatus === "SEARCHING") {
+    await db.enquiryItem.update({ where: { id: itemId }, data: { sourcingStatus: "FAILED" } });
+    await writeAudit({ actorId: user.id, actorLabel: user.name, action: "sourcing.cancelled", entityType: "EnquiryItem", entityId: itemId });
+  }
+  revalidateOrgPath(user.organizationId, `/enquiries/${targetEnquiryId}`);
+  redirect(`/enquiries/${targetEnquiryId}?sourcing=cancelled`);
+}
+
 export async function retryExtractionAction(formData: FormData) {
   const user = await authorizeOwner();
   if (!user) redirect("/login");

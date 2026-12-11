@@ -1,12 +1,13 @@
 import type { supplierSearchEligibility } from "@/lib/workflow/supplierSearchEligibility";
 import { Button, ButtonLink } from "./ui";
 
-export function SupplierSearchControl({ state, itemId, enquiryId, leadsAvailable, action }: {
+export function SupplierSearchControl({ state, itemId, enquiryId, leadsAvailable, action, cancelAction }: {
   state: ReturnType<typeof supplierSearchEligibility>;
   itemId: string;
   enquiryId: string;
   leadsAvailable?: boolean;
   action: (formData: FormData) => void | Promise<void>;
+  cancelAction?: (formData: FormData) => void | Promise<void>;
 }) {
   const message = state.covered ? "Covered by verified stock."
     : state.searching ? "Searching suppliers…"
@@ -27,6 +28,13 @@ export function SupplierSearchControl({ state, itemId, enquiryId, leadsAvailable
             <input type="hidden" name="itemId" value={itemId} />
             <input type="hidden" name="enquiryId" value={enquiryId} />
             <Button size="sm">{state.discoveryOnly ? "Discover suppliers" : "Search suppliers"}</Button>
+          </form>
+        ) : null}
+        {(state.queued || state.searching) && cancelAction ? (
+          <form action={cancelAction}>
+            <input type="hidden" name="itemId" value={itemId} />
+            <input type="hidden" name="enquiryId" value={enquiryId} />
+            <Button size="sm" variant="secondary">Remove from search</Button>
           </form>
         ) : null}
       </div>

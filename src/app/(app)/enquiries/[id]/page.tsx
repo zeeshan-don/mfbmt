@@ -52,6 +52,8 @@ import {
 
   runSourcingAction,
 
+  cancelSourcingAction,
+
   retryExtractionAction,
 
   reprocessEnquiryDocumentsAction,
@@ -1214,6 +1216,7 @@ export default async function EnquiryDetailPage({
                       itemId={item.id}
                       leadsAvailable={item.sourcingStatus === "LEADS_READY"}
                       action={runSourcingAction}
+                      cancelAction={cancelSourcingAction}
                     />
 
                   </div>
