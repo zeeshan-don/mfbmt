@@ -1,5 +1,4 @@
 import { isServiceRequest } from "../catalog/industrialSpec";
-import { procurementUnit } from "../catalog/procurementUnits";
 import { inventoryCoverage } from "../inventory/coverage";
 import { procurementReadiness } from "./procurementReadiness";
 
@@ -19,7 +18,8 @@ export function supplierSearchEligibility(line: SupplierSearchLine) {
   const hasShortage = coverage.toSource != null && coverage.toSource > 0;
   const eligible = hasShortage && readiness.canRequest && !service;
   const discoveryOnly = hasShortage && !eligible && !service && readiness.status === "NEEDS_CLARIFICATION"
-    && Boolean(procurementUnit(line.unit) && line.size && (line.material || line.standard || line.pressureRating || line.schedule))
+    && Boolean(line.description && line.description.trim())
+    && !readiness.missingFields.some((field) => /^(?:product identity|product type|quantity)$/i.test(field))
     && !readiness.missingFields.some((field) => /^(?:product identity|product type|size|quantity|unit)$/i.test(field));
   const searching = line.sourcingStatus === "SEARCHING";
   const queued = line.sourcingStatus === "QUEUED";

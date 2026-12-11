@@ -12,7 +12,7 @@ import { activeProcurementLines, procurementReadiness, procurementSummary } from
 import { readDemandTable } from "../intake/procurementTable";
 import { procurementUnit } from "../catalog/procurementUnits";
 import { industrialClarificationQuestion, INDUSTRIAL_SCHEMAS } from "../catalog/industrialSpec";
-import { resolveIndustrialSpecFromPackage } from "./procurementSufficiency";
+import { isProcurementBlocking, resolveIndustrialSpecFromPackage } from "./procurementSufficiency";
 import {
   assertAllowedUpload,
   saveAttachmentForOrganization,
@@ -801,9 +801,19 @@ export async function extractEnquiryById(
       else if ((key === "pressureClass" || key === "pressureRating") && !item.pressureRating) item.pressureRating = value;
       else if ((key === "manufacturer" || key === "brand") && !item.brand) item.brand = value;
     }
-    const question = industrialClarificationQuestion(resolved.spec, item.description);
-    if (question) item.clarificationQuestion = question;
-    else if (Array.isArray(item.missingFields) && item.missingFields.length === 0) item.clarificationQuestion = null;
+    const blockingMissing = (resolved.spec.missingRequired ?? []).filter((label) =>
+      isProcurementBlocking(resolved.spec.category, label),
+    );
+    if (blockingMissing.length > 0) {
+      const subject = (item.description ?? resolved.spec.attributes.productName ?? resolved.spec.category)
+        .split(/\s+/)
+        .slice(0, 5)
+        .join(" ");
+      const list = blockingMissing.map((label) => label.toLowerCase()).join(", ");
+      item.clarificationQuestion = `Please confirm the ${list} for ${subject}.`;
+    } else {
+      item.clarificationQuestion = null;
+    }
   }
   } catch (error) {
     console.error("[enquiry] package evidence resolution failed", {

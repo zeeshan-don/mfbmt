@@ -172,6 +172,75 @@ export function resolveIndustrialCategory(category: string | null | undefined): 
   return null;
 }
 
+export function normalizeField(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+const BLOCKING_LABELS: Record<string, Set<string>> = {
+  Pipes: new Set(["Material", "Grade", "Nominal size", "Schedule", "Standard"]),
+  Valves: new Set(["Valve type", "Size", "Pressure class", "End connection", "Body material", "Standard"]),
+  Flanges: new Set(["Flange type", "Nominal size", "Pressure class", "Facing", "Material", "Grade", "Standard"]),
+  Fittings: new Set(["Fitting type", "Size", "Schedule", "Material", "Grade", "Connection type", "Standard"]),
+  Gaskets: new Set(["Gasket type", "Size", "Pressure class", "Material", "Standard"]),
+  "Insulation Kits": new Set(["Insulation kit type", "Size", "Insulation material"]),
+  Chemicals: new Set(["Product name", "Chemical grade", "Purity / concentration", "Physical form", "Packaging", "Quantity", "Unit"]),
+  "Industrial Spares": new Set(["Manufacturer", "Part number", "Compatible equipment", "Specifications"]),
+  Services: new Set(["Service type", "Scope of work"]),
+};
+
+const BLOCKING_ALIASES: Record<string, string> = {
+  "material grade": "grade",
+  "grade of material": "grade",
+  "pressure rating": "pressure class",
+  "nominal diameter": "nominal size",
+  "end connection type": "end connection",
+};
+
+const OPTIONAL_LABELS = new Set([
+  "length",
+  "manufacturing type",
+  "coating",
+  "certification",
+  "length basis",
+  "service condition",
+  "trim material",
+  "operation type",
+  "testing / certification",
+  "dimensions",
+  "filler material",
+  "pressure class",
+  "applicable standard / procedure",
+  "required turnaround",
+  "manufacturer",
+  "old / previous part number",
+  "model",
+  "documentation",
+  "sds / msds",
+  "certificate of analysis",
+  "hazardous-material details",
+  "quantity",
+  "unit",
+]);
+
+export function isProcurementBlocking(category: string | null | undefined, field: string): boolean {
+  const resolved = resolveIndustrialCategory(category);
+  const normalized = normalizeField(field);
+  if (!resolved) {
+    return !OPTIONAL_LABELS.has(normalized);
+  }
+  const labels = BLOCKING_LABELS[resolved];
+  if (!labels) return true;
+  const canonical = BLOCKING_ALIASES[normalized] ?? normalized;
+  const attribute = schemaFor(resolved)?.find(
+    (candidate) =>
+      normalizeField(candidate.key) === canonical ||
+      normalizeField(candidate.label) === canonical ||
+      normalizeField(candidate.key) === normalized ||
+      normalizeField(candidate.label) === normalized,
+  );
+  return labels.has(attribute?.label ?? field.trim());
+}
+
 export function schemaFor(category: string | null | undefined): IndustrialAttribute[] | null {
   const resolved = resolveIndustrialCategory(category);
   return resolved ? INDUSTRIAL_SCHEMAS[resolved] : null;
@@ -674,12 +743,13 @@ export function industrialSpecFromFields(
 
 /** Customer clarification for missing required industrial attributes. */
 export function industrialClarificationQuestion(spec: IndustrialSpec, description?: string): string | null {
-  if (spec.missingRequired.length === 0) return null;
+  const blocking = spec.missingRequired.filter((label) => isProcurementBlocking(spec.category, label));
+  if (blocking.length === 0) return null;
   const subject = (description ?? spec.attributes.productName ?? spec.category)
     .split(/\s+/)
     .slice(0, 5)
     .join(" ");
-  const list = spec.missingRequired.map((label) => label.toLowerCase()).join(", ");
+  const list = blocking.map((label) => label.toLowerCase()).join(", ");
   return `Please confirm the ${list} for ${subject}.`;
 }
 

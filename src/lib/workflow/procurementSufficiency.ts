@@ -2,6 +2,8 @@ import { parseStringArray } from "../json";
 import {
   extractIndustrialAttributesWithProvenance,
   INDUSTRIAL_SCHEMAS,
+  isProcurementBlocking as isProcurementBlockingFromCatalog,
+  normalizeField as normalizeFieldFromCatalog,
   resolveIndustrialCategory,
   schemaFor,
   type AttributeProvenance,
@@ -9,6 +11,9 @@ import {
   type IndustrialSpec,
 } from "../catalog/industrialSpec";
 import { lookupPipeDimensions } from "../catalog/pipeDimensions";
+
+export const normalizeField = normalizeFieldFromCatalog;
+export const isProcurementBlocking = isProcurementBlockingFromCatalog;
 
 export type SufficiencyOutcome =
   | "PROCEED"
@@ -36,83 +41,6 @@ export type SufficiencyResult = {
  * it may improve a quotation, but its absence does not prevent a reliable
  * sourcing decision.
  */
-const BLOCKING_LABELS: Record<string, Set<string>> = {
-  Pipes: new Set(["Material", "Grade", "Nominal size", "Schedule", "Standard"]),
-  Valves: new Set(["Valve type", "Size", "Pressure class", "End connection", "Body material", "Standard"]),
-  Flanges: new Set(["Flange type", "Nominal size", "Pressure class", "Facing", "Material", "Grade", "Standard"]),
-  Fittings: new Set(["Fitting type", "Size", "Schedule", "Material", "Grade", "Connection type", "Standard"]),
-  Gaskets: new Set(["Gasket type", "Size", "Pressure class", "Material", "Standard"]),
-  "Insulation Kits": new Set(["Insulation kit type", "Size", "Insulation material"]),
-  Chemicals: new Set(["Product name", "Chemical grade", "Purity / concentration", "Physical form", "Packaging", "Quantity", "Unit"]),
-  "Industrial Spares": new Set(["Manufacturer", "Part number", "Compatible equipment", "Specifications"]),
-  Services: new Set(["Service type", "Scope of work"]),
-};
-
-const BLOCKING_ALIASES: Record<string, string> = {
-  "material grade": "grade",
-  "grade of material": "grade",
-  "pressure rating": "pressure class",
-  "nominal diameter": "nominal size",
-  "end connection type": "end connection",
-};
-
-const OPTIONAL_LABELS = new Set([
-  "length",
-  "manufacturing type",
-  "coating",
-  "certification",
-  "length basis",
-  "service condition",
-  "trim material",
-  "operation type",
-  "testing / certification",
-  "dimensions",
-  "filler material",
-  "pressure class",
-  "applicable standard / procedure",
-  "required turnaround",
-  "manufacturer",
-  "old / previous part number",
-  "model",
-  "documentation",
-  "sds / msds",
-  "certificate of analysis",
-  "hazardous-material details",
-  "quantity",
-  "unit",
-]);
-
-export function normalizeField(value: string): string {
-  return value.trim().toLowerCase();
-}
-
-export function resolveIndustrialCategoryLabel(category: string | null | undefined): string | null {
-  return resolveIndustrialCategory(category);
-}
-
-export function isProcurementBlocking(category: string | null | undefined, field: string): boolean {
-  const resolved = resolveIndustrialCategory(category);
-  const normalized = normalizeField(field);
-  if (!resolved) {
-    // Without an industrial schema there is no safe list of optional fields;
-    // keep the established behaviour and only drop clearly optional attributes.
-    return !OPTIONAL_LABELS.has(normalized);
-  }
-  const labels = BLOCKING_LABELS[resolved];
-  if (!labels) return true;
-  const canonical = BLOCKING_ALIASES[normalized] ?? normalized;
-  // Missing-field lists may carry either the schema key ("nominalSize") or the
-  // human label ("Nominal size") depending on where the line was produced.
-  const attribute = schemaFor(resolved)?.find(
-    (candidate) =>
-      normalizeField(candidate.key) === canonical ||
-      normalizeField(candidate.label) === canonical ||
-      normalizeField(candidate.key) === normalized ||
-      normalizeField(candidate.label) === normalized,
-  );
-  return labels.has(attribute?.label ?? field.trim());
-}
-
 export function derivePipeDimensionsFromStandard(
   nominalSize: string | null | undefined,
   schedule: string | null | undefined,
