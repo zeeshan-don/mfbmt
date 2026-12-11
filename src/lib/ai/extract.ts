@@ -1801,7 +1801,7 @@ export async function extractEnquiry(
       `<attachments>\n${documentBlock(documents)}\n</attachments>`,
     // A photographed 20-row RFQ with per-field evidence exceeds 4000 tokens;
     // truncation produced invalid JSON and silently degraded to the text path.
-    maxTokens: 8000,
+    maxTokens: 16000,
     model: images?.length ? visionModel : undefined,
     images,
     jobType: "extraction.enquiry",

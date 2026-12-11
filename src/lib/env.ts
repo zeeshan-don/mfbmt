@@ -26,6 +26,8 @@ const schema = z.object({
   CREDENTIAL_ENCRYPTION_KEY: z.string().default(""),
   NODE_ENV: z.string().default("development"),
   WORKER_POLL_MS: z.coerce.number().default(3000),
+  /** Parallel job lanes in the continuous worker. Claims are atomic (SKIP LOCKED), so raising this scales throughput on a single process. */
+  WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(16).default(1),
   WORKER_SECRET: z.string().default(""),
   CRON_SECRET: z.string().default(""),
   QSTASH_TOKEN: z.string().default(""),

@@ -19,18 +19,24 @@ assertProductionConfig();
  *
  * Jobs live in the database with a lease, so the web server can restart freely
  * and a crashed worker's jobs are reclaimed instead of lost or double-run.
+ *
+ * `WORKER_CONCURRENCY` runs several lanes in one process. Claims are atomic
+ * (SELECT … FOR UPDATE SKIP LOCKED), so lanes never double-claim a job; raising
+ * the value scales throughput on a single container without extra replicas.
  */
 const workerId = `worker-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+const concurrency = Math.max(1, Math.min(env.WORKER_CONCURRENCY, 16));
 let stopping = false;
-let activeJob = false;
-let forceTimer: NodeJS.Timeout | null = null;
+let activeJobs = 0;
 let healthServer: Server | null = null;
 let shutDown = false;
+const lanePromises: Promise<void>[] = [];
+let recurringTimer: NodeJS.Timeout | null = null;
 
 async function shutdown(force = false): Promise<void> {
   if (shutDown) return;
   shutDown = true;
-  if (forceTimer) clearTimeout(forceTimer);
+  if (recurringTimer) clearInterval(recurringTimer);
   if (force) {
     const released = await releaseJobsForWorker(workerId).catch(() => 0);
     if (released > 0) console.warn(`[worker] released ${released} in-flight job(s) on shutdown`);
@@ -43,67 +49,86 @@ async function shutdown(force = false): Promise<void> {
   process.exit(force ? 1 : 0);
 }
 
-async function main() {
-  console.log(`[worker] ${workerId} started, polling every ${env.WORKER_POLL_MS}ms`);
-  healthServer = startWorkerHealthServer();
+async function runLane(index: number): Promise<void> {
   let lastRecurring = 0;
   while (!stopping) {
     let didWork = false;
+    activeJobs += 1;
+    markWorkerLoop(true);
     try {
-      markWorkerLoop(false);
-      // Durable liveness: the health endpoint and the app shell read this row.
-      // `mode` lets liveness apply the right stale threshold for this strategy.
       await recordWorkerHeartbeat(workerId, {
         mode: "continuous",
         status: "polling",
         pollMs: env.WORKER_POLL_MS,
+        concurrency,
+        lane: index,
       });
-      if (Date.now() - lastRecurring > 60_000) {
-        lastRecurring = Date.now();
-        await ensureRecurringJobs();
-      }
-      activeJob = true;
-      markWorkerLoop(true);
       didWork = (await runNextJob(workerId)).ran;
-      activeJob = false;
-      markWorkerLoop(false);
       await recordWorkerHeartbeat(workerId, {
         mode: "continuous",
         status: didWork ? "working" : "idle",
         pollMs: env.WORKER_POLL_MS,
+        concurrency,
+        lane: index,
       });
     } catch (error) {
-      activeJob = false;
-      markWorkerLoop(false);
-      console.error("[worker] loop error", error instanceof Error ? error.message : error);
+      console.error(`[worker] lane ${index} loop error`, error instanceof Error ? error.message : error);
       await recordWorkerHeartbeat(workerId, {
         mode: "continuous",
         status: "error",
         pollMs: env.WORKER_POLL_MS,
+        concurrency,
+        lane: index,
       }).catch(() => undefined);
+    } finally {
+      activeJobs -= 1;
+      markWorkerLoop(activeJobs > 0);
     }
-    if (!didWork) {
+    if (!didWork && !stopping) {
       await new Promise((resolve) => setTimeout(resolve, env.WORKER_POLL_MS));
     }
   }
+}
+
+async function main() {
+  console.log(`[worker] ${workerId} started, ${concurrency} lane(s), polling every ${env.WORKER_POLL_MS}ms`);
+  healthServer = startWorkerHealthServer();
+
+  // Recurring work is planned once a minute by a single coordinator, independent
+  // of how many lanes are running, so it is never planned more than once.
+  let lastRecurring = Date.now();
+  recurringTimer = setInterval(() => {
+    if (stopping) return;
+    if (Date.now() - lastRecurring < 60_000) return;
+    lastRecurring = Date.now();
+    void ensureRecurringJobs().catch((error) => {
+      console.error("[worker] recurring planning failed", error instanceof Error ? error.message : error);
+    });
+  }, 1_000);
+  // Plan immediately on start.
+  void ensureRecurringJobs().catch((error) => {
+    console.error("[worker] recurring planning failed", error instanceof Error ? error.message : error);
+  });
+
+  for (let i = 0; i < concurrency; i += 1) {
+    lanePromises.push(runLane(i));
+  }
+  await Promise.all(lanePromises);
   console.log("[worker] stopped");
   await shutdown(false);
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
-    console.log(`[worker] ${signal} received, finishing the current job`);
+    console.log(`[worker] ${signal} received, finishing current jobs`);
     stopping = true;
     markWorkerStopping();
-    if (!activeJob) {
-      void shutdown(false);
-      return;
-    }
-    // Vercel gives a bounded shutdown window. Finish the current handler when
-    // possible; after the deadline release it for another worker.
-    forceTimer = setTimeout(() => {
-      console.warn("[worker] graceful deadline reached; releasing the current job");
-      void shutdown(true);
+    // Give in-flight jobs a bounded window to finish, then release leases.
+    setTimeout(() => {
+      if (activeJobs > 0) {
+        console.warn(`[worker] graceful deadline reached; releasing ${activeJobs} in-flight job(s)`);
+        void shutdown(true);
+      }
     }, 25_000);
   });
 }

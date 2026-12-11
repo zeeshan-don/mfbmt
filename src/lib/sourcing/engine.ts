@@ -86,8 +86,14 @@ async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<
   const targets = candidates
     .filter((c) => c.sourceUrl && c.adapter === "PUBLIC_WEB" && !directoryHostOf(c.sourceUrl))
     .slice(0, PAGE_FETCH_LIMIT);
-  for (const candidate of targets) {
-    if (!candidate.sourceUrl) continue;
+  // Fetch the candidate product pages in parallel (bounded) instead of one at a
+  // time. Each page is independent, so this removes the dominant wall-clock cost
+  // of enrichWithPageEvidence for multi-item runs.
+  const PAGE_FETCH_CONCURRENCY = 4;
+  for (let i = 0; i < targets.length; i += PAGE_FETCH_CONCURRENCY) {
+    const chunk = targets.slice(i, i + PAGE_FETCH_CONCURRENCY);
+    await Promise.all(chunk.map(async (candidate) => {
+    if (!candidate.sourceUrl) return;
     const url = candidate.sourceUrl;
     const { value: page, reused } = await reuseSourcingWork(
       "QUICK_PAGE",
@@ -111,7 +117,7 @@ async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<
     );
     if (!page.ok) {
       candidate.evidence = { ...(candidate.evidence ?? {}), pageFetch: page.status, pageNote: page.note };
-      continue;
+      return;
     }
     // Many supplier product pages publish their price only in JSON-LD, Open
     // Graph or microdata. htmlToText strips scripts, so read those blocks too.
@@ -164,6 +170,7 @@ async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<
     if (candidate.moq == null) candidate.moq = page.moq;
     if (candidate.availability == null) candidate.availability = specs.availability ?? null;
     if (candidate.leadTimeDays == null) candidate.leadTimeDays = page.leadTimeDays;
+    }));
   }
   return candidates;
 }

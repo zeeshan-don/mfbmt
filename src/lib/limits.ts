@@ -38,8 +38,8 @@ const GENERAL_DEFAULTS: OrgLimits = {
   sourcingMode: "DEEP",
   maxDraftRfqsPerItem: 5,
   webSearchEnabled: true,
-  monthlyAiBudgetAed: 100,
-  monthlyEnquiryAllowance: 500,
+  monthlyAiBudgetAed: 500,
+  monthlyEnquiryAllowance: 3000,
   searchCacheTtlDays: 7,
   lowConfidenceSecondPass: false,
   supplierAutoSendVerified: false,
@@ -51,9 +51,10 @@ const GENERAL_DEFAULTS: OrgLimits = {
 
 const OGS_DEFAULTS: OrgLimits = {
   ...GENERAL_DEFAULTS,
+  maxItemsPerEnquiry: 10,
   maxSearchQueriesPerItem: 8,
-  monthlyAiBudgetAed: 250,
-  monthlyEnquiryAllowance: 1_200,
+  monthlyAiBudgetAed: 1500,
+  monthlyEnquiryAllowance: 6000,
 };
 
 const LIMITS_KEY = "commercial.limits";
