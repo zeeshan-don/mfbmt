@@ -2,6 +2,7 @@ import { finalizeItems, parseLineItems, type ExtractionOutput, type ItemDraft, t
 import { attachRowEvidence } from "../ai/rowEvidence";
 import { extractCustomerContext, extractResponseDeadline, hasProductEvidence, parseStatedDate, normalizeDescriptionForComparison } from "../ai/segmentation";
 import { resolveIndustrialCategory } from "../catalog/industrialSpec";
+import { hasValveTypePrefix } from "../catalog/categories";
 import { normalizeSize } from "../catalog/normalize";
 import { readDemandTable, type DemandRow } from "./procurementTable";
 import { indexTechnicalClauses, rankTechnicalClauses, type ClauseCandidate } from "./technicalClauses";
@@ -150,6 +151,9 @@ function statedSize(row: SourceRow): string | null {
 }
 
 function demandCategory(description: string): string | null {
+  // "DUAL CHK WAF" or "GATE FLG" names the valve first and the end connection
+  // second. Without this, the word "flange" in the body made the row a flange.
+  if (hasValveTypePrefix(description)) return "Valves";
   if (/\b(?:pipes?|tubing|tubes?)\b/i.test(description) && !/\b(?:valves?|fittings?|elbow|tee|reducer|flanges?|gaskets?)\b/i.test(description)) return "Pipes";
   if (/\b(?:valves?|vlv)\b/i.test(description) && !/\b(?:gaskets?|insulation kits?|valve spares?)\b/i.test(description)) return "Valves";
   if (/\b(?:pumps?)\b/i.test(description)) return "Pumps";

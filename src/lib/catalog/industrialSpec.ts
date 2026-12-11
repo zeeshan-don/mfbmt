@@ -493,7 +493,7 @@ export function extractIndustrialAttributesWithProvenance(
     : (clean(input.pressureRating) ??
       clean(other.pressureClass) ??
       clean(other.pressureRating) ??
-      text.match(/\b(?:class\s*(?:150|300|400|600|900|1500|2500)|pn\s*\d+|\d+(?:\.\d+)?\s*(?:bar|psi))\b/i)?.[0]);
+      text.match(/\b(?:class\s*(?:150|300|400|600|900|1500|2500)|pn\s*\d+|\d+(?:\.\d+)?\s*(?:bar|psi|lbs?)\b|\d+#)/i)?.[0]);
   const schedule = isCleared("schedule")
     ? undefined
     : (clean(input.schedule) ??
@@ -561,7 +561,17 @@ export function extractIndustrialAttributesWithProvenance(
       set("valveType", other.valveType ?? (lower.match(/\b(gate|ball|globe|check|butterfly|needle|plug|diaphragm|safety|relief)\b/i)?.[1] ?? (/\bvlv[-\s]?gate\b/i.test(lower) ? "gate" : null)));
       set("size", size);
       set("pressureClass", pressure);
-      set("endConnection", other.endConnection ?? (/flg[-\s]?rf|flanged/i.test(lower) ? "Flanged" : /butt\s*weld|\bbw\b|\bbe\b/i.test(lower) ? "Butt weld" : /socket\s*weld|\bsw\b/i.test(lower) ? "Socket weld" : /thread|npt/i.test(lower) ? "Threaded" : null));
+      // The description states the end connection explicitly (FLG, WAF, SW,
+      // NPT). It is stronger evidence than a model guess, which labelled every
+      // line "Socket weld" even when the text said FLG or WAFER.
+      set("endConnection",
+        /wafer|\bwaf\b/i.test(lower) ? "Wafer" :
+        /\bflg\b|flg[-\s]?rf|flanged/i.test(lower) ? "Flanged" :
+        /butt\s*weld|\bbw\b|\bbe\b/i.test(lower) ? "Butt weld" :
+        /socket\s*weld|\bsw\b/i.test(lower) ? "Socket weld" :
+        /\brf\b/i.test(lower) ? "Flanged" :
+        /thread|\bnptf?\b|fnpt/i.test(lower) ? "Threaded" :
+        other.endConnection ?? null);
       set("bodyMaterial", isCleared("bodyMaterial") ? undefined : (clean(input.material) ?? clean(other.bodyMaterial) ?? material));
       set("trimMaterial", other.trimMaterial ?? capture(text, /\btrim\s*[:=]?\s*([a-z0-9 /-]{2,30})/i));
       set("operation", other.operation ?? (/hand\s*wheel|handwheel/i.test(lower) ? "Handwheel" : /lever/i.test(lower) ? "Lever" : /pneumatic/i.test(lower) ? "Pneumatic" : /electric|motor/i.test(lower) ? "Electric" : null));

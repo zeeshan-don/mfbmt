@@ -105,6 +105,7 @@ function claimsForDocument(
   title: string,
   sourceType: EvidenceSourceType,
   retrievedAt: Date,
+  links: string[] = [],
 ): ResearchEvidenceClaim[] {
   if (sourceType === "PAGE") {
     return extractDeterministicEvidence({
@@ -112,6 +113,7 @@ function claimsForDocument(
       sourceUrl: pageUrl,
       pageTitle: title,
       sourceType,
+      links,
       retrievedAt: retrievedAt.toISOString(),
     });
   }
@@ -320,7 +322,7 @@ export async function investigateResearchUrl(input: InvestigationInput): Promise
   }
 
   const injection = containsPromptInjection(text);
-  const deterministic = claimsForDocument(text, resource.finalUrl, title, sourceType, fetchedAt);
+  const deterministic = claimsForDocument(text, resource.finalUrl, title, sourceType, fetchedAt, links);
   // Product-family evidence is a deterministic observation: the family term
   // appears in the fetched text. It supports POSSIBLE relevance, but it is not
   // a technical attribute and can never make a candidate EXACT on its own.

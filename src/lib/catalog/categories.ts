@@ -178,8 +178,25 @@ export function findCategory(raw: string | null | undefined): CategoryRule | nul
   return null;
 }
 
+// Valve types lead a catalogue line: "GATE FLG", "BALL FLG", "DUAL CHK WAF".
+// The end connection follows the type, so the word "flg" describes the valve's
+// connection, not a flange product. Without this rule, abbreviated lines were
+// classified as flanges or fasteners ("BOLTED BONNET" contains "bolt").
+const VALVE_TYPE_PREFIX =
+  /^(?:[A-Z]{1,4}\d*\s+)?(?:GATE|GLOBE|BALL|CHECK|BUTTERFLY|VLV|LIFT\s*CHK|DUAL\s*CHK|SWING\s*CHK|CHK)\b/i;
+const VALVE_CONTEXT =
+  /\b(?:valve|vlv|flg|waf|rf|sw|nptf?|api\s*6\d{2}|iso\s*15761|asme\s*b16\.(?:5|34))\b/i;
+
+export function hasValveTypePrefix(description: string): boolean {
+  return VALVE_TYPE_PREFIX.test(description) && VALVE_CONTEXT.test(description);
+}
+
 export function inferCategoryFromDescription(description: string): CategoryRule | null {
   const text = description.toLowerCase();
+  if (hasValveTypePrefix(description)) {
+    const valves = CATEGORIES.find((rule) => rule.name === "Valves");
+    if (valves) return valves;
+  }
   // Fasteners are a distinct, safety-critical category. A stainless-steel
   // token such as SS304 must never turn a bolt, nut, threaded rod or anchor into
   // a generic fitting.

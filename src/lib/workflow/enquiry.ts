@@ -568,7 +568,7 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
 /** Reads attachments, extracts line items, checks stock and queues sourcing. */
 export async function extractEnquiryById(
   enquiryId: string,
-  options: { forceDocumentProcessing?: boolean } = {},
+  options: { forceDocumentProcessing?: boolean; skipAutoSourcing?: boolean } = {},
 ): Promise<{ items: number; requiresReview: boolean }> {
   const enquiry = await db.enquiry.findUnique({
     where: { id: enquiryId },
@@ -1081,7 +1081,7 @@ export async function extractEnquiryById(
     },
   });
 
-  // Defer inventory checks to a separate batch job so extraction is not
+  // Defer inventory checks to a separate batch job so extraction is not
   // blocked by sequential per-item stock lookups. The batch job runs them in
   // parallel with a controlled concurrency ceiling.
 
@@ -1128,20 +1128,33 @@ export async function extractEnquiryById(
     }
   }
 
-  if (createdIds.length > 0) {
-    await enqueueJob({
-      type: JOB_TYPES.CHECK_INVENTORY_BATCH,
-      payload: { enquiryId: enquiry.id, itemIds: createdIds },
-      idempotencyKey: `inventory-batch:${enquiry.id}:${sha256([...createdIds].sort().join(","))}`,
-    });
-  }
-
   let sourcingSlots = limits.maxItemsPerEnquiry;
   let cappedItems = 0;
   const toSource: string[] = [];
-  for (const item of items) {
+  const checkedInline = new Set<string>();
+  const canAutoSource = !options.skipAutoSourcing && !autoSourcingBlocked && !packet.issues.length;
+  for (const stored of items) {
+    let item = stored;
+    // New lines are created as UNCHECKED, and the stock check normally runs
+    // later as a batch job. Automatic sourcing must not wait for that job: a
+    // line with no stock position can never be eligible, so every new enquiry
+    // was skipped. Check the line now, bounded by the sourcing cap.
+    if (canAutoSource && item.inventoryStatus === "UNCHECKED" && sourcingSlots > 0) {
+      try {
+        const checked = await applyInventoryCheck(item.id);
+        if (checked?.item) {
+          item = checked.item;
+          checkedInline.add(item.id);
+        }
+      } catch (error) {
+        console.warn(
+          "[enquiry] inventory check before sourcing failed:",
+          error instanceof Error ? error.message : error,
+        );
+      }
+    }
     const eligibility = supplierSearchEligibility(item);
-    if (!autoSourcingBlocked && !packet.issues.length && eligibility.eligible && eligibility.status !== "UNCHECKED") {
+    if (canAutoSource && eligibility.eligible && eligibility.status !== "UNCHECKED") {
       if (sourcingSlots <= 0) {
         cappedItems += 1;
         continue;
@@ -1149,6 +1162,17 @@ export async function extractEnquiryById(
       sourcingSlots -= 1;
       toSource.push(item.id);
     }
+  }
+
+  // Check the remaining new lines in the batch job; the ones checked above are
+  // left out so the work is not done twice.
+  const batchIds = createdIds.filter((id) => !checkedInline.has(id));
+  if (batchIds.length > 0) {
+    await enqueueJob({
+      type: JOB_TYPES.CHECK_INVENTORY_BATCH,
+      payload: { enquiryId: enquiry.id, itemIds: batchIds },
+      idempotencyKey: `inventory-batch:${enquiry.id}:${sha256([...batchIds].sort().join(","))}`,
+    });
   }
 
   // Run sourcing in parallel in-process (no job queue) so a 150-line enquiry

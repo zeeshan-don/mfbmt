@@ -24,7 +24,7 @@ import { aiStatus, DATA_ONLY_RULE, type AIUsageSnapshot } from "./provider";
 import { completeForCapability } from "./gateway";
 import { fallbackVisionModel, selectVisionModel } from "./vision-model";
 import { transcribeImageRows, type VisionRow, type VisionTranscriptionResult } from "./visionTranscription";
-import { inferCategoryFromDescription, ATTRIBUTE_LABELS, type AttributeKey } from "../catalog/categories";
+import { inferCategoryFromDescription, hasValveTypePrefix, ATTRIBUTE_LABELS, type AttributeKey } from "../catalog/categories";
 import { isFastenerCategory, parseFastenerSpec } from "../fasteners/spec";
 import { quoteBlockingFields, quoteBlockingMessage } from "../fasteners/requirements";
 import { attachRowEvidence, sourceRowsFrom } from "./rowEvidence";
@@ -754,7 +754,8 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
     // the generic category list, then decides which attributes are required.
     const industrialCategory =
       options.industrial && !fastenerCategory
-        ? resolveIndustrialCategory(item.category) ??
+        ? (hasValveTypePrefix(item.description) ? "Valves" : null) ??
+          resolveIndustrialCategory(item.category) ??
           // A generic rule such as "Stainless Steel Fittings" can be a false
           // positive from the SS316 token. The customer's description is the
           // stronger industrial signal.

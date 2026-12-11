@@ -103,7 +103,7 @@ async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<
           currency: detectCurrency(fetched.text),
           moq: extractMoq(fetched.text),
           leadTimeDays: extractLeadTimeDays(fetched.text),
-          publicContacts: extractPublicContacts(fetched.text, fetched.finalUrl, fetched.links),
+          publicContacts: extractPublicContacts(fetched.text, fetched.finalUrl, fetched.links, fetched.html),
           retrievedAt: new Date().toISOString(),
         };
       },
@@ -126,12 +126,32 @@ async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<
           }
         : visible;
     const specs = extractSpecsFromText(`${candidate.title}\n${page.text.slice(0, 8000)}`);
+    // Product pages often keep their contact details on a separate /contact or
+    // /about page. When the product page did not expose an email or phone,
+    // follow a small number of those links so the supplier is not recorded
+    // without a reachable contact.
+    let publicContacts = page.publicContacts;
+    if ((publicContacts.emails.length === 0 || publicContacts.phones.length === 0) && publicContacts.contactLinks.length > 0) {
+      for (const link of publicContacts.contactLinks.slice(0, 2)) {
+        const contactPage = await fetchPublicPage(link);
+        if (!contactPage.ok) continue;
+        const extra = extractPublicContacts(contactPage.text, contactPage.finalUrl, contactPage.links, contactPage.html);
+        publicContacts = {
+          emails: [...new Set([...publicContacts.emails, ...extra.emails])].slice(0, 12),
+          phones: [...new Set([...publicContacts.phones, ...extra.phones])].slice(0, 12),
+          contactLinks: [...new Set([...publicContacts.contactLinks, ...extra.contactLinks])].slice(0, 8),
+          sourceUrl: publicContacts.sourceUrl,
+          retrievedAt: publicContacts.retrievedAt,
+        };
+        if (publicContacts.emails.length > 0 && publicContacts.phones.length > 0) break;
+      }
+    }
     candidate.evidence = {
       ...(candidate.evidence ?? {}),
       specifications: specs,
       pageFetch: "OK",
       pageExcerpt: page.text.slice(0, 600),
-      publicContacts: page.publicContacts,
+      publicContacts,
       pageRetrievedAt: page.retrievedAt,
       pageReused: reused,
     };

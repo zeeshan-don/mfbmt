@@ -142,6 +142,7 @@ function fieldValue(text: string, pattern: RegExp): string | null {
 export function extractDeterministicEvidence(input: {
   text: string;
   sourceUrl: string;
+  links?: string[];
   pageTitle?: string | null;
   sourceType: EvidenceSourceType;
   retrievedAt?: string;
@@ -228,7 +229,7 @@ export function extractDeterministicEvidence(input: {
     if (claim) evidence.push(claim);
   }
 
-  const contacts = extractPublicContacts(input.text, input.sourceUrl);
+  const contacts = extractPublicContacts(input.text, input.sourceUrl, input.links ?? []);
   for (const email of contacts.emails.slice(0, 3)) {
     const claim = claimForSimple("email", email, input, retrievedAt, verification);
     if (claim) evidence.push(claim);

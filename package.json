@@ -23,6 +23,8 @@
     "provision:owner:invite": "tsx src/scripts/provision-owner.ts",
     "provision:org": "tsx src/scripts/provision-organization.ts",
     "worker": "tsx src/worker.ts",
+    "sourcing:backfill": "tsx src/scripts/backfill-sourcing.ts",
+    "enquiry:add": "tsx src/scripts/add-manual-enquiry.ts",
     "check:config": "tsx src/scripts/check-config.ts",
     "check:storage": "tsx src/scripts/check-storage.ts",
     "eval:extraction": "tsx src/scripts/eval-extraction.ts",
