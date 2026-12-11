@@ -251,14 +251,14 @@ describe("inventory availability", () => {
     expect(outcome.note).toMatch(/does not match the requested specification/i);
   });
 
-  it("preserves the shortage while requesting details for an incomplete line", async () => {
+  it("proceeds to inventory check when only an advisory industrial field is missing", async () => {
     const item = await makeEnquiryItem({ quantity: 5, prefix: "clarify" });
     await db.enquiryItem.update({
       where: { id: item.id },
       data: { missingFields: JSON.stringify(["Size"]), clarificationQuestion: "Which valve type is required?" },
     });
     const outcome = await checkInventoryForItem(item.id);
-    expect(outcome.status).toBe("CLARIFY");
+    expect(outcome.status).toBe("NOT_CONFIGURED");
     expect(outcome.fromStock).toBe(0);
     expect(outcome.toSource).toBe(5);
   });

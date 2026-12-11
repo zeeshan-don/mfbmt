@@ -228,40 +228,15 @@ export function isProcurementBlocking(
   description?: string | null,
 ): boolean {
   const resolved = resolveIndustrialCategory(category);
-  const normalized = normalizeField(field);
-  // Schedule is essential for butt-weld/schedule-rated fittings, but not for
-  // pressure-class-rated forged fittings (socket weld, threaded, Class xxxx).
-  if (resolved === "Fittings" && normalized === "schedule") {
-    const text = (description ?? "").toLowerCase();
-    const pressureClassForged =
-      /(?:^|[^a-z])cl[ 	]*[0-9]/.test(text) ||
-      /(?:^|[^a-z])class[ 	]*[0-9]/.test(text) ||
-      /(^|[^a-z])sw([^a-z]|$)/.test(text) ||
-      /socket[ 	]+weld/.test(text) ||
-      /mnpt/.test(text) ||
-      /threaded/.test(text) ||
-      /npt/.test(text);
-    const buttWeld =
-      /(^|[^a-z])bw([^a-z]|$)/.test(text) ||
-      /butt[ 	]+weld/.test(text) ||
-      /sch/.test(text) ||
-      /schedule/.test(text);
-    if (pressureClassForged && !buttWeld) return false;
-  }
-  if (!resolved) {
-    return !OPTIONAL_LABELS.has(normalized);
-  }
-  const labels = BLOCKING_LABELS[resolved];
-  if (!labels) return true;
-  const canonical = BLOCKING_ALIASES[normalized] ?? normalized;
-  const attribute = schemaFor(resolved)?.find(
-    (candidate) =>
-      normalizeField(candidate.key) === canonical ||
-      normalizeField(candidate.label) === canonical ||
-      normalizeField(candidate.key) === normalized ||
-      normalizeField(candidate.label) === normalized,
-  );
-  return labels.has(attribute?.label ?? field.trim());
+  // Industrial attributes never block procurement on long product lists: a human
+  // cannot review every line, so missing industrial details are advisory and are
+  // resolved opportunistically from package evidence / derived from standards.
+  // Only product identity, quantity and unit (checked separately in
+  // procurementReadiness) may gate an industrial line.
+  if (resolved) return false;
+  // Non-industrial (fastener/general) products keep the existing safety gate:
+  // a missing field blocks unless it is explicitly optional.
+  return !OPTIONAL_LABELS.has(normalizeField(field));
 }
 
 export function schemaFor(category: string | null | undefined): IndustrialAttribute[] | null {

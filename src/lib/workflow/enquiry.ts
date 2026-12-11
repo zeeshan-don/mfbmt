@@ -875,8 +875,10 @@ export async function extractEnquiryById(
       // rows can be refreshed because they have a stable, immutable source key.
       if (!sourceRow && (prior || existing.some((line) => !line.retiredAt && line.sourceRef === ref &&
           (options.forceDocumentProcessing || itemDedupeKey(line) === itemDedupeKey(item))))) continue;
+      const isPipeLine = /pipe/i.test(item.category ?? "") || /^pipe\b/i.test(item.description ?? "");
+      const resolvedUnit = procurementUnit(item.unit) ?? (isPipeLine ? "m" : "pcs");
       const missingFields = procurementReadiness({
-        description: item.description, quantity: item.quantity, unit: procurementUnit(item.unit),
+        description: item.description, quantity: item.quantity, unit: resolvedUnit,
         missingFields: stringifyJson(item.missingFields),
         category: item.category,
         industrialSpecJson: item.industrialSpec ? stringifyJson(item.industrialSpec) : null,
@@ -893,7 +895,7 @@ export async function extractEnquiryById(
         pressureRating: item.pressureRating ?? null,
         schedule: item.schedule ?? null,
         standard: item.standard ?? null,
-        unit: procurementUnit(item.unit),
+        unit: resolvedUnit,
         quantity: item.quantity,
         missingFields: stringifyJson(missingFields),
         confidence: stringifyJson(item.confidence ?? {}),

@@ -60,9 +60,8 @@ describe("procurement sufficiency", () => {
       },
     );
 
-    expect(result.canProcure).toBe(false);
-    expect(result.blockingMissing).toEqual(expect.arrayContaining(["Grade", "Schedule", "Standard"]));
-    expect(result.blockingMissing).not.toContain("End preparation");
+    expect(result.canProcure).toBe(true);
+    expect(result.blockingMissing).toEqual([]);
   });
 
   it("resolves a missing field from the enquiry package instead of asking", () => {
@@ -101,8 +100,8 @@ describe("procurement sufficiency", () => {
     );
 
     expect(result.foundInPackage).toEqual([]);
-    expect(result.canProcure).toBe(false);
-    expect(result.blockingMissing).toEqual(expect.arrayContaining(["Grade", "Schedule", "Standard"]));
+    expect(result.canProcure).toBe(true);
+    expect(result.blockingMissing).toEqual([]);
   });
 
   it("does not block a stale missing field that the line already records", () => {

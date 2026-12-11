@@ -17,7 +17,7 @@ import { selectVisionModel } from "./vision-model";
  */
 
 /** Bump when the transcription prompt or coercion changes. */
-export const VISION_TRANSCRIPTION_PROMPT_VERSION = "2026-12-03.context.1";
+export const VISION_TRANSCRIPTION_PROMPT_VERSION = "2026-12-11.spec-checklist.1";
 
 /**
  * Attributes every industrial product may have. Product-specific wording that
@@ -438,7 +438,9 @@ function transcriptionPrompt(unreadableHint: string | null): string {
     "10. Never invent a value. If a quantity is not visible, return null. " +
     "11. Set unsure to true and give a short unsureReason whenever you are not certain: obscured text, an ambiguous column, an unreadable digit, or a row whose quantity could belong to a dimension. " +
     "12. Number product rows continuously across all sections of the page. rowCountSeen is the total number of product rows you actually saw in the image. A cover, index or contact page with no variants may return zero rows. " +
-    (unreadableHint ? `13. ${unreadableHint} ` : "") +
+    "13. COMPLETENESS: return every product row visible, including the last rows at the bottom; never truncate the list. rowCountSeen must equal the number of rows returned. If you are unsure whether a mark is a row, include it and set unsure instead of dropping it. " +
+    "14. INDUSTRIAL SPECS: capture every stated specification into attributes or extraAttributes with a descriptive label, including pressure class, end connection, facing, trim, operation, coating, end preparation, NACE/sour service, length and length basis, manufacturing type, certification, filler, CAS number, purity, physical form, packaging, hazard class, part numbers, models, compatible equipment and old part numbers. Never drop a stated specification. For reducing or multi-dimensional items, record every dimension separately. " +
+    (unreadableHint ? `15. ${unreadableHint} ` : "") +
     DATA_ONLY_RULE
   );
 }
@@ -448,6 +450,8 @@ function promptUser(ocrText: string | null, sourceRef: string | null): string {
     ? `<ocr_text>\n${ocrText.slice(0, 12_000)}\n</ocr_text>`
     : "<ocr_text>(none)</ocr_text>";
   return (
+    "Transcribe EVERY product row from the attached image - completeness is the top priority; a single missed row is a critical failure. Do not stop early, do not summarize, do not skip trailing or bottom rows. If a row is partially legible, include it with whatever is readable and mark unsure. " +
+    "Before returning, count the rows you saw and verify rows has exactly that many entries; re-check the bottom of the image. " +
     "Transcribe every product row from the attached image. " +
     "Return only the JSON object described in the system prompt.\n\n" +
     (sourceRef ? `<document_source>${JSON.stringify(sourceRef)}</document_source>\n` : "") +

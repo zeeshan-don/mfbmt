@@ -71,8 +71,8 @@ describe("ENQ-2026-0061 stock coverage and actual supplier control", () => {
     expect(markup(line({ sourcingStatus: "FAILED" }))).toContain("Supplier search failed");
     expect(markup(line({ sourcingStatus: "FAILED" }))).toContain(">Search suppliers");
     const provisional = line({ missingFields: '["Material grade"]' });
-    expect(supplierSearchEligibility(provisional)).toMatchObject({ eligible: false, discoveryOnly: true, showSearch: true });
-    expect(markup(provisional)).toContain("Discover suppliers");
+    expect(supplierSearchEligibility(provisional)).toMatchObject({ eligible: true, discoveryOnly: false, showSearch: true });
+    expect(markup(provisional)).toContain("Search suppliers");
   });
 });
 

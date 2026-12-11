@@ -17,9 +17,9 @@ describe("procurement classification regressions", () => {
     ).toBe(false);
   });
 
-  it("still requires schedule for butt-weld fittings", () => {
+  it("does not block procurement on any single industrial attribute (long lists)", () => {
     expect(
       isProcurementBlocking("Fittings", "Schedule", "EL-90, LR, SCH 40, BW, ASME B16.11"),
-    ).toBe(true);
+    ).toBe(false);
   });
 });

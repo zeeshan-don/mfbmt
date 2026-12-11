@@ -1152,7 +1152,7 @@ export type ExtractionOutput = {
 };
 
 /** Bump when the prompt or the deterministic filters change. */
-export const EXTRACTION_PROMPT_VERSION = "2026-12-10.procurement-packet.1";
+export const EXTRACTION_PROMPT_VERSION = "2026-12-11.spec-checklist.1";
 const VISION_PAGE_CONCURRENCY = 3;
 
 /**
@@ -1771,6 +1771,8 @@ export async function extractEnquiry(
   const aiRequest = (images: string[] | undefined) => ({
     system:
       "You interpret a customer quotation request for an industrial building-materials trader in the UAE. The request may include an email body and attachments. " +
+      "COMPLETENESS IS THE TOP PRIORITY: extract EVERY requested product row. Never omit, summarize, merge distinct rows, or stop early. A single missed item is a critical failure. If a row is partially legible, still include it with whatever wording is legible and add the uncertain fields to missingFields and the row to unreadableParts, but never drop it. " +
+      "Before you return, count the product rows you found and verify the items array has exactly that many entries; if any are missing, add them. " +
       "First segment the content semantically. Then return products only where the text provides evidence of an actual requested item. " +
       secondPassNote +
       "Return JSON only matching this shape: {\"isRfq\":boolean,\"classification\":\"RFQ\"|\"AVAILABILITY\"|\"FOLLOW_UP\"|\"SUPPLIER\"|\"BUSINESS_OTHER\"|\"PERSONAL\"|\"UNCLEAR\",\"classificationConfidence\":0..1,\"classificationReason\":string," +
@@ -1787,8 +1789,9 @@ export async function extractEnquiry(
       "Combined shorthand such as 'N+W', 'NUT+WASHER', 'BOLT+NUT+WASHER' or 'N & W' is a 1:1 shorthand: extract each component as its own item with the SAME quantity as the bolt. The word 'double' is a multiplier: 'double nut' / 'double washer' means 2 of that component per bolt, so a line of 100 bolts with 'double nut' and 'double washer' becomes 100 bolts, 200 nuts and 200 washers. When the multiplier is ambiguous (for example 'double' without a clear base quantity, or 'double' applied to an unclear component), do not guess: extract the component with the base quantity, add 'quantity' to its missingFields and mark it for review. Keep the original combined wording in each item's description. " +
       "If only NUT is legible, keep NUT and add Product type to missingFields. Assign HEX NUT only when the HEX qualifier is legible on that same row. " +
       "For every fastener row the description must be the customer's FULL wording for that row, never just the family name: include the part number label, the stated size, any stated length wording and any finish or note. Examples: 'THREADED ROD PART NO: NT33008 SIZE 8 MM 3 METER LENGTH' and 'MTC Threaded Rod EG Finish M10 x 3000mm CN'. Also copy a stated length into otherSpecs.length, a stated finish wording into otherSpecs.finishWording and a short note or country token such as CN into otherSpecs.note, exactly as written. Never invent material, property class, thread pitch, standard, finish or certification: when 'EG Finish' or 'CN' is stated, keep those words as source evidence instead of guessing a canonical meaning. " +
+      "Industrial specification extraction (OGS): for every industrial product, extract EVERY stated specification. Put recognised attributes in their own fields (size, material, grade, pressureRating, schedule, standard, brand) and copy every remaining stated specification into otherSpecs under a descriptive key (for example otherSpecs.endPreparation, otherSpecs.coating, otherSpecs.trimMaterial, otherSpecs.facing, otherSpecs.filler, otherSpecs.manufacturingType, otherSpecs.certification, otherSpecs.serviceCondition, otherSpecs.lengthBasis, otherSpecs.operation, otherSpecs.testing, otherSpecs.packaging, otherSpecs.purity, otherSpecs.physicalForm, otherSpecs.casNumber, otherSpecs.hazardClass, otherSpecs.compatibleEquipment, otherSpecs.model, otherSpecs.oldPartNumber, otherSpecs.secondarySize, otherSpecs.length, otherSpecs.finishWording, otherSpecs.note). Never drop a stated specification merely because it is not one of the listed fields. Attribute checklist by category (capture each when stated): Pipes — manufacturing method (seamless/SMLS/ERW/HFW/LSAW/DSAW/SSAW), dimensional standard (ASME B36.10M/B36.19M, EN 10220/10216/10217), nominal size (NPS/DN), outside diameter, wall thickness or schedule, material specification and grade (API 5L X42-X80, ASTM A106 Gr.B, A335, A312, A790, EN 10216-2), length and length basis (standard 5.8-6.1m, random, DRL, cut-to-length, per metre), end finish (PE/BE/THD per ASME B16.25/B1.20.1), coating (FBE, epoxy, galvanized, painted, 3LPE), certification (EN 10204 3.1/3.2, mill certificate), NACE/sour service (MR0175/ISO 15156), PSL level. Valves — valve type and pattern (gate/ball/globe/check/butterfly/needle/plug/diaphragm/safety/relief; wedge/parallel slide; floating/trunnion; full/reduced bore; concentric/double/triple offset), size and bore, pressure class (Class 150-2500 or PN) and design temperature, end connection (flanged RF/RTJ, BW, SW, threaded NPT/BSPT/BSPP, wafer, lug, grooved, clamp), face-to-face series (EN 558, ASME B16.10, API 6D), body material (ASTM A216 WCB, A352 LCB/LCC, A351 CF8/CF8M, A105, A182 F316/F51, A995), trim (seat, disc, stem; API 600 trim numbers; stellite, 13Cr, 316, Monel, tungsten carbide), operation (manual handwheel/lever, pneumatic, electric, hydraulic; fail-open/closed; high-cycle), standard (API 600/602/608/6D/594/609/599/526, BS 1873/1868, ASME B16.34), testing (API 598, API 6D), special (NACE MR0175/ISO 15156 sour service, API 607 fire-safe, ISO 15848 fugitive emissions, cryogenic BS 6364). Flanges — type (WN, SO, blind, threaded, lap joint, socket weld, spectacle/paddle blank), standard (ASME B16.5, B16.47 A/B, EN 1092-1, JIS B2220, DIN 2501), nominal size, pressure class (PN/Class), facing (RF, FF, RTJ), material, grade, dimensions, certification. Fittings — type (elbow/tee/reducer/coupling/union/cap/nipple/bend/cross/plug/bushing/olet; equal/reducing tee; 45/90 LR/SR), primary and secondary size for reducing items, schedule, material, grade, connection (BW/SW/flanged/threaded), standard (ASME B16.9, B16.11, B16.28, MSS SP-75/79/95/97), service condition (NACE). Gaskets — type (spiral wound, RTJ, sheet, metal jacketed, insulation), size, pressure class, material, filler, standard. Insulation kits — kit type, size, pressure class, insulation material, standard. Chemicals — product name, manufacturer, CAS number, chemical grade, purity/concentration, physical form, packaging, quantity, unit, SDS/MSDS, COA, hazard class. Industrial spares — manufacturer, part number, old part number, model, compatible equipment, specifications, documentation. Services — service type, scope, standard/procedure, turnaround. Fasteners — type, size, material, grade, standard, thread/pitch, length, finish, quantity. For reducing or multi-dimensional items, preserve every dimension (primary and secondary size, end sizes) as separate fields; never collapse them into one. " +
       "Deduplicate the same product repeated in the body, a pasted document and attachments. Do not merge genuinely separate row items whose quantities, specifications or source positions differ. " +
-      "A table row is one product. Read its header to identify description, manufacturer, part number, model, quantity and unit columns. A sequence/serial/row-number column is not a quantity. Do not take the row number 1, 2, 3 as the requested quantity when a separate quantity column says 01 EACH or 01 KIT. " +
+      "A table row is one product. Read its header to identify description, manufacturer, part number, model, quantity and unit columns. A sequence/serial/row-number column is not a quantity. Do not take the row number 1, 2, 3 as the requested quantity when a separate quantity column says 01 EACH or 01 KIT. Count the product rows in every table and return exactly that many items; trailing and bottom rows are the most commonly missed - re-check the bottom of each table before finishing. " +
       "Industrial spares may be identified by a genuine multi-segment manufacturer part number such as 2-3-0700-755 or 3-2350-122 even when the description is technical (CPU board, analogue I/O module, controller board, analyser, gas chromatograph component). Extract these as products. Never treat an RFQ number, tender number, purchase-order number, serial number or e-mail reference as a product or part number. " +
       "Keep the customer's quotation/bid deadline separate from the requested delivery date. When the source says 'submit bid on or before November 24, 2026', set responseDeadline to 2026-11-24 and responseDeadlineEvidence to the exact wording; deliveryDate must stay null unless a delivery date is separately stated. " +
       "For each item set sourceRef to 'Email body', '<filename> page N', '<filename> · <sheet> row N', or '<filename> image'. Record evidence for each field (description, quantity, unit, size, material, grade, pressureRating, schedule, standard, brand) with field, value, sourceRef and a short quote from the source. " +
@@ -1848,11 +1851,26 @@ export async function extractEnquiry(
   const parsedRows = parseModelItems(ai.data.items ?? []);
   const customerContext = mergeCustomerContext(ai.data.customerContext, deterministicContext);
   const sanitizedItems = sanitizeAiItems(parsedRows.items, customerContext);
-  const items = expandCombinedFasteners(withEvidence(dedupeExtractedItems(finalizeItems(sanitizedItems, options))));
+  const aiItems = expandCombinedFasteners(withEvidence(dedupeExtractedItems(finalizeItems(sanitizedItems, options))));
+  // Safety net: the deterministic parser may have found rows the model dropped.
+  // Append any rule-parsed item that is not already represented, so a missed
+  // row still reaches the enquiry instead of disappearing silently.
+  const uncoveredRuleItems = ruleItems.filter((ruleItem) =>
+    !aiItems.some((aiItem) => {
+      const partNumber = ruleItem.otherSpecs?.partNumber;
+      if (partNumber && aiItem.description.toLowerCase().includes(String(partNumber).toLowerCase())) {
+        return true;
+      }
+      return descriptionsOverlap(aiItem.description, ruleItem.description);
+    }),
+  );
+  const items = uncoveredRuleItems.length > 0
+    ? expandCombinedFasteners(dedupeExtractedItems([...aiItems, ...uncoveredRuleItems]))
+    : aiItems;
   const modelRowIssues = parsedRows.rejected;
   const resolvedDeadline = ai.data.responseDeadline || deadline?.iso || null;
   const resolvedDeadlineEvidence = ai.data.responseDeadlineEvidence ?? deadlineEvidence;
-  if (items.length === 0 && ruleItems.length > 0) {
+  if (aiItems.length === 0 && ruleItems.length > 0) {
     // A greeting or an unusual layout can make the model return an empty list.
     // Keep the deterministically parsed lines instead of showing an empty enquiry.
     const output: ExtractionOutput = {
