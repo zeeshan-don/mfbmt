@@ -13,6 +13,7 @@ import { readDemandTable } from "../intake/procurementTable";
 import { procurementUnit } from "../catalog/procurementUnits";
 import { industrialClarificationQuestion, INDUSTRIAL_SCHEMAS } from "../catalog/industrialSpec";
 import { isProcurementBlocking, resolveIndustrialSpecFromPackage } from "./procurementSufficiency";
+import { runSourcingForItem } from "../sourcing/engine";
 import {
   assertAllowedUpload,
   saveAttachmentForOrganization,
@@ -1137,6 +1138,7 @@ export async function extractEnquiryById(
 
   let sourcingSlots = limits.maxItemsPerEnquiry;
   let cappedItems = 0;
+  const toSource: string[] = [];
   for (const item of items) {
     const eligibility = supplierSearchEligibility(item);
     if (!autoSourcingBlocked && !packet.issues.length && eligibility.eligible && eligibility.status !== "UNCHECKED") {
@@ -1145,27 +1147,28 @@ export async function extractEnquiryById(
         continue;
       }
       sourcingSlots -= 1;
-      // Deep research is the normal automatic strategy: it searches every
-      // configured provider, expands directory listings into individual
-      // suppliers, investigates websites and catalogues, and qualifies product
-      // matches before anything is presented as an offer. QUICK remains an
-      // explicit lower-cost mode (and the fallback when web search is off,
-      // where only the internal supplier directory can be searched).
-      if (limits.sourcingMode === "QUICK" || !limits.webSearchEnabled) {
-        await enqueueJob({
-          type: JOB_TYPES.RUN_SOURCING,
-          payload: { enquiryItemId: item.id },
-          idempotencyKey: `sourcing:${item.id}`,
-        });
-      } else {
-        await enqueueJob({
-          type: JOB_TYPES.RUN_DEEP_RESEARCH,
-          payload: { enquiryItemId: item.id },
-          idempotencyKey: `deep-research:${item.id}`,
-          maxAttempts: 2,
-        });
-      }
+      toSource.push(item.id);
     }
+  }
+
+  // Run sourcing in parallel in-process (no job queue) so a 150-line enquiry
+  // does not wait for per-item queue slots. Bounded concurrency keeps the
+  // outbound search load sane.
+  if (toSource.length > 0) {
+    const concurrency = 6;
+    const queue = [...toSource];
+    const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+      while (queue.length > 0) {
+        const id = queue.shift();
+        if (!id) break;
+        try {
+          await runSourcingForItem(id, { discoveryOnly: false });
+        } catch (error) {
+          console.error("[enquiry] sourcing failed", { enquiryItemId: id, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+    });
+    await Promise.all(workers);
   }
   // Sourcing-cap overflow is informational; it is already visible on the enquiry
   // page, so we do not raise an alert for it.
