@@ -2,6 +2,7 @@ import { evaluateFastenerReadiness } from "../fasteners/requirements";
 import { parseFastenerSpecJson } from "../fasteners/spec";
 import { parseStringArray, parseJson } from "../json";
 import { procurementUnit } from "../catalog/procurementUnits";
+import { isProcurementBlocking, evaluateProcurementSufficiency } from "./procurementSufficiency";
 
 type ReviewLine = {
   description: string;
@@ -13,6 +14,8 @@ type ReviewLine = {
   retiredAt?: Date | null;
   extractedJson?: string | null;
   fastenerSpecJson?: string | null;
+  industrialSpecJson?: string | null;
+  packageEvidence?: string[];
 };
 
 export function procurementReadiness(line: ReviewLine) {
@@ -24,8 +27,31 @@ export function procurementReadiness(line: ReviewLine) {
   // a separate requirement for valves and flanges.
   if (/^(?:stainless steel |pipe )?fittings$/i.test(line.category ?? "")) advisory.add("pressure class");
   const unresolved = parseStringArray(line.missingFields);
+  // Procurement sufficiency: a missing field only blocks readiness when it is
+  // genuinely essential for a reliable procurement decision. Optional or
+  // derivable attributes are ignored here (see procurementSufficiency.ts).
+  const sufficiency = evaluateProcurementSufficiency(
+    {
+      description: line.description,
+      category: line.category,
+      quantity: line.quantity,
+      unit: line.unit,
+      missingFields: line.missingFields,
+      industrialSpecJson: line.industrialSpecJson,
+    },
+    { packageEvidence: line.packageEvidence },
+  );
+  const ignoredOptional = new Set(sufficiency.ignoredOptional.map((value) => value.toLowerCase()));
+  const foundInPackage = new Set(sufficiency.foundInPackage.map((item) => item.field.toLowerCase()));
+  const resolvedOnLine = new Set(sufficiency.resolvedOnLine.map((item) => item.field.toLowerCase()));
   for (const label of unresolved) {
-    if (!advisory.has(label.toLowerCase())) missing.set(label.toLowerCase(), label);
+    const normalized = label.toLowerCase();
+    if (advisory.has(normalized)) continue;
+    if (ignoredOptional.has(normalized)) continue;
+    if (foundInPackage.has(normalized)) continue;
+    if (resolvedOnLine.has(normalized)) continue;
+    if (!isProcurementBlocking(line.category, label)) continue;
+    missing.set(normalized, label);
   }
   for (const { label } of fastenerReadiness?.quoteMissing ?? []) missing.set(label.toLowerCase(), label);
   if (!line.description.trim()) missing.set("product identity", "Product identity");

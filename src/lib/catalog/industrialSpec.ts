@@ -395,7 +395,7 @@ export function extractIndustrialAttributesWithProvenance(
     ? undefined
     : (clean(input.grade) ??
       clean(other.grade) ??
-      text.match(/\b(?:uns\s*[a-z]\d{4,5}|wp[a-z]\b|wpl\d+\b|gr\.?\s*[0-9a-z.]+|astm\s*a\d+(?:\s*(?:gr\.?|grade)\s*[a-z0-9]+)?|a\d{3}\s*(?:gr\.?|grade)?\s*[a-z]?|a194\s*(?:gr\.?|grade)?\s*(?:2hm?|8m?|7|4))\b/i)?.[0]);
+      text.match(/\b(?:uns\s*[a-z]\d{4,5}|wp[a-z]\b|wpl\d+\b|gr(?:ade)?(?:\.\s*|\s+)(?:[a-z]{1,2}\d[0-9a-z.-]*|\d[0-9a-z.-]*|[a-z])|astm\s*a\d+(?:\s*(?:gr\.?|grade)\s*[a-z0-9]+)?|a\d{3}\s*(?:gr\.?|grade)?\s*[a-z]?|a194\s*(?:gr\.?|grade)?\s*(?:2hm?|8m?|7|4))\b/i)?.[0]);
   const pressure = isCleared("pressureClass") && isCleared("pressureRating")
     ? undefined
     : (clean(input.pressureRating) ??

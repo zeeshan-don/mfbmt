@@ -11,6 +11,8 @@ import { classifyProcurementPacket, correspondenceExtraction, extractProcurement
 import { activeProcurementLines, procurementReadiness, procurementSummary } from "./procurementReadiness";
 import { readDemandTable } from "../intake/procurementTable";
 import { procurementUnit } from "../catalog/procurementUnits";
+import { industrialClarificationQuestion, INDUSTRIAL_SCHEMAS } from "../catalog/industrialSpec";
+import { resolveIndustrialSpecFromPackage } from "./procurementSufficiency";
 import {
   assertAllowedUpload,
   saveAttachmentForOrganization,
@@ -736,6 +738,73 @@ export async function extractEnquiryById(
     });
   }
 
+  const packageEvidence: string[] = [];
+  if (email.body?.trim()) packageEvidence.push(`Email body:\n${email.body.slice(0, 20000)}`);
+  if (sourceMessage?.subject?.trim()) packageEvidence.push(`Email subject: ${sourceMessage.subject}`);
+  for (const doc of documents) {
+    if (doc.text?.trim()) packageEvidence.push(`Document ${doc.filename}:\n${doc.text.slice(0, 20000)}`);
+    for (const table of doc.tables ?? []) {
+      const rows = (table.rows ?? []).map((row) => (row.cells ?? []).join(" | ")).join("\n");
+      if (rows.trim()) {
+        packageEvidence.push(
+          `Table ${doc.filename}${table.sheet ? ` (${table.sheet})` : ""}:\n${(table.header ?? []).join(" | ")}\n${rows}`.slice(0, 20000),
+        );
+      }
+    }
+  }
+
+  // Package-level evidence resolution: when a product line is missing an
+  // attribute that is stated somewhere else in the enquiry package (another
+  // attachment, worksheet, drawing or forwarded email), connect it instead of
+  // leaving it as a clarification. Only attributes that are currently absent
+  // are filled, so the original extraction is never overwritten.
+  for (const item of extraction.items) {
+    const spec = item.industrialSpec;
+    if (!spec) continue;
+    const resolved = resolveIndustrialSpecFromPackage(
+      spec,
+      {
+        description: item.description,
+        size: item.size,
+        material: item.material,
+        grade: item.grade,
+        pressureRating: item.pressureRating,
+        schedule: item.schedule,
+        standard: item.standard,
+        brand: item.brand,
+        quantity: item.quantity,
+        unit: item.unit,
+        otherSpecs: item.otherSpecs ?? {},
+      },
+      packageEvidence,
+    );
+    if (resolved.filledKeys.length === 0) continue;
+
+    item.industrialSpec = resolved.spec;
+    const schema = INDUSTRIAL_SCHEMAS[resolved.spec.category] ?? [];
+    const filledLabels = new Set(
+      schema
+        .filter((attribute) => resolved.filledKeys.includes(attribute.key))
+        .map((attribute) => attribute.label.toLowerCase()),
+    );
+    item.missingFields = item.missingFields.filter((field) => !filledLabels.has(field.trim().toLowerCase()));
+    for (const key of resolved.filledKeys) {
+      const value = resolved.spec.attributes[key];
+      if (!value) continue;
+      // Only connect a package value when the line does not already state one.
+      if ((key === "material" || key === "bodyMaterial") && !item.material) item.material = value;
+      else if (key === "grade" && !item.grade) item.grade = value;
+      else if ((key === "nominalSize" || key === "size") && !item.size) item.size = value;
+      else if (key === "schedule" && !item.schedule) item.schedule = value;
+      else if (key === "standard" && !item.standard) item.standard = value;
+      else if ((key === "pressureClass" || key === "pressureRating") && !item.pressureRating) item.pressureRating = value;
+      else if ((key === "manufacturer" || key === "brand") && !item.brand) item.brand = value;
+    }
+    const question = industrialClarificationQuestion(resolved.spec, item.description);
+    if (question) item.clarificationQuestion = question;
+    else if (item.missingFields.length === 0) item.clarificationQuestion = null;
+  }
+
   const persisted = await db.$transaction(async (tx) => {
     // A write to the tenant-scoped parent locks this enquiry before reading or
     // assigning line numbers. Both normal retries and forced reads use this lock.
@@ -791,6 +860,9 @@ export async function extractEnquiryById(
       const missingFields = procurementReadiness({
         description: item.description, quantity: item.quantity, unit: procurementUnit(item.unit),
         missingFields: stringifyJson(item.missingFields),
+        category: item.category,
+        industrialSpecJson: item.industrialSpec ? stringifyJson(item.industrialSpec) : null,
+        packageEvidence,
       }).missingFields;
       const data = {
         description: item.description,

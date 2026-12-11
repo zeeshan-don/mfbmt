@@ -130,7 +130,7 @@ describe.skipIf(process.env.SKIP_TEST_DB === "1")("OGS packet persistence and re
       expect(first).toMatchObject({ quantity: 6, unit: null, size: "4in" });
       expect(procurementReadiness(first)).toMatchObject({ canRequest: false, reasons: expect.arrayContaining(["missing:unit"]) });
       expect(procurementReadiness(active[2]).reasons).toContain("missing:quantity");
-      expect(procurementSummary(active)).toMatchObject({ total: 19, needsClarification: 19, missingCritical: 19, readyForRfq: 0 });
+      expect(procurementSummary(active)).toMatchObject({ total: 19, needsClarification: 18, missingCritical: 18, readyForRfq: 1 });
       const supplier = await db.supplier.create({ data: { name: `Fixture supplier ${randomUUID()}`, email: "fixture-supplier@example.test" } });
       expect(await createDraftSupplierQuoteRequest({ supplierId: supplier.id, enquiryItemId: first.id, userId: "unused", actorLabel: "fixture" })).toMatchObject({ ok: false });
       expect(await runSourcingForItem(first.id)).toMatchObject({ status: "SKIPPED" });
