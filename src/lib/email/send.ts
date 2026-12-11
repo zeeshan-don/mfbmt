@@ -182,32 +182,37 @@ export async function sendEmail(input: {
     }
     const token = await getAccessToken("microsoft");
     if (!token) return { ok: false, error: "Microsoft 365 needs to be reconnected in Settings." };
+
+    // Send as MIME (base64-encoded RFC 822) instead of JSON. The JSON path
+    // caps internetMessageHeaders at 5 entries, which Microsoft rejects with
+    // "Maximum number of headers in one message should be less than or equal
+    // to 5". MIME carries In-Reply-To/References (and any other headers)
+    // inside the message body and is not subject to that cap.
+    const mime = buildMime({
+      from: fromAddress,
+      to: input.to,
+      subject: input.subject,
+      text: input.text,
+      attachments: input.attachments ?? [],
+      inReplyTo: input.inReplyTo,
+      references: input.references,
+    });
+    const base64Mime = Buffer.from(mime).toString("base64");
     const response = await fetch("https://graph.microsoft.com/v1.0/me/sendMail", {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        message: {
-          subject: input.subject,
-          body: { contentType: "Text", content: input.text },
-          toRecipients: [{ emailAddress: { address: input.to } }],
-          internetMessageHeaders: [
-            ...(input.inReplyTo ? [{ name: "In-Reply-To", value: input.inReplyTo }] : []),
-            ...(input.references ? [{ name: "References", value: input.references }] : []),
-          ],
-          attachments: (input.attachments ?? []).map((attachment) => ({
-            "@odata.type": "#microsoft.graph.fileAttachment",
-            name: attachment.filename,
-            contentType: attachment.contentType,
-            contentBytes: attachment.content.toString("base64"),
-          })),
-        },
-        saveToSentItems: true,
-      }),
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "text/plain" },
+      body: base64Mime,
     });
     if (!response.ok) {
-      const detail = (await response.json().catch(() => ({}))) as { error?: { message?: string } };
+      const detail = (await response.text().catch(() => ""));
+      let message = detail;
+      try {
+        const parsed = JSON.parse(detail) as { error?: { message?: string } };
+        if (parsed?.error?.message) message = parsed.error.message;
+      } catch {
+        // body was not JSON; keep raw text
+      }
       if (response.status === 401 || response.status === 403) {
-        // The token is the authority on the granted permission, not our config.
         await saveIntegration({
           key: "MICROSOFT365",
           config: { sendingEnabled: false },
@@ -220,7 +225,7 @@ export async function sendEmail(input: {
       }
       return {
         ok: false,
-        error: detail.error?.message ?? `Microsoft Graph returned HTTP ${response.status}.`,
+        error: message || `Microsoft Graph returned HTTP ${response.status}.`,
         uncertain: response.status >= 500 || response.status === 408,
       };
     }
