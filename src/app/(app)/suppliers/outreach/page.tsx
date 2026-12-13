@@ -4,8 +4,11 @@ import { requireOwner } from "@/lib/auth";
 import { formatDateTime, formatMoney, truncate } from "@/lib/format";
 import { parseJson } from "@/lib/json";
 import { supplierDailyUsage } from "@/lib/suppliers/sendGuard";
-import { Badge, Button, Card, CardHeader, EmptyState, Notice, PageHeader } from "@/components/ui";
+import { Badge, Button, ButtonLink, EmptyState, Notice } from "@/components/ui";
 import { approveSupplierDraftsAction } from "@/app/actions/supplierOutreach";
+import { PendingSubmitButton } from "@/components/pending-submit-button";
+import { Send } from "lucide-react";
+import { AgentQueue, AgentWorkspace } from "@/components/agent-workspace";
 
 export const dynamic = "force-dynamic";
 
@@ -16,10 +19,11 @@ export default async function SupplierOutreachPage({
 }) {
   const user = await requireOwner();
   const tz = user.organizationTimezone;
+  const organizationId = user.organizationId;
   const flags = await searchParams;
   const [drafts, usage] = await Promise.all([
     db.supplierQuote.findMany({
-      where: { status: "DRAFT" },
+      where: { status: "DRAFT", organizationId },
       orderBy: { createdAt: "desc" },
       take: 100,
       include: {
@@ -32,27 +36,26 @@ export default async function SupplierOutreachPage({
   ]);
 
   return (
-    <div className="space-y-5">
-      <PageHeader
-        eyebrow="Supplier outreach"
-        title="Draft RFQ queue"
-        description="Supplier requests discovered during sourcing wait here. Nothing is transmitted until you approve the selected drafts."
-        actions={<Link href="/suppliers" className="text-xs text-accent hover:underline">Back to suppliers</Link>}
-      />
+    <AgentWorkspace
+      title="RFQ Sending Agent"
+      description="Review prepared supplier requests and select which messages to approve and send."
+      icon={Send}
+      metrics={[
+        { label: "Drafts shown", value: drafts.length, emphasis: true },
+        { label: "Sent today", value: usage.sentToday },
+        { label: "Daily send cap", value: usage.dailyLimit },
+      ]}
+      actions={<ButtonLink href="/suppliers">Back to suppliers</ButtonLink>}
+    >
 
       {flags.error ? <Notice tone="danger" title="Some drafts were not sent">{flags.error}</Notice> : null}
       {flags.sent ? <Notice tone="ok">{flags.sent} RFQ(s) sent. Replies will be matched to their reference automatically.</Notice> : null}
 
       <Notice tone="info" title="Approval is recorded for every message">
-        One click records a durable owner approval for each selected RFQ, then uses the same guarded sender as a single request.
-        Do-not-contact, bounced and excluded suppliers are refused, and the daily cap is enforced.
+        Each selected message gets an approval record. The sender checks supplier contact restrictions, bounced addresses, and the daily limit.
       </Notice>
 
-      <Card>
-        <CardHeader
-          title="Waiting to send"
-          description={`${drafts.length} draft(s) · ${usage.sentToday} of ${usage.dailyLimit} supplier messages sent today.`}
-        />
+      <AgentQueue id="outreach-queue" title="Waiting to send" count={drafts.length}>
         {drafts.length === 0 ? (
           <EmptyState
             title="No drafted RFQs"
@@ -69,18 +72,18 @@ export default async function SupplierOutreachPage({
               const qualityErrors = (quality.findings ?? []).filter((finding) => finding.severity === "error");
               const disabled = blocked || qualityErrors.length > 0;
               return (
-                <label key={draft.id} className="flex cursor-pointer gap-3 px-4 py-3 hover:bg-elevated/50">
+                <label key={draft.id} className="flex cursor-pointer gap-4 px-5 py-4 hover:bg-elevated/50 sm:px-6">
                   <input
                     type="checkbox"
                     name="quoteIds"
                     value={draft.id}
                     disabled={disabled}
                     defaultChecked={!disabled}
-                    className="mt-1 h-4 w-4 shrink-0"
+                    className="mt-1 h-4 w-4 shrink-0 accent-accent"
                   />
                   <span className="min-w-0 flex-1">
                     <span className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-medium text-ink">{draft.supplier.name}</span>
+                      <span className="text-[15px] font-semibold text-ink">{draft.supplier.name}</span>
                       <Badge tone={blocked ? "danger" : draft.supplier.identityStatus === "VERIFIED" ? "ok" : "warn"}>
                         {blocked ? "blocked" : draft.supplier.identityStatus.replaceAll("_", " ").toLowerCase()}
                       </Badge>
@@ -107,7 +110,7 @@ export default async function SupplierOutreachPage({
                     {draft.lastError ? <span className="mt-1 block text-[11px] text-danger">{draft.lastError}</span> : null}
                     <Link
                       href={`/suppliers/outreach/${draft.id}`}
-                      className="mt-1 inline-block text-[11px] text-accent hover:underline"
+                      className="mt-2 inline-flex text-xs font-medium text-accent hover:underline"
                     >
                       Inspect and edit this message
                     </Link>
@@ -120,15 +123,15 @@ export default async function SupplierOutreachPage({
                 </label>
               );
             })}
-            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-elevated px-5 py-4 sm:px-6">
               <p className="text-[11px] text-muted">
                 Approval applies only to the selected drafts. It does not approve a supplier price or place a purchase order.
               </p>
-              <Button variant="primary">Approve &amp; send selected</Button>
+              <PendingSubmitButton variant="primary" pendingLabel="Sending…">Approve &amp; send selected</PendingSubmitButton>
             </div>
           </form>
         )}
-      </Card>
-    </div>
+      </AgentQueue>
+    </AgentWorkspace>
   );
 }

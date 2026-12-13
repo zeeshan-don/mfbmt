@@ -26,6 +26,7 @@ import {
   togglePricingRuleAction,
   deletePricingRuleAction,
   saveLimitsAction,
+  saveProcurementAutomationAction,
   saveResearchBudgetPolicyAction,
   saveProviderRateCardAction,
   toggleProviderRateCardAction,
@@ -37,6 +38,8 @@ import { storageDriver } from "@/lib/storage";
 import { getOrgLimits } from "@/lib/limits";
 import { BILLABLE_SERVICES, BILLING_UNITS } from "@/lib/sourcing/research/costs";
 import { ProfilesSection, type SavedProfile } from "@/components/profiles-section";
+import { getProcurementAutomationPolicy } from "@/lib/procurement/automation";
+import { ForwardingCredentialManager } from "@/components/forwarding-credential";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -95,6 +98,7 @@ export default async function SettingsPage({
     rateCards,
     profiles,
     customers,
+    automationPolicy,
   ] = await Promise.all([
       db.integration.findMany(),
       db.excludedContact.findMany({ orderBy: { createdAt: "desc" } }),
@@ -110,18 +114,31 @@ export default async function SettingsPage({
       db.providerRateCard.findMany({ orderBy: [{ active: "desc" }, { effectiveAt: "desc" }] }),
       db.savedProfile.findMany({ where: { organizationId: orgId }, orderBy: { createdAt: "desc" } }),
       db.customer.findMany({ where: { organizationId: orgId }, orderBy: { name: "asc" } }),
+      getProcurementAutomationPolicy(orgId),
         ]);
 
   // Text and image reading are separate capabilities. A stored text completion
   // must not be shown as proof that the model can read a photographed RFQ.
   const waSignup = whatsAppSignupConfig();
   const byKey = new Map(integrations.map((row) => [row.key, row]));
+  const forwardingIntegration = byKey.get("EMAIL_FORWARDING");
   const microsoftState = microsoftConnectionState(microsoft?.configJson, microsoft?.status);
   const microsoftSyncState = emailSyncState(microsoft?.configJson ?? null);
   const emailState = emailSyncState(
     gmail?.status === "CONNECTED" ? gmail.configJson : (microsoft?.configJson ?? gmail?.configJson ?? null),
   );
-  const connectedMailbox = gmail?.status === "CONNECTED" ? "Gmail" : microsoft?.status === "CONNECTED" ? "Microsoft 365" : null;
+  const connectedMailbox = gmail?.status === "CONNECTED" ? "Gmail" : microsoft?.status === "CONNECTED" ? "Microsoft 365" : byKey.get("ZOHO_MAIL")?.status === "CONNECTED" ? "Zoho Mail" : null;
+  const connectedAccount =
+    gmail?.status === "CONNECTED"
+      ? gmail.accountLabel
+      : microsoft?.status === "CONNECTED"
+        ? microsoft.accountLabel
+        : byKey.get("ZOHO_MAIL")?.status === "CONNECTED"
+          ? byKey.get("ZOHO_MAIL")?.accountLabel
+          : null;
+  const supplierSendAddress = org?.email || env.COMPANY_EMAIL_FROM || connectedAccount || null;
+  const supplierSendingReady =
+    Boolean(connectedMailbox) && (connectedMailbox !== "Microsoft 365" || microsoftState.sendingEnabled);
 
   // Actual mailbox outcomes for this company, not a hard-coded success state.
   const [emailMessageCount, emailEnquiries, emailSupplierReplies, emailIgnored, attachmentsReview] = await Promise.all([
@@ -595,6 +612,191 @@ export default async function SettingsPage({
             </div>
           </Card>
         </div>
+      </section>
+
+      <section id="procurement" className="space-y-3">
+        <h2 className="text-sm font-semibold text-ink">Procurement setup</h2>
+        <p className="text-xs text-muted">
+          This section shows how the Orchestrator contacts suppliers and which procurement actions may run without a
+          click. It reuses the company mailbox and the procurement automation policy.
+        </p>
+
+        <div className="grid gap-3 lg:grid-cols-2">
+          <Card>
+            <CardHeader title="Company mailbox and sender" description="Supplier email is read and sent through this mailbox." />
+            <div className="grid gap-2 px-4 py-3 text-xs text-soft sm:grid-cols-2">
+              <p>
+                <span className="text-muted">Connected mailbox:</span> {connectedMailbox ?? "Not connected"}
+              </p>
+              <p>
+                <span className="text-muted">Mailbox address:</span> {connectedAccount ?? "Not known"}
+              </p>
+              <p>
+                <span className="text-muted">Supplier emails send from:</span> {supplierSendAddress ?? "Not set"}
+              </p>
+              <p>
+                <span className="text-muted">Sending status:</span>{" "}
+                <Badge tone={supplierSendingReady ? "ok" : "warn"}>
+                  {supplierSendingReady ? "Ready to send" : "Not ready to send"}
+                </Badge>
+              </p>
+            </div>
+          </Card>
+
+          <Card>
+            <CardHeader title="What still needs setup" description="Plain checks before the first supplier message." />
+            <ul className="space-y-2 px-4 py-3 text-xs text-soft">
+              <li className="flex items-start gap-2">
+                <Badge tone={connectedMailbox ? "ok" : "warn"}>{connectedMailbox ? "Done" : "Needed"}</Badge>
+                <span>
+                  {connectedMailbox
+                    ? `A company mailbox is connected (${connectedMailbox}).`
+                    : "Connect a company mailbox in Email intake above."}
+                </span>
+              </li>
+              <li className="flex items-start gap-2">
+                <Badge tone={supplierSendAddress ? "ok" : "warn"}>{supplierSendAddress ? "Done" : "Needed"}</Badge>
+                <span>
+                  {supplierSendAddress
+                    ? `Supplier emails will show ${supplierSendAddress} as the sender.`
+                    : "Add the company email address in Company details, or set COMPANY_EMAIL_FROM."}
+                </span>
+              </li>
+              <li className="flex items-start gap-2">
+                <Badge tone={supplierSendingReady ? "ok" : "warn"}>{supplierSendingReady ? "Done" : "Needed"}</Badge>
+                <span>
+                  {supplierSendingReady
+                    ? "Supplier sending is ready. Each message still needs approval unless policy allows it."
+                    : connectedMailbox === "Microsoft 365"
+                      ? "Turn on email sending for Microsoft 365. Supplier messages can be prepared but not sent until then."
+                      : "Connect a mailbox above before supplier email can be sent."}
+                </span>
+              </li>
+              <li className="flex items-start gap-2">
+                <Badge tone={automationPolicy.autoCounteroffer ? "ok" : "neutral"}>
+                  {automationPolicy.autoCounteroffer ? "On" : "Off"}
+                </Badge>
+                <span>
+                  {automationPolicy.autoCounteroffer
+                    ? `One counteroffer is sent automatically with a ${automationPolicy.counterofferDiscountPct}% discount target.`
+                    : "Automatic counteroffers are off. You approve each counteroffer."}
+                </span>
+              </li>
+              <li className="flex items-start gap-2">
+                <Badge tone={automationPolicy.autoIndependentOutreach ? "ok" : "neutral"}>
+                  {automationPolicy.autoIndependentOutreach ? "On" : "Off"}
+                </Badge>
+                <span>
+                  {automationPolicy.autoIndependentOutreach
+                    ? `Independent price checks are sent automatically to up to ${automationPolicy.maxIndependentSuppliers} supplier(s).`
+                    : "Independent price checks are prepared but not sent automatically."}
+                </span>
+              </li>
+              <li className="flex items-start gap-2">
+                <Badge tone={automationPolicy.autoVerbalConfirmation ? "ok" : "neutral"}>
+                  {automationPolicy.autoVerbalConfirmation ? "On" : "Off"}
+                </Badge>
+                <span>
+                  {automationPolicy.autoVerbalConfirmation
+                    ? "A written confirmation request is sent automatically after a verbal deal is recorded."
+                    : "Written confirmation requests are prepared but you send each one."}
+                </span>
+              </li>
+            </ul>
+          </Card>
+        </div>
+
+        <Card>
+          <CardHeader title="Forwarding credential" description="Owner-only credential for forwarding buyer or supplier email into this workspace." />
+          <div className="grid gap-2 px-4 py-3 text-xs text-soft sm:grid-cols-2">
+            <p>
+              <span className="text-muted">Status:</span>{" "}
+              <Badge tone={statusTone(forwardingIntegration?.status ?? "NOT_CONFIGURED")}>
+                {INTEGRATION_STATUS_LABELS[forwardingIntegration?.status ?? "NOT_CONFIGURED"] ?? forwardingIntegration?.status ?? "Not configured"}
+              </Badge>
+            </p>
+            <p>
+              <span className="text-muted">Stored secret:</span>{" "}
+              {forwardingIntegration?.status === "CONNECTED" ? "Configured (value hidden)" : "None"}
+            </p>
+          </div>
+          <ForwardingCredentialManager status={forwardingIntegration?.status ?? "NOT_CONFIGURED"} />
+          <p className="px-4 pb-3 text-[11px] text-muted">
+            The new value is shown once in this browser. It is not placed in the address bar or logs. Rotation immediately invalidates the previous value.
+          </p>
+        </Card>
+
+        <Card>
+          <CardHeader
+            title="Automatic actions"
+            description="These settings use the existing procurement policy. Approval is still required for anything not listed here."
+          />
+          <form action={saveProcurementAutomationAction} className="grid gap-4 px-4 py-4 sm:grid-cols-2">
+            <label className="flex items-start gap-2.5 rounded-lg border border-line bg-elevated px-3 py-3 text-xs leading-relaxed text-soft">
+              <input
+                type="checkbox"
+                name="autoCounteroffer"
+                defaultChecked={automationPolicy.autoCounteroffer}
+                className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
+              />
+              <span>
+                <span className="block font-semibold text-ink">Send one counteroffer automatically</span>
+                The counteroffer uses the discount target below and stays in the supplier thread.
+              </span>
+            </label>
+            <label className="block text-xs text-soft">
+              Counteroffer discount target (%)
+              <input
+                name="counterofferDiscountPct"
+                type="number"
+                min={0}
+                max={30}
+                defaultValue={automationPolicy.counterofferDiscountPct}
+                className={`${inputClass} mt-1 tabular`}
+              />
+            </label>
+            <label className="flex items-start gap-2.5 rounded-lg border border-line bg-elevated px-3 py-3 text-xs leading-relaxed text-soft">
+              <input
+                type="checkbox"
+                name="autoIndependentOutreach"
+                defaultChecked={automationPolicy.autoIndependentOutreach}
+                className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
+              />
+              <span>
+                <span className="block font-semibold text-ink">Send independent price checks automatically</span>
+                Ask other verified suppliers for a comparable price without a click.
+              </span>
+            </label>
+            <label className="block text-xs text-soft">
+              Maximum independent suppliers
+              <input
+                name="maxIndependentSuppliers"
+                type="number"
+                min={1}
+                max={5}
+                defaultValue={automationPolicy.maxIndependentSuppliers}
+                className={`${inputClass} mt-1 tabular`}
+              />
+            </label>
+            <label className="flex items-start gap-2.5 rounded-lg border border-line bg-elevated px-3 py-3 text-xs leading-relaxed text-soft sm:col-span-2">
+              <input
+                type="checkbox"
+                name="autoVerbalConfirmation"
+                defaultChecked={automationPolicy.autoVerbalConfirmation}
+                className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
+              />
+              <span>
+                <span className="block font-semibold text-ink">Request written confirmation automatically</span>
+                After a verbal deal is recorded, ask the verified supplier to confirm the terms in writing.
+              </span>
+            </label>
+            <div className="sm:col-span-2">
+              <Button size="sm" variant="primary">
+                Save procurement setup
+              </Button>
+            </div>
+          </form>
+        </Card>
       </section>
 
       <section id="integrations" className="space-y-3">

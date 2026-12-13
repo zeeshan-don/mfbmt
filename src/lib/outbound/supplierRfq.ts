@@ -545,6 +545,7 @@ export async function reviewSupplierRfqWithAi(input: {
     {
       system:
         "You review a supplier-facing request for quotation from a procurement company. Judge only the text supplied. " +
+        "The opaque RFQ-XXXX correlation token in the subject and body is intentional and must not be flagged as an internal identifier. " +
         "Flag, as errors: internal catalogue or sourcing wording, duplicated product lines, repeated links, dangling specification fragments, empty specification labels, malformed units, missing quantities, contradictory specifications, internal identifiers and unsupported technical claims. " +
         "In a metric fastener designation such as M10 x 1.5 x 30 mm, M10 is the thread diameter, 1.5 is the pitch and 30 mm is the length. Compare like dimensions. " +
         "Flag as warnings: unprofessional or excessively verbose wording and missing clarification questions. " +
@@ -552,8 +553,8 @@ export async function reviewSupplierRfqWithAi(input: {
         'Reply with JSON only: {"findings":[{"severity":"error"|"warning","code":string,"message":string,"itemIndex":number?}],"summary":string}. ' +
         DATA_ONLY_RULE,
       user:
-        `<subject>${input.subject.slice(0, 300)}</subject>\n` +
-        `<body>\n${input.body.slice(0, 6000)}\n</body>\n` +
+        `<subject>${input.subject.replace(/\[RFQ-[A-Z0-9]+\]/gi, "[RFQ reference]").slice(0, 300)}</subject>\n` +
+        `<body>\n${input.body.replace(/Reference: RFQ-[A-Z0-9]+/gi, "Reference: [RFQ reference]").slice(0, 6000)}\n</body>\n` +
         `<structured_items>\n${JSON.stringify(
           input.items.slice(0, 12).map((item) => ({
             description: item.description,

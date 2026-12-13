@@ -18,11 +18,12 @@ export default async function SupplierDraftReviewPage({
 }) {
   const user = await requireOwner();
   const tz = user.organizationTimezone;
+  const organizationId = user.organizationId;
   const { id } = await params;
   const flags = await searchParams;
 
   const quote = await db.supplierQuote.findFirst({
-    where: { id, status: "DRAFT" },
+    where: { id, status: "DRAFT", organizationId },
     include: {
       supplier: true,
       items: true,

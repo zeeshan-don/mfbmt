@@ -52,6 +52,7 @@ const LABELS: Record<IntegrationKey, string> = {
   OCR: "Document text reading (OCR)",
   STORAGE: "File storage",
   EXCHANGE_RATE: "Currency rates",
+  EMAIL_FORWARDING: "Email forwarding credential",
 };
 
 function configuredState(key: IntegrationKey): { configured: boolean; detail: string; remediation: string | null } {

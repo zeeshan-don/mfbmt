@@ -43,6 +43,8 @@ import type { PacketItem, classifyProcurementPacket } from "@/lib/intake/procure
 import { formatDate, formatDateTime, formatMoney, formatQty, timeAgo, truncate } from "@/lib/format";
 
 import { Badge, Button, ButtonLink, Card, CardHeader, EmptyState, Notice, PageHeader, statusTone, inputClass } from "@/components/ui";
+import { ProcurementReview } from "@/components/procurement-review";
+import { supplierReplyEvidenceId } from "@/lib/procurement/evidence";
 
 import {
 
@@ -120,7 +122,7 @@ export default async function EnquiryDetailPage({
 
   const storedEnquiry = await db.enquiry.findUnique({
 
-    where: { id },
+    where: { id, organizationId: user.organizationId },
 
     include: {
 
@@ -164,6 +166,53 @@ export default async function EnquiryDetailPage({
     include: { message: { select: { body: true, channel: true, receivedAt: true, subject: true, fromAddress: true } }, product: { select: { sku: true, name: true } } },
     orderBy: { createdAt: "desc" },
   });
+
+  const reviewScope = { enquiryId: enquiry.id, organizationId: user.organizationId };
+  const [buyerOffers, priceComparisons, decisionPackages] = canViewCosts
+    ? await Promise.all([
+      db.buyerOffer.findMany({ where: reviewScope, orderBy: { createdAt: "desc" } }),
+      db.priceComparison.findMany({
+        where: reviewScope,
+        orderBy: { createdAt: "desc" },
+        include: { findings: { where: { organizationId: user.organizationId } } },
+      }),
+      db.decisionPackage.findMany({ where: reviewScope, orderBy: { createdAt: "desc" } }),
+    ])
+    : [[], [], []] as const;
+
+  const comparedOfferIds = priceComparisons.flatMap((comparison) =>
+    comparison.independentOfferId ? [comparison.independentOfferId] : [],
+  );
+  const independentOffers = canViewCosts ? await db.supplierOffer.findMany({
+    where: {
+      organizationId: user.organizationId,
+      enquiryItem: reviewScope,
+      ...(comparedOfferIds.length
+        ? { id: { in: comparedOfferIds } }
+        : { sourceType: "SUPPLIER_QUOTE", offerSource: { in: ["INDEPENDENT", "NEGOTIATED"] } }),
+    },
+    orderBy: { createdAt: "desc" },
+  }) : [];
+  const replyIds = independentOffers.flatMap((offer) => {
+    const replyId = supplierReplyEvidenceId(offer);
+    return replyId ? [replyId] : [];
+  });
+  const supplierReplies = replyIds.length ? await db.supplierEmailReply.findMany({
+    where: {
+      id: { in: replyIds },
+      organizationId: user.organizationId,
+      supplierQuote: { enquiryItem: reviewScope },
+    },
+    select: {
+      id: true,
+      subject: true,
+      fromAddress: true,
+      bodySummary: true,
+      receivedAt: true,
+      attachments: { where: { organizationId: user.organizationId }, select: { id: true, filename: true } },
+    },
+    orderBy: { receivedAt: "desc" },
+  }) : [];
 
   const documentPackage = enquiry.attachments.length
 
@@ -318,6 +367,18 @@ export default async function EnquiryDetailPage({
       />
 
 
+
+      {canViewCosts ? (
+        <ProcurementReview
+          timeZone={tz}
+          buyerOffers={buyerOffers}
+          comparisons={priceComparisons}
+          independentOffers={independentOffers}
+          packages={decisionPackages}
+          requestFiles={enquiry.attachments.filter((attachment) => attachment.organizationId === user.organizationId)}
+          supplierReplies={supplierReplies}
+        />
+      ) : null}
 
       {flags.error ? (
 
@@ -761,7 +822,7 @@ export default async function EnquiryDetailPage({
 
       <div className="grid gap-5 lg:grid-cols-3">
 
-        <div className="space-y-4 lg:col-span-2">
+        <div className="min-w-0 space-y-4 lg:col-span-2">
 
           <div className="flex items-center justify-between">
 

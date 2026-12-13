@@ -96,6 +96,10 @@ model Organization {
   providerRateCards        ProviderRateCard[]
   researchCostReservations ResearchCostReservation[]
   supplierOffers           SupplierOffer[]
+  buyerOffers              BuyerOffer[]
+  priceComparisons         PriceComparison[]
+  commercialFindings       CommercialFinding[]
+  decisionPackages         DecisionPackage[]
   supplierQuotes           SupplierQuote[]
   supplierQuoteItems       SupplierQuoteItem[]
   approvals                Approval[]
@@ -146,6 +150,7 @@ model Organization {
   savedProfiles              SavedProfile[]
   specFieldHistories         SpecFieldHistory[]
   dismissedWorkItems         DismissedWorkItem[]
+  procurementEmailMessages   ProcurementEmailMessage[]
 
   @@index([status])
 }
@@ -175,6 +180,8 @@ model User {
   sessions               Session[]
   mfaChallenges          MfaChallenge[]
   approvals              Approval[]          @relation("ApprovalDecider")
+  findingDecisions       CommercialFinding[] @relation("FindingDecider")
+  decisionPackages       DecisionPackage[]   @relation("DecisionMaker")
   approvedQuotes         CustomerQuotation[] @relation("QuoteApprover")
   pricingExceptions      CustomerQuotation[] @relation("PricingExceptionApprover")
   auditLogs              AuditLog[]
@@ -508,6 +515,9 @@ model Enquiry {
   documentPackages           DocumentPackage[]
   approvals                  Approval[]
   quotations                 CustomerQuotation[]
+  buyerOffers                BuyerOffer[]
+  priceComparisons           PriceComparison[]
+  decisionPackages           DecisionPackage[]
   researchRuns               ResearchRun[]
   Message                    Message?
 
@@ -1030,6 +1040,7 @@ model Supplier {
   contacts            SupplierContact[]
   products            SupplierProduct[]
   offers              SupplierOffer[]
+  buyerOffers         BuyerOffer[]
   quotes              SupplierQuote[]
   researchCandidates  ResearchCandidate[]
   emailReplies        SupplierEmailReply[]
@@ -1235,6 +1246,10 @@ model SupplierOffer {
   // Actual quantity MFBMT would have to buy (MOQ applied), disclosed to the owner.
   procurementQuantity Float?
   isDemo              Boolean                 @default(false)
+  offerSource         String                  @default("INDEPENDENT") // BUYER | INDEPENDENT | PUBLIC | NEGOTIATED | VERBAL
+  version             Int                     @default(1)
+  parentOfferId       String?
+  awaitingConfirmation Boolean                @default(false)
   createdAt           DateTime                @default(now())
   updatedAt           DateTime                @updatedAt
   quoteItemId         String?                 @unique
@@ -1248,6 +1263,14 @@ model SupplierOffer {
 
 model SupplierQuote {
   id                String               @id @default(cuid())
+  kind              String               @default("RFQ") // RFQ | NEGOTIATION_COUNTEROFFER
+  sourceQuoteId     String?
+  sourceQuote       SupplierQuote?       @relation("NegotiationSource", fields: [sourceQuoteId], references: [id], onDelete: SetNull)
+  negotiationRounds SupplierQuote[]      @relation("NegotiationSource")
+  sourceOfferId     String?
+  concessionJson    String?
+  requestedTermsJson String?
+  roundNumber       Int                  @default(1)
   organizationId    String               @default("__unset__")
   organization      Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   supplierId        String
@@ -2657,4 +2680,139 @@ model AssistantJobWatch {
   @@index([organizationId, jobId, status])
   @@index([organizationId, userId, status])
   @@index([organizationId])
+}
+
+model BuyerOffer {
+  id             String       @id @default(cuid())
+  organizationId String       @default("__unset__")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryId      String
+  enquiry        Enquiry      @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  enquiryItemId  String?
+  supplierId     String?
+  supplier       Supplier?    @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  supplierName   String
+  scope          String?
+  quantity       Float?
+  quantityUnit   String?
+  price          Float?
+  currency       String?
+  termsJson      String       @default("{}")
+  evidenceJson   String       @default("{}")
+  source         String       @default("BUYER") // BUYER | VERBAL | UPLOAD | EMAIL
+  status         String       @default("RECORDED") // RECORDED | AWAITING_CONFIRMATION | CONFIRMED | SUPERSEDED
+  awaitingConfirmation Boolean @default(false)
+  version        Int          @default(1)
+  parentOfferId  String?
+  parentOffer    BuyerOffer?  @relation("BuyerOfferVersions", fields: [parentOfferId], references: [id])
+  revisions      BuyerOffer[] @relation("BuyerOfferVersions")
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@index([organizationId, enquiryId])
+  @@index([enquiryItemId])
+}
+
+model PriceComparison {
+  id                  String       @id @default(cuid())
+  organizationId      String       @default("__unset__")
+  organization        Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryId           String
+  enquiry             Enquiry      @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  enquiryItemId       String?
+  buyerOfferId        String?
+  independentOfferId  String?
+  status              String       @default("PENDING") // PENDING | COMPARABLE | NOT_COMPARABLE | INSUFFICIENT
+  differenceJson      String       @default("{}")
+  missingJson         String       @default("[]")
+  differencesJson     String       @default("[]")
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+  findings            CommercialFinding[]
+  decisionPackages    DecisionPackage[]
+
+  @@index([organizationId, enquiryId])
+}
+
+model CommercialFinding {
+  id             String          @id @default(cuid())
+  organizationId String          @default("__unset__")
+  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  comparisonId   String
+  comparison     PriceComparison @relation(fields: [comparisonId], references: [id], onDelete: Cascade)
+  rule           String
+  difference     Float?
+  currency       String?
+  status         String          @default("OPEN") // OPEN | CLARIFICATION_REQUESTED | DISMISSED | ESCALATED | RESOLVED
+  reason         String?
+  decidedById    String?
+  decidedBy      User?           @relation("FindingDecider", fields: [decidedById], references: [id])
+  decidedAt      DateTime?
+  evidenceJson   String          @default("{}")
+  createdAt      DateTime        @default(now())
+
+  @@index([organizationId, comparisonId])
+  @@index([status])
+}
+
+model DecisionPackage {
+  id             String          @id @default(cuid())
+  organizationId String          @default("__unset__")
+  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryId      String
+  enquiry        Enquiry         @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  comparisonId   String?
+  comparison     PriceComparison? @relation(fields: [comparisonId], references: [id], onDelete: SetNull)
+  status         String          @default("PENDING") // PENDING | APPROVED | REJECTED | CLARIFICATION_REQUESTED | STALE
+  snapshotJson   String          @default("{}")
+  decidedById    String?
+  decidedBy      User?           @relation("DecisionMaker", fields: [decidedById], references: [id])
+  decidedAt      DateTime?
+  decisionReason String?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  @@index([organizationId, enquiryId])
+  @@index([status])
+}
+
+/// One captured buyer or supplier email. It is the idempotency and audit record
+/// for the purchase email workflow. Provider message ids are unique per tenant,
+/// so a mailbox replay cannot start the same purchase twice.
+model ProcurementEmailMessage {
+  id                String       @id @default(cuid())
+  organizationId    String       @default("__unset__")
+  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  provider          String // GMAIL | MICROSOFT365 | ZOHO_MAIL | APPROVED_COPY
+  externalMessageId String
+  direction         String // OUTBOUND | INBOUND
+  fromAddress       String
+  fromName          String?
+  toAddress         String
+  subject           String?
+  bodySummary       String?
+  bodyHash          String?
+  providerThreadId  String?
+  internetMessageId String?
+  inReplyTo         String?
+  referencesHeader  String?
+  enquiryId         String?
+  enquiryItemId     String?
+  supplierId        String?
+  supplierQuoteId   String?
+  supplierReplyId   String?
+  buyerId           String?
+  status            String       @default("RECEIVED") // LINKED | NEEDS_REVIEW | DUPLICATE | IGNORED
+  reason            String?
+  evidenceJson      String       @default("{}")
+  receivedAt        DateTime     @default(now())
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+
+  @@unique([organizationId, provider, direction, externalMessageId])
+  @@index([organizationId, status, receivedAt])
+  @@index([enquiryId])
+  @@index([supplierQuoteId])
+  @@index([supplierReplyId])
+  @@index([supplierId, direction])
 }

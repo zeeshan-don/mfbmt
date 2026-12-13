@@ -359,6 +359,7 @@ export async function seedFastenerWalkthrough(db: TenantDb): Promise<{ created: 
         verificationStatus: "VERIFIED",
         evidenceJson: JSON.stringify({
           note: "Sample offer for the walkthrough. Figures are illustrative, not market quotations.",
+          priceBasis: "DELIVERED",
           supplierConfirmed: true,
           confirmedAt: new Date().toISOString(),
           reasons:

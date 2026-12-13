@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
-import { env } from "@/lib/env";
 import { rawDb } from "@/lib/db-base";
 import { timingSafeEqual } from "@/lib/crypto";
 import { ingestInboundMessage } from "@/lib/workflow/enquiry";
 import { runWithTenant } from "@/lib/tenant";
+import { resolveForwardingOrganization } from "@/lib/integrations/forwarding";
 import { broadcastOrgRefresh } from "@/lib/realtime";
 
 export const runtime = "nodejs";
@@ -31,13 +31,7 @@ type ForwardedEmail = {
  * missing or unknown workspace is rejected rather than guessed.
  */
 export async function POST(request: Request) {
-  if (!env.INBOUND_EMAIL_SECRET) {
-    return NextResponse.json({ error: "Inbound email forwarding is not configured." }, { status: 503 });
-  }
   const provided = request.headers.get("x-inbound-secret") ?? "";
-  if (!timingSafeEqual(provided, env.INBOUND_EMAIL_SECRET)) {
-    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
-  }
 
   let payload: ForwardedEmail;
   try {
@@ -50,17 +44,12 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "messageId, from and text are required." }, { status: 422 });
   }
 
-  const slug = (request.headers.get("x-organization-slug") ?? payload.organizationSlug ?? "").trim().toLowerCase();
-  if (!slug) {
-    return NextResponse.json(
-      { error: "Missing workspace. Send x-organization-slug (for example: mfbmt)." },
-      { status: 422 },
-    );
+  const requestedSlug = (request.headers.get("x-organization-slug") ?? payload.organizationSlug ?? "").trim().toLowerCase() || null;
+  const resolved = await resolveForwardingOrganization(provided, requestedSlug);
+  if (!resolved.ok) {
+    return NextResponse.json({ error: resolved.error }, { status: resolved.status });
   }
-  const organization = await rawDb.organization.findUnique({ where: { slug }, select: { id: true, status: true } });
-  if (!organization || organization.status !== "ACTIVE") {
-    return NextResponse.json({ error: "Unknown or inactive workspace." }, { status: 422 });
-  }
+  const organization = { id: resolved.organizationId, status: "ACTIVE" };
 
   const attachments: Array<{ filename: string; buffer: Buffer }> = [];
   for (const attachment of (payload.attachments ?? []).slice(0, 10)) {

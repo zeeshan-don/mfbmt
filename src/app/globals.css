@@ -282,6 +282,227 @@ summary {
   }
 }
 
+/* Overview and decision queue layout. */
+.argus-overview {
+  display: grid;
+  gap: 1.5rem;
+}
+
+.argus-hero {
+  position: relative;
+  overflow: hidden;
+  display: grid;
+  gap: 1rem;
+  padding: 1.5rem;
+  border: 1px solid rgb(var(--line));
+  border-radius: 8px;
+  background: rgb(var(--surface));
+}
+
+.argus-hero-art {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.35;
+}
+
+.argus-hero-art span,
+.argus-hero-art i {
+  position: absolute;
+  border-radius: 999px;
+  background: rgb(var(--accent) / 0.12);
+}
+
+.argus-hero-art span:nth-child(1) { width: 12rem; height: 12rem; top: -4rem; right: -3rem; }
+.argus-hero-art span:nth-child(2) { width: 9rem; height: 9rem; bottom: -3rem; left: -2rem; background: rgb(var(--accent2) / 0.1); }
+.argus-hero-art span:nth-child(3) { width: 6rem; height: 6rem; top: 1rem; right: 8rem; background: rgb(var(--ok) / 0.08); }
+.argus-hero-art i { width: 4rem; height: 4rem; top: 2rem; left: 40%; background: rgb(var(--warn) / 0.08); }
+
+.argus-hero-date {
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgb(var(--muted));
+}
+
+.argus-display {
+  margin-top: 0.25rem;
+  font-size: 1.5rem;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: rgb(var(--ink));
+}
+
+.argus-hero-copy {
+  max-width: 42rem;
+  margin-top: 0.5rem;
+  font-size: 0.95rem;
+  line-height: 1.5;
+  color: rgb(var(--soft));
+}
+
+.argus-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.argus-hero-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  border-radius: 6px;
+  padding: 0.6rem 1rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  transition: background-color 150ms ease, color 150ms ease, filter 150ms ease;
+}
+
+.argus-hero-action-main {
+  background: rgb(var(--accent));
+  color: #07101f;
+}
+
+.argus-hero-action-main:hover { filter: brightness(1.06); }
+
+.argus-hero-action-secondary {
+  border: 1px solid rgb(var(--line));
+  background: rgb(var(--elevated));
+  color: rgb(var(--ink));
+}
+
+.argus-metrics {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: 1fr;
+}
+
+@media (min-width: 640px) {
+  .argus-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (min-width: 1024px) {
+  .argus-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
+.argus-metric {
+  min-width: 0;
+  border: 1px solid rgb(var(--line));
+  border-radius: 6px;
+  background: rgb(var(--surface));
+  padding: 1rem;
+}
+
+.argus-metric-linked dt a { color: rgb(var(--ink)); }
+.argus-metric-linked:hover { border-color: rgb(var(--accent) / 0.45); }
+
+.argus-metric-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: rgb(var(--soft));
+}
+
+.argus-metric-value {
+  margin-top: 0.5rem;
+  font-size: 1.75rem;
+  font-weight: 700;
+  line-height: 1;
+  color: rgb(var(--ink));
+}
+
+.argus-metric-detail {
+  margin-top: 0.35rem;
+  font-size: 0.75rem;
+  color: rgb(var(--muted));
+}
+
+.argus-columns {
+  display: grid;
+  gap: 1.5rem;
+  grid-template-columns: 1fr;
+}
+
+@media (min-width: 1024px) {
+  .argus-columns { grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr); }
+}
+
+.argus-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.argus-section-link {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: rgb(var(--accent));
+}
+
+.argus-queue-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.875rem 0;
+}
+
+.argus-record-list {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.argus-record-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: rgb(var(--ink));
+}
+
+.argus-record-meta {
+  margin-top: 0.2rem;
+  font-size: 0.75rem;
+  color: rgb(var(--muted));
+}
+
+.argus-queue-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  border-radius: 6px;
+  border: 1px solid rgb(var(--line));
+  background: rgb(var(--elevated));
+  padding: 0.45rem 0.75rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: rgb(var(--ink));
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.argus-queue-action:hover { border-color: rgb(var(--accent) / 0.45); }
+
+.argus-queue-footer {
+  margin-top: 0.75rem;
+  font-size: 0.75rem;
+  color: rgb(var(--muted));
+}
+
+.argus-utility-disclosure summary {
+  cursor: pointer;
+  padding: 0.875rem 1rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: rgb(var(--soft));
+}
+
 /* Restrained accent halo, used for the selected nav item and primary focus only. */
 .halo {
   box-shadow: 0 0 0 1px rgb(var(--accent2) / 0.25), 0 0 12px -4px rgb(var(--accent2) / 0.45);

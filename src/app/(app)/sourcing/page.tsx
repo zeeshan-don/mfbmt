@@ -6,8 +6,9 @@ import { requirePermission, canSeeSupplierCosts } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
 import { SOURCING_STATUS_LABELS, label } from "@/lib/constants";
 import { formatMoney, timeAgo, truncate } from "@/lib/format";
-import { Badge, ButtonLink, Card, CardHeader, DataTable, EmptyState, PageHeader, Td, Th, statusTone } from "@/components/ui";
+import { Badge, ButtonLink, DataTable, EmptyState, Td, Th, statusTone } from "@/components/ui";
 import { MessageSquare, Radar } from "lucide-react";
+import { AgentQueue, AgentWorkspace } from "@/components/agent-workspace";
 
 export const dynamic = "force-dynamic";
 
@@ -52,14 +53,18 @@ export default async function SourcingPage({
 
   if (tab === "responses") {
     return (
-      <div className="space-y-5">
-        <PageHeader
-          title="Supplier quotations"
-          description="Requests sent to suppliers and the prices they returned."
-          actions={<ButtonLink href="/sourcing" size="sm">Back to sourcing</ButtonLink>}
-        />
-        <Card>
-          <CardHeader title="Quotation requests" description="Only approved messages are sent." />
+      <AgentWorkspace
+        title="Supplier quotations"
+        description="Track quotation requests, approval status, and replies from suppliers."
+        icon={MessageSquare}
+        metrics={[
+          { label: "Requests shown", value: responses.length },
+          { label: "Responses", value: responses.filter((quote) => quote.status === "RESPONDED").length },
+          { label: "Awaiting approval", value: responses.filter((quote) => quote.status === "AWAITING_APPROVAL").length, emphasis: true },
+        ]}
+        actions={<ButtonLink href="/sourcing">Back to sourcing</ButtonLink>}
+      >
+        <AgentQueue id="quotation-requests" title="Quotation requests" count={responses.length}>
           {responses.length === 0 ? (
             <EmptyState
               icon={<MessageSquare size={18} aria-hidden />}
@@ -118,21 +123,24 @@ export default async function SourcingPage({
               </tbody>
             </DataTable>
           )}
-        </Card>
-      </div>
+        </AgentQueue>
+      </AgentWorkspace>
     );
   }
 
   return (
-    <div className="space-y-5">
-      <PageHeader
-        title="Sourcing"
-        description="Products that are not fully covered by stock, and what each supplier search found."
-        actions={<ButtonLink href="/sourcing?tab=responses">Supplier quotations</ButtonLink>}
-      />
-
-      <Card>
-        <CardHeader title="Products being sourced" description="Open a line to compare supplier offers by total estimated cost." />
+    <AgentWorkspace
+      title="Sourcing Agent"
+      description="Follow supplier searches for purchase items and open a result to review its evidence and estimated cost."
+      icon={Radar}
+      metrics={[
+        { label: "Items shown", value: items.length },
+        { label: "With supplier options", value: items.filter((item) => item.offers.length > 0).length },
+        { label: "Searches underway", value: items.filter((item) => item.sourcingStatus === "SEARCHING" || item.sourcingStatus === "QUEUED").length, emphasis: true },
+      ]}
+      actions={<ButtonLink href="/sourcing?tab=responses">Supplier quotations</ButtonLink>}
+    >
+      <AgentQueue id="sourcing-queue" title="Products being sourced" count={items.length}>
         {items.length === 0 ? (
           <EmptyState
             icon={<Radar size={18} aria-hidden />}
@@ -226,11 +234,11 @@ export default async function SourcingPage({
             </tbody>
           </DataTable>
         )}
-      </Card>
+      </AgentQueue>
 
-      <p className="text-[11px] text-muted">
-        Results always state which sources were searched. The system never claims to search the whole market and never presents a public listing as a confirmed supplier quotation.
+      <p className="text-xs leading-relaxed text-muted">
+        Search results identify their sources. Supplier-confirmed quotes are marked separately from public listings.
       </p>
-    </div>
+    </AgentWorkspace>
   );
 }

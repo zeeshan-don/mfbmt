@@ -2,6 +2,7 @@ import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
 import { Button, ButtonLink, Card, CardHeader, Notice, PageHeader } from "@/components/ui";
+import { PendingSubmitButton } from "@/components/pending-submit-button";
 import { previewCatalogueImportAction, runCatalogueImportAction } from "@/app/actions/inventory";
 import type { CatalogueProduct } from "@/lib/catalog/catalogue";
 
@@ -62,7 +63,7 @@ export default async function CatalogueImportPage({
               Every page is read within the configured limit; if a page is skipped, the review screen says so instead of
               presenting a partial read as complete. Spreadsheets belong in the stock importer.
             </p>
-            <Button variant="primary">Read the catalogue</Button>
+            <PendingSubmitButton variant="primary" pendingLabel="Uploading…">Read the catalogue</PendingSubmitButton>
           </form>
         </Card>
       ) : (

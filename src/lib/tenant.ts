@@ -72,6 +72,10 @@ export const TENANT_MODELS = new Set([
   "SupplierQuote",
   "SupplierQuoteItem",
   "SupplierEmailReply",
+  "BuyerOffer",
+  "PriceComparison",
+  "CommercialFinding",
+  "DecisionPackage",
   "OwnerInvitation",
   "MfaChallenge",
   "Approval",
@@ -123,6 +127,7 @@ export const TENANT_MODELS = new Set([
   "OrderDiscrepancy",
   "LearningEvent",
   "KnowledgeRecord",
+  "ProcurementEmailMessage",
 ]);
 
 export class TenantContextError extends Error {

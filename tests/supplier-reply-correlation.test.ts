@@ -90,6 +90,22 @@ describe("supplier reply correlation", () => {
     expect(result.status).toBe("NEEDS_REVIEW");
     expect(result.possible.length).toBeGreaterThan(1);
   });
+
+  it("matches an earlier message identified in a shared thread", () => {
+    const earlier = { ...baseCandidate, quoteId: "quote-earlier", providerMessageId: "message-earlier", sentAt: Date.now() - 120_000 };
+    const later = { ...baseCandidate, quoteId: "quote-later", providerMessageId: "message-later", sentAt: Date.now() - 60_000 };
+    const result = correlateSupplierReply(
+      {
+        fromAddress: "sales@valves.example",
+        subject: "Re: Quotation request",
+        providerThreadId: "thread-abc",
+        inReplyTo: "<message-earlier@example>",
+      },
+      [earlier, later],
+    );
+    expect(result.status).toBe("MATCHED");
+    expect(result.quoteId).toBe("quote-earlier");
+  });
 });
 
 describe("supplier quote term extraction", () => {

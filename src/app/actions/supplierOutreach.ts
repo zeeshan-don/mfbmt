@@ -28,7 +28,7 @@ export async function updateSupplierDraftAction(formData: FormData) {
   }
 
   const quote = await db.supplierQuote.findFirst({
-    where: { id: quoteId, status: "DRAFT" },
+    where: { id: quoteId, status: "DRAFT", organizationId: user.organizationId },
     include: { items: true },
   });
   if (!quote) {
@@ -101,7 +101,7 @@ export async function approveSupplierDraftsAction(formData: FormData) {
       where: { id: quoteId },
       include: { supplier: { select: { name: true } } },
     });
-    if (!quote || quote.status !== "DRAFT") {
+    if (!quote || quote.status !== "DRAFT" || quote.organizationId !== user.organizationId) {
       failures.push("A selected draft is no longer waiting.");
       continue;
     }
@@ -131,8 +131,10 @@ export async function approveSupplierDraftsAction(formData: FormData) {
         reason: "Approved as part of the owner's batch draft review.",
         payloadJson: stringifyJson({
           supplier: quote.supplier.name,
-          subject: quote.subject,
-          to: quote.sentTo ?? null,
+                     subject: quote.subject,
+           body: quote.messageBody ?? null,
+           to: quote.sentTo ?? null,
+           sourceQuoteId: (quote as { sourceQuoteId?: string | null }).sourceQuoteId ?? null,
           batch: true,
           approvedBy: user.name,
         }),
@@ -165,4 +167,42 @@ export async function approveSupplierDraftsAction(formData: FormData) {
   const query = new URLSearchParams({ sent: String(sent) });
   if (failures.length) query.set("error", failures.join(" · ").slice(0, 700));
   redirect(`/suppliers/outreach?${query.toString()}`);
+}
+
+
+export async function createNegotiationDraftAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+
+  const sourceQuoteId = String(formData.get("sourceQuoteId") ?? "").trim();
+  const concession = String(formData.get("concession") ?? "PRICE").trim() as "PRICE" | "DELIVERY" | "PAYMENT_TERMS";
+  const targetPriceRaw = String(formData.get("targetPrice") ?? "").trim();
+  const targetPrice = targetPriceRaw ? Number(targetPriceRaw) : null;
+  const targetCurrency = String(formData.get("targetCurrency") ?? "").trim() || null;
+  const targetDeliveryRaw = String(formData.get("targetDeliveryDays") ?? "").trim();
+  const targetDeliveryDays = targetDeliveryRaw ? Number(targetDeliveryRaw) : null;
+  const targetPaymentTerms = String(formData.get("targetPaymentTerms") ?? "").trim() || null;
+
+  if (!sourceQuoteId) {
+    redirect("/suppliers/negotiations?error=Choose+a+supplier+quote");
+  }
+
+  const { createNegotiationCounteroffer } = await import("@/lib/workflow/negotiations");
+  const result = await createNegotiationCounteroffer({
+    sourceQuoteId,
+    concession,
+    targetPrice: Number.isFinite(targetPrice as number) ? targetPrice : null,
+    targetCurrency,
+    targetDeliveryDays: Number.isFinite(targetDeliveryDays as number) ? targetDeliveryDays : null,
+    targetPaymentTerms,
+    userId: user.id,
+    actorLabel: user.name,
+  });
+
+  if (!result.ok) {
+    redirect(`/suppliers/negotiations?error=${encodeURIComponent(result.error)}`);
+  }
+
+  revalidateOrgPath(user.organizationId, "/suppliers/outreach");
+  redirect(`/suppliers/outreach/${result.quoteId}`);
 }

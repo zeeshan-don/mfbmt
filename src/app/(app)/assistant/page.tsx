@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { requireOwner } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { aiStatus } from "@/lib/ai/provider";
@@ -12,6 +13,9 @@ import { AssistantThread } from "@/components/assistant/thread";
 import { AssistantTimeline } from "@/components/assistant/timeline";
 import { AlertCircle, Plus, ShieldCheck, Sparkles } from "lucide-react";
 import { newAssistantConversationAction } from "@/app/actions/assistant";
+import { buildProcurementBrief, type ProcurementBriefItem } from "@/lib/assistant/procurementBrief";
+import { ProcurementDecisionActions } from "@/components/assistant/procurement-decision-actions";
+import { ProcurementApprovalActions } from "@/components/assistant/procurement-approval-actions";
 
 export const dynamic = "force-dynamic";
 
@@ -75,6 +79,82 @@ function AssistantTime({ value, timeZone }: { value: Date; timeZone?: string }) 
   );
 }
 
+function BriefItem({ item }: { item: ProcurementBriefItem }) {
+  const toneClass =
+    item.tone === "approval"
+      ? "border-ok/30 bg-ok/[0.06]"
+      : item.tone === "missing" || item.tone === "stale"
+        ? "border-warn/35 bg-warn/[0.06]"
+        : "border-line bg-surface/70";
+  return (
+    <article className={`rounded-card border px-4 py-3.5 ${toneClass}`}>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-muted">
+            {item.reference} · {item.customer}
+          </p>
+          <h3 className="mt-1 text-sm font-semibold leading-snug text-ink">{item.title}</h3>
+        </div>
+        <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium ${item.needsOwner ? "border-warn/40 bg-warn/10 text-warn" : "border-line bg-elevated text-muted"}`}>
+          {item.needsOwner ? "Needs you" : "In progress"}
+        </span>
+      </div>
+      <p className="mt-1.5 text-[13px] leading-relaxed text-soft">{item.summary}</p>
+      <p className="mt-1.5 text-[12px] leading-relaxed text-muted">Next: {item.next}</p>
+      {item.amountLine ? <p className="mt-2 text-xs font-medium tabular text-ink">{item.amountLine}</p> : null}
+      {item.evidence.length > 0 ? (
+        <details className="mt-2 rounded-control border border-line bg-elevated/40">
+          <summary className="cursor-pointer px-2.5 py-1.5 text-[11px] font-medium text-soft hover:text-accent">
+            See the evidence
+          </summary>
+          <ul className="space-y-1 border-t border-line px-2.5 py-2 text-[11px] leading-relaxed text-muted">
+            {item.evidence.map((line) => <li key={line}>{line}</li>)}
+          </ul>
+        </details>
+      ) : null}
+      <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] font-medium">
+        <Link href={item.links.review} className="text-accent hover:underline">Open purchase</Link>
+        <Link href={item.links.quotes} className="text-soft hover:text-accent hover:underline">Original quotes and timeline</Link>
+      </div>
+      {item.approvalId ? <ProcurementApprovalActions approvalId={item.approvalId} /> : null}
+      {item.packageId ? <ProcurementDecisionActions packageId={item.packageId} /> : null}
+    </article>
+  );
+}
+
+function ProcurementBriefPanel({ attention, progress }: { attention: ProcurementBriefItem[]; progress: ProcurementBriefItem[] }) {
+  return (
+    <section aria-labelledby="owner-attention-title" className="mx-auto mt-5 w-full max-w-3xl space-y-4">
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <p className="text-[10px] font-medium uppercase tracking-[0.22em] text-accent/90">Owner briefing</p>
+          <h2 id="owner-attention-title" className="mt-1 text-xl font-medium tracking-tight text-ink">What needs your attention</h2>
+          <p className="mt-1 text-xs leading-relaxed text-muted">One update for each purchase. I show only what changed and whether you need to act.</p>
+        </div>
+      </div>
+      {attention.length === 0 ? (
+        <div className="rounded-card border border-line bg-surface/70 px-4 py-4 text-sm text-soft">
+          Nothing needs your decision right now. I will show a purchase here when it is ready or when I need your help.
+        </div>
+      ) : (
+        <div className="grid gap-3">
+          {attention.map((item) => <BriefItem key={item.id} item={item} />)}
+        </div>
+      )}
+      {progress.length > 0 ? (
+        <details className="rounded-card border border-line bg-surface/45">
+          <summary className="cursor-pointer px-4 py-3 text-sm font-medium text-soft hover:text-ink">
+            In progress ({progress.length})
+          </summary>
+          <div className="grid gap-3 border-t border-line p-3">
+            {progress.map((item) => <BriefItem key={item.id} item={item} />)}
+          </div>
+        </details>
+      ) : null}
+    </section>
+  );
+}
+
 export default async function AssistantPage({
   searchParams,
 }: {
@@ -83,6 +163,7 @@ export default async function AssistantPage({
   const user = await requireOwner();
   const params = await searchParams;
   const ai = aiStatus();
+  const brief = await buildProcurementBrief(user.organizationId);
 
   const conversations = await db.assistantConversation.findMany({
     where: { userId: user.id },
@@ -120,6 +201,8 @@ export default async function AssistantPage({
           selectedId={selectedId}
           timeZone={user.organizationTimezone}
         />
+
+        <ProcurementBriefPanel attention={brief.attention} progress={brief.progress} />
 
         <div className="mx-auto w-full max-w-2xl">
           {params.error ? (

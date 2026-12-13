@@ -134,6 +134,47 @@ describe("organization isolation", () => {
     expect(ogsOffers).toHaveLength(1);
   });
 
+  it("scopes procurement review reads and owner decisions by organization", async () => {
+    const publicRef = `ISO-REVIEW-${RUN}`;
+    try {
+      const fixture = await runWithTenant({ organizationId: OGS, source: "test" }, async () => {
+        const enquiry = await db.enquiry.create({ data: { publicRef, channel: "MANUAL", rawText: "Synthetic purchase review" } });
+        const offer = await db.buyerOffer.create({ data: { enquiryId: enquiry.id, supplierName: "Test supplier" } });
+        const comparison = await db.priceComparison.create({ data: { enquiryId: enquiry.id, buyerOfferId: offer.id } });
+        const finding = await db.commercialFinding.create({ data: { comparisonId: comparison.id, rule: "Test price variance" } });
+        const decision = await db.decisionPackage.create({ data: { enquiryId: enquiry.id, comparisonId: comparison.id } });
+        return { offer, comparison, finding, decision };
+      });
+
+      expect(Object.values(fixture).map((record) => record.organizationId)).toEqual([OGS, OGS, OGS, OGS]);
+
+      await runWithTenant({ organizationId: MFBMT, source: "test" }, async () => {
+        const records = await Promise.all([
+          db.buyerOffer.findUnique({ where: { id: fixture.offer.id } }),
+          db.priceComparison.findUnique({ where: { id: fixture.comparison.id } }),
+          db.commercialFinding.findUnique({ where: { id: fixture.finding.id } }),
+          db.decisionPackage.findUnique({ where: { id: fixture.decision.id } }),
+        ]);
+        expect(records).toEqual([null, null, null, null]);
+        await expect(
+          db.commercialFinding.update({ where: { id: fixture.finding.id }, data: { status: "DISMISSED" } }),
+        ).rejects.toMatchObject({ code: "P2025" });
+        await expect(
+          db.decisionPackage.update({ where: { id: fixture.decision.id }, data: { status: "APPROVED" } }),
+        ).rejects.toMatchObject({ code: "P2025" });
+      });
+
+      await runWithTenant({ organizationId: OGS, source: "test" }, async () => {
+        const finding = await db.commercialFinding.findUniqueOrThrow({ where: { id: fixture.finding.id } });
+        const decision = await db.decisionPackage.findUniqueOrThrow({ where: { id: fixture.decision.id } });
+        expect(finding.status).toBe("OPEN");
+        expect(decision.status).toBe("PENDING");
+      });
+    } finally {
+      await rawDb.enquiry.deleteMany({ where: { publicRef, organizationId: OGS } });
+    }
+  });
+
   it("scopes job idempotency keys and document sequences per company", async () => {
     await runWithTenant({ organizationId: MFBMT, source: "test" }, () =>
       enqueueJob({ type: "PURGE_EXPIRED", payload: {}, idempotencyKey: JOB_KEY }),

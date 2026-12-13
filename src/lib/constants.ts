@@ -150,8 +150,9 @@ export const JOB_TYPES = {
   EXTRACT_SUPPLIER_REPLY: "EXTRACT_SUPPLIER_REPLY",
   OPS_DIGEST: "OPS_DIGEST",
   CHECK_INVENTORY_BATCH: "CHECK_INVENTORY_BATCH",
-  DRAIN_LEARNING: "DRAIN_LEARNING",
-} as const;
+    DRAIN_LEARNING: "DRAIN_LEARNING",
+  REVIEW_PROCUREMENT: "REVIEW_PROCUREMENT",
+ } as const;
 
 export const integrationKeys = [
   "WHATSAPP",
@@ -163,6 +164,7 @@ export const integrationKeys = [
   "OCR",
   "STORAGE",
   "EXCHANGE_RATE",
+  "EMAIL_FORWARDING",
 ] as const;
 export type IntegrationKey = (typeof integrationKeys)[number];
 

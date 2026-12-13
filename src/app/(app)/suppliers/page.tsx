@@ -6,6 +6,7 @@ import { timeAgo } from "@/lib/format";
 import { Badge, Button, ButtonLink, Card, CardHeader, DataTable, EmptyState, Notice, PageHeader, Td, Th, inputClass, statusTone } from "@/components/ui";
 import { Building2 } from "lucide-react";
 import { createSupplierAction, importSuppliersAction } from "@/app/actions/suppliers";
+import { PendingSubmitButton } from "@/components/pending-submit-button";
 
 export const dynamic = "force-dynamic";
 
@@ -149,7 +150,7 @@ export default async function SuppliersPage({
                 Recognized columns: supplier/company name, email, phone, WhatsApp, country, city, website, categories,
                 payment terms and lead time. Duplicates by name, email or website domain are skipped.
               </p>
-              <Button size="sm">Import suppliers</Button>
+              <PendingSubmitButton size="sm" pendingLabel="Uploading…">Import suppliers</PendingSubmitButton>
             </form>
           </Card>
         </div>

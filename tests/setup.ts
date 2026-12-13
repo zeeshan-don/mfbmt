@@ -23,3 +23,4 @@ process.env.QSTASH_NEXT_SIGNING_KEY = "test-next-signing-key";
 process.env.META_APP_SECRET = "test-app-secret";
 process.env.META_APP_ID = "test-app-id";
 process.env.INBOUND_EMAIL_SECRET = "test-inbound-secret";
+process.env.INBOUND_EMAIL_ORGANIZATION_SLUG = "mfbmt";

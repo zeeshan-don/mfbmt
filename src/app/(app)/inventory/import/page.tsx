@@ -3,6 +3,7 @@ import { requireOwner } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
 import { MAPPABLE_FIELDS, guessMapping } from "@/lib/inventory/import";
 import { Button, ButtonLink, Card, CardHeader, Notice, PageHeader, inputClass } from "@/components/ui";
+import { PendingSubmitButton } from "@/components/pending-submit-button";
 import { previewInventoryImportAction, runInventoryImportAction } from "@/app/actions/inventory";
 
 export const dynamic = "force-dynamic";
@@ -62,7 +63,7 @@ export default async function InventoryImportPage({
             <p className="text-[11px] text-muted">
               Legacy .xls files are not read directly — save them as .xlsx or .csv first. Formulas are never trusted; only stored values are imported.
             </p>
-            <Button variant="primary">Read the file</Button>
+            <PendingSubmitButton variant="primary" pendingLabel="Uploading…">Read the file</PendingSubmitButton>
           </form>
         </Card>
       ) : (

@@ -7,6 +7,8 @@ import { formatDateTime, timeAgo, truncate } from "@/lib/format";
 import { Badge, Button, Card, CardHeader, EmptyState, PageHeader, statusTone } from "@/components/ui";
 import { markNotificationsReadAction } from "@/app/actions/approvals";
 import { retryJobAction } from "@/app/actions/settings";
+import { recentOutboundMessages } from "@/lib/outbound/messages";
+import { ownerJobStatusText, ownerOutboundStatusText } from "@/lib/outbound/statusText";
 import { Activity, CheckCircle2, ListChecks } from "lucide-react";
 
 export const dynamic = "force-dynamic";
@@ -25,7 +27,7 @@ export default async function ActivityPage() {
   const user = await requireUser();
   const tz = user.organizationTimezone;
 
-  const [logs, jobs, notifications] = await Promise.all([
+  const [logs, jobs, notifications, outbound] = await Promise.all([
     db.auditLog.findMany({ orderBy: { createdAt: "desc" }, take: 60 }),
     db.backgroundJob.findMany({ orderBy: { createdAt: "desc" }, take: 15 }),
     db.notification.findMany({
@@ -36,6 +38,7 @@ export default async function ActivityPage() {
       orderBy: { createdAt: "desc" },
       take: 30,
     }),
+    recentOutboundMessages(10),
   ]);
 
   return (
@@ -132,6 +135,10 @@ export default async function ActivityPage() {
                       {timeAgo(job.createdAt, tz)}
                       {job.progress ? ` · ${truncate(job.progress, 70)}` : ""}
                     </p>
+                    {(() => {
+                      const ownerText = ownerJobStatusText(job);
+                      return ownerText ? <p className="text-[11px] text-soft">{ownerText}</p> : null;
+                    })()}
                     {job.status === "FAILED" && job.lastError ? (
                       <p className="mt-0.5 text-[11px] text-warn">{truncate(job.lastError, 120)}</p>
                     ) : null}
@@ -149,6 +156,26 @@ export default async function ActivityPage() {
               Jobs retry automatically. A failed job keeps its reason so it can be fixed and rerun.
             </p>
           </Card>
+
+          {outbound.length > 0 ? (
+            <Card>
+              <CardHeader title="Supplier delivery" description="Outbound messages and their safe recovery state." />
+              <ul className="divide-y divide-line">
+                {outbound.slice(0, 6).map((row) => (
+                  <li key={row.id} className="px-4 py-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs text-ink">{row.subject ?? row.kind}</p>
+                      <Badge tone={statusTone(row.status)} dot>{row.status.toLowerCase()}</Badge>
+                    </div>
+                    <p className="text-[11px] text-muted">{row.recipient}</p>
+                    {ownerOutboundStatusText(row.status) ? (
+                      <p className="text-[11px] text-soft">{ownerOutboundStatusText(row.status)}</p>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          ) : null}
 
           <Card>
             <CardHeader title="System" />

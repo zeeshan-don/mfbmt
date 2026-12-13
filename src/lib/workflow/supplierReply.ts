@@ -155,15 +155,15 @@ export function correlateSupplierReply(
     let score = 0;
     let method = "none";
 
-    if (candidate.providerThreadId && input.providerThreadId && candidate.providerThreadId === input.providerThreadId) {
-      score = 100;
-      method = "provider_thread";
-    } else if (
+    if (
       candidate.providerMessageId &&
       references.some((reference) => sameMessageId(reference, candidate.providerMessageId))
     ) {
       score = 100;
       method = "message_id_header";
+    } else if (candidate.providerThreadId && input.providerThreadId && candidate.providerThreadId === input.providerThreadId) {
+      score = 100;
+      method = "provider_thread";
     } else if (candidate.providerMessageId && sameMessageId(input.internetMessageId, candidate.providerMessageId)) {
       score = 100;
       method = "provider_message";
@@ -207,6 +207,53 @@ export function correlateSupplierReply(
     };
   }
 
+  // A reply that explicitly identifies an earlier message or RFQ in the thread
+  // must be attached to that request, even when a newer message shares the thread.
+  if (top.score >= 90 && tied.length > 1) {
+    const tiedQuotes = candidates.filter((candidate) => tied.some((entry) => entry.quoteId === candidate.quoteId));
+    const tiedEntries = tied;
+    const direct = tiedEntries.filter((entry) => entry.method === "message_id_header" || entry.method === "provider_message");
+    if (direct.length === 1) {
+      const chosenEntry = direct[0];
+      const chosenQuote = tiedQuotes.find((candidate) => candidate.quoteId === chosenEntry.quoteId);
+      if (chosenQuote) {
+        reasons.push(`Matched by ${chosenEntry.method.replaceAll("_", " ")} (identified message in thread).`);
+        return {
+          status: "MATCHED",
+          quoteId: chosenQuote.quoteId,
+          confidence: chosenEntry.score / 100,
+          method: chosenEntry.method,
+          possible: [{ quoteId: chosenQuote.quoteId, confidence: chosenEntry.score / 100, method: chosenEntry.method }],
+          reasons,
+        };
+      }
+    }
+
+    // When several quotes share one provider thread and the reply does not name
+    // a specific message, prefer the most recent message in that thread instead
+    // of forcing owner review.
+    const allSameThread =
+      tiedQuotes.length > 0 &&
+      tiedQuotes.every((candidate) => candidate.providerThreadId && candidate.providerThreadId === input.providerThreadId);
+    if (allSameThread && direct.length === 0) {
+      const maxSentAt = Math.max(...tiedQuotes.map((candidate) => candidate.sentAt ?? 0));
+      const latest = tiedQuotes.filter((candidate) => (candidate.sentAt ?? 0) === maxSentAt);
+      if (latest.length === 1) {
+        const chosen = latest[0];
+        const chosenScore = tied.find((entry) => entry.quoteId === chosen.quoteId);
+        reasons.push(`Matched by ${top.method.replaceAll("_", " ")} (latest message in thread).`);
+        return {
+          status: "MATCHED",
+          quoteId: chosen.quoteId,
+          confidence: (chosenScore?.score ?? top.score) / 100,
+          method: top.method,
+          possible: [{ quoteId: chosen.quoteId, confidence: (chosenScore?.score ?? top.score) / 100, method: top.method }],
+          reasons,
+        };
+      }
+    }
+  }
+
   if (top.score >= 55) {
     reasons.push(
       tied.length > 1
@@ -247,6 +294,8 @@ export type SupplierQuoteTerms = {
   shippingCost: number | null;
   otherCharges: number | null;
   taxes: number | null;
+  /** Whether the quoted price includes delivery. Null means the email did not say. */
+  priceBasis: "DELIVERED" | "EX_WORKS" | null;
   deliveryTerms: string | null;
   paymentTerms: string | null;
   validityDays: number | null;
@@ -289,6 +338,7 @@ function missingCommercialFor(terms: {
   leadTimeDays: number | null;
   shippingCost: number | null;
   taxes: number | null;
+  priceBasis: "DELIVERED" | "EX_WORKS" | null;
   validityDays: number | null;
   validityText: string | null;
   paymentTerms: string | null;
@@ -299,6 +349,7 @@ function missingCommercialFor(terms: {
   if (terms.leadTimeDays == null) missing.push("Lead time");
   if (terms.shippingCost == null) missing.push("Shipping cost");
   if (terms.taxes == null) missing.push("Taxes");
+  if (terms.priceBasis == null) missing.push("Price basis (delivered or ex-works)");
   if (terms.validityDays == null && !terms.validityText) missing.push("Quote validity");
   if (!terms.paymentTerms) missing.push("Payment terms");
   return missing;
@@ -384,6 +435,21 @@ export function extractSupplierQuoteTerms(body: string, subject?: string | null)
     text.match(/\b(EXW|FOB|CIF|CFR|CPT|CIP|DAP|DDP|FCA)\b/i)?.[1],
     12,
   );
+  // The comparison needs a price basis. Read only explicit delivery wording;
+  // when the email is unclear the value stays null and review asks for it.
+  let priceBasis: "DELIVERED" | "EX_WORKS" | null = null;
+  if (/\b(EXW|FOB|FCA)\b/i.test(deliveryTerms ?? "")) {
+    priceBasis = "EX_WORKS";
+  } else if (/\b(CIF|CFR|CPT|CIP|DAP|DDP)\b/i.test(deliveryTerms ?? "")) {
+    priceBasis = "DELIVERED";
+  } else if (/\b(?:price\s*(?:is\s*)?(?:inclusive|includes?)\s*(?:of\s*)?delivery|delivery\s*(?:is\s*)?included|free\s*delivery|delivered\s*(?:to|price)|landed\s*(?:price|cost))\b/i.test(text)) {
+    priceBasis = "DELIVERED";
+  } else if (/\b(?:ex[\s-]?works?|ex[\s-]?warehouse|freight\s*(?:is\s*)?(?:extra|excluded)|delivery\s*(?:is\s*)?(?:extra|excluded))\b/i.test(text)) {
+    priceBasis = "EX_WORKS";
+  } else if (shippingCost != null && shippingCost > 0) {
+    priceBasis = "EX_WORKS";
+  }
+  if (priceBasis) confidence.priceBasis = 0.8;
   const countryOfOrigin = cleanText(
     text.match(/\b(?:country\s*of\s*origin|origin)\s*[:=-]?\s*([A-Za-z][A-Za-z .-]{1,40})/i)?.[1],
     40,
@@ -442,6 +508,7 @@ export function extractSupplierQuoteTerms(body: string, subject?: string | null)
     leadTimeDays,
     shippingCost,
     taxes,
+    priceBasis,
     validityDays,
     validityText,
     paymentTerms,
@@ -462,6 +529,7 @@ export function extractSupplierQuoteTerms(body: string, subject?: string | null)
     shippingCost,
     otherCharges,
     taxes,
+    priceBasis,
     deliveryTerms,
     paymentTerms,
     validityDays: validityDays != null ? Math.round(validityDays) : null,
@@ -884,6 +952,7 @@ async function materializeOffer(input: {
     id: string;
     supplierId: string;
     enquiryItemId: string | null;
+    sourceOfferId?: string | null;
     items: Array<{ id: string }>;
     supplier: { name: string };
     enquiryItem: {
@@ -1003,6 +1072,7 @@ async function materializeOffer(input: {
       paymentTerms: terms.paymentTerms,
       status: "QUOTE_RECEIVED",
       sourceType: "SUPPLIER_QUOTE",
+      offerSource: "INDEPENDENT",
       quotedAt: input.receivedAt,
       quoteRef: terms.quoteRef ?? input.ai?.supplier_reference ?? `email:${input.replyId}`,
       // Every email/AI draft stays unverified until the owner approves the offer
@@ -1010,6 +1080,7 @@ async function materializeOffer(input: {
       verificationStatus: "UNVERIFIED",
       offeredSpecJson: stringifyJson(offeredFastener),
       quoteItemId,
+      parentOfferId: quote.sourceOfferId ?? null,
       evidenceJson: stringifyJson({
         source: "supplier_email_reply",
         supplierReplyId: input.replyId,
@@ -1021,6 +1092,7 @@ async function materializeOffer(input: {
         statedTerms: terms,
         extractionConfidence: terms.confidence,
         missingCommercial: terms.missingCommercial,
+        priceBasis: terms.priceBasis,
         deliveryTerms: terms.deliveryTerms,
         certifications: terms.certifications,
         countryOfOrigin: terms.countryOfOrigin,
@@ -1050,6 +1122,15 @@ async function materializeOffer(input: {
     where: { id: quote.id },
     data: { status: "RESPONDED", respondedAt: input.receivedAt },
   });
+  try {
+    await enqueueJob({
+      type: JOB_TYPES.REVIEW_PROCUREMENT,
+      payload: { enquiryId: quote.enquiryItem.enquiryId },
+      idempotencyKey: `procurement-review:${quote.enquiryItem.enquiryId}:${offer.id}`,
+    });
+  } catch (error) {
+    console.error("procurement review enqueue failed", error);
+  }
   await recomputeOffersForItem(quote.enquiryItem.id);
   await db.enquiryItem.update({
     where: { id: quote.enquiryItem.id },
@@ -1526,7 +1607,8 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   const hasQuotedCommercial = finalTerms.unitPrice != null || quotedItems.length > 0;
   let offerId: string | null = null;
   let noOfferReason: string | null = null;
-  if (correlation.status === "MATCHED" && matchedQuote) {
+  let verbalDiscrepancy: string | null = null;
+  if (correlation.status === "MATCHED" && matchedQuote && matchedQuote.kind !== "VERBAL_CONFIRMATION") {
     if (negativeIntent) {
       noOfferReason = `The reply was classified as ${String(aiIntent).replaceAll("_", " ").toLowerCase()}; no supplier offer was created.`;
     } else if (matchedQuote.items.length > 1) {
@@ -1644,6 +1726,137 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
       idempotencyKey: `supplier-reply-ai:${reply.id}`,
       maxAttempts: 3,
     }).catch(() => undefined);
+  }
+
+  if (matchedQuote && matchedQuote.kind === "VERBAL_CONFIRMATION") {
+    try {
+      const requested = parseJson<{ buyerOfferId?: string; buyerOfferVersion?: number }>(matchedQuote.requestedTermsJson ?? "{}", {});
+      const buyerOffer = requested.buyerOfferId
+        ? await db.buyerOffer.findFirst({ where: { id: requested.buyerOfferId, organizationId } })
+        : null;
+      const buyerTerms = buyerOffer ? parseJson<Record<string, unknown>>(buyerOffer.termsJson ?? "{}", {}) : {};
+      const discrepancies: string[] = [];
+      if (!buyerOffer) {
+        discrepancies.push("The verbal offer could not be found.");
+      } else {
+        if (requested.buyerOfferVersion != null && buyerOffer.version !== requested.buyerOfferVersion) {
+          discrepancies.push("This reply is tied to an older offer and cannot confirm the revised one.");
+        }
+        if (buyerOffer.status !== "AWAITING_CONFIRMATION") {
+          discrepancies.push("The offer is no longer awaiting confirmation.");
+        }
+        if (buyerOffer.enquiryItemId && matchedQuote.enquiryItemId && buyerOffer.enquiryItemId !== matchedQuote.enquiryItemId) {
+          discrepancies.push("The purchase line does not match the confirmation request.");
+        }
+        if (buyerOffer.supplierId && matchedQuote.supplierId && buyerOffer.supplierId !== matchedQuote.supplierId) {
+          discrepancies.push("The supplier does not match the confirmation request.");
+        }
+        if (buyerOffer.currency && finalTerms.currency && buyerOffer.currency !== finalTerms.currency) {
+          discrepancies.push(`Currency changed (${buyerOffer.currency} vs ${finalTerms.currency})`);
+        }
+        if (buyerOffer.currency && !finalTerms.currency) discrepancies.push("Currency omitted");
+        if (buyerOffer.quantity != null && finalTerms.quantityAvailable != null && Math.abs(buyerOffer.quantity - finalTerms.quantityAvailable) > 0.0001) {
+          discrepancies.push(`Quantity changed (${buyerOffer.quantity} vs ${finalTerms.quantityAvailable})`);
+        }
+        if (buyerOffer.quantity != null && finalTerms.quantityAvailable == null) discrepancies.push("Quantity omitted");
+        if (buyerOffer.price != null && finalTerms.unitPrice != null && Math.abs(buyerOffer.price - finalTerms.unitPrice) > 0.0001) {
+          discrepancies.push(`Price changed (${buyerOffer.price} vs ${finalTerms.unitPrice})`);
+        }
+        if (buyerOffer.price != null && finalTerms.unitPrice == null) discrepancies.push("Price omitted");
+        if (buyerOffer.scope && finalTerms.description && buyerOffer.scope.toLowerCase() !== finalTerms.description.toLowerCase()) {
+          discrepancies.push(`Scope changed (${buyerOffer.scope} vs ${finalTerms.description})`);
+        }
+        if (buyerOffer.scope && !finalTerms.description) discrepancies.push("Scope omitted");
+        const buyerBasis = typeof buyerTerms.priceBasis === "string" ? buyerTerms.priceBasis : null;
+        if (buyerBasis && finalTerms.priceBasis && buyerBasis !== finalTerms.priceBasis) {
+          discrepancies.push(`Delivery basis changed (${buyerBasis} vs ${finalTerms.priceBasis})`);
+        }
+        if (buyerBasis && !finalTerms.priceBasis) discrepancies.push("Delivery basis omitted");
+        const buyerPayment = typeof buyerTerms.paymentTerms === "string" ? buyerTerms.paymentTerms : null;
+        if (buyerPayment && finalTerms.paymentTerms && buyerPayment.toLowerCase() !== finalTerms.paymentTerms.toLowerCase()) {
+          discrepancies.push(`Payment terms changed (${buyerPayment} vs ${finalTerms.paymentTerms})`);
+        }
+        if (buyerPayment && !finalTerms.paymentTerms) discrepancies.push("Payment terms omitted");
+      }
+      await db.supplierQuote.update({
+        where: { id: matchedQuote.id },
+        data: { status: "RESPONDED", respondedAt: input.receivedAt ?? new Date() },
+      });
+      if (discrepancies.length === 0 && buyerOffer) {
+        await db.buyerOffer.update({
+          where: { id: buyerOffer.id },
+          data: { evidenceJson: stringifyJson({ supplierQuoteId: matchedQuote.id,         supplierReplyId: reply.id, confirmedAt: new Date().toISOString() }) },
+        });
+        const { confirmBuyerOffer } = await import("../procurement/review");
+        await confirmBuyerOffer({ offerId: buyerOffer.id });
+        const { orchestrateProcurementReview } = await import("../procurement/review");
+        await orchestrateProcurementReview(buyerOffer.enquiryId).catch(() => undefined);
+      } else {
+        verbalDiscrepancy = discrepancies.join("; ");
+        const { notifyOwner } = await import("../audit");
+        await notifyOwner({
+          type: "VERBAL_CONFIRMATION_DISCREPANCY",
+          title: "Supplier confirmation differs",
+          body: verbalDiscrepancy,
+          link: "/suppliers/replies",
+        });
+      }
+      noOfferReason = verbalDiscrepancy;
+    } catch (error) {
+      console.error("verbal confirmation handling failed", error);
+    }
+  }
+
+  if (matchedQuote) {
+    try {
+      const { recordSupplierReplyEmail } = await import("../procurement/emailCapture");
+      const captureResult = await recordSupplierReplyEmail({
+        provider: input.provider,
+        externalMessageId: input.externalMessageId,
+        from,
+        fromName: input.fromName ?? null,
+        to: "company-procurement-mailbox",
+        subject: input.subject ?? null,
+        body,
+        providerThreadId: input.providerThreadId ?? null,
+        internetMessageId: input.internetMessageId ?? null,
+        inReplyTo: input.inReplyTo ?? null,
+        references: input.references ?? null,
+        receivedAt: input.receivedAt ?? new Date(),
+        supplierId: matchedQuote.supplierId,
+        supplierQuoteId: matchedQuote.id,
+        supplierReplyId: reply.id,
+      });
+      if (verbalDiscrepancy && captureResult?.messageId) {
+        await db.procurementEmailMessage.update({
+          where: { id: captureResult.messageId },
+          data: { status: "NEEDS_REVIEW", reason: verbalDiscrepancy },
+        }).catch(() => undefined);
+      }
+    } catch (error) {
+      await writeAudit({
+        action: "supplier_reply.capture_link_failed",
+        entityType: "SupplierEmailReply",
+        entityId: reply.id,
+        actorLabel: "system",
+        meta: { error: error instanceof Error ? error.message.slice(0, 300) : "unknown" },
+      });
+    }
+  }
+
+  if (offerId && matchedQuote) {
+    try {
+      const { afterSupplierOffer } = await import("../procurement/automation");
+      await afterSupplierOffer({ offerId, quoteId: matchedQuote.id, replyId: reply.id });
+    } catch (error) {
+      await writeAudit({
+        action: "supplier_reply.automation_failed",
+        entityType: "SupplierEmailReply",
+        entityId: reply.id,
+        actorLabel: "system",
+        meta: { error: error instanceof Error ? error.message.slice(0, 300) : "unknown" },
+      });
+    }
   }
 
   await writeAudit({

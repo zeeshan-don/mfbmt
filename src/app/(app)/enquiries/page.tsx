@@ -4,9 +4,10 @@ import { db } from "@/lib/db";
 import { requirePermission } from "@/lib/auth";
 import { ENQUIRY_STATUS_LABELS, SOURCING_STATUS_LABELS, label } from "@/lib/constants";
 import { timeAgo, truncate } from "@/lib/format";
-import { Badge, Card, DataTable, EmptyState, PageHeader, Td, Th, statusTone, inputClass, ButtonLink } from "@/components/ui";
+import { Badge, DataTable, EmptyState, Td, Th, statusTone, inputClass, ButtonLink } from "@/components/ui";
 import { getOrgLimits } from "@/lib/limits";
 import { Inbox, Search } from "lucide-react";
+import { AgentQueue, AgentWorkspace } from "@/components/agent-workspace";
 
 export const dynamic = "force-dynamic";
 
@@ -67,16 +68,24 @@ export default async function EnquiriesPage({
     },
   });
 
-  return (
-    <div className="space-y-5">
-      <PageHeader
-        title="Enquiries"
-        description="Every customer request received from WhatsApp, email or added by hand."
-        actions={<ButtonLink href="/enquiries/new" variant="primary">Add a request</ButtonLink>}
-      />
+  const isOverdue = (enquiry: (typeof enquiries)[number]) =>
+    enquiry.createdAt < overdueBefore && !["QUOTED", "CLOSED", "REJECTED", "IGNORED"].includes(enquiry.status);
 
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <nav className="flex flex-wrap gap-1" aria-label="Filter enquiries">
+  return (
+    <AgentWorkspace
+      title="Enquiry Catching Agent"
+      description="See incoming purchase requests from email, WhatsApp, and manual intake, and identify which ones need attention."
+      icon={Inbox}
+      metrics={[
+        { label: "Enquiries shown", value: enquiries.length },
+        { label: "In review", value: enquiries.filter((enquiry) => enquiry.status === "NEEDS_REVIEW").length },
+        { label: "Overdue", value: enquiries.filter(isOverdue).length, emphasis: true },
+      ]}
+      actions={<ButtonLink href="/enquiries/new" variant="primary">Add a request</ButtonLink>}
+    >
+
+      <div className="flex flex-col gap-3 rounded-xl border border-line bg-surface p-3 xl:flex-row xl:items-center xl:justify-between">
+        <nav className="flex flex-wrap gap-1.5" aria-label="Filter enquiries">
           {FILTERS.map((entry) => (
             <Link
               key={entry.key}
@@ -91,11 +100,11 @@ export default async function EnquiriesPage({
             </Link>
           ))}
         </nav>
-        <form className="flex items-center gap-2" action="/enquiries">
+        <form className="flex min-w-0 items-center gap-2" action="/enquiries">
           <label htmlFor="q" className="sr-only">
             Search enquiries
           </label>
-          <div className="relative">
+          <div className="relative min-w-0 flex-1 xl:flex-none">
             <Search size={14} className="pointer-events-none absolute left-2.5 top-2.5 text-muted" aria-hidden />
             <input id="q" name="q" defaultValue={query} placeholder="Customer, reference or text" className={`${inputClass} pl-8 sm:w-64`} />
           </div>
@@ -105,7 +114,7 @@ export default async function EnquiriesPage({
         </form>
       </div>
 
-      <Card>
+      <AgentQueue id="enquiry-queue" title="Enquiries" count={enquiries.length}>
         {enquiries.length === 0 ? (
           <EmptyState
             icon={<Inbox size={18} aria-hidden />}
@@ -136,8 +145,7 @@ export default async function EnquiriesPage({
                 const partial = enquiry.items.filter((item) => item.inventoryStatus === "PARTIAL").length;
                 const sourcing = enquiry.items.filter((item) => item.sourcingStatus !== "NOT_REQUIRED").length;
                 const quotation = enquiry.quotations[0];
-                const overdue =
-                  enquiry.createdAt < overdueBefore && !["QUOTED", "CLOSED", "REJECTED", "IGNORED"].includes(enquiry.status);
+                const overdue = isOverdue(enquiry);
                 return (
                   <tr key={enquiry.id} className="hover:bg-elevated/60">
                     <Td>
@@ -145,7 +153,7 @@ export default async function EnquiriesPage({
                         {enquiry.customerName || enquiry.customerPhone || "Unknown customer"}
                       </Link>
                       <span className="mt-0.5 block text-[11px] text-muted">
-                        {enquiry.publicRef} · {enquiry.channel.toLowerCase()}
+                        <span className="font-mono">{enquiry.publicRef}</span> · {enquiry.channel.toLowerCase()}
                         {enquiry.isDemo ? " · sample" : ""}
                       </span>
                     </Td>
@@ -194,7 +202,7 @@ export default async function EnquiriesPage({
             </tbody>
           </DataTable>
         )}
-      </Card>
+      </AgentQueue>
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
         <p>
@@ -217,6 +225,6 @@ export default async function EnquiriesPage({
           </Link>
         ) : null}
       </div>
-    </div>
+    </AgentWorkspace>
   );
 }

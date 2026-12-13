@@ -25,6 +25,9 @@ import { getOrgLimits, saveOrgLimits } from "@/lib/limits";
 import { getOnboardingReadiness } from "@/lib/onboarding/readiness";
 import { resolveTimezone } from "@/lib/timezones";
 import { BILLABLE_SERVICES, BILLING_UNITS } from "@/lib/sourcing/research/costs";
+import { saveProcurementAutomationPolicy } from "@/lib/procurement/automation";
+import crypto from "node:crypto";
+import { clearIntegration } from "@/lib/integrations/store";
 
 export async function processPreviewJobsAction() {
   if (env.VERCEL_ENV !== "preview") return;
@@ -284,6 +287,86 @@ export async function saveOrganizationAction(formData: FormData) {
   revalidateOrgPath(user.organizationId, "/settings");
   revalidateOrgPath(user.organizationId, "/onboarding");
   redirect("/settings?saved=1#company");
+}
+
+export async function saveProcurementAutomationAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+  const saved = await saveProcurementAutomationPolicy({
+    autoCounteroffer: formData.get("autoCounteroffer") === "on",
+    counterofferDiscountPct: Number(String(formData.get("counterofferDiscountPct") ?? "5")),
+    autoIndependentOutreach: formData.get("autoIndependentOutreach") === "on",
+    maxIndependentSuppliers: Number(String(formData.get("maxIndependentSuppliers") ?? "2")),
+    autoVerbalConfirmation: formData.get("autoVerbalConfirmation") === "on",
+  });
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "procurement.automation_policy_updated",
+    entityType: "AppSetting",
+    entityId: "procurement.automation",
+    meta: saved,
+  });
+  revalidateOrgPath(user.organizationId, "/settings");
+  redirect("/settings?saved=1#procurement");
+}
+
+async function issueForwardingCredential() {
+  const secret = crypto.randomBytes(32).toString("base64url");
+  await saveIntegration({
+    key: "EMAIL_FORWARDING",
+    status: "CONNECTED",
+    secrets: { forwardingSecret: secret },
+    accountLabel: "Forwarding credential",
+    lastError: null,
+    markSuccess: true,
+  });
+  return secret;
+}
+
+export async function createForwardingCredentialAction() {
+  const user = await authorizeOwner();
+  if (!user) return { ok: false as const, error: "Sign in as the owner to manage forwarding credentials." };
+  const secret = await issueForwardingCredential();
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "integration.forwarding_credential_created",
+    entityType: "Integration",
+    entityId: "EMAIL_FORWARDING",
+  });
+  revalidateOrgPath(user.organizationId, "/settings");
+  return { ok: true as const, secret };
+}
+
+export async function rotateForwardingCredentialAction() {
+  const user = await authorizeOwner();
+  if (!user) return { ok: false as const, error: "Sign in as the owner to manage forwarding credentials." };
+  const secret = await issueForwardingCredential();
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "integration.forwarding_credential_rotated",
+    entityType: "Integration",
+    entityId: "EMAIL_FORWARDING",
+  });
+  revalidateOrgPath(user.organizationId, "/settings");
+  return { ok: true as const, secret };
+}
+
+export async function disableForwardingCredentialAction() {
+  const user = await authorizeOwner();
+  if (!user) return { ok: false as const, error: "Sign in as the owner to manage forwarding credentials." };
+  await clearIntegration("EMAIL_FORWARDING", "DISCONNECTED");
+  await writeAudit({
+    actorId: user.id,
+    actorLabel: user.name,
+    action: "integration.forwarding_credential_disabled",
+    entityType: "Integration",
+    entityId: "EMAIL_FORWARDING",
+  });
+  revalidateOrgPath(user.organizationId, "/settings");
+  return { ok: true as const };
 }
 
 export async function addExcludedContactAction(formData: FormData) {

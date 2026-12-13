@@ -262,8 +262,14 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
       await db.whatsAppPriceMessage.deleteMany({
         where: { occurredAt: { lt: new Date(now.getTime() - 183 * 24 * 60 * 60 * 1_000) } },
       });
-      await db.searchCache.deleteMany({ where: { expiresAt: { lt: now } } });
-      return { ok: true, message: `Expired ${expired.count} supplier request(s); removed ${purged} old progress event(s).` };
+             await db.searchCache.deleteMany({ where: { expiresAt: { lt: now } } });
+       return { ok: true, message: `Expired ${expired.count} supplier request(s); removed ${purged} old progress event(s).` };
+     }
+    case JOB_TYPES.REVIEW_PROCUREMENT: {
+      if (!payload.enquiryId) throw new Error("Missing enquiryId");
+      const { orchestrateProcurementReview } = await import("../procurement/review");
+      const result = await orchestrateProcurementReview(payload.enquiryId);
+      return { ok: true, message: `Procurement review: ${result.status}, ${result.comparisons ?? 0} comparison(s)` };
     }
     default:
       return { ok: false, message: `Unknown job type ${job.type}` };

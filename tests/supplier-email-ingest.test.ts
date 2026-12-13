@@ -19,7 +19,7 @@ async function clean() {
   await db.backgroundJob.deleteMany();
 }
 
-async function setupQuote(correlationToken = "A1B2C3D4") {
+async function setupQuote(correlationToken = "A1B2C3D4", providerThreadId = "thread-gulf-1") {
   const owner = await db.user.create({
     data: {
       email: `owner-${randomUUID()}@example.com`,
@@ -59,7 +59,7 @@ async function setupQuote(correlationToken = "A1B2C3D4") {
       enquiryItemId: item.id,
       token: randomUUID(),
       correlationToken,
-      providerThreadId: "thread-gulf-1",
+      providerThreadId,
       status: "SENT",
       sentTo: supplier.email,
       subject: `Quotation request ${enquiry.publicRef} [RFQ-${correlationToken}]`,
@@ -174,6 +174,36 @@ describe("automatic supplier email reply ingestion", () => {
     expect(tables).toHaveLength(1);
     expect(tables[0].header).toEqual(["Description", "Qty", "Unit price", "Currency"]);
     expect(tables[0].rows[0].cells).toEqual(["Gate valve 2 inch", "10", "85.00", "AED"]);
+  });
+
+  it("reads the price basis from the supplier email and keeps an unstated basis unknown", async () => {
+    const deliveredSetup = await setupQuote("BASIS123", "thread-basis-123");
+    const delivered = await ingestSupplierReply({
+      provider: "GMAIL",
+      externalMessageId: "<reply-basis-1@supplier.example>",
+      providerThreadId: "thread-basis-123",
+      from: deliveredSetup.supplier.email!,
+      subject: "Re: Quotation request [RFQ-BASIS123]",
+      body: "Unit price: AED 85.00/pc\nDelivery is included in the price.\nLead time: 7 days",
+    });
+    expect(delivered.handled).toBe(true);
+    const deliveredOffer = await db.supplierOffer.findFirst({ where: { enquiryItemId: deliveredSetup.item.id } });
+    const deliveredEvidence = JSON.parse(deliveredOffer?.evidenceJson ?? "{}") as { priceBasis?: string | null };
+    expect(deliveredEvidence.priceBasis).toBe("DELIVERED");
+
+    const exWorksSetup = await setupQuote("BASIS456", "thread-basis-456");
+    const exWorks = await ingestSupplierReply({
+      provider: "GMAIL",
+      externalMessageId: "<reply-basis-2@supplier.example>",
+      providerThreadId: "thread-basis-456",
+      from: exWorksSetup.supplier.email!,
+      subject: "Re: Quotation request [RFQ-BASIS456]",
+      body: "Unit price: AED 90.00/pc\nFreight is extra.\nLead time: 5 days",
+    });
+    expect(exWorks.handled).toBe(true);
+    const exWorksOffer = await db.supplierOffer.findFirst({ where: { enquiryItemId: exWorksSetup.item.id } });
+    const exWorksEvidence = JSON.parse(exWorksOffer?.evidenceJson ?? "{}") as { priceBasis?: string | null };
+    expect(exWorksEvidence.priceBasis).toBe("EX_WORKS");
   });
 
   it("ignores a sender who is not a known supplier", async () => {

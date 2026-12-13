@@ -14,6 +14,7 @@ const NAMES: Record<IntegrationKey, string> = {
   OCR: "Document text reading",
   STORAGE: "File storage",
   EXCHANGE_RATE: "Currency rates",
+  EMAIL_FORWARDING: "Email forwarding credential",
 };
 
 export async function ensureIntegrations() {
