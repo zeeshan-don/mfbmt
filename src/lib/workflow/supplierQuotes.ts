@@ -16,6 +16,7 @@ import { rfqClarifications } from "../fasteners/requirements";
 import { industrialSpecFromFields, parseIndustrialSpecJson } from "../catalog/industrialSpec";
 import { getCurrentOrganization } from "../organization";
 import { requireTenantId } from "../tenant";
+import { OFFER_PROVENANCE_LABELS, classifyOfferProvenance, offerSourceFor } from "../procurement/provenance";
 import { supplierSendGuard } from "../suppliers/sendGuard";
 import {
   composeSupplierRfq,
@@ -106,16 +107,18 @@ export async function createSupplierQuoteRequest(input: {
   userId: string;
   actorLabel: string;
   draft?: boolean;
+  client?: any;
 }): Promise<{ ok: true; quoteId: string; link: string } | { ok: false; error: string }> {
+  const client = input.client ?? db;
   const [supplier, item] = await Promise.all([
-    db.supplier.findUnique({ where: { id: input.supplierId } }),
-    db.enquiryItem.findUnique({ where: { id: input.enquiryItemId }, include: { enquiry: true } }),
+    client.supplier.findUnique({ where: { id: input.supplierId } }),
+    client.enquiryItem.findUnique({ where: { id: input.enquiryItemId }, include: { enquiry: true } }),
   ]);
   if (!supplier) return { ok: false, error: "Supplier not found." };
   if (!item) return { ok: false, error: "Product line not found." };
   const readiness = procurementReadiness(item);
   const unit = procurementUnit(item.unit);
-  const [current] = await currentInventoryCoverage([item]);
+  const [current] = await currentInventoryCoverage([item], client);
   const quantity = inventoryCoverage(current).toSource;
   if (!readiness.canRequest || !unit || quantity == null) {
     return { ok: false, error: `Product needs clarification or source review before requesting a supplier RFQ. ${readiness.reasons.join(", ")}`.trim() };
@@ -124,7 +127,7 @@ export async function createSupplierQuoteRequest(input: {
   if (!supplier.email && !supplier.whatsapp) {
     return { ok: false, error: "This supplier has no email or WhatsApp number recorded." };
   }
-  const existing = await db.supplierQuote.findFirst({
+  const existing = await client.supplierQuote.findFirst({
     where: { supplierId: input.supplierId, enquiryItemId: item.id, status: { not: "EXPIRED" } },
     select: { id: true, status: true },
   });
@@ -200,7 +203,7 @@ export async function createSupplierQuoteRequest(input: {
     };
   }
 
-  const quote = await db.supplierQuote.create({
+  const quote = await client.supplierQuote.create({
     data: {
       supplierId: supplier.id,
       enquiryItemId: item.id,
@@ -248,7 +251,7 @@ export async function createSupplierQuoteRequest(input: {
     return { ok: true, quoteId: quote.id, link: quoteLink(token) };
   }
 
-  const approval = await db.approval.create({
+  const approval = await client.approval.create({
     data: {
       type: "SUPPLIER_QUOTE_SEND",
       entityType: "SupplierQuote",
@@ -395,9 +398,63 @@ export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise
   const guard = await supplierSendGuard(quote.supplierId);
   if (!guard.ok) return { ok: false, detail: guard.error ?? "Sending is blocked for this supplier." };
 
-  // Reserve the one permitted negotiation round at the purchase-and-supplier
-  // level before any simulated or real delivery happens.
+  const organization = await getCurrentOrganization();
+  const subject = quote.subject ?? `Quotation request — ${organization?.name ?? "Procurement"}`;
+  const body = quote.messageBody ?? "";
+  const emailProvider = await activeEmailProvider();
+  const whatsapp = quote.supplier.whatsapp ? await getWhatsAppCredentials() : null;
+  const channel: "email" | "whatsapp" | null =
+    quote.supplier.email && (emailProvider !== "none" || isDemoMode)
+      ? "email"
+      : quote.supplier.whatsapp && whatsapp
+        ? "whatsapp"
+        : null;
+  if (!channel) {
+    return {
+      ok: false,
+      detail:
+        "No sending channel is configured. Connect a company email account or WhatsApp Business in Settings, or copy the message and send it yourself.",
+    };
+  }
+  const recipient = (channel === "email" ? quote.supplier.email : quote.supplier.whatsapp) as string;
+  let inReplyTo = quote.providerMessageId ?? undefined;
   if (quote.kind === "NEGOTIATION_COUNTEROFFER") {
+    const payload = parseJson<{ subject?: string; body?: string; to?: string | null; sourceQuoteId?: string | null }>(approval.payloadJson, {});
+    if (
+      payload.sourceQuoteId !== quote.sourceQuoteId ||
+      payload.subject !== (quote.subject ?? "") ||
+      payload.body !== (quote.messageBody ?? "") ||
+      (payload.to ?? null) !== recipient
+    ) {
+      return { ok: false, detail: "The approved draft or recipient changed. Request approval again." };
+    }
+    if (channel === "email" && emailProvider === "microsoft365" && quote.sourceQuoteId) {
+      const supplierReply = await db.supplierEmailReply.findFirst({
+        where: {
+          organizationId,
+          supplierQuoteId: quote.sourceQuoteId,
+          supplierId: quote.supplierId,
+          fromAddress: recipient.trim().toLowerCase(),
+          provider: "MICROSOFT365",
+          providerThreadId: quote.providerThreadId,
+          matchingStatus: "MATCHED",
+          reviewStatus: { not: "DISMISSED" },
+          internetMessageId: { not: null },
+        },
+        orderBy: [{ receivedAt: "desc" }, { id: "desc" }],
+        select: { internetMessageId: true },
+      });
+      const replyId = supplierReply?.internetMessageId?.trim().match(/^<?([^<>\s]+@[^<>\s]+)>?$/)?.[1];
+      if (replyId) inReplyTo = `<${replyId}>`;
+      if (!inReplyTo) return { ok: false, detail: "Wait for a matched Outlook reply before sending this counteroffer." };
+    }
+  }
+
+    // Reserve the one permitted negotiation round at the purchase-and-supplier
+  // level before any simulated or real delivery happens. A worker that resumes
+  // after an interruption may find the quote already SENDING; in that case the
+  // round is already reserved by this quote and no re-reservation is needed.
+  if (quote.kind === "NEGOTIATION_COUNTEROFFER" && quote.status !== "SENDING" && quote.status !== "SENT") {
     let reserved: boolean | null = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
@@ -434,36 +491,6 @@ export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise
     }
   }
 
-  const organization = await getCurrentOrganization();
-  const subject = quote.subject ?? `Quotation request — ${organization?.name ?? "Procurement"}`;
-  const body = quote.messageBody ?? "";
-  const emailProvider = await activeEmailProvider();
-  const whatsapp = quote.supplier.whatsapp ? await getWhatsAppCredentials() : null;
-  const channel: "email" | "whatsapp" | null =
-    quote.supplier.email && (emailProvider !== "none" || isDemoMode)
-      ? "email"
-      : quote.supplier.whatsapp && whatsapp
-        ? "whatsapp"
-        : null;
-  if (!channel) {
-    return {
-      ok: false,
-      detail:
-        "No sending channel is configured. Connect a company email account or WhatsApp Business in Settings, or copy the message and send it yourself.",
-    };
-  }
-  const recipient = (channel === "email" ? quote.supplier.email : quote.supplier.whatsapp) as string;
-  if (quote.kind === "NEGOTIATION_COUNTEROFFER") {
-    const payload = parseJson<{ subject?: string; body?: string; to?: string | null; sourceQuoteId?: string | null }>(approval.payloadJson, {});
-    if (
-      payload.sourceQuoteId !== quote.sourceQuoteId ||
-      payload.subject !== (quote.subject ?? "") ||
-      payload.body !== (quote.messageBody ?? "") ||
-      (payload.to ?? null) !== recipient
-    ) {
-      return { ok: false, detail: "The approved draft or recipient changed. Request approval again." };
-    }
-  }
   const limitedApproval = approval;
 
   const result = await sendOutboundOnce(
@@ -490,7 +517,7 @@ export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise
         };
       }
       if (channel === "email") {
-        const sent = await sendEmail({ to: recipient, subject, text: body, threadId: quote.providerThreadId ?? undefined, inReplyTo: quote.providerMessageId ?? undefined, references: quote.providerMessageId ?? undefined });
+        const sent = await sendEmail({ to: recipient, subject, text: body, threadId: quote.providerThreadId ?? undefined, inReplyTo, references: inReplyTo });
         if (sent.ok) {
           if (sent.simulated) {
             return {
@@ -883,6 +910,32 @@ export async function recordSupplierResponse(
   // unstated freight line genuinely unknown.
   const delivered = input.priceBasis === "DELIVERED";
 
+  // A counteroffer response or a second reply from the same supplier is a
+  // revision, not an independent benchmark. The earlier offer is linked so the
+  // revision chain stays visible.
+    // Only a prior written supplier quote makes this form submission a revision.
+  // Catalogue listings and sourcing results from the same supplier are not
+  // written quotes, so they must not relabel the first reply as a revision.
+  const earlierOffer = await db.supplierOffer.findFirst({
+    where: {
+      enquiryItemId: quote.enquiryItemId,
+      supplierId: quote.supplierId,
+      sourceType: { notIn: ["INTERNAL_DB", "INTERNAL_SUPPLIER_RECORD", "INTERNAL", "PUBLIC_WEB", "MARKETPLACE", "SEARCH_RESULT", "PAGE", "SEARCH_SNIPPET"] },
+    },
+    orderBy: { createdAt: "asc" },
+    select: { id: true },
+  });
+  const provenance = classifyOfferProvenance({
+    offerSource: "INDEPENDENT",
+    supplierId: quote.supplierId,
+    supplierName: quote.supplier.name,
+    parentOfferId: quote.sourceOfferId ?? null,
+    hasEarlierSupplierOffer: Boolean(quote.kind === "NEGOTIATION_COUNTEROFFER" || quote.sourceQuoteId || earlierOffer),
+    quoteKind: quote.kind,
+  });
+  const parentOfferId =
+    quote.sourceOfferId ?? (provenance === "SAME_SUPPLIER_REVISION" ? earlierOffer?.id ?? null : null);
+
   const offer = await db.supplierOffer.create({
     data: {
       enquiryItemId: quote.enquiryItemId,
@@ -903,6 +956,7 @@ export async function recordSupplierResponse(
       validityDate,
       status: "QUOTE_RECEIVED",
       sourceType: "SUPPLIER_QUOTE",
+      offerSource: offerSourceFor(provenance),
       quotedAt: new Date(),
       quoteRef: quote.id,
       offeredSpecJson: stringifyJson(offeredSpec),
@@ -910,6 +964,9 @@ export async function recordSupplierResponse(
       verificationStatus: "UNVERIFIED",
       evidenceJson: stringifyJson({
         submittedBySupplier: true,
+        provenance,
+        provenanceLabel: OFFER_PROVENANCE_LABELS[provenance],
+        revisedFromOfferId: parentOfferId,
         receivedAt: new Date().toISOString(),
         availability: input.availability ?? null,
         notes: input.notes ?? null,
@@ -925,6 +982,7 @@ export async function recordSupplierResponse(
         match: { status: match.status, reasons: match.reasons ?? [], mismatches: match.mismatches ?? [] },
       }),
       quoteItemId: item.id,
+      parentOfferId,
     },
   });
 

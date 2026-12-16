@@ -15,6 +15,7 @@ export type CreateNegotiationInput = {
   targetPaymentTerms?: string | null;
   userId: string;
   actorLabel: string;
+  client?: any;
 };
 
 const FORBIDDEN_NEGOTIATION_PHRASES = [
@@ -45,8 +46,9 @@ export async function createNegotiationCounteroffer(
 ): Promise<{ ok: true; quoteId: string } | { ok: false; error: string }> {
   const organizationId = await requireTenantId();
   const organization = await getCurrentOrganization();
+  const client = input.client ?? db;
 
-  const sourceQuote = await db.supplierQuote.findFirst({
+  const sourceQuote = await client.supplierQuote.findFirst({
     where: { id: input.sourceQuoteId },
     include: { supplier: true, items: true, enquiryItem: { include: { enquiry: true } } },
   });
@@ -62,7 +64,7 @@ export async function createNegotiationCounteroffer(
 
   // One negotiation round per supplier per purchase, counted only when delivery
   // is confirmed. A draft that has not been sent does not consume a round.
-  const deliveredRounds = await db.supplierQuote.count({
+  const deliveredRounds = await client.supplierQuote.count({
     where: {
       organizationId,
       kind: "NEGOTIATION_COUNTEROFFER",
@@ -76,7 +78,7 @@ export async function createNegotiationCounteroffer(
   }
 
   const sourceOffer = sourceQuote.items[0]?.id
-    ? await db.supplierOffer.findFirst({ where: { quoteItemId: sourceQuote.items[0].id } })
+    ? await client.supplierOffer.findFirst({ where: { quoteItemId: sourceQuote.items[0].id } })
     : null;
 
   const crypto = await import("node:crypto");
@@ -136,7 +138,7 @@ export async function createNegotiationCounteroffer(
     return { ok: false, error: problems.join(" ") };
   }
 
-  const quote = await db.supplierQuote.create({
+  const quote = await client.supplierQuote.create({
     data: {
       kind: "NEGOTIATION_COUNTEROFFER",
       supplierId: sourceQuote.supplierId,
@@ -162,7 +164,7 @@ export async function createNegotiationCounteroffer(
       }),
       roundNumber: 1,
       items: {
-        create: sourceQuote.items.map((item) => ({
+        create: sourceQuote.items.map((item: any) => ({
           description: item.description,
           quantity: item.quantity,
           unit: item.unit,

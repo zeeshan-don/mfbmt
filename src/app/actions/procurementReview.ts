@@ -6,7 +6,12 @@ import { requirePermission, requireUser } from "@/lib/auth";
 import { requireTenantId } from "@/lib/tenant";
 import { enqueueJob } from "@/lib/workflow/jobs";
 import { JOB_TYPES } from "@/lib/constants";
-import { recordBuyerOffer, confirmBuyerOffer, compareOffers, ensureComparison, applyComparisonResult, createFindingIfThreshold } from "@/lib/procurement/review";
+import {
+  recordBuyerOffer,
+  confirmBuyerOffer,
+  orchestrateProcurementReview,
+  recordDecision,
+} from "@/lib/procurement/review";
 
 export async function recordBuyerOfferAction(formData: FormData) {
   await requirePermission("enquiries.view");
@@ -49,95 +54,25 @@ export async function recordBuyerOfferAction(formData: FormData) {
     terms: { paymentTerms: formData.get("paymentTerms") || undefined, leadTime: formData.get("leadTime") || undefined, priceBasis: priceBasis || undefined },
     evidence: { note: formData.get("evidence") || undefined, correspondence: formData.get("correspondence") || undefined },
   });
-  // If an eligible, independently sourced offer exists for the same purchase
-  // line, ensure comparison. Verbal offers that are still awaiting written
-  // confirmation cannot produce an approvable package.
-  const independent = await db.supplierOffer.findFirst({
-    where: {
-      organizationId: orgId,
-      ...(enquiryItemId ? { enquiryItemId } : { enquiryItem: { enquiryId } }),
-      offerSource: "INDEPENDENT",
-      isEligible: true,
-    },
-    orderBy: { createdAt: "desc" },
-  });
-  if (!offer.awaitingConfirmation && independent && offer.price != null && independent.unitPrice != null) {
-    let indEvidence: Record<string, unknown> = {};
-    try { indEvidence = JSON.parse(independent.evidenceJson || "{}"); } catch { indEvidence = {}; }
-    const item = enquiryItemId ? await db.enquiryItem.findUnique({ where: { id: enquiryItemId } }) : null;
-    const cmp = await ensureComparison({
-      organizationId: orgId,
-      enquiryId,
-      enquiryItemId: enquiryItemId ?? independent.enquiryItemId ?? null,
-      buyerOfferId: offer.id,
-      independentOfferId: independent.id,
-    });
-    const result = compareOffers(
-      {
-        price: offer.price,
-        currency: offer.currency,
-        quantity: offer.quantity,
-        quantityUnit: offer.quantityUnit,
-        scope: offer.scope,
-        priceBasis: priceBasis,
-        terms: JSON.parse(offer.termsJson || "{}"),
-      },
-      {
-        price: independent.unitPrice,
-        currency: independent.currency,
-        quantity: independent.procurementQuantity ?? independent.quantityAvailable,
-        quantityUnit: item?.unit ?? null,
-        scope: independent.productTitle,
-        priceBasis: (indEvidence.priceBasis as string | null | undefined) ?? null,
-        terms: {},
-      },
-    );
-    await applyComparisonResult(cmp.id, result);
-    if (result.status === "COMPARABLE") {
-      await createFindingIfThreshold({
-        comparisonId: cmp.id,
-        organizationId: orgId,
-        thresholdAmount: 1000,
-        thresholdPct: 10,
-        buyerPrice: offer.price,
-        independentPrice: independent.unitPrice,
-        currency: offer.currency,
-      });
-      const existingPkg = await db.decisionPackage.findFirst({ where: { enquiryId, comparisonId: cmp.id } });
-      if (!existingPkg) {
-        await db.decisionPackage.create({
-          data: {
-            organizationId: orgId,
-            enquiryId,
-            comparisonId: cmp.id,
-            status: "PENDING",
-            snapshotJson: JSON.stringify({
-              buyerOfferId: offer.id,
-              buyerOfferVersion: offer.version,
-              independentOfferId: independent.id,
-              independentOfferVersion: independent.version,
-              comparisonUpdatedAt: cmp.updatedAt?.toISOString() ?? null,
-              result,
-              signature: JSON.stringify({
-                buyerOfferId: offer.id,
-                buyerOfferVersion: offer.version,
-                independentOfferId: independent.id,
-                independentOfferVersion: independent.version,
-                comparisonUpdatedAt: cmp.updatedAt?.toISOString() ?? null,
-                result,
-              }),
-            }),
-          },
-        });
-      }
-    }
+
+  // One shared verification path for the worker and this action. It re-checks
+  // provenance (the independent offer must come from a different supplier and
+  // must not be a revision), every required commercial dimension, and the
+  // decimal price difference. A failed check is recorded on the comparison so
+  // the owner sees which fields are missing or different.
+  try {
+    await orchestrateProcurementReview(enquiryId);
+  } catch (error) {
+    console.error("procurement review failed", error);
   }
+
   try {
     await enqueueJob({ type: JOB_TYPES.REVIEW_PROCUREMENT as any, payload: { enquiryId }, idempotencyKey: `procurement-review:${enquiryId}:${offer.id}` });
   } catch (e) { console.error("enqueue review failed", e); }
   revalidatePath(`/enquiries/${enquiryId}`);
   revalidatePath("/quote-tracking");
   revalidatePath("/price-review");
+  revalidatePath("/decisions");
 }
 
 export async function confirmBuyerOfferAction(formData: FormData) {
@@ -151,8 +86,17 @@ export async function confirmBuyerOfferAction(formData: FormData) {
   revalidatePath(`/enquiries/${offer.enquiryId}`);
   revalidatePath("/quote-tracking");
   revalidatePath("/price-review");
+  revalidatePath("/decisions");
 }
 
+/**
+ * Owner decision with a fresh verification of the exact evidence.
+ *
+ * `recordDecision` revalidates the offer versions, the comparison timestamp,
+ * the supplier provenance and the decimal difference inside a serializable
+ * transaction. A stale or no-longer-valid package is marked STALE instead of
+ * being approved, and the owner sees the reason.
+ */
 export async function recordDecisionAction(formData: FormData) {
   const user = await requireUser();
   if (user.role !== "OWNER") throw new Error("Not authorized");
@@ -160,56 +104,21 @@ export async function recordDecisionAction(formData: FormData) {
   const decision = String(formData.get("decision") || "");
   const reason = String(formData.get("reason") || "");
   if (!packageId || !decision) return;
-  const pkg = await db.decisionPackage.findUnique({ where: { id: packageId }, include: { comparison: true } });
-  if (!pkg || pkg.status !== "PENDING") throw new Error("Decision package is not pending");
+  if (!["approve", "reject", "clarify"].includes(decision)) throw new Error("Unknown decision");
 
-  // Bind the decision to the exact quote versions captured when the package was
-  // created. Re-check inside a transaction so a concurrent quote change or a
-  // stale page cannot approve an outdated package.
-  const stale = await db.$transaction(async (tx) => {
-    const current = await tx.decisionPackage.findUnique({ where: { id: packageId }, include: { comparison: true } });
-    if (!current || current.status !== "PENDING") return "not-pending";
-    const snap = (() => {
-      try { return JSON.parse(current.snapshotJson || "{}"); } catch { return {}; }
-    })() as {
-      buyerOfferId?: string | null;
-      buyerOfferVersion?: number | null;
-      independentOfferId?: string | null;
-      independentOfferVersion?: number | null;
-      comparisonUpdatedAt?: string | null;
-    };
-    const buyerOfferId = current.comparison?.buyerOfferId ?? snap.buyerOfferId ?? null;
-    const independentOfferId = current.comparison?.independentOfferId ?? snap.independentOfferId ?? null;
-    const buyer = buyerOfferId ? await tx.buyerOffer.findUnique({ where: { id: buyerOfferId } }) : null;
-    const independent = independentOfferId ? await tx.supplierOffer.findUnique({ where: { id: independentOfferId } }) : null;
-    const comparisonChanged =
-      !!current.comparison &&
-      !!snap.comparisonUpdatedAt &&
-      snap.comparisonUpdatedAt !== current.comparison.updatedAt.toISOString();
-    const buyerChanged =
-      snap.buyerOfferVersion != null && !!buyer && buyer.version !== snap.buyerOfferVersion;
-    const independentChanged =
-      snap.independentOfferVersion != null && !!independent && independent.version !== snap.independentOfferVersion;
-    if (comparisonChanged || buyerChanged || independentChanged) {
-      await tx.decisionPackage.update({ where: { id: current.id }, data: { status: "STALE" } });
-      return "stale";
-    }
-    const updated = await tx.decisionPackage.updateMany({
-      where: { id: packageId, status: "PENDING" },
-      data: {
-        status: decision === "approve" ? "APPROVED" : decision === "reject" ? "REJECTED" : "CLARIFICATION_REQUESTED",
-        decidedById: user.id,
-        decidedAt: new Date(),
-        decisionReason: reason || null,
-      },
-    });
-    return updated.count === 1 ? "ok" : "not-pending";
-  }, { isolationLevel: "Serializable" });
+  const pkg = await db.decisionPackage.findFirst({ where: { id: packageId, organizationId: user.organizationId } });
+  if (!pkg) throw new Error("Decision package not found");
 
-  if (stale === "not-pending") throw new Error("Decision package is not pending");
-  if (stale === "stale") throw new Error("Decision package is outdated; refresh and decide again");
+  await recordDecision({
+    packageId,
+    decision: decision as "approve" | "reject" | "clarify",
+    reason,
+    userId: user.id,
+  });
+
   revalidatePath("/reporting");
   revalidatePath("/assistant");
+  revalidatePath("/decisions");
   revalidatePath(`/enquiries/${pkg.enquiryId}`);
 }
 
@@ -233,6 +142,7 @@ export async function decideProcurementApprovalAction(formData: FormData) {
   });
   if (!result.ok) throw new Error(result.error);
   revalidatePath("/assistant");
+  revalidatePath("/decisions");
   if (approval.enquiryId) revalidatePath(`/enquiries/${approval.enquiryId}`);
   revalidatePath("/suppliers/outreach");
   revalidatePath("/suppliers/negotiations");
@@ -250,4 +160,5 @@ export async function dismissFindingAction(formData: FormData) {
   });
   revalidatePath("/anti-commission");
   revalidatePath("/price-review");
+  revalidatePath("/decisions");
 }

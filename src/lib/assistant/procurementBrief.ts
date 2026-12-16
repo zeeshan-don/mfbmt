@@ -1,6 +1,7 @@
 import { db } from "@/lib/db";
 import { formatMoney } from "@/lib/format";
 import { parseJson, parseStringArray } from "@/lib/json";
+import { classifyOfferProvenance, isIndependentProvenance } from "@/lib/procurement/provenance";
 
 export type ProcurementBriefItem = {
   id: string;
@@ -30,6 +31,21 @@ export type ProcurementBrief = {
 function money(value: number | null | undefined, currency: string | null | undefined) {
   if (value == null) return null;
   return formatMoney(value, currency || "AED");
+}
+
+function isWrittenBaselineQuote(source: string | null | undefined): boolean {
+  const value = (source ?? "").trim().toUpperCase();
+  return (
+    value === "UPLOAD" ||
+    value === "QUOTE" ||
+    value === "BUYER_SUBMITTED" ||
+    value === "SUBMITTED" ||
+    value.includes("QUOTE")
+  );
+}
+
+function buyerLabel(source: string | null | undefined): string {
+  return isWrittenBaselineQuote(source) ? "Buyer quote" : "Buyer target";
 }
 
 function oneLine(parts: Array<string | null | undefined>) {
@@ -133,9 +149,14 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
             enquiryItemId: { in: quoteEnquiryItemIds },
             organizationId,
             offerSource: "INDEPENDENT",
-            OR: [
-              { isEligible: true },
-              { verificationStatus: "UNVERIFIED", matchStatus: { in: ["EXACT", "EQUIVALENT"] } },
+            AND: [
+              { sourceType: { notIn: ["INTERNAL_DB", "INTERNAL_SUPPLIER_RECORD", "INTERNAL", "PUBLIC_WEB", "MARKETPLACE", "SEARCH_RESULT", "PAGE", "SEARCH_SNIPPET"] } },
+              {
+                OR: [
+                  { isEligible: true },
+                  { verificationStatus: "UNVERIFIED", matchStatus: { in: ["EXACT", "EQUIVALENT"] } },
+                ],
+              },
             ],
           },
           orderBy: { unitPrice: "asc" },
@@ -167,6 +188,17 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
     if (!offer.enquiryItemId || offer.unitPrice == null) continue;
     const evidence = parseJson<{ priceBasis?: unknown }>(offer.evidenceJson, {});
     if (!offer.isEligible && typeof evidence.priceBasis !== "string") continue;
+    // A legacy INDEPENDENT label is re-checked against the buyer's supplier.
+    const buyerForItem = quoteBuyerByEnquiryItem.get(offer.enquiryItemId);
+    const provenance = classifyOfferProvenance({
+      offerSource: offer.offerSource,
+      supplierId: offer.supplierId,
+      supplierName: offer.supplierName,
+      buyerSupplierId: buyerForItem?.supplierId ?? null,
+      buyerSupplierName: buyerForItem?.supplierName ?? "",
+      parentOfferId: offer.parentOfferId,
+    });
+    if (!isIndependentProvenance(provenance)) continue;
     if (!quoteIndependentByItem.has(offer.enquiryItemId)) quoteIndependentByItem.set(offer.enquiryItemId, offer);
   }
   const quotesByItem = new Map<string, typeof quotes>();
@@ -175,6 +207,13 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
     const list = quotesByItem.get(quote.enquiryItemId) ?? [];
     list.push(quote);
     quotesByItem.set(quote.enquiryItemId, list);
+  }
+  const independentCheckQuoteByItem = new Map<string, (typeof quotes)[number]>();
+  for (const quote of quotes) {
+    if (!quote.enquiryItemId) continue;
+    const terms = parseJson<Record<string, unknown>>(quote.requestedTermsJson ?? "{}", {});
+    if (terms.independentPriceCheck !== true) continue;
+    if (!independentCheckQuoteByItem.has(quote.enquiryItemId)) independentCheckQuoteByItem.set(quote.enquiryItemId, quote);
   }
   const quoteById = new Map(quotes.map((quote) => [quote.id, quote]));
 
@@ -205,19 +244,61 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
     const diff = comparisonDifference(comparison?.differenceJson);
     const missing = parseStringArray(comparison?.missingJson);
     const differences = parseStringArray(comparison?.differencesJson);
+    const buyerTerms = parseJson<Record<string, unknown>>(buyer?.termsJson, {});
+    const buyerLabelValue = buyerLabel(buyer?.source);
     const buyerAmount = money(buyer?.price, buyer?.currency ?? pkg.enquiry.currency);
-    const independentAmount = money(independent?.unitPrice, independent?.currency ?? pkg.enquiry.currency);
+    const independentOnRequest = independent && (independent.unitPrice == null || independent.unitPrice <= 0) && /on\s*request/i.test(((independent as any).availability ?? (independent as any).evidenceJson) ?? "");
+    const independentAmount = independentOnRequest ? "price on request" : money(independent?.unitPrice, independent?.currency ?? pkg.enquiry.currency);
+    const buyerLeadTime = buyerTerms.leadTime ?? buyerTerms.leadTimeDays ?? null;
+    const independentLeadTime = independent?.leadTimeDays ?? null;
+    const leadTimesMatch =
+      buyerLeadTime != null &&
+      independentLeadTime != null &&
+      String(buyerLeadTime).trim().toLowerCase() === String(independentLeadTime).trim().toLowerCase();
+    const normalizeDate = (value: unknown): string | null => {
+      if (value == null || value === "") return null;
+      const date = new Date(String(value));
+      return Number.isNaN(date.getTime()) ? String(value).trim().toLowerCase() : date.toISOString().slice(0, 10);
+    };
+    const buyerDeliveryDate =
+      buyerTerms.deliveryDate ?? buyerTerms.delivery_date ?? buyerTerms.requestedDeliveryDate ?? null;
+    const independentDeliveryDate =
+      (independent as { deliveryDate?: unknown } | null)?.deliveryDate ??
+      parseJson<Record<string, unknown>>((independent as { termsJson?: string } | null)?.termsJson, {}).deliveryDate ??
+      null;
+    const deliveryDatesMatch =
+      normalizeDate(buyerDeliveryDate) != null &&
+      normalizeDate(buyerDeliveryDate) === normalizeDate(independentDeliveryDate);
+    const matchPhrase = deliveryDatesMatch ? " and delivery date" : leadTimesMatch ? " and lead time" : "";
+    const independentQuantity = independent?.procurementQuantity ?? independent?.quantityAvailable ?? null;
+    const quantityVerified =
+      buyer?.quantity != null &&
+      independentQuantity != null &&
+      Number(buyer.quantity) === Number(independentQuantity);
+    const lineTotalAmount =
+      quantityVerified && diff.difference != null && buyer?.quantity != null
+        ? money(Math.abs(diff.difference * buyer.quantity), diff.currency ?? buyer?.currency ?? pkg.enquiry.currency)
+        : null;
     const revisedAmount = money(
       negotiationOffer?.unitPrice ?? negotiationQuote?.items[0]?.unitPrice,
       negotiationOffer?.currency ?? negotiationQuote?.items[0]?.currency ?? pkg.enquiry.currency,
     );
     const differenceAmount = money(diff.difference == null ? null : Math.abs(diff.difference), diff.currency ?? buyer?.currency ?? pkg.enquiry.currency);
     const evidence = [
-      buyer ? `Buyer target: ${buyerAmount ?? "price not recorded"}${buyer.scope ? ` — ${buyer.scope}` : ""}` : null,
+      buyer ? `${buyerLabelValue}: ${buyerAmount ?? "price not recorded"}${buyer.scope ? ` — ${buyer.scope}` : ""}` : null,
       supplierOriginalOffer ? `Supplier original offer: ${supplierOriginalAmount ?? "price not recorded"}` : null,
       negotiationQuote ? `Same supplier revised price: ${revisedAmount ?? "price not recorded"}` : null,
       independent ? `Independent quote: ${independentAmount ?? "price not recorded"}${independent.supplierName ? ` from ${independent.supplierName}` : ""}` : null,
+      (() => {
+        const checkQuote = comparison?.enquiryItemId ? independentCheckQuoteByItem.get(comparison.enquiryItemId) : null;
+        const terms = checkQuote ? parseJson<Record<string, unknown>>(checkQuote.requestedTermsJson ?? "{}", {}) : null;
+        const evidenceText = typeof terms?.selectionEvidence === "string" ? terms.selectionEvidence : null;
+        return evidenceText ? `Qualified supplier because: ${evidenceText}` : null;
+      })(),
       comparison?.status ? `Comparison: ${comparison.status === "COMPARABLE" ? "same scope, quantity and terms" : comparison.status === "INSUFFICIENT" ? "missing information" : "terms differ"}` : null,
+      diff.difference != null && differenceAmount
+        ? `Price difference: ${differenceAmount} per unit${lineTotalAmount ? ` (${lineTotalAmount} total${quantityVerified && buyer?.quantity != null ? ` for ${buyer.quantity}${buyer.quantityUnit ? ` ${buyer.quantityUnit}` : ""}` : ""})` : ""}`
+        : null,
     ].filter((line): line is string => Boolean(line));
 
     let title = "Review this purchase.";
@@ -227,8 +308,11 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
     let needsOwner = false;
 
     if (pkg.status === "STALE") {
-      title = "The earlier decision needs a fresh review.";
-      summary = "A quote changed after the decision package was prepared. The old decision can no longer be approved.";
+      const freshQuoteNeeded = /fresh supplier quote/i.test(pkg.decisionReason ?? "");
+      title = freshQuoteNeeded ? "A fresh supplier quote is needed." : "The earlier decision needs a fresh review.";
+      summary = freshQuoteNeeded
+        ? "The last comparable supplier quote expired or is no longer eligible. The previous recommendation is stale until a new quote arrives."
+        : "A quote changed after the decision package was prepared. The old decision can no longer be approved.";
       next = "Open the purchase and review the updated quotes.";
       tone = "stale";
       needsOwner = true;
@@ -236,17 +320,17 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
       title = negotiationQuote?.status === "RESPONDED" ? "The supplier revised the quote." : "Ready for your approval.";
       if (diff.difference != null && differenceAmount) {
         summary = diff.difference < 0
-          ? `I found a comparable offer for ${differenceAmount} less. Both quotes cover the same work and delivery date.`
+          ? `I found a comparable offer for ${differenceAmount} less. Both quotes cover the same work${matchPhrase}.`
           : diff.difference > 0
             ? `The buyer's offer is ${differenceAmount} lower than the comparable supplier quote for the same work.`
-            : "The buyer's offer and the independent quote match for the same work and delivery date.";
+            : `The buyer's offer and the independent quote match for the same work${matchPhrase}.`;
       } else {
         summary = "Both quotes are comparable. The price difference is ready for your review.";
       }
       if (revisedAmount) {
         summary = oneLine([
           `The same supplier revised the price to ${revisedAmount}.`,
-          buyerAmount ? `Your target buyer price was ${buyerAmount}.` : null,
+          buyerAmount ? `Your ${buyerLabelValue === "Buyer quote" ? "buyer quote" : "target buyer price"} was ${buyerAmount}.` : null,
           supplierOriginalAmount ? `The supplier's first written offer was ${supplierOriginalAmount}.` : null,
           independentAmount ? `The best independent quote is ${independentAmount}.` : "I am still waiting for a comparable independent quote.",
           "The comparison uses the same scope and delivery terms.",
@@ -296,7 +380,7 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
       packageId: pkg.status === "PENDING" && comparison?.status === "COMPARABLE" ? pkg.id : undefined,
       approvalId: pendingApproval?.id,
       amountLine: oneLine([
-        buyerAmount ? `Buyer target ${buyerAmount}` : null,
+        buyerAmount ? `${buyerLabelValue} ${buyerAmount}` : null,
         supplierOriginalAmount ? `Supplier original ${supplierOriginalAmount}` : null,
         revisedAmount ? `Same supplier revised ${revisedAmount}` : null,
         independentAmount ? `Best independent ${independentAmount}` : null,
@@ -304,7 +388,7 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
       evidence,
       links: {
         review: `/enquiries/${pkg.enquiryId}#procurement-review`,
-        quotes: `/quote-tracking?purchase=${encodeURIComponent(pkg.enquiry.publicRef)}`,
+        quotes: `/enquiries/${pkg.enquiryId}#evidence-timeline`,
       },
     };
     (needsOwner ? attention : progress).push(item);
@@ -334,7 +418,7 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
           evidence: [`Written confirmation: ${quote.subject ?? "supplier reply"}`],
           links: {
             review: `/enquiries/${enquiryId}#procurement-review`,
-            quotes: `/quote-tracking?purchase=${encodeURIComponent(enquiry.publicRef)}`,
+            quotes: `/enquiries/${enquiryId}#evidence-timeline`,
           },
         });
       } else if (quote.status === "RESPONDED") {
@@ -369,7 +453,7 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
           evidence: [`Purchase line: ${enquiryItem.description}`],
           links: {
             review: `/enquiries/${enquiryId}#procurement-review`,
-            quotes: `/quote-tracking?purchase=${encodeURIComponent(enquiry.publicRef)}`,
+            quotes: `/enquiries/${enquiryId}#evidence-timeline`,
           },
         });
       }
@@ -381,6 +465,7 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
     const approval = approvalByQuoteId.get(quote.id) ?? null;
     const buyerOffer = quoteBuyerByEnquiryItem.get(quote.enquiryItemId) ?? null;
     const buyerAmount = money(buyerOffer?.price, buyerOffer?.currency ?? enquiry.currency);
+    const buyerLabelValue = buyerLabel(buyerOffer?.source);
     if (isNegotiation && ["DRAFT", "AWAITING_APPROVAL"].includes(quote.status)) {
       seen.add(enquiryId);
       const requested = parseJson<{ targetPrice?: unknown; targetCurrency?: unknown }>(quote.requestedTermsJson, {});
@@ -404,19 +489,19 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
         tone: "approval",
         approvalId: approval?.id,
         amountLine: oneLine([
-          buyerAmount ? `Buyer target ${buyerAmount}` : null,
+          buyerAmount ? `${buyerLabelValue} ${buyerAmount}` : null,
           amount ? `Supplier current ${amount}` : null,
           targetAmount ? `Counteroffer ${targetAmount}` : null,
         ]) || undefined,
         evidence: [
           `Buyer's purchase: ${enquiryItem.description}`,
-          buyerAmount ? `Buyer's target price: ${buyerAmount}` : null,
+          buyerAmount ? `${buyerLabelValue === "Buyer quote" ? "Buyer's quote price" : "Buyer's target price"}: ${buyerAmount}` : null,
           amount ? `Supplier's current price: ${amount}` : null,
           targetAmount ? `Requested price: ${targetAmount}` : null,
         ].filter((line): line is string => Boolean(line)),
         links: {
           review: `/enquiries/${enquiryId}#procurement-review`,
-          quotes: `/quote-tracking?purchase=${encodeURIComponent(enquiry.publicRef)}`,
+          quotes: `/enquiries/${enquiryId}#evidence-timeline`,
         },
       });
       continue;
@@ -426,6 +511,7 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
       const buyerOffer = quoteBuyerByEnquiryItem.get(quote.enquiryItemId) ?? null;
       const independentOffer = quoteIndependentByItem.get(quote.enquiryItemId) ?? null;
       const buyerAmount = money(buyerOffer?.price, buyerOffer?.currency ?? enquiry.currency);
+      const buyerLabelValue = buyerLabel(buyerOffer?.source);
       const revisedSourceQuote = quote.sourceQuoteId ? quoteById.get(quote.sourceQuoteId) ?? null : null;
       const revisedSourceItem = revisedSourceQuote?.items?.[0] ?? null;
       const revisedSupplierOriginalOffer = revisedSourceItem ? offerByQuoteItem.get(revisedSourceItem.id) ?? null : null;
@@ -452,21 +538,21 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
         needsOwner: true,
         tone: "approval",
         amountLine: oneLine([
-          buyerAmount ? `Buyer target ${buyerAmount}` : null,
+          buyerAmount ? `${buyerLabelValue} ${buyerAmount}` : null,
           revisedSupplierOriginalAmount ? `Supplier original ${revisedSupplierOriginalAmount}` : null,
           amount ? `Revised supplier ${amount}` : null,
           independentIsOtherSupplier && independentAmount ? `Best independent ${independentAmount}` : null,
         ]) || undefined,
         evidence: [
           `Buyer's purchase: ${enquiryItem.description}`,
-          buyerAmount ? `Buyer's target price: ${buyerAmount}` : null,
+          buyerAmount ? `${buyerLabelValue === "Buyer quote" ? "Buyer's quote price" : "Buyer's target price"}: ${buyerAmount}` : null,
           revisedSupplierOriginalAmount ? `Supplier's first written offer: ${revisedSupplierOriginalAmount}` : null,
           amount ? `Revised supplier price: ${amount}` : null,
           independentIsOtherSupplier && independentAmount ? `Independent supplier price: ${independentAmount}` : null,
         ].filter((line): line is string => Boolean(line)),
         links: {
           review: `/enquiries/${enquiryId}#procurement-review`,
-          quotes: `/quote-tracking?purchase=${encodeURIComponent(enquiry.publicRef)}`,
+          quotes: `/enquiries/${enquiryId}#evidence-timeline`,
         },
       });
       continue;
@@ -494,7 +580,7 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
         evidence: [`Purchase line: ${enquiryItem.description}`],
         links: {
           review: `/enquiries/${enquiryId}#procurement-review`,
-          quotes: `/quote-tracking?purchase=${encodeURIComponent(enquiry.publicRef)}`,
+          quotes: `/enquiries/${enquiryId}#evidence-timeline`,
         },
       });
     }
@@ -520,7 +606,7 @@ export async function buildProcurementBrief(organizationId: string): Promise<Pro
       evidence: line ? [`Requested line: ${line.description}`] : [],
       links: {
         review: `/enquiries/${enquiry.id}#procurement-review`,
-        quotes: `/quote-tracking?purchase=${encodeURIComponent(enquiry.publicRef)}`,
+        quotes: `/enquiries/${enquiry.id}#evidence-timeline`,
       },
     });
   }

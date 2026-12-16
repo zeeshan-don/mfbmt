@@ -49,6 +49,7 @@ function buildMime(input: {
     `To: ${encodeHeader(input.to)}`,
     `Subject: ${encodeHeader(input.subject)}`,
     "MIME-Version: 1.0",
+    "X-Argus-Outbound: true",
   ];
   if (input.inReplyTo) headers.push(`In-Reply-To: ${encodeHeader(input.inReplyTo)}`);
   if (input.references) headers.push(`References: ${encodeHeader(input.references)}`);

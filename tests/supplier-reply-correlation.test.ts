@@ -109,6 +109,32 @@ describe("supplier reply correlation", () => {
 });
 
 describe("supplier quote term extraction", () => {
+  it("prefers the supplier's product line over a heading and an item label in the quoted RFQ", () => {
+    const terms = extractSupplierQuoteTerms(
+      [
+        "Quotation for your review",
+        "Weekly pricing update",
+        "Ball valve 2 inch SS316 Class 150",
+        "Unit price: AED 120.00/pc",
+        "Delivery is included in the price.",
+        "On Mon, 14 Dec 2026, Procurement wrote:",
+        "Item: Butterfly valve 3 inch SS304 Class 300",
+      ].join("\n"),
+      "Re: RFQ",
+    );
+    expect(terms.description).toBe("Ball valve 2 inch SS316 Class 150");
+    expect(terms.unitPrice).toBe(120);
+    expect(terms.priceBasis).toBe("DELIVERED");
+  });
+
+  it("retains an unrecognized supplier part description without borrowing the buyer's description", () => {
+    const terms = extractSupplierQuoteTerms(
+      "ZX427-SPEC-V2\nPrice: AED 20/pc\n-----Original Message-----\nItem: Spare valve body",
+      "Re: Item: Spare valve body",
+    );
+    expect(terms.description).toBe("ZX427-SPEC-V2");
+  });
+
   it("extracts stated commercial terms without inventing missing charges", () => {
     const terms = extractSupplierQuoteTerms(
       "Dear Procurement,\nUnit price: AED 12.50/pc\nMOQ: 100 pcs\nLead time: 7 days\nPayment terms: 30 days\nValidity: 14 days\nRegards",

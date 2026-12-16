@@ -1,5 +1,6 @@
 import { db } from "../db";
 import { writeAudit, notifyOwner } from "../audit";
+import { hasProductEvidence } from "../ai/segmentation";
 import { parseJson, stringifyJson } from "../json";
 import { matchProduct } from "../inventory/matching";
 import { parseFastenerSpec, parseFastenerSpecJson } from "../fasteners/spec";
@@ -16,6 +17,7 @@ import { requireTenantId } from "../tenant";
 import { parseInboundBody } from "../email/inboundBody";
 import { recomputeOffersForItem } from "../costing/evaluate";
 import { ensureSourcingApproval } from "./approvals";
+import { OFFER_PROVENANCE_LABELS, classifyOfferProvenance, offerSourceFor } from "../procurement/provenance";
 import { env } from "../env";
 import { enqueueJob } from "./jobs";
 import { JOB_TYPES } from "../constants";
@@ -478,29 +480,28 @@ export function extractSupplierQuoteTerms(body: string, subject?: string | null)
     ),
   ].slice(0, 6);
 
-  // Product description: an explicit description/item label, otherwise a short
-  // first substantive line. Never the entire email.
-  const description =
-    cleanText(text.match(/\b(?:description|item|product)\s*[:=-]\s*([^\n]{3,160})/i)?.[1], 160) ??
-    cleanText(
-      body
-        .split(/\n/)
-        .map((line) => line.trim())
-        .find(
-          (line) =>
-            line.length > 8 &&
-            !/^(dear|hello|hi|regards|thanks|please|kindly|quotation|quote|subject)/i.test(line) &&
-            // A price, quantity or term line is evidence, not a product name.
-            !/^(?:unit\s*price|price|rate|total|subtotal|moq|minimum|quantity|qty|lead\s*time|delivery|validity|payment|vat|tax|shipping|freight)\b/i.test(
-              line,
-            ) &&
-            !/(?:aed|usd|eur|gbp|sar|qar|omr|kwd|bhd|inr|cny|jpy|krw|درهم|دولار|ريال)\s*\d|\d[\d,.]*\s*(?:aed|usd|eur|gbp|sar|qar|omr|kwd|bhd|inr|cny|jpy|krw|درهم|دولار|ريال)/i.test(
-              line,
-            ) &&
-            !/\b(?:سعر|السعر|الكمية|صلاحية|التوريد|شروط\s*الدفع)\b/.test(line),
-        ),
-      160,
-    );
+  // A quoted RFQ describes the buyer's request. Look for the offered product
+  // in the supplier's own text, preferring a product line over a heading.
+  const replyLines = body.split(/\r?\n/).map((line) => line.trim());
+  const quoteStart = replyLines.findIndex((line, index) =>
+    /^(?:>|On\s+.+\bwrote:\s*$|-{2,}\s*(?:Original|Forwarded)\s+message\b)/i.test(line) ||
+    (/^From:\s+\S/i.test(line) && /^(?:Sent|Date|To):/i.test(replyLines[index + 1] ?? "")),
+  );
+  const authoredLines = quoteStart === -1 ? replyLines : replyLines.slice(0, quoteStart);
+  const itemLabel = /\b(?:description|item|product)[ \t]*[:=-][ \t]*([^\n]{3,160})/i;
+  const labeledDescription = cleanText(authoredLines.join("\n").match(itemLabel)?.[1], 160) ??
+    (/^\s*(?:re|fw|fwd)\s*:/i.test(subject ?? "") ? null : cleanText(subject?.match(itemLabel)?.[1], 160));
+  const productLines = authoredLines.filter((line) =>
+    line.length > 8 &&
+    !/^(dear|hello|hi|regards|thanks|please|kindly|quotation|quote|subject)/i.test(line) &&
+    !/^(?:unit\s*price|price|rate|total|subtotal|moq|minimum|quantity|qty|lead\s*time|delivery|validity|payment|vat|tax|shipping|freight)\b/i.test(line) &&
+    !/(?:aed|usd|eur|gbp|sar|qar|omr|kwd|bhd|inr|cny|jpy|krw|درهم|دولار|ريال)\s*\d|\d[\d,.]*\s*(?:aed|usd|eur|gbp|sar|qar|omr|kwd|bhd|inr|cny|jpy|krw|درهم|دولار|ريال)/i.test(line) &&
+    !/\b(?:سعر|السعر|الكمية|صلاحية|التوريد|شروط\s*الدفع)\b/.test(line),
+  );
+  const description = labeledDescription ?? cleanText(
+    productLines.find((line) => hasProductEvidence(line.slice(0, 160))) ?? productLines[0],
+    160,
+  );
 
   const missingCommercial = missingCommercialFor({
     unitPrice,
@@ -932,6 +933,8 @@ export type SupplierReplyResult = {
   quoteId?: string | null;
   offerId?: string | null;
   reason?: string;
+  /** True when the durable follow-up job could not be enqueued. */
+  enqueueFailed?: boolean;
 };
 
 async function findSupplierByEmail(email: string) {
@@ -946,31 +949,91 @@ async function findSupplierByEmail(email: string) {
   });
 }
 
+type SupplierReplyEnquiryItem = {
+  id: string;
+  description: string;
+  category: string | null;
+  brand: string | null;
+  size: string | null;
+  material: string | null;
+  grade: string | null;
+  pressureRating: string | null;
+  schedule: string | null;
+  standard: string | null;
+  fastenerSpecJson: string | null;
+  industrialSpecJson: string | null;
+  enquiryId: string;
+};
+
+function matchSupplierReplyOffer(item: SupplierReplyEnquiryItem, terms: SupplierQuoteTerms) {
+  const description = terms.description ?? item.description;
+  const requestedIndustrial = parseIndustrialSpecJson(item.industrialSpecJson);
+  const offeredIndustrial = requestedIndustrial
+    ? industrialSpecFromFields(
+        requestedIndustrial.category,
+        {
+          description,
+          size: terms.size,
+          material: terms.material,
+          grade: terms.grade,
+          pressureRating: terms.pressureRating,
+          standard: terms.standard,
+          brand: terms.brand,
+        },
+        { source: "SUPPLIER_CONFIRMED" },
+      )
+    : null;
+
+  const offeredFastener = parseFastenerSpec({
+    description,
+    size: terms.size,
+    material: terms.material,
+    grade: terms.grade,
+    standard: terms.standard,
+  });
+
+  const match = matchProduct(
+    {
+      description: item.description,
+      category: item.category,
+      brand: item.brand,
+      size: item.size,
+      material: item.material,
+      grade: item.grade,
+      pressureRating: item.pressureRating,
+      schedule: item.schedule,
+      standard: item.standard,
+      fastenerSpec: parseFastenerSpecJson(item.fastenerSpecJson),
+      industrialSpec: requestedIndustrial,
+    },
+    {
+      description,
+      size: terms.size,
+      material: terms.material,
+      grade: terms.grade,
+      pressureRating: terms.pressureRating,
+      standard: terms.standard,
+      brand: terms.brand,
+      fastenerSpec: offeredFastener,
+      industrialSpec: offeredIndustrial,
+    },
+    { strictStandard: Boolean(item.standard) },
+  );
+  return { match, offeredFastener };
+}
+
 async function materializeOffer(input: {
   replyId: string;
   quote: {
     id: string;
+    kind?: string | null;
     supplierId: string;
     enquiryItemId: string | null;
     sourceOfferId?: string | null;
+    sourceQuoteId?: string | null;
     items: Array<{ id: string }>;
     supplier: { name: string };
-    enquiryItem: {
-      id: string;
-      description: string;
-      rawText: string | null;
-      category: string | null;
-      brand: string | null;
-      size: string | null;
-      material: string | null;
-      grade: string | null;
-      pressureRating: string | null;
-      schedule: string | null;
-      standard: string | null;
-      fastenerSpecJson: string | null;
-      industrialSpecJson: string | null;
-      enquiryId: string;
-    } | null;
+    enquiryItem: SupplierReplyEnquiryItem | null;
   };
   terms: SupplierQuoteTerms;
   bodySummary: string;
@@ -994,58 +1057,35 @@ async function materializeOffer(input: {
     if (existing) return existing.id;
   }
 
-  const requestedIndustrial = parseIndustrialSpecJson(quote.enquiryItem.industrialSpecJson);
-  const offeredIndustrial = requestedIndustrial
-    ? industrialSpecFromFields(
-        requestedIndustrial.category,
-        {
-          description: terms.description ?? quote.enquiryItem.description,
-          size: terms.size,
-          material: terms.material,
-          grade: terms.grade,
-          pressureRating: terms.pressureRating,
-          standard: terms.standard,
-          brand: terms.brand,
-        },
-        { source: "SUPPLIER_CONFIRMED" },
-      )
-    : null;
-
-  const offeredFastener = parseFastenerSpec({
-    description: terms.description ?? quote.enquiryItem.description,
-    size: terms.size,
-    material: terms.material,
-    grade: terms.grade,
-    standard: terms.standard,
+  // Provenance is decided before the offer is stored. A supplier's first
+  // written quote keeps its evidence as a candidate benchmark. A revision from
+  // the same supplier, a counteroffer reply or a repeat reply on the same line
+  // is linked to the earlier offer and is never labelled INDEPENDENT again.
+  // Only a prior *written* supplier quote makes this reply a revision. A
+  // catalogue listing or sourcing result from the same supplier is not a
+  // written quote, so it must not relabel the first live reply as a revision.
+  const earlierOffer = await db.supplierOffer.findFirst({
+    where: {
+      enquiryItemId: quote.enquiryItem.id,
+      supplierId: quote.supplierId,
+      sourceType: { notIn: ["INTERNAL_DB", "INTERNAL_SUPPLIER_RECORD", "INTERNAL", "PUBLIC_WEB", "MARKETPLACE", "SEARCH_RESULT", "PAGE", "SEARCH_SNIPPET"] },
+    },
+    orderBy: { createdAt: "asc" },
+    select: { id: true },
   });
+  const provenance = classifyOfferProvenance({
+    offerSource: "INDEPENDENT",
+    supplierId: quote.supplierId,
+    supplierName: quote.supplier.name,
+    parentOfferId: quote.sourceOfferId ?? null,
+    hasEarlierSupplierOffer: Boolean(quote.sourceOfferId || quote.sourceQuoteId || earlierOffer),
+    quoteKind: quote.kind ?? null,
+  });
+  const offerSource = offerSourceFor(provenance);
+  const parentOfferId =
+    quote.sourceOfferId ?? (provenance === "SAME_SUPPLIER_REVISION" ? earlierOffer?.id ?? null : null);
 
-  const match = matchProduct(
-    {
-      description: quote.enquiryItem.description,
-      category: quote.enquiryItem.category,
-      brand: quote.enquiryItem.brand,
-      size: quote.enquiryItem.size,
-      material: quote.enquiryItem.material,
-      grade: quote.enquiryItem.grade,
-      pressureRating: quote.enquiryItem.pressureRating,
-      schedule: quote.enquiryItem.schedule,
-      standard: quote.enquiryItem.standard,
-      fastenerSpec: parseFastenerSpecJson(quote.enquiryItem.fastenerSpecJson),
-      industrialSpec: requestedIndustrial,
-    },
-    {
-      description: terms.description ?? quote.enquiryItem.description,
-      size: terms.size,
-      material: terms.material,
-      grade: terms.grade,
-      pressureRating: terms.pressureRating,
-      standard: terms.standard,
-      brand: terms.brand,
-      fastenerSpec: offeredFastener,
-      industrialSpec: offeredIndustrial,
-    },
-    { strictStandard: Boolean(quote.enquiryItem.standard) },
-  );
+  const { match, offeredFastener } = matchSupplierReplyOffer(quote.enquiryItem, terms);
 
   const validityDate =
     terms.validityDays != null
@@ -1072,7 +1112,7 @@ async function materializeOffer(input: {
       paymentTerms: terms.paymentTerms,
       status: "QUOTE_RECEIVED",
       sourceType: "SUPPLIER_QUOTE",
-      offerSource: "INDEPENDENT",
+      offerSource,
       quotedAt: input.receivedAt,
       quoteRef: terms.quoteRef ?? input.ai?.supplier_reference ?? `email:${input.replyId}`,
       // Every email/AI draft stays unverified until the owner approves the offer
@@ -1080,9 +1120,12 @@ async function materializeOffer(input: {
       verificationStatus: "UNVERIFIED",
       offeredSpecJson: stringifyJson(offeredFastener),
       quoteItemId,
-      parentOfferId: quote.sourceOfferId ?? null,
+      parentOfferId,
       evidenceJson: stringifyJson({
         source: "supplier_email_reply",
+        provenance,
+        provenanceLabel: OFFER_PROVENANCE_LABELS[provenance],
+        revisedFromOfferId: parentOfferId,
         supplierReplyId: input.replyId,
         originalWording: input.bodySummary.slice(0, 2000),
         attachmentNames: input.attachmentNames,
@@ -1209,12 +1252,46 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     where: { provider: input.provider, externalMessageId: input.externalMessageId },
   });
   if (duplicate) {
+    let duplicateEnqueueFailed = false;
+    // A matched reply's follow-up job may be missing after an enqueue failure.
+    // Restore it here so duplicate ingestion repairs the durable chain.
+    if (duplicate.matchingStatus === "MATCHED" && duplicate.supplierQuoteId) {
+      try {
+        const quote = await db.supplierQuote.findUnique({
+          where: { id: duplicate.supplierQuoteId },
+          include: { items: true },
+        });
+        const quoteItemId = quote?.items?.[0]?.id;
+        const offer = quoteItemId
+          ? await db.supplierOffer.findFirst({ where: { quoteItemId }, select: { id: true } })
+          : null;
+        if (offer?.id) {
+          const { enqueueJob } = await import("./jobs");
+          const { JOB_TYPES } = await import("../constants");
+          await enqueueJob({
+            type: (JOB_TYPES as any).COUNTEROFFER_FOLLOWUP ?? JOB_TYPES.REVIEW_PROCUREMENT,
+            payload: { replyId: duplicate.id, offerId: offer.id, quoteId: duplicate.supplierQuoteId },
+            idempotencyKey: `counteroffer-followup:${duplicate.id}`,
+          });
+        }
+      } catch (error) {
+        duplicateEnqueueFailed = true;
+        await writeAudit({
+          action: "supplier_reply.automation_enqueue_failed",
+          entityType: "SupplierEmailReply",
+          entityId: duplicate.id,
+          actorLabel: "system",
+          meta: { error: error instanceof Error ? error.message.slice(0, 300) : "unknown" },
+        });
+      }
+    }
     return {
       handled: true,
       duplicate: true,
       replyId: duplicate.id,
       status: duplicate.matchingStatus as SupplierReplyResult["status"],
       quoteId: duplicate.supplierQuoteId,
+      enqueueFailed: duplicateEnqueueFailed,
     };
   }
 
@@ -1713,6 +1790,24 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     },
   });
 
+  // Outlook sendMail does not return message identifiers. An offer from the
+  // original approved recipient can establish the RFQ's conversation.
+  if (
+    input.provider === "MICROSOFT365" &&
+    input.providerThreadId &&
+    input.internetMessageId &&
+    offerId &&
+    matchedQuote?.kind === "RFQ" &&
+    matchedQuote.sentAt &&
+    supplier?.id === matchedQuote.supplierId &&
+    sameAddress(from, matchedQuote.sentTo)
+  ) {
+    await db.supplierQuote.updateMany({
+      where: { id: matchedQuote.id, organizationId, providerThreadId: null },
+      data: { providerThreadId: input.providerThreadId },
+    });
+  }
+
   // A transient provider failure is retried by the durable worker, bounded by
   // maxAttempts and one idempotency key. Invalid output, configuration and
   // budget failures are not retried: repeating the same request cannot fix them.
@@ -1844,13 +1939,20 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     }
   }
 
+  let counterofferEnqueueFailed = false;
   if (offerId && matchedQuote) {
     try {
-      const { afterSupplierOffer } = await import("../procurement/automation");
-      await afterSupplierOffer({ offerId, quoteId: matchedQuote.id, replyId: reply.id });
+      const { enqueueJob } = await import("./jobs");
+      const { JOB_TYPES } = await import("../constants");
+      await enqueueJob({
+        type: (JOB_TYPES as any).COUNTEROFFER_FOLLOWUP ?? JOB_TYPES.REVIEW_PROCUREMENT,
+        payload: { replyId: reply.id, offerId, quoteId: matchedQuote.id },
+        idempotencyKey: `counteroffer-followup:${reply.id}`,
+      });
     } catch (error) {
+      counterofferEnqueueFailed = true;
       await writeAudit({
-        action: "supplier_reply.automation_failed",
+        action: "supplier_reply.automation_enqueue_failed",
         entityType: "SupplierEmailReply",
         entityId: reply.id,
         actorLabel: "system",
@@ -1918,6 +2020,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     quoteId: correlation.quoteId,
     offerId,
     reason: attachmentFailures.length > 0 ? attachmentFailures.join(" ") : undefined,
+    enqueueFailed: counterofferEnqueueFailed,
   };
 }
 
@@ -2267,7 +2370,10 @@ export async function updateSupplierReplyExtractionFields(input: {
   userId: string;
   actorLabel: string;
 }): Promise<{ ok: true } | { ok: false; error: string }> {
-  const reply = await db.supplierEmailReply.findUnique({ where: { id: input.replyId } });
+  const reply = await db.supplierEmailReply.findUnique({
+    where: { id: input.replyId },
+    include: { supplierQuote: { select: { enquiryItem: true, items: { select: { id: true } } } } },
+  });
   if (!reply) return { ok: false, error: "Supplier reply not found." };
 
   const stored = parseStoredTerms(reply.extractedJson, reply.bodySummary, reply.subject);
@@ -2329,6 +2435,12 @@ export async function updateSupplierReplyExtractionFields(input: {
     const offer = await db.supplierOffer.findUnique({ where: { id: offerId } });
     if (!offer) continue;
     const evidence = parseJson<Record<string, unknown>>(offer.evidenceJson, {});
+    const enquiryItem = reply.supplierQuote?.enquiryItem;
+    const correctionMatch =
+      updates.description && enquiryItem?.id === offer.enquiryItemId && evidence.supplierReplyId === reply.id &&
+      reply.supplierQuote?.items.some((item) => item.id === offer.quoteItemId)
+        ? matchSupplierReplyOffer(enquiryItem, merged)
+        : null;
     const validityDays =
       updates.validityDays === undefined ? undefined : (updates.validityDays as number | null);
     await db.supplierOffer.update({
@@ -2346,6 +2458,10 @@ export async function updateSupplierReplyExtractionFields(input: {
         ...(updates.description !== undefined && updates.description !== null
           ? { productTitle: updates.description as string }
           : {}),
+        ...(correctionMatch ? {
+          matchStatus: correctionMatch.match.status,
+          offeredSpecJson: stringifyJson(correctionMatch.offeredFastener),
+        } : {}),
         ...(validityDays !== undefined
           ? {
               validityDate:
@@ -2356,6 +2472,7 @@ export async function updateSupplierReplyExtractionFields(input: {
           : {}),
         evidenceJson: stringifyJson({
           ...evidence,
+          ...(correctionMatch ? { match: correctionMatch.match } : {}),
           ownerCorrections: corrections,
         }),
       },

@@ -27,6 +27,7 @@ type ReviewProps = {
   buyerOffers: readonly BuyerOffer[];
   comparisons: readonly Comparison[];
   independentOffers: readonly SupplierOffer[];
+  supplierOffers?: readonly SupplierOffer[];
   packages: readonly DecisionPackage[];
   requestFiles: readonly ProcurementEvidenceFile[];
   supplierReplies: readonly ProcurementReplyEvidence[];
@@ -264,10 +265,54 @@ function ReviewHistory({ label, children }: { label: string; children: ReactNode
   );
 }
 
-export function ProcurementReview({ timeZone, buyerOffers, comparisons, independentOffers, packages, requestFiles, supplierReplies }: ReviewProps) {
+export function ProcurementReview({ timeZone, buyerOffers, comparisons, independentOffers, supplierOffers, packages, requestFiles, supplierReplies }: ReviewProps) {
+  const allSupplierOffers = supplierOffers ?? [];
+  const provenanceOf = (offer: SupplierOffer) =>
+    parseJson<{ provenance?: unknown; revisedFromOfferId?: unknown } | null>(offer.evidenceJson, null);
+  const revisedOffer =
+    allSupplierOffers.find((offer) => {
+      const provenance = provenanceOf(offer)?.provenance;
+      return (
+        provenance === "SAME_SUPPLIER_REVISION" ||
+        offer.offerSource === "NEGOTIATED" ||
+        Boolean(offer.parentOfferId) ||
+        typeof provenanceOf(offer)?.revisedFromOfferId === "string"
+      );
+    }) ?? null;
+  const revisedFromId =
+    revisedOffer?.parentOfferId ??
+    (typeof provenanceOf(revisedOffer ?? ({} as SupplierOffer))?.revisedFromOfferId === "string"
+      ? (provenanceOf(revisedOffer ?? ({} as SupplierOffer))?.revisedFromOfferId as string)
+      : null);
+  const originalOffer =
+    (revisedFromId ? allSupplierOffers.find((offer) => offer.id === revisedFromId) : null) ??
+    allSupplierOffers.find((offer) => provenanceOf(offer)?.provenance === "FIRST_SUPPLIER_QUOTE") ??
+    allSupplierOffers.find((offer) => offer.id !== revisedOffer?.id && offer.supplierName === revisedOffer?.supplierName) ??
+    allSupplierOffers.find((offer) => offer.id !== revisedOffer?.id) ??
+    null;
   const currentDecision = packages.find(({ status }) => status === "PENDING") ?? packages[0];
   const currentComparison = comparisons.find(({ id }) => id === currentDecision?.comparisonId) ?? comparisons[0];
   const buyerOffer = currentComparison ? buyerOffers.find(({ id }) => id === currentComparison.buyerOfferId) : buyerOffers[0];
+  const excludedOfferIds = new Set([originalOffer?.id, revisedOffer?.id].filter((id): id is string => Boolean(id)));
+  const comparisonIndependentId = currentComparison?.independentOfferId ?? null;
+  const independentOfferForTimeline =
+    (comparisonIndependentId
+      ? allSupplierOffers.find((offer) => offer.id === comparisonIndependentId) ??
+        independentOffers.find((offer) => offer.id === comparisonIndependentId) ??
+        null
+      : null) ??
+    allSupplierOffers.find(
+      (offer) =>
+        !excludedOfferIds.has(offer.id) &&
+        provenanceOf(offer)?.provenance === "INDEPENDENT_ALTERNATIVE",
+    ) ??
+    allSupplierOffers.find(
+      (offer) =>
+        !excludedOfferIds.has(offer.id) &&
+        offer.supplierName !== (originalOffer?.supplierName ?? revisedOffer?.supplierName),
+    ) ??
+    independentOffers.find((offer) => !excludedOfferIds.has(offer.id)) ??
+    null;
   const independentOffer = independentOffers.find(({ id }) => id === currentComparison?.independentOfferId);
   const latestIndependent = independentOffer ?? (!currentComparison ? independentOffers[0] : undefined);
   const replyId = latestIndependent ? supplierReplyEvidenceId(latestIndependent) : null;
@@ -293,6 +338,69 @@ export function ProcurementReview({ timeZone, buyerOffers, comparisons, independ
         {!buyerOffer ? <Link href="/quote-tracking" className="inline-flex min-h-9 items-center gap-1.5 rounded-control border border-line px-3 text-xs font-semibold text-ink hover:bg-elevated">Record buyer offer <ArrowUpRight size={14} aria-hidden /></Link> : null}
       </div>
       <ReviewProgress buyerOffer={buyerOffer} independentOffer={latestIndependent} comparison={currentComparison} decision={currentDecision} />
+
+      <section aria-labelledby="evidence-timeline-heading" className="border-t border-line px-4 py-4 sm:px-5">
+        <h3 id="evidence-timeline-heading" className="text-sm font-semibold text-ink">Evidence timeline</h3>
+        <ul className="mt-3 space-y-3 text-xs">
+          {buyerOffer ? (
+            <li className="rounded-control border border-line bg-elevated/40 px-3 py-2">
+              <p className="font-medium text-ink">Buyer target (buyer target price)</p>
+              <p className="mt-0.5 text-soft">{buyerOffer.supplierName} · {displayAmount(buyerOffer.price, buyerOffer.currency)}</p>
+            </li>
+          ) : null}
+          {originalOffer ? (
+            <li className="rounded-control border border-line bg-elevated/40 px-3 py-2">
+              <p className="font-medium text-ink">Original supplier quote (original quote)</p>
+              <p className="mt-0.5 text-soft">{originalOffer.supplierName} · {displayAmount(originalOffer.unitPrice, originalOffer.currency)}</p>
+              {(() => {
+                const reply = supplierReplies.find(({ id }) => id === supplierReplyEvidenceId(originalOffer));
+                return reply ? (
+                  <div className="mt-1 space-y-1 text-muted">
+                    <p>Source reply: {reply.subject || "Supplier reply"} · {reply.fromAddress} · {formatDate(reply.receivedAt, timeZone)} <span className="ml-1 text-[10px]">({reply.id})</span></p>
+                    {reply.bodySummary ? <p className="whitespace-pre-wrap text-soft">{reply.bodySummary}</p> : null}
+                  </div>
+                ) : (
+                  <p className="mt-1 text-muted">No source reply linked.</p>
+                );
+              })()}
+            </li>
+          ) : null}
+          {revisedOffer ? (
+            <li className="rounded-control border border-line bg-elevated/40 px-3 py-2">
+              <p className="font-medium text-ink">Revised supplier quote (revised quote)</p>
+              <p className="mt-0.5 text-soft">{revisedOffer.supplierName} · {displayAmount(revisedOffer.unitPrice, revisedOffer.currency)}</p>
+              {(() => {
+                const reply = supplierReplies.find(({ id }) => id === supplierReplyEvidenceId(revisedOffer));
+                return reply ? (
+                  <div className="mt-1 space-y-1 text-muted">
+                    <p>Source reply: {reply.subject || "Supplier reply"} · {reply.fromAddress} · {formatDate(reply.receivedAt, timeZone)} <span className="ml-1 text-[10px]">({reply.id})</span></p>
+                    {reply.bodySummary ? <p className="whitespace-pre-wrap text-soft">{reply.bodySummary}</p> : null}
+                  </div>
+                ) : (
+                  <p className="mt-1 text-muted">No source reply linked.</p>
+                );
+              })()}
+            </li>
+          ) : null}
+          {independentOfferForTimeline ? (
+            <li className="rounded-control border border-line bg-elevated/40 px-3 py-2">
+              <p className="font-medium text-ink">Independent supplier quote (independent quote)</p>
+              <p className="mt-0.5 text-soft">{independentOfferForTimeline.supplierName} · {displayAmount(independentOfferForTimeline.unitPrice, independentOfferForTimeline.currency)}</p>
+              {(() => {
+                const reply = supplierReplies.find(({ id }) => id === supplierReplyEvidenceId(independentOfferForTimeline));
+                return reply ? (
+                  <div className="mt-1 space-y-1 text-muted">
+                    <p>Source reply: {reply.subject || "Supplier reply"} · {reply.fromAddress} · {formatDate(reply.receivedAt, timeZone)} <span className="ml-1 text-[10px]">({reply.id})</span></p>
+                    {reply.bodySummary ? <p className="whitespace-pre-wrap text-soft">{reply.bodySummary}</p> : null}
+                  </div>
+                ) : (
+                  <p className="mt-1 text-muted">No source reply linked.</p>
+                );
+              })()}
+            </li>
+          ) : null}
+        </ul>
+      </section>
 
       <div className="grid min-w-0 xl:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)] xl:divide-x xl:divide-line">
         <div className="min-w-0">

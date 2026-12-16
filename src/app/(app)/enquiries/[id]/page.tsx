@@ -193,10 +193,14 @@ export default async function EnquiryDetailPage({
     },
     orderBy: { createdAt: "desc" },
   }) : [];
-  const replyIds = independentOffers.flatMap((offer) => {
+  const allSupplierOffers = canViewCosts ? await db.supplierOffer.findMany({
+    where: { organizationId: user.organizationId, enquiryItem: reviewScope },
+    orderBy: { createdAt: "asc" },
+  }) : [];
+  const replyIds = [...new Set([...independentOffers, ...allSupplierOffers].flatMap((offer) => {
     const replyId = supplierReplyEvidenceId(offer);
     return replyId ? [replyId] : [];
-  });
+  }))];
   const supplierReplies = replyIds.length ? await db.supplierEmailReply.findMany({
     where: {
       id: { in: replyIds },
@@ -369,15 +373,18 @@ export default async function EnquiryDetailPage({
 
 
       {canViewCosts ? (
+        <div id="evidence-timeline" className="scroll-mt-24">
         <ProcurementReview
           timeZone={tz}
           buyerOffers={buyerOffers}
           comparisons={priceComparisons}
           independentOffers={independentOffers}
+          supplierOffers={allSupplierOffers}
           packages={decisionPackages}
           requestFiles={enquiry.attachments.filter((attachment) => attachment.organizationId === user.organizationId)}
           supplierReplies={supplierReplies}
         />
+        </div>
       ) : null}
 
       {flags.error ? (

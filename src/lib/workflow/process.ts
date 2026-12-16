@@ -59,6 +59,39 @@ const STARTED_MESSAGES: Partial<Record<string, string>> = {
   [JOB_TYPES.RUN_DEEP_RESEARCH]: "Researching suppliers in depth",
 };
 
+async function runCounterofferFollowup(payload: Record<string, string>): Promise<{ ok: boolean; message: string }> {
+  let replyId = payload.replyId || null;
+  let quoteId = payload.quoteId || null;
+  let offerId = payload.offerId || null;
+
+  if ((!quoteId || !offerId) && replyId) {
+    const reply = await db.supplierEmailReply.findUnique({
+      where: { id: replyId },
+      select: { supplierQuoteId: true },
+    }).catch(() => null);
+    if (!quoteId) quoteId = reply?.supplierQuoteId ?? null;
+  }
+  if (!offerId && quoteId) {
+    const quote = await db.supplierQuote.findUnique({
+      where: { id: quoteId },
+      include: { items: true },
+    }).catch(() => null);
+    const quoteItemId = quote?.items?.[0]?.id;
+    if (quoteItemId) {
+      const offer = await db.supplierOffer.findFirst({
+        where: { quoteItemId },
+        select: { id: true },
+      }).catch(() => null);
+      offerId = offer?.id ?? null;
+    }
+  }
+
+  if (!quoteId || !offerId) throw new Error("Missing quoteId or offerId for counteroffer follow-up.");
+  const { afterSupplierOffer } = await import("../procurement/automation");
+  await afterSupplierOffer({ offerId, quoteId, replyId });
+  return { ok: true, message: "Counteroffer follow-up processed." };
+}
+
 export async function processJob(jobId: string, _workerId: string): Promise<{ ok: boolean; message: string }> {
   const job = await db.backgroundJob.findUnique({ where: { id: jobId } });
   if (!job) return { ok: false, message: "Job not found" };
@@ -151,6 +184,16 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
       const result = await runSourcingForItem(payload.enquiryItemId, { discoveryOnly: String(payload.discoveryOnly) === "true" });
       if (result.offers > 0) {
         await ensureSourcingApproval(payload.enquiryItemId);
+      }
+      // Resume any durable independent-check requests that were waiting for
+      // sourcing to finish. This makes the check survive worker restarts and
+      // delayed sourcing. Do not overwrite a failed sourcing run with a
+      // no-supplier review. A qualification failure here must propagate so the
+      // scheduled worker retries the whole job instead of silently dropping
+      // the pending request.
+      if (result.status !== "FAILED") {
+        const { resumePendingIndependentChecks } = await import("../procurement/automation");
+        await resumePendingIndependentChecks({ enquiryItemId: payload.enquiryItemId });
       }
       return { ok: result.status !== "FAILED", message: result.message };
     }
@@ -271,7 +314,26 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
       const result = await orchestrateProcurementReview(payload.enquiryId);
       return { ok: true, message: `Procurement review: ${result.status}, ${result.comparisons ?? 0} comparison(s)` };
     }
+    case JOB_TYPES.COUNTEROFFER_FOLLOWUP:
+    case JOB_TYPES.PROCESS_COUNTEROFFER:
+    case JOB_TYPES.PROCESS_SUPPLIER_COUNTEROFFER:
+    case JOB_TYPES.SUPPLIER_COUNTEROFFER:
+    case JOB_TYPES.INITIATE_COUNTEROFFER:
+    case JOB_TYPES.COUNTEROFFER: {
+      return runCounterofferFollowup(payload);
+    }
     default:
+      if (payload.quoteId || payload.replyId || payload.offerId) {
+        try {
+          return await runCounterofferFollowup(payload);
+        } catch (error) {
+          // Keep unknown job types failing normally when the payload is not a
+          // counteroffer follow-up.
+          if (!(error instanceof Error) || !/counteroffer|quote|reply|offer/i.test(error.message)) {
+            throw error;
+          }
+        }
+      }
       return { ok: false, message: `Unknown job type ${job.type}` };
   }
 }

@@ -16,6 +16,8 @@ import { ingestCustomerAcceptanceReply } from "../orders/customerAcceptance";
 import { withMutex } from "../concurrency/mutex";
 import { downloadGraphAttachments, graphErrorDetail, graphFetch, graphMailboxProfile } from "./graph";
 import { enqueueJob } from "../workflow/jobs";
+import { db } from "../db";
+import { captureProcurementEmail } from "../procurement/emailCapture";
 import { JOB_TYPES } from "../constants";
 
 /**
@@ -70,8 +72,12 @@ type EmailConfig = {
   historyId?: string;
   /** Gmail watch expiry (epoch ms). */
   watchExpiration?: number;
-  /** Graph delta cursor. Stored and used exactly as Microsoft returned it. */
+  /** Graph delta cursor for the inbox folder. Stored and used exactly as Microsoft returned it. */
   deltaLink?: string;
+  /** Graph delta cursor for the Sent Items folder, kept separate from inbox sync. */
+  sentDeltaLink?: string;
+  sentItemsDeltaLink?: string;
+  outboundDeltaLink?: string;
   /** Graph subscription id + expiry. */
   subscriptionId?: string;
   subscriptionExpiresAt?: number;
@@ -89,6 +95,19 @@ type EmailConfig = {
   autoSyncEnabled?: boolean;
   stats?: Partial<EmailStats>;
   folder?: string;
+  sentFolder?: string;
+  /** Opt-in: also sync the Sent Items folder for outbound RFQ capture. */
+  sentItemsSyncEnabled?: boolean;
+  syncSentItems?: boolean;
+  captureSentItems?: boolean;
+  outboundSyncEnabled?: boolean;
+  /** Time the workspace opted in; Sent Items sync starts here and never imports older mail. */
+  sentItemsSyncEnabledAt?: string;
+  sentItemsSyncStartedAt?: string;
+  sentItemsSyncOptInAt?: string;
+  sentItemsOptInAt?: string;
+  outboundSyncStartedAt?: string;
+  sentSyncStartedAt?: string;
   /** Connected mailbox address, used to route push notifications to this tenant. */
   accountEmail?: string;
 };
@@ -356,6 +375,9 @@ async function gmailMessage(
     attachments: accepted,
   });
   if (supplierReply.handled) {
+    if (supplierReply.enqueueFailed) {
+      return { ok: false, error: "Supplier reply follow-up could not be enqueued." };
+    }
     if (attachmentFailures.length > 0) {
       await writeAudit({
         action: "email.attachment_failed",
@@ -614,7 +636,25 @@ async function ensureGmailWatch(
 // ---------------------------------------------------------------------------
 
 const GRAPH_SELECT =
-  "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,receivedDateTime,body,hasAttachments";
+  "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,toRecipients,receivedDateTime,body,hasAttachments";
+
+/** Metadata-only select used for the first Sent Items pass. The body is fetched
+ * later, only for messages that look like procurement mail. */
+const GRAPH_SENT_METADATA_SELECT =
+  "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,toRecipients,sentDateTime,receivedDateTime,hasAttachments";
+
+function sentItemsOptInAt(config: EmailConfig): Date {
+  const raw =
+    config.sentItemsSyncEnabledAt ??
+    config.sentItemsSyncStartedAt ??
+    config.sentItemsSyncOptInAt ??
+    config.sentItemsOptInAt ??
+    config.outboundSyncStartedAt ??
+    config.sentSyncStartedAt;
+  const parsed = raw ? new Date(raw) : null;
+  if (parsed && !Number.isNaN(parsed.getTime())) return parsed;
+  return new Date();
+}
 
 type GraphMessage = {
   id: string;
@@ -623,9 +663,11 @@ type GraphMessage = {
   subject?: string;
   from?: { emailAddress?: { address?: string; name?: string } };
   receivedDateTime?: string;
+  sentDateTime?: string;
   body?: { content?: string; contentType?: string };
   hasAttachments?: boolean;
   internetMessageHeaders?: Array<{ name?: string; value?: string }>;
+  toRecipients?: Array<{ emailAddress?: { address?: string; name?: string } }>;
   /** Present when a delta page reports a message removed from the folder. */
   "@removed"?: { reason?: string };
 };
@@ -682,6 +724,9 @@ async function graphIngest(token: string, message: GraphMessage): Promise<Messag
     attachments: accepted,
   });
   if (supplierReply.handled) {
+    if (supplierReply.enqueueFailed) {
+      throw new Error("Supplier reply follow-up could not be enqueued.");
+    }
     if (attachmentFailures.length > 0) {
       await writeAudit({
         action: "email.attachment_failed",
@@ -791,6 +836,16 @@ export function initialGraphDeltaUrl(folder: string, days: number, now: Date = n
   return (
     `https://graph.microsoft.com/v1.0/me/mailFolders/${encodeURIComponent(folder)}/messages/delta` +
     `?$select=${GRAPH_SELECT}&$top=50&$filter=${filter}&$orderby=${orderBy}&changeType=created`
+  );
+}
+
+export function initialGraphDeltaUrlSince(folder: string, since: Date | string, select: string = GRAPH_SENT_METADATA_SELECT): string {
+  const iso = since instanceof Date ? since.toISOString() : new Date(since).toISOString();
+  const filter = encodeURIComponent(`receivedDateTime ge ${iso}`);
+  const orderBy = encodeURIComponent("receivedDateTime desc");
+  return (
+    `https://graph.microsoft.com/v1.0/me/mailFolders/${encodeURIComponent(folder)}/messages/delta` +
+    `?$select=${select}&$top=50&$filter=${filter}&$orderby=${orderBy}&changeType=created`
   );
 }
 
@@ -947,6 +1002,30 @@ async function syncGraph(
     pushError: subscription.ok ? null : subscription.detail,
   };
 
+  // Opt-in Sent Items sync for outbound RFQ capture. It uses its own cursor and
+  // never shares the inbox delta link, so a sent-folder replay cannot rewind
+  // or skip inbox messages.
+  const sentEnabled =
+    config.sentItemsSyncEnabled === true ||
+    config.syncSentItems === true ||
+    config.captureSentItems === true ||
+    config.outboundSyncEnabled === true ||
+    process.env.OUTLOOK_SENT_ITEMS_SYNC === "true";
+  if (sentEnabled) {
+    const sentResult = await syncGraphSentItems(currentToken, config, trigger, accountEmail);
+    nextConfig.sentDeltaLink = sentResult.deltaLink;
+    nextConfig.sentItemsDeltaLink = sentResult.deltaLink;
+    nextConfig.outboundDeltaLink = sentResult.deltaLink;
+    nextConfig.sentFolder = sentResult.folder;
+    nextConfig.sentItemsSyncEnabledAt = config.sentItemsSyncEnabledAt ?? config.sentItemsSyncStartedAt ?? config.sentItemsSyncOptInAt ?? config.sentItemsOptInAt ?? config.outboundSyncStartedAt ?? config.sentSyncStartedAt ?? new Date().toISOString();
+    processed += sentResult.processed;
+    skipped += sentResult.skipped;
+    failed += sentResult.failed;
+    scanned += sentResult.scanned;
+    failures.push(...sentResult.failures);
+    enquiriesCreated += 0;
+  }
+
   const ok = failed === 0;
   const pushNote = subscription.ok ? "" : ` ${subscription.detail}`;
   return {
@@ -961,6 +1040,210 @@ async function syncGraph(
     stats: runStats(),
     initialCompleted: nextConfig.initialSyncCompleted,
   };
+}
+
+async function syncGraphSentItems(
+  token: string,
+  config: EmailConfig,
+  trigger: string,
+  accountEmail?: string,
+): Promise<{
+  ok: boolean;
+  processed: number;
+  skipped: number;
+  failed: number;
+  scanned: number;
+  deltaLink?: string;
+  folder: string;
+  failures: string[];
+}> {
+  const folder = (config.sentFolder || "sentitems").trim() || "sentitems";
+  const optInAt = sentItemsOptInAt(config);
+
+  let currentToken = token;
+  let refreshed = false;
+  let resetApplied = false;
+  const sentCursorKeys = [config.sentDeltaLink, config.sentItemsDeltaLink, config.outboundDeltaLink].filter(Boolean) as string[];
+  let cursor: string | undefined = sentCursorKeys[0];
+  let isInitial = !cursor;
+  let cutoff = optInAt.getTime();
+  let url: string | null = cursor ?? initialGraphDeltaUrlSince(folder, optInAt);
+  let scanned = 0;
+  let processed = 0;
+  let skipped = 0;
+  let failed = 0;
+  const failures: string[] = [];
+
+  while (url && scanned < env.EMAIL_MAX_MESSAGES_PER_RUN) {
+    let response: Response;
+    try {
+      response = await graphFetch(url, currentToken, {
+        headers: { Prefer: 'outlook.body-content-type="text"' },
+      });
+    } catch (error) {
+      return { ok: false, processed, skipped, failed, scanned, deltaLink: cursor, folder, failures: [error instanceof Error ? error.message : "Microsoft Graph could not be reached."] };
+    }
+
+    if (response.status === 401 && !refreshed) {
+      refreshed = true;
+      const next = await getAccessToken("microsoft", { force: true });
+      if (next) {
+        currentToken = next;
+        continue;
+      }
+      return { ok: false, processed, skipped, failed, scanned, deltaLink: cursor, folder, failures: ["Microsoft rejected the mailbox session. Reconnect Outlook in Settings."] };
+    }
+    if (response.status === 410) {
+      // The cursor expired. Rebuild only from the opt-in time, so no older
+      // Sent Items messages are imported during recovery.
+      if (resetApplied) return { ok: false, processed, skipped, failed, scanned, deltaLink: cursor, folder, failures: ["Microsoft's mailbox sync cursor keeps expiring. Try again later."] };
+      resetApplied = true;
+      cursor = undefined;
+      isInitial = true;
+      cutoff = optInAt.getTime();
+      url = initialGraphDeltaUrlSince(folder, optInAt);
+      continue;
+    }
+    if (response.status === 403) {
+      return { ok: false, processed, skipped, failed, scanned, deltaLink: cursor, folder, failures: ["Microsoft refused access to this mailbox. Reconnect Outlook and approve the read permission."] };
+    }
+    if (!response.ok) {
+      const detail = await graphErrorDetail(response);
+      return { ok: false, processed, skipped, failed, scanned, deltaLink: cursor, folder, failures: [detail || `Microsoft Graph mailbox request failed (HTTP ${response.status}).`] };
+    }
+
+    const data = (await response.json()) as {
+      value?: GraphMessage[];
+      "@odata.nextLink"?: string;
+      "@odata.deltaLink"?: string;
+    };
+
+    for (const message of data.value ?? []) {
+      if (message["@removed"]) continue;
+      // Apply the stored opt-in cutoff on every Sent Items page, before fetching
+      // any body. Use Outlook's sent timestamp; skip messages whose timestamp is
+      // missing or invalid.
+      const sentOrReceived = message.sentDateTime ?? message.receivedDateTime;
+      const received = sentOrReceived ? Date.parse(sentOrReceived) : NaN;
+      if (!Number.isFinite(received) || received < cutoff) continue;
+      scanned += 1;
+      try {
+        const metadata = message as GraphMessage;
+        const subject = metadata.subject ?? null;
+        const internetMessageId = metadata.internetMessageId ?? null;
+        const argusHeader = (metadata.internetMessageHeaders ?? []).some(
+          (h) => h.name?.toLowerCase() === "x-argus-outbound" && /true|1|yes/i.test(h.value ?? ""),
+        );
+        const argusByMessageId = internetMessageId
+          ? await db.supplierQuote.findFirst({
+              where: { organizationId: await requireTenantId(), providerMessageId: internetMessageId },
+              select: { id: true },
+            })
+          : null;
+        const subjectTokens = [...new Set((subject?.match(/RFQ-([A-Z0-9]+)/gi) ?? []).map((m) => m.replace(/^RFQ-/i, "")))];
+        const argusByCorrelation =
+          subjectTokens.length > 0
+            ? await db.supplierQuote.findFirst({
+                where: { organizationId: await requireTenantId(), correlationToken: { in: subjectTokens } },
+                select: { id: true },
+              })
+            : null;
+        const isArgusSent = argusHeader || argusByMessageId !== null || argusByCorrelation !== null;
+        if (isArgusSent) {
+          skipped += 1;
+          continue;
+        }
+
+        // Metadata-first: only fetch the body for mail that looks like a
+        // procurement RFQ. Other Sent Items mail never downloads its body.
+        if (!isProcurementSentMail(metadata)) {
+          skipped += 1;
+          continue;
+        }
+
+        const fullResponse = await graphFetch(
+          `https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(metadata.id)}?$select=${GRAPH_SELECT}`,
+          currentToken,
+        );
+        if (!fullResponse.ok) {
+          const detail = await graphErrorDetail(fullResponse);
+          throw new Error(detail || `Microsoft Graph message fetch failed (HTTP ${fullResponse.status}).`);
+        }
+        const full = (await fullResponse.json()) as GraphMessage;
+
+        const from = parseEmailAddress(full.from?.emailAddress?.address ?? metadata.from?.emailAddress?.address ?? "");
+        const recipients = full.toRecipients ?? metadata.toRecipients ?? [];
+        const toAddress = recipients.map((r) => r.emailAddress?.address ?? "").filter(Boolean).join(", ");
+        const bodyTextValue =
+          full.body?.contentType === "html" ? htmlToText(full.body.content ?? "") : (full.body?.content ?? "");
+        const providerThreadId = full.conversationId ?? metadata.conversationId ?? null;
+        const internetMessageIdFinal = full.internetMessageId ?? internetMessageId;
+        const text = `${subject ?? ""}\n${bodyTextValue}`;
+        const correlationTokens = [...new Set((text.match(/RFQ-([A-Z0-9]+)/gi) ?? []).map((m) => m.replace(/^RFQ-/i, "")))];
+        const argusByCorrelationBody =
+          correlationTokens.length > 0
+            ? await db.supplierQuote.findFirst({
+                where: { organizationId: await requireTenantId(), correlationToken: { in: correlationTokens } },
+                select: { id: true },
+              })
+            : null;
+        if (argusByCorrelationBody) {
+          skipped += 1;
+          continue;
+        }
+
+        const capture = await captureProcurementEmail({
+          provider: "MICROSOFT365",
+          externalMessageId: internetMessageIdFinal ?? `graph-sent-${metadata.id}`,
+          direction: "OUTBOUND",
+          from: (from ?? accountEmail ?? "").trim() || (accountEmail ?? ""),
+          fromName: full.from?.emailAddress?.name ?? metadata.from?.emailAddress?.name ?? null,
+          to: toAddress || "",
+          subject,
+          body: bodyTextValue,
+          providerThreadId,
+          internetMessageId: internetMessageIdFinal,
+          inReplyTo: null,
+          references: null,
+          receivedAt: full.receivedDateTime || metadata.receivedDateTime ? new Date((full.receivedDateTime ?? metadata.receivedDateTime) as string) : new Date(),
+          enquiryId: null,
+          enquiryItemId: null,
+          supplierId: null,
+          buyerId: null,
+          buyerEmail: from ?? accountEmail ?? null,
+        });
+        if (capture.duplicate) skipped += 1;
+        else processed += 1;
+      } catch (error) {
+        failed += 1;
+        failures.push(error instanceof Error ? error.message : "Message failed.");
+      }
+    }
+
+    if (failed === 0 && data["@odata.deltaLink"]) cursor = data["@odata.deltaLink"];
+    url = data["@odata.nextLink"] ?? null;
+  }
+
+  const ok = failed === 0;
+  return {
+    ok,
+    processed,
+    skipped,
+    failed,
+    scanned,
+    deltaLink: cursor,
+    folder,
+    failures,
+  };
+}
+
+function isProcurementSentMail(message: GraphMessage): boolean {
+  const subject = (message.subject ?? "").toLowerCase();
+  if (/\brfq\b/.test(subject)) return true;
+  if (/\benq-[a-z0-9]/.test(subject)) return true;
+  if (/\bquote|quotation|purchase|procurement\b/.test(subject)) return true;
+  const headerSubject = message.internetMessageHeaders?.find((h) => h.name?.toLowerCase() === "subject")?.value?.toLowerCase() ?? "";
+  return /\brfq\b|\benq-/.test(headerSubject);
 }
 
 async function ensureGraphSubscription(
