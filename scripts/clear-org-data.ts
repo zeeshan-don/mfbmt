@@ -80,12 +80,10 @@ function deletionOrder(tables: Table[]): Table[] {
   while (queue.length > 0) {
     const model = queue.shift()!;
     ordered.push(model);
-    for (const [child, parents] of deps) {
-      if (parents.has(model)) {
-        parents.delete(model);
-        if (parents.size === 0 && !ordered.includes(child) && !queue.includes(child)) {
-          queue.push(child);
-        }
+    for (const parent of deps.get(model) || []) {
+      inDegree.set(parent, (inDegree.get(parent) || 0) - 1);
+      if ((inDegree.get(parent) || 0) === 0 && !ordered.includes(parent) && !queue.includes(parent)) {
+        queue.push(parent);
       }
     }
   }
@@ -114,8 +112,13 @@ async function main() {
     process.exit(1);
   }
 
+  const orderedTables = deletionOrder(tablesForOrg());
+  if (process.argv.includes("--print-order")) {
+    console.log(orderedTables.map((table) => table.model).join("\n"));
+    process.exit(0);
+  }
   const prisma = new PrismaClient();
-  const tables = deletionOrder(tablesForOrg());
+  const tables = orderedTables;
   console.log(`Organization: ${orgId}`);
   console.log(`Tables with organization data: ${tables.length}`);
   console.log(apply ? "Mode: APPLY" : "Mode: DRY RUN");
