@@ -8,7 +8,7 @@ import { sendSupplierQuoteRequest } from "./supplierQuotes";
 import { JOB_TYPES } from "../constants";
 import { parseFastenerSpecJson } from "../fasteners/spec";
 import { evaluateFastenerReadiness } from "../fasteners/requirements";
-import { marginPct } from "../pricing/rules";
+import { belowMarginFloor, marginPct } from "../pricing/rules";
 import { approveSupplierPurchaseOrder } from "../orders/purchaseOrders";
 import {
   InsufficientStockError,
@@ -259,13 +259,14 @@ export async function decideApproval(input: {
       const floor = org?.minMarginPct ?? 0;
       if (floor > 0 && quotation.internalCostComplete && quotation.internalCostTotal != null) {
         const actual = marginPct(quotation.internalCostTotal, quotation.subtotal);
-        if (actual != null && actual < floor && !input.reason?.trim()) {
+        const belowFloor = belowMarginFloor(quotation.internalCostTotal, quotation.subtotal, floor);
+        if (actual != null && belowFloor && !input.reason?.trim()) {
           return {
             ok: false,
             error: `This quotation's margin (${actual.toFixed(1)}%) is below the ${floor}% floor. Record an explicit owner exception reason, or change the price.`,
           };
         }
-        if (actual != null && actual < floor) {
+        if (actual != null && belowFloor) {
           await db.customerQuotation.update({
             where: { id: quotation.id },
             data: { marginExceptionReason: input.reason?.trim() },

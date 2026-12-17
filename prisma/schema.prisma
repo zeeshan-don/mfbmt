@@ -151,6 +151,19 @@ model Organization {
   specFieldHistories         SpecFieldHistory[]
   dismissedWorkItems         DismissedWorkItem[]
   procurementEmailMessages   ProcurementEmailMessage[]
+  sourcingPolicies           SourcingPolicy[]
+  sourcingOutreachPlans      SourcingOutreachPlan[]
+  sourcingDiscoveryLines     SourcingDiscoveryLine[]
+  sourcingCandidateEvidence  SourcingCandidateEvidence[]
+  supplierThreads            SupplierThread[]
+  supplierThreadLines        SupplierThreadLine[]
+  sourcingMessages           SourcingMessage[]
+  sourcingOfferVersions      SourcingOfferVersion[]
+  sourcingAllocationPlans    SourcingAllocationPlan[]
+  sourcingAllocationLines    SourcingAllocationLine[]
+  sourcingBaselines          SourcingBaseline[]
+  sourcingDigests            SourcingDigest[]
+  sourcingEvents             SourcingEvent[]
 
   @@index([status])
 }
@@ -1252,8 +1265,10 @@ model SupplierOffer {
   awaitingConfirmation Boolean                @default(false)
   createdAt           DateTime                @default(now())
   updatedAt           DateTime                @updatedAt
-  quoteItemId         String?                 @unique
+  /// Not unique: a grouped request item can have several immutable offer revisions.
+  quoteItemId         String?
   quoteItem           SupplierQuoteItem?      @relation(fields: [quoteItemId], references: [id])
+  sourcingOfferVersionId String?
   quotationItems      CustomerQuotationItem[]
   purchaseOrderLines  PurchaseOrderLine[]
 
@@ -1277,6 +1292,9 @@ model SupplierQuote {
   supplier          Supplier             @relation(fields: [supplierId], references: [id], onDelete: Cascade)
   enquiryItemId     String?
   enquiryItem       EnquiryItem?         @relation(fields: [enquiryItemId], references: [id])
+  /// Grouped sourcing: the customer enquiry and supplier thread this request belongs to.
+  enquiryId         String?
+  sourcingThreadId  String?
   token             String               @unique
   status            String               @default("REQUESTED") // DRAFT | REQUESTED | AWAITING_APPROVAL | SENT | RESPONDED | DECLINED | EXPIRED
   reminderSentAt    DateTime?
@@ -1313,6 +1331,9 @@ model SupplierQuoteItem {
   organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   quoteId        String
   quote          SupplierQuote  @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+  /// Per-line linkage for grouped RFQs. Null on legacy single-line records.
+  enquiryItemId  String?
+  lineNo         Int?
   description    String
   specs          String?
   quantity       Float
@@ -1326,9 +1347,10 @@ model SupplierQuoteItem {
   taxes          Float?
   validityDate   DateTime?
   notes          String?
-  offer          SupplierOffer?
+  offers         SupplierOffer[]
 
   @@index([organizationId])
+  @@index([enquiryItemId])
 }
 
 model Approval {
@@ -2815,4 +2837,332 @@ model ProcurementEmailMessage {
   @@index([supplierQuoteId])
   @@index([supplierReplyId])
   @@index([supplierId, direction])
+}
+
+// ── Unattended sourcing release ─────────────────────────────────────────────
+// Additive domain for supplier-grouped, price-free sourcing. Legacy
+// SupplierQuote/SupplierOffer rows keep working; these tables own the
+// enquiry-level plan, threads, immutable per-line offers, allocations and policy.
+
+model SourcingPolicy {
+  id                        String       @id @default(cuid())
+  organizationId            String       @unique
+  organization              Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  version                   Int          @default(1)
+  /// Standing permissions. Consequential live permissions start disabled.
+  outreachEnabled           Boolean      @default(false)
+  followUpEnabled           Boolean      @default(false)
+  negotiationEnabled        Boolean      @default(false)
+  customerQuotingEnabled    Boolean      @default(false)
+  purchasingEnabled         Boolean      @default(false)
+  resaleMode                Boolean      @default(false)
+  /// Hard organization cap. A lesser per-run batch size never truncates coverage.
+  maxItemsPerEnquiry        Int          @default(10)
+  maxNegotiationRounds      Int          @default(1)
+  maxOrderValueAed          Decimal?     @db.Decimal(18, 4)
+  maxEnquiryExposureAed     Decimal?     @db.Decimal(18, 4)
+  maxOrdersPerSupplier      Int          @default(5)
+  allowSplitFulfilment      Boolean      @default(true)
+  allowSurplusPurchases     Boolean      @default(false)
+  planningDeadlineHours     Int          @default(24)
+  quoteValidityDays         Int          @default(14)
+  markupPct                 Float        @default(15)
+  marginFloorPct            Float        @default(0)
+  escalationJson            String       @default("{}") @db.Text
+  pausedAt                  DateTime?
+  pausedBy                  String?
+  updatedById               String?
+  createdAt                 DateTime     @default(now())
+  updatedAt                 DateTime     @updatedAt
+}
+
+model SourcingOutreachPlan {
+  id              String       @id @default(cuid())
+  organizationId  String       @default("__unset__")
+  organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryId       String
+  version         Int          @default(1)
+  /// COLLECTING | FROZEN | SUPERSEDED | CLOSED
+  status          String       @default("COLLECTING")
+  policyVersion   Int          @default(1)
+  freezeAt        DateTime?
+  frozenAt        DateTime?
+  lineCount       Int          @default(0)
+  supplierCount   Int          @default(0)
+  planJson        String       @default("{}") @db.Text
+  hash            String
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  @@unique([enquiryId, version])
+  @@index([organizationId, enquiryId, status])
+}
+
+model SourcingDiscoveryLine {
+  id              String       @id @default(cuid())
+  organizationId  String       @default("__unset__")
+  organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryId       String
+  enquiryItemId   String
+  /// PENDING | RUNNING | DONE | FAILED | SKIPPED
+  status          String       @default("PENDING")
+  attempts        Int          @default(0)
+  resultJson      String       @default("{}") @db.Text
+  completedAt     DateTime?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  @@unique([enquiryId, enquiryItemId])
+  @@index([organizationId, enquiryId, status])
+}
+
+model SourcingCandidateEvidence {
+  id              String       @id @default(cuid())
+  organizationId  String       @default("__unset__")
+  organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryId       String
+  enquiryItemId   String
+  supplierId      String?
+  supplierName    String
+  /// INTERNAL_CATALOG | PRIOR_QUOTE | PURCHASE_HISTORY | SEARCH_CACHE | SEARCH | PROSPECT
+  source          String
+  qualified       Boolean      @default(false)
+  reason          String?
+  score           Float        @default(0)
+  evidenceJson    String       @default("{}") @db.Text
+  createdAt       DateTime     @default(now())
+
+  @@index([organizationId, enquiryId, enquiryItemId])
+  @@index([organizationId, supplierId])
+}
+
+model SupplierThread {
+  id                String       @id @default(cuid())
+  organizationId    String       @default("__unset__")
+  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryId         String
+  supplierId        String
+  supplierEmail     String
+  /// OPEN | AWAITING | NEGOTIATING | RESPONDED | DECLINED | CLOSED
+  status            String       @default("OPEN")
+  token             String       @unique
+  correlationToken  String       @unique
+  subject           String?
+  providerThreadId  String?
+  providerMessageId String?
+  round             Int          @default(0)
+  firstSentAt       DateTime?
+  lastInboundAt     DateTime?
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+  lines             SupplierThreadLine[]
+
+  @@unique([organizationId, enquiryId, supplierId])
+  @@index([organizationId, providerThreadId])
+  @@index([organizationId, supplierEmail])
+}
+
+model SupplierThreadLine {
+  id             String         @id @default(cuid())
+  organizationId String         @default("__unset__")
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  threadId       String
+  thread         SupplierThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  enquiryItemId  String
+  lineNo         Int
+  requestedQty   Float
+  unit           String
+  /// ACTIVE | AMENDED | REMOVED
+  state          String         @default("ACTIVE")
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  @@unique([threadId, enquiryItemId])
+  @@index([organizationId, enquiryItemId])
+}
+
+model SourcingMessage {
+  id                String       @id @default(cuid())
+  organizationId    String       @default("__unset__")
+  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryId         String
+  threadId          String?
+  /// RFQ_INITIAL | RFQ_AMENDMENT | CLARIFICATION | REMINDER | NEGOTIATION
+  kind              String
+  round             Int          @default(0)
+  operationKey      String
+  /// QUEUED | SENT | SIMULATED | RECEIVED | UNCERTAIN | FAILED_SAFE | CANCELLED
+  status            String       @default("QUEUED")
+  recipient         String
+  subject           String?
+  body              String       @default("") @db.Text
+  attachmentsJson   String       @default("[]") @db.Text
+  outboundMessageId String?
+  providerMessageId String?
+  providerThreadId  String?
+  error             String?
+  policyVersion     Int?
+  decisionJson      String       @default("{}") @db.Text
+  sentAt            DateTime?
+  receivedAt        DateTime?
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+
+  @@unique([organizationId, operationKey])
+  @@index([organizationId, enquiryId, kind])
+  @@index([threadId])
+}
+
+model SourcingOfferVersion {
+  id                          String       @id @default(cuid())
+  organizationId              String       @default("__unset__")
+  organization                Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryId                   String
+  enquiryItemId               String
+  threadId                    String
+  supplierId                  String
+  supplierName                String
+  version                     Int
+  /// VALID | SUPERSEDED | EXPIRED | WITHDRAWN
+  status                      String       @default("VALID")
+  /// QUOTED | NO_BID | DECLINED | UNRESOLVED
+  responseStatus              String       @default("QUOTED")
+  unitPrice                   Decimal?     @db.Decimal(18, 4)
+  currency                    String?
+  priceBasis                  String       @default("DELIVERED")
+  quantityAvailable           Float?
+  moq                         Float?
+  packSize                    Float?
+  leadTimeDays                Int?
+  expressLeadTimeDays         Int?
+  expressSurchargePerShipment Decimal?     @db.Decimal(18, 4)
+  freightPerShipment          Decimal?     @db.Decimal(18, 4)
+  validityDate                DateTime?
+  paymentTerms                String?
+  offeredDescription          String?
+  offeredMaterial             String?
+  offeredGrade                String?
+  offeredSize                 String?
+  offeredStandard             String?
+  matchStatus                 String       @default("UNKNOWN")
+  eligible                    Boolean      @default(false)
+  exclusionReason             String?
+  sourceReplyId               String?
+  supplierQuoteId             String?
+  supplierQuoteItemId         String?
+  supplierOfferId             String?
+  evidenceJson                String       @default("{}") @db.Text
+  receivedAt                  DateTime     @default(now())
+  createdAt                   DateTime     @default(now())
+
+  @@unique([threadId, enquiryItemId, version])
+  @@index([organizationId, enquiryId, enquiryItemId, status])
+  @@index([organizationId, supplierId])
+}
+
+model SourcingAllocationPlan {
+  id                   String       @id @default(cuid())
+  organizationId       String       @default("__unset__")
+  organization         Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryId            String
+  version              Int
+  /// CANDIDATE | RELEASED | INVALIDATED | SUPERSEDED
+  status               String       @default("CANDIDATE")
+  policyVersion        Int          @default(1)
+  currency             String       @default("AED")
+  requiredDate         DateTime?
+  standardTotal        Decimal?     @db.Decimal(18, 4)
+  fasterDeadline       DateTime?
+  fasterTotal          Decimal?     @db.Decimal(18, 4)
+  firstComparableTotal Decimal?     @db.Decimal(18, 4)
+  baselineTotal        Decimal?     @db.Decimal(18, 4)
+  quotedReduction      Decimal      @default(0) @db.Decimal(18, 4)
+  realizedSavings      Decimal      @default(0) @db.Decimal(18, 4)
+  coverageJson         String       @default("{}") @db.Text
+  exclusionsJson       String       @default("[]") @db.Text
+  linesJson            String       @default("[]") @db.Text
+  suppliersJson        String       @default("[]") @db.Text
+  solverJson           String       @default("{}") @db.Text
+  inputHash            String
+  supersedesId         String?
+  invalidatedAt        DateTime?
+  invalidatedReason    String?
+  releasedAt           DateTime?
+  createdAt            DateTime     @default(now())
+  lines                SourcingAllocationLine[]
+
+  @@unique([enquiryId, version])
+  @@index([organizationId, enquiryId, status])
+}
+
+model SourcingAllocationLine {
+  id             String                 @id @default(cuid())
+  organizationId String                 @default("__unset__")
+  organization   Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  planId         String
+  plan           SourcingAllocationPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+  enquiryItemId  String
+  lineNo         Int
+  requestedQty   Float
+  unit           String
+  stockQty       Float                  @default(0)
+  purchaseQty    Float                  @default(0)
+  supplierId     String?
+  supplierName   String?
+  offerVersionId String?
+  unitPrice      Decimal?               @db.Decimal(18, 4)
+  lineTotal      Decimal?               @db.Decimal(18, 4)
+  leadTimeDays   Int?
+  deliveryDate   DateTime?
+  option         String                 @default("STANDARD")
+  /// AWARDED | STOCK | UNRESOLVED | NO_BID | EXCLUDED
+  status         String
+  reason         String?
+  createdAt      DateTime               @default(now())
+
+  @@unique([planId, enquiryItemId])
+  @@index([organizationId, planId])
+}
+
+model SourcingBaseline {
+  id             String       @id @default(cuid())
+  organizationId String       @default("__unset__")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryId      String
+  kind           String       @default("FIRST_COMPARABLE")
+  total          Decimal      @db.Decimal(18, 4)
+  currency       String       @default("AED")
+  evidenceJson   String       @default("{}") @db.Text
+  createdAt      DateTime     @default(now())
+
+  @@index([organizationId, enquiryId, kind])
+}
+
+model SourcingDigest {
+  id                String       @id @default(cuid())
+  organizationId    String       @default("__unset__")
+  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  recipient         String
+  localDate         String
+  status            String       @default("QUEUED")
+  payloadJson       String       @default("{}") @db.Text
+  outboundMessageId String?
+  sentAt            DateTime?
+  createdAt         DateTime     @default(now())
+
+  @@unique([organizationId, recipient, localDate])
+  @@index([organizationId, localDate])
+}
+
+model SourcingEvent {
+  id             String       @id @default(cuid())
+  organizationId String       @default("__unset__")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryId      String?
+  threadId       String?
+  type           String
+  payloadJson    String       @default("{}") @db.Text
+  createdAt      DateTime     @default(now())
+
+  @@index([organizationId, enquiryId, createdAt])
 }

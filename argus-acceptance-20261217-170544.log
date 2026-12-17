@@ -1,0 +1,278 @@
+=== Argus full acceptance run started 2026-12-17T17:05:44+05:30 ===
+=== Command: npm run typecheck ===
+
+> mfbmt-procurement-intelligence@1.0.0 typecheck
+> tsc --noEmit
+
+TYPECHECK_EXIT=0
+=== Command: npm run build ===
+
+> mfbmt-procurement-intelligence@1.0.0 build
+> prisma generate && next build
+
+warn The configuration property `package.json#prisma` is deprecated and will be removed in Prisma 7. Please migrate to a Prisma config file (e.g., `prisma.config.ts`).
+For more information, see: https://pris.ly/prisma-config
+
+Environment variables loaded from .env
+Prisma schema loaded from prisma\schema.prisma
+
+✔ Generated Prisma Client (v6.16.2) to .\node_modules\@prisma\client in 1.98s
+
+Start by importing your Prisma Client (See: https://pris.ly/d/importing-client)
+
+Tip: Need your database queries to be 1000x faster? Accelerate offers you that and more: https://pris.ly/tip-2-accelerate
+
+   ▲ Next.js 15.5.29
+   - Environments: .env
+   - Experiments (use with caution):
+     · serverActions
+
+   Creating an optimized production build ...
+ ✓ Compiled successfully in 5.7min
+   Skipping linting
+   Checking validity of types ...
+   Collecting page data ...
+   Generating static pages (0/10) ...
+   Generating static pages (2/10) 
+   Generating static pages (4/10) 
+   Generating static pages (7/10) 
+ ✓ Generating static pages (10/10)
+   Finalizing page optimization ...
+   Collecting build traces ...
+
+Route (app)                                  Size  First Load JS
+┌ ƒ /                                       230 B         106 kB
+├ ○ /_not-found                             998 B         104 kB
+├ ƒ /accept-invite                          230 B         106 kB
+├ ƒ /account                                216 B         106 kB
+├ ƒ /activity                               230 B         106 kB
+├ ƒ /anti-commission                        230 B         106 kB
+├ ƒ /api/cron/email-sync                    208 B         103 kB
+├ ƒ /api/cron/process-jobs                  208 B         103 kB
+├ ƒ /api/files/[id]                         208 B         103 kB
+├ ƒ /api/health                             208 B         103 kB
+├ ƒ /api/integrations/diagnostics           208 B         103 kB
+├ ƒ /api/integrations/gmail/callback        208 B         103 kB
+├ ƒ /api/integrations/gmail/start           208 B         103 kB
+├ ƒ /api/integrations/microsoft/callback    208 B         103 kB
+├ ƒ /api/integrations/microsoft/start       208 B         103 kB
+├ ƒ /api/integrations/whatsapp              208 B         103 kB
+├ ƒ /api/integrations/zoho/callback         208 B         103 kB
+├ ƒ /api/integrations/zoho/start            208 B         103 kB
+├ ƒ /api/jobs/tick                          208 B         103 kB
+├ ƒ /api/learning                           208 B         103 kB
+├ ƒ /api/organization/export                208 B         103 kB
+├ ƒ /api/procurement/email                  208 B         103 kB
+├ ƒ /api/progress                           208 B         103 kB
+├ ƒ /api/pusher/auth                        208 B         103 kB
+├ ƒ /api/quotations/[id]/excel              208 B         103 kB
+├ ƒ /api/quotations/[id]/pdf                208 B         103 kB
+├ ƒ /api/staging/operator                   208 B         103 kB
+├ ƒ /api/usage/export                       208 B         103 kB
+├ ƒ /api/webhooks/gmail                     208 B         103 kB
+├ ƒ /api/webhooks/inbound-email             208 B         103 kB
+├ ƒ /api/webhooks/microsoft                 208 B         103 kB
+├ ƒ /api/webhooks/whatsapp                  208 B         103 kB
+├ ƒ /approvals                              230 B         106 kB
+├ ƒ /approvals/[id]                         230 B         106 kB
+├ ƒ /assistant                            7.17 kB         116 kB
+├ ƒ /customers                              230 B         106 kB
+├ ƒ /customers/[id]                         230 B         106 kB
+├ ƒ /demo                                   216 B         106 kB
+├ ƒ /enquiries                              230 B         106 kB
+├ ƒ /enquiries/[id]                       58.8 kB         165 kB
+├ ƒ /enquiries/new                          216 B         106 kB
+├ ƒ /forgot-password                        216 B         106 kB
+├ ƒ /integrations                           230 B         106 kB
+├ ƒ /inventory                              216 B         106 kB
+├ ƒ /inventory/catalogue                  1.54 kB         108 kB
+├ ƒ /inventory/import                     1.54 kB         108 kB
+├ ƒ /inventory/price-replies                230 B         106 kB
+├ ƒ /learning                               216 B         106 kB
+├ ƒ /login                                  216 B         106 kB
+├ ƒ /login/mfa                              230 B         106 kB
+├ ƒ /negotiation                            230 B         106 kB
+├ ƒ /observability                          216 B         106 kB
+├ ƒ /onboarding                             216 B         106 kB
+├ ƒ /orders                                 230 B         106 kB
+├ ƒ /orders/[id]                            216 B         106 kB
+├ ƒ /orders/acceptance/[id]                 230 B         106 kB
+├ ƒ /price-review                           230 B         106 kB
+├ ○ /privacy                                208 B         103 kB
+├ ○ /privacy-policy                         208 B         103 kB
+├ ƒ /quotations/[id]                      1.76 kB         108 kB
+├ ƒ /quote-tracking                       2.61 kB         109 kB
+├ ƒ /reporting                              230 B         106 kB
+├ ƒ /reports                                230 B         106 kB
+├ ƒ /reset-password                         216 B         106 kB
+├ ƒ /settings                             5.91 kB         112 kB
+├ ƒ /sourcing                               230 B         106 kB
+├ ƒ /sourcing/[itemId]                      178 B         109 kB
+├ ƒ /supplier-response/[token]              216 B         106 kB
+├ ƒ /suppliers                            1.54 kB         108 kB
+├ ƒ /suppliers/[id]                         230 B         106 kB
+├ ƒ /suppliers/negotiations                 230 B         106 kB
+├ ƒ /suppliers/outreach                   1.54 kB         108 kB
+├ ƒ /suppliers/outreach/[id]                230 B         106 kB
+├ ƒ /suppliers/replies                      230 B         106 kB
+├ ○ /terms                                  208 B         103 kB
+├ ○ /terms-of-service                       208 B         103 kB
+└ ƒ /usage                                  216 B         106 kB
++ First Load JS shared by all              103 kB
+  ├ chunks/1255-b84741b894bb9354.js       46.6 kB
+  ├ chunks/4bd1b696-f785427dddbba9fb.js   54.2 kB
+  └ other shared chunks (total)              2 kB
+
+
+○  (Static)   prerendered as static content
+ƒ  (Dynamic)  server-rendered on demand
+
+BUILD_EXIT=0
+=== Command: npm run acceptance ===
+
+> mfbmt-procurement-intelligence@1.0.0 acceptance
+> node scripts/run-acceptance.mjs
+
+
+> npm run typecheck
+
+> mfbmt-procurement-intelligence@1.0.0 typecheck
+> tsc --noEmit
+
+
+> npx tsx tests/e2e/prepare.ts
+warn The configuration property `package.json#prisma` is deprecated and will be removed in Prisma 7. Please migrate to a Prisma config file (e.g., `prisma.config.ts`).
+For more information, see: https://pris.ly/prisma-config
+
+Environment variables loaded from .env
+Prisma schema loaded from prisma\schema.prisma
+Datasource "db": PostgreSQL database "mfbmt_acceptance_e2e", schema "public" at "127.0.0.1:5432"
+
+40 migrations found in prisma/migrations
+
+Applying migration `20261117191151_init_postgres`
+Applying migration `20261118120000_fastener_specs_and_worker_heartbeat`
+Applying migration `20261118130000_approval_pending_only_unique`
+Applying migration `20261119170000_multi_company_tenancy`
+Applying migration `20261121120000_ogs_procurement_hardening`
+Applying migration `20261121130000_phase1_ops_mfa`
+Applying migration `20261121140000_ai_usage_limits_cache`
+Applying migration `20261121150000_supplier_outreach`
+Applying migration `20261121160000_supplier_currencies`
+Applying migration `20261121170000_phase5_quotation_quality`
+Applying migration `20261121180000_customer_master`
+Applying migration `20261121190000_notification_whatsapp`
+Applying migration `20261121200000_retention_export`
+Applying migration `20261122120000_engineering_hardening`
+Applying migration `20261125120000_extraction_context_and_rfq_quality`
+Applying migration `20261125180000_deep_supplier_research`
+Applying migration `20261125190000_document_intelligence`
+Applying migration `20261125210000_order_lifecycle`
+Applying migration `20261126120000_order_acceptance_and_ack_correlation`
+Applying migration `20261126150000_order_financial_hardening`
+Applying migration `20261126160000_quotation_structured_terms`
+Applying migration `20261129120000_response_deadline_and_body_tables`
+Applying migration `20261129130000_supplier_and_acceptance_body_tables`
+Applying migration `20261129150000_research_budget_rate_cards`
+Applying migration `20261130120000_research_run_policy_snapshot`
+Applying migration `20261130130000_research_cost_schema_alignment`
+Applying migration `20261130140000_schema_index_alignment`
+Applying migration `20261203151544_add_spec_field_history_and_saved_profiles`
+Applying migration `20261204120000_job_priority_progress_and_ai_telemetry`
+Applying migration `20261204150000_business_learning_engine`
+Applying migration `20261204160000_learning_event_outbox`
+Applying migration `20261204170000_learning_event_lifecycle`
+Applying migration `20261205120000_whatsapp_price_replies`
+Applying migration `20261206120000_assistant_operations`
+Applying migration `20261206130000_assistant_completion`
+Applying migration `20261210120000_procurement_source_rows`
+Applying migration `20261211161521_procurement_review`
+Applying migration `20261211194102_procurement_negotiation`
+Applying migration `20261213130000_procurement_email_capture`
+Applying migration `20261214120000_unattended_sourcing`
+
+The following migration(s) have been applied:
+
+migrations/
+  └─ 20261117191151_init_postgres/
+    └─ migration.sql
+  └─ 20261118120000_fastener_specs_and_worker_heartbeat/
+    └─ migration.sql
+  └─ 20261118130000_approval_pending_only_unique/
+    └─ migration.sql
+  └─ 20261119170000_multi_company_tenancy/
+    └─ migration.sql
+  └─ 20261121120000_ogs_procurement_hardening/
+    └─ migration.sql
+  └─ 20261121130000_phase1_ops_mfa/
+    └─ migration.sql
+  └─ 20261121140000_ai_usage_limits_cache/
+    └─ migration.sql
+  └─ 20261121150000_supplier_outreach/
+    └─ migration.sql
+  └─ 20261121160000_supplier_currencies/
+    └─ migration.sql
+  └─ 20261121170000_phase5_quotation_quality/
+    └─ migration.sql
+  └─ 20261121180000_customer_master/
+    └─ migration.sql
+  └─ 20261121190000_notification_whatsapp/
+    └─ migration.sql
+  └─ 20261121200000_retention_export/
+    └─ migration.sql
+  └─ 20261122120000_engineering_hardening/
+    └─ migration.sql
+  └─ 20261125120000_extraction_context_and_rfq_quality/
+    └─ migration.sql
+  └─ 20261125180000_deep_supplier_research/
+    └─ migration.sql
+  └─ 20261125190000_document_intelligence/
+    └─ migration.sql
+  └─ 20261125210000_order_lifecycle/
+    └─ migration.sql
+  └─ 20261126120000_order_acceptance_and_ack_correlation/
+    └─ migration.sql
+  └─ 20261126150000_order_financial_hardening/
+    └─ migration.sql
+  └─ 20261126160000_quotation_structured_terms/
+    └─ migration.sql
+  └─ 20261129120000_response_deadline_and_body_tables/
+    └─ migration.sql
+  └─ 20261129130000_supplier_and_acceptance_body_tables/
+    └─ migration.sql
+  └─ 20261129150000_research_budget_rate_cards/
+    └─ migration.sql
+  └─ 20261130120000_research_run_policy_snapshot/
+    └─ migration.sql
+  └─ 20261130130000_research_cost_schema_alignment/
+    └─ migration.sql
+  └─ 20261130140000_schema_index_alignment/
+    └─ migration.sql
+  └─ 20261203151544_add_spec_field_history_and_saved_profiles/
+    └─ migration.sql
+  └─ 20261204120000_job_priority_progress_and_ai_telemetry/
+    └─ migration.sql
+  └─ 20261204150000_business_learning_engine/
+    └─ migration.sql
+  └─ 20261204160000_learning_event_outbox/
+    └─ migration.sql
+  └─ 20261204170000_learning_event_lifecycle/
+    └─ migration.sql
+  └─ 20261205120000_whatsapp_price_replies/
+    └─ migration.sql
+  └─ 20261206120000_assistant_operations/
+    └─ migration.sql
+  └─ 20261206130000_assistant_completion/
+    └─ migration.sql
+  └─ 20261210120000_procurement_source_rows/
+    └─ migration.sql
+  └─ 20261211161521_procurement_review/
+    └─ migration.sql
+  └─ 20261211194102_procurement_negotiation/
+    └─ migration.sql
+  └─ 20261213130000_procurement_email_capture/
+    └─ migration.sql
+  └─ 20261214120000_unattended_sourcing/
+    └─ migration.sql
+      
+All migrations have been successfully applied.

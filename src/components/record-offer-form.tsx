@@ -2,7 +2,7 @@
 
 import { useRef, useState, useTransition } from "react";
 import { recordBuyerOfferAction } from "@/app/actions/procurementReview";
-import { Badge, Button, Notice, inputClass } from "@/components/ui";
+import { Button, Notice } from "@/components/ui";
 import { AgentField, agentFieldClass } from "@/components/agent-workspace";
 
 type Enquiry = { id: string; publicRef: string; customerName: string | null };

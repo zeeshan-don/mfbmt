@@ -21,44 +21,44 @@ const KIND_CLASSES: Record<KnowledgeKind, string> = {
   SUPPLIER_CAPABILITY: "bg-teal-100 text-teal-800",
   SUPPLIER_OBSERVATION: "bg-emerald-100 text-emerald-800",
   SUPPLIER_EXCLUDED: "bg-rose-100 text-rose-800",
-  BUSINESS_PREFERENCE: "bg-amber-100 text-amber-800",
-  WORKFLOW_RULE: "bg-orange-100 text-orange-800",
+  BUSINESS_PREFERENCE: "border-warn/30 bg-warn/10 text-warn",
+  WORKFLOW_RULE: "border-warn/30 bg-warn/10 text-warn",
   CUSTOMER_MAPPING: "bg-cyan-100 text-cyan-800",
 };
 
 const STATUS_CLASSES: Record<KnowledgeStatus, string> = {
-  RAW_SOURCE: "bg-blue-100 text-blue-800",
+  RAW_SOURCE: "border-accent/30 bg-accent/10 text-accent",
   INFERRED: "bg-yellow-100 text-yellow-800",
   DISCOVERED: "bg-yellow-100 text-yellow-800",
-  VERIFIED: "bg-green-100 text-green-800",
-  HUMAN_CORRECTED: "bg-green-100 text-green-800",
-  CONFIRMED_OUTCOME: "bg-green-100 text-green-800",
-  DISPUTED: "bg-orange-100 text-orange-800",
-  STALE: "bg-purple-100 text-purple-800",
-  REJECTED: "bg-red-100 text-red-800",
+  VERIFIED: "border-ok/30 bg-ok/10 text-ok",
+  HUMAN_CORRECTED: "border-ok/30 bg-ok/10 text-ok",
+  CONFIRMED_OUTCOME: "border-ok/30 bg-ok/10 text-ok",
+  DISPUTED: "border-warn/30 bg-warn/10 text-warn",
+  STALE: "border-accent/30 bg-accent/10 text-accent",
+  REJECTED: "border-danger/30 bg-danger/10 text-danger",
 };
 
-const PILL = "inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium";
+const PILL = "inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium";
 
 export function KnowledgeKindBadge({ kind }: { kind: string }) {
   const label = KIND_LABELS[kind as KnowledgeKind] ?? kind;
-  return <span className={`${PILL} ${KIND_CLASSES[kind as KnowledgeKind] ?? "bg-gray-100 text-gray-700"}`}>{label}</span>;
+  return <span className={`${PILL} ${KIND_CLASSES[kind as KnowledgeKind] ?? "border-line bg-elevated text-soft"}`}>{label}</span>;
 }
 
 /** Event pipeline states. SKIPPED is a success (valid, no rule); QUARANTINED is
  * a permanent failure and is shown in red, never as success. */
 const EVENT_STATUS_CLASSES: Record<string, string> = {
-  RECORDED: "bg-blue-100 text-blue-800",
-  PROCESSED: "bg-green-100 text-green-800",
-  SKIPPED: "bg-gray-100 text-gray-600",
-  FAILED: "bg-amber-100 text-amber-800",
-  QUARANTINED: "bg-red-100 text-red-800",
+  RECORDED: "border-accent/30 bg-accent/10 text-accent",
+  PROCESSED: "border-ok/30 bg-ok/10 text-ok",
+  SKIPPED: "border-line bg-elevated text-soft",
+  FAILED: "border-warn/30 bg-warn/10 text-warn",
+  QUARANTINED: "border-danger/30 bg-danger/10 text-danger",
 };
 
 export function EventStatusBadge({ status }: { status: string }) {
   return (
     <span
-      className={`${PILL} ${EVENT_STATUS_CLASSES[status] ?? "bg-gray-100 text-gray-600"}`}
+      className={`${PILL} ${EVENT_STATUS_CLASSES[status] ?? "border-line bg-elevated text-soft"}`}
       title={status}
     >
       {status.toLowerCase()}
@@ -69,7 +69,7 @@ export function EventStatusBadge({ status }: { status: string }) {
 export function KnowledgeStatusBadge({ status }: { status: string }) {
   return (
     <span
-      className={`${PILL} ${STATUS_CLASSES[status as KnowledgeStatus] ?? "bg-gray-100 text-gray-600"}`}
+      className={`${PILL} ${STATUS_CLASSES[status as KnowledgeStatus] ?? "border-line bg-elevated text-soft"}`}
       title={status}
     >
       {status.replace(/_/g, " ").toLowerCase()}

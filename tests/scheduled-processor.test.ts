@@ -11,7 +11,7 @@ vi.mock("@upstash/qstash", () => {
   return { Receiver };
 });
 
-import { db } from "../src/lib/db";
+import { db, rawDb } from "../src/lib/db";
 import { env } from "../src/lib/env";
 import { enqueueJob, recordWorkerHeartbeat, workerLiveness } from "../src/lib/workflow/jobs";
 import {
@@ -53,19 +53,16 @@ async function enqueuePurge(count: number) {
 }
 
 beforeEach(async () => {
-  await db.backgroundJob.deleteMany();
-  await runWithTenant({ organizationId: "org_ogs", source: "internal" }, () =>
-    db.backgroundJob.deleteMany({ where: { idempotencyKey: { startsWith: "preview-" } } }),
-  );
-  await db.workerHeartbeat.deleteMany();
+  // Unattended suites create jobs under their own organizations; a tenant-scoped
+  // delete would leave them behind and let the bounded drain claim them. Clean
+  // the whole queue and heartbeat table so every scheduled test starts empty.
+  await rawDb.backgroundJob.deleteMany();
+  await rawDb.workerHeartbeat.deleteMany();
 });
 
 afterEach(async () => {
-  await db.backgroundJob.deleteMany();
-  await runWithTenant({ organizationId: "org_ogs", source: "internal" }, () =>
-    db.backgroundJob.deleteMany({ where: { idempotencyKey: { startsWith: "preview-" } } }),
-  );
-  await db.workerHeartbeat.deleteMany();
+  await rawDb.backgroundJob.deleteMany();
+  await rawDb.workerHeartbeat.deleteMany();
   env.CRON_SECRET = "";
 });
 

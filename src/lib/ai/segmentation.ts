@@ -207,15 +207,17 @@ const DEADLINE_CUE =
 
 export function parseStatedDate(raw: string): string | null {
   const value = raw.replace(/\b(\d{1,2})(?:st|nd|rd|th)\b/gi, "$1").replace(/,/g, " ").replace(/\s+/g, " ").trim();
-  const iso = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  // Strip an optional leading weekday name (e.g. "Thursday 17 December 2026").
+  const withoutWeekday = value.replace(/^(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\s+/i, "").replace(/\.$/, "").trim();
+  const iso = withoutWeekday.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
-  const monthFirst = value.match(/^([A-Za-z]{3,9})\.?\s+(\d{1,2})\s+(\d{4})$/);
+  const monthFirst = withoutWeekday.match(/^([A-Za-z]{3,9})\.?\s+(\d{1,2})\s+(\d{4})$/);
   if (monthFirst) {
     const month = MONTHS[monthFirst[1].toLowerCase()];
     if (!month) return null;
     return `${monthFirst[3]}-${String(month).padStart(2, "0")}-${monthFirst[2].padStart(2, "0")}`;
   }
-  const dayFirst = value.match(/^(\d{1,2})\s+([A-Za-z]{3,9})\.?\s+(\d{4})$/);
+  const dayFirst = withoutWeekday.match(/^(\d{1,2})\s+([A-Za-z]{3,9})\.?\s+(\d{4})$/);
   if (dayFirst) {
     const month = MONTHS[dayFirst[2].toLowerCase()];
     if (!month) return null;

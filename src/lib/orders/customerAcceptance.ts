@@ -455,6 +455,19 @@ export async function recordCustomerAcceptanceReview(input: {
     },
   });
 
+  // Enqueue sourcing so the unattended worker processes the acceptance review
+  // through the normal scheduled path. Best-effort: a duplicate key is ignored.
+  if (quotation.enquiryId) {
+    const { enqueueJob } = await import("../workflow/jobs");
+    const { JOB_TYPES } = await import("../constants");
+    await enqueueJob({
+      type: JOB_TYPES.SOURCING_ENQUIRY,
+      payload: { enquiryId: quotation.enquiryId },
+      idempotencyKey: `sourcing-acceptance:${reviewId}`,
+      maxAttempts: 3,
+    }).catch(() => undefined);
+  }
+
   if (isPurchaseOrder) {
     await notifyOwner({
       type: "CUSTOMER_ACCEPTANCE",

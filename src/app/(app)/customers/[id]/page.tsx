@@ -41,7 +41,7 @@ export default async function CustomerPage({
       {flags.saved ? <Notice tone="ok">Customer updated.</Notice> : null}
 
       <div className="grid gap-4 lg:grid-cols-3">
-        <div className="space-y-4 lg:col-span-2">
+        <div className="min-w-0 space-y-4 lg:col-span-2">
           <Card>
             <CardHeader title="Quotation history" description="Every version, linked to this customer." />
             {customer.quotations.length === 0 ? <p className="px-4 py-5 text-sm text-muted">No quotations yet.</p> : (

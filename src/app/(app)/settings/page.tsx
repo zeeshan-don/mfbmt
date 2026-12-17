@@ -991,8 +991,8 @@ export default async function SettingsPage({
       <section id="pricing" className="space-y-3">
         <h2 className="text-sm font-semibold text-ink">Pricing rules</h2>
         <p className="text-xs text-muted">
-          Applied when a customer quotation is prepared. Category rules win over the global rule. Supplier cost and margin never
-          appear on the customer document.
+          Argus prices new quotations by category and customer tier. The newest rule wins a priority tie.
+          Gross margin is profit as a share of the selling price. Markup is profit as a share of cost.
         </p>
         <Card>
           <CardHeader title="Active rules" />
@@ -1010,6 +1010,8 @@ export default async function SettingsPage({
                       {rule.customerTier ? ` · ${rule.customerTier} tier` : ""} ·{" "}
                       {rule.type === "PERCENT_MARKUP"
                         ? `${rule.value}% markup`
+                        : rule.type === "TARGET_MARGIN"
+                          ? `${rule.value}% target gross margin`
                         : rule.type === "FIXED_MARKUP"
                           ? `+${rule.value} fixed`
                           : "manual price"}
@@ -1054,6 +1056,7 @@ export default async function SettingsPage({
                 Type
                 <select name="type" className={`${inputClass} mt-1`}>
                   <option value="PERCENT_MARKUP">Percentage markup</option>
+                  <option value="TARGET_MARGIN">Target gross margin (%)</option>
                   <option value="FIXED_MARKUP">Fixed markup</option>
                   <option value="MANUAL">Manual price only</option>
                 </select>

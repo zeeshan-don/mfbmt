@@ -6,12 +6,12 @@ import { db } from "../db";
 import { getCurrentOrganization } from "../organization";
 import { writeAudit, notifyOwner } from "../audit";
 import { parseJson, stringifyJson } from "../json";
-import { resolvePricingRule, sellingPriceFromCost } from "../pricing/rules";
+import { belowMarginFloor, marginPct, resolvePricingRule, sellingPriceFromCost } from "../pricing/rules";
+import { recommendSellingPrice } from "../pricing/recommendation";
 import { buildSpecSummary } from "../catalog/normalize";
 import { generateQuotationPdf } from "../pdf/quote";
 import { buildQuoteTerms } from "../pdf/terms";
 import { money } from "../costing/landed";
-import { marginPct } from "../pricing/rules";
 import { nextQuoteNumber } from "./sequences";
 import { saveBuffer, readBuffer } from "../storage";
 import { requireTenantId } from "../tenant";
@@ -48,7 +48,9 @@ type LineDraft = {
 };
 
 type LandedSnapshot = {
+  targetCurrency?: string;
   landed?: {
+    currency?: string;
     total?: number | null;
     effectiveQuantity?: number;
     requestedQuantity?: number;
@@ -132,10 +134,13 @@ export async function createQuotationDraft(input: {
     if (offer) {
       const snapshot = parseJson<LandedSnapshot>(offer.landedCostJson, {});
       const landed = snapshot.landed;
-      const complete = Boolean(landed?.complete) && landed?.total != null;
+      const costCurrency = landed?.currency ?? snapshot.targetCurrency;
+      const complete = Boolean(landed?.complete) && landed?.total != null &&
+        (!costCurrency || costCurrency.toUpperCase() === currency) &&
+        landed.requestedQuantity === procureQuantity;
       const perUnit =
         complete && landed?.total != null && (landed.requestedQuantity ?? 0) > 0
-          ? round2(landed.total / (landed.requestedQuantity as number))
+          ? landed.total / procureQuantity
           : null;
       procureUnitCost = perUnit;
       costStatus = complete ? "COMPLETE" : "PARTIAL";
@@ -150,10 +155,9 @@ export async function createQuotationDraft(input: {
     const stockCostKnown = stockQuantity === 0;
     if (!stockCostKnown) costStatus = costStatus === "COMPLETE" ? "PARTIAL" : costStatus;
 
-    const unitCost =
-      procureUnitCost != null && quantity > 0
-        ? round2((procureUnitCost * procureQuantity) / quantity)
-        : null;
+    // A partial purchase cost cannot be spread across the whole line. That
+    // would count any stock with unknown acquisition cost as free inventory.
+    const unitCost = costStatus === "COMPLETE" && procureQuantity === quantity ? procureUnitCost : null;
 
     // Chemical lines need an SDS/MSDS on file. This is a checklist warning for the
     // owner, not a compliance claim and never a reason to hide the line.
@@ -166,7 +170,18 @@ export async function createQuotationDraft(input: {
     }
 
     const rule = resolvePricingRule(rules, item.category, customer?.tier ?? "STANDARD");
-    const price = sellingPriceFromCost(unitCost, rule, null);
+    const isAutomaticRule = Boolean(rule && rule.type !== "MANUAL");
+    const recommendation = isAutomaticRule
+      ? recommendSellingPrice({
+          unitCost,
+          minMarginPct: org?.minMarginPct ?? 0,
+          targetMarginPct: rule?.type === "TARGET_MARGIN" ? Math.max(rule.value, org?.minMarginPct ?? 0) : undefined,
+          targetMarkupPct: rule?.type === "PERCENT_MARKUP" ? rule.value : undefined,
+          fixedMarkupAmount: rule?.type === "FIXED_MARKUP" ? rule.value : undefined,
+          customerTier: customer?.tier ?? "STANDARD",
+        })
+      : null;
+    const price = recommendation?.recommended?.price ?? sellingPriceFromCost(unitCost, rule, null, org?.minMarginPct ?? 0);
     if (price == null || price <= 0) unpriced.push(item.description);
 
     lineDrafts.push({
@@ -194,7 +209,7 @@ export async function createQuotationDraft(input: {
       procureQuantity,
       stockUnitCost: null,
       procureUnitCost,
-      costIncomplete: costStatus !== "COMPLETE" || offer == null,
+      costIncomplete: unitCost == null,
       supplierOfferId: offer?.id ?? null,
       leadTimeDays: offer?.leadTimeDays ?? null,
       // A supplier's named delivery place is not an Incoterm. Keep it separate.
@@ -311,7 +326,7 @@ export function marginFloorProblem(input: {
 }): string | null {
   if (input.minMarginPct <= 0 || !input.quotation.internalCostComplete || input.quotation.internalCostTotal == null) return null;
   const actual = marginPct(input.quotation.internalCostTotal, input.quotation.subtotal);
-  if (actual == null || actual >= input.minMarginPct) return null;
+  if (actual == null || !belowMarginFloor(input.quotation.internalCostTotal, input.quotation.subtotal, input.minMarginPct)) return null;
   if (input.exceptionReason?.trim()) return null;
   return `This quotation's margin (${actual.toFixed(1)}%) is below the ${input.minMarginPct}% floor. Record an owner margin exception before creating or sending the PDF.`;
 }
@@ -524,8 +539,8 @@ export function lineEconomics(line: {
   costStatus: string;
 }) {
   return {
-    costKnown: line.costPrice != null,
-    marginPct: marginPct(line.costPrice, line.unitPrice),
+    costKnown: line.costStatus === "COMPLETE" && line.costPrice != null,
+    marginPct: line.costStatus === "COMPLETE" ? marginPct(line.costPrice, line.unitPrice) : null,
     lineTotal: line.lineTotal,
     priced: line.unitPrice != null && line.unitPrice > 0,
   };
@@ -662,6 +677,10 @@ export async function sendApprovedQuotation(input: {
     return { ok: false, error: "This quotation has unpriced or zero-priced lines and cannot be released." };
   }
   const org = await db.organization.findUnique({ where: { id: quotation.organizationId } });
+  const activeRuleCount = await db.pricingRule.count({ where: { organizationId: quotation.organizationId, isActive: true } });
+  if (activeRuleCount === 0) {
+    return { ok: false, error: "An active automatic pricing rule or a configured fallback is required before this quotation can be sent." };
+  }
   const floorProblem = marginFloorProblem({ quotation, minMarginPct: org?.minMarginPct ?? 0, exceptionReason: quotation.marginExceptionReason });
   if (floorProblem) return { ok: false, error: floorProblem };
 

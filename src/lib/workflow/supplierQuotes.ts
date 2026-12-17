@@ -299,6 +299,20 @@ export async function createDraftSupplierQuoteRequest(input: {
  * UNKNOWN record that is never retried automatically.
  */
 export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise<{ ok: boolean; detail: string }> {
+  const { hasUnattendedPolicy } = await import("../unattended/policy");
+  if (await hasUnattendedPolicy().catch(() => false)) {
+    const routedQuote = await db.supplierQuote.findUnique({
+      where: { id: supplierQuoteId },
+      select: { enquiryId: true, enquiryItem: { select: { enquiryId: true } } },
+    });
+    const routedEnquiryId = routedQuote?.enquiryId ?? routedQuote?.enquiryItem?.enquiryId ?? null;
+    if (routedEnquiryId) {
+      const { runUnattendedForEnquiry } = await import("../unattended/orchestrator");
+      await runUnattendedForEnquiry(routedEnquiryId).catch(() => undefined);
+      return { ok: true, detail: "Grouped unattended sourcing handled this request; no per-line email was sent." };
+    }
+    return { ok: false, detail: "Unattended sourcing policy is enabled; per-line RFQ sending is disabled." };
+  }
   const quote = await db.supplierQuote.findUnique({
     where: { id: supplierQuoteId },
     include: { supplier: true, items: true },
@@ -612,6 +626,20 @@ export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise
  * only creates that pending approval; it never sends on its own.
  */
 export async function sendSupplierReminder(supplierQuoteId: string): Promise<{ ok: boolean; detail: string }> {
+  const { hasUnattendedPolicy } = await import("../unattended/policy");
+  if (await hasUnattendedPolicy().catch(() => false)) {
+    const routedQuote = await db.supplierQuote.findUnique({
+      where: { id: supplierQuoteId },
+      select: { enquiryId: true, enquiryItem: { select: { enquiryId: true } } },
+    });
+    const routedEnquiryId = routedQuote?.enquiryId ?? routedQuote?.enquiryItem?.enquiryId ?? null;
+    if (routedEnquiryId) {
+      const { queueRemindersForEnquiry } = await import("../unattended/orchestrator");
+      const sent = await queueRemindersForEnquiry(routedEnquiryId).catch(() => 0);
+      return { ok: true, detail: `Unattended sourcing reminder pass completed (${sent} queued/sent).` };
+    }
+    return { ok: false, detail: "Unattended sourcing policy is enabled; per-line reminders are disabled." };
+  }
   const quote = await db.supplierQuote.findUnique({
     where: { id: supplierQuoteId },
     include: { supplier: true },

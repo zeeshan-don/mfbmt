@@ -12,6 +12,7 @@ const config: Config = {
       colors: {
         bg: "rgb(var(--bg) / <alpha-value>)",
         surface: "rgb(var(--surface) / <alpha-value>)",
+        surface2: "rgb(var(--surface-2) / <alpha-value>)",
         elevated: "rgb(var(--elevated) / <alpha-value>)",
         line: "rgb(var(--line) / <alpha-value>)",
         ink: "rgb(var(--ink) / <alpha-value>)",
@@ -25,10 +26,11 @@ const config: Config = {
       },
       fontFamily: {
         sans: ["var(--font-sans)", "Inter", "system-ui", "sans-serif"],
+        serif: ["var(--font-serif)", "Georgia", "Times New Roman", "serif"],
       },
       borderRadius: {
-        card: "6px",
-        control: "5px",
+        card: "10px",
+        control: "8px",
       },
       boxShadow: {
         panel: "0 1px 0 0 rgb(255 255 255 / 0.03) inset, 0 8px 24px -18px rgb(0 0 0 / 0.6)",

@@ -143,6 +143,12 @@ export async function upsertProspectsAndDraftRfqs(
   item: { id: string; category: string | null; description: string },
   candidates: SourcingCandidate[],
 ): Promise<{ prospects: number; drafts: number }> {
+  const { hasUnattendedPolicy } = await import("../unattended/policy");
+  if (await hasUnattendedPolicy().catch(() => false)) {
+    // Grouped unattended sourcing owns all RFQ drafts and sends. Per-item
+    // prospect RFQ auto-sending is disabled while a sourcing policy exists.
+    return { prospects: 0, drafts: 0 };
+  }
   let prospects = 0;
   let drafts = 0;
   // Multi-supplier RFQ preparation is an owner control, not a hidden constant:

@@ -1,0 +1,995 @@
+import { db } from "../db";
+import { getTenantId } from "../tenant";
+import { writeAudit } from "../audit";
+import { parseJson, stringifyJson } from "../json";
+import { applyInventoryCheck } from "../inventory/check";
+import { inventoryCoverage } from "../inventory/coverage";
+import { currentInventoryCoverage } from "../inventory/currentCoverage";
+import { matchProduct } from "../inventory/matching";
+import { parseFastenerSpecJson } from "../fasteners/spec";
+import { parseIndustrialSpecJson } from "../catalog/industrialSpec";
+import { normalizeGrade, normalizeMaterial, normalizeSize } from "../catalog/normalize";
+import { procurementUnit } from "../catalog/procurementUnits";
+import { sourcingNow, addDays } from "./clock";
+import type { SourcingPolicyRecord } from "./policy";
+
+// Small local helper so the module stays independent of legacy procurement
+// qualification heuristics while still using the shared deterministic matcher.
+function parseIndustrialSpecJsonSafe(value: string | null | undefined) {
+  return parseIndustrialSpecJson(value);
+}
+
+const STOP_WORDS = new Set([
+  "the", "and", "for", "with", "from", "item", "line", "pcs", "piece", "pieces", "supply", "supplier",
+  "steel", "stainless", "class", "type", "size", "standard", "grade", "material", "brand", "inch", "mm",
+  "dn", "nps", "a", "of", "to", "in", "on", "x",
+]);
+
+function tokens(value: string): string[] {
+  return [...new Set(
+    value
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .split(/\s+/)
+      .filter((token) => token.length >= 2 && !STOP_WORDS.has(token)),
+  )];
+}
+
+function normalizedText(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function descriptionMatches(description: string, evidenceText: string): number {
+  const wanted = normalizedText(description);
+  const offered = normalizedText(evidenceText);
+  if (!wanted || !offered) return 0;
+  if (offered.includes(wanted) || wanted.includes(offered)) return 1;
+  const wantedTokens = tokens(description);
+  const offeredTokens = new Set(tokens(evidenceText));
+  if (wantedTokens.length === 0) return 0;
+  // Code-like tokens (P001, ARGF002, DN80, PN16, SS316) carry identity or
+  // specification. When both sides use the same letter prefix with different
+  // numbers (e.g. DN80 versus DN50, or ARGF002 versus ARGF001) the mention is
+  // for a different variant even if the generic family words overlap.
+  const codeLike = (list: string[]) => list.filter((token) => /^[a-z]+\d+[a-z0-9]*$/i.test(token));
+  const wantedCodes = codeLike(wantedTokens);
+  const offeredCodes = codeLike([...offeredTokens]);
+  if (wantedCodes.length > 0 && offeredCodes.length > 0) {
+    for (const wantedCode of wantedCodes) {
+      const prefix = wantedCode.match(/^[a-z]+/i)?.[0] ?? "";
+      if (!prefix) continue;
+      const sameFamily = offeredCodes.filter((code) => code.startsWith(prefix) && /^\d/.test(code.slice(prefix.length)));
+      if (sameFamily.length > 0 && !sameFamily.includes(wantedCode)) return 0.1;
+    }
+    if (wantedCodes.some((code) => offeredTokens.has(code))) return 0.95;
+  }
+  const overlap = wantedTokens.filter((token) => offeredTokens.has(token)).length;
+  return overlap / wantedTokens.length;
+}
+
+function validEmail(email: string | null | undefined): string | null {
+  const value = (email ?? "").trim().toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value)) return null;
+  return value;
+}
+
+export type QualifiedCandidate = {
+  supplierId: string;
+  supplierName: string;
+  supplierEmail: string;
+  vendorType: "APPROVED" | "PROSPECT";
+  score: number;
+  sources: string[];
+  evidence: Array<{ source: string; detail: string; sourceUrl?: string | null; priceOnRequest?: boolean }>;
+};
+
+async function offeredSpecMismatch(
+  item: { material: string | null; grade: string | null; size: string | null; standard: string | null },
+  offered: { material?: string | null; grade?: string | null; size?: string | null; standard?: string | null },
+): Promise<string | null> {
+  const offeredMaterial = normalizeMaterial(offered.material ?? null);
+  const requestedMaterial = normalizeMaterial(item.material ?? null);
+  if (offered.material && item.material && offeredMaterial !== requestedMaterial) {
+    const equivalences = await db.materialEquivalence.findMany({
+      where: { isActive: true },
+      select: { requestedMaterial: true, offeredMaterial: true, requestedGrade: true, offeredGrade: true },
+    });
+    const approved = equivalences.some(
+      (rule) =>
+        normalizeMaterial(rule.requestedMaterial) === requestedMaterial &&
+        normalizeMaterial(rule.offeredMaterial) === offeredMaterial &&
+        (!rule.requestedGrade || normalizeGrade(rule.requestedGrade) === normalizeGrade(item.grade ?? "")) &&
+        (!rule.offeredGrade || normalizeGrade(rule.offeredGrade) === normalizeGrade(offered.grade ?? "")),
+    );
+    if (!approved) return `Offered material ${offered.material} does not match requested ${item.material}.`;
+  }
+  if (offered.size && item.size && normalizeSize(offered.size) !== normalizeSize(item.size)) {
+    return `Offered size ${offered.size} does not match requested ${item.size}.`;
+  }
+  if (offered.grade && item.grade && normalizeGrade(offered.grade) !== normalizeGrade(item.grade)) {
+    return `Offered grade ${offered.grade} does not match requested ${item.grade}.`;
+  }
+  if (offered.standard && item.standard && normalizedText(offered.standard) !== normalizedText(item.standard)) {
+    return `Offered standard ${offered.standard} does not match requested ${item.standard}.`;
+  }
+  return null;
+}
+
+async function supplierExclusionReason(
+  supplier: {
+    status: string;
+    doNotContact: boolean;
+    bouncedAt: Date | null;
+    email: string | null;
+    name: string;
+    notes: string | null;
+    contacts: Array<{ email: string | null }>;
+  },
+  excludedIdentifiers: Set<string>,
+): Promise<string | null> {
+  if (supplier.doNotContact) return "Supplier is marked do not contact.";
+  if (supplier.status === "BLOCKED") return "Supplier is blocked.";
+  if (supplier.bouncedAt) return "Supplier email previously bounced.";
+  if (/sample|test only|do not use/i.test(`${supplier.name} ${supplier.notes ?? ""}`)) {
+    return "Sample or test recipient is not eligible for live outreach.";
+  }
+  const emails = [supplier.email, ...supplier.contacts.map((contact) => contact.email)]
+    .map((email) => validEmail(email))
+    .filter((email): email is string => Boolean(email));
+  if (emails.length === 0) return "No valid email contact is recorded.";
+  if (emails.some((email) => excludedIdentifiers.has(email))) {
+    return "Supplier contact matches an exclusion list entry.";
+  }
+  return null;
+}
+
+export type DiscoveredLine = {
+  enquiryItemId: string;
+  lineNo: number;
+  description: string;
+  action: "NONE" | "DISCOVER" | "HARD_CAP" | "CLARIFY";
+  reason?: string;
+  qualified: QualifiedCandidate[];
+  evidenceCount: number;
+};
+
+export async function ensureDiscoveryRecords(enquiryId: string): Promise<void> {
+  const items = await db.enquiryItem.findMany({
+    where: { enquiryId, retiredAt: null },
+    select: { id: true },
+  });
+  for (const item of items) {
+    await db.sourcingDiscoveryLine.upsert({
+      where: { enquiryId_enquiryItemId: { enquiryId, enquiryItemId: item.id } },
+      update: {},
+      create: { enquiryId, enquiryItemId: item.id, status: "PENDING" },
+    });
+  }
+}
+
+function searchCacheCandidates(payloadJson: string): Array<{
+  supplierName?: string;
+  supplierEmail?: string;
+  email?: string;
+  sourceUrl?: string;
+  title?: string;
+  snippet?: string;
+  priceOnRequest?: boolean;
+  directoryOnly?: boolean;
+  kind?: string;
+}> {
+  const parsed = parseJson<unknown>(payloadJson, null);
+  if (!parsed) return [];
+  if (Array.isArray(parsed)) {
+    return parsed.flatMap((entry) => searchCacheCandidates(JSON.stringify(entry)).map((inner) => ({
+      ...inner,
+      ...(typeof entry === "object" && entry ? (entry as Record<string, unknown>) : {}),
+    } as never)));
+  }
+  if (typeof parsed === "object" && parsed) {
+    const record = parsed as Record<string, unknown>;
+    if (Array.isArray(record.results)) {
+      return record.results.flatMap((entry) =>
+        typeof entry === "object" && entry ? [{ ...(entry as Record<string, unknown>) }] as never[] : [],
+      );
+    }
+    return [record as never];
+  }
+  return [];
+}
+
+async function discoverForLine(input: {
+  enquiry: { id: string; publicRef: string; deliveryLocation: string | null; deliveryDate: Date | null };
+  item: {
+    id: string;
+    lineNo: number;
+    description: string;
+    category: string | null;
+    brand: string | null;
+    size: string | null;
+    material: string | null;
+    grade: string | null;
+    pressureRating: string | null;
+    schedule: string | null;
+    standard: string | null;
+    quantity: number | null;
+    unit: string | null;
+    quantityFromStock: number;
+    inventoryStatus: string;
+    inventoryCheckedAt: Date | null;
+    stockIsStale: boolean;
+    stockMatchStatus: string | null;
+    matchedProductId: string | null;
+    missingFields: string;
+    reviewStatus: string;
+    fastenerSpecJson: string | null;
+    industrialSpecJson: string | null;
+  };
+  policy: SourcingPolicyRecord;
+  now: Date;
+  excludedIdentifiers: Set<string>;
+  existingEvidence: Array<{
+    supplierId: string | null;
+    supplierName: string;
+    source: string;
+    qualified: boolean;
+    reason: string | null;
+    evidenceJson: string;
+    createdAt?: Date;
+  }>;
+}): Promise<{ qualified: QualifiedCandidate[]; evidence: Array<Record<string, unknown>> }> {
+  const { item, now, policy, excludedIdentifiers } = input;
+  const evidenceOut: Array<Record<string, unknown>> = [];
+  const bySupplier = new Map<string, QualifiedCandidate>();
+
+  const supplierSelect = {
+    id: true,
+    name: true,
+    email: true,
+    status: true,
+    identityStatus: true,
+    doNotContact: true,
+    bouncedAt: true,
+    notes: true,
+    website: true,
+    domain: true,
+    contacts: { select: { email: true } },
+  } as const;
+
+  type SupplierRow = {
+    id: string;
+    name: string;
+    email: string | null;
+    status: string;
+    identityStatus: string;
+    doNotContact: boolean;
+    bouncedAt: Date | null;
+    notes: string | null;
+    website: string | null;
+    domain: string | null;
+    contacts: Array<{ email: string | null }>;
+  };
+
+  const consider = async (args: {
+    supplier: SupplierRow;
+    source: string;
+    score: number;
+    detail: string;
+    sourceUrl?: string | null;
+    priceOnRequest?: boolean;
+    capabilityText?: string;
+    offeredSpec?: { material?: string | null; grade?: string | null; size?: string | null; standard?: string | null };
+  }) => {
+    const { supplier, source } = args;
+    const exclusion = await supplierExclusionReason(supplier, excludedIdentifiers);
+    if (exclusion) {
+      evidenceOut.push({
+        supplierId: supplier.id,
+        supplierName: supplier.name,
+        source,
+        qualified: false,
+        reason: exclusion,
+        evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null },
+      });
+      return;
+    }
+    const capabilityText = args.capabilityText ?? args.detail;
+    const relevance = descriptionMatches(item.description, capabilityText);
+    if (relevance < 0.55) {
+      evidenceOut.push({
+        supplierId: supplier.id,
+        supplierName: supplier.name,
+        source,
+        qualified: false,
+        reason: "Catalog or directory mention does not demonstrate item-specific capability.",
+        evidenceJson: { detail: args.detail, relevance },
+      });
+      return;
+    }
+    // Deterministic specification check when structured fields are available.
+    const mismatch = await offeredSpecMismatch(item, args.offeredSpec ?? {});
+    if (mismatch) {
+      evidenceOut.push({
+        supplierId: supplier.id,
+        supplierName: supplier.name,
+        source,
+        qualified: false,
+        reason: mismatch,
+        evidenceJson: { detail: args.detail },
+      });
+      return;
+    }
+    const email = validEmail(supplier.email) ?? validEmail(supplier.contacts.find((contact) => contact.email)?.email);
+    if (!email) {
+      evidenceOut.push({
+        supplierId: supplier.id,
+        supplierName: supplier.name,
+        source,
+        qualified: false,
+        reason: "No valid email contact is recorded.",
+        evidenceJson: { detail: args.detail },
+      });
+      return;
+    }
+    const vendorType: "APPROVED" | "PROSPECT" =
+      supplier.status === "ACTIVE" && supplier.identityStatus === "VERIFIED" ? "APPROVED" : "PROSPECT";
+    const existing = bySupplier.get(supplier.id);
+    if (existing) {
+      existing.sources.push(source);
+      existing.score = Math.max(existing.score, args.score);
+      existing.evidence.push({ source, detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest });
+    } else {
+      bySupplier.set(supplier.id, {
+        supplierId: supplier.id,
+        supplierName: supplier.name,
+        supplierEmail: email,
+        vendorType,
+        score: args.score,
+        sources: [source],
+        evidence: [{ source, detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest }],
+      });
+    }
+    evidenceOut.push({
+      supplierId: supplier.id,
+      supplierName: supplier.name,
+      source,
+      qualified: true,
+      reason: null,
+      evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest, vendorType },
+    });
+  };
+
+  // 1. Internal supplier catalog (item-specific capability, exact or equivalent).
+  const itemTokens = tokens(item.description).slice(0, 10);
+  const catalogRows = await db.supplierProduct.findMany({
+    where: {
+      OR: [
+        ...itemTokens.map((token) => ({ title: { contains: token, mode: "insensitive" as const } })),
+        ...itemTokens.map((token) => ({ description: { contains: token, mode: "insensitive" as const } })),
+        ...itemTokens.map((token) => ({ sku: { contains: token, mode: "insensitive" as const } })),
+      ],
+    },
+    include: { supplier: { select: supplierSelect } },
+    orderBy: { lastSeenAt: "desc" },
+    take: 250,
+  });
+  for (const row of catalogRows) {
+    const relevance = descriptionMatches(item.description, `${row.title} ${row.description ?? ""} ${row.sku ?? ""}`);
+    if (relevance < 0.55) continue;
+    let specs: { material?: string | null; grade?: string | null; size?: string | null; standard?: string | null } = {};
+    try {
+      specs = parseJson<Record<string, string>>(row.specs ?? "{}", {});
+    } catch {
+      specs = {};
+    }
+    await consider({
+      supplier: row.supplier as unknown as SupplierRow,
+      source: "INTERNAL_CATALOG",
+      score: 0.85 + relevance * 0.15,
+      detail: `Supplier catalog: ${row.title}${row.sku ? ` (${row.sku})` : ""}`,
+      sourceUrl: row.sourceUrl,
+      priceOnRequest: row.unitPrice == null,
+      capabilityText: `${row.title} ${row.description ?? ""} ${row.sku ?? ""}`,
+      offeredSpec: {
+        material: specs.material ?? null,
+        grade: specs.grade ?? null,
+        size: specs.size ?? null,
+        standard: specs.standard ?? null,
+      },
+    });
+  }
+
+  // 2. Verified purchase history / prior written quotes for the same product.
+  const priorQuoteRows = await db.supplierQuote.findMany({
+    where: {
+      supplier: { status: { not: "BLOCKED" } },
+      items: { some: { description: { contains: itemTokens[0] ?? item.description.slice(0, 16), mode: "insensitive" } } },
+    },
+    include: { supplier: { select: supplierSelect }, items: true },
+    orderBy: { createdAt: "desc" },
+    take: 30,
+  });
+  for (const quote of priorQuoteRows) {
+    if (!quote.supplier) continue;
+    const matchingItem = quote.items.find((line) => descriptionMatches(item.description, line.description) >= 0.55);
+    if (!matchingItem) continue;
+    await consider({
+      supplier: quote.supplier as unknown as SupplierRow,
+      source: "PRIOR_QUOTE",
+      score: 0.9,
+      detail: `Prior supplier quote for ${matchingItem.description}`,
+      priceOnRequest: true,
+      capabilityText: matchingItem.description,
+    });
+  }
+
+  // 3. Organization-scoped, unexpired search/page cache.
+  const cacheRows = await db.searchCache.findMany({
+    where: { expiresAt: { gt: now } },
+    orderBy: { fetchedAt: "desc" },
+    take: 100,
+  });
+  for (const cache of cacheRows) {
+    if (!cache.payloadJson.includes(itemTokens[0] ?? "")) continue;
+    for (const entry of searchCacheCandidates(cache.payloadJson)) {
+      const email = validEmail(entry.supplierEmail ?? entry.email ?? null);
+      if (!email) continue;
+      let supplier = await db.supplier.findFirst({
+        where: {
+          OR: [
+            { email: { equals: email, mode: "insensitive" } },
+            { contacts: { some: { email: { equals: email, mode: "insensitive" } } } },
+          ],
+        },
+        select: supplierSelect,
+      });
+      // Cached search results may name a supplier that is not yet registered.
+      // Create a prospect (unverified) record from the cached evidence instead
+      // of discarding it, so discovery can still evaluate the supplier. No
+      // identity, email or capability is invented beyond what the cache states.
+      if (!supplier) {
+        const prospectName = String((entry as Record<string, unknown>).supplierName ?? (entry as Record<string, unknown>).name ?? entry.title ?? "").trim();
+        if (!prospectName) continue;
+        try {
+          const created = await db.supplier.create({
+            data: {
+              organizationId: getTenantId() ?? "__unset__",
+              name: prospectName,
+              email,
+              status: "ACTIVE",
+              identityStatus: "UNVERIFIED",
+              website: typeof entry.sourceUrl === "string" ? entry.sourceUrl : null,
+              discoveredFromUrl: typeof entry.sourceUrl === "string" ? entry.sourceUrl : (cache.sourceUrl ?? null),
+              discoveredAt: now,
+              notes: "Discovered from cached search evidence; unverified.",
+            },
+            select: supplierSelect,
+          });
+          supplier = created as unknown as typeof supplier;
+        } catch {
+          supplier = await db.supplier.findFirst({
+            where: { email: { equals: email, mode: "insensitive" } },
+            select: supplierSelect,
+          });
+          if (!supplier) continue;
+        }
+      }
+      if (!supplier) continue;
+      const directoryOnly = entry.directoryOnly === true || /directory/i.test(entry.kind ?? "");
+      const detailText = `${entry.title ?? ""} ${entry.snippet ?? ""} ${cache.payloadJson.slice(0, 200)}`;
+      if (directoryOnly && !entry.priceOnRequest) {
+        evidenceOut.push({
+          supplierId: supplier.id,
+          supplierName: supplier.name,
+          source: "SEARCH_CACHE",
+          qualified: false,
+          reason: "Directory mention alone is not item-specific contactable evidence.",
+          evidenceJson: { detail: entry.title ?? cache.sourceUrl ?? "directory mention", cacheId: cache.id },
+        });
+        continue;
+      }
+      await consider({
+        supplier: supplier as unknown as SupplierRow,
+        source: "SEARCH_CACHE",
+        score: 0.75,
+        detail: `Cached search evidence: ${entry.title ?? cache.sourceUrl ?? "listing"}`,
+        sourceUrl: cache.sourceUrl,
+        priceOnRequest: entry.priceOnRequest === true,
+        capabilityText: detailText,
+      });
+    }
+  }
+
+  // 4. Fresh configured search provider (cold discovery) — gated by real need.
+  // Search only when internal sources and valid cache cannot satisfy the
+  // configured competition threshold, the policy allows broader outreach, the
+  // contact limit is not reached, and recent search evidence is not still valid.
+  const freshConfig = parseJson<{
+    maxSearchQueries?: number;
+    competitionTarget?: number;
+    maxContactsPerLine?: number;
+    country?: string | null;
+    researchTimeoutMs?: number;
+    allowFreshSearch?: boolean;
+  }>(policy.escalationJson ?? "{}", {});
+  const competitionTarget = Math.max(1, Math.min(10, freshConfig.competitionTarget ?? 2));
+  const maxContactsPerLine = Math.max(1, Math.min(50, freshConfig.maxContactsPerLine ?? 15));
+  const maxSearchQueries = Math.max(1, Math.min(5, freshConfig.maxSearchQueries ?? 1));
+  const searchEvidenceTtlMs = 48 * 60 * 60 * 1000;
+  // Provider failure outcomes have no supplierId. They must not block the next
+  // tick from retrying the configured search provider after an outage.
+  const recentSearchEvidence = input.existingEvidence.some(
+    (row) =>
+      row.source === "SEARCH" &&
+      row.supplierId != null &&
+      row.createdAt != null &&
+      now.getTime() - new Date(row.createdAt).getTime() < searchEvidenceTtlMs,
+  );
+  const { webSearchAdapter } = await import("../sourcing/adapters/web");
+  const freshAllowed =
+    policy.outreachEnabled === true &&
+    policy.pausedAt == null &&
+    freshConfig.allowFreshSearch !== false &&
+    bySupplier.size < competitionTarget &&
+    bySupplier.size < maxContactsPerLine &&
+    !recentSearchEvidence &&
+    webSearchAdapter.available();
+
+  if (freshAllowed) {
+    try {
+      const query = `${item.description} supplier ${item.material ?? ""} ${item.size ?? ""}`
+        .replace(/\s+/g, " ")
+        .trim();
+      const context = {
+        runId: `discovery-${item.id}`,
+        organizationId: getTenantId() ?? "__unset__",
+        request: {
+          description: item.description,
+          quantity: item.quantity ?? 1,
+          unit: item.unit ?? "pcs",
+          category: item.category,
+          material: item.material,
+          size: item.size,
+          grade: item.grade,
+          pressureRating: item.pressureRating,
+          schedule: item.schedule,
+          standard: item.standard,
+          brand: item.brand,
+        },
+        fetchPages: false,
+        webSearchEnabled: true,
+        providerStrategy: "FALLBACK" as const,
+        country: freshConfig.country ?? "AE",
+        limits: { webSearchEnabled: true, maxSearchQueries },
+      } as any;
+      const result = await webSearchAdapter.search([query], context);
+
+      if (result.status === "OK" && result.candidates) {
+        for (const candidate of result.candidates) {
+          if (bySupplier.size >= maxContactsPerLine) break;
+          const evidence = (candidate.evidence ?? {}) as Record<string, unknown>;
+          const rawSpecs = (evidence.specifications ?? {}) as Record<string, unknown>;
+          const offeredSpec = {
+            material: typeof rawSpecs.material === "string" ? rawSpecs.material : null,
+            grade: typeof rawSpecs.grade === "string" ? rawSpecs.grade : null,
+            size: typeof rawSpecs.size === "string" ? rawSpecs.size : null,
+            standard: typeof rawSpecs.standard === "string" ? rawSpecs.standard : null,
+          };
+          const sourceUrl = candidate.sourceUrl ?? (evidence.sourceUrl as string | undefined) ?? null;
+          const snippet = candidate.snippet ?? (evidence.snippet as string | undefined) ?? "";
+          const displayName = String(candidate.supplierName ?? candidate.title ?? "search listing").trim();
+          const mismatch = await offeredSpecMismatch(item, offeredSpec);
+          if (mismatch) {
+            evidenceOut.push({
+              supplierId: null,
+              supplierName: displayName,
+              source: "SEARCH",
+              qualified: false,
+              reason: mismatch,
+              evidenceJson: { detail: `Fresh search result: ${displayName}`, sourceUrl },
+            });
+            continue;
+          }
+          const contacts = Array.isArray(evidence.publicContacts)
+            ? (evidence.publicContacts as Array<Record<string, unknown>>)
+            : [];
+          const evidenceEmail = typeof evidence.email === "string" ? evidence.email : null;
+          const contactEmail = typeof contacts[0]?.email === "string" ? (contacts[0].email as string) : null;
+          const email = validEmail(contactEmail ?? evidenceEmail ?? candidate.supplierId ?? null);
+          if (!email) {
+            evidenceOut.push({
+              supplierId: null,
+              supplierName: displayName,
+              source: "SEARCH",
+              qualified: false,
+              reason: "No valid email contact is recorded.",
+              evidenceJson: { detail: `Fresh search result: ${displayName}`, sourceUrl },
+            });
+            continue;
+          }
+          let supplier = await db.supplier.findFirst({
+            where: {
+              OR: [
+                { email: { equals: email, mode: "insensitive" } },
+                { contacts: { some: { email: { equals: email, mode: "insensitive" } } } },
+              ],
+            },
+            select: supplierSelect,
+          });
+          if (!supplier) {
+            const prospectName = String(candidate.supplierName ?? candidate.title ?? "").trim();
+            if (!prospectName) continue;
+            try {
+              const created = await db.supplier.create({
+                data: {
+                  organizationId: getTenantId() ?? "__unset__",
+                  name: prospectName,
+                  email,
+                  status: "ACTIVE",
+                  identityStatus: "UNVERIFIED",
+                  website: candidate.sourceUrl ?? (evidence.sourceUrl as string | undefined) ?? null,
+                  discoveredFromUrl: candidate.sourceUrl ?? (evidence.sourceUrl as string | undefined) ?? null,
+                  discoveredAt: now,
+                  notes: "Discovered from fresh search; unverified.",
+                },
+                select: supplierSelect,
+              });
+              supplier = created as unknown as typeof supplier;
+            } catch {
+              supplier = await db.supplier.findFirst({
+                where: { email: { equals: email, mode: "insensitive" } },
+                select: supplierSelect,
+              });
+              if (!supplier) continue;
+            }
+          }
+          await consider({
+            supplier: supplier as unknown as SupplierRow,
+            source: "SEARCH",
+            score: 0.7,
+            detail: `Fresh search result: ${candidate.supplierName ?? "listing"}`,
+            sourceUrl,
+            priceOnRequest: true,
+            capabilityText: `${candidate.supplierName ?? ""} ${candidate.title ?? ""} ${snippet}`,
+            offeredSpec,
+          });
+        }
+      } else {
+        // Record explicit provider outcomes (FAILED / SKIPPED / NOT_CONFIGURED)
+        // as evidence so recovery and attempts are visible and auditable.
+        evidenceOut.push({
+          supplierId: null,
+          supplierName: "search-provider",
+          source: "SEARCH",
+          qualified: false,
+          reason: `Fresh search ${result.status.toLowerCase().replaceAll("_", " ")}: ${result.note ?? "no usable result"}`,
+          evidenceJson: { status: result.status, queries: result.queries },
+        });
+        await writeAudit({
+          action: "sourcing.discovery_provider_outcome",
+          entityType: "EnquiryItem",
+          entityId: item.id,
+          actorLabel: "sourcing-discovery",
+          meta: { status: result.status, note: result.note ?? null, queries: result.queries?.length ?? 0 },
+        }).catch(() => undefined);
+      }
+    } catch (error) {
+      // Record the failure but don't block discovery
+      evidenceOut.push({
+        supplierId: null,
+        supplierName: "search-provider",
+        source: "SEARCH",
+        qualified: false,
+        reason: `Fresh search failed: ${error instanceof Error ? error.message.slice(0, 200) : "unknown"}`,
+        evidenceJson: { error: String(error) },
+      });
+      await writeAudit({
+        action: "sourcing.discovery_provider_outcome",
+        entityType: "EnquiryItem",
+        entityId: item.id,
+        actorLabel: "sourcing-discovery",
+        meta: { status: "FAILED", error: error instanceof Error ? error.message.slice(0, 200) : "unknown" },
+      }).catch(() => undefined);
+    }
+  }
+
+  // 4. Existing recorded evidence rows (idempotent re-runs).
+  for (const existing of input.existingEvidence) {
+    if (!existing.supplierId) continue;
+    if (existing.qualified && existing.source === "MANUAL_EVIDENCE") {
+      const supplier = await db.supplier.findUnique({ where: { id: existing.supplierId }, select: supplierSelect });
+      if (supplier) {
+        await consider({
+          supplier: supplier as unknown as SupplierRow,
+          source: existing.source,
+          score: 1,
+          detail: "Recorded sourcing evidence.",
+          capabilityText: `${existing.supplierName} ${existing.evidenceJson}`,
+        });
+      }
+    }
+  }
+
+  // 5. Merge aliases that share the same canonical contact email. Prefer an
+  // approved vendor, then the highest score, then the stable supplier id.
+  const byEmail = new Map<string, QualifiedCandidate[]>();
+  for (const candidate of bySupplier.values()) {
+    const list = byEmail.get(candidate.supplierEmail) ?? [];
+    list.push(candidate);
+    byEmail.set(candidate.supplierEmail, list);
+  }
+  const qualified: QualifiedCandidate[] = [];
+  for (const [email, aliases] of byEmail) {
+    aliases.sort(
+      (a, b) =>
+        Number(b.vendorType === "APPROVED") - Number(a.vendorType === "APPROVED") ||
+        b.score - a.score ||
+        a.supplierId.localeCompare(b.supplierId),
+    );
+    const winner = aliases[0];
+    qualified.push(winner);
+    for (const alias of aliases.slice(1)) {
+      evidenceOut.push({
+        supplierId: alias.supplierId,
+        supplierName: alias.supplierName,
+        source: alias.sources[0] ?? "INTERNAL_CATALOG",
+        qualified: false,
+        reason: `Duplicate contact (${email}) of supplier ${winner.supplierName}.`,
+        evidenceJson: { aliasOf: winner.supplierId, email },
+      });
+    }
+  }
+  qualified.sort((a, b) => b.score - a.score || a.supplierId.localeCompare(b.supplierId));
+
+  await writeAudit({
+    action: "sourcing.line_discovered",
+    entityType: "EnquiryItem",
+    entityId: item.id,
+    actorLabel: "sourcing-discovery",
+    meta: {
+      line: item.lineNo,
+      qualified: qualified.length,
+      evidence: evidenceOut.length,
+      excluded: evidenceOut.filter((entry) => entry.qualified === false).length,
+    },
+  }).catch(() => undefined);
+  void policy;
+  return { qualified, evidence: evidenceOut };
+}
+
+export async function discoverEnquiryLines(enquiryId: string): Promise<{
+  lines: DiscoveredLine[];
+  capBound: boolean;
+  unprocessed: Array<{ enquiryItemId: string; lineNo: number; reason: string }>;
+}> {
+  const policy = await db.sourcingPolicy.findFirst();
+  if (!policy) throw new Error("Sourcing policy not found.");
+  const normalizedPolicy = {
+    ...policy,
+    maxOrderValueAed: policy.maxOrderValueAed == null ? null : Number(policy.maxOrderValueAed),
+    maxEnquiryExposureAed: policy.maxEnquiryExposureAed == null ? null : Number(policy.maxEnquiryExposureAed),
+  } as unknown as SourcingPolicyRecord;
+  const now = sourcingNow();
+  const enquiry = await db.enquiry.findUnique({
+    where: { id: enquiryId },
+    include: {
+      items: { where: { retiredAt: null }, orderBy: [{ lineNo: "asc" }, { id: "asc" }] },
+    },
+  });
+  if (!enquiry) throw new Error("Enquiry not found.");
+  await ensureDiscoveryRecords(enquiryId);
+
+  // Cancel any pending/queued jobs for lines beyond the hard cap; record exact balance.
+  const unprocessed: Array<{ enquiryItemId: string; lineNo: number; reason: string }> = [];
+  const cap = Math.max(1, Math.min(50, normalizedPolicy.maxItemsPerEnquiry));
+  const activeItems = enquiry.items;
+  const withinCap = activeItems.slice(0, cap);
+  for (const item of activeItems.slice(cap)) {
+    const reason = `Organization hard cap of ${cap} lines per enquiry reached; ${activeItems.length - cap} line(s) are unprocessed.`;
+    unprocessed.push({ enquiryItemId: item.id, lineNo: item.lineNo, reason });
+    await db.sourcingDiscoveryLine.updateMany({
+      where: { enquiryId, enquiryItemId: item.id },
+      data: { status: "SKIPPED", resultJson: stringifyJson({ reason, hardCap: cap }), completedAt: now },
+    });
+  }
+  await db.sourcingEvent.create({
+    data: {
+      enquiryId,
+      type: "discovery.started",
+      payloadJson: stringifyJson({
+        activeLines: activeItems.length,
+        cap,
+        unprocessed: unprocessed.length,
+        simulatedClock: now.toISOString(),
+      }),
+    },
+  });
+
+  const excludedIdentifiers = new Set(
+    (await db.excludedContact.findMany({ select: { identifier: true } })).map((row) => row.identifier.toLowerCase()),
+  );
+
+  const results: DiscoveredLine[] = [];
+  for (const rawItem of withinCap) {
+    let item = rawItem;
+    const unit = procurementUnit(item.unit);
+    const readinessMissing = parseJson<string[]>(item.missingFields, []);
+    const needsClarification =
+      item.reviewStatus === "REJECTED" ||
+      !unit ||
+      item.quantity == null ||
+      item.quantity <= 0 ||
+      item.reviewStatus === "NEEDS_CLARIFICATION" ||
+      readinessMissing.some((field) => /^(?:product identity|product type|quantity|unit)$/i.test(field));
+    if (needsClarification) {
+      const reason = `Line requires clarification before outreach: ${
+        readinessMissing.length > 0 ? readinessMissing.join(", ") : "quantity or unit is missing"
+      }.`;
+      await db.sourcingDiscoveryLine.update({
+        where: { enquiryId_enquiryItemId: { enquiryId, enquiryItemId: item.id } },
+        data: { status: "SKIPPED", resultJson: stringifyJson({ reason }), completedAt: now },
+      });
+      results.push({
+        enquiryItemId: item.id,
+        lineNo: item.lineNo,
+        description: item.description,
+        action: "CLARIFY",
+        reason,
+        qualified: [],
+        evidenceCount: 0,
+      });
+      continue;
+    }
+
+    // Always recheck stock freshness and current reservations before deciding
+    // whether a line needs sourcing at all.
+    if (item.inventoryStatus === "UNCHECKED" || item.stockIsStale || !item.inventoryCheckedAt || item.inventoryCheckedAt.getTime() < now.getTime() - 24 * 60 * 60 * 1000) {
+      try {
+        const checked = await applyInventoryCheck(item.id);
+        if (checked?.item) item = { ...item, ...checked.item };
+      } catch (error) {
+        await writeAudit({
+          action: "sourcing.stock_check_failed",
+          entityType: "EnquiryItem",
+          entityId: item.id,
+          actorLabel: "sourcing-discovery",
+          meta: { error: error instanceof Error ? error.message.slice(0, 200) : "unknown" },
+        });
+      }
+    }
+    // Re-evaluate against current stock and our simulated clock. If the stored
+    // check is stale relative to the sourcing clock, treat stock as unknown.
+    const checkedAtFresh =
+      item.inventoryCheckedAt != null &&
+      !item.stockIsStale &&
+      now.getTime() - (item.inventoryCheckedAt?.getTime() ?? 0) <= 8 * 24 * 60 * 60 * 1000 + 60_000;
+    const effectiveItem = checkedAtFresh
+      ? item
+      : { ...item, stockIsStale: true, matchedProductId: null, quantityFromStock: 0, inventoryStatus: "UNCHECKED" };
+    const [current] = await currentInventoryCoverage([effectiveItem]);
+    const coverage = inventoryCoverage(current);
+    const toSource = coverage.toSource;
+
+    if (toSource == null || toSource <= 0) {
+      const resultPayload = {
+        action: "NONE",
+        reason: "Covered by verified eligible stock.",
+        stockQty: coverage.fromStock,
+        toSource: 0,
+        inventoryStatus: coverage.status,
+        stockFresh: checkedAtFresh,
+        stockMatchStatus: item.stockMatchStatus,
+      };
+      await db.sourcingDiscoveryLine.update({
+        where: { enquiryId_enquiryItemId: { enquiryId, enquiryItemId: item.id } },
+        data: { status: "DONE", resultJson: stringifyJson(resultPayload), completedAt: now },
+      });
+      results.push({
+        enquiryItemId: item.id,
+        lineNo: item.lineNo,
+        description: item.description,
+        action: "NONE",
+        qualified: [],
+        evidenceCount: 0,
+      });
+      continue;
+    }
+
+    const existingEvidence = await db.sourcingCandidateEvidence.findMany({
+      where: { enquiryId, enquiryItemId: item.id },
+      select: { supplierId: true, supplierName: true, source: true, qualified: true, reason: true, evidenceJson: true, createdAt: true },
+    });
+    const discovered = await discoverForLine({
+      enquiry: {
+        id: enquiry.id,
+        publicRef: enquiry.publicRef,
+        deliveryLocation: enquiry.deliveryLocation,
+        deliveryDate: enquiry.deliveryDate,
+      },
+      item: {
+        ...effectiveItem,
+        description: item.description,
+        category: item.category,
+        brand: item.brand,
+        size: item.size,
+        material: item.material,
+        grade: item.grade,
+        pressureRating: item.pressureRating,
+        schedule: item.schedule,
+        standard: item.standard,
+        quantity: item.quantity,
+        unit: item.unit,
+        fastenerSpecJson: item.fastenerSpecJson,
+        industrialSpecJson: item.industrialSpecJson,
+      },
+      policy: normalizedPolicy,
+      now,
+      excludedIdentifiers,
+      existingEvidence,
+    });
+
+    // Persist evidence rows idempotently per run (append-only audit trail is fine,
+    // but avoid unbounded duplicates on replay by keying on supplier+source+detail).
+    const existingKeys = new Set(
+      existingEvidence.map((row) => `${row.supplierId ?? ""}:${row.source}:${row.evidenceJson.slice(0, 160)}`),
+    );
+    for (const row of discovered.evidence) {
+      const key = `${row.supplierId ?? row.supplierName ?? ""}:${row.source}:${JSON.stringify(row.evidenceJson ?? {}).slice(0, 160)}`;
+      if (existingKeys.has(key)) continue;
+      existingKeys.add(key);
+      await db.sourcingCandidateEvidence.create({
+        data: {
+          enquiryId,
+          enquiryItemId: item.id,
+          supplierId: (row.supplierId as string | null) ?? null,
+          supplierName: String(row.supplierName ?? ""),
+          source: String(row.source ?? "UNKNOWN"),
+          qualified: row.qualified === true,
+          reason: (row.reason as string | null) ?? null,
+          score: Number(row.score ?? (row.qualified ? 0.8 : 0)),
+          evidenceJson: stringifyJson(row.evidenceJson ?? {}),
+        },
+      });
+    }
+
+    const resultPayload = {
+      action: "DISCOVER",
+      toSource,
+      stockQty: coverage.fromStock,
+      inventoryStatus: coverage.status,
+      stockFresh: checkedAtFresh,
+      stockMatchStatus: item.stockMatchStatus,
+      qualified: discovered.qualified.map((candidate) => ({
+        supplierId: candidate.supplierId,
+        supplierName: candidate.supplierName,
+        supplierEmail: candidate.supplierEmail,
+        vendorType: candidate.vendorType,
+        score: candidate.score,
+        sources: candidate.sources,
+      })),
+      exclusionCount: discovered.evidence.filter((row) => row.qualified === false).length,
+    };
+    await db.sourcingDiscoveryLine.update({
+      where: { enquiryId_enquiryItemId: { enquiryId, enquiryItemId: item.id } },
+      data: { status: "DONE", resultJson: stringifyJson(resultPayload), completedAt: now, attempts: { increment: 1 } },
+    });
+    results.push({
+      enquiryItemId: item.id,
+      lineNo: item.lineNo,
+      description: item.description,
+      action: "DISCOVER",
+      qualified: discovered.qualified,
+      evidenceCount: discovered.evidence.length,
+    });
+  }
+
+  return { lines: results, capBound: unprocessed.length > 0, unprocessed };
+}
+
+export {
+  parseIndustrialSpecJsonSafe,
+  descriptionMatches,
+  matchProduct,
+  parseFastenerSpecJson,
+  addDays,
+};

@@ -1,0 +1,447 @@
+
+import { db } from "../db";
+import { requireTenantId } from "../tenant";
+import { createQuotationDraft, sendApprovedQuotation } from "../workflow/quotations";
+import { sendOutboundOnce, outboundOperationKey } from "../outbound/messages";
+import { priceForMargin } from "../pricing/rules";
+import { sendEmail } from "../email/send";
+import { correlateCustomerReply } from "./customerAcceptance";
+import { enqueueJob } from "../workflow/jobs";
+import { JOB_TYPES } from "../constants";
+
+function stripQuotedReply(body: string): string {
+  let text = String(body ?? "").replace(/\r\n/g, "\n");
+  const lines = text.split("\n");
+  const cutIndex = lines.findIndex((line) => /^On .+ wrote:$/i.test(line.trim()));
+  if (cutIndex >= 0) lines.splice(cutIndex);
+  const unquoted = lines.filter((line) => !line.trim().startsWith(">"));
+  text = unquoted.join("\n");
+  const signatureIndex = text.indexOf("\n-- \n");
+  if (signatureIndex >= 0) text = text.slice(0, signatureIndex);
+  return text.trim();
+}
+
+function isAcceptanceReply(text: string): boolean {
+  return /\b(accept(?:ed|ance)?|approved|proceed|purchase order|\bpo\b|we agree)\b/i.test(text);
+}
+
+function isCounterofferRequest(subject: string | null, body: string): boolean {
+  const text = stripQuotedReply(body);
+  if (isAcceptanceReply(text)) return false;
+  return /\b(discount|revised (?:total|price|quote|quotation)|reduce|lower price|better price|counter|can you do|special price|best price)\b/i.test(text);
+}
+
+function parseRequestedPrice(subject: string | null, body: string, baseSelling: number): number | null {
+  const text = stripQuotedReply(body)
+    .replace(/QT-\d{4}-\d+/gi, " ")
+    .replace(/QTN-[A-Za-z0-9-]+/gi, " ")
+    .replace(/\b\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\b/g, " ")
+    .replace(/\b\d{4}-\d{2}-\d{2}\b/g, " ");
+
+  const percentMatch = text.match(/(\d+(?:\.\d+)?)\s*%/);
+  if (percentMatch) {
+    const pct = Number(percentMatch[1]);
+    if (Number.isFinite(pct) && pct >= 0 && pct < 100) {
+      return Math.round(baseSelling * (1 - pct / 100) * 100) / 100;
+    }
+  }
+
+  const amounts = new Set<number>();
+  for (const match of text.matchAll(/(?:aed|usd|eur)\s*(\d[\d,]*(?:\.\d+)?)/gi)) {
+    const value = Number(match[1].replace(/,/g, ""));
+    if (Number.isFinite(value) && value > 0) amounts.add(Math.round(value * 100) / 100);
+  }
+  for (const match of text.matchAll(/(\d[\d,]*(?:\.\d+)?)\s*(?:aed|usd|eur)/gi)) {
+    const value = Number(match[1].replace(/,/g, ""));
+    if (Number.isFinite(value) && value > 0) amounts.add(Math.round(value * 100) / 100);
+  }
+  for (const match of text.matchAll(/(?:total|grand total|price)\D{0,20}(\d[\d,]*(?:\.\d+)?)/gi)) {
+    const value = Number(match[1].replace(/,/g, ""));
+    if (Number.isFinite(value) && value > 0) amounts.add(Math.round(value * 100) / 100);
+  }
+
+  if (amounts.size === 1) return [...amounts][0];
+  return null;
+}
+
+export async function ingestCustomerCounterofferReply(input: {
+  provider: "GMAIL" | "MICROSOFT365" | "ZOHO_MAIL";
+  externalMessageId: string;
+  providerThreadId?: string | null;
+  internetMessageId?: string | null;
+  inReplyTo?: string | null;
+  references?: string | null;
+  from: string;
+  fromName?: string | null;
+  subject?: string | null;
+  body: string;
+  bodyHtml?: string | null;
+  receivedAt?: Date;
+}): Promise<{ handled: boolean; duplicate?: boolean; quotationId?: string | null; reason?: string }> {
+  const from = input.from.trim().toLowerCase();
+  if (!from) return { handled: false, reason: "No sender address." };
+
+  const existingReview = await db.customerAcceptanceReview.findFirst({
+    where: { externalMessageId: input.externalMessageId },
+    select: { id: true, quotationId: true, extractionJson: true },
+  });
+  let reviewState: { status?: string; revisedQuotationId?: string | null } = {};
+  if (existingReview?.extractionJson) {
+    try { reviewState = JSON.parse(existingReview.extractionJson); } catch { reviewState = {}; }
+  }
+  if (existingReview && (reviewState.status === "CLARIFICATION_SENT" || reviewState.status === "REVISION_SENT")) {
+    return { handled: true, duplicate: true, quotationId: existingReview.quotationId };
+  }
+  if (existingReview) {
+    const organizationId = await requireTenantId();
+    await enqueueJob({
+      type: JOB_TYPES.PROCESS_COUNTEROFFER,
+      payload: { reviewId: existingReview.id, externalMessageId: input.externalMessageId },
+      idempotencyKey: "process-counteroffer:" + organizationId + ":" + input.externalMessageId,
+      maxAttempts: 5,
+    }).catch(() => undefined);
+    return { handled: true, duplicate: true, quotationId: existingReview.quotationId };
+  }
+
+  if (!isCounterofferRequest(input.subject ?? null, input.body)) {
+    return { handled: false, reason: "Not a counteroffer request." };
+  }
+
+  const { extractCorrelationTokens } = await import("./tokens");
+  const tokens = extractCorrelationTokens("QTN", `${input.subject ?? ""}\n${input.body}`);
+  const candidates = await db.customerQuotation.findMany({
+    where: {
+      status: { in: ["APPROVED", "SENT"] },
+      sentAt: { not: null },
+      ...(tokens.length > 0
+        ? { OR: [{ correlationToken: { in: tokens } }, { customerEmail: { equals: from, mode: "insensitive" } }] }
+        : { customerEmail: { equals: from, mode: "insensitive" } }),
+    },
+    orderBy: { sentAt: "desc" },
+    take: 40,
+    select: {
+      id: true,
+      quoteNumber: true,
+      version: true,
+      customerEmail: true,
+      sentTo: true,
+      status: true,
+      correlationToken: true,
+      providerThreadId: true,
+      providerMessageId: true,
+      sentAt: true,
+      enquiryId: true,
+      subtotal: true,
+      internalCostTotal: true,
+      internalCostComplete: true,
+      currency: true,
+    },
+  });
+  if (candidates.length === 0) {
+    return { handled: false, reason: "No open customer quotation matched this sender." };
+  }
+
+  const correlation = correlateCustomerReply(
+    {
+      fromAddress: from,
+      subject: input.subject,
+      bodyText: input.body,
+      providerThreadId: input.providerThreadId,
+      internetMessageId: input.internetMessageId,
+      inReplyTo: input.inReplyTo,
+      references: input.references,
+    },
+    candidates.map((candidate) => ({
+      quotationId: candidate.id,
+      quoteNumber: candidate.quoteNumber,
+      version: candidate.version,
+      customerEmail: candidate.customerEmail,
+      sentTo: candidate.sentTo,
+      status: candidate.status,
+      correlationToken: candidate.correlationToken,
+      providerThreadId: candidate.providerThreadId,
+      providerMessageId: candidate.providerMessageId,
+      sentAt: candidate.sentAt?.getTime() ?? null,
+    })),
+  );
+
+  if (correlation.status !== "MATCHED" || !correlation.quotationId) {
+    return { handled: false, reason: correlation.reasons[0] ?? "No strong quotation identifier." };
+  }
+
+  const quotation = candidates.find((candidate) => candidate.id === correlation.quotationId);
+  if (!quotation) return { handled: false, reason: "Quotation disappeared before review." };
+
+  const organizationId = await requireTenantId();
+  const org = await db.organization.findUnique({ where: { id: organizationId } });
+  const minMarginPct = org?.minMarginPct ?? 0;
+  const floorPrice =
+    quotation.internalCostComplete && quotation.internalCostTotal != null
+      ? priceForMargin(Number(quotation.internalCostTotal), minMarginPct)
+      : null;
+
+  const requestedPrice = parseRequestedPrice(input.subject ?? null, input.body, Number(quotation.subtotal));
+  if (requestedPrice == null) {
+    const organizationId = await requireTenantId();
+    const review = await db.customerAcceptanceReview.create({
+      data: {
+        quotationId: quotation.id,
+        quotationVersion: quotation.version,
+        customerId: null,
+        source: "EMAIL",
+        provider: input.provider,
+        externalMessageId: input.externalMessageId,
+        fromAddress: from,
+        subject: input.subject?.slice(0, 300) ?? null,
+        bodySummary: input.body.slice(0, 6000),
+        extractionJson: JSON.stringify({ status: "CLARIFICATION_PENDING", requestedPrice: null, targetPrice: null }),
+        comparisonJson: JSON.stringify({ status: "PENDING" }),
+        receivedAt: input.receivedAt ?? new Date(),
+      },
+      select: { id: true },
+    });
+    await enqueueJob({
+      type: JOB_TYPES.PROCESS_COUNTEROFFER,
+      payload: { reviewId: review.id, externalMessageId: input.externalMessageId },
+      idempotencyKey: "process-counteroffer:" + organizationId + ":" + input.externalMessageId,
+      maxAttempts: 5,
+    }).catch(() => undefined);
+    return { handled: true, duplicate: false, quotationId: quotation.id };
+  }
+
+  const targetPrice = floorPrice != null && requestedPrice < floorPrice ? floorPrice : requestedPrice;
+
+  const review = await db.customerAcceptanceReview.create({
+    data: {
+      quotationId: quotation.id,
+      quotationVersion: quotation.version,
+      customerId: null,
+      source: "EMAIL",
+      provider: input.provider,
+      externalMessageId: input.externalMessageId,
+      fromAddress: from,
+      subject: input.subject?.slice(0, 300) ?? null,
+      bodySummary: input.body.slice(0, 6000),
+      extractionJson: JSON.stringify({ status: "REVISION_PENDING", requestedPrice, targetPrice, revisedQuotationId: null }),
+      comparisonJson: JSON.stringify({ status: "PENDING" }),
+      receivedAt: input.receivedAt ?? new Date(),
+    },
+    select: { id: true },
+  });
+
+  await enqueueJob({
+    type: JOB_TYPES.PROCESS_COUNTEROFFER,
+    payload: { reviewId: review.id, externalMessageId: input.externalMessageId },
+    idempotencyKey: "process-counteroffer:" + organizationId + ":" + input.externalMessageId,
+    maxAttempts: 5,
+  }).catch(() => undefined);
+
+  return { handled: true, duplicate: false, quotationId: quotation.id };
+}
+
+
+import { rawDb } from "../db-base";
+
+export async function processCustomerCounterofferReview(input: {
+  reviewId?: string | null;
+  externalMessageId?: string | null;
+}): Promise<{ ok: boolean; duplicate?: boolean; quotationId?: string | null; reason?: string; error?: string }> {
+  const organizationId = await requireTenantId();
+  const review = await db.customerAcceptanceReview.findFirst({
+    where: input.reviewId ? { id: input.reviewId } : { externalMessageId: input.externalMessageId ?? "" },
+    select: { id: true, quotationId: true, externalMessageId: true, provider: true, fromAddress: true, extractionJson: true },
+  });
+  if (!review) return { ok: false, error: "Counteroffer review not found." };
+
+  let state: { status?: string; requestedPrice?: number | null; targetPrice?: number | null; revisedQuotationId?: string | null } = {};
+  try { state = JSON.parse(review.extractionJson ?? "{}"); } catch { state = {}; }
+  const status = state.status ?? "";
+
+  if (status === "CLARIFICATION_SENT" || status === "REVISION_SENT") {
+    return { ok: true, duplicate: true, quotationId: review.quotationId };
+  }
+  if (status === "CLARIFICATION_UNCERTAIN" || status === "REVISION_UNCERTAIN") {
+    return { ok: true, duplicate: true, quotationId: review.quotationId, reason: "Awaiting reconciliation." };
+  }
+
+  const quotation = await db.customerQuotation.findUnique({
+    where: { id: review.quotationId },
+    include: { items: true },
+  });
+  if (!quotation) return { ok: false, error: "Original quotation not found." };
+
+  if (status === "CLARIFICATION_PENDING") {
+    const verifiedBuyer = quotation.customerEmail ?? review.fromAddress ?? "";
+    const operationKey = outboundOperationKey([
+      "customer-counteroffer-clarification",
+      organizationId,
+      review.provider ?? "MICROSOFT365",
+      review.externalMessageId ?? "",
+    ]);
+    const sendResult = await sendOutboundOnce(
+      {
+        operationKey,
+        kind: "CUSTOMER_COUNTEROFFER_CLARIFICATION",
+        channel: "EMAIL",
+        recipient: verifiedBuyer,
+        subject: `Re: Quotation ${quotation.quoteNumber}`,
+        body: "Thank you for your reply. Please confirm the requested discount or revised total so we can prepare an updated quotation.",
+        relatedType: "CustomerQuotation",
+        relatedId: quotation.id,
+        metadata: { providerThreadId: quotation.providerThreadId, internetMessageId: quotation.providerMessageId },
+      },
+      async () => {
+        const email = await sendEmail({
+          to: verifiedBuyer,
+          subject: `Re: Quotation ${quotation.quoteNumber}`,
+          text: "Thank you for your reply. Please confirm the requested discount or revised total so we can prepare an updated quotation.",
+          threadId: quotation.providerThreadId ?? undefined,
+          inReplyTo: quotation.providerMessageId ?? undefined,
+          references: undefined,
+        });
+        if (email.ok) {
+          return {
+            outcome: "SENT",
+            providerMessageId: email.providerIds?.messageId ?? null,
+            providerThreadId: email.providerIds?.threadId ?? quotation.providerThreadId ?? null,
+            detail: "Clarification sent.",
+          };
+        }
+        if (email.uncertain) return { outcome: "UNKNOWN", error: email.error };
+        return { outcome: "FAILED_SAFE", error: email.error };
+      },
+    );
+    if (sendResult.status === "SENT" || sendResult.status === "ALREADY_SENT") {
+      await db.customerAcceptanceReview.updateMany({
+        where: { id: review.id },
+        data: { extractionJson: JSON.stringify({ ...state, status: "CLARIFICATION_SENT" }) },
+      });
+      return { ok: true, duplicate: false, quotationId: quotation.id };
+    }
+    if (sendResult.status === "UNCERTAIN") {
+      await db.customerAcceptanceReview.updateMany({
+        where: { id: review.id },
+        data: { extractionJson: JSON.stringify({ ...state, status: "CLARIFICATION_UNCERTAIN" }) },
+      });
+      return { ok: true, quotationId: quotation.id, reason: "Clarification outcome uncertain; reconcile before resend." };
+    }
+    await db.customerAcceptanceReview.updateMany({
+      where: { id: review.id },
+      data: { extractionJson: JSON.stringify({ ...state, status: "CLARIFICATION_PENDING" }) },
+    });
+    return { ok: false, error: sendResult.detail, quotationId: quotation.id };
+  }
+
+  if (status === "REVISION_PENDING" || status === "REVISION_CREATED") {
+    const org = await db.organization.findUnique({ where: { id: organizationId } });
+    const targetPrice = Number(state.targetPrice ?? quotation.subtotal);
+    const requestedPrice = Number(state.requestedPrice ?? targetPrice);
+    const floorPrice = quotation.internalCostComplete && quotation.internalCostTotal != null
+      ? null
+      : null;
+
+    let revisedId = state.revisedQuotationId ?? null;
+    if (!revisedId) {
+      const systemUser = await db.user.findFirst({ where: { organizationId, role: "OWNER" }, select: { id: true } });
+      const systemUserId = systemUser?.id ?? "SYSTEM";
+
+      const created = await createQuotationDraft({
+        enquiryId: quotation.enquiryId,
+        userId: systemUserId,
+        actorLabel: "System",
+        notes:
+          targetPrice === (floorPrice ?? targetPrice) && requestedPrice < targetPrice
+            ? "Compliant alternative offered at the permitted pricing floor."
+            : "Revised quotation following customer counteroffer.",
+      });
+      if (!created.ok) return { ok: false, error: created.error };
+
+      const revised = await db.customerQuotation.findUnique({
+        where: { id: created.quotationId },
+        include: { items: true },
+      });
+      if (!revised || revised.items.length === 0) return { ok: false, error: "Revised quotation could not be loaded." };
+
+      const baseSubtotal = Number(revised.subtotal);
+      const factor = baseSubtotal > 0 ? targetPrice / baseSubtotal : 1;
+      for (const item of revised.items) {
+        const newUnit = Math.round(Number(item.unitPrice ?? 0) * factor * 100) / 100;
+        const newTotal = Math.round(newUnit * item.quantity * 100) / 100;
+        await db.customerQuotationItem.update({
+          where: { id: item.id },
+          data: { unitPrice: newUnit, lineTotal: newTotal, priceStatus: "PRICED" },
+        });
+      }
+      const newSubtotal = Math.round(targetPrice * 100) / 100;
+      const taxAmount = org?.taxEnabled ? Math.round(newSubtotal * ((org.taxRatePct ?? 0) / 100) * 100) / 100 : 0;
+      const newTotal = Math.round((newSubtotal + taxAmount) * 100) / 100;
+      await db.customerQuotation.update({
+        where: { id: revised.id },
+        data: {
+          subtotal: newSubtotal,
+          taxAmount,
+          total: newTotal,
+          status: "APPROVED",
+          marginExceptionReason: null,
+        },
+      });
+
+      revisedId = revised.id;
+      await db.customerAcceptanceReview.updateMany({
+        where: { id: review.id },
+        data: { extractionJson: JSON.stringify({ ...state, status: "REVISION_CREATED", revisedQuotationId: revisedId }) },
+      });
+    }
+
+    const systemUser = await db.user.findFirst({ where: { organizationId, role: "OWNER" }, select: { id: true } });
+    const systemUserId = systemUser?.id ?? "SYSTEM";
+    const revised = await db.customerQuotation.findUnique({ where: { id: revisedId! }, include: { items: true } });
+    if (!revised) return { ok: false, error: "Revised quotation could not be loaded." };
+
+    const sendResult = await sendApprovedQuotation({
+      quotationId: revised.id,
+      channel: "EMAIL",
+      to: quotation.customerEmail ?? review.fromAddress ?? undefined,
+      userId: systemUserId,
+      actorLabel: "System",
+    });
+
+    if (sendResult.ok) {
+      await db.customerAcceptanceReview.updateMany({
+        where: { id: review.id },
+        data: { extractionJson: JSON.stringify({ ...state, status: "REVISION_SENT", revisedQuotationId: revisedId }) },
+      });
+      return { ok: true, duplicate: false, quotationId: revised.id };
+    }
+
+    const outboundKey = outboundOperationKey([
+      "customer-quotation",
+      revised.id,
+      `v${revised.version}`,
+      "EMAIL",
+    ]);
+    const outboundRow = await rawDb.outboundMessage.findFirst({
+      where: { organizationId, operationKey: outboundKey },
+      select: { status: true },
+    });
+    if (outboundRow?.status === "UNKNOWN") {
+      await db.customerAcceptanceReview.updateMany({
+        where: { id: review.id },
+        data: { extractionJson: JSON.stringify({ ...state, status: "REVISION_UNCERTAIN", revisedQuotationId: revisedId }) },
+      });
+      return { ok: true, quotationId: revised.id, reason: "Revised quotation outcome uncertain; reconcile before resend." };
+    }
+
+    await db.customerAcceptanceReview.updateMany({
+      where: { id: review.id },
+      data: { extractionJson: JSON.stringify({ ...state, status: "REVISION_PENDING", revisedQuotationId: revisedId }) },
+    });
+    return { ok: false, error: sendResult.error, quotationId: revised.id };
+  }
+
+  return { ok: false, error: "Unsupported counteroffer state: " + status };
+}
+
+export const handleCustomerCounteroffer = ingestCustomerCounterofferReply;
+export const processCustomerCounteroffer = ingestCustomerCounterofferReply;
+export const processCustomerCounterofferReply = ingestCustomerCounterofferReply;

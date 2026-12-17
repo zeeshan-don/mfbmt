@@ -1,0 +1,314 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import { db, rawDb } from "../src/lib/db";
+import { runWithTenant } from "../src/lib/tenant";
+import { setSourcingClock } from "../src/lib/unattended/clock";
+import { saveSourcingPolicy } from "../src/lib/unattended/policy";
+import { runUnattendedForEnquiry } from "../src/lib/unattended/orchestrator";
+import { webSearchAdapter } from "../src/lib/sourcing/adapters/web";
+import type { AdapterResult } from "../src/lib/sourcing/types";
+
+const RUN = randomUUID().slice(0, 8);
+const createdOrgIds: string[] = [];
+
+const FIXED_CLOCK = new Date("2026-12-14T09:00:00.000Z");
+const ITEM_DESCRIPTION = "Gate valve DN25 SS316 API 600";
+const ITEM_SPECS = { material: "SS316", size: "DN25", standard: "API 600" };
+
+function searchResult(overrides: Partial<AdapterResult> = {}): AdapterResult {
+  return {
+    adapter: "PUBLIC_WEB",
+    label: "Public web search",
+    status: "OK",
+    queries: [{ query: `${ITEM_DESCRIPTION} supplier SS316 DN25`, status: "OK", resultCount: 0 }],
+    candidates: [],
+    note: undefined,
+    ...overrides,
+  } as AdapterResult;
+}
+
+async function makeTenant(label: string) {
+  const id = `org_disc_${RUN}_${label}`;
+  await rawDb.organization.create({
+    data: {
+      id,
+      slug: `disc-${RUN}-${label}`,
+      name: `Discovery Test ${label}`,
+      country: "AE",
+      timezone: "Asia/Dubai",
+      defaultCurrency: "AED",
+      procurementProfile: "GENERAL",
+      status: "ACTIVE",
+    },
+  });
+  createdOrgIds.push(id);
+  return id;
+}
+
+async function seedPolicy(escalationJson: Record<string, unknown>) {
+  return saveSourcingPolicy(
+    {
+      outreachEnabled: true,
+      followUpEnabled: false,
+      negotiationEnabled: false,
+      customerQuotingEnabled: false,
+      purchasingEnabled: false,
+      resaleMode: false,
+      maxItemsPerEnquiry: 10,
+      maxNegotiationRounds: 0,
+      maxOrderValueAed: null,
+      maxEnquiryExposureAed: null,
+      maxOrdersPerSupplier: 5,
+      allowSplitFulfilment: true,
+      allowSurplusPurchases: false,
+      planningDeadlineHours: 4,
+      quoteValidityDays: 30,
+      markupPct: 20,
+      marginFloorPct: 0,
+      escalationJson: JSON.stringify(escalationJson),
+      paused: false,
+    },
+    { label: "Discovery Test" },
+  );
+}
+
+async function seedEnquiry(description = ITEM_DESCRIPTION) {
+  const enquiry = await db.enquiry.create({
+    data: {
+      publicRef: `ENQ-DISC-${RUN}-${randomUUID().slice(0, 4)}`,
+      channel: "MANUAL",
+      rawText: description,
+      customerName: "Discovery Test Buyer",
+      currency: "AED",
+      status: "SOURCING",
+      deliveryLocation: "Dubai, UAE",
+    },
+  });
+  const item = await db.enquiryItem.create({
+    data: {
+      enquiryId: enquiry.id,
+      lineNo: 1,
+      description,
+      category: "Valves",
+      material: "SS316",
+      size: "DN25",
+      standard: "API 600",
+      quantity: 10,
+      unit: "pcs",
+      quantityToSource: 10,
+      missingFields: "[]",
+      reviewStatus: "CONFIRMED",
+      inventoryStatus: "NONE",
+      inventoryCheckedAt: new Date(),
+      stockIsStale: false,
+      quantityFromStock: 0,
+      stockMatchStatus: "NO_MATCH",
+    },
+  });
+  return { enquiry, item };
+}
+
+const searchSpy = vi.spyOn(webSearchAdapter, "search");
+const availableSpy = vi.spyOn(webSearchAdapter, "available");
+
+beforeEach(() => {
+  searchSpy.mockReset();
+  availableSpy.mockReset();
+  availableSpy.mockReturnValue(true);
+  setSourcingClock(FIXED_CLOCK);
+});
+
+afterEach(async () => {
+  searchSpy.mockReset();
+  availableSpy.mockReset();
+  for (const id of createdOrgIds.splice(0)) {
+    await rawDb.organization.deleteMany({ where: { id } }).catch(() => undefined);
+  }
+});
+
+describe("Argus unattended fresh supplier discovery", () => {
+  it("avoids an external query when sufficient eligible supplier coverage exists", async () => {
+    const orgId = await makeTenant("covered");
+    await runWithTenant({ organizationId: orgId, source: "test" }, async () => {
+      await seedPolicy({ competitionTarget: 2, maxContactsPerLine: 5, maxSearchQueries: 1, allowFreshSearch: true });
+      const suppliers = [
+        { name: "Covered Valves One", email: "covered-one@valves.example" },
+        { name: "Covered Valves Two", email: "covered-two@valves.example" },
+      ];
+      for (const supplier of suppliers) {
+        const row = await db.supplier.create({
+          data: { name: supplier.name, email: supplier.email, status: "ACTIVE", identityStatus: "VERIFIED" },
+        });
+        await db.supplierProduct.create({
+          data: {
+            supplierId: row.id,
+            title: ITEM_DESCRIPTION,
+            description: "Stainless steel gate valve with flanged ends",
+            specs: JSON.stringify(ITEM_SPECS),
+            unitPrice: 123,
+            currency: "AED",
+          },
+        });
+      }
+      const { enquiry } = await seedEnquiry();
+      const summary = await runUnattendedForEnquiry(enquiry.id);
+      expect(summary.discovery.qualifiedLines).toBe(1);
+      expect(searchSpy).not.toHaveBeenCalled();
+      const evidence = await rawDb.sourcingCandidateEvidence.findMany({ where: { enquiryId: enquiry.id } });
+      expect(evidence.some((row) => row.source === "SEARCH")).toBe(false);
+      expect(evidence.filter((row) => row.source === "INTERNAL_CATALOG" && row.qualified)).toHaveLength(2);
+    });
+  }, 120_000);
+
+  it("recovers a provider failure, qualifies a new prospect, and reuses evidence without duplicate prospects or RFQs", async () => {
+    const orgId = await makeTenant("fresh");
+    await runWithTenant({ organizationId: orgId, source: "test" }, async () => {
+      await seedPolicy({
+        competitionTarget: 2,
+        maxContactsPerLine: 5,
+        maxSearchQueries: 1,
+        country: "AE",
+        allowFreshSearch: true,
+      });
+      const { enquiry, item } = await seedEnquiry();
+
+      searchSpy.mockResolvedValueOnce(
+        searchResult({
+          status: "FAILED",
+          queries: [{ query: `${ITEM_DESCRIPTION} supplier`, status: "FAILED", resultCount: 0, error: "Tavily HTTP 503" }],
+          note: "tavily failed with HTTP 503",
+          candidates: [],
+        }),
+      );
+
+      const failedTick = await runUnattendedForEnquiry(enquiry.id);
+      expect(failedTick.discovery.qualifiedLines).toBe(0);
+      expect(searchSpy).toHaveBeenCalledTimes(1);
+      expect(searchSpy.mock.calls[0][0]).toHaveLength(1);
+      expect((searchSpy.mock.calls[0][1] as { limits?: { maxSearchQueries?: number } }).limits?.maxSearchQueries).toBe(1);
+      expect(await rawDb.supplier.count({ where: { organizationId: orgId } })).toBe(0);
+      const failedEvidence = await rawDb.sourcingCandidateEvidence.findMany({
+        where: { enquiryId: enquiry.id, source: "SEARCH" },
+      });
+      expect(failedEvidence).toHaveLength(1);
+      expect(failedEvidence[0].supplierId).toBeNull();
+      expect(failedEvidence[0].qualified).toBe(false);
+      expect(failedEvidence[0].reason ?? "").toMatch(/tavily failed|fresh search failed/i);
+      expect(await rawDb.supplierThread.count({ where: { enquiryId: enquiry.id } })).toBe(0);
+      expect(await rawDb.sourcingMessage.count({ where: { enquiryId: enquiry.id } })).toBe(0);
+
+      searchSpy.mockResolvedValueOnce(
+        searchResult({
+          queries: [{ query: `${ITEM_DESCRIPTION} supplier`, status: "OK", resultCount: 4 }],
+          candidates: [
+            {
+              adapter: "PUBLIC_WEB",
+              sourceUrl: "https://gulfvalveworks.example/gate-valve",
+              supplierName: "Gulf Valve Works",
+              title: `${ITEM_DESCRIPTION} flanged gate valve`,
+              snippet: "DN25 SS316 API 600 gate valve. Email sales@gulfvalveworks.example",
+              evidence: {
+                provider: "tavily",
+                specifications: ITEM_SPECS,
+                publicContacts: [{ email: "sales@gulfvalveworks.example" }],
+              },
+              retrievedAt: new Date(),
+            },
+            {
+              adapter: "PUBLIC_WEB",
+              sourceUrl: "https://gulfvalveworks.example/contact",
+              supplierName: "Gulf Valve Works",
+              title: `Duplicate listing ${ITEM_DESCRIPTION}`,
+              snippet: "Same supplier, same contact email.",
+              evidence: {
+                provider: "tavily",
+                specifications: ITEM_SPECS,
+                publicContacts: [{ email: "sales@gulfvalveworks.example" }],
+              },
+              retrievedAt: new Date(),
+            },
+            {
+              adapter: "PUBLIC_WEB",
+              sourceUrl: "https://cheapvalves.example/gate-valve",
+              supplierName: "Cheap Valves",
+              title: `${ITEM_DESCRIPTION} SS304`,
+              snippet: "SS304 gate valve DN25. Email sales@cheapvalves.example",
+              evidence: {
+                provider: "tavily",
+                specifications: { material: "SS304", size: "DN25", standard: "API 600" },
+                publicContacts: [{ email: "sales@cheapvalves.example" }],
+              },
+              retrievedAt: new Date(),
+            },
+            {
+              adapter: "PUBLIC_WEB",
+              sourceUrl: "https://nocontact.example/gate-valve",
+              supplierName: "No Contact Valves",
+              title: `${ITEM_DESCRIPTION} flanged gate valve`,
+              snippet: "DN25 SS316 gate valve. Call us for a price.",
+              evidence: {
+                provider: "tavily",
+                specifications: ITEM_SPECS,
+                publicContacts: [],
+              },
+              retrievedAt: new Date(),
+            },
+          ],
+        }),
+      );
+
+      const recoveredTick = await runUnattendedForEnquiry(enquiry.id);
+      expect(recoveredTick.discovery.qualifiedLines).toBe(1);
+      expect(searchSpy).toHaveBeenCalledTimes(2);
+
+      const suppliers = await rawDb.supplier.findMany({ where: { organizationId: orgId } });
+      expect(suppliers).toHaveLength(1);
+      expect(suppliers[0]).toMatchObject({
+        name: "Gulf Valve Works",
+        email: "sales@gulfvalveworks.example",
+        status: "ACTIVE",
+        identityStatus: "UNVERIFIED",
+      });
+
+      const evidence = await rawDb.sourcingCandidateEvidence.findMany({
+        where: { enquiryId: enquiry.id, source: "SEARCH" },
+        orderBy: { createdAt: "asc" },
+      });
+      const goodEvidence = evidence.filter((row) => row.supplierId === suppliers[0].id && row.qualified);
+      expect(goodEvidence.length).toBeGreaterThanOrEqual(1);
+      const badSpec = evidence.find((row) => row.supplierName === "Cheap Valves");
+      expect(badSpec?.qualified).toBe(false);
+      expect(badSpec?.reason ?? "").toMatch(/SS304|SS316/);
+      const noContact = evidence.find((row) => row.supplierName === "No Contact Valves");
+      expect(noContact?.qualified).toBe(false);
+      expect(noContact?.reason ?? "").toMatch(/valid email contact/i);
+
+      const discoveryLine = await rawDb.sourcingDiscoveryLine.findFirstOrThrow({
+        where: { enquiryId: enquiry.id, enquiryItemId: item.id },
+      });
+      const result = JSON.parse(discoveryLine.resultJson) as {
+        qualified: Array<{ supplierId: string; supplierName: string; vendorType: string }>;
+        exclusionCount: number;
+      };
+      expect(result.qualified).toHaveLength(1);
+      expect(result.qualified[0]).toMatchObject({ supplierId: suppliers[0].id, supplierName: "Gulf Valve Works", vendorType: "PROSPECT" });
+      expect(result.exclusionCount).toBeGreaterThanOrEqual(2);
+
+      const plan = await rawDb.sourcingOutreachPlan.findFirstOrThrow({ where: { enquiryId: enquiry.id } });
+      expect(plan.status).toBe("FROZEN");
+      const threads = await rawDb.supplierThread.findMany({ where: { enquiryId: enquiry.id } });
+      expect(threads).toHaveLength(1);
+      const messages = await rawDb.sourcingMessage.findMany({ where: { enquiryId: enquiry.id } });
+      expect(messages).toHaveLength(1);
+      expect(messages[0].threadId).toBe(threads[0].id);
+      expect(messages[0].recipient).toBe(suppliers[0].email);
+      expect(messages[0].status).toBe("SENT");
+
+      const tickWithExistingEvidence = await runUnattendedForEnquiry(enquiry.id);
+      expect(searchSpy).toHaveBeenCalledTimes(2);
+      expect(await rawDb.supplier.count({ where: { organizationId: orgId } })).toBe(1);
+      expect(await rawDb.supplierThread.count({ where: { enquiryId: enquiry.id } })).toBe(1);
+      expect(await rawDb.sourcingMessage.count({ where: { enquiryId: enquiry.id } })).toBe(1);
+    });
+  }, 120_000);
+});

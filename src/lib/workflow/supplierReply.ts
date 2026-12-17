@@ -1237,6 +1237,27 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   const body = inbound.text;
   const bodyTables = inbound.tables;
 
+  // Grouped unattended sourcing: replies correlated to a supplier thread are
+  // handled by the thread-aware extractor and immutable offer versions. Other
+  // replies (including purchase-order acknowledgements) fall through to the
+  // existing legacy flow unchanged.
+  const { hasUnattendedPolicy } = await import("../unattended/policy");
+  if (await hasUnattendedPolicy().catch(() => false)) {
+    const { ingestUnattendedSupplierReply } = await import("../unattended/replies");
+    const routed = await ingestUnattendedSupplierReply(input);
+    if (routed) {
+      if (routed.enquiryId && !routed.duplicate) {
+        await enqueueJob({
+          type: JOB_TYPES.SOURCING_ENQUIRY,
+          payload: { enquiryId: routed.enquiryId },
+          idempotencyKey: `sourcing-reply:${input.provider}:${input.externalMessageId}`,
+          maxAttempts: 3,
+        }).catch(() => undefined);
+      }
+      return routed as SupplierReplyResult;
+    }
+  }
+
   const supplier = await findSupplierByEmail(from);
   const looksLikeBounce =
     /mailer-daemon|postmaster|mail delivery subsystem/i.test(from) ||

@@ -99,7 +99,7 @@ export default async function QuotationPage({
       ) : null}
 
       <div className="grid gap-4 lg:grid-cols-3">
-        <div className="space-y-4 lg:col-span-2">
+        <div className="min-w-0 space-y-4 lg:col-span-2">
           <Card>
             <CardHeader
               title="Quotation lines"

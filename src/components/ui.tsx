@@ -17,7 +17,7 @@ export function PageHeader({
     <div className="flex flex-col gap-3 border-b border-line pb-5 sm:flex-row sm:items-end sm:justify-between">
       <div>
         {eyebrow ? <p className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted">{eyebrow}</p> : null}
-        <h1 className="text-xl font-semibold tracking-tight text-ink sm:text-2xl">{title}</h1>
+        <h1 className="argus-serif text-2xl text-ink sm:text-3xl">{title}</h1>
         {description ? <p className="mt-1 max-w-2xl text-sm text-soft">{description}</p> : null}
       </div>
       {actions ? <div className="flex flex-wrap items-center gap-2">{actions}</div> : null}
@@ -115,7 +115,7 @@ export function Button({
   title?: string;
 }) {
   const styles = {
-    primary: "bg-accent text-white hover:opacity-90 border border-transparent",
+    primary: "bg-accent text-[color:rgb(var(--gold-ink))] hover:opacity-90 border border-transparent",
     secondary: "border border-line bg-surface text-ink hover:bg-elevated",
     ghost: "text-soft hover:bg-elevated hover:text-ink border border-transparent",
     danger: "border border-danger/40 bg-danger/10 text-danger hover:bg-danger/15",
@@ -152,7 +152,7 @@ export function ButtonLink({
   size?: "sm" | "md";
 }) {
   const styles = {
-    primary: "bg-accent text-white hover:opacity-90",
+    primary: "bg-accent text-[color:rgb(var(--gold-ink))] hover:opacity-90",
     secondary: "border border-line bg-surface text-ink hover:bg-elevated",
     ghost: "text-soft hover:bg-elevated hover:text-ink",
   }[variant];

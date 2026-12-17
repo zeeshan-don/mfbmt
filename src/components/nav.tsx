@@ -2,8 +2,10 @@
 
 import Link, { useLinkStatus } from "next/link";
 import { usePathname } from "next/navigation";
+import { useEffect, useState } from "react";
 import clsx from "clsx";
 import type { LucideIcon } from "lucide-react";
+import { Badge } from "@/components/ui";
 import {
   Activity,
   Archive,
@@ -12,6 +14,8 @@ import {
   Boxes,
   Brain,
   Building2,
+  ChevronLeft,
+  ChevronRight,
   Files,
   Inbox,
   LayoutDashboard,
@@ -26,6 +30,7 @@ import {
   ShieldAlert,
   Sparkles,
   UserRound,
+  Users,
 } from "lucide-react";
 
 type NavItem = {
@@ -37,41 +42,44 @@ type NavItem = {
   platformOnly?: boolean;
 };
 
-const overview: NavItem = { href: "/", label: "Overview", icon: LayoutDashboard };
+type NavGroup = "primary" | "secondary" | "contextual";
 
-const primaryItems: NavItem[] = [
-  { href: "/enquiries", label: "Enquiry Catching Agent", icon: Inbox },
-  { href: "/sourcing", label: "Sourcing Agent", icon: Radar },
-  { href: "/suppliers/outreach", label: "RFQ Sending Agent", icon: Send, ownerOnly: true },
-  { href: "/suppliers/replies", label: "Supplier Reply Receiving Agent", icon: MessagesSquare },
-  { href: "/quote-tracking", label: "Quote Tracking Agent", icon: Files },
-  { href: "/price-review", label: "Price Review Agent", icon: BarChart3, ownerOnly: true },
-  { href: "/anti-commission", label: "Anti-Commission Checking Agent", icon: ShieldAlert, ownerOnly: true },
-  { href: "/suppliers/negotiations", label: "Negotiation Agent", icon: Archive, ownerOnly: true },
-  { href: "/reporting", label: "Reporting Agent", icon: BadgeCheck, ownerOnly: true },
+type NavEntry = NavItem & { group?: NavGroup };
+
+const overview: NavEntry = { href: "/", label: "Overview", icon: LayoutDashboard, group: "primary" };
+
+const primaryItems: NavEntry[] = [
+  { href: "/enquiries", label: "Enquiries", icon: Inbox, group: "primary" },
+  { href: "/orders", label: "Orders", icon: PackageCheck, group: "primary" },
+  { href: "/inventory", label: "Inventory", icon: Boxes, group: "primary" },
+  { href: "/suppliers", label: "Suppliers", icon: Building2, group: "primary" },
+  { href: "/customers", label: "Customers", icon: Users, group: "primary" },
 ];
 
-const utilityItems: NavItem[] = [
-  { href: "/settings", label: "Settings", icon: Settings, ownerOnly: true },
+const secondaryItems: NavEntry[] = [
+  { href: "/reports", label: "Reports", icon: BarChart3, ownerOnly: true, group: "secondary" },
+  { href: "/assistant", label: "Ask Argus", icon: Sparkles, group: "secondary" },
+  { href: "/settings", label: "Settings", icon: Settings, ownerOnly: true, group: "secondary" },
+];
+
+const contextualItems: NavEntry[] = [
+  { href: "/sourcing", label: "Sourcing", icon: Radar },
+  { href: "/suppliers/outreach", label: "Supplier outreach", icon: Send, ownerOnly: true },
+  { href: "/suppliers/replies", label: "Supplier replies", icon: MessagesSquare },
+  { href: "/quote-tracking", label: "Quote tracking", icon: Files },
+  { href: "/price-review", label: "Price review", icon: BarChart3, ownerOnly: true },
+  { href: "/anti-commission", label: "Integrity checks", icon: ShieldAlert, ownerOnly: true },
+  { href: "/suppliers/negotiations", label: "Negotiations", icon: Archive, ownerOnly: true },
+  { href: "/approvals", label: "Approvals & exceptions", icon: BadgeCheck, ownerOnly: true },
+  { href: "/learning", label: "Learning", icon: Brain, ownerOnly: true },
+  { href: "/activity", label: "Activity history", icon: Activity },
   { href: "/account", label: "Account", icon: UserRound },
-];
-
-const moreItems: NavItem[] = [
-  { href: "/assistant", label: "Assistant", icon: Sparkles, ownerOnly: true },
-  { href: "/inventory", label: "Inventory", icon: Boxes },
-  { href: "/customers", label: "Customers", icon: UserRound },
-  { href: "/suppliers", label: "Suppliers", icon: Building2 },
-  { href: "/approvals", label: "Approvals", icon: BadgeCheck, ownerOnly: true },
-  { href: "/orders", label: "Sales orders", icon: PackageCheck },
-  { href: "/activity", label: "Activity", icon: Activity },
-  { href: "/learning", label: "Business learning", icon: Brain, ownerOnly: true },
-  { href: "/reports", label: "Reports", icon: BarChart3, ownerOnly: true },
-  { href: "/usage", label: "Usage & cost", icon: BarChart3, platformOnly: true },
-  { href: "/integrations", label: "Diagnostics", icon: PlugZap, platformOnly: true },
+  { href: "/usage", label: "Usage & infrastructure", icon: BarChart3, platformOnly: true },
+  { href: "/integrations", label: "Diagnostics & integrations", icon: PlugZap, platformOnly: true },
   { href: "/demo", label: "Demo walkthrough", icon: PlayCircle, demoOnly: true, ownerOnly: true },
 ];
 
-const items = [overview, ...primaryItems, ...utilityItems, ...moreItems];
+const items: NavEntry[] = [overview, ...primaryItems, ...secondaryItems, ...contextualItems];
 
 export function visibleNavItems(role: string, isDemo = false, platformAdmin = false) {
   return items.filter(
@@ -79,12 +87,24 @@ export function visibleNavItems(role: string, isDemo = false, platformAdmin = fa
   );
 }
 
+function visibleEntries(role: string, isDemo = false, platformAdmin = false) {
+  return visibleNavItems(role, isDemo, platformAdmin) as NavEntry[];
+}
+
 function activeItem(pathname: string) {
   const canonicalPath =
-    pathname === "/submission" ? "/reporting" : pathname === "/negotiation" ? "/suppliers/negotiations" : pathname;
+    pathname === "/submission"
+      ? "/reports"
+      : pathname === "/negotiation"
+        ? "/suppliers/negotiations"
+        : pathname === "/reporting"
+          ? "/reports"
+          : pathname;
   return items
     .filter((item) =>
-      item.href === "/" ? canonicalPath === "/" : canonicalPath === item.href || canonicalPath.startsWith(`${item.href}/`),
+      item.href === "/"
+        ? canonicalPath === "/"
+        : canonicalPath === item.href || canonicalPath.startsWith(`${item.href}/`),
     )
     .sort((a, b) => b.href.length - a.href.length)[0];
 }
@@ -95,7 +115,7 @@ function NavIcon({ icon: Icon, active }: { icon: NavItem["icon"]; active: boolea
   return <Icon size={16} aria-hidden className={active ? "text-accent" : "text-muted"} />;
 }
 
-function NavLinks({ navItems, current }: { navItems: NavItem[]; current?: string }) {
+function NavLinks({ navItems, current }: { navItems: NavEntry[]; current?: string }) {
   return (
     <nav aria-label="Main" className="flex flex-col gap-0.5">
       {navItems.map((item) => {
@@ -105,13 +125,10 @@ function NavLinks({ navItems, current }: { navItems: NavItem[]; current?: string
             key={item.href}
             href={item.href}
             aria-current={active ? "page" : undefined}
-            className={clsx(
-              "flex items-center gap-2.5 rounded-control px-2.5 py-2 text-sm transition-colors",
-              active ? "halo bg-elevated font-medium text-ink" : "text-soft hover:bg-elevated hover:text-ink",
-            )}
+            className="argus-nav-item argus-focus"
           >
             <NavIcon icon={item.icon} active={active} />
-            {item.label}
+            <span className="truncate">{item.label}</span>
           </Link>
         );
       })}
@@ -119,70 +136,234 @@ function NavLinks({ navItems, current }: { navItems: NavItem[]; current?: string
   );
 }
 
-export function SideNav({ role, isDemo = false, platformAdmin = false }: { role: string; isDemo?: boolean; platformAdmin?: boolean }) {
-  const pathname = usePathname();
-  const navItems = visibleNavItems(role, isDemo, platformAdmin);
-  const current = activeItem(pathname)?.href;
-  const agents = navItems.filter((item) => primaryItems.includes(item));
-  const utility = navItems.filter((item) => utilityItems.includes(item));
-  const more = navItems.filter((item) => moreItems.includes(item));
-  return (
-    <div className="flex flex-col gap-3">
-      <NavLinks navItems={[overview].filter((item) => navItems.includes(item))} current={current} />
-      {agents.length ? (
-        <div>
-          <p className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-muted">Agents</p>
-          <NavLinks navItems={agents} current={current} />
-        </div>
-      ) : null}
-      {utility.length ? (
-        <div>
-          <p className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-muted">Utility</p>
-          <NavLinks navItems={utility} current={current} />
-        </div>
-      ) : null}
-      {more.length ? (
-        <details className="group">
-          <summary className="cursor-pointer px-2.5 py-2 text-sm text-soft hover:text-ink">More</summary>
-          <NavLinks navItems={more} current={current} />
-        </details>
-      ) : null}
-    </div>
-  );
-}
+const COLLAPSE_KEY = "argus-sidebar-collapsed";
 
-export function MobileNav({ role, isDemo = false, platformAdmin = false }: { role: string; isDemo?: boolean; platformAdmin?: boolean }) {
+/** Full desktop sidebar with brand, primary/secondary navigation and collapse. */
+export function AppSidebar({
+  orgName,
+  role,
+  isDemo = false,
+  platformAdmin = false,
+}: {
+  orgName: string;
+  role: string;
+  isDemo?: boolean;
+  platformAdmin?: boolean;
+}) {
   const pathname = usePathname();
-  const navItems = visibleNavItems(role, isDemo, platformAdmin);
+  const navItems = visibleEntries(role, isDemo, platformAdmin);
   const current = activeItem(pathname)?.href;
+  const primary = navItems.filter((item) => item.group === "primary" || item.group === "secondary");
+  const contextual = navItems.filter((item) => !item.group);
   const currentLabel = navItems.find((item) => item.href === current)?.label ?? "Menu";
+  const [collapsed, setCollapsed] = useState(false);
+
+  useEffect(() => {
+    try {
+      setCollapsed(localStorage.getItem(COLLAPSE_KEY) === "1");
+    } catch {
+      /* preference is best-effort */
+    }
+  }, []);
+
+  function toggleCollapsed() {
+    setCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(COLLAPSE_KEY, next ? "1" : "0");
+      } catch {
+        /* best-effort */
+      }
+      return next;
+    });
+  }
+
   return (
-    <details className="relative">
-      <summary className="inline-flex cursor-pointer list-none items-center gap-2 rounded-control border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink">
-        <span className="sr-only">Open navigation menu</span>
-        {currentLabel}
-      </summary>
-      <div className="absolute left-0 top-full z-30 mt-2 w-72 max-w-[calc(100vw-2rem)] rounded-control border border-line bg-surface p-2 shadow-lg">
-        <nav aria-label="Main" className="flex flex-col gap-0.5">
-          {navItems.map((item) => {
+    <aside
+      className={clsx(
+        "hidden shrink-0 flex-col border-r border-line bg-surface/80 px-3 py-4 transition-[width] duration-200 ease-out lg:flex",
+        collapsed ? "w-[68px]" : "w-60",
+      )}
+    >
+      <div className="mb-6 flex items-center justify-between gap-2 px-1">
+        <Link href="/" className="flex min-w-0 items-center gap-2.5" aria-label="Argus overview">
+          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-control border border-accent/30 bg-accent/10 text-accent">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden>
+              <path d="M12 3 4 20h4l4-9 4 9h4L12 3Z" />
+              <path d="M8.5 14h7" />
+            </svg>
+          </span>
+          {!collapsed ? (
+            <span className="min-w-0">
+              <span className="argus-wordmark block text-[15px] leading-none">Argus</span>
+              <span className="mt-1 block truncate text-[10px] text-muted">{orgName}</span>
+            </span>
+          ) : null}
+        </Link>
+        <button
+          type="button"
+          onClick={toggleCollapsed}
+          aria-label={collapsed ? "Expand navigation" : "Collapse navigation"}
+          title={collapsed ? "Expand navigation" : "Collapse navigation"}
+          className="grid h-7 w-7 shrink-0 place-items-center rounded-control border border-line text-muted hover:bg-elevated hover:text-ink"
+        >
+          {collapsed ? <ChevronRight size={14} aria-hidden /> : <ChevronLeft size={14} aria-hidden />}
+        </button>
+      </div>
+
+      {collapsed ? (
+        <nav aria-label="Main" className="flex flex-col items-center gap-1">
+          {[...primary, ...contextual].map((item) => {
             const active = item.href === current;
             return (
               <Link
                 key={item.href}
                 href={item.href}
+                title={item.label}
+                aria-label={item.label}
                 aria-current={active ? "page" : undefined}
                 className={clsx(
-                  "flex items-center gap-2.5 rounded-control px-2.5 py-2 text-sm transition-colors",
-                  active ? "halo bg-elevated font-medium text-ink" : "text-soft hover:bg-elevated hover:text-ink",
+                  "grid h-9 w-9 place-items-center rounded-control transition-colors",
+                  active ? "bg-accent/10 text-accent" : "text-muted hover:bg-elevated hover:text-ink",
                 )}
               >
-                <item.icon size={16} aria-hidden className={active ? "text-accent" : "text-muted"} />
-                {item.label}
+                <item.icon size={16} aria-hidden />
               </Link>
             );
           })}
         </nav>
-      </div>
-    </details>
+      ) : (
+        <div className="flex flex-1 flex-col gap-5 overflow-y-auto">
+          <NavLinks navItems={primary} current={current} />
+          <details className="group">
+            <summary className="cursor-pointer list-none px-1.5 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-muted hover:text-soft">
+              {currentLabel === "Menu" ? "More" : "More · " + currentLabel}
+            </summary>
+            <div className="mt-1">
+              <NavLinks navItems={contextual} current={current} />
+            </div>
+          </details>
+          {isDemo ? <Badge tone="warn">Demo mode — sample data</Badge> : null}
+        </div>
+      )}
+    </aside>
   );
+}
+
+/** Mobile top menu. Opens an accessible sheet with the full business navigation. */
+export function MobileNav({ role, isDemo = false, platformAdmin = false }: { role: string; isDemo?: boolean; platformAdmin?: boolean }) {
+  const pathname = usePathname();
+  const navItems = visibleEntries(role, isDemo, platformAdmin);
+  const current = activeItem(pathname)?.href;
+  const currentLabel = navItems.find((item) => item.href === current)?.label ?? "Menu";
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    function onKey(event: KeyboardEvent) {
+      if (event.key === "Escape") setOpen(false);
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open]);
+
+  return (
+    <div className="lg:hidden">
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        aria-label="Open navigation menu"
+        aria-expanded={open}
+        className="inline-flex h-9 items-center gap-2 rounded-control border border-line bg-surface px-3 text-xs font-medium text-ink"
+      >
+        <span className="h-3.5 w-3.5 border-y border-current" aria-hidden />
+        {currentLabel}
+      </button>
+      {open ? (
+        <div className="argus-drawer-overlay" onClick={() => setOpen(false)}>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Navigation"
+            className="argus-drawer absolute right-3 top-3 w-[min(20rem,calc(100vw-1.5rem))] p-3"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center justify-between px-1">
+              <span className="argus-wordmark text-sm">Argus</span>
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                aria-label="Close navigation"
+                className="grid h-8 w-8 place-items-center rounded-control border border-line text-muted hover:text-ink"
+              >
+                ✕
+              </button>
+            </div>
+            <nav aria-label="Main" className="flex max-h-[70vh] flex-col gap-0.5 overflow-y-auto">
+              {navItems.map((item) => {
+                const active = item.href === current;
+                return (
+                  <Link
+                    key={item.href}
+                    href={item.href}
+                    onClick={() => setOpen(false)}
+                    aria-current={active ? "page" : undefined}
+                    className="argus-nav-item argus-focus"
+                  >
+                    <item.icon size={16} aria-hidden className={active ? "text-accent" : "text-muted"} />
+                    <span className="truncate">{item.label}</span>
+                  </Link>
+                );
+              })}
+            </nav>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** Compact bottom navigation for phones. */
+export function MobileTabBar({ role: _role }: { role: string }) {
+  const pathname = usePathname();
+  const tabs: Array<{ href: string; label: string; icon: LucideIcon }> = [
+    { href: "/", label: "Home", icon: LayoutDashboard },
+    { href: "/enquiries", label: "Enquiries", icon: Inbox },
+    { href: "/orders", label: "Orders", icon: PackageCheck },
+    { href: "/assistant", label: "Ask Argus", icon: Sparkles },
+  ];
+  const isActive = (href: string) =>
+    href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(`${href}/`);
+  return (
+    <nav
+      aria-label="Primary"
+      className="argus-mobile-nav fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 border-t border-line bg-surface/95 backdrop-blur lg:hidden"
+    >
+      {tabs.map((tab) => {
+        const active = isActive(tab.href);
+        return (
+          <Link
+            key={tab.href}
+            href={tab.href}
+            aria-current={active ? "page" : undefined}
+            className={clsx(
+              "flex min-h-[56px] flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors",
+              active ? "text-accent" : "text-muted hover:text-ink",
+            )}
+          >
+            <tab.icon size={18} aria-hidden />
+            {tab.label}
+          </Link>
+        );
+      })}
+    </nav>
+  );
+}
+
+/** Backwards-compatible named export used by older imports. */
+export function SideNav(props: { role: string; isDemo?: boolean; platformAdmin?: boolean }) {
+  const pathname = usePathname();
+  const navItems = visibleEntries(props.role, props.isDemo, props.platformAdmin);
+  const current = activeItem(pathname)?.href;
+  return <NavLinks navItems={navItems} current={current} />;
 }

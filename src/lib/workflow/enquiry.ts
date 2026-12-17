@@ -570,6 +570,8 @@ export async function extractEnquiryById(
   enquiryId: string,
   options: { forceDocumentProcessing?: boolean; skipAutoSourcing?: boolean } = {},
 ): Promise<{ items: number; requiresReview: boolean }> {
+  const { hasUnattendedPolicy } = await import("../unattended/policy");
+  const unattendedMode = await hasUnattendedPolicy().catch(() => false);
   const enquiry = await db.enquiry.findUnique({
     where: { id: enquiryId },
     include: { attachments: { orderBy: [{ createdAt: "asc" }, { id: "asc" }] }, items: { where: activeProcurementLines } },
@@ -1134,7 +1136,7 @@ export async function extractEnquiryById(
   let cappedItems = 0;
   const toSource: string[] = [];
   const checkedInline = new Set<string>();
-  const canAutoSource = !options.skipAutoSourcing && !autoSourcingBlocked && !packet.issues.length;
+  const canAutoSource = !unattendedMode && !options.skipAutoSourcing && !autoSourcingBlocked && !packet.issues.length;
   for (const stored of items) {
     let item = stored;
     // New lines are created as UNCHECKED, and the stock check normally runs
@@ -1174,6 +1176,18 @@ export async function extractEnquiryById(
       type: JOB_TYPES.CHECK_INVENTORY_BATCH,
       payload: { enquiryId: enquiry.id, itemIds: batchIds },
       idempotencyKey: `inventory-batch:${enquiry.id}:${sha256([...batchIds].sort().join(","))}`,
+    });
+  }
+
+  if (unattendedMode && items.length > 0) {
+    // Grouped unattended sourcing replaces the legacy per-line search/RFQ
+    // pipeline. Persist one idempotent job for the normal worker entry point.
+    const lineKey = sha256(items.map((item) => item.id).sort().join(",")).slice(0, 12);
+    await enqueueJob({
+      type: JOB_TYPES.SOURCING_ENQUIRY,
+      payload: { enquiryId: enquiry.id },
+      idempotencyKey: `sourcing-enquiry:${enquiry.id}:${lineKey}`,
+      maxAttempts: 3,
     });
   }
 

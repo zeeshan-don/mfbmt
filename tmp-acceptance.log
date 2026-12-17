@@ -1,0 +1,1171 @@
+
+> mfbmt-procurement-intelligence@1.0.0 acceptance
+> node scripts/run-acceptance.mjs
+
+
+> npm run typecheck
+
+> mfbmt-procurement-intelligence@1.0.0 typecheck
+> tsc --noEmit
+
+
+> npx tsx tests/e2e/prepare.ts
+warn The configuration property `package.json#prisma` is deprecated and will be removed in Prisma 7. Please migrate to a Prisma config file (e.g., `prisma.config.ts`).
+For more information, see: https://pris.ly/prisma-config
+
+Environment variables loaded from .env
+Prisma schema loaded from prisma\schema.prisma
+Datasource "db": PostgreSQL database "mfbmt_acceptance_e2e", schema "public" at "127.0.0.1:5432"
+
+40 migrations found in prisma/migrations
+
+Applying migration `20261117191151_init_postgres`
+Applying migration `20261118120000_fastener_specs_and_worker_heartbeat`
+Applying migration `20261118130000_approval_pending_only_unique`
+Applying migration `20261119170000_multi_company_tenancy`
+Applying migration `20261121120000_ogs_procurement_hardening`
+Applying migration `20261121130000_phase1_ops_mfa`
+Applying migration `20261121140000_ai_usage_limits_cache`
+Applying migration `20261121150000_supplier_outreach`
+Applying migration `20261121160000_supplier_currencies`
+Applying migration `20261121170000_phase5_quotation_quality`
+Applying migration `20261121180000_customer_master`
+Applying migration `20261121190000_notification_whatsapp`
+Applying migration `20261121200000_retention_export`
+Applying migration `20261122120000_engineering_hardening`
+Applying migration `20261125120000_extraction_context_and_rfq_quality`
+Applying migration `20261125180000_deep_supplier_research`
+Applying migration `20261125190000_document_intelligence`
+Applying migration `20261125210000_order_lifecycle`
+Applying migration `20261126120000_order_acceptance_and_ack_correlation`
+Applying migration `20261126150000_order_financial_hardening`
+Applying migration `20261126160000_quotation_structured_terms`
+Applying migration `20261129120000_response_deadline_and_body_tables`
+Applying migration `20261129130000_supplier_and_acceptance_body_tables`
+Applying migration `20261129150000_research_budget_rate_cards`
+Applying migration `20261130120000_research_run_policy_snapshot`
+Applying migration `20261130130000_research_cost_schema_alignment`
+Applying migration `20261130140000_schema_index_alignment`
+Applying migration `20261203151544_add_spec_field_history_and_saved_profiles`
+Applying migration `20261204120000_job_priority_progress_and_ai_telemetry`
+Applying migration `20261204150000_business_learning_engine`
+Applying migration `20261204160000_learning_event_outbox`
+Applying migration `20261204170000_learning_event_lifecycle`
+Applying migration `20261205120000_whatsapp_price_replies`
+Applying migration `20261206120000_assistant_operations`
+Applying migration `20261206130000_assistant_completion`
+Applying migration `20261210120000_procurement_source_rows`
+Applying migration `20261211161521_procurement_review`
+Applying migration `20261211194102_procurement_negotiation`
+Applying migration `20261213130000_procurement_email_capture`
+Applying migration `20261214120000_unattended_sourcing`
+
+The following migration(s) have been applied:
+
+migrations/
+  └─ 20261117191151_init_postgres/
+    └─ migration.sql
+  └─ 20261118120000_fastener_specs_and_worker_heartbeat/
+    └─ migration.sql
+  └─ 20261118130000_approval_pending_only_unique/
+    └─ migration.sql
+  └─ 20261119170000_multi_company_tenancy/
+    └─ migration.sql
+  └─ 20261121120000_ogs_procurement_hardening/
+    └─ migration.sql
+  └─ 20261121130000_phase1_ops_mfa/
+    └─ migration.sql
+  └─ 20261121140000_ai_usage_limits_cache/
+    └─ migration.sql
+  └─ 20261121150000_supplier_outreach/
+    └─ migration.sql
+  └─ 20261121160000_supplier_currencies/
+    └─ migration.sql
+  └─ 20261121170000_phase5_quotation_quality/
+    └─ migration.sql
+  └─ 20261121180000_customer_master/
+    └─ migration.sql
+  └─ 20261121190000_notification_whatsapp/
+    └─ migration.sql
+  └─ 20261121200000_retention_export/
+    └─ migration.sql
+  └─ 20261122120000_engineering_hardening/
+    └─ migration.sql
+  └─ 20261125120000_extraction_context_and_rfq_quality/
+    └─ migration.sql
+  └─ 20261125180000_deep_supplier_research/
+    └─ migration.sql
+  └─ 20261125190000_document_intelligence/
+    └─ migration.sql
+  └─ 20261125210000_order_lifecycle/
+    └─ migration.sql
+  └─ 20261126120000_order_acceptance_and_ack_correlation/
+    └─ migration.sql
+  └─ 20261126150000_order_financial_hardening/
+    └─ migration.sql
+  └─ 20261126160000_quotation_structured_terms/
+    └─ migration.sql
+  └─ 20261129120000_response_deadline_and_body_tables/
+    └─ migration.sql
+  └─ 20261129130000_supplier_and_acceptance_body_tables/
+    └─ migration.sql
+  └─ 20261129150000_research_budget_rate_cards/
+    └─ migration.sql
+  └─ 20261130120000_research_run_policy_snapshot/
+    └─ migration.sql
+  └─ 20261130130000_research_cost_schema_alignment/
+    └─ migration.sql
+  └─ 20261130140000_schema_index_alignment/
+    └─ migration.sql
+  └─ 20261203151544_add_spec_field_history_and_saved_profiles/
+    └─ migration.sql
+  └─ 20261204120000_job_priority_progress_and_ai_telemetry/
+    └─ migration.sql
+  └─ 20261204150000_business_learning_engine/
+    └─ migration.sql
+  └─ 20261204160000_learning_event_outbox/
+    └─ migration.sql
+  └─ 20261204170000_learning_event_lifecycle/
+    └─ migration.sql
+  └─ 20261205120000_whatsapp_price_replies/
+    └─ migration.sql
+  └─ 20261206120000_assistant_operations/
+    └─ migration.sql
+  └─ 20261206130000_assistant_completion/
+    └─ migration.sql
+  └─ 20261210120000_procurement_source_rows/
+    └─ migration.sql
+  └─ 20261211161521_procurement_review/
+    └─ migration.sql
+  └─ 20261211194102_procurement_negotiation/
+    └─ migration.sql
+  └─ 20261213130000_procurement_email_capture/
+    └─ migration.sql
+  └─ 20261214120000_unattended_sourcing/
+    └─ migration.sql
+      
+All migrations have been successfully applied.
+Seed complete.
+Demo accounts: owner@mfbmt.local and staff@mfbmt.local (password is shown only on the demo sign-in page).
+All demo records are marked as sample data. Replace these accounts before real use.
+[e2e] isolated schema "public" is migrated and seeded.
+
+> npx vitest run tests/unattended-solver.test.ts tests/argus-generalization.test.ts tests/argus-unattended.test.ts tests/argus-adversarial.test.ts tests/pricing-recommendation.test.ts --testTimeout=300000
+[33mThe CJS build of Vite's Node API is deprecated. See https://vite.dev/guide/troubleshooting.html#vite-cjs-node-api-deprecated for more details.[39m
+
+[1m[7m[36m RUN [39m[27m[22m [36mv2.1.8 [39m[90mD:/Github Projects/systems[39m
+
+[tests] PostgreSQL test database ready (migrations applied, tenants present).
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] extraction {"items":50,"requiresReview":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] extracted item sample {"lineNo":1,"description":"ARGF001 Stainless Steel Gate Valve DN50 PN16 SS316 CF8M API 600 Flanged Handwheel Trim 316","material":"SS316","grade":"CF8M","size":"1.969in","pressureRating":"PN16","standard":"API 600","quantity":10,"unit":"pcs","lineNo50":50,"desc50":"ARGF050 Stainless Steel Gate Valve DN200 PN25 SS316 CF8M API 600 Flanged Handwheel Trim 316"}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] queued sourcing jobs [33m1[39m
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] job outcome {"ok":true,"message":"Unattended sourcing: plan FROZEN, allocation pending"}
+[sourcing-only] plan after extract job FROZEN [33m50[39m [33m3[39m
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] threads [33m3[39m [{"supplier":"quotes@bravo-flow.example","lines":31,"firstSentAt":"2026-12-14T09:00:00.000Z"},{"supplier":"sales@alpha-valves.example","lines":22,"firstSentAt":"2026-12-14T09:00:00.000Z"},{"supplier":"tender@charlie-valves.example","lines":34,"firstSentAt":"2026-12-14T09:00:00.000Z"}]
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] initial messages [{"to":"quotes@bravo-flow.example","status":"SENT","op":"rfq-initial:cmxrflpuq00p993qwlgvoxzb6:cmxrflm4z002n93qwr4m7av8d"},{"to":"tender@charlie-valves.example","status":"SENT","op":"rfq-initial:cmxrflpuq00p993qwlgvoxzb6:cmxrflm53002p93qwody7ugww"},{"to":"sales@alpha-valves.example","status":"SENT","op":"rfq-initial:cmxrflpuq00p993qwlgvoxzb6:cmxrflm4t002l93qw1ucgngif"}]
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] reply a-initial {"handled":true,"replyId":"cmxrflqg200zt93qwe6jhg2mh","status":"MATCHED","quoteId":"cmxrflpzp00qr93qwcjkha66q","threadId":"cmxrflpwp00pf93qwej5o5ekp","enquiryId":"cmxrflmg1003e93qw2mgse89p","quotedLines":22,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] orchestrator after a-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] reply b-initial {"handled":true,"replyId":"cmxrflssc01fq93qw0tntrujd","status":"MATCHED","quoteId":"cmxrflq3z00tv93qw9txrdr1d","threadId":"cmxrflq1e00s193qwm2yzrqjf","enquiryId":"cmxrflmg1003e93qw2mgse89p","quotedLines":31,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] orchestrator after b-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] reply c-initial {"handled":true,"replyId":"cmxrfluxu01rt93qwyti9vsuu","status":"MATCHED","quoteId":"cmxrflq8k00xn93qwrzdegbwt","threadId":"cmxrflq6100vn93qwkez4a9kf","enquiryId":"cmxrflmg1003e93qw2mgse89p","quotedLines":23,"declinedLines":9,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] orchestrator after c-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":1,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] clarifications [{"to":"tender@charlie-valves.example","status":"SENT"}]
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] reply c-clarification {"handled":true,"replyId":"cmxrflx1j023m93qwl437wonj","status":"MATCHED","quoteId":"cmxrflq8k00xn93qwrzdegbwt","threadId":"cmxrflq6100vn93qwkez4a9kf","enquiryId":"cmxrflmg1003e93qw2mgse89p","quotedLines":2,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] orchestrator after c-clarification {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":3,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+[sourcing-only] negotiations after replies [{"to":"sales@alpha-valves.example","status":"SENT","round":1},{"to":"tender@charlie-valves.example","status":"SENT","round":1},{"to":"quotes@bravo-flow.example","status":"SENT","round":1}]
+[sourcing-only] negotiations [{"to":"sales@alpha-valves.example","status":"SENT","round":1},{"to":"tender@charlie-valves.example","status":"SENT","round":1},{"to":"quotes@bravo-flow.example","status":"SENT","round":1}]
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] reply a-revised {"handled":true,"replyId":"cmxrflz7x02cv93qwlewihcg2","status":"MATCHED","quoteId":"cmxrflpzp00qr93qwcjkha66q","threadId":"cmxrflpwp00pf93qwej5o5ekp","enquiryId":"cmxrflmg1003e93qw2mgse89p","quotedLines":8,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] orchestrator after a-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] reply b-revised {"handled":true,"replyId":"cmxrfm1fw02me93qwdtitungo","status":"MATCHED","quoteId":"cmxrflq3z00tv93qw9txrdr1d","threadId":"cmxrflq1e00s193qwm2yzrqjf","enquiryId":"cmxrflmg1003e93qw2mgse89p","quotedLines":8,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] orchestrator after b-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] reply c-revised {"handled":true,"replyId":"cmxrfm3si02vx93qwpwzgsfik","status":"MATCHED","quoteId":"cmxrflq8k00xn93qwrzdegbwt","threadId":"cmxrflq6100vn93qwkez4a9kf","enquiryId":"cmxrflmg1003e93qw2mgse89p","quotedLines":25,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] orchestrator after c-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":"cmxrfm69n038p93qw4i5le64w","version":1,"status":"RELEASED","standardTotal":78400,"fasterTotal":79300,"firstComparableTotal":83200,"quotedReduction":4800,"realizedSavings":0,"coverageComplete":true,"released":true}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] allocation plan RELEASED [33m1[39m {"standardTotal":"78400","fasterTotal":"79300","firstComparable":"83200","quotedReduction":"4800","realizedSavings":"0"}
+[sourcing-only] supplier totals [{"name":"Alpha Valves Trading LLC","lines":10,"total":17600},{"name":"Bravo Flow Supplies FZE","lines":15,"total":24800},{"name":"Charlie Industrial Valves LLC","lines":25,"total":36000}]
+[sourcing-only] coverage {"total":50,"awarded":50,"stock":0,"unresolved":0,"qty":500}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] message counts {"initial":3,"clarification":1,"negotiation":3,"reminders":0,"uncertain":0} outbound [33m7[39m
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mkeeps sourcing-only mode free of customer quotations and purchase orders
+[22m[39m[sourcing-only] digest {"id":"cmxrfm6yg03ae93qwlckimy8o","status":"SENT","localDate":"2026-12-14","created":true} {"id":"cmxrfm6yg03ae93qwlckimy8o","status":"SENT","localDate":"2026-12-14","created":false}
+[sourcing-only] sourcing summary written tmp-verify\argus-overnight\acceptance-sourcing-21fd5fb2.json
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] extraction {"items":50,"requiresReview":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] extracted item sample {"lineNo":1,"description":"ARGF001 Stainless Steel Gate Valve DN50 PN16 SS316 CF8M API 600 Flanged Handwheel Trim 316","material":"SS316","grade":"CF8M","size":"1.969in","pressureRating":"PN16","standard":"API 600","quantity":10,"unit":"pcs","lineNo50":50,"desc50":"ARGF050 Stainless Steel Gate Valve DN200 PN25 SS316 CF8M API 600 Flanged Handwheel Trim 316"}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] queued sourcing jobs [33m1[39m
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] job outcome {"ok":true,"message":"Unattended sourcing: plan FROZEN, allocation pending"}
+[no-purchasing] plan after extract job FROZEN [33m50[39m [33m3[39m
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] threads [33m3[39m [{"supplier":"quotes@bravo-flow.example","lines":31,"firstSentAt":"2026-12-14T09:00:00.000Z"},{"supplier":"sales@alpha-valves.example","lines":22,"firstSentAt":"2026-12-14T09:00:00.000Z"},{"supplier":"tender@charlie-valves.example","lines":34,"firstSentAt":"2026-12-14T09:00:00.000Z"}]
+[no-purchasing] initial messages [{"to":"quotes@bravo-flow.example","status":"SENT","op":"rfq-initial:cmxrfmahy03xf93qwbu2jnavc:cmxrfm72q03at93qw2lb93mlp"},{"to":"sales@alpha-valves.example","status":"SENT","op":"rfq-initial:cmxrfmahy03xf93qwbu2jnavc:cmxrfm72j03ar93qwgx3hofdz"},{"to":"tender@charlie-valves.example","status":"SENT","op":"rfq-initial:cmxrfmahy03xf93qwbu2jnavc:cmxrfm72u03av93qww22fjjek"}]
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] reply a-initial {"handled":true,"replyId":"cmxrfmb88047z93qwfc3wvmrd","status":"MATCHED","quoteId":"cmxrfmanf03yx93qwa059gp1p","threadId":"cmxrfmak903xl93qwrbi9xsix","enquiryId":"cmxrfm77x03bk93qwp56kv61j","quotedLines":22,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] orchestrator after a-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] reply b-initial {"handled":true,"replyId":"cmxrfmdoo04nw93qw1xfi2oqd","status":"MATCHED","quoteId":"cmxrfmass042193qw9fztq2ee","threadId":"cmxrfmaps040793qwejhy3pd9","enquiryId":"cmxrfm77x03bk93qwp56kv61j","quotedLines":31,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] orchestrator after b-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] reply c-initial {"handled":true,"replyId":"cmxrfmg8404zz93qwbtuojj9v","status":"MATCHED","quoteId":"cmxrfmaye045t93qwrkbq1yfp","threadId":"cmxrfmav4043t93qwk55v43oz","enquiryId":"cmxrfm77x03bk93qwp56kv61j","quotedLines":23,"declinedLines":9,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] orchestrator after c-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":1,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+[no-purchasing] clarifications [{"to":"tender@charlie-valves.example","status":"SENT"}]
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] reply c-clarification {"handled":true,"replyId":"cmxrfmj5t05bs93qw0jy7upaf","status":"MATCHED","quoteId":"cmxrfmaye045t93qwrkbq1yfp","threadId":"cmxrfmav4043t93qwk55v43oz","enquiryId":"cmxrfm77x03bk93qwp56kv61j","quotedLines":2,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] orchestrator after c-clarification {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":3,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+[no-purchasing] negotiations after replies [{"to":"sales@alpha-valves.example","status":"SENT","round":1},{"to":"quotes@bravo-flow.example","status":"SENT","round":1},{"to":"tender@charlie-valves.example","status":"SENT","round":1}]
+[no-purchasing] negotiations [{"to":"sales@alpha-valves.example","status":"SENT","round":1},{"to":"quotes@bravo-flow.example","status":"SENT","round":1},{"to":"tender@charlie-valves.example","status":"SENT","round":1}]
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] reply a-revised {"handled":true,"replyId":"cmxrfmlmk05l193qwdx2ulobf","status":"MATCHED","quoteId":"cmxrfmanf03yx93qwa059gp1p","threadId":"cmxrfmak903xl93qwrbi9xsix","enquiryId":"cmxrfm77x03bk93qwp56kv61j","quotedLines":8,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] orchestrator after a-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] reply b-revised {"handled":true,"replyId":"cmxrfmntw05uk93qwcf94l8nr","status":"MATCHED","quoteId":"cmxrfmass042193qw9fztq2ee","threadId":"cmxrfmaps040793qwejhy3pd9","enquiryId":"cmxrfm77x03bk93qwp56kv61j","quotedLines":8,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] orchestrator after b-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] reply c-revised {"handled":true,"replyId":"cmxrfmpzl064393qw13f524y6","status":"MATCHED","quoteId":"cmxrfmaye045t93qwrkbq1yfp","threadId":"cmxrfmav4043t93qwk55v43oz","enquiryId":"cmxrfm77x03bk93qwp56kv61j","quotedLines":25,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] orchestrator after c-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":"cmxrfmsbb06gv93qwyjune8v0","version":1,"status":"RELEASED","standardTotal":78400,"fasterTotal":79300,"firstComparableTotal":83200,"quotedReduction":4800,"realizedSavings":0,"coverageComplete":true,"released":true}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] allocation plan RELEASED [33m1[39m {"standardTotal":"78400","fasterTotal":"79300","firstComparable":"83200","quotedReduction":"4800","realizedSavings":"0"}
+[no-purchasing] supplier totals [{"name":"Alpha Valves Trading LLC","lines":10,"total":17600},{"name":"Bravo Flow Supplies FZE","lines":15,"total":24800},{"name":"Charlie Industrial Valves LLC","lines":25,"total":36000}]
+[no-purchasing] coverage {"total":50,"awarded":50,"stock":0,"unresolved":0,"qty":500}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] message counts {"initial":3,"clarification":1,"negotiation":3,"reminders":0,"uncertain":0} outbound [33m9[39m
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] acceptance review {"ok":true,"reviewId":"cmxrfmtdt06kf93qwnjqbb51c","duplicate":false,"blocking":0,"warnings":0,"isPurchaseOrder":true}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] orchestrator after acceptance {"acceptance":[{"reviewId":"cmxrfmtdt06kf93qwnjqbb51c","ok":false,"reason":"Purchasing permission is disabled."}]}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] replay run {"done":true}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2missues the customer quotation but creates no order or PO when purchasing authority is disabled
+[22m[39m[no-purchasing] digest {"id":"cmxrfmxeo071i93qws3rjlb30","status":"SENT","localDate":"2026-12-14","created":true} {"id":"cmxrfmxeo071i93qws3rjlb30","status":"SENT","localDate":"2026-12-14","created":false}
+[no-purchasing] sourcing summary written tmp-verify\argus-overnight\acceptance-resale-a8c08895.json
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] extraction {"items":50,"requiresReview":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] extracted item sample {"lineNo":1,"description":"ARGF001 Stainless Steel Gate Valve DN50 PN16 SS316 CF8M API 600 Flanged Handwheel Trim 316","material":"SS316","grade":"CF8M","size":"1.969in","pressureRating":"PN16","standard":"API 600","quantity":10,"unit":"pcs","lineNo50":50,"desc50":"ARGF050 Stainless Steel Gate Valve DN200 PN25 SS316 CF8M API 600 Flanged Handwheel Trim 316"}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] queued sourcing jobs [33m1[39m
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] job outcome {"ok":true,"message":"Unattended sourcing: plan FROZEN, allocation pending"}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] plan after extract job FROZEN [33m50[39m [33m3[39m
+[exposure-cap] threads [33m3[39m [{"supplier":"quotes@bravo-flow.example","lines":31,"firstSentAt":"2026-12-14T09:00:00.000Z"},{"supplier":"sales@alpha-valves.example","lines":22,"firstSentAt":"2026-12-14T09:00:00.000Z"},{"supplier":"tender@charlie-valves.example","lines":34,"firstSentAt":"2026-12-14T09:00:00.000Z"}]
+[exposure-cap] initial messages [{"to":"sales@alpha-valves.example","status":"SENT","op":"rfq-initial:cmxrfn0nt07oj93qwxy19xien:cmxrfmxh7071v93qwjrd4kleo"},{"to":"quotes@bravo-flow.example","status":"SENT","op":"rfq-initial:cmxrfn0nt07oj93qwxy19xien:cmxrfmxhc071x93qwfev6q9t3"},{"to":"tender@charlie-valves.example","status":"SENT","op":"rfq-initial:cmxrfn0nt07oj93qwxy19xien:cmxrfmxhe071z93qw4e2uiysq"}]
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] reply a-initial {"handled":true,"replyId":"cmxrfn18w07z393qw5nt3whtm","status":"MATCHED","quoteId":"cmxrfn0sn07q193qwts7jltyi","threadId":"cmxrfn0q407op93qw3oxxbsd7","enquiryId":"cmxrfmxlk072o93qwxlh3hsd8","quotedLines":22,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] orchestrator after a-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] reply b-initial {"handled":true,"replyId":"cmxrfn3q808f093qwjxa84yqd","status":"MATCHED","quoteId":"cmxrfn0wy07t593qwov88pqz5","threadId":"cmxrfn0u707rb93qwl885qex8","enquiryId":"cmxrfmxlk072o93qwxlh3hsd8","quotedLines":31,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] orchestrator after b-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] reply c-initial {"handled":true,"replyId":"cmxrfn69a08r393qw7s2cua6n","status":"MATCHED","quoteId":"cmxrfn11q07wx93qw2o46a2wx","threadId":"cmxrfn0z107ux93qwcpbbgj0t","enquiryId":"cmxrfmxlk072o93qwxlh3hsd8","quotedLines":23,"declinedLines":9,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] orchestrator after c-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":1,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] clarifications [{"to":"tender@charlie-valves.example","status":"SENT"}]
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] reply c-clarification {"handled":true,"replyId":"cmxrfn8nf092w93qwgyfa9rpb","status":"MATCHED","quoteId":"cmxrfn11q07wx93qw2o46a2wx","threadId":"cmxrfn0z107ux93qwcpbbgj0t","enquiryId":"cmxrfmxlk072o93qwxlh3hsd8","quotedLines":2,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] orchestrator after c-clarification {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":3,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] negotiations after replies [{"to":"tender@charlie-valves.example","status":"SENT","round":1},{"to":"quotes@bravo-flow.example","status":"SENT","round":1},{"to":"sales@alpha-valves.example","status":"SENT","round":1}]
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] negotiations [{"to":"tender@charlie-valves.example","status":"SENT","round":1},{"to":"quotes@bravo-flow.example","status":"SENT","round":1},{"to":"sales@alpha-valves.example","status":"SENT","round":1}]
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] reply a-revised {"handled":true,"replyId":"cmxrfnb6109c593qwzor2y0rm","status":"MATCHED","quoteId":"cmxrfn0sn07q193qwts7jltyi","threadId":"cmxrfn0q407op93qw3oxxbsd7","enquiryId":"cmxrfmxlk072o93qwxlh3hsd8","quotedLines":8,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] orchestrator after a-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] reply b-revised {"handled":true,"replyId":"cmxrfndhf09lo93qwotbfd0d5","status":"MATCHED","quoteId":"cmxrfn0wy07t593qwov88pqz5","threadId":"cmxrfn0u707rb93qwl885qex8","enquiryId":"cmxrfmxlk072o93qwxlh3hsd8","quotedLines":8,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] orchestrator after b-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] reply c-revised {"handled":true,"replyId":"cmxrfnfu609v793qwobe162v6","status":"MATCHED","quoteId":"cmxrfn11q07wx93qw2o46a2wx","threadId":"cmxrfn0z107ux93qwcpbbgj0t","enquiryId":"cmxrfmxlk072o93qwxlh3hsd8","quotedLines":25,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] orchestrator after c-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":"cmxrfniek0a7z93qwh8jfnpal","version":1,"status":"CANDIDATE","standardTotal":78400,"fasterTotal":79300,"firstComparableTotal":83200,"quotedReduction":4800,"realizedSavings":0,"coverageComplete":true,"released":false,"releaseReason":"Plan total 78400.00 AED exceeds the configured maximum enquiry exposure 50000.00 AED."},"blockedReason":"Plan total 78400.00 AED exceeds the configured maximum enquiry exposure 50000.00 AED."}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] allocation plan CANDIDATE [33m1[39m {"standardTotal":"78400","fasterTotal":"79300","firstComparable":"83200","quotedReduction":"4800","realizedSavings":"0"}
+[exposure-cap] supplier totals [{"name":"Alpha Valves Trading LLC","lines":10,"total":17600},{"name":"Bravo Flow Supplies FZE","lines":15,"total":24800},{"name":"Charlie Industrial Valves LLC","lines":25,"total":36000}]
+[exposure-cap] coverage {"total":50,"awarded":50,"stock":0,"unresolved":0,"qty":500}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] message counts {"initial":3,"clarification":1,"negotiation":3,"reminders":0,"uncertain":0} outbound [33m7[39m
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mrefuses to release or purchase a plan above the whole-order exposure cap
+[22m[39m[exposure-cap] digest {"id":"cmxrfniho0a9m93qwdheqp5qt","status":"SENT","localDate":"2026-12-14","created":true} {"id":"cmxrfniho0a9m93qwdheqp5qt","status":"SENT","localDate":"2026-12-14","created":false}
+[exposure-cap] sourcing summary written tmp-verify\argus-overnight\acceptance-resale-6c15ecb9.json
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] extraction {"items":50,"requiresReview":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] extracted item sample {"lineNo":1,"description":"ARGF001 Stainless Steel Gate Valve DN50 PN16 SS316 CF8M API 600 Flanged Handwheel Trim 316","material":"SS316","grade":"CF8M","size":"1.969in","pressureRating":"PN16","standard":"API 600","quantity":10,"unit":"pcs","lineNo50":50,"desc50":"ARGF050 Stainless Steel Gate Valve DN200 PN25 SS316 CF8M API 600 Flanged Handwheel Trim 316"}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] queued sourcing jobs [33m1[39m
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] job outcome {"ok":true,"message":"Unattended sourcing: plan FROZEN, allocation pending"}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] plan after extract job FROZEN [33m50[39m [33m3[39m
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] threads [33m3[39m [{"supplier":"quotes@bravo-flow.example","lines":31,"firstSentAt":"2026-12-14T09:00:00.000Z"},{"supplier":"sales@alpha-valves.example","lines":22,"firstSentAt":"2026-12-14T09:00:00.000Z"},{"supplier":"tender@charlie-valves.example","lines":34,"firstSentAt":"2026-12-14T09:00:00.000Z"}]
+[changed-acceptance] initial messages [{"to":"tender@charlie-valves.example","status":"SENT","op":"rfq-initial:cmxrfnlnm0awn93qwwlmjlw2t:cmxrfnikg0aa393qww4h4c1y3"},{"to":"sales@alpha-valves.example","status":"SENT","op":"rfq-initial:cmxrfnlnm0awn93qwwlmjlw2t:cmxrfnikb0a9z93qwk81rx5zq"},{"to":"quotes@bravo-flow.example","status":"SENT","op":"rfq-initial:cmxrfnlnm0awn93qwwlmjlw2t:cmxrfnike0aa193qw5i0p2mlt"}]
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] reply a-initial {"handled":true,"replyId":"cmxrfnm6t0b7793qwe91vs51n","status":"MATCHED","quoteId":"cmxrfnlrr0ay593qwho9ltn94","threadId":"cmxrfnlpc0awt93qwd4kxujex","enquiryId":"cmxrfninz0aas93qwargn7q2d","quotedLines":22,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] orchestrator after a-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] reply b-initial {"handled":true,"replyId":"cmxrfnov80bn493qwmc1en2q8","status":"MATCHED","quoteId":"cmxrfnlvc0b1993qwfl5lcs24","threadId":"cmxrfnlt60azf93qwkcmxsvxt","enquiryId":"cmxrfninz0aas93qwargn7q2d","quotedLines":31,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] orchestrator after b-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] reply c-initial {"handled":true,"replyId":"cmxrfnrm00bz793qw9ld6lux2","status":"MATCHED","quoteId":"cmxrfnlzn0b5193qwxmbedejd","threadId":"cmxrfnlx40b3193qwgdwjmz3g","enquiryId":"cmxrfninz0aas93qwargn7q2d","quotedLines":23,"declinedLines":9,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] orchestrator after c-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":1,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+[changed-acceptance] clarifications [{"to":"tender@charlie-valves.example","status":"SENT"}]
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] reply c-clarification {"handled":true,"replyId":"cmxrfnuax0cb093qwk5b30sr5","status":"MATCHED","quoteId":"cmxrfnlzn0b5193qwxmbedejd","threadId":"cmxrfnlx40b3193qwgdwjmz3g","enquiryId":"cmxrfninz0aas93qwargn7q2d","quotedLines":2,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] orchestrator after c-clarification {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":3,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+[changed-acceptance] negotiations after replies [{"to":"sales@alpha-valves.example","status":"SENT","round":1},{"to":"quotes@bravo-flow.example","status":"SENT","round":1},{"to":"tender@charlie-valves.example","status":"SENT","round":1}]
+[changed-acceptance] negotiations [{"to":"sales@alpha-valves.example","status":"SENT","round":1},{"to":"quotes@bravo-flow.example","status":"SENT","round":1},{"to":"tender@charlie-valves.example","status":"SENT","round":1}]
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] reply a-revised {"handled":true,"replyId":"cmxrfnwy60ck993qwwqpk27p7","status":"MATCHED","quoteId":"cmxrfnlrr0ay593qwho9ltn94","threadId":"cmxrfnlpc0awt93qwd4kxujex","enquiryId":"cmxrfninz0aas93qwargn7q2d","quotedLines":8,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] orchestrator after a-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] reply b-revised {"handled":true,"replyId":"cmxrfnza40cts93qw9n2a71yk","status":"MATCHED","quoteId":"cmxrfnlvc0b1993qwfl5lcs24","threadId":"cmxrfnlt60azf93qwkcmxsvxt","enquiryId":"cmxrfninz0aas93qwargn7q2d","quotedLines":8,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] orchestrator after b-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] reply c-revised {"handled":true,"replyId":"cmxrfo1mf0d3b93qwxlkbawrr","status":"MATCHED","quoteId":"cmxrfnlzn0b5193qwxmbedejd","threadId":"cmxrfnlx40b3193qwgdwjmz3g","enquiryId":"cmxrfninz0aas93qwargn7q2d","quotedLines":25,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] orchestrator after c-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":"cmxrfo4h20dg393qwmrce2ntq","version":1,"status":"RELEASED","standardTotal":78400,"fasterTotal":79300,"firstComparableTotal":83200,"quotedReduction":4800,"realizedSavings":0,"coverageComplete":true,"released":true}}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] allocation plan RELEASED [33m1[39m {"standardTotal":"78400","fasterTotal":"79300","firstComparable":"83200","quotedReduction":"4800","realizedSavings":"0"}
+[changed-acceptance] supplier totals [{"name":"Alpha Valves Trading LLC","lines":10,"total":17600},{"name":"Bravo Flow Supplies FZE","lines":15,"total":24800},{"name":"Charlie Industrial Valves LLC","lines":25,"total":36000}]
+[changed-acceptance] coverage {"total":50,"awarded":50,"stock":0,"unresolved":0,"qty":500}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] message counts {"initial":3,"clarification":1,"negotiation":3,"reminders":0,"uncertain":0} outbound [33m9[39m
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] acceptance review {"ok":true,"reviewId":"cmxrfo5dm0djn93qwt9ub75fb","duplicate":false,"blocking":1,"warnings":0,"isPurchaseOrder":true}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] orchestrator after acceptance {"acceptance":[{"reviewId":"cmxrfo5dm0djn93qwt9ub75fb","ok":false,"reason":"Customer acceptance differs from the issued quotation in 1 place(s); manual review is required."}]}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] replay run {"done":true}
+
+[90mstdout[2m | tests/argus-adversarial.test.ts[2m > [22m[2mArgus adversarial resale and policy limits[2m > [22m[2mblocks a changed acceptance price without creating a sales order or POs
+[22m[39m[changed-acceptance] digest {"id":"cmxrfoags0e0q93qwvbyfq2s2","status":"SENT","localDate":"2026-12-14","created":true} {"id":"cmxrfoags0e0q93qwvbyfq2s2","status":"SENT","localDate":"2026-12-14","created":false}
+[changed-acceptance] sourcing summary written tmp-verify\argus-overnight\acceptance-resale-99f885c7.json
+
+ [32m✓[39m tests/argus-adversarial.test.ts [2m([22m[2m9 tests[22m[2m)[22m[33m 125724[2mms[22m[39m
+   [33m[2m✓[22m[39m Argus adversarial resale and policy limits[2m > [22mkeeps sourcing-only mode free of customer quotations and purchase orders [33m27179[2mms[22m[39m
+   [33m[2m✓[22m[39m Argus adversarial resale and policy limits[2m > [22missues the customer quotation but creates no order or PO when purchasing authority is disabled [33m34229[2mms[22m[39m
+   [33m[2m✓[22m[39m Argus adversarial resale and policy limits[2m > [22mrefuses to release or purchase a plan above the whole-order exposure cap [33m27331[2mms[22m[39m
+   [33m[2m✓[22m[39m Argus adversarial resale and policy limits[2m > [22mblocks a changed acceptance price without creating a sales order or POs [33m36219[2mms[22m[39m
+ [32m✓[39m tests/unattended-solver.test.ts [2m([22m[2m8 tests[22m[2m)[22m[90m 41[2mms[22m[39m
+ [32m✓[39m tests/argus-generalization.test.ts [2m([22m[2m4 tests[22m[2m)[22m[90m 37[2mms[22m[39m
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] extraction {"items":50,"requiresReview":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] extracted item sample {"lineNo":1,"description":"ARGF001 Stainless Steel Gate Valve DN50 PN16 SS316 CF8M API 600 Flanged Handwheel Trim 316","material":"SS316","grade":"CF8M","size":"1.969in","pressureRating":"PN16","standard":"API 600","quantity":10,"unit":"pcs","lineNo50":50,"desc50":"ARGF050 Stainless Steel Gate Valve DN200 PN25 SS316 CF8M API 600 Flanged Handwheel Trim 316"}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] queued sourcing jobs [33m1[39m
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] job outcome {"ok":true,"message":"Unattended sourcing: plan FROZEN, allocation pending"}
+[acceptance] plan after extract job FROZEN [33m50[39m [33m3[39m
+[acceptance] threads [33m3[39m [{"supplier":"sales@alpha-valves.example","lines":22,"firstSentAt":"2026-12-14T09:00:00.000Z"},{"supplier":"tender@charlie-valves.example","lines":34,"firstSentAt":"2026-12-14T09:00:00.000Z"},{"supplier":"quotes@bravo-flow.example","lines":31,"firstSentAt":"2026-12-14T09:00:00.000Z"}]
+[acceptance] initial messages [{"to":"quotes@bravo-flow.example","status":"SENT","op":"rfq-initial:cmxrfojg700n0931k4lbtpsct:cmxrfofie000e931kz8n61jnp"},{"to":"sales@alpha-valves.example","status":"SENT","op":"rfq-initial:cmxrfojg700n0931k4lbtpsct:cmxrfofi9000c931knlnoworh"},{"to":"tender@charlie-valves.example","status":"SENT","op":"rfq-initial:cmxrfojg700n0931k4lbtpsct:cmxrfofih000g931kyuapgk3b"}]
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] reply a-initial {"handled":true,"replyId":"cmxrfok3b00xk931kil0x68ei","status":"MATCHED","quoteId":"cmxrfojlz00oi931kocsrpd1k","threadId":"cmxrfoji800n6931ki8vetamo","enquiryId":"cmxrfofol0015931koc6lmpm4","quotedLines":22,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] orchestrator after a-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] reply b-initial {"handled":true,"replyId":"cmxrfomte01dh931k88sivn29","status":"MATCHED","quoteId":"cmxrfojpw00rm931kgks975zq","threadId":"cmxrfojnm00ps931ks7azhrny","enquiryId":"cmxrfofol0015931koc6lmpm4","quotedLines":31,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] orchestrator after b-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] reply c-initial {"handled":true,"replyId":"cmxrfopeg01pk931ks5e99ke6","status":"MATCHED","quoteId":"cmxrfojua00ve931k34u9h21b","threadId":"cmxrfojru00te931khqlnugis","enquiryId":"cmxrfofol0015931koc6lmpm4","quotedLines":23,"declinedLines":9,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] orchestrator after c-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":1,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] clarifications [{"to":"tender@charlie-valves.example","status":"SENT"}]
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] reply c-clarification {"handled":true,"replyId":"cmxrfos7f021d931knze03uxj","status":"MATCHED","quoteId":"cmxrfojua00ve931k34u9h21b","threadId":"cmxrfojru00te931khqlnugis","enquiryId":"cmxrfofol0015931koc6lmpm4","quotedLines":2,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] orchestrator after c-clarification {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":3,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+[acceptance] negotiations after replies [{"to":"sales@alpha-valves.example","status":"SENT","round":1},{"to":"quotes@bravo-flow.example","status":"SENT","round":1},{"to":"tender@charlie-valves.example","status":"SENT","round":1}]
+[acceptance] negotiations [{"to":"sales@alpha-valves.example","status":"SENT","round":1},{"to":"quotes@bravo-flow.example","status":"SENT","round":1},{"to":"tender@charlie-valves.example","status":"SENT","round":1}]
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] reply a-revised {"handled":true,"replyId":"cmxrfousy02am931k717p7u72","status":"MATCHED","quoteId":"cmxrfojlz00oi931kocsrpd1k","threadId":"cmxrfoji800n6931ki8vetamo","enquiryId":"cmxrfofol0015931koc6lmpm4","quotedLines":8,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] orchestrator after a-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] reply b-revised {"handled":true,"replyId":"cmxrfox9402k5931k2tm56ozx","status":"MATCHED","quoteId":"cmxrfojpw00rm931kgks975zq","threadId":"cmxrfojnm00ps931ks7azhrny","enquiryId":"cmxrfofol0015931koc6lmpm4","quotedLines":8,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] orchestrator after b-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] reply c-revised {"handled":true,"replyId":"cmxrfoztg02to931kytbn5diz","status":"MATCHED","quoteId":"cmxrfojua00ve931k34u9h21b","threadId":"cmxrfojru00te931khqlnugis","enquiryId":"cmxrfofol0015931koc6lmpm4","quotedLines":25,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] orchestrator after c-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":"cmxrfp2jt036g931k9xxpkeuy","version":1,"status":"RELEASED","standardTotal":78400,"fasterTotal":79300,"firstComparableTotal":83200,"quotedReduction":4800,"realizedSavings":0,"coverageComplete":true,"released":true}}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] allocation plan RELEASED [33m1[39m {"standardTotal":"78400","fasterTotal":"79300","firstComparable":"83200","quotedReduction":"4800","realizedSavings":"0"}
+[acceptance] supplier totals [{"name":"Alpha Valves Trading LLC","lines":10,"total":17600},{"name":"Bravo Flow Supplies FZE","lines":15,"total":24800},{"name":"Charlie Industrial Valves LLC","lines":25,"total":36000}]
+[acceptance] coverage {"total":50,"awarded":50,"stock":0,"unresolved":0,"qty":500}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] message counts {"initial":3,"clarification":1,"negotiation":3,"reminders":0,"uncertain":0} outbound [33m7[39m
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended sourcing acceptance fixture[2m > [22m[2mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation
+[22m[39m[acceptance] digest {"id":"cmxrfp37r0385931kbdbqqy7h","status":"SENT","localDate":"2026-12-14","created":true} {"id":"cmxrfp37r0385931kbdbqqy7h","status":"SENT","localDate":"2026-12-14","created":false}
+[acceptance] sourcing summary written tmp-verify\argus-overnight\acceptance-sourcing-16427777.json
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] extraction {"items":50,"requiresReview":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] extracted item sample {"lineNo":1,"description":"ARGF001 Stainless Steel Gate Valve DN50 PN16 SS316 CF8M API 600 Flanged Handwheel Trim 316","material":"SS316","grade":"CF8M","size":"1.969in","pressureRating":"PN16","standard":"API 600","quantity":10,"unit":"pcs","lineNo50":50,"desc50":"ARGF050 Stainless Steel Gate Valve DN200 PN25 SS316 CF8M API 600 Flanged Handwheel Trim 316"}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] queued sourcing jobs [33m1[39m
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] job outcome {"ok":true,"message":"Unattended sourcing: plan FROZEN, allocation pending"}
+[resale] plan after extract job FROZEN [33m50[39m [33m3[39m
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] threads [33m3[39m [{"supplier":"sales@alpha-valves.example","lines":22,"firstSentAt":"2026-12-14T09:00:00.000Z"},{"supplier":"quotes@bravo-flow.example","lines":31,"firstSentAt":"2026-12-14T09:00:00.000Z"},{"supplier":"tender@charlie-valves.example","lines":34,"firstSentAt":"2026-12-14T09:00:00.000Z"}]
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] initial messages [{"to":"tender@charlie-valves.example","status":"SENT","op":"rfq-initial:cmxrfp6vn03v8931knvsxlw7c:cmxrfp3nk038o931kt5n0qld5"},{"to":"sales@alpha-valves.example","status":"SENT","op":"rfq-initial:cmxrfp6vn03v8931knvsxlw7c:cmxrfp3na038k931ky37wuqk8"},{"to":"quotes@bravo-flow.example","status":"SENT","op":"rfq-initial:cmxrfp6vn03v8931knvsxlw7c:cmxrfp3ng038m931kcskpcd1e"}]
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] reply a-initial {"handled":true,"replyId":"cmxrfp7f2045s931k25nos137","status":"MATCHED","quoteId":"cmxrfp6zw03wq931kxzwb78g0","threadId":"cmxrfp6x703ve931k63ornlcy","enquiryId":"cmxrfp3sw039d931k2z2j255n","quotedLines":22,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] orchestrator after a-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] reply b-initial {"handled":true,"replyId":"cmxrfp9wa04lp931kdy47ajl7","status":"MATCHED","quoteId":"cmxrfp74b03zu931kfaptv5q7","threadId":"cmxrfp71s03y0931ki99t4voa","enquiryId":"cmxrfp3sw039d931k2z2j255n","quotedLines":31,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] orchestrator after b-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] reply c-initial {"handled":true,"replyId":"cmxrfpccj04xs931ky3wolsej","status":"MATCHED","quoteId":"cmxrfp78q043m931km695b7rn","threadId":"cmxrfp768041m931kr3rtz0ih","enquiryId":"cmxrfp3sw039d931k2z2j255n","quotedLines":23,"declinedLines":9,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] orchestrator after c-initial {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":1,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] clarifications [{"to":"tender@charlie-valves.example","status":"SENT"}]
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] reply c-clarification {"handled":true,"replyId":"cmxrfpevw059l931k86rnqlim","status":"MATCHED","quoteId":"cmxrfp78q043m931km695b7rn","threadId":"cmxrfp768041m931kr3rtz0ih","enquiryId":"cmxrfp3sw039d931k2z2j255n","quotedLines":2,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] orchestrator after c-clarification {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":3,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+[resale] negotiations after replies [{"to":"tender@charlie-valves.example","status":"SENT","round":1},{"to":"sales@alpha-valves.example","status":"SENT","round":1},{"to":"quotes@bravo-flow.example","status":"SENT","round":1}]
+[resale] negotiations [{"to":"tender@charlie-valves.example","status":"SENT","round":1},{"to":"sales@alpha-valves.example","status":"SENT","round":1},{"to":"quotes@bravo-flow.example","status":"SENT","round":1}]
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] reply a-revised {"handled":true,"replyId":"cmxrfphie05iu931ky0sqpdzu","status":"MATCHED","quoteId":"cmxrfp6zw03wq931kxzwb78g0","threadId":"cmxrfp6x703ve931k63ornlcy","enquiryId":"cmxrfp3sw039d931k2z2j255n","quotedLines":8,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] orchestrator after a-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] reply b-revised {"handled":true,"replyId":"cmxrfpjta05sd931k2sgcnu2s","status":"MATCHED","quoteId":"cmxrfp74b03zu931kfaptv5q7","threadId":"cmxrfp71s03y0931ki99t4voa","enquiryId":"cmxrfp3sw039d931k2z2j255n","quotedLines":8,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] orchestrator after b-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":null,"version":null,"status":null,"standardTotal":null,"fasterTotal":null,"firstComparableTotal":null,"quotedReduction":null,"realizedSavings":null,"coverageComplete":null,"released":false}}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] reply c-revised {"handled":true,"replyId":"cmxrfpmai061w931kxifm3grf","status":"MATCHED","quoteId":"cmxrfp78q043m931km695b7rn","threadId":"cmxrfp768041m931kr3rtz0ih","enquiryId":"cmxrfp3sw039d931k2z2j255n","quotedLines":25,"declinedLines":0,"unresolvedLines":0,"ambiguous":false}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] orchestrator after c-revised {"messages":{"initialQueuedOrSent":0,"amendments":0,"clarifications":0,"negotiations":0,"reminders":0},"allocation":{"planId":"cmxrfpoy506eo931krnmrdilw","version":1,"status":"RELEASED","standardTotal":78400,"fasterTotal":79300,"firstComparableTotal":83200,"quotedReduction":4800,"realizedSavings":0,"coverageComplete":true,"released":true}}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] allocation plan RELEASED [33m1[39m {"standardTotal":"78400","fasterTotal":"79300","firstComparable":"83200","quotedReduction":"4800","realizedSavings":"0"}
+[resale] supplier totals [{"name":"Alpha Valves Trading LLC","lines":10,"total":17600},{"name":"Bravo Flow Supplies FZE","lines":15,"total":24800},{"name":"Charlie Industrial Valves LLC","lines":25,"total":36000}]
+[resale] coverage {"total":50,"awarded":50,"stock":0,"unresolved":0,"qty":500}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] message counts {"initial":3,"clarification":1,"negotiation":3,"reminders":0,"uncertain":0} outbound [33m9[39m
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] acceptance review {"ok":true,"reviewId":"cmxrfppwy06i8931kutfhjoxg","duplicate":false,"blocking":0,"warnings":0,"isPurchaseOrder":true}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] orchestrator after acceptance {"acceptance":[{"reviewId":"cmxrfppwy06i8931kutfhjoxg","ok":true,"salesOrderId":"cmxrfps9d06qt931kh9hz4ku9"}],"pos":[{"id":"cmxrfpt5a06sg931khi262jx3","poNumber":"PO-2026-0001","supplierName":"Alpha Valves Trading LLC","status":"SENT","messageStatus":"SENT"},{"id":"cmxrfptay06t1931k4hinxlg7","poNumber":"PO-2026-0002","supplierName":"Bravo Flow Supplies FZE","status":"SENT","messageStatus":"SENT"},{"id":"cmxrfptfu06tr931k3wssbyo3","poNumber":"PO-2026-0003","supplierName":"Charlie Industrial Valves LLC","status":"SENT","messageStatus":"SENT"}]}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] replay run {"done":true}
+
+[90mstdout[2m | tests/argus-unattended.test.ts[2m > [22m[2mArgus unattended resale fixture[2m > [22m[2mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance
+[22m[39m[resale] digest {"id":"cmxrfpwnm078n931k1s1kewtx","status":"SENT","localDate":"2026-12-14","created":true} {"id":"cmxrfpwnm078n931k1s1kewtx","status":"SENT","localDate":"2026-12-14","created":false}
+[resale] sourcing summary written tmp-verify\argus-overnight\acceptance-resale-9fd886f2.json
+
+ [32m✓[39m tests/argus-unattended.test.ts [2m([22m[2m3 tests[22m[2m)[22m[33m 69155[2mms[22m[39m
+   [33m[2m✓[22m[39m Argus unattended sourcing acceptance fixture[2m > [22mruns the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation [33m31004[2mms[22m[39m
+   [33m[2m✓[22m[39m Argus unattended resale fixture[2m > [22mproduces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance [33m38102[2mms[22m[39m
+ [32m✓[39m tests/pricing-recommendation.test.ts [2m([22m[2m9 tests[22m[2m)[22m[90m 13[2mms[22m[39m
+
+[2m Test Files [22m [1m[32m5 passed[39m[22m[90m (5)[39m
+[2m      Tests [22m [1m[32m33 passed[39m[22m[90m (33)[39m
+[2m   Start at [22m 16:13:15
+[2m   Duration [22m 220.33s[2m (transform 4.22s, setup 37ms, collect 13.83s, tests 194.97s, environment 2ms, prepare 1.42s)[22m
+
+
+> npx vitest run tests/outlook-rfq-capture.test.ts tests/outlook-sent-items-sync.test.ts tests/assistant-original-quotes-link.test.ts tests/procurement-interruption-recovery.test.ts tests/procurement-independent-check-recovery.test.ts tests/procurement-independent-check-retry.test.ts tests/scheduled-processor.test.ts tests/supplier-reply-correlation.test.ts tests/outlook-counteroffer-enqueue-recovery.test.ts tests/outlook-counteroffer-transaction-recovery.test.ts tests/outlook-counteroffer-sync-cursor.test.ts tests/argus-mailbox-acceptance.test.ts
+[33mThe CJS build of Vite's Node API is deprecated. See https://vite.dev/guide/troubleshooting.html#vite-cjs-node-api-deprecated for more details.[39m
+
+[1m[7m[36m RUN [39m[27m[22m [36mv2.1.8 [39m[90mD:/Github Projects/systems[39m
+
+[tests] PostgreSQL test database ready (migrations applied, tenants present).
+ [32m✓[39m tests/argus-mailbox-acceptance.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 35218[2mms[22m[39m
+   [33m[2m✓[22m[39m Argus mailbox-driven acceptance[2m > [22msets up mailbox integration and policy [33m464[2mms[22m[39m
+   [33m[2m✓[22m[39m Argus mailbox-driven acceptance[2m > [22mfeeds the 50-item enquiry through the mailbox adapter [33m6878[2mms[22m[39m
+   [33m[2m✓[22m[39m Argus mailbox-driven acceptance[2m > [22mfeeds supplier initial replies and processes negotiation [33m23183[2mms[22m[39m
+   [33m[2m✓[22m[39m Argus mailbox-driven acceptance[2m > [22mfeeds customer acceptance through mailbox and verifies POs [33m4677[2mms[22m[39m
+ [32m✓[39m tests/scheduled-processor.test.ts [2m([22m[2m19 tests[22m[2m)[22m[33m 1776[2mms[22m[39m
+   [33m[2m✓[22m[39m recurring planner[2m > [22mis idempotent, so a five-minute scheduler creates no duplicate jobs [33m584[2mms[22m[39m
+ [32m✓[39m tests/outlook-sent-items-sync.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 37444[2mms[22m[39m
+   [33m[2m✓[22m[39m outlook sent items sync[2m > [22ma sent RFQ with no pre-filled record IDs starts one price check [33m18457[2mms[22m[39m
+   [33m[2m✓[22m[39m outlook sent items sync[2m > [22man incremental poll skips an older RFQ returned with a new one [33m17404[2mms[22m[39m
+ [32m✓[39m tests/procurement-independent-check-recovery.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 1774[2mms[22m[39m
+   [33m[2m✓[22m[39m independent check recovery[2m > [22mresumes an interrupted qualification to exactly one draft [33m870[2mms[22m[39m
+ [32m✓[39m tests/procurement-interruption-recovery.test.ts [2m([22m[2m4 tests[22m[2m)[22m[33m 493[2mms[22m[39m
+ [32m✓[39m tests/outlook-counteroffer-sync-cursor.test.ts [2m([22m[2m1 test[22m[2m)[22m[33m 1237[2mms[22m[39m
+   [33m[2m✓[22m[39m keeps the old cursor after an enqueue failure and retries the reply on the next poll [33m1083[2mms[22m[39m
+ [32m✓[39m tests/outlook-rfq-capture.test.ts [2m([22m[2m3 tests[22m[2m)[22m[33m 18295[2mms[22m[39m
+   [33m[2m✓[22m[39m outlook rfq capture[2m > [22ma clear RFQ starts one independent price check [33m17664[2mms[22m[39m
+ [32m✓[39m tests/supplier-reply-correlation.test.ts [2m([22m[2m13 tests[22m[2m)[22m[90m 43[2mms[22m[39m
+ [32m✓[39m tests/procurement-independent-check-retry.test.ts [2m([22m[2m1 test[22m[2m)[22m[33m 1464[2mms[22m[39m
+   [33m[2m✓[22m[39m independent check scheduled retry[2m > [22mretries after an exception immediately after insertion and leaves one evidenced draft [33m886[2mms[22m[39m
+ [32m✓[39m tests/outlook-counteroffer-transaction-recovery.test.ts [2m([22m[2m1 test[22m[2m)[22m[33m 1494[2mms[22m[39m
+   [33m[2m✓[22m[39m recovers a failed counteroffer transaction, with scheduled polls only [33m1337[2mms[22m[39m
+ [32m✓[39m tests/outlook-counteroffer-enqueue-recovery.test.ts [2m([22m[2m1 test[22m[2m)[22m[33m 1693[2mms[22m[39m
+   [33m[2m✓[22m[39m recovers a missing follow-up after an enqueue failure, with scheduled polls only [33m1513[2mms[22m[39m
+ [32m✓[39m tests/assistant-original-quotes-link.test.ts [2m([22m[2m1 test[22m[2m)[22m[33m 760[2mms[22m[39m
+
+[2m Test Files [22m [1m[32m12 passed[39m[22m[90m (12)[39m
+[2m      Tests [22m [1m[32m57 passed[39m[22m[90m (57)[39m
+[2m   Start at [22m 16:17:03
+[2m   Duration [22m 129.94s[2m (transform 3.77s, setup 59ms, collect 15.21s, tests 101.69s, environment 4ms, prepare 2.89s)[22m
+
+
+> npx playwright test tests/e2e/assistant-original-quotes.spec.ts tests/e2e/argus-unattended.spec.ts tests/e2e/argus-redesign-visual.spec.ts
+
+Running 10 tests using 1 worker
+
+  ✓   1 [desktop] › tests\e2e\argus-redesign-visual.spec.ts:49:3 › Argus redesigned surfaces › owner sees the redesigned homepage, inbox, workspace, suppliers, orders, inventory, assistant and settings (1.8m)
+  ✓   2 [desktop] › tests\e2e\argus-redesign-visual.spec.ts:120:3 › Argus redesigned surfaces › restricted staff experience stays legible and hides commercial costs (20.9s)
+  ✓   3 [desktop] › tests\e2e\argus-unattended.spec.ts:43:3 › Argus real enquiry screens › owner sees live overview, grouped supplier threads, evidence and cost breakdown (37.0s)
+  ✓   4 [desktop] › tests\e2e\argus-unattended.spec.ts:109:3 › Argus real enquiry screens › restricted staff role cannot see supplier costs or policy controls (18.2s)
+  ✓   5 [desktop] › tests\e2e\assistant-original-quotes.spec.ts:202:1 › Assistant original quotes link opens the evidence timeline with all source replies (5.8s)
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\server\app-paths-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\server\\app-paths-manifest.json',
+[WebServer]   page: '/'
+[WebServer] }
+[WebServer]  ⚠ Fast Refresh had to perform a full reload due to a runtime error.
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json',
+[WebServer]   page: '/'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json',
+[WebServer]   page: '/'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer] [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json',
+[WebServer]   page: '/'
+[WebServer] }
+[WebServer] [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\server\app-paths-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\server\\app-paths-manifest.json',
+[WebServer]   page: '/'
+[WebServer] }
+[WebServer] [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json',
+[WebServer]   page: '/'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer] [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer] [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer] [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json',
+[WebServer]   page: '/'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer] [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json',
+[WebServer]   page: '/'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer] [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+  ✘   6 [mobile] › tests\e2e\argus-redesign-visual.spec.ts:49:3 › Argus redesigned surfaces › owner sees the redesigned homepage, inbox, workspace, suppliers, orders, inventory, assistant and settings (15.6s)
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json',
+[WebServer]   page: '/login'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer] [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json',
+[WebServer]   page: '/login'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer] [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+  ✘   7 [mobile] › tests\e2e\argus-redesign-visual.spec.ts:120:3 › Argus redesigned surfaces › restricted staff experience stays legible and hides commercial costs (2.0m)
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json',
+[WebServer]   page: '/login'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer] [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json',
+[WebServer]   page: '/login'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer] [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+  ✘   8 [mobile] › tests\e2e\argus-unattended.spec.ts:43:3 › Argus real enquiry screens › owner sees live overview, grouped supplier threads, evidence and cost breakdown (2.0m)
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json',
+[WebServer]   page: '/login'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer] [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json',
+[WebServer]   page: '/login'
+[WebServer] }
+[WebServer]  ⨯ [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+[WebServer] [Error: ENOENT: no such file or directory, open 'D:\Github Projects\systems\.next\routes-manifest.json'] {
+[WebServer]   errno: -4058,
+[WebServer]   code: 'ENOENT',
+[WebServer]   syscall: 'open',
+[WebServer]   path: 'D:\\Github Projects\\systems\\.next\\routes-manifest.json'
+[WebServer] }
+  ✘   9 [mobile] › tests\e2e\argus-unattended.spec.ts:109:3 › Argus real enquiry screens › restricted staff role cannot see supplier costs or policy controls (2.0m)
+[WebServer]  ⨯ Error: Could not find the module "D:\Github Projects\systems\node_modules\next\dist\next-devtools\userspace\app\segment-explorer-node.js#SegmentViewNode" in the React Client Manifest. This is probably a bug in the React Server Components bundler.
+[WebServer]     at stringify (<anonymous>) {
+[WebServer]   digest: '1483995171'
+[WebServer] }
+[WebServer]  ⨯ Error: Could not find the module "D:\Github Projects\systems\node_modules\next\dist\next-devtools\userspace\app\segment-explorer-node.js#SegmentViewNode" in the React Client Manifest. This is probably a bug in the React Server Components bundler.
+[WebServer]     at stringify (<anonymous>)
+[WebServer]     at stringify (<anonymous>) {
+[WebServer]   digest: '399791590'
+[WebServer] }
+[WebServer]  ⨯ Error: Could not find the module "D:\Github Projects\systems\node_modules\next\dist\next-devtools\userspace\app\segment-explorer-node.js#SegmentViewNode" in the React Client Manifest. This is probably a bug in the React Server Components bundler.
+[WebServer]     at stringify (<anonymous>)
+[WebServer]     at stringify (<anonymous>) {
+[WebServer]   digest: '399791590'
+[WebServer] }
+[WebServer]  ⨯ Error: Could not find the module "D:\Github Projects\systems\node_modules\next\dist\next-devtools\userspace\app\segment-explorer-node.js#SegmentViewNode" in the React Client Manifest. This is probably a bug in the React Server Components bundler.
+[WebServer]     at stringify (<anonymous>)
+[WebServer]     at stringify (<anonymous>) {
+[WebServer]   digest: '399791590'
+[WebServer] }
+[WebServer]  ⨯ Error: Could not find the module "D:\Github Projects\systems\node_modules\next\dist\next-devtools\userspace\app\segment-explorer-node.js#SegmentViewNode" in the React Client Manifest. This is probably a bug in the React Server Components bundler.
+[WebServer]     at stringify (<anonymous>) {
+[WebServer]   digest: '1483995171'
+[WebServer] }
+[WebServer]  ⨯ Error: Could not find the module "D:\Github Projects\systems\node_modules\next\dist\next-devtools\userspace\app\segment-explorer-node.js#SegmentViewNode" in the React Client Manifest. This is probably a bug in the React Server Components bundler.
+[WebServer]     at stringify (<anonymous>) {
+[WebServer]   digest: '1483995171'
+[WebServer] }
+[WebServer]  ⨯ [TypeError: Cannot read properties of undefined (reading 'call')] {
+[WebServer]   digest: '4135860807'
+[WebServer] }
+[WebServer]  ⨯ Error: Could not find the module "D:\Github Projects\systems\node_modules\next\dist\next-devtools\userspace\app\segment-explorer-node.js#SegmentViewNode" in the React Client Manifest. This is probably a bug in the React Server Components bundler.
+[WebServer]     at stringify (<anonymous>) {
+[WebServer]   digest: '1483995171'
+[WebServer] }
+[WebServer] [TypeError: Cannot read properties of undefined (reading 'call')]
+[WebServer]  ⨯ [TypeError: Cannot read properties of undefined (reading 'call')]
+[WebServer]  ⨯ [TypeError: Cannot read properties of undefined (reading 'call')] {
+[WebServer]   page: '/login'
+[WebServer] }
+  ✘  10 [mobile] › tests\e2e\assistant-original-quotes.spec.ts:202:1 › Assistant original quotes link opens the evidence timeline with all source replies (2.0m)
+
+
+  1) [mobile] › tests\e2e\argus-redesign-visual.spec.ts:49:3 › Argus redesigned surfaces › owner sees the redesigned homepage, inbox, workspace, suppliers, orders, inventory, assistant and settings 
+
+    Error: page.goto: net::ERR_ABORTED at http://127.0.0.1:3100/
+    Call log:
+      - navigating to "http://127.0.0.1:3100/", waiting until "load"
+
+
+      62 |     await login(page, fixture);
+      63 |
+    > 64 |     await page.goto("/");
+         |                ^
+      65 |     await expect(page.getByText("Business overview").first()).toBeVisible();
+      66 |     await expect(page.getByText(/Expected gross profit/i).first()).toBeVisible();
+      67 |     await capture(page, testInfo, "home");
+        at D:\Github Projects\systems\tests\e2e\argus-redesign-visual.spec.ts:64:16
+
+    Error Context: test-results\argus-redesign-visual-Argu-0cc7b-tory-assistant-and-settings-mobile\error-context.md
+
+    attachment #2: trace (application/zip) ─────────────────────────────────────────────────────────
+    test-results\argus-redesign-visual-Argu-0cc7b-tory-assistant-and-settings-mobile\trace.zip
+    Usage:
+
+        npx playwright show-trace test-results\argus-redesign-visual-Argu-0cc7b-tory-assistant-and-settings-mobile\trace.zip
+
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+
+  2) [mobile] › tests\e2e\argus-redesign-visual.spec.ts:120:3 › Argus redesigned surfaces › restricted staff experience stays legible and hides commercial costs 
+
+    Test timeout of 120000ms exceeded.
+
+    Error: page.fill: Test timeout of 120000ms exceeded.
+    Call log:
+      - waiting for locator('#email')
+
+
+      25 |   await page.goto("/login");
+      26 |   await page.waitForLoadState("networkidle");
+    > 27 |   await page.fill("#email", account.email);
+         |              ^
+      28 |   await page.fill("#password", account.password);
+      29 |   await Promise.all([
+      30 |     page.waitForURL((url) => !url.pathname.startsWith("/login"), { timeout: 30_000 }),
+        at login (D:\Github Projects\systems\tests\e2e\argus-redesign-visual.spec.ts:27:14)
+        at D:\Github Projects\systems\tests\e2e\argus-redesign-visual.spec.ts:123:5
+
+    attachment #1: screenshot (image/png) ──────────────────────────────────────────────────────────
+    test-results\argus-redesign-visual-Argu-3bda0--and-hides-commercial-costs-mobile\test-failed-1.png
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+
+    Error Context: test-results\argus-redesign-visual-Argu-3bda0--and-hides-commercial-costs-mobile\error-context.md
+
+    attachment #3: trace (application/zip) ─────────────────────────────────────────────────────────
+    test-results\argus-redesign-visual-Argu-3bda0--and-hides-commercial-costs-mobile\trace.zip
+    Usage:
+
+        npx playwright show-trace test-results\argus-redesign-visual-Argu-3bda0--and-hides-commercial-costs-mobile\trace.zip
+
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+
+  3) [mobile] › tests\e2e\argus-unattended.spec.ts:43:3 › Argus real enquiry screens › owner sees live overview, grouped supplier threads, evidence and cost breakdown 
+
+    Test timeout of 120000ms exceeded.
+
+    Error: page.fill: Test timeout of 120000ms exceeded.
+    Call log:
+      - waiting for locator('#email')
+
+
+      27 |   await page.goto("/login");
+      28 |   await page.waitForLoadState("networkidle");
+    > 29 |   await page.fill("#email", account.email);
+         |              ^
+      30 |   await page.fill("#password", account.password);
+      31 |   await Promise.all([
+      32 |     page.waitForURL((url) => !url.pathname.startsWith("/login"), { timeout: 30_000 }),
+        at login (D:\Github Projects\systems\tests\e2e\argus-unattended.spec.ts:29:14)
+        at D:\Github Projects\systems\tests\e2e\argus-unattended.spec.ts:45:5
+
+    attachment #1: screenshot (image/png) ──────────────────────────────────────────────────────────
+    test-results\argus-unattended-Argus-rea-3592d-evidence-and-cost-breakdown-mobile\test-failed-1.png
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+
+    Error Context: test-results\argus-unattended-Argus-rea-3592d-evidence-and-cost-breakdown-mobile\error-context.md
+
+    attachment #3: trace (application/zip) ─────────────────────────────────────────────────────────
+    test-results\argus-unattended-Argus-rea-3592d-evidence-and-cost-breakdown-mobile\trace.zip
+    Usage:
+
+        npx playwright show-trace test-results\argus-unattended-Argus-rea-3592d-evidence-and-cost-breakdown-mobile\trace.zip
+
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+
+  4) [mobile] › tests\e2e\argus-unattended.spec.ts:109:3 › Argus real enquiry screens › restricted staff role cannot see supplier costs or policy controls 
+
+    Test timeout of 120000ms exceeded.
+
+    Error: page.fill: Test timeout of 120000ms exceeded.
+    Call log:
+      - waiting for locator('#email')
+
+
+      27 |   await page.goto("/login");
+      28 |   await page.waitForLoadState("networkidle");
+    > 29 |   await page.fill("#email", account.email);
+         |              ^
+      30 |   await page.fill("#password", account.password);
+      31 |   await Promise.all([
+      32 |     page.waitForURL((url) => !url.pathname.startsWith("/login"), { timeout: 30_000 }),
+        at login (D:\Github Projects\systems\tests\e2e\argus-unattended.spec.ts:29:14)
+        at D:\Github Projects\systems\tests\e2e\argus-unattended.spec.ts:112:5
+
+    attachment #1: screenshot (image/png) ──────────────────────────────────────────────────────────
+    test-results\argus-unattended-Argus-rea-eba09-er-costs-or-policy-controls-mobile\test-failed-1.png
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+
+    Error Context: test-results\argus-unattended-Argus-rea-eba09-er-costs-or-policy-controls-mobile\error-context.md
+
+    attachment #3: trace (application/zip) ─────────────────────────────────────────────────────────
+    test-results\argus-unattended-Argus-rea-eba09-er-costs-or-policy-controls-mobile\trace.zip
+    Usage:
+
+        npx playwright show-trace test-results\argus-unattended-Argus-rea-eba09-er-costs-or-policy-controls-mobile\trace.zip
+
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+
+  5) [mobile] › tests\e2e\assistant-original-quotes.spec.ts:202:1 › Assistant original quotes link opens the evidence timeline with all source replies 
+
+    Test timeout of 120000ms exceeded.
+
+    Error: page.fill: Test timeout of 120000ms exceeded.
+    Call log:
+      - waiting for locator('#email')
+
+
+      194 | async function login(page: Page) {
+      195 |   await page.goto("/login");
+    > 196 |   await page.fill("#email", "owner@mfbmt.local");
+          |              ^
+      197 |   await page.fill("#password", "ChangeMe123!");
+      198 |   await page.getByRole("button", { name: "Sign in" }).click();
+      199 |   await page.waitForURL("/");
+        at login (D:\Github Projects\systems\tests\e2e\assistant-original-quotes.spec.ts:196:14)
+        at D:\Github Projects\systems\tests\e2e\assistant-original-quotes.spec.ts:203:3
+
+    attachment #1: screenshot (image/png) ──────────────────────────────────────────────────────────
+    test-results\assistant-original-quotes--e4cd2-ine-with-all-source-replies-mobile\test-failed-1.png
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+
+    Error Context: test-results\assistant-original-quotes--e4cd2-ine-with-all-source-replies-mobile\error-context.md
+
+    Error Context: test-results\assistant-original-quotes--e4cd2-ine-with-all-source-replies-mobile\error-context.md
+
+    attachment #4: trace (application/zip) ─────────────────────────────────────────────────────────
+    test-results\assistant-original-quotes--e4cd2-ine-with-all-source-replies-mobile\trace.zip
+    Usage:
+
+        npx playwright show-trace test-results\assistant-original-quotes--e4cd2-ine-with-all-source-replies-mobile\trace.zip
+
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+
+  5 failed
+    [mobile] › tests\e2e\argus-redesign-visual.spec.ts:49:3 › Argus redesigned surfaces › owner sees the redesigned homepage, inbox, workspace, suppliers, orders, inventory, assistant and settings 
+    [mobile] › tests\e2e\argus-redesign-visual.spec.ts:120:3 › Argus redesigned surfaces › restricted staff experience stays legible and hides commercial costs 
+    [mobile] › tests\e2e\argus-unattended.spec.ts:43:3 › Argus real enquiry screens › owner sees live overview, grouped supplier threads, evidence and cost breakdown 
+    [mobile] › tests\e2e\argus-unattended.spec.ts:109:3 › Argus real enquiry screens › restricted staff role cannot see supplier costs or policy controls 
+    [mobile] › tests\e2e\assistant-original-quotes.spec.ts:202:1 › Assistant original quotes link opens the evidence timeline with all source replies 
+  5 passed (12.0m)
+node:internal/errors:985
+  const err = new Error(message);
+              ^
+
+Error: Command failed: npx playwright test tests/e2e/assistant-original-quotes.spec.ts tests/e2e/argus-unattended.spec.ts tests/e2e/argus-redesign-visual.spec.ts
+    at genericNodeError (node:internal/errors:985:15)
+    at wrappedFn (node:internal/errors:539:14)
+    at checkExecSyncError (node:child_process:925:11)
+    at execSync (node:child_process:997:15)
+    at run (file:///D:/Github%20Projects/systems/scripts/run-acceptance.mjs:19:3)
+    at file:///D:/Github%20Projects/systems/scripts/run-acceptance.mjs:32:1
+    at ModuleJob.run (node:internal/modules/esm/module_job:439:25)
+    at async node:internal/modules/esm/loader:643:26
+    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:101:5) {
+  status: 1,
+  signal: null,
+  output: [ null, null, null ],
+  pid: 18196,
+  stdout: null,
+  stderr: null
+}
+
+Node.js v24.18.0

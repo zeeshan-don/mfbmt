@@ -432,7 +432,11 @@ export async function savePricingRuleAction(formData: FormData) {
   if (!user) redirect("/login");
   const scope = String(formData.get("scope") ?? "GLOBAL");
   const type = String(formData.get("type") ?? "PERCENT_MARKUP");
-  const value = Number(String(formData.get("value") ?? "0")) || 0;
+  const value = Number(String(formData.get("value") ?? "0"));
+  if (type === "TARGET_MARGIN" && (!Number.isFinite(value) || value <= 0 || value >= 100)) {
+    redirect("/settings?error=Enter+a+gross+margin+above+0+and+below+100+percent#pricing");
+  }
+  if (!Number.isFinite(value)) redirect("/settings?error=Enter+a+valid+pricing+value#pricing");
   const category = scope === "CATEGORY" ? str(formData.get("category")) : null;
   const customerTier = str(formData.get("customerTier"))?.toUpperCase() ?? null;
   if (scope === "CATEGORY" && !category) redirect("/settings?error=Choose+a+category+for+this+rule#pricing");

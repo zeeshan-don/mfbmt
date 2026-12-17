@@ -22,7 +22,6 @@ import { INDUSTRIAL_SCHEMAS, parseIndustrialSpecJson } from "@/lib/catalog/indus
 
 import {
 
-  ENQUIRY_STATUS_LABELS,
 
   INVENTORY_STATUS_LABELS,
 
@@ -42,8 +41,12 @@ import { activeProcurementLines, procurementReadiness, procurementSummary } from
 import type { PacketItem, classifyProcurementPacket } from "@/lib/intake/procurementPacket";
 import { formatDate, formatDateTime, formatMoney, formatQty, timeAgo, truncate } from "@/lib/format";
 
-import { Badge, Button, ButtonLink, Card, CardHeader, EmptyState, Notice, PageHeader, statusTone, inputClass } from "@/components/ui";
+import { Badge, Button, ButtonLink, Card, CardHeader, EmptyState, Notice, statusTone, inputClass } from "@/components/ui";
 import { ProcurementReview } from "@/components/procurement-review";
+import { ArgusSourcingPanel } from "@/components/argus-sourcing-panel";
+import { ArgusWorkspaceHeader } from "@/components/argus-workspace-header";
+import { SellingPriceSimulator } from "@/components/selling-price-simulator";
+import { businessStageLabel } from "@/lib/commercial/overview";
 import { supplierReplyEvidenceId } from "@/lib/procurement/evidence";
 
 import {
@@ -104,7 +107,7 @@ export default async function EnquiryDetailPage({
 
   params: Promise<{ id: string }>;
 
-  searchParams: Promise<{ error?: string; saved?: string; queued?: string; stock?: string; deleted?: string; quotation?: string }>;
+  searchParams: Promise<{ error?: string; saved?: string; queued?: string; stock?: string; deleted?: string; quotation?: string; tab?: string }>;
 
 }) {
 
@@ -113,6 +116,7 @@ export default async function EnquiryDetailPage({
   const tz = user.organizationTimezone;
 
   const canViewCosts = canSeeSupplierCosts(user);
+  const org = await db.organization.findUnique({ where: { id: user.organizationId }, select: { minMarginPct: true } });
 
   const { id } = await params;
 
@@ -304,76 +308,88 @@ export default async function EnquiryDetailPage({
 
   const progress = await recentProgressForEnquiry(user.organizationId, enquiry.id, 6);
 
+  const [latestPlan, latestQuote] = await Promise.all([
+    db.sourcingAllocationPlan.findFirst({ where: { enquiryId: enquiry.id }, orderBy: { version: "desc" } }),
+    Promise.resolve(enquiry.quotations[0] ?? null),
+  ]);
+  const planStandardCost = latestPlan?.standardTotal != null ? Number(latestPlan.standardTotal) : null;
+  const planFasterCost = latestPlan?.fasterTotal != null ? Number(latestPlan.fasterTotal) : null;
+  const quotationSelling = latestQuote ? latestQuote.subtotal : null;
+  const impliedMargin =
+    planStandardCost != null && quotationSelling != null && quotationSelling > 0
+      ? (quotationSelling - planStandardCost) / quotationSelling
+      : null;
+  const fasterSelling =
+    planFasterCost != null && impliedMargin != null && impliedMargin > 0 && impliedMargin < 1
+      ? Math.round((planFasterCost / (1 - impliedMargin)) * 100) / 100
+      : null;
+  const workspaceProductSummary =
+    enquiry.items.length > 0
+      ? enquiry.items.length > 1
+        ? enquiry.items[0].description + " +" + (enquiry.items.length - 1) + " more"
+        : enquiry.items[0].description
+      : "Awaiting product lines";
+  const workspaceDeliveryDate = latestPlan?.requiredDate ?? enquiry.deliveryDate ?? null;
+  const workspaceDeliveryLabel = workspaceDeliveryDate
+    ? workspaceDeliveryDate.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" })
+    : null;
+  const workspaceStatusLabel = businessStageLabel(enquiry.status, latestQuote);
+
 
 
   return (
 
     <div className="space-y-5">
 
-      <PageHeader
-
-        eyebrow={`${enquiry.publicRef} · ${enquiry.channel.toLowerCase()}${enquiry.isDemo ? " · sample data" : ""}`}
-
-        title={enquiry.customerName || enquiry.customerPhone || "Customer enquiry"}
-
-        description={`Received ${formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}`}
-
-        actions={
-
-          <>
-
-            <ButtonLink href={`/enquiries`} variant="ghost" size="sm">
-
-              Back to enquiries
-
-            </ButtonLink>
-
-            <Badge tone={statusTone(enquiry.status)} dot>
-
-              {label(ENQUIRY_STATUS_LABELS, enquiry.status)}
-
-            </Badge>
-
-            {user.role === "OWNER" ? (
-
-              <form action={deleteEnquiryAction}>
-
-                <input type="hidden" name="enquiryId" value={enquiry.id} />
-
-                <label className="flex items-center gap-2 text-xs text-soft">
-
-                  <input type="checkbox" name="confirm" required />
-
-                  Confirm delete
-
-                </label>
-
-                <button
-
-                  type="submit"
-
-                  className="inline-flex items-center justify-center rounded-control border border-danger/40 px-3 py-1.5 text-xs font-medium text-danger hover:bg-danger/10"
-
-                >
-
-                  Delete enquiry
-
-                </button>
-
-              </form>
-
-            ) : null}
-
-          </>
-
-        }
-
+      <ArgusWorkspaceHeader
+        publicRef={enquiry.publicRef}
+        channel={enquiry.channel}
+        isDemo={enquiry.isDemo}
+        customerName={enquiry.customerName || enquiry.customerPhone || "Customer enquiry"}
+        productSummary={workspaceProductSummary}
+        location={enquiry.deliveryLocation ?? null}
+        deliveryLabel={workspaceDeliveryLabel}
+        statusLabel={workspaceStatusLabel}
+        statusTone={statusTone(enquiry.status)}
+        canViewCosts={canViewCosts}
+        currency={latestPlan?.currency ?? latestQuote?.currency ?? "AED"}
+        standardCost={planStandardCost}
+        fasterCost={planFasterCost}
+        standardSelling={quotationSelling}
+        fasterSelling={fasterSelling}
+        standardDelivery={latestPlan?.requiredDate ? latestPlan.requiredDate.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" }) : workspaceDeliveryLabel}
+        fasterDelivery={latestPlan?.fasterDeadline ? latestPlan.fasterDeadline.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" }) : null}
+        quotedReduction={latestPlan?.quotedReduction != null ? Number(latestPlan.quotedReduction) : null}
+        hasAcceptedQuote={["APPROVED", "SENT"].includes(latestQuote?.status ?? "")}
+        receivedLabel={formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
+        enquiryId={enquiry.id}
+        isOwner={user.role === "OWNER"}
       />
 
+      {user.role === "OWNER" ? (
+        <details className="rounded-control border border-line px-3 py-2 text-xs text-muted">
+          <summary className="cursor-pointer">Enquiry actions</summary>
+          <form action={deleteEnquiryAction} className="mt-2 flex flex-wrap items-center gap-3">
+            <input type="hidden" name="enquiryId" value={enquiry.id} />
+            <label className="flex items-center gap-2 text-xs text-soft">
+              <input type="checkbox" name="confirm" required /> Confirm delete
+            </label>
+            <button type="submit" className="inline-flex items-center justify-center rounded-control border border-danger/40 px-3 py-1.5 text-xs font-medium text-danger hover:bg-danger/10">
+              Delete enquiry
+            </button>
+          </form>
+        </details>
+      ) : null}
 
+      <ArgusSourcingPanel
+        enquiryId={enquiry.id}
+        canViewCosts={canViewCosts}
+        canManage={user.role === "OWNER"}
+        returnTo={`/enquiries/${enquiry.id}`}
+      />
 
       {canViewCosts ? (
-        <div id="evidence-timeline" className="scroll-mt-24">
+        <div id="supplier-quotes" className="scroll-mt-20">
         <ProcurementReview
           timeZone={tz}
           buyerOffers={buyerOffers}
@@ -411,7 +427,7 @@ export default async function EnquiryDetailPage({
 
       {progress.length > 0 ? (
 
-        <section aria-label="Processing progress" className="rounded-control border border-line bg-elevated/40 px-4 py-3">
+        <section id="activity" aria-label="Processing progress" className="scroll-mt-20 rounded-control border border-line bg-elevated/40 px-4 py-3">
 
           <p className="text-[10px] font-medium uppercase tracking-wide text-muted">Processing progress</p>
 
@@ -827,7 +843,7 @@ export default async function EnquiryDetailPage({
 
 
 
-      <div className="grid gap-5 lg:grid-cols-3">
+      <div id="products" className="scroll-mt-20 grid gap-5 lg:grid-cols-3">
 
         <div className="min-w-0 space-y-4 lg:col-span-2">
 
@@ -1555,6 +1571,25 @@ export default async function EnquiryDetailPage({
 
           {enquiry.items.length > 0 ? (
 
+            <>
+            <span id="selling-price" className="block scroll-mt-20" />
+
+            {canViewCosts ? (
+              <SellingPriceSimulator
+                currency={latestPlan?.currency ?? latestQuote?.currency ?? "AED"}
+                standardCost={planStandardCost}
+                standardSelling={quotationSelling}
+                fasterCost={planFasterCost}
+                fasterSelling={fasterSelling}
+                minMarginPct={org?.minMarginPct ?? 0}
+              />
+            ) : (
+              <Card>
+                <CardHeader title="Selling price simulator" description="Commercial pricing is restricted for your role." />
+                <div className="px-4 py-3 text-xs text-muted">Selling price simulation is not available.</div>
+              </Card>
+            )}
+
             <Card>
 
               <CardHeader title="Customer quotation" description="Prepared from approved sourcing, then approved separately before sending." />
@@ -1646,6 +1681,8 @@ export default async function EnquiryDetailPage({
               </div>
 
             </Card>
+
+            </>
 
           ) : null}
 

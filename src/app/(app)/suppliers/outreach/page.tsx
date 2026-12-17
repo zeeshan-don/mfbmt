@@ -4,7 +4,7 @@ import { requireOwner } from "@/lib/auth";
 import { formatDateTime, formatMoney, truncate } from "@/lib/format";
 import { parseJson } from "@/lib/json";
 import { supplierDailyUsage } from "@/lib/suppliers/sendGuard";
-import { Badge, Button, ButtonLink, EmptyState, Notice } from "@/components/ui";
+import { Badge, ButtonLink, EmptyState, Notice } from "@/components/ui";
 import { approveSupplierDraftsAction } from "@/app/actions/supplierOutreach";
 import { PendingSubmitButton } from "@/components/pending-submit-button";
 import { Send } from "lucide-react";

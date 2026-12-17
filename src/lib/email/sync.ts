@@ -13,6 +13,7 @@ import { graphClientState } from "./routing";
 import { requireTenantId } from "../tenant";
 import { ingestSupplierReply } from "../workflow/supplierReply";
 import { ingestCustomerAcceptanceReply } from "../orders/customerAcceptance";
+import { ingestCustomerCounterofferReply } from "../orders/customerCounteroffer";
 import { withMutex } from "../concurrency/mutex";
 import { downloadGraphAttachments, graphErrorDetail, graphFetch, graphMailboxProfile } from "./graph";
 import { enqueueJob } from "../workflow/jobs";
@@ -390,6 +391,30 @@ async function gmailMessage(
     return { ok: true, ingested: !supplierReply.duplicate };
   }
 
+  // Customer counteroffer requests are handled before acceptance reviews so a
+  // revised quotation can be issued without creating a purchase order.
+  const counteroffer = await ingestCustomerCounterofferReply({
+    provider: "GMAIL",
+    externalMessageId: messageId,
+    providerThreadId: message.threadId ?? null,
+    internetMessageId: messageId,
+    inReplyTo,
+    references,
+    from,
+    fromName: parseEmailDisplayName(rawFrom),
+    subject,
+    body: plainBody,
+    bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
+    receivedAt,
+    attachments: accepted,
+  } as any);
+  if (counteroffer.handled) {
+    return {
+      ok: true,
+      ingested: !counteroffer.duplicate,
+    };
+  }
+
   // A customer reply carrying a strong quotation reference is an acceptance,
   // not a new enquiry. It is stored for owner review; no order is created here.
   const acceptance = await ingestCustomerAcceptanceReply({
@@ -679,7 +704,7 @@ function graphHeader(message: GraphMessage, name: string): string | null {
 type MessageOutcome = {
   ingested: boolean;
   ignored: boolean;
-  outcome: "ENQUIRY" | "SUPPLIER_REPLY" | "CUSTOMER_ACCEPTANCE" | "IGNORED" | "DUPLICATE" | "OTHER";
+  outcome: "ENQUIRY" | "SUPPLIER_REPLY" | "CUSTOMER_ACCEPTANCE" | "CUSTOMER_COUNTEROFFER" | "IGNORED" | "DUPLICATE" | "OTHER";
   attachmentsProcessed: number;
   attachmentsFailed: number;
 };
@@ -740,6 +765,33 @@ async function graphIngest(token: string, message: GraphMessage): Promise<Messag
       ingested: !supplierReply.duplicate,
       ignored: false,
       outcome: supplierReply.duplicate ? "DUPLICATE" : "SUPPLIER_REPLY",
+      attachmentsProcessed: accepted.length,
+      attachmentsFailed: attachmentFailures.length,
+    };
+  }
+
+  // Customer counteroffer requests are handled before acceptance reviews so a
+  // revised quotation can be issued without creating a purchase order.
+  const counteroffer = await ingestCustomerCounterofferReply({
+    provider: "MICROSOFT365",
+    externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
+    providerThreadId: message.conversationId ?? null,
+    internetMessageId: message.internetMessageId ?? null,
+    inReplyTo: graphHeader(message, "In-Reply-To"),
+    references: graphHeader(message, "References"),
+    from,
+    fromName: message.from?.emailAddress?.name ?? null,
+    subject: message.subject ?? null,
+    body: bodyTextValue,
+    bodyHtml: message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
+    receivedAt,
+    attachments: accepted,
+  } as any);
+  if (counteroffer.handled) {
+    return {
+      ingested: !counteroffer.duplicate,
+      ignored: false,
+      outcome: counteroffer.duplicate ? "DUPLICATE" : "CUSTOMER_COUNTEROFFER",
       attachmentsProcessed: accepted.length,
       attachmentsFailed: attachmentFailures.length,
     };

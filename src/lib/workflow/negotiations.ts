@@ -44,6 +44,13 @@ export function validateNegotiationDraft(subject: string, body: string): string[
 export async function createNegotiationCounteroffer(
   input: CreateNegotiationInput,
 ): Promise<{ ok: true; quoteId: string } | { ok: false; error: string }> {
+  const { hasUnattendedPolicy } = await import("../unattended/policy");
+  if (await hasUnattendedPolicy().catch(() => false)) {
+    return {
+      ok: false,
+      error: "Unattended sourcing policy is enabled; negotiation runs through grouped supplier rounds.",
+    };
+  }
   const organizationId = await requireTenantId();
   const organization = await getCurrentOrganization();
   const client = input.client ?? db;

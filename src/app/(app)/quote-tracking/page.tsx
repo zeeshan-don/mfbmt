@@ -1,7 +1,7 @@
 import { db } from "@/lib/db";
 import { requirePermission } from "@/lib/auth";
 import { timeAgo } from "@/lib/format";
-import { Badge, Button, EmptyState } from "@/components/ui";
+import { Badge, EmptyState } from "@/components/ui";
 import { AgentQueue, AgentWorkspace, OfferAmount, PurchaseQueueLink, agentStatusLabel } from "@/components/agent-workspace";
 import { PackageCheck } from "lucide-react";
 import { RecordOfferForm } from "@/components/record-offer-form";

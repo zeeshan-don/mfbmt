@@ -2,110 +2,105 @@ import Link from "next/link";
 import { canViewPlatformCosts, requireUser } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { ROUTINE_ALERT_TYPES } from "@/lib/audit";
-import { SideNav, MobileNav } from "@/components/nav";
+import { AppSidebar, MobileNav, MobileTabBar } from "@/components/nav";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { RealtimeRefresh } from "@/components/realtime-refresh";
-import { Badge } from "@/components/ui";
 import { isDemoMode } from "@/lib/env";
 import { workerLiveness, type WorkerLiveness } from "@/lib/workflow/jobs";
-import { formatDateTime, formatTime } from "@/lib/format";
-import { LogOut } from "lucide-react";
+import { timeAgo } from "@/lib/format";
+import { LogOut, Sparkles } from "lucide-react";
 import { logoutAction } from "../logout-action";
 
 export const dynamic = "force-dynamic";
 
-function SystemStatus({ worker, timeZone }: { worker: WorkerLiveness; timeZone?: string }) {
-  // The label names the execution strategy: a container worker polls
-  // continuously, a scheduled drain runs on the external cron.
-  const label = worker.mode === "scheduled" ? "Scheduled worker" : "Worker";
-  if (worker.status === "HEALTHY") {
-    return (
+function AutomationStatus({
+  worker,
+  timeZone,
+  beingSourced,
+}: {
+  worker: WorkerLiveness;
+  timeZone?: string;
+  beingSourced: number;
+}) {
+  const active = worker.status === "HEALTHY";
+  const stale = worker.status === "STALE";
+  return (
+    <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted">
       <span className="inline-flex items-center gap-1.5">
-        <span className="h-1.5 w-1.5 rounded-full bg-ok" aria-hidden />
-        {label} active
-        <span className="text-muted">
-          · checked {formatTime(worker.lastSeenAt, timeZone)}
+        <span
+          className={`h-1.5 w-1.5 rounded-full ${active ? "bg-ok" : stale ? "bg-warn" : "bg-line"}`}
+          aria-hidden
+        />
+        <span className={active ? "text-soft" : stale ? "text-warn" : "text-muted"}>
+          {active ? "Automation active" : stale ? "Automation not responding" : "Automation not started"}
         </span>
       </span>
-    );
-  }
-  if (worker.status === "STALE") {
-    return (
-      <span className="inline-flex items-center gap-1.5 text-warn">
-        <span className="h-1.5 w-1.5 rounded-full bg-warn" aria-hidden />
-        {label} not responding
-        <span className="text-muted">· last seen {formatDateTime(worker.lastSeenAt, timeZone)}</span>
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center gap-1.5 text-muted">
-      <span className="h-1.5 w-1.5 rounded-full bg-line" aria-hidden />
-      Worker status unknown — start the worker
+      {worker.lastSeenAt ? (
+        <span className="hidden sm:inline">· Last checked {timeAgo(worker.lastSeenAt, timeZone)}</span>
+      ) : null}
+      {beingSourced > 0 ? <span>· {beingSourced} being sourced</span> : null}
     </span>
   );
 }
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
   const user = await requireUser();
-  const [organization, unread, worker] = await Promise.all([
+  const [organization, unread, worker, beingSourced] = await Promise.all([
     db.organization.findUnique({ where: { id: user.organizationId } }),
-    db.notification.count({ where: { isRead: false, type: { notIn: [...ROUTINE_ALERT_TYPES] }, ...(user.role === "OWNER" ? {} : { userId: user.id }) } }),
+    db.notification.count({
+      where: {
+        isRead: false,
+        type: { notIn: [...ROUTINE_ALERT_TYPES] },
+        ...(user.role === "OWNER" ? {} : { userId: user.id }),
+      },
+    }),
     workerLiveness(),
+    db.enquiryItem.count({
+      where: { sourcingStatus: { in: ["QUEUED", "SEARCHING"] }, enquiry: { archivedAt: null } },
+    }),
   ]);
 
   return (
     <div className="flex min-h-screen bg-bg">
       <RealtimeRefresh organizationId={user.organizationId} />
-      <aside className="hidden w-56 shrink-0 flex-col border-r border-line bg-surface px-3 py-4 lg:flex">
-        <Link href="/" className="mb-6 block px-2">
-          <span className="block truncate text-[11px] font-semibold uppercase tracking-[0.18em] text-accent">
-            {organization?.name ?? "Procurement"}
-          </span>
-          <span className="mt-1 block text-[13px] font-medium leading-tight text-ink">
-            Procurement
-            <br />
-            Intelligence
-          </span>
-          <span className="mt-1 block text-[10px] text-muted">Workspace: {user.organizationSlug}</span>
-        </Link>
-        <SideNav role={user.role} isDemo={isDemoMode} platformAdmin={canViewPlatformCosts(user)} />
-        <div className="mt-auto space-y-2 px-2 pt-6">
-          {isDemoMode ? <Badge tone="warn">Demo mode — sample data</Badge> : null}
-          <p className="text-[11px] leading-relaxed text-muted">
-            Every supplier price shows where it came from. Nothing is purchased automatically.
-          </p>
-        </div>
-      </aside>
+      <AppSidebar
+        orgName={organization?.name ?? "Trading workspace"}
+        role={user.role}
+        isDemo={isDemoMode}
+        platformAdmin={canViewPlatformCosts(user)}
+      />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-20 border-b border-line bg-bg/95 backdrop-blur">
+        <header className="sticky top-0 z-20 border-b border-line bg-bg/90 backdrop-blur">
           <div className="flex h-14 items-center justify-between gap-3 px-4 sm:px-6">
             <div className="flex min-w-0 items-center gap-3 lg:hidden">
-              <Link href="/" className="max-w-[9rem] shrink-0 truncate text-[11px] font-semibold uppercase tracking-[0.16em] text-accent">
-                {organization?.name ?? "Procurement"}
+              <Link href="/" className="argus-wordmark shrink-0 text-[15px]">
+                Argus
               </Link>
-              <MobileNav role={user.role} isDemo={isDemoMode} platformAdmin={canViewPlatformCosts(user)} />
+              <MobileNav
+                role={user.role}
+                isDemo={isDemoMode}
+                platformAdmin={canViewPlatformCosts(user)}
+              />
             </div>
-            <div className="hidden items-center gap-2 text-xs text-muted lg:flex">
-              <SystemStatus worker={worker} timeZone={user.organizationTimezone} />
-              <span className="text-line">·</span>
-              {new Date().toLocaleDateString("en-GB", {
-                weekday: "long",
-                day: "numeric",
-                month: "long",
-                year: "numeric",
-                timeZone: user.organizationTimezone,
-              })}
+            <div className="hidden min-w-0 items-center gap-2 lg:flex">
+              <AutomationStatus worker={worker} timeZone={user.organizationTimezone} beingSourced={beingSourced} />
             </div>
             <div className="flex shrink-0 items-center gap-2">
               <Link
+                href="/assistant"
+                className="hidden h-8 items-center gap-1.5 rounded-control border border-line bg-surface px-2.5 text-xs text-soft transition-colors hover:bg-elevated hover:text-ink sm:inline-flex"
+              >
+                <Sparkles size={13} aria-hidden />
+                Ask Argus
+              </Link>
+              <Link
                 href="/activity#notifications"
-                className="relative inline-flex h-8 items-center gap-1.5 rounded-control border border-line bg-surface px-2.5 text-xs text-soft hover:bg-elevated hover:text-ink"
+                className="relative inline-flex h-8 items-center gap-1.5 rounded-control border border-line bg-surface px-2.5 text-xs text-soft transition-colors hover:bg-elevated hover:text-ink"
               >
                 Alerts
                 {unread > 0 ? (
-                  <span className="ml-0.5 rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-semibold text-white tabular">
+                  <span className="ml-0.5 rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-semibold text-[color:rgb(var(--gold-ink))] tabular">
                     {unread}
                   </span>
                 ) : null}
@@ -121,7 +116,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
                     type="submit"
                     aria-label="Sign out"
                     title="Sign out"
-                    className="inline-flex h-8 w-8 items-center justify-center rounded-control border border-line bg-surface text-soft hover:bg-elevated hover:text-ink"
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-control border border-line bg-surface text-soft transition-colors hover:bg-elevated hover:text-ink"
                   >
                     <LogOut size={14} aria-hidden />
                   </button>
@@ -130,11 +125,12 @@ export default async function AppLayout({ children }: { children: React.ReactNod
             </div>
           </div>
           <div className="border-t border-line px-4 py-1 text-[11px] text-muted lg:hidden">
-            <SystemStatus worker={worker} timeZone={user.organizationTimezone} />
+            <AutomationStatus worker={worker} timeZone={user.organizationTimezone} beingSourced={beingSourced} />
           </div>
         </header>
-        <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:py-8">{children}</main>
+        <main className="mx-auto w-full max-w-7xl flex-1 px-4 pb-24 pt-6 sm:px-6 lg:pb-10 lg:pt-8">{children}</main>
       </div>
+      <MobileTabBar role={user.role} />
     </div>
   );
 }

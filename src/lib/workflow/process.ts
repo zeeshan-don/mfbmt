@@ -60,7 +60,7 @@ const STARTED_MESSAGES: Partial<Record<string, string>> = {
 };
 
 async function runCounterofferFollowup(payload: Record<string, string>): Promise<{ ok: boolean; message: string }> {
-  let replyId = payload.replyId || null;
+  const replyId = payload.replyId || null;
   let quoteId = payload.quoteId || null;
   let offerId = payload.offerId || null;
 
@@ -314,8 +314,45 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
       const result = await orchestrateProcurementReview(payload.enquiryId);
       return { ok: true, message: `Procurement review: ${result.status}, ${result.comparisons ?? 0} comparison(s)` };
     }
+    case JOB_TYPES.SOURCING_ENQUIRY: {
+      if (!payload.enquiryId) throw new Error("Missing enquiryId");
+      const { runUnattendedForEnquiry } = await import("../unattended/orchestrator");
+      const policy = await db.sourcingPolicy.count();
+      if (policy === 0) return { ok: true, message: "No unattended sourcing policy; legacy flow applies." };
+      const result = await runUnattendedForEnquiry(payload.enquiryId);
+      return {
+        ok: true,
+        message: `Unattended sourcing: plan ${result.plan.status ?? "pending"}, allocation ${result.allocation.status ?? "pending"}${
+          result.allocation.releaseReason ? ` (${result.allocation.releaseReason})` : ""
+        }`,
+      };
+    }
+    case JOB_TYPES.SOURCING_TICK: {
+      const { runUnattendedTick } = await import("../unattended/orchestrator");
+      const policy = await db.sourcingPolicy.count();
+      if (policy === 0) return { ok: true, message: "No unattended sourcing policy; nothing to tick." };
+      const result = await runUnattendedTick();
+      return {
+        ok: true,
+        message: `Unattended sourcing tick: ${result.enquiries} enquiry(ies) checked; digest ${
+          result.digest ? `${result.digest.status} (${result.digest.localDate})` : "not due"
+        }.`,
+      };
+    }
+    case JOB_TYPES.PROCESS_COUNTEROFFER: {
+      const payloadRecord = payload as Record<string, string>;
+      if (payloadRecord.reviewId || payloadRecord.externalMessageId) {
+        const { processCustomerCounterofferReview } = await import("../orders/customerCounteroffer");
+        const result = await processCustomerCounterofferReview({
+          reviewId: payloadRecord.reviewId ?? null,
+          externalMessageId: payloadRecord.externalMessageId ?? null,
+        });
+        if (!result.ok) throw new Error(result.error ?? "Counteroffer processing failed.");
+        return { ok: true, message: result.duplicate ? "Counteroffer already handled." : "Counteroffer processed." };
+      }
+      return await runCounterofferFollowup(payload);
+    }
     case JOB_TYPES.COUNTEROFFER_FOLLOWUP:
-    case JOB_TYPES.PROCESS_COUNTEROFFER:
     case JOB_TYPES.PROCESS_SUPPLIER_COUNTEROFFER:
     case JOB_TYPES.SUPPLIER_COUNTEROFFER:
     case JOB_TYPES.INITIATE_COUNTEROFFER:

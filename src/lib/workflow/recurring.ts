@@ -61,6 +61,20 @@ export async function ensureRecurringJobs(now = Date.now()): Promise<void> {
         runAfter: new Date(learningSlot * 300_000),
         maxAttempts: 3,
       });
+      // Unattended sourcing: one durable tick per five-minute slot when the
+      // organization has opted in by saving a sourcing policy. Enqueues are
+      // idempotent, so overlapping workers plan the same tick only once.
+      const { db } = await import("../db");
+      const sourcingPolicy = await db.sourcingPolicy.findFirst({ select: { id: true } }).catch(() => null);
+      if (sourcingPolicy) {
+        await enqueueJob({
+          type: JOB_TYPES.SOURCING_TICK,
+          payload: {},
+          idempotencyKey: `sourcing-tick:${learningSlot}`,
+          runAfter: new Date(learningSlot * 300_000),
+          maxAttempts: 3,
+        });
+      }
     });
   }
   // Operational checks and the daily digest use the same durable queue and keep

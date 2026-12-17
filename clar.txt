@@ -1,0 +1,29 @@
+  const requestedPrice = parseRequestedPrice(input.subject ?? null, input.body, Number(quotation.subtotal));
+  if (requestedPrice == null) {
+    const organizationId = await requireTenantId();
+    const review = await db.customerAcceptanceReview.create({
+      data: {
+        quotationId: quotation.id,
+        quotationVersion: quotation.version,
+        customerId: null,
+        source: "EMAIL",
+        provider: input.provider,
+        externalMessageId: input.externalMessageId,
+        fromAddress: from,
+        subject: input.subject?.slice(0, 300) ?? null,
+        bodySummary: input.body.slice(0, 6000),
+        extractionJson: JSON.stringify({ status: "CLARIFICATION_PENDING", requestedPrice: null, targetPrice: null }),
+        comparisonJson: JSON.stringify({ status: "PENDING" }),
+        receivedAt: input.receivedAt ?? new Date(),
+      },
+      select: { id: true },
+    });
+    await enqueueJob({
+      type: JOB_TYPES.PROCESS_COUNTEROFFER,
+      payload: { reviewId: review.id, externalMessageId: input.externalMessageId },
+      idempotencyKey: "process-counteroffer:" + organizationId + ":" + input.externalMessageId,
+      maxAttempts: 5,
+    }).catch(() => undefined);
+    return { handled: true, duplicate: false, quotationId: quotation.id };
+  }
+

@@ -170,6 +170,16 @@ export async function startIndependentPriceCheck(input: {
   enquiryItemId: string;
   excludeSupplierId?: string | null;
 }): Promise<{ queued: boolean; requested: number; sent?: number; queuedSends?: number; reason?: string }> {
+  const { hasUnattendedPolicy } = await import("../unattended/policy");
+  if (await hasUnattendedPolicy().catch(() => false)) {
+    return {
+      queued: false,
+      requested: 0,
+      sent: 0,
+      queuedSends: 0,
+      reason: "Unattended sourcing policy is enabled; grouped sourcing handles supplier checks.",
+    };
+  }
   const organizationId = await requireTenantId();
   const item = await db.enquiryItem.findFirst({
     where: { id: input.enquiryItemId, enquiryId: input.enquiryId, organizationId },
@@ -510,6 +520,10 @@ export async function resumePendingIndependentChecks(input: {
   enquiryItemId: string;
   excludeSupplierId?: string | null;
 }): Promise<{ resumed: number; requested: number; queued?: number; sent?: number; reason?: string }> {
+  const { hasUnattendedPolicy } = await import("../unattended/policy");
+  if (await hasUnattendedPolicy().catch(() => false)) {
+    return { resumed: 0, requested: 0, reason: "Unattended sourcing policy is enabled; grouped sourcing handles supplier checks." };
+  }
   const organizationId = await requireTenantId();
   const item = await db.enquiryItem.findFirst({
     where: { id: input.enquiryItemId, organizationId },
@@ -572,6 +586,15 @@ export async function initiateCounteroffer(input: {
   quoteId: string;
   replyId?: string | null;
 }): Promise<{ ok: boolean; quoteId?: string; approvalId?: string; sent?: boolean; queued?: boolean; detail: string }> {
+  const { hasUnattendedPolicy } = await import("../unattended/policy");
+  if (await hasUnattendedPolicy().catch(() => false)) {
+    return {
+      ok: false,
+      sent: false,
+      queued: false,
+      detail: "Unattended sourcing policy is enabled; negotiation runs through grouped supplier rounds.",
+    };
+  }
   const organizationId = await requireTenantId();
   const quote = await db.supplierQuote.findFirst({
     where: { id: input.quoteId, organizationId },
@@ -750,6 +773,19 @@ export async function afterSupplierOffer(input: {
   quoteId: string;
   replyId?: string | null;
 }): Promise<void> {
+  const { hasUnattendedPolicy } = await import("../unattended/policy");
+  if (await hasUnattendedPolicy().catch(() => false)) {
+    const routed = await db.supplierQuote.findUnique({
+      where: { id: input.quoteId },
+      select: { enquiryId: true, enquiryItem: { select: { enquiryId: true } } },
+    });
+    const enquiryId = routed?.enquiryId ?? routed?.enquiryItem?.enquiryId ?? null;
+    if (enquiryId) {
+      const { runUnattendedForEnquiry } = await import("../unattended/orchestrator");
+      await runUnattendedForEnquiry(enquiryId).catch(() => undefined);
+    }
+    return;
+  }
   const quote = await db.supplierQuote.findUnique({
     where: { id: input.quoteId },
     include: { enquiryItem: { select: { enquiryId: true, id: true } }, items: true },
@@ -777,6 +813,10 @@ export async function afterSupplierOffer(input: {
 }
 
 export async function requestVerbalConfirmation(input: { buyerOfferId: string }, client: any = db): Promise<{ ok: boolean; quoteId?: string; sent?: boolean; detail: string }> {
+  const { hasUnattendedPolicy } = await import("../unattended/policy");
+  if (await hasUnattendedPolicy().catch(() => false)) {
+    return { ok: false, detail: "Unattended sourcing policy is enabled; legacy verbal confirmation is disabled." };
+  }
   const organizationId = await requireTenantId();
   const offer = await db.buyerOffer.findFirst({ where: { id: input.buyerOfferId, organizationId } });
   if (!offer || !offer.awaitingConfirmation) return { ok: false, detail: "No awaiting verbal offer." };

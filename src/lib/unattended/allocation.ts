@@ -1,0 +1,1076 @@
+import { createHash } from "node:crypto";
+import { db, rawDb } from "../db";
+import { writeAudit } from "../audit";
+import { parseJson, stringifyJson } from "../json";
+import { sourcingNow } from "./clock";
+import { getSourcingPolicy, type SourcingPolicyRecord } from "./policy";
+import {
+  solveDeliveredBasket,
+  toMinor,
+  fromMinor,
+  type SolverLine,
+  type SolverOffer,
+  type SolverPolicy,
+  type SolverResult,
+} from "./solver";
+
+type LatestVersion = {
+  id: string;
+  enquiryId: string;
+  enquiryItemId: string;
+  threadId: string;
+  supplierId: string;
+  supplierName: string;
+  version: number;
+  status: string;
+  responseStatus: string;
+  unitPrice: unknown;
+  currency: string | null;
+  priceBasis: string;
+  quantityAvailable: number | null;
+  moq: number | null;
+  packSize: number | null;
+  leadTimeDays: number | null;
+  expressLeadTimeDays: number | null;
+  expressSurchargePerShipment: unknown;
+  freightPerShipment: unknown;
+  validityDate: Date | null;
+  matchStatus: string;
+  eligible: boolean;
+  exclusionReason: string | null;
+  receivedAt: Date;
+};
+
+type PlanRow = Awaited<ReturnType<typeof db.sourcingAllocationPlan.findFirst>>;
+
+export type AllocationSummary = {
+  planId: string;
+  version: number;
+  status: string;
+  currency: string;
+  standardTotal: number | null;
+  fasterDeadline: string | null;
+  fasterTotal: number | null;
+  firstComparableTotal: number | null;
+  quotedReduction: number;
+  realizedSavings: number;
+  coverage: Record<string, unknown>;
+  supplierTotals: Array<Record<string, unknown>>;
+  solverStatus: string;
+  nodes: number;
+  tieBreak: string;
+  inputHash: string;
+};
+
+function planInputHash(input: {
+  policy: SourcingPolicyRecord;
+  requiredDate: Date | null;
+  fasterDeadline: Date | null;
+  lines: Array<{ enquiryItemId: string; quantity: number; stockQty: number; matchedProductId: string | null }>;
+  offers: Array<{
+    id: string;
+    enquiryItemId: string;
+    versionId: string;
+    unitPrice: unknown;
+    currency: string | null;
+    eligible: boolean;
+    moq: number | null;
+    packSize: number | null;
+    leadTimeDays: number | null;
+    expressLeadTimeDays: number | null;
+    expressSurcharge: unknown;
+    freight: unknown;
+    validityDate: Date | null;
+    responseStatus: string;
+    priceBasis: string;
+  }>;
+  initialOffers: Array<{ id: string; versionId: string; unitPrice: unknown; eligible: boolean }>;
+}): string {
+  return createHash("sha256").update(JSON.stringify(input)).digest("hex");
+}
+
+async function loadFxRates(offers: Array<{ currency: string | null }>): Promise<Record<string, number>> {
+  const currencies = [...new Set(offers.map((offer) => (offer.currency ?? "").toUpperCase()).filter((currency) => currency && currency !== "AED"))];
+  const rates: Record<string, number> = { AED: 1 };
+  for (const currency of currencies) {
+    const row = await db.exchangeRate.findFirst({
+      where: { base: currency, quote: "AED" },
+      orderBy: { fetchedAt: "desc" },
+    });
+    if (row && Number.isFinite(row.rate) && row.rate > 0) rates[currency] = row.rate;
+  }
+  return rates;
+}
+
+function mapSolverOffer(version: LatestVersion): SolverOffer {
+  const isQuoted = version.responseStatus === "QUOTED";
+  const unitPrice = version.unitPrice == null ? null : Number(version.unitPrice);
+  return {
+    id: version.id,
+    enquiryItemId: version.enquiryItemId,
+    supplierId: version.supplierId,
+    supplierName: version.supplierName,
+    unitPriceMinor: isQuoted && unitPrice != null ? toMinor(unitPrice) : 0,
+    currency: (version.currency ?? "AED").toUpperCase(),
+    moq: version.moq,
+    packSize: version.packSize,
+    quantityAvailable: version.quantityAvailable,
+    priceBasis: version.priceBasis,
+    leadTimeDays: version.leadTimeDays,
+    expressLeadTimeDays: version.expressLeadTimeDays,
+    expressSurchargeMinor:
+      version.expressSurchargePerShipment == null ? null : toMinor(version.expressSurchargePerShipment as never),
+    freightPerShipmentMinor:
+      version.freightPerShipment == null ? null : toMinor(version.freightPerShipment as never),
+    validityDate: version.validityDate,
+    eligible: version.eligible && isQuoted,
+    exclusionReason: version.exclusionReason ?? (isQuoted ? null : "Supplier declined or did not quote this line."),
+  };
+}
+
+export async function computeAllocationCandidate(enquiryId: string): Promise<{
+  plan: NonNullable<PlanRow>;
+  summary: AllocationSummary;
+}> {
+  const policy = await getSourcingPolicy();
+  if (!policy) throw new Error("Sourcing policy not found.");
+  const now = sourcingNow();
+  const enquiry = await db.enquiry.findUnique({
+    where: { id: enquiryId },
+    include: {
+      items: { where: { retiredAt: null }, orderBy: [{ lineNo: "asc" }, { id: "asc" }] },
+    },
+  });
+  if (!enquiry) throw new Error("Enquiry not found.");
+  const discoveryRows = await db.sourcingDiscoveryLine.findMany({ where: { enquiryId } });
+  const requiredDate = enquiry.deliveryDate
+    ? new Date(Date.UTC(enquiry.deliveryDate.getUTCFullYear(), enquiry.deliveryDate.getUTCMonth(), enquiry.deliveryDate.getUTCDate(), 23, 59, 59))
+    : null;
+  const fasterDeadline = requiredDate ? new Date(requiredDate.getTime() - 24 * 60 * 60 * 1000) : null;
+
+  const cap = Math.max(1, Math.min(50, policy.maxItemsPerEnquiry));
+  const withinCapItems = enquiry.items.slice(0, cap);
+  const overCapItems = enquiry.items.slice(cap);
+  const discoveryByItem = new Map(discoveryRows.map((row) => [row.enquiryItemId, row]));
+
+  // Latest valid offer version per thread+item (and all versions for baseline).
+  const allVersionsRaw = await db.sourcingOfferVersion.findMany({
+    where: { enquiryId },
+    orderBy: [{ enquiryItemId: "asc" }, { version: "desc" }],
+  });
+  const allVersions = allVersionsRaw as unknown as LatestVersion[];
+  const latestValidByThreadItem = new Map<string, LatestVersion>();
+  const initialByThreadItem = new Map<string, LatestVersion>();
+  const declinedThreadsByItem = new Map<string, Set<string>>();
+  for (const version of allVersions) {
+    const key = `${version.threadId}:${version.enquiryItemId}`;
+    if (!latestValidByThreadItem.has(key) && version.status === "VALID") latestValidByThreadItem.set(key, version);
+    if (!initialByThreadItem.has(key) && version.version === 1) initialByThreadItem.set(key, version);
+    if (version.status === "VALID" && ["DECLINED", "NO_BID"].includes(version.responseStatus)) {
+      const set = declinedThreadsByItem.get(version.enquiryItemId) ?? new Set<string>();
+      set.add(version.threadId);
+      declinedThreadsByItem.set(version.enquiryItemId, set);
+    }
+  }
+
+  const planLines: Array<{
+    item: (typeof withinCapItems)[number];
+    toSource: number;
+    stockQty: number;
+    matchedProductId: string | null;
+    action: string;
+    reason: string | null;
+    withinCap: boolean;
+  }> = [];
+  for (const item of enquiry.items) {
+    const withinCap = withinCapItems.some((entry) => entry.id === item.id);
+    const discovery = discoveryByItem.get(item.id);
+    const result = discovery ? parseJson<Record<string, unknown>>(discovery.resultJson, {}) : {};
+    const action = withinCap ? String(result.action ?? "") : "HARD_CAP";
+    const requestedQty = item.quantity ?? 0;
+    let stockQty = withinCap && action === "NONE" ? Math.min(requestedQty, Number(result.stockQty ?? item.quantityFromStock ?? 0)) : 0;
+    let toSource = withinCap && action === "DISCOVER" ? Math.max(0, Number(result.toSource ?? requestedQty - stockQty)) : withinCap && action === "NONE" ? 0 : requestedQty;
+    if (withinCap && action !== "DISCOVER" && action !== "NONE") {
+      stockQty = 0;
+      toSource = requestedQty;
+    }
+    if (toSource <= 0 && requestedQty > 0 && action !== "NONE" && item.quantityFromStock > 0) {
+      // Stock-only line that was not routed through discovery (e.g., all stock).
+      stockQty = Math.min(requestedQty, item.quantityFromStock);
+      toSource = Math.max(0, requestedQty - stockQty);
+    }
+    if (overCapItems.some((entry) => entry.id === item.id)) {
+      stockQty = 0;
+      toSource = requestedQty;
+    }
+    planLines.push({
+      item,
+      toSource,
+      stockQty,
+      matchedProductId: action === "NONE" ? item.matchedProductId : null,
+      action,
+      reason: withinCap ? (typeof result.reason === "string" ? result.reason : null) : `Organization hard cap of ${cap} lines per enquiry reached.`,
+      withinCap,
+    });
+  }
+
+  const currentOffers: SolverOffer[] = [];
+  const initialOffers: SolverOffer[] = [];
+  for (const version of latestValidByThreadItem.values()) {
+    currentOffers.push(mapSolverOffer(version));
+  }
+  for (const version of initialByThreadItem.values()) {
+    initialOffers.push(mapSolverOffer(version));
+  }
+
+  // Solver inputs cover only lines with sourcing demand. Stock-covered lines
+  // are explicitly passed as covered so the solver excludes them.
+  const solverLines: SolverLine[] = planLines
+    .filter((line) => line.item.quantity != null && line.item.quantity > 0)
+    .map((line) => ({
+      enquiryItemId: line.item.id,
+      lineNo: line.item.lineNo,
+      quantity: line.item.quantity ?? 0,
+      stockCovered: line.stockQty,
+      currency: "AED",
+    }));
+  const sourcingLineIds = new Set(
+    planLines.filter((line) => line.toSource > 0).map((line) => line.item.id),
+  );
+  const coveredSolverLines = solverLines.filter((line) => sourcingLineIds.has(line.enquiryItemId));
+  const eligibleCurrentOffers = currentOffers.filter((offer) => sourcingLineIds.has(offer.enquiryItemId));
+
+  const fxRates = await loadFxRates(currentOffers);
+  const solverPolicy: SolverPolicy = {
+    currency: "AED",
+    requiredDate,
+    allowSplitFulfilment: policy.allowSplitFulfilment,
+    allowSurplusPurchases: policy.allowSurplusPurchases,
+    shipmentFreightMinor: 0,
+    fxRates,
+    maxNodes: 200_000,
+  };
+
+  const standardRaw = solveDeliveredBasket({
+    lines: coveredSolverLines,
+    offers: eligibleCurrentOffers,
+    policy: solverPolicy,
+    now,
+  });
+  const fasterRaw = fasterDeadline
+    ? solveDeliveredBasket({
+        lines: coveredSolverLines,
+        offers: eligibleCurrentOffers,
+        policy: solverPolicy,
+        now,
+        deadline: fasterDeadline,
+      })
+    : null;
+
+  // Baseline from first comparable offers. Use the same scope as the current
+  // plan so the comparison is like-for-like.
+  const initialByItem = new Map<string, SolverOffer[]>();
+  for (const offer of initialOffers) {
+    if (!sourcingLineIds.has(offer.enquiryItemId)) continue;
+    const list = initialByItem.get(offer.enquiryItemId) ?? [];
+    list.push(offer);
+    initialByItem.set(offer.enquiryItemId, list);
+  }
+  const initialRaw = solveDeliveredBasket({
+    lines: coveredSolverLines,
+    offers: initialOffers.filter((offer) => sourcingLineIds.has(offer.enquiryItemId)),
+    policy: solverPolicy,
+    now,
+  });
+
+  const standard = standardRaw as SolverResult;
+  const faster = fasterRaw as SolverResult | null;
+  const initial = initialRaw as SolverResult;
+
+  const standardTotal = standard.feasible ? fromMinor(standard.totalMinor) : null;
+  const fasterTotal = faster && faster.feasible ? fromMinor(faster.totalMinor) : null;
+  const firstComparableTotal = initial.feasible ? fromMinor(initial.totalMinor) : null;
+  const quotedReduction =
+    firstComparableTotal != null && standardTotal != null ? Math.max(0, Math.round((firstComparableTotal - standardTotal) * 100) / 100) : 0;
+
+  // Build per-line allocation status, including uncovered and cap-bound lines.
+  const solverChoiceByItem = new Map(
+    (standard.feasible ? standard.lines : []).map((choice) => [choice.enquiryItemId, choice]),
+  );
+  const uncoveredReasonByItem = new Map(
+    standard.uncoveredLines.map((entry) => [entry.enquiryItemId, entry.reason]),
+  );
+  const offerById = new Map(currentOffers.map((offer) => [offer.id, offer]));
+
+  const allocationLines = planLines.map((line) => {
+    const item = line.item;
+    const choice = solverChoiceByItem.get(item.id);
+    if (line.toSource <= 0 && line.stockQty > 0 && line.withinCap) {
+      return {
+        enquiryItemId: item.id,
+        lineNo: item.lineNo,
+        requestedQty: item.quantity ?? 0,
+        unit: item.unit ?? "pcs",
+        stockQty: line.stockQty,
+        purchaseQty: 0,
+        supplierId: null as string | null,
+        supplierName: null as string | null,
+        offerVersionId: null as string | null,
+        unitPrice: null as number | null,
+        lineTotal: null as number | null,
+        leadTimeDays: null as number | null,
+        deliveryDate: requiredDate ?? now,
+        option: "STANDARD",
+        status: "STOCK" as const,
+        reason: line.reason ?? "Covered by verified eligible stock.",
+      };
+    }
+    if (!line.withinCap) {
+      return {
+        enquiryItemId: item.id,
+        lineNo: item.lineNo,
+        requestedQty: item.quantity ?? 0,
+        unit: item.unit ?? "pcs",
+        stockQty: 0,
+        purchaseQty: 0,
+        supplierId: null,
+        supplierName: null,
+        offerVersionId: null,
+        unitPrice: null,
+        lineTotal: null,
+        leadTimeDays: null,
+        deliveryDate: requiredDate ?? now,
+        option: "STANDARD",
+        status: "UNRESOLVED" as const,
+        reason: line.reason ?? `Organization hard cap of ${cap} lines per enquiry reached.`,
+      };
+    }
+    if (line.action === "CLARIFY" || line.action === "SKIPPED" || line.action !== "DISCOVER" && line.action !== "NONE") {
+      return {
+        enquiryItemId: item.id,
+        lineNo: item.lineNo,
+        requestedQty: item.quantity ?? 0,
+        unit: item.unit ?? "pcs",
+        stockQty: 0,
+        purchaseQty: 0,
+        supplierId: null,
+        supplierName: null,
+        offerVersionId: null,
+        unitPrice: null,
+        lineTotal: null,
+        leadTimeDays: null,
+        deliveryDate: requiredDate ?? now,
+        option: "STANDARD",
+        status: "UNRESOLVED" as const,
+        reason: line.reason ?? "Line requires clarification or has no qualified supplier.",
+      };
+    }
+    if (choice) {
+      return {
+        enquiryItemId: item.id,
+        lineNo: item.lineNo,
+        requestedQty: item.quantity ?? 0,
+        unit: item.unit ?? "pcs",
+        stockQty: line.stockQty,
+        purchaseQty: choice.purchaseQty,
+        supplierId: choice.supplierId,
+        supplierName: choice.supplierName,
+        offerVersionId: choice.offerId,
+        unitPrice: fromMinor(choice.unitPriceMinor),
+        lineTotal: fromMinor(choice.lineTotalMinor),
+        leadTimeDays: choice.leadTimeDays,
+        deliveryDate: choice.deliveryDate ? new Date(choice.deliveryDate) : requiredDate ?? now,
+        option: choice.option,
+        status: "AWARDED" as const,
+        reason: null,
+      };
+    }
+    const latestOffers = currentOffers.filter((offer) => offer.enquiryItemId === item.id);
+    const allDeclined =
+      latestOffers.length > 0 && latestOffers.every((offer) => !offer.eligible && /declined|no bid/i.test(offer.exclusionReason ?? ""));
+    return {
+      enquiryItemId: item.id,
+      lineNo: item.lineNo,
+      requestedQty: item.quantity ?? 0,
+      unit: item.unit ?? "pcs",
+      stockQty: line.stockQty,
+      purchaseQty: 0,
+      supplierId: null,
+      supplierName: null,
+      offerVersionId: null,
+      unitPrice: null,
+      lineTotal: null,
+      leadTimeDays: null,
+      deliveryDate: requiredDate ?? now,
+      option: "STANDARD",
+      status: allDeclined ? ("NO_BID" as const) : ("UNRESOLVED" as const),
+      reason: uncoveredReasonByItem.get(item.id) ?? "No feasible supplier quotation was received for this line.",
+    };
+  });
+
+  const awardedLines = allocationLines.filter((line) => line.status === "AWARDED");
+  const stockLines = allocationLines.filter((line) => line.status === "STOCK");
+  const unresolvedLines = allocationLines.filter((line) => line.status === "UNRESOLVED" || line.status === "NO_BID");
+  const coverage = {
+    totalLines: allocationLines.length,
+    awardedLines: awardedLines.length,
+    stockCoveredLines: stockLines.length,
+    unresolvedLines: unresolvedLines.length,
+    coveredLines: awardedLines.length + stockLines.length,
+    complete: unresolvedLines.length === 0 && overCapItems.length === 0,
+    hardCap: cap,
+    unprocessedLines: overCapItems.map((item) => ({ enquiryItemId: item.id, lineNo: item.lineNo })),
+    uncovered: unresolvedLines.map((line) => ({
+      enquiryItemId: line.enquiryItemId,
+      lineNo: line.lineNo,
+      status: line.status,
+      reason: line.reason,
+    })),
+    purchaseQtyTotal: awardedLines.reduce((sum, line) => sum + line.purchaseQty, 0),
+    stockQtyTotal: stockLines.reduce((sum, line) => sum + line.stockQty, 0),
+    surplusQtyTotal: standard.feasible ? standard.lines.reduce((sum, line) => sum + line.surplusQty, 0) : 0,
+    faster: faster && faster.feasible
+      ? { deadline: fasterDeadline?.toISOString() ?? null, total: fasterTotal, supplierTotals: faster.supplierTotals }
+      : { deadline: fasterDeadline?.toISOString() ?? null, total: null, feasible: false },
+    standardSolverStatus: standard.status === "OPTIMAL" || standard.status === "HEURISTIC" ? standard.status : "INFEASIBLE",
+    firstComparableFeasible: initial.feasible,
+  };
+
+  // Exclusions evidence: every non-winning / ineligible offer with its reason.
+  const exclusions: Array<Record<string, unknown>> = [];
+  for (const offer of currentOffers) {
+    if (!sourcingLineIds.has(offer.enquiryItemId)) continue;
+    const chosen = solverChoiceByItem.get(offer.enquiryItemId);
+    if (!offer.eligible) {
+      exclusions.push({
+        enquiryItemId: offer.enquiryItemId,
+        supplierId: offer.supplierId,
+        supplierName: offer.supplierName,
+        offerVersionId: offer.id,
+        reason: offer.exclusionReason ?? "Offer is not eligible.",
+      });
+    } else if (chosen && chosen.offerId !== offer.id) {
+      exclusions.push({
+        enquiryItemId: offer.enquiryItemId,
+        supplierId: offer.supplierId,
+        supplierName: offer.supplierName,
+        offerVersionId: offer.id,
+        reason: "Not selected by the delivered-cost solver (higher total or tie-break).",
+      });
+    }
+  }
+
+  const hash = planInputHash({
+    policy,
+    requiredDate,
+    fasterDeadline,
+    lines: planLines.map((line) => ({
+      enquiryItemId: line.item.id,
+      quantity: line.item.quantity ?? 0,
+      stockQty: line.stockQty,
+      matchedProductId: line.matchedProductId,
+    })),
+    offers: [...latestValidByThreadItem.values()]
+      .map((version) => ({
+        id: `${version.threadId}:${version.enquiryItemId}`,
+        enquiryItemId: version.enquiryItemId,
+        versionId: version.id,
+        unitPrice: version.unitPrice == null ? null : String(version.unitPrice),
+        currency: version.currency,
+        eligible: version.eligible,
+        moq: version.moq,
+        packSize: version.packSize,
+        leadTimeDays: version.leadTimeDays,
+        expressLeadTimeDays: version.expressLeadTimeDays,
+        expressSurcharge: version.expressSurchargePerShipment == null ? null : String(version.expressSurchargePerShipment),
+        freight: version.freightPerShipment == null ? null : String(version.freightPerShipment),
+        validityDate: version.validityDate,
+        responseStatus: version.responseStatus,
+        priceBasis: version.priceBasis,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+    initialOffers: [...initialByThreadItem.values()]
+      .map((version) => ({ id: `${version.threadId}:${version.enquiryItemId}`, versionId: version.id, unitPrice: version.unitPrice == null ? null : String(version.unitPrice), eligible: version.eligible }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+  });
+
+  const latestPlan = await db.sourcingAllocationPlan.findFirst({
+    where: { enquiryId },
+    orderBy: { version: "desc" },
+  });
+  if (latestPlan && latestPlan.inputHash === hash && latestPlan.status === "RELEASED") {
+    return { plan: latestPlan, summary: summarizePlan(latestPlan) };
+  }
+  if (latestPlan && latestPlan.inputHash === hash && latestPlan.status === "CANDIDATE") {
+    // Same inputs: keep the existing candidate and refresh nothing that could
+    // change its version. (Existing line rows remain the source of truth.)
+    return { plan: latestPlan, summary: summarizePlan(latestPlan) };
+  }
+  if (latestPlan?.status === "RELEASED") {
+    // A released plan whose inputs changed is invalidated and requires a new
+    // owner release. Release its stock reservations so they do not leak.
+    await invalidatePlan(latestPlan.id, "Inputs changed after release (reply, stock, or policy change).");
+  } else if (latestPlan?.status === "CANDIDATE") {
+    await db.sourcingAllocationPlan.update({
+      where: { id: latestPlan.id },
+      data: { status: "SUPERSEDED" },
+    });
+  }
+
+  const version = (latestPlan?.version ?? 0) + 1;
+  const plan = await db.sourcingAllocationPlan.create({
+    data: {
+      enquiryId,
+      version,
+      status: "CANDIDATE",
+      policyVersion: policy.version,
+      currency: "AED",
+      requiredDate,
+      standardTotal: standardTotal,
+      fasterDeadline,
+      fasterTotal: fasterTotal,
+      firstComparableTotal,
+      baselineTotal: standardTotal,
+      quotedReduction,
+      realizedSavings: 0,
+      coverageJson: stringifyJson(coverage),
+      exclusionsJson: stringifyJson(exclusions),
+      linesJson: stringifyJson(allocationLines),
+      suppliersJson: stringifyJson(standard.feasible ? standard.supplierTotals : []),
+      solverJson: stringifyJson({
+        standard: {
+          status: standard.status,
+          total: standardTotal,
+          nodes: standard.nodes,
+          tieBreak: standard.tieBreak,
+          uncoveredLines: standard.uncoveredLines,
+        },
+        faster: faster
+          ? {
+              status: faster.status,
+              total: fasterTotal,
+              nodes: faster.nodes,
+              tieBreak: faster.tieBreak,
+              uncoveredLines: faster.uncoveredLines,
+              lines: faster.feasible ? faster.lines : [],
+            }
+          : null,
+        firstComparable: {
+          status: initial.status,
+          total: firstComparableTotal,
+          nodes: initial.nodes,
+          tieBreak: initial.tieBreak,
+        },
+        fxRates,
+        futureDeadline: fasterDeadline?.toISOString() ?? null,
+        clock: now.toISOString(),
+      }),
+      inputHash: hash,
+      supersedesId: latestPlan?.id ?? null,
+      lines: {
+        create: allocationLines.map((line) => ({
+          enquiryItemId: line.enquiryItemId,
+          lineNo: line.lineNo,
+          requestedQty: line.requestedQty,
+          unit: line.unit,
+          stockQty: line.stockQty,
+          purchaseQty: line.purchaseQty,
+          supplierId: line.supplierId,
+          supplierName: line.supplierName,
+          offerVersionId: line.offerVersionId,
+          unitPrice: line.unitPrice,
+          lineTotal: line.lineTotal,
+          leadTimeDays: line.leadTimeDays,
+          deliveryDate: line.deliveryDate,
+          option: line.option,
+          status: line.status,
+          reason: line.reason,
+        })),
+      },
+    },
+  });
+  if (firstComparableTotal != null) {
+    await db.sourcingBaseline.create({
+      data: {
+        enquiryId,
+        kind: "FIRST_COMPARABLE",
+        total: firstComparableTotal,
+        currency: "AED",
+        evidenceJson: stringifyJson({
+          planId: plan.id,
+          planVersion: version,
+          solverStatus: initial.status,
+          initialOfferVersionIds: [...initialByThreadItem.values()].map((version) => version.id),
+        }),
+      },
+    });
+  }
+  await db.sourcingEvent.create({
+    data: {
+      enquiryId,
+      type: "allocation.computed",
+      payloadJson: stringifyJson({
+        planId: plan.id,
+        version,
+        standardTotal,
+        fasterTotal,
+        firstComparableTotal,
+        quotedReduction,
+        solverStatus: standard.status,
+        coveredLines: coverage.coveredLines,
+        totalLines: coverage.totalLines,
+      }),
+    },
+  });
+  return { plan, summary: summarizePlan(plan) };
+}
+
+function summarizePlan(plan: NonNullable<PlanRow>): AllocationSummary {
+  const solver = parseJson<{
+    standard?: { status?: string; nodes?: number; tieBreak?: string };
+  }>(plan.solverJson, {});
+  return {
+    planId: plan.id,
+    version: plan.version,
+    status: plan.status,
+    currency: plan.currency,
+    standardTotal: plan.standardTotal == null ? null : Number(plan.standardTotal),
+    fasterDeadline: plan.fasterDeadline?.toISOString() ?? null,
+    fasterTotal: plan.fasterTotal == null ? null : Number(plan.fasterTotal),
+    firstComparableTotal: plan.firstComparableTotal == null ? null : Number(plan.firstComparableTotal),
+    quotedReduction: Number(plan.quotedReduction ?? 0),
+    realizedSavings: Number(plan.realizedSavings ?? 0),
+    coverage: parseJson<Record<string, unknown>>(plan.coverageJson, {}),
+    supplierTotals: parseJson<Array<Record<string, unknown>>>(plan.suppliersJson, []),
+    solverStatus: solver.standard?.status ?? "UNKNOWN",
+    nodes: solver.standard?.nodes ?? 0,
+    tieBreak: solver.standard?.tieBreak ?? "",
+    inputHash: plan.inputHash,
+  };
+}
+
+export async function invalidatePlan(planId: string, reason: string): Promise<void> {
+  const plan = await db.sourcingAllocationPlan.findUnique({ where: { id: planId } });
+  if (!plan) return;
+  if (!["RELEASED", "CANDIDATE"].includes(plan.status)) return;
+  await db.sourcingAllocationPlan.update({
+    where: { id: planId },
+    data: { status: "INVALIDATED", invalidatedAt: sourcingNow(), invalidatedReason: reason },
+  });
+  // Release any ACTIVE stock reservations created for this plan.
+  const reservations = await rawDb.stockReservation.findMany({
+    where: { organizationId: plan.organizationId, idempotencyKey: { startsWith: `sourcing:plan:${planId}:` }, status: "ACTIVE" },
+  });
+  for (const reservation of reservations) {
+    const allocations = parseJson<Array<{ locationId: string; quantity: number }>>(reservation.allocationsJson, []);
+    await rawDb.$transaction(async (tx) => {
+      const updated = await tx.stockReservation.updateMany({
+        where: { id: reservation.id, status: "ACTIVE" },
+        data: { status: "RELEASED", releasedAt: sourcingNow(), releaseReason: reason },
+      });
+      if (updated.count === 0) return;
+      for (const allocation of allocations) {
+        await tx.$executeRaw`
+          UPDATE "InventoryStock"
+             SET "quantityReserved" = GREATEST(0, "quantityReserved" - ${allocation.quantity}), "lastUpdatedAt" = "lastUpdatedAt"
+           WHERE "organizationId" = ${plan.organizationId} AND "productId" = ${reservation.productId} AND "locationId" = ${allocation.locationId}
+        `;
+      }
+    });
+  }
+  await db.sourcingEvent.create({
+    data: {
+      enquiryId: plan.enquiryId,
+      type: "allocation.invalidated",
+      payloadJson: stringifyJson({ planId, reason }),
+    },
+  });
+}
+
+export async function releaseAllocationPlan(input: {
+  enquiryId: string;
+  actorLabel: string;
+  actorId?: string | null;
+}): Promise<{
+  released: boolean;
+  planId?: string;
+  version?: number;
+  reason?: string;
+  summary?: AllocationSummary;
+}> {
+  const policy = await getSourcingPolicy();
+  if (!policy) return { released: false, reason: "Sourcing policy not found." };
+  const candidate = await db.sourcingAllocationPlan.findFirst({
+    where: { enquiryId: input.enquiryId },
+    orderBy: { version: "desc" },
+  });
+  if (!candidate) return { released: false, reason: "No allocation plan is available." };
+  if (candidate.status === "RELEASED") {
+    return { released: true, planId: candidate.id, version: candidate.version, summary: summarizePlan(candidate) };
+  }
+  if (candidate.status !== "CANDIDATE") {
+    return { released: false, reason: `Allocation plan is ${candidate.status} and cannot be released.` };
+  }
+  const coverage = parseJson<{ complete?: boolean; uncovered?: Array<{ lineNo: number; reason: string }> }>(
+    candidate.coverageJson,
+    {},
+  );
+  if (!coverage.complete) {
+    const reason =
+      coverage.uncovered && coverage.uncovered.length > 0
+        ? `Allocation plan is not complete: ${coverage.uncovered.length} line(s) are unresolved (e.g. line ${coverage.uncovered[0].lineNo}: ${coverage.uncovered[0].reason}).`
+        : "Allocation plan is not complete; every line must be resolved before release.";
+    await db.sourcingAllocationPlan.update({
+      where: { id: candidate.id },
+      data: { invalidatedAt: sourcingNow(), invalidatedReason: reason },
+    });
+    await db.sourcingEvent.create({
+      data: {
+        enquiryId: input.enquiryId,
+        type: "allocation.release_blocked",
+        payloadJson: stringifyJson({ planId: candidate.id, reason }),
+      },
+    });
+    return { released: false, planId: candidate.id, version: candidate.version, reason };
+  }
+
+  // Enforce hard budget caps only when the owner configured a non-null cap.
+  const total = candidate.standardTotal == null ? null : Number(candidate.standardTotal);
+  if (policy.maxEnquiryExposureAed != null && total != null && total > policy.maxEnquiryExposureAed) {
+    const reason = `Plan total ${total.toFixed(2)} AED exceeds the configured maximum enquiry exposure ${policy.maxEnquiryExposureAed.toFixed(2)} AED.`;
+    await db.sourcingEvent.create({
+      data: { enquiryId: input.enquiryId, type: "allocation.release_blocked", payloadJson: stringifyJson({ planId: candidate.id, reason }) },
+    });
+    return { released: false, planId: candidate.id, version: candidate.version, reason };
+  }
+  const supplierTotals = parseJson<
+    Array<{
+      supplierId: string;
+      supplierName: string;
+      totalMinor: number;
+      subtotalMinor?: number;
+      freightMinor?: number;
+      expressSurchargeMinor?: number;
+    }>
+  >(candidate.suppliersJson, []);
+  if (policy.maxOrderValueAed != null) {
+    for (const supplierTotal of supplierTotals) {
+      const value = fromMinor(supplierTotal.totalMinor);
+      if (value > policy.maxOrderValueAed) {
+        const reason = `Supplier order value ${value.toFixed(2)} AED for ${supplierTotal.supplierName} exceeds the configured maximum order value ${policy.maxOrderValueAed.toFixed(2)} AED.`;
+        await db.sourcingEvent.create({
+          data: { enquiryId: input.enquiryId, type: "allocation.release_blocked", payloadJson: stringifyJson({ planId: candidate.id, reason }) },
+        });
+        return { released: false, planId: candidate.id, version: candidate.version, reason };
+      }
+    }
+  }
+  if (policy.pausedAt) {
+    return { released: false, planId: candidate.id, version: candidate.version, reason: "Sourcing is paused." };
+  }
+
+  const lines = await db.sourcingAllocationLine.findMany({
+    where: { planId: candidate.id },
+    orderBy: { lineNo: "asc" },
+  });
+
+  // Reserve stock atomically for every STOCK line. If stock changed since the
+  // plan was computed, the release is blocked and the plan is invalidated.
+  try {
+    const reserved = await reserveStockForPlan(candidate.id, candidate.organizationId, lines, sourcingNow());
+    if (!reserved.ok) {
+      await db.sourcingAllocationPlan.update({
+        where: { id: candidate.id },
+        data: { status: "INVALIDATED", invalidatedAt: sourcingNow(), invalidatedReason: reserved.reason },
+      });
+      await db.sourcingEvent.create({
+        data: { enquiryId: input.enquiryId, type: "allocation.release_blocked", payloadJson: stringifyJson({ planId: candidate.id, reason: reserved.reason }) },
+      });
+      return { released: false, planId: candidate.id, version: candidate.version, reason: reserved.reason };
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "Stock reservation failed.";
+    await db.sourcingAllocationPlan.update({
+      where: { id: candidate.id },
+      data: { status: "INVALIDATED", invalidatedAt: sourcingNow(), invalidatedReason: reason },
+    });
+    return { released: false, planId: candidate.id, version: candidate.version, reason };
+  }
+
+  try {
+    await linkApprovedOffersForPlan(candidate.id, candidate.enquiryId, lines, supplierTotals);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "Could not link approved offers.";
+    return { released: false, planId: candidate.id, version: candidate.version, reason };
+  }
+
+  const released = await db.sourcingAllocationPlan.update({
+    where: { id: candidate.id },
+    data: { status: "RELEASED", releasedAt: sourcingNow() },
+  });
+  await writeAudit({
+    action: "sourcing_allocation.released",
+    entityType: "SourcingAllocationPlan",
+    entityId: candidate.id,
+    actorId: input.actorId ?? null,
+    actorLabel: input.actorLabel,
+    meta: {
+      enquiryId: input.enquiryId,
+      version: candidate.version,
+      total: candidate.standardTotal?.toString() ?? null,
+      lines: lines.length,
+    },
+  });
+  await db.sourcingEvent.create({
+    data: {
+      enquiryId: input.enquiryId,
+      type: "allocation.released",
+      payloadJson: stringifyJson({
+        planId: candidate.id,
+        version: candidate.version,
+        actor: input.actorLabel,
+        total: candidate.standardTotal?.toString() ?? null,
+      }),
+    },
+  });
+  return { released: true, planId: released.id, version: released.version, summary: summarizePlan(released) };
+}
+
+async function reserveStockForPlan(
+  planId: string,
+  organizationId: string,
+  lines: Array<{
+    id: string;
+    enquiryItemId: string;
+    lineNo: number;
+    stockQty: number;
+    status: string;
+  }>,
+  now: Date,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const stockLines = lines.filter((line) => line.status === "STOCK" && line.stockQty > 0);
+  if (stockLines.length === 0) return { ok: true };
+  const items = await db.enquiryItem.findMany({
+    where: { id: { in: stockLines.map((line) => line.enquiryItemId) } },
+    select: { id: true, lineNo: true, description: true, matchedProductId: true, unit: true, stockIsStale: true },
+  });
+  const itemById = new Map(items.map((item) => [item.id, item]));
+
+  return rawDb.$transaction(async (tx) => {
+    const plannedByStock = new Map<string, number>();
+    const plans: Array<{ line: (typeof stockLines)[number]; productId: string; allocations: Array<{ locationId: string; quantity: number }> }> = [];
+    for (const line of stockLines) {
+      const item = itemById.get(line.enquiryItemId);
+      if (!item?.matchedProductId) {
+        return { ok: false as const, reason: `Line ${line.lineNo} has stock coverage without a matched inventory product.` };
+      }
+      if (item.stockIsStale) {
+        return { ok: false as const, reason: `Line ${line.lineNo} stock is stale and cannot be reserved.` };
+      }
+      const existing = await tx.stockReservation.findUnique({
+        where: { organizationId_idempotencyKey: { organizationId, idempotencyKey: `sourcing:plan:${planId}:${line.enquiryItemId}` } },
+      });
+      if (existing && ["ACTIVE", "COMMITTED"].includes(existing.status)) continue;
+      const rows = await tx.$queryRaw<Array<{ id: string; locationId: string; quantityOnHand: number; quantityReserved: number }>>`
+        SELECT id, "locationId", "quantityOnHand", "quantityReserved"
+          FROM "InventoryStock"
+         WHERE "organizationId" = ${organizationId} AND "productId" = ${item.matchedProductId}
+           AND ("quantityOnHand" - "quantityReserved") > 0
+         ORDER BY id ASC
+         FOR UPDATE
+      `;
+      let remaining = line.stockQty;
+      const allocations: Array<{ locationId: string; quantity: number }> = [];
+      for (const row of rows) {
+        const free = Math.max(0, row.quantityOnHand - row.quantityReserved - (plannedByStock.get(row.id) ?? 0));
+        if (remaining <= 0) break;
+        const take = Math.min(remaining, free);
+        if (take > 0) {
+          allocations.push({ locationId: row.locationId, quantity: take });
+          plannedByStock.set(row.id, (plannedByStock.get(row.id) ?? 0) + take);
+          remaining -= take;
+        }
+      }
+      if (remaining > 1e-9) {
+        return {
+          ok: false as const,
+          reason: `Line ${line.lineNo} stock changed before release: ${remaining} unit(s) are no longer available.`,
+        };
+      }
+      plans.push({ line, productId: item.matchedProductId, allocations });
+    }
+    for (const plan of plans) {
+      const idempotencyKey = `sourcing:plan:${planId}:${plan.line.enquiryItemId}`;
+      await tx.stockReservation.create({
+        data: {
+          organizationId,
+          quotationId: null,
+          quotationItemId: null,
+          enquiryItemId: plan.line.enquiryItemId,
+          productId: plan.productId,
+          quantity: plan.line.stockQty,
+          allocationsJson: stringifyJson(plan.allocations),
+          status: "ACTIVE",
+          idempotencyKey,
+          expiresAt: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000),
+        },
+      });
+      for (const allocation of plan.allocations) {
+        const updated = await tx.$executeRaw`
+          UPDATE "InventoryStock"
+             SET "quantityReserved" = "quantityReserved" + ${allocation.quantity}
+           WHERE "organizationId" = ${organizationId} AND "productId" = ${plan.productId}
+             AND "locationId" = ${allocation.locationId}
+             AND ("quantityOnHand" - "quantityReserved") >= ${allocation.quantity}
+        `;
+        if (Number(updated) !== 1) {
+          throw new Error("Stock changed while reserving; the release was rolled back.");
+        }
+      }
+    }
+    return { ok: true as const };
+  });
+}
+
+/**
+ * Recompute the current inputs and invalidate a released plan when a reply,
+ * stock change or policy change has made it stale. Returns true if invalidated.
+ */
+export async function checkReleasedPlanValidity(enquiryId: string): Promise<{
+  valid: boolean;
+  invalidated: boolean;
+  reason?: string;
+}> {
+  const latest = await db.sourcingAllocationPlan.findFirst({
+    where: { enquiryId },
+    orderBy: { version: "desc" },
+  });
+  if (!latest || latest.status !== "RELEASED") return { valid: false, invalidated: false, reason: "No released plan." };
+  // Recompute without mutating: compare a fresh build's hash by running the
+  // same input calculations. The simplest safe check is to call
+  // computeAllocationCandidate only after snapshotting; but that would decay
+  // invalidated plans. Instead compare offer/stock/policy fingerprints stored
+  // in the plan and re-read current state via a dry-run helper.
+  const staleReason = await releasedPlanStaleReason(latest);
+  if (!staleReason) return { valid: true, invalidated: false };
+  await invalidatePlan(latest.id, staleReason);
+  return { valid: false, invalidated: true, reason: staleReason };
+}
+
+async function linkApprovedOffersForPlan(
+  planId: string,
+  enquiryId: string,
+  lines: Array<{
+    enquiryItemId: string;
+    lineNo: number;
+    requestedQty: number;
+    stockQty: number;
+    purchaseQty: number;
+    supplierId: string | null;
+    offerVersionId: string | null;
+    lineTotal: unknown;
+    option: string;
+    status: string;
+    deliveryDate: Date | null;
+  }>,
+  supplierTotals: Array<{
+    supplierId: string;
+    subtotalMinor?: number;
+    freightMinor?: number;
+    expressSurchargeMinor?: number;
+  }>,
+): Promise<void> {
+  const awarded = lines.filter(
+    (line) => line.status === "AWARDED" && line.offerVersionId && line.supplierId,
+  );
+  if (awarded.length === 0) return;
+  const supplierById = new Map(supplierTotals.map((entry) => [entry.supplierId, entry]));
+  const subtotalBySupplier = new Map<string, number>();
+  for (const line of awarded) {
+    const supplierId = line.supplierId as string;
+    subtotalBySupplier.set(
+      supplierId,
+      (subtotalBySupplier.get(supplierId) ?? 0) + toMinor(line.lineTotal as never),
+    );
+  }
+  const expressRemaining = new Map(
+    supplierTotals.map((entry) => [entry.supplierId, entry.expressSurchargeMinor ?? 0]),
+  );
+  for (const line of awarded) {
+    const offer = await db.supplierOffer.findFirst({
+      where: { sourcingOfferVersionId: line.offerVersionId as string },
+      orderBy: { createdAt: "desc" },
+    });
+    if (!offer) {
+      throw new Error(`No supplier offer exists for awarded line ${line.lineNo}.`);
+    }
+    const supplierId = line.supplierId as string;
+    const supplier = supplierById.get(supplierId);
+    const lineTotalMinor = toMinor(line.lineTotal as never);
+    const supplierSubtotal = subtotalBySupplier.get(supplierId) ?? lineTotalMinor;
+    const freightShare =
+      supplier && supplierSubtotal > 0
+        ? Math.round(((supplier.freightMinor ?? 0) * lineTotalMinor) / supplierSubtotal)
+        : 0;
+    const remainingExpress = expressRemaining.get(supplierId) ?? 0;
+    const expressShare = line.option === "EXPRESS" && remainingExpress > 0 ? remainingExpress : 0;
+    if (expressShare > 0) expressRemaining.set(supplierId, 0);
+    const landedMinor = lineTotalMinor + freightShare + expressShare;
+    const requestedForCost = Math.max(0, line.requestedQty - line.stockQty) || line.purchaseQty || line.requestedQty;
+    await db.supplierOffer.update({
+      where: { id: offer.id },
+      data: {
+        landedCostJson: stringifyJson({
+          landed: {
+            total: fromMinor(landedMinor),
+            effectiveQuantity: line.purchaseQty,
+            requestedQuantity: requestedForCost,
+            complete: true,
+            missing: [],
+          },
+          evaluation: { eligible: true, rankable: true },
+          sourcingPlanId: planId,
+          sourcingEnquiryId: enquiryId,
+        }),
+        procurementQuantity: line.purchaseQty,
+      },
+    });
+    await db.enquiryItem.update({
+      where: { id: line.enquiryItemId },
+      data: { approvedOfferId: offer.id, sourcingStatus: "APPROVED" },
+    });
+  }
+}
+
+async function releasedPlanStaleReason(plan: NonNullable<PlanRow>): Promise<string | null> {
+  const policy = await getSourcingPolicy();
+  if (!policy) return "Sourcing policy was removed.";
+  if (policy.version !== plan.policyVersion) {
+    const solver = parseJson<{ policySnapshot?: { maxNegotiationRounds?: number; allowSurplusPurchases?: boolean } }>(plan.solverJson, {});
+    void solver;
+    // Any policy version change requires re-approval for safety, even when the
+    // change does not alter fields used by the solver.
+    return `Policy changed after release (plan policy v${plan.policyVersion}, current v${policy.version}).`;
+  }
+  const lines = await db.sourcingAllocationLine.findMany({ where: { planId: plan.id } });
+  const offers = await db.sourcingOfferVersion.findMany({
+    where: { enquiryId: plan.enquiryId, status: "VALID" },
+    select: { id: true, enquiryItemId: true, threadId: true, version: true },
+  });
+  for (const line of lines) {
+    if (line.status === "AWARDED" && line.offerVersionId) {
+      const offer = offers.find((entry) => entry.id === line.offerVersionId);
+      if (!offer) return `Awarded offer for line ${line.lineNo} was superseded or withDrawn by a new reply.`;
+    }
+    if (line.status === "STOCK") {
+      const item = await db.enquiryItem.findUnique({
+        where: { id: line.enquiryItemId },
+        select: { matchedProductId: true, stockIsStale: true, quantityFromStock: true },
+      });
+      if (!item || item.stockIsStale || item.quantityFromStock < line.stockQty) {
+        return `Stock for line ${line.lineNo} changed after release.`;
+      }
+    }
+  }
+  return null;
+}
