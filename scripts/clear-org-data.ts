@@ -6,22 +6,95 @@ const orgId = process.env.CLEAR_ORG_ID || process.argv.find((arg) => arg.startsW
 const apply = process.argv.includes("--apply");
 const confirm = process.env.CONFIRM_CLEAR_ORG_DATA === "YES";
 
-type Table = { model: string; table: string; column: string };
+type Table = { model: string; table: string; column: string; selfFks: string[] };
 
-function tablesForOrg(): Table[] {
+function parseSchema() {
   const schema = readFileSync(resolve(process.cwd(), "prisma/schema.prisma"), "utf8");
   const models = [...schema.matchAll(/model (\w+) \{([\s\S]*?)\n\}/g)];
-  const result: Table[] = [];
+  const orgModels = new Set<string>();
+  const parsed: Array<{ model: string; body: string }> = [];
   for (const [, model, body] of models) {
-    if (model === "User" || model === "Organization") continue;
+    parsed.push({ model, body });
+    if (/(^|\n)\s*organizationId\s+\w+/.test(body)) orgModels.add(model);
+  }
+  return { parsed, orgModels };
+}
+
+function tablesForOrg(): Table[] {
+  const { parsed, orgModels } = parseSchema();
+  const result: Table[] = [];
+  for (const { model, body } of parsed) {
+    if (model === "User" || model === "Organization" || !orgModels.has(model)) continue;
     const field = body.match(/(?:^|\n)\s*organizationId\s+(\w+)(?:\s+@map\("([^"]+)"\))?/);
     if (!field) continue;
     const column = field[2] || "organizationId";
     const map = body.match(/@@map\("([^"]+)"\)/);
     const table = map?.[1] || model;
-    result.push({ model, table, column });
+
+    const selfFks: string[] = [];
+    for (const match of body.matchAll(/^\s*(\w+)\s+(\w+)\??\s+@relation\((.*?)\)/gm)) {
+      const type = match[2] || "";
+      const rel = match[3] || "";
+      if (type !== model) continue;
+      const fields = rel.match(/fields:\s*\[([^\]]+)\]/);
+      if (fields) {
+        for (const fk of fields[1].split(",").map((value) => value.trim().replace(/"/g, ""))) {
+          if (fk) selfFks.push(fk);
+        }
+      }
+    }
+
+    result.push({ model, table, column, selfFks: [...new Set(selfFks)] });
   }
   return result;
+}
+
+function deletionOrder(tables: Table[]): Table[] {
+  const byModel = new Map(tables.map((table) => [table.model, table]));
+  const { parsed } = parseSchema();
+  const deps = new Map<string, Set<string>>();
+
+  for (const table of tables) {
+    deps.set(table.model, new Set());
+  }
+
+  for (const { model, body } of parsed) {
+    if (!byModel.has(model)) continue;
+    for (const match of body.matchAll(/^\s*(\w+)\s+(\w+)\??\s+@relation\((.*?)\)/gm)) {
+      const type = match[2] || "";
+      const rel = match[3] || "";
+      if (type === model || !byModel.has(type)) continue;
+      const fields = rel.match(/fields:\s*\[([^\]]+)\]/);
+      if (fields) deps.get(model)?.add(type);
+    }
+  }
+
+  const inDegree = new Map<string, number>();
+  for (const model of byModel.keys()) inDegree.set(model, 0);
+  for (const children of deps.values()) {
+    for (const parent of children) inDegree.set(parent, (inDegree.get(parent) || 0) + 1);
+  }
+
+  const queue = [...byModel.keys()].filter((model) => (inDegree.get(model) || 0) === 0);
+  const ordered: string[] = [];
+  while (queue.length > 0) {
+    const model = queue.shift()!;
+    ordered.push(model);
+    for (const [child, parents] of deps) {
+      if (parents.has(model)) {
+        parents.delete(model);
+        if (parents.size === 0 && !ordered.includes(child) && !queue.includes(child)) {
+          queue.push(child);
+        }
+      }
+    }
+  }
+
+  for (const model of byModel.keys()) {
+    if (!ordered.includes(model)) ordered.push(model);
+  }
+
+  return ordered.map((model) => byModel.get(model)!);
 }
 
 async function main() {
@@ -42,7 +115,7 @@ async function main() {
   }
 
   const prisma = new PrismaClient();
-  const tables = tablesForOrg();
+  const tables = deletionOrder(tablesForOrg());
   console.log(`Organization: ${orgId}`);
   console.log(`Tables with organization data: ${tables.length}`);
   console.log(apply ? "Mode: APPLY" : "Mode: DRY RUN");
@@ -68,15 +141,44 @@ async function main() {
     return;
   }
 
-  await prisma.$transaction(async (tx) => {
-    await tx.$executeRawUnsafe("SET LOCAL session_replication_role = replica;");
+  await prisma.$transaction(
+    async (tx) => {
     for (const item of tables) {
-      await tx.$executeRawUnsafe(
-        `DELETE FROM "${item.table}" WHERE "${item.column}" = $1`,
-        orgId,
-      );
+      if (item.selfFks.length === 0) {
+        await tx.$executeRawUnsafe(
+          `DELETE FROM "${item.table}" WHERE "${item.column}" = $1`,
+          orgId,
+        );
+        continue;
+      }
+
+      let remaining = true;
+      while (remaining) {
+        const condition = item.selfFks
+          .map((fk) => `("${fk}" IS NULL OR "${fk}" NOT IN (SELECT id FROM "${item.table}" WHERE "${item.column}" = $1))`)
+          .join(" AND ");
+        const deleted = await tx.$executeRawUnsafe<number>(
+          `DELETE FROM "${item.table}" WHERE "${item.column}" = $1 AND (${condition})`,
+          orgId,
+        );
+        const left = await tx.$queryRawUnsafe<{ count: bigint }[]>(
+          `SELECT COUNT(*)::bigint AS count FROM "${item.table}" WHERE "${item.column}" = $1`,
+          orgId,
+        );
+        if (Number(left[0]?.count ?? 0) === 0) {
+          remaining = false;
+        } else if (deleted === 0) {
+          await tx.$executeRawUnsafe(
+            `DELETE FROM "${item.table}" WHERE "${item.column}" = $1`,
+            orgId,
+          );
+          remaining = false;
+        }
+      }
     }
-  });
+    },
+    { timeout: 300000 },
+  );
 
   console.log("\nDeletion complete.");
   await prisma.$disconnect();
