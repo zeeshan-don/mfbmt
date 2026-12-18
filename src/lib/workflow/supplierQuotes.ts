@@ -13,7 +13,7 @@ import { activeEmailProvider, sendEmail } from "../email/send";
 import { getWhatsAppCredentials } from "../integrations/whatsapp";
 import { parseFastenerSpec, parseFastenerSpecJson } from "../fasteners/spec";
 import { rfqClarifications } from "../fasteners/requirements";
-import { industrialSpecFromFields, parseIndustrialSpecJson } from "../catalog/industrialSpec";
+import { industrialSpecFromFields, parseIndustrialSpecJson, withoutPackageValveMetadata } from "../catalog/industrialSpec";
 import { getCurrentOrganization } from "../organization";
 import { requireTenantId } from "../tenant";
 import { OFFER_PROVENANCE_LABELS, classifyOfferProvenance, offerSourceFor } from "../procurement/provenance";
@@ -149,7 +149,8 @@ export async function createSupplierQuoteRequest(input: {
   const correlationToken = crypto.randomBytes(8).toString("hex").toUpperCase();
   const organization = await getCurrentOrganization();
   const requestedFastenerSpec = parseFastenerSpecJson(item.fastenerSpecJson);
-  const attributes = parseIndustrialSpecJson(item.industrialSpecJson)?.attributes ?? {};
+  const persistedIndustrial = parseIndustrialSpecJson(item.industrialSpecJson);
+  const attributes = persistedIndustrial ? withoutPackageValveMetadata(persistedIndustrial, item.description).attributes : {};
   const source = parseJson<{ otherSpecs?: Record<string, string> }>(item.extractedJson, {});
   const technicalRequirements = Object.fromEntries(Object.entries({
     endConnection: attributes.endConnection ?? attributes.connection,

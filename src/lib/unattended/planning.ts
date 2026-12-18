@@ -821,12 +821,32 @@ export async function queuePlanAmendments(enquiryId: string, presentation?: RfqP
   }, { maxWait: 15_000, timeout: 60_000 });
 }
 
-async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null, presentation?: RfqPresentation | null) {
+/** Recovery uses only current, already-qualified planner evidence. No discovery, other messages, or previously covered lines. */
+export async function recoverUncoveredRfqLines(input: { enquiryId: string; enquiryItemIds: readonly string[]; presentation?: RfqPresentation | null }) {
+  const requested = [...new Set(input.enquiryItemIds.map((id) => id.trim()))];
+  if (!input.enquiryId.trim() || !requested.length || requested.length > 50 || requested.some((id) => !id)) throw new Error("Select 1-50 exact enquiry lines.");
+  const senderAddress = await mailboxSenderForRole("PROCUREMENT");
+  const staged = await db.$transaction(async (client) => {
+    await lockCommercialEnquiry(client, input.enquiryId);
+    const enquiry = await client.enquiry.findUnique({ where: { id: input.enquiryId }, select: { id: true } });
+    if (!enquiry) throw new Error("Enquiry not found.");
+    const matched = await client.enquiryItem.count({ where: { enquiryId: enquiry.id, retiredAt: null, id: { in: requested } } });
+    if (matched !== requested.length) throw new Error("Every line must be active and belong to this enquiry.");
+    const row = await client.sourcingPolicy.findFirst();
+    const policy = row ? loadPolicy(row) : null;
+    if (!policy || policy.sourcingMode !== "LEGACY_ENQUIRY" || !outreachPermission(policy).allowed) throw new Error("Legacy supplier outreach is not enabled.");
+    return queuePlanAmendmentsLocked(client, enquiry.id, senderAddress, input.presentation, new Set(requested));
+  }, { maxWait: 15_000, timeout: 60_000 });
+  const dispatch = await dispatchPendingForEnquiry(input.enquiryId, { exactRfqMessageIds: staged.messageIds });
+  return { ...staged, dispatch };
+}
+
+async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null, presentation?: RfqPresentation | null, allowedItemIds?: ReadonlySet<string>) {
   const frozen = await client.sourcingOutreachPlan.findFirst({
     where: { enquiryId, status: "FROZEN" },
     orderBy: { version: "desc" },
   });
-  if (!frozen) return { createdMessages: 0, addedLines: 0, removedLines: 0 };
+  if (!frozen) return { createdMessages: 0, addedLines: 0, removedLines: 0, messageIds: [] as string[] };
   const payload = await buildPlanPayload(enquiryId, client);
   const changesBySupplier = new Map<
     string,
@@ -840,6 +860,27 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
     where: { enquiryId },
     include: { lines: true },
   });
+  // Historical reservations include uncertain, failed-safe and removed lines; this operator recovery never retries them.
+  const excludedFromRecovery = new Set(activeThreads.flatMap((thread) => thread.lines.map((line) => line.enquiryItemId)));
+  if (allowedItemIds) {
+    const ids = [...allowedItemIds];
+    const [single, grouped, held] = await Promise.all([
+      client.supplierQuote.findMany({ where: { enquiryItemId: { in: ids } }, select: { enquiryItemId: true } }),
+      client.supplierQuoteItem.findMany({ where: { enquiryItemId: { in: ids } }, select: { enquiryItemId: true } }),
+      client.sourcingMessage.findMany({ where: { enquiryId, kind: { in: ["RFQ_INITIAL", "RFQ_AMENDMENT"] }, status: { in: ["QUEUED", "SENDING", "UNKNOWN", "UNCERTAIN", "FAILED_SAFE"] } }, select: { threadId: true, decisionJson: true } }),
+    ]);
+    for (const quote of [...single, ...grouped]) if (quote.enquiryItemId) excludedFromRecovery.add(quote.enquiryItemId);
+    const candidateLines = await client.enquiryItem.findMany({ where: { enquiryId, id: { in: ids } }, select: { id: true, lineNo: true } });
+    for (const message of held) {
+      const sentLineNumbers = parseJson<{ addedLineNos?: unknown }>(message.decisionJson, {}).addedLineNos;
+      if (Array.isArray(sentLineNumbers) && sentLineNumbers.length && sentLineNumbers.every((n) => Number.isInteger(n))) {
+        for (const line of candidateLines) if (sentLineNumbers.includes(line.lineNo)) excludedFromRecovery.add(line.id);
+      } else if (!activeThreads.some((thread) => thread.id === message.threadId && thread.lines.length > 0)) {
+        throw new Error("An existing RFQ has unresolved delivery and cannot be scoped to specific lines. Reconcile it first.");
+      }
+    }
+  }
+  const canInclude = (line: PlanLineEntry | undefined): line is PlanLineEntry => Boolean(line && line.toSource > 0 && (!allowedItemIds || allowedItemIds.has(line.enquiryItemId) && !excludedFromRecovery.has(line.enquiryItemId)));
   const stockCoveredIds = new Set(payload.lines.filter((line) => line.toSource === 0 && line.fromStock >= line.quantity)
     .map((line) => line.enquiryItemId));
   const retiredIds = new Set((await client.enquiryItem.findMany({
@@ -852,12 +893,12 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
     const wanted = new Map(
       (supplier?.lines ?? [])
         .map((lineRef) => payload.lines.find((line) => line.enquiryItemId === lineRef.enquiryItemId))
-        .filter((line): line is PlanLineEntry => Boolean(line && line.toSource > 0))
+        .filter(canInclude)
         .map((line) => [line.enquiryItemId, line]),
     );
     const active = thread.lines.filter((line) => line.state !== "REMOVED");
     const added = [...wanted.values()].filter((line) => !active.some((existing) => existing.enquiryItemId === line.enquiryItemId));
-    const removed = active
+    const removed = allowedItemIds ? [] : active
       .filter((line) => stockCoveredIds.has(line.enquiryItemId) || retiredIds.has(line.enquiryItemId))
       .map((line) => ({
         enquiryItemId: line.enquiryItemId,
@@ -874,7 +915,7 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
     if (threadBySupplier.has(supplier.supplierId)) continue;
     const lines = supplier.lines
       .map((lineRef) => payload.lines.find((line) => line.enquiryItemId === lineRef.enquiryItemId))
-      .filter((line): line is PlanLineEntry => Boolean(line && line.toSource > 0));
+      .filter(canInclude);
     if (lines.length > 0) changesBySupplier.set(supplier.supplierId, { supplier, added: lines, removed: [] });
   }
 
@@ -885,6 +926,7 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
   const policy = await client.sourcingPolicy.findFirst();
   const now = sourcingNow();
   let createdMessages = 0;
+  const messageIds: string[] = [];
   let addedLines = 0;
   let removedLines = 0;
 
@@ -955,7 +997,8 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
       },
       metadata: { supplierId, added: change.added.length, removed: change.removed.length },
     }, { client, senderAddress });
-    if (!enqueued.created) continue;
+    if (!enqueued.created || !enqueued.message) continue;
+    messageIds.push(enqueued.message.id);
     if (!amendment) {
       await ensureLegacySupplierQuote(client, {
         enquiryId, threadId: thread.id, supplierId, supplierEmail: supplier.supplierEmail,
@@ -1016,7 +1059,7 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
       data: { round },
     });
   }
-  return { createdMessages, addedLines, removedLines };
+  return { createdMessages, addedLines, removedLines, messageIds };
 }
 
 type PreparedCommercialDispatch = {
@@ -1310,7 +1353,7 @@ async function prepareCommercialDispatch(
 
 export async function dispatchPendingForEnquiry(
   enquiryId: string,
-  options: { batchId?: string } = {},
+  options: { batchId?: string; exactRfqMessageIds?: readonly string[] } = {},
 ): Promise<{
   attempted: number;
   sent: number;
@@ -1319,6 +1362,8 @@ export async function dispatchPendingForEnquiry(
   blocked: number;
   skipped: number;
 }> {
+  const restrictedIds = options.exactRfqMessageIds;
+  if (restrictedIds && restrictedIds.length === 0) return { attempted: 0, sent: 0, failedSafe: 0, uncertain: 0, blocked: 0, skipped: 0 };
   const policyRow = await db.sourcingPolicy.findFirst();
   const policy = policyRow ? loadPolicy(policyRow) : null;
   const messages = await db.sourcingMessage.findMany({
@@ -1326,6 +1371,7 @@ export async function dispatchPendingForEnquiry(
       enquiryId,
       status: { in: ["QUEUED", "FAILED_SAFE", "SENDING"] },
       ...(options.batchId ? { batchId: options.batchId } : {}),
+      ...(restrictedIds ? { id: { in: [...restrictedIds] }, kind: { in: ["RFQ_INITIAL", "RFQ_AMENDMENT"] } } : {}),
     },
     orderBy: { createdAt: "asc" },
   });

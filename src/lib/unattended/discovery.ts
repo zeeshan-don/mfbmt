@@ -224,9 +224,10 @@ export type DiscoveredLine = {
   evidenceCount: number;
 };
 
-export async function ensureDiscoveryRecords(enquiryId: string): Promise<void> {
+export async function ensureDiscoveryRecords(enquiryId: string, lineIds?: readonly string[]): Promise<void> {
+  if (lineIds?.length === 0) return;
   const items = await db.enquiryItem.findMany({
-    where: { enquiryId, retiredAt: null },
+    where: { enquiryId, retiredAt: null, ...(lineIds ? { id: { in: [...lineIds] } } : {}) },
     select: { id: true },
   });
   for (const item of items) {
@@ -1056,7 +1057,7 @@ async function discoverForLine(input: {
   return { qualified, evidence: evidenceOut };
 }
 
-export async function discoverEnquiryLines(enquiryId: string, options: { maxItemsOverride?: number } = {}): Promise<{
+export async function discoverEnquiryLines(enquiryId: string, options: { maxItemsOverride?: number; lineIds?: readonly string[] } = {}): Promise<{
   lines: DiscoveredLine[];
   capBound: boolean;
   unprocessed: Array<{ enquiryItemId: string; lineNo: number; reason: string }>;
@@ -1076,27 +1077,35 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
     },
   });
   if (!enquiry) throw new Error("Enquiry not found.");
-  await ensureDiscoveryRecords(enquiryId);
+  // An explicit, empty allowlist is a no-op; never interpret it as all lines.
+  const target = options.lineIds === undefined ? null : new Set(options.lineIds);
 
   // Cancel any pending/queued jobs for lines beyond the hard cap; record exact balance.
   const unprocessed: Array<{ enquiryItemId: string; lineNo: number; reason: string }> = [];
   const cap = Math.max(1, Math.min(options.maxItemsOverride ?? 50, normalizedPolicy.maxItemsPerEnquiry));
   const activeItems = enquiry.items;
-  const withinCap = activeItems.slice(0, cap);
+  // Apply the organization cap to the original enquiry order, not the subset.
+  const withinCap = activeItems.slice(0, cap).filter((item) => target === null || target.has(item.id));
+  await ensureDiscoveryRecords(enquiryId, target === null ? undefined : withinCap.map((item) => item.id));
   for (const item of activeItems.slice(cap)) {
+    if (target !== null && !target.has(item.id)) continue;
     const reason = `Organization hard cap of ${cap} lines per enquiry reached; ${activeItems.length - cap} line(s) are unprocessed.`;
     unprocessed.push({ enquiryItemId: item.id, lineNo: item.lineNo, reason });
+    // The automatic whole-enquiry scan owns hard-cap status mutations.
+    if (target !== null) continue;
     await db.sourcingDiscoveryLine.updateMany({
       where: { enquiryId, enquiryItemId: item.id },
       data: { status: "SKIPPED", resultJson: stringifyJson({ reason, hardCap: cap }), completedAt: now },
     });
   }
+  if (target !== null && withinCap.length === 0) return { lines: [], capBound: unprocessed.length > 0, unprocessed };
   await db.sourcingEvent.create({
     data: {
       enquiryId,
       type: "discovery.started",
       payloadJson: stringifyJson({
         activeLines: activeItems.length,
+        ...(target === null ? {} : { selectedLines: withinCap.length }),
         cap,
         unprocessed: unprocessed.length,
         simulatedClock: now.toISOString(),
