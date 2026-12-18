@@ -129,6 +129,15 @@ function synonymQueries(item: QueryInput): string[] {
 export function buildSearchQueries(item: QueryInput, limit = 4): string[] {
   const core = dedupeWords(`${item.description} ${specWords(item)}`);
   const queries: string[] = [core];
+  const location = (item.location ?? "").trim();
+  if (location) queries.push(dedupeWords(`${core} supplier ${location}`));
+  // Find official stockist category pages that do not publish every size.
+  // This query only discovers a site; downstream matching keeps all original
+  // dimensions and specifications mandatory for an exact product result.
+  if (location && /\bhex(?:agon(?:al)?)?(?:[\s-]*head)?\s+bolts?\b/i.test(item.description)) {
+    const material = item.material || item.fastenerSpec?.material || (/\bstainless steel\b/i.test(item.description) ? "stainless steel" : null);
+    if (material) queries.push(dedupeWords(`${material} hex bolt supplier stockist ${location}`));
+  }
 
   const expanded = expandAbbreviations(core);
   if (expanded !== core) queries.push(dedupeWords(expanded));
@@ -148,8 +157,7 @@ export function buildSearchQueries(item: QueryInput, limit = 4): string[] {
     queries.push(dedupeWords(`${core} ${item.standard}`));
   }
 
-  const location = (item.location ?? "").trim();
-  queries.push(dedupeWords(`${core} supplier${location ? ` ${location}` : ""}`));
+  if (!location) queries.push(dedupeWords(`${core} supplier`));
 
   // Supplier-channel discovery. A product-first query reaches product pages;
   // these reach the businesses that stock the product but describe themselves

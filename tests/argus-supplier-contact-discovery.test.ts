@@ -1,0 +1,140 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const fakeDb = vi.hoisted(() => ({
+  supplier: { findFirst: vi.fn(), updateMany: vi.fn(), create: vi.fn() },
+  supplierContact: { findFirst: vi.fn(), create: vi.fn() },
+}));
+vi.mock("../src/lib/db", () => ({ db: fakeDb }));
+
+import { buildSearchQueries } from "../src/lib/sourcing/queries";
+import { enrichWithPageEvidence, matchSupplierListing, selectSupplierEvidenceTargets } from "../src/lib/sourcing/engine";
+import { setPublicPageFetcherForTests } from "../src/lib/sourcing/pages";
+import * as sharedWork from "../src/lib/sourcing/sharedWork";
+import type { SourcingCandidate } from "../src/lib/sourcing/types";
+import { upsertProspectFromCandidate } from "../src/lib/suppliers/prospects";
+import { parseFastenerSpec } from "../src/lib/fasteners/spec";
+
+const description = "M10 × 30 mm stainless steel hex bolts";
+const spec = parseFastenerSpec({ description });
+const request = { description, fastenerSpec: spec, category: "Industrial Fasteners" };
+function listing(title: string, sourceUrl = "https://parts.example/products/bolts", snippet = ""): SourcingCandidate {
+  return { adapter: "PUBLIC_WEB", title, sourceUrl, snippet, supplierName: new URL(sourceUrl).hostname, retrievedAt: new Date() };
+}
+
+afterEach(() => {
+  setPublicPageFetcherForTests(null);
+  vi.restoreAllMocks();
+  vi.resetAllMocks();
+});
+
+describe("quick supplier evidence", () => {
+  it.each([
+    "M10 x 30 A2 stainless steel eye bolts",
+    "M10 x 30 stainless steel carriage bolts",
+    "M10 x 30 stainless steel cup head bolts",
+    "M10 x 30 stainless steel flanged hex head bolts",
+    "M10 x 30 stainless steel hex flange bolt",
+  ])("rejects the conflicting head style in %s", (title) => {
+    const candidate = listing(title);
+    candidate.evidence = { aiComparison: { recommended: true, confidence: 1 } };
+    const match = matchSupplierListing(request, candidate);
+    expect(match.status).toBe("NO_MATCH");
+    expect(match.mismatches).toEqual([expect.stringMatching(/Bolt head style differs/)]);
+  });
+
+  it("keeps plain compatible products and distinct relevant sites ahead of duplicate and unrelated hits", () => {
+    const exact = listing("M10 x 30 mm stainless steel hex bolts", "https://first.example/plain");
+    const second = listing("Stainless steel fasteners supplier in local market", "https://second.example/fasteners", "Stainless steel hex bolts from this manufacturer");
+    expect(matchSupplierListing(request, exact).status).not.toBe("NO_MATCH");
+    expect(selectSupplierEvidenceTargets([
+      listing("M10 x 30 stainless steel eye bolts", "https://offtopic.example/item"),
+      listing("Hex Bolt Size Guide", "https://magazine.example/guide"),
+      listing("Stainless steel hex bolts M10 x 30", "https://www.amazon.co.uk/product/1"),
+      exact, ...Array.from({ length: 7 }, (_, index) => listing(exact.title, "https://www.first.example/other/" + index)),
+      second,
+    ], request, "local market")).toEqual(expect.arrayContaining([exact, second]));
+    expect(selectSupplierEvidenceTargets([exact, second, listing(exact.title, "https://www.first.example/duplicate")], request, "local market")).toHaveLength(2);
+  });
+
+  it("uses capped exact and local stockist discovery queries, without claiming stock", () => {
+    const queries = buildSearchQueries({ description, fastenerSpec: spec, location: "Test Region" }, 3);
+    expect(queries).toHaveLength(3);
+    expect(queries[0]).toContain("M10 × 30");
+    expect(queries[1]).toMatch(/M10.*30.*supplier Test Region/i);
+    expect(queries[2]).toMatch(/stainless steel hex bolt supplier stockist Test Region/i);
+  });
+
+  it("rejects cached success from a cross-domain product redirect", async () => {
+    const candidate = listing("M10 x 30 mm stainless steel hex bolts");
+    candidate.evidence = { publicContacts: { emails: ["unconfirmed@thirdparty.example"] } };
+    vi.spyOn(sharedWork, "reuseSourcingWork").mockResolvedValueOnce({
+      reused: true,
+      value: {
+        ok: true, text: candidate.title, retrievedAt: new Date().toISOString(),
+        publicContacts: { sourceUrl: "https://thirdparty.example/product", emails: ["other@thirdparty.example"], phones: [], contactLinks: [] },
+      },
+    });
+    await enrichWithPageEvidence([candidate], request, null);
+    expect(candidate.evidence).toMatchObject({ pageFetch: "FAILED" });
+    expect(candidate.evidence?.publicContacts).toBeUndefined();
+    expect(candidate.unitPrice).toBeUndefined();
+  });
+
+  it("extracts business email from the actual same-domain page and ignores external links and redirected contact pages", async () => {
+    const candidate = listing("M10 x 30 mm stainless steel hex bolts");
+    const site = "https://parts.example";
+    const visited: string[] = [];
+    setPublicPageFetcherForTests(async (url) => {
+      visited.push(url);
+      if (url === candidate.sourceUrl) return {
+        ok: true, status: "OK", finalUrl: url, text: candidate.title, html: "",
+        links: ["https://thirdparty.example/contact", site + "/contact", site + "/about"],
+      };
+      if (url === site + "/contact") return {
+        ok: true, status: "OK", finalUrl: "https://thirdparty.example/outside",
+        text: "outside@thirdparty.example", html: "", links: [],
+      };
+      if (url === site + "/about") return {
+        ok: true, status: "OK", finalUrl: url, text: "sales@parts.example",
+        html: '<a href="mailto:sales@parts.example">Enquiries</a>', links: [],
+      };
+      throw new Error("Unexpected provider request");
+    });
+    await enrichWithPageEvidence([candidate], request, null);
+    expect(visited).toEqual([candidate.sourceUrl, site + "/contact", site + "/about"]);
+    expect(candidate.evidence?.publicContacts).toMatchObject({
+      emails: ["sales@parts.example"],
+      emailSourceUrls: { "sales@parts.example": site + "/about" },
+    });
+  });
+});
+
+describe("prospect contact protection", () => {
+  it("keeps a verified primary email intact and records new observed mail as non-primary at the exact URL", async () => {
+    const verified = { id: "verified-supplier", email: "verified@parts.example", phone: null, identityStatus: "VERIFIED", lastVerifiedAt: new Date() };
+    fakeDb.supplier.findFirst.mockResolvedValue(verified);
+    fakeDb.supplierContact.findFirst.mockResolvedValue(null);
+    const candidate = listing(description);
+    const observed = "observed@parts.example";
+    const correctUrl = "https://parts.example/about";
+    candidate.evidence = { publicContacts: {
+      emails: [observed], contactLinks: ["https://parts.example/contact-other"],
+      sourceUrl: candidate.sourceUrl, emailSourceUrls: { [observed]: correctUrl },
+    } };
+    await expect(upsertProspectFromCandidate(candidate, request.category)).resolves.toEqual({ supplierId: verified.id, created: false });
+    expect(fakeDb.supplier.updateMany).not.toHaveBeenCalled();
+    expect(fakeDb.supplierContact.create).toHaveBeenCalledWith({ data: expect.objectContaining({ email: observed, sourceUrl: correctUrl, isPrimary: false }) });
+  });
+
+  it("fills a blank unverified address only behind a write-time verification and blank check", async () => {
+    fakeDb.supplier.findFirst.mockResolvedValue({ id: "prospect", email: null, phone: null, lastVerifiedAt: null, identityStatus: "DOMAIN_OBSERVED" });
+    fakeDb.supplierContact.findFirst.mockResolvedValue(null);
+    const candidate = listing(description);
+    candidate.evidence = { publicContacts: { emails: ["enquiries@parts.example"], sourceUrl: candidate.sourceUrl } };
+    await upsertProspectFromCandidate(candidate, request.category);
+    expect(fakeDb.supplier.updateMany).toHaveBeenCalledWith({
+      where: { id: "prospect", email: null, identityStatus: { notIn: ["VERIFIED", "CONTACT_CONFIRMED"] }, lastVerifiedAt: null },
+      data: { email: "enquiries@parts.example" },
+    });
+  });
+});

@@ -25,7 +25,7 @@ import type { AdapterContext, CoverageEntry, SourcingCandidate } from "./types";
 import { getOrgLimits } from "../limits";
 import { PAGE_TTL_MS, reuseSourcingWork, supplierResourceKey } from "./sharedWork";
 import { productDiscoveryDescription } from "./productSearch";
-import { extractPublicContacts } from "./contacts";
+import { extractPublicContacts, normalizeDomain } from "./contacts";
 import { upsertProspectsAndDraftRfqs } from "../suppliers/prospects";
 import { compareSourcedSuppliers } from "./aiCompare";
 import { writeAudit } from "../audit";
@@ -38,6 +38,69 @@ import {
 } from "./classification";
 
 const PAGE_FETCH_LIMIT = 5;
+
+function boltHeadStyle(value: string): string | null {
+  const title = value.toLowerCase();
+  if (/\beye[\s-]*bolts?\b/.test(title)) return "eye";
+  if (/\b(?:carriage|coach|cup[\s-]*head|square[\s-]*head|dome[\s-]*head)\s+(?:bolt|screw)s?\b/.test(title)) return "carriage or square head";
+  if (/\bflang(?:e|ed)\b.{0,36}\b(?:bolt|screw)s?\b|\b(?:bolt|screw)s?\b.{0,36}\bflang(?:e|ed)\b/.test(title)) return "flanged";
+  if (/\bhex(?:agon(?:al)?)?(?:[\s-]*head)?\s+(?:cap\s+)?(?:bolt|screw)s?\b/.test(title)) return "plain hex";
+  return null;
+}
+
+type SupplierRequestSpec = Parameters<typeof matchProduct>[0];
+type MatchOptions = Parameters<typeof matchProduct>[2];
+
+export function matchSupplierListing(
+  request: SupplierRequestSpec,
+  candidate: SourcingCandidate,
+  options?: MatchOptions,
+  specs = candidateSpecs(candidate, request.category),
+): ReturnType<typeof matchProduct> {
+  const requestedHead = boltHeadStyle(request.description);
+  const offeredHead = boltHeadStyle(candidate.title);
+  if (requestedHead && offeredHead && requestedHead !== offeredHead) {
+    return {
+      status: "NO_MATCH", score: 0, reasons: [], missing: [], usedEquivalence: false,
+      mismatches: ["Bolt head style differs: requested " + requestedHead + ", listing states " + offeredHead + "."],
+    };
+  }
+  return matchProduct(request, specs, options);
+}
+
+/** Keep page fetch cost fixed; use the slots for distinct relevant supplier sites. */
+export function selectSupplierEvidenceTargets(
+  candidates: SourcingCandidate[],
+  request: SupplierRequestSpec,
+  location?: string | null,
+): SourcingCandidate[] {
+  const region = location?.trim().toLowerCase();
+  const requestedHead = boltHeadStyle(request.description);
+  const ranked = candidates.flatMap((candidate, index) => {
+    const domain = normalizeDomain(candidate.sourceUrl);
+    if (!domain || candidate.adapter !== "PUBLIC_WEB" || directoryHostOf(candidate.sourceUrl)) return [];
+    const match = matchSupplierListing(request, candidate);
+    const title = candidate.title.toLowerCase();
+    const description = (candidate.title + " " + (candidate.snippet ?? "")).toLowerCase();
+    if (/vocab|\.txt(?:$|\?)/i.test(candidate.sourceUrl ?? "") || /\b(?:magazine|wiki|size guide|blog post|forum)\b/.test(title)) return [];
+    // A legitimate family/capability page may carry no exact dimensions. It
+    // may be fetched as evidence, but never promoted in the match decision.
+    const businessCapability = requestedHead === "plain hex" &&
+      !boltHeadStyle(candidate.title) && /\b(?:fasteners?|supplier|stockist|distributor)\b/.test(title) &&
+      boltHeadStyle(candidate.snippet ?? "") === "plain hex" && /\bstainless\b/.test(description);
+    if (match.status === "NO_MATCH" && !businessCapability) return [];
+    const technical = match.status === "EXACT" ? 8 : match.status === "EQUIVALENT" ? 7 : match.status === "POSSIBLE" ? 5 : 2;
+    const supplier = /\b(?:supplier|manufacturer|stockist|distributor|fasteners?)\b/.test(description) ? 3 : 0;
+    const local = region && description.includes(region) ? 4 : 0;
+    return [{ candidate, domain, index, score: technical + supplier + local + (businessCapability ? 2 : 0) }];
+  }).sort((a, b) => b.score - a.score || a.index - b.index);
+  const seen = new Set<string>();
+  return ranked.filter(({ domain }) => {
+    if (seen.has(domain)) return false;
+    seen.add(domain);
+    return true;
+  }).slice(0, PAGE_FETCH_LIMIT).map(({ candidate }) => candidate);
+}
 
 export function candidateSpecs(candidate: SourcingCandidate, category: string | null | undefined) {
   const stored = parseJson<Record<string, unknown>>(
@@ -80,12 +143,8 @@ export function candidateSpecs(candidate: SourcingCandidate, category: string | 
   };
 }
 
-async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<SourcingCandidate[]> {
-  // Directory/marketplace listing pages are not fetched: they are frequently
-  // blocked, and the listing itself is already the evidence.
-  const targets = candidates
-    .filter((c) => c.sourceUrl && c.adapter === "PUBLIC_WEB" && !directoryHostOf(c.sourceUrl))
-    .slice(0, PAGE_FETCH_LIMIT);
+export async function enrichWithPageEvidence(candidates: SourcingCandidate[], request: SupplierRequestSpec, location: string | null): Promise<SourcingCandidate[]> {
+  const targets = selectSupplierEvidenceTargets(candidates, request, location);
   // Fetch the candidate product pages in parallel (bounded) instead of one at a
   // time. Each page is independent, so this removes the dominant wall-clock cost
   // of enrichWithPageEvidence for multi-item runs.
@@ -101,6 +160,9 @@ async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<
       async () => {
         const fetched = await fetchPublicPage(url);
         if (!fetched.ok) return fetched;
+        if (normalizeDomain(fetched.finalUrl) !== normalizeDomain(url)) {
+          return { ok: false as const, text: "" as const, status: "FAILED" as const, note: "Product page redirected to another supplier domain." };
+        }
         return {
           ok: true as const,
           text: fetched.text.slice(0, 8_000),
@@ -117,6 +179,13 @@ async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<
     );
     if (!page.ok) {
       candidate.evidence = { ...(candidate.evidence ?? {}), pageFetch: page.status, pageNote: page.note };
+      return;
+    }
+    // Re-check cached snapshots made before redirect-domain validation. Neither
+    // contact nor pricing evidence from an unrelated destination is trusted.
+    if (!page.publicContacts?.sourceUrl || normalizeDomain(page.publicContacts.sourceUrl) !== normalizeDomain(url)) {
+      const { publicContacts: _discardedContacts, ...prior } = candidate.evidence ?? {};
+      candidate.evidence = { ...prior, pageFetch: "FAILED", pageNote: "Cached product evidence is outside the supplier domain." };
       return;
     }
     // Many supplier product pages publish their price only in JSON-LD, Open
@@ -137,11 +206,13 @@ async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<
     // follow a small number of those links so the supplier is not recorded
     // without a reachable contact.
     let publicContacts = page.publicContacts;
+    const emailSourceUrls = new Map(publicContacts.emails.map((email) => [email, publicContacts.sourceUrl]));
     if ((publicContacts.emails.length === 0 || publicContacts.phones.length === 0) && publicContacts.contactLinks.length > 0) {
-      for (const link of publicContacts.contactLinks.slice(0, 2)) {
+      for (const link of publicContacts.contactLinks.filter((url) => normalizeDomain(url) === normalizeDomain(publicContacts.sourceUrl)).slice(0, 2)) {
         const contactPage = await fetchPublicPage(link);
-        if (!contactPage.ok) continue;
+        if (!contactPage.ok || normalizeDomain(contactPage.finalUrl) !== normalizeDomain(publicContacts.sourceUrl)) continue;
         const extra = extractPublicContacts(contactPage.text, contactPage.finalUrl, contactPage.links, contactPage.html);
+        for (const email of extra.emails) if (!emailSourceUrls.has(email)) emailSourceUrls.set(email, extra.sourceUrl);
         publicContacts = {
           emails: [...new Set([...publicContacts.emails, ...extra.emails])].slice(0, 12),
           phones: [...new Set([...publicContacts.phones, ...extra.phones])].slice(0, 12),
@@ -157,7 +228,7 @@ async function enrichWithPageEvidence(candidates: SourcingCandidate[]): Promise<
       specifications: specs,
       pageFetch: "OK",
       pageExcerpt: page.text.slice(0, 600),
-      publicContacts,
+      publicContacts: { ...publicContacts, emailSourceUrls: Object.fromEntries(emailSourceUrls) },
       pageRetrievedAt: page.retrievedAt,
       pageReused: reused,
     };
@@ -276,6 +347,7 @@ export async function runSourcingForItem(enquiryItemId: string, options: { disco
       brand: item.brand,
     },
     fetchPages: true,
+    country: /^[A-Z]{2}$/.test(organization?.country ?? "") ? organization?.country : null,
     searchCacheTtlDays: limits.searchCacheTtlDays,
   };
 
@@ -348,7 +420,20 @@ export async function runSourcingForItem(enquiryItemId: string, options: { disco
     }
   }
 
-  candidates = await enrichWithPageEvidence(candidates);
+  const requestSpec = {
+    description: item.description,
+    category: item.category,
+    brand: item.brand,
+    size: item.size,
+    material: item.material,
+    grade: item.grade,
+    pressureRating: item.pressureRating,
+    schedule: item.schedule,
+    standard: item.standard,
+    fastenerSpec: parseFastenerSpecJson(item.fastenerSpecJson),
+    industrialSpec: parseIndustrialSpecJson(item.industrialSpecJson),
+  };
+  candidates = await enrichWithPageEvidence(candidates, requestSpec, location);
 
   // AI comparison of the fetched websites. It only judges evidence already
   // present and never invents prices, stock or lead times. When AI is not
@@ -400,20 +485,6 @@ export async function runSourcingForItem(enquiryItemId: string, options: { disco
     select: { requestedMaterial: true, offeredMaterial: true, requestedGrade: true, offeredGrade: true, reason: true },
   });
 
-  const requestSpec = {
-    description: item.description,
-    category: item.category,
-    brand: item.brand,
-    size: item.size,
-    material: item.material,
-    grade: item.grade,
-    pressureRating: item.pressureRating,
-    schedule: item.schedule,
-    standard: item.standard,
-    fastenerSpec: parseFastenerSpecJson(item.fastenerSpecJson),
-    industrialSpec: parseIndustrialSpecJson(item.industrialSpecJson),
-  };
-
   // Cached or stale results can reference a supplier that has since been
   // deleted (or belongs to another tenant). Keep the listing, but drop the
   // invalid foreign key instead of failing the whole sourcing run.
@@ -441,7 +512,7 @@ export async function runSourcingForItem(enquiryItemId: string, options: { disco
   // evidence; unrelated web pages are listings, not suppliers.
   const evaluated = uniqueCandidates.map((candidate) => {
     const specs = candidateSpecs(candidate, item.category);
-    const match = matchProduct(requestSpec, specs, { strictStandard: Boolean(item.standard), equivalences });
+    const match = matchSupplierListing(requestSpec, candidate, { strictStandard: Boolean(item.standard), equivalences }, specs);
     return { candidate, specs, match };
   });
 

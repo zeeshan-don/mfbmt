@@ -196,9 +196,10 @@ function specParts(item: SupplierRfqItem, description: string): string[] {
 
 function clarificationLabels(item: SupplierRfqItem): string[] {
   const labels = (item.missingFields ?? [])
-    .map((label) => label.trim())
-    .filter((label) => label.length > 0 && !/^quantity$/i.test(label));
-  return [...new Set(labels.map((label) => label.toLowerCase()))];
+    .map((label) => label.trim().replace(/\s+/g, " ")
+      .replace(/^please confirm the\b\s*/i, "").replace(/[.!?]+$/, "").trim().toLowerCase())
+    .filter((label) => label.length > 0 && label !== "quantity");
+  return [...new Set(labels)];
 }
 
 function itemKey(item: SupplierRfqItem, description: string, parts: string[]): string {

@@ -2,6 +2,7 @@ import { db } from "../db";
 import { stringifyJson } from "../json";
 import type { SourcingCandidate } from "../sourcing/types";
 import { normalizeDomain } from "../sourcing/contacts";
+import { directoryHostOf } from "../sourcing/classification";
 import { writeAudit } from "../audit";
 import { createDraftSupplierQuoteRequest, sendSupplierQuoteRequest } from "../workflow/supplierQuotes";
 import { getOrgLimits } from "../limits";
@@ -21,12 +22,19 @@ type EvidenceContacts = {
   phones?: string[];
   contactLinks?: string[];
   sourceUrl?: string;
+  emailSourceUrls?: Record<string, string>;
 };
 
 function contactsFromEvidence(candidate: SourcingCandidate): EvidenceContacts {
   const raw = candidate.evidence?.publicContacts;
   if (!raw || typeof raw !== "object") return {};
   const record = raw as Record<string, unknown>;
+  const emailSourceUrls = typeof record.emailSourceUrls === "object" && record.emailSourceUrls
+    ? Object.fromEntries(Object.entries(record.emailSourceUrls).filter(
+        (entry): entry is [string, string] => typeof entry[1] === "string" &&
+          /^https?:\/\//i.test(entry[1]) && normalizeDomain(entry[1]) === normalizeDomain(candidate.sourceUrl),
+      ))
+    : undefined;
   return {
     emails: Array.isArray(record.emails) ? record.emails.filter((value): value is string => typeof value === "string") : [],
     phones: Array.isArray(record.phones) ? record.phones.filter((value): value is string => typeof value === "string") : [],
@@ -34,6 +42,7 @@ function contactsFromEvidence(candidate: SourcingCandidate): EvidenceContacts {
       ? record.contactLinks.filter((value): value is string => typeof value === "string")
       : [],
     sourceUrl: typeof record.sourceUrl === "string" ? record.sourceUrl : candidate.sourceUrl ?? undefined,
+    emailSourceUrls,
   };
 }
 
@@ -47,22 +56,27 @@ export async function upsertProspectFromCandidate(
 ): Promise<{ supplierId: string; created: boolean } | null> {
   if (!candidate.sourceUrl) return null;
   const domain = normalizeDomain(candidate.sourceUrl);
-  if (!domain) return null;
+  if (!domain || (candidate.adapter === "PUBLIC_WEB" && directoryHostOf(candidate.sourceUrl))) return null;
 
   const existing = await db.supplier.findFirst({
     where: { domain },
-    select: { id: true },
+    select: { id: true, email: true, phone: true, identityStatus: true, lastVerifiedAt: true },
   });
   const publicContacts = contactsFromEvidence(candidate);
   if (existing) {
     if (publicContacts.emails?.length || publicContacts.phones?.length) {
-      await db.supplier.update({
-        where: { id: existing.id },
-        data: {
-          email: publicContacts.emails?.[0] ?? undefined,
-          phone: publicContacts.phones?.[0] ?? undefined,
-          lastVerifiedAt: null,
-        },
+      // A scraped address must never inherit existing verification. Fill only
+      // a blank, unverified slot, using a write-time predicate to handle a
+      // concurrent verification or contact edit. Alternatives stay non-primary.
+      const unverified = { id: existing.id, identityStatus: { notIn: ["VERIFIED", "CONTACT_CONFIRMED"] }, lastVerifiedAt: null };
+      const mayFillBlank = !existing.lastVerifiedAt && !["VERIFIED", "CONTACT_CONFIRMED"].includes(existing.identityStatus);
+      if (mayFillBlank && !existing.email && publicContacts.emails?.[0]) await db.supplier.updateMany({
+        where: { ...unverified, email: null },
+        data: { email: publicContacts.emails[0] },
+      });
+      if (mayFillBlank && !existing.phone && publicContacts.phones?.[0]) await db.supplier.updateMany({
+        where: { ...unverified, phone: null },
+        data: { phone: publicContacts.phones[0] },
       });
       await addContacts(existing.id, candidate, publicContacts);
     }
@@ -103,7 +117,7 @@ export async function upsertProspectFromCandidate(
 }
 
 async function addContacts(supplierId: string, candidate: SourcingCandidate, contacts: EvidenceContacts): Promise<void> {
-  const sourceUrl = contacts.contactLinks?.[0] ?? candidate.sourceUrl ?? null;
+  const sourceUrl = contacts.sourceUrl ?? candidate.sourceUrl ?? null;
   const retrievedAt = candidate.retrievedAt;
   if (contacts.emails?.length) {
     for (const email of contacts.emails.slice(0, 3)) {
@@ -114,7 +128,7 @@ async function addContacts(supplierId: string, candidate: SourcingCandidate, con
             supplierId,
             name: "Public contact",
             email,
-            sourceUrl,
+            sourceUrl: contacts.emailSourceUrls?.[email] ?? sourceUrl,
             retrievedAt,
             isPrimary: false,
           },
@@ -156,7 +170,16 @@ export async function upsertProspectsAndDraftRfqs(
   // gate and contact checks still apply to every draft.
   const limits = await getOrgLimits();
   const draftLimit = Math.max(0, Math.min(20, limits.maxDraftRfqsPerItem));
-  for (const candidate of candidates.slice(0, 20)) {
+  // Contact-enriched candidates should not sit behind raw listing duplicates.
+  const sorted = [...candidates].sort((a, b) =>
+    Number(Boolean(contactsFromEvidence(b).emails?.length)) - Number(Boolean(contactsFromEvidence(a).emails?.length)));
+  const seenDomains = new Set<string>();
+  for (const candidate of sorted.filter((candidate) => {
+    const domain = normalizeDomain(candidate.sourceUrl);
+    if (!domain || (candidate.adapter === "PUBLIC_WEB" && directoryHostOf(candidate.sourceUrl)) || seenDomains.has(domain)) return false;
+    seenDomains.add(domain);
+    return true;
+  }).slice(0, 20)) {
     try {
       const result = await upsertProspectFromCandidate(candidate, item.category);
       if (!result) continue;

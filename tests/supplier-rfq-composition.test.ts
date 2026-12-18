@@ -75,6 +75,18 @@ describe("supplier-facing RFQ composition", () => {
     expect(draft.body).toMatch(/please confirm the grade/i);
   });
 
+  it("normalizes and deduplicates existing clarification sentences and bare labels", () => {
+    const draft = compose([
+      { ...elbow, missingFields: ["Material", " Please confirm the material. ", "Please confirm the quantity."] },
+      { ...elbow, missingFields: ["Please confirm the Material.", "Please confirm the property class.", "PROPERTY  CLASS"] },
+    ]);
+    expect(draft.items).toHaveLength(1);
+    expect(draft.items[0].clarifications).toEqual(["Please confirm the material.", "Please confirm the property class."]);
+    expect(draft.body.match(/Please confirm the material\./g)).toHaveLength(1);
+    expect(draft.body.match(/Please confirm the property class\./g)).toHaveLength(1);
+    expect(draft.body).not.toMatch(/please confirm the please confirm|please confirm the quantity/i);
+  });
+
   it("keeps multiple legitimate product lines and separate quantities", () => {
     const draft = compose([
       elbow,
