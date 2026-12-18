@@ -1,3 +1,5 @@
+import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
+import { compareOutreachCandidates, hasOfficialOutreachContact, normalizeOutreachEmail, shortlistOutreach, supplierOutreachAddress, type OutreachCandidate, type PriorOutreachSlot } from "./outreachShortlist";
 import { rfqLineDescription } from "./rfqSpecs";
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
@@ -72,172 +74,257 @@ function loadPolicy(row: NonNullable<Awaited<ReturnType<typeof db.sourcingPolicy
   } as unknown as SourcingPolicyRecord;
 }
 
-export async function buildPlanPayload(enquiryId: string): Promise<PlanPayload> {
-  const policyRow = await db.sourcingPolicy.findFirst();
+type RankedSupplier = OutreachCandidate & { supplierName: string; vendorType: string; sources: string[] };
+type CapabilityEvidence = {
+  capabilityText?: string;
+  compoundConfirmed?: boolean;
+  sourceUrl?: string | null;
+  contactProvenance?: Parameters<typeof hasOfficialOutreachContact>[0]["contact"];
+};
+
+function normalizedDescription(description: string): string {
+  return description.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function confirmedSpecifications(item: { material?: string | null; grade?: string | null; size?: string | null; standard?: string | null; pressureRating?: string | null }, capability: string): number {
+  const tokens = (value: string) => " " + normalizeIndustrialSearchEvidence(value).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim() + " ";
+  const offered = tokens(capability);
+  const explicit = (value?: string | null) => Boolean(value && tokens(value).trim() && offered.includes(tokens(value)));
+  const materialMatch = explicit(item.material) || compareSupplierSpecificationRoles(item, {}, capability).materialEvidenceConfirmed;
+  return Number(materialMatch) + [item.grade, item.size, item.standard, item.pressureRating].filter(explicit).length;
+}
+
+export async function buildPlanPayload(enquiryId: string, client: Prisma.TransactionClient = db): Promise<PlanPayload> {
+  const policyRow = await client.sourcingPolicy.findFirst();
   if (!policyRow) throw new Error("Sourcing policy not found.");
   const policy = loadPolicy(policyRow);
   const now = sourcingNow();
-  const enquiry = await db.enquiry.findUnique({
+  const enquiry = await client.enquiry.findUnique({
     where: { id: enquiryId },
     include: {
       items: { where: { retiredAt: null }, orderBy: [{ lineNo: "asc" }, { id: "asc" }] },
     },
   });
   if (!enquiry) throw new Error("Enquiry not found.");
-  const discoveryRows = await db.sourcingDiscoveryLine.findMany({ where: { enquiryId } });
-  const discoveryByItem = new Map(discoveryRows.map((row) => [row.enquiryItemId, row]));
+  const [discoveryRows, evidenceRows, activeThreads, excludedRows] = await Promise.all([
+    client.sourcingDiscoveryLine.findMany({ where: { enquiryId } }),
+    client.sourcingCandidateEvidence.findMany({ where: { enquiryId, qualified: true, supplierId: { not: null } } }),
+    client.supplierThread.findMany({ where: { enquiryId }, include: { lines: true }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] }),
+    client.excludedContact.findMany({ select: { identifier: true } }),
+  ]);
+  const results = new Map(discoveryRows.map((row) => [row.enquiryItemId, parseJson<Record<string, unknown>>(row.resultJson, {})]));
+  const evidenceFor = new Map<string, typeof evidenceRows>();
+  for (const row of evidenceRows) {
+    const key = [row.enquiryItemId, row.supplierId].join(":");
+    const group = evidenceFor.get(key) ?? [];
+    group.push(row);
+    evidenceFor.set(key, group);
+  }
   const suppliers = new Map<string, PlanSupplierEntry>();
   const lines: PlanLineEntry[] = [];
   const uncovered: PlanPayload["uncovered"] = [];
   const unprocessed: PlanPayload["unprocessed"] = [];
-  const contactEmailToSuppliers = new Map<string, string[]>();
-
-  const activeCount = enquiry.items.length;
   const cap = Math.max(1, Math.min(50, policy.maxItemsPerEnquiry));
-  if (activeCount > cap) {
-    for (const item of enquiry.items.slice(cap)) {
-      unprocessed.push({
-        enquiryItemId: item.id,
-        lineNo: item.lineNo,
-        reason: `Organization hard cap of ${cap} lines per enquiry reached.`,
-      });
-      uncovered.push({
-        enquiryItemId: item.id,
-        lineNo: item.lineNo,
-        description: item.description,
-        reason: `Unprocessed: organization hard cap of ${cap} lines per enquiry reached.`,
-      });
+  const configuredContactLimit = parseJson<{ maxContactsPerLine?: number }>(policy.escalationJson ?? "{}", {}).maxContactsPerLine;
+  for (const item of enquiry.items.slice(cap)) {
+    const reason = `Organization hard cap of ${cap} lines per enquiry reached.`;
+    unprocessed.push({ enquiryItemId: item.id, lineNo: item.lineNo, reason });
+    uncovered.push({ enquiryItemId: item.id, lineNo: item.lineNo, description: item.description, reason: "Unprocessed: " + reason });
+  }
+
+  const itemCandidates = new Map(enquiry.items.slice(0, cap).map((item) => {
+    const result = results.get(item.id) ?? {};
+    const candidates = result.action === "DISCOVER" && Array.isArray(result.qualified)
+      ? result.qualified.filter((candidate): candidate is Record<string, unknown> =>
+        Boolean(candidate && typeof candidate === "object" && typeof candidate.supplierId === "string"))
+      : [];
+    return [item.id, candidates];
+  }));
+  const supplierIds = [...new Set([...activeThreads.map((thread) => thread.supplierId), ...[...itemCandidates.values()].flat().map((candidate) => String(candidate.supplierId))])];
+  const priorEvidenceSupplierIds = [...new Set(evidenceRows.filter((e) => e.source === "PRIOR_QUOTE" && e.supplierId != null).map((e) => e.supplierId!))];
+  const [supplierRows, priorReplies] = await Promise.all([
+    client.supplier.findMany({
+      where: { id: { in: supplierIds } },
+      select: {
+        id: true, name: true, email: true, domain: true, website: true, status: true, identityStatus: true,
+        isDemo: true, notes: true, doNotContact: true, bouncedAt: true,
+        contacts: { select: { email: true }, orderBy: [{ isPrimary: "desc" }, { id: "asc" }] },
+      },
+    }),
+    // Existing REQUESTED/SENT quote rows are copies of our RFQs, not supplier track record.
+    client.supplierQuoteItem.findMany({
+      where: { unitPrice: { gt: 0 }, quote: { supplierId: { in: priorEvidenceSupplierIds }, status: "RESPONDED" } },
+      select: { description: true, quote: { select: { supplierId: true, enquiryId: true } } },
+    }),
+  ]);
+  const priorCapabilities = new Set(priorReplies.filter((row) => row.quote.enquiryId !== enquiryId)
+    .map((row) => row.quote.supplierId + ":" + normalizedDescription(row.description)));
+  const supplierById = new Map(supplierRows.map((row) => [row.id, row]));
+  const excluded = new Set(excludedRows.map((row) => row.identifier.trim().toLowerCase()));
+  const threadBySupplier = new Map(activeThreads.map((thread) => [thread.supplierId, thread]));
+  const canonicalByEmail = new Map<string, string>();
+  const reservedByLine = new Map<string, PriorOutreachSlot[]>();
+  for (const thread of activeThreads) {
+    const email = normalizeOutreachEmail(thread.supplierEmail);
+    if (!email) continue;
+    if (!canonicalByEmail.has(email)) canonicalByEmail.set(email, thread.supplierId);
+    for (const line of thread.lines) {
+      const reserved = reservedByLine.get(line.enquiryItemId) ?? [];
+      // Keep the slot retrospectively, even if a line was removed or a send became uncertain.
+      reserved.push({ supplierId: thread.supplierId, email, active: line.state !== "REMOVED" });
+      reservedByLine.set(line.enquiryItemId, reserved);
     }
+  }
+  const bestByEmail = new Map<string, RankedSupplier>();
+  const recognizedAliases = new Map<string, Set<string>>();
+  const rankedByItem = new Map<string, RankedSupplier[]>();
+  for (const item of enquiry.items.slice(0, cap)) {
+    const itemId = item.id;
+    const candidates = itemCandidates.get(itemId) ?? [];
+    const ranked: RankedSupplier[] = [];
+    for (const candidate of candidates) {
+      const row = supplierById.get(String(candidate.supplierId));
+      if (!row || !["ACTIVE", "UNVERIFIED"].includes(row.status) || row.doNotContact || row.bouncedAt || row.isDemo ||
+        /sample|test only|do not use/i.test(row.name + " " + (row.notes ?? ""))) continue;
+      const email = normalizeOutreachEmail(candidate.supplierEmail);
+      if (!email || email !== supplierOutreachAddress(row.email, row.contacts) ||
+        [row.email, ...row.contacts.map((contact) => contact.email)].some((address) => excluded.has(address?.trim().toLowerCase() ?? ""))) continue;
+      const previous = threadBySupplier.get(row.id);
+      if (previous && (normalizeOutreachEmail(previous.supplierEmail) !== email || ["CLOSED", "DECLINED"].includes(previous.status))) continue;
+
+      const evidence = (evidenceFor.get(itemId + ":" + row.id) ?? []).map((entry) => ({
+        ...entry, details: parseJson<CapabilityEvidence>(entry.evidenceJson, {}),
+      }));
+      const isOwnedCatalog = (entry: typeof evidence[number]) => entry.source === "INTERNAL_CATALOG";
+      const isComparableRfq = (entry: typeof evidence[number]) => entry.source === "PRIOR_QUOTE" &&
+        typeof entry.details.capabilityText === "string" &&
+        priorCapabilities.has(row.id + ":" + normalizedDescription(entry.details.capabilityText));
+      const verifiedIdentity = row.identityStatus === "VERIFIED";
+      const isManualEvidence = (entry: typeof evidence[number]) => verifiedIdentity && entry.source === "MANUAL_EVIDENCE";
+      const isOfficialSite = (entry: typeof evidence[number]) =>
+        entry.source === "SEARCH" && Boolean(entry.details.capabilityText) &&
+        now.getTime() - entry.createdAt.getTime() < 48 * 60 * 60 * 1000 &&
+        hasOfficialOutreachContact({
+          supplierWebsite: row.website, supplierDomain: row.domain, email,
+          capabilityUrl: entry.details.sourceUrl, contact: entry.details.contactProvenance,
+        });
+      const vetted = evidence.filter((entry) => isOwnedCatalog(entry) || isComparableRfq(entry) || isManualEvidence(entry) || isOfficialSite(entry));
+      if (!vetted.length) continue;
+      const ownedCatalog = vetted.some(isOwnedCatalog);
+      const respondedToComparableRfq = vetted.some(isComparableRfq);
+      const officialSite = vetted.some(isOfficialSite);
+
+      const entry: RankedSupplier = {
+        supplierId: row.id,
+        supplierName: row.name,
+        email,
+        vendorType: verifiedIdentity && row.status === "ACTIVE" ? "APPROVED" : "PROSPECT",
+        specificCapability: vetted.some((e) => e.details.compoundConfirmed === true),
+        confirmedSpecCount: Math.max(0, ...vetted.map((e) => confirmedSpecifications(item, e.details.capabilityText ?? ""))),
+        ownedCatalog, officialSite, verifiedIdentity, respondedToComparableRfq,
+        relevanceScore: Number.isFinite(candidate.score) ? Number(candidate.score) : 0,
+        sources: [...new Set(vetted.map((e) => e.source))].sort(),
+      };
+      ranked.push(entry);
+      const aliases = recognizedAliases.get(email) ?? new Set<string>();
+      aliases.add(row.id);
+      recognizedAliases.set(email, aliases);
+      const best = bestByEmail.get(email);
+      if (!best || compareOutreachCandidates(entry, best) < 0) bestByEmail.set(email, entry);
+    }
+    rankedByItem.set(itemId, ranked);
+  }
+  for (const [email, best] of bestByEmail) {
+    if (!canonicalByEmail.has(email)) canonicalByEmail.set(email, best.supplierId);
   }
 
   for (const item of enquiry.items.slice(0, cap)) {
-    const discovery = discoveryByItem.get(item.id);
-    const result = discovery ? parseJson<Record<string, unknown>>(discovery.resultJson, {}) : {};
+    const result = results.get(item.id) ?? {};
     const action = String(result.action ?? "");
     if (action === "NONE") {
       lines.push({
-        enquiryItemId: item.id,
-        lineNo: item.lineNo,
-        description: item.description,
-        quantity: item.quantity ?? 0,
-        unit: item.unit ?? "pcs",
-        toSource: 0,
-        fromStock: Number(result.stockQty ?? item.quantityFromStock ?? 0),
-        supplierIds: [],
+        enquiryItemId: item.id, lineNo: item.lineNo, description: item.description, quantity: item.quantity ?? 0,
+        unit: item.unit ?? "pcs", toSource: 0, fromStock: Number(result.stockQty ?? item.quantityFromStock ?? 0), supplierIds: [],
       });
       continue;
     }
     if (action !== "DISCOVER") {
       uncovered.push({
-        enquiryItemId: item.id,
-        lineNo: item.lineNo,
-        description: item.description,
+        enquiryItemId: item.id, lineNo: item.lineNo, description: item.description,
         reason: String(result.reason ?? "No qualified supplier evidence."),
       });
       continue;
     }
-    const qualified = Array.isArray(result.qualified) ? (result.qualified as Array<Record<string, unknown>>) : [];
-    const emailGroups = new Map<string, Array<Record<string, unknown>>>();
-    for (const candidate of qualified) {
-      const email = String(candidate.supplierEmail ?? "").toLowerCase();
-      if (!email) continue;
-      const list = emailGroups.get(email) ?? [];
-      list.push(candidate);
-      emailGroups.set(email, list);
-    }
-    const chosen: Array<Record<string, unknown>> = [];
-    const seenSupplierIds = new Set<string>();
-    const duplicateGroups: Array<{ email: string; supplierIds: string[]; winnerId: string }> = [];
-    for (const [email, candidates] of emailGroups) {
-      candidates.sort(
-        (a, b) =>
-          Number(b.vendorType === "APPROVED") - Number(a.vendorType === "APPROVED") ||
-          Number(b.score ?? 0) - Number(a.score ?? 0) ||
-          String(a.supplierId).localeCompare(String(b.supplierId)),
-      );
-      const winner = candidates[0];
-      if (!seenSupplierIds.has(String(winner.supplierId))) {
-        seenSupplierIds.add(String(winner.supplierId));
-        chosen.push(winner);
-      }
-      if (candidates.length > 1) {
-        duplicateGroups.push({
-          email,
-          supplierIds: candidates.map((candidate) => String(candidate.supplierId)),
-          winnerId: String(winner.supplierId),
-        });
-      }
-      contactEmailToSuppliers.set(email, candidates.map((candidate) => String(candidate.supplierId)));
-    }
+
+    const reserved = reservedByLine.get(item.id) ?? [];
+    const candidates = (rankedByItem.get(item.id) ?? []).flatMap((candidate) => {
+      const canonicalId = canonicalByEmail.get(candidate.email) ?? candidate.supplierId;
+      // Never rewrite a historical line to a new contact or supplier alias.
+      if (reserved.some((slot) => slot.supplierId === candidate.supplierId && slot.email === candidate.email)) return [candidate];
+      const canonical = supplierById.get(canonicalId);
+      const thread = threadBySupplier.get(canonicalId);
+      if (!canonical || !["ACTIVE", "UNVERIFIED"].includes(canonical.status) || canonical.isDemo || canonical.doNotContact || canonical.bouncedAt ||
+        /sample|test only|do not use/i.test(canonical.name + " " + (canonical.notes ?? "")) ||
+        candidate.email !== supplierOutreachAddress(canonical.email, canonical.contacts) ||
+        [canonical.email, ...canonical.contacts.map((contact) => contact.email)].some((address) => excluded.has(address?.trim().toLowerCase() ?? "")) ||
+        (thread && ["CLOSED", "DECLINED"].includes(thread.status))) return [];
+      return [{ ...candidate, supplierId: canonicalId, supplierName: canonical.name,
+        vendorType: canonical.identityStatus === "VERIFIED" && canonical.status === "ACTIVE" ? "APPROVED" : "PROSPECT" }];
+    });
+    const chosen = shortlistOutreach(candidates, reserved, configuredContactLimit);
     if (chosen.length === 0) {
       uncovered.push({
         enquiryItemId: item.id,
         lineNo: item.lineNo,
         description: item.description,
-        reason: "No qualified supplier evidence. Discovery does not establish a qualified supplier for this line.",
+        reason: reserved.length
+          ? "No further qualified automatic contacts are available; previous outreach slots remain reserved."
+          : "No vetted automatic outreach contact. Review supplier leads or confirm capability and contact details.",
       });
       continue;
     }
     const toSource = Math.max(0, Number(result.toSource ?? item.quantity ?? 0));
     const fromStock = Math.max(0, Number(result.stockQty ?? item.quantityFromStock ?? 0));
     lines.push({
-      enquiryItemId: item.id,
-      lineNo: item.lineNo,
-      description: rfqLineDescription(item),
-      quantity: item.quantity ?? toSource + fromStock,
-      unit: item.unit ?? "pcs",
-      toSource,
-      fromStock,
-      supplierIds: chosen.map((candidate) => String(candidate.supplierId)),
+      enquiryItemId: item.id, lineNo: item.lineNo, description: rfqLineDescription(item),
+      quantity: item.quantity ?? toSource + fromStock, unit: item.unit ?? "pcs", toSource, fromStock,
+      supplierIds: chosen.map((candidate) => candidate.supplierId),
     });
     for (const candidate of chosen) {
-      const supplierId = String(candidate.supplierId);
-      const existing = suppliers.get(supplierId);
+      const existing = suppliers.get(candidate.supplierId);
       if (existing) {
         existing.lines.push({ enquiryItemId: item.id, lineNo: item.lineNo });
-        existing.sources = [...new Set([...existing.sources, ...((candidate.sources as string[]) ?? [])])];
+        existing.sources = [...new Set([...existing.sources, ...candidate.sources])].sort();
       } else {
-        suppliers.set(supplierId, {
-          supplierId,
-          supplierName: String(candidate.supplierName ?? ""),
-          supplierEmail: String(candidate.supplierEmail ?? ""),
-          vendorType: String(candidate.vendorType ?? "PROSPECT"),
-          sources: ((candidate.sources as string[]) ?? []).map(String),
-          lines: [{ enquiryItemId: item.id, lineNo: item.lineNo }],
+        suppliers.set(candidate.supplierId, {
+          supplierId: candidate.supplierId, supplierName: candidate.supplierName, supplierEmail: candidate.email,
+          vendorType: candidate.vendorType, sources: candidate.sources, lines: [{ enquiryItemId: item.id, lineNo: item.lineNo }],
         });
       }
     }
   }
-
-  // Durable duplicate-contact summary (one group per email). The winner is the
-  // supplier that received lines; alias evidence rows remain excluded.
   const duplicateContactGroups: PlanPayload["duplicateContactGroups"] = [];
-  for (const [email, supplierIds] of contactEmailToSuppliers) {
-    if (supplierIds.length > 1) {
-      const winner = [...suppliers.values()].find((supplier) => supplierIds.includes(supplier.supplierId));
-      if (winner) duplicateContactGroups.push({ email, supplierIds, winnerId: winner.supplierId });
-    }
+  for (const [email, supplierIds] of recognizedAliases) {
+    const winnerId = canonicalByEmail.get(email);
+    if (supplierIds.size > 1 && winnerId && suppliers.has(winnerId)) duplicateContactGroups.push({ email, supplierIds: [...supplierIds].sort(), winnerId });
   }
+  duplicateContactGroups.sort((a, b) => a.email.localeCompare(b.email));
 
-  const versionRow = await db.sourcingOutreachPlan.findFirst({
+  const versionRow = await client.sourcingOutreachPlan.findFirst({
     where: { enquiryId },
     orderBy: { version: "desc" },
     select: { version: true },
   });
-  const version = (versionRow?.version ?? 0) + 1;
   return {
-    version,
+    version: (versionRow?.version ?? 0) + 1,
     policyVersion: policy.version,
     createdAt: now.toISOString(),
     freezeAt: new Date(now.getTime() + policy.planningDeadlineHours * 60 * 60 * 1000).toISOString(),
     suppliers: [...suppliers.values()].sort((a, b) => a.supplierId.localeCompare(b.supplierId)),
-    lines,
-    uncovered,
-    capBound: unprocessed.length > 0,
-    unprocessed,
-    duplicateContactGroups,
+    lines, uncovered, capBound: unprocessed.length > 0, unprocessed, duplicateContactGroups,
   };
 }
+
 
 function planHash(payload: PlanPayload): string {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
@@ -255,8 +342,27 @@ export async function createOrUpdateCollectionPlan(enquiryId: string): Promise<{
   plan: Awaited<ReturnType<typeof db.sourcingOutreachPlan.create>>;
   payload: PlanPayload;
 }> {
-  const payload = await buildPlanPayload(enquiryId);
-  const existing = await db.sourcingOutreachPlan.findFirst({
+  return db.$transaction(async (tx) => {
+    await lockCommercialEnquiry(tx, enquiryId);
+    // A stale orchestrator read may reach this after another worker already froze.
+    // Never produce a newer COLLECTING plan or unfreeze a committed tender.
+    const frozen = await tx.sourcingOutreachPlan.findFirst({
+      where: { enquiryId, status: "FROZEN" }, orderBy: { version: "desc" },
+    });
+    if (frozen) {
+      const payload = parseJson<PlanPayload | null>(frozen.planJson, null) ?? await buildPlanPayload(enquiryId, tx);
+      return { plan: frozen, payload };
+    }
+    return writeCollectionPlan(tx, enquiryId);
+  }, { maxWait: 15_000, timeout: 60_000 });
+}
+
+async function writeCollectionPlan(client: Prisma.TransactionClient, enquiryId: string): Promise<{
+  plan: Awaited<ReturnType<typeof db.sourcingOutreachPlan.create>>;
+  payload: PlanPayload;
+}> {
+  const payload = await buildPlanPayload(enquiryId, client);
+  const existing = await client.sourcingOutreachPlan.findFirst({
     where: { enquiryId, status: "COLLECTING" },
     orderBy: { version: "desc" },
   });
@@ -276,7 +382,7 @@ export async function createOrUpdateCollectionPlan(enquiryId: string): Promise<{
     // supersede and start a new version.
     const now = sourcingNow();
     if (existing.freezeAt && existing.freezeAt.getTime() > now.getTime()) {
-      const updated = await db.sourcingOutreachPlan.update({
+      const updated = await client.sourcingOutreachPlan.update({
         where: { id: existing.id },
         data: {
           hash,
@@ -289,16 +395,16 @@ export async function createOrUpdateCollectionPlan(enquiryId: string): Promise<{
       });
       return { plan: updated, payload };
     }
-    await db.sourcingOutreachPlan.update({
+    await client.sourcingOutreachPlan.update({
       where: { id: existing.id },
       data: { status: "SUPERSEDED" },
     });
     payload.version = existing.version + 1;
     payload.createdAt = sourcingNow().toISOString();
   }
-  const freezeAt = new Date(sourcingNow().getTime() + (await policyHours()) * 60 * 60 * 1000);
+  const freezeAt = new Date(sourcingNow().getTime() + (await policyHours(client)) * 60 * 60 * 1000);
   payload.freezeAt = freezeAt.toISOString();
-  const plan = await db.sourcingOutreachPlan.create({
+  const plan = await client.sourcingOutreachPlan.create({
     data: {
       enquiryId,
       version: payload.version,
@@ -311,7 +417,7 @@ export async function createOrUpdateCollectionPlan(enquiryId: string): Promise<{
       hash: planHash(payload),
     },
   });
-  await db.sourcingEvent.create({
+  await client.sourcingEvent.create({
     data: {
       enquiryId,
       type: "plan.collecting",
@@ -327,8 +433,8 @@ export async function createOrUpdateCollectionPlan(enquiryId: string): Promise<{
   return { plan, payload };
 }
 
-async function policyHours(): Promise<number> {
-  const policy = await db.sourcingPolicy.findFirst({ select: { planningDeadlineHours: true } });
+async function policyHours(client: Prisma.TransactionClient): Promise<number> {
+  const policy = await client.sourcingPolicy.findFirst({ select: { planningDeadlineHours: true } });
   return policy?.planningDeadlineHours ?? 24;
 }
 
@@ -402,9 +508,11 @@ export async function enqueueUnattendedMessage(input: {
   relatedType?: string | null;
   relatedId?: string | null;
   metadata?: Record<string, unknown>;
-}): Promise<{ message: Awaited<ReturnType<typeof db.sourcingMessage.findUnique>>; created: boolean; outboundId: string | null }> {
+}, transaction?: { client: Prisma.TransactionClient; senderAddress: string | null }): Promise<{ message: Awaited<ReturnType<typeof db.sourcingMessage.findUnique>>; created: boolean; outboundId: string | null }> {
+  const client = transaction?.client ?? db;
+  const ledger = transaction?.client ?? rawDb;
   const organizationId = await requireTenantId();
-  const existing = await db.sourcingMessage.findUnique({
+  const existing = await client.sourcingMessage.findUnique({
     where: { organizationId_operationKey: { organizationId, operationKey: input.operationKey } },
   });
   if (existing) {
@@ -419,12 +527,12 @@ export async function enqueueUnattendedMessage(input: {
   // written. In split mode a disconnected role still records the intended
   // mailbox so the dispatch blocks with a clear reason and never uses the other.
   const mailboxRole = mailboxRoleForOutboundKind(input.kind);
-  const senderAddress = await mailboxSenderForRole(mailboxRole);
+  const senderAddress = transaction ? transaction.senderAddress : await mailboxSenderForRole(mailboxRole);
 
   // Durable ledger row first: PENDING. The unique (organizationId, operationKey)
   // constraint prevents duplicate enqueue on retries.
   const outboundId = randomUUID();
-  await rawDb.$executeRaw`
+  await ledger.$executeRaw`
     INSERT INTO "OutboundMessage"
       ("id", "organizationId", "operationKey", "kind", "channel", "recipient", "subject", "body",
        "status", "attempts", "maxAttempts", "metadataJson", "relatedType", "relatedId", "createdAt", "updatedAt")
@@ -450,7 +558,7 @@ export async function enqueueUnattendedMessage(input: {
        ${input.relatedType ?? "Enquiry"}, ${input.relatedId ?? input.enquiryId}, now(), now())
     ON CONFLICT ("organizationId", "operationKey") DO NOTHING
   `;
-  const outboundRows = await rawDb.$queryRaw<Array<{ id: string }>>`
+  const outboundRows = await ledger.$queryRaw<Array<{ id: string }>>`
     SELECT id FROM "OutboundMessage"
      WHERE "organizationId" = ${organizationId} AND "operationKey" = ${input.operationKey}
      LIMIT 1
@@ -458,7 +566,7 @@ export async function enqueueUnattendedMessage(input: {
   const resolvedOutboundId = outboundRows[0]?.id ?? outboundId;
   let message;
   try {
-    message = await db.sourcingMessage.create({
+    message = await client.sourcingMessage.create({
       data: {
         enquiryId: input.enquiryId,
         threadId: input.threadId,
@@ -486,8 +594,9 @@ export async function enqueueUnattendedMessage(input: {
       },
     });
   } catch (error) {
+    if (transaction) throw error; // A failed SQL statement aborts a PostgreSQL transaction.
     // Concurrent enqueue with the same operation key: return the winner.
-    const raced = await db.sourcingMessage.findUnique({
+    const raced = await client.sourcingMessage.findUnique({
       where: { organizationId_operationKey: { organizationId, operationKey: input.operationKey } },
     });
     if (raced) return { message: raced, created: false, outboundId: raced.outboundMessageId };
@@ -520,26 +629,34 @@ export async function freezeOutreachPlan(enquiryId: string): Promise<{
   createdMessages: number;
   supplierThreads: Array<{ threadId: string; supplierId: string; lineCount: number }>;
 }> {
-  const { plan } = await createOrUpdateCollectionPlan(enquiryId);
-  const payload = parseJson<PlanPayload>(plan.planJson, {
-    version: plan.version,
-    policyVersion: plan.policyVersion,
-    createdAt: new Date().toISOString(),
-    freezeAt: plan.freezeAt?.toISOString() ?? null,
-    suppliers: [],
-    lines: [],
-    uncovered: [],
-    capBound: false,
-    unprocessed: [],
-    duplicateContactGroups: [],
-  });
+  const senderAddress = await mailboxSenderForRole("PROCUREMENT");
+  return db.$transaction(async (client) => {
+    await lockCommercialEnquiry(client, enquiryId);
+    const existing = await client.sourcingOutreachPlan.findFirst({
+      where: { enquiryId, status: "FROZEN" },
+      orderBy: { version: "desc" },
+    });
+    if (existing) {
+      const threads = await client.supplierThread.findMany({ where: { enquiryId }, include: { lines: true } });
+      return { planId: existing.id, version: existing.version, createdMessages: 0,
+        supplierThreads: threads.map((thread) => ({
+          threadId: thread.id, supplierId: thread.supplierId,
+          lineCount: thread.lines.filter((line) => line.state !== "REMOVED").length,
+        })) };
+    }
+    return freezeOutreachPlanLocked(client, enquiryId, senderAddress);
+  }, { maxWait: 15_000, timeout: 60_000 });
+}
+
+async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null) {
+  const { plan, payload } = await writeCollectionPlan(client, enquiryId);
   const now = sourcingNow();
   if (plan.status === "COLLECTING") {
-    await db.sourcingOutreachPlan.update({
+    await client.sourcingOutreachPlan.update({
       where: { id: plan.id },
       data: { status: "FROZEN", frozenAt: now },
     });
-    await db.sourcingEvent.create({
+    await client.sourcingEvent.create({
       data: {
         enquiryId,
         type: "plan.frozen",
@@ -549,17 +666,17 @@ export async function freezeOutreachPlan(enquiryId: string): Promise<{
   } else if (plan.status !== "FROZEN") {
     throw new Error(`Outreach plan is ${plan.status} and cannot be frozen.`);
   }
-  const enquiry = await db.enquiry.findUniqueOrThrow({
+  const enquiry = await client.enquiry.findUniqueOrThrow({
     where: { id: enquiryId },
     select: { publicRef: true, deliveryLocation: true, deliveryDate: true },
   });
-  const policy = await db.sourcingPolicy.findFirst();
+  const policy = await client.sourcingPolicy.findFirst();
 
   let createdMessages = 0;
   const supplierThreads: Array<{ threadId: string; supplierId: string; lineCount: number }> = [];
   for (const supplier of payload.suppliers) {
     if (supplier.lines.length === 0) continue;
-    const supplierRow = await db.supplier.findUnique({
+    const supplierRow = await client.supplier.findUnique({
       where: { id: supplier.supplierId },
       select: { id: true, name: true, email: true, status: true, doNotContact: true, bouncedAt: true },
     });
@@ -569,11 +686,15 @@ export async function freezeOutreachPlan(enquiryId: string): Promise<{
       .filter((line): line is PlanLineEntry => Boolean(line && line.toSource > 0));
     if (lineItems.length === 0) continue;
 
-    let thread = await db.supplierThread.findUnique({
+    let thread = await client.supplierThread.findUnique({
       where: { organizationId_enquiryId_supplierId: { organizationId: await requireTenantId(), enquiryId, supplierId: supplier.supplierId } },
     });
+    if (thread && (thread.firstSentAt || await client.sourcingMessage.findFirst({
+      where: { threadId: thread.id, kind: { in: ["RFQ_INITIAL", "RFQ_AMENDMENT"] } },
+      select: { id: true },
+    }))) continue;
     if (!thread) {
-      thread = await db.supplierThread.create({
+      thread = await client.supplierThread.create({
         data: {
           enquiryId,
           supplierId: supplier.supplierId,
@@ -586,11 +707,11 @@ export async function freezeOutreachPlan(enquiryId: string): Promise<{
     }
     supplierThreads.push({ threadId: thread.id, supplierId: supplier.supplierId, lineCount: lineItems.length });
 
-    const activeLines = await db.supplierThreadLine.findMany({ where: { threadId: thread.id } });
+    const activeLines = await client.supplierThreadLine.findMany({ where: { threadId: thread.id } });
     const existingKeys = new Set(activeLines.map((line) => line.enquiryItemId));
     for (const line of lineItems) {
       if (existingKeys.has(line.enquiryItemId)) continue;
-      await db.supplierThreadLine.upsert({
+      await client.supplierThreadLine.upsert({
         where: { threadId_enquiryItemId: { threadId: thread.id, enquiryItemId: line.enquiryItemId } },
         update: { state: "ACTIVE", requestedQty: line.toSource, lineNo: line.lineNo },
         create: {
@@ -605,7 +726,7 @@ export async function freezeOutreachPlan(enquiryId: string): Promise<{
     }
 
     const operationKey = `rfq-initial:${plan.id}:${supplier.supplierId}`;
-    const existingMessage = await db.sourcingMessage.findUnique({
+    const existingMessage = await client.sourcingMessage.findUnique({
       where: { organizationId_operationKey: { organizationId: await requireTenantId(), operationKey } },
     });
     if (existingMessage) continue;
@@ -639,10 +760,10 @@ export async function freezeOutreachPlan(enquiryId: string): Promise<{
         simulatedClock: now.toISOString(),
       },
       metadata: { planId: plan.id, supplierId: supplier.supplierId, lineCount: lineItems.length },
-    });
+    }, { client, senderAddress });
     if (enqueued.created) {
       createdMessages += 1;
-      await ensureLegacySupplierQuote({
+      await ensureLegacySupplierQuote(client, {
         enquiryId,
         threadId: thread.id,
         supplierId: supplier.supplierId,
@@ -653,14 +774,14 @@ export async function freezeOutreachPlan(enquiryId: string): Promise<{
       });
     }
   }
-  await db.sourcingOutreachPlan.update({
+  await client.sourcingOutreachPlan.update({
     where: { id: plan.id },
     data: { lineCount: payload.lines.filter((line) => line.toSource > 0).length, supplierCount: payload.suppliers.length },
   });
   return { planId: plan.id, version: plan.version, createdMessages, supplierThreads };
 }
 
-async function ensureLegacySupplierQuote(input: {
+async function ensureLegacySupplierQuote(client: Prisma.TransactionClient, input: {
   enquiryId: string;
   threadId: string;
   supplierId: string;
@@ -669,16 +790,16 @@ async function ensureLegacySupplierQuote(input: {
   subject: string;
   lines: PlanLineEntry[];
 }): Promise<void> {
-  const existing = await db.supplierQuote.findUnique({ where: { correlationToken: input.correlationToken } });
+  const existing = await client.supplierQuote.findUnique({ where: { correlationToken: input.correlationToken } });
   if (existing) {
     // Ensure per-item links are both present and carry lineNo. Legacy one-row quotes
     // created before grouped sourcing remain untouched.
     for (const line of input.lines) {
-      const item = await db.supplierQuoteItem.findFirst({
+      const item = await client.supplierQuoteItem.findFirst({
         where: { quoteId: existing.id, enquiryItemId: line.enquiryItemId },
       });
       if (!item) {
-        await db.supplierQuoteItem.create({
+        await client.supplierQuoteItem.create({
           data: {
             quoteId: existing.id,
             enquiryItemId: line.enquiryItemId,
@@ -694,11 +815,11 @@ async function ensureLegacySupplierQuote(input: {
     return;
   }
   const token = randomUUID().replace(/-/g, "");
-  const policy = await db.sourcingPolicy.findFirst();
+  const policy = await client.sourcingPolicy.findFirst();
   const now = sourcingNow();
   const validityDays = policy?.quoteValidityDays ?? 14;
   const expiresAt = new Date(now.getTime() + validityDays * 24 * 60 * 60 * 1000);
-  const quote = await db.supplierQuote.create({
+  const quote = await client.supplierQuote.create({
     data: {
       supplierId: input.supplierId,
       enquiryItemId: input.lines[0]?.enquiryItemId ?? null,
@@ -714,7 +835,7 @@ async function ensureLegacySupplierQuote(input: {
     },
   });
   for (const line of input.lines) {
-    await db.supplierQuoteItem.create({
+    await client.supplierQuoteItem.create({
       data: {
         quoteId: quote.id,
         enquiryItemId: line.enquiryItemId,
@@ -738,12 +859,20 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
   addedLines: number;
   removedLines: number;
 }> {
-  const frozen = await db.sourcingOutreachPlan.findFirst({
+  const senderAddress = await mailboxSenderForRole("PROCUREMENT");
+  return db.$transaction(async (client) => {
+    await lockCommercialEnquiry(client, enquiryId);
+    return queuePlanAmendmentsLocked(client, enquiryId, senderAddress);
+  }, { maxWait: 15_000, timeout: 60_000 });
+}
+
+async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null) {
+  const frozen = await client.sourcingOutreachPlan.findFirst({
     where: { enquiryId, status: "FROZEN" },
     orderBy: { version: "desc" },
   });
   if (!frozen) return { createdMessages: 0, addedLines: 0, removedLines: 0 };
-  const payload = await buildPlanPayload(enquiryId);
+  const payload = await buildPlanPayload(enquiryId, client);
   const changesBySupplier = new Map<
     string,
     {
@@ -752,10 +881,15 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
       removed: Array<{ enquiryItemId: string; lineNo: number; description: string; quantity: number; unit: string }>;
     }
   >();
-  const activeThreads = await db.supplierThread.findMany({
+  const activeThreads = await client.supplierThread.findMany({
     where: { enquiryId },
     include: { lines: true },
   });
+  const stockCoveredIds = new Set(payload.lines.filter((line) => line.toSource === 0 && line.fromStock >= line.quantity)
+    .map((line) => line.enquiryItemId));
+  const retiredIds = new Set((await client.enquiryItem.findMany({
+    where: { enquiryId, retiredAt: { not: null } }, select: { id: true },
+  })).map((line) => line.id));
   const threadBySupplier = new Map(activeThreads.map((thread) => [thread.supplierId, thread]));
 
   for (const thread of activeThreads) {
@@ -766,10 +900,10 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
         .filter((line): line is PlanLineEntry => Boolean(line && line.toSource > 0))
         .map((line) => [line.enquiryItemId, line]),
     );
-    const active = thread.lines.filter((line) => line.state === "ACTIVE");
+    const active = thread.lines.filter((line) => line.state !== "REMOVED");
     const added = [...wanted.values()].filter((line) => !active.some((existing) => existing.enquiryItemId === line.enquiryItemId));
     const removed = active
-      .filter((line) => !wanted.has(line.enquiryItemId))
+      .filter((line) => stockCoveredIds.has(line.enquiryItemId) || retiredIds.has(line.enquiryItemId))
       .map((line) => ({
         enquiryItemId: line.enquiryItemId,
         lineNo: line.lineNo,
@@ -789,11 +923,11 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
     if (lines.length > 0) changesBySupplier.set(supplier.supplierId, { supplier, added: lines, removed: [] });
   }
 
-  const enquiry = await db.enquiry.findUniqueOrThrow({
+  const enquiry = await client.enquiry.findUniqueOrThrow({
     where: { id: enquiryId },
     select: { publicRef: true, deliveryLocation: true, deliveryDate: true },
   });
-  const policy = await db.sourcingPolicy.findFirst();
+  const policy = await client.sourcingPolicy.findFirst();
   const now = sourcingNow();
   let createdMessages = 0;
   let addedLines = 0;
@@ -804,7 +938,7 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
     if (!supplier) continue;
     let thread = threadBySupplier.get(supplierId);
     if (!thread) {
-      thread = await db.supplierThread.create({
+      thread = await client.supplierThread.create({
         data: {
           enquiryId,
           supplierId,
@@ -816,21 +950,20 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
         include: { lines: true },
       });
     }
-    const priorRfq = thread.firstSentAt ?? await db.sourcingMessage.findFirst({
+    const priorRfq = thread.firstSentAt ?? await client.sourcingMessage.findFirst({
       where: { threadId: thread.id, kind: { in: ["RFQ_INITIAL", "RFQ_AMENDMENT"] } },
       select: { id: true },
     });
-    const amendment = Boolean(priorRfq && (thread.firstSentAt || thread.lines.length > 0));
+    const amendment = Boolean(priorRfq);
     const round = amendment ? Math.max(1, thread.round) + 1 : 1;
-    // Apply thread-line state changes inside one transaction with the message
-    // enqueue: if enqueue fails nothing is marked as communicated.
+    // This entire enquiry is locked and committed with its outbound ledger and line reservations.
     const operationKey = amendment
       ? 'rfq-amendment:' + [enquiryId, supplierId, payload.version, round].join(":")
       : 'rfq-initial:' + [frozen.id, supplierId].join(":");
-    const existingMessage = await db.sourcingMessage.findUnique({
+    const existingMessage = await client.sourcingMessage.findUnique({
       where: { organizationId_operationKey: { organizationId: await requireTenantId(), operationKey } },
     });
-    if (existingMessage && amendment) continue;
+    if (existingMessage) continue;
     const { subject, body } = buildRfqBody({
       supplierName: supplier.supplierName,
       enquiryPublicRef: enquiry.publicRef,
@@ -844,7 +977,7 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
     });
     if (change.added.length === 0 && change.removed.length === 0) continue;
     const permission = outreachPermission(policy ? loadPolicy(policy) : null);
-    const enqueued = existingMessage ? { created: false } : await enqueueUnattendedMessage({
+    const enqueued = await enqueueUnattendedMessage({
       enquiryId,
       threadId: thread.id,
       kind: amendment ? "RFQ_AMENDMENT" : "RFQ_INITIAL",
@@ -864,10 +997,10 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
         simulatedClock: now.toISOString(),
       },
       metadata: { supplierId, added: change.added.length, removed: change.removed.length },
-    });
-    if (!enqueued.created && (amendment || !existingMessage)) continue;
+    }, { client, senderAddress });
+    if (!enqueued.created) continue;
     if (!amendment) {
-      await ensureLegacySupplierQuote({
+      await ensureLegacySupplierQuote(client, {
         enquiryId, threadId: thread.id, supplierId, supplierEmail: supplier.supplierEmail,
         correlationToken: thread.correlationToken, subject, lines: change.added,
       });
@@ -876,7 +1009,7 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
     addedLines += change.added.length;
     removedLines += change.removed.length;
     for (const line of change.added) {
-      await db.supplierThreadLine.upsert({
+      await client.supplierThreadLine.upsert({
         where: { threadId_enquiryItemId: { threadId: thread.id, enquiryItemId: line.enquiryItemId } },
         update: { state: "ACTIVE", requestedQty: line.toSource, lineNo: line.lineNo, unit: line.unit },
         create: {
@@ -888,14 +1021,14 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
           state: "ACTIVE",
         },
       });
-      await db.supplierQuoteItem.findFirst({ where: { quoteId: (await db.supplierQuote.findUnique({ where: { correlationToken: thread.correlationToken }, select: { id: true } }))?.id ?? "", enquiryItemId: line.enquiryItemId } });
-      const amendmentQuote = await db.supplierQuote.findUnique({ where: { correlationToken: thread.correlationToken }, select: { id: true, expiresAt: true } });
+      await client.supplierQuoteItem.findFirst({ where: { quoteId: (await client.supplierQuote.findUnique({ where: { correlationToken: thread.correlationToken }, select: { id: true } }))?.id ?? "", enquiryItemId: line.enquiryItemId } });
+      const amendmentQuote = await client.supplierQuote.findUnique({ where: { correlationToken: thread.correlationToken }, select: { id: true, expiresAt: true } });
       if (amendmentQuote) {
-        const existingLine = await db.supplierQuoteItem.findFirst({
+        const existingLine = await client.supplierQuoteItem.findFirst({
           where: { quoteId: amendmentQuote.id, enquiryItemId: line.enquiryItemId },
         });
         if (!existingLine) {
-          await db.supplierQuoteItem.create({
+          await client.supplierQuoteItem.create({
             data: {
               quoteId: amendmentQuote.id,
               enquiryItemId: line.enquiryItemId,
@@ -910,18 +1043,18 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
       }
     }
     for (const line of change.removed) {
-      await db.supplierThreadLine.updateMany({
+      await client.supplierThreadLine.updateMany({
         where: { threadId: thread.id, enquiryItemId: line.enquiryItemId },
         data: { state: "REMOVED" },
       });
     }
     for (const line of change.added) {
-      await db.sourcingOfferVersion.updateMany({
+      await client.sourcingOfferVersion.updateMany({
         where: { enquiryId, enquiryItemId: line.enquiryItemId, threadId: thread.id, status: "SUPERSEDED" },
         data: { status: "VALID" },
       });
     }
-    await db.supplierThread.update({
+    await client.supplierThread.update({
       where: { id: thread.id },
       data: { round },
     });
@@ -1326,21 +1459,22 @@ export async function dispatchPendingForEnquiry(
       if (thread) {
         const supplier = await db.supplier.findUnique({
           where: { id: thread.supplierId },
-          select: { status: true, doNotContact: true, bouncedAt: true, email: true, contacts: { select: { email: true } } },
+          select: { status: true, doNotContact: true, bouncedAt: true, email: true, isDemo: true, notes: true, name: true, contacts: { select: { email: true }, orderBy: [{ isPrimary: "desc" }, { id: "asc" }] } },
         });
         const excluded = await db.excludedContact.findMany({ select: { identifier: true } });
         const emails = [supplier?.email, ...(supplier?.contacts ?? []).map((contact) => contact.email)]
           .filter((email): email is string => Boolean(email))
-          .map((email) => email.toLowerCase());
-        const excludedSet = new Set(excluded.map((row) => row.identifier.toLowerCase()));
+          .map((email) => email.trim().toLowerCase());
+        const excludedSet = new Set(excluded.map((row) => row.identifier.trim().toLowerCase()));
         if (
           !supplier ||
-          supplier.status === "BLOCKED" ||
+          !["ACTIVE", "UNVERIFIED"].includes(supplier.status) || supplier.isDemo ||
+          /sample|test only|do not use/i.test(supplier.name + " " + (supplier.notes ?? "")) ||
           supplier.doNotContact ||
           supplier.bouncedAt ||
           emails.length === 0 ||
           emails.some((email) => excludedSet.has(email)) ||
-          (supplier.email ?? "").toLowerCase() !== thread.supplierEmail.toLowerCase()
+          supplierOutreachAddress(supplier.email, supplier.contacts) !== normalizeOutreachEmail(thread.supplierEmail)
         ) {
           await db.sourcingMessage.update({
             where: { id: message.id },
