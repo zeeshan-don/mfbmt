@@ -1,6 +1,6 @@
 tests/
 docs/
-scripts/
+/scripts/
 *.log
 *.png
 *.py
