@@ -1,3 +1,4 @@
+import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { compareOutreachCandidates, hasOfficialOutreachContact, normalizeOutreachEmail, shortlistOutreach, supplierOutreachAddress, type OutreachCandidate, type PriorOutreachSlot } from "./outreachShortlist";
 import { rfqLineDescription } from "./rfqSpecs";
@@ -203,6 +204,7 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
       const isManualEvidence = (entry: typeof evidence[number]) => verifiedIdentity && entry.source === "MANUAL_EVIDENCE";
       const isOfficialSite = (entry: typeof evidence[number]) =>
         entry.source === "SEARCH" && Boolean(entry.details.capabilityText) &&
+        supplierSourcePurpose(entry.details.sourceUrl, entry.details.capabilityText) === "OTHER" &&
         now.getTime() - entry.createdAt.getTime() < 48 * 60 * 60 * 1000 &&
         hasOfficialOutreachContact({
           supplierWebsite: row.website, supplierDomain: row.domain, email,
@@ -1459,7 +1461,25 @@ export async function dispatchPendingForEnquiry(
       if (thread) {
         const supplier = await db.supplier.findUnique({
           where: { id: thread.supplierId },
-          select: { status: true, doNotContact: true, bouncedAt: true, email: true, isDemo: true, notes: true, name: true, contacts: { select: { email: true }, orderBy: [{ isPrimary: "desc" }, { id: "asc" }] } },
+          select: { status: true, doNotContact: true, bouncedAt: true, email: true, isDemo: true, notes: true, name: true, identityStatus: true, contacts: { select: { email: true }, orderBy: [{ isPrimary: "desc" }, { id: "asc" }] } },
+        });
+        const sourceRows = await db.sourcingCandidateEvidence.findMany({
+          where: {
+            enquiryId, supplierId: thread.supplierId, qualified: true,
+            source: { in: ["SEARCH", "SEARCH_CACHE", "INTERNAL_CATALOG", "MANUAL_EVIDENCE"] },
+          },
+          select: { source: true, evidenceJson: true },
+          take: 100,
+        });
+        // PRIOR_QUOTE also contains REQUESTED/SENT placeholders; they never
+        // override buyer-only web evidence. A trusted catalogue or manually
+        // recorded capability of a verified vendor can independently qualify.
+        const hasTrustedLocalEvidence = sourceRows.some((row) => row.source === "INTERNAL_CATALOG" ||
+          (row.source === "MANUAL_EVIDENCE" && supplier?.identityStatus === "VERIFIED"));
+        const webRows = sourceRows.filter((row) => row.source === "SEARCH" || row.source === "SEARCH_CACHE");
+        const buyerEvidenceOnly = !hasTrustedLocalEvidence && webRows.length > 0 && webRows.every((row) => {
+          const proof = parseJson<CapabilityEvidence>(row.evidenceJson, {});
+          return supplierSourcePurpose(proof.sourceUrl, proof.capabilityText) !== "OTHER";
         });
         const excluded = await db.excludedContact.findMany({ select: { identifier: true } });
         const emails = [supplier?.email, ...(supplier?.contacts ?? []).map((contact) => contact.email)]
@@ -1467,7 +1487,7 @@ export async function dispatchPendingForEnquiry(
           .map((email) => email.trim().toLowerCase());
         const excludedSet = new Set(excluded.map((row) => row.identifier.trim().toLowerCase()));
         if (
-          !supplier ||
+          !supplier || buyerEvidenceOnly ||
           !["ACTIVE", "UNVERIFIED"].includes(supplier.status) || supplier.isDemo ||
           /sample|test only|do not use/i.test(supplier.name + " " + (supplier.notes ?? "")) ||
           supplier.doNotContact ||
@@ -1480,10 +1500,10 @@ export async function dispatchPendingForEnquiry(
             where: { id: message.id },
             data: {
               status: "CANCELLED",
-              error: "Supplier is no longer eligible at send time (blocked, bounced, do-not-contact, excluded or contact changed).",
+              error: buyerEvidenceOnly ? "Only buyer procurement or ambiguous notices support this recipient; no supplier capability verified." : "Supplier is no longer eligible at send time (blocked, bounced, do-not-contact, excluded or contact changed).",
               decisionJson: stringifyJson({
                 ...parseJson<Record<string, unknown>>(message.decisionJson, {}),
-                cancelledAtSend: "supplier_ineligible",
+                cancelledAtSend: buyerEvidenceOnly ? "buyer_source" : "supplier_ineligible",
               }),
             },
           });

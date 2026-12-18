@@ -1,3 +1,4 @@
+import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, gateValveNominalSizeMatches, normalizeA352Grade, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { db } from "../db";
 import { getTenantId } from "../tenant";
@@ -325,6 +326,17 @@ async function discoverForLine(input: {
       return;
     }
     const capabilityText = args.capabilityText ?? args.detail;
+    if (source === "SEARCH" || source === "SEARCH_CACHE") {
+      const purpose = supplierSourcePurpose(args.sourceUrl, capabilityText);
+      if (purpose !== "OTHER") {
+        evidenceOut.push({
+          supplierId: supplier.id, supplierName: supplier.name, source, qualified: false,
+          reason: purpose === "BUYER" ? "Buyer procurement notices do not prove supplier capability." : "Source purpose needs review before automated outreach.",
+          evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, sourcePurpose: purpose },
+        });
+        return;
+      }
+    }
     const relevance = descriptionMatches(item.description, capabilityText);
     if (relevance < 0.55) {
       evidenceOut.push({
@@ -469,6 +481,18 @@ async function discoverForLine(input: {
   for (const cache of cacheRows) {
     if (!cache.payloadJson.includes(itemTokens[0] ?? "")) continue;
     for (const entry of searchCacheCandidates(cache.payloadJson)) {
+      const sourceUrl = entry.sourceUrl ?? cache.sourceUrl;
+      const detailText = [entry.title, entry.snippet].filter(Boolean).join(" ");
+      const purpose = supplierSourcePurpose(sourceUrl, detailText);
+      if (purpose !== "OTHER") {
+        evidenceOut.push({
+          supplierId: null, supplierName: entry.supplierName ?? entry.title ?? "Cached listing",
+          source: "SEARCH_CACHE", qualified: false,
+          reason: purpose === "BUYER" ? "Buyer procurement notices do not prove supplier capability." : "Source purpose needs review before automated outreach.",
+          evidenceJson: { detail: "Cached listing screened for buyer solicitation", sourceUrl, sourcePurpose: purpose },
+        });
+        continue;
+      }
       const email = validEmail(entry.supplierEmail ?? entry.email ?? null);
       if (!email) continue;
       let supplier = await db.supplier.findFirst({
@@ -513,7 +537,6 @@ async function discoverForLine(input: {
       }
       if (!supplier) continue;
       const directoryOnly = entry.directoryOnly === true || /directory/i.test(entry.kind ?? "");
-      const detailText = `${entry.title ?? ""} ${entry.snippet ?? ""} ${cache.payloadJson.slice(0, 200)}`;
       if (directoryOnly && !entry.priceOnRequest) {
         evidenceOut.push({
           supplierId: supplier.id,
@@ -530,7 +553,7 @@ async function discoverForLine(input: {
         source: "SEARCH_CACHE",
         score: 0.75,
         detail: `Cached search evidence: ${entry.title ?? cache.sourceUrl ?? "listing"}`,
-        sourceUrl: cache.sourceUrl,
+        sourceUrl,
         priceOnRequest: entry.priceOnRequest === true,
         capabilityText: detailText,
       });
@@ -630,6 +653,15 @@ async function discoverForLine(input: {
           const snippet = candidate.snippet ?? (evidence.snippet as string | undefined) ?? "";
           const displayName = String(candidate.supplierName ?? candidate.title ?? "search listing").trim();
           const capability = [candidate.title, snippet].filter(Boolean).join(" ");
+          const purpose = supplierSourcePurpose(sourceUrl, capability);
+          if (purpose !== "OTHER") {
+            evidenceOut.push({
+              supplierId: null, supplierName: displayName, source: "SEARCH", qualified: false,
+              reason: purpose === "BUYER" ? "Buyer procurement notices do not prove supplier capability." : "Source purpose needs review before automated outreach.",
+              evidenceJson: { detail: "Public listing screened for buyer solicitation", sourceUrl, sourcePurpose: purpose },
+            });
+            continue;
+          }
           const dimensionMatch = secondarySize ? compoundDimensionEvidence(primarySize, secondarySize, capability) : null;
           const familyMatch = secondarySize ? compoundFittingFamilyEvidence(item.description, capability) : null;
           const gradeText = normalizedText(normalizeIndustrialSearchEvidence(item.grade ?? ""));
