@@ -1,5 +1,5 @@
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
-import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, gateValveNominalSizeMatches, normalizeA352Grade, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
+import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, a333Grade, a333GradeEvidence, a333PipeNominalSizeMatches, gateValveNominalSizeMatches, flangeNominalSizeEvidence, normalizeA352Grade, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { db } from "../db";
 import { getTenantId } from "../tenant";
 import { writeAudit } from "../audit";
@@ -118,8 +118,10 @@ async function offeredSpecMismatch(
     );
     if (!approved) return `Offered material ${offered.material} does not match requested ${item.material}.`;
   }
-  if (offered.size && item.size && normalizeSize(offered.size) !== normalizeSize(item.size) &&
-    !gateValveNominalSizeMatches(item.description, item.size, offered.size)) {
+  const flangeNominal = offered.size && item.size ? flangeNominalSizeEvidence(item.description, item.size, offered.size, capabilityText) : null;
+  if (offered.size && item.size && flangeNominal !== "RANGE" && flangeNominal !== "EXACT" && normalizeSize(offered.size) !== normalizeSize(item.size) &&
+    !gateValveNominalSizeMatches(item.description, item.size, offered.size) &&
+    !a333PipeNominalSizeMatches(item.description, item.material, item.size, offered.size, item.standard)) {
     return `Offered size ${offered.size} does not match requested ${item.size}.`;
   }
   const comparableGrade = (value: string) => normalizeGrade(normalizeIndustrialSearchEvidence(value))
@@ -128,11 +130,19 @@ async function offeredSpecMismatch(
     ? normalizeA352Grade(item.grade) ?? normalizeA352Grade(item.material) : null;
   const gradeEvidence = requestedA352Grade ? compareA352GradeEvidence(requestedA352Grade, offered.material, offered.grade, capabilityText) : null;
   if (gradeEvidence === "MISMATCH") return "Offered ASTM A352 grade differs from the requested grade.";
-  if (!requestedA352Grade && offered.grade && item.grade && comparableGrade(offered.grade) !== comparableGrade(item.grade)) {
+  const requestedA333Grade = a333Grade(item.grade) ?? a333Grade(item.grade, /\bS?A[\s-]*333\b/i.test(item.material ?? "")) ?? a333Grade(item.material);
+  const pipeGradeEvidence = requestedA333Grade == null ? null :
+    a333GradeEvidence(requestedA333Grade, offered.material, offered.grade, offered.standard, capabilityText);
+  if (pipeGradeEvidence === "MISMATCH") return "Offered ASTM A333 grade differs from the requested grade.";
+  if (!requestedA352Grade && requestedA333Grade == null && offered.grade && item.grade && comparableGrade(offered.grade) !== comparableGrade(item.grade)) {
     return `Offered grade ${offered.grade} does not match requested ${item.grade}.`;
   }
   if (roles.materialMismatch) return "Offered material specification conflicts with the requested material specification.";
   if (roles.standardMismatch) return "Offered dimensional standard conflicts with the requested standard.";
+  if (flangeNominal === "RANGE" || (flangeNominal === "EXACT" && normalizeSize(offered.size) !== normalizeSize(item.size))) {
+    return "Catalogue lead; confirm the exact flange grade, schedule and project requirements before outreach.";
+  }
+  if (pipeGradeEvidence === "UNCONFIRMED") return "Catalogue lead; the requested ASTM A333 grade needs confirmation before outreach.";
   if (gradeEvidence === "UNCONFIRMED") return "Catalogue lead; the requested ASTM A352 grade needs confirmation before outreach.";
   if (roles.dimensionUnconfirmed) return "Catalogue lead; the requested dimensional standard needs confirmation before outreach.";
   if (roles.materialUnconfirmed || roles.compatibleMaterialFamily && !roles.materialEvidenceConfirmed) {

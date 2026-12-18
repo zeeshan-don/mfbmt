@@ -240,6 +240,8 @@ export function normalizeIndustrialSearchEvidence(text: string): string {
   return text
     .replace(/\bBLD\s+FLG\b/gi, "blind flange")
     .replace(/\b(?:FLG\s+WN|WN\s+FLG)\b/gi, "weld neck flange")
+    .replace(/\b(?:SW\s+(?:FLG|FLANGE)|(?:FLG|FLANGE)\s+SW)\b/gi, "socket weld flange")
+    .replace(/\b(?:SOCKET[ -]?WELD|SOCKETWELD)\b/gi, "socket weld")
     .replace(/\bFLG\b/gi, "flange")
     .replace(/\b(?:(?:VLV|VALVE)[\s,-]+GATE|GATE[\s,-]+(?:VLV|VALVE))\b/gi, "gate valve")
     .replace(/\b(?:S?A[\s-]*352)[\s-]*(?:GR(?:ADE)?[.\s-]*)?(LCB|LCC|LC1)\b/gi, "A352 $1")
@@ -275,6 +277,27 @@ export function conflictingFlangeEvidence(request: string, offer: string): strin
     }
   }
   return null;
+}
+
+
+/** A catalogue range supports review, not proof of an exact SKU or stock. */
+export function flangeNominalSizeEvidence(description: string, requested: string, offered: string, catalogue: string): "EXACT" | "RANGE" | "MISMATCH" | null {
+  if (!/\bflanges?\b/i.test(normalizeIndustrialSearchEvidence(description))) return null;
+  const nominal = (value: string) => {
+    const t = value.trim().replace(/^NPS\s*/i, "").replace(/\s*(?:inch(?:es)?|in\.?|[″"])$/i, "");
+    const f = t.match(/^(?:(\d+)[- ])?(\d+)\/(\d+)$/);
+    const n = f ? Number(f[1] ?? 0) + Number(f[2]) / Number(f[3]) : /^\d+(?:\.\d+)?$/.test(t) ? Number(t) : NaN;
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const wanted = nominal(requested);
+  if (wanted === null) return null;
+  const ranges = /\b(?:NPS\s*)?(\d+(?:\.\d+)?(?:\/\d+)?)(?:\s*(?:inches|inch|in\b|[″"]))?\s*(?:to|through|[–—-])\s*(\d+(?:\.\d+)?(?:\/\d+)?)\s*(?:inches|inch|in\b|[″"])/gi;
+  for (const match of catalogue.matchAll(ranges)) {
+    const a = nominal(match[1]), b = nominal(match[2]);
+    if (a !== null && b !== null && a < b && wanted >= a && wanted <= b) return "RANGE";
+  }
+  const single = nominal(offered);
+  return single === null ? null : single === wanted ? "EXACT" : "MISMATCH";
 }
 
 /** Require an ordered size pair. Incomplete catalogue evidence is review-only. */
@@ -363,7 +386,7 @@ export function supplierCatalogueSupportsReview(
   const familyPatterns = [
     /\bsockolets?\b/, /\bthreadolets?\b/, /\bweldolets?\b/, /\breducing tees?\b/, /\bequal tees?\b/,
     /\bgate valves?\b/, /\b(?:seamless pipes?|pipes?.{0,60}\bsmls)\b/,
-    /\bblind(?: raised face)? flanges?\b/, /\bweld neck flanges?\b/,
+    /\bblind(?: raised face)? flanges?\b/, /\bweld neck flanges?\b/, /\bsocket weld flanges?\b/,
   ];
   const wantedFamily = familyPatterns.find((pattern) => pattern.test(wanted));
   if (!wantedFamily || !wantedFamily.test(offered)) return false;
@@ -402,5 +425,35 @@ export function gateValveNominalSizeMatches(description: string, requested: stri
     return sizeToMm(/^\d+(?:\.\d+|\/\d+|[ -]+\d\/\d+)?$/.test(clean) ? clean + " in" : clean);
   };
   const a = inches(requested), b = inches(offered);
+  return a != null && b != null && Math.abs(a - b) <= 0.1;
+}
+
+
+/** Match ASTM A333 grade numbers only when the material standard is anchored. */
+export function a333Grade(value: string | null | undefined, allowBareGrade = false): number | null {
+  const body = value?.trim() ?? "";
+  const match = body.match(/^(?:(?:ASTM|ASME)\s+)?S?A\s*333[\s.-]*(?:GR(?:ADE)?[.\s-]*)?(\d{1,2})$/i) ??
+    (allowBareGrade ? body.match(/^GR(?:ADE)?[.\s-]*(\d{1,2})$/i) : null);
+  return match ? Number(match[1]) : null;
+}
+
+export function a333GradeEvidence(expected: number, material: string | null | undefined, grade: string | null | undefined, standard: string | null | undefined, description: string): "MATCH" | "MISMATCH" | "UNCONFIRMED" {
+  const hasA333 = /\b(?:S?A[\s-]*333)(?=\b|GR)/i.test([material, standard, description].join(" "));
+  const explicit = a333Grade(grade, hasA333) ?? a333Grade(material) ?? a333Grade(standard);
+  if (explicit != null) return explicit === expected ? "MATCH" : "MISMATCH";
+  const grades = new Set([...description.matchAll(/\bS?A\s*333[\s.-]*(?:GR(?:ADE)?[.\s-]*|-\s*)(\d{1,2})\b/gi)].map((m) => Number(m[1])));
+  return grades.size === 1 ? (grades.has(expected) ? "MATCH" : "MISMATCH") : "UNCONFIRMED";
+}
+
+/** Bare sizes are nominal inches only in explicitly ASTM A333 pipe context. */
+export function a333PipeNominalSizeMatches(description: string, material: string | null | undefined, expected: string, offered: string, standard?: string | null): boolean {
+  if (!/\b(?:pipe|smls)\b/i.test(description) || !/\bS?A[\s-]*333(?=\b|GR)/i.test([material, description].join(" ")) ||
+    !/\bB36\s*\.\s*10M?\b/i.test([standard, description].join(" ")) ||
+    /\b(?:OD|outside diameter)\b|\d\s*mm\b/i.test(expected + " " + offered)) return false;
+  const size = (v: string) => {
+    const clean = v.trim().replace(/^NPS\s*/i, "");
+    return sizeToMm(/^\d+(?:\.\d+|\/\d+|[ -]+\d\/\d+)?$/.test(clean) ? clean + " in" : clean);
+  };
+  const a = size(expected), b = size(offered);
   return a != null && b != null && Math.abs(a - b) <= 0.1;
 }

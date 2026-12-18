@@ -6,7 +6,7 @@ const fakeDb = vi.hoisted(() => ({
 }));
 vi.mock("../src/lib/db", () => ({ db: fakeDb }));
 
-import { buildSearchQueries, buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, gateValveNominalSizeMatches, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
+import { buildSearchQueries, buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, a333Grade, a333GradeEvidence, a333PipeNominalSizeMatches, gateValveNominalSizeMatches, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
 import { extractPublicContacts, normalizeSupplierEmail } from "../src/lib/sourcing/contacts";
 import { enrichWithPageEvidence, matchSupplierListing, selectSupplierEvidenceTargets } from "../src/lib/sourcing/engine";
 import { setPublicPageFetcherForTests } from "../src/lib/sourcing/pages";
@@ -167,6 +167,20 @@ describe("quick supplier evidence", () => {
     expect(compareA352GradeEvidence("LCB", "Carbon Steel", null, offer)).toBe("MATCH");
     expect(compareA352GradeEvidence("LCB", "A352LCC", null, "A352 LCC Gate Valve")).toBe("MISMATCH");
     expect(compareA352GradeEvidence("LC1", "A352", null, "A352 gate valve catalog")).toBe("UNCONFIRMED");
+  });
+
+  it("matches ASTM A333 pipe nominal inch sizes and grade shorthand only in context", () => {
+    const title = "6 inch ASTM A333 Gr.6 seamless pipe ASME B36.10M";
+    expect(a333Grade("A333-6")).toBe(6);
+    expect(a333Grade("Gr.6")).toBeNull();
+    expect(a333GradeEvidence(6, "Carbon Steel", "Gr.6", "ASTM A333", title)).toBe("MATCH");
+    expect(a333GradeEvidence(6, "Carbon Steel", "Gr.3", "ASTM A333", title.replace("Gr.6", "Gr.3"))).toBe("MISMATCH");
+    expect(a333GradeEvidence(6, "Carbon Steel", "Gr.6", "ASTM A106", "ASTM A106 grade 6 pipe")).toBe("UNCONFIRMED");
+    expect(a333PipeNominalSizeMatches("PIPE ASTM A333-6", "A333", "6", "6 inch", "ASME B36.10M")).toBe(true);
+    expect(a333PipeNominalSizeMatches("PIPE ASTM A333-6", "A333", "6", "4 inch", "ASME B36.10M")).toBe(false);
+    expect(a333PipeNominalSizeMatches("PIPE ASTM A333-6", "A333", "6", "152.4 mm", "ASME B36.10M")).toBe(false);
+    expect(a333PipeNominalSizeMatches("PIPE ASTM A333-6", "A333", "6", "6 inch")).toBe(false);
+    expect(a333PipeNominalSizeMatches("PIPE ASTM A106", "A106", "6", "6 inch")).toBe(false);
   });
 
   it("rejects cached success from a cross-domain product redirect", async () => {
