@@ -1,4 +1,4 @@
-import { buildUnattendedSearchQueries, conflictingFlangeEvidence, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
+import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, conflictingFlangeEvidence, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { db } from "../db";
 import { getTenantId } from "../tenant";
 import { writeAudit } from "../audit";
@@ -233,6 +233,7 @@ async function discoverForLine(input: {
     reviewStatus: string;
     fastenerSpecJson: string | null;
     industrialSpecJson: string | null;
+    extractedJson: string | null;
   };
   policy: SourcingPolicyRecord;
   now: Date;
@@ -249,6 +250,11 @@ async function discoverForLine(input: {
 }): Promise<{ qualified: QualifiedCandidate[]; evidence: Array<Record<string, unknown>> }> {
   const { item, now, policy, excludedIdentifiers } = input;
   const evidenceOut: Array<Record<string, unknown>> = [];
+  const extracted = parseJson<{ secondarySize?: unknown; otherSpecs?: { secondarySize?: unknown } }>(item.extractedJson ?? "{}", {});
+  const industrial = parseIndustrialSpecJsonSafe(item.industrialSpecJson);
+  const secondary = industrial?.attributes.secondarySize ?? extracted.otherSpecs?.secondarySize ?? extracted.secondarySize;
+  const secondarySize = typeof secondary === "string" && secondary.trim() ? secondary.trim() : null;
+  const primarySize = industrial?.attributes.size ?? item.size;
   const bySupplier = new Map<string, QualifiedCandidate>();
 
   const supplierSelect = {
@@ -316,7 +322,12 @@ async function discoverForLine(input: {
       return;
     }
     // Deterministic specification check when structured fields are available.
-    const mismatch = conflictingFlangeEvidence(item.description, capabilityText) ?? await offeredSpecMismatch(item, args.offeredSpec ?? {});
+    const dimensionMatch = secondarySize ? compoundDimensionEvidence(primarySize, secondarySize, capabilityText) : null;
+    const familyMatch = secondarySize ? compoundFittingFamilyEvidence(item.description, capabilityText) : null;
+    const mismatch = conflictingFlangeEvidence(item.description, capabilityText) ?? await offeredSpecMismatch(item, {
+      ...args.offeredSpec, ...(secondarySize ? { size: null } : {}),
+    }) ?? (familyMatch === "MISMATCH" ? "Offered fitting type conflicts with the request." : dimensionMatch === "MISMATCH" ? "Offered run and branch size do not match the request." :
+      (dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") ? "Catalogue lead; run and branch sizes need confirmation before outreach." : null);
     if (mismatch) {
       evidenceOut.push({
         supplierId: supplier.id,
@@ -324,7 +335,7 @@ async function discoverForLine(input: {
         source,
         qualified: false,
         reason: mismatch,
-        evidenceJson: { detail: args.detail },
+        evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, ...((dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") && mismatch.startsWith("Catalogue lead;") ? { reviewLead: true } : {}) },
       });
       return;
     }
@@ -364,7 +375,7 @@ async function discoverForLine(input: {
       source,
       qualified: true,
       reason: null,
-      evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest, vendorType },
+      evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest, vendorType, capabilityText: capabilityText.slice(0, 1800), compoundConfirmed: dimensionMatch === "MATCH" },
     });
   };
 
@@ -531,6 +542,8 @@ async function discoverForLine(input: {
     (row) =>
       row.source === "SEARCH" &&
       row.supplierId != null &&
+      row.qualified &&
+      (!secondarySize || parseJson<{ compoundConfirmed?: boolean }>(row.evidenceJson, {}).compoundConfirmed === true) &&
       row.createdAt != null &&
       now.getTime() - new Date(row.createdAt).getTime() < searchEvidenceTtlMs,
   );
@@ -549,6 +562,8 @@ async function discoverForLine(input: {
       const country = freshConfig.country ?? "AE";
       const queries = buildUnattendedSearchQueries({
         ...item,
+        size: primarySize,
+        secondarySize,
         location: country === "AE" ? "UAE" : country,
       }, maxSearchQueries);
       const context = {
@@ -560,7 +575,8 @@ async function discoverForLine(input: {
           unit: item.unit ?? "pcs",
           category: item.category,
           material: item.material,
-          size: item.size,
+          size: primarySize,
+          secondarySize,
           grade: item.grade,
           pressureRating: item.pressureRating,
           schedule: item.schedule,
@@ -589,7 +605,18 @@ async function discoverForLine(input: {
           const sourceUrl = candidate.sourceUrl ?? (evidence.sourceUrl as string | undefined) ?? null;
           const snippet = candidate.snippet ?? (evidence.snippet as string | undefined) ?? "";
           const displayName = String(candidate.supplierName ?? candidate.title ?? "search listing").trim();
-          const mismatch = await offeredSpecMismatch(item, offeredSpec);
+          const capability = [candidate.title, snippet].filter(Boolean).join(" ");
+          const dimensionMatch = secondarySize ? compoundDimensionEvidence(primarySize, secondarySize, capability) : null;
+          const familyMatch = secondarySize ? compoundFittingFamilyEvidence(item.description, capability) : null;
+          const gradeText = normalizedText(normalizeIndustrialSearchEvidence(item.grade ?? ""));
+          const capabilityText = normalizedText(normalizeIndustrialSearchEvidence(capability));
+          const namedCompound = /\b(?:sockolet|weldolet|threadolet|reducing tee|equal tee)\b/i.test(normalizeIndustrialSearchEvidence(item.description));
+          const credibleLead = descriptionMatches(item.description, capability) >= 0.55 ||
+            (namedCompound && familyMatch === "MATCH" && Boolean(gradeText) && (" " + capabilityText + " ").includes(" " + gradeText + " "));
+          const mismatch = conflictingFlangeEvidence(item.description, capability) ??
+            await offeredSpecMismatch(item, { ...offeredSpec, ...(secondarySize ? { size: null } : {}) }) ??
+            (familyMatch === "MISMATCH" ? "Offered fitting type conflicts with the request." : dimensionMatch === "MISMATCH" ? "Offered run and branch size do not match the request." :
+             (dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") ? "Catalogue lead; run and branch sizes need confirmation before outreach." : null);
           if (mismatch) {
             evidenceOut.push({
               supplierId: null,
@@ -597,7 +624,11 @@ async function discoverForLine(input: {
               source: "SEARCH",
               qualified: false,
               reason: mismatch,
-              evidenceJson: { detail: `Fresh search result: ${displayName}`, sourceUrl },
+              evidenceJson: {
+                detail: `Fresh search result: ${displayName}`, sourceUrl,
+                ...((dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") && mismatch.startsWith("Catalogue lead;") &&
+                  credibleLead ? { reviewLead: true } : {}),
+              },
             });
             continue;
           }
@@ -644,6 +675,7 @@ async function discoverForLine(input: {
                 priceOnRequest: true,
                 contactStatus,
                 contactProvenance,
+                ...(sourceUrl && credibleLead ? { reviewLead: true } : {}),
                 contactLinks: contacts.contactLinks.slice(0, 3),
               },
             });
@@ -728,7 +760,8 @@ async function discoverForLine(input: {
             };
           }
         }
-      } else {
+      }
+      if (result.status !== "OK" || !result.candidates.length) {
         // Record explicit provider outcomes (FAILED / SKIPPED / NOT_CONFIGURED)
         // as evidence so recovery and attempts are visible and auditable.
         evidenceOut.push({
@@ -770,15 +803,21 @@ async function discoverForLine(input: {
   // 4. Existing recorded evidence rows (idempotent re-runs).
   for (const existing of input.existingEvidence) {
     if (!existing.supplierId) continue;
-    if (existing.qualified && existing.source === "MANUAL_EVIDENCE") {
+    const saved = parseJson<{ compoundConfirmed?: boolean; capabilityText?: string; sourceUrl?: string; detail?: string; priceOnRequest?: boolean }>(existing.evidenceJson, {});
+    const qualifiedRecentSearch = existing.source === "SEARCH" &&
+      existing.createdAt != null && now.getTime() - new Date(existing.createdAt).getTime() < searchEvidenceTtlMs &&
+      (!secondarySize || saved.compoundConfirmed === true) && Boolean(saved.capabilityText);
+    if (existing.qualified && (existing.source === "MANUAL_EVIDENCE" || qualifiedRecentSearch)) {
       const supplier = await db.supplier.findUnique({ where: { id: existing.supplierId }, select: supplierSelect });
       if (supplier) {
         await consider({
           supplier: supplier as unknown as SupplierRow,
           source: existing.source,
           score: 1,
-          detail: "Recorded sourcing evidence.",
-          capabilityText: `${existing.supplierName} ${existing.evidenceJson}`,
+          detail: saved.detail ?? "Recorded sourcing evidence.",
+          sourceUrl: saved.sourceUrl,
+          priceOnRequest: saved.priceOnRequest,
+          capabilityText: saved.capabilityText ?? `${existing.supplierName} ${existing.evidenceJson}`,
         });
       }
     }
@@ -1004,11 +1043,15 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
 
     // Persist evidence rows idempotently per run (append-only audit trail is fine,
     // but avoid unbounded duplicates on replay by keying on supplier+source+detail).
+    const evidenceKey = (id: unknown, source: unknown, qualified: unknown, reason: unknown, json: string) => {
+      const proof = parseJson<{ sourceUrl?: string; status?: string; detail?: string; error?: string; reviewLead?: boolean }>(json, {});
+      return JSON.stringify([id, source, qualified === true, proof.reviewLead === true, proof.sourceUrl ?? null, proof.status ?? reason ?? null, proof.detail ?? proof.error?.slice(0, 120) ?? null]);
+    };
     const existingKeys = new Set(
-      existingEvidence.map((row) => `${row.supplierId ?? ""}:${row.source}:${row.evidenceJson.slice(0, 160)}`),
+      existingEvidence.map((row) => evidenceKey(row.supplierId ?? row.supplierName, row.source, row.qualified, row.reason, row.evidenceJson)),
     );
     for (const row of discovered.evidence) {
-      const key = `${row.supplierId ?? row.supplierName ?? ""}:${row.source}:${JSON.stringify(row.evidenceJson ?? {}).slice(0, 160)}`;
+      const key = evidenceKey(row.supplierId ?? row.supplierName ?? "", row.source, row.qualified, row.reason, JSON.stringify(row.evidenceJson ?? {}));
       if (existingKeys.has(key)) continue;
       existingKeys.add(key);
       await db.sourcingCandidateEvidence.create({
@@ -1041,6 +1084,11 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
         score: candidate.score,
         sources: candidate.sources,
       })),
+      providerOutcome: discovered.evidence.filter((row) => row.supplierName === "search-provider")
+        .map((row) => {
+          const entry = row.evidenceJson as { status?: string; error?: string } | undefined;
+          return entry?.status ?? (entry?.error ? "FAILED" : null);
+        }).find(Boolean) ?? null,
       exclusionCount: discovered.evidence.filter((row) => row.qualified === false).length,
     };
     await db.sourcingDiscoveryLine.update({

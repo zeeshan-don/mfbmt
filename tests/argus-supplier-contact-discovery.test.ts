@@ -6,7 +6,7 @@ const fakeDb = vi.hoisted(() => ({
 }));
 vi.mock("../src/lib/db", () => ({ db: fakeDb }));
 
-import { buildSearchQueries, buildUnattendedSearchQueries, conflictingFlangeEvidence, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
+import { buildSearchQueries, buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, conflictingFlangeEvidence, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
 import { extractPublicContacts, normalizeSupplierEmail } from "../src/lib/sourcing/contacts";
 import { enrichWithPageEvidence, matchSupplierListing, selectSupplierEvidenceTargets } from "../src/lib/sourcing/engine";
 import { setPublicPageFetcherForTests } from "../src/lib/sourcing/pages";
@@ -91,6 +91,28 @@ describe("quick supplier evidence", () => {
     expect(conflictingFlangeEvidence(line, supplier.replace("blind flange", "weld neck flange"))).toMatch(/type/);
     expect(conflictingFlangeEvidence(line, supplier.replace("Class 150", "Class 300"))).toMatch(/pressure class/);
     expect(conflictingFlangeEvidence(line, supplier.replace("raised face", "RTJ"))).toMatch(/facing/);
+  });
+
+  it.each([
+    ["SOCKOLET A105 CL3000", "24", "1.5", /24 inch x 1.5.*sockolet/],
+    ["WELDOLET A105", "24", "3", /24 inch x 3.*weldolet/],
+    ["RED TEE A234 WPB", "6", "3", /6 inch x 3.*reducing tee/],
+    ["GATE VLV API 600", "4", null, /4 inch.*gate valve/],
+  ])("keeps both sizes and expands the family for %s", (description, size, secondarySize, expected) => {
+    const result = buildUnattendedSearchQueries({ description, size, secondarySize, location: "UAE" });
+    expect(result[0]).toMatch(expected);
+    if (secondarySize) expect(result[1]).not.toMatch(/\d\s+x\s+\d/);
+    expect(result).toHaveLength(2);
+  });
+
+  it("requires the ordered run and branch sizes before automatic sourcing", () => {
+    expect(compoundDimensionEvidence("24", "1.5", 'Sockolet 24" × 1-1/2"')).toBe("MATCH");
+    expect(compoundDimensionEvidence("24", "1.5", "sockolet 1.5 x 24")).toBe("MISMATCH");
+    expect(compoundDimensionEvidence("24", "1.5", "Sockolet 24 in x 2 in")).toBe("MISMATCH");
+    expect(compoundDimensionEvidence("24", "1.5", "Sockolet available in many sizes")).toBe("UNCONFIRMED");
+    expect(compoundFittingFamilyEvidence("Sockolet 24 x 1.5", "Socket weld outlet 24 x 1.5")).toBe("MATCH");
+    expect(compoundFittingFamilyEvidence("Sockolet 24 x 1.5", "Weldolet 24 x 1.5")).toBe("MISMATCH");
+    expect(compoundDimensionEvidence("6", "3", "reducing tee 6 x 4, 6 x 3")).toBe("MATCH");
   });
 
   it("rejects cached success from a cross-domain product redirect", async () => {

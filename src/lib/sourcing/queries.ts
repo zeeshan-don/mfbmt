@@ -8,6 +8,7 @@ import {
 export type QueryInput = {
   description: string;
   size?: string | null;
+  secondarySize?: string | null;
   material?: string | null;
   grade?: string | null;
   pressureRating?: string | null;
@@ -202,19 +203,25 @@ export function buildUnattendedSearchQueries(item: QueryInput, limit = 2): strin
     [/\b(?:FLG\s+WN|WN\s+(?:FLG|FLANGE)|WELD\s+NECK\s+FLANGE)\b/i, "weld neck flange"],
     [/\b(?:EL[\s-]?90|90\s*DEG(?:REE)?\s+ELBOW)\b/i, "90 degree elbow"],
     [/\b(?:EL[\s-]?45|45\s*DEG(?:REE)?\s+ELBOW)\b/i, "45 degree elbow"],
+    [/\b(?:sock[\s-]*olet|socket[\s-]*weld[\s-]+outlet)\b/i, "sockolet"],
+    [/\b(?:thread[\s-]*olet|threaded[\s-]+outlet)\b/i, "threadolet"],
+    [/\b(?:weld[\s-]*olet|butt[\s-]*weld[\s-]+outlet)\b/i, "weldolet"],
+    [/\b(?:RED|REDUCING|REDUCED)[\s-]+TEE\b/i, "reducing tee"],
+    [/\b(?:GATE\s+(?:VLV|VALVE)|(?:VLV|VALVE)[\s,-]+GATE)\b/i, "gate valve"],
     [/\bEQ[\s-]+TEE\b/i, "equal tee"],
     [/\b(?:FLG|FLANGE)\b/i, "flange"],
     [/\b(?:seamless\s+pipe|pipe.*\bSMLS)\b/i, "seamless pipe"],
   ];
   const family = families.find(([pattern]) => pattern.test(text))?.[1];
-  if (!family) return buildSearchQueries(item, limit);
+  if (!family) return buildSearchQueries(item.secondarySize && item.size ? { ...item, size: item.size + " x " + item.secondarySize } : item, limit);
   const grade = item.grade?.replace(/[.-]+/g, " ").replace(/\bGR\s+/i, "").replace(/(\d)\s*CL\s*(\d+)\b/i, "$1 Class $2").replace(/\bCL\s*(\d+)\b/i, "Class $1");
   const rating = (item.pressureRating ?? text.match(/\bCL\s*\d{2,4}\b/i)?.[0])?.replace(/^CL(?:ASS)?\s*/i, "Class ");
   const size = item.size && /^\d+(?:\.\d+)?$/.test(item.size.trim()) ? item.size.trim() + " inch" : item.size;
+  const dimensions = size && item.secondarySize ? size + " x " + item.secondarySize : size;
   const standard = item.standard ?? text.match(/\bASME\s+B\d+(?:\.\d+)+/i)?.[0];
   const face = /\bRF\b/i.test(text) ? "raised face" : /\bRTJ\b/i.test(text) ? "RTJ" : null;
   const location = item.location?.trim();
-  const focused = [size, grade ?? item.material, family, rating, face, item.schedule, standard, "supplier", location].filter(Boolean).join(" ").replace(/\s+/g, " ");
+  const focused = [dimensions, grade ?? item.material, family, rating, face, item.schedule, standard, "supplier", location].filter(Boolean).join(" ").replace(/\s+/g, " ");
   const catalogue = dedupeWords([grade ?? item.material, family, standard, "supplier stockist catalogue", location].filter(Boolean).join(" "));
   return [...new Set([focused, catalogue, ...buildSearchQueries(item, limit)])].slice(0, Math.max(1, limit));
 }
@@ -226,6 +233,12 @@ export function normalizeIndustrialSearchEvidence(text: string): string {
     .replace(/\bBLD\s+FLG\b/gi, "blind flange")
     .replace(/\b(?:FLG\s+WN|WN\s+FLG)\b/gi, "weld neck flange")
     .replace(/\bFLG\b/gi, "flange")
+    .replace(/\bVLV\b/gi, "valve")
+    .replace(/\bRED[\s-]+TEE\b/gi, "reducing tee")
+    .replace(/\bEQ[\s-]+TEE\b/gi, "equal tee")
+    .replace(/\bsocket[\s-]+weld[\s-]+outlet\b/gi, "sockolet")
+    .replace(/\bthreaded[\s-]+outlet\b/gi, "threadolet")
+    .replace(/\bbutt[\s-]+weld[\s-]+outlet\b/gi, "weldolet")
     .replace(/\bBLRF\b/gi, "blind raised face flange")
     .replace(/\bCL(?:ASS)?\s*(\d{2,4})\b/gi, "class $1")
     .replace(/\bRF\b/gi, "raised face")
@@ -252,4 +265,35 @@ export function conflictingFlangeEvidence(request: string, offer: string): strin
     }
   }
   return null;
+}
+
+/** Require an ordered size pair. Incomplete catalogue evidence is review-only. */
+export function compoundDimensionEvidence(run: string | null, branch: string | null, offer: string): "MATCH" | "MISMATCH" | "UNCONFIRMED" {
+  if (!run || !branch) return "UNCONFIRMED";
+  const mm = (v: string) => {
+    const val = v.replace(/[“”″]/g, '"').replace(/^NPS\s*/i, "").trim();
+    return sizeToMm(/^\d+(?:\.\d+|\/\d+|[ -]+\d\/\d+)?$/.test(val) ? val + "in" : val);
+  };
+  const wantedRun = mm(run), wantedBranch = mm(branch);
+  if (wantedRun == null || wantedBranch == null) return "UNCONFIRMED";
+  const d = /(?:DN\s*|NPS\s*)?\d+(?:[ -]+\d\/\d+|\/\d+|\.\d+)?\s*(?:inch(?:es)?\b|in\b|mm\b|["“”″])?/.source;
+  const pairs = new RegExp("(?<![\\w./])(" + d + ")\\s*[x×]\\s*(" + d + ")(?![\\w./])", "gi");
+  let found = false;
+  for (const m of offer.matchAll(pairs)) {
+    const actualRun = mm(m[1]), actualBranch = mm(m[2]);
+    if (actualRun == null || actualBranch == null) continue;
+    found = true;
+    if (Math.abs(wantedRun - actualRun) <= 0.15 && Math.abs(wantedBranch - actualBranch) <= 0.15) return "MATCH";
+  }
+  return found ? "MISMATCH" : "UNCONFIRMED";
+}
+
+/** Named fittings with different branch connections are not substitutes. */
+export function compoundFittingFamilyEvidence(request: string, offer: string): "MATCH" | "MISMATCH" | "UNCONFIRMED" {
+  const families = (s: string) => new Set(normalizeIndustrialSearchEvidence(s).toLowerCase().match(/\b(sockolet|threadolet|weldolet|reducing tee|equal tee)\b/g) ?? []);
+  const required = [...families(request)];
+  if (required.length !== 1) return "MATCH";
+  const offered = families(offer);
+  if (!offered.size) return "UNCONFIRMED";
+  return offered.has(required[0]) ? "MATCH" : "MISMATCH";
 }

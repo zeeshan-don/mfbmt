@@ -68,6 +68,7 @@ export type AdapterContext = {
     category?: string | null;
     material?: string | null;
     size?: string | null;
+    secondarySize?: string | null;
     grade?: string | null;
     pressureRating?: string | null;
     schedule?: string | null;

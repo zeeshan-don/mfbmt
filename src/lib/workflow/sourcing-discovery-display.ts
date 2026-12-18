@@ -31,3 +31,24 @@ export function discoverySummary(rows: DiscoveryDisplayRow[]) {
     waiting: rows.filter((row) => row.status === "PENDING" || row.status === "RUNNING").length,
   };
 }
+
+export function publicLeadUrl(raw: string | null): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (!(u.protocol === "https:" || u.protocol === "http:") || u.username || u.password ||
+      !u.hostname.includes(".") || /^[0-9.]+$/.test(u.hostname) ||
+      /\.(local|internal|localhost|lan)$/i.test(u.hostname)) return null;
+    u.search = "";
+    u.hash = "";
+    return u.toString();
+  } catch { return null; }
+}
+
+export function providerOutcomeLabel(outcome: string | null | undefined) {
+  if (outcome === "PARTIAL" || outcome === "EMPTY" || outcome === "NO_RESULTS") return "Web search returned no usable results";
+  if (outcome === "RATE_LIMITED") return "Web search rate limited";
+  if (outcome === "FAILED") return "Web search failed";
+  if (outcome === "SKIPPED" || outcome === "NOT_CONFIGURED") return "Web search unavailable";
+  return null;
+}

@@ -43,7 +43,8 @@ import { formatDate, formatDateTime, formatMoney, formatQty, timeAgo, truncate }
 
 import { Badge, Button, ButtonLink, Card, CardHeader, EmptyState, Notice, statusTone, inputClass } from "@/components/ui";
 import { ProcurementReview } from "@/components/procurement-review";
-import { discoveryDisplay, discoverySummary } from "@/lib/workflow/sourcing-discovery-display";
+import { discoveryDisplay, discoverySummary, publicLeadUrl, providerOutcomeLabel } from "@/lib/workflow/sourcing-discovery-display";
+import { publicSourcingEvidence } from "@/lib/workflow/sourcing-discovery-evidence";
 import { ArgusSourcingPanel } from "@/components/argus-sourcing-panel";
 import { previewOfferSelection } from "@/lib/unattended/selection";
 import { selectArgusOfferAction } from "@/app/actions/unattended";
@@ -315,13 +316,37 @@ export default async function EnquiryDetailPage({
 
   const progress = await recentProgressForEnquiry(user.organizationId, enquiry.id, 6);
 
-  const [discoveryRows, latestPlan, latestQuote] = await Promise.all([
+  const [discoveryRows, latestPlan, latestQuote, evidence] = await Promise.all([
     db.sourcingDiscoveryLine.findMany({ where: { organizationId: user.organizationId, enquiryId: enquiry.id, enquiryItemId: { in: enquiry.items.map((item) => item.id) } }, select: { enquiryItemId: true, status: true, updatedAt: true, resultJson: true } }),
     db.sourcingAllocationPlan.findFirst({ where: { enquiryId: enquiry.id }, orderBy: { version: "desc" } }),
     Promise.resolve(enquiry.quotations[0] ?? null),
+    publicSourcingEvidence(user.organizationId, enquiry.id),
   ]);
   const discoveryByItem = new Map(discoveryRows.map((row) => [row.enquiryItemId, row]));
   const discovery = discoverySummary(discoveryRows);
+  const leadsByItem = new Map<string, Map<string, { name: string; url: string; missingCompoundSize: boolean }>>();
+  const providerByItem = new Map<string, string>();
+  for (const row of evidence) {
+    const outcome = providerOutcomeLabel(row.outcome);
+    if (outcome) providerByItem.set(row.enquiryItemId, outcome);
+    const url = publicLeadUrl(row.url);
+    if (!url || !row.name.trim()) continue;
+    const leads = leadsByItem.get(row.enquiryItemId) ?? new Map();
+    leads.set(new URL(url).hostname, { name: row.name.slice(0, 120), url, missingCompoundSize: row.missingCompoundSize });
+    leadsByItem.set(row.enquiryItemId, leads);
+  }
+  for (const row of discoveryRows) {
+    const result = parseJson<{ providerOutcome?: string | null }>(row.resultJson, {});
+    if (result?.providerOutcome === "OK") providerByItem.delete(row.enquiryItemId);
+    else {
+      const current = providerOutcomeLabel(result?.providerOutcome);
+      if (current) providerByItem.set(row.enquiryItemId, current);
+    }
+  }
+  const distinctReviewSuppliers = new Set([...leadsByItem.values()].flatMap((leads) => [...leads.keys()])).size;
+  const activeWithoutQualified = discoveryRows.filter((row) => row.status === "DONE" && discoveryDisplay(row)?.label === "No qualifying suppliers");
+  const reviewLines = activeWithoutQualified.filter((row) => leadsByItem.has(row.enquiryItemId)).length;
+  const providerIssueLines = activeWithoutQualified.filter((row) => !leadsByItem.has(row.enquiryItemId) && providerByItem.has(row.enquiryItemId)).length;
   const planStandardCost = latestPlan?.standardTotal != null ? Number(latestPlan.standardTotal) : null;
   const planFasterCost = latestPlan?.fasterTotal != null ? Number(latestPlan.fasterTotal) : null;
   const quotationSelling = latestQuote ? latestQuote.subtotal : null;
@@ -400,7 +425,7 @@ export default async function EnquiryDetailPage({
         <h2 className="text-sm font-semibold text-ink">Compare suppliers</h2>
         {discoveryRows.length > 0 ? (
           <Notice tone={discovery.failed || (discovery.noMatch > 0 && !discovery.waiting) ? "warn" : "info"}>
-            Automatic sourcing: {discovery.checked} lines checked, {discovery.leads} with qualifying supplier leads, {discovery.waiting} pending, {discovery.skipped} skipped, {discovery.failed} failed.
+            Automatic sourcing: {discovery.checked} lines checked, {discovery.leads} with qualified suppliers, {reviewLines} with public leads to verify ({distinctReviewSuppliers} distinct supplier sites shown), {providerIssueLines} with provider issues or empty results, {discovery.waiting} pending, {discovery.skipped} skipped, {discovery.failed} failed.
           </Notice>
         ) : null}
         <ArgusSourcingPanel
@@ -983,6 +1008,8 @@ export default async function EnquiryDetailPage({
               const lineReadiness = procurementReadiness(item);
               const supplierSearch = supplierSearchEligibility(item);
               const automatic = discoveryDisplay(discoveryByItem.get(item.id));
+              const publicLeads = [...(leadsByItem.get(item.id)?.values() ?? [])];
+              const providerOutcome = providerByItem.get(item.id);
               const missing = lineReadiness.missingFields;
               const proof = parseJson<Partial<PacketItem>>(item.extractedJson, {});
               const row = proof.procurementEvidence;
@@ -1218,11 +1245,23 @@ export default async function EnquiryDetailPage({
 
                       <Badge tone={item.sourcingStatus === "NOT_STARTED" && automatic ? automatic.tone : statusTone(item.sourcingStatus)}>
 
-                        {item.sourcingStatus === "NOT_STARTED" && automatic ? automatic.label : label(SOURCING_STATUS_LABELS, item.sourcingStatus)}
+                        {item.sourcingStatus === "NOT_STARTED" && automatic ? (automatic.label === "No qualifying suppliers" && publicLeads.length ? "Public leads to verify" : automatic.label) : label(SOURCING_STATUS_LABELS, item.sourcingStatus)}
 
                       </Badge>
 
                       {item.approvedOfferId ? <Badge tone="ok">Supplier approved</Badge> : null}
+                      {automatic?.label === "No qualifying suppliers" && !publicLeads.length && providerOutcome ? (
+                        <span className="text-xs text-soft">{providerOutcome}</span>
+                      ) : null}
+                      {publicLeads.length ? (
+                        <details className="w-full text-xs text-soft">
+                          <summary className="cursor-pointer">Public leads to verify (not eligible for automatic RFQ)</summary>
+                          <p>Published evidence does not confirm every required dimension, project specification, or exact availability.</p>
+                          <ul className="list-disc pl-5">
+                            {publicLeads.map((lead) => <li key={lead.url}><a href={lead.url} target="_blank" rel="noreferrer" className="underline">{lead.name}</a>{lead.missingCompoundSize ? " (run and branch sizes need confirmation)" : null}</li>)}
+                          </ul>
+                        </details>
+                      ) : null}
 
                     </div>
 

@@ -1,3 +1,4 @@
+import { rfqLineDescription } from "./rfqSpecs";
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { lockCommercialEnquiry } from "../commercial/enquiryLock";
@@ -182,7 +183,7 @@ export async function buildPlanPayload(enquiryId: string): Promise<PlanPayload> 
     lines.push({
       enquiryItemId: item.id,
       lineNo: item.lineNo,
-      description: item.description,
+      description: rfqLineDescription(item),
       quantity: item.quantity ?? toSource + fromStock,
       unit: item.unit ?? "pcs",
       toSource,
