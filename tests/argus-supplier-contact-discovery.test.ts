@@ -7,6 +7,7 @@ const fakeDb = vi.hoisted(() => ({
 vi.mock("../src/lib/db", () => ({ db: fakeDb }));
 
 import { buildSearchQueries } from "../src/lib/sourcing/queries";
+import { extractPublicContacts, normalizeSupplierEmail } from "../src/lib/sourcing/contacts";
 import { enrichWithPageEvidence, matchSupplierListing, selectSupplierEvidenceTargets } from "../src/lib/sourcing/engine";
 import { setPublicPageFetcherForTests } from "../src/lib/sourcing/pages";
 import * as sharedWork from "../src/lib/sourcing/sharedWork";
@@ -110,6 +111,45 @@ describe("quick supplier evidence", () => {
 });
 
 describe("prospect contact protection", () => {
+  it("normalizes the live site shapes and excludes bogus recipients before saving a primary or its evidence", async () => {
+    const raw = "mailto:sales@mfindllc.com?subject=RFQ";
+    const actual = "sales@mfindllc.com";
+    const page = "https://mfindllc.com/product";
+    const contact = "https://mfindllc.com/contact";
+    const badLink = "mailto:someone@another.test,third@another.test?bcc=extra@another.test";
+    const found = extractPublicContacts(
+      "you@company.com " + actual + ". Contact " + raw,
+      page,
+      [raw, badLink, "mailto:" + actual + "?subject=Question&cc=hidden@another.test"],
+      '<script type="application/ld+json">{"email":"' + raw + '"}</script>',
+    );
+    expect(found.emails).toEqual([actual]);
+    expect(normalizeSupplierEmail("MAILTO:Sales%40mfindllc.com?subject=Price")).toBe(actual);
+    expect(normalizeSupplierEmail("mailto:sales%40mfindllc.com%0A")).toBeNull();
+    expect(normalizeSupplierEmail("mailto:a@parts.example,b@parts.example")).toBeNull();
+    expect(normalizeSupplierEmail("sales@mfindllc.com?subject=RFQ")).toBeNull();
+    expect(normalizeSupplierEmail("someone@example.com")).toBeNull();
+    expect(normalizeSupplierEmail("you@company.com")).toBeNull();
+    expect(normalizeSupplierEmail("sales@mfindllc..com")).toBeNull();
+
+    fakeDb.supplier.findFirst.mockResolvedValue({ id: "prospect", email: null, phone: null, lastVerifiedAt: null, identityStatus: "DOMAIN_OBSERVED" });
+    fakeDb.supplierContact.findFirst.mockResolvedValue(null);
+    const candidate = listing(description, page);
+    // Simulate old cached evidence with the placeholder first, a raw URI and
+    // a duplicate bare address; the URI-keyed citation is the actual source.
+    candidate.evidence = { publicContacts: {
+      emails: ["you@company.com", raw, actual, "fake@example.com", badLink],
+      sourceUrl: page, emailSourceUrls: { [raw]: contact, "you@company.com": page },
+    } };
+    await upsertProspectFromCandidate(candidate, request.category);
+    expect(fakeDb.supplier.updateMany).toHaveBeenCalledTimes(1);
+    expect(fakeDb.supplier.updateMany).toHaveBeenCalledWith({
+      where: { id: "prospect", email: null, identityStatus: { notIn: ["VERIFIED", "CONTACT_CONFIRMED"] }, lastVerifiedAt: null },
+      data: { email: actual },
+    });
+    expect(fakeDb.supplierContact.create).toHaveBeenCalledTimes(1);
+    expect(fakeDb.supplierContact.create).toHaveBeenCalledWith({ data: expect.objectContaining({ email: actual, sourceUrl: contact, isPrimary: false }) });
+  });
   it("keeps a verified primary email intact and records new observed mail as non-primary at the exact URL", async () => {
     const verified = { id: "verified-supplier", email: "verified@parts.example", phone: null, identityStatus: "VERIFIED", lastVerifiedAt: new Date() };
     fakeDb.supplier.findFirst.mockResolvedValue(verified);

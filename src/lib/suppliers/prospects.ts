@@ -1,7 +1,7 @@
 import { db } from "../db";
 import { stringifyJson } from "../json";
 import type { SourcingCandidate } from "../sourcing/types";
-import { normalizeDomain } from "../sourcing/contacts";
+import { normalizeDomain, normalizeSupplierEmail, normalizeSupplierEmails } from "../sourcing/contacts";
 import { directoryHostOf } from "../sourcing/classification";
 import { writeAudit } from "../audit";
 import { createDraftSupplierQuoteRequest, sendSupplierQuoteRequest } from "../workflow/supplierQuotes";
@@ -29,20 +29,24 @@ function contactsFromEvidence(candidate: SourcingCandidate): EvidenceContacts {
   const raw = candidate.evidence?.publicContacts;
   if (!raw || typeof raw !== "object") return {};
   const record = raw as Record<string, unknown>;
-  const emailSourceUrls = typeof record.emailSourceUrls === "object" && record.emailSourceUrls
-    ? Object.fromEntries(Object.entries(record.emailSourceUrls).filter(
-        (entry): entry is [string, string] => typeof entry[1] === "string" &&
-          /^https?:\/\//i.test(entry[1]) && normalizeDomain(entry[1]) === normalizeDomain(candidate.sourceUrl),
-      ))
-    : undefined;
+  const emailSourceUrls = new Map<string, string>();
+  if (record.emailSourceUrls && typeof record.emailSourceUrls === "object") {
+    for (const [rawEmail, url] of Object.entries(record.emailSourceUrls)) {
+      const email = normalizeSupplierEmail(rawEmail);
+      if (email && !emailSourceUrls.has(email) && typeof url === "string" &&
+          /^https?:\/\//i.test(url) && normalizeDomain(url) === normalizeDomain(candidate.sourceUrl)) {
+        emailSourceUrls.set(email, url);
+      }
+    }
+  }
   return {
-    emails: Array.isArray(record.emails) ? record.emails.filter((value): value is string => typeof value === "string") : [],
+    emails: Array.isArray(record.emails) ? normalizeSupplierEmails(record.emails) : [],
     phones: Array.isArray(record.phones) ? record.phones.filter((value): value is string => typeof value === "string") : [],
     contactLinks: Array.isArray(record.contactLinks)
       ? record.contactLinks.filter((value): value is string => typeof value === "string")
       : [],
     sourceUrl: typeof record.sourceUrl === "string" ? record.sourceUrl : candidate.sourceUrl ?? undefined,
-    emailSourceUrls,
+    emailSourceUrls: Object.fromEntries(emailSourceUrls),
   };
 }
 

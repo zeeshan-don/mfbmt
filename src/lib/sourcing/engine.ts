@@ -25,7 +25,7 @@ import type { AdapterContext, CoverageEntry, SourcingCandidate } from "./types";
 import { getOrgLimits } from "../limits";
 import { PAGE_TTL_MS, reuseSourcingWork, supplierResourceKey } from "./sharedWork";
 import { productDiscoveryDescription } from "./productSearch";
-import { extractPublicContacts, normalizeDomain } from "./contacts";
+import { extractPublicContacts, normalizeDomain, normalizeSupplierEmails } from "./contacts";
 import { upsertProspectsAndDraftRfqs } from "../suppliers/prospects";
 import { compareSourcedSuppliers } from "./aiCompare";
 import { writeAudit } from "../audit";
@@ -205,7 +205,7 @@ export async function enrichWithPageEvidence(candidates: SourcingCandidate[], re
     // /about page. When the product page did not expose an email or phone,
     // follow a small number of those links so the supplier is not recorded
     // without a reachable contact.
-    let publicContacts = page.publicContacts;
+    let publicContacts = { ...page.publicContacts, emails: normalizeSupplierEmails(page.publicContacts.emails) };
     const emailSourceUrls = new Map(publicContacts.emails.map((email) => [email, publicContacts.sourceUrl]));
     if ((publicContacts.emails.length === 0 || publicContacts.phones.length === 0) && publicContacts.contactLinks.length > 0) {
       for (const link of publicContacts.contactLinks.filter((url) => normalizeDomain(url) === normalizeDomain(publicContacts.sourceUrl)).slice(0, 2)) {
