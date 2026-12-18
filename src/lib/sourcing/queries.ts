@@ -297,3 +297,47 @@ export function compoundFittingFamilyEvidence(request: string, offer: string): "
   if (!offered.size) return "UNCONFIRMED";
   return offered.has(required[0]) ? "MATCH" : "MISMATCH";
 }
+
+
+const DIMENSIONAL_STANDARD = /\b(?:(?:ASME|ANSI)\s*(B\d+(?:\.\d+)+[A-Z]?|B\d+\s*\.\s*\d+(?:\.\d+)*[A-Z]?)|MSS\s*SP[\s-]*(\d+)|API\s*(\d+[A-Z]*))\b/gi;
+const MATERIAL_STANDARD = /\b(?:ASTM|ASME)?\s*(?:SA[\s-]*|A[\s-]*)(105|106|182|193|194|234|312|333|350|352|420|516|694|860)\b/gi;
+const CARBON_STEEL_CODES = new Set(["A105", "A106", "A234", "A333", "A350", "A352", "A420", "A516", "A694", "A860"]);
+const genericCarbonSteel = (v: string) => /^(?:carbon\s*steel|cs)$/i.test(v.trim());
+const dimensionalCodes = (text: string) => [...new Set([...text.matchAll(DIMENSIONAL_STANDARD)].map((m) =>
+  m[1] ? "ASME " + m[1].replace(/\s+/g, "").toUpperCase() : m[2] ? "MSS SP-" + m[2] : "API " + m[3].toUpperCase()))];
+const materialCodes = (text: string) => [...new Set([...text.matchAll(MATERIAL_STANDARD)].map((m) => "A" + m[1]))];
+
+/** Separate engineering dimensions from material specifications. Provider
+ * extractors may store either under standard; context identifies their role. */
+export function compareSupplierSpecificationRoles(
+  requested: { standard?: string | null; material?: string | null; grade?: string | null },
+  offered: { standard?: string | null; material?: string | null; grade?: string | null },
+  capability = "",
+): { standardMismatch: boolean; dimensionUnconfirmed: boolean; materialMismatch: boolean; materialUnconfirmed: boolean; compatibleMaterialFamily: boolean; materialEvidenceConfirmed: boolean } {
+  const expectedDims = dimensionalCodes(requested.standard ?? "");
+  const parsedDims = dimensionalCodes(offered.standard ?? "");
+  const catalogueDims = dimensionalCodes(capability);
+  const allDims = new Set([...parsedDims, ...catalogueDims]);
+  const requiredConfirmed = expectedDims.length > 0 && expectedDims.every((v) => allDims.has(v));
+  const hasCrossRoleExtraction = materialCodes(offered.standard ?? "").length > 0 && parsedDims.length === 0;
+  const parsedDimensionConflict = parsedDims.length > 0 && !parsedDims.some((v) => expectedDims.includes(v));
+  const dimensionUnconfirmed = expectedDims.length > 0 && (
+    !requiredConfirmed && (hasCrossRoleExtraction && allDims.size === 0 || allDims.size > 1) ||
+    requiredConfirmed && parsedDimensionConflict && allDims.size > expectedDims.length
+  );
+  const standardMismatch = expectedDims.length > 0 ? !requiredConfirmed && allDims.size > 0 && !dimensionUnconfirmed :
+    Boolean(requested.standard && offered.standard && !materialCodes(requested.standard).length &&
+      !materialCodes(offered.standard).length && requested.standard.toUpperCase().replace(/[^A-Z0-9]+/g,"") !== offered.standard.toUpperCase().replace(/[^A-Z0-9]+/g,""));
+  const reqMaterial = materialCodes([requested.material, requested.grade, requested.standard].filter(Boolean).join(" "));
+  const directMaterial = materialCodes([offered.material, offered.grade, offered.standard].filter(Boolean).join(" "));
+  const catalogueMaterial = materialCodes(capability);
+  const materialEvidenceConfirmed = reqMaterial.length > 0 && reqMaterial.some((code) => directMaterial.includes(code) || catalogueMaterial.includes(code));
+  const parsedMaterialConflict = reqMaterial.length > 0 && directMaterial.length > 0 &&
+    !directMaterial.some((code) => reqMaterial.includes(code));
+  const materialMismatch = parsedMaterialConflict && !materialEvidenceConfirmed;
+  const materialUnconfirmed = (parsedMaterialConflict && materialEvidenceConfirmed) ||
+    (materialCodes(requested.standard ?? "").length > 0 && parsedDims.length > 0 && !materialEvidenceConfirmed && !materialMismatch);
+  const compatibleMaterialFamily = Boolean(offered.material && genericCarbonSteel(offered.material) && reqMaterial.length &&
+    reqMaterial.every((code) => CARBON_STEEL_CODES.has(code)));
+  return { standardMismatch, dimensionUnconfirmed, materialMismatch, materialUnconfirmed, compatibleMaterialFamily, materialEvidenceConfirmed };
+}

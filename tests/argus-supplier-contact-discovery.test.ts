@@ -6,7 +6,7 @@ const fakeDb = vi.hoisted(() => ({
 }));
 vi.mock("../src/lib/db", () => ({ db: fakeDb }));
 
-import { buildSearchQueries, buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, conflictingFlangeEvidence, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
+import { buildSearchQueries, buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, conflictingFlangeEvidence, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
 import { extractPublicContacts, normalizeSupplierEmail } from "../src/lib/sourcing/contacts";
 import { enrichWithPageEvidence, matchSupplierListing, selectSupplierEvidenceTargets } from "../src/lib/sourcing/engine";
 import { setPublicPageFetcherForTests } from "../src/lib/sourcing/pages";
@@ -113,6 +113,29 @@ describe("quick supplier evidence", () => {
     expect(compoundFittingFamilyEvidence("Sockolet 24 x 1.5", "Socket weld outlet 24 x 1.5")).toBe("MATCH");
     expect(compoundFittingFamilyEvidence("Sockolet 24 x 1.5", "Weldolet 24 x 1.5")).toBe("MISMATCH");
     expect(compoundDimensionEvidence("6", "3", "reducing tee 6 x 4, 6 x 3")).toBe("MATCH");
+  });
+
+  it.each([
+    ["A420", "ASME B16.9", "ASTM A420", "A420 WPL6 reducing tee 6 x 3 ASME B16.9"],
+    ["A350", "MSS SP-97", "ASTM A350", "A350 LF2 sockolet 24 x 1.5 MSS SP-97"],
+  ])("keeps compatible %s listings despite material standard misclassification", (material, standard, parsedStandard, text) => {
+    expect(compareSupplierSpecificationRoles({ material, standard }, { material: "Carbon Steel", standard: parsedStandard }, text))
+      .toMatchObject({ standardMismatch: false, dimensionUnconfirmed: false, materialMismatch: false, compatibleMaterialFamily: true, materialEvidenceConfirmed: true });
+    expect(compareSupplierSpecificationRoles({ material, standard }, { material: "Carbon Steel", standard: parsedStandard }, "carbon steel catalogue"))
+      .toMatchObject({ standardMismatch: false, dimensionUnconfirmed: true, materialMismatch: false });
+  });
+
+  it("rejects real conflicts and does not use an incidental alternative standard", () => {
+    const requested = { material: "A420", standard: "ASME B16.9" };
+    const wrong = { material: "A350", standard: "ASME B16.11" };
+    expect(compareSupplierSpecificationRoles(requested, wrong, "sockolet A350 ASME B16.11"))
+      .toMatchObject({ standardMismatch: true, materialMismatch: true });
+    expect(compareSupplierSpecificationRoles(requested, { material: "Carbon Steel", standard: "ASME B16.11" }, "ASME B16.9 reducing tees; ASME B16.11 forged fittings"))
+      .toMatchObject({ standardMismatch: false, dimensionUnconfirmed: true, materialEvidenceConfirmed: false });
+    expect(compareSupplierSpecificationRoles({ material: "A182", standard: "ASME B16.5" }, { material: "Carbon Steel", standard: "ASME B16.5" }))
+      .toMatchObject({ compatibleMaterialFamily: false });
+    expect(compareSupplierSpecificationRoles(requested, { material: "Carbon Steel", standard: "ASTM A350" }, "Catalogues A420 and A350 fittings"))
+      .toMatchObject({ materialMismatch: false, materialUnconfirmed: true });
   });
 
   it("rejects cached success from a cross-domain product redirect", async () => {

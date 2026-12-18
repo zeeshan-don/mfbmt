@@ -1,4 +1,4 @@
-import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, conflictingFlangeEvidence, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
+import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, conflictingFlangeEvidence, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { db } from "../db";
 import { getTenantId } from "../tenant";
 import { writeAudit } from "../audit";
@@ -95,10 +95,15 @@ export type QualifiedCandidate = {
 async function offeredSpecMismatch(
   item: { material: string | null; grade: string | null; size: string | null; standard: string | null },
   offered: { material?: string | null; grade?: string | null; size?: string | null; standard?: string | null },
+  capabilityText = "",
 ): Promise<string | null> {
+  const roles = compareSupplierSpecificationRoles(item, offered, capabilityText);
   const offeredMaterial = normalizeMaterial(offered.material ?? null);
   const requestedMaterial = normalizeMaterial(item.material ?? null);
-  if (offered.material && item.material && offeredMaterial !== requestedMaterial) {
+  const materialCode = (value: string | null | undefined) => value?.trim().match(/^(?:ASTM\s+|ASME\s+)?S?A[\s-]*(105|106|234|333|350|352|420|516|694|860)$/i)?.[1];
+  const offeredCode = materialCode(offered.material);
+  const sameBareMaterialCode = Boolean(offeredCode && offeredCode === materialCode(item.material));
+  if (offered.material && item.material && offeredMaterial !== requestedMaterial && !sameBareMaterialCode && !roles.compatibleMaterialFamily && !roles.materialUnconfirmed) {
     const equivalences = await db.materialEquivalence.findMany({
       where: { isActive: true },
       select: { requestedMaterial: true, offeredMaterial: true, requestedGrade: true, offeredGrade: true },
@@ -115,11 +120,16 @@ async function offeredSpecMismatch(
   if (offered.size && item.size && normalizeSize(offered.size) !== normalizeSize(item.size)) {
     return `Offered size ${offered.size} does not match requested ${item.size}.`;
   }
-  if (offered.grade && item.grade && normalizeGrade(normalizeIndustrialSearchEvidence(offered.grade)) !== normalizeGrade(normalizeIndustrialSearchEvidence(item.grade))) {
+  const comparableGrade = (value: string) => normalizeGrade(normalizeIndustrialSearchEvidence(value))
+    ?.replace(/^(?:ASTM|ASME)?(?:A|SA)(?:234|420)[.-]?(?=(?:WPB|WPC|WPL\d+)$)/, "");
+  if (offered.grade && item.grade && comparableGrade(offered.grade) !== comparableGrade(item.grade)) {
     return `Offered grade ${offered.grade} does not match requested ${item.grade}.`;
   }
-  if (offered.standard && item.standard && normalizedText(offered.standard) !== normalizedText(item.standard)) {
-    return `Offered standard ${offered.standard} does not match requested ${item.standard}.`;
+  if (roles.materialMismatch) return "Offered material specification conflicts with the requested material specification.";
+  if (roles.standardMismatch) return "Offered dimensional standard conflicts with the requested standard.";
+  if (roles.dimensionUnconfirmed) return "Catalogue lead; the requested dimensional standard needs confirmation before outreach.";
+  if (roles.materialUnconfirmed || roles.compatibleMaterialFamily && !roles.materialEvidenceConfirmed) {
+    return "Catalogue lead; the listed material family does not confirm the requested material specification.";
   }
   return null;
 }
@@ -324,10 +334,11 @@ async function discoverForLine(input: {
     // Deterministic specification check when structured fields are available.
     const dimensionMatch = secondarySize ? compoundDimensionEvidence(primarySize, secondarySize, capabilityText) : null;
     const familyMatch = secondarySize ? compoundFittingFamilyEvidence(item.description, capabilityText) : null;
-    const mismatch = conflictingFlangeEvidence(item.description, capabilityText) ?? await offeredSpecMismatch(item, {
-      ...args.offeredSpec, ...(secondarySize ? { size: null } : {}),
-    }) ?? (familyMatch === "MISMATCH" ? "Offered fitting type conflicts with the request." : dimensionMatch === "MISMATCH" ? "Offered run and branch size do not match the request." :
-      (dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") ? "Catalogue lead; run and branch sizes need confirmation before outreach." : null);
+    const mismatch = conflictingFlangeEvidence(item.description, capabilityText) ??
+      (familyMatch === "MISMATCH" ? "Offered fitting type conflicts with the request." :
+        dimensionMatch === "MISMATCH" ? "Offered run and branch size do not match the request." : null) ??
+      await offeredSpecMismatch(item, { ...args.offeredSpec, ...(secondarySize ? { size: null } : {}) }, capabilityText) ??
+      ((dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") ? "Catalogue lead; run and branch sizes need confirmation before outreach." : null);
     if (mismatch) {
       evidenceOut.push({
         supplierId: supplier.id,
@@ -335,7 +346,7 @@ async function discoverForLine(input: {
         source,
         qualified: false,
         reason: mismatch,
-        evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, ...((dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") && mismatch.startsWith("Catalogue lead;") ? { reviewLead: true } : {}) },
+        evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, ...(mismatch.startsWith("Catalogue lead;") ? { reviewLead: true } : {}) },
       });
       return;
     }
@@ -614,9 +625,10 @@ async function discoverForLine(input: {
           const credibleLead = descriptionMatches(item.description, capability) >= 0.55 ||
             (namedCompound && familyMatch === "MATCH" && Boolean(gradeText) && (" " + capabilityText + " ").includes(" " + gradeText + " "));
           const mismatch = conflictingFlangeEvidence(item.description, capability) ??
-            await offeredSpecMismatch(item, { ...offeredSpec, ...(secondarySize ? { size: null } : {}) }) ??
-            (familyMatch === "MISMATCH" ? "Offered fitting type conflicts with the request." : dimensionMatch === "MISMATCH" ? "Offered run and branch size do not match the request." :
-             (dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") ? "Catalogue lead; run and branch sizes need confirmation before outreach." : null);
+            (familyMatch === "MISMATCH" ? "Offered fitting type conflicts with the request." :
+              dimensionMatch === "MISMATCH" ? "Offered run and branch size do not match the request." : null) ??
+            await offeredSpecMismatch(item, { ...offeredSpec, ...(secondarySize ? { size: null } : {}) }, capability) ??
+            ((dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") ? "Catalogue lead; run and branch sizes need confirmation before outreach." : null);
           if (mismatch) {
             evidenceOut.push({
               supplierId: null,
@@ -626,7 +638,7 @@ async function discoverForLine(input: {
               reason: mismatch,
               evidenceJson: {
                 detail: `Fresh search result: ${displayName}`, sourceUrl,
-                ...((dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") && mismatch.startsWith("Catalogue lead;") &&
+                ...(mismatch.startsWith("Catalogue lead;") &&
                   credibleLead ? { reviewLead: true } : {}),
               },
             });
