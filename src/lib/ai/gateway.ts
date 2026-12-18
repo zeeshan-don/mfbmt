@@ -145,6 +145,14 @@ export function isTransientFailure(result: {
   return [408, 425, 429, 500, 502, 503, 504].includes(result.providerStatus);
 }
 
+/** Distinct explicitly configured model routes. No inherited default/routine model. */
+export function elevatedModelRoute(): ModelCapability[] {
+  const configured = { escalation: env.AI_MODEL_ESCALATION.trim(), reasoning: env.AI_MODEL_REASONING.trim() };
+  if (!env.AI_API_KEY || env.AI_PROVIDER === "none") return [];
+  return (["escalation", "reasoning"] as const).filter((tier) =>
+    Boolean(configured[tier]) && configured[tier] !== configuredModel("routine"));
+}
+
 export type GatewayOptions = {
   system: string;
   user: string;
@@ -158,6 +166,8 @@ export type GatewayOptions = {
   enquiryId?: string | null;
   /** Supplied by callers that already have a correlation id. */
   traceId?: string;
+  /** Require a distinct, explicitly configured reasoning or escalation tier. */
+  elevatedOnly?: boolean;
 };
 
 export type GatewayResult<T> = AIResult<T> & {
@@ -179,7 +189,7 @@ export async function completeForCapability<S extends z.ZodTypeAny>(
   schema: S,
 ): Promise<GatewayResult<z.infer<S>>> {
   const traceId = options.traceId ?? newTraceId();
-  const chain = FALLBACK_CHAIN[capability];
+  const chain = options.elevatedOnly ? elevatedModelRoute().slice(0, 1) : FALLBACK_CHAIN[capability];
   const startedAt = Date.now();
   metric(capability).calls += 1;
 

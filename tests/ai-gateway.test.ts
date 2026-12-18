@@ -3,6 +3,7 @@ import {
   FALLBACK_CHAIN,
   breakerState,
   configuredModel,
+  elevatedModelRoute,
   isTransientFailure,
   recordBreakerFailure,
   recordBreakerSuccess,
@@ -25,6 +26,27 @@ describe("AI gateway routing", () => {
     // With no capability overrides, every capability falls back to AI_MODEL.
     expect(configuredModel("routine")).toBe(env.AI_MODEL);
     expect(configuredModel("escalation")).toBe(env.AI_MODEL);
+  });
+
+  it("exposes only distinct advanced models with explicitly configured tiers", () => {
+    const before = {
+      AI_API_KEY: env.AI_API_KEY,
+      AI_MODEL_ESCALATION: env.AI_MODEL_ESCALATION,
+      AI_MODEL_REASONING: env.AI_MODEL_REASONING,
+      AI_MODEL_ROUTINE: env.AI_MODEL_ROUTINE,
+      AI_PROVIDER: env.AI_PROVIDER,
+    };
+    try {
+      Object.assign(env, { AI_API_KEY: "test-only", AI_PROVIDER: "openai", AI_MODEL_ROUTINE: "routine-test",
+        AI_MODEL_ESCALATION: "routine-test", AI_MODEL_REASONING: "" });
+      expect(elevatedModelRoute()).toEqual([]);
+      Object.assign(env, { AI_MODEL_ESCALATION: "", AI_MODEL_REASONING: "reasoning-test" });
+      expect(elevatedModelRoute()).toEqual(["reasoning"]);
+      Object.assign(env, { AI_MODEL_ESCALATION: "escalation-test" });
+      expect(elevatedModelRoute()).toEqual(["escalation", "reasoning"]);
+    } finally {
+      Object.assign(env, before);
+    }
   });
 
   it("keeps a compatible fallback for every capability without downgrading escalation to vision", () => {

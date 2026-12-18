@@ -1,5 +1,7 @@
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
-import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, a333Grade, a333GradeEvidence, a333PipeNominalSizeMatches, a350Grade, a350GradeEvidence, gateValveNominalSizeMatches, jsFlangeModifierNeedsConfirmation, flangeNominalSizeEvidence, normalizeA352Grade, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
+import { compareValvePressureEvidence } from "../sourcing/valvePressureEvidence";
+import { isValveDescription } from "../catalog/valveIntake";
+import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, a333Grade, a333GradeEvidence, a333PipeNominalSizeMatches, a350Grade, a350GradeEvidence, a351CastGrade, a351CastGradeEvidence, gateValveNominalSizeMatches, jsFlangeModifierNeedsConfirmation, flangeNominalSizeEvidence, normalizeA352Grade, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { db } from "../db";
 import { getTenantId } from "../tenant";
 import { writeAudit } from "../audit";
@@ -14,6 +16,7 @@ import { normalizeGrade, normalizeMaterial, normalizeSize } from "../catalog/nor
 import { procurementUnit } from "../catalog/procurementUnits";
 import { sourcingNow, addDays } from "./clock";
 import type { SourcingPolicyRecord } from "./policy";
+import { classifyGovernorNeed, createGovernorRunBudget, governorEvidence, planGovernorRecovery, type GovernorOutcome, type GovernorPlan, type GovernorRunBudget } from "./sourcingGovernor";
 import {
   normalizePublicContacts,
   classifyContactMethod,
@@ -93,12 +96,30 @@ export type QualifiedCandidate = {
   evidence: Array<{ source: string; detail: string; sourceUrl?: string | null; priceOnRequest?: boolean }>;
 };
 
-async function offeredSpecMismatch(
-  item: { description: string; material: string | null; grade: string | null; size: string | null; standard: string | null },
+export async function offeredSpecMismatch(
+  item: { description: string; material: string | null; grade: string | null; size: string | null; standard: string | null; pressureRating?: string | null },
   offered: { material?: string | null; grade?: string | null; size?: string | null; standard?: string | null },
   capabilityText = "",
 ): Promise<string | null> {
+  if (compareValvePressureEvidence({
+    requestedDescription: item.description,
+    requestedPressure: item.pressureRating,
+    offeredEvidence: capabilityText,
+  }) === "MISMATCH") return "Offered valve pressure class differs from the requested pressure class.";
   const roles = compareSupplierSpecificationRoles(item, offered, capabilityText);
+  // Workbook lines can store API/ISO valve design in the typed standard while
+  // leaving the required flange interface only in their original description.
+  // Keep that interface separate from API 602 and ASME B16.34 valve design.
+  const interfaceCodes = (text: string) => new Set([...text.matchAll(/\b(?:ASME[\s-]*|ANSI[\s-]*)?B16\s*\.\s*(5|47)\b/gi)]
+    .map((match) => "ASME B16." + match[1]));
+  const requestedInterface = isValveDescription(item.description) ? interfaceCodes(item.description) : new Set<string>();
+  const suppliedInterface = requestedInterface.size ? interfaceCodes([offered.standard, capabilityText].filter(Boolean).join(" ")) : new Set<string>();
+  const missingInterface = [...requestedInterface].some((code) => !suppliedInterface.has(code));
+  const unexpectedInterface = [...suppliedInterface].some((code) => !requestedInterface.has(code));
+  if (missingInterface && unexpectedInterface && suppliedInterface.size === 1 && ![...suppliedInterface].some((code) => requestedInterface.has(code))) {
+    return "Offered valve flange interface standard conflicts with the requested standard.";
+  }
+  const interfaceUnconfirmed = requestedInterface.size > 0 && (missingInterface || unexpectedInterface);
   const offeredMaterial = normalizeMaterial(offered.material ?? null);
   const requestedMaterial = normalizeMaterial(item.material ?? null);
   const materialCode = (value: string | null | undefined) => a350Grade(value) ? "350" : (value && normalizeA352Grade(value) && /A[\s-]*352/i.test(value)) ? "352" : value?.trim().match(/^(?:ASTM\s+|ASME\s+)?S?A[\s-]*(105|106|234|333|350|352|420|516|694|860)$/i)?.[1];
@@ -138,7 +159,11 @@ async function offeredSpecMismatch(
   const flangeGradeEvidence = requestedA350Grade == null ? null :
     a350GradeEvidence(requestedA350Grade, offered.material, offered.grade, offered.standard, capabilityText);
   if (flangeGradeEvidence === "MISMATCH") return "Offered ASTM A350 grade or class differs from the requested grade.";
-  if (!requestedA352Grade && requestedA333Grade == null && requestedA350Grade == null && offered.grade && item.grade && comparableGrade(offered.grade) !== comparableGrade(item.grade)) {
+  const requestedA351Grade = a351CastGrade(item.grade) ?? a351CastGrade(item.grade, /\bS?A[\s-]*351\b/i.test(item.material ?? "")) ?? a351CastGrade(item.material);
+  const castGradeEvidence = requestedA351Grade == null ? null :
+    a351CastGradeEvidence(requestedA351Grade, offered.material, offered.grade, offered.standard, capabilityText);
+  if (castGradeEvidence === "MISMATCH") return "Offered ASTM A351 cast grade differs from the requested grade.";
+  if (!requestedA352Grade && requestedA333Grade == null && requestedA350Grade == null && requestedA351Grade == null && offered.grade && item.grade && comparableGrade(offered.grade) !== comparableGrade(item.grade)) {
     return `Offered grade ${offered.grade} does not match requested ${item.grade}.`;
   }
   if (roles.materialMismatch) return "Offered material specification conflicts with the requested material specification.";
@@ -152,6 +177,8 @@ async function offeredSpecMismatch(
   if (flangeGradeEvidence === "UNCONFIRMED") return "Catalogue lead; the requested ASTM A350 grade and class need confirmation before outreach.";
   if (pipeGradeEvidence === "UNCONFIRMED") return "Catalogue lead; the requested ASTM A333 grade needs confirmation before outreach.";
   if (gradeEvidence === "UNCONFIRMED") return "Catalogue lead; the requested ASTM A352 grade needs confirmation before outreach.";
+  if (castGradeEvidence === "UNCONFIRMED") return "Catalogue lead; the requested ASTM A351 cast grade needs confirmation before outreach.";
+  if (interfaceUnconfirmed) return "Catalogue lead; the requested valve flange interface needs confirmation before outreach.";
   if (roles.dimensionUnconfirmed) return "Catalogue lead; the requested dimensional standard needs confirmation before outreach.";
   if (roles.materialUnconfirmed || roles.compatibleMaterialFamily && !roles.materialEvidenceConfirmed) {
     return "Catalogue lead; the listed material family does not confirm the requested material specification.";
@@ -273,6 +300,7 @@ async function discoverForLine(input: {
   policy: SourcingPolicyRecord;
   now: Date;
   excludedIdentifiers: Set<string>;
+  governorBudget: GovernorRunBudget;
   existingEvidence: Array<{
     supplierId: string | null;
     supplierName: string;
@@ -647,255 +675,295 @@ async function discoverForLine(input: {
         country: freshConfig.country ?? "AE",
         limits: { webSearchEnabled: true, maxSearchQueries },
       } as any;
-      const result = await webSearchAdapter.search(queries, context);
+      type SearchResult = Awaited<ReturnType<typeof webSearchAdapter.search>>;
+      async function qualifySearchResult(result: SearchResult) {
 
-      if ((result.status === "OK" || result.status === "PARTIAL") && result.candidates.length > 0) {
-        for (const candidate of result.candidates) {
-          if (bySupplier.size >= maxContactsPerLine) break;
-          const evidence = (candidate.evidence ?? {}) as Record<string, unknown>;
-          const rawSpecs = (evidence.specifications ?? {}) as Record<string, unknown>;
-          const offeredSpec = {
-            material: typeof rawSpecs.material === "string" ? rawSpecs.material : null,
-            grade: typeof rawSpecs.grade === "string" ? rawSpecs.grade : null,
-            size: typeof rawSpecs.size === "string" ? rawSpecs.size : null,
-            standard: typeof rawSpecs.standard === "string" ? rawSpecs.standard : null,
-          };
-          const sourceUrl = candidate.sourceUrl ?? (evidence.sourceUrl as string | undefined) ?? null;
-          const publicCatalogueUrl = (() => {
-            try {
-              const url = new URL(sourceUrl ?? "");
-              return ["https:", "http:"].includes(url.protocol) && !url.username && !url.password &&
-                evidence.listingType !== "DIRECTORY_LISTING";
-            } catch { return false; }
-          })();
-          const snippet = candidate.snippet ?? (evidence.snippet as string | undefined) ?? "";
-          const displayName = String(candidate.supplierName ?? candidate.title ?? "search listing").trim();
-          const capability = [candidate.title, snippet].filter(Boolean).join(" ");
-          const purpose = supplierSourcePurpose(sourceUrl, capability);
-          if (purpose !== "OTHER") {
-            evidenceOut.push({
-              supplierId: null, supplierName: displayName, source: "SEARCH", qualified: false,
-              reason: purpose === "BUYER" ? "Buyer procurement notices do not prove supplier capability." : "Source purpose needs review before automated outreach.",
-              evidenceJson: { detail: "Public listing screened for buyer solicitation", sourceUrl, sourcePurpose: purpose },
+        if ((result.status === "OK" || result.status === "PARTIAL") && result.candidates.length > 0) {
+          for (const candidate of result.candidates) {
+            if (bySupplier.size >= maxContactsPerLine) break;
+            const evidence = (candidate.evidence ?? {}) as Record<string, unknown>;
+            const rawSpecs = (evidence.specifications ?? {}) as Record<string, unknown>;
+            const offeredSpec = {
+              material: typeof rawSpecs.material === "string" ? rawSpecs.material : null,
+              grade: typeof rawSpecs.grade === "string" ? rawSpecs.grade : null,
+              size: typeof rawSpecs.size === "string" ? rawSpecs.size : null,
+              standard: typeof rawSpecs.standard === "string" ? rawSpecs.standard : null,
+            };
+            const sourceUrl = candidate.sourceUrl ?? (evidence.sourceUrl as string | undefined) ?? null;
+            const publicCatalogueUrl = (() => {
+              try {
+                const url = new URL(sourceUrl ?? "");
+                return ["https:", "http:"].includes(url.protocol) && !url.username && !url.password &&
+                  evidence.listingType !== "DIRECTORY_LISTING";
+              } catch { return false; }
+            })();
+            const snippet = candidate.snippet ?? (evidence.snippet as string | undefined) ?? "";
+            const displayName = String(candidate.supplierName ?? candidate.title ?? "search listing").trim();
+            const capability = [candidate.title, snippet].filter(Boolean).join(" ");
+            const purpose = supplierSourcePurpose(sourceUrl, capability);
+            if (purpose !== "OTHER") {
+              evidenceOut.push({
+                supplierId: null, supplierName: displayName, source: "SEARCH", qualified: false,
+                reason: purpose === "BUYER" ? "Buyer procurement notices do not prove supplier capability." : "Source purpose needs review before automated outreach.",
+                evidenceJson: { detail: "Public listing screened for buyer solicitation", sourceUrl, sourcePurpose: purpose },
+              });
+              continue;
+            }
+            const dimensionMatch = secondarySize ? compoundDimensionEvidence(primarySize, secondarySize, capability) : null;
+            const familyMatch = secondarySize ? compoundFittingFamilyEvidence(item.description, capability) : null;
+            const gradeText = normalizedText(normalizeIndustrialSearchEvidence(item.grade ?? ""));
+            const capabilityText = normalizedText(normalizeIndustrialSearchEvidence(capability));
+            const namedCompound = /\b(?:sockolet|weldolet|threadolet|reducing tee|equal tee)\b/i.test(normalizeIndustrialSearchEvidence(item.description));
+            const credibleLead = supplierCatalogueSupportsReview(item, capability) || descriptionMatches(item.description, capability) >= 0.55 ||
+              (namedCompound && familyMatch === "MATCH" && Boolean(gradeText) && (" " + capabilityText + " ").includes(" " + gradeText + " "));
+            const contactRecord = (evidence.publicContacts ?? evidence.contacts) as Record<string, unknown> | undefined;
+            const contacts = normalizePublicContacts(contactRecord ?? null);
+            const evidenceEmail = typeof evidence.email === "string" ? evidence.email : null;
+            const rawContactCheck = contactRecord?.contactCheckStatus;
+            const contactCheckStatus = rawContactCheck === "CHECKED" || rawContactCheck === "INCOMPLETE" || rawContactCheck === "NOT_CHECKED"
+              ? rawContactCheck : null;
+            const contactEmail = preferredContactEmail(contacts) ?? (contactCheckStatus === null ? validEmail(evidenceEmail) : null);
+            const safeOfficialContactUrl = (link: unknown) => {
+              if (typeof link !== "string") return null;
+              try {
+                const a = new URL(sourceUrl ?? ""), b = new URL(link);
+                if (!["https:", "http:"].includes(b.protocol) || b.username || b.password ||
+                  a.hostname.replace(/^www\./i, "") !== b.hostname.replace(/^www\./i, "")) return null;
+                b.search = "";
+                b.hash = "";
+                return b.toString();
+              } catch { return null; }
+            };
+            const contactLinks = contacts.contactLinks.map(safeOfficialContactUrl)
+              .filter((link): link is string => Boolean(link)).slice(0, 3);
+            const publishedUnverified = Array.isArray(contactRecord?.observedUnverifiedEmails)
+              ? contactRecord.observedUnverifiedEmails.filter((address): address is string => typeof address === "string" && validEmail(address) !== null)
+              : [];
+            const emailSources = contactRecord?.emailSourceUrls;
+            const verifiedPublicEmail = preferredContactEmail(contacts);
+            const publishedEmailSources = emailSources && typeof emailSources === "object" && !Array.isArray(emailSources)
+              ? emailSources as Record<string, unknown> : {};
+            const officialContactUrl = [verifiedPublicEmail, ...publishedUnverified]
+              .filter((address): address is string => Boolean(address))
+              .map((email) => safeOfficialContactUrl(publishedEmailSources[email]))
+              .find(Boolean) ?? contactLinks[0] ?? null;
+            const contactClassification = classifyContactMethod({
+              contacts,
+              priceOnRequest: evidence.priceOnRequest === true || candidate.priceText == null,
+              hasContactForm: contactRecord?.hasContactForm === true,
+              siteStatus:
+                contactRecord?.siteStatus === "INACCESSIBLE" ||
+                contactRecord?.siteStatus === "BLOCKED" ||
+                contactRecord?.siteStatus === "ROBOTS"
+                  ? contactRecord.siteStatus
+                  : "OK",
             });
-            continue;
-          }
-          const dimensionMatch = secondarySize ? compoundDimensionEvidence(primarySize, secondarySize, capability) : null;
-          const familyMatch = secondarySize ? compoundFittingFamilyEvidence(item.description, capability) : null;
-          const gradeText = normalizedText(normalizeIndustrialSearchEvidence(item.grade ?? ""));
-          const capabilityText = normalizedText(normalizeIndustrialSearchEvidence(capability));
-          const namedCompound = /\b(?:sockolet|weldolet|threadolet|reducing tee|equal tee)\b/i.test(normalizeIndustrialSearchEvidence(item.description));
-          const credibleLead = supplierCatalogueSupportsReview(item, capability) || descriptionMatches(item.description, capability) >= 0.55 ||
-            (namedCompound && familyMatch === "MATCH" && Boolean(gradeText) && (" " + capabilityText + " ").includes(" " + gradeText + " "));
-          const contactRecord = (evidence.publicContacts ?? evidence.contacts) as Record<string, unknown> | undefined;
-          const contacts = normalizePublicContacts(contactRecord ?? null);
-          const evidenceEmail = typeof evidence.email === "string" ? evidence.email : null;
-          const rawContactCheck = contactRecord?.contactCheckStatus;
-          const contactCheckStatus = rawContactCheck === "CHECKED" || rawContactCheck === "INCOMPLETE" || rawContactCheck === "NOT_CHECKED"
-            ? rawContactCheck : null;
-          const contactEmail = preferredContactEmail(contacts) ?? (contactCheckStatus === null ? validEmail(evidenceEmail) : null);
-          const safeOfficialContactUrl = (link: unknown) => {
-            if (typeof link !== "string") return null;
-            try {
-              const a = new URL(sourceUrl ?? ""), b = new URL(link);
-              if (!["https:", "http:"].includes(b.protocol) || b.username || b.password ||
-                a.hostname.replace(/^www\./i, "") !== b.hostname.replace(/^www\./i, "")) return null;
-              b.search = "";
-              b.hash = "";
-              return b.toString();
-            } catch { return null; }
-          };
-          const contactLinks = contacts.contactLinks.map(safeOfficialContactUrl)
-            .filter((link): link is string => Boolean(link)).slice(0, 3);
-          const publishedUnverified = Array.isArray(contactRecord?.observedUnverifiedEmails)
-            ? contactRecord.observedUnverifiedEmails.filter((address): address is string => typeof address === "string" && validEmail(address) !== null)
-            : [];
-          const emailSources = contactRecord?.emailSourceUrls;
-          const verifiedPublicEmail = preferredContactEmail(contacts);
-          const publishedEmailSources = emailSources && typeof emailSources === "object" && !Array.isArray(emailSources)
-            ? emailSources as Record<string, unknown> : {};
-          const officialContactUrl = [verifiedPublicEmail, ...publishedUnverified]
-            .filter((address): address is string => Boolean(address))
-            .map((email) => safeOfficialContactUrl(publishedEmailSources[email]))
-            .find(Boolean) ?? contactLinks[0] ?? null;
-          const contactClassification = classifyContactMethod({
-            contacts,
-            priceOnRequest: evidence.priceOnRequest === true || candidate.priceText == null,
-            hasContactForm: contactRecord?.hasContactForm === true,
-            siteStatus:
-              contactRecord?.siteStatus === "INACCESSIBLE" ||
-              contactRecord?.siteStatus === "BLOCKED" ||
-              contactRecord?.siteStatus === "ROBOTS"
-                ? contactRecord.siteStatus
-                : "OK",
-          });
-          const contactStatus: ContactMethodStatus = contactEmail ? "VERIFIED_EMAIL" : contactClassification.status;
-          const hasPublicEmail = Boolean(verifiedPublicEmail);
-          const hasPublishedEmail = hasPublicEmail || publishedUnverified.length > 0;
-          const contactProvenance = {
-            sourceUrl,
-            retrievedAt: contacts.retrievedAt ?? now.toISOString(),
-            verificationStatus: contactEmail ? "VERIFIED_PUBLIC_EMAIL" : contactStatus,
-            provenance: contacts.provenance,
-            pages: (evidence.contactProvenance as unknown[]) ?? [],
-            siteStatus: contactRecord?.siteStatus ?? null,
-            contactCheckStatus,
-            hasPublishedEmail,
-            hasPublicEmail,
-            hasContactForm: contactRecord?.hasContactForm === true,
-            hasPublicPhone: contacts.phones.length > 0,
-            officialContactUrl,
-          };
-          const mismatch = conflictingFlangeEvidence(item.description, capability) ??
-            (familyMatch === "MISMATCH" ? "Offered fitting type conflicts with the request." :
-              dimensionMatch === "MISMATCH" ? "Offered run and branch size do not match the request." : null) ??
-            await offeredSpecMismatch(item, { ...offeredSpec, ...(secondarySize ? { size: null } : {}) }, capability) ??
-            ((dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") ? "Catalogue lead; run and branch sizes need confirmation before outreach." : null);
-          if (mismatch) {
-            evidenceOut.push({
-              supplierId: null,
-              supplierName: displayName,
-              source: "SEARCH",
-              qualified: false,
-              reason: mismatch,
-              evidenceJson: {
-                detail: `Fresh search result: ${displayName}`, sourceUrl,
-                ...(mismatch.startsWith("Catalogue lead;") &&
-                  publicCatalogueUrl && credibleLead ? {
-                    reviewLead: true, contactStatus, contactCheckStatus, contactLinks,
-                    contactProvenance, supplierEmail: preferredContactEmail(contacts),
-                  } : {}),
-              },
-            });
-            continue;
-          }
-          const email = validEmail(contactEmail);
-          if (!email) {
-            const reason =
-              hasPublishedEmail ? "Published business email needs verification before sending." :
-              contactCheckStatus === "NOT_CHECKED" ? "Business email not checked for this catalogue lead." :
-              contactCheckStatus === "INCOMPLETE" ? "Business email check was incomplete." :
-              contactStatus === "PRICE_ON_REQUEST"
-                ? "Price on request; no valid email contact is recorded."
-                : contactClassification.reason || "No valid email contact is recorded.";
-            evidenceOut.push({
-              supplierId: null,
-              supplierName: displayName,
-              source: "SEARCH",
-              qualified: false,
-              reason,
-              contactStatus,
-              evidenceJson: {
-                detail: `Fresh search result: ${displayName}`,
-                sourceUrl,
-                priceOnRequest: true,
+            const contactStatus: ContactMethodStatus = contactEmail ? "VERIFIED_EMAIL" : contactClassification.status;
+            const hasPublicEmail = Boolean(verifiedPublicEmail);
+            const hasPublishedEmail = hasPublicEmail || publishedUnverified.length > 0;
+            const contactProvenance = {
+              sourceUrl,
+              retrievedAt: contacts.retrievedAt ?? now.toISOString(),
+              verificationStatus: contactEmail ? "VERIFIED_PUBLIC_EMAIL" : contactStatus,
+              provenance: contacts.provenance,
+              pages: (evidence.contactProvenance as unknown[]) ?? [],
+              siteStatus: contactRecord?.siteStatus ?? null,
+              contactCheckStatus,
+              hasPublishedEmail,
+              hasPublicEmail,
+              hasContactForm: contactRecord?.hasContactForm === true,
+              hasPublicPhone: contacts.phones.length > 0,
+              officialContactUrl,
+            };
+            const mismatch = conflictingFlangeEvidence(item.description, capability) ??
+              (familyMatch === "MISMATCH" ? "Offered fitting type conflicts with the request." :
+                dimensionMatch === "MISMATCH" ? "Offered run and branch size do not match the request." : null) ??
+              await offeredSpecMismatch(item, { ...offeredSpec, ...(secondarySize ? { size: null } : {}) }, capability) ??
+              ((dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") ? "Catalogue lead; run and branch sizes need confirmation before outreach." : null);
+            if (mismatch) {
+              evidenceOut.push({
+                supplierId: null,
+                supplierName: displayName,
+                source: "SEARCH",
+                qualified: false,
+                reason: mismatch,
+                evidenceJson: {
+                  detail: `Fresh search result: ${displayName}`, sourceUrl,
+                  ...(mismatch.startsWith("Catalogue lead;") &&
+                    publicCatalogueUrl && credibleLead ? {
+                      reviewLead: true, contactStatus, contactCheckStatus, contactLinks,
+                      contactProvenance, supplierEmail: preferredContactEmail(contacts),
+                    } : {}),
+                },
+              });
+              continue;
+            }
+            const email = validEmail(contactEmail);
+            if (!email) {
+              const reason =
+                hasPublishedEmail ? "Published business email needs verification before sending." :
+                contactCheckStatus === "NOT_CHECKED" ? "Business email not checked for this catalogue lead." :
+                contactCheckStatus === "INCOMPLETE" ? "Business email check was incomplete." :
+                contactStatus === "PRICE_ON_REQUEST"
+                  ? "Price on request; no valid email contact is recorded."
+                  : contactClassification.reason || "No valid email contact is recorded.";
+              evidenceOut.push({
+                supplierId: null,
+                supplierName: displayName,
+                source: "SEARCH",
+                qualified: false,
+                reason,
                 contactStatus,
-                contactProvenance,
-                ...(publicCatalogueUrl && credibleLead ? { reviewLead: true } : {}),
-                contactLinks,
-                contactCheckStatus,
+                evidenceJson: {
+                  detail: `Fresh search result: ${displayName}`,
+                  sourceUrl,
+                  priceOnRequest: true,
+                  contactStatus,
+                  contactProvenance,
+                  ...(publicCatalogueUrl && credibleLead ? { reviewLead: true } : {}),
+                  contactLinks,
+                  contactCheckStatus,
+                },
+              });
+              continue;
+            }
+            let supplier = await db.supplier.findFirst({
+              where: {
+                OR: [
+                  { email: { equals: email, mode: "insensitive" } },
+                  { contacts: { some: { email: { equals: email, mode: "insensitive" } } } },
+                ],
               },
+              select: supplierSelect,
             });
-            continue;
-          }
-          let supplier = await db.supplier.findFirst({
-            where: {
-              OR: [
-                { email: { equals: email, mode: "insensitive" } },
-                { contacts: { some: { email: { equals: email, mode: "insensitive" } } } },
-              ],
-            },
-            select: supplierSelect,
-          });
-          if (!supplier) {
-            const prospectName = String(candidate.supplierName ?? candidate.title ?? "").trim();
-            if (!prospectName) continue;
-            try {
-              const created = await db.supplier.create({
+            if (!supplier) {
+              const prospectName = String(candidate.supplierName ?? candidate.title ?? "").trim();
+              if (!prospectName) continue;
+              try {
+                const created = await db.supplier.create({
+                  data: {
+                    organizationId: getTenantId() ?? "__unset__",
+                    name: prospectName,
+                    email,
+                    status: "ACTIVE",
+                    identityStatus: "UNVERIFIED",
+                    website: candidate.sourceUrl ?? (evidence.sourceUrl as string | undefined) ?? null,
+                    discoveredFromUrl: candidate.sourceUrl ?? (evidence.sourceUrl as string | undefined) ?? null,
+                    discoveredAt: now,
+                    notes: "Discovered from fresh search; unverified.",
+                  },
+                  select: supplierSelect,
+                });
+                supplier = created as unknown as typeof supplier;
+              } catch {
+                supplier = await db.supplier.findFirst({
+                  where: { email: { equals: email, mode: "insensitive" } },
+                  select: supplierSelect,
+                });
+                if (!supplier) continue;
+              }
+            }
+            // Persist contact provenance on the supplier contact row (create once
+            // per email) so operators can see the exact source URL and time.
+            if (!supplier) continue;
+            const supplierRow = supplier;
+            const existingContact = await db.supplierContact.findFirst({
+              where: { supplierId: supplierRow.id, email: { equals: email, mode: "insensitive" } },
+              select: { id: true },
+            });
+            if (!existingContact) {
+              await db.supplierContact.create({
                 data: {
                   organizationId: getTenantId() ?? "__unset__",
-                  name: prospectName,
+                  supplierId: supplierRow.id,
+                  name: "Public contact",
+                  role: "SALES",
                   email,
-                  status: "ACTIVE",
-                  identityStatus: "UNVERIFIED",
-                  website: candidate.sourceUrl ?? (evidence.sourceUrl as string | undefined) ?? null,
-                  discoveredFromUrl: candidate.sourceUrl ?? (evidence.sourceUrl as string | undefined) ?? null,
-                  discoveredAt: now,
-                  notes: "Discovered from fresh search; unverified.",
+                  phone: contacts.phones[0] ?? null,
+                  whatsapp: contacts.phones[0] ?? null,
+                  sourceUrl: sourceUrl ?? contacts.sourceUrl ?? null,
+                  retrievedAt: contacts.retrievedAt ? new Date(contacts.retrievedAt) : now,
+                  isPrimary: true,
                 },
-                select: supplierSelect,
-              });
-              supplier = created as unknown as typeof supplier;
-            } catch {
-              supplier = await db.supplier.findFirst({
-                where: { email: { equals: email, mode: "insensitive" } },
-                select: supplierSelect,
-              });
-              if (!supplier) continue;
+              }).catch(() => undefined);
+            }
+            await consider({
+              supplier: supplierRow as unknown as SupplierRow,
+              source: "SEARCH",
+              score: 0.7,
+              detail: `Fresh search result: ${candidate.supplierName ?? "listing"}`,
+              sourceUrl,
+              priceOnRequest: true,
+              capabilityText: `${candidate.supplierName ?? ""} ${candidate.title ?? ""} ${snippet}`,
+              offeredSpec,
+            });
+            const lastEvidence = evidenceOut[evidenceOut.length - 1];
+            if (lastEvidence && lastEvidence.source === "SEARCH" && lastEvidence.supplierId === supplierRow.id) {
+              lastEvidence.evidenceJson = {
+                ...(lastEvidence.evidenceJson as Record<string, unknown>),
+                contactStatus,
+                contactProvenance,
+              };
             }
           }
-          // Persist contact provenance on the supplier contact row (create once
-          // per email) so operators can see the exact source URL and time.
-          if (!supplier) continue;
-          const supplierRow = supplier;
-          const existingContact = await db.supplierContact.findFirst({
-            where: { supplierId: supplierRow.id, email: { equals: email, mode: "insensitive" } },
-            select: { id: true },
-          });
-          if (!existingContact) {
-            await db.supplierContact.create({
-              data: {
-                organizationId: getTenantId() ?? "__unset__",
-                supplierId: supplierRow.id,
-                name: "Public contact",
-                role: "SALES",
-                email,
-                phone: contacts.phones[0] ?? null,
-                whatsapp: contacts.phones[0] ?? null,
-                sourceUrl: sourceUrl ?? contacts.sourceUrl ?? null,
-                retrievedAt: contacts.retrievedAt ? new Date(contacts.retrievedAt) : now,
-                isPrimary: true,
-              },
-            }).catch(() => undefined);
-          }
-          await consider({
-            supplier: supplierRow as unknown as SupplierRow,
-            source: "SEARCH",
-            score: 0.7,
-            detail: `Fresh search result: ${candidate.supplierName ?? "listing"}`,
-            sourceUrl,
-            priceOnRequest: true,
-            capabilityText: `${candidate.supplierName ?? ""} ${candidate.title ?? ""} ${snippet}`,
-            offeredSpec,
-          });
-          const lastEvidence = evidenceOut[evidenceOut.length - 1];
-          if (lastEvidence && lastEvidence.source === "SEARCH" && lastEvidence.supplierId === supplierRow.id) {
-            lastEvidence.evidenceJson = {
-              ...(lastEvidence.evidenceJson as Record<string, unknown>),
-              contactStatus,
-              contactProvenance,
-            };
-          }
         }
+        if (result.status !== "OK" || !result.candidates.length) {
+          // Record explicit provider outcomes (FAILED / SKIPPED / NOT_CONFIGURED)
+          // as evidence so recovery and attempts are visible and auditable.
+          evidenceOut.push({
+            supplierId: null,
+            supplierName: "search-provider",
+            source: "SEARCH",
+            qualified: false,
+            reason: `Fresh search ${result.status.toLowerCase().replaceAll("_", " ")}: ${result.note ?? "no usable result"}`,
+            evidenceJson: { status: result.status, queries: result.queries },
+          });
+          await writeAudit({
+            action: "sourcing.discovery_provider_outcome",
+            entityType: "EnquiryItem",
+            entityId: item.id,
+            actorLabel: "sourcing-discovery",
+            meta: { status: result.status, note: result.note ?? null, queries: result.queries?.length ?? 0 },
+          }).catch(() => undefined);
+        }
+
       }
-      if (result.status !== "OK" || !result.candidates.length) {
-        // Record explicit provider outcomes (FAILED / SKIPPED / NOT_CONFIGURED)
-        // as evidence so recovery and attempts are visible and auditable.
-        evidenceOut.push({
-          supplierId: null,
-          supplierName: "search-provider",
-          source: "SEARCH",
-          qualified: false,
-          reason: `Fresh search ${result.status.toLowerCase().replaceAll("_", " ")}: ${result.note ?? "no usable result"}`,
-          evidenceJson: { status: result.status, queries: result.queries },
-        });
-        await writeAudit({
-          action: "sourcing.discovery_provider_outcome",
-          entityType: "EnquiryItem",
-          entityId: item.id,
-          actorLabel: "sourcing-discovery",
-          meta: { status: result.status, note: result.note ?? null, queries: result.queries?.length ?? 0 },
-        }).catch(() => undefined);
+      // Reserve one ordinary-query slot for possible recovery; never raise the
+      // configured query count. At most one recovery attempt per enquiry line.
+      const alreadyGoverned = input.existingEvidence.some((row) => {
+        if (row.source !== "SEARCH" || row.supplierName !== "sourcing-governor") return false;
+        return parseJson<{ governor?: boolean }>(row.evidenceJson, {}).governor === true;
+      });
+      const reserveLast = maxSearchQueries >= 2 && queries.length >= 2 && !alreadyGoverned;
+      const baselineQueries = reserveLast ? queries.slice(0, -1) : queries;
+      const baseline = await webSearchAdapter.search(baselineQueries, context);
+      const evidenceStart = evidenceOut.length;
+      await qualifySearchResult(baseline);
+      if (reserveLast && bySupplier.size < Math.min(competitionTarget, maxContactsPerLine) &&
+          !baseline.budgetStopped && (baseline.status === "OK" || baseline.status === "PARTIAL")) {
+        const reason = classifyGovernorNeed(baseline.candidates.length, evidenceOut.slice(evidenceStart));
+        let plan: GovernorPlan | null = reason ? await planGovernorRecovery({ item: { ...item, size: primarySize, secondarySize }, country, reason, enquiryId: input.enquiry.id, runBudget: input.governorBudget }) : null;
+        const queryKey = (query: string) => query.toLowerCase().replace(/\s+/g, " ").trim();
+        if (plan?.status === "RECOVERY_SEARCH" && baselineQueries.map(queryKey).includes(queryKey(plan.query))) {
+          plan = { status: "MODEL_DECLINED" };
+        }
+        const nextQuery = plan?.status === "RECOVERY_SEARCH" ? plan.query : queries[queries.length - 1];
+        const initialQualified = bySupplier.size;
+        let outcome: GovernorOutcome | null = null;
+        try {
+          const followup = await webSearchAdapter.search([nextQuery], context);
+          await qualifySearchResult(followup);
+          if (plan?.status === "RECOVERY_SEARCH") {
+            outcome = followup.budgetStopped ? "BUDGET_BLOCKED"
+              : bySupplier.size > initialQualified ? "CANDIDATE_PASSED_SEARCH_CHECKS"
+              : followup.status === "OK" || followup.status === "PARTIAL" ? "NO_QUALIFIED_SUPPLIER" : "SEARCH_UNAVAILABLE";
+          }
+        } catch (error) {
+          if (plan?.status === "RECOVERY_SEARCH") outcome = "SEARCH_UNAVAILABLE";
+          throw error;
+        } finally {
+          if (plan && reason) evidenceOut.push(governorEvidence(plan, reason, outcome));
+        }
       }
     } catch (error) {
       // Record the failure but don't block discovery
@@ -1040,6 +1108,7 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
   );
 
   const results: DiscoveredLine[] = [];
+  const governorBudget = createGovernorRunBudget();
   for (const rawItem of withinCap) {
     let item = rawItem;
     const unit = procurementUnit(item.unit);
@@ -1155,6 +1224,7 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       policy: normalizedPolicy,
       now,
       excludedIdentifiers,
+      governorBudget,
       existingEvidence,
     });
 
