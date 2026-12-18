@@ -1,0 +1,76 @@
+import { db } from "../db";
+import { parseJson } from "../json";
+import type { SupplierRecoveryAttention, SupplierSendAttention } from "./overview-attention";
+
+/** Only load current RFQ outcomes and recorded line references. No mail body,
+ * address, or raw transport error is returned to the workspace. */
+export async function enquiryRfqSendAttention(organizationId: string, enquiryId: string) {
+  return db.$queryRaw<SupplierSendAttention[]>`
+    SELECT CASE
+      WHEN m.status = 'SENT' THEN 'AUTO_SENT'
+      WHEN m.status = 'FAILED_SAFE' AND COALESCE(m.error, '') ~* '(procurement mailbox|verified procurement Gmail mailbox|configured sender changed)'
+        THEN 'MAILBOX'
+      WHEN m.status = 'FAILED_SAFE' AND outbound.status = 'FAILED_SAFE'
+        AND outbound.attempts < outbound."maxAttempts" AND outbound."nextAttemptAt" IS NOT NULL
+        THEN 'RETRY_SCHEDULED'
+      ELSE m.status END AS status,
+      CASE WHEN m.kind = 'RFQ_INITIAL' AND m."batchId" IS NOT NULL THEN
+        ARRAY(SELECT i."lineNo" FROM "SourcingBatchLineAllocation" a
+          JOIN "SourcingBatchLine" b ON b.id = a."batchLineId" AND b."organizationId" = m."organizationId"
+          JOIN "EnquiryItem" i ON i.id = a."enquiryItemId" AND i."organizationId" = m."organizationId"
+          WHERE b."batchId" = m."batchId" AND a."organizationId" = m."organizationId"
+            AND i."enquiryId" = ${enquiryId} AND a."enquiryId" = ${enquiryId}
+            AND i."retiredAt" IS NULL AND a."createdAt" <= m."createdAt")
+      WHEN m.kind = 'RFQ_INITIAL' THEN
+        ARRAY(SELECT l."lineNo" FROM "SupplierThreadLine" l
+          JOIN "EnquiryItem" i ON i.id = l."enquiryItemId" AND i."organizationId" = m."organizationId"
+          WHERE l."threadId" = m."threadId" AND l."organizationId" = m."organizationId"
+            AND i."enquiryId" = ${enquiryId} AND i."retiredAt" IS NULL
+            AND l."createdAt" <= m."createdAt")
+      WHEN m."batchId" IS NULL THEN
+        ARRAY(SELECT i."lineNo" FROM "EnquiryItem" i
+          WHERE i."organizationId" = m."organizationId" AND i."enquiryId" = ${enquiryId}
+            AND i."retiredAt" IS NULL
+            AND (m."decisionJson"::jsonb->'addedLineNos' @> jsonb_build_array(i."lineNo")
+              OR (m.status <> 'SENT' AND m."decisionJson"::jsonb->'removedLineNos' @> jsonb_build_array(i."lineNo"))))
+      ELSE ARRAY[]::integer[] END AS "lineNumbers"
+    FROM "SourcingMessage" m
+    LEFT JOIN "OutboundMessage" outbound ON outbound.id = m."outboundMessageId" AND outbound."organizationId" = m."organizationId"
+    WHERE m."organizationId" = ${organizationId}
+      AND (m."enquiryId" = ${enquiryId} OR (m."batchId" IS NOT NULL AND EXISTS (
+        SELECT 1 FROM "SourcingBatchLineAllocation" a
+        JOIN "SourcingBatchLine" b ON b.id = a."batchLineId" AND b."organizationId" = m."organizationId"
+        WHERE b."batchId" = m."batchId" AND a."organizationId" = m."organizationId" AND a."enquiryId" = ${enquiryId})))
+      AND m.kind IN ('RFQ_INITIAL', 'RFQ_AMENDMENT')
+      AND (m.status IN ('FAILED_SAFE', 'UNCERTAIN') OR (m.status = 'SENT'
+        AND m."decisionJson"::jsonb->>'permission' = 'automatic_within_policy'
+        AND m."decisionJson"::jsonb->>'providerSimulated' IS DISTINCT FROM 'true'
+        AND COALESCE(m."providerMessageId", '') NOT LIKE 'rec-%'))
+  `;
+}
+
+export async function latestOverviewJob(organizationId: string, enquiryId: string) {
+  const row = await db.jobProgressEvent.findFirst({
+    where: { organizationId, enquiryId },
+    orderBy: { id: "desc" },
+    select: { state: true, detailJson: true },
+  });
+  if (!row || row.state !== "FAILED") return null;
+  const type = parseJson<{ type?: string | null }>(row.detailJson, {})?.type ?? null;
+  return { state: row.state, type };
+}
+
+/** Read only fixed recovery outcome codes, never a model proposal, URL or seller. */
+export async function enquirySupplierRecoveryAttention(organizationId: string, enquiryId: string) {
+  return db.$queryRaw<SupplierRecoveryAttention[]>`
+    SELECT DISTINCT ON (i.id) i."lineNo",
+      e."evidenceJson"::jsonb->>'status' AS status,
+      e."evidenceJson"::jsonb->>'recoveryOutcome' AS outcome
+    FROM "SourcingCandidateEvidence" e
+    JOIN "EnquiryItem" i ON i.id = e."enquiryItemId" AND i."organizationId" = e."organizationId" AND i."enquiryId" = e."enquiryId"
+    WHERE e."organizationId" = ${organizationId} AND e."enquiryId" = ${enquiryId}
+      AND e."supplierId" IS NULL AND e."supplierName" = 'sourcing-governor'
+      AND i."retiredAt" IS NULL AND e."evidenceJson"::jsonb->>'governor' = 'true'
+    ORDER BY i.id, e."createdAt" DESC, e.id DESC
+  `;
+}

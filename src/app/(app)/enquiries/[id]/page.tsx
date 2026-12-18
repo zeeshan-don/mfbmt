@@ -50,6 +50,8 @@ import { previewOfferSelection } from "@/lib/unattended/selection";
 import { selectArgusOfferAction } from "@/app/actions/unattended";
 import { ArgusWorkspaceHeader } from "@/components/argus-workspace-header";
 import { EnquiryWorkspaceOverview } from "@/components/enquiry-workspace-overview";
+import { enquiryOverviewAttention } from "@/lib/enquiries/overview-attention";
+import { enquiryRfqSendAttention, enquirySupplierRecoveryAttention, latestOverviewJob } from "@/lib/enquiries/overview-send-attention";
 import { enquiryNextStep, enquiryTab, enquiryTabHref } from "@/lib/enquiries/workspace";
 import { SellingPriceSimulator } from "@/components/selling-price-simulator";
 import { businessStageLabel } from "@/lib/commercial/overview";
@@ -332,11 +334,15 @@ export default async function EnquiryDetailPage({
 
   const progress = activityTab ? await recentProgressForEnquiry(user.organizationId, enquiry.id, 6) : [];
 
-  const [discoveryRows, latestPlan, latestQuote, evidence] = await Promise.all([
+  const ownerOverview = overviewTab && user.role === "OWNER";
+  const [discoveryRows, latestPlan, latestQuote, evidence, supplierSends, latestJob, supplierRecovery] = await Promise.all([
     overviewTab || suppliersTab ? db.sourcingDiscoveryLine.findMany({ where: { organizationId: user.organizationId, enquiryId: enquiry.id, enquiryItemId: { in: enquiry.items.map((item) => item.id) } }, select: { enquiryItemId: true, status: true, updatedAt: true, resultJson: true } }) : [],
     db.sourcingAllocationPlan.findFirst({ where: { enquiryId: enquiry.id }, orderBy: { version: "desc" } }),
     Promise.resolve(enquiry.quotations[0] ?? null),
-    suppliersTab ? publicSourcingEvidence(user.organizationId, enquiry.id) : [],
+    suppliersTab || ownerOverview ? publicSourcingEvidence(user.organizationId, enquiry.id) : [],
+    ownerOverview ? enquiryRfqSendAttention(user.organizationId, enquiry.id) : [],
+    ownerOverview ? latestOverviewJob(user.organizationId, enquiry.id) : null,
+    ownerOverview ? enquirySupplierRecoveryAttention(user.organizationId, enquiry.id) : [],
   ]);
   const discoveryByItem = new Map(discoveryRows.map((row) => [row.enquiryItemId, row]));
   const discovery = discoverySummary(discoveryRows);
@@ -381,7 +387,20 @@ export default async function EnquiryDetailPage({
   const quotationApprovals = enquiry.approvals.filter((approval) => approval.type === "CUSTOMER_QUOTATION");
   const tabApprovals = sellingTab ? quotationApprovals : supplierApprovals;
   const { total, readyForRfq } = overviewTab ? procurementSummary(enquiry.items) : { total: 0, readyForRfq: 0 };
-  const sourcingBlockers = discovery.failed + discovery.noMatch;
+  const attention = ownerOverview ? enquiryOverviewAttention({
+    lines: enquiry.items.map((item) => ({
+      id: item.id,
+      lineNo: item.lineNo,
+      needsProductReview: !procurementReadiness(item).canRequest,
+      covered: Boolean(item.approvedOfferId) || inventoryCoverage(item).covered,
+    })),
+    discovery: discoveryRows,
+    evidence,
+    sends: supplierSends,
+    recovery: supplierRecovery,
+    latestJob,
+  }) : null;
+  const sourcingBlockers = attention?.sourcingCount ?? discovery.failed + discovery.noMatch;
   const needsRequestReview = Boolean(enquiry.requiresReview && enquiry.reviewReason);
   const nextStep = enquiryNextStep({
     status: enquiry.status,
@@ -389,7 +408,7 @@ export default async function EnquiryDetailPage({
     productCount: enquiry.items.length,
     productBlockers: total - readyForRfq,
     sourcingBlockers,
-    hasProspectiveSuppliers: discovery.leads > 0,
+    hasProspectiveSuppliers: Boolean(attention?.reviewOnlyCount) || discovery.leads > 0,
     searchPending: discovery.waiting > 0,
     approvalTab: supplierApprovals.length ? "supplier-quotes" : quotationApprovals.length ? "selling-price" : undefined,
     quotationStatus: latestQuote?.status,
@@ -465,6 +484,7 @@ export default async function EnquiryDetailPage({
             ready={readyForRfq}
             quoteValue={latestQuote ? formatMoney(latestQuote.total, latestQuote.currency) : null}
             blockers={{ products: total - readyForRfq, sourcing: sourcingBlockers, approvals: enquiry.approvals.length }}
+            attention={attention}
           />
       {enquiry.requiresReview && enquiry.reviewReason ? (
 

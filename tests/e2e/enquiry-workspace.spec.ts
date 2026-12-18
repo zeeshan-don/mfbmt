@@ -20,6 +20,15 @@ test("enquiry tabs only render their own content, including on a narrow screen",
     page.getByRole("heading", { name: "Source conversation" }),
   ];
 
+  const attention = page.locator("#attention-details");
+  await expect(attention.getByText("View details", { exact: true })).toBeVisible();
+  await expect(attention.locator("ul")).toBeHidden();
+  await attention.locator("summary").press("Enter");
+  await expect(attention).toHaveAttribute("open", "");
+  await expect(attention.getByText("Product details need checking", { exact: true })).toBeVisible();
+  await attention.locator("summary").press("Enter");
+  await expect(attention.locator("ul")).toBeHidden();
+
   await expect(nav.getByRole("link")).toHaveText(labels);
   for (const [index, label] of labels.entries()) {
     await nav.getByRole("link", { name: label, exact: true }).click();
