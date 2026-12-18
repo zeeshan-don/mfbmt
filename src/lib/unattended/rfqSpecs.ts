@@ -36,7 +36,7 @@ export function rfqLineDescription(item: RfqLineSpec): string {
 const dimensioned = /\b(?:o\.?\s*d\.?|i\.?\s*d\.?|outside\s+diameter|inside\s+diameter)\b|\b(?:dn|nps|nb)\s*\d|\d\s*(?:mm|cm|in(?:ch(?:es)?)?)\b|\d\s*["″]/i;
 const pipingFamilies: ReadonlyArray<readonly [RegExp, RegExp]> = [
   [/\b(?:flanges?|flg|blrf|wnrf|swrf)\b/i, /\bB\s*16\s*\.\s*(?:5|47)\b/i],
-  [/\b(?:tees?|elbows?|reducers?|caps?|couplings?|unions?|nipples?|fittings?|return[ -]bends?|crosses?|plugs?|swages?)\b/i, /\bB\s*16\s*\.\s*(?:9|11|28)\b/i],
+  [/\b(?:tees?|elbows?|EL[ -]?(?:45|90)|reducers?|caps?|couplings?|unions?|nipples?|fittings?|return[ -]bends?|crosses?|plugs?|swages?)\b/i, /\bB\s*16\s*\.\s*(?:9|11|28)\b/i],
   [/\b(?:weldolets?|sockolets?|threadolets?|latrolets?|elbolets?|nipolets?|(?:(?:butt|socket)[ -]weld|threaded|branch)[ -]outlets?)\b/i, /\b(?:MSS\s*)?SP[ -]*97\b/i],
   [/\bpipes?\b/i, /\bB\s*36\s*\.\s*(?:10|19)M?\b/i],
   [/\b(?:VLV|valves?)\b/i, /\b(?:API\s*(?:600|602|603|608|609|6D)|B\s*16\s*\.\s*34)\b/i],

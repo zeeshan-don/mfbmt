@@ -15,6 +15,25 @@ describe("supplier RFQ nominal sizes", () => {
     expect(formatRfqSpecification(source)).toContain("NPS " + size);
   });
 
+  it.each([
+    ["EL-90, LR, BE, ASME B16.9/SAMSS-005, A420-WPL6, SMLS, S-40", "3"],
+    ["EL-90, LR, CL 3000, SW END, ASME B16.11, A350-GR.LF2 CL1", "1.5"],
+  ])("recognizes the sent EL-90 description %s and its source size", (product, size) => {
+    expect(formatRfqSpecification(product + " (Size " + size + ")")).toBe(product + " (NPS " + size + ")");
+    expect(formatRfqSpecification(product + " (Size " + size + "; Schedule S-40)"))
+      .toBe(product + " (NPS " + size + "; Schedule S-40)");
+    expect(formatRfqSpecification("EL-90, unknown standard (Size 2)"))
+      .toBe("EL-90, unknown standard (Size 2)");
+  });
+
+  it("preserves line 26's actual Sockolet pair and preserves alternate schedule suffixes", () => {
+    const product = "SOCKOLET, CL 3000, FWE x SW END, MSS SP-97/SAMSS-005, A350-GR.LF2 CL1, S-40";
+    expect(formatRfqSpecification(product + " (Size 16 × 1.5 (end 1 × end 2))"))
+      .toBe(product + " (NPS 16 × NPS 1.5 (end 1 × end 2))");
+    expect(formatRfqSpecification(product + " (Size 16 x 1.5 (end 1 x end 2); Schedule S-40)"))
+      .toBe(product + " (NPS 16 x NPS 1.5 (end 1 x end 2); Schedule S-40)");
+  });
+
   it("keeps source End1/End2 order and both schedules for the original reducing tee", () => {
     const description = "RED-TEE, BE, ASME B16.9, A420-WPL6, SMLS, S-40 x S-80";
     const source = rfqLineDescription({ description, size: "3", extractedJson: JSON.stringify({ otherSpecs: { secondarySize: "2" } }) });
