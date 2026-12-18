@@ -31,10 +31,19 @@ export async function GET(request: Request) {
   }
 
   const intent: MicrosoftOAuthIntent = url.searchParams.get("intent") === "send" ? "send" : "read";
+  const mailboxParam = url.searchParams.get("mailbox");
+  const normalizedRole = mailboxParam?.trim().toUpperCase();
+  const mailboxRole = normalizedRole === "SALES" || normalizedRole === "PROCUREMENT" ? normalizedRole : null;
+  if (mailboxParam !== null && !mailboxRole) {
+    return NextResponse.redirect(
+      `${env.APP_URL}/settings?error=${encodeURIComponent("Choose Sales or Procurement for this Outlook connection.")}#integrations`,
+    );
+  }
   const { state, cookieValue, challenge } = createMicrosoftOAuthState({
     organizationId: user.organizationId,
     userId: user.id,
     intent,
+    mailboxRole,
   });
 
   const store = await cookies();

@@ -27,9 +27,18 @@ export async function ensureRecurringJobs(now = Date.now()): Promise<void> {
       // The connected mailbox is the source of truth, not EMAIL_INTAKE_PROVIDER:
       // a mailbox connected through OAuth must be polled even when the env flag
       // still says "none".
-      const emailProvider = await activeEmailProvider();
-      const autoSync = emailProvider === "microsoft365" ? await emailAutoSyncEnabled() : true;
-      if (env.EMAIL_AUTO_SYNC === "true" && emailProvider !== "none" && autoSync) {
+      const { db } = await import("../db");
+      const splitMailboxes = env.EMAIL_AUTO_SYNC === "true"
+        ? await db.mailboxConnection.findMany({ select: { status: true } })
+        : [];
+      const splitMode = splitMailboxes.length > 0;
+      const emailProvider = env.EMAIL_AUTO_SYNC === "true" && !splitMode
+        ? await activeEmailProvider()
+        : "none";
+      const shouldPoll = splitMode
+        ? splitMailboxes.some(({ status }) => status === "CONNECTED" || status === "NEEDS_ATTENTION")
+        : emailProvider !== "none" && (emailProvider !== "microsoft365" || await emailAutoSyncEnabled());
+      if (shouldPoll) {
         await enqueueJob({
           type: JOB_TYPES.SYNC_EMAIL,
           payload: { trigger: "poll" },
@@ -37,12 +46,15 @@ export async function ensureRecurringJobs(now = Date.now()): Promise<void> {
           runAfter: new Date(Math.ceil(now / env.EMAIL_POLL_INTERVAL_MS) * env.EMAIL_POLL_INTERVAL_MS),
           maxAttempts: 3,
         });
-        await enqueueJob({
-          type: JOB_TYPES.RENEW_EMAIL_WATCH,
-          payload: {},
-          idempotencyKey: `email-watch-renew:${new Date().toISOString().slice(0, 13)}`,
-          maxAttempts: 2,
-        });
+        // Split mailbox connections use their independent poll cursors.
+        if (!splitMode) {
+          await enqueueJob({
+            type: JOB_TYPES.RENEW_EMAIL_WATCH,
+            payload: {},
+            idempotencyKey: `email-watch-renew:${new Date().toISOString().slice(0, 13)}`,
+            maxAttempts: 2,
+          });
+        }
       }
       await enqueueJob({
         type: JOB_TYPES.PURGE_EXPIRED,
@@ -64,7 +76,6 @@ export async function ensureRecurringJobs(now = Date.now()): Promise<void> {
       // Unattended sourcing: one durable tick per five-minute slot when the
       // organization has opted in by saving a sourcing policy. Enqueues are
       // idempotent, so overlapping workers plan the same tick only once.
-      const { db } = await import("../db");
       const sourcingPolicy = await db.sourcingPolicy.findFirst({ select: { id: true } }).catch(() => null);
       if (sourcingPolicy) {
         await enqueueJob({

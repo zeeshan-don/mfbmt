@@ -362,6 +362,11 @@ export async function updateQuotationLineTechnical(input: {
       technicalNotes: input.technicalNotes?.trim() || null,
     },
   });
+  const { commercialWorkflowMode } = await import("../commercial/approvalBinding");
+  if ((await commercialWorkflowMode(quotation.organizationId)) === "OWNER_APPROVAL") {
+    const { bindQuotationApproval } = await import("../commercial/sendFlow");
+    await bindQuotationApproval(quotation.id).catch(() => undefined);
+  }
   await writeAudit({
     actorId: input.userId,
     actorLabel: input.actorLabel,
@@ -394,6 +399,11 @@ export async function updateQuotationCommercialTerms(input: {
       deliveryAddress: input.deliveryAddress?.trim() || null,
     },
   });
+  const { commercialWorkflowMode } = await import("../commercial/approvalBinding");
+  if ((await commercialWorkflowMode(quotation.organizationId)) === "OWNER_APPROVAL") {
+    const { bindQuotationApproval } = await import("../commercial/sendFlow");
+    await bindQuotationApproval(quotation.id).catch(() => undefined);
+  }
   await writeAudit({
     actorId: input.userId,
     actorLabel: input.actorLabel,
@@ -512,6 +522,11 @@ export async function updateQuotationLinePrice(input: {
 
   await recalculateTotals(quotation.id);
 
+  const { commercialWorkflowMode } = await import("../commercial/approvalBinding");
+  if ((await commercialWorkflowMode(quotation.organizationId)) === "OWNER_APPROVAL") {
+    const { bindQuotationApproval } = await import("../commercial/sendFlow");
+    await bindQuotationApproval(quotation.id).catch(() => undefined);
+  }
   await writeAudit({
     actorId: input.userId,
     actorLabel: input.actorLabel,
@@ -670,6 +685,10 @@ export async function sendApprovedQuotation(input: {
     include: { items: true },
   });
   if (!quotation) return { ok: false, error: "Quotation not found." };
+  const { commercialWorkflowMode } = await import("../commercial/approvalBinding");
+  if ((await commercialWorkflowMode(quotation.organizationId)) === "OWNER_APPROVAL") {
+    return { ok: false, error: "Open Approvals to send this quotation. The legacy send form cannot change the approved recipient or send manually." };
+  }
   if (quotation.status !== "APPROVED") {
     return { ok: false, error: "The quotation must be approved before it can be released." };
   }
@@ -820,6 +839,7 @@ export async function sendApprovedQuotation(input: {
           text: body,
           threadId,
           attachments: [{ filename: `${quotation.quoteNumber}.pdf`, content: pdf, contentType: "application/pdf" }],
+          mailboxRole: "SALES",
         });
         if (sent.ok) {
           sentDetail = sent.simulated

@@ -1,15 +1,16 @@
+import { createHash, randomUUID } from "node:crypto";
 import { sendEmail, type OutgoingAttachment } from "../email/send";
 import type { ProviderOutcome } from "../outbound/messages";
-import { randomUUID } from "node:crypto";
+import { resolveSendMailbox, type MailboxRole } from "../email/mailboxes";
 
 /**
  * Transport boundary for unattended sourcing.
  *
  * In recording mode no external network call is made. Every attempt is still
  * written to the durable OutboundMessage ledger and to SourcingMessage by the
- * caller, so recorded traffic is real database evidence. Non-recording mode
- * delegates to the existing sendEmail adapter (which honours demo mode and the
- * E2E outbound allowlist).
+ * caller, and the full payload (including binary attachments) is captured in
+ * the in-process recording ledger so acceptance tests can inspect the exact
+ * bytes that would have been transmitted.
  */
 export type RecordingTransportMode = "record" | "fail" | "uncertain" | "throw";
 
@@ -19,8 +20,38 @@ type RecordingConfig = {
   failAfter?: number;
 };
 
+export type RecordedTransportAttachment = {
+  filename: string;
+  contentType: string;
+  size: number;
+  sha256: string;
+  contentBase64: string;
+};
+
+export type RecordedTransportMessage = {
+  seq: number;
+  recordedAt: string;
+  from: string;
+  mailboxRole: MailboxRole | null;
+  to: string;
+  subject: string;
+  text: string;
+  threadId: string | null;
+  inReplyTo: string | null;
+  references: string | null;
+  kind: string;
+  outcome: ProviderOutcome["outcome"];
+  simulated: boolean;
+  providerMessageId: string | null;
+  providerThreadId: string | null;
+  attachments: RecordedTransportAttachment[];
+  headers: Record<string, string>;
+};
+
 let recordingConfig: RecordingConfig = { mode: "record" };
 let deliveredCount = 0;
+let recordedMessages: RecordedTransportMessage[] = [];
+let recordedSeq = 0;
 
 export function isRecordingTransport(): boolean {
   return process.env.ARGUS_TRANSPORT === "recording" || process.env.NODE_ENV === "test";
@@ -43,6 +74,15 @@ export function resetRecordingTransportCount(): void {
   deliveredCount = 0;
 }
 
+export function resetRecordedTransportMessages(): void {
+  recordedMessages = [];
+  recordedSeq = 0;
+}
+
+export function getRecordedTransportMessages(): RecordedTransportMessage[] {
+  return recordedMessages.map((message) => ({ ...message, attachments: message.attachments.map((file) => ({ ...file })) }));
+}
+
 export type TransportAttachment = {
   filename: string;
   content: Buffer;
@@ -58,48 +98,122 @@ export type TransportInput = {
   inReplyTo?: string | null;
   references?: string | null;
   kind: string;
+  /** Optional HTML view for readable supplier tables. */
+  html?: string | null;
+  /** Mailbox role used for the send while split mailboxes are enabled. */
+  mailboxRole?: MailboxRole | null;
+  /** Resolved sender address (recorded even in legacy mode). */
+  from?: string | null;
 };
 
+function recordMessage(input: TransportInput, outcome: ProviderOutcome): void {
+  recordedSeq += 1;
+  recordedMessages.push({
+    seq: recordedSeq,
+    recordedAt: new Date().toISOString(),
+    from: input.from ?? "",
+    mailboxRole: input.mailboxRole ?? null,
+    to: input.to,
+    subject: input.subject,
+    text: input.text,
+    threadId: input.threadId ?? null,
+    inReplyTo: input.inReplyTo ?? null,
+    references: input.references ?? null,
+    kind: input.kind,
+    outcome: outcome.outcome,
+    simulated: true,
+    providerMessageId: outcome.outcome === "SENT" ? outcome.providerMessageId ?? null : null,
+    providerThreadId: outcome.outcome === "SENT" ? outcome.providerThreadId ?? null : null,
+    attachments: (input.attachments ?? []).map((file) => ({
+      filename: file.filename,
+      contentType: file.contentType,
+      size: file.content.length,
+      sha256: createHash("sha256").update(file.content).digest("hex"),
+      contentBase64: file.content.toString("base64"),
+    })),
+    headers: {
+      "X-Argus-Outbound": "true",
+      ...(input.inReplyTo ? { "In-Reply-To": input.inReplyTo } : {}),
+      ...(input.references ? { References: input.references } : {}),
+    },
+  });
+}
+
 export async function deliverThroughTransport(input: TransportInput): Promise<ProviderOutcome> {
+  // Split mode blocks sends for a disconnected role before any provider or
+  // recording side effect. The sender address comes from the role's own row.
+  const resolvedMailbox = await resolveSendMailbox(input.mailboxRole ?? null);
+  if (resolvedMailbox.mode === "SPLIT") {
+    if (!resolvedMailbox.ok) {
+      return { outcome: "FAILED_SAFE", error: resolvedMailbox.reason };
+    }
+    // A commercial approval binds the sender as well as the document. Never
+    // substitute a newly connected mailbox for the already approved address.
+    if (input.from != null && input.from.trim().toLowerCase() !== resolvedMailbox.address.trim().toLowerCase()) {
+      return {
+        outcome: "FAILED_SAFE",
+        error: "The configured sender changed. Review and approve the message with the current mailbox before sending.",
+      };
+    }
+  }
+  const fromAddress =
+    resolvedMailbox.mode === "SPLIT" && resolvedMailbox.ok ? resolvedMailbox.address : input.from ?? null;
+  const sendInput: TransportInput = {
+    ...input,
+    from: fromAddress,
+    mailboxRole: resolvedMailbox.mode === "SPLIT" && resolvedMailbox.ok ? resolvedMailbox.role : input.mailboxRole ?? null,
+  };
   if (isRecordingTransport()) {
     const mode = recordingConfig.mode;
     if (mode === "throw") {
       throw new Error("Simulated transport crash before recording.");
     }
     if (mode === "uncertain") {
-      return { outcome: "UNKNOWN", error: "Simulated uncertain provider outcome." };
+      const outcome: ProviderOutcome = { outcome: "UNKNOWN", error: "Simulated uncertain provider outcome." };
+      recordMessage(sendInput, outcome);
+      return outcome;
     }
     if (mode === "fail") {
-      return { outcome: "FAILED_SAFE", error: "Simulated provider rejection." };
+      const outcome: ProviderOutcome = { outcome: "FAILED_SAFE", error: "Simulated provider rejection." };
+      recordMessage(sendInput, outcome);
+      return outcome;
     }
     deliveredCount += 1;
     if (recordingConfig.failAfter != null && deliveredCount > recordingConfig.failAfter) {
       // Provider accepted the message, then the response was lost. This is the
       // uncertain case, never a safe failure.
-      return { outcome: "UNKNOWN", error: "Simulated response loss after provider acceptance." };
+      const outcome: ProviderOutcome = { outcome: "UNKNOWN", error: "Simulated response loss after provider acceptance." };
+      recordMessage(sendInput, outcome);
+      return outcome;
     }
-    return {
+    const outcome: ProviderOutcome = {
       outcome: "SENT",
       simulated: true,
       providerMessageId: `rec-${randomUUID()}`,
       providerThreadId: input.threadId ?? `rec-thread-${randomUUID()}`,
       detail: "Recorded by the local recording transport. No external delivery was attempted.",
     };
+    recordMessage(sendInput, outcome);
+    return outcome;
   }
 
-  const attachments: OutgoingAttachment[] = (input.attachments ?? []).map((attachment) => ({
+  const attachments: OutgoingAttachment[] = (sendInput.attachments ?? []).map((attachment) => ({
     filename: attachment.filename,
     content: attachment.content,
     contentType: attachment.contentType,
   }));
   const sent = await sendEmail({
-    to: input.to,
-    subject: input.subject,
-    text: input.text,
+    to: sendInput.to,
+    subject: sendInput.subject,
+    text: sendInput.text,
     attachments: attachments.length > 0 ? attachments : undefined,
-    threadId: input.threadId ?? undefined,
-    inReplyTo: input.inReplyTo ?? undefined,
-    references: input.references ?? undefined,
+    threadId: sendInput.threadId ?? undefined,
+    inReplyTo: sendInput.inReplyTo ?? undefined,
+    references: sendInput.references ?? undefined,
+    mailboxRole: sendInput.mailboxRole ?? null,
+    ...(resolvedMailbox.mode === "SPLIT" && resolvedMailbox.ok
+      ? { expectedSplitSender: resolvedMailbox.address }
+      : {}),
   });
   if (sent.ok) {
     return {

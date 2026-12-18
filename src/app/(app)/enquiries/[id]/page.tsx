@@ -44,6 +44,8 @@ import { formatDate, formatDateTime, formatMoney, formatQty, timeAgo, truncate }
 import { Badge, Button, ButtonLink, Card, CardHeader, EmptyState, Notice, statusTone, inputClass } from "@/components/ui";
 import { ProcurementReview } from "@/components/procurement-review";
 import { ArgusSourcingPanel } from "@/components/argus-sourcing-panel";
+import { previewOfferSelection } from "@/lib/unattended/selection";
+import { selectArgusOfferAction } from "@/app/actions/unattended";
 import { ArgusWorkspaceHeader } from "@/components/argus-workspace-header";
 import { SellingPriceSimulator } from "@/components/selling-price-simulator";
 import { businessStageLabel } from "@/lib/commercial/overview";
@@ -107,7 +109,7 @@ export default async function EnquiryDetailPage({
 
   params: Promise<{ id: string }>;
 
-  searchParams: Promise<{ error?: string; saved?: string; queued?: string; stock?: string; deleted?: string; quotation?: string; tab?: string }>;
+  searchParams: Promise<{ error?: string; saved?: string; queued?: string; stock?: string; deleted?: string; quotation?: string; tab?: string; previewOffer?: string }>;
 
 }) {
 
@@ -158,6 +160,10 @@ export default async function EnquiryDetailPage({
 
   if (!storedEnquiry) notFound();
   const enquiry = { ...storedEnquiry, items: await currentInventoryCoverage(storedEnquiry.items) };
+  const offerPreview =
+    user.role === "OWNER" && flags.previewOffer
+      ? await previewOfferSelection({ enquiryId: enquiry.id, offerVersionId: flags.previewOffer })
+      : null;
 
 
 
@@ -381,12 +387,70 @@ export default async function EnquiryDetailPage({
         </details>
       ) : null}
 
-      <ArgusSourcingPanel
-        enquiryId={enquiry.id}
-        canViewCosts={canViewCosts}
-        canManage={user.role === "OWNER"}
-        returnTo={`/enquiries/${enquiry.id}`}
-      />
+      <nav aria-label="Enquiry tabs" className="flex gap-2 border-b border-line pb-2">
+        <Link href={`/enquiries/${enquiry.id}`} className={`rounded-full px-3 py-1.5 text-sm font-medium ${flags.tab === "compare" ? "text-soft" : "bg-accent text-[color:rgb(var(--gold-ink))]"}`}>Overview</Link>
+        <Link href={`/enquiries/${enquiry.id}?tab=compare`} className={`rounded-full px-3 py-1.5 text-sm font-medium ${flags.tab === "compare" ? "bg-accent text-[color:rgb(var(--gold-ink))]" : "text-soft"}`}>Compare suppliers</Link>
+      </nav>
+
+      <section id="compare-suppliers" aria-label="Compare suppliers" className="space-y-3">
+        <h2 className="text-sm font-semibold text-ink">Compare suppliers</h2>
+        <ArgusSourcingPanel
+          enquiryId={enquiry.id}
+          canViewCosts={canViewCosts}
+          canManage={user.role === "OWNER"}
+          returnTo={`/enquiries/${enquiry.id}`}
+        />
+        {offerPreview ? (
+          <div className="rounded-xl border border-accent/40 bg-surface p-4" role="region" aria-label="Offer selection preview">
+            {offerPreview.ok ? (
+              <>
+                <h3 className="text-sm font-semibold text-ink">Preview: apply selected offer version</h3>
+                <p className="mt-1 text-xs text-soft">
+                  The whole basket was recalculated with offer {offerPreview.offerVersionId.slice(0, 8)} pinned to line {offerPreview.enquiryItemId.slice(0, 8)}. Nothing is saved, sent, or committed until you confirm.
+                </p>
+                <div className="mt-3 grid gap-3 text-xs sm:grid-cols-2">
+                  <div className="rounded-lg border border-line bg-surface2 p-3">
+                    <p className="text-muted">Previous draft (v{offerPreview.previous.version} · {offerPreview.previous.status.toLowerCase()})</p>
+                    <p className="mt-1 text-ink">Recommended total: {offerPreview.previous.standardTotal == null ? "—" : `AED ${offerPreview.previous.standardTotal.toFixed(2)}`}</p>
+                    <p className="text-ink">Fastest total: {offerPreview.previous.fasterTotal == null ? "—" : `AED ${offerPreview.previous.fasterTotal.toFixed(2)}`}</p>
+                  </div>
+                  <div className="rounded-lg border border-accent/40 bg-surface2 p-3">
+                    <p className="text-muted">New draft preview</p>
+                    <p className="mt-1 font-medium text-ink">Recommended total: {offerPreview.preview.standardTotal == null ? "—" : `AED ${offerPreview.preview.standardTotal.toFixed(2)}`}</p>
+                    <p className="text-ink">Fastest total: {offerPreview.preview.fasterTotal == null ? "—" : `AED ${offerPreview.preview.fasterTotal.toFixed(2)}`}</p>
+                    <p className="mt-1 text-soft">
+                      Delivery: {offerPreview.preview.fasterDeadline ?? "—"}
+                      {offerPreview.preview.fasterDeadline ? ` · Faster ${offerPreview.preview.fasterDeadline}` : ""}
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <form action={selectArgusOfferAction}>
+                    <input type="hidden" name="enquiryId" value={enquiry.id} />
+                    <input type="hidden" name="offerVersionId" value={offerPreview.offerVersionId} />
+                    <input type="hidden" name="confirm" value="1" />
+                    <input type="hidden" name="returnTo" value={`/enquiries/${enquiry.id}`} />
+                    <button type="submit" className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-[color:rgb(var(--gold-ink))]">
+                      Confirm selection (draft only)
+                    </button>
+                  </form>
+                  <Link href={`/enquiries/${enquiry.id}#compare-suppliers`} className="rounded-lg border border-line bg-elevated px-3 py-1.5 text-xs font-medium text-ink">
+                    Cancel
+                  </Link>
+                </div>
+              </>
+            ) : (
+              <div className="text-sm text-danger">
+                <p className="font-medium">This offer cannot be applied. The previous draft is unchanged.</p>
+                <p className="mt-1 text-xs">{offerPreview.error}</p>
+                <Link href={`/enquiries/${enquiry.id}#compare-suppliers`} className="mt-2 inline-block text-xs font-medium text-ink underline">
+                  Back to compare suppliers
+                </Link>
+              </div>
+            )}
+          </div>
+        ) : null}
+      </section>
 
       {canViewCosts ? (
         <div id="supplier-quotes" className="scroll-mt-20">

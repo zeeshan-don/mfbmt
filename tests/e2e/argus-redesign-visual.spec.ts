@@ -72,7 +72,13 @@ test.describe("Argus redesigned surfaces", () => {
 
     await page.goto(`/enquiries/${fixture.enquiryId}`);
     await expect(page.getByRole("region", { name: "Argus sourcing" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Ask Argus" })).toBeVisible();
     await capture(page, testInfo, "enquiry-overview");
+
+    await page.getByRole("navigation", { name: "Enquiry tabs" }).getByRole("link", { name: "Compare suppliers" }).click();
+    await expect(page).toHaveURL(/tab=compare/);
+    await expect(page.getByText("Compare suppliers").first()).toBeVisible();
+    await capture(page, testInfo, "enquiry-compare-suppliers");
 
     await page.goto(`/enquiries/${fixture.enquiryId}`);
     await page.getByRole("link", { name: "Selling price" }).click();

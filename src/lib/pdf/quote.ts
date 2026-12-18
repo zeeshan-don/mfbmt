@@ -68,7 +68,22 @@ export async function generateQuotationPdf(input: { org: Org; quotation: Quotati
   const { org, quotation } = input;
   return new Promise((resolve, reject) => {
     try {
-      const doc = new PDFDocument({ size: "A4", margin: 48, bufferPages: true });
+      // Fixed document metadata keeps identical quotation content byte-identical
+      // for approval binding, preview and outbound attachment verification.
+      const fixedDate = new Date(quotation.date.getTime());
+      const doc = new PDFDocument({
+        size: "A4",
+        margin: 48,
+        bufferPages: true,
+        info: {
+          Title: `Quotation ${quotation.quoteNumber}`,
+          Author: org.name,
+          Creator: "Argus",
+          Producer: "Argus",
+          CreationDate: fixedDate,
+          ModDate: fixedDate,
+        },
+      });
       const chunks: Buffer[] = [];
       doc.on("data", (chunk: Buffer) => chunks.push(chunk));
       doc.on("end", () => resolve(Buffer.concat(chunks)));

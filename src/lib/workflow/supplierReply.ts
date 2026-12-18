@@ -923,6 +923,9 @@ export type SupplierReplyInput = {
   bodyHtml?: string | null;
   receivedAt?: Date;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
+  /** Mailbox role that received this message while split mailboxes are enabled. */
+  mailboxRole?: string | null;
+  mailboxAddress?: string | null;
 };
 
 export type SupplierReplyResult = {
@@ -1378,6 +1381,8 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
       extractionStatus: "PENDING",
       matchingStatus: "UNMATCHED",
       correlationJson: "{}",
+      mailboxRole: input.mailboxRole ?? null,
+      mailboxAddress: input.mailboxAddress ?? null,
       receivedAt: input.receivedAt ?? new Date(),
     },
   });

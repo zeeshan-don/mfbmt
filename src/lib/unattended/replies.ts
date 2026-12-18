@@ -9,6 +9,11 @@ import { sourcingNow } from "./clock";
 import { parseSupplierReply, type SupplierReplyRow } from "./extract";
 import { enqueueUnattendedMessage, dispatchPendingForEnquiry } from "./planning";
 import { outreachPermission, negotiationPermission, type SourcingPolicyRecord } from "./policy";
+import { recordOfferPriceHistory } from "./priceMemory";
+import { supervise } from "../supervisor";
+import { canonicalKeyForItem } from "../sourcing/consolidation";
+import { descriptionMatches } from "./discovery";
+import type { BatchForReply } from "./batchReplies";
 
 export type UnattendedReplyInput = {
   provider: "GMAIL" | "MICROSOFT365" | "ZOHO_MAIL";
@@ -24,6 +29,8 @@ export type UnattendedReplyInput = {
   bodyHtml?: string | null;
   receivedAt?: Date;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
+  mailboxRole?: string | null;
+  mailboxAddress?: string | null;
 };
 
 export type UnattendedReplyResult = {
@@ -36,6 +43,7 @@ export type UnattendedReplyResult = {
   reason?: string;
   threadId?: string;
   enquiryId?: string;
+  batchId?: string;
   quotedLines?: number;
   declinedLines?: number;
   unresolvedLines?: number;
@@ -64,6 +72,7 @@ function loadPolicy(row: NonNullable<Awaited<ReturnType<typeof db.sourcingPolicy
 async function findThreadForReply(input: UnattendedReplyInput): Promise<{
   thread: Awaited<ReturnType<typeof db.supplierThread.findFirst>>;
   method: string;
+  ambiguous?: boolean;
 } | null> {
   const tokens = extractArgusTokens(`${input.subject ?? ""}\n${input.body ?? ""}`);
   if (tokens.length > 0) {
@@ -91,6 +100,125 @@ async function findThreadForReply(input: UnattendedReplyInput): Promise<{
       const thread = await db.supplierThread.findUnique({ where: { id: threadIds[0] } });
       if (thread) return { thread, method: "IN_REPLY_TO" };
     }
+  }
+  return null;
+}
+
+async function verifySupplierSender(
+  supplierId: string,
+  expectedEmail: string,
+  from: string,
+): Promise<{ ok: boolean; reason?: string }> {
+  const supplier = await db.supplier.findUnique({
+    where: { id: supplierId },
+    select: { email: true, status: true, doNotContact: true, bouncedAt: true, contacts: { select: { email: true } } },
+  });
+  if (!supplier) return { ok: false, reason: "Supplier record not found." };
+  if (supplier.status === "BLOCKED" || supplier.doNotContact || supplier.bouncedAt) {
+    return { ok: false, reason: "Supplier is blocked, bounced or marked do-not-contact." };
+  }
+  const allowed = new Set(
+    [supplier.email, expectedEmail, ...supplier.contacts.map((contact) => contact.email)]
+      .filter((email): email is string => Boolean(email))
+      .map((email) => email.trim().toLowerCase()),
+  );
+  if (!allowed.has(from)) {
+    return { ok: false, reason: "Sender address is not a verified contact of this supplier." };
+  }
+  const excluded = await db.excludedContact.findMany({ select: { identifier: true } });
+  if (excluded.some((row) => row.identifier.trim().toLowerCase() === from)) {
+    return { ok: false, reason: "Sender address is on the suppression/exclusion list." };
+  }
+  return { ok: true };
+}
+
+async function findSupplierBySenderEmail(from: string) {
+  return db.supplier.findFirst({
+    where: {
+      OR: [
+        { email: { equals: from, mode: "insensitive" } },
+        { contacts: { some: { email: { equals: from, mode: "insensitive" } } } },
+      ],
+    },
+    select: { id: true, name: true, email: true },
+  });
+}
+
+async function findBatchForReply(input: UnattendedReplyInput, from: string): Promise<{
+  batch: BatchForReply | null;
+  ambiguous: boolean;
+  method: string;
+}> {
+  const tokens = extractArgusTokens(`${input.subject ?? ""}\n${input.body ?? ""}`);
+  if (tokens.length > 0) {
+    const matches = await db.sourcingBatch.findMany({
+      where: { correlationToken: { in: tokens } },
+      include: {
+        lines: {
+          orderBy: { lineNo: "asc" },
+          include: { allocations: true },
+        },
+      },
+    });
+    if (matches.length === 1) return { batch: matches[0], ambiguous: false, method: "CORRELATION_TOKEN" };
+    if (matches.length > 1) return { batch: null, ambiguous: true, method: "AMBIGUOUS_TOKEN" };
+  }
+  const supplier = await findSupplierBySenderEmail(from);
+  if (!supplier) return { batch: null, ambiguous: false, method: "NONE" };
+  const batches = await db.sourcingBatch.findMany({
+    where: {
+      supplierId: supplier.id,
+      status: { in: ["SENT", "RESPONDING"] },
+    },
+    orderBy: { createdAt: "desc" },
+    take: 10,
+    include: {
+      lines: { orderBy: { lineNo: "asc" }, include: { allocations: true } },
+    },
+  });
+  if (batches.length === 1) return { batch: batches[0], ambiguous: false, method: "SENDER_EMAIL_NEW_THREAD" };
+  if (batches.length > 1) return { batch: null, ambiguous: true, method: "AMBIGUOUS_SENDER_BATCH" };
+  return { batch: null, ambiguous: false, method: "NONE" };
+}
+
+async function findThreadBySender(input: UnattendedReplyInput, from: string): Promise<{
+  thread: Awaited<ReturnType<typeof db.supplierThread.findFirst>> | null;
+  method: string;
+  ambiguous?: boolean;
+} | null> {
+  const supplier = await findSupplierBySenderEmail(from);
+  if (!supplier) return null;
+  const threads = await db.supplierThread.findMany({
+    where: {
+      supplierId: supplier.id,
+      status: { in: ["AWAITING", "RESPONDING", "NEGOTIATING", "OPEN"] },
+    },
+    orderBy: { updatedAt: "desc" },
+    take: 5,
+  });
+  if (threads.length === 1) return { thread: threads[0], method: "SENDER_EMAIL_NEW_THREAD" };
+  if (threads.length > 1) {
+    // Narrow by product identifiers or quantities when only one thread clearly fits.
+    const text = `${input.subject ?? ""}\n${input.body ?? ""}`.toLowerCase();
+    const scored = await Promise.all(
+      threads.map(async (thread) => {
+        const lines = await db.supplierThreadLine.findMany({
+          where: { threadId: thread.id, state: "ACTIVE" },
+          select: { enquiryItemId: true, lineNo: true },
+        });
+        const items = await db.enquiryItem.findMany({
+          where: { id: { in: lines.map((line) => line.enquiryItemId) } },
+          select: { description: true },
+        });
+        const score = items.reduce((sum, item) => sum + descriptionMatches(item.description, text), 0);
+        return { thread, score };
+      }),
+    );
+    scored.sort((a, b) => b.score - a.score);
+    if (scored.length > 0 && scored[0].score >= 0.6 && scored[0].score > (scored[1]?.score ?? 0)) {
+      return { thread: scored[0].thread, method: "SENDER_EMAIL_CONTENT_MATCH" };
+    }
+    return { thread: null, method: "AMBIGUOUS_SENDER_THREAD", ambiguous: true };
   }
   return null;
 }
@@ -178,32 +306,162 @@ export async function ingestUnattendedSupplierReply(
   if (!policyRow) return null;
   const policy = loadPolicy(policyRow);
   const from = input.from.trim().toLowerCase();
-  const found = await findThreadForReply(input);
+  // Wrong-inbox replies may still match on strong thread evidence (correlation
+  // token, provider thread id or In-Reply-To/References). Without that evidence
+  // the message is kept out of commercial records until it is resolved.
+  if (input.mailboxRole === "SALES") {
+    const threadEvidence = await findThreadForReply(input);
+    const batchEvidence = await findBatchForReply(input, from);
+    const strongBatch = Boolean(batchEvidence.batch) && batchEvidence.method !== "SENDER_EMAIL_NEW_THREAD";
+    const strongThread = Boolean(threadEvidence?.thread);
+    if (!strongBatch && !strongThread && !batchEvidence.ambiguous) {
+      // Only treat this as a wrong-inbox supplier reply when the sender is a
+      // known supplier. Customer enquiries, counteroffers and acceptances in
+      // Sales must continue to the customer intake paths.
+      const knownSupplier = await findSupplierBySenderEmail(from);
+      if (!knownSupplier) return null;
+      await supervise({
+        subjectType: "SupplierReply",
+        subjectId: input.externalMessageId,
+        checkType: "message.wrong_inbox_ambiguous",
+        status: "WARN",
+        inputs: { from, mailboxRole: input.mailboxRole, mailboxAddress: input.mailboxAddress ?? null },
+        output: { reason: "Supplier reply arrived in Sales without strong thread evidence." },
+        decision: "ISOLATE_FOR_REVIEW",
+      });
+      await writeAudit({
+        action: "email.wrong_inbox_quarantined",
+        entityType: "SupplierEmailReply",
+        entityId: input.externalMessageId,
+        actorLabel: "system",
+        meta: { from, subject: input.subject ?? null, externalMessageId: input.externalMessageId, mailboxRole: input.mailboxRole ?? null, mailboxAddress: input.mailboxAddress ?? null },
+      }).catch(() => undefined);
+      return {
+        handled: true,
+        status: "NEEDS_REVIEW",
+        reason: "Supplier reply arrived in the Sales mailbox without sufficient thread evidence; it was kept out of commercial records.",
+      };
+    }
+  }
+  // Company-wide consolidated batch correlation comes first. A token is only a
+  // locator: the sender must still match the verified supplier contact.
+  const batchMatch = await findBatchForReply(input, from);
+  if (batchMatch.ambiguous) {
+    await supervise({
+      subjectType: "SupplierReply",
+      subjectId: input.externalMessageId,
+      checkType: "message.identity_ambiguous",
+      status: "FAIL",
+      inputs: { from, method: batchMatch.method },
+      output: { handled: true, reason: "Multiple supplier batches match this reply." },
+      decision: "ISOLATE_FOR_REVIEW",
+    });
+    return {
+      handled: true,
+      status: "NEEDS_REVIEW",
+      reason: "The reply matches more than one supplier request and needs owner review.",
+    };
+  }
+  if (batchMatch.batch) {
+    const { ingestBatchSupplierReply } = await import("./batchReplies");
+    return ingestBatchSupplierReply(
+      {
+        ...input,
+        from,
+        batch: batchMatch.batch,
+        method: batchMatch.method,
+      },
+      policy,
+    );
+  }
+  let found: { thread: Awaited<ReturnType<typeof db.supplierThread.findFirst>>; method: string; ambiguous?: boolean } | null =
+    await findThreadForReply(input);
+  if (!found) {
+    found = await findThreadBySender(input, from);
+    if (found?.ambiguous) {
+      return {
+        handled: true,
+        status: "NEEDS_REVIEW",
+        reason: "The supplier has multiple active requests; the reply needs owner review.",
+      };
+    }
+  }
   if (!found) return null;
   if (!found.thread) {
-    // Ambiguous correlation token: never guess. Let the legacy review path keep
-    // the message for the owner.
-    return null;
+    // Ambiguous correlation token: never guess. Isolate for review instead of
+    // creating a new customer enquiry or applying commercial data.
+    await supervise({
+      subjectType: "SupplierReply",
+      subjectId: input.externalMessageId,
+      checkType: "message.identity_ambiguous",
+      status: "FAIL",
+      inputs: { from },
+      output: { reason: "Ambiguous correlation token." },
+      decision: "ISOLATE_FOR_REVIEW",
+    });
+    return {
+      handled: true,
+      status: "NEEDS_REVIEW",
+      reason: "The correlation reference is ambiguous; the message is isolated for review.",
+    };
   }
   const thread = found.thread;
+  // Sender verification: a correlation token alone is never proof of supplier
+  // identity. The sender must be the thread's verified supplier contact.
+  const senderCheck = await verifySupplierSender(thread.supplierId, thread.supplierEmail, from);
+  if (!senderCheck.ok) {
+    await db.sourcingEvent.create({
+      data: {
+        enquiryId: thread.enquiryId,
+        threadId: thread.id,
+        type: "reply.sender_mismatch",
+        payloadJson: stringifyJson({
+          from,
+          expected: thread.supplierEmail,
+          method: found.method,
+          externalMessageId: input.externalMessageId,
+          reason: senderCheck.reason,
+        }),
+      },
+    }).catch(() => undefined);
+    await supervise({
+      subjectType: "SupplierThread",
+      subjectId: thread.id,
+      checkType: "message.sender_identity",
+      status: "FAIL",
+      inputs: { from, method: found.method, externalMessageId: input.externalMessageId },
+      output: { allowed: false, reason: senderCheck.reason, expected: thread.supplierEmail },
+      decision: "ISOLATE_FOR_REVIEW",
+    });
+    return {
+      handled: true,
+      status: "NEEDS_REVIEW",
+      threadId: thread.id,
+      enquiryId: thread.enquiryId,
+      reason: "The sender does not match the verified supplier contact. Commercial data was not applied.",
+    };
+  }
   const now = sourcingNow();
   const receivedAt = input.receivedAt ?? now;
 
-  // Durable inbound ledger row. The unique operation key makes mailbox replays
-  // idempotent before any offer version is written.
+  // Durable inbound ledger row. Replays are idempotent once processing is
+  // COMPLETE, and resume unfinished offer creation after an interruption.
   const operationKey = `reply:${input.provider}:${input.externalMessageId}`;
   const existingInbound = await db.sourcingMessage.findUnique({
     where: { organizationId_operationKey: { organizationId: thread.organizationId, operationKey } },
   });
   if (existingInbound) {
-    return {
-      handled: true,
-      duplicate: true,
-      status: "MATCHED",
-      threadId: thread.id,
-      enquiryId: thread.enquiryId,
-      reason: "Reply was already ingested.",
-    };
+    const existingDecision = parseJson<{ processingStatus?: string }>(existingInbound.decisionJson, {});
+    if (!existingDecision.processingStatus || existingDecision.processingStatus === "COMPLETE") {
+      return {
+        handled: true,
+        duplicate: true,
+        status: "MATCHED",
+        threadId: thread.id,
+        enquiryId: thread.enquiryId,
+        reason: "Reply was already ingested.",
+      };
+    }
   }
 
   const inbound = await parseInboundBody({ plain: input.body, html: input.bodyHtml });
@@ -218,75 +476,91 @@ export async function ingestUnattendedSupplierReply(
     include: { items: true },
   });
 
-  const inboundMessage = await db.sourcingMessage.create({
-    data: {
-      enquiryId: thread.enquiryId,
-      threadId: thread.id,
-      kind: "REPLY",
-      round: thread.round,
-      operationKey,
-      status: "RECEIVED",
-      recipient: from,
-      subject: input.subject ?? null,
-      body: inbound.text || input.body,
-      attachmentsJson: stringifyJson((input.attachments ?? []).map((file) => ({ filename: file.filename, size: file.buffer.length }))),
-      receivedAt,
-      decisionJson: stringifyJson({
-        correlationMethod: found.method,
-        provider: input.provider,
+  const inboundMessage =
+    existingInbound ??
+    (await db.sourcingMessage.create({
+      data: {
+        enquiryId: thread.enquiryId,
+        threadId: thread.id,
+        kind: "REPLY",
+        round: thread.round,
+        operationKey,
+        status: "RECEIVED",
+        recipient: from,
+        subject: input.subject ?? null,
+        body: inbound.text || input.body,
+        attachmentsJson: stringifyJson((input.attachments ?? []).map((file) => ({ filename: file.filename, size: file.buffer.length }))),
+        mailboxRole: input.mailboxRole ?? null,
+        senderAddress: input.mailboxAddress ?? null,
+        receivedAt,
+        decisionJson: stringifyJson({
+          correlationMethod: found.method,
+          senderVerified: true,
+          provider: input.provider,
+          externalMessageId: input.externalMessageId,
+          mailboxRole: input.mailboxRole ?? null,
+          mailboxAddress: input.mailboxAddress ?? null,
+          providerThreadId: input.providerThreadId ?? null,
+          internetMessageId: input.internetMessageId ?? null,
+          inReplyTo: input.inReplyTo ?? null,
+          parsedRows: parsed.rows.length,
+          declaredLineCount: parsed.declaredLineCount,
+          replaceAll: parsed.replaceAll,
+          currency: parsed.currency,
+          processingStatus: "PENDING",
+          simulatedClock: now.toISOString(),
+        }),
+      },
+    }));
+
+  const legacyReply =
+    (await db.supplierEmailReply.findFirst({
+      where: { organizationId: thread.organizationId, provider: input.provider, externalMessageId: input.externalMessageId },
+    })) ??
+    (await db.supplierEmailReply.create({
+      data: {
+        organizationId: thread.organizationId,
+        supplierQuoteId: legacyQuote?.id ?? null,
+        supplierId: thread.supplierId,
         externalMessageId: input.externalMessageId,
+        provider: input.provider,
         providerThreadId: input.providerThreadId ?? null,
         internetMessageId: input.internetMessageId ?? null,
         inReplyTo: input.inReplyTo ?? null,
-        parsedRows: parsed.rows.length,
-        declaredLineCount: parsed.declaredLineCount,
-        replaceAll: parsed.replaceAll,
-        currency: parsed.currency,
-        simulatedClock: now.toISOString(),
-      }),
-    },
-  });
-
-  const legacyReply = await db.supplierEmailReply.create({
-    data: {
-      supplierQuoteId: legacyQuote?.id ?? null,
-      supplierId: thread.supplierId,
-      externalMessageId: input.externalMessageId,
-      provider: input.provider,
-      providerThreadId: input.providerThreadId ?? null,
-      internetMessageId: input.internetMessageId ?? null,
-      inReplyTo: input.inReplyTo ?? null,
-      referencesHeader: input.references ?? null,
-      fromAddress: from,
-      fromName: input.fromName ?? null,
-      subject: input.subject ?? null,
-      bodySummary: (inbound.text || input.body).slice(0, 1200),
-      bodyTablesJson: inbound.tables.length > 0 ? stringifyJson(inbound.tables) : null,
-      attachmentsJson: stringifyJson((input.attachments ?? []).map((file) => ({ filename: file.filename, size: file.buffer.length }))),
-      extractedJson: stringifyJson({
-        rows: parsed.rows,
-        currency: parsed.currency,
-        validityDate: parsed.validityDate,
-        leadTimeDays: parsed.leadTimeDays,
-        expressLeadTimeDays: parsed.expressLeadTimeDays,
-        expressSurcharge: parsed.expressSurcharge,
-        freightPerShipment: parsed.freightPerShipment,
-        replaceAll: parsed.replaceAll,
-        declaredLineCount: parsed.declaredLineCount,
-      }),
-      extractionStatus: "EXTRACTED",
-      matchingStatus: "MATCHED",
-      reviewStatus: "PENDING",
-      correlationJson: stringifyJson({
-        method: found.method,
-        threadId: thread.id,
-        enquiryId: thread.enquiryId,
-        correlationToken: thread.correlationToken,
-      }),
-      receivedAt,
-      processedAt: now,
-    },
-  });
+        referencesHeader: input.references ?? null,
+        fromAddress: from,
+        fromName: input.fromName ?? null,
+        subject: input.subject ?? null,
+        bodySummary: (inbound.text || input.body).slice(0, 1200),
+        bodyTablesJson: inbound.tables.length > 0 ? stringifyJson(inbound.tables) : null,
+        attachmentsJson: stringifyJson((input.attachments ?? []).map((file) => ({ filename: file.filename, size: file.buffer.length }))),
+        extractedJson: stringifyJson({
+          rows: parsed.rows,
+          currency: parsed.currency,
+          validityDate: parsed.validityDate,
+          leadTimeDays: parsed.leadTimeDays,
+          expressLeadTimeDays: parsed.expressLeadTimeDays,
+          expressSurcharge: parsed.expressSurcharge,
+          freightPerShipment: parsed.freightPerShipment,
+          replaceAll: parsed.replaceAll,
+          declaredLineCount: parsed.declaredLineCount,
+        }),
+        extractionStatus: "EXTRACTED",
+        matchingStatus: "MATCHED",
+        reviewStatus: "PENDING",
+        correlationJson: stringifyJson({
+          method: found.method,
+          senderVerified: true,
+          threadId: thread.id,
+          enquiryId: thread.enquiryId,
+          correlationToken: thread.correlationToken,
+        }),
+        mailboxRole: input.mailboxRole ?? null,
+        mailboxAddress: input.mailboxAddress ?? null,
+        receivedAt,
+        processedAt: now,
+      },
+    }));
 
   const threadLines = await db.supplierThreadLine.findMany({
     where: { threadId: thread.id, state: "ACTIVE" },
@@ -367,6 +641,17 @@ export async function ingestUnattendedSupplierReply(
     supersede: boolean;
   }) => {
     const { line, item, row, responseStatus } = args;
+    // Resume-safe: a reply interrupted after some lines reuses already-written
+    // versions for this exact source reply instead of duplicating them.
+    const existingForReply = await db.sourcingOfferVersion.findFirst({
+      where: {
+        threadId: thread.id,
+        enquiryItemId: item.id,
+        sourceReplyId: legacyReply.id,
+      },
+      orderBy: { version: "desc" },
+    });
+    if (existingForReply) return existingForReply;
     const priorVersions = await db.sourcingOfferVersion.findMany({
       where: { threadId: thread.id, enquiryItemId: item.id },
       orderBy: { version: "desc" },
@@ -482,6 +767,53 @@ export async function ingestUnattendedSupplierReply(
         receivedAt,
       },
     });
+
+    if (responseStatus === "QUOTED" && unitPrice != null) {
+      const canonical = canonicalKeyForItem({
+        description: item.description,
+        category: item.category,
+        brand: item.brand,
+        size: item.size,
+        material: item.material,
+        grade: item.grade,
+        pressureRating: item.pressureRating,
+        schedule: item.schedule,
+        standard: item.standard,
+        unit: item.unit,
+        industrialSpecJson: item.industrialSpecJson,
+        fastenerSpecJson: item.fastenerSpecJson,
+      }).key;
+      const supplierNameRow = await db.supplier.findUnique({ where: { id: thread.supplierId }, select: { name: true } });
+      await recordOfferPriceHistory({
+        organizationId: thread.organizationId,
+        canonicalKey: canonical,
+        description: item.description,
+        specsJson: item.industrialSpecJson ?? item.fastenerSpecJson ?? "{}",
+        supplierId: thread.supplierId,
+        supplierName: supplierNameRow?.name ?? "Supplier",
+        sourceOfferVersionId: version.id,
+        enquiryId: thread.enquiryId,
+        enquiryItemId: item.id,
+        unitPrice,
+        previousPrice: priorVersions[0]?.unitPrice == null ? null : Number(priorVersions[0].unitPrice),
+        currency,
+        quantity: item.quantity,
+        moq: row?.moq ?? null,
+        freightPerShipment,
+        validityDate,
+        receivedAt,
+        evidence: {
+          sourceReplyId: legacyReply.id,
+          externalMessageId: input.externalMessageId,
+          sourceRef: row?.sourceRef ?? null,
+          attachmentNames: (input.attachments ?? []).map((file) => file.filename),
+          offeredPrice: unitPrice,
+          currency,
+          matchStatus: match.status,
+          eligible,
+        },
+      }).catch(() => undefined);
+    }
 
     // Legacy per-line quote item and offer mirror for the existing UI. The
     // immutable SourcingOfferVersion remains the authoritative record.
@@ -672,6 +1004,33 @@ export async function ingestUnattendedSupplierReply(
       }),
     },
   });
+  await db.sourcingMessage.update({
+    where: { id: inboundMessage.id },
+    data: {
+      decisionJson: stringifyJson({
+        ...parseJson<Record<string, unknown>>(inboundMessage.decisionJson, {}),
+        processingStatus: "COMPLETE",
+        senderVerified: true,
+        quotedLines,
+        declinedLines,
+        unresolvedLines,
+        ambiguous,
+        ambiguousReasons,
+        completedAt: sourcingNow().toISOString(),
+      }),
+    },
+  });
+  await supervise({
+    organizationId: thread.organizationId,
+    subjectType: "SupplierThread",
+    subjectId: thread.id,
+    checkType: "message.reply_correlation",
+    status: ambiguous ? "WARN" : "PASS",
+    inputs: { from, method: found.method, externalMessageId: input.externalMessageId },
+    output: { quotedLines, declinedLines, unresolvedLines, ambiguous, ambiguousReasons },
+    evidence: { parsedRows: parsed.rows.length, sourceRefs: parsed.rows.map((row) => row.sourceRef).slice(0, 20) },
+    decision: ambiguous ? "REVIEW_AMBIGUOUS_LINES" : "APPLY_VERIFIED_REPLY",
+  });
   await writeAudit({
     action: "sourcing.reply_ingested",
     entityType: "SupplierEmailReply",
@@ -859,10 +1218,62 @@ export async function startNegotiationRound(
       .sort((a, b) => a - b);
     if (quotedLineNos.length > 0) quotedThreads.push({ thread, quotedLineNos });
   }
-  const competing = quotedThreads.length > 1;
+  // Competing price evidence is per product line and commercial terms. Two
+  // suppliers quoting completely different products are not comparable offers.
+  const validQuotesByItem = new Map<string, Array<{
+    threadId: string;
+    supplierId: string;
+    versionId: string;
+    unitPrice: number;
+    currency: string;
+    priceBasis: string;
+    validityDate: Date | null;
+  }>>();
+  for (const { thread } of quotedThreads) {
+    const versions = await db.sourcingOfferVersion.findMany({
+      where: { threadId: thread.id, status: "VALID", responseStatus: "QUOTED", eligible: true },
+      orderBy: [{ enquiryItemId: "asc" }, { version: "desc" }],
+    });
+    for (const version of versions) {
+      if (version.unitPrice == null || !version.currency) continue;
+      if (version.validityDate && version.validityDate.getTime() < now.getTime()) continue;
+      if (version.priceBasis !== "DELIVERED" && version.priceBasis !== "EX_WORKS") continue;
+      const list = validQuotesByItem.get(version.enquiryItemId) ?? [];
+      if (list.some((entry) => entry.threadId === thread.id)) continue;
+      list.push({
+        threadId: thread.id,
+        supplierId: thread.supplierId,
+        versionId: version.id,
+        unitPrice: Number(version.unitPrice),
+        currency: version.currency,
+        priceBasis: version.priceBasis,
+        validityDate: version.validityDate,
+      });
+      validQuotesByItem.set(version.enquiryItemId, list);
+    }
+  }
+  let anyCompeting = false;
   let createdMessages = 0;
   const participatingSuppliers: string[] = [];
   for (const { thread, quotedLineNos } of quotedThreads) {
+    const lineItems = thread.lines.filter((line) => line.state === "ACTIVE" && quotedLineNos.includes(line.lineNo));
+    const competingEvidence: Array<{ lineNo: number; enquiryItemId: string; alternativeSupplierCount: number; comparableTerms: string }> = [];
+    for (const line of lineItems) {
+      const own = validQuotesByItem.get(line.enquiryItemId) ?? [];
+      const others = own.filter((entry) => entry.threadId !== thread.id && entry.supplierId !== thread.supplierId);
+      const ownQuote = own.find((entry) => entry.threadId === thread.id);
+      if (others.length === 0 || !ownQuote) continue;
+      const comparable = others.filter((entry) => entry.currency === ownQuote.currency);
+      if (comparable.length === 0) continue;
+      competingEvidence.push({
+        lineNo: line.lineNo,
+        enquiryItemId: line.enquiryItemId,
+        alternativeSupplierCount: comparable.length,
+        comparableTerms: `${ownQuote.currency} delivered/landed comparability basis ${ownQuote.priceBasis}`,
+      });
+    }
+    const competing = competingEvidence.length > 0;
+    if (competing) anyCompeting = true;
     const operationKey = `negotiation:${enquiryId}:${thread.id}:round:${round}`;
     const existing = await db.sourcingMessage.findUnique({
       where: { organizationId_operationKey: { organizationId: thread.organizationId, operationKey } },
@@ -875,7 +1286,7 @@ export async function startNegotiationRound(
       "",
       `Thank you for your quotation for RFQ ${enquiry.publicRef}.`,
       competing
-        ? "We have received comparable offers for these lines and would like to give you the opportunity to confirm your best and final delivered price."
+        ? "We have received comparable offers for some of the lines below and would like to give you the opportunity to confirm your best and final delivered price. Competitor identities and prices are confidential and are not disclosed."
         : "Please review your quotation and confirm your best and final delivered price.",
       "",
       `Lines under review: ${quotedLineNos.join(", ")}`,
@@ -901,12 +1312,14 @@ export async function startNegotiationRound(
         round,
         quotedLineNos,
         basis: competing ? "competing_comparable_offers" : "supplier_review",
+        competingLineNos: competingEvidence.map((entry) => entry.lineNo),
+        competingEvidence,
         targetPriceStated: false,
         permission: "automatic_within_policy",
         policyVersion: policy.version,
         simulatedClock: now.toISOString(),
       },
-      metadata: { supplierId: thread.supplierId, round, lineNos: quotedLineNos },
+      metadata: { supplierId: thread.supplierId, round, lineNos: quotedLineNos, competingLineNos: competingEvidence.map((entry) => entry.lineNo) },
     });
     if (enqueued.created) {
       createdMessages += 1;
@@ -921,7 +1334,7 @@ export async function startNegotiationRound(
     data: {
       enquiryId,
       type: "negotiation.queued",
-      payloadJson: stringifyJson({ round, createdMessages, participatingSuppliers, competing }),
+      payloadJson: stringifyJson({ round, createdMessages, participatingSuppliers, competing: anyCompeting }),
     },
   });
   return { createdMessages, round, participatingSuppliers };

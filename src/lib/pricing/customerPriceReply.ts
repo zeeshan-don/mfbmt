@@ -493,7 +493,7 @@ export async function sendCustomerPriceReplyEmail(id: string, expectedReview: st
     return { ok: false, detail: "The approved price changed. Review and refresh the draft." };
   }
   const subject = message.subject ? `Re: ${message.subject}` : "Price reply";
-  const result = await sendEmail({ to: recipient, subject, text: draft.body });
+  const result = await sendEmail({ to: recipient, subject, text: draft.body, mailboxRole: "SALES" });
   if (result.ok) {
     await db.customerPriceReply.updateMany({ where: { id, status: "DRAFT" }, data: { status: "SENT", lastDetail: "Sent by email." } });
     await writeAudit({ action: "email.price_reply_sent", entityType: "CustomerPriceReply", entityId: id, meta: { recipient } });

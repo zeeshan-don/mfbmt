@@ -23,6 +23,12 @@ export async function sendAssistantMessageAction(formData: FormData) {
 
   const instruction = String(formData.get("instruction") ?? "").trim();
   const requestedConversation = String(formData.get("conversationId") ?? "").trim();
+  const readOnly = formData.get("readOnly") === "1";
+  const scope = {
+    path: String(formData.get("scopePath") ?? "").trim() || null,
+    recordId: String(formData.get("scopeRecord") ?? "").trim() || null,
+    tab: String(formData.get("scopeTab") ?? "").trim() || null,
+  };
   if (!instruction) assistantError("Type an instruction first.", requestedConversation);
   if (instruction.length > 4000) {
     assistantError("Keep the instruction under 4,000 characters.", requestedConversation);
@@ -43,7 +49,7 @@ export async function sendAssistantMessageAction(formData: FormData) {
 
   let error: string | undefined;
   try {
-    const result = await runAssistantTurn({ conversationId, user, instruction });
+    const result = await runAssistantTurn({ conversationId, user, instruction, readOnly, scope });
     if (!result.ok) error = result.error ?? "The assistant could not run that instruction.";
     if (result.conversationId) conversationId = result.conversationId;
   } catch (thrown) {
@@ -53,6 +59,11 @@ export async function sendAssistantMessageAction(formData: FormData) {
   revalidateOrgPath(user.organizationId, "/assistant");
   const params = new URLSearchParams({ c: conversationId });
   if (error) params.set("error", error);
+  if (readOnly) params.set("readOnly", "1");
+  if (readOnly) params.set("embedded", "1");
+  if (scope.path) params.set("scopePath", scope.path);
+  if (scope.recordId) params.set("scopeRecord", scope.recordId);
+  if (scope.tab) params.set("scopeTab", scope.tab);
   redirect(`/assistant?${params.toString()}`);
 }
 

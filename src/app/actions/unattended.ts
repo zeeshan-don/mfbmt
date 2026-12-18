@@ -1,13 +1,15 @@
 "use server";
 
 import { redirect } from "next/navigation";
+import { db } from "@/lib/db";
 import { authorizeOwner } from "@/lib/auth";
 import { revalidateOrgPath } from "@/lib/revalidate";
 import { getSourcingPolicy, saveSourcingPolicy } from "@/lib/unattended/policy";
-import { releaseAllocationPlan } from "@/lib/unattended/allocation";
+import { releaseAllocationPlan, computeAllocationCandidate } from "@/lib/unattended/allocation";
 import { reconcileUncertainSourcingMessage, retryFailedSafeMessage, dispatchPendingForEnquiry } from "@/lib/unattended/planning";
 import { runUnattendedForEnquiry } from "@/lib/unattended/orchestrator";
 import { writeAudit } from "@/lib/audit";
+import { applyOfferSelection, previewOfferSelection } from "@/lib/unattended/selection";
 
 function text(form: FormData, key: string): string | null {
   const value = String(form.get(key) ?? "").trim();
@@ -131,6 +133,66 @@ export async function retryArgusMessageAction(formData: FormData) {
   if (result.requeued && enquiryId) await dispatchPendingForEnquiry(enquiryId);
   revalidateOrgPath(user.organizationId, returnTo);
   redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=${result.requeued ? "requeued" : "retry-blocked"}`);
+}
+
+export async function recomputeArgusAllocationAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+  const enquiryId = text(formData, "enquiryId");
+  const returnTo = safeReturnPath(text(formData, "returnTo"), enquiryId ? `/enquiries/${enquiryId}` : "/enquiries");
+  if (!enquiryId) redirect(returnTo);
+  try {
+    const computed = await computeAllocationCandidate(enquiryId);
+    await writeAudit({
+      action: "sourcing_allocation.recomputed",
+      entityType: "SourcingAllocationPlan",
+      entityId: computed.plan.id,
+      actorId: user.id,
+      actorLabel: user.name ?? user.email ?? "Owner",
+      meta: { version: computed.plan.version },
+    }).catch(() => undefined);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "Could not recalculate the basket.";
+    redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}error=${encodeURIComponent(reason)}`);
+  }
+  revalidateOrgPath(user.organizationId, returnTo);
+  revalidateOrgPath(user.organizationId, "/approvals");
+  redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=allocation-recomputed`);
+}
+
+export async function selectArgusOfferAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+  const enquiryId = text(formData, "enquiryId");
+  const offerVersionId = text(formData, "offerVersionId");
+  const confirm = bool(formData, "confirm");
+  const returnTo = safeReturnPath(text(formData, "returnTo"), enquiryId ? `/enquiries/${enquiryId}` : "/enquiries");
+  if (!enquiryId || !offerVersionId) redirect(returnTo);
+
+  if (!confirm) {
+    // First click calculates and displays the recalculated basket preview. It
+    // does not persist an override until the owner confirms the selection.
+    const preview = await previewOfferSelection({ enquiryId, offerVersionId });
+    if (!preview.ok) {
+      redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}error=${encodeURIComponent(preview.error)}`);
+    }
+    revalidateOrgPath(user.organizationId, returnTo);
+    redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}previewOffer=${encodeURIComponent(offerVersionId)}#compare-suppliers`);
+  }
+
+  // Confirmation revalidates the exact offer version and persists the draft.
+  const applied = await applyOfferSelection({
+    enquiryId,
+    offerVersionId,
+    actorId: user.id,
+    actorLabel: user.name ?? user.email ?? "Owner",
+  });
+  if (!applied.ok) {
+    redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}error=${encodeURIComponent(applied.error)}`);
+  }
+  revalidateOrgPath(user.organizationId, returnTo);
+  revalidateOrgPath(user.organizationId, "/approvals");
+  redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=offer-selected#compare-suppliers`);
 }
 
 export async function runArgusAction(formData: FormData) {

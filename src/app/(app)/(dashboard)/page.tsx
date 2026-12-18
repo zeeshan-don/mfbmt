@@ -2,6 +2,7 @@ import Link from "next/link";
 import { ArrowRight, ArrowUpRight, BadgeCheck, Inbox, Plus, Sparkles } from "lucide-react";
 import { Badge, Card, EmptyState } from "@/components/ui";
 import { requireUser } from "@/lib/auth";
+import { db } from "@/lib/db";
 import { timeAgo } from "@/lib/format";
 import {
   activeEnquiryRows,
@@ -28,6 +29,43 @@ export default async function OverviewPage() {
   const attention = await attentionRows(overview);
   const today = new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: tz });
   const firstName = user.name?.split(" ")[0] ?? "";
+  const dayStart = new Date();
+  dayStart.setUTCHours(0, 0, 0, 0);
+  const [
+    enquiriesToday,
+    demandsToday,
+    rfqsSentToday,
+    repliesToday,
+    revisedQuotesToday,
+    pendingQuotationApprovals,
+    pendingPurchaseApprovals,
+    pendingExceptions,
+    reductionAggregate,
+  ] = await Promise.all([
+    db.enquiry.count({ where: { createdAt: { gte: dayStart } } }),
+    db.sourcingDemand.findMany({ where: { createdAt: { gte: dayStart } }, select: { canonicalKey: true } }),
+    db.sourcingBatch.count({ where: { sentAt: { gte: dayStart }, status: { in: ["SENT", "RESPONDING", "CLOSED"] } } }),
+    db.sourcingMessage.count({ where: { kind: "REPLY", receivedAt: { gte: dayStart } } }),
+    db.sourcingOfferVersion.count({ where: { version: { gt: 1 }, receivedAt: { gte: dayStart } } }),
+    db.approval.count({ where: { status: "PENDING", type: "CUSTOMER_QUOTATION" } }),
+    db.approval.count({ where: { status: "PENDING", type: "SUPPLIER_PO" } }),
+    db.approval.count({ where: { status: "PENDING", type: { notIn: ["CUSTOMER_QUOTATION", "SUPPLIER_PO", "CUSTOMER_INVOICE"] } } }),
+    db.sourcingAllocationPlan.aggregate({ _sum: { quotedReduction: true }, where: { createdAt: { gte: dayStart } } }),
+  ]);
+  const uniqueProductsToday = new Set(demandsToday.map((demand) => demand.canonicalKey)).size;
+  const quotedReductionsToday = Number(reductionAggregate._sum?.quotedReduction ?? 0);
+  const dailySummary = [
+    { label: "Customer enquiries", value: String(enquiriesToday), href: "/enquiries" },
+    { label: "Unique products", value: String(uniqueProductsToday), href: "/sourcing" },
+    { label: "Supplier RFQs sent", value: String(rfqsSentToday), href: "/suppliers/outreach" },
+    { label: "Supplier replies", value: String(repliesToday), href: "/suppliers/replies" },
+    { label: "Negotiations revised", value: String(revisedQuotesToday), href: "/suppliers/negotiations" },
+    { label: "Quoted reductions", value: money(overview.currency, quotedReductionsToday), href: "/sourcing" },
+    { label: "Expected gross profit", value: overview.hasData.quoted ? money(overview.currency, overview.expectedGrossProfit) : "—", href: "/enquiries?filter=quoted" },
+    { label: "Quotations awaiting approval", value: String(pendingQuotationApprovals), href: "/approvals" },
+    { label: "Purchases awaiting approval", value: String(pendingPurchaseApprovals), href: "/approvals" },
+    { label: "Genuine exceptions", value: String(pendingExceptions), href: "/approvals" },
+  ];
 
   const hasAny = overview.hasData.quoted || overview.hasData.confirmed || enquiries.length > 0;
 
@@ -46,6 +84,22 @@ export default async function OverviewPage() {
           <Plus size={15} aria-hidden /> New enquiry
         </Link>
       </header>
+
+      {/* Daily business summary */}
+      <section aria-label="Today at a glance" className="argus-card overflow-hidden">
+        <div className="border-b border-line px-5 py-3 sm:px-6">
+          <h2 className="text-sm font-semibold text-ink">Today at a glance</h2>
+          <p className="mt-0.5 text-xs text-muted">Daily business summary in plain terms.</p>
+        </div>
+        <dl className="grid grid-cols-2 gap-px bg-line sm:grid-cols-3 lg:grid-cols-5">
+          {dailySummary.map((entry) => (
+            <Link key={entry.label} href={entry.href} className="bg-surface px-4 py-3 transition-colors hover:bg-elevated/60 sm:px-5">
+              <dt className="text-[11px] text-muted">{entry.label}</dt>
+              <dd className="argus-metric-value mt-1 text-lg text-ink">{entry.value}</dd>
+            </Link>
+          ))}
+        </dl>
+      </section>
 
       {/* Commercial summary */}
       <section aria-label="Commercial summary" className="argus-card overflow-hidden">
@@ -104,7 +158,7 @@ export default async function OverviewPage() {
           <EmptyState
             icon={<Sparkles size={20} aria-hidden />}
             title="Forward an enquiry and let Argus handle the commercial work"
-            description="Send a customer request by email or add one here. Argus checks stock, finds suppliers, negotiates prices and prepares a quotation within your standing permissions."
+            description="Send a customer request by email or add one here. Argus checks stock, finds suppliers, negotiates prices and prepares documents for your approval."
             action={
               <Link href="/enquiries/new" className="inline-flex h-9 items-center gap-2 rounded-control bg-accent px-3.5 text-sm font-semibold text-[color:rgb(var(--gold-ink))]">
                 <Plus size={15} aria-hidden /> New enquiry
@@ -256,7 +310,7 @@ export default async function OverviewPage() {
           <p className="mt-0.5 text-xs text-muted">Ask Argus using your real records — pricing, supplier choice, savings or delivery risk.</p>
         </div>
         <Link
-          href="/assistant"
+          href="/assistant?embedded=1&readOnly=1&scopePath=%2F"
           className="inline-flex h-9 shrink-0 items-center gap-2 rounded-control border border-accent/30 bg-accent/10 px-3.5 text-sm font-medium text-accent transition-colors hover:bg-accent/15"
         >
           <Sparkles size={15} aria-hidden /> Ask Argus

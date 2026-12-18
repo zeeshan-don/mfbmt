@@ -7,7 +7,8 @@ import { purchaseOrderBody, createSupplierPurchaseOrders, approveSupplierPurchas
 import { convertAcceptanceReview, reviewComparison, reviewPurchaseOrder, acceptanceReviewById } from "../orders/customerAcceptance";
 import { correlationReference, correlationTokenFor } from "../orders/tokens";
 import { sourcingNow } from "./clock";
-import { getSourcingPolicy, customerQuotingPermission, purchasingPermission, type SourcingPolicyRecord } from "./policy";
+import { getSourcingPolicy, customerQuotingPermission, purchasingPermission, isOwnerApprovalWorkflow, type SourcingPolicyRecord } from "./policy";
+import { bindQuotationApproval, bindPurchaseOrderApproval } from "../commercial/sendFlow";
 import { enqueueUnattendedMessage, dispatchPendingForEnquiry } from "./planning";
 import { checkReleasedPlanValidity, invalidatePlan } from "./allocation";
 
@@ -149,7 +150,10 @@ export async function createAndSendCustomerQuotation(input: {
   unpricedLines?: string[];
 }> {
   const policy = await policyRow();
-  const permission = customerQuotingPermission(policy);
+  const ownerWorkflow = isOwnerApprovalWorkflow(policy);
+  const permission = ownerWorkflow
+    ? { allowed: Boolean(policy && !policy.pausedAt), reason: policy?.pausedAt ? "Sourcing automation is paused." : undefined }
+    : customerQuotingPermission(policy);
   if (!policy || !permission.allowed) {
     await addEvent(input.enquiryId, "customer_quote.blocked", { reason: permission.reason, policyVersion: policy?.version ?? null });
     return { ok: false, reason: permission.reason ?? "Customer quoting is not permitted." };
@@ -193,7 +197,7 @@ export async function createAndSendCustomerQuotation(input: {
     }
     quotation = await db.customerQuotation.findUnique({ where: { id: draft.quotationId }, include: { items: true } });
     if (!quotation) return { ok: false, reason: "Quotation draft could not be loaded." };
-    if (draft.unpriced.length > 0) {
+    if (draft.unpriced.length > 0 && !ownerWorkflow) {
       const reason = `${draft.unpriced.length} line(s) could not be priced from a complete cost and an active pricing rule.`;
       await addEvent(input.enquiryId, "customer_quote.blocked", {
         reason,
@@ -239,9 +243,47 @@ export async function createAndSendCustomerQuotation(input: {
       minMarginPct: org?.minMarginPct ?? 0,
       exceptionReason: quotation.marginExceptionReason,
     });
-    if (floorProblem) {
+    if (floorProblem && !ownerWorkflow) {
       await addEvent(input.enquiryId, "customer_quote.blocked", { reason: floorProblem, planId: plan.id, quotationId: quotation.id });
       return { ok: false, quotationId: quotation.id, quoteNumber: quotation.quoteNumber, reason: floorProblem };
+    }
+
+    if (ownerWorkflow) {
+      // Owner-controlled commercial workflow: prepare the draft and bind the
+      // approval to the exact document, recipient and financial values. No
+      // standing permission may auto-approve or send it.
+      const orgRow = await getCurrentOrganization();
+      const bound = await bindQuotationApproval(quotation.id);
+      if (!bound.ok) {
+        await addEvent(input.enquiryId, "customer_quote.blocked", { reason: bound.error, quotationId: quotation.id });
+        return { ok: false, quotationId: quotation.id, quoteNumber: quotation.quoteNumber, reason: bound.error };
+      }
+      const approval = await db.approval.findUnique({ where: { id: bound.approvalId! }, select: { payloadJson: true } });
+      if (approval) {
+        await db.sourcingEvent.create({
+          data: {
+            enquiryId: input.enquiryId,
+            type: "customer_quote.awaiting_approval",
+            payloadJson: approval.payloadJson,
+          },
+        }).catch(() => undefined);
+      }
+      await writeAudit({
+        action: "quotation.draft_prepared_for_owner",
+        entityType: "CustomerQuotation",
+        entityId: quotation.id,
+        actorLabel: input.actorLabel,
+        meta: { policyVersion: policy.version, planId: plan.id, quoteNumber: quotation.quoteNumber },
+      });
+      void orgRow;
+      return {
+        ok: true,
+        quotationId: quotation.id,
+        quoteNumber: quotation.quoteNumber,
+        pdfPath: null,
+        messageStatus: "AWAITING_APPROVAL",
+        reason: "Owner approval is required before this quotation is sent.",
+      };
     }
 
     const correlationToken = quotation.correlationToken ?? correlationTokenFor("QTN", quotation.id);
@@ -376,7 +418,10 @@ export async function processAcceptanceReviewUnattended(input: {
   purchaseOrders?: Array<{ id: string; poNumber: string; supplierName: string; status: string; messageStatus: string | null }>;
 }> {
   const policy = await policyRow();
-  const permission = purchasingPermission(policy);
+  const ownerWorkflow = isOwnerApprovalWorkflow(policy);
+  const permission = ownerWorkflow
+    ? { allowed: Boolean(policy && !policy.pausedAt), reason: policy?.pausedAt ? "Sourcing automation is paused." : undefined }
+    : purchasingPermission(policy);
   const review = await acceptanceReviewById(input.reviewId);
   if (!review) return { ok: false, reason: "Customer acceptance review not found." };
   const quotation = await db.customerQuotation.findUnique({ where: { id: review.quotationId }, include: { items: true } });
@@ -471,7 +516,10 @@ export async function ensurePurchaseOrdersForSalesOrder(
   actor: { actorId: string; actorLabel: string },
 ): Promise<Array<{ id: string; poNumber: string; supplierName: string; status: string; messageStatus: string | null }>> {
   const policy = await policyRow();
-  const permission = purchasingPermission(policy);
+  const ownerWorkflow = isOwnerApprovalWorkflow(policy);
+  const permission = ownerWorkflow
+    ? { allowed: Boolean(policy && !policy.pausedAt), reason: policy?.pausedAt ? "Sourcing automation is paused." : undefined }
+    : purchasingPermission(policy);
   const order = await db.salesOrder.findUnique({
     where: { id: salesOrderId },
     include: { lines: true, quotation: true },
@@ -626,6 +674,28 @@ export async function ensurePurchaseOrdersForSalesOrder(
   for (const poRef of created.purchaseOrders) {
     let po = await db.purchaseOrder.findUnique({ where: { id: poRef.id }, include: { lines: true, supplier: true, salesOrder: true } });
     if (!po) continue;
+    if (ownerWorkflow) {
+      // Prepare supplier purchase draft and bind it to the exact PO. It is not
+      // approved or sent until the owner explicitly approves this document.
+      const bound = await bindPurchaseOrderApproval(po.id);
+      if (!bound.ok) {
+        await addEvent(enquiryId, "purchase_order.blocked", { purchaseOrderId: po.id, reason: bound.error });
+      }
+      const approval = bound.ok && bound.approvalId
+        ? await db.approval.findUnique({ where: { id: bound.approvalId }, select: { payloadJson: true } })
+        : null;
+      if (approval) {
+        await db.sourcingEvent.create({
+          data: {
+            enquiryId,
+            type: "purchase_order.awaiting_approval",
+            payloadJson: approval.payloadJson,
+          },
+        }).catch(() => undefined);
+      }
+      output.push({ id: po.id, poNumber: po.poNumber, supplierName: po.supplier.name, status: po.status, messageStatus: bound.ok ? "AWAITING_APPROVAL" : null });
+      continue;
+    }
     if (po.status === "AWAITING_APPROVAL") {
       const approved = await approveSupplierPurchaseOrder({
         purchaseOrderId: po.id,

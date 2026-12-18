@@ -1,4 +1,5 @@
 import { db } from "../db";
+import { lockCommercialEnquiry } from "../commercial/enquiryLock";
 import { writeAudit, notifyOwner } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { nextNumber } from "../workflow/sequences";
@@ -580,15 +581,23 @@ export async function createSupplierPurchaseOrders(input: {
 }
 
 /** Owner approval of one supplier PO. Required before any transmission. */
+class PurchaseOrderApprovalChanged extends Error {}
+
 export async function approveSupplierPurchaseOrder(input: {
   purchaseOrderId: string;
   userId: string;
   actorLabel: string;
   reason?: string | null;
+  /** Server-side result of verifying the exact commercial document, never a form input. */
+  checkedApproval?: { id: string; contentHash: string | null };
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   const po = await db.purchaseOrder.findUnique({
     where: { id: input.purchaseOrderId },
-    include: { lines: true, supplier: true },
+    include: {
+      lines: true,
+      supplier: true,
+      salesOrder: { select: { enquiryId: true, quotation: { select: { enquiryId: true } } } },
+    },
   });
   if (!po) return { ok: false, error: "Purchase order not found." };
   if (po.status !== "AWAITING_APPROVAL") {
@@ -601,16 +610,38 @@ export async function approveSupplierPurchaseOrder(input: {
     return { ok: false, error: "The supplier has no email address; the purchase order cannot be transmitted." };
   }
 
+  const { commercialWorkflowMode } = await import("../commercial/approvalBinding");
+  const ownerApprovalMode = (await commercialWorkflowMode(po.organizationId)) === "OWNER_APPROVAL";
+  if (ownerApprovalMode && !input.checkedApproval?.contentHash) {
+    return { ok: false, error: "Open Approvals to review and approve the exact purchase-order document." };
+  }
+  const enquiryId = po.salesOrder.enquiryId ?? po.salesOrder.quotation.enquiryId;
   const applied = await db.$transaction(async (tx) => {
+    await lockCommercialEnquiry(tx, enquiryId);
+    if (!input.checkedApproval) {
+      // Legacy direct approval must not recreate an approval invalidated by a newer selection.
+      const latest = await tx.approval.findFirst({
+        where: { type: "SUPPLIER_PO", entityId: po.id },
+        orderBy: { createdAt: "desc" },
+        select: { status: true, invalidatedAt: true },
+      });
+      if (latest?.invalidatedAt || latest?.status === "CHANGES_REQUESTED") return false;
+    }
     const claimed = await tx.purchaseOrder.updateMany({
       where: { id: po.id, status: "AWAITING_APPROVAL" },
       data: { status: "APPROVED", approvedById: input.userId, approvedAt: new Date() },
     });
     if (claimed.count === 0) return false;
-    await tx.approval.updateMany({
-      where: { type: "SUPPLIER_PO", entityId: po.id, status: "PENDING" },
+    const decision = await tx.approval.updateMany({
+      where: {
+        type: "SUPPLIER_PO",
+        entityId: po.id,
+        status: "PENDING",
+        ...(input.checkedApproval ? { id: input.checkedApproval.id, contentHash: input.checkedApproval.contentHash } : {}),
+      },
       data: { status: "APPROVED", decidedById: input.userId, decidedAt: new Date(), reason: input.reason?.trim() || null },
     });
+    if (input.checkedApproval && !decision.count) throw new PurchaseOrderApprovalChanged();
     await recordOrderEvent(tx, {
       entityType: "PurchaseOrder",
       entityId: po.id,
@@ -621,8 +652,11 @@ export async function approveSupplierPurchaseOrder(input: {
       reason: input.reason?.trim() || null,
     });
     return true;
+  }).catch((error) => {
+    if (error instanceof PurchaseOrderApprovalChanged) return false;
+    throw error;
   });
-  if (!applied) return { ok: false, error: "This purchase order was already decided." };
+  if (!applied) return { ok: false, error: "This purchase order approval has changed. Review the current draft before approving." };
 
   await writeAudit({
     actorId: input.userId,
@@ -691,6 +725,10 @@ export async function sendSupplierPurchaseOrder(input: {
     include: { lines: true, supplier: true, salesOrder: true },
   });
   if (!po) return { ok: false, error: "Purchase order not found." };
+  const { commercialWorkflowMode } = await import("../commercial/approvalBinding");
+  if ((await commercialWorkflowMode(po.organizationId)) === "OWNER_APPROVAL") {
+    return { ok: false, error: "Open Approvals to send this purchase order. The legacy send form cannot change the approved recipient." };
+  }
   if (po.status !== "APPROVED") {
     return { ok: false, error: "The purchase order must be owner-approved before it is sent." };
   }
@@ -776,7 +814,7 @@ export async function sendSupplierPurchaseOrder(input: {
       metadata: { poNumber: po.poNumber, version: po.version, userId: input.userId },
     },
     async () => {
-      const sent = await sendEmail({ to: recipient, subject, text: body });
+      const sent = await sendEmail({ to: recipient, subject, text: body, mailboxRole: "PROCUREMENT" });
       if (sent.ok) {
         simulated = Boolean(sent.simulated);
         return {

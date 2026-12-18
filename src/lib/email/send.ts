@@ -4,6 +4,7 @@ import { getZohoAccessToken, zohoSendEmail, zohoMailboxProfile, testZohoConnecti
 import { getIntegration, saveIntegration } from "../integrations/store";
 import { getCurrentOrganization } from "../organization";
 import { outboundRecipientDecision } from "./outbound-guard";
+import { resolveSendMailbox, type MailboxRole } from "./mailboxes";
 
 export type OutgoingAttachment = { filename: string; content: Buffer; contentType: string };
 
@@ -118,28 +119,54 @@ export async function sendEmail(input: {
   inReplyTo?: string;
   /** RFC 5322 References header (space-separated Message-IDs). */
   references?: string;
+  /** Required role while the tenant has split Sales and Procurement mailboxes. */
+  mailboxRole?: MailboxRole | null;
+  /** Split sender observed by the caller; this send must not change or drop it. */
+  expectedSplitSender?: string;
 }): Promise<SendEmailResult> {
+  // In split mode the role's mailbox is resolved first; a disconnected role
+  // blocks the send and never falls back to the other mailbox.
+  const splitMailbox = await resolveSendMailbox(input.mailboxRole);
+  if (splitMailbox.mode === "SPLIT" && !splitMailbox.ok) {
+    return { ok: false, error: splitMailbox.reason };
+  }
+  if (input.expectedSplitSender != null && (
+    splitMailbox.mode !== "SPLIT" ||
+    splitMailbox.address.trim().toLowerCase() !== input.expectedSplitSender.trim().toLowerCase()
+  )) {
+    return {
+      ok: false,
+      error: "The configured sender changed. Review and approve the message with the current mailbox before sending.",
+    };
+  }
+  const splitToken = splitMailbox.mode === "SPLIT" && splitMailbox.ok ? splitMailbox.token : null;
   // Demo mode is an adapter, not a warning: no provider request is made.
   if (isDemoMode) return { ok: true, simulated: true };
   // Checked before any provider call so a restricted staging run cannot send to
   // an address that is not explicitly allowlisted.
   const outbound = outboundDecision(input.to);
   if (!outbound.allowed) return { ok: false, error: outbound.reason };
-  const provider = await activeEmailProvider();
+  const provider =
+    splitMailbox.mode === "SPLIT" && splitMailbox.ok
+      ? splitMailbox.provider
+      : await activeEmailProvider();
   if (provider === "none") {
     return { ok: false, error: "No company email account is connected. Connect Gmail or Microsoft 365 in Settings." };
   }
   // The sender identifies the company that owns this request. Never fall back
   // to another tenant's mailbox: the integration lookup above is tenant-scoped.
   const organization = await getCurrentOrganization().catch(() => null);
-  const fromAddress = organization?.email || env.COMPANY_EMAIL_FROM || "me";
+  const fromAddress =
+    splitMailbox.mode === "SPLIT" && splitMailbox.ok
+      ? splitMailbox.address
+      : organization?.email || env.COMPANY_EMAIL_FROM || "me";
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.to)) {
     return { ok: false, error: "The recipient email address is not valid." };
   }
 
   try {
     if (provider === "gmail") {
-      const token = await getAccessToken("gmail");
+      const token = splitToken ?? await getAccessToken("gmail");
       if (!token) return { ok: false, error: "Gmail needs to be reconnected in Settings." };
       const raw = Buffer.from(
         buildMime({
@@ -174,14 +201,18 @@ export async function sendEmail(input: {
     }
 
     // Connecting a mailbox does not authorise sending. Mail.Send is a separate consent.
-    if (!(await microsoftSendingEnabled())) {
+    const sendingAllowed =
+      splitMailbox.mode === "SPLIT" && splitMailbox.ok
+        ? splitMailbox.sendingEnabled
+        : await microsoftSendingEnabled();
+    if (!sendingAllowed) {
       return {
         ok: false,
         error:
           "Email sending is not enabled for this Outlook mailbox. Enable it in Settings, then choose the sending permission.",
       };
     }
-    const token = await getAccessToken("microsoft");
+    const token = splitToken ?? await getAccessToken("microsoft");
     if (!token) return { ok: false, error: "Microsoft 365 needs to be reconnected in Settings." };
 
     // Send as MIME (base64-encoded RFC 822) instead of JSON. The JSON path
@@ -240,7 +271,7 @@ export async function sendEmail(input: {
   }
 
   if (provider === "zoho") {
-    const token = await getZohoAccessToken();
+    const token = splitToken ?? await getZohoAccessToken();
     if (!token) return { ok: false, error: "Zoho Mail needs to be reconnected in Settings." };
     const profile = await zohoMailboxProfile(token as string);
     if (!profile) return { ok: false, error: "Zoho Mail needs to be reconnected in Settings." };

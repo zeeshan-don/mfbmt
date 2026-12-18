@@ -26,6 +26,15 @@ export type SourcingPolicyRecord = {
   markupPct: number;
   marginFloorPct: number;
   escalationJson: string;
+  sourcingMode: string;
+  commercialWorkflow: string;
+  businessTimezone: string;
+  roundTimesJson: string;
+  businessDaysJson: string;
+  holidaysJson: string;
+  maxWaitHours: number;
+  maxLinesPerRound: number;
+  batchAttachmentThreshold: number;
   pausedAt: Date | null;
   pausedBy: string | null;
   updatedById: string | null;
@@ -53,6 +62,15 @@ export type SourcingPolicyInput = Partial<{
   marginFloorPct: number;
   escalationJson: string;
   paused: boolean;
+  sourcingMode: string;
+  commercialWorkflow: string;
+  businessTimezone: string;
+  roundTimesJson: string;
+  businessDaysJson: string;
+  holidaysJson: string;
+  maxWaitHours: number;
+  maxLinesPerRound: number;
+  batchAttachmentThreshold: number;
 }>;
 
 function normalizePolicy(row: SourcingPolicyRecord): SourcingPolicyRecord {
@@ -117,6 +135,21 @@ export async function saveSourcingPolicy(
     markupPct: input.markupPct == null ? base.markupPct : Math.max(0, input.markupPct),
     marginFloorPct: input.marginFloorPct == null ? base.marginFloorPct : Math.max(0, Math.min(95, input.marginFloorPct)),
     escalationJson: input.escalationJson ?? base.escalationJson,
+    sourcingMode:
+      input.sourcingMode === "COMPANY_ROUNDS" || input.sourcingMode === "LEGACY_ENQUIRY"
+        ? input.sourcingMode
+        : base.sourcingMode,
+    commercialWorkflow:
+      input.commercialWorkflow === "OWNER_APPROVAL" || input.commercialWorkflow === "LEGACY_STANDING"
+        ? input.commercialWorkflow
+        : base.commercialWorkflow,
+    businessTimezone: normalizeTimezone(input.businessTimezone ?? base.businessTimezone),
+    roundTimesJson: normalizeRoundTimes(input.roundTimesJson ?? base.roundTimesJson),
+    businessDaysJson: normalizeBusinessDays(input.businessDaysJson ?? base.businessDaysJson),
+    holidaysJson: normalizeHolidays(input.holidaysJson ?? base.holidaysJson),
+    maxWaitHours: clampInt(input.maxWaitHours, base.maxWaitHours, 1, 168),
+    maxLinesPerRound: clampInt(input.maxLinesPerRound, base.maxLinesPerRound, 50, 5000),
+    batchAttachmentThreshold: clampInt(input.batchAttachmentThreshold, base.batchAttachmentThreshold, 5, 500),
     pausedAt: input.paused === true ? sourcingNow() : input.paused === false ? null : base.pausedAt,
     pausedBy: input.paused === true ? (actor.label ?? "system") : input.paused === false ? null : base.pausedBy,
     updatedById: actor.id ?? null,
@@ -135,6 +168,64 @@ export async function saveSourcingPolicy(
     meta: { version: next.version, changed: Object.keys(input) },
   });
   return normalizePolicy(updated as unknown as SourcingPolicyRecord);
+}
+
+function normalizeTimezone(value: string): string {
+  try {
+    new Intl.DateTimeFormat("en-GB", { timeZone: value }).format(new Date());
+    return value;
+  } catch {
+    return "Asia/Dubai";
+  }
+}
+
+function normalizeRoundTimes(value: string): string {
+  const parsed = (() => {
+    try {
+      const list = JSON.parse(value);
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  })();
+  const valid = parsed
+    .map((entry) => String(entry).trim())
+    .filter((entry) => /^([01]\d|2[0-3]):[0-5]\d$/.test(entry));
+  return JSON.stringify([...new Set(valid)].sort());
+}
+
+function normalizeBusinessDays(value: string): string {
+  const parsed = (() => {
+    try {
+      const list = JSON.parse(value);
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  })();
+  const days = [...new Set(parsed.map((entry) => Number(entry)).filter((day) => Number.isInteger(day) && day >= 1 && day <= 7))].sort();
+  return JSON.stringify(days.length > 0 ? days : [1, 2, 3, 4, 5]);
+}
+
+function normalizeHolidays(value: string): string {
+  const parsed = (() => {
+    try {
+      const list = JSON.parse(value);
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  })();
+  const days = [...new Set(parsed.map((entry) => String(entry).trim()).filter((entry) => /^\d{4}-\d{2}-\d{2}$/.test(entry)))].sort();
+  return JSON.stringify(days);
+}
+
+export function isCompanyRoundMode(policy: SourcingPolicyRecord | null): boolean {
+  return policy?.sourcingMode === "COMPANY_ROUNDS";
+}
+
+export function isOwnerApprovalWorkflow(policy: SourcingPolicyRecord | null): boolean {
+  return policy?.commercialWorkflow === "OWNER_APPROVAL";
 }
 
 export type PermissionDecision = { allowed: boolean; reason?: string };

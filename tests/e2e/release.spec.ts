@@ -122,7 +122,7 @@ test("fastener demo walkthrough shows stock, missing details and excluded offers
   await expect(page.getByText("1.75 mm long")).toHaveCount(0);
   await shot(page, "desktop-enquiry-fastener");
 
-  await page.getByRole("link", { name: "Compare suppliers" }).click();
+  await page.locator('a[href^="/sourcing/"]', { hasText: "Compare suppliers" }).first().click();
   await expect(page.getByRole("heading", { name: "Supplier comparison" })).toBeVisible();
   await expect(page.getByText("Does not match").first()).toBeVisible();
   await expect(page.getByText("This offer does not match the requested specification.").first()).toBeVisible();

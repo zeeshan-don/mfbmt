@@ -77,6 +77,8 @@ export async function ingestCustomerCounterofferReply(input: {
   body: string;
   bodyHtml?: string | null;
   receivedAt?: Date;
+  mailboxRole?: string | null;
+  mailboxAddress?: string | null;
 }): Promise<{ handled: boolean; duplicate?: boolean; quotationId?: string | null; reason?: string }> {
   const from = input.from.trim().toLowerCase();
   if (!from) return { handled: false, reason: "No sender address." };
@@ -88,6 +90,9 @@ export async function ingestCustomerCounterofferReply(input: {
   let reviewState: { status?: string; revisedQuotationId?: string | null } = {};
   if (existingReview?.extractionJson) {
     try { reviewState = JSON.parse(existingReview.extractionJson); } catch { reviewState = {}; }
+  }
+  if (existingReview && reviewState.status === "REVISION_AWAITING_APPROVAL") {
+    return { handled: true, duplicate: true, quotationId: reviewState.revisedQuotationId ?? existingReview.quotationId, reason: "Revised quotation is waiting for owner approval." };
   }
   if (existingReview && (reviewState.status === "CLARIFICATION_SENT" || reviewState.status === "REVISION_SENT")) {
     return { handled: true, duplicate: true, quotationId: existingReview.quotationId };
@@ -196,6 +201,8 @@ export async function ingestCustomerCounterofferReply(input: {
         bodySummary: input.body.slice(0, 6000),
         extractionJson: JSON.stringify({ status: "CLARIFICATION_PENDING", requestedPrice: null, targetPrice: null }),
         comparisonJson: JSON.stringify({ status: "PENDING" }),
+        mailboxRole: input.mailboxRole ?? null,
+        mailboxAddress: input.mailboxAddress ?? null,
         receivedAt: input.receivedAt ?? new Date(),
       },
       select: { id: true },
@@ -224,6 +231,8 @@ export async function ingestCustomerCounterofferReply(input: {
       bodySummary: input.body.slice(0, 6000),
       extractionJson: JSON.stringify({ status: "REVISION_PENDING", requestedPrice, targetPrice, revisedQuotationId: null }),
       comparisonJson: JSON.stringify({ status: "PENDING" }),
+      mailboxRole: input.mailboxRole ?? null,
+      mailboxAddress: input.mailboxAddress ?? null,
       receivedAt: input.receivedAt ?? new Date(),
     },
     select: { id: true },
@@ -257,6 +266,9 @@ export async function processCustomerCounterofferReview(input: {
   try { state = JSON.parse(review.extractionJson ?? "{}"); } catch { state = {}; }
   const status = state.status ?? "";
 
+  if (status === "REVISION_AWAITING_APPROVAL") {
+    return { ok: true, duplicate: true, quotationId: state.revisedQuotationId ?? review.quotationId, reason: "Revised quotation is waiting for owner approval." };
+  }
   if (status === "CLARIFICATION_SENT" || status === "REVISION_SENT") {
     return { ok: true, duplicate: true, quotationId: review.quotationId };
   }
@@ -298,6 +310,7 @@ export async function processCustomerCounterofferReview(input: {
           threadId: quotation.providerThreadId ?? undefined,
           inReplyTo: quotation.providerMessageId ?? undefined,
           references: undefined,
+          mailboxRole: "SALES",
         });
         if (email.ok) {
           return {
@@ -333,6 +346,8 @@ export async function processCustomerCounterofferReview(input: {
   }
 
   if (status === "REVISION_PENDING" || status === "REVISION_CREATED") {
+    const { commercialWorkflowMode } = await import("../commercial/approvalBinding");
+    const requiresOwnerApproval = (await commercialWorkflowMode(organizationId)) === "OWNER_APPROVAL";
     const org = await db.organization.findUnique({ where: { id: organizationId } });
     const targetPrice = Number(state.targetPrice ?? quotation.subtotal);
     const requestedPrice = Number(state.requestedPrice ?? targetPrice);
@@ -381,7 +396,7 @@ export async function processCustomerCounterofferReview(input: {
           subtotal: newSubtotal,
           taxAmount,
           total: newTotal,
-          status: "APPROVED",
+          status: requiresOwnerApproval ? "AWAITING_APPROVAL" : "APPROVED",
           marginExceptionReason: null,
         },
       });
@@ -393,11 +408,83 @@ export async function processCustomerCounterofferReview(input: {
       });
     }
 
-    const systemUser = await db.user.findFirst({ where: { organizationId, role: "OWNER" }, select: { id: true } });
-    const systemUserId = systemUser?.id ?? "SYSTEM";
     const revised = await db.customerQuotation.findUnique({ where: { id: revisedId! }, include: { items: true } });
     if (!revised) return { ok: false, error: "Revised quotation could not be loaded." };
 
+    if (requiresOwnerApproval) {
+      if (revised.status === "SENT" || revised.sentAt) {
+        await db.customerAcceptanceReview.updateMany({
+          where: { id: review.id },
+          data: { extractionJson: JSON.stringify({ ...state, status: "REVISION_SENT", revisedQuotationId: revised.id }) },
+        });
+        return { ok: true, duplicate: true, quotationId: revised.id };
+      }
+      if (revised.status === "VOID") {
+        return { ok: true, quotationId: revised.id, reason: "The revised quotation was voided. No message was sent." };
+      }
+      if (state.revisedQuotationId) {
+        const priorSend = await rawDb.outboundMessage.findFirst({
+          where: {
+            organizationId,
+            operationKey: outboundOperationKey(["customer-quotation", revised.id, `v${revised.version}`, "EMAIL"]),
+            status: { in: ["SENDING", "UNKNOWN", "SENT"] },
+          },
+          select: { status: true },
+        });
+        if (priorSend) {
+          await db.customerAcceptanceReview.updateMany({
+            where: { id: review.id },
+            data: { extractionJson: JSON.stringify({ ...state, status: "REVISION_UNCERTAIN", revisedQuotationId: revised.id }) },
+          });
+          return { ok: true, quotationId: revised.id, reason: "An earlier revision send must be reconciled before any resend." };
+        }
+      }
+      const decisionWhere = { type: "CUSTOMER_QUOTATION", entityId: revised.id };
+      const alreadyApproved = revised.status === "APPROVED" && await db.approval.findFirst({
+        where: { ...decisionWhere, status: "APPROVED", contentHash: { not: null }, invalidatedAt: null },
+        select: { id: true },
+      });
+      if (!alreadyApproved) {
+        // Retire the generic placeholder made by createQuotationDraft. Rebinding
+        // an unbound PENDING row marks it invalidated, so require a fresh row
+        // tied to the final repriced PDF, mailbox and recipient.
+        await db.$transaction(async (tx) => {
+          await tx.approval.updateMany({
+            where: {
+              ...decisionWhere,
+              OR: [
+                { status: "PENDING", OR: [{ contentHash: null }, { invalidatedAt: { not: null } }] },
+                { status: "APPROVED", contentHash: null },
+              ],
+            },
+            data: {
+              status: "CANCELLED",
+              invalidatedAt: new Date(),
+              invalidatedReason: "A counteroffer revision requires a fresh approval for its exact document.",
+            },
+          });
+          await tx.customerQuotation.updateMany({
+            where: { id: revised.id, status: { in: ["DRAFT", "APPROVED"] }, sentAt: null },
+            data: { status: "AWAITING_APPROVAL", approvedAt: null, approvedById: null },
+          });
+        });
+        const { bindQuotationApproval } = await import("../commercial/sendFlow");
+        const bound = await bindQuotationApproval(revised.id);
+        if (!bound.ok || !bound.approvalId) {
+          return { ok: false, quotationId: revised.id, error: bound.error ?? "Could not create the revised quotation approval." };
+        }
+      }
+      // This is completed job work. Duplicate delivery must not retry a send
+      // or reopen an approval while the owner has the next action.
+      await db.customerAcceptanceReview.updateMany({
+        where: { id: review.id },
+        data: { extractionJson: JSON.stringify({ ...state, status: "REVISION_AWAITING_APPROVAL", revisedQuotationId: revised.id }) },
+      });
+      return { ok: true, duplicate: Boolean(alreadyApproved), quotationId: revised.id, reason: "Revised quotation is waiting for owner approval." };
+    }
+
+    const systemUser = await db.user.findFirst({ where: { organizationId, role: "OWNER" }, select: { id: true } });
+    const systemUserId = systemUser?.id ?? "SYSTEM";
     const sendResult = await sendApprovedQuotation({
       quotationId: revised.id,
       channel: "EMAIL",

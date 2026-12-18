@@ -38,7 +38,7 @@ export default async function OnboardingPage({
     db.excludedContact.count(),
     db.backgroundJob.groupBy({ by: ["status"], _count: { _all: true } }),
   ]);
-  const { org, whatsapp, mailbox, products, rules, worker, companyComplete, sourcingFirst, inventoryConfigured, workerHealthy, canComplete } = readiness;
+  const { org, whatsapp, mailbox, splitEmail, products, rules, worker, companyComplete, sourcingFirst, inventoryConfigured, workerHealthy, canComplete } = readiness;
 
   const aiState = aiStatus();
   // A configured key is not usable web search on its own: the organization can
@@ -48,6 +48,12 @@ export default async function OnboardingPage({
   const waSignup = whatsAppSignupConfig();
   const emailState = emailSyncState(mailbox?.configJson ?? null);
   const mailConnected = Boolean(mailbox);
+  const splitEmailReady = Boolean(splitEmail?.distinctIdentities && splitEmail.intakeReady && splitEmail.sendingReady);
+  const splitEmailDetail = (splitEmail?.roles ?? []).map(({ role, address, connected, sendingEnabled }) => {
+    const label = role === "SALES" ? "Sales" : "Procurement";
+    if (!connected) return label + ": connect Outlook.";
+    return label + " (" + address + "): " + (sendingEnabled ? "read access and sending consent recorded." : "read access only; enable sending.");
+  }).join(" ") + (splitEmail?.intakeReady && !splitEmail.distinctIdentities ? " Choose a different Outlook address for each mailbox." : "");
   const failedJobs = jobs.find((row) => row.status === JOB_STATUS.FAILED)?._count._all ?? 0;
   const pendingJobs = jobs
     .filter((row) => row.status === JOB_STATUS.QUEUED || row.status === JOB_STATUS.PROCESSING)
@@ -74,8 +80,8 @@ export default async function OnboardingPage({
       action: "Manage people",
     },
     {
-      title: mailConnected ? "3. WhatsApp Business" : "3. WhatsApp Business or email intake",
-      required: !mailConnected,
+      title: mailConnected || splitEmail ? "3. WhatsApp Business" : "3. WhatsApp Business or email intake",
+      required: !mailConnected && !splitEmail,
       done: Boolean(whatsapp?.connected),
       status: whatsapp?.connected ? "CONNECTED" : whatsapp?.status === "CONNECTED" ? "NEEDS_ATTENTION" : whatsapp?.status ?? "NOT_CONFIGURED",
       detail: whatsapp?.connected
@@ -87,11 +93,13 @@ export default async function OnboardingPage({
       action: "Connect WhatsApp",
     },
     {
-      title: "4. Email intake",
-      required: false,
-      done: mailConnected,
-      status: mailConnected ? "CONNECTED" : "NOT_CONFIGURED",
-      detail: mailConnected
+      title: splitEmail ? "4. Sales and Procurement email" : "4. Email intake",
+      required: Boolean(splitEmail),
+      done: splitEmail ? splitEmailReady : mailConnected,
+      status: splitEmail
+        ? (splitEmailReady ? "CONNECTED" : "NEEDS_ATTENTION")
+        : (mailConnected ? "CONNECTED" : "NOT_CONFIGURED"),
+      detail: splitEmail ? splitEmailDetail : mailConnected
         ? `${mailbox?.key === "GMAIL" ? "Gmail" : "Microsoft 365"} · ${emailState.mode === "push" ? "push notifications" : `polling every ${Math.round(env.EMAIL_POLL_INTERVAL_MS / 1000)}s`}${emailState.lastSuccessAt ? ` · last sync ${formatDateTime(emailState.lastSuccessAt, org?.timezone)}` : ""}`
         : "You can connect Gmail or Microsoft 365 to satisfy the communication requirement instead of WhatsApp.",
       href: "/settings#email",

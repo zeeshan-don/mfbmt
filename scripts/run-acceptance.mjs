@@ -24,10 +24,11 @@ run("npm run typecheck");
 // fixture and visual suites then write to this freshly prepared database.
 run("npx tsx tests/e2e/prepare.ts");
 run(
-  "npx vitest run tests/unattended-solver.test.ts tests/argus-generalization.test.ts tests/argus-unattended.test.ts tests/argus-adversarial.test.ts tests/pricing-recommendation.test.ts --testTimeout=300000",
+  "npx vitest run tests/unattended-solver.test.ts tests/argus-generalization.test.ts tests/argus-unattended.test.ts tests/argus-adversarial.test.ts tests/pricing-recommendation.test.ts tests/argus-company-rounds.test.ts --testTimeout=300000",
 );
 run(
-  "npx vitest run tests/outlook-rfq-capture.test.ts tests/outlook-sent-items-sync.test.ts tests/assistant-original-quotes-link.test.ts tests/procurement-interruption-recovery.test.ts tests/procurement-independent-check-recovery.test.ts tests/procurement-independent-check-retry.test.ts tests/scheduled-processor.test.ts tests/supplier-reply-correlation.test.ts tests/outlook-counteroffer-enqueue-recovery.test.ts tests/outlook-counteroffer-transaction-recovery.test.ts tests/outlook-counteroffer-sync-cursor.test.ts tests/argus-mailbox-acceptance.test.ts tests/argus-unattended-discovery.test.ts",
+  "npx vitest run tests/outlook-rfq-capture.test.ts tests/outlook-sent-items-sync.test.ts tests/assistant-original-quotes-link.test.ts tests/procurement-interruption-recovery.test.ts tests/procurement-independent-check-recovery.test.ts tests/procurement-independent-check-retry.test.ts tests/scheduled-processor.test.ts tests/supplier-reply-correlation.test.ts tests/outlook-counteroffer-enqueue-recovery.test.ts tests/outlook-counteroffer-transaction-recovery.test.ts tests/outlook-counteroffer-sync-cursor.test.ts tests/argus-mailbox-acceptance.test.ts tests/argus-split-mailbox-acceptance.test.ts tests/argus-supplier-selection.test.ts tests/argus-unattended-discovery.test.ts",
 );
-run("npx playwright test tests/e2e/assistant-original-quotes.spec.ts tests/e2e/argus-unattended.spec.ts tests/e2e/argus-redesign-visual.spec.ts");
+run("npx vitest run tests/argus-mailbox-settings.test.ts tests/argus-inbox-cursor-identity.test.ts tests/argus-mailbox-worker-cas.test.ts tests/argus-owner-mode-legacy-send.test.ts tests/argus-owner-mode-counteroffer.test.ts tests/argus-recurring-mailboxes.test.ts tests/argus-split-mailbox-send-permission.test.ts tests/argus-split-mailbox-sync.test.ts tests/microsoft-split-oauth.test.ts tests/argus-drawer-scope.test.ts tests/argus-mailbox-onboarding.test.ts tests/argus-send-pinned-sender.test.ts tests/argus-transport-pinned-sender.test.ts");
+run("npx playwright test tests/e2e/assistant-original-quotes.spec.ts tests/e2e/argus-unattended.spec.ts tests/e2e/argus-redesign-visual.spec.ts tests/e2e/argus-approvals.spec.ts tests/e2e/argus-drawer.spec.ts");
 console.log("\nAcceptance completed.");

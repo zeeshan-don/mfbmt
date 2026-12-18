@@ -12,6 +12,12 @@ import { normalizeGrade, normalizeMaterial, normalizeSize } from "../catalog/nor
 import { procurementUnit } from "../catalog/procurementUnits";
 import { sourcingNow, addDays } from "./clock";
 import type { SourcingPolicyRecord } from "./policy";
+import {
+  normalizePublicContacts,
+  classifyContactMethod,
+  preferredContactEmail,
+  type ContactMethodStatus,
+} from "./contacts";
 
 // Small local helper so the module stays independent of legacy procurement
 // qualification heuristics while still using the shared deterministic matcher.
@@ -556,7 +562,7 @@ async function discoverForLine(input: {
           standard: item.standard,
           brand: item.brand,
         },
-        fetchPages: false,
+        fetchPages: true,
         webSearchEnabled: true,
         providerStrategy: "FALLBACK" as const,
         country: freshConfig.country ?? "AE",
@@ -590,20 +596,51 @@ async function discoverForLine(input: {
             });
             continue;
           }
-          const contacts = Array.isArray(evidence.publicContacts)
-            ? (evidence.publicContacts as Array<Record<string, unknown>>)
-            : [];
+          const contactRecord = (evidence.publicContacts ?? evidence.contacts) as Record<string, unknown> | undefined;
+          const contacts = normalizePublicContacts(contactRecord ?? null);
           const evidenceEmail = typeof evidence.email === "string" ? evidence.email : null;
-          const contactEmail = typeof contacts[0]?.email === "string" ? (contacts[0].email as string) : null;
-          const email = validEmail(contactEmail ?? evidenceEmail ?? candidate.supplierId ?? null);
+          const contactEmail = preferredContactEmail(contacts) ?? validEmail(evidenceEmail);
+          const contactClassification = classifyContactMethod({
+            contacts,
+            priceOnRequest: evidence.priceOnRequest === true || candidate.priceText == null,
+            hasContactForm: contactRecord?.hasContactForm === true,
+            siteStatus:
+              contactRecord?.siteStatus === "INACCESSIBLE" ||
+              contactRecord?.siteStatus === "BLOCKED" ||
+              contactRecord?.siteStatus === "ROBOTS"
+                ? contactRecord.siteStatus
+                : "OK",
+          });
+          const contactStatus: ContactMethodStatus = contactEmail ? "VERIFIED_EMAIL" : contactClassification.status;
+          const contactProvenance = {
+            sourceUrl,
+            retrievedAt: contacts.retrievedAt ?? now.toISOString(),
+            verificationStatus: contactEmail ? "VERIFIED_PUBLIC_EMAIL" : contactStatus,
+            provenance: contacts.provenance,
+            pages: (evidence.contactProvenance as unknown[]) ?? [],
+            siteStatus: contactRecord?.siteStatus ?? null,
+          };
+          const email = validEmail(contactEmail);
           if (!email) {
+            const reason =
+              contactStatus === "PRICE_ON_REQUEST"
+                ? "Price on request; no valid email contact is recorded."
+                : contactClassification.reason || "No valid email contact is recorded.";
             evidenceOut.push({
               supplierId: null,
               supplierName: displayName,
               source: "SEARCH",
               qualified: false,
-              reason: "No valid email contact is recorded.",
-              evidenceJson: { detail: `Fresh search result: ${displayName}`, sourceUrl },
+              reason,
+              contactStatus,
+              evidenceJson: {
+                detail: `Fresh search result: ${displayName}`,
+                sourceUrl,
+                priceOnRequest: true,
+                contactStatus,
+                contactProvenance,
+                contactLinks: contacts.contactLinks.slice(0, 3),
+              },
             });
             continue;
           }
@@ -643,8 +680,32 @@ async function discoverForLine(input: {
               if (!supplier) continue;
             }
           }
+          // Persist contact provenance on the supplier contact row (create once
+          // per email) so operators can see the exact source URL and time.
+          if (!supplier) continue;
+          const supplierRow = supplier;
+          const existingContact = await db.supplierContact.findFirst({
+            where: { supplierId: supplierRow.id, email: { equals: email, mode: "insensitive" } },
+            select: { id: true },
+          });
+          if (!existingContact) {
+            await db.supplierContact.create({
+              data: {
+                organizationId: getTenantId() ?? "__unset__",
+                supplierId: supplierRow.id,
+                name: "Public contact",
+                role: "SALES",
+                email,
+                phone: contacts.phones[0] ?? null,
+                whatsapp: contacts.phones[0] ?? null,
+                sourceUrl: sourceUrl ?? contacts.sourceUrl ?? null,
+                retrievedAt: contacts.retrievedAt ? new Date(contacts.retrievedAt) : now,
+                isPrimary: true,
+              },
+            }).catch(() => undefined);
+          }
           await consider({
-            supplier: supplier as unknown as SupplierRow,
+            supplier: supplierRow as unknown as SupplierRow,
             source: "SEARCH",
             score: 0.7,
             detail: `Fresh search result: ${candidate.supplierName ?? "listing"}`,
@@ -653,6 +714,14 @@ async function discoverForLine(input: {
             capabilityText: `${candidate.supplierName ?? ""} ${candidate.title ?? ""} ${snippet}`,
             offeredSpec,
           });
+          const lastEvidence = evidenceOut[evidenceOut.length - 1];
+          if (lastEvidence && lastEvidence.source === "SEARCH" && lastEvidence.supplierId === supplierRow.id) {
+            lastEvidence.evidenceJson = {
+              ...(lastEvidence.evidenceJson as Record<string, unknown>),
+              contactStatus,
+              contactProvenance,
+            };
+          }
         }
       } else {
         // Record explicit provider outcomes (FAILED / SKIPPED / NOT_CONFIGURED)
@@ -757,7 +826,7 @@ async function discoverForLine(input: {
   return { qualified, evidence: evidenceOut };
 }
 
-export async function discoverEnquiryLines(enquiryId: string): Promise<{
+export async function discoverEnquiryLines(enquiryId: string, options: { maxItemsOverride?: number } = {}): Promise<{
   lines: DiscoveredLine[];
   capBound: boolean;
   unprocessed: Array<{ enquiryItemId: string; lineNo: number; reason: string }>;
@@ -781,7 +850,7 @@ export async function discoverEnquiryLines(enquiryId: string): Promise<{
 
   // Cancel any pending/queued jobs for lines beyond the hard cap; record exact balance.
   const unprocessed: Array<{ enquiryItemId: string; lineNo: number; reason: string }> = [];
-  const cap = Math.max(1, Math.min(50, normalizedPolicy.maxItemsPerEnquiry));
+  const cap = Math.max(1, Math.min(options.maxItemsOverride ?? 50, normalizedPolicy.maxItemsPerEnquiry));
   const activeItems = enquiry.items;
   const withinCap = activeItems.slice(0, cap);
   for (const item of activeItems.slice(cap)) {

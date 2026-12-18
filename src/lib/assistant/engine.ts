@@ -67,13 +67,14 @@ function boundedData(data: unknown): unknown {
   }
 }
 
-function systemPrompt(user: SessionUser): string {
+function systemPrompt(user: SessionUser, readOnly = false, scopeText = ""): string {
   return [
     "You are the Orchestrator, MFBMT's owner-authorized AI business operations employee.",
     `Current workspace: ${user.organizationName}. Current user: ${user.name} (${user.role}).`,
     `Business date: ${new Date().toISOString().slice(0, 10)}. All workspace time is ${user.organizationTimezone}.`,
+    scopeText ? `Active page scope: ${scopeText}` : "",
     "",
-    "You operate the owner's real account by calling the tools below. You cannot perform any operation that is not in this registry.",
+    readOnly ? "This panel is read-only: use READ tools only. Do not prepare or execute writes." : "You operate the owner's real account by calling the tools below. You cannot perform any operation that is not in this registry.",
     "Rules:",
     "- Use a tool for every business fact. Never invent products, prices, stock, customers, suppliers, quotations, orders or counts.",
     "- For bulk or 'all' requests, prefer the bulk tools (enquiries.count, sourcing.queueAllPending, priceReplies.sendAllDrafts, learning.drain, enquiries.processAll, approvals.approveAll, email.syncNow, supplierRfqs.listAwaitingReplies) over looping single-record tools.",
@@ -95,7 +96,7 @@ function systemPrompt(user: SessionUser): string {
     "Each action MUST use the keys \"tool\" (string) and \"args\" (object). Do not key actions by tool name. Use only tool names from the registry.",
     "",
     "Tool registry (JSON):",
-    JSON.stringify(assistantToolCatalog()),
+    JSON.stringify(assistantToolCatalog(readOnly)),
   ].join("\n");
 }
 
@@ -176,10 +177,29 @@ async function recordStepAudit(
 }
 
 /** Runs one owner instruction through planning, validation and execution. */
+async function scopeSummary(user: SessionUser, scope?: { path?: string | null; recordId?: string | null; tab?: string | null }): Promise<string> {
+  if (!scope) return "";
+  const parts = [scope.path, scope.recordId ? `record ${scope.recordId}` : null, scope.tab ? `tab/filter ${scope.tab}` : null].filter(Boolean);
+  let facts = parts.join(" | ");
+  if (scope.recordId) {
+    try {
+      const enquiry = await db.enquiry.findFirst({ where: { id: scope.recordId }, select: { publicRef: true, customerName: true, status: true } });
+      if (enquiry) facts += ` ; enquiry ${enquiry.publicRef} ${enquiry.customerName ?? ""} ${enquiry.status}`;
+      const approval = await db.approval.findFirst({ where: { id: scope.recordId }, select: { type: true, status: true, category: true } });
+      if (approval) facts += ` ; approval ${approval.type} ${approval.status}`;
+    } catch {
+      // Scope facts are best-effort context; permission checks still happen in tools.
+    }
+  }
+  return facts;
+}
+
 export async function runAssistantTurn(input: {
   conversationId: string;
   user: SessionUser;
   instruction: string;
+  readOnly?: boolean;
+  scope?: { path?: string | null; recordId?: string | null; tab?: string | null };
 }): Promise<AssistantTurnResult> {
   if (input.user.role !== "OWNER") {
     return { ok: false, error: "Only the workspace owner can use the business assistant.", conversationId: input.conversationId };
@@ -270,7 +290,7 @@ export async function runAssistantTurn(input: {
         const planned = await completeForCapability(
           "reasoning",
           {
-            system: systemPrompt(input.user),
+            system: systemPrompt(input.user, Boolean(input.readOnly || input.scope?.path), await scopeSummary(input.user, input.scope)),
             user: userPrompt,
             maxTokens: 2500,
             temperature: 0.1,
@@ -308,6 +328,19 @@ export async function runAssistantTurn(input: {
             category: "UNKNOWN",
             status: "FAILED",
             summary: `The assistant does not have a tool named "${action.tool}". No operation was performed.`,
+            at: new Date().toISOString(),
+          };
+          steps.push(step);
+          await recordStepAudit(input.user, conversation.id, step);
+          continue;
+        }
+        if ((input.readOnly || Boolean(input.scope?.path)) && tool.category !== "READ") {
+          const step: AssistantStep = {
+            tool: tool.name,
+            title: tool.title,
+            category: tool.category,
+            status: "FAILED",
+            summary: "This Ask Argus panel is read-only, so that action was not run.",
             at: new Date().toISOString(),
           };
           steps.push(step);

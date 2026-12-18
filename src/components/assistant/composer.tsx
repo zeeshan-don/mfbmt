@@ -47,11 +47,15 @@ export function AssistantComposer({
   unavailable,
   variant = "conversation",
   placeholder,
+  readOnly = false,
+  scope,
 }: {
   conversationId?: string;
   unavailable: boolean;
   variant?: ComposerVariant;
   placeholder: string;
+  readOnly?: boolean;
+  scope?: { path?: string | null; recordId?: string | null; tab?: string | null };
 }) {
   const [value, setValue] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -70,6 +74,10 @@ export function AssistantComposer({
   return (
     <form ref={formRef} action={sendAssistantMessageAction} className="w-full">
       {conversationId ? <input type="hidden" name="conversationId" value={conversationId} /> : null}
+      {readOnly ? <input type="hidden" name="readOnly" value="1" /> : null}
+      {scope?.path ? <input type="hidden" name="scopePath" value={scope.path} /> : null}
+      {scope?.recordId ? <input type="hidden" name="scopeRecord" value={scope.recordId} /> : null}
+      {scope?.tab ? <input type="hidden" name="scopeTab" value={scope.tab} /> : null}
       <div
         className={
           variant === "landing"

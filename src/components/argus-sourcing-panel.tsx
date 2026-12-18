@@ -4,12 +4,14 @@ import { getSourcingPolicy } from "@/lib/unattended/policy";
 import { isSimulatedClock, sourcingNow } from "@/lib/unattended/clock";
 import {
   ArgusSourcingTabs,
+  type ArgusBasketView,
   type ArgusLineOption,
   type ArgusLineView,
   type ArgusMessageView,
   type ArgusOfferVersionView,
   type ArgusOverviewView,
   type ArgusPolicyView,
+  type ArgusOfferStateView,
   type ArgusSupplierView,
 } from "./argus-sourcing-tabs";
 
@@ -24,6 +26,40 @@ type ExclusionJson = {
   enquiryItemId?: string | null;
   supplierName?: string;
   reason?: string;
+};
+
+type SolverLinesJson = {
+  status?: string;
+  total?: number | null;
+  lines?: Array<{
+    enquiryItemId: string;
+    offerId: string;
+    supplierId: string;
+    supplierName: string;
+    purchaseQty: number;
+    unitPriceMinor: number;
+    lineTotalMinor: number;
+    leadTimeDays: number;
+    deliveryDate: string | null;
+    option: string;
+    expressSurchargeMinor?: number;
+  }>;
+  supplierTotals?: Array<{
+    supplierId: string;
+    supplierName: string;
+    subtotalMinor: number;
+    freightMinor: number;
+    discountMinor: number;
+    totalMinor: number;
+    lineCount: number;
+    latestDeliveryDate: string | null;
+    expressSurchargeMinor?: number;
+  }>;
+};
+
+type SolverSnapshot = {
+  standard?: SolverLinesJson;
+  faster?: SolverLinesJson | null;
 };
 
 function toMoney(value: unknown): number | null {
@@ -88,6 +124,7 @@ export async function ArgusSourcingPanel({
 
   const suppliersJson = parseJson<PlanSupplierJson[]>(plan?.suppliersJson ?? "[]", []);
   const coverage = parseJson<{
+    complete?: boolean;
     totalLines?: number;
     awardedLines?: number;
     stockCoveredLines?: number;
@@ -96,14 +133,16 @@ export async function ArgusSourcingPanel({
     stockQtyTotal?: number;
   }>(plan?.coverageJson ?? "{}", {});
   const exclusions = parseJson<ExclusionJson[]>(plan?.exclusionsJson ?? "[]", []);
+  const solverSnapshot = parseJson<SolverSnapshot>(plan?.solverJson ?? "{}", {});
+  const currency = plan?.currency ?? "AED";
 
   // Latest offer per supplier/line is enough for the line option comparison.
-  const latestByThreadItem = new Map<string, (typeof offerVersions)[number]>();
+  const offersForSelection = new Map<string, (typeof offerVersions)[number]>();
   for (const version of offerVersions) {
     const key = `${version.threadId}:${version.enquiryItemId}`;
-    if (version.status === "VALID" || !latestByThreadItem.has(key)) latestByThreadItem.set(key, version);
+    if (version.status === "VALID" || !offersForSelection.has(key)) offersForSelection.set(key, version);
   }
-  const currentOffers = [...latestByThreadItem.values()];
+  const currentOffers = [...offersForSelection.values()];
 
   const supplierNameById = new Map<string, string>();
   const supplierEmailById = new Map<string, string>();
@@ -119,9 +158,9 @@ export async function ArgusSourcingPanel({
       threadId: message.threadId,
       kind: message.kind,
       status: message.status,
-      recipient: message.recipient,
-      subject: message.subject ?? "(no subject)",
-      body: message.body,
+      recipient: canViewCosts ? message.recipient : "Restricted",
+      subject: canViewCosts ? (message.subject ?? "(no subject)") : `${message.kind} message`,
+      body: canViewCosts ? message.body : "Supplier message contents are restricted to the workspace owner.",
       error: message.error ?? null,
       createdAt: message.createdAt.toISOString(),
       sentAt: message.sentAt ? message.sentAt.toISOString() : null,
@@ -139,6 +178,9 @@ export async function ArgusSourcingPanel({
     currency: offer.currency,
     priceBasis: offer.priceBasis,
     leadTimeDays: offer.leadTimeDays,
+    quantityAvailable: offer.quantityAvailable,
+    moq: offer.moq,
+    packSize: offer.packSize,
     validityDate: offer.validityDate ? offer.validityDate.toISOString() : null,
     responseStatus: offer.responseStatus,
     matchStatus: offer.matchStatus,
@@ -172,20 +214,138 @@ export async function ArgusSourcingPanel({
     };
   });
 
+  // Latest version per supplier thread and line, plus the first verified version
+  // for original-vs-latest rate comparison.
+  const latestByThreadItem = new Map<string, (typeof offerVersions)[number]>();
+  const initialByThreadItem = new Map<string, (typeof offerVersions)[number]>();
+  for (const version of offerVersions) {
+    const key = `${version.threadId}:${version.enquiryItemId}`;
+    const latest = latestByThreadItem.get(key);
+    if (!latest || version.version > latest.version) latestByThreadItem.set(key, version);
+    const initial = initialByThreadItem.get(key);
+    if (!initial || version.version < initial.version) initialByThreadItem.set(key, version);
+  }
+  const latestOffers = [...latestByThreadItem.values()];
+
+  const buildBasket = (
+    kind: "STANDARD" | "FASTER",
+    snapshot: SolverLinesJson | null | undefined,
+    deadline: Date | null,
+  ): ArgusBasketView => {
+    const feasible = Boolean(snapshot && Array.isArray(snapshot.lines) && snapshot.lines.length > 0 && snapshot.status !== "INFEASIBLE" && snapshot.status !== "TIMEOUT");
+    const basketLines = feasible
+      ? (snapshot?.lines ?? []).map((entry) => ({
+          lineNo: itemById.get(entry.enquiryItemId)?.lineNo ?? 0,
+          supplierName: entry.supplierName,
+          purchaseQty: entry.purchaseQty,
+          unitPrice: canViewCosts ? entry.unitPriceMinor / 100 : null,
+          lineTotal: canViewCosts ? entry.lineTotalMinor / 100 : null,
+          leadTimeDays: entry.leadTimeDays,
+          deliveryDate: entry.deliveryDate,
+          option: entry.option,
+        }))
+      : [];
+    const suppliers = feasible
+      ? (snapshot?.supplierTotals ?? []).map((entry) => ({
+          supplierId: entry.supplierId,
+          supplierName: entry.supplierName,
+          subtotal: canViewCosts ? entry.subtotalMinor / 100 : null,
+          freight: canViewCosts ? entry.freightMinor / 100 : null,
+          discount: canViewCosts ? entry.discountMinor / 100 : null,
+          express: canViewCosts ? (entry.expressSurchargeMinor ?? 0) / 100 : null,
+          total: canViewCosts ? entry.totalMinor / 100 : null,
+          lineCount: entry.lineCount,
+          latestDeliveryDate: entry.latestDeliveryDate,
+        }))
+      : [];
+    const total =
+      canViewCosts && snapshot && typeof snapshot.total === "number" && Number.isFinite(snapshot.total)
+        ? snapshot.total
+        : null;
+    return {
+      kind,
+      label: kind === "STANDARD" ? "Recommended compliant basket" : "Fastest compliant basket",
+      feasible,
+      solverStatus: snapshot?.status ?? (deadline ? "UNAVAILABLE" : "NOT_REQUESTED"),
+      total: canViewCosts ? total : null,
+      deadline: deadline ? deadline.toISOString() : null,
+      lines: basketLines,
+      suppliers,
+    };
+  };
+
+  const standardBasket = buildBasket("STANDARD", solverSnapshot.standard, requiredDate);
+  const fasterBasket = fasterDeadline || solverSnapshot.faster
+    ? buildBasket("FASTER", solverSnapshot.faster, fasterDeadline)
+    : null;
+
   const lines: ArgusLineView[] = planLines.map((line) => {
     const item = itemById.get(line.enquiryItemId);
-    const options: ArgusLineOption[] = currentOffers
-      .filter((offer) => offer.enquiryItemId === line.enquiryItemId && offer.eligible && offer.unitPrice != null)
-      .map((offer) => ({
-        supplierName: offer.supplierName,
-        unitPrice: canViewCosts ? Number(offer.unitPrice) || 0 : 0,
-        leadDays: offer.leadTimeDays,
+    const expiryCutoff = now.getTime();
+    const states: ArgusOfferStateView[] = latestOffers
+      .filter((offer) => offer.enquiryItemId === line.enquiryItemId)
+      .map((offer) => {
+        const original = initialByThreadItem.get(`${offer.threadId}:${offer.enquiryItemId}`);
+        const expired = Boolean(offer.validityDate && offer.validityDate.getTime() < expiryCutoff);
+        const mismatch = /MISMATCH|OFF_SPEC|NON_COMPLIANT/i.test(offer.matchStatus ?? "");
+        let state = "valid";
+        let reason: string | null = offer.exclusionReason ?? null;
+        if (offer.responseStatus === "DECLINED" || offer.responseStatus === "NO_BID") {
+          state = "declined";
+          reason = "Supplier declined or did not bid.";
+        } else if (offer.responseStatus !== "QUOTED") {
+          state = "awaiting_reply";
+          reason = "Awaiting supplier reply.";
+        } else if (expired || offer.status === "EXPIRED") {
+          state = "expired";
+          reason = reason ?? "Offer validity date has passed.";
+        } else if (!offer.eligible || offer.status !== "VALID") {
+          state = "excluded";
+          reason = reason ?? "Offer is excluded from selection.";
+        } else if (mismatch) {
+          state = "excluded";
+          reason = reason ?? "Offer does not meet the required specification.";
+        }
+        return {
+          offerVersionId: offer.id,
+          supplierName: offer.supplierName,
+          version: offer.version,
+          status: state,
+          reason,
+          eligible: state === "valid",
+          unitPrice: canViewCosts && offer.unitPrice != null ? Number(offer.unitPrice) : null,
+          originalUnitPrice: canViewCosts && original?.unitPrice != null ? Number(original.unitPrice) : null,
+          latestUnitPrice: canViewCosts && offer.unitPrice != null ? Number(offer.unitPrice) : null,
+          currency: offer.currency,
+          quantityAvailable: offer.quantityAvailable,
+          moq: offer.moq,
+          packSize: offer.packSize,
+          validityDate: offer.validityDate ? offer.validityDate.toISOString() : null,
+          matchStatus: offer.matchStatus,
+          leadTimeDays: offer.leadTimeDays,
+          sourceReplyId: canViewCosts ? (offer.sourceReplyId ?? null) : null,
+        };
+      });
+    const options: ArgusLineOption[] = states
+      .filter((state) => state.eligible && state.latestUnitPrice != null)
+      .map((state) => ({
+        offerVersionId: state.offerVersionId,
+        supplierName: state.supplierName,
+        unitPrice: canViewCosts ? Number(state.latestUnitPrice ?? 0) : 0,
+        currency: state.currency,
+        leadDays: state.leadTimeDays,
         deliveryDate:
-          offer.leadTimeDays != null
-            ? new Date((plan?.createdAt ?? now).getTime() + offer.leadTimeDays * 24 * 60 * 60 * 1000).toISOString()
+          state.leadTimeDays != null
+            ? new Date((plan?.createdAt ?? now).getTime() + state.leadTimeDays * 24 * 60 * 60 * 1000).toISOString()
             : null,
-        eligible: offer.eligible,
-        exclusionReason: offer.exclusionReason,
+        eligible: true,
+        exclusionReason: null,
+        originalUnitPrice: state.originalUnitPrice,
+        latestUnitPrice: state.latestUnitPrice,
+        validityDate: state.validityDate,
+        matchStatus: state.matchStatus,
+        version: state.version,
+        sourceReplyId: state.sourceReplyId,
       }));
     return {
       lineNo: line.lineNo,
@@ -195,13 +355,15 @@ export async function ArgusSourcingPanel({
       status: line.status,
       stockQty: line.stockQty,
       purchaseQty: line.purchaseQty,
-      supplierName: line.supplierName,
+      supplierName: canViewCosts ? line.supplierName : null,
       unitPrice: canViewCosts ? toMoney(line.unitPrice) : null,
       lineTotal: canViewCosts ? toMoney(line.lineTotal) : null,
       deliveryDate: line.deliveryDate ? line.deliveryDate.toISOString() : null,
       leadTimeDays: line.leadTimeDays,
       reason: line.reason,
       options,
+      offerStates: states,
+      currency,
     };
   });
 
@@ -246,6 +408,8 @@ export async function ArgusSourcingPanel({
   }
 
   const standardTotal = canViewCosts ? toMoney(plan?.standardTotal) : null;
+  const unresolvedCount = coverage.unresolvedLines ?? missingLines.length;
+  const provisional = !plan || coverage.complete === false || unresolvedCount > 0 || planLines.length === 0;
   const fasterTotal = canViewCosts ? toMoney(plan?.fasterTotal) : null;
   const firstComparableTotal = canViewCosts ? toMoney(plan?.firstComparableTotal) : null;
   const quotedReduction = canViewCosts ? toMoney(plan?.quotedReduction) ?? 0 : null;
@@ -284,6 +448,10 @@ export async function ArgusSourcingPanel({
     salesOrders,
     purchaseOrders,
     deliveredEvents,
+    currency: canViewCosts ? currency : "AED",
+    provisional,
+    standardBasket,
+    fasterBasket,
   };
 
   const policy: ArgusPolicyView = {

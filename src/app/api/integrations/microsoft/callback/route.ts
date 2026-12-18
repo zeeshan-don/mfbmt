@@ -12,6 +12,7 @@ import { enqueueJob } from "@/lib/workflow/jobs";
 import { JOB_TYPES } from "@/lib/constants";
 import { runWithTenant } from "@/lib/tenant";
 import { saveIntegration } from "@/lib/integrations/store";
+import { getMailboxConnection, saveMailboxConnection } from "@/lib/email/mailboxes";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -67,13 +68,16 @@ export async function GET(request: Request) {
     return back(verified.error);
   }
 
+  const mailboxRole = verified.data.mailboxRole ?? null;
+  const tenant = { organizationId: user.organizationId, userId: user.id, source: "internal" } as const;
   let result: Awaited<ReturnType<typeof exchangeMicrosoftCode>>;
   try {
-    result = await exchangeMicrosoftCode({
+    result = await runWithTenant(tenant, () => exchangeMicrosoftCode({
       code,
       codeVerifier: verified.data.verifier,
       intent: verified.data.intent,
-    });
+      mailboxRole,
+    }));
   } catch {
     return back("Microsoft could not be reached. Check the connection and try again.");
   }
@@ -90,12 +94,22 @@ export async function GET(request: Request) {
     return back(result.error);
   }
 
+  if (mailboxRole) {
+    await writeAudit({
+      actorId: user.id,
+      actorLabel: user.name,
+      action: "integration.mailbox_oauth_connected",
+      entityType: "MailboxConnection",
+      entityId: `${mailboxRole}:${result.accountEmail}`,
+      meta: { role: mailboxRole, mailbox: result.accountEmail },
+    });
+  }
   const grantingSending = verified.data.intent === "send";
   let syncQueued = false;
   if (!grantingSending) {
     try {
       await runWithTenant(
-        { organizationId: user.organizationId, userId: user.id, source: "internal" },
+        tenant,
         () =>
           enqueueJob({
             type: JOB_TYPES.SYNC_EMAIL,
@@ -107,11 +121,14 @@ export async function GET(request: Request) {
       );
       syncQueued = true;
     } catch {
-      await saveIntegration({
-        key: "MICROSOFT365",
-        lastError:
-          "Outlook is connected, but the first mailbox scan could not be queued. It will run on the next scheduled sync.",
-        config: { syncStatus: "CONNECTING" },
+      const lastError = "Outlook is connected, but the first mailbox scan could not be queued. It will run on the next scheduled sync.";
+      await runWithTenant(tenant, async () => {
+        if (mailboxRole) {
+          const row = await getMailboxConnection(mailboxRole);
+          if (row) await saveMailboxConnection({ role: mailboxRole, address: row.address, lastError });
+        } else {
+          await saveIntegration({ key: "MICROSOFT365", lastError, config: { syncStatus: "CONNECTING" } });
+        }
       });
     }
   }
@@ -120,9 +137,10 @@ export async function GET(request: Request) {
     actorId: user.id,
     actorLabel: user.name,
     action: grantingSending ? "integration.email_sending_enabled" : "integration.oauth_connected",
-    entityType: "Integration",
-    entityId: "MICROSOFT365",
+    entityType: mailboxRole ? "MailboxConnection" : "Integration",
+    entityId: mailboxRole ? `${mailboxRole}:${result.accountEmail}` : "MICROSOFT365",
     meta: {
+      role: mailboxRole,
       mailbox: result.accountEmail,
       displayName: result.displayName,
       grantedScopes: result.grantedScopes,

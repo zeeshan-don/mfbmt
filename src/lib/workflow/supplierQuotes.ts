@@ -531,7 +531,7 @@ export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise
         };
       }
       if (channel === "email") {
-        const sent = await sendEmail({ to: recipient, subject, text: body, threadId: quote.providerThreadId ?? undefined, inReplyTo, references: inReplyTo });
+        const sent = await sendEmail({ to: recipient, subject, text: body, threadId: quote.providerThreadId ?? undefined, inReplyTo, references: inReplyTo, mailboxRole: "PROCUREMENT" });
         if (sent.ok) {
           if (sent.simulated) {
             return {
@@ -715,7 +715,7 @@ export async function sendSupplierReminder(supplierQuoteId: string): Promise<{ o
         };
       }
       if (channel === "email") {
-        const sent = await sendEmail({ to: recipient, subject, text: body, threadId: quote.providerThreadId ?? undefined, inReplyTo: quote.providerMessageId ?? undefined, references: quote.providerMessageId ?? undefined });
+        const sent = await sendEmail({ to: recipient, subject, text: body, threadId: quote.providerThreadId ?? undefined, inReplyTo: quote.providerMessageId ?? undefined, references: quote.providerMessageId ?? undefined, mailboxRole: "PROCUREMENT" });
         if (sent.ok) {
           return {
             outcome: "SENT",

@@ -4,6 +4,7 @@ import { getIntegration, readSecrets, readSecretsDetailed, saveIntegration } fro
 import { parseJson } from "../json";
 import { signPayload, verifySignedPayload, timingSafeEqual } from "../crypto";
 import { graphErrorDetail, graphFetch, graphMailboxProfile } from "./graph";
+import { getMailboxConnection, isSplitMailboxMode, readMailboxSecrets, saveMailboxConnection, type MailboxRole } from "./mailboxes";
 
 /**
  * OAuth for the company mailbox.
@@ -54,6 +55,8 @@ export type MicrosoftOAuthState = {
   nonce: string;
   verifier: string;
   intent: MicrosoftOAuthIntent;
+  /** Set when connecting a specific Sales/Procurement mailbox role. */
+  mailboxRole?: MailboxRole | null;
 };
 
 export function pkceChallenge(verifier: string): string {
@@ -70,6 +73,7 @@ export function createMicrosoftOAuthState(input: {
   organizationId: string;
   userId: string;
   intent: MicrosoftOAuthIntent;
+  mailboxRole?: MailboxRole | null;
 }): { state: string; cookieValue: string; verifier: string; challenge: string } {
   const { verifier, challenge } = createPkcePair();
   const nonce = crypto.randomBytes(24).toString("base64url");
@@ -80,6 +84,7 @@ export function createMicrosoftOAuthState(input: {
     nonce,
     verifier,
     intent: input.intent,
+    ...(input.mailboxRole ? { mailboxRole: input.mailboxRole } : {}),
   };
   return {
     state: nonce,
@@ -117,7 +122,8 @@ export function verifyMicrosoftOAuthState(input: {
   if (data.userId !== input.userId) {
     return { ok: false, error: "This sign-in attempt was started by a different user. Start again." };
   }
-  if (data.intent !== "read" && data.intent !== "send") {
+  if ((data.intent !== "read" && data.intent !== "send") ||
+      (data.mailboxRole != null && data.mailboxRole !== "SALES" && data.mailboxRole !== "PROCUREMENT")) {
     return { ok: false, error: "This sign-in attempt is not valid." };
   }
   return { ok: true, data };
@@ -303,7 +309,11 @@ export async function exchangeMicrosoftCode(input: {
   code: string;
   codeVerifier: string;
   intent: MicrosoftOAuthIntent;
+  mailboxRole?: MailboxRole | null;
 }): Promise<MicrosoftConnectResult> {
+  if (!input.mailboxRole && await isSplitMailboxMode()) {
+    return { ok: false, error: "This workspace uses separate mailboxes. Start Outlook sign-in from the Sales or Procurement role." };
+  }
   const requestedScopes = microsoftScopes(input.intent);
   const tokens = await requestToken("microsoft", {
     client_id: env.MICROSOFT_CLIENT_ID,
@@ -369,59 +379,128 @@ export async function exchangeMicrosoftCode(input: {
     };
   }
 
-  const existing = await getIntegration("MICROSOFT365");
-  const existingConfig = parseJson<MicrosoftConfigShape>(existing?.configJson ?? "{}", {});
-  const existingSecrets = await readSecrets("MICROSOFT365");
-  // A pre-upgrade connection requested Mail.Send as part of its only consent.
-  // Its stored config has no scope list, so preserve that capability explicitly.
-  const previousScopes = Array.isArray(existingConfig.grantedScopes)
-    ? existingConfig.grantedScopes
-    : existing?.status === "CONNECTED"
-      ? [...MICROSOFT_READ_SCOPES, MICROSOFT_SEND_SCOPE]
-      : [];
-  const hasPreviousConnection = Boolean(existingConfig.graphUserId);
+  const role = input.mailboxRole;
+  const previousMailbox = role ? await getMailboxConnection(role) : null;
+  const existing = role ? null : await getIntegration("MICROSOFT365");
+  const existingConfig = parseJson<MicrosoftConfigShape>(
+    (previousMailbox?.provider === "MICROSOFT365" ? previousMailbox.configJson : existing?.configJson) ?? "{}",
+    {},
+  );
+  const tenantId = idTokenClaims(tokens.id_token).tid ?? null;
+  const sameAccount = existingConfig.graphUserId === profile.id &&
+    (!existingConfig.tenantId || !tenantId || existingConfig.tenantId === tenantId);
+  const wrongAccount = {
+    ok: false as const,
+    error: "This Microsoft account does not match the mailbox already connected. Sign in with the connected mailbox.",
+  };
 
-  // Enabling sending must never swap the connected mailbox for another account.
-  if (input.intent === "send" && hasPreviousConnection && existingConfig.graphUserId !== profile.id) {
-    return {
-      ok: false,
-      error: "This Microsoft account does not match the mailbox already connected. Sign in with the connected mailbox.",
-    };
+  if (role) {
+    const other = await getMailboxConnection(role === "SALES" ? "PROCUREMENT" : "SALES");
+    const otherConfig = parseJson<MicrosoftConfigShape>(other?.configJson ?? "{}", {});
+    if (other &&
+        (other.address.trim().toLowerCase() === profile.mailboxEmail.trim().toLowerCase() ||
+         (other.provider === "MICROSOFT365" && otherConfig.graphUserId === profile.id &&
+          (!otherConfig.tenantId || !tenantId || otherConfig.tenantId === tenantId)))) {
+      return { ok: false, error: "This Microsoft account is already assigned to the other mailbox role. Choose a different mailbox." };
+    }
+    if (input.intent === "send" && (!sameAccount || previousMailbox?.status === "DISCONNECTED")) {
+      return wrongAccount;
+    }
+    if (previousMailbox && previousMailbox.status !== "DISCONNECTED" &&
+        (previousMailbox.provider !== "MICROSOFT365" ||
+         (existingConfig.graphUserId ? !sameAccount
+          : Boolean(previousMailbox.address) &&
+            previousMailbox.address.trim().toLowerCase() !== profile.mailboxEmail.trim().toLowerCase()))) {
+      return wrongAccount;
+    }
+  } else if (input.intent === "send" && existingConfig.graphUserId && existingConfig.graphUserId !== profile.id) {
+    return wrongAccount;
   }
 
-  // An existing Mail.Send grant is preserved on a read-only reconnect.
-  const mergedScopes = [...new Set([...parseScopeList(tokens.scope, requestedScopes), ...previousScopes])];
+  const canReuseRoleGrant = sameAccount && previousMailbox?.status !== "DISCONNECTED";
+  const existingSecrets = role
+    ? canReuseRoleGrant && previousMailbox ? await readMailboxSecrets(previousMailbox) : {}
+    : await readSecrets("MICROSOFT365");
+  // Never infer a historical split-role grant from CONNECTED or infer Mail.Send
+  // from the requested scopes. Older single-mailbox installs retain their behavior.
+  const previousScopes = role && !canReuseRoleGrant
+    ? []
+    : Array.isArray(existingConfig.grantedScopes)
+      ? existingConfig.grantedScopes
+      : existing?.status === "CONNECTED"
+        ? [...MICROSOFT_READ_SCOPES, MICROSOFT_SEND_SCOPE]
+        : [];
+  const responseScopes = parseScopeList(tokens.scope, role ? [...MICROSOFT_READ_SCOPES] : requestedScopes);
+  const mergedScopes = [...new Set([...responseScopes, ...previousScopes])];
   const sendingEnabled = mergedScopes.includes(MICROSOFT_SEND_SCOPE);
+  // A fresh Mail.Read-only access token must not be used to send just because
+  // the same mailbox previously held Mail.Send. Refresh with the proven grant.
+  const needsSendRefresh = Boolean(role && sendingEnabled && !responseScopes.includes(MICROSOFT_SEND_SCOPE));
+  const refreshToken = needsSendRefresh
+    ? existingSecrets.REFRESH_TOKEN || tokens.refresh_token || ""
+    : tokens.refresh_token || existingSecrets.REFRESH_TOKEN || "";
+  if (role && !refreshToken) {
+    return { ok: false, error: "Microsoft did not return an offline grant for this mailbox. Reconnect it and approve continued access." };
+  }
+  if (role && input.intent === "send" && !responseScopes.includes(MICROSOFT_SEND_SCOPE)) {
+    return { ok: false, error: "Microsoft did not grant sending permission for this mailbox. Approve Mail.Send and try again." };
+  }
 
-  await saveIntegration({
-    key: "MICROSOFT365",
-    status: "CONNECTED",
-    accountLabel: profile.mailboxEmail,
+  const secrets = {
+    ACCESS_TOKEN: tokens.access_token,
+    REFRESH_TOKEN: refreshToken,
+    EXPIRES_AT: needsSendRefresh ? "0" : String(Date.now() + (tokens.expires_in ?? 3600) * 1000),
+    GRANTED_SCOPES: mergedScopes.join(" "),
+  };
+  const config = {
+    provider: "microsoft365",
+    accountEmail: profile.mailboxEmail,
+    displayName: profile.displayName,
+    graphUserId: profile.id,
+    userPrincipalName: profile.userPrincipalName,
+    tenantId: tenantId ?? (!role || sameAccount ? existingConfig.tenantId : null) ?? null,
+    mailboxMode: "user",
+    folder,
+    grantedScopes: mergedScopes,
+    sendingEnabled,
+    syncStatus: input.intent === "send" ? (existingConfig.syncStatus ?? "IDLE") : "CONNECTING",
+    connectionStatus: "CONNECTED",
+    connectedAt: new Date().toISOString(),
     lastError: null,
-    markSuccess: true,
-    secrets: {
-      ACCESS_TOKEN: tokens.access_token,
-      REFRESH_TOKEN: tokens.refresh_token || existingSecrets.REFRESH_TOKEN || "",
-      EXPIRES_AT: String(Date.now() + (tokens.expires_in ?? 3600) * 1000),
-      GRANTED_SCOPES: mergedScopes.join(" "),
-    },
-    config: {
-      provider: "microsoft365",
-      accountEmail: profile.mailboxEmail,
+  };
+  if (role) {
+    await saveMailboxConnection({
+      role,
+      provider: "MICROSOFT365",
+      address: profile.mailboxEmail,
       displayName: profile.displayName,
-      graphUserId: profile.id,
-      userPrincipalName: profile.userPrincipalName,
-      tenantId: idTokenClaims(tokens.id_token).tid ?? existingConfig.tenantId ?? null,
-      mailboxMode: "user",
-      folder,
-      grantedScopes: mergedScopes,
-      sendingEnabled,
-      syncStatus: input.intent === "send" ? (existingConfig.syncStatus ?? "IDLE") : "CONNECTING",
-      connectionStatus: "CONNECTED",
-      connectedAt: new Date().toISOString(),
+      status: "CONNECTED",
       lastError: null,
-    },
-  });
+      secrets,
+      config: {
+        ...config,
+        pushStatus: "NOT_CONFIGURED",
+        // Cursors belong to the provider identity, never to the role label alone.
+        ...(!sameAccount || existingConfig.folder !== folder
+          ? {
+              deltaLink: null, sentDeltaLink: null, historyId: null,
+              subscriptionId: null, subscriptionExpiresAt: null,
+              initialSyncCompleted: false, lastSuccessAt: null, stats: null,
+            }
+          : {}),
+      },
+    });
+  } else {
+    await saveIntegration({
+      key: "MICROSOFT365",
+      status: "CONNECTED",
+      accountLabel: profile.mailboxEmail,
+      lastError: null,
+      markSuccess: true,
+      secrets,
+      config,
+    });
+  }
 
   return {
     ok: true,

@@ -158,12 +158,19 @@ function ProcurementBriefPanel({ attention, progress }: { attention: Procurement
 export default async function AssistantPage({
   searchParams,
 }: {
-  searchParams: Promise<{ c?: string; error?: string }>;
+  searchParams: Promise<{ c?: string; error?: string; embedded?: string; readOnly?: string; scopePath?: string; scopeRecord?: string; scopeTab?: string }>;
 }) {
   const user = await requireOwner();
   const params = await searchParams;
+  const embedded = params.embedded === "1";
+  const readOnly = params.readOnly === "1";
+  const scope = {
+    path: params.scopePath ?? null,
+    recordId: params.scopeRecord ?? null,
+    tab: params.scopeTab ?? null,
+  };
   const ai = aiStatus();
-  const brief = await buildProcurementBrief(user.organizationId);
+  const brief = embedded ? null : await buildProcurementBrief(user.organizationId);
 
   const conversations = await db.assistantConversation.findMany({
     where: { userId: user.id },
@@ -202,7 +209,7 @@ export default async function AssistantPage({
           timeZone={user.organizationTimezone}
         />
 
-        <ProcurementBriefPanel attention={brief.attention} progress={brief.progress} />
+        {brief ? <ProcurementBriefPanel attention={brief.attention} progress={brief.progress} /> : null}
 
         <div className="mx-auto w-full max-w-2xl">
           {params.error ? (
@@ -234,6 +241,8 @@ export default async function AssistantPage({
                 unavailable={!ai.configured}
                 variant="landing"
                 placeholder="Tell MFBMT what you need handled..."
+                readOnly={readOnly}
+                scope={scope}
               />
               {ai.configured ? (
                 <p className="mx-auto mt-3 max-w-md text-center text-[11px] leading-relaxed text-muted">
@@ -386,6 +395,8 @@ export default async function AssistantPage({
                     unavailable={!ai.configured}
                     variant="conversation"
                     placeholder="Tell MFBMT what to do next..."
+                    readOnly={readOnly}
+                    scope={scope}
                   />
                   {ai.configured ? (
                     <p className="mt-2 text-[10px] text-muted">

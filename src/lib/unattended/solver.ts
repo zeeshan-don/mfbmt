@@ -53,6 +53,8 @@ export type SolverPolicy = {
   fxRates?: Record<string, number>;
   /** Allow a supplier only if all selected lines can arrive by this deadline mode. */
   requiredDeadline?: Date | null;
+  /** Owner-pinned exact offer version per enquiry line: { enquiryItemId: offerVersionId }. */
+  requiredOfferByLine?: Record<string, string>;
 };
 
 export type SolverChoice = {
@@ -303,8 +305,10 @@ export function solveDeliveredBasket(input: {
   for (const line of sourcingLines) {
     const requiredQty = requiredQtyByLine.get(line.enquiryItemId) ?? 0;
     const candidates: PreparedOffer[] = [];
+    const requiredOfferId = policy.requiredOfferByLine?.[line.enquiryItemId];
     for (const offer of offers) {
       if (offer.enquiryItemId !== line.enquiryItemId) continue;
+      if (requiredOfferId && offer.id !== requiredOfferId) continue;
       const prepared = prepareOffer(offer, line, requiredQty, now, policy, deadline);
       if ("excluded" in prepared) {
         exclusions.push({ enquiryItemId: line.enquiryItemId, offerId: offer.id, reason: prepared.excluded });
@@ -324,17 +328,29 @@ export function solveDeliveredBasket(input: {
     );
     if (candidates.length === 0) {
       const availableFrom = offers.filter((offer) => offer.enquiryItemId === line.enquiryItemId);
+      const pinnedReasons = requiredOfferId
+        ? exclusions
+            .filter((entry) => entry.enquiryItemId === line.enquiryItemId && entry.offerId === requiredOfferId)
+            .map((entry) => entry.reason)
+        : [];
       uncovered.push({
         enquiryItemId: line.enquiryItemId,
         reason:
-          availableFrom.length === 0
-            ? "No supplier quotation was received for this line."
-            : availableFrom.every((offer) => !offer.eligible)
-              ? availableFrom.map((offer) => offer.exclusionReason).filter(Boolean).join("; ") || "All offers were excluded."
-              : exclusions
-                  .filter((entry) => entry.enquiryItemId === line.enquiryItemId)
-                  .map((entry) => entry.reason)
-                  .join("; ") || "No feasible offer meets the delivery requirement.",
+          requiredOfferId
+            ? `The selected offer version ${requiredOfferId} is not feasible for this line: ${
+                pinnedReasons.join("; ") ||
+                (availableFrom.some((offer) => offer.id === requiredOfferId)
+                  ? "it was excluded or is not eligible."
+                  : "it is not available as the current valid offer.")
+              }`
+            : availableFrom.length === 0
+              ? "No supplier quotation was received for this line."
+              : availableFrom.every((offer) => !offer.eligible)
+                ? availableFrom.map((offer) => offer.exclusionReason).filter(Boolean).join("; ") || "All offers were excluded."
+                : exclusions
+                    .filter((entry) => entry.enquiryItemId === line.enquiryItemId)
+                    .map((entry) => entry.reason)
+                    .join("; ") || "No feasible offer meets the delivery requirement.",
       });
     } else {
       preparedByLine.set(line.enquiryItemId, candidates);
@@ -584,8 +600,10 @@ export function verifyByEnumeration(input: {
   for (const line of sourcing) {
     const requiredQty = line.quantity - Math.min(line.quantity, line.stockCovered ?? 0);
     const options: PreparedOffer[] = [];
+    const requiredOfferId = input.policy.requiredOfferByLine?.[line.enquiryItemId];
     for (const offer of input.offers) {
       if (offer.enquiryItemId !== line.enquiryItemId) continue;
+      if (requiredOfferId && offer.id !== requiredOfferId) continue;
       const prepared = prepareOffer(offer, line, requiredQty, input.now, input.policy, deadline);
       if (!("excluded" in prepared)) options.push(prepared);
     }

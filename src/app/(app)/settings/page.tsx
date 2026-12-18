@@ -5,8 +5,10 @@ import { requireOwner } from "@/lib/auth";
 import { env, integrationEnv, whatsAppSignupConfig, MAX_UPLOAD_MB } from "@/lib/env";
 import { getWhatsAppConnection } from "@/lib/integrations/whatsapp";
 import { emailSyncState } from "@/lib/email/sync";
-import { microsoftConnectionState } from "@/lib/email/oauth";
+import { microsoftConfigured, microsoftConnectionState } from "@/lib/email/oauth";
 import { ensureIntegrations } from "@/lib/integrations/store";
+import { listMailboxConnections } from "@/lib/email/mailboxes";
+import { readMailboxSetupState } from "@/lib/onboarding/readiness";
 import { getIntegrationHealthByKey } from "@/lib/integrations/health";
 import { PERMISSIONS, ROLES, INTEGRATION_STATUS_LABELS } from "@/lib/constants";
 import { formatDate, formatDateInput, formatDateTime, timeAgo } from "@/lib/format";
@@ -32,6 +34,7 @@ import {
   toggleProviderRateCardAction,
   createUserAction,
   toggleUserAction,
+  disconnectMailboxConnectionAction,
 } from "@/app/actions/settings";
 import { CATEGORIES } from "@/lib/catalog/categories";
 import { storageDriver } from "@/lib/storage";
@@ -136,9 +139,21 @@ export default async function SettingsPage({
         : byKey.get("ZOHO_MAIL")?.status === "CONNECTED"
           ? byKey.get("ZOHO_MAIL")?.accountLabel
           : null;
-  const supplierSendAddress = org?.email || env.COMPANY_EMAIL_FROM || connectedAccount || null;
-  const supplierSendingReady =
-    Boolean(connectedMailbox) && (connectedMailbox !== "Microsoft 365" || microsoftState.sendingEnabled);
+  const mailboxConnections = await listMailboxConnections();
+  const splitMailboxes = mailboxConnections.length > 0;
+  const outlookAvailable = microsoftConfigured();
+  const mailboxByRole = new Map(await Promise.all(mailboxConnections.map(async (row) =>
+    [row.role, { row, ...(await readMailboxSetupState(row)) }] as const,
+  )));
+  const procurement = mailboxByRole.get("PROCUREMENT");
+  const supplierMailboxName = splitMailboxes ? (procurement?.connected ? "Procurement" : null) : connectedMailbox;
+  const supplierMailboxAddress = splitMailboxes ? (procurement?.connected ? procurement.row.address : null) : connectedAccount;
+  const supplierSendAddress = splitMailboxes
+    ? supplierMailboxAddress
+    : (org?.email || env.COMPANY_EMAIL_FROM || connectedAccount || null);
+  const supplierSendingReady = splitMailboxes
+    ? Boolean(procurement?.sendingEnabled)
+    : Boolean(connectedMailbox) && (connectedMailbox !== "Microsoft 365" || microsoftState.sendingEnabled);
 
   // Actual mailbox outcomes for this company, not a hard-coded success state.
   const [emailMessageCount, emailEnquiries, emailSupplierReplies, emailIgnored, attachmentsReview] = await Promise.all([
@@ -292,7 +307,7 @@ export default async function SettingsPage({
       ) : null}
       {flags.sending ? (
         <Notice tone="ok" title="Email sending enabled">
-          Sending permission was granted for {flags.mailbox ?? "the connected mailbox"}. Supplier RFQs still require your approval before anything is sent.
+          Sending permission was granted for {flags.mailbox ?? "the connected mailbox"}. Granting permission does not send a message. Argus still follows your approval and automation settings.
         </Notice>
       ) : null}
       {flags.wa === "connected" ? <Notice tone="ok">WhatsApp linked. Run a connection test to confirm it.</Notice> : null}
@@ -369,7 +384,7 @@ export default async function SettingsPage({
           email sending requires a separate permission you grant explicitly. Shared mailboxes are not supported in this
           release; connect the mailbox owner&apos;s own Microsoft account.
         </p>
-        {connectedMailbox ? (
+        {!splitMailboxes && connectedMailbox ? (
           <Card>
             <div className="grid gap-2 px-4 py-3 text-xs text-soft sm:grid-cols-3">
               <p>
@@ -397,6 +412,92 @@ export default async function SettingsPage({
           </Card>
         ) : null}
 
+        <Card>
+          <CardHeader
+            title="Sales and Procurement mailboxes"
+            description="When configured, each mailbox has its own identity, authentication and poll cursor. Sends are bound to the role and never use the other mailbox."
+          />
+          <div className="grid gap-3 px-4 py-3 text-xs text-soft">
+            <p className="text-muted">
+              Split mode: {splitMailboxes ? "enabled" : "off (single connected mailbox)"}. Sales receives and sends customer enquiries,
+              counteroffers, quotations, revisions and invoices. Procurement receives supplier quotes and sends grouped RFQs,
+              follow-ups, negotiations and purchase orders.
+            </p>
+            {(["SALES", "PROCUREMENT"] as const).map((role) => {
+              const state = mailboxByRole.get(role);
+              const row = state?.row;
+              const label = role === "SALES" ? "Sales" : "Procurement";
+              const connectHref = "/api/integrations/microsoft/start?mailbox=" + role;
+              const statusLabel = state?.connected
+                ? "connected"
+                : row?.status === "DISCONNECTED" ? "disconnected" : row ? "needs attention" : "not configured";
+              return (
+                <div key={role} className="rounded-control border border-line bg-surface/60 px-3 py-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-ink">{label} mailbox</span>
+                    <Badge tone={state?.connected ? "ok" : row ? "warn" : "neutral"} dot>{statusLabel}</Badge>
+                  </div>
+                  <p className="mt-1 text-ink">
+                    <span className="text-muted">{state?.connected ? "Connected address:" : "Previous address:"}</span>{" "}
+                    {row?.address || "Not set"}
+                  </p>
+                  <p className="mt-1 text-[11px] text-muted">
+                    Last successful sync: {row?.lastSuccessAt ? timeAgo(row.lastSuccessAt, tz) : "never"}.
+                    {row?.lastSyncAt ? " Last attempt: " + formatDateTime(row.lastSyncAt, tz) : ""}
+                  </p>
+                  {row?.lastError ? <p className="mt-1 text-[11px] text-warn">{row.lastError}</p> : null}
+                  {row?.status === "CONNECTED" && !state?.connected ? (
+                    <p className="mt-1 text-[11px] text-warn">Reconnect Outlook to verify the mailbox address and restore access.</p>
+                  ) : null}
+                  {state?.connected ? (
+                    <p className="mt-1 text-[11px] text-muted">
+                      {state.sendingEnabled ? "Sending permission granted." : "Read access only. Sending permission is not granted."}
+                    </p>
+                  ) : null}
+                  <div className="mt-2 flex flex-wrap items-center gap-3">
+                    {outlookAvailable ? (
+                      <a className="text-xs font-medium text-ink underline underline-offset-2" href={connectHref}>
+                        {row ? "Reconnect" : "Connect"} {label} Outlook
+                      </a>
+                    ) : null}
+                    {outlookAvailable && row?.provider === "MICROSOFT365" && state?.connected && !state.sendingEnabled ? (
+                      <a
+                        className="text-xs font-medium text-ink underline underline-offset-2"
+                        href={connectHref + "&intent=send&login_hint=" + encodeURIComponent(row.address)}
+                      >
+                        Enable {label} sending
+                      </a>
+                    ) : null}
+                    {row && row.status !== "DISCONNECTED" ? (
+                      <form action={disconnectMailboxConnectionAction}>
+                        <input type="hidden" name="role" value={role} />
+                        <Button size="sm" type="submit">Disconnect {label} mailbox</Button>
+                      </form>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+            {!outlookAvailable ? (
+              <p className="text-warn">Outlook sign-in is unavailable until the platform administrator configures Microsoft 365.</p>
+            ) : null}
+            <p className="text-muted">
+              Connecting either role enables split mode. Connect both roles to run the full workflow.
+              A missing or disconnected role never falls back to another address.
+            </p>
+          </div>
+        </Card>
+
+        {splitMailboxes ? (
+          <div className="flex flex-wrap items-center gap-3 text-xs text-muted">
+            <span>Single-mailbox Outlook, Gmail, and Zoho settings are inactive in split mode.</span>
+            {Array.from(mailboxByRole.values()).some((state) => state.connected) ? (
+              <form action={syncEmailNowAction}>
+                <Button size="sm">Check split mailboxes now</Button>
+              </form>
+            ) : null}
+          </div>
+        ) : (
         <div className="grid gap-3 lg:grid-cols-2">
           {emailRows.map((row) => (
             <Card key={row.key} className="flex flex-col">
@@ -469,8 +570,9 @@ export default async function SettingsPage({
             </Card>
           ))}
         </div>
+        )}
 
-        {microsoftState.connected ? (
+        {!splitMailboxes && microsoftState.connected ? (
           <Card>
             <div className="flex items-start justify-between gap-3 border-b border-line px-4 py-3">
               <div>
@@ -626,10 +728,10 @@ export default async function SettingsPage({
             <CardHeader title="Company mailbox and sender" description="Supplier email is read and sent through this mailbox." />
             <div className="grid gap-2 px-4 py-3 text-xs text-soft sm:grid-cols-2">
               <p>
-                <span className="text-muted">Connected mailbox:</span> {connectedMailbox ?? "Not connected"}
+                <span className="text-muted">Connected mailbox:</span> {supplierMailboxName ?? "Not connected"}
               </p>
               <p>
-                <span className="text-muted">Mailbox address:</span> {connectedAccount ?? "Not known"}
+                <span className="text-muted">Mailbox address:</span> {supplierMailboxAddress ?? "Not known"}
               </p>
               <p>
                 <span className="text-muted">Supplier emails send from:</span> {supplierSendAddress ?? "Not set"}
@@ -647,11 +749,13 @@ export default async function SettingsPage({
             <CardHeader title="What still needs setup" description="Plain checks before the first supplier message." />
             <ul className="space-y-2 px-4 py-3 text-xs text-soft">
               <li className="flex items-start gap-2">
-                <Badge tone={connectedMailbox ? "ok" : "warn"}>{connectedMailbox ? "Done" : "Needed"}</Badge>
+                <Badge tone={supplierMailboxName ? "ok" : "warn"}>{supplierMailboxName ? "Done" : "Needed"}</Badge>
                 <span>
-                  {connectedMailbox
-                    ? `A company mailbox is connected (${connectedMailbox}).`
-                    : "Connect a company mailbox in Email intake above."}
+                  {supplierMailboxName
+                    ? "A supplier mailbox is connected (" + supplierMailboxName + ")."
+                    : splitMailboxes
+                      ? "Connect the Procurement mailbox in Email intake above."
+                      : "Connect a company mailbox in Email intake above."}
                 </span>
               </li>
               <li className="flex items-start gap-2">
@@ -659,7 +763,7 @@ export default async function SettingsPage({
                 <span>
                   {supplierSendAddress
                     ? `Supplier emails will show ${supplierSendAddress} as the sender.`
-                    : "Add the company email address in Company details, or set COMPANY_EMAIL_FROM."}
+                    : splitMailboxes ? "Connect Procurement to verify its sender address." : "Add the company email address in Company details, or set COMPANY_EMAIL_FROM."}
                 </span>
               </li>
               <li className="flex items-start gap-2">
@@ -667,8 +771,8 @@ export default async function SettingsPage({
                 <span>
                   {supplierSendingReady
                     ? "Supplier sending is ready. Each message still needs approval unless policy allows it."
-                    : connectedMailbox === "Microsoft 365"
-                      ? "Turn on email sending for Microsoft 365. Supplier messages can be prepared but not sent until then."
+                    : (splitMailboxes ? Boolean(procurement?.connected) : connectedMailbox === "Microsoft 365")
+                      ? "Enable sending for the connected mailbox. Supplier messages can be prepared but not sent until then."
                       : "Connect a mailbox above before supplier email can be sent."}
                 </span>
               </li>

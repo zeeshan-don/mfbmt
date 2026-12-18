@@ -210,6 +210,20 @@ export async function issueCustomerInvoice(input: IssueInvoiceInput): Promise<Is
         dueDate: created.dueDate?.toISOString() ?? null,
       },
     });
+    const workflowMode = await (await import("../commercial/approvalBinding")).commercialWorkflowMode(order.organizationId);
+    if (workflowMode === "OWNER_APPROVAL") {
+      const { bindInvoiceApproval } = await import("../commercial/sendFlow");
+      const bound = await bindInvoiceApproval(created.id);
+      if (bound.ok) {
+        await db.sourcingEvent.create({
+          data: {
+            enquiryId: order.enquiryId ?? null,
+            type: "customer_invoice.awaiting_approval",
+            payloadJson: JSON.stringify({ invoiceId: created.id, invoiceNumber: created.invoiceNumber, approvalId: bound.approvalId }),
+          },
+        }).catch(() => undefined);
+      }
+    }
     return { ok: true, invoiceId: created.id, invoiceNumber: created.invoiceNumber, total: toMoneyString(created.total), duplicate: false };
   } catch (error) {
     if (error instanceof OrderLockError) return { ok: false, error: error.message };

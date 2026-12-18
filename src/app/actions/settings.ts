@@ -28,6 +28,7 @@ import { BILLABLE_SERVICES, BILLING_UNITS } from "@/lib/sourcing/research/costs"
 import { saveProcurementAutomationPolicy } from "@/lib/procurement/automation";
 import crypto from "node:crypto";
 import { clearIntegration } from "@/lib/integrations/store";
+import { normalizeMailboxRole } from "@/lib/email/mailboxes";
 
 export async function processPreviewJobsAction() {
   if (env.VERCEL_ENV !== "preview") return;
@@ -688,4 +689,42 @@ export async function completeOnboardingAction() {
   });
   revalidateOrgPath(user.organizationId, "/onboarding");
   redirect("/onboarding");
+}
+
+
+export async function disconnectMailboxConnectionAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+  const role = normalizeMailboxRole(String(formData.get("role") ?? ""));
+  if (!role) redirect("/settings?error=invalid-mailbox#email");
+  const existing = await db.mailboxConnection.findFirst({
+    where: { role, organizationId: user.organizationId },
+    select: { id: true, address: true },
+  });
+  if (existing) {
+    // Keep the role binding so split mode cannot silently return to legacy mail.
+    // A reconnect must obtain fresh identity, consent, and cursors from Outlook.
+    await db.mailboxConnection.update({
+      where: { id: existing.id, organizationId: user.organizationId },
+      data: {
+        status: "DISCONNECTED",
+        configJson: "{}",
+        secretsJson: "{}",
+        lastSyncAt: null,
+        lastSuccessAt: null,
+        lastError: "Disconnected by owner. Polling and sending from this mailbox are blocked.",
+      },
+    });
+    await writeAudit({
+      actorId: user.id,
+      actorLabel: user.name,
+      action: "integration.mailbox_disconnected",
+      entityType: "MailboxConnection",
+      entityId: `${role}:${existing.address}`,
+      meta: { role, address: existing.address },
+    });
+  }
+  revalidateOrgPath(user.organizationId, "/settings");
+  revalidateOrgPath(user.organizationId, "/onboarding");
+  redirect("/settings?saved=mailbox-disconnected#email");
 }

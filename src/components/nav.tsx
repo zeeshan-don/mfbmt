@@ -28,7 +28,6 @@ import {
   Send,
   Settings,
   ShieldAlert,
-  Sparkles,
   UserRound,
   Users,
 } from "lucide-react";
@@ -50,6 +49,7 @@ const overview: NavEntry = { href: "/", label: "Overview", icon: LayoutDashboard
 
 const primaryItems: NavEntry[] = [
   { href: "/enquiries", label: "Enquiries", icon: Inbox, group: "primary" },
+  { href: "/approvals", label: "Approvals", icon: BadgeCheck, ownerOnly: true, group: "primary" },
   { href: "/orders", label: "Orders", icon: PackageCheck, group: "primary" },
   { href: "/inventory", label: "Inventory", icon: Boxes, group: "primary" },
   { href: "/suppliers", label: "Suppliers", icon: Building2, group: "primary" },
@@ -58,7 +58,6 @@ const primaryItems: NavEntry[] = [
 
 const secondaryItems: NavEntry[] = [
   { href: "/reports", label: "Reports", icon: BarChart3, ownerOnly: true, group: "secondary" },
-  { href: "/assistant", label: "Ask Argus", icon: Sparkles, group: "secondary" },
   { href: "/settings", label: "Settings", icon: Settings, ownerOnly: true, group: "secondary" },
 ];
 
@@ -70,7 +69,6 @@ const contextualItems: NavEntry[] = [
   { href: "/price-review", label: "Price review", icon: BarChart3, ownerOnly: true },
   { href: "/anti-commission", label: "Integrity checks", icon: ShieldAlert, ownerOnly: true },
   { href: "/suppliers/negotiations", label: "Negotiations", icon: Archive, ownerOnly: true },
-  { href: "/approvals", label: "Approvals & exceptions", icon: BadgeCheck, ownerOnly: true },
   { href: "/learning", label: "Learning", icon: Brain, ownerOnly: true },
   { href: "/activity", label: "Activity history", icon: Activity },
   { href: "/account", label: "Account", icon: UserRound },
@@ -115,20 +113,40 @@ function NavIcon({ icon: Icon, active }: { icon: NavItem["icon"]; active: boolea
   return <Icon size={16} aria-hidden className={active ? "text-accent" : "text-muted"} />;
 }
 
-function NavLinks({ navItems, current }: { navItems: NavEntry[]; current?: string }) {
+function NavLinks({
+  navItems,
+  current,
+  pendingApprovals = 0,
+}: {
+  navItems: NavEntry[];
+  current?: string;
+  pendingApprovals?: number;
+}) {
   return (
     <nav aria-label="Main" className="flex flex-col gap-0.5">
       {navItems.map((item) => {
         const active = item.href === current;
+        const showCount = item.href === "/approvals" && pendingApprovals > 0;
         return (
           <Link
             key={item.href}
             href={item.href}
             aria-current={active ? "page" : undefined}
+            aria-label={showCount ? `${item.label}, ${pendingApprovals} pending` : item.label}
             className="argus-nav-item argus-focus"
           >
             <NavIcon icon={item.icon} active={active} />
-            <span className="truncate">{item.label}</span>
+            <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
+              <span className="truncate">{item.label}</span>
+              {showCount ? (
+                <span
+                  data-testid="approvals-pending-count"
+                  className="rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[color:rgb(var(--gold-ink))] tabular"
+                >
+                  {pendingApprovals}
+                </span>
+              ) : null}
+            </span>
           </Link>
         );
       })}
@@ -144,11 +162,13 @@ export function AppSidebar({
   role,
   isDemo = false,
   platformAdmin = false,
+  pendingApprovals = 0,
 }: {
   orgName: string;
   role: string;
   isDemo?: boolean;
   platformAdmin?: boolean;
+  pendingApprovals?: number;
 }) {
   const pathname = usePathname();
   const navItems = visibleEntries(role, isDemo, platformAdmin);
@@ -223,18 +243,19 @@ export function AppSidebar({
                 aria-label={item.label}
                 aria-current={active ? "page" : undefined}
                 className={clsx(
-                  "grid h-9 w-9 place-items-center rounded-control transition-colors",
+                  "relative grid h-9 w-9 place-items-center rounded-control transition-colors",
                   active ? "bg-accent/10 text-accent" : "text-muted hover:bg-elevated hover:text-ink",
                 )}
               >
                 <item.icon size={16} aria-hidden />
+                {item.href === "/approvals" && pendingApprovals > 0 ? <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-accent" aria-hidden /> : null}
               </Link>
             );
           })}
         </nav>
       ) : (
         <div className="flex flex-1 flex-col gap-5 overflow-y-auto">
-          <NavLinks navItems={primary} current={current} />
+          <NavLinks navItems={primary} current={current} pendingApprovals={pendingApprovals} />
           <details className="group">
             <summary className="cursor-pointer list-none px-1.5 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-muted hover:text-soft">
               {currentLabel === "Menu" ? "More" : "More · " + currentLabel}
@@ -251,7 +272,7 @@ export function AppSidebar({
 }
 
 /** Mobile top menu. Opens an accessible sheet with the full business navigation. */
-export function MobileNav({ role, isDemo = false, platformAdmin = false }: { role: string; isDemo?: boolean; platformAdmin?: boolean }) {
+export function MobileNav({ role, isDemo = false, platformAdmin = false, pendingApprovals = 0 }: { role: string; isDemo?: boolean; platformAdmin?: boolean; pendingApprovals?: number }) {
   const pathname = usePathname();
   const navItems = visibleEntries(role, isDemo, platformAdmin);
   const current = activeItem(pathname)?.href;
@@ -311,7 +332,14 @@ export function MobileNav({ role, isDemo = false, platformAdmin = false }: { rol
                     className="argus-nav-item argus-focus"
                   >
                     <item.icon size={16} aria-hidden className={active ? "text-accent" : "text-muted"} />
-                    <span className="truncate">{item.label}</span>
+                    <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                      <span className="truncate">{item.label}</span>
+                      {item.href === "/approvals" && pendingApprovals > 0 ? (
+                        <span className="rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[color:rgb(var(--gold-ink))] tabular">
+                          {pendingApprovals}
+                        </span>
+                      ) : null}
+                    </span>
                   </Link>
                 );
               })}
@@ -330,7 +358,7 @@ export function MobileTabBar({ role: _role }: { role: string }) {
     { href: "/", label: "Home", icon: LayoutDashboard },
     { href: "/enquiries", label: "Enquiries", icon: Inbox },
     { href: "/orders", label: "Orders", icon: PackageCheck },
-    { href: "/assistant", label: "Ask Argus", icon: Sparkles },
+    { href: "/activity", label: "Activity", icon: Activity },
   ];
   const isActive = (href: string) =>
     href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(`${href}/`);

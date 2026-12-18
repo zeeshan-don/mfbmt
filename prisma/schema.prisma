@@ -164,6 +164,14 @@ model Organization {
   sourcingBaselines          SourcingBaseline[]
   sourcingDigests            SourcingDigest[]
   sourcingEvents             SourcingEvent[]
+  sourcingRounds             SourcingRound[]
+  sourcingDemands            SourcingDemand[]
+  sourcingBatches            SourcingBatch[]
+  sourcingBatchLines         SourcingBatchLine[]
+  sourcingBatchAllocations   SourcingBatchLineAllocation[]
+  supplierPriceHistory       SupplierPriceHistory[]
+  supervisorChecks           SupervisorCheck[]
+  mailboxConnections         MailboxConnection[]
 
   @@index([status])
 }
@@ -447,6 +455,8 @@ model SupplierEmailReply {
   matchingStatus    String         @default("UNMATCHED") // MATCHED | NEEDS_REVIEW | UNMATCHED | DUPLICATE
   reviewStatus      String         @default("PENDING") // PENDING | REVIEWED | DISMISSED
   correlationJson   String         @default("{}")
+  mailboxRole       String?
+  mailboxAddress    String?
   receivedAt        DateTime       @default(now())
   processedAt       DateTime?
   createdAt         DateTime       @default(now())
@@ -457,6 +467,34 @@ model SupplierEmailReply {
   @@index([supplierQuoteId])
   @@index([supplierId])
   @@index([purchaseOrderId])
+}
+
+/// Tenant-scoped mailbox connection. When both SALES and PROCUREMENT rows
+/// exist for an organization, mailbox traffic and sends are split by role.
+/// Organizations without mailbox rows keep the legacy single-mailbox flow.
+model MailboxConnection {
+  id             String       @id @default(cuid())
+  organizationId String       @default("__unset__")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  /// SALES | PROCUREMENT
+  role           String
+  /// MICROSOFT365 | GMAIL | ZOHO_MAIL
+  provider       String       @default("MICROSOFT365")
+  /// The actual connected address reported by the provider identity endpoint.
+  address        String
+  displayName    String?
+  /// CONNECTED | DISCONNECTED | NEEDS_ATTENTION
+  status         String       @default("DISCONNECTED")
+  configJson     String       @default("{}") @db.Text
+  secretsJson    String       @default("{}") @db.Text
+  lastError      String?
+  lastSyncAt     DateTime?
+  lastSuccessAt  DateTime?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @default(now()) @updatedAt
+
+  @@unique([organizationId, role])
+  @@index([organizationId, address])
 }
 
 /// One-time, high-entropy owner invitation. Only the SHA-256 hash is stored; the
@@ -1369,6 +1407,16 @@ model Approval {
   reason         String?
   riskNotes      String?
   payloadJson    String       @default("{}")
+  /// Owner approval is bound to the exact commercial content at approval time.
+  contentHash    String?
+  boundRecipient String?
+  boundSender    String?
+  boundMailboxRole String?
+  documentVersion String?
+  category       String?
+  expiresAt      DateTime?
+  invalidatedAt  DateTime?
+  invalidatedReason String?
   createdAt      DateTime     @default(now())
   decidedAt      DateTime?
 
@@ -2008,6 +2056,8 @@ model CustomerAcceptanceReview {
   /// Structured tables read from the rich customer email body.
   bodyTablesJson    String?
   attachmentsJson   String            @default("[]")
+  mailboxRole       String?
+  mailboxAddress    String?
   extractionJson    String            @default("{}")
   comparisonJson    String            @default("{}")
   customerPoNumber  String?
@@ -2147,8 +2197,9 @@ model PurchaseOrder {
   sentChannel          String?
   sentTo               String?
   providerMessageId    String?
-    sentSubject           String?
+  sentSubject           String?
   sentDocumentJson      String?
+  pdfPath              String?
   /// Opaque reference embedded in the outgoing PO subject, used to correlate a
   /// supplier reply with this exact purchase order.
   correlationToken      String?                   @unique
@@ -2368,6 +2419,10 @@ model CustomerInvoice {
   amountPaid     Decimal               @default(0) @db.Decimal(18, 4)
   deliveryId     String?
   notes          String?
+  pdfPath        String?
+  sentAt         DateTime?
+  sentTo         String?
+  providerMessageId String?
   issuedById     String?
   issuedAt       DateTime              @default(now())
   createdAt      DateTime              @default(now())
@@ -2869,6 +2924,20 @@ model SourcingPolicy {
   markupPct                 Float        @default(15)
   marginFloorPct            Float        @default(0)
   escalationJson            String       @default("{}") @db.Text
+  /// LEGACY_ENQUIRY keeps the historical per-enquiry dispatch path.
+  /// COMPANY_ROUNDS dispatches only consolidated organization-wide rounds.
+  sourcingMode              String       @default("LEGACY_ENQUIRY")
+  /// LEGACY_STANDING keeps historical standing-permission automation.
+  /// OWNER_APPROVAL requires explicit owner approval for customer quotations,
+  /// supplier purchase commitments and customer invoices.
+  commercialWorkflow        String       @default("LEGACY_STANDING")
+  businessTimezone          String       @default("Asia/Dubai")
+  roundTimesJson            String       @default("[\"10:00\",\"13:00\",\"16:00\",\"18:00\"]")
+  businessDaysJson          String       @default("[1,2,3,4,5]")
+  holidaysJson              String       @default("[]")
+  maxWaitHours              Int          @default(24)
+  maxLinesPerRound          Int          @default(2000)
+  batchAttachmentThreshold  Int          @default(25)
   pausedAt                  DateTime?
   pausedBy                  String?
   updatedById               String?
@@ -2997,12 +3066,16 @@ model SourcingMessage {
   subject           String?
   body              String       @default("") @db.Text
   attachmentsJson   String       @default("[]") @db.Text
+  attachmentStorageJson String    @default("[]") @db.Text
+  batchId           String?
   outboundMessageId String?
   providerMessageId String?
   providerThreadId  String?
   error             String?
   policyVersion     Int?
   decisionJson      String       @default("{}") @db.Text
+  mailboxRole       String?
+  senderAddress     String?
   sentAt            DateTime?
   receivedAt        DateTime?
   createdAt         DateTime     @default(now())
@@ -3011,6 +3084,7 @@ model SourcingMessage {
   @@unique([organizationId, operationKey])
   @@index([organizationId, enquiryId, kind])
   @@index([threadId])
+  @@index([organizationId, batchId])
 }
 
 model SourcingOfferVersion {
@@ -3048,6 +3122,11 @@ model SourcingOfferVersion {
   eligible                    Boolean      @default(false)
   exclusionReason             String?
   sourceReplyId               String?
+  batchId                     String?
+  batchLineId                 String?
+  negotiationRound            Int          @default(0)
+  offeredCertificates         String?
+  offeredWarranty             String?
   supplierQuoteId             String?
   supplierQuoteItemId         String?
   supplierOfferId             String?
@@ -3080,6 +3159,8 @@ model SourcingAllocationPlan {
   realizedSavings      Decimal      @default(0) @db.Decimal(18, 4)
   coverageJson         String       @default("{}") @db.Text
   exclusionsJson       String       @default("[]") @db.Text
+  /// Owner-pinned offer overrides: { enquiryItemId: offerVersionId }.
+  overridesJson        String       @default("{}") @db.Text
   linesJson            String       @default("[]") @db.Text
   suppliersJson        String       @default("[]") @db.Text
   solverJson           String       @default("{}") @db.Text
@@ -3165,4 +3246,209 @@ model SourcingEvent {
   createdAt      DateTime     @default(now())
 
   @@index([organizationId, enquiryId, createdAt])
+}
+
+// ── Company-wide sourcing, consolidation, price memory and supervision ──────
+
+/// One durable organization-wide sourcing round. roundKey is the stable
+/// business-timezone slot identity (for example 2026-12-18T13:00). A unique
+/// (organizationId, roundKey) constraint guarantees a slot runs once even when
+/// workers overlap or recover after downtime.
+model SourcingRound {
+  id             String       @id @default(cuid())
+  organizationId String       @default("__unset__")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  roundKey       String
+  scheduledFor   DateTime
+  cutoffAt       DateTime
+  timezone       String       @default("Asia/Dubai")
+  /// OPEN | PROCESSING | DISPATCHED | CLOSED | FAILED
+  status         String       @default("OPEN")
+  recovered      Boolean      @default(false)
+  leaseToken     String?
+  leaseExpiresAt DateTime?
+  startedAt      DateTime?
+  completedAt    DateTime?
+  statsJson      String       @default("{}") @db.Text
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @default(now()) @updatedAt
+  demands        SourcingDemand[]
+  batches        SourcingBatch[]
+
+  @@unique([organizationId, roundKey])
+  @@index([organizationId, status, scheduledFor])
+}
+
+/// Consolidated demand for one original customer enquiry line. Original
+/// descriptions and quantities are preserved; canonicalKey controls merging.
+model SourcingDemand {
+  id                 String       @id @default(cuid())
+  organizationId     String       @default("__unset__")
+  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryId          String
+  enquiryItemId      String
+  canonicalKey       String
+  normalizedSpecJson String       @default("{}") @db.Text
+  description        String
+  quantity           Float
+  unit               String       @default("pcs")
+  deliveryLocation   String?
+  deadlineAt         DateTime?
+  urgency            String       @default("NORMAL")
+  stockQty           Float        @default(0)
+  reservedQty        Float        @default(0)
+  toSource           Float        @default(0)
+  /// ESTIMATED | RESERVED | CONFIRMED | BATCHED | QUOTED | ORDERED | UNRESOLVED | CLOSED
+  status             String       @default("ESTIMATED")
+  roundId            String?
+  round              SourcingRound? @relation(fields: [roundId], references: [id], onDelete: SetNull)
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @default(now()) @updatedAt
+  allocations        SourcingBatchLineAllocation[]
+
+  @@unique([organizationId, enquiryItemId])
+  @@index([organizationId, canonicalKey, status])
+  @@index([organizationId, enquiryId])
+  @@index([roundId])
+}
+
+/// One consolidated initial RFQ per supplier and round. operationKey is unique
+/// per organization so retries and concurrent workers never duplicate outreach.
+model SourcingBatch {
+  id               String       @id @default(cuid())
+  organizationId   String       @default("__unset__")
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  roundId          String?
+  round            SourcingRound? @relation(fields: [roundId], references: [id], onDelete: SetNull)
+  supplierId       String
+  supplierName     String
+  supplierEmail    String
+  correlationToken String       @unique
+  threadId         String?
+  /// DRAFT | QUEUED | SENT | RESPONDING | CLOSED | CANCELLED
+  status           String       @default("DRAFT")
+  operationKey     String
+  lineCount        Int          @default(0)
+  sentAt           DateTime?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @default(now()) @updatedAt
+  lines            SourcingBatchLine[]
+
+  @@unique([organizationId, operationKey])
+  @@index([organizationId, supplierId, status])
+  @@index([organizationId, roundId])
+}
+
+/// One identifiable product line inside a supplier RFQ. lineRef is a stable
+/// opaque identifier that never reveals customer identity or internal data.
+model SourcingBatchLine {
+  id                String       @id @default(cuid())
+  organizationId    String       @default("__unset__")
+  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  batchId           String
+  batch             SourcingBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  lineNo            Int
+  lineRef           String
+  canonicalKey      String
+  description       String
+  specsJson         String       @default("{}") @db.Text
+  quantity          Float
+  unit              String       @default("pcs")
+  requestedTiersJson String      @default("[]") @db.Text
+  /// OPEN | QUOTED | DECLINED | PARTIAL
+  status            String       @default("OPEN")
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @default(now()) @updatedAt
+  allocations       SourcingBatchLineAllocation[]
+
+  @@unique([batchId, lineNo])
+  @@unique([batchId, lineRef])
+  @@index([organizationId, canonicalKey])
+}
+
+/// Many-to-many mapping from a supplier RFQ line back to every original
+/// customer demand line it consolidates.
+model SourcingBatchLineAllocation {
+  id             String       @id @default(cuid())
+  organizationId String       @default("__unset__")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  batchLineId    String
+  batchLine      SourcingBatchLine @relation(fields: [batchLineId], references: [id], onDelete: Cascade)
+  demandId       String
+  demand         SourcingDemand @relation(fields: [demandId], references: [id], onDelete: Cascade)
+  enquiryId      String
+  enquiryItemId  String
+  quantity       Float
+  unit           String       @default("pcs")
+  createdAt      DateTime     @default(now())
+
+  @@unique([batchLineId, demandId])
+  @@index([organizationId, demandId])
+  @@index([organizationId, enquiryId])
+}
+
+/// Permanent product-specific purchasing history and supplier performance.
+model SupplierPriceHistory {
+  id                     String       @id @default(cuid())
+  organizationId         String       @default("__unset__")
+  organization           Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  canonicalKey           String
+  description            String
+  specsJson              String       @default("{}") @db.Text
+  supplierId             String?
+  supplierName           String
+  contactEmail           String?
+  sourceOfferVersionId   String?
+  purchaseOrderId        String?
+  batchId                String?
+  batchLineId            String?
+  enquiryId              String?
+  enquiryItemId          String?
+  originalPrice          Decimal?     @db.Decimal(18, 4)
+  revisedPrice           Decimal?     @db.Decimal(18, 4)
+  finalQuotedPrice       Decimal?     @db.Decimal(18, 4)
+  approvedPurchasePrice  Decimal?     @db.Decimal(18, 4)
+  actualPurchasedPrice   Decimal?     @db.Decimal(18, 4)
+  quantity               Float?
+  priceTierQty           Float?
+  moq                    Float?
+  currency               String?
+  fxEvidenceJson         String       @default("{}") @db.Text
+  freightPerShipment     Decimal?     @db.Decimal(18, 4)
+  landedCost             Decimal?     @db.Decimal(18, 4)
+  taxTreatment           String?
+  quotedAt               DateTime?
+  expiresAt              DateTime?
+  promisedDeliveryDate   DateTime?
+  actualDeliveryDate     DateTime?
+  qualityStatus          String       @default("PENDING")
+  returnsCount           Int          @default(0)
+  discrepancyNote        String?
+  evidenceJson           String       @default("{}") @db.Text
+  createdAt              DateTime     @default(now())
+  updatedAt              DateTime     @default(now()) @updatedAt
+
+  @@index([organizationId, canonicalKey, quotedAt])
+  @@index([organizationId, supplierId, quotedAt])
+}
+
+/// Persistent ARGUS supervisor record. Every significant transition records
+/// its inputs, outputs, evidence, decision and failure state.
+model SupervisorCheck {
+  id             String       @id @default(cuid())
+  organizationId String       @default("__unset__")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  subjectType    String
+  subjectId      String
+  checkType      String
+  /// PASS | WARN | FAIL
+  status         String
+  inputsJson     String       @default("{}") @db.Text
+  outputJson     String       @default("{}") @db.Text
+  evidenceJson   String       @default("{}") @db.Text
+  decision       String?
+  createdAt      DateTime     @default(now())
+
+  @@index([organizationId, subjectType, subjectId, createdAt])
+  @@index([organizationId, checkType, status, createdAt])
 }

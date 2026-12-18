@@ -3,7 +3,7 @@ import { db, rawDb } from "../db";
 import { requireTenantId } from "../tenant";
 import { parseJson, stringifyJson } from "../json";
 import { sourcingNow } from "./clock";
-import { getSourcingPolicy, outreachPermission, followUpPermission, negotiationPermission, type SourcingPolicyRecord } from "./policy";
+import { getSourcingPolicy, outreachPermission, followUpPermission, negotiationPermission, isCompanyRoundMode, type SourcingPolicyRecord } from "./policy";
 import { discoverEnquiryLines, ensureDiscoveryRecords } from "./discovery";
 import {
   createOrUpdateCollectionPlan,
@@ -21,6 +21,8 @@ import {
   resolveAutomationActorId,
 } from "./resale";
 import { deliverThroughTransport } from "./transport";
+import { mailboxRoleForOutboundKind, mailboxSenderForRole } from "../email/mailboxes";
+import { runCompanySourcingTick } from "./rounds";
 
 export type UnattendedRunSummary = {
   policyMode: true;
@@ -268,6 +270,36 @@ export async function runUnattendedForEnquiry(
   };
 
   // 2. Planning window, freeze and grouped RFQ dispatch.
+  // Company-wide scheduled rounds replace per-enquiry RFQ dispatch. Discovery
+  // and verified customer acceptance processing continue between rounds.
+  if (isCompanyRoundMode(policy)) {
+    const quotations = await db.customerQuotation.findMany({
+      where: { enquiryId },
+      select: { id: true },
+    });
+    const reviews = await db.customerAcceptanceReview.findMany({
+      where: { quotationId: { in: quotations.map((row) => row.id) }, status: "PENDING" },
+      orderBy: { createdAt: "asc" },
+    });
+    if (reviews.length > 0 && actorId) {
+      const allPos: NonNullable<UnattendedRunSummary["purchaseOrders"]> = [];
+      for (const review of reviews) {
+        const processed = await processAcceptanceReviewUnattended({ reviewId: review.id, actorId, actorLabel });
+        summary.acceptanceReviewsProcessed.push({
+          reviewId: review.id,
+          ok: processed.ok,
+          reason: processed.reason,
+          salesOrderId: processed.salesOrderId,
+        });
+        if (processed.purchaseOrders) allPos.push(...processed.purchaseOrders);
+      }
+      if (allPos.length > 0) {
+        const unique = new Map(allPos.map((po) => [po.id, po]));
+        summary.purchaseOrders = [...unique.values()].sort((a, b) => a.poNumber.localeCompare(b.poNumber));
+      }
+    }
+    return summary;
+  }
   const latestPlan = await db.sourcingOutreachPlan.findFirst({
     where: { enquiryId },
     orderBy: { version: "desc" },
@@ -494,9 +526,14 @@ export async function runUnattendedTick(): Promise<{
   enquiries: number;
   summaries: Array<{ enquiryId: string; allocationStatus: string | null; blockedReason?: string }>;
   digest: { id: string; status: string; localDate: string; created: boolean } | null;
+  companyRound?: unknown;
 }> {
   const policy = await getSourcingPolicy();
   if (!policy) return { enquiries: 0, summaries: [], digest: null };
+  let companyRound: unknown = null;
+  if (isCompanyRoundMode(policy)) {
+    companyRound = await runCompanySourcingTick();
+  }
   const enquiryIds = new Set<string>();
   const [discovery, plans, threads, events] = await Promise.all([
     db.sourcingDiscoveryLine.findMany({ select: { enquiryId: true } }),
@@ -538,6 +575,7 @@ export async function runUnattendedTick(): Promise<{
     enquiries: summaries.length,
     summaries,
     digest: digest ? { id: digest.id, status: digest.status, localDate: digest.localDate, created: digest.created } : null,
+    ...(companyRound ? { companyRound } : {}),
   };
 }
 
@@ -667,11 +705,14 @@ export async function sendDailyDigestIfDue(options: { force?: boolean } = {}): P
   }
   let outcome;
   try {
+    const digestRole = mailboxRoleForOutboundKind("NOTIFICATION");
     outcome = await deliverThroughTransport({
       to: recipient,
       subject,
       text: body,
       kind: "NOTIFICATION",
+      mailboxRole: digestRole,
+      from: await mailboxSenderForRole(digestRole),
     });
   } catch (error) {
     outcome = { outcome: "UNKNOWN" as const, error: error instanceof Error ? error.message : "Digest transport failed." };

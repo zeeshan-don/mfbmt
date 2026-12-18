@@ -7,6 +7,14 @@ const MAX_BYTES = 400_000;
 const MAX_REDIRECTS = 3;
 const robotsCache = new Map<string, { disallow: string[]; allowed: boolean }>();
 
+// Test seam for controlled HTTP fixtures. Production never sets this; the real
+// network fetch, robots and URL-safety checks stay the default path.
+type PublicPageFetcher = typeof fetchPublicPage;
+let pageFetcherOverride: PublicPageFetcher | null = null;
+export function setPublicPageFetcherForTests(fetcher: PublicPageFetcher | null): void {
+  pageFetcherOverride = fetcher;
+}
+
 function ipv4IsPrivate(ip: string): boolean {
   const parts = ip.split(".").map(Number);
   if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true;
@@ -276,6 +284,7 @@ export async function fetchPublicPage(raw: string): Promise<
   | { ok: true; text: string; html: string; status: "OK"; finalUrl: string; links: string[] }
   | FetchFailure
 > {
+  if (pageFetcherOverride) return pageFetcherOverride(raw);
   let current = raw;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     if (!isSafePublicUrl(current)) return { ok: false, text: "", status: "FAILED", note: "URL is not allowed." };

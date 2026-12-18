@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import { db, rawDb } from "../db";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
@@ -13,6 +14,11 @@ import {
   type SolverPolicy,
   type SolverResult,
 } from "./solver";
+
+/** Owner pins require the same verified match accepted by purchase creation. */
+export function isVerifiedOfferSpecification(matchStatus: string | null | undefined): boolean {
+  return matchStatus === "EXACT" || matchStatus === "EQUIVALENT";
+}
 
 type LatestVersion = {
   id: string;
@@ -85,15 +91,19 @@ function planInputHash(input: {
     priceBasis: string;
   }>;
   initialOffers: Array<{ id: string; versionId: string; unitPrice: unknown; eligible: boolean }>;
+  overrides: Record<string, string>;
 }): string {
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
-async function loadFxRates(offers: Array<{ currency: string | null }>): Promise<Record<string, number>> {
+async function loadFxRates(
+  offers: Array<{ currency: string | null }>,
+  client: Pick<Prisma.TransactionClient, "exchangeRate"> = db,
+): Promise<Record<string, number>> {
   const currencies = [...new Set(offers.map((offer) => (offer.currency ?? "").toUpperCase()).filter((currency) => currency && currency !== "AED"))];
   const rates: Record<string, number> = { AED: 1 };
   for (const currency of currencies) {
-    const row = await db.exchangeRate.findFirst({
+    const row = await client.exchangeRate.findFirst({
       where: { base: currency, quote: "AED" },
       orderBy: { fetchedAt: "desc" },
     });
@@ -128,21 +138,54 @@ function mapSolverOffer(version: LatestVersion): SolverOffer {
   };
 }
 
-export async function computeAllocationCandidate(enquiryId: string): Promise<{
+export type AllocationPreview = {
+  feasible: boolean;
+  reason: string | null;
+  currency: string;
+  standardTotal: number | null;
+  fasterDeadline: string | null;
+  fasterTotal: number | null;
+  lines: Array<Record<string, unknown>>;
+  supplierTotals: Array<Record<string, unknown>>;
+  coverage: Record<string, unknown>;
+  exclusions: Array<Record<string, unknown>>;
+  overrides: Record<string, string>;
+  solver: Record<string, unknown>;
+};
+
+export type AllocationComputeOptions = {
+  /** Explicit owner-pinned offer overrides: { enquiryItemId: offerVersionId }. */
+  overrides?: Record<string, string>;
+  /** Throw instead of falling back when the pinned basket is infeasible. */
+  strict?: boolean;
+  /** Calculate a preview without writing or superseding any plan. */
+  preview?: boolean;
+  /** Ignore overrides stored on the latest plan (used for internal fallback). */
+  ignoreStoredOverrides?: boolean;
+  /** Caller-provided transaction for committing a pin and invalidating its approvals together. */
+  client?: Prisma.TransactionClient;
+};
+
+export async function computeAllocationCandidate(
+  enquiryId: string,
+  options: AllocationComputeOptions = {},
+): Promise<{
   plan: NonNullable<PlanRow>;
   summary: AllocationSummary;
+  preview?: AllocationPreview;
 }> {
+  const client = options.client ?? db;
   const policy = await getSourcingPolicy();
   if (!policy) throw new Error("Sourcing policy not found.");
   const now = sourcingNow();
-  const enquiry = await db.enquiry.findUnique({
+  const enquiry = await client.enquiry.findUnique({
     where: { id: enquiryId },
     include: {
       items: { where: { retiredAt: null }, orderBy: [{ lineNo: "asc" }, { id: "asc" }] },
     },
   });
   if (!enquiry) throw new Error("Enquiry not found.");
-  const discoveryRows = await db.sourcingDiscoveryLine.findMany({ where: { enquiryId } });
+  const discoveryRows = await client.sourcingDiscoveryLine.findMany({ where: { enquiryId } });
   const requiredDate = enquiry.deliveryDate
     ? new Date(Date.UTC(enquiry.deliveryDate.getUTCFullYear(), enquiry.deliveryDate.getUTCMonth(), enquiry.deliveryDate.getUTCDate(), 23, 59, 59))
     : null;
@@ -154,11 +197,48 @@ export async function computeAllocationCandidate(enquiryId: string): Promise<{
   const discoveryByItem = new Map(discoveryRows.map((row) => [row.enquiryItemId, row]));
 
   // Latest valid offer version per thread+item (and all versions for baseline).
-  const allVersionsRaw = await db.sourcingOfferVersion.findMany({
+  const allVersionsRaw = await client.sourcingOfferVersion.findMany({
     where: { enquiryId },
     orderBy: [{ enquiryItemId: "asc" }, { version: "desc" }],
   });
   const allVersions = allVersionsRaw as unknown as LatestVersion[];
+  const latestPlan = await client.sourcingAllocationPlan.findFirst({
+    where: { enquiryId },
+    orderBy: { version: "desc" },
+  });
+  // Owner overrides persist on the latest plan. Stored overrides are validated
+  // again on every replay; an expired or withdrawn pinned offer is invalidated
+  // and falls back to a fresh unpinned draft. Explicit selections fail loudly.
+  const storedOverrides = options.ignoreStoredOverrides
+    ? {}
+    : parseJson<Record<string, string>>(latestPlan?.overridesJson ?? "{}", {});
+  const effectiveOverrides: Record<string, string> =
+    options.overrides !== undefined ? { ...options.overrides } : { ...storedOverrides };
+  const allVersionById = new Map(allVersions.map((version) => [version.id, version]));
+  const droppedOverrides: Array<{ enquiryItemId: string; offerVersionId: string; reason: string }> = [];
+  for (const [itemId, offerVersionId] of Object.entries({ ...effectiveOverrides })) {
+    const version = allVersionById.get(offerVersionId);
+    const reason = !version
+      ? "Offer version was not found."
+      : version.enquiryItemId !== itemId
+        ? "Offer version belongs to a different line."
+        : version.status !== "VALID"
+          ? "Offer version is no longer valid."
+          : !version.eligible
+            ? version.exclusionReason ?? "Offer version is not eligible."
+            : !isVerifiedOfferSpecification(version.matchStatus)
+              ? "Offer version does not have a verified specification match."
+              : version.validityDate && version.validityDate.getTime() < now.getTime()
+                ? "Offer version has expired."
+                : null;
+    if (reason) {
+      if (options.overrides !== undefined) {
+        throw new Error(`Selected offer for line cannot be used: ${reason}`);
+      }
+      droppedOverrides.push({ enquiryItemId: itemId, offerVersionId, reason });
+      delete effectiveOverrides[itemId];
+    }
+  }
   const latestValidByThreadItem = new Map<string, LatestVersion>();
   const initialByThreadItem = new Map<string, LatestVersion>();
   const declinedThreadsByItem = new Map<string, Set<string>>();
@@ -240,7 +320,7 @@ export async function computeAllocationCandidate(enquiryId: string): Promise<{
   const coveredSolverLines = solverLines.filter((line) => sourcingLineIds.has(line.enquiryItemId));
   const eligibleCurrentOffers = currentOffers.filter((offer) => sourcingLineIds.has(offer.enquiryItemId));
 
-  const fxRates = await loadFxRates(currentOffers);
+  const fxRates = await loadFxRates(currentOffers, client);
   const solverPolicy: SolverPolicy = {
     currency: "AED",
     requiredDate,
@@ -249,6 +329,7 @@ export async function computeAllocationCandidate(enquiryId: string): Promise<{
     shipmentFreightMinor: 0,
     fxRates,
     maxNodes: 200_000,
+    requiredOfferByLine: Object.keys(effectiveOverrides).length > 0 ? effectiveOverrides : undefined,
   };
 
   const standardRaw = solveDeliveredBasket({
@@ -286,6 +367,19 @@ export async function computeAllocationCandidate(enquiryId: string): Promise<{
   const standard = standardRaw as SolverResult;
   const faster = fasterRaw as SolverResult | null;
   const initial = initialRaw as SolverResult;
+
+  if (!standard.feasible && Object.keys(effectiveOverrides).length > 0) {
+    const pinnedReasons = standard.uncoveredLines
+      .map((entry) => `${entry.enquiryItemId}: ${entry.reason}`)
+      .join("; ");
+    const reason = pinnedReasons || "The selected offer makes the basket infeasible.";
+    if (options.overrides !== undefined || options.strict) {
+      throw new Error(`The selected offer cannot be applied. ${reason}`);
+    }
+    if (!options.ignoreStoredOverrides) {
+      return computeAllocationCandidate(enquiryId, { ...options, ignoreStoredOverrides: true });
+    }
+  }
 
   const standardTotal = standard.feasible ? fromMinor(standard.totalMinor) : null;
   const fasterTotal = faster && faster.feasible ? fromMinor(faster.totalMinor) : null;
@@ -492,12 +586,84 @@ export async function computeAllocationCandidate(enquiryId: string): Promise<{
     initialOffers: [...initialByThreadItem.values()]
       .map((version) => ({ id: `${version.threadId}:${version.enquiryItemId}`, versionId: version.id, unitPrice: version.unitPrice == null ? null : String(version.unitPrice), eligible: version.eligible }))
       .sort((a, b) => a.id.localeCompare(b.id)),
+    overrides: Object.fromEntries(Object.entries(effectiveOverrides).sort(([a], [b]) => a.localeCompare(b))),
   });
 
-  const latestPlan = await db.sourcingAllocationPlan.findFirst({
-    where: { enquiryId },
-    orderBy: { version: "desc" },
-  });
+  const previewReason = standard.feasible
+    ? null
+    : standard.uncoveredLines.map((entry) => entry.reason).join("; ") || "The basket is infeasible.";
+  const solverSnapshot = {
+    standard: {
+      status: standard.status,
+      total: standardTotal,
+      nodes: standard.nodes,
+      tieBreak: standard.tieBreak,
+      uncoveredLines: standard.uncoveredLines,
+      lines: standard.feasible ? standard.lines : [],
+      supplierTotals: standard.feasible ? standard.supplierTotals : [],
+    },
+    faster: faster
+      ? {
+          status: faster.status,
+          total: fasterTotal,
+          nodes: faster.nodes,
+          tieBreak: faster.tieBreak,
+          uncoveredLines: faster.uncoveredLines,
+          lines: faster.feasible ? faster.lines : [],
+          supplierTotals: faster.feasible ? faster.supplierTotals : [],
+        }
+      : null,
+    firstComparable: {
+      status: initial.status,
+      total: firstComparableTotal,
+      nodes: initial.nodes,
+      tieBreak: initial.tieBreak,
+    },
+    fxRates,
+    futureDeadline: fasterDeadline?.toISOString() ?? null,
+    clock: now.toISOString(),
+    overrides: effectiveOverrides,
+    droppedOverrides,
+  };
+  if (options.preview) {
+    const preview: AllocationPreview = {
+      feasible: standard.feasible,
+      reason: previewReason,
+      currency: "AED",
+      standardTotal,
+      fasterDeadline: fasterDeadline?.toISOString() ?? null,
+      fasterTotal,
+      lines: allocationLines as unknown as Array<Record<string, unknown>>,
+      supplierTotals: standard.feasible ? (standard.supplierTotals as unknown as Array<Record<string, unknown>>) : [],
+      coverage: coverage as unknown as Record<string, unknown>,
+      exclusions,
+      overrides: effectiveOverrides,
+      solver: solverSnapshot,
+    };
+    const syntheticPlan = (latestPlan ?? ({ id: "preview", organizationId: enquiry.organizationId } as unknown as NonNullable<PlanRow>));
+    return {
+      plan: syntheticPlan,
+      summary: {
+        planId: latestPlan?.id ?? "preview",
+        version: (latestPlan?.version ?? 0) + 1,
+        status: "PREVIEW",
+        currency: "AED",
+        standardTotal,
+        fasterDeadline: fasterDeadline?.toISOString() ?? null,
+        fasterTotal,
+        firstComparableTotal,
+        quotedReduction,
+        realizedSavings: 0,
+        coverage: coverage as unknown as Record<string, unknown>,
+        supplierTotals: preview.supplierTotals,
+        solverStatus: standard.status,
+        nodes: standard.nodes,
+        tieBreak: standard.tieBreak,
+        inputHash: hash,
+      },
+      preview,
+    };
+  }
   if (latestPlan && latestPlan.inputHash === hash && latestPlan.status === "RELEASED") {
     return { plan: latestPlan, summary: summarizePlan(latestPlan) };
   }
@@ -509,16 +675,16 @@ export async function computeAllocationCandidate(enquiryId: string): Promise<{
   if (latestPlan?.status === "RELEASED") {
     // A released plan whose inputs changed is invalidated and requires a new
     // owner release. Release its stock reservations so they do not leak.
-    await invalidatePlan(latestPlan.id, "Inputs changed after release (reply, stock, or policy change).");
+    await invalidatePlan(latestPlan.id, "Inputs changed after release (reply, stock, or policy change).", options.client);
   } else if (latestPlan?.status === "CANDIDATE") {
-    await db.sourcingAllocationPlan.update({
+    await client.sourcingAllocationPlan.update({
       where: { id: latestPlan.id },
       data: { status: "SUPERSEDED" },
     });
   }
 
   const version = (latestPlan?.version ?? 0) + 1;
-  const plan = await db.sourcingAllocationPlan.create({
+  const plan = await client.sourcingAllocationPlan.create({
     data: {
       enquiryId,
       version,
@@ -535,36 +701,10 @@ export async function computeAllocationCandidate(enquiryId: string): Promise<{
       realizedSavings: 0,
       coverageJson: stringifyJson(coverage),
       exclusionsJson: stringifyJson(exclusions),
+      overridesJson: stringifyJson(effectiveOverrides),
       linesJson: stringifyJson(allocationLines),
       suppliersJson: stringifyJson(standard.feasible ? standard.supplierTotals : []),
-      solverJson: stringifyJson({
-        standard: {
-          status: standard.status,
-          total: standardTotal,
-          nodes: standard.nodes,
-          tieBreak: standard.tieBreak,
-          uncoveredLines: standard.uncoveredLines,
-        },
-        faster: faster
-          ? {
-              status: faster.status,
-              total: fasterTotal,
-              nodes: faster.nodes,
-              tieBreak: faster.tieBreak,
-              uncoveredLines: faster.uncoveredLines,
-              lines: faster.feasible ? faster.lines : [],
-            }
-          : null,
-        firstComparable: {
-          status: initial.status,
-          total: firstComparableTotal,
-          nodes: initial.nodes,
-          tieBreak: initial.tieBreak,
-        },
-        fxRates,
-        futureDeadline: fasterDeadline?.toISOString() ?? null,
-        clock: now.toISOString(),
-      }),
+      solverJson: stringifyJson(solverSnapshot),
       inputHash: hash,
       supersedesId: latestPlan?.id ?? null,
       lines: {
@@ -590,7 +730,7 @@ export async function computeAllocationCandidate(enquiryId: string): Promise<{
     },
   });
   if (firstComparableTotal != null) {
-    await db.sourcingBaseline.create({
+    await client.sourcingBaseline.create({
       data: {
         enquiryId,
         kind: "FIRST_COMPARABLE",
@@ -605,7 +745,7 @@ export async function computeAllocationCandidate(enquiryId: string): Promise<{
       },
     });
   }
-  await db.sourcingEvent.create({
+  await client.sourcingEvent.create({
     data: {
       enquiryId,
       type: "allocation.computed",
@@ -649,36 +789,42 @@ function summarizePlan(plan: NonNullable<PlanRow>): AllocationSummary {
   };
 }
 
-export async function invalidatePlan(planId: string, reason: string): Promise<void> {
-  const plan = await db.sourcingAllocationPlan.findUnique({ where: { id: planId } });
+export async function invalidatePlan(
+  planId: string,
+  reason: string,
+  client?: Prisma.TransactionClient,
+): Promise<void> {
+  if (!client) {
+    await db.$transaction((tx) => invalidatePlan(planId, reason, tx));
+    return;
+  }
+  const plan = await client.sourcingAllocationPlan.findUnique({ where: { id: planId } });
   if (!plan) return;
-  if (!["RELEASED", "CANDIDATE"].includes(plan.status)) return;
-  await db.sourcingAllocationPlan.update({
-    where: { id: planId },
+  const changed = await client.sourcingAllocationPlan.updateMany({
+    where: { id: planId, status: { in: ["RELEASED", "CANDIDATE"] } },
     data: { status: "INVALIDATED", invalidatedAt: sourcingNow(), invalidatedReason: reason },
   });
-  // Release any ACTIVE stock reservations created for this plan.
-  const reservations = await rawDb.stockReservation.findMany({
+  if (!changed.count) return;
+  const reservations = await client.stockReservation.findMany({
     where: { organizationId: plan.organizationId, idempotencyKey: { startsWith: `sourcing:plan:${planId}:` }, status: "ACTIVE" },
+    orderBy: { id: "asc" },
   });
   for (const reservation of reservations) {
-    const allocations = parseJson<Array<{ locationId: string; quantity: number }>>(reservation.allocationsJson, []);
-    await rawDb.$transaction(async (tx) => {
-      const updated = await tx.stockReservation.updateMany({
-        where: { id: reservation.id, status: "ACTIVE" },
-        data: { status: "RELEASED", releasedAt: sourcingNow(), releaseReason: reason },
-      });
-      if (updated.count === 0) return;
-      for (const allocation of allocations) {
-        await tx.$executeRaw`
-          UPDATE "InventoryStock"
-             SET "quantityReserved" = GREATEST(0, "quantityReserved" - ${allocation.quantity}), "lastUpdatedAt" = "lastUpdatedAt"
-           WHERE "organizationId" = ${plan.organizationId} AND "productId" = ${reservation.productId} AND "locationId" = ${allocation.locationId}
-        `;
-      }
+    const updated = await client.stockReservation.updateMany({
+      where: { id: reservation.id, status: "ACTIVE" },
+      data: { status: "RELEASED", releasedAt: sourcingNow(), releaseReason: reason },
     });
+    if (!updated.count) continue;
+    const allocations = parseJson<Array<{ locationId: string; quantity: number }>>(reservation.allocationsJson, []);
+    for (const allocation of allocations) {
+      await client.$executeRaw`
+        UPDATE "InventoryStock"
+          SET "quantityReserved" = GREATEST(0, "quantityReserved" - ${allocation.quantity}), "lastUpdatedAt" = "lastUpdatedAt"
+        WHERE "organizationId" = ${plan.organizationId} AND "productId" = ${reservation.productId} AND "locationId" = ${allocation.locationId}
+      `;
+    }
   }
-  await db.sourcingEvent.create({
+  await client.sourcingEvent.create({
     data: {
       enquiryId: plan.enquiryId,
       type: "allocation.invalidated",

@@ -3,15 +3,21 @@ import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
 import { formatMoney, timeAgo, truncate } from "@/lib/format";
-import { Badge, ButtonLink, Card, CardHeader, DataTable, EmptyState, Notice, PageHeader, Td, Th, statusTone } from "@/components/ui";
-import { BadgeCheck } from "lucide-react";
+import { Badge, Card, CardHeader, Notice, PageHeader, statusTone } from "@/components/ui";
+import { ApprovalSections, type ApprovalItemView } from "@/components/approvals-sections";
 
 export const dynamic = "force-dynamic";
+
+const CATEGORY_BY_TYPE: Record<string, string> = {
+  CUSTOMER_QUOTATION: "CUSTOMER_QUOTATION",
+  SUPPLIER_PO: "SUPPLIER_PURCHASE",
+  CUSTOMER_INVOICE: "CUSTOMER_INVOICE",
+};
 
 export default async function ApprovalsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ decided?: string }>;
+  searchParams: Promise<{ decided?: string; sent?: string; error?: string; bulk?: string; done?: string; excluded?: string }>;
 }) {
   const user = await requireOwner();
   const tz = user.organizationTimezone;
@@ -28,130 +34,85 @@ export default async function ApprovalsPage({
   const decided = await db.approval.findMany({
     where: { status: { not: "PENDING" } },
     orderBy: { decidedAt: "desc" },
-    take: 8,
+    take: 15,
     include: { enquiry: { select: { id: true, publicRef: true } }, decidedBy: { select: { name: true } } },
+  });
+
+  const items: ApprovalItemView[] = approvals.map((approval) => {
+    const payload = parseJson<Record<string, unknown>>(approval.payloadJson, {});
+    const category = approval.category ?? CATEGORY_BY_TYPE[approval.type] ?? "EXCEPTION";
+    const warnings = Array.isArray(payload.warnings) ? (payload.warnings as string[]) : [];
+    let excludedReason: string | null = null;
+    if (approval.expiresAt && approval.expiresAt.getTime() < Date.now()) excludedReason = "Approval expired.";
+    else if (approval.status !== "PENDING") excludedReason = "Already decided or invalidated.";
+    else if (warnings.some((warning) => /no price|missing/i.test(warning))) excludedReason = warnings.join(" ");
+    else if (category === "SUPPLIER_PURCHASE" && String(payload.customerAcceptanceStatus ?? "") !== "CONVERTED") excludedReason = "Verified customer acceptance is missing.";
+    return {
+      id: approval.id,
+      type: approval.type,
+      category,
+      createdAtLabel: timeAgo(approval.createdAt, tz),
+      enquiryId: approval.enquiryId ?? approval.enquiry?.id ?? null,
+      enquiryRef: approval.enquiry?.publicRef ?? (typeof payload.enquiryRef === "string" ? payload.enquiryRef : null),
+      payload: {
+        ...payload,
+        customerName: payload.customerName ?? approval.enquiry?.customerName ?? null,
+      },
+      excludedReason,
+    };
   });
 
   return (
     <div className="space-y-5">
       <PageHeader
         title="Approvals"
-        description="Decisions that only you can make: choosing a supplier option, sending a supplier request and releasing a customer quotation."
+        description="Owner-controlled customer quotations, supplier purchase commitments, invoice transmission and exceptions."
       />
 
+      {flags.error ? <Notice tone="warn">{flags.error}</Notice> : null}
+      {flags.sent ? <Notice tone="ok">Approved and sent through the recorded outbound ledger.</Notice> : null}
       {flags.decided ? <Notice tone="ok">Decision recorded.</Notice> : null}
+      {flags.bulk ? (
+        <Notice tone={flags.excluded ? "warn" : "ok"}>
+          Bulk {flags.bulk} completed for {flags.done ?? "0"} item(s)
+          {flags.excluded ? `; ${flags.excluded} excluded because they were expired, changed, incomplete, disputed or blocked.` : "."}
+        </Notice>
+      ) : null}
 
-      <Notice tone="info" title="What approval means">
-        Approving a supplier allows that sourcing option to be used in a customer quotation. It does not place a purchase order,
-        transfer money or confirm the customer&apos;s order. Those remain separate actions.
+      <Notice tone="info" title="Approval controls">
+        Customer quotations and supplier purchase commitments are separate approvals. Approving a quotation never authorises a
+        supplier purchase; approving a supplier purchase never sends a customer document. Bulk actions never mix categories.
       </Notice>
 
-      <Card>
-        <CardHeader title="Waiting for your decision" description="Oldest first." />
-        {approvals.length === 0 ? (
-          <EmptyState
-            icon={<BadgeCheck size={18} aria-hidden />}
-            title="Nothing needs approval"
-            description="When supplier options or customer quotations are ready, they appear here."
-          />
-        ) : (
-          <DataTable minWidth={840}>
-            <thead>
-              <tr>
-                <Th>Type</Th>
-                <Th>Enquiry</Th>
-                <Th>What is being approved</Th>
-                <Th>Requested</Th>
-                <Th>Decision</Th>
-              </tr>
-            </thead>
-            <tbody>
-              {approvals.map((approval) => {
-                const payload = parseJson<{
-                  description?: string;
-                  supplierName?: string;
-                  quoteNumber?: string;
-                  total?: number;
-                  currency?: string;
-                  offers?: Array<{ supplierName: string; unitPrice: number | null; isEligible: boolean }>;
-                  body?: string;
-                }>(approval.payloadJson, {});
-                const eligible = payload.offers?.filter((offer) => offer.isEligible) ?? [];
-                return (
-                  <tr key={approval.id} className="hover:bg-elevated/60">
-                    <Td>
-                      <Badge tone="accent">
-                        {approval.type === "SOURCING"
-                          ? "Supplier option"
-                          : approval.type === "CUSTOMER_QUOTATION"
-                            ? "Customer quotation"
-                            : approval.type === "SUPPLIER_PO"
-                              ? "Supplier purchase order"
-                              : "Supplier message"}
-                      </Badge>
-                    </Td>
-                    <Td>
-                      <Link href={`/enquiries/${approval.enquiryId}`} className="text-xs text-soft hover:text-accent">
-                        {approval.enquiry?.publicRef ?? "—"}
-                      </Link>
-                      <span className="mt-0.5 block text-[11px] text-muted">
-                        {approval.enquiry?.customerName ?? ""}
-                      </span>
-                    </Td>
-                    <Td>
-                      <span className="text-sm text-ink">
-                        {truncate(payload.description ?? payload.quoteNumber ?? payload.body ?? "Approval", 70)}
-                      </span>
-                      <span className="mt-0.5 block text-[11px] text-muted">
-                        {approval.type === "SOURCING"
-                          ? `${payload.offers?.length ?? 0} offer(s), ${eligible.length} eligible`
-                          : approval.type === "CUSTOMER_QUOTATION"
-                            ? `${payload.quoteNumber ?? ""} · ${formatMoney(payload.total ?? null, payload.currency ?? "AED")}`
-                            : payload.supplierName ?? ""}
-                      </span>
-                    </Td>
-                    <Td>
-                      <span className="text-xs text-soft">{timeAgo(approval.createdAt, tz)}</span>
-                    </Td>
-                    <Td>
-                      <ButtonLink href={`/approvals/${approval.id}`} size="sm" variant="primary">
-                        Review
-                      </ButtonLink>
-                    </Td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </DataTable>
-        )}
-      </Card>
+      <ApprovalSections items={items} />
 
       <Card>
-        <CardHeader title="Recent decisions" description="Permanent record of who decided what and why." />
+        <CardHeader title="History" description="Permanent record of decisions, invalidations and who decided what and why." />
         {decided.length === 0 ? (
           <p className="px-4 py-5 text-sm text-muted">No decisions recorded yet.</p>
         ) : (
           <ul className="divide-y divide-line">
-            {decided.map((approval) => (
-              <li key={approval.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-                <div>
-                  <p className="text-xs text-ink">
-                    {approval.type === "SOURCING"
-                      ? "Supplier option"
-                      : approval.type === "CUSTOMER_QUOTATION"
-                        ? "Customer quotation"
-                        : approval.type === "SUPPLIER_PO"
-                          ? "Supplier purchase order"
-                          : "Supplier message"}{" "}
-                    · {approval.enquiry?.publicRef ?? "—"}
-                  </p>
-                  <p className="text-[11px] text-muted">
-                    {approval.decidedBy?.name ?? "Owner"} · {timeAgo(approval.decidedAt, tz)} {approval.reason ? `· “${truncate(approval.reason, 80)}”` : ""}
-                  </p>
-                </div>
-                <Badge tone={statusTone(approval.status)}>{approval.status.replaceAll("_", " ").toLowerCase()}</Badge>
-              </li>
-            ))}
+            {decided.map((approval) => {
+              const payload = parseJson<{ quoteNumber?: string; poNumber?: string; invoiceNumber?: string; body?: string }>(approval.payloadJson, {});
+              return (
+                <li key={approval.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+                  <div>
+                    <p className="text-xs text-ink">
+                      <Link href={`/approvals/${approval.id}`} className="hover:text-accent">
+                        {approval.type.replaceAll("_", " ").toLowerCase()} · {approval.enquiry?.publicRef ?? "—"}
+                        {payload.quoteNumber || payload.poNumber || payload.invoiceNumber ? ` · ${payload.quoteNumber ?? payload.poNumber ?? payload.invoiceNumber}` : ""}
+                      </Link>
+                    </p>
+                    <p className="text-[11px] text-muted">
+                      {approval.decidedBy?.name ?? "Owner"} · {timeAgo(approval.decidedAt ?? approval.createdAt, tz)}
+                      {approval.reason ? ` · “${truncate(approval.reason, 80)}”` : ""}
+                      {approval.invalidatedReason ? ` · ${truncate(approval.invalidatedReason, 90)}` : ""}
+                    </p>
+                  </div>
+                  <Badge tone={statusTone(approval.status)}>{approval.status.replaceAll("_", " ").toLowerCase()}</Badge>
+                </li>
+              );
+            })}
           </ul>
         )}
       </Card>

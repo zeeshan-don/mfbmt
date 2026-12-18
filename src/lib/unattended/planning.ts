@@ -1,19 +1,33 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { Prisma } from "@prisma/client";
+import { lockCommercialEnquiry } from "../commercial/enquiryLock";
 import { db, rawDb } from "../db";
 import { requireTenantId } from "../tenant";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { sourcingNow } from "./clock";
 import { deliverThroughTransport, type TransportAttachment } from "./transport";
+import { mailboxAddressForRole, mailboxRoleForOutboundKind, mailboxSenderForRole } from "../email/mailboxes";
 import {
   outreachPermission,
   followUpPermission,
   negotiationPermission,
   customerQuotingPermission,
   purchasingPermission,
+  isOwnerApprovalWorkflow,
   type PermissionDecision,
   type SourcingPolicyRecord,
 } from "./policy";
+import { readBuffer } from "../storage";
+import {
+  assertCommercialSendAllowed,
+  quotationContentHash,
+  purchaseOrderContentHash,
+  invoiceContentHash,
+} from "../commercial/approvalBinding";
+import { buildQuotationPdfBuffer, buildPurchaseOrderPdfBuffer, buildInvoicePdfBuffer, storeDeterministicPdf, bufferHash } from "../pdf/documents";
+import { recordPurchasePriceHistory } from "./priceMemory";
+import { supervise } from "../supervisor";
 
 export type PlanSupplierEntry = {
   supplierId: string;
@@ -371,13 +385,16 @@ function deliveryLocationShort(location: string | null): string {
 export async function enqueueUnattendedMessage(input: {
   enquiryId: string;
   threadId: string | null;
-  kind: "RFQ_INITIAL" | "RFQ_AMENDMENT" | "CLARIFICATION" | "REMINDER" | "NEGOTIATION" | "CUSTOMER_QUOTE" | "CUSTOMER_PO";
+  kind: "RFQ_INITIAL" | "RFQ_AMENDMENT" | "CLARIFICATION" | "REMINDER" | "NEGOTIATION" | "CUSTOMER_QUOTE" | "CUSTOMER_PO" | "CUSTOMER_INVOICE";
   round: number;
   operationKey: string;
   recipient: string;
   subject: string;
   body: string;
   attachments?: TransportAttachment[];
+  attachmentStorage?: Array<{ filename: string; contentType: string; storagePath: string; sha256: string; sizeBytes: number }>;
+  html?: string | null;
+  batchId?: string | null;
   policyVersion: number | null;
   decision: Record<string, unknown>;
   relatedType?: string | null;
@@ -396,6 +413,12 @@ export async function enqueueUnattendedMessage(input: {
     };
   }
 
+  // Bind this message to its mailbox role before the durable ledger row is
+  // written. In split mode a disconnected role still records the intended
+  // mailbox so the dispatch blocks with a clear reason and never uses the other.
+  const mailboxRole = mailboxRoleForOutboundKind(input.kind);
+  const senderAddress = await mailboxSenderForRole(mailboxRole);
+
   // Durable ledger row first: PENDING. The unique (organizationId, operationKey)
   // constraint prevents duplicate enqueue on retries.
   const outboundId = randomUUID();
@@ -410,7 +433,12 @@ export async function enqueueUnattendedMessage(input: {
          ...(input.metadata ?? {}),
          enquiryId: input.enquiryId,
          threadId: input.threadId,
+         batchId: input.batchId ?? null,
          sourcingKind: input.kind,
+         mailboxRole,
+         senderAddress,
+         attachmentStorage: input.attachmentStorage ?? [],
+         html: input.html ?? null,
          attachments: (input.attachments ?? []).map((file) => ({
            filename: file.filename,
            contentType: file.contentType,
@@ -446,9 +474,13 @@ export async function enqueueUnattendedMessage(input: {
             size: file.content.length,
           })),
         ),
+        attachmentStorageJson: stringifyJson(input.attachmentStorage ?? []),
+        batchId: input.batchId ?? null,
         outboundMessageId: resolvedOutboundId,
         policyVersion: input.policyVersion,
-        decisionJson: stringifyJson(input.decision),
+        mailboxRole,
+        senderAddress,
+        decisionJson: stringifyJson({ ...input.decision, mailboxRole, ...(input.html ? { html: input.html } : {}) }),
       },
     });
   } catch (error) {
@@ -465,6 +497,7 @@ export async function enqueueUnattendedMessage(input: {
 function outboundKind(kind: string): string {
   if (kind === "CUSTOMER_QUOTE") return "CUSTOMER_QUOTATION";
   if (kind === "CUSTOMER_PO") return "PURCHASE_ORDER";
+  if (kind === "CUSTOMER_INVOICE") return "CUSTOMER_INVOICE";
   if (kind === "NEGOTIATION" || kind === "CLARIFICATION" || kind === "RFQ_AMENDMENT") return "SUPPLIER_RFQ";
   if (kind === "REMINDER") return "SUPPLIER_REMINDER";
   return "SUPPLIER_RFQ";
@@ -873,7 +906,291 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
   return { createdMessages, addedLines, removedLines };
 }
 
-export async function dispatchPendingForEnquiry(enquiryId: string): Promise<{
+type PreparedCommercialDispatch = {
+  ok: true;
+  approval?: { id: string | null; type: string; entityId: string; hash: string };
+  attachments: TransportAttachment[];
+  threadId: string | null;
+  inReplyTo: string | null;
+  references: string | null;
+  html: string | null;
+  attachmentHashes: Array<{ filename: string; sha256: string; size: number }>;
+};
+
+async function prepareCommercialDispatch(
+  message: NonNullable<Awaited<ReturnType<typeof db.sourcingMessage.findFirst>>>,
+  policy: SourcingPolicyRecord | null,
+): Promise<PreparedCommercialDispatch | { ok: false; reason: string }> {
+  const decision = parseJson<Record<string, unknown>>(message.decisionJson, {});
+  const html = typeof decision.html === "string" ? decision.html : null;
+  const relatedId = typeof decision.relatedId === "string" ? decision.relatedId : null;
+  const mailboxRole = mailboxRoleForOutboundKind(message.kind);
+  const sender = (await mailboxAddressForRole(mailboxRole)) ??
+    (await db.organization.findUnique({ where: { id: message.organizationId }, select: { email: true } }))?.email?.trim() ?? "";
+  if ((message.mailboxRole && message.mailboxRole !== mailboxRole) ||
+      (message.senderAddress && message.senderAddress.trim().toLowerCase() !== sender.trim().toLowerCase())) {
+    return { ok: false, reason: "Queued mailbox changed. Review the document and approve again." };
+  }
+  if (message.kind === "CUSTOMER_QUOTE") {
+    if (!relatedId) return { ok: false, reason: "Quotation identifier is missing from the queued message." };
+    const quotation = await db.customerQuotation.findUnique({
+      where: { id: relatedId },
+      include: { items: true, enquiry: { select: { publicRef: true } } },
+    });
+    if (!quotation) return { ok: false, reason: "Quotation not found at dispatch." };
+    let attachmentBuffer: Buffer | null = null;
+    if (quotation.pdfPath) {
+      attachmentBuffer = await readBuffer(quotation.pdfPath).catch(() => null);
+    }
+    if (!attachmentBuffer) {
+      const built = await buildQuotationPdfBuffer(quotation.id);
+      if (!built.ok) return { ok: false, reason: built.error };
+      attachmentBuffer = built.buffer;
+      const stored = await storeDeterministicPdf({
+        kind: "quotation",
+        number: quotation.quoteNumber,
+        version: quotation.version,
+        organizationId: quotation.organizationId,
+        buffer: attachmentBuffer,
+      });
+      await db.customerQuotation.update({ where: { id: quotation.id }, data: { pdfPath: stored.storagePath, pdfGeneratedAt: sourcingNow() } });
+    }
+    const attachmentHash = bufferHash(attachmentBuffer);
+    const contentHash = quotationContentHash({
+      quotation: {
+        id: quotation.id,
+        organizationId: quotation.organizationId,
+        enquiryId: quotation.enquiryId,
+        quoteNumber: quotation.quoteNumber,
+        version: quotation.version,
+        customerName: quotation.customerName,
+        customerEmail: quotation.customerEmail,
+        customerPhone: quotation.customerPhone,
+        currency: quotation.currency,
+        subtotal: quotation.subtotal,
+        taxAmount: quotation.taxAmount,
+        total: quotation.total,
+        internalCostTotal: quotation.internalCostTotal,
+        paymentTerms: quotation.paymentTerms,
+        deliveryTerms: quotation.deliveryTerms,
+        deliveryAddress: quotation.deliveryAddress,
+        validityDate: quotation.validityDate,
+        notes: quotation.notes,
+        status: quotation.status,
+        items: quotation.items.map((item) => ({
+          description: item.description,
+          specs: item.specs,
+          quantity: item.quantity,
+          unit: item.unit,
+          unitPrice: item.unitPrice,
+          lineTotal: item.lineTotal,
+          leadTimeDays: item.leadTimeDays,
+          certification: item.certification,
+          countryOfOrigin: item.countryOfOrigin,
+        })),
+      },
+      recipient: message.recipient,
+      sender,
+      mailboxRole,
+      attachmentHash,
+    });
+    const allowed = await assertCommercialSendAllowed({
+      organizationId: message.organizationId,
+      type: "CUSTOMER_QUOTATION",
+      entityId: quotation.id,
+      currentHash: contentHash,
+      currentRecipient: message.recipient,
+      currentSender: sender,
+      currentMailboxRole: mailboxRole,
+    });
+    if (!allowed.ok) return { ok: false, reason: allowed.reason ?? "Quotation approval is not valid at dispatch." };
+    return {
+      ok: true,
+      approval: { id: allowed.approvalId ?? null, type: "CUSTOMER_QUOTATION", entityId: quotation.id, hash: contentHash },
+      attachments: [{ filename: `${quotation.quoteNumber}.pdf`, content: attachmentBuffer, contentType: "application/pdf" }],
+      threadId: quotation.providerThreadId ?? null,
+      inReplyTo: null,
+      references: null,
+      html,
+      attachmentHashes: [{ filename: `${quotation.quoteNumber}.pdf`, sha256: attachmentHash, size: attachmentBuffer.length }],
+    };
+  }
+  if (message.kind === "CUSTOMER_PO") {
+    if (!relatedId) return { ok: false, reason: "Purchase order identifier is missing from the queued message." };
+    const po = await db.purchaseOrder.findUnique({
+      where: { id: relatedId },
+      include: { lines: { orderBy: { lineNo: "asc" } }, supplier: true, salesOrder: true },
+    });
+    if (!po) return { ok: false, reason: "Purchase order not found at dispatch." };
+    let attachmentBuffer: Buffer | null = null;
+    if (po.pdfPath) attachmentBuffer = await readBuffer(po.pdfPath).catch(() => null);
+    if (!attachmentBuffer) {
+      const built = await buildPurchaseOrderPdfBuffer(po.id);
+      if (!built.ok) return { ok: false, reason: built.error };
+      attachmentBuffer = built.buffer;
+      const stored = await storeDeterministicPdf({
+        kind: "purchase-order",
+        number: po.poNumber,
+        version: po.version,
+        organizationId: po.organizationId,
+        buffer: attachmentBuffer,
+      });
+      await db.purchaseOrder.update({ where: { id: po.id }, data: { pdfPath: stored.storagePath } });
+    }
+    const attachmentHash = bufferHash(attachmentBuffer);
+    const contentHash = purchaseOrderContentHash({
+      po: {
+        id: po.id,
+        organizationId: po.organizationId,
+        poNumber: po.poNumber,
+        version: po.version,
+        supplierId: po.supplierId,
+        currency: po.currency,
+        subtotal: po.subtotal,
+        taxAmount: po.taxAmount,
+        total: po.total,
+        paymentTerms: po.paymentTerms,
+        deliveryTerms: po.deliveryTerms,
+        deliveryLocation: po.deliveryLocation,
+        expectedDeliveryDate: po.expectedDeliveryDate,
+        supplierNotes: po.supplierNotes,
+        lines: po.lines.map((line) => ({
+          lineNo: line.lineNo,
+          description: line.description,
+          specs: line.specs,
+          quantity: line.quantity,
+          unit: line.unit,
+          unitPrice: line.unitPrice,
+          taxRatePct: line.taxRatePct,
+          lineTotal: line.lineTotal,
+        })),
+      },
+      recipient: message.recipient,
+      sender,
+      mailboxRole,
+      attachmentHash,
+    });
+    const allowed = await assertCommercialSendAllowed({
+      organizationId: message.organizationId,
+      type: "SUPPLIER_PO",
+      entityId: po.id,
+      currentHash: contentHash,
+      currentRecipient: message.recipient,
+      currentSender: sender,
+      currentMailboxRole: mailboxRole,
+    });
+    if (!allowed.ok) return { ok: false, reason: allowed.reason ?? "Purchase order approval is not valid at dispatch." };
+    return {
+      ok: true,
+      approval: { id: allowed.approvalId ?? null, type: "SUPPLIER_PO", entityId: po.id, hash: contentHash },
+      attachments: [{ filename: `${po.poNumber}.pdf`, content: attachmentBuffer, contentType: "application/pdf" }],
+      threadId: po.providerThreadId ?? null,
+      inReplyTo: null,
+      references: null,
+      html,
+      attachmentHashes: [{ filename: `${po.poNumber}.pdf`, sha256: attachmentHash, size: attachmentBuffer.length }],
+    };
+  }
+  if (message.kind === "CUSTOMER_INVOICE") {
+    if (!relatedId) return { ok: false, reason: "Invoice identifier is missing from the queued message." };
+    const invoice = await db.customerInvoice.findUnique({
+      where: { id: relatedId },
+      include: { lines: true, salesOrder: true, customer: true },
+    });
+    if (!invoice) return { ok: false, reason: "Invoice not found at dispatch." };
+    let attachmentBuffer: Buffer | null = null;
+    if (invoice.pdfPath) attachmentBuffer = await readBuffer(invoice.pdfPath).catch(() => null);
+    if (!attachmentBuffer) {
+      const built = await buildInvoicePdfBuffer(invoice.id);
+      if (!built.ok) return { ok: false, reason: built.error };
+      attachmentBuffer = built.buffer;
+      const stored = await storeDeterministicPdf({
+        kind: "invoice",
+        number: invoice.invoiceNumber,
+        version: 1,
+        organizationId: invoice.organizationId,
+        buffer: attachmentBuffer,
+      });
+      await db.customerInvoice.update({ where: { id: invoice.id }, data: { pdfPath: stored.storagePath } });
+    }
+    const attachmentHash = bufferHash(attachmentBuffer);
+    const contentHash = invoiceContentHash({
+      invoice: {
+        id: invoice.id,
+        invoiceNumber: invoice.invoiceNumber,
+        currency: invoice.currency,
+        subtotal: invoice.subtotal,
+        discountTotal: invoice.discountTotal,
+        taxAmount: invoice.taxAmount,
+        total: invoice.total,
+        invoiceDate: invoice.invoiceDate,
+        dueDate: invoice.dueDate,
+        notes: invoice.notes,
+        lines: invoice.lines.map((line) => ({
+          description: line.description,
+          quantity: line.quantity,
+          unit: line.unit,
+          unitPrice: line.unitPrice,
+          lineTotal: line.lineTotal,
+        })),
+      },
+      recipient: message.recipient,
+      sender,
+      mailboxRole,
+      attachmentHash,
+    });
+    const allowed = await assertCommercialSendAllowed({
+      organizationId: message.organizationId,
+      type: "CUSTOMER_INVOICE",
+      entityId: invoice.id,
+      currentHash: contentHash,
+      currentRecipient: message.recipient,
+      currentSender: sender,
+      currentMailboxRole: mailboxRole,
+    });
+    if (!allowed.ok) return { ok: false, reason: allowed.reason ?? "Invoice approval is not valid at dispatch." };
+    return {
+      ok: true,
+      approval: { id: allowed.approvalId ?? null, type: "CUSTOMER_INVOICE", entityId: invoice.id, hash: contentHash },
+      attachments: [{ filename: `${invoice.invoiceNumber}.pdf`, content: attachmentBuffer, contentType: "application/pdf" }],
+      threadId: null,
+      inReplyTo: null,
+      references: null,
+      html,
+      attachmentHashes: [{ filename: `${invoice.invoiceNumber}.pdf`, sha256: attachmentHash, size: attachmentBuffer.length }],
+    };
+  }
+  // Supplier messages: real binary attachments + correct thread headers.
+  const attachments: TransportAttachment[] = [];
+  const attachmentHashes: Array<{ filename: string; sha256: string; size: number }> = [];
+  const storedAttachments = parseJson<Array<{ filename: string; contentType: string; storagePath?: string }>>(message.attachmentStorageJson ?? "[]", []);
+  for (const entry of storedAttachments) {
+    if (!entry.storagePath) continue;
+    const content = await readBuffer(entry.storagePath).catch(() => null);
+    if (!content) continue;
+    attachments.push({ filename: entry.filename, content, contentType: entry.contentType });
+    attachmentHashes.push({ filename: entry.filename, sha256: bufferHash(content), size: content.length });
+  }
+  let threadId: string | null = null;
+  let inReplyTo: string | null = null;
+  let references: string | null = null;
+  if (message.threadId) {
+    const thread = await db.supplierThread.findUnique({
+      where: { id: message.threadId },
+      select: { providerThreadId: true, providerMessageId: true },
+    });
+    threadId = thread?.providerThreadId ?? null;
+    inReplyTo = thread?.providerMessageId ?? null;
+    references = inReplyTo;
+  }
+  void policy;
+  return { ok: true, attachments, threadId, inReplyTo, references, html, attachmentHashes };
+}
+
+export async function dispatchPendingForEnquiry(
+  enquiryId: string,
+  options: { batchId?: string } = {},
+): Promise<{
   attempted: number;
   sent: number;
   failedSafe: number;
@@ -883,11 +1200,11 @@ export async function dispatchPendingForEnquiry(enquiryId: string): Promise<{
 }> {
   const policyRow = await db.sourcingPolicy.findFirst();
   const policy = policyRow ? loadPolicy(policyRow) : null;
-  const permission = outreachPermission(policy);
   const messages = await db.sourcingMessage.findMany({
     where: {
       enquiryId,
       status: { in: ["QUEUED", "FAILED_SAFE", "SENDING"] },
+      ...(options.batchId ? { batchId: options.batchId } : {}),
     },
     orderBy: { createdAt: "asc" },
   });
@@ -936,16 +1253,24 @@ export async function dispatchPendingForEnquiry(enquiryId: string): Promise<{
       blocked += 1;
       continue;
     }
+    const ownerWorkflow = isOwnerApprovalWorkflow(policy);
+    const isCommercialKind = ["CUSTOMER_QUOTE", "CUSTOMER_PO", "CUSTOMER_INVOICE"].includes(message.kind);
     const messagePermission: PermissionDecision =
-      message.kind === "NEGOTIATION"
-        ? negotiationPermission(policy)
-        : message.kind === "REMINDER"
-          ? followUpPermission(policy)
-          : message.kind === "CUSTOMER_QUOTE"
-            ? customerQuotingPermission(policy)
-            : message.kind === "CUSTOMER_PO"
-              ? purchasingPermission(policy)
-              : outreachPermission(policy);
+      isCommercialKind && ownerWorkflow
+        ? policy && !policy.pausedAt
+          ? { allowed: true }
+          : { allowed: false, reason: "Sourcing automation is paused." }
+        : message.kind === "NEGOTIATION"
+          ? negotiationPermission(policy)
+          : message.kind === "REMINDER"
+            ? followUpPermission(policy)
+            : message.kind === "CUSTOMER_QUOTE"
+              ? customerQuotingPermission(policy)
+              : message.kind === "CUSTOMER_PO"
+                ? purchasingPermission(policy)
+                : message.kind === "CUSTOMER_INVOICE"
+                  ? customerQuotingPermission(policy)
+                  : outreachPermission(policy);
     if (!messagePermission.allowed) {
       blocked += 1;
       await db.sourcingEvent.create({
@@ -1017,25 +1342,63 @@ export async function dispatchPendingForEnquiry(enquiryId: string): Promise<{
       }
     }
 
-    const claim = await claimOutboundMessage(message);
-    if (!claim) {
-      skipped += 1;
+    const prepared = await prepareCommercialDispatch(message, policy);
+    if (!prepared.ok) {
+      blocked += 1;
+      await db.sourcingMessage.update({
+        where: { id: message.id },
+        data: { status: "CANCELLED", error: prepared.reason.slice(0, 500) },
+      });
+      await db.sourcingEvent.create({
+        data: {
+          enquiryId,
+          type: "message.blocked_approval",
+          payloadJson: stringifyJson({ messageId: message.id, operationKey: message.operationKey, reason: prepared.reason }),
+        },
+      }).catch(() => undefined);
+      await supervise({
+        organizationId: message.organizationId,
+        subjectType: "SourcingMessage",
+        subjectId: message.id,
+        checkType: "approval.blocked_dispatch",
+        status: "FAIL",
+        inputs: { kind: message.kind, operationKey: message.operationKey },
+        output: { blocked: true, reason: prepared.reason },
+        decision: "BLOCK_SEND",
+      });
+      continue;
+    }
+    const claim = isCommercialKind
+      ? await claimCommercialDispatch(message, prepared, ownerWorkflow)
+      : { ok: await claimOutboundMessage(message) };
+    if (!claim.ok) {
+      if ("reason" in claim && claim.reason) blocked += 1;
+      else skipped += 1;
       continue;
     }
     attempted += 1;
-    await db.sourcingMessage.update({
-      where: { id: message.id },
-      data: { status: "SENDING", error: null },
-    });
+    if (!isCommercialKind) {
+      await db.sourcingMessage.update({
+        where: { id: message.id },
+        data: { status: "SENDING", error: null },
+      });
+    }
     let outcome;
     try {
+      const mailboxRole = (message.mailboxRole as "SALES" | "PROCUREMENT" | null) ?? mailboxRoleForOutboundKind(message.kind);
+      const senderAddress = message.senderAddress ?? (await mailboxSenderForRole(mailboxRole));
       outcome = await deliverThroughTransport({
         to: message.recipient,
         subject: message.subject ?? "",
         text: message.body,
-        threadId: null,
+        attachments: prepared.attachments,
+        threadId: prepared.threadId,
+        inReplyTo: prepared.inReplyTo,
+        references: prepared.references,
+        html: prepared.html,
         kind: message.kind,
-        // Outgoing generated RFQs have no binary attachments; metadata is kept.
+        mailboxRole,
+        from: senderAddress,
       });
     } catch (error) {
       // A thrown transport error before recording is ambiguous. We cannot prove
@@ -1067,9 +1430,18 @@ export async function dispatchPendingForEnquiry(enquiryId: string): Promise<{
             providerDetail: outcome.detail ?? null,
             providerSimulated: outcome.simulated === true,
             sentAt: sentAt.toISOString(),
+            attachmentHashes: prepared.attachmentHashes,
+            threadIdUsed: prepared.threadId,
+            inReplyToUsed: prepared.inReplyTo,
           }),
         },
       });
+      if (message.batchId) {
+        await db.sourcingBatch.updateMany({
+          where: { id: message.batchId, status: { in: ["DRAFT", "QUEUED"] } },
+          data: { status: "SENT", sentAt },
+        });
+      }
       if (message.threadId) {
         const existingThread = await db.supplierThread.findUnique({
           where: { id: message.threadId },
@@ -1128,12 +1500,23 @@ export async function dispatchPendingForEnquiry(enquiryId: string): Promise<{
           data: {
             status: "SENT",
             sentAt,
-            sentChannel: "EMAIL",
+            sentChannel: outcome.simulated ? "DEMO" : "EMAIL",
             sentTo: message.recipient,
             sentSubject: message.subject,
             providerMessageId: outcome.providerMessageId ?? null,
             providerThreadId: outcome.providerThreadId ?? null,
             lastError: null,
+          },
+        });
+        await recordPurchasePriceHistory({ organizationId: message.organizationId, purchaseOrderId: relatedId }).catch(() => undefined);
+      }
+      if (message.kind === "CUSTOMER_INVOICE" && relatedId) {
+        await db.customerInvoice.updateMany({
+          where: { id: relatedId },
+          data: {
+            sentAt,
+            sentTo: message.recipient,
+            providerMessageId: outcome.providerMessageId ?? null,
           },
         });
       }
@@ -1199,18 +1582,76 @@ function nowWithClock(): Date {
   return sourcingNow();
 }
 
+async function claimCommercialDispatch(
+  message: NonNullable<Awaited<ReturnType<typeof db.sourcingMessage.findFirst>>>,
+  prepared: PreparedCommercialDispatch,
+  ownerWorkflow: boolean,
+): Promise<{ ok: boolean; reason?: string }> {
+  return db.$transaction(async (tx) => {
+    // PDF generation and the provider call stay outside the transaction.
+    await lockCommercialEnquiry(tx, message.enquiryId);
+    const current = await tx.sourcingMessage.findUnique({
+      where: { id: message.id },
+      select: { status: true, decisionJson: true },
+    });
+    if (!current || !["QUEUED", "FAILED_SAFE"].includes(current.status)) return { ok: false };
+    if (current.decisionJson !== message.decisionJson) return { ok: false };
+
+    let reason: string | undefined;
+    const decision = parseJson<{ planId?: string }>(current.decisionJson, {});
+    if (typeof decision.planId === "string" && message.kind !== "CUSTOMER_INVOICE") {
+      const plan = await tx.sourcingAllocationPlan.findFirst({
+        where: { enquiryId: message.enquiryId },
+        orderBy: { version: "desc" },
+        select: { id: true, status: true },
+      });
+      if (!plan || plan.id !== decision.planId || plan.status !== "RELEASED") {
+        reason = "The sourcing plan changed before sending. Review the current draft and approve again.";
+      }
+    }
+    if (!reason && ownerWorkflow) {
+      const preparedApproval = prepared.approval;
+      const currentApproval = preparedApproval?.id
+        ? await tx.approval.findFirst({
+            where: { type: preparedApproval.type, entityId: preparedApproval.entityId },
+            orderBy: { createdAt: "desc" },
+          })
+        : null;
+      if (!preparedApproval || !currentApproval ||
+          currentApproval.id !== preparedApproval.id || currentApproval.contentHash !== preparedApproval.hash ||
+          currentApproval.status !== "APPROVED" || currentApproval.invalidatedAt ||
+          (currentApproval.expiresAt && currentApproval.expiresAt.getTime() < sourcingNow().getTime())) {
+        reason = "The commercial approval changed before sending. Review the current draft and approve again.";
+      }
+    }
+    if (reason) {
+      await tx.sourcingMessage.update({ where: { id: message.id }, data: { status: "CANCELLED", error: reason } });
+      if (message.outboundMessageId) {
+        await tx.outboundMessage.updateMany({
+          where: { id: message.outboundMessageId, status: { in: ["PENDING", "FAILED_SAFE"] } },
+          data: { status: "CANCELLED", lastError: reason },
+        });
+      }
+      return { ok: false, reason };
+    }
+    if (!(await claimOutboundMessage(message, tx))) return { ok: false };
+    await tx.sourcingMessage.update({ where: { id: message.id }, data: { status: "SENDING", error: null } });
+    return { ok: true };
+  });
+}
+
 async function claimOutboundMessage(message: {
+  organizationId: string;
   outboundMessageId: string | null;
-  operationKey: string;
-}): Promise<boolean> {
+}, client: Pick<Prisma.TransactionClient, "$queryRaw"> = rawDb): Promise<boolean> {
   if (!message.outboundMessageId) return false;
   const claimToken = randomUUID();
   const lease = new Date(Date.now() + 90_000);
-  const rows = await rawDb.$queryRaw<Array<{ id: string }>>`
+  const rows = await client.$queryRaw<Array<{ id: string }>>`
     UPDATE "OutboundMessage"
        SET status = 'SENDING', attempts = attempts + 1, "claimToken" = ${claimToken},
            "claimedAt" = now(), "leaseExpiresAt" = ${lease}, "updatedAt" = now()
-     WHERE id = ${message.outboundMessageId}
+     WHERE id = ${message.outboundMessageId} AND "organizationId" = ${message.organizationId}
        AND (status = 'PENDING'
             OR (status = 'FAILED_SAFE' AND attempts < "maxAttempts"
                 AND ("nextAttemptAt" IS NULL OR "nextAttemptAt" <= now())))

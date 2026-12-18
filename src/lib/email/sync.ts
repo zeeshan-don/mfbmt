@@ -20,6 +20,7 @@ import { enqueueJob } from "../workflow/jobs";
 import { db } from "../db";
 import { captureProcurementEmail } from "../procurement/emailCapture";
 import { JOB_TYPES } from "../constants";
+import { getMailboxAccessToken, listMailboxConnections, updateMailboxPollState, type MailboxRole, type MailboxRow } from "./mailboxes";
 
 /**
  * Automatic mailbox intake.
@@ -75,6 +76,15 @@ type EmailConfig = {
   watchExpiration?: number;
   /** Graph delta cursor for the inbox folder. Stored and used exactly as Microsoft returned it. */
   deltaLink?: string;
+  /** A fully handled inbox page can checkpoint the opaque next link without advancing its completed delta. */
+  graphInboxContinuation?: {
+    url: string;
+    folder: string;
+    accountEmail: string | null;
+    graphUserId: string | null;
+    baseDeltaLink: string | null;
+    initialCutoffMs: number | null;
+  } | null;
   /** Graph delta cursor for the Sent Items folder, kept separate from inbox sync. */
   sentDeltaLink?: string;
   sentItemsDeltaLink?: string;
@@ -111,6 +121,7 @@ type EmailConfig = {
   sentSyncStartedAt?: string;
   /** Connected mailbox address, used to route push notifications to this tenant. */
   accountEmail?: string;
+  graphUserId?: string | null;
 };
 
 function decodeBase64Url(data: string): Buffer {
@@ -148,7 +159,11 @@ export type SyncResult = {
   skipped: number;
   failed: number;
   detail: string;
+  /** Per-mailbox results while split Sales/Procurement mailboxes are enabled. */
+  mailboxes?: Array<{ role: string; address: string; ok: boolean; processed: number; skipped: number; failed: number; detail: string }>;
 };
+
+type MailboxContext = { role: MailboxRole; address: string } | null;
 
 const emptyResult = (detail: string, ok = false): SyncResult => ({
   ok,
@@ -169,6 +184,10 @@ export async function syncEmailIntake(
   // A sync for one company must never block another company's mailbox.
   const lockKey = `email-sync:${await requireTenantId()}`;
   const lock = await withMutex(lockKey, async () => {
+    const splitMailboxes = await listMailboxConnections();
+    if (splitMailboxes.length > 0) {
+      return syncSplitMailboxes(splitMailboxes, options.trigger ?? "poll");
+    }
     const provider = await activeEmailProvider();
     if (provider === "none") return emptyResult("No mailbox is connected.");
 
@@ -247,6 +266,114 @@ export async function syncEmailIntake(
   return lock.value as SyncResult;
 }
 
+async function syncOneSplitMailbox(row: MailboxRow, trigger: "poll" | "push" | "manual" | "initial"): Promise<SyncResult> {
+  const role = row.role as MailboxRole;
+  const context: MailboxContext = { role, address: row.address };
+  const config = parseJson<EmailConfig>(row.configJson ?? "{}", {});
+  const provider = row.provider === "GMAIL" ? "gmail" : row.provider === "ZOHO_MAIL" ? "zoho" : "microsoft365";
+  const token = await getMailboxAccessToken(row);
+  if (!token) {
+    const saved = await updateMailboxPollState({
+      row,
+      status: "NEEDS_ATTENTION",
+      config: { ...config, lastAttemptedSyncAt: new Date().toISOString(), syncStatus: "ERROR", lastError: "Mailbox authorisation expired. Reconnect this mailbox in Settings." },
+      lastError: "Mailbox authorisation expired. Reconnect this mailbox in Settings.",
+    });
+    return emptyResult(saved
+      ? `${role} mailbox authorisation expired. Reconnect it in Settings.`
+      : `${role} mailbox changed during sync. Its latest settings were kept.`);
+  }
+  const result =
+    provider === "gmail"
+      ? await syncGmail(token, config, trigger, context)
+      : provider === "microsoft365"
+        ? await syncGraph(token, config, trigger, context, row)
+        : await syncZoho(token, config, trigger);
+  const now = new Date().toISOString();
+  const stats = result.stats ? addStats(config.stats, result.stats) : (config.stats ?? EMPTY_STATS);
+  const saved = await updateMailboxPollState({
+    row,
+    status: result.ok ? "CONNECTED" : "NEEDS_ATTENTION",
+    config: {
+      ...result.nextConfig,
+      stats,
+      accountEmail: result.nextConfig.accountEmail ?? row.address,
+      lastSyncAt: now,
+      lastAttemptedSyncAt: now,
+      lastSuccessAt: result.ok ? now : (config.lastSuccessAt ?? null),
+      processedCount: result.processed,
+      mode: trigger === "push" ? "push" : "poll",
+      syncStatus: result.ok ? "SYNCED" : "ERROR",
+      initialSyncCompleted: result.initialCompleted ?? config.initialSyncCompleted ?? false,
+      lastError: result.ok ? null : result.detail,
+    },
+    lastError: result.ok ? null : result.detail,
+    markSuccess: result.ok,
+  });
+  if (!saved) {
+    return {
+      ok: false,
+      processed: result.processed,
+      skipped: result.skipped,
+      failed: result.failed,
+      detail: `${role} mailbox changed during sync. Its latest settings were kept.`,
+    };
+  }
+  if (!result.ok) {
+    await writeAudit({
+      action: "email.sync_failed",
+      entityType: "MailboxConnection",
+      entityId: `${role}:${row.address}`,
+      actorLabel: "system",
+      meta: { role, address: row.address, detail: result.detail },
+    });
+  }
+  return {
+    ok: result.ok,
+    processed: result.processed,
+    skipped: result.skipped,
+    failed: result.failed,
+    detail: result.detail,
+  };
+}
+
+async function syncSplitMailboxes(mailboxes: MailboxRow[], trigger: "poll" | "push" | "manual" | "initial"): Promise<SyncResult> {
+  // Each mailbox has its own cursor and credentials. A failed poll updates only
+  // that mailbox's state (keeping its last good cursor) and the other continues.
+  // Keep split routing even when every role is disconnected. Do not request
+  // tokens or update status for a role that the owner explicitly disabled.
+  const pollable = mailboxes.filter(({ status }) => status === "CONNECTED" || status === "NEEDS_ATTENTION");
+  if (pollable.length === 0) {
+    return { ...emptyResult("No split mailbox is enabled for syncing."), mailboxes: [] };
+  }
+  const results: SyncResult["mailboxes"] = [];
+  for (const row of pollable) {
+    try {
+      const outcome = await syncOneSplitMailbox(row, trigger);
+      results.push({ role: row.role, address: row.address, ok: outcome.ok, processed: outcome.processed, skipped: outcome.skipped, failed: outcome.failed, detail: outcome.detail });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "Mailbox poll failed.";
+      await writeAudit({
+        action: "email.sync_failed",
+        entityType: "MailboxConnection",
+        entityId: `${row.role}:${row.address}`,
+        actorLabel: "system",
+        meta: { role: row.role, address: row.address, detail },
+      }).catch(() => undefined);
+      results.push({ role: row.role, address: row.address, ok: false, processed: 0, skipped: 0, failed: 1, detail });
+    }
+  }
+  const ok = results.every((entry) => entry.ok);
+  return {
+    ok,
+    processed: results.reduce((sum, entry) => sum + entry.processed, 0),
+    skipped: results.reduce((sum, entry) => sum + entry.skipped, 0),
+    failed: results.reduce((sum, entry) => sum + entry.failed, 0),
+    detail: results.map((entry) => `${entry.role} (${entry.address}): ${entry.ok ? "ok" : "failed"} — ${entry.detail}`).join(" | "),
+    mailboxes: results,
+  };
+}
+
 type InternalSyncResult = SyncResult & {
   nextConfig: Partial<EmailConfig>;
   stats?: Partial<EmailStats>;
@@ -276,6 +403,7 @@ async function ingestAttachmentSet(
 async function gmailMessage(
   token: string,
   id: string,
+  mailboxContext: MailboxContext = null,
 ): Promise<{ ok: true; ingested: boolean } | { ok: false; error: string }> {
   const fetchMessage = async () => fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=full`, {
     headers: { Authorization: `Bearer ${token}` },
@@ -374,7 +502,9 @@ async function gmailMessage(
     bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
     receivedAt,
     attachments: accepted,
-  });
+    mailboxRole: mailboxContext?.role ?? null,
+    mailboxAddress: mailboxContext?.address ?? null,
+  } as any);
   if (supplierReply.handled) {
     if (supplierReply.enqueueFailed) {
       return { ok: false, error: "Supplier reply follow-up could not be enqueued." };
@@ -407,6 +537,8 @@ async function gmailMessage(
     bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
     receivedAt,
     attachments: accepted,
+    mailboxRole: mailboxContext?.role ?? null,
+    mailboxAddress: mailboxContext?.address ?? null,
   } as any);
   if (counteroffer.handled) {
     return {
@@ -431,7 +563,9 @@ async function gmailMessage(
     bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
     receivedAt,
     attachments: accepted,
-  });
+    mailboxRole: mailboxContext?.role ?? null,
+    mailboxAddress: mailboxContext?.address ?? null,
+  } as any);
   if (acceptance.handled) {
     if (attachmentFailures.length > 0) {
       await writeAudit({
@@ -443,6 +577,19 @@ async function gmailMessage(
       });
     }
     return { ok: true, ingested: !acceptance.duplicate };
+  }
+
+  if (mailboxContext?.role === "PROCUREMENT") {
+    // Customer-like mail in Procurement that did not match a verified quotation
+    // thread is kept out of commercial records until it is resolved.
+    await writeAudit({
+      action: "email.wrong_inbox_quarantined",
+      entityType: "MailboxConnection",
+      entityId: `PROCUREMENT:${mailboxContext.address}`,
+      actorLabel: "system",
+      meta: { from, subject, externalMessageId: messageId },
+    }).catch(() => undefined);
+    return { ok: true, ingested: false };
   }
 
   const gmailHeaders: Record<string, string> = {};
@@ -477,7 +624,7 @@ async function gmailMessage(
   return { ok: true, ingested: !result.duplicate };
 }
 
-async function syncGmail(token: string, config: EmailConfig, trigger: string): Promise<InternalSyncResult> {
+async function syncGmail(token: string, config: EmailConfig, trigger: string, mailboxContext: MailboxContext = null): Promise<InternalSyncResult> {
   let processed = 0;
   let skipped = 0;
   let failed = 0;
@@ -587,7 +734,7 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string): P
   for (let i = 0; i < unique.length; i++) {
     const id = unique[i];
     try {
-      const outcome = await gmailMessage(token, id);
+      const outcome = await gmailMessage(token, id, mailboxContext);
       if (!outcome.ok) {
         failed += 1;
         failures.push(outcome.error);
@@ -709,7 +856,7 @@ type MessageOutcome = {
   attachmentsFailed: number;
 };
 
-async function graphIngest(token: string, message: GraphMessage): Promise<MessageOutcome> {
+async function graphIngest(token: string, message: GraphMessage, mailboxContext: MailboxContext = null): Promise<MessageOutcome> {
   const from = parseEmailAddress(message.from?.emailAddress?.address ?? "");
   if (!from) throw new Error("Message has no usable sender address.");
 
@@ -747,7 +894,9 @@ async function graphIngest(token: string, message: GraphMessage): Promise<Messag
     bodyHtml: message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
     receivedAt,
     attachments: accepted,
-  });
+    mailboxRole: mailboxContext?.role ?? null,
+    mailboxAddress: mailboxContext?.address ?? null,
+  } as any);
   if (supplierReply.handled) {
     if (supplierReply.enqueueFailed) {
       throw new Error("Supplier reply follow-up could not be enqueued.");
@@ -786,6 +935,8 @@ async function graphIngest(token: string, message: GraphMessage): Promise<Messag
     bodyHtml: message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
     receivedAt,
     attachments: accepted,
+    mailboxRole: mailboxContext?.role ?? null,
+    mailboxAddress: mailboxContext?.address ?? null,
   } as any);
   if (counteroffer.handled) {
     return {
@@ -813,7 +964,9 @@ async function graphIngest(token: string, message: GraphMessage): Promise<Messag
     bodyHtml: message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
     receivedAt,
     attachments: accepted,
-  });
+    mailboxRole: mailboxContext?.role ?? null,
+    mailboxAddress: mailboxContext?.address ?? null,
+  } as any);
   if (acceptance.handled) {
     if (attachmentFailures.length > 0) {
       await writeAudit({
@@ -828,6 +981,23 @@ async function graphIngest(token: string, message: GraphMessage): Promise<Messag
       ingested: !acceptance.duplicate,
       ignored: false,
       outcome: acceptance.duplicate ? "DUPLICATE" : "CUSTOMER_ACCEPTANCE",
+      attachmentsProcessed: accepted.length,
+      attachmentsFailed: attachmentFailures.length,
+    };
+  }
+
+  if (mailboxContext?.role === "PROCUREMENT") {
+    await writeAudit({
+      action: "email.wrong_inbox_quarantined",
+      entityType: "MailboxConnection",
+      entityId: `PROCUREMENT:${mailboxContext.address}`,
+      actorLabel: "system",
+      meta: { from, subject: message.subject ?? null, externalMessageId: message.internetMessageId ?? null },
+    }).catch(() => undefined);
+    return {
+      ingested: false,
+      ignored: true,
+      outcome: "IGNORED",
       attachmentsProcessed: accepted.length,
       attachmentsFailed: attachmentFailures.length,
     };
@@ -901,10 +1071,23 @@ export function initialGraphDeltaUrlSince(folder: string, since: Date | string, 
   );
 }
 
+function trustedGraphInboxCursor(value: unknown): value is string {
+  if (typeof value !== "string" || !value) return false;
+  try {
+    const url = new URL(value);
+    // Do not rewrite Microsoft's opaque URL or follow an off-origin redirect/continuation.
+    return url.origin === "https://graph.microsoft.com" && !url.username && !url.password && !url.hash;
+  } catch {
+    return false;
+  }
+}
+
 async function syncGraph(
   token: string,
   config: EmailConfig,
   trigger: "poll" | "push" | "manual" | "initial" = "poll",
+  mailboxContext: MailboxContext = null,
+  mailboxRow: MailboxRow | null = null,
 ): Promise<InternalSyncResult> {
   let processed = 0;
   let skipped = 0;
@@ -918,10 +1101,30 @@ async function syncGraph(
   let currentToken = token;
   let refreshed = false;
   let resetApplied = false;
-  let cursor: string | undefined = config.deltaLink;
+  let cursor = trustedGraphInboxCursor(config.deltaLink) ? config.deltaLink : undefined;
+  const mailboxEmail = (mailboxContext?.address ?? config.accountEmail)?.trim().toLowerCase() || null;
+  const mailboxGraphUserId = config.graphUserId ?? null;
+  const saved = config.graphInboxContinuation;
+  const continuation = saved?.folder === folder && saved.baseDeltaLink === (cursor ?? null) &&
+    saved.accountEmail === mailboxEmail && saved.graphUserId === mailboxGraphUserId &&
+    trustedGraphInboxCursor(saved.url) ? saved : null;
+  let resumeUrl: string | null = continuation?.url ?? null;
   let isInitial = !cursor;
-  let cutoff = isInitial ? Date.now() - boundedDays * 24 * 60 * 60 * 1000 : 0;
-  let url: string | null = cursor ?? initialGraphDeltaUrl(folder, boundedDays);
+  let cutoff = isInitial
+    ? (continuation?.initialCutoffMs ?? Date.now() - boundedDays * 24 * 60 * 60 * 1000) : 0;
+  let url: string | null = resumeUrl ?? cursor ?? initialGraphDeltaUrl(folder, boundedDays);
+  const visited = new Set<string>();
+  let pages = 0;
+  const continuationConfig = () => ({
+    graphInboxContinuation: resumeUrl ? {
+      url: resumeUrl,
+      folder,
+      accountEmail: mailboxEmail,
+      graphUserId: mailboxGraphUserId,
+      baseDeltaLink: cursor ?? null,
+      initialCutoffMs: isInitial ? cutoff : null,
+    } : null,
+  });
   let scanned = 0;
   let accountEmail = config.accountEmail;
   if (!accountEmail) {
@@ -953,16 +1156,18 @@ async function syncGraph(
     skipped,
     failed,
     detail,
-    nextConfig: { folder, deltaLink: cursor },
+    nextConfig: { folder, deltaLink: cursor, ...continuationConfig() },
     stats: runStats(),
     initialCompleted: config.initialSyncCompleted ?? false,
   });
 
-  while (url && scanned < env.EMAIL_MAX_MESSAGES_PER_RUN) {
+  while (url && scanned < env.EMAIL_MAX_MESSAGES_PER_RUN && pages < Math.max(1, env.EMAIL_MAX_MESSAGES_PER_RUN)) {
+    if (visited.has(url)) return fail("Microsoft returned a repeating inbox continuation.");
     let response: Response;
     try {
       response = await graphFetch(url, currentToken, {
         headers: { Prefer: 'outlook.body-content-type="text"' },
+        redirect: "error",
       });
     } catch (error) {
       return fail(
@@ -972,7 +1177,9 @@ async function syncGraph(
 
     if (response.status === 401 && !refreshed) {
       refreshed = true;
-      const next = await getAccessToken("microsoft", { force: true });
+      const next = mailboxRow
+        ? await getMailboxAccessToken(mailboxRow, { force: true })
+        : await getAccessToken("microsoft", { force: true });
       if (next) {
         currentToken = next;
         continue;
@@ -985,6 +1192,8 @@ async function syncGraph(
       if (resetApplied) return fail("Microsoft's mailbox sync cursor keeps expiring. Try again later.");
       resetApplied = true;
       cursor = undefined;
+      resumeUrl = null;
+      visited.clear();
       isInitial = true;
       cutoff = Date.now() - boundedDays * 24 * 60 * 60 * 1000;
       url = initialGraphDeltaUrl(folder, boundedDays);
@@ -1008,6 +1217,15 @@ async function syncGraph(
       "@odata.deltaLink"?: string;
     };
 
+    const next = data["@odata.nextLink"];
+    const delta = data["@odata.deltaLink"];
+    if ((next !== undefined && !trustedGraphInboxCursor(next)) ||
+        (delta !== undefined && !trustedGraphInboxCursor(delta)) ||
+        (next && (delta || next === url || visited.has(next)))) {
+      return fail("Microsoft returned an invalid inbox continuation.");
+    }
+    visited.add(url);
+    pages++;
     for (const message of data.value ?? []) {
       // Delta reports removals and read/unread changes that are not new mail.
       if (message["@removed"]) continue;
@@ -1018,7 +1236,7 @@ async function syncGraph(
       }
       scanned += 1;
       try {
-        const outcome = await graphIngest(currentToken, message);
+        const outcome = await graphIngest(currentToken, message, mailboxContext);
         if (outcome.ingested) processed += 1;
         else skipped += 1;
         if (outcome.outcome === "ENQUIRY") enquiriesCreated += 1;
@@ -1032,18 +1250,27 @@ async function syncGraph(
       }
     }
 
-    // Never advance past a message that failed: keeping the previous cursor
-    // replays it next run, and deduplication prevents duplicates.
-    if (failed === 0 && data["@odata.deltaLink"]) cursor = data["@odata.deltaLink"];
-    url = data["@odata.nextLink"] ?? null;
+    // Checkpoint only completely handled pages. On a failure, keep the start
+    // of this page (or the prior completed delta for page one) for safe replay.
+    if (failed > 0) break;
+    if (delta) {
+      cursor = delta;
+      resumeUrl = null;
+    } else if (next) {
+      resumeUrl = next;
+    }
+    url = next ?? null;
   }
 
-  // Only a completed page round yields a deltaLink. If the per-run limit was
-  // reached first, the previous cursor is kept and the next run replays safely.
+  // A partial page chain resumes from the stored nextLink on the next poll;
+  // only the terminal page promotes the new deltaLink.
   const completed = Boolean(cursor);
-  const subscription = await ensureGraphSubscription(currentToken, config);
+  const subscription = mailboxRow
+    ? { ok: true, detail: "Push notifications use the mailbox role routing when configured.", pushStatus: "NOT_CONFIGURED" as const }
+    : await ensureGraphSubscription(currentToken, config);
   const nextConfig: Partial<EmailConfig> = {
     deltaLink: cursor,
+    ...continuationConfig(),
     folder,
     accountEmail,
     initialSyncDays: boundedDays,
@@ -1064,7 +1291,7 @@ async function syncGraph(
     config.outboundSyncEnabled === true ||
     process.env.OUTLOOK_SENT_ITEMS_SYNC === "true";
   if (sentEnabled) {
-    const sentResult = await syncGraphSentItems(currentToken, config, trigger, accountEmail);
+    const sentResult = await syncGraphSentItems(currentToken, config, trigger, accountEmail, mailboxRow);
     nextConfig.sentDeltaLink = sentResult.deltaLink;
     nextConfig.sentItemsDeltaLink = sentResult.deltaLink;
     nextConfig.outboundDeltaLink = sentResult.deltaLink;
@@ -1099,6 +1326,7 @@ async function syncGraphSentItems(
   config: EmailConfig,
   trigger: string,
   accountEmail?: string,
+  mailboxRow: MailboxRow | null = null,
 ): Promise<{
   ok: boolean;
   processed: number;
@@ -1138,7 +1366,9 @@ async function syncGraphSentItems(
 
     if (response.status === 401 && !refreshed) {
       refreshed = true;
-      const next = await getAccessToken("microsoft", { force: true });
+      const next = mailboxRow
+        ? await getMailboxAccessToken(mailboxRow, { force: true })
+        : await getAccessToken("microsoft", { force: true });
       if (next) {
         currentToken = next;
         continue;
@@ -1558,7 +1788,7 @@ export async function saveOutlookPreferences(input: {
       initialSyncDays: days,
       autoSyncEnabled: input.autoSyncEnabled,
       ...(folderChanged
-        ? { deltaLink: null, subscriptionId: null, subscriptionExpiresAt: null, initialSyncCompleted: false, syncStatus: "CONNECTING" }
+        ? { deltaLink: null, graphInboxContinuation: null, subscriptionId: null, subscriptionExpiresAt: null, initialSyncCompleted: false, syncStatus: "CONNECTING" }
         : {}),
     },
   });

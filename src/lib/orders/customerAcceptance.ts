@@ -521,6 +521,8 @@ export async function ingestCustomerAcceptanceReply(input: {
   bodyHtml?: string | null;
   receivedAt?: Date;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
+  mailboxRole?: string | null;
+  mailboxAddress?: string | null;
 }): Promise<IngestAcceptanceResult> {
   const from = input.from.trim().toLowerCase();
   if (!from) return { handled: false, reason: "No sender address." };
@@ -622,6 +624,8 @@ export async function ingestCustomerAcceptanceReply(input: {
       bodyTablesJson: bodyTables.length > 0 ? stringifyJson(bodyTables) : null,
       extractionJson: stringifyJson({ status: "PENDING" }),
       comparisonJson: stringifyJson({ status: "PENDING" }),
+      mailboxRole: input.mailboxRole ?? null,
+      mailboxAddress: input.mailboxAddress ?? null,
       receivedAt: input.receivedAt ?? new Date(),
     },
       select: { id: true },

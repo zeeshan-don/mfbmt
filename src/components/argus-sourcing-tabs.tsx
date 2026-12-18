@@ -8,6 +8,8 @@ import {
   reconcileArgusMessageAction,
   retryArgusMessageAction,
   runArgusAction,
+  recomputeArgusAllocationAction,
+  selectArgusOfferAction,
 } from "@/app/actions/unattended";
 
 export type ArgusMessageView = {
@@ -33,6 +35,9 @@ export type ArgusOfferVersionView = {
   currency: string | null;
   priceBasis: string;
   leadTimeDays: number | null;
+  quantityAvailable: number | null;
+  moq: number | null;
+  packSize: number | null;
   validityDate: string | null;
   responseStatus: string;
   matchStatus: string;
@@ -55,12 +60,74 @@ export type ArgusSupplierView = {
 };
 
 export type ArgusLineOption = {
+  offerVersionId: string;
   supplierName: string;
   unitPrice: number;
+  currency: string | null;
   leadDays: number | null;
   deliveryDate: string | null;
   eligible: boolean;
   exclusionReason: string | null;
+  originalUnitPrice: number | null;
+  latestUnitPrice: number | null;
+  validityDate: string | null;
+  matchStatus: string;
+  version: number;
+  sourceReplyId: string | null;
+};
+
+export type ArgusOfferStateView = {
+  offerVersionId: string;
+  supplierName: string;
+  version: number;
+  status: string;
+  reason: string | null;
+  eligible: boolean;
+  unitPrice: number | null;
+  originalUnitPrice: number | null;
+  latestUnitPrice: number | null;
+  currency: string | null;
+  quantityAvailable: number | null;
+  moq: number | null;
+  packSize: number | null;
+  validityDate: string | null;
+  matchStatus: string;
+  leadTimeDays: number | null;
+  sourceReplyId: string | null;
+};
+
+export type ArgusBasketLineView = {
+  lineNo: number;
+  supplierName: string;
+  purchaseQty: number;
+  unitPrice: number | null;
+  lineTotal: number | null;
+  leadTimeDays: number | null;
+  deliveryDate: string | null;
+  option: string;
+};
+
+export type ArgusBasketSupplierView = {
+  supplierId: string;
+  supplierName: string;
+  subtotal: number | null;
+  freight: number | null;
+  discount: number | null;
+  express: number | null;
+  total: number | null;
+  lineCount: number;
+  latestDeliveryDate: string | null;
+};
+
+export type ArgusBasketView = {
+  kind: "STANDARD" | "FASTER";
+  label: string;
+  feasible: boolean;
+  solverStatus: string;
+  total: number | null;
+  deadline: string | null;
+  lines: ArgusBasketLineView[];
+  suppliers: ArgusBasketSupplierView[];
 };
 
 export type ArgusLineView = {
@@ -78,6 +145,8 @@ export type ArgusLineView = {
   leadTimeDays: number | null;
   reason: string | null;
   options: ArgusLineOption[];
+  offerStates: ArgusOfferStateView[];
+  currency: string;
 };
 
 export type ArgusPolicyView = {
@@ -129,6 +198,10 @@ export type ArgusOverviewView = {
   salesOrders: number;
   purchaseOrders: number;
   deliveredEvents: number;
+  currency: string;
+  provisional: boolean;
+  standardBasket: ArgusBasketView;
+  fasterBasket: ArgusBasketView | null;
 };
 
 export type ArgusSourcingTabsProps = {
@@ -209,20 +282,29 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
 
   const selectedTotal = option === "FASTER" ? overview.fasterTotal : overview.standardTotal;
   const selectedDate = option === "FASTER" ? overview.fasterDeliveryDate : overview.deliveryDate;
+  const selectedBasket = option === "FASTER" ? overview.fasterBasket : overview.standardBasket;
   const selectedLines = useMemo(
     () =>
       lines.map((line) => {
         if (line.status === "STOCK") return line;
-        const fastest = line.options
-          .filter((entry) => entry.eligible)
-          .sort((a, b) => (a.leadDays ?? 999) - (b.leadDays ?? 999))[0];
-        if (option === "FASTER" && fastest && fastest.supplierName !== line.supplierName) {
-          return { ...line, fasterOption: fastest };
-        }
-        return line;
+        const assignment = selectedBasket?.lines.find((entry) => entry.lineNo === line.lineNo);
+        if (!assignment) return line;
+        return {
+          ...line,
+          supplierName: assignment.supplierName,
+          unitPrice: assignment.unitPrice,
+          lineTotal: assignment.lineTotal,
+          leadTimeDays: assignment.leadTimeDays,
+          deliveryDate: assignment.deliveryDate,
+        };
       }),
-    [lines, option],
+    [lines, selectedBasket],
   );
+  const currency = overview.currency ?? "AED";
+  const basketDifference =
+    overview.standardBasket.total != null && overview.fasterBasket?.total != null
+      ? Math.round((overview.fasterBasket.total - overview.standardBasket.total) * 100) / 100
+      : null;
 
   const tabs: Array<{ key: typeof tab; label: string }> = [
     { key: "overview", label: "Overview" },
@@ -255,7 +337,7 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
             <Badge status={overview.planStatus} />
             {canViewCosts && overview.standardTotal != null ? (
               <span className="rounded-full border border-accent/40 bg-surface px-3 py-1 text-sm font-medium text-ink">
-                {money(overview.standardTotal)}
+                {money(overview.standardTotal, currency)}
               </span>
             ) : null}
           </div>
@@ -278,6 +360,98 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
       </div>
 
       <div className="p-4 sm:p-6">
+        {overview.provisional ? (
+          <div className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-900" role="status">
+            <span className="font-semibold">Provisional — partial result.</span> Some lines are still awaiting replies or are unresolved. The basket can change when more offers arrive.
+          </div>
+        ) : null}
+
+        <div id="compare-suppliers" className="mb-5 space-y-3 rounded-xl border border-line bg-surface2 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-ink">Compare suppliers</h3>
+              <p className="mt-0.5 text-xs text-soft">
+                Exact solver assignments and freight for the recommended and fastest compliant baskets. Viewing or selecting an offer updates a draft only: no email is sent and no purchase is committed.
+              </p>
+            </div>
+            {canViewCosts && basketDifference != null ? (
+              <span className="rounded-full border border-line bg-elevated px-3 py-1 text-xs font-medium text-ink">
+                Fastest is {money(Math.abs(basketDifference), currency)} {basketDifference >= 0 ? "more" : "less"} than recommended
+              </span>
+            ) : null}
+          </div>
+          <div className="grid gap-3 lg:grid-cols-2">
+            {[overview.standardBasket, overview.fasterBasket].filter((basket): basket is ArgusBasketView => Boolean(basket)).map((basket) => (
+              <div key={basket.kind} className="rounded-xl border border-line bg-surface p-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-ink">{basket.label}</p>
+                    <p className="mt-0.5 text-[11px] text-muted">
+                      Deadline {dateLabel(basket.deadline)} · {basket.feasible ? "Compliant" : `Not available (${basket.solverStatus.toLowerCase()})`}
+                    </p>
+                  </div>
+                  {canViewCosts ? (
+                    <p className="text-sm font-semibold text-ink">{money(basket.total, currency)}</p>
+                  ) : (
+                    <p className="text-xs text-muted">Cost restricted</p>
+                  )}
+                </div>
+                {basket.feasible ? (
+                  <>
+                    <div className="mt-2 overflow-x-auto">
+                      <table className="w-full min-w-[420px] text-left text-[11px]">
+                        <thead className="text-muted">
+                          <tr>
+                            <th className="py-1 pr-2 font-medium">Line</th>
+                            <th className="py-1 pr-2 font-medium">Supplier</th>
+                            <th className="py-1 pr-2 text-right font-medium">Qty</th>
+                            {canViewCosts ? <th className="py-1 pr-2 text-right font-medium">Unit</th> : null}
+                            {canViewCosts ? <th className="py-1 pr-2 text-right font-medium">Line total</th> : null}
+                            <th className="py-1 font-medium">Lead</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {basket.lines.map((entry) => (
+                            <tr key={`${basket.kind}-${entry.lineNo}`} className="border-t border-line/60">
+                              <td className="py-1 pr-2 text-ink">{entry.lineNo}</td>
+                              <td className="py-1 pr-2 text-ink">{entry.supplierName}</td>
+                              <td className="py-1 pr-2 text-right text-ink">{entry.purchaseQty}</td>
+                              {canViewCosts ? <td className="py-1 pr-2 text-right text-ink">{money(entry.unitPrice, currency)}</td> : null}
+                              {canViewCosts ? <td className="py-1 pr-2 text-right text-ink">{money(entry.lineTotal, currency)}</td> : null}
+                              <td className="py-1 text-soft">
+                                {entry.leadTimeDays == null ? "—" : `${entry.leadTimeDays} day(s)`}
+                                <span className="block text-[10px] text-muted">{dateLabel(entry.deliveryDate)}</span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {basket.suppliers.length > 0 ? (
+                      <ul className="mt-2 space-y-1 border-t border-line pt-2 text-[11px]">
+                        {basket.suppliers.map((supplier) => (
+                          <li key={`${basket.kind}-${supplier.supplierId}`} className="flex flex-wrap justify-between gap-2 text-soft">
+                            <span className="text-ink">{supplier.supplierName} · {supplier.lineCount} line(s) · arrives {dateLabel(supplier.latestDeliveryDate)}</span>
+                            {canViewCosts ? (
+                              <span>
+                                Subtotal {money(supplier.subtotal, currency)} · Freight {money(supplier.freight, currency)}
+                                {supplier.discount ? ` · Discount ${money(supplier.discount, currency)}` : ""}
+                                {supplier.express ? ` · Express ${money(supplier.express, currency)}` : ""} · Delivered {money(supplier.total, currency)}
+                              </span>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </>
+                ) : (
+                  <p className="mt-2 text-xs text-soft">No compliant assignment exists for this basket.</p>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+
         {tab === "overview" ? (
           <div className="space-y-5">
             {overview.invalidatedReason ? (
@@ -309,21 +483,21 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
               </div>
               <div className="rounded-xl border border-line bg-surface2 p-4">
                 <p className="text-[11px] uppercase tracking-wider text-muted">Delivered cost</p>
-                <p className="mt-1 text-2xl font-semibold text-ink">{canViewCosts ? money(overview.standardTotal) : "Restricted"}</p>
+                <p className="mt-1 text-2xl font-semibold text-ink">{canViewCosts ? money(overview.standardTotal, currency) : "Restricted"}</p>
                 <p className="mt-1 text-xs text-soft">
                   {canViewCosts && overview.fasterTotal != null
-                    ? `Faster: ${money(overview.fasterTotal)} (${money(overview.fasterIncremental)} more)`
+                    ? `Faster: ${money(overview.fasterTotal, currency)} (${money(overview.fasterIncremental, currency)} more)`
                     : "Standard delivery option"}
                 </p>
               </div>
               <div className="rounded-xl border border-line bg-surface2 p-4">
                 <p className="text-[11px] uppercase tracking-wider text-muted">Quoted reduction</p>
-                <p className="mt-1 text-2xl font-semibold text-ok">{canViewCosts ? money(overview.quotedReduction) : "Restricted"}</p>
-                <p className="mt-1 text-xs text-soft">Against first comparable offer {canViewCosts ? money(overview.firstComparableTotal) : ""}</p>
+                <p className="mt-1 text-2xl font-semibold text-ok">{canViewCosts ? money(overview.quotedReduction, currency) : "Restricted"}</p>
+                <p className="mt-1 text-xs text-soft">Against first comparable offer {canViewCosts ? money(overview.firstComparableTotal, currency) : ""}</p>
               </div>
               <div className="rounded-xl border border-line bg-surface2 p-4">
                 <p className="text-[11px] uppercase tracking-wider text-muted">Realized savings</p>
-                <p className="mt-1 text-2xl font-semibold text-ink">{canViewCosts ? money(overview.realizedSavings) : "Restricted"}</p>
+                <p className="mt-1 text-2xl font-semibold text-ink">{canViewCosts ? money(overview.realizedSavings, currency) : "Restricted"}</p>
                 <p className="mt-1 text-xs text-soft">Recognized only after purchase evidence</p>
               </div>
             </div>
@@ -366,7 +540,7 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
                               </span>
                               <span className="argus-money shrink-0 text-xs text-soft">
                                 {supplier.selectedCount} product{supplier.selectedCount === 1 ? "" : "s"}
-                                {canViewCosts && supplier.total != null ? ` · ${money(supplier.total)}` : ""}
+                                {canViewCosts && supplier.total != null ? ` · ${money(supplier.total, currency)}` : ""}
                               </span>
                             </button>
                           </li>
@@ -552,7 +726,7 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
                         <span>{supplier.requestedCount} requested</span>
                         <span>{supplier.selectedCount} selected</span>
                         <span>Arrives {supplier.arrival ?? "—"}</span>
-                        {canViewCosts ? <span className="font-medium text-ink">{money(supplier.total)}</span> : null}
+                        {canViewCosts ? <span className="font-medium text-ink">{money(supplier.total, currency)}</span> : null}
                       </div>
                     </button>
                     {open ? (
@@ -645,7 +819,7 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
                                       <td className="py-1.5 pr-3 text-soft">{entry.responseStatus.toLowerCase()}</td>
                                       {canViewCosts ? (
                                         <td className="py-1.5 pr-3 text-right text-ink">
-                                          {money(entry.unitPrice, entry.currency ?? "AED")}
+                                          {money(entry.unitPrice, entry.currency ?? currency)}
                                           <span className="block text-[10px] text-muted">{entry.priceBasis.replaceAll("_", " ").toLowerCase()}</span>
                                         </td>
                                       ) : null}
@@ -680,6 +854,15 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
               <div>
                 <h3 className="text-sm font-semibold text-ink">Compare delivery options</h3>
                 <p className="mt-0.5 text-xs text-soft">Viewing an option recalculates the display only. Nothing is sent or committed.</p>
+                {canManage ? (
+                  <form action={recomputeArgusAllocationAction} className="mt-2">
+                    <input type="hidden" name="enquiryId" value={enquiryId} />
+                    <input type="hidden" name="returnTo" value={returnTo} />
+                    <button type="submit" className="rounded-lg border border-line bg-elevated px-2.5 py-1.5 text-xs font-medium text-ink hover:bg-elevated">
+                      Recalculate recommended basket
+                    </button>
+                  </form>
+                ) : null}
               </div>
               <div className="inline-flex rounded-full border border-line bg-elevated p-0.5" role="group" aria-label="Delivery option">
                 {(["STANDARD", "FASTER"] as const).map((entry) => (
@@ -703,17 +886,17 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
               <div className="grid gap-3 sm:grid-cols-3">
                 <div className="rounded-xl border border-line p-4">
                   <p className="text-[11px] uppercase tracking-wider text-muted">Selected option total</p>
-                  <p className="mt-1 text-2xl font-semibold text-ink">{money(selectedTotal)}</p>
-                  <p className="mt-1 text-xs text-soft">Delivered to Jebel Ali by {dateLabel(selectedDate)}</p>
+                  <p className="mt-1 text-2xl font-semibold text-ink">{money(selectedTotal, currency)}</p>
+                  <p className="mt-1 text-xs text-soft">Delivered total by {dateLabel(selectedDate)}</p>
                 </div>
                 <div className="rounded-xl border border-line p-4">
-                  <p className="text-[11px] uppercase tracking-wider text-muted">Faster incremental cost</p>
-                  <p className="mt-1 text-2xl font-semibold text-ink">{money(overview.fasterIncremental)}</p>
-                  <p className="mt-1 text-xs text-soft">One express shipment charge on C plus repriced lines where relevant</p>
+                  <p className="text-[11px] uppercase tracking-wider text-muted">Fastest vs recommended</p>
+                  <p className="mt-1 text-2xl font-semibold text-ink">{money(overview.fasterIncremental, currency)}</p>
+                  <p className="mt-1 text-xs text-soft">Difference between the fastest compliant and recommended delivered baskets</p>
                 </div>
                 <div className="rounded-xl border border-line p-4">
                   <p className="text-[11px] uppercase tracking-wider text-muted">First comparable</p>
-                  <p className="mt-1 text-2xl font-semibold text-ink">{money(overview.firstComparableTotal)}</p>
+                  <p className="mt-1 text-2xl font-semibold text-ink">{money(overview.firstComparableTotal, currency)}</p>
                   <p className="mt-1 text-xs text-soft">Same quantity, specification and scope</p>
                 </div>
               </div>
@@ -765,8 +948,8 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
                           {effectiveLead == null ? "—" : `${effectiveLead} day(s)`}
                           <span className="block text-[10px] text-muted">{dateLabel(effectiveArrival)}</span>
                         </td>
-                        {canViewCosts ? <td className="px-3 py-2 text-right text-ink">{money(effectiveUnit)}</td> : null}
-                        {canViewCosts ? <td className="px-3 py-2 text-right font-medium text-ink">{money(effectiveTotal)}</td> : null}
+                        {canViewCosts ? <td className="px-3 py-2 text-right text-ink">{money(effectiveUnit, currency)}</td> : null}
+                        {canViewCosts ? <td className="px-3 py-2 text-right font-medium text-ink">{money(effectiveTotal, currency)}</td> : null}
                         <td className="px-3 py-2">
                           <Badge status={faster ? "FASTER_OPTION" : line.status} />
                         </td>
@@ -776,6 +959,86 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
                 </tbody>
               </table>
             </div>
+
+            {canManage && lines.some((line) => line.offerStates.length > 0) ? (
+              <div className="rounded-xl border border-line p-4">
+                <h3 className="text-sm font-semibold text-ink">Use a different offer</h3>
+                <p className="mt-0.5 text-xs text-soft">
+                  Choosing an offer previews the recalculated basket, then saves a draft only after confirmation. No email is sent and no purchase is committed. Invalid, expired, off-spec, declined, and excluded offers cannot be selected.
+                </p>
+                <div className="mt-3 space-y-3">
+                  {lines.map((line) =>
+                    line.offerStates.length > 0 ? (
+                      <details key={line.lineNo} className="rounded-lg border border-line p-3">
+                        <summary className="cursor-pointer text-sm font-medium text-ink">Line {line.lineNo} · {line.description}</summary>
+                        <div className="mt-2 overflow-x-auto">
+                          <table className="w-full min-w-[720px] text-left text-[11px]">
+                            <thead className="text-muted">
+                              <tr>
+                                <th className="py-1 pr-2 font-medium">Supplier</th>
+                                <th className="py-1 pr-2 font-medium">Ver</th>
+                                <th className="py-1 pr-2 text-right font-medium">Original rate</th>
+                                <th className="py-1 pr-2 text-right font-medium">Latest verified rate</th>
+                                <th className="py-1 pr-2 text-right font-medium">Qty available</th>
+                                <th className="py-1 pr-2 font-medium">Expires</th>
+                                <th className="py-1 pr-2 font-medium">Spec check</th>
+                                <th className="py-1 pr-2 font-medium">Status</th>
+                                <th className="py-1 font-medium">Source reply</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {line.offerStates.map((state) => (
+                                <tr key={state.offerVersionId} className="border-t border-line/60 align-top">
+                                  <td className="py-1.5 pr-2 text-ink">{state.supplierName}</td>
+                                  <td className="py-1.5 pr-2 text-soft">v{state.version}</td>
+                                  <td className="py-1.5 pr-2 text-right text-soft">
+                                    {canViewCosts ? money(state.originalUnitPrice, state.currency ?? currency) : "Restricted"}
+                                  </td>
+                                  <td className="py-1.5 pr-2 text-right text-ink">
+                                    {canViewCosts ? money(state.latestUnitPrice, state.currency ?? currency) : "Restricted"}
+                                  </td>
+                                  <td className="py-1.5 pr-2 text-right text-soft">
+                                    {state.quantityAvailable == null ? "—" : state.quantityAvailable}
+                                    {state.moq ? <span className="block text-[10px] text-muted">MOQ {state.moq}</span> : null}
+                                  </td>
+                                  <td className="py-1.5 pr-2 text-soft">{dateLabel(state.validityDate)}</td>
+                                  <td className="py-1.5 pr-2 text-soft">{state.matchStatus.toLowerCase()}</td>
+                                  <td className="py-1.5 pr-2">
+                                    <span className={state.eligible ? "font-medium text-ok" : "text-danger"}>
+                                      {state.status.replaceAll("_", " ")}
+                                    </span>
+                                    {state.reason ? <span className="block text-[10px] text-muted">{state.reason}</span> : null}
+                                  </td>
+                                  <td className="py-1.5">
+                                    {state.sourceReplyId ? (
+                                      <span className="text-soft" data-source-reply={state.sourceReplyId}>
+                                        Reply {state.sourceReplyId.slice(0, 8)}
+                                      </span>
+                                    ) : (
+                                      <span className="text-muted">—</span>
+                                    )}
+                                    {state.eligible && canManage ? (
+                                      <form action={selectArgusOfferAction} className="mt-1">
+                                        <input type="hidden" name="enquiryId" value={enquiryId} />
+                                        <input type="hidden" name="offerVersionId" value={state.offerVersionId} />
+                                        <input type="hidden" name="returnTo" value={returnTo} />
+                                        <button type="submit" className="rounded-lg border border-line bg-elevated px-2.5 py-1.5 text-xs font-medium text-ink hover:bg-elevated">
+                                          Use this offer
+                                        </button>
+                                      </form>
+                                    ) : null}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </details>
+                    ) : null,
+                  )}
+                </div>
+              </div>
+            ) : null}
 
             {excludedAlternatives.length > 0 ? (
               <div className="rounded-xl border border-line p-4">

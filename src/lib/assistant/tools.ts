@@ -2586,8 +2586,9 @@ export function assistantTool(name: string): AssistantTool | null {
 }
 
 /** Serializable tool documentation for the planning prompt. Never includes execute. */
-export function assistantToolCatalog() {
-  return ASSISTANT_TOOLS.map((tool) => ({
+export function assistantToolCatalog(readOnly = false) {
+  const tools = readOnly ? ASSISTANT_TOOLS.filter((tool) => tool.category === "READ") : ASSISTANT_TOOLS;
+  return tools.map((tool) => ({
     name: tool.name,
     title: tool.title,
     description: tool.description,

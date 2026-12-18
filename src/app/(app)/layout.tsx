@@ -3,12 +3,13 @@ import { canViewPlatformCosts, requireUser } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { ROUTINE_ALERT_TYPES } from "@/lib/audit";
 import { AppSidebar, MobileNav, MobileTabBar } from "@/components/nav";
+import { AskArgusLauncher } from "@/components/ask-argus-launcher";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { RealtimeRefresh } from "@/components/realtime-refresh";
 import { isDemoMode } from "@/lib/env";
 import { workerLiveness, type WorkerLiveness } from "@/lib/workflow/jobs";
 import { timeAgo } from "@/lib/format";
-import { LogOut, Sparkles } from "lucide-react";
+import { LogOut } from "lucide-react";
 import { logoutAction } from "../logout-action";
 
 export const dynamic = "force-dynamic";
@@ -43,9 +44,9 @@ function AutomationStatus({
   );
 }
 
-export default async function AppLayout({ children }: { children: React.ReactNode }) {
+export default async function AppLayout({ children, modal }: { children: React.ReactNode; modal: React.ReactNode }) {
   const user = await requireUser();
-  const [organization, unread, worker, beingSourced] = await Promise.all([
+  const [organization, unread, worker, beingSourced, pendingApprovals] = await Promise.all([
     db.organization.findUnique({ where: { id: user.organizationId } }),
     db.notification.count({
       where: {
@@ -58,6 +59,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
     db.enquiryItem.count({
       where: { sourcingStatus: { in: ["QUEUED", "SEARCHING"] }, enquiry: { archivedAt: null } },
     }),
+    user.role === "OWNER" ? db.approval.count({ where: { status: "PENDING" } }) : Promise.resolve(0),
   ]);
 
   return (
@@ -68,6 +70,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
         role={user.role}
         isDemo={isDemoMode}
         platformAdmin={canViewPlatformCosts(user)}
+        pendingApprovals={pendingApprovals}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -81,19 +84,13 @@ export default async function AppLayout({ children }: { children: React.ReactNod
                 role={user.role}
                 isDemo={isDemoMode}
                 platformAdmin={canViewPlatformCosts(user)}
+                pendingApprovals={pendingApprovals}
               />
             </div>
             <div className="hidden min-w-0 items-center gap-2 lg:flex">
               <AutomationStatus worker={worker} timeZone={user.organizationTimezone} beingSourced={beingSourced} />
             </div>
             <div className="flex shrink-0 items-center gap-2">
-              <Link
-                href="/assistant"
-                className="hidden h-8 items-center gap-1.5 rounded-control border border-line bg-surface px-2.5 text-xs text-soft transition-colors hover:bg-elevated hover:text-ink sm:inline-flex"
-              >
-                <Sparkles size={13} aria-hidden />
-                Ask Argus
-              </Link>
               <Link
                 href="/activity#notifications"
                 className="relative inline-flex h-8 items-center gap-1.5 rounded-control border border-line bg-surface px-2.5 text-xs text-soft transition-colors hover:bg-elevated hover:text-ink"
@@ -131,6 +128,8 @@ export default async function AppLayout({ children }: { children: React.ReactNod
         <main className="mx-auto w-full max-w-7xl flex-1 px-4 pb-24 pt-6 sm:px-6 lg:pb-10 lg:pt-8">{children}</main>
       </div>
       <MobileTabBar role={user.role} />
+      {modal}
+      {user.role === "OWNER" ? <AskArgusLauncher /> : null}
     </div>
   );
 }
