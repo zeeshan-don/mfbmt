@@ -40,12 +40,13 @@ function shotPath(testInfo: { project: { name: string } }, name: string) {
 }
 
 test.describe("Argus real enquiry screens", () => {
-  test("owner sees live overview, grouped supplier threads, evidence and cost breakdown", async ({ page }, testInfo) => {
+  test("owner sees grouped supplier threads, evidence and cost breakdown", async ({ page }, testInfo) => {
     const fixture = loadFixture();
     await login(page, fixture);
     await page.goto(`/enquiries/${fixture.enquiryId}`);
     await page.waitForLoadState("networkidle");
 
+    await page.getByRole("navigation", { name: "Enquiry workspace" }).getByRole("link", { name: "Supplier quotes" }).click();
     const panel = page.getByRole("region", { name: "Argus sourcing" });
     await expect(panel).toBeVisible();
     await expect(panel.getByRole("heading", { name: "Sourced and released" })).toBeVisible();
@@ -113,6 +114,7 @@ test.describe("Argus real enquiry screens", () => {
     await page.goto(`/enquiries/${fixture.enquiryId}`);
     await page.waitForLoadState("networkidle");
 
+    await page.getByRole("navigation", { name: "Enquiry workspace" }).getByRole("link", { name: "Supplier quotes" }).click();
     const panel = page.getByRole("region", { name: "Argus sourcing" });
     await expect(panel).toBeVisible();
     await expect(panel).toContainText("50 / 50 lines");

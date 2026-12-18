@@ -140,6 +140,7 @@ test.describe("Live app acceptance", () => {
     await enquiryRow.click();
     await page.waitForLoadState("networkidle");
 
+    await page.getByRole("navigation", { name: "Enquiry workspace" }).getByRole("link", { name: "Products" }).click();
     await expect(page.getByRole("heading", { name: "Requested products" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Check stock again" })).toBeVisible();
     await page.getByRole("link", { name: "Sourcing", exact: true }).first().click();

@@ -49,6 +49,8 @@ import { ArgusSourcingPanel } from "@/components/argus-sourcing-panel";
 import { previewOfferSelection } from "@/lib/unattended/selection";
 import { selectArgusOfferAction } from "@/app/actions/unattended";
 import { ArgusWorkspaceHeader } from "@/components/argus-workspace-header";
+import { EnquiryWorkspaceOverview } from "@/components/enquiry-workspace-overview";
+import { enquiryNextStep, enquiryTab, enquiryTabHref } from "@/lib/enquiries/workspace";
 import { SellingPriceSimulator } from "@/components/selling-price-simulator";
 import { businessStageLabel } from "@/lib/commercial/overview";
 import { supplierReplyEvidenceId } from "@/lib/procurement/evidence";
@@ -111,7 +113,7 @@ export default async function EnquiryDetailPage({
 
   params: Promise<{ id: string }>;
 
-  searchParams: Promise<{ error?: string; saved?: string; queued?: string; stock?: string; deleted?: string; quotation?: string; tab?: string; previewOffer?: string }>;
+  searchParams: Promise<{ error?: string; saved?: string; queued?: string; stock?: string; deleted?: string; quotation?: string; tab?: string | string[]; previewOffer?: string; sourcing?: string; extraction?: string; documents?: string; page?: string; bulk?: string; profile?: string }>;
 
 }) {
 
@@ -120,11 +122,18 @@ export default async function EnquiryDetailPage({
   const tz = user.organizationTimezone;
 
   const canViewCosts = canSeeSupplierCosts(user);
-  const org = await db.organization.findUnique({ where: { id: user.organizationId }, select: { minMarginPct: true } });
+
 
   const { id } = await params;
 
   const flags = await searchParams;
+  const activeTab = enquiryTab(flags.tab, flags.previewOffer);
+  const overviewTab = activeTab === "overview";
+  const productsTab = activeTab === "products";
+  const suppliersTab = activeTab === "supplier-quotes";
+  const sellingTab = activeTab === "selling-price";
+  const activityTab = activeTab === "activity";
+  const suppliersHref = enquiryTabHref(id, "supplier-quotes");
 
 
 
@@ -161,7 +170,13 @@ export default async function EnquiryDetailPage({
 
 
   if (!storedEnquiry) notFound();
-  const enquiry = { ...storedEnquiry, items: await currentInventoryCoverage(storedEnquiry.items) };
+  const org = sellingTab && canViewCosts
+    ? await db.organization.findUnique({ where: { id: user.organizationId }, select: { minMarginPct: true } })
+    : null;
+  const enquiry = {
+    ...storedEnquiry,
+    items: activityTab ? storedEnquiry.items : await currentInventoryCoverage(storedEnquiry.items),
+  };
   const offerPreview =
     user.role === "OWNER" && flags.previewOffer
       ? await previewOfferSelection({ enquiryId: enquiry.id, offerVersionId: flags.previewOffer })
@@ -169,18 +184,19 @@ export default async function EnquiryDetailPage({
 
 
 
-    const messages = await db.message.findMany({
+  const messages = await db.message.findMany({
     where: { enquiryId: enquiry.id },
     orderBy: { receivedAt: "asc" },
+    ...(!productsTab && !activityTab ? { take: 1 } : {}),
   });
-  const priceReplyDrafts = await db.customerPriceReply.findMany({
+  const priceReplyDrafts = sellingTab ? await db.customerPriceReply.findMany({
     where: { message: { enquiryId: enquiry.id } },
     include: { message: { select: { body: true, channel: true, receivedAt: true, subject: true, fromAddress: true } }, product: { select: { sku: true, name: true } } },
     orderBy: { createdAt: "desc" },
-  });
+  }) : [];
 
   const reviewScope = { enquiryId: enquiry.id, organizationId: user.organizationId };
-  const [buyerOffers, priceComparisons, decisionPackages] = canViewCosts
+  const [buyerOffers, priceComparisons, decisionPackages] = suppliersTab && canViewCosts
     ? await Promise.all([
       db.buyerOffer.findMany({ where: reviewScope, orderBy: { createdAt: "desc" } }),
       db.priceComparison.findMany({
@@ -195,7 +211,7 @@ export default async function EnquiryDetailPage({
   const comparedOfferIds = priceComparisons.flatMap((comparison) =>
     comparison.independentOfferId ? [comparison.independentOfferId] : [],
   );
-  const independentOffers = canViewCosts ? await db.supplierOffer.findMany({
+  const independentOffers = suppliersTab && canViewCosts ? await db.supplierOffer.findMany({
     where: {
       organizationId: user.organizationId,
       enquiryItem: reviewScope,
@@ -205,7 +221,7 @@ export default async function EnquiryDetailPage({
     },
     orderBy: { createdAt: "desc" },
   }) : [];
-  const allSupplierOffers = canViewCosts ? await db.supplierOffer.findMany({
+  const allSupplierOffers = suppliersTab && canViewCosts ? await db.supplierOffer.findMany({
     where: { organizationId: user.organizationId, enquiryItem: reviewScope },
     orderBy: { createdAt: "asc" },
   }) : [];
@@ -230,7 +246,7 @@ export default async function EnquiryDetailPage({
     orderBy: { receivedAt: "desc" },
   }) : [];
 
-  const documentPackage = enquiry.attachments.length
+  const documentPackage = productsTab && enquiry.attachments.length
 
     ? await db.documentPackage.findFirst({
 
@@ -242,13 +258,13 @@ export default async function EnquiryDetailPage({
 
     : null;
 
-  const profiles = await db.savedProfile.findMany({
+  const profiles = productsTab ? await db.savedProfile.findMany({
 
     where: { organizationId: enquiry.organizationId },
 
     orderBy: { createdAt: "desc" },
 
-  });
+  }) : [];
 
   const documentSummary = documentPackage
 
@@ -282,7 +298,7 @@ export default async function EnquiryDetailPage({
 
   const allCovered = enquiry.items.length > 0 && enquiry.items.every((item) => procurementReadiness(item).canRequest && (inventoryCoverage(item).covered || item.approvedOfferId));
 
-  const canBuildQuotation = user.role === "OWNER" && approvedCount > 0;
+
 
 
 
@@ -314,13 +330,13 @@ export default async function EnquiryDetailPage({
 
   // the owner sees what the system is doing instead of a blank spinner.
 
-  const progress = await recentProgressForEnquiry(user.organizationId, enquiry.id, 6);
+  const progress = activityTab ? await recentProgressForEnquiry(user.organizationId, enquiry.id, 6) : [];
 
   const [discoveryRows, latestPlan, latestQuote, evidence] = await Promise.all([
-    db.sourcingDiscoveryLine.findMany({ where: { organizationId: user.organizationId, enquiryId: enquiry.id, enquiryItemId: { in: enquiry.items.map((item) => item.id) } }, select: { enquiryItemId: true, status: true, updatedAt: true, resultJson: true } }),
+    overviewTab || suppliersTab ? db.sourcingDiscoveryLine.findMany({ where: { organizationId: user.organizationId, enquiryId: enquiry.id, enquiryItemId: { in: enquiry.items.map((item) => item.id) } }, select: { enquiryItemId: true, status: true, updatedAt: true, resultJson: true } }) : [],
     db.sourcingAllocationPlan.findFirst({ where: { enquiryId: enquiry.id }, orderBy: { version: "desc" } }),
     Promise.resolve(enquiry.quotations[0] ?? null),
-    publicSourcingEvidence(user.organizationId, enquiry.id),
+    suppliersTab ? publicSourcingEvidence(user.organizationId, enquiry.id) : [],
   ]);
   const discoveryByItem = new Map(discoveryRows.map((row) => [row.enquiryItemId, row]));
   const discovery = discoverySummary(discoveryRows);
@@ -358,149 +374,63 @@ export default async function EnquiryDetailPage({
     planFasterCost != null && impliedMargin != null && impliedMargin > 0 && impliedMargin < 1
       ? Math.round((planFasterCost / (1 - impliedMargin)) * 100) / 100
       : null;
-  const workspaceProductSummary =
-    enquiry.items.length > 0
-      ? enquiry.items.length > 1
-        ? enquiry.items[0].description + " +" + (enquiry.items.length - 1) + " more"
-        : enquiry.items[0].description
-      : "Awaiting product lines";
   const workspaceDeliveryDate = latestPlan?.requiredDate ?? enquiry.deliveryDate ?? null;
-  const workspaceDeliveryLabel = workspaceDeliveryDate
-    ? workspaceDeliveryDate.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" })
-    : null;
-  const workspaceStatusLabel = businessStageLabel(enquiry.status, latestQuote);
+  const deliveryLabelFor = (date: Date | null | undefined) =>
+    date?.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" }) ?? null;
+  const supplierApprovals = enquiry.approvals.filter((approval) => approval.type !== "CUSTOMER_QUOTATION");
+  const quotationApprovals = enquiry.approvals.filter((approval) => approval.type === "CUSTOMER_QUOTATION");
+  const tabApprovals = sellingTab ? quotationApprovals : supplierApprovals;
+  const { total, readyForRfq } = overviewTab ? procurementSummary(enquiry.items) : { total: 0, readyForRfq: 0 };
+  const sourcingBlockers = discovery.failed + discovery.noMatch;
+  const needsRequestReview = Boolean(enquiry.requiresReview && enquiry.reviewReason);
+  const nextStep = enquiryNextStep({
+    status: enquiry.status,
+    needsRequestReview,
+    productCount: enquiry.items.length,
+    productBlockers: total - readyForRfq,
+    sourcingBlockers,
+    hasProspectiveSuppliers: discovery.leads > 0,
+    searchPending: discovery.waiting > 0,
+    approvalTab: supplierApprovals.length ? "supplier-quotes" : quotationApprovals.length ? "selling-price" : undefined,
+    quotationStatus: latestQuote?.status,
+    quotationOutcome: latestQuote?.outcome,
+    allCovered,
+  });
 
-
+  function approvalList() {
+    return tabApprovals.length > 0 ? (
+      <Card>
+        <CardHeader title="Pending approvals" />
+        <ul className="divide-y divide-line">
+          {tabApprovals.map((approval) => (
+            <li key={approval.id} className="px-4 py-3">
+              <Link href={"/approvals/" + approval.id} className="text-xs font-medium text-accent hover:underline">
+                {approval.type === "SOURCING" ? "Supplier option approval"
+                  : approval.type === "CUSTOMER_QUOTATION" ? "Customer quotation approval"
+                    : "Supplier message approval"}
+              </Link>
+              <p className="text-[11px] text-muted">Requested {timeAgo(approval.createdAt, tz)}</p>
+            </li>
+          ))}
+        </ul>
+      </Card>
+    ) : null;
+  }
 
   return (
-
-    <div className="space-y-5">
-
+    <div className="min-w-0 space-y-4">
       <ArgusWorkspaceHeader
         publicRef={enquiry.publicRef}
-        channel={enquiry.channel}
         isDemo={enquiry.isDemo}
         customerName={enquiry.customerName || enquiry.customerPhone || "Customer enquiry"}
-        productSummary={workspaceProductSummary}
         location={enquiry.deliveryLocation ?? null}
-        deliveryLabel={workspaceDeliveryLabel}
-        statusLabel={workspaceStatusLabel}
+        deliveryLabel={deliveryLabelFor(workspaceDeliveryDate)}
+        statusLabel={businessStageLabel(enquiry.status, latestQuote)}
         statusTone={statusTone(enquiry.status)}
-        canViewCosts={canViewCosts}
-        currency={latestPlan?.currency ?? latestQuote?.currency ?? "AED"}
-        standardCost={planStandardCost}
-        fasterCost={planFasterCost}
-        standardSelling={quotationSelling}
-        fasterSelling={fasterSelling}
-        standardDelivery={latestPlan?.requiredDate ? latestPlan.requiredDate.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" }) : workspaceDeliveryLabel}
-        fasterDelivery={latestPlan?.fasterDeadline ? latestPlan.fasterDeadline.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" }) : null}
-        quotedReduction={latestPlan?.quotedReduction != null ? Number(latestPlan.quotedReduction) : null}
-        hasAcceptedQuote={["APPROVED", "SENT"].includes(latestQuote?.status ?? "")}
         receivedLabel={formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
         enquiryId={enquiry.id}
-        isOwner={user.role === "OWNER"}
+        activeTab={activeTab}
       />
-
-      {user.role === "OWNER" ? (
-        <details className="rounded-control border border-line px-3 py-2 text-xs text-muted">
-          <summary className="cursor-pointer">Enquiry actions</summary>
-          <form action={deleteEnquiryAction} className="mt-2 flex flex-wrap items-center gap-3">
-            <input type="hidden" name="enquiryId" value={enquiry.id} />
-            <label className="flex items-center gap-2 text-xs text-soft">
-              <input type="checkbox" name="confirm" required /> Confirm delete
-            </label>
-            <button type="submit" className="inline-flex items-center justify-center rounded-control border border-danger/40 px-3 py-1.5 text-xs font-medium text-danger hover:bg-danger/10">
-              Delete enquiry
-            </button>
-          </form>
-        </details>
-      ) : null}
-
-      <nav aria-label="Enquiry tabs" className="flex gap-2 border-b border-line pb-2">
-        <Link href={`/enquiries/${enquiry.id}`} className={`rounded-full px-3 py-1.5 text-sm font-medium ${flags.tab === "compare" ? "text-soft" : "bg-accent text-[color:rgb(var(--gold-ink))]"}`}>Overview</Link>
-        <Link href={`/enquiries/${enquiry.id}?tab=compare`} className={`rounded-full px-3 py-1.5 text-sm font-medium ${flags.tab === "compare" ? "bg-accent text-[color:rgb(var(--gold-ink))]" : "text-soft"}`}>Compare suppliers</Link>
-      </nav>
-
-      <section id="compare-suppliers" aria-label="Compare suppliers" className="space-y-3">
-        <h2 className="text-sm font-semibold text-ink">Compare suppliers</h2>
-        {discoveryRows.length > 0 ? (
-          <Notice tone={discovery.failed || (discovery.noMatch > 0 && !discovery.waiting) ? "warn" : "info"}>
-            Automatic sourcing: {discovery.checked} lines checked, {discovery.leads} with qualified suppliers, {reviewLines} with public leads to verify ({distinctReviewSuppliers} distinct supplier sites shown), {providerIssueLines} with provider issues or empty results, {discovery.waiting} pending, {discovery.skipped} skipped, {discovery.failed} failed.
-          </Notice>
-        ) : null}
-        <ArgusSourcingPanel
-          enquiryId={enquiry.id}
-          canViewCosts={canViewCosts}
-          canManage={user.role === "OWNER"}
-          returnTo={`/enquiries/${enquiry.id}`}
-        />
-        {offerPreview ? (
-          <div className="rounded-xl border border-accent/40 bg-surface p-4" role="region" aria-label="Offer selection preview">
-            {offerPreview.ok ? (
-              <>
-                <h3 className="text-sm font-semibold text-ink">Preview: apply selected offer version</h3>
-                <p className="mt-1 text-xs text-soft">
-                  The whole basket was recalculated with offer {offerPreview.offerVersionId.slice(0, 8)} pinned to line {offerPreview.enquiryItemId.slice(0, 8)}. Nothing is saved, sent, or committed until you confirm.
-                </p>
-                <div className="mt-3 grid gap-3 text-xs sm:grid-cols-2">
-                  <div className="rounded-lg border border-line bg-surface2 p-3">
-                    <p className="text-muted">Previous draft (v{offerPreview.previous.version} · {offerPreview.previous.status.toLowerCase()})</p>
-                    <p className="mt-1 text-ink">Recommended total: {offerPreview.previous.standardTotal == null ? "—" : `AED ${offerPreview.previous.standardTotal.toFixed(2)}`}</p>
-                    <p className="text-ink">Fastest total: {offerPreview.previous.fasterTotal == null ? "—" : `AED ${offerPreview.previous.fasterTotal.toFixed(2)}`}</p>
-                  </div>
-                  <div className="rounded-lg border border-accent/40 bg-surface2 p-3">
-                    <p className="text-muted">New draft preview</p>
-                    <p className="mt-1 font-medium text-ink">Recommended total: {offerPreview.preview.standardTotal == null ? "—" : `AED ${offerPreview.preview.standardTotal.toFixed(2)}`}</p>
-                    <p className="text-ink">Fastest total: {offerPreview.preview.fasterTotal == null ? "—" : `AED ${offerPreview.preview.fasterTotal.toFixed(2)}`}</p>
-                    <p className="mt-1 text-soft">
-                      Delivery: {offerPreview.preview.fasterDeadline ?? "—"}
-                      {offerPreview.preview.fasterDeadline ? ` · Faster ${offerPreview.preview.fasterDeadline}` : ""}
-                    </p>
-                  </div>
-                </div>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <form action={selectArgusOfferAction}>
-                    <input type="hidden" name="enquiryId" value={enquiry.id} />
-                    <input type="hidden" name="offerVersionId" value={offerPreview.offerVersionId} />
-                    <input type="hidden" name="confirm" value="1" />
-                    <input type="hidden" name="returnTo" value={`/enquiries/${enquiry.id}`} />
-                    <button type="submit" className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-[color:rgb(var(--gold-ink))]">
-                      Confirm selection (draft only)
-                    </button>
-                  </form>
-                  <Link href={`/enquiries/${enquiry.id}#compare-suppliers`} className="rounded-lg border border-line bg-elevated px-3 py-1.5 text-xs font-medium text-ink">
-                    Cancel
-                  </Link>
-                </div>
-              </>
-            ) : (
-              <div className="text-sm text-danger">
-                <p className="font-medium">This offer cannot be applied. The previous draft is unchanged.</p>
-                <p className="mt-1 text-xs">{offerPreview.error}</p>
-                <Link href={`/enquiries/${enquiry.id}#compare-suppliers`} className="mt-2 inline-block text-xs font-medium text-ink underline">
-                  Back to compare suppliers
-                </Link>
-              </div>
-            )}
-          </div>
-        ) : null}
-      </section>
-
-      {canViewCosts ? (
-        <div id="supplier-quotes" className="scroll-mt-20">
-        <ProcurementReview
-          timeZone={tz}
-          buyerOffers={buyerOffers}
-          comparisons={priceComparisons}
-          independentOffers={independentOffers}
-          supplierOffers={allSupplierOffers}
-          packages={decisionPackages}
-          requestFiles={enquiry.attachments.filter((attachment) => attachment.organizationId === user.organizationId)}
-          supplierReplies={supplierReplies}
-        />
-        </div>
-      ) : null}
-
       {flags.error ? (
 
         <Notice tone="danger" title="Could not complete that action">
@@ -519,134 +449,23 @@ export default async function EnquiryDetailPage({
 
       {flags.deleted ? <Notice tone="ok">Enquiry deleted.</Notice> : null}
 
-      {flags.quotation ? <Notice tone="ok">Invoice quotation prepared. Review and approve it below.</Notice> : null}
-
-
-
-      {progress.length > 0 ? (
-
-        <section id="activity" aria-label="Processing progress" className="scroll-mt-20 rounded-control border border-line bg-elevated/40 px-4 py-3">
-
-          <p className="text-[10px] font-medium uppercase tracking-wide text-muted">Processing progress</p>
-
-          <ol className="mt-2 space-y-1.5">
-
-            {progress.map((event, index) => (
-
-              <li key={event.id} className="flex items-start gap-2 text-xs">
-
-                <span
-
-                  aria-hidden
-
-                  className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
-
-                    event.state === "FAILED"
-
-                      ? "bg-danger"
-
-                      : index === progress.length - 1
-
-                        ? "bg-accent"
-
-                        : "bg-line"
-
-                  }`}
-
-                />
-
-                <span className="text-ink">{event.message}</span>
-
-                <time className="ml-auto shrink-0 text-muted" dateTime={event.createdAt.toISOString()}>
-
-                  {timeAgo(event.createdAt, tz)}
-
-                </time>
-
-              </li>
-
-            ))}
-
-          </ol>
-
-        </section>
-
-      ) : null}
-
-
-
-      {/* Review workflow summary */}
-
-      {enquiry.items.length > 0 ? (
-
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-
-          {(() => {
-
-            const { total, readyForRfq, needsClarification, missingCritical } = procurementSummary(enquiry.items);
-
-            return (
-
-              <>
-
-                <div className="rounded-control border border-line bg-elevated/50 px-3 py-2">
-
-                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted">Total product lines</p>
-
-                  <p className="text-lg font-semibold text-ink">{total}</p>
-
-                </div>
-
-                <div className="rounded-control border border-line bg-elevated/50 px-3 py-2">
-
-                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted">Ready for supplier RFQ</p>
-
-                  <p className="text-lg font-semibold tabular text-ink">{readyForRfq}</p>
-
-                </div>
-
-                <div className="rounded-control border border-line bg-elevated/50 px-3 py-2">
-
-                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted">Needs clarification</p>
-
-                  <p className="text-lg font-semibold tabular text-warn">{needsClarification}</p>
-
-                </div>
-
-                <div className="rounded-control border border-line bg-elevated/50 px-3 py-2">
-
-                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted">Missing critical info</p>
-
-                  <p className="text-lg font-semibold tabular text-warn">{missingCritical}</p>
-
-                </div>
-
-              </>
-
-            );
-
-          })()}
-
-        </div>
-
-      ) : null}
-
-
-
-      {procurementContext.procurement?.roles?.length ? (
-        <details className="rounded-control border border-line p-4 text-sm text-soft">
-          <summary className="cursor-pointer font-medium text-ink">Document roles and review evidence</summary>
-          <ul className="mt-2 space-y-2">
-            {procurementContext.procurement.roles.map((entry) => (
-              <li key={entry.sourceDocumentId}>
-                <strong>{entry.filename}</strong> · {entry.role.toLowerCase().replaceAll("_", " ")} ({Math.round(entry.confidence * 100)}%)
-                <p>{entry.rationale}</p>
-              </li>
-            ))}
-            {procurementContext.procurement.issues.map((issue) => <li key={issue} className="text-warn">{issue}</li>)}
-          </ul>
-        </details>
-      ) : null}
+      {flags.quotation ? <Notice tone="ok">Invoice quotation prepared. Review and approve it in Selling price.</Notice> : null}
+      {flags.sourcing === "queued" ? <Notice tone="info">Supplier search queued.</Notice> : null}
+      {flags.sourcing === "cancelled" ? <Notice tone="info">Supplier search cancelled.</Notice> : null}
+      {flags.extraction ? <Notice tone="info">Request reading restarted.</Notice> : null}
+      {flags.documents ? <Notice tone="info">Documents queued for review.</Notice> : null}
+      {flags.page ? <Notice tone="info">The page was marked unreadable.</Notice> : null}
+      {flags.bulk || flags.profile ? <Notice tone="ok">Product changes applied.</Notice> : null}
+      {overviewTab ? (
+        <section aria-labelledby="overview-title" className="space-y-3">
+          <EnquiryWorkspaceOverview
+            enquiryId={enquiry.id}
+            nextStep={nextStep}
+            products={total}
+            ready={readyForRfq}
+            quoteValue={latestQuote ? formatMoney(latestQuote.total, latestQuote.currency) : null}
+            blockers={{ products: total - readyForRfq, sourcing: sourcingBlockers, approvals: enquiry.approvals.length }}
+          />
       {enquiry.requiresReview && enquiry.reviewReason ? (
 
         <Notice tone="warn" title="This request needs a check">
@@ -686,9 +505,30 @@ export default async function EnquiryDetailPage({
         </Notice>
 
       ) : null}
+        </section>
+      ) : null}
 
+      {productsTab ? (
+        <section id="products" aria-labelledby="products-title" className="min-w-0 space-y-4">
+        <div className="min-w-0 space-y-4">
 
+          <div className="flex flex-wrap items-center justify-between gap-2">
 
+            <h2 id="products-title" className="text-sm font-semibold text-ink">Requested products</h2>
+
+            <div className="flex items-center gap-2">
+
+              <form action={recheckStockAction}>
+
+                <input type="hidden" name="enquiryId" value={enquiry.id} />
+
+                <Button size="sm">Check stock again</Button>
+
+              </form>
+
+            </div>
+
+          </div>
       {rowsToCheck.length > 0 ? (
 
         <Card>
@@ -725,7 +565,7 @@ export default async function EnquiryDetailPage({
 
                   <p className="text-[11px] text-muted">
 
-                    Line {item.lineNo} · {flags.join(", ").replaceAll("_", " ")}
+                    Line {item.lineNo} ┬╖ {flags.join(", ").replaceAll("_", " ")}
 
                   </p>
 
@@ -854,9 +694,6 @@ export default async function EnquiryDetailPage({
         </Card>
 
       ) : null}
-
-
-
       {catalogEntries.length > 0 ? (
 
         <Card>
@@ -917,7 +754,7 @@ export default async function EnquiryDetailPage({
 
                       <td key={key} title={entry.attributes[key]?.evidence} className="px-2 py-2">
 
-                        {entry.attributes[key]?.value ?? "—"}
+                        {entry.attributes[key]?.value ?? "ΓÇö"}
 
                       </td>
 
@@ -938,33 +775,6 @@ export default async function EnquiryDetailPage({
         </Card>
 
       ) : null}
-
-
-
-      <div id="products" className="scroll-mt-20 grid gap-5 lg:grid-cols-3">
-
-        <div className="min-w-0 space-y-4 lg:col-span-2">
-
-          <div className="flex items-center justify-between">
-
-            <h2 className="text-sm font-semibold text-ink">Requested products</h2>
-
-            <div className="flex items-center gap-2">
-
-              <form action={recheckStockAction}>
-
-                <input type="hidden" name="enquiryId" value={enquiry.id} />
-
-                <Button size="sm">Check stock again</Button>
-
-              </form>
-
-            </div>
-
-          </div>
-
-
-
           {enquiry.items.length === 0 && catalogEntries.length > 0 ? (
 
             <p className="text-sm text-soft">Specify the catalog variants and quantities you need for a quote.</p>
@@ -1007,9 +817,6 @@ export default async function EnquiryDetailPage({
 
               const lineReadiness = procurementReadiness(item);
               const supplierSearch = supplierSearchEligibility(item);
-              const automatic = discoveryDisplay(discoveryByItem.get(item.id));
-              const publicLeads = [...(leadsByItem.get(item.id)?.values() ?? [])];
-              const providerOutcome = providerByItem.get(item.id);
               const missing = lineReadiness.missingFields;
               const proof = parseJson<Partial<PacketItem>>(item.extractedJson, {});
               const row = proof.procurementEvidence;
@@ -1025,33 +832,6 @@ export default async function EnquiryDetailPage({
               const industrialSchema = industrial ? INDUSTRIAL_SCHEMAS[industrial.category] : null;
 
               const inline = parseJson<{ candidates?: unknown[]; note?: string | null }>(item.matchedStockJson, {});
-
-              const offers = item.offers;
-
-              const eligible = offers.filter((offer) => offer.isEligible);
-
-              const best = eligible
-
-                .map((offer) => {
-
-                  const snapshot = parseJson<{ landed?: { total?: number | null }; evaluation?: { rank?: number | null } }>(
-
-                    offer.landedCostJson,
-
-                    {},
-
-                  );
-
-                  return { offer, total: snapshot.landed?.total ?? null, rank: snapshot.evaluation?.rank ?? 999 };
-
-                })
-
-                .sort((a, b) => a.rank - b.rank)[0];
-
-              const savedOffer = offers.find((offer) => offer.id === item.approvedOfferId);
-
-
-
               return (
 
                 <Card key={item.id} className="overflow-hidden">
@@ -1086,7 +866,7 @@ export default async function EnquiryDetailPage({
 
                         }) || "No further specification recorded"}
 
-                        {item.sourceRef ? ` · from ${item.sourceRef}` : ""}
+                        {item.sourceRef ? ` ┬╖ from ${item.sourceRef}` : ""}
 
                       </p>
 
@@ -1097,27 +877,27 @@ export default async function EnquiryDetailPage({
                           <p>Quantity reading: {row.quantityMethod.replaceAll("_", " ")}</p>
                           <ul className="mt-1 space-y-1">
                             {Object.entries(row.fields).map(([field, cell]) => (
-                              <li key={field}>{field} · {cell.address}{cell.mergedFrom ? ` (merged from ${cell.mergedFrom})` : ""}
-                                {" · "}{cell.value == null ? "empty" : String(cell.value)}{cell.formula ? ` · =${cell.formula}` : ""}
+                              <li key={field}>{field} ┬╖ {cell.address}{cell.mergedFrom ? ` (merged from ${cell.mergedFrom})` : ""}
+                                {" ┬╖ "}{cell.value == null ? "empty" : String(cell.value)}{cell.formula ? ` ┬╖ =${cell.formula}` : ""}
                               </li>
                             ))}
                             {Object.entries(row.otherFields ?? {}).filter(([, cell]) => cell.value != null || cell.formula).map(([header, cell]) => (
-                              <li key={header}>{header} · {cell.address} · {cell.value == null ? "empty" : String(cell.value)}
-                                {cell.formula ? ` · =${cell.formula}` : ""}
+                              <li key={header}>{header} ┬╖ {cell.address} ┬╖ {cell.value == null ? "empty" : String(cell.value)}
+                                {cell.formula ? ` ┬╖ =${cell.formula}` : ""}
                               </li>
                             ))}
                             {row.components.map((input) => (
-                              <li key={input.address}>{input.header} · {input.address} · {String(input.cell?.value ?? "empty")}</li>
+                              <li key={input.address}>{input.header} ┬╖ {input.address} ┬╖ {String(input.cell?.value ?? "empty")}</li>
                             ))}
                             {proof.technicalEvidence?.map((entry, index) => (
-                              <li key={index}>{entry.field} · {entry.filename}, page {entry.page} · {entry.section} · {entry.quote} ({entry.decision})</li>
+                              <li key={index}>{entry.field} ┬╖ {entry.filename}, page {entry.page} ┬╖ {entry.section} ┬╖ {entry.quote} ({entry.decision})</li>
                             ))}
                             {proof.technicalCandidates?.map((entry, index) => (
                               <li key={`candidate-${index}`}>
-                                Applicability unverified · {entry.documentNumber ?? entry.filename}
+                                Applicability unverified ┬╖ {entry.documentNumber ?? entry.filename}
                                 {entry.revision ? ` rev. ${entry.revision}` : ""}, page {entry.page}
-                                {entry.section ? ` · ${entry.section}` : ""}
-                                {entry.tableRow ? ` · table row ${entry.tableRow}` : ""} · {entry.excerpt}
+                                {entry.section ? ` ┬╖ ${entry.section}` : ""}
+                                {entry.tableRow ? ` ┬╖ table row ${entry.tableRow}` : ""} ┬╖ {entry.excerpt}
                               </li>
                             ))}
                           </ul>
@@ -1169,7 +949,7 @@ export default async function EnquiryDetailPage({
 
                           <p className="text-[10px] font-medium uppercase tracking-wide text-muted">
 
-                            {industrial.category} specification ·{" "}
+                            {industrial.category} specification ┬╖{" "}
 
                             {industrial.source === "MANUAL"
 
@@ -1181,11 +961,11 @@ export default async function EnquiryDetailPage({
 
                                 : item.specSource === "MANUAL"
 
-                                  ? "corrected — confirm before sourcing"
+                                  ? "corrected ΓÇö confirm before sourcing"
 
-                                  : "extracted — confirm before sourcing"}
+                                  : "extracted ΓÇö confirm before sourcing"}
 
-                            {item.specConfirmedAt ? ` · ${formatDate(item.specConfirmedAt, tz)}` : ""}
+                            {item.specConfirmedAt ? ` ┬╖ ${formatDate(item.specConfirmedAt, tz)}` : ""}
 
                           </p>
 
@@ -1242,30 +1022,6 @@ export default async function EnquiryDetailPage({
                         {label(INVENTORY_STATUS_LABELS, supplierSearch.status)}
 
                       </Badge>
-
-                      <Badge tone={item.sourcingStatus === "NOT_STARTED" && automatic ? automatic.tone : statusTone(item.sourcingStatus)}>
-
-                        {item.sourcingStatus === "NOT_STARTED" && automatic ? (automatic.label === "No qualifying suppliers" && publicLeads.length ? "Public leads to verify" : automatic.label === "No qualifying suppliers" && providerOutcome ? "Search incomplete" : automatic.label) : label(SOURCING_STATUS_LABELS, item.sourcingStatus)}
-
-                      </Badge>
-
-                      {item.approvedOfferId ? <Badge tone="ok">Supplier approved</Badge> : null}
-                      {automatic?.label === "No qualifying suppliers" && !publicLeads.length && providerOutcome ? (
-                        <span className="text-xs text-soft">Search incomplete: {providerOutcome}. Try the search again or review a known supplier’s official site.</span>
-                      ) : null}
-                      {automatic?.label === "No qualifying suppliers" && !publicLeads.length && !providerOutcome ? (
-                        <span className="text-xs text-soft">No leads met the RFQ checks. Try a broader search or supply a known supplier’s catalogue.</span>
-                      ) : null}
-                      {publicLeads.length ? (
-                        <details className="w-full text-xs text-soft">
-                          <summary className="cursor-pointer">Public leads to verify (not eligible for automatic RFQ)</summary>
-                          <p>Published evidence does not confirm every required dimension, project specification, or exact availability.</p>
-                          <ul className="list-disc pl-5">
-                            {publicLeads.map((lead) => <li key={lead.url}><a href={lead.url} target="_blank" rel="noreferrer" className="underline">{lead.name}</a>{lead.contactUrl ? <> · <a href={lead.contactUrl} target="_blank" rel="noreferrer" className="underline">Official contact page</a></> : null} · {lead.contactLabel}{lead.missingCompoundSize ? " (run and branch sizes need confirmation)" : null}</li>)}
-                          </ul>
-                        </details>
-                      ) : null}
-
                     </div>
 
                   </div>
@@ -1311,7 +1067,7 @@ export default async function EnquiryDetailPage({
                   {lineReadiness.status === "NEEDS_REVIEW" ? (
                     <div className="border-t border-warn/20 bg-warn/5 px-4 py-3 text-xs text-ink">
                       <p className="font-medium">Source review needed</p>
-                      <ul className="mt-1">{lineReadiness.reasons.map((reason) => <li key={reason}>{reason.replaceAll("_", " ").replace(":", " · ")}</li>)}</ul>
+                      <ul className="mt-1">{lineReadiness.reasons.map((reason) => <li key={reason}>{reason.replaceAll("_", " ").replace(":", " ┬╖ ")}</li>)}</ul>
                     </div>
                   ) : null}
                   {missing.length > 0 ? (
@@ -1343,86 +1099,6 @@ export default async function EnquiryDetailPage({
 
 
                   {inline.note ? <p className="border-t border-line px-4 py-2 text-[11px] text-muted">{inline.note}</p> : null}
-
-
-
-                  <div className="border-t border-line px-4 py-3">
-
-                    {savedOffer ? (
-
-                      <div className="mb-2 rounded-card border border-ok/30 bg-ok/5 px-3 py-2 text-xs text-soft">
-
-                        Approved supplier: <span className="font-medium text-ink">{savedOffer.supplierName}</span>
-
-                        {canViewCosts && savedOffer.unitPrice != null
-
-                          ? ` · ${formatMoney(savedOffer.unitPrice, savedOffer.currency ?? "AED")} per ${item.unit}`
-
-                          : ""}
-
-                        <span className="block text-[11px] text-muted">
-
-                          Approval to use this sourcing option. No purchase order has been issued.
-
-                        </span>
-
-                      </div>
-
-                    ) : null}
-
-
-
-                    {offers.length > 0 ? (
-
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-
-                        <p className="text-xs text-soft">
-
-                          {offers.length} supplier option{offers.length === 1 ? "" : "s"} found ·{" "}
-
-                          {eligible.length} eligible
-
-                          {canViewCosts && best?.total != null ? (
-
-                            <>
-
-                              {" "}· best eligible total{" "}
-
-                              <span className="font-medium tabular text-ink">
-
-                                {formatMoney(best.total, "AED")}
-
-                              </span>
-
-                            </>
-
-                          ) : null}
-
-                        </p>
-
-                        <ButtonLink href={`/sourcing/${item.id}`} size="sm" variant="primary">
-
-                          Compare suppliers
-
-                        </ButtonLink>
-
-                      </div>
-
-                    ) : null}
-
-                    <SupplierSearchControl
-                      state={supplierSearch}
-                      enquiryId={enquiry.id}
-                      itemId={item.id}
-                      leadsAvailable={item.sourcingStatus === "LEADS_READY"}
-                      action={runSourcingAction}
-                      cancelAction={cancelSourcingAction}
-                    />
-
-                  </div>
-
-
-
                   <details className="group border-t border-line">
 
                     <summary className="cursor-pointer list-none px-4 py-2 text-xs font-medium text-soft hover:text-ink">
@@ -1575,7 +1251,7 @@ export default async function EnquiryDetailPage({
 
                           <p className="mt-1 text-[11px] text-muted">
 
-                            Only what the customer or supplier stated is stored. Leave a field blank when it is unknown — it is never guessed.
+                            Only what the customer or supplier stated is stored. Leave a field blank when it is unknown ΓÇö it is never guessed.
 
                           </p>
 
@@ -1682,132 +1358,23 @@ export default async function EnquiryDetailPage({
             </Card>
 
           ) : null}
-
-
-
-          {enquiry.items.length > 0 ? (
-
-            <>
-            <span id="selling-price" className="block scroll-mt-20" />
-
-            {canViewCosts ? (
-              <SellingPriceSimulator
-                currency={latestPlan?.currency ?? latestQuote?.currency ?? "AED"}
-                standardCost={planStandardCost}
-                standardSelling={quotationSelling}
-                fasterCost={planFasterCost}
-                fasterSelling={fasterSelling}
-                minMarginPct={org?.minMarginPct ?? 0}
-              />
-            ) : (
-              <Card>
-                <CardHeader title="Selling price simulator" description="Commercial pricing is restricted for your role." />
-                <div className="px-4 py-3 text-xs text-muted">Selling price simulation is not available.</div>
-              </Card>
-            )}
-
-            <Card>
-
-              <CardHeader title="Customer quotation" description="Prepared from approved sourcing, then approved separately before sending." />
-
-              <div className="space-y-3 px-4 py-3">
-
-                {enquiry.quotations.length === 0 ? (
-
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-
-                    <p className="text-xs text-muted">
-
-                      {approvedCount === 0
-
-                        ? "Approve a supplier option first, then a quotation can be prepared."
-
-                        : `${approvedCount} of ${enquiry.items.length} products have an approved supplier.`}
-
-                    </p>
-
-                    {canBuildQuotation ? (
-
-                      <form action={buildQuotationAction}>
-
-                        <input type="hidden" name="enquiryId" value={enquiry.id} />
-
-                        <Button size="sm" variant="primary">
-
-                          Prepare customer quotation
-
-                        </Button>
-
-                      </form>
-
-                    ) : null}
-
-                  </div>
-
-                ) : (
-
-                  <ul className="divide-y divide-line">
-
-                    {enquiry.quotations.map((quotation) => (
-
-                      <li key={quotation.id} className="flex items-center justify-between gap-3 py-2">
-
-                        <div>
-
-                          <Link href={`/quotations/${quotation.id}`} className="text-sm font-medium text-ink hover:text-accent">
-
-                            {quotation.quoteNumber}
-
-                          </Link>
-
-                          <p className="text-[11px] text-muted">
-
-                            Version {quotation.version} · {formatMoney(quotation.total, quotation.currency)} ·{" "}
-
-                            {quotation.status.replaceAll("_", " ").toLowerCase()}
-
-                          </p>
-
-                        </div>
-
-                        <ButtonLink href={`/quotations/${quotation.id}`} size="sm">
-
-                          Open
-
-                        </ButtonLink>
-
-                      </li>
-
-                    ))}
-
-                  </ul>
-
-                )}
-
-                {!allCovered && enquiry.items.length > 0 ? (
-
-                  <p className="text-[11px] text-muted">
-
-                    Some products have no approved supplier yet. The quotation can still be prepared and priced manually.
-
-                  </p>
-
-                ) : null}
-
-              </div>
-
-            </Card>
-
-            </>
-
-          ) : null}
-
         </div>
-
-
-
-        <div className="space-y-4">
-
+          <details className="min-w-0 space-y-3 rounded-control border border-line p-4">
+            <summary className="argus-focus cursor-pointer rounded text-sm font-medium text-ink">Original request, attachments and customer details</summary>
+      {procurementContext.procurement?.roles?.length ? (
+        <details className="rounded-control border border-line p-4 text-sm text-soft">
+          <summary className="cursor-pointer font-medium text-ink">Document roles and review evidence</summary>
+          <ul className="mt-2 space-y-2">
+            {procurementContext.procurement.roles.map((entry) => (
+              <li key={entry.sourceDocumentId}>
+                <strong>{entry.filename}</strong> ┬╖ {entry.role.toLowerCase().replaceAll("_", " ")} ({Math.round(entry.confidence * 100)}%)
+                <p>{entry.rationale}</p>
+              </li>
+            ))}
+            {procurementContext.procurement.issues.map((issue) => <li key={issue} className="text-warn">{issue}</li>)}
+          </ul>
+        </details>
+      ) : null}
           <DocumentReviewCard
 
             attachments={enquiry.attachments}
@@ -1842,7 +1409,7 @@ export default async function EnquiryDetailPage({
 
                 <p className="mt-2 text-[11px] text-muted">
 
-                  {enquiry.channel} · {formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
+                  {enquiry.channel} ┬╖ {formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
 
                 </p>
 
@@ -1856,7 +1423,7 @@ export default async function EnquiryDetailPage({
 
                   {CLASSIFICATIONS[enquiry.classification as keyof typeof CLASSIFICATIONS] ?? enquiry.classification}
 
-                  {enquiry.classificationConfidence ? ` · ${Math.round(enquiry.classificationConfidence * 100)}% confidence` : ""}
+                  {enquiry.classificationConfidence ? ` ┬╖ ${Math.round(enquiry.classificationConfidence * 100)}% confidence` : ""}
 
                 </p>
 
@@ -1976,7 +1543,7 @@ export default async function EnquiryDetailPage({
 
                 <dt className="text-muted">Phone</dt>
 
-                <dd className="text-right text-ink">{enquiry.customerPhone ?? "—"}</dd>
+                <dd className="text-right text-ink">{enquiry.customerPhone ?? "ΓÇö"}</dd>
 
               </div>
 
@@ -1984,7 +1551,7 @@ export default async function EnquiryDetailPage({
 
                 <dt className="text-muted">Email</dt>
 
-                <dd className="text-right break-all text-ink">{enquiry.customerEmail ?? "—"}</dd>
+                <dd className="text-right break-all text-ink">{enquiry.customerEmail ?? "ΓÇö"}</dd>
 
               </div>
 
@@ -2021,7 +1588,7 @@ export default async function EnquiryDetailPage({
 
                     {formatDateTime(enquiry.responseDeadline, tz)}
 
-                    {enquiry.responseDeadline.getTime() < Date.now() ? " · passed" : ""}
+                    {enquiry.responseDeadline.getTime() < Date.now() ? " ┬╖ passed" : ""}
 
                   </dd>
 
@@ -2080,78 +1647,339 @@ export default async function EnquiryDetailPage({
             </dl>
 
           </Card>
+          </details>
+        </section>
+      ) : null}
+
+      {suppliersTab ? (
+        <section id="supplier-quotes" aria-labelledby="supplier-quotes-title" className="min-w-0 space-y-4">
+          <h2 id="supplier-quotes-title" className="text-sm font-semibold text-ink">Compare suppliers</h2>
+          {approvalList()}
+      <section id="compare-suppliers" aria-label="Sourcing and outreach" className="space-y-3">
+
+        {discoveryRows.length > 0 ? (
+          <Notice tone={discovery.failed || (discovery.noMatch > 0 && !discovery.waiting) ? "warn" : "info"}>
+            Automatic sourcing: {discovery.checked} lines checked, {discovery.leads} with qualified suppliers, {reviewLines} with public leads to verify ({distinctReviewSuppliers} distinct supplier sites shown), {providerIssueLines} with provider issues or empty results, {discovery.waiting} pending, {discovery.skipped} skipped, {discovery.failed} failed.
+          </Notice>
+        ) : null}
+        <ArgusSourcingPanel
+          enquiryId={enquiry.id}
+          canViewCosts={canViewCosts}
+          canManage={user.role === "OWNER"}
+          returnTo={suppliersHref}
+        />
+        {offerPreview ? (
+          <div className="rounded-xl border border-accent/40 bg-surface p-4" role="region" aria-label="Offer selection preview">
+            {offerPreview.ok ? (
+              <>
+                <h3 className="text-sm font-semibold text-ink">Preview: apply selected offer version</h3>
+                <p className="mt-1 text-xs text-soft">
+                  The whole basket was recalculated with offer {offerPreview.offerVersionId.slice(0, 8)} pinned to line {offerPreview.enquiryItemId.slice(0, 8)}. Nothing is saved, sent, or committed until you confirm.
+                </p>
+                <div className="mt-3 grid gap-3 text-xs sm:grid-cols-2">
+                  <div className="rounded-lg border border-line bg-surface2 p-3">
+                    <p className="text-muted">Previous draft (v{offerPreview.previous.version} ┬╖ {offerPreview.previous.status.toLowerCase()})</p>
+                    <p className="mt-1 text-ink">Recommended total: {offerPreview.previous.standardTotal == null ? "ΓÇö" : `AED ${offerPreview.previous.standardTotal.toFixed(2)}`}</p>
+                    <p className="text-ink">Fastest total: {offerPreview.previous.fasterTotal == null ? "ΓÇö" : `AED ${offerPreview.previous.fasterTotal.toFixed(2)}`}</p>
+                  </div>
+                  <div className="rounded-lg border border-accent/40 bg-surface2 p-3">
+                    <p className="text-muted">New draft preview</p>
+                    <p className="mt-1 font-medium text-ink">Recommended total: {offerPreview.preview.standardTotal == null ? "ΓÇö" : `AED ${offerPreview.preview.standardTotal.toFixed(2)}`}</p>
+                    <p className="text-ink">Fastest total: {offerPreview.preview.fasterTotal == null ? "ΓÇö" : `AED ${offerPreview.preview.fasterTotal.toFixed(2)}`}</p>
+                    <p className="mt-1 text-soft">
+                      Delivery: {offerPreview.preview.fasterDeadline ?? "ΓÇö"}
+                      {offerPreview.preview.fasterDeadline ? ` ┬╖ Faster ${offerPreview.preview.fasterDeadline}` : ""}
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <form action={selectArgusOfferAction}>
+                    <input type="hidden" name="enquiryId" value={enquiry.id} />
+                    <input type="hidden" name="offerVersionId" value={offerPreview.offerVersionId} />
+                    <input type="hidden" name="confirm" value="1" />
+                    <input type="hidden" name="returnTo" value={suppliersHref} />
+                    <button type="submit" className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-[color:rgb(var(--gold-ink))]">
+                      Confirm selection (draft only)
+                    </button>
+                  </form>
+                  <Link href={suppliersHref + "#compare-suppliers"} className="rounded-lg border border-line bg-elevated px-3 py-1.5 text-xs font-medium text-ink">
+                    Cancel
+                  </Link>
+                </div>
+              </>
+            ) : (
+              <div className="text-sm text-danger">
+                <p className="font-medium">This offer cannot be applied. The previous draft is unchanged.</p>
+                <p className="mt-1 text-xs">{offerPreview.error}</p>
+                <Link href={suppliersHref + "#compare-suppliers"} className="mt-2 inline-block text-xs font-medium text-ink underline">
+                  Back to compare suppliers
+                </Link>
+              </div>
+            )}
+          </div>
+        ) : null}
+      </section>
+
+      {canViewCosts ? (
+        <div>
+        <ProcurementReview
+          timeZone={tz}
+          buyerOffers={buyerOffers}
+          comparisons={priceComparisons}
+          independentOffers={independentOffers}
+          supplierOffers={allSupplierOffers}
+          packages={decisionPackages}
+          requestFiles={enquiry.attachments.filter((attachment) => attachment.organizationId === user.organizationId)}
+          supplierReplies={supplierReplies}
+        />
+        </div>
+      ) : null}
+          {enquiry.items.length ? (
+            <details className="min-w-0 space-y-3 rounded-control border border-line p-4">
+              <summary className="argus-focus cursor-pointer rounded text-sm font-medium text-ink">Supplier search by product</summary>
+              {enquiry.items.map((item) => {
+                const supplierSearch = supplierSearchEligibility(item);
+                const automatic = discoveryDisplay(discoveryByItem.get(item.id));
+                const publicLeads = [...(leadsByItem.get(item.id)?.values() ?? [])];
+                const providerOutcome = providerByItem.get(item.id);
+              const offers = item.offers;
+
+              const eligible = offers.filter((offer) => offer.isEligible);
+
+              const best = eligible
+
+                .map((offer) => {
+
+                  const snapshot = parseJson<{ landed?: { total?: number | null }; evaluation?: { rank?: number | null } }>(
+
+                    offer.landedCostJson,
+
+                    {},
+
+                  );
+
+                  return { offer, total: snapshot.landed?.total ?? null, rank: snapshot.evaluation?.rank ?? 999 };
+
+                })
+
+                .sort((a, b) => a.rank - b.rank)[0];
+
+              const savedOffer = offers.find((offer) => offer.id === item.approvedOfferId);
+                return (
+                  <Card key={item.id} className="overflow-hidden">
+                    <div className="flex flex-wrap justify-between gap-2 px-4 py-3">
+                      <h3 className="min-w-0 break-words text-sm font-medium text-ink">Line {item.lineNo} · {item.description}</h3>
+                      <Badge tone={item.sourcingStatus === "NOT_STARTED" && automatic ? automatic.tone : statusTone(item.sourcingStatus)}>
+
+                        {item.sourcingStatus === "NOT_STARTED" && automatic ? (automatic.label === "No qualifying suppliers" && publicLeads.length ? "Public leads to verify" : automatic.label === "No qualifying suppliers" && providerOutcome ? "Search incomplete" : automatic.label) : label(SOURCING_STATUS_LABELS, item.sourcingStatus)}
+
+                      </Badge>
+
+                      {item.approvedOfferId ? <Badge tone="ok">Supplier approved</Badge> : null}
+                      {automatic?.label === "No qualifying suppliers" && !publicLeads.length && providerOutcome ? (
+                        <span className="text-xs text-soft">Search incomplete: {providerOutcome}. Try the search again or review a known supplierΓÇÖs official site.</span>
+                      ) : null}
+                      {automatic?.label === "No qualifying suppliers" && !publicLeads.length && !providerOutcome ? (
+                        <span className="text-xs text-soft">No leads met the RFQ checks. Try a broader search or supply a known supplierΓÇÖs catalogue.</span>
+                      ) : null}
+                      {publicLeads.length ? (
+                        <details className="w-full text-xs text-soft">
+                          <summary className="cursor-pointer">Public leads to verify (not eligible for automatic RFQ)</summary>
+                          <p>Published evidence does not confirm every required dimension, project specification, or exact availability.</p>
+                          <ul className="list-disc pl-5">
+                            {publicLeads.map((lead) => <li key={lead.url}><a href={lead.url} target="_blank" rel="noreferrer" className="underline">{lead.name}</a>{lead.contactUrl ? <> ┬╖ <a href={lead.contactUrl} target="_blank" rel="noreferrer" className="underline">Official contact page</a></> : null} ┬╖ {lead.contactLabel}{lead.missingCompoundSize ? " (run and branch sizes need confirmation)" : null}</li>)}
+                          </ul>
+                        </details>
+                      ) : null}
+                    </div>
+                  <div className="border-t border-line px-4 py-3">
+
+                    {savedOffer ? (
+
+                      <div className="mb-2 rounded-card border border-ok/30 bg-ok/5 px-3 py-2 text-xs text-soft">
+
+                        Approved supplier: <span className="font-medium text-ink">{savedOffer.supplierName}</span>
+
+                        {canViewCosts && savedOffer.unitPrice != null
+
+                          ? ` ┬╖ ${formatMoney(savedOffer.unitPrice, savedOffer.currency ?? "AED")} per ${item.unit}`
+
+                          : ""}
+
+                        <span className="block text-[11px] text-muted">
+
+                          Approval to use this sourcing option. No purchase order has been issued.
+
+                        </span>
+
+                      </div>
+
+                    ) : null}
 
 
 
-          {enquiry.approvals.length > 0 ? (
+                    {offers.length > 0 ? (
 
-            <Card>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
 
-              <CardHeader title="Waiting for you" />
+                        <p className="text-xs text-soft">
 
-              <ul className="divide-y divide-line">
+                          {offers.length} supplier option{offers.length === 1 ? "" : "s"} found ┬╖{" "}
 
-                {enquiry.approvals.map((approval) => (
+                          {eligible.length} eligible
 
-                  <li key={approval.id} className="px-4 py-3">
+                          {canViewCosts && best?.total != null ? (
 
-                    <Link href={`/approvals/${approval.id}`} className="text-xs font-medium text-accent hover:underline">
+                            <>
 
-                      {approval.type === "SOURCING"
+                              {" "}┬╖ best eligible total{" "}
 
-                        ? "Supplier option approval"
+                              <span className="font-medium tabular text-ink">
 
-                        : approval.type === "CUSTOMER_QUOTATION"
+                                {formatMoney(best.total, "AED")}
 
-                          ? "Customer quotation approval"
+                              </span>
 
-                          : "Supplier message approval"}
+                            </>
 
-                    </Link>
+                          ) : null}
 
-                    <p className="text-[11px] text-muted">Requested {timeAgo(approval.createdAt, tz)}</p>
+                        </p>
 
-                  </li>
+                        <ButtonLink href={`/sourcing/${item.id}`} size="sm" variant="primary">
 
-                ))}
+                          Compare suppliers
 
-              </ul>
+                        </ButtonLink>
 
-            </Card>
+                      </div>
 
+                    ) : null}
+
+                    <SupplierSearchControl
+                      state={supplierSearch}
+                      enquiryId={enquiry.id}
+                      itemId={item.id}
+                      leadsAvailable={item.sourcingStatus === "LEADS_READY"}
+                      action={runSourcingAction}
+                      cancelAction={cancelSourcingAction}
+                    />
+
+                  </div>
+                  </Card>
+                );
+              })}
+            </details>
           ) : null}
+        </section>
+      ) : null}
 
-
-
+      {sellingTab ? (
+        <section id="selling-price" aria-labelledby="selling-price-title" className="min-w-0 space-y-4">
+          <h2 id="selling-price-title" className="text-sm font-semibold text-ink">Selling price and customer quotation</h2>
+          {approvalList()}
+            {canViewCosts ? (
+              <SellingPriceSimulator
+                currency={latestPlan?.currency ?? latestQuote?.currency ?? "AED"}
+                standardCost={planStandardCost}
+                standardSelling={quotationSelling}
+                fasterCost={planFasterCost}
+                fasterSelling={fasterSelling}
+                minMarginPct={org?.minMarginPct ?? 0}
+                standardDelivery={deliveryLabelFor(workspaceDeliveryDate)}
+                fasterDelivery={deliveryLabelFor(latestPlan?.fasterDeadline)}
+                quotedReduction={latestPlan?.quotedReduction == null ? null : Number(latestPlan.quotedReduction)}
+                hasAcceptedQuote={["APPROVED", "SENT"].includes(latestQuote?.status ?? "")}
+              />
+            ) : (
+              <Card>
+                <CardHeader title="Selling price simulator" description="Commercial pricing is restricted for your role." />
+                <div className="px-4 py-3 text-xs text-muted">Selling price simulation is not available.</div>
+              </Card>
+            )}
           <Card>
+            <CardHeader
+              title="Customer quotation"
 
-            <CardHeader title="Source conversation" />
+              description="Prepare a quote from stock and approved suppliers. Review and approve it before sending."
 
-            <ul className="divide-y divide-line">
+            />
 
-              {messages.map((message) => (
+            <div className="space-y-3 px-4 py-3">
 
-                <li key={message.id} className="px-4 py-2.5">
+              {enquiry.quotations.length > 0 ? (
 
-                  <p className="flex items-center gap-1.5 text-[11px] text-muted">
+                <ul className="divide-y divide-line">
 
-                    <MessageSquare size={11} aria-hidden /> {message.channel.toLowerCase()} · {timeAgo(message.receivedAt, tz)}
+                  {enquiry.quotations.map((quotation) => (
 
-                  </p>
+                    <li key={quotation.id} className="flex items-center justify-between gap-3 py-2">
 
-                  <p className="mt-0.5 text-xs text-soft">
+                      <div>
 
-                    {message.bodyRetained ? truncate(message.body ?? "", 140) : "Message text not retained (personal contact)."}
+                        <Link href={`/quotations/${quotation.id}`} className="text-sm font-medium text-ink hover:text-accent">
 
-                  </p>
+                          {quotation.quoteNumber}
 
-                </li>
+                        </Link>
 
-              ))}
+                        <p className="text-[11px] text-muted">
 
-                        </ul>
+                          Version {quotation.version} ┬╖ {formatMoney(quotation.total, quotation.currency)} ┬╖{" "}
+
+                          {quotation.status.replaceAll("_", " ").toLowerCase()}
+
+                        </p>
+
+                      </div>
+
+                      <ButtonLink href={`/quotations/${quotation.id}`} size="sm">
+
+                        Open
+
+                      </ButtonLink>
+
+                    </li>
+
+                  ))}
+
+                </ul>
+
+              ) : null}
+
+              {user.role === "OWNER" && enquiry.items.length > 0 ? (
+
+                <form action={buildQuotationAction}>
+
+                  <input type="hidden" name="enquiryId" value={enquiry.id} />
+
+                  <Button size="sm" variant="primary">
+
+                    Prepare customer quotation
+
+                  </Button>
+
+                </form>
+
+              ) : user.role !== "OWNER" ? (
+
+                <p className="text-xs text-muted">Only an owner can prepare a customer quotation.</p>
+
+              ) : null}
+
+              {!allCovered && enquiry.items.length > 0 ? (
+
+                <p className="text-[11px] text-muted">
+
+                  Some products have no approved supplier yet. The invoice can still be prepared and priced manually.
+
+                </p>
+
+              ) : null}
+
+            </div>
+
           </Card>
-
           <Card>
             <CardHeader
               title="Price reply draft"
@@ -2167,7 +1995,7 @@ export default async function EnquiryDetailPage({
                   {priceReplyDrafts.map((draft) => (
                     <li key={draft.id} className="rounded-card border border-line p-3">
                       <p className="text-[11px] font-medium text-ink">
-                        {draft.status.replaceAll("_", " ")} · {draft.message.channel.toLowerCase()} · {draft.product.sku}
+                        {draft.status.replaceAll("_", " ")} ┬╖ {draft.message.channel.toLowerCase()} ┬╖ {draft.product.sku}
                       </p>
                       <pre className="mt-2 whitespace-pre-wrap break-words rounded-control bg-bg p-2 font-sans text-xs text-soft">{draft.body}</pre>
                       {draft.lastDetail ? <p className="mt-1 text-[11px] text-soft">{draft.lastDetail}</p> : null}
@@ -2212,98 +2040,105 @@ export default async function EnquiryDetailPage({
               )}
             </div>
           </Card>
+        </section>
+      ) : null}
 
+      {activityTab ? (
+        <section id="activity" aria-labelledby="activity-title" className="min-w-0 space-y-4">
+          <h2 id="activity-title" className="text-sm font-semibold text-ink">Activity</h2>
+      {progress.length > 0 ? (
+
+        <section aria-label="Processing progress" className="scroll-mt-20 rounded-control border border-line bg-elevated/40 px-4 py-3">
+
+          <p className="text-[10px] font-medium uppercase tracking-wide text-muted">Processing progress</p>
+
+          <ol className="mt-2 space-y-1.5">
+
+            {progress.map((event, index) => (
+
+              <li key={event.id} className="flex items-start gap-2 text-xs">
+
+                <span
+
+                  aria-hidden
+
+                  className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
+
+                    event.state === "FAILED"
+
+                      ? "bg-danger"
+
+                      : index === progress.length - 1
+
+                        ? "bg-accent"
+
+                        : "bg-line"
+
+                  }`}
+
+                />
+
+                <span className="text-ink">{event.message}</span>
+
+                <time className="ml-auto shrink-0 text-muted" dateTime={event.createdAt.toISOString()}>
+
+                  {timeAgo(event.createdAt, tz)}
+
+                </time>
+
+              </li>
+
+            ))}
+
+          </ol>
+
+        </section>
+
+      ) : <p className="text-sm text-soft">No processing activity recorded yet.</p>}
           <Card>
-            <CardHeader
-              title="Generate invoice"
 
-              description="Create a customer quotation invoice from this conversation. Costs are calculated from your stock and approved sourcing; you can edit prices before approval."
+            <CardHeader title="Source conversation" />
 
-            />
+            <ul className="divide-y divide-line">
 
-            <div className="space-y-3 px-4 py-3">
+              {messages.map((message) => (
 
-              {enquiry.quotations.length > 0 ? (
+                <li key={message.id} className="px-4 py-2.5">
 
-                <ul className="divide-y divide-line">
+                  <p className="flex items-center gap-1.5 text-[11px] text-muted">
 
-                  {enquiry.quotations.map((quotation) => (
+                    <MessageSquare size={11} aria-hidden /> {message.channel.toLowerCase()} ┬╖ {timeAgo(message.receivedAt, tz)}
 
-                    <li key={quotation.id} className="flex items-center justify-between gap-3 py-2">
+                  </p>
 
-                      <div>
+                  <p className="mt-0.5 text-xs text-soft">
 
-                        <Link href={`/quotations/${quotation.id}`} className="text-sm font-medium text-ink hover:text-accent">
+                    {message.bodyRetained ? truncate(message.body ?? "", 140) : "Message text not retained (personal contact)."}
 
-                          {quotation.quoteNumber}
+                  </p>
 
-                        </Link>
+                </li>
 
-                        <p className="text-[11px] text-muted">
+              ))}
 
-                          Version {quotation.version} · {formatMoney(quotation.total, quotation.currency)} ·{" "}
-
-                          {quotation.status.replaceAll("_", " ").toLowerCase()}
-
-                        </p>
-
-                      </div>
-
-                      <ButtonLink href={`/quotations/${quotation.id}`} size="sm">
-
-                        Open
-
-                      </ButtonLink>
-
-                    </li>
-
-                  ))}
-
-                </ul>
-
-              ) : null}
-
-              {user.role === "OWNER" && enquiry.items.length > 0 ? (
-
-                <form action={buildQuotationAction}>
-
-                  <input type="hidden" name="enquiryId" value={enquiry.id} />
-
-                  <Button size="sm" variant="primary">
-
-                    Generate invoice
-
-                  </Button>
-
-                </form>
-
-              ) : user.role !== "OWNER" ? (
-
-                <p className="text-xs text-muted">Only an owner can generate an invoice.</p>
-
-              ) : null}
-
-              {!allCovered && enquiry.items.length > 0 ? (
-
-                <p className="text-[11px] text-muted">
-
-                  Some products have no approved supplier yet. The invoice can still be prepared and priced manually.
-
-                </p>
-
-              ) : null}
-
-            </div>
-
+                        </ul>
           </Card>
-
-        </div>
-
-      </div>
-
+        </section>
+      ) : null}
+      {overviewTab && user.role === "OWNER" ? (
+        <details className="rounded-control border border-line px-3 py-2 text-xs text-muted">
+          <summary className="cursor-pointer">Enquiry actions</summary>
+          <form action={deleteEnquiryAction} className="mt-2 flex flex-wrap items-center gap-3">
+            <input type="hidden" name="enquiryId" value={enquiry.id} />
+            <label className="flex items-center gap-2 text-xs text-soft">
+              <input type="checkbox" name="confirm" required /> Confirm delete
+            </label>
+            <button type="submit" className="inline-flex items-center justify-center rounded-control border border-danger/40 px-3 py-1.5 text-xs font-medium text-danger hover:bg-danger/10">
+              Delete enquiry
+            </button>
+          </form>
+        </details>
+      ) : null}
     </div>
-
   );
-
 }
-

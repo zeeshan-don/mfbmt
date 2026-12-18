@@ -59,7 +59,7 @@ export async function saveArgusPolicyAction(formData: FormData) {
     },
     { id: user.id, label: user.name ?? user.email ?? "Owner" },
   );
-  revalidateOrgPath(user.organizationId, returnTo);
+  revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
   redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=argus-policy`);
 }
 
@@ -70,7 +70,7 @@ export async function toggleArgusPausedAction(formData: FormData) {
   const paused = bool(formData, "paused");
   const actor = { id: user.id, label: user.name ?? user.email ?? "Owner" };
   await saveSourcingPolicy({ paused }, actor);
-  revalidateOrgPath(user.organizationId, returnTo);
+  revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
   redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=argus-${paused ? "paused" : "resumed"}`);
 }
 
@@ -93,7 +93,7 @@ export async function releaseArgusPlanAction(formData: FormData) {
     actorLabel: user.name ?? user.email ?? "Owner",
     meta: { released: result.released, reason: result.reason ?? null },
   }).catch(() => undefined);
-  revalidateOrgPath(user.organizationId, returnTo);
+  revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
   redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=${result.released ? "plan-released" : "plan-blocked"}`);
 }
 
@@ -114,7 +114,7 @@ export async function reconcileArgusMessageAction(formData: FormData) {
     actorLabel: user.name ?? user.email ?? "Owner",
     note: "Reconciled from the enquiry page.",
   });
-  revalidateOrgPath(user.organizationId, returnTo);
+  revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
   redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=reconciled`);
 }
 
@@ -131,7 +131,7 @@ export async function retryArgusMessageAction(formData: FormData) {
     actorLabel: user.name ?? user.email ?? "Owner",
   });
   if (result.requeued && enquiryId) await dispatchPendingForEnquiry(enquiryId);
-  revalidateOrgPath(user.organizationId, returnTo);
+  revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
   redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=${result.requeued ? "requeued" : "retry-blocked"}`);
 }
 
@@ -155,7 +155,7 @@ export async function recomputeArgusAllocationAction(formData: FormData) {
     const reason = error instanceof Error ? error.message : "Could not recalculate the basket.";
     redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}error=${encodeURIComponent(reason)}`);
   }
-  revalidateOrgPath(user.organizationId, returnTo);
+  revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
   revalidateOrgPath(user.organizationId, "/approvals");
   redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=allocation-recomputed`);
 }
@@ -176,7 +176,7 @@ export async function selectArgusOfferAction(formData: FormData) {
     if (!preview.ok) {
       redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}error=${encodeURIComponent(preview.error)}`);
     }
-    revalidateOrgPath(user.organizationId, returnTo);
+    revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
     redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}previewOffer=${encodeURIComponent(offerVersionId)}#compare-suppliers`);
   }
 
@@ -190,7 +190,7 @@ export async function selectArgusOfferAction(formData: FormData) {
   if (!applied.ok) {
     redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}error=${encodeURIComponent(applied.error)}`);
   }
-  revalidateOrgPath(user.organizationId, returnTo);
+  revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
   revalidateOrgPath(user.organizationId, "/approvals");
   redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=offer-selected#compare-suppliers`);
 }
@@ -202,6 +202,6 @@ export async function runArgusAction(formData: FormData) {
   const returnTo = safeReturnPath(text(formData, "returnTo"), enquiryId ? `/enquiries/${enquiryId}` : "/enquiries");
   if (!enquiryId) redirect(returnTo);
   await runUnattendedForEnquiry(enquiryId);
-  revalidateOrgPath(user.organizationId, returnTo);
+  revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
   redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=argus-run`);
 }

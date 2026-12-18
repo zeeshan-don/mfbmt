@@ -114,14 +114,17 @@ test("fastener demo walkthrough shows stock, missing details and excluded offers
   await page.getByRole("link", { name: "Enquiry with 3 lines" }).click();
   await expect(page.getByRole("heading", { name: "Al Reem Mechanical (sample)" })).toBeVisible();
 
+  await page.getByRole("navigation", { name: "Enquiry workspace" }).getByRole("link", { name: "Products" }).click();
   await expect(page.getByText(/Covered by your stock/)).toBeVisible();
   await expect(page.getByText("Partly in stock")).toBeVisible();
-  await expect(page.getByText("4 supplier options found", { exact: false })).toBeVisible();
   await expect(page.getByText("Missing details").first()).toBeVisible();
   await expect(page.getByText("Add the missing details before a supplier search", { exact: false })).toBeVisible();
   await expect(page.getByText("1.75 mm long")).toHaveCount(0);
   await shot(page, "desktop-enquiry-fastener");
 
+  await page.getByRole("navigation", { name: "Enquiry workspace" }).getByRole("link", { name: "Supplier quotes" }).click();
+  await page.getByText("Supplier search by product", { exact: true }).click();
+  await expect(page.getByText("4 supplier options found", { exact: false })).toBeVisible();
   await page.locator('a[href^="/sourcing/"]', { hasText: "Compare suppliers" }).first().click();
   await expect(page.getByRole("heading", { name: "Supplier comparison" })).toBeVisible();
   await expect(page.getByText("Does not match").first()).toBeVisible();

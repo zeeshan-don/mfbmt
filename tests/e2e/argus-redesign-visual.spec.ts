@@ -71,12 +71,13 @@ test.describe("Argus redesigned surfaces", () => {
     await capture(page, testInfo, "enquiries");
 
     await page.goto(`/enquiries/${fixture.enquiryId}`);
-    await expect(page.getByRole("region", { name: "Argus sourcing" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Next step" })).toBeVisible();
+    await expect(page.getByRole("region", { name: "Argus sourcing" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Ask Argus" })).toBeVisible();
     await capture(page, testInfo, "enquiry-overview");
 
-    await page.getByRole("navigation", { name: "Enquiry tabs" }).getByRole("link", { name: "Compare suppliers" }).click();
-    await expect(page).toHaveURL(/tab=compare/);
+    await page.getByRole("navigation", { name: "Enquiry workspace" }).getByRole("link", { name: "Supplier quotes" }).click();
+    await expect(page).toHaveURL(/tab=supplier-quotes/);
     await expect(page.getByText("Compare suppliers").first()).toBeVisible();
     await capture(page, testInfo, "enquiry-compare-suppliers");
 
@@ -128,9 +129,11 @@ test.describe("Argus redesigned surfaces", () => {
     if (!fixture.staff) throw new Error("Visual fixture has no restricted staff account.");
     await login(page, fixture.staff);
     await page.goto(`/enquiries/${fixture.enquiryId}`);
+    await page.getByRole("navigation", { name: "Enquiry workspace" }).getByRole("link", { name: "Supplier quotes" }).click();
     const panel = page.getByRole("region", { name: "Argus sourcing" });
     await expect(panel).toBeVisible();
     await expect(panel).not.toContainText("78,400");
+    await page.getByRole("navigation", { name: "Enquiry workspace" }).getByRole("link", { name: "Selling price" }).click();
     await expect(page.getByText("Selling price simulation is not available.")).toBeVisible();
     await capture(page, testInfo, "restricted-enquiry");
   });

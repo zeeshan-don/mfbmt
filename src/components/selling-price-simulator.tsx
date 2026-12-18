@@ -11,6 +11,10 @@ export function SellingPriceSimulator({
   fasterCost,
   fasterSelling,
   minMarginPct,
+  standardDelivery,
+  fasterDelivery,
+  quotedReduction,
+  hasAcceptedQuote,
 }: {
   currency: string;
   standardCost: number | null;
@@ -18,10 +22,15 @@ export function SellingPriceSimulator({
   fasterCost: number | null;
   fasterSelling: number | null;
   minMarginPct: number;
+  standardDelivery?: string | null;
+  fasterDelivery?: string | null;
+  quotedReduction?: number | null;
+  hasAcceptedQuote?: boolean;
 }) {
   const [option, setOption] = useState<"STANDARD" | "FASTER">("STANDARD");
   const [discount, setDiscount] = useState("0");
 
+  const delivery = option === "FASTER" ? fasterDelivery : standardDelivery;
   const baseCost = option === "FASTER" ? fasterCost : standardCost;
   const baseSelling = option === "FASTER" ? fasterSelling : standardSelling;
   const discountPct = Number(discount) || 0;
@@ -51,6 +60,13 @@ export function SellingPriceSimulator({
             </button>
           ))}
         </div>
+        {delivery || quotedReduction || hasAcceptedQuote ? (
+          <div className="space-y-1 text-xs text-muted">
+            {delivery ? <p>Delivery: {delivery}</p> : null}
+            {quotedReduction != null && quotedReduction > 0 ? <p>Negotiated savings: {money(quotedReduction)}</p> : null}
+            {hasAcceptedQuote ? <p>The accepted quotation is not changed by this comparison.</p> : null}
+          </div>
+        ) : null}
         <label className="block text-xs text-soft">
           Proposed discount %
           <input
@@ -63,7 +79,11 @@ export function SellingPriceSimulator({
             className="mt-1 h-9 w-28 rounded-control border border-line bg-surface px-3 text-sm tabular text-ink"
           />
         </label>
-        <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <dl className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+          <div>
+            <dt className="text-[11px] text-muted">Purchase cost</dt>
+            <dd className="argus-metric-value mt-1 text-lg text-ink">{money(baseCost)}</dd>
+          </div>
           <div>
             <dt className="text-[11px] text-muted">Net selling price</dt>
             <dd className="argus-metric-value mt-1 text-lg text-ink">{money(netSelling)}</dd>

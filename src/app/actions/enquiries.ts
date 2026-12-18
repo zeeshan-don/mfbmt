@@ -47,7 +47,7 @@ export async function updateItemAction(formData: FormData) {
 
   const itemId = String(formData.get("itemId") ?? "");
   const enquiryId = String(formData.get("enquiryId") ?? "");
-  if (!itemId || !enquiryId) redirect(`/enquiries/${enquiryId}?error=Missing+product+line`);
+  if (!itemId || !enquiryId) redirect(`/enquiries/${enquiryId}?tab=products&error=Missing+product+line`);
 
   const rawQuantity = String(formData.get("quantity") ?? "");
   const parsed = parseQuantityInput(rawQuantity);
@@ -97,11 +97,11 @@ export async function updateItemAction(formData: FormData) {
       meta: { enquiryId },
     });
   } catch (error) {
-    redirect(`/enquiries/${enquiryId}?error=${encodeURIComponent(error instanceof Error ? error.message : "Could not save")}`);
+    redirect(`/enquiries/${enquiryId}?tab=products&error=${encodeURIComponent(error instanceof Error ? error.message : "Could not save")}`);
   }
 
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?saved=1`);
+  redirect(`/enquiries/${enquiryId}?tab=products&saved=1`);
 }
 
 const CONFIRMABLE_FIELDS: SpecFieldKey[] = [
@@ -121,10 +121,10 @@ export async function confirmFastenerAction(formData: FormData) {
   if (!user) redirect("/login");
   const itemId = String(formData.get("itemId") ?? "");
   const enquiryId = String(formData.get("enquiryId") ?? "");
-  if (!itemId || !enquiryId) redirect(`/enquiries/${enquiryId}?error=Missing+product+line`);
+  if (!itemId || !enquiryId) redirect(`/enquiries/${enquiryId}?tab=products&error=Missing+product+line`);
 
   const item = await db.enquiryItem.findUnique({ where: { id: itemId } });
-  if (!item) redirect(`/enquiries/${enquiryId}?error=Product+line+not+found`);
+  if (!item) redirect(`/enquiries/${enquiryId}?tab=products&error=Product+line+not+found`);
 
   const existing = parseFastenerSpecJson(item.fastenerSpecJson);
   const base =
@@ -177,11 +177,11 @@ export async function confirmFastenerAction(formData: FormData) {
   const customerConfirmed =
     String(formData.get("customerConfirmed") ?? "") === "1";
   if (Object.keys(fields).length === 0) {
-    redirect(`/enquiries/${enquiryId}?error=Nothing+was+confirmed`);
+    redirect(`/enquiries/${enquiryId}?tab=products&error=Nothing+was+confirmed`);
   }
   if (!customerConfirmed && acceptedSuggestions.length === 0) {
     redirect(
-      `/enquiries/${enquiryId}?error=${encodeURIComponent("Tick the confirmation box to record a customer confirmation, or use a suggestion.")}`,
+      `/enquiries/${enquiryId}?tab=products&error=${encodeURIComponent("Tick the confirmation box to record a customer confirmation, or use a suggestion.")}`,
     );
   }
 
@@ -250,7 +250,7 @@ export async function confirmFastenerAction(formData: FormData) {
   });
 
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?saved=1`);
+  redirect(`/enquiries/${enquiryId}?tab=products&saved=1`);
 }
 
 // --- New: bulk acceptance of suggestions ---
@@ -269,14 +269,14 @@ export async function acceptSuggestionsAction(formData: FormData) {
   if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
 
   const itemIds = formData.getAll("itemId").map(String).filter(Boolean);
-  if (itemIds.length === 0) redirect(`/enquiries/${enquiryId}?error=No+lines+selected`);
+  if (itemIds.length === 0) redirect(`/enquiries/${enquiryId}?tab=products&error=No+lines+selected`);
 
   const enquiry = await db.enquiry.findUnique({
     where: { id: enquiryId },
     include: { items: { where: { id: { in: itemIds } } } },
   });
   if (!enquiry || enquiry.organizationId !== user.organizationId) {
-    redirect(`/enquiries/${enquiryId}?error=Not+found`);
+    redirect(`/enquiries/${enquiryId}?tab=products&error=Not+found`);
   }
 
   let acceptedLines = 0;
@@ -359,10 +359,10 @@ export async function acceptSuggestionsAction(formData: FormData) {
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
   if (acceptedLines === 0) {
     redirect(
-      `/enquiries/${enquiryId}?error=${encodeURIComponent("No suggestions were available for the selected lines.")}`,
+      `/enquiries/${enquiryId}?tab=products&error=${encodeURIComponent("No suggestions were available for the selected lines.")}`,
     );
   }
-  redirect(`/enquiries/${enquiryId}?saved=1`);
+  redirect(`/enquiries/${enquiryId}?tab=products&saved=1`);
 }
 
 // --- New: bulk field update action ---
@@ -375,21 +375,21 @@ export async function bulkApplyAction(formData: FormData) {
   if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
 
   const itemIds = formData.getAll("itemId").map(String).filter(Boolean);
-  if (itemIds.length === 0) redirect(`/enquiries/${enquiryId}?error=No+lines+selected`);
+  if (itemIds.length === 0) redirect(`/enquiries/${enquiryId}?tab=products&error=No+lines+selected`);
 
   const field = String(formData.get("field") ?? "");
   if (!CONFIRMABLE_FIELDS.includes(field as SpecFieldKey)) {
-    redirect(`/enquiries/${enquiryId}?error=Invalid+field`);
+    redirect(`/enquiries/${enquiryId}?tab=products&error=Invalid+field`);
   }
 
   const rawValue = String(formData.get("value") ?? "");
-  if (!rawValue) redirect(`/enquiries/${enquiryId}?error=No+value`);
+  if (!rawValue) redirect(`/enquiries/${enquiryId}?tab=products&error=No+value`);
 
   // Resolve the typed value.
   let value: string | number;
   if (field === "pitchMm" || field === "lengthMm") {
     const num = Number(rawValue.replace(/,/g, ""));
-    if (!Number.isFinite(num)) redirect(`/enquiries/${enquiryId}?error=Invalid+number`);
+    if (!Number.isFinite(num)) redirect(`/enquiries/${enquiryId}?tab=products&error=Invalid+number`);
     value = num;
   } else {
     value = rawValue;
@@ -401,7 +401,7 @@ export async function bulkApplyAction(formData: FormData) {
     include: { items: { where: { id: { in: itemIds } } } },
   });
   if (!enquiry || enquiry.organizationId !== user.organizationId) {
-    redirect(`/enquiries/${enquiryId}?error=Not+found`);
+    redirect(`/enquiries/${enquiryId}?tab=products&error=Not+found`);
   }
 
   // Only the selected line IDs that belong to this enquiry.
@@ -493,7 +493,7 @@ export async function bulkApplyAction(formData: FormData) {
   });
 
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?bulk=applied`);
+  redirect(`/enquiries/${enquiryId}?tab=products&bulk=applied`);
 }
 
 function selectedCountLabel(itemIds: string[]): string {
@@ -510,24 +510,24 @@ export async function applyProfileAction(formData: FormData) {
   if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
 
   const profileId = String(formData.get("profileId") ?? "");
-  if (!profileId) redirect(`/enquiries/${enquiryId}?error=No+profile`);
+  if (!profileId) redirect(`/enquiries/${enquiryId}?tab=products&error=No+profile`);
 
   const itemIds = formData.getAll("itemId").map(String).filter(Boolean);
-  if (itemIds.length === 0) redirect(`/enquiries/${enquiryId}?error=No+lines+selected`);
+  if (itemIds.length === 0) redirect(`/enquiries/${enquiryId}?tab=products&error=No+lines+selected`);
 
   const profile = await db.savedProfile.findUnique({
     where: { id: profileId },
     include: { customer: true },
   });
   if (!profile || profile.organizationId !== user.organizationId) {
-    redirect(`/enquiries/${enquiryId}?error=Profile+not+found`);
+    redirect(`/enquiries/${enquiryId}?tab=products&error=Profile+not+found`);
   }
 
   // Customer-specific profiles only apply to lines belonging to that customer.
   if (profile.customerId) {
     const enquiry = await db.enquiry.findUnique({ where: { id: enquiryId } });
     if (enquiry?.customerId !== profile.customerId) {
-      redirect(`/enquiries/${enquiryId}?error=Profile+not+for+this+customer`);
+      redirect(`/enquiries/${enquiryId}?tab=products&error=Profile+not+for+this+customer`);
     }
   }
 
@@ -536,7 +536,7 @@ export async function applyProfileAction(formData: FormData) {
     include: { items: { where: { id: { in: itemIds } } } },
   });
   if (!enquiry || enquiry.organizationId !== user.organizationId) {
-    redirect(`/enquiries/${enquiryId}?error=Not+found`);
+    redirect(`/enquiries/${enquiryId}?tab=products&error=Not+found`);
   }
 
   const validIds = new Set(enquiry.items.map((i) => i.id));
@@ -638,7 +638,7 @@ export async function applyProfileAction(formData: FormData) {
   });
 
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?profile=applied`);
+  redirect(`/enquiries/${enquiryId}?tab=products&profile=applied`);
 }
 
 // --- New: save profile action ---
@@ -754,17 +754,17 @@ export async function saveFieldUpdatesAction(formData: FormData) {
   try {
     updates = JSON.parse(updatesJson);
   } catch {
-    redirect(`/enquiries/${enquiryId}?error=Invalid+updates`);
+    redirect(`/enquiries/${enquiryId}?tab=products&error=Invalid+updates`);
   }
 
-  if (updates.length === 0) redirect(`/enquiries/${enquiryId}?error=No+updates`);
+  if (updates.length === 0) redirect(`/enquiries/${enquiryId}?tab=products&error=No+updates`);
 
   const enquiry = await db.enquiry.findUnique({
     where: { id: enquiryId },
     include: { items: { where: activeProcurementLines } },
   });
   if (!enquiry || enquiry.organizationId !== user.organizationId) {
-    redirect(`/enquiries/${enquiryId}?error=Not+found`);
+    redirect(`/enquiries/${enquiryId}?tab=products&error=Not+found`);
   }
 
   const validItemIds = new Set(enquiry.items.map((i) => i.id));
@@ -857,10 +857,10 @@ export async function saveFieldUpdatesAction(formData: FormData) {
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
   if (saved.length === 0) {
     redirect(
-      `/enquiries/${enquiryId}?error=${encodeURIComponent("Nothing was saved: a recorded value is never overwritten from the bulk grid.")}`,
+      `/enquiries/${enquiryId}?tab=products&error=${encodeURIComponent("Nothing was saved: a recorded value is never overwritten from the bulk grid.")}`,
     );
   }
-  redirect(`/enquiries/${enquiryId}?saved=1`);
+  redirect(`/enquiries/${enquiryId}?tab=products&saved=1`);
 }
 
 // --- Original actions follow (recheckStockAction, runSourcingAction, etc.) ---
@@ -875,7 +875,7 @@ export async function recheckStockAction(formData: FormData) {
   await applyInventoryCheck(itemId);
 
   revalidateOrgPath(user.organizationId, `/enquiries/${itemId}`);
-  redirect(`/enquiries/${itemId}?stock=rechecked`);
+  redirect(`/enquiries/${itemId}?tab=products&stock=rechecked`);
 }
 
 export async function runSourcingAction(formData: FormData) {
@@ -888,10 +888,10 @@ export async function runSourcingAction(formData: FormData) {
   const result = await queueSupplierSearch(itemId);
   if (!result.ok) {
     const enquiryId = String(formData.get("enquiryId") ?? "");
-    redirect(`/enquiries/${enquiryId}?error=${encodeURIComponent(result.error)}`);
+    redirect(`/enquiries/${enquiryId}?tab=supplier-quotes&error=${encodeURIComponent(result.error)}`);
   }
   revalidateOrgPath(user.organizationId, `/enquiries/${result.enquiryId}`);
-  redirect(`/enquiries/${result.enquiryId}?sourcing=queued`);
+  redirect(`/enquiries/${result.enquiryId}?tab=supplier-quotes&sourcing=queued`);
 
 }
 
@@ -901,10 +901,10 @@ export async function cancelSourcingAction(formData: FormData) {
 
   const itemId = String(formData.get("itemId") ?? "");
   const enquiryId = String(formData.get("enquiryId") ?? "");
-  if (!itemId) redirect(`/enquiries/${enquiryId}?error=Missing+product+line`);
+  if (!itemId) redirect(`/enquiries/${enquiryId}?tab=supplier-quotes&error=Missing+product+line`);
 
   const item = await db.enquiryItem.findUnique({ where: { id: itemId }, select: { sourcingStatus: true, enquiryId: true } });
-  if (!item) redirect(`/enquiries/${enquiryId}?error=Product+line+not+found`);
+  if (!item) redirect(`/enquiries/${enquiryId}?tab=supplier-quotes&error=Product+line+not+found`);
   const targetEnquiryId = enquiryId || item.enquiryId;
 
   if (item.sourcingStatus === "QUEUED" || item.sourcingStatus === "SEARCHING") {
@@ -912,7 +912,7 @@ export async function cancelSourcingAction(formData: FormData) {
     await writeAudit({ actorId: user.id, actorLabel: user.name, action: "sourcing.cancelled", entityType: "EnquiryItem", entityId: itemId });
   }
   revalidateOrgPath(user.organizationId, `/enquiries/${targetEnquiryId}`);
-  redirect(`/enquiries/${targetEnquiryId}?sourcing=cancelled`);
+  redirect(`/enquiries/${targetEnquiryId}?tab=supplier-quotes&sourcing=cancelled`);
 }
 
 export async function retryExtractionAction(formData: FormData) {
@@ -925,7 +925,7 @@ export async function retryExtractionAction(formData: FormData) {
   await extractEnquiryById(enquiryId);
 
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?extraction=retried`);
+  redirect(`/enquiries/${enquiryId}?tab=products&extraction=retried`);
 }
 
 export async function reprocessEnquiryDocumentsAction(formData: FormData) {
@@ -938,7 +938,7 @@ export async function reprocessEnquiryDocumentsAction(formData: FormData) {
   await extractEnquiryById(enquiryId, { forceDocumentProcessing: true });
 
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?documents=reprocessed`);
+  redirect(`/enquiries/${enquiryId}?tab=products&documents=reprocessed`);
 }
 
 export async function markDocumentPageUnreadableAction(formData: FormData) {
@@ -954,7 +954,7 @@ export async function markDocumentPageUnreadableAction(formData: FormData) {
     where: { enquiryId, mimeType: { startsWith: "image/" } },
     orderBy: { createdAt: "asc" },
   });
-  if (!attachment) redirect(`/enquiries/${enquiryId}?error=No+image+attachment`);
+  if (!attachment) redirect(`/enquiries/${enquiryId}?tab=products&error=No+image+attachment`);
   await markAttachmentPageUnreadable({
     attachmentId: attachment.id,
     page: pageIndex,
@@ -963,7 +963,7 @@ export async function markDocumentPageUnreadableAction(formData: FormData) {
   });
 
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?page=unreadable`);
+  redirect(`/enquiries/${enquiryId}?tab=products&page=unreadable`);
 }
 
 export async function markAsRfqAction(formData: FormData) {
@@ -1041,7 +1041,7 @@ export async function buildQuotationAction(formData: FormData) {
   await createQuotationDraft({ enquiryId, userId: user.id, actorLabel: user.name });
 
   revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?quotation=built`);
+  redirect(`/enquiries/${enquiryId}?tab=selling-price&quotation=built`);
 }
 
 export async function archiveEnquiryAction(formData: FormData) {
