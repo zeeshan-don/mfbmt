@@ -1,4 +1,4 @@
-import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
+import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, gateValveNominalSizeMatches, normalizeA352Grade, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { db } from "../db";
 import { getTenantId } from "../tenant";
 import { writeAudit } from "../audit";
@@ -93,14 +93,14 @@ export type QualifiedCandidate = {
 };
 
 async function offeredSpecMismatch(
-  item: { material: string | null; grade: string | null; size: string | null; standard: string | null },
+  item: { description: string; material: string | null; grade: string | null; size: string | null; standard: string | null },
   offered: { material?: string | null; grade?: string | null; size?: string | null; standard?: string | null },
   capabilityText = "",
 ): Promise<string | null> {
   const roles = compareSupplierSpecificationRoles(item, offered, capabilityText);
   const offeredMaterial = normalizeMaterial(offered.material ?? null);
   const requestedMaterial = normalizeMaterial(item.material ?? null);
-  const materialCode = (value: string | null | undefined) => value?.trim().match(/^(?:ASTM\s+|ASME\s+)?S?A[\s-]*(105|106|234|333|350|352|420|516|694|860)$/i)?.[1];
+  const materialCode = (value: string | null | undefined) => (value && normalizeA352Grade(value) && /A[\s-]*352/i.test(value)) ? "352" : value?.trim().match(/^(?:ASTM\s+|ASME\s+)?S?A[\s-]*(105|106|234|333|350|352|420|516|694|860)$/i)?.[1];
   const offeredCode = materialCode(offered.material);
   const sameBareMaterialCode = Boolean(offeredCode && offeredCode === materialCode(item.material));
   if (offered.material && item.material && offeredMaterial !== requestedMaterial && !sameBareMaterialCode && !roles.compatibleMaterialFamily && !roles.materialUnconfirmed) {
@@ -117,16 +117,22 @@ async function offeredSpecMismatch(
     );
     if (!approved) return `Offered material ${offered.material} does not match requested ${item.material}.`;
   }
-  if (offered.size && item.size && normalizeSize(offered.size) !== normalizeSize(item.size)) {
+  if (offered.size && item.size && normalizeSize(offered.size) !== normalizeSize(item.size) &&
+    !gateValveNominalSizeMatches(item.description, item.size, offered.size)) {
     return `Offered size ${offered.size} does not match requested ${item.size}.`;
   }
   const comparableGrade = (value: string) => normalizeGrade(normalizeIndustrialSearchEvidence(value))
     ?.replace(/^(?:ASTM|ASME)?(?:A|SA)(?:234|420)[.-]?(?=(?:WPB|WPC|WPL\d+)$)/, "");
-  if (offered.grade && item.grade && comparableGrade(offered.grade) !== comparableGrade(item.grade)) {
+  const requestedA352Grade = /A[\s-]*352/i.test([item.material, item.grade].join(" "))
+    ? normalizeA352Grade(item.grade) ?? normalizeA352Grade(item.material) : null;
+  const gradeEvidence = requestedA352Grade ? compareA352GradeEvidence(requestedA352Grade, offered.material, offered.grade, capabilityText) : null;
+  if (gradeEvidence === "MISMATCH") return "Offered ASTM A352 grade differs from the requested grade.";
+  if (!requestedA352Grade && offered.grade && item.grade && comparableGrade(offered.grade) !== comparableGrade(item.grade)) {
     return `Offered grade ${offered.grade} does not match requested ${item.grade}.`;
   }
   if (roles.materialMismatch) return "Offered material specification conflicts with the requested material specification.";
   if (roles.standardMismatch) return "Offered dimensional standard conflicts with the requested standard.";
+  if (gradeEvidence === "UNCONFIRMED") return "Catalogue lead; the requested ASTM A352 grade needs confirmation before outreach.";
   if (roles.dimensionUnconfirmed) return "Catalogue lead; the requested dimensional standard needs confirmation before outreach.";
   if (roles.materialUnconfirmed || roles.compatibleMaterialFamily && !roles.materialEvidenceConfirmed) {
     return "Catalogue lead; the listed material family does not confirm the requested material specification.";

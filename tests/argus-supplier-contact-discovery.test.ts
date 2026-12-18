@@ -6,7 +6,7 @@ const fakeDb = vi.hoisted(() => ({
 }));
 vi.mock("../src/lib/db", () => ({ db: fakeDb }));
 
-import { buildSearchQueries, buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
+import { buildSearchQueries, buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, gateValveNominalSizeMatches, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
 import { extractPublicContacts, normalizeSupplierEmail } from "../src/lib/sourcing/contacts";
 import { enrichWithPageEvidence, matchSupplierListing, selectSupplierEvidenceTargets } from "../src/lib/sourcing/engine";
 import { setPublicPageFetcherForTests } from "../src/lib/sourcing/pages";
@@ -152,6 +152,21 @@ describe("quick supplier evidence", () => {
     expect(supplierCatalogueSupportsReview(item, "Buy many types of Sockolets, please call")).toBe(false);
     expect(supplierCatalogueSupportsReview(item, "Weldolets and pipe fittings ASTM A350 LF2")).toBe(false);
     expect(supplierCatalogueSupportsReview({ description: "PIPE BE A333 GR 6 SMLS", material: "A333" }, "ASTM A333 Gr.6 seamless pipe catalogue")).toBe(true);
+  });
+
+  it("recovers glued A352LCB API 600 gate valve specs without loosening exact guards", () => {
+    const item = { description: "VLV-GATE CL 150 API600 A352LCB", material: "A352LCB", standard: "API600", size: "3" };
+    const offer = "3 Inch cast gate valve ASTM A352 LCB API 600 Class 150";
+    expect(buildUnattendedSearchQueries(item)[0]).toMatch(/3 inch A352 LCB gate valve/i);
+    expect(supplierCatalogueSupportsReview(item, offer)).toBe(true);
+    expect(compareSupplierSpecificationRoles(item, { material: "Carbon Steel", standard: "API 600" }, offer))
+      .toMatchObject({ compatibleMaterialFamily: true, materialEvidenceConfirmed: true });
+    expect(gateValveNominalSizeMatches(item.description, "3", "3 Inch")).toBe(true);
+    expect(gateValveNominalSizeMatches(item.description, "3", "4 Inch")).toBe(false);
+    expect(gateValveNominalSizeMatches("unknown item", "3", "3 Inch")).toBe(false);
+    expect(compareA352GradeEvidence("LCB", "Carbon Steel", null, offer)).toBe("MATCH");
+    expect(compareA352GradeEvidence("LCB", "A352LCC", null, "A352 LCC Gate Valve")).toBe("MISMATCH");
+    expect(compareA352GradeEvidence("LC1", "A352", null, "A352 gate valve catalog")).toBe("UNCONFIRMED");
   });
 
   it("rejects cached success from a cross-domain product redirect", async () => {

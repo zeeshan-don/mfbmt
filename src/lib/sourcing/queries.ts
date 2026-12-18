@@ -207,14 +207,14 @@ export function buildUnattendedSearchQueries(item: QueryInput, limit = 2): strin
     [/\b(?:thread[\s-]*olet|threaded[\s-]+outlet)\b/i, "threadolet"],
     [/\b(?:weld[\s-]*olet|butt[\s-]*weld[\s-]+outlet)\b/i, "weldolet"],
     [/\b(?:RED|REDUCING|REDUCED)[\s-]+TEE\b/i, "reducing tee"],
-    [/\b(?:GATE\s+(?:VLV|VALVE)|(?:VLV|VALVE)[\s,-]+GATE)\b/i, "gate valve"],
+    [/\b(?:GATE[\s,-]+(?:VLV|VALVE)|(?:VLV|VALVE)[\s,-]+GATE)\b/i, "gate valve"],
     [/\bEQ[\s-]+TEE\b/i, "equal tee"],
     [/\b(?:FLG|FLANGE)\b/i, "flange"],
     [/\b(?:seamless\s+pipe|pipe.*\bSMLS)\b/i, "seamless pipe"],
   ];
   const family = families.find(([pattern]) => pattern.test(text))?.[1];
   if (!family) return buildSearchQueries(item.secondarySize && item.size ? { ...item, size: item.size + " x " + item.secondarySize } : item, limit);
-  const grade = item.grade?.replace(/[.-]+/g, " ").replace(/\bGR\s+/i, "").replace(/(\d)\s*CL\s*(\d+)\b/i, "$1 Class $2").replace(/\bCL\s*(\d+)\b/i, "Class $1");
+  const grade = (normalizeA352Grade(item.grade ?? item.material) ? "A352 " + normalizeA352Grade(item.grade ?? item.material) : item.grade)?.replace(/[.-]+/g, " ").replace(/\bGR\s+/i, "").replace(/(\d)\s*CL\s*(\d+)\b/i, "$1 Class $2").replace(/\bCL\s*(\d+)\b/i, "Class $1");
   const rating = (item.pressureRating ?? text.match(/\bCL\s*\d{2,4}\b/i)?.[0])?.replace(/^CL(?:ASS)?\s*/i, "Class ");
   const size = item.size && /^\d+(?:\.\d+)?$/.test(item.size.trim()) ? item.size.trim() + " inch" : item.size;
   const dimensions = size && item.secondarySize ? size + " x " + item.secondarySize : size;
@@ -241,6 +241,8 @@ export function normalizeIndustrialSearchEvidence(text: string): string {
     .replace(/\bBLD\s+FLG\b/gi, "blind flange")
     .replace(/\b(?:FLG\s+WN|WN\s+FLG)\b/gi, "weld neck flange")
     .replace(/\bFLG\b/gi, "flange")
+    .replace(/\b(?:(?:VLV|VALVE)[\s,-]+GATE|GATE[\s,-]+(?:VLV|VALVE))\b/gi, "gate valve")
+    .replace(/\b(?:S?A[\s-]*352)[\s-]*(?:GR(?:ADE)?[.\s-]*)?(LCB|LCC|LC1)\b/gi, "A352 $1")
     .replace(/\bVLV\b/gi, "valve")
     .replace(/\bRED[\s-]+TEE\b/gi, "reducing tee")
     .replace(/\bEQ[\s-]+TEE\b/gi, "equal tee")
@@ -313,7 +315,7 @@ const CARBON_STEEL_CODES = new Set(["A105", "A106", "A234", "A333", "A350", "A35
 const genericCarbonSteel = (v: string) => /^(?:carbon\s*steel|cs)$/i.test(v.trim());
 const dimensionalCodes = (text: string) => [...new Set([...text.matchAll(DIMENSIONAL_STANDARD)].map((m) =>
   m[1] ? "ASME " + m[1].replace(/\s+/g, "").toUpperCase() : m[2] ? "MSS SP-" + m[2] : "API " + m[3].toUpperCase()))];
-const materialCodes = (text: string) => [...new Set([...text.matchAll(MATERIAL_STANDARD)].map((m) => "A" + m[1]))];
+const materialCodes = (text: string) => [...new Set([...normalizeIndustrialSearchEvidence(text).matchAll(MATERIAL_STANDARD)].map((m) => "A" + m[1]))];
 
 /** Separate engineering dimensions from material specifications. Provider
  * extractors may store either under standard; context identifies their role. */
@@ -375,4 +377,30 @@ export function supplierCatalogueSupportsReview(
   const hasMaterialCode = materialCode.some((code) => offeredCodes.includes(code));
   const hasDimensionalStandard = dimensionalCodes(item.standard ?? "").some((code) => dimensionalCodes(offered).includes(code));
   return !role.standardMismatch && !role.materialMismatch && (hasGrade || hasMaterialCode || hasDimensionalStandard);
+}
+
+
+/** The ASTM A352 grades remain distinct even when exported as glued tokens. */
+export function normalizeA352Grade(value?: string | null): string | null {
+  return value?.trim().match(/^(?:(?:ASTM|ASME)\s+)?(?:S?A[\s-]*352[\s-]*)?(?:GR(?:ADE)?[.\s-]*)?(LCB|LCC|LC1)$/i)?.[1]?.toUpperCase() ?? null;
+}
+
+export function compareA352GradeEvidence(request: string, material?: string | null, grade?: string | null, text = ""): "MATCH" | "MISMATCH" | "UNCONFIRMED" {
+  const stated = [normalizeA352Grade(material), normalizeA352Grade(grade)].filter((v): v is string => Boolean(v));
+  const listed = [...new Set([...normalizeIndustrialSearchEvidence(text).matchAll(/\bA352\s+(LCB|LCC|LC1)\b/gi)].map((m) => m[1].toUpperCase()))];
+  if (stated.some((v) => v !== request)) return listed.includes(request) ? "UNCONFIRMED" : "MISMATCH";
+  if (stated.length) return "MATCH";
+  if (listed.length === 1) return listed[0] === request ? "MATCH" : "MISMATCH";
+  return "UNCONFIRMED";
+}
+
+/** Bare nominal numbers in gate-valve specs are inches, not unknown units. */
+export function gateValveNominalSizeMatches(description: string, requested: string, offered: string): boolean {
+  if (!/\bgate valves?\b/i.test(normalizeIndustrialSearchEvidence(description))) return false;
+  const inches = (v: string) => {
+    const clean = v.trim().replace(/^NPS\s*/i, "");
+    return sizeToMm(/^\d+(?:\.\d+|\/\d+|[ -]+\d\/\d+)?$/.test(clean) ? clean + " in" : clean);
+  };
+  const a = inches(requested), b = inches(offered);
+  return a != null && b != null && Math.abs(a - b) <= 0.1;
 }
