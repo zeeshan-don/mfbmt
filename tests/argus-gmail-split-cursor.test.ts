@@ -51,6 +51,55 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("role-specific Gmail inbox checkpoints", () => {
+  it("prioritizes fresh Gmail while backfill remains open and promotes only drained history", async () => {
+    fetchHandler = (url) => {
+      if (url.pathname.endsWith("/messages")) return json({ messages: ids(0, 12).map(id => ({ id })) });
+      expect(url.searchParams.get("startHistoryId")).toBe("1000");
+      return json({ history: [{ messagesAdded: ids(12, 18).map(id => ({ message: { id } })) }] });
+    };
+    const first = await poll(undefined, { maxMessages: 4 });
+    upper = "2000";
+    ingestProblem = "message14";
+    const second = await poll(first.nextConfig, { maxMessages: 4 });
+    expect([...scratch.processed]).toEqual(["message0", "message1", "message2", "message3", "message12", "message13", "message4", "message5"]);
+    expect(second.nextConfig).toMatchObject({ historyId: undefined, gmailSplitContinuation: { mode: "list", live: { cursor: "1000", page: { pending: ids(14, 18) } } } });
+    const third = await poll(second.nextConfig, { maxMessages: 4 });
+    expect(third).toMatchObject({ ok: false, failed: 1, processed: 3, nextConfig: { gmailSplitContinuation: { pending: ids(9, 12), live: { cursor: "1000" } } } });
+    const fourth = await poll(third.nextConfig, { maxMessages: 4 });
+    expect(fourth).toMatchObject({ initialCompleted: true, nextConfig: { historyId: "1000", gmailSplitContinuation: { mode: "history", pending: ids(14, 18) } } });
+    ingestProblem = null;
+    const fifth = await poll(fourth.nextConfig, { maxMessages: 4 });
+    expect(fifth.nextConfig).toMatchObject({ historyId: "2000", gmailSplitContinuation: null });
+    expect(scratch.processed.size).toBe(18);
+  });
+
+  it("preserves backfill progress if live history expires before the older scan completes", async () => {
+    fetchHandler = (url) => url.pathname.endsWith("/history")
+      ? json({}, 404) : json({ messages: ids(0, 5).map(id => ({ id })) });
+    const first = await poll(undefined, { maxMessages: 2 });
+    upper = "2000";
+    const second = await poll(first.nextConfig, { maxMessages: 2 });
+    expect(second).toMatchObject({ ok: false, processed: 2, nextConfig: { gmailSplitContinuation: { mode: "list", pending: ["message4"] } } });
+    const third = await poll(second.nextConfig, { maxMessages: 2 });
+    expect(third).toMatchObject({ initialCompleted: true, nextConfig: { historyId: "1000", gmailSplitContinuation: { mode: "history", base: "1000" } } });
+    expect(scratch.seenUrls.filter(url => url.includes("/messages?"))).toHaveLength(1);
+  });
+
+  it("alternates lanes when the configured shared budget is exactly one message", async () => {
+    fetchHandler = (url) => url.pathname.endsWith("/history")
+      ? json({ history: [{ messagesAdded: ids(4, 7).map(id => ({ message: { id } })) }] })
+      : json({ messages: ids(0, 4).map(id => ({ id })) });
+    let cursor = (await poll(undefined, { maxMessages: 1 })).nextConfig;
+    upper = "2000";
+    for (let i = 0; i < 6; i++) {
+      const result = await poll(cursor, { maxMessages: 1 });
+      expect(result.processed).toBe(1);
+      cursor = result.nextConfig;
+    }
+    expect([...scratch.processed]).toEqual(["message0", "message4", "message1", "message5", "message2", "message6", "message3"]);
+    expect(cursor).toMatchObject({ historyId: "2000", gmailSplitContinuation: null });
+  });
+
   it("drains 125 initial or historical messages across capped polls without skipping page remainders", async () => {
     fetchHandler = (url) => {
       if (url.pathname.endsWith("/messages")) {

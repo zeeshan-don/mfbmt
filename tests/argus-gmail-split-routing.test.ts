@@ -88,3 +88,34 @@ it("uses distinct Gmail tokens, routes Sales intake and Procurement replies, and
   }));
   expect(m.active).not.toHaveBeenCalled();
 });
+
+it("ingests new Sales history through the real sync entry point while old pages are unavailable", async () => {
+  m.rows.mockResolvedValue([row("SALES", sales, {
+    initialSyncCompleted: false,
+    gmailSplitContinuation: {
+      account: sales, subject: null, query: "", base: null, upper: "90", mode: "list",
+      token: "old-page", pending: [], next: null, loaded: false, seenTokens: ["old-page"],
+    },
+  })]);
+  const fetchMock = vi.mocked(fetch);
+  const original = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation(async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/history")) {
+      expect(url.searchParams.get("startHistoryId")).toBe("90");
+      return Response.json({ history: [{ messagesAdded: [{ message: { id: "customer1" } }] }] });
+    }
+    if (url.pathname.endsWith("/messages")) {
+      expect(url.searchParams.get("pageToken")).toBe("old-page");
+      return new Response("", { status: 503 });
+    }
+    return original(input, init);
+  });
+  expect(await syncEmailIntake({ trigger: "poll" })).toMatchObject({ ok: false, processed: 1 });
+  expect(m.inbound).toHaveBeenCalledWith(expect.objectContaining({ externalMessageId: "<customer1@example.test>" }));
+  expect(m.persist).toHaveBeenCalledWith(expect.objectContaining({
+    config: expect.objectContaining({ initialSyncCompleted: false, gmailSplitContinuation: expect.objectContaining({
+      token: "old-page", upper: "90", live: { cursor: "100", page: null, backfillNext: false },
+    }) }),
+  }));
+});
