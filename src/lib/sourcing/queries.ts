@@ -191,3 +191,65 @@ export function buildSearchQueries(item: QueryInput, limit = 4): string[] {
   }
   return unique.slice(0, Math.max(1, limit));
 }
+
+
+/** Search phrases for unattended discovery. The broader catalogue query is
+ * only for finding leads; the original request still governs qualification. */
+export function buildUnattendedSearchQueries(item: QueryInput, limit = 2): string[] {
+  const text = item.description.trim();
+  const families: Array<[RegExp, string]> = [
+    [/\b(?:BLD|BLIND)\s+(?:FLG|FLANGE)\b/i, "blind flange"],
+    [/\b(?:FLG\s+WN|WN\s+(?:FLG|FLANGE)|WELD\s+NECK\s+FLANGE)\b/i, "weld neck flange"],
+    [/\b(?:EL[\s-]?90|90\s*DEG(?:REE)?\s+ELBOW)\b/i, "90 degree elbow"],
+    [/\b(?:EL[\s-]?45|45\s*DEG(?:REE)?\s+ELBOW)\b/i, "45 degree elbow"],
+    [/\bEQ[\s-]+TEE\b/i, "equal tee"],
+    [/\b(?:FLG|FLANGE)\b/i, "flange"],
+    [/\b(?:seamless\s+pipe|pipe.*\bSMLS)\b/i, "seamless pipe"],
+  ];
+  const family = families.find(([pattern]) => pattern.test(text))?.[1];
+  if (!family) return buildSearchQueries(item, limit);
+  const grade = item.grade?.replace(/[.-]+/g, " ").replace(/\bGR\s+/i, "").replace(/(\d)\s*CL\s*(\d+)\b/i, "$1 Class $2").replace(/\bCL\s*(\d+)\b/i, "Class $1");
+  const rating = (item.pressureRating ?? text.match(/\bCL\s*\d{2,4}\b/i)?.[0])?.replace(/^CL(?:ASS)?\s*/i, "Class ");
+  const size = item.size && /^\d+(?:\.\d+)?$/.test(item.size.trim()) ? item.size.trim() + " inch" : item.size;
+  const standard = item.standard ?? text.match(/\bASME\s+B\d+(?:\.\d+)+/i)?.[0];
+  const face = /\bRF\b/i.test(text) ? "raised face" : /\bRTJ\b/i.test(text) ? "RTJ" : null;
+  const location = item.location?.trim();
+  const focused = [size, grade ?? item.material, family, rating, face, item.schedule, standard, "supplier", location].filter(Boolean).join(" ").replace(/\s+/g, " ");
+  const catalogue = dedupeWords([grade ?? item.material, family, standard, "supplier stockist catalogue", location].filter(Boolean).join(" "));
+  return [...new Set([focused, catalogue, ...buildSearchQueries(item, limit)])].slice(0, Math.max(1, limit));
+}
+
+
+/** Align common customer abbreviations with the words on supplier pages. */
+export function normalizeIndustrialSearchEvidence(text: string): string {
+  return text
+    .replace(/\bBLD\s+FLG\b/gi, "blind flange")
+    .replace(/\b(?:FLG\s+WN|WN\s+FLG)\b/gi, "weld neck flange")
+    .replace(/\bFLG\b/gi, "flange")
+    .replace(/\bBLRF\b/gi, "blind raised face flange")
+    .replace(/\bCL(?:ASS)?\s*(\d{2,4})\b/gi, "class $1")
+    .replace(/\bRF\b/gi, "raised face")
+    .replace(/\b(?:A|SA)[\s-]*350[\s.-]*(?:GR[\s.-]*)?LF\s*2\s*(?:CL(?:ASS)?[\s.-]*(\d))?/gi,
+      (_, gradeClass: string | undefined) => `A350 LF2${gradeClass ? ` class ${gradeClass}` : ""}`);
+}
+
+/** Reject explicit conflicting flange evidence without treating a catalogue's
+ * broader range or an unstated attribute as proof of an exact match. */
+export function conflictingFlangeEvidence(request: string, offer: string): string | null {
+  const a = normalizeIndustrialSearchEvidence(request).toLowerCase();
+  const b = normalizeIndustrialSearchEvidence(offer).toLowerCase();
+  if (!/\bflanges?\b/.test(a)) return null;
+  const checks: Array<[string, RegExp]> = [
+    ["type", /\b(blind|weld neck|slip[ -]on|socket weld|lap joint|threaded)\s+(?:(?:raised|flat) face\s+)?flanges?\b/g],
+    ["facing", /\b(raised face|flat face|rtj)\b/g],
+    ["pressure class", /\bclass\s+(\d{2,4})\b/g],
+  ];
+  for (const [label, pattern] of checks) {
+    const required = new Set([...a.matchAll(pattern)].map((x) => x[1].replace("-", " ")));
+    const offered = new Set([...b.matchAll(pattern)].map((x) => x[1].replace("-", " ")));
+    if (required.size === 1 && offered.size === 1 && [...required].every((x) => !offered.has(x))) {
+      return `Offered flange ${label} conflicts with the request.`;
+    }
+  }
+  return null;
+}

@@ -3,6 +3,7 @@ import { supplierSearchEligibility } from "@/lib/workflow/supplierSearchEligibil
 import { activeProcurementLines } from "@/lib/workflow/procurementReadiness";
 import { db } from "@/lib/db";
 import { requirePermission, canSeeSupplierCosts } from "@/lib/auth";
+import { discoveryDisplay } from "@/lib/workflow/sourcing-discovery-display";
 import { parseJson } from "@/lib/json";
 import { SOURCING_STATUS_LABELS, label } from "@/lib/constants";
 import { formatMoney, timeAgo, truncate } from "@/lib/format";
@@ -128,6 +129,8 @@ export default async function SourcingPage({
     );
   }
 
+  const discoveryRows = await db.sourcingDiscoveryLine.findMany({ where: { organizationId: user.organizationId, enquiryItemId: { in: items.map((item) => item.id) } }, select: { enquiryItemId: true, status: true, resultJson: true, updatedAt: true } });
+  const discoveryByItem = new Map(discoveryRows.map((row) => [row.enquiryItemId, row]));
   return (
     <AgentWorkspace
       title="Sourcing Agent"
@@ -135,8 +138,9 @@ export default async function SourcingPage({
       icon={Radar}
       metrics={[
         { label: "Items shown", value: items.length },
-        { label: "With supplier options", value: items.filter((item) => item.offers.length > 0).length },
-        { label: "Searches underway", value: items.filter((item) => item.sourcingStatus === "SEARCHING" || item.sourcingStatus === "QUEUED").length, emphasis: true },
+        { label: "With supplier options", value: items.filter((item) => item.offers.length > 0 || discoveryDisplay(discoveryByItem.get(item.id))?.qualified).length },
+        { label: "Lines checked automatically", value: discoveryRows.filter((row) => row.status === "DONE").length },
+        { label: "Quick/deep searches underway", value: items.filter((item) => item.sourcingStatus === "SEARCHING" || item.sourcingStatus === "QUEUED").length, emphasis: true },
       ]}
       actions={<ButtonLink href="/sourcing?tab=responses">Supplier quotations</ButtonLink>}
     >
@@ -176,6 +180,8 @@ export default async function SourcingPage({
                 }
                 return items.map((item) => {
                   const specKey = normalizedKey(item);
+                  const discovery = discoveryByItem.get(item.id);
+                  const automatic = item.sourcingStatus === "NOT_STARTED" ? discoveryDisplay(discovery) : null;
                   const sameItemCount = keyCounts.get(specKey) ?? 1;
                 const eligible = item.offers
                   .filter((offer) => offer.isEligible)
@@ -210,6 +216,7 @@ export default async function SourcingPage({
                     <Td align="right">{supplierSearchEligibility(item).toSource ?? "—"} {item.unit}</Td>
                     <Td align="right">
                       {item.offers.length}
+                      {automatic?.qualified ? <span className="block text-[11px] text-soft">{automatic.qualified} automatic supplier leads</span> : null}
                       {exact > 0 ? <span className="block text-[11px] text-ok">{exact} exact</span> : null}
                     </Td>
                     {canViewCosts ? (
@@ -218,13 +225,13 @@ export default async function SourcingPage({
                       </Td>
                     ) : null}
                     <Td>
-                      <Badge tone={statusTone(item.sourcingStatus)} dot>
-                        {label(SOURCING_STATUS_LABELS, item.sourcingStatus)}
+                      <Badge tone={automatic?.tone ?? statusTone(item.sourcingStatus)} dot>
+                        {automatic?.label ?? label(SOURCING_STATUS_LABELS, item.sourcingStatus)}
                       </Badge>
                     </Td>
                     <Td>
                       <span className="text-xs text-soft">
-                        {item.searchSessions[0] ? timeAgo(item.searchSessions[0].startedAt, tz) : "Not searched"}
+                        {item.searchSessions[0] ? timeAgo(item.searchSessions[0].startedAt, tz) : discovery?.status === "DONE" || discovery?.status === "FAILED" ? timeAgo(discovery.updatedAt, tz) : "Not searched"}
                       </span>
                     </Td>
                   </tr>

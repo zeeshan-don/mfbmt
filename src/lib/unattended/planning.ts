@@ -509,6 +509,10 @@ function outboundKind(kind: string): string {
  * per participating supplier covers the whole grouped snapshot, never one
  * email per line. Safe to call repeatedly; duplicate operation keys are ignored.
  */
+export function awaitingEligibleSuppliers(sourcingLineCount: number, unprocessedCount: number, eligibleSupplierCount: number): boolean {
+  return eligibleSupplierCount === 0 && (sourcingLineCount > 0 || unprocessedCount > 0);
+}
+
 export async function freezeOutreachPlan(enquiryId: string): Promise<{
   planId: string;
   version: number;
@@ -811,14 +815,21 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
         include: { lines: true },
       });
     }
-    const round = Math.max(1, thread.round) + 1;
+    const priorRfq = thread.firstSentAt ?? await db.sourcingMessage.findFirst({
+      where: { threadId: thread.id, kind: { in: ["RFQ_INITIAL", "RFQ_AMENDMENT"] } },
+      select: { id: true },
+    });
+    const amendment = Boolean(priorRfq && (thread.firstSentAt || thread.lines.length > 0));
+    const round = amendment ? Math.max(1, thread.round) + 1 : 1;
     // Apply thread-line state changes inside one transaction with the message
     // enqueue: if enqueue fails nothing is marked as communicated.
-    const operationKey = `rfq-amendment:${enquiryId}:${supplierId}:${payload.version}:${round}`;
+    const operationKey = amendment
+      ? 'rfq-amendment:' + [enquiryId, supplierId, payload.version, round].join(":")
+      : 'rfq-initial:' + [frozen.id, supplierId].join(":");
     const existingMessage = await db.sourcingMessage.findUnique({
       where: { organizationId_operationKey: { organizationId: await requireTenantId(), operationKey } },
     });
-    if (existingMessage) continue;
+    if (existingMessage && amendment) continue;
     const { subject, body } = buildRfqBody({
       supplierName: supplier.supplierName,
       enquiryPublicRef: enquiry.publicRef,
@@ -827,14 +838,15 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
       lines: change.added.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit })),
       removedLineNos: change.removed.map((line) => line.lineNo),
       correlationToken: thread.correlationToken,
-      amendment: true,
+      amendment,
       round,
     });
     if (change.added.length === 0 && change.removed.length === 0) continue;
-    const enqueued = await enqueueUnattendedMessage({
+    const permission = outreachPermission(policy ? loadPolicy(policy) : null);
+    const enqueued = existingMessage ? { created: false } : await enqueueUnattendedMessage({
       enquiryId,
       threadId: thread.id,
-      kind: "RFQ_AMENDMENT",
+      kind: amendment ? "RFQ_AMENDMENT" : "RFQ_INITIAL",
       round,
       operationKey,
       recipient: supplier.supplierEmail.toLowerCase(),
@@ -842,6 +854,9 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
       body,
       policyVersion: policy?.version ?? null,
       decision: {
+        permission: permission.allowed ? "automatic_within_policy" : "blocked",
+        reason: permission.allowed ? "Standing outreach permission covers this supplier and basket." : permission.reason,
+        planId: frozen.id,
         addedLineNos: change.added.map((line) => line.lineNo),
         removedLineNos: change.removed.map((line) => line.lineNo),
         planVersion: payload.version,
@@ -849,8 +864,14 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
       },
       metadata: { supplierId, added: change.added.length, removed: change.removed.length },
     });
-    if (!enqueued.created) continue;
-    createdMessages += 1;
+    if (!enqueued.created && (amendment || !existingMessage)) continue;
+    if (!amendment) {
+      await ensureLegacySupplierQuote({
+        enquiryId, threadId: thread.id, supplierId, supplierEmail: supplier.supplierEmail,
+        correlationToken: thread.correlationToken, subject, lines: change.added,
+      });
+    }
+    if (enqueued.created) createdMessages += 1;
     addedLines += change.added.length;
     removedLines += change.removed.length;
     for (const line of change.added) {

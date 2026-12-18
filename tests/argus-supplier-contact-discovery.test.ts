@@ -6,7 +6,7 @@ const fakeDb = vi.hoisted(() => ({
 }));
 vi.mock("../src/lib/db", () => ({ db: fakeDb }));
 
-import { buildSearchQueries } from "../src/lib/sourcing/queries";
+import { buildSearchQueries, buildUnattendedSearchQueries, conflictingFlangeEvidence, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
 import { extractPublicContacts, normalizeSupplierEmail } from "../src/lib/sourcing/contacts";
 import { enrichWithPageEvidence, matchSupplierListing, selectSupplierEvidenceTargets } from "../src/lib/sourcing/engine";
 import { setPublicPageFetcherForTests } from "../src/lib/sourcing/pages";
@@ -63,6 +63,34 @@ describe("quick supplier evidence", () => {
     expect(queries[0]).toContain("M10 × 30");
     expect(queries[1]).toMatch(/M10.*30.*supplier Test Region/i);
     expect(queries[2]).toMatch(/stainless steel hex bolt supplier stockist Test Region/i);
+  });
+
+  it("normalizes abbreviated flange enquiries for unattended supplier lookup", () => {
+    const request = {
+      description: "BLD FLG, CL 150, RF, ASME B16.5/SAMSS-011, A350-GR.LF2 CL1",
+      size: "3",
+      grade: "A350-GR.LF2CL1",
+      pressureRating: "CLASS150",
+      standard: "ASME B16.5",
+      location: "UAE",
+    };
+    const queries = buildUnattendedSearchQueries(request, 3);
+    expect(queries).toEqual([
+      "3 inch A350 LF2 Class 1 blind flange Class 150 raised face ASME B16.5 supplier UAE",
+      "A350 LF2 Class 1 blind flange ASME B16.5 supplier stockist catalogue UAE",
+      expect.stringContaining("SAMSS-011"),
+    ]);
+    expect(buildUnattendedSearchQueries(request, 1)).toEqual(queries.slice(0, 1));
+  });
+
+  it("matches a spelled-out flange family without overlooking explicit spec conflicts", () => {
+    const line = "BLD FLG, CL 150, RF, ASME B16.5/SAMSS-011, A350-GR.LF2 CL1";
+    const supplier = "ASTM A350 LF2 Class 1 blind flange, 3 inch, Class 150, raised face, ASME B16.5";
+    expect(normalizeIndustrialSearchEvidence(line)).toMatch(/blind flange.*class 150.*raised face.*A350 LF2 class 1/i);
+    expect(conflictingFlangeEvidence(line, supplier)).toBeNull();
+    expect(conflictingFlangeEvidence(line, supplier.replace("blind flange", "weld neck flange"))).toMatch(/type/);
+    expect(conflictingFlangeEvidence(line, supplier.replace("Class 150", "Class 300"))).toMatch(/pressure class/);
+    expect(conflictingFlangeEvidence(line, supplier.replace("raised face", "RTJ"))).toMatch(/facing/);
   });
 
   it("rejects cached success from a cross-domain product redirect", async () => {

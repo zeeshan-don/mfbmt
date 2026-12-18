@@ -166,7 +166,7 @@ async function tavily(query: string, options: ProviderOptions): Promise<SearchHi
     signal: AbortSignal.timeout(env.SEARCH_REQUEST_TIMEOUT_MS),
   });
   if (!response.ok) {
-    const err = new Error(`Tavily HTTP ${response.status}`) as Error & { status?: number };
+    const err = new Error(response.status === 432 ? "Tavily plan usage limit reached (HTTP 432)" : `Tavily HTTP ${response.status}`) as Error & { status?: number };
     err.status = response.status;
     throw err;
   }
@@ -625,10 +625,10 @@ export const webSearchAdapter: SearchAdapter = {
             failedQueries += 1;
             providerFailures += 1;
             runs.push({ query, status: "FAILED", resultCount: 0, error: call.error });
-            if (isFallbackError({ status: call.httpStatus })) {
+            if ((provider.name === "tavily" && call.httpStatus === 432) || isFallbackError({ status: call.httpStatus })) {
               // The provider cannot serve this run: move to the next configured
               // source. The unattempted queries stay explicitly skipped.
-              fallbackNotes.push(`${provider.name} failed; next configured source was tried.`);
+              fallbackNotes.push(call.error ? `${provider.name} failed (${call.error}); next configured source was tried.` : `${provider.name} failed; next configured source was tried.`);
               for (const remaining of queries.slice(index + 1)) {
                 runs.push({ query: remaining, status: "SKIPPED", resultCount: 0, error: "Provider unavailable; next source used." });
               }
@@ -644,7 +644,7 @@ export const webSearchAdapter: SearchAdapter = {
         if (candidates.length > beforeProvider) break;
         // A successful response with zero usable results must not stop the
         // fallback chain: another provider may have different coverage.
-        if (chain.indexOf(provider) < chain.length - 1) {
+        if (chain.indexOf(provider) < chain.length - 1 && providerRuns.some((run) => run.provider === provider.name && run.status === "OK")) {
           fallbackNotes.push(`${provider.name} returned no usable results; next configured source was tried.`);
         }
       }

@@ -43,6 +43,7 @@ import { formatDate, formatDateTime, formatMoney, formatQty, timeAgo, truncate }
 
 import { Badge, Button, ButtonLink, Card, CardHeader, EmptyState, Notice, statusTone, inputClass } from "@/components/ui";
 import { ProcurementReview } from "@/components/procurement-review";
+import { discoveryDisplay, discoverySummary } from "@/lib/workflow/sourcing-discovery-display";
 import { ArgusSourcingPanel } from "@/components/argus-sourcing-panel";
 import { previewOfferSelection } from "@/lib/unattended/selection";
 import { selectArgusOfferAction } from "@/app/actions/unattended";
@@ -314,10 +315,13 @@ export default async function EnquiryDetailPage({
 
   const progress = await recentProgressForEnquiry(user.organizationId, enquiry.id, 6);
 
-  const [latestPlan, latestQuote] = await Promise.all([
+  const [discoveryRows, latestPlan, latestQuote] = await Promise.all([
+    db.sourcingDiscoveryLine.findMany({ where: { organizationId: user.organizationId, enquiryId: enquiry.id, enquiryItemId: { in: enquiry.items.map((item) => item.id) } }, select: { enquiryItemId: true, status: true, updatedAt: true, resultJson: true } }),
     db.sourcingAllocationPlan.findFirst({ where: { enquiryId: enquiry.id }, orderBy: { version: "desc" } }),
     Promise.resolve(enquiry.quotations[0] ?? null),
   ]);
+  const discoveryByItem = new Map(discoveryRows.map((row) => [row.enquiryItemId, row]));
+  const discovery = discoverySummary(discoveryRows);
   const planStandardCost = latestPlan?.standardTotal != null ? Number(latestPlan.standardTotal) : null;
   const planFasterCost = latestPlan?.fasterTotal != null ? Number(latestPlan.fasterTotal) : null;
   const quotationSelling = latestQuote ? latestQuote.subtotal : null;
@@ -394,6 +398,11 @@ export default async function EnquiryDetailPage({
 
       <section id="compare-suppliers" aria-label="Compare suppliers" className="space-y-3">
         <h2 className="text-sm font-semibold text-ink">Compare suppliers</h2>
+        {discoveryRows.length > 0 ? (
+          <Notice tone={discovery.failed || (discovery.noMatch > 0 && !discovery.waiting) ? "warn" : "info"}>
+            Automatic sourcing: {discovery.checked} lines checked, {discovery.leads} with qualifying supplier leads, {discovery.waiting} pending, {discovery.skipped} skipped, {discovery.failed} failed.
+          </Notice>
+        ) : null}
         <ArgusSourcingPanel
           enquiryId={enquiry.id}
           canViewCosts={canViewCosts}
@@ -973,6 +982,7 @@ export default async function EnquiryDetailPage({
 
               const lineReadiness = procurementReadiness(item);
               const supplierSearch = supplierSearchEligibility(item);
+              const automatic = discoveryDisplay(discoveryByItem.get(item.id));
               const missing = lineReadiness.missingFields;
               const proof = parseJson<Partial<PacketItem>>(item.extractedJson, {});
               const row = proof.procurementEvidence;
@@ -1206,9 +1216,9 @@ export default async function EnquiryDetailPage({
 
                       </Badge>
 
-                      <Badge tone={statusTone(item.sourcingStatus)}>
+                      <Badge tone={item.sourcingStatus === "NOT_STARTED" && automatic ? automatic.tone : statusTone(item.sourcingStatus)}>
 
-                        {label(SOURCING_STATUS_LABELS, item.sourcingStatus)}
+                        {item.sourcingStatus === "NOT_STARTED" && automatic ? automatic.label : label(SOURCING_STATUS_LABELS, item.sourcingStatus)}
 
                       </Badge>
 

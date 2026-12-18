@@ -9,6 +9,7 @@ import {
   createOrUpdateCollectionPlan,
   freezeOutreachPlan,
   queuePlanAmendments,
+  awaitingEligibleSuppliers,
   dispatchPendingForEnquiry,
   enqueueUnattendedMessage,
 } from "./planning";
@@ -390,7 +391,9 @@ export async function runUnattendedForEnquiry(
         (hasSourcingLines || payload.lines.every((line) => line.toSource === 0)) &&
         (payload.suppliers.length > 0 || !hasSourcingLines) &&
         (await db.sourcingDiscoveryLine.count({ where: { enquiryId, status: "PENDING" } })) === 0);
-    if (canFreeze) {
+    const waitingForSuppliers = awaitingEligibleSuppliers(summary.discovery.discovered, payload.unprocessed.length, payload.suppliers.length);
+    if (waitingForSuppliers) summary.blockedReason = "No eligible supplier yet. Outreach remains open for more evidence.";
+    if (canFreeze && !waitingForSuppliers) {
       const frozen = await freezeOutreachPlan(enquiryId);
       summary.messages.initialQueuedOrSent = frozen.createdMessages;
       const dispatched = await dispatchPendingForEnquiry(enquiryId);

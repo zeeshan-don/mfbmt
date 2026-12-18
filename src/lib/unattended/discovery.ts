@@ -1,3 +1,4 @@
+import { buildUnattendedSearchQueries, conflictingFlangeEvidence, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { db } from "../db";
 import { getTenantId } from "../tenant";
 import { writeAudit } from "../audit";
@@ -46,6 +47,8 @@ function normalizedText(value: string): string {
 }
 
 function descriptionMatches(description: string, evidenceText: string): number {
+  description = normalizeIndustrialSearchEvidence(description);
+  evidenceText = normalizeIndustrialSearchEvidence(evidenceText);
   const wanted = normalizedText(description);
   const offered = normalizedText(evidenceText);
   if (!wanted || !offered) return 0;
@@ -112,7 +115,7 @@ async function offeredSpecMismatch(
   if (offered.size && item.size && normalizeSize(offered.size) !== normalizeSize(item.size)) {
     return `Offered size ${offered.size} does not match requested ${item.size}.`;
   }
-  if (offered.grade && item.grade && normalizeGrade(offered.grade) !== normalizeGrade(item.grade)) {
+  if (offered.grade && item.grade && normalizeGrade(normalizeIndustrialSearchEvidence(offered.grade)) !== normalizeGrade(normalizeIndustrialSearchEvidence(item.grade))) {
     return `Offered grade ${offered.grade} does not match requested ${item.grade}.`;
   }
   if (offered.standard && item.standard && normalizedText(offered.standard) !== normalizedText(item.standard)) {
@@ -313,7 +316,7 @@ async function discoverForLine(input: {
       return;
     }
     // Deterministic specification check when structured fields are available.
-    const mismatch = await offeredSpecMismatch(item, args.offeredSpec ?? {});
+    const mismatch = conflictingFlangeEvidence(item.description, capabilityText) ?? await offeredSpecMismatch(item, args.offeredSpec ?? {});
     if (mismatch) {
       evidenceOut.push({
         supplierId: supplier.id,
@@ -520,7 +523,7 @@ async function discoverForLine(input: {
   }>(policy.escalationJson ?? "{}", {});
   const competitionTarget = Math.max(1, Math.min(10, freshConfig.competitionTarget ?? 2));
   const maxContactsPerLine = Math.max(1, Math.min(50, freshConfig.maxContactsPerLine ?? 15));
-  const maxSearchQueries = Math.max(1, Math.min(5, freshConfig.maxSearchQueries ?? 1));
+  const maxSearchQueries = Math.max(1, Math.min(5, freshConfig.maxSearchQueries ?? 2));
   const searchEvidenceTtlMs = 48 * 60 * 60 * 1000;
   // Provider failure outcomes have no supplierId. They must not block the next
   // tick from retrying the configured search provider after an outage.
@@ -543,9 +546,11 @@ async function discoverForLine(input: {
 
   if (freshAllowed) {
     try {
-      const query = `${item.description} supplier ${item.material ?? ""} ${item.size ?? ""}`
-        .replace(/\s+/g, " ")
-        .trim();
+      const country = freshConfig.country ?? "AE";
+      const queries = buildUnattendedSearchQueries({
+        ...item,
+        location: country === "AE" ? "UAE" : country,
+      }, maxSearchQueries);
       const context = {
         runId: `discovery-${item.id}`,
         organizationId: getTenantId() ?? "__unset__",
@@ -568,9 +573,9 @@ async function discoverForLine(input: {
         country: freshConfig.country ?? "AE",
         limits: { webSearchEnabled: true, maxSearchQueries },
       } as any;
-      const result = await webSearchAdapter.search([query], context);
+      const result = await webSearchAdapter.search(queries, context);
 
-      if (result.status === "OK" && result.candidates) {
+      if ((result.status === "OK" || result.status === "PARTIAL") && result.candidates.length > 0) {
         for (const candidate of result.candidates) {
           if (bySupplier.size >= maxContactsPerLine) break;
           const evidence = (candidate.evidence ?? {}) as Record<string, unknown>;

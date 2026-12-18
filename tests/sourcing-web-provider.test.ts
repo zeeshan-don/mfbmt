@@ -96,6 +96,17 @@ describe("public web search provider chain", () => {
     expect(result.note).toMatch(/tavily failed/i);
   });
 
+  it("reports Tavily quota exhaustion and retains results from Serper", async () => {
+    fetchMock.mockImplementation(async (input) => String(input).includes("tavily")
+      ? jsonResponse({ detail: "Usage limit" }, 432)
+      : serperResult());
+    const result = await webSearchAdapter.search(["blind flange", "A350 LF2 blind flange"], { ...context, forceLiveSearch: true });
+    expect(result.status).toBe("PARTIAL");
+    expect(result.candidates).toHaveLength(1);
+    expect(result.note).toMatch(/plan usage limit reached \(HTTP 432\)/i);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("tavily"))).toHaveLength(1);
+  });
+
   it("reports a failed search when every provider fails instead of claiming success", async () => {
     fetchMock.mockImplementation(async (input) => {
       const url = String(input);

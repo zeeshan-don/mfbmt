@@ -4,6 +4,7 @@ import { db, rawDb } from "../src/lib/db";
 import { runWithTenant } from "../src/lib/tenant";
 import { setSourcingClock } from "../src/lib/unattended/clock";
 import { saveSourcingPolicy } from "../src/lib/unattended/policy";
+import { discoverEnquiryLines } from "../src/lib/unattended/discovery";
 import { runUnattendedForEnquiry } from "../src/lib/unattended/orchestrator";
 import { webSearchAdapter } from "../src/lib/sourcing/adapters/web";
 import type { AdapterResult } from "../src/lib/sourcing/types";
@@ -160,7 +161,36 @@ describe("Argus unattended fresh supplier discovery", () => {
     });
   }, 120_000);
 
-  it("recovers a provider failure, qualifies a new prospect, and reuses evidence without duplicate prospects or RFQs", async () => {
+  it("finds a spelled-out flange result via partial fallback and rejects wrong flange types", async () => {
+    const orgId = await makeTenant("flange");
+    await runWithTenant({ organizationId: orgId, source: "test" }, async () => {
+      await seedPolicy({ country: "AE", maxSearchQueries: 2 });
+      const { enquiry, item } = await seedEnquiry("BLD FLG, CL 150, RF, ASME B16.5/SAMSS-011, A350-GR.LF2 CL1");
+      await db.enquiryItem.update({ where: { id: item.id }, data: { category: "Flanges", size: "3", material: "A350", grade: "A350-GR.LF2CL1", standard: "ASME B16.5", pressureRating: "CLASS150" } });
+      const candidate = (name: string, family: string) => ({
+        adapter: "PUBLIC_WEB",
+        sourceUrl: "https://" + name + ".example/flanges",
+        supplierName: name,
+        title: "3 inch " + family + ", ASTM A350 LF2 Class 1, Class 150, raised face, ASME B16.5",
+        evidence: {
+          provider: "serper",
+          specifications: { grade: "A350 LF2 Class 1", standard: "ASME B16.5" },
+          publicContacts: { emails: ["sales@" + name + ".example"] },
+        },
+        retrievedAt: new Date(),
+      });
+      searchSpy.mockResolvedValueOnce(searchResult({ status: "PARTIAL", candidates: [
+        candidate("regional-metals", "blind flange"), candidate("wrong-flange", "weld neck flange"),
+      ] }));
+      const result = await discoverEnquiryLines(enquiry.id);
+      expect(searchSpy.mock.calls[0][0][0]).toMatch(/3 inch A350 LF2 Class 1 blind flange Class 150/);
+      expect(result.lines[0].qualified.map((x) => x.supplierName)).toEqual(["regional-metals"]);
+      const rejected = await db.sourcingCandidateEvidence.findFirst({ where: { enquiryId: enquiry.id, supplierName: "wrong-flange" } });
+      expect(rejected?.reason).toMatch(/type conflicts/);
+    });
+  }, 120_000);
+
+  it("recovers a provider failure, qualifies a new prospect from partial results, and reuses evidence without duplicate prospects or RFQs", async () => {
     const orgId = await makeTenant("fresh");
     await runWithTenant({ organizationId: orgId, source: "test" }, async () => {
       await seedPolicy({
@@ -199,6 +229,7 @@ describe("Argus unattended fresh supplier discovery", () => {
 
       searchSpy.mockResolvedValueOnce(
         searchResult({
+          status: "PARTIAL",
           queries: [{ query: `${ITEM_DESCRIPTION} supplier`, status: "OK", resultCount: 4 }],
           candidates: [
             {
