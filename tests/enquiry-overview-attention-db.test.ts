@@ -11,8 +11,8 @@ it("reads only tenant-scoped recorded send outcomes and sanitized enquiry job co
     const enquiry = await rawDb.enquiry.create({
       data: { organizationId: org, publicRef: "TEST-0003", channel: "MANUAL", rawText: "Fixture" },
     });
-    const items = await Promise.all([1, 2, 3, 4].map((lineNo) => rawDb.enquiryItem.create({
-      data: { organizationId: org, enquiryId: enquiry.id, lineNo, description: `Test product ${lineNo}` },
+    const items = await Promise.all([1, 2, 3, 4, 10, 11].map((lineNo) => rawDb.enquiryItem.create({
+      data: { organizationId: org, enquiryId: enquiry.id, lineNo, retiredAt: lineNo === 11 ? new Date(4_000) : null, description: `Test product ${lineNo}` },
     })));
     const thread = await rawDb.supplierThread.create({ data: {
       organizationId: org, enquiryId: enquiry.id, supplierId: "fixture-supplier",
@@ -26,6 +26,12 @@ it("reads only tenant-scoped recorded send outcomes and sanitized enquiry job co
       organizationId: org, threadId: thread.id, enquiryItemId: items[2].id, lineNo: 3,
       requestedQty: 1, unit: "pcs", createdAt: new Date(3_000),
     } });
+    // These thread lines are written after the first message, as in the
+    // legacy amendment path that sends an initial RFQ to a new supplier.
+    await rawDb.supplierThreadLine.createMany({ data: items.slice(3).map((item) => ({
+      organizationId: org, threadId: thread.id, enquiryItemId: item.id, lineNo: item.lineNo,
+      requestedQty: 1, unit: "pcs", createdAt: new Date(4_000),
+    })) });
     const retry = await rawDb.outboundMessage.create({ data: {
       organizationId: org, operationKey: "retryable", kind: "SUPPLIER_RFQ", channel: "EMAIL",
       recipient: "private@example.test", body: "Private retry body", status: "FAILED_SAFE",
@@ -65,10 +71,11 @@ it("reads only tenant-scoped recorded send outcomes and sanitized enquiry job co
       operationKey: "unrelated-customer", recipient: "customer@example.test",
     }] });
     await rawDb.sourcingMessage.createMany({ data: quota.map((outbound, index) => ({
-      organizationId: org, enquiryId: enquiry.id, kind: "RFQ_AMENDMENT",
+      organizationId: org, enquiryId: enquiry.id, kind: index === 0 ? "RFQ_INITIAL" : "RFQ_AMENDMENT",
+      threadId: index === 0 ? thread.id : null, createdAt: new Date(2_000),
       status: index === 2 ? "UNCERTAIN" : "FAILED_SAFE", outboundMessageId: outbound.id,
       operationKey: "quota-message-" + index, recipient: "private@example.test",
-      decisionJson: JSON.stringify({ addedLineNos: [index + 1] }),
+      decisionJson: JSON.stringify({ addedLineNos: index === 0 ? [4, 10, "3", 11] : [index + 1] }),
     })) });
     await rawDb.jobProgressEvent.create({ data: {
       organizationId: org, enquiryId: enquiry.id, state: "FAILED", message: "Private internal error",
@@ -88,8 +95,8 @@ it("reads only tenant-scoped recorded send outcomes and sanitized enquiry job co
       expect(sorted).toEqual([
         { status: "AUTO_SENT", lineNumbers: [1, 2] },
         { status: "MAILBOX", lineNumbers: [3] },
-        { status: "OUTLOOK_DAILY_QUOTA", lineNumbers: [1] },
         { status: "OUTLOOK_DAILY_QUOTA", lineNumbers: [2] },
+        { status: "OUTLOOK_DAILY_QUOTA", lineNumbers: [4, 10] },
         { status: "RETRY_SCHEDULED", lineNumbers: [4] },
         { status: "UNCERTAIN", lineNumbers: [] },
         { status: "UNCERTAIN", lineNumbers: [3] },

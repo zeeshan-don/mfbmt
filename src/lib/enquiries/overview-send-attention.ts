@@ -29,7 +29,14 @@ export async function enquiryRfqSendAttention(organizationId: string, enquiryId:
           JOIN "EnquiryItem" i ON i.id = l."enquiryItemId" AND i."organizationId" = m."organizationId"
           WHERE l."threadId" = m."threadId" AND l."organizationId" = m."organizationId"
             AND i."enquiryId" = ${enquiryId} AND i."retiredAt" IS NULL
-            AND l."createdAt" <= m."createdAt")
+            -- A legacy initial can be created through the amendment path before
+            -- its thread lines exist. Use its exact snapshot when available.
+            AND CASE
+              WHEN jsonb_typeof(m."decisionJson"::jsonb->'addedLineNos') = 'array'
+                AND m."decisionJson"::jsonb->'addedLineNos' <> '[]'::jsonb
+                THEN m."decisionJson"::jsonb->'addedLineNos' @> jsonb_build_array(l."lineNo")
+              ELSE l."createdAt" <= m."createdAt"
+            END)
       WHEN m."batchId" IS NULL THEN
         ARRAY(SELECT i."lineNo" FROM "EnquiryItem" i
           WHERE i."organizationId" = m."organizationId" AND i."enquiryId" = ${enquiryId}
