@@ -52,3 +52,34 @@ export function providerOutcomeLabel(outcome: string | null | undefined) {
   if (outcome === "SKIPPED" || outcome === "NOT_CONFIGURED") return "Web search unavailable";
   return null;
 }
+
+export type SupplierContactStatusEvidence = {
+  contactCheckStatus?: string | null;
+  siteStatus?: string | null;
+  hasContactForm?: boolean | null;
+  hasPublicPhone?: boolean | null;
+  hasPublishedReviewEmail?: boolean | null;
+  hasPublicEmail?: boolean | null;
+};
+
+export function supplierContactStatusLabel(e: SupplierContactStatusEvidence) {
+  const alternatives = [e.hasContactForm ? "contact form" : "", e.hasPublicPhone ? "phone" : ""].filter(Boolean).join(" and ");
+  const extra = alternatives ? "; published " + alternatives + " available" : "";
+  if (e.hasPublicEmail) return "Public email recorded" + extra;
+  if (e.hasPublishedReviewEmail) return "Published email needs verification" + extra;
+  if (["INACCESSIBLE", "BLOCKED", "ROBOTS"].includes(e.siteStatus ?? "")) {
+    return "Official website could not be fully checked" + extra;
+  }
+  if (e.contactCheckStatus === "NOT_CHECKED" || e.siteStatus === "NOT_CHECKED") return "Official contact pages not checked yet" + extra;
+  if (e.contactCheckStatus === "INCOMPLETE") return "Public contact check incomplete" + extra;
+  if (e.contactCheckStatus === "CHECKED") return "No public email found on the pages checked" + extra;
+  return "Public email not verified yet" + extra;
+}
+
+export function officialContactPageUrl(catalogue: string | null, contact: string | null) {
+  const safeCatalogue = publicLeadUrl(catalogue);
+  const safeContact = publicLeadUrl(contact);
+  if (!safeCatalogue || !safeContact || safeCatalogue === safeContact) return null;
+  const host = (url: string) => new URL(url).hostname.replace(/^www\d*\./, "").replace(/\.$/, "");
+  return host(safeCatalogue) === host(safeContact) ? safeContact : null;
+}

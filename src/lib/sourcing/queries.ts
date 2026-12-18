@@ -222,7 +222,15 @@ export function buildUnattendedSearchQueries(item: QueryInput, limit = 2): strin
   const face = /\bRF\b/i.test(text) ? "raised face" : /\bRTJ\b/i.test(text) ? "RTJ" : null;
   const location = item.location?.trim();
   const focused = [dimensions, grade ?? item.material, family, rating, face, item.schedule, standard, "supplier", location].filter(Boolean).join(" ").replace(/\s+/g, " ");
-  const catalogue = dedupeWords([grade ?? item.material, family, standard, "supplier stockist catalogue", location].filter(Boolean).join(" "));
+  const catalogueFamily = ({
+    sockolet: "socket weld outlet sockolet", threadolet: "threaded outlet threadolet",
+    weldolet: "butt weld outlet weldolet", "reducing tee": "butt weld reducing tee",
+    "seamless pipe": "seamless pipe stockist",
+  } as Record<string, string>)[family] ?? family;
+  // Use public catalogue language rather than requiring all exact dimensions or
+  // engineering tokens on the landing page. Qualification still checks them.
+  const catalogueStandard = /olet$|reducing tee|seamless pipe/i.test(family) ? null : standard;
+  const catalogue = dedupeWords([grade ?? item.material, catalogueFamily, catalogueStandard, "supplier stockist catalogue", location].filter(Boolean).join(" "));
   return [...new Set([focused, catalogue, ...buildSearchQueries(item, limit)])].slice(0, Math.max(1, limit));
 }
 
@@ -340,4 +348,31 @@ export function compareSupplierSpecificationRoles(
   const compatibleMaterialFamily = Boolean(offered.material && genericCarbonSteel(offered.material) && reqMaterial.length &&
     reqMaterial.every((code) => CARBON_STEEL_CODES.has(code)));
   return { standardMismatch, dimensionUnconfirmed, materialMismatch, materialUnconfirmed, compatibleMaterialFamily, materialEvidenceConfirmed };
+}
+
+
+/** Rank only public catalogue leads for review; this is not send eligibility. */
+export function supplierCatalogueSupportsReview(
+  item: { description: string; material?: string | null; grade?: string | null; standard?: string | null },
+  evidence: string,
+): boolean {
+  const normalize = (v: string) => normalizeIndustrialSearchEvidence(v).toLowerCase();
+  const wanted = normalize(item.description), offered = normalize(evidence);
+  const familyPatterns = [
+    /\bsockolets?\b/, /\bthreadolets?\b/, /\bweldolets?\b/, /\breducing tees?\b/, /\bequal tees?\b/,
+    /\bgate valves?\b/, /\b(?:seamless pipes?|pipes?.{0,60}\bsmls)\b/,
+    /\bblind(?: raised face)? flanges?\b/, /\bweld neck flanges?\b/,
+  ];
+  const wantedFamily = familyPatterns.find((pattern) => pattern.test(wanted));
+  if (!wantedFamily || !wantedFamily.test(offered)) return false;
+  // Require a technical anchor, not merely a common product word.
+  const role = compareSupplierSpecificationRoles(item, {}, offered);
+  const grade = normalize(item.grade ?? "").replace(/[^a-z0-9]+/g, "");
+  const compactOffered = offered.replace(/[^a-z0-9]+/g, "");
+  const materialCode = materialCodes([item.material, item.grade].filter(Boolean).join(" "));
+  const offeredCodes = materialCodes(offered);
+  const hasGrade = grade.length >= 4 && compactOffered.includes(grade);
+  const hasMaterialCode = materialCode.some((code) => offeredCodes.includes(code));
+  const hasDimensionalStandard = dimensionalCodes(item.standard ?? "").some((code) => dimensionalCodes(offered).includes(code));
+  return !role.standardMismatch && !role.materialMismatch && (hasGrade || hasMaterialCode || hasDimensionalStandard);
 }

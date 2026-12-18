@@ -6,7 +6,7 @@ const fakeDb = vi.hoisted(() => ({
 }));
 vi.mock("../src/lib/db", () => ({ db: fakeDb }));
 
-import { buildSearchQueries, buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, conflictingFlangeEvidence, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
+import { buildSearchQueries, buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
 import { extractPublicContacts, normalizeSupplierEmail } from "../src/lib/sourcing/contacts";
 import { enrichWithPageEvidence, matchSupplierListing, selectSupplierEvidenceTargets } from "../src/lib/sourcing/engine";
 import { setPublicPageFetcherForTests } from "../src/lib/sourcing/pages";
@@ -136,6 +136,22 @@ describe("quick supplier evidence", () => {
       .toMatchObject({ compatibleMaterialFamily: false });
     expect(compareSupplierSpecificationRoles(requested, { material: "Carbon Steel", standard: "ASTM A350" }, "Catalogues A420 and A350 fittings"))
       .toMatchObject({ materialMismatch: false, materialUnconfirmed: true });
+  });
+
+  it("uses lower-constraint stockist language while retaining exact dimensions in the focused search", () => {
+    const queries = buildUnattendedSearchQueries({ description: "SOCKOLET CL3000", material: "A350", size: "24", secondarySize: "1.5", standard: "MSS SP-97", location: "UAE" });
+    expect(queries).toHaveLength(2);
+    expect(queries[0]).toMatch(/24 inch x 1.5.*MSS SP-97/);
+    expect(queries[1]).toMatch(/A350 socket weld outlet sockolet.*UAE/);
+    expect(queries[1]).not.toMatch(/24 inch|MSS SP-97/);
+  });
+
+  it("retains specific catalogue capability without treating it as an exact or contactable offer", () => {
+    const item = { description: "SOCKOLET CL3000", material: "A350", standard: "MSS SP-97" };
+    expect(supplierCatalogueSupportsReview(item, "Stockist for socket weld outlet forged ASTM A350 LF2")).toBe(true);
+    expect(supplierCatalogueSupportsReview(item, "Buy many types of Sockolets, please call")).toBe(false);
+    expect(supplierCatalogueSupportsReview(item, "Weldolets and pipe fittings ASTM A350 LF2")).toBe(false);
+    expect(supplierCatalogueSupportsReview({ description: "PIPE BE A333 GR 6 SMLS", material: "A333" }, "ASTM A333 Gr.6 seamless pipe catalogue")).toBe(true);
   });
 
   it("rejects cached success from a cross-domain product redirect", async () => {

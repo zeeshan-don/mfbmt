@@ -1,4 +1,4 @@
-import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, conflictingFlangeEvidence, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
+import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { db } from "../db";
 import { getTenantId } from "../tenant";
 import { writeAudit } from "../audit";
@@ -614,6 +614,13 @@ async function discoverForLine(input: {
             standard: typeof rawSpecs.standard === "string" ? rawSpecs.standard : null,
           };
           const sourceUrl = candidate.sourceUrl ?? (evidence.sourceUrl as string | undefined) ?? null;
+          const publicCatalogueUrl = (() => {
+            try {
+              const url = new URL(sourceUrl ?? "");
+              return ["https:", "http:"].includes(url.protocol) && !url.username && !url.password &&
+                evidence.listingType !== "DIRECTORY_LISTING";
+            } catch { return false; }
+          })();
           const snippet = candidate.snippet ?? (evidence.snippet as string | undefined) ?? "";
           const displayName = String(candidate.supplierName ?? candidate.title ?? "search listing").trim();
           const capability = [candidate.title, snippet].filter(Boolean).join(" ");
@@ -622,8 +629,67 @@ async function discoverForLine(input: {
           const gradeText = normalizedText(normalizeIndustrialSearchEvidence(item.grade ?? ""));
           const capabilityText = normalizedText(normalizeIndustrialSearchEvidence(capability));
           const namedCompound = /\b(?:sockolet|weldolet|threadolet|reducing tee|equal tee)\b/i.test(normalizeIndustrialSearchEvidence(item.description));
-          const credibleLead = descriptionMatches(item.description, capability) >= 0.55 ||
+          const credibleLead = supplierCatalogueSupportsReview(item, capability) || descriptionMatches(item.description, capability) >= 0.55 ||
             (namedCompound && familyMatch === "MATCH" && Boolean(gradeText) && (" " + capabilityText + " ").includes(" " + gradeText + " "));
+          const contactRecord = (evidence.publicContacts ?? evidence.contacts) as Record<string, unknown> | undefined;
+          const contacts = normalizePublicContacts(contactRecord ?? null);
+          const evidenceEmail = typeof evidence.email === "string" ? evidence.email : null;
+          const rawContactCheck = contactRecord?.contactCheckStatus;
+          const contactCheckStatus = rawContactCheck === "CHECKED" || rawContactCheck === "INCOMPLETE" || rawContactCheck === "NOT_CHECKED"
+            ? rawContactCheck : null;
+          const contactEmail = preferredContactEmail(contacts) ?? (contactCheckStatus === null ? validEmail(evidenceEmail) : null);
+          const safeOfficialContactUrl = (link: unknown) => {
+            if (typeof link !== "string") return null;
+            try {
+              const a = new URL(sourceUrl ?? ""), b = new URL(link);
+              if (!["https:", "http:"].includes(b.protocol) || b.username || b.password ||
+                a.hostname.replace(/^www\./i, "") !== b.hostname.replace(/^www\./i, "")) return null;
+              b.search = "";
+              b.hash = "";
+              return b.toString();
+            } catch { return null; }
+          };
+          const contactLinks = contacts.contactLinks.map(safeOfficialContactUrl)
+            .filter((link): link is string => Boolean(link)).slice(0, 3);
+          const publishedUnverified = Array.isArray(contactRecord?.observedUnverifiedEmails)
+            ? contactRecord.observedUnverifiedEmails.filter((address): address is string => typeof address === "string" && validEmail(address) !== null)
+            : [];
+          const emailSources = contactRecord?.emailSourceUrls;
+          const verifiedPublicEmail = preferredContactEmail(contacts);
+          const publishedEmailSources = emailSources && typeof emailSources === "object" && !Array.isArray(emailSources)
+            ? emailSources as Record<string, unknown> : {};
+          const officialContactUrl = [verifiedPublicEmail, ...publishedUnverified]
+            .filter((address): address is string => Boolean(address))
+            .map((email) => safeOfficialContactUrl(publishedEmailSources[email]))
+            .find(Boolean) ?? contactLinks[0] ?? null;
+          const contactClassification = classifyContactMethod({
+            contacts,
+            priceOnRequest: evidence.priceOnRequest === true || candidate.priceText == null,
+            hasContactForm: contactRecord?.hasContactForm === true,
+            siteStatus:
+              contactRecord?.siteStatus === "INACCESSIBLE" ||
+              contactRecord?.siteStatus === "BLOCKED" ||
+              contactRecord?.siteStatus === "ROBOTS"
+                ? contactRecord.siteStatus
+                : "OK",
+          });
+          const contactStatus: ContactMethodStatus = contactEmail ? "VERIFIED_EMAIL" : contactClassification.status;
+          const hasPublicEmail = Boolean(verifiedPublicEmail);
+          const hasPublishedEmail = hasPublicEmail || publishedUnverified.length > 0;
+          const contactProvenance = {
+            sourceUrl,
+            retrievedAt: contacts.retrievedAt ?? now.toISOString(),
+            verificationStatus: contactEmail ? "VERIFIED_PUBLIC_EMAIL" : contactStatus,
+            provenance: contacts.provenance,
+            pages: (evidence.contactProvenance as unknown[]) ?? [],
+            siteStatus: contactRecord?.siteStatus ?? null,
+            contactCheckStatus,
+            hasPublishedEmail,
+            hasPublicEmail,
+            hasContactForm: contactRecord?.hasContactForm === true,
+            hasPublicPhone: contacts.phones.length > 0,
+            officialContactUrl,
+          };
           const mismatch = conflictingFlangeEvidence(item.description, capability) ??
             (familyMatch === "MISMATCH" ? "Offered fitting type conflicts with the request." :
               dimensionMatch === "MISMATCH" ? "Offered run and branch size do not match the request." : null) ??
@@ -639,38 +705,20 @@ async function discoverForLine(input: {
               evidenceJson: {
                 detail: `Fresh search result: ${displayName}`, sourceUrl,
                 ...(mismatch.startsWith("Catalogue lead;") &&
-                  credibleLead ? { reviewLead: true } : {}),
+                  publicCatalogueUrl && credibleLead ? {
+                    reviewLead: true, contactStatus, contactCheckStatus, contactLinks,
+                    contactProvenance, supplierEmail: preferredContactEmail(contacts),
+                  } : {}),
               },
             });
             continue;
           }
-          const contactRecord = (evidence.publicContacts ?? evidence.contacts) as Record<string, unknown> | undefined;
-          const contacts = normalizePublicContacts(contactRecord ?? null);
-          const evidenceEmail = typeof evidence.email === "string" ? evidence.email : null;
-          const contactEmail = preferredContactEmail(contacts) ?? validEmail(evidenceEmail);
-          const contactClassification = classifyContactMethod({
-            contacts,
-            priceOnRequest: evidence.priceOnRequest === true || candidate.priceText == null,
-            hasContactForm: contactRecord?.hasContactForm === true,
-            siteStatus:
-              contactRecord?.siteStatus === "INACCESSIBLE" ||
-              contactRecord?.siteStatus === "BLOCKED" ||
-              contactRecord?.siteStatus === "ROBOTS"
-                ? contactRecord.siteStatus
-                : "OK",
-          });
-          const contactStatus: ContactMethodStatus = contactEmail ? "VERIFIED_EMAIL" : contactClassification.status;
-          const contactProvenance = {
-            sourceUrl,
-            retrievedAt: contacts.retrievedAt ?? now.toISOString(),
-            verificationStatus: contactEmail ? "VERIFIED_PUBLIC_EMAIL" : contactStatus,
-            provenance: contacts.provenance,
-            pages: (evidence.contactProvenance as unknown[]) ?? [],
-            siteStatus: contactRecord?.siteStatus ?? null,
-          };
           const email = validEmail(contactEmail);
           if (!email) {
             const reason =
+              hasPublishedEmail ? "Published business email needs verification before sending." :
+              contactCheckStatus === "NOT_CHECKED" ? "Business email not checked for this catalogue lead." :
+              contactCheckStatus === "INCOMPLETE" ? "Business email check was incomplete." :
               contactStatus === "PRICE_ON_REQUEST"
                 ? "Price on request; no valid email contact is recorded."
                 : contactClassification.reason || "No valid email contact is recorded.";
@@ -687,8 +735,9 @@ async function discoverForLine(input: {
                 priceOnRequest: true,
                 contactStatus,
                 contactProvenance,
-                ...(sourceUrl && credibleLead ? { reviewLead: true } : {}),
-                contactLinks: contacts.contactLinks.slice(0, 3),
+                ...(publicCatalogueUrl && credibleLead ? { reviewLead: true } : {}),
+                contactLinks,
+                contactCheckStatus,
               },
             });
             continue;
@@ -1056,8 +1105,11 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
     // Persist evidence rows idempotently per run (append-only audit trail is fine,
     // but avoid unbounded duplicates on replay by keying on supplier+source+detail).
     const evidenceKey = (id: unknown, source: unknown, qualified: unknown, reason: unknown, json: string) => {
-      const proof = parseJson<{ sourceUrl?: string; status?: string; detail?: string; error?: string; reviewLead?: boolean }>(json, {});
-      return JSON.stringify([id, source, qualified === true, proof.reviewLead === true, proof.sourceUrl ?? null, proof.status ?? reason ?? null, proof.detail ?? proof.error?.slice(0, 120) ?? null]);
+      const proof = parseJson<{ sourceUrl?: string; status?: string; detail?: string; error?: string; reviewLead?: boolean;
+        contactProvenance?: { contactCheckStatus?: string; hasPublishedEmail?: boolean; hasPublicEmail?: boolean; hasContactForm?: boolean; hasPublicPhone?: boolean; officialContactUrl?: string | null } }>(json, {});
+      const contact = proof.contactProvenance;
+      return JSON.stringify([id, source, qualified === true, proof.reviewLead === true, proof.sourceUrl ?? null, proof.status ?? reason ?? null, proof.detail ?? proof.error?.slice(0, 120) ?? null,
+        contact?.contactCheckStatus ?? null, contact?.hasPublishedEmail === true, contact?.hasPublicEmail === true, contact?.hasContactForm === true, contact?.hasPublicPhone === true, contact?.officialContactUrl ?? null]);
     };
     const existingKeys = new Set(
       existingEvidence.map((row) => evidenceKey(row.supplierId ?? row.supplierName, row.source, row.qualified, row.reason, row.evidenceJson)),

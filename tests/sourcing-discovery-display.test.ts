@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { discoveryDisplay, discoverySummary, providerOutcomeLabel, publicLeadUrl } from "../src/lib/workflow/sourcing-discovery-display";
+import { discoveryDisplay, discoverySummary, providerOutcomeLabel, publicLeadUrl, supplierContactStatusLabel, officialContactPageUrl } from "../src/lib/workflow/sourcing-discovery-display";
 
 const row = (status: string, data: object = {}) => ({
   enquiryItemId: "line", status, resultJson: JSON.stringify(data), updatedAt: new Date(0),
@@ -31,4 +31,19 @@ it("only links public HTTP(S) sources and removes URL tokens", () => {
   expect(publicLeadUrl("https://username:password@vendor.example")).toBeNull();
   expect(publicLeadUrl("http://127.0.0.1/")).toBeNull();
   expect(publicLeadUrl("javascript:alert(1)")).toBeNull();
+});
+
+it("distinguishes verified email, missing evidence, alternate routes and incomplete website checks", () => {
+  expect(supplierContactStatusLabel({ contactCheckStatus: "CHECKED", hasPublishedReviewEmail: true })).toBe("Published email needs verification");
+  expect(supplierContactStatusLabel({})).toBe("Public email not verified yet");
+  expect(supplierContactStatusLabel({ contactCheckStatus: "CHECKED", hasContactForm: true, hasPublicPhone: true })).toBe("No public email found on the pages checked; published contact form and phone available");
+  expect(supplierContactStatusLabel({ siteStatus: "ROBOTS" })).toBe("Official website could not be fully checked");
+  expect(supplierContactStatusLabel({ contactCheckStatus: "INCOMPLETE" })).toBe("Public contact check incomplete");
+  expect(supplierContactStatusLabel({ hasPublicEmail: true, siteStatus: "BLOCKED" })).toBe("Public email recorded");
+});
+
+it("only links a separate, safe official contact page on the catalogue host", () => {
+  expect(officialContactPageUrl("https://www.vendor.example/catalog", "https://vendor.example/contact?token=secret")).toBe("https://vendor.example/contact");
+  expect(officialContactPageUrl("https://vendor.example/catalog", "https://other.example/contact")).toBeNull();
+  expect(officialContactPageUrl("https://vendor.example/catalog", "https://vendor.example/catalog")).toBeNull();
 });

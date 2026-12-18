@@ -11,7 +11,8 @@ import type {
   SourcingCandidate,
 } from "../types";
 import { extractMoq, extractPriceFromText, extractSpecsFromText, extractLeadTimeDays } from "../extract";
-import { extractPublicContacts, normalizeDomain } from "../contacts";
+import { normalizeDomain } from "../contacts";
+import { recoverOfficialSupplierContacts, uncheckedOfficialContacts } from "../contactRecovery";
 import { fetchPublicPage } from "../pages";
 import { reserveResearchOperation, settleResearchReservation } from "../research/costs";
 
@@ -19,10 +20,6 @@ const hostFetchState = new Map<string, { lastAt: number; count: number }>();
 const PAGE_ENRICHMENT_MAX_CANDIDATES = 6;
 const PAGE_ENRICHMENT_MAX_PAGES_PER_CANDIDATE = 3;
 const PAGE_FETCH_MIN_INTERVAL_MS = 150;
-
-function contactFromText(text: string, pageUrl: string, links: string[], html: string) {
-  return extractPublicContacts(text, pageUrl, links, html);
-}
 
 const HOST_PAGE_BUDGET_EXHAUSTED = "Per-host page budget reached for this worker.";
 
@@ -42,99 +39,45 @@ async function boundedPageFetch(url: string, context: AdapterContext) {
   if (context.forceLiveSearch) return perform();
   const { value } = await reuseSourcingWork(
     "PUBLIC_PAGE",
-    { url },
+    { url, contactCheckVersion: 2 },
     async () => ({
       page: await perform(),
     }),
     // An exhausted local worker is not evidence that this site was inaccessible.
-    ({ page }) => !page.ok && page.note === HOST_PAGE_BUDGET_EXHAUSTED ? 0 : 24 * 60 * 60 * 1_000,
+    ({ page }) => page.ok ? 24 * 60 * 60 * 1_000 : page.note === HOST_PAGE_BUDGET_EXHAUSTED ? 0 : 60 * 1_000,
   );
   return value.page;
 }
 
-async function enrichCandidatesWithPublicContacts(candidates: SourcingCandidate[], context: AdapterContext): Promise<void> {
+export async function enrichCandidatesWithPublicContacts(candidates: SourcingCandidate[], context: AdapterContext): Promise<void> {
   if (!context.fetchPages || candidates.length === 0) return;
-  const seenHosts = new Set<string>();
-  let fetchedCandidates = 0;
+  const byHost = new Map<string, SourcingCandidate[]>();
   for (const candidate of candidates) {
-    if (fetchedCandidates >= PAGE_ENRICHMENT_MAX_CANDIDATES) break;
-    const host = normalizeDomain(candidate.sourceUrl ?? "");
-    if (!host || seenHosts.has(host)) continue;
-    seenHosts.add(host);
-    fetchedCandidates += 1;
-    const candidateContacts = extractPublicContacts(`${candidate.title}\n${candidate.snippet}`, candidate.sourceUrl ?? "", []);
-    const emails = new Set(candidateContacts.emails);
-    const phones = new Set(candidateContacts.phones);
-    const contactLinks = new Set(candidateContacts.contactLinks);
-    const provenance: Array<{ sourceUrl: string; retrievedAt: string; status: string; emails: string[]; phones: string[] }> = [
-      { sourceUrl: candidate.sourceUrl ?? "", retrievedAt: candidate.retrievedAt.toISOString(), status: "SEARCH_RESULT", emails: [...candidateContacts.emails], phones: [...candidateContacts.phones] },
-    ];
-    let siteStatus: "OK" | "INACCESSIBLE" | "BLOCKED" | "ROBOTS" = "OK";
-    let contactFormSeen = false;
-    const pagesToTry: string[] = [];
-    if (candidate.sourceUrl) pagesToTry.push(candidate.sourceUrl);
-    try {
-      const origin = candidate.sourceUrl ? new URL(candidate.sourceUrl).origin : null;
-      if (origin && !pagesToTry.includes(`${origin}/`)) pagesToTry.push(`${origin}/`);
-    } catch {
-      // ignore malformed URLs; safety check in fetchPublicPage rejects them
+    const url = candidate.sourceUrl;
+    const host = normalizeDomain(url);
+    // A marketplace storefront is not first-party evidence for the merchant.
+    // Do not fetch or attach the platform's email as a supplier's contact.
+    if (!url || !host || directoryHost(url)) continue;
+    const group = byHost.get(host) ?? [];
+    group.push(candidate);
+    byHost.set(host, group);
+  }
+  for (const group of [...byHost.values()].slice(0, PAGE_ENRICHMENT_MAX_CANDIDATES)) {
+    const originListing = group[0].sourceUrl;
+    if (!originListing) continue;
+    const recovered = await recoverOfficialSupplierContacts(originListing, (url) => boundedPageFetch(url, context), {
+      maxPages: PAGE_ENRICHMENT_MAX_PAGES_PER_CANDIDATE,
+    }).catch(() => null);
+    if (!recovered) continue;
+    // Contacts come from the supplier's own site, not the product assertion.
+    // Share that contact provenance across the domain's results without
+    // changing any candidate's specifications, price or source listing.
+    for (const candidate of group) {
+      candidate.evidence = { ...(candidate.evidence ?? {}), ...recovered };
     }
-    let index = 0;
-    let fetchedPages = 0;
-    while (index < pagesToTry.length && fetchedPages < PAGE_ENRICHMENT_MAX_PAGES_PER_CANDIDATE) {
-      const pageUrl = pagesToTry[index];
-      index += 1;
-      const page = await boundedPageFetch(pageUrl, context);
-      if (!page.ok) {
-        if (page.status === "ROBOTS_DISALLOWED") siteStatus = "ROBOTS";
-        else if (siteStatus === "OK") siteStatus = "INACCESSIBLE";
-        continue;
-      }
-      fetchedPages += 1;
-      const pageContacts = contactFromText(page.text, page.finalUrl, page.links, page.html);
-      for (const email of pageContacts.emails) emails.add(email);
-      for (const phone of pageContacts.phones) phones.add(phone);
-      for (const link of pageContacts.contactLinks) contactLinks.add(link);
-      provenance.push({
-        sourceUrl: page.finalUrl,
-        retrievedAt: pageContacts.retrievedAt.toISOString(),
-        status: "PUBLIC_PAGE",
-        emails: pageContacts.emails,
-        phones: pageContacts.phones,
-      });
-      if (/contact\s*form|send\s*(?:us\s*)?(?:a\s*)?(?:message|enquiry|inquiry)|get\s*in\s*touch/i.test(page.html) && /<form\b/i.test(page.html)) {
-        contactFormSeen = true;
-      }
-      // Follow at most two same-host contact/about/sales links.
-      for (const link of [...contactLinks].slice(0, 2)) {
-        try {
-          const resolved = new URL(link, page.finalUrl);
-          if (normalizeDomain(resolved.toString()) === host && !pagesToTry.includes(resolved.toString())) {
-            pagesToTry.push(resolved.toString());
-          }
-        } catch {
-          // ignore invalid links
-        }
-      }
-    }
-    const combined = {
-      emails: [...emails],
-      phones: [...phones],
-      contactLinks: [...contactLinks].slice(0, 8),
-      sourceUrl: candidate.sourceUrl ?? null,
-      retrievedAt: new Date().toISOString(),
-      provenance: "PUBLIC_PAGE_ENRICHMENT",
-      siteStatus,
-      hasContactForm: contactFormSeen,
-      pagesFetched: fetchedPages,
-    };
-    candidate.evidence = {
-      ...(candidate.evidence ?? {}),
-      publicContacts: combined,
-      contactProvenance: provenance,
-    };
   }
 }
+
 
 type SearchHit = { title: string; url: string; snippet: string };
 
@@ -586,7 +529,7 @@ export const webSearchAdapter: SearchAdapter = {
           query,
           providerRank: rank,
           discoveredAt: retrievedAt.toISOString(),
-          publicContacts: extractPublicContacts(`${hit.title}\n${hit.snippet}`, hit.url, []),
+          publicContacts: uncheckedOfficialContacts(hit.url),
           ...(directory ? { directoryPlatform: directory, listingType: "DIRECTORY_LISTING" } : {}),
         },
         retrievedAt,

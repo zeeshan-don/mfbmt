@@ -205,9 +205,12 @@ export async function enrichWithPageEvidence(candidates: SourcingCandidate[], re
     // /about page. When the product page did not expose an email or phone,
     // follow a small number of those links so the supplier is not recorded
     // without a reachable contact.
+    const recovered = candidate.adapter === "PUBLIC_WEB" ? candidate.evidence?.publicContacts as
+      { provenance?: string } | undefined : undefined;
+    const alreadyRecovered = recovered?.provenance === "PUBLIC_PAGE_ENRICHMENT";
     let publicContacts = { ...page.publicContacts, emails: normalizeSupplierEmails(page.publicContacts.emails) };
     const emailSourceUrls = new Map(publicContacts.emails.map((email) => [email, publicContacts.sourceUrl]));
-    if ((publicContacts.emails.length === 0 || publicContacts.phones.length === 0) && publicContacts.contactLinks.length > 0) {
+    if (!alreadyRecovered && (publicContacts.emails.length === 0 || publicContacts.phones.length === 0) && publicContacts.contactLinks.length > 0) {
       for (const link of publicContacts.contactLinks.filter((url) => normalizeDomain(url) === normalizeDomain(publicContacts.sourceUrl)).slice(0, 2)) {
         const contactPage = await fetchPublicPage(link);
         if (!contactPage.ok || normalizeDomain(contactPage.finalUrl) !== normalizeDomain(publicContacts.sourceUrl)) continue;
@@ -228,7 +231,7 @@ export async function enrichWithPageEvidence(candidates: SourcingCandidate[], re
       specifications: specs,
       pageFetch: "OK",
       pageExcerpt: page.text.slice(0, 600),
-      publicContacts: { ...publicContacts, emailSourceUrls: Object.fromEntries(emailSourceUrls) },
+      publicContacts: alreadyRecovered ? recovered : { ...publicContacts, emailSourceUrls: Object.fromEntries(emailSourceUrls) },
       pageRetrievedAt: page.retrievedAt,
       pageReused: reused,
     };

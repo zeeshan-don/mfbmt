@@ -43,7 +43,7 @@ import { formatDate, formatDateTime, formatMoney, formatQty, timeAgo, truncate }
 
 import { Badge, Button, ButtonLink, Card, CardHeader, EmptyState, Notice, statusTone, inputClass } from "@/components/ui";
 import { ProcurementReview } from "@/components/procurement-review";
-import { discoveryDisplay, discoverySummary, publicLeadUrl, providerOutcomeLabel } from "@/lib/workflow/sourcing-discovery-display";
+import { discoveryDisplay, discoverySummary, publicLeadUrl, providerOutcomeLabel, supplierContactStatusLabel, officialContactPageUrl } from "@/lib/workflow/sourcing-discovery-display";
 import { publicSourcingEvidence } from "@/lib/workflow/sourcing-discovery-evidence";
 import { ArgusSourcingPanel } from "@/components/argus-sourcing-panel";
 import { previewOfferSelection } from "@/lib/unattended/selection";
@@ -324,7 +324,7 @@ export default async function EnquiryDetailPage({
   ]);
   const discoveryByItem = new Map(discoveryRows.map((row) => [row.enquiryItemId, row]));
   const discovery = discoverySummary(discoveryRows);
-  const leadsByItem = new Map<string, Map<string, { name: string; url: string; missingCompoundSize: boolean }>>();
+  const leadsByItem = new Map<string, Map<string, { name: string; url: string; missingCompoundSize: boolean; contactLabel: string; contactUrl: string | null }>>();
   const providerByItem = new Map<string, string>();
   for (const row of evidence) {
     const outcome = providerOutcomeLabel(row.outcome);
@@ -332,7 +332,7 @@ export default async function EnquiryDetailPage({
     const url = publicLeadUrl(row.url);
     if (!url || !row.name.trim()) continue;
     const leads = leadsByItem.get(row.enquiryItemId) ?? new Map();
-    leads.set(new URL(url).hostname, { name: row.name.slice(0, 120), url, missingCompoundSize: row.missingCompoundSize });
+    leads.set(new URL(url).hostname, { name: row.name.slice(0, 120), url, missingCompoundSize: row.missingCompoundSize, contactUrl: officialContactPageUrl(url, row.contactUrl), contactLabel: supplierContactStatusLabel({ contactCheckStatus: row.check, siteStatus: row.site, hasPublicEmail: row.email === "true", hasPublishedReviewEmail: row.reviewEmail === "true", hasContactForm: row.form === "true", hasPublicPhone: row.phone === "true" }) });
     leadsByItem.set(row.enquiryItemId, leads);
   }
   for (const row of discoveryRows) {
@@ -1245,20 +1245,23 @@ export default async function EnquiryDetailPage({
 
                       <Badge tone={item.sourcingStatus === "NOT_STARTED" && automatic ? automatic.tone : statusTone(item.sourcingStatus)}>
 
-                        {item.sourcingStatus === "NOT_STARTED" && automatic ? (automatic.label === "No qualifying suppliers" && publicLeads.length ? "Public leads to verify" : automatic.label) : label(SOURCING_STATUS_LABELS, item.sourcingStatus)}
+                        {item.sourcingStatus === "NOT_STARTED" && automatic ? (automatic.label === "No qualifying suppliers" && publicLeads.length ? "Public leads to verify" : automatic.label === "No qualifying suppliers" && providerOutcome ? "Search incomplete" : automatic.label) : label(SOURCING_STATUS_LABELS, item.sourcingStatus)}
 
                       </Badge>
 
                       {item.approvedOfferId ? <Badge tone="ok">Supplier approved</Badge> : null}
                       {automatic?.label === "No qualifying suppliers" && !publicLeads.length && providerOutcome ? (
-                        <span className="text-xs text-soft">{providerOutcome}</span>
+                        <span className="text-xs text-soft">Search incomplete: {providerOutcome}. Try the search again or review a known supplier’s official site.</span>
+                      ) : null}
+                      {automatic?.label === "No qualifying suppliers" && !publicLeads.length && !providerOutcome ? (
+                        <span className="text-xs text-soft">No leads met the RFQ checks. Try a broader search or supply a known supplier’s catalogue.</span>
                       ) : null}
                       {publicLeads.length ? (
                         <details className="w-full text-xs text-soft">
                           <summary className="cursor-pointer">Public leads to verify (not eligible for automatic RFQ)</summary>
                           <p>Published evidence does not confirm every required dimension, project specification, or exact availability.</p>
                           <ul className="list-disc pl-5">
-                            {publicLeads.map((lead) => <li key={lead.url}><a href={lead.url} target="_blank" rel="noreferrer" className="underline">{lead.name}</a>{lead.missingCompoundSize ? " (run and branch sizes need confirmation)" : null}</li>)}
+                            {publicLeads.map((lead) => <li key={lead.url}><a href={lead.url} target="_blank" rel="noreferrer" className="underline">{lead.name}</a>{lead.contactUrl ? <> · <a href={lead.contactUrl} target="_blank" rel="noreferrer" className="underline">Official contact page</a></> : null} · {lead.contactLabel}{lead.missingCompoundSize ? " (run and branch sizes need confirmation)" : null}</li>)}
                           </ul>
                         </details>
                       ) : null}
