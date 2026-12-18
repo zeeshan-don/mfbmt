@@ -2,6 +2,8 @@ import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { compareOutreachCandidates, hasOfficialOutreachContact, normalizeOutreachEmail, shortlistOutreach, supplierOutreachAddress, type OutreachCandidate, type PriorOutreachSlot } from "./outreachShortlist";
 import { rfqLineDescription } from "./rfqSpecs";
+import { explicitSupplierQuoteCurrency, formatSupplierRfq } from "./supplierRfq";
+import type { RfqPresentation } from "./rfqPresentation";
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { lockCommercialEnquiry } from "../commercial/enquiryLock";
@@ -440,58 +442,6 @@ async function policyHours(client: Prisma.TransactionClient): Promise<number> {
   return policy?.planningDeadlineHours ?? 24;
 }
 
-function buildRfqBody(input: {
-  supplierName: string;
-  enquiryPublicRef: string;
-  deliveryLocation: string | null;
-  deliveryDate: Date | null;
-  lines: Array<{ lineNo: number; description: string; quantity: number; unit: string }>;
-  correlationToken: string;
-  amendment: boolean;
-  removedLineNos?: number[];
-  round?: number;
-}): { subject: string; body: string } {
-  const deliveryDateText = input.deliveryDate ? input.deliveryDate.toISOString().slice(0, 10) : "as stated";
-  const dateLabel = input.deliveryDate
-    ? input.deliveryDate.toLocaleDateString("en-GB", { weekday: "long", day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" })
-    : "the required date";
-  const subjectPrefix = input.amendment ? "Amended RFQ" : "RFQ";
-  const subject = `${subjectPrefix} ${input.enquiryPublicRef} — ${input.lines.length} line${input.lines.length === 1 ? "" : "s"} — delivery ${deliveryLocationShort(input.deliveryLocation)} — [ARGUS-RFQ:${input.correlationToken}]`;
-  const rows = input.lines
-    .map((line) => `Line ${line.lineNo} | ${line.description} | Qty ${line.quantity} ${line.unit}`)
-    .join("\n");
-  const removed = (input.removedLineNos ?? []).length > 0
-    ? `\nRemoved lines (no longer required): ${(input.removedLineNos ?? []).join(", ")}\n`
-    : "";
-  const body = [
-    `Dear ${input.supplierName},`,
-    "",
-    input.amendment
-      ? `Please quote the additional/updated line(s) below as an amendment to RFQ ${input.enquiryPublicRef}. Please keep the line numbers exactly as shown.`
-      : `Please quote your best delivered price for the lines below (RFQ ${input.enquiryPublicRef}).`,
-    "",
-    `Delivery location: ${input.deliveryLocation ?? "as stated"} (${input.enquiryPublicRef})`,
-    `Required delivery: ${dateLabel} (${deliveryDateText})`,
-    `Currency: AED`,
-    "",
-    rows,
-    removed,
-    "For each line please state: unit price (AED, delivered), quantity available, standard lead time, express delivery option and cost per shipment, offer validity date, MOQ and pack size, and any specification deviation. If you cannot supply a line, please mark it declined.",
-    "",
-    `Please reply to this email and keep the reference [ARGUS-RFQ:${input.correlationToken}] in the subject.`,
-    "",
-    "Regards,",
-    "Procurement",
-  ].join("\n");
-  return { subject, body };
-}
-
-function deliveryLocationShort(location: string | null): string {
-  if (!location) return "as stated";
-  const cleaned = location.replace(/\s+/g, " ").trim();
-  return cleaned.length > 40 ? cleaned.slice(0, 37) + "..." : cleaned;
-}
-
 export async function enqueueUnattendedMessage(input: {
   enquiryId: string;
   threadId: string | null;
@@ -625,7 +575,7 @@ export function awaitingEligibleSuppliers(sourcingLineCount: number, unprocessed
   return eligibleSupplierCount === 0 && (sourcingLineCount > 0 || unprocessedCount > 0);
 }
 
-export async function freezeOutreachPlan(enquiryId: string): Promise<{
+export async function freezeOutreachPlan(enquiryId: string, presentation?: RfqPresentation | null): Promise<{
   planId: string;
   version: number;
   createdMessages: number;
@@ -646,11 +596,11 @@ export async function freezeOutreachPlan(enquiryId: string): Promise<{
           lineCount: thread.lines.filter((line) => line.state !== "REMOVED").length,
         })) };
     }
-    return freezeOutreachPlanLocked(client, enquiryId, senderAddress);
+    return freezeOutreachPlanLocked(client, enquiryId, senderAddress, presentation);
   }, { maxWait: 15_000, timeout: 60_000 });
 }
 
-async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null) {
+async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null, presentation?: RfqPresentation | null) {
   const { plan, payload } = await writeCollectionPlan(client, enquiryId);
   const now = sourcingNow();
   if (plan.status === "COLLECTING") {
@@ -670,7 +620,7 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
   }
   const enquiry = await client.enquiry.findUniqueOrThrow({
     where: { id: enquiryId },
-    select: { publicRef: true, deliveryLocation: true, deliveryDate: true },
+    select: { publicRef: true, deliveryLocation: true, deliveryDate: true, rawText: true },
   });
   const policy = await client.sourcingPolicy.findFirst();
 
@@ -733,11 +683,13 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
     });
     if (existingMessage) continue;
 
-    const { subject, body } = buildRfqBody({
+    const { subject, body, html } = formatSupplierRfq({
       supplierName: supplier.supplierName || supplierRow.name,
       enquiryPublicRef: enquiry.publicRef,
       deliveryLocation: enquiry.deliveryLocation,
       deliveryDate: enquiry.deliveryDate,
+      requestedCurrency: explicitSupplierQuoteCurrency(enquiry.rawText),
+      presentation,
       lines: lineItems.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit })),
       correlationToken: thread.correlationToken,
       amendment: false,
@@ -752,6 +704,7 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
       recipient: supplier.supplierEmail.toLowerCase(),
       subject,
       body,
+      html,
       policyVersion: policy?.version ?? null,
       decision: {
         permission: permission.allowed ? "automatic_within_policy" : "blocked",
@@ -856,7 +809,7 @@ async function ensureLegacySupplierQuote(client: Prisma.TransactionClient, input
  * for changed line coverage. Used when a new line is added after freeze, or
  * when a frozen line becomes stock-covered or newly uncovered.
  */
-export async function queuePlanAmendments(enquiryId: string): Promise<{
+export async function queuePlanAmendments(enquiryId: string, presentation?: RfqPresentation | null): Promise<{
   createdMessages: number;
   addedLines: number;
   removedLines: number;
@@ -864,11 +817,11 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
   const senderAddress = await mailboxSenderForRole("PROCUREMENT");
   return db.$transaction(async (client) => {
     await lockCommercialEnquiry(client, enquiryId);
-    return queuePlanAmendmentsLocked(client, enquiryId, senderAddress);
+    return queuePlanAmendmentsLocked(client, enquiryId, senderAddress, presentation);
   }, { maxWait: 15_000, timeout: 60_000 });
 }
 
-async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null) {
+async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null, presentation?: RfqPresentation | null) {
   const frozen = await client.sourcingOutreachPlan.findFirst({
     where: { enquiryId, status: "FROZEN" },
     orderBy: { version: "desc" },
@@ -927,7 +880,7 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
 
   const enquiry = await client.enquiry.findUniqueOrThrow({
     where: { id: enquiryId },
-    select: { publicRef: true, deliveryLocation: true, deliveryDate: true },
+    select: { publicRef: true, deliveryLocation: true, deliveryDate: true, rawText: true },
   });
   const policy = await client.sourcingPolicy.findFirst();
   const now = sourcingNow();
@@ -966,16 +919,17 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
       where: { organizationId_operationKey: { organizationId: await requireTenantId(), operationKey } },
     });
     if (existingMessage) continue;
-    const { subject, body } = buildRfqBody({
+    const { subject, body, html } = formatSupplierRfq({
       supplierName: supplier.supplierName,
       enquiryPublicRef: enquiry.publicRef,
       deliveryLocation: enquiry.deliveryLocation,
       deliveryDate: enquiry.deliveryDate,
+      requestedCurrency: explicitSupplierQuoteCurrency(enquiry.rawText),
+      presentation,
       lines: change.added.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit })),
       removedLineNos: change.removed.map((line) => line.lineNo),
       correlationToken: thread.correlationToken,
       amendment,
-      round,
     });
     if (change.added.length === 0 && change.removed.length === 0) continue;
     const permission = outreachPermission(policy ? loadPolicy(policy) : null);
@@ -988,6 +942,7 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
       recipient: supplier.supplierEmail.toLowerCase(),
       subject,
       body,
+      html,
       policyVersion: policy?.version ?? null,
       decision: {
         permission: permission.allowed ? "automatic_within_policy" : "blocked",

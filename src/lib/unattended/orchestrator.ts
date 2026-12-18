@@ -6,6 +6,7 @@ import { sourcingNow } from "./clock";
 import { getSourcingPolicy, outreachPermission, followUpPermission, negotiationPermission, isCompanyRoundMode, isOwnerApprovalWorkflow, type SourcingPolicyRecord } from "./policy";
 import { discoverEnquiryLines, ensureDiscoveryRecords } from "./discovery";
 import {
+  buildPlanPayload,
   createOrUpdateCollectionPlan,
   freezeOutreachPlan,
   queuePlanAmendments,
@@ -14,6 +15,8 @@ import {
   enqueueUnattendedMessage,
 } from "./planning";
 import { queueClarificationsForEnquiry, startNegotiationRound } from "./replies";
+import { chooseRfqPresentation, type RfqOptionalQuestion, type RfqPresentationSignals } from "./rfqPresentation";
+import { explicitSupplierQuoteCurrency } from "./supplierRfq";
 import { computeAllocationCandidate, releaseAllocationPlan, checkReleasedPlanValidity } from "./allocation";
 import {
   createAndSendCustomerQuotation,
@@ -25,6 +28,57 @@ import { deliverThroughTransport } from "./transport";
 import { mailboxRoleForOutboundKind, mailboxSenderForRole } from "../email/mailboxes";
 import { runCompanySourcingTick } from "./rounds";
 import { companyEnquirySettlementReadiness, processCompanyNegotiationsForEnquiry } from "./batchNegotiation";
+
+// The model picks presentation only. Procurement facts and recipients never enter
+// its prompt. This latency-bounded preflight is deliberately outside the
+// commercial transaction; the formatter rebuilds every fact from locked data.
+async function choosePresentationForNewRfq(
+  enquiryId: string,
+  change: RfqPresentationSignals["change"],
+  lines: ReadonlyArray<{ description: string; toSource: number }>,
+) {
+  if (lines.length === 0) return null;
+  try {
+    const enquiry = await db.enquiry.findUnique({ where: { id: enquiryId }, select: { deliveryLocation: true, deliveryDate: true, rawText: true } });
+    if (!enquiry) return null;
+    const relevantQuestions: RfqOptionalQuestion[] = ["ALTERNATIVE_OFFER"];
+    if (lines.some((line) => line.toSource > 1)) relevantQuestions.push("PARTIAL_SUPPLY");
+    if (lines.some((line) => /\b(?:flg|flange|pipe|valve|fitting|tee|elbow|ASTM|ASME|API|VLV)\b/i.test(line.description))) {
+      relevantQuestions.push("TECHNICAL_DATASHEET", "MILL_CERTIFICATE");
+    }
+    return await chooseRfqPresentation({
+      lineCount: lines.length,
+      change,
+      hasDeliveryLocation: Boolean(enquiry.deliveryLocation?.trim()),
+      hasDeliveryDate: Boolean(enquiry.deliveryDate),
+      // Enquiry.currency defaults to AED even when the customer did not request it.
+      hasCurrency: Boolean(explicitSupplierQuoteCurrency(enquiry.rawText)),
+      relevantQuestions,
+    });
+  } catch {
+    return null; // The protected formatter still produces a truthful RFQ.
+  }
+}
+
+async function choosePresentationForFrozenAdditions(enquiryId: string) {
+  try {
+    const [payload, threads] = await Promise.all([
+      buildPlanPayload(enquiryId),
+      db.supplierThread.findMany({
+        where: { enquiryId },
+        select: { supplierId: true, lines: { where: { state: { not: "REMOVED" } }, select: { enquiryItemId: true } } },
+      }),
+    ]);
+    const active = new Map(threads.map((thread) => [thread.supplierId, new Set(thread.lines.map((line) => line.enquiryItemId))]));
+    const additions = new Set(payload.suppliers.flatMap((supplier) => supplier.lines
+      .filter((line) => !active.get(supplier.supplierId)?.has(line.enquiryItemId))
+      .map((line) => line.enquiryItemId)));
+    // No model call when every selected supplier already has the latest lines.
+    return await choosePresentationForNewRfq(enquiryId, "AMENDMENT", payload.lines.filter((line) => additions.has(line.enquiryItemId) && line.toSource > 0));
+  } catch {
+    return null;
+  }
+}
 
 export type UnattendedRunSummary = {
   policyMode: true;
@@ -398,7 +452,10 @@ export async function runUnattendedForEnquiry(
     const waitingForSuppliers = awaitingEligibleSuppliers(summary.discovery.discovered, payload.unprocessed.length, payload.suppliers.length);
     if (waitingForSuppliers) summary.blockedReason = "No eligible supplier yet. Outreach remains open for more evidence.";
     if (canFreeze && !waitingForSuppliers) {
-      const frozen = await freezeOutreachPlan(enquiryId);
+      const presentation = !policy.pausedAt && outreachPermission(policy).allowed
+        ? await choosePresentationForNewRfq(enquiryId, "INITIAL", payload.lines.filter((line) => line.toSource > 0 && line.supplierIds.length > 0))
+        : null;
+      const frozen = await freezeOutreachPlan(enquiryId, presentation);
       summary.messages.initialQueuedOrSent = frozen.createdMessages;
       const dispatched = await dispatchPendingForEnquiry(enquiryId);
       if (dispatched.uncertain > 0) {
@@ -406,7 +463,10 @@ export async function runUnattendedForEnquiry(
       }
     }
   } else if (latestPlan.status === "FROZEN") {
-    const amendments = await queuePlanAmendments(enquiryId);
+    const presentation = !policy.pausedAt && outreachPermission(policy).allowed && discovered.lines.some((line) => line.qualified.length > 0)
+      ? await choosePresentationForFrozenAdditions(enquiryId)
+      : null;
+    const amendments = await queuePlanAmendments(enquiryId, presentation);
     summary.messages.amendments = amendments.createdMessages;
     if (amendments.createdMessages > 0) {
       const dispatched = await dispatchPendingForEnquiry(enquiryId);

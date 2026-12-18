@@ -1,0 +1,165 @@
+import type { RfqOptionalQuestion, RfqPresentation } from "./rfqPresentation";
+
+export type SupplierRfq = {
+  supplierName?: string | null;
+  enquiryPublicRef: string;
+  deliveryLocation?: string | null;
+  deliveryDate?: Date | null;
+  requestedCurrency?: string | null;
+  lines: ReadonlyArray<{ lineNo: number; description: string; quantity: number; unit: string }>;
+  correlationToken: string;
+  amendment: boolean;
+  removedLineNos?: readonly number[];
+  presentation?: RfqPresentation | null;
+};
+
+const plain = (value: string | null | undefined) => (value ?? "").replace(/[\u0000-\u001f\u007f\s]+/g, " ").trim();
+const unknownValue = /^(?:as stated|as specified|(?:as )?per (?:the )?rfq|to be confirmed|the required date|not (?:stated|specified|provided|available|set|known)|unknown|pending|tbc|tbd|n\/?a|none|null|undefined|[-–—]+)(?:\s*\([^)]*\))?[.!]?$/i;
+
+function known(value: string | null | undefined): string | null {
+  const cleaned = plain(value);
+  return cleaned && !unknownValue.test(cleaned) ? cleaned : null;
+}
+
+/** Only use a requested currency if it is explicit in the current request.
+ * Enquiry/account defaults and extracted guesses are not supplier terms. */
+export function explicitSupplierQuoteCurrency(sourceText: string | null | undefined): string | null {
+  const original = (sourceText ?? "").split(/^\s*(?:>|On .+ wrote:|[- ]*(?:Original Message|Forwarded message)\b)/im, 1)[0];
+  const pattern = /\b(?:(?:please\s+)?(?:quote|price|bid)\s+(?:all\s+items\s+)?in\s+|(?:requested|quote|quotation|pricing)\s+currency\s*[:=]\s*)([A-Z]{3})\b/gi;
+  const values = [...original.matchAll(pattern)];
+  const allowed = new Set(Intl.supportedValuesOf("currency"));
+  const found = new Set<string>();
+  for (const match of values) {
+    const currency = match[1].toUpperCase();
+    const after = original.slice((match.index ?? 0) + match[0].length);
+    if (/^\s*(?:\/|or\b|and\b)\s*[A-Z]{3}\b/i.test(after)) return null;
+    if (allowed.has(currency)) found.add(currency);
+  }
+  return found.size === 1 ? [...found][0] : null;
+}
+
+const questionWording: Record<RfqOptionalQuestion, string> = {
+  MILL_CERTIFICATE: "If a material or mill test certificate is available, please confirm and include it.",
+  COUNTRY_OF_ORIGIN: "Please state the country of origin for each item.",
+  TECHNICAL_DATASHEET: "Please include the manufacturer’s technical datasheet where available.",
+  ALTERNATIVE_OFFER: "If the specified item is unavailable, list any alternative separately and explain the differences.",
+  PARTIAL_SUPPLY: "If the full quantity is unavailable, please state the quantity you can supply.",
+};
+
+function optionalQuestions(input: SupplierRfq): string[] {
+  if (!input.lines.length || !input.presentation) return [];
+  return [...new Set(input.presentation.optionalQuestions)]
+    .filter((question) => {
+      if (!Object.hasOwn(questionWording, question)) return false;
+      if (question === "PARTIAL_SUPPLY") return input.lines.length > 1 || input.lines.some((line) => line.quantity > 1);
+      if (question === "MILL_CERTIFICATE") return input.lines.some((line) =>
+        /\b(?:steel|stainless|A(?:105|106|182|193|194|234|312|350|352|403|420)\w*|316L?)\b/i.test(line.description));
+      return true;
+    }).slice(0, 2).map((question) => questionWording[question]);
+}
+
+function greeting(supplierName: SupplierRfq["supplierName"]): string {
+  const name = known(supplierName);
+  const isWebsiteOrEmail = /[@/\\]|(?:\b[\w-]+\.)+[a-z]{2,}\b/i;
+  if (!name || isWebsiteOrEmail.test(name) || !/\p{L}/u.test(name) || name.length > 90) return "Hello Sales Team,";
+  return `Hello ${name} team,`;
+}
+
+const nominalValve = /^(?:VLV-(?:GATE|GLOBE|BALL|CHECK|BUTTERFLY)\b|(?:gate|globe|ball|check|butterfly) valve\b)/i;
+const shorthandValve = /^VLV-(GATE|GLOBE|BALL|CHECK|BUTTERFLY)$/i;
+const nominalSize = /\s*\(Size\s+(\d+(?:(?:[./-]| )\d+)*)\)$/i;
+
+export function formatRfqSpecification(description: string): string {
+  const cleaned = plain(description);
+  if (!nominalValve.test(cleaned)) return cleaned;
+
+  // Keep the original designation where it carries meaning. Only expand
+  // well-known abbreviations in this valve family; no catalog enrichment.
+  const size = nominalSize.exec(cleaned);
+  const [product, ...specs] = (size ? cleaned.slice(0, size.index) : cleaned).split(/\s*,\s*/);
+  const shorthand = shorthandValve.exec(product);
+  const valve = shorthand ? `${shorthand[1][0].toUpperCase()}${shorthand[1].slice(1).toLowerCase()} valve` : product;
+  const details = specs.map((spec) => spec
+    .replace(/^CL\s+(\d+)$/i, "Class $1")
+    .replace(/^FLG-RF$/i, "Raised-face flanged ends (FLG-RF)")
+    .replace(/^(API\s+\d[\w -]*(?:\/[^,]+)?)$/i, (value) => /^API\s+TRIM/i.test(value) ? value : `Standards: ${value}`)
+    .replace(/^(API\s+TRIM\s+\S.*)$/i, "Trim: $1"));
+  return [size ? `${valve}, NPS ${size[1]}` : valve, ...details].join("; ");
+}
+
+function escape(value: string): string {
+  return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
+}
+
+function formatDeliveryDate(date: Date | null | undefined): string | null {
+  return date && Number.isFinite(date.valueOf())
+    ? date.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" })
+    : null;
+}
+
+function emailHtml(paragraphs: string[], rows: Array<{ lineNo: number; specification: string; quantity: string }>, terms: string[], requests: string[], reply: string): string {
+  const paragraphsHtml = (values: string[]) => values.map((value) => `<p>${escape(value)}</p>`).join("");
+  const cellStyle = "padding:8px;text-align:left;vertical-align:top;border-bottom:1px solid #cfd6dc";
+  const table = rows.length
+    ? `<table style="width:100%;border-collapse:collapse"><thead><tr>${["Line", "Product and specification", "Quantity"].map((title) => `<th scope="col" style="${cellStyle};background:#f2f5f7">${title}</th>`).join("")}</tr></thead><tbody>${rows.map((row) => `<tr><td style="${cellStyle}">${row.lineNo}</td><td style="${cellStyle}">${escape(row.specification)}</td><td style="${cellStyle}">${escape(row.quantity)}</td></tr>`).join("")}</tbody></table>`
+    : "";
+  return `<div style="max-width:720px;font-family:Arial,sans-serif;font-size:15px;line-height:1.5;color:#202832">${paragraphsHtml(paragraphs)}${table}${paragraphsHtml(terms)}${requests.length ? `<p>Please include:</p><ul>${requests.map((request) => `<li>${escape(request)}</li>`).join("")}</ul>` : ""}${paragraphsHtml([reply])}<p>Kind regards,<br>Procurement</p></div>`;
+}
+
+export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: string; html: string } {
+  const reference = plain(input.enquiryPublicRef);
+
+  const rows = input.lines.map((line) => ({
+    lineNo: line.lineNo,
+    specification: formatRfqSpecification(line.description),
+    quantity: `${line.quantity} ${plain(line.unit)}`.trimEnd(),
+  }));
+  const deliveryLocation = known(input.deliveryLocation);
+  const deliveryDate = formatDeliveryDate(input.deliveryDate);
+  const presentation = input.presentation;
+  const deliveryEmphasis = deliveryDate ?? (deliveryLocation && deliveryLocation.length <= 40 ? deliveryLocation : null);
+  const emphasis = rows.length && presentation?.subjectEmphasis === "DELIVERY" && deliveryEmphasis
+    ? `: delivery ${deliveryEmphasis}`
+    : rows.length > 1 && presentation?.subjectEmphasis === "LINE_COUNT" ? `: ${rows.length} items` : "";
+  const subject = `${input.amendment ? "Amended RFQ" : "RFQ"} ${reference}${emphasis} [ARGUS-RFQ:${plain(input.correlationToken)}]`;
+  const currency = known(input.requestedCurrency)?.toUpperCase();
+  const requestedCurrency = currency && /^[A-Z]{3}$/.test(currency) ? currency : null;
+  const removed = input.removedLineNos?.length
+    ? `No longer required: ${input.removedLineNos.length === 1 ? "line" : "lines"} ${input.removedLineNos.join(", ")}.`
+    : null;
+
+  const salutation = greeting(input.supplierName);
+  const intro = input.amendment
+    ? rows.length ? `Please update your quotation for RFQ ${reference} to reflect the changes below.`
+      : `Please note this change to RFQ ${reference}.`
+    : presentation?.introduction === "FORMAL"
+      ? `Please provide a quotation for the ${rows.length === 1 ? "item" : "items"} below (RFQ ${reference}).`
+      : presentation?.introduction === "DELIVERY_FOCUSED" && (deliveryDate || deliveryLocation)
+        ? `Could you quote the ${rows.length === 1 ? "item" : "items"} below and confirm delivery availability for RFQ ${reference}?`
+        : `Could you quote the ${rows.length === 1 ? "item" : "items"} below for RFQ ${reference}?`;
+  const terms = rows.length ? [
+    deliveryLocation ? `Delivery destination: ${deliveryLocation}` : "Delivery location is to be confirmed. Please quote supply only and state the collection point.",
+    deliveryDate ? `Required delivery date: ${deliveryDate}` : null,
+    requestedCurrency ? `Requested quote currency: ${requestedCurrency}` : null,
+  ].filter((value): value is string => value !== null) : [];
+  const requests = rows.length ? [
+    deliveryLocation
+      ? `Unit price ${requestedCurrency ? `in ${requestedCurrency}` : "and currency"}, with freight listed separately, quantity available, and standard lead time.`
+      : `Unit price ${requestedCurrency ? `in ${requestedCurrency}` : "and currency"}, quantity available, and standard lead time.`,
+    "Quote validity, minimum order or pack size if applicable, and any deviations from the specification.",
+    ...optionalQuestions(input),
+  ] : [];
+  const reply = rows.length
+    ? `Please reply to this email with the line ${rows.length === 1 ? "number" : "numbers"} and let us know if you cannot supply an item.`
+    : "Please reply to confirm the change.";
+  const textItems = rows.length ? ["Items to quote", ...rows.map((row) =>
+    `Line ${row.lineNo} | ${row.specification} | Qty ${row.quantity}`)].join("\n") : null;
+  const requestText = requests.length ? ["Please include:", ...requests.map((request) => "- " + request)].join("\n") : null;
+
+  return {
+    subject,
+    body: [salutation, intro, textItems, removed, terms.length ? terms.join("\n") : null, requestText, reply, "Kind regards,\nProcurement"]
+      .filter(Boolean).join("\n\n"),
+    html: emailHtml([salutation, intro], rows, [...(removed ? [removed] : []), ...terms], requests, reply),
+  };
+}
