@@ -565,7 +565,7 @@ export default async function EnquiryDetailPage({
 
                   <p className="text-[11px] text-muted">
 
-                    Line {item.lineNo} ┬╖ {flags.join(", ").replaceAll("_", " ")}
+                    Line {item.lineNo} · {flags.join(", ").replaceAll("_", " ")}
 
                   </p>
 
@@ -754,7 +754,7 @@ export default async function EnquiryDetailPage({
 
                       <td key={key} title={entry.attributes[key]?.evidence} className="px-2 py-2">
 
-                        {entry.attributes[key]?.value ?? "ΓÇö"}
+                        {entry.attributes[key]?.value ?? "—"}
 
                       </td>
 
@@ -866,7 +866,7 @@ export default async function EnquiryDetailPage({
 
                         }) || "No further specification recorded"}
 
-                        {item.sourceRef ? ` ┬╖ from ${item.sourceRef}` : ""}
+                        {item.sourceRef ? ` · from ${item.sourceRef}` : ""}
 
                       </p>
 
@@ -877,27 +877,27 @@ export default async function EnquiryDetailPage({
                           <p>Quantity reading: {row.quantityMethod.replaceAll("_", " ")}</p>
                           <ul className="mt-1 space-y-1">
                             {Object.entries(row.fields).map(([field, cell]) => (
-                              <li key={field}>{field} ┬╖ {cell.address}{cell.mergedFrom ? ` (merged from ${cell.mergedFrom})` : ""}
-                                {" ┬╖ "}{cell.value == null ? "empty" : String(cell.value)}{cell.formula ? ` ┬╖ =${cell.formula}` : ""}
+                              <li key={field}>{field} · {cell.address}{cell.mergedFrom ? ` (merged from ${cell.mergedFrom})` : ""}
+                                {" · "}{cell.value == null ? "empty" : String(cell.value)}{cell.formula ? ` · =${cell.formula}` : ""}
                               </li>
                             ))}
                             {Object.entries(row.otherFields ?? {}).filter(([, cell]) => cell.value != null || cell.formula).map(([header, cell]) => (
-                              <li key={header}>{header} ┬╖ {cell.address} ┬╖ {cell.value == null ? "empty" : String(cell.value)}
-                                {cell.formula ? ` ┬╖ =${cell.formula}` : ""}
+                              <li key={header}>{header} · {cell.address} · {cell.value == null ? "empty" : String(cell.value)}
+                                {cell.formula ? ` · =${cell.formula}` : ""}
                               </li>
                             ))}
                             {row.components.map((input) => (
-                              <li key={input.address}>{input.header} ┬╖ {input.address} ┬╖ {String(input.cell?.value ?? "empty")}</li>
+                              <li key={input.address}>{input.header} · {input.address} · {String(input.cell?.value ?? "empty")}</li>
                             ))}
                             {proof.technicalEvidence?.map((entry, index) => (
-                              <li key={index}>{entry.field} ┬╖ {entry.filename}, page {entry.page} ┬╖ {entry.section} ┬╖ {entry.quote} ({entry.decision})</li>
+                              <li key={index}>{entry.field} · {entry.filename}, page {entry.page} · {entry.section} · {entry.quote} ({entry.decision})</li>
                             ))}
                             {proof.technicalCandidates?.map((entry, index) => (
                               <li key={`candidate-${index}`}>
-                                Applicability unverified ┬╖ {entry.documentNumber ?? entry.filename}
+                                Applicability unverified · {entry.documentNumber ?? entry.filename}
                                 {entry.revision ? ` rev. ${entry.revision}` : ""}, page {entry.page}
-                                {entry.section ? ` ┬╖ ${entry.section}` : ""}
-                                {entry.tableRow ? ` ┬╖ table row ${entry.tableRow}` : ""} ┬╖ {entry.excerpt}
+                                {entry.section ? ` · ${entry.section}` : ""}
+                                {entry.tableRow ? ` · table row ${entry.tableRow}` : ""} · {entry.excerpt}
                               </li>
                             ))}
                           </ul>
@@ -949,7 +949,7 @@ export default async function EnquiryDetailPage({
 
                           <p className="text-[10px] font-medium uppercase tracking-wide text-muted">
 
-                            {industrial.category} specification ┬╖{" "}
+                            {industrial.category} specification ·{" "}
 
                             {industrial.source === "MANUAL"
 
@@ -961,11 +961,11 @@ export default async function EnquiryDetailPage({
 
                                 : item.specSource === "MANUAL"
 
-                                  ? "corrected ΓÇö confirm before sourcing"
+                                  ? "corrected — confirm before sourcing"
 
-                                  : "extracted ΓÇö confirm before sourcing"}
+                                  : "extracted — confirm before sourcing"}
 
-                            {item.specConfirmedAt ? ` ┬╖ ${formatDate(item.specConfirmedAt, tz)}` : ""}
+                            {item.specConfirmedAt ? ` · ${formatDate(item.specConfirmedAt, tz)}` : ""}
 
                           </p>
 
@@ -1067,7 +1067,7 @@ export default async function EnquiryDetailPage({
                   {lineReadiness.status === "NEEDS_REVIEW" ? (
                     <div className="border-t border-warn/20 bg-warn/5 px-4 py-3 text-xs text-ink">
                       <p className="font-medium">Source review needed</p>
-                      <ul className="mt-1">{lineReadiness.reasons.map((reason) => <li key={reason}>{reason.replaceAll("_", " ").replace(":", " ┬╖ ")}</li>)}</ul>
+                      <ul className="mt-1">{lineReadiness.reasons.map((reason) => <li key={reason}>{reason.replaceAll("_", " ").replace(":", " · ")}</li>)}</ul>
                     </div>
                   ) : null}
                   {missing.length > 0 ? (
@@ -1251,7 +1251,7 @@ export default async function EnquiryDetailPage({
 
                           <p className="mt-1 text-[11px] text-muted">
 
-                            Only what the customer or supplier stated is stored. Leave a field blank when it is unknown ΓÇö it is never guessed.
+                            Only what the customer or supplier stated is stored. Leave a field blank when it is unknown — it is never guessed.
 
                           </p>
 
@@ -1367,7 +1367,7 @@ export default async function EnquiryDetailPage({
           <ul className="mt-2 space-y-2">
             {procurementContext.procurement.roles.map((entry) => (
               <li key={entry.sourceDocumentId}>
-                <strong>{entry.filename}</strong> ┬╖ {entry.role.toLowerCase().replaceAll("_", " ")} ({Math.round(entry.confidence * 100)}%)
+                <strong>{entry.filename}</strong> · {entry.role.toLowerCase().replaceAll("_", " ")} ({Math.round(entry.confidence * 100)}%)
                 <p>{entry.rationale}</p>
               </li>
             ))}
@@ -1409,7 +1409,7 @@ export default async function EnquiryDetailPage({
 
                 <p className="mt-2 text-[11px] text-muted">
 
-                  {enquiry.channel} ┬╖ {formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
+                  {enquiry.channel} · {formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
 
                 </p>
 
@@ -1423,7 +1423,7 @@ export default async function EnquiryDetailPage({
 
                   {CLASSIFICATIONS[enquiry.classification as keyof typeof CLASSIFICATIONS] ?? enquiry.classification}
 
-                  {enquiry.classificationConfidence ? ` ┬╖ ${Math.round(enquiry.classificationConfidence * 100)}% confidence` : ""}
+                  {enquiry.classificationConfidence ? ` · ${Math.round(enquiry.classificationConfidence * 100)}% confidence` : ""}
 
                 </p>
 
@@ -1543,7 +1543,7 @@ export default async function EnquiryDetailPage({
 
                 <dt className="text-muted">Phone</dt>
 
-                <dd className="text-right text-ink">{enquiry.customerPhone ?? "ΓÇö"}</dd>
+                <dd className="text-right text-ink">{enquiry.customerPhone ?? "—"}</dd>
 
               </div>
 
@@ -1551,7 +1551,7 @@ export default async function EnquiryDetailPage({
 
                 <dt className="text-muted">Email</dt>
 
-                <dd className="text-right break-all text-ink">{enquiry.customerEmail ?? "ΓÇö"}</dd>
+                <dd className="text-right break-all text-ink">{enquiry.customerEmail ?? "—"}</dd>
 
               </div>
 
@@ -1588,7 +1588,7 @@ export default async function EnquiryDetailPage({
 
                     {formatDateTime(enquiry.responseDeadline, tz)}
 
-                    {enquiry.responseDeadline.getTime() < Date.now() ? " ┬╖ passed" : ""}
+                    {enquiry.responseDeadline.getTime() < Date.now() ? " · passed" : ""}
 
                   </dd>
 
@@ -1678,17 +1678,17 @@ export default async function EnquiryDetailPage({
                 </p>
                 <div className="mt-3 grid gap-3 text-xs sm:grid-cols-2">
                   <div className="rounded-lg border border-line bg-surface2 p-3">
-                    <p className="text-muted">Previous draft (v{offerPreview.previous.version} ┬╖ {offerPreview.previous.status.toLowerCase()})</p>
-                    <p className="mt-1 text-ink">Recommended total: {offerPreview.previous.standardTotal == null ? "ΓÇö" : `AED ${offerPreview.previous.standardTotal.toFixed(2)}`}</p>
-                    <p className="text-ink">Fastest total: {offerPreview.previous.fasterTotal == null ? "ΓÇö" : `AED ${offerPreview.previous.fasterTotal.toFixed(2)}`}</p>
+                    <p className="text-muted">Previous draft (v{offerPreview.previous.version} · {offerPreview.previous.status.toLowerCase()})</p>
+                    <p className="mt-1 text-ink">Recommended total: {offerPreview.previous.standardTotal == null ? "—" : `AED ${offerPreview.previous.standardTotal.toFixed(2)}`}</p>
+                    <p className="text-ink">Fastest total: {offerPreview.previous.fasterTotal == null ? "—" : `AED ${offerPreview.previous.fasterTotal.toFixed(2)}`}</p>
                   </div>
                   <div className="rounded-lg border border-accent/40 bg-surface2 p-3">
                     <p className="text-muted">New draft preview</p>
-                    <p className="mt-1 font-medium text-ink">Recommended total: {offerPreview.preview.standardTotal == null ? "ΓÇö" : `AED ${offerPreview.preview.standardTotal.toFixed(2)}`}</p>
-                    <p className="text-ink">Fastest total: {offerPreview.preview.fasterTotal == null ? "ΓÇö" : `AED ${offerPreview.preview.fasterTotal.toFixed(2)}`}</p>
+                    <p className="mt-1 font-medium text-ink">Recommended total: {offerPreview.preview.standardTotal == null ? "—" : `AED ${offerPreview.preview.standardTotal.toFixed(2)}`}</p>
+                    <p className="text-ink">Fastest total: {offerPreview.preview.fasterTotal == null ? "—" : `AED ${offerPreview.preview.fasterTotal.toFixed(2)}`}</p>
                     <p className="mt-1 text-soft">
-                      Delivery: {offerPreview.preview.fasterDeadline ?? "ΓÇö"}
-                      {offerPreview.preview.fasterDeadline ? ` ┬╖ Faster ${offerPreview.preview.fasterDeadline}` : ""}
+                      Delivery: {offerPreview.preview.fasterDeadline ?? "—"}
+                      {offerPreview.preview.fasterDeadline ? ` · Faster ${offerPreview.preview.fasterDeadline}` : ""}
                     </p>
                   </div>
                 </div>
@@ -1777,17 +1777,17 @@ export default async function EnquiryDetailPage({
 
                       {item.approvedOfferId ? <Badge tone="ok">Supplier approved</Badge> : null}
                       {automatic?.label === "No qualifying suppliers" && !publicLeads.length && providerOutcome ? (
-                        <span className="text-xs text-soft">Search incomplete: {providerOutcome}. Try the search again or review a known supplierΓÇÖs official site.</span>
+                        <span className="text-xs text-soft">Search incomplete: {providerOutcome}. Try the search again or review a known supplier’s official site.</span>
                       ) : null}
                       {automatic?.label === "No qualifying suppliers" && !publicLeads.length && !providerOutcome ? (
-                        <span className="text-xs text-soft">No leads met the RFQ checks. Try a broader search or supply a known supplierΓÇÖs catalogue.</span>
+                        <span className="text-xs text-soft">No leads met the RFQ checks. Try a broader search or supply a known supplier’s catalogue.</span>
                       ) : null}
                       {publicLeads.length ? (
                         <details className="w-full text-xs text-soft">
                           <summary className="cursor-pointer">Public leads to verify (not eligible for automatic RFQ)</summary>
                           <p>Published evidence does not confirm every required dimension, project specification, or exact availability.</p>
                           <ul className="list-disc pl-5">
-                            {publicLeads.map((lead) => <li key={lead.url}><a href={lead.url} target="_blank" rel="noreferrer" className="underline">{lead.name}</a>{lead.contactUrl ? <> ┬╖ <a href={lead.contactUrl} target="_blank" rel="noreferrer" className="underline">Official contact page</a></> : null} ┬╖ {lead.contactLabel}{lead.missingCompoundSize ? " (run and branch sizes need confirmation)" : null}</li>)}
+                            {publicLeads.map((lead) => <li key={lead.url}><a href={lead.url} target="_blank" rel="noreferrer" className="underline">{lead.name}</a>{lead.contactUrl ? <> · <a href={lead.contactUrl} target="_blank" rel="noreferrer" className="underline">Official contact page</a></> : null} · {lead.contactLabel}{lead.missingCompoundSize ? " (run and branch sizes need confirmation)" : null}</li>)}
                           </ul>
                         </details>
                       ) : null}
@@ -1802,7 +1802,7 @@ export default async function EnquiryDetailPage({
 
                         {canViewCosts && savedOffer.unitPrice != null
 
-                          ? ` ┬╖ ${formatMoney(savedOffer.unitPrice, savedOffer.currency ?? "AED")} per ${item.unit}`
+                          ? ` · ${formatMoney(savedOffer.unitPrice, savedOffer.currency ?? "AED")} per ${item.unit}`
 
                           : ""}
 
@@ -1824,7 +1824,7 @@ export default async function EnquiryDetailPage({
 
                         <p className="text-xs text-soft">
 
-                          {offers.length} supplier option{offers.length === 1 ? "" : "s"} found ┬╖{" "}
+                          {offers.length} supplier option{offers.length === 1 ? "" : "s"} found ·{" "}
 
                           {eligible.length} eligible
 
@@ -1832,7 +1832,7 @@ export default async function EnquiryDetailPage({
 
                             <>
 
-                              {" "}┬╖ best eligible total{" "}
+                              {" "}· best eligible total{" "}
 
                               <span className="font-medium tabular text-ink">
 
@@ -1925,7 +1925,7 @@ export default async function EnquiryDetailPage({
 
                         <p className="text-[11px] text-muted">
 
-                          Version {quotation.version} ┬╖ {formatMoney(quotation.total, quotation.currency)} ┬╖{" "}
+                          Version {quotation.version} · {formatMoney(quotation.total, quotation.currency)} ·{" "}
 
                           {quotation.status.replaceAll("_", " ").toLowerCase()}
 
@@ -1995,7 +1995,7 @@ export default async function EnquiryDetailPage({
                   {priceReplyDrafts.map((draft) => (
                     <li key={draft.id} className="rounded-card border border-line p-3">
                       <p className="text-[11px] font-medium text-ink">
-                        {draft.status.replaceAll("_", " ")} ┬╖ {draft.message.channel.toLowerCase()} ┬╖ {draft.product.sku}
+                        {draft.status.replaceAll("_", " ")} · {draft.message.channel.toLowerCase()} · {draft.product.sku}
                       </p>
                       <pre className="mt-2 whitespace-pre-wrap break-words rounded-control bg-bg p-2 font-sans text-xs text-soft">{draft.body}</pre>
                       {draft.lastDetail ? <p className="mt-1 text-[11px] text-soft">{draft.lastDetail}</p> : null}
@@ -2107,7 +2107,7 @@ export default async function EnquiryDetailPage({
 
                   <p className="flex items-center gap-1.5 text-[11px] text-muted">
 
-                    <MessageSquare size={11} aria-hidden /> {message.channel.toLowerCase()} ┬╖ {timeAgo(message.receivedAt, tz)}
+                    <MessageSquare size={11} aria-hidden /> {message.channel.toLowerCase()} · {timeAgo(message.receivedAt, tz)}
 
                   </p>
 
