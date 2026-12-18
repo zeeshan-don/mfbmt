@@ -457,3 +457,39 @@ export function a333PipeNominalSizeMatches(description: string, material: string
   const a = size(expected), b = size(offered);
   return a != null && b != null && Math.abs(a - b) <= 0.1;
 }
+
+
+/** A350 suffixes are comparable only when the ASTM material family is anchored. */
+export function a350Grade(value: string | null | undefined, allowBareGrade = false): string | null {
+  const text = value?.trim() ?? "";
+  const anchored = text.match(/^(?:(?:ASTM|ASME)\s+)?S?A\s*350[\s.-]*(?:GR(?:ADE)?[.\s-]*)?LF\s*([123])\s*(?:CL(?:ASS)?[.\s-]*([12]))?$/i);
+  const bare = allowBareGrade ? text.match(/^(?:GR(?:ADE)?[.\s-]*)?LF\s*([123])\s*(?:CL(?:ASS)?[.\s-]*([12]))?$/i) : null;
+  const m = anchored ?? bare;
+  return m ? "LF" + m[1] + (m[2] ? " CL" + m[2] : "") : null;
+}
+
+export function a350GradeEvidence(expected: string, material: string | null | undefined, grade: string | null | undefined, standard: string | null | undefined, description: string): "MATCH" | "MISMATCH" | "UNCONFIRMED" {
+  const anchor = /\bS?A\s*350(?=\b|LF|GR)/i.test([material, standard, description].join(" "));
+  const explicit = a350Grade(grade, anchor) ?? a350Grade(material) ?? a350Grade(standard);
+  const grades = new Set([...description.matchAll(/\bS?A\s*350[\s.-]*(?:GR(?:ADE)?[.\s-]*)?LF\s*([123])\s*(?:CL(?:ASS)?[.\s-]*([12]))?(?!\d)/gi)]
+    .map((m) => "LF" + m[1] + (m[2] ? " CL" + m[2] : "")));
+  const compare = (value: string) => value === expected ? "MATCH" :
+    expected.startsWith(value + " ") ? "UNCONFIRMED" : "MISMATCH";
+  if (explicit && compare(explicit) === "MISMATCH") return grades.has(expected) ? "UNCONFIRMED" : "MISMATCH";
+  if (grades.size > 1) return "UNCONFIRMED";
+  if (explicit && compare(explicit) === "MATCH") {
+    return grades.size && compare([...grades][0]) === "MISMATCH" ? "UNCONFIRMED" : "MATCH";
+  }
+  return grades.size === 1 ? compare([...grades][0]) : "UNCONFIRMED";
+}
+
+
+/** JS is an explicit project modifier, not a synonym for ordinary weld neck. */
+export function jsFlangeModifierNeedsConfirmation(request: string, offered: string): boolean {
+  const flange = /\b(?:FLG|FLANGES?)\b/i;
+  const variant = /\bJS[\s/-]+(?:(?:WN|WELD[\s-]+NECK)[\s/-]+)?(?:FLG|FLANGES?)\b|\b(?:FLG|FLANGES?)(?:[\s/-]+(?:WN|WELD[\s-]+NECK))?[\s/-]+JS\b/i;
+  const explicitRequirement = flange.test(request) && (variant.test(request) || /\/JS(?=$|[\s,;.)])/i.test(request));
+  if (!explicitRequirement) return false;
+  const technicalSuffix = /\b(?:B16\.\d+|SAMSS[\s-]*\d+)\s*\/\s*JS(?=$|[\s,;.)])/i;
+  return !(variant.test(offered) || (flange.test(offered) && technicalSuffix.test(offered)));
+}

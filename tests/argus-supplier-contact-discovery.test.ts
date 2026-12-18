@@ -6,7 +6,7 @@ const fakeDb = vi.hoisted(() => ({
 }));
 vi.mock("../src/lib/db", () => ({ db: fakeDb }));
 
-import { buildSearchQueries, buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, a333Grade, a333GradeEvidence, a333PipeNominalSizeMatches, gateValveNominalSizeMatches, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
+import { buildSearchQueries, buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, a333Grade, a333GradeEvidence, a333PipeNominalSizeMatches, a350Grade, a350GradeEvidence, jsFlangeModifierNeedsConfirmation, flangeNominalSizeEvidence, gateValveNominalSizeMatches, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
 import { extractPublicContacts, normalizeSupplierEmail } from "../src/lib/sourcing/contacts";
 import { enrichWithPageEvidence, matchSupplierListing, selectSupplierEvidenceTargets } from "../src/lib/sourcing/engine";
 import { setPublicPageFetcherForTests } from "../src/lib/sourcing/pages";
@@ -181,6 +181,34 @@ describe("quick supplier evidence", () => {
     expect(a333PipeNominalSizeMatches("PIPE ASTM A333-6", "A333", "6", "152.4 mm", "ASME B36.10M")).toBe(false);
     expect(a333PipeNominalSizeMatches("PIPE ASTM A333-6", "A333", "6", "6 inch")).toBe(false);
     expect(a333PipeNominalSizeMatches("PIPE ASTM A106", "A106", "6", "6 inch")).toBe(false);
+  });
+
+  it("recognizes exact LF2 Class 1 flanges while preserving wrong or ambiguous cases", () => {
+    const wanted = "BLD FLG, CL 150, RF, ASME B16.5/SAMSS-011, A350-GR.LF2 CL1";
+    const source = "Manufacturer catalogue: ASTM A350 LF2 Class 1, ASME B16.5 Class 150 3 inch raised face blind flange";
+    expect(a350Grade("A350-GR.LF2CL1")).toBe("LF2 CL1");
+    expect(a350Grade("LF2 Class 1")).toBeNull();
+    expect(a350GradeEvidence("LF2 CL1", "Carbon Steel", "LF2 Class 1", null, source)).toBe("MATCH");
+    expect(a350GradeEvidence("LF2 CL1", "Carbon Steel", null, null, source.replace("LF2 Class 1", "LF2 Class 2"))).toBe("MISMATCH");
+    expect(a350GradeEvidence("LF2 CL1", "Carbon Steel", null, null, source.replace("LF2 Class 1", "LF3 Class 1"))).toBe("MISMATCH");
+    expect(a350GradeEvidence("LF2 CL1", "Carbon Steel", null, null, source.replace("LF2 Class 1", "LF2"))).toBe("UNCONFIRMED");
+    expect(a350GradeEvidence("LF2 CL1", "Carbon Steel", "LF2 Class 1", null, source + " and ASTM A350 LF2 Class 2")).toBe("UNCONFIRMED");
+    expect(flangeNominalSizeEvidence(wanted, "3", "3 inch", source)).toBe("EXACT");
+    expect(flangeNominalSizeEvidence(wanted, "3", "4 inch", source.replace("3 inch", "4 inch"))).toBe("MISMATCH");
+    expect(flangeNominalSizeEvidence(wanted, "3", "2 inch", source.replace("3 inch", "2 to 4 inches"))).toBe("RANGE");
+    expect(conflictingFlangeEvidence(wanted, source.replace("raised face", "RTJ"))).toMatch(/facing/);
+    expect(conflictingFlangeEvidence(wanted, source.replace("Class 150", "Class 300"))).toMatch(/pressure class/);
+  });
+
+  it("holds explicit JS flange requirements for review without inferring a meaning", () => {
+    const requested = "JS FLG WN RF 4 inch A350 LF2 ASME B16.5 / SAMSS-011/JS";
+    const ordinary = "Weld neck flange 4 inch RF ASTM A350 LF2 ASME B16.5";
+    expect(jsFlangeModifierNeedsConfirmation(requested, ordinary)).toBe(true);
+    expect(jsFlangeModifierNeedsConfirmation(requested, ordinary + " with jackscrews")).toBe(true);
+    expect(jsFlangeModifierNeedsConfirmation(requested, "JS file supports the catalogue: " + ordinary)).toBe(true);
+    expect(jsFlangeModifierNeedsConfirmation(requested, "JS weld neck flange 4 inch RF A350 LF2")).toBe(false);
+    expect(jsFlangeModifierNeedsConfirmation(requested, ordinary + " SAMSS-011/JS")).toBe(false);
+    expect(jsFlangeModifierNeedsConfirmation(ordinary, ordinary)).toBe(false);
   });
 
   it("rejects cached success from a cross-domain product redirect", async () => {

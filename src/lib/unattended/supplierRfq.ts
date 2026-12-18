@@ -1,4 +1,5 @@
 import type { RfqOptionalQuestion, RfqPresentation } from "./rfqPresentation";
+import { formatRfqQuantity, hasUnambiguousRfqNominalContext, isBareRfqNominalSize, labelRfqNominalSizes } from "./rfqSpecs";
 
 export type SupplierRfq = {
   supplierName?: string | null;
@@ -6,7 +7,7 @@ export type SupplierRfq = {
   deliveryLocation?: string | null;
   deliveryDate?: Date | null;
   requestedCurrency?: string | null;
-  lines: ReadonlyArray<{ lineNo: number; description: string; quantity: number; unit: string }>;
+  lines: ReadonlyArray<{ lineNo: number; description: string; quantity: number; unit: string; exactRequestedQuantity?: number }>;
   correlationToken: string;
   amendment: boolean;
   removedLineNos?: readonly number[];
@@ -71,12 +72,14 @@ const nominalSize = /\s*\(Size\s+(\d+(?:(?:[./-]| )\d+)*)\)$/i;
 
 export function formatRfqSpecification(description: string): string {
   const cleaned = plain(description);
-  if (!nominalValve.test(cleaned)) return cleaned;
+  if (!nominalValve.test(cleaned)) return labelRfqNominalSizes(cleaned);
 
   // Keep the original designation where it carries meaning. Only expand
   // well-known abbreviations in this valve family; no catalog enrichment.
-  const size = nominalSize.exec(cleaned);
-  const [product, ...specs] = (size ? cleaned.slice(0, size.index) : cleaned).split(/\s*,\s*/);
+  const sizeField = nominalSize.exec(cleaned);
+  const size = sizeField && hasUnambiguousRfqNominalContext(cleaned) && isBareRfqNominalSize(sizeField[1])
+    ? sizeField : null;
+  const [product, ...specs] = (size ? cleaned.slice(0, size.index) : labelRfqNominalSizes(cleaned)).split(/\s*,\s*/);
   const shorthand = shorthandValve.exec(product);
   const valve = shorthand ? `${shorthand[1][0].toUpperCase()}${shorthand[1].slice(1).toLowerCase()} valve` : product;
   const details = specs.map((spec) => spec
@@ -112,7 +115,7 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
   const rows = input.lines.map((line) => ({
     lineNo: line.lineNo,
     specification: formatRfqSpecification(line.description),
-    quantity: `${line.quantity} ${plain(line.unit)}`.trimEnd(),
+    quantity: `${formatRfqQuantity(line.quantity, line.exactRequestedQuantity)} ${plain(line.unit)}`.trimEnd(),
   }));
   const deliveryLocation = known(input.deliveryLocation);
   const deliveryDate = formatDeliveryDate(input.deliveryDate);

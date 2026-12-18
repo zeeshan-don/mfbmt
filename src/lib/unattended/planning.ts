@@ -690,7 +690,7 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
       deliveryDate: enquiry.deliveryDate,
       requestedCurrency: explicitSupplierQuoteCurrency(enquiry.rawText),
       presentation,
-      lines: lineItems.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit })),
+      lines: lineItems.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined })),
       correlationToken: thread.correlationToken,
       amendment: false,
     });
@@ -926,7 +926,7 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
       deliveryDate: enquiry.deliveryDate,
       requestedCurrency: explicitSupplierQuoteCurrency(enquiry.rawText),
       presentation,
-      lines: change.added.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit })),
+      lines: change.added.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined })),
       removedLineNos: change.removed.map((line) => line.lineNo),
       correlationToken: thread.correlationToken,
       amendment,

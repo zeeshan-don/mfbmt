@@ -1,5 +1,5 @@
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
-import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, a333Grade, a333GradeEvidence, a333PipeNominalSizeMatches, gateValveNominalSizeMatches, flangeNominalSizeEvidence, normalizeA352Grade, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
+import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, a333Grade, a333GradeEvidence, a333PipeNominalSizeMatches, a350Grade, a350GradeEvidence, gateValveNominalSizeMatches, jsFlangeModifierNeedsConfirmation, flangeNominalSizeEvidence, normalizeA352Grade, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { db } from "../db";
 import { getTenantId } from "../tenant";
 import { writeAudit } from "../audit";
@@ -101,7 +101,7 @@ async function offeredSpecMismatch(
   const roles = compareSupplierSpecificationRoles(item, offered, capabilityText);
   const offeredMaterial = normalizeMaterial(offered.material ?? null);
   const requestedMaterial = normalizeMaterial(item.material ?? null);
-  const materialCode = (value: string | null | undefined) => (value && normalizeA352Grade(value) && /A[\s-]*352/i.test(value)) ? "352" : value?.trim().match(/^(?:ASTM\s+|ASME\s+)?S?A[\s-]*(105|106|234|333|350|352|420|516|694|860)$/i)?.[1];
+  const materialCode = (value: string | null | undefined) => a350Grade(value) ? "350" : (value && normalizeA352Grade(value) && /A[\s-]*352/i.test(value)) ? "352" : value?.trim().match(/^(?:ASTM\s+|ASME\s+)?S?A[\s-]*(105|106|234|333|350|352|420|516|694|860)$/i)?.[1];
   const offeredCode = materialCode(offered.material);
   const sameBareMaterialCode = Boolean(offeredCode && offeredCode === materialCode(item.material));
   if (offered.material && item.material && offeredMaterial !== requestedMaterial && !sameBareMaterialCode && !roles.compatibleMaterialFamily && !roles.materialUnconfirmed) {
@@ -134,14 +134,22 @@ async function offeredSpecMismatch(
   const pipeGradeEvidence = requestedA333Grade == null ? null :
     a333GradeEvidence(requestedA333Grade, offered.material, offered.grade, offered.standard, capabilityText);
   if (pipeGradeEvidence === "MISMATCH") return "Offered ASTM A333 grade differs from the requested grade.";
-  if (!requestedA352Grade && requestedA333Grade == null && offered.grade && item.grade && comparableGrade(offered.grade) !== comparableGrade(item.grade)) {
+  const requestedA350Grade = a350Grade(item.grade) ?? a350Grade(item.grade, /\bS?A\s*350\b/i.test(item.material ?? "")) ?? a350Grade(item.material);
+  const flangeGradeEvidence = requestedA350Grade == null ? null :
+    a350GradeEvidence(requestedA350Grade, offered.material, offered.grade, offered.standard, capabilityText);
+  if (flangeGradeEvidence === "MISMATCH") return "Offered ASTM A350 grade or class differs from the requested grade.";
+  if (!requestedA352Grade && requestedA333Grade == null && requestedA350Grade == null && offered.grade && item.grade && comparableGrade(offered.grade) !== comparableGrade(item.grade)) {
     return `Offered grade ${offered.grade} does not match requested ${item.grade}.`;
   }
   if (roles.materialMismatch) return "Offered material specification conflicts with the requested material specification.";
   if (roles.standardMismatch) return "Offered dimensional standard conflicts with the requested standard.";
-  if (flangeNominal === "RANGE" || (flangeNominal === "EXACT" && normalizeSize(offered.size) !== normalizeSize(item.size))) {
+  if (jsFlangeModifierNeedsConfirmation(item.description, capabilityText)) {
+    return "Catalogue lead; the requested JS flange modifier needs confirmation before outreach.";
+  }
+  if (flangeNominal === "RANGE") {
     return "Catalogue lead; confirm the exact flange grade, schedule and project requirements before outreach.";
   }
+  if (flangeGradeEvidence === "UNCONFIRMED") return "Catalogue lead; the requested ASTM A350 grade and class need confirmation before outreach.";
   if (pipeGradeEvidence === "UNCONFIRMED") return "Catalogue lead; the requested ASTM A333 grade needs confirmation before outreach.";
   if (gradeEvidence === "UNCONFIRMED") return "Catalogue lead; the requested ASTM A352 grade needs confirmation before outreach.";
   if (roles.dimensionUnconfirmed) return "Catalogue lead; the requested dimensional standard needs confirmation before outreach.";
