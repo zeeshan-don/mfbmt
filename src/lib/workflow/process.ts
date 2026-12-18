@@ -1,3 +1,4 @@
+import { governApplicationFailure } from "./applicationGovernor";
 import { db } from "../db";
 import { parseJson } from "../json";
 import { claimJob, completeJob, failJob, heartbeatJob, releaseExpiredJobs, LEASE_MS, type JobScope } from "./jobs";
@@ -438,37 +439,39 @@ export async function runNextJob(workerId: string, scope?: JobScope, excludeRese
         );
       }
     } else {
-      const failed = await failJob(job.id, workerId, result.message);
+      const failure = governApplicationFailure(job.type, result.message);
+      const failed = await failJob(job.id, workerId, failure.message, { stopRetry: !failure.retry });
       outcome = failed === "lost" ? "lost" : failed === "failed" ? "failed" : "retry";
       if (failed === "lost") console.warn(`[worker] lost the lease for job ${job.id}; failure was not recorded.`);
       if (outcome === "failed") {
         await recordProgress({
           state: PROGRESS_STATES.FAILED,
-          message: result.message,
+          message: failure.message,
           jobId: job.id,
           enquiryId,
-          detail: { type: job.type },
+          detail: { type: job.type, governorReason: failure.kind },
         });
         await runWithTenant({ organizationId: job.organizationId, source: "job" }, () =>
           import("../assistant/notify")
             .then(({ notifyAssistantJobWatchers }) =>
-              notifyAssistantJobWatchers({ jobId: job.id, status: "FAILED", message: result.message }),
+              notifyAssistantJobWatchers({ jobId: job.id, status: "FAILED", message: failure.message }),
             )
             .catch(() => 0),
         );
       }
     }
   } catch (error) {
-    const failed = await failJob(job.id, workerId, error instanceof Error ? error.message : "Unknown job error");
+    const failure = governApplicationFailure(job.type, error);
+    const failed = await failJob(job.id, workerId, failure.message, { stopRetry: !failure.retry });
     outcome = failed === "lost" ? "lost" : failed === "failed" ? "failed" : "retry";
     if (failed === "lost") console.warn(`[worker] lost the lease for job ${job.id} while handling an error.`);
     if (outcome === "failed") {
       await recordProgress({
         state: PROGRESS_STATES.FAILED,
-        message: error instanceof Error ? error.message : "The job failed.",
+        message: failure.message,
         jobId: job.id,
         enquiryId,
-        detail: { type: job.type },
+        detail: { type: job.type, governorReason: failure.kind },
       });
       await runWithTenant({ organizationId: job.organizationId, source: "job" }, () =>
         import("../assistant/notify")
@@ -476,7 +479,7 @@ export async function runNextJob(workerId: string, scope?: JobScope, excludeRese
             notifyAssistantJobWatchers({
               jobId: job.id,
               status: "FAILED",
-              message: error instanceof Error ? error.message : "The job failed.",
+              message: failure.message,
             }),
           )
           .catch(() => 0),

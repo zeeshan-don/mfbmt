@@ -1,3 +1,4 @@
+import { applicationJobRetryBlock, isApplicationDeliveryHold } from "./applicationGovernor";
 import { Prisma } from "@prisma/client";
 import { db } from "../db";
 import { rawDb } from "../db-base";
@@ -254,22 +255,24 @@ export async function completeJob(jobId: string, workerId: string, progress?: st
  * or a job already reclaimed by someone else) returns `"lost"` and mutates
  * nothing, so the new owner's state is preserved.
  */
-export async function failJob(jobId: string, workerId: string, error: string): Promise<"retry" | "failed" | "lost"> {
+export async function failJob(jobId: string, workerId: string, error: string, options: { stopRetry?: boolean } = {}): Promise<"retry" | "failed" | "lost"> {
+  const stopRetry = options.stopRetry === true;
+  const operatorProgress = isApplicationDeliveryHold(error) ? "Delivery unconfirmed - reconcile outbound record" : "Stopped - needs review";
   const rows = await rawDb.$queryRaw<Array<{ status: string }>>`
     UPDATE "BackgroundJob"
-       SET status = CASE WHEN attempts >= "maxAttempts" THEN 'FAILED' ELSE 'QUEUED' END,
+       SET status = CASE WHEN ${stopRetry} OR attempts >= "maxAttempts" THEN 'FAILED' ELSE 'QUEUED' END,
            "lastError" = ${error.slice(0, 900)},
            "runAfter" = CASE
-             WHEN attempts >= "maxAttempts" THEN "runAfter"
+             WHEN ${stopRetry} OR attempts >= "maxAttempts" THEN "runAfter"
              ELSE now() + make_interval(secs => LEAST(900, (20 * power(2, GREATEST(attempts - 1, 0)))::int))
            END,
            "lockedAt" = NULL,
            "lockedBy" = NULL,
            "leaseExpiresAt" = NULL,
            "heartbeatAt" = NULL,
-           "deadLetteredAt" = CASE WHEN attempts >= "maxAttempts" THEN now() ELSE NULL END,
+           "deadLetteredAt" = CASE WHEN ${stopRetry} OR attempts >= "maxAttempts" THEN now() ELSE NULL END,
            progress = CASE
-             WHEN attempts >= "maxAttempts" THEN 'Failed — needs manual retry'
+             WHEN ${stopRetry} OR attempts >= "maxAttempts" THEN 'Failed — needs manual retry'
              ELSE 'Will retry (attempt ' || (attempts + 1)::text || ')'
            END
      WHERE id = ${jobId}
@@ -315,8 +318,10 @@ export async function retryJob(jobId: string, actor: string) {
   if (job.status === JOB_STATUS.COMPLETED) throw new Error("This job already completed; there is nothing to retry.");
   if (job.status === JOB_STATUS.CANCELLED) throw new Error("This job was cancelled. Queue a new job instead.");
   if (job.status !== JOB_STATUS.FAILED) throw new Error("Only a failed job can be retried.");
+  const retryBlock = applicationJobRetryBlock(job.lastError);
+  if (retryBlock) throw new Error(retryBlock);
   const result = await db.backgroundJob.updateMany({
-    where: { id: jobId, organizationId, status: JOB_STATUS.FAILED },
+    where: { id: jobId, organizationId, status: JOB_STATUS.FAILED, lastError: job.lastError },
     data: {
       status: JOB_STATUS.QUEUED,
       attempts: 0,

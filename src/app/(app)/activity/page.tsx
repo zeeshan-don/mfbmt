@@ -1,3 +1,4 @@
+import { applicationJobRetryBlock } from "@/lib/workflow/applicationGovernor";
 import Link from "next/link";
 import { db } from "@/lib/db";
 import { requireUser } from "@/lib/auth";
@@ -142,7 +143,7 @@ export default async function ActivityPage() {
                     {job.status === "FAILED" && job.lastError ? (
                       <p className="mt-0.5 text-[11px] text-warn">{truncate(job.lastError, 120)}</p>
                     ) : null}
-                    {job.status === "FAILED" || job.status === "DEAD_LETTER" ? (
+                    {(job.status === "FAILED" || job.status === "DEAD_LETTER") && !applicationJobRetryBlock(job.lastError) ? (
                       <form action={retryJobAction} className="mt-1.5">
                         <input type="hidden" name="jobId" value={job.id} />
                         <Button size="sm">Retry this job</Button>
