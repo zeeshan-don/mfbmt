@@ -11,7 +11,7 @@ import { inventoryCoverage } from "../inventory/coverage";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
 import { matchProduct } from "../inventory/matching";
 import { parseFastenerSpecJson } from "../fasteners/spec";
-import { parseIndustrialSpecJson } from "../catalog/industrialSpec";
+import { parseIndustrialSpecJson, withoutPackageValveMetadata } from "../catalog/industrialSpec";
 import { normalizeGrade, normalizeMaterial, normalizeSize } from "../catalog/normalize";
 import { procurementUnit } from "../catalog/procurementUnits";
 import { sourcingNow, addDays } from "./clock";
@@ -314,7 +314,8 @@ async function discoverForLine(input: {
   const { item, now, policy, excludedIdentifiers } = input;
   const evidenceOut: Array<Record<string, unknown>> = [];
   const extracted = parseJson<{ secondarySize?: unknown; otherSpecs?: { secondarySize?: unknown } }>(item.extractedJson ?? "{}", {});
-  const industrial = parseIndustrialSpecJsonSafe(item.industrialSpecJson);
+  const persistedIndustrial = parseIndustrialSpecJsonSafe(item.industrialSpecJson);
+  const industrial = persistedIndustrial ? withoutPackageValveMetadata(persistedIndustrial, item.description) : null;
   const secondary = industrial?.attributes.secondarySize ?? extracted.otherSpecs?.secondarySize ?? extracted.secondarySize;
   const secondarySize = typeof secondary === "string" && secondary.trim() ? secondary.trim() : null;
   const primarySize = industrial?.attributes.size ?? item.size;

@@ -1,3 +1,4 @@
+import { expandWorkbookValvePrefix } from "../catalog/valveIntake";
 import { expandAbbreviations, sizeToMm } from "../catalog/normalize";
 import {
   FINISH_LABELS,
@@ -197,7 +198,7 @@ export function buildSearchQueries(item: QueryInput, limit = 4): string[] {
 /** Search phrases for unattended discovery. The broader catalogue query is
  * only for finding leads; the original request still governs qualification. */
 export function buildUnattendedSearchQueries(item: QueryInput, limit = 2): string[] {
-  const text = item.description.trim();
+  const text = expandWorkbookValvePrefix(item.description.trim());
   const families: Array<[RegExp, string]> = [
     [/\b(?:BLD|BLIND)\s+(?:FLG|FLANGE)\b/i, "blind flange"],
     [/\b(?:FLG\s+WN|WN\s+(?:FLG|FLANGE)|WELD\s+NECK\s+FLANGE)\b/i, "weld neck flange"],
@@ -207,7 +208,12 @@ export function buildUnattendedSearchQueries(item: QueryInput, limit = 2): strin
     [/\b(?:thread[\s-]*olet|threaded[\s-]+outlet)\b/i, "threadolet"],
     [/\b(?:weld[\s-]*olet|butt[\s-]*weld[\s-]+outlet)\b/i, "weldolet"],
     [/\b(?:RED|REDUCING|REDUCED)[\s-]+TEE\b/i, "reducing tee"],
+    [/\bdual plate wafer check valve\b/i, "dual plate wafer check valve"],
+    [/\blift flanged check valve\b/i, "lift flanged check valve"],
     [/\b(?:GATE[\s,-]+(?:VLV|VALVE)|(?:VLV|VALVE)[\s,-]+GATE)\b/i, "gate valve"],
+    [/\bglobe valve\b/i, "globe valve"],
+    [/\bball valve\b/i, "ball valve"],
+    [/\bcheck valve\b/i, "check valve"],
     [/\bEQ[\s-]+TEE\b/i, "equal tee"],
     [/\b(?:FLG|FLANGE)\b/i, "flange"],
     [/\b(?:seamless\s+pipe|pipe.*\bSMLS)\b/i, "seamless pipe"],
@@ -237,7 +243,7 @@ export function buildUnattendedSearchQueries(item: QueryInput, limit = 2): strin
 
 /** Align common customer abbreviations with the words on supplier pages. */
 export function normalizeIndustrialSearchEvidence(text: string): string {
-  return text
+  return expandWorkbookValvePrefix(text)
     .replace(/\bBLD\s+FLG\b/gi, "blind flange")
     .replace(/\b(?:FLG\s+WN|WN\s+FLG)\b/gi, "weld neck flange")
     .replace(/\b(?:SW\s+(?:FLG|FLANGE)|(?:FLG|FLANGE)\s+SW)\b/gi, "socket weld flange")

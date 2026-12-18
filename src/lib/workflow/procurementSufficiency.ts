@@ -6,6 +6,7 @@ import {
   normalizeField as normalizeFieldFromCatalog,
   resolveIndustrialCategory,
   schemaFor,
+  withoutPackageValveMetadata,
   type AttributeProvenance,
   type IndustrialAttributeInput,
   type IndustrialSpec,
@@ -64,8 +65,8 @@ function normalizeEvidence(evidence: PackageEvidenceInput[]): Array<{ source: st
   );
 }
 
-function isLineOnlyPressure(key: string): boolean {
-  return key === "pressureClass" || key === "pressureRating";
+function isLineOnlyAttribute(key: string): boolean {
+  return key === "pressureClass" || key === "pressureRating" || key === "valveType" || key === "operation";
 }
 
 function packageTextFor(evidence: Array<{ source: string; text: string }>): string {
@@ -96,8 +97,8 @@ export function resolveIndustrialSpecFromPackage(
 
   for (const attribute of schema) {
     // Package text may include many other workbook rows. A pressure rating
-    // is an item-specific fact, never inherited from that concatenated text.
-    if (attributes[attribute.key] || isLineOnlyPressure(attribute.key)) continue;
+    // and valve type/operation are item-specific, never inherited from that concatenated text.
+    if (attributes[attribute.key] || isLineOnlyAttribute(attribute.key)) continue;
     const value = extracted.attributes[attribute.key];
     if (!value) continue;
     attributes[attribute.key] = value;
@@ -145,7 +146,8 @@ export function evaluateProcurementSufficiency(
 ): SufficiencyResult {
   const category = line.category ?? options.industrialSpec?.category ?? null;
   const resolvedCategory = resolveIndustrialCategory(category) ?? resolveIndustrialCategory(line.description);
-  const spec = options.industrialSpec ?? (line.industrialSpecJson ? safeParseSpec(line.industrialSpecJson) : null);
+  const persisted = line.industrialSpecJson ? safeParseSpec(line.industrialSpecJson) : null;
+  const spec = options.industrialSpec ?? (persisted ? withoutPackageValveMetadata(persisted, line.description ?? "") : null);
   const specCategory = resolveIndustrialCategory(spec?.category) ?? resolvedCategory;
   const attributes = spec?.attributes ?? {};
   const missingRaw = Array.isArray(line.missingFields)
@@ -165,7 +167,7 @@ export function evaluateProcurementSufficiency(
         })
       : null;
   const packageAttributes = Object.fromEntries(Object.entries(packageExtracted?.attributes ?? {})
-    .filter(([key]) => !isLineOnlyPressure(key)));
+    .filter(([key]) => !isLineOnlyAttribute(key)));
   const combinedAttributes = { ...packageAttributes, ...attributes };
 
   const blockingMissing: string[] = [];
@@ -265,11 +267,11 @@ export function evaluateProcurementSufficiency(
   };
 }
 
-function safeParseSpec(raw: string): { category?: string | null; attributes?: Record<string, string>; missingRequired?: string[] } | null {
+function safeParseSpec(raw: string): IndustrialSpec | null {
   try {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return null;
-    return parsed as { category?: string | null; attributes?: Record<string, string>; missingRequired?: string[] };
+    return parsed as IndustrialSpec;
   } catch {
     return null;
   }

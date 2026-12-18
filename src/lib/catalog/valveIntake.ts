@@ -9,6 +9,40 @@ export function isValveDescription(description: string): boolean {
   return /\b(?:valves?|vlv)\b/i.test(description) || isWorkbookValveShorthand(description);
 }
 
+/** Classify only explicit source-row family shorthand or an anchored valve name. */
+export function valveTypeFromLine(description: string): string | null {
+  if (isWorkbookValveShorthand(description) && /^\s*(?:(?:DUAL|LIFT)[\s,-]+(?:PLATE[\s,-]+)?)?(?:CHK|CHECK)\b/i.test(description)) return "check";
+  const family = /^\s*(?:(?:valve|vlv)[\s,-]+)?(gate|ball|globe|check|butterfly|needle|plug|diaphragm|safety|relief)\b/i.exec(description)?.[1];
+  if (family && isValveDescription(description)) return family.toLowerCase();
+  const named = new Set([...description.matchAll(/\b(gate|ball|globe|check|butterfly|needle|plug|diaphragm|safety|relief)\s+valves?\b/gi)]
+    .map((match) => match[1].toLowerCase()));
+  return named.size === 1 ? [...named][0] : null;
+}
+
+/** Expand the product prefix for search; never alter the original RFQ description. */
+export function expandWorkbookValvePrefix(description: string): string {
+  if (!isWorkbookValveShorthand(description)) return description;
+  return description.replace(/^(\s*)(?:(DUAL|LIFT)[\s,-]+(?:PLATE[\s,-]+)?)?(GATE|GLOBE|BALL|CHK|CHECK)[\s,-]+(FLG|FLANGED|WAF|WAFER|SW|BW)\b/i,
+    (_, whitespace: string, pattern: string | undefined, kind: string, end: string) => {
+      const type = /^(?:CHK|CHECK)$/i.test(kind) ? "check" : kind.toLowerCase();
+      const design = /^DUAL$/i.test(pattern ?? "") ? "dual plate " : /^LIFT$/i.test(pattern ?? "") ? "lift " : "";
+      const connection = /^(?:WAF|WAFER)$/i.test(end) ? "wafer " : /^(?:FLG|FLANGED)$/i.test(end) ? "flanged " : /^SW$/i.test(end) ? "socket weld " : "butt weld ";
+      return whitespace + design + connection + type + " valve";
+    });
+}
+
+/** Multiple operation modes in one line are not inferred as a single value. */
+export function valveOperationFromLine(description: string): string | null {
+  const matches: Array<[RegExp, string]> = [
+    [/\bhand[\s-]*wheel\b/i, "Handwheel"],
+    [/\blever\s*[- ]?\s*operat(?:ed|ion)\b/i, "Lever"],
+    [/\bpneumatic(?:ally)?\s*(?:operat(?:ed|ion)|actuat(?:or|ed|ion))\b/i, "Pneumatic"],
+    [/\b(?:electric(?:ally)?|motor)\s*[- ]?\s*(?:operat(?:ed|ion)|actuat(?:or|ed|ion))\b/i, "Electric"],
+  ];
+  const operations = matches.filter(([pattern]) => pattern.test(description));
+  return operations.length === 1 ? operations[0][1] : null;
+}
+
 /** 150 LBS in a valve specification means a pressure class, not 150 psi.
  * Weight/quantity wording and ambiguous multiple classes are never converted. */
 export function valvePoundPressureClass(description: string, unit?: string | null): string | null {

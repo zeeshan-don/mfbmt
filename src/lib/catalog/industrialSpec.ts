@@ -1,4 +1,4 @@
-import { valvePoundPressureClass } from "./valveIntake";
+import { valveOperationFromLine, valvePoundPressureClass, valveTypeFromLine } from "./valveIntake";
 import { z } from "zod";
 import { normalizeMaterial, normalizePressure, normalizeSchedule, normalizeSize, sizeToMm } from "./normalize";
 import { lookupPipeDimensions } from "./pipeDimensions";
@@ -279,6 +279,38 @@ export const IndustrialSpecSchema = z.object({
 });
 export type IndustrialSpec = z.infer<typeof IndustrialSpecSchema>;
 
+/** Read repair only for legacy package-derived valve metadata; never mutate the saved spec. */
+export function withoutPackageValveMetadata(spec: IndustrialSpec, description: string): IndustrialSpec {
+  if (spec.category !== "Valves") return spec;
+  const attributes = { ...spec.attributes };
+  const provenance = { ...spec.attributeProvenance };
+  let repaired = false;
+  for (const [key, sourceValue] of [
+    ["valveType", valveTypeFromLine(description)],
+    ["operation", valveOperationFromLine(description)],
+  ] as const) {
+    const origin = provenance[key];
+    if (origin?.source !== "DOCUMENT_EXTRACTED" || !/^package:/i.test(origin.ref ?? "")) continue;
+    repaired = true;
+    if (sourceValue) {
+      attributes[key] = sourceValue;
+      provenance[key] = { source: "DOCUMENT_EXTRACTED" };
+    } else {
+      delete attributes[key];
+      delete provenance[key];
+    }
+  }
+  if (!repaired) return spec;
+  const schema = INDUSTRIAL_SCHEMAS.Valves;
+  return {
+    ...spec,
+    attributes,
+    attributeProvenance: provenance,
+    missingRequired: schema.filter((field) => field.required && !attributes[field.key]).map((field) => field.label),
+    missingOptional: schema.filter((field) => !field.required && !attributes[field.key]).map((field) => field.label),
+  };
+}
+
 export function parseIndustrialSpecJson(raw: string | null | undefined): IndustrialSpec | null {
   if (!raw) return null;
   try {
@@ -537,7 +569,7 @@ export function extractIndustrialAttributesWithProvenance(
       break;
     }
     case "Valves": {
-      set("valveType", other.valveType ?? (lower.match(/\b(gate|ball|globe|check|butterfly|needle|plug|diaphragm|safety|relief)\b/i)?.[1] ?? (/\bvlv[-\s]?gate\b/i.test(lower) ? "gate" : null)));
+      set("valveType", valveTypeFromLine(input.description) ?? other.valveType ?? null);
       set("size", size);
       set("pressureClass", pressure);
       // The description states the end connection explicitly (FLG, WAF, SW,
@@ -553,7 +585,7 @@ export function extractIndustrialAttributesWithProvenance(
         other.endConnection ?? null);
       set("bodyMaterial", isCleared("bodyMaterial") ? undefined : (clean(input.material) ?? clean(other.bodyMaterial) ?? material));
       set("trimMaterial", other.trimMaterial ?? capture(text, /\btrim\s*[:=]?\s*([a-z0-9 /-]{2,30})/i));
-      set("operation", other.operation ?? (/hand\s*wheel|handwheel/i.test(lower) ? "Handwheel" : /lever/i.test(lower) ? "Lever" : /pneumatic/i.test(lower) ? "Pneumatic" : /electric|motor/i.test(lower) ? "Electric" : null));
+      set("operation", valveOperationFromLine(input.description) ?? other.operation ?? null);
       set("standard", standard);
       set("testing", other.testing ?? (/api\s*598/i.test(lower) ? "API 598" : null));
       break;

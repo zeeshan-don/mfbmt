@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { explicitA351ValveBody, valvePoundPressureClass } from "../src/lib/catalog/valveIntake";
 import { finalizeItems } from "../src/lib/ai/extract";
-import { buildIndustrialSpec } from "../src/lib/catalog/industrialSpec";
+import { buildIndustrialSpec, withoutPackageValveMetadata } from "../src/lib/catalog/industrialSpec";
 import { resolveIndustrialSpecFromPackage } from "../src/lib/workflow/procurementSufficiency";
+import { buildUnattendedSearchQueries, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
 import { ExtractedItemSchema } from "../src/lib/validation/extraction";
 
 describe("source-grounded valve intake", () => {
@@ -50,6 +51,31 @@ describe("source-grounded valve intake", () => {
     expect(explicitA351ValveBody(description.replace("SEATS PTFE", "LEVER"))).toBeNull();
     expect(explicitA351ValveBody(description.replace("API 6D", "ASME B16.5"))).toBeNull();
     expect(explicitA351ValveBody(description + ", optional ASTM A351 CF8M")).toBeNull();
+  });
+
+  it("keeps row 18 a wafer check valve and never borrows another row's handwheel", () => {
+    const description = "DUAL CHK WAF, API 594 TYPE A, ASTM A351 GRADE CF3M, 600 LBS, AS PER ASME B16.5, TRIM : AISI 316L";
+    const item = ExtractedItemSchema.parse({ description, quantity: 2, unit: "EA", size: "6", material: "A351" });
+    const [normalized] = finalizeItems([item], { industrial: true });
+    const spec = normalized.industrialSpec!;
+    expect(spec.attributes.valveType).toBe("check");
+    expect(spec.attributes.operation).toBeUndefined();
+    const resolved = resolveIndustrialSpecFromPackage(spec, normalized, ["GATE FLG, API 600, 800#, HANDWHEEL OPERATED"]);
+    expect(resolved.spec.attributes.valveType).toBe("check");
+    expect(resolved.spec.attributes.operation).toBeUndefined();
+    expect(resolved.filledKeys).not.toContain("operation");
+    const legacy = buildIndustrialSpec("Valves", { ...spec.attributes, valveType: "gate", operation: "Handwheel" }, {
+      attributeProvenance: {
+        valveType: { source: "DOCUMENT_EXTRACTED", ref: "package:3" },
+        operation: { source: "DOCUMENT_EXTRACTED", ref: "package:3" },
+      },
+    });
+    const repaired = withoutPackageValveMetadata(legacy, description);
+    expect(repaired.attributes.valveType).toBe("check");
+    expect(repaired.attributes.operation).toBeUndefined();
+    expect(legacy.attributes.operation).toBe("Handwheel");
+    expect(normalizeIndustrialSearchEvidence(description)).toContain("dual plate wafer check valve");
+    expect(buildUnattendedSearchQueries({ ...normalized, location: "UAE" })[0]).toContain("dual plate wafer check valve");
   });
 
   it("does not hydrate a blank item pressure from another workbook row or ambiguous package defaults", () => {

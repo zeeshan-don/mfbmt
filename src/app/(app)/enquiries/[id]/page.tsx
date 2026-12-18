@@ -18,7 +18,7 @@ import { FastenerReview } from "@/components/fastener-review";
 
 import { BulkSpecReview } from "@/components/bulk-spec-review";
 
-import { INDUSTRIAL_SCHEMAS, parseIndustrialSpecJson } from "@/lib/catalog/industrialSpec";
+import { INDUSTRIAL_SCHEMAS, parseIndustrialSpecJson, withoutPackageValveMetadata } from "@/lib/catalog/industrialSpec";
 
 import {
 
@@ -847,7 +847,8 @@ export default async function EnquiryDetailPage({
 
               const sourceEvidence = parseJson<{ sourceEvidence?: RowSourceEvidence }>(item.extractedJson, {}).sourceEvidence;
 
-              const industrial = parseIndustrialSpecJson(item.industrialSpecJson);
+              const persistedIndustrial = parseIndustrialSpecJson(item.industrialSpecJson);
+              const industrial = persistedIndustrial ? withoutPackageValveMetadata(persistedIndustrial, item.description) : null;
 
               const industrialSchema = industrial ? INDUSTRIAL_SCHEMAS[industrial.category] : null;
 
