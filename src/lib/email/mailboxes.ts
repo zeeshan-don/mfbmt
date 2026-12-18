@@ -22,6 +22,7 @@ export type MailboxConfig = {
   folder?: string;
   sentFolder?: string;
   accountEmail?: string;
+  googleSubject?: string;
   displayName?: string | null;
   grantedScopes?: string[];
   sendingEnabled?: boolean;
@@ -87,7 +88,7 @@ export async function readMailboxSecrets(row: Pick<MailboxRow, "secretsJson">): 
   return secrets;
 }
 
-export async function saveMailboxConnection(input: {
+type SaveMailboxConnectionInput = {
   role: MailboxRole;
   provider?: MailboxProvider;
   address: string;
@@ -97,9 +98,9 @@ export async function saveMailboxConnection(input: {
   secrets?: Record<string, string>;
   lastError?: string | null;
   markSuccess?: boolean;
-}): Promise<MailboxRow> {
-  const organizationId = await requireTenantId();
-  const existing = await db.mailboxConnection.findFirst({ where: { role: input.role } });
+};
+
+function mailboxConnectionData(input: SaveMailboxConnectionInput, existing: MailboxRow | null) {
   const existingSecrets = parseJson<Record<string, string>>(existing?.secretsJson ?? "{}", {});
   const mergedSecrets = { ...existingSecrets };
   for (const [name, value] of Object.entries(input.secrets ?? {})) {
@@ -111,7 +112,7 @@ export async function saveMailboxConnection(input: {
     ...(input.config ?? {}),
   };
   const now = new Date();
-  const data = {
+  return {
     provider: input.provider ?? existing?.provider ?? "MICROSOFT365",
     address: input.address.trim().toLowerCase(),
     displayName: input.displayName === undefined ? (existing?.displayName ?? null) : input.displayName,
@@ -122,11 +123,72 @@ export async function saveMailboxConnection(input: {
     lastSyncAt: input.status ? now : (existing?.lastSyncAt ?? null),
     lastSuccessAt: input.markSuccess ? now : (existing?.lastSuccessAt ?? null),
   };
+}
+
+export async function saveMailboxConnection(input: SaveMailboxConnectionInput): Promise<MailboxRow> {
+  const organizationId = await requireTenantId();
+  const existing = await db.mailboxConnection.findFirst({ where: { role: input.role } });
+  const data = mailboxConnectionData(input, existing);
   if (existing) {
     return db.mailboxConnection.update({ where: { id: existing.id }, data });
   }
   return db.mailboxConnection.create({
     data: { organizationId, role: input.role, ...data },
+  });
+}
+
+/**
+ * A single tenant-wide lock makes the verified Gmail account unique across
+ * roles even when two browsers complete OAuth concurrently. The revision guard
+ * avoids undoing an owner disconnect or overwriting rotated credentials.
+ */
+export async function saveGmailOAuthMailboxConnection(input: SaveMailboxConnectionInput & {
+  googleSubject: string;
+  previous: MailboxRow | null;
+}): Promise<"saved" | "changed" | "duplicate"> {
+  const organizationId = await requireTenantId();
+  return db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`argus:gmail-oauth:${organizationId}`}))`;
+    const [existing, other] = await Promise.all([
+      tx.mailboxConnection.findFirst({ where: { role: input.role } }),
+      tx.mailboxConnection.findFirst({ where: { role: input.role === "SALES" ? "PROCUREMENT" : "SALES" } }),
+    ]);
+    if (other && (other.address.trim().toLowerCase() === input.address ||
+        (other.provider === "GMAIL" &&
+         parseJson<MailboxConfig>(other.configJson, {}).googleSubject === input.googleSubject))) {
+      return "duplicate";
+    }
+    const previous = input.previous;
+    if (existing?.id !== previous?.id ||
+        existing?.provider !== previous?.provider ||
+        existing?.status !== previous?.status ||
+        existing?.address !== previous?.address ||
+        existing?.secretsJson !== previous?.secretsJson ||
+        parseJson<MailboxConfig>(existing?.configJson ?? "{}", {}).googleSubject !==
+          parseJson<MailboxConfig>(previous?.configJson ?? "{}", {}).googleSubject) {
+      return "changed";
+    }
+
+    const data = mailboxConnectionData({ ...input, provider: "GMAIL" }, existing);
+    if (!existing) {
+      await tx.mailboxConnection.create({ data: { organizationId, role: input.role, ...data } });
+      return "saved";
+    }
+    const change = await tx.mailboxConnection.updateMany({
+      where: {
+        id: existing.id,
+        organizationId,
+        role: input.role,
+        provider: existing.provider,
+        address: existing.address,
+        status: existing.status,
+        updatedAt: existing.updatedAt,
+        configJson: existing.configJson,
+        secretsJson: existing.secretsJson,
+      },
+      data: { ...data, updatedAt: new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1)) },
+    });
+    return change.count === 1 ? "saved" : "changed";
   });
 }
 
@@ -343,6 +405,18 @@ export async function resolveSendMailbox(role?: MailboxRole | null): Promise<Res
   }
   if (!row.address || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(row.address)) {
     return { mode: "SPLIT", ok: false, reason: `The ${role.toLowerCase()} mailbox has no verified address.` };
+  }
+  if (provider === "gmail") {
+    const config = await getMailboxConfig(row);
+    if (config?.sendingEnabled !== true || !Array.isArray(config.grantedScopes) ||
+      !config.grantedScopes.includes("https://www.googleapis.com/auth/gmail.send") ||
+      config.accountEmail?.trim().toLowerCase() !== row.address.trim().toLowerCase()) {
+      return {
+        mode: "SPLIT",
+        ok: false,
+        reason: `Email sending is not enabled for the verified ${role.toLowerCase()} Gmail mailbox. Grant Gmail sending for this mailbox in Settings.`,
+      };
+    }
   }
   // Split Outlook mailboxes have no legacy grant. Validate this role before
   // refreshing credentials or letting either real or recording transport send.

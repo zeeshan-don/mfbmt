@@ -47,8 +47,13 @@ export default async function ApprovalDetailPage({
   const warnings = Array.isArray(payload.warnings) ? (payload.warnings as string[]) : [];
   const offers = Array.isArray(payload.offers) ? (payload.offers as Array<Record<string, unknown>>) : [];
   const po = approval.type === "SUPPLIER_PO" ? await db.purchaseOrder.findUnique({ where: { id: approval.entityId }, include: { supplier: true, salesOrder: true } }) : null;
-  const quotation = approval.type === "CUSTOMER_QUOTATION" ? await db.customerQuotation.findUnique({ where: { id: approval.entityId }, select: { id: true, status: true, quoteNumber: true } }) : null;
+  const quotation = approval.type === "CUSTOMER_QUOTATION" ? await db.customerQuotation.findUnique({ where: { id: approval.entityId }, select: { id: true, status: true, quoteNumber: true, sentAt: true } }) : null;
   const invoice = approval.type === "CUSTOMER_INVOICE" ? await db.customerInvoice.findUnique({ where: { id: approval.entityId }, select: { id: true, invoiceNumber: true, status: true, sentAt: true } }) : null;
+
+  const document = quotation ?? po ?? invoice;
+  const canSendApproved = isCommercial && approval.status === "APPROVED" &&
+    Boolean(approval.contentHash && !approval.invalidatedAt && (!approval.expiresAt || approval.expiresAt.getTime() >= Date.now())) &&
+    Boolean(document && !document.sentAt && (invoice ? ["ISSUED", "AWAITING_APPROVAL"].includes(document.status) : document.status === "APPROVED"));
 
   return (
     <div className="max-w-full space-y-5 overflow-x-hidden">
@@ -235,6 +240,14 @@ export default async function ApprovalDetailPage({
                     <Button type="submit" variant="primary" className="w-full">Approve</Button>
                   </form>
                 )}
+                {isCommercial ? (
+                  <form action={decideApprovalAction}>
+                    <input type="hidden" name="approvalId" value={approval.id} />
+                    <input type="hidden" name="decision" value="APPROVED" />
+                    <input type="hidden" name="returnTo" value="list" />
+                    <Button type="submit" variant="secondary" className="w-full">Approve without sending</Button>
+                  </form>
+                ) : null}
                 <form action={decideApprovalAction} className="space-y-2">
                   <input type="hidden" name="approvalId" value={approval.id} />
                   <input type="hidden" name="decision" value="REJECTED" />
@@ -261,6 +274,12 @@ export default async function ApprovalDetailPage({
                 <p><span className="text-muted">By: </span>{approval.decidedBy?.name ?? "Owner"}</p>
                 {approval.reason ? <p><span className="text-muted">Reason: </span>{approval.reason}</p> : null}
                 {approval.invalidatedReason ? <p className="text-warn">{approval.invalidatedReason}</p> : null}
+                {canSendApproved ? (
+                  <form action={approveAndSendAction} className="py-2">
+                    <input type="hidden" name="approvalId" value={approval.id} />
+                    <Button type="submit" variant="primary" className="w-full">Send approved document</Button>
+                  </form>
+                ) : null}
                 <ButtonLink href="/approvals" variant="secondary" size="sm">Back to approvals</ButtonLink>
               </div>
             </Card>

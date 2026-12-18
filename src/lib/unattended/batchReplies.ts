@@ -1,6 +1,7 @@
 import { db } from "../db";
 import { parseJson, stringifyJson } from "../json";
 import { parseInboundBody } from "../email/inboundBody";
+import { getMailboxConnection, isSplitMailboxMode } from "../email/mailboxes";
 import { matchProduct, type EquivalenceRule } from "../inventory/matching";
 import { parseFastenerSpecJson } from "../fasteners/spec";
 import { parseIndustrialSpecJson } from "../catalog/industrialSpec";
@@ -24,6 +25,8 @@ export type BatchReplyInput = {
   body: string;
   bodyHtml?: string | null;
   receivedAt?: Date;
+  mailboxRole?: string | null;
+  mailboxAddress?: string | null;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
 };
 
@@ -154,6 +157,27 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
   const now = sourcingNow();
   const receivedAt = input.receivedAt ?? now;
   const organizationId = batch.organizationId;
+  if (await isSplitMailboxMode()) {
+    const procurement = await getMailboxConnection("PROCUREMENT");
+    if (!procurement || procurement.status !== "CONNECTED" || procurement.provider !== input.provider || input.mailboxRole !== "PROCUREMENT" ||
+        !input.mailboxAddress?.trim() || input.mailboxAddress.trim().toLowerCase() !== procurement.address.trim().toLowerCase()) {
+      await supervise({
+        organizationId,
+        subjectType: "SourcingBatch",
+        subjectId: batch.id,
+        checkType: "message.batch_wrong_mailbox",
+        status: "WARN",
+        inputs: { externalMessageId: input.externalMessageId, mailboxRole: input.mailboxRole ?? null },
+        output: { applied: false },
+        decision: "ISOLATE_FOR_REVIEW",
+      });
+      return { handled: true, status: "NEEDS_REVIEW", batchId: batch.id, reason: "The reply did not arrive in the active Procurement inbox and was not applied." };
+    }
+  }
+  const activeBatch = await db.sourcingBatch.findUnique({ where: { id: batch.id }, select: { status: true } });
+  if (activeBatch?.status !== "SENT" && activeBatch?.status !== "RESPONDING") {
+    return { handled: true, status: "NEEDS_REVIEW", batchId: batch.id, reason: "This consolidated request is not accepting automatic replies." };
+  }
 
   const supplier = await db.supplier.findUnique({
     where: { id: batch.supplierId },
@@ -238,6 +262,8 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
         subject: input.subject ?? null,
         body: inbound.text || input.body,
         attachmentsJson: stringifyJson((input.attachments ?? []).map((file) => ({ filename: file.filename, size: file.buffer.length }))),
+        mailboxRole: input.mailboxRole ?? null,
+        senderAddress: from,
         receivedAt,
         decisionJson: stringifyJson({
           correlationMethod: method,
@@ -246,6 +272,8 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
           providerThreadId: input.providerThreadId ?? null,
           internetMessageId: input.internetMessageId ?? null,
           inReplyTo: input.inReplyTo ?? null,
+          mailboxRole: input.mailboxRole ?? null,
+          mailboxAddress: input.mailboxAddress ?? null,
           parsedRows: parsed.rows.length,
           declaredLineCount: parsed.declaredLineCount,
           replaceAll: parsed.replaceAll,
@@ -272,6 +300,8 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
         inReplyTo: input.inReplyTo ?? null,
         referencesHeader: input.references ?? null,
         fromAddress: from,
+        mailboxRole: input.mailboxRole ?? null,
+        mailboxAddress: input.mailboxAddress ?? null,
         fromName: input.fromName ?? null,
         subject: input.subject ?? null,
         bodySummary: (inbound.text || input.body).slice(0, 1200),
@@ -368,9 +398,19 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
   let unresolvedLines = 0;
   const ambiguousReasons: string[] = [];
   const batchLineStatus = new Map<string, string>();
+  const stale = await db.sourcingOfferVersion.groupBy({
+    by: ["batchLineId"],
+    where: { batchId: batch.id, sourceReplyId: { not: legacyReply.id }, receivedAt: { gt: receivedAt } },
+  });
+  const staleLineIds = new Set(stale.map((entry) => entry.batchLineId));
+  const staleLineNumbers: number[] = [];
 
   for (const line of batch.lines) {
     const rows = rowsByLine.get(line.lineNo) ?? [];
+    if (staleLineIds.has(line.id)) {
+      if (rows.length > 0 || parsed.replaceAll) staleLineNumbers.push(line.lineNo);
+      continue;
+    }
     const allocationEntries = allocations.filter((entry) => entry.line.id === line.id);
     if (rows.length === 0) {
       // Partial reply: only reported lines change. A declared complete
@@ -531,10 +571,13 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
     await db.sourcingBatchLine.update({ where: { id: lineId }, data: { status } });
   }
   const ambiguous = ambiguousReasons.length > 0 || ignoredRows.length > 0;
-  await db.sourcingBatch.update({
-    where: { id: batch.id },
+  const updated = await db.sourcingBatch.updateMany({
+    where: { id: batch.id, status: { in: ["SENT", "RESPONDING"] } },
     data: { status: "RESPONDING" },
   });
+  if (updated.count !== 1) {
+    return { handled: true, status: "NEEDS_REVIEW", batchId: batch.id, reason: "The consolidated request changed during reply processing." };
+  }
   const decisionJson = {
     ...parseJson<Record<string, unknown>>(inboundMessage.decisionJson, {}),
     processingStatus: "COMPLETE",
@@ -543,6 +586,7 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
     unresolvedLines,
     ambiguousReasons,
     ignoredRows,
+    staleLineNumbers,
     completedAt: sourcingNow().toISOString(),
   };
   await db.sourcingMessage.update({ where: { id: inboundMessage.id }, data: { decisionJson: stringifyJson(decisionJson) } });

@@ -48,6 +48,21 @@ function row(role: string, address: string, scopes = ["Mail.Read", "Mail.Send"])
   };
 }
 
+const gmailRead = "https://www.googleapis.com/auth/gmail.readonly";
+const gmailSend = "https://www.googleapis.com/auth/gmail.send";
+function gmailRow(role: string, address: string, scopes: string[], verified = true): MailboxRow {
+  return {
+    ...row(role, address),
+    provider: "GMAIL",
+    configJson: JSON.stringify({
+      accountEmail: address,
+      googleSubject: verified ? "google-verified-" + role : "",
+      grantedScopes: scopes,
+      sendingEnabled: true,
+    }),
+  };
+}
+
 describe("Argus mailbox onboarding readiness", () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -96,6 +111,30 @@ describe("Argus mailbox onboarding readiness", () => {
     const readiness = await getOnboardingReadiness();
     expect(readiness.splitEmail?.distinctIdentities).toBe(false);
     expect(readiness.canComplete).toBe(false);
+  });
+
+  it("supports distinct verified Gmail roles while requiring separate Gmail sending consent", async () => {
+    const sales = gmailRow("SALES", "sales@test.example", [gmailRead, gmailSend]);
+    const procurementRead = gmailRow("PROCUREMENT", "buy@test.example", [gmailRead]);
+    mocks.mailboxes.mockResolvedValue([sales, procurementRead]);
+    expect(await getOnboardingReadiness()).toMatchObject({
+      splitEmail: { intakeReady: true, sendingReady: false, distinctIdentities: true }, canComplete: false,
+    });
+
+    const procurementReady = gmailRow("PROCUREMENT", "buy@test.example", [gmailRead, gmailSend]);
+    mocks.mailboxes.mockResolvedValue([sales, procurementReady]);
+    expect(await getOnboardingReadiness()).toMatchObject({
+      splitEmail: { intakeReady: true, sendingReady: true, distinctIdentities: true }, canComplete: true,
+    });
+  });
+
+  it("does not mark a Gmail binding ready without a verified identity and a read grant", async () => {
+    const sales = gmailRow("SALES", "sales@test.example", [gmailRead, gmailSend]);
+    mocks.mailboxes.mockResolvedValue([sales, gmailRow("PROCUREMENT", "buy@test.example", [gmailRead, gmailSend], false)]);
+    expect(await getOnboardingReadiness()).toMatchObject({ splitEmail: { intakeReady: false }, canComplete: false });
+
+    mocks.mailboxes.mockResolvedValue([sales, gmailRow("PROCUREMENT", "buy@test.example", [gmailSend])]);
+    expect(await getOnboardingReadiness()).toMatchObject({ splitEmail: { intakeReady: false }, canComplete: false });
   });
 
   it("preserves the legacy or WhatsApp alternate path before split mode is configured", async () => {

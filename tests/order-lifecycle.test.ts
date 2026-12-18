@@ -28,6 +28,11 @@ import {
 import { closeSalesOrder, dealClosureSummary, resolveOrderDiscrepancy } from "../src/lib/orders/closure";
 import { orderMetrics } from "../src/lib/orders/metrics";
 import { runOrderReminderCheck } from "../src/lib/orders/reminders";
+import { bindPurchaseOrderApproval, sendInvoiceById, sendPurchaseOrderById } from "../src/lib/commercial/sendFlow";
+import { approveAndSendApproval, decideApproval } from "../src/lib/workflow/approvals";
+import { saveMailboxConnection } from "../src/lib/email/mailboxes";
+import { getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
+import { ensurePurchaseOrdersForSalesOrder } from "../src/lib/unattended/resale";
 
 // The only mocked external boundary: no email leaves the machine. The outbound
 // ledger, guard, PO versioning and audit trail are the real implementations.
@@ -1175,4 +1180,127 @@ describe("pure acceptance comparison", () => {
     expect(exact.blocking).toHaveLength(0);
     expect(exact.discrepancies).toHaveLength(0);
   });
+});
+
+
+describe("Owner-controlled procurement and delivered invoice documents", () => {
+  it("prepares only eligible drafts and sends bound PDFs from separate roles only on explicit owner commands", async () => {
+    resetRecordedTransportMessages();
+    const fixture = await seed();
+    const actor = { userId: fixture.owner.id, actorLabel: fixture.owner.name };
+    const sales = "sales@argus-approval.example";
+    const procurement = "procurement@argus-approval.example";
+    await db.sourcingPolicy.upsert({
+      where: { organizationId: fixture.owner.organizationId },
+      create: { organizationId: fixture.owner.organizationId, sourcingMode: "COMPANY_ROUNDS", commercialWorkflow: "OWNER_APPROVAL" },
+      update: { sourcingMode: "COMPANY_ROUNDS", commercialWorkflow: "OWNER_APPROVAL", pausedAt: null },
+    });
+    try {
+      for (const [role, address] of [["SALES", sales], ["PROCUREMENT", procurement]] as const) {
+        await saveMailboxConnection({
+          role, provider: "MICROSOFT365", address, status: "CONNECTED",
+          config: { sendingEnabled: true, grantedScopes: ["Mail.Send"] },
+          secrets: { ACCESS_TOKEN: "recording-only", EXPIRES_AT: String(Date.now() + 3_600_000) },
+        });
+      }
+      const accepted = await acceptedOrder(fixture);
+      expect(accepted.ok).toBe(true);
+      if (!accepted.ok) throw new Error(accepted.error);
+      const orderId = accepted.salesOrderId;
+      // An automated purchase isn't allowed from a sales order alone: its verified
+      // converted review and released offer are separate requirements.
+      expect(await ensurePurchaseOrdersForSalesOrder(orderId, { actorId: actor.userId, actorLabel: actor.actorLabel })).toEqual([]);
+      expect(await db.purchaseOrder.count({ where: { salesOrderId: orderId } })).toBe(0);
+      expect(await issueCustomerInvoice({ salesOrderId: orderId, ...actor })).toMatchObject({ ok: false, error: /nothing delivered/i });
+
+      const drafts = await raisePurchaseOrder(fixture, orderId);
+      for (const [draftIndex, po] of drafts.entries()) {
+        const bound = await bindPurchaseOrderApproval(po.id);
+        expect(bound.ok, JSON.stringify(bound)).toBe(true);
+        const approval = await db.approval.findUniqueOrThrow({ where: { id: bound.approvalId! } });
+        expect(approval).toMatchObject({ status: "PENDING", boundSender: procurement, boundMailboxRole: "PROCUREMENT" });
+        expect(await sendPurchaseOrderById(po.id)).toMatchObject({ ok: false, status: "BLOCKED" });
+        const sentBefore = getRecordedTransportMessages().length;
+        if (draftIndex > 0) {
+          expect(await decideApproval({ approvalId: approval.id, decision: "APPROVED", ...actor })).toMatchObject({ ok: true });
+          expect(await bindPurchaseOrderApproval(po.id)).toMatchObject({ ok: true, approvalId: approval.id });
+          expect(await db.purchaseOrder.findUniqueOrThrow({ where: { id: po.id } })).toMatchObject({ status: "APPROVED", sentAt: null });
+          expect(getRecordedTransportMessages()).toHaveLength(sentBefore);
+        }
+        const sent = await approveAndSendApproval({ approvalId: approval.id, ...actor });
+        expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true, messageStatus: "SENT" });
+        const recorded = getRecordedTransportMessages().slice(sentBefore);
+        expect(recorded).toHaveLength(1);
+        const expectedSupplier = await db.purchaseOrder.findUniqueOrThrow({ where: { id: po.id }, include: { supplier: true } });
+        expect(recorded[0]).toMatchObject({ from: procurement, to: expectedSupplier.supplier.email, mailboxRole: "PROCUREMENT", kind: "CUSTOMER_PO" });
+        expect(recorded[0].attachments).toHaveLength(1);
+        expect(Buffer.from(recorded[0].attachments[0].contentBase64, "base64").subarray(0, 4).toString()).toBe("%PDF");
+        expect(recorded[0].attachments[0].sha256).toBe(JSON.parse(approval.payloadJson).attachmentSha256);
+        const poLedger = await db.outboundMessage.findFirstOrThrow({ where: { operationKey: `supplier-po:${po.id}` } });
+        expect(poLedger).toMatchObject({ status: "SENT", attempts: 1 });
+        expect(await approveAndSendApproval({ approvalId: approval.id, ...actor })).toMatchObject({ ok: false, messageStatus: "SENT" });
+        expect(getRecordedTransportMessages()).toHaveLength(sentBefore + 1);
+        const receipt = await receiveRemaining(fixture, po.id);
+        expect(receipt.ok).toBe(true);
+      }
+
+      const metrics = await db.$transaction((tx) => orderMetrics(tx, orderId));
+      const lines = metrics.lines.filter((line) => line.availableToDispatch.gt(0))
+        .map((line) => ({ salesOrderLineId: line.id, quantity: line.availableToDispatch.toFixed(4) }));
+      const delivery = await recordDelivery({ salesOrderId: orderId, lines, ...actor });
+      expect(delivery.ok).toBe(true);
+      if (!delivery.ok) throw new Error(delivery.error);
+      expect(await db.customerInvoice.count({ where: { salesOrderId: orderId } })).toBe(0);
+
+      // A contact-profile edit must never redirect a document for an accepted order.
+      const buyer = fixture.customer.email!;
+      await db.customer.update({ where: { id: fixture.customer.id }, data: { email: "later-profile@example.test" } });
+      const sentBeforeInvoice = getRecordedTransportMessages().length;
+      const proof = { deliveryId: delivery.deliveryId, proofPath: "synthetic-pod.pdf", ...actor };
+      // A missing accepted address cannot fall back to the changed profile. The
+      // saved delivery and draft are recoverable when the verified address is restored.
+      await db.salesOrder.update({ where: { id: orderId }, data: { customerEmail: null } });
+      expect(await recordProofOfDelivery(proof)).toMatchObject({ ok: false, error: /delivery is recorded.*no buyer email/i });
+      const draft = await db.customerInvoice.findFirstOrThrow({ where: { salesOrderId: orderId } });
+      expect(await db.approval.count({ where: { type: "CUSTOMER_INVOICE", entityId: draft.id } })).toBe(0);
+      expect(getRecordedTransportMessages()).toHaveLength(sentBeforeInvoice);
+      await db.salesOrder.update({ where: { id: orderId }, data: { customerEmail: buyer } });
+      const proofs = await Promise.all([recordProofOfDelivery(proof), recordProofOfDelivery(proof)]);
+      for (const result of proofs) expect(result, JSON.stringify(result)).toMatchObject({ ok: true, invoiceNumber: expect.any(String) });
+      const invoices = await db.customerInvoice.findMany({ where: { salesOrderId: orderId } });
+      expect(invoices).toHaveLength(1);
+      const [invoice] = invoices;
+      expect(invoice).toMatchObject({ status: "AWAITING_APPROVAL", sentAt: null, deliveryId: delivery.deliveryId });
+      const choices = await db.approval.findMany({ where: { type: "CUSTOMER_INVOICE", entityId: invoice.id } });
+      expect(choices).toHaveLength(1);
+      const [approval] = choices;
+      expect(approval).toMatchObject({ status: "PENDING", boundSender: sales, boundRecipient: buyer, boundMailboxRole: "SALES" });
+      expect(getRecordedTransportMessages()).toHaveLength(sentBeforeInvoice);
+      expect(await sendInvoiceById(invoice.id)).toMatchObject({ ok: false, status: "BLOCKED" });
+      expect(await recordCustomerPayment({ amount: "1", customerId: fixture.customer.id,
+        allocations: [{ invoiceId: invoice.id, amount: "1" }], ...actor })).toMatchObject({ ok: false, error: /approve and send/i });
+
+      // Approve without sending, then explicitly use the same owner send command.
+      expect(await decideApproval({ approvalId: approval.id, decision: "APPROVED", ...actor })).toMatchObject({ ok: true });
+      expect(getRecordedTransportMessages()).toHaveLength(sentBeforeInvoice);
+      const sent = await approveAndSendApproval({ approvalId: approval.id, ...actor });
+      expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true, messageStatus: "SENT" });
+      const [recording] = getRecordedTransportMessages().slice(sentBeforeInvoice);
+      expect(recording).toMatchObject({ from: sales, to: buyer, mailboxRole: "SALES", kind: "CUSTOMER_INVOICE" });
+      expect(recording.attachments).toHaveLength(1);
+      expect(Buffer.from(recording.attachments[0].contentBase64, "base64").subarray(0, 4).toString()).toBe("%PDF");
+      expect(recording.attachments[0].sha256).toBe(JSON.parse(approval.payloadJson).attachmentSha256);
+      const ledger = await db.outboundMessage.findFirstOrThrow({ where: { operationKey: `customer-invoice:${invoice.id}` } });
+      expect(ledger).toMatchObject({ status: "SENT", attempts: 1 });
+      expect(await db.customerInvoice.findUniqueOrThrow({ where: { id: invoice.id } })).toMatchObject({
+        status: "ISSUED", sentAt: expect.any(Date), sentTo: buyer,
+      });
+      expect(await approveAndSendApproval({ approvalId: approval.id, ...actor })).toMatchObject({ ok: false, messageStatus: "SENT" });
+      expect(getRecordedTransportMessages()).toHaveLength(sentBeforeInvoice + 1);
+      expect(await recordProofOfDelivery(proof)).toEqual({ ok: true, status: "DELIVERED", invoiceNumber: undefined });
+      expect(getRecordedTransportMessages()).toHaveLength(sentBeforeInvoice + 1);
+    } finally {
+      await db.sourcingPolicy.updateMany({ where: { organizationId: fixture.owner.organizationId }, data: { commercialWorkflow: "LEGACY_STANDING" } });
+    }
+  }, 90_000);
 });

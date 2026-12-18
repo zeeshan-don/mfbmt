@@ -19,6 +19,7 @@ import {
 import { enqueueUnattendedMessage, dispatchPendingForEnquiry } from "../unattended/planning";
 import { sourcingNow } from "../unattended/clock";
 import { purchaseOrderBody } from "../orders/purchaseOrders";
+import { lockCustomerInvoice } from "../orders/locks";
 import { correlationTokenFor, correlationReference } from "../orders/tokens";
 import { mailboxAddressForRole, mailboxRoleForApprovalType } from "../email/mailboxes";
 
@@ -304,7 +305,9 @@ export async function bindInvoiceApproval(invoiceId: string): Promise<{ ok: bool
   });
   if (!invoice) return { ok: false, error: "Invoice not found." };
   const org = await db.organization.findUnique({ where: { id: invoice.organizationId }, select: { email: true, name: true } });
-  const recipient = (invoice.customer?.email ?? invoice.salesOrder.customerEmail ?? "").trim();
+  const recipient = (invoice.salesOrder.customerEmail ?? "").trim();
+  if (!recipient) return { ok: false, error: "The accepted sales order has no buyer email. Invoice approval was not created." };
+  if (invoice.status === "VOID" || invoice.sentAt) return { ok: false, error: "Only an unsent invoice can be prepared for approval." };
   const mailboxRole = mailboxRoleForApprovalType("CUSTOMER_INVOICE");
   const sender = (await mailboxAddressForRole(mailboxRole)) ?? (org?.email ?? "").trim();
   const pdf = await buildInvoicePdfBuffer(invoice.id);
@@ -360,20 +363,8 @@ export async function bindInvoiceApproval(invoiceId: string): Promise<{ ok: bool
       lineTotal: Number(line.lineTotal),
     })),
   };
-  const bound = await bindApproval({
-    organizationId: invoice.organizationId,
-    type: "CUSTOMER_INVOICE",
-    entityType: "CustomerInvoice",
-    entityId: invoice.id,
-    enquiryId: invoice.salesOrder.enquiryId,
-    contentHash: hash,
-    boundRecipient: recipient,
-    boundSender: sender,
-    boundMailboxRole: mailboxRole,
-    documentVersion: `v1`,
-    payload,
-    riskNotes: recipient ? null : "Customer email address is missing.",
-  });
+  // PDF storage may involve network I/O. Complete it before the transaction
+  // that serializes duplicate delivery callbacks and binds the approval.
   const stored = await storeDeterministicPdf({
     kind: "invoice",
     number: invoice.invoiceNumber,
@@ -381,8 +372,42 @@ export async function bindInvoiceApproval(invoiceId: string): Promise<{ ok: bool
     organizationId: invoice.organizationId,
     buffer: pdf.buffer,
   });
-  await db.customerInvoice.update({ where: { id: invoice.id }, data: { pdfPath: stored.storagePath } });
-  return { ok: true, approvalId: bound.id };
+  return db.$transaction(async (tx) => {
+    await lockCustomerInvoice(tx, invoice.id);
+    const current = await tx.customerInvoice.findUnique({ where: { id: invoice.id }, select: { sentAt: true, status: true } });
+    if (!current || current.status === "VOID") return { ok: false, error: "This invoice draft is no longer available." };
+    const existing = await tx.approval.findFirst({
+      where: { type: "CUSTOMER_INVOICE", entityId: invoice.id, status: { in: ["PENDING", "APPROVED"] }, invalidatedAt: null },
+      orderBy: { createdAt: "desc" },
+    });
+    if (current.sentAt) return existing ? { ok: true, approvalId: existing.id } : { ok: false, error: "This invoice was already sent." };
+    if (existing?.contentHash === hash) {
+      await tx.customerInvoice.update({ where: { id: invoice.id }, data: { pdfPath: stored.storagePath } });
+      return { ok: true, approvalId: existing.id };
+    }
+    // A generic or obsolete pending row is not the approval of this exact
+    // version; retire it instead of reusing an invalidated pending decision.
+    await tx.approval.updateMany({
+      where: { type: "CUSTOMER_INVOICE", entityId: invoice.id, status: "PENDING" },
+      data: { status: "CANCELLED", invalidatedAt: sourcingNow(), invalidatedReason: "Replaced by a fresh invoice approval." },
+    });
+    const bound = await bindApproval({
+      client: tx,
+      organizationId: invoice.organizationId,
+      type: "CUSTOMER_INVOICE",
+      entityType: "CustomerInvoice",
+      entityId: invoice.id,
+      enquiryId: invoice.salesOrder.enquiryId,
+      contentHash: hash,
+      boundRecipient: recipient,
+      boundSender: sender,
+      boundMailboxRole: mailboxRole,
+      documentVersion: "v1",
+      payload,
+    });
+    await tx.customerInvoice.update({ where: { id: invoice.id }, data: { pdfPath: stored.storagePath } });
+    return { ok: true, approvalId: bound.id };
+  });
 }
 
 /**
@@ -598,7 +623,8 @@ export async function sendPurchaseOrderById(poId: string, policyVersion: number 
 export async function sendInvoiceById(invoiceId: string, policyVersion: number | null = null): Promise<{ ok: boolean; status?: string | null; reason?: string }> {
   const invoice = await db.customerInvoice.findUnique({ where: { id: invoiceId }, include: { lines: true, salesOrder: true, customer: true } });
   if (!invoice) return { ok: false, reason: "Invoice not found." };
-  const recipient = (invoice.customer?.email ?? invoice.salesOrder.customerEmail ?? "").trim();
+  if (invoice.status === "VOID") return { ok: false, status: "BLOCKED", reason: "A void invoice cannot be sent." };
+  const recipient = (invoice.salesOrder.customerEmail ?? "").trim();
   if (!recipient) return { ok: false, reason: "Invoice has no customer email." };
   const org = await db.organization.findUnique({ where: { id: invoice.organizationId }, select: { email: true, name: true } });
   const invoiceMailboxRole = mailboxRoleForApprovalType("CUSTOMER_INVOICE");
@@ -645,7 +671,9 @@ export async function sendInvoiceById(invoiceId: string, policyVersion: number |
     currentSender: invoiceSender,
     currentMailboxRole: invoiceMailboxRole,
   });
-  if (!invoicePreflight.ok) return { ok: false, status: "BLOCKED", reason: invoicePreflight.reason ?? "Owner approval is required before sending." };
+  if (!invoicePreflight.ok || (invoice.status === "AWAITING_APPROVAL" && !invoicePreflight.approvalId)) {
+    return { ok: false, status: "BLOCKED", reason: invoicePreflight.reason ?? "Owner approval is required before sending." };
+  }
   const operationKey = `customer-invoice:${invoice.id}`;
   const existingInvoiceMessage = await db.sourcingMessage.findUnique({
     where: { organizationId_operationKey: { organizationId: invoice.organizationId, operationKey } },

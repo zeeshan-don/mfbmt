@@ -39,6 +39,7 @@ export type LineMetrics = {
   remainingToProcure: Dec;
   remainingToDeliver: Dec;
   remainingToInvoice: Dec;
+  remainingToDraft: Dec;
   unbilledValue: Dec;
 };
 
@@ -177,7 +178,7 @@ export async function orderMetrics(tx: Prisma.TransactionClient, salesOrderId: s
     const invoiced = qty(
       sum(
         row.invoiceLines
-          .filter((line) => line.invoice.status !== "VOID")
+          .filter((line) => !["VOID", "AWAITING_APPROVAL"].includes(line.invoice.status))
           .map((line) => line.quantity),
       ),
     );
@@ -194,6 +195,8 @@ export async function orderMetrics(tx: Prisma.TransactionClient, salesOrderId: s
     );
 
     const remainingToInvoiceQty = qty(delivered.minus(invoiced));
+    const drafted = qty(sum(row.invoiceLines.filter((line) => line.invoice.status === "AWAITING_APPROVAL").map((line) => line.quantity)));
+    const remainingToDraftQty = qty(remainingToInvoiceQty.minus(drafted));
     const unitNet = money(row.unitPrice);
     const unbilled = remainingToInvoiceQty.gt(0)
       ? money(
@@ -228,6 +231,7 @@ export async function orderMetrics(tx: Prisma.TransactionClient, salesOrderId: s
       remainingToProcure,
       remainingToDeliver: qty(quantity.minus(delivered)),
       remainingToInvoice: remainingToInvoiceQty,
+      remainingToDraft: remainingToDraftQty,
       unbilledValue: unbilled,
     };
   });

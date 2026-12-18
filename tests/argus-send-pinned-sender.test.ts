@@ -74,6 +74,43 @@ describe("send-time split mailbox identity", () => {
     expect(mocks.getCurrentOrganization).not.toHaveBeenCalled();
   });
 
+  it("validates a Gmail profile before sending and threads only with RFC reply evidence", async () => {
+    mocks.resolveSendMailbox.mockReset().mockResolvedValue({
+      ...mailbox(address), provider: "gmail",
+    });
+    mocks.fetch.mockImplementation(async (url: string) => url.endsWith("/profile")
+      ? Response.json({ emailAddress: address })
+      : Response.json({ id: "new-outbound", threadId: "gmail-thread" }));
+    await expect(deliverThroughTransport({
+      ...quote, threadId: "gmail-thread", inReplyTo: "<quoted@example.test>",
+      references: "<first@example.test> fake-provider-id",
+    })).resolves.toMatchObject({ outcome: "SENT", simulated: false });
+    const [, request] = mocks.fetch.mock.calls[1];
+    const body = JSON.parse(request.body);
+    const mime = Buffer.from(body.raw, "base64url").toString("utf8");
+    expect(body.threadId).toBe("gmail-thread");
+    expect(mime).toContain("From: sales@example.test");
+    expect(mime).toContain("In-Reply-To: <quoted@example.test>");
+    expect(mime).toContain("References: <first@example.test> <quoted@example.test>");
+    expect(mime).not.toContain("fake-provider-id");
+  });
+
+  it("never sends from a wrong Gmail profile and treats a failed read check as a safe failure", async () => {
+    mocks.resolveSendMailbox.mockReset().mockResolvedValue({ ...mailbox(address), provider: "gmail" });
+    mocks.fetch.mockResolvedValueOnce(Response.json({ emailAddress: "other@example.test" }));
+    await expect(deliverThroughTransport(quote)).resolves.toMatchObject({
+      outcome: "FAILED_SAFE",
+      error: expect.stringMatching(/different sender/),
+    });
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+    mocks.fetch.mockReset().mockRejectedValueOnce(new Error("Profile endpoint unavailable"));
+    await expect(deliverThroughTransport(quote)).resolves.toMatchObject({
+      outcome: "FAILED_SAFE",
+      error: expect.stringMatching(/no email was sent/),
+    });
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it("builds the provider request with the unchanged split address and token", async () => {
     mocks.resolveSendMailbox.mockResolvedValueOnce(mailbox(address));
 

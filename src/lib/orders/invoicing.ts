@@ -19,6 +19,7 @@ import { lockSalesOrder, OrderLockError } from "./locks";
  */
 
 export const INVOICE_STATUS_LABELS: Record<string, string> = {
+  AWAITING_APPROVAL: "Awaiting approval",
   ISSUED: "Issued",
   PARTIALLY_PAID: "Partly paid",
   PAID: "Paid",
@@ -47,8 +48,61 @@ export type IssueInvoiceInput = {
 };
 
 export type IssueInvoiceResult =
-  | { ok: true; invoiceId: string; invoiceNumber: string; total: string; duplicate: boolean }
-  | { ok: false; error: string };
+  | { ok: true; invoiceId: string; invoiceNumber: string; total: string; duplicate: boolean; approvalRequired: boolean }
+  | { ok: false; error: string; code?: "NO_ELIGIBLE_LINES" };
+
+class NoInvoiceableDelivery extends Error {}
+
+export async function prepareInvoiceApproval(invoiceId: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const invoice = await db.customerInvoice.findUnique({
+      where: { id: invoiceId },
+      select: { id: true, status: true, sentAt: true, pdfPath: true },
+    });
+    if (!invoice || invoice.status === "VOID") return { ok: false, error: "This invoice draft is no longer available." };
+    if (invoice.sentAt) return { ok: true };
+    if (invoice.pdfPath && await db.approval.findFirst({
+      where: {
+        type: "CUSTOMER_INVOICE", entityId: invoice.id, status: { in: ["PENDING", "APPROVED"] },
+        contentHash: { not: null }, invalidatedAt: null,
+      },
+      select: { id: true },
+    })) return { ok: true };
+    const { bindInvoiceApproval } = await import("../commercial/sendFlow");
+    const bound = await bindInvoiceApproval(invoice.id);
+    if (!bound.ok || !bound.approvalId) {
+      return { ok: false, error: bound.error ?? "The invoice could not be placed in Approvals." };
+    }
+    return { ok: true };
+  } catch (error) {
+    console.error("[invoice] approval preparation failed", error);
+    return { ok: false, error: "The invoice draft could not be placed in Approvals. Retry preparation from the order." };
+  }
+}
+
+export async function prepareInvoiceForConfirmedDelivery(input: {
+  deliveryId: string;
+  userId: string;
+  actorLabel: string;
+}): Promise<{ ok: true; invoiceNumber?: string } | { ok: false; error: string }> {
+  const delivery = await db.delivery.findUnique({
+    where: { id: input.deliveryId },
+    select: { id: true, status: true, deliveredAt: true, salesOrderId: true, organizationId: true },
+  });
+  if (!delivery || delivery.status !== "DELIVERED") return { ok: false, error: "Confirm delivery before preparing an invoice." };
+  const { commercialWorkflowMode } = await import("../commercial/approvalBinding");
+  if ((await commercialWorkflowMode(delivery.organizationId)) !== "OWNER_APPROVAL") return { ok: true };
+  const result = await issueCustomerInvoice({
+    salesOrderId: delivery.salesOrderId,
+    deliveryId: delivery.id,
+    invoiceDate: delivery.deliveredAt,
+    idempotencyKey: `confirmed-delivery:${delivery.id}`,
+    userId: input.userId,
+    actorLabel: input.actorLabel,
+  });
+  if (!result.ok) return result.code === "NO_ELIGIBLE_LINES" ? { ok: true } : result;
+  return result.approvalRequired ? { ok: true, invoiceNumber: result.invoiceNumber } : { ok: true };
+}
 
 export async function issueCustomerInvoice(input: IssueInvoiceInput): Promise<IssueInvoiceResult> {
   const order = await db.salesOrder.findUnique({ where: { id: input.salesOrderId } });
@@ -56,6 +110,24 @@ export async function issueCustomerInvoice(input: IssueInvoiceInput): Promise<Is
   if (order.status === "CLOSED" || order.status === "CANCELLED") {
     return { ok: false, error: "This sales order is closed; no further invoice can be issued." };
   }
+
+  const { commercialWorkflowMode } = await import("../commercial/approvalBinding");
+  const requiresApproval = (await commercialWorkflowMode(order.organizationId)) === "OWNER_APPROVAL";
+  const complete = async (
+    invoice: { id: string; invoiceNumber: string; sentAt?: Date | null; total: Parameters<typeof toMoneyString>[0] },
+    duplicate: boolean,
+  ): Promise<IssueInvoiceResult> => {
+    if (requiresApproval) {
+      const prepared = await prepareInvoiceApproval(invoice.id);
+      if (!prepared.ok) {
+        return { ok: false, error: `Invoice ${invoice.invoiceNumber} was saved as a draft, but its approval is not ready: ${prepared.error}` };
+      }
+    }
+    return {
+      ok: true, invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, total: toMoneyString(invoice.total),
+      duplicate, approvalRequired: requiresApproval && !invoice.sentAt,
+    };
+  };
 
   const invoiceDateRaw = input.invoiceDate ? new Date(input.invoiceDate) : new Date();
   const invoiceDate = Number.isNaN(invoiceDateRaw.getTime()) ? new Date() : invoiceDateRaw;
@@ -78,7 +150,7 @@ export async function issueCustomerInvoice(input: IssueInvoiceInput): Promise<Is
     where: { organizationId_idempotencyKey: { organizationId: order.organizationId, idempotencyKey } },
   });
   if (existing) {
-    return { ok: true, invoiceId: existing.id, invoiceNumber: existing.invoiceNumber, total: toMoneyString(existing.total), duplicate: true };
+    return complete(existing, true);
   }
 
   const invoiceNumber = await nextNumber("INV");
@@ -88,7 +160,24 @@ export async function issueCustomerInvoice(input: IssueInvoiceInput): Promise<Is
       // Serialize invoicing with closure and other invoice attempts, then
       // recompute delivered/uninvoiced quantity under the lock.
       await lockSalesOrder(tx, order.id);
+      // A duplicate proof or parallel invoice attempt can reach this point
+      // after the first commit. Reuse that same draft under the order lock.
+      const current = await tx.customerInvoice.findUnique({
+        where: { organizationId_idempotencyKey: { organizationId: order.organizationId, idempotencyKey } },
+      });
+      if (current) return { invoice: current, duplicate: true };
       const metrics = await orderMetrics(tx, order.id);
+      const delivery = input.deliveryId ? await tx.delivery.findFirst({
+        where: { id: input.deliveryId, salesOrderId: order.id, status: "DELIVERED" },
+        include: { lines: true },
+      }) : null;
+      if (input.deliveryId && !delivery) throw new Error("Invoice quantities must belong to a confirmed delivery on this order.");
+      const deliveryQty = new Map(delivery?.lines.map((line) => [line.salesOrderLineId, qty(line.quantity)]) ?? []);
+      const eligibleQty = (metric: (typeof metrics.lines)[number]) => {
+        if (!delivery) return metric.remainingToDraft;
+        const allowed = deliveryQty.get(metric.id) ?? qty(0);
+        return allowed.lt(metric.remainingToDraft) ? allowed : metric.remainingToDraft;
+      };
       const targets: Array<{ lineId: string; description: string; unit: string; quantity: ReturnType<typeof qty>; unitPrice: ReturnType<typeof money>; discountPct: ReturnType<typeof dec>; taxRatePct: ReturnType<typeof dec> }> = [];
 
       if (requested) {
@@ -97,9 +186,10 @@ export async function issueCustomerInvoice(input: IssueInvoiceInput): Promise<Is
           if (!metric) throw new Error("An invoice line does not belong to this sales order.");
           const quantity = qty(line.quantity);
           if (quantity.lte(0)) throw new Error(`Invoice quantity for "${metric.description}" must be positive.`);
-          if (quantity.gt(metric.remainingToInvoice)) {
+          const remaining = eligibleQty(metric);
+          if (quantity.gt(remaining)) {
             throw new Error(
-              `Only ${metric.remainingToInvoice.toFixed(4)} ${metric.unit} of "${metric.description}" is delivered and not yet invoiced.`,
+              `Only ${remaining.toFixed(4)} ${metric.unit} of "${metric.description}" is delivered and not yet invoiced.`,
             );
           }
           const orderLine = await tx.salesOrderLine.findUnique({ where: { id: metric.id } });
@@ -116,14 +206,15 @@ export async function issueCustomerInvoice(input: IssueInvoiceInput): Promise<Is
         }
       } else {
         for (const metric of metrics.lines) {
-          if (metric.remainingToInvoice.lte(0)) continue;
+          const remaining = eligibleQty(metric);
+          if (remaining.lte(0)) continue;
           const orderLine = await tx.salesOrderLine.findUnique({ where: { id: metric.id } });
           if (!orderLine) throw new Error("Sales order line not found.");
           targets.push({
             lineId: metric.id,
             description: metric.description,
             unit: metric.unit,
-            quantity: metric.remainingToInvoice,
+            quantity: remaining,
             unitPrice: money(orderLine.unitPrice),
             discountPct: dec(orderLine.discountPct),
             taxRatePct: dec(orderLine.taxRatePct),
@@ -132,7 +223,7 @@ export async function issueCustomerInvoice(input: IssueInvoiceInput): Promise<Is
       }
 
       if (targets.length === 0) {
-        throw new Error("Nothing delivered is awaiting an invoice. Dispatch or confirm delivery first.");
+        throw new NoInvoiceableDelivery("Nothing delivered is awaiting an invoice. Dispatch or confirm delivery first.");
       }
 
       const computed = targets.map((line) => ({ line, totals: lineTotals(line) }));
@@ -149,7 +240,7 @@ export async function issueCustomerInvoice(input: IssueInvoiceInput): Promise<Is
           idempotencyKey,
           salesOrderId: order.id,
           customerId: order.customerId,
-          status: "ISSUED",
+          status: requiresApproval ? "AWAITING_APPROVAL" : "ISSUED",
           invoiceDate,
           dueDate,
           currency: order.currency,
@@ -184,55 +275,44 @@ export async function issueCustomerInvoice(input: IssueInvoiceInput): Promise<Is
         entityType: "CustomerInvoice",
         entityId: invoice.id,
         fromStatus: null,
-        toStatus: "ISSUED",
+        toStatus: invoice.status,
         actorId: input.userId,
         actorLabel: input.actorLabel,
-        reason: `Invoice ${invoiceNumber} issued`,
+        reason: requiresApproval ? `Invoice ${invoiceNumber} drafted for approval` : `Invoice ${invoiceNumber} issued`,
         meta: { salesOrderId: order.id, currency: order.currency, total: total.toFixed(4) },
       });
       await refreshSalesOrderStatus(tx, order.id, { id: input.userId, label: input.actorLabel });
-      return invoice;
+      return { invoice, duplicate: false };
     });
+    if (created.duplicate) return complete(created.invoice, true);
+    const invoice = created.invoice;
 
     await writeAudit({
       actorId: input.userId,
       actorLabel: input.actorLabel,
-      action: "customer_invoice.issued",
+      action: requiresApproval ? "customer_invoice.drafted" : "customer_invoice.issued",
       entityType: "CustomerInvoice",
-      entityId: created.id,
+      entityId: invoice.id,
       meta: {
-        invoiceNumber: created.invoiceNumber,
+        invoiceNumber: invoice.invoiceNumber,
         salesOrderId: order.id,
-        currency: created.currency,
-        subtotal: created.subtotal.toFixed(4),
-        taxAmount: created.taxAmount.toFixed(4),
-        total: created.total.toFixed(4),
-        dueDate: created.dueDate?.toISOString() ?? null,
+        currency: invoice.currency,
+        subtotal: invoice.subtotal.toFixed(4),
+        taxAmount: invoice.taxAmount.toFixed(4),
+        total: invoice.total.toFixed(4),
+        dueDate: invoice.dueDate?.toISOString() ?? null,
       },
     });
-    const workflowMode = await (await import("../commercial/approvalBinding")).commercialWorkflowMode(order.organizationId);
-    if (workflowMode === "OWNER_APPROVAL") {
-      const { bindInvoiceApproval } = await import("../commercial/sendFlow");
-      const bound = await bindInvoiceApproval(created.id);
-      if (bound.ok) {
-        await db.sourcingEvent.create({
-          data: {
-            enquiryId: order.enquiryId ?? null,
-            type: "customer_invoice.awaiting_approval",
-            payloadJson: JSON.stringify({ invoiceId: created.id, invoiceNumber: created.invoiceNumber, approvalId: bound.approvalId }),
-          },
-        }).catch(() => undefined);
-      }
-    }
-    return { ok: true, invoiceId: created.id, invoiceNumber: created.invoiceNumber, total: toMoneyString(created.total), duplicate: false };
+    return complete(invoice, false);
   } catch (error) {
+    if (error instanceof NoInvoiceableDelivery) return { ok: false, error: error.message, code: "NO_ELIGIBLE_LINES" };
     if (error instanceof OrderLockError) return { ok: false, error: error.message };
     if (typeof error === "object" && error && (error as { code?: string }).code === "P2002") {
       const raced = await db.customerInvoice.findUnique({
         where: { organizationId_idempotencyKey: { organizationId: order.organizationId, idempotencyKey } },
       });
       if (raced) {
-        return { ok: true, invoiceId: raced.id, invoiceNumber: raced.invoiceNumber, total: toMoneyString(raced.total), duplicate: true };
+        return complete(raced, true);
       }
     }
     if (error instanceof Error) return { ok: false, error: error.message };

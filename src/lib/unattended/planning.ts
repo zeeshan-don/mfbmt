@@ -3,6 +3,7 @@ import type { Prisma } from "@prisma/client";
 import { lockCommercialEnquiry } from "../commercial/enquiryLock";
 import { db, rawDb } from "../db";
 import { requireTenantId } from "../tenant";
+import { refreshSalesOrderStatus } from "../orders/state";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { sourcingNow } from "./clock";
@@ -909,6 +910,7 @@ export async function queuePlanAmendments(enquiryId: string): Promise<{
 type PreparedCommercialDispatch = {
   ok: true;
   approval?: { id: string | null; type: string; entityId: string; hash: string };
+  requireBoundApproval?: boolean;
   attachments: TransportAttachment[];
   threadId: string | null;
   inReplyTo: string | null;
@@ -1097,7 +1099,7 @@ async function prepareCommercialDispatch(
       where: { id: relatedId },
       include: { lines: true, salesOrder: true, customer: true },
     });
-    if (!invoice) return { ok: false, reason: "Invoice not found at dispatch." };
+    if (!invoice || invoice.status === "VOID") return { ok: false, reason: "Invoice was not found or was voided before dispatch." };
     let attachmentBuffer: Buffer | null = null;
     if (invoice.pdfPath) attachmentBuffer = await readBuffer(invoice.pdfPath).catch(() => null);
     if (!attachmentBuffer) {
@@ -1152,6 +1154,7 @@ async function prepareCommercialDispatch(
     return {
       ok: true,
       approval: { id: allowed.approvalId ?? null, type: "CUSTOMER_INVOICE", entityId: invoice.id, hash: contentHash },
+      requireBoundApproval: invoice.status === "AWAITING_APPROVAL",
       attachments: [{ filename: `${invoice.invoiceNumber}.pdf`, content: attachmentBuffer, contentType: "application/pdf" }],
       threadId: null,
       inReplyTo: null,
@@ -1174,7 +1177,14 @@ async function prepareCommercialDispatch(
   let threadId: string | null = null;
   let inReplyTo: string | null = null;
   let references: string | null = null;
-  if (message.threadId) {
+  if (message.kind === "NEGOTIATION" && message.batchId) {
+    const { verifyBatchNegotiationDispatch } = await import("./batchNegotiation");
+    const batchVerification = await verifyBatchNegotiationDispatch(message, policy);
+    if (!batchVerification.ok) return batchVerification;
+    threadId = batchVerification.threadId;
+    inReplyTo = batchVerification.inReplyTo;
+    references = batchVerification.references;
+  } else if (message.threadId) {
     const thread = await db.supplierThread.findUnique({
       where: { id: message.threadId },
       select: { providerThreadId: true, providerMessageId: true },
@@ -1183,7 +1193,6 @@ async function prepareCommercialDispatch(
     inReplyTo = thread?.providerMessageId ?? null;
     references = inReplyTo;
   }
-  void policy;
   return { ok: true, attachments, threadId, inReplyTo, references, html, attachmentHashes };
 }
 
@@ -1511,13 +1520,22 @@ export async function dispatchPendingForEnquiry(
         await recordPurchasePriceHistory({ organizationId: message.organizationId, purchaseOrderId: relatedId }).catch(() => undefined);
       }
       if (message.kind === "CUSTOMER_INVOICE" && relatedId) {
-        await db.customerInvoice.updateMany({
-          where: { id: relatedId },
-          data: {
+        await db.$transaction(async (tx) => {
+          const delivery = {
             sentAt,
             sentTo: message.recipient,
             providerMessageId: outcome.providerMessageId ?? null,
-          },
+          };
+          const issued = await tx.customerInvoice.updateMany({
+            where: { id: relatedId, status: "AWAITING_APPROVAL" },
+            data: { ...delivery, status: "ISSUED", issuedAt: sentAt },
+          });
+          if (!issued.count) {
+            await tx.customerInvoice.updateMany({ where: { id: relatedId }, data: delivery });
+          } else {
+            const invoice = await tx.customerInvoice.findUnique({ where: { id: relatedId }, select: { salesOrderId: true } });
+            if (invoice) await refreshSalesOrderStatus(tx, invoice.salesOrderId, {});
+          }
         });
       }
       sent += 1;
@@ -1609,7 +1627,7 @@ async function claimCommercialDispatch(
         reason = "The sourcing plan changed before sending. Review the current draft and approve again.";
       }
     }
-    if (!reason && ownerWorkflow) {
+    if (!reason && (ownerWorkflow || prepared.requireBoundApproval)) {
       const preparedApproval = prepared.approval;
       const currentApproval = preparedApproval?.id
         ? await tx.approval.findFirst({

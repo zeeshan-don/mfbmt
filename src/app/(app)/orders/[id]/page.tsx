@@ -11,7 +11,8 @@ import { orderProgress, SALES_ORDER_STATUS_LABELS } from "@/lib/orders/state";
 import { PURCHASE_ORDER_STATUS_LABELS, procurementPlan, purchaseOrdersForOrder } from "@/lib/orders/purchaseOrders";
 import { dealClosureSummary } from "@/lib/orders/closure";
 import { deliveriesForOrder } from "@/lib/orders/delivery";
-import { customerInvoicesForOrder } from "@/lib/orders/invoicing";
+import { customerInvoicesForOrder, INVOICE_STATUS_LABELS } from "@/lib/orders/invoicing";
+import { commercialWorkflowMode } from "@/lib/commercial/approvalBinding";
 import { customerPaymentsForOrder, supplierBillsForOrder } from "@/lib/orders/payments";
 import {
   approvePurchaseOrderAction,
@@ -91,6 +92,8 @@ export default async function SalesOrderPage({
   const openDiscrepancies = order.discrepancies.filter((discrepancy) => discrepancy.status === "OPEN");
   const blockingReasons = flags.blocking ? parseJson<string[]>(flags.blocking, []) : [];
   const closed = order.status === "CLOSED";
+  const ownerApprovalMode = (await commercialWorkflowMode(order.organizationId)) === "OWNER_APPROVAL";
+  const deliveryInvoices = new Map(invoices.filter((invoice) => invoice.deliveryId && invoice.status !== "VOID").map((invoice) => [invoice.deliveryId!, invoice]));
 
   return (
     <div className="space-y-5">
@@ -668,6 +671,14 @@ export default async function SalesOrderPage({
                       Record delivery
                     </Button>
                   </form>
+                ) : ownerApprovalMode && delivery.status === "DELIVERED" && !closed &&
+                  ((deliveryInvoices.get(delivery.id)?.status === "AWAITING_APPROVAL" && !deliveryInvoices.get(delivery.id)?.pdfPath) ||
+                   (!deliveryInvoices.has(delivery.id) && metrics.lines.some((line) => line.remainingToDraft.gt(0)))) ? (
+                  <form action={recordProofOfDeliveryAction}>
+                    <input type="hidden" name="deliveryId" value={delivery.id} />
+                    <input type="hidden" name="salesOrderId" value={order.id} />
+                    <Button type="submit" variant="secondary" size="sm">Retry invoice preparation</Button>
+                  </form>
                 ) : null}
               </li>
             ))}
@@ -754,11 +765,14 @@ export default async function SalesOrderPage({
                     <Td>{formatDate(invoice.invoiceDate, tz)}</Td>
                     <Td>{invoice.dueDate ? formatDate(invoice.dueDate, tz) : "—"}</Td>
                     <Td>
-                      <Badge tone={statusTone(invoice.status)}>{invoice.status.toLowerCase()}</Badge>
+                      <Badge tone={statusTone(invoice.status)}>{INVOICE_STATUS_LABELS[invoice.status] ?? invoice.status.toLowerCase()}</Badge>
+                      {invoice.status === "AWAITING_APPROVAL" && invoice.pdfPath ? (
+                        <ButtonLink href="/approvals" variant="ghost" size="sm">Review in Approvals</ButtonLink>
+                      ) : null}
                     </Td>
                     <Td align="right">{invoice.currency} {toMoneyString(invoice.total)}</Td>
                     <Td align="right">{toMoneyString(invoice.amountPaid)}</Td>
-                    <Td align="right">{toMoneyString(balance)}</Td>
+                    <Td align="right">{invoice.status === "AWAITING_APPROVAL" ? "Not issued" : toMoneyString(balance)}</Td>
                     <Td>
                       {invoice.allocations.length === 0
                         ? "—"
@@ -773,7 +787,7 @@ export default async function SalesOrderPage({
           <p className="px-4 py-3 text-sm text-muted">No customer invoice has been issued.</p>
         )}
 
-        {metrics.lines.some((line) => line.remainingToInvoice.gt(0)) && !closed ? (
+        {metrics.lines.some((line) => line.remainingToDraft.gt(0)) && !closed ? (
           <form action={issueInvoiceAction} className="space-y-2 border-t border-line px-4 py-4">
             <input type="hidden" name="operationKey" value={randomUUID()} />
             <input type="hidden" name="salesOrderId" value={order.id} />
@@ -805,13 +819,13 @@ export default async function SalesOrderPage({
                   {metrics.lines.map((line) => (
                     <tr key={line.id}>
                       <td className="px-2 py-1 text-ink">{line.description}</td>
-                      <td className="px-2 py-1 text-right tabular text-muted">{line.remainingToInvoice.toFixed(4)}</td>
+                      <td className="px-2 py-1 text-right tabular text-muted">{line.remainingToDraft.toFixed(4)}</td>
                       <td className="px-2 py-1">
                         <input
                           name={`invoice_${line.id}`}
                           className={inputClass}
-                          placeholder={line.remainingToInvoice.gt(0) ? line.remainingToInvoice.toFixed(4) : "—"}
-                          disabled={line.remainingToInvoice.lte(0)}
+                          placeholder={line.remainingToDraft.gt(0) ? line.remainingToDraft.toFixed(4) : "—"}
+                          disabled={line.remainingToDraft.lte(0)}
                         />
                       </td>
                     </tr>

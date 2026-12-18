@@ -46,7 +46,7 @@ export async function deriveSalesOrderStatus(
 ): Promise<string> {
   const metrics = await orderMetrics(tx, salesOrderId);
   const invoices = await tx.customerInvoice.findMany({
-    where: { salesOrderId, status: { not: "VOID" } },
+    where: { salesOrderId, status: { notIn: ["VOID", "AWAITING_APPROVAL"] } },
     select: { total: true, amountPaid: true },
   });
   const invoiceTotal = money(sum(invoices.map((invoice) => invoice.total)));

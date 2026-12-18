@@ -23,7 +23,7 @@ export async function reconcileInvoiceStatus(tx: Prisma.TransactionClient, invoi
     where: { id: invoiceId },
     select: { id: true, total: true, status: true, salesOrderId: true },
   });
-  if (!invoice || invoice.status === "VOID") return;
+  if (!invoice || invoice.status === "VOID" || invoice.status === "AWAITING_APPROVAL") return;
   const allocations = await tx.paymentAllocation.findMany({
     where: { invoiceId, payment: { status: "CONFIRMED" } },
     select: { amount: true },
@@ -148,6 +148,7 @@ export async function recordCustomerPayment(input: RecordCustomerPaymentInput): 
         });
         if (!invoice) throw new Error("An allocated invoice was not found.");
         if (invoice.status === "VOID") throw new Error("A void invoice cannot receive a payment.");
+        if (invoice.status === "AWAITING_APPROVAL") throw new Error("Approve and send this invoice before allocating payment.");
         if (!currency) currency = invoice.currency;
         if (currency !== invoice.currency.toUpperCase()) {
           throw new CurrencyMismatchError(

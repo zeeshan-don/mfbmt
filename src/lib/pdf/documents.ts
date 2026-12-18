@@ -268,7 +268,7 @@ export async function buildInvoicePdfBuffer(invoiceId: string): Promise<{ ok: tr
   if (!invoice) return { ok: false, error: "Invoice not found." };
   const org = await db.organization.findUnique({ where: { id: invoice.organizationId } });
   if (!org) return { ok: false, error: "Organization not found." };
-  const recipient = (invoice.customer?.email ?? invoice.salesOrder.customerEmail ?? "").trim();
+  const recipient = (invoice.salesOrder.customerEmail ?? "").trim();
   const buffer = await renderPdf({
     title: "TAX INVOICE",
     documentNumber: invoice.invoiceNumber,
@@ -276,7 +276,7 @@ export async function buildInvoicePdfBuffer(invoiceId: string): Promise<{ ok: tr
     metaLines: [invoice.dueDate ? `Due: ${invoice.dueDate.toISOString().slice(0, 10)}` : ""].filter(Boolean),
     party: {
       label: "BILL TO",
-      name: invoice.customer?.name ?? invoice.salesOrder.customerName,
+      name: invoice.salesOrder.customerName,
       lines: [recipient, invoice.customer?.taxNumber ? `TRN: ${invoice.customer.taxNumber}` : ""],
     },
     lines: invoice.lines.map((line) => ({

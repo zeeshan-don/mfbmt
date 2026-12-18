@@ -1,0 +1,90 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+const m = vi.hoisted(() => ({
+  inbound: vi.fn(), supplier: vi.fn(), acceptance: vi.fn(), counteroffer: vi.fn(), audit: vi.fn(),
+  rows: vi.fn(), token: vi.fn(), persist: vi.fn(), active: vi.fn(),
+}));
+vi.mock("../src/lib/workflow/enquiry", () => ({ ingestInboundMessage: m.inbound, isSenderExcluded: vi.fn() }));
+vi.mock("../src/lib/workflow/supplierReply", () => ({ ingestSupplierReply: m.supplier }));
+vi.mock("../src/lib/orders/customerAcceptance", () => ({ ingestCustomerAcceptanceReply: m.acceptance }));
+vi.mock("../src/lib/orders/customerCounteroffer", () => ({ ingestCustomerCounterofferReply: m.counteroffer }));
+vi.mock("../src/lib/audit", () => ({ writeAudit: m.audit }));
+vi.mock("../src/lib/email/mailboxes", () => ({
+  listMailboxConnections: m.rows, getMailboxAccessToken: m.token, updateMailboxPollState: m.persist,
+}));
+vi.mock("../src/lib/email/send", () => ({ activeEmailProvider: m.active }));
+vi.mock("../src/lib/tenant", () => ({ requireTenantId: async () => "tenant" }));
+vi.mock("../src/lib/concurrency/mutex", () => ({ withMutex: async (_key: string, fn: () => Promise<unknown>) => ({ acquired: true, value: await fn() }) }));
+
+import { syncEmailIntake } from "../src/lib/email/sync";
+
+const sales = "sales@example.test";
+const procurement = "procurement@example.test";
+type Role = "SALES" | "PROCUREMENT";
+const row = (role: Role, address: string, config: object = {}) => ({
+  id: role, organizationId: "tenant", role, address, status: "CONNECTED", provider: "GMAIL",
+  configJson: JSON.stringify({ accountEmail: address, ...config }),
+});
+const tables = {
+  SALES: [row("SALES", sales), [
+    { id: "customer1", from: "buyer@example.test", subject: "Need one valve" },
+  ]],
+  PROCUREMENT: [row("PROCUREMENT", procurement), [
+    { id: "supplier1", from: "vendor@example.test", subject: "Re: RFQ [ARGUS-RFQ:synthetic]" },
+    { id: "wrong1", from: "buyer@example.test", subject: "Misrouted customer mail" },
+  ]],
+} as const;
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  m.audit.mockResolvedValue(undefined);
+  m.persist.mockResolvedValue(true);
+  m.inbound.mockResolvedValue({ duplicate: false });
+  m.acceptance.mockResolvedValue({ handled: false });
+  m.counteroffer.mockResolvedValue({ handled: false });
+  m.supplier.mockImplementation(async (value) => ({ handled: value.from === "vendor@example.test", duplicate: false }));
+  m.token.mockImplementation(async (v) => v.role);
+  m.rows.mockResolvedValue([tables.SALES[0], tables.PROCUREMENT[0]]);
+  vi.stubGlobal("fetch", vi.fn(async (input: string | URL, init?: RequestInit) => {
+    const url = new URL(input);
+    const role = ((init?.headers as Record<string, string>).Authorization?.split(" ").at(-1)) as Role;
+    expect(url.origin).toBe("https://gmail.googleapis.com");
+    const table = tables[role];
+    if (url.pathname.endsWith("/profile")) return Response.json({ emailAddress: table[0].address, historyId: role === "SALES" ? "100" : "200" });
+    if (url.pathname.endsWith("/messages")) return Response.json({ messages: table[1].map(({ id }) => ({ id })) });
+    const payload = table[1].find(({ id }) => url.pathname.endsWith("/" + id));
+    if (!payload) throw new Error("Unexpected synthetic request");
+    return Response.json({
+      id: payload.id, threadId: "thread-" + payload.id, labelIds: ["INBOX"],
+      payload: {
+        mimeType: "text/plain",
+        headers: [
+          { name: "From", value: payload.from }, { name: "Subject", value: payload.subject },
+          { name: "Message-ID", value: "<" + payload.id + "@example.test>" },
+          { name: "In-Reply-To", value: "<original-quote@example.test>" },
+        ],
+        body: { data: Buffer.from("Synthetic item and offer evidence.").toString("base64url") },
+      },
+    });
+  }));
+});
+afterEach(() => vi.unstubAllGlobals());
+
+it("uses distinct Gmail tokens, routes Sales intake and Procurement replies, and persists separate cursors", async () => {
+  const result = await syncEmailIntake({ trigger: "poll" });
+  expect(result).toMatchObject({ ok: true, processed: 2, skipped: 1 });
+  expect(m.inbound).toHaveBeenCalledTimes(1);
+  expect(m.inbound).toHaveBeenCalledWith(expect.objectContaining({ externalMessageId: "<customer1@example.test>" }));
+  expect(m.supplier).toHaveBeenCalledWith(expect.objectContaining({
+    mailboxRole: "PROCUREMENT", mailboxAddress: procurement, from: "vendor@example.test",
+    inReplyTo: "<original-quote@example.test>", providerThreadId: "thread-supplier1",
+  }));
+  expect(m.audit).toHaveBeenCalledWith(expect.objectContaining({ action: "email.wrong_inbox_quarantined" }));
+  expect(m.persist).toHaveBeenCalledWith(expect.objectContaining({
+    row: expect.objectContaining({ role: "SALES" }), config: expect.objectContaining({ historyId: "100" }),
+  }));
+  expect(m.persist).toHaveBeenCalledWith(expect.objectContaining({
+    row: expect.objectContaining({ role: "PROCUREMENT" }), config: expect.objectContaining({ historyId: "200" }),
+  }));
+  expect(m.active).not.toHaveBeenCalled();
+});

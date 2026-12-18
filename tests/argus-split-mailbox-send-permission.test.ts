@@ -92,7 +92,19 @@ describe("split mailbox send preflight", () => {
     expect(mocks.fetch).not.toHaveBeenCalled();
   });
 
-  it.each(["GMAIL", "ZOHO_MAIL"])("retains %s preflight behavior without Outlook metadata", async (provider) => {
+  it("requires Gmail role-specific sending consent and a matching verified address", async () => {
+    const scope = "https://www.googleapis.com/auth/gmail.send";
+    mocks.findFirst.mockResolvedValue(fixture({ sendingEnabled: true, accountEmail: "sales@example.test", grantedScopes: [] }, "GMAIL"));
+    await expect(resolveSendMailbox("SALES")).resolves.toMatchObject({ mode: "SPLIT", ok: false });
+    mocks.findFirst.mockResolvedValue(fixture({ sendingEnabled: true, accountEmail: "wrong@example.test", grantedScopes: [scope] }, "GMAIL"));
+    await expect(resolveSendMailbox("SALES")).resolves.toMatchObject({ mode: "SPLIT", ok: false });
+    expect(mocks.decrypt).not.toHaveBeenCalled();
+    mocks.findFirst.mockResolvedValue(fixture({ sendingEnabled: true, accountEmail: "Sales@example.test", grantedScopes: [scope] }, "GMAIL"));
+    await expect(resolveSendMailbox("SALES")).resolves.toMatchObject({ mode: "SPLIT", ok: true, provider: "gmail" });
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(["ZOHO_MAIL"])("retains %s preflight behavior without Outlook metadata", async (provider) => {
     mocks.findFirst.mockResolvedValue(fixture({}, provider));
 
     await expect(resolveSendMailbox("SALES")).resolves.toMatchObject({

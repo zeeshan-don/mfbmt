@@ -4,7 +4,7 @@ import { getIntegration, readSecrets, readSecretsDetailed, saveIntegration } fro
 import { parseJson } from "../json";
 import { signPayload, verifySignedPayload, timingSafeEqual } from "../crypto";
 import { graphErrorDetail, graphFetch, graphMailboxProfile } from "./graph";
-import { getMailboxConnection, isSplitMailboxMode, readMailboxSecrets, saveMailboxConnection, type MailboxRole } from "./mailboxes";
+import { getMailboxConnection, isSplitMailboxMode, readMailboxSecrets, saveGmailOAuthMailboxConnection, saveMailboxConnection, type MailboxRole, type MailboxRow } from "./mailboxes";
 
 /**
  * OAuth for the company mailbox.
@@ -165,28 +165,116 @@ export function microsoftConfigured(): boolean {
 
 // ── Gmail (unchanged behaviour) ─────────────────────────────────────────────
 
+export const GMAIL_READ_SCOPE = SCOPES.gmail[0];
+export const GMAIL_SEND_SCOPE = SCOPES.gmail[1];
+const GMAIL_IDENTITY_SCOPES = ["openid", "email"] as const;
+const GMAIL_PROFILE_URL = "https://gmail.googleapis.com/gmail/v1/users/me/profile";
+const GOOGLE_IDENTITY_URL = "https://openidconnect.googleapis.com/v1/userinfo";
+const mailboxEmailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export type GmailOAuthIntent = "read" | "send";
+export type GmailOAuthState = {
+  provider: "gmail";
+  organizationId: string;
+  userId: string;
+  nonce: string;
+  verifier: string;
+  intent: GmailOAuthIntent;
+  mailboxRole: MailboxRole | null;
+  expectedEmail: string | null;
+  expectedBinding: string | null;
+};
+
+export function gmailConfigured(): boolean {
+  return Boolean(env.GMAIL_CLIENT_ID && env.GMAIL_CLIENT_SECRET);
+}
+
 export function gmailRedirectUri(): string {
   const configured = (env.GMAIL_REDIRECT_URI ?? "").trim();
   if (configured) return configured;
   return `${(env.APP_URL ?? "").replace(/\/+$/, "")}/api/integrations/gmail/callback`;
 }
 
-export function buildAuthUrl(provider: "gmail" | "microsoft", state: string): string | null {
-  if (provider === "gmail") {
-    if (!env.GMAIL_CLIENT_ID || !env.GMAIL_CLIENT_SECRET) return null;
-    const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
-    url.searchParams.set("client_id", env.GMAIL_CLIENT_ID);
-    url.searchParams.set("redirect_uri", gmailRedirectUri());
-    url.searchParams.set("response_type", "code");
-    url.searchParams.set("scope", SCOPES.gmail.join(" "));
-    url.searchParams.set("access_type", "offline");
-    url.searchParams.set("prompt", "consent");
-    url.searchParams.set("state", state);
-    return url.toString();
+export function normalizeGmailMailboxEmail(value: string | null | undefined): string | null {
+  const address = (value ?? "").trim().toLowerCase();
+  return mailboxEmailPattern.test(address) ? address : null;
+}
+
+export function gmailMailboxBinding(row: Pick<MailboxRow, "id" | "provider" | "address" | "status" | "configJson"> | null): string | null {
+  if (!row) return null;
+  const config = parseJson<{ googleSubject?: string; sendingEnabled?: boolean }>(row.configJson, {});
+  return crypto.createHash("sha256").update(JSON.stringify([
+    row.id, row.provider, row.address, row.status, config.googleSubject ?? null, config.sendingEnabled === true,
+  ])).digest("base64url");
+}
+
+export function createGmailOAuthState(input: {
+  organizationId: string;
+  userId: string;
+  intent: GmailOAuthIntent;
+  mailboxRole: MailboxRole | null;
+  expectedEmail: string | null;
+  expectedBinding?: string | null;
+}): { state: string; cookieValue: string; challenge: string } {
+  const { verifier, challenge } = createPkcePair();
+  const nonce = crypto.randomBytes(24).toString("base64url");
+  const payload: GmailOAuthState = { provider: "gmail", ...input, expectedBinding: input.expectedBinding ?? null, verifier, nonce };
+  return { state: nonce, cookieValue: signPayload(payload, 600), challenge };
+}
+
+export function verifyGmailOAuthState(input: {
+  cookieValue: string | undefined;
+  returnedState: string | null;
+  organizationId: string;
+  userId: string;
+}): { ok: true; data: GmailOAuthState } | { ok: false; error: string } {
+  if (!input.cookieValue || !input.returnedState) {
+    return { ok: false, error: "The Gmail sign-in attempt expired. Start again." };
   }
-  if (!microsoftConfigured()) return null;
-  // Legacy callers must use createMicrosoftOAuthState + microsoftAuthorizeUrl.
-  return null;
+  const verified = verifySignedPayload<GmailOAuthState>(input.cookieValue);
+  if (!verified.ok) return { ok: false, error: "The Gmail sign-in attempt expired. Start again." };
+  const state = verified.data;
+  if (state.provider !== "gmail" ||
+      state.organizationId !== input.organizationId ||
+      state.userId !== input.userId ||
+      typeof state.nonce !== "string" ||
+      !timingSafeEqual(state.nonce, input.returnedState) ||
+      typeof state.verifier !== "string" ||
+      !/^[A-Za-z0-9_-]{43,128}$/.test(state.verifier) ||
+      (state.intent !== "read" && state.intent !== "send") ||
+      (state.expectedBinding !== null &&
+        (typeof state.expectedBinding !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(state.expectedBinding))) ||
+      (state.mailboxRole !== null && state.mailboxRole !== "SALES" && state.mailboxRole !== "PROCUREMENT") ||
+      (state.mailboxRole !== null &&
+        (typeof state.expectedEmail !== "string" || !normalizeGmailMailboxEmail(state.expectedEmail)))) {
+    return { ok: false, error: "The Gmail sign-in state did not match this owner, company, or mailbox role. Start again." };
+  }
+  return { ok: true, data: state };
+}
+
+export function gmailAuthorizeUrl(input: {
+  state: string;
+  codeChallenge: string;
+  intent: GmailOAuthIntent;
+  mailboxRole: MailboxRole | null;
+  loginHint?: string | null;
+}): string {
+  const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+  url.searchParams.set("client_id", env.GMAIL_CLIENT_ID);
+  url.searchParams.set("redirect_uri", gmailRedirectUri());
+  url.searchParams.set("response_type", "code");
+  const scopes = input.mailboxRole && input.intent === "read"
+    ? [GMAIL_READ_SCOPE, ...GMAIL_IDENTITY_SCOPES]
+    : [...SCOPES.gmail];
+  url.searchParams.set("scope", scopes.join(" "));
+  url.searchParams.set("access_type", "offline");
+  url.searchParams.set("prompt", input.intent === "send" ? "consent" : "consent select_account");
+  url.searchParams.set("state", input.state);
+  url.searchParams.set("code_challenge", input.codeChallenge);
+  url.searchParams.set("code_challenge_method", "S256");
+  const loginHint = normalizeGmailMailboxEmail(input.loginHint);
+  if (loginHint) url.searchParams.set("login_hint", loginHint);
+  return url.toString();
 }
 
 type TokenResponse = {
@@ -213,35 +301,159 @@ async function requestToken(provider: "gmail" | "microsoft", body: Record<string
   return (await response.json()) as TokenResponse;
 }
 
-/** Gmail only. Microsoft connections use exchangeMicrosoftCode. */
-export async function exchangeCode(provider: "gmail" | "microsoft", code: string, _state: string) {
-  if (provider === "microsoft") {
-    return { ok: false as const, error: "Use the Microsoft sign-in flow to connect Outlook." };
+type GmailRoleIdentity = { accountEmail?: string; googleSubject?: string; grantedScopes?: string[]; sendingEnabled?: boolean; syncStatus?: string };
+
+export async function exchangeGmailCode(input: {
+  code: string;
+  codeVerifier: string;
+  intent: GmailOAuthIntent;
+  mailboxRole: MailboxRole | null;
+  expectedEmail: string | null;
+  expectedBinding?: string | null;
+}): Promise<{ ok: true; accountEmail: string | null; sendingEnabled: boolean } | { ok: false; error: string }> {
+  const role = input.mailboxRole;
+  if (!role && await isSplitMailboxMode()) {
+    return { ok: false, error: "This workspace uses separate mailboxes. Connect Gmail from the Sales or Procurement card." };
+  }
+  const expected = normalizeGmailMailboxEmail(input.expectedEmail);
+  if (role && !expected) {
+    return { ok: false, error: "Enter the expected address for this mailbox before connecting Gmail." };
   }
   const tokens = await requestToken("gmail", {
-    code,
+    code: input.code,
     client_id: env.GMAIL_CLIENT_ID,
     client_secret: env.GMAIL_CLIENT_SECRET,
     redirect_uri: gmailRedirectUri(),
     grant_type: "authorization_code",
+    code_verifier: input.codeVerifier,
   });
   if (!tokens.access_token) {
-    return { ok: false as const, error: tokens.error_description ?? tokens.error ?? "Token exchange failed." };
+    return { ok: false, error: "Google did not authorise Gmail. Start again from Settings and grant the requested access." };
   }
-  await saveIntegration({
-    key: "GMAIL",
+  const expiresAt = String(Date.now() + (tokens.expires_in ?? 3600) * 1000);
+  if (!role) {
+    // Leave single-mailbox integrations on their existing credential store.
+    await saveIntegration({
+      key: "GMAIL",
+      status: "CONNECTED",
+      secrets: {
+        ACCESS_TOKEN: tokens.access_token,
+        REFRESH_TOKEN: tokens.refresh_token ?? "",
+        EXPIRES_AT: expiresAt,
+      },
+      lastError: null,
+    });
+    return { ok: true, accountEmail: null, sendingEnabled: true };
+  }
+
+  // Trust Google responses authenticated by the just-exchanged bearer, not a
+  // browser-supplied address or an unverified token payload.
+  const headers = { Authorization: `Bearer ${tokens.access_token}` };
+  const [profileResponse, identityResponse] = await Promise.all([
+    fetch(GMAIL_PROFILE_URL, { headers, cache: "no-store" }),
+    fetch(GOOGLE_IDENTITY_URL, { headers, cache: "no-store" }),
+  ]);
+  if (!profileResponse.ok || !identityResponse.ok) {
+    return { ok: false, error: "Gmail could not verify this mailbox and Google account. Grant read and account identity access, then retry." };
+  }
+  const profile = await profileResponse.json() as { emailAddress?: string };
+  const identity = await identityResponse.json() as { sub?: string; email?: string; email_verified?: boolean };
+  const address = typeof profile.emailAddress === "string" ? normalizeGmailMailboxEmail(profile.emailAddress) : null;
+  const subject = typeof identity.sub === "string" && identity.sub.length > 0 ? identity.sub : null;
+  const verifiedIdentityAddress = typeof identity.email === "string" ? normalizeGmailMailboxEmail(identity.email) : null;
+  if (!address || !subject || identity.email_verified !== true || verifiedIdentityAddress !== address) {
+    return { ok: false, error: "Google did not verify the signed-in Gmail address. This role was not changed." };
+  }
+  if (address !== expected) {
+    return { ok: false, error: "The verified Gmail address does not match the address chosen for this role. Select that Google account and try again." };
+  }
+
+  const [previous, other] = await Promise.all([
+    getMailboxConnection(role),
+    getMailboxConnection(role === "SALES" ? "PROCUREMENT" : "SALES"),
+  ]);
+  if (input.expectedBinding !== undefined && gmailMailboxBinding(previous) !== input.expectedBinding) {
+    return { ok: false, error: "The mailbox was changed after Gmail sign-in started. Start again from Settings." };
+  }
+  const config = parseJson<GmailRoleIdentity>(previous?.configJson ?? "{}", {});
+  const otherConfig = parseJson<GmailRoleIdentity>(other?.configJson ?? "{}", {});
+  if (other && (normalizeGmailMailboxEmail(other.address) === address ||
+      (other.provider === "GMAIL" && otherConfig.googleSubject === subject))) {
+    return { ok: false, error: "This Google account is already assigned to the other mailbox role. Choose a different mailbox." };
+  }
+
+  const activeConnection = Boolean(previous && previous.status !== "DISCONNECTED");
+  const sameAccount = previous?.provider === "GMAIL" && config.googleSubject === subject &&
+    normalizeGmailMailboxEmail(previous.address) === address;
+  if (activeConnection && !sameAccount) {
+    return { ok: false, error: "This Gmail role is already connected to a different account. Disconnect it before changing the mailbox." };
+  }
+  if (input.intent === "send" && (!activeConnection || !sameAccount)) {
+    return { ok: false, error: "Connect the intended Gmail account for this role before enabling sending." };
+  }
+
+  const granted = parseScopeList(tokens.scope, []);
+  if (!granted.includes(GMAIL_READ_SCOPE)) {
+    return { ok: false, error: "Google did not grant Gmail read access for this mailbox." };
+  }
+  if (input.intent === "send" && !granted.includes(GMAIL_SEND_SCOPE)) {
+    return { ok: false, error: "Google did not grant Gmail sending access for this mailbox." };
+  }
+
+  // Only a verified, already-bound role can contribute an earlier token. A
+  // newly approved send grant must have its own usable offline refresh token.
+  const oldSecrets = previous && activeConnection && sameAccount ? await readMailboxSecrets(previous) : {};
+  const previousSend = Boolean(sameAccount && activeConnection && config.sendingEnabled === true &&
+    Array.isArray(config.grantedScopes) && config.grantedScopes.includes(GMAIL_SEND_SCOPE) && oldSecrets.REFRESH_TOKEN);
+  const sendingEnabled = input.intent === "send" || previousSend;
+  const preserveSendRefresh = input.intent === "read" && previousSend && !granted.includes(GMAIL_SEND_SCOPE);
+  const canReuseOldRefresh = input.intent === "read" || previousSend;
+  const refreshToken = preserveSendRefresh
+    ? oldSecrets.REFRESH_TOKEN
+    : tokens.refresh_token || (canReuseOldRefresh ? oldSecrets.REFRESH_TOKEN : "");
+  if (!refreshToken) {
+    return { ok: false, error: "Google did not grant offline access for this mailbox. Reconnect and allow continued access." };
+  }
+  const scopes = [...new Set([...granted.filter((scope) => scope !== GMAIL_SEND_SCOPE || sendingEnabled),
+    ...(sendingEnabled ? [GMAIL_SEND_SCOPE] : [])])];
+  const saved = await saveGmailOAuthMailboxConnection({
+    role,
+    googleSubject: subject,
+    previous,
+    address,
+    displayName: null,
     status: "CONNECTED",
+    config: {
+      provider: "gmail",
+      accountEmail: address,
+      googleSubject: subject,
+      grantedScopes: scopes,
+      sendingEnabled,
+      syncStatus: input.intent === "send" ? (config.syncStatus ?? "IDLE") : "CONNECTING",
+      pushStatus: "NOT_CONFIGURED",
+      ...(!sameAccount || !activeConnection ? {
+        // Never seed historyId from getProfile: the first bounded poll must
+        // ingest recent mail instead of beginning after the current mailbox.
+        historyId: null, gmailSplitContinuation: null, deltaLink: null, sentDeltaLink: null, subscriptionId: null,
+        subscriptionExpiresAt: null, initialSyncCompleted: false, stats: null,
+      } : {}),
+    },
     secrets: {
       ACCESS_TOKEN: tokens.access_token,
-      REFRESH_TOKEN: tokens.refresh_token ?? "",
-      EXPIRES_AT: String(Date.now() + (tokens.expires_in ?? 3600) * 1000),
+      REFRESH_TOKEN: refreshToken,
+      EXPIRES_AT: preserveSendRefresh ? "0" : expiresAt,
+      GRANTED_SCOPES: scopes.join(" "),
     },
     lastError: null,
   });
-  return { ok: true as const };
+  if (saved === "duplicate") {
+    return { ok: false, error: "This Google account is already assigned to the other mailbox role. Choose a different mailbox." };
+  }
+  if (saved === "changed") {
+    return { ok: false, error: "The mailbox was changed during Gmail sign-in. Start again from Settings." };
+  }
+  return { ok: true, accountEmail: address, sendingEnabled };
 }
-
-// ── Microsoft connection ────────────────────────────────────────────────────
 
 export type MicrosoftTokenSet = {
   accessToken: string;

@@ -3,7 +3,7 @@ import { db, rawDb } from "../db";
 import { requireTenantId } from "../tenant";
 import { parseJson, stringifyJson } from "../json";
 import { sourcingNow } from "./clock";
-import { getSourcingPolicy, outreachPermission, followUpPermission, negotiationPermission, isCompanyRoundMode, type SourcingPolicyRecord } from "./policy";
+import { getSourcingPolicy, outreachPermission, followUpPermission, negotiationPermission, isCompanyRoundMode, isOwnerApprovalWorkflow, type SourcingPolicyRecord } from "./policy";
 import { discoverEnquiryLines, ensureDiscoveryRecords } from "./discovery";
 import {
   createOrUpdateCollectionPlan,
@@ -23,6 +23,7 @@ import {
 import { deliverThroughTransport } from "./transport";
 import { mailboxRoleForOutboundKind, mailboxSenderForRole } from "../email/mailboxes";
 import { runCompanySourcingTick } from "./rounds";
+import { companyEnquirySettlementReadiness, processCompanyNegotiationsForEnquiry } from "./batchNegotiation";
 
 export type UnattendedRunSummary = {
   policyMode: true;
@@ -227,6 +228,68 @@ export async function queueRemindersForEnquiry(enquiryId: string): Promise<numbe
   return created;
 }
 
+async function advanceCompanyAllocationAndQuote(input: {
+  enquiryId: string;
+  actorId: string | null;
+  actorLabel: string;
+  policy: SourcingPolicyRecord;
+  autoRelease?: boolean;
+  summary: UnattendedRunSummary;
+}) {
+  const { enquiryId, actorId, actorLabel, policy, summary } = input;
+  if (policy.pausedAt || !outreachPermission(policy).allowed) {
+    summary.blockedReason = policy.pausedAt ? "Sourcing automation is paused." : outreachPermission(policy).reason;
+    return;
+  }
+  const latest = await db.sourcingAllocationPlan.findFirst({ where: { enquiryId }, orderBy: { version: "desc" } });
+  // A replacement after release still needs an explicit owner re-approval.
+  if (latest?.status === "RELEASED") await checkReleasedPlanValidity(enquiryId);
+  const computed = await computeAllocationCandidate(enquiryId);
+  const coverageComplete = parseJson<{ complete?: boolean }>(computed.plan.coverageJson, {}).complete === true;
+  summary.allocation = {
+    planId: computed.plan.id,
+    version: computed.plan.version,
+    status: computed.plan.status,
+    standardTotal: computed.summary.standardTotal,
+    fasterTotal: computed.summary.fasterTotal,
+    firstComparableTotal: computed.summary.firstComparableTotal,
+    quotedReduction: computed.summary.quotedReduction,
+    realizedSavings: computed.summary.realizedSavings,
+    coverageComplete,
+    released: computed.plan.status === "RELEASED",
+  };
+  if (computed.plan.status === "CANDIDATE") {
+    const previouslyInvalidated = await db.sourcingAllocationPlan.count({ where: { enquiryId, status: "INVALIDATED" } });
+    if (!coverageComplete) {
+      summary.allocation.releaseReason = "Allocation plan is incomplete; unresolved lines remain.";
+    } else if (previouslyInvalidated > 0 || input.autoRelease === false) {
+      summary.allocation.releaseReason = "An owner must release this allocation before preparing the customer quotation.";
+    } else {
+      const release = await releaseAllocationPlan({ enquiryId, actorId, actorLabel });
+      summary.allocation.released = release.released;
+      summary.allocation.status = release.released ? "RELEASED" : computed.plan.status;
+      summary.allocation.releaseReason = release.reason;
+    }
+  }
+  if (!summary.allocation.released || !policy.resaleMode || !policy.customerQuotingEnabled) return;
+  // Company-round settlement prepares a bound draft; only an owner may send it.
+  if (!isOwnerApprovalWorkflow(policy) || !actorId) {
+    summary.customerQuote = {
+      attempted: false,
+      reason: "An active owner and the owner-approval workflow are required to prepare this company-round quotation.",
+    };
+    return;
+  }
+  const quote = await createAndSendCustomerQuotation({ enquiryId, actorId, actorLabel });
+  summary.customerQuote = {
+    attempted: true,
+    quotationId: quote.quotationId,
+    quoteNumber: quote.quoteNumber,
+    messageStatus: quote.messageStatus,
+    reason: quote.reason,
+  };
+}
+
 export async function runUnattendedForEnquiry(
   enquiryId: string,
   options: { autoRelease?: boolean } = {},
@@ -273,6 +336,17 @@ export async function runUnattendedForEnquiry(
   // Company-wide scheduled rounds replace per-enquiry RFQ dispatch. Discovery
   // and verified customer acceptance processing continue between rounds.
   if (isCompanyRoundMode(policy)) {
+    if (!policy.pausedAt) {
+      await processCompanyNegotiationsForEnquiry(enquiryId, policy);
+      const readiness = await companyEnquirySettlementReadiness(enquiryId, policy);
+      if (readiness.ready) {
+        await advanceCompanyAllocationAndQuote({ enquiryId, actorId, actorLabel, policy, autoRelease: options.autoRelease, summary });
+      } else {
+        summary.blockedReason = readiness.reason;
+      }
+    } else {
+      summary.blockedReason = "Sourcing automation is paused.";
+    }
     const quotations = await db.customerQuotation.findMany({
       where: { enquiryId },
       select: { id: true },

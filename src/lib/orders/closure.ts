@@ -122,7 +122,7 @@ export async function dealClosureSummaryTx(
   const [metrics, invoices, bills, discrepancies, pendingAcks, pos, policy] = await Promise.all([
     orderMetrics(tx, salesOrderId),
     tx.customerInvoice.findMany({
-      where: { salesOrderId, status: { not: "VOID" } },
+      where: { salesOrderId, status: { notIn: ["VOID", "AWAITING_APPROVAL"] } },
       select: { total: true, amountPaid: true, currency: true },
     }),
     tx.supplierBill.findMany({

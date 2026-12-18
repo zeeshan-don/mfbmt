@@ -14,13 +14,17 @@ export async function readMailboxSetupState(row: MailboxRow) {
   );
   const scopes = Array.isArray(config.grantedScopes) ? config.grantedScopes : [];
   const outlook = row.provider === "MICROSOFT365";
+  const gmail = row.provider === "GMAIL";
+  const gmailIdentityVerified = typeof config.googleSubject === "string" && Boolean(config.googleSubject.trim());
+  const gmailRead = "https://www.googleapis.com/auth/gmail.readonly";
+  const gmailSend = "https://www.googleapis.com/auth/gmail.send";
   const supported = outlook || row.provider === "GMAIL" || row.provider === "ZOHO_MAIL";
   const connected = row.status === "CONNECTED" && supported && hasUsableCredentials &&
     /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address) && typeof config.accountEmail === "string" &&
-    config.accountEmail.trim().toLowerCase() === address && (!outlook || scopes.includes("Mail.Read"));
-  const sendingEnabled = connected && (outlook
-    ? config.sendingEnabled === true && scopes.includes("Mail.Send")
-    : config.sendingEnabled === true);
+    config.accountEmail.trim().toLowerCase() === address &&
+    (!outlook || scopes.includes("Mail.Read")) && (!gmail || (gmailIdentityVerified && scopes.includes(gmailRead)));
+  const sendingEnabled = connected && config.sendingEnabled === true &&
+    (!outlook || scopes.includes("Mail.Send")) && (!gmail || scopes.includes(gmailSend));
   return { connected, sendingEnabled, address };
 }
 

@@ -51,9 +51,9 @@ export default async function OnboardingPage({
   const splitEmailReady = Boolean(splitEmail?.distinctIdentities && splitEmail.intakeReady && splitEmail.sendingReady);
   const splitEmailDetail = (splitEmail?.roles ?? []).map(({ role, address, connected, sendingEnabled }) => {
     const label = role === "SALES" ? "Sales" : "Procurement";
-    if (!connected) return label + ": connect Outlook.";
+    if (!connected) return label + ": connect Gmail or Outlook.";
     return label + " (" + address + "): " + (sendingEnabled ? "read access and sending consent recorded." : "read access only; enable sending.");
-  }).join(" ") + (splitEmail?.intakeReady && !splitEmail.distinctIdentities ? " Choose a different Outlook address for each mailbox." : "");
+  }).join(" ") + (splitEmail?.intakeReady && !splitEmail.distinctIdentities ? " Choose a different address for each mailbox." : "");
   const failedJobs = jobs.find((row) => row.status === JOB_STATUS.FAILED)?._count._all ?? 0;
   const pendingJobs = jobs
     .filter((row) => row.status === JOB_STATUS.QUEUED || row.status === JOB_STATUS.PROCESSING)

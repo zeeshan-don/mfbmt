@@ -9,6 +9,7 @@ import { recordOrderEvent } from "./events";
 import { refreshSalesOrderStatus } from "./state";
 import { lockSalesOrder, lockStockForProduct, OrderLockError } from "./locks";
 import { recordLearningEvent } from "../learning/events";
+import { prepareInvoiceForConfirmedDelivery } from "./invoicing";
 
 /**
  * Customer dispatch and delivery.
@@ -241,10 +242,20 @@ export async function recordProofOfDelivery(input: {
   notes?: string | null;
   userId: string;
   actorLabel: string;
-}): Promise<{ ok: true; status: string } | { ok: false; error: string }> {
+}): Promise<{ ok: true; status: string; invoiceNumber?: string } | { ok: false; error: string }> {
+  const complete = async () => {
+    try {
+      const invoice = await prepareInvoiceForConfirmedDelivery(input);
+      if (!invoice.ok) return { ok: false as const, error: `Delivery is recorded. ${invoice.error}` };
+      return { ok: true as const, status: "DELIVERED", invoiceNumber: invoice.invoiceNumber };
+    } catch (error) {
+      console.error("[delivery] automatic invoice preparation failed", error);
+      return { ok: false as const, error: "Delivery is recorded, but the invoice draft could not be prepared. Retry invoice preparation from the order." };
+    }
+  };
   const delivery = await db.delivery.findUnique({ where: { id: input.deliveryId } });
   if (!delivery) return { ok: false, error: "Delivery not found." };
-  if (delivery.status === "DELIVERED") return { ok: true, status: "DELIVERED" };
+  if (delivery.status === "DELIVERED") return complete();
   if (delivery.status === "CANCELLED") return { ok: false, error: "This delivery was cancelled." };
 
   const deliveredAtRaw = input.deliveredAt ? new Date(input.deliveredAt) : new Date();
@@ -313,7 +324,7 @@ export async function recordProofOfDelivery(input: {
 
     return true;
   });
-  if (!applied) return { ok: false, error: "This delivery was already recorded as delivered." };
+  if (!applied) return complete();
 
   await writeAudit({
     actorId: input.userId,
@@ -331,7 +342,7 @@ export async function recordProofOfDelivery(input: {
       link: `/orders/${delivery.salesOrderId}`,
     });
   }
-  return { ok: true, status: "DELIVERED" };
+  return complete();
 }
 
 export async function deliveriesForOrder(salesOrderId: string) {

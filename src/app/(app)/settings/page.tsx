@@ -141,7 +141,10 @@ export default async function SettingsPage({
           : null;
   const mailboxConnections = await listMailboxConnections();
   const splitMailboxes = mailboxConnections.length > 0;
-  const outlookAvailable = microsoftConfigured();
+  const mailboxProviders = [
+    { key: "GMAIL", label: "Gmail", route: "gmail", available: Boolean(env.GMAIL_CLIENT_ID && env.GMAIL_CLIENT_SECRET) },
+    { key: "MICROSOFT365", label: "Outlook", route: "microsoft", available: microsoftConfigured() },
+  ] as const;
   const mailboxByRole = new Map(await Promise.all(mailboxConnections.map(async (row) =>
     [row.role, { row, ...(await readMailboxSetupState(row)) }] as const,
   )));
@@ -301,7 +304,7 @@ export default async function SettingsPage({
       {flags.error ? <Notice tone="danger" title="Could not save">{flags.error}</Notice> : null}
       {flags.saved ? <Notice tone="ok">Settings saved.</Notice> : null}
       {flags.connected ? (
-        <Notice tone="ok" title="Outlook connected">
+        <Notice tone="ok" title="Mailbox connected">
           {flags.mailbox ? `${flags.mailbox} is connected. ` : ""}The first mailbox scan starts in the background; new email is read automatically.
         </Notice>
       ) : null}
@@ -380,9 +383,8 @@ export default async function SettingsPage({
           persistent cursor, so messages are not re-read or missed.
         </p>
         <p className="text-[11px] text-muted">
-          Connect with secure Microsoft sign-in — MFBMT never receives the mailbox password. The first connection is read-only;
-          email sending requires a separate permission you grant explicitly. Shared mailboxes are not supported in this
-          release; connect the mailbox owner&apos;s own Microsoft account.
+          Connect through Google or Microsoft. Argus does not receive your password. Read access and permission to send
+          are granted separately. Sign in to the mailbox itself, not to an unrelated personal account.
         </p>
         {!splitMailboxes && connectedMailbox ? (
           <Card>
@@ -419,15 +421,21 @@ export default async function SettingsPage({
           />
           <div className="grid gap-3 px-4 py-3 text-xs text-soft">
             <p className="text-muted">
-              Split mode: {splitMailboxes ? "enabled" : "off (single connected mailbox)"}. Sales receives and sends customer enquiries,
-              counteroffers, quotations, revisions and invoices. Procurement receives supplier quotes and sends grouped RFQs,
-              follow-ups, negotiations and purchase orders.
+              Split mode: {splitMailboxes ? "enabled" : "off"}. Add a separate Gmail or Outlook account for each role.
+              Enter the intended Gmail address before signing in. Check the connected address before enabling sending.
             </p>
             {(["SALES", "PROCUREMENT"] as const).map((role) => {
               const state = mailboxByRole.get(role);
               const row = state?.row;
               const label = role === "SALES" ? "Sales" : "Procurement";
-              const connectHref = "/api/integrations/microsoft/start?mailbox=" + role;
+              const purpose = role === "SALES"
+                ? "Receives customer enquiries and replies. Sends customer quotes and invoices."
+                : "Handles supplier mail: requests quotes, negotiates, and sends approved purchase orders.";
+              const boundProvider = mailboxProviders.find(({ key }) => key === row?.provider);
+              const canChooseProvider = !row || row.status === "DISCONNECTED";
+              const providerControls = mailboxProviders.filter(({ key, available }) =>
+                (available && (canChooseProvider || key === row?.provider)) || (key === "GMAIL" && canChooseProvider),
+              );
               const statusLabel = state?.connected
                 ? "connected"
                 : row?.status === "DISCONNECTED" ? "disconnected" : row ? "needs attention" : "not configured";
@@ -437,9 +445,10 @@ export default async function SettingsPage({
                     <span className="font-medium text-ink">{label} mailbox</span>
                     <Badge tone={state?.connected ? "ok" : row ? "warn" : "neutral"} dot>{statusLabel}</Badge>
                   </div>
+                  <p className="mt-1 text-[11px] text-muted">{purpose}</p>
                   <p className="mt-1 text-ink">
                     <span className="text-muted">{state?.connected ? "Connected address:" : "Previous address:"}</span>{" "}
-                    {row?.address || "Not set"}
+                    {row?.address || "Not set"}{boundProvider && row?.address ? " (" + boundProvider.label + ")" : ""}
                   </p>
                   <p className="mt-1 text-[11px] text-muted">
                     Last successful sync: {row?.lastSuccessAt ? timeAgo(row.lastSuccessAt, tz) : "never"}.
@@ -447,7 +456,7 @@ export default async function SettingsPage({
                   </p>
                   {row?.lastError ? <p className="mt-1 text-[11px] text-warn">{row.lastError}</p> : null}
                   {row?.status === "CONNECTED" && !state?.connected ? (
-                    <p className="mt-1 text-[11px] text-warn">Reconnect Outlook to verify the mailbox address and restore access.</p>
+                    <p className="mt-1 text-[11px] text-warn">Reconnect this mailbox to verify its address and restore access.</p>
                   ) : null}
                   {state?.connected ? (
                     <p className="mt-1 text-[11px] text-muted">
@@ -455,15 +464,45 @@ export default async function SettingsPage({
                     </p>
                   ) : null}
                   <div className="mt-2 flex flex-wrap items-center gap-3">
-                    {outlookAvailable ? (
-                      <a className="text-xs font-medium text-ink underline underline-offset-2" href={connectHref}>
-                        {row ? "Reconnect" : "Connect"} {label} Outlook
-                      </a>
-                    ) : null}
-                    {outlookAvailable && row?.provider === "MICROSOFT365" && state?.connected && !state.sendingEnabled ? (
+                    {providerControls.map(({ key, label: providerLabel, route, available }) => {
+                      const startHref = "/api/integrations/" + route + "/start";
+                      if (key === "GMAIL" && canChooseProvider) {
+                        return (
+                          <form key={key} action={startHref} method="get" className="flex flex-wrap items-end gap-2">
+                            <input type="hidden" name="mailbox" value={role} />
+                            <label className="text-[11px] text-muted">
+                              {label} Gmail address
+                              <input
+                                type="email"
+                                name="expected_email"
+                                required
+                                disabled={!available}
+                                autoComplete="off"
+                                placeholder={role === "SALES" ? "sales@company.com" : "procurement@company.com"}
+                                className="mt-1 block rounded-control border border-line bg-bg px-2 py-1 text-xs text-ink"
+                              />
+                            </label>
+                            <Button size="sm" type="submit" disabled={!available}>Add {label} Gmail</Button>
+                          </form>
+                        );
+                      }
+                      const expected = key === "GMAIL" && row ? "&expected_email=" + encodeURIComponent(row.address) : "";
+                      return (
+                        <a
+                          key={key}
+                          className="text-xs font-medium text-ink underline underline-offset-2"
+                          href={startHref + "?mailbox=" + role + expected}
+                        >
+                          {canChooseProvider ? "Add" : "Reconnect"} {label} {providerLabel}
+                        </a>
+                      );
+                    })}
+                    {boundProvider?.available && row && state?.connected && !state.sendingEnabled ? (
                       <a
                         className="text-xs font-medium text-ink underline underline-offset-2"
-                        href={connectHref + "&intent=send&login_hint=" + encodeURIComponent(row.address)}
+                        href={"/api/integrations/" + boundProvider.route + "/start?mailbox=" + role +
+                          "&intent=send&login_hint=" + encodeURIComponent(row.address) +
+                          (boundProvider.key === "GMAIL" ? "&expected_email=" + encodeURIComponent(row.address) : "")}
                       >
                         Enable {label} sending
                       </a>
@@ -478,11 +517,13 @@ export default async function SettingsPage({
                 </div>
               );
             })}
-            {!outlookAvailable ? (
-              <p className="text-warn">Outlook sign-in is unavailable until the platform administrator configures Microsoft 365.</p>
+            {!mailboxProviders.some(({ available }) => available) ? (
+              <p className="text-warn">Gmail and Outlook sign-in are unavailable until the platform administrator configures an email provider.</p>
+            ) : !mailboxProviders[0].available ? (
+              <p className="text-warn">Gmail sign-in is unavailable until the platform administrator configures Google Workspace or Gmail OAuth.</p>
             ) : null}
             <p className="text-muted">
-              Connecting either role enables split mode. Connect both roles to run the full workflow.
+              Connecting either role enables split mode. One mailbox is not enough to run the full workflow: connect both and enable sending for each.
               A missing or disconnected role never falls back to another address.
             </p>
           </div>

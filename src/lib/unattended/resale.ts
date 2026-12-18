@@ -180,6 +180,40 @@ export async function createAndSendCustomerQuotation(input: {
     include: { items: true },
   });
   const existing = existingQuotations.find((quotation) => ["APPROVED", "SENT"].includes(quotation.status)) ?? null;
+  if (ownerWorkflow && existing) {
+    // A scheduler tick is never an owner's Send click. In particular, leave a
+    // separately approved draft approved but unsent until explicit dispatch.
+    return {
+      ok: true,
+      quotationId: existing.id,
+      quoteNumber: existing.quoteNumber,
+      pdfPath: existing.pdfPath,
+      messageStatus: existing.status,
+      reason: existing.status === "APPROVED" ? "The owner must explicitly send the approved quotation." : undefined,
+    };
+  }
+  if (ownerWorkflow) {
+    const draft = existingQuotations.find((quote) => ["DRAFT", "AWAITING_APPROVAL"].includes(quote.status));
+    if (draft) {
+      const activeBinding = await db.approval.findFirst({
+        where: {
+          entityId: draft.id,
+          type: "CUSTOMER_QUOTATION",
+          status: "PENDING",
+          contentHash: { not: null },
+          invalidatedAt: null,
+          OR: [{ expiresAt: null }, { expiresAt: { gt: sourcingNow() } }],
+        },
+        select: { id: true },
+      });
+      if (activeBinding) {
+        return {
+          ok: true, quotationId: draft.id, quoteNumber: draft.quoteNumber, pdfPath: draft.pdfPath,
+          messageStatus: "AWAITING_APPROVAL", reason: "Owner approval is required before this quotation is sent.",
+        };
+      }
+    }
+  }
   let quotation = existing;
   if (!quotation) {
     const draft = await createQuotationDraft({

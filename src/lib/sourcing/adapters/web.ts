@@ -24,14 +24,21 @@ function contactFromText(text: string, pageUrl: string, links: string[], html: s
   return extractPublicContacts(text, pageUrl, links, html);
 }
 
+const HOST_PAGE_BUDGET_EXHAUSTED = "Per-host page budget reached for this worker.";
+
 async function boundedPageFetch(url: string, context: AdapterContext) {
-  const host = normalizeDomain(url) ?? url;
-  const state = hostFetchState.get(host) ?? { lastAt: 0, count: 0 };
-  if (state.count >= 20) return { ok: false as const, text: "", status: "FAILED" as const, note: "Per-host page budget reached for this worker." };
-  const wait = Math.max(0, PAGE_FETCH_MIN_INTERVAL_MS - (Date.now() - state.lastAt));
-  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-  hostFetchState.set(host, { lastAt: Date.now(), count: state.count + 1 });
-  const perform = () => fetchPublicPage(url);
+  const perform = async () => {
+    const host = normalizeDomain(url) ?? url;
+    const state = hostFetchState.get(host) ?? { lastAt: 0, count: 0 };
+    if (state.count >= 20) return { ok: false as const, text: "", status: "FAILED" as const, note: HOST_PAGE_BUDGET_EXHAUSTED };
+    const now = Date.now();
+    const slot = Math.max(now, state.lastAt + PAGE_FETCH_MIN_INTERVAL_MS);
+    // Reserve before waiting so concurrent network misses cannot overshoot the
+    // per-host budget. Hits in the tenant's evidence cache spend no slot.
+    hostFetchState.set(host, { lastAt: slot, count: state.count + 1 });
+    if (slot > now) await new Promise((resolve) => setTimeout(resolve, slot - now));
+    return fetchPublicPage(url);
+  };
   if (context.forceLiveSearch) return perform();
   const { value } = await reuseSourcingWork(
     "PUBLIC_PAGE",
@@ -39,7 +46,8 @@ async function boundedPageFetch(url: string, context: AdapterContext) {
     async () => ({
       page: await perform(),
     }),
-    () => 24 * 60 * 60 * 1_000,
+    // An exhausted local worker is not evidence that this site was inaccessible.
+    ({ page }) => !page.ok && page.note === HOST_PAGE_BUDGET_EXHAUSTED ? 0 : 24 * 60 * 60 * 1_000,
   );
   return value.page;
 }

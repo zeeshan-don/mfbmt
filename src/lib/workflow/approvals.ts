@@ -833,7 +833,7 @@ export async function decideApproval(input: {
     if (!invoice) return { ok: false, error: "The invoice no longer exists." };
     if (invoice.status === "VOID") return { ok: false, error: "The invoice has been voided." };
     if (input.decision === "APPROVED" && approval.contentHash) {
-      const recipient = (invoice.customer?.email ?? invoice.salesOrder.customerEmail ?? "").trim();
+      const recipient = (invoice.salesOrder.customerEmail ?? "").trim();
       const pdf = await buildInvoicePdfBuffer(invoice.id);
       if (!pdf.ok) return { ok: false, error: pdf.error };
       const org = await db.organization.findUnique({ where: { id: invoice.organizationId }, select: { email: true } });
@@ -929,20 +929,40 @@ export async function approveAndSendApproval(input: {
   actorLabel: string;
   reason?: string | null;
 }): Promise<{ ok: boolean; error?: string; messageStatus?: string | null }> {
+  const owner = await db.user.findFirst({ where: { id: input.userId, role: "OWNER", isActive: true }, select: { id: true } });
+  if (!owner) return { ok: false, error: "Only an active owner can send a commercial approval." };
   const approval = await db.approval.findUnique({ where: { id: input.approvalId } });
   if (!approval) return { ok: false, error: "Approval not found." };
-  if (approval.status !== "PENDING") return { ok: false, error: "This item has already been decided." };
+  if (!["PENDING", "APPROVED"].includes(approval.status)) return { ok: false, error: "This item is not available for sending." };
   if (!["CUSTOMER_QUOTATION", "SUPPLIER_PO", "CUSTOMER_INVOICE"].includes(approval.type)) {
     return { ok: false, error: "This approval type is not a commercial document send." };
   }
-  const decision = await decideApproval({
-    approvalId: approval.id,
-    decision: "APPROVED",
-    userId: input.userId,
-    actorLabel: input.actorLabel,
-    reason: input.reason ?? null,
-  });
-  if (!decision.ok) return { ok: false, error: decision.error ?? "Approval could not be recorded." };
+  if (approval.status === "PENDING") {
+    const decision = await decideApproval({
+      approvalId: approval.id,
+      decision: "APPROVED",
+      userId: input.userId,
+      actorLabel: input.actorLabel,
+      reason: input.reason ?? null,
+    });
+    if (!decision.ok) return { ok: false, error: decision.error ?? "Approval could not be recorded." };
+  } else {
+    if (!approval.contentHash || approval.invalidatedAt ||
+        (approval.expiresAt && approval.expiresAt.getTime() < Date.now())) {
+      return { ok: false, error: "The approved document is no longer valid. Review and approve it again." };
+    }
+    const document = approval.type === "CUSTOMER_QUOTATION"
+      ? await db.customerQuotation.findUnique({ where: { id: approval.entityId }, select: { status: true, sentAt: true } })
+      : approval.type === "SUPPLIER_PO"
+        ? await db.purchaseOrder.findUnique({ where: { id: approval.entityId }, select: { status: true, sentAt: true } })
+        : await db.customerInvoice.findUnique({ where: { id: approval.entityId }, select: { status: true, sentAt: true } });
+    if (!document) return { ok: false, error: "The approved document no longer exists." };
+    if (document.sentAt || document.status === "SENT") return { ok: false, error: "This approved document was already sent.", messageStatus: "SENT" };
+    const ready = approval.type === "CUSTOMER_INVOICE"
+      ? ["AWAITING_APPROVAL", "ISSUED"].includes(document.status)
+      : document.status === "APPROVED";
+    if (!ready) return { ok: false, error: "The document is no longer ready to send. Review the current draft." };
+  }
   const { sendQuotationById, sendPurchaseOrderById, sendInvoiceById } = await import("../commercial/sendFlow");
   const result =
     approval.type === "CUSTOMER_QUOTATION"

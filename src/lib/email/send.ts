@@ -168,6 +168,28 @@ export async function sendEmail(input: {
     if (provider === "gmail") {
       const token = splitToken ?? await getAccessToken("gmail");
       if (!token) return { ok: false, error: "Gmail needs to be reconnected in Settings." };
+      const isRoleGmail = splitMailbox.mode === "SPLIT";
+      if (isRoleGmail) {
+        try {
+          const profile = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/profile", {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: "no-store",
+            redirect: "error",
+          });
+          if (!profile.ok) return { ok: false, error: "The verified Gmail sender could not be checked; no email was sent." };
+          const identity = (await profile.json()) as { emailAddress?: string };
+          if (identity.emailAddress?.trim().toLowerCase() !== fromAddress.trim().toLowerCase()) {
+            return { ok: false, error: "Gmail returned a different sender account. Reconnect this mailbox before sending." };
+          }
+        } catch {
+          return { ok: false, error: "The verified Gmail sender could not be checked; no email was sent." };
+        }
+      }
+      // A provider message ID is not an RFC Message-ID. Never pass it off as
+      // an RFC reply header or force Gmail into a thread without reply evidence.
+      const rfcIds = (value?: string) => value?.match(/<[^<>\s@]+@[^<>\s@]+>/g) ?? [];
+      const splitReferences = [...new Set([...rfcIds(input.references), ...rfcIds(input.inReplyTo)])].slice(-20);
+      const splitReplyTo = rfcIds(input.inReplyTo).at(-1) ?? splitReferences.at(-1);
       const raw = Buffer.from(
         buildMime({
           from: fromAddress,
@@ -175,12 +197,12 @@ export async function sendEmail(input: {
           subject: input.subject,
           text: input.text,
           attachments: input.attachments ?? [],
-          inReplyTo: input.inReplyTo,
-          references: input.references,
+          inReplyTo: isRoleGmail ? splitReplyTo : input.inReplyTo,
+          references: isRoleGmail ? splitReferences.join(" ") || undefined : input.references,
         }),
       ).toString("base64url");
       const gmailBody: { raw: string; threadId?: string } = { raw };
-      if (input.threadId) gmailBody.threadId = input.threadId;
+      if (input.threadId && (!isRoleGmail || splitReplyTo)) gmailBody.threadId = input.threadId;
       const response = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },

@@ -15,10 +15,10 @@ Do not turn on unattended live email or purchasing on the strength of local test
 ## Before any live mail or purchase commitment
 
 - Confirm the target deployment, backup and restore point, migrations, storage and worker. Keep the existing production tenant and records untouched.
-- Have Ali or his approved administrator authorize the two intended Outlook identities. Verify the account address and role independently; grant only the intended consent. Do not enable a legacy connector as a workaround.
+- Have Ali or his approved administrator authorize the two intended mailbox identities. Verify the account address and role independently; grant only the intended consent. Do not enable a legacy connector as a workaround.
 - Run a separately authorized pilot with approved recipients. Verify real threading and attachments, duplicates, wrong-inbox handling, recovery after a connection failure, and the human approval points. Start with low volume and reviewed send permissions.
 - Measure search/model spend and latency with a representative staged workload before claiming the AED 1,500 monthly ceiling. Synthetic and mocked checks do not prove live cost.
-- Do not change an offer while approval or dispatch of its related unsent document is in progress. The current preflight guard is not a shared atomic claim across selection, approval and dispatch; verify concurrency before unattended live operation.
+- Do not change an offer while approval or dispatch of its related unsent document is in progress. Keep owner approval and commercial send separate. The application locks selection, approval and commercial dispatch, and rejects stale document bindings.
 
 ## Verification recorded on 18 December
 
@@ -33,3 +33,17 @@ The production-mode build completed locally. This does not verify deployment or 
 ## Synthetic sourcing load
 
 The opt-in test `tests/argus-company-rounds-load.test.ts` passed with 100 enquiries, 1,000 lines, 400 product groups, and nine recorded supplier requests. Round processing took 9.3 seconds and replay added zero sends. A partial reply fanned out to the nine expected customer lines; replay added no new offer versions. The test started from prequalified synthetic supplier data in a dedicated loopback database and prohibited HTTP. It does not establish live discovery, 200-email processing time, real provider delivery or monthly cost.
+
+## Separate Gmail setup
+
+In Settings → Email intake, use **Add Sales Gmail** for customer enquiries, quotations and invoices. Use **Add Procurement Gmail** for supplier RFQs, replies, negotiations, and purchase documents. Enter the intended address and authorize that exact Google account. The read connection and sending permission are separate. Verify both roles show their own address and successful sync; approve Gmail sending only when you are ready for that role to send. Do not substitute the legacy single mailbox for either role.
+
+For the walkthrough, put supplier replies through Procurement, compare the recorded offers, and stop at Approvals when the customer quotation draft is ready. The purchase draft requires the accepted quote, and the customer invoice draft is created after eligible delivery is recorded. Neither is sent simply by preparing or approving a draft. On a later authorized send, use **Approve & Send** or **Send approved document** in Argus, not the mailbox.
+
+Synthetic mail and search tests verify application behavior, not permissions, external email delivery, supplier response times, or live model/search costs. Before live rollout, confirm both intended accounts consent and carry out a separately approved low-volume pilot.
+
+### Expanded Gmail and workflow checks
+
+- An isolated Gmail adapter run ingested, extracted, and stock-checked 100 synthetic Sales enquiries. Five misrouted messages were quarantined; replay duplicated no work. No real Google requests were made.
+- In a separate 100-enquiry workflow simulation, Argus used recorded Procurement RFQs, captured two verified test supplier replies and compared offers for all 100 enquiries. It prepared 100 priced customer quotation drafts with pending owner approvals and transmitted no commercial drafts. This is not a live email throughput or deliverability claim.
+- Grouped negotiation and the Procurement purchase/Sales invoice Send controls were checked separately with recording transport. No live owner, customer, or supplier email was sent. The invoice check used recorded proof of delivery before drafting.

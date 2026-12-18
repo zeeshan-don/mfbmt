@@ -1,47 +1,73 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { requireOwner } from "@/lib/auth";
-import { exchangeCode } from "@/lib/email/oauth";
+import { exchangeGmailCode, verifyGmailOAuthState } from "@/lib/email/oauth";
 import { env } from "@/lib/env";
 import { writeAudit } from "@/lib/audit";
+import { JOB_TYPES } from "@/lib/constants";
+import { runWithTenant } from "@/lib/tenant";
+import { enqueueJob } from "@/lib/workflow/jobs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+function back(error: string, split = false) {
+  return NextResponse.redirect(`${env.APP_URL}/settings?error=${encodeURIComponent(error)}${split ? "#email" : "#integrations"}`);
+}
+
 export async function GET(request: Request) {
   const user = await requireOwner();
   const url = new URL(request.url);
-  const provider = url.pathname.includes("gmail") ? "gmail" : "microsoft";
   const code = url.searchParams.get("code");
-  const state = url.searchParams.get("state");
-  const error = url.searchParams.get("error");
-
-  if (error) {
-    return NextResponse.redirect(`${env.APP_URL}/settings?error=${encodeURIComponent(`Authorisation refused: ${error}`)}`);
-  }
-  if (!code || !state) {
-    return NextResponse.redirect(`${env.APP_URL}/settings?error=${encodeURIComponent("Missing authorisation code.")}`);
-  }
-
   const store = await cookies();
-  const expected = store.get(`oauth_state_${provider}`)?.value;
-  store.delete(`oauth_state_${provider}`);
-  if (!expected || expected !== state) {
-    return NextResponse.redirect(`${env.APP_URL}/settings?error=${encodeURIComponent("Authorisation state did not match. Try again.")}`);
-  }
+  const cookieValue = store.get("oauth_state_gmail")?.value;
+  // Consume state once on successful or failed callbacks.
+  store.delete("oauth_state_gmail");
 
-  const result = await exchangeCode(provider, code, state);
-  if (!result.ok) {
-    return NextResponse.redirect(`${env.APP_URL}/settings?error=${encodeURIComponent(result.error)}`);
-  }
-
-  await writeAudit({
-    actorId: user.id,
-    actorLabel: user.name,
-    action: "integration.oauth_connected",
-    entityType: "Integration",
-    entityId: provider === "gmail" ? "GMAIL" : "MICROSOFT365",
+  const verified = verifyGmailOAuthState({
+    cookieValue,
+    returnedState: url.searchParams.get("state"),
+    organizationId: user.organizationId,
+    userId: user.id,
   });
+  if (!verified.ok) return back(verified.error);
+  const { mailboxRole, verifier, intent, expectedEmail, expectedBinding, nonce } = verified.data;
+  const split = Boolean(mailboxRole);
+  if (url.searchParams.has("error")) return back("Gmail permission was not granted. Try again from Settings.", split);
+  if (!code) return back("Google did not return an authorisation code. Please start again.", split);
 
-  return NextResponse.redirect(`${env.APP_URL}/settings?saved=1#integrations`);
+  const saved = await runWithTenant(
+    { organizationId: user.organizationId, userId: user.id, source: "internal" },
+    async () => {
+      const result = await exchangeGmailCode({
+        code, codeVerifier: verifier, intent, mailboxRole, expectedEmail, expectedBinding,
+      }).catch(() => ({ ok: false as const, error: "Gmail could not finish connecting. Check the account and try again." }));
+      if (!result.ok) return result;
+
+      // The recurring worker can recover a failed initial enqueue without
+      // rewriting the role connection or another mailbox.
+      let initialSyncQueued = false;
+      if (mailboxRole && intent !== "send") {
+        initialSyncQueued = await enqueueJob({
+          type: JOB_TYPES.SYNC_EMAIL,
+          payload: { trigger: "initial" },
+          idempotencyKey: `gmail-initial:${mailboxRole}:${nonce}`,
+          maxAttempts: 5,
+        }).then(() => true).catch(() => false);
+      }
+      await writeAudit({
+        actorId: user.id,
+        actorLabel: user.name,
+        action: mailboxRole
+          ? intent === "send" ? "integration.mailbox_sending_enabled" : "integration.mailbox_oauth_connected"
+          : "integration.oauth_connected",
+        entityType: mailboxRole ? "MailboxConnection" : "Integration",
+        entityId: mailboxRole ? `${mailboxRole}:${result.accountEmail}` : "GMAIL",
+        meta: { role: mailboxRole, mailbox: result.accountEmail, initialSyncQueued },
+      });
+      return result;
+    },
+  );
+  if (!saved.ok) return back(saved.error, split);
+  return NextResponse.redirect(`${env.APP_URL}/settings?saved=1${split ? "#email" : "#integrations"}`);
 }

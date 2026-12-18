@@ -459,11 +459,20 @@ describe("owner-controlled commercial approval binding", () => {
       bindQuotationApproval(setup.quotation.id),
     );
     expect(bound2.ok).toBe(true);
-    const rebound = await rawDb.approval.findUniqueOrThrow({ where: { id: approval1.id } });
+    expect(bound2.approvalId).not.toBe(approval1.id);
+    const superseded = await rawDb.approval.findUniqueOrThrow({ where: { id: approval1.id } });
+    expect(superseded).toMatchObject({ contentHash: approval1.contentHash, status: "INVALIDATED" });
+    expect(superseded.invalidatedReason).toContain("Content changed while awaiting approval");
+    const staleClick = await runWithTenant({ organizationId, source: "internal" }, async () =>
+      approveAndSendApproval({ approvalId: superseded.id, userId: setup.owner.id, actorLabel: setup.owner.name }),
+    );
+    expect(staleClick.ok).toBe(false);
+    expect(getRecordedTransportMessages()).toHaveLength(0);
+    const rebound = await rawDb.approval.findUniqueOrThrow({ where: { id: bound2.approvalId! } });
     expect(rebound.contentHash).not.toBe(approval1.contentHash);
-    expect(rebound.invalidatedReason).toContain("Content changed while awaiting approval");
+    expect(rebound.invalidatedAt).toBeNull();
 
-    // Owner approval of the pending bound version succeeds.
+    // Owner approval of the new pending bound version succeeds.
     const decided = await runWithTenant({ organizationId, source: "internal" }, async () =>
       decideApproval({ approvalId: rebound.id, decision: "APPROVED", userId: setup.owner.id, actorLabel: setup.owner.name }),
     );

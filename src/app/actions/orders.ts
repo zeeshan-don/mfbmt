@@ -388,8 +388,12 @@ export async function recordProofOfDeliveryAction(formData: FormData) {
     actorLabel: user.name,
   });
   revalidateOrgPath(user.organizationId, `/orders/${salesOrderId}`);
+  revalidateOrgPath(user.organizationId, "/approvals");
   if (!result.ok) back(`/orders/${salesOrderId}`, result.error);
-  redirect(`/orders/${salesOrderId}?saved=${encodeURIComponent("Proof of delivery recorded.")}`);
+  const message = result.invoiceNumber
+    ? `Delivery recorded. Invoice ${result.invoiceNumber} is in Approvals and has not been sent.`
+    : "Proof of delivery recorded.";
+  redirect(`/orders/${salesOrderId}?saved=${encodeURIComponent(message)}`);
 }
 
 export async function issueInvoiceAction(formData: FormData) {
@@ -414,10 +418,15 @@ export async function issueInvoiceAction(formData: FormData) {
     actorLabel: user.name,
   });
   revalidateOrgPath(user.organizationId, `/orders/${salesOrderId}`);
+  revalidateOrgPath(user.organizationId, "/approvals");
   if (!result.ok) back(`/orders/${salesOrderId}`, result.error);
   redirect(
     `/orders/${salesOrderId}?saved=${encodeURIComponent(
-      result.duplicate ? `Invoice ${result.invoiceNumber} already exists.` : `Invoice ${result.invoiceNumber} issued (${result.total}).`,
+      result.approvalRequired
+        ? `Invoice ${result.invoiceNumber} is in Approvals and has not been sent.`
+        : result.duplicate
+          ? `Invoice ${result.invoiceNumber} already exists.`
+          : `Invoice ${result.invoiceNumber} issued (${result.total}).`,
     )}`,
   );
 }

@@ -25,12 +25,17 @@ const TONE = {
 
 /** Real recorded execution steps only. Nothing here is simulated progress. */
 export function AssistantTimeline({ steps }: { steps: AssistantStep[] }) {
-  if (steps.length === 0) return null;
+  // The page-scoped drawer persists a metadata object, not execution steps.
+  // Old or mixed conversations should still render the answer itself.
+  const executed = Array.isArray(steps)
+    ? steps.filter((step) => step && Object.prototype.hasOwnProperty.call(TONE, step.status))
+    : [];
+  if (executed.length === 0) return null;
   return (
     <details open className="group mt-3 rounded-card border border-line/70 bg-surface/45">
       <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5 text-[10px] font-medium uppercase tracking-[0.16em] text-muted [&::-webkit-details-marker]:hidden">
         <ListChecks size={13} aria-hidden />
-        Execution · {steps.length} {steps.length === 1 ? "step" : "steps"}
+        Execution · {executed.length} {executed.length === 1 ? "step" : "steps"}
         <ChevronDown
           size={13}
           aria-hidden
@@ -38,7 +43,7 @@ export function AssistantTimeline({ steps }: { steps: AssistantStep[] }) {
         />
       </summary>
       <ol className="px-4 pb-3.5">
-        {steps.map((step, index) => {
+        {executed.map((step, index) => {
           const tone = TONE[step.status];
           const Icon = tone.icon;
           return (
@@ -46,7 +51,7 @@ export function AssistantTimeline({ steps }: { steps: AssistantStep[] }) {
               key={`${step.tool}-${step.at}-${index}`}
               className="relative flex gap-3 pb-3 last:pb-1"
             >
-              {index < steps.length - 1 ? (
+              {index < executed.length - 1 ? (
                 <span
                   aria-hidden
                   className="absolute left-[7px] top-5 h-[calc(100%-0.75rem)] w-px bg-line/80"

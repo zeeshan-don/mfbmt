@@ -21,6 +21,7 @@ import { db } from "../db";
 import { captureProcurementEmail } from "../procurement/emailCapture";
 import { JOB_TYPES } from "../constants";
 import { getMailboxAccessToken, listMailboxConnections, updateMailboxPollState, type MailboxRole, type MailboxRow } from "./mailboxes";
+import { pollSplitGmailInbox, type GmailSplitContinuation } from "./gmailSplitInbox";
 
 /**
  * Automatic mailbox intake.
@@ -74,6 +75,8 @@ type EmailConfig = {
   historyId?: string;
   /** Gmail watch expiry (epoch ms). */
   watchExpiration?: number;
+  googleSubject?: string;
+  gmailSplitContinuation?: GmailSplitContinuation | null;
   /** Graph delta cursor for the inbox folder. Stored and used exactly as Microsoft returned it. */
   deltaLink?: string;
   /** A fully handled inbox page can checkpoint the opaque next link without advancing its completed delta. */
@@ -405,7 +408,7 @@ async function gmailMessage(
   id: string,
   mailboxContext: MailboxContext = null,
 ): Promise<{ ok: true; ingested: boolean } | { ok: false; error: string }> {
-  const fetchMessage = async () => fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=full`, {
+  const fetchMessage = async () => fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=full`, {
     headers: { Authorization: `Bearer ${token}` },
     cache: "no-store",
   });
@@ -449,8 +452,12 @@ async function gmailMessage(
     id: string;
     threadId?: string;
     internalDate?: string;
+    labelIds?: string[];
     payload?: GmailPart;
   };
+  if (mailboxContext && message.labelIds?.some((label) => ["DRAFT", "SENT", "SPAM", "TRASH"].includes(label))) {
+    return { ok: true, ingested: false };
+  }
   const payload = message.payload ?? {};
   const rawFrom = header(payload, "From") ?? "";
   const from = parseEmailAddress(rawFrom);
@@ -625,6 +632,22 @@ async function gmailMessage(
 }
 
 async function syncGmail(token: string, config: EmailConfig, trigger: string, mailboxContext: MailboxContext = null): Promise<InternalSyncResult> {
+  // Split Gmail roles use a durable, account-bound cursor. Scheduled polling
+  // is sufficient; never create or replace a legacy Gmail Pub/Sub watch.
+  if (mailboxContext) {
+    return pollSplitGmailInbox({
+      token,
+      account: mailboxContext.address,
+      configAccount: config.accountEmail,
+      subject: config.googleSubject,
+      historyId: config.historyId,
+      continuation: config.gmailSplitContinuation,
+      query: env.EMAIL_FILTER || "",
+      maxMessages: env.EMAIL_MAX_MESSAGES_PER_RUN,
+      pace: () => new Promise((resolve) => setTimeout(resolve, 120)),
+      ingest: (id) => gmailMessage(token, id, mailboxContext),
+    });
+  }
   let processed = 0;
   let skipped = 0;
   let failed = 0;

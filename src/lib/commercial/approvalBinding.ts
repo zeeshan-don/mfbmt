@@ -239,36 +239,37 @@ export async function bindApproval(input: {
   riskNotes?: string | null;
   client?: Pick<typeof db, "approval">;
 }): Promise<{ id: string; created: boolean; rebound: boolean; invalidated: number }> {
-  const client = input.client ?? db;
-  const pending = await client.approval.findFirst({
-    where: { organizationId: input.organizationId, type: input.type, entityId: input.entityId, status: "PENDING" },
+  if (!input.client) {
+    return db.$transaction((tx) => bindApproval({ ...input, client: tx }));
+  }
+  const client = input.client;
+  const scope = { organizationId: input.organizationId, type: input.type, entityId: input.entityId };
+  const latest = await client.approval.findFirst({
+    where: scope,
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
   });
+  const sameBinding = latest && !latest.invalidatedAt &&
+    latest.contentHash === input.contentHash &&
+    latest.boundRecipient === input.boundRecipient &&
+    latest.boundSender === input.boundSender &&
+    latest.boundMailboxRole === (input.boundMailboxRole ?? null);
+  if (sameBinding && ["PENDING", "APPROVED"].includes(latest.status)) {
+    // Automated preparation must not undo "Approve without sending".
+    return { id: latest.id, created: false, rebound: false, invalidated: 0 };
+  }
+  const pending = await client.approval.findFirst({ where: { ...scope, status: "PENDING" }, select: { id: true } });
+  // Do not revise the row behind a button that an owner may already be looking
+  // at. A different hash needs a different approval ID, and the old button
+  // must keep referring to an invalid approval.
   if (pending) {
-    if (
-      pending.contentHash === input.contentHash &&
-      pending.boundRecipient === input.boundRecipient &&
-      (pending as { boundSender?: string | null }).boundSender === input.boundSender &&
-      (pending as { boundMailboxRole?: string | null }).boundMailboxRole === (input.boundMailboxRole ?? null)
-    ) {
-      return { id: pending.id, created: false, rebound: false, invalidated: 0 };
-    }
-    await client.approval.update({
-      where: { id: pending.id },
+    await client.approval.updateMany({
+      where: { ...scope, status: "PENDING" },
       data: {
-        contentHash: input.contentHash,
-        boundRecipient: input.boundRecipient,
-        boundSender: input.boundSender,
-        boundMailboxRole: input.boundMailboxRole ?? null,
-        documentVersion: input.documentVersion ?? null,
-        expiresAt: input.expiresAt ?? null,
-        category: input.category ?? APPROVAL_CATEGORY[input.type] ?? "EXCEPTION",
-        payloadJson: stringifyJson(input.payload),
-        riskNotes: input.riskNotes ?? null,
+        status: "INVALIDATED",
         invalidatedAt: sourcingNow(),
-        invalidatedReason: "Content changed while awaiting approval; approval was rebound to the new version.",
+        invalidatedReason: "Content changed while awaiting approval. Review the new document.",
       },
     });
-    return { id: pending.id, created: false, rebound: true, invalidated: 0 };
   }
   const decided = await client.approval.findMany({
     where: { organizationId: input.organizationId, type: input.type, entityId: input.entityId, status: { in: ["APPROVED", "CHANGES_REQUESTED"] } },
@@ -307,7 +308,7 @@ export async function bindApproval(input: {
       riskNotes: input.riskNotes ?? null,
     },
   });
-  return { id: created.id, created: true, rebound: false, invalidated };
+  return { id: created.id, created: true, rebound: Boolean(pending), invalidated };
 }
 
 export async function invalidateApprovalsForEntity(input: {
