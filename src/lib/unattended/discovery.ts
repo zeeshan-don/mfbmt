@@ -1,7 +1,9 @@
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
-import { compareValvePressureEvidence } from "../sourcing/valvePressureEvidence";
+import { compareValvePressureEvidence, valvePressureNeedsConfirmation } from "../sourcing/valvePressureEvidence";
+import { extractListingSize } from "../sourcing/extract";
+import { sizeToMm } from "../catalog/normalize";
 import { isValveDescription } from "../catalog/valveIntake";
-import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, a333Grade, a333GradeEvidence, a333PipeNominalSizeMatches, a350Grade, a350GradeEvidence, a351CastGrade, a351CastGradeEvidence, gateValveNominalSizeMatches, jsFlangeModifierNeedsConfirmation, flangeNominalSizeEvidence, normalizeA352Grade, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
+import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, valveDesignCodes, compareA352GradeEvidence, a333Grade, a333GradeEvidence, a333PipeNominalSizeMatches, a350Grade, a350GradeEvidence, a351CastGrade, a351CastGradeEvidence, gateValveNominalSizeMatches, jsFlangeModifierNeedsConfirmation, flangeNominalSizeEvidence, normalizeA352Grade, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { db } from "../db";
 import { getTenantId } from "../tenant";
 import { writeAudit } from "../audit";
@@ -96,6 +98,46 @@ export type QualifiedCandidate = {
   evidence: Array<{ source: string; detail: string; sourceUrl?: string | null; priceOnRequest?: boolean }>;
 };
 
+/** A concrete SKU title/URL may contradict a broad or noisy catalogue snippet.
+ * Primary keys are negative evidence only: their absence cannot prove a match. */
+export function valveListingConflict(
+  item: { description: string; pressureRating?: string | null; size?: string | null; standard?: string | null },
+  listing: { title?: string | null; url?: string | null },
+): string | null {
+  if (!isValveDescription(item.description)) return null;
+  const title = listing.title ?? "";
+  let slug = "";
+  try {
+    const url = new URL(listing.url ?? "");
+    slug = decodeURIComponent(url.pathname.split("/").filter(Boolean).at(-1) ?? "").replace(/\.[a-z]{2,5}$/i, "");
+  } catch { /* no SKU URL */ }
+  const explicitSkuSize = slug.match(/(?:^|[-_])(\d+(?:\.\d+)?)[-_](?:in|inch|inches)[-_](?=(?:cl(?:ass)?)[-_]?\d)/i)?.[1];
+  const slugText = slug.replace(/[_-]+/g, " ");
+  const primary = [title, slugText].filter(Boolean);
+  for (const text of primary) {
+    if (compareValvePressureEvidence({
+      requestedDescription: item.description, requestedPressure: item.pressureRating, offeredEvidence: "Valve " + text,
+    }) === "MISMATCH") return "Offered product listing pressure class conflicts with the requested valve class.";
+    const role = compareSupplierSpecificationRoles({
+      standard: valveDesignCodes([item.standard, item.description].filter(Boolean).join(" ")).join(" "),
+    }, {}, text);
+    if (role.standardMismatch) return "Offered product listing standard conflicts with the requested valve design or interface.";
+  }
+  const titleSize = extractListingSize(title);
+  const nominal = (value: string) => {
+    const clean = value.trim().replace(/^NPS\s*/i, "");
+    return sizeToMm(/^\d+(?:\.\d+|\/\d+|[ -]+\d\/\d+)?$/.test(clean) ? clean + " in" : clean);
+  };
+  const wanted = item.size ? nominal(item.size) : null;
+  for (const size of [titleSize, explicitSkuSize]) {
+    const actual = size ? nominal(size) : null;
+    if (actual != null && wanted != null && Math.abs(actual - wanted) > 1.0) {
+      return "Offered product listing nominal size conflicts with the requested valve size.";
+    }
+  }
+  return null;
+}
+
 export async function offeredSpecMismatch(
   item: { description: string; material: string | null; grade: string | null; size: string | null; standard: string | null; pressureRating?: string | null },
   offered: { material?: string | null; grade?: string | null; size?: string | null; standard?: string | null },
@@ -106,7 +148,7 @@ export async function offeredSpecMismatch(
     requestedPressure: item.pressureRating,
     offeredEvidence: capabilityText,
   }) === "MISMATCH") return "Offered valve pressure class differs from the requested pressure class.";
-  const roles = compareSupplierSpecificationRoles(item, offered, capabilityText);
+  const roles = compareSupplierSpecificationRoles(isValveDescription(item.description) ? { ...item, standard: [item.standard, ...valveDesignCodes(item.description)].filter(Boolean).join(" ") } : item, offered, capabilityText);
   // Workbook lines can store API/ISO valve design in the typed standard while
   // leaving the required flange interface only in their original description.
   // Keep that interface separate from API 602 and ASME B16.34 valve design.
@@ -358,6 +400,7 @@ async function discoverForLine(input: {
     sourceUrl?: string | null;
     priceOnRequest?: boolean;
     capabilityText?: string;
+    listingTitle?: string | null;
     offeredSpec?: { material?: string | null; grade?: string | null; size?: string | null; standard?: string | null };
   }) => {
     const { supplier, source } = args;
@@ -400,10 +443,14 @@ async function discoverForLine(input: {
     // Deterministic specification check when structured fields are available.
     const dimensionMatch = secondarySize ? compoundDimensionEvidence(primarySize, secondarySize, capabilityText) : null;
     const familyMatch = secondarySize ? compoundFittingFamilyEvidence(item.description, capabilityText) : null;
-    const mismatch = conflictingFlangeEvidence(item.description, capabilityText) ??
+    const web = source === "SEARCH" || source === "SEARCH_CACHE";
+    const mismatch = (web ? valveListingConflict(item, { title: args.listingTitle, url: args.sourceUrl }) : null) ??
+      conflictingFlangeEvidence(item.description, capabilityText) ??
       (familyMatch === "MISMATCH" ? "Offered fitting type conflicts with the request." :
         dimensionMatch === "MISMATCH" ? "Offered run and branch size do not match the request." : null) ??
       await offeredSpecMismatch(item, { ...args.offeredSpec, ...(secondarySize ? { size: null } : {}) }, capabilityText) ??
+      (web && valvePressureNeedsConfirmation({ requestedDescription: item.description, requestedPressure: item.pressureRating, offeredEvidence: capabilityText }) ?
+        "Catalogue lead; the requested valve pressure class needs exact confirmation before outreach." : null) ??
       ((dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") ? "Catalogue lead; run and branch sizes need confirmation before outreach." : null);
     if (mismatch) {
       evidenceOut.push({
@@ -452,7 +499,7 @@ async function discoverForLine(input: {
       source,
       qualified: true,
       reason: null,
-      evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest, vendorType, capabilityText: capabilityText.slice(0, 1800), compoundConfirmed: dimensionMatch === "MATCH" },
+      evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest, vendorType, listingTitle: args.listingTitle?.slice(0, 350), capabilityText: capabilityText.slice(0, 1800), compoundConfirmed: dimensionMatch === "MATCH" },
     });
   };
 
@@ -500,7 +547,8 @@ async function discoverForLine(input: {
   const priorQuoteRows = await db.supplierQuote.findMany({
     where: {
       supplier: { status: { not: "BLOCKED" } },
-      items: { some: { description: { contains: itemTokens[0] ?? item.description.slice(0, 16), mode: "insensitive" } } },
+      status: "RESPONDED",
+      items: { some: { unitPrice: { gt: 0 }, description: { contains: itemTokens[0] ?? item.description.slice(0, 16), mode: "insensitive" } } },
     },
     include: { supplier: { select: supplierSelect }, items: true },
     orderBy: { createdAt: "desc" },
@@ -508,7 +556,11 @@ async function discoverForLine(input: {
   });
   for (const quote of priorQuoteRows) {
     if (!quote.supplier) continue;
-    const matchingItem = quote.items.find((line) => descriptionMatches(item.description, line.description) >= 0.55);
+    // Unpriced outbound requests and this request's own quote line cannot
+    // serve as historical coverage.
+    const matchingItem = quote.items.find((line) => Number(line.unitPrice) > 0 &&
+      (line.enquiryItemId ?? quote.enquiryItemId) !== item.id &&
+      descriptionMatches(item.description, line.description) >= 0.55);
     if (!matchingItem) continue;
     await consider({
       supplier: quote.supplier as unknown as SupplierRow,
@@ -604,6 +656,7 @@ async function discoverForLine(input: {
         sourceUrl,
         priceOnRequest: entry.priceOnRequest === true,
         capabilityText: detailText,
+        listingTitle: entry.title,
       });
     }
   }
@@ -777,10 +830,13 @@ async function discoverForLine(input: {
               hasPublicPhone: contacts.phones.length > 0,
               officialContactUrl,
             };
-            const mismatch = conflictingFlangeEvidence(item.description, capability) ??
+            const mismatch = valveListingConflict(item, { title: candidate.title, url: sourceUrl }) ??
+              conflictingFlangeEvidence(item.description, capability) ??
               (familyMatch === "MISMATCH" ? "Offered fitting type conflicts with the request." :
                 dimensionMatch === "MISMATCH" ? "Offered run and branch size do not match the request." : null) ??
               await offeredSpecMismatch(item, { ...offeredSpec, ...(secondarySize ? { size: null } : {}) }, capability) ??
+              (valvePressureNeedsConfirmation({ requestedDescription: item.description, requestedPressure: item.pressureRating, offeredEvidence: capability }) ?
+                "Catalogue lead; the requested valve pressure class needs exact confirmation before outreach." : null) ??
               ((dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") ? "Catalogue lead; run and branch sizes need confirmation before outreach." : null);
             if (mismatch) {
               evidenceOut.push({
@@ -897,6 +953,7 @@ async function discoverForLine(input: {
               sourceUrl,
               priceOnRequest: true,
               capabilityText: `${candidate.supplierName ?? ""} ${candidate.title ?? ""} ${snippet}`,
+              listingTitle: candidate.title,
               offeredSpec,
             });
             const lastEvidence = evidenceOut[evidenceOut.length - 1];
@@ -990,7 +1047,7 @@ async function discoverForLine(input: {
   // 4. Existing recorded evidence rows (idempotent re-runs).
   for (const existing of input.existingEvidence) {
     if (!existing.supplierId) continue;
-    const saved = parseJson<{ compoundConfirmed?: boolean; capabilityText?: string; sourceUrl?: string; detail?: string; priceOnRequest?: boolean }>(existing.evidenceJson, {});
+    const saved = parseJson<{ compoundConfirmed?: boolean; capabilityText?: string; sourceUrl?: string; detail?: string; priceOnRequest?: boolean; listingTitle?: string }>(existing.evidenceJson, {});
     const qualifiedRecentSearch = existing.source === "SEARCH" &&
       existing.createdAt != null && now.getTime() - new Date(existing.createdAt).getTime() < searchEvidenceTtlMs &&
       (!secondarySize || saved.compoundConfirmed === true) && Boolean(saved.capabilityText);
@@ -1003,6 +1060,7 @@ async function discoverForLine(input: {
           score: 1,
           detail: saved.detail ?? "Recorded sourcing evidence.",
           sourceUrl: saved.sourceUrl,
+          listingTitle: saved.listingTitle,
           priceOnRequest: saved.priceOnRequest,
           capabilityText: saved.capabilityText ?? `${existing.supplierName} ${existing.evidenceJson}`,
         });

@@ -83,6 +83,21 @@ describe("owner enquiry attention", () => {
     expect(attention.jobFailed).toBe(true);
   });
 
+  it("explains confirmed Outlook quota rejections without calling uncertain delivery a failure", () => {
+    const quota = { status: "OUTLOOK_DAILY_QUOTA", lineNumbers: [1] };
+    const input = { lines: [makeLine(1), makeLine(2)], discovery: [], evidence: [] };
+    const confirmed = enquiryOverviewAttention({ ...input, sends: [quota] });
+    expect(confirmed.summary).toBe("Outlook reached its daily sending limit. The affected supplier emails did not go out.");
+    const mixed = enquiryOverviewAttention({ ...input, sends: [quota, { status: "UNCERTAIN", lineNumbers: [2] }] });
+    expect(mixed.supplierRetryCount).toBe(0);
+    expect(mixed.groups.map(({ key, lineNumbers }) => [key, lineNumbers])).toEqual([
+      ["OUTLOOK_DAILY_QUOTA", [1]], ["UNCERTAIN", [2]],
+    ]);
+    expect(mixed.groups[0].detail).toContain("did not go out");
+    expect(mixed.groups[1].detail).toMatch(/could not confirm/);
+    expect(JSON.stringify(mixed)).not.toMatch(/RefuseQuota|Recipient limit exceeded|procurement mailbox/);
+  });
+
   it("describes extra checks without counting Governor status as a supplier or a sent request", () => {
     const attention = enquiryOverviewAttention({
       lines: [1, 2, 3, 4].map(makeLine),

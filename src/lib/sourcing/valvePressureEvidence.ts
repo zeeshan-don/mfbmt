@@ -24,6 +24,13 @@ function labelledClasses(text: string, checkScope = false): { classes: Set<strin
   }
   return { classes, scopedAlternatives };
 }
+export function valvePressureNeedsConfirmation(input: { requestedDescription: string; requestedPressure?: string | null; offeredEvidence: string }): boolean {
+  if (!isValveDescription(input.requestedDescription)) return false;
+  const hasRequestedClass = Boolean(input.requestedPressure?.trim().match(typed) ||
+    valvePoundPressureClass(input.requestedDescription) || labelledClasses(input.requestedDescription).classes.size > 0);
+  return hasRequestedClass && compareValvePressureEvidence(input) === "UNCONFIRMED";
+}
+
 /** Compare only documented valve pressure class. Never translate PSI or infer class from bare numbers in page text. */
 export function compareValvePressureEvidence(input: { requestedDescription: string; requestedPressure?: string | null; offeredEvidence: string }): ValvePressureEvidence {
   if (!isValveDescription(input.requestedDescription)) return "UNCONFIRMED";

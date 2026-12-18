@@ -343,7 +343,7 @@ const MATERIAL_STANDARD = /\b(?:ASTM|ASME)?\s*(?:SA[\s-]*|A[\s-]*)(105|106|182|1
 const CARBON_STEEL_CODES = new Set(["A105", "A106", "A234", "A333", "A350", "A352", "A420", "A516", "A694", "A860"]);
 const genericCarbonSteel = (v: string) => /^(?:carbon\s*steel|cs)$/i.test(v.trim());
 const VALVE_DESIGN = /\b(?:API[\s-]*(600|602|594|608|609|6D)|ISO[\s-]*(17292|15761))\b/gi;
-const valveDesignCodes = (text: string) => [...new Set([...text.matchAll(VALVE_DESIGN)].map((m) =>
+export const valveDesignCodes = (text: string) => [...new Set([...text.matchAll(VALVE_DESIGN)].map((m) =>
   m[1] ? "API " + m[1].toUpperCase() : "ISO " + m[2]))];
 const dimensionalCodes = (text: string) => [...new Set([...text.matchAll(DIMENSIONAL_STANDARD)].map((m) =>
   m[1] ? "ASME " + m[1].replace(/\s+/g, "").toUpperCase() : m[2] ? "MSS SP-" + m[2] : "API " + m[3].toUpperCase())
@@ -388,7 +388,7 @@ export function compareSupplierSpecificationRoles(
   const wrongValveDesign = expectedDesign.length > 0 && !designConfirmed && allDesign.size === 1 &&
     [...allDesign].every((code) => !expectedDesign.includes(code));
   const designUnconfirmed = expectedDesign.length > 0 && !wrongValveDesign &&
-    (!designConfirmed || parsedDesignConflict);
+    (!designConfirmed || parsedDesignConflict || [...allDesign].some((code) => !expectedDesign.includes(code)));
 
   const expectedDims = dimensionalCodes(requested.standard ?? "");
   const parsedDims = dimensionalCodes(offered.standard ?? "");

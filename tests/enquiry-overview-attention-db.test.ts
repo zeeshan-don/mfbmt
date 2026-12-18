@@ -31,6 +31,15 @@ it("reads only tenant-scoped recorded send outcomes and sanitized enquiry job co
       recipient: "private@example.test", body: "Private retry body", status: "FAILED_SAFE",
       attempts: 1, maxAttempts: 4, nextAttemptAt: new Date(Date.now() + 60_000),
     } });
+    const quota = await Promise.all([
+      "Daily Message/Recipient limit exceeded for private@example.test",
+      "Delivery failure [SmtpSubmissionPermanent5XXException] RefuseQuota",
+      "Stale RefuseQuota on a transport attempt with unconfirmed delivery",
+    ].map((lastError, index) => rawDb.outboundMessage.create({ data: {
+      organizationId: org, operationKey: "quota-" + index, kind: "SUPPLIER_RFQ", channel: "EMAIL",
+      recipient: "private@example.test", body: "Private quota body", status: "FAILED_SAFE", lastError,
+      attempts: 1, maxAttempts: 4, nextAttemptAt: new Date(Date.now() + 60_000),
+    } })));
     await rawDb.sourcingMessage.createMany({ data: [{
       organizationId: org, enquiryId: enquiry.id, threadId: thread.id, kind: "RFQ_INITIAL", status: "SENT",
       operationKey: "initial", recipient: "private@example.test", body: "Not needed", createdAt: new Date(2_000),
@@ -55,6 +64,12 @@ it("reads only tenant-scoped recorded send outcomes and sanitized enquiry job co
       organizationId: org, enquiryId: enquiry.id, kind: "CUSTOMER_QUOTE", status: "FAILED_SAFE",
       operationKey: "unrelated-customer", recipient: "customer@example.test",
     }] });
+    await rawDb.sourcingMessage.createMany({ data: quota.map((outbound, index) => ({
+      organizationId: org, enquiryId: enquiry.id, kind: "RFQ_AMENDMENT",
+      status: index === 2 ? "UNCERTAIN" : "FAILED_SAFE", outboundMessageId: outbound.id,
+      operationKey: "quota-message-" + index, recipient: "private@example.test",
+      decisionJson: JSON.stringify({ addedLineNos: [index + 1] }),
+    })) });
     await rawDb.jobProgressEvent.create({ data: {
       organizationId: org, enquiryId: enquiry.id, state: "FAILED", message: "Private internal error",
       detailJson: JSON.stringify({ type: "EXTRACT_ENQUIRY", secret: "Never copied to the UI" }),
@@ -69,14 +84,17 @@ it("reads only tenant-scoped recorded send outcomes and sanitized enquiry job co
     await runWithTenant({ organizationId: org, source: "test" }, async () => {
       const records = await enquiryRfqSendAttention(org, enquiry.id);
       const sorted = records.map(({ status, lineNumbers }) => ({ status, lineNumbers: lineNumbers.sort((a,b) => a-b) }))
-        .sort((a,b) => a.status.localeCompare(b.status));
+        .sort((a,b) => a.status.localeCompare(b.status) || (a.lineNumbers[0] ?? 0) - (b.lineNumbers[0] ?? 0));
       expect(sorted).toEqual([
         { status: "AUTO_SENT", lineNumbers: [1, 2] },
         { status: "MAILBOX", lineNumbers: [3] },
+        { status: "OUTLOOK_DAILY_QUOTA", lineNumbers: [1] },
+        { status: "OUTLOOK_DAILY_QUOTA", lineNumbers: [2] },
         { status: "RETRY_SCHEDULED", lineNumbers: [4] },
         { status: "UNCERTAIN", lineNumbers: [] },
+        { status: "UNCERTAIN", lineNumbers: [3] },
       ]);
-      expect(JSON.stringify(records)).not.toMatch(/private@example|raw payload|Not needed/);
+      expect(JSON.stringify(records)).not.toMatch(/private@example|raw payload|Not needed|RefuseQuota|Recipient limit exceeded/);
       expect(await enquirySupplierRecoveryAttention(org, enquiry.id)).toEqual([
         { lineNo: 4, status: "RECOVERY_SEARCH", outcome: "NO_QUALIFIED_SUPPLIER" },
       ]);

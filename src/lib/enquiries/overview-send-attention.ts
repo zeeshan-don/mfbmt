@@ -8,6 +8,9 @@ export async function enquiryRfqSendAttention(organizationId: string, enquiryId:
   return db.$queryRaw<SupplierSendAttention[]>`
     SELECT CASE
       WHEN m.status = 'SENT' THEN 'AUTO_SENT'
+      WHEN m.status = 'FAILED_SAFE' AND outbound.status = 'FAILED_SAFE'
+        AND COALESCE(outbound."lastError", '') ~* '(daily[[:space:]]+message[[:space:]]*/[[:space:]]*recipient[[:space:]]+limit[[:space:]]+exceeded|(^|[^[:alnum:]_])refusequota([^[:alnum:]_]|$))'
+        THEN 'OUTLOOK_DAILY_QUOTA'
       WHEN m.status = 'FAILED_SAFE' AND COALESCE(m.error, '') ~* '(procurement mailbox|verified procurement Gmail mailbox|configured sender changed)'
         THEN 'MAILBOX'
       WHEN m.status = 'FAILED_SAFE' AND outbound.status = 'FAILED_SAFE'

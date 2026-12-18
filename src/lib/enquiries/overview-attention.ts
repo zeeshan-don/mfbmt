@@ -125,6 +125,7 @@ export function enquiryOverviewAttention(input: {
   });
 
   const sendGroups: AttentionGroup[] = [
+    { key: "OUTLOOK_DAILY_QUOTA", title: "Outlook reached its daily sending limit", detail: "Outlook rejected these supplier emails, so they did not go out. Wait for sending to become available before retrying.", lineNumbers: [] },
     { key: "MAILBOX", title: "Procurement mailbox needs attention", detail: "A recorded supplier send failure pointed to the procurement mailbox. Check its connection and sending access in Settings.", lineNumbers: [] },
     { key: "FAILED_SAFE", title: "Supplier requests did not send", detail: "Argus recorded a send failure. Review the affected supplier requests in Supplier quotes.", lineNumbers: [] },
     { key: "RETRY_SCHEDULED", title: "An automatic retry is scheduled", detail: "Argus has another attempt queued. No action is needed while it retries.", lineNumbers: [] },
@@ -138,6 +139,7 @@ export function enquiryOverviewAttention(input: {
   });
   const supplierMessageCount = sendGroups.filter((group) => group.key !== "RETRY_SCHEDULED")
     .reduce((sum, group) => sum + (group.messageCount ?? 0), 0);
+  const quotaCount = sendGroups.find((group) => group.key === "OUTLOOK_DAILY_QUOTA")?.messageCount ?? 0;
   const supplierRetryCount = sendGroups.find((group) => group.key === "RETRY_SCHEDULED")?.messageCount ?? 0;
   const jobFailed = input.latestJob?.state === "FAILED";
   const intakeFailed = jobFailed && ["INGEST_MESSAGE", "EXTRACT_ENQUIRY", "REPROCESS_DOCUMENTS"].includes(input.latestJob?.type ?? "");
@@ -172,6 +174,10 @@ export function enquiryOverviewAttention(input: {
     } else if (reviewOnlyCount) {
       summary += " Argus did not use those unverified leads for automatic quote requests.";
     }
+  } else if (quotaCount) {
+    summary = quotaCount === supplierMessageCount
+      ? "Outlook reached its daily sending limit. The affected supplier emails did not go out."
+      : "Outlook rejected some supplier emails because it reached its daily sending limit. Other sending issues also need a check.";
   } else if (supplierMessageCount) {
     summary = "Some supplier requests could not be sent or their delivery could not be confirmed.";
   } else if (jobFailed) {
