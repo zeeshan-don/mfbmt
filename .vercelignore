@@ -5,3 +5,5 @@ docs/
 *.png
 *.py
 *.txt
+/playwright.config.ts
+/vitest.config.ts
