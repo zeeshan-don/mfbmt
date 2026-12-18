@@ -115,6 +115,7 @@ export type ItemDraft = Omit<ExtractedItem, "industrialSpec"> & {
 };
 
 import { extractTechnicalStandard } from "@/lib/catalog/standards";
+import { explicitA351ValveBody, isValveDescription, valvePoundPressureClass } from "@/lib/catalog/valveIntake";
 
 const NARRATIVE_LINE =
   /^(please|pls|kindly|quote|quotation|rfq|request(ing)?|regards|thanks|thank you|dear|hi|hello|subject|urgent|asap|attached|delivery|we need|we require|need|required)\b/i;
@@ -127,7 +128,7 @@ function extractAttributes(description: string) {
     null;
   const grade =
     description.match(/\b(?:gr\.?\s*[0-9.]+\s*[a-z]?|8\.8|10\.9|12\.9|a2-70|a4-70|a4-80|a\d{3,4}[a-z]*(?:[- ](?:gr\.?\s*)?[a-z0-9][a-z0-9 .]*)?)\b/i)?.[0] ?? null;
-    const pressureRating =
+  const pressureRating =
     description.match(/\b(?:cl(?:ass)?\s*\d+|pn\s*\d+|\d+\s*(?:bar|psi))\b/i)?.[0] ?? null;
   const schedule = description.match(/\b(?:sch\s*-?\s*\d+|schedule\s*\d+|s[-\s]?(?:40|80|10|20|30|60|120|160|xs|xxs))\b/i)?.[0] ?? null;
   const standard = extractTechnicalStandard(description);
@@ -746,7 +747,9 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
   return items.map((item) => {
     const category = categoryFor(item);
     const fastenerCategory = isFastenerCategory(category?.name) || isFastenerCategory(item.category);
-    const statedMaterial = item.material?.trim() || extractAttributes(item.description).material;
+    const valveBody = explicitA351ValveBody(item.description);
+    const statedMaterial = valveBody?.material ?? (item.material?.trim() || extractAttributes(item.description).material);
+    const pressure = valvePoundPressureClass(item.description, item.unit);
     const material = fastenerCategory && /^(?:(?:hot[ -]*dip|electro)[ -]+)?galvani[sz]ed$/i.test(statedMaterial?.trim() ?? "")
       ? null
       : statedMaterial;
@@ -754,7 +757,7 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
     // the generic category list, then decides which attributes are required.
     const industrialCategory =
       options.industrial && !fastenerCategory
-        ? (hasValveTypePrefix(item.description) ? "Valves" : null) ??
+        ? ((hasValveTypePrefix(item.description) || isValveDescription(item.description)) ? "Valves" : null) ??
           resolveIndustrialCategory(item.category) ??
           // A generic rule such as "Stainless Steel Fittings" can be a false
           // positive from the SS316 token. The customer's description is the
@@ -770,8 +773,8 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
         ? (extractFastenerDimension(item.description) ?? item.size)
         : normalizeSize(item.size) ?? item.size ?? extractAttributes(item.description).size,
       material: normalizeMaterial(material),
-      grade: normalizeGrade(item.grade ?? extractAttributes(item.description).grade),
-      pressureRating: normalizePressure(item.pressureRating ?? extractAttributes(item.description).pressureRating),
+      grade: normalizeGrade(valveBody?.grade ?? item.grade ?? extractAttributes(item.description).grade),
+      pressureRating: normalizePressure(pressure ?? item.pressureRating ?? extractAttributes(item.description).pressureRating),
       schedule: normalizeSchedule(item.schedule ?? extractAttributes(item.description).schedule),
       standard: (item.standard ?? extractAttributes(item.description).standard)?.toUpperCase() ?? null,
       category: category?.name ?? item.category ?? "Other Industrial Supplies",

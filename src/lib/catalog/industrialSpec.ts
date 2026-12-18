@@ -1,3 +1,4 @@
+import { valvePoundPressureClass } from "./valveIntake";
 import { z } from "zod";
 import { normalizeMaterial, normalizePressure, normalizeSchedule, normalizeSize, sizeToMm } from "./normalize";
 import { lookupPipeDimensions } from "./pipeDimensions";
@@ -468,7 +469,10 @@ export function extractIndustrialAttributesWithProvenance(
     : (clean(input.pressureRating) ??
       clean(other.pressureClass) ??
       clean(other.pressureRating) ??
-      text.match(/\b(?:class\s*(?:150|300|400|600|900|1500|2500)|pn\s*\d+|\d+(?:\.\d+)?\s*(?:bar|psi|lbs?)\b|\d+#)/i)?.[0]);
+      (category === "Valves" ? valvePoundPressureClass(text, input.unit) : null) ??
+      text.match(category === "Valves"
+        ? /\b(?:class\s*(?:150|300|400|600|800|900|1500|2500)|pn\s*\d+|\d+(?:\.\d+)?\s*(?:bar|psi)\b|\d+#)/i
+        : /\b(?:class\s*(?:150|300|400|600|900|1500|2500)|pn\s*\d+|\d+(?:\.\d+)?\s*(?:bar|psi|lbs?)\b|\d+#)/i)?.[0]);
   const schedule = isCleared("schedule")
     ? undefined
     : (clean(input.schedule) ??

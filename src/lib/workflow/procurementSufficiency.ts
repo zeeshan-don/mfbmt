@@ -64,6 +64,10 @@ function normalizeEvidence(evidence: PackageEvidenceInput[]): Array<{ source: st
   );
 }
 
+function isLineOnlyPressure(key: string): boolean {
+  return key === "pressureClass" || key === "pressureRating";
+}
+
 function packageTextFor(evidence: Array<{ source: string; text: string }>): string {
   return evidence.map((entry) => entry.text).join("\n").slice(0, 60_000);
 }
@@ -91,7 +95,9 @@ export function resolveIndustrialSpecFromPackage(
   const filledKeys: string[] = [];
 
   for (const attribute of schema) {
-    if (attributes[attribute.key]) continue;
+    // Package text may include many other workbook rows. A pressure rating
+    // is an item-specific fact, never inherited from that concatenated text.
+    if (attributes[attribute.key] || isLineOnlyPressure(attribute.key)) continue;
     const value = extracted.attributes[attribute.key];
     if (!value) continue;
     attributes[attribute.key] = value;
@@ -158,7 +164,8 @@ export function evaluateProcurementSufficiency(
           extraText: packageTextFor(evidence),
         })
       : null;
-  const packageAttributes = packageExtracted?.attributes ?? {};
+  const packageAttributes = Object.fromEntries(Object.entries(packageExtracted?.attributes ?? {})
+    .filter(([key]) => !isLineOnlyPressure(key)));
   const combinedAttributes = { ...packageAttributes, ...attributes };
 
   const blockingMissing: string[] = [];

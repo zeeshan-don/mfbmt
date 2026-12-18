@@ -156,13 +156,57 @@ export function extractAvailability(text: string): string | null {
   return null;
 }
 
+
+/**
+ * Read a stated product size, not a random number in a catalogue. Explicit
+ * labels outrank title/SKU size notation; conflicting values in the same
+ * context are intentionally left unset for downstream review.
+ */
+export function extractListingSize(text: string): string | null {
+  const rows = new Map<number, string>();
+  const dimension = /(?:\d{1,3}[ -]+\d{1,2}\/\d{1,2}|\d{1,2}\/\d{1,2}|\d{1,4}(?:\.\d+)?)/.source;
+  const unit = /(?:inch(?:es)?\b|in\b|mm\b|[″”"])/.source;
+  const pattern = new RegExp("(?<![\\w./])(?:(DN|NPS|(?:nominal(?:\\s+(?:pipe|bore))?\\s+)?size(?:\\s*\\(NPS\\))?)\\s*(?:[:=]\\s*)?)?(" + dimension + ")(?:\\s*(" + unit + "))?(?![\\w./])", "gi");
+  const family = /\b(?:flg|flanges?|fittings?|tees?|elbows?|reducers?|pipes?|valves?|sockolets?|threadolets?|weldolets?|bolts?|washers?|gaskets?|couplings?|nipples?|anchors?|nuts?|studs?|rods?|hex)\b/i;
+  const normalizedGroup = (v: string) => v.toLowerCase().replace(/inch(?:es)?|\bin\.?\b|[″”"]/gi, "in").replace(/\s+/g, "");
+  for (const m of text.matchAll(pattern)) {
+    const label = m[1]?.toUpperCase(), value = m[2], units = m[3];
+    const index = m.index ?? 0;
+    const before = text.slice(Math.max(0, index - 85), index).split(/[\n;|]/).at(-1) ?? "";
+    const after = text.slice(index + m[0].length, index + m[0].length + 65).split(/[\n;|]/)[0] ?? "";
+    if (/\b(?:EN\s*)?10204(?:\s*[:/-])?\s*$|\b(?:certificate|report|directive|revision|drawing|ref(?:erence)?|iso|date|dated|document|certificate no\.?)(?:\s+no\.?)?\s*[:#-]?\s*$/i.test(before)) continue;
+    // Size labels are not necessarily nominal: bolt hole size, page size and
+    // wall thickness may be stated in the same product catalogue.
+    if (/\b(?:hole|bolt\s+circle|pcd|outside\s+diameter|od|wall(?:\s+thickness)?|length|height|width|weight|page|drawing)\s*(?:dia(?:meter)?\s*)?[:=\s-]*$/i.test(before)) continue;
+    if (!label && (/^\s*(?:bolt\s+holes?|holes?|bolt\s+circle|wall\s+thickness|outside\s+diameter|overall\s+(?:height|width|length))\b/i.test(after) ||
+      units?.toLowerCase() === "in" && /^\s*(?:stock|the|a|an|uae|saudi|dubai|202\d)\b/i.test(after))) continue;
+    if (value.includes("/")) {
+      const fraction = value.match(/(\d+)\/(\d+)$/);
+      const top = Number(fraction?.[1]), bottom = Number(fraction?.[2]);
+      if (!fraction || top <= 0 || top >= bottom || ![2, 4, 8, 16, 32, 64].includes(bottom)) continue;
+      if (!label && !units && bottom > 8) continue;
+    }
+    const adjacentFamily = family.test(before.slice(-34)) || family.test(after.slice(0, 34));
+    const skuSize = /(?:^|[^a-z0-9])(?:NPS|DN|SIZE)[-_]\s*$/i.test(before);
+    if (!label && !skuSize && !(units && adjacentFamily) &&
+      !(value.includes("/") && adjacentFamily && /^\s*(?:[a-z0-9-]+\s+){0,2}(?:flg|flanges?|tees?|elbows?|pipes?|valves?|sockolets?|threadolets?|weldolets?|couplings?)\b/i.test(after))) continue;
+    const size = label === "DN" ? "DN " + value : units ? value + " " + units : value;
+    const score = label === "NPS" || label === "DN" ? 4 : label || skuSize ? 3 : units && adjacentFamily ? 2 : 1;
+    const prior = rows.get(score);
+    if (prior === undefined) rows.set(score, size);
+    else if (normalizedGroup(prior) !== normalizedGroup(size)) rows.set(score, "");
+  }
+  const strongest = Math.max(...rows.keys());
+  return rows.get(strongest) || null;
+}
+
 /** Deterministic specification scraping from a listing title/snippet. */
 export function extractSpecsFromText(text: string): SupplierEvidence {
   const candidate = {
     productTitle: text.slice(0, 240),
     material: text.match(/\b(?:ss\s*-?\s*(?:316l?|304l?)|stainless\s*steel\s*(?:316l?|304l?)|mild\s*steel|carbon\s*steel|pvc|upvc|ppr|hdpe|brass|cast\s*iron|ductile\s*iron)\b/i)?.[0] ?? null,
     grade: text.match(/\b(?:gr\.?\s*[0-9.]+|8\.8|10\.9|a2-70|a4-70)\b/i)?.[0] ?? null,
-    size: text.match(/\b(?:dn\s*\d+|\d+(?:\.\d+)?\s*(?:inch|in|mm|")|\d+\/\d+\s*(?:inch|in|")?)\b/i)?.[0] ?? null,
+    size: extractListingSize(text),
     pressureRating: text.match(/\b(?:class\s*\d+|pn\s*\d+|\d+\s*(?:bar|psi))\b/i)?.[0] ?? null,
     standard: text.match(/\b(?:asme\s*b16\.\d+|ansi\s*b16\.\d+|astm\s*a\d+|din\s*\d+|bs\s*\d+)\b/i)?.[0] ?? null,
     availability: extractAvailability(text),
