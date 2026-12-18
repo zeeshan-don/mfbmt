@@ -108,6 +108,10 @@ async function allSourcingLinesHaveResponse(enquiryId: string): Promise<boolean>
   return true;
 }
 
+export function canPrepareReleasedCustomerDraft(input: { ownerApproval: boolean; paused: boolean; coverageComplete: boolean; negotiationPending: boolean }): boolean {
+  return input.ownerApproval && !input.paused && input.coverageComplete && !input.negotiationPending;
+}
+
 async function maybeAdvanceNegotiation(
   enquiryId: string,
   policy: SourcingPolicyRecord,
@@ -539,11 +543,18 @@ export async function runUnattendedForEnquiry(
     orderBy: { version: "desc" },
   });
   const resaleReady = Boolean(releasedPlan && policy.resaleMode && policy.customerQuotingEnabled);
-  if (resaleReady && releasedPlan) {
+  const ownerDraftReady = releasedPlan != null && canPrepareReleasedCustomerDraft({
+    ownerApproval: isOwnerApprovalWorkflow(policy),
+    paused: Boolean(policy.pausedAt),
+    coverageComplete: parseJson<{ complete?: boolean }>(releasedPlan.coverageJson, {}).complete === true,
+    negotiationPending: negotiationThreadsPending > 0 || negotiation.created > 0,
+  });
+  const prepareCustomerQuote = isOwnerApprovalWorkflow(policy) ? ownerDraftReady : resaleReady;
+  if (prepareCustomerQuote && releasedPlan) {
     if (!actorId) {
       summary.customerQuote = {
         attempted: true,
-        reason: "No active owner user is available to act as the standing-permission approver.",
+        reason: "No active owner user is available to prepare the customer quotation.",
       };
     } else {
       const quote = await createAndSendCustomerQuotation({ enquiryId, actorId, actorLabel });
@@ -554,37 +565,40 @@ export async function runUnattendedForEnquiry(
         messageStatus: quote.messageStatus,
         reason: quote.reason,
       };
-      // Process pending acceptance reviews for this enquiry's quotations.
-      const quotations = await db.customerQuotation.findMany({
-        where: { enquiryId },
-        select: { id: true },
+      // Draft-only permission never enables acceptance or purchase processing.
+    }
+  }
+  if (resaleReady && releasedPlan && actorId) {
+    // Process pending acceptance reviews for this enquiry's quotations.
+    const quotations = await db.customerQuotation.findMany({
+      where: { enquiryId },
+      select: { id: true },
+    });
+    const reviews = await db.customerAcceptanceReview.findMany({
+      where: { quotationId: { in: quotations.map((row) => row.id) }, status: "PENDING" },
+      orderBy: { createdAt: "asc" },
+    });
+    const allPos: NonNullable<UnattendedRunSummary["purchaseOrders"]> = [];
+    for (const review of reviews) {
+      const processed = await processAcceptanceReviewUnattended({ reviewId: review.id, actorId, actorLabel });
+      summary.acceptanceReviewsProcessed.push({
+        reviewId: review.id,
+        ok: processed.ok,
+        reason: processed.reason,
+        salesOrderId: processed.salesOrderId,
       });
-      const reviews = await db.customerAcceptanceReview.findMany({
-        where: { quotationId: { in: quotations.map((row) => row.id) }, status: "PENDING" },
-        orderBy: { createdAt: "asc" },
-      });
-      const allPos: NonNullable<UnattendedRunSummary["purchaseOrders"]> = [];
-      for (const review of reviews) {
-        const processed = await processAcceptanceReviewUnattended({ reviewId: review.id, actorId, actorLabel });
-        summary.acceptanceReviewsProcessed.push({
-          reviewId: review.id,
-          ok: processed.ok,
-          reason: processed.reason,
-          salesOrderId: processed.salesOrderId,
-        });
-        if (processed.purchaseOrders) allPos.push(...processed.purchaseOrders);
-      }
-      if (allPos.length > 0) {
-        const unique = new Map(allPos.map((po) => [po.id, po]));
-        summary.purchaseOrders = [...unique.values()].sort((a, b) => a.poNumber.localeCompare(b.poNumber));
-      }
-      // Re-read the allocation plan after PO creation for realized savings.
-      const after = await db.sourcingAllocationPlan.findUnique({ where: { id: releasedPlan.id } });
-      if (after) {
-        summary.allocation.realizedSavings = Number(after.realizedSavings ?? 0);
-        summary.allocation.status = after.status;
-        if (after.status === "INVALIDATED") summary.allocation.released = false;
-      }
+      if (processed.purchaseOrders) allPos.push(...processed.purchaseOrders);
+    }
+    if (allPos.length > 0) {
+      const unique = new Map(allPos.map((po) => [po.id, po]));
+      summary.purchaseOrders = [...unique.values()].sort((a, b) => a.poNumber.localeCompare(b.poNumber));
+    }
+    // Re-read the allocation plan after PO creation for realized savings.
+    const after = await db.sourcingAllocationPlan.findUnique({ where: { id: releasedPlan.id } });
+    if (after) {
+      summary.allocation.realizedSavings = Number(after.realizedSavings ?? 0);
+      summary.allocation.status = after.status;
+      if (after.status === "INVALIDATED") summary.allocation.released = false;
     }
   }
 
