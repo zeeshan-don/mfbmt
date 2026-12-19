@@ -404,6 +404,41 @@ function parsePrice(value: string): number | null {
   return Number.isFinite(num) && num > 0 ? num : null;
 }
 
+type PriceBasis = SupplierReplyRow["priceBasis"];
+
+function statedPriceBasis(text: string): PriceBasis | null {
+  let covered = false;
+  let separate = false;
+  let unresolvedBasis = false;
+  for (const clause of text.split(/[\n|;]/).map((part) => part.trim())) {
+    // A restated buyer instruction or an open question is not a quote term.
+    if (!clause || /\?|\b(?:please|kindly|requested?|asking)\b/i.test(clause)) continue;
+    if (/\b(?:not|no|without)\s+(?:EXW|DDP|DAP|ex[- ]?works|delivered)\b|\b(?:EXW|DDP|DAP|delivery)\s+(?:terms?\s+)?(?:not\s+confirmed|pending|to\s+be\s+confirmed)\b/i.test(clause)) {
+      unresolvedBasis = true;
+      continue;
+    }
+    if (/\b(?:EXW|ex[- ]?works|ex[- ]?warehouse)\b|\b(?:delivery|shipping|freight)\s+(?:(?:is|are)\s+)?(?:extra|separate(?:ly)?|excluded|not\s+included)\b|\b(?:excludes?|excluding|exclusive\s+of)\s+(?:the\s+)?(?:delivery|shipping|freight)\b/i.test(clause)) {
+      separate = true;
+      continue;
+    }
+    if (/^(?:delivered|ddp|dap)(?:\s+to\b.*)?$/i.test(clause) ||
+        /\b(?:DDP|DAP)\b/i.test(clause) ||
+        /\b(?:delivered\s+(?:unit\s+)?price|(?:unit\s+)?prices?\s+(?:are\s+)?delivered|delivered\s+to|(?:freight|shipping|delivery)\s+(?:(?:is|are)\s+)?included|(?:includes?|including|inclusive\s+of)\s+(?:the\s+)?(?:freight|shipping|delivery))\b/i.test(clause) ||
+        /\b(?:per\s+(?:pcs?|pieces?|units?|sets?|kg|m)|\d[\d,.]*)\s+delivered\b/i.test(clause) ||
+        /\b(?:price basis|delivery terms|incoterms?)\s*[:=]\s*delivered\b/i.test(clause)) {
+      covered = true;
+    }
+  }
+  if (unresolvedBasis || (covered && separate)) return "UNKNOWN";
+  return covered ? "DELIVERED" : separate ? "EX_WORKS" : null;
+}
+
+function readFreightPerShipment(text: string): number | null {
+  const amount = text.match(/\b(?:freight|shipping)\s*(?:cost\s*)?(?:per\s+shipment|\/\s*shipment)\s*[:=-]?\s*(?:AED|USD|EUR|GBP|SAR|QAR)?\s*([\d,]+(?:\.\d+)?)(?![\d.%])/i)?.[1]
+    ?? text.match(/\b(?:freight|shipping)\s*(?:extra\s*|cost\s*)?[:=-]?\s*(?:AED|USD|EUR|GBP|SAR|QAR)?\s*([\d,]+(?:\.\d+)?)\s*(?:per\s+|\/\s*)shipment\b/i)?.[1];
+  return amount ? parsePrice(amount) : null;
+}
+
 export function parseSupplierReplyText(
   text: string,
   options: { now: Date; sourceRef?: string; bodyTables?: Array<{ header?: string[]; rows?: Array<{ cells?: string[] }> }> } = { now: new Date() },
@@ -448,10 +483,18 @@ export function parseSupplierReplyText(
       ? { lead: weekdayLeadDays(match[1] ?? "wednesday", now), surcharge: parsePrice(match[2]) }
       : null;
   })();
-  const freightFromText = (() => {
-    const match = text.match(/\bfreight\b[^.\n]{0,80}?(?:AED|USD|EUR|GBP|SAR|QAR)?\s*([\d,]+(?:\.\d+)?)\s*(?:per|\/)?\s*shipment/i);
-    return match ? parsePrice(match[1]) : null;
-  })();
+  // Reply-wide defaults are permitted only in the preamble, or in an
+  // explicit all-lines declaration. Never copy a row's freight/basis to its
+  // siblings just because it is the first occurrence in the message.
+  const messageLines = text.split(/\r?\n/);
+  const firstRow = messageLines.findIndex((line) =>
+    /^\s*(?:(?:line|item|row)\s*#?\s*\d+\b|\d+\s*(?:[.):|\-–—]|\t)|(?:line|item|row)(?:\s+no\.?)?\s*\t)/i.test(line),
+  );
+  const preamble = messageLines.slice(0, firstRow < 0 ? undefined : firstRow);
+  const allLinesTerms = messageLines.filter((line) => /^\s*(?:all\s+(?:quoted\s+)?(?:unit\s+)?prices|(?:freight|shipping)\s+for\s+all(?:\s+lines?)?)\b/i.test(line));
+  const commercialHeader = [...new Set([...preamble, ...allLinesTerms])].join("\n");
+  const replyBasis = statedPriceBasis(commercialHeader);
+  const freightFromText = readFreightPerShipment(commercialHeader);
 
   const rows: SupplierReplyRow[] = [];
 
@@ -475,6 +518,8 @@ export function parseSupplierReplyText(
       else if (/description|item|product/.test(lower)) colMap.set("description", index);
       else if (/qty|quantity/.test(lower) && !/avail/.test(lower)) colMap.set("quantity", index);
       else if (/available|availability|stock/.test(lower)) colMap.set("availability", index);
+      else if (/\b(?:price basis|incoterms?|delivery terms|freight terms)\b/.test(lower)) colMap.set("priceBasis", index);
+      else if (/\b(?:freight|shipping)\b.*(?:per\s+shipment|\/\s*shipment)/.test(lower)) colMap.set("freight", index);
       else if (/unit price|price|rate/.test(lower)) colMap.set("unitPrice", index);
       else if (/currency/.test(lower)) colMap.set("currency", index);
       else if (/lead|delivery|days/.test(lower)) colMap.set("leadTimeDays", index);
@@ -510,7 +555,12 @@ export function parseSupplierReplyText(
           continue;
         }
       }
-      const unitPrice = parsePrice(get("unitPrice"));
+      const quotedPrice = get("unitPrice");
+      const unitPrice = parsePrice(quotedPrice);
+      const priceHeader = colMap.get("unitPrice");
+      const rowBasis = statedPriceBasis(
+        [quotedPrice, quotedPrice && priceHeader != null ? table.header[priceHeader] : "", get("priceBasis"), get("notes")].join("|"),
+      ) ?? replyBasis ?? "UNKNOWN";
       const rowCurrency = (get("currency").match(CURRENCY)?.[1] ?? currency ?? null)?.toUpperCase() ?? null;
       const quantity = parseNumber(get("quantity"));
       const availability = parseNumber(get("availability"));
@@ -529,7 +579,7 @@ export function parseSupplierReplyText(
         leadTimeDays: weekdayLeadDays(get("leadTimeDays"), now),
         expressLeadTimeDays: null,
         expressSurcharge: null,
-        freightPerShipment: null,
+        freightPerShipment: parsePrice(get("freight")),
         validityDate,
         validityIssue,
         moq: parseNumber(get("moq")),
@@ -538,7 +588,7 @@ export function parseSupplierReplyText(
         grade: get("grade") || null,
         size: get("size") || null,
         standard: get("standard") || null,
-        priceBasis: /ex[- ]?works/i.test(`${get("notes")} ${get("price")}`) ? "EX_WORKS" : "DELIVERED",
+        priceBasis: rowBasis,
         declined,
         ambiguous: !declined && (unitPrice == null || !lineMatch || Boolean(validityIssue)),
         notes: get("notes") || null,
@@ -651,7 +701,7 @@ export function parseSupplierReplyText(
         leadTimeDays: lead ? weekdayLeadDays(lead, now) : null,
         expressLeadTimeDays: null,
         expressSurcharge: null,
-        freightPerShipment: parseNumber(combined.match(/\bfreight\b[^.\n]{0,80}?(?:AED|USD|EUR|GBP|SAR|QAR)?\s*([\d,]+(?:\.\d+)?)\s*(?:per|\/)?\s*shipment/i)?.[1] ?? null),
+        freightPerShipment: readFreightPerShipment(combined),
         validityDate,
         validityIssue,
         moq: parseNumber(combined.match(/\bMOQ\s*[:\-]?\s*([\d,]+(?:\.\d+)?)/i)?.[1] ?? null),
@@ -660,7 +710,7 @@ export function parseSupplierReplyText(
         grade,
         size,
         standard: combined.match(/\b(?:standard|spec)\s*[:\-]?\s*([^\n;|]+)/i)?.[1]?.trim() ?? null,
-        priceBasis: /\bex[- ]?works\b|\bfreight extra\b/i.test(combined) ? "EX_WORKS" : "DELIVERED",
+        priceBasis: statedPriceBasis(combined) ?? replyBasis ?? "UNKNOWN",
         declined,
         ambiguous: !declined && (unitPrice == null || Boolean(validityIssue)),
         notes: rest || null,

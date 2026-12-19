@@ -16,7 +16,8 @@ import {
   storeDeterministicPdf,
   bufferHash,
 } from "../pdf/documents";
-import { enqueueUnattendedMessage, dispatchPendingForEnquiry } from "../unattended/planning";
+import { dispatchPendingForEnquiry } from "../unattended/planning";
+import { enqueueReviewedCommercialMessage } from "./approvedQueue";
 import { sourcingNow } from "../unattended/clock";
 import { purchaseOrderBody } from "../orders/purchaseOrders";
 import { lockCustomerInvoice } from "../orders/locks";
@@ -477,13 +478,7 @@ export async function sendQuotationById(quotationId: string, policyVersion: numb
     "Thank you,",
   ].filter((line) => line !== "").join("\n");
   const operationKey = `customer-quote:${quotation.id}:v${quotation.version}`;
-  const existingMessage = await db.sourcingMessage.findUnique({
-    where: { organizationId_operationKey: { organizationId: quotation.organizationId, operationKey } },
-  });
-  if (existingMessage?.status === "CANCELLED") {
-    await db.sourcingMessage.update({ where: { id: existingMessage.id }, data: { status: "QUEUED", error: null } });
-  }
-  await enqueueUnattendedMessage({
+  await enqueueReviewedCommercialMessage({
     enquiryId: quotation.enquiryId,
     threadId: null,
     kind: "CUSTOMER_QUOTE",
@@ -496,7 +491,7 @@ export async function sendQuotationById(quotationId: string, policyVersion: numb
     attachmentStorage: [{ filename: `${quotation.quoteNumber}.pdf`, contentType: "application/pdf", storagePath: stored.storagePath, sha256: attachmentHash, sizeBytes: pdf.buffer.length }],
     decision: { relatedId: quotation.id, correlationToken: token, version: quotation.version, attachmentSha256: attachmentHash, expectedHashPreview: hash, pdfPath: stored.storagePath, simulatedClock: sourcingNow().toISOString() },
     metadata: { quotationId: quotation.id, quoteNumber: quotation.quoteNumber, pdfPath: stored.storagePath, correlationToken: token },
-  });
+  }, { organizationId: quotation.organizationId, entityId: quotation.id, approvalId: preflight.approvalId, hash: hash, approvedSender: senderAddress });
   await dispatchPendingForEnquiry(quotation.enquiryId);
   const message = await db.sourcingMessage.findUnique({ where: { organizationId_operationKey: { organizationId: quotation.organizationId, operationKey } } });
   if (message?.status === "CANCELLED") return { ok: false, status: message.status, reason: message.error ?? "Approval is not valid for the current document." };
@@ -588,18 +583,12 @@ export async function sendPurchaseOrderById(poId: string, policyVersion: number 
     reference,
   });
   const operationKey = `supplier-po:${po.id}`;
-  const existingPoMessage = await db.sourcingMessage.findUnique({
-    where: { organizationId_operationKey: { organizationId: po.organizationId, operationKey } },
-  });
-  if (existingPoMessage?.status === "CANCELLED") {
-    await db.sourcingMessage.update({ where: { id: existingPoMessage.id }, data: { status: "QUEUED", error: null } });
-  }
   // Attribution: outbound is scoped to the enquiry. Resolve the linked enquiry
   // from the sales order for the outbound ledger.
   const order = await db.salesOrder.findUnique({ where: { id: po.salesOrderId }, select: { enquiryId: true, quotation: { select: { enquiryId: true } } } });
   const scopedEnquiryId = order?.enquiryId ?? order?.quotation.enquiryId;
   if (!scopedEnquiryId) return { ok: false, reason: "Purchase order is not linked to an enquiry." };
-  await enqueueUnattendedMessage({
+  await enqueueReviewedCommercialMessage({
     enquiryId: scopedEnquiryId,
     threadId: null,
     kind: "CUSTOMER_PO",
@@ -612,7 +601,7 @@ export async function sendPurchaseOrderById(poId: string, policyVersion: number 
     attachmentStorage: [{ filename: `${po.poNumber}.pdf`, contentType: "application/pdf", storagePath: stored.storagePath, sha256: bufferHash(pdf.buffer), sizeBytes: pdf.buffer.length }],
     decision: { relatedId: po.id, correlationToken: token, attachmentSha256: bufferHash(pdf.buffer), pdfPath: stored.storagePath, simulatedClock: sourcingNow().toISOString() },
     metadata: { purchaseOrderId: po.id, poNumber: po.poNumber, supplierId: po.supplierId, correlationToken: token },
-  });
+  }, { organizationId: po.organizationId, entityId: po.id, approvalId: poPreflight.approvalId, hash: poHash, approvedSender: poSender });
   await dispatchPendingForEnquiry(scopedEnquiryId);
   const message = await db.sourcingMessage.findUnique({ where: { organizationId_operationKey: { organizationId: po.organizationId, operationKey } } });
   if (message?.status === "CANCELLED") return { ok: false, status: message.status, reason: message.error ?? "Approval is not valid for the current document." };
@@ -675,12 +664,6 @@ export async function sendInvoiceById(invoiceId: string, policyVersion: number |
     return { ok: false, status: "BLOCKED", reason: invoicePreflight.reason ?? "Owner approval is required before sending." };
   }
   const operationKey = `customer-invoice:${invoice.id}`;
-  const existingInvoiceMessage = await db.sourcingMessage.findUnique({
-    where: { organizationId_operationKey: { organizationId: invoice.organizationId, operationKey } },
-  });
-  if (existingInvoiceMessage?.status === "CANCELLED") {
-    await db.sourcingMessage.update({ where: { id: existingInvoiceMessage.id }, data: { status: "QUEUED", error: null } });
-  }
   const subject = `Invoice ${invoice.invoiceNumber} — ${org?.name ?? ""}`.trim();
   const body = [
     `Dear ${invoice.customer?.name ?? invoice.salesOrder.customerName},`,
@@ -691,7 +674,7 @@ export async function sendInvoiceById(invoiceId: string, policyVersion: number |
     "",
     "Thank you,",
   ].filter((line) => line !== "").join("\n");
-  await enqueueUnattendedMessage({
+  await enqueueReviewedCommercialMessage({
     enquiryId: scopedEnquiryId,
     threadId: null,
     kind: "CUSTOMER_INVOICE",
@@ -704,7 +687,7 @@ export async function sendInvoiceById(invoiceId: string, policyVersion: number |
     attachmentStorage: [{ filename: `${invoice.invoiceNumber}.pdf`, contentType: "application/pdf", storagePath: stored.storagePath, sha256: bufferHash(pdf.buffer), sizeBytes: pdf.buffer.length }],
     decision: { relatedId: invoice.id, attachmentSha256: bufferHash(pdf.buffer), pdfPath: stored.storagePath, simulatedClock: sourcingNow().toISOString() },
     metadata: { invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, pdfPath: stored.storagePath },
-  });
+  }, { organizationId: invoice.organizationId, entityId: invoice.id, approvalId: invoicePreflight.approvalId, hash: invoiceHash, approvedSender: invoiceSender });
   await dispatchPendingForEnquiry(scopedEnquiryId);
   const message = await db.sourcingMessage.findUnique({ where: { organizationId_operationKey: { organizationId: invoice.organizationId, operationKey } } });
   if (message?.status === "CANCELLED") return { ok: false, status: message.status, reason: message.error ?? "Approval is not valid for the current document." };

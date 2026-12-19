@@ -1300,11 +1300,40 @@ describe("Owner-controlled procurement and delivered invoice documents", () => {
         outboundMessageId: unrelatedOutbound.id,
       } });
 
+      const { recoverStaleOutboundClaims } = await import("../src/lib/outbound/messages");
+      await recoverStaleOutboundClaims();
+      await expect(db.outboundMessage.findUnique({ where: { id: unrelatedOutbound.id } }))
+        .resolves.toMatchObject({ status: "UNKNOWN" });
+      await expect(db.sourcingMessage.findUnique({ where: { id: unrelated.id } }))
+        .resolves.toMatchObject({ status: "SENDING" });
+
       // Approve without sending, then explicitly use the same owner send command.
       expect(await decideApproval({ approvalId: approval.id, decision: "APPROVED", ...actor })).toMatchObject({ ok: true });
       expect(getRecordedTransportMessages()).toHaveLength(sentBeforeInvoice);
+      const oldInvoiceOperation = "customer-invoice:" + invoice.id;
+      const previousInvoiceLedger = await db.outboundMessage.create({ data: {
+        operationKey: oldInvoiceOperation,
+        kind: "CUSTOMER_INVOICE",
+        channel: "EMAIL",
+        recipient: "superseded-buyer@example.test",
+        body: "Superseded draft",
+        status: "CANCELLED",
+        attempts: 0,
+      } });
+      const previousInvoiceMessage = await db.sourcingMessage.create({ data: {
+        enquiryId: fixture.enquiry.id,
+        operationKey: oldInvoiceOperation,
+        kind: "CUSTOMER_INVOICE",
+        recipient: previousInvoiceLedger.recipient,
+        body: previousInvoiceLedger.body,
+        status: "CANCELLED",
+        outboundMessageId: previousInvoiceLedger.id,
+        decisionJson: JSON.stringify({ relatedId: invoice.id }),
+      } });
       const sent = await approveAndSendApproval({ approvalId: approval.id, ...actor });
       expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true, messageStatus: "SENT" });
+      expect(await db.sourcingMessage.findUniqueOrThrow({ where: { id: previousInvoiceMessage.id } }))
+        .toMatchObject({ status: "SENT", recipient: buyer, outboundMessageId: previousInvoiceLedger.id });
       await expect(db.sourcingMessage.findUnique({ where: { id: unrelated.id } }))
         .resolves.toMatchObject({ status: "UNCERTAIN" });
       await expect(db.outboundMessage.findUnique({ where: { id: unrelatedOutbound.id } }))
@@ -1320,6 +1349,11 @@ describe("Owner-controlled procurement and delivered invoice documents", () => {
         status: "ISSUED", sentAt: expect.any(Date), sentTo: buyer,
       });
       expect(await approveAndSendApproval({ approvalId: approval.id, ...actor })).toMatchObject({ ok: false, messageStatus: "SENT" });
+      expect(await db.sourcingEvent.count({ where: {
+        enquiryId: fixture.enquiry.id,
+        type: "message.uncertain",
+        payloadJson: { contains: unrelatedOperation },
+      } })).toBe(1);
       expect(getRecordedTransportMessages()).toHaveLength(sentBeforeInvoice + 1);
       expect(await recordProofOfDelivery(proof)).toEqual({ ok: true, status: "DELIVERED", invoiceNumber: undefined });
       expect(getRecordedTransportMessages()).toHaveLength(sentBeforeInvoice + 1);

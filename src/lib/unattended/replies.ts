@@ -706,7 +706,7 @@ export async function ingestUnattendedSupplierReply(
         exclusionReason = "Ex-works price has no stated freight per shipment and is not comparable as delivered.";
       } else if (priceBasis !== "DELIVERED" && priceBasis !== "EX_WORKS") {
         eligible = false;
-        exclusionReason = "Price basis is not stated.";
+        exclusionReason = "The supplier did not say whether freight is included in the unit price.";
       } else if (!validityDate) {
         eligible = false;
         exclusionReason = "Offer validity date is not stated.";

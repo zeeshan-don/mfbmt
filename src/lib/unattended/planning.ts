@@ -1092,6 +1092,13 @@ type PreparedCommercialDispatch = {
   governorEvidence?: Record<string, unknown>;
 };
 
+const changedCommercialRecipient = "The document recipient changed or was removed. Review the document and approve again.";
+
+function matchesCommercialRecipient(queued: string, current: string | null | undefined): boolean {
+  const address = current?.trim().toLowerCase();
+  return Boolean(address && address === queued.trim().toLowerCase());
+}
+
 async function prepareCommercialDispatch(
   message: DispatchMessage,
   policy: SourcingPolicyRecord | null,
@@ -1113,6 +1120,9 @@ async function prepareCommercialDispatch(
       include: { items: true, enquiry: { select: { publicRef: true } } },
     });
     if (!quotation) return { ok: false, reason: "Quotation not found at dispatch." };
+    if (!matchesCommercialRecipient(message.recipient, quotation.customerEmail)) {
+      return { ok: false, reason: changedCommercialRecipient };
+    }
     let attachmentBuffer: Buffer | null = null;
     if (quotation.pdfPath) {
       attachmentBuffer = await readBuffer(quotation.pdfPath).catch(() => null);
@@ -1201,6 +1211,9 @@ async function prepareCommercialDispatch(
       include: { lines: { orderBy: { lineNo: "asc" } }, supplier: true, salesOrder: true },
     });
     if (!po) return { ok: false, reason: "Purchase order not found at dispatch." };
+    if (!matchesCommercialRecipient(message.recipient, po.supplier.email)) {
+      return { ok: false, reason: changedCommercialRecipient };
+    }
     let attachmentBuffer: Buffer | null = null;
     if (po.pdfPath) attachmentBuffer = await readBuffer(po.pdfPath).catch(() => null);
     if (!attachmentBuffer) {
@@ -1283,6 +1296,9 @@ async function prepareCommercialDispatch(
       include: { lines: true, salesOrder: true, customer: true },
     });
     if (!invoice || invoice.status === "VOID") return { ok: false, reason: "Invoice was not found or was voided before dispatch." };
+    if (!matchesCommercialRecipient(message.recipient, invoice.salesOrder.customerEmail)) {
+      return { ok: false, reason: changedCommercialRecipient };
+    }
     let attachmentBuffer: Buffer | null = null;
     if (invoice.pdfPath) attachmentBuffer = await readBuffer(invoice.pdfPath).catch(() => null);
     if (!attachmentBuffer) {
@@ -1667,36 +1683,64 @@ export async function dispatchPendingForEnquiry(
   let blocked = 0;
   let skipped = 0;
 
-  // Recover expired SENDING leases as uncertain — never retry an in-flight send.
+  // Reconcile expired leases, including those the global watchdog already
+  // marked UNKNOWN. An unconfirmed send is never reclaimed or resent here.
   for (const message of messages.filter((entry) => entry.status === "SENDING")) {
     const outbound = message.outboundMessageId
       ? await rawDb.$queryRaw<Array<{ status: string; leaseExpiresAt: Date | null }>>`
-          SELECT status, "leaseExpiresAt" FROM "OutboundMessage" WHERE id = ${message.outboundMessageId} LIMIT 1
+          SELECT status, "leaseExpiresAt" FROM "OutboundMessage"
+           WHERE id = ${message.outboundMessageId} AND "organizationId" = ${message.organizationId} LIMIT 1
         `
       : [];
     const lease = outbound[0]?.leaseExpiresAt;
-    if (outbound[0]?.status === "SENDING" && lease && lease.getTime() <= Date.now()) {
-      await rawDb.$executeRaw`
+    let outcomeUncertain = outbound[0]?.status === "UNKNOWN";
+    if (!outcomeUncertain && outbound[0]?.status === "SENDING" && lease && lease.getTime() <= Date.now()) {
+      const expired = await rawDb.$executeRaw`
         UPDATE "OutboundMessage"
            SET status = 'UNKNOWN', "lastError" = 'Worker lease expired while sending; outcome requires reconciliation.',
-               "updatedAt" = now()
-         WHERE id = ${message.outboundMessageId} AND status = 'SENDING'
+               "claimToken" = NULL, "leaseExpiresAt" = NULL, "updatedAt" = now()
+         WHERE id = ${message.outboundMessageId} AND "organizationId" = ${message.organizationId}
+           AND status = 'SENDING' AND "leaseExpiresAt" = ${lease} AND "leaseExpiresAt" <= now()
       `;
-      await db.sourcingMessage.update({
-        where: { id: message.id },
-        data: { status: "UNCERTAIN", error: "Worker lease expired while sending; outcome requires reconciliation." },
-      });
-      await db.sourcingEvent.create({
-        data: {
-          enquiryId,
-          type: "message.uncertain",
-          payloadJson: stringifyJson({ messageId: message.id, operationKey: message.operationKey, reason: "lease_expired" }),
-        },
-      });
-      uncertain += 1;
-    } else {
-      skipped += 1;
+      if (Number(expired) > 0) {
+        outcomeUncertain = true;
+      } else {
+        // A concurrent watchdog can have won exactly this transition. Never
+        // mark a row uncertain if the provider recorded SENT in that interval.
+        const latest = await rawDb.$queryRaw<Array<{ status: string }>>`
+          SELECT status FROM "OutboundMessage"
+           WHERE id = ${message.outboundMessageId} AND "organizationId" = ${message.organizationId} LIMIT 1
+        `;
+        outcomeUncertain = latest[0]?.status === "UNKNOWN";
+      }
     }
+    if (!outcomeUncertain || !message.outboundMessageId) {
+      skipped += 1;
+      continue;
+    }
+
+    // Pin the linked ledger state at the source update boundary as well: if
+    // an operator has already resolved it, do not overwrite that decision.
+    const updated = await rawDb.$executeRaw`
+      UPDATE "SourcingMessage" AS sm
+         SET status = 'UNCERTAIN', error = 'Delivery was not confirmed; reconcile before resending.', "updatedAt" = now()
+       WHERE sm.id = ${message.id} AND sm."organizationId" = ${message.organizationId}
+         AND sm.status = 'SENDING' AND sm."outboundMessageId" = ${message.outboundMessageId}
+         AND EXISTS (SELECT 1 FROM "OutboundMessage" AS om
+          WHERE om.id = sm."outboundMessageId" AND om."organizationId" = sm."organizationId" AND om.status = 'UNKNOWN')
+    `;
+    if (Number(updated) === 0) {
+      skipped += 1;
+      continue;
+    }
+    await db.sourcingEvent.create({
+      data: {
+        enquiryId,
+        type: "message.uncertain",
+        payloadJson: stringifyJson({ messageId: message.id, operationKey: message.operationKey, reason: "lease_expired" }),
+      },
+    });
+    uncertain += 1;
   }
 
   for (const message of messages) {
@@ -2092,14 +2136,22 @@ async function claimCommercialDispatch(
     await lockCommercialEnquiry(tx, message.enquiryId);
     const current = await tx.sourcingMessage.findUnique({
       where: { id: message.id },
-      select: { status: true, decisionJson: true },
+      select: { status: true, decisionJson: true, recipient: true },
     });
     if (!current || !["QUEUED", "FAILED_SAFE"].includes(current.status)) return { ok: false };
-    if (current.decisionJson !== message.decisionJson) return { ok: false };
+    if (current.decisionJson !== message.decisionJson || current.recipient !== message.recipient) return { ok: false };
 
     let reason: string | undefined;
-    const decision = parseJson<{ planId?: string }>(current.decisionJson, {});
-    if (typeof decision.planId === "string" && message.kind !== "CUSTOMER_INVOICE") {
+    const decision = parseJson<{ planId?: string; relatedId?: string }>(current.decisionJson, {});
+    // Recheck the authoritative recipient after PDF generation and Governor review.
+    const documentId = typeof decision.relatedId === "string" ? decision.relatedId : null;
+    const liveRecipient = !documentId ? null : message.kind === "CUSTOMER_QUOTE"
+      ? (await tx.customerQuotation.findUnique({ where: { id: documentId }, select: { customerEmail: true } }))?.customerEmail
+      : message.kind === "CUSTOMER_PO"
+        ? (await tx.purchaseOrder.findUnique({ where: { id: documentId }, select: { supplier: { select: { email: true } } } }))?.supplier.email
+        : (await tx.customerInvoice.findUnique({ where: { id: documentId }, select: { salesOrder: { select: { customerEmail: true } } } }))?.salesOrder.customerEmail;
+    if (!matchesCommercialRecipient(message.recipient, liveRecipient)) reason = changedCommercialRecipient;
+    if (!reason && typeof decision.planId === "string" && message.kind !== "CUSTOMER_INVOICE") {
       const plan = await tx.sourcingAllocationPlan.findFirst({
         where: { enquiryId: message.enquiryId },
         orderBy: { version: "desc" },

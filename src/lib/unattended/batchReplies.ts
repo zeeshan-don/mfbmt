@@ -732,6 +732,9 @@ async function createBatchOfferVersion(args: {
     } else if (priceBasis === "EX_WORKS" && (freightPerShipment == null || freightPerShipment <= 0)) {
       eligible = false;
       exclusionReason = "Ex-works price has no stated freight per shipment.";
+    } else if (priceBasis !== "DELIVERED" && priceBasis !== "EX_WORKS") {
+      eligible = false;
+      exclusionReason = "The supplier did not say whether freight is included in the unit price.";
     } else if (!validityDate) {
       eligible = false;
       exclusionReason = "Offer validity date is not stated.";
