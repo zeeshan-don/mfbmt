@@ -1,3 +1,4 @@
+import { companyQuantityOfferFence, quantityHoldReason, staleOfferReason } from "./company-quantity-offer-fence";
 import { db } from "../db";
 import { getMailboxConnection, isSplitMailboxMode } from "../email/mailboxes";
 import { parseJson } from "../json";
@@ -250,6 +251,8 @@ export async function companyEnquirySettlementReadiness(enquiryId: string, polic
   if (items.length === 0 || items.some((item) => !preparedLine(item))) {
     return fail("The enquiry has missing source evidence, clarification, or lines that require manual review.");
   }
+  const fence = await companyQuantityOfferFence(enquiryId);
+  if (fence.blocked) return fail(quantityHoldReason);
   const sourcedItems = items.filter((item) => item.stockIsStale || Number(item.quantityFromStock) < Number(item.quantity));
   if (sourcedItems.length === 0) return { ready: true };
   const batches = await enquiryBatches(enquiryId);
@@ -261,7 +264,7 @@ export async function companyEnquirySettlementReadiness(enquiryId: string, polic
       status: "VALID", eligible: true, responseStatus: "QUOTED", validityDate: { gt: now },
       sourceReplyId: { not: null }, unitPrice: { gt: 0 },
     },
-    select: { enquiryItemId: true, sourceReplyId: true, evidenceJson: true },
+    select: { id: true, enquiryItemId: true, sourceReplyId: true, evidenceJson: true },
   });
   const evidencedItems = new Set<string>();
   const split = await isSplitMailboxMode();
@@ -281,11 +284,11 @@ export async function companyEnquirySettlementReadiness(enquiryId: string, polic
       row.mailboxAddress?.trim().toLowerCase() === procurement?.address.trim().toLowerCase()))
     .map(({ id }) => id));
   for (const offer of validOffers) {
-    if (offer.sourceReplyId && reviewedReplyIds.has(offer.sourceReplyId) &&
+    if (!fence.reject.has(offer.id) && offer.sourceReplyId && reviewedReplyIds.has(offer.sourceReplyId) &&
         parseJson<{ sourceRef?: string }>(offer.evidenceJson, {}).sourceRef) evidencedItems.add(offer.enquiryItemId);
   }
   if (sourcedItems.some(({ id }) => !evidencedItems.has(id))) {
-    return fail("One or more active lines still lack a current verified supplier quote.");
+    return fail(fence.reject.size ? staleOfferReason : "One or more active lines still lack a current verified supplier quote.");
   }
   for (const batch of batches) {
     const messages = await db.sourcingMessage.findMany({

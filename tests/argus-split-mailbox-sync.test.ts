@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   graphFetch: vi.fn(),
   writeAudit: vi.fn(),
   ingestInboundMessage: vi.fn(),
+  ingestSupplierReply: vi.fn(),
 }));
 
 vi.mock("../src/lib/email/mailboxes", () => ({
@@ -28,7 +29,7 @@ vi.mock("../src/lib/workflow/enquiry", () => ({
   ingestInboundMessage: mocks.ingestInboundMessage,
 }));
 vi.mock("../src/lib/workflow/supplierReply", () => ({
-  ingestSupplierReply: async () => ({handled:false}),
+  ingestSupplierReply: mocks.ingestSupplierReply,
 }));
 vi.mock("../src/lib/orders/customerAcceptance", () => ({
   ingestCustomerAcceptanceReply: async () => ({handled:false}),
@@ -61,6 +62,7 @@ describe("split mailbox sync", () => {
     vi.resetAllMocks();
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Unmocked network is disabled")));
     vi.stubEnv("OUTLOOK_SENT_ITEMS_SYNC", "false");
+    mocks.ingestSupplierReply.mockResolvedValue({ handled: false });
     mocks.requireTenantId.mockResolvedValue("tenant");
     mocks.withMutex.mockImplementation(async (_key, fn) => ({ acquired: true, value: await fn() }));
     mocks.getMailboxAccessToken.mockResolvedValue("recoverable-token");
@@ -99,6 +101,20 @@ describe("split mailbox sync", () => {
     }));
     expect(mocks.activeEmailProvider).not.toHaveBeenCalled();
     expect(mocks.writeAudit).not.toHaveBeenCalled();
+  });
+
+  it.each(["2025-10-10T02:00:00.0000000Z", undefined, "invalid"] as const)("propagates only a native Graph receipt time to the exact supplier reply (%s)", async receivedDateTime => {
+    mocks.listMailboxConnections.mockResolvedValue([makeMailbox("PROCUREMENT", "CONNECTED")]);
+    mocks.ingestSupplierReply.mockResolvedValue({ handled: true, duplicate: false });
+    mocks.graphFetch.mockResolvedValueOnce(Response.json({ value: [{ id: "receipt-proof", internetMessageId: "<proof@fixture.example>",
+      from: { emailAddress: { address: "vendor@fixture.example" } }, subject: "Quote", receivedDateTime,
+      internetMessageHeaders: [{ name: "Date", value: "Mon, 21 Dec 2037 02:00:00 GMT" }],
+      body: { contentType: "TEXT", content: "Synthetic offer" } }], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?token=new" }));
+    expect((await syncEmailIntake({ trigger: "poll" })).ok).toBe(true);
+    expect(mocks.ingestSupplierReply).toHaveBeenCalledWith(expect.objectContaining({
+      externalMessageId: "<proof@fixture.example>", mailboxRole: "PROCUREMENT",
+      providerReceivedAt: receivedDateTime?.startsWith("2025") ? new Date("2025-10-10T02:00:00Z") : undefined,
+    }));
   });
 
   it.each([false,true])("reads inline-only Outlook attachments and flags an incomplete CID set (%s)", async (missing) => {

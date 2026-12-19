@@ -25,6 +25,8 @@ export type BatchReplyInput = {
   body: string;
   bodyHtml?: string | null;
   receivedAt?: Date;
+  /** Native mailbox receipt time only; never sender date or a poll-time fallback. */
+  providerReceivedAt?: Date;
   mailboxRole?: string | null;
   mailboxAddress?: string | null;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
@@ -326,6 +328,9 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
           batchId: batch.id,
           correlationToken: batch.correlationToken,
           senderVerified: true,
+          providerReceivedAt: input.providerReceivedAt && Number.isFinite(input.providerReceivedAt.getTime()) &&
+            input.providerReceivedAt.getTime() === receivedAt.getTime() && input.providerReceivedAt.getTime() > 0 &&
+            input.providerReceivedAt.getTime() <= now.getTime() ? input.providerReceivedAt.toISOString() : null,
           allowedEmails: [...allowedEmails],
         }),
         receivedAt,

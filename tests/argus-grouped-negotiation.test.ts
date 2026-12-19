@@ -1,3 +1,7 @@
+import { companyQuantityOfferFence } from "../src/lib/unattended/company-quantity-offer-fence";
+import { computeAllocationCandidate, releaseAllocationPlan } from "../src/lib/unattended/allocation";
+import { runUnattendedForEnquiry } from "../src/lib/unattended/orchestrator";
+import { verifiedMailboxReceiptTime } from "../src/lib/email/verified-receipt-time";
 import { describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import { db, rawDb } from "../src/lib/db";
@@ -15,6 +19,18 @@ import { getRecordedTransportMessages, resetRecordedTransportMessages } from "..
 
 const initial = new Date("2026-12-21T06:00:00Z");
 const atMinute = (minute: number) => new Date(initial.getTime() + minute * 60_000);
+
+
+it("uses only bounded native provider receipt timestamps, never a sender Date or a local fallback", () => {
+  const observed = new Date("2026-12-21T10:00:00Z");
+  const valid = new Date("2026-12-21T09:59:00Z");
+  expect(verifiedMailboxReceiptTime("GMAIL", String(valid.getTime()), observed)).toEqual(valid);
+  expect(verifiedMailboxReceiptTime("MICROSOFT365", "2026-12-21T09:59:00.0000000Z", observed)).toEqual(valid);
+  for (const value of [undefined, "Mon, 21 Dec 2026 09:59:00 GMT", "2026-02-30T01:00:00Z", "2026-12-22T01:00:00Z"])
+    expect(verifiedMailboxReceiptTime("MICROSOFT365", value, observed)).toBeUndefined();
+  for (const value of [undefined, "NaN", String(valid.getTime()/1000), String(observed.getTime()+1)])
+    expect(verifiedMailboxReceiptTime("GMAIL", value, observed)).toBeUndefined();
+});
 
 describe("grouped negotiations with separate inboxes", () => {
   it("negotiates one verified batch at a time from Procurement, bounds rounds, and settles only after revision", async () => {
@@ -167,6 +183,91 @@ describe("grouped negotiations with separate inboxes", () => {
       const oldSend = await db.sourcingMessage.findFirstOrThrow({ where: { batchId: batch.id, kind: "NEGOTIATION", round: 2 } });
       await expect(verifyBatchNegotiationDispatch(oldSend, policy)).resolves.toMatchObject({ ok: false });
       await expect(verifyBatchNegotiationDispatch(oldSend, { ...policy, maxNegotiationRounds: 1 })).resolves.toMatchObject({ ok: false });
+      // A real SENT flag does not prove the internal quantities reconciled. Old VALID offers must not
+      // be allocated or create a customer quote, including when the worker sees apparent stock coverage.
+      const id = enquiryIds[0];
+      await db.sourcingPolicy.update({ where: { id: policyRow.id }, data: { negotiationEnabled: false, resaleMode: true, customerQuotingEnabled: true } });
+      await db.user.create({ data: { organizationId, email: "owner-" + nonce + "@fixture.example", name: "Fixture Owner", role: "OWNER", passwordHash: "not-for-login" } });
+      await db.pricingRule.create({ data: { scope: "GLOBAL", type: "TARGET_MARGIN", value: 20, priority: 1, isActive: true } });
+      const allocations = await db.sourcingBatchLineAllocation.findMany({ where: { batchLineId: line.id }, orderBy: { id: "asc" } });
+      const firstItem = allocations.find(row => row.enquiryId === id)!.enquiryItemId;
+      const mapping = allocations.map(a => ({ id: a.id, enquiryId: a.enquiryId, enquiryItemId: a.enquiryItemId, demandId: a.demandId,
+        before: a.quantity, after: a.quantity + (a.enquiryId === id ? 1 : 0) }));
+      const amendedAt = atMinute(14);
+      setSourcingClock(atMinute(15));
+      const decision = { companyRound: true, amendment: true, companyAmendmentProjectionHold: true,
+        amendedAllocationIds: mapping.map(a => a.id), companyAmendmentV1: [{ id: line.id, before: 10, quantity: 11, allocations: mapping }] };
+      const accepted = await db.outboundMessage.create({ data: { organizationId, operationKey: "recorded-quantity-change", kind: "SUPPLIER_RFQ", channel: "EMAIL",
+        recipient: supplier.email!, body: "Test quantity amendment", status: "SENT", sentAt: amendedAt, providerMessageId: "fixture-amended" } });
+      const am = await db.sourcingMessage.create({ data: { outboundMessageId: accepted.id, body: accepted.body, organizationId, enquiryId: id, kind: "RFQ_AMENDMENT", batchId: batch.id,
+        operationKey: "recorded-quantity-change", status: "SENT", recipient: supplier.email!, sentAt: amendedAt, providerMessageId: "fixture-amended",
+        decisionJson: JSON.stringify(decision) } });
+      const workerPolicy = (await getSourcingPolicy())!;
+      await db.enquiryItem.update({ where: { id: firstItem }, data: { quantity: 5, quantityToSource: 5 } });
+      const held = await runUnattendedForEnquiry(id);
+      expect(held.blockedReason).toMatch(/sent.*reconciliation.*do not resend/i);
+      expect(held.allocation.planId).toBeNull();
+      expect(held.customerQuote).toBeUndefined();
+      expect(await db.customerQuotation.count()).toBe(0);
+      expect(await db.sourcingAllocationPlan.count()).toBe(0);
+      await db.enquiryItem.update({ where: { id: firstItem }, data: { quantityFromStock: 5, stockIsStale: false } });
+      expect((await companyEnquirySettlementReadiness(id, workerPolicy)).ready).toBe(false);
+      await db.enquiryItem.update({ where: { id: firstItem }, data: { quantityFromStock: 0 } });
+
+      const applied = { ...decision, companyAmendmentProjectionHold: false, companyAmendmentApplied: true };
+      for (const a of mapping) {
+        await db.sourcingBatchLineAllocation.update({ where: { id: a.id }, data: { quantity: a.after } });
+        await db.sourcingDemand.update({ where: { id: a.demandId }, data: { quantity: a.after, toSource: a.after } });
+      }
+      await db.sourcingBatchLine.update({ where: { id: line.id }, data: { quantity: 11 } });
+      await db.sourcingMessage.update({ where: { id: am.id }, data: { decisionJson: JSON.stringify(applied) } });
+      // A later offer.createdAt / manually attractive price is not a later provider receipt.
+      await db.sourcingOfferVersion.updateMany({ where: { batchId: batch.id, status: "VALID" }, data: { receivedAt: atMinute(90) } });
+      const stale = await runUnattendedForEnquiry(id);
+      expect(stale.blockedReason).toMatch(/predates|verified reply/);
+      expect(stale.allocation.released).toBe(false);
+      expect(await db.customerQuotation.count()).toBe(0);
+      await db.sourcingOfferVersion.updateMany({ where: { batchId: batch.id, status: "VALID" }, data: { receivedAt: atMinute(11) } });
+
+      // Only this supplier's changed volume is fenced: a second verified supplier's independent, older offer remains eligible.
+      const otherSupplier = await db.supplier.create({ data: { name: "Independent supplier", email: "alt-" + nonce + "@fixture.example", status: "ACTIVE" } });
+      const otherToken = randomUUID().replaceAll("-", "");
+      const otherBatch = await db.sourcingBatch.create({ data: { organizationId, supplierId: otherSupplier.id, supplierName: otherSupplier.name,
+        supplierEmail: otherSupplier.email!, correlationToken: otherToken, operationKey: "other-" + nonce, sentAt: initial, status: "SENT", lineCount: 1 } });
+      const otherLine = await db.sourcingBatchLine.create({ data: { organizationId, batchId: otherBatch.id, lineNo: 1, lineRef: "L1", canonicalKey, description, quantity: 5 } });
+      const a = mapping.find(a => a.enquiryId === id)!;
+      await db.sourcingBatchLineAllocation.create({ data: { organizationId, batchLineId: otherLine.id, demandId: a.demandId, enquiryId: id, enquiryItemId: firstItem, quantity: 5 } });
+      const alternative = gmailReply("other", 130, 12);
+      await expect(ingestUnattendedSupplierReply({ ...alternative, subject: "Re: RFQ [ARGUS-RFQ:" + otherToken + "]", from: otherSupplier.email!,
+        body: alternative.body.replace("10 pcs", "5 pcs") })).resolves.toMatchObject({ quotedLines: 1 });
+      const alternatePreview = await computeAllocationCandidate(id, { preview: true });
+      expect(alternatePreview.preview?.standardTotal).toBe(650);
+      expect((await companyEnquirySettlementReadiness(id, workerPolicy)).ready).toBe(true);
+      // A post-amendment source with missing trusted metadata cannot replace the alternate at 130.
+      setSourcingClock(atMinute(17));
+      const missing = gmailReply("missing-native-time", 91, 16);
+      await expect(ingestUnattendedSupplierReply({ ...missing, body: missing.body.replace("10 pcs", "11 pcs") })).resolves.toMatchObject({ quotedLines: 1 });
+      expect((await computeAllocationCandidate(id, { preview: true })).preview?.standardTotal).toBe(650);
+      // A verified source for the revised 11-piece RFQ is now genuinely current.
+      setSourcingClock(atMinute(19));
+      const fresh = gmailReply("fresh-native-time", 92, 18);
+      await expect(ingestUnattendedSupplierReply({ ...fresh, providerReceivedAt: fresh.receivedAt, body: fresh.body.replace("10 pcs", "11 pcs") })).resolves.toMatchObject({ quotedLines: 1 });
+      const next = await runUnattendedForEnquiry(id);
+      expect(next.allocation, next.blockedReason ?? next.allocation.releaseReason).toMatchObject({ coverageComplete: true, standardTotal: 460, released: true });
+      expect(next.customerQuote).toMatchObject({ attempted: true, messageStatus: "AWAITING_APPROVAL" });
+      expect(await db.customerQuotation.count()).toBe(1);
+      expect(await db.purchaseOrder.count()).toBe(0);
+      expect((await db.sourcingMessage.findUniqueOrThrow({ where: { id: am.id } })).status).toBe("SENT");
+      // An inconsistent member ID must not permit re-release of an existing plan.
+      await db.sourcingMessage.update({ where: { id: am.id }, data: { decisionJson: JSON.stringify({ ...applied, amendedAllocationIds: ["unknown"] }) } });
+      expect((await companyQuantityOfferFence(id)).blocked).toBe(true);
+      expect((await releaseAllocationPlan({ enquiryId: id, actorLabel: "test" })).released).toBe(false);
+      const partial = mapping.filter(a => a.enquiryId !== id);
+      await db.sourcingMessage.update({ where: { id: am.id }, data: { decisionJson: JSON.stringify({ ...applied,
+        amendedAllocationIds: partial.map(a => a.id), companyAmendmentV1: [{ ...applied.companyAmendmentV1[0], allocations: partial }],
+      }) } });
+      expect((await companyQuantityOfferFence(id)).blocked).toBe(true);
+
       await db.sourcingBatch.update({ where: { id: batch.id }, data: { status: "CLOSED" } });
       await expect(ingestUnattendedSupplierReply(gmailReply("closed", 90, 14))).resolves.toMatchObject({ status: "NEEDS_REVIEW" });
       expect((await db.sourcingBatch.findUniqueOrThrow({ where: { id: batch.id } })).status).toBe("CLOSED");

@@ -924,6 +924,8 @@ export type SupplierReplyInput = {
   /** Raw rich body from Gmail/Graph. It is parsed once and never flattened for AI extraction. */
   bodyHtml?: string | null;
   receivedAt?: Date;
+  /** Native mailbox receipt time only; never sender date or a poll-time fallback. */
+  providerReceivedAt?: Date;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
   /** Mailbox role that received this message while split mailboxes are enabled. */
   mailboxRole?: string | null;

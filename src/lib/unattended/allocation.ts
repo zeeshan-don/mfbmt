@@ -4,7 +4,8 @@ import { db, rawDb } from "../db";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { sourcingNow } from "./clock";
-import { getSourcingPolicy, type SourcingPolicyRecord } from "./policy";
+import { companyQuantityOfferFence, quantityHoldReason, staleOfferReason } from "./company-quantity-offer-fence";
+import { getSourcingPolicy, isCompanyRoundMode, type SourcingPolicyRecord } from "./policy";
 import {
   solveDeliveredBasket,
   toMinor,
@@ -209,7 +210,8 @@ export async function computeAllocationCandidate(
     where: { enquiryId },
     orderBy: [{ enquiryItemId: "asc" }, { version: "desc" }],
   });
-  const allVersions = allVersionsRaw as unknown as LatestVersion[];
+  const fence = isCompanyRoundMode(policy) ? await companyQuantityOfferFence(enquiryId, client) : null;
+  const allVersions = (fence?.blocked ? [] : allVersionsRaw.filter(v => !fence?.reject.has(v.id))) as unknown as LatestVersion[];
   const latestPlan = await client.sourcingAllocationPlan.findFirst({
     where: { enquiryId },
     orderBy: { version: "desc" },
@@ -859,6 +861,10 @@ export async function releaseAllocationPlan(input: {
     orderBy: { version: "desc" },
   });
   if (!candidate) return { released: false, reason: "No allocation plan is available." };
+  if (isCompanyRoundMode(policy)) {
+    const reason = await companyQuantityPlanBlock(input.enquiryId, candidate.id);
+    if (reason) return { released: false, planId: candidate.id, reason };
+  }
   if (candidate.status === "RELEASED") {
     return { released: true, planId: candidate.id, version: candidate.version, summary: summarizePlan(candidate) };
   }
@@ -1196,9 +1202,21 @@ async function linkApprovedOffersForPlan(
   }
 }
 
+async function companyQuantityPlanBlock(enquiryId: string, planId: string): Promise<string | null> {
+  const fence = await companyQuantityOfferFence(enquiryId);
+  if (fence.blocked) return quantityHoldReason;
+  if (!fence.reject.size) return null;
+  const stale = await db.sourcingAllocationLine.findFirst({ where: { planId, plan: { enquiryId }, offerVersionId: { in: [...fence.reject] } }, select: { id: true } });
+  return stale ? staleOfferReason : null;
+}
+
 async function releasedPlanStaleReason(plan: NonNullable<PlanRow>): Promise<string | null> {
   const policy = await getSourcingPolicy();
   if (!policy) return "Sourcing policy was removed.";
+  if (isCompanyRoundMode(policy)) {
+    const reason = await companyQuantityPlanBlock(plan.enquiryId, plan.id);
+    if (reason) return reason;
+  }
   if (policy.version !== plan.policyVersion) {
     const solver = parseJson<{ policySnapshot?: { maxNegotiationRounds?: number; allowSurplusPurchases?: boolean } }>(plan.solverJson, {});
     void solver;

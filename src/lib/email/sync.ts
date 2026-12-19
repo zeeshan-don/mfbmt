@@ -1,3 +1,4 @@
+import { verifiedMailboxReceiptTime } from "./verified-receipt-time";
 import { env } from "../env";
 import { ingestInboundMessage, isSenderExcluded } from "../workflow/enquiry";
 import { htmlToText } from "../sourcing/pages";
@@ -555,7 +556,8 @@ async function gmailMessage(
 
   const accepted = await ingestAttachmentSet(attachments, attachmentFailures);
   const plainBody = bodyText(acc);
-  const receivedAt = message.internalDate ? new Date(Number(message.internalDate)) : new Date();
+  const providerReceivedAt = verifiedMailboxReceiptTime("GMAIL", message.internalDate);
+  const receivedAt = providerReceivedAt ?? new Date();
 
   // A reply from a known supplier is routed to the RFQ ingestion path first. If
   // it is not a supplier email, normal customer intake continues unchanged.
@@ -571,7 +573,7 @@ async function gmailMessage(
     subject,
     body: plainBody,
     bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
-    receivedAt,
+    receivedAt, providerReceivedAt,
     attachments: accepted,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,
@@ -983,7 +985,8 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
 
   const bodyTextValue =
     isHtml ? htmlToText(message.body?.content ?? "") : (message.body?.content ?? "");
-  const receivedAt = message.receivedDateTime ? new Date(message.receivedDateTime) : new Date();
+  const providerReceivedAt = verifiedMailboxReceiptTime("MICROSOFT365", message.receivedDateTime);
+  const receivedAt = providerReceivedAt ?? new Date();
 
   const supplierReply = await ingestSupplierReply({
     provider: "MICROSOFT365",
@@ -997,7 +1000,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     subject: message.subject ?? null,
     body: bodyTextValue,
     bodyHtml: message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
-    receivedAt,
+    receivedAt, providerReceivedAt,
     attachments: accepted,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,

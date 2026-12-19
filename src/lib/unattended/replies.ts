@@ -29,6 +29,8 @@ export type UnattendedReplyInput = {
   body: string;
   bodyHtml?: string | null;
   receivedAt?: Date;
+  /** Native mailbox receipt time only; never sender date or a poll-time fallback. */
+  providerReceivedAt?: Date;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
   mailboxRole?: string | null;
   mailboxAddress?: string | null;
