@@ -425,5 +425,14 @@ export function correspondenceExtraction(email: { id: string; body: string; subj
 
 /** Preserve direct purchase requests in message-only workflows. */
 export function hasExplicitMessageDemand(body: string): boolean {
-  return parseLineItems(body, "Email body").some((item) => item.quantity != null && item.quantity > 0);
+  if (parseLineItems(body, "Email body").some((item) => item.quantity != null && item.quantity > 0)) return true;
+
+  // This only lets the original text reach the extractor. Do not turn the
+  // matched number or words into a product, or treat this as permission to source.
+  return body.split(/\r?\n/).some((line) => {
+    const ask = line.match(/^\s*(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|(?:please|kindly|pls)\s+)(?:quote|price|provide\s+(?:a\s+)?(?:quote|quotation)\s+for)\s+(?:for\s+)?([^?\n]+)/i);
+    if (!ask) return false;
+    const quantified = ask[1].match(/^([1-9]\d*(?:,\d{3})*(?:\.\d+)?)\s+(?!AED\b|USD\b|EUR\b|GBP\b|INR\b|days?\b|weeks?\b|hours?\b)(.+)/i);
+    return Boolean(quantified && hasProductEvidence(quantified[2]));
+  });
 }
