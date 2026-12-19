@@ -77,6 +77,8 @@ const schema = z.object({
   AI_BASE_URL: z.string().default("https://api.openai.com/v1"),
   AI_MODEL: z.string().default("gpt-4o-mini"),
   AI_VISION_MODEL: z.string().default(""),
+  // Optional independent model for a second original-pixel read. No fallback to the first reader.
+  AI_VISION_VERIFIER_MODEL: z.string().default(""),
   /**
    * Central AI gateway model routing. Each capability may be pointed at a
    * different model without touching business logic; an unset capability falls

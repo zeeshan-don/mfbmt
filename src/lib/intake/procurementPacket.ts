@@ -62,9 +62,14 @@ function isDecorativeImage(document: SourceDocument): boolean {
     decorativeImageName.test(readableName(document.filename)));
 }
 
+const completedTransaction = /\b(?:tax invoice|commercial invoice|delivery order|delivery note|packing list|goods received note|signed delivery|payment receipt)\b/i;
+
+export const visualDemandIssue = (filename: string) => filename + ": Verify the image-derived products and quantities before sourcing.";
+
 function visualScheduleCandidate(document: SourceDocument): boolean {
   if (!(document.kind === "image" || document.kind === "pdf") || !document.images?.some(Boolean) ||
-    document.recoveredFromSaved || isDecorativeImage(document) || visualReferenceName.test(readableName(document.filename))) return false;
+    document.recoveredFromSaved || isDecorativeImage(document) || visualReferenceName.test(readableName(document.filename)) ||
+    completedTransaction.test(readableName(document.filename)) || completedTransaction.test(document.text.slice(0, 360))) return false;
   if (document.kind !== "image") return true;
   const { width, height } = document.metadata ?? {};
   return !(typeof width === "number" && typeof height === "number" &&
@@ -96,6 +101,12 @@ export function classifyProcurementPacket(
   const singleImageRequested = visualCandidates.length === 1 && (
     singleFile || visualMention.test(currentRequest) ||
     (demandMention.test(currentRequest) && documents.every((document) => document.kind === "image"))
+  );
+  // At most two explicitly associated companion images can be classified as
+  // non-demand by both independent readers, handling unlabeled inline logos.
+  const namedVisualSchedule = visualCandidates.some(doc=>
+    currentRequest.toLowerCase().includes(doc.filename.toLowerCase()) ||
+    (mentionsAttachment && visualScheduleName.test(readableName(doc.filename))),
   );
   const references: SourceDocument[] = [];
   const issues: string[] = [];
@@ -169,11 +180,18 @@ export function classifyProcurementPacket(
       // If several files are present, a generic "please quote attached" does
       // not tell us which of them is demand. Require a filename, schedule
       // signal, or unambiguous reference to the single image.
-      if (nameMentioned || (mentionsAttachment && (labelSuggestsSchedule || singleImageRequested))) {
+      const { width, height } = document.metadata ?? {};
+      // A short quote request often contains the schedule as its only large
+      // image, without literally saying "attached". This widens reading only.
+      const soleSubstantialPhoto = document.kind === "image" && singleFile && quoteRequest.test(quoteContext.body) &&
+        !/\b(?:for (?:your )?reference only|do not quote|no quote needed)\b/i.test(quoteContext.body) &&
+        typeof width === "number" && typeof height === "number" && width >= 300 && height >= 140 && width / height <= 5;
+      const companionPhoto = namedVisualSchedule && visualCandidates.length <= 3 && document.kind === "image";
+      if (nameMentioned || (mentionsAttachment && (labelSuggestsSchedule || singleImageRequested)) || soleSubstantialPhoto || companionPhoto) {
         demandDocuments.push(document);
         visionReviewDocuments.push(document);
         decision("UNKNOWN", 0.55, "The quote request points to an image or scan that may contain the product list. Read the image and verify the products and quantities before sourcing.", "READ_DEMAND");
-        issues.push(document.filename + ": Verify the image-derived products and quantities before sourcing.");
+        issues.push(visualDemandIssue(document.filename));
         continue;
       }
     }

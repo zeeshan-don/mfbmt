@@ -124,6 +124,18 @@ describe("multimodal extraction", () => {
     expect((request as { system?: string }).system).not.toMatch(/otherSpecs/);
   });
 
+  it("records complete image reads separately from unreadable pages and text fallbacks", async () => {
+    completeJson.mockResolvedValue(transcript([
+      { rowIndex: 1, description: "THREADED ROD NT33008 8 MM 3 METER LENGTH", quantity: 1600, unsure: false, unsureReason: null },
+    ]));
+    const good = await extractEnquiry({text: "Please quote the attachment.", documents: [imageDocument()]}, {force:true});
+    expect(good.vision?.sourceReads).toEqual([{filename:"rfq-photo.png",page:null,complete:true,demandRowNumbers:[1]}]);
+
+    completeJson.mockResolvedValue({ok:false,error:"Test provider unavailable"});
+    const failed = await extractEnquiry({text: "Please quote the attachment.", documents: [imageDocument()]}, {force:true});
+    expect(failed.vision?.sourceReads).toEqual([{filename:"rfq-photo.png",page:null,complete:false,demandRowNumbers:[]}]);
+  });
+
   it("records a failed vision read and never re-reads the OCR text as if it were the image", async () => {
     completeJson.mockResolvedValueOnce({ ok: false, error: "model does not support image input" });
 

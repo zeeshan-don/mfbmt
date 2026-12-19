@@ -89,7 +89,17 @@ export type ExtractionInput = {
  * `attempted` means the image-bearing path was selected. `succeeded` requires
  * a validated response to that image-bearing request.
  */
+export type VisionSourceRead = {
+  filename: string;
+  page: number | null;
+  complete: boolean;
+  demandRowNumbers: number[]; explicitlyNonDemand?: boolean;
+};
+
 export type VisionReadingStatus = {
+  /** Records pages that were actually sent and the accepted vision row locators.
+   * This is call provenance, not independent confirmation of the extracted values. */
+  sourceReads?: VisionSourceRead[];
   attempted: boolean;
   succeeded: boolean;
   model: string | null;
@@ -1156,7 +1166,7 @@ export type ExtractionOutput = {
 };
 
 /** Bump when the prompt or the deterministic filters change. */
-export const EXTRACTION_PROMPT_VERSION = "2026-12-19.email-count.1";
+export const EXTRACTION_PROMPT_VERSION = "2026-12-20.visual-trace.1";
 const VISION_PAGE_CONCURRENCY = 3;
 
 /**
@@ -1179,13 +1189,14 @@ export function imageFingerprint(dataUrl: string): string {
   return createHash("sha256").update(dataUrl).digest("hex");
 }
 
-function extractionCacheKey(input: ExtractionInput, options: { industrial?: boolean; secondPass?: boolean; enquiryId?: string }): string {
+function extractionCacheKey(input: ExtractionInput, options: { industrial?: boolean; secondPass?: boolean; enquiryId?: string; visionVerificationModel?: string }): string {
   return createHash("sha256")
     .update(
       JSON.stringify([
         EXTRACTION_PROMPT_VERSION,
         env.AI_MODEL,
         env.AI_VISION_MODEL,
+        options.visionVerificationModel ?? null,
         options.industrial ? "industrial" : "general",
         options.secondPass ? "second" : "first",
         options.enquiryId ?? null,
@@ -1425,7 +1436,7 @@ export function expandCombinedFasteners(items: ItemDraft[]): ItemDraft[] {
 
 export async function extractEnquiry(
   input: ExtractionInput,
-  options: { industrial?: boolean; strictUnits?: boolean; allowAi?: boolean; secondPass?: boolean; force?: boolean; enquiryId?: string } = {},
+  options: { industrial?: boolean; strictUnits?: boolean; allowAi?: boolean; secondPass?: boolean; force?: boolean; enquiryId?: string; visionVerificationModel?: string } = {},
 ): Promise<ExtractionOutput> {
   const documents = input.documents;
   const deterministicContext = extractCustomerContext({
@@ -1506,7 +1517,8 @@ export async function extractEnquiry(
 
   // Page renders and photos go to the vision model. OCR text remains in the
   // prompt so the model can compare both readings.
-  const visionModel = selectVisionModel();
+  const verificationModel = options.visionVerificationModel?.trim();
+  const visionModel = verificationModel || selectVisionModel();
   // Vision model selection is centralized in selectVisionModel(); see that module for
   // the exact Preview-only / production behavior.
   const imageRefs = imageReferences(documents);
@@ -1520,7 +1532,7 @@ export async function extractEnquiry(
     const controller = new AbortController();
     const signal = controller.signal;
     let activeModel = visionModel;
-    const alternateModel = fallbackVisionModel(visionModel);
+    const alternateModel = verificationModel ? null : fallbackVisionModel(visionModel);
     const timeoutMessage = "The image reading time limit was reached. Pages already read are available for review.";
     const timedOut = new Promise<VisionTranscriptionResult>((resolve) => {
       signal.addEventListener("abort", () => resolve({
@@ -1542,6 +1554,7 @@ export async function extractEnquiry(
     const groupNotes: string[] = [];
     const failures: string[] = [];
     const catalogSources = new Set<ImageReference>();
+    const sourceReads: VisionSourceRead[] = [];
     let rowCountSeen: number | null = null;
     let readGroups = 0;
 
@@ -1553,7 +1566,7 @@ export async function extractEnquiry(
       const where = `${reference.filename}${reference.page != null ? ` page ${reference.page}` : " image"}`;
       const transcription = await Promise.race([timedOut, transcribeImageRows({
         images: [reference.image],
-        ocrText: pageText,
+        ocrText: verificationModel ? null : pageText,
         unreadableHint,
         sourceRef: where,
         model: activeModel,
@@ -1587,6 +1600,10 @@ export async function extractEnquiry(
       clearTimeout(timer);
     }
     for (const { reference, where, transcription, pageText } of readings) {
+      const sourceRead: VisionSourceRead = {
+        filename: reference.filename, page: reference.page, complete: false, demandRowNumbers: [],
+      };
+      sourceReads.push(sourceRead);
       if (!transcription.ok || transcription.rows.length === 0) {
         const recovered = parseOcrRequestTable(pageText ?? "", where);
         if (recovered.length > 0) {
@@ -1629,6 +1646,20 @@ export async function extractEnquiry(
         image: reference,
       });
       items.push(...built.items);
+      const demand = transcription.rows.filter((row) => !row.reference);
+      const rowNumbers = demand.map((row) => row.rowIndex);
+      sourceRead.demandRowNumbers = rowNumbers;
+      if (transcription.pageRole === "NON_DEMAND" && transcription.rows.length === 0 && !transcription.splitRetry) {
+        sourceRead.explicitlyNonDemand = true;
+      }
+      sourceRead.complete =
+        transcription.pageRole !== "UNCLEAR" &&
+        (transcription.pageRole !== "NON_DEMAND" || sourceRead.explicitlyNonDemand === true) &&
+        transcription.rowCountSeen !== null && transcription.rowCountSeen === transcription.rows.length &&
+        transcription.rejected.length === 0 && transcription.unreadableParts.length === 0 &&
+        !transcription.rows.some((row) => row.unsure || row.flags.length > 0) &&
+        transcription.rows.every((row, index) => row.rowIndex === index + 1) &&
+        built.rejected.length === 0 && built.items.length === demand.length;
       rejectedRows.push(...built.rejected.map((row) => `${where} row ${row.rowIndex}: ${row.error}`));
     }
     for (const entry of selected.slice(readings.length)) {
@@ -1654,12 +1685,13 @@ export async function extractEnquiry(
     const vision: VisionReadingStatus = {
       attempted: true,
       succeeded: readGroups > 0,
+      sourceReads,
       model: activeModel,
       imageCount: readings.length,
       environment: env.VERCEL_ENV || "local",
       provider: env.AI_PROVIDER,
       elapsedMs: Math.round(performance.now() - started),
-      includedOcrText: documents.some((doc) => doc.images?.length && doc.text.trim().length > 0),
+      includedOcrText: !verificationModel && documents.some((doc) => doc.images?.length && doc.text.trim().length > 0),
       includedStructuredTables: documents.some((doc) => (doc.tables?.length ?? 0) > 0),
       error: stopReason,
       dailyQuota: /per.?day|daily/i.test(stopReason ?? ""),

@@ -3,13 +3,15 @@ import { writeAudit } from "../audit";
 import { sha256 } from "../crypto";
 import { parseJson, stringifyJson } from "../json";
 import { classifyMessage } from "../ai/classify";
-import { extractEnquiry, EXTRACTION_PROMPT_VERSION, type SourceDocument, type ItemDraft } from "../ai/extract";
+import { extractEnquiry, finalizeItems, EXTRACTION_PROMPT_VERSION, type SourceDocument, type ItemDraft } from "../ai/extract";
 import { itemDedupeKey } from "../ai/segmentation";
 import { processDocumentPackage } from "../intake/documentPackage";
 import type { ProcessDocumentPackageResult } from "../intake/documentPackage";
-import { classifyProcurementPacket, correspondenceExtraction, extractProcurementRows, hasExplicitMessageDemand, type PacketItem } from "../intake/procurementPacket";
+import { classifyProcurementPacket, correspondenceExtraction, extractProcurementRows, hasExplicitMessageDemand, visualDemandIssue, type PacketItem } from "../intake/procurementPacket";
 import { activeProcurementLines, procurementReadiness, procurementSummary } from "./procurementReadiness";
 import { addExtractionHold, governExtraction } from "../intake/extractionGovernor";
+import { verifyVisualDemand } from "../intake/visualDemandVerification";
+import { agreeOnVisualDemand, completeVisualReadForDocuments, type ConfirmedImageLine } from "../intake/visualDemandAgreement";
 import { emailCountProof } from "../intake/emailCountEvidence";
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { readDemandTable } from "../intake/procurementTable";
@@ -678,7 +680,7 @@ export async function extractEnquiryById(
   const structured = extractProcurementRows(packet);
   const hasAttachments = enquiry.attachments.length > 0;
   if (hasAttachments && !packageResult) packet.issues.push("The document package could not be read.");
-  const unreadableFiles = await db.attachment.count({
+  let unreadableFiles = await db.attachment.count({
     where: { enquiryId: enquiry.id, OR: [
       { extractionStatus: "FAILED" },
       { processingStatus: { in: ["FAILED", "PARTIAL", "NEEDS_REVIEW", "PASSWORD_PROTECTED", "UNSUPPORTED"] } },
@@ -716,7 +718,7 @@ export async function extractEnquiryById(
         correspondenceOnly: !directMessage,
       }, { industrial: industrialSpecs, strictUnits: true, enquiryId: enquiry.id, force: options.forceDocumentProcessing })
     : null;
-  if (legacy?.source === "ai" && limits.lowConfidenceSecondPass && !(env.VERCEL_ENV === "preview" && legacy.vision?.attempted)) {
+  if (!visualReviewOnly && legacy?.source === "ai" && limits.lowConfidenceSecondPass && !(env.VERCEL_ENV === "preview" && legacy.vision?.attempted)) {
     const missing = (items: ItemDraft[]) => items.reduce((sum, item) => sum + item.missingFields.length, 0);
     if (missing(legacy.items)) {
       const candidate = await extractEnquiry({
@@ -728,18 +730,73 @@ export async function extractEnquiryById(
     }
   }
   const contextResult = correspondenceExtraction(email, structured.items);
-  const acceptedLegacy = legacy?.items.filter((item) => {
-    const reference = item.sourceEvidence?.rowRef ?? item.sourceRef ?? "";
+  const sourceReference = (item: ItemDraft) => item.sourceEvidence?.rowRef ?? item.sourceRef ?? "";
+  let acceptedLegacy = legacy?.items.filter((item) => {
+    const reference = sourceReference(item);
     if (directMessage && /^Email body(?:$| row| table)/i.test(reference)) return true;
     const matches = allowedDemandDocuments.filter((doc) => reference === doc.filename || reference.startsWith(doc.filename + " "));
     if (!matches.some((doc) => visualReviewDocuments.has(doc))) return matches.length > 0;
     // Require a distinct image/page row from a completed vision read, not a text fallback.
     if (matches.length !== 1 || legacy.source !== "ai" || !legacy.vision?.succeeded ||
       !/^ (?:image|page \d+) row \d+$/i.test(reference.slice(matches[0].filename.length))) return false;
-    addExtractionHold(item, "governor_visual_source_needs_review", "Compare this AI-read product line with the original image before sourcing.");
+    // Checking the independent source comes next; no candidate is ready yet.
     return true;
   }) ?? [];
   if (legacy && acceptedLegacy.length < legacy.items.length) packet.issues.push("Some demand candidates could not be traced to a permitted source.");
+  const verificationDocuments = [...visualReviewDocuments];
+  const reviewIssues = new Set(verificationDocuments.map(({filename}) => visualDemandIssue(filename)));
+  let verifiedVisual: { method: "independent_ocr" | "independent_models"; rows: Array<{description:string;quantity:number;unit:string;sourceRef:string;originalText:string}> } | null = null;
+  const fullVisualPacket = visualReviewOnly && mayReadVisualCandidates && legacy &&
+    allowedDemandDocuments.length === verificationDocuments.length && structured.items.length === 0 &&
+    acceptedLegacy.length > 0 && acceptedLegacy.length === legacy.items.length &&
+    packet.issues.every(issue=>reviewIssues.has(issue)) && completeVisualReadForDocuments(legacy, verificationDocuments);
+  if (fullVisualPacket && legacy) {
+    const proof = verifyVisualDemand(verificationDocuments, acceptedLegacy.map(item=>({
+      description:item.description,quantity:item.quantity,unit:item.unit,sourceRef:sourceReference(item),
+    })));
+    if (proof.verified) verifiedVisual = { method:"independent_ocr", rows:proof.rows };
+    else {
+      const model = env.AI_VISION_VERIFIER_MODEL.trim();
+      const firstModel = legacy.vision?.model?.trim().toLowerCase();
+      if (model && firstModel && model.toLowerCase() !== firstModel) {
+        const reread = await extractEnquiry({
+          text:"", subject:null, correspondenceOnly:true,
+          // A blind re-read must not share the first model's wording or OCR text.
+          documents:verificationDocuments.map(doc=>({...doc,text:"",pages:doc.pages?.map(page=>({...page,text:""})),tables:[]})),
+        }, { industrial:industrialSpecs, strictUnits:true, force:true, enquiryId:enquiry.id, visionVerificationModel:model })
+          .catch(() => null);
+        const agreement: ConfirmedImageLine[] | null = reread ? agreeOnVisualDemand(legacy, reread, verificationDocuments) : null;
+        if (agreement) verifiedVisual = {method:"independent_models",rows:agreement};
+      }
+    }
+  }
+  if (verifiedVisual) {
+    acceptedLegacy = finalizeItems(verifiedVisual.rows.map(row=>({
+      description:row.description, quantity:row.quantity, unit:row.unit, sourceRef:row.sourceRef,
+      category:null,brand:null,size:null,material:null,grade:null,pressureRating:null,schedule:null,standard:null,
+      missingFields:[],confidence:{},
+      evidence:[{field:"description",value:row.description,sourceRef:row.sourceRef,quote:row.originalText.slice(0,300)}],
+    })), {industrial:industrialSpecs,strictUnits:true});
+    packet.issues = packet.issues.filter(issue=>!reviewIssues.has(issue));
+    // Missing OCR is not unreadability once both original-pixel readers agree.
+    // Retain holds for all other unreadable attachments except classified decoration.
+    const readIds = [
+      ...verificationDocuments.flatMap(doc=>doc.id ? [doc.id] : []),
+      ...packet.decisions.filter(decision=>decision.role === "CORRESPONDENCE" && decision.decision === "SKIP")
+        .map(decision=>decision.sourceDocumentId),
+    ];
+    unreadableFiles = await db.attachment.count({ where: {
+      enquiryId, id:{notIn:readIds}, OR:[
+        {extractionStatus:"FAILED"},
+        {processingStatus:{in:["FAILED","PARTIAL","NEEDS_REVIEW","PASSWORD_PROTECTED","UNSUPPORTED"]}},
+      ],
+    } });
+  } else if (visualReviewOnly) {
+    for (const item of acceptedLegacy) if (verificationDocuments.some(doc=>sourceReference(item).startsWith(doc.filename + " "))) {
+      addExtractionHold(item, "governor_visual_source_needs_review", "Compare this AI-read product line with the original image before sourcing.");
+    }
+  }
+  const requiresVisualReview = visualReviewOnly && !verifiedVisual;
   const extraction = legacy ? {
     ...legacy,
     items: [...structured.items, ...acceptedLegacy],
@@ -755,10 +812,10 @@ export async function extractEnquiryById(
   // Independently review ambiguous specs before the first persist/queue. The
   // reviewer can hold a line but does not rewrite customer requirements.
   const governor = await governExtraction({
-    enquiryId: enquiry.id, items: extraction.items,
+    enquiryId: enquiry.id, items: verifiedVisual ? [] : extraction.items,
     sourceDocuments: extractionDocuments, body: directMessage ? email.body : "",
   });
-  const packetEvidence = { governor,
+  const packetEvidence = { governor, visualVerification: verifiedVisual?.method ?? null,
     roles: [...packet.decisions, ...(packageResult?.summary.duplicates ?? []).flatMap((duplicate) => {
       const original = packet.decisions.find((entry) => entry.sourceDocumentId === duplicate.duplicateOf);
       return original ? [{ ...original, sourceDocumentId: duplicate.attachmentId, filename: duplicate.filename,
@@ -1032,7 +1089,7 @@ export async function extractEnquiryById(
   // verified. The enquiry needs human review and automatic sourcing stays
   // blocked until someone confirms the original file can be read again.
   const recoveredFromSaved = documents.some((doc) => doc.recoveredFromSaved === true);
-  const autoSourcingBlocked = visualReviewOnly || incompleteVision || ((imageCount > 0 || recoveredFromSaved) && !visionVerified);
+  const autoSourcingBlocked = requiresVisualReview || incompleteVision || ((imageCount > 0 || recoveredFromSaved) && !visionVerified);
   const unresolvedSource = extraction.items.some((item) =>
     item.sourceEvidence?.productType?.ambiguous || item.sourceEvidence?.finish?.disagreement,
   );
@@ -1080,7 +1137,7 @@ export async function extractEnquiryById(
       reviewReason: requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
-          : visualReviewOnly
+          : requiresVisualReview
             ? !mayReadVisualCandidates
               ? "Argus did not send these images to AI because the sender is not a confirmed contact. Verify the sender before re-reading."
               : items.length > 0
@@ -1169,7 +1226,7 @@ export async function extractEnquiryById(
   let cappedItems = 0;
   const toSource: string[] = [];
   const checkedInline = new Set<string>();
-  const canAutoSource = !unattendedMode && !options.skipAutoSourcing && !autoSourcingBlocked && !packet.issues.length;
+  const canAutoSource = !unattendedMode && !options.skipAutoSourcing && !visualReviewOnly && !autoSourcingBlocked && !packet.issues.length;
   for (const stored of items) {
     let item = stored;
     // New lines are created as UNCHECKED, and the stock check normally runs

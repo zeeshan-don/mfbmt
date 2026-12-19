@@ -21,7 +21,7 @@ const visualCalls = () => completeJson.mock.calls.filter(([arg]) => arg.images?.
 
 beforeEach(() => {
   env.AI_PROVIDER = "test";
-  env.AI_API_KEY = "not-real";
+  env.AI_API_KEY = "not-real"; env.AI_VISION_MODEL = "first-test-reader"; env.AI_VISION_VERIFIER_MODEL = "";
   env.AI_FOR_UNKNOWN_SENDERS = "false";
   completeJson.mockReset();
   completeJson.mockImplementation(async (request) => request.images?.length ? {
@@ -77,6 +77,31 @@ describe("visual-only RFQ intake", () => {
     expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:enquiryId}}})).toBe(0);
     const discovery = await discoverEnquiryLines(enquiryId);
     expect(discovery.lines[0]).toMatchObject({action:"CLARIFY",reason:expect.stringMatching(/original image/i)});
+    expect(await db.outboundMessage.count()).toBe(0);
+  });
+
+  it.each([false,true])("requires an independent matching read before marking a visual enquiry ready (mismatch=%s)", async (mismatch) => {
+    env.AI_VISION_VERIFIER_MODEL = "second-test-reader";
+    completeJson.mockImplementation(async (request) => {
+      if (!request.images?.length) return {ok:false,error:"Use rules for email intent"};
+      const quantity=mismatch && request.model==="second-test-reader" ? 48 : 46;
+      return {ok:true,data:{rowCountSeen:1,rows:[{
+        rowIndex:1,role:"REQUEST",description:"M12 x 50 Hex Bolt DIN 933 A2-70",
+        rowText:"1 | M12 x 50 Hex Bolt DIN 933 A2-70 | " + quantity + " PCS",
+        quantity, attributes:{unit:{value:"PCS",evidence:"PCS"}},unsure:false,
+      }],unreadableParts:[],notes:null}};
+    });
+    const enquiryId=await intake(true, mismatch ? "rfq-conflicting.png" : "rfq-automatic.png", "Hello, please quote your best price.");
+    const result=await extractEnquiryById(enquiryId,{forceDocumentProcessing:true});
+    expect(visualCalls().map(([req])=>req.model)).toEqual(["first-test-reader","second-test-reader"]);
+    expect(visualCalls()[1][0].user).toContain("<ocr_text>(none)</ocr_text>");
+    expect(result).toMatchObject({items:1,requiresReview:mismatch});
+    const current=await db.enquiry.findUniqueOrThrow({where:{id:enquiryId}});
+    expect(current.status).toBe(mismatch ? "NEEDS_REVIEW" : "READY");
+    const line=await db.enquiryItem.findFirstOrThrow({where:{enquiryId}});
+    expect(line.quantity).toBe(46);
+    expect(line.reviewStatus).toBe(mismatch ? "NEEDS_REVIEW" : "PENDING");
+    expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:enquiryId}}})).toBe(0);
     expect(await db.outboundMessage.count()).toBe(0);
   });
 
