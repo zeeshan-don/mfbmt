@@ -10,7 +10,13 @@ export async function enquiryRfqSendAttention(organizationId: string, enquiryId:
     SELECT CASE
       WHEN m.status = 'SENT' AND m.kind = 'RFQ_AMENDMENT' AND m."batchId" IS NOT NULL
         AND m."decisionJson"::jsonb->>'companyAmendmentProjectionHold' = 'true'
-        THEN CASE WHEN m."decisionJson"::jsonb->>'providerSimulated' = 'true' OR COALESCE(m."providerMessageId", '') LIKE 'rec-%'
+        THEN CASE WHEN outbound.status IS DISTINCT FROM 'SENT'
+          OR outbound."operationKey" IS DISTINCT FROM m."operationKey" OR outbound.recipient IS DISTINCT FROM m.recipient
+          OR outbound.subject IS DISTINCT FROM m.subject OR outbound.body IS DISTINCT FROM m.body
+          OR outbound."providerMessageId" IS DISTINCT FROM m."providerMessageId"
+          OR (m."decisionJson"::jsonb->>'providerAcceptanceUnverified') = 'true'
+          THEN 'AMENDMENT_RECEIPT_RECONCILE'
+          WHEN m."decisionJson"::jsonb->>'providerSimulated' = 'true' OR COALESCE(m."providerMessageId", '') LIKE 'rec-%'
           THEN 'AMENDMENT_TEST_RECONCILE' ELSE 'AMENDMENT_SENT_RECONCILE' END
       WHEN m.status = 'SENT' THEN 'AUTO_SENT'
       WHEN m.status = 'FAILED_SAFE' AND outbound.status = 'FAILED_SAFE'

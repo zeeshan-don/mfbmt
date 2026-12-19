@@ -157,6 +157,15 @@ it("flags a conflicting accepted snapshot exactly once without resending or over
       expect(owner.summary).toBe("A supplier amendment was sent, but its quantities need reconciliation. Do not resend.");
       expect(owner.groups.some(g => g.key === "FAILED_SAFE" || g.key === "UNCERTAIN")).toBe(false);
     }
+    // A local SENT flag does not prove external delivery when the linked transport ledger differs.
+    await db.outboundMessage.update({ where: { id: preserved.outboundMessageId! }, data: { status: "UNKNOWN" } });
+    for (const item of items) {
+      const conflict = await view(item);
+      expect(conflict.groups.find(g => g.key === "AMENDMENT_RECEIPT_RECONCILE")?.lineNumbers).toEqual([1]);
+      expect(conflict.summary).toBe("Amendment delivery and quantities need reconciliation. Do not resend.");
+      expect(conflict.groups.some(g => ["AMENDMENT_SENT_RECONCILE", "AMENDMENT_TEST_RECONCILE"].includes(g.key))).toBe(false);
+    }
+    await db.outboundMessage.update({ where: { id: preserved.outboundMessageId! }, data: { status: "SENT" } });
     expect(await enquiryRfqSendAttention("org_mfbmt", items[0].enquiryId)).toEqual([]);
     // A later allocation in the same batch is not an affected member of the already-sent amendment.
     const other = await db.enquiry.create({ data: { organizationId: preserved.organizationId, publicRef: "OTHER-" + randomUUID(), channel: "EMAIL", rawText: "Unrelated synthetic request" } });

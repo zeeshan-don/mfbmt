@@ -128,6 +128,7 @@ export function enquiryOverviewAttention(input: {
   });
 
   const sendGroups: AttentionGroup[] = [
+    { key: "AMENDMENT_RECEIPT_RECONCILE", title: "Amendment delivery and quantities need reconciliation", detail: "Argus could not match the amendment to its sending record. Do not resend. Check the procurement mailbox and affected lines before using these totals.", lineNumbers: [] },
     { key: "AMENDMENT_SENT_RECONCILE", title: "Amendment sent; quantities need reconciliation", detail: "The supplier email was sent, but Argus could not match its quantities to the enquiry lines. Do not resend. Compare the sent amendment with the affected lines before using these totals.", lineNumbers: [] },
     { key: "AMENDMENT_TEST_RECONCILE", title: "Test amendment quantities need reconciliation", detail: "No external email was sent. The recorded test amendment does not match the enquiry totals. Check the affected lines before live sending.", lineNumbers: [] },
     { key: "INITIAL_DRAFT_UNLINKED", title: "An older supplier draft is on hold", detail: "Argus could not find a linked send record for this frozen draft. It did not rebuild or retry the draft. Check the original supplier thread before creating another request.", lineNumbers: [] },
@@ -183,6 +184,8 @@ export function enquiryOverviewAttention(input: {
     } else if (reviewOnlyCount) {
       summary += " Argus did not use those unverified leads for automatic quote requests.";
     }
+  } else if (sendGroups.some(group => group.key === "AMENDMENT_RECEIPT_RECONCILE")) {
+    summary = "Amendment delivery and quantities need reconciliation. Do not resend.";
   } else if (sendGroups.some(group => group.key === "AMENDMENT_SENT_RECONCILE")) {
     summary = "A supplier amendment was sent, but its quantities need reconciliation. Do not resend.";
   } else if (sendGroups.some(group => group.key === "AMENDMENT_TEST_RECONCILE")) {
