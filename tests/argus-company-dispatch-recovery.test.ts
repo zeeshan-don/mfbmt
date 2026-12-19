@@ -6,7 +6,7 @@ import { enquiryRfqSendAttention } from "../src/lib/enquiries/overview-send-atte
 import { processSourcingRound, runCompanySourcingTick } from "../src/lib/unattended/rounds";
 import { configureRecordingTransport, getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
 import { setSourcingClock } from "../src/lib/unattended/clock";
-import { dispatchPendingForEnquiry } from "../src/lib/unattended/planning";
+import { dispatchPendingForEnquiry, freezeOutreachPlan } from "../src/lib/unattended/planning";
 import { runUnattendedTick } from "../src/lib/unattended/orchestrator";
 import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
 
@@ -230,5 +230,88 @@ it.each(["pause","mode","disable"] as const)("does not claim or send if company 
     });
     expect(getRecordedTransportMessages()).toHaveLength(1);
     expect(await db.outboundMessage.count()).toBe(1);
+  });
+},60000);
+
+it.each(["active lease", "expired lease", "durable acceptance"] as const)(
+  "legacy sends only the independent line after a company-mode switch: %s", async (prior) => {
+    await companyFixture(async ({organizationId,enquiryId,supplierId,supplierEmail,makeRound})=>{
+      configureRecordingTransport({mode:"fail"});
+      const round=await makeRound("switch-active-"+prior.replaceAll(" ","-"));
+      await processSourcingRound(round.id);
+      const company=await db.sourcingMessage.findFirstOrThrow({where:{kind:"RFQ_INITIAL",batchId:{not:null}}});
+      expect(company).toMatchObject({status:"FAILED_SAFE",threadId:null});
+      await db.sourcingMessage.update({where:{id:company.id},data:{status:"SENDING"}});
+      const accepted=prior==="durable acceptance";
+      await db.outboundMessage.update({where:{id:company.outboundMessageId!},data:accepted ? {
+        status:"SENT",providerMessageId:"old-mock-acceptance",sentAt:when,
+      } : {
+        status:"SENDING",claimToken:"old-company-worker",leaseExpiresAt:prior==="active lease" ? new Date(Date.now()+90_000) : new Date(0),
+      }});
+      // Model a batch whose primary message points at a different same-tenant enquiry.
+      // The company allocation, not SourcingMessage.enquiryId, is the binding.
+      const opposite=await db.enquiry.create({data:{publicRef:"OTHER-SYNTHETIC",channel:"EMAIL",rawText:"Other fixture",
+        currency:"AED",status:"READY",createdAt:created}});
+      await db.sourcingMessage.update({where:{id:company.id},data:{enquiryId:opposite.id}});
+      if (accepted) {
+        const changed=await db.enquiryItem.findFirstOrThrow({where:{enquiryId,lineNo:2}});
+        await db.enquiryItem.update({where:{id:changed.id},data:{quantity:9,quantityToSource:9}});
+      }
+      const untouched=await db.enquiryItem.create({data:{enquiryId,lineNo:3,description:"SS316 Ball Valve 3 inch PN16 Flanged",
+        category:"Valves",material:"SS316",size:"3 inch",pressureRating:"PN16",unit:"pcs",quantity:5,reviewStatus:"CONFIRMED",
+        inventoryStatus:"NONE",quantityFromStock:0,quantityToSource:5,sourcingStatus:"NOT_STARTED"}});
+      await db.sourcingCandidateEvidence.create({data:{enquiryId,enquiryItemId:untouched.id,supplierId,
+        supplierName:"Verified Valve Company",source:"MANUAL_EVIDENCE",qualified:true,
+        evidenceJson:JSON.stringify({capabilityText:untouched.description})}});
+      await db.sourcingDiscoveryLine.create({data:{enquiryId,enquiryItemId:untouched.id,status:"DONE",completedAt:created,
+        resultJson:JSON.stringify({action:"DISCOVER",stockQty:0,toSource:5,qualified:[{supplierId,supplierName:"Verified Valve Company",
+          supplierEmail,vendorType:"APPROVED",score:.9,sources:["MANUAL_EVIDENCE"],evidence:[]}]})}});
+      await db.sourcingPolicy.updateMany({data:{sourcingMode:"LEGACY_ENQUIRY",pausedAt:null}});
+      configureRecordingTransport({mode:"record"});
+      const first=await runUnattendedTick();
+      expect(first.summaries.find(row=>row.enquiryId===enquiryId)?.blockedReason)
+        .toMatch(accepted ? /already included.*uncovered balance/i : /unconfirmed send/i);
+      const direct=await db.sourcingMessage.findFirstOrThrow({where:{organizationId,enquiryId,batchId:null,kind:"RFQ_INITIAL"}});
+      expect(direct.status).toBe("SENT");
+      const sentLines=await db.supplierThreadLine.findMany({where:{threadId:direct.threadId!},select:{lineNo:true}});
+      expect(sentLines).toEqual([{lineNo:3}]);
+      expect(getRecordedTransportMessages()).toHaveLength(2);
+      expect(getRecordedTransportMessages()[1].text).toContain("3 inch");
+      expect(getRecordedTransportMessages()[1].text).not.toMatch(/[12] inch/);
+      expect(await db.sourcingMessage.findFirstOrThrow({where:{id:company.id}})).toMatchObject({
+        status:accepted ? "SENT" : prior==="active lease" ? "SENDING" : "UNCERTAIN",
+      });
+      expect(await db.outboundMessage.findFirstOrThrow({where:{id:company.outboundMessageId!}})).toMatchObject({
+        status:accepted ? "SENT" : prior==="active lease" ? "SENDING" : "UNKNOWN",attempts:1,
+      });
+      await runUnattendedTick();
+      expect(getRecordedTransportMessages()).toHaveLength(2);
+      expect(await db.outboundMessage.count({where:{kind:"SUPPLIER_RFQ"}})).toBe(2);
+    });
+  },60000,
+);
+
+it("a prequeued legacy grouped draft cannot claim company-held lines after returning to legacy", async () => {
+  await companyFixture(async ({enquiryId,makeRound})=>{
+    await db.sourcingPolicy.updateMany({data:{sourcingMode:"LEGACY_ENQUIRY"}});
+    await expect(freezeOutreachPlan(enquiryId)).resolves.toMatchObject({createdMessages:1});
+    const earlier=await db.sourcingMessage.findFirstOrThrow({where:{batchId:null,kind:"RFQ_INITIAL"}});
+    await db.sourcingPolicy.updateMany({data:{sourcingMode:"COMPANY_ROUNDS"}});
+    configureRecordingTransport({mode:"fail"});
+    const round=await makeRound("prequeued-legacy");
+    await processSourcingRound(round.id);
+    const company=await db.sourcingMessage.findFirstOrThrow({where:{batchId:{not:null},kind:"RFQ_INITIAL"}});
+    await db.sourcingMessage.update({where:{id:company.id},data:{status:"UNCERTAIN"}});
+    await db.outboundMessage.update({where:{id:company.outboundMessageId!},data:{status:"UNKNOWN"}});
+    await db.sourcingPolicy.updateMany({data:{sourcingMode:"LEGACY_ENQUIRY",pausedAt:null}});
+    configureRecordingTransport({mode:"record"});
+    await expect(dispatchPendingForEnquiry(enquiryId,{exactRfqMessageIds:[earlier.id]})).resolves.toMatchObject({attempted:0,sent:0});
+    expect(getRecordedTransportMessages()).toHaveLength(1);
+    await expect(db.outboundMessage.findFirstOrThrow({where:{id:earlier.outboundMessageId!}})).resolves.toMatchObject({
+      status:"PENDING",attempts:0,claimToken:null,
+    });
+    await expect(db.outboundMessage.findFirstOrThrow({where:{id:company.outboundMessageId!}})).resolves.toMatchObject({
+      status:"UNKNOWN",attempts:1,
+    });
   });
 },60000);

@@ -1,4 +1,5 @@
 import { readCompanyAmendmentSnapshot } from "./company-amendment-snapshot";
+import { companyRfqLineHolds } from "./companyRfqLineFence";
 import { procurementReadiness } from "../workflow/procurementReadiness";
 import { normalizeDemandSpec, originalDemandIdentity } from "../sourcing/consolidation";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
@@ -126,11 +127,14 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
     },
   });
   if (!enquiry) throw new Error("Enquiry not found.");
-  const [discoveryRows, evidenceRows, activeThreads, excludedRows] = await Promise.all([
+  const cap = Math.max(1, Math.min(50, policy.maxItemsPerEnquiry));
+  const [discoveryRows, evidenceRows, activeThreads, excludedRows, companyHolds] = await Promise.all([
     client.sourcingDiscoveryLine.findMany({ where: { enquiryId } }),
     client.sourcingCandidateEvidence.findMany({ where: { enquiryId, qualified: true, supplierId: { not: null } } }),
     client.supplierThread.findMany({ where: { enquiryId }, include: { lines: true }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] }),
     client.excludedContact.findMany({ select: { identifier: true } }),
+    isCompanyRoundMode(policy) ? new Map<string, string>() : companyRfqLineHolds(client, enquiry.organizationId, enquiryId,
+      enquiry.items.slice(0, cap).map((item) => item.id)),
   ]);
   const results = new Map(discoveryRows.map((row) => [row.enquiryItemId, parseJson<Record<string, unknown>>(row.resultJson, {})]));
   const evidenceFor = new Map<string, typeof evidenceRows>();
@@ -144,7 +148,6 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
   const lines: PlanLineEntry[] = [];
   const uncovered: PlanPayload["uncovered"] = [];
   const unprocessed: PlanPayload["unprocessed"] = [];
-  const cap = Math.max(1, Math.min(50, policy.maxItemsPerEnquiry));
   const configuredContactLimit = parseJson<{ maxContactsPerLine?: number }>(policy.escalationJson ?? "{}", {}).maxContactsPerLine;
   for (const item of enquiry.items.slice(cap)) {
     const reason = `Organization hard cap of ${cap} lines per enquiry reached.`;
@@ -262,6 +265,11 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
   for (const item of enquiry.items.slice(0, cap)) {
     const result = results.get(item.id) ?? {};
     const action = String(result.action ?? "");
+    const companyHold = companyHolds.get(item.id);
+    if (companyHold) {
+      uncovered.push({ enquiryItemId: item.id, lineNo: item.lineNo, description: item.description, reason: companyHold });
+      continue;
+    }
     if (action === "NONE") {
       lines.push({
         enquiryItemId: item.id, lineNo: item.lineNo, description: item.description, quantity: item.quantity ?? 0,
@@ -896,7 +904,7 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
     const [single, grouped, held] = await Promise.all([
       client.supplierQuote.findMany({ where: { enquiryItemId: { in: ids } }, select: { enquiryItemId: true } }),
       client.supplierQuoteItem.findMany({ where: { enquiryItemId: { in: ids } }, select: { enquiryItemId: true } }),
-      client.sourcingMessage.findMany({ where: { enquiryId, kind: { in: ["RFQ_INITIAL", "RFQ_AMENDMENT"] }, status: { in: ["QUEUED", "SENDING", "UNKNOWN", "UNCERTAIN", "FAILED_SAFE"] } }, select: { threadId: true, decisionJson: true } }),
+      client.sourcingMessage.findMany({ where: { enquiryId, batchId: null, kind: { in: ["RFQ_INITIAL", "RFQ_AMENDMENT"] }, status: { in: ["QUEUED", "SENDING", "UNKNOWN", "UNCERTAIN", "FAILED_SAFE"] } }, select: { threadId: true, decisionJson: true } }),
     ]);
     for (const quote of [...single, ...grouped]) if (quote.enquiryItemId) excludedFromRecovery.add(quote.enquiryItemId);
     const candidateLines = await client.enquiryItem.findMany({ where: { enquiryId, id: { in: ids } }, select: { id: true, lineNo: true } });

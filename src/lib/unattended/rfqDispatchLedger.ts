@@ -7,6 +7,7 @@ import { isOutlookDailyQuotaRejection, OUTLOOK_DAILY_QUOTA_ERROR_PATTERN } from 
 import { sourcingNow } from "./clock";
 import { currentFrozenRoundProof, currentFrozenRoundRecipient } from "./roundShortlist";
 import { applyAcceptedCompanyAmendment } from "./company-amendment-snapshot";
+import { companyRfqLineHolds } from "./companyRfqLineFence";
 
 type Rfq = NonNullable<Awaited<ReturnType<typeof db.sourcingMessage.findFirst>>>;
 class LinkedRfqChanged extends Error {}
@@ -49,16 +50,15 @@ export async function claimLinkedRfqDispatch(message: Rfq): Promise<string | nul
       !["QUEUED", "FAILED_SAFE"].includes(message.status)) return null;
   const token = randomUUID();
   return linkedTransaction(async (tx) => {
-    if (message.batchId) {
-      // The Governor may have taken long enough for the owner to change modes
-      // or pause outreach. Lock the current policy only while issuing the
-      // permit; neither AI review nor the provider call runs in this tx.
-      const permission = await tx.$queryRaw<{allowed:number}[]>`SELECT 1 AS allowed
-        FROM "SourcingPolicy" WHERE "organizationId" = ${message.organizationId}
-          AND "sourcingMode" = 'COMPANY_ROUNDS' AND "outreachEnabled" = true AND "pausedAt" IS NULL
-        FOR SHARE`;
-      if (permission.length !== 1) return null;
-    }
+    // Order an issued permit against a committed mode or pause change, not
+    // against the policy snapshot read before an asynchronous model review.
+    const mode = message.batchId ? "COMPANY_ROUNDS" : "LEGACY_ENQUIRY";
+    const permission = await tx.$queryRaw<{allowed:number}[]>`SELECT 1 AS allowed
+      FROM "SourcingPolicy" WHERE "organizationId" = ${message.organizationId}
+        AND "sourcingMode" = ${mode} AND "outreachEnabled" = true AND "pausedAt" IS NULL
+      FOR SHARE`;
+    if (permission.length !== 1) return null;
+    if (!message.batchId && await legacyRfqOverlapsCompanySend(tx, message)) return null;
     if (message.batchId && !(await currentFrozenRoundProof(tx, { ...message, batchId: message.batchId }, sourcingNow()))) {
       const reason = "No supplier email was sent. The supplier evidence, exact address, source specs or net quantity no longer match this consolidated RFQ. Refresh sourcing and rebuild the draft.";
       await cancelCompanyRoundDraft(tx, { ...message, batchId: message.batchId }, reason, "rfqRoundEvidenceHold");
@@ -79,6 +79,26 @@ export async function claimLinkedRfqDispatch(message: Rfq): Promise<string | nul
     if (source.count !== 1) throw new LinkedRfqChanged();
     return token;
   }, message.batchId ? 30000 : undefined);
+}
+
+/** A legacy draft may have been prepared before the mode switch. The claim
+ * still refuses it if any included line now belongs to earlier company mail. */
+async function legacyRfqOverlapsCompanySend(tx: Prisma.TransactionClient, message: Rfq) {
+  if (!message.threadId) return true;
+  const thread = await tx.supplierThread.findFirst({
+    where: { id: message.threadId, organizationId: message.organizationId, enquiryId: message.enquiryId },
+    select: { lines: { where: { organizationId: message.organizationId },
+      select: { enquiryItemId: true, lineNo: true, createdAt: true } } },
+  });
+  if (!thread?.lines.length) return true;
+  const decision = parseJson<Record<string, unknown> | null>(message.decisionJson, null);
+  const added = Array.isArray(decision?.addedLineNos) ? decision.addedLineNos : null;
+  const removed = Array.isArray(decision?.removedLineNos) ? decision.removedLineNos : [];
+  const ids = thread.lines.filter((row) => (added ? added.includes(row.lineNo) : row.createdAt <= message.createdAt) ||
+    removed.includes(row.lineNo)).map((row) => row.enquiryItemId);
+  // A legacy historical snapshot that cannot identify its lines has no permit.
+  if (!ids.length) return true;
+  return (await companyRfqLineHolds(tx, message.organizationId, message.enquiryId, ids)).size > 0;
 }
 
 type Accepted = { at:Date; providerMessageId:string | null; providerThreadId:string | null };

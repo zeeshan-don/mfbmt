@@ -29,6 +29,7 @@ import { deliverThroughTransport } from "./transport";
 import { mailboxRoleForOutboundKind, mailboxSenderForRole } from "../email/mailboxes";
 import { runCompanySourcingTick } from "./rounds";
 import { sweepCompanyRfqDispatch, type CompanyDispatchSweep } from "./companyDispatchRecovery";
+import { companyRfqAcceptedHold, companyRfqInFlightHold } from "./companyRfqLineFence";
 import { companyEnquirySettlementReadiness, processCompanyNegotiationsForEnquiry } from "./batchNegotiation";
 
 // The model picks presentation only. Procurement facts and recipients never enter
@@ -452,7 +453,10 @@ export async function runUnattendedForEnquiry(
         (payload.suppliers.length > 0 || !hasSourcingLines) &&
         (await db.sourcingDiscoveryLine.count({ where: { enquiryId, status: "PENDING" } })) === 0);
     const waitingForSuppliers = awaitingEligibleSuppliers(summary.discovery.discovered, payload.unprocessed.length, payload.suppliers.length);
-    if (waitingForSuppliers) summary.blockedReason = "No eligible supplier yet. Outreach remains open for more evidence.";
+    const carriesCompanyHold = payload.uncovered.find(({ reason }) => reason === companyRfqInFlightHold) ??
+      payload.uncovered.find(({ reason }) => reason === companyRfqAcceptedHold);
+    if (carriesCompanyHold) summary.blockedReason = carriesCompanyHold.reason;
+    else if (waitingForSuppliers) summary.blockedReason = "No eligible supplier yet. Outreach remains open for more evidence.";
     if (canFreeze && !waitingForSuppliers) {
       const presentation = !policy.pausedAt && outreachPermission(policy).allowed
         ? await choosePresentationForNewRfq(enquiryId, "INITIAL", payload.lines.filter((line) => line.toSource > 0 && line.supplierIds.length > 0))
@@ -708,6 +712,12 @@ export async function runUnattendedTick(): Promise<{
     if (review.quotation?.enquiryId) enquiryIds.add(review.quotation.enquiryId);
   }
 
+  // Freeze the already eligible direct enquiry list, then reconcile exact
+  // company ledgers without contacting any provider. Unreconciled or accepted
+  // company lines also have a separate fence at planning and permit issuance.
+  const companyRecovery = companyMode ? null : await sweepCompanyRfqDispatch({allowOutbound:false}).catch(() => ({
+    checked:0,attempted:0,sent:0,uncertain:0,errors:1,heldUnlinkedDrafts:0,
+  }));
   const summaries: Array<{ enquiryId: string; allocationStatus: string | null; blockedReason?: string }> = [];
   for (const enquiryId of enquiryIds) {
     try {
@@ -725,12 +735,6 @@ export async function runUnattendedTick(): Promise<{
       });
     }
   }
-  // A mode change stops sending old company batches, but it must not hide
-  // an orphaned acceptance or ambiguous send. Run after the existing direct
-  // work so reconciliation events don't add new direct enquiries this tick.
-  const companyRecovery = companyMode ? null : await sweepCompanyRfqDispatch({allowOutbound:false}).catch(() => ({
-    checked:0,attempted:0,sent:0,uncertain:0,errors:1,heldUnlinkedDrafts:0,
-  }));
   const digest = await sendDailyDigestIfDue();
   return {
     enquiries: summaries.length,
