@@ -1173,7 +1173,24 @@ export type ExtractionOutput = {
 
 /** Bump when the prompt or the deterministic filters change. */
 export const EXTRACTION_PROMPT_VERSION = "2026-12-20.visual-trace.1";
-const VISION_PAGE_CONCURRENCY = 3;
+const REMOTE_VISION_PAGE_CONCURRENCY = 3;
+
+function visionPageConcurrency(): number {
+  // Local OpenAI-compatible servers are often configured with one inference
+  // slot. Starting multiple page requests there consumes their individual
+  // timeout while they wait for that slot. Keep remote requests parallel.
+  if (env.AI_PROVIDER === "openai") {
+    try {
+      const { protocol, hostname } = new URL(env.AI_BASE_URL);
+      if ((protocol === "http:" || protocol === "https:") &&
+          (hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "localhost")) return 1;
+    } catch {
+      // Matching a host is not configuration validation. The provider reports
+      // invalid endpoint configuration through its existing error path.
+    }
+  }
+  return REMOTE_VISION_PAGE_CONCURRENCY;
+}
 
 /**
  * Safe in-process cache. Keyed by the exact inputs, image content fingerprints
@@ -1591,9 +1608,10 @@ export async function extractEnquiry(
     const timer = setTimeout(() => controller.abort(), env.AI_VISION_TOTAL_TIMEOUT_MS);
     const providerUnavailable = (transcription: VisionTranscriptionResult) =>
       !transcription.ok && [502, 503, 504].includes(transcription.providerStatus ?? 0);
+    const pageConcurrency = visionPageConcurrency();
     try {
-      for (let index = 0; index < selected.length; index += VISION_PAGE_CONCURRENCY) {
-        let batch = await Promise.all(selected.slice(index, index + VISION_PAGE_CONCURRENCY).map(readPage));
+      for (let index = 0; index < selected.length; index += pageConcurrency) {
+        let batch = await Promise.all(selected.slice(index, index + pageConcurrency).map(readPage));
         if (alternateModel && activeModel === visionModel && !signal.aborted &&
             batch.some(({ transcription }) => providerUnavailable(transcription))) {
           activeModel = alternateModel;
