@@ -1,0 +1,140 @@
+import { afterEach, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
+import { rawDb, db } from "../src/lib/db";
+import { runWithTenant } from "../src/lib/tenant";
+import { processSourcingRound } from "../src/lib/unattended/rounds";
+import { dispatchPendingForEnquiry } from "../src/lib/unattended/planning";
+import { configureRecordingTransport, getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
+
+// All mail stays in-process; no provider, external credentials or client records.
+afterEach(() => { configureRecordingTransport(null); resetRecordedTransportMessages(); });
+
+async function fixture(merged: boolean, test: (ctx: {
+  organizationId: string; firstItem: string; secondItem?: string; tick: () => ReturnType<typeof processSourcingRound>;
+  currentLine: () => Promise<{ quantity: number; allocations: { quantity: number }[] }>;
+  amendments: () => ReturnType<typeof db.sourcingMessage.findMany>;
+}) => Promise<void>) {
+  const key = randomUUID().slice(0, 10);
+  const { id: organizationId } = await rawDb.organization.create({ data: { slug: "qty-" + key, name: "Synthetic Qty" } });
+  return runWithTenant({ organizationId, source: "internal" }, async () => {
+    await db.sourcingPolicy.create({ data: { organizationId, outreachEnabled: true, sourcingMode: "COMPANY_ROUNDS", commercialWorkflow: "OWNER_APPROVAL" } });
+    const supplier = await db.supplier.create({ data: { name: "Synthetic Metals", email: "quotes-" + key + "@supplier.example", status: "ACTIVE" } });
+    const description = "SS316 Ball Valve 2 inch PN16 Flanged";
+    const product = await db.product.create({ data: { organizationId, sku: "TEST-" + key, name: description, category: "Valves", unit: "pcs" } });
+    const location = await db.inventoryLocation.create({ data: { organizationId, code: "W", name: "Synthetic warehouse" } });
+    await db.inventoryStock.create({ data: { organizationId, productId: product.id, locationId: location.id, quantityOnHand: 4, source: "IMPORT", lastUpdatedAt: new Date() } });
+    const ids = [];
+    for (let i = 0; i < (merged ? 2 : 1); ++i) {
+      const quantity = i === 0 ? 10 : 4, stock = i === 0 ? 4 : 0;
+      const enquiry = await db.enquiry.create({ data: { organizationId, publicRef: "Q-" + key + "-" + i, channel: "EMAIL",
+        customerName: "Example Buyer " + i, rawText: description, status: "READY", currency: "AED" } });
+      const item = await db.enquiryItem.create({ data: { organizationId, enquiryId: enquiry.id, lineNo: 1, description,
+        category: "Valves", material: "SS316", size: "2 inch", pressureRating: "PN16", quantity, unit: "pcs", reviewStatus: "CONFIRMED",
+        inventoryCheckedAt: new Date(), quantityFromStock: stock, quantityToSource: quantity - stock,
+        ...(stock ? { inventoryStatus: "PARTIAL", stockMatchStatus: "EXACT", matchedProductId: product.id } : { inventoryStatus: "NONE" }) } });
+      ids.push(item.id);
+      await db.sourcingCandidateEvidence.create({ data: { organizationId, enquiryId: enquiry.id, enquiryItemId: item.id,
+        supplierId: supplier.id, supplierName: supplier.name, qualified: true, score: 0.99, source: "INTERNAL_CATALOG",
+        evidenceJson: JSON.stringify({ capabilityText: description }) } });
+      await db.sourcingDiscoveryLine.create({ data: { organizationId, enquiryId: enquiry.id, enquiryItemId: item.id,
+        status: "DONE", completedAt: new Date(), resultJson: JSON.stringify({ action: "DISCOVER", stockQty: stock, toSource: quantity - stock,
+          qualified: [{ supplierId: supplier.id, supplierName: supplier.name, supplierEmail: supplier.email, score: 0.99, sources: ["INTERNAL_CATALOG"] }] }) } });
+    }
+    let n = 0;
+    const tick = async () => {
+      const now = new Date();
+      const round = await db.sourcingRound.create({ data: { organizationId, roundKey: "QTY-TEST-" + ++n, scheduledFor: now, cutoffAt: now, timezone: "UTC" } });
+      return processSourcingRound(round.id);
+    };
+    const currentLine = () => db.sourcingBatchLine.findFirstOrThrow({ where: { organizationId }, include: { allocations: true } });
+    const amendments = () => db.sourcingMessage.findMany({ where: { organizationId, kind: "RFQ_AMENDMENT" } });
+    expect((await tick())?.batches.dispatched).toBe(1);
+    await test({ organizationId, firstItem: ids[0], secondItem: ids[1], tick, currentLine, amendments });
+  });
+}
+
+it("10 required and 4 verified in stock asks for six only, including later rounds", async () => {
+  await fixture(false, async ({ tick, currentLine, amendments }) => {
+    expect((await currentLine()).quantity).toBe(6);
+    expect((await tick())?.amendments).toBe(0);
+    expect(await amendments()).toHaveLength(0);
+    expect(getRecordedTransportMessages()).toHaveLength(1);
+  });
+});
+
+it("amends the entire consolidated 6+4 line to 7+4, advancing snapshots only after acceptance; overlapping rounds send once", async () => {
+  await fixture(true, async ({ firstItem, tick, currentLine, amendments }) => {
+    expect((await currentLine()).quantity).toBe(10);
+    // Deliberately leave the old discovery result at six. Quantity changed, verified stock did not.
+    await db.enquiryItem.update({ where: { id: firstItem }, data: { quantity: 11 } });
+    await Promise.all([tick(), tick()]);
+    const messages = await amendments();
+    expect(messages).toHaveLength(1);
+    expect(messages[0].status, messages[0].error ?? "").toBe("SENT");
+    expect(messages[0].body.match(/Updated Qty/g)).toHaveLength(1);
+    expect(messages[0].body).toContain("Updated Qty 11 pcs");
+    expect(getRecordedTransportMessages().filter(m => m.text.includes("Updated Qty 11 pcs"))).toHaveLength(1);
+    const accepted = await currentLine();
+    expect(accepted.quantity).toBe(11);
+    expect(accepted.allocations.map(a => a.quantity).sort()).toEqual([4, 7]);
+    await tick();
+    expect(await amendments()).toHaveLength(1);
+  });
+});
+
+it("reconciles a postponed, then accepted amendment before preparing any later transition", async () => {
+  await fixture(true, async ({ firstItem, tick, currentLine, amendments }) => {
+    await db.enquiryItem.update({ where: { id: firstItem }, data: { quantity: 11 } });
+    configureRecordingTransport({ mode: "fail" });
+    await tick();
+    const [attempt] = await amendments();
+    expect(attempt.status).toBe("FAILED_SAFE");
+    expect((await currentLine()).quantity).toBe(10);
+    await db.outboundMessage.update({ where: { id: attempt.outboundMessageId! }, data: { nextAttemptAt: new Date(0) } });
+    configureRecordingTransport(null);
+    expect((await dispatchPendingForEnquiry(attempt.enquiryId, { exactRfqMessageIds: [attempt.id] })).sent).toBe(1);
+    await db.enquiryItem.update({ where: { id: firstItem }, data: { quantity: 12 } });
+    await tick();
+    const accepted = (await amendments()).filter(m => m.status === "SENT");
+    expect(accepted).toHaveLength(2);
+    expect(accepted.map(m => m.body.match(/Updated Qty (\d+) pcs/)?.[1]).sort()).toEqual(["11", "12"]);
+    expect((await currentLine()).quantity).toBe(12);
+    expect((await currentLine()).allocations.map(a => a.quantity).sort()).toEqual([4, 8]);
+  });
+});
+
+it.each(["unit", "grade"] as const)("holds the whole merged line if a member's %s no longer matches", async field => {
+  await fixture(true, async ({ firstItem, secondItem, tick, amendments, currentLine }) => {
+    await db.enquiryItem.update({ where: { id: firstItem }, data: { quantity: 11 } });
+    await db.enquiryItem.update({ where: { id: secondItem! }, data: field === "unit" ? { unit: "kg" } : { grade: "304" } });
+    await tick();
+    expect(await amendments()).toHaveLength(0);
+    expect((await currentLine()).quantity).toBe(10);
+    expect(getRecordedTransportMessages()).toHaveLength(1);
+  });
+});
+
+it.each(["fail", "uncertain"] as const)("preserves last confirmed quantities after %s and never opens a replacement operation", async mode => {
+  await fixture(true, async ({ firstItem, tick, currentLine, amendments }) => {
+    await db.enquiryItem.update({ where: { id: firstItem }, data: { quantity: 11 } });
+    configureRecordingTransport({ mode });
+    await tick();
+    const [attempt] = await amendments();
+    expect(["FAILED_SAFE", "UNCERTAIN", "UNKNOWN"]).toContain(attempt.status);
+    expect((await currentLine()).quantity).toBe(10);
+    expect((await currentLine()).allocations.map(a => a.quantity).sort()).toEqual([4, 6]);
+    await tick();
+    expect(await amendments()).toHaveLength(1);
+    expect((await currentLine()).quantity).toBe(10);
+    if (mode === "fail") {
+      // The sibling demand changed unit while queued. Even a forced safe retry must not transmit a stale merge.
+      const allocation = await db.sourcingBatchLineAllocation.findFirstOrThrow({ where: { enquiryItemId: { not: firstItem } } });
+      await db.enquiryItem.update({ where: { id: allocation.enquiryItemId }, data: { unit: "kg" } });
+      await db.outboundMessage.update({ where: { id: attempt.outboundMessageId! }, data: { nextAttemptAt: new Date(0) } });
+      configureRecordingTransport(null);
+      const result = await dispatchPendingForEnquiry(attempt.enquiryId, { exactRfqMessageIds: [attempt.id] });
+      expect(result.sent).toBe(0);
+      expect(getRecordedTransportMessages().filter(m => m.text.includes("Updated Qty") && m.outcome === "SENT")).toHaveLength(0);
+    }
+  });
+});

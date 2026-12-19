@@ -1,4 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
+import { mailboxSenderForRole } from "../email/mailboxes";
+import { currentInventoryCoverage } from "../inventory/currentCoverage";
+import { inventoryCoverage } from "../inventory/coverage";
+import { companyAmendmentBody, currentCompanyAmendmentLines, applyAcceptedCompanyAmendment } from "./company-amendment-snapshot";
 import ExcelJS from "exceljs";
 import JSZip from "jszip";
 import { db } from "../db";
@@ -362,18 +366,15 @@ async function upsertDemandsForRound(round: {
       if (existing && ["BATCHED", "QUOTED", "ORDERED"].includes(existing.status)) {
         // Late amendment: keep the original demand traceable and record a
         // changed quantity on the enquiry for a future amendment round.
-        if (Math.abs(existing.quantity - quantity) > 0.0001 || existing.toSource !== toSource) {
-          await db.sourcingDemand.update({
-            where: { id: existing.id },
-            data: {
-              quantity,
-              toSource,
-              description: item.description,
-              normalizedSpecJson: stringifyJson(spec),
-              deadlineAt,
-              urgency,
-            },
-          });
+        const [liveItem] = await currentInventoryCoverage([item]);
+        const live = inventoryCoverage(liveItem);
+        // A stale check is not evidence that the stock used on the prior RFQ disappeared.
+        if (live.status === "CLARIFY" || (live.status === "UNCHECKED" && (existing.stockQty > 0 || item.quantityFromStock > 0))) continue;
+        if (live.toSource != null && (existing.quantity !== quantity || existing.toSource !== live.toSource || existing.canonicalKey !== key)) {
+          await db.sourcingDemand.update({ where: { id: existing.id }, data: {
+            quantity, toSource: live.toSource, stockQty: live.fromStock, reservedQty, unit: spec.unit,
+            canonicalKey: key, description: item.description, normalizedSpecJson: stringifyJson(spec), deadlineAt, urgency,
+          } });
         }
         continue;
       }
@@ -1084,81 +1085,48 @@ async function collectCustomerTokens(organizationId: string): Promise<string[]> 
   return [...tokens].filter((token) => token.trim().length >= 4);
 }
 
-/** Handle demand quantity changes after a batch was dispatched. */
+/** Every open batch has at most one outstanding amendment, across all round keys. */
 async function queueLateAmendments(round: { id: string; organizationId: string; roundKey: string }, policy: SourcingPolicyRecord): Promise<number> {
-  const organizationId = round.organizationId;
-  const allocations = await db.sourcingBatchLineAllocation.findMany({
-    where: {
-      organizationId,
-      batchLine: { batch: { status: { in: ["SENT", "RESPONDING"] } } },
-    },
-    include: {
-      demand: true,
-      batchLine: { include: { batch: true } },
-    },
-  });
-  const changed = allocations.filter(
-    (allocation) =>
-      Math.abs(Number(allocation.demand.quantity) - Number(allocation.quantity)) > 0.0001 &&
-      !["CLOSED"].includes(allocation.demand.status),
-  );
-  if (changed.length === 0) return 0;
-  const byBatch = new Map<string, typeof changed>();
-  for (const row of changed) {
-    const list = byBatch.get(row.batchLine.batch.id) ?? [];
-    list.push(row);
-    byBatch.set(row.batchLine.batch.id, list);
-  }
+  if (!outreachPermission(policy).allowed) return 0;
+  const { organizationId } = round;
+  const batches = await db.sourcingBatch.findMany({ where: { organizationId, status: { in: ["SENT", "RESPONDING"] } },
+    select: { id: true, supplierEmail: true, correlationToken: true }, orderBy: { id: "asc" } });
+  const senderAddress = await mailboxSenderForRole("PROCUREMENT");
   let queued = 0;
-  for (const [batchId, rows] of byBatch) {
-    const batch = rows[0].batchLine.batch;
-    const key = `company-amendment:${batchId}:${round.roundKey}`;
-    const existing = await db.sourcingMessage.findUnique({
-      where: { organizationId_operationKey: { organizationId, operationKey: key } },
-    });
-    if (existing) continue;
-    const subject = `Amended RFQ ${round.roundKey} — quantity update — [ARGUS-RFQ:${batch.correlationToken}]`;
-    const body = [
-      "Dear Supplier,",
-      "",
-      "Please note the updated required quantities below for our RFQ. All other terms and references remain unchanged.",
-      "",
-      ...rows.map(
-        (row) =>
-          `Line ${row.batchLine.lineNo} (${row.batchLine.lineRef}) | ${row.batchLine.description} | Updated Qty ${row.demand.quantity} ${row.demand.unit}`,
-      ),
-      "",
-      "Please quote against the updated quantity and keep the reference in the subject.",
-      "",
-      "Regards,",
-      "Procurement",
-    ].join("\n");
-    const primaryEnquiryId = rows[0].enquiryId;
-    const enqueued = await enqueueUnattendedMessage({
-      enquiryId: primaryEnquiryId,
-      threadId: null,
-      kind: "RFQ_AMENDMENT",
-      round: 1,
-      operationKey: key,
-      recipient: batch.supplierEmail,
-      subject,
-      body,
-      batchId: batch.id,
-      policyVersion: policy.version,
-      decision: { companyRound: true, amendment: true, roundKey: round.roundKey, batchId, amendedAllocationIds: rows.map((row) => row.id) },
-      metadata: { batchId, roundId: round.id, roundKey: round.roundKey },
-    });
-    if (enqueued.created) {
-      queued += 1;
-      await dispatchBatchMessages(batch.id, primaryEnquiryId, organizationId);
-      // Update the allocated demand snapshot after the amendment was queued.
-      for (const row of rows) {
-        await db.sourcingBatchLineAllocation.update({
-          where: { id: row.id },
-          data: { quantity: row.demand.quantity, unit: row.demand.unit },
-        });
+  for (const batch of batches) {
+    const enqueued = await db.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM "SourcingBatch" WHERE id=${batch.id} AND "organizationId"=${organizationId} FOR UPDATE`;
+      const history = await tx.sourcingMessage.findMany({ where: { organizationId, batchId: batch.id, kind: "RFQ_AMENDMENT" },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
+      // Pending/failed/ambiguous attempts are reconciled by their original operation, never by sending a replacement.
+      if (history.some(row => !["SENT", "CANCELLED"].includes(row.status))) return null;
+      for (const sent of history.filter(row => row.status === "SENT")) {
+        const accepted = parseJson<Record<string, unknown>>(sent.decisionJson, {});
+        if (accepted.companyAmendmentApplied !== true && !(await applyAcceptedCompanyAmendment(tx, sent))) return null;
       }
-    }
+      const lines = await currentCompanyAmendmentLines(organizationId, batch.id, undefined, tx);
+      if (!lines.length) return null;
+      const previous = history.at(-1);
+      // A known-safe cancellation does not justify re-enqueueing identical content every tick.
+      if (previous?.status === "CANCELLED" && JSON.stringify(parseJson<Record<string, unknown>>(previous.decisionJson, {}).companyAmendmentV1) === JSON.stringify(lines)) return null;
+      const operationKey = `company-amendment:${batch.id}:after:${previous?.id ?? "initial"}`;
+      const primary = lines[0].allocations[0].enquiryId;
+      const result = await enqueueUnattendedMessage({
+        enquiryId: primary, threadId: null, kind: "RFQ_AMENDMENT", round: 1, operationKey, recipient: batch.supplierEmail,
+        subject: `Amended RFQ ${round.roundKey} - quantity update - [ARGUS-RFQ:${batch.correlationToken}]`,
+        body: companyAmendmentBody(lines), batchId: batch.id, policyVersion: policy.version,
+        decision: { companyRound: true, amendment: true, roundKey: round.roundKey, batchId: batch.id,
+          companyAmendmentV1: lines, amendedAllocationIds: lines.flatMap(line => line.allocations.map(a => a.id)) },
+        metadata: { batchId: batch.id, roundId: round.id, roundKey: round.roundKey },
+      }, { client: tx, senderAddress });
+      return result.created && result.message ? { primary, id: result.message.id } : null;
+    }, { timeout: 30000 });
+    if (!enqueued) continue;
+    queued++;
+    await dispatchPendingForEnquiry(enqueued.primary, { batchId: batch.id, exactRfqMessageIds: [enqueued.id] });
+    // Also covers dispatch implementations without a synchronous accepted-effect hook;
+    // interrupted workers and later retries reconcile from the durable receipt on the next round.
+    await db.$transaction(tx => applyAcceptedCompanyAmendment(tx, { id: enqueued.id, organizationId, batchId: batch.id, kind: "RFQ_AMENDMENT" }));
   }
   return queued;
 }

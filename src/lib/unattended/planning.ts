@@ -1,3 +1,4 @@
+import { readCompanyAmendmentSnapshot } from "./company-amendment-snapshot";
 import { procurementReadiness } from "../workflow/procurementReadiness";
 import { normalizeDemandSpec, originalDemandIdentity } from "../sourcing/consolidation";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
@@ -1458,22 +1459,9 @@ async function currentOutboundEvidence(message: DispatchMessage, prepared: Prepa
     });
     if (!batch?.lines.length || !(await currentBatchSupplierIsEligible(message, batch))) return null;
 
-    const amendedIds = Array.isArray(decision.amendedAllocationIds)
-      ? decision.amendedAllocationIds.filter((value): value is string => typeof value === "string") : [];
-    let amendedLines;
-    if (message.kind === "RFQ_AMENDMENT") {
-      if (!amendedIds.length) return null;
-      const sourceRows = await db.sourcingBatchLineAllocation.findMany({
-        where: { id: { in: amendedIds }, organizationId: message.organizationId, batchLine: { batchId: message.batchId } },
-        select: {
-          batchLine: { select: { lineNo: true, lineRef: true, description: true } },
-          demand: { select: { quantity: true, unit: true, status: true } },
-        },
-        orderBy: { id: "asc" },
-      });
-      if (sourceRows.length !== amendedIds.length || sourceRows.some((row) => row.demand.status === "CLOSED")) return null;
-      amendedLines = sourceRows.map(({ batchLine, demand }) => ({ ...batchLine, quantity: demand.quantity, unit: demand.unit }));
-    }
+    const amendedLines = message.kind === "RFQ_AMENDMENT"
+      ? await readCompanyAmendmentSnapshot(message.organizationId, message.batchId, decision, message.body) : null;
+    if (message.kind === "RFQ_AMENDMENT" && !amendedLines) return null;
     return {
       correlationToken: batch.correlationToken,
       lines: amendedLines ?? batch.lines,
@@ -1541,6 +1529,7 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
     category: true, reviewStatus: true, retiredAt: true, missingFields: true, extractedJson: true,
     industrialSpecJson: true, fastenerSpecJson: true, size: true, schedule: true } as const;
   if (message.batchId) {
+    if (message.kind === "RFQ_AMENDMENT" && !(await readCompanyAmendmentSnapshot(organizationId, message.batchId, decision, message.body))) return false;
     const amended = Array.isArray(decision.amendedAllocationIds) ? decision.amendedAllocationIds : [];
     if (message.kind === "RFQ_AMENDMENT" && (!amended.length || amended.some((id) => typeof id !== "string"))) return false;
     const allocations = await db.sourcingBatchLineAllocation.findMany({

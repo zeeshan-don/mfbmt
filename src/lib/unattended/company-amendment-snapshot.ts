@@ -1,0 +1,119 @@
+import type { Prisma } from "@prisma/client";
+import { db } from "../db";
+import { parseJson, stringifyJson } from "../json";
+import { procurementUnit } from "../catalog/procurementUnits";
+import { inventoryCoverage } from "../inventory/coverage";
+import { currentInventoryCoverage } from "../inventory/currentCoverage";
+import { canonicalKeyForItem, originalDemandIdentity } from "../sourcing/consolidation";
+import { procurementReadiness } from "../workflow/procurementReadiness";
+
+/** Stable ordering makes the frozen allocation membership part of each quantity. */
+type Allocation = { id: string; demandId: string; enquiryId: string; enquiryItemId: string; before: number; after: number };
+type AmendmentLine = {
+  id: string; lineNo: number; lineRef: string; canonicalKey: string; description: string; unit: string;
+  before: number; quantity: number; allocations: Allocation[];
+};
+const equalQty = (a: number, b: number) => Math.abs(a - b) <= 8 * Number.EPSILON * Math.max(1, Math.abs(a), Math.abs(b));
+const validQty = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
+const total = (values: number[]) => Number(values.reduce((sum, n) => sum + n, 0).toPrecision(15));
+
+export async function currentCompanyAmendmentLines(organizationId: string, batchId: string, ids?: string[], client: Prisma.TransactionClient = db): Promise<AmendmentLine[]> {
+  const lines = await client.sourcingBatchLine.findMany({ where: { organizationId, batchId, ...(ids ? { id: { in: ids } } : {}),
+    batch: { organizationId, status: { in: ["SENT", "RESPONDING"] } } },
+    include: { allocations: { include: { demand: true }, orderBy: { id: "asc" } } },
+    orderBy: [{ lineNo: "asc" }, { id: "asc" }] });
+  const items = await client.enquiryItem.findMany({ where: {
+    organizationId, id: { in: lines.flatMap(line => line.allocations.map(a => a.enquiryItemId)) }, retiredAt: null,
+    enquiry: { organizationId, archivedAt: null, status: { notIn: ["CLOSED", "REJECTED", "IGNORED"] } },
+  }, select: { id: true, enquiryId: true, lineNo: true, description: true, quantity: true, unit: true, category: true, brand: true,
+    size: true, material: true, grade: true, pressureRating: true, schedule: true, standard: true,
+    industrialSpecJson: true, fastenerSpecJson: true, reviewStatus: true, retiredAt: true, missingFields: true, extractedJson: true,
+    quantityFromStock: true, inventoryStatus: true, inventoryCheckedAt: true, stockIsStale: true, stockMatchStatus: true, matchedProductId: true,
+    enquiry: { select: { currency: true } } } });
+  const covered = await currentInventoryCoverage(items, client);
+  const byItem = new Map(covered.map(item => [item.id, item]));
+  const result: AmendmentLine[] = [];
+  for (const line of lines) {
+    const unit = procurementUnit(line.unit);
+    if (!unit || !validQty(line.quantity) || !line.allocations.length) continue;
+    const allocations: Allocation[] = [];
+    for (const a of line.allocations) {
+      const item = byItem.get(a.enquiryItemId), d = a.demand;
+      if (!item || a.organizationId !== organizationId || d.organizationId !== organizationId || d.enquiryItemId !== item.id ||
+          d.enquiryId !== item.enquiryId || a.enquiryId !== item.enquiryId || !["BATCHED", "QUOTED"].includes(d.status) ||
+          !procurementReadiness(item).canRequest || item.quantity !== d.quantity || !validQty(d.toSource) || !validQty(a.quantity) ||
+          procurementUnit(item.unit) !== unit || procurementUnit(a.unit) !== unit || procurementUnit(d.unit) !== unit ||
+          originalDemandIdentity(item.description) !== originalDemandIdentity(line.description) ||
+          canonicalKeyForItem(item, { commercialContext: "currency:" + (item.enquiry.currency ?? "AED") }).key !== line.canonicalKey) break;
+      // Re-evaluate physical stock and reservations, rather than trusting discovery cached before a buyer edit.
+      const { toSource, status } = inventoryCoverage(item);
+      if (status === "CLARIFY" || (status === "UNCHECKED" && (d.stockQty > 0 || item.quantityFromStock > 0))) break;
+      if (!validQty(toSource) || !equalQty(toSource, d.toSource)) break;
+      allocations.push({ id: a.id, demandId: d.id, enquiryId: item.enquiryId, enquiryItemId: item.id, before: a.quantity, after: toSource });
+    }
+    if (allocations.length !== line.allocations.length || !equalQty(total(allocations.map(a => a.before)), line.quantity)) continue;
+    const quantity = total(allocations.map(a => a.after));
+    if (equalQty(quantity, line.quantity)) continue;
+    result.push({ id: line.id, lineNo: line.lineNo, lineRef: line.lineRef, canonicalKey: line.canonicalKey, description: line.description,
+      unit: line.unit, before: line.quantity, quantity, allocations });
+  }
+  return result;
+}
+
+export function companyAmendmentBody(lines: AmendmentLine[]): string {
+  return ["Dear Supplier,", "", "Please note the updated required quantities below for our RFQ. All other terms and references remain unchanged.", "",
+    ...lines.map(line => `Line ${line.lineNo} (${line.lineRef}) | ${line.description} | Updated Qty ${line.quantity} ${line.unit}${line.quantity === 0 ? " (withdrawn; do not quote)" : ""}`),
+    "", "Please quote against the updated quantity and keep the reference in the subject.", "", "Regards,", "Procurement"].join("\n");
+}
+
+export async function readCompanyAmendmentSnapshot(organizationId: string, batchId: string, decision: Record<string, unknown>, body: string) {
+  const frozen = decision.companyAmendmentV1;
+  if (!Array.isArray(frozen) || !frozen.length || frozen.some(line => typeof line?.id !== "string")) return null;
+  const lines = await currentCompanyAmendmentLines(organizationId, batchId, frozen.map(line => line.id));
+  if (JSON.stringify(frozen) !== JSON.stringify(lines) || companyAmendmentBody(lines) !== body ||
+      JSON.stringify(decision.amendedAllocationIds) !== JSON.stringify(lines.flatMap(line => line.allocations.map(a => a.id)))) return null;
+  return lines.map(({ lineNo, lineRef, description, quantity, unit }) => ({ lineNo, lineRef, description, quantity, unit }));
+}
+
+/** Called only with a confirmed SENT receipt. Never derive accepted quantities from current demand:
+ * a buyer may have edited their enquiry while the provider was processing this message. */
+export async function applyAcceptedCompanyAmendment(tx: Prisma.TransactionClient, message: { id: string; organizationId: string; batchId: string | null; kind: string }) {
+  const { organizationId, batchId } = message;
+  if (!batchId || message.kind !== "RFQ_AMENDMENT") return false;
+  await tx.$queryRaw`SELECT id FROM "SourcingBatch" WHERE id=${batchId} AND "organizationId"=${organizationId} FOR UPDATE`;
+  const receipt = await tx.sourcingMessage.findFirst({ where: { id: message.id, organizationId, batchId, kind: "RFQ_AMENDMENT", status: "SENT" } });
+  if (!receipt?.outboundMessageId) return false;
+  const ledger = await tx.outboundMessage.findFirst({ where: { id: receipt.outboundMessageId, organizationId, operationKey: receipt.operationKey, status: "SENT" } });
+  if (!ledger || ledger.body !== receipt.body || ledger.recipient !== receipt.recipient) return false;
+  const decision = parseJson<Record<string, unknown>>(receipt.decisionJson, {});
+  if (decision.companyAmendmentApplied === true) return true;
+  const frozen = decision.companyAmendmentV1;
+  if (!Array.isArray(frozen) || !frozen.length || frozen.some(row => typeof row?.id !== "string" ||
+    !validQty(row.before) || !validQty(row.quantity) || !Array.isArray(row.allocations) || !row.allocations.length ||
+    row.allocations.some((a: Allocation) => typeof a?.id !== "string" || !validQty(a.before) || !validQty(a.after)))) return false;
+  const plan = frozen as AmendmentLine[];
+  if (companyAmendmentBody(plan) !== receipt.body || new Set(plan.map(row => row.id)).size !== plan.length) return false;
+  // Lock is common to planners/finalizers. Validate the whole transition before writing any part.
+  const lines = await tx.sourcingBatchLine.findMany({ where: { organizationId, batchId, id: { in: plan.map(row => row.id) } },
+    include: { allocations: { orderBy: { id: "asc" } } } });
+  const byId = new Map(lines.map(line => [line.id, line]));
+  for (const row of plan) {
+    const line = byId.get(row.id);
+    if (!line || line.quantity !== row.before || line.lineRef !== row.lineRef || line.lineNo !== row.lineNo || line.description !== row.description ||
+        line.canonicalKey !== row.canonicalKey || line.unit !== row.unit || row.allocations.length !== line.allocations.length ||
+        !equalQty(total(row.allocations.map(a => a.after)), row.quantity) ||
+        row.allocations.some((a,i) => {
+          const cur = line.allocations[i];
+          return cur.id !== a.id || cur.organizationId !== organizationId || cur.demandId !== a.demandId ||
+            cur.enquiryId !== a.enquiryId || cur.enquiryItemId !== a.enquiryItemId || cur.quantity !== a.before || procurementUnit(cur.unit) !== procurementUnit(row.unit);
+        })) return false;
+  }
+  for (const row of plan) {
+    await tx.sourcingBatchLine.update({ where: { id: row.id }, data: { quantity: row.quantity } });
+    for (const a of row.allocations.filter(a => a.after !== a.before)) {
+      await tx.sourcingBatchLineAllocation.update({ where: { id: a.id }, data: { quantity: a.after } });
+    }
+  }
+  await tx.sourcingMessage.update({ where: { id: receipt.id }, data: { decisionJson: stringifyJson({ ...decision, companyAmendmentApplied: true }) } });
+  return true;
+}
