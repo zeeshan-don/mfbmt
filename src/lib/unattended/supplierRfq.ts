@@ -1,5 +1,25 @@
+import { evaluateFastenerReadiness } from "../fasteners/requirements";
+import { parseFastenerSpecJson } from "../fasteners/spec";
 import type { RfqOptionalQuestion, RfqPresentation } from "./rfqPresentation";
 import { formatRfqQuantity, hasUnambiguousRfqNominalContext, isBareRfqNominalSize, labelRfqNominalSizes } from "./rfqSpecs";
+
+const provisionalFieldLabels = { material:"material", propertyClass:"strength grade", finish:"finish" } as const;
+export type ProvisionalFastenerField = keyof typeof provisionalFieldLabels;
+
+/** Scoped to real provisional types under an explicit owner-approval policy.
+ * These are supplier proposals, not an inferred requirement or equivalence. */
+export function provisionalFastenerQuoteFields(
+  specJson: string | null | undefined, ownerApprovalWorkflow: boolean,
+): ProvisionalFastenerField[] {
+  if (!ownerApprovalWorkflow) return [];
+  const spec = parseFastenerSpecJson(specJson);
+  if (!spec?.type || spec.type === "OTHER") return [];
+  const readiness = evaluateFastenerReadiness(spec);
+  if (readiness.level !== "RFQ_WITH_CLARIFICATION" || !readiness.purchaseBlocked || !readiness.canQuote) return [];
+  const fields = readiness.clarifications.map(({key})=>key).filter((key):key is ProvisionalFastenerField =>
+    key === "material" || key === "propertyClass");
+  return fields.length && spec.finish == null ? [...fields,"finish"] : fields;
+}
 
 export type SupplierRfq = {
   supplierName?: string | null;
@@ -7,7 +27,7 @@ export type SupplierRfq = {
   deliveryLocation?: string | null;
   deliveryDate?: Date | null;
   requestedCurrency?: string | null;
-  lines: ReadonlyArray<{ lineNo: number; description: string; quantity: number; unit: string; exactRequestedQuantity?: number }>;
+  lines: ReadonlyArray<{ lineNo: number; description: string; quantity: number; unit: string; exactRequestedQuantity?: number; provisionalQuoteFields?: readonly ProvisionalFastenerField[] }>;
   correlationToken: string;
   amendment: boolean;
   removedLineNos?: readonly number[];
@@ -145,12 +165,21 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
     deliveryDate ? `Required delivery date: ${deliveryDate}` : null,
     requestedCurrency ? `Requested quote currency: ${requestedCurrency}` : null,
   ].filter((value): value is string => value !== null) : [];
+  const provisionalRequests = input.lines.flatMap((line) => {
+    const labels = [...new Set(line.provisionalQuoteFields ?? [])]
+      .filter(field=>Object.hasOwn(provisionalFieldLabels,field)).map(field=>provisionalFieldLabels[field]);
+    return labels.length ? [
+      "Line " + line.lineNo + ": Still to be confirmed: " + labels.join(", ") +
+      ". For quotation only, state your proposed specifications for these fields separately. No substitution or order is authorized.",
+    ] : [];
+  });
   const requests = rows.length ? [
     deliveryLocation
       ? `Unit price ${requestedCurrency ? `in ${requestedCurrency}` : "and currency"}, with freight listed separately, quantity available, and standard lead time.`
       : `Unit price ${requestedCurrency ? `in ${requestedCurrency}` : "and currency"}, quantity available, and standard lead time.`,
     ...(deliveryLocation ? ["If express delivery is available, please state its lead time and separate cost per shipment."] : []),
     "Quote validity, minimum order or pack size if applicable, and any deviations from the specification.",
+    ...provisionalRequests,
     ...optionalQuestions(input),
   ] : [];
   const reply = rows.length

@@ -46,7 +46,8 @@ export function publicLeadUrl(raw: string | null): string | null {
 }
 
 export function providerOutcomeLabel(outcome: string | null | undefined) {
-  if (outcome === "PARTIAL" || outcome === "EMPTY" || outcome === "NO_RESULTS") return "Web search returned no usable results";
+  if (outcome === "PARTIAL") return "Web search incomplete; some results may have been checked";
+  if (outcome === "EMPTY" || outcome === "NO_RESULTS") return "Web search returned no usable results";
   if (outcome === "RATE_LIMITED") return "Web search rate limited";
   if (outcome === "FAILED") return "Web search failed";
   if (outcome === "SKIPPED" || outcome === "NOT_CONFIGURED") return "Web search unavailable";

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { formatRfqQuantity, rfqLineDescription } from "@/lib/unattended/rfqSpecs";
-import { formatRfqSpecification, formatSupplierRfq } from "@/lib/unattended/supplierRfq";
+import { formatRfqSpecification, formatSupplierRfq, provisionalFastenerQuoteFields } from "@/lib/unattended/supplierRfq";
 
 describe("supplier RFQ nominal sizes", () => {
   it.each([
@@ -60,6 +60,27 @@ describe("supplier RFQ nominal sizes", () => {
     "RED-TEE, ASME B16.9, 3 x 2, S-40",
   ])("leaves explicit units, diameters, and unproven sizes untouched: %s", (source) => {
     expect(formatRfqSpecification(source)).toBe(source);
+  });
+});
+
+describe("supplier RFQ provisional fastener proposals", () => {
+  it("names missing options only when a meaningful provisional quote is allowed and commitment still needs approval",()=>{
+    const spec={type:"HEX_BOLT",diameter:"M24",threadSeries:"METRIC_COARSE",lengthMm:150};
+    const fields=provisionalFastenerQuoteFields(JSON.stringify(spec),true);
+    expect(fields).toEqual(["material","propertyClass","finish"]);
+    expect(provisionalFastenerQuoteFields(JSON.stringify(spec),false)).toEqual([]);
+    expect(provisionalFastenerQuoteFields(JSON.stringify({...spec,lengthMm:null}),true)).toEqual([]);
+    expect(provisionalFastenerQuoteFields(JSON.stringify({...spec,material:"CARBON_STEEL",propertyClass:"8.8"}),true)).toEqual([]);
+    expect(provisionalFastenerQuoteFields(JSON.stringify({...spec,finish:"ZINC_PLATED"}),true)).toEqual(["material","propertyClass"]);
+    const quote=formatSupplierRfq({enquiryPublicRef:"TEST",correlationToken:"synthetic",amendment:false,
+      lines:[{lineNo:1,description:"Hex bolt M24 x 150",quantity:1,unit:"pcs",provisionalQuoteFields:fields},
+        {lineNo:2,description:"Gate valve",quantity:1,unit:"pcs"}]});
+    for(const content of [quote.body,quote.html]){
+      expect(content).toContain("Line 1: Still to be confirmed: material, strength grade, finish.");
+      expect(content).toContain("For quotation only");
+      expect(content).toContain("No substitution or order is authorized.");
+      expect(content).not.toContain("Line 2: Still to be confirmed");
+    }
   });
 });
 

@@ -4,7 +4,7 @@ import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { compareOutreachCandidates, hasOfficialOutreachContact, normalizeOutreachEmail, shortlistOutreach, supplierOutreachAddress, type OutreachCandidate, type PriorOutreachSlot } from "./outreachShortlist";
 import { rfqLineDescription } from "./rfqSpecs";
-import { explicitSupplierQuoteCurrency, formatSupplierRfq } from "./supplierRfq";
+import { explicitSupplierQuoteCurrency, formatSupplierRfq, provisionalFastenerQuoteFields, type ProvisionalFastenerField } from "./supplierRfq";
 import type { RfqPresentation } from "./rfqPresentation";
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
@@ -60,6 +60,7 @@ export type PlanLineEntry = {
   fromStock: number;
   supplierIds: string[];
   sourceVariant?: string;
+  provisionalQuoteFields?: ProvisionalFastenerField[];
 };
 
 export type PlanPayload = {
@@ -303,11 +304,13 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
     }
     const toSource = Math.max(0, Number(result.toSource ?? item.quantity ?? 0));
     const fromStock = Math.max(0, Number(result.stockQty ?? item.quantityFromStock ?? 0));
+    const provisional = provisionalFastenerQuoteFields(item.fastenerSpecJson, isOwnerApprovalWorkflow(policy));
     lines.push({
       enquiryItemId: item.id, lineNo: item.lineNo, description: rfqLineDescription(item),
       quantity: item.quantity ?? toSource + fromStock, unit: item.unit ?? "pcs", toSource, fromStock,
       supplierIds: chosen.map((candidate) => candidate.supplierId),
       sourceVariant: normalizeDemandSpec(item).variantIdentity ?? "",
+      ...(provisional.length ? { provisionalQuoteFields: provisional } : {}),
     });
     for (const candidate of chosen) {
       const existing = suppliers.get(candidate.supplierId);
@@ -705,7 +708,8 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
       deliveryDate: enquiry.deliveryDate,
       requestedCurrency: explicitSupplierQuoteCurrency(enquiry.rawText),
       presentation,
-      lines: lineItems.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined })),
+      lines: lineItems.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined,
+        provisionalQuoteFields: policy?.commercialWorkflow === "OWNER_APPROVAL" ? line.provisionalQuoteFields : undefined })),
       correlationToken: thread.correlationToken,
       amendment: false,
     });
@@ -984,7 +988,8 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
       deliveryDate: enquiry.deliveryDate,
       requestedCurrency: explicitSupplierQuoteCurrency(enquiry.rawText),
       presentation,
-      lines: change.added.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined })),
+      lines: change.added.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined,
+        provisionalQuoteFields: policy?.commercialWorkflow === "OWNER_APPROVAL" ? line.provisionalQuoteFields : undefined })),
       removedLineNos: change.removed.map((line) => line.lineNo),
       correlationToken: thread.correlationToken,
       amendment,

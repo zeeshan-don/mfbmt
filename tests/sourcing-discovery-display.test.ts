@@ -21,7 +21,8 @@ it("distinguishes queued, stock-covered, skipped, failed and positive discovery"
 });
 
 it("shows provider outcomes without exposing raw provider text", () => {
-  expect(providerOutcomeLabel("PARTIAL")).toBe("Web search returned no usable results");
+  expect(providerOutcomeLabel("PARTIAL")).toBe("Web search incomplete; some results may have been checked");
+  expect(providerOutcomeLabel("EMPTY")).toBe("Web search returned no usable results");
   expect(providerOutcomeLabel("FAILED")).toBe("Web search failed");
   expect(providerOutcomeLabel("authorization: SECRET")).toBeNull();
 });
