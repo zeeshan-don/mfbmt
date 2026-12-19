@@ -1,6 +1,7 @@
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareValvePressureEvidence, valvePressureNeedsConfirmation } from "../sourcing/valvePressureEvidence";
-import { hasOfficialOutreachContact, supplierOutreachAddress, verifiedPageKey } from "./outreachShortlist";
+import { hasOfficialOutreachContact, normalizeOutreachEmail, supplierOutreachAddress, verifiedPageKey } from "./outreachShortlist";
+import { exactOfficialObservation, isCurrentWebEvidenceTime, officialObservationEvidenceId } from "./officialEvidenceFreshness";
 import { missingPublicCapability } from "./publicCapability";
 import { extractListingSize, extractSpecsFromText } from "../sourcing/extract";
 import { sizeToMm } from "../catalog/normalize";
@@ -404,6 +405,9 @@ async function discoverForLine(input: {
     capabilityText?: string;
     listingTitle?: string | null;
     observedProductPage?: boolean;
+    observedProductAt?: string | null;
+    /** An already persisted row may qualify again but never renew itself. */
+    existingObservation?: boolean;
     contactProvenance?: Parameters<typeof hasOfficialOutreachContact>[0]["contact"];
     offeredSpec?: { material?: string | null; grade?: string | null; size?: string | null; standard?: string | null };
   }) => {
@@ -482,7 +486,8 @@ async function discoverForLine(input: {
     const webProofMissing = source === "SEARCH" &&
       (!args.observedProductPage || !hasOfficialOutreachContact({
         supplierWebsite:supplier.website, supplierDomain:supplier.domain, email, capabilityUrl:args.sourceUrl, contact:args.contactProvenance,
-      }));
+      }) || !exactOfficialObservation({ sourceUrl: args.sourceUrl, observedProductAt: args.observedProductAt,
+        capabilityText, email, contact: args.contactProvenance }, sourcingNow()));
     if (webProofMissing || source === "SEARCH_CACHE" || (source === "MANUAL_EVIDENCE" && supplier.identityStatus !== "VERIFIED")) {
       evidenceOut.push({ supplierId:supplier.id, supplierName:supplier.name, source, qualified:false,
         reason: "Catalogue lead; the exact supplier address or product listing needs verification before outreach.",
@@ -507,13 +512,13 @@ async function discoverForLine(input: {
         evidence: [{ source, detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest }],
       });
     }
-    evidenceOut.push({
+    if (!args.existingObservation) evidenceOut.push({
       supplierId: supplier.id,
       supplierName: supplier.name,
       source,
       qualified: true,
       reason: null,
-      evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest, vendorType, listingTitle: args.listingTitle?.slice(0, 350), capabilityText: capabilityText.slice(0, web ? 12000 : 1800), compoundConfirmed: dimensionMatch === "MATCH", observedProductPage: args.observedProductPage, contactProvenance: args.contactProvenance },
+      evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest, vendorType, listingTitle: args.listingTitle?.slice(0, 350), capabilityText: capabilityText.slice(0, web ? 12000 : 1800), compoundConfirmed: dimensionMatch === "MATCH", observedProductPage: args.observedProductPage, observedProductAt: args.observedProductAt, contactProvenance: args.contactProvenance },
     });
   };
 
@@ -629,13 +634,12 @@ async function discoverForLine(input: {
   }>(policy.escalationJson ?? "{}", {});
   const competitionTarget = Math.max(1, Math.min(10, freshConfig.competitionTarget ?? 2));
   const maxSearchQueries = Math.max(1, Math.min(5, freshConfig.maxSearchQueries ?? 2));
-  const searchEvidenceTtlMs = 48 * 60 * 60 * 1000;
   // 4. Existing recorded evidence rows (idempotent re-runs).
   for (const existing of input.existingEvidence) {
     if (!existing.supplierId) continue;
-    const saved = parseJson<{ compoundConfirmed?: boolean; capabilityText?: string; sourceUrl?: string; detail?: string; priceOnRequest?: boolean; listingTitle?: string; observedProductPage?: boolean; contactProvenance?: Parameters<typeof hasOfficialOutreachContact>[0]["contact"] }>(existing.evidenceJson, {});
+    const saved = parseJson<{ compoundConfirmed?: boolean; capabilityText?: string; sourceUrl?: string; detail?: string; priceOnRequest?: boolean; listingTitle?: string; observedProductPage?: boolean; observedProductAt?: string; contactProvenance?: Parameters<typeof hasOfficialOutreachContact>[0]["contact"] }>(existing.evidenceJson, {});
     const qualifiedRecentSearch = existing.source === "SEARCH" &&
-      existing.createdAt != null && now.getTime() - new Date(existing.createdAt).getTime() < searchEvidenceTtlMs &&
+      isCurrentWebEvidenceTime(existing.createdAt, now) &&
       (!secondarySize || saved.compoundConfirmed === true) && Boolean(saved.capabilityText);
     if (existing.qualified && (existing.source === "MANUAL_EVIDENCE" || qualifiedRecentSearch)) {
       const supplier = await db.supplier.findUnique({ where: { id: existing.supplierId }, select: supplierSelect });
@@ -649,6 +653,8 @@ async function discoverForLine(input: {
           listingTitle: saved.listingTitle,
           priceOnRequest: saved.priceOnRequest,
           observedProductPage: saved.observedProductPage,
+          observedProductAt: saved.observedProductAt,
+          existingObservation: true,
           contactProvenance: saved.contactProvenance,
           capabilityText: saved.capabilityText ?? `${existing.supplierName} ${existing.evidenceJson}`,
         });
@@ -722,7 +728,8 @@ async function discoverForLine(input: {
             const snippet = candidate.snippet ?? (evidence.snippet as string | undefined) ?? "";
             const displayName = String(candidate.supplierName ?? candidate.title ?? "search listing").trim();
             const webLead = [candidate.title, snippet].filter(Boolean).join(" ");
-            const listing = evidence.firstPartyListing as { sourceUrl?: unknown; text?: unknown } | undefined;
+            const listing = evidence.firstPartyListing as { sourceUrl?: unknown; text?: unknown; observedAt?: unknown } | undefined;
+            const observedProductAt = typeof listing?.observedAt === "string" ? listing.observedAt : null;
             const listingKey = verifiedPageKey(listing?.sourceUrl);
             const observedProductPage = Boolean(listingKey && listingKey === verifiedPageKey(sourceUrl) && typeof listing?.text === "string" && listing.text.trim());
             const capability = observedProductPage ? String(listing?.text).slice(0,12000) : webLead;
@@ -837,9 +844,14 @@ async function discoverForLine(input: {
               });
               continue;
             }
-            const email = validEmail(contactEmail);
-            if (!email) {
+            const proposedEmail = validEmail(contactEmail);
+            const observation = exactOfficialObservation({
+              sourceUrl, observedProductAt, capabilityText: capability, email: proposedEmail, contact: contactProvenance,
+            }, sourcingNow());
+            const email = observation?.email;
+            if (!email || !observation) {
               const reason =
+                proposedEmail ? "Catalogue lead; current product and address observations need verification before outreach." :
                 hasPublishedEmail ? "Published business email needs verification before sending." :
                 contactCheckStatus === "NOT_CHECKED" ? "Business email not checked for this catalogue lead." :
                 contactCheckStatus === "INCOMPLETE" ? "Business email check was incomplete." :
@@ -921,7 +933,7 @@ async function discoverForLine(input: {
                   phone: contacts.phones[0] ?? null,
                   whatsapp: contacts.phones[0] ?? null,
                   sourceUrl: officialContactUrl,
-                  retrievedAt: contacts.retrievedAt ? new Date(contacts.retrievedAt) : now,
+                  retrievedAt: observation.checkedAt,
                   isPrimary: true,
                 },
               }).catch(() => undefined);
@@ -935,6 +947,7 @@ async function discoverForLine(input: {
               priceOnRequest: true,
               capabilityText: capability,
               observedProductPage,
+              observedProductAt,
               contactProvenance,
               listingTitle: candidate.title,
               offeredSpec,
@@ -1262,31 +1275,46 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
     // but avoid unbounded duplicates on replay by keying on supplier+source+detail).
     const evidenceKey = (id: unknown, source: unknown, qualified: unknown, reason: unknown, json: string) => {
       const proof = parseJson<{ sourceUrl?: string; status?: string; detail?: string; error?: string; reviewLead?: boolean;
-        contactProvenance?: { contactCheckStatus?: string; hasPublishedEmail?: boolean; hasPublicEmail?: boolean; hasContactForm?: boolean; hasPublicPhone?: boolean; officialContactUrl?: string | null } }>(json, {});
+        contactProvenance?: { contactCheckStatus?: string; hasPublishedEmail?: boolean; hasPublicEmail?: boolean; hasContactForm?: boolean; hasPublicPhone?: boolean; verifiedEmail?: string | null; officialContactUrl?: string | null } }>(json, {});
       const contact = proof.contactProvenance;
       return JSON.stringify([id, source, qualified === true, proof.reviewLead === true, proof.sourceUrl ?? null, proof.status ?? reason ?? null, proof.detail ?? proof.error?.slice(0, 120) ?? null,
-        contact?.contactCheckStatus ?? null, contact?.hasPublishedEmail === true, contact?.hasPublicEmail === true, contact?.hasContactForm === true, contact?.hasPublicPhone === true, contact?.officialContactUrl ?? null]);
+        contact?.contactCheckStatus ?? null, contact?.hasPublishedEmail === true, contact?.hasPublicEmail === true, contact?.hasContactForm === true, contact?.hasPublicPhone === true,
+        normalizeOutreachEmail(contact?.verifiedEmail), verifiedPageKey(contact?.officialContactUrl)]);
     };
     const existingKeys = new Set(
       existingEvidence.map((row) => evidenceKey(row.supplierId ?? row.supplierName, row.source, row.qualified, row.reason, row.evidenceJson)),
     );
     for (const row of discovered.evidence) {
-      const key = evidenceKey(row.supplierId ?? row.supplierName ?? "", row.source, row.qualified, row.reason, JSON.stringify(row.evidenceJson ?? {}));
+      const data = {
+        enquiryId,
+        enquiryItemId: item.id,
+        supplierId: (row.supplierId as string | null) ?? null,
+        supplierName: String(row.supplierName ?? ""),
+        source: String(row.source ?? "UNKNOWN"),
+        qualified: row.qualified === true,
+        reason: (row.reason as string | null) ?? null,
+        score: Number(row.score ?? (row.qualified ? 0.8 : 0)),
+        evidenceJson: stringifyJson(row.evidenceJson ?? {}),
+      };
+      if (data.source === "SEARCH" && data.qualified) {
+        const proof = parseJson<{ sourceUrl?: string; capabilityText?: string; observedProductAt?: string;
+          observedProductPage?: boolean; contactProvenance?: Parameters<typeof hasOfficialOutreachContact>[0]["contact"] }>(data.evidenceJson, {});
+        const observation = data.supplierId && proof.observedProductPage === true && exactOfficialObservation({
+          sourceUrl: proof.sourceUrl, observedProductAt: proof.observedProductAt, capabilityText: proof.capabilityText,
+          email: proof.contactProvenance?.verifiedEmail, contact: proof.contactProvenance,
+        }, sourcingNow());
+        if (!observation || !data.supplierId) continue;
+        const id = officialObservationEvidenceId({ enquiryId, enquiryItemId: item.id, supplierId: data.supplierId, observation });
+        // Sourcing readers expire web rows by createdAt. Record the original
+        // verified observation time, not the time a cached result is replayed.
+        await db.sourcingCandidateEvidence.createMany({ data: [{ ...data, id, createdAt: observation.checkedAt }],
+          skipDuplicates: true });
+        continue;
+      }
+      const key = evidenceKey(data.supplierId ?? data.supplierName, data.source, data.qualified, data.reason, data.evidenceJson);
       if (existingKeys.has(key)) continue;
       existingKeys.add(key);
-      await db.sourcingCandidateEvidence.create({
-        data: {
-          enquiryId,
-          enquiryItemId: item.id,
-          supplierId: (row.supplierId as string | null) ?? null,
-          supplierName: String(row.supplierName ?? ""),
-          source: String(row.source ?? "UNKNOWN"),
-          qualified: row.qualified === true,
-          reason: (row.reason as string | null) ?? null,
-          score: Number(row.score ?? (row.qualified ? 0.8 : 0)),
-          evidenceJson: stringifyJson(row.evidenceJson ?? {}),
-        },
-      });
+      await db.sourcingCandidateEvidence.create({ data });
     }
 
     const resultPayload = {

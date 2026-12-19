@@ -3,8 +3,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { rawDb } from "../src/lib/db";
 import { runWithTenant } from "../src/lib/tenant";
-import { webSearchAdapter } from "../src/lib/sourcing/adapters/web";
-import { fetchPublicResource } from "../src/lib/sourcing/pages";
+import { enrichCandidatesWithPublicContacts, webSearchAdapter } from "../src/lib/sourcing/adapters/web";
+import { fetchPublicResource, setPublicPageFetcherForTests } from '../src/lib/sourcing/pages';
+import type { SourcingCandidate } from '../src/lib/sourcing/types';
 import { runDeepResearchForItem } from "../src/lib/sourcing/research/engine";
 import { productDiscoveryDescription } from "../src/lib/sourcing/productSearch";
 import { reuseSourcingWork, sourcingWorkKey } from "../src/lib/sourcing/sharedWork";
@@ -93,6 +94,50 @@ afterAll(async () => {
 });
 
 describe("tenant-scoped supplier research reuse", () => {
+
+  it("preserves old official page observation timestamps on cache reuse and does not stamp legacy hits", async () => {
+    const fetchPage = vi.fn(async () => { throw new Error("No public network allowed in this fixture"); });
+    setPublicPageFetcherForTests(fetchPage);
+    try {
+      const checkedAt = new Date(Date.now() - 3 * 3600_000).toISOString();
+      async function cachedCase(legacy: boolean) {
+        const site = `https://${legacy ? "legacy" : "dated"}-${randomUUID()}.example`;
+        const product = site + "/product/gate-valve";
+        const contact = site + "/contact";
+        const email = "sales@" + new URL(site).hostname;
+        const productText = "Gate valve DN25 SS316 API 600";
+        const productHtml = '<p>' + productText + '</p><a href="/contact">Contact us</a>';
+        const contactHtml = '<a href="mailto:' + email + '">Sales</a>';
+        await rawDb.searchCache.createMany({ data: [
+          { url: product, html: productHtml, text: productText, links: ["/contact"] },
+          { url: contact, html: contactHtml, text: email, links: [] },
+        ].map(({ url, html, text, links }) => ({
+          organizationId: org,
+          cacheKey: sourcingWorkKey("PUBLIC_PAGE", { url, contactCheckVersion: 2 }),
+          kind: "PUBLIC_PAGE", expiresAt: new Date(Date.now() + 3600_000),
+          payloadJson: JSON.stringify({
+            page: { ok: true, status: "OK", finalUrl: url, html, text, links },
+            ...(legacy ? {} : { observedAt: checkedAt }),
+          }),
+        })) });
+        const candidate: SourcingCandidate = {
+          adapter: webSearchAdapter.key, sourceUrl: product, title: productText, supplierName: "Fixture", retrievedAt: new Date(),
+        };
+        await within(() => enrichCandidatesWithPublicContacts([candidate], {
+          request: { description: productText, unit: "pcs", quantity: 1 }, fetchPages: true,
+        }));
+        expect(candidate.evidence?.firstPartyListing).toMatchObject({ sourceUrl: product, observedAt: legacy ? null : checkedAt });
+        expect(candidate.evidence?.contactProvenance).toContainEqual(expect.objectContaining({
+          sourceUrl: contact, retrievedAt: legacy ? null : checkedAt, emails: [email],
+        }));
+      }
+      await cachedCase(false);
+      await cachedCase(true);
+      expect(fetchPage).not.toHaveBeenCalled();
+    } finally {
+      setPublicPageFetcherForTests(null);
+    }
+  });
   it("shares paid search, page reading, and Gemini extraction across concurrent enquiries and a later order", async () => {
     const http = mockProviders();
     const makeLine = async (quantity: number) => {

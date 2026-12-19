@@ -29,13 +29,13 @@ function searchResult(overrides: Partial<AdapterResult> = {}): AdapterResult {
   } as AdapterResult;
 }
 
-function firstParty(sourceUrl:string,text:string,email:string|null) {
+function firstParty(sourceUrl:string,text:string,email:string|null,checkedAt=FIXED_CLOCK) {
   const contactUrl=new URL("/contact",sourceUrl).href;
   return {
-    firstPartyListing:{sourceUrl,text},
-    publicContacts:{emails:email?[email]:[],sourceUrl,contactCheckStatus:"CHECKED",retrievedAt:FIXED_CLOCK.toISOString(),provenance:"PUBLIC_PAGE_ENRICHMENT",
+    firstPartyListing:{sourceUrl,text,observedAt:checkedAt.toISOString()},
+    publicContacts:{emails:email?[email]:[],sourceUrl,contactCheckStatus:"CHECKED",retrievedAt:checkedAt.toISOString(),provenance:"PUBLIC_PAGE_ENRICHMENT",
       emailSourceUrls:email?{[email]:contactUrl}:{},contactLinks:email?[contactUrl]:[]},
-    contactProvenance:email?[{sourceUrl:contactUrl,status:"PUBLIC_PAGE",emails:[email],retrievedAt:FIXED_CLOCK.toISOString()}]:[],
+    contactProvenance:email?[{sourceUrl:contactUrl,status:"PUBLIC_PAGE",emails:[email],retrievedAt:checkedAt.toISOString()}]:[],
   };
 }
 
@@ -139,6 +139,60 @@ afterEach(async () => {
 });
 
 describe("Argus unattended fresh supplier discovery", () => {
+it("renews exact expired web proof append-only, rejects stale pages and requires proof for a changed email", async () => {
+    const orgId = await makeTenant("web-proof-freshness");
+    await runWithTenant({ organizationId: orgId, source: "test" }, async () => {
+      await seedPolicy({ competitionTarget: 1, maxSearchQueries: 1 });
+      const { enquiry } = await seedEnquiry();
+      const sourceUrl = "https://recheckvendor.example/valve";
+      const email = "sales@recheckvendor.example";
+      const replacement = "quotes@recheckvendor.example";
+      const result = (observedEmail: string, checkedAt: Date, contradictEmail?: string) => {
+        const evidence = firstParty(sourceUrl, ITEM_DESCRIPTION, observedEmail, checkedAt);
+        if (contradictEmail) evidence.contactProvenance[0].emails = [contradictEmail];
+        return searchResult({ candidates: [{ adapter: "PUBLIC_WEB", sourceUrl,
+          supplierName: "Fixture Valves", title: ITEM_DESCRIPTION, snippet: ITEM_DESCRIPTION,
+          retrievedAt: new Date(), evidence }] });
+      };
+      const reads = () => db.sourcingCandidateEvidence.findMany({
+        where: { enquiryId: enquiry.id, source: "SEARCH", qualified: true }, orderBy: { createdAt: "asc" },
+      });
+      searchSpy.mockResolvedValueOnce(result(email, FIXED_CLOCK));
+      const original = (await discoverEnquiryLines(enquiry.id)).lines[0].qualified[0];
+      expect(original?.supplierEmail).toBe(email);
+      expect(await reads()).toHaveLength(1);
+      expect((await reads())[0].createdAt).toEqual(FIXED_CLOCK);
+      await discoverEnquiryLines(enquiry.id);
+      expect(searchSpy).toHaveBeenCalledTimes(1);
+      expect(await reads()).toHaveLength(1);
+
+      const later = new Date(FIXED_CLOCK.getTime() + 49 * 60 * 60_000);
+      setSourcingClock(later);
+      // The provider result itself is recent, but the official page observations are not.
+      searchSpy.mockResolvedValueOnce(result(email, FIXED_CLOCK));
+      expect((await discoverEnquiryLines(enquiry.id)).lines[0].qualified).toEqual([]);
+      expect(await reads()).toHaveLength(1);
+
+      searchSpy.mockResolvedValueOnce(result(email, later));
+      expect((await discoverEnquiryLines(enquiry.id)).lines[0].qualified[0]?.supplierEmail).toBe(email);
+      expect((await reads()).map((row) => row.createdAt)).toEqual([FIXED_CLOCK, later]);
+
+      // A canonical supplier contact can be updated separately by an authorized operator.
+      await db.supplier.update({ where: { id: original.supplierId }, data: { email: replacement } });
+      searchSpy.mockResolvedValueOnce(result(replacement, later, email));
+      expect((await discoverEnquiryLines(enquiry.id)).lines[0].qualified).toEqual([]);
+      expect(await reads()).toHaveLength(2);
+      searchSpy.mockResolvedValueOnce(result(replacement, later));
+      expect((await discoverEnquiryLines(enquiry.id)).lines[0].qualified[0]?.supplierEmail).toBe(replacement);
+      const records = await reads();
+      expect(records).toHaveLength(3);
+      expect(new Set(records.map((record) => record.id)).size).toBe(3);
+      expect(records.map((row) => JSON.parse(row.evidenceJson).contactProvenance.verifiedEmail).sort())
+        .toEqual([replacement, email, email].sort());
+      expect(await db.outboundMessage.count({ where: { relatedId: enquiry.id } })).toBe(0);
+    });
+  }, 120_000);
+
   it("avoids an external query when sufficient eligible supplier coverage exists", async () => {
     const orgId = await makeTenant("covered");
     await runWithTenant({ organizationId: orgId, source: "test" }, async () => {

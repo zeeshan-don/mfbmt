@@ -37,17 +37,19 @@ async function boundedPageFetch(url: string, context: AdapterContext) {
     if (slot > now) await new Promise((resolve) => setTimeout(resolve, slot - now));
     return fetchPublicPage(url);
   };
-  if (context.forceLiveSearch) return perform();
+  const fetchWithObservation = async () => {
+    const page = await perform();
+    return { page, observedAt: page.ok ? new Date().toISOString() : null };
+  };
+  if (context.forceLiveSearch) return fetchWithObservation();
   const { value } = await reuseSourcingWork(
     "PUBLIC_PAGE",
     { url, contactCheckVersion: 2 },
-    async () => ({
-      page: await perform(),
-    }),
+    fetchWithObservation,
     // An exhausted local worker is not evidence that this site was inaccessible.
     ({ page }) => page.ok ? 24 * 60 * 60 * 1_000 : page.note === HOST_PAGE_BUDGET_EXHAUSTED ? 0 : 60 * 1_000,
   );
-  return value.page;
+  return value;
 }
 
 export async function enrichCandidatesWithPublicContacts(candidates: SourcingCandidate[], context: AdapterContext): Promise<void> {
@@ -66,12 +68,14 @@ export async function enrichCandidatesWithPublicContacts(candidates: SourcingCan
   for (const group of [...byHost.values()].slice(0, PAGE_ENRICHMENT_MAX_CANDIDATES)) {
     const originListing = group[0].sourceUrl;
     if (!originListing) continue;
-    const observedProducts = new Map<string, string>();
+    const observedPages = new Map<string, { text: string; observedAt: string | null }>();
     const recovered = await recoverOfficialSupplierContacts(originListing, async (url) => {
-      const page = await boundedPageFetch(url, context);
+      const { page, observedAt } = await boundedPageFetch(url, context);
       if (page.ok && normalizeDomain(page.finalUrl) === normalizeDomain(originListing)) {
         const key = verifiedPageKey(page.finalUrl);
-        if (key && page.text.trim()) observedProducts.set(key, page.text.trim().slice(0, 12000));
+        // Old cache entries may not have an observation timestamp. Preserve
+        // their contact hints but do not upgrade them to fresh proof.
+        if (key) observedPages.set(key, { text: page.text.trim().slice(0, 12000), observedAt: observedAt ?? null });
       }
       return page;
     }, {
@@ -81,11 +85,16 @@ export async function enrichCandidatesWithPublicContacts(candidates: SourcingCan
     // Contacts come from the supplier's own site, not the product assertion.
     // Share that contact provenance across the domain's results without
     // changing any candidate's specifications, price or source listing.
+    const contactProvenance = recovered.contactProvenance.map((entry) => ({
+      ...entry, retrievedAt: observedPages.get(verifiedPageKey(entry.sourceUrl) ?? "")?.observedAt ?? null,
+    }));
     for (const candidate of group) {
       const key = verifiedPageKey(candidate.sourceUrl);
-      const sameListingText = key ? observedProducts.get(key) : null;
+      const listing = key ? observedPages.get(key) : null;
       candidate.evidence = { ...(candidate.evidence ?? {}), ...recovered,
-        ...(sameListingText ? { firstPartyListing: { sourceUrl: candidate.sourceUrl, text: sameListingText } } : {}),
+        publicContacts: { ...recovered.publicContacts, retrievedAt: contactProvenance[0]?.retrievedAt ?? null },
+        contactProvenance,
+        ...(listing?.text ? { firstPartyListing: { sourceUrl: candidate.sourceUrl, text: listing.text, observedAt: listing.observedAt } } : {}),
       };
     }
   }
