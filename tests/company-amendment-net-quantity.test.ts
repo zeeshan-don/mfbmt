@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { rawDb, db } from "../src/lib/db";
 import { runWithTenant } from "../src/lib/tenant";
 import { processSourcingRound } from "../src/lib/unattended/rounds";
+import { enquiryRfqSendAttention } from "../src/lib/enquiries/overview-send-attention";
+import { enquiryOverviewAttention } from "../src/lib/enquiries/overview-attention";
 import { applyAcceptedCompanyAmendment } from "../src/lib/unattended/company-amendment-snapshot";
 import { dispatchPendingForEnquiry } from "../src/lib/unattended/planning";
 import { configureRecordingTransport, getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
@@ -135,6 +137,36 @@ it("flags a conflicting accepted snapshot exactly once without resending or over
     const [preserved] = await amendments();
     expect(preserved.status).toBe("SENT");
     expect(preserved.error).toContain("No replacement");
+    const items = await db.enquiryItem.findMany({ select: { id: true, enquiryId: true, lineNo: true } });
+    const view = async (item: typeof items[number]) => enquiryOverviewAttention({
+      lines: [{ ...item, covered: false, needsProductReview: false }], discovery: [], evidence: [],
+      sends: await enquiryRfqSendAttention(preserved.organizationId, item.enquiryId),
+    });
+    for (const item of items) {
+      const recorded = await view(item);
+      expect(recorded.groups.find(g => g.key === "AMENDMENT_TEST_RECONCILE")?.lineNumbers).toEqual([1]);
+      expect(recorded.summary).toContain("No external email was sent");
+    }
+    // Present a synthetic provider receipt to the read model only. No transport call occurs.
+    const proof = { ...JSON.parse(preserved.decisionJson), providerSimulated: false };
+    await db.sourcingMessage.update({ where: { id: preserved.id }, data: { providerMessageId: "fixture-external-id", decisionJson: JSON.stringify(proof) } });
+    await db.outboundMessage.update({ where: { id: preserved.outboundMessageId! }, data: { providerMessageId: "fixture-external-id" } });
+    for (const item of items) {
+      const owner = await view(item);
+      expect(owner.groups.find(g => g.key === "AMENDMENT_SENT_RECONCILE")?.lineNumbers).toEqual([1]);
+      expect(owner.summary).toBe("A supplier amendment was sent, but its quantities need reconciliation. Do not resend.");
+      expect(owner.groups.some(g => g.key === "FAILED_SAFE" || g.key === "UNCERTAIN")).toBe(false);
+    }
+    expect(await enquiryRfqSendAttention("org_mfbmt", items[0].enquiryId)).toEqual([]);
+    // A later allocation in the same batch is not an affected member of the already-sent amendment.
+    const other = await db.enquiry.create({ data: { organizationId: preserved.organizationId, publicRef: "OTHER-" + randomUUID(), channel: "EMAIL", rawText: "Unrelated synthetic request" } });
+    const otherItem = await db.enquiryItem.create({ data: { enquiryId: other.id, lineNo: 9, description: "Unrelated fixture" } });
+    const otherDemand = await db.sourcingDemand.create({ data: { organizationId: preserved.organizationId, enquiryId: other.id, enquiryItemId: otherItem.id,
+      canonicalKey: row.canonicalKey, description: otherItem.description, quantity: 1, unit: "pcs" } });
+    await db.sourcingBatchLineAllocation.create({ data: { organizationId: preserved.organizationId, enquiryId: other.id, enquiryItemId: otherItem.id,
+      demandId: otherDemand.id, batchLineId: row.id, unit: "pcs", quantity: 1 } });
+    expect(await enquiryRfqSendAttention(preserved.organizationId, other.id)).toEqual([]);
+
     expect((await currentLine()).quantity).toBe(999);
     expect(await db.sourcingEvent.count({ where: { type: "company.amendment_reconciliation_hold" } })).toBe(1);
     expect(getRecordedTransportMessages()).toHaveLength(2);

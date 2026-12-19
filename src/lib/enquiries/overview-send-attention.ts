@@ -8,6 +8,10 @@ import type { SupplierRecoveryAttention, SupplierSendAttention } from "./overvie
 export async function enquiryRfqSendAttention(organizationId: string, enquiryId: string) {
   return db.$queryRaw<SupplierSendAttention[]>`
     SELECT CASE
+      WHEN m.status = 'SENT' AND m.kind = 'RFQ_AMENDMENT' AND m."batchId" IS NOT NULL
+        AND m."decisionJson"::jsonb->>'companyAmendmentProjectionHold' = 'true'
+        THEN CASE WHEN m."decisionJson"::jsonb->>'providerSimulated' = 'true' OR COALESCE(m."providerMessageId", '') LIKE 'rec-%'
+          THEN 'AMENDMENT_TEST_RECONCILE' ELSE 'AMENDMENT_SENT_RECONCILE' END
       WHEN m.status = 'SENT' THEN 'AUTO_SENT'
       WHEN m.status = 'FAILED_SAFE' AND outbound.status = 'FAILED_SAFE'
         AND COALESCE(outbound."lastError", '') ~* ${OUTLOOK_DAILY_QUOTA_ERROR_PATTERN}
@@ -30,6 +34,13 @@ export async function enquiryRfqSendAttention(organizationId: string, enquiryId:
           WHERE b."batchId" = m."batchId" AND a."organizationId" = m."organizationId"
             AND i."enquiryId" = ${enquiryId} AND a."enquiryId" = ${enquiryId}
             AND i."retiredAt" IS NULL AND a."createdAt" <= m."createdAt")
+      WHEN m.kind = 'RFQ_AMENDMENT' AND m."batchId" IS NOT NULL THEN
+        ARRAY(SELECT DISTINCT i."lineNo" FROM "SourcingBatchLineAllocation" a
+          JOIN "SourcingBatchLine" b ON b.id = a."batchLineId" AND b."organizationId" = m."organizationId"
+          JOIN "EnquiryItem" i ON i.id = a."enquiryItemId" AND i."organizationId" = m."organizationId"
+          WHERE b."batchId" = m."batchId" AND a."organizationId" = m."organizationId"
+            AND i."enquiryId" = ${enquiryId} AND a."enquiryId" = ${enquiryId} AND i."retiredAt" IS NULL
+            AND m."decisionJson"::jsonb->'amendedAllocationIds' @> jsonb_build_array(a.id) ORDER BY i."lineNo")
       WHEN m.kind = 'RFQ_INITIAL' THEN
         ARRAY(SELECT l."lineNo" FROM "SupplierThreadLine" l
           JOIN "EnquiryItem" i ON i.id = l."enquiryItemId" AND i."organizationId" = m."organizationId"
@@ -56,11 +67,15 @@ export async function enquiryRfqSendAttention(organizationId: string, enquiryId:
       AND (m."enquiryId" = ${enquiryId} OR (m."batchId" IS NOT NULL AND EXISTS (
         SELECT 1 FROM "SourcingBatchLineAllocation" a
         JOIN "SourcingBatchLine" b ON b.id = a."batchLineId" AND b."organizationId" = m."organizationId"
-        WHERE b."batchId" = m."batchId" AND a."organizationId" = m."organizationId" AND a."enquiryId" = ${enquiryId})))
+        WHERE b."batchId" = m."batchId" AND a."organizationId" = m."organizationId" AND a."enquiryId" = ${enquiryId}
+          AND (m.kind <> 'RFQ_AMENDMENT' OR m."decisionJson"::jsonb->>'companyAmendmentProjectionHold' IS DISTINCT FROM 'true'
+            OR m."decisionJson"::jsonb->'amendedAllocationIds' @> jsonb_build_array(a.id)))))
       AND m.kind IN ('RFQ_INITIAL', 'RFQ_AMENDMENT')
       AND (m.status IN ('FAILED_SAFE', 'UNCERTAIN')
         OR (m.status = 'QUEUED' AND (m."decisionJson"::jsonb#>>'{outboundGovernor,result,ok}' = 'false'
           OR m."decisionJson"::jsonb->>'rfqSourceReviewHold' = 'true'))
+        OR (m.status = 'SENT' AND m.kind = 'RFQ_AMENDMENT' AND m."batchId" IS NOT NULL
+          AND m."decisionJson"::jsonb->>'companyAmendmentProjectionHold' = 'true')
         OR (m.status = 'SENT'
         AND m."decisionJson"::jsonb->>'permission' = 'automatic_within_policy'
         AND m."decisionJson"::jsonb->>'providerSimulated' IS DISTINCT FROM 'true'
