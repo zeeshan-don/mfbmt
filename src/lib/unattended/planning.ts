@@ -28,6 +28,7 @@ import { isOutlookDailyQuotaRejection, OUTLOOK_DAILY_QUOTA_ERROR_PATTERN } from 
 import { mailboxAddressForRole, mailboxRoleForOutboundKind, mailboxSenderForRole } from "../email/mailboxes";
 import {
   outreachPermission,
+  isCompanyRoundMode,
   followUpPermission,
   negotiationPermission,
   customerQuotingPermission,
@@ -1681,7 +1682,7 @@ async function governorGateBeforeClaim(message: DispatchMessage, prepared: Prepa
 
 export async function dispatchPendingForEnquiry(
   enquiryId: string,
-  options: { batchId?: string; exactRfqMessageIds?: readonly string[] } = {},
+  options: { batchId?: string; exactRfqMessageIds?: readonly string[]; recoveryOnly?: boolean; requireCompanyMode?: boolean } = {},
 ): Promise<{
   attempted: number;
   sent: number;
@@ -1777,6 +1778,8 @@ export async function dispatchPendingForEnquiry(
     uncertain += 1;
   }
 
+  if (options.recoveryOnly) return { attempted, sent, failedSafe, uncertain, blocked, skipped };
+
   for (const message of messages) {
     if (!["QUEUED", "FAILED_SAFE"].includes(message.status) ||
         (isRfqDispatchKind(message.kind) && message.outboundMessageId && rfqRecovery.has(message.outboundMessageId))) continue;
@@ -1786,7 +1789,8 @@ export async function dispatchPendingForEnquiry(
       blocked += 1;
       continue;
     }
-    if (!policy || policy.pausedAt) {
+    const needsCompanyMode = options.requireCompanyMode || (Boolean(message.batchId) && isRfqDispatchKind(message.kind));
+    if (!policy || policy.pausedAt || (needsCompanyMode && !isCompanyRoundMode(policy))) {
       blocked += 1;
       continue;
     }

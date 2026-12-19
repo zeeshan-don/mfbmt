@@ -18,6 +18,7 @@ import {
 } from "./policy";
 import { discoverEnquiryLines, ensureDiscoveryRecords } from "./discovery";
 import { enqueueUnattendedMessage, dispatchPendingForEnquiry } from "./planning";
+import { sweepCompanyRfqDispatch, type CompanyDispatchSweep } from "./companyDispatchRecovery";
 import { deliverThroughTransport } from "./transport";
 import { canonicalKeyForItem, mergeCompatibleDemandGroups } from "../sourcing/consolidation";
 import { supervise, checkSupplierConfidentiality } from "../supervisor";
@@ -776,14 +777,8 @@ async function buildSupplierPlans(round: {
   return { plans, groups: groups.length, demandsConsidered: eligibleDemands.length, unresolved, excludedSuppliers: [...excludedSuppliers] };
 }
 
-async function dispatchBatchMessages(batchId: string, primaryEnquiryId: string, organizationId: string): Promise<void> {
-  void organizationId;
-  const messages = await db.sourcingMessage.findMany({
-    where: { batchId, status: { in: ["QUEUED", "FAILED_SAFE"] } },
-  });
-  for (const message of messages) {
-    await dispatchPendingForEnquiry(message.enquiryId || primaryEnquiryId, { batchId });
-  }
+async function dispatchBatchMessages(batchId: string): Promise<void> {
+  await sweepCompanyRfqDispatch({batchId,allowOutbound:true});
 }
 
 async function createBatchesForRound(
@@ -802,90 +797,29 @@ async function createBatchesForRound(
   const forbiddenTokens = await collectCustomerTokens(organizationId);
   for (const plan of plans) {
     const operationKey = `company-rfq:${round.roundKey}:${plan.supplierId}`;
-    let batch = await db.sourcingBatch.findUnique({
-      where: { organizationId_operationKey: { organizationId, operationKey } },
+    const existingBatch = await db.sourcingBatch.findUnique({
+      where:{organizationId_operationKey:{organizationId,operationKey}},
     });
-    if (batch && ["SENT", "RESPONDING", "CLOSED"].includes(batch.status)) continue;
-    if (!batch) {
-      const correlationToken = rfqToken(round.roundKey, organizationId, plan.supplierId);
-      try {
-        batch = await db.sourcingBatch.create({
-          data: {
-            organizationId,
-            roundId: round.id,
-            supplierId: plan.supplierId,
-            supplierName: plan.supplierName,
-            supplierEmail: plan.supplierEmail,
-            correlationToken,
-            status: "DRAFT",
-            operationKey,
-            lineCount: plan.lines.length,
-          },
-        });
-        batchesCreated += 1;
-      } catch (error) {
-        if ((error as { code?: string }).code !== "P2002") throw error;
-        batch = await db.sourcingBatch.findUnique({
-          where: { organizationId_operationKey: { organizationId, operationKey } },
-        });
-        if (!batch) continue;
-      }
-      // Create lines and allocations atomically; duplicate keys are ignored on
-      // retry so concurrent overlap cannot duplicate demand mappings.
-      await db.$transaction(async (tx) => {
-        for (const line of plan.lines) {
-          const existingLine = await tx.sourcingBatchLine.findUnique({
-            where: { batchId_lineRef: { batchId: batch!.id, lineRef: line.lineRef } },
-          });
-          const batchLine =
-            existingLine ??
-            (await tx.sourcingBatchLine.create({
-              data: {
-                organizationId,
-                batchId: batch!.id,
-                lineNo: line.lineNo,
-                lineRef: line.lineRef,
-                canonicalKey: line.canonicalKey,
-                description: line.description,
-                specsJson: stringifyJson({ summary: line.specs, ...line.specsJson }),
-                quantity: line.quantity,
-                unit: line.unit,
-                requestedTiersJson: stringifyJson(line.tiers),
-                status: "OPEN",
-              },
-            }));
-          for (const allocation of line.allocations) {
-            await tx.sourcingBatchLineAllocation.upsert({
-              where: { batchLineId_demandId: { batchLineId: batchLine.id, demandId: allocation.demandId } },
-              update: { quantity: allocation.quantity, unit: allocation.unit },
-              create: {
-                organizationId,
-                batchLineId: batchLine.id,
-                demandId: allocation.demandId,
-                enquiryId: allocation.enquiryId,
-                enquiryItemId: allocation.enquiryItemId,
-                quantity: allocation.quantity,
-                unit: allocation.unit,
-              },
-            });
-            await tx.sourcingDemand.update({
-              where: { id: allocation.demandId },
-              data: { status: "BATCHED", roundId: round.id },
-            });
-          }
-        }
-      });
+    if (existingBatch) {
+      // Existing attempts remain governed by their exact old operation. An
+      // old DRAFT without a linked message is not evidence to regenerate mail.
+      if (["DRAFT","QUEUED"].includes(existingBatch.status)) await dispatchBatchMessages(existingBatch.id);
+      continue;
     }
-    linesTotal += plan.lines.length;
+    const batchId = randomUUID();
+    const correlationToken = rfqToken(round.roundKey, organizationId, plan.supplierId);
+    const primaryEnquiryId = plan.lines[0]?.allocations[0]?.enquiryId;
+    if (!primaryEnquiryId) continue;
 
-    // Deterministic attachment for large lists.
+    // Build all attachment bytes before touching demand or queue state. A
+    // storage failure may leave an unreferenced object, never a stranded demand.
     let attachments: Array<{ filename: string; content: Buffer; contentType: string }> = [];
     let attachmentStorage: Array<{ filename: string; contentType: string; storagePath: string; sha256: string; sizeBytes: number }> = [];
     const useXlsx = plan.lines.length > policy.batchAttachmentThreshold;
     if (useXlsx) {
       const xlsx = await buildDeterministicRfqXlsx({ roundKey: round.roundKey, lines: plan.lines });
       const filename = `RFQ-${round.roundKey}-${plan.lines.length}-lines.xlsx`;
-      const key = `organizations/${organizationId}/rfq/${batch.id}/${filename}`;
+      const key = `organizations/${organizationId}/rfq/${batchId}/${filename}`;
       const stored = await saveBuffer(
         xlsx,
         key,
@@ -911,7 +845,7 @@ async function createBatchesForRound(
     const { subject, body, html } = buildRfqEmail({
       roundKey: round.roundKey,
       supplierName: plan.supplierName,
-      correlationToken: batch.correlationToken,
+      correlationToken,
       lines: plan.lines,
       hasXlsx: useXlsx,
     });
@@ -924,7 +858,7 @@ async function createBatchesForRound(
     await supervise({
       organizationId,
       subjectType: "SourcingBatch",
-      subjectId: batch.id,
+      subjectId: batchId,
       checkType: "outreach.customer_confidentiality",
       status: confidentiality.status,
       inputs: { supplierId: plan.supplierId, lineCount: plan.lines.length },
@@ -933,70 +867,111 @@ async function createBatchesForRound(
       decision: confidentiality.status === "PASS" ? "ALLOW" : "BLOCK",
     });
     if (confidentiality.status !== "PASS") continue;
-    const primaryEnquiryId = plan.lines[0]?.allocations[0]?.enquiryId;
-    if (!primaryEnquiryId) continue;
-    const enqueued = await enqueueUnattendedMessage({
-      enquiryId: primaryEnquiryId,
-      threadId: null,
-      kind: "RFQ_INITIAL",
-      round: 1,
-      operationKey,
-      recipient: plan.supplierEmail,
-      subject,
-      body,
-      attachments,
-      attachmentStorage,
-      html,
-      batchId: batch.id,
-      policyVersion: policy.version,
-      decision: {
-        companyRound: true,
-        roundId: round.id,
-        roundKey: round.roundKey,
-        supplierId: plan.supplierId,
-        lineCount: plan.lines.length,
-        lines: plan.lines.map((line) => ({
-          lineNo: line.lineNo,
-          lineRef: line.lineRef,
-          demandIds: line.allocations.map((allocation) => allocation.demandId),
-        })),
-        permission: "automatic_within_policy",
-        policyVersion: policy.version,
-        simulatedClock: sourcingNow().toISOString(),
-        customerSafe: true,
-      },
-      metadata: {
-        batchId: batch.id,
-        roundId: round.id,
-        roundKey: round.roundKey,
-        supplierId: plan.supplierId,
-        lineCount: plan.lines.length,
+    const senderAddress = await mailboxSenderForRole("PROCUREMENT");
+    const activated = await db.$transaction(async (tx) => {
+      // The supplier/round operation is unique across overlapping workers.
+      // No workbook, provider request or email action happens in this transaction.
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${"argus-company-rfq:" + organizationId + ":" + operationKey}))::text AS locked`;
+      const racedBatch = await tx.sourcingBatch.findUnique({where:{organizationId_operationKey:{organizationId,operationKey}}});
+      if (racedBatch) return {batchId:racedBatch.id,created:false};
+      if (await tx.outboundMessage.findUnique({where:{organizationId_operationKey:{organizationId,operationKey}},select:{id:true}})) {
+        // An older interrupted operation exists without its batch. Do not
+        // repurpose or send it with a different document/allocation.
+        return null;
+      }
+      const processing = await tx.sourcingRound.findFirst({where:{id:round.id,organizationId,status:"PROCESSING"},select:{id:true}});
+      if (!processing) return null;
+      const livePolicyRow = await tx.sourcingPolicy.findFirst();
+      const livePolicy = livePolicyRow ? loadPolicy(livePolicyRow) : null;
+      if (!livePolicy || livePolicy.version !== policy.version || !isCompanyRoundMode(livePolicy) || !outreachPermission(livePolicy).allowed) {
+        return null;
+      }
+      const allocations = [...new Map(plan.lines.flatMap((line) => line.allocations).map((allocation) =>
+        [allocation.demandId,allocation])).values()].sort((left,right)=>left.demandId.localeCompare(right.demandId));
+      for (const allocation of allocations) {
+        const updated = await tx.sourcingDemand.updateMany({
+          where:{organizationId,id:allocation.demandId,enquiryId:allocation.enquiryId,enquiryItemId:allocation.enquiryItemId,
+            unit:allocation.unit,toSource:allocation.quantity,OR:[
+              {status:{in:["ESTIMATED","CONFIRMED","RESERVED","UNRESOLVED"]}},
+              {status:"BATCHED",roundId:round.id},
+            ],
+          },
+          data:{status:"BATCHED",roundId:round.id},
+        });
+        if (updated.count !== 1) throw new Error("Frozen RFQ demand changed before the batch could be activated.");
+      }
+      await tx.sourcingBatch.create({data:{
+        id:batchId,organizationId,roundId:round.id,supplierId:plan.supplierId,supplierName:plan.supplierName,
+        supplierEmail:plan.supplierEmail,correlationToken,status:"QUEUED",operationKey,lineCount:plan.lines.length,
+      }});
+      for (const line of plan.lines) {
+        const batchLine = await tx.sourcingBatchLine.create({data:{
+          organizationId,batchId,lineNo:line.lineNo,lineRef:line.lineRef,canonicalKey:line.canonicalKey,
+          description:line.description,specsJson:stringifyJson({summary:line.specs,...line.specsJson}),
+          quantity:line.quantity,unit:line.unit,requestedTiersJson:stringifyJson(line.tiers),status:"OPEN",
+        }});
+        await tx.sourcingBatchLineAllocation.createMany({data:line.allocations.map((allocation)=>({
+          organizationId,batchLineId:batchLine.id,demandId:allocation.demandId,enquiryId:allocation.enquiryId,
+          enquiryItemId:allocation.enquiryItemId,quantity:allocation.quantity,unit:allocation.unit,
+        }))});
+      }
+      const enqueued = await enqueueUnattendedMessage({
+        enquiryId: primaryEnquiryId,
+        threadId: null,
+        kind: "RFQ_INITIAL",
+        round: 1,
+        operationKey,
+        recipient: plan.supplierEmail,
+        subject,
+        body,
+        attachments,
         attachmentStorage,
-      },
-    });
-    if (enqueued.created) {
-      messagesQueued += 1;
-      await db.sourcingBatch.update({
-        where: { id: batch.id },
-        data: { status: "QUEUED" },
-      });
-    }
-    await dispatchBatchMessages(batch.id, primaryEnquiryId, organizationId);
-    const refreshed = await db.sourcingBatch.findUnique({ where: { id: batch.id }, include: { lines: true } });
-    if (refreshed && ["SENT"].includes(refreshed.status)) {
-      batchesCreated += 0;
-    }
+        html,
+        batchId,
+        policyVersion: policy.version,
+        decision: {
+          companyRound: true,
+          roundId: round.id,
+          roundKey: round.roundKey,
+          supplierId: plan.supplierId,
+          lineCount: plan.lines.length,
+          lines: plan.lines.map((line) => ({
+            lineNo: line.lineNo,
+            lineRef: line.lineRef,
+            demandIds: line.allocations.map((allocation) => allocation.demandId),
+          })),
+          permission: "automatic_within_policy",
+          policyVersion: policy.version,
+          simulatedClock: sourcingNow().toISOString(),
+          customerSafe: true,
+        },
+        metadata: {
+          batchId,
+          roundId: round.id,
+          roundKey: round.roundKey,
+          supplierId: plan.supplierId,
+          lineCount: plan.lines.length,
+          attachmentStorage,
+        },
+      }, {client:tx,senderAddress});
+      if (!enqueued.created || !enqueued.message || !enqueued.outboundId) throw new Error("Company RFQ could not be queued with its original batch.");
+      return {batchId,created:true};
+    }, {timeout:30_000});
+    if (!activated) continue;
+    if (activated.created) { batchesCreated += 1; messagesQueued += 1; linesTotal += plan.lines.length; }
+    await dispatchBatchMessages(activated.batchId);
+    const refreshed = await db.sourcingBatch.findUnique({ where: { id: activated.batchId } });
     await supervise({
       organizationId,
       subjectType: "SourcingBatch",
-      subjectId: batch.id,
+      subjectId: activated.batchId,
       checkType: "outreach.consolidated_batch",
       status: plan.lines.length > 0 ? "PASS" : "WARN",
       inputs: { supplierId: plan.supplierId, roundId: round.id },
       output: {
         lineCount: plan.lines.length,
         attachments: attachmentStorage.map((file) => ({ filename: file.filename, sha256: file.sha256, size: file.sizeBytes })),
-        batchStatus: refreshed?.status ?? batch.status,
+        batchStatus: refreshed?.status ?? "QUEUED",
       },
       evidence: { operationKey, demandMappings: plan.lines.reduce((sum, line) => sum + line.allocations.length, 0) },
     });
@@ -1069,7 +1044,7 @@ async function queueLateAmendments(round: { id: string; organizationId: string; 
     }, { timeout: 30000 });
     if (!enqueued) continue;
     queued++;
-    await dispatchPendingForEnquiry(enqueued.primary, { batchId: batch.id, exactRfqMessageIds: [enqueued.id] });
+    await dispatchPendingForEnquiry(enqueued.primary, { batchId: batch.id, exactRfqMessageIds: [enqueued.id], requireCompanyMode:true });
     // Also covers dispatch implementations without a synchronous accepted-effect hook;
     // interrupted workers and later retries reconcile from the durable receipt on the next round.
     await db.$transaction(tx => applyAcceptedCompanyAmendment(tx, { id: enqueued.id, organizationId, batchId: batch.id, kind: "RFQ_AMENDMENT" }));
@@ -1229,6 +1204,7 @@ export async function runCompanySourcingTick(options: { discoverLimit?: number }
   roundsProcessed: number;
   results: CompanyRoundResult[];
   urgentRound: string | null;
+  dispatchSweep?: CompanyDispatchSweep;
 }> {
   const policyRow = await db.sourcingPolicy.findFirst();
   if (!policyRow) {
@@ -1243,6 +1219,12 @@ export async function runCompanySourcingTick(options: { discoverLimit?: number }
     };
   }
   const policy = loadPolicy(policyRow);
+  const allowOutbound = isCompanyRoundMode(policy) && outreachPermission(policy).allowed;
+  const dispatchSweep = await sweepCompanyRfqDispatch({allowOutbound});
+  if (policy.pausedAt || !isCompanyRoundMode(policy)) return {
+    mode:"COMPANY_ROUNDS", discovery:{enquiries:0,lines:0}, roundsCreated:0, recoveredRounds:0,
+    roundsProcessed:0, results:[], urgentRound:null, dispatchSweep,
+  };
   const now = sourcingNow();
   const discovery = await discoverActiveEnquiries(policy, options.discoverLimit ?? 250);
   const due = await ensureDueRounds(policy, now);
@@ -1273,6 +1255,7 @@ export async function runCompanySourcingTick(options: { discoverLimit?: number }
     roundsProcessed: results.length,
     results,
     urgentRound: urgent?.roundKey ?? null,
+    dispatchSweep,
   };
 }
 

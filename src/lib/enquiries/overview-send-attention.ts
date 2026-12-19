@@ -81,6 +81,32 @@ export async function enquiryRfqSendAttention(organizationId: string, enquiryId:
         AND m."decisionJson"::jsonb->>'providerSimulated' IS DISTINCT FROM 'true'
         AND m."decisionJson"::jsonb->>'providerAcceptanceUnverified' IS DISTINCT FROM 'true'
         AND COALESCE(m."providerMessageId", '') NOT LIKE 'rec-%'))
+    UNION ALL
+    SELECT 'INITIAL_DRAFT_UNLINKED' AS status, ARRAY(
+      SELECT DISTINCT i."lineNo" FROM "SourcingBatchLine" l
+      JOIN "SourcingBatchLineAllocation" a ON a."batchLineId" = l.id AND a."organizationId" = l."organizationId"
+      JOIN "EnquiryItem" i ON i.id = a."enquiryItemId" AND i."organizationId" = a."organizationId"
+      WHERE l."batchId" = batch.id AND l."organizationId" = batch."organizationId"
+        AND a."enquiryId" = ${enquiryId} AND i."enquiryId" = ${enquiryId} AND i."retiredAt" IS NULL
+      ORDER BY i."lineNo"
+    ) AS "lineNumbers"
+    FROM "SourcingBatch" batch
+    WHERE batch."organizationId" = ${organizationId} AND batch.status = 'DRAFT'
+      AND EXISTS (
+        SELECT 1 FROM "SourcingBatchLine" l JOIN "SourcingBatchLineAllocation" a
+          ON a."batchLineId" = l.id AND a."organizationId" = l."organizationId"
+         WHERE l."batchId" = batch.id AND l."organizationId" = batch."organizationId" AND a."enquiryId" = ${enquiryId}
+      )
+      AND EXISTS (
+        SELECT 1 FROM "SourcingEvent" e WHERE e."organizationId" = batch."organizationId"
+          AND e.type = 'batch.initial_draft_hold' AND e."payloadJson"::jsonb->>'batchId' = batch.id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM "SourcingMessage" m JOIN "OutboundMessage" o
+          ON o.id = m."outboundMessageId" AND o."organizationId" = m."organizationId" AND o."operationKey" = m."operationKey"
+         WHERE m."organizationId" = batch."organizationId" AND m."batchId" = batch.id AND m.kind = 'RFQ_INITIAL'
+           AND m."operationKey" = batch."operationKey"
+      )
   `;
 }
 
