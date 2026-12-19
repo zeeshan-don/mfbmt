@@ -32,7 +32,7 @@ export function textQuoteBasis(block: string): QuoteBasisEvidence {
       if (bare) stated.push(bare);
     }
   }
-  const capacity = stocks.length === 1 ? stocks[0] : stocks.length === 0 ? stated[0] ?? null : null;
+  const capacity = stocks.length === 1 ? stocks[0] : stocks.length === 0 ? quoted[0] ?? null : null;
   return { capacity, quoted: quoted[0] ?? null, contradictory: invalid || new Set(stated.map(identity)).size > 1, stated };
 }
 export function tableQuoteBasis(headers: string[], cells: string[]): QuoteBasisEvidence {

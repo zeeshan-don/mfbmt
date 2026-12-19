@@ -299,7 +299,7 @@ describe("grouped negotiations with separate inboxes", () => {
       expect((await db.sourcingOfferVersion.findUniqueOrThrow({ where: { id: proven.id } })).status).toBe("VALID");
       expect((await computeAllocationCandidate(id, {preview:true})).preview?.standardTotal).toBe(460);
       // Even a direct amendment reply cannot evict the usable revised offer without allocatable stock.
-      for (const [label, avail] of [["no-capacity",""], ["too-small","available 4 pcs"], ["dimension","Reel of 20 m cable"], ["wrong-unit","available 600 kg"], ["unitless-stock","stock: 99"]]) {
+      for (const [label, avail] of [["no-capacity",""], ["too-small","available 4 pcs"], ["dimension","Reel of 20 m cable"], ["unlabeled-quantity","11 pcs"], ["wrong-unit","available 600 kg"], ["unitless-stock","stock: 99"]]) {
         const incomplete = gmailReply(label, 40, 22);
         await expect(ingestUnattendedSupplierReply({ ...incomplete, providerReceivedAt: incomplete.receivedAt,
           inReplyTo: "<unique-amendment@fixture.example>", body: incomplete.body.replace("10 pcs | ", "").replace("available 100 pcs",avail)
