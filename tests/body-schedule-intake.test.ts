@@ -105,4 +105,33 @@ describe("body schedule through normal mail intake",()=>{
     expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:id}}})).toBe(0);
     expect(await db.outboundMessage.count()).toBe(0);
   });
+
+  it("binds a reversed exact hex-bolt name to its own verified standard cell, never a neighboring or conflicting one",async()=>{
+    const body=["Please quote the following items.","Line","Item code","Description","Additional details","Quantity","Unit","Site",
+      "101","501","Bolt, hex head M10 x 30","Fastener dimensions per DIN 933","7","EA","1",
+      "102","502","Bolt, hex head M10 x 45","No design standard stated","4","EA","1",
+      "103","503","Bolt M10 x 35","DIN 933","8","EA","1",
+      "104","504","Bolt, hex head M10 x 60","DIN 933 or DIN 931","3","EA","1",
+      "105","505","Bolt, hex head M10 x 65","Reference only: DIN 933","2","EA","1",
+      "106","506","Bolt, hex head M10 x 70 with matching nut","DIN 933","5","EA","1","Thanks"].join("\n");
+    const id=await accept(body);
+    const outcome=await extractEnquiryById(id,{skipAutoSourcing:true});
+    expect(outcome).toMatchObject({items:6,requiresReview:true});
+    const rows=await db.enquiryItem.findMany({where:{enquiryId:id,retiredAt:null},orderBy:{lineNo:"asc"}});
+    const byQty=new Map(rows.map(row=>[row.quantity,row]));
+    const exact=byQty.get(7)!;
+    expect(exact).toMatchObject({description:"Bolt, hex head M10 x 30",unit:"pcs",fastenerType:"HEX_BOLT",standard:"DIN 933"});
+    expect(JSON.parse(exact.missingFields)).not.toContain("Product type");
+    const captured=JSON.parse(exact.extractedJson??"{}");
+    expect(captured.otherSpecs.source_additional_details).toBe("Fastener dimensions per DIN 933");
+    expect(captured.sourceEvidence.originalDescription).toBe(exact.description);
+    expect(captured.sourceEvidence.productType).toMatchObject({stated:"HEX BOLT",ambiguous:false,restored:false});
+    for (const qty of [4,8,3,2,5]) {
+      const row=byQty.get(qty)!;
+      expect(row.fastenerType).toBeNull();
+      expect(row.standard).toBeNull();
+      expect(JSON.parse(row.missingFields)).toContain("Product type");
+    }
+    expect(await db.outboundMessage.count()).toBe(0);
+  },120_000);
 });

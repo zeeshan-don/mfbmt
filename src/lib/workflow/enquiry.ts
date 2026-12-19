@@ -801,7 +801,9 @@ export async function extractEnquiryById(
     }
   }
   const bodyScheduleHeld = flatBody.kind!=="absent" && (!verifiedBody || packet.issues.length>0);
-  const structured = extractProcurementRows(packet);
+  const structured = extractProcurementRows(packet, {
+    verifiedAuthoredBodyDocumentId: verifiedBody ? sourceMessage?.id : undefined,
+  });
   if (verifiedBody) for (const item of structured.items) {
     const row=item.procurementEvidence;
     if (row.sourceDocumentId!==sourceMessage?.id) continue;

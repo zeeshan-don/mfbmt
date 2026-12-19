@@ -341,17 +341,46 @@ function technicalEvidence(row: SourceRow, baseline: ItemDraft, references: Sour
   return evidence;
 }
 
-function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: Set<string>, clauses: ClauseCandidate[]): PacketItem {
+/**
+ * A verified authored-body row may spell the noun before its qualifier and
+ * put the standard in its own additional-details cell. Bind that single
+ * corroborated product identity without flattening metadata or adjacent rows.
+ */
+function verifiedBodyHexBolt(row: SourceRow) {
+  if (row.issues.length || valueOf(row, "standard")) return null;
+  const noun = row.description.trim().match(/^(?:bolts?[\s,;:\-]+hex(?:agon(?:al)?)?(?:[\s,;:\-]+head)?|hex(?:agon(?:al)?)?(?:[\s,;:\-]+head)?[\s,;:\-]+bolts?)\b/i)?.[0];
+  if (!noun) return null;
+  const detailCells = Object.entries(row.otherFields ?? {}).filter(([column]) =>
+    /^(?:additional details|additional description|technical details)(?:\s+\[[A-Z]+\d+\])?$/i.test(column.trim()));
+  if (detailCells.length !== 1) return null;
+  const cell = detailCells[0][1];
+  if (cell.hidden || cell.mergedFrom || cell.formula || typeof cell.value !== "string") return null;
+  const detail = cell.value.trim();
+  const combined = row.description + " " + detail;
+  if (/\b(?:not|except|alternative|instead|equivalent|reference only|replac\w*|substitut\w*|or|nuts?|washers?|studs?|anchors?|assembl\w*|kits?|socket|allen|u[ -]?bolts?|t[ -]?bolts?|countersunk|flanged?|partial(?:ly)?)\b/i.test(combined)) return null;
+  const standard = detail.match(/\bDIN\s*933\b/i)?.[0];
+  if (!standard || /\bDIN\s*933\s*[/–-]\s*\d/i.test(detail)) return null;
+  // More than one standards token may express a different design or an
+  // alternative. Keep the existing hold rather than choose between them.
+  const standards = [...combined.matchAll(/\b(?:DIN|ISO|ASTM|ASME|ANSI|JIS|BS(?:\s+EN)?|EN)\s*[.-]?\s*[A-Z]?\d{2,6}(?:[-.:]\d+)?\b/gi)];
+  if (standards.length !== 1 || !/^DIN\s*933$/i.test(standards[0][0])) return null;
+  return { noun, standard };
+}
+
+function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: Set<string>, clauses: ClauseCandidate[],
+  verifiedAuthoredBodyDocumentId?: string): PacketItem {
   const description = row.description.trim() ? row.description : `Unspecified product (row ${row.rowNumber})`;
   const sourceRef = [row.filename, row.sheet ? `sheet "${row.sheet}"` : null, row.page ? `page ${row.page}` : null,
     row.tableId ? `table ${row.tableId.split(":").at(-1)}` : null, `row ${row.rowNumber}`].filter(Boolean).join(" ");
   const category = demandCategory(description);
+  const bodyHexBolt = verifiedAuthoredBodyDocumentId === row.sourceDocumentId && row.filename === "Email body"
+    ? verifiedBodyHexBolt(row) : null;
   const material = valueOf(row, "material") ?? description.match(/\b(?:A351\s+(?:CF8M|CF3M|CF8|CF3)|(?:SS\s*)?(?:316L|304L)|A216\s+WCB)\b/i)?.[0];
   const input = {
     description, quantity: row.quantity, unit: row.unit, sourceRef, category,
     size: statedSize(row), material, grade: valueOf(row, "grade"),
     pressureRating: valueOf(row, "pressureRating") ?? description.match(/\b\d{2,4}\s*#/)?.[0],
-    standard: valueOf(row, "standard"), schedule: valueOf(row, "schedule"),
+    standard: valueOf(row, "standard") ?? (bodyHexBolt ? "DIN 933" : null), schedule: valueOf(row, "schedule"),
     otherSpecs: Object.fromEntries([
       ...Object.entries({
         certification: valueOf(row, "certification"),
@@ -379,6 +408,20 @@ function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: S
     },
   }], options);
   const [normalized] = attachRowEvidence([finalized], [{ ref: sourceRef, text: description }]);
+  if (bodyHexBolt && finalized.fastenerSpec?.type === "HEX_BOLT" && normalized.sourceEvidence) {
+    // The parser already recognized the bolt family, but row evidence only
+    // knows the qualifier-first wording by default. This exact pair proves
+    // the source's reversed wording without changing the original title.
+    const provenance = { ...finalized.fastenerSpec.provenance };
+    if (provenance.type) provenance.type = { ...provenance.type, originalValue: bodyHexBolt.noun };
+    if (provenance.standard) provenance.standard = { ...provenance.standard, originalValue: bodyHexBolt.standard };
+    normalized.fastenerSpec = { ...finalized.fastenerSpec, provenance };
+    normalized.missingFields = normalized.missingFields.filter((field) => field !== "Product type");
+    const evidence = normalized.sourceEvidence;
+    normalized.sourceEvidence = { ...evidence, productType: {
+      stated: "HEX BOLT", ambiguous: false, restored: false, reviewRequired: false,
+    }, reviewRequired: evidence.finish.reviewRequired, note: evidence.finish.disagreement ? evidence.note : null };
+  }
   if (input.size) normalized.size = /^DN\s/i.test(input.size) ? input.size : normalizeSize(input.size) ?? input.size;
   const procurementIssues = [...row.issues];
   for (const entry of linked) if (entry.decision === "conflict") procurementIssues.push(`technical_conflict:${entry.field}`);
@@ -458,7 +501,8 @@ export function verifyProcurementRows(rows: SourceRow[], items: PacketItem[], re
   return issues;
 }
 
-export function extractProcurementRows(packet: ReturnType<typeof classifyProcurementPacket>) {
+export function extractProcurementRows(packet: ReturnType<typeof classifyProcurementPacket>,
+  options: { verifiedAuthoredBodyDocumentId?: string } = {}) {
   const tagCounts = new Map<string, number>();
   for (const row of packet.rows) {
     const value = technicalLink(row)?.key;
@@ -466,7 +510,7 @@ export function extractProcurementRows(packet: ReturnType<typeof classifyProcure
   }
   const uniqueTags = new Set([...tagCounts].filter(([, count]) => count === 1).map(([tag]) => tag));
   const clauses = indexTechnicalClauses(packet.references);
-  const candidates = packet.rows.map((row) => finalizeRow(row, packet.references, uniqueTags, clauses));
+  const candidates = packet.rows.map((row) => finalizeRow(row, packet.references, uniqueTags, clauses, options.verifiedAuthoredBodyDocumentId));
   const verification = verifyProcurementRows(packet.rows, candidates, packet.references);
   const supplied = new Set<string>();
   const items = candidates.filter((item) => {
