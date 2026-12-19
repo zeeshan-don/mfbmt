@@ -7,6 +7,7 @@ import { processSourcingRound, runCompanySourcingTick } from "../src/lib/unatten
 import { configureRecordingTransport, getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
 import { setSourcingClock } from "../src/lib/unattended/clock";
 import { dispatchPendingForEnquiry } from "../src/lib/unattended/planning";
+import { runUnattendedTick } from "../src/lib/unattended/orchestrator";
 import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
 
 const saveFailure = vi.hoisted(() => vi.fn());
@@ -156,6 +157,32 @@ it("recovers an expired attempt and exposes an unlinked legacy draft once while 
       status:"INITIAL_DRAFT_UNLINKED",lineNumbers:[expect.any(Number)],
     });
     expect(await enquiryRfqSendAttention("foreign-test-tenant",enquiryId)).toEqual([]);
+    expect(getRecordedTransportMessages()).toHaveLength(1);
+    expect(await db.outboundMessage.count()).toBe(1);
+  });
+},60000);
+
+it("the scheduled legacy-mode tick repairs old company claims without dispatching or changing modes", async () => {
+  await companyFixture(async ({makeRound,enquiryId})=>{
+    configureRecordingTransport({mode:"fail"});
+    const round=await makeRound("scheduled-mode-switch");
+    await expect(processSourcingRound(round.id)).resolves.toMatchObject({status:"DISPATCHED"});
+    const outgoing=await db.sourcingMessage.findFirstOrThrow({where:{kind:"RFQ_INITIAL"}});
+    await db.sourcingMessage.update({where:{id:outgoing.id},data:{status:"SENDING"}});
+    await db.outboundMessage.update({where:{id:outgoing.outboundMessageId!},data:{
+      status:"SENDING",claimToken:"old-company-worker",leaseExpiresAt:new Date(0),
+    }});
+    await db.sourcingPolicy.updateMany({data:{sourcingMode:"LEGACY_ENQUIRY",pausedAt:when}});
+    const policyBefore=await db.sourcingPolicy.findFirstOrThrow();
+    const scheduled=await runUnattendedTick();
+    expect(scheduled.companyRound).toBeUndefined();
+    expect(scheduled.companyRecovery).toMatchObject({attempted:0,sent:0,uncertain:1});
+    expect(scheduled.summaries.map((entry)=>entry.enquiryId)).toContain(enquiryId);
+    expect(await db.sourcingPolicy.findFirstOrThrow()).toEqual(policyBefore);
+    await expect(db.sourcingMessage.findFirstOrThrow({where:{id:outgoing.id}})).resolves.toMatchObject({status:"UNCERTAIN"});
+    await expect(db.outboundMessage.findFirstOrThrow({where:{id:outgoing.outboundMessageId!}})).resolves.toMatchObject({status:"UNKNOWN"});
+    const replay=await runUnattendedTick();
+    expect(replay.companyRecovery).toBeUndefined();
     expect(getRecordedTransportMessages()).toHaveLength(1);
     expect(await db.outboundMessage.count()).toBe(1);
   });

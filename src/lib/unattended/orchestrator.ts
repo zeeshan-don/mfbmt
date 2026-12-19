@@ -28,6 +28,7 @@ import {
 import { deliverThroughTransport } from "./transport";
 import { mailboxRoleForOutboundKind, mailboxSenderForRole } from "../email/mailboxes";
 import { runCompanySourcingTick } from "./rounds";
+import { sweepCompanyRfqDispatch, type CompanyDispatchSweep } from "./companyDispatchRecovery";
 import { companyEnquirySettlementReadiness, processCompanyNegotiationsForEnquiry } from "./batchNegotiation";
 
 // The model picks presentation only. Procurement facts and recipients never enter
@@ -679,11 +680,13 @@ export async function runUnattendedTick(): Promise<{
   summaries: Array<{ enquiryId: string; allocationStatus: string | null; blockedReason?: string }>;
   digest: { id: string; status: string; localDate: string; created: boolean } | null;
   companyRound?: unknown;
+  companyRecovery?: CompanyDispatchSweep;
 }> {
   const policy = await getSourcingPolicy();
   if (!policy) return { enquiries: 0, summaries: [], digest: null };
+  const companyMode = isCompanyRoundMode(policy);
   let companyRound: unknown = null;
-  if (isCompanyRoundMode(policy)) {
+  if (companyMode) {
     companyRound = await runCompanySourcingTick();
   }
   const enquiryIds = new Set<string>();
@@ -722,12 +725,20 @@ export async function runUnattendedTick(): Promise<{
       });
     }
   }
+  // A mode change stops sending old company batches, but it must not hide
+  // an orphaned acceptance or ambiguous send. Run after the existing direct
+  // work so reconciliation events don't add new direct enquiries this tick.
+  const companyRecovery = companyMode ? null : await sweepCompanyRfqDispatch({allowOutbound:false}).catch(() => ({
+    checked:0,attempted:0,sent:0,uncertain:0,errors:1,heldUnlinkedDrafts:0,
+  }));
   const digest = await sendDailyDigestIfDue();
   return {
     enquiries: summaries.length,
     summaries,
     digest: digest ? { id: digest.id, status: digest.status, localDate: digest.localDate, created: digest.created } : null,
     ...(companyRound ? { companyRound } : {}),
+    ...(companyRecovery && (companyRecovery.checked || companyRecovery.errors || companyRecovery.heldUnlinkedDrafts)
+      ? { companyRecovery } : {}),
   };
 }
 
