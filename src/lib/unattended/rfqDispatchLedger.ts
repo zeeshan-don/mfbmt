@@ -5,6 +5,7 @@ import { parseJson, stringifyJson } from "../json";
 import type { ProviderOutcome } from "../outbound/messages";
 import { isOutlookDailyQuotaRejection, OUTLOOK_DAILY_QUOTA_ERROR_PATTERN } from "../email/outlookSendError";
 import { sourcingNow } from "./clock";
+import { applyAcceptedCompanyAmendment } from "./company-amendment-snapshot";
 
 type Rfq = NonNullable<Awaited<ReturnType<typeof db.sourcingMessage.findFirst>>>;
 class LinkedRfqChanged extends Error {}
@@ -71,6 +72,11 @@ async function recordAcceptedRfqEffects(tx: Prisma.TransactionClient, message: R
   if (message.batchId) await tx.sourcingBatch.updateMany({
     where:{...tenant,id:message.batchId,status:{in:["DRAFT","QUEUED"]}},data:{status:"SENT",sentAt:at},
   });
+  if (message.batchId && message.kind === "RFQ_AMENDMENT") {
+    // This consumes only the exact accepted snapshot; current live demand
+    // may already have moved on. A stale snapshot cannot undo acceptance.
+    await applyAcceptedCompanyAmendment(tx, message);
+  }
   if (!message.threadId) return;
   const thread = {...tenant,id:message.threadId,enquiryId:message.enquiryId};
   await tx.supplierThread.updateMany({where:{...thread,firstSentAt:null},data:{firstSentAt:at}});

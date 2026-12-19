@@ -102,6 +102,7 @@ describe("queued supplier attachment manifest", () => {
 
 const mock = vi.hoisted(() => ({
   governor: vi.fn(),
+  claimRfq: vi.fn(),
   read: vi.fn(),
   review: vi.fn(),
   transport: vi.fn(),
@@ -118,6 +119,13 @@ const mock = vi.hoisted(() => ({
   rawDb: { $queryRaw: vi.fn(), $executeRaw: vi.fn() },
 }));
 vi.mock("../src/lib/db", () => ({ db: mock.db, rawDb: mock.rawDb }));
+vi.mock("../src/lib/unattended/rfqDispatchLedger", async (original) => ({
+  ...await original<typeof import("../src/lib/unattended/rfqDispatchLedger")>(),
+  rfqDispatchRecoveryCandidates: vi.fn().mockResolvedValue(new Set()),
+  claimLinkedRfqDispatch: mock.claimRfq,
+  finalizeLinkedRfqDispatch: vi.fn().mockResolvedValue(true),
+  cancelLinkedRfqBeforeClaim: vi.fn().mockResolvedValue(true),
+}));
 vi.mock("../src/lib/ai/governor", async (original) => ({
   ...await original<typeof import("../src/lib/ai/governor")>(), governorEnabled: mock.governor,
 }));
@@ -155,6 +163,7 @@ describe("threadless company RFQ dispatch with recording-only transport", () => 
   const fixture = (governor: boolean) => {
     vi.clearAllMocks();
     mock.governor.mockReturnValue(governor);
+    mock.claimRfq.mockResolvedValue("recording-only-claim");
     mock.review.mockImplementation(async ({ evidence }) => evidence ? { ok: true } :
       { ok: false, reason: "Missing current evidence in fixture", retryable: false });
     mock.read.mockResolvedValue(content);
@@ -203,7 +212,7 @@ describe("threadless company RFQ dispatch with recording-only transport", () => 
       if (fail === "changed") mock.read.mockResolvedValue(Buffer.alloc(content.length));
       if (fail === "erased-manifest") { message.attachmentsJson = "[]"; message.attachmentStorageJson = "[]"; }
       await expect(dispatchPendingForEnquiry("enquiry"), fail).resolves.toMatchObject({ attempted: 0, sent: 0, blocked: 1 });
-      expect(mock.rawDb.$queryRaw, fail).not.toHaveBeenCalled();
+      expect(mock.claimRfq, fail).not.toHaveBeenCalled();
       expect(mock.transport, fail).not.toHaveBeenCalled();
     }
   });
@@ -214,7 +223,7 @@ describe("threadless company RFQ dispatch with recording-only transport", () => 
     await expect(dispatchPendingForEnquiry("enquiry")).resolves.toMatchObject({ attempted: 0, sent: 0, blocked: 1 });
     expect(mock.review).toHaveBeenCalledTimes(1);
     expect(mock.db.supplier.findFirst).toHaveBeenCalledTimes(3);
-    expect(mock.rawDb.$queryRaw).not.toHaveBeenCalled();
+    expect(mock.claimRfq).not.toHaveBeenCalled();
     expect(mock.transport).not.toHaveBeenCalled();
   });
 });
