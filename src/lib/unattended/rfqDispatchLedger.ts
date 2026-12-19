@@ -5,6 +5,7 @@ import { parseJson, stringifyJson } from "../json";
 import type { ProviderOutcome } from "../outbound/messages";
 import { isOutlookDailyQuotaRejection, OUTLOOK_DAILY_QUOTA_ERROR_PATTERN } from "../email/outlookSendError";
 import { sourcingNow } from "./clock";
+import { currentFrozenRoundProof } from "./roundShortlist";
 import { applyAcceptedCompanyAmendment } from "./company-amendment-snapshot";
 
 type Rfq = NonNullable<Awaited<ReturnType<typeof db.sourcingMessage.findFirst>>>;
@@ -34,8 +35,8 @@ function sourceLink(message: Rfq, status: string): Prisma.SourcingMessageWhereIn
   };
 }
 
-async function linkedTransaction<T>(run: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T | null> {
-  try { return await db.$transaction(run); }
+async function linkedTransaction<T>(run: (tx: Prisma.TransactionClient) => Promise<T>, timeout?: number): Promise<T | null> {
+  try { return await db.$transaction(run, timeout ? { timeout } : undefined); }
   catch (error) {
     if (error instanceof LinkedRfqChanged) return null;
     throw error;
@@ -48,6 +49,35 @@ export async function claimLinkedRfqDispatch(message: Rfq): Promise<string | nul
       !["QUEUED", "FAILED_SAFE"].includes(message.status)) return null;
   const token = randomUUID();
   return linkedTransaction(async (tx) => {
+    if (message.batchId && !(await currentFrozenRoundProof(tx, { ...message, batchId: message.batchId }, sourcingNow()))) {
+      const reason = "No supplier email was sent. The evidence for this consolidated RFQ is missing or no longer matches its exact supplier address and source specs. Refresh sourcing and rebuild the draft.";
+      if (await cancelExactLinkedDraft(tx, message, reason, stringifyJson({
+        ...parseJson<Record<string, unknown>>(message.decisionJson, {}), rfqRoundEvidenceHold: true,
+      })) && message.kind === "RFQ_INITIAL") {
+        const tenant = { organizationId: message.organizationId };
+        const cancelled = await tx.sourcingBatch.updateMany({
+          where: { ...tenant, id: message.batchId, status: { in: ["DRAFT","QUEUED"] }, sentAt: null },
+          data: { status: "CANCELLED" },
+        });
+        // Keep demand allocated if it was also quoted to another eligible recipient.
+        if (cancelled.count === 1) {
+          // Serialize release of demands shared by two concurrently cancelled batches.
+          const demandIds = await tx.$queryRaw<{id: string}[]>`SELECT d.id FROM "SourcingDemand" d
+            WHERE d."organizationId" = ${message.organizationId} AND d.status = 'BATCHED' AND EXISTS (
+              SELECT 1 FROM "SourcingBatchLineAllocation" a
+              JOIN "SourcingBatchLine" l ON l.id = a."batchLineId" AND l."organizationId" = a."organizationId"
+              WHERE a."demandId" = d.id AND a."organizationId" = d."organizationId" AND l."batchId" = ${message.batchId}
+            ) ORDER BY d.id FOR UPDATE`;
+          await tx.sourcingDemand.updateMany({
+            where: { ...tenant, id: { in: demandIds.map(d => d.id) }, status: "BATCHED", allocations: {
+              none: { ...tenant, batchLine: { ...tenant, batch: { ...tenant, status: { notIn: ["CANCELLED","CLOSED"] } } } },
+            } },
+            data: { status: "UNRESOLVED" },
+          });
+        }
+      }
+      return null;
+    }
     const changed = await tx.$queryRaw<{id:string}[]>`UPDATE "OutboundMessage"
       SET status = 'SENDING', attempts = attempts + 1, "claimToken" = ${token},
           "claimedAt" = now(), "leaseExpiresAt" = now() + interval '90 seconds', "updatedAt" = now()
@@ -62,7 +92,7 @@ export async function claimLinkedRfqDispatch(message: Rfq): Promise<string | nul
     });
     if (source.count !== 1) throw new LinkedRfqChanged();
     return token;
-  });
+  }, message.batchId ? 30000 : undefined);
 }
 
 type Accepted = { at:Date; providerMessageId:string | null; providerThreadId:string | null };
@@ -259,19 +289,22 @@ export async function requeueLinkedRfqAfterOwnerRetry(message: Rfq): Promise<boo
   })) ?? false;
 }
 
+/** Same ledger-to-sourcing lock order as claim. Never changes accepted or UNKNOWN rows. */
+async function cancelExactLinkedDraft(tx: Prisma.TransactionClient, message: Rfq, reason: string, decisionJson: string): Promise<boolean> {
+  const changed = await tx.$queryRaw<{id:string}[]>`UPDATE "OutboundMessage"
+    SET status = 'CANCELLED', "lastError" = ${reason}, "nextAttemptAt" = NULL, "updatedAt" = now()
+    WHERE ${ledgerLink(message)} AND status IN ('PENDING','FAILED_SAFE') RETURNING id`;
+  if (changed.length !== 1) return false;
+  const updated = await tx.sourcingMessage.updateMany({
+    where: sourceLink(message, message.status), data: { status: "CANCELLED", error: reason, decisionJson },
+  });
+  if (updated.count !== 1) throw new LinkedRfqChanged();
+  return true;
+}
+
 /** A preflight failure can cancel only the exact unclaimed draft. */
 export async function cancelLinkedRfqBeforeClaim(message: Rfq, reason: string, decisionJson = message.decisionJson): Promise<boolean> {
   if (!message.outboundMessageId || !isRfqDispatchKind(message.kind) ||
       !["QUEUED","FAILED_SAFE"].includes(message.status)) return false;
-  return (await linkedTransaction(async (tx)=>{
-    const changed = await tx.$queryRaw<{id:string}[]>`UPDATE "OutboundMessage"
-      SET status = 'CANCELLED', "lastError" = ${reason}, "nextAttemptAt" = NULL, "updatedAt" = now()
-      WHERE ${ledgerLink(message)} AND status IN ('PENDING','FAILED_SAFE') RETURNING id`;
-    if (changed.length !== 1) return false;
-    const updated = await tx.sourcingMessage.updateMany({
-      where:sourceLink(message,message.status),data:{status:"CANCELLED",error:reason,decisionJson},
-    });
-    if (updated.count !== 1) throw new LinkedRfqChanged();
-    return true;
-  })) ?? false;
+  return (await linkedTransaction(tx => cancelExactLinkedDraft(tx, message, reason, decisionJson))) ?? false;
 }
