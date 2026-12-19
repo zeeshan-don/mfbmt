@@ -1,3 +1,4 @@
+import { SUPPLIER_CLARIFICATION_TERMS, SUPPLIER_NEGOTIATION_TERMS } from "./commercialWording";
 import { db } from "../db";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
@@ -1136,7 +1137,7 @@ export async function queueClarificationsForEnquiry(enquiryId: string): Promise<
       "",
       linesText,
       "",
-      "Please confirm for each line above either your best delivered unit price in AED (with availability, lead time and validity date) or that you are unable to supply it. Please keep the line numbers and the reference in the subject.",
+      SUPPLIER_CLARIFICATION_TERMS,
       "",
       "Regards,",
       "Procurement",
@@ -1167,7 +1168,7 @@ export async function queueClarificationsForEnquiry(enquiryId: string): Promise<
 /**
  * Queue one negotiation email per participating supplier for a round. The
  * message never states an invented target price; it asks for the supplier's
- * best and final delivered price on the lines it quoted.
+ * best and final unit price on the lines it quoted.
  */
 export async function startNegotiationRound(
   enquiryId: string,
@@ -1289,12 +1290,12 @@ export async function startNegotiationRound(
       "",
       `Thank you for your quotation for RFQ ${enquiry.publicRef}.`,
       competing
-        ? "We have received comparable offers for some of the lines below and would like to give you the opportunity to confirm your best and final delivered price. Competitor identities and prices are confidential and are not disclosed."
-        : "Please review your quotation and confirm your best and final delivered price.",
+        ? "We have received comparable offers for some of the lines below and would like to give you the opportunity to confirm your best and final unit price. Competitor identities and prices are confidential and are not disclosed."
+        : "Please review your quotation and confirm your best and final unit price.",
       "",
       `Lines under review: ${quotedLineNos.join(", ")}`,
       "",
-      "For each line you still wish to supply, please confirm: your best delivered unit price in AED, quantity available, standard lead time, express option and cost per shipment, and offer validity date. If you cannot improve a line, please confirm your existing price. If you cannot supply a line, please mark it declined.",
+      SUPPLIER_NEGOTIATION_TERMS,
       "",
       "Please reply to this email and keep the reference in the subject.",
       "",

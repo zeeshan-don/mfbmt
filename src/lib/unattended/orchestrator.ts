@@ -1,3 +1,4 @@
+import { SUPPLIER_REMINDER_TERMS } from "./commercialWording";
 import { randomUUID } from "node:crypto";
 import { db, rawDb } from "../db";
 import { requireTenantId } from "../tenant";
@@ -250,7 +251,7 @@ export async function queueRemindersForEnquiry(enquiryId: string): Promise<numbe
     const body = [
       "Dear Supplier,",
       "",
-      `Our RFQ ${enquiry?.publicRef ?? ""} is still awaiting your quotation. Please reply with your best delivered unit price in AED for the requested lines, or advise any line you cannot supply.`,
+      `Our RFQ ${enquiry?.publicRef ?? ""} is still awaiting your quotation. ${SUPPLIER_REMINDER_TERMS}`,
       "",
       `Please keep the reference [ARGUS-RFQ:${thread.correlationToken}] in the subject.`,
       "",
