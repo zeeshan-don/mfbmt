@@ -557,7 +557,8 @@ async function gmailMessage(
   const accepted = await ingestAttachmentSet(attachments, attachmentFailures);
   const plainBody = bodyText(acc);
   const providerReceivedAt = verifiedMailboxReceiptTime("GMAIL", message.internalDate);
-  const receivedAt = providerReceivedAt ?? new Date();
+  const nativeDate = message.internalDate ? new Date(Number(message.internalDate)) : null;
+  const receivedAt = nativeDate && Number.isFinite(nativeDate.getTime()) ? nativeDate : new Date();
 
   // A reply from a known supplier is routed to the RFQ ingestion path first. If
   // it is not a supplier email, normal customer intake continues unchanged.
@@ -986,7 +987,8 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
   const bodyTextValue =
     isHtml ? htmlToText(message.body?.content ?? "") : (message.body?.content ?? "");
   const providerReceivedAt = verifiedMailboxReceiptTime("MICROSOFT365", message.receivedDateTime);
-  const receivedAt = providerReceivedAt ?? new Date();
+  const nativeDate = message.receivedDateTime ? new Date(message.receivedDateTime) : null;
+  const receivedAt = nativeDate && Number.isFinite(nativeDate.getTime()) ? nativeDate : new Date();
 
   const supplierReply = await ingestSupplierReply({
     provider: "MICROSOFT365",

@@ -103,7 +103,7 @@ describe("split mailbox sync", () => {
     expect(mocks.writeAudit).not.toHaveBeenCalled();
   });
 
-  it.each(["2025-10-10T02:00:00.0000000Z", undefined, "invalid"] as const)("propagates only a native Graph receipt time to the exact supplier reply (%s)", async receivedDateTime => {
+  it.each(["2025-10-10T02:00:00.0000000Z", "2099-10-10T02:00:00Z", undefined, "invalid"] as const)("propagates only a native Graph receipt time to the exact supplier reply (%s)", async receivedDateTime => {
     mocks.listMailboxConnections.mockResolvedValue([makeMailbox("PROCUREMENT", "CONNECTED")]);
     mocks.ingestSupplierReply.mockResolvedValue({ handled: true, duplicate: false });
     mocks.graphFetch.mockResolvedValueOnce(Response.json({ value: [{ id: "receipt-proof", internetMessageId: "<proof@fixture.example>",
@@ -113,6 +113,7 @@ describe("split mailbox sync", () => {
     expect((await syncEmailIntake({ trigger: "poll" })).ok).toBe(true);
     expect(mocks.ingestSupplierReply).toHaveBeenCalledWith(expect.objectContaining({
       externalMessageId: "<proof@fixture.example>", mailboxRole: "PROCUREMENT",
+      ...(receivedDateTime?.startsWith("2099") ? { receivedAt: new Date(receivedDateTime) } : {}),
       providerReceivedAt: receivedDateTime?.startsWith("2025") ? new Date("2025-10-10T02:00:00Z") : undefined,
     }));
   });
