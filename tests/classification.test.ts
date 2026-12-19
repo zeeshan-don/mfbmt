@@ -65,10 +65,10 @@ describe("message classification", () => {
     expect(result.confidence).toBeLessThan(0.7);
   });
 
-  it("treats an attachment without text as a possible RFQ needing review", () => {
+  it("retains an attachment without text as unclear for source review", () => {
     const result = ruleClassify({ ...base, channel: "EMAIL", hasAttachments: true, text: "" });
-    expect(result.classification).toBe("RFQ");
-    expect(result.confidence).toBeLessThanOrEqual(0.65);
+    expect(result.classification).toBe("UNCLEAR");
+    expect(result.isQuotationRequest).toBe(false);
   });
 
   it("treats a greeting with an attachment as a quotation request", () => {

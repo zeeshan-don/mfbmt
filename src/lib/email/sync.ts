@@ -15,7 +15,7 @@ import { ingestSupplierReply } from "../workflow/supplierReply";
 import { ingestCustomerAcceptanceReply } from "../orders/customerAcceptance";
 import { ingestCustomerCounterofferReply } from "../orders/customerCounteroffer";
 import { withMutex } from "../concurrency/mutex";
-import { downloadGraphAttachments, graphErrorDetail, graphFetch, graphMailboxProfile } from "./graph";
+import { downloadGraphAttachments, graphErrorDetail, graphFetch, graphInlineImageReferences, graphMailboxProfile } from "./graph";
 import { enqueueJob } from "../workflow/jobs";
 import { db } from "../db";
 import { captureProcurementEmail } from "../procurement/emailCapture";
@@ -914,8 +914,13 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
   const attachmentFailures: string[] = [];
   const attachments: Array<{ filename: string; buffer: Buffer }> = [];
 
-  if (message.hasAttachments && !exclusion.excluded) {
-    const downloaded = await downloadGraphAttachments(token, message.id);
+  const isHtml = message.body?.contentType?.toLowerCase() === "html";
+  // Graph hasAttachments deliberately excludes inline attachments.
+  const inline = isHtml && !exclusion.excluded ? graphInlineImageReferences(message.body?.content ?? "") : null;
+  if (inline?.limited) attachmentFailures.push("Not all referenced inline images could be checked within intake limits.");
+  if (inline?.malformed) attachmentFailures.push("An inline image reference in the email was not readable.");
+  if (!exclusion.excluded && (message.hasAttachments || inline?.contentIds.length)) {
+    const downloaded = await downloadGraphAttachments(token, message.id, inline?.contentIds);
     attachmentFailures.push(...downloaded.failures);
     for (const name of downloaded.unsupported) {
       attachmentFailures.push(`${name}: this attachment type is not supported.`);
@@ -926,7 +931,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
   const accepted = await ingestAttachmentSet(attachments, attachmentFailures);
 
   const bodyTextValue =
-    message.body?.contentType === "html" ? htmlToText(message.body.content ?? "") : (message.body?.content ?? "");
+    isHtml ? htmlToText(message.body?.content ?? "") : (message.body?.content ?? "");
   const receivedAt = message.receivedDateTime ? new Date(message.receivedDateTime) : new Date();
 
   const supplierReply = await ingestSupplierReply({
@@ -1068,11 +1073,11 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     fromName: message.from?.emailAddress?.name ?? null,
     subject: message.subject ?? null,
     body: bodyTextValue,
-    bodyHtml:
-      message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
+    bodyHtml: isHtml ? (message.body?.content ?? "").slice(0, 2 * 1024 * 1024) : null,
     receivedAt,
     conversationExternalId: message.conversationId ?? null,
     attachments: accepted,
+    attachmentFetchIncomplete: attachmentFailures.length > 0,
     headers: graphHeaders,
   });
 

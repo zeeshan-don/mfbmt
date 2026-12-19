@@ -6,6 +6,10 @@ import { classifyProcurementPacket } from "../src/lib/intake/procurementPacket";
 import { ingestInboundMessage, processInboundMessage, extractEnquiryById } from "../src/lib/workflow/enquiry";
 import { discoverEnquiryLines } from "../src/lib/unattended/discovery";
 import { db } from "../src/lib/db";
+import { rawDb } from "../src/lib/db-base";
+import { runWithTenant } from "../src/lib/tenant";
+import { JOB_TYPES } from "../src/lib/constants";
+import { runNextJob } from "../src/lib/workflow/process";
 import { env } from "../src/lib/env";
 
 const completeJson = vi.hoisted(() => vi.fn());
@@ -53,7 +57,7 @@ async function intake(customer: boolean, filename = "rfq-photo.png", mailBody = 
 describe("visual-only RFQ intake", () => {
   it("routes an explicitly requested schedule and not logos, reference files, or quoted history", () => {
     const photo = makeDocument("rfq-photo.png");
-    const logo = makeDocument("company-logo.png");
+    const logo = makeDocument("company-logo.png", 1, 1);
     const tiny = makeDocument("image001.png", 80, 40);
     const catalogue = makeDocument("catalogue.png");
     const email = { id: "test", subject: "RFQ", body };
@@ -85,7 +89,7 @@ describe("visual-only RFQ intake", () => {
     completeJson.mockImplementation(async (request) => {
       if (!request.images?.length) return {ok:false,error:"Use rules for email intent"};
       const quantity=mismatch && request.model==="second-test-reader" ? 48 : 46;
-      return {ok:true,data:{rowCountSeen:1,rows:[{
+      return {ok:true,providerModel:request.model,data:{rowCountSeen:1,rows:[{
         rowIndex:1,role:"REQUEST",description:"M12 x 50 Hex Bolt DIN 933 A2-70",
         rowText:"1 | M12 x 50 Hex Bolt DIN 933 A2-70 | " + quantity + " PCS",
         quantity, attributes:{unit:{value:"PCS",evidence:"PCS"}},unsure:false,
@@ -103,6 +107,50 @@ describe("visual-only RFQ intake", () => {
     expect(line.reviewStatus).toBe(mismatch ? "NEEDS_REVIEW" : "PENDING");
     expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:enquiryId}}})).toBe(0);
     expect(await db.outboundMessage.count()).toBe(0);
+  });
+
+  it("advances a verified visual request through the background queue without owner input", async () => {
+    env.AI_VISION_VERIFIER_MODEL = "second-test-reader";
+    completeJson.mockImplementation(async (request) => request.images?.length ? {
+      ok: true, providerModel: request.model, data: { rowCountSeen: 1, rows: [{
+        rowIndex: 1, role: "REQUEST", description: "M12 x 50 Hex Bolt DIN 933 A2-70",
+        rowText: "1 | M12 x 50 Hex Bolt DIN 933 A2-70 | 46 PCS",
+        quantity: 46, attributes: { unit: { value: "PCS", evidence: "PCS" } }, unsure: false,
+      }], unreadableParts: [], notes: null },
+    } : { ok: false, error: "Use rules for email intent" });
+
+    const key = randomUUID();
+    const organization = await rawDb.organization.create({ data: {
+      slug: "visual-worker-" + key, name: "Visual worker test", country: "AE",
+      timezone: "Asia/Dubai", defaultCurrency: "AED",
+    } });
+    const organizationId = organization.id;
+    await runWithTenant({ organizationId, source: "test" }, async () => {
+      const from = "buyer-" + key + "@example.invalid";
+      await db.contact.create({ data: { email: from, kind: "CUSTOMER" } });
+      const buffer = await sharp({ create: { width: 850, height: 500, channels: 3, background: "#fff" } }).png().toBuffer();
+      const inbound = {
+        channel: "EMAIL" as const, from, externalMessageId: key, subject: "RFQ",
+        body: "Hello, please quote your best price for the attached items.",
+        attachments: [{ filename: "attached-rfq-schedule.png", buffer }],
+      };
+      const first = await ingestInboundMessage(inbound);
+      for (const type of [JOB_TYPES.INGEST_MESSAGE, JOB_TYPES.EXTRACT_ENQUIRY]) {
+        expect(await runNextJob("visual-regression-worker", {
+          organizationId, types: [type],
+        })).toMatchObject({ outcome: "completed" });
+      }
+
+      const message = await db.message.findUniqueOrThrow({ where: { id: first.messageId } });
+      expect(message.enquiryId).toBeTruthy();
+      const enquiry = await db.enquiry.findUniqueOrThrow({ where: { id: message.enquiryId! } });
+      expect(enquiry).toMatchObject({ status: "READY", requiresReview: false });
+      expect(await db.enquiryItem.findMany({ where: { enquiryId: enquiry.id, retiredAt: null } }))
+        .toEqual([expect.objectContaining({ description: "M12 x 50 Hex Bolt DIN 933 A2-70", quantity: 46, reviewStatus: "PENDING" })]);
+      expect(visualCalls()).toHaveLength(2);
+      expect(await ingestInboundMessage(inbound)).toMatchObject({ duplicate: true, messageId: first.messageId });
+      expect(await db.outboundMessage.count()).toBe(0);
+    });
   });
 
   it("does not send first-time sender pixels to AI even on forced extraction", async () => {

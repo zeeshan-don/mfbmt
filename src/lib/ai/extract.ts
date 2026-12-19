@@ -94,6 +94,12 @@ export type VisionSourceRead = {
   page: number | null;
   complete: boolean;
   demandRowNumbers: number[]; explicitlyNonDemand?: boolean;
+  /** True only for a pixel-only prompt, not merely when OCR was unavailable. */
+  blind?: boolean;
+  /** Requested and actual identities are deliberately separate: a provider can route aliases. */
+  requestedModel?: string;
+  provider?: string;
+  providerModel?: string;
 };
 
 export type VisionReadingStatus = {
@@ -1189,7 +1195,7 @@ export function imageFingerprint(dataUrl: string): string {
   return createHash("sha256").update(dataUrl).digest("hex");
 }
 
-function extractionCacheKey(input: ExtractionInput, options: { industrial?: boolean; secondPass?: boolean; enquiryId?: string; visionVerificationModel?: string }): string {
+function extractionCacheKey(input: ExtractionInput, options: { industrial?: boolean; secondPass?: boolean; enquiryId?: string; visionVerificationModel?: string; blindVisionRead?: boolean }): string {
   return createHash("sha256")
     .update(
       JSON.stringify([
@@ -1197,6 +1203,7 @@ function extractionCacheKey(input: ExtractionInput, options: { industrial?: bool
         env.AI_MODEL,
         env.AI_VISION_MODEL,
         options.visionVerificationModel ?? null,
+        options.blindVisionRead === true, env.AI_PROVIDER, env.AI_BASE_URL,
         options.industrial ? "industrial" : "general",
         options.secondPass ? "second" : "first",
         options.enquiryId ?? null,
@@ -1436,7 +1443,7 @@ export function expandCombinedFasteners(items: ItemDraft[]): ItemDraft[] {
 
 export async function extractEnquiry(
   input: ExtractionInput,
-  options: { industrial?: boolean; strictUnits?: boolean; allowAi?: boolean; secondPass?: boolean; force?: boolean; enquiryId?: string; visionVerificationModel?: string } = {},
+  options: { industrial?: boolean; strictUnits?: boolean; allowAi?: boolean; secondPass?: boolean; force?: boolean; enquiryId?: string; visionVerificationModel?: string; blindVisionRead?: boolean } = {},
 ): Promise<ExtractionOutput> {
   const documents = input.documents;
   const deterministicContext = extractCustomerContext({
@@ -1518,6 +1525,7 @@ export async function extractEnquiry(
   // Page renders and photos go to the vision model. OCR text remains in the
   // prompt so the model can compare both readings.
   const verificationModel = options.visionVerificationModel?.trim();
+  const blindVision = options.blindVisionRead === true || Boolean(verificationModel);
   const visionModel = verificationModel || selectVisionModel();
   // Vision model selection is centralized in selectVisionModel(); see that module for
   // the exact Preview-only / production behavior.
@@ -1564,15 +1572,18 @@ export async function extractEnquiry(
         ? document?.text
         : document?.pages?.find((page) => page.page === reference.page)?.text;
       const where = `${reference.filename}${reference.page != null ? ` page ${reference.page}` : " image"}`;
+      // Snapshot before yielding: later pages may switch to a fallback model.
+      const requestedModel = activeModel;
+      const provider = env.AI_PROVIDER;
       const transcription = await Promise.race([timedOut, transcribeImageRows({
         images: [reference.image],
-        ocrText: verificationModel ? null : pageText,
-        unreadableHint,
-        sourceRef: where,
-        model: activeModel,
+        ocrText: blindVision ? null : pageText,
+        unreadableHint: blindVision ? null : unreadableHint,
+        sourceRef: blindVision ? null : where,
+        model: requestedModel,
         signal,
       })]);
-      return { reference, where, transcription, pageText };
+      return { reference, where, transcription, pageText, requestedModel, provider };
     };
 
     const readings: Awaited<ReturnType<typeof readPage>>[] = [];
@@ -1599,12 +1610,13 @@ export async function extractEnquiry(
     } finally {
       clearTimeout(timer);
     }
-    for (const { reference, where, transcription, pageText } of readings) {
+    for (const { reference, where, transcription, pageText, requestedModel, provider } of readings) {
       const sourceRead: VisionSourceRead = {
         filename: reference.filename, page: reference.page, complete: false, demandRowNumbers: [],
+        blind: blindVision, requestedModel, provider, providerModel: transcription.ok ? transcription.providerModel : undefined,
       };
       sourceReads.push(sourceRead);
-      if (!transcription.ok || transcription.rows.length === 0) {
+      if (!blindVision && (!transcription.ok || transcription.rows.length === 0)) {
         const recovered = parseOcrRequestTable(pageText ?? "", where);
         if (recovered.length > 0) {
           ocrItems.push(...finalizeItems(recovered, options));
@@ -1652,7 +1664,10 @@ export async function extractEnquiry(
       if (transcription.pageRole === "NON_DEMAND" && transcription.rows.length === 0 && !transcription.splitRetry) {
         sourceRead.explicitlyNonDemand = true;
       }
+      // Overlapping split crops cannot establish that two identical neighboring
+      // rows were one row. Preserve the recovery for review, not automatic proof.
       sourceRead.complete =
+        !transcription.splitRetry &&
         transcription.pageRole !== "UNCLEAR" &&
         (transcription.pageRole !== "NON_DEMAND" || sourceRead.explicitlyNonDemand === true) &&
         transcription.rowCountSeen !== null && transcription.rowCountSeen === transcription.rows.length &&
@@ -1691,7 +1706,7 @@ export async function extractEnquiry(
       environment: env.VERCEL_ENV || "local",
       provider: env.AI_PROVIDER,
       elapsedMs: Math.round(performance.now() - started),
-      includedOcrText: !verificationModel && documents.some((doc) => doc.images?.length && doc.text.trim().length > 0),
+      includedOcrText: !blindVision && readings.some(({pageText}) => Boolean(pageText?.trim())),
       includedStructuredTables: documents.some((doc) => (doc.tables?.length ?? 0) > 0),
       error: stopReason,
       dailyQuota: /per.?day|daily/i.test(stopReason ?? ""),
@@ -1723,7 +1738,12 @@ export async function extractEnquiry(
         ]
           .filter(Boolean)
           .join(" ") || null;
-      const dedupedItems = dedupeExtractedItems([...items, ...ocrItems, ...textItems]);
+      // Blind results must not silently gain rows from a failed image's OCR.
+      // In mixed packets, still retain deterministically parsed non-image documents.
+      const blindTextItems = blindVision ? textItems.filter(item => documents.every(doc =>
+        !doc.images?.length || !(item.sourceRef ?? "").startsWith(doc.filename),
+      )) : textItems;
+      const dedupedItems = dedupeExtractedItems([...items, ...ocrItems, ...blindTextItems]);
       const catalogOnly = catalogEntries.length > 0 && dedupedItems.length === 0;
       const requestText = documents.flatMap((doc) =>
         sourceBlocks(doc).filter((block) =>

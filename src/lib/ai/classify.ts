@@ -1,3 +1,4 @@
+import { currentMessageScope, decisiveCurrentIntent } from "./currentMessageIntent";
 import { env } from "../env";
 import { isStandaloneOwnerAlert } from "../email/ownerAlertFormat";
 import { z } from "zod";
@@ -97,7 +98,8 @@ export function isAutomatedOrMarketingEmail(input: {
  * personal contact into a business enquiry.
  */
 export function ruleClassify(input: ClassifyInput): ClassificationResult {
-  const raw = `${input.subject ?? ""}\n${input.text ?? ""}`.trim();
+  const scope = currentMessageScope(input.text, input.subject, input.channel);
+  const raw = `${scope.subject}\n${scope.body}`.trim();
   const text = raw.toLowerCase();
   const excluded = input.excludedCategory;
 
@@ -111,14 +113,12 @@ export function ruleClassify(input: ClassifyInput): ClassificationResult {
     };
   }
 
+  const decisive = decisiveCurrentIntent(input, scope);
+  if (decisive) return decisive;
   if (text.length === 0 && input.hasAttachments) {
-    return {
-      classification: "RFQ",
-      confidence: 0.6,
-      reason: "Attachment received without text. It may be a request for quotation.",
-      mentionsProducts: true,
-      isQuotationRequest: true,
-    };
+    return { classification: "UNCLEAR", confidence: 0.4,
+      reason: "An unread attachment might contain a request, but the sender did not state one.",
+      mentionsProducts: false, isQuotationRequest: false };
   }
 
   const personalScore = countMatches(text, PERSONAL_WORDS);
@@ -130,8 +130,8 @@ export function ruleClassify(input: ClassifyInput): ClassificationResult {
   const hasQuantity = /\b\d+\s*(pcs|pc|pieces?|nos?|units?|kg|m|sets?|box(es)?)\b/i.test(text);
 
   const marketing = isAutomatedOrMarketingEmail({
-    text: input.text,
-    subject: input.subject,
+    text: scope.body,
+    subject: scope.subject,
     from: input.from,
     headers: input.headers,
   });
@@ -156,7 +156,7 @@ export function ruleClassify(input: ClassifyInput): ClassificationResult {
     };
   }
 
-  if (supplierScore >= 2 && rfqScore === 0) {
+  if (supplierScore >= 2) {
     return {
       classification: "SUPPLIER",
       confidence: 0.8,
@@ -166,7 +166,7 @@ export function ruleClassify(input: ClassifyInput): ClassificationResult {
     };
   }
 
-  if (availabilityScore > 0 && rfqScore === 0 && !input.hasAttachments) {
+  if (availabilityScore > 0 && rfqScore === 0) {
     return {
       classification: "AVAILABILITY",
       confidence: 0.7,
@@ -176,26 +176,7 @@ export function ruleClassify(input: ClassifyInput): ClassificationResult {
     };
   }
 
-  // An attachment is usually the actual RFQ (price list, BOQ, enquiry sheet).
-  // Treat it as a quotation request unless the text is clearly personal,
-  // a supplier offer, an invoice/ledger or an availability question with no
-  // product context at all.
-  if (
-    input.hasAttachments &&
-    personalScore === 0 &&
-    supplierScore < 2 &&
-    businessScore === 0
-  ) {
-    return {
-      classification: "RFQ",
-      confidence: input.text.trim().length === 0 ? 0.6 : 0.65,
-      reason: "An attachment was received and looks like a quotation request.",
-      mentionsProducts: true,
-      isQuotationRequest: true,
-    };
-  }
-
-  if (rfqScore > 0 && (productScore > 0 || hasQuantity || hasSpec || input.hasAttachments)) {
+  if (input.channel !== "EMAIL" && rfqScore > 0 && (productScore > 0 || hasQuantity || hasSpec) && (!input.hasAttachments || hasQuantity || hasSpec)) {
     return {
       classification: "RFQ",
       confidence: hasQuantity && productScore > 0 ? 0.85 : 0.7,
@@ -222,16 +203,6 @@ export function ruleClassify(input: ClassifyInput): ClassificationResult {
       reason: "The customer is following up on an existing order, not requesting a quote.",
       mentionsProducts: false,
       isQuotationRequest: false,
-    };
-  }
-
-  if (productScore > 0 && hasQuantity && rfqScore > 0) {
-    return {
-      classification: "RFQ",
-      confidence: 0.7,
-      reason: "Products, quantities and a pricing request were mentioned.",
-      mentionsProducts: true,
-      isQuotationRequest: true,
     };
   }
 
@@ -303,11 +274,12 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
   const rule = ruleClassify(input);
   const excluded = input.excludedCategory;
 
-  const lowerText = `${input.subject ?? ""}\n${input.text ?? ""}`.toLowerCase();
+  const scope = currentMessageScope(input.text, input.subject, input.channel);
+  const lowerText = `${scope.subject}\n${scope.body}`.toLowerCase();
   const rfqScore = countMatches(lowerText, RFQ_WORDS);
   const marketing = isAutomatedOrMarketingEmail({
-    text: input.text,
-    subject: input.subject,
+    text: scope.body,
+    subject: scope.subject,
     from: input.from,
     headers: input.headers,
   });
@@ -331,7 +303,7 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
   // the AI model would otherwise relabel it as availability or unclear.
   if (!excluded || !["FAMILY", "PERSONAL", "OTHER"].includes(excluded)) {
     const { explicitPriceRequest } = await import("../pricing/customerPriceReply");
-    if (explicitPriceRequest(input.text ?? "") !== null) {
+    if (explicitPriceRequest(scope.body) !== null && !decisiveCurrentIntent(input, scope)) {
       return {
         result: {
           classification: "RFQ",
@@ -350,6 +322,10 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
   if (excluded === "FAMILY" || excluded === "PERSONAL" || excluded === "OTHER") {
     return { result: rule, source: "rule", needsReview: false };
   }
+
+  // No model disagreement can turn a clear current response into a new RFQ,
+  // nor block a clear current request. Preserve source-by-source review rules.
+  if (decisiveCurrentIntent(input, scope)) return { result: rule, source: "rule", needsReview: rule.classification === "UNCLEAR" };
 
   if (!aiStatus().configured || input.allowAi === false) {
     return {
@@ -379,12 +355,11 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
         "You classify inbound messages for an industrial building-materials trading company in the UAE. " +
         "Decide whether a message is a genuine customer request for quotation (RFQ). " +
         "A product mention alone is not an RFQ. Availability questions, invoices, order follow-ups, supplier offers, family/personal messages, greetings, thanks and unclear messages are NOT RFQs. " +
-        "Only classify RFQ when the sender is clearly asking for a price, quotation, offer or RFQ, or when an attachment contains a product list/BOQ. " +
-        "If the message includes an attachment, a short greeting or a line like 'I urgently need these items' is a quotation request; read the attachment instead of treating the greeting as personal. " +
+        "Only classify RFQ when the current sender asks for pricing or an offer. Do not infer unseen attachment contents. An attachment by itself or an earlier message is not evidence of a current request. " +
         "Reply with JSON only: {\"classification\": one of RFQ|AVAILABILITY|FOLLOW_UP|SUPPLIER|BUSINESS_OTHER|PERSONAL|UNCLEAR, \"reason\": short business explanation, \"confidence\": 0..1, \"mentionsProducts\": boolean, \"isQuotationRequest\": boolean, \"customerName\": string|null, \"customerPhone\": string|null, \"customerEmail\": string|null}. " +
         feedbackBlock +
         DATA_ONLY_RULE,
-      user: `<customer_message channel="${input.channel}" attachments="${input.hasAttachments}">\n${input.text.slice(0, 6000)}\n</customer_message>`,
+      user: `<customer_message channel="${input.channel}" attachments="${input.hasAttachments}">\n${JSON.stringify({ subject: scope.subject.slice(0, 300), body: scope.body.slice(0, 6000) })}\n</customer_message>`,
       maxTokens: 500,
     },
     AIClassificationResponseSchema,
@@ -416,20 +391,6 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
     result.isQuotationRequest = false;
   }
 
-  // An attached document is the request. A greeting must never let the model
-  // discard a spreadsheet or PDF before its contents are read.
-  if (
-    input.hasAttachments &&
-    rule.classification === "RFQ" &&
-    ["PERSONAL", "AVAILABILITY", "FOLLOW_UP", "UNCLEAR"].includes(result.classification)
-  ) {
-    result.classification = "RFQ";
-    result.confidence = Math.max(0.7, Math.min(result.confidence, 0.8));
-    result.reason = "An attachment was received, so this is treated as a quotation request.";
-    result.mentionsProducts = true;
-    result.isQuotationRequest = true;
-  }
-
   // Marketing/automated mail must never become an RFQ, even if the model says so.
   if (marketing && rfqScore === 0 && result.classification === "RFQ") {
     result.classification = "BUSINESS_OTHER";
@@ -441,14 +402,9 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
 
   // Safety: an RFQ must be consistent with the message actually asking for pricing.
   if (result.classification === "RFQ" && !result.isQuotationRequest) {
-    if (input.hasAttachments && rule.classification === "RFQ") {
-      result.isQuotationRequest = true;
-      result.confidence = Math.max(0.7, result.confidence);
-    } else {
-      result.classification = "UNCLEAR";
-      result.confidence = Math.min(result.confidence, 0.4);
-      result.reason = "The request is not clearly asking for a quotation.";
-    }
+    result.classification = "UNCLEAR";
+    result.confidence = Math.min(result.confidence, 0.4);
+    result.reason = "The request is not clearly asking for a quotation.";
   }
 
   // Only escalate disputed routing. An attachment supported by the intake rules
@@ -458,8 +414,8 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
       stage: "classification",
       system: "Independently classify only the provided subject and message. Do not infer the contents of an attachment. Return {classification: RFQ|AVAILABILITY|FOLLOW_UP|SUPPLIER|BUSINESS_OTHER|PERSONAL|UNCLEAR, evidence: exact source phrase}. Use UNCLEAR without evidence when the message is ambiguous.",
       user: JSON.stringify({
-        subject: (input.subject ?? "").slice(0, 300),
-        body: input.text.slice(0, 6_000),
+        subject: scope.subject.slice(0, 300),
+        body: scope.body.slice(0, 6_000),
         hasAttachment: input.hasAttachments,
       }),
       maxTokens: 1_000,
@@ -469,7 +425,7 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
     }));
     const excerpt = verdict.ok ? verdict.data.evidence : "";
     const evidence = excerpt.length >= 8 &&
-      [(input.subject ?? "").slice(0, 300), input.text.slice(0, 6_000)].some((part) => part.includes(excerpt));
+      [scope.subject.slice(0, 300), scope.body.slice(0, 6_000)].some((part) => part.includes(excerpt));
     if (!verdict.ok || !evidence || verdict.data.classification !== result.classification || result.classification === "UNCLEAR") {
       const reason = "Argus could not verify how to route this message. Review the original before starting automation.";
       return {
@@ -481,6 +437,11 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
     }
   }
 
+  if (result.classification === "RFQ" && rule.classification !== "RFQ") {
+    const reason = "The current sender did not supply verifiable quotation intent; an unread attachment is not proof.";
+    return { result:{ ...result, classification:"UNCLEAR", confidence:0.4, isQuotationRequest:false, reason },
+      source:"rule", governorHold:reason, needsReview:true };
+  }
   return {
     result,
     source: "ai",

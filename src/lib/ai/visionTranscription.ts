@@ -63,6 +63,8 @@ export type VisionRow = {
 };
 
 export type VisionTranscription = {
+  /** Identity explicitly reported by the provider for every accepted part. */
+  providerModel?: string;
   pageRole?: "DEMAND" | "NON_DEMAND" | "UNCLEAR";
   rows: VisionRow[];
   /** Rows the model returned that could not be validated at all. */
@@ -543,7 +545,9 @@ async function requestTranscription(
       images,
       // One JSON object per row is short; low effort keeps thought tokens from
       // consuming the output budget while still letting the model inspect layout.
-      reasoningEffort: "low",
+      // OpenAI-compatible endpoints may reject reasoning_effort on vision
+      // models without thinking support. Keep the hint on first-party OpenAI.
+      ...(/^https:\/\/api\.openai\.com(?:\/|$)/i.test(env.AI_BASE_URL) ? { reasoningEffort: "low" as const } : {}),
       timeoutMs: env.AI_VISION_TIMEOUT_MS,
       signal,
       jobType: "extraction.vision_transcription",
@@ -582,7 +586,7 @@ export async function transcribeImageRows(options: {
   attempts += 1;
   if (first.ok) {
     const normalized = normalizeTranscription(first.data, ocrText);
-    return { ok: true, ...normalized, attempts, splitRetry: false };
+    return { ok: true, ...normalized, providerModel: first.providerModel, attempts, splitRetry: false };
   }
 
   if ((first.truncated || first.invalidOutput) && !signal?.aborted && options.images.length === 1) {
@@ -617,6 +621,7 @@ export async function transcribeImageRows(options: {
           notes,
           attempts,
           splitRetry: true,
+          providerModel: top.providerModel && top.providerModel === bottom.providerModel ? top.providerModel : undefined,
         };
       }
       // A half that failed means the read is incomplete; report it rather than

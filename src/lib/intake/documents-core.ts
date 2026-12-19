@@ -1,3 +1,4 @@
+import { originalFrameCount } from "./sourceFrameCount";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -529,6 +530,7 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
           images: visionImages.length > 0 ? visionImages : undefined,
           imagePages: visionPages.length > 0 ? visionPages : undefined,
           metadata: {
+            declaredPageCount,
             skippedPages: declaredPageCount - pageCount + Math.max(0, pageCount - visionImages.length),
           },
         };
@@ -1086,6 +1088,7 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
   // Prefer the normalized copy: it is already oriented and re-encoded, which is
   // the most reliable input for the vision model across every raster format.
   // The second call preserves the long-standing fallback for byte-level images.
+  const frameCount = originalFrameCount(buffer, detection.format);
   const photo = visionModelAvailable() ? await toVisionImage(buffer, detection.mime) ??
     await toVisionImage(working, "image/png") : null;
   if (!ocrEnabled()) {
@@ -1097,7 +1100,7 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
       unreadable: true,
       images: photo ? [photo] : undefined,
       format: detection.format,
-      metadata: { width, height },
+      metadata: { width, height, frameCount },
     };
   }
 
@@ -1113,7 +1116,7 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
         unreadable: true,
         images: photo ? [photo] : undefined,
         format: detection.format,
-        metadata: { width, height, ocrConfidence: confidence },
+        metadata: { width, height, frameCount, ocrConfidence: confidence },
       };
     }
     const arabic = languages.includes("ara");
@@ -1129,7 +1132,7 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
       ocrUsed: true,
       images: photo ? [photo] : undefined,
       format: detection.format,
-      metadata: { width, height, ocrConfidence: confidence },
+      metadata: { width, height, frameCount, ocrConfidence: confidence },
     };
   } catch (error) {
     return {
@@ -1144,7 +1147,7 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
       unreadable: true,
       images: photo ? [photo] : undefined,
       format: detection.format,
-      metadata: { width, height },
+      metadata: { width, height, frameCount },
     };
   }
 }

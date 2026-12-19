@@ -1,0 +1,80 @@
+import { describe, it, expect } from "vitest";
+import { randomUUID } from "node:crypto";
+import { ingestInboundMessage,processInboundMessage,extractEnquiryById } from "../src/lib/workflow/enquiry";
+import { db } from "../src/lib/db";
+
+async function accept(body:string,attachmentFetchIncomplete=false,bodyHtml?:string) {
+  const key=randomUUID(),from=key+"@example.invalid";
+  await db.contact.create({data:{email:from,kind:"CUSTOMER"}});
+  const {messageId}=await ingestInboundMessage({channel:"EMAIL",externalMessageId:key,from,subject:"Request for quotation",body,bodyHtml,attachmentFetchIncomplete});
+  const p=await processInboundMessage(messageId);
+  expect(Boolean(p.enquiryId)).toBe(true);
+  return p.enquiryId!;
+}
+describe("body schedule through normal mail intake",()=>{
+  it("reads both records, including duplicate product names, without AI or owner edits",async()=>{
+    const body="Please quote the following items.\nDescription\nQuantity\nUnit\nM12 x 50 hex bolt DIN 933 A2-70\n40\nPCS\nM12 x 50 hex bolt DIN 933 A2-70\n4\nPack\nThanks";
+    const id=await accept(body);
+    const read=await extractEnquiryById(id,{skipAutoSourcing:true});
+    expect(read.items).toBe(2);
+    const items=await db.enquiryItem.findMany({where:{enquiryId:id,retiredAt:null},orderBy:{lineNo:"asc"}});
+    expect(items.map(i=>[i.quantity,i.unit])).toEqual([[40,"pcs"],[4,"pack"]]);
+    const enq=await db.enquiry.findUniqueOrThrow({where:{id}});
+    expect(JSON.parse(enq.extractedJson ?? "{}").procurement.bodyVerification.spans).toEqual([{from:5,to:7},{from:8,to:10}]);
+    const second=await extractEnquiryById(id,{skipAutoSourcing:true});
+    expect(second.items).toBe(2);
+    expect((await db.enquiryItem.findMany({where:{enquiryId:id},orderBy:{lineNo:"asc"}})).map(l=>l.id)).toEqual(items.map(l=>l.id));
+    expect(await db.outboundMessage.count()).toBe(0);
+  });
+  it("does not queue supplier work for a truncated table even if another row was clear",async()=>{
+    if(!await db.sourcingPolicy.findFirst()) await db.sourcingPolicy.create({data:{organizationId:"org_mfbmt",outreachEnabled:true}});
+    const id=await accept("Please quote the following items.\nDescription\nQuantity\nUnit\nM12 hex bolt DIN 933 A2-70\n40\nPCS\nM8 washer\n4\nThanks");
+    const result=await extractEnquiryById(id);
+    expect(result.requiresReview).toBe(true);
+    expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:id}}})).toBe(0);
+    expect(await db.outboundMessage.count()).toBe(0);
+  });
+  it("keeps missing provider sources held on forced reread and never queues sourcing",async()=>{
+    if(!await db.sourcingPolicy.findFirst()) await db.sourcingPolicy.create({data:{organizationId:"org_mfbmt",outreachEnabled:true}});
+    const id=await accept("Please quote the following items.\nDescription\nQuantity\nUnit\nM12 hex bolt DIN 933 A2-70\n40\nPCS",true);
+    const msg=await db.message.findUniqueOrThrow({where:{enquiryId:id}});
+    expect(JSON.parse(msg.rawMeta??"{}").attachmentFetchIncomplete).toBe(true);
+    const result=await extractEnquiryById(id,{forceDocumentProcessing:true});
+    expect(result.requiresReview).toBe(true);
+    expect((await db.enquiry.findUniqueOrThrow({where:{id}})).reviewReason).toMatch(/attachment/i);
+    expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:id}}})).toBe(0);
+    expect(await db.outboundMessage.count()).toBe(0);
+  });
+  it("traces an explicitly identified manufacturer's spare without requiring a category decision",async()=>{
+    const id=await accept("Please quote the following items.\nManufacturer\nPart number\nDescription\nQty\n\nAcme Works\nAX-2024-B\nBlue interconnect module\n4 EA");
+    const result=await extractEnquiryById(id,{skipAutoSourcing:true});
+    const row=await db.enquiryItem.findFirstOrThrow({where:{enquiryId:id}});
+    expect(row.brand).toBe("Acme Works");
+    const extraction=JSON.parse(row.extractedJson??"{}");
+    expect(extraction.otherSpecs.partNumber).toBe("AX-2024-B");
+    expect(extraction.procurementIssues).not.toContain("category_uncertain");
+    expect(result).toMatchObject({items:1,requiresReview:false});
+  });
+  it("checks native HTML data against the complete retained body before advancing it",async()=>{
+    const html="<p>Please quote the following items.</p><table><tr><th>Description</th><th>Quantity</th><th>Unit</th></tr><tr><td>M12 x 50 hex bolt DIN 933 A2-70</td><td>45</td><td>PCS</td></tr></table><p>Thanks</p>";
+    const id=await accept("",false,html);
+    await extractEnquiryById(id,{skipAutoSourcing:true});
+    const enq=await db.enquiry.findUniqueOrThrow({where:{id}});
+    expect(JSON.parse(enq.extractedJson??"{}").procurement.bodyVerification?.spans).toHaveLength(1);
+    const rows=await db.enquiryItem.findMany({where:{enquiryId:id}});
+    expect(rows).toHaveLength(1); expect(rows[0]).toMatchObject({quantity:45,unit:"pcs"});
+  });
+  it("retains a written unfamiliar unit without converting it or releasing supplier work",async()=>{
+    if(!await db.sourcingPolicy.findFirst()) await db.sourcingPolicy.create({data:{organizationId:"org_mfbmt",outreachEnabled:true}});
+    const body=["Please quote the following items.","PR","Code","Details","Additional details","Qty","Unit","Plant",
+      "20","4889","M12 hex bolt DIN 933 A2-70","Keep original labelled package","2","XUQ","541","", "Thanks and regards,"].join("\n");
+    const id=await accept(body);
+    const result=await extractEnquiryById(id);
+    expect(result).toEqual({items:1,requiresReview:true});
+    const row=await db.enquiryItem.findFirstOrThrow({where:{enquiryId:id}});
+    expect(row.unit).toBe("XUQ");
+    expect(JSON.parse(row.extractedJson??"{}").procurementIssues).toContain("unit_missing_or_invalid");
+    expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:id}}})).toBe(0);
+    expect(await db.outboundMessage.count()).toBe(0);
+  });
+});

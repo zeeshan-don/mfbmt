@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   withMutex: vi.fn(),
   graphFetch: vi.fn(),
   writeAudit: vi.fn(),
+  ingestInboundMessage: vi.fn(),
 }));
 
 vi.mock("../src/lib/email/mailboxes", () => ({
@@ -19,7 +20,22 @@ vi.mock("../src/lib/email/mailboxes", () => ({
 vi.mock("../src/lib/email/send", () => ({ activeEmailProvider: mocks.activeEmailProvider }));
 vi.mock("../src/lib/tenant", () => ({ requireTenantId: mocks.requireTenantId }));
 vi.mock("../src/lib/concurrency/mutex", () => ({ withMutex: mocks.withMutex }));
-vi.mock("../src/lib/email/graph", () => ({ graphFetch: mocks.graphFetch }));
+vi.mock("../src/lib/email/graph", async (original) => ({
+  ...await original<typeof import("../src/lib/email/graph")>(), graphFetch:mocks.graphFetch,
+}));
+vi.mock("../src/lib/workflow/enquiry", () => ({
+  isSenderExcluded: async () => ({excluded:false}),
+  ingestInboundMessage: mocks.ingestInboundMessage,
+}));
+vi.mock("../src/lib/workflow/supplierReply", () => ({
+  ingestSupplierReply: async () => ({handled:false}),
+}));
+vi.mock("../src/lib/orders/customerAcceptance", () => ({
+  ingestCustomerAcceptanceReply: async () => ({handled:false}),
+}));
+vi.mock("../src/lib/orders/customerCounteroffer", () => ({
+  ingestCustomerCounterofferReply: async () => ({handled:false}),
+}));
 vi.mock("../src/lib/audit", () => ({ writeAudit: mocks.writeAudit }));
 
 import { syncEmailIntake } from "../src/lib/email/sync";
@@ -83,6 +99,34 @@ describe("split mailbox sync", () => {
     }));
     expect(mocks.activeEmailProvider).not.toHaveBeenCalled();
     expect(mocks.writeAudit).not.toHaveBeenCalled();
+  });
+
+  it.each([false,true])("reads inline-only Outlook attachments and flags an incomplete CID set (%s)", async (missing) => {
+    const scan = "inline-scan@example.test";
+    const filename = "scan.png";
+    const contentBytes = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4HIASUVORK5CYII=";
+    const sales = makeMailbox("SALES", "CONNECTED");
+    mocks.listMailboxConnections.mockResolvedValue([sales]);
+    mocks.ingestInboundMessage.mockResolvedValue({messageId:"inline-message",ignored:false,duplicate:false});
+    mocks.graphFetch.mockResolvedValueOnce(Response.json({
+      value:[{id:"inline-message",from:{emailAddress:{address:"buyer@example.test"}},subject:"RFQ",
+        hasAttachments:false,body:{contentType:"HTML",content:'<p>Please quote.</p><img src="cid:' + scan + '">'}}],
+      "@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?token=new",
+    }));
+    const mockAttachmentFetch = vi.fn().mockResolvedValueOnce(Response.json({value:missing ? [] : [
+      {"@odata.type":"#microsoft.graph.fileAttachment",name:filename,isInline:true,contentType:"image/png",contentId:scan,contentBytes},
+    ]}));
+    vi.stubGlobal("fetch", mockAttachmentFetch);
+
+    const result = await syncEmailIntake({trigger:"poll"});
+
+    expect(result,result.detail).toMatchObject({ok:true,processed:1});
+    expect(mockAttachmentFetch).toHaveBeenCalledTimes(1);
+    expect(mockAttachmentFetch.mock.calls[0][0]).toMatch(/^https:\/\/graph\.microsoft\.com\/v1\.0\/me\/messages\/inline-message\/attachments\?/);
+    expect(mocks.ingestInboundMessage).toHaveBeenCalledWith(expect.objectContaining({
+      attachmentFetchIncomplete:missing,
+      attachments:missing ? [] : [expect.objectContaining({filename,buffer:Buffer.from(contentBytes,"base64")})],
+    }));
   });
 
   it.each(["poll", "push", "manual", "initial"] as const)(

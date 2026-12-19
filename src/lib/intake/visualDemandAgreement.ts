@@ -1,3 +1,4 @@
+import { visualCoverageIssue } from "./visualSourceCoverage";
 
 import type { ExtractionOutput, ItemDraft, SourceDocument } from "../ai/extract";
 import { procurementUnit } from "../catalog/procurementUnits";
@@ -10,15 +11,36 @@ export function completeVisualReadForDocuments(result: ExtractionOutput, documen
   if (result.source !== "ai" || !result.vision?.succeeded || !reads?.length ||
       result.extraction.unreadableParts.length || result.extraction.catalogEntries?.length) return false;
   // Prove all the designated images, not just one successful page in a packet.
-  if (!documents.length || new Set(documents.map((d) => d.filename)).size !== documents.length) return false;
+  if (!documents.length || documents.some(doc => visualCoverageIssue(doc) !== null) ||
+      new Set(documents.map(d => d.filename.normalize("NFC").trim().toLowerCase())).size !== documents.length) return false;
   const expected = documents.flatMap((doc) =>
     (doc.images ?? []).map((image, index) => ({ filename: doc.filename, page: doc.imagePages?.[index] ?? null, image })),
   );
   if (expected.length !== reads.length || expected.some(({image}) => !image)) return false;
   return expected.every(({filename,page}) => {
     const matching = reads.filter(read=>read.filename===filename && read.page===page);
-    return matching.length === 1 && matching[0].complete && (matching[0].demandRowNumbers.length > 0 || matching[0].explicitlyNonDemand === true);
+    return matching.length === 1 && matching[0].complete && matching[0].blind === true && (matching[0].demandRowNumbers.length > 0 || matching[0].explicitlyNonDemand === true);
   });
+}
+
+/** A shared model transcript is not proof of unrelated model fields. Bind
+ * every non-index token to the preserved description or to a literal quantity/unit. */
+function rowBindsDemand(text: string, description: string, quantity: number, unit: string, ref: string): boolean {
+  if (text.length >= 300 || !description || !Number.isFinite(quantity) || quantity <= 0) return false;
+  const offset = text.indexOf(description);
+  if (offset < 0 || text.indexOf(description, offset + description.length) >= 0) return false;
+  const index = ref.match(/ row ([1-9]\d*)$/)?.[1];
+  if (!index) return false;
+  const trimColumns = (s: string) => s.replace(/^[\s|]+|[\s|]+$/g, "");
+  let prefix = trimColumns(text.slice(0, offset)), suffix = trimColumns(text.slice(offset + description.length));
+  if (offset && !/[\s|]/.test(text[offset-1])) return false;
+  const tail = text[offset+description.length]; if (tail && !/[\s|]/.test(tail)) return false;
+  if (prefix === index || prefix === index + ".") prefix = "";
+  // Common forms: "No | Description | Qty | UOM", and "Qty UOM | Description".
+  if ((prefix && suffix) || (!prefix && !suffix)) return false;
+  const literal = (prefix || suffix).replace(/[\s|]+/g, " ").trim();
+  const demand = /^([1-9]\d{0,8}|0\.\d+|[1-9]\d{0,8}\.\d+) ([a-z][a-z0-9 .]{0,25})$/i.exec(literal);
+  return !!demand && Number(demand[1]) === quantity && procurementUnit(demand[2]) === unit;
 }
 
 export type ConfirmedImageLine = {
@@ -40,6 +62,13 @@ export function agreeOnVisualDemand(
   const secondModel = verifier.vision?.model?.trim().toLowerCase();
   if (!firstModel || !secondModel || firstModel === secondModel || verifier.vision?.includedOcrText ||
       !completeVisualReadForDocuments(primary, documents) || !completeVisualReadForDocuments(verifier, documents)) return null;
+  // Compare the model reported by each successful page call, not merely
+  // configured aliases or the last model active in a fallback batch.
+  for (const a of primary.vision!.sourceReads!) {
+    const b = verifier.vision!.sourceReads!.find(r => r.filename === a.filename && r.page === a.page);
+    const first = a.providerModel?.trim().toLowerCase(), second = b?.providerModel?.trim().toLowerCase();
+    if (!a.provider?.trim() || !b?.provider?.trim() || !first || !second || first === second) return null;
+  }
   const expected = new Set(primary.vision!.sourceReads!.flatMap((read) =>
     read.demandRowNumbers.map(n=> read.filename + (read.page === null ? " image" : " page " + read.page) + " row " + n),
   ));
@@ -67,7 +96,7 @@ export function agreeOnVisualDemand(
     const evidenceDescription = (line: ItemDraft) => wording(line.sourceEvidence?.originalDescription ?? line.description);
     if (!desc || desc !== wording(b.description) || desc !== evidenceDescription(a) || desc !== evidenceDescription(b) ||
         !unit || unit !== procurementUnit(b.unit) || !a.quantity || !Number.isFinite(a.quantity) ||
-        a.quantity < 0 || a.quantity !== b.quantity) return null;
+        a.quantity < 0 || a.quantity !== b.quantity || !rowBindsDemand(exactRow, desc, a.quantity, unit, ref)) return null;
     // Preserve only the mutually confirmed original wording. Do not copy model-only
     // structured specs; the caller normalizes from these values again.
     accepted.push({ description:desc, quantity:a.quantity, unit, sourceRef:ref, evidence:"independent_models", originalText:exactRow });

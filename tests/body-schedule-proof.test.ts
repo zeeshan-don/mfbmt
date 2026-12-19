@@ -1,0 +1,68 @@
+import { describe, it, expect } from "vitest";
+import { verifyBodySchedule } from "../src/lib/intake/bodyScheduleProof";
+import { readDemandTable } from "../src/lib/intake/procurementTable";
+
+const cells="Please quote the items below.\n\nText\n\nQuantity\n\nUnit\n\nM10 stainless washer\n\n1,250.00\n\nPcs\n\nThreaded rod 1 m\n\n3\n\nPack\n\nThanks & regards";
+const wrapped="Kindly quote the following:\nManufacturer\nPart number\nDescription\nQty\n\nDemo\nAX-9987\nIsolation valve DN50\nstainless steel\n2 EA\n\nBeta\n9AB-2\nRepair assembly\n1 kit\n\nPlease include the following in your response:\nPrice and delivery time.";
+describe("complete original email body schedules",()=>{
+  it("preserves every source line range, original packaging and repeated descriptions",()=>{
+    const p=verifyBodySchedule(cells.replace("Threaded rod 1 m","M10 stainless washer"));
+    expect(p.kind).toBe("verified");
+    if(p.kind!=="verified") throw Error("not verified");
+    const r=readDemandTable(p.table,true);
+    expect(r.rows.map(({description,quantity,unit})=>[description,quantity,unit])).toEqual([
+      ["M10 stainless washer",1250,"pcs"],["M10 stainless washer",3,"pack"],
+    ]);
+    expect(p.spans).toEqual([{from:9,to:13},{from:15,to:19}]);
+  });
+  it("keeps manufacturer, part and wrapped source cells in the same paragraph",()=>{
+    const p=verifyBodySchedule(wrapped);
+    expect(p.kind).toBe("verified");
+    if(p.kind!=="verified") throw Error("not verified");
+    expect(p.table.rows.map(r=>r.cells)).toEqual([
+      ["Demo","AX-9987","Isolation valve DN50 stainless steel","2 EA"],
+      ["Beta","9AB-2","Repair assembly","1 kit"],
+    ]);
+    expect(p.spans).toEqual([{from:7,to:11},{from:13,to:16}]);
+  });
+  it.each([
+    cells.replace("1,250.00","1-250"),
+    cells.replace("1,250.00","1,20"),cells.replace("Pack",""),
+    cells.replace("Thanks & regards","Damaged row without a quantity"),
+    cells+"\nP.S. Also need 24 pcs of gaskets",
+    cells+"\nDescription\nQuantity\nUnit\nOther item\n20\npcs",
+    cells.replace("Please quote","Do not quote"),cells.replace("Text","Forwarded message\n> Please quote\nText"),
+    wrapped.replace("stainless steel\n2 EA","stainless steel\n(unreadable)"),
+    wrapped.replace("AX-9987",""),
+  ])("holds the entire partial, extra or ambiguous schedule",sample=>{
+    expect(verifyBodySchedule(sample).kind).toBe("hold");
+  });
+  it("leaves unrelated correspondence to classification",()=>{
+    expect(verifyBodySchedule("Could you send your catalogue?").kind).toBe("absent");
+  });
+});
+
+
+describe("additional source columns and unknown UOMs",()=>{
+  const body="Please send your best offer for the items below.\nPR\nCode\nDetails\nAdditional details\nQty\nUnit\nPlant\n507\n455\nHVAC air filter\nStainless housing\n8\nPCS\n201\n508\n489\nServo drive\n\n4\nXUQ\n201\n\nThanks and best regards,";
+  it("preserves codes, empty optional cells and exact unknown unit without conversion",()=>{
+    const result=verifyBodySchedule(body);
+    if(result.kind!=="verified") throw Error("not verified");
+    expect(result.spans).toEqual([{from:9,to:15},{from:16,to:22}]);
+    expect(result.headersOriginal).toEqual(["PR","Code","Details","Additional details","Qty","Unit","Plant"]);
+    const read=readDemandTable(result.table,true);
+    expect(read.rows.map(r=>[r.description,r.quantity,r.unit])).toEqual([["HVAC air filter",8,"pcs"],["Servo drive",4,null]]);
+    expect(read.rows[1].fields.unit.value).toBe("XUQ");
+    expect(read.rows[0].otherFields?.["Additional details"]?.value).toBe("Stainless housing");
+    expect(read.rows[1].otherFields?.Code?.value).toBe("489");
+    expect(read.rows[1].issues).toContain("unit_missing_or_invalid");
+  });
+  it("does not shift a row to make an unknown or missing field fit",()=>{
+    expect(verifyBodySchedule(body.replace("Servo drive\n\n4","Servo drive\n4")).kind).toBe("hold");
+    expect(verifyBodySchedule(body.replace("\n4\nXUQ","\n4 or 5\nXUQ")).kind).toBe("hold");
+  });
+  it("marks the rest of the packet unresolved if more text follows a completed table",()=>{
+    const result=verifyBodySchedule(body.replace("Thanks and best regards,","Unclassified note outside table."));
+    expect(result.kind==="verified" && Boolean(result.unresolvedContext)).toBe(true);
+  });
+});

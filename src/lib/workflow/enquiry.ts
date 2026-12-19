@@ -14,6 +14,7 @@ import { verifyVisualDemand } from "../intake/visualDemandVerification";
 import { agreeOnVisualDemand, completeVisualReadForDocuments, type ConfirmedImageLine } from "../intake/visualDemandAgreement";
 import { emailCountProof } from "../intake/emailCountEvidence";
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
+import { verifyBodySchedule,verifyNativeBodySchedule } from "../intake/bodyScheduleProof";
 import { readDemandTable } from "../intake/procurementTable";
 import { procurementUnit } from "../catalog/procurementUnits";
 import { runSourcingForItem } from "../sourcing/engine";
@@ -61,6 +62,8 @@ export type IngestInput = {
   receivedAt?: Date;
   conversationExternalId?: string | null;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
+  /** The mail provider could not supply every advertised attachment. */
+  attachmentFetchIncomplete?: boolean;
   /** WhatsApp media that has not been downloaded yet. Resolved by the worker. */
   mediaRefs?: WhatsAppMediaRef[];
   whatsappPriceEligible?: boolean;
@@ -191,13 +194,24 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
 
   let bodyText = excluded ? "" : input.body.slice(0, 20_000);
   let bodyTablesJson: string | null = null;
+  let simpleBodyTable = false;
+  let bodyTruncated = !excluded && input.channel==="EMAIL" && (input.body.length>20_000 || (input.bodyHtml?.length ?? 0)>2*1024*1024);
   if (!excluded && input.bodyHtml) {
     // The plain-text part is often a flattened copy of the same table. Keep the
     // HTML tables separately so header-mapped quantities and part numbers reach
     // extraction instead of an ambiguous run of cells.
     const inbound = await parseInboundBody({ plain: bodyText, html: input.bodyHtml });
-    if (!bodyText.trim() && inbound.text) bodyText = inbound.text.slice(0, 20_000);
+    if (!bodyText.trim() && inbound.text) { bodyTruncated ||= inbound.text.length>20_000; bodyText = inbound.text.slice(0, 20_000); }
     if (inbound.tables.length > 0) bodyTablesJson = stringifyJson(inbound.tables);
+    // Only a single, unmerged, unquoted table with every original HTML row
+    // accounted for can be corroborated against the retained body cell-by-cell.
+    if (!bodyTruncated && inbound.tables.length===1 && input.channel==="EMAIL") {
+      const html=input.bodyHtml;
+      const actualRows=html.match(/<tr\b/gi)?.length ?? 0;
+      simpleBodyTable=(html.match(/<table\b/gi)?.length===1) &&
+        !/<blockquote\b|gmail_quote|yahoo_quoted|divRplyFwdMsg|\b(?:rowspan|colspan|hidden)\s*[=>]|display\s*:\s*none/i.test(html) &&
+        actualRows===inbound.tables[0].rows.length+1 && actualRows<500;
+    }
   }
 
   const message = await db.message.create({
@@ -221,6 +235,9 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
         channel: input.channel,
         excludedCategory: excluded ? (exclusion?.category ?? null) : null,
         emailHeaders: excluded ? null : (input.headers ?? null),
+        attachmentFetchIncomplete: !excluded && input.channel==="EMAIL" && input.attachmentFetchIncomplete===true ? true : undefined,
+        simpleBodyTable: !excluded && simpleBodyTable ? true : undefined,
+        bodyTruncated: !excluded && input.channel==="EMAIL" && bodyTruncated ? true : undefined,
         pendingMedia: excluded ? [] : (input.mediaRefs ?? []),
         whatsappPriceEligible: input.channel === "WHATSAPP" && !excluded && input.whatsappPriceEligible === true ? true : undefined,
         whatsappReplyToId: input.channel === "WHATSAPP" && !excluded ? input.whatsappReplyToId : undefined,
@@ -245,12 +262,14 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
   }
 
   const warnings: string[] = [];
+  let storageIncomplete = false;
   // Fail closed: a misconfigured storage driver must never write a file to
   // ephemeral disk and pretend it is saved.
   const organizationId = await requireTenantId();
   const readiness = storageReadiness();
   const hasIncomingFiles = (input.attachments?.length ?? 0) > 0 || (input.mediaRefs?.length ?? 0) > 0;
   if (hasIncomingFiles && !readiness.ok) {
+    storageIncomplete=true;
     warnings.push(`Files could not be stored: ${readiness.detail}`);
     await writeAudit({
       action: "storage.unavailable",
@@ -264,10 +283,20 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
     if (!readiness.ok) break;
     const check = assertAllowedUpload(file.buffer, file.filename, { allowUnsupported: true });
     if (!check.ok) {
+      storageIncomplete=true;
       warnings.push(`${file.filename}: ${check.error}`);
       continue;
     }
-    const stored = await saveAttachmentForOrganization(file.buffer, check.filename, organizationId);
+    let stored: Awaited<ReturnType<typeof saveAttachmentForOrganization>>;
+    try {
+      stored=await saveAttachmentForOrganization(file.buffer, check.filename, organizationId);
+    } catch {
+      // The Message is already durable. Do not strand it by throwing before
+      // its intake job is queued; treat missing bytes as an incomplete source.
+      storageIncomplete=true;
+      warnings.push("An attachment could not be stored.");
+      continue;
+    }
     try {
       await db.attachment.create({
         data: {
@@ -282,9 +311,13 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
         },
       });
     } catch {
-      warnings.push(`${file.filename} was already received with this message.`);
+      const duplicate = await db.attachment.findFirst({where:{messageId:message.id,sha256:stored.sha256,filename:check.filename}, select:{id:true}});
+      if (!duplicate) storageIncomplete=true;
+      warnings.push(duplicate ? "This attachment was already received with this message." : "An attachment could not be recorded.");
     }
   }
+
+  if (input.channel==="EMAIL" && storageIncomplete) await db.message.update({where:{id:message.id},data:{rawMeta:stringifyJson({...parseJson<Record<string,unknown>>(message.rawMeta,{}),attachmentFetchIncomplete:true})}});
 
   await enqueueJob({
     type: JOB_TYPES.INGEST_MESSAGE,
@@ -410,7 +443,7 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     return { outcome: "ignored_personal" };
   }
 
-  const replyMeta = parseJson<{ whatsappPriceEligible?: boolean; whatsappReplyToId?: string; emailHeaders?: Record<string, string> | null }>(message.rawMeta, {});
+  const replyMeta = parseJson<{attachmentFetchIncomplete?:boolean;bodyTruncated?:boolean; whatsappPriceEligible?: boolean; whatsappReplyToId?: string; emailHeaders?: Record<string, string> | null }>(message.rawMeta, {});
   if (message.channel === "WHATSAPP" && replyMeta.whatsappPriceEligible && replyMeta.whatsappReplyToId &&
       message.body && /^(?:yes(?:\s*[,!]?\s*please)?|please (?:send|prepare) (?:a |the )?(?:formal )?quot(?:ation|e))[.!]?$/i.test(message.body.trim())) {
     const { recordFormalQuotationRequest } = await import("../pricing/customerPriceReply");
@@ -443,7 +476,7 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     text: message.body ?? "",
     subject: message.subject,
     channel: message.channel,
-    hasAttachments: attachmentCount > 0,
+    hasAttachments: attachmentCount > 0 || (message.channel==="EMAIL" && replyMeta.attachmentFetchIncomplete===true),
     senderKind: contact?.kind,
     excludedCategory: null,
     organizationId: message.organizationId,
@@ -464,7 +497,7 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
 
   const cls = classification.result.classification;
   const uncertain = classification.result.confidence < 0.65 || cls === "UNCLEAR";
-  const attachmentTrouble = media.failures.length > 0;
+  const attachmentTrouble = media.failures.length > 0 || (message.channel==="EMAIL" && replyMeta.attachmentFetchIncomplete===true);
 
   const baseForReview = async (reason: string) =>
     db.enquiry.create({
@@ -517,7 +550,7 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
         requiresReview: cls === "UNCLEAR" || uncertain || attachmentTrouble || unknownSender,
         reviewReason:
           attachmentTrouble
-            ? "An attachment could not be downloaded from WhatsApp. Ask the customer to re-send it or upload it manually."
+            ? message.channel==="EMAIL" ? "The email provider did not supply the complete attachment set. Recover the missing source before sourcing." : "An attachment could not be downloaded from WhatsApp. Ask the customer to re-send it or upload it manually."
             : unknownSender
               ? "First message from an unknown sender: classified locally, not sent to an AI service. Confirm it is a quotation request."
               : cls === "UNCLEAR"
@@ -677,8 +710,74 @@ export async function extractEnquiryById(
   const email = { id: sourceMessage?.id ?? enquiry.id, body: enquiry.rawText, subject: sourceMessage?.subject };
   const recoveredSource = documents.some((doc) => doc.recoveredFromSaved === true || !doc.text && doc.unreadable);
   const packet = classifyProcurementPacket(documents, email);
-  const structured = extractProcurementRows(packet);
   const hasAttachments = enquiry.attachments.length > 0;
+  const sourceMeta = parseJson<{attachmentFetchIncomplete?:boolean;bodyTruncated?:boolean;simpleBodyTable?:boolean}>(sourceMessage?.rawMeta ?? "{}",{});
+  const sourceIncomplete = sourceMessage?.channel==="EMAIL" && (sourceMeta.attachmentFetchIncomplete===true || sourceMeta.bodyTruncated===true || (sourceMessage.body?.length ?? 0)>=20_000);
+  if (sourceIncomplete) packet.issues.push(sourceMeta.attachmentFetchIncomplete
+    ? "The email provider or storage layer did not supply the complete attachment set."
+    : "The retained email body may be truncated. The complete source is required.");
+  const storedBodyTables = parseJson<ExtractedTable[]>(sourceMessage?.bodyTablesJson ?? "[]", []);
+  // A vertical, flattened schedule is already machine-readable. Enumerate rows from
+  // the retained original, not the model output. Never interleave its rows with a
+  // competing attachment or silently ignore a malformed second row.
+  const flatBody = sourceMessage?.channel === "EMAIL" && sourceMessage.body === email.body
+    ? storedBodyTables.length ? verifyNativeBodySchedule(email.body,storedBodyTables,sourceMeta.simpleBodyTable===true) : verifyBodySchedule(email.body)
+    : {kind:"absent" as const};
+  let verifiedBody = false;
+  let knownBodyCustomer = false;
+  if (flatBody.kind === "hold") packet.issues.push(flatBody.reason);
+  if (flatBody.kind === "verified" && sourceMessage && !sourceMeta.bodyTruncated && (sourceMessage.body?.length ?? 0)<20_000) {
+    if (hasAttachments) packet.issues.push("Both an email table and attachments are present; their demand must be reconciled.");
+    if (flatBody.unresolvedContext) packet.issues.push(flatBody.unresolvedContext);
+    {
+      const parsed = readDemandTable(flatBody.table,true);
+      if (!parsed.recognized || parsed.issues.length || parsed.rows.length !== flatBody.spans.length ||
+          parsed.rows.some((r,i)=>r.rowNumber!==flatBody.spans[i].from || r.issues.some(issue=>issue!=="unit_missing_or_invalid") || (!r.unit && !/^[a-z]{1,10}$/i.test(String(r.fields.unit?.value ?? "").trim())) || !r.quantity)) {
+        packet.issues.push("The original email table could not be mapped completely.");
+      } else {
+        for (const [i,row] of parsed.rows.entries()) packet.rows.push({
+          ...row,sourceDocumentId:sourceMessage.id,filename:"Email body",
+          key:JSON.stringify([sourceMessage.id,"body-schedule",flatBody.spans[i].from,flatBody.spans[i].to]),
+        });
+        verifiedBody=true;
+        if (parsed.rows.some(r=>!r.unit)) packet.issues.push("The original body unit codes were retained; unfamiliar units require confirmation before sourcing.");
+        const customer = enquiry.contactId ? await db.contact.findUnique({where:{id:enquiry.contactId},select:{kind:true}}) : null;
+        knownBodyCustomer = customer?.kind==="CUSTOMER";
+        const role=packet.decisions.find(d=>d.sourceDocumentId===sourceMessage.id);
+        if(role) Object.assign(role,{role:"PROCUREMENT_DEMAND",decision:"EXTRACT_ROWS",confidence:1,
+          rationale:"Each requested body row, including its quantity and unit, maps to a unique span in the retained message."});
+        if (!knownBodyCustomer || sourceMessage.direction!=="INBOUND" || enquiry.classification!=="RFQ" ||
+          (enquiry.classificationConfidence ?? 0)<0.65 || /could not be downloaded/i.test(enquiry.reviewReason ?? "")) {
+          packet.issues.push("The source rows were read, but this sender or quotation request still needs confirmation.");
+        }
+      }
+    }
+  }
+  const bodyScheduleHeld = flatBody.kind!=="absent" && (!verifiedBody || packet.issues.length>0);
+  const structured = extractProcurementRows(packet);
+  if (verifiedBody) for (const item of structured.items) {
+    const row=item.procurementEvidence;
+    if (row.sourceDocumentId!==sourceMessage?.id) continue;
+    const maker=String(row.otherFields?.Manufacturer?.value ?? "").trim();
+    const part=String(row.fields.partNumber?.value ?? "").trim();
+    const namedMaker=Boolean(maker) && !/\b(?:unknown|tbc|tba|various|generic|unspecified|equivalent|any|or)\b|[|/]/i.test(maker);
+    if (namedMaker) { item.brand=maker; item.otherSpecs={...item.otherSpecs,manufacturer:maker}; }
+    if (/^(?:tbc|tba|to be (?:confirmed|advised)|unknown)$/i.test(maker) && part &&
+      item.rowReview?.flags.includes("category_uncertain")) {
+      item.procurementIssues=item.procurementIssues.map(f=>f==="category_uncertain"?"manufacturer_pending":f);
+      item.rowReview={...item.rowReview,flags:item.rowReview.flags.map(f=>f==="category_uncertain"?"manufacturer_pending":f),
+        reasons:[...item.rowReview.reasons.filter(f=>f!=="category_uncertain"),"The request supplies a part number but explicitly leaves its manufacturer to be confirmed."]};
+    }
+    // This only resolves an "unknown catalogue category" hold. A named maker and
+    // their verbatim part ID identify the item without guessing its category.
+    // Downstream missing specs, conflicts, source and commercial gates stay intact.
+    if (!maker || /\b(?:unknown|tbc|tba|various|generic|unspecified|equivalent|any|or)\b|[|/]/i.test(maker) ||
+      !/^(?=.{3,100}$)(?=.*\d)[a-z0-9][a-z0-9._/-]+$/i.test(part) || /^(?:0+|n\/?a|none|unknown|tbc|tba)$/i.test(part) ||
+      !item.rowReview?.flags.includes("category_uncertain")) continue;
+    item.procurementIssues=item.procurementIssues.filter(code=>code!=="category_uncertain");
+    const flags=item.rowReview.flags.filter(code=>code!=="category_uncertain");
+    item.rowReview=flags.length?{...item.rowReview,flags,reasons:item.rowReview.reasons.filter(code=>code!=="category_uncertain")}:undefined;
+  }
   if (hasAttachments && !packageResult) packet.issues.push("The document package could not be read.");
   let unreadableFiles = await db.attachment.count({
     where: { enquiryId: enquiry.id, OR: [
@@ -688,9 +787,9 @@ export async function extractEnquiryById(
   });
   // Only actual message-only purchase requests and email line-item tables take
   // the existing conversational path. Attachment correspondence supplies context.
-  const bodyTables = hasAttachments ? [] : parseJson<ExtractedTable[]>(sourceMessage?.bodyTablesJson ?? "[]", [])
+  const bodyTables = hasAttachments ? [] : storedBodyTables
     .filter((table) => readDemandTable(table, true).rows.length > 0);
-  const directMessage = !hasAttachments && (hasExplicitMessageDemand(email.body) || bodyTables.length > 0);
+  const directMessage = !hasAttachments && !verifiedBody && (hasExplicitMessageDemand(email.body) || bodyTables.length > 0);
   // Creating this enquiry does not make a first-time sender a trusted contact.
   const visualReviewDocuments = new Set(packet.visionReviewDocuments);
   const visualReviewOnly = visualReviewDocuments.size > 0;
@@ -716,7 +815,7 @@ export async function extractEnquiryById(
     ? await extractEnquiry({
         text: directMessage ? email.body : "", subject: null, documents: extractionDocuments,
         correspondenceOnly: !directMessage,
-      }, { industrial: industrialSpecs, strictUnits: true, enquiryId: enquiry.id, force: options.forceDocumentProcessing })
+      }, { industrial: industrialSpecs, strictUnits: true, enquiryId: enquiry.id, force: options.forceDocumentProcessing, blindVisionRead:visualReviewOnly })
     : null;
   if (!visualReviewOnly && legacy?.source === "ai" && limits.lowConfidenceSecondPass && !(env.VERCEL_ENV === "preview" && legacy.vision?.attempted)) {
     const missing = (items: ItemDraft[]) => items.reduce((sum, item) => sum + item.missingFields.length, 0);
@@ -751,11 +850,13 @@ export async function extractEnquiryById(
     acceptedLegacy.length > 0 && acceptedLegacy.length === legacy.items.length &&
     packet.issues.every(issue=>reviewIssues.has(issue)) && completeVisualReadForDocuments(legacy, verificationDocuments);
   if (fullVisualPacket && legacy) {
-    const proof = verifyVisualDemand(verificationDocuments, acceptedLegacy.map(item=>({
+    const proof = legacy.vision?.sourceReads?.length && legacy.vision.sourceReads.every(r=>r.blind===true) && verifyVisualDemand(verificationDocuments, acceptedLegacy.map(item=>({
       description:item.description,quantity:item.quantity,unit:item.unit,sourceRef:sourceReference(item),
     })));
-    if (proof.verified) verifiedVisual = { method:"independent_ocr", rows:proof.rows };
-    else {
+    if (proof && proof.verified) verifiedVisual = { method:"independent_ocr", rows:proof.rows };
+    else if (proof && !proof.verified && ["unsupported_source","unreliable_ocr","unstructured_ocr"].includes(proof.reason)) {
+      // Two models agreeing must not erase a contradictory original OCR row,
+      // an unmatched source row, duplicate candidate or failed printed count.
       const model = env.AI_VISION_VERIFIER_MODEL.trim();
       const firstModel = legacy.vision?.model?.trim().toLowerCase();
       if (model && firstModel && model.toLowerCase() !== firstModel) {
@@ -812,10 +913,10 @@ export async function extractEnquiryById(
   // Independently review ambiguous specs before the first persist/queue. The
   // reviewer can hold a line but does not rewrite customer requirements.
   const governor = await governExtraction({
-    enquiryId: enquiry.id, items: verifiedVisual ? [] : extraction.items,
+    enquiryId: enquiry.id, items: verifiedVisual || (verifiedBody && !knownBodyCustomer && env.AI_FOR_UNKNOWN_SENDERS!=="true") ? [] : extraction.items,
     sourceDocuments: extractionDocuments, body: directMessage ? email.body : "",
   });
-  const packetEvidence = { governor, visualVerification: verifiedVisual?.method ?? null,
+  const packetEvidence = { governor, bodyVerification:verifiedBody && flatBody.kind==="verified" ? {method:"original_body_cells",scope:"source_body_rows_only",headersOriginal:flatBody.headersOriginal,completeBody:!flatBody.unresolvedContext,spans:flatBody.spans} : null, visualVerification: verifiedVisual?.method ?? null,
     roles: [...packet.decisions, ...(packageResult?.summary.duplicates ?? []).flatMap((duplicate) => {
       const original = packet.decisions.find((entry) => entry.sourceDocumentId === duplicate.duplicateOf);
       return original ? [{ ...original, sourceDocumentId: duplicate.attachmentId, filename: duplicate.filename,
@@ -955,7 +1056,11 @@ export async function extractEnquiryById(
         }
         continue;
       }
-      const resolvedUnit = procurementUnit(item.unit);
+      const literalBodyUnit = verifiedBody && sourceRow?.procurementEvidence.sourceDocumentId===sourceMessage?.id
+        ? String(sourceRow?.procurementEvidence.fields.unit?.value ?? "").trim() : "";
+      // An unknown original code is a fact about the request, not permission
+      // to convert it. The unit parser and persisted issues keep this row held.
+      const resolvedUnit = procurementUnit(item.unit) ?? (/^[a-z]{1,10}$/i.test(literalBodyUnit) ? literalBodyUnit : null);
       const missingFields = procurementReadiness({
         description: item.description, quantity: item.quantity, unit: resolvedUnit,
         missingFields: stringifyJson(item.missingFields),
@@ -1029,12 +1134,12 @@ export async function extractEnquiryById(
     }
     // Retire superseded machine-generated candidates only after a complete
     // source reading. Preserve old records and their dependent audit history.
-    if (structured.items.length && !structured.verification.length) {
+    if (structured.items.length && !structured.verification.length && !sourceIncomplete && !bodyScheduleHeld) {
       const completePacket = unreadableFiles === 0 && !packet.issues.length;
       const excludedSources = packet.decisions.filter((role) => role.decision === "ENRICH_ONLY" || role.decision === "SKIP");
       const stale = existing.filter((line) => {
         if (line.retiredAt || retained.has(line.id) || !line.extractedJson || !(line.sourceKey || line.sourceRef)) return false;
-        if (line.specConfirmedAt || line.reviewStatus === "CONFIRMED" || line.approvedOfferId) return false;
+        if (line.specConfirmedAt || line.reviewStatus === "CONFIRMED" || line.approvedOfferId || verifiedBody && line.specSource !== "EXTRACTED") return false;
         const ref = line.sourceRef ?? "";
         return completePacket || /^Email (?:subject|body)(?:$|[ :])/i.test(ref) ||
           excludedSources.some(({ filename }) => ref === filename || ref.startsWith(`${filename} `));
@@ -1137,6 +1242,14 @@ export async function extractEnquiryById(
       reviewReason: requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
+          : sourceIncomplete ? (sourceMeta.attachmentFetchIncomplete
+            ? "An email attachment was not retrieved. Recover the missing source before sourcing."
+            : "The retained message may be truncated. Recover its complete body before sourcing.")
+          : bodyScheduleHeld && verifiedBody && flatBody.kind==="verified" ? [
+              "Argus read " + flatBody.spans.length + " original body rows.",
+              ...packet.issues,
+            ].join(" ")
+          : bodyScheduleHeld && flatBody.kind==="hold" ? flatBody.reason
           : requiresVisualReview
             ? !mayReadVisualCandidates
               ? "Argus did not send these images to AI because the sender is not a confirmed contact. Verify the sender before re-reading."
@@ -1148,6 +1261,12 @@ export async function extractEnquiryById(
                 recoveredFromSaved ? recoveredImageReviewReason : null,
                 `Argus could not verify ${governor.held} product ${governor.held === 1 ? "line" : "lines"} against the original. Open Products to see what was held.`,
               ].filter(Boolean).join(" ")
+          : verifiedBody && flatBody.kind==="verified" && !packet.issues.length && !structured.verification.length &&
+            (summary.needsClarification || summary.needsReview)
+            ? "Argus verified all " + flatBody.spans.length + " original body rows. " +
+              (structured.items.some(i=>i.procurementIssues.includes("manufacturer_pending"))
+                ? "A requested part has a manufacturer marked as pending; confirm it before supplier selection."
+                : "Some requested products still need specification or identity confirmation before sourcing.")
           : packet.issues.length || structured.verification.length
             ? "Some document roles or source mappings need review. Check the recorded procurement evidence."
           : recoveredFromSaved
@@ -1226,7 +1345,7 @@ export async function extractEnquiryById(
   let cappedItems = 0;
   const toSource: string[] = [];
   const checkedInline = new Set<string>();
-  const canAutoSource = !unattendedMode && !options.skipAutoSourcing && !visualReviewOnly && !autoSourcingBlocked && !packet.issues.length;
+  const canAutoSource = !unattendedMode && !options.skipAutoSourcing && !sourceIncomplete && !bodyScheduleHeld && !visualReviewOnly && !autoSourcingBlocked && !packet.issues.length;
   for (const stored of items) {
     let item = stored;
     // New lines are created as UNCHECKED, and the stock check normally runs
@@ -1269,7 +1388,7 @@ export async function extractEnquiryById(
     });
   }
 
-  if (unattendedMode && items.length > 0 && !options.skipAutoSourcing && !visualReviewOnly) {
+  if (unattendedMode && items.length > 0 && !options.skipAutoSourcing && !visualReviewOnly && !sourceIncomplete && !bodyScheduleHeld) {
     // Grouped unattended sourcing replaces the legacy per-line search/RFQ
     // pipeline. Persist one idempotent job for the normal worker entry point.
     const lineKey = sha256(items.map((item) => item.id).sort().join(",")).slice(0, 12);
@@ -1322,7 +1441,7 @@ export async function extractEnquiryById(
     });
   }
 
-  if ((sourceMessage?.channel === "WHATSAPP" || sourceMessage?.channel === "EMAIL") && enquiry.attachments.length === 0) {
+  if ((sourceMessage?.channel === "WHATSAPP" || sourceMessage?.channel === "EMAIL") && enquiry.attachments.length === 0 && !sourceIncomplete && !bodyScheduleHeld) {
     const { prepareCustomerPriceReply } = await import("../pricing/customerPriceReply");
     await prepareCustomerPriceReply(enquiry.id).catch(async () => {
       await writeAudit({ action: "whatsapp.price_reply_draft_failed", entityType: "Enquiry", entityId: enquiry.id, actorLabel: "system" });

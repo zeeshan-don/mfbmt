@@ -319,13 +319,25 @@ describe("two-stage photographed RFQ extraction", () => {
     expect(output.extraction.unreadableParts).toContain("catalog.pdf page 4: reading stopped before this page.");
   });
 
+  it("does not send the OpenAI reasoning hint to an OpenAI-compatible vision backend", async () => {
+    const previous = env.AI_BASE_URL;
+    env.AI_BASE_URL = "http://127.0.0.1:11439/v1";
+    completeJson.mockResolvedValue(transcript([row(1, "M10 hex nuts", 40)]));
+    try {
+      expect(await transcribeImageRows({ images: [IMAGE], model: "local-vision" })).toMatchObject({ ok: true });
+      expect(completeJson.mock.calls[0][0]).not.toHaveProperty("reasoningEffort");
+    } finally {
+      env.AI_BASE_URL = previous;
+    }
+  });
+
   it("uses the alternate Gemini model for failed and later pages only", async () => {
     const previous = { provider: env.AI_PROVIDER, url: env.AI_BASE_URL, model: env.AI_VISION_MODEL };
     env.AI_PROVIDER = "gemini";
     env.AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
     env.AI_VISION_MODEL = "primary-image-model";
     completeJson
-      .mockResolvedValueOnce(transcript([{ ...row(1, "M10 hex nuts", null), role: "CATALOG" }]))
+      .mockResolvedValueOnce({...transcript([{ ...row(1, "M10 hex nuts", null), role: "CATALOG" }]), providerModel:"primary-resolved"})
       .mockResolvedValueOnce({ ok: false, providerStatus: 503, error: "AI provider returned 503." })
       .mockResolvedValueOnce(transcript([]))
       .mockResolvedValueOnce(transcript([{ ...row(1, "M12 flat washers", null), role: "CATALOG" }]))
@@ -347,6 +359,10 @@ describe("two-stage photographed RFQ extraction", () => {
       ]);
       expect(output.extraction.unreadableParts).toEqual([]);
       expect(output.vision?.model).toBe("gemini-3-flash-preview");
+      expect(output.vision?.sourceReads?.map(r=>[r.page,r.requestedModel,r.providerModel])).toEqual([
+        [1,"primary-image-model","primary-resolved"], [2,"gemini-3-flash-preview",undefined],
+        [3,"primary-image-model",undefined], [4,"gemini-3-flash-preview",undefined],
+      ]);
     } finally {
       env.AI_PROVIDER = previous.provider;
       env.AI_BASE_URL = previous.url;

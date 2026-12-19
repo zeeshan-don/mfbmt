@@ -1,3 +1,4 @@
+import { visualCoverageIssue } from "./visualSourceCoverage";
 import { finalizeItems, parseLineItems, type ExtractionOutput, type ItemDraft, type SourceDocument } from "../ai/extract";
 import { attachRowEvidence } from "../ai/rowEvidence";
 import { extractCustomerContext, extractResponseDeadline, hasProductEvidence, parseStatedDate, normalizeDescriptionForComparison } from "../ai/segmentation";
@@ -47,7 +48,7 @@ const normative = /\b(?:shall|must comply|applicable standards|table of contents
 const orderContext = /\b(?:material take[ -]?off|bill of quantit(?:y|ies)|purchase order|rfq (?:schedule|line items)|procurement schedule|material requisition|mto|boq)\b/i;
 const sample = /(?:^|[\s(])(?:sample|example|illustrative|template|catalogue|catalog)\b/i;
 
-const decorativeImageName = /\b(?:logos?|signatures?|banners?|icons?|avatars?|trackers?|spacers?)\b/i;
+
 const visualReferenceName = /\b(?:brochures?|catalog(?:ue)?s?|data ?sheets?|technical specifications?|company profiles?)\b/i;
 const visualScheduleName = /\b(?:rfq|boq|mto|(?:material|purchase) requisition|line items?|(?:requested )?(?:items?|products?|parts?|materials?) (?:list|schedule)|bill of (?:materials|quantit(?:y|ies))|(?:quote|procurement) schedule)\b/i;
 const quoteRequest = /\b(?:request for (?:a )?quot(?:ation|e)|(?:please|kindly|pls|(?:can|could|would) you)\s+(?:please\s+)?(?:quote|price|(?:send|provide|submit|share|offer)(?:\s+(?:me|us|your|a|the|best|competitive)){0,5}\s+(?:price|pricing|quote|quotation|offer)))\b/i;
@@ -58,8 +59,10 @@ const demandMention = /\b(?:bom|boq|mto|(?:items?|products?|parts?|materials?) (
 const readableName = (filename: string) => filename.replace(/\.[a-z0-9]{1,8}$/i, "").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[^a-z0-9]+/gi, " ").trim();
 
 function isDecorativeImage(document: SourceDocument): boolean {
-  return document.kind === "image" && (document.metadata?.inline === true || document.metadata?.isInline === true ||
-    decorativeImageName.test(readableName(document.filename)));
+  // Inline placement and filenames cannot distinguish a quote screenshot from a logo.
+  // A decoded single pixel cannot contain a readable product schedule.
+  return document.kind === "image" && document.metadata?.frameCount === 1 &&
+    document.metadata.width === 1 && document.metadata.height === 1 && !document.text.trim();
 }
 
 const completedTransaction = /\b(?:tax invoice|commercial invoice|delivery order|delivery note|packing list|goods received note|signed delivery|payment receipt)\b/i;
@@ -119,7 +122,7 @@ export function classifyProcurementPacket(
       if (outcome === "REVIEW") issues.push(`${document.filename}: ${rationale}`);
     };
     if (isDecorativeImage(document)) {
-      decision("CORRESPONDENCE", 0.95, "The attachment is an inline image or looks like a logo, signature, or other email decoration.", "SKIP");
+      decision("CORRESPONDENCE", 0.95, "The decoded single-pixel image contains no product schedule.", "SKIP");
       continue;
     }
     const preamble = document.text.slice(0, 14000);
@@ -171,6 +174,12 @@ export function classifyProcurementPacket(
         /^\s*\d+(?:[.,]\d+)?\s+(?:pcs?|each|nos|ea|sets?|kg|lot)\b/i.test(line) && hasProductEvidence(line));
     if (document.kind !== "excel" && ((directlyRequested && flattenedSchedule) || (explicitLines && !forwarded)) && !sample.test(preamble.slice(0, 450))) {
       demandDocuments.push(document);
+      if (document.kind === "image") {
+        visionReviewDocuments.push(document);
+        issues.push(visualDemandIssue(document.filename));
+        const coverage = visualCoverageIssue(document);
+        if (coverage) issues.push(document.filename + ": " + coverage);
+      }
       decision("PROCUREMENT_DEMAND", 0.85, "A demand schedule or explicitly quantified product line supports a document demand reading.", "READ_DEMAND");
       continue;
     }
@@ -192,6 +201,8 @@ export function classifyProcurementPacket(
         visionReviewDocuments.push(document);
         decision("UNKNOWN", 0.55, "The quote request points to an image or scan that may contain the product list. Read the image and verify the products and quantities before sourcing.", "READ_DEMAND");
         issues.push(visualDemandIssue(document.filename));
+        const coverage = visualCoverageIssue(document);
+        if (coverage) issues.push(document.filename + ": " + coverage);
         continue;
       }
     }

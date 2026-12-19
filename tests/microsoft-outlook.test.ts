@@ -12,7 +12,7 @@ import {
   verifyMicrosoftOAuthState,
 } from "../src/lib/email/oauth";
 import { initialGraphDeltaUrl } from "../src/lib/email/sync";
-import { downloadGraphAttachments, graphRetryDelayMs } from "../src/lib/email/graph";
+import { downloadGraphAttachments, graphInlineImageReferences, graphRetryDelayMs } from "../src/lib/email/graph";
 import { graphClientState, groupGraphNotifications } from "../src/lib/email/routing";
 
 const STATE_INPUT = { organizationId: "org_one", userId: "user_one", intent: "read" as const };
@@ -254,6 +254,61 @@ describe("Microsoft Graph attachments", () => {
     expect(result.unsupported).toHaveLength(1);
     expect(result.skippedInline).toBe(1);
     expect(result.failures).toEqual([]);
+  });
+
+  it("reads only authored CID image sources, never remote or quoted sources", () => {
+    const html = [
+      '<!-- <img src="cid:comment"> -->',
+      '<div alt="<img src=cid:wrong>"><img src="https://external.invalid/logo.png"></div>',
+      '<img alt="src=cid:not-src" data-src="cid:lazy" SRC="CID:actual%40example.test">',
+      "<img src='cid:actual@example.test'>",
+      '<img src="cid:%broken">',
+      '<div id="divRplyFwdMsg"></div><img src="cid:quoted">',
+    ].join("");
+    expect(graphInlineImageReferences(html)).toEqual({
+      contentIds:["actual@example.test"], limited:false, malformed:true,
+    });
+  });
+
+  it("resolves only the exact referenced Graph Content-ID and reports missing and unsupported references", async () => {
+    const file = (name:string, contentId:string, contentType="image/png") => ({
+      "@odata.type":"#microsoft.graph.fileAttachment", name, contentId, contentType,
+      isInline:true, contentBytes:"AQID",
+    });
+    const fetchMock = vi.fn(async () => Response.json({value:[
+      file("different-name.png", "<wanted@example.test>"),
+      file("wanted@example.test.png", "other@example.test"),
+      file("attachment.txt", "nonimage@example.test", "text/plain"),
+    ]}));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await downloadGraphAttachments("synthetic-token","inline-message",
+      ["wanted@example.test","nonimage@example.test","absent@example.test"]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.attachments.map((file) => file.filename)).toEqual(["different-name.png"]);
+    expect(result.skippedInline).toBe(1);
+    expect(result.unsupported).toEqual(["attachment.txt"]);
+    expect(result.failures).toEqual([expect.stringMatching(/1 referenced inline image.*missing/i)]);
+  });
+
+  it("rejects a duplicate Content-ID across pages rather than choosing one", async () => {
+    const item = {name:"same.png", contentId:"duplicate", contentType:"image/png", isInline:true, contentBytes:"AAEC"};
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({value:[item],"@odata.nextLink":"https://graph.microsoft.com/more"}))
+      .mockResolvedValueOnce(Response.json({value:[{...item,contentBytes:"AQID"}]}));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await downloadGraphAttachments("synthetic-token","inline-duplicate",["duplicate"]);
+    expect(result.attachments).toHaveLength(0);
+    expect(result.failures).toEqual([expect.stringMatching(/more than one attachment/i)]);
+  });
+
+  it("never follows a non-Graph attachment continuation", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({
+      value: [], "@odata.nextLink": "https://external.invalid/attachments",
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await downloadGraphAttachments("synthetic-token","inline-cursor",["absent"]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.failures).toEqual([expect.stringMatching(/untrusted continuation/i),expect.stringMatching(/missing/i)]);
   });
 
   it("retries a throttled attachment list and respects Retry-After", async () => {

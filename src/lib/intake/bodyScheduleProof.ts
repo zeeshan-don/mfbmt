@@ -1,0 +1,186 @@
+import type { ExtractedTable } from "./documents-core";
+import { procurementQuantity, procurementUnit } from "../catalog/procurementUnits";
+
+type SourceLine = { n: number; s: string };
+type Result = {kind:"absent"} | {kind:"hold"; reason:string} |
+  {kind:"verified"; headersOriginal?:string[]; unresolvedContext?:string; table:ExtractedTable; spans:Array<{from:number;to:number}>};
+
+const lower = (s:string) => s.toLowerCase().replace(/[.:]$/,"").trim();
+const descHeader = /^(?:text|description|item description|material description|particulars|product description)$/;
+const qtyHeader = /^(?:qty|quantity|required qty|requested quantity)$/;
+const uomHeader = /^(?:unit|units|uom|unit of measure)$/;
+const makerHeader = /^(?:manufacturer|maker|brand)$/;
+const partHeader = /^(?:part (?:number|no)|part #|manufacturer part number)$/;
+const request = /\b(?:please|kindly|pls|request(?:ing)?|can you|could you|we (?:need|require))\b[\s\S]{0,110}?\b(?:quot(?:e|ation)|pric(?:e|ing)|offer|below|following)\b|\brequest for quotation\b/i;
+const history = /^(?:>|from:\s|on .{1,220} wrote:|[-_ ]{2,}(?:original|forwarded) message)|\b(?:do not (?:quote|supply)|not (?:an? )?(?:RFQ|quote request)|sample only|example only|for (?:your )?reference only|cancel(?:led|ed)|please disregard)\b/im;
+const footer = /^(?:thank(?:s|\s+you)\b(?:\s*(?:and|[&,\-/])\s*(?:best\s+)?regards?)?[\s!.,:*]*$|(?:kind|best|warm)?\s*regards[\s!.,:*]*$|(?:kindly|please)\s+(?:provide|include|mention|confirm|state)\s+(?:the\s+)?following\s+in\s+your\s+(?:offer|response|proposal|quot(?:e|ation))\s*[:.]?\s*$)/i;
+const extra = /(?:\b(?:also (?:quote|include|supply|require)|additional items?|add another|instead of|replace with|optional items?|as an alternative|except (?:for|line)|exclude (?:item|line)|not required)\b|\b(?:plus|and)\s+\d+\s*(?:pcs?|pieces?|sets?|units?|kg)\b)/i;
+const qtyText = /^([1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?|(?:0|[1-9]\d*)(?:\.\d+)?)(?:\s+([a-z][a-z.]{0,14}))?$/i;
+const product = (s:string) => s.length >= 2 && s.length <= 600 && /\p{L}/u.test(s) &&
+  !qtyText.test(s) && !procurementUnit(s) && !footer.test(s) && !extra.test(s) && !/^(?:note|total|subtotal|remarks?|continued)\b/i.test(s);
+
+/** Recognizes complete vertical (one cell per line) schedules in the authored body.
+ * A supported header commits us to accounting for the entire block: no skipping bad
+ * rows or re-synchronizing partway through a row. No catalogue of particular buyers,
+ * part numbers or prices. No inference of units, quantities or missing cells.
+ */
+export function verifyBodySchedule(body:string): Result {
+  const entries:SourceLine[] = body.split(/\r?\n/).flatMap((s,i)=>s.trim() ? [{n:i+1,s:s.trim()}] : []);
+  const h = entries.map(x=>lower(x.s));
+  const layouts = h.flatMap((v,i) => descHeader.test(v) && qtyHeader.test(h[i+1]??"") && uomHeader.test(h[i+2]??"")
+    ? [{i,count:3,kind:"separate" as const}]
+    : makerHeader.test(v) && partHeader.test(h[i+1]??"") && descHeader.test(h[i+2]??"") && qtyHeader.test(h[i+3]??"")
+      ? [{i,count:4,kind:"inline" as const}] : [] as Array<{i:number;count:number;kind:"inline"|"separate"}>);
+  const columnLabel=(s:string) => descHeader.test(s) || qtyHeader.test(s) || uomHeader.test(s) || makerHeader.test(s) || partHeader.test(s) || /^(?:sku|s[. /]?no|item(?: code| no| number)?|description of goods|details?|product|material|location|site|remarks?)$/.test(s);
+  if (!layouts.length) {
+    const full=checkColumnSchedule(body);
+    if(full.kind!=="absent")return full;
+    const headerWithQty=h.some((v,i)=>qtyHeader.test(v) && h.slice(Math.max(0,i-4),i+5).filter(columnLabel).length>=3);
+    return headerWithQty ? {kind:"hold",reason:"A body table is present, but its columns could not all be mapped."} : {kind:"absent"};
+  }
+  const hold = (reason:string):Result => ({kind:"hold",reason});
+  if (body.length > 150000 || entries.length>3500 || layouts.length!==1 || history.test(body) || extra.test(body))
+    return hold("The original message contains a second, quoted, conditional or oversized schedule.");
+  const {i,count,kind} = layouts[0];
+  if (i>0 && columnLabel(h[i-1]) || columnLabel(h[i+count] ?? "")) return hold("The original header has more columns than the verified layout.");
+  const pre=entries.slice(0,i);
+  if (!request.test(pre.map(e=>e.s).join("\n")) || pre.some(e=>qtyText.test(e.s) || /\d+\s*(?:pcs?|pieces?|sets?|units?|kg)\b/i.test(e.s)))
+    return hold("The current request or scope outside the table is unclear.");
+  const tail = entries.slice(i+count);
+  const stop = tail.findIndex(e=>footer.test(e.s));
+  const data = stop<0 ? tail : tail.slice(0,stop);
+  const suffix = stop<0 ? [] : tail.slice(stop+1);
+  if (suffix.some(e=>qtyText.test(e.s) || /\b\d+(?:[.,]\d+)?\s*(?:pcs?|pieces?|sets?|kits?|units?|kg|packs?|nos)\b/i.test(e.s) || qtyHeader.test(lower(e.s)) || descHeader.test(lower(e.s))))
+    return hold("A possible requested quantity appears after the table.");
+  if (!data.length || data.length>2500) return hold("The body schedule is empty or too large.");
+  const rows:ExtractedTable["rows"] = [], spans:Array<{from:number;to:number}> = [];
+  for (let n=0; n<data.length;) {
+    const first=data[n];
+    if(kind==="separate") {
+      if(n+2>=data.length || !product(first.s) || !qtyText.test(data[n+1].s) || qtyText.exec(data[n+1].s)?.[2] ||
+        procurementQuantity(data[n+1].s).quantity==null || !procurementUnit(data[n+2].s))
+        return hold("A description, quantity or unit is missing or ambiguous in the original body table.");
+      rows.push({rowNumber:first.n,cells:[first.s,data[n+1].s,data[n+2].s]});
+      spans.push({from:first.n,to:data[n+2].n}); n+=3;
+    } else {
+      const part=data[n+1];
+      if(!part || part.n!==first.n+1 || !/^[\p{L}0-9][\p{L}0-9 &./()-]{0,70}$/u.test(first.s) ||
+        !/^[a-z0-9][a-z0-9._/-]{0,99}$/i.test(part.s) || !/\d/.test(part.s))
+        return hold("A manufacturer or part number could not be mapped to its original row.");
+      let q=n+2;
+      // Wrapped descriptions are only accepted within a single physical paragraph.
+      // A blank between fields is a row boundary for this inline-quantity layout.
+      while(q<data.length && q-n<=9 && !qtyText.test(data[q].s) &&
+        data[q].n===data[q-1].n+1 && product(data[q].s)) q++;
+      const end=data[q];
+      if(q===n+2 || !end || end.n!==data[q-1].n+1 || !qtyText.exec(end.s)?.[2] ||
+        !procurementQuantity(end.s).unit || procurementQuantity(end.s).quantity==null ||
+        q+1<data.length && data[q+1].n===end.n+1)
+        return hold("Wrapped descriptions and quantity boundaries could not be verified.");
+      rows.push({rowNumber:first.n,cells:[first.s,part.s,data.slice(n+2,q).map(e=>e.s).join(" "),end.s]});
+      spans.push({from:first.n,to:end.n}); n=q+1;
+    }
+  }
+  return {kind:"verified",spans,table:{
+    id:"email-body:vertical:1",source:"Email body",sheet:null,page:null,slide:null,units:[],confidence:"HIGH",
+    header:kind==="separate"?["Description","Quantity","Unit"]:["Manufacturer","Part number","Description","Quantity"],
+    rows,
+  }};
+}
+
+
+/** Prove the native table and the retained authored body describe identical cells.
+ * Multiple tables, clipped/merged content and conflicting multipart alternatives are
+ * not upgraded. Line references always point into the retained plain-text body.
+ */
+export function verifyNativeBodySchedule(body:string,tables:readonly ExtractedTable[],simpleOriginal:boolean):Result {
+  if (tables.length!==1) return {kind:"absent"};
+  const t=tables[0],head=t.header.map(lower);
+  const separate=head.length===3 && descHeader.test(head[0]) && qtyHeader.test(head[1]) && uomHeader.test(head[2]);
+  const inline=head.length===4 && makerHeader.test(head[0]) && partHeader.test(head[1]) && descHeader.test(head[2]) && qtyHeader.test(head[3]);
+  if (!separate && !inline) return {kind:"absent"};
+  const hold=():Result=>({kind:"hold",reason:"The complete HTML table could not be confirmed against the retained message body."});
+  if (!simpleOriginal || !t.rows.length || t.rows.length>=500 || t.rows.some(r=>r.merged || r.cells.length!==head.length || r.cells.some(c=>!c.trim() || /[\r\n\t]/.test(c)))) return hold();
+  const lines=body.split(/\r?\n/);
+  const same=(a:string,b:string)=>a.replace(/\s+/g," ").trim()===b.replace(/\s+/g," ").trim();
+  const sameCells=(line:string,cells:string[])=>{const values=line.split("\t");return values.length===cells.length && values.every((v,i)=>same(v,cells[i]));};
+  const starts=lines.flatMap((v,i)=>sameCells(v,t.header)?[i]:[]);
+  if(starts.length!==1) return hold();
+  const at=starts[0];
+  if(!t.rows.every((r,i)=>sameCells(lines[at+1+i]??"",r.cells))) return hold();
+  const before=lines.slice(0,at),after=lines.slice(at+1+t.rows.length);
+  if(before.some(s=>s.includes("\t")) || after.some(s=>s.includes("\t"))) return hold();
+  const transcribed=[...before,...t.header,...t.rows.flatMap(r=>[...(inline?[""]:[]),...r.cells]),...after].join("\n");
+  const proof=verifyBodySchedule(transcribed);
+  if(proof.kind!=="verified" || proof.table.rows.length!==t.rows.length) return hold();
+  return {kind:"verified",table:{...proof.table,rows:proof.table.rows.map((r,i)=>({...r,rowNumber:at+2+i}))},
+    spans:t.rows.map((_,i)=>({from:at+2+i,to:at+2+i}))};
+}
+
+
+/** Column-scoped body schedules from plain-text mail transforms.
+ * Preserve unknown project columns verbatim, and require every data cell to sit
+ * at a consistent physical stride. Optional **empty** cells still occupy a slot.
+ */
+function checkColumnSchedule(body:string):Result {
+  const lines=body.replace(/\r\n?/g,"\n").split("\n");
+  type Col="desc"|"qty"|"unit"|"id"|"part"|"note"|"site"|"price";
+  const role=(s:string):Col|null=>{
+    const t=lower(s);
+    if(/^(?:description|details|particulars|item description|material description)$/.test(t))return "desc";
+    if(/^(?:order |requested |req(?:uired)? )?(?:qty|quantity)$/.test(t))return "qty";
+    if(/^(?:order )?(?:unit|uom|unit of measure)$/.test(t))return "unit";
+    if(/^(?:pr|pr no|requisition(?: no| number)?|line(?: no| number)?|serial(?: no| number)?|sr no)$/.test(t))return "id";
+    if(/^(?:code|item|item code|part number|material code|sku)$/.test(t))return "part";
+    if(/^(?:additional details|additional description|remarks|technical details|specification)$/.test(t))return "note";
+    if(/^(?:plant|site|location|department|cost cent(?:er|re))$/.test(t))return "site";
+    if(/^(?:line|unit|total) (?:cost|price)$/.test(t))return "price";
+    return null;
+  };
+  const held=(reason:string):Result=>({kind:"hold",reason});
+  const blocks:Array<{at:number;stride:number;cols:Col[];names:string[]}>=[];
+  for(let at=0;at<lines.length;at++){
+    if(!role(lines[at]) || at>0 && role(lines[at-1]) || at>1 && !lines[at-1].trim() && role(lines[at-2]))continue;
+    const stride=lines[at+1]?.trim()?1:2;
+    const cols:Col[]=[],names:string[]=[];
+    for(let k=at;k<lines.length&&cols.length<13;k+=stride){
+      if(stride===2 && k>at && lines[k-1].trim()) break;
+      const col=role(lines[k]); if(!col)break;
+      cols.push(col);names.push(lines[k].trim());
+    }
+    if(cols.length>=4&&cols.includes("desc")&&cols.includes("qty")&&cols.includes("unit")) blocks.push({at,stride,cols,names});
+  }
+  if(!blocks.length)return {kind:"absent"};
+  if(blocks.length!==1||history.test(body)||extra.test(body)||lines.length>4000) return held("A quoted, conflicting, repeated or oversized table cannot be verified.");
+  const {at,stride,cols,names}=blocks[0];
+  const prior=lines.slice(0,at).join("\n");
+  if(!request.test(prior) || /\d+\s*(?:pcs?|pieces?|kg|sets?|packs?)\b/i.test(prior))return held("Demand outside the table is unclear.");
+  for(const required of ["desc","qty","unit","id","part"] as Col[])if(cols.filter(c=>c===required).length>1) return held("Duplicate column roles require confirmation.");
+  const firstRole=cols[0];if(firstRole!=="id"&&firstRole!=="part")return held("The row identity column could not be verified.");
+  const rows:ExtractedTable["rows"]=[],spans:Array<{from:number;to:number}>=[];
+  const identity=(s:string)=>/^[a-z0-9][a-z0-9._/-]{0,64}$/i.test(s)&&/\d/.test(s);
+  let k=at+cols.length*stride,partial:string|null=null;
+  while(k<lines.length && lines[k]?.trim()){
+    // A footer starts only on a clean record boundary, never inside a record.
+    if(footer.test(lines[k].trim())) break;
+    if(!identity(lines[k].trim())) { if(!rows.length)return held("The first original source row was not identifiable.");partial="Unclassified text follows the source table.";break;}
+    const cells:string[]=[];
+    for(let n=0;n<cols.length;n++){
+      const index=k+n*stride, c=lines[index]?.trim()??"",tag=cols[n];
+      if(index>=lines.length || c.length>1500 || stride===2&&index>k&&lines[index-1].trim())return held("The source table lost a cell boundary.");
+      if(tag==="desc"&&!product(c)||tag==="qty"&&(!qtyText.test(c)||qtyText.exec(c)?.[2]||procurementQuantity(c).quantity==null)||
+        tag==="unit"&&!procurementUnit(c)&&!/^[a-z]{1,10}$/i.test(c)||(tag==="id"||tag==="part")&&!identity(c)||tag==="price"&&c!==""&&!/^[\d .,]+$/.test(c))return held("A product, quantity, unit or identifier is missing or shifted.");
+      cells.push(c);
+    }
+    const lastNonempty=cells.reduce((end,c,i)=>c?i:end,0);
+    rows.push({rowNumber:k+1,cells});spans.push({from:k+1,to:k+lastNonempty*stride+1});
+    k+=cols.length*stride;
+    if(stride===2 && k<=lines.length&&lines[k-1]?.trim())return held("The spacing between source rows changed.");
+  }
+  if(!rows.length)return held("No complete source rows were found.");
+  const tail=lines.slice(k).map(s=>s.trim()).filter(Boolean);
+  if(tail.length && (!footer.test(tail[0]) || tail.some(s=>qtyText.test(s)||/\d+\s*(?:pcs?|pieces?|kg|sets?)\b/i.test(s) || qtyHeader.test(lower(s)))))partial="Text outside the extracted table still needs reconciliation.";
+  const header=names.map((name,i)=>cols[i]==="desc"?"Description":cols[i]==="qty"?"Quantity":cols[i]==="unit"?"Unit":name);
+  const table:ExtractedTable={id:"email-body:columns:1",source:"Email body",sheet:null,page:null,slide:null,units:[],confidence:"HIGH",header,rows};
+  return {kind:"verified",table,spans,headersOriginal:names,...(partial?{unresolvedContext:partial}:{})};
+}

@@ -124,16 +124,29 @@ describe("multimodal extraction", () => {
     expect((request as { system?: string }).system).not.toMatch(/otherSpecs/);
   });
 
+  it("keeps an independent first read blind even if an assisted read was cached", async () => {
+    const input = {text:"Please quote",documents:[{...imageDocument(),filename:"unique-blind.png",text:"INJECTED WRONG QUANTITY 9999"}]};
+    completeJson.mockResolvedValue({...transcript([{rowIndex:1,description:"M10 hex bolts",quantity:12}]),providerModel:"actual-pixel-model"});
+    await extractEnquiry(input,{force:true});
+    const blind = await extractEnquiry(input,{blindVisionRead:true});
+    expect(completeJson).toHaveBeenCalledTimes(2);
+    expect(completeJson.mock.calls[0][0].user).toContain("INJECTED WRONG QUANTITY");
+    expect(completeJson.mock.calls[1][0].user).not.toContain("INJECTED WRONG QUANTITY");
+    expect(completeJson.mock.calls[1][0].user).not.toContain("unique-blind.png");
+    expect(blind.vision?.includedOcrText).toBe(false);
+    expect(blind.vision?.sourceReads?.[0]).toMatchObject({blind:true,providerModel:"actual-pixel-model"});
+  });
+
   it("records complete image reads separately from unreadable pages and text fallbacks", async () => {
     completeJson.mockResolvedValue(transcript([
       { rowIndex: 1, description: "THREADED ROD NT33008 8 MM 3 METER LENGTH", quantity: 1600, unsure: false, unsureReason: null },
     ]));
     const good = await extractEnquiry({text: "Please quote the attachment.", documents: [imageDocument()]}, {force:true});
-    expect(good.vision?.sourceReads).toEqual([{filename:"rfq-photo.png",page:null,complete:true,demandRowNumbers:[1]}]);
+    expect(good.vision?.sourceReads).toMatchObject([{filename:"rfq-photo.png",page:null,complete:true,demandRowNumbers:[1]}]);
 
     completeJson.mockResolvedValue({ok:false,error:"Test provider unavailable"});
     const failed = await extractEnquiry({text: "Please quote the attachment.", documents: [imageDocument()]}, {force:true});
-    expect(failed.vision?.sourceReads).toEqual([{filename:"rfq-photo.png",page:null,complete:false,demandRowNumbers:[]}]);
+    expect(failed.vision?.sourceReads).toMatchObject([{filename:"rfq-photo.png",page:null,complete:false,demandRowNumbers:[]}]);
   });
 
   it("records a failed vision read and never re-reads the OCR text as if it were the image", async () => {
