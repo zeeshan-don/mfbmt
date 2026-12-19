@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { explicitA351ValveBody, valvePoundPressureClass } from "../src/lib/catalog/valveIntake";
 import { finalizeItems } from "../src/lib/ai/extract";
 import { buildIndustrialSpec, withoutPackageValveMetadata } from "../src/lib/catalog/industrialSpec";
-import { resolveIndustrialSpecFromPackage } from "../src/lib/workflow/procurementSufficiency";
 import { buildUnattendedSearchQueries, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
 import { ExtractedItemSchema } from "../src/lib/validation/extraction";
 
@@ -34,11 +33,7 @@ describe("source-grounded valve intake", () => {
     const [result] = finalizeItems([raw], { industrial: true });
     expect(result).toMatchObject({ description, category: "Valves", material: "A351", grade: "A351CF3M", pressureRating: "CLASS600" });
     expect(result.industrialSpec?.attributes.pressureClass).toBe("CLASS600");
-    const resolved = resolveIndustrialSpecFromPackage(result.industrialSpec!, result, [
-      "Workbook row 1: GATE SW ISO 15761 800#",
-      "Workbook row 2: GATE FLG API 600 150 LBS",
-    ]);
-    expect(resolved.spec.attributes.pressureClass).toBe("CLASS600");
+
   });
 
   it("separates the exact workbook ball and seat materials from the single stated cast body", () => {
@@ -60,10 +55,6 @@ describe("source-grounded valve intake", () => {
     const spec = normalized.industrialSpec!;
     expect(spec.attributes.valveType).toBe("check");
     expect(spec.attributes.operation).toBeUndefined();
-    const resolved = resolveIndustrialSpecFromPackage(spec, normalized, ["GATE FLG, API 600, 800#, HANDWHEEL OPERATED"]);
-    expect(resolved.spec.attributes.valveType).toBe("check");
-    expect(resolved.spec.attributes.operation).toBeUndefined();
-    expect(resolved.filledKeys).not.toContain("operation");
     const legacy = buildIndustrialSpec("Valves", { ...spec.attributes, valveType: "gate", operation: "Handwheel" }, {
       attributeProvenance: {
         valveType: { source: "DOCUMENT_EXTRACTED", ref: "package:3" },
@@ -78,15 +69,9 @@ describe("source-grounded valve intake", () => {
     expect(buildUnattendedSearchQueries({ ...normalized, location: "UAE" })[0]).toContain("dual plate wafer check valve");
   });
 
-  it("does not hydrate a blank item pressure from another workbook row or ambiguous package defaults", () => {
+  it("does not guess a pressure class where none is stated", () => {
     const description = "LIFT CHK FLG ISO 15761 A350 LF2";
-    const spec = buildIndustrialSpec("Valves", { valveType: "check valve" });
-    const result = resolveIndustrialSpecFromPackage(spec, { description }, [
-      "Workbook row 1: GATE SW ISO 15761 800#",
-      "Workbook row 2: GATE FLG API 600 150 LBS",
-    ]);
-    expect(result.spec.attributes.pressureClass).toBeUndefined();
-    expect(result.filledKeys).not.toContain("pressureClass");
+    expect(valvePoundPressureClass(description)).toBeNull();
     expect(valvePoundPressureClass(description + " 150LBS")).toBe("CLASS150");
     expect(valvePoundPressureClass("BALL FLG ISO 17292 150 LBS")).toBe("CLASS150");
     expect(valvePoundPressureClass("GATE FLG packing weight 150 lbs")).toBeNull();

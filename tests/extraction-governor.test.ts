@@ -40,7 +40,8 @@ describe("source-line extraction governor", () => {
     expect(ready(items[1])).toBe(false);
     expect(items[1].quantity).toBe(25); // never silently rewrite a spec
   });
-  it("blocks duplicate original row references without consulting the model", async () => {
+  it.each([true, false])("blocks duplicate original row references with paid reviewer enabled = %s", async (enabled) => {
+    run.enabled.mockReturnValue(enabled);
     const [first] = extract();
     const items = [first, { ...first }];
     await governExtraction({ enquiryId: "REQ", items, sourceDocuments: [], body });

@@ -2,6 +2,7 @@ import { z } from "zod";
 import { governorEnabled, reviewWithGovernor } from "../ai/governor";
 import type { ItemDraft, SourceDocument } from "../ai/extract";
 import type { PacketItem } from "./procurementPacket";
+import { legacyOriginalExcerpt } from "./legacySourceEvidence";
 
 const verdicts = z.object({
   rows: z.array(z.object({
@@ -40,23 +41,6 @@ function rowText(item: PacketItem): string {
   ].join("\n");
 }
 
-/** Locate a legacy excerpt in the original input, not in an AI-created description. */
-function originalExcerpt(item: ItemDraft, sources: SourceDocument[], body: string): string {
-  const ref = item.sourceEvidence?.rowRef ?? item.sourceRef ?? "";
-  const source = /^Email body(?:$| row| table)/i.test(ref) ? [{
-    text: body, tables: sources.find((doc) => doc.filename === "Email body")?.tables,
-  }] : sources.filter((doc) => ref === doc.filename || ref.startsWith(`${doc.filename} `));
-  if (source.length !== 1) return "";
-  const quote = ground(item.sourceEvidence?.originalDescription ?? item.description);
-  if (!quote || quote.length < 5) return "";
-  const excerpts = [
-    ...source[0].text.split(/\r?\n/),
-    ...(source[0].tables ?? []).flatMap((table) => table.rows.map((row) => row.cells.join(" | "))),
-  ].filter((line) => ground(line).includes(quote));
-  // A duplicate source text alone cannot identify which row stated the quantity.
-  return excerpts.length === 1 ? excerpts[0].slice(0, 1800) : "";
-}
-
 /** Structured rows have deterministic field checks; independently reread dense shorthand and legacy rows. */
 export async function governExtraction(input: {
   enquiryId: string;
@@ -70,19 +54,32 @@ export async function governExtraction(input: {
   for (const item of input.items) {
     if (item.rowReview?.reviewed) item.rowReview = { ...item.rowReview, reviewed: false };
   }
-  if (!governorEnabled()) return result;
+  // Original row provenance is a hard rule even when the independent model
+  // is disabled: locating a phrase somewhere in a packet cannot verify its locator.
+  const originals = new Map<ItemDraft, string>();
+  for (const item of input.items) {
+    if ("sourceKey" in item) continue;
+    const excerpt = legacyOriginalExcerpt(item, input.sourceDocuments, input.body);
+    if (excerpt) originals.set(item, excerpt);
+    else addExtractionHold(item, "governor_missing_evidence", "The product could not be traced to the cited original page or row.");
+  }
   const sourceRefs = new Map<string, ItemDraft[]>();
   for (const item of input.items) {
     if ("sourceKey" in item) continue;
     const ref = item.sourceEvidence?.rowRef ?? item.sourceRef;
     // A filename/body reference is not a unique row locator.
     if (!ref || !/\brow\s+\d+\b/i.test(ref)) continue;
-    sourceRefs.set(ref, [...(sourceRefs.get(ref) ?? []), item]);
+    const identity = ground(ref);
+    sourceRefs.set(identity, [...(sourceRefs.get(identity) ?? []), item]);
   }
   for (const group of sourceRefs.values()) {
     if (group.length > 1) for (const item of group) {
       addExtractionHold(item, "governor_duplicate_row", "More than one extracted product uses the same source row.");
     }
+  }
+  if (!governorEnabled()) {
+    result.held = input.items.filter((item) => item.rowReview?.flags.some((flag) => flag.startsWith("governor_"))).length;
+    return result;
   }
   const pending: Row[] = [];
   for (const [index, item] of input.items.entries()) {
@@ -93,7 +90,7 @@ export async function governExtraction(input: {
       continue;
     }
     if (packet && (packet.quantity == null || !/\b(?:CHK|WAF|VLV|FLG|CL\s*\d+|TRIM)\b/i.test(packet.procurementEvidence.description))) continue;
-    const original = packet ? rowText(packet) : originalExcerpt(item, input.sourceDocuments, input.body);
+    const original = packet ? rowText(packet) : originals.get(item) ?? "";
     if (!original || original.length > 6000) {
       addExtractionHold(item, "governor_missing_evidence", "The extracted product could not be checked against a unique original row.");
       continue;

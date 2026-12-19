@@ -14,6 +14,7 @@ import { procurementUnit } from "../catalog/procurementUnits";
  */
 export type CanonicalDemandSpec = {
   description: string;
+  variantIdentity?: string;
   category: string | null;
   brand: string | null;
   manufacturer: string | null;
@@ -92,6 +93,20 @@ function listStrings(record: Record<string, unknown>, keys: string[]): string[] 
   return [];
 }
 
+/** Preserve punctuation in original spec strings (e.g. 3/4 vs 3-4). */
+export function originalDemandIdentity(description: string): string {
+  return description.normalize("NFC").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function variantIdentity(record: Record<string, unknown>): string | undefined {
+  const value = record.attributes;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const captured = Object.entries(value).flatMap(([key, attr]) =>
+    typeof attr === "string" && attr.trim() ? [[key, originalDemandIdentity(attr)]] : []);
+  captured.sort(([a], [b]) => a.localeCompare(b));
+  return captured.length ? JSON.stringify(captured) : undefined;
+}
+
 export function normalizeDemandSpec(item: ItemLike, context?: {
   deliveryLocation?: string | null;
   deliveryDeadline?: Date | string | null;
@@ -106,6 +121,7 @@ export function normalizeDemandSpec(item: ItemLike, context?: {
     : null;
   return {
     description: item.description.replace(/\s+/g, " ").trim(),
+    variantIdentity: variantIdentity(spec),
     category: clean(item.category) ?? firstString(spec, ["category", "productCategory", "type"]),
     brand: clean(item.brand) ?? firstString(spec, ["brand", "manufacturer"]),
     manufacturer: firstString(spec, ["manufacturer", "maker", "brand"]),
@@ -141,11 +157,6 @@ function normField(value: string | null | undefined): string {
  * that affects compatibility is part of the key.
  */
 export function canonicalDemandKey(spec: CanonicalDemandSpec): string {
-  const hasStructuredIdentity = [
-    spec.category, spec.brand, spec.manufacturer, spec.partNumber, spec.sku,
-    spec.material, spec.grade, spec.size, spec.dimensions, spec.pressureRating,
-    spec.schedule, spec.standard, spec.packSize,
-  ].some((value) => normField(value).length > 0) || spec.certifications.length > 0;
   const parts = [
     `cat=${normField(spec.category)}`,
     `brand=${normField(spec.brand)}`,
@@ -161,9 +172,10 @@ export function canonicalDemandKey(spec: CanonicalDemandSpec): string {
     `standard=${normField(spec.standard)}`,
     `certs=${spec.certifications.map(normField).join("+")}`,
     `pack=${normField(spec.packSize)}`,
-    // With no structured specification at all, the description is the only
-    // identity evidence. Different descriptions must never be silently merged.
-    ...(hasStructuredIdentity ? [] : [`desc=${normField(spec.description)}`]),
+    // Structured summaries may omit a valve type, body/trim role or end
+    // connection. Different original wording must never silently consolidate.
+    `desc=${JSON.stringify(originalDemandIdentity(spec.description))}`,
+    `variant=${spec.variantIdentity ?? ""}`,
     `unit=${normField(spec.unit)}`,
     `ctx=${normField(spec.commercialContext)}`,
   ];
@@ -204,6 +216,13 @@ export function areDemandSpecsCompatible(
   }> = [],
 ): { compatible: boolean; reason?: string } {
   if (canonicalDemandKey(a) === canonicalDemandKey(b)) return { compatible: true };
+  if (originalDemandIdentity(a.description) !== originalDemandIdentity(b.description) || a.variantIdentity !== b.variantIdentity) {
+    return { compatible: false, reason: "The source descriptions or detailed product variants differ." };
+  }
+  if (normField(a.manufacturer) !== normField(b.manufacturer) || normField(a.sku) !== normField(b.sku) ||
+      normField(a.commercialContext) !== normField(b.commercialContext)) {
+    return { compatible: false, reason: "Manufacturer, SKU or commercial context differs." };
+  }
   if (normField(a.material) !== normField(b.material) || normField(a.grade) !== normField(b.grade)) {
     const approved = equivalences.some((rule) => {
       const reqMat = normalizeMaterial(rule.requestedMaterial);
@@ -252,11 +271,6 @@ export function areDemandSpecsCompatible(
   }
   if (normField(a.category) !== normField(b.category)) {
     return { compatible: false, reason: "Product category differs." };
-  }
-  const hasStructured = (spec: CanonicalDemandSpec) =>
-    [spec.category, spec.brand, spec.manufacturer, spec.partNumber, spec.sku, spec.material, spec.grade, spec.size, spec.dimensions, spec.pressureRating, spec.schedule, spec.standard, spec.packSize].some((value) => normField(value).length > 0) || spec.certifications.length > 0;
-  if (!hasStructured(a) && !hasStructured(b) && normField(a.description) !== normField(b.description)) {
-    return { compatible: false, reason: "Descriptions differ and no structured specification supports a match." };
   }
   return { compatible: true };
 }

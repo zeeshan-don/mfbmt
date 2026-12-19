@@ -12,6 +12,13 @@ The Governor is a set of checks at workflow handoffs, not an agent with access t
 - **Commercial records:** Existing owner approval stays mandatory where configured. The Governor cannot place an order, accept a quote, confirm an equivalent product, or authorize an invoice. Historical WhatsApp price observations are independently checked before they can feed downstream pricing when enabled.
 - **Other AI uses:** Ask Argus is advisory. OCR and document-role inference go through extraction/source controls. AI-generated customer PO readings are previews for a human decision against the sent quotation, not automatic order acceptance. The existing application failure Governor still owns the safe retry allowlist.
 
+## Source-row safety (runs with the reviewer disabled)
+
+- AI may propose line facts. An optional second extraction can fill blanks only if it preserves the original set of identified rows, quantities, units, and known specifications. Argus checks explicit page/sheet/row citations against that source location, not the entire attachment.
+- Only the line itself or an explicitly linked technical clause can supply a product specification. Treat unlinked workbook rows, attachments, and correspondence as context, not proof. Missing quantity units are retained as unknown rather than guessed.
+- Existing unlinked package-derived specs are held without altering the saved history. Where old valve type or operation was already repaired from the original row, preserve that narrow repair. Only the affected lines need review.
+- Grouped RFQs preserve distinct original descriptions and technical variants. Before sending a queued RFQ, recheck today's source lines and the queued snapshot where one is available. If they no longer agree, hold the draft before transport and explain the affected lines in the enquiry overview.
+
 ## Rollout checklist
 
 1. Keep `AI_GOVERNOR_ENABLED=false` on production until a no-send staging replay passes. Configure `AI_GOVERNOR_OPENAI_API_KEY` via the secret manager, not the repository or chat. Set the same rollout variables on the web server and all workers that run the workflow. Rates in the two Governor cost environment variables must match the configured model; the defaults are for the standard short-context Sol tier.

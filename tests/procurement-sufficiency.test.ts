@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { industrialSpecFromFields } from "../src/lib/catalog/industrialSpec";
+import { buildIndustrialSpec } from "../src/lib/catalog/industrialSpec";
 import {
   evaluateProcurementSufficiency,
-  resolveIndustrialSpecFromPackage,
 } from "../src/lib/workflow/procurementSufficiency";
 import { procurementReadiness } from "../src/lib/workflow/procurementReadiness";
+import { inspectStoredLineEvidence } from "../src/lib/workflow/sourceRowSafety";
+import { enquiryOverviewAttention } from "../src/lib/enquiries/overview-attention";
 
 describe("procurement sufficiency", () => {
   it("proceeds for a complete pipe spec and derives dimensions from the standard", () => {
@@ -64,44 +65,24 @@ describe("procurement sufficiency", () => {
     expect(result.blockingMissing).toEqual([]);
   });
 
-  it("resolves a missing field from the enquiry package instead of asking", () => {
-    const result = evaluateProcurementSufficiency(
-      {
-        description: "Stainless steel pipe, 6-inch",
-        category: "Pipes",
-        quantity: 5,
-        unit: "m",
-        missingFields: ["Material", "Grade", "Schedule", "Standard"],
-        industrialSpecJson: JSON.stringify({
-          category: "Pipes",
-          attributes: { nominalSize: "6" },
-          missingRequired: ["Material", "Grade", "Schedule", "Standard"],
-        }),
-      },
-      { packageEvidence: [{ source: "attachment:spec.pdf", text: "Material: carbon steel, grade A106, schedule 40, ASTM A106" }] },
-    );
-
-    expect(result.foundInPackage.map((item) => item.field)).toEqual(
-      expect.arrayContaining(["Material", "Grade", "Schedule", "Standard"]),
-    );
-    expect(result.canProcure).toBe(true);
-  });
-
-  it("does not treat a passing mention of a field name as a stated value", () => {
-    const result = evaluateProcurementSufficiency(
-      {
-        description: "Stainless steel pipe, 6-inch",
-        category: "Pipes",
-        quantity: 5,
-        unit: "m",
-        missingFields: ["Grade", "Schedule", "Standard"],
-      },
-      { packageEvidence: ["Please see the attached schedule for details. Grade to be confirmed."] },
-    );
-
-    expect(result.foundInPackage).toEqual([]);
-    expect(result.canProcure).toBe(true);
-    expect(result.blockingMissing).toEqual([]);
+  it("does not resolve missing material or size from another row or an unrelated attachment", () => {
+    const line = {
+      description: "Blind flange RF, Class 150",
+      category: "Flanges",
+      quantity: 5,
+      unit: "pcs",
+      missingFields: ["Nominal size", "Material"],
+    };
+    // The extra property represents an older caller; raw package strings no
+    // longer establish evidence even if they are still supplied by a caller.
+    const untrustedContext = {
+      industrialSpec: null,
+      packageEvidence: [{ source: "different item", text: "6 inch WN flange 304L stainless steel" }],
+    };
+    const result = evaluateProcurementSufficiency(line, untrustedContext);
+    expect(result.resolvedOnLine).toEqual([]);
+    expect(result.ignoredOptional).toEqual(["Nominal size", "Material"]);
+    expect(result.derived).toEqual([]);
   });
 
   it("does not block a stale missing field that the line already records", () => {
@@ -144,33 +125,56 @@ describe("procurement sufficiency", () => {
     expect(readiness.canRequest).toBe(true);
   });
 
-  it("merges package evidence into only missing attributes and preserves provenance", () => {
-    const spec = industrialSpecFromFields("Pipes", {
-      description: "6 inch carbon steel pipe, schedule 40",
-      material: "Carbon steel",
-      size: "6 inch",
-      schedule: "SCH 40",
+  it("holds an old row with a borrowed size/grade, even when copied into top-level fields", () => {
+    const spec = buildIndustrialSpec("Flanges", {
+      nominalSize: "6", grade: "304L", pressureClass: "CLASS150",
+    }, { attributeProvenance: {
+      nominalSize: { source: "DOCUMENT_EXTRACTED", ref: "package:2" },
+      grade: { source: "DOCUMENT_EXTRACTED", ref: "package:3" },
+      pressureClass: { source: "CUSTOMER_STATED" },
+    } });
+    const line = {
+      description: "Blind flange RF, Class 150", category: "Flanges",
+      size: "6", grade: "304L", quantity: 5, unit: "pcs", missingFields: "[]",
+      industrialSpecJson: JSON.stringify(spec),
+    };
+    const current = inspectStoredLineEvidence(spec, line.description);
+    expect(current.unboundFields).toEqual(["nominalSize", "grade"]);
+    expect(current.spec.attributes).toEqual({ pressureClass: "CLASS150" });
+    expect(spec.attributes.nominalSize).toBe("6");
+    const ready = procurementReadiness(line);
+    expect(ready).toMatchObject({ status: "NEEDS_REVIEW", canRequest: false, reasons: ["unverified_package_specs"] });
+    const overview = enquiryOverviewAttention({
+      lines: [{ id: "l1", lineNo: 1, needsProductReview: true, covered: false, productReviewReasons: ready.reasons }],
+      discovery: [], evidence: [], sends: [],
     });
-    expect(spec).not.toBeNull();
+    expect(overview.groups[0]).toMatchObject({ key: "PRODUCT_SOURCE", lineNumbers: [1] });
+  });
 
-    const resolved = resolveIndustrialSpecFromPackage(
-      spec!,
-      {
-        description: "6 inch carbon steel pipe, schedule 40",
-        material: "Carbon steel",
-        size: "6 inch",
-        schedule: "SCH 40",
-      },
-      [{ source: "attachment:spec.pdf", text: "Grade: A106, standard ASTM A106" }],
-    );
-
-    expect(resolved.filledKeys).toEqual(expect.arrayContaining(["grade", "standard"]));
-    expect(resolved.spec.attributes.material).toBe("Carbon steel");
-    expect(resolved.spec.attributes.grade).toMatch(/A106/i);
-    expect(resolved.spec.attributeProvenance?.grade).toMatchObject({
-      source: "DOCUMENT_EXTRACTED",
-      ref: "attachment:spec.pdf",
+  it("preserves a technical specification explicitly linked to this source row", () => {
+    const spec = buildIndustrialSpec("Pipes", { grade: "A106" }, {
+      attributeProvenance: { grade: { source: "DOCUMENT_EXTRACTED", ref: "spec.pdf#page=5:line=9" } },
     });
-    expect(resolved.spec.missingRequired).not.toContain("Grade");
+    expect(inspectStoredLineEvidence(spec, "Carbon steel pipe")).toEqual({ spec, unboundFields: [] });
+  });
+
+  it("does not use another pipe row's schedule to derive wall thickness", () => {
+    const spec = buildIndustrialSpec("Pipes", { nominalSize: "6", schedule: "SCH 40" }, {
+      attributeProvenance: { schedule: { source: "DOCUMENT_EXTRACTED", ref: "package:2" } },
+    });
+    expect(evaluateProcurementSufficiency({
+      description: "6 inch pipe", category: "Pipes", quantity: 4, unit: "m",
+      industrialSpecJson: JSON.stringify(spec),
+    }).derived).toEqual([]);
+  });
+
+  it("holds a guessed legacy unit, not a unit actually confirmed by the owner", () => {
+    const row = {
+      description: "Valve", quantity: 4, unit: "pcs", missingFields: "[]",
+      extractedJson: JSON.stringify({ procurementIssues: ["unit_missing_or_invalid"] }),
+    };
+    expect(procurementReadiness(row)).toMatchObject({ canRequest: false, missingFields: ["Unit"] });
+    expect(procurementReadiness({ ...row, unit: "set", specConfirmedAt: new Date() }).canRequest).toBe(true);
+    expect(procurementReadiness({ ...row, extractedJson: null, unit: null }).canRequest).toBe(false);
   });
 });

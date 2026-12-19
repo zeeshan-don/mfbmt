@@ -3,6 +3,8 @@ import { parseFastenerSpecJson } from "../fasteners/spec";
 import { parseStringArray, parseJson } from "../json";
 import { procurementUnit } from "../catalog/procurementUnits";
 import { isProcurementBlocking, evaluateProcurementSufficiency } from "./procurementSufficiency";
+import { parseIndustrialSpecJson } from "../catalog/industrialSpec";
+import { inspectStoredLineEvidence } from "./sourceRowSafety";
 
 type ReviewLine = {
   description: string;
@@ -15,7 +17,7 @@ type ReviewLine = {
   extractedJson?: string | null;
   fastenerSpecJson?: string | null;
   industrialSpecJson?: string | null;
-  packageEvidence?: string[];
+  specConfirmedAt?: Date | null;
 };
 
 export function procurementReadiness(line: ReviewLine) {
@@ -39,16 +41,13 @@ export function procurementReadiness(line: ReviewLine) {
       missingFields: line.missingFields,
       industrialSpecJson: line.industrialSpecJson,
     },
-    { packageEvidence: line.packageEvidence },
   );
   const ignoredOptional = new Set(sufficiency.ignoredOptional.map((value) => value.toLowerCase()));
-  const foundInPackage = new Set(sufficiency.foundInPackage.map((item) => item.field.toLowerCase()));
   const resolvedOnLine = new Set(sufficiency.resolvedOnLine.map((item) => item.field.toLowerCase()));
   for (const label of unresolved) {
     const normalized = label.toLowerCase();
     if (advisory.has(normalized)) continue;
     if (ignoredOptional.has(normalized)) continue;
-    if (foundInPackage.has(normalized)) continue;
     if (resolvedOnLine.has(normalized)) continue;
     if (!isProcurementBlocking(line.category, label, line.description)) continue;
     missing.set(normalized, label);
@@ -57,8 +56,20 @@ export function procurementReadiness(line: ReviewLine) {
   if (!line.description.trim()) missing.set("product identity", "Product identity");
   if (line.quantity == null || !Number.isFinite(line.quantity) || line.quantity <= 0) missing.set("quantity", "Quantity");
   if (!procurementUnit(line.unit)) missing.set("unit", "Unit");
-  const row = parseJson<{ rowReview?: { flags?: string[]; reviewed?: boolean } }>(line.extractedJson, {}).rowReview;
-  const review = row?.reviewed ? [] : row?.flags ?? [];
+  const source = parseJson<{
+    rowReview?: { flags?: string[]; reviewed?: boolean };
+    procurementIssues?: string[];
+  }>(line.extractedJson, {});
+  const review = source.rowReview?.reviewed ? [] : [...(source.rowReview?.flags ?? [])];
+  const spec = parseIndustrialSpecJson(line.industrialSpecJson);
+  if (spec && inspectStoredLineEvidence(spec, line.description).unboundFields.length) {
+    review.push("unverified_package_specs");
+  }
+  // Previous persistence could default a blank/invalid source unit.
+  if (!(line.specConfirmedAt || line.reviewStatus === "CONFIRMED") &&
+      source.procurementIssues?.includes("unit_missing_or_invalid")) {
+    missing.set("unit", "Unit");
+  }
   const excluded = Boolean(line.retiredAt || line.reviewStatus === "REJECTED");
   const missingFields = [...missing.values()];
 

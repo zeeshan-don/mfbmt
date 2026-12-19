@@ -1,3 +1,5 @@
+import { procurementReadiness } from "../workflow/procurementReadiness";
+import { normalizeDemandSpec, originalDemandIdentity } from "../sourcing/consolidation";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { compareOutreachCandidates, hasOfficialOutreachContact, normalizeOutreachEmail, shortlistOutreach, supplierOutreachAddress, type OutreachCandidate, type PriorOutreachSlot } from "./outreachShortlist";
@@ -56,6 +58,7 @@ export type PlanLineEntry = {
   toSource: number;
   fromStock: number;
   supplierIds: string[];
+  sourceVariant?: string;
 };
 
 export type PlanPayload = {
@@ -254,6 +257,13 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
       });
       continue;
     }
+    if (!procurementReadiness(item).canRequest) {
+      uncovered.push({
+        enquiryItemId: item.id, lineNo: item.lineNo, description: item.description,
+        reason: "The current product line needs source review before supplier outreach.",
+      });
+      continue;
+    }
     if (action !== "DISCOVER") {
       uncovered.push({
         enquiryItemId: item.id, lineNo: item.lineNo, description: item.description,
@@ -295,6 +305,7 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
       enquiryItemId: item.id, lineNo: item.lineNo, description: rfqLineDescription(item),
       quantity: item.quantity ?? toSource + fromStock, unit: item.unit ?? "pcs", toSource, fromStock,
       supplierIds: chosen.map((candidate) => candidate.supplierId),
+      sourceVariant: normalizeDemandSpec(item).variantIdentity ?? "",
     });
     for (const candidate of chosen) {
       const existing = suppliers.get(candidate.supplierId);
@@ -714,6 +725,7 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
         policyVersion: policy?.version ?? null,
         planVersion: payload.version,
         planHash: plan.hash,
+        rfqLineSnapshot: lineItems,
         simulatedClock: now.toISOString(),
       },
       metadata: { planId: plan.id, supplierId: supplier.supplierId, lineCount: lineItems.length },
@@ -993,6 +1005,7 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
         reason: permission.allowed ? "Standing outreach permission covers this supplier and basket." : permission.reason,
         planId: frozen.id,
         addedLineNos: change.added.map((line) => line.lineNo),
+        rfqLineSnapshot: change.added,
         removedLineNos: change.removed.map((line) => line.lineNo),
         planVersion: payload.version,
         simulatedClock: now.toISOString(),
@@ -1447,7 +1460,8 @@ async function currentOutboundEvidence(message: DispatchMessage, prepared: Prepa
   });
   const byId = new Map(items.map((item) => [item.id, item]));
   const explicitLineNos = message.kind === "NEGOTIATION" ? decision.quotedLineNos :
-    message.kind === "CLARIFICATION" ? decision.lineNos : message.kind === "RFQ_AMENDMENT" ? decision.addedLineNos : null;
+    message.kind === "CLARIFICATION" ? decision.lineNos :
+    ["RFQ_INITIAL", "RFQ_AMENDMENT"].includes(message.kind) ? decision.addedLineNos : null;
   const relevant = Array.isArray(explicitLineNos) ? new Set(explicitLineNos) : null;
   const lines = thread.lines.filter((line) => line.state !== "REMOVED" && (!relevant || relevant.has(line.lineNo)));
   if (lines.some((line) => !byId.has(line.enquiryItemId))) return null;
@@ -1474,6 +1488,100 @@ async function currentOutboundEvidence(message: DispatchMessage, prepared: Prepa
     }),
     removedLineNos,
   };
+}
+
+/** Independent of the model and rollout flag: a queued RFQ may outlive a
+ * re-extraction, an owner edit, or a now-invalid consolidated allocation. */
+async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolean> {
+  if (message.kind !== "RFQ_INITIAL" && message.kind !== "RFQ_AMENDMENT") return true;
+  const { organizationId, enquiryId } = message;
+  const decision = parseJson<Record<string, unknown>>(message.decisionJson, {});
+  const select = { id: true, enquiryId: true, lineNo: true, description: true, quantity: true, unit: true,
+    category: true, reviewStatus: true, retiredAt: true, missingFields: true, extractedJson: true,
+    industrialSpecJson: true, fastenerSpecJson: true, size: true, schedule: true } as const;
+  if (message.batchId) {
+    const amended = Array.isArray(decision.amendedAllocationIds) ? decision.amendedAllocationIds : [];
+    if (message.kind === "RFQ_AMENDMENT" && (!amended.length || amended.some((id) => typeof id !== "string"))) return false;
+    const allocations = await db.sourcingBatchLineAllocation.findMany({
+      where: { organizationId, batchLine: { organizationId, batchId: message.batchId },
+        ...(message.kind === "RFQ_AMENDMENT" ? { id: { in: amended as string[] } } : { createdAt: { lte: message.createdAt } }) },
+      select: { enquiryItemId: true, enquiryId: true, demand: { select: { enquiryId: true, enquiryItemId: true,
+        organizationId: true, status: true, description: true, quantity: true } },
+        batchLine: { select: { id: true, description: true, specsJson: true } } },
+    });
+    if (!allocations.length || (message.kind === "RFQ_AMENDMENT" && allocations.length !== amended.length)) return false;
+    const items = await db.enquiryItem.findMany({
+      where: { organizationId, id: { in: allocations.map((row) => row.enquiryItemId) } }, select,
+    });
+    const byId = new Map(items.map((item) => [item.id, item]));
+    const variants = new Map<string, string>();
+    return allocations.every((row) => {
+      const item = byId.get(row.enquiryItemId);
+      if (!item) return false;
+      const current = normalizeDemandSpec(item).variantIdentity ?? "";
+      const frozen = parseJson<{ variantIdentity?: string }>(row.batchLine.specsJson, {}).variantIdentity;
+      const prior = variants.get(row.batchLine.id);
+      if ((frozen !== undefined && current !== frozen) || (prior !== undefined && prior !== current)) return false;
+      variants.set(row.batchLine.id, current);
+      return Boolean(item.enquiryId === row.enquiryId && row.demand.enquiryId === row.enquiryId &&
+        row.demand.enquiryItemId === item.id && row.demand.organizationId === organizationId &&
+        row.demand.status !== "CLOSED" && procurementReadiness(item).canRequest &&
+        item.quantity === row.demand.quantity &&
+        originalDemandIdentity(item.description) === originalDemandIdentity(row.demand.description) &&
+        originalDemandIdentity(item.description) === originalDemandIdentity(row.batchLine.description));
+    });
+  }
+  if (!message.threadId) return false;
+  const thread = await db.supplierThread.findFirst({
+    where: { id: message.threadId, organizationId, enquiryId },
+    select: { lines: { where: { organizationId }, select: { enquiryItemId: true, lineNo: true, requestedQty: true,
+      unit: true, state: true, createdAt: true } } },
+  });
+  if (!thread) return false;
+  const added = Array.isArray(decision.addedLineNos) ? decision.addedLineNos : null;
+  const removed = Array.isArray(decision.removedLineNos) ? decision.removedLineNos : [];
+  const originals = thread.lines.filter((line) => added ? added.includes(line.lineNo) : line.createdAt <= message.createdAt);
+  if (added && (new Set(added).size !== added.length || originals.length !== added.length)) return false;
+  if (!originals.length) return message.kind === "RFQ_AMENDMENT" && removed.length > 0 &&
+    removed.every((lineNo) => thread.lines.some((line) => line.lineNo === lineNo && line.state === "REMOVED"));
+  const items = await db.enquiryItem.findMany({ where: { organizationId, enquiryId,
+    id: { in: originals.map((line) => line.enquiryItemId) } }, select });
+  const itemsById = new Map(items.map((item) => [item.id, item]));
+  const queuedSnapshot = Array.isArray(decision.rfqLineSnapshot) ? decision.rfqLineSnapshot as PlanLineEntry[] : null;
+  // An amendment or recovered initial may cover previously uncovered lines.
+  // Its historical frozen plan ID is provenance, not the new line snapshot.
+  const useFrozen = !queuedSnapshot && !added && typeof decision.planHash === "string";
+  const frozen = useFrozen ? await db.sourcingOutreachPlan.findFirst({
+    where: { organizationId, enquiryId, status: "FROZEN",
+      hash: String(decision.planHash) },
+    select: { planJson: true },
+  }) : null;
+  const plan = parseJson<PlanPayload | null>(frozen?.planJson, null);
+  if (useFrozen && !Array.isArray(plan?.lines)) return false;
+  const rows = queuedSnapshot ?? plan?.lines;
+  if (queuedSnapshot && queuedSnapshot.length !== originals.length) return false;
+  const snapshots = new Map(rows?.map((row) => [row.enquiryItemId, row]));
+  return originals.every((line) => {
+    const item = itemsById.get(line.enquiryItemId);
+    const snapshot = snapshots.get(line.enquiryItemId);
+    return Boolean(item && line.state !== "REMOVED" && procurementReadiness(item).canRequest &&
+      item.lineNo === line.lineNo && item.unit === line.unit && (item.quantity ?? 0) >= line.requestedQty - 1e-8 &&
+      (!rows || (snapshot && snapshot.lineNo === line.lineNo && snapshot.unit === line.unit &&
+        snapshot.toSource === line.requestedQty && snapshot.quantity === item.quantity &&
+        snapshot.description === rfqLineDescription(item) && (snapshot.sourceVariant === undefined ||
+          snapshot.sourceVariant === (normalizeDemandSpec(item).variantIdentity ?? "")))));
+  });
+}
+
+async function holdRfqForSourceReview(message: DispatchMessage): Promise<void> {
+  const decision = parseJson<Record<string, unknown>>(message.decisionJson, {});
+  if (decision.rfqSourceReviewHold === true) return;
+  const reason = "The queued supplier request no longer matches ready source lines. Check the source lines and draft before sending.";
+  await db.sourcingMessage.updateMany({
+    where: { id: message.id, organizationId: message.organizationId, status: { in: ["QUEUED", "FAILED_SAFE"] },
+      decisionJson: message.decisionJson },
+    data: { error: reason, decisionJson: stringifyJson({ ...decision, rfqSourceReviewHold: true }) },
+  });
 }
 
 async function governorGateBeforeClaim(message: DispatchMessage, prepared: PreparedCommercialDispatch): Promise<
@@ -1705,6 +1813,12 @@ export async function dispatchPendingForEnquiry(
       }
     }
 
+    const isRfq = message.kind === "RFQ_INITIAL" || message.kind === "RFQ_AMENDMENT";
+    if (isRfq && governorEnabled() && !(await currentRfqLinesAreReady(message))) {
+      await holdRfqForSourceReview(message);
+      blocked += 1;
+      continue;
+    }
     const prepared = await prepareCommercialDispatch(message, policy);
     if (!prepared.ok) {
       blocked += 1;
@@ -1737,9 +1851,16 @@ export async function dispatchPendingForEnquiry(
       continue;
     }
     const reviewedMessage = governance.reviewedDecision ? { ...message, decisionJson: governance.reviewedDecision } : message;
+    // Always refresh current source rows at the claim boundary, even with
+    // the model disabled. The claim also compares the queued text/metadata.
+    if (isRfq && !(await currentRfqLinesAreReady(reviewedMessage))) {
+      await holdRfqForSourceReview(reviewedMessage);
+      blocked += 1;
+      continue;
+    }
     const claim = isCommercialKind
       ? await claimCommercialDispatch(reviewedMessage, prepared, ownerWorkflow, governance.reviewedDecision !== null)
-      : { ok: await claimOutboundMessage(reviewedMessage, rawDb, governance.reviewedDecision !== null) };
+      : { ok: await claimOutboundMessage(reviewedMessage, rawDb, isRfq || governance.reviewedDecision !== null) };
     if (!claim.ok) {
       if ("reason" in claim && claim.reason) blocked += 1;
       else skipped += 1;

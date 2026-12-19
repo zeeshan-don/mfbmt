@@ -231,7 +231,7 @@ export function isProcurementBlocking(
   const resolved = resolveIndustrialCategory(category);
   // Industrial attributes never block procurement on long product lists: a human
   // cannot review every line, so missing industrial details are advisory and are
-  // resolved opportunistically from package evidence / derived from standards.
+  // may be supported by the line itself or derived from its stated standards.
   // Only product identity, quantity and unit (checked separately in
   // procurementReadiness) may gate an industrial line.
   if (resolved) return false;

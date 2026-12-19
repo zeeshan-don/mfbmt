@@ -11,6 +11,8 @@ export async function enquiryRfqSendAttention(organizationId: string, enquiryId:
       WHEN m.status = 'FAILED_SAFE' AND outbound.status = 'FAILED_SAFE'
         AND COALESCE(outbound."lastError", '') ~* '(daily[[:space:]]+message[[:space:]]*/[[:space:]]*recipient[[:space:]]+limit[[:space:]]+exceeded|(^|[^[:alnum:]_])refusequota([^[:alnum:]_]|$))'
         THEN 'OUTLOOK_DAILY_QUOTA'
+      WHEN m.status IN ('QUEUED', 'FAILED_SAFE') AND m."decisionJson"::jsonb->>'rfqSourceReviewHold' = 'true'
+        THEN 'GOVERNOR_HOLD'
       WHEN m.status IN ('QUEUED', 'FAILED_SAFE') AND m."decisionJson"::jsonb#>>'{outboundGovernor,result,ok}' = 'false'
         THEN CASE WHEN m."decisionJson"::jsonb#>>'{outboundGovernor,result,retryable}' = 'true'
           THEN 'GOVERNOR_RECHECK' ELSE 'GOVERNOR_HOLD' END
@@ -56,7 +58,8 @@ export async function enquiryRfqSendAttention(organizationId: string, enquiryId:
         WHERE b."batchId" = m."batchId" AND a."organizationId" = m."organizationId" AND a."enquiryId" = ${enquiryId})))
       AND m.kind IN ('RFQ_INITIAL', 'RFQ_AMENDMENT')
       AND (m.status IN ('FAILED_SAFE', 'UNCERTAIN')
-        OR (m.status = 'QUEUED' AND m."decisionJson"::jsonb#>>'{outboundGovernor,result,ok}' = 'false')
+        OR (m.status = 'QUEUED' AND (m."decisionJson"::jsonb#>>'{outboundGovernor,result,ok}' = 'false'
+          OR m."decisionJson"::jsonb->>'rfqSourceReviewHold' = 'true'))
         OR (m.status = 'SENT'
         AND m."decisionJson"::jsonb->>'permission' = 'automatic_within_policy'
         AND m."decisionJson"::jsonb->>'providerSimulated' IS DISTINCT FROM 'true'

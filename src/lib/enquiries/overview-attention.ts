@@ -1,7 +1,7 @@
 import { parseJson } from "../json";
 import { discoveryDisplay, publicLeadUrl, type DiscoveryDisplayRow } from "../workflow/sourcing-discovery-display";
 
-type Line = { id: string; lineNo: number; needsProductReview: boolean; covered: boolean };
+type Line = { id: string; lineNo: number; needsProductReview: boolean; covered: boolean; productReviewReasons?: readonly string[] };
 type Evidence = {
   enquiryItemId: string;
   url: string | null;
@@ -26,6 +26,7 @@ export type OverviewAttention = {
 
 const reasonCopy = {
   PRODUCT_CHECK: ["Product details need checking", "These lines have missing or uncertain details. Review them under Products."],
+  PRODUCT_SOURCE: ["A product specification is not tied to its source row", "An earlier version may have read a specification from a different row. Argus will not use these lines for automatic quote requests until the original requirement is confirmed."],
   SPEC_CHECK: ["Supplier specifications need confirmation", "Catalogue leads did not confirm the required fitting type or sizes. These leads were not used for automatic quote requests."],
   CONTACT_CHECK: ["Supplier email is not verified", "A possible supplier was found, but its email was not confirmed for automatic sending. A contact form or phone number does not verify an email address."],
   LEAD_REVIEW: ["A possible supplier needs review", "A public lead is saved, but the search did not verify that it was suitable for automatic outreach."],
@@ -72,7 +73,9 @@ export function enquiryOverviewAttention(input: {
   const unverified = new Set<number>();
   let reviewOnlyCount = 0;
   for (const line of input.lines) {
-    if (line.needsProductReview) note("PRODUCT_CHECK", line.lineNo);
+    if (line.needsProductReview) {
+      note(line.productReviewReasons?.includes("unverified_package_specs") ? "PRODUCT_SOURCE" : "PRODUCT_CHECK", line.lineNo);
+    }
     if (line.covered) continue;
     const search = discovery.get(line.id);
     if (!search) continue;
@@ -185,7 +188,7 @@ export function enquiryOverviewAttention(input: {
     summary = "Some supplier requests could not be sent or their delivery could not be confirmed.";
   } else if (jobFailed) {
     summary = intakeFailed ? "Argus couldn't finish reading the enquiry and its documents." : "The latest processing task for this enquiry didn't finish.";
-  } else if (byReason.has("PRODUCT_CHECK")) {
+  } else if (byReason.has("PRODUCT_CHECK") || byReason.has("PRODUCT_SOURCE")) {
     summary = "Some product information needs review before those lines can move forward.";
   }
   return {

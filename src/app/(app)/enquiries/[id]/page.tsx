@@ -388,12 +388,16 @@ export default async function EnquiryDetailPage({
   const tabApprovals = sellingTab ? quotationApprovals : supplierApprovals;
   const { total, readyForRfq } = overviewTab ? procurementSummary(enquiry.items) : { total: 0, readyForRfq: 0 };
   const attention = ownerOverview ? enquiryOverviewAttention({
-    lines: enquiry.items.map((item) => ({
-      id: item.id,
-      lineNo: item.lineNo,
-      needsProductReview: !procurementReadiness(item).canRequest,
-      covered: Boolean(item.approvedOfferId) || inventoryCoverage(item).covered,
-    })),
+    lines: enquiry.items.map((item) => {
+      const readiness = procurementReadiness(item);
+      return {
+        id: item.id,
+        lineNo: item.lineNo,
+        needsProductReview: !readiness.canRequest,
+        productReviewReasons: readiness.reasons,
+        covered: Boolean(item.approvedOfferId) || inventoryCoverage(item).covered,
+      };
+    }),
     discovery: discoveryRows,
     evidence,
     sends: supplierSends,

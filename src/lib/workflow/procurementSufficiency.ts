@@ -1,24 +1,19 @@
 import { parseStringArray } from "../json";
 import {
-  extractIndustrialAttributesWithProvenance,
-  INDUSTRIAL_SCHEMAS,
   isProcurementBlocking as isProcurementBlockingFromCatalog,
   normalizeField as normalizeFieldFromCatalog,
   resolveIndustrialCategory,
   schemaFor,
-  withoutPackageValveMetadata,
-  type AttributeProvenance,
-  type IndustrialAttributeInput,
   type IndustrialSpec,
 } from "../catalog/industrialSpec";
 import { lookupPipeDimensions } from "../catalog/pipeDimensions";
+import { inspectStoredLineEvidence } from "./sourceRowSafety";
 
 export const normalizeField = normalizeFieldFromCatalog;
 export const isProcurementBlocking = isProcurementBlockingFromCatalog;
 
 export type SufficiencyOutcome =
   | "PROCEED"
-  | "FOUND_IN_PACKAGE"
   | "DERIVED_FROM_STANDARD"
   | "CLARIFICATION_REQUIRED"
   | "NOT_REQUIRED";
@@ -29,7 +24,6 @@ export type SufficiencyResult = {
   outcome: SufficiencyOutcome;
   canProcure: boolean;
   blockingMissing: string[];
-  foundInPackage: SufficiencyEvidence[];
   resolvedOnLine: SufficiencyEvidence[];
   derived: SufficiencyEvidence[];
   ignoredOptional: string[];
@@ -55,80 +49,6 @@ export function derivePipeDimensionsFromStandard(
   };
 }
 
-export type PackageEvidenceInput = string | { source?: string; text: string };
-
-function normalizeEvidence(evidence: PackageEvidenceInput[]): Array<{ source: string; text: string }> {
-  return evidence.map((entry, index) =>
-    typeof entry === "string"
-      ? { source: `package:${index + 1}`, text: entry }
-      : { source: entry.source ?? `package:${index + 1}`, text: entry.text },
-  );
-}
-
-function isLineOnlyAttribute(key: string): boolean {
-  return key === "pressureClass" || key === "pressureRating" || key === "valveType" || key === "operation";
-}
-
-function packageTextFor(evidence: Array<{ source: string; text: string }>): string {
-  return evidence.map((entry) => entry.text).join("\n").slice(0, 60_000);
-}
-
-/**
- * Connects attributes stated elsewhere in the enquiry package to a product line.
- * Only attributes that are currently absent are copied, so an extracted value is
- * never overwritten and the original source evidence stays intact.
- */
-export function resolveIndustrialSpecFromPackage(
-  spec: IndustrialSpec,
-  input: IndustrialAttributeInput,
-  evidence: PackageEvidenceInput[],
-): { spec: IndustrialSpec; filledKeys: string[]; provenance: Record<string, AttributeProvenance> } {
-  const entries = normalizeEvidence(evidence);
-  const schema = INDUSTRIAL_SCHEMAS[spec.category];
-  if (!entries.length || !schema) return { spec, filledKeys: [], provenance: {} };
-
-  const extracted = extractIndustrialAttributesWithProvenance(spec.category, {
-    ...input,
-    extraText: packageTextFor(entries),
-  });
-  const attributes = { ...spec.attributes };
-  const provenance = { ...(spec.attributeProvenance ?? {}) };
-  const filledKeys: string[] = [];
-
-  for (const attribute of schema) {
-    // Package text may include many other workbook rows. A pressure rating
-    // and valve type/operation are item-specific, never inherited from that concatenated text.
-    if (attributes[attribute.key] || isLineOnlyAttribute(attribute.key)) continue;
-    const value = extracted.attributes[attribute.key];
-    if (!value) continue;
-    attributes[attribute.key] = value;
-    const sourceEntry = entries.find((entry) => entry.text.toLowerCase().includes(value.toLowerCase()));
-    provenance[attribute.key] = {
-      ...(extracted.provenance[attribute.key] ?? { source: "DOCUMENT_EXTRACTED" }),
-      ...(extracted.provenance[attribute.key]?.ref || !sourceEntry ? {} : { ref: sourceEntry.source }),
-    };
-    filledKeys.push(attribute.key);
-  }
-
-  if (filledKeys.length === 0) return { spec, filledKeys, provenance: {} };
-
-  return {
-    spec: {
-      ...spec,
-      attributes,
-      attributeProvenance: provenance,
-      missingRequired: schema
-        .filter((attribute) => attribute.required && !attributes[attribute.key])
-        .map((attribute) => attribute.label),
-      missingOptional: schema
-        .filter((attribute) => !attribute.required && !attributes[attribute.key])
-        .map((attribute) => attribute.label),
-    },
-    filledKeys,
-    provenance: Object.fromEntries(filledKeys.map((key) => [key, provenance[key]])),
-  };
-}
-
 export function evaluateProcurementSufficiency(
   line: {
     description?: string | null;
@@ -140,14 +60,13 @@ export function evaluateProcurementSufficiency(
     extractedJson?: string | null;
   },
   options: {
-    packageEvidence?: PackageEvidenceInput[];
     industrialSpec?: { category?: string | null; attributes?: Record<string, string>; missingRequired?: string[] } | null;
   } = {},
 ): SufficiencyResult {
   const category = line.category ?? options.industrialSpec?.category ?? null;
   const resolvedCategory = resolveIndustrialCategory(category) ?? resolveIndustrialCategory(line.description);
   const persisted = line.industrialSpecJson ? safeParseSpec(line.industrialSpecJson) : null;
-  const spec = options.industrialSpec ?? (persisted ? withoutPackageValveMetadata(persisted, line.description ?? "") : null);
+  const spec = options.industrialSpec ?? (persisted ? inspectStoredLineEvidence(persisted, line.description ?? "").spec : null);
   const specCategory = resolveIndustrialCategory(spec?.category) ?? resolvedCategory;
   const attributes = spec?.attributes ?? {};
   const missingRaw = Array.isArray(line.missingFields)
@@ -156,32 +75,16 @@ export function evaluateProcurementSufficiency(
   const missingFromSpec = spec?.missingRequired ?? [];
   const allMissing = [...new Set([...missingRaw, ...missingFromSpec])];
 
-  const evidence = normalizeEvidence(options.packageEvidence ?? []);
-  // Parse the package once for this category. A label merely being mentioned is
-  // not proof that a value exists; only an extracted value can resolve a field.
-  const packageExtracted =
-    evidence.length > 0 && specCategory
-      ? extractIndustrialAttributesWithProvenance(specCategory, {
-          description: line.description ?? "",
-          extraText: packageTextFor(evidence),
-        })
-      : null;
-  const packageAttributes = Object.fromEntries(Object.entries(packageExtracted?.attributes ?? {})
-    .filter(([key]) => !isLineOnlyAttribute(key)));
-  const combinedAttributes = { ...packageAttributes, ...attributes };
-
   const blockingMissing: string[] = [];
-  const foundInPackage: SufficiencyEvidence[] = [];
   const resolvedOnLine: SufficiencyEvidence[] = [];
   const derived: SufficiencyEvidence[] = [];
   const ignoredOptional: string[] = [];
 
-  // Derivation: pipe dimensions can be derived when size + schedule are present,
-  // even when one of those values was found in the package rather than the line.
-  const size = combinedAttributes.nominalSize ?? combinedAttributes.size ?? null;
-  const schedule = combinedAttributes.schedule ?? null;
-  const hasOd = Boolean(combinedAttributes.outsideDiameter);
-  const hasWt = Boolean(combinedAttributes.wallThickness);
+  // Derive dimensions only from the size and schedule on this line.
+  const size = attributes.nominalSize ?? attributes.size ?? null;
+  const schedule = attributes.schedule ?? null;
+  const hasOd = Boolean(attributes.outsideDiameter);
+  const hasWt = Boolean(attributes.wallThickness);
   if (specCategory === "Pipes" && (!hasOd || !hasWt) && size && schedule) {
     const dims = derivePipeDimensionsFromStandard(size, schedule);
     if (dims) {
@@ -203,17 +106,6 @@ export function evaluateProcurementSufficiency(
     // The line already carries the value even if the missing list is stale.
     if (attribute && attributes[attribute.key]) {
       resolvedOnLine.push({ field, source: "line", value: attributes[attribute.key] });
-      continue;
-    }
-
-    // Package evidence can resolve the field without asking. The value is what
-    // matters, not a passing mention of the field name.
-    const packageValue = attribute ? packageAttributes[attribute.key] : undefined;
-    if (packageValue) {
-      const source =
-        evidence.find((entry) => entry.text.toLowerCase().includes(packageValue.toLowerCase()))?.source ??
-        evidence[0]?.source ?? "package";
-      foundInPackage.push({ field, source, value: packageValue });
       continue;
     }
 
@@ -244,22 +136,18 @@ export function evaluateProcurementSufficiency(
   let outcome: SufficiencyOutcome = "PROCEED";
   if (!canProcure) outcome = "CLARIFICATION_REQUIRED";
   else if (derived.length > 0) outcome = "DERIVED_FROM_STANDARD";
-  else if (foundInPackage.length > 0) outcome = "FOUND_IN_PACKAGE";
 
   const reason =
     outcome === "PROCEED"
       ? "All information required for a reliable procurement decision is present."
       : outcome === "DERIVED_FROM_STANDARD"
         ? `Derived ${derived.map((item) => item.field).join(", ")} from ${derived.map((item) => item.source).join(", ")}.`
-        : outcome === "FOUND_IN_PACKAGE"
-          ? `Resolved ${foundInPackage.map((item) => item.field).join(", ")} from the enquiry package.`
-          : `Missing ${uniqueBlocking.join(", ")} prevents a reliable procurement decision.`;
+        : `Missing ${uniqueBlocking.join(", ")} prevents a reliable procurement decision.`;
 
   return {
     outcome,
     canProcure,
     blockingMissing: uniqueBlocking,
-    foundInPackage,
     resolvedOnLine,
     derived,
     ignoredOptional,

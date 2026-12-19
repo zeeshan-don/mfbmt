@@ -9,12 +9,14 @@ import { enquiryRfqSendAttention } from "../src/lib/enquiries/overview-send-atte
 import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
 
 const fakeReview = vi.hoisted(() => vi.fn());
-vi.mock("../src/lib/ai/governor", () => ({ governorEnabled: () => true, reviewWithGovernor: fakeReview }));
+const rollout = vi.hoisted(() => ({ enabled: true }));
+vi.mock("../src/lib/ai/governor", () => ({ governorEnabled: () => rollout.enabled, reviewWithGovernor: fakeReview }));
 
 afterEach(() => {
   configureRecordingTransport(null);
   resetRecordedTransportMessages();
   fakeReview.mockReset();
+  rollout.enabled = true;
 });
 
 it("the real unattended dispatch path holds a contradicted draft, then sends a corrected draft exactly once", async () => {
@@ -47,6 +49,17 @@ it("the real unattended dispatch path holds a contradicted draft, then sends a c
       body: "Line 18: Class 600 gate valve; 4 pcs.", policyVersion: policy.version,
       decision: { permission: "automatic_within_policy" },
     });
+    rollout.enabled = false;
+    await db.enquiryItem.update({ where: { id: item.id }, data: {
+      extractedJson: JSON.stringify({ rowReview: { flags: ["conflicting_source_variant"], reviewed: false } }),
+    } });
+    await expect(dispatchPendingForEnquiry(enquiry.id)).resolves.toMatchObject({ attempted: 0, blocked: 1, sent: 0 });
+    expect(fakeReview).not.toHaveBeenCalled();
+    expect(getRecordedTransportMessages()).toHaveLength(0);
+    await expect(enquiryRfqSendAttention(org.id, enquiry.id)).resolves.toEqual([{ status: "GOVERNOR_HOLD", lineNumbers: [18] }]);
+    await db.enquiryItem.update({ where: { id: item.id }, data: { extractedJson: "{}" } });
+    rollout.enabled = true;
+
     fakeReview.mockResolvedValueOnce({ ok: true, data: { decision: "BLOCK", issue: "WRONG_SPEC", draftExcerpt: "gate valve" } });
     await expect(dispatchPendingForEnquiry(enquiry.id)).resolves.toMatchObject({ attempted: 0, blocked: 1, sent: 0 });
     await expect(dispatchPendingForEnquiry(enquiry.id)).resolves.toMatchObject({ attempted: 0, blocked: 1, sent: 0 });
