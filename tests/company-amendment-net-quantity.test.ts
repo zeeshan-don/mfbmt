@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { rawDb, db } from "../src/lib/db";
 import { runWithTenant } from "../src/lib/tenant";
 import { processSourcingRound } from "../src/lib/unattended/rounds";
+import { applyAcceptedCompanyAmendment } from "../src/lib/unattended/company-amendment-snapshot";
 import { dispatchPendingForEnquiry } from "../src/lib/unattended/planning";
 import { configureRecordingTransport, getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
 
@@ -100,6 +101,38 @@ it("reconciles a postponed, then accepted amendment before preparing any later t
     expect(accepted.map(m => m.body.match(/Updated Qty (\d+) pcs/)?.[1]).sort()).toEqual(["11", "12"]);
     expect((await currentLine()).quantity).toBe(12);
     expect((await currentLine()).allocations.map(a => a.quantity).sort()).toEqual([4, 8]);
+  });
+});
+
+it("does not amend on a batch status flag if the original provider receipt is unresolved", async () => {
+  await fixture(true, async ({ firstItem, tick, amendments }) => {
+    const initial = await db.sourcingMessage.findFirstOrThrow({ where: { kind: "RFQ_INITIAL" } });
+    await db.outboundMessage.update({ where: { id: initial.outboundMessageId! }, data: { status: "UNKNOWN" } });
+    await db.enquiryItem.update({ where: { id: firstItem }, data: { quantity: 11 } });
+    await tick();
+    expect(await amendments()).toHaveLength(0);
+    expect(getRecordedTransportMessages()).toHaveLength(1);
+  });
+});
+
+it("flags a conflicting accepted snapshot exactly once without resending or overwriting it", async () => {
+  await fixture(true, async ({ firstItem, tick, amendments, currentLine }) => {
+    await db.enquiryItem.update({ where: { id: firstItem }, data: { quantity: 11 } });
+    await tick();
+    const [message] = await amendments();
+    expect(message.status).toBe("SENT");
+    const decision = JSON.parse(message.decisionJson);
+    delete decision.companyAmendmentApplied; // Simulate a legacy receipt that never projected cleanly.
+    await db.sourcingMessage.update({ where: { id: message.id }, data: { decisionJson: JSON.stringify(decision) } });
+    const row = await db.sourcingBatchLine.findFirstOrThrow();
+    await db.sourcingBatchLine.update({ where: { id: row.id }, data: { quantity: 999 } });
+    for (let i = 0; i < 2; i++) expect(await db.$transaction(tx => applyAcceptedCompanyAmendment(tx, message))).toBe(false);
+    const [preserved] = await amendments();
+    expect(preserved.status).toBe("SENT");
+    expect(preserved.error).toContain("No replacement");
+    expect((await currentLine()).quantity).toBe(999);
+    expect(await db.sourcingEvent.count({ where: { type: "company.amendment_reconciliation_hold" } })).toBe(1);
+    expect(getRecordedTransportMessages()).toHaveLength(2);
   });
 });
 

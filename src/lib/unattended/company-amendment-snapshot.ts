@@ -18,6 +18,22 @@ const validQty = (n: unknown): n is number => typeof n === "number" && Number.is
 const total = (values: number[]) => Number(values.reduce((sum, n) => sum + n, 0).toPrecision(15));
 
 export async function currentCompanyAmendmentLines(organizationId: string, batchId: string, ids?: string[], client: Prisma.TransactionClient = db): Promise<AmendmentLine[]> {
+  // A batch flag is not a provider receipt. Never amend a queued, ambiguous or mismatched
+  // initial RFQ, or a line that no longer maps to its original customer demands.
+  const batch = await client.sourcingBatch.findFirst({ where: { id: batchId, organizationId, status: { in: ["SENT", "RESPONDING"] } },
+    select: { operationKey: true, supplierEmail: true, correlationToken: true } });
+  if (!batch) return [];
+  const initial = await client.sourcingMessage.findFirst({ where: { organizationId, batchId, kind: "RFQ_INITIAL", status: "SENT",
+    operationKey: batch.operationKey, recipient: batch.supplierEmail }, select: {
+      outboundMessageId: true, decisionJson: true, body: true, subject: true, providerMessageId: true,
+    } });
+  if (!initial?.outboundMessageId || !initial.subject?.includes("[ARGUS-RFQ:" + batch.correlationToken + "]")) return [];
+  const accepted = await client.outboundMessage.findFirst({ where: { organizationId, id: initial.outboundMessageId, status: "SENT",
+    operationKey: batch.operationKey, recipient: batch.supplierEmail }, select: { body: true, subject: true, providerMessageId: true } });
+  if (!accepted || accepted.body !== initial.body || accepted.subject !== initial.subject || accepted.providerMessageId !== initial.providerMessageId) return [];
+  const source = parseJson<Record<string, unknown>>(initial.decisionJson, {});
+  if (!Array.isArray(source.lines)) return [];
+  const initialLines = source.lines;
   const lines = await client.sourcingBatchLine.findMany({ where: { organizationId, batchId, ...(ids ? { id: { in: ids } } : {}),
     batch: { organizationId, status: { in: ["SENT", "RESPONDING"] } } },
     include: { allocations: { include: { demand: true }, orderBy: { id: "asc" } } },
@@ -34,6 +50,9 @@ export async function currentCompanyAmendmentLines(organizationId: string, batch
   const byItem = new Map(covered.map(item => [item.id, item]));
   const result: AmendmentLine[] = [];
   for (const line of lines) {
+    const original = initialLines.filter(row => row?.lineNo === line.lineNo && row.lineRef === line.lineRef);
+    if (original.length !== 1 || !Array.isArray(original[0].demandIds) ||
+        JSON.stringify([...original[0].demandIds].sort()) !== JSON.stringify(line.allocations.map(a => a.demandId).sort())) continue;
     const unit = procurementUnit(line.unit);
     if (!unit || !validQty(line.quantity) || !line.allocations.length) continue;
     const allocations: Allocation[] = [];
@@ -82,17 +101,29 @@ export async function applyAcceptedCompanyAmendment(tx: Prisma.TransactionClient
   if (!batchId || message.kind !== "RFQ_AMENDMENT") return false;
   await tx.$queryRaw`SELECT id FROM "SourcingBatch" WHERE id=${batchId} AND "organizationId"=${organizationId} FOR UPDATE`;
   const receipt = await tx.sourcingMessage.findFirst({ where: { id: message.id, organizationId, batchId, kind: "RFQ_AMENDMENT", status: "SENT" } });
-  if (!receipt?.outboundMessageId) return false;
-  const ledger = await tx.outboundMessage.findFirst({ where: { id: receipt.outboundMessageId, organizationId, operationKey: receipt.operationKey, status: "SENT" } });
-  if (!ledger || ledger.body !== receipt.body || ledger.recipient !== receipt.recipient) return false;
+  if (!receipt) return false; // A queued or uncertain send is not an acceptance.
   const decision = parseJson<Record<string, unknown>>(receipt.decisionJson, {});
+  const hold = async () => {
+    if (decision.companyAmendmentProjectionHold !== true) {
+      const reason = "Sent amendment cannot be reconciled to the exact prior quantities and receipt. No replacement will be sent automatically.";
+      await tx.sourcingMessage.update({ where: { id: receipt.id }, data: { error: reason,
+        decisionJson: stringifyJson({ ...decision, companyAmendmentProjectionHold: true }) } });
+      await tx.sourcingEvent.create({ data: { organizationId, enquiryId: receipt.enquiryId, type: "company.amendment_reconciliation_hold",
+        payloadJson: stringifyJson({ messageId: receipt.id, batchId, reason }) } });
+    }
+    return false;
+  };
+  if (!receipt.outboundMessageId) return hold();
+  const ledger = await tx.outboundMessage.findFirst({ where: { id: receipt.outboundMessageId, organizationId, operationKey: receipt.operationKey, status: "SENT" } });
+  if (!ledger || ledger.body !== receipt.body || ledger.subject !== receipt.subject || ledger.recipient !== receipt.recipient ||
+      ledger.providerMessageId !== receipt.providerMessageId) return hold();
   if (decision.companyAmendmentApplied === true) return true;
   const frozen = decision.companyAmendmentV1;
   if (!Array.isArray(frozen) || !frozen.length || frozen.some(row => typeof row?.id !== "string" ||
     !validQty(row.before) || !validQty(row.quantity) || !Array.isArray(row.allocations) || !row.allocations.length ||
-    row.allocations.some((a: Allocation) => typeof a?.id !== "string" || !validQty(a.before) || !validQty(a.after)))) return false;
+    row.allocations.some((a: Allocation) => typeof a?.id !== "string" || !validQty(a.before) || !validQty(a.after)))) return hold();
   const plan = frozen as AmendmentLine[];
-  if (companyAmendmentBody(plan) !== receipt.body || new Set(plan.map(row => row.id)).size !== plan.length) return false;
+  if (companyAmendmentBody(plan) !== receipt.body || new Set(plan.map(row => row.id)).size !== plan.length) return hold();
   // Lock is common to planners/finalizers. Validate the whole transition before writing any part.
   const lines = await tx.sourcingBatchLine.findMany({ where: { organizationId, batchId, id: { in: plan.map(row => row.id) } },
     include: { allocations: { orderBy: { id: "asc" } } } });
@@ -106,7 +137,7 @@ export async function applyAcceptedCompanyAmendment(tx: Prisma.TransactionClient
           const cur = line.allocations[i];
           return cur.id !== a.id || cur.organizationId !== organizationId || cur.demandId !== a.demandId ||
             cur.enquiryId !== a.enquiryId || cur.enquiryItemId !== a.enquiryItemId || cur.quantity !== a.before || procurementUnit(cur.unit) !== procurementUnit(row.unit);
-        })) return false;
+        })) return hold();
   }
   for (const row of plan) {
     await tx.sourcingBatchLine.update({ where: { id: row.id }, data: { quantity: row.quantity } });
@@ -114,6 +145,6 @@ export async function applyAcceptedCompanyAmendment(tx: Prisma.TransactionClient
       await tx.sourcingBatchLineAllocation.update({ where: { id: a.id }, data: { quantity: a.after } });
     }
   }
-  await tx.sourcingMessage.update({ where: { id: receipt.id }, data: { decisionJson: stringifyJson({ ...decision, companyAmendmentApplied: true }) } });
+  await tx.sourcingMessage.update({ where: { id: receipt.id }, data: { error: null, decisionJson: stringifyJson({ ...decision, companyAmendmentProjectionHold: false, companyAmendmentApplied: true }) } });
   return true;
 }
