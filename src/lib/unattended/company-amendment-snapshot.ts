@@ -17,6 +17,9 @@ const equalQty = (a: number, b: number) => Math.abs(a - b) <= 8 * Number.EPSILON
 const validQty = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
 const total = (values: number[]) => Number(values.reduce((sum, n) => sum + n, 0).toPrecision(15));
 
+const exactSpecValue = (value: unknown): unknown => Array.isArray(value) ? value.map(exactSpecValue)
+  : typeof value === "string" ? originalDemandIdentity(value) : value ?? null;
+
 export async function currentCompanyAmendmentLines(organizationId: string, batchId: string, ids?: string[], client: Prisma.TransactionClient = db): Promise<AmendmentLine[]> {
   // A batch flag is not a provider receipt. Never amend a queued, ambiguous or mismatched
   // initial RFQ, or a line that no longer maps to its original customer demands.
@@ -53,6 +56,7 @@ export async function currentCompanyAmendmentLines(organizationId: string, batch
     const original = initialLines.filter(row => row?.lineNo === line.lineNo && row.lineRef === line.lineRef);
     if (original.length !== 1 || !Array.isArray(original[0].demandIds) ||
         JSON.stringify([...original[0].demandIds].sort()) !== JSON.stringify(line.allocations.map(a => a.demandId).sort())) continue;
+    const frozenSpec = parseJson<Record<string, unknown>>(line.specsJson, {});
     const unit = procurementUnit(line.unit);
     if (!unit || !validQty(line.quantity) || !line.allocations.length) continue;
     const allocations: Allocation[] = [];
@@ -62,8 +66,14 @@ export async function currentCompanyAmendmentLines(organizationId: string, batch
           d.enquiryId !== item.enquiryId || a.enquiryId !== item.enquiryId || !["BATCHED", "QUOTED"].includes(d.status) ||
           !procurementReadiness(item).canRequest || item.quantity !== d.quantity || !validQty(d.toSource) || !validQty(a.quantity) ||
           procurementUnit(item.unit) !== unit || procurementUnit(a.unit) !== unit || procurementUnit(d.unit) !== unit ||
-          originalDemandIdentity(item.description) !== originalDemandIdentity(line.description) ||
-          canonicalKeyForItem(item, { commercialContext: "currency:" + (item.enquiry.currency ?? "AED") }).key !== line.canonicalKey) break;
+          originalDemandIdentity(item.description) !== originalDemandIdentity(line.description)) break;
+      const { key, spec } = canonicalKeyForItem(item, { commercialContext: "currency:" + (item.enquiry.currency ?? "AED") });
+      if (key !== line.canonicalKey || !Object.entries(spec).every(([field, value]) => {
+        // These two are collection-level fields, not product variants. Keep punctuation in every other identifier:
+        // canonical lookup keys deliberately collapse punctuation, but an amendment must preserve the exact quoted variant.
+        if (field === "deliveryLocation" || field === "deliveryDeadline") return true;
+        return JSON.stringify(exactSpecValue(value)) === JSON.stringify(exactSpecValue(frozenSpec[field]));
+      })) break;
       // Re-evaluate physical stock and reservations, rather than trusting discovery cached before a buyer edit.
       const { toSource, status } = inventoryCoverage(item);
       if (status === "CLARIFY" || (status === "UNCHECKED" && (d.stockQty > 0 || item.quantityFromStock > 0))) break;

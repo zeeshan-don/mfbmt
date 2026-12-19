@@ -28,9 +28,11 @@ async function fixture(merged: boolean, test: (ctx: {
     for (let i = 0; i < (merged ? 2 : 1); ++i) {
       const quantity = i === 0 ? 10 : 4, stock = i === 0 ? 4 : 0;
       const enquiry = await db.enquiry.create({ data: { organizationId, publicRef: "Q-" + key + "-" + i, channel: "EMAIL",
-        customerName: "Example Buyer " + i, rawText: description, status: "READY", currency: "AED" } });
+        customerName: "Example Buyer " + i, rawText: description, status: "READY", currency: "AED",
+        // These emails arrived before the scheduled round; don't race database and JS clock precision at the cutoff.
+        createdAt: new Date(Date.now() - 60_000) } });
       const item = await db.enquiryItem.create({ data: { organizationId, enquiryId: enquiry.id, lineNo: 1, description,
-        category: "Valves", material: "SS316", size: "2 inch", pressureRating: "PN16", quantity, unit: "pcs", reviewStatus: "CONFIRMED",
+        category: "Valves", brand: "Synthetic/Brand", material: "SS316", size: "2 inch", pressureRating: "PN16", quantity, unit: "pcs", reviewStatus: "CONFIRMED",
         inventoryCheckedAt: new Date(), quantityFromStock: stock, quantityToSource: quantity - stock,
         ...(stock ? { inventoryStatus: "PARTIAL", stockMatchStatus: "EXACT", matchedProductId: product.id } : { inventoryStatus: "NONE" }) } });
       ids.push(item.id);
@@ -50,6 +52,9 @@ async function fixture(merged: boolean, test: (ctx: {
     const currentLine = () => db.sourcingBatchLine.findFirstOrThrow({ where: { organizationId }, include: { allocations: true } });
     const amendments = () => db.sourcingMessage.findMany({ where: { organizationId, kind: "RFQ_AMENDMENT" } });
     expect((await tick())?.batches.dispatched).toBe(1);
+    const initial = await currentLine();
+    expect(initial.allocations).toHaveLength(merged ? 2 : 1);
+    expect(initial.quantity).toBe(merged ? 10 : 6);
     await test({ organizationId, firstItem: ids[0], secondItem: ids[1], tick, currentLine, amendments });
   });
 }
@@ -136,10 +141,10 @@ it("flags a conflicting accepted snapshot exactly once without resending or over
   });
 });
 
-it.each(["unit", "grade"] as const)("holds the whole merged line if a member's %s no longer matches", async field => {
+it.each(["unit", "grade", "brand"] as const)("holds the whole merged line if a member's %s no longer matches", async field => {
   await fixture(true, async ({ firstItem, secondItem, tick, amendments, currentLine }) => {
     await db.enquiryItem.update({ where: { id: firstItem }, data: { quantity: 11 } });
-    await db.enquiryItem.update({ where: { id: secondItem! }, data: field === "unit" ? { unit: "kg" } : { grade: "304" } });
+    await db.enquiryItem.update({ where: { id: secondItem! }, data: field === "unit" ? { unit: "kg" } : field === "grade" ? { grade: "304" } : { brand: "Synthetic-Brand" } });
     await tick();
     expect(await amendments()).toHaveLength(0);
     expect((await currentLine()).quantity).toBe(10);
