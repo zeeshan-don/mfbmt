@@ -6,6 +6,7 @@ import { compareOutreachCandidates, hasOfficialOutreachContact, normalizeOutreac
 import { rfqLineDescription } from "./rfqSpecs";
 import { formatSupplierRfq, provisionalFastenerQuoteFields, type ProvisionalFastenerField } from "./supplierRfq";
 import { currentCustomerQuoteCurrency, queuedRfqCurrencies, queuedRfqCurrencyIsSupported, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
+import { consolidatedRfqSupplierIsEligible, verifiedSupplierDispatchAttachments } from "./supplierDispatchSafety";
 import type { RfqPresentation } from "./rfqPresentation";
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
@@ -1110,7 +1111,7 @@ function matchesCommercialRecipient(queued: string, current: string | null | und
 async function prepareCommercialDispatch(
   message: DispatchMessage,
   policy: SourcingPolicyRecord | null,
-): Promise<PreparedCommercialDispatch | { ok: false; reason: string }> {
+): Promise<PreparedCommercialDispatch | { ok: false; reason: string; supplierSafetyHold?: true }> {
   const decision = parseJson<Record<string, unknown>>(message.decisionJson, {});
   const html = typeof decision.html === "string" ? decision.html : null;
   const relatedId = typeof decision.relatedId === "string" ? decision.relatedId : null;
@@ -1375,16 +1376,15 @@ async function prepareCommercialDispatch(
     };
   }
   // Supplier messages: real binary attachments + correct thread headers.
-  const attachments: TransportAttachment[] = [];
-  const attachmentHashes: Array<{ filename: string; sha256: string; size: number }> = [];
-  const storedAttachments = parseJson<Array<{ filename: string; contentType: string; storagePath?: string }>>(message.attachmentStorageJson ?? "[]", []);
-  for (const entry of storedAttachments) {
-    if (!entry.storagePath) continue;
-    const content = await readBuffer(entry.storagePath).catch(() => null);
-    if (!content) continue;
-    attachments.push({ filename: entry.filename, content, contentType: entry.contentType });
-    attachmentHashes.push({ filename: entry.filename, sha256: bufferHash(content), size: content.length });
-  }
+  const verified = await verifiedSupplierDispatchAttachments({
+    attachmentsJson: message.attachmentsJson,
+    attachmentStorageJson: message.attachmentStorageJson,
+    companyRfq: Boolean(message.batchId) && (message.kind === "RFQ_INITIAL" || message.kind === "RFQ_AMENDMENT"),
+    body: message.body,
+    html,
+  }, readBuffer);
+  if (!verified.ok) return verified;
+  const { attachments, attachmentHashes } = verified;
   let threadId: string | null = null;
   let inReplyTo: string | null = null;
   let references: string | null = null;
@@ -1407,39 +1407,51 @@ async function prepareCommercialDispatch(
   return { ok: true, attachments, threadId, inReplyTo, references, html, attachmentHashes };
 }
 
+const batchSupplierDispatchHold = "The consolidated RFQ recipient is no longer eligible or does not match the queued supplier address. No email was sent; review the supplier and rebuild the draft if the contact changed.";
+
+async function currentBatchSupplierIsEligible(
+  message: DispatchMessage,
+  batch: { supplierId: string; supplierEmail: string; status: string },
+): Promise<boolean> {
+  const supplier = await db.supplier.findFirst({
+    where: { id: batch.supplierId, organizationId: message.organizationId },
+    select: { status: true, isDemo: true, doNotContact: true, bouncedAt: true, email: true,
+      contacts: { select: { email: true }, orderBy: [{ isPrimary: "desc" }, { id: "asc" }] } },
+  });
+  if (!supplier) return false;
+  const addresses = [supplier.email, ...supplier.contacts.map(({ email }) => email)]
+    .flatMap((email) => normalizeOutreachEmail(email) ?? []);
+  const excluded = await db.excludedContact.findMany({ where: { organizationId: message.organizationId,
+    OR: addresses.map((identifier) => ({ identifier: { equals: identifier, mode: "insensitive" } })),
+  }, select: { identifier: true } });
+  return consolidatedRfqSupplierIsEligible({
+    queuedRecipient: message.recipient, pinnedBatchRecipient: batch.supplierEmail, batchStatus: batch.status,
+    supplier, excluded: excluded.map(({ identifier }) => identifier),
+    requireCanonical: message.kind === "RFQ_INITIAL" || message.kind === "RFQ_AMENDMENT",
+  });
+}
+
+async function holdSupplierDispatch(message: DispatchMessage, reason: string): Promise<void> {
+  if (message.error === reason) return;
+  await db.sourcingMessage.updateMany({
+    where: { id: message.id, organizationId: message.organizationId, status: { in: ["QUEUED", "FAILED_SAFE"] },
+      decisionJson: message.decisionJson },
+    data: { error: reason },
+  });
+}
+
 async function currentOutboundEvidence(message: DispatchMessage, prepared: PreparedCommercialDispatch): Promise<Record<string, unknown> | null> {
   if (prepared.governorEvidence) return prepared.governorEvidence;
   const decision = parseJson<Record<string, unknown>>(message.decisionJson, {});
-  // Compare the actual fetched files with the queued manifest. Never review
-  // a spreadsheet cover note as though its missing attachment were present.
-  const manifest = parseJson<Array<{ filename: string; sha256: string; sizeBytes: number }>>(message.attachmentStorageJson, []);
-  const expected = parseJson<unknown[]>(message.attachmentsJson, []);
-  if (!Array.isArray(manifest) || !Array.isArray(expected) ||
-      manifest.length !== expected.length || manifest.length !== prepared.attachmentHashes.length ||
-      manifest.some((file, index) => file.filename !== prepared.attachmentHashes[index]?.filename ||
-        file.sha256 !== prepared.attachmentHashes[index]?.sha256 || file.sizeBytes !== prepared.attachmentHashes[index]?.size)) return null;
-
   if (message.batchId) {
     const batch = await db.sourcingBatch.findFirst({
       where: { id: message.batchId, organizationId: message.organizationId },
       select: {
-        supplierId: true, supplierEmail: true, correlationToken: true,
+        supplierId: true, supplierEmail: true, correlationToken: true, status: true,
         lines: { orderBy: { lineNo: "asc" }, select: { lineNo: true, lineRef: true, description: true, quantity: true, unit: true } },
       },
     });
-    const recipient = normalizeOutreachEmail(message.recipient);
-    if (!recipient || !batch?.lines.length || normalizeOutreachEmail(batch.supplierEmail) !== recipient) return null;
-    const [supplier, suppressed] = await Promise.all([
-      db.supplier.findFirst({
-        where: { id: batch.supplierId, organizationId: message.organizationId },
-        select: { status: true, isDemo: true, doNotContact: true, bouncedAt: true, email: true,
-          contacts: { select: { email: true }, orderBy: [{ isPrimary: "desc" }, { id: "asc" }] } },
-      }),
-      db.excludedContact.findFirst({ where: { identifier: { equals: recipient, mode: "insensitive" } }, select: { id: true } }),
-    ]);
-    if (!supplier || suppressed || supplier.doNotContact || supplier.bouncedAt || supplier.isDemo ||
-        !["ACTIVE", "UNVERIFIED"].includes(supplier.status) ||
-        ![supplier.email, ...supplier.contacts.map((entry) => entry.email)].some((email) => normalizeOutreachEmail(email) === recipient)) return null;
+    if (!batch?.lines.length || !(await currentBatchSupplierIsEligible(message, batch))) return null;
 
     const amendedIds = Array.isArray(decision.amendedAllocationIds)
       ? decision.amendedAllocationIds.filter((value): value is string => typeof value === "string") : [];
@@ -1884,6 +1896,10 @@ export async function dispatchPendingForEnquiry(
     const prepared = await prepareCommercialDispatch(message, policy);
     if (!prepared.ok) {
       blocked += 1;
+      if (prepared.supplierSafetyHold) {
+        await holdSupplierDispatch(message, prepared.reason);
+        continue;
+      }
       await db.sourcingMessage.update({
         where: { id: message.id },
         data: { status: "CANCELLED", error: prepared.reason.slice(0, 500) },
@@ -1913,6 +1929,19 @@ export async function dispatchPendingForEnquiry(
       continue;
     }
     const reviewedMessage = governance.reviewedDecision ? { ...message, decisionJson: governance.reviewedDecision } : message;
+    // Check current supplier and pinned address after any slow model review;
+    // this independently covers the threadless company-round RFQ path.
+    if (isRfq && reviewedMessage.batchId) {
+      const batch = await db.sourcingBatch.findFirst({
+        where: { id: reviewedMessage.batchId, organizationId: reviewedMessage.organizationId },
+        select: { supplierId: true, supplierEmail: true, status: true },
+      });
+      if (!batch || !(await currentBatchSupplierIsEligible(reviewedMessage, batch))) {
+        await holdSupplierDispatch(reviewedMessage, batchSupplierDispatchHold);
+        blocked += 1;
+        continue;
+      }
+    }
     // Always refresh current source rows at the claim boundary, even with
     // the model disabled. The claim also compares the queued text/metadata.
     if (isRfq && !(await currentRfqLinesAreReady(reviewedMessage))) {
