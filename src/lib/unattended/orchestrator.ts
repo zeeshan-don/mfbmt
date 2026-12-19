@@ -17,7 +17,7 @@ import {
 } from "./planning";
 import { queueClarificationsForEnquiry, startNegotiationRound } from "./replies";
 import { chooseRfqPresentation, type RfqOptionalQuestion, type RfqPresentationSignals } from "./rfqPresentation";
-import { explicitSupplierQuoteCurrency } from "./supplierRfq";
+import { currentCustomerQuoteCurrency, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
 import { computeAllocationCandidate, releaseAllocationPlan, checkReleasedPlanValidity } from "./allocation";
 import {
   createAndSendCustomerQuotation,
@@ -40,7 +40,7 @@ async function choosePresentationForNewRfq(
 ) {
   if (lines.length === 0) return null;
   try {
-    const enquiry = await db.enquiry.findUnique({ where: { id: enquiryId }, select: { deliveryLocation: true, deliveryDate: true, rawText: true } });
+    const enquiry = await db.enquiry.findUnique({ where: { id: enquiryId }, select: { deliveryLocation: true, deliveryDate: true, ...rfqCustomerTermSourceSelect } });
     if (!enquiry) return null;
     const relevantQuestions: RfqOptionalQuestion[] = ["ALTERNATIVE_OFFER"];
     if (lines.some((line) => line.toSource > 1)) relevantQuestions.push("PARTIAL_SUPPLY");
@@ -53,7 +53,7 @@ async function choosePresentationForNewRfq(
       hasDeliveryLocation: Boolean(enquiry.deliveryLocation?.trim()),
       hasDeliveryDate: Boolean(enquiry.deliveryDate),
       // Enquiry.currency defaults to AED even when the customer did not request it.
-      hasCurrency: Boolean(explicitSupplierQuoteCurrency(enquiry.rawText)),
+      hasCurrency: Boolean(currentCustomerQuoteCurrency(enquiry)),
       relevantQuestions,
     });
   } catch {

@@ -241,6 +241,7 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
         attachmentFetchIncomplete: !excluded && input.channel==="EMAIL" && input.attachmentFetchIncomplete===true ? true : undefined,
         simpleBodyTable: !excluded && simpleBodyTable ? true : undefined,
         htmlReplyScope: !excluded ? htmlReplyScope : undefined,
+        authoredRfqTermsVersion: !excluded && input.channel==="EMAIL" ? 1 : undefined,
         bodyTruncated: !excluded && input.channel==="EMAIL" && bodyTruncated ? true : undefined,
         pendingMedia: excluded ? [] : (input.mediaRefs ?? []),
         whatsappPriceEligible: input.channel === "WHATSAPP" && !excluded && input.whatsappPriceEligible === true ? true : undefined,

@@ -4,7 +4,8 @@ import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { compareOutreachCandidates, hasOfficialOutreachContact, normalizeOutreachEmail, shortlistOutreach, supplierOutreachAddress, type OutreachCandidate, type PriorOutreachSlot } from "./outreachShortlist";
 import { rfqLineDescription } from "./rfqSpecs";
-import { explicitSupplierQuoteCurrency, formatSupplierRfq, provisionalFastenerQuoteFields, type ProvisionalFastenerField } from "./supplierRfq";
+import { formatSupplierRfq, provisionalFastenerQuoteFields, type ProvisionalFastenerField } from "./supplierRfq";
+import { currentCustomerQuoteCurrency, queuedRfqCurrencies, queuedRfqCurrencyIsSupported, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
 import type { RfqPresentation } from "./rfqPresentation";
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
@@ -638,7 +639,7 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
   }
   const enquiry = await client.enquiry.findUniqueOrThrow({
     where: { id: enquiryId },
-    select: { publicRef: true, deliveryLocation: true, deliveryDate: true, rawText: true },
+    select: { publicRef: true, deliveryLocation: true, deliveryDate: true, ...rfqCustomerTermSourceSelect },
   });
   const policy = await client.sourcingPolicy.findFirst();
 
@@ -706,7 +707,7 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
       enquiryPublicRef: enquiry.publicRef,
       deliveryLocation: enquiry.deliveryLocation,
       deliveryDate: enquiry.deliveryDate,
-      requestedCurrency: explicitSupplierQuoteCurrency(enquiry.rawText),
+      requestedCurrency: currentCustomerQuoteCurrency(enquiry),
       presentation,
       lines: lineItems.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined,
         provisionalQuoteFields: policy?.commercialWorkflow === "OWNER_APPROVAL" ? line.provisionalQuoteFields : undefined })),
@@ -941,7 +942,7 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
 
   const enquiry = await client.enquiry.findUniqueOrThrow({
     where: { id: enquiryId },
-    select: { publicRef: true, deliveryLocation: true, deliveryDate: true, rawText: true },
+    select: { publicRef: true, deliveryLocation: true, deliveryDate: true, ...rfqCustomerTermSourceSelect },
   });
   const policy = await client.sourcingPolicy.findFirst();
   const now = sourcingNow();
@@ -986,7 +987,7 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
       enquiryPublicRef: enquiry.publicRef,
       deliveryLocation: enquiry.deliveryLocation,
       deliveryDate: enquiry.deliveryDate,
-      requestedCurrency: explicitSupplierQuoteCurrency(enquiry.rawText),
+      requestedCurrency: currentCustomerQuoteCurrency(enquiry),
       presentation,
       lines: change.added.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined,
         provisionalQuoteFields: policy?.commercialWorkflow === "OWNER_APPROVAL" ? line.provisionalQuoteFields : undefined })),
@@ -1473,7 +1474,7 @@ async function currentOutboundEvidence(message: DispatchMessage, prepared: Prepa
   if (!recipient || !thread?.lines.length || normalizeOutreachEmail(thread.supplierEmail) !== recipient) return null;
   const enquiry = await db.enquiry.findFirst({
     where: { id: message.enquiryId, organizationId: message.organizationId },
-    select: { publicRef: true, deliveryLocation: true, deliveryDate: true, rawText: true },
+    select: { publicRef: true, deliveryLocation: true, deliveryDate: true, ...rfqCustomerTermSourceSelect },
   });
   if (!enquiry) return null;
   const items = await db.enquiryItem.findMany({
@@ -1504,7 +1505,7 @@ async function currentOutboundEvidence(message: DispatchMessage, prepared: Prepa
   return {
     rfqReference: enquiry.publicRef, correlationToken: thread.correlationToken,
     deliveryLocation: enquiry.deliveryLocation, deliveryDate: enquiry.deliveryDate,
-    requestedCurrency: explicitSupplierQuoteCurrency(enquiry.rawText),
+    requestedCurrency: currentCustomerQuoteCurrency(enquiry),
     lines: lines.map((line) => {
       const { id: _id, ...specs } = byId.get(line.enquiryItemId)!;
       return { lineNo: line.lineNo, quantity: line.requestedQty, unit: line.unit, ...specs };
@@ -1555,6 +1556,10 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
     });
   }
   if (!message.threadId) return false;
+  if (queuedRfqCurrencies(message.body).length) {
+    const source = await db.enquiry.findFirst({ where: { id: enquiryId, organizationId }, select: rfqCustomerTermSourceSelect });
+    if (!queuedRfqCurrencyIsSupported(message.body, source)) return false;
+  }
   const thread = await db.supplierThread.findFirst({
     where: { id: message.threadId, organizationId, enquiryId },
     select: { lines: { where: { organizationId }, select: { enquiryItemId: true, lineNo: true, requestedQty: true,
