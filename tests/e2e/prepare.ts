@@ -1,6 +1,7 @@
 import { execSync } from "node:child_process";
 import { PrismaClient } from "@prisma/client";
 import { requireE2eDatabaseUrl } from "./e2e-database";
+import { E2E_STORAGE_ENV } from "./e2e-storage";
 
 /**
  * Prepares a dedicated, disposable PostgreSQL schema for Playwright.
@@ -86,6 +87,7 @@ async function main() {
   execSync("npx tsx src/scripts/seed.ts", {
     env: {
       ...process.env,
+      ...E2E_STORAGE_ENV,
       DATABASE_URL: url,
       NODE_ENV: "test",
       DEMO_MODE: "true",

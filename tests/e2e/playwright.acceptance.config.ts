@@ -1,5 +1,6 @@
 import { defineConfig, devices } from "@playwright/test";
 import { describeE2eDatabase, requireE2eDatabaseUrl } from "./e2e-database";
+import { E2E_STORAGE_ENV } from "./e2e-storage";
 
 const configuredPort = process.env.PORT ?? "3100";
 if (!/^\d{1,5}$/.test(configuredPort) || Number(configuredPort) < 1 || Number(configuredPort) > 65535) {
@@ -31,8 +32,7 @@ const offlineProviders = {
   BRAVE_SEARCH_API_KEY: "",
   EMAIL_INTAKE_PROVIDER: "none",
   EXCHANGE_RATE_PROVIDER: "none",
-  STORAGE_DRIVER: "local",
-  STORAGE_ROOT: "./tmp-verify/e2e-storage",
+  ...E2E_STORAGE_ENV,
   QSTASH_TOKEN: "",
   PUSHER_APP_ID: "",
   NEXT_PUBLIC_PUSHER_KEY: "",

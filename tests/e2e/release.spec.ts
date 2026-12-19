@@ -89,16 +89,24 @@ test("owner login, dashboard, navigation and logout", async ({ page }) => {
 
   for (const [label, heading] of [
     ["Enquiries", "Enquiries"],
-    ["Sourcing", "Sourcing"],
+    ["Sourcing", "Sourcing Agent"],
     ["Inventory", "Inventory"],
     ["Suppliers", "Suppliers"],
     ["Approvals", "Approvals"],
-    ["Activity", "Activity"],
+    ["Activity history", "Activity"],
     ["Settings", "Settings"],
   ] as const) {
     const mobileMenu = page.getByRole("button", { name: "Open navigation menu" });
-    if (await mobileMenu.isVisible()) await mobileMenu.click();
-    const nav = page.getByRole("navigation", { name: "Main", exact: true }).filter({ visible: true });
+    const mobile = await mobileMenu.isVisible();
+    if (mobile) await mobileMenu.click();
+    let nav = mobile
+      ? page.getByRole("dialog", { name: "Navigation" }).getByRole("navigation", { name: "Main" })
+      : page.getByRole("navigation", { name: "Main", exact: true }).filter({ visible: true });
+    if (!mobile && ["Sourcing", "Activity history"].includes(label)) {
+      const more = page.locator("aside details").filter({ has: page.locator("summary", { hasText: /^More\b/ }) });
+      if (!(await more.evaluate((el) => (el as HTMLDetailsElement).open))) await more.locator("summary").click();
+      nav = more.getByRole("navigation", { name: "Main" });
+    }
     await nav.getByRole("link", label === "Approvals" ? { name: /^Approvals\b/ } : { name: label, exact: true }).click();
     await expect(page.getByRole("heading", { name: heading, exact: true }).first()).toBeVisible();
     await expect(page.getByText("Application error")).toHaveCount(0);
@@ -219,7 +227,7 @@ test("staff cannot approve through a direct server-action request", async ({ pag
     await route.abort();
   });
 
-  await page.getByRole("button", { name: /Approve selected supplier/i }).click();
+  await page.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(() => Boolean(captured), { timeout: 10_000 }).toBe(true);
   const actionRequest = captured!;
   expect(actionRequest.headers["next-action"]).toBeTruthy();
@@ -262,6 +270,7 @@ test("complete approval, quotation approval and PDF flow on an isolated copy", a
   await page.goto(`/enquiries/${fixture.enquiryId}`);
   const workspace = page.getByRole("navigation", { name: "Enquiry workspace" });
   await workspace.getByRole("link", { name: "Supplier quotes", exact: true }).click();
+  await page.getByText("Supplier search by product", { exact: true }).click();
   await expect(page.getByText("Supplier approved", { exact: true }).first()).toBeVisible();
   await workspace.getByRole("link", { name: "Selling price", exact: true }).click();
   await expect(page.getByRole("button", { name: "Prepare customer quotation" })).toBeVisible();
@@ -280,12 +289,18 @@ test("complete approval, quotation approval and PDF flow on an isolated copy", a
     where: { entityId: quotationId, type: "CUSTOMER_QUOTATION", status: "PENDING" },
   });
   expect(approval).not.toBeNull();
-  await page.goto(`/approvals/${approval!.id}`);
-  await page.waitForTimeout(800);
+  await page.getByRole("link", { name: "Review the approval" }).click();
+  await expect(page).toHaveURL(`/approvals/${approval!.id}`);
+  await expect(page.getByRole("heading", { name: "Customer quotation approval" })).toBeVisible();
   await Promise.all([
-    page.waitForURL(/\/quotations\//),
-    page.getByRole("button", { name: "Approve quotation" }).click(),
+    page.waitForURL(/\/approvals\?decided=1$/),
+    page.getByRole("button", { name: "Approve without sending", exact: true }).click(),
   ]);
+  await expect(db.approval.findUnique({ where: { id: approval!.id } })).resolves.toMatchObject({ status: "APPROVED" });
+  await expect(db.customerQuotation.findUnique({ where: { id: quotationId } })).resolves.toMatchObject({ status: "APPROVED", sentAt: null });
+  await page.locator(`a[href="/approvals/${approval!.id}"]`).click();
+  await page.getByRole("link", { name: "Edit quotation draft", exact: true }).click();
+  await expect(page).toHaveURL(`/quotations/${quotationId}`);
   await Promise.all([
     page.waitForURL(/pdf=1/),
     page.getByRole("button", { name: "Create PDF" }).click(),

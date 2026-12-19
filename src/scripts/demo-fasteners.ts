@@ -132,7 +132,7 @@ export async function seedFastenerWalkthrough(db: TenantDb): Promise<{ created: 
   for (const row of SUPPLIERS) suppliers.push(await getOrCreateSupplier(db, row));
 
   // One product with enough stock, one short, and the parts referenced by offers.
-  await getOrCreateProduct(db, {
+  const boltProduct = await getOrCreateProduct(db, {
     sku: "DEMO-FAST-HB-M10-30-88Z",
     name: "Hex bolt ISO 4017 M10 x 1.5 x 30 mm, class 8.8, zinc plated, carbon steel (sample)",
     specDescription:
@@ -140,7 +140,7 @@ export async function seedFastenerWalkthrough(db: TenantDb): Promise<{ created: 
     onHand: 500,
     locationId: location.id,
   });
-  await getOrCreateProduct(db, {
+  const nutProduct = await getOrCreateProduct(db, {
     sku: "DEMO-FAST-HN-M12-175-8HDG",
     name: "Hex nut ISO 4032 M12 x 1.75, class 8, hot-dip galvanized, carbon steel (sample)",
     specDescription:
@@ -160,6 +160,8 @@ export async function seedFastenerWalkthrough(db: TenantDb): Promise<{ created: 
     "Hex nut ISO 4032 M12 x 1.75 class 8 hot-dip galvanized carbon steel",
   );
   const rodSpec = specFrom("Threaded rod M8 x 1.25 zinc plated carbon steel");
+  // The stock numbers are backed by actual sample SKUs and stock records.
+  const inventoryCheckedAt = new Date();
 
   const enquiry = await db.enquiry.create({
     data: {
@@ -194,6 +196,9 @@ export async function seedFastenerWalkthrough(db: TenantDb): Promise<{ created: 
             unit: "pcs",
             quantity: 200,
             quantityFromStock: 200,
+            matchedProductId: boltProduct.id,
+            stockMatchStatus: "EXACT",
+            inventoryCheckedAt,
             quantityToSource: 0,
             inventoryStatus: "AVAILABLE",
             sourcingStatus: "NOT_REQUIRED",
@@ -224,6 +229,9 @@ export async function seedFastenerWalkthrough(db: TenantDb): Promise<{ created: 
             unit: "pcs",
             quantity: 300,
             quantityFromStock: 100,
+            matchedProductId: nutProduct.id,
+            stockMatchStatus: "EXACT",
+            inventoryCheckedAt,
             quantityToSource: 200,
             inventoryStatus: "PARTIAL",
             sourcingStatus: "AWAITING_APPROVAL",
@@ -383,11 +391,11 @@ export async function seedFastenerWalkthrough(db: TenantDb): Promise<{ created: 
     meta: { sample: true },
   });
 
-  await seedQuotedDemo(db, owner?.id ?? null);
+  await seedQuotedDemo(db, owner?.id ?? null, boltProduct.id, inventoryCheckedAt);
   return { created: true };
 }
 
-async function seedQuotedDemo(db: TenantDb, ownerId: string | null) {
+async function seedQuotedDemo(db: TenantDb, ownerId: string | null, boltProductId: string, inventoryCheckedAt: Date) {
   if (await db.enquiry.findFirst({ where: { publicRef: FASTENER_DEMO_REFS.quoted } })) return;
 
   const boltSpec = specFrom(
@@ -420,6 +428,9 @@ async function seedQuotedDemo(db: TenantDb, ownerId: string | null) {
             unit: "pcs",
             quantity: 100,
             quantityFromStock: 100,
+            matchedProductId: boltProductId,
+            stockMatchStatus: "EXACT",
+            inventoryCheckedAt,
             quantityToSource: 0,
             inventoryStatus: "AVAILABLE",
             sourcingStatus: "NOT_REQUIRED",
