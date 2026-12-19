@@ -10,6 +10,14 @@ import { dispatchPendingForEnquiry } from "../src/lib/unattended/planning";
 import { runUnattendedTick } from "../src/lib/unattended/orchestrator";
 import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
 
+const gate = vi.hoisted(() => ({ enabled:false, review:vi.fn() }));
+vi.mock("../src/lib/ai/governor", async (original) => ({
+  ...await original<typeof import("../src/lib/ai/governor")>(), governorEnabled:()=>gate.enabled,
+}));
+vi.mock("../src/lib/unattended/outboundGovernor", async (original) => ({
+  ...await original<typeof import("../src/lib/unattended/outboundGovernor")>(), verifyOutboundDraft:gate.review,
+}));
+
 const saveFailure = vi.hoisted(() => vi.fn());
 vi.mock("../src/lib/storage", async (original) => {
   const storage = await original<typeof import("../src/lib/storage")>();
@@ -27,6 +35,8 @@ afterEach(() => {
   resetRecordedTransportMessages();
   setSourcingClock(null);
   saveFailure.mockReset();
+  gate.enabled=false;
+  gate.review.mockReset();
 });
 
 async function companyFixture(run:(input:{organizationId:string;enquiryId:string;supplierId:string;
@@ -183,6 +193,41 @@ it("the scheduled legacy-mode tick repairs old company claims without dispatchin
     await expect(db.outboundMessage.findFirstOrThrow({where:{id:outgoing.outboundMessageId!}})).resolves.toMatchObject({status:"UNKNOWN"});
     const replay=await runUnattendedTick();
     expect(replay.companyRecovery).toBeUndefined();
+    expect(getRecordedTransportMessages()).toHaveLength(1);
+    expect(await db.outboundMessage.count()).toBe(1);
+  });
+},60000);
+
+it.each(["pause","mode","disable"] as const)("does not claim or send if company policy changes during Governor: %s", async (change) => {
+  await companyFixture(async ({makeRound})=>{
+    configureRecordingTransport({mode:"fail"});
+    const round=await makeRound("slow-governor-"+change);
+    await processSourcingRound(round.id);
+    const outgoing=await db.sourcingMessage.findFirstOrThrow({where:{kind:"RFQ_INITIAL"}});
+    expect(outgoing.status).toBe("FAILED_SAFE");
+    const ledger=()=>db.outboundMessage.findFirstOrThrow({where:{id:outgoing.outboundMessageId!}});
+    await db.outboundMessage.update({where:{id:outgoing.outboundMessageId!},data:{nextAttemptAt:new Date(0)}});
+    configureRecordingTransport({mode:"record"});
+
+    let entered!:()=>void, release!: (result:{ok:true})=>void;
+    const enteredReview=new Promise<void>((resolve)=>{entered=resolve;});
+    const reply=new Promise<{ok:true}>((resolve)=>{release=resolve;});
+    gate.enabled=true;
+    gate.review.mockImplementationOnce(()=>{entered();return reply;});
+    const inFlight=dispatchPendingForEnquiry(outgoing.enquiryId,{batchId:outgoing.batchId!,exactRfqMessageIds:[outgoing.id]});
+    await Promise.race([enteredReview,inFlight.then(()=>{throw new Error("Governor was not consulted for the synthetic draft");})]);
+    try {
+      await db.sourcingPolicy.updateMany({data:change==="pause" ? {pausedAt:when} :
+        change==="mode" ? {sourcingMode:"LEGACY_ENQUIRY"} : {outreachEnabled:false}});
+    } finally {
+      release({ok:true});
+    }
+    await expect(inFlight).resolves.toMatchObject({attempted:0,sent:0});
+    expect(gate.review).toHaveBeenCalledTimes(1);
+    await expect(ledger()).resolves.toMatchObject({status:"FAILED_SAFE",attempts:1,claimToken:null});
+    await expect(db.sourcingMessage.findFirstOrThrow({where:{id:outgoing.id}})).resolves.toMatchObject({
+      status:"FAILED_SAFE",body:outgoing.body,recipient:outgoing.recipient,
+    });
     expect(getRecordedTransportMessages()).toHaveLength(1);
     expect(await db.outboundMessage.count()).toBe(1);
   });

@@ -49,6 +49,16 @@ export async function claimLinkedRfqDispatch(message: Rfq): Promise<string | nul
       !["QUEUED", "FAILED_SAFE"].includes(message.status)) return null;
   const token = randomUUID();
   return linkedTransaction(async (tx) => {
+    if (message.batchId) {
+      // The Governor may have taken long enough for the owner to change modes
+      // or pause outreach. Lock the current policy only while issuing the
+      // permit; neither AI review nor the provider call runs in this tx.
+      const permission = await tx.$queryRaw<{allowed:number}[]>`SELECT 1 AS allowed
+        FROM "SourcingPolicy" WHERE "organizationId" = ${message.organizationId}
+          AND "sourcingMode" = 'COMPANY_ROUNDS' AND "outreachEnabled" = true AND "pausedAt" IS NULL
+        FOR SHARE`;
+      if (permission.length !== 1) return null;
+    }
     if (message.batchId && !(await currentFrozenRoundProof(tx, { ...message, batchId: message.batchId }, sourcingNow()))) {
       const reason = "No supplier email was sent. The supplier evidence, exact address, source specs or net quantity no longer match this consolidated RFQ. Refresh sourcing and rebuild the draft.";
       await cancelCompanyRoundDraft(tx, { ...message, batchId: message.batchId }, reason, "rfqRoundEvidenceHold");
