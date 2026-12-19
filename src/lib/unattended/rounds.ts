@@ -24,6 +24,7 @@ import { canonicalKeyForItem, mergeCompatibleDemandGroups } from "../sourcing/co
 import { supervise, checkSupplierConfidentiality } from "../supervisor";
 import { compareOutreachCandidates, shortlistOutreach } from "./outreachShortlist";
 import { loadRoundContacts, roundSourceIdentity, type RoundContact } from "./roundShortlist";
+import { claimExpiredRoundProofRefreshes, MAX_ROUND_STALE_PROOF_REFRESHES } from "./roundProofRefresh";
 import type { QualifiedCandidate } from "./discovery";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -234,6 +235,10 @@ async function discoverActiveEnquiries(policy: SourcingPolicyRecord, limit = 200
     take: limit,
   });
   let lines = 0;
+  let staleRefreshBudget = MAX_ROUND_STALE_PROOF_REFRESHES;
+  const allowExpiredProofRefresh = outreachPermission(policy).allowed &&
+    parseJson<{ allowFreshSearch?: boolean } | null>(policy.escalationJson, null)?.allowFreshSearch !== false &&
+    (await import("../sourcing/adapters/web")).webSearchAdapter.available();
   for (const enquiry of enquiries) {
     await ensureDiscoveryRecords(enquiry.id);
     const pending = await db.sourcingDiscoveryLine.count({
@@ -256,8 +261,20 @@ async function discoverActiveEnquiries(policy: SourcingPolicyRecord, limit = 200
         if (!row || !row.completedAt || row.status === "SKIPPED" || row.status === "FAILED") return Boolean(row) ? false : true;
         return item.updatedAt.getTime() > row.completedAt.getTime() + 1000;
       });
-    if (!needsDiscovery) continue;
-    const result = await discoverEnquiryLines(enquiry.id, { maxItemsOverride: Math.max(50, policy.maxLinesPerRound) });
+    if (needsDiscovery) {
+      const result = await discoverEnquiryLines(enquiry.id, { maxItemsOverride: Math.max(50, policy.maxLinesPerRound) });
+      lines += result.lines.length;
+      continue;
+    }
+    if (!allowExpiredProofRefresh || staleRefreshBudget === 0) continue;
+    const ids = await claimExpiredRoundProofRefreshes({ organizationId, enquiryId: enquiry.id,
+      unchangedIds: items.filter((item) => doneAt.get(item.id)?.status === "DONE").map((item) => item.id),
+      now: sourcingNow(), limit: staleRefreshBudget });
+    if (!ids.length) continue;
+    staleRefreshBudget -= ids.length;
+    const result = await discoverEnquiryLines(enquiry.id, {
+      maxItemsOverride: Math.max(50, policy.maxLinesPerRound), lineIds: ids,
+    });
     lines += result.lines.length;
   }
   return { enquiries: enquiries.length, lines };
