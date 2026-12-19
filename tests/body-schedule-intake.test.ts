@@ -77,6 +77,21 @@ describe("body schedule through normal mail intake",()=>{
     expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:id}}})).toBe(0);
     expect(await db.outboundMessage.count()).toBe(0);
   });
+  it("holds only the superseded machine body read when a table quantity is ambiguous",async()=>{
+    const body="Please quote the following items.\nDescription\nQuantity\nUnit\nM12 hex bolt DIN 933 A2-70\n1,250\nPCS\nM8 washer DIN 125\n40\nPCS\nThanks";
+    const id=await accept(body);
+    const old={enquiryId:id,description:"M12 hex bolt DIN 933 A2-70",unit:"pcs",sourceRef:"Email body",extractedJson:"{}",specSource:"EXTRACTED"};
+    const guessed=await db.enquiryItem.create({data:{...old,lineNo:1,quantity:1250,sourceKey:"legacy-guessed",reviewStatus:"PENDING"}});
+    const confirmed=await db.enquiryItem.create({data:{...old,lineNo:2,quantity:1700,sourceKey:"legacy-owner",reviewStatus:"CONFIRMED"}});
+    expect(await extractEnquiryById(id)).toMatchObject({requiresReview:true});
+    const oldAfter=await db.enquiryItem.findUniqueOrThrow({where:{id:guessed.id}});
+    expect(oldAfter.reviewStatus).toBe("NEEDS_REVIEW");
+    expect(oldAfter.extractedJson).toContain("governor_ambiguous_order_quantity");
+    expect(await db.enquiryItem.findUniqueOrThrow({where:{id:confirmed.id}})).toMatchObject({quantity:1700,reviewStatus:"CONFIRMED"});
+    expect(await db.enquiryItem.findFirstOrThrow({where:{enquiryId:id,description:"M8 washer DIN 125"}})).toMatchObject({quantity:40,unit:"pcs"});
+    expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:id}}})).toBe(0);
+    expect(await db.outboundMessage.count()).toBe(0);
+  });
   it("retains a written unfamiliar unit without converting it or releasing supplier work",async()=>{
     if(!await db.sourcingPolicy.findFirst()) await db.sourcingPolicy.create({data:{organizationId:"org_mfbmt",outreachEnabled:true}});
     const body=["Please quote the following items.","PR","Code","Details","Additional details","Qty","Unit","Plant",

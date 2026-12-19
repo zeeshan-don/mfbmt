@@ -13,7 +13,7 @@ describe("quantity notation from original table cells", () => {
     expect(row).toMatchObject({ quantity:null, unit:"pcs", quantityMethod:"unresolved", issues:expect.arrayContaining(["quantity_notation_ambiguous"]) });
     expect(row.fields.quantity.value).toBe("1,250");
   });
-  it.each([["1250",1250],["1,250.00",1250],["1,250,000",1250000],["12,5",12.5]])("reads unambiguous %s", (raw,expected) => {
+  it.each([["1250",1250],["1,250.00",1250],["1,250,000",1250000],["12,5",12.5],["1234,567",1234.567],["1234,567 PCS",1234.567]])("reads unambiguous %s", (raw,expected) => {
     expect(readDemandTable(table(raw),true).rows[0].quantity).toBe(expected);
   });
   it("uses the original typed number rather than inferring from displayed workbook punctuation", () => {

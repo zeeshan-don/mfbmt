@@ -1192,12 +1192,18 @@ export async function extractEnquiryById(
         });
       }
     }
-    if(authored?.hasHistoricalBody) for(const line of existing) {
+    if(authored?.hasHistoricalBody || ambiguousBodyTableQuantity) for(const line of existing) {
       if(retained.has(line.id) || line.retiredAt || line.reviewStatus==="CONFIRMED" || line.reviewStatus==="REJECTED" ||
           line.specConfirmedAt || line.approvedOfferId || line.specSource!=="EXTRACTED" ||
           !/^Email body(?:$| row| table)/i.test(line.sourceRef??"")) continue;
       const priorRead=parseJson<ItemDraft>(line.extractedJson??"{}",{} as ItemDraft);
-      addExtractionHold(priorRead,"governor_historical_body_unverified","This older extracted line could not be traced to the current request; do not use quoted quantities for sourcing.");
+      if (ambiguousBodyTableQuantity) {
+        // An older different-key machine reading may already have queued sourcing.
+        // Leave exact retained sibling rows and owner decisions untouched.
+        addExtractionHold(priorRead,"governor_ambiguous_order_quantity",ambiguousOrderQuantityReason);
+      } else {
+        addExtractionHold(priorRead,"governor_historical_body_unverified","This older extracted line could not be traced to the current request; do not use quoted quantities for sourcing.");
+      }
       await tx.enquiryItem.update({where:{id:line.id},data:{reviewStatus:"NEEDS_REVIEW",extractedJson:stringifyJson(priorRead)}});
     }
     return { createdIds, items: await tx.enquiryItem.findMany({ where: { enquiryId: enquiry.id, ...activeProcurementLines } }) };

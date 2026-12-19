@@ -15,7 +15,7 @@ export function procurementQuantity(raw: string | null | undefined): { quantity:
   const unit = procurementUnit(match[2]);
   if (match[2] && !unit) return { quantity: null, unit: null };
   const [numerator, denominator] = match[1].split("/");
-  const numeric = /[, ]\d{3}(?:\b|\.)/.test(numerator)
+  const numeric = /^\d{1,3}(?:[, ]\d{3})+(?:\.\d+)?$/.test(numerator)
     ? Number(numerator.replace(/[, ]/g, ""))
     : Number(numerator.replace(",", "."));
   const quantity = denominator === undefined ? numeric : numeric / Number(denominator);
