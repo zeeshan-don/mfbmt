@@ -65,11 +65,15 @@ export type IngestInput = {
   attachments?: Array<{ filename: string; buffer: Buffer }>;
   /** The mail provider could not supply every advertised attachment. */
   attachmentFetchIncomplete?: boolean;
+  /** Distinct MIME parts matched one inline reference in the current email. */
+  authoredInlineAttachmentAmbiguous?: boolean;
   /** WhatsApp media that has not been downloaded yet. Resolved by the worker. */
   mediaRefs?: WhatsAppMediaRef[];
   whatsappPriceEligible?: boolean;
   whatsappReplyToId?: string;
 };
+
+const ambiguousAuthoredInlineReason="More than one attachment claims the same image in the current email. Obtain a clean copy with the intended image before sourcing.";
 
 export type IngestResult = {
   messageId: string;
@@ -239,6 +243,7 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
         excludedCategory: excluded ? (exclusion?.category ?? null) : null,
         emailHeaders: excluded ? null : (input.headers ?? null),
         attachmentFetchIncomplete: !excluded && input.channel==="EMAIL" && input.attachmentFetchIncomplete===true ? true : undefined,
+        authoredInlineAttachmentAmbiguous: !excluded && input.channel==="EMAIL" && input.authoredInlineAttachmentAmbiguous===true ? true : undefined,
         simpleBodyTable: !excluded && simpleBodyTable ? true : undefined,
         htmlReplyScope: !excluded ? htmlReplyScope : undefined,
         authoredRfqTermsVersion: !excluded && input.channel==="EMAIL" ? 1 : undefined,
@@ -448,7 +453,7 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     return { outcome: "ignored_personal" };
   }
 
-  const replyMeta = parseJson<{attachmentFetchIncomplete?:boolean;bodyTruncated?:boolean; whatsappPriceEligible?: boolean; whatsappReplyToId?: string; emailHeaders?: Record<string, string> | null }>(message.rawMeta, {});
+  const replyMeta = parseJson<{attachmentFetchIncomplete?:boolean;authoredInlineAttachmentAmbiguous?:boolean;bodyTruncated?:boolean; whatsappPriceEligible?: boolean; whatsappReplyToId?: string; emailHeaders?: Record<string, string> | null }>(message.rawMeta, {});
   if (message.channel === "WHATSAPP" && replyMeta.whatsappPriceEligible && replyMeta.whatsappReplyToId &&
       message.body && /^(?:yes(?:\s*[,!]?\s*please)?|please (?:send|prepare) (?:a |the )?(?:formal )?quot(?:ation|e))[.!]?$/i.test(message.body.trim())) {
     const { recordFormalQuotationRequest } = await import("../pricing/customerPriceReply");
@@ -528,9 +533,12 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     });
 
   const unclearQuotedHtml=authored?.ambiguousHtml && (cls==="RFQ" || cls==="UNCLEAR");
-  if (classification.governorHold || unclearQuotedHtml) {
-    const enquiry = await baseForReview(classification.governorHold ??
-      "The plain and formatted versions disagree about which text belongs to the current request. Confirm the original current scope before sourcing.");
+  const ambiguousAuthoredInline=message.channel==="EMAIL" && replyMeta.authoredInlineAttachmentAmbiguous===true &&
+    (cls==="RFQ" || cls==="UNCLEAR" || cls==="AVAILABILITY");
+  if (classification.governorHold || unclearQuotedHtml || ambiguousAuthoredInline) {
+    const enquiry = await baseForReview(ambiguousAuthoredInline ? ambiguousAuthoredInlineReason :
+      (classification.governorHold ??
+        "The plain and formatted versions disagree about which text belongs to the current request. Confirm the original current scope before sourcing."));
     await db.message.update({
       where: { id: message.id },
       data: { enquiryId: enquiry.id, processingStatus: "NEEDS_REVIEW" },
@@ -638,12 +646,22 @@ export async function extractEnquiryById(
   if (!enquiry) throw new Error("Enquiry not found");
 
   const updateEnquiryStatus = ["NEW", "EXTRACTING", "NEEDS_REVIEW", "READY"].includes(enquiry.status);
+  const sourceMessage = await db.message.findUnique({ where: { enquiryId: enquiry.id } });
+  // A stale or manually retried job cannot choose an original from the two CID
+  // candidates or pass either one to the document extraction pipeline.
+  if (sourceMessage?.channel==="EMAIL" &&
+    parseJson<{authoredInlineAttachmentAmbiguous?:boolean}>(sourceMessage.rawMeta,{}).authoredInlineAttachmentAmbiguous===true) {
+    if (updateEnquiryStatus) await db.enquiry.updateMany({
+      where: { id: enquiry.id, status: { in: ["NEW", "EXTRACTING", "NEEDS_REVIEW", "READY"] } },
+      data: { status:"NEEDS_REVIEW",requiresReview:true,reviewReason:ambiguousAuthoredInlineReason },
+    });
+    return { items:0,requiresReview:true };
+  }
   if (updateEnquiryStatus) await db.enquiry.updateMany({
     where: { id: enquiry.id, status: { in: ["NEW", "EXTRACTING", "NEEDS_REVIEW", "READY"] } },
     data: { status: "EXTRACTING" },
   });
 
-  const sourceMessage = await db.message.findUnique({ where: { enquiryId: enquiry.id } });
   const documents: SourceDocument[] = [];
 
   let packageResult: ProcessDocumentPackageResult | null = null;

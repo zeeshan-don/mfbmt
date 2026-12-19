@@ -146,7 +146,7 @@ function header(part: GmailPart, name: string): string | null {
   return part.headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? null;
 }
 
-type GmailAttachment = { filename: string; attachmentId?: string; data?: string; inlineContentId: string | null; explicitInline:boolean };
+type GmailAttachment = { filename: string; attachmentId?: string; data?: string; contentId: string | null; inlineContentId: string | null; explicitInline:boolean };
 const MAX_GMAIL_ATTACHMENTS = 10;
 
 function collectParts(
@@ -164,7 +164,7 @@ function collectParts(
     const inlineContentId = mime.startsWith("image/") && !/^attachment(?:;|$)/i.test(disposition.trim()) ? contentId : null;
     acc.attachments.push({
       filename: part.filename || (inlineContentId ? "inline-image-" + (acc.attachments.length + 1) + "." + imageFormat : "attachment.bin"),
-      attachmentId:part.body?.attachmentId, data:part.body?.data, inlineContentId,
+      attachmentId:part.body?.attachmentId, data:part.body?.data, contentId, inlineContentId,
       explicitInline:/^inline\s*(?:;|$)/i.test(disposition.trim()),
     });
     return;
@@ -516,6 +516,15 @@ async function gmailMessage(
   if(retained.some(onlyQuoted)) attachmentFailures.push("An image appears only in quoted text but its attachment role is unclear.");
   if(!proofComplete && retained.some(part=>part.inlineContentId && !currentIds.has(part.inlineContentId)))
     attachmentFailures.push("The email's inline images could not be fully assigned to current or quoted content.");
+  // Count MIME parts, not HTML references. A current image can appear twice in
+  // the body; two different parts claiming that reference cannot prove its source.
+  const candidatesById=new Map<string,number>();
+  for(const part of retained) {
+    if(part.contentId && currentIds.has(part.contentId))
+      candidatesById.set(part.contentId,(candidatesById.get(part.contentId)??0)+1);
+  }
+  const authoredInlineAttachmentAmbiguous=[...candidatesById.values()].some(count=>count>1);
+  if(authoredInlineAttachmentAmbiguous) attachmentFailures.push("Multiple Gmail attachments claim one current inline image.");
   const presentIds=new Set(retained.map(part=>part.inlineContentId));
   if(authoredInline.contentIds.some(id=>!presentIds.has(id))) attachmentFailures.push("A current inline image referenced by the email was not supplied.");
   if(retained.length>MAX_GMAIL_ATTACHMENTS) attachmentFailures.push("The email has more attachments than can be read safely in one intake.");
@@ -674,6 +683,7 @@ async function gmailMessage(
     conversationExternalId: message.threadId ?? null,
     attachments: accepted,
     attachmentFetchIncomplete: attachmentFailures.length>0,
+    authoredInlineAttachmentAmbiguous,
     headers: gmailHeaders,
   });
 

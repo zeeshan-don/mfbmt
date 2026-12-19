@@ -92,6 +92,7 @@ function gmail(payload:GmailCase){
       const id=url.pathname.split("/").at(-1)!;reads.push(id);
       if(payload.failedIds?.has(id))return new Response("",{status:404});
       if(id==="old-photo")return Response.json({data:png64});
+      if(id==="second-image")return Response.json({data:Buffer.concat([Buffer.from(png64,"base64"),Buffer.from([0])]).toString("base64url")});
       if(id.startsWith("overflow-"))return Response.json({data:Buffer.from(csv.replace(",16,PCS",","+String(16+Number(id.slice(9)))+",PCS")).toString("base64url")});
       return Response.json({data:csv64});
     }
@@ -128,13 +129,37 @@ describe("provider-shaped current email bodies",()=>{
   });
 
   it("keeps a current CID image, including directly supplied MIME image bytes",async()=>{
-    const g=gmail({html:topHtml+"<img src='cid:actual-new@example.invalid'><blockquote>"+quotedHtml+"<img src='cid:quoted-old@example.invalid'></blockquote>",
+    const g=gmail({html:topHtml+"<img src='cid:actual-new@example.invalid'><img src='cid:actual-new@example.invalid'><blockquote>"+quotedHtml+"<img src='cid:quoted-old@example.invalid'></blockquote>",
       parts:[oldPhoto,nowPhoto,csvPart("real-file")]});
     const got=await pollAndRead(g.ext);
     expect(got.intake.outcome).toBe("enquiry_created");
     expect(g.reads).toEqual(["real-file"]);
     expect((await db.attachment.findMany({where:{messageId:got.message.id}})).map(x=>x.filename).sort()).toEqual(["actual-new.png","real-file.csv"]);
     expect(JSON.parse(got.message.rawMeta??"{}").attachmentFetchIncomplete).toBeUndefined();
+  });
+
+  it("holds distinct Gmail MIME attachments that claim the same authored inline image",async()=>{
+    // Different bytes under one CID are two candidates, not one proven original.
+    const secondImage={...nowPhoto,filename:"second-claim.png",body:{attachmentId:"second-image"}};
+    const g=gmail({html:topHtml+"<img src='cid:actual-new@example.invalid'>",parts:[nowPhoto,secondImage,csvPart("supplied-new")]});
+    const got=await pollAndRead(g.ext);
+    const id=got.intake.enquiryId!;
+    expect(got.intake.outcome).toBe("needs_review");
+    expect(g.reads).toEqual(["second-image","supplied-new"]);
+    expect(JSON.parse(got.message.rawMeta??"{}")).toMatchObject({attachmentFetchIncomplete:true,authoredInlineAttachmentAmbiguous:true});
+    const stored=await db.attachment.findMany({where:{messageId:got.message.id},select:{filename:true,sha256:true,enquiryId:true}});
+    expect(stored.map(x=>x.filename).sort()).toEqual(["actual-new.png","second-claim.png","supplied-new.csv"]);
+    expect(new Set(stored.map(x=>x.sha256)).size).toBe(3);
+    expect(stored.every(x=>x.enquiryId===id)).toBe(true);
+    const enq=await db.enquiry.findUniqueOrThrow({where:{id}});
+    expect(enq).toMatchObject({status:"NEEDS_REVIEW",requiresReview:true,reviewReason:expect.stringMatching(/more than one attachment claims the same image/i)});
+    expect(got.message.processingStatus).toBe("NEEDS_REVIEW");
+    // A manual/stale extraction job must also stop before opening any candidate.
+    expect(await extractEnquiryById(id,{forceDocumentProcessing:true})).toEqual({items:0,requiresReview:true});
+    expect(await db.documentPackage.count({where:{enquiryId:id}})).toBe(0);
+    expect(await db.enquiryItem.count({where:{enquiryId:id}})).toBe(0);
+    expect(await db.backgroundJob.count({where:{type:{in:["EXTRACT_ENQUIRY","SOURCING_ENQUIRY"]},payloadJson:{contains:id}}})).toBe(0);
+    expect(await db.outboundMessage.count()).toBe(0);
   });
 
   it("keeps an ambiguous quoted CID file instead of silently ignoring it",async()=>{
