@@ -9,7 +9,7 @@ import { processDocumentPackage } from "../intake/documentPackage";
 import type { ProcessDocumentPackageResult } from "../intake/documentPackage";
 import { classifyProcurementPacket, correspondenceExtraction, extractProcurementRows, hasExplicitMessageDemand, type PacketItem } from "../intake/procurementPacket";
 import { activeProcurementLines, procurementReadiness, procurementSummary } from "./procurementReadiness";
-import { governExtraction } from "../intake/extractionGovernor";
+import { addExtractionHold, governExtraction } from "../intake/extractionGovernor";
 import { emailCountProof } from "../intake/emailCountEvidence";
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { readDemandTable } from "../intake/procurementTable";
@@ -689,14 +689,27 @@ export async function extractEnquiryById(
   const bodyTables = hasAttachments ? [] : parseJson<ExtractedTable[]>(sourceMessage?.bodyTablesJson ?? "[]", [])
     .filter((table) => readDemandTable(table, true).rows.length > 0);
   const directMessage = !hasAttachments && (hasExplicitMessageDemand(email.body) || bodyTables.length > 0);
+  // Creating this enquiry does not make a first-time sender a trusted contact.
+  const visualReviewDocuments = new Set(packet.visionReviewDocuments);
+  const visualReviewOnly = visualReviewDocuments.size > 0;
+  let mayReadVisualCandidates = !visualReviewOnly || enquiry.channel === "MANUAL" || env.AI_FOR_UNKNOWN_SENDERS === "true";
+  if (!mayReadVisualCandidates && sourceMessage?.direction === "INBOUND" && enquiry.contactId) {
+    const contact = await db.contact.findUnique({
+      where: { id: enquiry.contactId }, select: { kind: true },
+    });
+    mayReadVisualCandidates = Boolean(contact?.kind === "CUSTOMER");
+  }
+  const allowedDemandDocuments = packet.demandDocuments.filter((doc) =>
+    !visualReviewDocuments.has(doc) || mayReadVisualCandidates,
+  );
   const extractionDocuments = [
-    ...packet.demandDocuments,
+    ...allowedDemandDocuments,
     ...(bodyTables.length > 0 ? [{ filename: "Email body", kind: "text" as const, text: "", tables: bodyTables }] : []),
   ];
   const organization = await getCurrentOrganization();
   const industrialSpecs = organization?.procurementProfile === "INDUSTRIAL";
   const limits = await getOrgLimits();
-  const useLegacyReader = packet.demandDocuments.length > 0 || directMessage;
+  const useLegacyReader = allowedDemandDocuments.length > 0 || directMessage;
   let legacy = useLegacyReader
     ? await extractEnquiry({
         text: directMessage ? email.body : "", subject: null, documents: extractionDocuments,
@@ -717,8 +730,14 @@ export async function extractEnquiryById(
   const contextResult = correspondenceExtraction(email, structured.items);
   const acceptedLegacy = legacy?.items.filter((item) => {
     const reference = item.sourceEvidence?.rowRef ?? item.sourceRef ?? "";
-    return (directMessage && /^Email body(?:$| row| table)/i.test(reference)) ||
-      packet.demandDocuments.some((doc) => reference === doc.filename || reference.startsWith(`${doc.filename} `));
+    if (directMessage && /^Email body(?:$| row| table)/i.test(reference)) return true;
+    const matches = allowedDemandDocuments.filter((doc) => reference === doc.filename || reference.startsWith(doc.filename + " "));
+    if (!matches.some((doc) => visualReviewDocuments.has(doc))) return matches.length > 0;
+    // Require a distinct image/page row from a completed vision read, not a text fallback.
+    if (matches.length !== 1 || legacy.source !== "ai" || !legacy.vision?.succeeded ||
+      !/^ (?:image|page \d+) row \d+$/i.test(reference.slice(matches[0].filename.length))) return false;
+    addExtractionHold(item, "governor_visual_source_needs_review", "Compare this AI-read product line with the original image before sourcing.");
+    return true;
   }) ?? [];
   if (legacy && acceptedLegacy.length < legacy.items.length) packet.issues.push("Some demand candidates could not be traced to a permitted source.");
   const extraction = legacy ? {
@@ -1013,7 +1032,7 @@ export async function extractEnquiryById(
   // verified. The enquiry needs human review and automatic sourcing stays
   // blocked until someone confirms the original file can be read again.
   const recoveredFromSaved = documents.some((doc) => doc.recoveredFromSaved === true);
-  const autoSourcingBlocked = incompleteVision || ((imageCount > 0 || recoveredFromSaved) && !visionVerified);
+  const autoSourcingBlocked = visualReviewOnly || incompleteVision || ((imageCount > 0 || recoveredFromSaved) && !visionVerified);
   const unresolvedSource = extraction.items.some((item) =>
     item.sourceEvidence?.productType?.ambiguous || item.sourceEvidence?.finish?.disagreement,
   );
@@ -1061,6 +1080,12 @@ export async function extractEnquiryById(
       reviewReason: requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
+          : visualReviewOnly
+            ? !mayReadVisualCandidates
+              ? "Argus did not send these images to AI because the sender is not a confirmed contact. Verify the sender before re-reading."
+              : items.length > 0
+                ? "Compare the AI-read products with the original images before sourcing."
+                : "Argus could not verify a product list in the attached images. Check the originals before sourcing."
           : governor.held > 0
             ? [
                 recoveredFromSaved ? recoveredImageReviewReason : null,
@@ -1187,7 +1212,7 @@ export async function extractEnquiryById(
     });
   }
 
-  if (unattendedMode && items.length > 0 && !options.skipAutoSourcing) {
+  if (unattendedMode && items.length > 0 && !options.skipAutoSourcing && !visualReviewOnly) {
     // Grouped unattended sourcing replaces the legacy per-line search/RFQ
     // pipeline. Persist one idempotent job for the normal worker entry point.
     const lineKey = sha256(items.map((item) => item.id).sort().join(",")).slice(0, 12);

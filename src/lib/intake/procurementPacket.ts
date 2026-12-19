@@ -47,6 +47,36 @@ const normative = /\b(?:shall|must comply|applicable standards|table of contents
 const orderContext = /\b(?:material take[ -]?off|bill of quantit(?:y|ies)|purchase order|rfq (?:schedule|line items)|procurement schedule|material requisition|mto|boq)\b/i;
 const sample = /(?:^|[\s(])(?:sample|example|illustrative|template|catalogue|catalog)\b/i;
 
+const decorativeImageName = /\b(?:logos?|signatures?|banners?|icons?|avatars?|trackers?|spacers?)\b/i;
+const visualReferenceName = /\b(?:brochures?|catalog(?:ue)?s?|data ?sheets?|technical specifications?|company profiles?)\b/i;
+const visualScheduleName = /\b(?:rfq|boq|mto|(?:material|purchase) requisition|line items?|(?:requested )?(?:items?|products?|parts?|materials?) (?:list|schedule)|bill of (?:materials|quantit(?:y|ies))|(?:quote|procurement) schedule)\b/i;
+const quoteRequest = /\b(?:request for (?:a )?quot(?:ation|e)|(?:please|kindly|pls|(?:can|could|would) you)\s+(?:please\s+)?(?:quote|price|(?:send|provide|submit|share|offer)(?:\s+(?:me|us|your|a|the|best|competitive)){0,5}\s+(?:price|pricing|quote|quotation|offer)))\b/i;
+const attachmentMention = /\b(?:attach(?:ed|ments?)|enclos(?:ed|ures?)|(?:see|shown in|listed in|from|as per|in) (?:the |this )?(?:images?|photos?|pictures?|scans?|screenshots?|sheets?))\b/i;
+const visualMention = /\b(?:images?|photos?|pictures?|scans?|screenshots?)\b/i;
+const demandMention = /\b(?:bom|boq|mto|(?:items?|products?|parts?|materials?) (?:list|schedule)|bill of materials|(?:requested|required) (?:items?|products?|parts?|materials?|quantities))\b/i;
+
+const readableName = (filename: string) => filename.replace(/\.[a-z0-9]{1,8}$/i, "").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[^a-z0-9]+/gi, " ").trim();
+
+function isDecorativeImage(document: SourceDocument): boolean {
+  return document.kind === "image" && (document.metadata?.inline === true || document.metadata?.isInline === true ||
+    decorativeImageName.test(readableName(document.filename)));
+}
+
+function visualScheduleCandidate(document: SourceDocument): boolean {
+  if (!(document.kind === "image" || document.kind === "pdf") || !document.images?.some(Boolean) ||
+    document.recoveredFromSaved || isDecorativeImage(document) || visualReferenceName.test(readableName(document.filename))) return false;
+  if (document.kind !== "image") return true;
+  const { width, height } = document.metadata ?? {};
+  return !(typeof width === "number" && typeof height === "number" &&
+    (width < 120 || height < 55 || (height < 150 && width / height > 5)));
+}
+
+function currentQuoteContext(email: { body: string; subject?: string | null }) {
+  const body = email.body.slice(0, 12000).split(/^\s*(?:>|From\s*:|On .+ wrote:|[- ]{2,}(?:original|forwarded) message|(?:kind regards|best regards|regards|sincerely)\s*[,!]?\s*$)/im)[0];
+  const subject = email.subject ?? "";
+  const explicit = quoteRequest.test(body) || quoteRequest.test(subject) || /\b(?:RFQ|quot(?:e|ation) request)\b/i.test(subject);
+  return { body, subject, explicit };
+}
 export function classifyProcurementPacket(
   documents: SourceDocument[],
   email: { id: string; body: string; subject?: string | null },
@@ -57,6 +87,16 @@ export function classifyProcurementPacket(
   }];
   const rows: SourceRow[] = [];
   const demandDocuments: SourceDocument[] = [];
+  const visionReviewDocuments: SourceDocument[] = [];
+  const quoteContext = currentQuoteContext(email);
+  const visualCandidates = quoteContext.explicit ? documents.filter(visualScheduleCandidate) : [];
+  const currentRequest = quoteContext.subject + " " + quoteContext.body;
+  const mentionsAttachment = attachmentMention.test(currentRequest) && !/\bfor (?:your )?reference only\b/i.test(quoteContext.body);
+  const singleFile = documents.filter((document) => !isDecorativeImage(document)).length === 1;
+  const singleImageRequested = visualCandidates.length === 1 && (
+    singleFile || visualMention.test(currentRequest) ||
+    (demandMention.test(currentRequest) && documents.every((document) => document.kind === "image"))
+  );
   const references: SourceDocument[] = [];
   const issues: string[] = [];
   for (const document of documents) {
@@ -67,6 +107,10 @@ export function classifyProcurementPacket(
         ...(documentType ? { documentType } : {}) });
       if (outcome === "REVIEW") issues.push(`${document.filename}: ${rationale}`);
     };
+    if (isDecorativeImage(document)) {
+      decision("CORRESPONDENCE", 0.95, "The attachment is an inline image or looks like a logo, signature, or other email decoration.", "SKIP");
+      continue;
+    }
     const preamble = document.text.slice(0, 14000);
     const isReference = specification.test(preamble) && (normative.test(preamble) || /catalog/i.test(preamble));
     const delimited = document.kind !== "excel" || ["CSV", "TSV"].includes(document.format ?? "");
@@ -119,13 +163,27 @@ export function classifyProcurementPacket(
       decision("PROCUREMENT_DEMAND", 0.85, "A demand schedule or explicitly quantified product line supports a document demand reading.", "READ_DEMAND");
       continue;
     }
+    if (visualCandidates.includes(document)) {
+      const nameMentioned = Boolean(document.filename && currentRequest.toLowerCase().includes(document.filename.toLowerCase()));
+      const labelSuggestsSchedule = visualScheduleName.test(readableName(document.filename)) || flattenedSchedule;
+      // If several files are present, a generic "please quote attached" does
+      // not tell us which of them is demand. Require a filename, schedule
+      // signal, or unambiguous reference to the single image.
+      if (nameMentioned || (mentionsAttachment && (labelSuggestsSchedule || singleImageRequested))) {
+        demandDocuments.push(document);
+        visionReviewDocuments.push(document);
+        decision("UNKNOWN", 0.55, "The quote request points to an image or scan that may contain the product list. Read the image and verify the products and quantities before sourcing.", "READ_DEMAND");
+        issues.push(document.filename + ": Verify the image-derived products and quantities before sourcing.");
+        continue;
+      }
+    }
     if (forwarded) {
       decision("CORRESPONDENCE", 0.97, "Forwarded message without an identifiable procurement schedule.", "CONTEXT_ONLY");
       continue;
     }
     decision("UNKNOWN", 0.35, "No sufficiently clear procurement schedule or technical-reference structure was found.", "REVIEW");
   }
-  return { decisions, rows, demandDocuments, references, issues };
+  return { decisions, rows, demandDocuments, visionReviewDocuments, references, issues };
 }
 
 const valueOf = (row: SourceRow, field: string) => row.fields[field]?.value?.toString().trim() || null;
