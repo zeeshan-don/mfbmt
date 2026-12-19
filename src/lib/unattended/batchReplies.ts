@@ -509,7 +509,10 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
       continue;
     }
     if (row.ambiguous || row.unitPrice == null || row.unitPrice <= 0) {
-      ambiguousReasons.push(`Line ${line.lineNo} is ambiguous or has no usable unit price.`);
+      const reason = row.validityIssue
+        ? `Line ${line.lineNo}: ${row.validityIssue}`
+        : `Line ${line.lineNo} is ambiguous or has no usable unit price.`;
+      ambiguousReasons.push(reason);
       for (const entry of allocationEntries) {
         await createBatchOfferVersion({
           entry,
@@ -517,7 +520,7 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
           demand: demandById.get(entry.allocation.demandId),
           row,
           responseStatus: "UNRESOLVED",
-          reason: `Line ${line.lineNo} is ambiguous or has no usable unit price.`,
+          reason,
           supersede: false,
           parsedValidity: parsed.validityDate,
           parsedCurrency: parsed.currency,
@@ -709,7 +712,7 @@ async function createBatchOfferVersion(args: {
   const match = row
     ? evaluateRow(item, row, args.equivalences)
     : { status: "UNKNOWN", eligible: false, reason: args.reason ?? "No response for this line." };
-  const validityDate = row ? parseValidity(row.validityDate ?? args.parsedValidity) : parseValidity(args.parsedValidity);
+  const validityDate = row ? parseValidity(row.validityIssue ? null : row.validityDate ?? args.parsedValidity) : parseValidity(args.parsedValidity);
   const currency = row?.currency ?? args.parsedCurrency ?? null;
   const unitPrice = row?.unitPrice ?? null;
   const priceBasis = row?.priceBasis ?? "UNKNOWN";

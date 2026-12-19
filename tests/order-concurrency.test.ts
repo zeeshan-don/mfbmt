@@ -231,6 +231,34 @@ describe("order mutation concurrency", () => {
     expect(invoices[0].lines.reduce((total, line) => total + Number(line.quantity), 0)).toBe(10);
   });
 
+  it("rejects duplicate entries for a delivered line before creating the invoice", async () => {
+    const fixture = await seedOrder({ quantity: 10, stockQuantity: 10 });
+    const salesOrderLineId = fixture.order.lines[0].id;
+    await db.delivery.create({
+      data: {
+        deliveryNumber: `CONC-DN-${fixture.suffix}`,
+        idempotencyKey: `conc-dn-${fixture.suffix}`,
+        salesOrderId: fixture.order.id,
+        status: "DELIVERED",
+        deliveredAt: new Date(),
+        lines: { create: [{ salesOrderLineId, quantity: 10 }] },
+      },
+    });
+    const input = { salesOrderId: fixture.order.id, userId: fixture.owner.id, actorLabel: fixture.owner.name };
+
+    await expect(issueCustomerInvoice({
+      ...input,
+      lines: [{ salesOrderLineId, quantity: 6 }, { salesOrderLineId, quantity: 6 }],
+    })).resolves.toMatchObject({ ok: false, error: /may appear only once/i });
+    expect(await db.customerInvoice.count({ where: { salesOrderId: fixture.order.id } })).toBe(0);
+
+    await expect(issueCustomerInvoice({ ...input, lines: [{ salesOrderLineId, quantity: 10 }] })).resolves.toMatchObject({ ok: true });
+    const invoices = await db.customerInvoice.findMany({ where: { salesOrderId: fixture.order.id }, include: { lines: true } });
+    expect(invoices).toHaveLength(1);
+    expect(invoices[0].lines).toHaveLength(1);
+    expect(Number(invoices[0].lines[0].quantity)).toBe(10);
+  });
+
   it("allows a new invoice action for a later delivery with the same quantity", async () => {
     const fixture = await seedOrder({ quantity: 20, stockQuantity: 20 });
     const location = await db.inventoryLocation.create({ data: { code: `CONC-ILOC-${fixture.suffix}`, name: "Main" } });

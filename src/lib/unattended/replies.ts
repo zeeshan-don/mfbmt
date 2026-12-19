@@ -683,7 +683,7 @@ export async function ingestUnattendedSupplierReply(
         )
       : { status: "UNKNOWN", eligible: false, reason: args.reason ?? "No response for this line.", statedFields: {} };
 
-    const validityDate = row ? parseValidity(row.validityDate ?? parsed.validityDate) : null;
+    const validityDate = row ? parseValidity(row.validityIssue ? null : row.validityDate ?? parsed.validityDate) : null;
     const currency = row?.currency ?? parsed.currency ?? null;
     const unitPrice = row?.unitPrice ?? null;
     const priceBasis = row?.priceBasis ?? "UNKNOWN";
@@ -930,13 +930,16 @@ export async function ingestUnattendedSupplierReply(
       continue;
     }
     if (row.ambiguous || row.unitPrice == null || row.unitPrice <= 0) {
-      ambiguousReasons.push(`Line ${line.lineNo} is ambiguous or has no usable unit price.`);
+      const reason = row.validityIssue
+        ? `Line ${line.lineNo}: ${row.validityIssue}`
+        : `Line ${line.lineNo} is ambiguous or has no usable unit price.`;
+      ambiguousReasons.push(reason);
       await createVersion({
         line,
         item,
         row,
         responseStatus: "UNRESOLVED",
-        reason: `Line ${line.lineNo} is ambiguous or has no usable unit price.`,
+        reason,
         supersede: false,
       });
       unresolvedLines += 1;

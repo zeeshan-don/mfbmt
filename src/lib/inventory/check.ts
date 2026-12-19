@@ -254,12 +254,14 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
         (sum, stock) => sum + availableQuantity(stock.quantityOnHand, stock.quantityReserved), 0,
       );
       const stale = current.length === 0;
-      return { product, match, available, stale };
+      const stockUnit = procurementUnit(product.unit);
+      const availableInRequestedUnit = stockUnit ? convertQuantity(available, stockUnit, unit) : null;
+      return { product, match, available, availableInRequestedUnit, stale };
     })
     .sort((a, b) => {
       const rank = { EXACT: 0, EQUIVALENT: 1, POSSIBLE: 2, INSUFFICIENT: 3, NO_MATCH: 4 };
       const diff = rank[a.match.status] - rank[b.match.status];
-      return diff !== 0 ? diff : b.match.score - a.match.score || b.available - a.available;
+      return diff !== 0 ? diff : b.match.score - a.match.score || (b.availableInRequestedUnit ?? 0) - (a.availableInRequestedUnit ?? 0);
     });
 
   const candidates = scored
@@ -273,9 +275,13 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
       stale: entry.stale,
     }));
 
-  const usable = scored.find(
+  const freshMatches = scored.filter(
     (entry) => (entry.match.status === "EXACT" || entry.match.status === "EQUIVALENT") && !entry.stale,
   );
+  // Skip empty and incompatible matches before selecting a SKU. Keep the
+  // best fresh match as a fallback so the no-stock explanation is preserved.
+  const usable = freshMatches.find((entry) => (entry.availableInRequestedUnit ?? 0) > 0)
+    ?? freshMatches[0];
   const staleMatch = scored.find(
     (entry) => (entry.match.status === "EXACT" || entry.match.status === "EQUIVALENT") && entry.stale,
   );
@@ -315,12 +321,7 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
     };
   }
 
-  // Convert the matched product's available stock into the requested unit when
-  // the units differ. Incompatible units mean the stock cannot be counted.
-  const convertedAvailable =
-    procurementUnit(usable.product.unit) === unit
-      ? usable.available
-      : convertQuantity(usable.available, usable.product.unit, unit);
+  const convertedAvailable = usable.availableInRequestedUnit;
   const effectiveAvailable = convertedAvailable == null ? 0 : convertedAvailable;
   const split = stockSplit(item.quantity, sourcingFirst ? 0 : effectiveAvailable);
 

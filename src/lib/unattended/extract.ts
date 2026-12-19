@@ -305,6 +305,7 @@ export type SupplierReplyRow = {
   expressSurcharge: number | null;
   freightPerShipment: number | null;
   validityDate: string | null;
+  validityIssue?: string;
   moq: number | null;
   packSize: number | null;
   material: string | null;
@@ -339,11 +340,21 @@ function inferCurrency(text: string | null | undefined): string | null {
   return match ? match[1].toUpperCase() : null;
 }
 
+const invalidValidityReason = "The stated offer validity date is not a real calendar date.";
+const isoCalendarDate = /\b(\d{4}-\d{2}-\d{2})(?!\d)/;
+
+function endOfIsoCalendarDate(iso: string): string | null {
+  const value = new Date(`${iso}T23:59:59.000Z`);
+  if (!Number.isFinite(value.getTime())) return null;
+  const proof = value.toISOString();
+  return proof.startsWith(`${iso}T`) ? proof : null;
+}
+
 function parseIsoOrDaysDate(text: string | null | undefined, base: Date): string | null {
   if (!text) return null;
   const raw = text.trim();
-  const iso = raw.match(/(\d{4}-\d{2}-\d{2})/);
-  if (iso) return new Date(`${iso[1]}T23:59:59.000Z`).toISOString();
+  const iso = raw.match(isoCalendarDate);
+  if (iso) return endOfIsoCalendarDate(iso[1]);
   const days = raw.match(/(\d{1,3})\s*(?:days?|d)\b/i);
   if (days) return new Date(base.getTime() + Number(days[1]) * 24 * 60 * 60 * 1000).toISOString();
   const parsed = Date.parse(raw);
@@ -406,14 +417,24 @@ export function parseSupplierReplyText(
     return match ? Number(match[1]) : null;
   })();
 
-  // Metadata defaults
+  // A row's validity is not a reply-wide default for sibling lines. Only
+  // text before the first item/table can supply the shared expiry.
+  const rowStart = /^[-*•]?\s*(?:line\s*#?|item\s*#?|row\s*#?)?\s*(\d{1,3})\s*(?:[.):|\-–—]|\s(?:sku|part)\b)\s*(.*)$/i;
+  const sourceLines = text.split(/\r?\n/);
+  const firstItem = sourceLines.findIndex((line) => {
+    const trimmed = line.trim();
+    return rowStart.test(trimmed) || (/(?:line|item|sku|description)/i.test(trimmed) &&
+      /(?:unit price|currency|validity)/i.test(trimmed) && /[|\t]/.test(trimmed));
+  });
+  const headerText = sourceLines.slice(0, firstItem === -1 ? sourceLines.length : firstItem).join("\n");
+  const headerIso = headerText.match(/\b(?:valid until|validity(?: date)?|expires?)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2})/i);
   const validityFromText = (() => {
-    const iso = text.match(/\b(?:valid until|validity(?: date)?|expires?)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2})/i);
-    if (iso) return new Date(`${iso[1]}T23:59:59.000Z`).toISOString();
-    const days = text.match(/\bvalid(?:ity)?\s*(?:for)?\s*[:\-]?\s*(\d{1,3})\s*days?/i);
+    if (headerIso) return endOfIsoCalendarDate(headerIso[1]);
+    const days = headerText.match(/\bvalid(?:ity)?\s*(?:for)?\s*[:\-]?\s*(\d{1,3})\s*days?/i);
     if (days) return new Date(now.getTime() + Number(days[1]) * 24 * 60 * 60 * 1000).toISOString();
     return null;
   })();
+  const invalidHeaderDate = Boolean(headerIso && !validityFromText);
   const leadFromText = (() => {
     const days = text.match(/\b(?:standard\s+)?(?:lead time|delivery(?: within)?)\s*[:\-]?\s*(\d{1,3})\s*(?:business\s+|working\s+)?days?/i);
     if (days) return Number(days[1]);
@@ -493,6 +514,9 @@ export function parseSupplierReplyText(
       const rowCurrency = (get("currency").match(CURRENCY)?.[1] ?? currency ?? null)?.toUpperCase() ?? null;
       const quantity = parseNumber(get("quantity"));
       const availability = parseNumber(get("availability"));
+      const rawValidity = get("validityDate");
+      const validityDate = parseIsoOrDaysDate(rawValidity, now);
+      const validityIssue = !validityDate && isoCalendarDate.test(rawValidity) ? invalidValidityReason : undefined;
       const row: SupplierReplyRow = {
         lineNo: lineMatch ? Number(lineMatch[1]) : null,
         sku: get("sku") || null,
@@ -506,7 +530,8 @@ export function parseSupplierReplyText(
         expressLeadTimeDays: null,
         expressSurcharge: null,
         freightPerShipment: null,
-        validityDate: parseIsoOrDaysDate(get("validityDate"), now),
+        validityDate,
+        validityIssue,
         moq: parseNumber(get("moq")),
         packSize: parseNumber(get("packSize")),
         material: get("material") || null,
@@ -515,7 +540,7 @@ export function parseSupplierReplyText(
         standard: get("standard") || null,
         priceBasis: /ex[- ]?works/i.test(`${get("notes")} ${get("price")}`) ? "EX_WORKS" : "DELIVERED",
         declined,
-        ambiguous: !declined && (unitPrice == null || !lineMatch),
+        ambiguous: !declined && (unitPrice == null || !lineMatch || Boolean(validityIssue)),
         notes: get("notes") || null,
         sourceRef: `${sourceRef} table ${tableIndex + 1} row ${rowIndex + 2}`,
       };
@@ -547,7 +572,7 @@ export function parseSupplierReplyText(
         }
         continue;
       }
-      const refMatch = line.match(/^[-*•]?\s*(?:line\s*#?|item\s*#?|row\s*#?)?\s*(\d{1,3})\s*(?:[.):|\-–—]|\s(?:sku|part)\b)\s*(.*)$/i);
+      const refMatch = line.match(rowStart);
       const isMetadata = /^(?:currency|validity|valid until|delivery|lead time|payment|terms|regards|dear|thank|hello|hi\b|best|offer|quotation|revised|replaces|all prices|express)/i.test(line);
       if (refMatch && !isMetadata) {
         if (block) blocks.push(block);
@@ -608,6 +633,8 @@ export function parseSupplierReplyText(
       const availability = parseNumber(combined.match(/\b(?:available|availability|stock)\s*[:\-]?\s*([\d,]+(?:\.\d+)?)/i)?.[1] ?? null) ?? quantity;
       const lead = combined.match(/\b(?:lead\s*time|delivery)\s*[:\-]?\s*([^\n;|.]+)/i)?.[1] ?? null;
       const validity = combined.match(/\b(?:valid(?:ity)?(?:\s+until)?|expires?)\s*[:\-]?\s*([^\n;|.]+)/i)?.[1] ?? null;
+      const validityDate = parseIsoOrDaysDate(validity, now);
+      const validityIssue = !validityDate && isoCalendarDate.test(validity ?? "") ? invalidValidityReason : undefined;
       const material = combined.match(/\b(?:material\s*[:\-]?\s*)?(SS\s*\d{3,4}L?|Carbon Steel|Ductile Iron|Brass|Bronze|PVC|CPVC|HDPE)\b/i)?.[1] ?? null;
       const grade = combined.match(/\b(?:grade\s*[:\-]?\s*)([A-Z0-9-]+)/i)?.[1] ?? null;
       const size = combined.match(/\b(?:size\s*[:\-]?\s*)([0-9./]+\s*(?:inch|in|mm|DN)?)\b/i)?.[1] ?? null;
@@ -625,7 +652,8 @@ export function parseSupplierReplyText(
         expressLeadTimeDays: null,
         expressSurcharge: null,
         freightPerShipment: parseNumber(combined.match(/\bfreight\b[^.\n]{0,80}?(?:AED|USD|EUR|GBP|SAR|QAR)?\s*([\d,]+(?:\.\d+)?)\s*(?:per|\/)?\s*shipment/i)?.[1] ?? null),
-        validityDate: parseIsoOrDaysDate(validity, now),
+        validityDate,
+        validityIssue,
         moq: parseNumber(combined.match(/\bMOQ\s*[:\-]?\s*([\d,]+(?:\.\d+)?)/i)?.[1] ?? null),
         packSize: parseNumber(combined.match(/\bpack(?:ing)?\s*(?:size|of)?\s*[:\-]?\s*([\d,]+(?:\.\d+)?)/i)?.[1] ?? null),
         material,
@@ -634,7 +662,7 @@ export function parseSupplierReplyText(
         standard: combined.match(/\b(?:standard|spec)\s*[:\-]?\s*([^\n;|]+)/i)?.[1]?.trim() ?? null,
         priceBasis: /\bex[- ]?works\b|\bfreight extra\b/i.test(combined) ? "EX_WORKS" : "DELIVERED",
         declined,
-        ambiguous: !declined && unitPrice == null,
+        ambiguous: !declined && (unitPrice == null || Boolean(validityIssue)),
         notes: rest || null,
         sourceRef: `${sourceRef} line ${entry.lineIndex + 1}`,
       };
@@ -652,15 +680,21 @@ export function parseSupplierReplyText(
   }
 
   // Apply reply-level defaults.
-  const normalized = rows.map((row) => ({
-    ...row,
-    currency: row.currency ?? currency,
-    validityDate: row.validityDate ?? validityFromText,
-    leadTimeDays: row.leadTimeDays ?? leadFromText,
-    expressLeadTimeDays: row.expressLeadTimeDays ?? expressFromText?.lead ?? null,
-    expressSurcharge: row.expressSurcharge ?? expressFromText?.surcharge ?? null,
-    freightPerShipment: row.freightPerShipment ?? freightFromText ?? null,
-  }));
+  const normalized = rows.map((row) => {
+    const validityIssue = row.validityIssue ??
+      (!row.declined && !row.validityDate && invalidHeaderDate ? invalidValidityReason : undefined);
+    return {
+      ...row,
+      currency: row.currency ?? currency,
+      validityDate: validityIssue ? null : row.validityDate ?? validityFromText,
+      validityIssue,
+      ambiguous: row.ambiguous || Boolean(validityIssue && !row.declined),
+      leadTimeDays: row.leadTimeDays ?? leadFromText,
+      expressLeadTimeDays: row.expressLeadTimeDays ?? expressFromText?.lead ?? null,
+      expressSurcharge: row.expressSurcharge ?? expressFromText?.surcharge ?? null,
+      freightPerShipment: row.freightPerShipment ?? freightFromText ?? null,
+    };
+  });
   return {
     rows: normalized,
     currency,

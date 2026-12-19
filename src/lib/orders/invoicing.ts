@@ -111,6 +111,13 @@ export async function issueCustomerInvoice(input: IssueInvoiceInput): Promise<Is
     return { ok: false, error: "This sales order is closed; no further invoice can be issued." };
   }
 
+  const requested = input.lines ?? null;
+  // Each requested order line is checked against one remaining-delivery
+  // balance. Reject duplicates so two entries cannot both consume it.
+  if (requested && new Set(requested.map((line) => line.salesOrderLineId)).size !== requested.length) {
+    return { ok: false, error: "Each sales order line may appear only once in an invoice. Combine the quantities before retrying." };
+  }
+
   const { commercialWorkflowMode } = await import("../commercial/approvalBinding");
   const requiresApproval = (await commercialWorkflowMode(order.organizationId)) === "OWNER_APPROVAL";
   const complete = async (
@@ -135,7 +142,6 @@ export async function issueCustomerInvoice(input: IssueInvoiceInput): Promise<Is
   const dueDateRaw = input.dueDate ? new Date(input.dueDate) : new Date(invoiceDate.getTime() + termDays * 24 * 60 * 60 * 1000);
   const dueDate = Number.isNaN(dueDateRaw.getTime()) ? null : dueDateRaw;
 
-  const requested = input.lines ?? null;
   const signature = sha256(
     JSON.stringify({
       orderId: order.id,

@@ -680,6 +680,12 @@ export async function exchangeMicrosoftCode(input: {
     connectedAt: new Date().toISOString(),
     lastError: null,
   };
+  const resetSentTracking = {
+    sentDeltaLink: null,
+    sentItemsDeltaLink: null,
+    outboundDeltaLink: null,
+    graphSentContinuation: null,
+  };
   if (role) {
     await saveMailboxConnection({
       role,
@@ -695,7 +701,7 @@ export async function exchangeMicrosoftCode(input: {
         // Cursors belong to the provider identity, never to the role label alone.
         ...(!sameAccount || existingConfig.folder !== folder
           ? {
-              deltaLink: null, sentDeltaLink: null, historyId: null,
+              deltaLink: null, ...resetSentTracking, historyId: null,
               subscriptionId: null, subscriptionExpiresAt: null,
               initialSyncCompleted: false, lastSuccessAt: null, stats: null,
             }
@@ -710,7 +716,10 @@ export async function exchangeMicrosoftCode(input: {
       lastError: null,
       markSuccess: true,
       secrets,
-      config,
+      config: {
+        ...config,
+        ...(!sameAccount && existing ? resetSentTracking : {}),
+      },
     });
   }
 

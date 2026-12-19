@@ -90,6 +90,15 @@ type EmailConfig = {
   } | null;
   /** Graph delta cursor for the Sent Items folder, kept separate from inbox sync. */
   sentDeltaLink?: string;
+  /** Fully handled Sent Items page, bound to the mailbox, folder and opt-in. */
+  graphSentContinuation?: {
+    url: string;
+    folder: string;
+    accountEmail: string | null;
+    graphUserId: string | null;
+    baseDeltaLink: string | null;
+    optInAt: string;
+  } | null;
   sentItemsDeltaLink?: string;
   outboundDeltaLink?: string;
   /** Graph subscription id + expiry. */
@@ -1314,18 +1323,18 @@ async function syncGraph(
     config.outboundSyncEnabled === true ||
     process.env.OUTLOOK_SENT_ITEMS_SYNC === "true";
   if (sentEnabled) {
-    const sentResult = await syncGraphSentItems(currentToken, config, trigger, accountEmail, mailboxRow);
+    const sentResult = await syncGraphSentItems(currentToken, config, accountEmail, mailboxRow);
     nextConfig.sentDeltaLink = sentResult.deltaLink;
     nextConfig.sentItemsDeltaLink = sentResult.deltaLink;
     nextConfig.outboundDeltaLink = sentResult.deltaLink;
     nextConfig.sentFolder = sentResult.folder;
-    nextConfig.sentItemsSyncEnabledAt = config.sentItemsSyncEnabledAt ?? config.sentItemsSyncStartedAt ?? config.sentItemsSyncOptInAt ?? config.sentItemsOptInAt ?? config.outboundSyncStartedAt ?? config.sentSyncStartedAt ?? new Date().toISOString();
+    nextConfig.graphSentContinuation = sentResult.continuation;
+    nextConfig.sentItemsSyncEnabledAt = sentResult.optInAt;
     processed += sentResult.processed;
     skipped += sentResult.skipped;
-    failed += sentResult.failed;
+    failed += sentResult.failed || (sentResult.ok ? 0 : 1);
     scanned += sentResult.scanned;
     failures.push(...sentResult.failures);
-    enquiriesCreated += 0;
   }
 
   const ok = failed === 0;
@@ -1347,7 +1356,6 @@ async function syncGraph(
 async function syncGraphSentItems(
   token: string,
   config: EmailConfig,
-  trigger: string,
   accountEmail?: string,
   mailboxRow: MailboxRow | null = null,
 ): Promise<{
@@ -1359,6 +1367,8 @@ async function syncGraphSentItems(
   deltaLink?: string;
   folder: string;
   failures: string[];
+  continuation: NonNullable<EmailConfig["graphSentContinuation"]> | null;
+  optInAt: string;
 }> {
   const folder = (config.sentFolder || "sentitems").trim() || "sentitems";
   const optInAt = sentItemsOptInAt(config);
@@ -1366,25 +1376,46 @@ async function syncGraphSentItems(
   let currentToken = token;
   let refreshed = false;
   let resetApplied = false;
-  const sentCursorKeys = [config.sentDeltaLink, config.sentItemsDeltaLink, config.outboundDeltaLink].filter(Boolean) as string[];
-  let cursor: string | undefined = sentCursorKeys[0];
-  let isInitial = !cursor;
-  let cutoff = optInAt.getTime();
-  let url: string | null = cursor ?? initialGraphDeltaUrlSince(folder, optInAt);
+  // The canonical field may be explicitly cleared at reconnect. Do not fall
+  // back to compatibility aliases when that happened.
+  const baseCursor = Object.prototype.hasOwnProperty.call(config, "sentDeltaLink")
+    ? config.sentDeltaLink : config.sentItemsDeltaLink ?? config.outboundDeltaLink;
+  let cursor = trustedGraphInboxCursor(baseCursor) ? baseCursor : undefined;
+  const identity = (mailboxRow?.address ?? accountEmail ?? config.accountEmail)?.trim().toLowerCase() || null;
+  const graphUserId = config.graphUserId ?? null;
+  const optInKey = optInAt.toISOString();
+  const saved = config.graphSentContinuation;
+  let resumeUrl = saved && (identity || graphUserId) && saved.folder === folder &&
+    saved.accountEmail === identity && saved.graphUserId === graphUserId &&
+    saved.optInAt === optInKey && saved.baseDeltaLink === (cursor ?? null) &&
+    trustedGraphInboxCursor(saved.url) ? saved.url : null;
+  const cutoff = optInAt.getTime();
+  let url: string | null = resumeUrl ?? cursor ?? initialGraphDeltaUrlSince(folder, optInAt);
+  const visited = new Set<string>();
+  const limit = Math.max(1, env.EMAIL_MAX_MESSAGES_PER_RUN);
   let scanned = 0;
   let processed = 0;
   let skipped = 0;
   let failed = 0;
   const failures: string[] = [];
+  const result = (error?: string) => ({
+    ok: failed === 0 && !error, processed, skipped, failed, scanned, deltaLink: cursor,
+    folder, optInAt: optInKey,
+    continuation: resumeUrl ? { url: resumeUrl, folder, accountEmail: identity,
+      graphUserId, baseDeltaLink: cursor ?? null, optInAt: optInKey } : null,
+    failures: error ? [...failures, error] : failures,
+  });
 
-  while (url && scanned < env.EMAIL_MAX_MESSAGES_PER_RUN) {
+  while (url && scanned < limit && visited.size < limit) {
+    if (visited.has(url)) return result("Outlook Sent Items returned a repeating continuation.");
     let response: Response;
     try {
       response = await graphFetch(url, currentToken, {
         headers: { Prefer: 'outlook.body-content-type="text"' },
+        redirect: "error",
       });
-    } catch (error) {
-      return { ok: false, processed, skipped, failed, scanned, deltaLink: cursor, folder, failures: [error instanceof Error ? error.message : "Microsoft Graph could not be reached."] };
+    } catch {
+      return result("Outlook Sent Items could not be reached.");
     }
 
     if (response.status === 401 && !refreshed) {
@@ -1396,34 +1427,42 @@ async function syncGraphSentItems(
         currentToken = next;
         continue;
       }
-      return { ok: false, processed, skipped, failed, scanned, deltaLink: cursor, folder, failures: ["Microsoft rejected the mailbox session. Reconnect Outlook in Settings."] };
+      return result("Outlook rejected the Sent Items session. Reconnect Outlook in Settings.");
     }
     if (response.status === 410) {
       // The cursor expired. Rebuild only from the opt-in time, so no older
       // Sent Items messages are imported during recovery.
-      if (resetApplied) return { ok: false, processed, skipped, failed, scanned, deltaLink: cursor, folder, failures: ["Microsoft's mailbox sync cursor keeps expiring. Try again later."] };
+      if (resetApplied) return result("The Outlook Sent Items cursor keeps expiring. Try again later.");
       resetApplied = true;
       cursor = undefined;
-      isInitial = true;
-      cutoff = optInAt.getTime();
+      resumeUrl = null;
+      visited.clear();
       url = initialGraphDeltaUrlSince(folder, optInAt);
       continue;
     }
     if (response.status === 403) {
-      return { ok: false, processed, skipped, failed, scanned, deltaLink: cursor, folder, failures: ["Microsoft refused access to this mailbox. Reconnect Outlook and approve the read permission."] };
+      return result("Outlook refused access to Sent Items. Check the mailbox read permission.");
     }
     if (!response.ok) {
-      const detail = await graphErrorDetail(response);
-      return { ok: false, processed, skipped, failed, scanned, deltaLink: cursor, folder, failures: [detail || `Microsoft Graph mailbox request failed (HTTP ${response.status}).`] };
+      return result(`Outlook Sent Items request failed (HTTP ${response.status}).`);
     }
 
-    const data = (await response.json()) as {
+    const data = await response.json().catch(() => null) as {
       value?: GraphMessage[];
       "@odata.nextLink"?: string;
       "@odata.deltaLink"?: string;
-    };
+    } | null;
+    if (!data || !Array.isArray(data.value)) return result("Outlook returned an invalid Sent Items page.");
+    const next = data["@odata.nextLink"];
+    const delta = data["@odata.deltaLink"];
+    if ((next !== undefined && !trustedGraphInboxCursor(next)) ||
+        (delta !== undefined && !trustedGraphInboxCursor(delta)) ||
+        (next && (delta || next === url || visited.has(next))) || (!next && !delta)) {
+      return result("Outlook returned an invalid Sent Items continuation.");
+    }
+    visited.add(url);
 
-    for (const message of data.value ?? []) {
+    for (const message of data.value) {
       if (message["@removed"]) continue;
       // Apply the stored opt-in cutoff on every Sent Items page, before fetching
       // any body. Use Outlook's sent timestamp; skip messages whose timestamp is
@@ -1469,6 +1508,7 @@ async function syncGraphSentItems(
         const fullResponse = await graphFetch(
           `https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(metadata.id)}?$select=${GRAPH_SELECT}`,
           currentToken,
+          { redirect: "error" },
         );
         if (!fullResponse.ok) {
           const detail = await graphErrorDetail(fullResponse);
@@ -1525,21 +1565,19 @@ async function syncGraphSentItems(
       }
     }
 
-    if (failed === 0 && data["@odata.deltaLink"]) cursor = data["@odata.deltaLink"];
-    url = data["@odata.nextLink"] ?? null;
+    // Only checkpoint an entirely handled page. A partial page replays from
+    // the previous checkpoint, so a failed message cannot be skipped.
+    if (failed > 0) break;
+    if (delta) {
+      cursor = delta;
+      resumeUrl = null;
+    } else if (next) {
+      resumeUrl = next;
+    }
+    url = next ?? null;
   }
 
-  const ok = failed === 0;
-  return {
-    ok,
-    processed,
-    skipped,
-    failed,
-    scanned,
-    deltaLink: cursor,
-    folder,
-    failures,
-  };
+  return result();
 }
 
 function isProcurementSentMail(message: GraphMessage): boolean {
