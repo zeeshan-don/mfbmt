@@ -12,6 +12,7 @@ import { activeProcurementLines, procurementReadiness, procurementSummary } from
 import { addExtractionHold, governExtraction } from "../intake/extractionGovernor";
 import { verifyVisualDemand } from "../intake/visualDemandVerification";
 import { agreeOnVisualDemand, completeVisualReadForDocuments, type ConfirmedImageLine } from "../intake/visualDemandAgreement";
+import { visualCoverageIssue } from "../intake/visualSourceCoverage";
 import { ambiguousInlineOrderQuantities, ambiguousOrderQuantityReason } from "../intake/orderQuantityNotation";
 import { emailCountProof } from "../intake/emailCountEvidence";
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
@@ -894,6 +895,7 @@ export async function extractEnquiryById(
   if(ambiguousEmailQuantity) for(const candidate of acceptedLegacy)
     addExtractionHold(candidate,"governor_ambiguous_order_quantity",ambiguousOrderQuantityReason);
   const verificationDocuments = [...visualReviewDocuments];
+  const visualCoverageProblem = verificationDocuments.map(visualCoverageIssue).find(Boolean);
   const reviewIssues = new Set(verificationDocuments.map(({filename}) => visualDemandIssue(filename)));
   let verifiedVisual: { method: "independent_ocr" | "independent_models"; rows: Array<{description:string;quantity:number;unit:string;sourceRef:string;originalText:string}> } | null = null;
   const fullVisualPacket = visualReviewOnly && mayReadVisualCandidates && legacy &&
@@ -1329,9 +1331,11 @@ export async function extractEnquiryById(
           : requiresVisualReview
             ? !mayReadVisualCandidates
               ? "Argus did not send these images to AI because the sender is not a confirmed contact. Verify the sender before re-reading."
-              : items.length > 0
-                ? "Compare the AI-read products with the original images before sourcing."
-                : "Argus could not verify a product list in the attached images. Check the originals before sourcing."
+              : visualCoverageProblem
+                ? visualCoverageProblem + " Obtain a clean, complete copy of the attachment before sourcing."
+                : items.length > 0
+                  ? "Compare the AI-read products with the original images before sourcing."
+                  : "Argus could not verify a product list in the attached images. Check the originals before sourcing."
           : governor.held > 0
             ? [
                 recoveredFromSaved ? recoveredImageReviewReason : null,

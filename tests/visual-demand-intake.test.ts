@@ -153,6 +153,41 @@ describe("visual-only RFQ intake", () => {
     });
   });
 
+  it("asks for a clean copy when a readable companion is not a verified whole original", async () => {
+    env.AI_VISION_VERIFIER_MODEL = "second-test-reader";
+    let read = 0;
+    completeJson.mockImplementation(async (request) => {
+      if (!request.images?.length) return {ok:false,error:"Use rules for email intent"};
+      read += 1;
+      return {ok:true,providerModel:request.model,data:read === 1 ? {
+        pageRole:"DEMAND", rowCountSeen:1, unreadableParts:[], rows:[{
+          rowIndex:1,role:"REQUEST",description:"M12 x 50 Hex Bolt DIN 933 A2-70",
+          rowText:"1 | M12 x 50 Hex Bolt DIN 933 A2-70 | 46 PCS",quantity:46,
+          attributes:{unit:{value:"PCS",evidence:"PCS"}},unsure:false,
+        }],
+      } : {pageRole:"NON_DEMAND",rowCountSeen:0,rows:[],unreadableParts:[]}};
+    });
+    const key=randomUUID(), from="buyer-"+key+"@example.invalid";
+    await db.contact.create({data:{email:from,kind:"CUSTOMER"}});
+    const primary=await sharp({create:{width:850,height:500,channels:3,background:"#fff"}}).png().toBuffer();
+    const companion=await sharp({create:{width:375,height:340,channels:3,background:"#eaeaea"}}).png().toBuffer();
+    const pending=await ingestInboundMessage({
+      channel:"EMAIL", externalMessageId:key, from, subject:"RFQ",
+      body:"Please quote for the attached schedule.png and accompanying reference.png.",
+      attachments:[{filename:"schedule.png",buffer:primary},{
+        filename:"reference.png",buffer:Buffer.concat([companion,Buffer.from("unattested tail")]),
+      }],
+    });
+    const {enquiryId}=await processInboundMessage(pending.messageId);
+    expect(enquiryId).toBeTruthy();
+    expect(await extractEnquiryById(enquiryId!,{forceDocumentProcessing:true})).toMatchObject({items:1,requiresReview:true});
+    expect(visualCalls().map(([req])=>req.model)).toEqual(["first-test-reader","first-test-reader"]);
+    const enquiry=await db.enquiry.findUniqueOrThrow({where:{id:enquiryId!}});
+    expect(enquiry).toMatchObject({status:"NEEDS_REVIEW",reviewReason:expect.stringMatching(/frame count could not be verified as one\. Obtain a clean, complete copy/i)});
+    expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:enquiryId!}}})).toBe(0);
+    expect(await db.outboundMessage.count()).toBe(0);
+  });
+
   it("does not send first-time sender pixels to AI even on forced extraction", async () => {
     const enquiryId = await intake(false);
     const first = await extractEnquiryById(enquiryId);
