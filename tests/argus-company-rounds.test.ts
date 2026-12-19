@@ -140,7 +140,7 @@ describe("company-wide consolidated sourcing rounds", () => {
             supplierEmail: supplierA.email,
             vendorType: "PROSPECT",
             score: 0.9,
-            sources: ["TEST_FIXTURE"],
+            sources: ["INTERNAL_CATALOG"],
             evidence: [],
           });
         }
@@ -151,10 +151,15 @@ describe("company-wide consolidated sourcing rounds", () => {
             supplierEmail: supplierB.email,
             vendorType: "PROSPECT",
             score: 0.85,
-            sources: ["TEST_FIXTURE"],
+            sources: ["INTERNAL_CATALOG"],
             evidence: [],
           });
         }
+        await db.sourcingCandidateEvidence.createMany({ data: qualified.map(row => ({
+          organizationId, enquiryId: item.enquiryId, enquiryItemId: item.id, supplierId: String(row.supplierId),
+          supplierName: String(row.supplierName), source: "INTERNAL_CATALOG", qualified: true,
+          evidenceJson: JSON.stringify({ capabilityText: `SS316 Ball Valve ${item.productIndex + 1} inch PN16 Flanged` }),
+        })) });
         await db.sourcingDiscoveryLine.create({
           data: {
             organizationId,

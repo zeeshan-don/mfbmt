@@ -19,8 +19,10 @@ import {
 import { discoverEnquiryLines, ensureDiscoveryRecords } from "./discovery";
 import { enqueueUnattendedMessage, dispatchPendingForEnquiry } from "./planning";
 import { deliverThroughTransport } from "./transport";
-import { canonicalDemandKey, canonicalKeyForItem, mergeCompatibleDemandGroups } from "../sourcing/consolidation";
+import { canonicalKeyForItem, mergeCompatibleDemandGroups } from "../sourcing/consolidation";
 import { supervise, checkSupplierConfidentiality } from "../supervisor";
+import { compareOutreachCandidates, shortlistOutreach } from "./outreachShortlist";
+import { loadRoundContacts, roundSourceIdentity, type RoundContact } from "./roundShortlist";
 import type { QualifiedCandidate } from "./discovery";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -654,19 +656,6 @@ async function buildSupplierPlans(round: {
     return { plans: [], groups: 0, demandsConsidered: 0, unresolved: 0, excludedSuppliers: [] };
   }
 
-  const discovery = await db.sourcingDiscoveryLine.findMany({
-    where: { enquiryItemId: { in: eligibleDemands.map((d) => d.enquiryItemId) } },
-    select: { enquiryItemId: true, resultJson: true },
-  });
-  const discoveryByItem = new Map(discovery.map((row) => [row.enquiryItemId, parseJson<Record<string, unknown>>(row.resultJson, {})]));
-
-  const equivalenceRows = await db.materialEquivalence.findMany({ where: { isActive: true } });
-  const equivalences = equivalenceRows.map((rule) => ({
-    requestedMaterial: rule.requestedMaterial,
-    offeredMaterial: rule.offeredMaterial,
-    requestedGrade: rule.requestedGrade,
-    offeredGrade: rule.offeredGrade,
-  }));
   const mergeInputs = eligibleDemands.map((demand) => {
     const spec = parseJson<ReturnType<typeof canonicalKeyForItem>["spec"]>(demand.normalizedSpecJson, {
       description: demand.description,
@@ -699,104 +688,61 @@ async function buildSupplierPlans(round: {
       spec,
     };
   });
-  const groups = mergeCompatibleDemandGroups(mergeInputs, equivalences);
+  const { byDemand, readyDemandIds, excludedSuppliers } = await loadRoundContacts(organizationId, mergeInputs, sourcingNow());
+  // Only a ready, current DISCOVER row may contribute quantity. A held row does not
+  // inherit another customer's proof merely because the descriptions are identical.
+  const groups = mergeCompatibleDemandGroups(mergeInputs.filter(d => readyDemandIds.has(d.id)));
   const supplierLines = new Map<string, { supplier: { id: string; name: string; email: string }; lines: BatchLineDraft[] }>();
-  const excludedSuppliers = new Set<string>();
+  const policyLimit = parseJson<{ maxContactsPerLine?: number }>(policy.escalationJson, {})?.maxContactsPerLine;
   let unresolved = 0;
+  const hold = async (demandIds: string[], canonicalKey: string, reason: string) => {
+    unresolved++;
+    await db.sourcingDemand.updateMany({
+      where: { organizationId, id: { in: demandIds }, status: { in: ["ESTIMATED", "RESERVED", "CONFIRMED", "UNRESOLVED"] } },
+      data: { status: "UNRESOLVED", roundId: round.id },
+    });
+    await supervise({ organizationId, subjectType: "SourcingRound", subjectId: round.id,
+      checkType: "demand.supplier_coverage", status: "WARN", inputs: { canonicalKey, demandIds }, output: { unresolved: true, reason } });
+  };
+  for (const group of mergeCompatibleDemandGroups(mergeInputs.filter(d => !readyDemandIds.has(d.id)))) {
+    await hold(group.demands.map(d => d.id), group.canonicalKey, "Current demand is not ready for outreach or has no completed sourcing discovery.");
+  }
 
-  const excludedContacts = new Set(
-    (await db.excludedContact.findMany({ select: { identifier: true } })).map((row) => row.identifier.toLowerCase()),
-  );
-
+  const selectedGroups: { group: typeof groups[number]; choices: RoundContact[] }[] = [];
+  const bestByEmail = new Map<string, RoundContact>();
   for (const group of groups) {
-    const demandIds = group.demands.map((demand) => demand.id);
-    const bySupplier = new Map<string, { candidate: QualifiedCandidate; evidence: Record<string, unknown> }>();
-    for (const demand of group.demands) {
-      const result = discoveryByItem.get(demand.enquiryItemId) ?? {};
-      const qualified = Array.isArray(result.qualified) ? (result.qualified as Array<Record<string, unknown>>) : [];
-      for (const entry of qualified) {
-        const supplierId = String(entry.supplierId ?? "");
-        const email = String(entry.supplierEmail ?? "").trim().toLowerCase();
-        if (!supplierId || !email) continue;
-        const candidate: QualifiedCandidate = {
-          supplierId,
-          supplierName: String(entry.supplierName ?? ""),
-          supplierEmail: email,
-          vendorType: entry.vendorType === "APPROVED" ? "APPROVED" : "PROSPECT",
-          score: Number(entry.score ?? 0.7),
-          sources: Array.isArray(entry.sources) ? entry.sources.map(String) : [],
-          evidence: [],
-        };
-        const existing = bySupplier.get(supplierId);
-        if (!existing || candidate.score > existing.candidate.score) {
-          bySupplier.set(supplierId, {
-            candidate,
-            evidence: { sources: candidate.sources, score: candidate.score, demandIds },
-          });
-        }
-      }
-    }
-    if (bySupplier.size === 0) {
-      unresolved += 1;
-      await db.sourcingDemand.updateMany({
-        where: { id: { in: demandIds }, status: { in: ["ESTIMATED", "RESERVED", "CONFIRMED"] } },
-        data: { status: "UNRESOLVED", roundId: round.id },
-      });
-      await supervise({
-        organizationId,
-        subjectType: "SourcingRound",
-        subjectId: round.id,
-        checkType: "demand.supplier_coverage",
-        status: "WARN",
-        inputs: { canonicalKey: group.canonicalKey, demandIds },
-        output: { unresolved: true, reason: "No qualified supplier with verified contact." },
-      });
+    // Consolidation normalises punctuation, but mailbox evidence must not be borrowed
+    // across different part numbers/specs. Hold ambiguous groups rather than relabelling.
+    const identity = roundSourceIdentity(group.spec);
+    const eligible = group.demands.every(d => roundSourceIdentity(d.spec) === identity)
+      ? group.demands.flatMap(d => byDemand.get(d.id) ?? []) : [];
+    const choices = shortlistOutreach(eligible, [], policyLimit);
+    if (!choices.length) {
+      await hold(group.demands.map(d => d.id), group.canonicalKey, "No current, evidence-backed supplier mailbox for the exact consolidated specification.");
       continue;
     }
-    for (const { candidate } of bySupplier.values()) {
-      const supplier = await db.supplier.findUnique({
-        where: { id: candidate.supplierId },
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          status: true,
-          doNotContact: true,
-          bouncedAt: true,
-          identityStatus: true,
-          contacts: { select: { email: true } },
-        },
-      });
-      if (!supplier) continue;
-      const emails = [supplier.email, ...supplier.contacts.map((contact) => contact.email)]
-        .filter((email): email is string => Boolean(email))
-        .map((email) => email.trim().toLowerCase());
-      if (
-        supplier.status === "BLOCKED" ||
-        supplier.doNotContact ||
-        supplier.bouncedAt ||
-        emails.length === 0 ||
-        emails.some((email) => excludedContacts.has(email))
-      ) {
-        excludedSuppliers.add(supplier.id);
-        continue;
-      }
-      const chosenEmail = candidate.supplierEmail && emails.includes(candidate.supplierEmail)
-        ? candidate.supplierEmail
-        : (supplier.email ?? emails[0]).toLowerCase();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(chosenEmail)) continue;
-      const entry = supplierLines.get(supplier.id) ?? {
-        supplier: { id: supplier.id, name: supplier.name, email: chosenEmail },
-        lines: [],
+    selectedGroups.push({ group, choices });
+    for (const candidate of choices) {
+      const previous = bestByEmail.get(candidate.email);
+      if (!previous || compareOutreachCandidates(candidate, previous) < 0) bestByEmail.set(candidate.email, candidate);
+    }
+  }
+  for (const { group, choices } of selectedGroups) {
+    for (const candidate of choices) {
+      // A single current address identifies a recipient; never merge on just domain or name.
+      const canonical = bestByEmail.get(candidate.email)!;
+      const entry = supplierLines.get(canonical.supplierId) ?? {
+        supplier: { id: canonical.supplierId, name: canonical.name, email: candidate.email }, lines: [],
       };
       const specSummary = buildSpecSummary(group.spec);
       entry.lines.push({
         lineNo: entry.lines.length + 1, // renumbered deterministically below
-        lineRef: lineRefFor(group.canonicalKey, supplier.id),
+        lineRef: lineRefFor(group.canonicalKey, canonical.supplierId),
         canonicalKey: group.canonicalKey,
         description: group.description.replace(/\s+/g, " ").trim(),
         specs: specSummary,
-        specsJson: group.spec as unknown as Record<string, unknown>,
+        specsJson: { ...group.spec, outreachProof: { supplierId: candidate.supplierId, email: candidate.email,
+          enquiryItemId: candidate.proofItemId, evidenceIds: candidate.evidenceIds } },
         quantity: group.quantity,
         unit: group.unit,
         tiers: buildQuantityTiers(group.quantity, group.unit, group.demands.length),
@@ -808,7 +754,7 @@ async function buildSupplierPlans(round: {
           unit: demand.unit,
         })),
       });
-      supplierLines.set(supplier.id, entry);
+      supplierLines.set(canonical.supplierId, entry);
     }
   }
 
