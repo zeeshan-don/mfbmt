@@ -39,6 +39,14 @@ it("rejects a delayed 11-piece original when the revised aggregate is 10, even w
   const changed = {id:"amend-2",quantity:10,unit:"pcs",sentAt:when.getTime()-60000,rfc:"<amend-2@fixture.example>"};
   expect(proveAmendedPrice(changed,original,{lineNo:1,lineRef:"L1"},when,when.toISOString(),null)).toBeNull();
   expect(proveAmendedPrice(changed,original,{lineNo:1,lineRef:"L1"},when,when.toISOString(),changed.rfc)).toBeNull();
+  for (const [basis, quantity, expected] of [
+    ["Quoted quantity: 1,250 pcs",1250,null], ["Quoted quantity:11 pcs",10,null],
+    ["Quoted quantity:??",10,null], ["Quoted quantity:10 pcs",10,"QUOTED_QUANTITY"], ["",10,"EXACT_REPLY_TO"],
+  ] as const) {
+    const {rows:[row]} = await parseSupplierReply({ now:when, body:"Line 1 | SKU L1 | Widget | "+basis+" | AED 4 per pc delivered | available 2000 pcs" });
+    expect(proveAmendedPrice({...changed,quantity},row,{lineNo:1,lineRef:"L1"},when,when.toISOString(),changed.rfc)?.kind ?? null,basis).toBe(expected);
+  }
+  expect(tableQuoteBasis(["Quoted quantity","UOM"],["1,250","pcs"]).contradictory).toBe(true);
 });
 
 it("uses only bounded native provider receipt timestamps, never a sender Date or a local fallback", () => {
@@ -288,6 +296,15 @@ describe("grouped negotiations with separate inboxes", () => {
         body: noTime.body.replace("10 pcs", "Quoted quantity: 11 pcs") })).resolves.toMatchObject({ quotedLines: 0 });
       expect((await db.sourcingOfferVersion.findUniqueOrThrow({ where: { id: proven.id } })).status).toBe("VALID");
       expect((await computeAllocationCandidate(id, {preview:true})).preview?.standardTotal).toBe(460);
+      // Even a direct amendment reply cannot evict the usable revised offer without allocatable stock.
+      for (const [label, avail] of [["no-capacity",""], ["too-small","available 4 pcs"]]) {
+        const incomplete = gmailReply(label, 40, 22);
+        await expect(ingestUnattendedSupplierReply({ ...incomplete, providerReceivedAt: incomplete.receivedAt,
+          inReplyTo: "<unique-amendment@fixture.example>", body: incomplete.body.replace("10 pcs | ", "").replace("available 100 pcs",avail)
+        })).resolves.toMatchObject({ quotedLines: 0 });
+        expect((await db.sourcingOfferVersion.findUniqueOrThrow({ where: { id: proven.id } })).status).toBe("VALID");
+        expect((await computeAllocationCandidate(id, {preview:true})).preview?.standardTotal).toBe(460);
+      }
       // An exact distinct RFC In-Reply-To binds a genuine reply to the amendment even if its price row omits quantity.
       const direct = gmailReply("exact-amendment", 92, 23);
       await expect(ingestUnattendedSupplierReply({ ...direct, providerReceivedAt: direct.receivedAt, inReplyTo: "<unique-amendment@fixture.example>",

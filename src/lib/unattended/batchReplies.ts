@@ -423,7 +423,13 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
     if (revision.unknown || revision.byLine.has(line.id)) {
       amendmentPriceProof = rows.length === 1 && !revision.unknown ? proveAmendedPrice(revision.byLine.get(line.id), rows[0], line,
         legacyReply.receivedAt, storedNative, legacyReply.inReplyTo, true) : null;
-      if (!amendmentPriceProof) {
+      // A receipt can bind price to the amendment without stating how many units can be supplied.
+      // Never replace a working offer with a row the allocator cannot use for this revised aggregate.
+      const revised = rows[0], capacity = revised?.availability ?? revised?.quantity;
+      const needed = amendmentPriceProof?.quantity ?? 0;
+      const packed = revised?.packSize && revised.packSize > 0 ? Math.ceil(needed / revised.packSize - 1e-9) * revised.packSize : needed;
+      if (!amendmentPriceProof || (!revised.declined && (capacity == null || !Number.isFinite(capacity) ||
+          capacity < Math.max(packed, revised.moq ?? 0) - 1e-9))) {
         if (rows.length || parsed.replaceAll) unprovenAmendmentLines.push(line.lineNo);
         continue; // Never replace a proven revised offer (even with an unscoped decline or empty replacement).
       }

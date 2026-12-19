@@ -1,11 +1,13 @@
+import { ambiguousTextOrderQuantityCell } from "../intake/orderQuantityNotation";
 import { procurementQuantity, procurementUnit } from "../catalog/procurementUnits";
 
 export type QuotedQuantityBasis = { quantity: number; unit: string };
 export type QuoteBasisEvidence = { quoted: QuotedQuantityBasis | null; contradictory: boolean; stated: QuotedQuantityBasis[] };
-const label = /^(?:(?:amended|revised|quoted|pricing|priced)\s+(?:qty\.?|quantity)|(?:qty\.?|quantity)\s+(?:quoted|priced)|(?:we\s+)?(?:quote|quoted|price|pricing|priced)\s+for)\s*[:=\-]?\s+/i;
+const label = /^(?:(?:amended|revised|quoted|pricing|priced)\s+(?:qty\.?|quantity)|(?:qty\.?|quantity)\s+(?:quoted|priced)|(?:we\s+)?(?:quote|quoted|price|pricing|priced)\s+for)(?=\s|[:=\-]|$)\s*[:=\-]?\s*/i;
 const explicitHeader = /^(?:(?:amended|revised|quoted|pricing|priced) (?:qty|quantity)|(?:qty|quantity) (?:quoted|priced))\.?$/i;
 const unitHeader = /^(?:unit|uom|unit of measure)$/i;
 function bound(raw: string, unit?: string): QuotedQuantityBasis | null {
+  if (ambiguousTextOrderQuantityCell(raw)) return null;
   const field = procurementQuantity(raw);
   const separate = unit?.trim() ? procurementUnit(unit) : null;
   if (!field.quantity || (!field.unit && !separate) || (unit?.trim() && !separate) || (field.unit && separate && field.unit !== separate)) return null;
@@ -21,6 +23,7 @@ export function textQuoteBasis(block: string): QuoteBasisEvidence {
       if (parsed) { quoted.push(parsed); stated.push(parsed); } else invalid = true;
     } else {
       // A bare supply quantity can contradict an amendment; it never proves price scope on its own.
+      if (ambiguousTextOrderQuantityCell(part)) invalid = true;
       const bare = bound(part);
       if (bare) stated.push(bare);
     }
@@ -35,6 +38,6 @@ export function tableQuoteBasis(headers: string[], cells: string[]): QuoteBasisE
   const separate = units.length === 1 ? cells[units[0]] : undefined;
   const stated = [...q, ...otherQty].map(i => bound(cells[i] ?? "",separate)).filter((x): x is QuotedQuantityBasis => !!x);
   return { quoted: q.length === 1 && units.length <= 1 ? bound(cells[q[0]] ?? "", separate) : null,
-    contradictory: q.length > 1 || units.length > 1 || (q.length > 0 && stated.length !== q.length + otherQty.length) ||
+    contradictory: [...q, ...otherQty].some(i => ambiguousTextOrderQuantityCell(cells[i] ?? "")) || q.length > 1 || units.length > 1 || (q.length > 0 && stated.length !== q.length + otherQty.length) ||
       new Set(stated.map(identity)).size > 1, stated };
 }
