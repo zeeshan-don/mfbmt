@@ -52,7 +52,7 @@ import { ArgusWorkspaceHeader } from "@/components/argus-workspace-header";
 import { EnquiryWorkspaceOverview } from "@/components/enquiry-workspace-overview";
 import { enquiryOverviewAttention } from "@/lib/enquiries/overview-attention";
 import { enquiryRfqSendAttention, enquirySupplierRecoveryAttention, latestOverviewJob } from "@/lib/enquiries/overview-send-attention";
-import { enquiryNextStep, enquiryTab, enquiryTabHref } from "@/lib/enquiries/workspace";
+import { enquiryNextStep, enquiryReviewPresentation, enquiryTab, enquiryTabHref } from "@/lib/enquiries/workspace";
 import { SellingPriceSimulator } from "@/components/selling-price-simulator";
 import { businessStageLabel } from "@/lib/commercial/overview";
 import { supplierReplyEvidenceId } from "@/lib/procurement/evidence";
@@ -405,10 +405,24 @@ export default async function EnquiryDetailPage({
     latestJob,
   }) : null;
   const sourcingBlockers = attention?.sourcingCount ?? discovery.failed + discovery.noMatch;
-  const needsRequestReview = Boolean(enquiry.requiresReview && enquiry.reviewReason);
+  const originalMessage = messages.find(({ direction }) => direction === "INBOUND");
+  const sourceMeta = parseJson<{attachmentFetchIncomplete?: boolean; bodyTruncated?: boolean}>(originalMessage?.rawMeta ?? "{}", {});
+  const requestReview = enquiryReviewPresentation({
+    status: enquiry.status,
+    classification: enquiry.classification,
+    requiresReview: enquiry.requiresReview,
+    reason: enquiry.reviewReason,
+    hasIncompleteSource: originalMessage?.channel === "EMAIL" && (
+      sourceMeta.attachmentFetchIncomplete === true || sourceMeta.bodyTruncated === true ||
+      (originalMessage.body?.length ?? 0) >= 20_000
+    ),
+    lines: overviewTab ? enquiry.items.map((item) => ({
+      lineNo: item.lineNo, ...procurementReadiness(item),
+    })) : [],
+  });
   const nextStep = enquiryNextStep({
     status: enquiry.status,
-    needsRequestReview,
+    requestReview,
     productCount: enquiry.items.length,
     productBlockers: total - readyForRfq,
     sourcingBlockers,
@@ -490,45 +504,21 @@ export default async function EnquiryDetailPage({
             blockers={{ products: total - readyForRfq, sourcing: sourcingBlockers, approvals: enquiry.approvals.length }}
             attention={attention}
           />
-      {enquiry.requiresReview && enquiry.reviewReason ? (
-
-        <Notice tone="warn" title="This request needs a check">
-
-          {enquiry.reviewReason}
-
-          {enquiry.status === "NEEDS_REVIEW" ? (
-
-            <div className="mt-2 flex flex-wrap gap-2">
-
-              <form action={markAsRfqAction}>
-
-                <input type="hidden" name="enquiryId" value={enquiry.id} />
-
-                <Button size="sm" variant="primary">
-
-                  Treat as a quotation request
-
-                </Button>
-
-              </form>
-
-              <form action={closeEnquiryAction}>
-
-                <input type="hidden" name="enquiryId" value={enquiry.id} />
-
-                <input type="hidden" name="status" value="IGNORED" />
-
-                <Button size="sm">Not a quotation request</Button>
-
-              </form>
-
-            </div>
-
+          {requestReview?.kind === "classification" ? (
+            <Notice tone="warn" title="Quotation classification">
+              <div className="mt-2 flex flex-wrap gap-2">
+                <form action={markAsRfqAction}>
+                  <input type="hidden" name="enquiryId" value={enquiry.id} />
+                  <Button size="sm" variant="primary">Treat as a quotation request</Button>
+                </form>
+                <form action={closeEnquiryAction}>
+                  <input type="hidden" name="enquiryId" value={enquiry.id} />
+                  <input type="hidden" name="status" value="IGNORED" />
+                  <Button size="sm">Not a quotation request</Button>
+                </form>
+              </div>
+            </Notice>
           ) : null}
-
-        </Notice>
-
-      ) : null}
         </section>
       ) : null}
 
