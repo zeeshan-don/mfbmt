@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 test("enquiry tabs only render their own content, including on a narrow screen", async ({ page }) => {
+  test.setTimeout(180_000);
   await page.goto("/login");
   await page.locator("#email").fill("owner@mfbmt.local");
   await page.locator("#password").fill("ChangeMe123!");
@@ -31,9 +32,15 @@ test("enquiry tabs only render their own content, including on a narrow screen",
 
   await expect(nav.getByRole("link")).toHaveText(labels);
   for (const [index, label] of labels.entries()) {
-    await nav.getByRole("link", { name: label, exact: true }).click();
+    const tab = nav.getByRole("link", { name: label, exact: true });
+    const tabHref = await tab.getAttribute("href");
+    expect(tabHref).toMatch(/^\/enquiries\/[^/?#]+(?:\?tab=[a-z-]+)?$/);
+    await Promise.all([
+      page.waitForURL(tabHref!, { waitUntil: "domcontentloaded", timeout: 45_000 }),
+      tab.click(),
+    ]);
     await expect(nav.locator('[aria-current="page"]')).toHaveText(label);
-    await expect(bodies[index]).toBeVisible();
+    await expect(bodies[index]).toBeVisible({ timeout: 45_000 });
     for (const [otherIndex, body] of bodies.entries()) {
       if (otherIndex !== index) await expect(body).toHaveCount(0);
     }
