@@ -5,7 +5,7 @@ import { parseJson, stringifyJson } from "../json";
 import type { ProviderOutcome } from "../outbound/messages";
 import { isOutlookDailyQuotaRejection, OUTLOOK_DAILY_QUOTA_ERROR_PATTERN } from "../email/outlookSendError";
 import { sourcingNow } from "./clock";
-import { currentFrozenRoundProof } from "./roundShortlist";
+import { currentFrozenRoundProof, currentFrozenRoundRecipient } from "./roundShortlist";
 import { applyAcceptedCompanyAmendment } from "./company-amendment-snapshot";
 
 type Rfq = NonNullable<Awaited<ReturnType<typeof db.sourcingMessage.findFirst>>>;
@@ -50,32 +50,8 @@ export async function claimLinkedRfqDispatch(message: Rfq): Promise<string | nul
   const token = randomUUID();
   return linkedTransaction(async (tx) => {
     if (message.batchId && !(await currentFrozenRoundProof(tx, { ...message, batchId: message.batchId }, sourcingNow()))) {
-      const reason = "No supplier email was sent. The evidence for this consolidated RFQ is missing or no longer matches its exact supplier address and source specs. Refresh sourcing and rebuild the draft.";
-      if (await cancelExactLinkedDraft(tx, message, reason, stringifyJson({
-        ...parseJson<Record<string, unknown>>(message.decisionJson, {}), rfqRoundEvidenceHold: true,
-      })) && message.kind === "RFQ_INITIAL") {
-        const tenant = { organizationId: message.organizationId };
-        const cancelled = await tx.sourcingBatch.updateMany({
-          where: { ...tenant, id: message.batchId, status: { in: ["DRAFT","QUEUED"] }, sentAt: null },
-          data: { status: "CANCELLED" },
-        });
-        // Keep demand allocated if it was also quoted to another eligible recipient.
-        if (cancelled.count === 1) {
-          // Serialize release of demands shared by two concurrently cancelled batches.
-          const demandIds = await tx.$queryRaw<{id: string}[]>`SELECT d.id FROM "SourcingDemand" d
-            WHERE d."organizationId" = ${message.organizationId} AND d.status = 'BATCHED' AND EXISTS (
-              SELECT 1 FROM "SourcingBatchLineAllocation" a
-              JOIN "SourcingBatchLine" l ON l.id = a."batchLineId" AND l."organizationId" = a."organizationId"
-              WHERE a."demandId" = d.id AND a."organizationId" = d."organizationId" AND l."batchId" = ${message.batchId}
-            ) ORDER BY d.id FOR UPDATE`;
-          await tx.sourcingDemand.updateMany({
-            where: { ...tenant, id: { in: demandIds.map(d => d.id) }, status: "BATCHED", allocations: {
-              none: { ...tenant, batchLine: { ...tenant, batch: { ...tenant, status: { notIn: ["CANCELLED","CLOSED"] } } } },
-            } },
-            data: { status: "UNRESOLVED" },
-          });
-        }
-      }
+      const reason = "No supplier email was sent. The supplier evidence, exact address, source specs or net quantity no longer match this consolidated RFQ. Refresh sourcing and rebuild the draft.";
+      await cancelCompanyRoundDraft(tx, { ...message, batchId: message.batchId }, reason, "rfqRoundEvidenceHold");
       return null;
     }
     const changed = await tx.$queryRaw<{id:string}[]>`UPDATE "OutboundMessage"
@@ -300,6 +276,47 @@ async function cancelExactLinkedDraft(tx: Prisma.TransactionClient, message: Rfq
   });
   if (updated.count !== 1) throw new LinkedRfqChanged();
   return true;
+}
+
+async function cancelCompanyRoundDraft(tx: Prisma.TransactionClient, message: Rfq & { batchId: string },
+  reason: string, reasonKey: "rfqRoundEvidenceHold" | "rfqRoundRecipientHold"): Promise<boolean> {
+  const stopped = await cancelExactLinkedDraft(tx, message, reason, stringifyJson({
+    ...parseJson<Record<string, unknown>>(message.decisionJson, {}), [reasonKey]: true,
+  }));
+  if (stopped && message.kind === "RFQ_INITIAL") {
+    const tenant = { organizationId: message.organizationId };
+    const cancelled = await tx.sourcingBatch.updateMany({
+      where: { ...tenant, id: message.batchId, status: { in: ["DRAFT","QUEUED"] }, sentAt: null },
+      data: { status: "CANCELLED" },
+    });
+    // Keep demand allocated if it was also quoted to another eligible recipient.
+    if (cancelled.count === 1) {
+      // Serialize release of demands shared by two concurrently cancelled batches.
+      const demandIds = await tx.$queryRaw<{id: string}[]>`SELECT d.id FROM "SourcingDemand" d
+        WHERE d."organizationId" = ${message.organizationId} AND d.status = 'BATCHED' AND EXISTS (
+          SELECT 1 FROM "SourcingBatchLineAllocation" a
+          JOIN "SourcingBatchLine" l ON l.id = a."batchLineId" AND l."organizationId" = a."organizationId"
+          WHERE a."demandId" = d.id AND a."organizationId" = d."organizationId" AND l."batchId" = ${message.batchId}
+        ) ORDER BY d.id FOR UPDATE`;
+      await tx.sourcingDemand.updateMany({
+        where: { ...tenant, id: { in: demandIds.map(d => d.id) }, status: "BATCHED", allocations: {
+          none: { ...tenant, batchLine: { ...tenant, batch: { ...tenant, status: { notIn: ["CANCELLED","CLOSED"] } } } },
+        } },
+        data: { status: "UNRESOLVED" },
+      });
+    }
+  }
+  return stopped;
+}
+
+/** Recheck definitively invalid canonical recipient then cancel only untouched mail. */
+export async function cancelIneligibleCompanyRfqBeforeClaim(message: Rfq, reason: string): Promise<boolean> {
+  if (!message.outboundMessageId || !message.batchId || !isRfqDispatchKind(message.kind) ||
+      !["QUEUED","FAILED_SAFE"].includes(message.status)) return false;
+  const current = { ...message, batchId: message.batchId };
+  return (await linkedTransaction(async tx =>
+    !(await currentFrozenRoundRecipient(tx, current)) && await cancelCompanyRoundDraft(tx, current, reason, "rfqRoundRecipientHold")
+  )) ?? false;
 }
 
 /** A preflight failure can cancel only the exact unclaimed draft. */

@@ -132,6 +132,28 @@ function readFrozenProof(value: unknown): FrozenProof | null {
   return p as FrozenProof;
 }
 
+type RoundRecipientRequest = Pick<BatchProofRequest, "batchId" | "organizationId" | "recipient">;
+type FrozenRoundRecipient = { supplierId: string; supplierEmail: string; status: string };
+
+export async function currentFrozenRoundRecipient(client: Prisma.TransactionClient, request: RoundRecipientRequest, known?: FrozenRoundRecipient): Promise<boolean> {
+  const { batchId, organizationId } = request;
+  const batch = known ?? await client.sourcingBatch.findFirst({ where: { id: batchId, organizationId },
+    select: { supplierId: true, supplierEmail: true, status: true } });
+  if (!batch) return false;
+  const [supplier, excluded] = await Promise.all([
+    client.supplier.findFirst({ where: { organizationId, id: batch.supplierId }, select: {
+      email: true, doNotContact: true, status: true, isDemo: true, bouncedAt: true,
+      contacts: { where: { organizationId }, select: { email: true }, orderBy: [{ isPrimary: "desc" }, { id: "asc" }] },
+    } }),
+    client.excludedContact.findMany({ where: { organizationId }, select: { identifier: true } }),
+  ]);
+  return consolidatedRfqSupplierIsEligible({ queuedRecipient: request.recipient, pinnedBatchRecipient: batch.supplierEmail,
+    batchStatus: batch.status, supplier, excluded: excluded.map(e => e.identifier), requireCanonical: true });
+}
+
+const sameQty = (a: number, b: number) => Number.isFinite(a) && Number.isFinite(b) &&
+  Math.abs(a - b) <= 8 * Number.EPSILON * Math.max(1, Math.abs(a), Math.abs(b));
+
 /** A queued company RFQ can outlive its original spec evidence or exact recipient.
  * Re-vet inside the linked claim transaction, and never substitute proof from
  * another supplier, another source item, an unpinned evidence row, or old address. */
@@ -149,9 +171,10 @@ export async function currentFrozenRoundProof(client: Prisma.TransactionClient, 
     where: { id: batchId, organizationId },
     select: { supplierId: true, supplierEmail: true, status: true, lines: {
       where: { organizationId, ...(isAmendment ? { id: { in: references.map(ref => ref.id) } } : {}) },
-      select: { id: true, lineNo: true, lineRef: true, canonicalKey: true, specsJson: true, description: true, unit: true, allocations: {
+      select: { id: true, lineNo: true, lineRef: true, canonicalKey: true, specsJson: true, description: true, quantity: true, unit: true, allocations: {
+        orderBy: { demandId: "asc" },
         select: { organizationId: true, enquiryId: true, enquiryItemId: true, demandId: true, quantity: true, unit: true,
-          demand: { select: { enquiryId: true, enquiryItemId: true, organizationId: true } } },
+          demand: { select: { enquiryId: true, enquiryItemId: true, organizationId: true, toSource: true } } },
       } },
     } },
   });
@@ -160,21 +183,16 @@ export async function currentFrozenRoundProof(client: Prisma.TransactionClient, 
   const byNo = new Map(references.map(ref => [ref.lineNo, ref]));
   const proofSources: { proof: FrozenProof; source: DemandForMerge }[] = [];
   const allocationItemIds = [...new Set(batch.lines.flatMap(line => line.allocations.map(a => a.enquiryItemId)))];
-  const [items, supplier, excluded] = await Promise.all([
+  const [items, eligibleRecipient] = await Promise.all([
     client.enquiryItem.findMany({ where: { organizationId, id: { in: allocationItemIds },
       enquiry: { organizationId, archivedAt: null, status: { notIn: ["CLOSED", "REJECTED", "IGNORED"] } } },
       select: { id: true, enquiryId: true, description: true, quantity: true, unit: true, category: true, brand: true, size: true,
         material: true, grade: true, pressureRating: true, schedule: true, standard: true, industrialSpecJson: true, fastenerSpecJson: true,
         retiredAt: true, reviewStatus: true, missingFields: true, extractedJson: true, specConfirmedAt: true,
         enquiry: { select: { currency: true } } } }),
-    client.supplier.findFirst({ where: { organizationId, id: batch.supplierId }, select: {
-      email: true, doNotContact: true, status: true, isDemo: true, bouncedAt: true,
-      contacts: { where: { organizationId }, select: { email: true }, orderBy: [{ isPrimary: "desc" }, { id: "asc" }] },
-    } }),
-    client.excludedContact.findMany({ where: { organizationId }, select: { identifier: true } }),
+    currentFrozenRoundRecipient(client, request, batch),
   ]);
-  if (!consolidatedRfqSupplierIsEligible({ queuedRecipient: request.recipient, pinnedBatchRecipient: batch.supplierEmail,
-      batchStatus: batch.status, supplier, excluded: excluded.map(e => e.identifier), requireCanonical: true })) return false;
+  if (!eligibleRecipient) return false;
   const byItem = new Map(items.map(item => [item.id, item]));
   for (const line of batch.lines) {
     const ref = byNo.get(line.lineNo);
@@ -187,6 +205,8 @@ export async function currentFrozenRoundProof(client: Prisma.TransactionClient, 
     const { outreachProof, summary: _summary, ...frozenSpec } = frozen;
     const proof = readFrozenProof(outreachProof);
     if (!proof || proof.email !== email) return false;
+    if (!isAmendment && (!(line.quantity > 0) || line.allocations.some(a => !(a.quantity > 0) || !sameQty(a.quantity, a.demand.toSource)) ||
+        !sameQty(line.quantity, line.allocations.reduce((qty, a) => qty + a.quantity, 0)))) return false;
     const identity = roundSourceIdentity(frozenSpec);
     let source: DemandForMerge | undefined;
     for (const a of line.allocations) {

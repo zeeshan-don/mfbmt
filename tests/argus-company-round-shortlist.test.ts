@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { rawDb, db } from "../src/lib/db";
 import { runWithTenant } from "../src/lib/tenant";
 import { setSourcingClock } from "../src/lib/unattended/clock";
+import * as planning from "../src/lib/unattended/planning";
 import * as ledger from "../src/lib/unattended/rfqDispatchLedger";
 import { processSourcingRound } from "../src/lib/unattended/rounds";
 import { getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
@@ -101,7 +102,7 @@ it("cancels stale or missing proof before claim and sends only batches with live
     const recipient = (name: string) => "rfq@" + name + ".proof.example";
     const alias = await db.supplier.create({ data: { organizationId, name: "Synthetic Alternate Record", email: recipient("alias").toUpperCase(), status: "ACTIVE" } });
     const sources: Record<string, { supplierId: string; itemId: string; evidenceId: string }> = {};
-    for (const [index, name] of ["good", "alias", "alias-source", "stale", "legacy", "revoked", "edited", "repeat", "unknown"].entries()) {
+    for (const [index, name] of ["good", "alias", "alias-source", "stale", "legacy", "revoked", "edited", "repeat", "unknown", "canonical", "net", "sum"].entries()) {
       const mailbox = recipient(name === "alias-source" ? "alias" : name === "repeat" ? "good" : name);
       const isOverlap = name.startsWith("alias") || name === "repeat";
       const existing = name === "repeat" ? sources.good : null;
@@ -129,6 +130,16 @@ it("cancels stale or missing proof before claim and sends only batches with live
         resultJson: JSON.stringify({ action: "DISCOVER", stockQty: 0, toSource: 4,
           qualified: [{ supplierId: supplier.id, supplierEmail: mailbox, sources: [source], score: name === "alias" ? 1 : isOverlap ? 0.7 : 0.9 }] }) } });
     }
+    const dispatch = planning.dispatchPendingForEnquiry;
+    vi.spyOn(planning, "dispatchPendingForEnquiry").mockImplementation(async (enquiryId, options) => {
+      const row = options?.batchId ? await db.sourcingBatch.findUnique({ where: { id: options.batchId } }) : null;
+      if (row?.supplierEmail === recipient("canonical")) {
+        // Old mailbox still appears on the record, but it no longer is the actual primary.
+        await db.supplierContact.create({ data: { organizationId, supplierId: row.supplierId, name: "Former primary", email: row.supplierEmail } });
+        await db.supplier.update({ where: { id: row.supplierId }, data: { email: "new@canonical.proof.example" } });
+      }
+      return dispatch(enquiryId, options);
+    });
     const originalClaim = ledger.claimLinkedRfqDispatch;
     const attempted = new Set<string>();
     vi.spyOn(ledger, "claimLinkedRfqDispatch").mockImplementation(async message => {
@@ -160,24 +171,32 @@ it("cancels stale or missing proof before claim and sends only batches with live
         // Same free-text description, different structured material; old read was not a sufficient comparison.
         await db.enquiryItem.update({ where: { id: sources.edited.itemId }, data: { material: "SS304" } });
       }
+      if (message.recipient === recipient("net")) {
+        // Unchanged gross source quantity, but newer stock information reduced the net shortage.
+        await db.sourcingDemand.updateMany({ where: { enquiryItemId: sources.net.itemId }, data: { toSource: 2 } });
+      }
+      if (message.recipient === recipient("sum")) {
+        await db.sourcingBatchLine.updateMany({ where: { batchId: message.batchId! }, data: { quantity: 9 } });
+      }
       return originalClaim(message);
     });
     const round = await db.sourcingRound.create({ data: { organizationId, roundKey: "frozen-proof-round", scheduledFor: now, cutoffAt: now,
       timezone: "Asia/Dubai", status: "OPEN" } });
     await processSourcingRound(round.id);
-    expect([...attempted].sort()).toEqual(["good", "alias", "stale", "legacy", "revoked", "edited", "unknown"].map(recipient).sort());
+    expect([...attempted].sort()).toEqual(["good", "alias", "stale", "legacy", "revoked", "edited", "unknown", "net", "sum"].map(recipient).sort());
     expect(getRecordedTransportMessages().map(m => m.to)).toEqual([recipient("good")]);
     const sent = await db.sourcingBatch.findFirstOrThrow({ where: { supplierEmail: recipient("good") },
       include: { lines: { include: { allocations: true } } } });
     expect(sent).toMatchObject({ status: "SENT", lines: [{ quantity: 8, allocations: expect.arrayContaining([
       expect.objectContaining({ enquiryItemId: sources.good.itemId }), expect.objectContaining({ enquiryItemId: sources.repeat.itemId }),
     ]) }] });
-    for (const name of ["alias", "stale", "legacy", "revoked", "edited"]) {
+    for (const name of ["alias", "stale", "legacy", "revoked", "edited", "canonical", "net", "sum"]) {
       const row = await db.sourcingMessage.findFirstOrThrow({ where: { recipient: recipient(name) } });
       const batch = await db.sourcingBatch.findUniqueOrThrow({ where: { id: row.batchId! } });
       const outbound = await db.outboundMessage.findUniqueOrThrow({ where: { id: row.outboundMessageId! } });
-      expect(JSON.parse(row.decisionJson).rfqRoundEvidenceHold).toBe(true);
-      expect(row).toMatchObject({ status: "CANCELLED", sentAt: null, error: expect.stringContaining("evidence") });
+      const flag = name === "canonical" ? "rfqRoundRecipientHold" : "rfqRoundEvidenceHold";
+      expect(JSON.parse(row.decisionJson)[flag]).toBe(true);
+      expect(row).toMatchObject({ status: "CANCELLED", sentAt: null, error: expect.stringContaining(name === "canonical" ? "recipient" : "evidence") });
       expect(outbound).toMatchObject({ status: "CANCELLED", attempts: 0, sentAt: null, lastError: row.error });
       expect(batch.status).toBe("CANCELLED");
       expect(await db.sourcingDemand.findFirst({ where: { enquiryItemId: sources[name].itemId } })).toMatchObject({ status: "UNRESOLVED" });

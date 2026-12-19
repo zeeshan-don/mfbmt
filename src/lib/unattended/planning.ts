@@ -20,7 +20,7 @@ import { parseJson, stringifyJson } from "../json";
 import { sourcingNow } from "./clock";
 import { deliverThroughTransport, type TransportAttachment } from "./transport";
 import {
-  cancelLinkedRfqBeforeClaim, claimLinkedRfqDispatch, finalizeLinkedRfqDispatch, isRfqDispatchKind,
+  cancelIneligibleCompanyRfqBeforeClaim, cancelLinkedRfqBeforeClaim, claimLinkedRfqDispatch, finalizeLinkedRfqDispatch, isRfqDispatchKind,
   reconcileLinkedRfqAfterOperatorCheck, recoverLinkedRfqDispatch, requeueLinkedRfqAfterOwnerRetry,
   rfqDispatchRecoveryCandidates,
 } from "./rfqDispatchLedger";
@@ -1437,6 +1437,15 @@ async function currentBatchSupplierIsEligible(
   });
 }
 
+async function queuedCompanyRfqRecipientIsEligible(message: DispatchMessage): Promise<boolean> {
+  if (!message.batchId) return true;
+  const batch = await db.sourcingBatch.findFirst({
+    where: { id: message.batchId, organizationId: message.organizationId },
+    select: { supplierId: true, supplierEmail: true, status: true },
+  });
+  return Boolean(batch && await currentBatchSupplierIsEligible(message, batch));
+}
+
 async function holdSupplierDispatch(message: DispatchMessage, reason: string): Promise<void> {
   if (message.error === reason) return;
   await db.sourcingMessage.updateMany({
@@ -1893,6 +1902,11 @@ export async function dispatchPendingForEnquiry(
     }
 
     const isRfq = message.kind === "RFQ_INITIAL" || message.kind === "RFQ_AMENDMENT";
+    if (isRfq && message.batchId && governorEnabled() && !(await queuedCompanyRfqRecipientIsEligible(message))) {
+      await cancelIneligibleCompanyRfqBeforeClaim(message, batchSupplierDispatchHold);
+      blocked += 1;
+      continue;
+    }
     if (isRfq && governorEnabled() && !(await currentRfqLinesAreReady(message))) {
       await holdRfqForSourceReview(message);
       blocked += 1;
@@ -1940,16 +1954,10 @@ export async function dispatchPendingForEnquiry(
     const reviewedMessage = governance.reviewedDecision ? { ...message, decisionJson: governance.reviewedDecision } : message;
     // Check current supplier and pinned address after any slow model review;
     // this independently covers the threadless company-round RFQ path.
-    if (isRfq && reviewedMessage.batchId) {
-      const batch = await db.sourcingBatch.findFirst({
-        where: { id: reviewedMessage.batchId, organizationId: reviewedMessage.organizationId },
-        select: { supplierId: true, supplierEmail: true, status: true },
-      });
-      if (!batch || !(await currentBatchSupplierIsEligible(reviewedMessage, batch))) {
-        await holdSupplierDispatch(reviewedMessage, batchSupplierDispatchHold);
-        blocked += 1;
-        continue;
-      }
+    if (isRfq && reviewedMessage.batchId && !(await queuedCompanyRfqRecipientIsEligible(reviewedMessage))) {
+      await cancelIneligibleCompanyRfqBeforeClaim(reviewedMessage, batchSupplierDispatchHold);
+      blocked += 1;
+      continue;
     }
     // Always refresh current source rows at the claim boundary, even with
     // the model disabled. The claim also compares the queued text/metadata.
