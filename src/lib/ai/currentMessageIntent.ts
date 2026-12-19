@@ -2,7 +2,7 @@ import type { ClassificationResult } from "../validation/extraction";
 
 /** Return the sender's current turn, not someone else's quoted speech. */
 export function currentMessageScope(text: string, subject: string | null | undefined, channel: string) {
-  if (channel !== "EMAIL") return { body: text, subject: subject ?? "", hasHistory: false };
+  if (channel !== "EMAIL") return { body: text, subject: subject ?? "", hasHistory: false, authoredLineCount: text.split(/\r?\n/).length };
   const lines = text.split(/\r?\n/);
   let hasHistory = false;
   const body: string[] = [];
@@ -23,7 +23,7 @@ export function currentMessageScope(text: string, subject: string | null | undef
   }
   const historySubject = /^\s*(?:(?:re|fw|fwd|aw|wg|sv)\s*:\s*)+/i.test(subject ?? "");
   // An inherited RFQ subject is not a fresh request.
-  return { body: body.join("\n").trim(), subject: historySubject ? "" : subject ?? "", hasHistory: hasHistory || historySubject };
+  return { body: body.join("\n").trim(), subject: historySubject ? "" : subject ?? "", hasHistory: hasHistory || historySubject, authoredLineCount: body.length };
 }
 
 const requestQuote = /(?:^|[.!?;]\s*|\n)(?:[^\n.!?;]{0,45}?\b)?(?:please|kindly|pls|can you|could you|would you)\s+(?:please\s+)?(?:quote\b|price\b|(?:send|share|provide|submit|give|offer)\b[^\n.!?;]{0,45}\b(?:your\s+(?:best|lowest|competitive)\s+(?:price|pricing|offer|quote|quotation)|(?:price(?:s| list)?|pricing|a\s+quote|a\s+quotation|your\s+quotation|your\s+offer|quote|quotation)\b))/im;

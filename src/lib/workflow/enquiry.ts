@@ -13,7 +13,6 @@ import { addExtractionHold, governExtraction } from "../intake/extractionGoverno
 import { verifyVisualDemand } from "../intake/visualDemandVerification";
 import { agreeOnVisualDemand, completeVisualReadForDocuments, type ConfirmedImageLine } from "../intake/visualDemandAgreement";
 import { ambiguousInlineOrderQuantities, ambiguousOrderQuantityReason } from "../intake/orderQuantityNotation";
-import { currentMessageScope } from "../ai/currentMessageIntent";
 import { emailCountProof } from "../intake/emailCountEvidence";
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { verifyBodySchedule,verifyNativeBodySchedule } from "../intake/bodyScheduleProof";
@@ -44,7 +43,7 @@ import {
   parseEmailDisplayName,
 } from "../intake/identity";
 import { downloadWhatsAppMediaWithRetry, type WhatsAppMediaRef } from "../intake/whatsapp";
-import { parseInboundBody } from "../email/inboundBody";
+import { identifyStoredHtmlReplyScope, parseInboundBody, scopeRetainedCustomerEmail, type StoredHtmlReplyScope } from "../email/inboundBody";
 import type { ExtractedTable } from "../intake/documents-core";
 import { env } from "../env";
 
@@ -197,6 +196,7 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
   let bodyText = excluded ? "" : input.body.slice(0, 20_000);
   let bodyTablesJson: string | null = null;
   let simpleBodyTable = false;
+  let htmlReplyScope:StoredHtmlReplyScope|undefined;
   let bodyTruncated = !excluded && input.channel==="EMAIL" && (input.body.length>20_000 || (input.bodyHtml?.length ?? 0)>2*1024*1024);
   if (!excluded && input.bodyHtml) {
     // The plain-text part is often a flattened copy of the same table. Keep the
@@ -205,6 +205,7 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
     const inbound = await parseInboundBody({ plain: bodyText, html: input.bodyHtml });
     if (!bodyText.trim() && inbound.text) { bodyTruncated ||= inbound.text.length>20_000; bodyText = inbound.text.slice(0, 20_000); }
     if (inbound.tables.length > 0) bodyTablesJson = stringifyJson(inbound.tables);
+    if(input.channel==="EMAIL") htmlReplyScope=await identifyStoredHtmlReplyScope(bodyText,input.bodyHtml);
     // Only a single, unmerged, unquoted table with every original HTML row
     // accounted for can be corroborated against the retained body cell-by-cell.
     if (!bodyTruncated && inbound.tables.length===1 && input.channel==="EMAIL") {
@@ -239,6 +240,7 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
         emailHeaders: excluded ? null : (input.headers ?? null),
         attachmentFetchIncomplete: !excluded && input.channel==="EMAIL" && input.attachmentFetchIncomplete===true ? true : undefined,
         simpleBodyTable: !excluded && simpleBodyTable ? true : undefined,
+        htmlReplyScope: !excluded ? htmlReplyScope : undefined,
         bodyTruncated: !excluded && input.channel==="EMAIL" && bodyTruncated ? true : undefined,
         pendingMedia: excluded ? [] : (input.mediaRefs ?? []),
         whatsappPriceEligible: input.channel === "WHATSAPP" && !excluded && input.whatsappPriceEligible === true ? true : undefined,
@@ -474,9 +476,12 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
   });
   const allowAi = !unknownSender || env.AI_FOR_UNKNOWN_SENDERS === "true";
 
+  const authored=message.channel==="EMAIL" ? scopeRetainedCustomerEmail(message.body??"",message.subject,
+    parseJson<{htmlReplyScope?:StoredHtmlReplyScope}>(message.rawMeta,{}).htmlReplyScope) : null;
   const classification = await classifyMessage({
-    text: message.body ?? "",
+    text: authored?.body ?? message.body ?? "",
     subject: message.subject,
+    sourceHasQuotedHistory: authored?.hasHistoricalBody,
     channel: message.channel,
     hasAttachments: attachmentCount > 0 || (message.channel==="EMAIL" && replyMeta.attachmentFetchIncomplete===true),
     senderKind: contact?.kind,
@@ -484,7 +489,7 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     organizationId: message.organizationId,
     from: message.fromAddress,
     headers: replyMeta.emailHeaders ?? null,
-    allowAi,
+    allowAi:allowAi && !authored?.ambiguousHtml,
   });
 
   await db.message.update({
@@ -521,8 +526,10 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
       },
     });
 
-  if (classification.governorHold) {
-    const enquiry = await baseForReview(classification.governorHold);
+  const unclearQuotedHtml=authored?.ambiguousHtml && (cls==="RFQ" || cls==="UNCLEAR");
+  if (classification.governorHold || unclearQuotedHtml) {
+    const enquiry = await baseForReview(classification.governorHold ??
+      "The plain and formatted versions disagree about which text belongs to the current request. Confirm the original current scope before sourcing.");
     await db.message.update({
       where: { id: message.id },
       data: { enquiryId: enquiry.id, processingStatus: "NEEDS_REVIEW" },
@@ -709,20 +716,27 @@ export async function extractEnquiryById(
     }
   }
 
-  const email = { id: sourceMessage?.id ?? enquiry.id, body: enquiry.rawText, subject: sourceMessage?.subject };
+  const sourceMeta = parseJson<{attachmentFetchIncomplete?:boolean;bodyTruncated?:boolean;simpleBodyTable?:boolean;htmlReplyScope?:StoredHtmlReplyScope}>(sourceMessage?.rawMeta ?? "{}",{});
+  const sourceMatches=sourceMessage?.body===enquiry.rawText;
+  const authored=sourceMessage?.channel==="EMAIL" ? scopeRetainedCustomerEmail(enquiry.rawText,sourceMessage.subject,
+    sourceMatches?sourceMeta.htmlReplyScope:sourceMeta.htmlReplyScope&&{authoredLineCount:null,authoredHasTable:true}) : null;
+  const email = { id: sourceMessage?.id ?? enquiry.id, body: authored?.body ?? enquiry.rawText, subject: authored?.subject ?? sourceMessage?.subject };
   const recoveredSource = documents.some((doc) => doc.recoveredFromSaved === true || !doc.text && doc.unreadable);
   const packet = classifyProcurementPacket(documents, email);
   const hasAttachments = enquiry.attachments.length > 0;
-  const sourceMeta = parseJson<{attachmentFetchIncomplete?:boolean;bodyTruncated?:boolean;simpleBodyTable?:boolean}>(sourceMessage?.rawMeta ?? "{}",{});
   const sourceIncomplete = sourceMessage?.channel==="EMAIL" && (sourceMeta.attachmentFetchIncomplete===true || sourceMeta.bodyTruncated===true || (sourceMessage.body?.length ?? 0)>=20_000);
   if (sourceIncomplete) packet.issues.push(sourceMeta.attachmentFetchIncomplete
     ? "The email provider or storage layer did not supply the complete attachment set."
     : "The retained email body may be truncated. The complete source is required.");
-  const storedBodyTables = parseJson<ExtractedTable[]>(sourceMessage?.bodyTablesJson ?? "[]", []);
+  const archivedBodyTables = parseJson<ExtractedTable[]>(sourceMessage?.bodyTablesJson ?? "[]", []);
+  const sourceHistoryHold=Boolean(authored?.ambiguousHtml || (authored?.archivedTablesMayContainCurrentDemand && archivedBodyTables.length));
+  const sourceHistoryReason="A table or text in the email could not be assigned to the current request rather than quoted history. Confirm the current scope before sourcing.";
+  if(sourceHistoryHold) packet.issues.push(sourceHistoryReason);
+  const storedBodyTables = authored?.disregardArchivedTables ? [] : archivedBodyTables;
   // A vertical, flattened schedule is already machine-readable. Enumerate rows from
   // the retained original, not the model output. Never interleave its rows with a
   // competing attachment or silently ignore a malformed second row.
-  const flatBody = sourceMessage?.channel === "EMAIL" && sourceMessage.body === email.body
+  const flatBody = sourceMessage?.channel === "EMAIL" && sourceMatches && !sourceHistoryHold
     ? storedBodyTables.length ? verifyNativeBodySchedule(email.body,storedBodyTables,sourceMeta.simpleBodyTable===true) : verifyBodySchedule(email.body)
     : {kind:"absent" as const};
   let verifiedBody = false;
@@ -793,7 +807,7 @@ export async function extractEnquiryById(
     .filter((table) => readDemandTable(table, true).rows.length > 0);
   const directMessage = !hasAttachments && !verifiedBody && (hasExplicitMessageDemand(email.body) || bodyTables.length > 0);
   const ambiguousEmailQuantity = directMessage && bodyTables.length===0 && sourceMessage?.channel==="EMAIL" &&
-    ambiguousInlineOrderQuantities(currentMessageScope(email.body,email.subject,"EMAIL").body).length>0;
+    ambiguousInlineOrderQuantities(email.body).length>0;
   if(ambiguousEmailQuantity) packet.issues.push(ambiguousOrderQuantityReason);
   // Creating this enquiry does not make a first-time sender a trusted contact.
   const visualReviewDocuments = new Set(packet.visionReviewDocuments);
@@ -1166,6 +1180,14 @@ export async function extractEnquiryById(
         });
       }
     }
+    if(authored?.hasHistoricalBody) for(const line of existing) {
+      if(retained.has(line.id) || line.retiredAt || line.reviewStatus==="CONFIRMED" || line.reviewStatus==="REJECTED" ||
+          line.specConfirmedAt || line.approvedOfferId || line.specSource!=="EXTRACTED" ||
+          !/^Email body(?:$| row| table)/i.test(line.sourceRef??"")) continue;
+      const priorRead=parseJson<ItemDraft>(line.extractedJson??"{}",{} as ItemDraft);
+      addExtractionHold(priorRead,"governor_historical_body_unverified","This older extracted line could not be traced to the current request; do not use quoted quantities for sourcing.");
+      await tx.enquiryItem.update({where:{id:line.id},data:{reviewStatus:"NEEDS_REVIEW",extractedJson:stringifyJson(priorRead)}});
+    }
     return { createdIds, items: await tx.enquiryItem.findMany({ where: { enquiryId: enquiry.id, ...activeProcurementLines } }) };
   }, { timeout: 60_000 });
   const { createdIds, items } = persisted;
@@ -1258,6 +1280,7 @@ export async function extractEnquiryById(
       reviewReason: requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
+          : sourceHistoryHold ? sourceHistoryReason
           : ambiguousEmailQuantity ? ambiguousOrderQuantityReason
           : sourceIncomplete ? (sourceMeta.attachmentFetchIncomplete
             ? "An email attachment was not retrieved. Recover the missing source before sourcing."
@@ -1405,7 +1428,7 @@ export async function extractEnquiryById(
     });
   }
 
-  if (unattendedMode && items.length > 0 && !options.skipAutoSourcing && !visualReviewOnly && !sourceIncomplete && !bodyScheduleHeld && !ambiguousEmailQuantity) {
+  if (unattendedMode && items.length > 0 && !options.skipAutoSourcing && !visualReviewOnly && !sourceIncomplete && !bodyScheduleHeld && !ambiguousEmailQuantity && !sourceHistoryHold) {
     // Grouped unattended sourcing replaces the legacy per-line search/RFQ
     // pipeline. Persist one idempotent job for the normal worker entry point.
     const lineKey = sha256(items.map((item) => item.id).sort().join(",")).slice(0, 12);
@@ -1458,7 +1481,7 @@ export async function extractEnquiryById(
     });
   }
 
-  if ((sourceMessage?.channel === "WHATSAPP" || sourceMessage?.channel === "EMAIL") && enquiry.attachments.length === 0 && !sourceIncomplete && !bodyScheduleHeld && !ambiguousEmailQuantity) {
+  if ((sourceMessage?.channel === "WHATSAPP" || sourceMessage?.channel === "EMAIL") && enquiry.attachments.length === 0 && !sourceIncomplete && !bodyScheduleHeld && !ambiguousEmailQuantity && !sourceHistoryHold) {
     const { prepareCustomerPriceReply } = await import("../pricing/customerPriceReply");
     await prepareCustomerPriceReply(enquiry.id).catch(async () => {
       await writeAudit({ action: "whatsapp.price_reply_draft_failed", entityType: "Enquiry", entityId: enquiry.id, actorLabel: "system" });

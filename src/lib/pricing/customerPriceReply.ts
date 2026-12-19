@@ -6,6 +6,7 @@ import { getWhatsAppConnection } from "../integrations/whatsapp";
 import { sendWhatsAppText } from "../intake/whatsapp";
 import { isSenderExcluded } from "../workflow/enquiry";
 import { parseJson } from "../json";
+import { scopeRetainedCustomerEmail, type StoredHtmlReplyScope } from "../email/inboundBody";
 import { sendOutboundOnce } from "../outbound/messages";
 import { sha256 } from "../crypto";
 import { writeAudit } from "../audit";
@@ -223,6 +224,11 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
   if (isWhatsApp && (!message.toPhoneNumberId || !parseJson<{ whatsappPriceEligible?: boolean }>(message.rawMeta, {}).whatsappPriceEligible)) return null;
   if (isEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(message.fromAddress)) return null;
 
+  // The shortcut below may queue supplier sourcing on an inventory miss.
+  // For an email thread with quoted history, use the normal scoped enquiry
+  // path instead of the shortcut's full-body/legacy single-line fallback.
+  if (isEmail && scopeRetainedCustomerEmail(message.body,message.subject,
+    parseJson<{htmlReplyScope?:StoredHtmlReplyScope}>(message.rawMeta,{}).htmlReplyScope).hasHistoricalBody) return null;
   const exact = explicitPriceRequest(message.body);
   const items = message.enquiry.items;
   const item = items.length === 1 ? items[0] : undefined;

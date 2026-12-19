@@ -25,6 +25,8 @@ export type ClassifyInput = {
    * classified locally until the owner confirms they are a business contact.
    */
   allowAi?: boolean;
+  /** The inbound adapter proved and removed quoted body history. */
+  sourceHasQuotedHistory?: boolean;
 };
 
 const PERSONAL_WORDS = [
@@ -99,6 +101,7 @@ export function isAutomatedOrMarketingEmail(input: {
  */
 export function ruleClassify(input: ClassifyInput): ClassificationResult {
   const scope = currentMessageScope(input.text, input.subject, input.channel);
+  if(input.sourceHasQuotedHistory) scope.hasHistory=true;
   const raw = `${scope.subject}\n${scope.body}`.trim();
   const text = raw.toLowerCase();
   const excluded = input.excludedCategory;
@@ -275,6 +278,7 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
   const excluded = input.excludedCategory;
 
   const scope = currentMessageScope(input.text, input.subject, input.channel);
+  if(input.sourceHasQuotedHistory) scope.hasHistory=true;
   const lowerText = `${scope.subject}\n${scope.body}`.toLowerCase();
   const rfqScore = countMatches(lowerText, RFQ_WORDS);
   const marketing = isAutomatedOrMarketingEmail({
