@@ -15,7 +15,7 @@ export const dynamic = "force-dynamic";
 export default async function SupplierOutreachPage({
   searchParams,
 }: {
-  searchParams: Promise<{ sent?: string; error?: string }>;
+  searchParams: Promise<{ sent?: string; delegated?: string; error?: string }>;
 }) {
   const user = await requireOwner();
   const tz = user.organizationTimezone;
@@ -50,6 +50,7 @@ export default async function SupplierOutreachPage({
 
       {flags.error ? <Notice tone="danger" title="Some drafts were not sent">{flags.error}</Notice> : null}
       {flags.sent ? <Notice tone="ok">{flags.sent} RFQ(s) sent. Replies will be matched to their reference automatically.</Notice> : null}
+      {flags.delegated ? <Notice tone="ok">{flags.delegated} draft(s) handed off to grouped sourcing. No individual draft email was sent.</Notice> : null}
 
       <Notice tone="info" title="Approval is recorded for every message">
         Each selected message gets an approval record. The sender checks supplier contact restrictions, bounced addresses, and the daily limit.

@@ -917,6 +917,8 @@ export async function requestVerbalConfirmation(input: { buyerOfferId: string },
   });
 
   let sent = false;
+  let delegated = false;
+  let sendDetail: string | undefined;
   const approved = await client.approval.updateMany({
     where: { id: approval.id, status: "PENDING" },
     data: { status: "APPROVED", decidedAt: new Date(), reason: "Standing procurement policy: verbal confirmation." },
@@ -924,7 +926,9 @@ export async function requestVerbalConfirmation(input: { buyerOfferId: string },
   if (approved.count === 1) {
     const { sendSupplierQuoteRequest } = await import("@/lib/workflow/supplierQuotes");
     const result = await sendSupplierQuoteRequest(quote.id);
-    sent = result.ok;
+    delegated = result.disposition === "DELEGATED";
+    sent = result.ok && !delegated;
+    sendDetail = result.detail;
     if (!result.ok) {
       await client.approval.updateMany({
         where: { id: approval.id, status: "APPROVED" },
@@ -938,11 +942,12 @@ export async function requestVerbalConfirmation(input: { buyerOfferId: string },
   }
 
   await writeAudit({
-    action: sent ? "procurement.verbal_confirmation_sent" : "procurement.verbal_confirmation_approval_required",
+    action: sent ? "procurement.verbal_confirmation_sent" : delegated ?
+      "procurement.verbal_confirmation_delegated" : "procurement.verbal_confirmation_approval_required",
     entityType: "SupplierQuote",
     entityId: quote.id,
     actorLabel: "Orchestrator",
-    meta: { buyerOfferId: offer.id, sent },
+    meta: { buyerOfferId: offer.id, sent, delegated },
   });
-  return { ok: true, quoteId: quote.id, sent, detail: sent ? "Confirmation request sent." : "Confirmation request needs approval." };
+  return { ok: true, quoteId: quote.id, sent, detail: sent ? "Confirmation request sent." : sendDetail ?? "Confirmation request needs approval." };
 }

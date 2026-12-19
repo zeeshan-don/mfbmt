@@ -1,15 +1,25 @@
-import { readFileSync } from "node:fs";
 import sharp from "sharp";
 import { describe, expect, it } from "vitest";
 import { analyzeDocument } from "../src/lib/intake/documentIntelligence";
 import { withConnectionTimeouts } from "../src/lib/db-base";
 import { env } from "../src/lib/env";
 
-const RFQ_WEBP = ".cloud-attachments/40f4cdf9a0ce9455aca6d80889334e1594eeef92f1f026ad14b3e6468c3b3a81.webp";
+function rfqWebp() {
+  // Generate an actual WebP using fixed test text; never rely on a local upload.
+  const drawing = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="420">
+    <rect width="1100" height="420" fill="white" />
+    <g font-family="sans-serif" font-size="52" fill="black">
+      <text x="42" y="92">REQUEST FOR QUOTATION</text>
+      <text x="42" y="178">10 PCS GATE VALVE</text>
+      <text x="42" y="263">20 PCS HEX NUT M16</text>
+    </g>
+  </svg>`);
+  return sharp(drawing).webp({ lossless: true }).toBuffer();
+}
 
 describe("WebP attachment processing", () => {
-  it("reads a real WebP RFQ photo instead of reporting it unreadable", async () => {
-    const buffer = readFileSync(RFQ_WEBP);
+  it("reads RFQ text encoded as WebP instead of reporting it unreadable", async () => {
+    const buffer = await rfqWebp();
     const previous = env.OCR_PROVIDER;
     env.OCR_PROVIDER = "tesseract";
     const analysis = await analyzeDocument(buffer, "whatsapp-rfq.webp", { declaredMime: "image/webp" })
@@ -19,7 +29,7 @@ describe("WebP attachment processing", () => {
     expect(analysis.format).toBe("WEBP");
     expect(analysis.pageCount).toBe(1);
     expect(analysis.ocrUsed).toBe(true);
-    expect(analysis.text.trim().length).toBeGreaterThan(10);
+    expect(analysis.text).toMatch(/REQUEST\s+FOR\s+QUOTATION/i);
     expect(analysis.unreadable).toBe(false);
     expect(analysis.images).toBeUndefined();
   }, 60_000);
@@ -29,7 +39,9 @@ describe("WebP attachment processing", () => {
     // throws outside the recognize() promise and terminates the invocation.
     // That killed the analysis (leaving the attachment on "detecting") and the
     // page request with it, so the enquiry form never finished loading.
-    const buffer = readFileSync(RFQ_WEBP).subarray(0, 2048);
+    const original = await rfqWebp();
+    expect(original.length).toBeGreaterThan(2048);
+    const buffer = original.subarray(0, 2048);
     const analysis = await analyzeDocument(buffer, "truncated.webp", { declaredMime: "image/webp" });
 
     expect(analysis.text).toBe("");

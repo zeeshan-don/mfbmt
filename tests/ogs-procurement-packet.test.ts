@@ -127,15 +127,22 @@ describe.skipIf(process.env.SKIP_TEST_DB === "1")("OGS packet persistence and re
       expect((await db.enquiryItem.findUniqueOrThrow({ where: { id: stale.id } })).retiredAt).toBeInstanceOf(Date);
       let active = await db.enquiryItem.findMany({ where: { enquiryId, retiredAt: null }, orderBy: { lineNo: "asc" } });
       const first = active[0];
-      expect(first).toMatchObject({ quantity: 6, unit: "pcs", size: "4in" });
-      expect(procurementReadiness(first)).toMatchObject({ canRequest: true });
+      expect(first).toMatchObject({ quantity: 6, unit: null, size: "4in" });
+      expect(procurementReadiness(first)).toMatchObject({ canRequest: false, reasons: expect.arrayContaining(["missing:unit"]) });
       expect(procurementReadiness(active[2]).reasons).toContain("missing:quantity");
-      expect(procurementSummary(active)).toMatchObject({ total: 19, needsClarification: 2, missingCritical: 2, readyForRfq: 16 });
+      expect(procurementSummary(active)).toMatchObject({ total: 19, needsClarification: 18, missingCritical: 18, readyForRfq: 1 });
+      expect(active[18]).toMatchObject({ unit: "pcs", quantity: 1.5 });
+      expect(procurementReadiness(active[18]).canRequest).toBe(true);
       const supplier = await db.supplier.create({ data: { name: `Fixture supplier ${randomUUID()}`, email: "fixture-supplier@example.test" } });
-      expect(await createDraftSupplierQuoteRequest({ supplierId: supplier.id, enquiryItemId: first.id, userId: "unused", actorLabel: "fixture" })).toMatchObject({ ok: true });
-      expect(await runSourcingForItem(first.id)).toMatchObject({ status: expect.any(String) });
+      const owner = await db.user.create({ data: {
+        email: "fixture-owner@example.test", name: "Fixture Owner", role: "OWNER", passwordHash: "not-a-real-password-hash",
+      } });
+      const request = { supplierId: supplier.id, enquiryItemId: first.id, userId: owner.id, actorLabel: "fixture" };
+      expect(await createDraftSupplierQuoteRequest(request)).toMatchObject({ ok: false, error: expect.stringContaining("missing:unit") });
 
       await updateEnquiryItemValues({ itemId: first.id, values: { quantity: 7, unit: "PCS" }, confirm: true });
+      expect(await createDraftSupplierQuoteRequest(request)).toMatchObject({ ok: true });
+      expect(await runSourcingForItem(first.id)).toMatchObject({ status: expect.any(String) });
       const ids = active.map((item) => item.id);
       await Promise.all([extractEnquiryById(enquiryId, { forceDocumentProcessing: true }), extractEnquiryById(enquiryId)]);
       active = await db.enquiryItem.findMany({ where: { enquiryId, retiredAt: null }, orderBy: { lineNo: "asc" } });

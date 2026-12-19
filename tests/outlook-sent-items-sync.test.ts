@@ -18,6 +18,8 @@ let supplierId = "";
 let independentSupplierId = "";
 
 beforeAll(async () => {
+  // The provider selector requires an app ID even with the connected mock integration.
+  vi.stubEnv("MICROSOFT_CLIENT_ID", "sent-items-test-app");
   ({ db } = await import("../src/lib/db"));
   ({ rawDb } = await import("../src/lib/db-base"));
   ({ runWithTenant } = await import("../src/lib/tenant"));
@@ -96,6 +98,8 @@ afterAll(async () => {
     await db.appSetting.deleteMany({ where: { organizationId, key: "procurement.automation" } });
   });
   await rawDb.$disconnect();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 function sentMessage(externalId: string, subjectExtra = "") {

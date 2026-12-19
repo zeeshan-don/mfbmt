@@ -84,7 +84,7 @@ test("owner login, dashboard, navigation and logout", async ({ page }) => {
   await login(page, OWNER);
   await expect(page).toHaveURL("/");
   await expect(page.getByText("Good day, MFBMT")).toBeVisible();
-  await expect(page.locator(":text-matches(\"Worker active|Worker status unknown\"):visible").first()).toBeVisible();
+  await expect(page.getByText(/^Automation (active|not responding|not started)$/).filter({ visible: true }).first()).toBeVisible();
   await shot(page, "desktop-dashboard");
 
   for (const [label, heading] of [
@@ -96,7 +96,10 @@ test("owner login, dashboard, navigation and logout", async ({ page }) => {
     ["Activity", "Activity"],
     ["Settings", "Settings"],
   ] as const) {
-    await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: label, exact: true }).click();
+    const mobileMenu = page.getByRole("button", { name: "Open navigation menu" });
+    if (await mobileMenu.isVisible()) await mobileMenu.click();
+    const nav = page.getByRole("navigation", { name: "Main", exact: true }).filter({ visible: true });
+    await nav.getByRole("link", label === "Approvals" ? { name: /^Approvals\b/ } : { name: label, exact: true }).click();
     await expect(page.getByRole("heading", { name: heading, exact: true }).first()).toBeVisible();
     await expect(page.getByText("Application error")).toHaveCount(0);
   }
@@ -257,7 +260,10 @@ test("complete approval, quotation approval and PDF flow on an isolated copy", a
     page.getByRole("button", { name: "Approve this supplier" }).click(),
   ]);
   await page.goto(`/enquiries/${fixture.enquiryId}`);
-  await expect(page.getByText("Supplier approved").first()).toBeVisible();
+  const workspace = page.getByRole("navigation", { name: "Enquiry workspace" });
+  await workspace.getByRole("link", { name: "Supplier quotes", exact: true }).click();
+  await expect(page.getByText("Supplier approved", { exact: true }).first()).toBeVisible();
+  await workspace.getByRole("link", { name: "Selling price", exact: true }).click();
   await expect(page.getByRole("button", { name: "Prepare customer quotation" })).toBeVisible();
   await shot(page, "desktop-approved-sourcing");
 
@@ -312,14 +318,18 @@ test("mobile navigation, enquiry detail and sign-out", async ({ browser }) => {
   await expect(page.getByText("Good day, MFBMT")).toBeVisible();
   await shot(page, "mobile-dashboard");
 
-  const nav = page.getByRole("navigation");
+  const nav = page.getByRole("navigation", { name: "Primary", exact: true });
   await expect(nav.getByRole("link", { name: "Enquiries", exact: true })).toBeVisible();
-  await expect(nav.getByRole("link", { name: "Approvals", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Open navigation menu" }).click();
+  const drawer = page.getByRole("dialog", { name: "Navigation" });
+  await expect(drawer.getByRole("link", { name: /^Approvals\b/ })).toBeVisible();
   await shot(page, "mobile-navigation");
+  await drawer.getByRole("button", { name: "Close navigation" }).click();
 
   await nav.getByRole("link", { name: "Enquiries", exact: true }).click();
   await page.getByRole("link", { name: "Al Reem Mechanical (sample)" }).click();
-  await expect(page.getByText("Missing details").first()).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "Enquiry workspace" })).toBeVisible();
+  await expect(page.getByText("Needs attention", { exact: false }).first()).toBeVisible();
   await shot(page, "mobile-enquiry-fastener");
   await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
   await logout(page);

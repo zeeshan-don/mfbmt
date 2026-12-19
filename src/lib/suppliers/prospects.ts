@@ -235,7 +235,8 @@ export async function upsertProspectsAndDraftRfqs(
             });
             const sent = await sendSupplierQuoteRequest(draft.quoteId);
             await writeAudit({
-              action: sent.ok ? "supplier_quote.auto_sent_verified" : "supplier_quote.auto_send_blocked",
+              action: sent.disposition === "DELEGATED" ? "supplier_quote.auto_send_delegated" :
+                sent.ok ? "supplier_quote.auto_sent_verified" : "supplier_quote.auto_send_blocked",
               entityType: "SupplierQuote",
               entityId: draft.quoteId,
               actorLabel: "auto-send-policy",

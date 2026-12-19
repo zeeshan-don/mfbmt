@@ -1,25 +1,29 @@
 import { execSync } from "node:child_process";
 import { PrismaClient } from "@prisma/client";
 
-const TEST_DATABASE_URL =
-  process.env.TEST_DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:5443/mfbmt_test?schema=public";
+import type { GlobalSetupContext } from "vitest/node";
+import {
+  createTestDatabase, DEFAULT_TEST_DATABASE_URL, destroyTestFixture,
+  makeTestFixture, testDatabaseUrl, validateTestDatabaseUrl,
+} from "./test-database";
 
-/**
- * Prepares the isolated PostgreSQL test database.
- *
- * It is a dedicated database (mfbmt_test), never the development or production
- * database. The URL is checked before anything destructive runs, so a
- * misconfigured TEST_DATABASE_URL can never reset real data.
- */
-export default async function setup() {
-  const url = TEST_DATABASE_URL;
-  if (!/^postgres(ql)?:\/\//i.test(url)) {
-    throw new Error("TEST_DATABASE_URL must be a PostgreSQL connection string for the isolated test database.");
+export default async function setup({ provide }: GlobalSetupContext) {
+  const base = validateTestDatabaseUrl(process.env.TEST_DATABASE_URL ?? DEFAULT_TEST_DATABASE_URL);
+  const fixture = makeTestFixture(base);
+  const url = testDatabaseUrl(fixture.adminUrl, fixture.templateName);
+  try {
+    await createTestDatabase(fixture, fixture.templateName);
+    await migrateAndSeed(url);
+    provide("testDatabaseFixture", fixture);
+  } catch (error) {
+    await destroyTestFixture(fixture);
+    throw error;
   }
-  if (/\/mfbmt_dev(\?|$)/.test(url) || /prod/i.test(url)) {
-    throw new Error("Refusing to run tests against a development or production database. Use a dedicated test database.");
-  }
+  console.log("[tests] Local PostgreSQL template ready; each test file gets an isolated database.");
+  return () => destroyTestFixture(fixture);
+}
 
+async function migrateAndSeed(url: string) {
   execSync("npx prisma migrate deploy --schema=prisma/schema.prisma", {
     cwd: process.cwd(),
     stdio: "pipe",
@@ -63,5 +67,4 @@ export default async function setup() {
     await db.$disconnect();
   }
 
-  console.log("[tests] PostgreSQL test database ready (migrations applied, tenants present).");
 }

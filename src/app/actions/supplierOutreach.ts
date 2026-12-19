@@ -94,6 +94,7 @@ export async function approveSupplierDraftsAction(formData: FormData) {
   if (ids.length === 0) redirect("/suppliers/outreach?error=Choose+at+least+one+draft");
 
   let sent = 0;
+  let delegated = 0;
   const failures: string[] = [];
 
   for (const quoteId of ids) {
@@ -142,7 +143,17 @@ export async function approveSupplierDraftsAction(formData: FormData) {
     });
 
     const result = await sendSupplierQuoteRequest(quote.id);
-    if (result.ok) {
+    if (result.disposition === "DELEGATED") {
+      delegated += 1;
+      await writeAudit({
+        actorId: user.id,
+        actorLabel: user.name,
+        action: "supplier_quote.batch_delegated",
+        entityType: "SupplierQuote",
+        entityId: quote.id,
+        meta: { supplier: quote.supplier.name, approvalId: approval.id },
+      });
+    } else if (result.ok) {
       sent += 1;
       await writeAudit({
         actorId: user.id,
@@ -164,7 +175,9 @@ export async function approveSupplierDraftsAction(formData: FormData) {
 
   revalidateOrgPath(user.organizationId, "/suppliers/outreach");
   revalidateOrgPath(user.organizationId, "/suppliers");
-  const query = new URLSearchParams({ sent: String(sent) });
+  const query = new URLSearchParams();
+  if (sent) query.set("sent", String(sent));
+  if (delegated) query.set("delegated", String(delegated));
   if (failures.length) query.set("error", failures.join(" · ").slice(0, 700));
   redirect(`/suppliers/outreach?${query.toString()}`);
 }

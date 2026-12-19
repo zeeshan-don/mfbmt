@@ -11,6 +11,7 @@ import {
   createQuotationDraft,
   generateAndStoreQuotationPdf,
   sendApprovedQuotation,
+  updateQuotationLinePrice,
 } from "../src/lib/workflow/quotations";
 
 const APP_SECRET = "test-app-secret";
@@ -333,25 +334,19 @@ describe("end-to-end procurement workflow", () => {
       where: { id: draft.quotationId },
       include: { items: true },
     });
-    // 14 × 12 + 20 = 188 total procurement outlay for 14 sourced units.
-    // The known outlay is allocated across all 20 customer units (188 / 20 = 9.40),
-    // then the configured 20% markup is applied: 11.28/unit, 225.60 line total.
+    // The procurement component has a known landed cost, but treating the
+    // six units of stock as free would underprice the whole customer line.
     const line = quotation!.items[0];
     expect(line.stockQuantity).toBe(6);
     expect(line.procureQuantity).toBe(14);
     expect(line.quantity).toBe(20);
     expect(line.procureUnitCost).toBeCloseTo(13.43, 2);
-    expect(line.unitPrice).toBeCloseTo(11.28, 2);
-    expect(line.lineTotal).toBeCloseTo(225.6, 2);
-    expect(quotation!.subtotal).toBeCloseTo(225.6, 2);
-    expect(quotation!.taxAmount).toBeCloseTo(11.28, 2);
-    expect(quotation!.total).toBeCloseTo(236.88, 2);
-    // Revenue covers the procurement outlay plus the configured markup.
-    expect(quotation!.subtotal).toBeGreaterThan(188);
-    // Stock has no recorded acquisition cost, so internal cost is not claimed as complete.
+    expect(line.unitPrice).toBeNull();
+    expect(line.lineTotal).toBeNull();
+    expect(line.priceStatus).toBe("UNPRICED");
     expect(line.costIncomplete).toBe(true);
     expect(quotation!.internalCostComplete).toBe(false);
-    expect(quotation!.total).toBeCloseTo(quotation!.subtotal + quotation!.taxAmount, 2);
+    expect(draft.unpriced).toEqual([line.description]);
 
     // Customer quotation needs its own approval.
     const quotationApproval = await db.approval.findFirst({
@@ -370,6 +365,36 @@ describe("end-to-end procurement workflow", () => {
     // The customer PDF is only produced from an approved quotation.
     const pdfBeforeApproval = await generateAndStoreQuotationPdf(quotation!.id);
     expect(pdfBeforeApproval.ok).toBe(false);
+
+    const approvalWithoutPrice = await decideApproval({
+      approvalId: quotationApproval!.id,
+      decision: "APPROVED",
+      userId: owner.id,
+      actorLabel: owner.name,
+    });
+    expect(approvalWithoutPrice).toMatchObject({ ok: false, error: expect.stringContaining("have no price") });
+
+    const manualPrice = await updateQuotationLinePrice({
+      quotationId: quotation!.id,
+      itemId: line.id,
+      unitPrice: 15,
+      reason: "Owner confirmed selling price for the mixed stock and purchased line",
+      userId: owner.id,
+      actorLabel: owner.name,
+    });
+    expect(manualPrice.ok).toBe(true);
+    const priced = await db.customerQuotation.findUnique({
+      where: { id: quotation!.id },
+      include: { items: true },
+    });
+    expect(priced!.items[0]).toMatchObject({
+      unitPrice: 15, lineTotal: 300, priceStatus: "PRICED",
+      pricingSource: "OWNER_OVERRIDE", costIncomplete: true,
+    });
+    expect(priced!.internalCostComplete).toBe(false);
+    expect(priced!.subtotal).toBeCloseTo(300, 2);
+    expect(priced!.taxAmount).toBeCloseTo(15, 2);
+    expect(priced!.total).toBeCloseTo(315, 2);
 
     const quotationDecision = await decideApproval({
       approvalId: quotationApproval!.id,

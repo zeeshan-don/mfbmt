@@ -343,21 +343,25 @@ describe("procurement email intake through the approved endpoint", () => {
     );
     expect(sourceReply.offerId).toBeTruthy();
 
-    let counteroffer: any = null;
-    await runWithTenant({ organizationId: "org_mfbmt", source: "test" }, async () => {
-      for (let attempt = 0; attempt < 40; attempt += 1) {
-        counteroffer = await db.supplierQuote.findFirst({
-          where: {
-            enquiryItemId: created.primaryItemId,
-            supplierId: created.supplierId,
-            kind: "NEGOTIATION_COUNTEROFFER",
-          },
-          orderBy: { createdAt: "desc" },
-        });
-        if (counteroffer) break;
-        await new Promise((resolve) => setTimeout(resolve, 250));
-      }
-      expect(counteroffer).toBeTruthy();
+    // In the test there is no ambient worker, so drain the real scheduled job.
+    const { drainScheduledWork, newScheduledInvocationId } = await import("../src/lib/workflow/scheduled");
+    const drained = await drainScheduledWork({
+      invocationId: newScheduledInvocationId(),
+      scope: { organizationId: "org_mfbmt", types: ["COUNTEROFFER_FOLLOWUP", "SEND_SUPPLIER_RFQ"] },
+      maxJobs: 5,
+      concurrency: 1,
+    });
+    expect(drained.error).toBeNull();
+
+    const counterofferId = await runWithTenant({ organizationId: "org_mfbmt", source: "test" }, async () => {
+      const counteroffer = await db.supplierQuote.findFirstOrThrow({
+        where: {
+          enquiryItemId: created.primaryItemId,
+          supplierId: created.supplierId,
+          kind: "NEGOTIATION_COUNTEROFFER",
+        },
+        orderBy: { createdAt: "desc" },
+      });
       expect(counteroffer.providerThreadId).toBe(threadId);
       expect(counteroffer.sentTo).toBe(`intake-supplier-${RUN}@supplier.example`);
       const approval = await db.approval.findFirst({
@@ -366,9 +370,12 @@ describe("procurement email intake through the approved endpoint", () => {
       });
       const payload = JSON.parse(approval?.payloadJson ?? "{}");
       expect(payload.to).toBe(`intake-supplier-${RUN}@supplier.example`);
+      expect(approval?.status).toBe("APPROVED");
+      expect(counteroffer.status).toBe("SENT");
+      return counteroffer.id;
     });
 
-    // The revised reply must reach the counteroffer and show in Assistant.
+    // The revised reply must reach the approved, simulated send and show in Assistant.
     const revisedReply = await runWithTenant({ organizationId: "org_mfbmt", source: "test" }, () =>
       ingestSupplierReply({
         provider: "GMAIL",
@@ -387,6 +394,7 @@ describe("procurement email intake through the approved endpoint", () => {
         ].join("\n"),
       }),
     );
+    expect(revisedReply).toMatchObject({ status: "MATCHED", quoteId: counterofferId });
     expect(revisedReply.offerId).toBeTruthy();
 
     const { buildProcurementBrief } = await import("../src/lib/assistant/procurementBrief");

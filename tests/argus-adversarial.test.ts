@@ -6,6 +6,7 @@ import { saveSourcingPolicy, getSourcingPolicy } from "../src/lib/unattended/pol
 import { setSourcingClock } from "../src/lib/unattended/clock";
 import { enqueueUnattendedMessage, dispatchPendingForEnquiry, retryFailedSafeMessage, reconcileUncertainSourcingMessage } from "../src/lib/unattended/planning";
 import { configureRecordingTransport } from "../src/lib/unattended/transport";
+import { formatSupplierRfq } from "../src/lib/unattended/supplierRfq";
 import { runSourcingAcceptance, assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
 import { FIXTURE_NOW } from "./fixtures/argus-unattended";
 
@@ -58,6 +59,15 @@ async function seedingMessage(suffix: string, mode: "record" | "fail" | "uncerta
         status: "READY",
       },
     });
+    const description = "2 inch Class 600 wafer check valve API 594, ASTM A351 CF3M";
+    const quantity = 4;
+    const unit = "pcs";
+    const item = await db.enquiryItem.create({
+      data: {
+        enquiryId: enquiry.id, lineNo: 1, description, quantity, unit,
+        quantityToSource: quantity, reviewStatus: "CONFIRMED",
+      },
+    });
     const thread = await db.supplierThread.create({
       data: {
         enquiryId: enquiry.id,
@@ -66,7 +76,12 @@ async function seedingMessage(suffix: string, mode: "record" | "fail" | "uncerta
         status: "OPEN",
         token: `tok-${suffix}-${runId}`,
         correlationToken: randomUUID().replaceAll("-", "").slice(0, 24),
+        lines: { create: { organizationId: org.id, enquiryItemId: item.id, lineNo: item.lineNo, requestedQty: quantity, unit } },
       },
+    });
+    const draft = formatSupplierRfq({
+      supplierName: supplier.name, enquiryPublicRef: enquiry.publicRef, correlationToken: thread.correlationToken,
+      amendment: false, lines: [{ lineNo: item.lineNo, description, quantity, unit }],
     });
     const enqueued = await enqueueUnattendedMessage({
       enquiryId: enquiry.id,
@@ -75,10 +90,12 @@ async function seedingMessage(suffix: string, mode: "record" | "fail" | "uncerta
       round: 1,
       operationKey: `adv-${suffix}-${runId}:rfq`,
       recipient: supplier.email!,
-      subject: `RFQ ${enquiry.publicRef}`,
-      body: "Please quote the requested lines.",
+      subject: draft.subject,
+      body: draft.body,
       policyVersion: policy.version,
-      decision: { test: true },
+      decision: { test: true, rfqLineSnapshot: [{
+        enquiryItemId: item.id, lineNo: item.lineNo, description, quantity, unit, toSource: quantity, fromStock: 0,
+      }] },
     });
     return { org, enquiry, supplier, thread, policy, enqueued, runId };
   });

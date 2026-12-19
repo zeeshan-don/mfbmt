@@ -302,9 +302,22 @@ export async function createDraftSupplierQuoteRequest(input: {
  * claimed atomically before the call, and a provider timeout/5xx leaves an
  * UNKNOWN record that is never retried automatically.
  */
-export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise<{ ok: boolean; detail: string }> {
-  const { hasUnattendedPolicy } = await import("../unattended/policy");
-  if (await hasUnattendedPolicy().catch(() => false)) {
+export type SupplierQuoteSendResult =
+  | { ok: true; detail: string; disposition?: "DELEGATED" }
+  | { ok: false; detail: string; disposition?: "POLICY_BLOCKED" };
+
+export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise<SupplierQuoteSendResult> {
+  const { getSourcingPolicy } = await import("../unattended/policy");
+  let policy: Awaited<ReturnType<typeof getSourcingPolicy>>;
+  try {
+    policy = await getSourcingPolicy();
+  } catch {
+    return { ok: false, disposition: "POLICY_BLOCKED", detail: "Could not verify sourcing settings. No RFQ was sent." };
+  }
+  if (policy) {
+    if (policy.pausedAt) {
+      return { ok: false, disposition: "POLICY_BLOCKED", detail: "Sourcing automation is paused. No RFQ was sent." };
+    }
     const routedQuote = await db.supplierQuote.findUnique({
       where: { id: supplierQuoteId },
       select: { enquiryId: true, enquiryItem: { select: { enquiryId: true } } },
@@ -313,7 +326,7 @@ export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise
     if (routedEnquiryId) {
       const { runUnattendedForEnquiry } = await import("../unattended/orchestrator");
       await runUnattendedForEnquiry(routedEnquiryId).catch(() => undefined);
-      return { ok: true, detail: "Grouped unattended sourcing handled this request; no per-line email was sent." };
+      return { ok: true, disposition: "DELEGATED", detail: "Handed off to grouped sourcing. No email was sent for this individual draft." };
     }
     return { ok: false, detail: "Unattended sourcing policy is enabled; per-line RFQ sending is disabled." };
   }

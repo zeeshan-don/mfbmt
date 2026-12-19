@@ -1,7 +1,11 @@
-// Keep this default identical to tests/global-setup.ts. A mismatch migrates
-// one PostgreSQL instance and then runs the suite against another.
-process.env.DATABASE_URL =
-  process.env.TEST_DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:5443/mfbmt_test?schema=public";
+import { inject } from "vitest";
+import { cloneTestDatabase, DEFAULT_TEST_DATABASE_URL } from "./test-database";
+
+const isolatedDatabase = process.env.SKIP_TEST_DB === "1"
+  ? null
+  : await cloneTestDatabase(inject("testDatabaseFixture"));
+process.env.DATABASE_URL = isolatedDatabase?.url ?? process.env.TEST_DATABASE_URL ?? DEFAULT_TEST_DATABASE_URL;
+if (isolatedDatabase) process.env.TEST_DATABASE_URL = isolatedDatabase.url;
 (process.env as Record<string, string>).NODE_ENV = "test";
 process.env.AUTH_SECRET = "test-secret-value-not-for-production";
 process.env.CREDENTIAL_ENCRYPTION_KEY = "test-encryption-key-not-for-production";
@@ -14,7 +18,7 @@ process.env.AI_GOVERNOR_OPENAI_API_KEY = "";
 process.env.WEB_SEARCH_PROVIDER = "none";
 process.env.EMAIL_INTAKE_PROVIDER = "none";
 process.env.EXCHANGE_RATE_PROVIDER = "none";
-process.env.STORAGE_ROOT = "./storage-test";
+process.env.STORAGE_ROOT = isolatedDatabase?.storageRoot ?? "./storage-test";
 process.env.STORAGE_DRIVER = "local";
 process.env.APP_URL = "http://localhost:3000";
 process.env.OCR_PROVIDER = "none";

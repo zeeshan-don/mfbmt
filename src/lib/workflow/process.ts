@@ -1,4 +1,4 @@
-import { governApplicationFailure, InvalidJobPayloadError } from "./applicationGovernor";
+import { governApplicationFailure, InvalidJobPayloadError, type ApplicationFailure } from "./applicationGovernor";
 import { db } from "../db";
 import { parseJson } from "../json";
 import { claimJob, completeJob, failJob, heartbeatJob, releaseExpiredJobs, LEASE_MS, type JobScope } from "./jobs";
@@ -93,7 +93,7 @@ async function runCounterofferFollowup(payload: Record<string, string>): Promise
   return { ok: true, message: "Counteroffer follow-up processed." };
 }
 
-export async function processJob(jobId: string, _workerId: string): Promise<{ ok: boolean; message: string }> {
+export async function processJob(jobId: string, _workerId: string): Promise<{ ok: boolean; message: string; failure?: ApplicationFailure }> {
   const job = await db.backgroundJob.findUnique({ where: { id: jobId } });
   if (!job) return { ok: false, message: "Job not found" };
   const payload = parseJson<Record<string, string>>(job.payloadJson, {});
@@ -227,6 +227,9 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
     case JOB_TYPES.SEND_SUPPLIER_RFQ: {
       if (!payload.supplierQuoteId) throw new InvalidJobPayloadError("Missing supplierQuoteId");
       const result = await sendSupplierQuoteRequest(payload.supplierQuoteId);
+      if (result.disposition === "POLICY_BLOCKED") {
+        return { ok: false, message: result.detail, failure: { kind: "POLICY_BLOCKED", retry: false, message: result.detail } };
+      }
       return { ok: result.ok, message: result.detail };
     }
     case JOB_TYPES.WHATSAPP_PRICE_REPLY: {
@@ -439,7 +442,7 @@ export async function runNextJob(workerId: string, scope?: JobScope, excludeRese
         );
       }
     } else {
-      const failure = governApplicationFailure(job.type, result.message);
+      const failure = result.failure ?? governApplicationFailure(job.type, result.message);
       const failed = await failJob(job.id, workerId, failure.message, { stopRetry: !failure.retry });
       outcome = failed === "lost" ? "lost" : failed === "failed" ? "failed" : "retry";
       if (failed === "lost") console.warn(`[worker] lost the lease for job ${job.id}; failure was not recorded.`);
