@@ -1,5 +1,6 @@
 import { db } from "../db";
 import { parseJson } from "../json";
+import { legacyRfqAcceptedHold, legacyRfqInFlightHold } from "../unattended/companyRfqLineFence";
 import { OUTLOOK_DAILY_QUOTA_ERROR_PATTERN } from "../email/outlookSendError";
 import type { SupplierRecoveryAttention, SupplierSendAttention } from "./overview-attention";
 
@@ -19,6 +20,10 @@ export async function enquiryRfqSendAttention(organizationId: string, enquiryId:
           WHEN m."decisionJson"::jsonb->>'providerSimulated' = 'true' OR COALESCE(m."providerMessageId", '') LIKE 'rec-%'
           THEN 'AMENDMENT_TEST_RECONCILE' ELSE 'AMENDMENT_SENT_RECONCILE' END
       WHEN m.status = 'SENT' THEN 'AUTO_SENT'
+      WHEN m.status IN ('QUEUED','FAILED_SAFE') AND m."batchId" IS NOT NULL AND m.error = ${legacyRfqInFlightHold}
+        THEN 'EARLIER_LEGACY_RFQ_UNCERTAIN'
+      WHEN m.status IN ('QUEUED','FAILED_SAFE') AND m."batchId" IS NOT NULL AND m.error = ${legacyRfqAcceptedHold}
+        THEN 'EARLIER_LEGACY_RFQ_ACCEPTED'
       WHEN m.status = 'FAILED_SAFE' AND outbound.status = 'FAILED_SAFE'
         AND COALESCE(outbound."lastError", '') ~* ${OUTLOOK_DAILY_QUOTA_ERROR_PATTERN}
         THEN 'OUTLOOK_DAILY_QUOTA'
@@ -79,7 +84,8 @@ export async function enquiryRfqSendAttention(organizationId: string, enquiryId:
       AND m.kind IN ('RFQ_INITIAL', 'RFQ_AMENDMENT')
       AND (m.status IN ('FAILED_SAFE', 'UNCERTAIN')
         OR (m.status = 'QUEUED' AND (m."decisionJson"::jsonb#>>'{outboundGovernor,result,ok}' = 'false'
-          OR m."decisionJson"::jsonb->>'rfqSourceReviewHold' = 'true'))
+          OR m."decisionJson"::jsonb->>'rfqSourceReviewHold' = 'true'
+          OR (m."batchId" IS NOT NULL AND m.error IN (${legacyRfqInFlightHold},${legacyRfqAcceptedHold}))))
         OR (m.status = 'SENT' AND m.kind = 'RFQ_AMENDMENT' AND m."batchId" IS NOT NULL
           AND m."decisionJson"::jsonb->>'companyAmendmentProjectionHold' = 'true')
         OR (m.status = 'SENT'

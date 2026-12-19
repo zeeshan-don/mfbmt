@@ -6,7 +6,8 @@ import { enquiryRfqSendAttention } from "../src/lib/enquiries/overview-send-atte
 import { processSourcingRound, runCompanySourcingTick } from "../src/lib/unattended/rounds";
 import { configureRecordingTransport, getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
 import { setSourcingClock } from "../src/lib/unattended/clock";
-import { dispatchPendingForEnquiry, freezeOutreachPlan } from "../src/lib/unattended/planning";
+import { dispatchPendingForEnquiry, freezeOutreachPlan, reconcileUncertainSourcingMessage } from "../src/lib/unattended/planning";
+import { claimLinkedRfqDispatch } from "../src/lib/unattended/rfqDispatchLedger";
 import { runUnattendedTick } from "../src/lib/unattended/orchestrator";
 import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
 
@@ -313,5 +314,72 @@ it("a prequeued legacy grouped draft cannot claim company-held lines after retur
     await expect(db.outboundMessage.findFirstOrThrow({where:{id:company.outboundMessageId!}})).resolves.toMatchObject({
       status:"UNKNOWN",attempts:1,
     });
+  });
+},60000);
+it("a company safe retry does not duplicate an accepted legacy RFQ after switching back", async () => {
+  await companyFixture(async ({organizationId,enquiryId,makeRound})=>{
+    configureRecordingTransport({mode:"fail"});
+    await processSourcingRound((await makeRound("company-before-switch-back")).id);
+    const company = await db.sourcingMessage.findFirstOrThrow({where:{batchId:{not:null},kind:"RFQ_INITIAL"}});
+    expect(company.status).toBe("FAILED_SAFE");
+    await db.outboundMessage.update({where:{id:company.outboundMessageId!},data:{nextAttemptAt:new Date(0)}});
+    await db.sourcingPolicy.updateMany({data:{sourcingMode:"LEGACY_ENQUIRY",pausedAt:null}});
+    await expect(freezeOutreachPlan(enquiryId)).resolves.toMatchObject({createdMessages:1});
+    const direct = await db.sourcingMessage.findFirstOrThrow({where:{batchId:null,kind:"RFQ_INITIAL"}});
+    configureRecordingTransport({mode:"record"});
+    await expect(dispatchPendingForEnquiry(enquiryId,{exactRfqMessageIds:[direct.id]})).resolves.toMatchObject({attempted:1,sent:1});
+    expect(getRecordedTransportMessages()).toHaveLength(2);
+
+    await db.sourcingPolicy.updateMany({data:{sourcingMode:"COMPANY_ROUNDS",pausedAt:null}});
+    const switchedBack = await runCompanySourcingTick({discoverLimit:0});
+    expect(switchedBack.dispatchSweep).toMatchObject({attempted:0,sent:0});
+    await expect(db.sourcingMessage.findFirstOrThrow({where:{id:company.id}})).resolves.toMatchObject({
+      status:"FAILED_SAFE",error:expect.stringMatching(/earlier|accepted per-enquiry/i),
+    });
+    await expect(db.outboundMessage.findFirstOrThrow({where:{id:company.outboundMessageId!}})).resolves.toMatchObject({
+      status:"FAILED_SAFE",attempts:1,claimToken:null,
+    });
+    expect(await enquiryRfqSendAttention(organizationId,enquiryId)).toContainEqual({
+      status:"EARLIER_LEGACY_RFQ_ACCEPTED",lineNumbers:expect.arrayContaining([1,2]),
+    });
+    await runCompanySourcingTick({discoverLimit:0});
+    expect(getRecordedTransportMessages()).toHaveLength(2);
+    expect(await db.outboundMessage.count({where:{kind:"SUPPLIER_RFQ"}})).toBe(2);
+  });
+},60000);
+
+it("a newly queued company RFQ waits for an in-flight legacy permit and proceeds only after confirmed not sent", async () => {
+  await companyFixture(async ({organizationId,enquiryId,makeRound})=>{
+    await db.sourcingPolicy.updateMany({data:{sourcingMode:"LEGACY_ENQUIRY",pausedAt:null}});
+    await expect(freezeOutreachPlan(enquiryId)).resolves.toMatchObject({createdMessages:1});
+    const direct = await db.sourcingMessage.findFirstOrThrow({where:{batchId:null,kind:"RFQ_INITIAL"}});
+    await expect(claimLinkedRfqDispatch(direct)).resolves.toEqual(expect.any(String));
+    expect(getRecordedTransportMessages()).toHaveLength(0);
+
+    await db.sourcingPolicy.updateMany({data:{sourcingMode:"COMPANY_ROUNDS",pausedAt:null}});
+    configureRecordingTransport({mode:"record"});
+    await processSourcingRound((await makeRound("legacy-old-permit")).id);
+    const company = await db.sourcingMessage.findFirstOrThrow({where:{batchId:{not:null},kind:"RFQ_INITIAL"}});
+    expect(company).toMatchObject({status:"QUEUED",error:expect.stringMatching(/unconfirmed send/i)});
+    await expect(db.outboundMessage.findFirstOrThrow({where:{id:company.outboundMessageId!}})).resolves.toMatchObject({
+      status:"PENDING",attempts:0,claimToken:null,
+    });
+    expect(await enquiryRfqSendAttention(organizationId,enquiryId)).toContainEqual({
+      status:"EARLIER_LEGACY_RFQ_UNCERTAIN",lineNumbers:expect.arrayContaining([1,2]),
+    });
+    expect(getRecordedTransportMessages()).toHaveLength(0);
+
+    await db.outboundMessage.update({where:{id:direct.outboundMessageId!},data:{leaseExpiresAt:new Date(0)}});
+    await expect(dispatchPendingForEnquiry(enquiryId,{exactRfqMessageIds:[direct.id]})).resolves.toMatchObject({attempted:0,uncertain:1});
+    await expect(runCompanySourcingTick({discoverLimit:0})).resolves.toMatchObject({dispatchSweep:{attempted:0,sent:0}});
+    expect(getRecordedTransportMessages()).toHaveLength(0);
+    await expect(reconcileUncertainSourcingMessage({messageId:direct.id,resolution:"CONFIRMED_NOT_SENT",actorLabel:"Synthetic operator"}))
+      .resolves.toMatchObject({status:"CANCELLED"});
+    await expect(runCompanySourcingTick({discoverLimit:0})).resolves.toMatchObject({dispatchSweep:{attempted:1,sent:1}});
+    await expect(db.sourcingMessage.findFirstOrThrow({where:{id:company.id}})).resolves.toMatchObject({
+      status:"SENT",error:null,
+    });
+    await runCompanySourcingTick({discoverLimit:0});
+    expect(getRecordedTransportMessages()).toHaveLength(1);
   });
 },60000);

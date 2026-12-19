@@ -7,7 +7,7 @@ import { isOutlookDailyQuotaRejection, OUTLOOK_DAILY_QUOTA_ERROR_PATTERN } from 
 import { sourcingNow } from "./clock";
 import { currentFrozenRoundProof, currentFrozenRoundRecipient } from "./roundShortlist";
 import { applyAcceptedCompanyAmendment } from "./company-amendment-snapshot";
-import { companyRfqLineHolds } from "./companyRfqLineFence";
+import { companyRfqLineHolds, legacyRfqCompanyHold } from "./companyRfqLineFence";
 
 type Rfq = NonNullable<Awaited<ReturnType<typeof db.sourcingMessage.findFirst>>>;
 class LinkedRfqChanged extends Error {}
@@ -63,6 +63,18 @@ export async function claimLinkedRfqDispatch(message: Rfq): Promise<string | nul
       const reason = "No supplier email was sent. The supplier evidence, exact address, source specs or net quantity no longer match this consolidated RFQ. Refresh sourcing and rebuild the draft.";
       await cancelCompanyRoundDraft(tx, { ...message, batchId: message.batchId }, reason, "rfqRoundEvidenceHold");
       return null;
+    }
+    if (message.batchId) {
+      const hold = await legacyRfqCompanyHold(tx, { ...message, batchId: message.batchId });
+      if (hold) {
+        // Do not consume a retry or discard this mixed draft while a previous
+        // outcome is uncertain. Once conclusively not sent, it may proceed
+        // under current policy and the usual exact frozen proof.
+        if (message.error !== hold) await tx.sourcingMessage.updateMany({
+          where: sourceLink(message, message.status), data: { error: hold },
+        });
+        return null;
+      }
     }
     const changed = await tx.$queryRaw<{id:string}[]>`UPDATE "OutboundMessage"
       SET status = 'SENDING', attempts = attempts + 1, "claimToken" = ${token},
