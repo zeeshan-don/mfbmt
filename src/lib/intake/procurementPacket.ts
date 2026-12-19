@@ -3,6 +3,7 @@ import { attachRowEvidence } from "../ai/rowEvidence";
 import { extractCustomerContext, extractResponseDeadline, hasProductEvidence, parseStatedDate, normalizeDescriptionForComparison } from "../ai/segmentation";
 import { resolveIndustrialCategory } from "../catalog/industrialSpec";
 import { hasValveTypePrefix } from "../catalog/categories";
+import { valveOperationFromLine, valveTypeFromLine } from "../catalog/valveIntake";
 import { normalizeSize } from "../catalog/normalize";
 import { readDemandTable, type DemandRow } from "./procurementTable";
 import { indexTechnicalClauses, rankTechnicalClauses, type ClauseCandidate } from "./technicalClauses";
@@ -331,6 +332,31 @@ export function verifyProcurementRows(rows: SourceRow[], items: PacketItem[], re
     }
     const expected = demandCategory(row.description);
     if (expected && expected !== item.category) flag("category_source_mismatch");
+    // A coarse "Valves" category is not enough: a check valve must never
+    // inherit the type or operation of an adjacent gate valve.
+    if (item.industrialSpec?.category === "Valves") {
+      const attributes = item.industrialSpec.attributes;
+      const type = valveTypeFromLine(row.description);
+      if (type && type !== attributes.valveType?.toLowerCase()) flag("valve_type_source_mismatch");
+      const linkedOperations = item.technicalEvidence.filter(({ field, decision }) => field === "operation" && decision !== "conflict");
+      const operation = valveOperationFromLine(row.description) ?? linkedOperations[0]?.value;
+      if (attributes.operation && !linkedOperations.length && !operation && /hand[ -]*wheel|lever|pneumatic|electric/i.test(attributes.operation)) {
+        // Unknown wording is reviewed rather than silently accepted as a
+        // neighboring product's explicit operation.
+        const literal = attributes.operation.toLowerCase().replace(/[^a-z0-9]/g, "");
+        const original = Object.values(row.fields).concat(Object.values(row.otherFields ?? {}))
+          .map((cell) => String(cell.value ?? "")).join(" ").toLowerCase().replace(/[^a-z0-9]/g, "");
+        if (!original.includes(literal)) flag("unsupported_valve_operation");
+      } else if (operation && attributes.operation && !equivalent("operation", attributes.operation, operation)) {
+        flag("valve_operation_source_mismatch");
+      }
+    }
+    for (const [source, field] of [["material", "material"], ["grade", "grade"], ["pressureRating", "pressureRating"],
+      ["standard", "standard"], ["schedule", "schedule"]] as const) {
+      const stated = valueOf(row, source);
+      const actual = item[field];
+      if (stated && (!actual || !equivalent(field, actual, stated))) flag(`${field}_source_mismatch`);
+    }
     if (references) {
       const key = technicalLink(row)?.value;
       if (item.technicalEvidence.some((entry) => {

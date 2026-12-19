@@ -8,6 +8,8 @@ import { sendEmail } from "../email/send";
 import { correlateCustomerReply } from "./customerAcceptance";
 import { enqueueJob } from "../workflow/jobs";
 import { JOB_TYPES } from "../constants";
+import { governorEnabled } from "../ai/governor";
+import { verifyOutboundDraft } from "../unattended/outboundGovernor";
 
 function stripQuotedReply(body: string): string {
   let text = String(body ?? "").replace(/\r\n/g, "\n");
@@ -258,7 +260,7 @@ export async function processCustomerCounterofferReview(input: {
   const organizationId = await requireTenantId();
   const review = await db.customerAcceptanceReview.findFirst({
     where: input.reviewId ? { id: input.reviewId } : { externalMessageId: input.externalMessageId ?? "" },
-    select: { id: true, quotationId: true, externalMessageId: true, provider: true, fromAddress: true, extractionJson: true },
+    select: { id: true, quotationId: true, externalMessageId: true, provider: true, fromAddress: true, subject: true, bodySummary: true, extractionJson: true },
   });
   if (!review) return { ok: false, error: "Counteroffer review not found." };
 
@@ -290,14 +292,29 @@ export async function processCustomerCounterofferReview(input: {
       review.provider ?? "MICROSOFT365",
       review.externalMessageId ?? "",
     ]);
+    const subject = `Re: Quotation ${quotation.quoteNumber}`;
+    const body = "Thank you for your reply. Please confirm the requested discount or revised total so we can prepare an updated quotation.";
+    if (governorEnabled()) {
+      const decision = await verifyOutboundDraft({
+        enquiryId: quotation.enquiryId, kind: "CUSTOMER_COUNTEROFFER_CLARIFICATION", subject, body, html: null, attachmentHashes: [],
+        evidence: review.bodySummary ? { documentNumber: quotation.quoteNumber, buyerSubject: review.subject, buyerReply: stripQuotedReply(review.bodySummary) } : null,
+      });
+      if (!decision.ok) {
+        await db.customerAcceptanceReview.updateMany({
+          where: { id: review.id, extractionJson: review.extractionJson },
+          data: { comparisonJson: JSON.stringify({ status: "GOVERNOR_HOLD", reason: decision.reason }) },
+        });
+        return { ok: false, error: decision.reason, quotationId: quotation.id };
+      }
+    }
     const sendResult = await sendOutboundOnce(
       {
         operationKey,
         kind: "CUSTOMER_COUNTEROFFER_CLARIFICATION",
         channel: "EMAIL",
         recipient: verifiedBuyer,
-        subject: `Re: Quotation ${quotation.quoteNumber}`,
-        body: "Thank you for your reply. Please confirm the requested discount or revised total so we can prepare an updated quotation.",
+        subject,
+        body,
         relatedType: "CustomerQuotation",
         relatedId: quotation.id,
         metadata: { providerThreadId: quotation.providerThreadId, internetMessageId: quotation.providerMessageId },
@@ -305,8 +322,8 @@ export async function processCustomerCounterofferReview(input: {
       async () => {
         const email = await sendEmail({
           to: verifiedBuyer,
-          subject: `Re: Quotation ${quotation.quoteNumber}`,
-          text: "Thank you for your reply. Please confirm the requested discount or revised total so we can prepare an updated quotation.",
+          subject,
+          text: body,
           threadId: quotation.providerThreadId ?? undefined,
           inReplyTo: quotation.providerMessageId ?? undefined,
           references: undefined,

@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { completeJson } = vi.hoisted(() => ({ completeJson: vi.fn() }));
+const { completeJson, governorEnabled, reviewWithGovernor } = vi.hoisted(() => ({
+  completeJson: vi.fn(), governorEnabled: vi.fn(), reviewWithGovernor: vi.fn(),
+}));
+vi.mock("../src/lib/ai/governor", () => ({ governorEnabled, reviewWithGovernor }));
 
 vi.mock("../src/lib/ai/provider", () => ({
   aiStatus: () => ({ configured: true, provider: "test", model: "test" }),
@@ -28,7 +31,11 @@ function aiResult(overrides: Record<string, unknown> = {}) {
 }
 
 describe("attachment-backed classification", () => {
-  beforeEach(() => completeJson.mockReset());
+  beforeEach(() => {
+    completeJson.mockReset();
+    governorEnabled.mockReset().mockReturnValue(false);
+    reviewWithGovernor.mockReset();
+  });
 
   it("overrides a personal AI result when a document is attached", async () => {
     completeJson.mockResolvedValue(aiResult());
@@ -55,6 +62,29 @@ describe("attachment-backed classification", () => {
 
     expect(result.result.classification).toBe("RFQ");
     expect(result.result.isQuotationRequest).toBe(true);
+  });
+
+  it("holds disputed routing when the second model cites a phrase that is not in the source", async () => {
+    governorEnabled.mockReturnValue(true);
+    completeJson.mockResolvedValue(aiResult({
+      classification: "RFQ", isQuotationRequest: true, mentionsProducts: true,
+    }));
+    reviewWithGovernor.mockResolvedValue({ ok: true, data: { classification: "RFQ", evidence: "invented statement" } });
+    const result = await classifyMessage({
+      channel: "EMAIL", hasAttachments: false, text: "Can you help with this project?",
+    });
+    expect(result).toMatchObject({ result: { classification: "UNCLEAR" }, needsReview: true, governorHold: expect.any(String) });
+    expect(reviewWithGovernor).toHaveBeenCalledOnce();
+  });
+
+  it("does not send excluded contacts to either model", async () => {
+    governorEnabled.mockReturnValue(true);
+    const result = await classifyMessage({
+      channel: "EMAIL", hasAttachments: false, text: "Happy birthday!", excludedCategory: "FAMILY",
+    });
+    expect(result.result.classification).toBe("PERSONAL");
+    expect(completeJson).not.toHaveBeenCalled();
+    expect(reviewWithGovernor).not.toHaveBeenCalled();
   });
 
   it("still allows a genuinely personal message with an attachment", async () => {

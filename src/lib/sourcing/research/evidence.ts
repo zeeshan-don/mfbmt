@@ -312,10 +312,30 @@ export const AiEvidenceResponseSchema = z.object({
     .default([]),
 });
 
+const advisoryEvidenceFields = new Set([
+  "productName", "productCategory", "productFamily", "material", "bodyMaterial", "trimMaterial",
+  "grade", "size", "nominalSize", "diameter", "pressureRating", "pressureClass", "schedule",
+  "wallThickness", "standard", "manufacturingStandard", "connection", "connectionType",
+  "endConnection", "finish", "coating", "brand", "manufacturer",
+]);
+
+/** A nearby quote does not prove a field's role (e.g. trim versus body).
+ * Keep model observations as advisory, never as strong qualification facts.
+ * Contacts and commercial fields are only produced by dedicated parsers. */
+export function groundResearchObservation(entry: {
+  field: string; value: string; excerpt: string;
+}, text: string): { field: string; value: string; excerpt: string } | null {
+  const value = entry.value.trim();
+  const excerpt = entry.excerpt.trim();
+  if (!advisoryEvidenceFields.has(entry.field) || !value || !excerpt ||
+      !text.includes(excerpt) || !excerpt.includes(value) || containsPromptInjection(excerpt)) return null;
+  return { field: entry.field, value, excerpt };
+}
+
 /**
  * Optional AI reading pass. A claim is accepted only when its excerpt exists in
- * the fetched text and its value is present in that excerpt. This makes it
- * impossible for the model to turn a guess into a verified supplier fact.
+ * the fetched text and its value is present in that excerpt. Even then it
+ * stays advisory until independently proved by a supported evidence path.
  */
 export async function extractAiEvidence(input: {
   text: string;
@@ -359,19 +379,16 @@ export async function extractAiEvidence(input: {
   );
   if (!result?.ok) return { claims: [], supplier: null };
   const retrievedAt = input.retrievedAt ?? new Date().toISOString();
-  const lowerText = input.text.toLowerCase();
+  const sourceText = input.text.slice(0, 18_000);
+  const literal = (value: string | null) => value?.trim() && sourceText.includes(value.trim()) ? value.trim() : null;
+  const literalList = (values: string[]) => values.map(literal).filter((value): value is string => value !== null);
   const claims: ResearchEvidenceClaim[] = [];
   for (const entry of result.data.claims) {
-    const excerpt = entry.excerpt.trim();
-    const value = entry.value.trim();
-    if (!excerpt || !value) continue;
-    if (!lowerText.includes(excerpt.toLowerCase())) continue;
-    if (!excerpt.toLowerCase().includes(value.toLowerCase())) continue;
+    const grounded = groundResearchObservation(entry, sourceText);
+    if (!grounded) continue;
     const built = claim({
-      field: entry.field,
-      value,
-      claim: entry.claim,
-      excerpt,
+      ...grounded,
+      claim: `Possible ${grounded.field}: ${grounded.value}`,
       sourceUrl: input.sourceUrl,
       pageTitle: input.pageTitle,
       sourceType: input.sourceType,
@@ -380,7 +397,7 @@ export async function extractAiEvidence(input: {
       pageNumber: input.pageNumber,
       documentLocation: input.documentLocation,
       extractionMethod: "AI",
-      verificationStatus: "SUPPORTED",
+      verificationStatus: input.sourceType === "SEARCH_SNIPPET" ? "SNIPPET_ONLY" : "INTERPRETATION",
     });
     if (built) claims.push(built);
   }
@@ -388,14 +405,14 @@ export async function extractAiEvidence(input: {
     claims,
     supplier: result.data.supplier
       ? {
-          name: result.data.supplier.name,
-          classification: result.data.supplier.classification,
-          description: result.data.supplier.description,
-          countries: result.data.supplier.countries,
-          locations: result.data.supplier.locations,
-          productCategories: result.data.supplier.productCategories,
-          capabilities: result.data.supplier.capabilities,
-          certifications: result.data.supplier.certifications,
+          name: literal(result.data.supplier.name),
+          classification: inferClassification(sourceText),
+          description: literal(result.data.supplier.description),
+          countries: literalList(result.data.supplier.countries),
+          locations: literalList(result.data.supplier.locations),
+          productCategories: literalList(result.data.supplier.productCategories),
+          capabilities: literalList(result.data.supplier.capabilities),
+          certifications: [], // a literal mention is not evidence the company holds it
         }
       : null,
     usage: reused ? undefined : result.usage,

@@ -92,6 +92,17 @@ describe("deterministic deep-research qualification", () => {
     expect(result.explanation).toMatch(/product family/i);
   });
 
+  it("cannot use historical AI interpretations as independent exact proof", () => {
+    const result = qualifySupplierCandidate({
+      item,
+      understanding,
+      evidence: fullEvidence.map((entry) => entry.field === "pressureRating" ? { ...entry, extractionMethod: "AI" } : entry),
+      hasFamilyEvidence: true,
+    });
+    expect(result.status).toBe("POSSIBLE");
+    expect(result.missingAttributes.map((entry) => entry.field)).toContain("pressureRating");
+  });
+
   it("cannot be EXACT when a critical attribute is missing", () => {
     const result = qualifySupplierCandidate({
       item,

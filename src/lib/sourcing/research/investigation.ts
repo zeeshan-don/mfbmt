@@ -359,7 +359,7 @@ export async function investigateResearchUrl(input: InvestigationInput): Promise
       researchBudget: input.researchBudget,
       canRequestAi: input.canRequestAi,
     }).catch(() => ({ claims: [], supplier: null, usage: undefined }));
-    // AI claims are already excerpt-verified. Deduplicate by field/value so the
+    // AI observations are literal but advisory. Deduplicate by field/value so the
     // same deterministic claim is not counted twice.
     const keys = new Set(deterministic.map((claim) => `${claim.field}|${(claim.value ?? "").toLowerCase()}`));
     for (const claim of ai.claims) {

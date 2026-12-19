@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { groundResearchObservation } from "../src/lib/sourcing/research/evidence";
 import { isSafePublicUrl } from "../src/lib/sourcing/pages";
 
 vi.mock("../src/lib/sourcing/pages", async (importOriginal) => {
@@ -49,6 +50,16 @@ function htmlResource(url = "https://gulf-fittings.example/products/elbow") {
 const limits = { maxPageBytes: 750_000, requestTimeoutMs: 2_000 };
 
 describe("safe website investigation", () => {
+  it("retains literal technical observations as advisory but rejects model-proposed contacts and ungrounded values", () => {
+    const source = "Trim F316L, body Carbon Steel. Email info@example.test. Lead time 7 days.";
+    expect(groundResearchObservation({ field: "trimMaterial", value: "F316L", excerpt: "Trim F316L" }, source)).toEqual({
+      field: "trimMaterial", value: "F316L", excerpt: "Trim F316L",
+    });
+    expect(groundResearchObservation({ field: "material", value: "F304L", excerpt: "Trim F316L" }, source)).toBeNull();
+    expect(groundResearchObservation({ field: "email", value: "info@example.test", excerpt: "Email info@example.test" }, source)).toBeNull();
+    expect(groundResearchObservation({ field: "leadTimeDays", value: "7", excerpt: "Lead time 7 days" }, source)).toBeNull();
+  });
+
   it("extracts field-level product evidence with page provenance and public contacts", async () => {
     fetchMock.mockResolvedValue(htmlResource());
     const result = await investigateResearchUrl({

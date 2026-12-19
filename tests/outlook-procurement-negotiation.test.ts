@@ -7,6 +7,15 @@ import { createNegotiationCounteroffer } from "../src/lib/workflow/negotiations"
 import { createDraftSupplierQuoteRequest, sendSupplierQuoteRequest } from "../src/lib/workflow/supplierQuotes";
 import { ingestSupplierReply } from "../src/lib/workflow/supplierReply";
 
+const governor = vi.hoisted(() => ({
+  enabled: vi.fn().mockReturnValue(false),
+  review: vi.fn(),
+}));
+vi.mock("../src/lib/ai/governor", () => ({
+  governorEnabled: governor.enabled,
+  reviewWithGovernor: governor.review,
+}));
+
 vi.mock("../src/lib/email/send", () => ({
   activeEmailProvider: vi.fn().mockResolvedValue("microsoft365"),
   sendEmail: vi.fn().mockResolvedValue({ ok: true }),
@@ -58,7 +67,14 @@ it("sends an approved Outlook counteroffer anchored to the verified supplier rep
     await db.approval.create({
       data: { enquiryId: enquiry.id, type: "SUPPLIER_QUOTE_SEND", entityType: "SupplierQuote", entityId: draft.quoteId, status: "APPROVED", requestedBy: "Test" },
     });
+    governor.enabled.mockReturnValue(true);
+    governor.review.mockResolvedValueOnce({ ok: false, reason: "unavailable" });
+    const held = await sendSupplierQuoteRequest(draft.quoteId);
+    expect(held).toMatchObject({ ok: false, detail: expect.stringContaining("Nothing was sent") });
+    expect(supplierDeliveries()).toHaveLength(0);
+    governor.review.mockResolvedValueOnce({ ok: true, data: { decision: "PASS", issue: "NONE", draftExcerpt: "" } });
     const sent = await sendSupplierQuoteRequest(draft.quoteId);
+    governor.enabled.mockReturnValue(false);
     expect(sent.ok, sent.detail).toBe(true);
     const original = await db.supplierQuote.findUniqueOrThrow({ where: { id: draft.quoteId } });
     expect(original).toMatchObject({ providerThreadId: null, providerMessageId: null, sentTo: email });

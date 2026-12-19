@@ -127,6 +127,8 @@ export function enquiryOverviewAttention(input: {
   const sendGroups: AttentionGroup[] = [
     { key: "OUTLOOK_DAILY_QUOTA", title: "Outlook reached its daily sending limit", detail: "Outlook rejected these supplier emails, so they did not go out. Wait for sending to become available before retrying.", lineNumbers: [] },
     { key: "MAILBOX", title: "Procurement mailbox needs attention", detail: "A recorded supplier send failure pointed to the procurement mailbox. Check its connection and sending access in Settings.", lineNumbers: [] },
+    { key: "GOVERNOR_HOLD", title: "Governor held a supplier request", detail: "The message could not be confirmed against the current product lines or terms. It was not sent. Check the affected lines and the draft.", lineNumbers: [] },
+    { key: "GOVERNOR_RECHECK", title: "Governor check will retry", detail: "The second check could not finish. The supplier request has not been sent; Argus will check again before sending.", lineNumbers: [] },
     { key: "FAILED_SAFE", title: "Supplier requests did not send", detail: "Argus recorded a send failure. Review the affected supplier requests in Supplier quotes.", lineNumbers: [] },
     { key: "RETRY_SCHEDULED", title: "An automatic retry is scheduled", detail: "Argus has another attempt queued. No action is needed while it retries.", lineNumbers: [] },
     { key: "UNCERTAIN", title: "Supplier request delivery is unconfirmed", detail: "Argus could not confirm whether these emails went out. Check before sending again to avoid duplicates.", lineNumbers: [] },
@@ -137,10 +139,11 @@ export function enquiryOverviewAttention(input: {
       send.lineNumbers.filter((lineNo) => activeLineNumbers.has(lineNo))))].sort((a, b) => a - b);
     return [{ ...group, lineNumbers, messageCount: affected.length }];
   });
-  const supplierMessageCount = sendGroups.filter((group) => group.key !== "RETRY_SCHEDULED")
+  const supplierMessageCount = sendGroups.filter((group) => group.key !== "RETRY_SCHEDULED" && group.key !== "GOVERNOR_RECHECK")
     .reduce((sum, group) => sum + (group.messageCount ?? 0), 0);
   const quotaCount = sendGroups.find((group) => group.key === "OUTLOOK_DAILY_QUOTA")?.messageCount ?? 0;
-  const supplierRetryCount = sendGroups.find((group) => group.key === "RETRY_SCHEDULED")?.messageCount ?? 0;
+  const supplierRetryCount = sendGroups.filter((group) => group.key === "RETRY_SCHEDULED" || group.key === "GOVERNOR_RECHECK")
+    .reduce((sum, group) => sum + (group.messageCount ?? 0), 0);
   const jobFailed = input.latestJob?.state === "FAILED";
   const intakeFailed = jobFailed && ["INGEST_MESSAGE", "EXTRACT_ENQUIRY", "REPROCESS_DOCUMENTS"].includes(input.latestJob?.type ?? "");
   if (jobFailed) {

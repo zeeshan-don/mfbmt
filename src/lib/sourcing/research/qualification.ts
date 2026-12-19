@@ -53,7 +53,7 @@ type EquivalenceRule = {
 const STRONG_SOURCES = new Set(["PAGE", "PDF", "SPREADSHEET", "OCR", "VISION", "INTERNAL"]);
 
 function strong(claim: ResearchEvidenceClaim): boolean {
-  return STRONG_SOURCES.has(claim.sourceType) && ["SUPPORTED", "INDIRECT"].includes(claim.verificationStatus);
+  return claim.extractionMethod !== "AI" && STRONG_SOURCES.has(claim.sourceType) && ["SUPPORTED", "INDIRECT"].includes(claim.verificationStatus);
 }
 
 function normal(value: string | null | undefined): string {

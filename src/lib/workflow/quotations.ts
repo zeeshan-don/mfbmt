@@ -1,3 +1,6 @@
+import { governorEnabled } from "../ai/governor";
+import { verifyOutboundDraft } from "../unattended/outboundGovernor";
+import { bufferHash } from "../pdf/documents";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
 import { inventoryCoverage } from "../inventory/coverage";
 import { activeProcurementLines } from "./procurementReadiness";
@@ -793,6 +796,20 @@ export async function sendApprovedQuotation(input: {
     "Thank you,",
   ].join("\n");
   let sentDetail = "";
+
+  if (governorEnabled()) {
+    const decision = await verifyOutboundDraft({
+      enquiryId: quotation.enquiryId, kind: "CUSTOMER_QUOTE", subject, body, html: null,
+      attachmentHashes: [{ filename: `${quotation.quoteNumber}.pdf`, sha256: bufferHash(pdf), size: pdf.length }],
+      evidence: { documentNumber: quotation.quoteNumber, currency: quotation.currency, total: quotation.total.toString() },
+    });
+    if (!decision.ok) return fail(decision.reason);
+    const current = await db.customerQuotation.findUnique({ where: { id: quotation.id }, select: { version: true, status: true, pdfPath: true, total: true, customerEmail: true, customerPhone: true } });
+    if (!current || current.status !== "APPROVED" || current.version !== quotation.version || current.pdfPath !== pdfPath ||
+        current.total.toString() !== quotation.total.toString() || current.customerEmail !== quotation.customerEmail || current.customerPhone !== quotation.customerPhone) {
+      return fail("The quotation changed during verification. Nothing was sent.");
+    }
+  }
 
   const result = await sendOutboundOnce(
     {

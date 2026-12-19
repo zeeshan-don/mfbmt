@@ -1,6 +1,8 @@
 import { db } from "../db";
 import { writeAudit, notifyOwner } from "../audit";
 import { hasProductEvidence } from "../ai/segmentation";
+import { verifySupplierReply, type SupplierGovernorVerdict } from "../ai/supplierReplyGovernor";
+import { governorEnabled } from "../ai/governor";
 import { parseJson, stringifyJson } from "../json";
 import { matchProduct } from "../inventory/matching";
 import { parseFastenerSpec, parseFastenerSpecJson } from "../fasteners/spec";
@@ -1050,6 +1052,7 @@ async function materializeOffer(input: {
   aiMerge?: SupplierAiMerge | null;
   aiStatus?: string | null;
   senderIntent?: SupplierIntentDetection | null;
+  governor?: SupplierGovernorVerdict;
 }): Promise<string | null> {
   const { quote, terms } = input;
   if (!quote.enquiryItem) return null;
@@ -1057,7 +1060,12 @@ async function materializeOffer(input: {
   const quoteItemId = quote.items[0]?.id ?? null;
   if (quoteItemId) {
     const existing = await db.supplierOffer.findFirst({ where: { quoteItemId } });
-    if (existing) return existing.id;
+    if (existing) {
+      const origin = parseJson<{ supplierReplyId?: string }>(existing.evidenceJson, {}).supplierReplyId;
+      // A new reply cannot borrow an earlier reply's offer or trigger follow-up
+      // against older commercial terms.
+      return input.governor?.status === "VERIFIED" && origin !== input.replyId ? null : existing.id;
+    }
   }
 
   // Provenance is decided before the offer is stored. A supplier's first
@@ -1143,6 +1151,7 @@ async function materializeOffer(input: {
         certifications: terms.certifications,
         countryOfOrigin: terms.countryOfOrigin,
         match: { status: match.status, reasons: match.reasons, mismatches: match.mismatches, missing: match.missing },
+        governor: input.governor ?? null,
         aiExtraction: {
           status: input.aiStatus ?? (input.ai ? "OK" : "NOT_RUN"),
           intent: input.senderIntent?.intent ?? input.ai?.supplier_intent ?? null,
@@ -1287,9 +1296,13 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
         });
         const quoteItemId = quote?.items?.[0]?.id;
         const offer = quoteItemId
-          ? await db.supplierOffer.findFirst({ where: { quoteItemId }, select: { id: true } })
+          ? await db.supplierOffer.findFirst({ where: { quoteItemId }, select: { id: true, evidenceJson: true } })
           : null;
-        if (offer?.id) {
+        const storedGovernor = parseJson<{ governor?: SupplierGovernorVerdict }>(duplicate.extractedJson, {}).governor;
+        const offerOrigin = parseJson<{ supplierReplyId?: string }>(offer?.evidenceJson, {}).supplierReplyId;
+        const allowDuplicateRepair = storedGovernor?.status !== "HOLD" &&
+          (!governorEnabled() || (storedGovernor?.status === "VERIFIED" && offerOrigin === duplicate.id));
+        if (offer?.id && allowDuplicateRepair) {
           const { enqueueJob } = await import("./jobs");
           const { JOB_TYPES } = await import("../constants");
           await enqueueJob({
@@ -1631,7 +1644,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
         purchaseOrderId: poCorrelation.purchaseOrderId,
         body,
         receivedAt: input.receivedAt ?? new Date(),
-        quotedItems: aiData?.quoted_items ?? [],
+        quotedItems: governorEnabled() ? [] : aiData?.quoted_items ?? [],
       });
       const matchedPo = poCandidates.find((po) => po.id === poCorrelation.purchaseOrderId);
       await db.supplierEmailReply.update({
@@ -1647,6 +1660,9 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
             aiError: aiOutcome.status === "OK" ? null : aiOutcome.error,
             quotedItems: aiData?.quoted_items ?? [],
             acknowledgement: acknowledgement.ok ? acknowledgement : null,
+            acknowledgementLineNote: governorEnabled() && aiData?.quoted_items.length
+              ? "AI-read purchase-order lines were retained as evidence for owner review, not applied to the acknowledgement."
+              : null,
           }),
           extractionStatus: acknowledgement.ok ? "EXTRACTED" : "FAILED",
           correlationJson: stringifyJson({
@@ -1708,6 +1724,18 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   // A supplier offer needs a commercial term. A declined, out-of-office or
   // general reply must stay a review record, never a QUOTE_RECEIVED offer.
   const hasQuotedCommercial = finalTerms.unitPrice != null || quotedItems.length > 0;
+  const canReviewCommercial = correlation.status === "MATCHED" && matchedQuote &&
+    (matchedQuote.kind === "VERBAL_CONFIRMATION" ||
+      (!negativeIntent && matchedQuote.items.length <= 1 && hasQuotedCommercial));
+  const governor: SupplierGovernorVerdict = canReviewCommercial && matchedQuote.enquiryItem
+    ? await verifySupplierReply({
+        body, bodyTables, documents: aiDocuments, terms: finalTerms,
+        requestedItem: matchedQuote.enquiryItem.description,
+        enquiryId: matchedQuote.enquiryItem.enquiryId,
+      })
+    : canReviewCommercial && governorEnabled()
+      ? { status: "HOLD", reason: "The supplier reply is not tied to a product line that Argus can verify." }
+      : { status: "OFF" };
   let offerId: string | null = null;
   let noOfferReason: string | null = null;
   let verbalDiscrepancy: string | null = null;
@@ -1718,6 +1746,8 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
       noOfferReason = "The reply belongs to a multi-line RFQ. Attach the quoted lines manually.";
     } else if (!hasQuotedCommercial) {
       noOfferReason = "The reply did not state a unit price or a quoted line; no supplier offer was created.";
+    } else if (governor.status === "HOLD") {
+      noOfferReason = governor.reason;
     } else {
       offerId = await materializeOffer({
         replyId: reply.id,
@@ -1733,7 +1763,11 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
         aiMerge,
         aiStatus: aiOutcome.status,
         senderIntent,
+        governor,
       });
+      if (!offerId && governor.status === "VERIFIED") {
+        noOfferReason = "A previous offer is already linked to this RFQ. Review this new reply separately.";
+      }
     }
   }
 
@@ -1787,7 +1821,8 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
           usage: aiOutcome.status === "OK" ? (aiOutcome.usage ?? null) : null,
         },
         offerIds,
-        noOfferReason,
+        noOfferReason: governor.status === "HOLD" ? governor.reason : noOfferReason,
+        governor,
         attachmentFailures,
         documentExtraction: merged.evidence,
         documentPackage: attachmentReading.packageSummary,
@@ -1795,6 +1830,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
       }),
       extractedJson: stringifyJson({
         ...finalTerms,
+        governor,
         ai: aiData,
         aiStatus: aiOutcome.status,
         aiError,
@@ -1849,7 +1885,10 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     }).catch(() => undefined);
   }
 
-  if (matchedQuote && matchedQuote.kind === "VERBAL_CONFIRMATION") {
+  if (governor.status === "HOLD" && matchedQuote?.kind === "VERBAL_CONFIRMATION") {
+    verbalDiscrepancy = governor.reason;
+    noOfferReason = governor.reason;
+  } else if (matchedQuote && matchedQuote.kind === "VERBAL_CONFIRMATION") {
     try {
       const requested = parseJson<{ buyerOfferId?: string; buyerOfferVersion?: number }>(matchedQuote.requestedTermsJson ?? "{}", {});
       const buyerOffer = requested.buyerOfferId
@@ -1948,10 +1987,11 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
         supplierQuoteId: matchedQuote.id,
         supplierReplyId: reply.id,
       });
-      if (verbalDiscrepancy && captureResult?.messageId) {
+      const reviewReason = governor.status === "HOLD" ? governor.reason : verbalDiscrepancy;
+      if (reviewReason && captureResult?.messageId) {
         await db.procurementEmailMessage.update({
           where: { id: captureResult.messageId },
-          data: { status: "NEEDS_REVIEW", reason: verbalDiscrepancy },
+          data: { status: "NEEDS_REVIEW", reason: reviewReason },
         }).catch(() => undefined);
       }
     } catch (error) {
@@ -2045,7 +2085,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     status: correlation.status,
     quoteId: correlation.quoteId,
     offerId,
-    reason: attachmentFailures.length > 0 ? attachmentFailures.join(" ") : undefined,
+    reason: governor.status === "HOLD" ? governor.reason : attachmentFailures.length > 0 ? attachmentFailures.join(" ") : undefined,
     enqueueFailed: counterofferEnqueueFailed,
   };
 }
@@ -2272,12 +2312,23 @@ export async function enrichSupplierReplyAi(replyId: string): Promise<{
   const quotedItems = outcome.data.quoted_items;
   const offerIds = Array.isArray(stored.offerIds) ? stored.offerIds : [];
   const primaryQuotedItemIndex = aiMerge.primaryItem ? quotedItems.indexOf(aiMerge.primaryItem) : null;
+  const enrichmentGovernor = description && offerIds.length > 0
+    ? await verifySupplierReply({
+        body: reply.bodySummary ?? "",
+        bodyTables: parseJson(reply.bodyTablesJson, []),
+        documents,
+        terms: aiMerge.terms,
+        requestedItem: description,
+      })
+    : { status: "OFF" } as const;
 
   await db.supplierEmailReply.update({
     where: { id: reply.id },
     data: {
       extractedJson: stringifyJson({
         ...aiMerge.terms,
+        governor: parseJson<{ governor?: SupplierGovernorVerdict }>(reply.extractedJson, {}).governor,
+        enrichmentGovernor,
         ai: outcome.data,
         aiStatus: "OK",
         aiError: null,
@@ -2320,7 +2371,7 @@ export async function enrichSupplierReplyAi(replyId: string): Promise<{
     },
   });
 
-  for (const offerId of offerIds) {
+  for (const offerId of enrichmentGovernor.status === "HOLD" ? [] : offerIds) {
     const offer = await db.supplierOffer.findUnique({ where: { id: offerId } });
     if (!offer) continue;
     const evidence = parseJson<Record<string, unknown>>(offer.evidenceJson, {});

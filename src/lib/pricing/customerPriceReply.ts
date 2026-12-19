@@ -14,6 +14,8 @@ import { outboundRecipientDecision } from "../email/outbound-guard";
 import { sendEmail } from "../email/send";
 import { enqueueJob } from "../workflow/jobs";
 import { JOB_TYPES } from "../constants";
+import { governorEnabled } from "../ai/governor";
+import { verifyOutboundDraft } from "../unattended/outboundGovernor";
 import { getRelevantCustomerPriceHistory } from "./customerPriceHistory";
 import { productSearchText, requiredSearchTokens, searchThreshold, searchTokens, tokenOverlap } from "../catalog/search";
 export { getRelevantCustomerPriceHistory } from "./customerPriceHistory";
@@ -197,7 +199,7 @@ async function approvedPrice(productId: string, unit: string, quantity: number) 
       ? availableQuantity(row.quantityOnHand, row.quantityReserved)
       : 0), 0);
   if (stock < quantity) return null;
-  return { price, body: renderPriceReply({ product: product.name, quantity, unit, amountFils: price.amountFils, taxTreatment: price.taxTreatment }) };
+  return { price, productName: product.name, body: renderPriceReply({ product: product.name, quantity, unit, amountFils: price.amountFils, taxTreatment: price.taxTreatment }) };
 }
 
 function isRecentMessage(receivedAt: Date): boolean {
@@ -426,7 +428,7 @@ async function checkSend(id: string, expectedReview: string | null) {
   if (!observedEcho) return { ok: false as const, detail: "Automatic replies are waiting for a verified WhatsApp Business app message echo." };
   const guard = outboundRecipientDecision(recipient, env.E2E_OUTBOUND_MODE, env.E2E_OUTBOUND_ALLOWLIST);
   if (!guard.allowed) return { ok: false as const, detail: "This environment restricts outbound recipients." };
-  return { ok: true as const, draft, recipient };
+  return { ok: true as const, draft, recipient, snapshot };
 }
 
 export async function sendCustomerPriceReply(id: string, expectedReview: string | null) {
@@ -434,6 +436,24 @@ export async function sendCustomerPriceReply(id: string, expectedReview: string 
   if (!ready.ok) {
     await db.customerPriceReply.updateMany({ where: { id, status: "DRAFT" }, data: { lastDetail: ready.detail } });
     return ready;
+  }
+  if (governorEnabled() && expectedReview === null) {
+    const source = ready.draft.message.body;
+    const decision = await verifyOutboundDraft({
+      enquiryId: ready.draft.message.enquiry?.id ?? ready.draft.messageId,
+      kind: "CUSTOMER_PRICE_REPLY", subject: "Customer price reply", body: ready.draft.body,
+      html: null, attachmentHashes: [],
+      evidence: source?.trim() ? {
+        buyerRequest: source, product: ready.snapshot.productName, quantity: ready.draft.quantity,
+        unit: ready.draft.unit, unitPrice: ready.snapshot.price.amountFils / 100, currency: "AED",
+        total: ready.snapshot.price.amountFils * ready.draft.quantity / 100,
+        taxTreatment: ready.snapshot.price.taxTreatment,
+      } : null,
+    });
+    if (!decision.ok) {
+      await db.customerPriceReply.updateMany({ where: { id, status: "DRAFT" }, data: { lastDetail: decision.reason } });
+      return { ok: false as const, detail: decision.reason };
+    }
   }
   const result = await sendOutboundOnce({
     operationKey: `whatsapp-price:${ready.draft.messageId}`, kind: "CUSTOMER_PRICE_REPLY",

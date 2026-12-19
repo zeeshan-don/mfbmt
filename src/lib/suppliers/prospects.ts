@@ -154,12 +154,14 @@ async function addContacts(supplierId: string, candidate: SourcingCandidate, con
 
 /**
  * Creates a prospect record for each newly discovered public supplier and, only
- * when there is no public price and a real contact, queues one draft RFQ. Drafts
- * are not approvals and are never sent automatically.
+ * when there is no public price and a real contact, queues one draft RFQ.
+ * Auto-send requires a separate standing policy, an independently verified
+ * listing and an already verified, active supplier with email.
  */
 export async function upsertProspectsAndDraftRfqs(
   item: { id: string; category: string | null; description: string },
   candidates: SourcingCandidate[],
+  options?: { verifiedListings?: ReadonlySet<SourcingCandidate> },
 ): Promise<{ prospects: number; drafts: number }> {
   const { hasUnattendedPolicy } = await import("../unattended/policy");
   if (await hasUnattendedPolicy().catch(() => false)) {
@@ -214,7 +216,8 @@ export async function upsertProspectsAndDraftRfqs(
       });
       if (draft.ok) {
         drafts += 1;
-        if (limits.supplierAutoSendVerified && supplier.status === "ACTIVE" && supplier.identityStatus === "VERIFIED") {
+        if (options?.verifiedListings?.has(candidate) && limits.supplierAutoSendVerified &&
+            supplier.email && supplier.status === "ACTIVE" && supplier.identityStatus === "VERIFIED") {
           const owner = await db.user.findFirst({ where: { role: "OWNER", isActive: true }, select: { id: true, name: true } });
           if (owner) {
             const approval = await db.approval.create({

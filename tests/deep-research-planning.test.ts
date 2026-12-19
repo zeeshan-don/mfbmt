@@ -1,6 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { buildResearchPlan, planFollowUpQueries, planWiderDiscovery } from "../src/lib/sourcing/research/planner";
+import { describe, expect, it, vi } from "vitest";
+import { aiStatus, completeJson } from "../src/lib/ai/provider";
+import { governorEnabled, reviewWithGovernor } from "../src/lib/ai/governor";
+import { augmentPlanWithAi, buildResearchPlan, planFollowUpQueries, planWiderDiscovery } from "../src/lib/sourcing/research/planner";
 import { ResearchPlanSchema } from "../src/lib/validation/research";
+
+vi.mock("../src/lib/ai/provider", () => ({ aiStatus: vi.fn(), completeJson: vi.fn(), DATA_ONLY_RULE: "untrusted data" }));
+vi.mock("../src/lib/ai/governor", () => ({ governorEnabled: vi.fn(), reviewWithGovernor: vi.fn() }));
 
 const item = {
   id: "item-1",
@@ -31,6 +36,32 @@ const context = {
 };
 
 describe("deep research planner", () => {
+  it("lets the independent Governor filter optional search queries without affecting exact baseline searches", async () => {
+    vi.mocked(aiStatus).mockReturnValue({ configured: true } as ReturnType<typeof aiStatus>);
+    vi.mocked(governorEnabled).mockReturnValue(true);
+    const plan = buildResearchPlan(item, context);
+    const extra = {
+      category: "CATALOGUE",
+      objective: "Find a catalogue",
+      reason: "Check published specifications",
+      requiredEvidence: "Published catalogue page",
+    };
+    const safeQuery = "LR elbow 6 inch carbon steel ASTM A234 WPB SCH 40 CL150 UAE stockist catalogue";
+    const wrongQuery = "LR elbow 4 inch carbon steel ASTM A234 WPB SCH 40 CL150 UAE catalogue";
+    vi.mocked(completeJson).mockResolvedValue({ ok: true, data: { queries: [
+      { ...extra, query: "unrelated private@example.test" },
+      { ...extra, query: safeQuery },
+      { ...extra, query: wrongQuery },
+    ] } });
+    vi.mocked(reviewWithGovernor).mockResolvedValueOnce({ ok: true, data: { approvedIndexes: [1] } })
+      .mockResolvedValueOnce({ ok: false, reason: "unavailable" });
+    const reviewed = await augmentPlanWithAi(plan);
+    expect(reviewed.queries.map(({ query }) => query)).toEqual([...plan.queries.map(({ query }) => query), safeQuery]);
+    expect(vi.mocked(reviewWithGovernor).mock.calls[0][0].user).not.toContain("private@example.test");
+    expect(await augmentPlanWithAi(plan)).toBe(plan);
+  });
+
+
   it("preserves an unfamiliar product name when broadening discovery", () => {
     const product = { ...item, description: "PX-900 kiln seal cartridge", category: null, brand: null, size: null, material: null, grade: null, pressureRating: null, schedule: null, standard: null };
     const plan = buildResearchPlan(product, context);

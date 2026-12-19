@@ -11,7 +11,8 @@ export function isValveDescription(description: string): boolean {
 
 /** Classify only explicit source-row family shorthand or an anchored valve name. */
 export function valveTypeFromLine(description: string): string | null {
-  if (isWorkbookValveShorthand(description) && /^\s*(?:(?:DUAL|LIFT)[\s,-]+(?:PLATE[\s,-]+)?)?(?:CHK|CHECK)\b/i.test(description)) return "check";
+  if (isValveDescription(description) &&
+      /^\s*(?:(?:DUAL|LIFT)[\s,-]+(?:PLATE[\s,-]+)?)?(?:CHK|CHECK)(?=[\s,-]+(?:WAF(?:ER)?|FLG|FLANGED|VALVE)\b)/i.test(description)) return "check";
   const family = /^\s*(?:(?:valve|vlv)[\s,-]+)?(gate|ball|globe|check|butterfly|needle|plug|diaphragm|safety|relief)\b/i.exec(description)?.[1];
   if (family && isValveDescription(description)) return family.toLowerCase();
   const named = new Set([...description.matchAll(/\b(gate|ball|globe|check|butterfly|needle|plug|diaphragm|safety|relief)\s+valves?\b/gi)]

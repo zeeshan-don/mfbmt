@@ -85,6 +85,12 @@ const schema = z.object({
   AI_MODEL_ROUTINE: z.string().default(""),
   AI_MODEL_REASONING: z.string().default(""),
   AI_MODEL_ESCALATION: z.string().default(""),
+  /** Independent second-pass review. Never inherits the extractor's provider or key. */
+  AI_GOVERNOR_ENABLED: z.enum(["true", "false"]).default("false"),
+  AI_GOVERNOR_OPENAI_API_KEY: z.string().default(""),
+  AI_GOVERNOR_MODEL: z.string().default("gpt-6.2-sol"),
+  AI_GOVERNOR_INPUT_COST_PER_1M_USD: z.coerce.number().positive().default(2),
+  AI_GOVERNOR_OUTPUT_COST_PER_1M_USD: z.coerce.number().positive().default(10),
   /** Consecutive provider failures before the breaker opens for that model. */
   AI_BREAKER_FAILURE_THRESHOLD: z.coerce.number().int().positive().default(5),
   /** How long an open breaker rejects calls before a single probe is allowed. */

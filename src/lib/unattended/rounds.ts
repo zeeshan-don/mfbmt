@@ -1141,7 +1141,7 @@ async function queueLateAmendments(round: { id: string; organizationId: string; 
       body,
       batchId: batch.id,
       policyVersion: policy.version,
-      decision: { companyRound: true, amendment: true, roundKey: round.roundKey, batchId },
+      decision: { companyRound: true, amendment: true, roundKey: round.roundKey, batchId, amendedAllocationIds: rows.map((row) => row.id) },
       metadata: { batchId, roundId: round.id, roundKey: round.roundKey },
     });
     if (enqueued.created) {

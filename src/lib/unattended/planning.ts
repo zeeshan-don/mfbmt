@@ -35,6 +35,8 @@ import {
 import { buildQuotationPdfBuffer, buildPurchaseOrderPdfBuffer, buildInvoicePdfBuffer, storeDeterministicPdf, bufferHash } from "../pdf/documents";
 import { recordPurchasePriceHistory } from "./priceMemory";
 import { supervise } from "../supervisor";
+import { governorEnabled } from "../ai/governor";
+import { outboundGovernorDigest, verifyOutboundDraft, type OutboundGovernorInput, type DispatchReview } from "./outboundGovernor";
 
 export type PlanSupplierEntry = {
   supplierId: string;
@@ -1062,6 +1064,8 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
   return { createdMessages, addedLines, removedLines, messageIds };
 }
 
+type DispatchMessage = NonNullable<Awaited<ReturnType<typeof db.sourcingMessage.findFirst>>>;
+
 type PreparedCommercialDispatch = {
   ok: true;
   approval?: { id: string | null; type: string; entityId: string; hash: string };
@@ -1072,10 +1076,11 @@ type PreparedCommercialDispatch = {
   references: string | null;
   html: string | null;
   attachmentHashes: Array<{ filename: string; sha256: string; size: number }>;
+  governorEvidence?: Record<string, unknown>;
 };
 
 async function prepareCommercialDispatch(
-  message: NonNullable<Awaited<ReturnType<typeof db.sourcingMessage.findFirst>>>,
+  message: DispatchMessage,
   policy: SourcingPolicyRecord | null,
 ): Promise<PreparedCommercialDispatch | { ok: false; reason: string }> {
   const decision = parseJson<Record<string, unknown>>(message.decisionJson, {});
@@ -1170,6 +1175,10 @@ async function prepareCommercialDispatch(
       references: null,
       html,
       attachmentHashes: [{ filename: `${quotation.quoteNumber}.pdf`, sha256: attachmentHash, size: attachmentBuffer.length }],
+      governorEvidence: {
+        documentNumber: quotation.quoteNumber, currency: quotation.currency, total: quotation.total.toString(),
+        terms: { payment: quotation.paymentTerms, delivery: quotation.deliveryTerms, validUntil: quotation.validityDate },
+      },
     };
   }
   if (message.kind === "CUSTOMER_PO") {
@@ -1246,6 +1255,12 @@ async function prepareCommercialDispatch(
       references: null,
       html,
       attachmentHashes: [{ filename: `${po.poNumber}.pdf`, sha256: attachmentHash, size: attachmentBuffer.length }],
+      governorEvidence: {
+        documentNumber: po.poNumber, currency: po.currency, total: po.total.toString(),
+        terms: { payment: po.paymentTerms, delivery: po.deliveryTerms, location: po.deliveryLocation, expectedDeliveryDate: po.expectedDeliveryDate },
+        lines: po.lines.map(({ lineNo, description, quantity, unit, unitPrice, lineTotal }) =>
+          ({ lineNo, description, quantity, unit, unitPrice: unitPrice.toString(), lineTotal: lineTotal.toString() })),
+      },
     };
   }
   if (message.kind === "CUSTOMER_INVOICE") {
@@ -1316,6 +1331,10 @@ async function prepareCommercialDispatch(
       references: null,
       html,
       attachmentHashes: [{ filename: `${invoice.invoiceNumber}.pdf`, sha256: attachmentHash, size: attachmentBuffer.length }],
+      governorEvidence: {
+        documentNumber: invoice.invoiceNumber, currency: invoice.currency, total: invoice.total.toString(),
+        terms: { invoiceDate: invoice.invoiceDate, dueDate: invoice.dueDate },
+      },
     };
   }
   // Supplier messages: real binary attachments + correct thread headers.
@@ -1349,6 +1368,164 @@ async function prepareCommercialDispatch(
     references = inReplyTo;
   }
   return { ok: true, attachments, threadId, inReplyTo, references, html, attachmentHashes };
+}
+
+async function currentOutboundEvidence(message: DispatchMessage, prepared: PreparedCommercialDispatch): Promise<Record<string, unknown> | null> {
+  if (prepared.governorEvidence) return prepared.governorEvidence;
+  const decision = parseJson<Record<string, unknown>>(message.decisionJson, {});
+  // Compare the actual fetched files with the queued manifest. Never review
+  // a spreadsheet cover note as though its missing attachment were present.
+  const manifest = parseJson<Array<{ filename: string; sha256: string; sizeBytes: number }>>(message.attachmentStorageJson, []);
+  const expected = parseJson<unknown[]>(message.attachmentsJson, []);
+  if (!Array.isArray(manifest) || !Array.isArray(expected) ||
+      manifest.length !== expected.length || manifest.length !== prepared.attachmentHashes.length ||
+      manifest.some((file, index) => file.filename !== prepared.attachmentHashes[index]?.filename ||
+        file.sha256 !== prepared.attachmentHashes[index]?.sha256 || file.sizeBytes !== prepared.attachmentHashes[index]?.size)) return null;
+
+  if (message.batchId) {
+    const batch = await db.sourcingBatch.findFirst({
+      where: { id: message.batchId, organizationId: message.organizationId },
+      select: {
+        supplierId: true, supplierEmail: true, correlationToken: true,
+        lines: { orderBy: { lineNo: "asc" }, select: { lineNo: true, lineRef: true, description: true, quantity: true, unit: true } },
+      },
+    });
+    const recipient = normalizeOutreachEmail(message.recipient);
+    if (!recipient || !batch?.lines.length || normalizeOutreachEmail(batch.supplierEmail) !== recipient) return null;
+    const [supplier, suppressed] = await Promise.all([
+      db.supplier.findFirst({
+        where: { id: batch.supplierId, organizationId: message.organizationId },
+        select: { status: true, isDemo: true, doNotContact: true, bouncedAt: true, email: true,
+          contacts: { select: { email: true }, orderBy: [{ isPrimary: "desc" }, { id: "asc" }] } },
+      }),
+      db.excludedContact.findFirst({ where: { identifier: { equals: recipient, mode: "insensitive" } }, select: { id: true } }),
+    ]);
+    if (!supplier || suppressed || supplier.doNotContact || supplier.bouncedAt || supplier.isDemo ||
+        !["ACTIVE", "UNVERIFIED"].includes(supplier.status) ||
+        ![supplier.email, ...supplier.contacts.map((entry) => entry.email)].some((email) => normalizeOutreachEmail(email) === recipient)) return null;
+
+    const amendedIds = Array.isArray(decision.amendedAllocationIds)
+      ? decision.amendedAllocationIds.filter((value): value is string => typeof value === "string") : [];
+    let amendedLines;
+    if (message.kind === "RFQ_AMENDMENT") {
+      if (!amendedIds.length) return null;
+      const sourceRows = await db.sourcingBatchLineAllocation.findMany({
+        where: { id: { in: amendedIds }, organizationId: message.organizationId, batchLine: { batchId: message.batchId } },
+        select: {
+          batchLine: { select: { lineNo: true, lineRef: true, description: true } },
+          demand: { select: { quantity: true, unit: true, status: true } },
+        },
+        orderBy: { id: "asc" },
+      });
+      if (sourceRows.length !== amendedIds.length || sourceRows.some((row) => row.demand.status === "CLOSED")) return null;
+      amendedLines = sourceRows.map(({ batchLine, demand }) => ({ ...batchLine, quantity: demand.quantity, unit: demand.unit }));
+    }
+    return {
+      correlationToken: batch.correlationToken,
+      lines: amendedLines ?? batch.lines,
+      referencedLines: decision.includedLines ?? null,
+      // Existing dispatch checks independently validate pinned batch replies.
+      amendment: message.kind === "RFQ_AMENDMENT",
+    };
+  }
+  if (!message.threadId) return null;
+  const thread = await db.supplierThread.findFirst({
+    where: { id: message.threadId, enquiryId: message.enquiryId, organizationId: message.organizationId },
+    select: { supplierEmail: true, correlationToken: true, lines: { orderBy: { lineNo: "asc" } } },
+  });
+  const recipient = normalizeOutreachEmail(message.recipient);
+  if (!recipient || !thread?.lines.length || normalizeOutreachEmail(thread.supplierEmail) !== recipient) return null;
+  const enquiry = await db.enquiry.findFirst({
+    where: { id: message.enquiryId, organizationId: message.organizationId },
+    select: { publicRef: true, deliveryLocation: true, deliveryDate: true, rawText: true },
+  });
+  if (!enquiry) return null;
+  const items = await db.enquiryItem.findMany({
+    where: { enquiryId: message.enquiryId, organizationId: message.organizationId,
+      id: { in: thread.lines.map((line) => line.enquiryItemId) }, retiredAt: null },
+    select: { id: true, description: true, size: true, material: true, grade: true, pressureRating: true, schedule: true, standard: true },
+  });
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const explicitLineNos = message.kind === "NEGOTIATION" ? decision.quotedLineNos :
+    message.kind === "CLARIFICATION" ? decision.lineNos : message.kind === "RFQ_AMENDMENT" ? decision.addedLineNos : null;
+  const relevant = Array.isArray(explicitLineNos) ? new Set(explicitLineNos) : null;
+  const lines = thread.lines.filter((line) => line.state !== "REMOVED" && (!relevant || relevant.has(line.lineNo)));
+  if (lines.some((line) => !byId.has(line.enquiryItemId))) return null;
+  if (message.kind === "NEGOTIATION") {
+    const valid = await db.sourcingOfferVersion.findMany({
+      where: { organizationId: message.organizationId, threadId: message.threadId, enquiryId: message.enquiryId,
+        enquiryItemId: { in: lines.map((line) => line.enquiryItemId) }, status: "VALID", responseStatus: "QUOTED",
+        OR: [{ validityDate: null }, { validityDate: { gt: sourcingNow() } }] },
+      select: { enquiryItemId: true },
+    });
+    const offered = new Set(valid.map((row) => row.enquiryItemId));
+    if (lines.some((line) => !offered.has(line.enquiryItemId))) return null;
+  }
+  const removedLineNos = message.kind === "RFQ_AMENDMENT" ? thread.lines
+    .filter((line) => line.state === "REMOVED").map((line) => line.lineNo) : [];
+  if (!lines.length && !removedLineNos.length) return null;
+  return {
+    rfqReference: enquiry.publicRef, correlationToken: thread.correlationToken,
+    deliveryLocation: enquiry.deliveryLocation, deliveryDate: enquiry.deliveryDate,
+    requestedCurrency: explicitSupplierQuoteCurrency(enquiry.rawText),
+    lines: lines.map((line) => {
+      const { id: _id, ...specs } = byId.get(line.enquiryItemId)!;
+      return { lineNo: line.lineNo, quantity: line.requestedQty, unit: line.unit, ...specs };
+    }),
+    removedLineNos,
+  };
+}
+
+async function governorGateBeforeClaim(message: DispatchMessage, prepared: PreparedCommercialDispatch): Promise<
+  { ok: true; reviewedDecision: string | null } | { ok: false }
+> {
+  if (!governorEnabled()) return { ok: true, reviewedDecision: null };
+  const input: OutboundGovernorInput = {
+    enquiryId: message.enquiryId, kind: message.kind, subject: message.subject, body: message.body,
+    html: prepared.html, attachmentHashes: prepared.attachmentHashes,
+    evidence: await currentOutboundEvidence(message, prepared),
+  };
+  const digest = outboundGovernorDigest(input);
+  const decision = parseJson<Record<string, unknown>>(message.decisionJson, {});
+  const cached = decision.outboundGovernor as { digest?: string; checkedAt?: number; result?: DispatchReview } | undefined;
+  const now = Date.now();
+  if (cached?.digest === digest && cached.result && typeof cached.checkedAt === "number" &&
+      now - cached.checkedAt < (!cached.result.ok && cached.result.retryable ? 300_000 : 3_600_000)) {
+    return cached.result.ok ? { ok: true, reviewedDecision: message.decisionJson } : { ok: false };
+  }
+
+  let result = await verifyOutboundDraft(input);
+  if (result.ok && !prepared.governorEvidence) {
+    const latestEvidence = await currentOutboundEvidence(message, prepared);
+    if (outboundGovernorDigest({ ...input, evidence: latestEvidence }) !== digest) {
+      result = { ok: false, reason: "The product or supplier changed during the Governor check. Nothing was sent.", retryable: true };
+    }
+  }
+  const reviewedDecision = stringifyJson({ ...decision, outboundGovernor: { digest, checkedAt: now, result } });
+  // Updating diagnostics must never overwrite an in-flight send or change the
+  // outcome of an older snapshot edited while model verification was running.
+  const persisted = await db.sourcingMessage.updateMany({
+    where: { id: message.id, organizationId: message.organizationId, status: message.status,
+      updatedAt: message.updatedAt, decisionJson: message.decisionJson, body: message.body, subject: message.subject },
+    data: {
+      error: result.ok ? message.error : result.reason,
+      decisionJson: reviewedDecision,
+    },
+  });
+  if (persisted.count !== 1) return { ok: false };
+  await supervise({
+    organizationId: message.organizationId, subjectType: "SourcingMessage", subjectId: message.id,
+    checkType: "governor.outbound_dispatch", status: result.ok ? "PASS" : "FAIL",
+    inputs: { kind: message.kind, digest }, output: result,
+    decision: result.ok ? "CONTINUE_EXISTING_GATES" : "HOLD_SEND",
+  });
+  if (!result.ok) {
+    await db.sourcingEvent.create({
+      data: { enquiryId: message.enquiryId, type: "message.governor_hold",
+        payloadJson: stringifyJson({ messageId: message.id, kind: message.kind, reason: result.reason, retryable: result.retryable }) },
+    }).catch(() => undefined);
+  }
+  return result.ok ? { ok: true, reviewedDecision } : { ok: false };
 }
 
 export async function dispatchPendingForEnquiry(
@@ -1554,9 +1731,15 @@ export async function dispatchPendingForEnquiry(
       });
       continue;
     }
+    const governance = await governorGateBeforeClaim(message, prepared);
+    if (!governance.ok) {
+      blocked += 1;
+      continue;
+    }
+    const reviewedMessage = governance.reviewedDecision ? { ...message, decisionJson: governance.reviewedDecision } : message;
     const claim = isCommercialKind
-      ? await claimCommercialDispatch(message, prepared, ownerWorkflow)
-      : { ok: await claimOutboundMessage(message) };
+      ? await claimCommercialDispatch(reviewedMessage, prepared, ownerWorkflow, governance.reviewedDecision !== null)
+      : { ok: await claimOutboundMessage(reviewedMessage, rawDb, governance.reviewedDecision !== null) };
     if (!claim.ok) {
       if ("reason" in claim && claim.reason) blocked += 1;
       else skipped += 1;
@@ -1781,6 +1964,7 @@ async function claimCommercialDispatch(
   message: NonNullable<Awaited<ReturnType<typeof db.sourcingMessage.findFirst>>>,
   prepared: PreparedCommercialDispatch,
   ownerWorkflow: boolean,
+  governorReviewed: boolean,
 ): Promise<{ ok: boolean; reason?: string }> {
   return db.$transaction(async (tx) => {
     // PDF generation and the provider call stay outside the transaction.
@@ -1829,16 +2013,17 @@ async function claimCommercialDispatch(
       }
       return { ok: false, reason };
     }
-    if (!(await claimOutboundMessage(message, tx))) return { ok: false };
+    if (!(await claimOutboundMessage(message, tx, governorReviewed))) return { ok: false };
     await tx.sourcingMessage.update({ where: { id: message.id }, data: { status: "SENDING", error: null } });
     return { ok: true };
   });
 }
 
-async function claimOutboundMessage(message: {
-  organizationId: string;
-  outboundMessageId: string | null;
-}, client: Pick<Prisma.TransactionClient, "$queryRaw"> = rawDb): Promise<boolean> {
+async function claimOutboundMessage(
+  message: Pick<DispatchMessage, "id" | "organizationId" | "outboundMessageId" | "decisionJson" | "subject" | "body" | "recipient">,
+  client: Pick<Prisma.TransactionClient, "$queryRaw"> = rawDb,
+  governorReviewed = false,
+): Promise<boolean> {
   if (!message.outboundMessageId) return false;
   const claimToken = randomUUID();
   const lease = new Date(Date.now() + 90_000);
@@ -1850,6 +2035,15 @@ async function claimOutboundMessage(message: {
        AND (status = 'PENDING'
             OR (status = 'FAILED_SAFE' AND attempts < "maxAttempts"
                 AND ("nextAttemptAt" IS NULL OR "nextAttemptAt" <= now())))
+       AND (NOT ${governorReviewed} OR EXISTS (
+         SELECT 1 FROM "SourcingMessage" sm
+          WHERE sm.id = ${message.id} AND sm."organizationId" = ${message.organizationId}
+            AND sm."outboundMessageId" = ${message.outboundMessageId}
+            AND sm.status IN ('QUEUED', 'FAILED_SAFE')
+            AND sm."decisionJson" = ${message.decisionJson}
+            AND sm.subject IS NOT DISTINCT FROM ${message.subject}
+            AND sm.body = ${message.body} AND sm.recipient = ${message.recipient}
+       ))
      RETURNING id
   `;
   return rows.length === 1;

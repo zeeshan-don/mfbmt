@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { db } from "../db";
 import { completeJson, DATA_ONLY_RULE } from "../ai/provider";
+import { governorEnabled, reviewWithGovernor } from "../ai/governor";
 import { getSettingJson } from "../settings";
 import { sha256 } from "../crypto";
 import { isSenderExcluded } from "../workflow/enquiry";
@@ -141,11 +142,25 @@ async function reviewPriceMessage(id: string): Promise<boolean> {
     maxTokens: 1_000,
   }, Observations);
   if (!result.ok) return false;
-  const prices = result.data.prices.filter((entry) => /\d/.test(entry.priceText) &&
+  let prices = result.data.prices.filter((entry) => /\d/.test(entry.priceText) &&
     body.includes(entry.quote) && entry.quote.includes(entry.priceText)).map((entry) => ({
       ...entry,
       currency: entry.currency && body.toLowerCase().includes(entry.currency.toLowerCase()) ? entry.currency : null,
     }));
+  if (governorEnabled() && prices.length) {
+    const verdict = await reviewWithGovernor({
+      stage: "price_history",
+      system: "Check proposed historical observations against STAFF_MESSAGE, using earlier messages only to identify a product or unit. Return {confirmed: [integer candidate IDs]}. Include a candidate only if the price is explicitly an offer from staff and its item, units, currency and price basis (per unit, total, or unknown) are accurate. Do not calculate or treat a quantity as a price.",
+      user: JSON.stringify({ STAFF_MESSAGE: body, prior: context.map(({ body, direction }) => ({
+        body: body?.slice(0, 700), direction,
+      })), candidates: prices.map((price, id) => ({ id, ...price })) }),
+      maxTokens: 1_000,
+    }, z.object({ confirmed: z.array(z.number().int().nonnegative()).max(10) }).strict());
+    if (!verdict.ok) return false; // Unverified history cannot feed a new quote.
+    if (new Set(verdict.data.confirmed).size !== verdict.data.confirmed.length ||
+        verdict.data.confirmed.some((candidate) => candidate >= prices.length)) return false;
+    prices = prices.filter((_, i) => verdict.data.confirmed.includes(i));
+  }
   await db.whatsAppPriceMessage.updateMany({
     where: { id, reviewStatus: "UNREVIEWED" },
     data: { reviewStatus: "REVIEWED", observationsJson: JSON.stringify(prices) },

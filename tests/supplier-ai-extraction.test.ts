@@ -2,6 +2,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { db } from "../src/lib/db";
 import { hashPassword } from "../src/lib/auth";
+import { governorEnabled, reviewWithGovernor } from "../src/lib/ai/governor";
 import {
   collectSupplierVisionImages,
   detectSupplierIntentByRules,
@@ -32,6 +33,11 @@ vi.mock("../src/lib/ai/provider", async (importOriginal) => {
     completeJson: vi.fn(),
   };
 });
+
+vi.mock("../src/lib/ai/governor", () => ({
+  governorEnabled: vi.fn(() => false),
+  reviewWithGovernor: vi.fn(),
+}));
 
 const provider = await import("../src/lib/ai/provider");
 const completeJsonMock = vi.mocked(provider.completeJson);
@@ -225,6 +231,8 @@ async function setupQuote() {
 beforeEach(async () => {
   await resetDatabase();
   completeJsonMock.mockReset();
+  vi.mocked(governorEnabled).mockReturnValue(false);
+  vi.mocked(reviewWithGovernor).mockReset();
   aiStatusMock.mockReturnValue({ configured: true, provider: "test", model: "test-model" });
   installAi();
 });
@@ -394,6 +402,60 @@ describe("supplier intent without a supplier directory entry", () => {
 });
 
 describe("AI-assisted supplier reply ingestion", () => {
+  it("holds a misread commercial quote without materializing or enqueuing a follow-up, even on replay", async () => {
+    const { supplier, quote } = await setupQuote();
+    vi.mocked(governorEnabled).mockReturnValue(true);
+    vi.mocked(reviewWithGovernor).mockResolvedValue({ ok: false, reason: "unavailable" });
+
+    const message = {
+      provider: "GMAIL" as const,
+      externalMessageId: `msg-${randomUUID()}`,
+      from: supplier.email!,
+      subject: "Re: [RFQ-ABCD1234]",
+      body: "Unit price: AED 12.50/pc. Delivery in 5 days.",
+    };
+    const result = await ingestSupplierReply(message);
+    expect(result.quoteId).toBe(quote.id);
+    expect(result.offerId).toBeNull();
+    expect(result.reason).toContain("independent check");
+    const reply = await db.supplierEmailReply.findUnique({ where: { id: result.replyId! } });
+    expect(JSON.parse(reply!.extractedJson ?? "{}").governor.status).toBe("HOLD");
+    expect(await db.supplierOffer.count()).toBe(0);
+    expect(await db.supplierQuote.findUnique({ where: { id: quote.id } })).toMatchObject({ status: "SENT" });
+
+    await ingestSupplierReply(message);
+    expect(await db.supplierOffer.count()).toBe(0);
+    expect(await db.backgroundJob.findFirst({
+      where: { idempotencyKey: `counteroffer-followup:${result.replyId}` },
+    })).toBeNull();
+  });
+
+  it("advances a source-verified reply only to an unverified offer", async () => {
+    const { supplier, quote } = await setupQuote();
+    vi.mocked(governorEnabled).mockReturnValue(true);
+    vi.mocked(reviewWithGovernor).mockResolvedValue({
+      ok: true,
+      data: {
+        outcome: "QUOTE_FOR_REQUESTED_ITEM",
+        unitPrice: { value: 12.5, sourceId: "S1", quote: "Unit price: AED 12.50/pc." },
+        currency: { value: "AED", sourceId: "S1", quote: "Unit price: AED 12.50/pc." },
+        leadTimeDays: { value: 5, sourceId: "S1", quote: "Lead time: 5 days." },
+      },
+    });
+
+    const result = await ingestSupplierReply({
+      provider: "GMAIL",
+      externalMessageId: `msg-${randomUUID()}`,
+      from: supplier.email!,
+      subject: "Re: [RFQ-ABCD1234]",
+      body: "1 inch SS316 Class 150 gate valve. Unit price: AED 12.50/pc. Lead time: 5 days.",
+    });
+    expect(result.quoteId).toBe(quote.id);
+    expect(await db.supplierOffer.findUnique({ where: { id: result.offerId! } })).toMatchObject({
+      unitPrice: 12.5, leadTimeDays: 5, verificationStatus: "UNVERIFIED",
+    });
+  });
+
   it("reads an Arabic price from AI when the deterministic parser cannot", async () => {
     const { supplier, quote, item } = await setupQuote();
     installAi();

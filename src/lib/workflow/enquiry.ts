@@ -9,6 +9,8 @@ import { processDocumentPackage } from "../intake/documentPackage";
 import type { ProcessDocumentPackageResult } from "../intake/documentPackage";
 import { classifyProcurementPacket, correspondenceExtraction, extractProcurementRows, hasExplicitMessageDemand, type PacketItem } from "../intake/procurementPacket";
 import { activeProcurementLines, procurementReadiness, procurementSummary } from "./procurementReadiness";
+import { governorEnabled } from "../ai/governor";
+import { governExtraction } from "../intake/extractionGovernor";
 import { readDemandTable } from "../intake/procurementTable";
 import { procurementUnit } from "../catalog/procurementUnits";
 import { industrialClarificationQuestion, INDUSTRIAL_SCHEMAS } from "../catalog/industrialSpec";
@@ -483,6 +485,19 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
       },
     });
 
+  if (classification.governorHold) {
+    const enquiry = await baseForReview(classification.governorHold);
+    await db.message.update({
+      where: { id: message.id },
+      data: { enquiryId: enquiry.id, processingStatus: "NEEDS_REVIEW" },
+    });
+    await db.attachment.updateMany({
+      where: { messageId: message.id },
+      data: { enquiryId: enquiry.id },
+    });
+    return { outcome: "needs_review", enquiryId: enquiry.id };
+  }
+
   if (cls === "RFQ" || (cls === "UNCLEAR" && attachmentCount > 0)) {
     const enquiry = await db.enquiry.create({
       data: {
@@ -718,7 +733,13 @@ export async function extractEnquiryById(
       unreadableParts: legacy.extraction.unreadableParts,
     },
   } : contextResult;
-  const packetEvidence = {
+  // Independently review ambiguous specs before the first persist/queue. The
+  // reviewer can hold a line but does not rewrite customer requirements.
+  const governor = await governExtraction({
+    enquiryId: enquiry.id, items: extraction.items,
+    sourceDocuments: extractionDocuments, body: directMessage ? email.body : "",
+  });
+  const packetEvidence = { governor,
     roles: [...packet.decisions, ...(packageResult?.summary.duplicates ?? []).flatMap((duplicate) => {
       const original = packet.decisions.find((entry) => entry.sourceDocumentId === duplicate.duplicateOf);
       return original ? [{ ...original, sourceDocumentId: duplicate.attachmentId, filename: duplicate.filename,
@@ -763,6 +784,9 @@ export async function extractEnquiryById(
   // are filled, so the original extraction is never overwritten.
   try {
   for (const item of extraction.items) {
+    // Structured rows already have their own cells and validated linked
+    // references. Never fill critical values from the other workbook rows.
+    if ("sourceKey" in item || governorEnabled()) continue;
     const spec = item.industrialSpec;
     if (!spec) continue;
     const resolved = resolveIndustrialSpecFromPackage(
@@ -850,7 +874,7 @@ export async function extractEnquiryById(
       const historical = !sourceRow || !ref ? [] : existing.filter((line) => !line.retiredAt && !line.sourceKey &&
         (line.sourceRef === ref || (alternateRef && line.sourceRef === alternateRef)));
       const prior = byKey.get(key) ?? (historical.length === 1 ? historical[0] : undefined);
-      const reviewed = prior && (prior.specSource !== "EXTRACTED" || prior.specConfirmedAt != null || prior.reviewStatus === "CONFIRMED");
+      const reviewed = prior && (prior.specSource !== "EXTRACTED" || prior.specConfirmedAt != null || prior.reviewStatus === "CONFIRMED" || prior.approvedOfferId != null);
       if (prior) retained.add(prior.id);
       if (prior?.reviewStatus === "REJECTED") continue;
       // A failed reload must not replace an existing reading with an incomplete
@@ -876,7 +900,20 @@ export async function extractEnquiryById(
       // Legacy manual/AI workflows only append new evidence. Verified schedule
       // rows can be refreshed because they have a stable, immutable source key.
       if (!sourceRow && (prior || existing.some((line) => !line.retiredAt && line.sourceRef === ref &&
-          (options.forceDocumentProcessing || itemDedupeKey(line) === itemDedupeKey(item))))) continue;
+          (options.forceDocumentProcessing || itemDedupeKey(line) === itemDedupeKey(item))))) {
+        // Only update an exact stable match; an owner-confirmed line (handled
+        // above) must never be changed by a model review.
+        if (prior && !prior.retiredAt && item.rowReview?.flags.some((flag) => flag.startsWith("governor_"))) {
+          await tx.enquiryItem.update({ where: { id: prior.id }, data: {
+            reviewStatus: "NEEDS_REVIEW",
+            extractedJson: stringifyJson({
+              ...parseJson<Record<string, unknown>>(prior.extractedJson, {}),
+              rowReview: item.rowReview,
+            }),
+          } });
+        }
+        continue;
+      }
       const isPipeLine = /pipe/i.test(item.category ?? "") || /^pipe\b/i.test(item.description ?? "");
       const resolvedUnit = procurementUnit(item.unit) ?? (isPipeLine ? "m" : "pcs");
       const missingFields = procurementReadiness({
@@ -884,7 +921,7 @@ export async function extractEnquiryById(
         missingFields: stringifyJson(item.missingFields),
         category: item.category,
         industrialSpecJson: item.industrialSpec ? stringifyJson(item.industrialSpec) : null,
-        packageEvidence,
+        packageEvidence: sourceRow || governorEnabled() ? [] : packageEvidence,
       }).missingFields;
       const data = {
         description: item.description,
@@ -958,6 +995,7 @@ export async function extractEnquiryById(
       const excludedSources = packet.decisions.filter((role) => role.decision === "ENRICH_ONLY" || role.decision === "SKIP");
       const stale = existing.filter((line) => {
         if (line.retiredAt || retained.has(line.id) || !line.extractedJson || !(line.sourceKey || line.sourceRef)) return false;
+        if (line.specConfirmedAt || line.reviewStatus === "CONFIRMED" || line.approvedOfferId) return false;
         const ref = line.sourceRef ?? "";
         return completePacket || /^Email (?:subject|body)(?:$|[ :])/i.test(ref) ||
           excludedSources.some(({ filename }) => ref === filename || ref.startsWith(`${filename} `));
@@ -1058,6 +1096,8 @@ export async function extractEnquiryById(
       reviewReason: requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
+          : governor.held > 0
+            ? `Argus could not verify ${governor.held} product ${governor.held === 1 ? "line" : "lines"} against the original. Open Products to see what was held.`
           : packet.issues.length || structured.verification.length
             ? "Some document roles or source mappings need review. Check the recorded procurement evidence."
           : recoveredFromSaved
@@ -1179,7 +1219,7 @@ export async function extractEnquiryById(
     });
   }
 
-  if (unattendedMode && items.length > 0) {
+  if (unattendedMode && items.length > 0 && !options.skipAutoSourcing) {
     // Grouped unattended sourcing replaces the legacy per-line search/RFQ
     // pipeline. Persist one idempotent job for the normal worker entry point.
     const lineKey = sha256(items.map((item) => item.id).sort().join(",")).slice(0, 12);

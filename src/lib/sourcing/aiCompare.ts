@@ -8,8 +8,7 @@ export const AiSupplierComparisonSchema = z.object({
   shortlist: z
     .array(
       z.object({
-        supplier: z.string().min(1).max(200),
-        domain: z.string().max(200).nullable(),
+        candidate: z.number().int().min(1).max(20),
         recommended: z.boolean(),
         specAlignment: z.enum(["MATCH", "PARTIAL", "UNKNOWN", "MISMATCH"]),
         reason: z.string().min(1).max(240),
@@ -26,10 +25,6 @@ export type AiCandidateAssessment = {
   specAlignment: "MATCH" | "PARTIAL" | "UNKNOWN" | "MISMATCH";
   reason: string;
 };
-
-export function aiAssessmentKey(candidate: SourcingCandidate): string {
-  return `${candidate.supplierName.trim().toLowerCase()}|${(candidate.evidence?.domain as string | undefined) ?? ""}`;
-}
 
 /**
  * Compares sourced supplier candidates against the required product specification
@@ -58,11 +53,12 @@ export async function compareSourcedSuppliers(input: {
   };
   candidates: SourcingCandidate[];
   enquiryId?: string | null;
-}): Promise<{ assessment: Map<string, AiCandidateAssessment>; summary: string } | null> {
+}): Promise<{ assessment: Map<SourcingCandidate, AiCandidateAssessment>; summary: string } | null> {
   if (!aiStatus().configured) return null;
   if (input.candidates.length === 0) return null;
 
-  const candidateBlocks = input.candidates.slice(0, 20).map((candidate, index) => {
+  const listedCandidates = input.candidates.slice(0, 20);
+  const candidateBlocks = listedCandidates.map((candidate, index) => {
     const specs = (candidate.evidence?.specifications ?? {}) as Record<string, unknown>;
     const pageExcerpt = typeof candidate.evidence?.pageExcerpt === "string" ? (candidate.evidence.pageExcerpt as string).slice(0, 1200) : "";
     return [
@@ -110,8 +106,8 @@ export async function compareSourcedSuppliers(input: {
       "You may only use the evidence supplied (title, snippet, page excerpt, extracted specs, price, MOQ, lead time). " +
       "Never invent a price, stock level, lead time, certification, equivalence or availability. " +
       "If evidence is missing or unclear, mark specAlignment as UNKNOWN and recommended as false. " +
-      "A candidate is recommended only when its visible evidence shows the requested product/species and a usable contact or RFQ path. " +
-      "Reply with JSON only: {\"shortlist\":[{\"supplier\":string,\"domain\":string|null,\"recommended\":boolean,\"specAlignment\":\"MATCH\"|\"PARTIAL\"|\"UNKNOWN\"|\"MISMATCH\",\"reason\":string}],\"summary\":string}. " +
+      "Use only the numbered candidate for each assessment. A recommendation is advisory only and never authorizes outreach. " +
+      "Reply with JSON only: {\"shortlist\":[{\"candidate\":number,\"recommended\":boolean,\"specAlignment\":\"MATCH\"|\"PARTIAL\"|\"UNKNOWN\"|\"MISMATCH\",\"reason\":string}],\"summary\":string}. " +
       DATA_ONLY_RULE,
     user: `<candidates>\n${user}\n</candidates>`,
     maxTokens: 1200,
@@ -126,10 +122,15 @@ export async function compareSourcedSuppliers(input: {
 
   if (!result.ok) return null;
 
-  const assessment = new Map<string, AiCandidateAssessment>();
+  const assessment = new Map<SourcingCandidate, AiCandidateAssessment>();
+  const assessedIndexes = new Set<number>();
   for (const entry of result.data.shortlist) {
-    assessment.set(entry.supplier.trim().toLowerCase(), {
-      recommended: entry.recommended,
+    const candidate = listedCandidates[entry.candidate - 1];
+    // Never apply a verdict to another result for the same business.
+    if (!candidate || assessedIndexes.has(entry.candidate)) return null;
+    assessedIndexes.add(entry.candidate);
+    assessment.set(candidate, {
+      recommended: entry.recommended && entry.specAlignment === "MATCH",
       specAlignment: entry.specAlignment,
       reason: entry.reason,
     });

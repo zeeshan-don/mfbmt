@@ -18,6 +18,9 @@ import { getCurrentOrganization } from "../organization";
 import { requireTenantId } from "../tenant";
 import { OFFER_PROVENANCE_LABELS, classifyOfferProvenance, offerSourceFor } from "../procurement/provenance";
 import { supplierSendGuard } from "../suppliers/sendGuard";
+import { governorEnabled } from "../ai/governor";
+import { verifyOutboundDraft } from "../unattended/outboundGovernor";
+import { getOrgLimits } from "../limits";
 import {
   composeSupplierRfq,
   mergeRfqFindings,
@@ -326,6 +329,9 @@ export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise
   });
   if (!approval) return { ok: false, detail: "This request has not been approved for sending." };
   if (quote.status === "RESPONDED") return { ok: true, detail: "The supplier already responded." };
+  if (governorEnabled() && quote.status === "SENT") return { ok: true, detail: "This request was already sent." };
+  let governorSource: Record<string, unknown> | null = null;
+  let governorEnquiryId = quote.enquiryId;
 
   if (quote.kind === "NEGOTIATION_COUNTEROFFER") {
     if (!quote.sourceOfferId && !quote.sourceQuoteId) {
@@ -335,7 +341,9 @@ export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise
       return { ok: false, detail: "This negotiation draft is not linked to a source supplier quote." };
     }
     const sourceQuote = await db.supplierQuote.findUnique({ where: { id: quote.sourceQuoteId } });
-    if (!sourceQuote) return { ok: false, detail: "The source supplier quote no longer exists." };
+    if (!sourceQuote || sourceQuote.supplierId !== quote.supplierId || sourceQuote.enquiryItemId !== quote.enquiryItemId) {
+      return { ok: false, detail: "The source supplier quote no longer matches the recipient and product." };
+    }
     if (!["SENT", "RESPONDED"].includes(sourceQuote.status)) {
       return { ok: false, detail: "The source supplier quote is no longer current." };
     }
@@ -358,6 +366,15 @@ export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise
         return { ok: false, detail: "The supplier quote was revised. Prepare a fresh negotiation draft." };
       }
     }
+    if (governorEnabled() && quote.sourceOfferId) {
+      const offer = await db.supplierOffer.findFirst({
+        where: { id: quote.sourceOfferId, organizationId, supplierId: quote.supplierId, enquiryItemId: quote.enquiryItemId ?? undefined,
+          quoteItem: { quoteId: sourceQuote.id } },
+        select: { unitPrice: true, currency: true, paymentTerms: true, leadTimeDays: true },
+      });
+      if (!offer) return { ok: false, detail: "The supplier's original offer could not be verified; the counteroffer remains a draft." };
+      governorSource = { currentSupplierOffer: offer, requestedNegotiationTerms: parseJson(quote.requestedTermsJson ?? "{}", {}) };
+    }
     const { validateNegotiationDraft } = await import("./negotiations");
     const problems = validateNegotiationDraft(quote.subject ?? "", quote.messageBody ?? "");
     if (problems.length > 0) {
@@ -366,7 +383,10 @@ export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise
   }
 
   if (quote.enquiryItemId) {
-    const current = await db.enquiryItem.findUnique({ where: { id: quote.enquiryItemId } });
+    const current = await db.enquiryItem.findUnique({
+      where: { id: quote.enquiryItemId },
+      include: { enquiry: { select: { publicRef: true, requestedDeliveryTimeframe: true } } },
+    });
     if (!current || !procurementReadiness(current).canRequest) {
       return { ok: false, detail: "The product requires clarification or source review before this RFQ can be sent." };
     }
@@ -374,6 +394,22 @@ export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise
     if (quote.items.some((line) => line.quantity !== inventoryCoverage(verified).toSource ||
       procurementUnit(line.unit) !== procurementUnit(current.unit))) {
       return { ok: false, detail: "The demand quantity or unit changed. Prepare a fresh supplier request." };
+    }
+    if (governorEnabled() && (quote.kind !== "NEGOTIATION_COUNTEROFFER" || governorSource)) {
+      governorEnquiryId = current.enquiryId;
+      const industrial = parseIndustrialSpecJson(current.industrialSpecJson);
+      governorSource = {
+        ...governorSource,
+        rfqReference: current.enquiry.publicRef,
+        requiredDelivery: current.enquiry.requestedDeliveryTimeframe,
+        lines: [{
+          lineNo: current.lineNo, description: current.description,
+          quantity: inventoryCoverage(verified).toSource, unit: procurementUnit(current.unit),
+          size: current.size, material: current.material, grade: current.grade, pressureRating: current.pressureRating,
+          schedule: current.schedule, standard: current.standard,
+          technicalRequirements: industrial ? withoutPackageValveMetadata(industrial, current.description).attributes : null,
+        }],
+      };
     }
   }
 
@@ -465,7 +501,48 @@ export async function sendSupplierQuoteRequest(supplierQuoteId: string): Promise
     }
   }
 
-    // Reserve the one permitted negotiation round at the purchase-and-supplier
+  if (governorEnabled()) {
+    const payload = parseJson<{ policy?: string; subject?: string; body?: string; to?: string | null }>(approval.payloadJson, {});
+    const standing = payload.policy === "supplierAutoSendVerified";
+    // SupplierQuote has no update timestamp. Compare the exact fields this
+    // decision was based on; never hold or deliver a concurrently edited draft.
+    const reviewed = {
+      status: quote.status, subject: quote.subject, messageBody: quote.messageBody, channel: quote.channel,
+      supplierId: quote.supplierId, enquiryItemId: quote.enquiryItemId, sourceQuoteId: quote.sourceQuoteId,
+      sourceOfferId: quote.sourceOfferId, requestedTermsJson: quote.requestedTermsJson, token: quote.token,
+    };
+    const validStanding = !standing || (channel === "email" && quote.supplier.status === "ACTIVE" &&
+      quote.supplier.identityStatus === "VERIFIED" && (await getOrgLimits()).supplierAutoSendVerified);
+    const approvalMatches = (payload.subject == null || payload.subject === subject)
+      && (payload.body == null || payload.body === body) && (payload.to == null || payload.to === recipient);
+    const review = validStanding && approvalMatches
+      ? await verifyOutboundDraft({
+          enquiryId: governorEnquiryId ?? quote.id,
+          kind: quote.kind === "NEGOTIATION_COUNTEROFFER" ? "NEGOTIATION" : "RFQ_INITIAL",
+          subject, body, html: null, attachmentHashes: [], evidence: governorSource,
+        })
+      : { ok: false as const, reason: "The approved recipient, draft or standing permission changed." };
+    if (!review.ok) {
+      const detail = `${review.reason} Review the saved draft before retrying; no email was sent.`;
+      await db.supplierQuote.updateMany({ where: { id: quote.id, ...reviewed }, data: { lastError: detail.slice(0, 500) } });
+      await writeAudit({
+        action: "supplier_quote.governor_hold", entityType: "SupplierQuote", entityId: quote.id,
+        actorLabel: "governor", meta: { reason: review.reason, approvalId: approval.id },
+      });
+      return { ok: false, detail };
+    }
+    const [currentQuote, currentApproval, currentGuard] = await Promise.all([
+      db.supplierQuote.findFirst({ where: { id: quote.id, ...reviewed }, select: { id: true } }),
+      db.approval.findUnique({ where: { id: approval.id }, select: { status: true, payloadJson: true } }),
+      supplierSendGuard(quote.supplierId),
+    ]);
+    if (!currentGuard.ok || !currentQuote || currentApproval?.status !== "APPROVED" || currentApproval.payloadJson !== approval.payloadJson ||
+        (channel === "email" ? currentGuard.supplier?.email : currentGuard.supplier?.whatsapp) !== recipient) {
+      return { ok: false, detail: "The draft, approval or supplier changed during verification. Nothing was sent." };
+    }
+  }
+
+  // Reserve the one permitted negotiation round at the purchase-and-supplier
   // level before any simulated or real delivery happens. A worker that resumes
   // after an interruption may find the quote already SENDING; in that case the
   // round is already reserved by this quote and no re-reservation is needed.

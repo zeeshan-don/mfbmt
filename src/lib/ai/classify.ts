@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { governorEnabled, reviewWithGovernor } from "./governor";
 import { AIClassificationResponseSchema, type ClassificationResult } from "../validation/extraction";
 import { aiStatus, DATA_ONLY_RULE } from "./provider";
 import { completeForCapability } from "./gateway";
@@ -254,6 +256,7 @@ export type ClassificationOutput = {
   result: ClassificationResult;
   source: "rule" | "ai";
   aiError?: string;
+  governorHold?: string;
   needsReview: boolean;
 };
 
@@ -430,6 +433,36 @@ export async function classifyMessage(input: ClassifyInput): Promise<Classificat
       result.classification = "UNCLEAR";
       result.confidence = Math.min(result.confidence, 0.4);
       result.reason = "The request is not clearly asking for a quotation.";
+    }
+  }
+
+  // Only escalate disputed routing. An attachment supported by the intake rules
+  // still goes to document reconciliation; neither classifier has read it here.
+  if (governorEnabled() && result.classification !== rule.classification) {
+    const verdict = await reviewWithGovernor({
+      stage: "classification",
+      system: "Independently classify only the provided subject and message. Do not infer the contents of an attachment. Return {classification: RFQ|AVAILABILITY|FOLLOW_UP|SUPPLIER|BUSINESS_OTHER|PERSONAL|UNCLEAR, evidence: exact source phrase}. Use UNCLEAR without evidence when the message is ambiguous.",
+      user: JSON.stringify({
+        subject: (input.subject ?? "").slice(0, 300),
+        body: input.text.slice(0, 6_000),
+        hasAttachment: input.hasAttachments,
+      }),
+      maxTokens: 1_000,
+    }, z.object({
+      classification: z.enum(["RFQ", "AVAILABILITY", "FOLLOW_UP", "SUPPLIER", "BUSINESS_OTHER", "PERSONAL", "UNCLEAR"]),
+      evidence: z.string().trim().max(500),
+    }));
+    const excerpt = verdict.ok ? verdict.data.evidence : "";
+    const evidence = excerpt.length >= 8 &&
+      [(input.subject ?? "").slice(0, 300), input.text.slice(0, 6_000)].some((part) => part.includes(excerpt));
+    if (!verdict.ok || !evidence || verdict.data.classification !== result.classification || result.classification === "UNCLEAR") {
+      const reason = "Argus could not verify how to route this message. Review the original before starting automation.";
+      return {
+        source: "rule",
+        result: { ...rule, classification: "UNCLEAR", confidence: 0, isQuotationRequest: false, reason },
+        governorHold: reason,
+        needsReview: true,
+      };
     }
   }
 

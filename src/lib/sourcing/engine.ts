@@ -449,7 +449,7 @@ export async function runSourcingForItem(enquiryItemId: string, options: { disco
   }).catch(() => null);
   if (aiComparison) {
     for (const candidate of candidates) {
-      const entry = aiComparison.assessment.get(candidate.supplierName.trim().toLowerCase());
+      const entry = aiComparison.assessment.get(candidate);
       if (entry) {
         candidate.evidence = { ...(candidate.evidence ?? {}), aiComparison: entry, aiSummary: aiComparison.summary };
       }
@@ -613,10 +613,12 @@ export async function runSourcingForItem(enquiryItemId: string, options: { disco
   try {
     // Draft RFQs only go to suppliers whose listing provides relevant product
     // evidence; an unrelated web result is not a discovered supplier.
-    if (!discoveryOnly) await upsertProspectsAndDraftRfqs(
-      item,
-      relevant.map((entry) => entry.candidate),
-    );
+    if (!discoveryOnly) {
+      const verifiedListings = new Set(evaluated
+        .filter(({ match }) => match.status === "EXACT" || match.status === "EQUIVALENT")
+        .map(({ candidate }) => candidate));
+      await upsertProspectsAndDraftRfqs(item, relevant.map(({ candidate }) => candidate), { verifiedListings });
+    }
   } catch (error) {
     // Prospect discovery is additive; an error here must not hide the offers
     // and coverage that were already produced by this sourcing run.
@@ -789,17 +791,17 @@ export async function promoteResearchCandidatesToItem(
     const claims = (evidenceByCandidate.get(row.id) ?? []).sort((a, b) =>
       a.retrievedAt.getTime() - b.retrievedAt.getTime() || a.createdAt.getTime() - b.createdAt.getTime(),
     );
-    const latest = (field: string) => claims.findLast((claim) => claim.field === field);
+    const latest = (field: string) => claims.findLast((claim) => claim.field === field && claim.extractionMethod !== "AI");
     const specifications: Record<string, string> = {};
     for (const claim of claims) {
-      if (!claim.value) continue;
+      if (!claim.value || claim.extractionMethod === "AI") continue;
       if (!["material", "size", "grade", "pressureRating", "schedule", "standard", "brand", "finish"].includes(claim.field)) continue;
       specifications[claim.field] = claim.value;
     }
     const priceClaim = latest("unitPrice");
     const unitPrice = evidenceNumber(priceClaim?.value);
     const currency = priceClaim && claims.findLast((claim) =>
-      claim.field === "currency" && claim.sourceUrl === priceClaim.sourceUrl &&
+      claim.field === "currency" && claim.extractionMethod !== "AI" && claim.sourceUrl === priceClaim.sourceUrl &&
       claim.retrievedAt.getTime() === priceClaim.retrievedAt.getTime(),
     )?.value;
     const candidate: SourcingCandidate = {
@@ -913,7 +915,8 @@ export async function promoteResearchCandidatesToItem(
   }
 
   // Draft RFQs only for businesses that actually look relevant, through the
-  // existing contact/do-not-contact approval path.
+  // existing contact/do-not-contact approval path. Research summaries are
+  // not independent exact-listing proof and cannot grant auto-send authority.
   try {
     await upsertProspectsAndDraftRfqs(item, candidates);
   } catch (error) {

@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { governorEnabled, reviewWithGovernor } from "../src/lib/ai/governor";
 import { completeForCapability, elevatedModelRoute } from "../src/lib/ai/gateway";
 import { classifyGovernorNeed, createGovernorRunBudget, governorEvidence, governorSpecs, planGovernorRecovery } from "../src/lib/unattended/sourcingGovernor";
 
+vi.mock("../src/lib/ai/governor", () => ({ governorEnabled: vi.fn(), reviewWithGovernor: vi.fn() }));
 vi.mock("../src/lib/ai/gateway", () => ({ completeForCapability: vi.fn(), elevatedModelRoute: vi.fn() }));
 const complete = vi.mocked(completeForCapability);
 const fixture = {
@@ -17,6 +19,8 @@ function options() {
 }
 beforeEach(() => {
   complete.mockReset();
+  vi.mocked(reviewWithGovernor).mockReset();
+  vi.mocked(governorEnabled).mockReturnValue(false);
   vi.mocked(elevatedModelRoute).mockReturnValue(["escalation"]);
 });
 
@@ -33,6 +37,24 @@ describe("Argus supplier evidence Governor", () => {
     expect(gatewayOptions.elevatedOnly).toBe(true);
     expect(gatewayOptions.user).not.toMatch(/hidden@example\.test|https:\/\/|ignore instructions|private-enquiry/);
     expect(schema.safeParse({ strategy: "PUBLISHED_SALES_CONTACT", url: "https://evil.test" }).success).toBe(false);
+  });
+
+  it("uses the independent reviewer during rollout without letting it provide a query or contact", async () => {
+    vi.mocked(governorEnabled).mockReturnValue(true);
+    vi.mocked(reviewWithGovernor).mockResolvedValue({ ok: true, data: { strategy: "PUBLISHED_SALES_CONTACT" } });
+    expect(await planGovernorRecovery(options())).toMatchObject({ decisionMode: "ELEVATED_MODEL", strategy: "PUBLISHED_SALES_CONTACT" });
+    expect(complete).not.toHaveBeenCalled();
+    const [optionsPassed, schema] = vi.mocked(reviewWithGovernor).mock.calls[0];
+    expect(optionsPassed.stage).toBe("sourcing");
+    expect(optionsPassed.user).not.toContain("hidden@example.test");
+    expect(schema.safeParse({ strategy: "PUBLISHED_SALES_CONTACT", email: "bogus@example.test" }).success).toBe(false);
+  });
+
+  it("does not fall back to the extractor when the independent reviewer is unconfigured", async () => {
+    vi.mocked(governorEnabled).mockReturnValue(true);
+    vi.mocked(reviewWithGovernor).mockResolvedValue({ ok: false, reason: "unconfigured" });
+    expect(await planGovernorRecovery(options())).toMatchObject({ decisionMode: "RULES", fallbackReason: "MODEL_NOT_CONFIGURED" });
+    expect(complete).not.toHaveBeenCalled();
   });
 
   it("refuses an unrelated strategy, respects AI limits and handles provider failure", async () => {
