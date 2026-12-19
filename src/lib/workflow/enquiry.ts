@@ -989,6 +989,8 @@ export async function extractEnquiryById(
     autoSourcingBlocked;
   if (deadlineExpired) requiresReview = true;
 
+  const recoveredImageReviewReason = "The page images could not be reloaded from storage, so the extracted text was recovered from a previously saved analysis. The original file needs to be read again and the products verified before sourcing.";
+
   await db.enquiry.update({
     where: { id: enquiry.id },
     data: {
@@ -1011,11 +1013,14 @@ export async function extractEnquiryById(
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
           : governor.held > 0
-            ? `Argus could not verify ${governor.held} product ${governor.held === 1 ? "line" : "lines"} against the original. Open Products to see what was held.`
+            ? [
+                recoveredFromSaved ? recoveredImageReviewReason : null,
+                `Argus could not verify ${governor.held} product ${governor.held === 1 ? "line" : "lines"} against the original. Open Products to see what was held.`,
+              ].filter(Boolean).join(" ")
           : packet.issues.length || structured.verification.length
             ? "Some document roles or source mappings need review. Check the recorded procurement evidence."
           : recoveredFromSaved
-            ? "The page images could not be reloaded from storage, so the extracted text was recovered from a previously saved analysis. The original file needs to be read again and the products verified before sourcing."
+            ? recoveredImageReviewReason
             : hasOcrRowsToReview
             ? "Products were recovered with OCR. Compare the highlighted rows with the original before sourcing."
             : incompleteVision

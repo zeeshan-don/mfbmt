@@ -1,4 +1,4 @@
-import { governApplicationFailure } from "./applicationGovernor";
+import { governApplicationFailure, InvalidJobPayloadError } from "./applicationGovernor";
 import { db } from "../db";
 import { parseJson } from "../json";
 import { claimJob, completeJob, failJob, heartbeatJob, releaseExpiredJobs, LEASE_MS, type JobScope } from "./jobs";
@@ -87,7 +87,7 @@ async function runCounterofferFollowup(payload: Record<string, string>): Promise
     }
   }
 
-  if (!quoteId || !offerId) throw new Error("Missing quoteId or offerId for counteroffer follow-up.");
+  if (!quoteId || !offerId) throw new InvalidJobPayloadError("Missing quoteId or offerId for counteroffer follow-up.");
   const { afterSupplierOffer } = await import("../procurement/automation");
   await afterSupplierOffer({ offerId, quoteId, replyId });
   return { ok: true, message: "Counteroffer follow-up processed." };
@@ -114,12 +114,12 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
 
   switch (job.type) {
     case JOB_TYPES.INGEST_MESSAGE: {
-      if (!payload.messageId) throw new Error("Missing messageId");
+      if (!payload.messageId) throw new InvalidJobPayloadError("Missing messageId");
       const result = await processInboundMessage(payload.messageId);
       return { ok: true, message: `Message handled: ${result.outcome}` };
     }
     case JOB_TYPES.EXTRACT_ENQUIRY: {
-      if (!payload.enquiryId) throw new Error("Missing enquiryId");
+      if (!payload.enquiryId) throw new InvalidJobPayloadError("Missing enquiryId");
       const result = await extractEnquiryById(payload.enquiryId, { forceDocumentProcessing: String(payload.forceDocumentProcessing) === "true" });
       return {
         ok: true,
@@ -163,16 +163,16 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
           message: `Supplier documents re-read; AI pass ${ai.status.toLowerCase()}`,
         };
       }
-      throw new Error("Missing enquiryId or supplierReplyId");
+      throw new InvalidJobPayloadError("Missing enquiryId or supplierReplyId");
     }
     case JOB_TYPES.CHECK_INVENTORY: {
-      if (!payload.enquiryId) throw new Error("Missing enquiryId");
+      if (!payload.enquiryId) throw new InvalidJobPayloadError("Missing enquiryId");
       const count = await checkEnquiryInventory(payload.enquiryId);
       return { ok: true, message: `Stock checked for ${count} line${count === 1 ? "" : "s"}` };
     }
     case JOB_TYPES.CHECK_INVENTORY_BATCH: {
       if (!payload.enquiryId || !payload.itemIds || !Array.isArray(payload.itemIds)) {
-        throw new Error("Missing enquiryId or itemIds");
+        throw new InvalidJobPayloadError("Missing enquiryId or itemIds");
       }
       const result = await checkInventoryBatch(payload.itemIds);
       return {
@@ -181,7 +181,7 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
       };
     }
     case JOB_TYPES.RUN_SOURCING: {
-      if (!payload.enquiryItemId) throw new Error("Missing enquiryItemId");
+      if (!payload.enquiryItemId) throw new InvalidJobPayloadError("Missing enquiryItemId");
       const result = await runSourcingForItem(payload.enquiryItemId, { discoveryOnly: String(payload.discoveryOnly) === "true" });
       if (result.offers > 0) {
         await ensureSourcingApproval(payload.enquiryItemId);
@@ -212,7 +212,7 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
                 payload.budgetAed != null && payload.budgetAed !== "" ? Number(payload.budgetAed) : undefined,
             })
           : (() => {
-              throw new Error("Missing enquiryItemId");
+              throw new InvalidJobPayloadError("Missing enquiryItemId");
             })();
       if (result.alreadyRunning) {
         // Never report success for a job that did no work. A retry can resume a
@@ -225,25 +225,25 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
       };
     }
     case JOB_TYPES.SEND_SUPPLIER_RFQ: {
-      if (!payload.supplierQuoteId) throw new Error("Missing supplierQuoteId");
+      if (!payload.supplierQuoteId) throw new InvalidJobPayloadError("Missing supplierQuoteId");
       const result = await sendSupplierQuoteRequest(payload.supplierQuoteId);
       return { ok: result.ok, message: result.detail };
     }
     case JOB_TYPES.WHATSAPP_PRICE_REPLY: {
-      if (!payload.replyId) throw new Error("Missing replyId");
+      if (!payload.replyId) throw new InvalidJobPayloadError("Missing replyId");
       const { sendCustomerPriceReply } = await import("../pricing/customerPriceReply");
       const result = await sendCustomerPriceReply(payload.replyId, null);
       // A withheld or uncertain reply belongs in the owner review list.
       return { ok: true, message: result.detail };
     }
     case JOB_TYPES.REVIEW_WHATSAPP_PRICE_HISTORY: {
-      if (!payload.priceMessageId) throw new Error("Missing priceMessageId");
+      if (!payload.priceMessageId) throw new InvalidJobPayloadError("Missing priceMessageId");
       const { reviewWhatsAppPriceMessage } = await import("../pricing/whatsAppHistory");
       const reviewed = await reviewWhatsAppPriceMessage(payload.priceMessageId);
       return { ok: true, message: reviewed ? "Historical prices reviewed" : "No historical price review completed" };
     }
     case JOB_TYPES.SUPPLIER_REMINDER: {
-      if (!payload.supplierQuoteId) throw new Error("Missing supplierQuoteId");
+      if (!payload.supplierQuoteId) throw new InvalidJobPayloadError("Missing supplierQuoteId");
       const result = await sendSupplierReminder(payload.supplierQuoteId);
       return { ok: result.ok, message: result.detail };
     }
@@ -270,7 +270,7 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
       return { ok: true, message: result.sent ? "Daily digest sent" : "Daily digest already sent" };
     }
     case JOB_TYPES.EXTRACT_SUPPLIER_REPLY: {
-      if (!payload.replyId) throw new Error("Missing replyId");
+      if (!payload.replyId) throw new InvalidJobPayloadError("Missing replyId");
       const { enrichSupplierReplyAi } = await import("./supplierReply");
       const result = await enrichSupplierReplyAi(payload.replyId);
       return {
@@ -310,13 +310,13 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
        return { ok: true, message: `Expired ${expired.count} supplier request(s); removed ${purged} old progress event(s).` };
      }
     case JOB_TYPES.REVIEW_PROCUREMENT: {
-      if (!payload.enquiryId) throw new Error("Missing enquiryId");
+      if (!payload.enquiryId) throw new InvalidJobPayloadError("Missing enquiryId");
       const { orchestrateProcurementReview } = await import("../procurement/review");
       const result = await orchestrateProcurementReview(payload.enquiryId);
       return { ok: true, message: `Procurement review: ${result.status}, ${result.comparisons ?? 0} comparison(s)` };
     }
     case JOB_TYPES.SOURCING_ENQUIRY: {
-      if (!payload.enquiryId) throw new Error("Missing enquiryId");
+      if (!payload.enquiryId) throw new InvalidJobPayloadError("Missing enquiryId");
       const { runUnattendedForEnquiry } = await import("../unattended/orchestrator");
       const policy = await db.sourcingPolicy.count();
       if (policy === 0) return { ok: true, message: "No unattended sourcing policy; legacy flow applies." };

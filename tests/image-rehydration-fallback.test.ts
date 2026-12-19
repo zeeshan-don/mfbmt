@@ -257,6 +257,7 @@ describe("image rehydration fallback", () => {
     const updatedEnquiry = await db.enquiry.findUnique({ where: { id: enquiry.id } });
     expect(updatedEnquiry?.requiresReview).toBe(true);
     expect(updatedEnquiry?.reviewReason ?? "").toMatch(/could not be reloaded/i);
+    expect(updatedEnquiry?.reviewReason ?? "").toMatch(/could not verify.*against the original/i);
 
     // The extracted items must carry the recoveredFromSaved provenance.
     const itemWithProvenance = items.find((item) =>

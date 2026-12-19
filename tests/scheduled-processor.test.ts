@@ -23,6 +23,7 @@ import { ensureRecurringJobs } from "../src/lib/workflow/recurring";
 import { acceptScheduledRun } from "../src/lib/workflow/schedule-endpoint";
 import { JOB_TYPES } from "../src/lib/constants";
 import { runWithTenant } from "../src/lib/tenant";
+import * as progress from "../src/lib/workflow/progress";
 
 const noRecurring = async () => undefined;
 
@@ -156,9 +157,9 @@ describe("bounded scheduled drain", () => {
     });
 
     expect(result.claimed).toBe(1);
-    expect(result.retried).toBe(1);
+    expect(result.deadLettered).toBe(1);
     expect(recurring).not.toHaveBeenCalled();
-    expect(await db.backgroundJob.findUnique({ where: { id: own.id } })).toMatchObject({ attempts: 1 });
+    expect(await db.backgroundJob.findUnique({ where: { id: own.id } })).toMatchObject({ attempts: 1, status: "FAILED" });
     expect(await db.backgroundJob.findUnique({ where: { id: otherType } })).toMatchObject({ attempts: 0 });
     const untouched = await runWithTenant({ organizationId: "org_ogs", source: "internal" }, () =>
       db.backgroundJob.findUnique({ where: { id: otherTenant.id } }),
@@ -225,36 +226,60 @@ describe("bounded scheduled drain", () => {
 
   it("records retries and dead-letters only after the job's own attempt limit", async () => {
     const job = await enqueueJob({
-      type: JOB_TYPES.EXTRACT_ENQUIRY,
+      type: JOB_TYPES.PURGE_EXPIRED,
       payload: {},
       idempotencyKey: `test-throwing-${randomUUID()}`,
       maxAttempts: 2,
     });
 
-    const first = await drainScheduledWork({
+    const temporaryFailure = vi.spyOn(progress, "purgeProgressEvents").mockRejectedValue(new Error("temporary 503"));
+    try {
+      const first = await drainScheduledWork({
+        invocationId: newScheduledInvocationId(),
+        maxJobs: 1,
+        recurring: noRecurring,
+      });
+      expect(first.claimed).toBe(1);
+      expect(first.retried).toBe(1);
+      expect(first.deadLettered).toBe(0);
+
+      const queued = await db.backgroundJob.findUnique({ where: { id: job.id } });
+      expect(queued?.status).toBe("QUEUED");
+      expect(queued?.lastError).toContain("temporary service or connection issue");
+
+      await db.backgroundJob.update({ where: { id: job.id }, data: { runAfter: new Date(Date.now() - 1_000) } });
+      const second = await drainScheduledWork({
+        invocationId: newScheduledInvocationId(),
+        maxJobs: 1,
+        recurring: noRecurring,
+      });
+      expect(second.deadLettered).toBe(1);
+
+      const failed = await db.backgroundJob.findUnique({ where: { id: job.id } });
+      expect(failed?.status).toBe("FAILED");
+      expect(failed?.deadLetteredAt).not.toBeNull();
+    } finally {
+      temporaryFailure.mockRestore();
+    }
+  });
+
+  it("stops an extraction job with missing required input without retrying", async () => {
+    const job = await enqueueJob({
+      type: JOB_TYPES.EXTRACT_ENQUIRY,
+      payload: {},
+      idempotencyKey: randomUUID(),
+      maxAttempts: 3,
+    });
+    const result = await drainScheduledWork({
       invocationId: newScheduledInvocationId(),
       maxJobs: 1,
       recurring: noRecurring,
     });
-    expect(first.claimed).toBe(1);
-    expect(first.retried).toBe(1);
-    expect(first.deadLettered).toBe(0);
-
-    const queued = await db.backgroundJob.findUnique({ where: { id: job.id } });
-    expect(queued?.status).toBe("QUEUED");
-    expect(queued?.lastError).toContain("Missing enquiryId");
-
-    await db.backgroundJob.update({ where: { id: job.id }, data: { runAfter: new Date(Date.now() - 1_000) } });
-    const second = await drainScheduledWork({
-      invocationId: newScheduledInvocationId(),
-      maxJobs: 1,
-      recurring: noRecurring,
-    });
-    expect(second.deadLettered).toBe(1);
-
+    expect(result.claimed).toBe(1);
+    expect(result.retried).toBe(0);
+    expect(result.deadLettered).toBe(1);
     const failed = await db.backgroundJob.findUnique({ where: { id: job.id } });
-    expect(failed?.status).toBe("FAILED");
-    expect(failed?.deadLetteredAt).not.toBeNull();
+    expect(failed).toMatchObject({ status: "FAILED", attempts: 1, lastError: expect.stringContaining("needs valid input") });
   });
 
   it("recovers an expired lease but never marks an interrupted job completed", async () => {

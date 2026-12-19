@@ -15,6 +15,8 @@ export function applicationJobRetryBlock(value: string | null | undefined): stri
   if (isApplicationDeliveryHold(value)) return uncertain;
   return value === unsupported ? unsupported : null;
 }
+export class InvalidJobPayloadError extends Error {}
+
 // Never return a raw provider message, send mail or increase the retry budget.
 export function governApplicationFailure(type: string, input: unknown): ApplicationFailure {
   const error = (input instanceof Error ? input.message : typeof input === "string" ? input : "").slice(0,3000);
@@ -22,7 +24,7 @@ export function governApplicationFailure(type: string, input: unknown): Applicat
   if (isApplicationDeliveryHold(error) || /\b(delivery|send(?:ing)? outcome|provider outcome|outbound)\b/i.test(error) && /\b(unknown|uncertain|not confirmed|reconcil\w+)\b/i.test(error)) return hold();
   if (!approvedRetryJobs.has(type) && !sends.has(type)) return {kind:"UNSUPPORTED_JOB",retry:false,message:unsupported};
   if (/\b(401|403|invalid.grant|invalid (?:api key|access token|credentials)|unauthorized|permission denied|mailbox authori[sz]ation expired|mailbox not connected|reconnect the mailbox)\b/i.test(error)) return {kind:"CONFIGURATION",retry:false,message:"The connection or access needs attention. Check the affected integration before retrying."};
-  if (/\b(validation failed|unsupported file (?:type|format)|invalid file format|malformed payload|required fields? missing|enquiry not found)\b/i.test(error)) return {kind:"INVALID_DATA",retry:false,message:"The job needs valid input. Check the source record or file before retrying."};
+  if (input instanceof InvalidJobPayloadError || /\b(validation failed|unsupported file (?:type|format)|invalid file format|malformed payload|required fields? missing|enquiry not found)\b/i.test(error)) return {kind:"INVALID_DATA",retry:false,message:"The job needs valid input. Check the source record or file before retrying."};
   if (sends.has(type) && !/\b(rejected before transport|provider rejected before acceptance|failed before sending|not sent; safe to retry)\b/i.test(error)) return hold();
   if (/\b(429|502|503|504|ECONNRESET|ETIMEDOUT|timeout|timed out|temporar(?:y|ily)|too many requests|rate limit(?:ed)?|deadlock|serialization failure|email sync already in progress)\b/i.test(error)) return {kind:"TEMPORARY",retry:true,message:"A temporary service or connection issue interrupted the job. Existing retry limits apply."};
   return {kind:"UNCLASSIFIED",retry:true,message:"The job stopped unexpectedly. If retries are exhausted, review the source and workflow before retrying."};
