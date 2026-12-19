@@ -6,6 +6,7 @@ import { formatDate, formatDateTime } from "@/lib/format";
 import { parseJson } from "@/lib/json";
 import { Badge, Button, ButtonLink, Card, CardHeader, DataTable, Notice, PageHeader, Td, Th, inputClass, statusTone } from "@/components/ui";
 import { dec, money, toMoneyString } from "@/lib/orders/money";
+import { invoicesEligibleForReceipt } from "@/lib/orders/receiptEligibility";
 import { orderMetrics, deliveryAvailability } from "@/lib/orders/metrics";
 import { orderProgress, SALES_ORDER_STATUS_LABELS } from "@/lib/orders/state";
 import { PURCHASE_ORDER_STATUS_LABELS, procurementPlan, purchaseOrdersForOrder } from "@/lib/orders/purchaseOrders";
@@ -94,6 +95,8 @@ export default async function SalesOrderPage({
   const closed = order.status === "CLOSED";
   const ownerApprovalMode = (await commercialWorkflowMode(order.organizationId)) === "OWNER_APPROVAL";
   const deliveryInvoices = new Map(invoices.filter((invoice) => invoice.deliveryId && invoice.status !== "VOID").map((invoice) => [invoice.deliveryId!, invoice]));
+
+  const receivableInvoices = invoicesEligibleForReceipt(invoices);
 
   return (
     <div className="space-y-5">
@@ -840,7 +843,7 @@ export default async function SalesOrderPage({
           </form>
         ) : null}
 
-        {invoices.some((invoice) => money(dec(invoice.total).minus(dec(invoice.amountPaid))).gt(0)) ? (
+        {receivableInvoices.length > 0 ? (
           <form action={recordPaymentAction} className="flex flex-wrap items-end gap-2 border-t border-line px-4 py-4">
             <input type="hidden" name="operationKey" value={randomUUID()} />
             <input type="hidden" name="salesOrderId" value={order.id} />
@@ -848,13 +851,11 @@ export default async function SalesOrderPage({
             <label className="block">
               <span className="mb-1 block text-[11px] text-muted">Invoice</span>
               <select name="invoiceId" className={inputClass}>
-                {invoices
-                  .filter((invoice) => money(dec(invoice.total).minus(dec(invoice.amountPaid))).gt(0))
-                  .map((invoice) => (
-                    <option key={invoice.id} value={invoice.id}>
-                      {invoice.invoiceNumber} · {invoice.currency} {toMoneyString(money(dec(invoice.total).minus(dec(invoice.amountPaid))))} open
-                    </option>
-                  ))}
+                {receivableInvoices.map((invoice) => (
+                  <option key={invoice.id} value={invoice.id}>
+                    {invoice.invoiceNumber} · {invoice.currency} {toMoneyString(money(dec(invoice.total).minus(dec(invoice.amountPaid))))} open
+                  </option>
+                ))}
               </select>
             </label>
             <label className="block">

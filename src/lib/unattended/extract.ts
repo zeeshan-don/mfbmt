@@ -808,9 +808,9 @@ export async function parseSupplierReply(input: {
   attachments?: Array<{ filename: string; buffer: Buffer }>;
   now: Date;
 }): Promise<SupplierReplyParsed> {
-  const inbound = await parseInboundBody({ plain: input.body, html: input.bodyHtml ?? null });
+  const inbound = await parseInboundBody({ plain: input.body, html: input.bodyHtml ?? null, authoredReplyOnly: true });
   const parts: SupplierReplyParsed[] = [];
-  const textParsed = parseSupplierReplyText(inbound.text || input.body, {
+  const textParsed = parseSupplierReplyText(inbound.text, {
     now: input.now,
     bodyTables: inbound.tables.length > 0 ? inbound.tables : undefined,
   });

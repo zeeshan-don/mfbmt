@@ -333,6 +333,11 @@ export async function recordSupplierBill(input: {
 }): Promise<{ ok: true; billId: string; billNumber: string; duplicate: boolean } | { ok: false; error: string }> {
   const amount = money(input.amount);
   if (amount.lte(0)) return { ok: false, error: "Bill amount must be positive." };
+  // A supplier bill is a payable, not a credit. Check before rounding
+  // so even a small negative tax amount is not silently recorded as zero.
+  const rawTaxAmount = dec(input.taxAmount);
+  if (rawTaxAmount.lt(0)) return { ok: false, error: "Supplier bill tax cannot be negative." };
+  const taxAmount = money(rawTaxAmount);
   const supplier = await db.supplier.findUnique({ where: { id: input.supplierId } });
   if (!supplier) return { ok: false, error: "Supplier not found." };
 
@@ -361,7 +366,6 @@ export async function recordSupplierBill(input: {
 
   const currency = (input.currency?.trim() || po?.currency || "AED").toUpperCase();
   if (po && po.currency !== currency) return { ok: false, error: `The purchase order is in ${po.currency}; the bill is in ${currency}.` };
-  const taxAmount = money(input.taxAmount ?? 0);
   const total = money(amount.plus(taxAmount));
   const idempotencyKey =
     input.idempotencyKey?.trim() ||

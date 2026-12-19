@@ -497,10 +497,10 @@ export async function sendQuotationById(quotationId: string, policyVersion: numb
     decision: { relatedId: quotation.id, correlationToken: token, version: quotation.version, attachmentSha256: attachmentHash, expectedHashPreview: hash, pdfPath: stored.storagePath, simulatedClock: sourcingNow().toISOString() },
     metadata: { quotationId: quotation.id, quoteNumber: quotation.quoteNumber, pdfPath: stored.storagePath, correlationToken: token },
   });
-  const dispatched = await dispatchPendingForEnquiry(quotation.enquiryId);
+  await dispatchPendingForEnquiry(quotation.enquiryId);
   const message = await db.sourcingMessage.findUnique({ where: { organizationId_operationKey: { organizationId: quotation.organizationId, operationKey } } });
   if (message?.status === "CANCELLED") return { ok: false, status: message.status, reason: message.error ?? "Approval is not valid for the current document." };
-  if (dispatched.uncertain > 0) return { ok: false, status: message?.status ?? "SENDING", reason: "Provider outcome is uncertain and requires reconciliation." };
+  if (message?.status === "UNCERTAIN") return { ok: false, status: message.status, reason: "Provider outcome is uncertain and requires reconciliation." };
   return { ok: message?.status === "SENT", status: message?.status ?? null, reason: message?.status === "SENT" ? undefined : message?.error ?? "Message was not sent." };
 }
 
@@ -613,10 +613,10 @@ export async function sendPurchaseOrderById(poId: string, policyVersion: number 
     decision: { relatedId: po.id, correlationToken: token, attachmentSha256: bufferHash(pdf.buffer), pdfPath: stored.storagePath, simulatedClock: sourcingNow().toISOString() },
     metadata: { purchaseOrderId: po.id, poNumber: po.poNumber, supplierId: po.supplierId, correlationToken: token },
   });
-  const dispatched = await dispatchPendingForEnquiry(scopedEnquiryId);
+  await dispatchPendingForEnquiry(scopedEnquiryId);
   const message = await db.sourcingMessage.findUnique({ where: { organizationId_operationKey: { organizationId: po.organizationId, operationKey } } });
   if (message?.status === "CANCELLED") return { ok: false, status: message.status, reason: message.error ?? "Approval is not valid for the current document." };
-  if (dispatched.uncertain > 0) return { ok: false, status: message?.status ?? "SENDING", reason: "Provider outcome is uncertain and requires reconciliation." };
+  if (message?.status === "UNCERTAIN") return { ok: false, status: message.status, reason: "Provider outcome is uncertain and requires reconciliation." };
   return { ok: message?.status === "SENT", status: message?.status ?? null, reason: message?.status === "SENT" ? undefined : message?.error ?? "Message was not sent." };
 }
 
@@ -705,10 +705,10 @@ export async function sendInvoiceById(invoiceId: string, policyVersion: number |
     decision: { relatedId: invoice.id, attachmentSha256: bufferHash(pdf.buffer), pdfPath: stored.storagePath, simulatedClock: sourcingNow().toISOString() },
     metadata: { invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, pdfPath: stored.storagePath },
   });
-  const dispatched = await dispatchPendingForEnquiry(scopedEnquiryId);
+  await dispatchPendingForEnquiry(scopedEnquiryId);
   const message = await db.sourcingMessage.findUnique({ where: { organizationId_operationKey: { organizationId: invoice.organizationId, operationKey } } });
   if (message?.status === "CANCELLED") return { ok: false, status: message.status, reason: message.error ?? "Approval is not valid for the current document." };
-  if (dispatched.uncertain > 0) return { ok: false, status: message?.status ?? "SENDING", reason: "Provider outcome is uncertain and requires reconciliation." };
+  if (message?.status === "UNCERTAIN") return { ok: false, status: message.status, reason: "Provider outcome is uncertain and requires reconciliation." };
   return { ok: message?.status === "SENT", status: message?.status ?? null, reason: message?.status === "SENT" ? undefined : message?.error ?? "Message was not sent." };
 }
 

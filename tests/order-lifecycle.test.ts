@@ -1280,11 +1280,35 @@ describe("Owner-controlled procurement and delivered invoice documents", () => {
       expect(await recordCustomerPayment({ amount: "1", customerId: fixture.customer.id,
         allocations: [{ invoiceId: invoice.id, amount: "1" }], ...actor })).toMatchObject({ ok: false, error: /approve and send/i });
 
+      const unrelatedOperation = "unrelated-rfq-" + fixture.suffix;
+      const unrelatedOutbound = await db.outboundMessage.create({ data: {
+        operationKey: unrelatedOperation,
+        kind: "SUPPLIER_RFQ",
+        channel: "EMAIL",
+        recipient: "supplier-reconciliation@example.test",
+        body: "Recording fixture",
+        status: "SENDING",
+        attempts: 1,
+        leaseExpiresAt: new Date(Date.now() - 60_000),
+      } });
+      const unrelated = await db.sourcingMessage.create({ data: {
+        enquiryId: fixture.enquiry.id,
+        operationKey: unrelatedOperation,
+        kind: "RFQ_INITIAL",
+        recipient: unrelatedOutbound.recipient,
+        status: "SENDING",
+        outboundMessageId: unrelatedOutbound.id,
+      } });
+
       // Approve without sending, then explicitly use the same owner send command.
       expect(await decideApproval({ approvalId: approval.id, decision: "APPROVED", ...actor })).toMatchObject({ ok: true });
       expect(getRecordedTransportMessages()).toHaveLength(sentBeforeInvoice);
       const sent = await approveAndSendApproval({ approvalId: approval.id, ...actor });
       expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true, messageStatus: "SENT" });
+      await expect(db.sourcingMessage.findUnique({ where: { id: unrelated.id } }))
+        .resolves.toMatchObject({ status: "UNCERTAIN" });
+      await expect(db.outboundMessage.findUnique({ where: { id: unrelatedOutbound.id } }))
+        .resolves.toMatchObject({ status: "UNKNOWN", attempts: 1 });
       const [recording] = getRecordedTransportMessages().slice(sentBeforeInvoice);
       expect(recording).toMatchObject({ from: sales, to: buyer, mailboxRole: "SALES", kind: "CUSTOMER_INVOICE" });
       expect(recording.attachments).toHaveLength(1);
