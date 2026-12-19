@@ -1,3 +1,4 @@
+import { EMAIL_COUNT_PROMPT, normalizeEmailCount } from "../intake/emailCountEvidence";
 import {
   AIExtractionEnvelopeSchema,
   parseExtractedItemRow,
@@ -1155,7 +1156,7 @@ export type ExtractionOutput = {
 };
 
 /** Bump when the prompt or the deterministic filters change. */
-export const EXTRACTION_PROMPT_VERSION = "2026-12-11.spec-checklist.1";
+export const EXTRACTION_PROMPT_VERSION = "2026-12-19.email-count.1";
 const VISION_PAGE_CONCURRENCY = 3;
 
 /**
@@ -1778,6 +1779,7 @@ export async function extractEnquiry(
       "Before you return, count the product rows you found and verify the items array has exactly that many entries; if any are missing, add them. " +
       "First segment the content semantically. Then return products only where the text provides evidence of an actual requested item. " +
       secondPassNote +
+      (options.strictUnits && !input.correspondenceOnly && documents.length === 0 ? EMAIL_COUNT_PROMPT : "") +
       "Return JSON only matching this shape: {\"isRfq\":boolean,\"classification\":\"RFQ\"|\"AVAILABILITY\"|\"FOLLOW_UP\"|\"SUPPLIER\"|\"BUSINESS_OTHER\"|\"PERSONAL\"|\"UNCLEAR\",\"classificationConfidence\":0..1,\"classificationReason\":string," +
       "\"customerName\":string|null,\"customerPhone\":string|null,\"customerEmail\":string|null,\"deliveryLocation\":string|null,\"deliveryDate\":string|null,\"responseDeadline\":string|null,\"responseDeadlineEvidence\":{\"field\":string,\"value\":string,\"sourceRef\":string,\"quote\":string}|null,\"currency\":string|null," +
       "\"customerContext\":{\"greeting\":string|null,\"urgency\":string|null,\"requestedDeliveryTimeframe\":string|null,\"deliveryLocation\":string|null,\"instructions\":string[],\"commercialRequirements\":string[],\"certifications\":string[],\"notes\":string[]}," +
@@ -1854,7 +1856,9 @@ export async function extractEnquiry(
   const parsedRows = parseModelItems(ai.data.items ?? []);
   const customerContext = mergeCustomerContext(ai.data.customerContext, deterministicContext);
   const sanitizedItems = sanitizeAiItems(parsedRows.items, customerContext);
-  const aiItems = expandCombinedFasteners(withEvidence(dedupeExtractedItems(finalizeItems(sanitizedItems, options))));
+  const groundedItems = options.strictUnits && !input.correspondenceOnly && documents.length === 0
+    ? sanitizedItems.map((item) => normalizeEmailCount(item, input.text)) : sanitizedItems;
+  const aiItems = expandCombinedFasteners(withEvidence(dedupeExtractedItems(finalizeItems(groundedItems, options))));
   // Safety net: the deterministic parser may have found rows the model dropped.
   // Append any rule-parsed item that is not already represented, so a missed
   // row still reaches the enquiry instead of disappearing silently.

@@ -10,6 +10,7 @@ import type { ProcessDocumentPackageResult } from "../intake/documentPackage";
 import { classifyProcurementPacket, correspondenceExtraction, extractProcurementRows, hasExplicitMessageDemand, type PacketItem } from "../intake/procurementPacket";
 import { activeProcurementLines, procurementReadiness, procurementSummary } from "./procurementReadiness";
 import { governExtraction } from "../intake/extractionGovernor";
+import { emailCountProof } from "../intake/emailCountEvidence";
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { readDemandTable } from "../intake/procurementTable";
 import { procurementUnit } from "../catalog/procurementUnits";
@@ -789,6 +790,54 @@ export async function extractEnquiryById(
       const alternateRef = oldLocator?.sheet ? `${oldLocator.filename} · ${oldLocator.sheet} row ${oldLocator.rowNumber}` : null;
       const historical = !sourceRow || !ref ? [] : existing.filter((line) => !line.retiredAt && !line.sourceKey &&
         (line.sourceRef === ref || (alternateRef && line.sourceRef === alternateRef)));
+      // A unit change alters the legacy key. Recover only an otherwise exact,
+      // skipped single-line email, keeping its row ID and all other specs.
+      const proof = !sourceRow && extraction.source === "ai" && directMessage && bodyTables.length === 0 &&
+        extraction.items.length === 1 && sourceMessage && item.unit === "pcs" &&
+        !item.rowReview?.flags.length && !packet.issues.length ? emailCountProof(item, email.body) : null;
+      const oldKey = proof ? JSON.stringify(["legacy", item.sourceRef, itemDedupeKey({ ...item, unit: null })]) : null;
+      const skipped = oldKey ? byKey.get(oldKey) : undefined;
+      if (!byKey.has(key) && skipped && proof) {
+        retained.add(skipped.id);
+        const oldReading = parseJson<{ messageId?: string; rowReview?: { flags?: string[] } }>(skipped.extractedJson ?? "{}", {});
+        const missing = parseJson<string[]>(skipped.missingFields, []);
+        if (existing.length !== 1 || skipped.unit != null || skipped.sourceRef !== "Email body" ||
+          oldReading.messageId !== sourceMessage?.id || oldReading.rowReview?.flags?.length ||
+          skipped.retiredAt || skipped.specSource !== "EXTRACTED" || skipped.specConfirmedAt || skipped.approvedOfferId ||
+          skipped.quantityFromStock > 0 || skipped.reviewStatus !== "NEEDS_CLARIFICATION" ||
+          missing.length !== 1 || !/^unit$/i.test(missing[0]!)) continue;
+
+        const jobKey = "sourcing-enquiry:" + enquiry.id + ":" + sha256(skipped.id).slice(0, 12);
+        const [discovery, busy, threads, supplierQuotes, customerQuotes, orders, offers, demand] = await Promise.all([
+          tx.sourcingDiscoveryLine.findUnique({ where: { enquiryId_enquiryItemId: { enquiryId: enquiry.id, enquiryItemId: skipped.id } } }),
+          tx.backgroundJob.count({ where: { idempotencyKey: jobKey, status: { in: ["QUEUED", "PROCESSING"] } } }),
+          tx.supplierThread.count({ where: { enquiryId: enquiry.id } }),
+          tx.supplierQuote.count({ where: { enquiryId: enquiry.id } }),
+          tx.customerQuotation.count({ where: { enquiryId: enquiry.id } }),
+          tx.salesOrder.count({ where: { enquiryId: enquiry.id } }),
+          tx.supplierOffer.count({ where: { enquiryItemId: skipped.id } }),
+          tx.sourcingDemand.count({ where: { enquiryItemId: skipped.id } }),
+        ]);
+        const skipReason = parseJson<{ reason?: string }>(discovery?.resultJson ?? "{}", {}).reason;
+        if (busy || threads || supplierQuotes || customerQuotes || orders || offers || demand ||
+          discovery?.status !== "SKIPPED" || !/^Line requires clarification before outreach: unit\.$/i.test(skipReason ?? "")) continue;
+
+        const repaired = await tx.enquiryItem.update({
+          where: { id: skipped.id },
+          data: {
+            sourceKey: key, unit: "pcs", missingFields: "[]", clarificationQuestion: null, reviewStatus: "PENDING",
+            inventoryStatus: "UNCHECKED", inventoryCheckedAt: null, matchedProductId: null, stockMatchStatus: null,
+            extractedJson: stringifyJson({ ...oldReading, unit: "pcs", missingFields: [], clarificationQuestion: null, emailCountUnitCorrection: proof }),
+          },
+        });
+        await tx.auditLog.create({ data: {
+          action: "enquiry_item.email_count_unit_verified", actorLabel: "ai", entityType: "EnquiryItem",
+          entityId: repaired.id, metaJson: stringifyJson({ before: null, after: "pcs", messageId: sourceMessage?.id, evidence: proof }),
+        } });
+        byKey.set(key, repaired);
+        createdIds.push(repaired.id);
+        continue;
+      }
       const prior = byKey.get(key) ?? (historical.length === 1 ? historical[0] : undefined);
       const reviewed = prior && (prior.specSource !== "EXTRACTED" || prior.specConfirmedAt != null || prior.reviewStatus === "CONFIRMED" || prior.approvedOfferId != null);
       if (prior) retained.add(prior.id);
@@ -1145,7 +1194,11 @@ export async function extractEnquiryById(
     await enqueueJob({
       type: JOB_TYPES.SOURCING_ENQUIRY,
       payload: { enquiryId: enquiry.id },
-      idempotencyKey: `sourcing-enquiry:${enquiry.id}:${lineKey}`,
+      // The original unit-blocked job already completed. The persisted marker
+      // keeps this second attempt idempotent even if extraction retries.
+      idempotencyKey: "sourcing-enquiry:" + enquiry.id + ":" + lineKey +
+        (items.length === 1 && parseJson<{ emailCountUnitCorrection?: unknown }>(items[0]?.extractedJson ?? "{}", {}).emailCountUnitCorrection
+          ? ":verified-count-unit:v1" : ""),
       maxAttempts: 3,
     });
   }
