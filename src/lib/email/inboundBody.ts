@@ -1,4 +1,4 @@
-import { currentMessageScope } from "../ai/currentMessageIntent";
+import { currentMessageScope, isOrdinaryEmailHistoryDivider } from "../ai/currentMessageIntent";
 import { extractHtml, type ExtractedTable } from "../intake/documents-core";
 
 export type InboundBody = {
@@ -16,7 +16,7 @@ function splitReplyText(text: string): { authored: string; hasHistory: boolean }
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const cut = lines.findIndex((raw, index) => {
     const line = raw.trim();
-    if (/^(?:>|_{5,}$|(?:-+\s*)?(?:Original Message|Forwarded message)\s*(?:-+|:)?$)/i.test(line)) return true;
+    if (isOrdinaryEmailHistoryDivider(line) || /^(?:>|_{5,}$)/i.test(line)) return true;
     if (/^On\s+/i.test(line)) {
       // Mobile clients sometimes wrap "On [date], [sender] wrote:".
       for (let size = 1; size <= 3; size++) {

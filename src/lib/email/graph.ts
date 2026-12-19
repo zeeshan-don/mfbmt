@@ -148,7 +148,7 @@ function attachmentSize(attachment: GraphAttachmentRecord): number {
 
 const MAX_BODY_SCAN = 2 * 1024 * 1024;
 
-function normalizedContentId(raw: unknown): string | null {
+export function normalizedContentId(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const id = raw.trim().replace(/^<([^<>]+)>$/, "$1");
   return id.length > 0 && id.length <= 255 && !/[\s<>\u0000-\u001f\u007f]/.test(id) ? id : null;
@@ -157,8 +157,9 @@ function normalizedContentId(raw: unknown): string | null {
 const BODY_TOKENS = /<!--[\s\S]*?(?:-->|$)|<(script|style|textarea|template)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|<([a-z][\w:-]*)\b((?:[^"'<>]|"[^"]*"|'[^']*')*)>/gi;
 const QUOTED_CONTAINER = /^(?:gmail_quote|gmail_quote_container|gmail_attr|yahoo_quoted|protonmail_quote|(?:x_)*divrplyfwdmsg|(?:x_)*outlookmessageheader|moz-cite-prefix|appleoriginalcontents)$/i;
 
-/** Only actual CID image sources in the authored message trigger Graph reads. */
-export function graphInlineImageReferences(html: string): { contentIds: string[]; limited: boolean; malformed: boolean } {
+/** Only authored CID image sources trigger Graph reads by default. Gmail can
+ * request a second scan of all sources to prove a named MIME part is quoted-only. */
+export function graphInlineImageReferences(html: string, options: { includeQuoted?: boolean } = {}): { contentIds: string[]; limited: boolean; malformed: boolean } {
   const ids = new Set<string>();
   const scan = html.slice(0, MAX_BODY_SCAN);
   let malformed = false;
@@ -166,9 +167,9 @@ export function graphInlineImageReferences(html: string): { contentIds: string[]
     const tag = token[2]?.toLowerCase();
     if (!tag) continue;
     const attributes = [...token[3].matchAll(/(?:^|\s)([^\s="'<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)];
-    if (tag === "blockquote" || attributes.some((attr) =>
+    if (!options.includeQuoted && (tag === "blockquote" || attributes.some((attr) =>
       /^(?:class|id)$/i.test(attr[1]) &&
-      (attr[2] ?? attr[3] ?? attr[4] ?? "").split(/\s+/).some((value) => QUOTED_CONTAINER.test(value)))) break;
+      (attr[2] ?? attr[3] ?? attr[4] ?? "").split(/\s+/).some((value) => QUOTED_CONTAINER.test(value))))) break;
     if (tag !== "img") continue;
     const source = attributes.find((attr) => attr[1].toLowerCase() === "src");
     const encoded = source?.[2] ?? source?.[3] ?? source?.[4] ?? "";

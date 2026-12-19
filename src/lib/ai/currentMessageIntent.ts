@@ -1,5 +1,11 @@
 import type { ClassificationResult } from "../validation/extraction";
 
+/** Recognize standalone mail-client dividers, never a phrase inside current prose. */
+export function isOrdinaryEmailHistoryDivider(line:string): boolean {
+  return /^\s*(?:[-_]{2,}\s*)?(?:original message|forwarded message|begin forwarded message)\s*:?\s*(?:[-_]{2,})?\s*$/i.test(line) ||
+    /^\s*[-_]{2,}\s*forwarded\s*[-_]{2,}\s*$/i.test(line);
+}
+
 /** Return the sender's current turn, not someone else's quoted speech. */
 export function currentMessageScope(text: string, subject: string | null | undefined, channel: string) {
   if (channel !== "EMAIL") return { body: text, subject: subject ?? "", hasHistory: false, authoredLineCount: text.split(/\r?\n/).length };
@@ -14,7 +20,7 @@ export function currentMessageScope(text: string, subject: string | null | undef
       /^\s*(?:subject|objet|to)\s*:\s*\S/im.test(below);
     const wrappedReply = /^\s*on\s+\S/i.test(line) && /\bwrote\s*:\s*$/i.test([line, ...lines.slice(index+1,index+3)].join(" ").trim()) &&
       /^\s*>/m.test(below);
-    if (/^\s*(?:>|[-_]{2,}\s*(?:(?:original|forwarded)\s+message|forwarded)\b|begin forwarded message:|on .+\bwrote\s*:)\s*/i.test(line) ||
+    if (isOrdinaryEmailHistoryDivider(line) || /^\s*(?:>|on .+\bwrote\s*:)\s*/i.test(line) ||
         outlook || wrappedReply) {
       hasHistory = true;
       break;

@@ -15,7 +15,7 @@ import { ingestSupplierReply } from "../workflow/supplierReply";
 import { ingestCustomerAcceptanceReply } from "../orders/customerAcceptance";
 import { ingestCustomerCounterofferReply } from "../orders/customerCounteroffer";
 import { withMutex } from "../concurrency/mutex";
-import { downloadGraphAttachments, graphErrorDetail, graphFetch, graphInlineImageReferences, graphMailboxProfile } from "./graph";
+import { downloadGraphAttachments, graphErrorDetail, graphFetch, graphInlineImageReferences, graphMailboxProfile, normalizedContentId } from "./graph";
 import { enqueueJob } from "../workflow/jobs";
 import { db } from "../db";
 import { captureProcurementEmail } from "../procurement/emailCapture";
@@ -146,17 +146,33 @@ function header(part: GmailPart, name: string): string | null {
   return part.headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? null;
 }
 
+type GmailAttachment = { filename: string; attachmentId?: string; data?: string; inlineContentId: string | null; explicitInline:boolean };
+const MAX_GMAIL_ATTACHMENTS = 10;
+
 function collectParts(
   part: GmailPart,
-  acc: { plain: string; html: string; attachments: Array<{ filename: string; attachmentId: string }> },
+  acc: { plain: string; html: string; attachments: GmailAttachment[] },
 ) {
-  if (part.mimeType === "text/plain" && part.body?.data) {
-    acc.plain += decodeBase64Url(part.body.data).toString("utf8");
-  } else if (part.mimeType === "text/html" && part.body?.data) {
-    acc.html += decodeBase64Url(part.body.data).toString("utf8");
+  const mime = part.mimeType?.toLowerCase() ?? "";
+  const disposition = header(part, "Content-Disposition") ?? "";
+  const contentId = normalizedContentId(header(part, "Content-ID"));
+  // A named file is not a multipart plain-text alternative. Keep genuine
+  // attachments separately even when Gmail supplies their bytes inline.
+  if (part.filename || /^attachment(?:;|$)/i.test(disposition.trim()) ||
+      (mime.startsWith("image/") && contentId) || mime === "message/rfc822") {
+    const imageFormat = /^(?:png|jpeg|gif|webp|bmp|tiff)$/.test(mime.slice(6)) ? mime.slice(6) : "bin";
+    const inlineContentId = mime.startsWith("image/") && !/^attachment(?:;|$)/i.test(disposition.trim()) ? contentId : null;
+    acc.attachments.push({
+      filename: part.filename || (inlineContentId ? "inline-image-" + (acc.attachments.length + 1) + "." + imageFormat : "attachment.bin"),
+      attachmentId:part.body?.attachmentId, data:part.body?.data, inlineContentId,
+      explicitInline:/^inline\s*(?:;|$)/i.test(disposition.trim()),
+    });
+    return;
   }
-  if (part.filename && part.body?.attachmentId) {
-    acc.attachments.push({ filename: part.filename, attachmentId: part.body.attachmentId });
+  if (mime === "text/plain" && part.body?.data) {
+    acc.plain += decodeBase64Url(part.body.data).toString("utf8");
+  } else if (mime === "text/html" && part.body?.data) {
+    acc.html += decodeBase64Url(part.body.data).toString("utf8");
   }
   for (const child of part.parts ?? []) collectParts(child, acc);
 }
@@ -478,7 +494,7 @@ async function gmailMessage(
   const messageId = header(payload, "Message-ID") ?? `gmail-${message.id}`;
   const inReplyTo = header(payload, "In-Reply-To");
   const references = header(payload, "References");
-  const acc = { plain: "", html: "", attachments: [] as Array<{ filename: string; attachmentId: string }> };
+  const acc = { plain: "", html: "", attachments: [] as GmailAttachment[] };
   collectParts(payload, acc);
   if (mailboxContext && subject === MAILBOX_CHECK_SUBJECT && await isOwnMailboxDeliveryCheck({
     mailbox: mailboxContext, provider: "gmail", from: singleMailboxCheckAddress(rawFrom),
@@ -489,10 +505,32 @@ async function gmailMessage(
 
   const attachmentFailures: string[] = [];
   const attachments: Array<{ filename: string; buffer: Buffer }> = [];
-  for (const attachment of acc.attachments.slice(0, 10)) {
+  const authoredInline = graphInlineImageReferences(acc.html);
+  const allInline = graphInlineImageReferences(acc.html,{includeQuoted:true});
+  const currentIds=new Set(authoredInline.contentIds), allIds=new Set(allInline.contentIds);
+  if(authoredInline.limited||authoredInline.malformed) attachmentFailures.push("Not every current inline image reference in the email could be checked.");
+  const proofComplete=!authoredInline.limited&&!authoredInline.malformed&&!allInline.limited&&!allInline.malformed;
+  const onlyQuoted=(part:GmailAttachment)=>Boolean(proofComplete&&part.inlineContentId&&
+    allIds.has(part.inlineContentId)&&!currentIds.has(part.inlineContentId));
+  const retained=acc.attachments.filter(part=>!(part.explicitInline&&onlyQuoted(part)));
+  if(retained.some(onlyQuoted)) attachmentFailures.push("An image appears only in quoted text but its attachment role is unclear.");
+  if(!proofComplete && retained.some(part=>part.inlineContentId && !currentIds.has(part.inlineContentId)))
+    attachmentFailures.push("The email's inline images could not be fully assigned to current or quoted content.");
+  const presentIds=new Set(retained.map(part=>part.inlineContentId));
+  if(authoredInline.contentIds.some(id=>!presentIds.has(id))) attachmentFailures.push("A current inline image referenced by the email was not supplied.");
+  if(retained.length>MAX_GMAIL_ATTACHMENTS) attachmentFailures.push("The email has more attachments than can be read safely in one intake.");
+  for (const attachment of retained.slice(0, MAX_GMAIL_ATTACHMENTS)) {
+    if(attachment.data){
+      attachments.push({filename:attachment.filename,buffer:decodeBase64Url(attachment.data)});
+      continue;
+    }
+    if(!attachment.attachmentId){
+      attachmentFailures.push("The mail provider did not supply one of the retained attachments.");
+      continue;
+    }
     const att = await fetch(
-      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${message.id}/attachments/${attachment.attachmentId}`,
-      { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" },
+      "https://gmail.googleapis.com/gmail/v1/users/me/messages/"+encodeURIComponent(message.id)+"/attachments/"+encodeURIComponent(attachment.attachmentId),
+      { headers: { Authorization: "Bearer "+token }, cache: "no-store" },
     );
     if (!att.ok) {
       attachmentFailures.push(`${attachment.filename}: download failed (HTTP ${att.status}).`);
@@ -500,7 +538,7 @@ async function gmailMessage(
     }
     const payloadJson = (await att.json()) as { data?: string };
     if (!payloadJson.data) {
-      attachmentFailures.push(`${attachment.filename}: Meta returned no content.`);
+      attachmentFailures.push(`${attachment.filename}: Gmail returned no content.`);
       continue;
     }
     attachments.push({ filename: attachment.filename, buffer: decodeBase64Url(payloadJson.data) });
@@ -628,11 +666,14 @@ async function gmailMessage(
     from,
     fromName: parseEmailDisplayName(rawFrom),
     subject,
-    body: plainBody,
-    bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
+    // Only genuine MIME text/plain is an alternate. An HTML-only message
+    // must be normalized by the same parser that proves its authored scope.
+    body: acc.plain.trim(),
+    bodyHtml: acc.html || null,
     receivedAt,
     conversationExternalId: message.threadId ?? null,
     attachments: accepted,
+    attachmentFetchIncomplete: attachmentFailures.length>0,
     headers: gmailHeaders,
   });
 
@@ -1072,8 +1113,10 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     from,
     fromName: message.from?.emailAddress?.name ?? null,
     subject: message.subject ?? null,
-    body: bodyTextValue,
-    bodyHtml: isHtml ? (message.body?.content ?? "").slice(0, 2 * 1024 * 1024) : null,
+    // Graph returns one body representation; its generic display flattening
+    // is not an independent text/plain alternative for current-source proof.
+    body: isHtml ? "" : bodyTextValue,
+    bodyHtml: isHtml ? (message.body?.content ?? "") : null,
     receivedAt,
     conversationExternalId: message.conversationId ?? null,
     attachments: accepted,
