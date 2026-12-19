@@ -1,4 +1,7 @@
 import type { Prisma } from "@prisma/client";
+import { proveAmendedPrice } from "./company-amendment-price-proof";
+import type { SupplierReplyRow } from "./extract";
+import { procurementUnit } from "../catalog/procurementUnits";
 import { getMailboxConnection, isSplitMailboxMode } from "../email/mailboxes";
 import { db } from "../db";
 import { parseJson } from "../json";
@@ -16,16 +19,19 @@ export async function companyQuantityOfferFence(enquiryId: string, client: Prism
   const linked = await client.sourcingBatch.findMany({ where: { lines: { some: { allocations: { some: { enquiryId } } } } }, select: { id: true } });
   if (!linked.length) return complete();
   const messages = await client.sourcingMessage.findMany({ where: { batchId: { in: linked.map(b => b.id) }, kind: "RFQ_AMENDMENT", status: "SENT" },
-    select: { batchId: true, sentAt: true, decisionJson: true, outboundMessageId: true, operationKey: true, providerMessageId: true, recipient: true } });
+    select: { id: true, batchId: true, sentAt: true, decisionJson: true, outboundMessageId: true, operationKey: true, providerMessageId: true, recipient: true } });
   if (!messages.length) return complete();
   const batches = await client.sourcingBatch.findMany({ where: { id: { in: messages.flatMap(m => m.batchId ? [m.batchId] : []) } },
-    select: { id: true, supplierId: true, correlationToken: true, lines: { select: { id: true, allocations: {
+    select: { id: true, supplierId: true, correlationToken: true, lines: { select: { id: true, lineNo: true, lineRef: true, allocations: {
       select: { id: true, enquiryId: true, enquiryItemId: true, demandId: true, createdAt: true },
     } } } } });
   const receipts = await client.outboundMessage.findMany({ where: { id: { in: messages.flatMap(m => m.outboundMessageId ? [m.outboundMessageId] : []) }, status: "SENT" },
     select: { id: true, sentAt: true, operationKey: true, providerMessageId: true, recipient: true } });
   const ledgerById = new Map(receipts.map(r => [r.id, r]));
-  const cutoffs = new Map<string, { lineId: string; time: number; supplierId: string; token: string }>();
+  const rfcIds = messages.flatMap(m => m.providerMessageId && /^<[^\s<>@]+@[^\s<>@]+>$/.test(m.providerMessageId) ? [m.providerMessageId] : []);
+  const rfcUses = rfcIds.length ? await client.sourcingMessage.findMany({ where: { status: "SENT", batchId: { in: linked.map(b => b.id) },
+    kind: { in: ["RFQ_INITIAL","RFQ_AMENDMENT"] }, providerMessageId: { in: rfcIds } }, select: { providerMessageId:true } }) : [];
+  const cutoffs = new Map<string, { amendmentId: string; lineId: string; lineNo: number; lineRef: string; rfc: string | null; quantity: number; unit: string; time: number; supplierId: string; token: string }>();
   const amendedSupplierItems = new Set<string>();
   const key = (first: string, second: string) => JSON.stringify([first, second]);
   const byId = new Map(batches.map(b => [b.id, b]));
@@ -65,17 +71,22 @@ export async function companyQuantityOfferFence(enquiryId: string, client: Prism
       const k = key(batch.id, a.enquiryItemId);
       const old = cutoffs.get(k);
       if (old && old.lineId !== a.lineId) return blocked();
-      if (!old || old.time < msg.sentAt.getTime()) cutoffs.set(k, { lineId: a.lineId, time: msg.sentAt.getTime(), supplierId: batch.supplierId, token: batch.correlationToken });
+      const line = frozen.find(l => l.id === a.lineId);
+      const unit = typeof line?.unit === "string" ? procurementUnit(line.unit) : null;
+      if (!unit || (old?.time === msg.sentAt.getTime() && old.amendmentId !== msg.id)) return blocked();
+      const supplierLine = batch.lines.find(l => l.id === a.lineId)!;
+      const rfc = msg.providerMessageId && rfcUses.filter(r => r.providerMessageId === msg.providerMessageId).length === 1 ? msg.providerMessageId : null;
+      if (!old || old.time < msg.sentAt.getTime()) cutoffs.set(k, { amendmentId: msg.id, lineNo: supplierLine.lineNo, lineRef:supplierLine.lineRef, rfc, quantity: line.quantity, unit, lineId: a.lineId, time: msg.sentAt.getTime(), supplierId: batch.supplierId, token: batch.correlationToken });
       amendedSupplierItems.add(key(batch.supplierId, a.enquiryItemId));
     }
   }
   if (!cutoffs.size) return complete();
   const offers = await client.sourcingOfferVersion.findMany({ where: { enquiryId },
-    select: { id: true, batchId: true, batchLineId: true, enquiryItemId: true, supplierId: true, evidenceJson: true, sourceReplyId: true } });
+    select: { id: true, batchId: true, batchLineId: true, enquiryItemId: true, supplierId: true, unitPrice:true, evidenceJson: true, sourceReplyId: true } });
   const split = await isSplitMailboxMode();
   const mailbox = split ? await getMailboxConnection("PROCUREMENT") : null;
   const replies = await client.supplierEmailReply.findMany({ where: { matchingStatus: "MATCHED", id: { in: offers.flatMap(o => o.sourceReplyId ? [o.sourceReplyId] : []) } },
-    select: { id: true, receivedAt: true, supplierId: true, correlationJson: true, externalMessageId: true, provider: true, mailboxRole: true, mailboxAddress: true } });
+    select: { id: true, receivedAt: true, supplierId: true, correlationJson: true, externalMessageId: true, provider: true, mailboxRole: true, mailboxAddress: true, inReplyTo:true, extractedJson:true } });
   const sources = new Map(replies.map(r => [r.id, r]));
   for (const offer of offers) {
     if (!offer.batchId) {
@@ -87,7 +98,15 @@ export async function companyQuantityOfferFence(enquiryId: string, client: Prism
     const reply = offer.sourceReplyId && sources.get(offer.sourceReplyId);
     const corr = reply && parseJson<Record<string, unknown>>(reply.correlationJson, {});
     const evidence = parseJson<Record<string, unknown>>(offer.evidenceJson, {});
-    if (!reply || !corr || typeof corr.providerReceivedAt !== "string" || corr.providerReceivedAt !== reply.receivedAt.toISOString() ||
+    const proof = evidence.amendmentPriceProof as Record<string,unknown> | null;
+    const rawRows = reply && parseJson<{rows?: SupplierReplyRow[]}>(reply.extractedJson, {}).rows;
+    const rows = Array.isArray(rawRows) ? rawRows.filter(r => r && r.sourceRef === evidence.sourceRef) : [];
+    const reconstructed = reply && corr && rows.length === 1 && rows[0].unitPrice === Number(offer.unitPrice) && proveAmendedPrice(
+      { id:cutoff.amendmentId, quantity:cutoff.quantity, unit:cutoff.unit, sentAt:cutoff.time, rfc:cutoff.rfc }, rows[0], cutoff,
+      reply.receivedAt, corr.providerReceivedAt, reply.inReplyTo);
+    if (!reconstructed || !proof || proof.kind !== reconstructed.kind || proof.amendmentId !== cutoff.amendmentId || proof.quantity !== cutoff.quantity || proof.unit !== cutoff.unit ||
+        proof.sourceRef !== evidence.sourceRef || !["QUOTED_QUANTITY","EXACT_REPLY_TO"].includes(String(proof.kind)) ||
+        !reply || !corr || typeof corr.providerReceivedAt !== "string" || corr.providerReceivedAt !== reply.receivedAt.toISOString() ||
         (split && (!mailbox || mailbox.status !== "CONNECTED" || reply.provider !== mailbox.provider || reply.mailboxRole !== "PROCUREMENT" ||
           reply.mailboxAddress?.trim().toLowerCase() !== mailbox.address.trim().toLowerCase())) || corr.senderVerified !== true || corr.batchId !== offer.batchId || corr.correlationToken !== cutoff.token ||
         reply.supplierId !== cutoff.supplierId || offer.supplierId !== cutoff.supplierId || cutoff.lineId !== offer.batchLineId ||

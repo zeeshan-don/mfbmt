@@ -10,6 +10,7 @@ import { parseSupplierReply, type SupplierReplyRow } from "./extract";
 import { recordOfferPriceHistory } from "./priceMemory";
 import { supervise, checkEvidenceCompleteness } from "../supervisor";
 import { descriptionMatches } from "./discovery";
+import { inboundAmendmentRequirements, proveAmendedPrice, type AmendmentPriceProof } from "./company-amendment-price-proof";
 import { canonicalKeyForItem } from "../sourcing/consolidation";
 
 export type BatchReplyInput = {
@@ -409,9 +410,24 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
   });
   const staleLineIds = new Set(stale.map((entry) => entry.batchLineId));
   const staleLineNumbers: number[] = [];
+  const revision = await inboundAmendmentRequirements(batch.id);
+  const replyBinding = parseJson<Record<string,unknown>>(legacyReply.correlationJson, {});
+  const storedNative = legacyReply.matchingStatus === "MATCHED" && legacyReply.supplierId === supplier.id &&
+    replyBinding.senderVerified === true && replyBinding.batchId === batch.id && replyBinding.correlationToken === batch.correlationToken
+    ? replyBinding.providerReceivedAt : null;
+  const unprovenAmendmentLines: number[] = [];
 
   for (const line of batch.lines) {
     const rows = rowsByLine.get(line.lineNo) ?? [];
+    let amendmentPriceProof: AmendmentPriceProof | null = null;
+    if (revision.unknown || revision.byLine.has(line.id)) {
+      amendmentPriceProof = rows.length === 1 && !revision.unknown ? proveAmendedPrice(revision.byLine.get(line.id), rows[0], line,
+        legacyReply.receivedAt, storedNative, legacyReply.inReplyTo, true) : null;
+      if (!amendmentPriceProof) {
+        if (rows.length || parsed.replaceAll) unprovenAmendmentLines.push(line.lineNo);
+        continue; // Never replace a proven revised offer (even with an unscoped decline or empty replacement).
+      }
+    }
     if (staleLineIds.has(line.id)) {
       if (rows.length > 0 || parsed.replaceAll) staleLineNumbers.push(line.lineNo);
       continue;
@@ -493,6 +509,7 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
           demand: demandById.get(entry.allocation.demandId),
           row,
           responseStatus: "DECLINED",
+          amendmentPriceProof,
           reason: row.notes ?? "Supplier declined this line.",
           supersede: true,
           parsedValidity: parsed.validityDate,
@@ -552,6 +569,7 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
         demand: demandById.get(entry.allocation.demandId),
         row,
         responseStatus: "QUOTED",
+        amendmentPriceProof,
         reason: null,
         supersede: true,
         parsedValidity: parsed.validityDate,
@@ -594,7 +612,7 @@ export async function ingestBatchSupplierReply(input: BatchReplyInput & {
     unresolvedLines,
     ambiguousReasons,
     ignoredRows,
-    staleLineNumbers,
+    staleLineNumbers, unprovenAmendmentLines,
     completedAt: sourcingNow().toISOString(),
   };
   await db.sourcingMessage.update({ where: { id: inboundMessage.id }, data: { decisionJson: stringifyJson(decisionJson) } });
@@ -675,6 +693,7 @@ async function createBatchOfferVersion(args: {
   responseStatus: "QUOTED" | "DECLINED" | "NO_BID" | "UNRESOLVED";
   reason: string | null;
   supersede: boolean;
+  amendmentPriceProof?: AmendmentPriceProof | null;
   parsedValidity: string | null;
   parsedCurrency: string | null;
   legacyReplyId: string;
@@ -708,12 +727,6 @@ async function createBatchOfferVersion(args: {
     orderBy: { version: "desc" },
   });
   const nextVersion = (prior[0]?.version ?? 0) + 1;
-  if (args.supersede && responseStatus !== "UNRESOLVED") {
-    await db.sourcingOfferVersion.updateMany({
-      where: { batchId: args.batch.id, batchLineId: entry.line.id, enquiryItemId: item.id, status: "VALID" },
-      data: { status: "SUPERSEDED" },
-    });
-  }
   const match = row
     ? evaluateRow(item, row, args.equivalences)
     : { status: "UNKNOWN", eligible: false, reason: args.reason ?? "No response for this line." };
@@ -751,6 +764,14 @@ async function createBatchOfferVersion(args: {
       exclusionReason = "Delivery lead time is not stated.";
     }
   }
+  // A revised row that cannot be used commercially must not evict the prior proven price.
+  const preserveRevised = Boolean(args.amendmentPriceProof && responseStatus === "QUOTED" && !eligible);
+  if (args.supersede && responseStatus !== "UNRESOLVED" && !preserveRevised) {
+    await db.sourcingOfferVersion.updateMany({
+      where: { batchId: args.batch.id, batchLineId: entry.line.id, enquiryItemId: item.id, status: "VALID" },
+      data: { status: "SUPERSEDED" },
+    });
+  }
   const version = await db.sourcingOfferVersion.create({
     data: {
       enquiryId: demand?.enquiryId ?? entry.allocation.enquiryId,
@@ -759,7 +780,7 @@ async function createBatchOfferVersion(args: {
       supplierId: args.batch.supplierId,
       supplierName: args.supplierName,
       version: nextVersion,
-      status: responseStatus === "UNRESOLVED" ? "SUPERSEDED" : "VALID",
+      status: responseStatus === "UNRESOLVED" || preserveRevised ? "SUPERSEDED" : "VALID",
       responseStatus,
       unitPrice: unitPrice != null ? unitPrice : null,
       currency,
@@ -787,6 +808,7 @@ async function createBatchOfferVersion(args: {
       sourceReplyId: args.legacyReplyId,
       evidenceJson: stringifyJson({
         sourceRef: row?.sourceRef ?? "No row",
+        amendmentPriceProof: args.amendmentPriceProof ?? null,
         batchId: args.batch.id,
         batchLineId: entry.line.id,
         lineNo: entry.line.lineNo,

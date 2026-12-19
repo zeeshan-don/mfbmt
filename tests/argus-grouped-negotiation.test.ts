@@ -1,3 +1,6 @@
+import { proveAmendedPrice } from "../src/lib/unattended/company-amendment-price-proof";
+import { parseSupplierReply } from "../src/lib/unattended/extract";
+import { tableQuoteBasis, textQuoteBasis } from "../src/lib/unattended/quoted-quantity-basis";
 import { companyQuantityOfferFence } from "../src/lib/unattended/company-quantity-offer-fence";
 import { computeAllocationCandidate, releaseAllocationPlan } from "../src/lib/unattended/allocation";
 import { runUnattendedForEnquiry } from "../src/lib/unattended/orchestrator";
@@ -20,6 +23,23 @@ import { getRecordedTransportMessages, resetRecordedTransportMessages } from "..
 const initial = new Date("2026-12-21T06:00:00Z");
 const atMinute = (minute: number) => new Date(initial.getTime() + minute * 60_000);
 
+
+it("does not treat availability, pack, MOQ or an implied unit as the quoted volume", () => {
+  expect(textQuoteBasis("Line 1 | available 11 pcs | MOQ 11 pcs | pack 11 pcs | AED 4").quoted).toBeNull();
+  expect(textQuoteBasis("Line 1 | Quoted quantity: 11 pcs | AED 4").quoted).toEqual({ quantity: 11, unit: "pcs" });
+  expect(textQuoteBasis("Line 1 | Quoted quantity: 11 pcs | 10 pcs | AED 4").contradictory).toBe(true);
+  expect(tableQuoteBasis(["Line","Stock Qty","UOM"],["1","11","pcs"]).quoted).toBeNull();
+  expect(tableQuoteBasis(["Line","Quoted quantity","UOM"],["1","11","pcs"]).quoted).toEqual({ quantity:11,unit:"pcs" });
+  expect(tableQuoteBasis(["Line","Quoted quantity"],["1","11"]).contradictory).toBe(true);
+});
+
+it("rejects a delayed 11-piece original when the revised aggregate is 10, even with 11 still available", async () => {
+  const when = new Date("2026-01-03T00:00:00Z");
+  const {rows:[original]} = await parseSupplierReply({ now:when,body:"Line 1 | SKU L1 | Widget | 11 pcs | AED 4 per pc delivered | available 11 pcs" });
+  const changed = {id:"amend-2",quantity:10,unit:"pcs",sentAt:when.getTime()-60000,rfc:"<amend-2@fixture.example>"};
+  expect(proveAmendedPrice(changed,original,{lineNo:1,lineRef:"L1"},when,when.toISOString(),null)).toBeNull();
+  expect(proveAmendedPrice(changed,original,{lineNo:1,lineRef:"L1"},when,when.toISOString(),changed.rfc)).toBeNull();
+});
 
 it("uses only bounded native provider receipt timestamps, never a sender Date or a local fallback", () => {
   const observed = new Date("2026-12-21T10:00:00Z");
@@ -196,11 +216,11 @@ describe("grouped negotiations with separate inboxes", () => {
       const amendedAt = atMinute(14);
       setSourcingClock(atMinute(15));
       const decision = { companyRound: true, amendment: true, companyAmendmentProjectionHold: true,
-        amendedAllocationIds: mapping.map(a => a.id), companyAmendmentV1: [{ id: line.id, before: 10, quantity: 11, allocations: mapping }] };
+        amendedAllocationIds: mapping.map(a => a.id), companyAmendmentV1: [{ id: line.id, before: 10, quantity: 11, unit: "pcs", allocations: mapping }] };
       const accepted = await db.outboundMessage.create({ data: { organizationId, operationKey: "recorded-quantity-change", kind: "SUPPLIER_RFQ", channel: "EMAIL",
-        recipient: supplier.email!, body: "Test quantity amendment", status: "SENT", sentAt: amendedAt, providerMessageId: "fixture-amended" } });
+        recipient: supplier.email!, body: "Test quantity amendment", status: "SENT", sentAt: amendedAt, providerMessageId: "<unique-amendment@fixture.example>" } });
       const am = await db.sourcingMessage.create({ data: { outboundMessageId: accepted.id, body: accepted.body, organizationId, enquiryId: id, kind: "RFQ_AMENDMENT", batchId: batch.id,
-        operationKey: "recorded-quantity-change", status: "SENT", recipient: supplier.email!, sentAt: amendedAt, providerMessageId: "fixture-amended",
+        operationKey: "recorded-quantity-change", status: "SENT", recipient: supplier.email!, sentAt: amendedAt, providerMessageId: "<unique-amendment@fixture.example>",
         decisionJson: JSON.stringify(decision) } });
       const workerPolicy = (await getSourcingPolicy())!;
       await db.enquiryItem.update({ where: { id: firstItem }, data: { quantity: 5, quantityToSource: 5 } });
@@ -246,18 +266,45 @@ describe("grouped negotiations with separate inboxes", () => {
       // A post-amendment source with missing trusted metadata cannot replace the alternate at 130.
       setSourcingClock(atMinute(17));
       const missing = gmailReply("missing-native-time", 91, 16);
-      await expect(ingestUnattendedSupplierReply({ ...missing, body: missing.body.replace("10 pcs", "11 pcs") })).resolves.toMatchObject({ quotedLines: 1 });
+      await expect(ingestUnattendedSupplierReply({ ...missing, body: missing.body.replace("10 pcs", "Quoted quantity: 11 pcs") })).resolves.toMatchObject({ quotedLines: 0 });
       expect((await computeAllocationCandidate(id, { preview: true })).preview?.standardTotal).toBe(650);
       // A verified source for the revised 11-piece RFQ is now genuinely current.
       setSourcingClock(atMinute(19));
       const fresh = gmailReply("fresh-native-time", 92, 18);
-      await expect(ingestUnattendedSupplierReply({ ...fresh, providerReceivedAt: fresh.receivedAt, body: fresh.body.replace("10 pcs", "11 pcs") })).resolves.toMatchObject({ quotedLines: 1 });
+      await expect(ingestUnattendedSupplierReply({ ...fresh, providerReceivedAt: fresh.receivedAt, body: fresh.body.replace("10 pcs", "Quoted quantity: 11 pcs") })).resolves.toMatchObject({ quotedLines: 1 });
+      const proven = await db.sourcingOfferVersion.findFirstOrThrow({ where: { enquiryId: id, batchId: batch.id, status: "VALID", unitPrice: 92 } });
+      expect(JSON.parse(proven.evidenceJson).amendmentPriceProof.kind).toBe("QUOTED_QUANTITY");
+      // A delayed original price, even with enough available and a genuine new native receipt, cannot replace it.
+      setSourcingClock(atMinute(25));
+      const lateOriginal = gmailReply("original-price", 60, 20);
+      await expect(ingestUnattendedSupplierReply({ ...lateOriginal, providerReceivedAt: lateOriginal.receivedAt,
+        body: lateOriginal.body.replace("available 100 pcs", "available 11 pcs") })).resolves.toMatchObject({ quotedLines: 0 });
+      // Neither a joined thread token nor References (which can contain ancestors) is exact In-Reply-To.
+      const onlyStock = gmailReply("availability-only", 62, 21);
+      await expect(ingestUnattendedSupplierReply({ ...onlyStock, providerReceivedAt: onlyStock.receivedAt,
+        references: "<unique-amendment@fixture.example>", body: onlyStock.body.replace("10 pcs | ", "").replace("available 100 pcs", "available 11 pcs") })).resolves.toMatchObject({ quotedLines: 0 });
+      const noTime = gmailReply("late-missing-time", 50, 22);
+      await expect(ingestUnattendedSupplierReply({ ...noTime,
+        body: noTime.body.replace("10 pcs", "Quoted quantity: 11 pcs") })).resolves.toMatchObject({ quotedLines: 0 });
+      expect((await db.sourcingOfferVersion.findUniqueOrThrow({ where: { id: proven.id } })).status).toBe("VALID");
+      expect((await computeAllocationCandidate(id, {preview:true})).preview?.standardTotal).toBe(460);
+      // An exact distinct RFC In-Reply-To binds a genuine reply to the amendment even if its price row omits quantity.
+      const direct = gmailReply("exact-amendment", 92, 23);
+      await expect(ingestUnattendedSupplierReply({ ...direct, providerReceivedAt: direct.receivedAt, inReplyTo: "<unique-amendment@fixture.example>",
+        body: direct.body.replace("10 pcs | ", "") })).resolves.toMatchObject({ quotedLines: 1 });
+      const rebound = await db.sourcingOfferVersion.findFirstOrThrow({ where: { enquiryId: id, batchId: batch.id, status: "VALID", unitPrice: 92 } });
+      expect(JSON.parse(rebound.evidenceJson).amendmentPriceProof.kind).toBe("EXACT_REPLY_TO");
       const next = await runUnattendedForEnquiry(id);
       expect(next.allocation, next.blockedReason ?? next.allocation.releaseReason).toMatchObject({ coverageComplete: true, standardTotal: 460, released: true });
       expect(next.customerQuote).toMatchObject({ attempted: true, messageStatus: "AWAITING_APPROVAL" });
       expect(await db.customerQuotation.count()).toBe(1);
       expect(await db.purchaseOrder.count()).toBe(0);
       expect((await db.sourcingMessage.findUniqueOrThrow({ where: { id: am.id } })).status).toBe("SENT");
+      // A genuinely scoped withdrawal still supersedes the price; a held unknown reply must not.
+      const withdrawal = gmailReply("grounded-withdrawal", 91, 24);
+      await expect(ingestUnattendedSupplierReply({ ...withdrawal, providerReceivedAt: withdrawal.receivedAt, inReplyTo: "<unique-amendment@fixture.example>",
+        body: "Line 1 | SKU L1 | " + description + " | Quoted quantity: 11 pcs | declined, unable to supply" })).resolves.toMatchObject({ declinedLines: 1 });
+      expect((await db.sourcingOfferVersion.findUniqueOrThrow({ where: { id: rebound.id } })).status).toBe("SUPERSEDED");
       // An inconsistent member ID must not permit re-release of an existing plan.
       await db.sourcingMessage.update({ where: { id: am.id }, data: { decisionJson: JSON.stringify({ ...applied, amendedAllocationIds: ["unknown"] }) } });
       expect((await companyQuantityOfferFence(id)).blocked).toBe(true);

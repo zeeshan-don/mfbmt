@@ -1,3 +1,4 @@
+import { tableQuoteBasis, textQuoteBasis, type QuoteBasisEvidence } from "./quoted-quantity-basis";
 import ExcelJS from "exceljs";
 import { parseInboundBody } from "../email/inboundBody";
 
@@ -292,6 +293,8 @@ function splitCsv(text: string, delimiter: string): string[][] {
 // ── Supplier reply extraction ───────────────────────────────────────────────
 
 export type SupplierReplyRow = {
+  /** Current authored quote row only. Availability, MOQ, pack and defaulted units are never price-basis evidence. */
+  quoteBasisEvidence?: QuoteBasisEvidence;
   lineNo: number | null;
   sku: string | null;
   description: string | null;
@@ -569,6 +572,7 @@ export function parseSupplierReplyText(
       const validityIssue = !validityDate && isoCalendarDate.test(rawValidity) ? invalidValidityReason : undefined;
       const row: SupplierReplyRow = {
         lineNo: lineMatch ? Number(lineMatch[1]) : null,
+        quoteBasisEvidence: tableQuoteBasis(table.header, cells),
         sku: get("sku") || null,
         description,
         quantity,
@@ -691,6 +695,7 @@ export function parseSupplierReplyText(
       const unitMatch = combined.match(/(\d+(?:\.\d+)?)\s*(pcs|pieces?|nos|units?|m|kg|sets?|boxes?)\b/i);
       const row: SupplierReplyRow = {
         lineNo: entry.lineNo,
+        quoteBasisEvidence: textQuoteBasis(blockText),
         sku,
         description,
         quantity,
@@ -896,6 +901,9 @@ export async function parseSupplierReply(input: {
       const existing = byLine.get(row.lineNo);
       if (!existing || (existing.ambiguous && !row.ambiguous) || (!existing.declined && row.declined && existing.ambiguous)) {
         byLine.set(row.lineNo, row);
+      } else if (existing.unitPrice != null && row.unitPrice != null && Math.abs(existing.unitPrice - row.unitPrice) <= 1e-9 && existing.quoteBasisEvidence && row.quoteBasisEvidence &&
+        (row.quoteBasisEvidence.contradictory || new Set([...existing.quoteBasisEvidence.stated,...row.quoteBasisEvidence.stated].map(q=>JSON.stringify([q.quantity,q.unit]))).size > 1)) {
+        existing.quoteBasisEvidence.contradictory = true;
       } else if (existing.unitPrice != null && row.unitPrice != null && Math.abs(existing.unitPrice - row.unitPrice) > 1e-9) {
         // Contradictory attachment/body: keep unresolved for that row.
         byLine.set(row.lineNo, {
