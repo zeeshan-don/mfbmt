@@ -12,6 +12,8 @@ import { activeProcurementLines, procurementReadiness, procurementSummary } from
 import { addExtractionHold, governExtraction } from "../intake/extractionGovernor";
 import { verifyVisualDemand } from "../intake/visualDemandVerification";
 import { agreeOnVisualDemand, completeVisualReadForDocuments, type ConfirmedImageLine } from "../intake/visualDemandAgreement";
+import { ambiguousInlineOrderQuantities, ambiguousOrderQuantityReason } from "../intake/orderQuantityNotation";
+import { currentMessageScope } from "../ai/currentMessageIntent";
 import { emailCountProof } from "../intake/emailCountEvidence";
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { verifyBodySchedule,verifyNativeBodySchedule } from "../intake/bodyScheduleProof";
@@ -790,6 +792,9 @@ export async function extractEnquiryById(
   const bodyTables = hasAttachments ? [] : storedBodyTables
     .filter((table) => readDemandTable(table, true).rows.length > 0);
   const directMessage = !hasAttachments && !verifiedBody && (hasExplicitMessageDemand(email.body) || bodyTables.length > 0);
+  const ambiguousEmailQuantity = directMessage && bodyTables.length===0 && sourceMessage?.channel==="EMAIL" &&
+    ambiguousInlineOrderQuantities(currentMessageScope(email.body,email.subject,"EMAIL").body).length>0;
+  if(ambiguousEmailQuantity) packet.issues.push(ambiguousOrderQuantityReason);
   // Creating this enquiry does not make a first-time sender a trusted contact.
   const visualReviewDocuments = new Set(packet.visionReviewDocuments);
   const visualReviewOnly = visualReviewDocuments.size > 0;
@@ -842,6 +847,8 @@ export async function extractEnquiryById(
     return true;
   }) ?? [];
   if (legacy && acceptedLegacy.length < legacy.items.length) packet.issues.push("Some demand candidates could not be traced to a permitted source.");
+  if(ambiguousEmailQuantity) for(const candidate of acceptedLegacy)
+    addExtractionHold(candidate,"governor_ambiguous_order_quantity",ambiguousOrderQuantityReason);
   const verificationDocuments = [...visualReviewDocuments];
   const reviewIssues = new Set(verificationDocuments.map(({filename}) => visualDemandIssue(filename)));
   let verifiedVisual: { method: "independent_ocr" | "independent_models"; rows: Array<{description:string;quantity:number;unit:string;sourceRef:string;originalText:string}> } | null = null;
@@ -955,6 +962,15 @@ export async function extractEnquiryById(
     })) throw new Error("Enquiry documents changed during extraction. Retry with the current packet.");
     const existing = await tx.enquiryItem.findMany({ where: { enquiryId: enquiry.id } });
     const byKey = new Map(existing.flatMap((line) => line.sourceKey ? [[line.sourceKey, line] as const] : []));
+    if(ambiguousEmailQuantity) for(const line of existing) {
+      // Preserve persisted owner edits; prevent a stale machine read or an
+      // already queued discovery from reopening this source before clarification.
+      if(line.retiredAt || line.reviewStatus==="CONFIRMED" || line.reviewStatus==="REJECTED" || line.specConfirmedAt ||
+          line.approvedOfferId || line.specSource!=="EXTRACTED" || !/^Email body(?:$| row)/i.test(line.sourceRef??""))continue;
+      const old=parseJson<ItemDraft>(line.extractedJson??"{}",{} as ItemDraft);
+      addExtractionHold(old,"governor_ambiguous_order_quantity",ambiguousOrderQuantityReason);
+      await tx.enquiryItem.update({where:{id:line.id},data:{reviewStatus:"NEEDS_REVIEW",extractedJson:stringifyJson(old)}});
+    }
     const retained = new Set<string>();
     const createdIds: string[] = [];
     let lineNo = existing.reduce((largest, line) => Math.max(largest, line.lineNo), 0) + 1;
@@ -1242,6 +1258,7 @@ export async function extractEnquiryById(
       reviewReason: requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
+          : ambiguousEmailQuantity ? ambiguousOrderQuantityReason
           : sourceIncomplete ? (sourceMeta.attachmentFetchIncomplete
             ? "An email attachment was not retrieved. Recover the missing source before sourcing."
             : "The retained message may be truncated. Recover its complete body before sourcing.")
@@ -1388,7 +1405,7 @@ export async function extractEnquiryById(
     });
   }
 
-  if (unattendedMode && items.length > 0 && !options.skipAutoSourcing && !visualReviewOnly && !sourceIncomplete && !bodyScheduleHeld) {
+  if (unattendedMode && items.length > 0 && !options.skipAutoSourcing && !visualReviewOnly && !sourceIncomplete && !bodyScheduleHeld && !ambiguousEmailQuantity) {
     // Grouped unattended sourcing replaces the legacy per-line search/RFQ
     // pipeline. Persist one idempotent job for the normal worker entry point.
     const lineKey = sha256(items.map((item) => item.id).sort().join(",")).slice(0, 12);
@@ -1441,7 +1458,7 @@ export async function extractEnquiryById(
     });
   }
 
-  if ((sourceMessage?.channel === "WHATSAPP" || sourceMessage?.channel === "EMAIL") && enquiry.attachments.length === 0 && !sourceIncomplete && !bodyScheduleHeld) {
+  if ((sourceMessage?.channel === "WHATSAPP" || sourceMessage?.channel === "EMAIL") && enquiry.attachments.length === 0 && !sourceIncomplete && !bodyScheduleHeld && !ambiguousEmailQuantity) {
     const { prepareCustomerPriceReply } = await import("../pricing/customerPriceReply");
     await prepareCustomerPriceReply(enquiry.id).catch(async () => {
       await writeAudit({ action: "whatsapp.price_reply_draft_failed", entityType: "Enquiry", entityId: enquiry.id, actorLabel: "system" });
