@@ -420,7 +420,7 @@ function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: S
     const evidence = normalized.sourceEvidence;
     normalized.sourceEvidence = { ...evidence, productType: {
       stated: "HEX BOLT", ambiguous: false, restored: false, reviewRequired: false,
-    }, reviewRequired: evidence.finish.reviewRequired, note: evidence.finish.disagreement ? evidence.note : null };
+    }, reviewRequired: evidence.finish?.reviewRequired ?? true, note: evidence.finish?.disagreement ? evidence.note : null };
   }
   if (input.size) normalized.size = /^DN\s/i.test(input.size) ? input.size : normalizeSize(input.size) ?? input.size;
   const procurementIssues = [...row.issues];
