@@ -109,7 +109,7 @@ const mock = vi.hoisted(() => ({
   transport: vi.fn(),
   db: {
     sourcingPolicy: { findFirst: vi.fn() },
-    sourcingMessage: { findMany: vi.fn(), updateMany: vi.fn(), update: vi.fn() },
+    sourcingMessage: { findMany: vi.fn(), findFirst: vi.fn(), updateMany: vi.fn(), update: vi.fn() },
     sourcingBatch: { findFirst: vi.fn(), updateMany: vi.fn() },
     sourcingBatchLineAllocation: { findMany: vi.fn() },
     enquiryItem: { findMany: vi.fn() },
@@ -193,6 +193,7 @@ describe("threadless company RFQ dispatch with recording-only transport", () => 
       attachmentStorageJson: JSON.stringify([{ filename, contentType, sizeBytes: content.length, storagePath: "fixture/workbook",
         sha256: createHash("sha256").update(content).digest("hex") }]) };
     mock.db.sourcingMessage.findMany.mockResolvedValue([message]);
+    mock.db.sourcingMessage.findFirst.mockResolvedValue(message);
     return message;
   };
   it.each([false, true])("passes unchanged exact bytes to recording transport when Governor is %s", async (enabled) => {
@@ -228,6 +229,38 @@ describe("threadless company RFQ dispatch with recording-only transport", () => 
     expect(mock.review).toHaveBeenCalledTimes(1);
     expect(mock.db.supplier.findFirst).toHaveBeenCalledTimes(4);
     expect(mock.cancelRecipient).toHaveBeenCalledTimes(1);
+    expect(mock.claimRfq).not.toHaveBeenCalled();
+    expect(mock.transport).not.toHaveBeenCalled();
+  });
+
+  it("cancels the exact persisted RFQ if recipient revocation defeats Governor's evidence re-read", async () => {
+    const message = fixture(true);
+    mock.db.sourcingMessage.updateMany.mockImplementation(async ({ data }) => {
+      // This is the latest stored decision after Governor rejected stale evidence.
+      mock.db.sourcingMessage.findFirst.mockResolvedValue({ ...message, ...data });
+      return { count: 1 };
+    });
+    mock.review.mockImplementation(async ({ evidence }) => {
+      expect(evidence).not.toBeNull();
+      mock.db.supplier.findFirst.mockResolvedValue({ ...baseSupplier, doNotContact: true });
+      return { ok: true };
+    });
+    await expect(dispatchPendingForEnquiry("enquiry")).resolves.toMatchObject({ attempted: 0, sent: 0, blocked: 1 });
+    expect(mock.cancelRecipient).toHaveBeenCalledOnce();
+    const reviewed = mock.cancelRecipient.mock.calls[0][0];
+    expect(JSON.parse(reviewed.decisionJson).outboundGovernor.result).toMatchObject({
+      ok: false, reason: "The product or supplier changed during the Governor check. Nothing was sent.",
+    });
+    expect(mock.claimRfq).not.toHaveBeenCalled();
+    expect(mock.transport).not.toHaveBeenCalled();
+  });
+
+  it("retains an unrelated Governor hold for a still-eligible company recipient", async () => {
+    fixture(true);
+    mock.review.mockResolvedValue({ ok: false, reason: "Manual review needed for specifications.", retryable: true });
+    await expect(dispatchPendingForEnquiry("enquiry")).resolves.toMatchObject({ attempted: 0, sent: 0, blocked: 1 });
+    expect(mock.review).toHaveBeenCalledOnce();
+    expect(mock.cancelRecipient).not.toHaveBeenCalled();
     expect(mock.claimRfq).not.toHaveBeenCalled();
     expect(mock.transport).not.toHaveBeenCalled();
   });

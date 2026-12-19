@@ -1952,6 +1952,19 @@ export async function dispatchPendingForEnquiry(
     }
     const governance = await governorGateBeforeClaim(message, prepared);
     if (!governance.ok) {
+      if (isRfq && message.batchId) {
+        // Recipient revocation can make Governor's re-read fail before the
+        // normal post-review recipient gate. Use the persisted decision, not
+        // the stale pre-review object, and never cancel an unrelated hold.
+        const current = await db.sourcingMessage.findFirst({
+          where: { id: message.id, organizationId: message.organizationId, enquiryId: message.enquiryId,
+            batchId: message.batchId, operationKey: message.operationKey, kind: message.kind,
+            status: { in: ["QUEUED", "FAILED_SAFE"] } },
+        });
+        if (current && !(await queuedCompanyRfqRecipientIsEligible(current))) {
+          await cancelIneligibleCompanyRfqBeforeClaim(current, batchSupplierDispatchHold);
+        }
+      }
       blocked += 1;
       continue;
     }
