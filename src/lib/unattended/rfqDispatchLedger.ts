@@ -1,0 +1,271 @@
+import { randomUUID } from "node:crypto";
+import { Prisma } from "@prisma/client";
+import { db } from "../db";
+import { parseJson, stringifyJson } from "../json";
+import type { ProviderOutcome } from "../outbound/messages";
+import { isOutlookDailyQuotaRejection, OUTLOOK_DAILY_QUOTA_ERROR_PATTERN } from "../email/outlookSendError";
+import { sourcingNow } from "./clock";
+
+type Rfq = NonNullable<Awaited<ReturnType<typeof db.sourcingMessage.findFirst>>>;
+class LinkedRfqChanged extends Error {}
+
+export function isRfqDispatchKind(kind: unknown): boolean {
+  return kind === "RFQ_INITIAL" || kind === "RFQ_AMENDMENT";
+}
+
+function ledgerLink(message: Rfq) {
+  return Prisma.sql`"id" = ${message.outboundMessageId} AND "organizationId" = ${message.organizationId}
+    AND "operationKey" = ${message.operationKey} AND "channel" = 'EMAIL' AND "kind" = 'SUPPLIER_RFQ'
+    AND "recipient" = ${message.recipient} AND "subject" IS NOT DISTINCT FROM ${message.subject}
+    AND "body" = ${message.body}
+    AND COALESCE("metadataJson"::jsonb->'attachmentStorage', '[]'::jsonb) = ${message.attachmentStorageJson}::jsonb
+    AND COALESCE("metadataJson"::jsonb->'attachments', '[]'::jsonb) = ${message.attachmentsJson}::jsonb`;
+}
+
+function sourceLink(message: Rfq, status: string): Prisma.SourcingMessageWhereInput {
+  return {
+    id: message.id, organizationId: message.organizationId, outboundMessageId: message.outboundMessageId,
+    operationKey: message.operationKey, enquiryId: message.enquiryId, threadId: message.threadId,
+    batchId: message.batchId, kind: message.kind, status, decisionJson: message.decisionJson,
+    recipient: message.recipient, subject: message.subject, body: message.body,
+    attachmentStorageJson: message.attachmentStorageJson, attachmentsJson: message.attachmentsJson,
+    mailboxRole: message.mailboxRole, senderAddress: message.senderAddress,
+  };
+}
+
+async function linkedTransaction<T>(run: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T | null> {
+  try { return await db.$transaction(run); }
+  catch (error) {
+    if (error instanceof LinkedRfqChanged) return null;
+    throw error;
+  }
+}
+
+/** Commit the exact reviewed sourcing row and the provider-call permit together. */
+export async function claimLinkedRfqDispatch(message: Rfq): Promise<string | null> {
+  if (!message.outboundMessageId || !isRfqDispatchKind(message.kind) ||
+      !["QUEUED", "FAILED_SAFE"].includes(message.status)) return null;
+  const token = randomUUID();
+  return linkedTransaction(async (tx) => {
+    const changed = await tx.$queryRaw<{id:string}[]>`UPDATE "OutboundMessage"
+      SET status = 'SENDING', attempts = attempts + 1, "claimToken" = ${token},
+          "claimedAt" = now(), "leaseExpiresAt" = now() + interval '90 seconds', "updatedAt" = now()
+      WHERE ${ledgerLink(message)} AND (status = 'PENDING' OR
+        (status = 'FAILED_SAFE' AND attempts < "maxAttempts"
+          AND COALESCE("lastError", '') !~* ${OUTLOOK_DAILY_QUOTA_ERROR_PATTERN}
+          AND ("nextAttemptAt" IS NULL OR "nextAttemptAt" <= now())))
+      RETURNING id`;
+    if (changed.length !== 1) return null;
+    const source = await tx.sourcingMessage.updateMany({
+      where: sourceLink(message, message.status), data: { status:"SENDING", error:null },
+    });
+    if (source.count !== 1) throw new LinkedRfqChanged();
+    return token;
+  });
+}
+
+type Accepted = { at:Date; providerMessageId:string | null; providerThreadId:string | null };
+async function recordAcceptedRfqEffects(tx: Prisma.TransactionClient, message: Rfq, evidence: Accepted) {
+  const { at, providerMessageId, providerThreadId } = evidence;
+  const tenant = {organizationId:message.organizationId};
+  if (message.batchId) await tx.sourcingBatch.updateMany({
+    where:{...tenant,id:message.batchId,status:{in:["DRAFT","QUEUED"]}},data:{status:"SENT",sentAt:at},
+  });
+  if (!message.threadId) return;
+  const thread = {...tenant,id:message.threadId,enquiryId:message.enquiryId};
+  await tx.supplierThread.updateMany({where:{...thread,firstSentAt:null},data:{firstSentAt:at}});
+  // A current amendment may advance the provider reference. Recovery of
+  // an older accepted message must never replace a newer outbound or reply.
+  const newer = await tx.sourcingMessage.findFirst({
+    where:{...tenant,threadId:message.threadId,status:"SENT",id:{not:message.id},OR:[
+      {sentAt:{gt:at}}, {sentAt:at,createdAt:{gt:message.createdAt}},
+    ]},
+    select:{id:true},
+  });
+  if (!newer) {
+    await tx.supplierThread.updateMany({
+      where:{...thread,status:{notIn:["CLOSED","DECLINED"]},OR:[
+        {lastInboundAt:null},{lastInboundAt:{lte:at}},
+      ]},
+      data:{subject:message.subject,
+        ...(providerMessageId ? {providerMessageId} : {}),...(providerThreadId ? {providerThreadId} : {})},
+    });
+    await tx.supplierThread.updateMany({
+      where:{...thread,status:"OPEN",OR:[{lastInboundAt:null},{lastInboundAt:{lte:at}}]},
+      data:{status:"AWAITING"},
+    });
+  }
+  await tx.supplierQuote.updateMany({
+    where:{...tenant,sourcingThreadId:message.threadId,status:{in:["REQUESTED","DRAFT"]}},
+    data:{status:"SENT",sentAt:at,providerMessageId,providerThreadId},
+  });
+}
+
+function sendEvent(tx: Prisma.TransactionClient, message: Rfq, suffix: string, detail: Record<string, unknown>) {
+  return tx.sourcingEvent.create({
+    data:{enquiryId:message.enquiryId,type:"message." + suffix,
+      payloadJson:stringifyJson({messageId:message.id,operationKey:message.operationKey,...detail})},
+  });
+}
+
+export async function finalizeLinkedRfqDispatch(
+  message:Rfq, token:string, outcome:ProviderOutcome,
+  prepared:{ attachmentHashes:unknown; threadId:string | null; inReplyTo:string | null },
+): Promise<boolean> {
+  if (!message.outboundMessageId || !isRfqDispatchKind(message.kind)) return false;
+  return (await linkedTransaction(async (tx) => {
+    const at = outcome.outcome === "SENT" ? sourcingNow() : null;
+    const error = outcome.outcome === "SENT" ? null : outcome.error;
+    const providerMessageId = outcome.outcome === "SENT" ? outcome.providerMessageId ?? null : null;
+    const providerThreadId = outcome.outcome === "SENT" ? outcome.providerThreadId ?? null : null;
+    const delay = outcome.outcome === "FAILED_SAFE" && Number.isFinite(outcome.retryAfterMs)
+      ? Math.max(0, Math.min(60_000, outcome.retryAfterMs!)) : 0;
+    const retryAt = outcome.outcome === "FAILED_SAFE" && !isOutlookDailyQuotaRejection(error)
+      ? new Date(sourcingNow().getTime() + delay) : null;
+    const changed = await tx.$queryRaw<{id:string}[]>`UPDATE "OutboundMessage"
+      SET status = ${outcome.outcome}, "providerMessageId" = ${providerMessageId},
+          "providerThreadId" = ${providerThreadId}, "sentAt" = ${at}, "lastError" = ${error},
+          "nextAttemptAt" = ${retryAt}, "claimToken" = NULL, "leaseExpiresAt" = NULL, "updatedAt" = now()
+      WHERE ${ledgerLink(message)} AND status = 'SENDING' AND "claimToken" = ${token} RETURNING id`;
+    if (changed.length !== 1) return false;
+    const saved = await tx.sourcingMessage.updateMany({
+      where:sourceLink(message, "SENDING"),
+      data:outcome.outcome === "SENT" && at ? {
+        status:"SENT", sentAt:at, providerMessageId, providerThreadId, error:null,
+        decisionJson:stringifyJson({
+          ...parseJson<Record<string, unknown>>(message.decisionJson, {}),
+          providerDetail:outcome.detail ?? null, providerSimulated:outcome.simulated === true,
+          sentAt:at.toISOString(), attachmentHashes:prepared.attachmentHashes,
+          threadIdUsed:prepared.threadId, inReplyToUsed:prepared.inReplyTo,
+        }),
+      } : {status:outcome.outcome === "FAILED_SAFE" ? "FAILED_SAFE" : "UNCERTAIN",error},
+    });
+    // Roll back the ledger write if the linked sourcing CAS failed.
+    if (saved.count !== 1) throw new LinkedRfqChanged();
+    if (at) {
+      await recordAcceptedRfqEffects(tx,message,{at,providerMessageId,providerThreadId});
+      await sendEvent(tx,message,"sent",{kind:message.kind,threadId:message.threadId,providerMessageId});
+    } else {
+      await sendEvent(tx,message,outcome.outcome === "FAILED_SAFE" ? "failed_safe" : "uncertain",{error});
+    }
+    return true;
+  })) ?? false;
+}
+
+export async function rfqDispatchRecoveryCandidates(messages: readonly Rfq[]): Promise<Set<string>> {
+  const linked = messages.filter((m) => isRfqDispatchKind(m.kind) && m.outboundMessageId);
+  if (!linked.length) return new Set();
+  const rows = await db.outboundMessage.findMany({
+    where:{id:{in:linked.map((m)=>m.outboundMessageId!)},OR:[
+      {status:{in:["SENT","UNKNOWN","CANCELLED"]}},
+      {status:"SENDING",leaseExpiresAt:{lte:new Date()}},
+      {status:"FAILED_SAFE",id:{in:linked.filter((m)=>m.status === "SENDING").map((m)=>m.outboundMessageId!)}},
+    ]},
+    select:{id:true},
+  });
+  return new Set(rows.map(({id})=>id));
+}
+
+const uncertainMessage = "Delivery was not confirmed; reconcile before resending.";
+
+/** Repair exact legacy split writes or expire a dead attempt, without sending. */
+export async function recoverLinkedRfqDispatch(message: Rfq): Promise<"SENT"|"FAILED_SAFE"|"UNCERTAIN"|"CANCELLED"|null> {
+  if (!message.outboundMessageId || !isRfqDispatchKind(message.kind) ||
+      !["QUEUED","FAILED_SAFE","SENDING"].includes(message.status)) return null;
+  return linkedTransaction(async (tx) => {
+    const rows = await tx.$queryRaw<Array<{
+      status:string; expired:boolean; lastError:string|null; sentAt:Date|null; reconciledAt:Date|null;
+      providerMessageId:string|null; providerThreadId:string|null;
+    }>>`SELECT status, ("leaseExpiresAt" <= now()) AS expired, "lastError","sentAt","providerMessageId",
+      "providerThreadId","reconciledAt" FROM "OutboundMessage" WHERE ${ledgerLink(message)} FOR UPDATE`;
+    const ledger = rows[0];
+    if (!ledger) return null;
+    if (ledger.status === "SENDING" && ledger.expired) {
+      await tx.$executeRaw`UPDATE "OutboundMessage" SET status = 'UNKNOWN', "lastError" = ${uncertainMessage},
+        "claimToken" = NULL, "leaseExpiresAt" = NULL, "updatedAt" = now()
+        WHERE ${ledgerLink(message)} AND status = 'SENDING' AND "leaseExpiresAt" <= now()`;
+      ledger.status = "UNKNOWN";
+    }
+    if (!["UNKNOWN","SENT","CANCELLED","FAILED_SAFE"].includes(ledger.status)) return null;
+    if (ledger.status === "FAILED_SAFE" && message.status !== "SENDING") return null;
+    const status = ledger.status === "UNKNOWN" ? "UNCERTAIN" : ledger.status as "SENT"|"CANCELLED"|"FAILED_SAFE";
+    const error = status === "UNCERTAIN" ? uncertainMessage : status === "SENT" ? null :
+      ledger.lastError ?? "The earlier send was not completed.";
+    const sentAt = status === "SENT" ? ledger.sentAt ?? ledger.reconciledAt : null;
+    const recovered = await tx.sourcingMessage.updateMany({
+      where:sourceLink(message,message.status),
+      data:status === "SENT" ? {
+        status,error,sentAt,providerMessageId:ledger.providerMessageId,providerThreadId:ledger.providerThreadId,
+        decisionJson:stringifyJson({
+          ...parseJson<Record<string,unknown>>(message.decisionJson,{}), ledgerRecovery:true,
+          providerAcceptanceUnverified:!ledger.providerMessageId || Boolean(ledger.reconciledAt),
+          ...(ledger.providerMessageId?.startsWith("rec-") ? {providerSimulated:true} : {}),
+        }),
+      } : {status,error},
+    });
+    if (recovered.count !== 1) throw new LinkedRfqChanged();
+    if (status === "SENT" && sentAt) await recordAcceptedRfqEffects(tx,message,{
+      at:sentAt,providerMessageId:ledger.providerMessageId,providerThreadId:ledger.providerThreadId,
+    });
+    await sendEvent(tx,message,status === "UNCERTAIN" ? "uncertain" : "ledger_recovered",{status,reason:"linked_outbound_ledger"});
+    return status;
+  });
+}
+
+export async function reconcileLinkedRfqAfterOperatorCheck(
+  message:Rfq, resolution:"CONFIRMED_SENT"|"CONFIRMED_NOT_SENT",
+): Promise<boolean> {
+  if (!message.outboundMessageId || message.status !== "UNCERTAIN" || !isRfqDispatchKind(message.kind)) return false;
+  const status = resolution === "CONFIRMED_SENT" ? "SENT" : "CANCELLED";
+  const at = sourcingNow();
+  const error = status === "SENT" ? null : "Operator confirmed the provider did not send this message.";
+  return (await linkedTransaction(async (tx)=>{
+    const changed = await tx.$queryRaw<{id:string}[]>`UPDATE "OutboundMessage"
+      SET status = ${status}, "reconciledAt" = now(), "lastError" = ${error},
+          "sentAt" = ${status === "SENT" ? at : null}, "updatedAt" = now()
+      WHERE ${ledgerLink(message)} AND status = 'UNKNOWN' RETURNING id`;
+    if (changed.length !== 1) return false;
+    const updated = await tx.sourcingMessage.updateMany({
+      where:sourceLink(message,"UNCERTAIN"),
+      data:{status,error,...(status === "SENT" ? {
+        sentAt:at, decisionJson:stringifyJson({
+          ...parseJson<Record<string,unknown>>(message.decisionJson,{}),providerAcceptanceUnverified:true,
+        }),
+      } : {})},
+    });
+    if (updated.count !== 1) throw new LinkedRfqChanged();
+    return true;
+  })) ?? false;
+}
+
+export async function requeueLinkedRfqAfterOwnerRetry(message: Rfq): Promise<boolean> {
+  if (!message.outboundMessageId || message.status !== "FAILED_SAFE" || !isRfqDispatchKind(message.kind)) return false;
+  return (await linkedTransaction(async (tx)=>{
+    const changed = await tx.$queryRaw<{id:string}[]>`UPDATE "OutboundMessage"
+      SET status = 'PENDING', "nextAttemptAt" = now(), "lastError" = NULL, "updatedAt" = now()
+      WHERE ${ledgerLink(message)} AND status = 'FAILED_SAFE' AND attempts < "maxAttempts" RETURNING id`;
+    if (changed.length !== 1) return false;
+    const updated = await tx.sourcingMessage.updateMany({
+      where:sourceLink(message,"FAILED_SAFE"),data:{status:"QUEUED",error:null},
+    });
+    if (updated.count !== 1) throw new LinkedRfqChanged();
+    return true;
+  })) ?? false;
+}
+
+/** A preflight failure can cancel only the exact unclaimed draft. */
+export async function cancelLinkedRfqBeforeClaim(message: Rfq, reason: string, decisionJson = message.decisionJson): Promise<boolean> {
+  if (!message.outboundMessageId || !isRfqDispatchKind(message.kind) ||
+      !["QUEUED","FAILED_SAFE"].includes(message.status)) return false;
+  return (await linkedTransaction(async (tx)=>{
+    const changed = await tx.$queryRaw<{id:string}[]>`UPDATE "OutboundMessage"
+      SET status = 'CANCELLED', "lastError" = ${reason}, "nextAttemptAt" = NULL, "updatedAt" = now()
+      WHERE ${ledgerLink(message)} AND status IN ('PENDING','FAILED_SAFE') RETURNING id`;
+    if (changed.length !== 1) return false;
+    const updated = await tx.sourcingMessage.updateMany({
+      where:sourceLink(message,message.status),data:{status:"CANCELLED",error:reason,decisionJson},
+    });
+    if (updated.count !== 1) throw new LinkedRfqChanged();
+    return true;
+  })) ?? false;
+}

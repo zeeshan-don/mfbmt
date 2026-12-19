@@ -64,6 +64,7 @@ export async function enquiryRfqSendAttention(organizationId: string, enquiryId:
         OR (m.status = 'SENT'
         AND m."decisionJson"::jsonb->>'permission' = 'automatic_within_policy'
         AND m."decisionJson"::jsonb->>'providerSimulated' IS DISTINCT FROM 'true'
+        AND m."decisionJson"::jsonb->>'providerAcceptanceUnverified' IS DISTINCT FROM 'true'
         AND COALESCE(m."providerMessageId", '') NOT LIKE 'rec-%'))
   `;
 }

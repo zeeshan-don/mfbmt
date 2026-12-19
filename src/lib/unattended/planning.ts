@@ -18,6 +18,11 @@ import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { sourcingNow } from "./clock";
 import { deliverThroughTransport, type TransportAttachment } from "./transport";
+import {
+  cancelLinkedRfqBeforeClaim, claimLinkedRfqDispatch, finalizeLinkedRfqDispatch, isRfqDispatchKind,
+  reconcileLinkedRfqAfterOperatorCheck, recoverLinkedRfqDispatch, requeueLinkedRfqAfterOwnerRetry,
+  rfqDispatchRecoveryCandidates,
+} from "./rfqDispatchLedger";
 import { isOutlookDailyQuotaRejection, OUTLOOK_DAILY_QUOTA_ERROR_PATTERN } from "../email/outlookSendError";
 import { mailboxAddressForRole, mailboxRoleForOutboundKind, mailboxSenderForRole } from "../email/mailboxes";
 import {
@@ -1707,9 +1712,16 @@ export async function dispatchPendingForEnquiry(
   let blocked = 0;
   let skipped = 0;
 
-  // Reconcile expired leases, including those the global watchdog already
-  // marked UNKNOWN. An unconfirmed send is never reclaimed or resent here.
-  for (const message of messages.filter((entry) => entry.status === "SENDING")) {
+  const rfqRecovery = await rfqDispatchRecoveryCandidates(messages);
+  for (const message of messages) {
+    if (!isRfqDispatchKind(message.kind) || !message.outboundMessageId || !rfqRecovery.has(message.outboundMessageId)) continue;
+    const recovered = await recoverLinkedRfqDispatch(message);
+    if (recovered === "UNCERTAIN") uncertain += 1;
+    else skipped += 1;
+  }
+
+  // Preserve the existing non-RFQ recovery. RFQs use linked recovery above.
+  for (const message of messages.filter((entry) => entry.status === "SENDING" && !isRfqDispatchKind(entry.kind))) {
     const outbound = message.outboundMessageId
       ? await rawDb.$queryRaw<Array<{ status: string; leaseExpiresAt: Date | null }>>`
           SELECT status, "leaseExpiresAt" FROM "OutboundMessage"
@@ -1768,7 +1780,8 @@ export async function dispatchPendingForEnquiry(
   }
 
   for (const message of messages) {
-    if (!["QUEUED", "FAILED_SAFE"].includes(message.status)) continue;
+    if (!["QUEUED", "FAILED_SAFE"].includes(message.status) ||
+        (isRfqDispatchKind(message.kind) && message.outboundMessageId && rfqRecovery.has(message.outboundMessageId))) continue;
     if (message.status === "FAILED_SAFE" && isOutlookDailyQuotaRejection(message.error)) {
       // No reliable reset time is known. The owner can explicitly retry
       // via the existing FAILED_SAFE action after confirming the mailbox.
@@ -1856,19 +1869,22 @@ export async function dispatchPendingForEnquiry(
           emails.some((email) => excludedSet.has(email)) ||
           supplierOutreachAddress(supplier.email, supplier.contacts) !== normalizeOutreachEmail(thread.supplierEmail)
         ) {
-          await db.sourcingMessage.update({
-            where: { id: message.id },
-            data: {
-              status: "CANCELLED",
-              error: buyerEvidenceOnly ? "Only buyer procurement or ambiguous notices support this recipient; no supplier capability verified." : "Supplier is no longer eligible at send time (blocked, bounced, do-not-contact, excluded or contact changed).",
-              decisionJson: stringifyJson({
-                ...parseJson<Record<string, unknown>>(message.decisionJson, {}),
-                cancelledAtSend: buyerEvidenceOnly ? "buyer_source" : "supplier_ineligible",
-              }),
-            },
+          const reason = buyerEvidenceOnly ? "Only buyer procurement or ambiguous notices support this recipient; no supplier capability verified." : "Supplier is no longer eligible at send time (blocked, bounced, do-not-contact, excluded or contact changed).";
+          const decisionJson = stringifyJson({
+            ...parseJson<Record<string, unknown>>(message.decisionJson, {}),
+            cancelledAtSend: buyerEvidenceOnly ? "buyer_source" : "supplier_ineligible",
           });
-          if (message.outboundMessageId) {
-            await rawDb.$executeRaw`
+          if (isRfqDispatchKind(message.kind)) {
+            if (!await cancelLinkedRfqBeforeClaim(message, reason, decisionJson)) {
+              skipped += 1;
+              continue;
+            }
+          } else {
+            await db.sourcingMessage.update({
+              where: { id: message.id },
+              data: { status:"CANCELLED", error:reason, decisionJson },
+            });
+            if (message.outboundMessageId) await rawDb.$executeRaw`
               UPDATE "OutboundMessage"
                  SET status = 'CANCELLED', "lastError" = 'Supplier ineligible at send time', "updatedAt" = now()
                WHERE id = ${message.outboundMessageId} AND status IN ('PENDING', 'FAILED_SAFE')
@@ -1900,10 +1916,14 @@ export async function dispatchPendingForEnquiry(
         await holdSupplierDispatch(message, prepared.reason);
         continue;
       }
-      await db.sourcingMessage.update({
-        where: { id: message.id },
-        data: { status: "CANCELLED", error: prepared.reason.slice(0, 500) },
-      });
+      if (isRfq) {
+        if (!await cancelLinkedRfqBeforeClaim(message, prepared.reason.slice(0, 500))) continue;
+      } else {
+        await db.sourcingMessage.update({
+          where: { id: message.id },
+          data: { status: "CANCELLED", error: prepared.reason.slice(0, 500) },
+        });
+      }
       await db.sourcingEvent.create({
         data: {
           enquiryId,
@@ -1949,16 +1969,17 @@ export async function dispatchPendingForEnquiry(
       blocked += 1;
       continue;
     }
-    const claim = isCommercialKind
+    const rfqClaim = isRfq ? await claimLinkedRfqDispatch(reviewedMessage) : null;
+    const claim = isRfq ? { ok: Boolean(rfqClaim) } : isCommercialKind
       ? await claimCommercialDispatch(reviewedMessage, prepared, ownerWorkflow, governance.reviewedDecision !== null)
-      : { ok: await claimOutboundMessage(reviewedMessage, rawDb, isRfq || governance.reviewedDecision !== null) };
+      : { ok: await claimOutboundMessage(reviewedMessage, rawDb, governance.reviewedDecision !== null) };
     if (!claim.ok) {
       if ("reason" in claim && claim.reason) blocked += 1;
       else skipped += 1;
       continue;
     }
     attempted += 1;
-    if (!isCommercialKind) {
+    if (!isCommercialKind && !isRfq) {
       await db.sourcingMessage.update({
         where: { id: message.id },
         data: { status: "SENDING", error: null },
@@ -1988,6 +2009,14 @@ export async function dispatchPendingForEnquiry(
         outcome: "UNKNOWN" as const,
         error: error instanceof Error ? error.message : "Transport threw an unknown error.",
       };
+    }
+    if (rfqClaim) {
+      const finalized = await finalizeLinkedRfqDispatch(reviewedMessage, rfqClaim, outcome, prepared);
+      if (!finalized) skipped += 1;
+      else if (outcome.outcome === "SENT") sent += 1;
+      else if (outcome.outcome === "FAILED_SAFE") failedSafe += 1;
+      else uncertain += 1;
+      continue;
     }
     if (outcome.outcome === "SENT") {
       const sentAt = sourcingNow();
@@ -2287,7 +2316,11 @@ export async function reconcileUncertainSourcingMessage(input: {
   if (!message) throw new Error("Sourcing message not found.");
   if (message.status !== "UNCERTAIN") throw new Error("Only UNCERTAIN messages can be reconciled.");
   const now = sourcingNow();
-  if (input.resolution === "CONFIRMED_SENT") {
+  if (isRfqDispatchKind(message.kind)) {
+    if (!await reconcileLinkedRfqAfterOperatorCheck(message, input.resolution)) {
+      throw new Error("The supplier request changed before reconciliation. Open the current message before retrying.");
+    }
+  } else if (input.resolution === "CONFIRMED_SENT") {
     if (message.outboundMessageId) {
       await rawDb.$executeRaw`
         UPDATE "OutboundMessage"
@@ -2341,17 +2374,23 @@ export async function retryFailedSafeMessage(input: {
   if (!message) throw new Error("Sourcing message not found.");
   if (message.status !== "FAILED_SAFE") return { requeued: false, reason: "Only FAILED_SAFE messages can be requeued." };
   if (!message.outboundMessageId) return { requeued: false, reason: "No outbound ledger row." };
-  const rows = await rawDb.$queryRaw<Array<{ id: string }>>`
-    UPDATE "OutboundMessage"
-       SET status = 'PENDING', "nextAttemptAt" = now(), "lastError" = NULL, "updatedAt" = now()
-     WHERE id = ${message.outboundMessageId} AND status = 'FAILED_SAFE' AND attempts < "maxAttempts"
-     RETURNING id
-  `;
-  if (rows.length === 0) return { requeued: false, reason: "Retry limit reached or message is not FAILED_SAFE." };
-  await db.sourcingMessage.update({
-    where: { id: message.id },
-    data: { status: "QUEUED", error: null },
-  });
+  if (isRfqDispatchKind(message.kind)) {
+    if (!await requeueLinkedRfqAfterOwnerRetry(message)) {
+      return { requeued: false, reason: "Retry limit reached or the linked supplier request changed." };
+    }
+  } else {
+    const rows = await rawDb.$queryRaw<Array<{ id: string }>>`
+      UPDATE "OutboundMessage"
+         SET status = 'PENDING', "nextAttemptAt" = now(), "lastError" = NULL, "updatedAt" = now()
+       WHERE id = ${message.outboundMessageId} AND status = 'FAILED_SAFE' AND attempts < "maxAttempts"
+       RETURNING id
+    `;
+    if (rows.length === 0) return { requeued: false, reason: "Retry limit reached or message is not FAILED_SAFE." };
+    await db.sourcingMessage.update({
+      where: { id: message.id },
+      data: { status: "QUEUED", error: null },
+    });
+  }
   await writeAudit({
     action: "sourcing_message.requeued",
     entityType: "SourcingMessage",
