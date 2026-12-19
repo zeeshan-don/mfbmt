@@ -1116,7 +1116,7 @@ export async function extractEnquiryById(
       // snapshot or remove previously corroborated technical fields.
       if (prior?.sourceKey && (unreadableFiles > 0 && recoveredSource)) continue;
       if (reviewed) {
-        if (withholdInlineQuantity && !prior.retiredAt) continue;
+        if (withholdInlineQuantity) continue;
         if (prior.sourceKey !== key || prior.retiredAt) {
           await tx.enquiryItem.update({ where: { id: prior.id }, data: {
             sourceKey: key, retiredAt: null,

@@ -86,6 +86,12 @@ Also quote 27 pcs ${sibling}.`,1250,[{description:sibling, quantity:27}]);
     const after=await db.enquiryItem.findMany({where:{enquiryId:got.id}});
     expect(after).toHaveLength(1);
     expect(after[0]).toMatchObject({ id:got.line.id, quantity:412, quantityToSource:412, reviewStatus:"CONFIRMED", unit:"pcs" });
+    const retiredAt = new Date();
+    await db.enquiryItem.update({ where:{id:got.line.id}, data:{ retiredAt } });
+    await extractEnquiryById(got.id);
+    expect(await db.enquiryItem.findMany({where:{enquiryId:got.id}})).toEqual([
+      expect.objectContaining({id:got.line.id, quantity:412, reviewStatus:"CONFIRMED", retiredAt}),
+    ]);
   });
   it("does not carry a quoted quantity's ambiguity into a current quote",async()=>{
     const got=await readEmail("Please quote 25 pcs "+goods+".\n\nOn Monday Buyer wrote:\n> Please quote 1,250 pcs of the previous item.",25);
