@@ -469,7 +469,7 @@ type BatchLineDraft = {
   allocations: Array<{ demandId: string; enquiryId: string; enquiryItemId: string; quantity: number; unit: string }>;
 };
 
-function buildRfqEmail(input: {
+export function buildRfqEmail(input: {
   roundKey: string;
   supplierName: string;
   correlationToken: string;
@@ -478,6 +478,8 @@ function buildRfqEmail(input: {
 }): { subject: string; body: string; html: string } {
   const subject = `RFQ ${input.roundKey} — ${input.lines.length} line${input.lines.length === 1 ? "" : "s"} — [ARGUS-RFQ:${input.correlationToken}]`;
   const header = "Line | Reference | Product & specification | Qty | Unit | Quantity tiers requested";
+  const quoteBasis = "Please quote supply-only and give the collection point. Leave delivery charges open until the destination is confirmed.";
+  const offerFields = "For each line, please state the unit price and currency, available quantity, standard lead time, MOQ, pack size, offer validity, brand, any specification deviations, available certificates and warranty. If you cannot supply a line, please mark it declined.";
   const rows = input.lines.map(
     (line) =>
       `${line.lineNo} | ${line.lineRef} | ${line.description}${line.specs ? ` (${line.specs})` : ""} | ${line.quantity} | ${line.unit} | ${line.tiers.join(" / ")}`,
@@ -485,13 +487,14 @@ function buildRfqEmail(input: {
   const body = [
     `Dear ${input.supplierName},`,
     "",
-    `Please provide your best delivered quotation for the ${input.lines.length} line(s) below (RFQ ${input.roundKey}).`,
+    `Please quote your best unit prices for the ${input.lines.length} line(s) below (RFQ ${input.roundKey}).`,
+    quoteBasis,
     "Aggregated quantities are indicative and non-binding. Final order quantities may be lower; please state unit prices for each quantity tier requested and your minimum order quantity.",
     "",
     header,
     ...rows,
     "",
-    "For every line please provide: unit price and currency, available quantity, MOQ, pack size, freight and delivery charges, delivery date or lead time, express option if available, offer validity date, brand and specification compliance, certificates, warranty, and whether the line is declined or unavailable.",
+    offerFields,
     input.hasXlsx
       ? "A spreadsheet with editable quotation columns is attached. You may reply with the completed spreadsheet or in the email body."
       : "You may reply in the email body or with a spreadsheet.",
@@ -503,11 +506,12 @@ function buildRfqEmail(input: {
   ].join("\n");
   const escape = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const html = `<p>Dear ${escape(input.supplierName)},</p>
-<p>Please provide your best delivered quotation for the ${input.lines.length} line(s) below (RFQ ${escape(input.roundKey)}). Aggregated quantities are indicative and non-binding. Final order quantities may be lower; please state unit prices for each quantity tier requested and your minimum order quantity.</p>
+<p>Please quote your best unit prices for the ${input.lines.length} line(s) below (RFQ ${escape(input.roundKey)}). Aggregated quantities are indicative and non-binding. Final order quantities may be lower; please state unit prices for each quantity tier requested and your minimum order quantity.</p>
+<p>${escape(quoteBasis)}</p>
 <table border="1" cellpadding="6" cellspacing="0"><thead><tr><th>Line</th><th>Reference</th><th>Product &amp; specification</th><th>Qty</th><th>Unit</th><th>Quantity tiers requested</th></tr></thead><tbody>
 ${input.lines.map((line) => `<tr><td>${line.lineNo}</td><td>${escape(line.lineRef)}</td><td>${escape(line.description)}${line.specs ? ` (${escape(line.specs)})` : ""}</td><td>${line.quantity}</td><td>${escape(line.unit)}</td><td>${line.tiers.join(" / ")}</td></tr>`).join("\n")}
 </tbody></table>
-<p>For every line please provide: unit price and currency, available quantity, MOQ, pack size, freight and delivery charges, delivery date or lead time, express option if available, offer validity date, brand and specification compliance, certificates, warranty, and whether the line is declined or unavailable.</p>
+<p>${escape(offerFields)}</p>
 <p>${input.hasXlsx ? "A spreadsheet with editable quotation columns is attached. You may reply with the completed spreadsheet or in the email body." : "You may reply in the email body or with a spreadsheet."}</p>
 <p>Please reply to this email and keep [ARGUS-RFQ:${escape(input.correlationToken)}] in the subject and the line numbers/references unchanged.</p>
 <p>Regards,<br/>Procurement</p>`;

@@ -1,3 +1,5 @@
+import { env } from "../env";
+import { isStandaloneOwnerAlert } from "../email/ownerAlertFormat";
 import { z } from "zod";
 import { governorEnabled, reviewWithGovernor } from "./governor";
 import { AIClassificationResponseSchema, type ClassificationResult } from "../validation/extraction";
@@ -285,6 +287,19 @@ async function loadClassificationFeedback(organizationId?: string | null): Promi
 }
 
 export async function classifyMessage(input: ClassifyInput): Promise<ClassificationOutput> {
+  if (!input.excludedCategory && isStandaloneOwnerAlert(input, env.APP_URL)) {
+    return {
+      result: {
+        classification: "BUSINESS_OTHER",
+        confidence: 0.99,
+        reason: "This is an Argus owner notification, not a customer enquiry.",
+        mentionsProducts: false,
+        isQuotationRequest: false,
+      },
+      source: "rule",
+      needsReview: false,
+    };
+  }
   const rule = ruleClassify(input);
   const excluded = input.excludedCategory;
 
