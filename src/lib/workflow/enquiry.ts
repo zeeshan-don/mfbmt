@@ -741,6 +741,7 @@ export async function extractEnquiryById(
     ? storedBodyTables.length ? verifyNativeBodySchedule(email.body,storedBodyTables,sourceMeta.simpleBodyTable===true) : verifyBodySchedule(email.body)
     : {kind:"absent" as const};
   let verifiedBody = false;
+  let ambiguousBodyTableQuantity = false;
   let knownBodyCustomer = false;
   if (flatBody.kind === "hold") packet.issues.push(flatBody.reason);
   if (flatBody.kind === "verified" && sourceMessage && !sourceMeta.bodyTruncated && (sourceMessage.body?.length ?? 0)<20_000) {
@@ -748,21 +749,31 @@ export async function extractEnquiryById(
     if (flatBody.unresolvedContext) packet.issues.push(flatBody.unresolvedContext);
     {
       const parsed = readDemandTable(flatBody.table,true);
+      ambiguousBodyTableQuantity = parsed.rows.some(row => row.issues.includes("quantity_notation_ambiguous"));
+      if (ambiguousBodyTableQuantity) packet.issues.push(ambiguousOrderQuantityReason);
       if (!parsed.recognized || parsed.issues.length || parsed.rows.length !== flatBody.spans.length ||
-          parsed.rows.some((r,i)=>r.rowNumber!==flatBody.spans[i].from || r.issues.some(issue=>issue!=="unit_missing_or_invalid") || (!r.unit && !/^[a-z]{1,10}$/i.test(String(r.fields.unit?.value ?? "").trim())) || !r.quantity)) {
+          parsed.rows.some((row, i) => {
+            const ambiguous = row.issues.includes("quantity_notation_ambiguous");
+            return row.rowNumber !== flatBody.spans[i].from ||
+              row.issues.some(issue => issue !== "unit_missing_or_invalid" &&
+                !(ambiguous && ["quantity_notation_ambiguous", "quantity_missing_or_invalid"].includes(issue))) ||
+              (!row.unit && !/^[a-z]{1,10}$/i.test(String(row.fields.unit?.value ?? "").trim())) ||
+              (!row.quantity && !ambiguous);
+          })) {
         packet.issues.push("The original email table could not be mapped completely.");
       } else {
         for (const [i,row] of parsed.rows.entries()) packet.rows.push({
           ...row,sourceDocumentId:sourceMessage.id,filename:"Email body",
           key:JSON.stringify([sourceMessage.id,"body-schedule",flatBody.spans[i].from,flatBody.spans[i].to]),
         });
-        verifiedBody=true;
+        verifiedBody = !ambiguousBodyTableQuantity;
         if (parsed.rows.some(r=>!r.unit)) packet.issues.push("The original body unit codes were retained; unfamiliar units require confirmation before sourcing.");
         const customer = enquiry.contactId ? await db.contact.findUnique({where:{id:enquiry.contactId},select:{kind:true}}) : null;
         knownBodyCustomer = customer?.kind==="CUSTOMER";
         const role=packet.decisions.find(d=>d.sourceDocumentId===sourceMessage.id);
-        if(role) Object.assign(role,{role:"PROCUREMENT_DEMAND",decision:"EXTRACT_ROWS",confidence:1,
-          rationale:"Each requested body row, including its quantity and unit, maps to a unique span in the retained message."});
+        if(role) Object.assign(role,{role:"PROCUREMENT_DEMAND",decision:"EXTRACT_ROWS",confidence:ambiguousBodyTableQuantity ? 0.8 : 1,
+          rationale:ambiguousBodyTableQuantity ? "Original body rows were captured, but a written quantity needs clarification." :
+            "Each requested body row, including its quantity and unit, maps to a unique span in the retained message."});
         if (!knownBodyCustomer || sourceMessage.direction!=="INBOUND" || enquiry.classification!=="RFQ" ||
           (enquiry.classificationConfidence ?? 0)<0.65 || /could not be downloaded/i.test(enquiry.reviewReason ?? "")) {
           packet.issues.push("The source rows were read, but this sender or quotation request still needs confirmation.");
@@ -806,7 +817,7 @@ export async function extractEnquiryById(
   // the existing conversational path. Attachment correspondence supplies context.
   const bodyTables = hasAttachments ? [] : storedBodyTables
     .filter((table) => readDemandTable(table, true).rows.length > 0);
-  const directMessage = !hasAttachments && !verifiedBody && (hasExplicitMessageDemand(email.body) || bodyTables.length > 0);
+  const directMessage = !hasAttachments && !verifiedBody && !ambiguousBodyTableQuantity && (hasExplicitMessageDemand(email.body) || bodyTables.length > 0);
   const ambiguousEmailQuantity = directMessage && bodyTables.length===0 && sourceMessage?.channel==="EMAIL" &&
     ambiguousInlineOrderQuantities(email.body).length>0;
   if(ambiguousEmailQuantity) packet.issues.push(ambiguousOrderQuantityReason);
@@ -1282,7 +1293,7 @@ export async function extractEnquiryById(
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
           : sourceHistoryHold ? sourceHistoryReason
-          : ambiguousEmailQuantity ? ambiguousOrderQuantityReason
+          : (ambiguousEmailQuantity || ambiguousBodyTableQuantity) ? ambiguousOrderQuantityReason
           : sourceIncomplete ? (sourceMeta.attachmentFetchIncomplete
             ? "An email attachment was not retrieved. Recover the missing source before sourcing."
             : "The retained message may be truncated. Recover its complete body before sourcing.")

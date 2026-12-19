@@ -7,6 +7,13 @@ const dotGrouping = /^(?:\d{1,3}(?:\.\d{3}){2,}(?:,\d+)?|\d{1,3}(?:\.\d{3})+,\d+
 
 export const ambiguousOrderQuantityReason="The original order quantity uses a comma that may mean a decimal or a thousands separator. Ask for the quantity in unambiguous notation before sourcing.";
 
+/** A mapped *text* quantity cell has a role, but not necessarily a locale.
+ * Typed numeric workbook values use their actual value instead of this check. */
+export function ambiguousTextOrderQuantityCell(raw: string): boolean {
+  const match = raw.trim().match(/^(\d{1,3},\d{3})(?:\s+([a-z][a-z0-9²³ .]*))?$/i);
+  return Boolean(match && (!match[2] || procurementUnit(match[2])));
+}
+
 /** Read only quantity tokens bound to explicit units in the current request.
  * One comma plus exactly three places can be a grouping or decimal separator.
  * A second truly explicit grouping example in the same request can establish

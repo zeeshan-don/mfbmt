@@ -64,6 +64,19 @@ describe("body schedule through normal mail intake",()=>{
     const rows=await db.enquiryItem.findMany({where:{enquiryId:id}});
     expect(rows).toHaveLength(1); expect(rows[0]).toMatchObject({quantity:45,unit:"pcs"});
   });
+  it.each([false,true])("holds an ambiguous mapped text quantity without guessing it (HTML=%s)",async(htmlOnly)=>{
+    if(!await db.sourcingPolicy.findFirst()) await db.sourcingPolicy.create({data:{organizationId:"org_mfbmt",outreachEnabled:true}});
+    const body="Please quote the following items.\nDescription\nQuantity\nUnit\nM12 hex bolt DIN 933 A2-70\n1,250\nPCS\nM8 washer DIN 125\n40\nPCS\nThanks";
+    const html="<p>Please quote the following items.</p><table><tr><th>Description</th><th>Quantity</th><th>Unit</th></tr><tr><td>M12 hex bolt DIN 933 A2-70</td><td>1,250</td><td>PCS</td></tr><tr><td>M8 washer DIN 125</td><td>40</td><td>PCS</td></tr></table><p>Thanks</p>";
+    const id=await accept(htmlOnly?"":body,false,htmlOnly?html:undefined);
+    expect(await extractEnquiryById(id)).toMatchObject({items:2,requiresReview:true});
+    const rows=await db.enquiryItem.findMany({where:{enquiryId:id,retiredAt:null},orderBy:{lineNo:"asc"}});
+    expect(rows.map(row=>row.quantity)).toEqual([null,40]);
+    expect(JSON.parse(rows[0].extractedJson??"{}").procurementIssues).toContain("quantity_notation_ambiguous");
+    expect((await db.enquiry.findUniqueOrThrow({where:{id}})).reviewReason).toMatch(/thousands separator/i);
+    expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:id}}})).toBe(0);
+    expect(await db.outboundMessage.count()).toBe(0);
+  });
   it("retains a written unfamiliar unit without converting it or releasing supplier work",async()=>{
     if(!await db.sourcingPolicy.findFirst()) await db.sourcingPolicy.create({data:{organizationId:"org_mfbmt",outreachEnabled:true}});
     const body=["Please quote the following items.","PR","Code","Details","Additional details","Qty","Unit","Plant",

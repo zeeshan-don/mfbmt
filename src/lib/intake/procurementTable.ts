@@ -1,6 +1,7 @@
 import type { ExtractedTable } from "./documents-core";
 import type { WorkbookCell, WorkbookRow } from "./workbookEvidence";
 import { procurementQuantity, procurementUnit } from "../catalog/procurementUnits";
+import { ambiguousTextOrderQuantityCell } from "./orderQuantityNotation";
 
 type Column = {
   field: string;
@@ -140,7 +141,12 @@ function readQuantity(row: WorkbookRow, columns: Column[], target: Column | unde
     return { ...result, quantity: cell.value, quantityMethod: "numeric" };
   }
   if (delimited) {
-    const parsed = procurementQuantity(text(cell));
+    const raw = text(cell);
+    if (ambiguousTextOrderQuantityCell(raw)) {
+      const statedUnit = procurementUnit(raw.trim().replace(/^\d{1,3},\d{3}\s*/, ""));
+      return { ...result, inlineUnit: statedUnit, issue: "quantity_notation_ambiguous" };
+    }
+    const parsed = procurementQuantity(raw);
     return { ...result, quantity: parsed.quantity, inlineUnit: parsed.unit, quantityMethod: parsed.quantity == null ? "unresolved" : "delimited_quantity" };
   }
   return result;
