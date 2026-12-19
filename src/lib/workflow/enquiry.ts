@@ -13,7 +13,8 @@ import { addExtractionHold, governExtraction } from "../intake/extractionGoverno
 import { verifyVisualDemand } from "../intake/visualDemandVerification";
 import { agreeOnVisualDemand, completeVisualReadForDocuments, type ConfirmedImageLine } from "../intake/visualDemandAgreement";
 import { visualCoverageIssue } from "../intake/visualSourceCoverage";
-import { ambiguousInlineOrderQuantities, ambiguousOrderQuantityReason } from "../intake/orderQuantityNotation";
+import { legacyOriginalExcerpt } from "../intake/legacySourceEvidence";
+import { ambiguousInlineAmountInterpretations, ambiguousInlineOrderQuantities, ambiguousOrderQuantityReason } from "../intake/orderQuantityNotation";
 import { emailCountProof } from "../intake/emailCountEvidence";
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { verifyBodySchedule,verifyNativeBodySchedule } from "../intake/bodyScheduleProof";
@@ -998,6 +999,16 @@ export async function extractEnquiryById(
   // clause explicitly matched to that row) can establish an item attribute.
   // Never fill blanks from concatenated emails, drawings, or spreadsheet rows.
 
+  const inlineQuantityExcerpts = new Map<ItemDraft, string>();
+  const excerptClaims = new Map<string, number>();
+  if (ambiguousEmailQuantity) for (const item of extraction.items) {
+    if ("sourceKey" in item) continue;
+    const excerpt = legacyOriginalExcerpt(item, [], email.body);
+    if (!excerpt) continue;
+    inlineQuantityExcerpts.set(item, excerpt);
+    excerptClaims.set(excerpt, (excerptClaims.get(excerpt) ?? 0) + 1);
+  }
+
   const persisted = await db.$transaction(async (tx) => {
     // A write to the tenant-scoped parent locks this enquiry before reading or
     // assigning line numbers. Both normal retries and forced reads use this lock.
@@ -1024,8 +1035,26 @@ export async function extractEnquiryById(
     let lineNo = existing.reduce((largest, line) => Math.max(largest, line.lineNo), 0) + 1;
     for (const item of extraction.items) {
       const sourceRow = "sourceKey" in item ? item as PacketItem : null;
-      const key = sourceRow?.sourceKey ?? JSON.stringify(["legacy", item.sourceRef, itemDedupeKey(item)]);
       const ref = item.sourceEvidence?.rowRef ?? item.sourceRef ?? null;
+      const legacyKey = (quantity: number | null) => JSON.stringify(["legacy", item.sourceRef, itemDedupeKey({ ...item, quantity })]);
+      // Bind suppression to this original product row, never to an ambiguous
+      // amount elsewhere in the message. The held key must not depend on which
+      // of the two amounts a model guessed on a given read.
+      const inlineExcerpt = inlineQuantityExcerpts.get(item);
+      const ambiguousInterpretations = inlineExcerpt !== undefined && excerptClaims.get(inlineExcerpt) === 1
+        ? ambiguousInlineAmountInterpretations(inlineExcerpt, item.unit) : [];
+      const withholdInlineQuantity = item.quantity != null && ambiguousInterpretations.includes(item.quantity);
+      const normalizedQuantity = withholdInlineQuantity ? null : item.quantity;
+      const key = sourceRow?.sourceKey ?? (withholdInlineQuantity
+        ? JSON.stringify(["legacy_ambiguous_quantity", ref, itemDedupeKey({ ...item, quantity: null })]) : legacyKey(item.quantity));
+      const oldInlineMatches = withholdInlineQuantity && !byKey.has(key)
+        ? ambiguousInterpretations.flatMap(amount => {
+          const old = byKey.get(legacyKey(amount));
+          return old && !old.retiredAt ? [old] : [];
+        }) : [];
+      // Do not add another candidate to a pre-existing collision, or rewrite
+      // which prior row an owner authored. The packet remains held.
+      if (oldInlineMatches.length > 1) continue;
       // Only a unique, exact row locator can migrate an older owner correction.
       const oldLocator = sourceRow?.procurementEvidence;
       const alternateRef = oldLocator?.sheet ? `${oldLocator.filename} · ${oldLocator.sheet} row ${oldLocator.rowNumber}` : null;
@@ -1079,7 +1108,7 @@ export async function extractEnquiryById(
         createdIds.push(repaired.id);
         continue;
       }
-      const prior = byKey.get(key) ?? (historical.length === 1 ? historical[0] : undefined);
+      const prior = byKey.get(key) ?? oldInlineMatches[0] ?? (historical.length === 1 ? historical[0] : undefined);
       const reviewed = prior && (prior.specSource !== "EXTRACTED" || prior.specConfirmedAt != null || prior.reviewStatus === "CONFIRMED" || prior.approvedOfferId != null);
       if (prior) retained.add(prior.id);
       if (prior?.reviewStatus === "REJECTED") continue;
@@ -1087,6 +1116,7 @@ export async function extractEnquiryById(
       // snapshot or remove previously corroborated technical fields.
       if (prior?.sourceKey && (unreadableFiles > 0 && recoveredSource)) continue;
       if (reviewed) {
+        if (withholdInlineQuantity && !prior.retiredAt) continue;
         if (prior.sourceKey !== key || prior.retiredAt) {
           await tx.enquiryItem.update({ where: { id: prior.id }, data: {
             sourceKey: key, retiredAt: null,
@@ -1110,10 +1140,14 @@ export async function extractEnquiryById(
         // Only update an exact stable match; an owner-confirmed line (handled
         // above) must never be changed by a model review.
         if (prior && !prior.retiredAt && item.rowReview?.flags.some((flag) => flag.startsWith("governor_"))) {
+          const quantityMissingFields = withholdInlineQuantity
+            ? [...new Set([...parseJson<string[]>(prior.missingFields, []), "Quantity"])] : null;
           await tx.enquiryItem.update({ where: { id: prior.id }, data: {
             reviewStatus: "NEEDS_REVIEW",
+            ...(quantityMissingFields ? { sourceKey: key, quantity: null, quantityToSource: 0, missingFields: stringifyJson(quantityMissingFields) } : {}),
             extractedJson: stringifyJson({
               ...parseJson<Record<string, unknown>>(prior.extractedJson, {}),
+              ...(quantityMissingFields ? { quantity: null, missingFields: quantityMissingFields } : {}),
               rowReview: item.rowReview,
             }),
           } });
@@ -1126,7 +1160,7 @@ export async function extractEnquiryById(
       // to convert it. The unit parser and persisted issues keep this row held.
       const resolvedUnit = procurementUnit(item.unit) ?? (/^[a-z]{1,10}$/i.test(literalBodyUnit) ? literalBodyUnit : null);
       const missingFields = procurementReadiness({
-        description: item.description, quantity: item.quantity, unit: resolvedUnit,
+        description: item.description, quantity: normalizedQuantity, unit: resolvedUnit,
         missingFields: stringifyJson(item.missingFields),
         category: item.category,
         industrialSpecJson: item.industrialSpec ? stringifyJson(item.industrialSpec) : null,
@@ -1143,7 +1177,7 @@ export async function extractEnquiryById(
         schedule: item.schedule ?? null,
         standard: item.standard ?? null,
         unit: resolvedUnit,
-        quantity: item.quantity,
+        quantity: normalizedQuantity,
         missingFields: stringifyJson(missingFields),
         confidence: stringifyJson(item.confidence ?? {}),
         sourceRef: item.sourceEvidence?.rowRef ?? item.sourceRef ?? null,
@@ -1154,6 +1188,7 @@ export async function extractEnquiryById(
         // can tell vision extraction from a text-only fallback.
         extractedJson: stringifyJson({
           ...item,
+          ...(withholdInlineQuantity ? { quantity: null, missingFields } : {}),
           messageId: /^Email body/i.test(item.sourceRef ?? "") ? sourceMessage?.id ?? null : undefined,
           extractionQuality: {
             source: extraction.source,
@@ -1188,10 +1223,10 @@ export async function extractEnquiryById(
         : prior ? await tx.enquiryItem.update({
             where: { id: prior.id },
             data: { ...data, sourceKey: key, retiredAt: null, inventoryStatus: "UNCHECKED",
-              inventoryCheckedAt: null, quantityFromStock: 0, quantityToSource: item.quantity ?? 0,
+              inventoryCheckedAt: null, quantityFromStock: 0, quantityToSource: normalizedQuantity ?? 0,
               matchedProductId: null, stockMatchStatus: null },
           })
-          : await tx.enquiryItem.create({ data: { ...data, enquiryId: enquiry.id, lineNo: lineNo++, sourceKey: key, quantityToSource: item.quantity ?? 0 } });
+          : await tx.enquiryItem.create({ data: { ...data, enquiryId: enquiry.id, lineNo: lineNo++, sourceKey: key, quantityToSource: normalizedQuantity ?? 0 } });
       retained.add(updated.id);
       byKey.set(key, updated);
       if (updated.inventoryStatus === "UNCHECKED") createdIds.push(updated.id);

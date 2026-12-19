@@ -33,3 +33,13 @@ export function ambiguousInlineOrderQuantities(authoredBody:string) {
   // or conversion can be assumed merely to avoid a review.
   return clearlyGrouped && !conflicting ? [] : tokens.filter(({raw})=>oneComma.test(raw));
 }
+
+
+/** Both possible readings of an ambiguous quantity in an independently bound
+ * source excerpt. Neither value is safe to publish as an order quantity. */
+export function ambiguousInlineAmountInterpretations(excerpt: string, unit: string | null | undefined): number[] {
+  const explicitUnit = procurementUnit(unit);
+  if (!explicitUnit) return [];
+  return [...new Set(ambiguousInlineOrderQuantities(excerpt).filter(token => token.unit === explicitUnit)
+    .flatMap(token => [Number(token.raw.replace(",", "")), Number(token.raw.replace(",", "."))]))];
+}
