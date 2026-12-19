@@ -47,6 +47,8 @@ it("rejects a delayed 11-piece original when the revised aggregate is 10, even w
     expect(proveAmendedPrice({...changed,quantity},row,{lineNo:1,lineRef:"L1"},when,when.toISOString(),changed.rfc)?.kind ?? null,basis).toBe(expected);
   }
   expect(tableQuoteBasis(["Quoted quantity","UOM"],["1,250","pcs"]).contradictory).toBe(true);
+  expect(tableQuoteBasis(["Available quantity","UOM"],["11","pcs"]).capacity).toEqual({quantity:11,unit:"pcs"});
+  expect(tableQuoteBasis(["Available quantity","UOM"],["11",""]).capacity).toBeNull();
 });
 
 it("uses only bounded native provider receipt timestamps, never a sender Date or a local fallback", () => {
@@ -297,7 +299,7 @@ describe("grouped negotiations with separate inboxes", () => {
       expect((await db.sourcingOfferVersion.findUniqueOrThrow({ where: { id: proven.id } })).status).toBe("VALID");
       expect((await computeAllocationCandidate(id, {preview:true})).preview?.standardTotal).toBe(460);
       // Even a direct amendment reply cannot evict the usable revised offer without allocatable stock.
-      for (const [label, avail] of [["no-capacity",""], ["too-small","available 4 pcs"]]) {
+      for (const [label, avail] of [["no-capacity",""], ["too-small","available 4 pcs"], ["dimension","Reel of 20 m cable"], ["wrong-unit","available 600 kg"], ["unitless-stock","stock: 99"]]) {
         const incomplete = gmailReply(label, 40, 22);
         await expect(ingestUnattendedSupplierReply({ ...incomplete, providerReceivedAt: incomplete.receivedAt,
           inReplyTo: "<unique-amendment@fixture.example>", body: incomplete.body.replace("10 pcs | ", "").replace("available 100 pcs",avail)

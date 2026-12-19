@@ -902,7 +902,9 @@ export async function parseSupplierReply(input: {
       if (!existing || (existing.ambiguous && !row.ambiguous) || (!existing.declined && row.declined && existing.ambiguous)) {
         byLine.set(row.lineNo, row);
       } else if (existing.unitPrice != null && row.unitPrice != null && Math.abs(existing.unitPrice - row.unitPrice) <= 1e-9 && existing.quoteBasisEvidence && row.quoteBasisEvidence &&
-        (row.quoteBasisEvidence.contradictory || new Set([...existing.quoteBasisEvidence.stated,...row.quoteBasisEvidence.stated].map(q=>JSON.stringify([q.quantity,q.unit]))).size > 1)) {
+        (row.quoteBasisEvidence.contradictory || (existing.quoteBasisEvidence.capacity && row.quoteBasisEvidence.capacity &&
+          (existing.quoteBasisEvidence.capacity.quantity !== row.quoteBasisEvidence.capacity.quantity ||
+           existing.quoteBasisEvidence.capacity.unit !== row.quoteBasisEvidence.capacity.unit)) || new Set([...existing.quoteBasisEvidence.stated,...row.quoteBasisEvidence.stated].map(q=>JSON.stringify([q.quantity,q.unit]))).size > 1)) {
         existing.quoteBasisEvidence.contradictory = true;
       } else if (existing.unitPrice != null && row.unitPrice != null && Math.abs(existing.unitPrice - row.unitPrice) > 1e-9) {
         // Contradictory attachment/body: keep unresolved for that row.

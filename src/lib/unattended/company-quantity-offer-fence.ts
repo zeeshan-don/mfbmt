@@ -82,7 +82,7 @@ export async function companyQuantityOfferFence(enquiryId: string, client: Prism
   }
   if (!cutoffs.size) return complete();
   const offers = await client.sourcingOfferVersion.findMany({ where: { enquiryId },
-    select: { id: true, batchId: true, batchLineId: true, enquiryItemId: true, supplierId: true, unitPrice:true, evidenceJson: true, sourceReplyId: true } });
+    select: { id: true, batchId: true, batchLineId: true, enquiryItemId: true, supplierId: true, unitPrice:true, quantityAvailable:true, evidenceJson: true, sourceReplyId: true } });
   const split = await isSplitMailboxMode();
   const mailbox = split ? await getMailboxConnection("PROCUREMENT") : null;
   const replies = await client.supplierEmailReply.findMany({ where: { matchingStatus: "MATCHED", id: { in: offers.flatMap(o => o.sourceReplyId ? [o.sourceReplyId] : []) } },
@@ -104,7 +104,7 @@ export async function companyQuantityOfferFence(enquiryId: string, client: Prism
     const reconstructed = reply && corr && rows.length === 1 && rows[0].unitPrice === Number(offer.unitPrice) && proveAmendedPrice(
       { id:cutoff.amendmentId, quantity:cutoff.quantity, unit:cutoff.unit, sentAt:cutoff.time, rfc:cutoff.rfc }, rows[0], cutoff,
       reply.receivedAt, corr.providerReceivedAt, reply.inReplyTo);
-    if (!reconstructed || !proof || proof.kind !== reconstructed.kind || proof.amendmentId !== cutoff.amendmentId || proof.quantity !== cutoff.quantity || proof.unit !== cutoff.unit ||
+    if (!reconstructed || reconstructed.capacity !== offer.quantityAvailable || !proof || proof.kind !== reconstructed.kind || proof.amendmentId !== cutoff.amendmentId || proof.quantity !== cutoff.quantity || proof.unit !== cutoff.unit ||
         proof.sourceRef !== evidence.sourceRef || !["QUOTED_QUANTITY","EXACT_REPLY_TO"].includes(String(proof.kind)) ||
         !reply || !corr || typeof corr.providerReceivedAt !== "string" || corr.providerReceivedAt !== reply.receivedAt.toISOString() ||
         (split && (!mailbox || mailbox.status !== "CONNECTED" || reply.provider !== mailbox.provider || reply.mailboxRole !== "PROCUREMENT" ||

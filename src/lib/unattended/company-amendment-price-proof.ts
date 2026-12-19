@@ -4,7 +4,7 @@ import { procurementUnit } from "../catalog/procurementUnits";
 import type { SupplierReplyRow } from "./extract";
 
 type Requirement = { id: string; sentAt: number; quantity: number; unit: string; rfc: string | null };
-export type AmendmentPriceProof = { amendmentId: string; quantity: number; unit: string; sourceRef: string; kind: "QUOTED_QUANTITY" | "EXACT_REPLY_TO" };
+export type AmendmentPriceProof = { amendmentId: string; quantity: number; unit: string; sourceRef: string; capacity: number | null; kind: "QUOTED_QUANTITY" | "EXACT_REPLY_TO" };
 
 /** Load the exact last price-changing amendment for each supplier line. No thread-only correlation. */
 export async function inboundAmendmentRequirements(batchId: string) {
@@ -64,7 +64,10 @@ export function proveAmendedPrice(requirement: Requirement | null | undefined, r
       storedNative !== receivedAt.toISOString() || receivedAt.getTime() <= requirement.sentAt) return null;
   const evidence = row.quoteBasisEvidence;
   if (!evidence || evidence.contradictory !== false || !Array.isArray(evidence.stated) || evidence.stated.some(q => !q || q.quantity !== requirement.quantity || q.unit !== requirement.unit)) return null;
+  const capacity = evidence.capacity?.unit === requirement.unit ? evidence.capacity.quantity : null;
+  const packed = row.packSize && row.packSize > 0 ? Math.ceil(requirement.quantity / row.packSize - 1e-9) * row.packSize : requirement.quantity;
+  if (!row.declined && (capacity == null || !Number.isFinite(capacity) || capacity < Math.max(packed,row.moq ?? 0) - 1e-9)) return null;
   const kind = evidence.quoted?.quantity === requirement.quantity && evidence.quoted.unit === requirement.unit ? "QUOTED_QUANTITY"
     : requirement.rfc && inReplyTo?.trim() === requirement.rfc ? "EXACT_REPLY_TO" : null;
-  return kind ? { amendmentId: requirement.id, quantity: requirement.quantity, unit: requirement.unit, sourceRef: row.sourceRef, kind } : null;
+  return kind ? { capacity, amendmentId: requirement.id, quantity: requirement.quantity, unit: requirement.unit, sourceRef: row.sourceRef, kind } : null;
 }
