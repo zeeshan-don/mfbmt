@@ -22,6 +22,8 @@ import { captureProcurementEmail } from "../procurement/emailCapture";
 import { JOB_TYPES } from "../constants";
 import { getMailboxAccessToken, listMailboxConnections, updateMailboxPollState, type MailboxRole, type MailboxRow } from "./mailboxes";
 import { pollSplitGmailInbox, type GmailSplitContinuation } from "./gmailSplitInbox";
+import { isOwnMailboxDeliveryCheck } from "./mailboxDeliveryCheck";
+import { MAILBOX_CHECK_HEADER, MAILBOX_CHECK_SUBJECT, singleMailboxCheckAddress } from "./mailboxCheckContent";
 
 /**
  * Automatic mailbox intake.
@@ -478,6 +480,12 @@ async function gmailMessage(
   const references = header(payload, "References");
   const acc = { plain: "", html: "", attachments: [] as Array<{ filename: string; attachmentId: string }> };
   collectParts(payload, acc);
+  if (mailboxContext && subject === MAILBOX_CHECK_SUBJECT && await isOwnMailboxDeliveryCheck({
+    mailbox: mailboxContext, provider: "gmail", from: singleMailboxCheckAddress(rawFrom),
+    to: singleMailboxCheckAddress(header(payload, "To")), subject, body: acc.plain,
+    checkId: header(payload, MAILBOX_CHECK_HEADER),
+    hasOtherContent: payload.mimeType?.toLowerCase() !== "text/plain" || Boolean(acc.html || acc.attachments.length || header(payload, "Cc") || header(payload, "Bcc")),
+  })) return { ok: true, ingested: false };
 
   const attachmentFailures: string[] = [];
   const attachments: Array<{ filename: string; buffer: Buffer }> = [];
@@ -840,7 +848,7 @@ async function ensureGmailWatch(
 // ---------------------------------------------------------------------------
 
 const GRAPH_SELECT =
-  "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,toRecipients,receivedDateTime,body,hasAttachments";
+  "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,toRecipients,ccRecipients,bccRecipients,receivedDateTime,body,hasAttachments";
 
 /** Metadata-only select used for the first Sent Items pass. The body is fetched
  * later, only for messages that look like procurement mail. */
@@ -872,6 +880,8 @@ type GraphMessage = {
   hasAttachments?: boolean;
   internetMessageHeaders?: Array<{ name?: string; value?: string }>;
   toRecipients?: Array<{ emailAddress?: { address?: string; name?: string } }>;
+  ccRecipients?: Array<{ emailAddress?: { address?: string; name?: string } }>;
+  bccRecipients?: Array<{ emailAddress?: { address?: string; name?: string } }>;
   /** Present when a delta page reports a message removed from the folder. */
   "@removed"?: { reason?: string };
 };
@@ -891,6 +901,13 @@ type MessageOutcome = {
 async function graphIngest(token: string, message: GraphMessage, mailboxContext: MailboxContext = null): Promise<MessageOutcome> {
   const from = parseEmailAddress(message.from?.emailAddress?.address ?? "");
   if (!from) throw new Error("Message has no usable sender address.");
+  if (mailboxContext && message.subject === MAILBOX_CHECK_SUBJECT && await isOwnMailboxDeliveryCheck({
+    mailbox: mailboxContext, provider: "microsoft365", from,
+    to: message.toRecipients?.length === 1 ? message.toRecipients[0]?.emailAddress?.address ?? null : null,
+    subject: message.subject, body: message.body?.content ?? "", checkId: graphHeader(message, MAILBOX_CHECK_HEADER),
+    hasOtherContent: message.hasAttachments !== false || (message.body?.contentType ?? "").toLowerCase() !== "text" ||
+      Boolean(message.ccRecipients?.length || message.bccRecipients?.length),
+  })) return { ingested: false, ignored: true, outcome: "IGNORED", attachmentsProcessed: 0, attachmentsFailed: 0 };
 
   // Contact exclusions are checked before any attachment is downloaded.
   const exclusion = await isSenderExcluded({ channel: "EMAIL", from });

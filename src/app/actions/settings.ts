@@ -29,6 +29,8 @@ import { saveProcurementAutomationPolicy } from "@/lib/procurement/automation";
 import crypto from "node:crypto";
 import { clearIntegration } from "@/lib/integrations/store";
 import { normalizeMailboxRole } from "@/lib/email/mailboxes";
+import { sendMailboxDeliveryCheck } from "@/lib/email/mailboxDeliveryCheck";
+import { runWithTenant } from "@/lib/tenant";
 
 export async function processPreviewJobsAction() {
   if (env.VERCEL_ENV !== "preview") return;
@@ -57,6 +59,17 @@ export async function processPreviewJobsAction() {
 function str(value: FormDataEntryValue | null): string | null {
   const text = String(value ?? "").trim();
   return text.length > 0 ? text : null;
+}
+
+export async function sendMailboxDeliveryCheckAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+  const role = normalizeMailboxRole(String(formData.get("role") ?? ""));
+  if (!role) redirect("/settings?mailboxCheck=" + encodeURIComponent("Choose one verified mailbox role.") + "#email");
+  const result = await runWithTenant({ organizationId: user.organizationId, userId: user.id, source: "internal" }, () =>
+    sendMailboxDeliveryCheck({ role, previewToken: String(formData.get("previewToken") ?? ""), actor: { id: user.id, name: user.name } }));
+  revalidateOrgPath(user.organizationId, "/settings");
+  redirect("/settings?mailboxCheck=" + encodeURIComponent(result.detail) + "#email");
 }
 
 export async function testIntegrationAction(formData: FormData) {
