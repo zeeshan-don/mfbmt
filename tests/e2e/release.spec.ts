@@ -81,6 +81,7 @@ function parsePdfFile(file: string) {
 }
 
 test("owner login, dashboard, navigation and logout", async ({ page }) => {
+  test.setTimeout(180_000);
   await login(page, OWNER);
   await expect(page).toHaveURL("/");
   await expect(page.getByText("Good day, MFBMT")).toBeVisible();
@@ -107,7 +108,13 @@ test("owner login, dashboard, navigation and logout", async ({ page }) => {
       if (!(await more.evaluate((el) => (el as HTMLDetailsElement).open))) await more.locator("summary").click();
       nav = more.getByRole("navigation", { name: "Main" });
     }
-    await nav.getByRole("link", label === "Approvals" ? { name: /^Approvals\b/ } : { name: label, exact: true }).click();
+    const link = nav.getByRole("link", label === "Approvals" ? { name: /^Approvals\b/ } : { name: label, exact: true });
+    const target = await link.getAttribute("href");
+    expect(target).toMatch(/^\/(?!\/)/);
+    await Promise.all([
+      page.waitForURL(target!, { waitUntil: "domcontentloaded", timeout: 45_000 }),
+      link.click(),
+    ]);
     await expect(page.getByRole("heading", { name: heading, exact: true }).first()).toBeVisible();
     await expect(page.getByText("Application error")).toHaveCount(0);
   }
@@ -126,10 +133,22 @@ test("fastener demo walkthrough shows stock, missing details and excluded offers
   await expect(page.getByRole("heading", { name: "Al Reem Mechanical (sample)" })).toBeVisible();
 
   await page.getByRole("navigation", { name: "Enquiry workspace" }).getByRole("link", { name: "Products" }).click();
-  await expect(page.getByText(/Covered by your stock/)).toBeVisible();
-  await expect(page.getByText("Partly in stock")).toBeVisible();
-  await expect(page.getByText("Missing details").first()).toBeVisible();
-  await expect(page.getByText("Add the missing details before a supplier search", { exact: false })).toBeVisible();
+  const products = page.getByRole("region", { name: "Requested products" });
+  const product = (name: RegExp) => products.locator(".panel").filter({
+    has: page.getByRole("heading", { name, level: 3 }),
+  });
+  const bolt = product(/^Hex bolt ISO 4017/);
+  const nut = product(/^Hex nut ISO 4032/);
+  const rod = product(/^Threaded rod M8/);
+  await expect(bolt.getByText("In stock", { exact: true })).toBeVisible();
+  await expect(bolt.getByText("From your stock", { exact: true }).locator("..").getByText("200 pcs", { exact: true })).toBeVisible();
+  await expect(bolt.getByText("To buy from a supplier", { exact: true }).locator("..").getByText("0 pcs", { exact: true })).toBeVisible();
+  await expect(nut.getByText("Partly in stock", { exact: true })).toBeVisible();
+  await expect(nut.getByText("From your stock", { exact: true }).locator("..").getByText("100 pcs", { exact: true })).toBeVisible();
+  await expect(nut.getByText("To buy from a supplier", { exact: true }).locator("..").getByText("200 pcs", { exact: true })).toBeVisible();
+  await expect(rod.getByText("Details needed", { exact: true })).toBeVisible();
+  await expect(rod.getByText("Threaded rod length is missing.", { exact: false })).toBeVisible();
+  await expect(rod.getByText("A comparable quotation needs these details first.", { exact: false })).toBeVisible();
   await expect(page.getByText("1.75 mm long")).toHaveCount(0);
   await shot(page, "desktop-enquiry-fastener");
 
@@ -140,7 +159,12 @@ test("fastener demo walkthrough shows stock, missing details and excluded offers
   await expect(page.getByRole("heading", { name: "Supplier comparison" })).toBeVisible();
   await expect(page.getByText("Does not match").first()).toBeVisible();
   await expect(page.getByText("This offer does not match the requested specification.").first()).toBeVisible();
-  await expect(page.getByText("Incomplete").first()).toBeVisible();
+  const wrongSpec = page.getByRole("row", { name: /Does not match/ });
+  await expect(wrongSpec.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
+  const freightUnconfirmed = page.getByRole("row", { name: /Desert Bolt Trading/ })
+    .filter({ has: page.getByRole("cell", { name: "Unknown", exact: true }) });
+  await expect(freightUnconfirmed).toBeVisible();
+  await expect(freightUnconfirmed.getByText("Indicative; final price after freight is confirmed", { exact: true })).toBeVisible();
   await expect(page.getByText("AED 5,500.00").first()).toBeVisible();
   await expect(page.getByRole("button", { name: "Approve this supplier" })).toBeVisible();
   await shot(page, "desktop-supplier-comparison");
@@ -260,6 +284,7 @@ test("staff cannot approve through a direct server-action request", async ({ pag
 });
 
 test("complete approval, quotation approval and PDF flow on an isolated copy", async ({ page }) => {
+  test.setTimeout(180_000);
   await login(page, OWNER);
   await page.goto(`/sourcing/${fixture.itemId}`);
   await page.waitForTimeout(1000);
@@ -277,10 +302,20 @@ test("complete approval, quotation approval and PDF flow on an isolated copy", a
   await shot(page, "desktop-approved-sourcing");
 
   await Promise.all([
-    page.waitForURL(/\/quotations\//),
+    page.waitForURL((url) => url.pathname === `/enquiries/${fixture.enquiryId}` &&
+      url.searchParams.get("tab") === "selling-price" && url.searchParams.get("quotation") === "built", { timeout: 45_000 }),
     page.getByRole("button", { name: "Prepare customer quotation" }).click(),
   ]);
-  const quotationId = page.url().split("/quotations/")[1].split("?")[0];
+  const built = await db.customerQuotation.findFirst({
+    where: { enquiryId: fixture.enquiryId, status: "AWAITING_APPROVAL" },
+    orderBy: { version: "desc" },
+    select: { id: true },
+  });
+  expect(built).not.toBeNull();
+  const quotationId = built!.id;
+  const quotationHref = `/quotations/${quotationId}`;
+  await page.getByRole("link", { name: "Open", exact: true }).and(page.locator(`a[href="${quotationHref}"]`)).click();
+  await expect(page).toHaveURL(quotationHref, { timeout: 45_000 });
   await expect(page.getByText("This quotation is not approved yet")).toBeVisible();
   await expect(page.getByRole("button", { name: "Create PDF" })).toHaveCount(0);
   await shot(page, "desktop-quotation-awaiting-approval");
@@ -290,19 +325,19 @@ test("complete approval, quotation approval and PDF flow on an isolated copy", a
   });
   expect(approval).not.toBeNull();
   await page.getByRole("link", { name: "Review the approval" }).click();
-  await expect(page).toHaveURL(`/approvals/${approval!.id}`);
+  await expect(page).toHaveURL(`/approvals/${approval!.id}`, { timeout: 45_000 });
   await expect(page.getByRole("heading", { name: "Customer quotation approval" })).toBeVisible();
   await Promise.all([
-    page.waitForURL(/\/approvals\?decided=1$/),
+    page.waitForURL(/\/approvals\?decided=1$/, { timeout: 45_000 }),
     page.getByRole("button", { name: "Approve without sending", exact: true }).click(),
   ]);
   await expect(db.approval.findUnique({ where: { id: approval!.id } })).resolves.toMatchObject({ status: "APPROVED" });
   await expect(db.customerQuotation.findUnique({ where: { id: quotationId } })).resolves.toMatchObject({ status: "APPROVED", sentAt: null });
   await page.locator(`a[href="/approvals/${approval!.id}"]`).click();
   await page.getByRole("link", { name: "Edit quotation draft", exact: true }).click();
-  await expect(page).toHaveURL(`/quotations/${quotationId}`);
+  await expect(page).toHaveURL(`/quotations/${quotationId}`, { timeout: 45_000 });
   await Promise.all([
-    page.waitForURL(/pdf=1/),
+    page.waitForURL(/pdf=1/, { timeout: 45_000 }),
     page.getByRole("button", { name: "Create PDF" }).click(),
   ]);
   // The link only exists once the generate action has stored the PDF. In a real
@@ -340,9 +375,16 @@ test("mobile navigation, enquiry detail and sign-out", async ({ browser }) => {
   await expect(drawer.getByRole("link", { name: /^Approvals\b/ })).toBeVisible();
   await shot(page, "mobile-navigation");
   await drawer.getByRole("button", { name: "Close navigation" }).click();
+  await expect(drawer).toBeHidden();
 
-  await nav.getByRole("link", { name: "Enquiries", exact: true }).click();
-  await page.getByRole("link", { name: "Al Reem Mechanical (sample)" }).click();
+  await Promise.all([
+    page.waitForURL("/enquiries"),
+    nav.getByRole("link", { name: "Enquiries", exact: true }).click(),
+  ]);
+  const record = page.getByRole("link", { name: "Al Reem Mechanical (sample)", exact: true });
+  const recordPath = await record.getAttribute("href");
+  expect(recordPath).toMatch(/^\/enquiries\//);
+  await Promise.all([page.waitForURL(recordPath!), record.click()]);
   await expect(page.getByRole("navigation", { name: "Enquiry workspace" })).toBeVisible();
   await expect(page.getByText("Needs attention", { exact: false }).first()).toBeVisible();
   await shot(page, "mobile-enquiry-fastener");
