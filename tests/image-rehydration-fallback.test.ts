@@ -33,12 +33,8 @@ function makeTextPdf(pages: string[]): Promise<Buffer> {
   });
 }
 
-function deleteStoredFile(storagePath: string): void {
-  try {
-    unlink(join(env.STORAGE_ROOT, storagePath));
-  } catch {
-    // File may already be gone; the fallback test still applies.
-  }
+async function deleteStoredFile(storagePath: string): Promise<void> {
+  await unlink(join(env.STORAGE_ROOT, storagePath));
 }
 
 describe("image rehydration fallback", () => {
@@ -97,7 +93,7 @@ describe("image rehydration fallback", () => {
     expect(persisted.extractionStatus).toBe("TEXT_OK");
 
     // Simulate storage read failure by deleting the stored file.
-    deleteStoredFile(stored.storagePath);
+    await deleteStoredFile(stored.storagePath);
 
     // Second pass with rehydrateImages: true should fall back to saved analysis.
     const secondResult = await processDocumentPackage({
@@ -161,7 +157,7 @@ describe("image rehydration fallback", () => {
     });
 
     // Delete the file so readAttachment fails.
-    deleteStoredFile(stored.storagePath);
+    await deleteStoredFile(stored.storagePath);
 
     // Process with rehydrateImages: true, no saved analysis exists.
     const result = await processDocumentPackage({
@@ -239,7 +235,7 @@ describe("image rehydration fallback", () => {
     });
 
     // Delete the file to simulate storage failure.
-    deleteStoredFile(storagePath);
+    await deleteStoredFile(storagePath);
 
     // Extract enquiry with rehydrateImages: true (the default for extractEnquiryById).
     const extraction = await extractEnquiryById(enquiry.id);
@@ -312,7 +308,7 @@ describe("image rehydration fallback", () => {
     });
 
     // Delete the file to simulate storage failure.
-    deleteStoredFile(stored.storagePath);
+    await deleteStoredFile(stored.storagePath);
 
     // Extract enquiry.
     await extractEnquiryById(enquiry.id);
@@ -377,7 +373,7 @@ describe("image rehydration fallback", () => {
     expect(beforeFailure.textExtract).toContain("ASTM A105");
 
     // Delete the file to simulate storage failure.
-    deleteStoredFile(storagePath);
+    await deleteStoredFile(storagePath);
 
     // Process again with rehydrateImages: true.
     await processDocumentPackage({
