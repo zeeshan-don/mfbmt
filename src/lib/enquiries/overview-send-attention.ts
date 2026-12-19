@@ -1,5 +1,6 @@
 import { db } from "../db";
 import { parseJson } from "../json";
+import { OUTLOOK_DAILY_QUOTA_ERROR_PATTERN } from "../email/outlookSendError";
 import type { SupplierRecoveryAttention, SupplierSendAttention } from "./overview-attention";
 
 /** Only load current RFQ outcomes and recorded line references. No mail body,
@@ -9,7 +10,7 @@ export async function enquiryRfqSendAttention(organizationId: string, enquiryId:
     SELECT CASE
       WHEN m.status = 'SENT' THEN 'AUTO_SENT'
       WHEN m.status = 'FAILED_SAFE' AND outbound.status = 'FAILED_SAFE'
-        AND COALESCE(outbound."lastError", '') ~* '(daily[[:space:]]+message[[:space:]]*/[[:space:]]*recipient[[:space:]]+limit[[:space:]]+exceeded|(^|[^[:alnum:]_])refusequota([^[:alnum:]_]|$))'
+        AND COALESCE(outbound."lastError", '') ~* ${OUTLOOK_DAILY_QUOTA_ERROR_PATTERN}
         THEN 'OUTLOOK_DAILY_QUOTA'
       WHEN m.status IN ('QUEUED', 'FAILED_SAFE') AND m."decisionJson"::jsonb->>'rfqSourceReviewHold' = 'true'
         THEN 'GOVERNOR_HOLD'

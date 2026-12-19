@@ -115,13 +115,21 @@ async function loadFxRates(
 function mapSolverOffer(version: LatestVersion): SolverOffer {
   const isQuoted = version.responseStatus === "QUOTED";
   const unitPrice = version.unitPrice == null ? null : Number(version.unitPrice);
+  const currency = version.currency?.trim().toUpperCase() ?? "";
+  const exclusionReason = !isQuoted ? "Supplier declined or did not quote this line."
+    : !/^[A-Z]{3}$/.test(currency) ? "Supplier did not state the quote currency."
+    : unitPrice == null || !Number.isFinite(unitPrice) || unitPrice <= 0 ? "Supplier did not state a usable unit price."
+    : version.quantityAvailable == null ? "Supplier did not state the available quantity."
+    : !isVerifiedOfferSpecification(version.matchStatus) ? "The quoted product has no verified exact or approved-equivalent specification."
+    : null;
   return {
     id: version.id,
     enquiryItemId: version.enquiryItemId,
     supplierId: version.supplierId,
     supplierName: version.supplierName,
     unitPriceMinor: isQuoted && unitPrice != null ? toMinor(unitPrice) : 0,
-    currency: (version.currency ?? "AED").toUpperCase(),
+    currency,
+    matchStatus: version.matchStatus,
     moq: version.moq,
     packSize: version.packSize,
     quantityAvailable: version.quantityAvailable,
@@ -133,8 +141,8 @@ function mapSolverOffer(version: LatestVersion): SolverOffer {
     freightPerShipmentMinor:
       version.freightPerShipment == null ? null : toMinor(version.freightPerShipment as never),
     validityDate: version.validityDate,
-    eligible: version.eligible && isQuoted,
-    exclusionReason: version.exclusionReason ?? (isQuoted ? null : "Supplier declined or did not quote this line."),
+    eligible: version.eligible && exclusionReason === null,
+    exclusionReason: version.exclusionReason ?? exclusionReason,
   };
 }
 

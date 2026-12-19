@@ -39,7 +39,7 @@ export type ProviderOutcome =
       simulated?: boolean;
       detail?: string;
     }
-  | { outcome: "FAILED_SAFE"; error: string }
+  | { outcome: "FAILED_SAFE"; error: string; retryAfterMs?: number }
   | { outcome: "UNKNOWN"; error: string };
 
 export type OutboundSendResult = {

@@ -5,6 +5,7 @@ import { runWithTenant } from "../src/lib/tenant";
 import { setSourcingClock } from "../src/lib/unattended/clock";
 import { saveSourcingPolicy } from "../src/lib/unattended/policy";
 import { discoverEnquiryLines } from "../src/lib/unattended/discovery";
+import { buildPlanPayload } from "../src/lib/unattended/planning";
 import { runUnattendedForEnquiry } from "../src/lib/unattended/orchestrator";
 import { webSearchAdapter } from "../src/lib/sourcing/adapters/web";
 import type { AdapterResult } from "../src/lib/sourcing/types";
@@ -26,6 +27,16 @@ function searchResult(overrides: Partial<AdapterResult> = {}): AdapterResult {
     note: undefined,
     ...overrides,
   } as AdapterResult;
+}
+
+function firstParty(sourceUrl:string,text:string,email:string|null) {
+  const contactUrl=new URL("/contact",sourceUrl).href;
+  return {
+    firstPartyListing:{sourceUrl,text},
+    publicContacts:{emails:email?[email]:[],sourceUrl,contactCheckStatus:"CHECKED",retrievedAt:FIXED_CLOCK.toISOString(),provenance:"PUBLIC_PAGE_ENRICHMENT",
+      emailSourceUrls:email?{[email]:contactUrl}:{},contactLinks:email?[contactUrl]:[]},
+    contactProvenance:email?[{sourceUrl:contactUrl,status:"PUBLIC_PAGE",emails:[email],retrievedAt:FIXED_CLOCK.toISOString()}]:[],
+  };
 }
 
 async function makeTenant(label: string) {
@@ -175,7 +186,7 @@ describe("Argus unattended fresh supplier discovery", () => {
         evidence: {
           provider: "serper",
           specifications: { grade: "A350 LF2 Class 1", standard: "ASME B16.5" },
-          publicContacts: { emails: ["sales@" + name + ".example"] },
+          ...firstParty("https://" + name + ".example/flanges","3 inch " + family + ", ASTM A350 LF2 Class 1, Class 150, raised face, ASME B16.5, SAMSS-011","sales@" + name + ".example"),
         },
         retrievedAt: new Date(),
       });
@@ -189,6 +200,32 @@ describe("Argus unattended fresh supplier discovery", () => {
       expect(rejected?.reason).toMatch(/type conflicts/);
     });
   }, 120_000);
+
+  it("checks all returned bidders before taking three, rejecting a guessed email and unseen specifications", async () => {
+    const orgId = await makeTenant("depth");
+    await runWithTenant({organizationId:orgId,source:"test"}, async()=>{
+      await seedPolicy({competitionTarget:3,maxContactsPerLine:3,maxSearchQueries:1});
+      const {enquiry}=await seedEnquiry();
+      const candidate=(name:string, variant:"exact"|"bare"|"missing"|"unseen"|"guessed"="exact")=>{
+        const sourceUrl="https://"+name+".example/gate-valve";
+        const email="sales@"+name+".example";
+        const supplierText=variant==="missing"?"Gate Valve SS316 API 600":ITEM_DESCRIPTION;
+        const proof=firstParty(sourceUrl,supplierText,variant==="guessed"?"info@"+name+".example":email);
+        if(variant==="guessed") proof.publicContacts.emails=[email];
+        return { adapter:"PUBLIC_WEB",sourceUrl,supplierName:name,title:ITEM_DESCRIPTION,snippet:ITEM_DESCRIPTION, retrievedAt: FIXED_CLOCK, evidence:
+          variant==="bare"?{email,specifications:ITEM_SPECS}:variant==="unseen"?{...proof,firstPartyListing:null}:proof };
+      };
+      searchSpy.mockResolvedValueOnce(searchResult({candidates:[
+        candidate("x-guess","guessed"),candidate("x-unseen","unseen"),candidate("x-no-size","missing"),
+        candidate("z-exact"),candidate("y-exact"),candidate("w-exact"),candidate("a-exact"),candidate("x-bare","bare"),
+      ]}));
+      const discovery=await discoverEnquiryLines(enquiry.id);
+      expect(discovery.lines[0].qualified).toHaveLength(4);
+      expect(new Set((await buildPlanPayload(enquiry.id)).suppliers.map(s=>s.supplierName))).toEqual(new Set(["a-exact","w-exact","y-exact"]));
+      expect(await db.outboundMessage.count()).toBe(0);
+      expect(await db.sourcingMessage.count()).toBe(0);
+    });
+  },120_000);
 
   it("recovers a provider failure, qualifies a new prospect from partial results, and reuses evidence without duplicate prospects or RFQs", async () => {
     const orgId = await makeTenant("fresh");
@@ -241,7 +278,7 @@ describe("Argus unattended fresh supplier discovery", () => {
               evidence: {
                 provider: "tavily",
                 specifications: ITEM_SPECS,
-                publicContacts: [{ email: "sales@gulfvalveworks.example" }],
+                ...firstParty("https://gulfvalveworks.example/gate-valve",ITEM_DESCRIPTION + " flanged gate valve","sales@gulfvalveworks.example"),
               },
               retrievedAt: new Date(),
             },
@@ -254,7 +291,7 @@ describe("Argus unattended fresh supplier discovery", () => {
               evidence: {
                 provider: "tavily",
                 specifications: ITEM_SPECS,
-                publicContacts: [{ email: "sales@gulfvalveworks.example" }],
+                ...firstParty("https://gulfvalveworks.example/gate-valve",ITEM_DESCRIPTION + " flanged gate valve","sales@gulfvalveworks.example"),
               },
               retrievedAt: new Date(),
             },
@@ -267,7 +304,7 @@ describe("Argus unattended fresh supplier discovery", () => {
               evidence: {
                 provider: "tavily",
                 specifications: { material: "SS304", size: "DN25", standard: "API 600" },
-                publicContacts: [{ email: "sales@cheapvalves.example" }],
+                ...firstParty("https://cheapvalves.example/gate-valve","Gate valve DN25 SS304 API 600","sales@cheapvalves.example"),
               },
               retrievedAt: new Date(),
             },
@@ -280,7 +317,7 @@ describe("Argus unattended fresh supplier discovery", () => {
               evidence: {
                 provider: "tavily",
                 specifications: ITEM_SPECS,
-                publicContacts: [],
+                ...firstParty("https://nocontact.example/gate-valve",ITEM_DESCRIPTION,null),
               },
               retrievedAt: new Date(),
             },

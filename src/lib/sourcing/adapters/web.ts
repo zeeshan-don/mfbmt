@@ -11,6 +11,7 @@ import type {
   SourcingCandidate,
 } from "../types";
 import { extractMoq, extractPriceFromText, extractSpecsFromText, extractLeadTimeDays } from "../extract";
+import { verifiedPageKey } from "../../unattended/outreachShortlist";
 import { normalizeDomain } from "../contacts";
 import { recoverOfficialSupplierContacts, uncheckedOfficialContacts } from "../contactRecovery";
 import { fetchPublicPage } from "../pages";
@@ -65,7 +66,15 @@ export async function enrichCandidatesWithPublicContacts(candidates: SourcingCan
   for (const group of [...byHost.values()].slice(0, PAGE_ENRICHMENT_MAX_CANDIDATES)) {
     const originListing = group[0].sourceUrl;
     if (!originListing) continue;
-    const recovered = await recoverOfficialSupplierContacts(originListing, (url) => boundedPageFetch(url, context), {
+    const observedProducts = new Map<string, string>();
+    const recovered = await recoverOfficialSupplierContacts(originListing, async (url) => {
+      const page = await boundedPageFetch(url, context);
+      if (page.ok && normalizeDomain(page.finalUrl) === normalizeDomain(originListing)) {
+        const key = verifiedPageKey(page.finalUrl);
+        if (key && page.text.trim()) observedProducts.set(key, page.text.trim().slice(0, 12000));
+      }
+      return page;
+    }, {
       maxPages: PAGE_ENRICHMENT_MAX_PAGES_PER_CANDIDATE,
     }).catch(() => null);
     if (!recovered) continue;
@@ -73,7 +82,11 @@ export async function enrichCandidatesWithPublicContacts(candidates: SourcingCan
     // Share that contact provenance across the domain's results without
     // changing any candidate's specifications, price or source listing.
     for (const candidate of group) {
-      candidate.evidence = { ...(candidate.evidence ?? {}), ...recovered };
+      const key = verifiedPageKey(candidate.sourceUrl);
+      const sameListingText = key ? observedProducts.get(key) : null;
+      candidate.evidence = { ...(candidate.evidence ?? {}), ...recovered,
+        ...(sameListingText ? { firstPartyListing: { sourceUrl: candidate.sourceUrl, text: sameListingText } } : {}),
+      };
     }
   }
 }

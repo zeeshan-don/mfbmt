@@ -21,6 +21,15 @@ function host(value: unknown): string | null {
   }
 }
 
+export function verifiedPageKey(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    if (!["https:","http:"].includes(url.protocol) || url.username || url.password || url.port) return null;
+    return host(value) + url.pathname.replace(/\/$/, "") + url.search;
+  } catch { return null; }
+}
+
 function atOrBelow(domain: string, parent: string): boolean {
   return domain === parent || domain.endsWith(`.${parent}`);
 }
@@ -36,14 +45,23 @@ export function hasOfficialOutreachContact(input: {
     verificationStatus?: unknown;
     officialContactUrl?: unknown;
     sourceUrl?: unknown;
+    verifiedEmail?: unknown;
+    pages?: unknown;
   } | null | undefined;
 }): boolean {
   const site = host(input.supplierDomain) ?? host(input.supplierWebsite);
   const productSite = host(input.capabilityUrl);
   const contactSite = host(input.contact?.officialContactUrl ?? input.contact?.sourceUrl);
   const emailSite = normalizeOutreachEmail(input.email)?.split("@")[1];
-  return Boolean(site && productSite && contactSite && emailSite &&
-    input.contact?.hasPublicEmail === true && input.contact.contactCheckStatus !== "NOT_CHECKED" &&
+  const key = verifiedPageKey(input.contact?.officialContactUrl);
+  const address = normalizeOutreachEmail(input.email);
+  const observed = key && Array.isArray(input.contact?.pages) && input.contact.pages.some((page) =>
+    page && page.status === "PUBLIC_PAGE" && verifiedPageKey(page.sourceUrl) === key &&
+    Array.isArray(page.emails) && page.emails.some((email: unknown) => normalizeOutreachEmail(email) === address),
+  );
+  return Boolean(site && productSite && contactSite && emailSite && observed &&
+    normalizeOutreachEmail(input.contact?.verifiedEmail) === address &&
+    input.contact?.hasPublicEmail === true && input.contact.contactCheckStatus === "CHECKED" &&
     input.contact.verificationStatus === "VERIFIED_PUBLIC_EMAIL" &&
     atOrBelow(productSite, site) && atOrBelow(contactSite, site) && atOrBelow(emailSite, site));
 }

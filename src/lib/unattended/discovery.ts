@@ -1,6 +1,8 @@
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareValvePressureEvidence, valvePressureNeedsConfirmation } from "../sourcing/valvePressureEvidence";
-import { extractListingSize } from "../sourcing/extract";
+import { hasOfficialOutreachContact, supplierOutreachAddress, verifiedPageKey } from "./outreachShortlist";
+import { missingPublicCapability } from "./publicCapability";
+import { extractListingSize, extractSpecsFromText } from "../sourcing/extract";
 import { sizeToMm } from "../catalog/normalize";
 import { isValveDescription } from "../catalog/valveIntake";
 import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, valveDesignCodes, compareA352GradeEvidence, a333Grade, a333GradeEvidence, a333PipeNominalSizeMatches, a350Grade, a350GradeEvidence, a351CastGrade, a351CastGradeEvidence, gateValveNominalSizeMatches, jsFlangeModifierNeedsConfirmation, flangeNominalSizeEvidence, normalizeA352Grade, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
@@ -401,6 +403,8 @@ async function discoverForLine(input: {
     priceOnRequest?: boolean;
     capabilityText?: string;
     listingTitle?: string | null;
+    observedProductPage?: boolean;
+    contactProvenance?: Parameters<typeof hasOfficialOutreachContact>[0]["contact"];
     offeredSpec?: { material?: string | null; grade?: string | null; size?: string | null; standard?: string | null };
   }) => {
     const { supplier, source } = args;
@@ -463,7 +467,7 @@ async function discoverForLine(input: {
       });
       return;
     }
-    const email = validEmail(supplier.email) ?? validEmail(supplier.contacts.find((contact) => contact.email)?.email);
+    const email = supplierOutreachAddress(supplier.email, supplier.contacts);
     if (!email) {
       evidenceOut.push({
         supplierId: supplier.id,
@@ -473,6 +477,16 @@ async function discoverForLine(input: {
         reason: "No valid email contact is recorded.",
         evidenceJson: { detail: args.detail },
       });
+      return;
+    }
+    const webProofMissing = source === "SEARCH" &&
+      (!args.observedProductPage || !hasOfficialOutreachContact({
+        supplierWebsite:supplier.website, supplierDomain:supplier.domain, email, capabilityUrl:args.sourceUrl, contact:args.contactProvenance,
+      }));
+    if (webProofMissing || source === "SEARCH_CACHE" || (source === "MANUAL_EVIDENCE" && supplier.identityStatus !== "VERIFIED")) {
+      evidenceOut.push({ supplierId:supplier.id, supplierName:supplier.name, source, qualified:false,
+        reason: "Catalogue lead; the exact supplier address or product listing needs verification before outreach.",
+        evidenceJson: { detail:args.detail, sourceUrl:args.sourceUrl, reviewLead:true, contactProvenance:args.contactProvenance } });
       return;
     }
     const vendorType: "APPROVED" | "PROSPECT" =
@@ -499,7 +513,7 @@ async function discoverForLine(input: {
       source,
       qualified: true,
       reason: null,
-      evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest, vendorType, listingTitle: args.listingTitle?.slice(0, 350), capabilityText: capabilityText.slice(0, 1800), compoundConfirmed: dimensionMatch === "MATCH" },
+      evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest, vendorType, listingTitle: args.listingTitle?.slice(0, 350), capabilityText: capabilityText.slice(0, web ? 12000 : 1800), compoundConfirmed: dimensionMatch === "MATCH", observedProductPage: args.observedProductPage, contactProvenance: args.contactProvenance },
     });
   };
 
@@ -593,109 +607,62 @@ async function discoverForLine(input: {
         });
         continue;
       }
-      const email = validEmail(entry.supplierEmail ?? entry.email ?? null);
-      if (!email) continue;
-      let supplier = await db.supplier.findFirst({
-        where: {
-          OR: [
-            { email: { equals: email, mode: "insensitive" } },
-            { contacts: { some: { email: { equals: email, mode: "insensitive" } } } },
-          ],
-        },
-        select: supplierSelect,
-      });
-      // Cached search results may name a supplier that is not yet registered.
-      // Create a prospect (unverified) record from the cached evidence instead
-      // of discarding it, so discovery can still evaluate the supplier. No
-      // identity, email or capability is invented beyond what the cache states.
-      if (!supplier) {
-        const prospectName = String((entry as Record<string, unknown>).supplierName ?? (entry as Record<string, unknown>).name ?? entry.title ?? "").trim();
-        if (!prospectName) continue;
-        try {
-          const created = await db.supplier.create({
-            data: {
-              organizationId: getTenantId() ?? "__unset__",
-              name: prospectName,
-              email,
-              status: "ACTIVE",
-              identityStatus: "UNVERIFIED",
-              website: typeof entry.sourceUrl === "string" ? entry.sourceUrl : null,
-              discoveredFromUrl: typeof entry.sourceUrl === "string" ? entry.sourceUrl : (cache.sourceUrl ?? null),
-              discoveredAt: now,
-              notes: "Discovered from cached search evidence; unverified.",
-            },
-            select: supplierSelect,
-          });
-          supplier = created as unknown as typeof supplier;
-        } catch {
-          supplier = await db.supplier.findFirst({
-            where: { email: { equals: email, mode: "insensitive" } },
-            select: supplierSelect,
-          });
-          if (!supplier) continue;
-        }
-      }
-      if (!supplier) continue;
-      const directoryOnly = entry.directoryOnly === true || /directory/i.test(entry.kind ?? "");
-      if (directoryOnly && !entry.priceOnRequest) {
+      if (descriptionMatches(item.description, detailText) >= 0.55) {
         evidenceOut.push({
-          supplierId: supplier.id,
-          supplierName: supplier.name,
-          source: "SEARCH_CACHE",
-          qualified: false,
-          reason: "Directory mention alone is not item-specific contactable evidence.",
-          evidenceJson: { detail: entry.title ?? cache.sourceUrl ?? "directory mention", cacheId: cache.id },
+          supplierId:null, supplierName:entry.supplierName ?? entry.title ?? "Cached listing",
+          source:"SEARCH_CACHE",qualified:false,reason:"Cached catalogue lead; recheck the exact product and published address before outreach.",
+          evidenceJson:{ detail:entry.title ?? "cached listing", sourceUrl, reviewLead:true, cacheId:cache.id },
         });
-        continue;
       }
-      await consider({
-        supplier: supplier as unknown as SupplierRow,
-        source: "SEARCH_CACHE",
-        score: 0.75,
-        detail: `Cached search evidence: ${entry.title ?? cache.sourceUrl ?? "listing"}`,
-        sourceUrl,
-        priceOnRequest: entry.priceOnRequest === true,
-        capabilityText: detailText,
-        listingTitle: entry.title,
-      });
     }
   }
 
   // 4. Fresh configured search provider (cold discovery) — gated by real need.
-  // Search only when internal sources and valid cache cannot satisfy the
-  // configured competition threshold, the policy allows broader outreach, the
-  // contact limit is not reached, and recent search evidence is not still valid.
+  // Compare the bounded set of verified suppliers before the separate RFQ cap.
+  // Cached lead hints cannot suppress fresh search; revalidated recent first-party evidence can.
   const freshConfig = parseJson<{
     maxSearchQueries?: number;
     competitionTarget?: number;
-    maxContactsPerLine?: number;
     country?: string | null;
     researchTimeoutMs?: number;
     allowFreshSearch?: boolean;
   }>(policy.escalationJson ?? "{}", {});
   const competitionTarget = Math.max(1, Math.min(10, freshConfig.competitionTarget ?? 2));
-  const maxContactsPerLine = Math.max(1, Math.min(50, freshConfig.maxContactsPerLine ?? 15));
   const maxSearchQueries = Math.max(1, Math.min(5, freshConfig.maxSearchQueries ?? 2));
   const searchEvidenceTtlMs = 48 * 60 * 60 * 1000;
-  // Provider failure outcomes have no supplierId. They must not block the next
-  // tick from retrying the configured search provider after an outage.
-  const recentSearchEvidence = input.existingEvidence.some(
-    (row) =>
-      row.source === "SEARCH" &&
-      row.supplierId != null &&
-      row.qualified &&
-      (!secondarySize || parseJson<{ compoundConfirmed?: boolean }>(row.evidenceJson, {}).compoundConfirmed === true) &&
-      row.createdAt != null &&
-      now.getTime() - new Date(row.createdAt).getTime() < searchEvidenceTtlMs,
-  );
+  // 4. Existing recorded evidence rows (idempotent re-runs).
+  for (const existing of input.existingEvidence) {
+    if (!existing.supplierId) continue;
+    const saved = parseJson<{ compoundConfirmed?: boolean; capabilityText?: string; sourceUrl?: string; detail?: string; priceOnRequest?: boolean; listingTitle?: string; observedProductPage?: boolean; contactProvenance?: Parameters<typeof hasOfficialOutreachContact>[0]["contact"] }>(existing.evidenceJson, {});
+    const qualifiedRecentSearch = existing.source === "SEARCH" &&
+      existing.createdAt != null && now.getTime() - new Date(existing.createdAt).getTime() < searchEvidenceTtlMs &&
+      (!secondarySize || saved.compoundConfirmed === true) && Boolean(saved.capabilityText);
+    if (existing.qualified && (existing.source === "MANUAL_EVIDENCE" || qualifiedRecentSearch)) {
+      const supplier = await db.supplier.findUnique({ where: { id: existing.supplierId }, select: supplierSelect });
+      if (supplier) {
+        await consider({
+          supplier: supplier as unknown as SupplierRow,
+          source: existing.source,
+          score: 1,
+          detail: saved.detail ?? "Recorded sourcing evidence.",
+          sourceUrl: saved.sourceUrl,
+          listingTitle: saved.listingTitle,
+          priceOnRequest: saved.priceOnRequest,
+          observedProductPage: saved.observedProductPage,
+          contactProvenance: saved.contactProvenance,
+          capabilityText: saved.capabilityText ?? `${existing.supplierName} ${existing.evidenceJson}`,
+        });
+      }
+    }
+  }
+
   const { webSearchAdapter } = await import("../sourcing/adapters/web");
   const freshAllowed =
     policy.outreachEnabled === true &&
     policy.pausedAt == null &&
     freshConfig.allowFreshSearch !== false &&
     bySupplier.size < competitionTarget &&
-    bySupplier.size < maxContactsPerLine &&
-    !recentSearchEvidence &&
+    ![...bySupplier.values()].some(candidate => candidate.sources.includes("SEARCH")) &&
     webSearchAdapter.available();
 
   if (freshAllowed) {
@@ -735,7 +702,7 @@ async function discoverForLine(input: {
 
         if ((result.status === "OK" || result.status === "PARTIAL") && result.candidates.length > 0) {
           for (const candidate of result.candidates) {
-            if (bySupplier.size >= maxContactsPerLine) break;
+
             const evidence = (candidate.evidence ?? {}) as Record<string, unknown>;
             const rawSpecs = (evidence.specifications ?? {}) as Record<string, unknown>;
             const offeredSpec = {
@@ -754,7 +721,18 @@ async function discoverForLine(input: {
             })();
             const snippet = candidate.snippet ?? (evidence.snippet as string | undefined) ?? "";
             const displayName = String(candidate.supplierName ?? candidate.title ?? "search listing").trim();
-            const capability = [candidate.title, snippet].filter(Boolean).join(" ");
+            const webLead = [candidate.title, snippet].filter(Boolean).join(" ");
+            const listing = evidence.firstPartyListing as { sourceUrl?: unknown; text?: unknown } | undefined;
+            const listingKey = verifiedPageKey(listing?.sourceUrl);
+            const observedProductPage = Boolean(listingKey && listingKey === verifiedPageKey(sourceUrl) && typeof listing?.text === "string" && listing.text.trim());
+            const capability = observedProductPage ? String(listing?.text).slice(0,12000) : webLead;
+            if (observedProductPage) {
+              const observed = extractSpecsFromText(capability);
+              offeredSpec.material = observed.material ?? null;
+              offeredSpec.grade = observed.grade ?? null;
+              offeredSpec.size = observed.size ?? null;
+              offeredSpec.standard = observed.standard ?? null;
+            }
             const purpose = supplierSourcePurpose(sourceUrl, capability);
             if (purpose !== "OTHER") {
               evidenceOut.push({
@@ -773,18 +751,16 @@ async function discoverForLine(input: {
               (namedCompound && familyMatch === "MATCH" && Boolean(gradeText) && (" " + capabilityText + " ").includes(" " + gradeText + " "));
             const contactRecord = (evidence.publicContacts ?? evidence.contacts) as Record<string, unknown> | undefined;
             const contacts = normalizePublicContacts(contactRecord ?? null);
-            const evidenceEmail = typeof evidence.email === "string" ? evidence.email : null;
             const rawContactCheck = contactRecord?.contactCheckStatus;
             const contactCheckStatus = rawContactCheck === "CHECKED" || rawContactCheck === "INCOMPLETE" || rawContactCheck === "NOT_CHECKED"
               ? rawContactCheck : null;
-            const contactEmail = preferredContactEmail(contacts) ?? (contactCheckStatus === null ? validEmail(evidenceEmail) : null);
+
             const safeOfficialContactUrl = (link: unknown) => {
               if (typeof link !== "string") return null;
               try {
                 const a = new URL(sourceUrl ?? ""), b = new URL(link);
                 if (!["https:", "http:"].includes(b.protocol) || b.username || b.password ||
                   a.hostname.replace(/^www\./i, "") !== b.hostname.replace(/^www\./i, "")) return null;
-                b.search = "";
                 b.hash = "";
                 return b.toString();
               } catch { return null; }
@@ -798,10 +774,13 @@ async function discoverForLine(input: {
             const verifiedPublicEmail = preferredContactEmail(contacts);
             const publishedEmailSources = emailSources && typeof emailSources === "object" && !Array.isArray(emailSources)
               ? emailSources as Record<string, unknown> : {};
-            const officialContactUrl = [verifiedPublicEmail, ...publishedUnverified]
-              .filter((address): address is string => Boolean(address))
-              .map((email) => safeOfficialContactUrl(publishedEmailSources[email]))
-              .find(Boolean) ?? contactLinks[0] ?? null;
+            const officialContactUrl = verifiedPublicEmail ? safeOfficialContactUrl(publishedEmailSources[verifiedPublicEmail]) : null;
+            const receivedPages = Array.isArray(evidence.contactProvenance) ? evidence.contactProvenance : [];
+            const contactEmail = verifiedPublicEmail && officialContactUrl && hasOfficialOutreachContact({
+              supplierWebsite:sourceUrl, supplierDomain:null, email:verifiedPublicEmail, capabilityUrl:sourceUrl,
+              contact:{hasPublicEmail:true,contactCheckStatus,verificationStatus:"VERIFIED_PUBLIC_EMAIL",
+                officialContactUrl,verifiedEmail:verifiedPublicEmail,pages:receivedPages},
+            }) ? verifiedPublicEmail : null;
             const contactClassification = classifyContactMethod({
               contacts,
               priceOnRequest: evidence.priceOnRequest === true || candidate.priceText == null,
@@ -821,7 +800,8 @@ async function discoverForLine(input: {
               retrievedAt: contacts.retrievedAt ?? now.toISOString(),
               verificationStatus: contactEmail ? "VERIFIED_PUBLIC_EMAIL" : contactStatus,
               provenance: contacts.provenance,
-              pages: (evidence.contactProvenance as unknown[]) ?? [],
+              pages: receivedPages,
+              verifiedEmail: contactEmail,
               siteStatus: contactRecord?.siteStatus ?? null,
               contactCheckStatus,
               hasPublishedEmail,
@@ -837,7 +817,8 @@ async function discoverForLine(input: {
               await offeredSpecMismatch(item, { ...offeredSpec, ...(secondarySize ? { size: null } : {}) }, capability) ??
               (valvePressureNeedsConfirmation({ requestedDescription: item.description, requestedPressure: item.pressureRating, offeredEvidence: capability }) ?
                 "Catalogue lead; the requested valve pressure class needs exact confirmation before outreach." : null) ??
-              ((dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") ? "Catalogue lead; run and branch sizes need confirmation before outreach." : null);
+              ((dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") ? "Catalogue lead; run and branch sizes need confirmation before outreach." : null) ??
+              (observedProductPage ? missingPublicCapability({ ...item, size:dimensionMatch === "MATCH" ? null : primarySize }, offeredSpec, capability) : "Catalogue lead; the original supplier product page was not verified.");
             if (mismatch) {
               evidenceOut.push({
                 supplierId: null,
@@ -939,7 +920,7 @@ async function discoverForLine(input: {
                   email,
                   phone: contacts.phones[0] ?? null,
                   whatsapp: contacts.phones[0] ?? null,
-                  sourceUrl: sourceUrl ?? contacts.sourceUrl ?? null,
+                  sourceUrl: officialContactUrl,
                   retrievedAt: contacts.retrievedAt ? new Date(contacts.retrievedAt) : now,
                   isPrimary: true,
                 },
@@ -952,7 +933,9 @@ async function discoverForLine(input: {
               detail: `Fresh search result: ${candidate.supplierName ?? "listing"}`,
               sourceUrl,
               priceOnRequest: true,
-              capabilityText: `${candidate.supplierName ?? ""} ${candidate.title ?? ""} ${snippet}`,
+              capabilityText: capability,
+              observedProductPage,
+              contactProvenance,
               listingTitle: candidate.title,
               offeredSpec,
             });
@@ -998,7 +981,7 @@ async function discoverForLine(input: {
       const baseline = await webSearchAdapter.search(baselineQueries, context);
       const evidenceStart = evidenceOut.length;
       await qualifySearchResult(baseline);
-      if (reserveLast && bySupplier.size < Math.min(competitionTarget, maxContactsPerLine) &&
+      if (reserveLast && bySupplier.size < competitionTarget &&
           !baseline.budgetStopped && (baseline.status === "OK" || baseline.status === "PARTIAL")) {
         const reason = classifyGovernorNeed(baseline.candidates.length, evidenceOut.slice(evidenceStart));
         let plan: GovernorPlan | null = reason ? await planGovernorRecovery({ item: { ...item, size: primarySize, secondarySize }, country, reason, enquiryId: input.enquiry.id, runBudget: input.governorBudget }) : null;
@@ -1041,30 +1024,6 @@ async function discoverForLine(input: {
         actorLabel: "sourcing-discovery",
         meta: { status: "FAILED", error: error instanceof Error ? error.message.slice(0, 200) : "unknown" },
       }).catch(() => undefined);
-    }
-  }
-
-  // 4. Existing recorded evidence rows (idempotent re-runs).
-  for (const existing of input.existingEvidence) {
-    if (!existing.supplierId) continue;
-    const saved = parseJson<{ compoundConfirmed?: boolean; capabilityText?: string; sourceUrl?: string; detail?: string; priceOnRequest?: boolean; listingTitle?: string }>(existing.evidenceJson, {});
-    const qualifiedRecentSearch = existing.source === "SEARCH" &&
-      existing.createdAt != null && now.getTime() - new Date(existing.createdAt).getTime() < searchEvidenceTtlMs &&
-      (!secondarySize || saved.compoundConfirmed === true) && Boolean(saved.capabilityText);
-    if (existing.qualified && (existing.source === "MANUAL_EVIDENCE" || qualifiedRecentSearch)) {
-      const supplier = await db.supplier.findUnique({ where: { id: existing.supplierId }, select: supplierSelect });
-      if (supplier) {
-        await consider({
-          supplier: supplier as unknown as SupplierRow,
-          source: existing.source,
-          score: 1,
-          detail: saved.detail ?? "Recorded sourcing evidence.",
-          sourceUrl: saved.sourceUrl,
-          listingTitle: saved.listingTitle,
-          priceOnRequest: saved.priceOnRequest,
-          capabilityText: saved.capabilityText ?? `${existing.supplierName} ${existing.evidenceJson}`,
-        });
-      }
     }
   }
 

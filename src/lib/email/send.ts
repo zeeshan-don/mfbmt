@@ -5,6 +5,8 @@ import { getIntegration, saveIntegration } from "../integrations/store";
 import { getCurrentOrganization } from "../organization";
 import { outboundRecipientDecision } from "./outbound-guard";
 import { resolveSendMailbox, type MailboxRole } from "./mailboxes";
+import { isOutlookDailyQuotaRejection } from "./outlookSendError";
+import { graphRetryDelayMs } from "./graph";
 
 export type OutgoingAttachment = { filename: string; content: Buffer; contentType: string };
 
@@ -102,6 +104,8 @@ export type SendEmailResult =
       error: string;
       /** True when the provider may have accepted the message despite the error. */
       uncertain?: boolean;
+      /** Bounded wait for a confirmed transient throttling rejection. */
+      retryAfterMs?: number;
     };
 
 /**
@@ -297,6 +301,9 @@ export async function sendEmail(input: {
         // body was not JSON; keep raw text
       }
       if (response.status === 401 || response.status === 403) {
+        // Some Outlook quota denials use a permission-shaped response. The
+        // confirmed daily cap isn't a request to modify mailbox authorization.
+        if (isOutlookDailyQuotaRejection(message)) return { ok:false, error:message };
         if (!input.mailboxCheckId) await saveIntegration({
           key: "MICROSOFT365",
           config: { sendingEnabled: false },
@@ -311,6 +318,9 @@ export async function sendEmail(input: {
         ok: false,
         error: message || `Microsoft Graph returned HTTP ${response.status}.`,
         uncertain: response.status >= 500 || response.status === 408,
+        ...(response.status === 429 && !isOutlookDailyQuotaRejection(message)
+          ? { retryAfterMs: Math.max(30_000, graphRetryDelayMs(response, 0)) }
+          : {}),
       };
     }
     return { ok: true };

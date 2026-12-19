@@ -149,6 +149,7 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
     deliveryLocation
       ? `Unit price ${requestedCurrency ? `in ${requestedCurrency}` : "and currency"}, with freight listed separately, quantity available, and standard lead time.`
       : `Unit price ${requestedCurrency ? `in ${requestedCurrency}` : "and currency"}, quantity available, and standard lead time.`,
+    ...(deliveryLocation ? ["If express delivery is available, please state its lead time and separate cost per shipment."] : []),
     "Quote validity, minimum order or pack size if applicable, and any deviations from the specification.",
     ...optionalQuestions(input),
   ] : [];

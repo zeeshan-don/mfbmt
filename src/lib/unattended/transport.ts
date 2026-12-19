@@ -228,5 +228,5 @@ export async function deliverThroughTransport(input: TransportInput): Promise<Pr
   }
   return sent.uncertain
     ? { outcome: "UNKNOWN", error: sent.error }
-    : { outcome: "FAILED_SAFE", error: sent.error };
+    : { outcome: "FAILED_SAFE", error: sent.error, ...(sent.retryAfterMs == null ? {} : { retryAfterMs: sent.retryAfterMs }) };
 }

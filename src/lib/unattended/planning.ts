@@ -16,6 +16,7 @@ import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { sourcingNow } from "./clock";
 import { deliverThroughTransport, type TransportAttachment } from "./transport";
+import { isOutlookDailyQuotaRejection, OUTLOOK_DAILY_QUOTA_ERROR_PATTERN } from "../email/outlookSendError";
 import { mailboxAddressForRole, mailboxRoleForOutboundKind, mailboxSenderForRole } from "../email/mailboxes";
 import {
   outreachPermission,
@@ -87,6 +88,7 @@ type CapabilityEvidence = {
   capabilityText?: string;
   compoundConfirmed?: boolean;
   sourceUrl?: string | null;
+  observedProductPage?: boolean;
   contactProvenance?: Parameters<typeof hasOfficialOutreachContact>[0]["contact"];
 };
 
@@ -212,7 +214,7 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
       const isOfficialSite = (entry: typeof evidence[number]) =>
         entry.source === "SEARCH" && Boolean(entry.details.capabilityText) &&
         supplierSourcePurpose(entry.details.sourceUrl, entry.details.capabilityText) === "OTHER" &&
-        now.getTime() - entry.createdAt.getTime() < 48 * 60 * 60 * 1000 &&
+        entry.details.observedProductPage === true && now.getTime() - entry.createdAt.getTime() < 48 * 60 * 60 * 1000 &&
         hasOfficialOutreachContact({
           supplierWebsite: row.website, supplierDomain: row.domain, email,
           capabilityUrl: entry.details.sourceUrl, contact: entry.details.contactProvenance,
@@ -1745,6 +1747,12 @@ export async function dispatchPendingForEnquiry(
 
   for (const message of messages) {
     if (!["QUEUED", "FAILED_SAFE"].includes(message.status)) continue;
+    if (message.status === "FAILED_SAFE" && isOutlookDailyQuotaRejection(message.error)) {
+      // No reliable reset time is known. The owner can explicitly retry
+      // via the existing FAILED_SAFE action after confirming the mailbox.
+      blocked += 1;
+      continue;
+    }
     if (!policy || policy.pausedAt) {
       blocked += 1;
       continue;
@@ -2078,7 +2086,8 @@ export async function dispatchPendingForEnquiry(
         },
       });
     } else if (outcome.outcome === "FAILED_SAFE") {
-      const nextAttemptAt = new Date(nowWithClock().getTime());
+      const retryDelay = outcome.retryAfterMs == null ? 0 : Math.max(0, Math.min(60_000, outcome.retryAfterMs));
+      const nextAttemptAt = isOutlookDailyQuotaRejection(outcome.error) ? null : new Date(nowWithClock().getTime() + retryDelay);
       await rawDb.$executeRaw`
         UPDATE "OutboundMessage"
            SET status = 'FAILED_SAFE', "lastError" = ${outcome.error}, "nextAttemptAt" = ${nextAttemptAt},
@@ -2207,6 +2216,7 @@ async function claimOutboundMessage(
      WHERE id = ${message.outboundMessageId} AND "organizationId" = ${message.organizationId}
        AND (status = 'PENDING'
             OR (status = 'FAILED_SAFE' AND attempts < "maxAttempts"
+                AND COALESCE("lastError", '') !~* ${OUTLOOK_DAILY_QUOTA_ERROR_PATTERN}
                 AND ("nextAttemptAt" IS NULL OR "nextAttemptAt" <= now())))
        AND (NOT ${governorReviewed} OR EXISTS (
          SELECT 1 FROM "SourcingMessage" sm
