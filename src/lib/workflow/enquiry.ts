@@ -1657,6 +1657,8 @@ export async function extractEnquiryById(
   const imageStructureUnverified = !items.length && packageResult?.documents.some(({originalBytesVerified,analysis})=>
     originalBytesVerified===true && analysis.format==="PNG" && analysis.metadata?.imageReaderState==="OCR_DISABLED" &&
     analysis.metadata?.frameCount===null);
+  const imagePayloadUnavailable = !items.length && packageResult?.documents.some(({originalBytesVerified,analysis})=>
+    originalBytesVerified===true && analysis.metadata?.imageReaderState==="VISION_PAYLOAD_UNAVAILABLE");
   const recoveredImageReviewReason = "The page images could not be reloaded from storage, so the extracted text was recovered from a previously saved analysis. The original file needs to be read again and the products verified before sourcing.";
 
   await db.enquiry.update({
@@ -1721,6 +1723,8 @@ export async function extractEnquiryById(
                 : "Some requested products still need specification or identity confirmation before sourcing.")
           : imageStructureUnverified
             ? "An original attachment could not be verified as one complete image. Argus retained the file and did not read or source products."
+          : imagePayloadUnavailable
+            ? "Argus could not prepare an original attachment for the configured image reader. No products were read or sourced."
           : packet.issues.length || structured.verification.length
             ? "Some document roles or source mappings need review. Check the recorded procurement evidence."
           : recoveredFromSaved

@@ -1089,7 +1089,8 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
   // the most reliable input for the vision model across every raster format.
   // The second call preserves the long-standing fallback for byte-level images.
   const frameCount = originalFrameCount(buffer, detection.format);
-  const photo = visionModelAvailable() ? await toVisionImage(buffer, detection.mime) ??
+  const visionConfigured = visionModelAvailable();
+  const photo = visionConfigured ? await toVisionImage(buffer, detection.mime) ??
     await toVisionImage(working, "image/png") : null;
   if (!ocrEnabled()) {
     return {
@@ -1100,7 +1101,8 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
       unreadable: true,
       images: photo ? [photo] : undefined,
       format: detection.format,
-      metadata: { width, height, frameCount, imageReaderState:"OCR_DISABLED" },
+      metadata: { width, height, frameCount,
+        imageReaderState:!visionConfigured ? "OCR_DISABLED" : photo ? "VISION_READY" : "VISION_PAYLOAD_UNAVAILABLE" },
     };
   }
 
