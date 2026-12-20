@@ -17,6 +17,24 @@ describe("passive product routing is not a send or purchase approval",()=>{
     {...good,lines:[{...line,extractedJson:"null"}]},{...good,lines:[{...line,specSource:"MANUAL"}]},
     {...good,lines:[{...line,extractedJson:JSON.stringify({procurementEvidence:source,rowReview:{flags:["governor_read_failed"]}})}]}]) expect(passiveProductRouting(input)).toBeNull();
  });
+ it("keeps original roll/pack codes as packaging evidence without allowing a conversion or arbitrary codes",()=>{
+  for(const token of ["PAC","ROL"]) {
+    const raw={...source,unit:null,filename:"Email body",issues:["unit_missing_or_invalid"],fields:{unit:{address:"C4",value:token}}};
+    const persisted={...line,unit:token,extractedJson:JSON.stringify({procurementEvidence:raw,procurementIssues:["unit_missing_or_invalid"]})};
+    expect(passiveProductRouting({...good,sources:[raw],lines:[persisted]})?.status).toBe("NEEDS_REVIEW");
+    for(const bad of [{...raw,fields:{unit:{address:"C9",value:token}}},{...raw,fields:{unit:{address:"C4",value:"ZZZ"}}},
+        {...raw,issues:["unit_conflict","unit_missing_or_invalid"]},{...raw,fields:{unit:{value:token,address:""}}}]) {
+      expect(passiveProductRouting({...good,sources:[bad],lines:[persisted]})).toBeNull();
+    }
+    expect(passiveProductRouting({...good,sources:[raw],lines:[{...persisted,unit:"pcs"}]})).toBeNull();
+  }
+ });
+ it("retains a set's structural assembly flag as a hold, without making individual pieces matching evidence",()=>{
+  const s={...source,unit:"set"};
+  const l={...line,unit:"SET",extractedJson:JSON.stringify({procurementEvidence:s,rowReview:{flags:["structural_fastener_assembly_verification"]}})};
+  expect(passiveProductRouting({...good,sources:[s],lines:[l]})?.status).toBe("NEEDS_REVIEW");
+  expect(passiveProductRouting({...good,lines:[{...line,extractedJson:JSON.stringify({procurementEvidence:source,rowReview:{flags:["structural_fastener_assembly_verification"]}})}]})).toBeNull();
+ });
  it("declines malformed retained unit evidence without breaking intake",()=>{
   for(const unit of [true, 1, {}, [], null, undefined]) {
     const malformed={...line,extractedJson:JSON.stringify({procurementEvidence:{...source,unit}})};

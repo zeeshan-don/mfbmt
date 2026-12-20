@@ -5,12 +5,26 @@ import { procurementUnit } from "../catalog/procurementUnits";
 // approval and inventory permissions. This module deliberately grants none.
 export const passiveProductReviewReason = "Argus retained the buyer’s original lines. Unresolved specifications remain recorded; no owner action is requested.";
 export const passiveProductReadyReason = "Argus is handling the verified product lines; no owner action is requested.";
-type SourceRow = {key:string;description:string;quantity:number|null;unit:string|null;sourceDocumentId:string;rowNumber:number};
+type SourceRow = {key:string;description:string;quantity:number|null;unit:string|null;sourceDocumentId:string;rowNumber:number;filename?:string;
+  issues?:string[];fields?:{unit?:{value?:unknown;address?:unknown}}};
 type Line = {sourceKey?:string|null;specSource?:string|null;specConfirmedAt?:Date|null;approvedOfferId?:string|null;
   description:string;quantity:number|null;unit:string|null;extractedJson?:string|null};
 type Marker = {version:1;enquiryId:string;messageId:string;lineCount:number;status:"NEEDS_REVIEW"|"READY"};
 type Args = {enquiryId:string;messageId?:string|null;autonomous:boolean;knownBuyer:boolean;
   fullyRead:boolean;independentHold:boolean;requiresReview:boolean;sources:readonly SourceRow[];lines:readonly Line[]};
+
+// Packaging labels may be faithfully recorded without knowing the number of
+// pieces per roll/pack. Recognising the *source token* is not unit conversion:
+// procurementUnit still rejects it, so RFQ/stock/price/purchase gates remain.
+// Unrecognisable codes, missing cells, and conflicting units are not covered.
+export function recordedOpaquePackagingUnit(row:Partial<SourceRow>):string|null {
+  const cell=row.fields?.unit;
+  if(row.filename!=="Email body" || row.unit!==null || !Array.isArray(row.issues) ||
+     !row.issues.includes("unit_missing_or_invalid") || row.issues.includes("unit_conflict") ||
+     typeof cell?.address!=="string" || !cell.address.trim() || typeof cell.value!=="string") return null;
+  const token=cell.value.trim();
+  return /^(?:ROL|PAC)$/i.test(token) ? token : null;
+}
 
 export function passiveProductRouting(input:Args):Marker|null {
   if(!input.autonomous || !input.knownBuyer || !input.fullyRead || input.independentHold ||
@@ -19,17 +33,19 @@ export function passiveProductRouting(input:Args):Marker|null {
   if(sources.size!==input.sources.length) return null;
   for(const l of input.lines) {
     const s=l.sourceKey ? sources.get(l.sourceKey) : undefined;
+    const opaque=s ? recordedOpaquePackagingUnit(s) : null;
     if(!s || s.sourceDocumentId!==input.messageId || !Number.isSafeInteger(s.rowNumber) || s.rowNumber<1 ||
        typeof l.description!=="string" || !l.description.trim() || l.description!==s.description || s.quantity==null || s.quantity<=0 || !Number.isFinite(s.quantity) ||
-       s.quantity!==l.quantity || typeof s.unit!=="string" || typeof l.unit!=="string" || !procurementUnit(s.unit) || procurementUnit(s.unit)!==procurementUnit(l.unit) ||
+       s.quantity!==l.quantity || (opaque!==null ? l.unit!==opaque : (typeof s.unit!=="string" || typeof l.unit!=="string" || !procurementUnit(s.unit) || procurementUnit(s.unit)!==procurementUnit(l.unit))) ||
        l.specSource!=="EXTRACTED" || l.specConfirmedAt || l.approvedOfferId) return null;
     const ev=parseJson<{procurementEvidence?:Partial<SourceRow>;rowReview?:{flags?:string[]};procurementIssues?:string[]} | null>(l.extractedJson,null);
     const e=ev?.procurementEvidence;
     if(!e || e.key!==s.key || e.sourceDocumentId!==input.messageId || e.rowNumber!==s.rowNumber ||
-       e.description!==s.description || e.quantity!==s.quantity || typeof e.unit!=="string" || procurementUnit(e.unit)!==procurementUnit(s.unit)) return null;
+       e.description!==s.description || e.quantity!==s.quantity || (opaque!==null ? (recordedOpaquePackagingUnit(e)!==opaque || e.fields?.unit?.address!==s.fields?.unit?.address) : (typeof e.unit!=="string" || procurementUnit(e.unit)!==procurementUnit(s.unit)))) return null;
     // Unknown source/governor/readability flags retain existing operational alerts.
     const flags=[ev?.procurementIssues,ev?.rowReview?.flags];
     if(flags.some(f=>f!==undefined && (!Array.isArray(f) || f.some(v=>typeof v!=="string" ||
+        !(opaque!==null && v==="unit_missing_or_invalid") && !(v==="structural_fastener_assembly_verification" && s.unit==="set") &&
         !/^(?:category_uncertain|manufacturer_pending|technical_conflict:[A-Za-z][A-Za-z0-9_ -]{0,90})$/.test(v))))) return null;
     sources.delete(s.key);
   }
