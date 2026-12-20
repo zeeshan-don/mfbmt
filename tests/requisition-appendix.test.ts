@@ -13,7 +13,7 @@ it("binds exact product, rating and size; ignores unrequested headings without c
   expect(p.unresolvedContext).toBeTruthy();
   const {rows}=readDemandTable(p.table,true);
   expect(rows).toHaveLength(1);
-  expect(rows[0].otherFields["Technical appendix"]?.value).toBe(known.replace(/\n\n/g,"\n"));
+  expect(rows[0]?.otherFields["Technical appendix"]?.value).toBe(known.replace(/\n\n/g,"\n"));
   expect(rows[0].quantity).toBe(2);
 });
 it("never binds conflicting or duplicate headings or contradicting stated ratings",()=>{
