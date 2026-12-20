@@ -43,6 +43,42 @@ const terminalAmount = /^(.+?\S)\s+[-–—]\s+((?:[1-9]\d{0,2}(?:,\d{3}){1,4}|[
 const primaryScrew = /^(?:(SS\s*(?:304L?|316L?))\s+)?screws?\s*[,;]?\s*((M)?\s*(\d{1,3}(?:\.\d{1,3})?)(?:\s*mm)?\s*[x×]\s*(\d{1,4}(?:\.\d{1,3})?)\s*mm)$/i;
 const hardware = /^(?:(SS\s*(?:304L?|316L?))\s+)?(M\s*[1-9]\d{0,2}(?:\.\d{1,3})?)\s+(nuts?|washers?)$/i;
 
+function corporateContactCard(lines: readonly string[]): boolean {
+  // Do not treat "thanks" alone as permission to discard everything after it.
+  // This narrow flat form is the plain representation of a phone-and-logo
+  // signature widget. Unknown lines, however plausible, keep the proof closed.
+  if (lines.length < 8 || lines.length > 15) return false;
+  const [name, department, mobileLabel, telephoneLabel, mobile, telephone, ...links] = lines;
+  const person = /^\p{Lu}[\p{L}.'’-]{1,29}(?:\s+\p{Lu}[\p{L}.'’-]{1,29}){0,3}$/u;
+  const division = /^(?:(?:[\p{L}][\p{L}& .'-]{0,44})\s+)?department$/iu;
+  const phone = /^\+\d{1,3}(?:[ -]\d{1,4}){2,6}$/;
+  if (!person.test(name) || !division.test(department) || !/^m:\s*$/i.test(mobileLabel) ||
+      !/^t:\s*$/i.test(telephoneLabel) || !phone.test(mobile) || !phone.test(telephone) ||
+      [mobile, telephone].some(value => !/^\d{8,15}$/.test(value.replace(/\D/g,"")))) return false;
+
+  const rootCaption = /^(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)<https:\/\/(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)\/?>$/i;
+  const link = /^\[cid:image\d{1,5}\.(?:png|jpe?g|gif)@[a-z0-9.]{4,60}\]<https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:(\/[a-z0-9_.-]+){1,2})?\/?>$/i;
+  const captions = links.map(line => rootCaption.exec(line)).filter(result => result != null);
+  if (captions.length !== 1 || captions[0][1].toLowerCase() !== captions[0][2].toLowerCase()) return false;
+  const origin = captions[0][1].toLowerCase();
+  let brandIcon = false;
+  for (const entry of links) {
+    if (rootCaption.test(entry)) continue;
+    const icon = link.exec(entry);
+    if (!icon) return false;
+    const host = icon[1].toLowerCase().replace(/^www\./,"");
+    if (host === origin && !icon[2]) {
+      brandIcon = true;
+      continue;
+    }
+    // Only flat profile links in wholly matched decorative CID lines. None
+    // is visited or makes a product, supplier, or locale claim.
+    if (!/^(?:facebook\.com|instagram\.com|twitter\.com|x\.com|linkedin\.com)$/.test(host) || !icon[2]) return false;
+  }
+  return brandIcon;
+}
+
+
 function readCompanion(raw: string): Companion | null {
   const m = hardware.exec(raw);
   if (!m) return null;
@@ -62,11 +98,14 @@ function readCompanion(raw: string): Companion | null {
 export function proveOrderedScrewAssemblyBody(body: string): OrderedScrewAssemblyProof | null {
   if (!body || body.length > 1400) return null;
   const rows = body.split(/\r?\n/).map((raw,index)=>({text:raw.trim(),rowNumber:index+1})).filter(row=>row.text);
-  if (rows.length < 2 || rows.length > 4) return null;
+  if (rows.length < 2 || rows.length > 19) return null;
   if (greeting.test(rows[0].text)) rows.shift();
   if (!rows.length || !quotation.test(rows[0].text)) return null;
   const requestClause=rows.shift()!.text;
-  if (rows.length === 2 && signoff.test(rows[1].text)) rows.pop();
+  if (rows.length > 1) {
+    if (!signoff.test(rows[1].text) || (rows.length > 2 && !corporateContactCard(rows.slice(2).map(row=>row.text)))) return null;
+    rows.splice(1);
+  }
   if (rows.length !== 1) return null;
   const row=rows[0], amount=terminalAmount.exec(row.text);
   if (!amount) return null;

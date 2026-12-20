@@ -100,3 +100,42 @@ describe("single authored screw set boundary",()=>{
     expect(proveOrderedScrewAssemblyBody(input)).toBeNull();
   });
 });
+
+describe("corporate footer after one physically anchored request",()=>{
+  const footer=[
+    "Salma Example","Sales Department","M:","T:","+971 52 123 45 67","+971 6 123 4567",
+    "[cid:image001.png@01FF1234.ABCD1234]<https://www.fixture.example/>",
+    "www.fixture.example<https://www.fixture.example/>",
+    "[cid:image002.png@01FF1234.ABCD1234]<https://www.linkedin.com/company/fixture>",
+  ].join("\n\n");
+  const signed=exact.replace("50000 SET","50,000 set")+"\n\n"+footer;
+
+  it("uses only the authored request clause and exact original row, not the corporate contact card",()=>{
+    const p=proveOrderedScrewAssemblyBody(signed);
+    expect(p).toMatchObject({rowNumber:4,quantity:50000,quantityLiteral:"50,000",unit:"set",
+      primary:{threadDesignationLiteral:null},quantityNotationCue:"Please give us best price for following items ASAP"});
+    expect(p?.rawRow).toBe(assembly+" - 50,000 set");
+    if(!p) throw Error("expected source proof");
+    expect(JSON.stringify(orderedScrewAssemblyDraft(p,"Email body row 4"))).not.toContain("fixture.example");
+  });
+
+  it("does not let a company website, phone, or footer decide the decimal convention",()=>{
+    const bare=proveOrderedScrewAssemblyBody(signed.replace("Please give us best price for following items ASAP","Kindly quote:"));
+    expect(bare).toMatchObject({quantity:null,quantityIssue:"quantity_notation_ambiguous",quantityNotationCue:null});
+    const contested=proveOrderedScrewAssemblyBody(signed.replace("8 x 25mm","8.500 x 25mm"));
+    expect(contested).toMatchObject({quantity:null,quantityIssue:"quantity_notation_ambiguous"});
+  });
+
+  it.each([
+    signed+"\nAlso quote 40 pcs of flange nuts.",
+    signed+"\nWe use comma as decimal separator.",
+    signed.replace("M:\n\nT:","M:\n\nMetric bolt, 1 set\n\nT:"),
+    signed.replace("Thanks & Regards","Additional instructions"),
+    signed.replace("www.fixture.example<https://www.fixture.example/>","web label<https://www.fixture.example/>"),
+    signed.replace("https://www.linkedin.com/company/fixture","https://www.fixture.example/catalogue/price"),
+    signed.replace("[cid:image001.png@01FF1234.ABCD1234]","[cid:price-list.xlsx@01FF1234.ABCD1234]"),
+    signed.replace("Sales Department","Quotation for 99 units"),
+  ])("keeps any additional commercial, locale, unexplained or attachment content out of this one-row proof",text=>{
+    expect(proveOrderedScrewAssemblyBody(text)).toBeNull();
+  });
+});
