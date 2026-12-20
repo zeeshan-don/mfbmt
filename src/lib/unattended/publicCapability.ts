@@ -15,6 +15,16 @@ function exactPublicMetricFastenerDiameter(description:string,size:string,observ
   return observed.split(/\r?\n/).some(line =>
     !/\b(?:not|except|obsolete|alternatives?|replaces?|substitutes?|compatible|suitable\s+for|designed\s+for|works?\s+with|for\s+use\s+with|accessor(?:y|ies)\s+for|(?:(?:spare|replacement)\s+parts?|replacement)\s+for|unavailable|models?|ref(?:erence)?\s*(?:no\.?|#)|part\s*(?:no\.?|#))\b/i.test(line) &&
     phrase(line).includes(product) && exactSizes(line).has(expected));
+}\
+\
+// "316L SS" and "SS316L" are two spellings of the same stated material,
+// not a substitute for one another's grades. A bare number is not evidence.
+function exactlyStatedStainlessGrade(required: string | null | undefined, observed: string): boolean {
+  const wanted = /^SS(304L?|316L?)$/i.exec(required?.trim()??"")?.[1]?.toUpperCase();
+  if (!wanted) return false;
+  const grades = new Set([...observed.matchAll(/\b(?:(304L?|316L?)\s+(?:SS|stainless\s+steel)|(?:SS|stainless\s+steel)\s*-?\s*(304L?|316L?))\b/gi)]
+    .map(match => (match[1]??match[2]).toUpperCase()));
+  return grades.size===1 && grades.has(wanted);
 }
 
 /** Extra web gate: unlike a tenant-vetted product or written quote, silence in a
@@ -42,7 +52,7 @@ export function missingPublicCapability(item: {
     a350Grade(item.material) || a333Grade(item.material) || a351CastGrade(item.material) ||
     (/A[\s-]*352/i.test(item.material ?? "") && normalizeA352Grade(item.grade)));
   const missing = [
-    needs(item.material,"material",roles.materialEvidenceConfirmed ||
+    needs(item.material,"material",roles.materialEvidenceConfirmed || exactlyStatedStainlessGrade(item.material, observed) ||
       !!(structured.material && normalizeMaterial(item.material)===normalizeMaterial(structured.material))),
     needs(item.grade,"grade",specializedGrade || !!(structured.grade && normalGrade(item.grade)===normalGrade(structured.grade))),
     size && !sizeConfirmed && !exactPublicMetricFastenerDiameter(item.description,size,observed) && !(/(?:^[DNPS]{2,3}\s*\d|\d\s*(?:mm|in(?:ch(?:es)?)?\b)|\d[″"])/i.test(size) && states(size)) ? "nominal size" : null,
