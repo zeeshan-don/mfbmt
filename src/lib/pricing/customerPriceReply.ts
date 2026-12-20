@@ -29,6 +29,18 @@ export async function priceReplyMode(): Promise<Mode> {
   if (mode === "AUTO") return "AUTO";
   return "DRAFT";
 }
+// An explicit WhatsApp AUTO opt-in predates procurement policies. Keep that
+// legacy route only in a tenant without a policy or with LEGACY_STANDING.
+// Check the inbound message's tenant again on delivery, including queued jobs.
+async function permitsUnreviewedWhatsAppPrice(organizationId: string): Promise<boolean> {
+  if (!organizationId) return false;
+  const policy = await db.sourcingPolicy.findUnique({
+    where: { organizationId }, select: { commercialWorkflow: true },
+  });
+  return policy === null || policy?.commercialWorkflow === "LEGACY_STANDING";
+}
+
+const OWNER_PRICE_APPROVAL = "The customer price reply is a final draft awaiting owner approval.";
 const WINDOW_MS = 24 * 60 * 60 * 1_000;
 const AUTO_WAIT_MS = 60_000;
 const MAX_QUANTITY = 100_000;
@@ -248,7 +260,8 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
     data: { ...data, exactTextMatch: false },
   });
   const draft = await db.customerPriceReply.findFirst({ where: { messageId: message.id } });
-  if (isWhatsApp && draft?.status === "DRAFT" && mode === "AUTO" && draft.exactTextMatch && autoReply && !refresh) {
+  if (isWhatsApp && draft?.status === "DRAFT" && mode === "AUTO" && draft.exactTextMatch && autoReply && !refresh &&
+      await permitsUnreviewedWhatsAppPrice(message.organizationId)) {
     await enqueueJob({
       type: JOB_TYPES.WHATSAPP_PRICE_REPLY, payload: { replyId: draft.id, enquiryId },
       idempotencyKey: `whatsapp-price:${draft.id}`, runAfter: new Date(Date.now() + AUTO_WAIT_MS), maxAttempts: 2,
@@ -273,6 +286,9 @@ async function checkSend(id: string, expectedReview: string | null) {
     return { ok: false as const, detail: "The draft changed or sending is disabled." };
   }
   const { message } = draft;
+  if (expectedReview === null && !await permitsUnreviewedWhatsAppPrice(message.organizationId)) {
+    return { ok: false as const, detail: OWNER_PRICE_APPROVAL };
+  }
   const recipient = whatsappDigits(message.fromAddress);
   const [connection, excluded, snapshot] = await Promise.all([
     getWhatsAppConnection(),
@@ -338,13 +354,16 @@ export async function sendCustomerPriceReply(id: string, expectedReview: string 
       return { ok: false as const, detail: decision.reason };
     }
   }
+  const operationKey = `whatsapp-price:${ready.draft.messageId}`;
+  let withheldBeforeProvider = false;
   const result = await sendOutboundOnce({
-    operationKey: `whatsapp-price:${ready.draft.messageId}`, kind: "CUSTOMER_PRICE_REPLY",
+    operationKey, kind: "CUSTOMER_PRICE_REPLY",
     channel: "WHATSAPP", recipient: ready.recipient, body: ready.draft.body,
     relatedType: "CustomerPriceReply", relatedId: id, maxAttempts: 1,
   }, async () => {
     const latest = await checkSend(id, expectedReview);
     if (!latest.ok || latest.draft.body !== ready.draft.body || latest.recipient !== ready.recipient) {
+      withheldBeforeProvider = !latest.ok && latest.detail === OWNER_PRICE_APPROVAL;
       return { outcome: "FAILED_SAFE", error: latest.ok ? "The reply changed before sending." : latest.detail };
     }
     const sent = await sendWhatsAppText(latest.recipient, latest.draft.body, {
@@ -358,6 +377,20 @@ export async function sendCustomerPriceReply(id: string, expectedReview: string 
       ? { outcome: "UNKNOWN", error: "Meta did not return a confirmed message ID. Check the conversation before resending." }
       : { outcome: "FAILED_SAFE", error: "Meta refused the price reply. Review the conversation before retrying manually." };
   });
+  // The tenant can enable owner approvals after the outbox claim but before
+  // delivery. Only unwind this operation's own definite BEFORE-provider veto,
+  // never a provider response, uncertain/accepted delivery, or another claim.
+  if (withheldBeforeProvider && result.messageId && result.detail === OWNER_PRICE_APPROVAL &&
+      (result.status === "FAILED_SAFE" || result.status === "EXHAUSTED")) {
+    await db.outboundMessage.updateMany({
+      where: { id: result.messageId, organizationId: ready.draft.message.organizationId,
+        operationKey, kind: "CUSTOMER_PRICE_REPLY", relatedId: id, status: "FAILED_SAFE",
+        lastError: OWNER_PRICE_APPROVAL, providerMessageId: null, sentAt: null, claimToken: null },
+      data: { status: "PENDING", attempts: 0, nextAttemptAt: null },
+    });
+    await db.customerPriceReply.updateMany({ where: { id, status: "DRAFT" }, data: { lastDetail: OWNER_PRICE_APPROVAL } });
+    return { ok: false as const, detail: OWNER_PRICE_APPROVAL };
+  }
   const sent = result.status === "SENT" || result.status === "ALREADY_SENT";
   if (result.status !== "IN_PROGRESS") {
     await db.customerPriceReply.updateMany({
@@ -377,7 +410,7 @@ export async function sendCustomerPriceReplyEmail(id: string, expectedReview: st
   if (!draft || draft.status !== "DRAFT") return { ok: false, detail: "The draft is no longer available." };
   const mode = await priceReplyMode();
   if (mode === "OFF") return { ok: false, detail: "Price replies are disabled." };
-  if (expectedReview !== null && priceReplyReviewKey(draft) !== expectedReview) {
+  if (!expectedReview || priceReplyReviewKey(draft) !== expectedReview) {
     return { ok: false, detail: "The draft changed. Review and refresh it before sending." };
   }
   const { message } = draft;
