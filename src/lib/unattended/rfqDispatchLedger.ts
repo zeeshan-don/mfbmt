@@ -10,6 +10,8 @@ import { applyAcceptedCompanyAmendment } from "./company-amendment-snapshot";
 import { companyRfqLineHolds, legacyRfqCompanyHold } from "./companyRfqLineFence";
 import { readCurrentRfqRequirements } from "./rfqCustomerTerms";
 import { queuedRfqRequirementsMatch } from "./rfqRequirements";
+import { currentGasketRfqSnapshots, type GasketRfqSelectionLine } from "./gasketRfqGuard";
+import { gasketRfqPayloadMatches, readGasketRfqSnapshots } from "./gasketRfqPresentation";
 
 type Rfq = NonNullable<Awaited<ReturnType<typeof db.sourcingMessage.findFirst>>>;
 class LinkedRfqChanged extends Error {}
@@ -47,7 +49,7 @@ async function linkedTransaction<T>(run: (tx: Prisma.TransactionClient) => Promi
 }
 
 /** Commit the exact reviewed sourcing row and the provider-call permit together. */
-export async function claimLinkedRfqDispatch(message: Rfq): Promise<string | null> {
+export async function claimLinkedRfqDispatch(message: Rfq, attachmentHashes?: readonly {sha256:string}[]): Promise<string | null> {
   if (!message.outboundMessageId || !isRfqDispatchKind(message.kind) ||
       !["QUEUED", "FAILED_SAFE"].includes(message.status)) return null;
   const token = randomUUID();
@@ -78,7 +80,7 @@ export async function claimLinkedRfqDispatch(message: Rfq): Promise<string | nul
         return null;
       }
     }
-    if (!(await pinnedRfqBuyerRequirementsMatch(tx, message))) return null;
+    if (!(await pinnedRfqBuyerRequirementsMatch(tx, message, attachmentHashes))) return null;
     const changed = await tx.$queryRaw<{id:string}[]>`UPDATE "OutboundMessage"
       SET status = 'SENDING', attempts = attempts + 1, "claimToken" = ${token},
           "claimedAt" = now(), "leaseExpiresAt" = now() + interval '90 seconds', "updatedAt" = now()
@@ -99,23 +101,45 @@ export async function claimLinkedRfqDispatch(message: Rfq): Promise<string | nul
 /** Re-read current retained buyer source under the same permit transaction.
  * Both the exact enquiry and linked email cannot change after this check
  * until the permit decision commits. Read only the actual basket members. */
-async function pinnedRfqBuyerRequirementsMatch(tx: Prisma.TransactionClient, message: Rfq) {
+async function pinnedRfqBuyerRequirementsMatch(tx: Prisma.TransactionClient, message:Rfq, attachmentHashes?:readonly {sha256:string}[]) {
   const { organizationId, batchId, enquiryId } = message;
   const decision = parseJson<Record<string, unknown>>(message.decisionJson, {});
   const html = typeof decision.html === "string" ? decision.html : null;
   let ids = [enquiryId];
+  let supplierId: string;
+  const selected:GasketRfqSelectionLine[]=[];
   if (batchId) {
+    const batch=await tx.sourcingBatch.findFirst({where:{organizationId,id:batchId},select:{supplierId:true,supplierEmail:true}});
+    if(!batch || batch.supplierEmail.toLowerCase()!==message.recipient.toLowerCase()) return false;
+    supplierId=batch.supplierId;
     const amended = Array.isArray(decision.amendedAllocationIds) ? decision.amendedAllocationIds : [];
     if (message.kind === "RFQ_AMENDMENT" && (!amended.length || new Set(amended).size !== amended.length ||
         amended.some(id => typeof id !== "string"))) return false;
     const allocations = await tx.sourcingBatchLineAllocation.findMany({
       where: { organizationId, batchLine: { organizationId, batchId },
         ...(message.kind === "RFQ_AMENDMENT" ? { id: { in: amended as string[] } } : { createdAt: { lte: message.createdAt } }) },
-      select: { enquiryId: true },
+      select: { enquiryId: true,enquiryItemId:true,batchLine:{select:{lineNo:true}} },
     });
     if (!allocations.length || (message.kind === "RFQ_AMENDMENT" && allocations.length !== amended.length)) return false;
     ids = [...new Set(allocations.map(a => a.enquiryId))].sort();
     if (!ids.includes(enquiryId)) return false;
+    const byLine=new Map<number,string[]>();
+    for(const allocation of allocations){
+      const lineNo=allocation.batchLine.lineNo, joined=byLine.get(lineNo)??[];
+      joined.push(allocation.enquiryItemId); byLine.set(lineNo,joined);
+    }
+    selected.push(...[...byLine].map(([lineNo,enquiryItemIds])=>({lineNo,enquiryItemIds})));
+  } else {
+    if(!message.threadId) return false;
+    const thread=await tx.supplierThread.findFirst({where:{id:message.threadId,organizationId,enquiryId},
+      select:{supplierId:true,supplierEmail:true,lines:{where:{organizationId},
+        select:{lineNo:true,enquiryItemId:true,createdAt:true}}}});
+    if(!thread||thread.supplierEmail.toLowerCase()!==message.recipient.toLowerCase()) return false;
+    supplierId=thread.supplierId;
+    const additions=Array.isArray(decision.addedLineNos)?decision.addedLineNos:null;
+    const active=thread.lines.filter(line=>additions?additions.includes(line.lineNo):line.createdAt<=message.createdAt);
+    if(additions&&(new Set(additions).size!==additions.length||active.length!==additions.length)) return false;
+    selected.push(...active.map(line=>({lineNo:line.lineNo,enquiryItemIds:[line.enquiryItemId]})));
   }
   const locked = await tx.$queryRaw<{id: string}[]>`SELECT id FROM "Enquiry"
     WHERE "organizationId" = ${organizationId} AND id IN (${Prisma.join(ids)})
@@ -124,7 +148,22 @@ async function pinnedRfqBuyerRequirementsMatch(tx: Prisma.TransactionClient, mes
   await tx.$queryRaw`SELECT id FROM "Message"
     WHERE "organizationId" = ${organizationId} AND "enquiryId" IN (${Prisma.join(ids)})
     ORDER BY id FOR SHARE`;
-  return queuedRfqRequirementsMatch(message.body, html, await readCurrentRfqRequirements(tx, organizationId, ids));
+  if(!queuedRfqRequirementsMatch(message.body,html,await readCurrentRfqRequirements(tx,organizationId,ids))) return false;
+  const frozen=readGasketRfqSnapshots(decision.gasketRfq);
+  if(!frozen||!gasketRfqPayloadMatches(message.body,html,batchId?"company":"legacy",frozen)) return false;
+  if((await currentGasketRfqSnapshots(tx,{organizationId,supplierId,recipient:message.recipient,lines:selected,
+    now:sourcingNow(),frozen,lockedPermit:true}))===null) return false;
+  if(frozen.length){
+    const saved=parseJson<Array<{sha256?:string}>>(message.attachmentStorageJson,[]);
+    const original=parseJson<Array<{sha256?:string}>>(message.attachmentsJson,[]);
+    const xlsx=decision.gasketRfqXlsx;
+    if(saved.length||original.length||xlsx!=null){
+      if(!batchId||typeof xlsx!=="string"||saved.length!==1||original.length!==1||
+          saved[0].sha256!==xlsx||original[0].sha256!==xlsx||attachmentHashes?.length!==1||
+          attachmentHashes[0].sha256!==xlsx)return false;
+    } else if(attachmentHashes?.length) return false;
+  }
+  return true;
 }
 
 /** A legacy draft may have been prepared before the mode switch. The claim

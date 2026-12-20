@@ -1,6 +1,8 @@
 import { readBodyCatalogueIdentity } from "../sourcing/bodyCatalogueIdentity";
 import { currentPublicRfqCity, readCurrentRfqRequirements, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
 import { queuedRfqRequirementsMatch, rfqRequirementLines, type RfqRequirement } from "./rfqRequirements";
+import { gasketRfqPayloadMatches, type GasketRfqSnapshot } from "./gasketRfqPresentation";
+import { currentGasketRfqSnapshots } from "./gasketRfqGuard";
 import { createHash, randomUUID } from "node:crypto";
 import { mailboxSenderForRole } from "../email/mailboxes";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
@@ -488,11 +490,14 @@ type BatchLineDraft = {
   description: string;
   specs: string;
   specsJson: Record<string, unknown>;
+  gasketRfq?: GasketRfqSnapshot;
   quantity: number;
   unit: string;
   tiers: number[];
   allocations: Array<{ demandId: string; enquiryId: string; enquiryItemId: string; quantity: number; unit: string }>;
 };
+
+const supplierLineSpecification = (line: BatchLineDraft) => line.gasketRfq?.specification ?? line.specs;
 
 export function buildRfqEmail(input: {
   roundKey: string;
@@ -509,7 +514,7 @@ export function buildRfqEmail(input: {
   const offerFields = "For each line, please state the unit price and currency, available quantity, standard lead time, MOQ, pack size, offer validity, brand, any specification deviations, available certificates and warranty. If you cannot supply a line, please mark it declined.";
   const rows = input.lines.map(
     (line) =>
-      `${line.lineNo} | ${line.lineRef} | ${line.description}${line.specs ? ` (${line.specs})` : ""} | ${line.quantity} | ${line.unit} | ${line.tiers.join(" / ")}`,
+      `${line.lineNo} | ${line.lineRef} | ${line.description}${supplierLineSpecification(line) ? ` (${supplierLineSpecification(line)})` : ""} | ${line.quantity} | ${line.unit} | ${line.tiers.join(" / ")}`,
   );
   const body = [
     `Dear ${input.supplierName},`,
@@ -538,7 +543,7 @@ export function buildRfqEmail(input: {
 ${quoteBasis ? `<p>${escape(quoteBasis)}</p>` : ""}
 ${requirementLines.map(line => `<p>${escape(line)}</p>`).join("\n")}
 <table border="1" cellpadding="6" cellspacing="0"><thead><tr><th>Line</th><th>Reference</th><th>Product &amp; specification</th><th>Qty</th><th>Unit</th><th>Quantity tiers requested</th></tr></thead><tbody>
-${input.lines.map((line) => `<tr><td>${line.lineNo}</td><td>${escape(line.lineRef)}</td><td>${escape(line.description)}${line.specs ? ` (${escape(line.specs)})` : ""}</td><td>${line.quantity}</td><td>${escape(line.unit)}</td><td>${line.tiers.join(" / ")}</td></tr>`).join("\n")}
+${input.lines.map((line) => `<tr><td>${line.lineNo}</td><td>${escape(line.lineRef)}</td><td>${escape(line.description)}${supplierLineSpecification(line) ? ` (${escape(supplierLineSpecification(line))})` : ""}</td><td>${line.quantity}</td><td>${escape(line.unit)}</td><td>${line.tiers.join(" / ")}</td></tr>`).join("\n")}
 </tbody></table>
 <p>${escape(offerFields)}</p>
 <p>${input.hasXlsx ? "A spreadsheet with editable quotation columns is attached. You may reply with the completed spreadsheet or in the email body." : "You may reply in the email body or with a spreadsheet."}</p>
@@ -591,7 +596,7 @@ export async function buildDeterministicRfqXlsx(input: {
       lineNo: line.lineNo,
       lineRef: line.lineRef,
       description: line.description,
-      specs: line.specs,
+      specs: supplierLineSpecification(line),
       quantity: line.quantity,
       unit: line.unit,
       tiers: line.tiers.join(" / "),
@@ -840,6 +845,11 @@ async function createBatchesForRound(
     const buyerRequirements = await readCurrentRfqRequirements(db, organizationId, enquiryIds);
     // Don't silently apply one contributor's terms across a mixed basket.
     if (buyerRequirements === null) { termsHeld += plan.lines.length; continue; }
+    const sourceGasketLines=plan.lines.map(line=>({lineNo:line.lineNo,enquiryItemIds:line.allocations.map(a=>a.enquiryItemId)}));
+    const gasketRfq=await currentGasketRfqSnapshots(db,{organizationId,supplierId:plan.supplierId,
+      recipient:plan.supplierEmail,lines:sourceGasketLines,now:sourcingNow()});
+    if (gasketRfq===null) { termsHeld += plan.lines.length; continue; }
+    const rfqLines=plan.lines.map(line=>({...line,gasketRfq:gasketRfq.find(snapshot=>snapshot.lineNo===line.lineNo)}));
 
     // Build all attachment bytes before touching demand or queue state. A
     // storage failure may leave an unreferenced object, never a stranded demand.
@@ -847,7 +857,7 @@ async function createBatchesForRound(
     let attachmentStorage: Array<{ filename: string; contentType: string; storagePath: string; sha256: string; sizeBytes: number }> = [];
     const useXlsx = plan.lines.length > policy.batchAttachmentThreshold;
     if (useXlsx) {
-      const xlsx = await buildDeterministicRfqXlsx({ roundKey: round.roundKey, lines: plan.lines });
+      const xlsx = await buildDeterministicRfqXlsx({ roundKey: round.roundKey, lines: rfqLines });
       const filename = `RFQ-${round.roundKey}-${plan.lines.length}-lines.xlsx`;
       const key = `organizations/${organizationId}/rfq/${batchId}/${filename}`;
       const stored = await saveBuffer(
@@ -880,9 +890,10 @@ async function createBatchesForRound(
       roundKey: round.roundKey,
       supplierName: plan.supplierName,
       correlationToken,
-      lines: plan.lines,
+      lines: rfqLines,
       hasXlsx: useXlsx,
     });
+    if (!gasketRfqPayloadMatches(body,html,"company",gasketRfq)) { termsHeld += plan.lines.length; continue; }
     // Confidentiality check before anything reaches the outbound ledger.
     const confidentiality = checkSupplierConfidentiality({
       subject,
@@ -920,7 +931,9 @@ async function createBatchesForRound(
       if (!livePolicy || livePolicy.version !== policy.version || !isCompanyRoundMode(livePolicy) || !outreachPermission(livePolicy).allowed) {
         return null;
       }
-      if (!queuedRfqRequirementsMatch(body, html, await readCurrentRfqRequirements(tx, organizationId, enquiryIds))) {
+      if (!queuedRfqRequirementsMatch(body, html, await readCurrentRfqRequirements(tx, organizationId, enquiryIds)) ||
+          (await currentGasketRfqSnapshots(tx,{organizationId,supplierId:plan.supplierId,recipient:plan.supplierEmail,
+            lines:sourceGasketLines,now:sourcingNow(),frozen:gasketRfq}))===null) {
         termsHeld += plan.lines.length;
         return null;
       }
@@ -982,6 +995,7 @@ async function createBatchesForRound(
           policyVersion: policy.version,
           simulatedClock: sourcingNow().toISOString(),
           customerSafe: true,
+          ...(gasketRfq.length?{gasketRfq,gasketRfqXlsx:attachmentStorage[0]?.sha256??null}:{}),
         },
         metadata: {
           batchId,
@@ -1070,6 +1084,13 @@ async function queueLateAmendments(round: { id: string; organizationId: string; 
       if (previous?.status === "CANCELLED" && JSON.stringify(parseJson<Record<string, unknown>>(previous.decisionJson, {}).companyAmendmentV1) === JSON.stringify(lines)) return null;
       const operationKey = `company-amendment:${batch.id}:after:${previous?.id ?? "initial"}`;
       const primary = lines[0].allocations[0].enquiryId;
+      const supplier=await tx.sourcingBatch.findFirst({where:{organizationId,id:batch.id},select:{supplierId:true}});
+      if(!supplier) return null;
+      // The current quantity-only format has no technical payload. Keep
+      // gasket amendments held rather than send a lossy reformulation.
+      const gasketAmend=await currentGasketRfqSnapshots(tx,{organizationId,supplierId:supplier.supplierId,recipient:batch.supplierEmail,
+        lines:lines.map(line=>({lineNo:line.lineNo,enquiryItemIds:line.allocations.map(a=>a.enquiryItemId)})),now:sourcingNow()});
+      if(gasketAmend===null||gasketAmend.length) return null;
       const buyerRequirements = await readCurrentRfqRequirements(tx, organizationId, lines.flatMap(line => line.allocations.map(a => a.enquiryId)));
       if (buyerRequirements === null) return null;
       const result = await enqueueUnattendedMessage({

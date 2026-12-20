@@ -2,6 +2,7 @@ import { evaluateFastenerReadiness } from "../fasteners/requirements";
 import { parseFastenerSpecJson } from "../fasteners/spec";
 import type { RfqOptionalQuestion, RfqPresentation } from "./rfqPresentation";
 import { rfqRequirementLines, type RfqRequirement } from "./rfqRequirements";
+import { withGasketRfqSpecification, type GasketRfqSnapshot } from "./gasketRfqPresentation";
 import { formatRfqQuantity, hasUnambiguousRfqNominalContext, isBareRfqNominalSize, labelRfqNominalSizes } from "./rfqSpecs";
 
 const provisionalFieldLabels = { material:"material", propertyClass:"strength grade", finish:"finish" } as const;
@@ -29,7 +30,7 @@ export type SupplierRfq = {
   deliveryDate?: Date | null;
   requestedCurrency?: string | null;
   buyerRequirements?: readonly RfqRequirement[];
-  lines: ReadonlyArray<{ lineNo: number; description: string; quantity: number; unit: string; exactRequestedQuantity?: number; provisionalQuoteFields?: readonly ProvisionalFastenerField[] }>;
+  lines: ReadonlyArray<{ lineNo: number; description: string; quantity: number; unit: string; gasketRfq?: GasketRfqSnapshot; exactRequestedQuantity?: number; provisionalQuoteFields?: readonly ProvisionalFastenerField[] }>;
   correlationToken: string;
   amendment: boolean;
   removedLineNos?: readonly number[];
@@ -137,7 +138,7 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
 
   const rows = input.lines.map((line) => ({
     lineNo: line.lineNo,
-    specification: formatRfqSpecification(line.description),
+    specification: withGasketRfqSpecification(formatRfqSpecification(line.description), line.gasketRfq),
     quantity: `${formatRfqQuantity(line.quantity, line.exactRequestedQuantity)} ${plain(line.unit)}`.trimEnd(),
   }));
   const exw = input.buyerRequirements?.includes("exw") === true;

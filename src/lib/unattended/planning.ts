@@ -10,6 +10,8 @@ import { rfqLineDescription } from "./rfqSpecs";
 import { formatSupplierRfq, provisionalFastenerQuoteFields, type ProvisionalFastenerField } from "./supplierRfq";
 import { currentPublicRfqCity, currentCustomerQuoteCurrency, currentCustomerRfqRequirements, readCurrentRfqRequirements, queuedRfqCurrencies, queuedRfqCurrencyIsSupported, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
 import { queuedRfqRequirementsMatch } from "./rfqRequirements";
+import { currentGasketRfqSnapshots } from "./gasketRfqGuard";
+import { gasketRfqPayloadMatches } from "./gasketRfqPresentation";
 import { consolidatedRfqSupplierIsEligible, verifiedSupplierDispatchAttachments } from "./supplierDispatchSafety";
 import type { RfqPresentation } from "./rfqPresentation";
 import { createHash, randomUUID } from "node:crypto";
@@ -676,6 +678,9 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
       .map((line) => payload.lines.find((entry) => entry.enquiryItemId === line.enquiryItemId))
       .filter((line): line is PlanLineEntry => Boolean(line && line.toSource > 0));
     if (lineItems.length === 0) continue;
+    const gasketRfq = await currentGasketRfqSnapshots(client,{organizationId:enquiry.organizationId,supplierId:supplier.supplierId,
+      recipient:supplier.supplierEmail,lines:lineItems.map(line=>({lineNo:line.lineNo,enquiryItemIds:[line.enquiryItemId]})),now});
+    if (gasketRfq===null) continue;
 
     let thread = await client.supplierThread.findUnique({
       where: { organizationId_enquiryId_supplierId: { organizationId: await requireTenantId(), enquiryId, supplierId: supplier.supplierId } },
@@ -731,10 +736,12 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
       buyerRequirements,
       presentation,
       lines: lineItems.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined,
+        gasketRfq:gasketRfq.find(snapshot=>snapshot.lineNo===line.lineNo),
         provisionalQuoteFields: policy?.commercialWorkflow === "OWNER_APPROVAL" ? line.provisionalQuoteFields : undefined })),
       correlationToken: thread.correlationToken,
       amendment: false,
     });
+    if (!gasketRfqPayloadMatches(body,html,"legacy",gasketRfq)) throw new Error("Verified gasket draft did not retain the exact numbered specifications.");
     const permission = outreachPermission(policy ? loadPolicy(policy) : null);
     const enqueued = await enqueueUnattendedMessage({
       enquiryId,
@@ -754,6 +761,7 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
         planVersion: payload.version,
         planHash: plan.hash,
         rfqLineSnapshot: lineItems,
+        ...(gasketRfq.length?{gasketRfq}:{}),
         simulatedClock: now.toISOString(),
       },
       metadata: { planId: plan.id, supplierId: supplier.supplierId, lineCount: lineItems.length },
@@ -977,6 +985,9 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
   for (const [supplierId, change] of changesBySupplier) {
     const supplier = change.supplier;
     if (!supplier) continue;
+    const gasketRfq = await currentGasketRfqSnapshots(client,{organizationId:enquiry.organizationId,supplierId,
+      recipient:supplier.supplierEmail,lines:change.added.map(line=>({lineNo:line.lineNo,enquiryItemIds:[line.enquiryItemId]})),now});
+    if (gasketRfq===null) continue;
     let thread = threadBySupplier.get(supplierId);
     if (!thread) {
       thread = await client.supplierThread.create({
@@ -1014,12 +1025,14 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
       buyerRequirements,
       presentation,
       lines: change.added.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined,
+        gasketRfq:gasketRfq.find(snapshot=>snapshot.lineNo===line.lineNo),
         provisionalQuoteFields: policy?.commercialWorkflow === "OWNER_APPROVAL" ? line.provisionalQuoteFields : undefined })),
       removedLineNos: change.removed.map((line) => line.lineNo),
       correlationToken: thread.correlationToken,
       amendment,
     });
     if (change.added.length === 0 && change.removed.length === 0) continue;
+    if (!gasketRfqPayloadMatches(body,html,"legacy",gasketRfq)) throw new Error("Verified gasket draft did not retain the exact numbered specifications.");
     const permission = outreachPermission(policy ? loadPolicy(policy) : null);
     const enqueued = await enqueueUnattendedMessage({
       enquiryId,
@@ -1038,6 +1051,7 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
         planId: frozen.id,
         addedLineNos: change.added.map((line) => line.lineNo),
         rfqLineSnapshot: change.added,
+        ...(gasketRfq.length?{gasketRfq}:{}),
         removedLineNos: change.removed.map((line) => line.lineNo),
         planVersion: payload.version,
         simulatedClock: now.toISOString(),
@@ -2008,7 +2022,7 @@ export async function dispatchPendingForEnquiry(
       blocked += 1;
       continue;
     }
-    const rfqClaim = isRfq ? await claimLinkedRfqDispatch(reviewedMessage) : null;
+    const rfqClaim = isRfq ? await claimLinkedRfqDispatch(reviewedMessage,prepared.attachmentHashes) : null;
     const claim = isRfq ? { ok: Boolean(rfqClaim) } : isCommercialKind
       ? await claimCommercialDispatch(reviewedMessage, prepared, ownerWorkflow, governance.reviewedDecision !== null)
       : { ok: await claimOutboundMessage(reviewedMessage, rawDb, governance.reviewedDecision !== null) };
