@@ -21,6 +21,7 @@ import { bodySupersessionIssue, retireProvisionalBodyReads } from "./verifiedBod
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { verifyBodySchedule,verifyNativeBodySchedule } from "../intake/bodyScheduleProof";
 import { readDemandTable } from "../intake/procurementTable";
+import { passiveProductRouting, passiveProductReviewReason, passiveProductReadyReason } from "./passiveProductRouting";
 import { closedSetTableId, conserveClosedSetDemand, closedSetCompatibilityHoldReason, closedSetQuantityHoldReason, reconcileClosedSetCount, isQuietClosedSetReview } from "../intake/closedSetDemand";
 import { proveOrderedScrewAssemblyBody, orderedScrewAssemblyDraft } from "../intake/orderedScrewAssembly";
 import { procurementUnit } from "../catalog/procurementUnits";
@@ -1518,6 +1519,23 @@ export async function extractEnquiryById(
     autoSourcingBlocked;
   if (deadlineExpired) requiresReview = true;
 
+  const quietSetReview=isQuietClosedSetReview({
+    proof:assemblySource,conserved:setMerge.kind==="CONSERVED" && !structured.verification.length,
+    confirmedBuyer:knownBodyCustomer,issues:packet.issues,items,
+    noUnrelatedHold:!deadlineExpired && !unreadableFiles && !autoSourcingBlocked && !isTransientAiFailure && !governor.held,
+  });
+  const quietConfirmedSet=unattendedMode && updateEnquiryStatus && requiresReview && quietSetReview && !sourceIncomplete &&
+    !extraction.aiError && !sourceHistoryHold && !sourceEmailFrom?.contradictory && sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND";
+  const productRouting=quietConfirmedSet ? {version:1,enquiryId:enquiry.id,messageId:sourceMessage!.id,lineCount:1,status:"NEEDS_REVIEW"} : passiveProductRouting({
+    enquiryId:enquiry.id,messageId:sourceMessage?.id,autonomous:unattendedMode && updateEnquiryStatus,
+    knownBuyer:knownBodyCustomer,requiresReview,
+    fullyRead:verifiedBody && flatBody.kind==="verified" && !flatBody.unresolvedContext && !hasAttachments &&
+      sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" && enquiry.classification==="RFQ",
+    independentHold:!!(sourceEmailFrom?.contradictory || sourceIncomplete || sourceHistoryHold || ambiguousEmailQuantity ||
+      ambiguousBodyTableQuantity || bodyScheduleHeld || deadlineExpired || unreadableFiles || autoSourcingBlocked ||
+      extraction.aiError || governor.held || packet.issues.length || structured.verification.length || hasOcrRowsToReview),
+    sources:packet.rows,lines:items,
+  });
   const recoveredImageReviewReason = "The page images could not be reloaded from storage, so the extracted text was recovered from a previously saved analysis. The original file needs to be read again and the products verified before sourcing.";
 
   await db.enquiry.update({
@@ -1526,7 +1544,7 @@ export async function extractEnquiryById(
       status: updateEnquiryStatus ? (requiresReview ? "NEEDS_REVIEW" : "READY") : undefined,
       requiresReview,
       extractionConfidence: extraction.extraction.classificationConfidence,
-      extractedJson: stringifyJson({ ...extraction.extraction, procurement: packetEvidence, catalogEntries: [...catalogEntries.values()] }),
+      extractedJson: stringifyJson({ ...extraction.extraction, procurement: packetEvidence, catalogEntries: [...catalogEntries.values()], argusProductRouting:productRouting }),
       customerName: enquiry.customerName ?? extraction.extraction.customerName ?? undefined,
       deliveryLocation: context?.deliveryLocation ?? extraction.extraction.deliveryLocation ?? undefined,
       deliveryDate: requestedDeliveryDate ?? undefined,
@@ -1538,7 +1556,7 @@ export async function extractEnquiryById(
       urgency: context?.urgency ?? null,
       requestedDeliveryTimeframe: context?.requestedDeliveryTimeframe ?? null,
       customerInstructionsJson: stringifyJson(context?.instructions ?? []),
-      reviewReason: requiresReview
+      reviewReason: productRouting ? (requiresReview ? passiveProductReviewReason : passiveProductReadyReason) : requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
           : sourceEmailFrom?.contradictory ? contradictoryEmailSenderReason
@@ -1735,12 +1753,7 @@ export async function extractEnquiryById(
 
   // Only alert when the enquiry actually needs a human decision. Auto-sourced
   // enquiries are visible in the enquiries list and need no alert.
-  const quietSetReview=isQuietClosedSetReview({
-    proof:assemblySource,conserved:setMerge.kind==="CONSERVED" && !structured.verification.length,
-    confirmedBuyer:knownBodyCustomer,issues:packet.issues,items,
-    noUnrelatedHold:!deadlineExpired && !unreadableFiles && !autoSourcingBlocked && !isTransientAiFailure && !governor.held,
-  });
-  if (items.length > 0 && requiresReview && !quietSetReview) {
+  if (items.length > 0 && requiresReview && !quietSetReview && !productRouting) {
     const { notifyOwner } = await import("../audit");
     await notifyOwner({
       type: "ENQUIRY_REVIEW",
@@ -1757,7 +1770,7 @@ export async function extractEnquiryById(
     });
   }
   // A transient fallback may schedule another extraction and is not a terminal mail read.
-  if (!isTransientAiFailure) await options.onTerminalEmailExtraction?.(requiresReview);
+  if (!isTransientAiFailure) await options.onTerminalEmailExtraction?.(requiresReview && !productRouting);
   return { items: items.length, requiresReview };
 }
 

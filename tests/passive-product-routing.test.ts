@@ -1,0 +1,25 @@
+import {describe,it,expect} from "vitest";
+import {passiveProductRouting,hasPassiveProductRouting,passiveProductReviewReason} from "../src/lib/workflow/passiveProductRouting";
+const source={key:"r",description:"DIN 931 M12 bolt",quantity:25,unit:"pcs",sourceDocumentId:"email",rowNumber:4};
+const line={sourceKey:"r",specSource:"EXTRACTED",description:source.description,quantity:25,unit:"PCS",
+  extractedJson:JSON.stringify({procurementEvidence:source, procurementIssues:["category_uncertain"]})};
+const good={enquiryId:"test",messageId:"email",autonomous:true,knownBuyer:true,fullyRead:true,independentHold:false,requiresReview:true,sources:[source],lines:[line]};
+describe("passive product routing is not a send or purchase approval",()=>{
+ it("accepts optional gaps and preserves contradictory technical fields as internal holds",()=>{
+  expect(passiveProductRouting(good)).toEqual({version:1,enquiryId:"test",messageId:"email",lineCount:1,status:"NEEDS_REVIEW"});
+  const conflicted={...line,extractedJson:JSON.stringify({procurementEvidence:source,rowReview:{flags:["technical_conflict:overallLength"]}})};
+  expect(passiveProductRouting({...good,lines:[conflicted]})?.status).toBe("NEEDS_REVIEW");
+  expect(passiveProductRouting({...good,requiresReview:false})?.status).toBe("READY");
+ });
+ it("keeps source, protocol, confidence and independent operational failures visible",()=>{
+  for(const input of [{...good,fullyRead:false},{...good,independentHold:true},{...good,knownBuyer:false},
+    {...good,autonomous:false},{...good,sources:[source,source],lines:[line,line]},{...good,lines:[{...line,quantity:24}]},
+    {...good,lines:[{...line,extractedJson:"null"}]},{...good,lines:[{...line,specSource:"MANUAL"}]},
+    {...good,lines:[{...line,extractedJson:JSON.stringify({procurementEvidence:source,rowReview:{flags:["governor_read_failed"]}})}]}]) expect(passiveProductRouting(input)).toBeNull();
+ });
+ it("rejects old, malformed, copied or superseded routing records",()=>{
+  const record={id:"test",status:"NEEDS_REVIEW",reviewReason:passiveProductReviewReason,extractedJson:JSON.stringify({argusProductRouting:passiveProductRouting(good)})};
+  expect(hasPassiveProductRouting(record)).toBe(true);
+  for(const bad of [{...record,id:"other"},{...record,status:"READY"},{...record,reviewReason:"operational fault"},{...record,extractedJson:"x"},{...record,extractedJson:"null"}]) expect(hasPassiveProductRouting(bad)).toBe(false);
+ });
+});

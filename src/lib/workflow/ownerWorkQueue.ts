@@ -1,3 +1,4 @@
+import { hasPassiveProductRouting } from "./passiveProductRouting";
 import { db } from "../db";
 import { formatDate } from "../format";
 
@@ -79,6 +80,42 @@ function agePriority(date: Date, now: Date, overdueMs: number): OwnerWorkPriorit
   return now.getTime() - date.getTime() >= overdueMs ? "urgent" : "high";
 }
 
+async function firstActionableEnquiries() {
+  const page=(cursor?:string)=>
+    db.enquiry.findMany({
+      ...(cursor ? {cursor:{id:cursor},skip:1}:{}),
+      where: {
+        archivedAt: null,
+        status: { notIn: ["CLOSED", "IGNORED", "REJECTED"] },
+        OR: [
+          { status: "NEEDS_REVIEW" },
+          { status: "READY" },
+          { items: { some: { reviewStatus: "NEEDS_CLARIFICATION" } } },
+        ],
+      },
+      orderBy: [{createdAt:"asc"},{id:"asc"}],
+      take: 30,
+      select: {
+        id: true,
+        publicRef: true, reviewReason:true, extractedJson:true,
+        customerName: true,
+        status: true,
+        createdAt: true,
+        items: { where: { reviewStatus: "NEEDS_CLARIFICATION" }, select: { id: true } },
+      },
+    });
+  let batch=await page();
+  const results:typeof batch=[];
+  // The first 30 deals may all be running unattended. Page past them rather
+  // than allowing passive records to crowd an actionable incident off the queue.
+  while(true) {
+    results.push(...batch.filter(row=>!hasPassiveProductRouting(row)));
+    if(results.length>=30 || batch.length<30) break;
+    batch=await page(batch[batch.length-1].id);
+  }
+  return results.slice(0,30);
+}
+
 /**
  * Builds the owner's operational queue directly from current tenant records.
  * This deliberately does not create a second mutable workflow/status table:
@@ -90,27 +127,7 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
   const threeDaysAgo = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000);
 
   const [enquiries, approvals, offers, acceptances, purchaseOrders, overduePurchaseOrders, acknowledgements, discrepancies, overdueInvoices, overdueBills, customerQuotes, draftCustomerQuotes, approvedCustomerQuotes, supplierQuotes, failedResearch, activeOrders] = await Promise.all([
-    db.enquiry.findMany({
-      where: {
-        archivedAt: null,
-        status: { notIn: ["CLOSED", "IGNORED", "REJECTED"] },
-        OR: [
-          { status: "NEEDS_REVIEW" },
-          { status: "READY" },
-          { items: { some: { reviewStatus: "NEEDS_CLARIFICATION" } } },
-        ],
-      },
-      orderBy: { createdAt: "asc" },
-      take: 30,
-      select: {
-        id: true,
-        publicRef: true,
-        customerName: true,
-        status: true,
-        createdAt: true,
-        items: { where: { reviewStatus: "NEEDS_CLARIFICATION" }, select: { id: true } },
-      },
-    }),
+    firstActionableEnquiries(),
     db.approval.findMany({
       where: { status: "PENDING" },
       orderBy: { createdAt: "asc" },
