@@ -169,8 +169,21 @@ export default async function SupplierRepliesPage({
     const timeline = await db.supplierEmailReply.findMany({
       where: { organizationId: user.organizationId },
       orderBy: [{ receivedAt: "desc" }, { id: "desc" }], take: 50,
-      select: { id: true, receivedAt: true, fromAddress: true, subject: true, matchingStatus: true },
+      select: { id: true, receivedAt: true, fromAddress: true, subject: true, matchingStatus: true, inReplyTo:true,correlationJson:true,mailboxRole:true,mailboxAddress:true },
     });
+    // An options reply is linked to a nonbinding research request, not a priced RFQ.
+    // Never infer this display from its subject or the supplier's words.
+    const paired=timeline.flatMap(r=>{
+      const m=parseJson<{purpose?:string;commerciallyUsable?:boolean;outboundId?:string;enquiryId?:string;lineId?:string}>(r.correlationJson??"{}",{});
+      return m?.purpose==="OPTION_PROPOSAL_ONLY"&&m.commerciallyUsable===false&&typeof m.outboundId==="string"&&m.enquiryId&&m.lineId&&r.mailboxRole==="PROCUREMENT" ? [{r,m,id:m.outboundId}]:[];
+    });
+    const records=paired.length?await db.outboundMessage.findMany({where:{organizationId:user.organizationId,id:{in:paired.map(x=>x.id)},kind:"SUPPLIER_OPTIONS_REHEARSAL",status:"SENT",relatedType:"Enquiry"},
+      select:{id:true,recipient:true,providerMessageId:true,relatedId:true,metadataJson:true}}):[];
+    const optionReplies=new Set(paired.filter(({r,m,id})=>records.some(o=>{
+      const meta=parseJson<{mode?:string;lineId?:string;from?:string}>(o.metadataJson,{});
+      return o.id===id&&o.relatedId===m.enquiryId&&o.providerMessageId&&o.providerMessageId===r.inReplyTo?.trim().replace(/^<|>$/g,"")&&o.recipient.toLowerCase()===r.fromAddress.toLowerCase()&&
+        meta?.mode==="OPTIONS_ONLY"&&meta.lineId===m.lineId&&typeof meta.from==="string"&&meta.from.toLowerCase()===r.mailboxAddress?.toLowerCase();
+    })).map(x=>x.r.id));
     const linked = timeline.filter((r) => r.matchingStatus === "MATCHED").length;
     return (
       <AgentWorkspace title="Supplier correspondence"
@@ -185,7 +198,7 @@ export default async function SupplierRepliesPage({
               <li key={r.id} className="px-4 py-3">
                 <p className="text-sm font-medium">{r.subject || "No subject"}</p>
                 <p className="text-xs text-muted">{r.fromAddress} · {formatDateTime(r.receivedAt, tz)}</p>
-                <Badge>{r.matchingStatus === "MATCHED" ? "Linked to request" : "Not linked"}</Badge>
+                <Badge>{optionReplies.has(r.id)?"Supplier options (not an exact quote)":r.matchingStatus === "MATCHED" ? "Linked to request" : "Not linked"}</Badge>
               </li>
             ))}</ul>
           )}

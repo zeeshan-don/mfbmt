@@ -1,3 +1,5 @@
+import {runSyntheticOwnerCycle,type SimInbound} from "./acceptance/owner-cycle-local";
+import SupplierRepliesPage from "@/app/(app)/suppliers/replies/page";
 import {webSearchAdapter} from "../src/lib/sourcing/adapters/web";
 import {computeAllocationCandidate,releaseAllocationPlan} from "../src/lib/unattended/allocation";
 import {startNegotiationRound} from "../src/lib/unattended/replies";
@@ -22,13 +24,14 @@ import EnquiriesPage from "@/app/(app)/enquiries/page";
 import EnquiryDetailPage from "@/app/(app)/enquiries/[id]/page";
 vi.mock("@/lib/auth",async (original)=>{
   const actual=await original<typeof import("@/lib/auth")>();
-  return {...actual,requirePermission:async()=>({organizationId:"org_mfbmt",organizationTimezone:"Asia/Dubai",id:"mixed-test-viewer",role:"OWNER"})};
+  return {...actual,requireOwner:async()=>({organizationId:"org_mfbmt",organizationTimezone:"Asia/Dubai",id:"mixed-test-viewer",role:"OWNER"}),requirePermission:async()=>({organizationId:"org_mfbmt",organizationTimezone:"Asia/Dubai",id:"mixed-test-viewer",role:"OWNER"})};
 });
 const scenario=process.env.ARGUS_TEST_MIXED_VARIANT??"original";
+const cycle=scenario==="owner-cycle";
 const optionsRun=scenario==="options-mixed";
-const domain=optionsRun?"mixed.test":"mixed.example", org="org_mfbmt", sender="buyer@"+domain,sales="sales@"+domain, procurement="procurement@"+domain,supplierAddress="supplier@"+domain, mid="<mixed-one@"+domain+">";
+const domain=(optionsRun||cycle)?"mixed.test":"mixed.example", org="org_mfbmt", sender="buyer@"+domain,sales="sales@"+domain, procurement="procurement@"+domain,supplierAddress="supplier@"+domain, mid="<mixed-one@"+domain+">";
 const optionalVendor="catalog@options-vendor.test",optionalWeb="https://options-vendor.test",optionalPage=optionalWeb+"/products/bolts";
-const single=scenario==="exact-only"||scenario==="single-provisional", materialComplete=optionsRun||scenario==="material-complete"||scenario==="exact-only";
+const single=cycle||scenario==="exact-only"||scenario==="single-provisional", materialComplete=cycle||optionsRun||scenario==="material-complete"||scenario==="exact-only";
 const sourceSchedule=[
  ["DIN 933 hex bolt M12 x 50 mm full thread grade 8.8 zinc plated",3],
  ["DIN 931 hex bolts M12, metric coarse",25],
@@ -39,7 +42,7 @@ const order=single?[sourceSchedule[3]]:sourceSchedule;
 const targetLine=single?1:4;
 const body=["Dear Sales Team,","Please quote the following items.","Description","Quantity","Unit",...order.flatMap(([s,n])=>[s,String(n),"EA"]),"Thank you."].join("\n");
 it("observes four real mail-worker outcomes without treating an empty review queue as proof of sourcing",async()=>{
- expect(["original","exact-only","single-provisional","material-complete","options-mixed"]).toContain(scenario);
+ expect(["original","exact-only","single-provisional","material-complete","options-mixed","owner-cycle"]).toContain(scenario);
  if(optionsRun){
    const caps={sourceUrl:optionalPage,observedAt:new Date(Date.now()-3000).toISOString(),text:"Industrial bolt range\n"+sourceSchedule[1][0]+" available in various lengths. Options by enquiry."};
    vi.spyOn(webSearchAdapter,"available").mockReturnValue(true);
@@ -48,19 +51,19 @@ it("observes four real mail-worker outcomes without treating an empty review que
        publicContacts:{contactCheckStatus:"CHECKED",emailSourceUrls:{[optionalVendor]:optionalWeb+"/contact"}},contactProvenance:[{status:"PUBLIC_PAGE",sourceUrl:optionalWeb+"/contact",emails:[optionalVendor],retrievedAt:caps.observedAt}]}
    }]});
  }
- const now=Date.now(),httpAttempt:string[]=[];const incomingReplies:Array<{id:string;from:string;subject:string;body:string;thread:string;parent:string}>=[];const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
+ const now=Date.now(),httpAttempt:string[]=[];const incomingSales:SimInbound[]=[];const incomingReplies:Array<{id:string;from:string;subject:string;body:string;thread:string;parent:string}>=[];const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
  const f=vi.spyOn(globalThis,"fetch").mockImplementation(async (input,init)=>{
    const url=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);
    const auth=new Headers(init?.headers).get("Authorization"),who=auth==="Bearer mixed-sales"?sales:auth==="Bearer mixed-proc"?procurement:null;
    if(!who||url.origin!=="https://gmail.googleapis.com"||!url.pathname.startsWith("/gmail/v1/users/me/")||(init?.method??"GET")!=="GET"){httpAttempt.push(url.hostname);throw Error("Blocked external attempt");}
    const p=url.pathname.slice("/gmail/v1/users/me/".length);
-   if(p==="profile")return Response.json({emailAddress:who,historyId:String(900+(who===procurement?incomingReplies.length:0))});
-   if(p==="history"){const added=who===procurement?incomingReplies:[];return Response.json({historyId:String(900+added.length),history:added.map((m,i)=>({id:String(901+i),messagesAdded:[{message:{id:m.id,labelIds:["INBOX"]}}]}))});}
-    if(p==="messages")return Response.json({messages:who===sales?[{id:"fixture-mixed"}]:incomingReplies.map(r=>({id:r.id}))});
-   if(who===procurement&&p.startsWith("messages/mixed-reply-")){
-      const m=incomingReplies.find(r=>p==="messages/"+r.id);if(!m)throw Error("Unknown synthetic reply");
+   if(p==="profile")return Response.json({emailAddress:who,historyId:String(900+(who===procurement?incomingReplies.length:incomingSales.length))});
+   if(p==="history"){const added=who===procurement?incomingReplies:incomingSales;return Response.json({historyId:String(900+added.length),history:added.map((m,i)=>({id:String(901+i),messagesAdded:[{message:{id:m.id,labelIds:["INBOX"]}}]}))});}
+    if(p==="messages")return Response.json({messages:who===sales?[{id:"fixture-mixed"},...incomingSales.map(m=>({id:m.id}))]:incomingReplies.map(r=>({id:r.id}))});
+   if((who===procurement&&p.startsWith("messages/mixed-reply-"))||(who===sales&&p.startsWith("messages/mixed-sales-"))){
+      const m=(who===sales?incomingSales:incomingReplies).find(r=>p==="messages/"+r.id);if(!m)throw Error("Unknown synthetic reply");
       return Response.json({id:m.id,threadId:m.thread,internalDate:String(Date.now()),labelIds:["INBOX"],payload:{mimeType:"text/plain",
-        headers:[{name:"From",value:m.from},{name:"To",value:procurement},{name:"Subject",value:m.subject},{name:"In-Reply-To",value:m.parent},{name:"Message-ID",value:"<"+m.id+"@mixed.example>"}],body:{data:Buffer.from(m.body).toString("base64url")}}});
+        headers:[{name:"From",value:m.from},{name:"To",value:who},{name:"Subject",value:m.subject},{name:"In-Reply-To",value:m.parent},{name:"Message-ID",value:"<"+m.id+"@mixed.example>"}],body:{data:Buffer.from(m.body).toString("base64url")}}});
     }
     if(p==="messages/fixture-mixed"&&who===sales)return Response.json({id:"fixture-mixed",threadId:"thread-mixed",internalDate:String(now),labelIds:["INBOX"],
       payload:{mimeType:"text/plain",headers:[{name:"From",value:sender},{name:"To",value:sales},{name:"Subject",value:"Mixed fasteners request for quotation"},{name:"Message-ID",value:mid}],body:{data:Buffer.from(body).toString("base64url")}}});
@@ -68,10 +71,10 @@ it("observes four real mail-worker outcomes without treating an empty review que
  });
  try{await runWithTenant({organizationId:org,source:"test"},async()=>{
     await db.contact.create({data:{email:sender,kind:"CUSTOMER"}});
-    await db.user.create({data:{email:"owner@mixed.example",name:"Synthetic owner",role:"OWNER",passwordHash:"unused"}});
+    const owner=await db.user.create({data:{email:"owner@"+domain,name:"Synthetic owner",role:"OWNER",passwordHash:"unused"}});
     for(const [role,address,token] of [["SALES",sales,"mixed-sales"],["PROCUREMENT",procurement,"mixed-proc"]] as const)
-      await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:role+"-mixed",sendingEnabled:role==="PROCUREMENT",grantedScopes:role==="PROCUREMENT"?["https://www.googleapis.com/auth/gmail.readonly","https://www.googleapis.com/auth/gmail.send"]:["https://www.googleapis.com/auth/gmail.readonly"]},secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(now+3600000)}});
-    await db.sourcingPolicy.create({data:{organizationId:org,outreachEnabled:true,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",pausedAt:null,...(optionsRun?{escalationJson:JSON.stringify({allowRecordedSourceOptions:true,allowSourceOptionsDiscovery:true,maxContactsPerLine:1})}:{})}});
+      await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:role+"-mixed",sendingEnabled:cycle||role==="PROCUREMENT",grantedScopes:(cycle||role==="PROCUREMENT")?["https://www.googleapis.com/auth/gmail.readonly","https://www.googleapis.com/auth/gmail.send"]:["https://www.googleapis.com/auth/gmail.readonly"]},secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(now+3600000)}});
+    await db.sourcingPolicy.create({data:{organizationId:org,outreachEnabled:true,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",pausedAt:null,...(cycle?{resaleMode:true,customerQuotingEnabled:true}:{}),...(optionsRun?{escalationJson:JSON.stringify({allowRecordedSourceOptions:true,allowSourceOptionsDiscovery:true,maxContactsPerLine:1})}:{})}});
     await db.organization.update({where:{id:org},data:{inventoryMode:"STOCK_FIRST"}});
     const loc=await db.inventoryLocation.create({data:{name:"Synthetic depot",code:"LOCAL-MIXED"}});
     for(const [i,sku,onhand] of [[0,"SYN-B12-50",9],[3,"SYN-B16-70",0]] as const){
@@ -143,7 +146,8 @@ it("observes four real mail-worker outcomes without treating an empty review que
     const postOverview=renderToStaticMarkup(await EnquiryDetailPage({params:Promise.resolve({id:e.id}),searchParams:Promise.resolve({tab:"overview"})}));
     const postProducts=renderToStaticMarkup(await EnquiryDetailPage({params:Promise.resolve({id:e.id}),searchParams:Promise.resolve({tab:"products"})}));
     const receiptOfReply=await db.supplierEmailReply.findMany({select:{externalMessageId:true,fromAddress:true,matchingStatus:true,extractionStatus:true,reviewStatus:true,correlationJson:true,supplierQuoteId:true,purchaseOrderId:true}});
-    const postUi={overviewCTAs:cta(postOverview),productCTAs:cta(postProducts),overviewSha:hash(postOverview),productsSha:hash(postProducts)};
+    const repliesPage=renderToStaticMarkup(await SupplierRepliesPage({searchParams:Promise.resolve({})}));
+    const postUi={referenceOptionsLabel:repliesPage.includes("Supplier options (not an exact quote)"),replyReviewCTAs:repliesPage.includes("Confirm extracted values"),overviewCTAs:cta(postOverview),productCTAs:cta(postProducts),overviewSha:hash(postOverview),productsSha:hash(postProducts)};
     const optionEvidence=await db.sourcingCandidateEvidence.findMany({where:{enquiryId:e.id,source:"OPTIONS_DISCOVERY"},select:{enquiryItemId:true,qualified:true,source:true,supplierId:true,evidenceJson:true}});
     const result={optionLedger,optionEvidence,postQueue,postNotices,postUi,receiptOfReply,replyRuns,versions,approvals,po,cq,draftPrincipals,events,outbound,background,sha:process.env.ARGUS_INTEGRATION_SHA,runAt:new Date().toISOString(),fixture:scenario==="original"?"SYN-MIXED-4":scenario,fixtureHash:hash(body),jobs,ui,
       enquiry:{id:e.id,status:e.status,classified:e.classification,reason:e.reviewReason,passive:hasPassiveProductRouting(e)},
@@ -156,6 +160,7 @@ it("observes four real mail-worker outcomes without treating an empty review que
     if(!single){expect(JSON.parse(lines[2].fastenerSpecJson!).lengthMm).toBeNull();expect(procurementReadiness(lines[2]).canRequest).toBe(false);}
     if(optionsRun){
       const line=lines[1];expect(line.inventoryStatus).toBe("CLARIFY");expect(line.quantityFromStock).toBe(0);expect(line.matchedProductId).toBeNull();
+      expect(postUi.referenceOptionsLabel).toBe(true);expect(postUi.replyReviewCTAs).toBe(false);
       expect(optionEvidence.some(r=>r.enquiryItemId===line.id&&!r.qualified)).toBe(true);
       expect(optionLedger).toHaveLength(1);expect(optionLedger[0]).toMatchObject({status:"SENT",recipient:optionalVendor,attempts:1});
       expect(optionLedger[0].body).toContain("Buyer-stated quantity for market research only: 25 EA. This is not a confirmed shortage.");
@@ -163,11 +168,13 @@ it("observes four real mail-worker outcomes without treating an empty review que
       expect(versions.every(v=>v.enquiryItemId!==line.id)).toBe(true);
       expect(getRecordedTransportMessages().filter(r=>r.kind==="SUPPLIER_OPTIONS_REHEARSAL")).toHaveLength(1);
     }
-    if(scenario==="exact-only"){
+    if(cycle||scenario==="exact-only"){
+      expect(postQueue.map(t=>t.kind)).toEqual(["CUSTOMER_QUOTATION"]);
       expect(versions.filter(v=>v.eligible&&v.matchStatus==="EXACT")).toHaveLength(1);expect(cq).toHaveLength(1);
       expect(cq[0].status).toBe("AWAITING_APPROVAL");
       const final=events.find(x=>x.type==="customer_quote.awaiting_approval");expect(JSON.parse(final!.payloadJson)).toMatchObject({recommendedSellingPrice:15,internalPurchasingCost:12.5,recipient:sender,sender:sales,mailboxRole:"SALES"});expect(po).toHaveLength(0);
     }
+    if(cycle){await runSyntheticOwnerCycle({id:e.id,quoteId:cq[0].id,owner:owner.id,buyer:sender,sales,mail:async(m)=>{incomingSales.push(m);return syncEmailIntake({trigger:"poll"});}});}
     if(scenario==="single-provisional"){
       expect(plan.lines.find(l=>l.lineNo===targetLine)?.provisionalQuoteFields).toContain("material");
       expect(cq,"unresolved material must never become a final price draft merely because this is the only row").toHaveLength(0);
