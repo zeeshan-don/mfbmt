@@ -1,3 +1,4 @@
+import { commercialProposalBlock, procurementOfferIds } from "../commercial/proposalDispatchEvidence";
 import { readBodyCatalogueIdentity } from "../sourcing/bodyCatalogueIdentity";
 import { readCompanyAmendmentSnapshot } from "./company-amendment-snapshot";
 import { companyRfqLineHolds } from "./companyRfqLineFence";
@@ -2324,12 +2325,29 @@ async function claimCommercialDispatch(
     const decision = parseJson<{ planId?: string; relatedId?: string }>(current.decisionJson, {});
     // Recheck the authoritative recipient after PDF generation and Governor review.
     const documentId = typeof decision.relatedId === "string" ? decision.relatedId : null;
-    const liveRecipient = !documentId ? null : message.kind === "CUSTOMER_QUOTE"
-      ? (await tx.customerQuotation.findUnique({ where: { id: documentId }, select: { customerEmail: true } }))?.customerEmail
-      : message.kind === "CUSTOMER_PO"
-        ? (await tx.purchaseOrder.findUnique({ where: { id: documentId }, select: { supplier: { select: { email: true } } } }))?.supplier.email
-        : (await tx.customerInvoice.findUnique({ where: { id: documentId }, select: { salesOrder: { select: { customerEmail: true } } } }))?.salesOrder.customerEmail;
+    let liveRecipient: string | null | undefined;
+    let offerIds: (string | null)[] = [];
+    if (documentId && message.kind === "CUSTOMER_QUOTE") {
+      const quote = await tx.customerQuotation.findUnique({ where: { id: documentId }, select: {
+        customerEmail: true, items: { select: { supplierOfferId: true, procureQuantity: true } },
+      } });
+      liveRecipient = quote?.customerEmail;
+      if (quote) offerIds = procurementOfferIds(quote.items);
+    } else if (documentId && message.kind === "CUSTOMER_PO") {
+      const po = await tx.purchaseOrder.findUnique({ where: { id: documentId }, select: {
+        supplier: { select: { email: true } }, lines: { select: { supplierOfferId: true } },
+      } });
+      liveRecipient = po?.supplier.email;
+      if (po) offerIds = po.lines.map(line => line.supplierOfferId);
+    } else if (documentId) {
+      liveRecipient = (await tx.customerInvoice.findUnique({ where: { id: documentId },
+        select: { salesOrder: { select: { customerEmail: true } } } }))?.salesOrder.customerEmail;
+    }
     if (!matchesCommercialRecipient(message.recipient, liveRecipient)) reason = changedCommercialRecipient;
+    if (!reason && offerIds.length) {
+      reason = (await commercialProposalBlock(tx, { organizationId: message.organizationId, enquiryId: message.enquiryId,
+        ownerWorkflow, offerIds })) ?? undefined;
+    }
     if (!reason && typeof decision.planId === "string" && message.kind !== "CUSTOMER_INVOICE") {
       const plan = await tx.sourcingAllocationPlan.findFirst({
         where: { enquiryId: message.enquiryId },

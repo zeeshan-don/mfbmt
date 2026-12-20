@@ -1,3 +1,4 @@
+import { commercialProposalBlock, procurementOfferIds } from "./proposalDispatchEvidence";
 import { db } from "../db";
 import { stringifyJson } from "../json";
 import {
@@ -8,6 +9,7 @@ import {
   approvalPayloadForQuotation,
   approvalPayloadForPurchaseOrder,
   assertCommercialSendAllowed,
+  commercialWorkflowMode,
 } from "./approvalBinding";
 import {
   buildQuotationPdfBuffer,
@@ -419,6 +421,12 @@ export async function bindInvoiceApproval(invoiceId: string): Promise<{ ok: bool
 export async function sendQuotationById(quotationId: string, policyVersion: number | null = null): Promise<{ ok: boolean; status?: string | null; reason?: string }> {
   const quotation = await db.customerQuotation.findUnique({ where: { id: quotationId }, include: { items: true, enquiry: { select: { publicRef: true } } } });
   if (!quotation) return { ok: false, reason: "Quotation not found." };
+  const offerIds = procurementOfferIds(quotation.items);
+  if (offerIds.some(Boolean)) {
+    const sourceBlock = await commercialProposalBlock(db, { organizationId: quotation.organizationId, enquiryId: quotation.enquiryId,
+      ownerWorkflow: await commercialWorkflowMode(quotation.organizationId) === "OWNER_APPROVAL", offerIds });
+    if (sourceBlock) return { ok: false, status: "BLOCKED", reason: sourceBlock };
+  }
   const org = await db.organization.findUnique({ where: { id: quotation.organizationId }, select: { email: true, name: true } });
   const recipient = (quotation.customerEmail ?? "").trim();
   if (!recipient) return { ok: false, reason: "Quotation has no customer email." };
@@ -504,6 +512,15 @@ export async function sendPurchaseOrderById(poId: string, policyVersion: number 
   if (!po) return { ok: false, reason: "Purchase order not found." };
   const recipient = (po.supplier.email ?? "").trim();
   if (!recipient) return { ok: false, reason: "Supplier has no email address." };
+  const order = await db.salesOrder.findUnique({ where: { id: po.salesOrderId }, select: { enquiryId: true, quotation: { select: { enquiryId: true } } } });
+  const scopedEnquiryId = order?.enquiryId ?? order?.quotation.enquiryId;
+  if (!scopedEnquiryId) return { ok: false, reason: "Purchase order is not linked to an enquiry." };
+  const offerIds = po.lines.map(line => line.supplierOfferId);
+  if (offerIds.some(Boolean)) {
+    const sourceBlock = await commercialProposalBlock(db, { organizationId: po.organizationId, enquiryId: scopedEnquiryId,
+      ownerWorkflow: await commercialWorkflowMode(po.organizationId) === "OWNER_APPROVAL", offerIds });
+    if (sourceBlock) return { ok: false, status: "BLOCKED", reason: sourceBlock };
+  }
   const org = await db.organization.findUnique({ where: { id: po.organizationId }, select: { email: true, name: true } });
   const pdf = await buildPurchaseOrderPdfBuffer(po.id);
   if (!pdf.ok) return { ok: false, reason: pdf.error };
@@ -583,11 +600,6 @@ export async function sendPurchaseOrderById(poId: string, policyVersion: number 
     reference,
   });
   const operationKey = `supplier-po:${po.id}`;
-  // Attribution: outbound is scoped to the enquiry. Resolve the linked enquiry
-  // from the sales order for the outbound ledger.
-  const order = await db.salesOrder.findUnique({ where: { id: po.salesOrderId }, select: { enquiryId: true, quotation: { select: { enquiryId: true } } } });
-  const scopedEnquiryId = order?.enquiryId ?? order?.quotation.enquiryId;
-  if (!scopedEnquiryId) return { ok: false, reason: "Purchase order is not linked to an enquiry." };
   await enqueueReviewedCommercialMessage({
     enquiryId: scopedEnquiryId,
     threadId: null,
