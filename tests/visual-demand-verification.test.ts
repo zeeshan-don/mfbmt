@@ -31,6 +31,19 @@ describe("independent local OCR verification for visual demand", () => {
     });
   });
 
+  it("binds reordered cells only to unique printed headers on complete sources", () => {
+    const cells = ["Qty", "UOM", "Description"];
+    const values = ["24", "PCS", bolt.description];
+    for (const order of [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]) {
+      const head = ["Line", ...order.map(i => cells[i])].join(" | ");
+      const row = ["1", ...order.map(i => values[i])].join(" | ");
+      const doc = (h:string, r:string) => image({text:[h,r,"Total item lines: 1"].join("\n")});
+      expect(verifyVisualDemand([doc(head,row)], [bolt])).toMatchObject({verified:true,rows:[{originalText:row}]});
+      for (const [h,r] of [[head.replace("Qty","Price"), row],[head.replace("Qty","UOM"),row],
+        [head,row+" | discount"],[head,row.replace("24","12")],[head,row.replace("PCS","")]])
+        expect(verifyVisualDemand([doc(h,r)], [bolt]).verified).toBe(false);
+    }
+  });
   it.each([
     { ...valve, description: "Gate valve NPS 2 CL 600 A182 F316" },
     { ...valve, description: "Gate valve NPS 2 CL 300 A182 F316L" },

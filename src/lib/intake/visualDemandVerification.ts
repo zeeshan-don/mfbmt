@@ -80,7 +80,14 @@ function readRows(document: SourceDocument, sourceDocumentId: string): VisualDem
   // Do not select promising lines from the middle of an otherwise unproven page.
   const lines = document.text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const [header, ...rest] = lines;
-  if (!/^(?:line(?:\s+no\.?)?|item\s+no\.?)\s*\|\s*(?:item\s+)?description\s*\|\s*(?:qty|quantity)\s*\|\s*(?:unit|uom)$/i.test(header ?? "")) {
+  // Bind values by printed column labels, never by guessing which cell looks numeric.
+  // Keep the numbered row index first so the entire physical sequence is still proved.
+  const labels = (header ?? "").split("|").map(label => label.trim());
+  const descriptionAt = labels.findIndex(label => /^(?:item\s+)?description$/i.test(label));
+  const quantityAt = labels.findIndex(label => /^(?:qty|quantity)$/i.test(label));
+  const unitAt = labels.findIndex(label => /^(?:unit|uom)$/i.test(label));
+  if (labels.length !== 4 || !/^(?:line(?:\s+no\.?)?|item\s+no\.?)$/i.test(labels[0]) ||
+      [descriptionAt, quantityAt, unitAt].some(position => position < 1)) {
     return { verified: false, reason: "unstructured_ocr" };
   }
   const footer = rest.pop();
@@ -90,13 +97,14 @@ function readRows(document: SourceDocument, sourceDocumentId: string): VisualDem
   }
   const rows: VisualDemandProofRow[] = [];
   for (const [index, originalText] of rest.entries()) {
-    const [line, description, rawQuantity, rawUnit, ...extra] = originalText.split("|").map((cell) => cell.trim());
+    const cells = originalText.split("|").map((cell) => cell.trim());
+    const line = cells[0], description = cells[descriptionAt], rawQuantity = cells[quantityAt], rawUnit = cells[unitAt];
     const rowNumber = index + 1;
     if (line !== String(rowNumber)) return { verified: false, reason: "incomplete_ocr_rows" };
     const unit = unitOf(rawUnit);
     // Only positive integers: commas, decimals, superscripts, and numbered
     // ranges in a flattened OCR read are not an unambiguous quantity proof.
-    if (extra.length || !description || description.length > 500 ||
+    if (cells.length !== 4 || !description || description.length > 500 ||
       !hasProductEvidence(description) || NON_PRODUCT_START.test(description) || COMMERCIAL_TEXT.test(description) ||
       !rawQuantity || !/^[1-9]\d{0,8}$/.test(rawQuantity) || !unit) {
       return { verified: false, reason: "invalid_demand_row" };
