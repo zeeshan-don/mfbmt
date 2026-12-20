@@ -1562,8 +1562,15 @@ export async function extractEnquiryById(
     packageResult.documents[0].originalBytesVerified===true &&
     attachment && companion?.id===attachment.id && packageResult.documents[0].attachmentId===attachment.id &&
     attachment.messageId===sourceMessage?.id && (attachment.sizeBytes??0)>0 && /^[a-f0-9]{64}$/i.test(attachment.sha256) &&
-    companion.kind==="image" && companion.format==="PNG" && !!companion.images?.length &&
-    companion.metadata?.frameCount===1 && !companion.metadata?.declaredMimeMismatch && !companion.metadata?.extensionMismatch &&
+    // A no-provider worker can decode the same original PNG without producing
+    // a model payload. Conversely a real file cue in a name/subject must not
+    // become quiet just because provider-disabled vision candidates are empty.
+    /^image[-_ ]?\d{1,6}\.png$/i.test(attachment.filename) &&
+    !/\b(?:attach(?:ed|ments?)|enclos(?:ed|ures?)|images?|photos?|screenshots?|scans?)\b/i.test(email.subject??"") &&
+    companion.kind==="image" && companion.format==="PNG" && companion.pageCount===1 &&
+    typeof companion.metadata?.width==="number" && Number.isSafeInteger(companion.metadata.width) && companion.metadata.width>0 &&
+    typeof companion.metadata.height==="number" && Number.isSafeInteger(companion.metadata.height) && companion.metadata.height>0 &&
+    companion.metadata.frameCount===1 && !companion.metadata.declaredMimeMismatch && !companion.metadata.extensionMismatch &&
     !companion.recoveredFromSaved && !companion.text.trim() && !companion.tables?.length &&
     companionRole && companionRole.role==="UNKNOWN" && companionRole.decision==="REVIEW" &&
     !packet.demandDocuments.length && !packet.visionReviewDocuments.length && !requiresVisualReview &&
