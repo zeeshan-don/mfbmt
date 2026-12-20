@@ -2,6 +2,7 @@ import type { Prisma } from "@prisma/client";
 import { db } from "../db";
 import { parseJson } from "../json";
 import { canonicalDemandKey, normalizeDemandSpec, originalDemandIdentity, type DemandForMerge } from "../sourcing/consolidation";
+import { readBodyCatalogueIdentity, bodyCatalogueCapabilityMatches } from "../sourcing/bodyCatalogueIdentity";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { consolidatedRfqSupplierIsEligible } from "./supplierDispatchSafety";
@@ -48,13 +49,16 @@ export async function loadRoundContacts(organizationId: string, demands: DemandF
       select: { id: true, enquiryId: true, enquiryItemId: true, supplierId: true, source: true, createdAt: true, evidenceJson: true } }),
     client.excludedContact.findMany({ where: { organizationId }, select: { identifier: true } }),
     client.enquiryItem.findMany({ where: { organizationId, id: { in: itemIds }, enquiry: { archivedAt: null, status: { notIn: ["CLOSED", "REJECTED", "IGNORED"] } } },
-      select: { id: true, enquiryId: true, description: true, category: true, quantity: true, unit: true, missingFields: true, reviewStatus: true,
+      select: { id: true, enquiryId: true, description: true, category: true, quantity: true, unit: true, missingFields: true, reviewStatus: true, sourceRef: true,
+        enquiry: { select: { extractedJson: true } },
         retiredAt: true, extractedJson: true, fastenerSpecJson: true, industrialSpecJson: true, specConfirmedAt: true } }),
   ]);
   const excluded = new Set(excludedRows.map(r => normalized(r.identifier)));
   const excludedSuppliers = new Set<string>();
   const snapshot = new Map(snapshots.map(row => [key(row.enquiryId, row.enquiryItemId), parseJson<{ action?: string; qualified?: Record<string, unknown>[] }>(row.resultJson, {})]));
-  const activeItems = new Set(items.filter(i => procurementReadiness(i).canRequest).map(i => key(i.enquiryId, i.id)));
+  const active = items.filter(i => procurementReadiness(i).canRequest);
+  const activeItems = new Set(active.map(i => key(i.enquiryId, i.id)));
+  const bodyCatalogueByItem = new Map(active.map(i=>[key(i.enquiryId, i.id), readBodyCatalogueIdentity(i, i.enquiry.extractedJson)]));
   const evidenceByPair = new Map<string, typeof evidence>();
   for (const e of evidence) {
     if (!e.supplierId) continue;
@@ -79,6 +83,9 @@ export async function loadRoundContacts(organizationId: string, demands: DemandF
     const current = key(demand.enquiryId, demand.enquiryItemId);
     const found = snapshot.get(current);
     if (!activeItems.has(current) || found?.action !== "DISCOVER" || !Array.isArray(found.qualified)) continue;
+    const catalogue = bodyCatalogueByItem.get(current);
+    if (catalogue && (!catalogue.makers.length || normalized(demand.spec.manufacturer ?? "")!==normalized(catalogue.makerLabel) ||
+        normalized(demand.spec.partNumber ?? "")!==normalized(catalogue.partNumber))) continue;
     readyDemandIds.add(demand.id);
     const ranked: RoundContact[] = [];
     for (const entry of found.qualified) {
@@ -95,7 +102,8 @@ export async function loadRoundContacts(organizationId: string, demands: DemandF
       const vetted = [];
       for (const record of evidenceByPair.get(key(demand.enquiryId, demand.enquiryItemId, s.id)) ?? []) {
         const proof = parseJson<Details>(record.evidenceJson, {});
-        if (typeof proof?.capabilityText !== "string" || !proof.capabilityText.trim()) continue;
+        if (typeof proof?.capabilityText !== "string" || !proof.capabilityText.trim() ||
+            (catalogue && !bodyCatalogueCapabilityMatches(catalogue, proof.capabilityText))) continue;
         // A prior qualified row alone cannot revive a source omitted by the latest discovery.
         if (!Array.isArray(entry.sources) || !entry.sources.includes(record.source)) continue;
         const ownedCatalog = record.source === "INTERNAL_CATALOG";
@@ -189,7 +197,7 @@ export async function currentFrozenRoundProof(client: Prisma.TransactionClient, 
       select: { id: true, enquiryId: true, description: true, quantity: true, unit: true, category: true, brand: true, size: true,
         material: true, grade: true, pressureRating: true, schedule: true, standard: true, industrialSpecJson: true, fastenerSpecJson: true,
         retiredAt: true, reviewStatus: true, missingFields: true, extractedJson: true, specConfirmedAt: true,
-        enquiry: { select: { currency: true } } } }),
+        sourceRef: true, enquiry: { select: { currency: true, extractedJson: true } } } }),
     currentFrozenRoundRecipient(client, request, batch),
   ]);
   if (!eligibleRecipient) return false;
@@ -214,7 +222,7 @@ export async function currentFrozenRoundProof(client: Prisma.TransactionClient, 
       if (!item || a.organizationId !== organizationId || a.demand.organizationId !== organizationId ||
           a.enquiryId !== item.enquiryId || a.demand.enquiryId !== item.enquiryId || a.demand.enquiryItemId !== item.id ||
           !procurementReadiness(item).canRequest || originalDemandIdentity(item.description) !== originalDemandIdentity(line.description)) return false;
-      const spec = normalizeDemandSpec(item, { commercialContext: "currency:" + (item.enquiry.currency ?? "AED") });
+      const spec = normalizeDemandSpec({ ...item, verifiedBodyCatalogueIdentity:readBodyCatalogueIdentity(item,item.enquiry.extractedJson) }, { commercialContext: "currency:" + (item.enquiry.currency ?? "AED") });
       if (roundSourceIdentity(spec) !== identity || canonicalDemandKey(spec) !== line.canonicalKey || spec.unit !== line.unit || a.unit !== line.unit) return false;
       if (item.id === proof.enquiryItemId) source = { id: line.id, enquiryId: a.enquiryId, enquiryItemId: item.id,
         description: item.description, quantity: a.quantity, unit: a.unit, spec };
