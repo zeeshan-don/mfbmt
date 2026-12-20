@@ -42,7 +42,7 @@ it("uses same-workspace historical leads after current Gmail source without stoc
         secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(now+3600000)}});
     }
     const pause=new Date(now-1000);
-    await db.sourcingPolicy.create({data:{pausedAt:pause,outreachEnabled:false}});
+    await db.sourcingPolicy.create({data:{organizationId:org,pausedAt:pause,outreachEnabled:false}});
     const poll=await syncEmailIntake({trigger:"poll"});
     expect(poll).toMatchObject({ok:true,processed:1,failed:0});
     for(const type of [JOB_TYPES.INGEST_MESSAGE,JOB_TYPES.EXTRACT_ENQUIRY] as const)
