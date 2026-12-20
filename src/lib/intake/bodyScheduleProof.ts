@@ -243,7 +243,7 @@ function checkColumnSchedule(body:string):Result {
     rows[0].cells[5]==="" && rows[0].cells[6]==="" && extraLine && !notProductSpec.test(extraLine[1]) &&
     [...words(extraLine[1])].filter(word=>sourceWords.has(word)).length>=2 &&
     tail.length>=2 && footer.test(tail[1]) && tail.slice(2).every(line=>!notProductSpec.test(line) && !qtyText.test(line));
-  const table:ExtractedTable={id:"email-body:columns:1",source:"Email body",sheet:null,page:null,slide:null,confidence:"HIGH",
+  const table:ExtractedTable={id:"email-body:columns:1",source:"Email body",sheet:null,page:null,slide:null,confidence:"HIGH",units:[],
     header:technicalExtra?[...header,"Additional description after table"]:header,
     rows:technicalExtra?[{...rows[0],cells:[...rows[0].cells,tail[0]]}]:rows};
   return {kind:"verified",table,spans,headersOriginal:names,...(recoveredWrap?{recoveredWrappedDetails:true}:{}),
