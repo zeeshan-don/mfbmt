@@ -56,6 +56,8 @@ import { supervise } from "../supervisor";
 import { governorEnabled } from "../ai/governor";
 import { outboundGovernorDigest, verifyOutboundDraft, type OutboundGovernorInput, type DispatchReview } from "./outboundGovernor";
 
+import { isRequestedOptionsCandidate, sourceBackedOptions, type RequestedOptions } from "../workflow/sourceBackedOptions";
+
 export type PlanSupplierEntry = {
   supplierId: string;
   supplierName: string;
@@ -85,7 +87,7 @@ export type PlanPayload = {
   freezeAt: string | null;
   suppliers: PlanSupplierEntry[];
   lines: PlanLineEntry[];
-  uncovered: Array<{ enquiryItemId: string | null; lineNo: number | null; description?: string; reason: string }>;
+  uncovered: Array<{ enquiryItemId: string | null; lineNo: number | null; description?: string; reason: string; supplierOptions?: RequestedOptions }>;
   capBound: boolean;
   unprocessed: Array<{ enquiryItemId: string; lineNo: number; reason: string }>;
   duplicateContactGroups: Array<{ email: string; supplierIds: string[]; winnerId: string }>;
@@ -196,6 +198,21 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
     .map((row) => row.quote.supplierId + ":" + normalizedDescription(row.description)));
   const supplierById = new Map(supplierRows.map((row) => [row.id, row]));
   const excluded = new Set(excludedRows.map((row) => row.identifier.trim().toLowerCase()));
+  let optionsBriefs = new Map<string,RequestedOptions>();
+  // Keep the initial request distinct from evidence of an exact SKU or offer. This
+  // internal brief cannot enter suppliers/lines, be grouped, freeze a recipient or dispatch.
+  // Examine current source only for a retained known buyer with a missing-only line.
+  if (enquiry.contactId && enquiry.channel==="EMAIL" && enquiry.items.slice(0,cap).some(isRequestedOptionsCandidate)) {
+    const [source,buyer]=await Promise.all([
+      client.message.findFirst({where:{enquiryId:enquiry.id,organizationId:enquiry.organizationId,channel:"EMAIL",direction:"INBOUND"},
+        select:{id:true,organizationId:true,enquiryId:true,channel:true,direction:true,classification:true,subject:true,
+          bodyHash:true,rawMeta:true,bodyRetained:true,body:true,bodyTablesJson:true,fromAddress:true,_count:{select:{attachments:true}}}}),
+      client.contact.findFirst({where:{id:enquiry.contactId,organizationId:enquiry.organizationId,kind:"CUSTOMER"},
+        select:{email:true,organizationId:true,kind:true}}),
+    ]);
+    optionsBriefs=sourceBackedOptions({enquiry,message:source,buyer,lines:enquiry.items,now,
+      excluded:!source || excluded.has(source.fromAddress.trim().toLowerCase())});
+  }
   const threadBySupplier = new Map(activeThreads.map((thread) => [thread.supplierId, thread]));
   const canonicalByEmail = new Map<string, string>();
   const reservedByLine = new Map<string, PriorOutreachSlot[]>();
@@ -298,7 +315,10 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
     if (!canUseExactGasketRfqLine(item,exactMembers)) {
       uncovered.push({
         enquiryItemId: item.id, lineNo: item.lineNo, description: item.description,
-        reason: exactGasket ? requisitionGasketHandoffHold : "The current product line needs source review before supplier outreach.",
+        reason: exactGasket ? requisitionGasketHandoffHold : optionsBriefs.has(item.id)
+          ? "Original request verified. A nonbinding supplier-options brief is available; no offer or purchase is approved."
+          : "The current product line needs source review before supplier outreach.",
+        ...(optionsBriefs.has(item.id) ? {supplierOptions:optionsBriefs.get(item.id)} : {}),
       });
       continue;
     }
