@@ -16,6 +16,8 @@ import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { applyInventoryCheck } from "../inventory/check";
 import { buyerSpecificationGap } from "../workflow/buyerSpecificationGap";
+import { isRequestedOptionsCandidate } from "../workflow/sourceBackedOptions";
+import { collectSourceOptionsObservations, optionsDiscoveryAllowed, readSourceOptionForDiscovery } from "./vendorOptionsDiscovery";
 import { findBuyerWordingResearch } from "./buyerWordingResearch";
 import { requisitionGasketDiscoveryHeld, requisitionGasketHandoffHold } from "../intake/requisitionGasketHold";
 import { inventoryCoverage } from "../inventory/coverage";
@@ -270,7 +272,7 @@ export type DiscoveredLine = {
   enquiryItemId: string;
   lineNo: number;
   description: string;
-  action: "NONE" | "DISCOVER" | "HARD_CAP" | "CLARIFY" | "RESEARCH_ONLY";
+  action: "NONE" | "DISCOVER" | "HARD_CAP" | "CLARIFY" | "RESEARCH_ONLY" | "OPTIONS_DISCOVERY";
   reason?: string;
   qualified: QualifiedCandidate[];
   evidenceCount: number;
@@ -1184,13 +1186,16 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       !(item.reviewStatus === "CONFIRMED" && item.specConfirmedAt && visualReview.reviewed);
     const buyerGap = buyerSpecificationGap(item);
     const gasketHold = requisitionGasketDiscoveryHeld(item);
-    const needsClarification = Boolean(buyerGap) || visualHold || gasketHold ||
+    const intrinsicClarification = Boolean(buyerGap) || visualHold || gasketHold ||
       item.reviewStatus === "REJECTED" ||
       !unit ||
       item.quantity == null ||
       item.quantity <= 0 ||
-      item.reviewStatus === "NEEDS_CLARIFICATION" ||
       readinessMissing.some((field) => /^(?:product identity|product type|quantity|unit)$/i.test(field));
+    const optionScope={organizationId:enquiry.organizationId,enquiryId,lineId:item.id,policy:normalizedPolicy,excluded:excludedIdentifiers,now};
+    const optionSource=!intrinsicClarification && optionsDiscoveryAllowed(normalizedPolicy) && isRequestedOptionsCandidate(item)
+      ? await readSourceOptionForDiscovery(db,optionScope) : null;
+    const needsClarification=intrinsicClarification || item.reviewStatus==="NEEDS_CLARIFICATION" && !optionSource;
     if (buyerGap?.kind==="shellac-container" && !visualHold && !gasketHold && item.reviewStatus!=="REJECTED") {
       const research=await findBuyerWordingResearch(enquiry,item,excludedIdentifiers,now);
       if (research) {
@@ -1253,6 +1258,22 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
     const effectiveItem = checkedAtFresh
       ? item
       : { ...item, stockIsStale: true, matchedProductId: null, quantityFromStock: 0, inventoryStatus: "UNCHECKED" };
+    if (optionSource) {
+      let optionObservations=0;
+      try {
+        optionObservations=await collectSourceOptionsObservations({...optionScope,source:optionSource,inventory:effectiveItem,now:sourcingNow()});
+      } catch {
+        await writeAudit({action:"sourcing.options_discovery_failed",entityType:"EnquiryItem",entityId:item.id,
+          actorLabel:"sourcing-discovery",meta:{mode:"options_only"}}).catch(()=>undefined);
+      }
+      const reason=optionObservations ? "First-party supplier capability and contact collected for options only; stock and exact matches are unconfirmed."
+        : "No current first-party supplier option was verified. Stock and product match remain unconfirmed.";
+      await db.sourcingDiscoveryLine.update({where:{enquiryId_enquiryItemId:{enquiryId,enquiryItemId:item.id}},
+        data:{status:"SKIPPED",resultJson:stringifyJson({action:"OPTIONS_DISCOVERY",reason,qualified:[],optionObservations}),completedAt:now}});
+      results.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,action:"OPTIONS_DISCOVERY",reason,
+        qualified:[],evidenceCount:optionObservations});
+      continue;
+    }
     const [current] = await currentInventoryCoverage([effectiveItem]);
     const coverage = inventoryCoverage(current);
     const toSource = coverage.toSource;

@@ -1,0 +1,174 @@
+
+import { createHash } from "node:crypto";
+import type { Prisma } from "@prisma/client";
+import { db } from "../db";
+import { getTenantId } from "../tenant";
+import { parseJson,stringifyJson } from "../json";
+import { isStockStale } from "../inventory/matching";
+import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
+import type { SourcingCandidate } from "../sourcing/types";
+import { isRequestedOptionsCandidate,sourceBackedOptions,type RequestedOptions } from "../workflow/sourceBackedOptions";
+import { exactOfficialObservation } from "./officialEvidenceFreshness";
+import { hasOfficialOutreachContact,normalizeOutreachEmail,supplierOutreachAddress,verifiedPageKey } from "./outreachShortlist";
+import { sourcingNow } from "./clock";
+import type { SourcingPolicyRecord } from "./policy";
+
+export const OPTION_DISCOVERY_SOURCE="OPTIONS_DISCOVERY" as const;
+const purpose="OPTIONS_ONLY" as const;
+type Policy=Pick<SourcingPolicyRecord,"organizationId"|"version"|"pausedAt"|"outreachEnabled"|"maxItemsPerEnquiry"|"escalationJson">;
+type Client=Prisma.TransactionClient;
+const digest=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const textKey=(v:string)=>v.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N}.,/×"-]+/gu," ").trim();
+const object=(v:unknown):v is Record<string,unknown>=>Boolean(v&&typeof v==="object"&&!Array.isArray(v));
+const cap=(p:Policy)=>{
+  if(!p.organizationId||!Number.isSafeInteger(p.version)||p.version<1||!Number.isSafeInteger(p.maxItemsPerEnquiry)||
+    p.maxItemsPerEnquiry<1||!p.outreachEnabled||p.pausedAt)return 0;
+  const config=parseJson<unknown>(p.escalationJson??"{}",null);
+  if(!object(config)||config.allowSourceOptionsDiscovery!==true||config.allowFreshSearch===false||config.maxSearchQueries===0)return 0;
+  const n=config.maxContactsPerLine??3;
+  return typeof n==="number"&&Number.isSafeInteger(n)&&n>0?Math.min(n,3):0;
+};
+export const optionsDiscoveryAllowed=(policy:Policy)=>cap(policy)>0;
+type ContactProof=NonNullable<Parameters<typeof hasOfficialOutreachContact>[0]["contact"]>;
+type Proof={
+  purpose:typeof purpose;version:1;sourceMessageId:string;sourceKey:string;sourceBodyHash:string;
+  policyVersion:number;observedProductPage:true;sourceUrl:string;observedProductAt:string;capabilityText:string;
+  contactProvenance:ContactProof;
+};
+type Vendor={id:string;name:string;domain:string|null;website:string|null;email:string|null;notes:string|null;contacts:{email:string|null}[]};
+type Inventory={
+  id:string;inventoryStatus:string;quantityToSource:number|null;quantityFromStock:number;matchedProductId:string|null;
+  stockMatchStatus:string|null;stockIsStale:boolean;inventoryCheckedAt:Date|null;
+};
+function uncredited(i:Inventory,b:RequestedOptions,now:Date){
+  return i.id===b.lineId&&["CLARIFY","NONE"].includes(i.inventoryStatus)&&i.quantityFromStock===0&&i.quantityToSource===b.quantity&&
+    i.matchedProductId===null&&i.stockMatchStatus===null&&!i.stockIsStale&&Boolean(i.inventoryCheckedAt&&
+      Number.isFinite(i.inventoryCheckedAt.getTime())&&i.inventoryCheckedAt<=now&&!isStockStale(i.inventoryCheckedAt,now));
+}
+const vendorSelect={id:true,name:true,domain:true,website:true,email:true,notes:true,contacts:{select:{email:true},orderBy:[{isPrimary:"desc" as const},{id:"asc" as const}]}} as const;
+async function currentVendors(c:Client,organizationId:string,addresses:readonly string[]):Promise<Vendor[]> {
+  if(!addresses.length)return [];
+  return c.supplier.findMany({where:{organizationId,status:"ACTIVE",identityStatus:"VERIFIED",isDemo:false,doNotContact:false,bouncedAt:null,
+    OR:[{email:{in:[...addresses],mode:"insensitive"}},{contacts:{some:{organizationId,email:{in:[...addresses],mode:"insensitive"}}}}]},
+    select:{...vendorSelect,contacts:{...vendorSelect.contacts,where:{organizationId}}},orderBy:{id:"asc"},take:30});
+}
+type Scope={organizationId:string;enquiryId:string;lineId:string;policy:Policy;excluded:ReadonlySet<string>;now:Date};
+export async function readSourceOptionForDiscovery(c:Client,i:Scope){
+  const {organizationId,enquiryId,lineId,policy,excluded,now}=i;
+  if(!optionsDiscoveryAllowed(policy)||policy.organizationId!==organizationId||getTenantId()!==organizationId)return null;
+  const enquiry=await c.enquiry.findFirst({where:{id:enquiryId,organizationId},
+    include:{items:{where:{organizationId,retiredAt:null},orderBy:[{lineNo:"asc"},{id:"asc"}],take:501}}});
+  const line=enquiry?.items.slice(0,Math.min(policy.maxItemsPerEnquiry,50)).find(r=>r.id===lineId);
+  if(!enquiry?.contactId||enquiry.items.length>500||!line||!isRequestedOptionsCandidate(line))return null;
+  const [message,buyer]=await Promise.all([
+    c.message.findFirst({where:{enquiryId,organizationId,channel:"EMAIL",direction:"INBOUND"},
+      select:{id:true,organizationId:true,enquiryId:true,channel:true,direction:true,classification:true,subject:true,bodyHash:true,
+        rawMeta:true,bodyRetained:true,body:true,bodyTablesJson:true,fromAddress:true,_count:{select:{attachments:true}}}}),
+    c.contact.findFirst({where:{id:enquiry.contactId,organizationId,kind:"CUSTOMER"},select:{email:true,organizationId:true,kind:true}}),
+  ]);
+  const email=normalizeOutreachEmail(message?.fromAddress),domain=email?.split("@")[1];
+  const brief=sourceBackedOptions({enquiry,message,buyer,lines:enquiry.items,now,
+    excluded:!email||excluded.has(email)||Boolean(domain&&(excluded.has(domain)||excluded.has("@"+domain)))}).get(lineId);
+  return brief&&email?{brief,line,buyerAddress:email}:null;
+}
+function contactBlock(candidate:SourcingCandidate): Array<{email:string;contact:ContactProof}> {
+  const e=candidate.evidence,b=e?.publicContacts??e?.contacts;
+  if(!object(b)||b.contactCheckStatus!=="CHECKED"||!object(b.emailSourceUrls)||!Array.isArray(e?.contactProvenance))return [];
+  const pages=e.contactProvenance.slice(0,12);
+  return Object.entries(b.emailSourceUrls).slice(0,10).flatMap(([key, officialContactUrl])=>{
+    const email=normalizeOutreachEmail(key),contactPage=verifiedPageKey(officialContactUrl);
+    if(!email||!contactPage||typeof officialContactUrl!=="string"||!officialContactUrl.startsWith("https://"))return [];
+    const exact=pages.filter(p=>object(p)&&p.status==="PUBLIC_PAGE"&&verifiedPageKey(p.sourceUrl)===contactPage&&
+      Array.isArray(p.emails)&&p.emails.some(v=>normalizeOutreachEmail(v)===email)&&typeof p.retrievedAt==="string");
+    if(!exact.length||new Set(exact.map(p=>(p as Record<string,unknown>).retrievedAt)).size!==1)return [];
+    return [{email,contact:{hasPublicEmail:true,contactCheckStatus:"CHECKED",verificationStatus:"VERIFIED_PUBLIC_EMAIL",
+      officialContactUrl,verifiedEmail:email,pages:exact.slice(0,1).map(p=>({status:"PUBLIC_PAGE",sourceUrl:officialContactUrl,
+        emails:[email],retrievedAt:(p as Record<string,unknown>).retrievedAt}))}}];
+  });
+}
+function accepted(p:Proof,b:RequestedOptions,v:Vendor,email:string,buyer:string,excluded:ReadonlySet<string>,now:Date) {
+  if(email===buyer||excluded.has(email)||[v.email,...v.contacts.map(x=>x.email)].some(a=>a&&excluded.has(a.trim().toLowerCase()))||
+    /test only|do not use|(?:^|\s)sample(?:\s|$)/i.test(v.name+" "+(v.notes??""))||
+    supplierOutreachAddress(v.email,v.contacts)!==email||p.sourceMessageId!==b.sourceMessageId||p.sourceKey!==b.sourceKey||
+    p.sourceBodyHash!==b.sourceBodyHash||p.purpose!==purpose||p.version!==1||p.observedProductPage!==true||
+    typeof p.sourceUrl!=="string"||!p.sourceUrl.startsWith("https://")||!verifiedPageKey(p.sourceUrl)||
+    !/\/(?:products?|catalog(?:ue)?s?|stock)(?:\/|$)/i.test(new URL(p.sourceUrl).pathname)||
+    typeof p.capabilityText!=="string"||p.capabilityText.length>12000||
+    !p.capabilityText.split(/[\r\n]+/).some(s=>(" "+textKey(s)+" ").includes(" "+textKey(b.description)+" "))||
+    supplierSourcePurpose(p.sourceUrl,p.capabilityText)!=="OTHER"||
+    !hasOfficialOutreachContact({supplierWebsite:v.website,supplierDomain:v.domain,email,capabilityUrl:p.sourceUrl,contact:p.contactProvenance}))return null;
+  return exactOfficialObservation({sourceUrl:p.sourceUrl,observedProductAt:p.observedProductAt,capabilityText:p.capabilityText,email,contact:p.contactProvenance},now);
+}
+type Input=Scope&{source:{brief:RequestedOptions;buyerAddress:string};inventory:Inventory};
+const fields=(i:Input)=>({organizationId:i.organizationId,enquiryId:i.enquiryId,enquiryItemId:i.lineId,source:OPTION_DISCOVERY_SOURCE,qualified:false});
+async function observations(c:Client,i:Input) {
+  const rows=await c.sourcingCandidateEvidence.findMany({where:fields(i),select:{supplierId:true,evidenceJson:true},take:40,
+    orderBy:[{createdAt:"desc"},{id:"asc"}]});
+  const parsed=rows.flatMap(r=>{
+    const proof=parseJson<Proof|null>(r.evidenceJson,null),email=normalizeOutreachEmail(proof?.contactProvenance?.verifiedEmail);
+    return r.supplierId&&email&&proof&&proof.policyVersion===i.policy.version?[{supplierId:r.supplierId,email,proof}]:[];
+  });
+  const vendors=await currentVendors(c,i.organizationId,[...new Set(parsed.map(x=>x.email))]);
+  return parsed.filter(row=>{const v=vendors.find(s=>s.id===row.supplierId);return v&&accepted(row.proof,i.source.brief,v,row.email,
+    i.source.buyerAddress,i.excluded,i.now);});
+}
+
+/** Separate, unqualified capability/contact observations. No supplier, offer,
+ * stock credit, contact slot, dispatch or normal exact sourcing row is created. */
+export async function collectSourceOptionsObservations(input:Input):Promise<number> {
+  const max=cap(input.policy),{brief,buyerAddress}=input.source;
+  if(!max||!uncredited(input.inventory,brief,input.now)||brief.description.length>200||getTenantId()!==input.organizationId)return 0;
+  const saved=await observations(db,input);
+  if(saved.length)return Math.min(max,new Set(saved.map(x=>x.supplierId)).size);
+  const {webSearchAdapter}=await import("../sourcing/adapters/web");
+  if(!webSearchAdapter.available())return 0;
+  const result=await webSearchAdapter.search([brief.description+" supplier product catalogue"],{
+    request:{description:brief.description,quantity:brief.quantity,unit:brief.unit},
+    fetchPages:true,providerStrategy:"FALLBACK",searchCacheTtlDays:1,
+  });
+  if(!["OK","PARTIAL"].includes(result.status))return 0;
+  const candidates=result.candidates.slice(0,20).flatMap(c=>{
+    const listing=c.evidence?.firstPartyListing,link=verifiedPageKey(c.sourceUrl);
+    if(c.isDemo||!object(listing)||!link||link!==verifiedPageKey(listing.sourceUrl)||typeof listing.text!=="string"||
+      !listing.text.trim()||listing.text.length>12000||typeof listing.observedAt!=="string"||typeof c.sourceUrl!=="string"||
+      c.evidence?.listingType==="DIRECTORY_LISTING")return [];
+    return contactBlock(c).map(({email,contact})=>({email,proof:{
+      purpose,version:1 as const,sourceMessageId:brief.sourceMessageId,sourceKey:brief.sourceKey,sourceBodyHash:brief.sourceBodyHash,
+      policyVersion:input.policy.version,observedProductPage:true as const,sourceUrl:c.sourceUrl!,observedProductAt:listing.observedAt as string,
+      capabilityText:listing.text as string,contactProvenance:contact}}));
+  }).slice(0,60);
+  if(!candidates.length)return 0;
+  return db.$transaction(async tx=>{
+    // Serialize the evidence ledger for this tenant+row. Recheck policy and
+    // source after discovery; changes in pause, stock, exclusions, or source
+    // invalidate this run before anything is written.
+    await tx.$queryRaw`SELECT id FROM "EnquiryItem" WHERE id=${input.lineId} AND "enquiryId"=${input.enquiryId}
+      AND "organizationId"=${input.organizationId} FOR UPDATE`;
+    const policy=await tx.sourcingPolicy.findFirst({where:{organizationId:input.organizationId}});
+    if(!policy||policy.version!==input.policy.version||policy.escalationJson!==input.policy.escalationJson||!optionsDiscoveryAllowed(policy))return 0;
+    const excluded=new Set((await tx.excludedContact.findMany({where:{organizationId:input.organizationId},select:{identifier:true}}))
+      .map(r=>r.identifier.trim().toLowerCase()));
+    const now=sourcingNow();
+    const current=await readSourceOptionForDiscovery(tx,{...input,policy,excluded,now});
+    if(!current||digest(current.brief)!==digest(brief)||current.buyerAddress!==buyerAddress||!uncredited(current.line,current.brief,now))return 0;
+    const concurrent=await observations(tx,{...input,policy,excluded,now});
+    if(concurrent.length)return Math.min(max,new Set(concurrent.map(x=>x.supplierId)).size);
+    const vendors=await currentVendors(tx,input.organizationId,[...new Set(candidates.map(c=>c.email))]);
+    const seenEmails=new Set<string>(),seenSuppliers=new Set<string>();
+    for(const {email,proof} of candidates.sort((a,b)=>a.email.localeCompare(b.email)||a.proof.sourceUrl.localeCompare(b.proof.sourceUrl))){
+      if(seenSuppliers.size>=max)break;
+      const matches=vendors.filter(v=>supplierOutreachAddress(v.email,v.contacts)===email);
+      if(matches.length!==1||seenEmails.has(email)||seenSuppliers.has(matches[0].id))continue;
+      const v=matches[0],o=accepted(proof,brief,v,email,buyerAddress,excluded,now);
+      if(!o)continue;
+      seenEmails.add(email);seenSuppliers.add(v.id);
+      const id="optionsproof_"+digest([input.organizationId,input.enquiryId,input.lineId,v.id,email,proof.sourceBodyHash,
+        proof.sourceKey,proof.policyVersion,o.productPage,o.contactPage,o.checkedAt.toISOString(),proof.capabilityText]);
+      await tx.sourcingCandidateEvidence.createMany({data:[{id,...fields(input),supplierId:v.id,supplierName:v.name,score:0,
+        reason:"First-party capability and contact observed for options only; no exact product, stock, offer or dispatch proof.",
+        evidenceJson:stringifyJson(proof),createdAt:o.checkedAt}],skipDuplicates:true});
+    }
+    return seenSuppliers.size;
+  });
+}
+
