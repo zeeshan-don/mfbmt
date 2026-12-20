@@ -1558,7 +1558,9 @@ export async function extractEnquiryById(
   const attachment=enquiry.attachments[0], companion=documents[0];
   const companionRole=companion?.id && packet.decisions.find(d=>d.sourceDocumentId===companion.id);
   const pendingRequisitionImage=requisitionProof && hasAttachments && enquiry.attachments.length===1 &&
-    documents.length===1 && packageResult?.documents.length===1 && attachment && companion?.id===attachment.id &&
+    documents.length===1 && packageResult?.documents.length===1 &&
+    packageResult.documents[0].originalBytesVerified===true &&
+    attachment && companion?.id===attachment.id && packageResult.documents[0].attachmentId===attachment.id &&
     attachment.messageId===sourceMessage?.id && (attachment.sizeBytes??0)>0 && /^[a-f0-9]{64}$/i.test(attachment.sha256) &&
     companion.kind==="image" && companion.format==="PNG" && !!companion.images?.length &&
     companion.metadata?.frameCount===1 && !companion.metadata?.declaredMimeMismatch && !companion.metadata?.extensionMismatch &&

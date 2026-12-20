@@ -21,7 +21,7 @@ export function provePassiveRequisitionBody(body:string) {
   const footer=visible.slice(footerAt+1);
   const canonical=(s:string)=>s.normalize("NFKC").replace(/["'\u2018\u2019\u201c\u201d]/g,"").trim().toLowerCase();
   const sortedName=(s:string)=>canonical(s).split(" ").sort().join(" ");
-  const changesOrder=/\b(?:quote|quotation|supply|include|exclude|add|order|quantity|additional|demand|instead|substitute|replace|price|amount|pack|datasheets?)\b|\b\d+\s*(?:ea|pcs?|sets?|kg|mm)\b/i;
+  const changesOrder=/\b(?:quote|quotation|supply|include|exclude|add|order|quantity|additional|demand|instead|substitute|replace|price|amount|pack|datasheets?|cancel|ship|request|requirement|delivery|units?)\b|\b\d+\s*(?:ea|pcs?|sets?|kg|mm)\b/i;
   if(footer.length<7 || footer.length>12 ||
      (canonical(footer[0].text)!==canonical(intro[1]) && (!/^\p{L}[\p{L}.-]{0,30}(?: \p{L}[\p{L}.-]{0,30}){1,4}$/u.test(footer[0].text) || canonical(footer[0].text).split(" ")[0]!==canonical(intro[1]))) ||
      !/^(?:Sales|Procurement|Purchasing)(?: Team)?$/i.test(footer[1].text) ||
@@ -32,7 +32,7 @@ export function provePassiveRequisitionBody(body:string) {
   const phone=/^(?:O|M|T): \+[0-9](?:[0-9() -]{5,22})[0-9]$/i;
   const addressWords="(?:[\\p{Lu}][\\p{L}'\\u2019.-]{1,32}|\\d{1,6})";
   const streetUnit="(?:av\\.|ave\\.|st\\.|rd\\.|blvd\\.|no\\.)";
-  const address=new RegExp("^A: "+addressWords+"(?: (?:"+addressWords+"|"+streetUnit+")){1,7}$","u");
+  const address=new RegExp("^A: "+addressWords+"(?: "+addressWords+"){0,4} "+streetUnit+" [1-9]\\d{0,5}$","u");
   const locality=new RegExp("^"+addressWords+"(?: "+addressWords+"){0,3}, \\d{3,10}, "+addressWords+"(?: "+addressWords+"){0,3}$","u");
   const contactLines=footer.slice(3);
   const emailAt=contactLines.findIndex(({text})=>/^@: [a-z0-9][a-z0-9._+-]{0,63}@[a-z0-9][a-z0-9.-]{1,110}\.[a-z]{2,24}$/i.test(text));

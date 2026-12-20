@@ -195,6 +195,8 @@ it("proves the unchanged requisition row and note addresses for administrative u
 it.each([
   corporateRequisition.replace("Sincerely,", "Sincerely,\nAdd 50 EA"),
   corporateRequisition.replace("A: Example av. 22", "A: Additional 30 EA"),
+  corporateRequisition.replace("A: Example av. 22", "A: Request 30 Bolts"),
+  corporateRequisition.replace("A: Example av. 22", "A: Additional Valves av. 30"),
   corporateRequisition.replace("Colette Example", "Someone Else"),
   corporateRequisition.replace("at Economic Society", "at Supply 20 EA Economic Society"),
   corporateRequisition.replace("Please include data sheets", "Please quote the attached schedule.\nPlease include data sheets"),

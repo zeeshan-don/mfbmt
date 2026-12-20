@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { db } from "../db";
 import { stringifyJson, parseJson } from "../json";
 import { readAttachment } from "../storage";
@@ -78,6 +79,7 @@ export type ProcessedPackageDocument = {
   attachmentId: string;
   filename: string;
   analysis: AnalyzedDocument;
+  originalBytesVerified?: boolean;
 };
 
 export type ProcessDocumentPackageResult = {
@@ -321,12 +323,16 @@ export async function processDocumentPackage(
         : null;
 
     let analysis: AnalyzedDocument;
+    let originalBytesVerified = false;
     let parserVersion: string | null = DOCUMENT_PARSER_VERSION;
     if (cached) {
       analysis = cached;
     } else {
       try {
         const buffer = await readAttachment(attachment.storagePath);
+        if (input.rehydrateImages && attachment.sizeBytes === buffer.length && /^[a-f0-9]{64}$/i.test(attachment.sha256)) {
+          originalBytesVerified = createHash("sha256").update(buffer).digest("hex") === attachment.sha256.toLowerCase();
+        }
         analysis = await analyzeDocument(buffer, attachment.filename, {
           declaredMime: attachment.mimeType,
         });
@@ -369,7 +375,9 @@ export async function processDocumentPackage(
       }
     }
 
-    documents.push({ attachmentId: attachment.id, filename: attachment.filename, analysis });
+    documents.push({ attachmentId: attachment.id, filename: attachment.filename, analysis,
+      ...(originalBytesVerified ? { originalBytesVerified } : {}),
+    });
 
     const failureStatus = ["FAILED", "UNSUPPORTED", "PASSWORD_PROTECTED"].includes(
       analysis.processingStatus,
