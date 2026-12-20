@@ -1,3 +1,4 @@
+import {bindRequisitionAppendix} from "./requisitionAppendix";
 import type {ExtractedTable} from "./documents-core";
 import {procurementQuantity,procurementUnit} from "../catalog/procurementUnits";
 
@@ -26,6 +27,7 @@ export function requisitionGrid(body:string) {
     seen.add(pr+":"+line);rows.push({rowNumber:k+1,cells});spans.push({from:k+1,to:k+6});k+=6;
   }
   if(!rows.length)return held();
-  const table:ExtractedTable={id:"email-body:requisition:1",source:"Email body",sheet:null,page:null,slide:null,confidence:"HIGH",units:[],header:[...names.slice(0,3),"Quantity","Unit","Description"],rows};
-  return {kind:"verified",table,spans,headersOriginal:names,unresolvedContext:"Requisition references and any additional technical text require reconciliation before outreach."} as const;
+  const {notes,technicalAppendix}=bindRequisitionAppendix(lines,k,rows);
+  const table:ExtractedTable={id:"email-body:requisition:1",source:"Email body",sheet:null,page:null,slide:null,confidence:"HIGH",units:[],header:[...names.slice(0,3),"Quantity","Unit","Description",...(notes.size?["Technical appendix"]:[])],rows:notes.size?rows.map(r=>({...r,cells:[...r.cells,notes.get(r.rowNumber)??""]})):rows};
+  return {kind:"verified",table,spans,headersOriginal:names,technicalAppendix,unresolvedContext:"Requisition references and any additional technical text require reconciliation before outreach."} as const;
 }

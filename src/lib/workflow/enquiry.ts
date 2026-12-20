@@ -972,7 +972,7 @@ export async function extractEnquiryById(
     enquiryId: enquiry.id, items: verifiedVisual || (verifiedBody && !knownBodyCustomer && env.AI_FOR_UNKNOWN_SENDERS!=="true") ? [] : extraction.items,
     sourceDocuments: extractionDocuments, body: directMessage ? email.body : "",
   });
-  const packetEvidence = { governor, bodyVerification:verifiedBody && flatBody.kind==="verified" ? {method:"original_body_cells",scope:"source_body_rows_only",headersOriginal:flatBody.headersOriginal,completeBody:!flatBody.unresolvedContext,spans:flatBody.spans} : null, visualVerification: verifiedVisual?.method ?? null,
+  const packetEvidence = { governor, bodyVerification:verifiedBody && flatBody.kind==="verified" ? {method:"original_body_cells",scope:"source_body_rows_only",headersOriginal:flatBody.headersOriginal,completeBody:!flatBody.unresolvedContext,spans:flatBody.spans,...(flatBody.technicalAppendix?.length?{technicalAppendix:flatBody.technicalAppendix}:{})} : null, visualVerification: verifiedVisual?.method ?? null,
     roles: [...packet.decisions, ...(packageResult?.summary.duplicates ?? []).flatMap((duplicate) => {
       const original = packet.decisions.find((entry) => entry.sourceDocumentId === duplicate.duplicateOf);
       return original ? [{ ...original, sourceDocumentId: duplicate.attachmentId, filename: duplicate.filename,
