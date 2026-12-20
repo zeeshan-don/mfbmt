@@ -27,6 +27,7 @@ export const FASTENER_TYPES = [
   "SPRING_WASHER",
   "ANCHOR",
   "STUD_ANCHOR",
+  "DESIGNATED_ANCHOR_BOLT",
   "OTHER",
 ] as const;
 export type FastenerType = (typeof FASTENER_TYPES)[number];
@@ -57,6 +58,7 @@ export const FASTENER_TYPE_LABELS: Record<FastenerType, string> = {  HEX_BOLT: "
   SPRING_WASHER: "Spring washer",
   ANCHOR: "Anchor",
   STUD_ANCHOR: "Stud anchor bolt",
+  DESIGNATED_ANCHOR_BOLT: "Anchor bolt (as specified)",
   OTHER: "Other fastener",
 };
 
@@ -74,6 +76,7 @@ const FASTENER_TYPE_WORDING: Partial<Record<FastenerType, string>> = {
   SPRING_WASHER: "spring washer",
   ANCHOR: "anchor",
   STUD_ANCHOR: "stud anchor bolt",
+  DESIGNATED_ANCHOR_BOLT: "anchor bolt",
 };
 
 export const THREAD_LABELS: Record<ThreadSeries, string> = {
@@ -135,6 +138,8 @@ export type FastenerSpec = {
   lengthMm: number | null;
   /** Source wording before the family plus its explicitly labelled catalogue reference. */
   studAnchorIdentity?: string | null;
+  /** Verbatim-anchor comparison bound to the source designation, never inferred from a brand lookup. */
+  anchorDesignation?: string | null;
   headType: string | null;
   driveType: string | null;
   material: string | null;
@@ -166,6 +171,7 @@ export const FastenerSpecSchema = z.object({
   pitchMm: numberOrNull.default(null),
   lengthMm: numberOrNull.default(null),
   studAnchorIdentity: z.string().max(140).nullable().optional(),
+  anchorDesignation: z.string().max(140).nullable().optional(),
   headType: z.string().max(40).nullable().default(null),
   driveType: z.string().max(40).nullable().default(null),
   material: z.string().max(80).nullable().default(null),
@@ -360,10 +366,21 @@ export function normalizeThreadSeriesValue(value: string | null | undefined): Th
  * The prefix is a source designation, not an inferred manufacturer. This does not prove stock.
  */
 export function cataloguedStudAnchor(description: string): string | null {
-  if (/[\r\n;]|\b(?:not|no longer|except|replacement|similar|reference|obsolete|like|alternative|equivalent|or|for|kit|nut|washer|sleeve|setting|removal|tool|plate|without)\b/i.test(description)) return null;
+  if (/^\s*no\b|[\r\n;]|\b(?:not|no longer|omit|excluding|except|replacement|similar|reference|obsolete|like|alternative|equivalent|or|for|kit|nut|washer|sleeve|setting|removal|tool|plate|without)\b/i.test(description)) return null;
   const m = /^\s*((?:[a-z][a-z0-9-]{0,17}\s+){0,2})stud\s+anchor\s+bolts?\s*,?\s*M\s*(\d{1,2}(?:\.\d+)?)\s*[x×]\s*(\d{1,3}(?:\.\d+)?)\s*mm\s*,?\s*(?:part\s*(?:no\.?|number)|p\/n)\s*[:#]?\s*([a-z0-9][a-z0-9-]{2,39})\s*$/i.exec(description);
   if (!m || +m[2] <= 0 || +m[3] <= 0 || !/\d/.test(m[4]) || /^(?:0+|-+|tbd|unknown|n-a)$/i.test(m[4])) return null;
   return [m[1].trim().replace(/\s+/g," "),m[4]].filter(Boolean).join(" | ").toUpperCase();
+}
+
+/** A single explicit anchor-bolt noun, two metric positions, a literal designation
+ * and an independently written finish; do not decode the designation into a make,
+ * grade or approved equivalent. A supplier's different designation cannot match it.
+ */
+export function statedAnchorDesignation(title: string): string | null {
+  if (/[\r\n;:/]|\b(?:no|not|omit|except|excluding|for|or|nor|suitable|compatible|replacement|alternative|equivalent|instead|similar|ref(?:erence)?|without|kit|assortment|tool|assembly|holder|extractor|sleeve|washer|nut|bolt set|pipe|bolts?)\b/i.test(title.replace(/^\s*anchor\s+bolts?\s+/i,""))) return null;
+  const m=/^\s*anchor\s+bolt\s+M\s*(\d{1,2}(?:\.\d+)?)\s*[x×]\s*(\d{1,3}(?:\.\d+)?)\s*mm\s+((?:[a-z0-9][a-z0-9-]{1,15}\s+){1,4}threaded\s+(?:electro[\s-]+galvani[sz]ed|hot[\s-]+dip[\s-]+galvani[sz]ed|zinc[\s-]+plated))\s*$/i.exec(title);
+  if (!m || +m[1] <= 0 || +m[2] <= 0) return null;
+  return m[3].toUpperCase().replace(/\s+/g," ").trim();
 }
 
 function parseFastenerType(text: string): FastenerType | null {
@@ -658,7 +675,8 @@ export function parseFastenerSpec(input: {
   const text = normalizeHamzaSizeText(combined);
 
   const studAnchorIdentity = cataloguedStudAnchor(description);
-  const type = studAnchorIdentity ? "STUD_ANCHOR" : parseFastenerType(text);
+  const anchorDesignation = statedAnchorDesignation(description);
+  const type = studAnchorIdentity ? "STUD_ANCHOR" : anchorDesignation ? "DESIGNATED_ANCHOR_BOLT" : parseFastenerType(text);
 
   const reviewNotes: string[] = [];
   // Diameter: an explicit size label, an M-size, or an inch thread callout. A
@@ -942,6 +960,7 @@ export function parseFastenerSpec(input: {
     standard,
     certification,
     ...(studAnchorIdentity ? { studAnchorIdentity } : {}),
+    ...(anchorDesignation ? { anchorDesignation } : {}),
     packMultiple: input.packMultiple ?? null,
     packagingUnit: input.packagingUnit ?? null,
     rawText: input.rawText ?? null,
@@ -976,6 +995,7 @@ const THREADED_TYPES: FastenerType[] = [
   "LOCK_NUT",
   "ANCHOR",
   "STUD_ANCHOR",
+  "DESIGNATED_ANCHOR_BOLT",
 ];
 const LENGTH_TYPES: FastenerType[] = [
   "HEX_BOLT",
@@ -986,6 +1006,7 @@ const LENGTH_TYPES: FastenerType[] = [
   "THREADED_ROD",
   "ANCHOR",
   "STUD_ANCHOR",
+  "DESIGNATED_ANCHOR_BOLT",
 ];
 
 export function threadApplies(type: FastenerType | null): boolean {
@@ -1146,6 +1167,11 @@ export function compareFastenerSpecs(
     if (!requested.studAnchorIdentity) out.missing.push("Stud anchor catalogue identity");
     else fieldResult("Stud anchor catalogue identity", requested.studAnchorIdentity,
       offered.studAnchorIdentity ?? null, requested.studAnchorIdentity === offered.studAnchorIdentity, out);
+  }
+  if (requested.type === "DESIGNATED_ANCHOR_BOLT") {
+    if (!requested.anchorDesignation) out.missing.push("Anchor bolt designation");
+    else fieldResult("Anchor bolt designation",requested.anchorDesignation,offered.anchorDesignation ?? null,
+      requested.anchorDesignation===offered.anchorDesignation,out);
   }
   fieldResult("Diameter", requested.diameter, offered.diameter, requested.diameter === offered.diameter, out);
 

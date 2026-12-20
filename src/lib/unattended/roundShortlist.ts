@@ -1,3 +1,4 @@
+import {anchorCapabilityMismatch} from "../sourcing/anchorCapability";
 import type { Prisma } from "@prisma/client";
 import { db } from "../db";
 import { parseJson } from "../json";
@@ -58,6 +59,7 @@ export async function loadRoundContacts(organizationId: string, demands: DemandF
   const snapshot = new Map(snapshots.map(row => [key(row.enquiryId, row.enquiryItemId), parseJson<{ action?: string; qualified?: Record<string, unknown>[] }>(row.resultJson, {})]));
   const active = items.filter(i => procurementReadiness(i).canRequest);
   const activeItems = new Set(active.map(i => key(i.enquiryId, i.id)));
+  const descriptions = new Map(active.map(i => [key(i.enquiryId,i.id),i.description]));
   const bodyCatalogueByItem = new Map(active.map(i=>[key(i.enquiryId, i.id), readBodyCatalogueIdentity(i, i.enquiry.extractedJson)]));
   const evidenceByPair = new Map<string, typeof evidence>();
   for (const e of evidence) {
@@ -103,6 +105,7 @@ export async function loadRoundContacts(organizationId: string, demands: DemandF
       for (const record of evidenceByPair.get(key(demand.enquiryId, demand.enquiryItemId, s.id)) ?? []) {
         const proof = parseJson<Details>(record.evidenceJson, {});
         if (typeof proof?.capabilityText !== "string" || !proof.capabilityText.trim() ||
+            anchorCapabilityMismatch(descriptions.get(current) ?? "",proof.capabilityText) ||
             (catalogue && !bodyCatalogueCapabilityMatches(catalogue, proof.capabilityText))) continue;
         // A prior qualified row alone cannot revive a source omitted by the latest discovery.
         if (!Array.isArray(entry.sources) || !entry.sources.includes(record.source)) continue;

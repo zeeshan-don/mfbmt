@@ -13,8 +13,9 @@
  *    from the row verbatim, and when the OCR reading of the same row differs from
  *    the model reading, both observations are kept and the line is flagged.
  */
+import { quoteBlockingMessage } from "../fasteners/requirements";
 import type { ExtractedItem } from "../validation/extraction";
-import { cataloguedStudAnchor, normalizeFinishValue, type FastenerFinish } from "../fasteners/spec";
+import { statedAnchorDesignation, cataloguedStudAnchor, normalizeFinishValue, type FastenerFinish } from "../fasteners/spec";
 
 /** Qualified product types, longest first so "HEX NUT" beats "NUT". */
 const PRODUCT_TYPES = [
@@ -111,6 +112,7 @@ export function normalizedFinishIn(text: string | null | undefined): FastenerFin
 
 export function productTypeIn(text: string | null | undefined): Pick<ProductTypeObservation, "stated" | "ambiguous"> {
   if (!text) return { stated: null, ambiguous: false };
+  if (statedAnchorDesignation(text)) return { stated: "ANCHOR BOLT", ambiguous: false };
   if (cataloguedStudAnchor(text)) return { stated: "STUD ANCHOR BOLT", ambiguous: false };
   const upper = text.toUpperCase();
   for (const type of PRODUCT_TYPES) {
@@ -298,12 +300,18 @@ export function attachRowEvidence<T extends ExtractedItem>(
     const missing = new Set(item.missingFields ?? []);
     if (evidence.finish.disagreement) missing.add("Finish (confirm)");
     if (evidence.productType.ambiguous) missing.add("Product type");
+    let spec = item.fastenerSpec;
+    if (spec && evidence.productType.ambiguous) {
+      const provenance = { ...spec.provenance };
+      delete provenance.type;
+      spec = { ...spec, type: null, provenance };
+    }
     return {
       ...item,
       description,
-      fastenerSpec: item.fastenerSpec && evidence.productType.ambiguous
-        ? { ...item.fastenerSpec, type: null }
-        : item.fastenerSpec,
+      fastenerSpec: spec,
+      ...(spec && evidence.productType.ambiguous && "clarificationQuestion" in item
+        ? { clarificationQuestion: quoteBlockingMessage(spec) || null } : {}),
       missingFields: [...missing],
       sourceEvidence: evidence,
     };

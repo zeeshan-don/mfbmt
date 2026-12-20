@@ -133,7 +133,7 @@ const CATEGORY_ALIASES: Array<{ match: RegExp; category: IndustrialCategory }> =
   // Specific product families win over the generic "pipe"/"spares" words.
   { match: /\bgasket|\bspiral\s*wound|\bring\s*(?:joint|type)|\bsheet\s*gasket|\bmetal\s*jacketed/i, category: "Gaskets" },
   { match: /\binsulation\s*(?:kit|set|blanket|jacket)|\bcladding\s*kit/i, category: "Insulation Kits" },
-  { match: /\bservices?\b|\bmachining|\bhydro\s*test|\bhydrotest|\bplating|\bgalvaniz(?:ing|ed)?\b|\bptfe\s*coating\b|\bceramic\s*coating\b|\bcoating\s*service\b|\bpwht\b|\bpost\s*weld\s*heat\s*treatment\b|\bheat\s*treatment\b|\bimpact\s*test(?:ing)?\b|\btensile\s*test(?:ing)?\b|\bndt\b|\bnon[\s-]*destructive|\bpmi\b|\bpositive\s*material|\bpassivation|\bwelding\s*service/i, category: "Services" },
+  { match: /\bservices?\b|\bmachining|\bhydro\s*test|\bhydrotest|\bplating|\b(?:galvani[sz](?:ing|ation|e)|(?:to\s+be|shall\s+be|must\s+be)\s+galvani[sz]ed)\b|\bptfe\s*coating\b|\bceramic\s*coating\b|\bcoating\s*service\b|\bpwht\b|\bpost\s*weld\s*heat\s*treatment\b|\bheat\s*treatment\b|\bimpact\s*test(?:ing)?\b|\btensile\s*test(?:ing)?\b|\bndt\b|\bnon[\s-]*destructive|\bpmi\b|\bpositive\s*material|\bpassivation|\bwelding\s*service/i, category: "Services" },
   { match: /\bseal\s*kit|\bspare\s*part|\bbearings?\b|\bimpeller|\bmechanical\s*seal/i, category: "Industrial Spares" },
   // Instrumentation and control spares are products, even when the customer
   // only names the board, module or analyser family.
@@ -149,7 +149,7 @@ const CATEGORY_ALIASES: Array<{ match: RegExp; category: IndustrialCategory }> =
   { match: /\bspares?\b|\bspare parts?|\bbearings?\b|\bseals?\b/i, category: "Industrial Spares" },
 ];
 
-const SERVICE_WORK = /\b(machining|hydro\s*test|hydrotest|plating|galvaniz(?:ing|ed)?|ptfe\s*coating|ceramic\s*coating|coating\s*service|pwht|post\s*weld\s*heat\s*treatment|heat\s*treatment|impact\s*test(?:ing)?|tensile\s*test(?:ing)?|ndt|non[\s-]*destructive\s*testing|pmi|positive\s*material\s*identification|passivation|welding\s*service)\b/i;
+const SERVICE_WORK = /\b(machining|hydro\s*test|hydrotest|plating|(?:galvani[sz](?:ing|ation|e)|(?:to\s+be|shall\s+be|must\s+be)\s+galvani[sz]ed)|ptfe\s*coating|ceramic\s*coating|coating\s*service|pwht|post\s*weld\s*heat\s*treatment|heat\s*treatment|impact\s*test(?:ing)?|tensile\s*test(?:ing)?|ndt|non[\s-]*destructive\s*testing|pmi|positive\s*material\s*identification|passivation|welding\s*service)\b/i;
 
 export function isServiceDescription(description: string | null | undefined): boolean {
   return SERVICE_WORK.test(description ?? "");

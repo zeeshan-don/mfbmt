@@ -1,3 +1,4 @@
+import {anchorCapabilityMismatch} from "../sourcing/anchorCapability";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareValvePressureEvidence, valvePressureNeedsConfirmation } from "../sourcing/valvePressureEvidence";
 import { hasOfficialOutreachContact, normalizeOutreachEmail, supplierOutreachAddress, verifiedPageKey } from "./outreachShortlist";
@@ -439,6 +440,12 @@ async function discoverForLine(input: {
         return;
       }
     }
+    const anchorMismatch=anchorCapabilityMismatch(item.description,capabilityText,args.listingTitle);
+    if (anchorMismatch) {
+      evidenceOut.push({supplierId:supplier.id,supplierName:supplier.name,source,qualified:false,reason:anchorMismatch,
+        evidenceJson:{detail:args.detail,sourceUrl:args.sourceUrl??null,reviewLead:true}});
+      return;
+    }
     if (catalogue && !bodyCatalogueCapabilityMatches(catalogue, capabilityText)) {
       evidenceOut.push({ supplierId:supplier.id, supplierName:supplier.name, source, qualified:false,
         reason: "The supplier evidence does not show the exact manufacturer and part number stated by the buyer.",
@@ -828,7 +835,8 @@ async function discoverForLine(input: {
               hasPublicPhone: contacts.phones.length > 0,
               officialContactUrl,
             };
-            const mismatch = (catalogue && (!observedProductPage || !bodyCatalogueCapabilityMatches(catalogue, capability))
+            const mismatch = anchorCapabilityMismatch(item.description,observedProductPage ? capability : "",candidate.title) ??
+              (catalogue && (!observedProductPage || !bodyCatalogueCapabilityMatches(catalogue, capability))
               ? "Catalogue lead; verify the exact manufacturer and part number on the official product page first." : null) ??
               valveListingConflict(item, { title: candidate.title, url: sourceUrl }) ??
               conflictingFlangeEvidence(item.description, capability) ??
