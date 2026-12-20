@@ -2085,7 +2085,36 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     },
   });
 
-  if (!supplier) {
+  // Keep routine supplier mail as evidence rather than assigning it to the
+  // owner. This only changes notification delivery: a missing/ambiguous
+  // correlation or a missing price still cannot create a usable offer.
+  const routineReview = (!supplier || correlation.status !== "MATCHED" || !offerId) &&
+    matchedQuote?.kind !== "VERBAL_CONFIRMATION" && attachmentFailures.length === 0 &&
+    !counterofferEnqueueFailed && aiOutcome.status !== "FAILED";
+  const passiveReview = routineReview &&
+    (await db.sourcingPolicy.findUnique({
+      where: { organizationId }, select: { commercialWorkflow: true },
+    }))?.commercialWorkflow === "OWNER_APPROVAL";
+  if (passiveReview) {
+    // Retained is neither approved, verified nor dismissed. A concurrent
+    // explicit review/correction is never overwritten.
+    await db.supplierEmailReply.updateMany({
+      where: { id: reply.id, organizationId, reviewStatus: "PENDING" },
+      data: { reviewStatus: "RETAINED" },
+    });
+    await writeAudit({
+      action: "supplier_reply.retained_without_owner_task",
+      entityType: "SupplierEmailReply",
+      entityId: reply.id,
+      actorLabel: "system",
+      meta: {
+        reason: !supplier ? "unknown_sender" : correlation.status !== "MATCHED" ? "unlinked_reply" : "no_offer",
+        matchingStatus: correlation.status,
+        quoteId: correlation.quoteId,
+        offerId,
+      },
+    });
+  } else if (!supplier) {
     await notifyOwner({
       type: "SUPPLIER_REPLY_UNKNOWN",
       title: "A possible supplier price needs review",

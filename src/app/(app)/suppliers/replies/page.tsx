@@ -155,14 +155,47 @@ function AiStatusBadge({ status }: { status: string | null | undefined }) {
 export default async function SupplierRepliesPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; saved?: string }>;
+  searchParams: Promise<{ error?: string; saved?: string; view?: string }>;
 }) {
   const user = await requireOwner();
   const tz = user.organizationTimezone;
   const flags = await searchParams;
+  const policy = await db.sourcingPolicy.findUnique({
+    where: { organizationId: user.organizationId }, select: { commercialWorkflow: true },
+  });
+  if (policy?.commercialWorkflow === "OWNER_APPROVAL" && flags.view !== "tools") {
+    // This is a correspondence log, not a work queue. Include grouped/legacy
+    // replies and unmatched evidence; matching a message never verifies a price.
+    const timeline = await db.supplierEmailReply.findMany({
+      where: { organizationId: user.organizationId },
+      orderBy: [{ receivedAt: "desc" }, { id: "desc" }], take: 50,
+      select: { id: true, receivedAt: true, fromAddress: true, subject: true, matchingStatus: true },
+    });
+    const linked = timeline.filter((r) => r.matchingStatus === "MATCHED").length;
+    return (
+      <AgentWorkspace title="Supplier correspondence"
+        description="Recent supplier replies and their links to requests. No product review is required here."
+        icon={Inbox} metrics={[{ label: "Recent replies", value: timeline.length }, { label: "Linked", value: linked }]}
+        actions={<ButtonLink href="/suppliers/replies?view=tools">Optional correction tools</ButtonLink>}>
+        {flags.error ? <Notice tone="danger" title="Action could not be completed">{flags.error}</Notice> : null}
+        {flags.saved ? <Notice tone="ok">Supplier reply updated.</Notice> : null}
+        <AgentQueue id="supplier-correspondence-log" title="Latest 50 replies" count={timeline.length}>
+          {timeline.length === 0 ? <p className="p-4 text-sm text-muted">No replies received yet.</p> : (
+            <ul className="divide-y divide-line">{timeline.map((r) => (
+              <li key={r.id} className="px-4 py-3">
+                <p className="text-sm font-medium">{r.subject || "No subject"}</p>
+                <p className="text-xs text-muted">{r.fromAddress} · {formatDateTime(r.receivedAt, tz)}</p>
+                <Badge>{r.matchingStatus === "MATCHED" ? "Linked to request" : "Not linked"}</Badge>
+              </li>
+            ))}</ul>
+          )}
+        </AgentQueue>
+      </AgentWorkspace>
+    );
+  }
 
   const replies = await db.supplierEmailReply.findMany({
-    where: { reviewStatus: "PENDING" },
+    where: { reviewStatus: policy?.commercialWorkflow === "OWNER_APPROVAL" ? { in: ["PENDING", "RETAINED"] } : "PENDING" },
     orderBy: { receivedAt: "desc" },
     take: 50,
     include: {

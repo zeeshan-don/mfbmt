@@ -586,6 +586,54 @@ describe("AI-assisted supplier reply ingestion", () => {
     expect(await db.supplierEmailReply.count()).toBe(1);
   });
 
+  it("retains unmatched and unpriced multi-line replies without a product-review task in final-approval mode", async () => {
+    const { supplier, quote, enquiry } = await setupQuote();
+    const policy = await db.sourcingPolicy.create({ data: {
+      organizationId: enquiry.organizationId, commercialWorkflow: "OWNER_APPROVAL",
+    } });
+    try {
+      const unlinked = {
+        provider: "GMAIL" as const, externalMessageId: "quiet-" + randomUUID(),
+        from: "unknown-supplier@example.com", subject: "Our quotation",
+        body: "We offer gate valves. Unit price AED 45 per piece.",
+      };
+      const unknown = await ingestSupplierReply(unlinked);
+      expect(unknown.status).toBe("UNMATCHED");
+      expect(await db.supplierEmailReply.findUnique({ where: { id: unknown.replyId! } }))
+        .toMatchObject({ supplierId: null, supplierQuoteId: null, reviewStatus: "RETAINED" });
+      expect((await ingestSupplierReply(unlinked)).duplicate).toBe(true);
+
+      // One price without row binding may not be applied to either order line.
+      await db.supplierQuoteItem.create({ data: {
+        quoteId: quote.id, description: "Second valve", quantity: 4, unit: "pcs",
+      } });
+      const matched = await ingestSupplierReply({
+        provider: "GMAIL", externalMessageId: "quiet-" + randomUUID(),
+        from: supplier.email!, subject: "Re: [RFQ-ABCD1234]",
+        body: "Our best unit price is AED 12.50 per piece.",
+      });
+      expect(matched).toMatchObject({ status: "MATCHED", quoteId: quote.id, offerId: null });
+      expect(await db.supplierEmailReply.count({ where: { reviewStatus: "RETAINED" } })).toBe(2);
+      expect(await db.supplierEmailReply.count({ where: { reviewStatus: "PENDING" } })).toBe(0);
+      expect(await db.supplierOffer.count()).toBe(0);
+      expect(await db.approval.count()).toBe(0);
+      expect(await db.notification.count({ where: { type: { in: ["SUPPLIER_REPLY_UNKNOWN", "SUPPLIER_REPLY_REVIEW"] } } })).toBe(0);
+      expect(await db.auditLog.count({ where: { action: "supplier_reply.retained_without_owner_task" } })).toBe(2);
+      expect(await db.sourcingMessage.count()).toBe(0);
+
+      // Operational delivery failures remain observable and block further supplier contact.
+      await ingestSupplierReply({
+        provider: "GMAIL", externalMessageId: "bounce-" + randomUUID(),
+        from: "postmaster@example.com", subject: "Undeliverable",
+        body: "Delivery failed for: " + supplier.email,
+      });
+      expect(await db.supplier.findUnique({ where: { id: supplier.id } })).toMatchObject({ doNotContact: true });
+      expect(await db.notification.count({ where: { type: "SUPPLIER_BOUNCE" } })).toBeGreaterThan(0);
+    } finally {
+      await db.sourcingPolicy.delete({ where: { id: policy.id } });
+    }
+  });
+
   it("creates a review candidate from a short greeting plus a priced PDF", async () => {
     const pdf = await makeTextPdf([
       "Our offer",
