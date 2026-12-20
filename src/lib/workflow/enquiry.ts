@@ -1551,13 +1551,27 @@ export async function extractEnquiryById(
   // An intact unassigned companion image can stay explicitly pending without
   // turning into a product-edit job. Never use a possible demand document,
   // unread original, additional rows, or an unrelated packet error this way.
-  const requisitionProof=ownerProductAutomation && verifiedBody && flatBody.kind==="verified" &&
-    flatBody.table.id==="email-body:requisition:1" && !!flatBody.unresolvedContext &&
-    sourceMessage?.bodyRetained && sourceMatches && !archivedBodyTables.length && !authored?.hasHistoricalBody &&
-    !sourceIncomplete && !sourceHistoryHold ? provePassiveRequisitionBody(email.body) : null;
+  const currentBodyOnly=ownerProductAutomation && verifiedBody && sourceMessage?.bodyRetained &&
+    sourceMatches && !archivedBodyTables.length && !authored?.hasHistoricalBody && !sourceIncomplete && !sourceHistoryHold;
+  const requisitionProof=currentBodyOnly && flatBody.kind==="verified" &&
+    flatBody.table.id==="email-body:requisition:1" && !!flatBody.unresolvedContext
+    ? provePassiveRequisitionBody(email.body) : null;
+  // The underlying parser has a different proof for each of these whole
+  // authored schedules. Their unknown supplement gets no demand or pricing
+  // authority. Unheaded IDs and a configured set stay exactly as written.
+  const isolatedBodyLayout=currentBodyOnly && flatBody.kind==="verified" &&
+    (flatBody.table.id==="email-body:compact-numbered:1" && !flatBody.unresolvedContext ||
+     flatBody.table.id==="email-body:configured-set:1" && flatBody.unresolvedContext &&
+       flatBody.spans.length===1 && flatBody.table.header[3]==="Set specifications" ||
+     flatBody.table.id==="email-body:single-stock:1" && flatBody.unresolvedContext &&
+       flatBody.spans.length===1 && flatBody.table.header[1]==="Additional details")
+    ? flatBody : null;
+  const scopedBody=requisitionProof??isolatedBodyLayout;
+  const orderedContextNote=isolatedBodyLayout?.table.id==="email-body:configured-set:1" ? "Set specifications" as const
+    : isolatedBodyLayout?.table.id==="email-body:single-stock:1" ? "Additional details" as const : undefined;
   const attachment=enquiry.attachments[0], companion=documents[0];
   const companionRole=companion?.id && packet.decisions.find(d=>d.sourceDocumentId===companion.id);
-  const pendingRequisitionImage=requisitionProof && hasAttachments && enquiry.attachments.length===1 &&
+  const pendingBodyImage=scopedBody && hasAttachments && enquiry.attachments.length===1 &&
     documents.length===1 && packageResult?.documents.length===1 &&
     packageResult.documents[0].originalBytesVerified===true &&
     attachment && companion?.id===attachment.id && packageResult.documents[0].attachmentId===attachment.id &&
@@ -1565,9 +1579,12 @@ export async function extractEnquiryById(
     // A no-provider worker can decode the same original PNG without producing
     // a model payload. Conversely a real file cue in a name/subject must not
     // become quiet just because provider-disabled vision candidates are empty.
-    /^image[-_ ]?\d{1,6}\.png$/i.test(attachment.filename) &&
-    !/\b(?:attach(?:ed|ments?)|enclos(?:ed|ures?)|images?|photos?|screenshots?|scans?)\b/i.test(email.subject??"") &&
-    companion.kind==="image" && companion.format==="PNG" && companion.pageCount===1 &&
+    (requisitionProof ? /^image[-_ ]?\d{1,6}\.png$/i.test(attachment.filename)
+      : /^(?:image[-_ ]?\d{1,6}|\d{8,18}_\d{6,18})\.(?:png|jpe?g)$/i.test(attachment.filename)) &&
+    !/\b(?:attach(?:ed|ments?)|enclos(?:ed|ures?)|images?|photos?|pictures?|screenshots?|scans?|drawings?)\b/i.test(email.subject??"") &&
+    !/\b(?:attach(?:ed|ments?)|enclos(?:ed|ures?)|see (?:the )?(?:images?|photos?|pictures?|screenshots?|drawings?)|refer to (?:the )?(?:file|image|photo|drawing)|as (?:shown|listed) in (?:the )?(?:image|photo|scan|drawing))\b/i.test(email.body) &&
+    !email.body.toLowerCase().replace(/\[cid:[^\]\r\n]+\]/gi,"").includes(attachment.filename.toLowerCase()) &&
+    companion.kind==="image" && (companion.format==="PNG" || !requisitionProof && companion.format==="JPEG") && companion.pageCount===1 &&
     typeof companion.metadata?.width==="number" && Number.isSafeInteger(companion.metadata.width) && companion.metadata.width>0 &&
     typeof companion.metadata.height==="number" && Number.isSafeInteger(companion.metadata.height) && companion.metadata.height>0 &&
     companion.metadata.frameCount===1 && !companion.metadata.declaredMimeMismatch && !companion.metadata.extensionMismatch &&
@@ -1578,20 +1595,28 @@ export async function extractEnquiryById(
       ? {attachmentId:attachment.id,sha256:attachment.sha256,status:"ROLE_UNRESOLVED" as const,
          issue:companionRole.filename+": "+companionRole.rationale}
       : null;
-  const requisitionIssues=flatBody.kind==="verified" && flatBody.unresolvedContext
-    ? [flatBody.unresolvedContext,...(pendingRequisitionImage?[mixedBodyAttachmentReason,pendingRequisitionImage.issue]:[])] : [];
-  const retainedRequisitionNotes=!!(requisitionProof && (!hasAttachments || pendingRequisitionImage) &&
-    requisitionIssues.length===packet.issues.length && new Set(packet.issues).size===packet.issues.length &&
-    packet.issues.every(issue=>requisitionIssues.includes(issue)) && requisitionProof.spans.length===packet.rows.length &&
+  const scopedPassiveIssues=flatBody.kind==="verified"
+    ? [...(flatBody.unresolvedContext?[flatBody.unresolvedContext]:[]),
+      ...(pendingBodyImage?[mixedBodyAttachmentReason,pendingBodyImage.issue]:[])] : [];
+  const isOnlyScopedPassiveHold=scopedPassiveIssues.length===packet.issues.length &&
+    new Set(packet.issues).size===packet.issues.length && packet.issues.every(issue=>scopedPassiveIssues.includes(issue));
+  const retainedRequisitionNotes=!!(requisitionProof && (!hasAttachments || pendingBodyImage) && isOnlyScopedPassiveHold && requisitionProof.spans.length===packet.rows.length &&
     packet.rows.every((row,i)=>row.sourceDocumentId===sourceMessage?.id &&
       row.key===JSON.stringify([sourceMessage.id,"body-schedule",requisitionProof.spans[i].from,requisitionProof.spans[i].to]) &&
       row.otherFields?.["Technical appendix"]?.value===requisitionProof.table.rows[i]?.cells[6]));
-  const sourceOnlyInfo=sourcePackagingOnly || retainedIndexedNotes || retainedRequisitionNotes;
-  const passivelyPendingImage=retainedRequisitionNotes ? pendingRequisitionImage : null;
+  const retainedBodyWithPendingImage=!!(isolatedBodyLayout && pendingBodyImage && isOnlyScopedPassiveHold &&
+    isolatedBodyLayout.spans.length===packet.rows.length && packet.rows.every((row,i)=>
+      row.sourceDocumentId===sourceMessage?.id &&
+      row.key===JSON.stringify([sourceMessage.id,"body-schedule",isolatedBodyLayout.spans[i].from,isolatedBodyLayout.spans[i].to]) &&
+      (!orderedContextNote || row.otherFields?.[orderedContextNote]?.value===
+        isolatedBodyLayout.table.rows[i]?.cells[isolatedBodyLayout.table.header.indexOf(orderedContextNote)])));
+  const sourceOnlyInfo=sourcePackagingOnly || retainedIndexedNotes || retainedRequisitionNotes || retainedBodyWithPendingImage;
+  const passivelyPendingImage=retainedRequisitionNotes || retainedBodyWithPendingImage ? pendingBodyImage : null;
   const productRouting=quietConfirmedSet ? {version:1,enquiryId:enquiry.id,messageId:sourceMessage!.id,lineCount:1,status:"NEEDS_REVIEW"} : passiveProductRouting({
     enquiryId:enquiry.id,messageId:sourceMessage?.id,autonomous:ownerProductAutomation,
     knownBuyer:knownBodyCustomer,requiresReview,retainedIndexedNotes,retainedRequisitionNotes,
-    fullyRead:verifiedBody && flatBody.kind==="verified" && (!flatBody.unresolvedContext || retainedIndexedNotes || retainedRequisitionNotes) &&
+    ...(retainedBodyWithPendingImage && orderedContextNote?{orderedContextNote}:{}),
+    fullyRead:verifiedBody && flatBody.kind==="verified" && (!flatBody.unresolvedContext || retainedIndexedNotes || retainedRequisitionNotes || retainedBodyWithPendingImage) &&
       (!hasAttachments || !!passivelyPendingImage) &&
       sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" && enquiry.classification==="RFQ",
     independentHold:!!(sourceEmailFrom?.contradictory || sourceIncomplete || sourceHistoryHold || ambiguousEmailQuantity ||
@@ -1613,6 +1638,9 @@ export async function extractEnquiryById(
           scope:"body_only",rowCount:requisitionProof.spans.length,referenceSections:requisitionProof.referenceAppendix?.length,
           technicalSections:requisitionProof.technicalAppendix?.length,
           ...(passivelyPendingImage?{pendingAttachment:passivelyPendingImage}:{}),
+        }} : {}),
+        ...(productRouting && retainedBodyWithPendingImage && passivelyPendingImage ? {passiveBodyWithPendingAttachment:{
+          scope:"body_only",rowCount:items.length,layout:isolatedBodyLayout?.table.id,pendingAttachment:passivelyPendingImage,
         }} : {}),
       }, catalogEntries: [...catalogEntries.values()], argusProductRouting:productRouting }),
       customerName: enquiry.customerName ?? extraction.extraction.customerName ?? undefined,
