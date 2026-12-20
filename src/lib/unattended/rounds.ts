@@ -1,3 +1,4 @@
+import { currentPublicRfqCity, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
 import { createHash, randomUUID } from "node:crypto";
 import { mailboxSenderForRole } from "../email/mailboxes";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
@@ -495,11 +496,11 @@ export function buildRfqEmail(input: {
   supplierName: string;
   correlationToken: string;
   lines: BatchLineDraft[];
-  hasXlsx: boolean;
+  hasXlsx: boolean; publicDeliveryCity?: string|null;
 }): { subject: string; body: string; html: string } {
   const subject = `RFQ ${input.roundKey} — ${input.lines.length} line${input.lines.length === 1 ? "" : "s"} — [ARGUS-RFQ:${input.correlationToken}]`;
   const header = "Line | Reference | Product & specification | Qty | Unit | Quantity tiers requested";
-  const quoteBasis = "Please quote supply-only and give the collection point. Leave delivery charges open until the destination is confirmed.";
+  const quoteBasis = input.publicDeliveryCity ? `Delivery destination: ${input.publicDeliveryCity}. Please quote the delivered unit price and state express delivery lead time and cost separately.` : "Please quote supply-only and give the collection point. Leave delivery charges open until the destination is confirmed.";
   const offerFields = "For each line, please state the unit price and currency, available quantity, standard lead time, MOQ, pack size, offer validity, brand, any specification deviations, available certificates and warranty. If you cannot supply a line, please mark it declined.";
   const rows = input.lines.map(
     (line) =>
@@ -859,7 +860,10 @@ async function createBatchesForRound(
         },
       ];
     }
+    const oneEnquiry = plan.lines.every(l => l.allocations.every(a => a.enquiryId === primaryEnquiryId));
+    const destinationSource = oneEnquiry ? await db.enquiry.findFirst({where:{organizationId,id:primaryEnquiryId}, select:{deliveryLocation:true,...rfqCustomerTermSourceSelect}}) : null;
     const { subject, body, html } = buildRfqEmail({
+      publicDeliveryCity: destinationSource ? currentPublicRfqCity(destinationSource) : null,
       roundKey: round.roundKey,
       supplierName: plan.supplierName,
       correlationToken,

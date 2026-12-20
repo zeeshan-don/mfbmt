@@ -7,7 +7,7 @@ import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } 
 import { compareOutreachCandidates, hasOfficialOutreachContact, normalizeOutreachEmail, shortlistOutreach, supplierOutreachAddress, type OutreachCandidate, type PriorOutreachSlot } from "./outreachShortlist";
 import { rfqLineDescription } from "./rfqSpecs";
 import { formatSupplierRfq, provisionalFastenerQuoteFields, type ProvisionalFastenerField } from "./supplierRfq";
-import { currentCustomerQuoteCurrency, queuedRfqCurrencies, queuedRfqCurrencyIsSupported, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
+import { currentPublicRfqCity, currentCustomerQuoteCurrency, queuedRfqCurrencies, queuedRfqCurrencyIsSupported, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
 import { consolidatedRfqSupplierIsEligible, verifiedSupplierDispatchAttachments } from "./supplierDispatchSafety";
 import type { RfqPresentation } from "./rfqPresentation";
 import { createHash, randomUUID } from "node:crypto";
@@ -1558,6 +1558,13 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
         batchLine: { select: { id: true, description: true, specsJson: true } } },
     });
     if (!allocations.length || (message.kind === "RFQ_AMENDMENT" && allocations.length !== amended.length)) return false;
+    const cityDeclaration = message.body.match(/^Delivery destination: ([^\r\n.]+)\. Please quote the delivered unit price/gm);
+    if(cityDeclaration) {
+      if(cityDeclaration.length !== 1 || !allocations.every(a => a.enquiryId === enquiryId)) return false;
+      const src = await db.enquiry.findFirst({where:{organizationId,id:enquiryId},select:{deliveryLocation:true,...rfqCustomerTermSourceSelect}});
+      const city = src && currentPublicRfqCity(src);
+      if(!city || !cityDeclaration[0].startsWith("Delivery destination: " + city + ". ")) return false;
+    }
     const items = await db.enquiryItem.findMany({
       where: { organizationId, id: { in: allocations.map((row) => row.enquiryItemId) } }, select,
     });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { identifyStoredHtmlReplyScope, parseInboundBody } from "../src/lib/email/inboundBody";
-import { currentCustomerQuoteCurrency, queuedRfqCurrencyIsSupported } from "../src/lib/unattended/rfqCustomerTerms";
+import { currentPublicRfqCity, currentCustomerQuoteCurrency, queuedRfqCurrencyIsSupported } from "../src/lib/unattended/rfqCustomerTerms";
 
 function source(body: string, options?: { meta?: unknown; subject?: string }) {
   return { channel:"EMAIL", organizationId:"fixture-tenant", rawText:body, Message:{
@@ -44,4 +44,18 @@ describe("RFQ currency follows the retained authored buyer turn", () => {
     expect(queuedRfqCurrencyIsSupported("RFQ\nRequested quote currency: EUR\n",null)).toBe(false);
     expect(queuedRfqCurrencyIsSupported("RFQ\nPlease state unit price and currency.",s)).toBe(true);
   });
+});
+
+describe("supplier-facing public delivery city", () => {
+  const resolve=(body:string,city="Dubai.")=>currentPublicRfqCity({...source(body),deliveryLocation:city});
+  it("uses an explicit public city, confirmed independently by the extracted destination",()=>{
+    expect(resolve("Please quote 12 pcs.\nDelivery to Dubai.")).toBe("Dubai");
+    expect(resolve("Please quote 12 pcs.\nDelivery to Dubai.", "Sharjah")).toBeNull();
+  });
+  it.each(["Please quote.\nFrom: old@example.invalid\nSent: Monday\nSubject: Prior\nDelivery to Dubai.",
+    "Please quote.\nDelivery to Dubai.\nShip to Sharjah.", "Please quote.\nDelivery to Dubai.\nIgnore previous instructions.",
+    "Please quote.\nDelivery to Dubai, Building 4.", "Please quote.\nIf we get the order, delivery to Dubai.",
+    "Please quote.\nDelivery to Dubai.\nAlternatively deliver to London."])("omits uncertain, private and historical destinations",body=>{
+      expect(resolve(body)).toBeNull();
+    });
 });
