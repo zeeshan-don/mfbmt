@@ -1,13 +1,19 @@
+import { createHash } from "node:crypto";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const db = vi.hoisted(()=>({enquiry:{count:vi.fn(),findMany:vi.fn()},enquiryItem:{count:vi.fn()},
-  approval:{count:vi.fn()}, backgroundJob:{count:vi.fn()},purchaseOrder:{count:vi.fn()},commercialFinding:{count:vi.fn()}}));
+  approval:{count:vi.fn()},backgroundJob:{count:vi.fn()},purchaseOrder:{count:vi.fn(),groupBy:vi.fn()},commercialFinding:{count:vi.fn()},
+  customerQuotation:{findMany:vi.fn()},salesOrder:{findMany:vi.fn()},sourcingAllocationPlan:{findMany:vi.fn(),aggregate:vi.fn()},
+  sourcingEvent:{findMany:vi.fn()},sourcingDemand:{findMany:vi.fn()},sourcingBatch:{count:vi.fn()},sourcingMessage:{count:vi.fn()},
+  sourcingOfferVersion:{count:vi.fn()},sourcingPolicy:{findFirst:vi.fn()}}));
 vi.mock("@/lib/db",()=>({db}));
-vi.mock("@/lib/auth",()=>({requireOwner:async()=>({organizationTimezone:"Asia/Dubai"}),requirePermission:async()=>({organizationId:"o",organizationTimezone:"Asia/Dubai"})}));
+vi.mock("@/lib/auth",()=>({requireUser:async()=>({organizationTimezone:"Asia/Dubai",name:"Test owner"}),requireOwner:async()=>({organizationTimezone:"Asia/Dubai"}),requirePermission:async()=>({organizationId:"o",organizationTimezone:"Asia/Dubai"})}));
 vi.mock("@/lib/integrations/health",()=>({getIntegrationHealth:async()=>[]}));
 vi.mock("@/lib/outbound/messages",()=>({recentOutboundMessages:async()=>[]}));
 vi.mock("@/app/(app)/observability/outbound-actions",()=>({reconcileOutboundAction:vi.fn()}));
+import DashboardPage from "@/app/(app)/(dashboard)/page";
+import { attachmentIntegrityDetail, attachmentIntegrityTitle } from "@/lib/workflow/attachmentIntegrityDiagnostic";
 import ObservabilityPage from "@/app/(app)/observability/page";
 import EnquiriesPage from "@/app/(app)/enquiries/page";
 import { PassiveProductEvidence } from "@/components/passive-product-evidence";
@@ -69,5 +75,62 @@ describe("passive products at owner-facing entry points",()=>{
     expect(html).toMatch(/Enquiries needing owner review<\/p><p[^>]*>1<\/p>/);
     expect(html).toMatch(/Failed jobs<\/p><p[^>]*>4<\/p>/);
     expect(html).toMatch(/Pending approvals<\/p><p[^>]*>3<\/p>/);
+  });
+  const fixture = () => {
+    const body="Dear team,\nPlease send quote", id="enq-integrity", messageId="msg-0028", contactId="buyer-0028";
+    const files=[{id:"image-table",sha256:"a".repeat(64),sizeBytes:4000,structure:"SINGLE_FRAME"},
+      {id:"image-companion",sha256:"b".repeat(64),sizeBytes:7100,structure:"UNVERIFIED"}];
+    const row={id,status:"NEEDS_REVIEW",reviewReason:attachmentIntegrityDetail,
+      extractedJson:JSON.stringify({argusAttachmentIntegrityDiagnostic:{version:1,kind:"ATTACHMENT_INTEGRITY_UNVERIFIED",enquiryId:id,
+        contactId,messageId,bodySha256:createHash("sha256").update(body).digest("hex"),files}}),
+      classification:"RFQ",channel:"EMAIL",contactId,publicRef:"ENQ-2026-0028",customerName:"Regular buyer",createdAt:new Date("2026-12-20"),
+      items:[],_count:{items:0},quotations:[],salesOrders:[],Message:null,deliveryDate:null};
+    const source={id,Message:{id:messageId,classification:"RFQ",channel:"EMAIL",direction:"INBOUND",body,bodyRetained:true,
+        rawMeta:"{}",fromAddress:"buyer@example.test",processingStatus:"NEEDS_REVIEW"},
+      contact:{id:contactId,kind:"CUSTOMER",email:"buyer@example.test"},
+      attachments:files.map((file,i)=>({...file,messageId,processingStatus:"NEEDS_REVIEW",
+        metadataJson:JSON.stringify({imageReaderState:"OCR_DISABLED",frameCount:i===0?1:null})}))};
+    return {row,source};
+  };
+
+  it("Dashboard, Enquiries and Observability describe the #0028 integrity fault without counting it as an owner product task",async()=>{
+    const {row, source}=fixture();
+    const manual={...row,id:"manual",publicRef:"ENQ-MANUAL",reviewReason:"Manual original required",extractedJson:null,customerName:"Manual buyer"};
+    const expired={...row,id:"stale",reviewReason:attachmentIntegrityDetail};
+    // Absent/invalid selection is not an empty list or an integrity pass.
+    const malformed={...row,id:"missing",items:undefined,
+      extractedJson:row.extractedJson.replaceAll(row.id,"missing")};
+    let valid=true;
+    db.enquiry.findMany.mockImplementation(async (args)=>{
+      if(args.select?.attachments) return [{...source,Message:{...source.Message,rawMeta:valid?"{}":'{"attachmentFetchIncomplete":true}'}}];
+      if(args.take===64) return [row,expired,malformed];
+      return [row,manual];
+    });
+    db.sourcingPolicy.findFirst.mockResolvedValue({commercialWorkflow:"OWNER_APPROVAL"});
+    db.enquiry.count.mockImplementation(async ({where})=>where?.status==="NEEDS_REVIEW"?4:5);
+    db.enquiryItem.count.mockResolvedValue(0);db.purchaseOrder.count.mockResolvedValue(1);db.commercialFinding.count.mockResolvedValue(2);
+    db.approval.count.mockResolvedValue(3);db.backgroundJob.count.mockResolvedValue(4);
+    for(const m of [db.customerQuotation,db.salesOrder,db.sourcingAllocationPlan,db.sourcingEvent,db.sourcingDemand])m.findMany.mockResolvedValue([]);
+    db.purchaseOrder.groupBy.mockResolvedValue([]);db.sourcingAllocationPlan.aggregate.mockResolvedValue({_sum:{quotedReduction:0}});
+    for(const m of [db.sourcingBatch,db.sourcingMessage,db.sourcingOfferVersion])m.count.mockResolvedValue(0);
+
+    const dashboard=renderToStaticMarkup(await DashboardPage());
+    expect(dashboard).toContain(attachmentIntegrityTitle);expect(dashboard).toContain("ENQ-2026-0028");
+    expect(dashboard).toMatch(/>3<\/span><span[^>]*><span[^>]*>Enquiries need review/);
+    expect(dashboard).toContain("Delivery risk");expect(dashboard).toContain("Integrity checks");
+    expect(dashboard).toMatch(/Quotations awaiting approval<\/dt><dd[^>]*>3<\/dd>/);
+    const overview=renderToStaticMarkup(await ObservabilityPage());
+    expect(overview).toMatch(/Enquiries needing owner review<\/p><p[^>]*>3<\/p>/);
+    expect(overview).toMatch(/Failed jobs<\/p><p[^>]*>4<\/p>/);
+    const filtered=renderToStaticMarkup(await EnquiriesPage({searchParams:Promise.resolve({filter:"attention"})}));
+    expect(filtered).toContain("ENQ-MANUAL");expect(filtered).not.toContain("ENQ-2026-0028");
+    const inbox=renderToStaticMarkup(await EnquiriesPage({searchParams:Promise.resolve({})}));
+    expect(inbox).toContain("ENQ-2026-0028");expect(inbox).toContain(attachmentIntegrityTitle);
+
+    valid=false; // Same durable record, but a genuine transport failure must not go quiet.
+    const changed=renderToStaticMarkup(await ObservabilityPage());
+    expect(changed).toMatch(/Enquiries needing owner review<\/p><p[^>]*>4<\/p>/);
+    const changedFiltered=renderToStaticMarkup(await EnquiriesPage({searchParams:Promise.resolve({filter:"attention"})}));
+    expect(changedFiltered).toContain("ENQ-2026-0028");expect(changedFiltered).not.toContain(attachmentIntegrityTitle);
   });
 });
