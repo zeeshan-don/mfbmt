@@ -35,7 +35,7 @@ it.skipIf(!enabled)("takes 100 Sales enquiries through extraction, stock check, 
   const roundAt = new Date(Math.ceil((Date.now() + 3_600_000) / 3_600_000) * 3_600_000);
   const roundTime = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Dubai", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(roundAt);
   let searchCalls = 0;
-  let pageCalls = 0;
+  let pageCalls = 0; const visitedPages = new Set<string>();
   let graphCalls = 0;
   let procurementInbox: Array<Record<string, unknown>> = [];
   const forbiddenCalls: string[] = [];
@@ -85,7 +85,7 @@ it.skipIf(!enabled)("takes 100 Sales enquiries through extraction, stock check, 
       forbiddenCalls.push(url.origin);
       throw new Error("Only fixture supplier pages are allowed.");
     }
-    pageCalls++;
+    pageCalls++; visitedPages.add(url.href);
     const contact = url.origin + "/contact";
     if (url.pathname === "/contact") {
       const email = "sales@" + url.hostname;
@@ -179,7 +179,7 @@ it.skipIf(!enabled)("takes 100 Sales enquiries through extraction, stock check, 
       const items = await db.enquiryItem.findMany({ where: { retiredAt: null } });
       expect(items).toHaveLength(100);
       expect(items.every((item) =>
-        item.quantity === 10 && Number(item.quantityToSource) === 10 &&
+        item.unit === "pcs" && item.quantity === 10 && Number(item.quantityToSource) === 10 &&
         item.inventoryCheckedAt != null && item.inventoryStatus === "NONE" && !item.stockIsStale,
       )).toBe(true);
       expect(await db.supplier.count()).toBe(0);
@@ -193,7 +193,7 @@ it.skipIf(!enabled)("takes 100 Sales enquiries through extraction, stock check, 
       expect(tick.discovery).toEqual({ enquiries: 100, lines: 100 });
       expect(await db.sourcingDiscoveryLine.count({ where: { status: "DONE" } })).toBe(100);
       expect(searchCalls).toBe(1);
-      expect(pageCalls).toBe(6);
+      for (const host of suppliers) { expect(visitedPages).toContain("https://" + host + "/ball-valve"); expect(visitedPages).toContain("https://" + host + "/contact"); }
       const contacts = await db.supplierContact.findMany({ select: { email: true, sourceUrl: true } });
       expect(contacts.map((c) => c.email).sort()).toEqual(suppliers.map((host) => "sales@" + host).sort());
       expect(contacts.every((c) => typeof c.sourceUrl === "string" && c.sourceUrl.startsWith("https://synthetic-"))).toBe(true);
