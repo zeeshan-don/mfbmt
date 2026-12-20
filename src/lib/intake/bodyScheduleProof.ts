@@ -1,3 +1,4 @@
+import { singleStockRow } from "./singleStockRow";
 import type { ExtractedTable } from "./documents-core";
 import { procurementQuantity, procurementUnit } from "../catalog/procurementUnits";
 
@@ -39,6 +40,7 @@ export function verifyBodySchedule(body:string): Result {
       ? [{i,count:4,kind:"inline" as const}] : [] as Array<{i:number;count:number;kind:"inline"|"separate"}>);
   const columnLabel=(s:string) => descHeader.test(s) || qtyHeader.test(s) || uomHeader.test(s) || makerHeader.test(s) || partHeader.test(s) || /^(?:sku|s[. /]?no|item(?: code| no| number)?|description of goods|details?|product|material|location|site|remarks?)$/.test(s);
   if (!layouts.length) {
+    const stock=singleStockRow(body); if(stock) return stock;
     const full=checkColumnSchedule(body);
     if(full.kind!=="absent")return full;
     const headerWithQty=h.some((v,i)=>qtyHeader.test(v) && h.slice(Math.max(0,i-4),i+5).filter(columnLabel).length>=3);
