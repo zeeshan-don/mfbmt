@@ -16,6 +16,7 @@ import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { applyInventoryCheck } from "../inventory/check";
 import { buyerSpecificationGap } from "../workflow/buyerSpecificationGap";
+import { findBuyerWordingResearch } from "./buyerWordingResearch";
 import { requisitionGasketDiscoveryHeld, requisitionGasketHandoffHold } from "../intake/requisitionGasketHold";
 import { inventoryCoverage } from "../inventory/coverage";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
@@ -269,7 +270,7 @@ export type DiscoveredLine = {
   enquiryItemId: string;
   lineNo: number;
   description: string;
-  action: "NONE" | "DISCOVER" | "HARD_CAP" | "CLARIFY";
+  action: "NONE" | "DISCOVER" | "HARD_CAP" | "CLARIFY" | "RESEARCH_ONLY";
   reason?: string;
   qualified: QualifiedCandidate[];
   evidenceCount: number;
@@ -1190,6 +1191,21 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       item.quantity <= 0 ||
       item.reviewStatus === "NEEDS_CLARIFICATION" ||
       readinessMissing.some((field) => /^(?:product identity|product type|quantity|unit)$/i.test(field));
+    if (buyerGap?.kind==="shellac-container" && !visualHold && !gasketHold && item.reviewStatus!=="REJECTED") {
+      const research=await findBuyerWordingResearch(enquiry,item,excludedIdentifiers,now);
+      if (research) {
+        const reason=research.leads.length
+          ? "Workspace supplier leads use the buyer’s wording. Variant, stock and exact offer remain unverified; no RFQ is queued."
+          : "No matching workspace supplier leads for the original wording. Exact match and supplier outreach remain unverified.";
+        await db.sourcingDiscoveryLine.update({
+          where:{enquiryId_enquiryItemId:{enquiryId,enquiryItemId:item.id}},
+          data:{status:"SKIPPED",resultJson:stringifyJson({action:"RESEARCH_ONLY",reason,research,qualified:[]}),completedAt:now},
+        });
+        results.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,action:"RESEARCH_ONLY",reason,
+          qualified:[],evidenceCount:research.leads.length});
+        continue;
+      }
+    }
     if (needsClarification) {
       const reason = gasketHold ? requisitionGasketHandoffHold
         : buyerGap ? "Wait for buyer clarification on the item or order basis. Do not source this row yet."

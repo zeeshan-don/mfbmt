@@ -32,7 +32,7 @@ function fixture() {
   const enquiry={
     id:"sample-enquiry",organizationId,publicRef:"SYNTH-001",channel:"EMAIL",status:"NEEDS_REVIEW",
     classification:"RFQ",classificationConfidence:.95,customerEmail:buyerEmail,archivedAt:null,isDemo:false,
-    responseDeadline:null,extractedJson:JSON.stringify({procurement:{
+    responseDeadline:null,rawText:fixtureBody,extractedJson:JSON.stringify({procurement:{
       bodyVerification:{method:"original_body_cells",scope:"source_body_rows_only",completeBody:true},
       issues:[],verification:[],
     }}),
@@ -58,13 +58,13 @@ afterEach(()=>{
   resetRecordedTransportMessages();
 });
 
-it("creates one draft for four original ambiguous rows, with no assumed size, product or order unit",()=>{
+it("keeps identity and order-basis questions but researches confirmed current catalogue wording first",()=>{
   const x=fixture(), draft=buildBuyerClarificationDraft(x);
   expect(draft).toMatchObject({addressable:true,recipient:buyerEmail,subject:"Details needed for SYNTH-001"});
-  expect(draft?.questions.map(q=>q.lineNo)).toEqual([1,2,3,4]);
+  expect(draft?.questions.map(q=>q.lineNo)).toEqual([1,2,4]);
   expect(draft?.body).toContain("Line 1 (6 mm Unifix)");
   expect(draft?.body).toContain("Line 2 (Unifix M8)");
-  expect(draft?.body).toContain("shellac supplied in a bottle, or an empty bottle");
+  expect(draft?.body).not.toMatch(/shellac|bottle/i);
   expect(draft?.body).toContain("total order weight or how much each sack must hold");
   expect(draft?.body).not.toContain("ball valve");
   expect(draft?.body).not.toMatch(/AED|lead time|stock|price|5 kg|500 ml/i);
