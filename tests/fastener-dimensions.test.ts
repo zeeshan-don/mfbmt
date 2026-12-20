@@ -15,6 +15,49 @@ function spec(description: string, extra: Partial<Parameters<typeof parseFastene
  * length and the length must never be read as a diameter or a quantity.
  */
 describe("context-aware fastener dimensions", () => {
+
+  it.each([
+    ["Hex Bolt M16X40-1N+2W", 40],
+    ["Hex Bolt M18X45 - 3 N + 4 W", 45],
+    ["Hex Bolt M18X45-12N+24W", 45],
+    ["Hex Bolt M8x3-1N+2W", 3],
+    ["Hex Bolt M8x3x1N+2W", 3],
+    ["Hex Bolt M8x3-1 nut + 2 washers", 3],
+    ["Hex Bolt M18x45; previous quote M18x2x40", 45],
+    ["Hex Bolt M18x45; alternate M18x2x40", 45],
+    ["Hex Bolt M18x45; ref. pitch: 2.5 mm", 45],
+    ["Hex Bolt M18x45; for the nut pitch: 2.5 mm", 45],
+  ])("does not borrow pitch from a kit count or another metric occurrence: %s", (description, lengthMm) => {
+    const parsed = spec(description);
+    expect(parsed).toMatchObject({ lengthMm, pitchMm: null });
+    expect(parsed.provenance?.pitchMm?.originalValue ?? null).toBeNull();
+    expect(parsed.threadSeries).not.toBe("METRIC_FINE");
+  });
+
+  it.each([
+    ["Hex Bolt M16x2x40-1N+2W", 2, 40],
+    ["Hex Bolt M16×1.5×40.", 1.5, 40],
+    ["Hex Bolt M16-2-40 mm", 2, 40],
+    ["Hex Bolt M42x4.5x100", 4.5, 100],
+    ["Hex Bolt M16X40-1N+2W; thread pitch: 2 mm", 2, 40],
+    ["Hex Bolt M16X40-1N+2W; pitch 2.5 mm", 2.5, 40],
+    ["Threaded rod M20 x 2.5 x 2 MTR LONG", 2.5, 2000],
+  ])("preserves a separately stated pitch and length: %s", (description, pitchMm, lengthMm) => {
+    expect(spec(description)).toMatchObject({ lengthMm, pitchMm });
+  });
+
+  it.each([
+    "Hex Bolt M8 x 3 x 1ABC123",
+    "Hex Bolt M16x1,5x40",
+    "Hex Bolt M16x2x40/50",
+  ])("does not infer pitch from an incomplete numeric token: %s", (description) => {
+    expect(spec(description).pitchMm).toBeNull();
+  });
+
+  it("does not borrow dimensions from a later tuple after a bare primary nominal size", () => {
+    expect(spec("Hex Bolt M16; alternative M16x2x40")).toMatchObject({ diameter: "M16", pitchMm: null, lengthMm: null });
+  });
+
   it("reads the standalone millimetre length in the reported WhatsApp enquiry", () => {
     const parsed = spec("Hex Bolt M8 30 mm Zinc plated");
     expect(parsed.type).toBe("HEX_BOLT");

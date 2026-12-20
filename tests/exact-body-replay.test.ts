@@ -18,13 +18,13 @@ const body = [
 ].join("\n");
 afterEach(() => vi.unstubAllEnvs());
 
-async function workerFixture() {
+async function workerFixture(sourceBody = body) {
   const suffix = randomUUID();
   const policy = await db.sourcingPolicy.findFirst();
   if (!policy) await db.sourcingPolicy.create({ data: { organizationId: org, pausedAt: new Date(), outreachEnabled: true } });
   else await db.sourcingPolicy.update({ where: { id: policy.id }, data: { pausedAt: new Date() } });
   const { messageId } = await ingestInboundMessage({ channel: "EMAIL", externalMessageId: suffix,
-    from: suffix + "@example.invalid", subject: "Request for quotation", body });
+    from: suffix + "@example.invalid", subject: "Request for quotation", body: sourceBody });
   expect((await runNextJob("fixture", { organizationId: org, types: ["INGEST_MESSAGE"] })).outcome).toBe("completed");
   expect((await runNextJob("fixture", { organizationId: org, types: ["EXTRACT_ENQUIRY"] })).outcome).toBe("completed");
   expect((await runNextJob("fixture", { organizationId: org, types: ["CHECK_INVENTORY_BATCH"] })).outcome).toBe("completed");
@@ -54,6 +54,50 @@ async function preview(f: Fixture) {
 }
 
 describe("explicit exact stored body re-read after the real inbox worker", () => {
+
+  it("clears a stale assembly pitch in every persisted form and keeps a stated sibling pitch", async () => {
+    const f = await workerFixture([
+      "Please quote the following items.",
+      "Number Description Unit of Measure Quantity ExternalNote",
+      "1 HEX BOLT M16X40-1N+2W ASTM A325 set 12 ;Item text:",
+      "Bolt: ASTM A325-8.8, Nut: A563, Washer: F436.",
+      "2 HEX BOLT M20X65 ASTM A325 thread pitch: 2.5 mm each 13 ;Item text: Keep labels.",
+      "Thanks",
+    ].join("\n"));
+    expect(f.rows.map(row => [row.lengthMm, row.pitchMm])).toEqual([[40, null], [65, 2.5]]);
+    const old = JSON.parse(f.rows[0].extractedJson!);
+    const oldSpec = JSON.parse(f.rows[0].fastenerSpecJson!);
+    const goodPitch = JSON.parse(f.rows[1].fastenerSpecJson!).provenance.pitchMm;
+    const bogus = { ...oldSpec, pitchMm: 40, threadSeries: "METRIC_FINE",
+      provenance: { ...oldSpec.provenance, pitchMm: { ...goodPitch, originalValue: "40" } } };
+    await db.enquiryItem.update({ where: { id: f.rows[0].id }, data: {
+      pitchMm: 40, threadSeries: "METRIC_FINE", fastenerSpecJson: JSON.stringify(bogus),
+      extractedJson: JSON.stringify({ ...old, fastenerSpec: bogus }),
+    } });
+
+    arm(f);
+    const exactOwnerReplay = await preview(f);
+    const before = await counters();
+    expect(await extractEnquiryById(f.enquiryId, { exactOwnerReplay }))
+      .toEqual({ items: 2, requiresReview: true });
+    const saved = await db.enquiryItem.findMany({ where: { enquiryId: f.enquiryId }, orderBy: { lineNo: "asc" } });
+    expect(saved.map(row => [row.id, row.sourceKey, row.quantity, row.unit, row.inventoryStatus, row.retiredAt]))
+      .toEqual(f.rows.map(row => [row.id, row.sourceKey, row.quantity, row.unit, row.inventoryStatus, row.retiredAt]));
+    expect(saved.map(row => [row.lengthMm, row.pitchMm])).toEqual([[40, null], [65, 2.5]]);
+    const newBody = JSON.parse(saved[0].extractedJson!);
+    for (const savedSpec of [JSON.parse(saved[0].fastenerSpecJson!), newBody.fastenerSpec]) {
+      expect(savedSpec).toMatchObject({ lengthMm: 40, pitchMm: null });
+      expect(savedSpec.provenance?.pitchMm?.originalValue ?? null).toBeNull();
+      expect(savedSpec.threadSeries).not.toBe("METRIC_FINE");
+    }
+    expect(newBody.rowReview.flags).toContain("structural_fastener_assembly_verification");
+    expect(JSON.parse(saved[1].fastenerSpecJson!).pitchMm).toBe(2.5);
+    expect(JSON.parse(saved[1].extractedJson!).fastenerSpec.pitchMm).toBe(2.5);
+    expect(await counters()).toEqual(before);
+    expect(await db.auditLog.count({ where: { action: EXACT_BODY_REPLAY_ACTION, entityId: f.enquiryId } })).toBe(1);
+    await expect(extractEnquiryById(f.enquiryId, { exactOwnerReplay })).rejects.toThrow(/not armed|already used/i);
+  });
+
   it("refreshes the two old machine rows in place, consumes once, and creates no follow-up records", async () => {
     const f = await workerFixture();
     const old = JSON.parse(f.rows[0].extractedJson!);
