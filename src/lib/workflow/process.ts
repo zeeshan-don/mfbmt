@@ -1,5 +1,6 @@
 import { governApplicationFailure, InvalidJobPayloadError, type ApplicationFailure } from "./applicationGovernor";
 import { db } from "../db";
+import { beginEmailExtraction, settleEmailExtraction } from "./emailExtractionStatus";
 import { parseJson } from "../json";
 import { claimJob, completeJob, failJob, heartbeatJob, releaseExpiredJobs, LEASE_MS, type JobScope } from "./jobs";
 import { processInboundMessage, extractEnquiryById, checkEnquiryInventory } from "./enquiry";
@@ -93,7 +94,7 @@ async function runCounterofferFollowup(payload: Record<string, string>): Promise
   return { ok: true, message: "Counteroffer follow-up processed." };
 }
 
-export async function processJob(jobId: string, _workerId: string): Promise<{ ok: boolean; message: string; failure?: ApplicationFailure }> {
+export async function processJob(jobId: string, workerId: string): Promise<{ ok: boolean; message: string; failure?: ApplicationFailure }> {
   const job = await db.backgroundJob.findUnique({ where: { id: jobId } });
   if (!job) return { ok: false, message: "Job not found" };
   const payload = parseJson<Record<string, string>>(job.payloadJson, {});
@@ -120,7 +121,14 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
     }
     case JOB_TYPES.EXTRACT_ENQUIRY: {
       if (!payload.enquiryId) throw new InvalidJobPayloadError("Missing enquiryId");
-      const result = await extractEnquiryById(payload.enquiryId, { forceDocumentProcessing: String(payload.forceDocumentProcessing) === "true" });
+      const fence = job.status === "PROCESSING" && job.lockedBy === workerId
+        ? await beginEmailExtraction({ jobId: job.id, organizationId: job.organizationId,
+          enquiryId: payload.enquiryId, workerId, attempt: job.attempts })
+        : null;
+      const result = await extractEnquiryById(payload.enquiryId, {
+        forceDocumentProcessing: String(payload.forceDocumentProcessing) === "true",
+        onTerminalEmailExtraction: fence ? requiresReview => settleEmailExtraction(fence, requiresReview) : undefined,
+      });
       return {
         ok: true,
         message: `${result.items} product line${result.items === 1 ? "" : "s"} extracted${

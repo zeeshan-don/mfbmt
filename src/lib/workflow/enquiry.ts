@@ -638,7 +638,11 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
 /** Reads attachments, extracts line items, checks stock and queues sourcing. */
 export async function extractEnquiryById(
   enquiryId: string,
-  options: { forceDocumentProcessing?: boolean; skipAutoSourcing?: boolean } = {},
+  options: {
+    forceDocumentProcessing?: boolean;
+    skipAutoSourcing?: boolean;
+    onTerminalEmailExtraction?: (requiresReview: boolean) => Promise<void>;
+  } = {},
 ): Promise<{ items: number; requiresReview: boolean }> {
   const { hasUnattendedPolicy } = await import("../unattended/policy");
   const unattendedMode = await hasUnattendedPolicy().catch(() => false);
@@ -658,6 +662,7 @@ export async function extractEnquiryById(
       where: { id: enquiry.id, status: { in: ["NEW", "EXTRACTING", "NEEDS_REVIEW", "READY"] } },
       data: { status:"NEEDS_REVIEW",requiresReview:true,reviewReason:ambiguousAuthoredInlineReason },
     });
+    await options.onTerminalEmailExtraction?.(true);
     return { items:0,requiresReview:true };
   }
   if (updateEnquiryStatus) await db.enquiry.updateMany({
@@ -1596,6 +1601,8 @@ export async function extractEnquiryById(
       await writeAudit({ action: "whatsapp.price_reply_draft_failed", entityType: "Enquiry", entityId: enquiry.id, actorLabel: "system" });
     });
   }
+  // A transient fallback may schedule another extraction and is not a terminal mail read.
+  if (!isTransientAiFailure) await options.onTerminalEmailExtraction?.(requiresReview);
   return { items: items.length, requiresReview };
 }
 
