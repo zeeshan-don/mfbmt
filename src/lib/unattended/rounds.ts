@@ -1,3 +1,4 @@
+import { readBodyCatalogueIdentity } from "../sourcing/bodyCatalogueIdentity";
 import { currentPublicRfqCity, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
 import { createHash, randomUUID } from "node:crypto";
 import { mailboxSenderForRole } from "../email/mailboxes";
@@ -364,6 +365,7 @@ async function upsertDemandsForRound(round: {
           standard: item.standard,
           unit: item.unit,
           industrialSpecJson: item.industrialSpecJson,
+          verifiedBodyCatalogueIdentity: readBodyCatalogueIdentity(item, enquiry.extractedJson),
           fastenerSpecJson: item.fastenerSpecJson,
         },
         {

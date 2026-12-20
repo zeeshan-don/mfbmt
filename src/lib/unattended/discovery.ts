@@ -6,6 +6,7 @@ import { missingPublicCapability } from "./publicCapability";
 import { extractListingSize, extractSpecsFromText } from "../sourcing/extract";
 import { sizeToMm } from "../catalog/normalize";
 import { isValveDescription } from "../catalog/valveIntake";
+import { readBodyCatalogueIdentity, bodyCatalogueCapabilityMatches, bodyCatalogueSearchQueries } from "../sourcing/bodyCatalogueIdentity";
 import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, valveDesignCodes, compareA352GradeEvidence, a333Grade, a333GradeEvidence, a333PipeNominalSizeMatches, a350Grade, a350GradeEvidence, a351CastGrade, a351CastGradeEvidence, gateValveNominalSizeMatches, jsFlangeModifierNeedsConfirmation, flangeNominalSizeEvidence, normalizeA352Grade, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { db } from "../db";
 import { getTenantId } from "../tenant";
@@ -316,7 +317,7 @@ function searchCacheCandidates(payloadJson: string): Array<{
 }
 
 async function discoverForLine(input: {
-  enquiry: { id: string; publicRef: string; deliveryLocation: string | null; deliveryDate: Date | null };
+  enquiry: { id: string; publicRef: string; deliveryLocation: string | null; deliveryDate: Date | null; extractedJson?: string | null };
   item: {
     id: string;
     lineNo: number;
@@ -342,6 +343,7 @@ async function discoverForLine(input: {
     fastenerSpecJson: string | null;
     industrialSpecJson: string | null;
     extractedJson: string | null;
+    sourceRef?: string | null;
   };
   policy: SourcingPolicyRecord;
   now: Date;
@@ -358,6 +360,7 @@ async function discoverForLine(input: {
   }>;
 }): Promise<{ qualified: QualifiedCandidate[]; evidence: Array<Record<string, unknown>> }> {
   const { item, now, policy, excludedIdentifiers } = input;
+  const catalogue = readBodyCatalogueIdentity(item, input.enquiry.extractedJson);
   const evidenceOut: Array<Record<string, unknown>> = [];
   const extracted = parseJson<{ secondarySize?: unknown; otherSpecs?: { secondarySize?: unknown } }>(item.extractedJson ?? "{}", {});
   const persistedIndustrial = parseIndustrialSpecJsonSafe(item.industrialSpecJson);
@@ -435,6 +438,12 @@ async function discoverForLine(input: {
         });
         return;
       }
+    }
+    if (catalogue && !bodyCatalogueCapabilityMatches(catalogue, capabilityText)) {
+      evidenceOut.push({ supplierId:supplier.id, supplierName:supplier.name, source, qualified:false,
+        reason: "The supplier evidence does not show the exact manufacturer and part number stated by the buyer.",
+        evidenceJson: { detail:args.detail, sourceUrl:args.sourceUrl??null, reviewLead:true } });
+      return;
     }
     const relevance = descriptionMatches(item.description, capabilityText);
     if (relevance < 0.55) {
@@ -669,12 +678,14 @@ async function discoverForLine(input: {
     freshConfig.allowFreshSearch !== false &&
     bySupplier.size < competitionTarget &&
     ![...bySupplier.values()].some(candidate => candidate.sources.includes("SEARCH")) &&
-    webSearchAdapter.available();
+    (!catalogue || catalogue.makers.length > 0) && webSearchAdapter.available();
 
   if (freshAllowed) {
     try {
       const country = freshConfig.country ?? "AE";
-      const queries = buildUnattendedSearchQueries({
+      const queries = catalogue
+        ? bodyCatalogueSearchQueries(catalogue, country === "AE" ? "UAE" : country, maxSearchQueries)
+        : buildUnattendedSearchQueries({
         ...item,
         size: primarySize,
         secondarySize,
@@ -817,7 +828,9 @@ async function discoverForLine(input: {
               hasPublicPhone: contacts.phones.length > 0,
               officialContactUrl,
             };
-            const mismatch = valveListingConflict(item, { title: candidate.title, url: sourceUrl }) ??
+            const mismatch = (catalogue && (!observedProductPage || !bodyCatalogueCapabilityMatches(catalogue, capability))
+              ? "Catalogue lead; verify the exact manufacturer and part number on the official product page first." : null) ??
+              valveListingConflict(item, { title: candidate.title, url: sourceUrl }) ??
               conflictingFlangeEvidence(item.description, capability) ??
               (familyMatch === "MISMATCH" ? "Offered fitting type conflicts with the request." :
                 dimensionMatch === "MISMATCH" ? "Offered run and branch size do not match the request." : null) ??
@@ -1247,6 +1260,7 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
         publicRef: enquiry.publicRef,
         deliveryLocation: enquiry.deliveryLocation,
         deliveryDate: enquiry.deliveryDate,
+        extractedJson: enquiry.extractedJson,
       },
       item: {
         ...effectiveItem,

@@ -6,6 +6,7 @@ import { inventoryCoverage } from "../inventory/coverage";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
 import { canonicalKeyForItem, originalDemandIdentity } from "../sourcing/consolidation";
 import { procurementReadiness } from "../workflow/procurementReadiness";
+import { readBodyCatalogueIdentity } from "../sourcing/bodyCatalogueIdentity";
 
 /** Stable ordering makes the frozen allocation membership part of each quantity. */
 type Allocation = { id: string; demandId: string; enquiryId: string; enquiryItemId: string; before: number; after: number };
@@ -48,7 +49,7 @@ export async function currentCompanyAmendmentLines(organizationId: string, batch
     size: true, material: true, grade: true, pressureRating: true, schedule: true, standard: true,
     industrialSpecJson: true, fastenerSpecJson: true, reviewStatus: true, retiredAt: true, missingFields: true, extractedJson: true,
     quantityFromStock: true, inventoryStatus: true, inventoryCheckedAt: true, stockIsStale: true, stockMatchStatus: true, matchedProductId: true,
-    enquiry: { select: { currency: true } } } });
+    sourceRef: true, enquiry: { select: { currency: true, extractedJson: true } } } });
   const covered = await currentInventoryCoverage(items, client);
   const byItem = new Map(covered.map(item => [item.id, item]));
   const result: AmendmentLine[] = [];
@@ -67,7 +68,7 @@ export async function currentCompanyAmendmentLines(organizationId: string, batch
           !procurementReadiness(item).canRequest || item.quantity !== d.quantity || !validQty(d.toSource) || !validQty(a.quantity) ||
           procurementUnit(item.unit) !== unit || procurementUnit(a.unit) !== unit || procurementUnit(d.unit) !== unit ||
           originalDemandIdentity(item.description) !== originalDemandIdentity(line.description)) break;
-      const { key, spec } = canonicalKeyForItem(item, { commercialContext: "currency:" + (item.enquiry.currency ?? "AED") });
+      const { key, spec } = canonicalKeyForItem({ ...item, verifiedBodyCatalogueIdentity: readBodyCatalogueIdentity(item, item.enquiry.extractedJson) }, { commercialContext: "currency:" + (item.enquiry.currency ?? "AED") });
       if (key !== line.canonicalKey || !Object.entries(spec).every(([field, value]) => {
         // These two are collection-level fields, not product variants. Keep punctuation in every other identifier:
         // canonical lookup keys deliberately collapse punctuation, but an amendment must preserve the exact quoted variant.
