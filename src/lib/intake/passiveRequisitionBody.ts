@@ -9,7 +9,7 @@ import { requisitionGrid } from "./requisitionGrid";
 export function provePassiveRequisitionBody(body:string) {
   const strict=requisitionGrid(body);
   if(strict.kind!=="verified") return null;
-  if(strict.referenceAppendix && strict.technicalRequirements) return strict;
+  if("referenceAppendix" in strict) return strict;
   const lines=body.replace(/\r\n?/g,"\n").split("\n");
   const visible=lines.flatMap((line,i)=>line.trim()?[{i,text:line.trim().replace(/\s+/g," ")}]:[]);
   const greeting=visible[0], author=visible[1];
@@ -51,7 +51,7 @@ export function provePassiveRequisitionBody(body:string) {
   const removed=new Set([greeting.i,author.i,...footer.map(line=>line.i)]);
   const scoped=lines.map((line,i)=>removed.has(i)?"":line).join("\n");
   const candidate=requisitionGrid(scoped);
-  if(candidate.kind!=="verified" || !candidate.referenceAppendix || !candidate.technicalRequirements ||
+  if(candidate.kind!=="verified" || !("referenceAppendix" in candidate) ||
      !candidate.technicalAppendix || candidate.technicalAppendix.length!==strict.technicalAppendix.length ||
      candidate.spans.length!==strict.spans.length ||
      candidate.table.rows.some((row,i)=>row.rowNumber!==strict.table.rows[i]?.rowNumber ||
