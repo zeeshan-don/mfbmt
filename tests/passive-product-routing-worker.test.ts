@@ -33,6 +33,16 @@ it("completes an intake read without owner work but keeps technical facts, opera
   expect(multi.row.items.some(i=>i.reviewStatus!=="CONFIRMED")).toBe(true);
   const before=await getOwnerWorkQueue({limit:80});
   expect(before.items.filter(i=>i.dealKey.includes(multi.row.id))).toEqual([]);
+  const pack=await read(["Please quote the following items.","PR","CODE","DETAILS","ADDITIONAL DETAILS","QTY","UNIT","PLANT","872101","922101","Tape, 10m","Nominal half inch","50","ROL","8500","872102","922102","Welding electrode type J","2.4mm","2","PAC","8500","Thanks,"].join("\n"),"P-PACK");
+  expect(pack.row.items.map(i=>[i.quantity,i.unit]).sort((a,b)=>Number(a[0])-Number(b[0]))).toEqual([[2,"PAC"],[50,"ROL"]]);
+  expect(hasPassiveProductRouting(pack.row)).toBe(true);expect(pack.notices).toHaveLength(0);
+  expect(pack.row.items.every(i=>(JSON.parse(i.extractedJson!).procurementIssues as string[]).includes("unit_missing_or_invalid"))).toBe(true);
+  const kit=await read(["Please quote the following items.","Number Description Unit of Measure Quantity ExternalNote","1 HEX BOLT M16X40-1N+2W ASTM A325 set 12 ;Item text:","Bolt: ASTM A325-8.8, Nut: A563, Washer: F436.","2 HEX BOLT M20X65 ASTM A325 thread pitch: 2.5 mm each 13 ;Item text: Keep labels.","Thanks"].join("\n"),"P-ASSEMBLY");
+  expect(kit.row.items).toHaveLength(2);
+  const assembly=kit.row.items.find(i=>i.unit==="set")!;
+  expect(assembly).toMatchObject({quantity:12,lengthMm:40,pitchMm:null});
+  expect(JSON.parse(assembly.extractedJson!).rowReview.flags).toContain("structural_fastener_assembly_verification");
+  expect(hasPassiveProductRouting(kit.row)).toBe(true); expect(kit.notices).toHaveLength(0);
   const op=await read(["Please quote the following items.","PR","CODE","DETAILS","ADDITIONAL DETAILS","QTY","UNIT","PLANT","872020","922020","Mounting plate type J","Material plain steel","8","ZZZ","8500","Thanks,"].join("\n"),"O");
   expect(hasPassiveProductRouting(op.row)).toBe(false);
   expect(op.notices.some(n=>n.type==="ENQUIRY_REVIEW")).toBe(true);
