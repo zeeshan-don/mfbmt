@@ -162,9 +162,10 @@ export async function getRelevantCustomerPriceHistory(input: unknown = {}, ...re
       const valid = price.validUntil.getTime() > now.getTime();
       const unitMatches = !unit || price.unit.toLowerCase() === unit;
       const quantityOk = price.quantityLimit == null || (quantity != null && quantity <= price.quantityLimit);
-      const applicable = valid && unitMatches && quantityOk && price.amountFils > 0;
-      const exact = Boolean(sku && product.sku.toLowerCase() === sku.toLowerCase()) ||
-        Boolean(productText && product.name.toLowerCase() === productText.toLowerCase());
+      const exact = sku ? product.sku.toLowerCase() === sku.toLowerCase()
+        : Boolean(productText && (product.name.toLowerCase() === productText.toLowerCase() ||
+          product.sku.toLowerCase() === productText.toLowerCase()));
+      const applicable = exact && valid && unitMatches && quantityOk && price.amountFils > 0;
       // Priority: exact customer + exact SKU + approved price = 1, otherwise approved general price = 3.
       const rank = customerKey && exact ? 1 : exact ? 3 : 4;
       records.push({
@@ -323,7 +324,7 @@ export async function getRelevantCustomerPriceHistory(input: unknown = {}, ...re
       }
       const extracted = extractPriceFromText(body);
       if (extracted.unitPrice == null) continue;
-      const currency = extracted.currency ?? "AED";
+      const currency = extracted.currency ?? null;
       const amountFils = Math.round(extracted.unitPrice * 100);
       const directionLabel = msg.direction === "OUTBOUND" ? "sent" : "received";
       records.push({
@@ -340,7 +341,7 @@ export async function getRelevantCustomerPriceHistory(input: unknown = {}, ...re
         approvalStatus: "CONTEXT",
         canBeCurrentPrice: false,
         applicable: false,
-        priceText: extracted.priceText ?? `${currency} ${extracted.unitPrice}`,
+        priceText: extracted.priceText ?? [currency, extracted.unitPrice].filter(value => value != null).join(" "),
         amountFils,
         currency,
         unit: null,
