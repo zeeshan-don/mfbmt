@@ -11,7 +11,7 @@ type Line = {sourceKey?:string|null;specSource?:string|null;specConfirmedAt?:Dat
   description:string;quantity:number|null;unit:string|null;extractedJson?:string|null};
 type Marker = {version:1;enquiryId:string;messageId:string;lineCount:number;status:"NEEDS_REVIEW"|"READY"};
 type Args = {enquiryId:string;messageId?:string|null;autonomous:boolean;knownBuyer:boolean;
-  fullyRead:boolean;retainedIndexedNotes?:boolean;retainedRequisitionNotes?:boolean;orderedContextNote?:"Set specifications"|"Additional details";independentHold:boolean;requiresReview:boolean;sources:readonly SourceRow[];lines:readonly Line[]};
+  fullyRead:boolean;retainedIndexedNotes?:boolean;retainedRequisitionNotes?:boolean;orderedContextNote?:"Set specifications"|"Additional details"|"Additional description after table";independentHold:boolean;requiresReview:boolean;sources:readonly SourceRow[];lines:readonly Line[]};
 
 // Packaging labels may be faithfully recorded without knowing the number of
 // pieces per roll/pack. Recognising the *source token* is not unit conversion:
@@ -56,7 +56,8 @@ export function passiveProductRouting(input:Args):Marker|null {
     }
     if(input.orderedContextNote) {
       const note=s.otherFields?.[input.orderedContextNote], copied=e.otherFields?.[input.orderedContextNote];
-      if(s.filename!=="Email body" || e.filename!==s.filename || s.unit!=="set" ||
+      if(s.filename!=="Email body" || e.filename!==s.filename ||
+         (input.orderedContextNote==="Additional description after table" ? s.unit!=="pcs" : s.unit!=="set") ||
          typeof note?.value!=="string" || !note.value.trim() || typeof note.address!=="string" || !note.address.trim() ||
          !copied || copied.value!==note.value || copied.address!==note.address) return null;
     }

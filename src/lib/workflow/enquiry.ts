@@ -839,6 +839,13 @@ export async function extractEnquiryById(
     {
       const parsed = readDemandTable(flatBody.table,true);
       if (assemblySource) parsed.rows=reconcileClosedSetCount(assemblyProof,parsed.rows);
+      if (flatBody.authoredTrailingNote) {
+        const {row:sourceRow,line}=flatBody.authoredTrailingNote;
+        const original=email.body.split(/\r?\n/)[line-1]?.trim();
+        const linked=parsed.rows.find(row=>row.rowNumber===sourceRow)?.otherFields?.["Additional description after table"];
+        if (linked && linked.value===original) linked.address="email body line "+line;
+        else packet.issues.push("The trailing technical note could not be tied to its original body line.");
+      }
       ambiguousBodyTableQuantity = parsed.rows.some(row => row.issues.includes("quantity_notation_ambiguous"));
       if (ambiguousBodyTableQuantity) packet.issues.push(assemblySource?closedSetQuantityHoldReason:ambiguousOrderQuantityReason);
       if (!parsed.recognized || parsed.issues.length || parsed.rows.length !== flatBody.spans.length ||
@@ -1564,11 +1571,16 @@ export async function extractEnquiryById(
      flatBody.table.id==="email-body:configured-set:1" && flatBody.unresolvedContext &&
        flatBody.spans.length===1 && flatBody.table.header[3]==="Set specifications" ||
      flatBody.table.id==="email-body:single-stock:1" && flatBody.unresolvedContext &&
-       flatBody.spans.length===1 && flatBody.table.header[1]==="Additional details")
+       flatBody.spans.length===1 && flatBody.table.header[1]==="Additional details" ||
+     flatBody.table.id==="email-body:columns:1" && flatBody.unresolvedContext==="Text outside the extracted table still needs reconciliation." &&
+       flatBody.spans.length===1 && flatBody.authoredTrailingNote?.row===flatBody.spans[0].from &&
+       flatBody.authoredTrailingNote.line>flatBody.spans[0].to &&
+       flatBody.table.header.at(-1)==="Additional description after table")
     ? flatBody : null;
   const scopedBody=requisitionProof??isolatedBodyLayout;
   const orderedContextNote=isolatedBodyLayout?.table.id==="email-body:configured-set:1" ? "Set specifications" as const
-    : isolatedBodyLayout?.table.id==="email-body:single-stock:1" ? "Additional details" as const : undefined;
+    : isolatedBodyLayout?.table.id==="email-body:single-stock:1" ? "Additional details" as const
+    : isolatedBodyLayout?.table.id==="email-body:columns:1" ? "Additional description after table" as const : undefined;
   const attachment=enquiry.attachments[0], companion=documents[0];
   const companionRole=companion?.id && packet.decisions.find(d=>d.sourceDocumentId===companion.id);
   const pendingBodyImage=scopedBody && hasAttachments && enquiry.attachments.length===1 &&

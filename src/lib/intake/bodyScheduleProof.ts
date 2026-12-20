@@ -6,7 +6,7 @@ import { procurementQuantity, procurementUnit } from "../catalog/procurementUnit
 
 type SourceLine = { n: number; s: string };
 type Result = {kind:"absent"} | {kind:"hold"; reason:string} |
-  {kind:"verified"; headersOriginal?:string[]; recoveredWrappedDetails?:boolean; technicalAppendix?:RequisitionAppendixEvidence[]; referenceAppendix?:RequisitionAppendixSpan[]; technicalRequirements?:ReadonlyMap<number,RequisitionGasketSection>; unresolvedContext?:string; table:ExtractedTable; spans:Array<{from:number;to:number}>};
+  {kind:"verified"; headersOriginal?:string[]; recoveredWrappedDetails?:boolean; technicalAppendix?:RequisitionAppendixEvidence[]; referenceAppendix?:RequisitionAppendixSpan[]; authoredTrailingNote?:{row:number;line:number}; technicalRequirements?:ReadonlyMap<number,RequisitionGasketSection>; unresolvedContext?:string; table:ExtractedTable; spans:Array<{from:number;to:number}>};
 
 const lower = (s:string) => s.toLowerCase().replace(/[.:]$/,"").trim();
 const descHeader = /^(?:text|description|item description|material description|particulars|product description)$/;
@@ -229,8 +229,26 @@ function checkColumnSchedule(body:string):Result {
     return held("Wrapped source details could not be reconciled to a complete table.");
   }
   const header=names.map((name,i)=>cols[i]==="desc"?"Description":cols[i]==="qty"?"Quantity":cols[i]==="unit"?"Unit":name);
-  const table:ExtractedTable={id:"email-body:columns:1",source:"Email body",sheet:null,page:null,slide:null,units:[],confidence:"HIGH",header,rows};
-  return {kind:"verified",table,spans,headersOriginal:names,...(recoveredWrap?{recoveredWrappedDetails:true}:{}),...(partial?{unresolvedContext:partial}:{})};
+  // A sole immediately trailing, explicitly labeled description can be
+  // retained as its own original text cell. No price, alternative line, or
+  // quoted/later request is treated as a technical note. Keep the commercial
+  // reconciliation hold: the note is not an approved product spec.
+  const extraLine=tail[0]?.match(/^Additional description\s*[-:]\s*(\S.{2,297})$/i);
+  const notProductSpec=/\b(?:quote|quotation|price|cost|order|include|exclude|supply|add|additional items?|attached|instead|alternative|replace|ship|deliver|proceed|requirement|pack)\b|\b\d+(?:[.,]\d+)?\s*(?:pcs?|pieces?|nos|each|ea|sets?|kg|packs?)\b/i;
+  const words=(value:string)=>new Set((value.toLowerCase().match(/\p{L}{4,}/gu)??[]).map(word=>word.replace(/s$/,"")));
+  const desc=rows[0].cells[cols.indexOf("desc")];
+  const sourceWords=words(desc);
+  const technicalExtra=partial==="Text outside the extracted table still needs reconciliation." &&
+    rows.length===1 && cols.join(",")==="id,part,desc,unit,qty,price,price" &&
+    rows[0].cells[5]==="" && rows[0].cells[6]==="" && extraLine && !notProductSpec.test(extraLine[1]) &&
+    [...words(extraLine[1])].filter(word=>sourceWords.has(word)).length>=2 &&
+    tail.length>=2 && footer.test(tail[1]) && tail.slice(2).every(line=>!notProductSpec.test(line) && !qtyText.test(line));
+  const table:ExtractedTable={id:"email-body:columns:1",source:"Email body",sheet:null,page:null,slide:null,confidence:"HIGH",
+    header:technicalExtra?[...header,"Additional description after table"]:header,
+    rows:technicalExtra?[{...rows[0],cells:[...rows[0].cells,tail[0]]}]:rows};
+  return {kind:"verified",table,spans,headersOriginal:names,...(recoveredWrap?{recoveredWrappedDetails:true}:{}),
+    ...(technicalExtra?{authoredTrailingNote:{row:rows[0].rowNumber,line:k+lines.slice(k).findIndex(s=>s.trim())+1}}:{}),
+    ...(partial?{unresolvedContext:partial}:{})};
 }
 
 
