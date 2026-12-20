@@ -184,7 +184,9 @@ describe("threadless company RFQ dispatch with recording-only transport", () => 
     mock.db.sourcingBatchLineAllocation.findMany.mockResolvedValue([{ enquiryItemId: "item", enquiryId: "enquiry",
       demand: { enquiryId: "enquiry", enquiryItemId: "item", organizationId: "tenant", status: "BATCHED", description, quantity: 3 },
       batchLine: { id: "line", description, specsJson: "{}" } }]);
-    mock.db.enquiryItem.findMany.mockResolvedValue([{ id: "item", enquiryId: "enquiry", lineNo: 1, description, quantity: 3, unit: "pcs" }]);
+    // Prisma always returns the selected parent enquiry; this legacy line has no body-catalogue evidence.
+    mock.db.enquiryItem.findMany.mockResolvedValue([{ id: "item", enquiryId: "enquiry", lineNo: 1, description,
+      quantity: 3, unit: "pcs", sourceRef: null, extractedJson: null, enquiry: { extractedJson: null } }]);
     const message = { id: "message", organizationId: "tenant", enquiryId: "enquiry", batchId: "batch", threadId: null,
       status: "QUEUED", error: null, outboundMessageId: "outbound", mailboxRole: "PROCUREMENT", senderAddress: "procurement@buyer.example",
       kind: "RFQ_INITIAL", operationKey: "operation", subject: "Consolidated RFQ", body, recipient: "rfq@vendor.example", round: 1,
@@ -202,6 +204,9 @@ describe("threadless company RFQ dispatch with recording-only transport", () => 
     expect(mock.transport).toHaveBeenCalledTimes(1);
     expect(mock.transport).toHaveBeenCalledWith(expect.objectContaining({
       to: "rfq@vendor.example", attachments: [{ filename, contentType, content }],
+    }));
+    expect(mock.db.enquiryItem.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      select: expect.objectContaining({ sourceRef: true, extractedJson: true, enquiry: { select: { extractedJson: true } } }),
     }));
     expect(mock.review).toHaveBeenCalledTimes(enabled ? 1 : 0);
   });
