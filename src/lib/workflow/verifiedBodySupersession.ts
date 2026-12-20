@@ -25,6 +25,21 @@ export async function retireProvisionalBodyReads(
 ) {
   if (!rows.length || rows.some(row => !isProvisionalBodyRead(row, messageId))) return false;
   const ids = rows.map(row => row.id);
+  if (await bodyReadHasCommercialUse(tx, enquiryId, ids)) return false;
+
+  const retired = await tx.enquiryItem.updateMany({
+    where: { enquiryId, retiredAt: null, OR: rows.map(row => ({ id: row.id, updatedAt: row.updatedAt })) },
+    data: { retiredAt: new Date() },
+  });
+  if (retired.count !== rows.length) throw new Error("An earlier extraction row changed during source reconciliation.");
+  await tx.auditLog.create({ data: {
+    action: "enquiry_items.provisional_body_read_superseded", actorLabel: "rule-parser", entityType: "Enquiry",
+    entityId: enquiryId, metaJson: stringifyJson({ messageId, retiredItemIds: ids }),
+  } });
+  return true;
+}
+
+export async function bodyReadHasCommercialUse(tx: Prisma.TransactionClient, enquiryId: string, ids: string[]) {
   const enquiryItemId = { in: ids };
   const blocked = await Promise.all([
     tx.enquiryItem.count({ where: { id: enquiryItemId, OR: [
@@ -58,16 +73,5 @@ export async function retireProvisionalBodyReads(
       OR: [{ payloadJson: { contains: enquiryId } }, ...ids.map(id => ({ payloadJson: { contains: id } }))],
     } }),
   ]);
-  if (blocked.some(Boolean)) return false;
-
-  const retired = await tx.enquiryItem.updateMany({
-    where: { enquiryId, retiredAt: null, OR: rows.map(row => ({ id: row.id, updatedAt: row.updatedAt })) },
-    data: { retiredAt: new Date() },
-  });
-  if (retired.count !== rows.length) throw new Error("An earlier extraction row changed during source reconciliation.");
-  await tx.auditLog.create({ data: {
-    action: "enquiry_items.provisional_body_read_superseded", actorLabel: "rule-parser", entityType: "Enquiry",
-    entityId: enquiryId, metaJson: stringifyJson({ messageId, retiredItemIds: ids }),
-  } });
-  return true;
+  return blocked.some(Boolean);
 }

@@ -1,4 +1,5 @@
 import { db } from "../db";
+import { assertExactBodyReplay, EXACT_BODY_REPLAY_ACTION, exactBodySourceFingerprint, rejectExactBodyReplay, type ExactBodyReplayConfirmation } from "./exactBodyReplay";
 import { writeAudit } from "../audit";
 import { sha256 } from "../crypto";
 import { parseJson, stringifyJson } from "../json";
@@ -670,8 +671,11 @@ export async function extractEnquiryById(
     forceDocumentProcessing?: boolean;
     skipAutoSourcing?: boolean;
     onTerminalEmailExtraction?: (requiresReview: boolean) => Promise<void>;
+    exactOwnerReplay?: ExactBodyReplayConfirmation;
   } = {},
 ): Promise<{ items: number; requiresReview: boolean }> {
+  const confirmation = options.exactOwnerReplay;
+  const exactReplay = confirmation ? await assertExactBodyReplay(enquiryId, confirmation) : null;
   const { hasUnattendedPolicy } = await import("../unattended/policy");
   const unattendedMode = await hasUnattendedPolicy().catch(() => false);
   const enquiry = await db.enquiry.findUnique({
@@ -684,6 +688,10 @@ export async function extractEnquiryById(
   const sourceMessage = await db.message.findUnique({ where: { enquiryId: enquiry.id } });
   const sourceMeta = parseJson<{attachmentFetchIncomplete?:boolean;bodyTruncated?:boolean;simpleBodyTable?:boolean;htmlReplyScope?:StoredHtmlReplyScope;emailHeaders?:Record<string,string>|null}>(sourceMessage?.rawMeta ?? "{}",{});
   const sourceEmailFrom = sourceMessage?.channel === "EMAIL" ? recordedEmailFrom(sourceMessage.fromAddress, sourceMeta.emailHeaders) : null;
+  if (exactReplay && (enquiry.attachments.length || sourceMessage?.id !== exactReplay.scope.messageId ||
+      exactBodySourceFingerprint(sourceMessage) !== exactReplay.sourceFingerprint ||
+      sourceEmailFrom?.contradictory || sourceMeta.attachmentFetchIncomplete || sourceMeta.bodyTruncated ||
+      parseJson<{authoredInlineAttachmentAmbiguous?:boolean}>(sourceMessage.rawMeta,{}).authoredInlineAttachmentAmbiguous)) rejectExactBodyReplay();
   // A stale or manually retried job cannot choose an original from the two CID
   // candidates or pass either one to the document extraction pipeline.
   if (sourceMessage?.channel==="EMAIL" &&
@@ -695,7 +703,7 @@ export async function extractEnquiryById(
     await options.onTerminalEmailExtraction?.(true);
     return { items:0,requiresReview:true };
   }
-  if (updateEnquiryStatus) await db.enquiry.updateMany({
+  if (updateEnquiryStatus && !exactReplay) await db.enquiry.updateMany({
     where: { id: enquiry.id, status: { in: ["NEW", "EXTRACTING", "NEEDS_REVIEW", "READY"] } },
     data: { status: "EXTRACTING" },
   });
@@ -910,7 +918,7 @@ export async function extractEnquiryById(
   const organization = await getCurrentOrganization();
   const industrialSpecs = organization?.procurementProfile === "INDUSTRIAL";
   const limits = await getOrgLimits();
-  const useLegacyReader = !sourceEmailFrom?.contradictory && (allowedDemandDocuments.length > 0 || directMessage);
+  const useLegacyReader = !exactReplay && !sourceEmailFrom?.contradictory && (allowedDemandDocuments.length > 0 || directMessage);
   let legacy = useLegacyReader
     ? await extractEnquiry({
         text: directMessage ? email.body : "", subject: null, documents: extractionDocuments,
@@ -1015,7 +1023,19 @@ export async function extractEnquiryById(
   } : contextResult;
   // Independently review ambiguous specs before the first persist/queue. The
   // reviewer can hold a line but does not rewrite customer requirements.
+  if (exactReplay) {
+    // This indexed layout accounts for the exact product rows and keeps its
+    // free-text notes held for sourcing. No broader unresolved scope is allowed.
+    if (!verifiedBody || flatBody.kind !== "verified" || sourceIncomplete || sourceHistoryHold || authored?.hasHistoricalBody ||
+        (flatBody.unresolvedContext && flatBody.table.id !== "email-body:indexed-wrapped:1") ||
+        structured.verification.length || structured.items.length !== exactReplay.scope.expectedRows ||
+        extraction.items.length !== structured.items.length) rejectExactBodyReplay();
+    const keys = new Set(structured.items.map(item => item.sourceKey));
+    if (keys.size !== exactReplay.scope.expectedRows || exactReplay.rowKeys.some(key => !keys.has(key)) ||
+        structured.items.some(item => item.procurementEvidence.sourceDocumentId !== exactReplay.scope.messageId)) rejectExactBodyReplay();
+  }
   const governor = await governExtraction({
+    deterministicOnly: Boolean(exactReplay),
     enquiryId: enquiry.id, items: sourceEmailFrom?.contradictory || verifiedVisual || (verifiedBody && !knownBodyCustomer && env.AI_FOR_UNKNOWN_SENDERS!=="true") ? [] : extraction.items,
     sourceDocuments: extractionDocuments, body: directMessage ? email.body : "",
   });
@@ -1057,6 +1077,7 @@ export async function extractEnquiryById(
   }
 
   const persisted = await db.$transaction(async (tx) => {
+    if (confirmation) await assertExactBodyReplay(enquiry.id, confirmation, tx);
     // A write to the tenant-scoped parent locks this enquiry before reading or
     // assigning line numbers. Both normal retries and forced reads use this lock.
     const lockedEnquiry = await tx.enquiry.update({
@@ -1299,7 +1320,7 @@ export async function extractEnquiryById(
         ? prior
         : prior ? await tx.enquiryItem.update({
             where: { id: prior.id },
-            data: { ...data, sourceKey: key, retiredAt: null, inventoryStatus: "UNCHECKED",
+            data: exactReplay ? { ...data } : { ...data, sourceKey: key, retiredAt: null, inventoryStatus: "UNCHECKED",
               inventoryCheckedAt: null, quantityFromStock: 0, quantityToSource: normalizedQuantity ?? 0,
               matchedProductId: null, stockMatchStatus: null },
           })
@@ -1340,8 +1361,36 @@ export async function extractEnquiryById(
       }
       await tx.enquiryItem.update({where:{id:line.id},data:{reviewStatus:"NEEDS_REVIEW",extractedJson:stringifyJson(priorRead)}});
     }
-    return { createdIds, items: await tx.enquiryItem.findMany({ where: { enquiryId: enquiry.id, ...activeProcurementLines } }) };
-  }, { timeout: 60_000, ...(flatBody.kind==="verified" && flatBody.recoveredWrappedDetails ? {isolationLevel:"Serializable" as const} : {}) });
+    const savedItems = await tx.enquiryItem.findMany({ where: { enquiryId: enquiry.id, ...activeProcurementLines } });
+    if (exactReplay && confirmation) {
+      // Re-read only the approved exact rows. Any cardinality, row identity,
+      // or source conflict rolls back all row, status and approval changes.
+      if (savedItems.length !== exactReplay.scope.expectedRows ||
+          savedItems.some(item => !item.sourceKey || !exactReplay.rowKeys.includes(item.sourceKey) || !exactReplay.rowIds.includes(item.id))) rejectExactBodyReplay();
+      const summary = procurementSummary(savedItems);
+      const requiresReview = packet.issues.length > 0 || summary.needsClarification > 0 || summary.needsReview > 0;
+      await tx.enquiry.update({
+        where: { id: enquiry.id }, data: {
+          status: requiresReview ? "NEEDS_REVIEW" : "READY", requiresReview,
+          reviewReason: requiresReview ? [...packet.issues, ...(summary.needsReview || summary.needsClarification
+            ? ["Some original source rows need clarification or verification before sourcing."] : [])].join(" ") : null,
+          extractedJson: stringifyJson({ ...extraction.extraction, procurement: packetEvidence }),
+          extractionConfidence: extraction.extraction.classificationConfidence,
+        },
+      });
+      await tx.message.update({ where: { id: exactReplay.scope.messageId },
+        data: { processingStatus: requiresReview ? "NEEDS_REVIEW" : "PROCESSED" } });
+      await tx.auditLog.create({ data: {
+        action: EXACT_BODY_REPLAY_ACTION, actorId: confirmation.ownerId, actorLabel: "owner",
+        entityType: "Enquiry", entityId: enquiry.id,
+        metaJson: stringifyJson({ sourceMessageId: exactReplay.scope.messageId, expectedRows: savedItems.length,
+          bodySha256: exactReplay.scope.bodySha256, noFollowUpWork: true }),
+      } });
+      return { createdIds: [], items: savedItems, exactOutcome: { items: savedItems.length, requiresReview } };
+    }
+    return { createdIds, items: savedItems };
+  }, { timeout: 60_000, ...(exactReplay || (flatBody.kind==="verified" && flatBody.recoveredWrappedDetails) ? {isolationLevel:"Serializable" as const} : {}) });
+  if ("exactOutcome" in persisted && persisted.exactOutcome) return persisted.exactOutcome;
   const { createdIds, items } = persisted;
   await writeAudit({
     action: "enquiry.items_extracted",

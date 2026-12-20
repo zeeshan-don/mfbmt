@@ -915,6 +915,24 @@ export async function cancelSourcingAction(formData: FormData) {
   redirect(`/enquiries/${targetEnquiryId}?tab=supplier-quotes&sourcing=cancelled`);
 }
 
+/** Intentionally separate from Retry. Synchronous: no job and no follow-up. */
+export async function exactBodyReplayAction(formData: FormData) {
+  const owner = await authorizeOwner();
+  if (!owner) redirect("/login");
+  const enquiryId = String(formData.get("enquiryId") ?? "");
+  const snapshot = String(formData.get("snapshot") ?? "");
+  if (!/^[a-zA-Z0-9_-]{1,100}$/.test(enquiryId)) redirect("/enquiries");
+  const link = `/enquiries/${enquiryId}?tab=products`;
+  if (formData.get("confirmExactReplay") !== "yes") redirect(link + "&extraction=exact-blocked");
+  try {
+    await extractEnquiryById(enquiryId, { exactOwnerReplay: { ownerId: owner.id, snapshot } });
+  } catch {
+    redirect(link + "&extraction=exact-blocked");
+  }
+  // No realtime publisher, notification, worker or mailbox operation.
+  redirect(link + "&extraction=exact-completed");
+}
+
 export async function retryExtractionAction(formData: FormData) {
   const user = await authorizeOwner();
   if (!user) redirect("/login");

@@ -57,6 +57,7 @@ import { buildBuyerClarificationDraft } from "@/lib/enquiries/buyerClarification
 import { SellingPriceSimulator } from "@/components/selling-price-simulator";
 import { businessStageLabel } from "@/lib/commercial/overview";
 import { supplierReplyEvidenceId } from "@/lib/procurement/evidence";
+import { EXACT_BODY_REPLAY_ACTION, previewExactBodyReplay } from "@/lib/workflow/exactBodyReplay";
 
 import {
 
@@ -69,6 +70,7 @@ import {
   cancelSourcingAction,
 
   retryExtractionAction,
+  exactBodyReplayAction,
 
   reprocessEnquiryDocumentsAction,
 
@@ -173,6 +175,11 @@ export default async function EnquiryDetailPage({
 
 
   if (!storedEnquiry) notFound();
+  const exactReplayCompleted = flags.extraction === "exact-completed" && user.role === "OWNER" &&
+    await db.auditLog.count({ where: { entityType: "Enquiry", entityId: storedEnquiry.id, action: EXACT_BODY_REPLAY_ACTION } }) > 0;
+  const exactReplayPreview = productsTab && user.role === "OWNER"
+    ? await previewExactBodyReplay(user.organizationId, storedEnquiry.id, user.id)
+    : null;
   const org = sellingTab && canViewCosts
     ? await db.organization.findUnique({ where: { id: user.organizationId }, select: { minMarginPct: true } })
     : null;
@@ -526,7 +533,30 @@ export default async function EnquiryDetailPage({
       {flags.quotation ? <Notice tone="ok">Invoice quotation prepared. Review and approve it in Selling price.</Notice> : null}
       {flags.sourcing === "queued" ? <Notice tone="info">Supplier search queued.</Notice> : null}
       {flags.sourcing === "cancelled" ? <Notice tone="info">Supplier search cancelled.</Notice> : null}
-      {flags.extraction ? <Notice tone="info">Request reading restarted.</Notice> : null}
+      {exactReplayCompleted ? (
+        <Notice tone="ok">Exact source re-read completed. No jobs, supplier searches, alerts, drafts, or email were started.</Notice>
+      ) : flags.extraction === "exact-blocked" ? (
+        <Notice tone="warn">The exact re-read was blocked or could not be confirmed. Check this enquiry before retrying.</Notice>
+      ) : flags.extraction && flags.extraction !== "exact-completed" ? <Notice tone="info">Request reading restarted.</Notice> : null}
+      {exactReplayPreview ? (
+        <details className="rounded-xl border p-4">
+          <summary className="cursor-pointer font-medium">Review the one-time re-read without sending</summary>
+          <p className="mt-2 text-sm text-soft">
+            {storedEnquiry.publicRef}: re-read the same {exactReplayPreview.expectedRows} source-bound product rows
+            from the original stored email. Keep the original email and product row IDs.
+            Do not run inventory, sourcing, pricing, notifications, or any delivery.
+          </p>
+          <form action={exactBodyReplayAction} className="mt-3 space-y-3">
+            <input type="hidden" name="enquiryId" value={storedEnquiry.id} />
+            <input type="hidden" name="snapshot" value={exactReplayPreview.snapshot} />
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" name="confirmExactReplay" value="yes" required />
+              Re-read only this enquiry from the displayed original source.
+            </label>
+            <Button type="submit" size="sm" variant="primary">Confirm exact re-read</Button>
+          </form>
+        </details>
+      ) : null}
       {flags.documents ? <Notice tone="info">Documents queued for review.</Notice> : null}
       {flags.page ? <Notice tone="info">The page was marked unreadable.</Notice> : null}
       {flags.bulk || flags.profile ? <Notice tone="ok">Product changes applied.</Notice> : null}
