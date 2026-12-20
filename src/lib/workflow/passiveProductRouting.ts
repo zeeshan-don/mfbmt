@@ -6,12 +6,12 @@ import { procurementUnit } from "../catalog/procurementUnits";
 export const passiveProductReviewReason = "Argus retained the buyer’s original lines. Unresolved specifications remain recorded; no owner action is requested.";
 export const passiveProductReadyReason = "Argus is handling the verified product lines; no owner action is requested.";
 type SourceRow = {key:string;description:string;quantity:number|null;unit:string|null;sourceDocumentId:string;rowNumber:number;filename?:string;
-  issues?:string[];fields?:{unit?:{value?:unknown;address?:unknown}}};
+  issues?:string[];fields?:{unit?:{value?:unknown;address?:unknown}};otherFields?:Record<string,{value?:unknown;address?:unknown}>};
 type Line = {sourceKey?:string|null;specSource?:string|null;specConfirmedAt?:Date|null;approvedOfferId?:string|null;
   description:string;quantity:number|null;unit:string|null;extractedJson?:string|null};
 type Marker = {version:1;enquiryId:string;messageId:string;lineCount:number;status:"NEEDS_REVIEW"|"READY"};
 type Args = {enquiryId:string;messageId?:string|null;autonomous:boolean;knownBuyer:boolean;
-  fullyRead:boolean;independentHold:boolean;requiresReview:boolean;sources:readonly SourceRow[];lines:readonly Line[]};
+  fullyRead:boolean;retainedIndexedNotes?:boolean;independentHold:boolean;requiresReview:boolean;sources:readonly SourceRow[];lines:readonly Line[]};
 
 // Packaging labels may be faithfully recorded without knowing the number of
 // pieces per roll/pack. Recognising the *source token* is not unit conversion:
@@ -42,6 +42,12 @@ export function passiveProductRouting(input:Args):Marker|null {
     const e=ev?.procurementEvidence;
     if(!e || e.key!==s.key || e.sourceDocumentId!==input.messageId || e.rowNumber!==s.rowNumber ||
        e.description!==s.description || e.quantity!==s.quantity || (opaque!==null ? (recordedOpaquePackagingUnit(e)!==opaque || e.fields?.unit?.address!==s.fields?.unit?.address) : (typeof e.unit!=="string" || procurementUnit(e.unit)!==procurementUnit(s.unit)))) return null;
+    if(input.retainedIndexedNotes) {
+      const note=s.otherFields?.["External note"], copied=e.otherFields?.["External note"];
+      if(s.filename!=="Email body" || e.filename!==s.filename || typeof note?.value!=="string" ||
+         !/^;\s*item\s+(?:text|note)\s*:/i.test(note.value) || typeof note.address!=="string" || !note.address.trim() ||
+         !copied || copied.address!==note.address || copied.value!==note.value) return null;
+    }
     // Unknown source/governor/readability flags retain existing operational alerts.
     const flags=[ev?.procurementIssues,ev?.rowReview?.flags];
     if(flags.some(f=>f!==undefined && (!Array.isArray(f) || f.some(v=>typeof v!=="string" ||

@@ -1537,14 +1537,23 @@ export async function extractEnquiryById(
   const sourcePackagingOnly=verifiedBody && packet.issues.length===1 && packet.issues[0]===unknownBodyUnitReason &&
     packet.rows.some(row=>recordedOpaquePackagingUnit(row)!==null) &&
     packet.rows.every(row=>!!row.unit || recordedOpaquePackagingUnit(row)!==null);
+  // The indexed parser deliberately holds its row-bound technical notes for
+  // sourcing. They need not become an owner assignment if the exact separate
+  // note cell on every current row actually survived persistence.
+  const retainedIndexedNotes=verifiedBody && flatBody.kind==="verified" &&
+    flatBody.table.id==="email-body:indexed-wrapped:1" && !!flatBody.unresolvedContext &&
+    packet.issues.length===1 && packet.issues[0]===flatBody.unresolvedContext &&
+    flatBody.spans.length===packet.rows.length && packet.rows.every((row,i)=>
+      row.rowNumber===flatBody.spans[i].from && row.otherFields?.["External note"]?.value===flatBody.table.rows[i]?.cells[4]);
+  const sourceOnlyInfo=sourcePackagingOnly || retainedIndexedNotes;
   const productRouting=quietConfirmedSet ? {version:1,enquiryId:enquiry.id,messageId:sourceMessage!.id,lineCount:1,status:"NEEDS_REVIEW"} : passiveProductRouting({
     enquiryId:enquiry.id,messageId:sourceMessage?.id,autonomous:ownerProductAutomation,
-    knownBuyer:knownBodyCustomer,requiresReview,
-    fullyRead:verifiedBody && flatBody.kind==="verified" && !flatBody.unresolvedContext && !hasAttachments &&
+    knownBuyer:knownBodyCustomer,requiresReview,retainedIndexedNotes,
+    fullyRead:verifiedBody && flatBody.kind==="verified" && (!flatBody.unresolvedContext || retainedIndexedNotes) && !hasAttachments &&
       sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" && enquiry.classification==="RFQ",
     independentHold:!!(sourceEmailFrom?.contradictory || sourceIncomplete || sourceHistoryHold || ambiguousEmailQuantity ||
-      ambiguousBodyTableQuantity || (bodyScheduleHeld && !sourcePackagingOnly) || deadlineExpired || unreadableFiles || autoSourcingBlocked ||
-      extraction.aiError || governor.held || (packet.issues.length && !sourcePackagingOnly) || structured.verification.length || hasOcrRowsToReview),
+      ambiguousBodyTableQuantity || (bodyScheduleHeld && !sourceOnlyInfo) || deadlineExpired || unreadableFiles || autoSourcingBlocked ||
+      extraction.aiError || governor.held || (packet.issues.length && !sourceOnlyInfo) || structured.verification.length || hasOcrRowsToReview),
     sources:packet.rows,lines:items,
   });
   const recoveredImageReviewReason = "The page images could not be reloaded from storage, so the extracted text was recovered from a previously saved analysis. The original file needs to be read again and the products verified before sourcing.";

@@ -35,6 +35,13 @@ describe("passive product routing is not a send or purchase approval",()=>{
   expect(passiveProductRouting({...good,sources:[s],lines:[l]})?.status).toBe("NEEDS_REVIEW");
   expect(passiveProductRouting({...good,lines:[{...line,extractedJson:JSON.stringify({procurementEvidence:source,rowReview:{flags:["structural_fastener_assembly_verification"]}})}]})).toBeNull();
  });
+ it("requires every retained technical note to match its current source cell, without promoting it to a product attribute",()=>{
+  const s={...source,filename:"Email body",otherFields:{"External note":{address:"E4",value:";Item text: keep both stated lengths 240 mm and 200 mm."}}};
+  for(const [copied,pass] of [[s,true],[{...s,otherFields:{}},false],[{...s,otherFields:{"External note":{address:"E5",value:s.otherFields["External note"].value}}},false],[{...s,otherFields:{"External note":{address:"E4",value:";Item text: 240 mm"}}},false]] as const){
+    const l={...line,extractedJson:JSON.stringify({procurementEvidence:copied})};
+    expect(Boolean(passiveProductRouting({...good,retainedIndexedNotes:true,sources:[s],lines:[l]}))).toBe(pass);
+  }
+ });
  it("declines malformed retained unit evidence without breaking intake",()=>{
   for(const unit of [true, 1, {}, [], null, undefined]) {
     const malformed={...line,extractedJson:JSON.stringify({procurementEvidence:{...source,unit}})};
