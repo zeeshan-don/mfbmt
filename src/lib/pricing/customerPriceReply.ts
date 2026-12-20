@@ -59,9 +59,9 @@ export function validReplyQuantity(quantity: number): boolean {
 }
 
 /** Only an unambiguous, single-product price request can trigger auto-send. */
-export function explicitPriceRequest(text: string): { product: string; quantity: number; unit: string } | null {
+function parseExplicitPriceRequest(text: string): { product: string; quantity: number; unit: string; skuOnly: boolean } | null {
   if (/[\r\n]/.test(text) || text.length > 450) return null;
-  const match = text.trim().match(/^(?:hello[!, ]+|hi[!, ]+)?(?:please\s+)?(?:price(?:\s+for|\s+of)?|how\s+much\s+for)\s*[:\-]?\s*(\d{1,6})(?:\s+(pcs|pieces?|kg|m|litres?|l|boxes?|sets?|bags?|drums?|rolls?|cartons?|pairs?)\s+(?:of\s+)?|\s*[x×]\s*)\s*(?:sku\s*[:#]?\s+)?(.+?)[?!]?$/i);
+  const match = text.trim().match(/^(?:hello[!, ]+|hi[!, ]+)?(?:please\s+)?(?:price(?:\s+for|\s+of)?|how\s+much\s+for)\s*[:\-]?\s*(\d{1,6})(?:\s+(pcs|pieces?|kg|m|litres?|l|boxes?|sets?|bags?|drums?|rolls?|cartons?|pairs?)\s+(?:of\s+)?|\s*[x×]\s*)\s*(?:(sku)\s*[:#]?\s+)?(.+?)[?!]?$/i);
   if (!match) {
     // A price check without an explicit quantity ("What is the price of X?")
     // is still an unambiguous single-product request; quote one piece.
@@ -69,14 +69,19 @@ export function explicitPriceRequest(text: string): { product: string; quantity:
     if (priceOf) {
       const product = priceOf[1].trim();
       if (product && product.length <= 200) {
-        return { quantity: 1, unit: "pcs", product };
+        return { quantity: 1, unit: "pcs", product, skuOnly: /^sku(?:\s|[:#])/i.test(product) };
       }
     }
     return null;
   }
   const quantity = Number(match[1]);
   if (!validReplyQuantity(quantity)) return null;
-  return { quantity, unit: normalizeUnit(match[2]), product: match[3].trim() };
+  return { quantity, unit: normalizeUnit(match[2]), product: match[4].trim(), skuOnly: Boolean(match[3]) };
+}
+
+export function explicitPriceRequest(text: string): { product: string; quantity: number; unit: string } | null {
+  const parsed = parseExplicitPriceRequest(text);
+  return parsed ? { product: parsed.product, quantity: parsed.quantity, unit: parsed.unit } : null;
 }
 
 export function renderPriceReply(input: {
@@ -100,10 +105,27 @@ export function renderPriceReply(input: {
   ].join("\n");
 }
 
-// Search similarity is useful for RFQ discovery, not a product identity on a customer price.
-async function matchingProduct(value: string) {
+/**
+ * Match the two typography forms of a written dimensional separator only.
+ * Preserve every other character, plus spacing, numbers, units and all specs.
+ * A unit-marked standalone dimension prevents normalizing model/SKU letters.
+ */
+function dimensionNameVariants(value: string): string[] {
+  const separators = [...value.matchAll(/(?<![\p{L}\p{N}_/-])m?\d+(?:[.,]\d+)?[ \t]*[x×](?=[ \t]*\d+(?:[.,]\d+)?[ \t]*(?:mm|cm|inch(?:es)?)(?![\p{L}\p{N}_/-]))/giu)]
+    .map(match => match.index + match[0].length - 1);
+  if (!separators.length || separators.length > 4) return [value];
+  return separators.reduce<string[]>((variants, index) => variants.flatMap(name =>
+    ["x", "×"].map(separator => name.slice(0, index) + separator + name.slice(index + 1))), [value]);
+}
+
+// Similarity is useful for RFQ discovery, never as identity for a customer price.
+async function matchingProduct(value: string, allowDimensionNameVariants = false) {
+  const names = allowDimensionNameVariants ? dimensionNameVariants(value) : [value];
   const matches = await db.product.findMany({
-    where: { isDemo: false, OR: [{ sku: { equals: value, mode: "insensitive" } }, { name: { equals: value, mode: "insensitive" } }] },
+    where: { isDemo: false, OR: [
+      { sku: { equals: value, mode: "insensitive" } },
+      ...names.map(name => ({ name: { equals: name, mode: "insensitive" as const } })),
+    ] },
     select: { id: true }, take: 2,
   });
   return matches.length === 1 ? matches[0] : null;
@@ -177,7 +199,7 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
   // path instead of the shortcut's full-body/legacy single-line fallback.
   if (isEmail && scopeRetainedCustomerEmail(message.body,message.subject,
     parseJson<{htmlReplyScope?:StoredHtmlReplyScope}>(message.rawMeta,{}).htmlReplyScope).hasHistoricalBody) return null;
-  const exact = explicitPriceRequest(message.body);
+  const exact = parseExplicitPriceRequest(message.body);
   const items = message.enquiry.items;
   const item = items.length === 1 ? items[0] : undefined;
   // Extracted product details can suggest a draft. Only the original, anchored
@@ -194,7 +216,7 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
   const prior = referential && message.enquiry.customerId
     ? await lastQuotedProduct(message.enquiry.customerId, message.organizationId, message.receivedAt, request.unit)
     : null;
-  const product = referential ? prior?.product : await matchingProduct(request.product);
+  const product = referential ? prior?.product : await matchingProduct(request.product, Boolean(exact && !exact.skuOnly));
   if (!product) return null;
 
   // If the item isn't available, don't quote a price. Instead kick off

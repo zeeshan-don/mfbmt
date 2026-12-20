@@ -70,3 +70,60 @@ describe("final purchase / customer pricing boundary: price shortcut",()=>{
   noDelivery();expect((await sendCustomerPriceReplyEmail("d",priceReplyReviewKey(email))).ok).toBe(true);
   expect(f.sendEmail).toHaveBeenCalledWith(expect.objectContaining({to:"buyer@example.test",mailboxRole:"SALES",text:email.body}));expect(f.sendWA).not.toHaveBeenCalled();});
 });
+const fullName = "M12 × 50 mm A4-70 stainless-steel hex bolt";
+const asciiName = fullName.replace("×", "x");
+function catalogue(variants: Array<{id:string;name:string;sku:string}>) {
+  f.db.product.findMany.mockImplementation(async ({where}) => variants.filter(row =>
+    where.OR.some((clause:{name?:{equals:string};sku?:{equals:string}}) =>
+      clause.name?.equals.toLowerCase() === row.name.toLowerCase() ||
+      clause.sku?.equals.toLowerCase() === row.sku.toLowerCase())));
+}
+function requestFor(value: string) {
+  f.db.message.findUnique.mockResolvedValue({...message,body:"Price for 20 pieces of "+value+"?"});
+}
+describe("authored exact catalogue dimension names", () => {
+  beforeEach(() => {
+    catalogue([{id:"p",name:fullName,sku:"BOLT-M12"}]);
+    f.db.product.findFirst.mockResolvedValue({...product,name:fullName,approvedSellingPrice:approved,stocks:[stock]});
+  });
+  it.each([asciiName,fullName,asciiName.replace(" x "," X ")])("only equates dimension typography for %s and keeps owner approval",async(name)=>{
+    requestFor(name);
+    expect(await prepareCustomerPriceReply("e")).toBe("d");
+    expect(f.db.customerPriceReply.createMany.mock.calls[0][0].data[0]).toMatchObject({
+      exactTextMatch:true, quantity:20, body:expect.stringContaining(fullName),
+    });
+    expect(f.db.product.findMany.mock.calls[0][0].where.OR).toEqual([
+      {sku:{equals:name,mode:"insensitive"}},
+      {name:{equals:asciiName,mode:"insensitive"}},
+      {name:{equals:fullName,mode:"insensitive"}},
+    ]);
+    expect(f.enqueue).not.toHaveBeenCalled(); noDelivery();
+  });
+  it.each([
+    "SKU "+asciiName,
+    "M12 x 55 mm A4-70 stainless-steel hex bolt",
+    "M12 x 50 mm A4-80 stainless-steel hex bolt",
+    "M12 x 50 mm A4-70 zinc-coated hex bolt",
+    "M12x50 mm A4-70 stainless-steel hex bolt",
+    "M12 x 50 mm A4-70",
+  ])("does not infer equivalence for %s",async(name)=>{
+    requestFor(name);
+    expect(await prepareCustomerPriceReply("e")).toBeNull();
+    expect(f.db.customerPriceReply.createMany).not.toHaveBeenCalled();
+    expect(f.enqueue).not.toHaveBeenCalled(); noDelivery();
+  });
+  it("does not treat ordinary x inside a model code as a separator or look up an alias as SKU",async()=>{
+    catalogue([{id:"p",name:"Washer",sku:fullName},{id:"other",name:"F6×20",sku:"MODEL"}]);
+    for(const value of [asciiName,"F6x20"]) {
+      requestFor(value);expect(await prepareCustomerPriceReply("e")).toBeNull();
+    }
+    expect(f.db.customerPriceReply.createMany).not.toHaveBeenCalled();
+    expect(f.enqueue).not.toHaveBeenCalled(); noDelivery();
+  });
+  it("rejects two catalogue rows that collide after typography equivalence",async()=>{
+    catalogue([{id:"p",name:fullName,sku:"ONE"},{id:"other",name:asciiName,sku:"TWO"}]);
+    requestFor(asciiName); expect(await prepareCustomerPriceReply("e")).toBeNull();
+    expect(f.db.customerPriceReply.createMany).not.toHaveBeenCalled();
+    expect(f.enqueue).not.toHaveBeenCalled(); noDelivery();
+  });
+});
