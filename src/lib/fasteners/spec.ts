@@ -590,6 +590,22 @@ function normalizeHamzaSizeText(text: string): string {
   );
 }
 
+/** A same-row number followed by "MTR LONG" is a length, not the pitch or ordered
+ * quantity. Only bind the abbreviation when the description identifies a
+ * threaded rod and states one non-conflicting length. */
+function explicitThreadedRodMetres(description:string) {
+  if (!/\b(?:threaded|thread|all[ -]*thread)\s+(?:rods?|bars?)\b/i.test(description) ||
+      parseFastenerType(description)!=="THREADED_ROD" ||
+      /[\r\n]|\b(?:or|not|alternative|approximately|approx|reference only)\b/i.test(description)) return null;
+  const marks=[...description.matchAll(/(?<![\w.,/+\-])(\d{1,2}(?:\.\d{1,4})?)\s*mtrs?\.?\s+long\b/gi)];
+  if (marks.length!==1) return null;
+  const match=marks[0], at=match.index!, rest=description.slice(0,at)+" "+description.slice(at+match[0].length);
+  if (/\d(?:\.\d+)?\s*(?:to|[-–—])\s*$/i.test(description.slice(0,at)) ||
+      /\b(?:length|len|long)\b|\b\d+(?:\.\d+)?\s*(?:metres?|meters?|mtrs?|m)\b/i.test(rest)) return null;
+  const mm=Math.round(Number(match[1])*1000*100)/100;
+  return mm>0&&mm<=12000 ? { token:match[0],mm,at } : null;
+}
+
 /**
  * Deterministic extraction from a description plus optional structured fields.
  * It only records what the text states; nothing is defaulted.
@@ -607,7 +623,14 @@ export function parseFastenerSpec(input: {
   packagingUnit?: string | null;
 }): FastenerSpec {
   const description = input.description ?? "";
-  const combined = [description, input.extraText, input.size, input.material, input.grade, input.standard]
+  const rodMetreLength = /\b(?:length|len|long)\b|\b\d+(?:\.\d+)?\s*(?:metres?|meters?|mtrs?|m)\b/i.test(input.extraText??"")
+    ? null : explicitThreadedRodMetres(description);
+  // Normalize the explicit length before pitch parsing so "M18 x 2 MTR LONG"
+  // never makes the length numeral look like a 2 mm thread pitch.
+  const descriptionForParsing = rodMetreLength
+    ? description.slice(0,rodMetreLength.at) + `length ${rodMetreLength.mm} mm` + description.slice(rodMetreLength.at+rodMetreLength.token.length)
+    : description;
+  const combined = [descriptionForParsing, input.extraText, input.size, input.material, input.grade, input.standard]
     .filter(Boolean)
     .join(" ")
     .replace(/\s+/g, " ")
@@ -833,6 +856,7 @@ export function parseFastenerSpec(input: {
     }
   };
   const lengthToken =
+    lengthMm != null && lengthMm === rodMetreLength?.mm ? rodMetreLength.token :
     lengthMm != null
       ? text.match(new RegExp(`\\b${String(lengthMm).replace(".", "\\.")}\\s*(?:mm|m(?:eter|etre)?s?)\\b`, "i"))?.[0] ??
         `${lengthMm} mm`

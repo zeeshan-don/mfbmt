@@ -59,6 +59,23 @@ describe("context-aware fastener dimensions", () => {
     expect(parsed.lengthMm).toBe(3000);
   });
 
+  it("converts an explicitly labelled MTR LONG threaded-rod length without inventing pitch", () => {
+    const compact=spec("Galvanized threaded rod M18 x 2 MTR LONG");
+    expect(compact.diameter).toBe("M18");
+    expect(compact.lengthMm).toBe(2000);
+    expect(compact.pitchMm).toBeNull();
+    expect(compact.provenance.lengthMm?.originalValue).toBe("2 MTR LONG");
+    expect(spec("Threaded rod M20, 1.5 MTRS LONG").lengthMm).toBe(1500);
+    expect(spec("Threaded rod M20 x 2.5 x 2 MTR LONG").pitchMm).toBe(2.5);
+    expect(spec("Threaded rod M20, 2 MTR LONG or 3 MTR LONG").lengthMm).toBeNull();
+    expect(spec("Threaded rod M20, 1 to 3 MTR LONG").lengthMm).toBeNull();
+    expect(spec("Threaded rod M20, 1,500 MTR LONG").lengthMm).toBeNull();
+    expect(spec("Threaded rod M20, 2 MTR").lengthMm).toBeNull();
+    expect(spec("Hex bolt M20, 2 MTR LONG").lengthMm).toBeNull();
+    expect(spec("Threaded rod M20, 2 MTR LONG, length 2500 mm").lengthMm).not.toBe(2000);
+    expect(spec("Threaded rod M20, 2 MTR LONG", {extraText:"length 2500 mm"}).lengthMm).not.toBe(2000);
+  });
+
   it("reads a metre length for a rod", () => {
     const parsed = spec("Threaded Rod M10 1 m");
     expect(parsed.type).toBe("THREADED_ROD");
