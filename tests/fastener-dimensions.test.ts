@@ -64,7 +64,7 @@ describe("context-aware fastener dimensions", () => {
     expect(compact.diameter).toBe("M18");
     expect(compact.lengthMm).toBe(2000);
     expect(compact.pitchMm).toBeNull();
-    expect(compact.provenance.lengthMm?.originalValue).toBe("2 MTR LONG");
+    expect(compact.provenance?.lengthMm?.originalValue).toBe("2 MTR LONG");
     expect(spec("Threaded rod M20, 1.5 MTRS LONG").lengthMm).toBe(1500);
     expect(spec("Threaded rod M20 x 2.5 x 2 MTR LONG").pitchMm).toBe(2.5);
     expect(spec("Threaded rod M20, 2 MTR LONG or 3 MTR LONG").lengthMm).toBeNull();
