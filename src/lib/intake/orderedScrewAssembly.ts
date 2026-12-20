@@ -20,6 +20,8 @@ export type OrderedScrewAssemblyProof = Readonly<{
   quantityLiteral: string;
   quantityInterpretations: readonly number[];
   quantityIssue: "quantity_notation_ambiguous" | null;
+  quantityNotationBasis: "current_english_whole_count_grouping" | null;
+  quantityNotationCue: string | null;
   unit: "set";
   unitLiteral: string;
   primary: Readonly<PrimaryScrew>;
@@ -29,6 +31,14 @@ export type OrderedScrewAssemblyProof = Readonly<{
 const greeting = /^(?:dear|hello|hi)(?:\s+[\p{L}][\p{L} .'-]{0,42})?[,:.!]?$/iu;
 const signoff = /^(?:thanks(?:\s*(?:&|and)\s*regards)?|thank you|(?:best|kind)\s+regards)[,.!]?$/i;
 const quotation = /^(?:please|kindly)\s+(?:(?:give|send|provide)\s+(?:us\s+)?(?:your\s+)?(?:the\s+)?(?:best\s+)?(?:prices?|a\s+quote|quote|quotation)\s+(?:for|on)\s+(?:the\s+)?(?:(?:following|below)\s+items?|items?\s+below)|quote(?:\s+(?:(?:for\s+)?(?:the\s+)?(?:(?:following|below)\s+items?|items?\s+below)|(?:your\s+)?best\s+prices?\s+for\s+(?:the\s+)?(?:following|below)\s+items?))?)(?:\s+(?:asap|as soon as possible))?[.:!]?$/i;
+// A bounded actually written English quote clause, not a guess from the
+// sender's name, company, tenant region, subject or catalogue product words.
+// A bare "Kindly quote" supplies intent but not enough notation context.
+const scopedEnglishCountRequest = /\b(?:(?:following|below)\s+items?|items?\s+below)\b/i;
+const consistentAsciiGroups = /^[1-9]\d{0,2}(?:,\d{3}){1,4}$/;
+// Dotted three-place tokens on the same bounded row have a competing
+// separator shape. Dimensions never establish an order-count convention.
+const competingSeparator = /(?<!\d)\d{1,3}\.\d{3}(?!\d)/;
 const terminalAmount = /^(.+?\S)\s+[-–—]\s+((?:[1-9]\d{0,2}(?:,\d{3}){1,4}|[1-9]\d{0,14}))\s+(sets?)\.?$/i;
 const primaryScrew = /^(?:(SS\s*(?:304L?|316L?))\s+)?screws?\s*[,;]?\s*((M)?\s*(\d{1,3}(?:\.\d{1,3})?)(?:\s*mm)?\s*[x×]\s*(\d{1,4}(?:\.\d{1,3})?)\s*mm)$/i;
 const hardware = /^(?:(SS\s*(?:304L?|316L?))\s+)?(M\s*[1-9]\d{0,2}(?:\.\d{1,3})?)\s+(nuts?|washers?)$/i;
@@ -55,7 +65,7 @@ export function proveOrderedScrewAssemblyBody(body: string): OrderedScrewAssembl
   if (rows.length < 2 || rows.length > 4) return null;
   if (greeting.test(rows[0].text)) rows.shift();
   if (!rows.length || !quotation.test(rows[0].text)) return null;
-  rows.shift();
+  const requestClause=rows.shift()!.text;
   if (rows.length === 2 && signoff.test(rows[1].text)) rows.pop();
   if (rows.length !== 1) return null;
   const row=rows[0], amount=terminalAmount.exec(row.text);
@@ -72,12 +82,17 @@ export function proveOrderedScrewAssemblyBody(body: string): OrderedScrewAssembl
   if (!first || !second || first.kind===second.kind) return null;
 
   const separated=quantityLiteral.includes(",");
-  const quantity=separated ? null : Number(quantityLiteral);
+  const contextProvesGrouping=separated && consistentAsciiGroups.test(quantityLiteral) &&
+    scopedEnglishCountRequest.test(requestClause) && !competingSeparator.test(description);
+  const unresolved=separated && !contextProvesGrouping;
+  const quantity=unresolved ? null : Number(contextProvesGrouping ? quantityLiteral.replace(/,/g,"") : quantityLiteral);
   if (quantity!==null && (!Number.isSafeInteger(quantity)||quantity<=0)) return null;
   return {
     rowNumber:row.rowNumber,rawRow:row.text,description,quantity,quantityLiteral,unit:"set",unitLiteral,
-    quantityIssue:separated ? "quantity_notation_ambiguous" : null,
-    quantityInterpretations:separated
+    quantityIssue:unresolved ? "quantity_notation_ambiguous" : null,
+    quantityNotationBasis:contextProvesGrouping ? "current_english_whole_count_grouping" : null,
+    quantityNotationCue:contextProvesGrouping ? requestClause : null,
+    quantityInterpretations:unresolved
       ? ambiguousInlineAmountInterpretations(quantityLiteral+" "+unitLiteral,"set")
       : [],
     primary:{
@@ -105,7 +120,7 @@ export function orderedScrewAssemblyDraft(proof: OrderedScrewAssemblyProof, sour
     rowReview:{
       flags:[compatibilityFlag,...(quantityIssue?[quantityIssue]:[])],
       reasons:["Confirm the exact screw and included components with the supplier before automatic matching or purchase.",
-        ...(quantityIssue?["The buyer's written grouped count has more than one interpretation; no order quantity has been chosen."]:[])],
+        ...(quantityIssue?["The written order-count convention was not established; no order quantity has been chosen."]:[])],
       unsure:true,
     },
     otherSpecs:{
@@ -116,6 +131,7 @@ export function orderedScrewAssemblyDraft(proof: OrderedScrewAssemblyProof, sour
       includedNut:nut.raw,includedNutSize:nut.sizeLiteral,...(nut.materialLiteral?{includedNutMaterial:nut.materialLiteral}:{}),
       includedWasher:washer.raw,includedWasherSize:washer.sizeLiteral,...(washer.materialLiteral?{includedWasherMaterial:washer.materialLiteral}:{}),
       orderedQuantityAsWritten:quantityLiteral,orderedUnitAsWritten:unitLiteral,
+      ...(proof.quantityNotationBasis?{orderQuantityNotationBasis:proof.quantityNotationBasis}:{}),
       ...(proof.quantityInterpretations.length?{orderQuantityInterpretations:proof.quantityInterpretations.join(" / ")}:{}),
     },
     evidence:[
@@ -123,6 +139,9 @@ export function orderedScrewAssemblyDraft(proof: OrderedScrewAssemblyProof, sour
       {field:"orderedQuantityAsWritten",value:quantityLiteral,sourceRef,quote:rawRow},
       {field:"unit",value:unitLiteral,sourceRef,quote:rawRow},
       ...(quantity!==null?[{field:"quantity",value:String(quantity),sourceRef,quote:rawRow}]:[]),
+      ...(proof.quantityNotationBasis&&proof.quantityNotationCue?[{
+        field:"quantityNotationBasis",value:proof.quantityNotationBasis,sourceRef:"Email body",quote:proof.quantityNotationCue,
+      }]:[]),
       {field:"primaryScrewDimensions",value:primary.dimensionsLiteral,sourceRef,quote:primary.raw},
       {field:"includedNut",value:nut.raw,sourceRef,quote:nut.raw},
       {field:"includedWasher",value:washer.raw,sourceRef,quote:washer.raw},
