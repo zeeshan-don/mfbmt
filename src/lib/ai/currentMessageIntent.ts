@@ -33,6 +33,9 @@ export function currentMessageScope(text: string, subject: string | null | undef
 }
 
 const requestQuote = /(?:^|[.!?;]\s*|\n)(?:[^\n.!?;]{0,45}?\b)?(?:please|kindly|pls|can you|could you|would you)\s+(?:please\s+)?(?:quote\b|price\b|(?:send|share|provide|submit|give|offer)\b[^\n.!?;]{0,45}\b(?:your\s+(?:best|lowest|competitive)\s+(?:price|pricing|offer|quote|quotation)|(?:price(?:s| list)?|pricing|a\s+quote|a\s+quotation|your\s+quotation|your\s+offer|quote|quotation)\b))/im;
+// Delivery dates in the same sentence describe quote terms, not fulfillment.
+// Match only an authored imperative requesting the quote itself (not its status/copy).
+const expeditedQuote = /(?:^|[.!?;]\s*|\n)\s*(?:please|kindly|pls)\s+(?:urgently|promptly|immediately)\s+(?:provide|submit|send|share)\s+(?:(?:us|me)\s+)?(?:(?:a|your)\s+)?(?:quotation|quote)\b(?!\s+(?:status|copy|reference|number|amendment|history|validity|update|confirmation)\b)(?=\s*(?:[.!?,;:]|$|for\b|on\b|by\b|with\b|including\b))/im;
 const solicitedOffer = /\b(?:we|i)\s+(?:kindly\s+)?request\s+you\s+to\s+(?:kindly\s+|please\s+)?(?:send|submit|share|provide|give|quote|offer)\b[^\n.!?;]{0,80}\b(?:quote|quotation|pricing|price|best (?:commercial )?offer)\b|\b(?:please|kindly|pls)\b[^.!?;]{0,90}\b(?:send|submit|share|provide|give)\s+(?:us|me)\s+your\s+(?:best|lowest|competitive)\s+(?:commercial\s+)?(?:offer|price|quote|quotation)\b|\b(?:what(?:'s| is)\s+(?:your|the)\s+(?:price|cost)|how much(?:\s+is|\s+for)|please\s+let\s+(?:us|me)\s+know\s+(?:your|the)\s+(?:price|cost))\b/i;
 const bodyDemand = /\b(?:i|we)\s+(?:(?:urgently|currently)\s+)?(?:need|require)\s+(?:(?:these|the following|the below|the listed|the attached)\s+(?:items?|products?|materials?|parts?)|(?:\d+(?:[.,]\d+)?\s+)(?:[a-z0-9-]+\s+){0,3}(?:valves?|bolts?|pipes?|fittings?|elbows?|flanges?|nuts?|screws?|hammers?|washers?|bearings?|gaskets?|couplings?)\b)/i;
 const ownOffer = /\b(?:our\s+(?:(?:best|updated|revised|attached|formal)\s+)?(?:quote|quotation|price list|offer)|(?:pleased|glad|happy)\s+to\s+(?:provide|submit|offer|send|share)\b[^.!?;]{0,100}\b(?:quote|quotation|offer|pricing)|(?:following|below)\s+(?:is\s+)?our\s+(?:quote|quotation|offer))\b/i;
@@ -46,7 +49,7 @@ export function decisiveCurrentIntent(
 ): ClassificationResult | null {
   const { body, subject } = scope;
   const subjectRequest = /^\s*(?:rfq\b|request\s+for\s+(?:a\s+)?(?:quotation|quote|pricing)\b|quotation\s+request\b)/i.test(subject);
-  const asks = requestQuote.test(body) || solicitedOffer.test(body);
+  const asks = requestQuote.test(body) || expeditedQuote.test(body) || solicitedOffer.test(body);
   const need = bodyDemand.test(body) && input.hasAttachments;
   const other = referenceOnly.test(body);
   const offer = ownOffer.test(body);
