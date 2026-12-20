@@ -3,6 +3,7 @@ import { currentPublicRfqCity, readCurrentRfqRequirements, rfqCustomerTermSource
 import { queuedRfqRequirementsMatch, rfqRequirementLines, type RfqRequirement } from "./rfqRequirements";
 import { gasketRfqPayloadMatches, type GasketRfqSnapshot } from "./gasketRfqPresentation";
 import { currentGasketRfqSnapshots } from "./gasketRfqGuard";
+import { requisitionGasketDiscoveryHeld } from "../intake/requisitionGasketHold";
 import { createHash, randomUUID } from "node:crypto";
 import { mailboxSenderForRole } from "../email/mailboxes";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
@@ -352,7 +353,8 @@ async function upsertDemandsForRound(round: {
     for (const item of enquiry.items) {
       const discovery = discoveryByItem.get(item.id);
       const result = discovery ? parseJson<Record<string, unknown>>(discovery.resultJson, {}) : {};
-      const action = String(result.action ?? "");
+      const exactGasket=requisitionGasketDiscoveryHeld(item);
+      const action = exactGasket?"CLARIFY":String(result.action ?? "");
       const quantity = Number(item.quantity ?? 0);
       if (!(quantity > 0)) continue;
       const { key, spec } = canonicalKeyForItem(
@@ -377,9 +379,9 @@ async function upsertDemandsForRound(round: {
           commercialContext: `currency:${enquiry.currency ?? "AED"}`,
         },
       );
-      const stockQty = action === "NONE" ? quantity : Math.max(0, Math.min(quantity, Number(result.stockQty ?? item.quantityFromStock ?? 0)));
+      const stockQty = exactGasket?0:action === "NONE" ? quantity : Math.max(0, Math.min(quantity, Number(result.stockQty ?? item.quantityFromStock ?? 0)));
       const reservedQty = Math.min(quantity, reservedByItem.get(item.id) ?? 0);
-      const toSource = action === "NONE" ? 0 : Math.max(0, Number(result.toSource ?? quantity - stockQty - reservedQty));
+      const toSource = exactGasket?quantity:action === "NONE" ? 0 : Math.max(0, Number(result.toSource ?? quantity - stockQty - reservedQty));
       const isConfirmed = confirmedItems.has(item.id);
       const isReserved = (reservedByItem.get(item.id) ?? 0) > 0;
       const deadlineCandidates = [enquiry.responseDeadline, enquiry.deliveryDate].filter(Boolean) as Date[];

@@ -1,7 +1,6 @@
 import { readBodyCatalogueIdentity } from "../sourcing/bodyCatalogueIdentity";
 import { readCompanyAmendmentSnapshot } from "./company-amendment-snapshot";
 import { companyRfqLineHolds } from "./companyRfqLineFence";
-import { procurementReadiness } from "../workflow/procurementReadiness";
 import { normalizeDemandSpec, originalDemandIdentity } from "../sourcing/consolidation";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
@@ -12,6 +11,8 @@ import { currentPublicRfqCity, currentCustomerQuoteCurrency, currentCustomerRfqR
 import { queuedRfqRequirementsMatch } from "./rfqRequirements";
 import { currentGasketRfqSnapshots } from "./gasketRfqGuard";
 import { gasketRfqPayloadMatches } from "./gasketRfqPresentation";
+import { requisitionGasketDiscoveryHeld, requisitionGasketHandoffHold } from "../intake/requisitionGasketHold";
+import { currentGasketRfqOptions, currentGasketRfqMembers, canUseExactGasketRfqLine } from "./gasketRfqRouting";
 import { consolidatedRfqSupplierIsEligible, verifiedSupplierDispatchAttachments } from "./supplierDispatchSafety";
 import type { RfqPresentation } from "./rfqPresentation";
 import { createHash, randomUUID } from "node:crypto";
@@ -159,7 +160,14 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
     uncovered.push({ enquiryItemId: item.id, lineNo: item.lineNo, description: item.description, reason: "Unprocessed: " + reason });
   }
 
+  const gasketCandidates = new Map<string, Awaited<ReturnType<typeof currentGasketRfqOptions>>>();
+  for(const item of enquiry.items.slice(0,cap)) {
+    if(!requisitionGasketDiscoveryHeld(item))continue;
+    gasketCandidates.set(item.id,await currentGasketRfqOptions(client,{organizationId:enquiry.organizationId,line:item,now}));
+  }
   const itemCandidates = new Map(enquiry.items.slice(0, cap).map((item) => {
+    const gasket = gasketCandidates.get(item.id);
+    if(gasket)return [item.id,gasket.map(x=>({supplierId:x.supplierId,supplierEmail:x.email,score:0}))] as [string,Record<string,unknown>[]];
     const result = results.get(item.id) ?? {};
     const candidates = result.action === "DISCOVER" && Array.isArray(result.qualified)
       ? result.qualified.filter((candidate): candidate is Record<string, unknown> =>
@@ -175,7 +183,7 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
       select: {
         id: true, name: true, email: true, domain: true, website: true, status: true, identityStatus: true,
         isDemo: true, notes: true, doNotContact: true, bouncedAt: true,
-        contacts: { select: { email: true }, orderBy: [{ isPrimary: "desc" }, { id: "asc" }] },
+        contacts: { where: { organizationId:enquiry.organizationId }, select: { email: true }, orderBy: [{ isPrimary: "desc" }, { id: "asc" }] },
       },
     }),
     // Existing REQUESTED/SENT quote rows are copies of our RFQs, not supplier track record.
@@ -219,6 +227,9 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
       const previous = threadBySupplier.get(row.id);
       if (previous && (normalizeOutreachEmail(previous.supplierEmail) !== email || ["CLOSED", "DECLINED"].includes(previous.status))) continue;
 
+      const exact = gasketCandidates.get(itemId);
+      const exactRecipient = exact?.find(option=>option.supplierId===row.id&&option.email===email);
+      if(exact&&!exactRecipient)continue;
       const evidence = (evidenceFor.get(itemId + ":" + row.id) ?? []).map((entry) => ({
         ...entry, details: parseJson<CapabilityEvidence>(entry.evidenceJson, {}),
       }));
@@ -236,7 +247,8 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
           supplierWebsite: row.website, supplierDomain: row.domain, email,
           capabilityUrl: entry.details.sourceUrl, contact: entry.details.contactProvenance,
         });
-      const vetted = evidence.filter((entry) => isOwnedCatalog(entry) || isComparableRfq(entry) || isManualEvidence(entry) || isOfficialSite(entry));
+      const vetted = evidence.filter((entry) => exactRecipient?exactRecipient.evidenceIds.includes(entry.id):
+        isOwnedCatalog(entry) || isComparableRfq(entry) || isManualEvidence(entry) || isOfficialSite(entry));
       if (!vetted.length) continue;
       const ownedCatalog = vetted.some(isOwnedCatalog);
       const respondedToComparableRfq = vetted.some(isComparableRfq);
@@ -247,8 +259,8 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
         supplierName: row.name,
         email,
         vendorType: verifiedIdentity && row.status === "ACTIVE" ? "APPROVED" : "PROSPECT",
-        specificCapability: vetted.some((e) => e.details.compoundConfirmed === true),
-        confirmedSpecCount: Math.max(0, ...vetted.map((e) => confirmedSpecifications(item, e.details.capabilityText ?? ""))),
+        specificCapability: !!exactRecipient || vetted.some((e) => e.details.compoundConfirmed === true),
+        confirmedSpecCount: exactRecipient ? 14 : Math.max(0, ...vetted.map((e) => confirmedSpecifications(item, e.details.capabilityText ?? ""))),
         ownedCatalog, officialSite, verifiedIdentity, respondedToComparableRfq,
         relevanceScore: Number.isFinite(candidate.score) ? Number(candidate.score) : 0,
         sources: [...new Set(vetted.map((e) => e.source))].sort(),
@@ -268,7 +280,8 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
 
   for (const item of enquiry.items.slice(0, cap)) {
     const result = results.get(item.id) ?? {};
-    const action = String(result.action ?? "");
+    const exactGasket = gasketCandidates.get(item.id);
+    const action = exactGasket ? (exactGasket.length?"DISCOVER":"CLARIFY") : String(result.action ?? "");
     const companyHold = companyHolds.get(item.id);
     if (companyHold) {
       uncovered.push({ enquiryItemId: item.id, lineNo: item.lineNo, description: item.description, reason: companyHold });
@@ -281,10 +294,11 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
       });
       continue;
     }
-    if (!procurementReadiness(item).canRequest) {
+    const exactMembers = exactGasket?.length ? new Set([item.id]) : new Set<string>();
+    if (!canUseExactGasketRfqLine(item,exactMembers)) {
       uncovered.push({
         enquiryItemId: item.id, lineNo: item.lineNo, description: item.description,
-        reason: "The current product line needs source review before supplier outreach.",
+        reason: exactGasket ? requisitionGasketHandoffHold : "The current product line needs source review before supplier outreach.",
       });
       continue;
     }
@@ -299,6 +313,7 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
     const reserved = reservedByLine.get(item.id) ?? [];
     const candidates = (rankedByItem.get(item.id) ?? []).flatMap((candidate) => {
       const canonicalId = canonicalByEmail.get(candidate.email) ?? candidate.supplierId;
+      if(exactGasket&&canonicalId!==candidate.supplierId)return [];
       // Never rewrite a historical line to a new contact or supplier alias.
       if (reserved.some((slot) => slot.supplierId === candidate.supplierId && slot.email === candidate.email)) return [candidate];
       const canonical = supplierById.get(canonicalId);
@@ -323,8 +338,8 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
       });
       continue;
     }
-    const toSource = Math.max(0, Number(result.toSource ?? item.quantity ?? 0));
-    const fromStock = Math.max(0, Number(result.stockQty ?? item.quantityFromStock ?? 0));
+    const toSource = Math.max(0, Number(exactGasket?item.quantity:result.toSource ?? item.quantity ?? 0));
+    const fromStock = exactGasket ? 0 : Math.max(0, Number(result.stockQty ?? item.quantityFromStock ?? 0));
     const provisional = provisionalFastenerQuoteFields(item.fastenerSpecJson, isOwnerApprovalWorkflow(policy));
     lines.push({
       enquiryItemId: item.id, lineNo: item.lineNo, description: rfqLineDescription(item),
@@ -1578,7 +1593,7 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
         ...(message.kind === "RFQ_AMENDMENT" ? { id: { in: amended as string[] } } : { createdAt: { lte: message.createdAt } }) },
       select: { enquiryItemId: true, enquiryId: true, demand: { select: { enquiryId: true, enquiryItemId: true,
         organizationId: true, status: true, description: true, quantity: true } },
-        batchLine: { select: { id: true, description: true, specsJson: true } } },
+        batchLine: { select: { id: true, lineNo:true, description: true, specsJson: true } } },
     });
     if (!allocations.length || (message.kind === "RFQ_AMENDMENT" && allocations.length !== amended.length)) return false;
     if (!queuedRfqRequirementsMatch(message.body, html, await readCurrentRfqRequirements(db, organizationId, allocations.map(a => a.enquiryId)))) return false;
@@ -1594,6 +1609,17 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
       select: { ...select, sourceRef: true, enquiry: { select: { extractedJson:true } } },
     });
     const byId = new Map(items.map((item) => [item.id, item]));
+    let exactMembers=new Set<string>();
+    if(decision.gasketRfq!==undefined){
+      const batch=await db.sourcingBatch.findFirst({where:{organizationId,id:message.batchId},select:{supplierId:true}});
+      if(!batch)return false;
+      const byLine=new Map<number,string[]>();
+      for(const a of allocations){const ids=byLine.get(a.batchLine.lineNo)??[];ids.push(a.enquiryItemId);byLine.set(a.batchLine.lineNo,ids);}
+      const verified=await currentGasketRfqMembers(db,{organizationId,supplierId:batch.supplierId,recipient:message.recipient,now:sourcingNow(),
+        lines:[...byLine].map(([lineNo,enquiryItemIds])=>({lineNo,enquiryItemIds})),frozen:decision.gasketRfq});
+      if(!verified)return false;
+      exactMembers=verified;
+    }
     const variants = new Map<string, string>();
     return allocations.every((row) => {
       const item = byId.get(row.enquiryItemId);
@@ -1605,7 +1631,7 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
       variants.set(row.batchLine.id, current);
       return Boolean(item.enquiryId === row.enquiryId && row.demand.enquiryId === row.enquiryId &&
         row.demand.enquiryItemId === item.id && row.demand.organizationId === organizationId &&
-        row.demand.status !== "CLOSED" && procurementReadiness(item).canRequest &&
+        row.demand.status !== "CLOSED" && canUseExactGasketRfqLine(item,exactMembers) &&
         item.quantity === row.demand.quantity &&
         originalDemandIdentity(item.description) === originalDemandIdentity(row.demand.description) &&
         originalDemandIdentity(item.description) === originalDemandIdentity(row.batchLine.description));
@@ -1617,7 +1643,7 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
   if (queuedRfqCurrencies(message.body).length && !queuedRfqCurrencyIsSupported(message.body, source)) return false;
   const thread = await db.supplierThread.findFirst({
     where: { id: message.threadId, organizationId, enquiryId },
-    select: { lines: { where: { organizationId }, select: { enquiryItemId: true, lineNo: true, requestedQty: true,
+    select: { supplierId:true, lines: { where: { organizationId }, select: { enquiryItemId: true, lineNo: true, requestedQty: true,
       unit: true, state: true, createdAt: true } } },
   });
   if (!thread) return false;
@@ -1644,10 +1670,13 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
   const rows = queuedSnapshot ?? plan?.lines;
   if (queuedSnapshot && queuedSnapshot.length !== originals.length) return false;
   const snapshots = new Map(rows?.map((row) => [row.enquiryItemId, row]));
+  const exactMembers=await currentGasketRfqMembers(db,{organizationId,supplierId:thread.supplierId,recipient:message.recipient,now:sourcingNow(),
+    lines:originals.map(line=>({lineNo:line.lineNo,enquiryItemIds:[line.enquiryItemId]})),frozen:decision.gasketRfq});
+  if(!exactMembers)return false;
   return originals.every((line) => {
     const item = itemsById.get(line.enquiryItemId);
     const snapshot = snapshots.get(line.enquiryItemId);
-    return Boolean(item && line.state !== "REMOVED" && procurementReadiness(item).canRequest &&
+    return Boolean(item && line.state !== "REMOVED" && canUseExactGasketRfqLine(item,exactMembers) &&
       item.lineNo === line.lineNo && item.unit === line.unit && (item.quantity ?? 0) >= line.requestedQty - 1e-8 &&
       (!rows || (snapshot && snapshot.lineNo === line.lineNo && snapshot.unit === line.unit &&
         snapshot.toSource === line.requestedQty && snapshot.quantity === item.quantity &&

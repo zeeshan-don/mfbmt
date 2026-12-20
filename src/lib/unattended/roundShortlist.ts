@@ -8,6 +8,8 @@ import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { consolidatedRfqSupplierIsEligible } from "./supplierDispatchSafety";
 import { procurementReadiness } from "../workflow/procurementReadiness";
+import { requisitionGasketDiscoveryHeld } from "../intake/requisitionGasketHold";
+import { currentGasketRfqOptions, currentGasketRfqMembers, canUseExactGasketRfqLine } from "./gasketRfqRouting";
 import { hasOfficialOutreachContact, normalizeOutreachEmail, supplierOutreachAddress, type OutreachCandidate } from "./outreachShortlist";
 
 export type RoundContact = OutreachCandidate & { name: string; proofItemId: string; evidenceIds: string[] };
@@ -50,7 +52,7 @@ export async function loadRoundContacts(organizationId: string, demands: DemandF
       select: { id: true, enquiryId: true, enquiryItemId: true, supplierId: true, source: true, createdAt: true, evidenceJson: true } }),
     client.excludedContact.findMany({ where: { organizationId }, select: { identifier: true } }),
     client.enquiryItem.findMany({ where: { organizationId, id: { in: itemIds }, enquiry: { archivedAt: null, status: { notIn: ["CLOSED", "REJECTED", "IGNORED"] } } },
-      select: { id: true, enquiryId: true, description: true, category: true, quantity: true, unit: true, missingFields: true, reviewStatus: true, sourceRef: true,
+      select: { id: true, enquiryId: true, lineNo:true, description: true, category: true, quantity: true, unit: true, missingFields: true, reviewStatus: true, sourceRef: true,
         enquiry: { select: { extractedJson: true } },
         retiredAt: true, extractedJson: true, fastenerSpecJson: true, industrialSpecJson: true, specConfirmedAt: true } }),
   ]);
@@ -79,10 +81,27 @@ export async function loadRoundContacts(organizationId: string, demands: DemandF
       select: { description: true, quote: { select: { enquiryId: true, supplierId: true } } } }),
   ]);
   const supplierById = new Map(suppliers.map(s => [s.id, s]));
+  const actualItems=new Map(items.map(i=>[key(i.enquiryId,i.id),i]));
   const byDemand = new Map<string, RoundContact[]>();
   const readyDemandIds = new Set<string>();
   for (const demand of demands) {
     const current = key(demand.enquiryId, demand.enquiryItemId);
+    const actual=actualItems.get(current);
+    if(actual&&requisitionGasketDiscoveryHeld(actual)){
+      const options=await currentGasketRfqOptions(client,{organizationId,line:actual,now,pinnedEvidenceIds});
+      const ranked:RoundContact[]=[];
+      for(const choice of options){
+        const s=supplierById.get(choice.supplierId);
+        if(!s||s.status!=="ACTIVE"||s.isDemo||s.doNotContact||s.bouncedAt||
+            /sample|test only|do not use/i.test(s.name+" "+(s.notes??""))||
+            [s.email,...s.contacts.map(c=>c.email)].some(a=>a&&excluded.has(normalized(a))))continue;
+        ranked.push({supplierId:s.id,name:s.name,email:choice.email,proofItemId:actual.id,evidenceIds:choice.evidenceIds,
+          verifiedIdentity:s.identityStatus==="VERIFIED",specificCapability:true,confirmedSpecCount:14,ownedCatalog:false,
+          officialSite:true,respondedToComparableRfq:false,relevanceScore:0});
+      }
+      if(ranked.length){readyDemandIds.add(demand.id);byDemand.set(demand.id,ranked);}
+      continue;
+    }
     const found = snapshot.get(current);
     if (!activeItems.has(current) || found?.action !== "DISCOVER" || !Array.isArray(found.qualified)) continue;
     const catalogue = bodyCatalogueByItem.get(current);
@@ -204,6 +223,10 @@ export async function currentFrozenRoundProof(client: Prisma.TransactionClient, 
     currentFrozenRoundRecipient(client, request, batch),
   ]);
   if (!eligibleRecipient) return false;
+  const exactMembers=await currentGasketRfqMembers(client,{organizationId,supplierId:batch.supplierId,recipient:request.recipient,
+    lines:batch.lines.map(line=>({lineNo:line.lineNo,enquiryItemIds:line.allocations.map(a=>a.enquiryItemId)})),
+    frozen:decision?.gasketRfq,now});
+  if(!exactMembers)return false;
   const byItem = new Map(items.map(item => [item.id, item]));
   for (const line of batch.lines) {
     const ref = byNo.get(line.lineNo);
@@ -224,7 +247,7 @@ export async function currentFrozenRoundProof(client: Prisma.TransactionClient, 
       const item = byItem.get(a.enquiryItemId);
       if (!item || a.organizationId !== organizationId || a.demand.organizationId !== organizationId ||
           a.enquiryId !== item.enquiryId || a.demand.enquiryId !== item.enquiryId || a.demand.enquiryItemId !== item.id ||
-          !procurementReadiness(item).canRequest || originalDemandIdentity(item.description) !== originalDemandIdentity(line.description)) return false;
+          !canUseExactGasketRfqLine(item,exactMembers) || originalDemandIdentity(item.description) !== originalDemandIdentity(line.description)) return false;
       const spec = normalizeDemandSpec({ ...item, verifiedBodyCatalogueIdentity:readBodyCatalogueIdentity(item,item.enquiry.extractedJson) }, { commercialContext: "currency:" + (item.enquiry.currency ?? "AED") });
       if (roundSourceIdentity(spec) !== identity || canonicalDemandKey(spec) !== line.canonicalKey || spec.unit !== line.unit || a.unit !== line.unit) return false;
       if (item.id === proof.enquiryItemId) source = { id: line.id, enquiryId: a.enquiryId, enquiryItemId: item.id,

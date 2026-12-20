@@ -63,21 +63,24 @@ export async function currentGasketRfqSnapshots(client: Prisma.TransactionClient
       WHERE id = ${supplierId} AND "organizationId" = ${organizationId} FOR SHARE`;
     if (lockedSuppliers.length !== 1) return null;
     await client.$queryRaw`SELECT id FROM "SupplierContact"
-      WHERE "supplierId" = ${supplierId} ORDER BY id FOR SHARE`;
+      WHERE "supplierId" = ${supplierId} AND "organizationId" = ${organizationId} ORDER BY id FOR SHARE`;
     const pinnedIds = [...new Set(frozen?.flatMap(line => line.members.map(member=>member.evidenceId)) ?? [])].sort();
     if (!pinnedIds.length) return null;
     const lockedEvidence = await client.$queryRaw<{id:string}[]>`SELECT id FROM "SourcingCandidateEvidence"
       WHERE id IN (${Prisma.join(pinnedIds)}) AND "organizationId" = ${organizationId} ORDER BY id FOR SHARE`;
     if (lockedEvidence.length !== pinnedIds.length) return null;
   }
-  const [supplier,evidence] = await Promise.all([
+  const [supplier,evidence,excluded] = await Promise.all([
     client.supplier.findFirst({ where: { id:supplierId,organizationId,status:"ACTIVE",doNotContact:false,bouncedAt:null,isDemo:false },
-      select: { organizationId:true,id:true,website:true,domain:true,email:true,contacts:{select:{email:true}} } }),
+      select: { organizationId:true,id:true,website:true,domain:true,email:true,contacts:{where:{organizationId},select:{email:true},orderBy:[{isPrimary:"desc"},{id:"asc"}]} } }),
     client.sourcingCandidateEvidence.findMany({ where: { organizationId,supplierId,qualified:true,
       enquiryItemId:{in:required.map(item=>item.id)} }, orderBy:[{createdAt:"desc"},{id:"asc"}],
       select: { id:true,organizationId:true,enquiryId:true,enquiryItemId:true,supplierId:true,qualified:true,source:true,evidenceJson:true } }),
+    client.excludedContact.findMany({where:{organizationId},select:{identifier:true}}),
   ]);
   if (!supplier) return null;
+  const excludedAddresses=new Set(excluded.map(row=>row.identifier.trim().toLowerCase()));
+  if([recipient,supplier.email,...supplier.contacts.map(c=>c.email)].some(email=>email&&excludedAddresses.has(email.trim().toLowerCase())))return null;
   const byId = new Map<string, {specificationSha256:string; specification:string; rowBindingSha256:string; evidenceId:string; evidenceFingerprintSha256:string}>();
   for (const item of required) {
     const e = item.enquiry, m = e.Message;
@@ -105,7 +108,7 @@ export async function currentGasketRfqSnapshots(client: Prisma.TransactionClient
     let selected:{id:string;fingerprint:string}|null=null;
     for(const row of evidence){
       if(row.enquiryItemId!==item.id||row.enquiryId!==e.id||(pinned&&pinned.evidenceId!==row.id))continue;
-      const verdict=verifyGasketCandidateEvidence({binding,scope:{organizationId,enquiryId:e.id,enquiryItemId:item.id,supplierId,recipient},evidence:row,supplier,now});
+      const verdict=verifyGasketCandidateEvidence({binding,scope:{organizationId,enquiryId:e.id,enquiryItemId:item.id,supplierId,recipient},evidence:row,supplier,now,requirePublishedEvidence:true});
       if(verdict.kind!=="EXACT"||(pinned&&pinned.evidenceFingerprintSha256!==verdict.evidenceFingerprintSha256))continue;
       selected={id:row.id,fingerprint:verdict.evidenceFingerprintSha256}; break;
     }
