@@ -1,3 +1,4 @@
+import { passiveImageReason, passiveImageDetail } from "../workflow/passiveImageIntake";
 export const ENQUIRY_TABS = [
   { key: "overview", label: "Overview" },
   { key: "products", label: "Products" },
@@ -82,6 +83,7 @@ export function enquiryNextStep(input: {
   status: string;
   requestReview?: EnquiryReviewPresentation | null;
   passiveProducts?: boolean;
+  passiveImage?: boolean;
   productCount: number;
   productBlockers: number;
   sourcingBlockers: number;
@@ -123,6 +125,7 @@ export function enquiryNextStep(input: {
   if (input.status === "EXTRACTING" || (input.status === "NEW" && !input.productCount)) {
     return { title: "Reading the customer’s request", detail: "Argus is preparing the product lines.", tab: "activity", action: "View progress" };
   }
+  if (input.passiveImage) return {title:passiveImageReason,detail:passiveImageDetail,tab:"products",action:"View original attachments"};
   if (input.passiveProducts && input.productCount && !input.quotationStatus) {
     return { title: "Product details recorded", detail: "The Products tab shows the original lines and any unresolved specifications. No product confirmation is requested.", tab: "products", action: "View product details" };
   }

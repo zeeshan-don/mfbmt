@@ -1,3 +1,4 @@
+import { hasPassiveImageIntake } from "@/lib/workflow/passiveImageIntake";
 import { hasPassiveProductRouting } from "@/lib/workflow/passiveProductRouting";
 import Link from "next/link";
 import { Inbox, Plus, Search } from "lucide-react";
@@ -131,7 +132,7 @@ export default async function EnquiriesPage({
   });
 
   const attentionOnly = status === "NEEDS_REVIEW" || filter === "attention" || filter === "clarify";
-  const enquiries = attentionOnly ? pageRows.filter(e => !hasPassiveProductRouting(e)) : pageRows;
+  const enquiries = attentionOnly ? pageRows.filter(e => !hasPassiveProductRouting(e) && !hasPassiveImageIntake(e,e.items.length)) : pageRows;
   return (
     <div className="space-y-5">
       <header className="flex flex-wrap items-end justify-between gap-3">
@@ -212,7 +213,7 @@ export default async function EnquiriesPage({
                   const order = enquiry.salesOrders[0] ?? null;
                   const first = enquiry.items[0]?.description ?? "Awaiting product lines";
                   const summary = enquiry.items.length > 1 ? `${first} +${enquiry.items.length - 1} more` : first;
-                  const stageLabel = order ? (order.status === "DELIVERED" || order.status === "CLOSED" ? "Delivery completed" : "Orders placed") : businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry));
+                  const stageLabel = order ? (order.status === "DELIVERED" || order.status === "CLOSED" ? "Delivery completed" : "Orders placed") : businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry), hasPassiveImageIntake(enquiry,enquiry.items.length));
                   return (
                     <tr key={enquiry.id} className="border-t border-line/70 transition-colors hover:bg-elevated/40">
                       <td className="px-4 py-3">

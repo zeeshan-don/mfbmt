@@ -53,6 +53,7 @@ import { EnquiryWorkspaceOverview } from "@/components/enquiry-workspace-overvie
 import { enquiryOverviewAttention } from "@/lib/enquiries/overview-attention";
 import { enquiryRfqSendAttention, enquirySupplierRecoveryAttention, latestOverviewJob } from "@/lib/enquiries/overview-send-attention";
 import { enquiryNextStep, enquiryReviewPresentation, enquiryTab, enquiryTabHref } from "@/lib/enquiries/workspace";
+import { passiveImageDetail, passiveImageReason, readPassiveImageIntake } from "@/lib/workflow/passiveImageIntake";
 import { hasPassiveProductRouting } from "@/lib/workflow/passiveProductRouting";
 import { PassiveProductEvidence } from "@/components/passive-product-evidence";
 import { buildBuyerClarificationDraft } from "@/lib/enquiries/buyerClarificationDraft";
@@ -206,6 +207,13 @@ export default async function EnquiryDetailPage({
   // A separately detected source transport fault always wins over a product-only marker.
   const passiveProducts = hasPassiveProductRouting(enquiry) && originalMessage?.channel === "EMAIL"
     && !sourceMeta.attachmentFetchIncomplete && !sourceMeta.bodyTruncated && (originalMessage.body?.length ?? 0) < 20_000;
+  const imageIntake = readPassiveImageIntake(enquiry);
+  const passiveImage = !!(imageIntake && !enquiry.items.length && originalMessage?.channel==="EMAIL" &&
+    originalMessage.id===imageIntake.messageId && originalMessage.processingStatus==="NEEDS_REVIEW" &&
+    !sourceMeta.attachmentFetchIncomplete && !sourceMeta.bodyTruncated &&
+    enquiry.attachments.length===imageIntake.attachments.length &&
+    enquiry.attachments.every(file=>imageIntake.attachments.some(known=>known.id===file.id &&
+      known.sha256===file.sha256 && file.processingStatus==="NEEDS_REVIEW")));
   const priceReplyDrafts = sellingTab ? await db.customerPriceReply.findMany({
     where: { message: { enquiryId: enquiry.id } },
     include: { message: { select: { body: true, channel: true, receivedAt: true, subject: true, fromAddress: true } }, product: { select: { sku: true, name: true } } },
@@ -446,7 +454,7 @@ export default async function EnquiryDetailPage({
     : null;
   const buyerQuestionRows = new Set(buyerClarification?.questions.map(q => q.lineId) ?? []);
   const rowsForSourceReview = rowsToCheck.filter(({ item }) => !buyerQuestionRows.has(item.id));
-  const requestReview = passiveProducts ? null : enquiryReviewPresentation({
+  const requestReview = (passiveProducts || passiveImage) ? null : enquiryReviewPresentation({
     status: enquiry.status,
     classification: enquiry.classification,
     requiresReview: enquiry.requiresReview,
@@ -463,6 +471,7 @@ export default async function EnquiryDetailPage({
     status: enquiry.status,
     requestReview,
     passiveProducts,
+    passiveImage,
     productCount: enquiry.items.length,
     productBlockers: total - readyForRfq,
     sourcingBlockers,
@@ -512,8 +521,8 @@ export default async function EnquiryDetailPage({
         customerName={enquiry.customerName || enquiry.customerPhone || "Customer enquiry"}
         location={enquiry.deliveryLocation ?? null}
         deliveryLabel={deliveryLabelFor(workspaceDeliveryDate)}
-        statusLabel={businessStageLabel(enquiry.status, latestQuote, passiveProducts)}
-        statusTone={passiveProducts ? "neutral" : statusTone(enquiry.status)}
+        statusLabel={businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
+        statusTone={(passiveProducts || passiveImage) ? "neutral" : statusTone(enquiry.status)}
         receivedLabel={formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
         enquiryId={enquiry.id}
         activeTab={activeTab}
@@ -597,7 +606,10 @@ export default async function EnquiryDetailPage({
 
       {productsTab ? (
         <section id="products" aria-labelledby="products-title" className="min-w-0 space-y-4">
-        {passiveProducts ? <PassiveProductEvidence lines={enquiry.items.map(item => {
+        {passiveImage ? <div className="space-y-1 rounded-control border border-line p-4">
+          <h2 id="products-title" className="text-sm font-semibold text-ink">{passiveImageReason}</h2>
+          <p className="text-sm text-soft">{passiveImageDetail}</p>
+        </div> : passiveProducts ? <PassiveProductEvidence lines={enquiry.items.map(item => {
           const readiness = procurementReadiness(item);
           const { procurementEvidence } = parseJson<Partial<PacketItem>>(item.extractedJson, {});
           return { id: item.id, lineNo: item.lineNo, description: item.description, quantity: item.quantity, unit: item.unit,
@@ -1490,7 +1502,7 @@ export default async function EnquiryDetailPage({
           </ul>
         </details>
       ) : null}
-          {!passiveProducts && <DocumentReviewCard
+          {!passiveProducts && !passiveImage && <DocumentReviewCard
 
             attachments={enquiry.attachments}
 

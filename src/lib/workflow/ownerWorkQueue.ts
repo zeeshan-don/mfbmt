@@ -1,3 +1,4 @@
+import { hasPassiveImageIntake } from "./passiveImageIntake";
 import { hasPassiveProductRouting } from "./passiveProductRouting";
 import { db } from "../db";
 import {requireTenantId} from "../tenant";
@@ -104,6 +105,7 @@ async function firstActionableEnquiries() {
         status: true,
         createdAt: true,
         items: { where: { reviewStatus: "NEEDS_CLARIFICATION" }, select: { id: true } },
+        _count: {select:{items:{where:{retiredAt:null,reviewStatus:{not:"REJECTED"}}}}},
       },
     });
   let batch=await page();
@@ -111,7 +113,7 @@ async function firstActionableEnquiries() {
   // The first 30 deals may all be running unattended. Page past them rather
   // than allowing passive records to crowd an actionable incident off the queue.
   while(true) {
-    results.push(...batch.filter(row=>!hasPassiveProductRouting(row)));
+    results.push(...batch.filter(row=>!hasPassiveProductRouting(row) && !hasPassiveImageIntake(row,row._count.items)));
     if(results.length>=30 || batch.length<30) break;
     batch=await page(batch[batch.length-1].id);
   }

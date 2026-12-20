@@ -1,3 +1,4 @@
+import { hasPassiveImageIntake, passiveImageReason } from "../workflow/passiveImageIntake";
 import { hasPassiveProductRouting, passiveProductReviewReason, passiveProductReadyReason } from "../workflow/passiveProductRouting";
 import { db } from "../db";
 import { parseJson } from "../json";
@@ -66,11 +67,12 @@ const STAGE_LABELS: Record<string, string> = {
   IGNORED: "Ignored",
 };
 
-export function businessStageLabel(status: string, quotation?: { status?: string | null; outcome?: string | null } | null, passiveProducts = false): string {
+export function businessStageLabel(status: string, quotation?: { status?: string | null; outcome?: string | null } | null, passiveProducts = false, passiveImage = false): string {
   if (quotation?.outcome === "WON") return "Customer confirmed";
   if (quotation && ["APPROVED", "SENT"].includes(quotation.status ?? "")) {
     return quotation.status === "SENT" ? "Quotation sent" : "Quotation ready";
   }
+  if (passiveImage && status==="NEEDS_REVIEW") return passiveImageReason;
   if (passiveProducts && ["READY","NEEDS_REVIEW"].includes(status)) return "Product details recorded";
   return STAGE_LABELS[status] ?? status.toLowerCase().replaceAll("_", " ");
 }
@@ -226,7 +228,7 @@ export async function activeEnquiryRows(limit = 6): Promise<ActiveEnquiryRow[]> 
       value: quotation?.total ?? null,
       currency: quotation?.currency ?? enquiry.currency ?? "AED",
       stage: enquiry.status,
-      stageLabel: businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry)),
+      stageLabel: businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry), hasPassiveImageIntake(enquiry,enquiry._count.items)),
       dueLabel: enquiry.deliveryDate
         ? enquiry.deliveryDate.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })
         : "—",
@@ -282,15 +284,15 @@ export async function actionableProductCounts() {
   if (reviewCount || clarificationCount) {
     let cursor: string | undefined;
     for (;;) {
-      const candidates: {id:string;status:string;reviewReason:string|null;extractedJson:string|null;_count:{items:number}}[] =
+      const candidates: {id:string;status:string;reviewReason:string|null;extractedJson:string|null;items:{id:string}[];_count:{items:number}}[] =
         await db.enquiry.findMany({ where: { archivedAt: null,
-          OR: [{status:"NEEDS_REVIEW",reviewReason:passiveProductReviewReason},
+          OR: [{status:"NEEDS_REVIEW",reviewReason:{in:[passiveProductReviewReason,passiveImageReason]}},
             {status:"READY",reviewReason:passiveProductReadyReason,
               items:{some:{retiredAt:null, reviewStatus:"NEEDS_CLARIFICATION"}}}] },
           orderBy:{id:"asc"}, take:64, ...(cursor?{cursor:{id:cursor},skip:1}:{}),
-          select: {id:true,status:true,reviewReason:true,extractedJson:true,
+          select: {id:true,status:true,reviewReason:true,extractedJson:true,items:{where:{retiredAt:null,reviewStatus:{not:"REJECTED"}},select:{id:true},take:1},
             _count:{select:{items:{where:{retiredAt:null,reviewStatus:"NEEDS_CLARIFICATION"}}}}} });
-      for (const candidate of candidates.filter(hasPassiveProductRouting)) {
+      for (const candidate of candidates.filter(e=>hasPassiveProductRouting(e)||hasPassiveImageIntake(e,e.items.length))) {
         if (candidate.status === "NEEDS_REVIEW") needsReview--;
         clarifications -= candidate._count.items;
       }

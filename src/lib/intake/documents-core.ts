@@ -1100,7 +1100,7 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
       unreadable: true,
       images: photo ? [photo] : undefined,
       format: detection.format,
-      metadata: { width, height, frameCount },
+      metadata: { width, height, frameCount, imageReaderState:"OCR_DISABLED" },
     };
   }
 
