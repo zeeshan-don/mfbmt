@@ -67,7 +67,7 @@ it("observes four real mail-worker outcomes without treating an empty review que
        spec:x.fastenerSpecJson,review:x.reviewStatus,stock:x.inventoryStatus,fromStock:x.quantityFromStock,toSource:x.quantityToSource,matchedProduct:x.matchedProductId})),
       plan:{sendable:plan.lines,uncovered:plan.uncovered},captured:sends.map(s=>({kind:s.kind,role:s.mailboxRole,outcome:s.outcome})),externalAttempts:httpAttempt,duplicateBefore:before,duplicateAfter:after};
     if(process.env.ARGUS_INTEGRATION_RECEIPT_DIR)writeFileSync(path.join(process.env.ARGUS_INTEGRATION_RECEIPT_DIR,"mixed-observed.json"),JSON.stringify(result,null,2));
-    expect(lines.map(l=>l.quantity)).toEqual([3,25,20,5]);expect(after).toEqual(before);expect(httpAttempt).toEqual([]);
+    expect(lines.map(l=>l.quantity)).toEqual([3,25,20,5]);expect(JSON.parse(lines[2].fastenerSpecJson!).lengthMm).toBeNull();expect(procurementReadiness(lines[2]).canRequest).toBe(false);expect(after).toEqual(before);expect(httpAttempt).toEqual([]);
     // This test checks faithful intake and observes commercial progress, not full release acceptance.
   });}finally{f.mockRestore();await rawDb.$disconnect();}
 },90000);

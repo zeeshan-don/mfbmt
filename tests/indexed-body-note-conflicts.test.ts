@@ -64,3 +64,10 @@ describe("reconcile source-bound item notes without changing the written request
       .toEqual([{field:"grade",reason:expect.stringContaining("8A and 8")}]);
   });
 });
+
+import {authoredBoltDescriptionConflict} from "../src/lib/intake/indexedBodyNoteConflicts";
+describe("explicit overall length in a single source description",()=>{
+ const base="Hex bolt M39 x 240 mm, overall length 240 mm; ";
+ it("marks conflicting but equivalent labels apart",()=>{expect(authoredBoltDescriptionConflict(base+"item text: overall length 200 mm")).toMatchObject([{field:"lengthMm"}]);expect(authoredBoltDescriptionConflict(base+"overall length: 240.0 mm")).toEqual([]);});
+ it.each(["THREAD LENGTH 80mm","washer overall length 200mm","M24 overall length 200mm","previous overall length 200mm","alternative overall length 200mm"])("doesn't compare sibling roles or prior values: %s",suffix=>expect(authoredBoltDescriptionConflict(base+suffix)).toEqual([]));
+});

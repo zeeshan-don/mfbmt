@@ -8,7 +8,7 @@ import { hasValveTypePrefix } from "../catalog/categories";
 import { valveOperationFromLine, valveTypeFromLine } from "../catalog/valveIntake";
 import { normalizeSize } from "../catalog/normalize";
 import { readDemandTable, type DemandRow } from "./procurementTable";
-import { indexedBodyNoteConflicts } from "./indexedBodyNoteConflicts";
+import { authoredBoltDescriptionConflict, indexedBodyNoteConflicts } from "./indexedBodyNoteConflicts";
 import { indexTechnicalClauses, rankTechnicalClauses, type ClauseCandidate } from "./technicalClauses";
 
 type Role = "PROCUREMENT_DEMAND" | "TECHNICAL_REFERENCE" | "CORRESPONDENCE" | "UNKNOWN";
@@ -456,6 +456,11 @@ function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: S
   const noteConflicts = verifiedAuthoredBodyDocumentId === row.sourceDocumentId &&
     row.filename === "Email body" && typeof sourceNote === "string" &&
     /^;\s*item\s+(?:text|note)\s*:/i.test(sourceNote) ? indexedBodyNoteConflicts(row.description, sourceNote) : [];
+  if (verifiedAuthoredBodyDocumentId === row.sourceDocumentId && row.filename === "Email body" && row.issues.length===0) {
+    for (const conflict of authoredBoltDescriptionConflict(row.description)) {
+      if(!noteConflicts.some(v=>v.field===conflict.field)) noteConflicts.push(conflict);
+    }
+  }
   const conflictReasons = new Map(noteConflicts.map(conflict => [
     "technical_conflict:" + conflict.field, conflict.reason,
   ]));
