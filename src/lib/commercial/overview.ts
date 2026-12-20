@@ -269,16 +269,12 @@ export async function recentActivityRows(limit = 5): Promise<ActivityRow[]> {
   });
 }
 
-export async function attentionRows(_overview: BusinessOverview): Promise<AttentionRow[]> {
-  const [reviewCount, clarificationCount, lateDeliveries, blockedFindings] = await Promise.all([
+export async function actionableProductCounts() {
+  const [reviewCount, clarificationCount] = await Promise.all([
     db.enquiry.count({ where: { archivedAt: null, status: "NEEDS_REVIEW" } }),
     db.enquiryItem.count({
       where: { retiredAt: null, reviewStatus: "NEEDS_CLARIFICATION", enquiry: { archivedAt: null } },
     }),
-    db.purchaseOrder.count({
-      where: { expectedDeliveryDate: { lt: new Date() }, status: { notIn: ["RECEIVED", "COMPLETED", "CANCELLED"] } },
-    }),
-    db.commercialFinding.count({ where: { status: "OPEN", comparison: { enquiry: { archivedAt: null } } } }),
   ]);
   let needsReview = reviewCount, clarifications = clarificationCount;
   // Read matching marker candidates in bounded pages. Fail open to human-visible
@@ -302,6 +298,17 @@ export async function attentionRows(_overview: BusinessOverview): Promise<Attent
       cursor = candidates[candidates.length - 1].id;
     }
   }
+  return {needsReview: Math.max(0,needsReview), clarifications: Math.max(0,clarifications)};
+}
+
+export async function attentionRows(_overview: BusinessOverview): Promise<AttentionRow[]> {
+  const [{needsReview,clarifications},lateDeliveries,blockedFindings] = await Promise.all([
+    actionableProductCounts(),
+    db.purchaseOrder.count({
+      where: { expectedDeliveryDate: { lt: new Date() }, status: { notIn: ["RECEIVED", "COMPLETED", "CANCELLED"] } },
+    }),
+    db.commercialFinding.count({ where: { status: "OPEN", comparison: { enquiry: { archivedAt: null } } } }),
+  ]);
   const rows: AttentionRow[] = [];
   if (needsReview > 0) rows.push({ count: needsReview, label: "Enquir" + (needsReview === 1 ? "y needs" : "ies need") + " review", href: "/enquiries?status=NEEDS_REVIEW", tone: "warn" });
   if (clarifications > 0) rows.push({ count: clarifications, label: "Specification" + (clarifications === 1 ? "" : "s") + " unclear", href: "/enquiries?filter=clarify", tone: "warn" });

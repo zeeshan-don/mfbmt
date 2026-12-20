@@ -2,9 +2,13 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const db = vi.hoisted(()=>({enquiry:{count:vi.fn(),findMany:vi.fn()},enquiryItem:{count:vi.fn()},
-  purchaseOrder:{count:vi.fn()},commercialFinding:{count:vi.fn()}}));
+  approval:{count:vi.fn()}, backgroundJob:{count:vi.fn()},purchaseOrder:{count:vi.fn()},commercialFinding:{count:vi.fn()}}));
 vi.mock("@/lib/db",()=>({db}));
-vi.mock("@/lib/auth",()=>({requirePermission:async()=>({organizationId:"o",organizationTimezone:"Asia/Dubai"})}));
+vi.mock("@/lib/auth",()=>({requireOwner:async()=>({organizationTimezone:"Asia/Dubai"}),requirePermission:async()=>({organizationId:"o",organizationTimezone:"Asia/Dubai"})}));
+vi.mock("@/lib/integrations/health",()=>({getIntegrationHealth:async()=>[]}));
+vi.mock("@/lib/outbound/messages",()=>({recentOutboundMessages:async()=>[]}));
+vi.mock("@/app/(app)/observability/outbound-actions",()=>({reconcileOutboundAction:vi.fn()}));
+import ObservabilityPage from "@/app/(app)/observability/page";
 import EnquiriesPage from "@/app/(app)/enquiries/page";
 import { PassiveProductEvidence } from "@/components/passive-product-evidence";
 import { EnquiryWorkspaceOverview } from "@/components/enquiry-workspace-overview";
@@ -56,5 +60,14 @@ describe("passive products at owner-facing entry points",()=>{
     expect(filtered).toContain("enq-M");expect(filtered).not.toContain("enq-A");
     const all=renderToStaticMarkup(await EnquiriesPage({searchParams:Promise.resolve({})}));
     expect(all).toContain("enq-M");expect(all).toContain("enq-A");expect(all).toContain("Product details recorded");
+  });
+  it("observability reports actual owner workload without suppressing independent failures",async()=>{
+    db.enquiry.count.mockResolvedValue(2);db.enquiryItem.count.mockResolvedValue(1);
+    db.enquiry.findMany.mockResolvedValue([{...held,_count:{items:1}}]);
+    db.approval.count.mockResolvedValue(3);db.backgroundJob.count.mockResolvedValueOnce(4).mockResolvedValueOnce(2);
+    const html=renderToStaticMarkup(await ObservabilityPage());
+    expect(html).toMatch(/Enquiries needing owner review<\/p><p[^>]*>1<\/p>/);
+    expect(html).toMatch(/Failed jobs<\/p><p[^>]*>4<\/p>/);
+    expect(html).toMatch(/Pending approvals<\/p><p[^>]*>3<\/p>/);
   });
 });
