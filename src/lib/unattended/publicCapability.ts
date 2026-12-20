@@ -1,6 +1,22 @@
 import { normalizeGrade, normalizeMaterial, normalizeSize } from "../catalog/normalize";
 import { a333Grade, a350Grade, a351CastGrade, compareSupplierSpecificationRoles, flangeNominalSizeEvidence, gateValveNominalSizeMatches, a333PipeNominalSizeMatches, normalizeA352Grade, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 
+/** A literal M-size can be a fastener diameter, but a model number, a broad
+ * size list and a nearby product are not proof that a listing stocks the row. */
+function exactPublicMetricFastenerDiameter(description:string,size:string,observed:string): boolean {
+  const diameter=/^M\s*(\d{1,3}(?:\.\d+)?)$/i.exec(size.trim());
+  if (!diameter || +diameter[1]<=0 || +diameter[1]>150 ||
+      !/\b(?:bolts?|nuts?|washers?|screws?|studs?|threaded\s+(?:rods?|bars?))\b/i.test(description)) return false;
+  const exactSizes=(v:string)=>new Set([...v.matchAll(/\bM\s*(\d{1,3}(?:\.\d+)?)(?=$|[\s,;:/()\-]|\.(?!\d)|[x×]\s*\d)/gi)].map(m=>+m[1]));
+  const expected=+diameter[1], sourceSizes=exactSizes(description), publicSizes=exactSizes(observed);
+  if (sourceSizes.size!==1 || !sourceSizes.has(expected) || publicSizes.size!==1 || !publicSizes.has(expected)) return false;
+  const phrase=(v:string)=>" "+v.toLowerCase().replace(/[^a-z0-9]+/g," ").trim()+" ";
+  const product=phrase(description);
+  return observed.split(/\r?\n/).some(line =>
+    !/\b(?:not|except|obsolete|alternatives?|replaces?|substitutes?|compatible|suitable\s+for|designed\s+for|works?\s+with|for\s+use\s+with|unavailable|models?|ref(?:erence)?\s*(?:no\.?|#)|part\s*(?:no\.?|#))\b/i.test(line) &&
+    phrase(line).includes(product) && exactSizes(line).has(expected));
+}
+
 /** Extra web gate: unlike a tenant-vetted product or written quote, silence in a
  * public listing cannot corroborate a required specification. */
 export function missingPublicCapability(item: {
@@ -29,7 +45,7 @@ export function missingPublicCapability(item: {
     needs(item.material,"material",roles.materialEvidenceConfirmed ||
       !!(structured.material && normalizeMaterial(item.material)===normalizeMaterial(structured.material))),
     needs(item.grade,"grade",specializedGrade || !!(structured.grade && normalGrade(item.grade)===normalGrade(structured.grade))),
-    size && !sizeConfirmed && !(/(?:^[DNPS]{2,3}\s*\d|\d\s*(?:mm|in(?:ch(?:es)?)?\b)|\d[″"])/i.test(size) && states(size)) ? "nominal size" : null,
+    size && !sizeConfirmed && !exactPublicMetricFastenerDiameter(item.description,size,observed) && !(/(?:^[DNPS]{2,3}\s*\d|\d\s*(?:mm|in(?:ch(?:es)?)?\b)|\d[″"])/i.test(size) && states(size)) ? "nominal size" : null,
     needs(item.standard,"dimensional or design standard",
       !!(structured.standard && token(item.standard ?? "")===token(structured.standard))),
     needs(item.schedule,"schedule",states("schedule " + (item.schedule ?? "").replace(/^(?:sch(?:edule)?)[ .-]*/i,"")) ||

@@ -17,6 +17,20 @@ describe("Argus automatic RFQ shortlist", () => {
     expect(missingPublicCapability(request,{size:"2 in"},"2 inch gate valve SS316 API 600 NACE MR0175")).toBeNull();
   });
 
+  it("requires an exact source product for an M-size fastener when the page has no parsed size field", () => {
+    const request = { description:"Bright zinc threaded rod M18 1 m", size:"M18" };
+    expect(missingPublicCapability(request, {}, "Bright zinc threaded rod M18 1 m")).toBeNull();
+    expect(missingPublicCapability({...request, grade:"8.8"}, {}, request.description)).toMatch(/grade/i);
+    expect(missingPublicCapability(request, {}, "Threaded rod, model M18")).toMatch(/nominal size/i);
+    expect(missingPublicCapability(request, {}, "Bright zinc threaded rod M180 1 m")).toMatch(/nominal size/i);
+    expect(missingPublicCapability(request, {}, request.description + " and M20")).toMatch(/nominal size/i);
+    expect(missingPublicCapability(request, {}, "Not available: "+request.description)).toMatch(/nominal size/i);
+    expect(missingPublicCapability(request, {}, "Protective sleeve suitable for "+request.description)).toMatch(/nominal size/i);
+    expect(missingPublicCapability(request, {}, "Bright zinc threaded rod 1 m\nSize M18 on another item")).toMatch(/nominal size/i);
+    const other={description:"Industrial proximity sensor M18",size:"M18"};
+    expect(missingPublicCapability(other, {}, other.description)).toMatch(/nominal size/i);
+  });
+
   it("takes the three best-qualified bidders even when candidates arrive weakest first", () => {
     const candidates = [
       vendor("generic", { relevanceScore: 1 }),
