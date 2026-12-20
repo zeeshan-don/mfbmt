@@ -26,6 +26,8 @@ describe("Argus automatic RFQ shortlist", () => {
     expect(missingPublicCapability(request, {}, request.description + " and M20")).toMatch(/nominal size/i);
     expect(missingPublicCapability(request, {}, "Not available: "+request.description)).toMatch(/nominal size/i);
     expect(missingPublicCapability(request, {}, "Protective sleeve suitable for "+request.description)).toMatch(/nominal size/i);
+    expect(missingPublicCapability(request, {}, "Accessory for "+request.description)).toMatch(/nominal size/i);
+    expect(missingPublicCapability(request, {}, "Spare parts for "+request.description)).toMatch(/nominal size/i);
     expect(missingPublicCapability(request, {}, "Bright zinc threaded rod 1 m\nSize M18 on another item")).toMatch(/nominal size/i);
     const other={description:"Industrial proximity sensor M18",size:"M18"};
     expect(missingPublicCapability(other, {}, other.description)).toMatch(/nominal size/i);

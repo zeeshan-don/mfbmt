@@ -13,7 +13,7 @@ function exactPublicMetricFastenerDiameter(description:string,size:string,observ
   const phrase=(v:string)=>" "+v.toLowerCase().replace(/[^a-z0-9]+/g," ").trim()+" ";
   const product=phrase(description);
   return observed.split(/\r?\n/).some(line =>
-    !/\b(?:not|except|obsolete|alternatives?|replaces?|substitutes?|compatible|suitable\s+for|designed\s+for|works?\s+with|for\s+use\s+with|unavailable|models?|ref(?:erence)?\s*(?:no\.?|#)|part\s*(?:no\.?|#))\b/i.test(line) &&
+    !/\b(?:not|except|obsolete|alternatives?|replaces?|substitutes?|compatible|suitable\s+for|designed\s+for|works?\s+with|for\s+use\s+with|accessor(?:y|ies)\s+for|(?:(?:spare|replacement)\s+parts?|replacement)\s+for|unavailable|models?|ref(?:erence)?\s*(?:no\.?|#)|part\s*(?:no\.?|#))\b/i.test(line) &&
     phrase(line).includes(product) && exactSizes(line).has(expected));
 }
 
