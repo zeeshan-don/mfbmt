@@ -76,6 +76,7 @@ export type IngestInput = {
   whatsappReplyToId?: string;
 };
 
+const contradictoryEmailSenderReason = "The recorded sender information disagrees. Confirm the original sender before sourcing.";
 const ambiguousAuthoredInlineReason="More than one attachment claims the same image in the current email. Obtain a clean copy with the intended image before sourcing.";
 
 export type IngestResult = {
@@ -101,6 +102,24 @@ export async function isSenderExcluded(input: {
     category: match?.category ?? null,
     identifier: match?.identifier ?? null,
   };
+}
+
+/** A provider thread can include multiple participants. Only the current message's
+ * recorded From binds an email enquiry to a tenant contact; Reply-To and the
+ * conversation's original contact cannot substitute for it. */
+function recordedEmailFrom(raw: string, headers?: Record<string, string> | null) {
+  const address = parseEmailAddress(raw);
+  const contradictory = Object.entries(headers ?? {}).some(([name, value]) =>
+    /^from$/i.test(name.trim()) && (typeof value !== "string" || parseEmailAddress(value) !== address));
+  return { address, contradictory };
+}
+
+async function exactInboundEmailContacts(email: string) {
+  if (!email) return [];
+  return db.contact.findMany({
+    where: { email: { equals: email, mode: "insensitive" } },
+    select: { id: true, kind: true, email: true, phone: true, name: true },
+  });
 }
 
 async function resolveContact(input: {
@@ -423,12 +442,19 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
   }
   if (message.enquiryId) return { outcome: "enquiry_exists", enquiryId: message.enquiryId };
 
-  const contact = message.conversation.contact;
-  const identifiers = [
+  const senderHeaders = parseJson<{ emailHeaders?: Record<string, string> | null }>(message.rawMeta, {}).emailHeaders;
+  const emailFrom = message.channel === "EMAIL" ? recordedEmailFrom(message.fromAddress, senderHeaders) : null;
+  const emailContacts = emailFrom ? await exactInboundEmailContacts(emailFrom.address) : [];
+  const contact = emailFrom
+    ? !emailFrom.contradictory && emailContacts.length === 1 ? emailContacts[0] : null
+    : message.conversation.contact;
+  // Keep existing privacy exclusions for the actual sender's verified contact
+  // aliases, never for a different participant from the quoted thread.
+  const identifiers = (emailFrom ? [emailFrom.address, ...emailContacts.map(row => canonicalPhone(row.phone))] : [
     canonicalPhone(message.fromAddress),
     canonicalPhone(contact?.phone),
     parseEmailAddress(contact?.email) || parseEmailAddress(message.fromAddress),
-  ].filter(Boolean);
+  ]).filter(Boolean);
 
   // The exclusion list can change between receipt and processing.
   const exclusion = await findExclusion(identifiers);
@@ -478,12 +504,12 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
 
   const attachmentCount = await db.attachment.count({ where: { messageId: message.id } });
 
-  const unknownSender = await isUnknownSender({
-    phone: canonicalPhone(contact?.phone ?? message.fromAddress),
-    email: parseEmailAddress(contact?.email) || parseEmailAddress(message.fromAddress),
+  const unknownSender = Boolean(emailFrom?.contradictory) || await isUnknownSender({
+    phone: emailFrom ? canonicalPhone(contact?.phone) : canonicalPhone(contact?.phone ?? message.fromAddress),
+    email: emailFrom ? emailFrom.address : parseEmailAddress(contact?.email) || parseEmailAddress(message.fromAddress),
     contactKind: contact?.kind,
   });
-  const allowAi = !unknownSender || env.AI_FOR_UNKNOWN_SENDERS === "true";
+  const allowAi = !emailFrom?.contradictory && (!unknownSender || env.AI_FOR_UNKNOWN_SENDERS === "true");
 
   const authored=message.channel==="EMAIL" ? scopeRetainedCustomerEmail(message.body??"",message.subject,
     parseJson<{htmlReplyScope?:StoredHtmlReplyScope}>(message.rawMeta,{}).htmlReplyScope) : null;
@@ -572,8 +598,10 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
         reviewReason:
           attachmentTrouble
             ? message.channel==="EMAIL" ? "The email provider did not supply the complete attachment set. Recover the missing source before sourcing." : "An attachment could not be downloaded from WhatsApp. Ask the customer to re-send it or upload it manually."
+            : emailFrom?.contradictory
+              ? contradictoryEmailSenderReason
             : unknownSender
-              ? "First message from an unknown sender: classified locally, not sent to an AI service. Confirm it is a quotation request."
+              ? "First message from an unknown sender: classified locally, not sent to an AI service. Confirm the sender before sourcing."
               : cls === "UNCLEAR"
                 ? `The system could not confirm this is a quotation request. ${classification.result.reason}`
                 : classification.aiError
@@ -654,6 +682,8 @@ export async function extractEnquiryById(
 
   const updateEnquiryStatus = ["NEW", "EXTRACTING", "NEEDS_REVIEW", "READY"].includes(enquiry.status);
   const sourceMessage = await db.message.findUnique({ where: { enquiryId: enquiry.id } });
+  const sourceMeta = parseJson<{attachmentFetchIncomplete?:boolean;bodyTruncated?:boolean;simpleBodyTable?:boolean;htmlReplyScope?:StoredHtmlReplyScope;emailHeaders?:Record<string,string>|null}>(sourceMessage?.rawMeta ?? "{}",{});
+  const sourceEmailFrom = sourceMessage?.channel === "EMAIL" ? recordedEmailFrom(sourceMessage.fromAddress, sourceMeta.emailHeaders) : null;
   // A stale or manually retried job cannot choose an original from the two CID
   // candidates or pass either one to the document extraction pipeline.
   if (sourceMessage?.channel==="EMAIL" &&
@@ -673,7 +703,7 @@ export async function extractEnquiryById(
   const documents: SourceDocument[] = [];
 
   let packageResult: ProcessDocumentPackageResult | null = null;
-  if (enquiry.attachments.length > 0) {
+  if (enquiry.attachments.length > 0 && !sourceEmailFrom?.contradictory) {
     try {
       packageResult = await processDocumentPackage({
         key: `enquiry:${enquiry.id}`,
@@ -743,13 +773,13 @@ export async function extractEnquiryById(
     }
   }
 
-  const sourceMeta = parseJson<{attachmentFetchIncomplete?:boolean;bodyTruncated?:boolean;simpleBodyTable?:boolean;htmlReplyScope?:StoredHtmlReplyScope}>(sourceMessage?.rawMeta ?? "{}",{});
   const sourceMatches=sourceMessage?.body===enquiry.rawText;
   const authored=sourceMessage?.channel==="EMAIL" ? scopeRetainedCustomerEmail(enquiry.rawText,sourceMessage.subject,
     sourceMatches?sourceMeta.htmlReplyScope:sourceMeta.htmlReplyScope&&{authoredLineCount:null,authoredHasTable:true}) : null;
   const email = { id: sourceMessage?.id ?? enquiry.id, body: authored?.body ?? enquiry.rawText, subject: authored?.subject ?? sourceMessage?.subject };
   const recoveredSource = documents.some((doc) => doc.recoveredFromSaved === true || !doc.text && doc.unreadable);
   const packet = classifyProcurementPacket(documents, email);
+  if (sourceEmailFrom?.contradictory) packet.issues.push(contradictoryEmailSenderReason);
   const hasAttachments = enquiry.attachments.length > 0;
   const sourceIncomplete = sourceMessage?.channel==="EMAIL" && (sourceMeta.attachmentFetchIncomplete===true || sourceMeta.bodyTruncated===true || (sourceMessage.body?.length ?? 0)>=20_000);
   if (sourceIncomplete) packet.issues.push(sourceMeta.attachmentFetchIncomplete
@@ -795,15 +825,23 @@ export async function extractEnquiryById(
         });
         verifiedBody = !ambiguousBodyTableQuantity;
         if (parsed.rows.some(r=>!r.unit)) packet.issues.push(unknownBodyUnitReason);
-        const customer = enquiry.contactId ? await db.contact.findUnique({where:{id:enquiry.contactId},select:{kind:true}}) : null;
-        knownBodyCustomer = customer?.kind==="CUSTOMER";
+        const customers = sourceEmailFrom?.address && !sourceEmailFrom.contradictory
+          ? await exactInboundEmailContacts(sourceEmailFrom.address) : [];
+        knownBodyCustomer = customers.length === 1 &&
+          customers[0].kind === "CUSTOMER" && customers[0].id === enquiry.contactId;
         const role=packet.decisions.find(d=>d.sourceDocumentId===sourceMessage.id);
         if(role) Object.assign(role,{role:"PROCUREMENT_DEMAND",decision:"EXTRACT_ROWS",confidence:ambiguousBodyTableQuantity ? 0.8 : 1,
           rationale:ambiguousBodyTableQuantity ? "Original body rows were captured, but a written quantity needs clarification." :
             "Each requested body row, including its quantity and unit, maps to a unique span in the retained message."});
-        if (!knownBodyCustomer || sourceMessage.direction!=="INBOUND" || enquiry.classification!=="RFQ" ||
-          (enquiry.classificationConfidence ?? 0)<0.65 || /could not be downloaded/i.test(enquiry.reviewReason ?? "")) {
-          packet.issues.push("The source rows were read, but this sender or quotation request still needs confirmation.");
+        if (!sourceEmailFrom?.contradictory && !knownBodyCustomer) {
+          packet.issues.push("This email address is not a confirmed buyer for this workspace. Confirm the sender before sourcing.");
+        }
+        if (sourceMessage.direction !== "INBOUND" || enquiry.classification !== "RFQ" ||
+          (enquiry.classificationConfidence ?? 0) < 0.65) {
+          packet.issues.push("The message still needs confirmation as an inbound request for a quotation before sourcing.");
+        }
+        if (/could not be downloaded/i.test(enquiry.reviewReason ?? "")) {
+          packet.issues.push("The previously reported source download failure still needs confirmation before sourcing.");
         }
       }
     }
@@ -853,12 +891,14 @@ export async function extractEnquiryById(
   // Creating this enquiry does not make a first-time sender a trusted contact.
   const visualReviewDocuments = new Set(packet.visionReviewDocuments);
   const visualReviewOnly = visualReviewDocuments.size > 0;
-  let mayReadVisualCandidates = !visualReviewOnly || enquiry.channel === "MANUAL" || env.AI_FOR_UNKNOWN_SENDERS === "true";
-  if (!mayReadVisualCandidates && sourceMessage?.direction === "INBOUND" && enquiry.contactId) {
+  let mayReadVisualCandidates = !sourceEmailFrom?.contradictory &&
+    (!visualReviewOnly || enquiry.channel === "MANUAL" || env.AI_FOR_UNKNOWN_SENDERS === "true");
+  if (!mayReadVisualCandidates && !sourceEmailFrom?.contradictory && sourceMessage?.direction === "INBOUND" && enquiry.contactId) {
     const contact = await db.contact.findUnique({
-      where: { id: enquiry.contactId }, select: { kind: true },
+      where: { id: enquiry.contactId }, select: { kind: true, email: true },
     });
-    mayReadVisualCandidates = Boolean(contact?.kind === "CUSTOMER");
+    mayReadVisualCandidates = contact?.kind === "CUSTOMER" &&
+      (!sourceEmailFrom || (Boolean(sourceEmailFrom.address) && parseEmailAddress(contact.email) === sourceEmailFrom.address));
   }
   const allowedDemandDocuments = packet.demandDocuments.filter((doc) =>
     !visualReviewDocuments.has(doc) || mayReadVisualCandidates,
@@ -870,7 +910,7 @@ export async function extractEnquiryById(
   const organization = await getCurrentOrganization();
   const industrialSpecs = organization?.procurementProfile === "INDUSTRIAL";
   const limits = await getOrgLimits();
-  const useLegacyReader = allowedDemandDocuments.length > 0 || directMessage;
+  const useLegacyReader = !sourceEmailFrom?.contradictory && (allowedDemandDocuments.length > 0 || directMessage);
   let legacy = useLegacyReader
     ? await extractEnquiry({
         text: directMessage ? email.body : "", subject: null, documents: extractionDocuments,
@@ -976,7 +1016,7 @@ export async function extractEnquiryById(
   // Independently review ambiguous specs before the first persist/queue. The
   // reviewer can hold a line but does not rewrite customer requirements.
   const governor = await governExtraction({
-    enquiryId: enquiry.id, items: verifiedVisual || (verifiedBody && !knownBodyCustomer && env.AI_FOR_UNKNOWN_SENDERS!=="true") ? [] : extraction.items,
+    enquiryId: enquiry.id, items: sourceEmailFrom?.contradictory || verifiedVisual || (verifiedBody && !knownBodyCustomer && env.AI_FOR_UNKNOWN_SENDERS!=="true") ? [] : extraction.items,
     sourceDocuments: extractionDocuments, body: directMessage ? email.body : "",
   });
   const packetEvidence = { governor, bodyVerification:verifiedBody && flatBody.kind==="verified" ? {method:"original_body_cells",scope:"source_body_rows_only",headersOriginal:flatBody.headersOriginal,completeBody:!flatBody.unresolvedContext,spans:flatBody.spans,...(flatBody.technicalAppendix?.length?{technicalAppendix:flatBody.technicalAppendix}:{})} : null, visualVerification: verifiedVisual?.method ?? null,
@@ -1392,6 +1432,7 @@ export async function extractEnquiryById(
       reviewReason: requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
+          : sourceEmailFrom?.contradictory ? contradictoryEmailSenderReason
           : sourceHistoryHold ? sourceHistoryReason
           : (ambiguousEmailQuantity || ambiguousBodyTableQuantity) ? ambiguousOrderQuantityReason
           : sourceIncomplete ? (sourceMeta.attachmentFetchIncomplete
@@ -1542,7 +1583,7 @@ export async function extractEnquiryById(
     });
   }
 
-  if (unattendedMode && items.length > 0 && !options.skipAutoSourcing && !visualReviewOnly && !sourceIncomplete && !bodyScheduleHeld && !ambiguousEmailQuantity && !sourceHistoryHold) {
+  if (unattendedMode && items.length > 0 && !sourceEmailFrom?.contradictory && !options.skipAutoSourcing && !visualReviewOnly && !sourceIncomplete && !bodyScheduleHeld && !ambiguousEmailQuantity && !sourceHistoryHold) {
     // Grouped unattended sourcing replaces the legacy per-line search/RFQ
     // pipeline. Persist one idempotent job for the normal worker entry point.
     const lineKey = sha256(items.map((item) => item.id).sort().join(",")).slice(0, 12);
@@ -1595,7 +1636,7 @@ export async function extractEnquiryById(
     });
   }
 
-  if ((sourceMessage?.channel === "WHATSAPP" || sourceMessage?.channel === "EMAIL") && enquiry.attachments.length === 0 && !sourceIncomplete && !bodyScheduleHeld && !ambiguousEmailQuantity && !sourceHistoryHold) {
+  if ((sourceMessage?.channel === "WHATSAPP" || sourceMessage?.channel === "EMAIL") && enquiry.attachments.length === 0 && !sourceEmailFrom?.contradictory && !sourceIncomplete && !bodyScheduleHeld && !ambiguousEmailQuantity && !sourceHistoryHold) {
     const { prepareCustomerPriceReply } = await import("../pricing/customerPriceReply");
     await prepareCustomerPriceReply(enquiry.id).catch(async () => {
       await writeAudit({ action: "whatsapp.price_reply_draft_failed", entityType: "Enquiry", entityId: enquiry.id, actorLabel: "system" });
