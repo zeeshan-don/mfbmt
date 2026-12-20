@@ -92,3 +92,36 @@ describe("wrapped indexed body schedules", () => {
     expect(verifyBodySchedule(changed)).toMatchObject({kind:"hold"});
   });
 });
+describe("other complete authored body formats", () => {
+  const numbered = ["Please quote these items.", "", "1.Hex bolt M12 x 40 grade A2-70-14NOS",
+    "", "2.Hex nut M12 grade 8 - 6 pcs", "", "Best regards,", "Sender"].join("\n");
+  const set = ["Kindly provide your best quotation for the items below.", "SL# Description QTY/SET Price",
+    "01 Hex bolt A4-80 + 2 Hex nut class 8 + 3 Flat washer steel", "Size: M12 x 40", "Certificate required: EN 10204 3.1",
+    "12 SET", "Best regards,", "Sender"].join("\n");
+  it("binds only the quantity after the delimiter and preserves numbered product wording", () => {
+    const proof=verifyBodySchedule(numbered);
+    expect(proof.kind).toBe("verified");
+    if (proof.kind !== "verified") throw Error("proof not verified");
+    expect(readDemandTable(proof.table,true).rows.map(r=>[r.description,r.quantity,r.unit])).toEqual([
+      ["Hex bolt M12 x 40 grade A2-70",14,"pcs"], ["Hex nut M12 grade 8",6,"pcs"]]);
+  });
+  it("keeps an explicitly ordered kit together instead of ordering the per-set quantities separately", () => {
+    const proof=verifyBodySchedule(set);
+    expect(proof).toMatchObject({kind:"verified",spans:[{from:3,to:6}],unresolvedContext:expect.any(String)});
+    if (proof.kind !== "verified") throw Error("proof not verified");
+    const [row]=readDemandTable(proof.table,true).rows;
+    expect(row).toMatchObject({description:"01 Hex bolt A4-80 + 2 Hex nut class 8 + 3 Flat washer steel",unit:"set",quantity:12});
+    expect(row.otherFields?.["Set specifications"]?.value).toBe("Size: M12 x 40\nCertificate required: EN 10204 3.1");
+  });
+  it.each([
+    numbered.replace("2.Hex", "3.Hex"),
+    numbered.replace(" - 6 pcs",""),
+    numbered+"\nPlease also quote 4 sets.",
+    set.replace("12 SET","Quantities pending"),
+    set.replace("12 SET","12 SET\nAlso quote 4 pcs."),
+    set.replace("Certificate required:", "Size:"),
+    set.replace(" + 2 Hex", " or 2 Hex"),
+  ])("holds rather than guessing at missing or conflicting rows", source => {
+    expect(verifyBodySchedule(source)).toMatchObject({kind:"hold"});
+  });
+});

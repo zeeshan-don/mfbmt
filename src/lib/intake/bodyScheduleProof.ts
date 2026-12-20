@@ -26,8 +26,12 @@ const product = (s:string) => s.length >= 2 && s.length <= 600 && /\p{L}/u.test(
  */
 export function verifyBodySchedule(body:string): Result {
   const entries:SourceLine[] = body.split(/\r?\n/).flatMap((s,i)=>s.trim() ? [{n:i+1,s:s.trim()}] : []);
+  const bundle = checkExplicitSetSchedule(body, entries);
+  if (bundle.kind !== "absent") return bundle;
   const indexed = checkWrappedIndexedSchedule(body, entries);
   if (indexed.kind !== "absent") return indexed;
+  const compact = checkCompactNumberedRequest(body, entries);
+  if (compact.kind !== "absent") return compact;
   const h = entries.map(x=>lower(x.s));
   const layouts = h.flatMap((v,i) => descHeader.test(v) && qtyHeader.test(h[i+1]??"") && uomHeader.test(h[i+2]??"")
     ? [{i,count:3,kind:"separate" as const}]
@@ -242,4 +246,88 @@ function checkWrappedIndexedSchedule(body: string, entries: readonly SourceLine[
   return {kind:"verified",headersOriginal:entries[at].s.split(/\s+(?=Description\b|Unit of Measure\b|UOM\b|Quantity\b|Qty\b|External\s*Note\b)/i),spans,
     unresolvedContext:"The numbered rows are verified. Their external item notes remain separate and may contain sourcing requirements.",
     table:{id:"email-body:indexed-wrapped:1",source:"Email body",sheet:null,page:null,slide:null,units:[],confidence:"HIGH",header:headers,rows}};
+}
+
+
+/** Read complete numbered product lists with written terminal units and
+ * quantity delimiters. A size, grade, model, or number anywhere else is not
+ * a quantity. Keep the whole series held when a row or scope is missing. */
+function checkCompactNumberedRequest(body:string, entries:readonly SourceLine[]):Result {
+  const orderLine = /^([1-9]\d{0,2})[.)]\s*(.+?)\s*[-–]\s*([0-9][\d,.]*)\s*(pcs?|pieces?|nos\.?|each|ea|sets?|packs?|kg|mtrs?)\.?$/i;
+  const first = entries.findIndex(({s}) => /^1[.)]\s*/.test(s) && orderLine.test(s));
+  if (first === -1) return {kind:"absent"};
+  const intro = entries.slice(0,first).map(({s})=>s).join("\n");
+  if (!request.test(intro)) return {kind:"absent"};
+  const hold = (reason:string):Result => ({kind:"hold",reason});
+  if (body.length > 20_000 || history.test(body) || extra.test(intro) ||
+      /\b\d[\d,.]*\s*(?:pcs?|pieces?|nos|each|ea|set|pack|kg)\b/i.test(intro) ||
+      /^(?:[1-9]\d{0,2})[.)]/m.test(intro)) {
+    return hold("The compact numbered list has competing or quoted scope.");
+  }
+  const rows: ExtractedTable["rows"] = [];
+  const spans: Array<{from:number;to:number}> = [];
+  const tailStart = entries.findIndex(({s},i)=>i>first && footer.test(s));
+  const end = tailStart === -1 ? entries.length : tailStart;
+  for (const line of entries.slice(first,end)) {
+    const next = orderLine.exec(line.s);
+    if (!next || Number(next[1]) !== rows.length+1 || !product(next[2]) ||
+        !qtyText.test(next[3]) || !procurementUnit(next[4]) || procurementQuantity(next[3]).quantity == null) {
+      return hold("A compact numbered row is missing a safely bounded description, quantity, or written unit.");
+    }
+    rows.push({rowNumber:line.n,cells:[next[1],next[2],next[3],next[4]]});
+    spans.push({from:line.n,to:line.n});
+  }
+  if (tailStart !== -1 && entries.slice(tailStart+1).some(({s})=>
+      orderLine.test(s) || extra.test(s) || /\b\d[\d,.]*\s*(?:pcs?|pieces?|nos|each|ea|sets?|packs?|kg)\b/i.test(s))) {
+    return hold("A possible demand row remains outside the numbered list.");
+  }
+  return {kind:"verified",spans,table:{
+    id:"email-body:compact-numbered:1",source:"Email body",sheet:null,page:null,slide:null,units:[],confidence:"HIGH",
+    header:["Line","Description","Quantity","Unit"],rows,
+  }};
+}
+
+
+/** A printed Qty/Set header gives component counts a different role from the
+ * single explicit ordered quantity in SET. Capture the requested bundle as
+ * one line and keep component counts, size and certificate on that one line. */
+function checkExplicitSetSchedule(body:string, entries:readonly SourceLine[]):Result {
+  const heading = /^(?:sl\s*#|s\.?\s*no\.?|line\s*#)\s+description\s+qty\s*[/]\s*set(?:\s+(?:price|unit price))?$/i;
+  const headings = entries.flatMap(({s},i)=>heading.test(s)?[i]:[]);
+  if (!headings.length) return {kind:"absent"};
+  const at = headings[0];
+  const hold = (reason:string):Result=>({kind:"hold",reason});
+  const intro = entries.slice(0,at).map(({s})=>s).join("\n");
+  if (headings.length !== 1 || body.length>20_000 || history.test(body) || !request.test(intro) || extra.test(intro)) {
+    return hold("The quote scope for the set schedule cannot be verified.");
+  }
+  const composition = entries[at+1];
+  const components = composition?.s.split(/\s+\+\s+/) ?? [];
+  if (components.length<2 || components.length>12 || components.some(component => {
+    const cell = /^(\d{1,6})\s+(.+)$/.exec(component);
+    return !cell || Number(cell[1]) < 1 || !product(cell[2]) || /\b(?:(or|either|alternatively|optional|instead))\b/i.test(cell[2]);
+  })) return hold("The composition or per-set counts could not be verified.");
+  const details: string[] = [];
+  let n = at + 2;
+  const labels = new Set<string>();
+  for (; n<entries.length; n++) {
+    const detail = /^(size|certificate(?: required)?)\s*:\s*(\S.{0,140})$/i.exec(entries[n].s);
+    if (!detail) break;
+    const label = detail[1].toLowerCase().replace(/\s+required$/,"");
+    if (labels.has(label) || extra.test(detail[2])) return hold("The set has conflicting technical details.");
+    labels.add(label);
+    details.push(entries[n].s);
+  }
+  const order = entries[n];
+  const quantity = order?.s.match(/^([1-9]\d{0,8})\s+(set[s]?)$/i);
+  if (!quantity) return hold("No separate ordered set count was stated.");
+  const tail = entries.slice(n+1).filter(({s})=>!footer.test(s));
+  if (tail.some(({s})=>extra.test(s) || /\b\d[\d,.]*\s*(?:pcs?|each|sets?|kits?|kg)\b/i.test(s))) {
+    return hold("Another possible order quantity appears outside the set row.");
+  }
+  return {kind:"verified",spans:[{from:composition.n,to:order.n}],headersOriginal:["Description","Qty/Set","Price"],
+    unresolvedContext:"The buyer requested one complete set configuration. The components and technical notes must stay together when choosing suppliers.",
+    table:{id:"email-body:configured-set:1",source:"Email body",sheet:null,page:null,slide:null,units:[],confidence:"HIGH",
+      header:["Description","Quantity","Unit","Set specifications"],
+      rows:[{rowNumber:composition.n,cells:[composition.s,quantity[1],quantity[2],details.join("\n")]}]}};
 }
