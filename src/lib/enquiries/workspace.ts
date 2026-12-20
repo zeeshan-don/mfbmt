@@ -81,6 +81,7 @@ export function enquiryReviewPresentation(input: {
 export function enquiryNextStep(input: {
   status: string;
   requestReview?: EnquiryReviewPresentation | null;
+  passiveProducts?: boolean;
   productCount: number;
   productBlockers: number;
   sourcingBlockers: number;
@@ -122,7 +123,10 @@ export function enquiryNextStep(input: {
   if (input.status === "EXTRACTING" || (input.status === "NEW" && !input.productCount)) {
     return { title: "Reading the customer’s request", detail: "Argus is preparing the product lines.", tab: "activity", action: "View progress" };
   }
-  if (!input.productCount || input.productBlockers) {
+  if (input.passiveProducts && input.productCount && !input.quotationStatus) {
+    return { title: "Product details recorded", detail: "The Products tab shows the original lines and any unresolved specifications. No product confirmation is requested.", tab: "products", action: "View product details" };
+  }
+  if (!input.productCount || (input.productBlockers && !input.passiveProducts)) {
     return {
       title: input.productCount ? "Check the product details" : "Review the original request",
       detail: input.productCount

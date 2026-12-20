@@ -53,6 +53,8 @@ import { EnquiryWorkspaceOverview } from "@/components/enquiry-workspace-overvie
 import { enquiryOverviewAttention } from "@/lib/enquiries/overview-attention";
 import { enquiryRfqSendAttention, enquirySupplierRecoveryAttention, latestOverviewJob } from "@/lib/enquiries/overview-send-attention";
 import { enquiryNextStep, enquiryReviewPresentation, enquiryTab, enquiryTabHref } from "@/lib/enquiries/workspace";
+import { hasPassiveProductRouting } from "@/lib/workflow/passiveProductRouting";
+import { PassiveProductEvidence } from "@/components/passive-product-evidence";
 import { buildBuyerClarificationDraft } from "@/lib/enquiries/buyerClarificationDraft";
 import { SellingPriceSimulator } from "@/components/selling-price-simulator";
 import { businessStageLabel } from "@/lib/commercial/overview";
@@ -199,6 +201,11 @@ export default async function EnquiryDetailPage({
     orderBy: { receivedAt: "asc" },
     ...(!productsTab && !activityTab ? { take: 1 } : {}),
   });
+  const originalMessage = messages.find(({ direction }) => direction === "INBOUND");
+  const sourceMeta = parseJson<{attachmentFetchIncomplete?: boolean; bodyTruncated?: boolean}>(originalMessage?.rawMeta ?? "{}", {});
+  // A separately detected source transport fault always wins over a product-only marker.
+  const passiveProducts = hasPassiveProductRouting(enquiry) && originalMessage?.channel === "EMAIL"
+    && !sourceMeta.attachmentFetchIncomplete && !sourceMeta.bodyTruncated && (originalMessage.body?.length ?? 0) < 20_000;
   const priceReplyDrafts = sellingTab ? await db.customerPriceReply.findMany({
     where: { message: { enquiryId: enquiry.id } },
     include: { message: { select: { body: true, channel: true, receivedAt: true, subject: true, fromAddress: true } }, product: { select: { sku: true, name: true } } },
@@ -401,7 +408,7 @@ export default async function EnquiryDetailPage({
       return {
         id: item.id,
         lineNo: item.lineNo,
-        needsProductReview: !readiness.canRequest,
+        needsProductReview: !passiveProducts && !readiness.canRequest,
         productReviewReasons: readiness.reasons,
         covered: Boolean(item.approvedOfferId) || inventoryCoverage(item).covered,
       };
@@ -413,11 +420,10 @@ export default async function EnquiryDetailPage({
     latestJob,
   }) : null;
   const sourcingBlockers = attention?.sourcingCount ?? discovery.failed + discovery.noMatch;
-  const originalMessage = messages.find(({ direction }) => direction === "INBOUND");
   // Derived preview only. The current From must match a registered CUSTOMER
   // exactly, within this workspace, before the preview can show a recipient.
   const clarificationFrom = originalMessage?.channel === "EMAIL" ? originalMessage.fromAddress.trim() : "";
-  const buyerClarification = (productsTab || overviewTab) && originalMessage && clarificationFrom
+  const buyerClarification = !passiveProducts && (productsTab || overviewTab) && originalMessage && clarificationFrom
     ? await (async () => {
         const draftInput = { enquiry, message: originalMessage, lines: enquiry.items };
         const internalQuestions = buildBuyerClarificationDraft({ ...draftInput, buyer: null, excluded: false });
@@ -440,8 +446,7 @@ export default async function EnquiryDetailPage({
     : null;
   const buyerQuestionRows = new Set(buyerClarification?.questions.map(q => q.lineId) ?? []);
   const rowsForSourceReview = rowsToCheck.filter(({ item }) => !buyerQuestionRows.has(item.id));
-  const sourceMeta = parseJson<{attachmentFetchIncomplete?: boolean; bodyTruncated?: boolean}>(originalMessage?.rawMeta ?? "{}", {});
-  const requestReview = enquiryReviewPresentation({
+  const requestReview = passiveProducts ? null : enquiryReviewPresentation({
     status: enquiry.status,
     classification: enquiry.classification,
     requiresReview: enquiry.requiresReview,
@@ -457,6 +462,7 @@ export default async function EnquiryDetailPage({
   const defaultNextStep = enquiryNextStep({
     status: enquiry.status,
     requestReview,
+    passiveProducts,
     productCount: enquiry.items.length,
     productBlockers: total - readyForRfq,
     sourcingBlockers,
@@ -506,8 +512,8 @@ export default async function EnquiryDetailPage({
         customerName={enquiry.customerName || enquiry.customerPhone || "Customer enquiry"}
         location={enquiry.deliveryLocation ?? null}
         deliveryLabel={deliveryLabelFor(workspaceDeliveryDate)}
-        statusLabel={businessStageLabel(enquiry.status, latestQuote)}
-        statusTone={statusTone(enquiry.status)}
+        statusLabel={businessStageLabel(enquiry.status, latestQuote, passiveProducts)}
+        statusTone={passiveProducts ? "neutral" : statusTone(enquiry.status)}
         receivedLabel={formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
         enquiryId={enquiry.id}
         activeTab={activeTab}
@@ -568,7 +574,7 @@ export default async function EnquiryDetailPage({
             products={total}
             ready={readyForRfq}
             quoteValue={latestQuote ? formatMoney(latestQuote.total, latestQuote.currency) : null}
-            blockers={{ products: total - readyForRfq, sourcing: sourcingBlockers, approvals: enquiry.approvals.length }}
+            blockers={{ products: passiveProducts ? 0 : total - readyForRfq, sourcing: sourcingBlockers, approvals: enquiry.approvals.length }}
             attention={attention}
           />
           {requestReview?.kind === "classification" ? (
@@ -591,7 +597,13 @@ export default async function EnquiryDetailPage({
 
       {productsTab ? (
         <section id="products" aria-labelledby="products-title" className="min-w-0 space-y-4">
-        <div className="min-w-0 space-y-4">
+        {passiveProducts ? <PassiveProductEvidence lines={enquiry.items.map(item => {
+          const readiness = procurementReadiness(item);
+          const { procurementEvidence } = parseJson<Partial<PacketItem>>(item.extractedJson, {});
+          return { id: item.id, lineNo: item.lineNo, description: item.description, quantity: item.quantity, unit: item.unit,
+            source: procurementEvidence?.description ?? item.rawText,
+            reasons: readiness.reasons, sourceRef: item.sourceRef, stockStatus: item.stockMatchStatus };
+        })} /> : <div className="min-w-0 space-y-4">
 
           <div className="flex flex-wrap items-center justify-between gap-2">
 
@@ -1461,7 +1473,7 @@ export default async function EnquiryDetailPage({
             </Card>
 
           ) : null}
-        </div>
+        </div>}
           <details className="min-w-0 space-y-3 rounded-control border border-line p-4">
             <summary className="argus-focus cursor-pointer rounded text-sm font-medium text-ink">Original request, attachments and customer details</summary>
       {procurementContext.procurement?.roles?.length ? (
@@ -1478,7 +1490,7 @@ export default async function EnquiryDetailPage({
           </ul>
         </details>
       ) : null}
-          <DocumentReviewCard
+          {!passiveProducts && <DocumentReviewCard
 
             attachments={enquiry.attachments}
 
@@ -1494,7 +1506,7 @@ export default async function EnquiryDetailPage({
 
             idValue={enquiry.id}
 
-          />
+          />}
 
           <Card>
 
@@ -1959,14 +1971,14 @@ export default async function EnquiryDetailPage({
 
                     ) : null}
 
-                    <SupplierSearchControl
+                    {!passiveProducts && <SupplierSearchControl
                       state={supplierSearch}
                       enquiryId={enquiry.id}
                       itemId={item.id}
                       leadsAvailable={item.sourcingStatus === "LEADS_READY"}
                       action={runSourcingAction}
                       cancelAction={cancelSourcingAction}
-                    />
+                    />}
 
                   </div>
                   </Card>

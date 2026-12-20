@@ -1,3 +1,4 @@
+import { hasPassiveProductRouting, passiveProductReviewReason, passiveProductReadyReason } from "../workflow/passiveProductRouting";
 import { db } from "../db";
 import { parseJson } from "../json";
 
@@ -65,11 +66,12 @@ const STAGE_LABELS: Record<string, string> = {
   IGNORED: "Ignored",
 };
 
-export function businessStageLabel(status: string, quotation?: { status?: string | null; outcome?: string | null } | null): string {
+export function businessStageLabel(status: string, quotation?: { status?: string | null; outcome?: string | null } | null, passiveProducts = false): string {
   if (quotation?.outcome === "WON") return "Customer confirmed";
   if (quotation && ["APPROVED", "SENT"].includes(quotation.status ?? "")) {
     return quotation.status === "SENT" ? "Quotation sent" : "Quotation ready";
   }
+  if (passiveProducts && ["READY","NEEDS_REVIEW"].includes(status)) return "Product details recorded";
   return STAGE_LABELS[status] ?? status.toLowerCase().replaceAll("_", " ");
 }
 
@@ -198,7 +200,7 @@ export async function activeEnquiryRows(limit = 6): Promise<ActiveEnquiryRow[]> 
       customerName: true,
       customerPhone: true,
       customerEmail: true,
-      status: true,
+      reviewReason: true, extractedJson: true, status: true,
       currency: true,
       deliveryDate: true,
       items: { select: { description: true }, take: 8 },
@@ -224,7 +226,7 @@ export async function activeEnquiryRows(limit = 6): Promise<ActiveEnquiryRow[]> 
       value: quotation?.total ?? null,
       currency: quotation?.currency ?? enquiry.currency ?? "AED",
       stage: enquiry.status,
-      stageLabel: businessStageLabel(enquiry.status, quotation),
+      stageLabel: businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry)),
       dueLabel: enquiry.deliveryDate
         ? enquiry.deliveryDate.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })
         : "—",
@@ -268,7 +270,7 @@ export async function recentActivityRows(limit = 5): Promise<ActivityRow[]> {
 }
 
 export async function attentionRows(_overview: BusinessOverview): Promise<AttentionRow[]> {
-  const [needsReview, clarifications, lateDeliveries, blockedFindings] = await Promise.all([
+  const [reviewCount, clarificationCount, lateDeliveries, blockedFindings] = await Promise.all([
     db.enquiry.count({ where: { archivedAt: null, status: "NEEDS_REVIEW" } }),
     db.enquiryItem.count({
       where: { retiredAt: null, reviewStatus: "NEEDS_CLARIFICATION", enquiry: { archivedAt: null } },
@@ -278,6 +280,28 @@ export async function attentionRows(_overview: BusinessOverview): Promise<Attent
     }),
     db.commercialFinding.count({ where: { status: "OPEN", comparison: { enquiry: { archivedAt: null } } } }),
   ]);
+  let needsReview = reviewCount, clarifications = clarificationCount;
+  // Read matching marker candidates in bounded pages. Fail open to human-visible
+  // attention for malformed/older records; never suppress an operational finding.
+  if (reviewCount || clarificationCount) {
+    let cursor: string | undefined;
+    for (;;) {
+      const candidates: {id:string;status:string;reviewReason:string|null;extractedJson:string|null;_count:{items:number}}[] =
+        await db.enquiry.findMany({ where: { archivedAt: null,
+          OR: [{status:"NEEDS_REVIEW",reviewReason:passiveProductReviewReason},
+            {status:"READY",reviewReason:passiveProductReadyReason,
+              items:{some:{retiredAt:null, reviewStatus:"NEEDS_CLARIFICATION"}}}] },
+          orderBy:{id:"asc"}, take:64, ...(cursor?{cursor:{id:cursor},skip:1}:{}),
+          select: {id:true,status:true,reviewReason:true,extractedJson:true,
+            _count:{select:{items:{where:{retiredAt:null,reviewStatus:"NEEDS_CLARIFICATION"}}}}} });
+      for (const candidate of candidates.filter(hasPassiveProductRouting)) {
+        if (candidate.status === "NEEDS_REVIEW") needsReview--;
+        clarifications -= candidate._count.items;
+      }
+      if (candidates.length < 64) break;
+      cursor = candidates[candidates.length - 1].id;
+    }
+  }
   const rows: AttentionRow[] = [];
   if (needsReview > 0) rows.push({ count: needsReview, label: "Enquir" + (needsReview === 1 ? "y needs" : "ies need") + " review", href: "/enquiries?status=NEEDS_REVIEW", tone: "warn" });
   if (clarifications > 0) rows.push({ count: clarifications, label: "Specification" + (clarifications === 1 ? "" : "s") + " unclear", href: "/enquiries?filter=clarify", tone: "warn" });
