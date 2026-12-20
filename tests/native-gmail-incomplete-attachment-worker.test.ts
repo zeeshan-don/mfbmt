@@ -16,7 +16,7 @@ it("holds a native Gmail partial attachment transfer without a stuck reading sta
   const safe=await sharp({create:{width:480,height:240,channels:3,background:"#fefefe"}}).png().toBuffer();
   const second=await sharp({create:{width:420,height:220,channels:3,background:"#aaa"}}).png().toBuffer();
   const bad=Buffer.concat([second,Buffer.from("UNVERIFIED-TRAILER")]);
-  type File={id:string;filename:string;bytes:Buffer;status:200|503;inline?:string};
+  type File={id:string;filename:string;bytes:Buffer;status:200|503;inline?:string;once503?:boolean};
   type Input={id:string;body:string;subject:string;files:File[]};
   const examples:Input[]=[
     {id:"incomplete",subject:"Request for quotation",
@@ -36,8 +36,15 @@ it("holds a native Gmail partial attachment transfer without a stuck reading sta
       body:"Hello,\n\nPlease see attached for your records only.\n> Please quote 8 valves.",files:[
       {id:"records-pdf-unavailable",filename:"image003.png",bytes:second,status:503},
     ]},
+    {id:"recoverable",subject:"Request for quotation",
+      body:"Dear team,\nPlease quote the attached schedule.",files:[{
+        id:"temporarily-unavailable",filename:"schedule.csv",status:200,once503:true,
+        bytes:Buffer.from("Description,Quantity,Unit\nM12 x 50mm hex bolt DIN 933 A2-70,16,PCS\n"),
+      }]},
+    {id:"manual-unavailable",subject:"Request for quotation",body:"Dear team,\nPlease send quote",
+      files:[{id:"manual-attachment",filename:"image001.png",bytes:safe,status:503}]},
   ];
-  let visible=1; const now=Date.now(), seen:Array<{route:string;status:number}>=[];
+  let visible=1,replayRecent=false; const now=Date.now(), seen:Array<{route:string;status:number}>=[];
   const unexpected:string[]=[];
   const mailId=(id:string)=>"<"+id+"@transport-fixture.invalid>";
   const guard=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
@@ -50,8 +57,12 @@ it("holds a native Gmail partial attachment transfer without a stuck reading sta
     }
     const route=url.pathname.slice(prefix.length), allowed=address===sales?examples.slice(0,visible):[];
     if(route==="profile")return Response.json({emailAddress:address,historyId:String(100+visible)});
-    if(route==="history")return Response.json({historyId:String(100+visible),history:[{id:String(100+visible),
-      messagesAdded:allowed.map(x=>({message:{id:x.id,labelIds:["INBOX"]}}))}]});
+    if(route==="history"){
+      const cursor=Number(url.searchParams.get("startHistoryId"));
+      const added=replayRecent?allowed.slice(-1):allowed.filter((_mail,i)=>101+i>cursor);
+      return Response.json({historyId:String(100+visible),history:[{id:String(100+visible),
+        messagesAdded:added.map(x=>({message:{id:x.id,labelIds:["INBOX"]}}))}]});
+    }
     if(route==="messages")return Response.json({messages:allowed.map(x=>({id:x.id}))});
     const [,id,segment,fileId]=route.split("/");
     const current=allowed.find(x=>x.id===id);
@@ -59,13 +70,14 @@ it("holds a native Gmail partial attachment transfer without a stuck reading sta
     if(segment==="attachments"){
       const file=current.files.find(x=>x.id===fileId);
       if(!file){unexpected.push(route);throw Error("Unknown test attachment");}
-      seen.push({route:file.id,status:file.status});
-      return file.status===503?new Response("Fixture service unavailable",{status:503}):Response.json({size:file.bytes.length,data:file.bytes.toString("base64url")});
+      const status=file.once503 && !seen.some(r=>r.route===file.id)?503:file.status;
+      seen.push({route:file.id,status});
+      return status===503?new Response("Fixture service unavailable",{status:503}):Response.json({size:file.bytes.length,data:file.bytes.toString("base64url")});
     }
     return Response.json({id,threadId:"thread-"+id,internalDate:String(now),labelIds:["INBOX"],payload:{mimeType:"multipart/mixed",
       headers:[{name:"From",value:buyer},{name:"To",value:sales},{name:"Subject",value:current.subject},{name:"Message-ID",value:mailId(id)}],
       parts:[{mimeType:"text/plain",body:{data:Buffer.from(current.body).toString("base64url")}},
-        ...current.files.map(file=>({filename:file.filename,mimeType:"image/png",body:{attachmentId:file.id,size:file.bytes.length},
+        ...current.files.map(file=>({filename:file.filename,mimeType:file.filename.endsWith(".csv")?"text/csv":"image/png",body:{attachmentId:file.id,size:file.bytes.length},
           headers:file.inline?[{name:"Content-ID",value:"<"+file.inline+">"},{name:"Content-Disposition",value:"inline"}]:[]}))]}});
   });
   try{await runWithTenant({organizationId:org,source:"test"},async()=>{
@@ -76,15 +88,15 @@ it("holds a native Gmail partial attachment transfer without a stuck reading sta
       await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,
         googleSubject:"local-intake-"+role,grantedScopes:["https://www.googleapis.com/auth/gmail.readonly"]},
         secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(now+3_600_000)}});
-    async function poll(index:number){
+    async function poll(index:number,trigger:"poll"|"manual"="poll"){
       visible=index+1;
-      expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true,processed:1,failed:0});
+      expect(await syncEmailIntake({trigger})).toMatchObject({ok:true,processed:1,failed:0});
       expect(await runNextJob("native-intake",{organizationId:org,types:["INGEST_MESSAGE"]})).toMatchObject({ran:true,outcome:"completed"});
       return db.message.findFirstOrThrow({where:{externalMessageId:mailId(examples[index].id)}});
     }
     const incomplete=await poll(0);
     const incompleteEnquiry=await db.enquiry.findUniqueOrThrow({where:{id:incomplete.enquiryId!},include:{items:true,attachments:true}});
-    expect(seen).toEqual([{route:"retained",status:200},{route:"server-unavailable",status:503}]);
+    expect(seen).toEqual([{route:"retained",status:200},{route:"server-unavailable",status:503},{route:"server-unavailable",status:503}]);
     expect(incomplete).toMatchObject({classification:"RFQ",processingStatus:"NEEDS_REVIEW",body:examples[0].body});
     expect(JSON.parse(incomplete.rawMeta??"{}")).toMatchObject({attachmentFetchIncomplete:true});
     expect(incompleteEnquiry).toMatchObject({status:"NEEDS_REVIEW",requiresReview:true,reviewReason:expect.stringContaining("did not supply the complete attachment set"),items:[]});
@@ -98,7 +110,9 @@ it("holds a native Gmail partial attachment transfer without a stuck reading sta
     expect(await db.backgroundJob.count({where:{type:{not:"INGEST_MESSAGE"}}})).toBe(0);
     const totals=async()=>[await db.message.count(),await db.enquiry.count(),await db.attachment.count(),await db.enquiryItem.count(),await db.backgroundJob.count()];
     const before=await totals();
-    expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true,processed:0,failed:0});
+    replayRecent=true;
+    try { expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true,processed:0,failed:0}); }
+    finally { replayRecent=false; }
     expect(await totals()).toEqual(before);
     expect(await db.message.findUniqueOrThrow({where:{id:incomplete.id}})).toMatchObject({processingStatus:"NEEDS_REVIEW",enquiryId:incompleteEnquiry.id});
 
@@ -120,6 +134,25 @@ it("holds a native Gmail partial attachment transfer without a stuck reading sta
     const records=await poll(3);
     expect(records).toMatchObject({processingStatus:"PROCESSED",classification:"BUSINESS_OTHER",enquiryId:null});
     expect(seen.some(x=>x.route==="records-pdf-unavailable"&&x.status===503)).toBe(true);
+    const recovered=await poll(4);
+    expect(seen.filter(r=>r.route==="temporarily-unavailable").map(r=>r.status)).toEqual([503,200]);
+    expect(recovered).toMatchObject({processingStatus:"PROCESSING",classification:"RFQ"});
+    expect(JSON.parse(recovered.rawMeta??"{}").attachmentFetchIncomplete).toBeUndefined();
+    expect(await db.attachment.findMany({where:{messageId:recovered.id},select:{sha256:true,sizeBytes:true}}))
+      .toEqual([{sha256:createHash("sha256").update(examples[4].files[0].bytes).digest("hex"),sizeBytes:examples[4].files[0].bytes.length}]);
+    expect(await db.backgroundJob.count({where:{type:"EXTRACT_ENQUIRY",payloadJson:{contains:recovered.enquiryId!}}})).toBe(1);
+    expect(await runNextJob("native-intake",{organizationId:org,types:["EXTRACT_ENQUIRY"]})).toMatchObject({ran:true,outcome:"completed"});
+    expect(await db.enquiryItem.findMany({where:{enquiryId:recovered.enquiryId!},select:{description:true,quantity:true,unit:true}}))
+      .toEqual([{description:"M12 x 50mm hex bolt DIN 933 A2-70",quantity:16,unit:"pcs"}]);
+    const afterRecovery=await totals();
+    replayRecent=true;
+    try { expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true,processed:0,failed:0}); }
+    finally { replayRecent=false; }
+    expect(await totals()).toEqual(afterRecovery);
+    const manualFailure=await poll(5,"manual");
+    expect(manualFailure).toMatchObject({processingStatus:"NEEDS_REVIEW",classification:"RFQ"});
+    expect(seen.filter(x=>x.route==="manual-attachment")).toEqual([{route:"manual-attachment",status:503}]);
+    expect(await db.backgroundJob.count({where:{type:"EXTRACT_ENQUIRY",payloadJson:{contains:manualFailure.enquiryId!}}})).toBe(0);
     expect(unexpected).toEqual([]);
     expect(await db.outboundMessage.count()).toBe(0);
     expect(await db.sourcingMessage.count()).toBe(0);

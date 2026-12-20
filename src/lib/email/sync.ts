@@ -23,6 +23,7 @@ import { db } from "../db";
 import { captureProcurementEmail } from "../procurement/emailCapture";
 import { JOB_TYPES } from "../constants";
 import { getMailboxAccessToken, listMailboxConnections, updateMailboxPollState, type MailboxRole, type MailboxRow } from "./mailboxes";
+import { fetchPolledGmailAttachment, type GmailAttachmentPollRetry } from "./gmailAttachmentPoll";
 import { pollSplitGmailInbox, type GmailSplitContinuation } from "./gmailSplitInbox";
 import { isOwnMailboxDeliveryCheck } from "./mailboxDeliveryCheck";
 import { MAILBOX_CHECK_HEADER, MAILBOX_CHECK_SUBJECT, singleMailboxCheckAddress } from "./mailboxCheckContent";
@@ -436,6 +437,7 @@ async function gmailMessage(
   token: string,
   id: string,
   mailboxContext: MailboxContext = null,
+  attachmentRetry?: GmailAttachmentPollRetry,
 ): Promise<{ ok: true; ingested: boolean } | { ok: false; error: string }> {
   const fetchMessage = async () => fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=full`, {
     headers: { Authorization: `Bearer ${token}` },
@@ -539,10 +541,14 @@ async function gmailMessage(
       attachmentFailures.push("The mail provider did not supply one of the retained attachments.");
       continue;
     }
-    const att = await fetch(
-      "https://gmail.googleapis.com/gmail/v1/users/me/messages/"+encodeURIComponent(message.id)+"/attachments/"+encodeURIComponent(attachment.attachmentId),
-      { headers: { Authorization: "Bearer "+token }, cache: "no-store" },
-    );
+    const retryThisGet = attachmentRetry && mailboxContext && message.id === id &&
+      /^[A-Za-z0-9_-]+={0,2}$/.test(attachment.attachmentId) && attachment.attachmentId.length<=4096;
+    const att = retryThisGet
+      ? await fetchPolledGmailAttachment({messageId:id, attachmentId:attachment.attachmentId, token, retry:attachmentRetry})
+      : await fetch(
+          "https://gmail.googleapis.com/gmail/v1/users/me/messages/"+encodeURIComponent(message.id)+"/attachments/"+encodeURIComponent(attachment.attachmentId),
+          { headers: { Authorization: "Bearer "+token }, cache: "no-store" },
+        );
     if (!att.ok) {
       attachmentFailures.push(`${attachment.filename}: download failed (HTTP ${att.status}).`);
       continue;
@@ -718,6 +724,9 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string, ma
   // Split Gmail roles use a durable, account-bound cursor. Scheduled polling
   // is sufficient; never create or replace a legacy Gmail Pub/Sub watch.
   if (mailboxContext) {
+    // The ingest callback only runs after the split poll has checked the
+    // original connected mailbox identity with this same access token.
+    const attachmentRetry: GmailAttachmentPollRetry | undefined = trigger==="poll" ? {remaining:1} : undefined;
     return pollSplitGmailInbox({
       token,
       account: mailboxContext.address,
@@ -728,7 +737,7 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string, ma
       query: env.EMAIL_FILTER || "",
       maxMessages: env.EMAIL_MAX_MESSAGES_PER_RUN,
       pace: () => new Promise((resolve) => setTimeout(resolve, 120)),
-      ingest: (id) => gmailMessage(token, id, mailboxContext),
+      ingest: (id) => gmailMessage(token, id, mailboxContext, attachmentRetry),
     });
   }
   let processed = 0;
