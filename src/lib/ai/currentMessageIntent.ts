@@ -44,6 +44,18 @@ const rejectQuote = /(?:^|\n)\s*[*_\u2022]*\s*(?:(?:sorry|unfortunately|we regre
 const referenceOnly = /\b(?:for\s+(?:your\s+)?(?:kind\s+)?reference(?:\s+only)?|for\s+(?:your\s+)?information\s+only|for\s+(?:your\s+)?records\s+only)\b/i;
 const executeDelivery = /\b(?:please|kindly|pls)\s+(?:arrange|schedule|dispatch|deliver|send|ship|release|collect)\b[^\n.!?;]{0,120}\b(?:deliver(?:y)?|dispatch|shipment|purchase order|collection|material(s)?)\b|\b(?:please|kindly|pls)\s+(?:deliver|dispatch|ship|collect)\b/i;
 const acceptsCounterpartOffer = /\b(?:we|i)\s+(?:hereby\s+|can\s+)?accept\s+your\s+(?:(?:stated|quoted|target|agreed|revised|final)\s+)?(?:prices?|pricing|quotation|quote|offer)\b/i;
+/** A request for a copy of delivery paperwork is not a new purchase enquiry.
+ * Restrict the common notes/noted typo to the explicit file/attachment context.
+ * Don't swallow a second current instruction (including a bare "also quote"). */
+function asksForDeliveryDocument(body: string): boolean {
+  const lines=body.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  const start=lines.findIndex(s=>!/^(?:dear|hi|hello)\b[^.!?]{0,50}[,!]?$/i.test(s));
+  if(start<0||! /^(?:please|kindly|pls)\s+(?:provide|send|share|attach)\s+(?:(?:both|the|these|those|signed|a copy of|copies of)\s+){0,3}(?:delivery\s+(?:notes?|noted|receipts?|slips?)|proof of delivery)\s+(?:in|as|by)\s+(?:a |one |an? attached )?(?:pdf|scanned)\s+(?:attachment|file|copy)[.!]?$/i.test(lines[start]))return false;
+  const tail=lines.slice(start+1);
+  if(!tail.length)return true;
+  if(!/^(?:thanks|thank you|(?:best |kind )?regards)\b/i.test(tail[0]))return false;
+  return !tail.some(s=>/\b(?:quote|quotation|need|require|new order|new request|also|please|kindly|instead|quantity|units? required|prices?)\b/i.test(s));
+}
 const ownerNotice = /^\s*(?:this (?:is|was) (?:an? )?(?:automated|system-generated) (?:notice|notification|alert|message)|this email was (?:automatically generated|sent automatically))\b/im;
 
 export function decisiveCurrentIntent(
@@ -56,7 +68,7 @@ export function decisiveCurrentIntent(
   const other = referenceOnly.test(body);
   const offer = ownOffer.test(body);
   const decline = rejectQuote.test(body);
-  const delivery = executeDelivery.test(body);
+  const delivery = (executeDelivery.test(body) || asksForDeliveryDocument(body)) && !/\b(?:also|instead|additionally)\s+(?:quote|price|supply)\b/i.test(body);
   const automated = ownerNotice.test(body);
   const make = (classification: ClassificationResult["classification"], reason: string, confidence = 0.92): ClassificationResult => ({
     classification, reason, confidence,
