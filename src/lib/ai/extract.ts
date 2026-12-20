@@ -599,16 +599,40 @@ export function parseLineItems(text: string, sourceRef: string): ItemDraft[] {
   const interleaved = parseInterleavedRows(text, sourceRef);
   const segments = splitProductSegments(text);
   const items: ItemDraft[] = [];
+  const each = /^(?:ea|each)$/i;
+  const claimKey = (row: ReturnType<typeof parseQuantityAndDescription>) =>
+    JSON.stringify([row.quantity, row.unit, normalizeDescriptionForComparison(row.description.replace(/[.;,!?]+$/, "").trim())]);
+  let eachRows: Map<string, string | null> | undefined;
   for (const segment of segments) {
     const parsed = parseQuantityAndDescription(segment);
+    const literalUnit = parsed.unit;
+    const isEach = literalUnit !== null && each.test(literalUnit);
+    if (isEach && !eachRows) {
+      eachRows = new Map();
+      for (const raw of text.split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line || line.length > 300 || line.startsWith(">")) continue;
+        const source = parseQuantityAndDescription(line);
+        if (!source.unit || !each.test(source.unit) || source.quantity == null) continue;
+        const key = claimKey(source);
+        eachRows.set(key, eachRows.has(key) ? null : line);
+      }
+    }
+    // Sentence segmentation can join lines or synthesize punctuation. Ground
+    // the literal count unit in a unique physical line before normalizing it.
+    const eachQuote = isEach ? eachRows?.get(claimKey(parsed)) : undefined;
     const item = draftFor({
       description: parsed.description,
       quantity: parsed.quantity,
-      unit: parsed.unit,
+      unit: isEach && !eachQuote ? null : literalUnit,
       sourceRef,
-      quote: segment,
+      quote: eachQuote ?? segment,
     });
-    if (item) items.push(item);
+    if (item) {
+      items.push(eachQuote && literalUnit
+        ? { ...item, evidence: [...(item.evidence ?? []), { field: "unit", value: literalUnit, sourceRef, quote: eachQuote }] }
+        : item);
+    }
   }
   // The interleaved reader already has the exact quantity and unit for these
   // rows; the sentence reader sees the same description without them.
@@ -677,7 +701,7 @@ function splitProductSegments(text: string): string[] {
 }
 
 function parseLeadingQuantity(value: string): { quantity: number; unit: string | null } | null {
-  const leading = value.match(/^(\d[\d,\.]*)\s*(pieces?|pcs?|nos?|units?|sets?|kgs?|m|meters?|metres?|boxes?|box|rolls?|drums?|bags?|litres?|liters?|tonnes?|tons?)?\b[\s.:,\-��]*(.*)$/i);
+  const leading = value.match(/^(\d[\d,\.]*)\s*(pieces?|pcs?|nos?|(?<=\s)(?:ea|each)(?![-/.][a-z0-9])|units?|sets?|kgs?|m|meters?|metres?|boxes?|box|rolls?|drums?|bags?|litres?|liters?|tonnes?|tons?)?\b[\s.:,\-��]*(.*)$/i);
   if (!leading) return null;
   const rest = leading[3].trim();
   if (/^[#"/”]/.test(rest)) return null;
@@ -700,7 +724,7 @@ function parseQuantityAndDescription(chunk: string): { quantity: number | null; 
   const text = stripLeadingConnectors(chunk.replace(/\s+/g, " ").trim());
   const leading = parseLeadingQuantity(text);
   if (leading) {
-    const match = text.match(/^(\d[\d,\.]*)\s*(pieces?|pcs?|nos?|units?|sets?|kgs?|m|meters?|metres?|boxes?|box|rolls?|drums?|bags?|litres?|liters?|tonnes?|tons?)?\b[\s.:,\-–—]*(.*)$/i);
+    const match = text.match(/^(\d[\d,\.]*)\s*(pieces?|pcs?|nos?|(?<=\s)(?:ea|each)(?![-/.][a-z0-9])|units?|sets?|kgs?|m|meters?|metres?|boxes?|box|rolls?|drums?|bags?|litres?|liters?|tonnes?|tons?)?\b[\s.:,\-–—]*(.*)$/i);
     const description = match ? match[3].trim() : text;
     return { quantity: leading.quantity, unit: leading.unit, description: description.replace(/^of\s+/i, "") };
   }
@@ -709,7 +733,7 @@ function parseQuantityAndDescription(chunk: string): { quantity: number | null; 
   // product wording on whichever side of the quantity has product evidence;
   // never take a trailing header/footer as the product description.
   const unitQuantity = text.match(
-    /\b(\d[\d,\.]*)\s*(pieces?|pcs?|nos?|units?|sets?|kgs?|meters?|metres?|m|boxes?|box|rolls?|drums?|bags?|litres?|liters?)\b/i,
+    /\b(\d[\d,\.]*)\s*(pieces?|pcs?|nos?|(?<=\s)(?:ea|each)(?![-/.][a-z0-9])|units?|sets?|kgs?|meters?|metres?|m|boxes?|box|rolls?|drums?|bags?|litres?|liters?)\b/i,
   );
   if (unitQuantity && unitQuantity.index != null) {
     const quantity = Number(unitQuantity[1].replace(/,/g, ""));
