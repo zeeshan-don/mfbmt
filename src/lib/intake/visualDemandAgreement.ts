@@ -36,6 +36,11 @@ function rowBindsDemand(text: string, description: string, quantity: number, uni
   if (offset && !/[\s|]/.test(text[offset-1])) return false;
   const tail = text[offset+description.length]; if (tail && !/[\s|]/.test(tail)) return false;
   if (prefix === index || prefix === index + ".") prefix = "";
+  // Some schedules print "No | Qty | UOM | Description". Strip the index
+  // only from a separate, explicitly delimited first cell; never reinterpret a
+  // leading item number inside a quantity, part code or narrative as an index.
+  const indexCell = !suffix && prefix.match(/^([1-9]\d*\.?)\s*\|\s*(\d+(?:\.\d+)?(?:\s*\|\s*|\s+)[a-zA-Z][^|]*)$/);
+  if (indexCell && (indexCell[1] === index || indexCell[1] === index + ".")) prefix = indexCell[2].trim();
   // Common forms: "No | Description | Qty | UOM", and "Qty UOM | Description".
   if ((prefix && suffix) || (!prefix && !suffix)) return false;
   const literal = (prefix || suffix).replace(/[\s|]+/g, " ").trim();

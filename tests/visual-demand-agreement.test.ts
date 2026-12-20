@@ -25,6 +25,18 @@ describe("independent source agreement",()=>{
     const result=agreeOnVisualDemand(output("model-a"),output("model-b"),docs);
     expect(result).toEqual([{description:desc,quantity:46,unit:"pcs",sourceRef:ref,evidence:"independent_models",originalText:row.evidence[0].quote}]);
   });
+  it("binds an indexed quantity-first schedule without discarding mismatched indexes or extra cells",()=>{
+    const run=(left:string,right=left)=>{
+      const a=output("a"), b=output("b");
+      a.items[0].evidence![0].quote=left; b.items[0].evidence![0].quote=right;
+      return agreeOnVisualDemand(a,b,docs);
+    };
+    for (const prefix of ["1 | 46 | PCS", "1. | 46 PCS"])
+      expect(run(prefix+" | "+desc)).toMatchObject([{description:desc,quantity:46,unit:"pcs"}]);
+    for (const prefix of ["2 | 46 | PCS", "1 46 PCS", "1 | 64 | PCS", "1 | 46 | KG", "1 | 46 | PCS | offer"])
+      expect(run(prefix+" | "+desc)).toBeNull();
+    expect(run("1 | 46 | PCS | "+desc, "1 | 64 | PCS | "+desc)).toBeNull();
+  });
   it("does not accept two results from the same model",()=>{
     expect(agreeOnVisualDemand(output("model-a"),output("MODEL-A"),docs)).toBeNull();
   });

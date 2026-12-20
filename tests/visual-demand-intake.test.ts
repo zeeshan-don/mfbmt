@@ -109,12 +109,12 @@ describe("visual-only RFQ intake", () => {
     expect(await db.outboundMessage.count()).toBe(0);
   });
 
-  it("advances a verified visual request through the background queue without owner input", async () => {
+  it.each(["1 | M12 x 50 Hex Bolt DIN 933 A2-70 | 46 PCS","1 | 46 | PCS | M12 x 50 Hex Bolt DIN 933 A2-70"])("advances a verified visual request through the background queue without owner input: %s", async (printedRow) => {
     env.AI_VISION_VERIFIER_MODEL = "second-test-reader";
     completeJson.mockImplementation(async (request) => request.images?.length ? {
       ok: true, providerModel: request.model, data: { rowCountSeen: 1, rows: [{
         rowIndex: 1, role: "REQUEST", description: "M12 x 50 Hex Bolt DIN 933 A2-70",
-        rowText: "1 | M12 x 50 Hex Bolt DIN 933 A2-70 | 46 PCS",
+        rowText: printedRow,
         quantity: 46, attributes: { unit: { value: "PCS", evidence: "PCS" } }, unsure: false,
       }], unreadableParts: [], notes: null },
     } : { ok: false, error: "Use rules for email intent" });
@@ -128,7 +128,7 @@ describe("visual-only RFQ intake", () => {
     await runWithTenant({ organizationId, source: "test" }, async () => {
       const from = "buyer-" + key + "@example.invalid";
       await db.contact.create({ data: { email: from, kind: "CUSTOMER" } });
-      const buffer = await sharp({ create: { width: 850, height: 500, channels: 3, background: "#fff" } }).png().toBuffer();
+      const buffer = await sharp(Buffer.from(`<svg width="850" height="500"><rect width="850" height="500" fill="white"/><text x="25" y="100" font-size="20">${printedRow}</text></svg>`)).png().toBuffer();
       const inbound = {
         channel: "EMAIL" as const, from, externalMessageId: key, subject: "RFQ",
         body: "Hello, please quote your best price for the attached items.",
