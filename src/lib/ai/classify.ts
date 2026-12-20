@@ -129,7 +129,12 @@ export function ruleClassify(input: ClassifyInput): ClassificationResult {
   const rfqScore = countMatches(text, RFQ_WORDS);
   const availabilityScore = countMatches(text, AVAILABILITY_WORDS);
   const supplierScore = countMatches(text, SUPPLIER_WORDS);
-  const businessScore = countMatches(text, NON_RFQ_BUSINESS);
+  // A standalone tax-registration identifier is signature metadata, not a
+  // request about an invoice or payment. Keep substantive tax prose intact.
+  const businessText = text.split(/\r?\n/).filter(line =>
+    !/^\s*[*_]*\s*(?:trn|vat)\s*(?:(?:registration\s+)?(?:number|no\.?|id))?\s*[:#-]?\s*\d[\d -]{6,26}\d\s*[*_]*\s*$/i.test(line)
+  ).join("\n");
+  const businessScore = countMatches(businessText, NON_RFQ_BUSINESS);
   const hasQuantity = /\b\d+\s*(pcs|pc|pieces?|nos?|units?|kg|m|sets?|box(es)?)\b/i.test(text);
 
   const marketing = isAutomatedOrMarketingEmail({
