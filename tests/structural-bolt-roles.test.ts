@@ -5,7 +5,7 @@ import { readDemandTable } from "../src/lib/intake/procurementTable";
 import { verifyBodySchedule } from "../src/lib/intake/bodyScheduleProof";
 import { classifyProcurementPacket, extractProcurementRows } from "../src/lib/intake/procurementPacket";
 
-const localRow = (description: string) => ({ description, quantity: 73, unit: "set", sourceRef: "row 2" });
+const localRow = (description: string) => ({ description, quantity: 73, unit: "set", sourceRef: "row 2", confidence: {}, missingFields: [] });
 
 describe("proved structural bolt semantic roles", () => {
   it("never uses a bare design designation as a claimed material or grade", () => {
