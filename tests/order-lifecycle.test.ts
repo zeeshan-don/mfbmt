@@ -1296,8 +1296,28 @@ describe("Owner-controlled procurement and delivered invoice documents", () => {
         operationKey: unrelatedOperation,
         kind: "RFQ_INITIAL",
         recipient: unrelatedOutbound.recipient,
+        body: unrelatedOutbound.body,
         status: "SENDING",
         outboundMessageId: unrelatedOutbound.id,
+      } });
+      const mismatchedOperation = unrelatedOperation + "-mismatched";
+      const mismatchedOutbound = await db.outboundMessage.create({ data: {
+        operationKey: mismatchedOperation,
+        kind: "SUPPLIER_RFQ",
+        channel: "EMAIL",
+        recipient: unrelatedOutbound.recipient,
+        body: unrelatedOutbound.body,
+        status: "UNKNOWN",
+        attempts: 1,
+      } });
+      const mismatched = await db.sourcingMessage.create({ data: {
+        enquiryId: fixture.enquiry.id,
+        operationKey: mismatchedOperation,
+        kind: "RFQ_INITIAL",
+        recipient: mismatchedOutbound.recipient,
+        body: "A different RFQ must not inherit the outbound outcome",
+        status: "SENDING",
+        outboundMessageId: mismatchedOutbound.id,
       } });
 
       const { recoverStaleOutboundClaims } = await import("../src/lib/outbound/messages");
@@ -1337,6 +1357,10 @@ describe("Owner-controlled procurement and delivered invoice documents", () => {
       await expect(db.sourcingMessage.findUnique({ where: { id: unrelated.id } }))
         .resolves.toMatchObject({ status: "UNCERTAIN" });
       await expect(db.outboundMessage.findUnique({ where: { id: unrelatedOutbound.id } }))
+        .resolves.toMatchObject({ status: "UNKNOWN", attempts: 1 });
+      await expect(db.sourcingMessage.findUnique({ where: { id: mismatched.id } }))
+        .resolves.toMatchObject({ status: "SENDING" });
+      await expect(db.outboundMessage.findUnique({ where: { id: mismatchedOutbound.id } }))
         .resolves.toMatchObject({ status: "UNKNOWN", attempts: 1 });
       const [recording] = getRecordedTransportMessages().slice(sentBeforeInvoice);
       expect(recording).toMatchObject({ from: sales, to: buyer, mailboxRole: "SALES", kind: "CUSTOMER_INVOICE" });
