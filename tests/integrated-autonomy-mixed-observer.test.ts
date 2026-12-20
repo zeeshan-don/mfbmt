@@ -1,4 +1,6 @@
 import {it,expect,vi} from "vitest";
+import {runUnattendedForEnquiry} from "../src/lib/unattended/orchestrator";
+import {lineBlock} from "./fixtures/argus-unattended";
 import {writeFileSync} from "node:fs";
 import path from "node:path";
 import {createHash} from "node:crypto";
@@ -28,15 +30,20 @@ const order=[
 ] as const;
 const body=["Dear Sales Team,","Please quote the following items.","Description","Quantity","Unit",...order.flatMap(([s,n])=>[s,String(n),"EA"]),"Thank you."].join("\n");
 it("observes four real mail-worker outcomes without treating an empty review queue as proof of sourcing",async()=>{
- const now=Date.now(),httpAttempt:string[]=[];const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
+ const now=Date.now(),httpAttempt:string[]=[];const incomingReplies:Array<{id:string;from:string;subject:string;body:string;thread:string;parent:string}>=[];const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
  const f=vi.spyOn(globalThis,"fetch").mockImplementation(async (input,init)=>{
    const url=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);
    const auth=new Headers(init?.headers).get("Authorization"),who=auth==="Bearer mixed-sales"?sales:auth==="Bearer mixed-proc"?procurement:null;
    if(!who||url.origin!=="https://gmail.googleapis.com"||!url.pathname.startsWith("/gmail/v1/users/me/")||(init?.method??"GET")!=="GET"){httpAttempt.push(url.hostname);throw Error("Blocked external attempt");}
    const p=url.pathname.slice("/gmail/v1/users/me/".length);
    if(p==="profile")return Response.json({emailAddress:who,historyId:"900"});
-   if(p==="messages")return Response.json({messages:who===sales?[{id:"fixture-mixed"}]:[]});
-   if(p==="messages/fixture-mixed"&&who===sales)return Response.json({id:"fixture-mixed",threadId:"thread-mixed",internalDate:String(now),labelIds:["INBOX"],
+   if(p==="messages")return Response.json({messages:who===sales?[{id:"fixture-mixed"}]:incomingReplies.map(r=>({id:r.id}))});
+   if(who===procurement&&p.startsWith("messages/mixed-reply-")){
+      const m=incomingReplies.find(r=>p==="messages/"+r.id);if(!m)throw Error("Unknown synthetic reply");
+      return Response.json({id:m.id,threadId:m.thread,internalDate:String(Date.now()),labelIds:["INBOX"],payload:{mimeType:"text/plain",
+        headers:[{name:"From",value:m.from},{name:"To",value:procurement},{name:"Subject",value:m.subject},{name:"In-Reply-To",value:m.parent},{name:"Message-ID",value:"<"+m.id+"@mixed.example>"}],body:{data:Buffer.from(m.body).toString("base64url")}}});
+    }
+    if(p==="messages/fixture-mixed"&&who===sales)return Response.json({id:"fixture-mixed",threadId:"thread-mixed",internalDate:String(now),labelIds:["INBOX"],
       payload:{mimeType:"text/plain",headers:[{name:"From",value:sender},{name:"To",value:sales},{name:"Subject",value:"Mixed fasteners request for quotation"},{name:"Message-ID",value:mid}],body:{data:Buffer.from(body).toString("base64url")}}});
    throw Error("Unknown synthetic endpoint "+p);
  });
@@ -44,7 +51,7 @@ it("observes four real mail-worker outcomes without treating an empty review que
     await db.contact.create({data:{email:sender,kind:"CUSTOMER"}});
     await db.user.create({data:{email:"owner@mixed.example",name:"Synthetic owner",role:"OWNER",passwordHash:"unused"}});
     for(const [role,address,token] of [["SALES",sales,"mixed-sales"],["PROCUREMENT",procurement,"mixed-proc"]] as const)
-      await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:role+"-mixed",grantedScopes:["https://www.googleapis.com/auth/gmail.readonly"]},secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(now+3600000)}});
+      await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:role+"-mixed",sendingEnabled:role==="PROCUREMENT",grantedScopes:role==="PROCUREMENT"?["https://www.googleapis.com/auth/gmail.readonly","https://www.googleapis.com/auth/gmail.send"]:["https://www.googleapis.com/auth/gmail.readonly"]},secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(now+3600000)}});
     await db.sourcingPolicy.create({data:{organizationId:org,outreachEnabled:true,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",pausedAt:null}});
     await db.organization.update({where:{id:org},data:{inventoryMode:"STOCK_FIRST"}});
     const loc=await db.inventoryLocation.create({data:{name:"Synthetic depot",code:"LOCAL-MIXED"}});
@@ -77,7 +84,34 @@ it("observes four real mail-worker outcomes without treating an empty review que
       overviewSha:hash(overviewHtml),productsSha:hash(productsHtml),allSha:hash(allHtml),attentionSha:hash(attentionHtml)};
     if(process.env.ARGUS_INTEGRATION_RECEIPT_DIR)for(const [k,v] of [["products",productsHtml],["overview",overviewHtml],["attention",attentionHtml],["all",allHtml]])writeFileSync(path.join(process.env.ARGUS_INTEGRATION_RECEIPT_DIR,"owner-"+k+".html"),v);
     const plan=await buildPlanPayload(e.id);const sends=getRecordedTransportMessages();
-    const result={sha:process.env.ARGUS_INTEGRATION_SHA,runAt:new Date().toISOString(),fixture:"SYN-MIXED-4",fixtureHash:hash(body),jobs,ui,
+    const replyOriginal=sends.find(m=>m.kind==="RFQ_INITIAL"&&m.mailboxRole==="PROCUREMENT"&&m.providerMessageId&&m.to==="supplier@mixed.example");
+    const replyRuns:unknown[]=[];
+    if(replyOriginal){
+      const thread=await db.supplierThread.findFirst({where:{enquiryId:e.id,supplierId:supplier.id}});
+      if(thread){
+        const valid=new Date(Date.now()+14*86400000).toISOString().slice(0,10);
+        const text=["Dear Procurement,","Please find our quotation below. Currency: AED. All prices delivered.","Offer validity: "+valid,
+          lineBlock({lineNo:4,description:order[3][0],sku:"SYN-B16-70",price:2.5,quantity:5,availability:5,leadText:"2 days",validity:valid}),"Regards","Supplier sales"].join("\n");
+        for(const [n,address] of [["wrong","other@unmatched.example"],["valid","supplier@mixed.example"]] as const){
+          const id="mixed-reply-"+n;
+          incomingReplies.push({id,from:address,subject:"Re: RFQ [ARGUS-RFQ:"+thread.correlationToken+"]",body:text,thread:replyOriginal.providerThreadId??"fixture-thread",parent:replyOriginal.providerMessageId!});
+          const response=await syncEmailIntake({trigger:"poll"});
+          const job=await runNextJob("mixed-reply",{organizationId:org,types:["INGEST_MESSAGE"]});
+          replyRuns.push({id,response,job});
+        }
+        const tick=await runUnattendedForEnquiry(e.id);
+        replyRuns.push({settlement:tick});
+      }
+    }
+    const [versions,approvals,po,cq,draftPrincipals,events,outbound,background]=await Promise.all([
+      db.sourcingOfferVersion.findMany({where:{enquiryId:e.id},select:{id:true,threadId:true,supplierId:true,enquiryItemId:true,status:true,responseStatus:true,unitPrice:true,currency:true,quantityAvailable:true,leadTimeDays:true}}),
+      db.approval.findMany({where:{enquiryId:e.id},select:{id:true,type:true,status:true}}),db.purchaseOrder.findMany({select:{id:true,status:true}}),db.customerQuotation.findMany({where:{enquiryId:e.id},select:{id:true,status:true}}),
+      db.supplierThread.findMany({where:{enquiryId:e.id},select:{id:true,status:true,firstSentAt:true,lastInboundAt:true}}),
+      db.sourcingEvent.findMany({where:{enquiryId:e.id},select:{type:true,payloadJson:true}}),
+      db.sourcingMessage.findMany({where:{enquiryId:e.id},select:{id:true,kind:true,status:true,recipient:true,mailboxRole:true,error:true}}),
+      db.backgroundJob.findMany({select:{type:true,status:true,progress:true,lastError:true}}),
+    ]);
+    const result={replyRuns,versions,approvals,po,cq,draftPrincipals,events,outbound,background,sha:process.env.ARGUS_INTEGRATION_SHA,runAt:new Date().toISOString(),fixture:"SYN-MIXED-4",fixtureHash:hash(body),jobs,ui,
       enquiry:{id:e.id,status:e.status,classified:e.classification,reason:e.reviewReason,passive:hasPassiveProductRouting(e)},
       queue:q.items.filter(x=>x.dealKey.includes(e.id)).map(x=>({kind:x.kind,title:x.title})),notices:notes.map(x=>x.type),
       rows:lines.map(x=>({id:x.id,line:x.lineNo,description:x.description,qty:x.quantity,unit:x.unit,source:x.sourceKey,sourceRow:x.extractedJson,status:x.sourcingStatus,checkedAt:x.inventoryCheckedAt,readiness:procurementReadiness(x),
