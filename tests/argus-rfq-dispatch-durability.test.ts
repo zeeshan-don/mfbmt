@@ -19,7 +19,7 @@ async function seeded(run: (fixture: {
   enquiryId: string;
   messageId: string;
   outboundId: string;
-  ledger: () => Promise<{status: string; attempts: number; providerMessageId: string | null; claimToken: string | null}>;
+  ledger: () => Promise<{status: string; attempts: number; providerMessageId: string | null; claimToken: string | null; sentAt: Date | null}>;
 }) => Promise<void>) {
   assertIsolatedTestEnvironment();
   deliver.mockReset().mockRejectedValue(new Error("Unexpected mocked transport"));
@@ -164,7 +164,17 @@ it("permits only one provider call when two RFQ workers race", async () => {
     expect(results.reduce((sum,r)=>sum+r.attempted,0)).toBe(1);
     expect(results.reduce((sum,r)=>sum+r.sent,0)).toBe(1);
     expect(deliver).toHaveBeenCalledTimes(1);
-    await expect(ledger()).resolves.toMatchObject({status:"SENT",providerMessageId:"one-accepted",attempts:1});
+    const accepted = await ledger();
+    expect(accepted).toMatchObject({status:"SENT",providerMessageId:"one-accepted",attempts:1});
+    const source = await db.sourcingMessage.findUniqueOrThrow({where:{id:messageId}});
+    expect(source.sentAt).toBeInstanceOf(Date);
+    expect(accepted.sentAt).toEqual(source.sentAt);
+    expect(source.providerMessageId).toEqual(accepted.providerMessageId);
+    const native = await db.supplierThread.findUniqueOrThrow({where:{id:source.threadId!}});
+    expect(native.firstSentAt).toEqual(source.sentAt);
+    expect(native.providerMessageId).toEqual(accepted.providerMessageId);
+    await expect(dispatchPendingForEnquiry(enquiryId)).resolves.toMatchObject({attempted:0,sent:0});
+    expect(deliver).toHaveBeenCalledTimes(1);
     await expect(db.sourcingMessage.findUniqueOrThrow({where:{id:messageId}})).resolves.toMatchObject({status:"SENT"});
   });
 });

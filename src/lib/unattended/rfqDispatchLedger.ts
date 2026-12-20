@@ -242,6 +242,11 @@ export async function finalizeLinkedRfqDispatch(
   if (!message.outboundMessageId || !isRfqDispatchKind(message.kind)) return false;
   return (await linkedTransaction(async (tx) => {
     const at = outcome.outcome === "SENT" ? sourcingNow() : null;
+    // Both columns are TIMESTAMP (without timezone). A Date bound in raw
+    // SQL is a timestamptz and would shift to the database session's timezone.
+    // Match Prisma's UTC storage for the linked row instead of weakening the
+    // exact receipt equality used by release, recovery and supplier review.
+    const acceptedUtc = at?.toISOString() ?? null;
     const error = outcome.outcome === "SENT" ? null : outcome.error;
     const providerMessageId = outcome.outcome === "SENT" ? outcome.providerMessageId ?? null : null;
     const providerThreadId = outcome.outcome === "SENT" ? outcome.providerThreadId ?? null : null;
@@ -251,7 +256,7 @@ export async function finalizeLinkedRfqDispatch(
       ? new Date(sourcingNow().getTime() + delay) : null;
     const changed = await tx.$queryRaw<{id:string}[]>`UPDATE "OutboundMessage"
       SET status = ${outcome.outcome}, "providerMessageId" = ${providerMessageId},
-          "providerThreadId" = ${providerThreadId}, "sentAt" = ${at}, "lastError" = ${error},
+          "providerThreadId" = ${providerThreadId}, "sentAt" = CAST(${acceptedUtc} AS timestamp), "lastError" = ${error},
           "nextAttemptAt" = ${retryAt}, "claimToken" = NULL, "leaseExpiresAt" = NULL, "updatedAt" = now()
       WHERE ${ledgerLink(message)} AND status = 'SENDING' AND "claimToken" = ${token} RETURNING id`;
     if (changed.length !== 1) return false;
