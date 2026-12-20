@@ -1,3 +1,4 @@
+import { loadNativeProposalScope, provisionalOfferReason } from "./nativeProposalScope";
 import { SUPPLIER_CLARIFICATION_TERMS, SUPPLIER_NEGOTIATION_TERMS } from "./commercialWording";
 import { db } from "../db";
 import { writeAudit } from "../audit";
@@ -621,6 +622,7 @@ export async function ingestUnattendedSupplierReply(
     ambiguousReasons.push(`${ignoredRows.length} row(s) could not be matched to an active RFQ line.`);
   }
 
+  const proposalScope=await loadNativeProposalScope(db,thread.enquiryId,policy.commercialWorkflow==="OWNER_APPROVAL");
   const latestVersions = await db.sourcingOfferVersion.findMany({
     where: { threadId: thread.id },
     orderBy: [{ enquiryItemId: "asc" }, { version: "desc" }],
@@ -666,7 +668,8 @@ export async function ingestUnattendedSupplierReply(
         data: { status: "SUPERSEDED" },
       });
     }
-    const match = row
+    const proposalOnly=proposalScope(thread.id,item.id);
+    const parsedMatch = row
       ? evaluateRowMatch(
           {
             description: item.description,
@@ -686,6 +689,7 @@ export async function ingestUnattendedSupplierReply(
         )
       : { status: "UNKNOWN", eligible: false, reason: args.reason ?? "No response for this line.", statedFields: {} };
 
+    const match=proposalOnly?{...parsedMatch,status:"UNKNOWN",eligible:false,reason:provisionalOfferReason}:parsedMatch;
     const validityDate = row ? parseValidity(row.validityIssue ? null : row.validityDate ?? parsed.validityDate) : null;
     const currency = row?.currency ?? parsed.currency ?? null;
     const unitPrice = row?.unitPrice ?? null;
@@ -763,6 +767,7 @@ export async function ingestUnattendedSupplierReply(
           externalMessageId: input.externalMessageId,
           receivedAt: receivedAt.toISOString(),
           matchReason: match.reason,
+          ...(proposalOnly?{commercialScope:"REFERENCE_ONLY"}:{}),
           declaredLineCount: parsed.declaredLineCount,
           replaceAll: parsed.replaceAll,
           ambiguousReasons,
@@ -771,7 +776,7 @@ export async function ingestUnattendedSupplierReply(
       },
     });
 
-    if (responseStatus === "QUOTED" && unitPrice != null) {
+    if (responseStatus === "QUOTED" && unitPrice != null && !proposalOnly) {
       const canonical = canonicalKeyForItem({
         description: item.description,
         category: item.category,
@@ -835,7 +840,7 @@ export async function ingestUnattendedSupplierReply(
         },
       });
     }
-    if (responseStatus === "QUOTED" && unitPrice != null) {
+    if (responseStatus === "QUOTED" && unitPrice != null && !proposalOnly) {
       const supplier = await db.supplier.findUnique({ where: { id: thread.supplierId }, select: { name: true } });
       await db.supplierOffer.create({
         data: {
@@ -1211,6 +1216,7 @@ export async function startNegotiationRound(
       participatingSuppliers: [],
     };
   }
+  const proposalScope=await loadNativeProposalScope(db,enquiryId,policy.commercialWorkflow==="OWNER_APPROVAL");
   const quotedThreads: Array<{ thread: (typeof threads)[number]; quotedLineNos: number[] }> = [];
   for (const thread of threads) {
     const versions = await db.sourcingOfferVersion.findMany({
@@ -1219,6 +1225,7 @@ export async function startNegotiationRound(
     });
     const activeLineNos = new Set(thread.lines.filter((line) => line.state === "ACTIVE").map((line) => line.lineNo));
     const quotedLineNos = versions
+      .filter(v=>!proposalScope(thread.id,v.enquiryItemId))
       .map((version) => thread.lines.find((line) => line.enquiryItemId === version.enquiryItemId)?.lineNo)
       .filter((lineNo): lineNo is number => lineNo != null && activeLineNos.has(lineNo))
       .sort((a, b) => a - b);
@@ -1241,7 +1248,7 @@ export async function startNegotiationRound(
       orderBy: [{ enquiryItemId: "asc" }, { version: "desc" }],
     });
     for (const version of versions) {
-      if (version.unitPrice == null || !version.currency) continue;
+      if (proposalScope(thread.id,version.enquiryItemId) || version.unitPrice == null || !version.currency) continue;
       if (version.validityDate && version.validityDate.getTime() < now.getTime()) continue;
       if (version.priceBasis !== "DELIVERED" && version.priceBasis !== "EX_WORKS") continue;
       const list = validQuotesByItem.get(version.enquiryItemId) ?? [];

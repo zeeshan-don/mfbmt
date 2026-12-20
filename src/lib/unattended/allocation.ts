@@ -1,3 +1,4 @@
+import { loadNativeProposalScope, provisionalOfferReason } from "./nativeProposalScope";
 import { createHash } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { db, rawDb } from "../db";
@@ -211,7 +212,9 @@ export async function computeAllocationCandidate(
     orderBy: [{ enquiryItemId: "asc" }, { version: "desc" }],
   });
   const fence = isCompanyRoundMode(policy) ? await companyQuantityOfferFence(enquiryId, client) : null;
-  const allVersions = (fence?.blocked ? [] : allVersionsRaw.filter(v => !fence?.reject.has(v.id))) as unknown as LatestVersion[];
+  const proposalScope=await loadNativeProposalScope(client,enquiryId,policy.commercialWorkflow==="OWNER_APPROVAL");
+  const allVersions = (fence?.blocked ? [] : allVersionsRaw.filter(v => !fence?.reject.has(v.id)).map(v=>
+    !v.batchId && proposalScope(v.threadId,v.enquiryItemId)?{...v,eligible:false,matchStatus:"UNKNOWN",exclusionReason:provisionalOfferReason}:v)) as unknown as LatestVersion[];
   const latestPlan = await client.sourcingAllocationPlan.findFirst({
     where: { enquiryId },
     orderBy: { version: "desc" },
@@ -865,6 +868,8 @@ export async function releaseAllocationPlan(input: {
     const reason = await companyQuantityPlanBlock(input.enquiryId, candidate.id);
     if (reason) return { released: false, planId: candidate.id, reason };
   }
+  const sourceBlock=await nativeAwardedProposalBlock(candidate.enquiryId,candidate.id,policy.commercialWorkflow==="OWNER_APPROVAL");
+  if(sourceBlock)return {released:false,planId:candidate.id,reason:sourceBlock};
   if (candidate.status === "RELEASED") {
     return { released: true, planId: candidate.id, version: candidate.version, summary: summarizePlan(candidate) };
   }
@@ -1210,9 +1215,20 @@ async function companyQuantityPlanBlock(enquiryId: string, planId: string): Prom
   return stale ? staleOfferReason : null;
 }
 
+async function nativeAwardedProposalBlock(enquiryId:string,planId:string,ownerWorkflow:boolean) {
+  const lines=await db.sourcingAllocationLine.findMany({where:{planId,status:"AWARDED",offerVersionId:{not:null}},select:{offerVersionId:true}});
+  if(!lines.length)return null;
+  const native=await db.sourcingOfferVersion.findMany({where:{enquiryId,id:{in:lines.flatMap(x=>x.offerVersionId?[x.offerVersionId]:[])},batchId:null},select:{threadId:true,enquiryItemId:true}});
+  if(!native.length)return null;
+  const scope=await loadNativeProposalScope(db,enquiryId,ownerWorkflow);
+  return native.some(v=>scope(v.threadId,v.enquiryItemId))?provisionalOfferReason:null;
+}
+
 async function releasedPlanStaleReason(plan: NonNullable<PlanRow>): Promise<string | null> {
   const policy = await getSourcingPolicy();
   if (!policy) return "Sourcing policy was removed.";
+  const sourceBlock=await nativeAwardedProposalBlock(plan.enquiryId,plan.id,policy.commercialWorkflow==="OWNER_APPROVAL");
+  if(sourceBlock)return sourceBlock;
   if (isCompanyRoundMode(policy)) {
     const reason = await companyQuantityPlanBlock(plan.enquiryId, plan.id);
     if (reason) return reason;
