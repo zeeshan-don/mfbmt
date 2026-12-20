@@ -463,3 +463,82 @@ describe("independent company comparison", () => {
     }
   });
 });
+describe("native legacy quote owner-task boundary", () => {
+  it("skips only a receipt-backed exact nonprovisional mirror without mutating it", async () => {
+    resetRecordedTransportMessages();
+    setSourcingClock(initial);
+    const nonce = randomUUID().slice(0, 8);
+    const { id: organizationId } = await rawDb.organization.create({
+      data: { slug: "native-legacy-" + nonce, name: "Native legacy fixture", country: "AE", defaultCurrency: "AED" },
+    });
+    try {
+      await runWithTenant({organizationId, source:"test"}, async () => {
+        await db.sourcingPolicy.create({data:{
+          organizationId, sourcingMode:"LEGACY_ENQUIRY", commercialWorkflow:"OWNER_APPROVAL", outreachEnabled:true,
+        }});
+        const mailbox = "procurement-" + nonce + "@example.test";
+        for (const [role,address] of [["PROCUREMENT",mailbox],["SALES","sales-" + nonce + "@example.test"]] as const) {
+          await saveMailboxConnection({role,address,provider:"GMAIL",status:"CONNECTED",
+            config:{sendingEnabled:true,grantedScopes:["gmail.readonly","gmail.send"]},
+            secrets:{ACCESS_TOKEN:"synthetic",EXPIRES_AT:String(Date.now()+600000)}});
+        }
+        const supplier = await db.supplier.create({data:{name:"Native legacy supplier",email:"native-" + nonce + "@example.test",status:"ACTIVE"}});
+        const enquiry = await db.enquiry.create({data:{organizationId,publicRef:"LEGACY-" + nonce,rawText:"Quote valve",channel:"EMAIL",status:"READY"}});
+        const description = "SS316 Ball Valve 1 inch PN16 Flanged";
+        const item = await db.enquiryItem.create({data:{description,enquiryId:enquiry.id,lineNo:1,category:"Valves",
+          material:"SS316",size:"1 inch",pressureRating:"PN16",quantity:5,quantityToSource:5,unit:"pcs",
+          reviewStatus:"PENDING",sourceRef:"Email body line 1",extractedJson:'{"rowReview":{"flags":[]}}'}});
+        const correlation = randomUUID().replaceAll("-", "");
+        const thread = await db.supplierThread.create({data:{
+          enquiryId:enquiry.id,supplierId:supplier.id,supplierEmail:supplier.email!,token:"opaque-" + nonce,correlationToken:correlation,
+          status:"AWAITING",firstSentAt:initial,round:1,
+          lines:{create:{enquiryItemId:item.id,lineNo:1,requestedQty:5,unit:"pcs"}},
+        }});
+        const operationKey = "fixture-rfq-" + nonce;
+        const providerMessageId = "<sent-" + nonce + "@example.test>";
+        const receipt = await db.outboundMessage.create({data:{
+          operationKey,kind:"SUPPLIER_RFQ",channel:"EMAIL",recipient:supplier.email!,body:description,status:"SENT",sentAt:initial,providerMessageId,
+        }});
+        const snapshot = {enquiryItemId:item.id,lineNo:1,description,quantity:5,unit:"pcs",toSource:5,fromStock:0};
+        const request = await db.sourcingMessage.create({data:{
+          enquiryId:enquiry.id,threadId:thread.id,kind:"RFQ_INITIAL",round:1,operationKey,recipient:supplier.email!,status:"SENT",
+          sentAt:initial,body:description,providerMessageId,outboundMessageId:receipt.id,
+          decisionJson:JSON.stringify({rfqLineSnapshot:[snapshot]}),
+        }});
+        setSourcingClock(atMinute(2));
+        await expect(ingestUnattendedSupplierReply({
+          externalMessageId:"legacy-in-" + nonce,provider:"GMAIL",from:supplier.email!,
+          subject:"Re: [ARGUS-RFQ:" + correlation + "]",mailboxRole:"PROCUREMENT",mailboxAddress:mailbox,
+          body:"Line 1 | SKU STEEL316 | " + description + " | 5 pcs | AED 2.50 per pc delivered | available 5 pcs | lead time: 2 days | valid until 2026-12-31",
+          receivedAt:atMinute(1),
+        })).resolves.toMatchObject({handled:true,status:"MATCHED",quotedLines:1});
+        const offer = await db.supplierOffer.findFirstOrThrow({where:{enquiryItemId:item.id}});
+        const excluded = () => nativeSupplierOfferOwnerTaskExclusions(organizationId,[offer.id]);
+        expect(await excluded()).toEqual(new Set([offer.id]));
+        expect(offer).toMatchObject({verificationStatus:"UNVERIFIED",unitPrice:2.5});
+        const reply = await db.supplierEmailReply.findFirstOrThrow();
+        const correlationJson = JSON.parse(reply.correlationJson ?? "{}");
+        expect(correlationJson.method).toBe("CORRELATION_TOKEN");
+        await db.supplierEmailReply.update({where:{id:reply.id},data:{
+          correlationJson:JSON.stringify({...correlationJson,method:"SENDER_EMAIL_SINGLE_THREAD"}),
+        }});
+        expect(await excluded()).toEqual(new Set());
+        await db.supplierEmailReply.update({where:{id:reply.id},data:{correlationJson:reply.correlationJson}});
+        // Price and a matching mailbox do not make open specifications exact.
+        await db.sourcingMessage.update({where:{id:request.id},data:{
+          decisionJson:JSON.stringify({rfqLineSnapshot:[{...snapshot,provisionalQuoteFields:["material"]}]}),
+        }});
+        expect(await excluded()).toEqual(new Set());
+        await db.sourcingMessage.update({where:{id:request.id},data:{decisionJson:request.decisionJson}});
+        await db.outboundMessage.update({where:{id:receipt.id},data:{status:"UNKNOWN"}});
+        expect(await excluded()).toEqual(new Set());
+        await db.outboundMessage.update({where:{id:receipt.id},data:{status:"SENT"}});
+        await db.supplierOffer.update({where:{id:offer.id},data:{sourcingOfferVersionId:null}});
+        expect(await excluded()).toEqual(new Set());
+        expect(await db.approval.count()).toBe(0);
+        expect(await db.purchaseOrder.count()).toBe(0);
+        expect(getRecordedTransportMessages()).toHaveLength(0);
+      });
+    }finally{ setSourcingClock(null); }
+  });
+});
