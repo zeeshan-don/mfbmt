@@ -1,4 +1,5 @@
 import {it,expect} from "vitest";
+import {bindRequisitionGasket} from "../src/lib/intake/boundRequisitionGasket";
 import {verifyBodySchedule} from "../src/lib/intake/bodyScheduleProof";
 import {readDemandTable} from "../src/lib/intake/procurementTable";
 const demand="Please quote our requisition.\nPR no\nPR line item\nBPN\nQTY\nUOM\nDescription\n\n991\n10\nA67\n2\nEA\nGASKET, PILOT, 2 IN, #300~\n";
@@ -90,4 +91,71 @@ it("keeps bounded physical continuations inside their exact technical cell",()=>
   expect(rows[0]?.otherFields?.["Technical appendix"]?.value).toContain("RF\n(~1,480 psi max)");
   const withAmbiguousSpacing=verifyBodySchedule(body.replace("RF\n(~1","RF\n\n(~1"));
   expect(withAmbiguousSpacing.kind==="verified" && withAmbiguousSpacing.unresolvedContext).toBeTruthy();
+});
+
+function boundFixture(body=fullSource,index=0) {
+  const proof=verifyBodySchedule(body);
+  if(proof.kind!=="verified") throw Error("synthetic body did not verify");
+  const schedule=proof.spans[index], row=readDemandTable(proof.table,true).rows[index];
+  const source={organizationId:"test-org",enquiryId:"test-enq",messageId:"test-msg",body,enquiryRawText:body,
+    subject:"Test gasket RFQ",channel:"EMAIL",direction:"INBOUND",attachmentCount:0,nativeTableCount:0,completeRetainedBody:true};
+  const line={organizationId:source.organizationId,enquiryId:source.enquiryId,itemId:"test-item-"+index,
+    sourceKey:JSON.stringify([source.messageId,"body-schedule",schedule.from,schedule.to]),
+    description:row.description,quantity:row.quantity,unit:row.unit,
+    evidence:{sourceDocumentId:source.messageId,filename:"Email body",rowNumber:row.rowNumber,otherFields:row.otherFields}};
+  return {source,line,proof};
+}
+it("certifies only uniquely ordered rows; technical components remain source roles",()=>{
+  const {source,line,proof}=boundFixture();
+  const result=bindRequisitionGasket(source,line);
+  expect(result).toMatchObject({version:"requisition-gasket-appendix/v1",quantityDecimal:"2",unitRaw:"EA",unitNormalized:"pcs",
+    requirements:{product:{seriesLabel:"Pilot Gasket",npsInLiteral:"1/2",dnLiteral:"15",pressureClassExact:"300/600",facing:"RF",pressureMaxAsWritten:"~1,480 psi max"},
+      ringDimensions:{idIn:"0.56",odIn:"2.13",thicknessIn:"0.175"},
+      construction:{windingStrip:{shapeLiteral:"V-shaped",materialLiteral:"316L SS"},fillerLiteral:"flexible graphite",
+        innerRingDesignation:"IR",outerCenteringRingDesignation:"SG/IR",standardLiteral:"ASME B16.20"}}});
+  expect(result?.requirements).not.toHaveProperty("material");
+  expect(result?.requirements.construction).not.toHaveProperty("ringMaterial");
+  expect(result?.requirements.product).not.toHaveProperty("gasketType");
+  expect(proof.technicalRequirements?.size).toBe(2);
+  const reference=proof.referenceAppendix?.[0];
+  if(!reference) throw Error("reference scope must be provable");
+  expect(proof.technicalRequirements?.has(reference.from)).toBe(false);
+  expect(bindRequisitionGasket(source,{...line,sourceKey:JSON.stringify([source.messageId,"body-schedule",reference.from,reference.to])})).toBeNull();
+  expect(proof.unresolvedContext).toMatch(/before outreach/);
+});
+it("fails closed for stale or foreign proof, changed qty/UOM, and sibling notes",()=>{
+  const {source,line}=boundFixture(), sibling=boundFixture(fullSource,1).line;
+  for(const invalid of [{...line,organizationId:"other-org"},{...line,enquiryId:"other-enquiry"},{...line,description:sibling.description},
+    {...line,quantity:20},{...line,unit:"set"},{...line,sourceKey:sibling.sourceKey},
+    {...line,evidence:{...line.evidence,sourceDocumentId:"supplier-note"}}, {...line,evidence:{...line.evidence,otherFields:sibling.evidence.otherFields}}]) {
+    expect(bindRequisitionGasket(source,invalid)).toBeNull();
+  }
+  for(const invalid of [{...source,nativeTableCount:1},{...source,attachmentCount:1},{...source,direction:"OUTBOUND"},
+    {...source,completeRetainedBody:false},{...source,body:source.body+"\nReferences changed"},
+    {...source,htmlReplyScope:{authoredLineCount:null,authoredHasTable:true}}]) {
+    expect(bindRequisitionGasket(invalid,line)).toBeNull();
+  }
+});
+it("freezes source bytes separately and rejects later same-class conflicts and requests",()=>{
+  const before=boundFixture(), after=boundFixture(fullSource.replace("Sincerely,","Thanks,"));
+  const a=bindRequisitionGasket(before.source,before.line), b=bindRequisitionGasket(after.source,after.line);
+  if(!a || !b) throw Error("both source variants must bind");
+  expect(a.specificationSha256).toBe(b.specificationSha256);
+  expect(a.rowBindingSha256).not.toBe(b.rowBindingSha256);
+  expect(a.bodySha256).not.toBe(b.bodySha256);
+  const conflict=fullSource.replace(orderedFirst,[orderedFirst,orderedFirst.replace("#300/600","#600")].join("\n\n"));
+  const p=verifyBodySchedule(conflict);
+  expect(p.kind==="verified"&&p.technicalRequirements).toBeUndefined();
+  for(const tail of ["\nPlease treat ring as 316L anyway","\n\nFrom: previous@example.invalid\nSent: Monday\nSubject: Old specifications\n"+orderedFirst]) {
+    const appended=fullSource+tail;
+    expect(bindRequisitionGasket({...before.source,body:appended,enquiryRawText:appended},before.line)).toBeNull();
+  }
+});
+it("keeps decimals numerical without float stringification and pressure class separate from advisory max",()=>{
+  const exact=boundFixture(fullSource.replaceAll('0.175" thk','0.17500" thk').replaceAll(" RF (~1,480 psi max)"," RF"));
+  const result=bindRequisitionGasket(exact.source,exact.line);
+  expect(result?.requirements.product).toMatchObject({pressureClassExact:"300/600",pressureMaxAsWritten:null});
+  expect(result?.requirements.ringDimensions.thicknessIn).toBe("0.175");
+  const unrounded=boundFixture(fullSource.replace("\nY29\n2\nEA","\nY29\n2.000000000000000001\nEA"));
+  expect(bindRequisitionGasket(unrounded.source,unrounded.line)).toBeNull();
 });

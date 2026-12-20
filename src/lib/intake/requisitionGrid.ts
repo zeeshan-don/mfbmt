@@ -54,5 +54,5 @@ export function requisitionGrid(body:string) {
   return {kind:"verified",table,spans,headersOriginal:names,technicalAppendix,
     ...(!closed
       ? {unresolvedContext:"Requisition references and any additional technical text require reconciliation before outreach."}
-      : {referenceAppendix:closed.referenceAppendix,unresolvedContext:"The technical appendix was reconciled. Include its exact line requirements in the supplier RFQ before outreach."})} as const;
+      : {referenceAppendix:closed.referenceAppendix,technicalRequirements:closed.technicalRequirements,unresolvedContext:"The technical appendix was reconciled. Include its exact line requirements in the supplier RFQ before outreach."})} as const;
 }
