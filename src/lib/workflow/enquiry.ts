@@ -16,6 +16,7 @@ import { visualCoverageIssue } from "../intake/visualSourceCoverage";
 import { legacyOriginalExcerpt } from "../intake/legacySourceEvidence";
 import { ambiguousInlineAmountInterpretations, ambiguousInlineOrderQuantities, ambiguousOrderQuantityReason } from "../intake/orderQuantityNotation";
 import { emailCountProof } from "../intake/emailCountEvidence";
+import { bodySupersessionIssue, retireProvisionalBodyReads } from "./verifiedBodySupersession";
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { verifyBodySchedule,verifyNativeBodySchedule } from "../intake/bodyScheduleProof";
 import { readDemandTable } from "../intake/procurementTable";
@@ -760,6 +761,7 @@ export async function extractEnquiryById(
   const flatBody = sourceMessage?.channel === "EMAIL" && sourceMatches && !sourceHistoryHold
     ? storedBodyTables.length ? verifyNativeBodySchedule(email.body,storedBodyTables,sourceMeta.simpleBodyTable===true) : verifyBodySchedule(email.body)
     : {kind:"absent" as const};
+  const unknownBodyUnitReason = "The original body unit codes were retained; unfamiliar units require confirmation before sourcing.";
   let verifiedBody = false;
   let ambiguousBodyTableQuantity = false;
   let knownBodyCustomer = false;
@@ -787,7 +789,7 @@ export async function extractEnquiryById(
           key:JSON.stringify([sourceMessage.id,"body-schedule",flatBody.spans[i].from,flatBody.spans[i].to]),
         });
         verifiedBody = !ambiguousBodyTableQuantity;
-        if (parsed.rows.some(r=>!r.unit)) packet.issues.push("The original body unit codes were retained; unfamiliar units require confirmation before sourcing.");
+        if (parsed.rows.some(r=>!r.unit)) packet.issues.push(unknownBodyUnitReason);
         const customer = enquiry.contactId ? await db.contact.findUnique({where:{id:enquiry.contactId},select:{kind:true}}) : null;
         knownBodyCustomer = customer?.kind==="CUSTOMER";
         const role=packet.decisions.find(d=>d.sourceDocumentId===sourceMessage.id);
@@ -801,7 +803,7 @@ export async function extractEnquiryById(
       }
     }
   }
-  const bodyScheduleHeld = flatBody.kind!=="absent" && (!verifiedBody || packet.issues.length>0);
+  let bodyScheduleHeld = flatBody.kind!=="absent" && (!verifiedBody || packet.issues.length>0);
   const structured = extractProcurementRows(packet, {
     verifiedAuthoredBodyDocumentId: verifiedBody ? sourceMessage?.id : undefined,
   });
@@ -1012,7 +1014,10 @@ export async function extractEnquiryById(
   const persisted = await db.$transaction(async (tx) => {
     // A write to the tenant-scoped parent locks this enquiry before reading or
     // assigning line numbers. Both normal retries and forced reads use this lock.
-    await tx.enquiry.update({ where: { id: enquiry.id }, data: { updatedAt: new Date() } });
+    const lockedEnquiry = await tx.enquiry.update({
+      where: { id: enquiry.id }, data: { updatedAt: new Date() },
+      select: { rawText: true, status: true, classification: true, contactId: true },
+    });
     const currentAttachments = await tx.attachment.findMany({ where: { enquiryId: enquiry.id }, select: { id: true, sha256: true, contentVersion: true } });
     const attachmentVersions = new Map(enquiry.attachments.map((document) => [document.id, document]));
     if (currentAttachments.length !== attachmentVersions.size || currentAttachments.some((document) => {
@@ -1020,6 +1025,33 @@ export async function extractEnquiryById(
       return document.sha256 !== previous?.sha256 || document.contentVersion !== previous?.contentVersion;
     })) throw new Error("Enquiry documents changed during extraction. Retry with the current packet.");
     const existing = await tx.enquiryItem.findMany({ where: { enquiryId: enquiry.id } });
+    if (flatBody.kind==="verified" && flatBody.recoveredWrappedDetails && sourceMessage) {
+      const replacementKeys = new Set(structured.items.map(item=>item.sourceKey));
+      const provisional = existing.filter(line=>!line.retiredAt && (!line.sourceKey || !replacementKeys.has(line.sourceKey)));
+      if (provisional.length) {
+        const currentMessage = await tx.message.findUnique({where:{enquiryId:enquiry.id}});
+        const sameSource = currentMessage?.id===sourceMessage.id && currentMessage.direction==="INBOUND" &&
+          currentMessage.channel==="EMAIL" && currentMessage.body===sourceMessage.body &&
+          currentMessage.rawMeta===sourceMessage.rawMeta && currentMessage.subject===sourceMessage.subject &&
+          currentMessage.bodyTablesJson===sourceMessage.bodyTablesJson && lockedEnquiry.rawText===sourceMessage.body &&
+          lockedEnquiry.contactId===enquiry.contactId && lockedEnquiry.classification==="RFQ" &&
+          ["NEW","EXTRACTING","NEEDS_REVIEW","READY"].includes(lockedEnquiry.status);
+        const exactScope = verifiedBody && !sourceIncomplete && !sourceHistoryHold && !authored?.hasHistoricalBody &&
+          !hasAttachments && !archivedBodyTables.length && !flatBody.unresolvedContext && !structured.verification.length &&
+          structured.items.length===flatBody.spans.length && replacementKeys.size===flatBody.spans.length &&
+          structured.items.every(item=>item.procurementEvidence.sourceDocumentId===sourceMessage.id) &&
+          packet.issues.every(issue=>issue===unknownBodyUnitReason);
+        if (!sameSource || !exactScope || !await retireProvisionalBodyReads(tx,enquiry.id,sourceMessage.id,provisional)) {
+          // Do not show a second set of active rows or schedule new supplier
+          // work next to historical lines the transaction could not replace.
+          packet.issues.push(bodySupersessionIssue);
+          bodyScheduleHeld=true;
+          return { createdIds: [], items: await tx.enquiryItem.findMany({where:{enquiryId:enquiry.id,...activeProcurementLines}}) };
+        }
+        const retiredIds = new Set(provisional.map(line=>line.id));
+        for (const line of existing) if (retiredIds.has(line.id)) line.retiredAt = new Date();
+      }
+    }
     const byKey = new Map(existing.flatMap((line) => line.sourceKey ? [[line.sourceKey, line] as const] : []));
     if(ambiguousEmailQuantity) for(const line of existing) {
       // Preserve persisted owner edits; prevent a stale machine read or an
@@ -1264,7 +1296,7 @@ export async function extractEnquiryById(
       await tx.enquiryItem.update({where:{id:line.id},data:{reviewStatus:"NEEDS_REVIEW",extractedJson:stringifyJson(priorRead)}});
     }
     return { createdIds, items: await tx.enquiryItem.findMany({ where: { enquiryId: enquiry.id, ...activeProcurementLines } }) };
-  }, { timeout: 60_000 });
+  }, { timeout: 60_000, ...(flatBody.kind==="verified" && flatBody.recoveredWrappedDetails ? {isolationLevel:"Serializable" as const} : {}) });
   const { createdIds, items } = persisted;
   await writeAudit({
     action: "enquiry.items_extracted",

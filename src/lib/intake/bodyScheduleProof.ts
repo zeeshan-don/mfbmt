@@ -6,7 +6,7 @@ import { procurementQuantity, procurementUnit } from "../catalog/procurementUnit
 
 type SourceLine = { n: number; s: string };
 type Result = {kind:"absent"} | {kind:"hold"; reason:string} |
-  {kind:"verified"; headersOriginal?:string[]; technicalAppendix?:RequisitionAppendixEvidence[]; unresolvedContext?:string; table:ExtractedTable; spans:Array<{from:number;to:number}>};
+  {kind:"verified"; headersOriginal?:string[]; recoveredWrappedDetails?:boolean; technicalAppendix?:RequisitionAppendixEvidence[]; unresolvedContext?:string; table:ExtractedTable; spans:Array<{from:number;to:number}>};
 
 const lower = (s:string) => s.toLowerCase().replace(/[.:]$/,"").trim();
 const descHeader = /^(?:text|description|item description|material description|particulars|product description)$/;
@@ -230,7 +230,7 @@ function checkColumnSchedule(body:string):Result {
   }
   const header=names.map((name,i)=>cols[i]==="desc"?"Description":cols[i]==="qty"?"Quantity":cols[i]==="unit"?"Unit":name);
   const table:ExtractedTable={id:"email-body:columns:1",source:"Email body",sheet:null,page:null,slide:null,units:[],confidence:"HIGH",header,rows};
-  return {kind:"verified",table,spans,headersOriginal:names,...(partial?{unresolvedContext:partial}:{})};
+  return {kind:"verified",table,spans,headersOriginal:names,...(recoveredWrap?{recoveredWrappedDetails:true}:{}),...(partial?{unresolvedContext:partial}:{})};
 }
 
 
