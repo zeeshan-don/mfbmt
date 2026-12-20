@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { checkInventoryForItem } from "../src/lib/inventory/check";
+import { inventoryCoverage } from "../src/lib/inventory/coverage";
 
 const db = vi.hoisted(() => ({
   enquiryItem: { findUnique: vi.fn() },
@@ -68,5 +69,28 @@ describe("stock selection in the requested unit", () => {
       status: "NONE", matchStatus: "EXACT", fromStock: 0, toSource: 10,
       note: "The matching stock uses an incompatible unit.",
     });
+  });
+});
+
+describe("stock for a gasket with a technical appendix", () => {
+  const item = {
+    description: "Synthetic 1/2 in gasket", category: "Gaskets", quantity: 4, unit: "pcs",
+    inventoryStatus: "AVAILABLE", inventoryCheckedAt: new Date("2026-07-01T10:00:00Z"), stockIsStale: false,
+    quantityFromStock: 4, matchedProductId: "generic", stockMatchStatus: "EXACT",
+    extractedJson: JSON.stringify({rowReview:{reviewed:true, flags:["requisition_appendix_rfq_handoff_missing"]}}),
+  };
+  it.each(["EXACT", "EQUIVALENT"])("does not credit previous generic %s stock", (stockMatchStatus) => {
+    const now = new Date("2026-07-01T11:00:00Z");
+    expect(inventoryCoverage({...item, stockMatchStatus}, now)).toEqual({fromStock:0,toSource:4,covered:false,status:"CLARIFY"});
+    expect(inventoryCoverage({...item, stockMatchStatus, extractedJson:"{}"}, now)).toEqual({fromStock:4,toSource:0,covered:true,status:"AVAILABLE"});
+  });
+  it("returns no speculative stock details and does not look at inventory on direct checks",async() => {
+    db.enquiryItem.findUnique.mockResolvedValue(item);
+    expect(await checkInventoryForItem("protected-line")).toMatchObject({
+      status:"CLARIFY",fromStock:0,toSource:4,matchedProductId:null,candidates:[],
+    });
+    expect(db.product.findMany).not.toHaveBeenCalled();
+    expect(db.product.count).not.toHaveBeenCalled();
+    expect(db.inventoryStock.count).not.toHaveBeenCalled();
   });
 });

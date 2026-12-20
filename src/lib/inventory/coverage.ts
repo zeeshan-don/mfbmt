@@ -1,6 +1,10 @@
 import { isStockStale, stockSplit } from "./matching";
+import { requisitionGasketDiscoveryHeld } from "../intake/requisitionGasketHold";
 
 type CoverageLine = {
+  description?: string | null;
+  category?: string | null;
+  extractedJson?: string | null;
   quantity: number | null;
   quantityFromStock: number;
   inventoryStatus: string;
@@ -12,6 +16,10 @@ type CoverageLine = {
 
 export function inventoryCoverage(line: CoverageLine, now = new Date()) {
   const requested = line.quantity != null && Number.isFinite(line.quantity) && line.quantity > 0 ? line.quantity : null;
+  // A legacy generic inventory match cannot credit a protected technical row.
+  if (requisitionGasketDiscoveryHeld({ ...line, description: line.description ?? "" })) {
+    return { fromStock: 0, toSource: requested, covered: false, status: "CLARIFY" };
+  }
   const freshCheck = !line.stockIsStale && !isStockStale(line.inventoryCheckedAt, now);
   const verified = freshCheck && Boolean(line.matchedProductId) &&
     (line.stockMatchStatus === "EXACT" || line.stockMatchStatus === "EQUIVALENT") &&

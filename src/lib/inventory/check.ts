@@ -1,5 +1,6 @@
 import { procurementUnit } from "../catalog/procurementUnits";
 import { procurementReadiness } from "../workflow/procurementReadiness";
+import { requisitionGasketDiscoveryHeld } from "../intake/requisitionGasketHold";
 import { requireTenantId } from "../tenant";
 import { db } from "../db";
 import { parseJson, stringifyJson } from "../json";
@@ -85,6 +86,16 @@ async function inventoryConfigured(): Promise<{ configured: boolean; sourcingFir
 export async function checkInventoryForItem(itemId: string): Promise<InventoryCheckOutcome> {
   const item = await db.enquiryItem.findUnique({ where: { id: itemId } });
   if (!item) throw new Error("Enquiry item not found");
+
+  if (requisitionGasketDiscoveryHeld(item)) {
+    return {
+      status: "CLARIFY",
+      fromStock: 0,
+      toSource: item.quantity != null && Number.isFinite(item.quantity) && item.quantity > 0 ? item.quantity : null,
+      matchedProductId: null, matchStatus: null, stale: false, candidates: [],
+      note: "This gasket needs a verified technical match before stock can be counted.",
+    };
+  }
 
   const unit = procurementUnit(item.unit);
   if (!procurementReadiness(item).canRequest || item.quantity == null || !unit) {
