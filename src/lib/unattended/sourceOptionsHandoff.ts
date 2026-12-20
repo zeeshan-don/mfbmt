@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { scopeRetainedCustomerEmail } from "../email/inboundBody";
 import { verifyBodySchedule } from "../intake/bodyScheduleProof";
 import { isStockStale } from "../inventory/matching";
+import { parseJson } from "../json";
 import { sourceBackedOptions, type RequestedOptions } from "../workflow/sourceBackedOptions";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { exactOfficialObservation } from "./officialEvidenceFreshness";
@@ -9,17 +10,43 @@ import { hasOfficialOutreachContact, normalizeOutreachEmail, supplierOutreachAdd
 import { outreachPermission, type SourcingPolicyRecord } from "./policy";
 type Source = Parameters<typeof sourceBackedOptions>[0];
 type ContactProof=Parameters<typeof hasOfficialOutreachContact>[0]["contact"];
+type ObservationRow = {
+  id:string;organizationId:string;enquiryId:string;enquiryItemId:string;supplierId:string|null;source:string;
+  qualified:boolean;evidenceJson:string|null;
+};
+export type OptionsDiscoveryObservation={
+  id:string;organizationId:string;enquiryId:string;lineId:string;supplierId:string;qualified:false;source:"OPTIONS_DISCOVERY";
+  purpose:"OPTIONS_ONLY";version:1;sourceMessageId:string;sourceKey:string;sourceBodyHash:string;policyVersion:number;
+  observedProductPage:true;sourceUrl:string;observedProductAt:string;capabilityText:string;contactProvenance:ContactProof;
+};
+function record(value:unknown):value is Record<string,unknown>{
+ return Boolean(value&&typeof value==="object"&&!Array.isArray(value));
+}
+/** Read only the options-only source. Do not promote this row to qualified
+ * evidence for exact sourcing, stock credit, commercial offers or purchase. */
+export function readOptionsDiscoveryObservation(row:ObservationRow):OptionsDiscoveryObservation|null {
+ if(row.source!=="OPTIONS_DISCOVERY"||row.qualified!==false||!row.id||!row.organizationId||!row.enquiryId||!row.enquiryItemId||!row.supplierId)return null;
+ const proof=parseJson<unknown>(row.evidenceJson,null);
+ if(!record(proof)||proof.purpose!=="OPTIONS_ONLY"||proof.version!==1||typeof proof.sourceMessageId!=="string"||!proof.sourceMessageId||
+   typeof proof.sourceKey!=="string"||!proof.sourceKey||typeof proof.sourceBodyHash!=="string"||!/^[a-f0-9]{64}$/.test(proof.sourceBodyHash)||
+   typeof proof.policyVersion!=="number"||!Number.isSafeInteger(proof.policyVersion)||proof.policyVersion<1||proof.observedProductPage!==true||
+   typeof proof.sourceUrl!=="string"||!proof.sourceUrl||typeof proof.observedProductAt!=="string"||!proof.observedProductAt||
+   typeof proof.capabilityText!=="string"||!proof.capabilityText.trim()||proof.capabilityText.length>12000||!record(proof.contactProvenance))return null;
+ return {id:row.id,organizationId:row.organizationId,enquiryId:row.enquiryId,lineId:row.enquiryItemId,supplierId:row.supplierId,
+   source:"OPTIONS_DISCOVERY",qualified:false,purpose:"OPTIONS_ONLY",version:1,sourceMessageId:proof.sourceMessageId,sourceKey:proof.sourceKey,
+   sourceBodyHash:proof.sourceBodyHash,policyVersion:proof.policyVersion,observedProductPage:true,sourceUrl:proof.sourceUrl,
+   observedProductAt:proof.observedProductAt,capabilityText:proof.capabilityText,contactProvenance:proof.contactProvenance};
+}
 export type OptionState = { source:Source; policy:SourcingPolicyRecord;
   stock:{organizationId:string;enquiryItemId:string;inventoryStatus:string;quantityFromStock:number;quantityToSource:number;matchedProductId:string|null;stockMatchStatus:string|null;checkedAt:Date|null;stale:boolean};
   mailbox:{organizationId:string;role:string;address:string;connected:boolean;sendEnabled:boolean};
   supplier:{organizationId:string;id:string;name:string;domain:string;website:string;email:string;contacts:{email:string}[];
     identityStatus:string;status:string;doNotContact:boolean;bounced:boolean;isDemo:boolean};
-  observation:{organizationId:string;enquiryId:string;lineId:string;supplierId:string;qualified:boolean;source:"SEARCH"|"SEARCH_CACHE"|"OTHER";observedProductPage:boolean;sourceUrl:string;
-    observedProductAt:string;capabilityText:string;contact:ContactProof};
+  observation:OptionsDiscoveryObservation;
   deniedRecipients:readonly string[]; priorContacts:readonly {supplierId:string;email:string}[];
 };
 export type OptionPacket={kind:"NONBINDING_OPTIONS";tenant:string;enquiryId:string;lineId:string;supplierId:string;
-  mode:"OPTIONS_ONLY";inventoryBasis:"ZERO_VERIFIED_COVERAGE"|"MARKET_RESEARCH_NO_STOCK_CLAIM";policyVersion:number;contactLimit:number;sourceBodyHash:string;sourceLineKey:string;operationKey:string;from:string;to:string;subject:string;text:string;html:string;correlation:string};
+  mode:"OPTIONS_ONLY";inventoryBasis:"ZERO_VERIFIED_COVERAGE"|"MARKET_RESEARCH_NO_STOCK_CLAIM";policyVersion:number;contactLimit:number;sourceBodyHash:string;sourceLineKey:string;observationDigest:string;operationKey:string;from:string;to:string;subject:string;text:string;html:string;correlation:string};
 const digest=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const escape=(s:string)=>s.replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]!));
 const words=(s:string)=>s.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N}.,/×"-]+/gu," ").trim();
@@ -60,13 +87,14 @@ export function prepareSourceOptions(brief:RequestedOptions, state:OptionState):
    !mailbox.connected||!mailbox.sendEnabled||mailbox.organizationId!==tenant||mailbox.role!=="PROCUREMENT"||
    !normalizeOutreachEmail(mailbox.address)||s.organizationId!==tenant||s.identityStatus!=="VERIFIED"||s.status!=="ACTIVE"||
    s.doNotContact||s.bounced||s.isDemo||o.organizationId!==tenant||o.supplierId!==s.id||o.enquiryId!==enquiryId||
-   o.lineId!==brief.lineId||o.qualified!==true||o.source!=="SEARCH"||!o.observedProductPage||!s.id||!s.name||!o.capabilityText||o.capabilityText.length>12000)return null;
+   o.lineId!==brief.lineId||!o.id||o.qualified!==false||o.source!=="OPTIONS_DISCOVERY"||o.purpose!=="OPTIONS_ONLY"||o.version!==1||
+   o.sourceMessageId!==brief.sourceMessageId||o.sourceKey!==brief.sourceKey||o.sourceBodyHash!==brief.sourceBodyHash||o.policyVersion!==policy.version||o.observedProductPage!==true||!s.id||!s.name||!o.capabilityText||o.capabilityText.length>12000)return null;
  const to=supplierOutreachAddress(s.email,s.contacts),from=normalizeOutreachEmail(mailbox.address);
  const excluded=new Set(state.deniedRecipients.map(a=>normalizeOutreachEmail(a)));
  const buyer=normalizeOutreachEmail(source.message?.fromAddress);
  if(!to||!from||to===buyer||to===from||[s.email,...s.contacts.map(c=>c.email)].some(a=>excluded.has(normalizeOutreachEmail(a)))||
-   !hasOfficialOutreachContact({supplierWebsite:s.website,supplierDomain:s.domain,email:to,capabilityUrl:o.sourceUrl,contact:o.contact})||
-   !exactOfficialObservation({...o,email:to},source.now)||supplierSourcePurpose(o.sourceUrl,o.capabilityText)!=="OTHER"||
+   !hasOfficialOutreachContact({supplierWebsite:s.website,supplierDomain:s.domain,email:to,capabilityUrl:o.sourceUrl,contact:o.contactProvenance})||
+   !exactOfficialObservation({...o,contact:o.contactProvenance,email:to},source.now)||supplierSourcePurpose(o.sourceUrl,o.capabilityText)!=="OTHER"||
    !/\/(?:products?|catalog(?:ue)?s?|stock)(?:\/|$)/i.test(new URL(o.sourceUrl).pathname)||
    !o.capabilityText.split(/[\r\n]+/).some(line=>(" "+words(line)+" ").includes(" "+words(brief.description)+" ")))return null;
  if(state.priorContacts.length>=contactLimit||state.priorContacts.some(c=>c.supplierId===s.id||normalizeOutreachEmail(c.email)===to))return null;
@@ -80,6 +108,6 @@ export function prepareSourceOptions(brief:RequestedOptions, state:OptionState):
    brief.supplierQuestion,"Please give price, available quantity and lead time for each option separately.",
    "This is a request for information, not a purchase order or approval of any product."];
  return {kind:"NONBINDING_OPTIONS",mode:"OPTIONS_ONLY",inventoryBasis:stock.inventoryStatus==="CLARIFY"?"MARKET_RESEARCH_NO_STOCK_CLAIM":"ZERO_VERIFIED_COVERAGE",policyVersion:policy.version,contactLimit,tenant,enquiryId,lineId:brief.lineId,supplierId:s.id,sourceBodyHash:brief.sourceBodyHash,
-   operationKey:op,sourceLineKey,from,to,correlation,subject,text:lines.join("\n\n"),html:lines.map(v=>"<p>"+escape(v)+"</p>").join("")};
+   operationKey:op,sourceLineKey,observationDigest:digest([o.id,o.sourceUrl,o.observedProductAt,o.capabilityText,o.contactProvenance]),from,to,correlation,subject,text:lines.join("\n\n"),html:lines.map(v=>"<p>"+escape(v)+"</p>").join("")};
 }
 

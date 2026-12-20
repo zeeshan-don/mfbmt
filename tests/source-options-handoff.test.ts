@@ -7,19 +7,22 @@ import { join } from "node:path";
 import { expect,it } from "vitest";
 import { example } from "./fixtures/source-options";
 import { sourceBackedOptions } from "../src/lib/workflow/sourceBackedOptions";
-import { prepareSourceOptions, type OptionState } from "../src/lib/unattended/sourceOptionsHandoff";
+import { prepareSourceOptions, readOptionsDiscoveryObservation, type OptionState } from "../src/lib/unattended/sourceOptionsHandoff";
 import { setupOptionsCapture,captureSourceOptions,captureOptionReply } from "./acceptance/source-options-capture";
 import type { SourcingPolicyRecord } from "../src/lib/unattended/policy";
 const cell=(v:unknown,k:string)=>(v as Record<string,unknown>|undefined)?.[k];
 function stateFor(suffix="vendor"):OptionState {
  const source=example(),site=suffix+".test",to="sales@"+site,now=source.now.toISOString(),page="https://"+site+"/contact";
+ const q=sourceBackedOptions(source).get("L")!;
  return {source,policy:{organizationId:"T",pausedAt:null,outreachEnabled:true,version:1,maxItemsPerEnquiry:50,escalationJson:"{}"} as SourcingPolicyRecord,
    stock:{organizationId:"T",enquiryItemId:"L",inventoryStatus:"NONE",quantityFromStock:0,quantityToSource:25,matchedProductId:null,stockMatchStatus:null,checkedAt:source.now,stale:false},
    mailbox:{organizationId:"T",role:"PROCUREMENT",address:"procurement@business.test",connected:true,sendEnabled:true},
    supplier:{organizationId:"T",id:suffix,name:"Supplier",domain:site,website:"https://"+site,email:to,contacts:[],identityStatus:"VERIFIED",status:"ACTIVE",doNotContact:false,bounced:false,isDemo:false},
-   observation:{organizationId:"T",enquiryId:"E",lineId:"L",supplierId:suffix,source:"SEARCH",qualified:true,observedProductPage:true,sourceUrl:"https://"+site+"/products/fasteners",
+   observation:{id:suffix+"-obs",organizationId:"T",enquiryId:"E",lineId:"L",supplierId:suffix,source:"OPTIONS_DISCOVERY",qualified:false,
+     purpose:"OPTIONS_ONLY",version:1,sourceMessageId:q.sourceMessageId,sourceKey:q.sourceKey,sourceBodyHash:q.sourceBodyHash,policyVersion:1,
+     observedProductPage:true,sourceUrl:"https://"+site+"/products/fasteners",
      observedProductAt:now,capabilityText:"We supply "+source.lines[0].description,
-     contact:{hasPublicEmail:true,contactCheckStatus:"CHECKED",verificationStatus:"VERIFIED_PUBLIC_EMAIL",officialContactUrl:page,verifiedEmail:to,
+     contactProvenance:{hasPublicEmail:true,contactCheckStatus:"CHECKED",verificationStatus:"VERIFIED_PUBLIC_EMAIL",officialContactUrl:page,verifiedEmail:to,
        pages:[{status:"PUBLIC_PAGE",sourceUrl:page,emails:[to],retrievedAt:now}]}},deniedRecipients:[],priorContacts:[]};
 }
 const brief=(state:OptionState)=>sourceBackedOptions(state.source).get("L")!;
@@ -64,12 +67,19 @@ it("caps all options at 3 unique suppliers per source line, including ordinary R
  expect(cell(b.prepare("SELECT COUNT(*) AS n FROM opt_inbox").get(),"n")).toBe(2);
  }finally{a.close();b.close();}
 });
-it.each(["pause","pausedOwner","wrongPolicy","sales","noMailbox","stock","stale","quantity","tenant","prior","excluded","foreignPage","stalePage","tender","directory","evidenceScope","bounce","rejected","contactDifferent","changedSource","badBody","specialTerms","realAddress","unqualified","cache","lowerCap","policyRevision","invalidTime","match","partialCoverage","unclearCoverage"] as const)(
+it.each(["pause","pausedOwner","wrongPolicy","sales","noMailbox","stock","stale","quantity","tenant","prior","excluded","foreignPage","stalePage","tender","directory","evidenceScope","bounce","rejected","contactDifferent","changedSource","badBody","specialTerms","realAddress","promoted","legacySearch","cache","wrongPurpose","staleBodyProof","staleSourceKey","staleProofId","changedEvidence","lowerCap","policyRevision","invalidTime","match","partialCoverage","unclearCoverage"] as const)(
  "does not deliver for %s",async tag=>{
  const state=stateFor(),q=brief(state),packet=prepareSourceOptions(q,state)!,a=new DatabaseSync(":memory:"),b=new DatabaseSync(":memory:");
  try{setupOptionsCapture(a,b);
  if(tag==="match")state.stock.stockMatchStatus="EXACT";if(tag==="partialCoverage")state.stock.quantityToSource=15;if(tag==="unclearCoverage")state.stock.inventoryStatus="UNCHECKED";
- if(tag==="unqualified")state.observation.qualified=false;if(tag==="cache")state.observation.source="SEARCH_CACHE";
+ if(tag==="promoted")Object.assign(state.observation,{qualified:true});
+ if(tag==="legacySearch")Object.assign(state.observation,{source:"SEARCH"});
+ if(tag==="cache")Object.assign(state.observation,{source:"SEARCH_CACHE"});
+ if(tag==="wrongPurpose")Object.assign(state.observation,{purpose:"EXACT_OFFER"});
+ if(tag==="staleBodyProof")state.observation.sourceBodyHash="a".repeat(64);
+ if(tag==="staleSourceKey")state.observation.sourceKey="not-the-observed-source";
+ if(tag==="staleProofId")state.observation.sourceMessageId="different";
+ if(tag==="changedEvidence")state.observation.id="different-observation";
  if(tag==="lowerCap")state.policy.escalationJson='{"maxContactsPerLine":0}';if(tag==="policyRevision")state.policy.version=2;
  if(tag==="invalidTime")state.stock.checkedAt=new Date(NaN);
  if(tag==="pause")state.policy.pausedAt=new Date();if(tag==="pausedOwner")state.policy.outreachEnabled=false;
@@ -105,5 +115,17 @@ it("collection planner's actual uncovered line goes through the rechecked option
  expect(b.prepare("SELECT address, body FROM opt_inbox").get()).toMatchObject({address:"sales@vendor.test",body:frozen.text});
  expect(plan.suppliers).toEqual([]);expect(plan.lines).toEqual([]); // real transport remains untouched
  }finally{a.close();b.close();}
+});
+
+it("accepts the persisted options evidence schema but not promoted, legacy or corrupted records",()=>{
+ const state=stateFor(),o=state.observation;
+ const {id,organizationId,enquiryId,lineId:enquiryItemId,supplierId,source,qualified,...proof}=o;
+ const row={id,organizationId,enquiryId,enquiryItemId,supplierId,source,qualified,evidenceJson:JSON.stringify(proof)};
+ expect(readOptionsDiscoveryObservation(row)).toEqual(o);
+ expect(readOptionsDiscoveryObservation({...row,source:"SEARCH"})).toBeNull();
+ expect(readOptionsDiscoveryObservation({...row,qualified:true})).toBeNull();
+ expect(readOptionsDiscoveryObservation({...row,evidenceJson:JSON.stringify({...proof,purpose:"EXACT_OFFER"})})).toBeNull();
+ expect(readOptionsDiscoveryObservation({...row,evidenceJson:JSON.stringify({...proof,sourceBodyHash:"wrong"})})).toBeNull();
+ expect(readOptionsDiscoveryObservation({...row,enquiryItemId:"other"})?.lineId).toBe("other");
 });
 
