@@ -218,3 +218,47 @@ describe("automatic supplier email reply ingestion", () => {
     expect(await db.supplierEmailReply.count()).toBe(0);
   });
 });
+
+describe("Sales buyer schedule routing before legacy supplier classification", () => {
+  it("does not treat a known Sales buyer's new request or an unmatched supplied RFQ token as a supplier offer", async () => {
+    const addr = "buyer-routing-"+randomUUID()+"@example.test";
+    await db.contact.create({data:{kind:"CUSTOMER",email:addr}});
+    const result = await ingestSupplierReply({
+      provider:"GMAIL", externalMessageId:"<local-buyer-1@example.test>", from:addr,
+      providerThreadId:"unrelated-fresh-provider-thread", mailboxRole:"SALES",
+      inReplyTo:"<arbitrary-id@example.test>", subject:"Require quotation [RFQ-AABBCC11]",
+      body:"Could you please give your quotation and best unit price for 3 pcs gate valve 2 inch SS316 Class 150?",
+    });
+    expect(result.handled).toBe(false);
+    expect(await db.supplierEmailReply.count()).toBe(0);
+    expect(await db.supplierOffer.count()).toBe(0);
+  });
+
+  it("preserves the supplier path for a known supplier also registered as a customer", async () => {
+    const {supplier, quote}=await setupQuote();
+    await db.contact.create({data:{kind:"CUSTOMER",email:supplier.email!}});
+    const result=await ingestSupplierReply({
+      provider:"GMAIL",externalMessageId:"<dual-role@example.test>",from:supplier.email!,
+      providerThreadId:"thread-gulf-1",mailboxRole:"SALES",
+      subject:"Re: Quote [RFQ-A1B2C3D4]",body:"Our offer is AED 85 per piece. Lead time: 7 days. 10 pcs available.",
+    });
+    expect(result.handled).toBe(true);
+    expect(result.quoteId).toBe(quote.id);
+  });
+
+  it("preserves exact already-sent legacy quote linkage, without making an unknown buyer a verified supplier", async () => {
+    const {quote}=await setupQuote();
+    await db.supplierQuote.update({where:{id:quote.id},data:{sentAt:new Date(),providerMessageId:"legacy-message-reference"}});
+    const addr="confirmed-reply-"+randomUUID()+"@example.test";
+    await db.contact.create({data:{kind:"CUSTOMER",email:addr}});
+    const result=await ingestSupplierReply({
+      provider:"GMAIL",externalMessageId:"<local-threaded-reply@example.test>",from:addr,
+      mailboxRole:"SALES",subject:"Re: Quotation response [RFQ-A1B2C3D4]",
+      inReplyTo:"<legacy-message-reference@example.test>",
+      body:"Please find our offer. We can supply 10 pcs. Unit price: AED 85.00/pc. Delivery in 7 days.",
+    });
+    expect(result.handled).toBe(true);
+    expect(await db.supplierEmailReply.count()).toBe(1);
+    expect(await db.supplierOffer.count()).toBe(0);
+  });
+});

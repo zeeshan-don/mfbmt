@@ -1281,6 +1281,34 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     return { handled: true, reason: "Delivery failure recorded." };
   }
 
+
+  // An unthreaded Sales message from an exact known buyer must be eligible for
+  // normal intake. Procurement's legacy supplier intent heuristic can otherwise
+  // misread a buyer's schedule followed by the words quote/price as an offer.
+  // Grouped supplier replies were checked above. Keep actual legacy-thread
+  // candidates and verified suppliers on the supplier path.
+  let salesBuyerWithoutVerifiedSupplier = false;
+  if (!supplier && input.mailboxRole === "SALES") {
+    const customer = await db.contact.findFirst({where:{email:from,kind:"CUSTOMER"},select:{id:true}});
+    if (customer) {
+      const tokens = extractCorrelationTokens((input.subject ?? "") + "\n" + body);
+      const referencedIds = [
+        ...headerIds(input.inReplyTo),...headerIds(input.references),
+      ].flatMap((id) => [id, messageId(id)]).filter(Boolean);
+      const contextSignals = [
+        ...(input.providerThreadId ? [{providerThreadId:input.providerThreadId}] : []),
+        ...(tokens.length ? [{correlationToken:{in:tokens}}] : []),
+        ...(referencedIds.length ? [{providerMessageId:{in:referencedIds}}] : []),
+      ];
+      const linked = contextSignals.length > 0 && await db.supplierQuote.findFirst({
+        where: { OR:contextSignals, sentAt:{not:null} },
+        select:{id:true},
+      });
+      if (!linked) return {handled:false,reason:"Known buyer in Sales without a matching supplier thread."};
+      salesBuyerWithoutVerifiedSupplier = true;
+    }
+  }
+
   // Duplicate protection covers review candidates from unknown senders too,
   // not only messages from the supplier directory.
   const duplicate = await db.supplierEmailReply.findFirst({
@@ -1519,7 +1547,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     providerMessageId: quote.providerMessageId,
   }));
 
-  const correlation = correlateSupplierReply(
+  const computedCorrelation = correlateSupplierReply(
     {
       fromAddress: from,
       subject: input.subject,
@@ -1532,6 +1560,12 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     candidates,
   );
 
+  // Thread evidence helps the owner review the reply; the known buyer still
+  // does not become the RFQ's verified supplier merely by carrying its ID.
+  const correlation: ReplyCorrelation = salesBuyerWithoutVerifiedSupplier && computedCorrelation.status === "MATCHED"
+    ? { ...computedCorrelation, status:"NEEDS_REVIEW", quoteId:null,
+        reasons:[...computedCorrelation.reasons,"Known buyer identity does not verify a supplier response."] }
+    : computedCorrelation;
   const bodyTerms = extractSupplierQuoteTerms(body, input.subject);
   const merged = mergeSupplierAttachmentTerms(bodyTerms, attachmentReading.documents);
   const terms = merged.terms;
