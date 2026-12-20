@@ -1,3 +1,4 @@
+import {matchBoundRodListing} from "../sourcing/metricRodEvidence";
 import { normalizeGrade, normalizeMaterial, normalizeSize } from "../catalog/normalize";
 import { a333Grade, a350Grade, a351CastGrade, compareSupplierSpecificationRoles, flangeNominalSizeEvidence, gateValveNominalSizeMatches, a333PipeNominalSizeMatches, normalizeA352Grade, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 
@@ -55,7 +56,7 @@ export function missingPublicCapability(item: {
     needs(item.material,"material",roles.materialEvidenceConfirmed || exactlyStatedStainlessGrade(item.material, observed) ||
       !!(structured.material && normalizeMaterial(item.material)===normalizeMaterial(structured.material))),
     needs(item.grade,"grade",specializedGrade || !!(structured.grade && normalGrade(item.grade)===normalGrade(structured.grade))),
-    size && !sizeConfirmed && !exactPublicMetricFastenerDiameter(item.description,size,observed) && !(/(?:^[DNPS]{2,3}\s*\d|\d\s*(?:mm|in(?:ch(?:es)?)?\b)|\d[″"])/i.test(size) && states(size)) ? "nominal size" : null,
+    size && !sizeConfirmed && !exactPublicMetricFastenerDiameter(item.description,size,observed) && !matchBoundRodListing(item.description,size,observed) && !(/(?:^[DNPS]{2,3}\s*\d|\d\s*(?:mm|in(?:ch(?:es)?)?\b)|\d[″"])/i.test(size) && states(size)) ? "nominal size" : null,
     needs(item.standard,"dimensional or design standard",
       !!(structured.standard && token(item.standard ?? "")===token(structured.standard))),
     needs(item.schedule,"schedule",states("schedule " + (item.schedule ?? "").replace(/^(?:sch(?:edule)?)[ .-]*/i,"")) ||

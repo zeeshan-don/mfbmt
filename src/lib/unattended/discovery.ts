@@ -1,3 +1,4 @@
+import {boundRodSpec,matchBoundRodListing} from "../sourcing/metricRodEvidence";
 import {anchorCapabilityMismatch} from "../sourcing/anchorCapability";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareValvePressureEvidence, valvePressureNeedsConfirmation } from "../sourcing/valvePressureEvidence";
@@ -189,6 +190,7 @@ export async function offeredSpecMismatch(
   const flangeNominal = offered.size && item.size ? flangeNominalSizeEvidence(item.description, item.size, offered.size, capabilityText) : null;
   if (offered.size && item.size && flangeNominal !== "RANGE" && flangeNominal !== "EXACT" && normalizeSize(offered.size) !== normalizeSize(item.size) &&
     !gateValveNominalSizeMatches(item.description, item.size, offered.size) &&
+    !(/^\d+(?:\.\d+)?\s*mm$/i.test(offered.size) && Number.parseFloat(offered.size)===boundRodSpec(item.description)?.lengthMm && matchBoundRodListing(item.description,item.size,capabilityText)) &&
     !a333PipeNominalSizeMatches(item.description, item.material, item.size, offered.size, item.standard)) {
     return `Offered size ${offered.size} does not match requested ${item.size}.`;
   }
