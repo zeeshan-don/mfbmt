@@ -15,6 +15,7 @@ import { getTenantId } from "../tenant";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { applyInventoryCheck } from "../inventory/check";
+import { buyerSpecificationGap } from "../workflow/buyerSpecificationGap";
 import { inventoryCoverage } from "../inventory/coverage";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
 import { matchProduct } from "../inventory/matching";
@@ -1179,7 +1180,8 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
     const visualReview = parseJson<{ rowReview?: { flags?: string[]; reviewed?: boolean } }>(item.extractedJson, {}).rowReview;
     const visualHold = visualReview?.flags?.includes("governor_visual_source_needs_review") &&
       !(item.reviewStatus === "CONFIRMED" && item.specConfirmedAt && visualReview.reviewed);
-    const needsClarification = visualHold ||
+    const buyerGap = buyerSpecificationGap(item);
+    const needsClarification = Boolean(buyerGap) || visualHold ||
       item.reviewStatus === "REJECTED" ||
       !unit ||
       item.quantity == null ||
@@ -1187,7 +1189,8 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       item.reviewStatus === "NEEDS_CLARIFICATION" ||
       readinessMissing.some((field) => /^(?:product identity|product type|quantity|unit)$/i.test(field));
     if (needsClarification) {
-      const reason = visualHold ? "Verify the AI-read product against the original image before sourcing." : `Line requires clarification before outreach: ${
+      const reason = buyerGap ? "Wait for buyer clarification on the item or order basis. Do not source this row yet."
+        : visualHold ? "Verify the AI-read product against the original image before sourcing." : `Line requires clarification before outreach: ${
         readinessMissing.length > 0 ? readinessMissing.join(", ") : "quantity or unit is missing"
       }.`;
       await db.sourcingDiscoveryLine.update({

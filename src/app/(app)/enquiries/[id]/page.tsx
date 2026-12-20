@@ -53,6 +53,7 @@ import { EnquiryWorkspaceOverview } from "@/components/enquiry-workspace-overvie
 import { enquiryOverviewAttention } from "@/lib/enquiries/overview-attention";
 import { enquiryRfqSendAttention, enquirySupplierRecoveryAttention, latestOverviewJob } from "@/lib/enquiries/overview-send-attention";
 import { enquiryNextStep, enquiryReviewPresentation, enquiryTab, enquiryTabHref } from "@/lib/enquiries/workspace";
+import { buildBuyerClarificationDraft } from "@/lib/enquiries/buyerClarificationDraft";
 import { SellingPriceSimulator } from "@/components/selling-price-simulator";
 import { businessStageLabel } from "@/lib/commercial/overview";
 import { supplierReplyEvidenceId } from "@/lib/procurement/evidence";
@@ -406,6 +407,32 @@ export default async function EnquiryDetailPage({
   }) : null;
   const sourcingBlockers = attention?.sourcingCount ?? discovery.failed + discovery.noMatch;
   const originalMessage = messages.find(({ direction }) => direction === "INBOUND");
+  // Derived preview only. The current From must match a registered CUSTOMER
+  // exactly, within this workspace, before the preview can show a recipient.
+  const clarificationFrom = originalMessage?.channel === "EMAIL" ? originalMessage.fromAddress.trim() : "";
+  const buyerClarification = (productsTab || overviewTab) && originalMessage && clarificationFrom
+    ? await (async () => {
+        const draftInput = { enquiry, message: originalMessage, lines: enquiry.items };
+        const internalQuestions = buildBuyerClarificationDraft({ ...draftInput, buyer: null, excluded: false });
+        if (!internalQuestions) return null;
+        const scope = { organizationId: user.organizationId };
+        const [buyer, exclusion] = await Promise.all([
+          enquiry.contactId ? db.contact.findFirst({
+            where: { ...scope, id: enquiry.contactId, kind: "CUSTOMER",
+              email: { equals: clarificationFrom, mode: "insensitive" } },
+            select: { organizationId: true, kind: true, email: true },
+          }) : null,
+          db.excludedContact.findFirst({
+            where: { ...scope, identifier: { equals: clarificationFrom, mode: "insensitive" } },
+            select: { id: true },
+          }),
+        ]);
+        if (exclusion) return null;
+        return buyer ? buildBuyerClarificationDraft({ ...draftInput, buyer, excluded: false }) : internalQuestions;
+      })()
+    : null;
+  const buyerQuestionRows = new Set(buyerClarification?.questions.map(q => q.lineId) ?? []);
+  const rowsForSourceReview = rowsToCheck.filter(({ item }) => !buyerQuestionRows.has(item.id));
   const sourceMeta = parseJson<{attachmentFetchIncomplete?: boolean; bodyTruncated?: boolean}>(originalMessage?.rawMeta ?? "{}", {});
   const requestReview = enquiryReviewPresentation({
     status: enquiry.status,
@@ -420,7 +447,7 @@ export default async function EnquiryDetailPage({
       lineNo: item.lineNo, ...procurementReadiness(item),
     })) : [],
   });
-  const nextStep = enquiryNextStep({
+  const defaultNextStep = enquiryNextStep({
     status: enquiry.status,
     requestReview,
     productCount: enquiry.items.length,
@@ -433,6 +460,16 @@ export default async function EnquiryDetailPage({
     quotationOutcome: latestQuote?.outcome,
     allCovered,
   });
+
+  const nextStep = buyerClarification && total > 0 && !latestQuote && !supplierApprovals.length && !quotationApprovals.length &&
+    enquiry.items.every(item => buyerQuestionRows.has(item.id) || procurementReadiness(item).canRequest) ? {
+      title: buyerClarification.addressable ? "Buyer clarification draft ready" : "Waiting for a verified buyer",
+      detail: buyerClarification.addressable
+        ? "Argus prepared one draft for the unclear lines. Nothing has been sent."
+        : "There are questions for the buyer, but Argus has not verified a recipient or prepared an addressed email.",
+      tab: "products" as const,
+      action: "View buyer questions",
+    } : defaultNextStep;
 
   function approvalList() {
     return tabApprovals.length > 0 ? (
@@ -543,13 +580,34 @@ export default async function EnquiryDetailPage({
             </div>
 
           </div>
-      {rowsToCheck.length > 0 ? (
+            {buyerClarification ? (
+        <Card>
+          <CardHeader
+            title={buyerClarification.addressable ? "Buyer clarification draft (not sent)" : "Buyer questions (no verified recipient)"}
+            description="Only the rows needing essential details are listed. Ready rows keep their own sourcing status."
+          />
+          <div className="space-y-2 px-4 py-3 text-sm">
+            {buyerClarification.addressable ? (<>
+              <p><strong>To:</strong> {buyerClarification.recipient}</p>
+              <p><strong>Subject:</strong> {buyerClarification.subject}</p>
+              <pre className="whitespace-pre-wrap break-words font-sans">{buyerClarification.body}</pre>
+            </>) : (
+              <ul className="list-disc space-y-2 pl-5">
+                {buyerClarification.questions.map(q => <li key={q.lineId}>
+                  <strong>Line {q.lineNo} ({q.description}):</strong> {q.question}
+                </li>)}
+              </ul>
+            )}
+          </div>
+        </Card>
+      ) : null}
+      {rowsForSourceReview.length > 0 ? (
 
         <Card>
 
           <CardHeader
 
-            title={`${rowsToCheck.length} row${rowsToCheck.length === 1 ? "" : "s"} to check against the image`}
+            title={`${rowsForSourceReview.length} row${rowsForSourceReview.length === 1 ? "" : "s"} to check against the original`}
 
             description="Only these rows are uncertain. Every other row continues automatically."
 
@@ -559,7 +617,7 @@ export default async function EnquiryDetailPage({
 
             <div className="space-y-2">
 
-              {rowsToCheck.map(({ item, flags, reasons }) => (
+              {rowsForSourceReview.map(({ item, flags, reasons }) => (
 
                 <form
 
