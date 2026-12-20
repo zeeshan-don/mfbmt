@@ -43,6 +43,7 @@ const ownOffer = /\b(?:our\s+(?:(?:best|updated|revised|attached|formal)\s+)?(?:
 const rejectQuote = /(?:^|\n)\s*[*_\u2022]*\s*(?:(?:sorry|unfortunately|we regret)[,. ]+)?(?:(?:(?:it|this|these|those)(?:\s+(?:goods|items|products|materials))?\s+(?:is|are)\s+)?not available\b|we\s+(?:are\s+)?(?:unable to|cannot|can't)\s+(?:quote|supply|offer)\b)|\b(?:no\s+(?:quote|quotation)\s+(?:is\s+)?(?:needed|required)|do not quote)\b/i;
 const referenceOnly = /\b(?:for\s+(?:your\s+)?(?:kind\s+)?reference(?:\s+only)?|for\s+(?:your\s+)?information\s+only|for\s+(?:your\s+)?records\s+only)\b/i;
 const executeDelivery = /\b(?:please|kindly|pls)\s+(?:arrange|schedule|dispatch|deliver|send|ship|release|collect)\b[^\n.!?;]{0,120}\b(?:deliver(?:y)?|dispatch|shipment|purchase order|collection|material(s)?)\b|\b(?:please|kindly|pls)\s+(?:deliver|dispatch|ship|collect)\b/i;
+const acceptsCounterpartOffer = /\b(?:we|i)\s+(?:hereby\s+|can\s+)?accept\s+your\s+(?:(?:stated|quoted|target|agreed|revised|final)\s+)?(?:prices?|pricing|quotation|quote|offer)\b/i;
 const ownerNotice = /^\s*(?:this (?:is|was) (?:an? )?(?:automated|system-generated) (?:notice|notification|alert|message)|this email was (?:automatically generated|sent automatically))\b/im;
 
 export function decisiveCurrentIntent(
@@ -72,6 +73,8 @@ export function decisiveCurrentIntent(
   if (decline && !asks) return make("FOLLOW_UP", "The current sender declines, does not need a quote, or is responding about availability.");
   if (automated && !asks) return make("BUSINESS_OTHER", "The current message identifies itself as an automated notification.");
   if (other && !asks) return make("BUSINESS_OTHER", "The current sender supplies material for reference, not a new quotation request.");
+  if (!asks && !need && acceptsCounterpartOffer.test(body))
+    return make("FOLLOW_UP", "The current sender accepts previously discussed pricing, not a new quotation request.");
   if (delivery && !asks) return make("FOLLOW_UP", "The current sender asks about delivery or fulfillment, not a new quotation.");
   if (subjectRequest && !asks && (input.hasAttachments || (body.length > 0 && !scope.hasHistory)))
     return make("RFQ", "The current unquoted subject explicitly identifies an RFQ.", 0.78);
