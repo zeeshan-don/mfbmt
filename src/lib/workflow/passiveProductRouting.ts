@@ -11,7 +11,7 @@ type Line = {sourceKey?:string|null;specSource?:string|null;specConfirmedAt?:Dat
   description:string;quantity:number|null;unit:string|null;extractedJson?:string|null};
 type Marker = {version:1;enquiryId:string;messageId:string;lineCount:number;status:"NEEDS_REVIEW"|"READY"};
 type Args = {enquiryId:string;messageId?:string|null;autonomous:boolean;knownBuyer:boolean;
-  fullyRead:boolean;retainedIndexedNotes?:boolean;independentHold:boolean;requiresReview:boolean;sources:readonly SourceRow[];lines:readonly Line[]};
+  fullyRead:boolean;retainedIndexedNotes?:boolean;retainedRequisitionNotes?:boolean;independentHold:boolean;requiresReview:boolean;sources:readonly SourceRow[];lines:readonly Line[]};
 
 // Packaging labels may be faithfully recorded without knowing the number of
 // pieces per roll/pack. Recognising the *source token* is not unit conversion:
@@ -48,9 +48,16 @@ export function passiveProductRouting(input:Args):Marker|null {
          !/^;\s*item\s+(?:text|note)\s*:/i.test(note.value) || typeof note.address!=="string" || !note.address.trim() ||
          !copied || copied.address!==note.address || copied.value!==note.value) return null;
     }
+    if(input.retainedRequisitionNotes) {
+      const appendix=s.otherFields?.["Technical appendix"], copied=e.otherFields?.["Technical appendix"];
+      if(s.filename!=="Email body" || e.filename!==s.filename || typeof appendix?.value!=="string" || !appendix.value.trim() ||
+         typeof appendix.address!=="string" || !appendix.address.trim() ||
+         !copied || copied.address!==appendix.address || copied.value!==appendix.value) return null;
+    }
     // Unknown source/governor/readability flags retain existing operational alerts.
     const flags=[ev?.procurementIssues,ev?.rowReview?.flags];
     if(flags.some(f=>f!==undefined && (!Array.isArray(f) || f.some(v=>typeof v!=="string" ||
+        !(input.retainedRequisitionNotes && v==="requisition_appendix_rfq_handoff_missing") &&
         !(opaque!==null && v==="unit_missing_or_invalid") && !(v==="structural_fastener_assembly_verification" && s.unit==="set") &&
         !/^(?:category_uncertain|manufacturer_pending|technical_conflict:[A-Za-z][A-Za-z0-9_ -]{0,90})$/.test(v))))) return null;
     sources.delete(s.key);

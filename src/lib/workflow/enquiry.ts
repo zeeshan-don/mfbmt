@@ -6,6 +6,7 @@ import { parseJson, stringifyJson } from "../json";
 import { classifyMessage } from "../ai/classify";
 import { extractEnquiry, finalizeItems, EXTRACTION_PROMPT_VERSION, type SourceDocument, type ItemDraft } from "../ai/extract";
 import { itemDedupeKey } from "../ai/segmentation";
+import { provePassiveRequisitionBody } from "../intake/passiveRequisitionBody";
 import { processDocumentPackage } from "../intake/documentPackage";
 import type { ProcessDocumentPackageResult } from "../intake/documentPackage";
 import { classifyProcurementPacket, correspondenceExtraction, extractProcurementRows, hasExplicitMessageDemand, visualDemandIssue, type PacketItem } from "../intake/procurementPacket";
@@ -826,13 +827,14 @@ export async function extractEnquiryById(
       header:["Description","Quantity","Unit"],rows:[{rowNumber:assemblyProof.rowNumber,
         cells:[assemblyProof.description,assemblyProof.quantityLiteral,assemblyProof.unitLiteral]}]},
   } : originalBodyProof;
+  const mixedBodyAttachmentReason = "Both an email table and attachments are present; their demand must be reconciled.";
   const unknownBodyUnitReason = "The original body unit codes were retained; unfamiliar units require confirmation before sourcing.";
   let verifiedBody = false;
   let ambiguousBodyTableQuantity = false;
   let knownBodyCustomer = false;
   if (flatBody.kind === "hold") packet.issues.push(flatBody.reason);
   if (flatBody.kind === "verified" && sourceMessage && !sourceMeta.bodyTruncated && (sourceMessage.body?.length ?? 0)<20_000) {
-    if (hasAttachments) packet.issues.push("Both an email table and attachments are present; their demand must be reconciled.");
+    if (hasAttachments) packet.issues.push(mixedBodyAttachmentReason);
     if (flatBody.unresolvedContext) packet.issues.push(flatBody.unresolvedContext);
     {
       const parsed = readDemandTable(flatBody.table,true);
@@ -1545,14 +1547,47 @@ export async function extractEnquiryById(
     packet.issues.length===1 && packet.issues[0]===flatBody.unresolvedContext &&
     flatBody.spans.length===packet.rows.length && packet.rows.every((row,i)=>
       row.rowNumber===flatBody.spans[i].from && row.otherFields?.["External note"]?.value===flatBody.table.rows[i]?.cells[4]);
-  const sourceOnlyInfo=sourcePackagingOnly || retainedIndexedNotes;
+  // Closure of original body rows does not classify or approve an attachment.
+  // An intact unassigned companion image can stay explicitly pending without
+  // turning into a product-edit job. Never use a possible demand document,
+  // unread original, additional rows, or an unrelated packet error this way.
+  const requisitionProof=ownerProductAutomation && verifiedBody && flatBody.kind==="verified" &&
+    flatBody.table.id==="email-body:requisition:1" && !!flatBody.unresolvedContext &&
+    sourceMessage?.bodyRetained && sourceMatches && !archivedBodyTables.length && !authored?.hasHistoricalBody &&
+    !sourceIncomplete && !sourceHistoryHold ? provePassiveRequisitionBody(email.body) : null;
+  const attachment=enquiry.attachments[0], companion=documents[0];
+  const companionRole=companion?.id && packet.decisions.find(d=>d.sourceDocumentId===companion.id);
+  const pendingRequisitionImage=requisitionProof && hasAttachments && enquiry.attachments.length===1 &&
+    documents.length===1 && packageResult?.documents.length===1 && attachment && companion?.id===attachment.id &&
+    attachment.messageId===sourceMessage?.id && (attachment.sizeBytes??0)>0 && /^[a-f0-9]{64}$/i.test(attachment.sha256) &&
+    companion.kind==="image" && companion.format==="PNG" && !!companion.images?.length &&
+    companion.metadata?.frameCount===1 && !companion.metadata?.declaredMimeMismatch && !companion.metadata?.extensionMismatch &&
+    !companion.recoveredFromSaved && !companion.text.trim() && !companion.tables?.length &&
+    companionRole && companionRole.role==="UNKNOWN" && companionRole.decision==="REVIEW" &&
+    !packet.demandDocuments.length && !packet.visionReviewDocuments.length && !requiresVisualReview &&
+    !incompleteVision && unreadableFiles<=1
+      ? {attachmentId:attachment.id,sha256:attachment.sha256,status:"ROLE_UNRESOLVED" as const,
+         issue:companionRole.filename+": "+companionRole.rationale}
+      : null;
+  const requisitionIssues=flatBody.kind==="verified" && flatBody.unresolvedContext
+    ? [flatBody.unresolvedContext,...(pendingRequisitionImage?[mixedBodyAttachmentReason,pendingRequisitionImage.issue]:[])] : [];
+  const retainedRequisitionNotes=!!(requisitionProof && (!hasAttachments || pendingRequisitionImage) &&
+    requisitionIssues.length===packet.issues.length && new Set(packet.issues).size===packet.issues.length &&
+    packet.issues.every(issue=>requisitionIssues.includes(issue)) && requisitionProof.spans.length===packet.rows.length &&
+    packet.rows.every((row,i)=>row.sourceDocumentId===sourceMessage?.id &&
+      row.key===JSON.stringify([sourceMessage.id,"body-schedule",requisitionProof.spans[i].from,requisitionProof.spans[i].to]) &&
+      row.otherFields?.["Technical appendix"]?.value===requisitionProof.table.rows[i]?.cells[6]));
+  const sourceOnlyInfo=sourcePackagingOnly || retainedIndexedNotes || retainedRequisitionNotes;
+  const passivelyPendingImage=retainedRequisitionNotes ? pendingRequisitionImage : null;
   const productRouting=quietConfirmedSet ? {version:1,enquiryId:enquiry.id,messageId:sourceMessage!.id,lineCount:1,status:"NEEDS_REVIEW"} : passiveProductRouting({
     enquiryId:enquiry.id,messageId:sourceMessage?.id,autonomous:ownerProductAutomation,
-    knownBuyer:knownBodyCustomer,requiresReview,retainedIndexedNotes,
-    fullyRead:verifiedBody && flatBody.kind==="verified" && (!flatBody.unresolvedContext || retainedIndexedNotes) && !hasAttachments &&
+    knownBuyer:knownBodyCustomer,requiresReview,retainedIndexedNotes,retainedRequisitionNotes,
+    fullyRead:verifiedBody && flatBody.kind==="verified" && (!flatBody.unresolvedContext || retainedIndexedNotes || retainedRequisitionNotes) &&
+      (!hasAttachments || !!passivelyPendingImage) &&
       sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" && enquiry.classification==="RFQ",
     independentHold:!!(sourceEmailFrom?.contradictory || sourceIncomplete || sourceHistoryHold || ambiguousEmailQuantity ||
-      ambiguousBodyTableQuantity || (bodyScheduleHeld && !sourceOnlyInfo) || deadlineExpired || unreadableFiles || autoSourcingBlocked ||
+      ambiguousBodyTableQuantity || (bodyScheduleHeld && !sourceOnlyInfo) || deadlineExpired ||
+      (!passivelyPendingImage && (unreadableFiles || autoSourcingBlocked)) ||
       extraction.aiError || governor.held || (packet.issues.length && !sourceOnlyInfo) || structured.verification.length || hasOcrRowsToReview),
     sources:packet.rows,lines:items,
   });
@@ -1564,7 +1599,13 @@ export async function extractEnquiryById(
       status: updateEnquiryStatus ? (requiresReview ? "NEEDS_REVIEW" : "READY") : undefined,
       requiresReview,
       extractionConfidence: extraction.extraction.classificationConfidence,
-      extractedJson: stringifyJson({ ...extraction.extraction, procurement: packetEvidence, catalogEntries: [...catalogEntries.values()], argusProductRouting:productRouting }),
+      extractedJson: stringifyJson({ ...extraction.extraction, procurement: { ...packetEvidence,
+        ...(productRouting && retainedRequisitionNotes && requisitionProof ? { passiveRequisitionBody:{
+          scope:"body_only",rowCount:requisitionProof.spans.length,referenceSections:requisitionProof.referenceAppendix?.length,
+          technicalSections:requisitionProof.technicalAppendix?.length,
+          ...(passivelyPendingImage?{pendingAttachment:passivelyPendingImage}:{}),
+        }} : {}),
+      }, catalogEntries: [...catalogEntries.values()], argusProductRouting:productRouting }),
       customerName: enquiry.customerName ?? extraction.extraction.customerName ?? undefined,
       deliveryLocation: context?.deliveryLocation ?? extraction.extraction.deliveryLocation ?? undefined,
       deliveryDate: requestedDeliveryDate ?? undefined,

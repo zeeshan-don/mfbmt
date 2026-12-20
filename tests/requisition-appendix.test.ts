@@ -1,4 +1,5 @@
 import {it,expect} from "vitest";
+import {provePassiveRequisitionBody} from "../src/lib/intake/passiveRequisitionBody";
 import {bindRequisitionGasket} from "../src/lib/intake/boundRequisitionGasket";
 import {verifyBodySchedule} from "../src/lib/intake/bodyScheduleProof";
 import {readDemandTable} from "../src/lib/intake/procurementTable";
@@ -158,4 +159,49 @@ it("keeps decimals numerical without float stringification and pressure class se
   expect(result?.requirements.ringDimensions.thicknessIn).toBe("0.175");
   const unrounded=boundFixture(fullSource.replace("\nY29\n2\nEA","\nY29\n2.000000000000000001\nEA"));
   expect(bindRequisitionGasket(unrounded.source,unrounded.line)).toBeNull();
+});
+
+
+const wrapperIntro=[
+  "Dear Sales Team,",
+  'Hope my email finds you well. My name is Colette, Procurement Specialist at Economic Society "Example".',
+];
+const wrapperFooter=[
+  "Sincerely,", "Colette Example", "Sales", "Example Economic Society",
+  "O: +999 12 34 567", "M: +999 23 45 678", "@: buyer@example.invalid",
+  "A: Example av. 22", "Example, 111111, SampleLand",
+  "All official communications from Example ES are sent only from our authorized corporate email accounts. For your security,",
+  "please disregard any messages from unrecognized addresses claiming affiliation with our company. If in doubt, feel",
+  "free to contact us directly for verification.",
+];
+const corporateRequisition=[...wrapperIntro,closedDemand,orderedFirst,reference,orderedLast,...wrapperFooter].join("\n");
+it("proves the unchanged requisition row and note addresses for administrative use without widening commercial proof",()=>{
+ const observed=provePassiveRequisitionBody(corporateRequisition);
+ const strict=verifyBodySchedule(corporateRequisition);
+ expect(strict.kind).toBe("verified");
+ if(strict.kind!=="verified") throw Error("missing source rows");
+ expect(strict.referenceAppendix).toBeUndefined();
+ expect(strict.unresolvedContext).toMatch(/require reconciliation before outreach/);
+ expect(observed?.referenceAppendix).toHaveLength(1);
+ expect(observed?.spans).toEqual(strict.spans);
+ expect(observed?.technicalAppendix).toEqual(strict.technicalAppendix);
+ expect(observed?.table.rows).toEqual(strict.table.rows);
+ expect(observed?.table.rows.map(r=>r.cells[3])).toEqual(["2","8"]);
+ const line={...boundFixture().line,sourceKey:JSON.stringify(["test-msg","body-schedule",strict.spans[0].from,strict.spans[0].to]),evidence:{
+   sourceDocumentId:"test-msg",filename:"Email body",rowNumber:strict.spans[0].from,
+   otherFields:readDemandTable(strict.table,true).rows[0].otherFields}};
+ expect(bindRequisitionGasket({...boundFixture().source,body:corporateRequisition,enquiryRawText:corporateRequisition},line)).toBeNull();
+});
+it.each([
+  corporateRequisition.replace("Sincerely,", "Sincerely,\nAdd 50 EA"),
+  corporateRequisition.replace("A: Example av. 22", "A: Additional 30 EA"),
+  corporateRequisition.replace("Colette Example", "Someone Else"),
+  corporateRequisition.replace("at Economic Society", "at Supply 20 EA Economic Society"),
+  corporateRequisition.replace("Please include data sheets", "Please quote the attached schedule.\nPlease include data sheets"),
+  corporateRequisition.replace("free to contact us directly for verification.", "please send a second quote."),
+  corporateRequisition.replace(orderedFirst,orderedFirst+"\n\n"+orderedFirst),
+  corporateRequisition.replace(orderedFirst,orderedFirst.replace("V-shaped 316L","V-shaped 310L")),
+  corporateRequisition+"\nInclude another pack",
+])("never assigns unknown, stale, or additional demand to a signature or a technical note", (input)=>{
+ expect(provePassiveRequisitionBody(input)).toBeNull();
 });
