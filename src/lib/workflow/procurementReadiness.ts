@@ -5,6 +5,7 @@ import { procurementUnit } from "../catalog/procurementUnits";
 import { isProcurementBlocking, evaluateProcurementSufficiency } from "./procurementSufficiency";
 import { parseIndustrialSpecJson } from "../catalog/industrialSpec";
 import { inspectStoredLineEvidence } from "./sourceRowSafety";
+import { requisitionGasketDiscoveryHeld } from "../intake/requisitionGasketHold";
 
 type ReviewLine = {
   description: string;
@@ -61,6 +62,9 @@ export function procurementReadiness(line: ReviewLine) {
     procurementIssues?: string[];
   }>(line.extractedJson, {});
   const review = source.rowReview?.reviewed ? [] : [...(source.rowReview?.flags ?? [])];
+  if (requisitionGasketDiscoveryHeld(line) && !review.includes("requisition_appendix_rfq_handoff_missing")) {
+    review.push("requisition_appendix_rfq_handoff_missing");
+  }
   const spec = parseIndustrialSpecJson(line.industrialSpecJson);
   if (spec && inspectStoredLineEvidence(spec, line.description).unboundFields.length) {
     review.push("unverified_package_specs");
