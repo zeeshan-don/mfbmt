@@ -7,6 +7,19 @@ export function isOrdinaryEmailHistoryDivider(line:string): boolean {
     /^\s*[-_]{2,}\s*forwarded\s*[-_]{2,}\s*$/i.test(line);
 }
 
+/**
+ * Outlook puts a standalone underscore bar immediately before the copied
+ * envelope headers. A decorative bar on its own is not a quote boundary.
+ */
+function isUnderscoreOutlookHistoryDivider(lines: readonly string[], index: number): boolean {
+  if (!/^\s*_{5,}\s*$/.test(lines[index] ?? "")) return false;
+  const offset = lines.slice(index + 1, index + 4).findIndex(line => line.trim().length > 0);
+  if (offset < 0) return false;
+  const first = index + 1 + offset;
+  const headers = [/^\s*From:\s*\S/i, /^\s*Sent:\s*\S/i, /^\s*To:\s*\S/i, /^\s*Subject:\s*\S/i];
+  return headers.every((header, i) => header.test(lines[first + i] ?? ""));
+}
+
 /** Return the sender's current turn, not someone else's quoted speech. */
 export function currentMessageScope(text: string, subject: string | null | undefined, channel: string) {
   if (channel !== "EMAIL") return { body: text, subject: subject ?? "", hasHistory: false, authoredLineCount: text.split(/\r?\n/).length };
@@ -21,7 +34,7 @@ export function currentMessageScope(text: string, subject: string | null | undef
       /^\s*(?:subject|objet|to)\s*:\s*\S/im.test(below);
     const wrappedReply = /^\s*on\s+\S/i.test(line) && /\bwrote\s*:\s*$/i.test([line, ...lines.slice(index+1,index+3)].join(" ").trim()) &&
       /^\s*>/m.test(below);
-    if (isOrdinaryEmailHistoryDivider(line) || /^\s*(?:>|on .+\bwrote\s*:)\s*/i.test(line) ||
+    if (isOrdinaryEmailHistoryDivider(line) || isUnderscoreOutlookHistoryDivider(lines, index) || /^\s*(?:>|on .+\bwrote\s*:)\s*/i.test(line) ||
         outlook || wrappedReply) {
       hasHistory = true;
       break;
