@@ -1,3 +1,4 @@
+import { readBodyCatalogueIdentity } from "../sourcing/bodyCatalogueIdentity";
 import { readCompanyAmendmentSnapshot } from "./company-amendment-snapshot";
 import { companyRfqLineHolds } from "./companyRfqLineFence";
 import { procurementReadiness } from "../workflow/procurementReadiness";
@@ -1566,14 +1567,15 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
       if(!city || !cityDeclaration[0].startsWith("Delivery destination: " + city + ". ")) return false;
     }
     const items = await db.enquiryItem.findMany({
-      where: { organizationId, id: { in: allocations.map((row) => row.enquiryItemId) } }, select,
+      where: { organizationId, id: { in: allocations.map((row) => row.enquiryItemId) } },
+      select: { ...select, sourceRef: true, enquiry: { select: { extractedJson:true } } },
     });
     const byId = new Map(items.map((item) => [item.id, item]));
     const variants = new Map<string, string>();
     return allocations.every((row) => {
       const item = byId.get(row.enquiryItemId);
       if (!item) return false;
-      const current = normalizeDemandSpec(item).variantIdentity ?? "";
+      const current = normalizeDemandSpec({ ...item, verifiedBodyCatalogueIdentity: readBodyCatalogueIdentity(item,item.enquiry.extractedJson) }).variantIdentity ?? "";
       const frozen = parseJson<{ variantIdentity?: string }>(row.batchLine.specsJson, {}).variantIdentity;
       const prior = variants.get(row.batchLine.id);
       if ((frozen !== undefined && current !== frozen) || (prior !== undefined && prior !== current)) return false;
