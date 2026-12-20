@@ -15,8 +15,8 @@ function exactPublicMetricFastenerDiameter(description:string,size:string,observ
   return observed.split(/\r?\n/).some(line =>
     !/\b(?:not|except|obsolete|alternatives?|replaces?|substitutes?|compatible|suitable\s+for|designed\s+for|works?\s+with|for\s+use\s+with|accessor(?:y|ies)\s+for|(?:(?:spare|replacement)\s+parts?|replacement)\s+for|unavailable|models?|ref(?:erence)?\s*(?:no\.?|#)|part\s*(?:no\.?|#))\b/i.test(line) &&
     phrase(line).includes(product) && exactSizes(line).has(expected));
-}\
-\
+}
+
 // "316L SS" and "SS316L" are two spellings of the same stated material,
 // not a substitute for one another's grades. A bare number is not evidence.
 function exactlyStatedStainlessGrade(required: string | null | undefined, observed: string): boolean {
