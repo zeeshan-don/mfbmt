@@ -31,6 +31,10 @@ describe("body-authored catalogue identity",()=>{
     ["Northwind Pumps; manufacturer part number XX/AA-123.4",false],
     ["Northwind Pumps; manufacturer part number AA/123.4",false],
     ["Northwind Pumps; general seal kit",false],
+    ["Northwind Pumps; seal kit YY-001\nOther Pumps; part number AA-123.4",false],
+    ["Northwind Pumps; seal kit YY-001; Other Pumps; part number AA-123.4",false],
+    ["Manufacturer: Northwind Pumps; Part Number: AA-123.4",true],
+    ["P/N AA-123.4; Manufacturer: Northwind Pumps",true],
     ["Other Pumps; manufacturer part number AA-123.4",false],
     ["Northwind Pumps; contact page " + "-".repeat(155) + " AA-123.4",false],
   ])("checks exact near-by model and maker in %s", (capability,expected)=>{

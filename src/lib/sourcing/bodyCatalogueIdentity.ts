@@ -45,23 +45,21 @@ export function readBodyCatalogueIdentity(
 }
 
 const regexEscape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const term = (text: string) => regexEscape(norm(text)).replace(/ /g,"\\s+");
+const term = (text: string) => regexEscape(norm(text)).replace(/ /g,"[ \\t]+");
 
 export function bodyCatalogueCapabilityMatches(identity: BodyCatalogueIdentity, observedProduct: string): boolean {
   if (!identity.makers.length) return false;
-  const text = norm(observedProduct);
-  // Do not accept a near variant, an identifier embedded in another SKU, or a
-  // maker from another item far away on a multi-product page.
-  const part = new RegExp("(?<![\\p{L}\\p{N}._/-])" + term(identity.partNumber) +
-    "(?![\\p{L}\\p{N}_/-]|[.][\\p{L}\\p{N}])", "gu");
-  for(const match of text.matchAll(part)){
-    const start=match.index ?? 0;
-    const nearby=text.slice(Math.max(0,start-120),start+match[0].length+120);
-    if(identity.makers.some(maker=>new RegExp("(?<![\\p{L}\\p{N}])"+term(maker)+"(?![\\p{L}\\p{N}])","u").test(nearby))) return true;
-  }
-  return false;
+  const part = "(?<![\\p{L}\\p{N}._/-])" + term(identity.partNumber) +
+    "(?![\\p{L}\\p{N}_/-]|[.][\\p{L}\\p{N}])";
+  const separator = "[ \\t,:;|()]{1,20}";
+  const makeLabel = "(?:manufacturer|maker|brand)[ \\t]*[:=][ \\t]*";
+  const partLabel = "(?:(?:manufacturer[ \\t]+)?part(?:[ \\t]+(?:number|no\\.?))?|mfr\\.?[ \\t]*p/?n|mpn|p/?n|model|sku)[ \\t]*(?:[:=#][ \\t]*)?";
+  return observedProduct.normalize("NFC").toLowerCase().split(/[\r\n]+/).some(line=>identity.makers.some(maker=>{
+    const namedMaker="(?<![\\p{L}\\p{N}])"+term(maker)+"(?![\\p{L}\\p{N}])";
+    // Require a direct syntactic link, not a nearby manufacturer elsewhere on the page.
+    return new RegExp(namedMaker+separator+"(?:"+partLabel+")?"+part+"|"+part+separator+makeLabel+namedMaker,"u").test(line);
+  }));
 }
-
 export function bodyCatalogueSearchQueries(identity: BodyCatalogueIdentity, country: string, limit: number): string[] {
   return identity.makers.map(maker => maker + ' "' + identity.partNumber + '" supplier ' + country).slice(0, Math.max(1,limit));
 }
