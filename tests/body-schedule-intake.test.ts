@@ -12,6 +12,29 @@ async function accept(body:string,attachmentFetchIncomplete=false,bodyHtml?:stri
   return p.enquiryId!;
 }
 describe("body schedule through normal mail intake",()=>{
+
+  it("explains source-bound conflicts on the worker's persisted rows and sends nothing", async () => {
+    const body=[
+      "Please quote the following items.",
+      "Number Description Unit of Measure Quantity ExternalNote",
+      "1 BOLT;HEX,M24,80MM,CLASS 8.8 each 16 ;Item text:",
+      "Overall length: 80 mm; thread length: 35 mm; BOLT,HEXAGONAL M24*70MM",
+      "2 WSHR;SPRING WASHER M20 each 23 ;Item text:",
+      "Material grade: CL 8.8MATERIAL SPECIFICATION: DIN 127; SPRING WASHER M20GR.8",
+      "3 WASHER SET SPHERICAL M14 each 30 ;Item text: 1 EA = 2 PC (WASHER AND SEAT)",
+      "Best regards,",
+    ].join("\n");
+    const id=await accept(body);
+    expect(await extractEnquiryById(id)).toMatchObject({items:3,requiresReview:true});
+    const rows=await db.enquiryItem.findMany({where:{enquiryId:id,retiredAt:null},orderBy:{lineNo:"asc"}});
+    expect(rows.map(row=>row.quantity)).toEqual([16,23,30]);
+    expect(rows[0]).toMatchObject({lengthMm:null,reviewStatus:"NEEDS_REVIEW"});
+    expect(rows[1]).toMatchObject({grade:null,reviewStatus:"NEEDS_REVIEW"});
+    expect(JSON.parse(rows[0].extractedJson??"{}").rowReview?.reasons).toContainEqual(expect.stringContaining("70 mm and 80 mm"));
+    expect(JSON.parse(rows[1].extractedJson??"{}").rowReview?.reasons).toContainEqual(expect.stringContaining("8.8 and 8"));
+    expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:id}}})).toBe(0);
+    expect(await db.outboundMessage.count()).toBe(0);
+  });
   it("recovers the explicit units and order counts of a wrapped numbered schedule", async () => {
     const body = [
       "Please quote the following items.",

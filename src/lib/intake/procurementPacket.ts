@@ -8,6 +8,7 @@ import { hasValveTypePrefix } from "../catalog/categories";
 import { valveOperationFromLine, valveTypeFromLine } from "../catalog/valveIntake";
 import { normalizeSize } from "../catalog/normalize";
 import { readDemandTable, type DemandRow } from "./procurementTable";
+import { indexedBodyNoteConflicts } from "./indexedBodyNoteConflicts";
 import { indexTechnicalClauses, rankTechnicalClauses, type ClauseCandidate } from "./technicalClauses";
 
 type Role = "PROCUREMENT_DEMAND" | "TECHNICAL_REFERENCE" | "CORRESPONDENCE" | "UNKNOWN";
@@ -442,6 +443,34 @@ function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: S
   }
   if (input.size) normalized.size = /^DN\s/i.test(input.size) ? input.size : normalizeSize(input.size) ?? input.size;
   const procurementIssues = [...row.issues];
+  const sourceNote = row.otherFields?.["External note"]?.value;
+  const noteConflicts = verifiedAuthoredBodyDocumentId === row.sourceDocumentId &&
+    row.filename === "Email body" && typeof sourceNote === "string" &&
+    /^;\s*item\s+(?:text|note)\s*:/i.test(sourceNote) ? indexedBodyNoteConflicts(row.description, sourceNote) : [];
+  const conflictReasons = new Map(noteConflicts.map(conflict => [
+    "technical_conflict:" + conflict.field, conflict.reason,
+  ]));
+  for (const {field, reason} of noteConflicts) {
+    procurementIssues.push("technical_conflict:" + field);
+    // Leave the written product text and note intact, but do not publish
+    // a guessed canonical specification where original evidence conflicts.
+    if (field === "lengthMm") {
+      const normalizedLength = normalized.fastenerSpec?.lengthMm;
+      const duplicateLength = normalized.size?.match(/^\s*(\d+(?:\.\d+)?)\s*mm\s*$/i)?.[1];
+      if (normalizedLength != null && Number(duplicateLength) === normalizedLength) normalized.size = null;
+    } else {
+      normalized.grade = null;
+    }
+    if (normalized.fastenerSpec) {
+      const provenance = { ...normalized.fastenerSpec.provenance };
+      delete provenance[field === "lengthMm" ? "lengthMm" : "propertyClass"];
+      normalized.fastenerSpec = { ...normalized.fastenerSpec, provenance,
+        [field === "lengthMm" ? "lengthMm" : "propertyClass"]: null,
+        reviewNotes: [...(normalized.fastenerSpec.reviewNotes ?? []).slice(0,8), reason],
+      };
+    }
+    normalized.missingFields = [...new Set([...normalized.missingFields, field === "lengthMm" ? "Length" : "Grade"])];
+  }
   for (const entry of linked) if (entry.decision === "conflict") procurementIssues.push(`technical_conflict:${entry.field}`);
   if (!category && normalized.category === "Other Industrial Supplies") procurementIssues.push("category_uncertain");
   const review = procurementIssues.filter((issue) => !["quantity_missing_or_invalid", "unit_missing_or_invalid"].includes(issue));
@@ -450,7 +479,7 @@ function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: S
     procurementEvidence: row, technicalEvidence: linked,
     technicalCandidates: rankTechnicalClauses(description, category, clauses),
     procurementIssues: [...new Set(procurementIssues)],
-    ...(review.length ? { rowReview: { flags: [...new Set(review)], reasons: [...new Set(review)], rowIndex: row.rowNumber, unsure: true } } : {}),
+    ...(review.length ? { rowReview: { flags: [...new Set(review)], reasons: [...new Set(review.map(issue=>conflictReasons.get(issue) ?? issue))], rowIndex: row.rowNumber, unsure: true } } : {}),
   };
 }
 
