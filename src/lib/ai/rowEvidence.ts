@@ -14,7 +14,7 @@
  *    the model reading, both observations are kept and the line is flagged.
  */
 import type { ExtractedItem } from "../validation/extraction";
-import { normalizeFinishValue, type FastenerFinish } from "../fasteners/spec";
+import { cataloguedStudAnchor, normalizeFinishValue, type FastenerFinish } from "../fasteners/spec";
 
 /** Qualified product types, longest first so "HEX NUT" beats "NUT". */
 const PRODUCT_TYPES = [
@@ -111,6 +111,7 @@ export function normalizedFinishIn(text: string | null | undefined): FastenerFin
 
 export function productTypeIn(text: string | null | undefined): Pick<ProductTypeObservation, "stated" | "ambiguous"> {
   if (!text) return { stated: null, ambiguous: false };
+  if (cataloguedStudAnchor(text)) return { stated: "STUD ANCHOR BOLT", ambiguous: false };
   const upper = text.toUpperCase();
   for (const type of PRODUCT_TYPES) {
     if (new RegExp(`\\b${type.replace(/[-]/g, "[- ]")}\\b`).test(upper)) {

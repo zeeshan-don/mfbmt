@@ -201,6 +201,13 @@ export const FASTENER_PROFILES: Record<FastenerType, FastenerProfile> = {
     purchaseRequired: [REQ.material],
     optional: [REQ.propertyClass, REQ.certification],
   },
+  STUD_ANCHOR: {
+    label: "Stud anchor bolt",
+    quoteRequired: [REQ.type, REQ.diameter, { ...REQ.length, why: LENGTH_WHY }],
+    quoteClarify: [REQ.material, REQ.propertyClass],
+    purchaseRequired: [REQ.material],
+    optional: [REQ.standard, REQ.certification],
+  },
   ANCHOR: {
     label: "Drop-in anchor",
     quoteRequired: [REQ.type, REQ.diameter, { ...REQ.length, why: LENGTH_WHY }],
