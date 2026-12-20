@@ -36,8 +36,9 @@ it("observes four real mail-worker outcomes without treating an empty review que
    const auth=new Headers(init?.headers).get("Authorization"),who=auth==="Bearer mixed-sales"?sales:auth==="Bearer mixed-proc"?procurement:null;
    if(!who||url.origin!=="https://gmail.googleapis.com"||!url.pathname.startsWith("/gmail/v1/users/me/")||(init?.method??"GET")!=="GET"){httpAttempt.push(url.hostname);throw Error("Blocked external attempt");}
    const p=url.pathname.slice("/gmail/v1/users/me/".length);
-   if(p==="profile")return Response.json({emailAddress:who,historyId:"900"});
-   if(p==="messages")return Response.json({messages:who===sales?[{id:"fixture-mixed"}]:incomingReplies.map(r=>({id:r.id}))});
+   if(p==="profile")return Response.json({emailAddress:who,historyId:String(900+(who===procurement?incomingReplies.length:0))});
+   if(p==="history"){const added=who===procurement?incomingReplies:[];return Response.json({historyId:String(900+added.length),history:added.map((m,i)=>({id:String(901+i),messagesAdded:[{message:{id:m.id,labelIds:["INBOX"]}}]}))});}
+    if(p==="messages")return Response.json({messages:who===sales?[{id:"fixture-mixed"}]:incomingReplies.map(r=>({id:r.id}))});
    if(who===procurement&&p.startsWith("messages/mixed-reply-")){
       const m=incomingReplies.find(r=>p==="messages/"+r.id);if(!m)throw Error("Unknown synthetic reply");
       return Response.json({id:m.id,threadId:m.thread,internalDate:String(Date.now()),labelIds:["INBOX"],payload:{mimeType:"text/plain",
@@ -111,12 +112,18 @@ it("observes four real mail-worker outcomes without treating an empty review que
       db.sourcingMessage.findMany({where:{enquiryId:e.id},select:{id:true,kind:true,status:true,recipient:true,mailboxRole:true,error:true}}),
       db.backgroundJob.findMany({select:{type:true,status:true,progress:true,lastError:true}}),
     ]);
-    const result={replyRuns,versions,approvals,po,cq,draftPrincipals,events,outbound,background,sha:process.env.ARGUS_INTEGRATION_SHA,runAt:new Date().toISOString(),fixture:"SYN-MIXED-4",fixtureHash:hash(body),jobs,ui,
+    const postQueue=(await getOwnerWorkQueue({limit:80})).items.filter(x=>x.dealKey.includes(e.id)).map(x=>({kind:x.kind,title:x.title}));
+    const postNotices=(await db.notification.findMany({where:{link:"/enquiries/"+e.id}})).map(x=>x.type);
+    const postOverview=renderToStaticMarkup(await EnquiryDetailPage({params:Promise.resolve({id:e.id}),searchParams:Promise.resolve({tab:"overview"})}));
+    const postProducts=renderToStaticMarkup(await EnquiryDetailPage({params:Promise.resolve({id:e.id}),searchParams:Promise.resolve({tab:"products"})}));
+    const receiptOfReply=await db.supplierEmailReply.findMany({select:{externalMessageId:true,fromAddress:true,matchingStatus:true,extractionStatus:true}});
+    const postUi={overviewCTAs:cta(postOverview),productCTAs:cta(postProducts),overviewSha:hash(postOverview),productsSha:hash(postProducts)};
+    const result={postQueue,postNotices,postUi,receiptOfReply,replyRuns,versions,approvals,po,cq,draftPrincipals,events,outbound,background,sha:process.env.ARGUS_INTEGRATION_SHA,runAt:new Date().toISOString(),fixture:"SYN-MIXED-4",fixtureHash:hash(body),jobs,ui,
       enquiry:{id:e.id,status:e.status,classified:e.classification,reason:e.reviewReason,passive:hasPassiveProductRouting(e)},
       queue:q.items.filter(x=>x.dealKey.includes(e.id)).map(x=>({kind:x.kind,title:x.title})),notices:notes.map(x=>x.type),
       rows:lines.map(x=>({id:x.id,line:x.lineNo,description:x.description,qty:x.quantity,unit:x.unit,source:x.sourceKey,sourceRow:x.extractedJson,status:x.sourcingStatus,checkedAt:x.inventoryCheckedAt,readiness:procurementReadiness(x),
        spec:x.fastenerSpecJson,review:x.reviewStatus,stock:x.inventoryStatus,fromStock:x.quantityFromStock,toSource:x.quantityToSource,matchedProduct:x.matchedProductId})),
-      plan:{sendable:plan.lines,uncovered:plan.uncovered},captured:sends.map(s=>({kind:s.kind,role:s.mailboxRole,outcome:s.outcome})),externalAttempts:httpAttempt,duplicateBefore:before,duplicateAfter:after};
+      plan:{sendable:plan.lines,uncovered:plan.uncovered},captured:sends.map(s=>({id:s.providerMessageId,kind:s.kind,role:s.mailboxRole,from:s.from,to:s.to,subject:s.subject,body:s.text,outcome:s.outcome})),externalAttempts:httpAttempt,duplicateBefore:before,duplicateAfter:after};
     if(process.env.ARGUS_INTEGRATION_RECEIPT_DIR)writeFileSync(path.join(process.env.ARGUS_INTEGRATION_RECEIPT_DIR,"mixed-observed.json"),JSON.stringify(result,null,2));
     expect(lines.map(l=>l.quantity)).toEqual([3,25,20,5]);expect(JSON.parse(lines[2].fastenerSpecJson!).lengthMm).toBeNull();expect(procurementReadiness(lines[2]).canRequest).toBe(false);expect(after).toEqual(before);expect(httpAttempt).toEqual([]);
     // This test checks faithful intake and observes commercial progress, not full release acceptance.

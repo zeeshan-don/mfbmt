@@ -1,5 +1,7 @@
 import { hasPassiveProductRouting } from "./passiveProductRouting";
 import { db } from "../db";
+import {requireTenantId} from "../tenant";
+import { nativeSupplierOfferOwnerTaskExclusions } from "./nativeSupplierOfferOwnerTask";
 import { formatDate } from "../format";
 
 export type OwnerWorkPriority = "urgent" | "high" | "normal";
@@ -335,7 +337,9 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
     });
   }
 
+  const handledNatively=offers.length?await nativeSupplierOfferOwnerTaskExclusions(await requireTenantId(),offers.map(offer=>offer.id)):new Set<string>();
   for (const offer of offers) {
+    if(handledNatively.has(offer.id)) continue;
     const enquiry = offer.enquiryItem.enquiry;
     add({
       id: `offer-verification:${offer.id}`,
