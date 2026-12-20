@@ -12,6 +12,13 @@ import {hasPassiveProductRouting} from "../src/lib/workflow/passiveProductRoutin
 import {getRecordedTransportMessages} from "../src/lib/unattended/transport";
 import {buildPlanPayload} from "../src/lib/unattended/planning";
 import {procurementReadiness} from "../src/lib/workflow/procurementReadiness";
+import {renderToStaticMarkup} from "react-dom/server";
+import EnquiriesPage from "@/app/(app)/enquiries/page";
+import EnquiryDetailPage from "@/app/(app)/enquiries/[id]/page";
+vi.mock("@/lib/auth",async (original)=>{
+  const actual=await original<typeof import("@/lib/auth")>();
+  return {...actual,requirePermission:async()=>({organizationId:"org_mfbmt",organizationTimezone:"Asia/Dubai",id:"mixed-test-viewer",role:"OWNER"})};
+});
 const org="org_mfbmt", sender="buyer@mixed.example", sales="sales@mixed.example", procurement="procurement@mixed.example", mid="<mixed-one@mixed.example>";
 const order=[
  ["DIN 933 hex bolt M12 x 50 mm full thread grade 8.8 zinc plated",3],
@@ -59,11 +66,21 @@ it("observes four real mail-worker outcomes without treating an empty review que
     await syncEmailIntake({trigger:"poll"});
     const after=[await db.message.count(),await db.enquiryItem.count(),await db.backgroundJob.count()];
     const q=await getOwnerWorkQueue({limit:80});const notes=await db.notification.findMany({where:{link:"/enquiries/"+e.id}});
+    const [allView,attentionView,overviewView,productView]=await Promise.all([
+      EnquiriesPage({searchParams:Promise.resolve({})}),EnquiriesPage({searchParams:Promise.resolve({filter:"attention"})}),
+      EnquiryDetailPage({params:Promise.resolve({id:e.id}),searchParams:Promise.resolve({tab:"overview"})}),
+      EnquiryDetailPage({params:Promise.resolve({id:e.id}),searchParams:Promise.resolve({tab:"products"})})]);
+    const [allHtml,attentionHtml,overviewHtml,productsHtml]=[allView,attentionView,overviewView,productView].map(v=>renderToStaticMarkup(v));
+    const cta=(s:string)=>[...s.matchAll(/>([^<>]*(?:Review products|Confirm before sourcing|Prepare buyer clarification|Ask the buyer|Confirm product)[^<>]*)</gi)].map(x=>x[1].trim());
+    const ui={allListsRecord:allHtml.includes(e.publicRef),attentionListsRecord:attentionHtml.includes(e.publicRef),
+      productCTAs:cta(productsHtml),overviewCTAs:cta(overviewHtml),originalsVisible:lines.map(l=>productsHtml.includes(l.description.replaceAll("&","&amp;"))),
+      overviewSha:hash(overviewHtml),productsSha:hash(productsHtml),allSha:hash(allHtml),attentionSha:hash(attentionHtml)};
+    if(process.env.ARGUS_INTEGRATION_RECEIPT_DIR)for(const [k,v] of [["products",productsHtml],["overview",overviewHtml],["attention",attentionHtml],["all",allHtml]])writeFileSync(path.join(process.env.ARGUS_INTEGRATION_RECEIPT_DIR,"owner-"+k+".html"),v);
     const plan=await buildPlanPayload(e.id);const sends=getRecordedTransportMessages();
-    const result={sha:process.env.ARGUS_INTEGRATION_SHA,runAt:new Date().toISOString(),fixture:"SYN-MIXED-4",fixtureHash:hash(body),jobs,
+    const result={sha:process.env.ARGUS_INTEGRATION_SHA,runAt:new Date().toISOString(),fixture:"SYN-MIXED-4",fixtureHash:hash(body),jobs,ui,
       enquiry:{id:e.id,status:e.status,classified:e.classification,reason:e.reviewReason,passive:hasPassiveProductRouting(e)},
       queue:q.items.filter(x=>x.dealKey.includes(e.id)).map(x=>({kind:x.kind,title:x.title})),notices:notes.map(x=>x.type),
-      rows:lines.map(x=>({id:x.id,line:x.lineNo,description:x.description,qty:x.quantity,unit:x.unit,source:x.sourceKey,readiness:procurementReadiness(x),
+      rows:lines.map(x=>({id:x.id,line:x.lineNo,description:x.description,qty:x.quantity,unit:x.unit,source:x.sourceKey,sourceRow:x.extractedJson,status:x.sourcingStatus,checkedAt:x.inventoryCheckedAt,readiness:procurementReadiness(x),
        spec:x.fastenerSpecJson,review:x.reviewStatus,stock:x.inventoryStatus,fromStock:x.quantityFromStock,toSource:x.quantityToSource,matchedProduct:x.matchedProductId})),
       plan:{sendable:plan.lines,uncovered:plan.uncovered},captured:sends.map(s=>({kind:s.kind,role:s.mailboxRole,outcome:s.outcome})),externalAttempts:httpAttempt,duplicateBefore:before,duplicateAfter:after};
     if(process.env.ARGUS_INTEGRATION_RECEIPT_DIR)writeFileSync(path.join(process.env.ARGUS_INTEGRATION_RECEIPT_DIR,"mixed-observed.json"),JSON.stringify(result,null,2));
