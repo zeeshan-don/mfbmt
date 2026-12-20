@@ -23,18 +23,18 @@ vi.mock("@/lib/auth",async (original)=>{
 });
 const org="org_mfbmt", sender="buyer@mixed.example", sales="sales@mixed.example", procurement="procurement@mixed.example", mid="<mixed-one@mixed.example>";
 const scenario=process.env.ARGUS_TEST_MIXED_VARIANT??"original";
-const exactOnly=scenario==="exact-only", materialComplete=scenario==="material-complete"||exactOnly;
+const single=scenario==="exact-only"||scenario==="single-provisional", materialComplete=scenario==="material-complete"||scenario==="exact-only";
 const sourceSchedule=[
  ["DIN 933 hex bolt M12 x 50 mm full thread grade 8.8 zinc plated",3],
  ["DIN 931 hex bolts M12, metric coarse",25],
  ["Hex bolt M39 x 240 mm carbon steel grade 8.8; overall length: 240 mm; item text: overall length 200 mm",20],
  [(materialComplete?"DIN 933 hex bolt M16 x 70 mm full thread carbon steel grade 8.8 zinc plated":"DIN 933 hex bolt M16 x 70 mm full thread grade 8.8 zinc plated"),5],
 ] as const;
-const order=exactOnly?[sourceSchedule[3]]:sourceSchedule;
-const targetLine=exactOnly?1:4;
+const order=single?[sourceSchedule[3]]:sourceSchedule;
+const targetLine=single?1:4;
 const body=["Dear Sales Team,","Please quote the following items.","Description","Quantity","Unit",...order.flatMap(([s,n])=>[s,String(n),"EA"]),"Thank you."].join("\n");
 it("observes four real mail-worker outcomes without treating an empty review queue as proof of sourcing",async()=>{
- expect(["original","exact-only","material-complete"]).toContain(scenario);
+ expect(["original","exact-only","single-provisional","material-complete"]).toContain(scenario);
  const now=Date.now(),httpAttempt:string[]=[];const incomingReplies:Array<{id:string;from:string;subject:string;body:string;thread:string;parent:string}>=[];const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
  const f=vi.spyOn(globalThis,"fetch").mockImplementation(async (input,init)=>{
    const url=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);
@@ -62,7 +62,7 @@ it("observes four real mail-worker outcomes without treating an empty review que
     await db.organization.update({where:{id:org},data:{inventoryMode:"STOCK_FIRST"}});
     const loc=await db.inventoryLocation.create({data:{name:"Synthetic depot",code:"LOCAL-MIXED"}});
     for(const [i,sku,onhand] of [[0,"SYN-B12-50",9],[3,"SYN-B16-70",0]] as const){
-      if(exactOnly&&i!==3)continue;
+      if(single&&i!==3)continue;
       const product=await db.product.create({data:{name:sourceSchedule[i][0],sku,category:"Fasteners",unit:"pcs",grade:"8.8",standard:"DIN 933"}});
       await db.inventoryStock.create({data:{productId:product.id,locationId:loc.id,quantityOnHand:onhand,lastUpdatedAt:new Date(now)}});
     }
@@ -112,7 +112,7 @@ it("observes four real mail-worker outcomes without treating an empty review que
       }
     }
     const [versions,approvals,po,cq,draftPrincipals,events,outbound,background]=await Promise.all([
-      db.sourcingOfferVersion.findMany({where:{enquiryId:e.id},select:{id:true,threadId:true,supplierId:true,enquiryItemId:true,status:true,responseStatus:true,unitPrice:true,currency:true,quantityAvailable:true,leadTimeDays:true}}),
+      db.sourcingOfferVersion.findMany({where:{enquiryId:e.id},select:{id:true,threadId:true,supplierId:true,enquiryItemId:true,status:true,responseStatus:true,unitPrice:true,currency:true,quantityAvailable:true,leadTimeDays:true,matchStatus:true,eligible:true,exclusionReason:true,priceBasis:true}}),
       db.approval.findMany({where:{enquiryId:e.id},select:{id:true,type:true,status:true}}),db.purchaseOrder.findMany({select:{id:true,status:true}}),db.customerQuotation.findMany({where:{enquiryId:e.id},select:{id:true,status:true}}),
       db.supplierThread.findMany({where:{enquiryId:e.id},select:{id:true,status:true,firstSentAt:true,lastInboundAt:true}}),
       db.sourcingEvent.findMany({where:{enquiryId:e.id},select:{type:true,payloadJson:true}}),
@@ -133,7 +133,12 @@ it("observes four real mail-worker outcomes without treating an empty review que
       plan:{sendable:plan.lines,uncovered:plan.uncovered},captured:sends.map(s=>({id:s.providerMessageId,kind:s.kind,role:s.mailboxRole,from:s.from,to:s.to,subject:s.subject,body:s.text,outcome:s.outcome})),externalAttempts:httpAttempt,duplicateBefore:before,duplicateAfter:after};
     if(process.env.ARGUS_INTEGRATION_RECEIPT_DIR)writeFileSync(path.join(process.env.ARGUS_INTEGRATION_RECEIPT_DIR,"mixed-observed.json"),JSON.stringify(result,null,2));
     expect(lines.map(l=>l.quantity)).toEqual(order.map(x=>x[1]));
-    if(!exactOnly){expect(JSON.parse(lines[2].fastenerSpecJson!).lengthMm).toBeNull();expect(procurementReadiness(lines[2]).canRequest).toBe(false);}
+    if(!single){expect(JSON.parse(lines[2].fastenerSpecJson!).lengthMm).toBeNull();expect(procurementReadiness(lines[2]).canRequest).toBe(false);}
+    if(scenario==="single-provisional"){
+      expect(plan.lines.find(l=>l.lineNo===targetLine)?.provisionalQuoteFields).toContain("material");
+      expect(cq,"unresolved material must never become a final price draft merely because this is the only row").toHaveLength(0);
+      expect(versions.every(v=>!v.eligible),"provisional unanswered specification cannot become eligible through a priced supplier reply").toBe(true);
+    }
     if(materialComplete){expect(plan.lines.find(l=>l.lineNo===targetLine)?.provisionalQuoteFields??[]).toEqual([]);}
     expect(after).toEqual(before);expect(httpAttempt).toEqual([]);
     // This test checks faithful intake and observes commercial progress, not full release acceptance.
