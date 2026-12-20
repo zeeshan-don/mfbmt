@@ -1,12 +1,12 @@
 import { singleStockRow } from "./singleStockRow";
-import type {RequisitionAppendixEvidence} from "./requisitionAppendix";
+import type {RequisitionAppendixEvidence,RequisitionAppendixSpan} from "./requisitionAppendix";
 import {requisitionGrid} from "./requisitionGrid";
 import type { ExtractedTable } from "./documents-core";
 import { procurementQuantity, procurementUnit } from "../catalog/procurementUnits";
 
 type SourceLine = { n: number; s: string };
 type Result = {kind:"absent"} | {kind:"hold"; reason:string} |
-  {kind:"verified"; headersOriginal?:string[]; recoveredWrappedDetails?:boolean; technicalAppendix?:RequisitionAppendixEvidence[]; unresolvedContext?:string; table:ExtractedTable; spans:Array<{from:number;to:number}>};
+  {kind:"verified"; headersOriginal?:string[]; recoveredWrappedDetails?:boolean; technicalAppendix?:RequisitionAppendixEvidence[]; referenceAppendix?:RequisitionAppendixSpan[]; unresolvedContext?:string; table:ExtractedTable; spans:Array<{from:number;to:number}>};
 
 const lower = (s:string) => s.toLowerCase().replace(/[.:]$/,"").trim();
 const descHeader = /^(?:text|description|item description|material description|particulars|product description)$/;

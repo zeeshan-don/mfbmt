@@ -861,6 +861,10 @@ export async function extractEnquiryById(
   if (verifiedBody) for (const item of structured.items) {
     const row=item.procurementEvidence;
     if (row.sourceDocumentId!==sourceMessage?.id) continue;
+    if (flatBody.kind==="verified" && flatBody.referenceAppendix && flatBody.unresolvedContext &&
+        flatBody.technicalAppendix?.some(link=>link.row===row.rowNumber)) {
+      addExtractionHold(item,"requisition_appendix_rfq_handoff_missing",flatBody.unresolvedContext);
+    }
     const maker=String(row.otherFields?.Manufacturer?.value ?? "").trim();
     const part=String(row.fields.partNumber?.value ?? "").trim();
     const namedMaker=Boolean(maker) && !/\b(?:unknown|tbc|tba|various|generic|unspecified|equivalent|any|or)\b|[|/]/i.test(maker);
@@ -1039,7 +1043,7 @@ export async function extractEnquiryById(
     enquiryId: enquiry.id, items: sourceEmailFrom?.contradictory || verifiedVisual || (verifiedBody && !knownBodyCustomer && env.AI_FOR_UNKNOWN_SENDERS!=="true") ? [] : extraction.items,
     sourceDocuments: extractionDocuments, body: directMessage ? email.body : "",
   });
-  const packetEvidence = { governor, bodyVerification:verifiedBody && flatBody.kind==="verified" ? {method:"original_body_cells",scope:"source_body_rows_only",headersOriginal:flatBody.headersOriginal,completeBody:!flatBody.unresolvedContext,spans:flatBody.spans,...(flatBody.technicalAppendix?.length?{technicalAppendix:flatBody.technicalAppendix}:{})} : null, visualVerification: verifiedVisual?.method ?? null,
+  const packetEvidence = { governor, bodyVerification:verifiedBody && flatBody.kind==="verified" ? {method:"original_body_cells",scope:"source_body_rows_only",headersOriginal:flatBody.headersOriginal,completeBody:!flatBody.unresolvedContext,spans:flatBody.spans,...(flatBody.technicalAppendix?.length?{technicalAppendix:flatBody.technicalAppendix}:{}),...(flatBody.referenceAppendix?{requisitionAppendixReconciled:true,referenceAppendix:flatBody.referenceAppendix}:{})} : null, visualVerification: verifiedVisual?.method ?? null,
     roles: [...packet.decisions, ...(packageResult?.summary.duplicates ?? []).flatMap((duplicate) => {
       const original = packet.decisions.find((entry) => entry.sourceDocumentId === duplicate.duplicateOf);
       return original ? [{ ...original, sourceDocumentId: duplicate.attachmentId, filename: duplicate.filename,
