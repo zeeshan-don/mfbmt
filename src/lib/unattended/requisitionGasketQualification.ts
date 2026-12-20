@@ -8,7 +8,7 @@ function record(value: unknown): Record<string, unknown> | null {
 }
 
 export type GasketRequirementsForQualification = {
-  product: {seriesLabel: string; npsInLiteral: string; dnLiteral: string; pressureClassExact: string; facing: string};
+  product: {seriesLabel: string; npsInLiteral: string; dnLiteral: string; pressureClassExact: string; facing: string; pressureMaxAsWritten?: string | null};
   ringDimensions: {idIn: string; odIn: string; thicknessIn: string};
   construction: {
     windingStrip: {shapeLiteral: string; materialLiteral: string};
@@ -127,11 +127,53 @@ type CurrentSupplier = {
 type ContactProof = NonNullable<Parameters<typeof hasOfficialOutreachContact>[0]["contact"]>;
 const digest = /^[a-f0-9]{64}$/;
 
+type PublishedProof = {
+  version:2; rowBindingSha256:string; specificationSha256:string; skuRecordKey:string;
+  recipient:string; captureSha256:string; pressureMaxAsWritten:string|null;
+};
+
+function pressureMax(value: unknown): {psi:string; approximate:boolean}|null {
+  if (typeof value !== "string") return null;
+  const m=value.trim().match(/^(~?)([1-9](?:\d{0,8}|\d{0,2}(?:,\d{3}){1,2}))\s*psi\s+max$/i);
+  return m ? {psi:m[2].replace(/,/g,""),approximate:m[1]==="~"} : null;
+}
+
+function matchesStatedMaximum(wanted: unknown, offered: unknown): boolean {
+  if (wanted===null || wanted===undefined) return true;
+  const target=pressureMax(wanted), actual=pressureMax(offered);
+  return Boolean(target&&actual&&target.psi===actual.psi&&(target.approximate||!actual.approximate));
+}
+
+/** Separate namespace: normal daily generic evidence never owns this identity.
+ * The ID binds captured raw bytes separately from the closed selected SKU cells. */
+export function gasketPublishedEvidenceId(input: {
+  scope:Scope; observation:NonNullable<ReturnType<typeof exactOfficialObservation>>;
+  capabilityText:string; observedProductAt:string; proof:PublishedProof;
+}): string {
+  const {scope,observation,capabilityText,observedProductAt,proof}=input;
+  return "gasketsku_"+createHash("sha256").update(JSON.stringify([
+    "gasket-catalog-v2",scope.organizationId,scope.enquiryId,scope.enquiryItemId,scope.supplierId,
+    observation.email,observation.productPage,observation.contactPage,observation.checkedAt.toISOString(),
+    observedProductAt,proof.rowBindingSha256,proof.specificationSha256,proof.skuRecordKey,
+    proof.captureSha256,proof.pressureMaxAsWritten,capabilityText,
+  ])).digest("hex");
+}
+
+function readPublishedProof(proof: Record<string, unknown>): PublishedProof|null {
+  return proof.version===2 && typeof proof.rowBindingSha256==="string" && typeof proof.specificationSha256==="string" &&
+    typeof proof.skuRecordKey==="string" && typeof proof.recipient==="string" &&
+    typeof proof.captureSha256==="string" && digest.test(proof.captureSha256) &&
+    (proof.pressureMaxAsWritten===null || (typeof proof.pressureMaxAsWritten==="string" && pressureMax(proof.pressureMaxAsWritten)))
+    ? {version:2,rowBindingSha256:proof.rowBindingSha256,specificationSha256:proof.specificationSha256,
+      skuRecordKey:proof.skuRecordKey,recipient:proof.recipient,captureSha256:proof.captureSha256,
+      pressureMaxAsWritten:proof.pressureMaxAsWritten as string|null} : null;
+}
+
 /** Recheck already-loaded authoritative evidence. No permissions, provider
  * activity, price, stock, or dispatch are implied by EXACT. Do not populate
  * gasketSkuV1 from a generic lead or a model's guess. */
 export function verifyGasketCandidateEvidence(input: {
-  binding: GasketQualificationBinding; scope: Scope; evidence: Evidence; supplier: CurrentSupplier; now: Date;
+  binding: GasketQualificationBinding; scope: Scope; evidence: Evidence; supplier: CurrentSupplier; now: Date; requirePublishedEvidence?:true;
 }): (GasketVerdict & {kind:"EXACT"; evidenceFingerprintSha256:string}) | (GasketVerdict & {kind:"LEAD"|"MISMATCH"}) {
   const {binding, scope, evidence, supplier, now}=input;
   const recipient=normalizeOutreachEmail(scope.recipient);
@@ -143,7 +185,7 @@ export function verifyGasketCandidateEvidence(input: {
       !digest.test(binding.rowBindingSha256) || !digest.test(binding.specificationSha256)) return unavailable();
   const data=record(parseJson<unknown>(evidence.evidenceJson,null));
   const proof=record(data?.gasketSkuV1);
-  if (!data || data.observedProductPage!==true || !proof || proof.version!==1 ||
+  if (!data || data.observedProductPage!==true || !proof || (proof.version!==1 && proof.version!==2) ||
       proof.rowBindingSha256!==binding.rowBindingSha256 || proof.specificationSha256!==binding.specificationSha256 ||
       proof.recipient!==recipient || typeof proof.skuRecordKey!=="string") return unavailable();
   const contact=record(data.contactProvenance) as ContactProof | null;
@@ -151,15 +193,21 @@ export function verifyGasketCandidateEvidence(input: {
       email:recipient,capabilityUrl:data.sourceUrl,contact})) return unavailable();
   const observation=exactOfficialObservation({sourceUrl:data.sourceUrl,observedProductAt:data.observedProductAt,
     capabilityText:data.capabilityText,email:recipient,contact},now);
-  if (!observation || evidence.id!==officialObservationEvidenceId({enquiryId:scope.enquiryId,
-      enquiryItemId:scope.enquiryItemId,supplierId:scope.supplierId,observation})) return unavailable();
+  if (!observation) return unavailable();
+  const published=readPublishedProof(proof);
+  if ((proof.version===2 || input.requirePublishedEvidence) && !published) return unavailable();
+  if (!matchesStatedMaximum(binding.requirements.product.pressureMaxAsWritten,published?.pressureMaxAsWritten)) return unavailable();
+  const id=published && typeof data.capabilityText==="string" && typeof data.observedProductAt==="string"
+    ? gasketPublishedEvidenceId({scope,observation,capabilityText:data.capabilityText,observedProductAt:data.observedProductAt,proof:published})
+    : officialObservationEvidenceId({enquiryId:scope.enquiryId,enquiryItemId:scope.enquiryItemId,supplierId:scope.supplierId,observation});
+  if (evidence.id!==id) return unavailable();
   const facts=readOfficialSku(data.capabilityText,proof.skuRecordKey);
   if (!facts) return unavailable();
   const verdict=compareVerifiedGasketSku(binding.requirements,proof.skuRecordKey,facts);
   if (verdict.kind !== "EXACT") return {...verdict,kind:verdict.kind};
   // The existing daily evidence ID does not encode content. Freeze both.
   const evidenceFingerprintSha256=createHash("sha256").update(JSON.stringify([
-    "gasket-sku-v1", evidence.id, scope.organizationId, scope.enquiryId, scope.enquiryItemId,
+    published ? "gasket-sku-v2" : "gasket-sku-v1", evidence.id, scope.organizationId, scope.enquiryId, scope.enquiryItemId,
     scope.supplierId, recipient, binding.rowBindingSha256, binding.specificationSha256,
     proof.skuRecordKey, data.capabilityText, data.observedProductAt, observation.productPage,
     observation.contactPage, observation.checkedAt.toISOString(),
