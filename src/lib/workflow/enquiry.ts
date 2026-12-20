@@ -21,6 +21,8 @@ import { bodySupersessionIssue, retireProvisionalBodyReads } from "./verifiedBod
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { verifyBodySchedule,verifyNativeBodySchedule } from "../intake/bodyScheduleProof";
 import { readDemandTable } from "../intake/procurementTable";
+import { closedSetTableId, conserveClosedSetDemand } from "../intake/closedSetDemand";
+import { proveOrderedScrewAssemblyBody, orderedScrewAssemblyDraft } from "../intake/orderedScrewAssembly";
 import { procurementUnit } from "../catalog/procurementUnits";
 import { runSourcingForItem } from "../sourcing/engine";
 import {
@@ -801,9 +803,28 @@ export async function extractEnquiryById(
   // A vertical, flattened schedule is already machine-readable. Enumerate rows from
   // the retained original, not the model output. Never interleave its rows with a
   // competing attachment or silently ignore a malformed second row.
-  const flatBody = sourceMessage?.channel === "EMAIL" && sourceMatches && !sourceHistoryHold
+  const originalBodyProof = sourceMessage?.channel === "EMAIL" && sourceMatches && !sourceHistoryHold
     ? storedBodyTables.length ? verifyNativeBodySchedule(email.body,storedBodyTables,sourceMeta.simpleBodyTable===true) : verifyBodySchedule(email.body)
     : {kind:"absent" as const};
+
+  // It cannot choose between body, attachments, forwarded history or another
+  // order. Only the exact retained current message may establish one set.
+  const assemblyProof = originalBodyProof.kind==="absent" && sourceMessage?.direction==="INBOUND" &&
+    sourceMessage.bodyRetained && sourceMatches && !sourceIncomplete && !sourceEmailFrom?.contradictory &&
+    !sourceHistoryHold && !authored?.hasHistoricalBody && !hasAttachments && !archivedBodyTables.length &&
+    !parseJson<{authoredInlineAttachmentAmbiguous?:boolean}>(sourceMessage.rawMeta,{})?.authoredInlineAttachmentAmbiguous
+    ? proveOrderedScrewAssemblyBody(email.body) : null;
+  const assemblySource = assemblyProof && sourceMessage ? {
+    sourceDocumentId:sourceMessage.id,tableId:closedSetTableId,rowNumber:assemblyProof.rowNumber,
+    description:assemblyProof.description,quantity:assemblyProof.quantity,unit:assemblyProof.unit,
+  } : null;
+  const flatBody:ReturnType<typeof verifyBodySchedule> = assemblyProof && assemblySource ? {
+    kind:"verified",spans:[{from:assemblyProof.rowNumber,to:assemblyProof.rowNumber}],
+    unresolvedContext:"The screw, nut and washer were requested as one set. Any technical confirmation must apply to the complete assembly.",
+    table:{id:closedSetTableId,source:"Email body",sheet:null,page:null,slide:null,confidence:"HIGH",units:[],
+      header:["Description","Quantity","Unit"],rows:[{rowNumber:assemblyProof.rowNumber,
+        cells:[assemblyProof.description,assemblyProof.quantityLiteral,assemblyProof.unitLiteral]}]},
+  } : originalBodyProof;
   const unknownBodyUnitReason = "The original body unit codes were retained; unfamiliar units require confirmation before sourcing.";
   let verifiedBody = false;
   let ambiguousBodyTableQuantity = false;
@@ -829,6 +850,7 @@ export async function extractEnquiryById(
       } else {
         for (const [i,row] of parsed.rows.entries()) packet.rows.push({
           ...row,sourceDocumentId:sourceMessage.id,filename:"Email body",
+          ...(assemblySource?{tableId:flatBody.table.id}:{}),
           key:JSON.stringify([sourceMessage.id,"body-schedule",flatBody.spans[i].from,flatBody.spans[i].to]),
         });
         verifiedBody = !ambiguousBodyTableQuantity;
@@ -858,6 +880,20 @@ export async function extractEnquiryById(
   const structured = extractProcurementRows(packet, {
     verifiedAuthoredBodyDocumentId: verifiedBody ? sourceMessage?.id : undefined,
   });
+
+  const setMerge=conserveClosedSetDemand(assemblySource,structured.items,[]);
+  if (assemblyProof && setMerge.kind==="CONSERVED" && !structured.verification.length) {
+    const item=setMerge.rows[0];
+    const draft=orderedScrewAssemblyDraft(assemblyProof,item.sourceRef??"Email body row "+assemblyProof.rowNumber);
+    // Don't let the generic whole-description heuristics promote a companion
+    // nut/washer size, material or thread into a verified screw attribute.
+    structured.items=[{...item,...draft,sourceEvidence:draft.sourceEvidence,
+      industrialSpec:draft.industrialSpec,fastenerSpec:draft.fastenerSpec}];
+  } else if (assemblySource) {
+    structured.items=[];
+    packet.issues.push("The original screw set and its ordered count could not be assigned to one source row.");
+    bodyScheduleHeld=true;
+  }
   if (verifiedBody) for (const item of structured.items) {
     const row=item.procurementEvidence;
     if (row.sourceDocumentId!==sourceMessage?.id) continue;
@@ -896,7 +932,7 @@ export async function extractEnquiryById(
   // the existing conversational path. Attachment correspondence supplies context.
   const bodyTables = hasAttachments ? [] : storedBodyTables
     .filter((table) => readDemandTable(table, true).rows.length > 0);
-  const directMessage = !hasAttachments && !verifiedBody && !ambiguousBodyTableQuantity && (hasExplicitMessageDemand(email.body) || bodyTables.length > 0);
+  const directMessage = !assemblySource && !hasAttachments && !verifiedBody && !ambiguousBodyTableQuantity && (hasExplicitMessageDemand(email.body) || bodyTables.length > 0);
   const ambiguousEmailQuantity = directMessage && bodyTables.length===0 && sourceMessage?.channel==="EMAIL" &&
     ambiguousInlineOrderQuantities(email.body).length>0;
   if(ambiguousEmailQuantity) packet.issues.push(ambiguousOrderQuantityReason);
@@ -922,7 +958,7 @@ export async function extractEnquiryById(
   const organization = await getCurrentOrganization();
   const industrialSpecs = organization?.procurementProfile === "INDUSTRIAL";
   const limits = await getOrgLimits();
-  const useLegacyReader = !exactReplay && !sourceEmailFrom?.contradictory && (allowedDemandDocuments.length > 0 || directMessage);
+  const useLegacyReader = !assemblySource && !exactReplay && !sourceEmailFrom?.contradictory && (allowedDemandDocuments.length > 0 || directMessage);
   let legacy = useLegacyReader
     ? await extractEnquiry({
         text: directMessage ? email.body : "", subject: null, documents: extractionDocuments,
@@ -953,6 +989,7 @@ export async function extractEnquiryById(
     // Checking the independent source comes next; no candidate is ready yet.
     return true;
   }) ?? [];
+  if (assemblySource) acceptedLegacy=conserveClosedSetDemand(assemblySource,structured.items,acceptedLegacy).inferred;
   if (legacy && acceptedLegacy.length < legacy.items.length) packet.issues.push("Some demand candidates could not be traced to a permitted source.");
   if(ambiguousEmailQuantity) for(const candidate of acceptedLegacy)
     addExtractionHold(candidate,"governor_ambiguous_order_quantity",ambiguousOrderQuantityReason);
@@ -1095,6 +1132,24 @@ export async function extractEnquiryById(
       return document.sha256 !== previous?.sha256 || document.contentVersion !== previous?.contentVersion;
     })) throw new Error("Enquiry documents changed during extraction. Retry with the current packet.");
     const existing = await tx.enquiryItem.findMany({ where: { enquiryId: enquiry.id } });
+
+    if (assemblySource && sourceMessage) {
+      const currentMessage=await tx.message.findUnique({where:{enquiryId:enquiry.id}});
+      if (currentMessage?.id!==sourceMessage.id || currentMessage.channel!=="EMAIL" || currentMessage.direction!=="INBOUND" ||
+          currentMessage.body!==sourceMessage.body || currentMessage.rawMeta!==sourceMessage.rawMeta ||
+          currentMessage.subject!==sourceMessage.subject || currentMessage.bodyTablesJson!==sourceMessage.bodyTablesJson ||
+          lockedEnquiry.rawText!==sourceMessage.body || lockedEnquiry.contactId!==enquiry.contactId ||
+          lockedEnquiry.classification!=="RFQ") throw new Error("The original screw-set source changed during extraction.");
+      if (existing.length) {
+        // Fresh intake only. Don't add a parallel kit or re-read existing lines.
+        const exactKey=structured.items[0]?.sourceKey;
+        if (existing.some(line=>!line.retiredAt && line.sourceKey!==exactKey)) {
+          packet.issues.push("An earlier read already created product lines. No existing lines were changed or duplicated.");
+          bodyScheduleHeld=true;
+        }
+        return {createdIds:[],items:await tx.enquiryItem.findMany({where:{enquiryId:enquiry.id,...activeProcurementLines}})};
+      }
+    }
     if (flatBody.kind==="verified" && flatBody.recoveredWrappedDetails && sourceMessage) {
       const replacementKeys = new Set(structured.items.map(item=>item.sourceKey));
       const provisional = existing.filter(line=>!line.retiredAt && (!line.sourceKey || !replacementKeys.has(line.sourceKey)));
