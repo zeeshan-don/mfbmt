@@ -56,6 +56,16 @@ function asksForDeliveryDocument(body: string): boolean {
   if(!/^(?:thanks|thank you|(?:best |kind )?regards)\b/i.test(tail[0]))return false;
   return !tail.some(s=>/\b(?:quote|quotation|need|require|new order|new request|also|please|kindly|instead|quantity|units? required|prices?)\b/i.test(s));
 }
+function onlyRemindsAboutExistingRequest(body: string, hasHistory: boolean): boolean {
+  if (!hasHistory) return false;
+  const lines = body.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  if (lines.length === 1 && /^(?:a\s+)?(?:gentle|kind|friendly)\s+reminder[.!,:]*$/i.test(lines[0])) return true;
+  const prior = /^\s*(?:(?:this (?:is|serves as)|just)\s+)?(?:a\s+)?(?:(?:gentle|kind|friendly)\s+)?reminder\s+(?:(?:on|about|of|regarding|for)\s+)?(?:our|my|the)\s+(?:(?:previous|earlier|existing|pending|original)\s+)?(?:request|enquiry|inquiry|quote|quotation|rfq)\b[^\n.!?;]{0,40}\b(?:below|earlier|previously|already sent)\b/i;
+  return lines.some(s=>prior.test(s)) &&
+    !/\b(?:new|updated|revised|additional|instead|replace|also|now)\s+(?:(?:please|kindly|quote|need|require|provide|send)\s+)?(?:item|items|requirement|request|qty|quantity|delivery|price|pricing|quote|quotation)\b/i.test(body) &&
+    !/\b\d[\d.,]*\s*(?:pcs?|pieces?|sets?|packs?|units?|kg|mtrs?)\b/i.test(body);
+}
+
 const ownerNotice = /^\s*(?:this (?:is|was) (?:an? )?(?:automated|system-generated) (?:notice|notification|alert|message)|this email was (?:automatically generated|sent automatically))\b/im;
 
 export function decisiveCurrentIntent(
@@ -87,6 +97,9 @@ export function decisiveCurrentIntent(
   if (other && !asks) return make("BUSINESS_OTHER", "The current sender supplies material for reference, not a new quotation request.");
   if (!asks && !need && acceptsCounterpartOffer.test(body))
     return make("FOLLOW_UP", "The current sender accepts previously discussed pricing, not a new quotation request.");
+  if (!asks && !need && onlyRemindsAboutExistingRequest(body, scope.hasHistory))
+    return make("FOLLOW_UP", "The current sender is reminding the recipient about an existing request in the conversation.");
+
   if (delivery && !asks) return make("FOLLOW_UP", "The current sender asks about delivery or fulfillment, not a new quotation.");
   if (subjectRequest && !asks && (input.hasAttachments || (body.length > 0 && !scope.hasHistory)))
     return make("RFQ", "The current unquoted subject explicitly identifies an RFQ.", 0.78);

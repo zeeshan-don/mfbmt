@@ -55,6 +55,55 @@ async function intake(customer: boolean, filename = "rfq-photo.png", mailBody = 
 }
 
 describe("visual-only RFQ intake", () => {
+  it("routes a short current quote with two substantial unnamed files for reading, not acceptance", () => {
+    const first=makeDocument("image001.png",550,220), second=makeDocument("image002.png",350,330);
+    const email={id:"synthetic",body:"Hello,\nPlease send quote.\nRegards,\nSender",subject:null};
+    const packet=classifyProcurementPacket([first,second],email);
+    expect(packet.visionReviewDocuments).toEqual([first,second]);
+    expect(packet.rows).toEqual([]);
+    expect(packet.issues.filter(s=>s.includes("Verify the image-derived"))).toHaveLength(2);
+    expect(packet.decisions.slice(1).every(d=>d.decision==="READ_DEMAND" && d.role==="UNKNOWN")).toBe(true);
+    expect(classifyProcurementPacket([first,second],{...email,body:"Please send quote. For your reference only."}).visionReviewDocuments.length).toBe(0);
+    expect(classifyProcurementPacket([first,second,{filename:"unverified.pdf",kind:"text",text:""}],email).visionReviewDocuments.length).toBe(0);
+  });
+  it("sends only a substantive image to reading for an expedited quote, keeping small companion roles unresolved", () => {
+    const eligible=makeDocument("image001.png",1000,520);
+    const icons=[makeDocument("image002.png",35,35),makeDocument("image003.png",72,72)];
+    const packet=classifyProcurementPacket([...icons,eligible],{
+      id:"synthetic",body:"Please urgently provide us your quotation with your best delivery today for the following.\nQty: 12 Nos.",subject:null,
+    });
+    expect(packet.visionReviewDocuments).toEqual([eligible]);
+    expect(packet.issues).toEqual(expect.arrayContaining([expect.stringMatching(/image002.*No sufficiently clear/),expect.stringMatching(/image003.*No sufficiently clear/)]));
+    expect(packet.rows).toEqual([]);
+  });
+  it("blind-reads an implicit two-image request without letting disagreement authorize supplier jobs", async () => {
+    const key=randomUUID(), from="buyer-"+key+"@example.invalid";
+    await db.contact.create({data:{email:from,kind:"CUSTOMER"}});
+    env.AI_VISION_VERIFIER_MODEL="independent-test-reader";
+    completeJson.mockImplementation(async req=>{
+      if (!req.images?.length) return {ok:false,error:"Use rules for current message"};
+      const isFirst = visualCalls().length%2===1;
+      const item={rowIndex:1,role:"REQUEST",description:"M18 x 85 Hex Bolt DIN 933 A4-80",
+        rowText:req.model==="independent-test-reader"?"1 | M18 x 85 Hex Bolt DIN 933 A4-80 | 46 PCS":"1 | M18 x 85 Hex Bolt DIN 933 A4-80 | 26 PCS",
+        quantity:req.model==="independent-test-reader"?46:26,attributes:{unit:{value:"PCS",evidence:"PCS"}},unsure:false};
+      return {ok:true,providerModel:req.model,data:isFirst?{pageRole:"DEMAND",rowCountSeen:1,unreadableParts:[],rows:[item]}:
+        {pageRole:"NON_DEMAND",rowCountSeen:0,unreadableParts:[],rows:[]}};
+    });
+    const [a,b]=await Promise.all([sharp({create:{width:550,height:220,channels:3,background:"#fff"}}).png().toBuffer(),
+      sharp({create:{width:350,height:330,channels:3,background:"#ddd"}}).png().toBuffer()]);
+    const ingested=await ingestInboundMessage({channel:"EMAIL",from,externalMessageId:key,subject:"Enquiry",
+      body:"Hello,\nPlease send quote.\nRegards,\nSender",
+      attachments:[{filename:"image001.png",buffer:a},{filename:"image002.png",buffer:b}]});
+    expect(await runNextJob("visual-fixture",{organizationId:"org_mfbmt",types:[JOB_TYPES.INGEST_MESSAGE]})).toMatchObject({outcome:"completed"});
+    const message=await db.message.findUniqueOrThrow({where:{id:ingested.messageId}});
+    expect(message.enquiryId).toBeTruthy();
+    expect(await runNextJob("visual-fixture",{organizationId:"org_mfbmt",types:[JOB_TYPES.EXTRACT_ENQUIRY]})).toMatchObject({outcome:"completed"});
+    expect(visualCalls().length).toBeGreaterThanOrEqual(2);
+    expect(await db.enquiry.findUniqueOrThrow({where:{id:message.enquiryId!}})).toMatchObject({requiresReview:true});
+    expect(await db.backgroundJob.count({where:{type:JOB_TYPES.SOURCING_ENQUIRY,payloadJson:{contains:message.enquiryId!}}})).toBe(0);
+    expect(await db.outboundMessage.count()).toBe(0);
+  });
+
   it("routes an explicitly requested schedule and not logos, reference files, or quoted history", () => {
     const photo = makeDocument("rfq-photo.png");
     const logo = makeDocument("company-logo.png", 1, 1);

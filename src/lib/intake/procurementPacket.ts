@@ -1,4 +1,5 @@
 import { visualCoverageIssue } from "./visualSourceCoverage";
+import { decisiveCurrentIntent } from "../ai/currentMessageIntent";
 import { finalizeItems, parseLineItems, type ExtractionOutput, type ItemDraft, type SourceDocument } from "../ai/extract";
 import { attachRowEvidence } from "../ai/rowEvidence";
 import { extractCustomerContext, extractResponseDeadline, hasProductEvidence, parseStatedDate, normalizeDescriptionForComparison } from "../ai/segmentation";
@@ -82,8 +83,12 @@ function visualScheduleCandidate(document: SourceDocument): boolean {
 function currentQuoteContext(email: { body: string; subject?: string | null }) {
   const body = email.body.slice(0, 12000).split(/^\s*(?:>|From\s*:|On .+ wrote:|[- ]{2,}(?:original|forwarded) message|(?:kind regards|best regards|regards|sincerely)\s*[,!]?\s*$)/im)[0];
   const subject = email.subject ?? "";
-  const explicit = quoteRequest.test(body) || quoteRequest.test(subject) || /\b(?:RFQ|quot(?:e|ation) request)\b/i.test(subject);
-  return { body, subject, explicit };
+  const intent = decisiveCurrentIntent({hasAttachments:true}, {
+    body,subject:"",hasHistory:false,authoredLineCount:body.split(/\r?\n/).length,
+  });
+  const bodyRequestsQuote = intent?.classification === "RFQ" || !intent && quoteRequest.test(body);
+  const explicit = bodyRequestsQuote || quoteRequest.test(subject) || /\b(?:RFQ|quot(?:e|ation) request)\b/i.test(subject);
+  return { body, subject, explicit, bodyRequestsQuote };
 }
 export function classifyProcurementPacket(
   documents: SourceDocument[],
@@ -195,8 +200,21 @@ export function classifyProcurementPacket(
       const soleSubstantialPhoto = document.kind === "image" && singleFile && quoteRequest.test(quoteContext.body) &&
         !/\b(?:for (?:your )?reference only|do not quote|no quote needed)\b/i.test(quoteContext.body) &&
         typeof width === "number" && typeof height === "number" && width >= 300 && height >= 140 && width / height <= 5;
+      // A short, explicit current request can send an image-only packet with
+      // no written attachment marker. Read its bounded substantial images as
+      // candidates. Other images remain unresolved until separately accounted
+      // for; neither size nor the mere presence of an image can release a hold.
+      const implicitImagePacket = document.kind === "image" && quoteContext.bodyRequestsQuote &&
+        quoteContext.body.length <= 420 && visualCandidates.length <= 3 &&
+        documents.every(doc=>doc.kind==="image") &&
+        visualCandidates.some(doc=>{
+          const size = doc.metadata;
+          return typeof size?.width==="number" && typeof size.height==="number" &&
+            size.width >= 300 && size.height >= 140 && size.width / size.height <= 5;
+        }) &&
+        !/\b(?:for (?:your )?reference only|do not quote|no quote needed)\b/i.test(quoteContext.body);
       const companionPhoto = namedVisualSchedule && visualCandidates.length <= 3 && document.kind === "image";
-      if (nameMentioned || (mentionsAttachment && (labelSuggestsSchedule || singleImageRequested)) || soleSubstantialPhoto || companionPhoto) {
+      if (nameMentioned || (mentionsAttachment && (labelSuggestsSchedule || singleImageRequested)) || soleSubstantialPhoto || companionPhoto || implicitImagePacket) {
         demandDocuments.push(document);
         visionReviewDocuments.push(document);
         decision("UNKNOWN", 0.55, "The quote request points to an image or scan that may contain the product list. Read the image and verify the products and quantities before sourcing.", "READ_DEMAND");
