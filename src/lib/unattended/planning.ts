@@ -8,7 +8,8 @@ import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } 
 import { compareOutreachCandidates, hasOfficialOutreachContact, normalizeOutreachEmail, shortlistOutreach, supplierOutreachAddress, type OutreachCandidate, type PriorOutreachSlot } from "./outreachShortlist";
 import { rfqLineDescription } from "./rfqSpecs";
 import { formatSupplierRfq, provisionalFastenerQuoteFields, type ProvisionalFastenerField } from "./supplierRfq";
-import { currentPublicRfqCity, currentCustomerQuoteCurrency, queuedRfqCurrencies, queuedRfqCurrencyIsSupported, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
+import { currentPublicRfqCity, currentCustomerQuoteCurrency, currentCustomerRfqRequirements, readCurrentRfqRequirements, queuedRfqCurrencies, queuedRfqCurrencyIsSupported, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
+import { queuedRfqRequirementsMatch } from "./rfqRequirements";
 import { consolidatedRfqSupplierIsEligible, verifiedSupplierDispatchAttachments } from "./supplierDispatchSafety";
 import type { RfqPresentation } from "./rfqPresentation";
 import { createHash, randomUUID } from "node:crypto";
@@ -662,6 +663,8 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
 
   let createdMessages = 0;
   const supplierThreads: Array<{ threadId: string; supplierId: string; lineCount: number }> = [];
+  const buyerRequirements = currentCustomerRfqRequirements(enquiry);
+  if (buyerRequirements === null) return { planId: plan.id, version: plan.version, createdMessages, supplierThreads };
   for (const supplier of payload.suppliers) {
     if (supplier.lines.length === 0) continue;
     const supplierRow = await client.supplier.findUnique({
@@ -725,6 +728,7 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
       deliveryLocation: enquiry.deliveryLocation,
       deliveryDate: enquiry.deliveryDate,
       requestedCurrency: currentCustomerQuoteCurrency(enquiry),
+      buyerRequirements,
       presentation,
       lines: lineItems.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined,
         provisionalQuoteFields: policy?.commercialWorkflow === "OWNER_APPROVAL" ? line.provisionalQuoteFields : undefined })),
@@ -967,6 +971,8 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
   const messageIds: string[] = [];
   let addedLines = 0;
   let removedLines = 0;
+  const buyerRequirements = currentCustomerRfqRequirements(enquiry);
+  if (buyerRequirements === null) return { createdMessages, addedLines, removedLines, messageIds };
 
   for (const [supplierId, change] of changesBySupplier) {
     const supplier = change.supplier;
@@ -1005,6 +1011,7 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
       deliveryLocation: enquiry.deliveryLocation,
       deliveryDate: enquiry.deliveryDate,
       requestedCurrency: currentCustomerQuoteCurrency(enquiry),
+      buyerRequirements,
       presentation,
       lines: change.added.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined,
         provisionalQuoteFields: policy?.commercialWorkflow === "OWNER_APPROVAL" ? line.provisionalQuoteFields : undefined })),
@@ -1544,6 +1551,7 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
   if (message.kind !== "RFQ_INITIAL" && message.kind !== "RFQ_AMENDMENT") return true;
   const { organizationId, enquiryId } = message;
   const decision = parseJson<Record<string, unknown>>(message.decisionJson, {});
+  const html = typeof decision.html === "string" ? decision.html : null;
   const select = { id: true, enquiryId: true, lineNo: true, description: true, quantity: true, unit: true,
     category: true, reviewStatus: true, retiredAt: true, missingFields: true, extractedJson: true,
     industrialSpecJson: true, fastenerSpecJson: true, size: true, schedule: true } as const;
@@ -1559,6 +1567,7 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
         batchLine: { select: { id: true, description: true, specsJson: true } } },
     });
     if (!allocations.length || (message.kind === "RFQ_AMENDMENT" && allocations.length !== amended.length)) return false;
+    if (!queuedRfqRequirementsMatch(message.body, html, await readCurrentRfqRequirements(db, organizationId, allocations.map(a => a.enquiryId)))) return false;
     const cityDeclaration = message.body.match(/^Delivery destination: ([^\r\n.]+)\. Please quote the delivered unit price/gm);
     if(cityDeclaration) {
       if(cityDeclaration.length !== 1 || !allocations.every(a => a.enquiryId === enquiryId)) return false;
@@ -1589,10 +1598,9 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
     });
   }
   if (!message.threadId) return false;
-  if (queuedRfqCurrencies(message.body).length) {
-    const source = await db.enquiry.findFirst({ where: { id: enquiryId, organizationId }, select: rfqCustomerTermSourceSelect });
-    if (!queuedRfqCurrencyIsSupported(message.body, source)) return false;
-  }
+  const source = await db.enquiry.findFirst({ where: { id: enquiryId, organizationId }, select: rfqCustomerTermSourceSelect });
+  if (!source || !queuedRfqRequirementsMatch(message.body, html, currentCustomerRfqRequirements(source))) return false;
+  if (queuedRfqCurrencies(message.body).length && !queuedRfqCurrencyIsSupported(message.body, source)) return false;
   const thread = await db.supplierThread.findFirst({
     where: { id: message.threadId, organizationId, enquiryId },
     select: { lines: { where: { organizationId }, select: { enquiryItemId: true, lineNo: true, requestedQty: true,

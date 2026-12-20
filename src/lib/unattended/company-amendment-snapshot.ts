@@ -7,6 +7,8 @@ import { currentInventoryCoverage } from "../inventory/currentCoverage";
 import { canonicalKeyForItem, originalDemandIdentity } from "../sourcing/consolidation";
 import { procurementReadiness } from "../workflow/procurementReadiness";
 import { readBodyCatalogueIdentity } from "../sourcing/bodyCatalogueIdentity";
+import { readCurrentRfqRequirements } from "./rfqCustomerTerms";
+import { queuedRfqRequirementsMatch, readFrozenRfqRequirements, rfqRequirementLines, type RfqRequirement } from "./rfqRequirements";
 
 /** Stable ordering makes the frozen allocation membership part of each quantity. */
 type Allocation = { id: string; demandId: string; enquiryId: string; enquiryItemId: string; before: number; after: number };
@@ -42,6 +44,8 @@ export async function currentCompanyAmendmentLines(organizationId: string, batch
     batch: { organizationId, status: { in: ["SENT", "RESPONDING"] } } },
     include: { allocations: { include: { demand: true }, orderBy: { id: "asc" } } },
     orderBy: [{ lineNo: "asc" }, { id: "asc" }] });
+  if (lines.length && !queuedRfqRequirementsMatch(initial.body, null, await readCurrentRfqRequirements(client, organizationId,
+    lines.flatMap(line => line.allocations.map(a => a.enquiryId))))) return [];
   const items = await client.enquiryItem.findMany({ where: {
     organizationId, id: { in: lines.flatMap(line => line.allocations.map(a => a.enquiryItemId)) }, retiredAt: null,
     enquiry: { organizationId, archivedAt: null, status: { notIn: ["CLOSED", "REJECTED", "IGNORED"] } },
@@ -90,17 +94,18 @@ export async function currentCompanyAmendmentLines(organizationId: string, batch
   return result;
 }
 
-export function companyAmendmentBody(lines: AmendmentLine[]): string {
+export function companyAmendmentBody(lines: AmendmentLine[], buyerRequirements: readonly RfqRequirement[] = []): string {
   return ["Dear Supplier,", "", "Please note the updated required quantities below for our RFQ. All other terms and references remain unchanged.", "",
     ...lines.map(line => `Line ${line.lineNo} (${line.lineRef}) | ${line.description} | Updated Qty ${line.quantity} ${line.unit}${line.quantity === 0 ? " (withdrawn; do not quote)" : ""}`),
-    "", "Please quote against the updated quantity and keep the reference in the subject.", "", "Regards,", "Procurement"].join("\n");
+    "", ...rfqRequirementLines(buyerRequirements), "Please quote against the updated quantity and keep the reference in the subject.", "", "Regards,", "Procurement"].join("\n");
 }
 
 export async function readCompanyAmendmentSnapshot(organizationId: string, batchId: string, decision: Record<string, unknown>, body: string) {
   const frozen = decision.companyAmendmentV1;
   if (!Array.isArray(frozen) || !frozen.length || frozen.some(line => typeof line?.id !== "string")) return null;
   const lines = await currentCompanyAmendmentLines(organizationId, batchId, frozen.map(line => line.id));
-  if (JSON.stringify(frozen) !== JSON.stringify(lines) || companyAmendmentBody(lines) !== body ||
+  const requirements = readFrozenRfqRequirements(decision.buyerRequirements);
+  if (requirements === null || JSON.stringify(frozen) !== JSON.stringify(lines) || companyAmendmentBody(lines, requirements) !== body ||
       JSON.stringify(decision.amendedAllocationIds) !== JSON.stringify(lines.flatMap(line => line.allocations.map(a => a.id)))) return null;
   return lines.map(({ lineNo, lineRef, description, quantity, unit }) => ({ lineNo, lineRef, description, quantity, unit }));
 }
@@ -134,7 +139,9 @@ export async function applyAcceptedCompanyAmendment(tx: Prisma.TransactionClient
     !validQty(row.before) || !validQty(row.quantity) || !Array.isArray(row.allocations) || !row.allocations.length ||
     row.allocations.some((a: Allocation) => typeof a?.id !== "string" || !validQty(a.before) || !validQty(a.after)))) return hold();
   const plan = frozen as AmendmentLine[];
-  if (companyAmendmentBody(plan) !== receipt.body || new Set(plan.map(row => row.id)).size !== plan.length) return hold();
+  const requirements = readFrozenRfqRequirements(decision.buyerRequirements);
+  if (requirements === null || companyAmendmentBody(plan, requirements) !== receipt.body ||
+      new Set(plan.map(row => row.id)).size !== plan.length) return hold();
   // Lock is common to planners/finalizers. Validate the whole transition before writing any part.
   const lines = await tx.sourcingBatchLine.findMany({ where: { organizationId, batchId, id: { in: plan.map(row => row.id) } },
     include: { allocations: { orderBy: { id: "asc" } } } });

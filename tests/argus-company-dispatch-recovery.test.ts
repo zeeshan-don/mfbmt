@@ -383,3 +383,49 @@ it("a newly queued company RFQ waits for an in-flight legacy permit and proceeds
     expect(getRecordedTransportMessages()).toHaveLength(1);
   });
 },60000);
+
+it.each(["LEGACY_ENQUIRY", "COMPANY_ROUNDS"] as const)(
+  "keeps exact current buyer quote obligations in %s and refuses a stale permit",
+  async mode => {
+    await companyFixture(async ({ organizationId, enquiryId, makeRound }) => {
+      const body = "Please quote on ex-works terms.\nAdditionally, please provide datasheets, packaging details and gross weight.";
+      const conversation = await db.conversation.create({ data: { organizationId, channel: "EMAIL" } });
+      const source = await db.message.create({ data: {
+        organizationId, conversationId: conversation.id, enquiryId, channel: "EMAIL", direction: "INBOUND",
+        externalMessageId: randomUUID(), fromAddress: "buyer@example.invalid", subject: "Trade fixture", body,
+        bodyRetained: true, rawMeta: JSON.stringify({ authoredRfqTermsVersion: 1 }),
+      } });
+      await db.enquiry.update({ where: { id: enquiryId }, data: { channel: "EMAIL", rawText: body, deliveryLocation: "Unproved destination" } });
+      await db.sourcingPolicy.updateMany({ data: { sourcingMode: mode, pausedAt: null } });
+      // All external fetches are blocked by companyFixture. The company
+      // path uses a recording-only failed attempt to leave a durable draft.
+      configureRecordingTransport({ mode: "fail" });
+      if (mode === "COMPANY_ROUNDS") {
+        await processSourcingRound((await makeRound("buyer-terms")).id);
+      } else {
+        expect((await freezeOutreachPlan(enquiryId)).createdMessages).toBe(1);
+      }
+      const draft = await db.sourcingMessage.findFirstOrThrow({ where: { enquiryId, kind: "RFQ_INITIAL" } });
+      const html = JSON.parse(draft.decisionJson).html;
+      for (const value of [draft.body, html]) {
+        expect(value).toMatch(/EXW \(Ex Works\).*named collection point/);
+        expect(value).toMatch(/Manufacturer datasheets/);
+        expect(value).toMatch(/Packaging details/);
+        expect(value).toMatch(/Gross weight/);
+        expect(value).not.toMatch(/Unproved destination|Delivery destination|delivered unit price/);
+      }
+      const ledgerBefore = await db.outboundMessage.findUniqueOrThrow({ where: { id: draft.outboundMessageId! } });
+      if (ledgerBefore.status === "FAILED_SAFE") {
+        await db.outboundMessage.update({ where: { id: ledgerBefore.id }, data: { nextAttemptAt: new Date(0) } });
+      }
+      const beforeRecordings = getRecordedTransportMessages().length;
+      await db.message.update({ where: { id: source.id }, data: { bodyRetained: false } });
+      expect(await claimLinkedRfqDispatch(draft)).toBeNull();
+      await expect(dispatchPendingForEnquiry(enquiryId, { exactRfqMessageIds: [draft.id] }))
+        .resolves.toMatchObject({ attempted: 0, sent: 0 });
+      expect(await db.outboundMessage.findUniqueOrThrow({ where: { id: ledgerBefore.id } }))
+        .toMatchObject({ attempts: ledgerBefore.attempts, claimToken: null });
+      expect(getRecordedTransportMessages()).toHaveLength(beforeRecordings);
+    });
+  }, 60000,
+);

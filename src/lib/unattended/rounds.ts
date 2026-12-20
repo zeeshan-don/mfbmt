@@ -1,5 +1,6 @@
 import { readBodyCatalogueIdentity } from "../sourcing/bodyCatalogueIdentity";
-import { currentPublicRfqCity, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
+import { currentPublicRfqCity, readCurrentRfqRequirements, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
+import { queuedRfqRequirementsMatch, rfqRequirementLines, type RfqRequirement } from "./rfqRequirements";
 import { createHash, randomUUID } from "node:crypto";
 import { mailboxSenderForRole } from "../email/mailboxes";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
@@ -499,10 +500,12 @@ export function buildRfqEmail(input: {
   correlationToken: string;
   lines: BatchLineDraft[];
   hasXlsx: boolean; publicDeliveryCity?: string|null;
+  buyerRequirements?: readonly RfqRequirement[];
 }): { subject: string; body: string; html: string } {
   const subject = `RFQ ${input.roundKey} — ${input.lines.length} line${input.lines.length === 1 ? "" : "s"} — [ARGUS-RFQ:${input.correlationToken}]`;
   const header = "Line | Reference | Product & specification | Qty | Unit | Quantity tiers requested";
-  const quoteBasis = input.publicDeliveryCity ? `Delivery destination: ${input.publicDeliveryCity}. Please quote the delivered unit price and state express delivery lead time and cost separately.` : "Please quote supply-only and give the collection point. Leave delivery charges open until the destination is confirmed.";
+  const requirementLines = rfqRequirementLines(input.buyerRequirements);
+  const quoteBasis = input.buyerRequirements?.includes("exw") ? null : input.publicDeliveryCity ? `Delivery destination: ${input.publicDeliveryCity}. Please quote the delivered unit price and state express delivery lead time and cost separately.` : "Please quote supply-only and give the collection point. Leave delivery charges open until the destination is confirmed.";
   const offerFields = "For each line, please state the unit price and currency, available quantity, standard lead time, MOQ, pack size, offer validity, brand, any specification deviations, available certificates and warranty. If you cannot supply a line, please mark it declined.";
   const rows = input.lines.map(
     (line) =>
@@ -512,7 +515,8 @@ export function buildRfqEmail(input: {
     `Dear ${input.supplierName},`,
     "",
     `Please quote your best unit prices for the ${input.lines.length} line(s) below (RFQ ${input.roundKey}).`,
-    quoteBasis,
+    ...(quoteBasis ? [quoteBasis] : []),
+    ...requirementLines,
     "Aggregated quantities are indicative and non-binding. Final order quantities may be lower; please state unit prices for each quantity tier requested and your minimum order quantity.",
     "",
     header,
@@ -531,7 +535,8 @@ export function buildRfqEmail(input: {
   const escape = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const html = `<p>Dear ${escape(input.supplierName)},</p>
 <p>Please quote your best unit prices for the ${input.lines.length} line(s) below (RFQ ${escape(input.roundKey)}). Aggregated quantities are indicative and non-binding. Final order quantities may be lower; please state unit prices for each quantity tier requested and your minimum order quantity.</p>
-<p>${escape(quoteBasis)}</p>
+${quoteBasis ? `<p>${escape(quoteBasis)}</p>` : ""}
+${requirementLines.map(line => `<p>${escape(line)}</p>`).join("\n")}
 <table border="1" cellpadding="6" cellspacing="0"><thead><tr><th>Line</th><th>Reference</th><th>Product &amp; specification</th><th>Qty</th><th>Unit</th><th>Quantity tiers requested</th></tr></thead><tbody>
 ${input.lines.map((line) => `<tr><td>${line.lineNo}</td><td>${escape(line.lineRef)}</td><td>${escape(line.description)}${line.specs ? ` (${escape(line.specs)})` : ""}</td><td>${line.quantity}</td><td>${escape(line.unit)}</td><td>${line.tiers.join(" / ")}</td></tr>`).join("\n")}
 </tbody></table>
@@ -807,6 +812,7 @@ async function createBatchesForRound(
 ): Promise<{ batchesCreated: number; batchesDispatched: number; lines: number; messagesQueued: number; unresolved: number; excludedSuppliers: string[] }> {
   const organizationId = round.organizationId;
   const { plans, unresolved, excludedSuppliers } = await buildSupplierPlans(round, policy);
+  let termsHeld = 0;
   let batchesCreated = 0;
   let messagesQueued = 0;
   let linesTotal = 0;
@@ -830,6 +836,10 @@ async function createBatchesForRound(
     const correlationToken = rfqToken(round.roundKey, organizationId, plan.supplierId);
     const primaryEnquiryId = plan.lines[0]?.allocations[0]?.enquiryId;
     if (!primaryEnquiryId) continue;
+    const enquiryIds = [...new Set(plan.lines.flatMap(line => line.allocations.map(a => a.enquiryId)))];
+    const buyerRequirements = await readCurrentRfqRequirements(db, organizationId, enquiryIds);
+    // Don't silently apply one contributor's terms across a mixed basket.
+    if (buyerRequirements === null) { termsHeld += plan.lines.length; continue; }
 
     // Build all attachment bytes before touching demand or queue state. A
     // storage failure may leave an unreferenced object, never a stranded demand.
@@ -866,6 +876,7 @@ async function createBatchesForRound(
     const destinationSource = oneEnquiry ? await db.enquiry.findFirst({where:{organizationId,id:primaryEnquiryId}, select:{deliveryLocation:true,...rfqCustomerTermSourceSelect}}) : null;
     const { subject, body, html } = buildRfqEmail({
       publicDeliveryCity: destinationSource ? currentPublicRfqCity(destinationSource) : null,
+      buyerRequirements,
       roundKey: round.roundKey,
       supplierName: plan.supplierName,
       correlationToken,
@@ -907,6 +918,10 @@ async function createBatchesForRound(
       const livePolicyRow = await tx.sourcingPolicy.findFirst();
       const livePolicy = livePolicyRow ? loadPolicy(livePolicyRow) : null;
       if (!livePolicy || livePolicy.version !== policy.version || !isCompanyRoundMode(livePolicy) || !outreachPermission(livePolicy).allowed) {
+        return null;
+      }
+      if (!queuedRfqRequirementsMatch(body, html, await readCurrentRfqRequirements(tx, organizationId, enquiryIds))) {
+        termsHeld += plan.lines.length;
         return null;
       }
       const allocations = [...new Map(plan.lines.flatMap((line) => line.allocations).map((allocation) =>
@@ -1007,7 +1022,7 @@ async function createBatchesForRound(
     batchesDispatched: sentCount,
     lines: linesTotal,
     messagesQueued,
-    unresolved,
+    unresolved: unresolved + termsHeld,
     excludedSuppliers,
   };
 }
@@ -1055,12 +1070,14 @@ async function queueLateAmendments(round: { id: string; organizationId: string; 
       if (previous?.status === "CANCELLED" && JSON.stringify(parseJson<Record<string, unknown>>(previous.decisionJson, {}).companyAmendmentV1) === JSON.stringify(lines)) return null;
       const operationKey = `company-amendment:${batch.id}:after:${previous?.id ?? "initial"}`;
       const primary = lines[0].allocations[0].enquiryId;
+      const buyerRequirements = await readCurrentRfqRequirements(tx, organizationId, lines.flatMap(line => line.allocations.map(a => a.enquiryId)));
+      if (buyerRequirements === null) return null;
       const result = await enqueueUnattendedMessage({
         enquiryId: primary, threadId: null, kind: "RFQ_AMENDMENT", round: 1, operationKey, recipient: batch.supplierEmail,
         subject: `Amended RFQ ${round.roundKey} - quantity update - [ARGUS-RFQ:${batch.correlationToken}]`,
-        body: companyAmendmentBody(lines), batchId: batch.id, policyVersion: policy.version,
+        body: companyAmendmentBody(lines, buyerRequirements), batchId: batch.id, policyVersion: policy.version,
         decision: { companyRound: true, amendment: true, roundKey: round.roundKey, batchId: batch.id,
-          companyAmendmentV1: lines, amendedAllocationIds: lines.flatMap(line => line.allocations.map(a => a.id)) },
+          companyAmendmentV1: lines, buyerRequirements, amendedAllocationIds: lines.flatMap(line => line.allocations.map(a => a.id)) },
         metadata: { batchId: batch.id, roundId: round.id, roundKey: round.roundKey },
       }, { client: tx, senderAddress });
       return result.created && result.message ? { primary, id: result.message.id } : null;

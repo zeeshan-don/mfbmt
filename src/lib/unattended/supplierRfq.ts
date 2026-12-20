@@ -1,6 +1,7 @@
 import { evaluateFastenerReadiness } from "../fasteners/requirements";
 import { parseFastenerSpecJson } from "../fasteners/spec";
 import type { RfqOptionalQuestion, RfqPresentation } from "./rfqPresentation";
+import { rfqRequirementLines, type RfqRequirement } from "./rfqRequirements";
 import { formatRfqQuantity, hasUnambiguousRfqNominalContext, isBareRfqNominalSize, labelRfqNominalSizes } from "./rfqSpecs";
 
 const provisionalFieldLabels = { material:"material", propertyClass:"strength grade", finish:"finish" } as const;
@@ -27,6 +28,7 @@ export type SupplierRfq = {
   deliveryLocation?: string | null;
   deliveryDate?: Date | null;
   requestedCurrency?: string | null;
+  buyerRequirements?: readonly RfqRequirement[];
   lines: ReadonlyArray<{ lineNo: number; description: string; quantity: number; unit: string; exactRequestedQuantity?: number; provisionalQuoteFields?: readonly ProvisionalFastenerField[] }>;
   correlationToken: string;
   amendment: boolean;
@@ -71,6 +73,7 @@ function optionalQuestions(input: SupplierRfq): string[] {
   if (!input.lines.length || !input.presentation) return [];
   return [...new Set(input.presentation.optionalQuestions)]
     .filter((question) => {
+      if (question === "TECHNICAL_DATASHEET" && input.buyerRequirements?.includes("datasheet")) return false;
       if (!Object.hasOwn(questionWording, question)) return false;
       if (question === "PARTIAL_SUPPLY") return input.lines.length > 1 || input.lines.some((line) => line.quantity > 1);
       if (question === "MILL_CERTIFICATE") return input.lines.some((line) =>
@@ -137,8 +140,10 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
     specification: formatRfqSpecification(line.description),
     quantity: `${formatRfqQuantity(line.quantity, line.exactRequestedQuantity)} ${plain(line.unit)}`.trimEnd(),
   }));
-  const deliveryLocation = known(input.deliveryLocation);
-  const deliveryDate = formatDeliveryDate(input.deliveryDate);
+  const exw = input.buyerRequirements?.includes("exw") === true;
+  const requirementLines = rfqRequirementLines(input.buyerRequirements);
+  const deliveryLocation = exw ? null : known(input.deliveryLocation);
+  const deliveryDate = exw ? null : formatDeliveryDate(input.deliveryDate);
   const presentation = input.presentation;
   const deliveryEmphasis = deliveryDate ?? (deliveryLocation && deliveryLocation.length <= 40 ? deliveryLocation : null);
   const emphasis = rows.length && presentation?.subjectEmphasis === "DELIVERY" && deliveryEmphasis
@@ -160,11 +165,14 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
       : presentation?.introduction === "DELIVERY_FOCUSED" && (deliveryDate || deliveryLocation)
         ? `Could you quote the ${rows.length === 1 ? "item" : "items"} below and confirm delivery availability for RFQ ${reference}?`
         : `Could you quote the ${rows.length === 1 ? "item" : "items"} below for RFQ ${reference}?`;
-  const terms = rows.length ? [
-    deliveryLocation ? `Delivery destination: ${deliveryLocation}` : "Delivery location is to be confirmed. Please quote supply only and state the collection point.",
+  const terms = [
+    ...requirementLines,
+    ...(rows.length ? [
+    exw ? null : deliveryLocation ? `Delivery destination: ${deliveryLocation}` : "Delivery location is to be confirmed. Please quote supply only and state the collection point.",
     deliveryDate ? `Required delivery date: ${deliveryDate}` : null,
     requestedCurrency ? `Requested quote currency: ${requestedCurrency}` : null,
-  ].filter((value): value is string => value !== null) : [];
+    ].filter((value): value is string => value !== null) : []),
+  ];
   const provisionalRequests = input.lines.flatMap((line) => {
     const labels = [...new Set(line.provisionalQuoteFields ?? [])]
       .filter(field=>Object.hasOwn(provisionalFieldLabels,field)).map(field=>provisionalFieldLabels[field]);
