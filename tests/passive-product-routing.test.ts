@@ -17,6 +17,12 @@ describe("passive product routing is not a send or purchase approval",()=>{
     {...good,lines:[{...line,extractedJson:"null"}]},{...good,lines:[{...line,specSource:"MANUAL"}]},
     {...good,lines:[{...line,extractedJson:JSON.stringify({procurementEvidence:source,rowReview:{flags:["governor_read_failed"]}})}]}]) expect(passiveProductRouting(input)).toBeNull();
  });
+ it("declines malformed retained unit evidence without breaking intake",()=>{
+  for(const unit of [true, 1, {}, [], null, undefined]) {
+    const malformed={...line,extractedJson:JSON.stringify({procurementEvidence:{...source,unit}})};
+    expect(passiveProductRouting({...good,lines:[malformed]})).toBeNull();
+  }
+ });
  it("rejects old, malformed, copied or superseded routing records",()=>{
   const record={id:"test",status:"NEEDS_REVIEW",reviewReason:passiveProductReviewReason,extractedJson:JSON.stringify({argusProductRouting:passiveProductRouting(good)})};
   expect(hasPassiveProductRouting(record)).toBe(true);

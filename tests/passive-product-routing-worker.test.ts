@@ -5,6 +5,7 @@ import {runWithTenant} from "../src/lib/tenant";
 import {ingestInboundMessage,processInboundMessage} from "../src/lib/workflow/enquiry";
 import {runNextJob} from "../src/lib/workflow/process";
 import {hasPassiveProductRouting} from "../src/lib/workflow/passiveProductRouting";
+import {updateEnquiryItemValues,updateManualItemFields} from "../src/lib/workflow/itemEdit";
 import {getOwnerWorkQueue} from "../src/lib/workflow/ownerWorkQueue";
 
 it("completes an intake read without owner work but keeps technical facts, operational alerts and final approval",async()=>{
@@ -41,6 +42,25 @@ it("completes an intake read without owner work but keeps technical facts, opera
   expect(queue.items.some(i=>i.kind==="CUSTOMER_QUOTATION"&&i.dealKey.includes(multi.row.id))).toBe(true);
   expect(queue.items.some(i=>i.kind==="ENQUIRY_REVIEW"&&i.dealKey.includes(op.row.id))).toBe(true);
   expect(await db.outboundMessage.count({where:{OR:[{kind:{not:"NOTIFICATION"}},{sentAt:{not:null}}]}})).toBe(0);
+  // Editing a source-verified line is a material change, even if its incomplete
+  // status and the original immutable procurementEvidence snapshot stay the same.
+  const sack=multi.row.items.find(i=>i.description==="Jute Sack")!;
+  await updateEnquiryItemValues({itemId:sack.id,values:{quantity:120},confirm:false});
+  const edited=await db.enquiry.findUniqueOrThrow({where:{id:multi.row.id}});
+  expect(hasPassiveProductRouting(edited)).toBe(false);
+  const saved=await db.enquiryItem.findUniqueOrThrow({where:{id:sack.id}});
+  expect(saved.quantity).toBe(120);
+  expect(JSON.parse(saved.extractedJson!).procurementEvidence.quantity).toBe(100);
+  // Template/fastener product edits must also invalidate the old reason in the
+  // same transaction as the edit; operational reasons must never be overwritten.
+  await db.enquiry.update({where:{id:multi.row.id},data:{status:multi.row.status,reviewReason:multi.row.reviewReason}});
+  expect(hasPassiveProductRouting(await db.enquiry.findUniqueOrThrow({where:{id:multi.row.id}}))).toBe(true);
+  await updateManualItemFields({where:{id:sack.id},data:{quantity:121}});
+  expect(hasPassiveProductRouting(await db.enquiry.findUniqueOrThrow({where:{id:multi.row.id}}))).toBe(false);
+  await db.enquiry.update({where:{id:multi.row.id},data:{reviewReason:"independent transport error"}});
+  await updateManualItemFields({where:{id:sack.id},data:{quantity:122}});
+  expect((await db.enquiry.findUniqueOrThrow({where:{id:multi.row.id}})).reviewReason).toBe("independent transport error");
+  expect((await getOwnerWorkQueue({limit:80})).items.some(i=>i.kind==="CUSTOMER_QUOTATION"&&i.dealKey.includes(multi.row.id))).toBe(true);
   expect((await db.sourcingPolicy.findFirstOrThrow()).pausedAt).toEqual(now);
  });
 },90000);

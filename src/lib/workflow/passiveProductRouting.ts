@@ -20,13 +20,13 @@ export function passiveProductRouting(input:Args):Marker|null {
   for(const l of input.lines) {
     const s=l.sourceKey ? sources.get(l.sourceKey) : undefined;
     if(!s || s.sourceDocumentId!==input.messageId || !Number.isSafeInteger(s.rowNumber) || s.rowNumber<1 ||
-       !l.description.trim() || l.description!==s.description || s.quantity==null || s.quantity<=0 || !Number.isFinite(s.quantity) ||
-       s.quantity!==l.quantity || !procurementUnit(s.unit) || procurementUnit(s.unit)!==procurementUnit(l.unit) ||
+       typeof l.description!=="string" || !l.description.trim() || l.description!==s.description || s.quantity==null || s.quantity<=0 || !Number.isFinite(s.quantity) ||
+       s.quantity!==l.quantity || typeof s.unit!=="string" || typeof l.unit!=="string" || !procurementUnit(s.unit) || procurementUnit(s.unit)!==procurementUnit(l.unit) ||
        l.specSource!=="EXTRACTED" || l.specConfirmedAt || l.approvedOfferId) return null;
     const ev=parseJson<{procurementEvidence?:Partial<SourceRow>;rowReview?:{flags?:string[]};procurementIssues?:string[]} | null>(l.extractedJson,null);
     const e=ev?.procurementEvidence;
     if(!e || e.key!==s.key || e.sourceDocumentId!==input.messageId || e.rowNumber!==s.rowNumber ||
-       e.description!==s.description || e.quantity!==s.quantity || procurementUnit(e.unit)!==procurementUnit(s.unit)) return null;
+       e.description!==s.description || e.quantity!==s.quantity || typeof e.unit!=="string" || procurementUnit(e.unit)!==procurementUnit(s.unit)) return null;
     // Unknown source/governor/readability flags retain existing operational alerts.
     const flags=[ev?.procurementIssues,ev?.rowReview?.flags];
     if(flags.some(f=>f!==undefined && (!Array.isArray(f) || f.some(v=>typeof v!=="string" ||
