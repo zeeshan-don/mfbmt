@@ -35,8 +35,8 @@ export async function runSyntheticOwnerCycle(input:{id:string;quoteId:string;own
    await runUnattendedForEnquiry(input.id);writes.beforeLinkedPoCount=await db.purchaseOrder.count();save();expect(writes.beforeLinkedPoCount).toBe(0);
    await input.mail({id:"mixed-sales-linked",from:input.buyer,subject:"Re: "+capture[0].subject,body,thread,parent});
    const settle=await runUnattendedForEnquiry(input.id);writes.settle=settle;writes.extractorKind="offline source-reading test double";writes.sourceReads=extract.mock.calls.length;
-   const reviews=await db.customerAcceptanceReview.findMany({where:{quotationId:quote.id},select:{status:true,extractionStatus:true,comparisonJson:true,salesOrderId:true,quotationVersion:true}});
-   const pos=await db.purchaseOrder.findMany({select:{id:true,supplierName:true,status:true,poNumber:true}});
+   const reviews=await db.customerAcceptanceReview.findMany({where:{quotationId:quote.id},select:{status:true,customerPoNumber:true,comparisonJson:true,salesOrderId:true,quotationVersion:true}});
+   const pos=await db.purchaseOrder.findMany({select:{id:true,supplierId:true,status:true,poNumber:true}});
    const approvals=await db.approval.findMany({where:{status:"PENDING"},select:{type:true,status:true,contentHash:true}});
    const queue=(await getOwnerWorkQueue({limit:80})).items.map(r=>r.kind);
    Object.assign(writes,{reviews,pos,approvals,queue,recordedKinds:getRecordedTransportMessages().map(r=>r.kind)});save();
