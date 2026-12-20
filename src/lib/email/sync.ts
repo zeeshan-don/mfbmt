@@ -2,6 +2,7 @@ import { verifiedMailboxReceiptTime } from "./verified-receipt-time";
 import { env } from "../env";
 import { ingestInboundMessage, isSenderExcluded } from "../workflow/enquiry";
 import { htmlToText } from "../sourcing/pages";
+import { isSoleBlankInlineLogo } from "./inlineLogoDecoration";
 import { getAccessToken } from "./oauth";
 import { getIntegration, saveIntegration } from "../integrations/store";
 import { parseJson } from "../json";
@@ -666,6 +667,17 @@ async function gmailMessage(
     return { ok: true, ingested: false };
   }
 
+
+  // Only the Sales enquiry intake suppresses a proved decorative inline
+  // logo. Supplier/reply paths above keep their original evidence, and any
+  // ambiguity, real attachment or current prose keeps normal intake intact.
+  const onlyInline = retained[0];
+  const omitDecorativeLogo = proofComplete && attachmentFailures.length===0 &&
+    retained.length===1 && currentIds.size===1 && allIds.size===1 && accepted.length===1 &&
+    onlyInline.inlineContentId!==null && currentIds.has(onlyInline.inlineContentId) &&
+    await isSoleBlankInlineLogo(acc.plain,acc.html,{
+      ...accepted[0],inlineContentId:onlyInline.inlineContentId,explicitInline:onlyInline.explicitInline,
+    });
   const gmailHeaders: Record<string, string> = {};
   for (const name of ["List-Unsubscribe", "List-Unsubscribe-Post", "Auto-Submitted", "Precedence", "X-Mailer", "X-Campaign", "X-Mailgun-Sid"]) {
     const value = header(payload, name);
@@ -684,7 +696,7 @@ async function gmailMessage(
     bodyHtml: acc.html || null,
     receivedAt,
     conversationExternalId: message.threadId ?? null,
-    attachments: accepted,
+    attachments: omitDecorativeLogo ? [] : accepted,
     attachmentFetchIncomplete: attachmentFailures.length>0,
     authoredInlineAttachmentAmbiguous,
     headers: gmailHeaders,
