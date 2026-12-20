@@ -1,3 +1,5 @@
+import { currentAttachmentIntegrityDiagnostic, integrityContactSelect, integrityFilesSelect, integrityMessageSelect,
+  readAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
 import { hasPassiveImageIntake } from "./passiveImageIntake";
 import { hasPassiveProductRouting } from "./passiveProductRouting";
 import { db } from "../db";
@@ -100,7 +102,7 @@ async function firstActionableEnquiries() {
       take: 30,
       select: {
         id: true,
-        publicRef: true, reviewReason:true, extractedJson:true,
+        publicRef: true, reviewReason:true, extractedJson:true, channel:true, classification:true, contactId:true,
         customerName: true,
         status: true,
         createdAt: true,
@@ -113,7 +115,24 @@ async function firstActionableEnquiries() {
   // The first 30 deals may all be running unattended. Page past them rather
   // than allowing passive records to crowd an actionable incident off the queue.
   while(true) {
-    results.push(...batch.filter(row=>!hasPassiveProductRouting(row) && !hasPassiveImageIntake(row,row._count.items)));
+    const candidates=batch.filter(row=>row._count.items===0 && readAttachmentIntegrityDiagnostic(row));
+    const integrityOnly=new Set<string>();
+    if(candidates.length) {
+      const policy=await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null);
+      if(policy?.commercialWorkflow==="OWNER_APPROVAL") {
+        const sources=await db.enquiry.findMany({where:{id:{in:candidates.map(row=>row.id)}},select:{
+          id:true,Message:{select:integrityMessageSelect},contact:{select:integrityContactSelect},
+          attachments:{select:integrityFilesSelect},
+        }}).catch(()=>[]);
+        for(const row of candidates) {
+          const source=sources.find(s=>s.id===row.id);
+          if(source && currentAttachmentIntegrityDiagnostic(row,row._count.items,source.Message,
+             source.contact,source.attachments,true)) integrityOnly.add(row.id);
+        }
+      }
+    }
+    results.push(...batch.filter(row=>!hasPassiveProductRouting(row) && !hasPassiveImageIntake(row,row._count.items) &&
+      !integrityOnly.has(row.id)));
     if(results.length>=30 || batch.length<30) break;
     batch=await page(batch[batch.length-1].id);
   }

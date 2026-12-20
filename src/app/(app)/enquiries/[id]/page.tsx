@@ -53,6 +53,8 @@ import { EnquiryWorkspaceOverview } from "@/components/enquiry-workspace-overvie
 import { enquiryOverviewAttention } from "@/lib/enquiries/overview-attention";
 import { enquiryRfqSendAttention, enquirySupplierRecoveryAttention, latestOverviewJob } from "@/lib/enquiries/overview-send-attention";
 import { enquiryNextStep, enquiryReviewPresentation, enquiryTab, enquiryTabHref } from "@/lib/enquiries/workspace";
+import { attachmentIntegrityDetail, attachmentIntegrityTitle, currentAttachmentIntegrityDiagnostic,
+  integrityContactSelect, readAttachmentIntegrityDiagnostic } from "@/lib/workflow/attachmentIntegrityDiagnostic";
 import { passiveImageDetail, passiveImageReason, readPassiveImageIntake } from "@/lib/workflow/passiveImageIntake";
 import { hasPassiveProductRouting } from "@/lib/workflow/passiveProductRouting";
 import { PassiveProductEvidence } from "@/components/passive-product-evidence";
@@ -214,6 +216,14 @@ export default async function EnquiryDetailPage({
     enquiry.attachments.length===imageIntake.attachments.length &&
     enquiry.attachments.every(file=>imageIntake.attachments.some(known=>known.id===file.id &&
       known.sha256===file.sha256 && file.processingStatus==="NEEDS_REVIEW")));
+  const integrityMarker=readAttachmentIntegrityDiagnostic(enquiry);
+  const [integrityContact,integrityPolicy]=integrityMarker && !enquiry.items.length && originalMessage?.id===integrityMarker.messageId
+    ? await Promise.all([
+        db.contact.findUnique({where:{id:integrityMarker.contactId},select:integrityContactSelect}).catch(()=>null),
+        db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null),
+      ]) : [null,null];
+  const attachmentIntegrity=!!(integrityMarker && currentAttachmentIntegrityDiagnostic(enquiry,enquiry.items.length,
+    originalMessage,integrityContact,enquiry.attachments,integrityPolicy?.commercialWorkflow==="OWNER_APPROVAL"));
   const priceReplyDrafts = sellingTab ? await db.customerPriceReply.findMany({
     where: { message: { enquiryId: enquiry.id } },
     include: { message: { select: { body: true, channel: true, receivedAt: true, subject: true, fromAddress: true } }, product: { select: { sku: true, name: true } } },
@@ -431,7 +441,7 @@ export default async function EnquiryDetailPage({
   // Derived preview only. The current From must match a registered CUSTOMER
   // exactly, within this workspace, before the preview can show a recipient.
   const clarificationFrom = originalMessage?.channel === "EMAIL" ? originalMessage.fromAddress.trim() : "";
-  const buyerClarification = !passiveProducts && (productsTab || overviewTab) && originalMessage && clarificationFrom
+  const buyerClarification = !passiveProducts && !attachmentIntegrity && (productsTab || overviewTab) && originalMessage && clarificationFrom
     ? await (async () => {
         const draftInput = { enquiry, message: originalMessage, lines: enquiry.items };
         const internalQuestions = buildBuyerClarificationDraft({ ...draftInput, buyer: null, excluded: false });
@@ -454,7 +464,7 @@ export default async function EnquiryDetailPage({
     : null;
   const buyerQuestionRows = new Set(buyerClarification?.questions.map(q => q.lineId) ?? []);
   const rowsForSourceReview = rowsToCheck.filter(({ item }) => !buyerQuestionRows.has(item.id));
-  const requestReview = (passiveProducts || passiveImage) ? null : enquiryReviewPresentation({
+  const requestReview = (passiveProducts || passiveImage || attachmentIntegrity) ? null : enquiryReviewPresentation({
     status: enquiry.status,
     classification: enquiry.classification,
     requiresReview: enquiry.requiresReview,
@@ -472,6 +482,7 @@ export default async function EnquiryDetailPage({
     requestReview,
     passiveProducts,
     passiveImage,
+    attachmentIntegrity:attachmentIntegrity?{title:attachmentIntegrityTitle,detail:attachmentIntegrityDetail}:null,
     productCount: enquiry.items.length,
     productBlockers: total - readyForRfq,
     sourcingBlockers,
@@ -521,7 +532,7 @@ export default async function EnquiryDetailPage({
         customerName={enquiry.customerName || enquiry.customerPhone || "Customer enquiry"}
         location={enquiry.deliveryLocation ?? null}
         deliveryLabel={deliveryLabelFor(workspaceDeliveryDate)}
-        statusLabel={businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
+        statusLabel={attachmentIntegrity?attachmentIntegrityTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
         statusTone={(passiveProducts || passiveImage) ? "neutral" : statusTone(enquiry.status)}
         receivedLabel={formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
         enquiryId={enquiry.id}
@@ -606,9 +617,9 @@ export default async function EnquiryDetailPage({
 
       {productsTab ? (
         <section id="products" aria-labelledby="products-title" className="min-w-0 space-y-4">
-        {passiveImage ? <div className="space-y-1 rounded-control border border-line p-4">
-          <h2 id="products-title" className="text-sm font-semibold text-ink">{passiveImageReason}</h2>
-          <p className="text-sm text-soft">{passiveImageDetail}</p>
+        {attachmentIntegrity || passiveImage ? <div className="space-y-1 rounded-control border border-line p-4">
+          <h2 id="products-title" className="text-sm font-semibold text-ink">{attachmentIntegrity?attachmentIntegrityTitle:passiveImageReason}</h2>
+          <p className="text-sm text-soft">{attachmentIntegrity?attachmentIntegrityDetail:passiveImageDetail}</p>
         </div> : passiveProducts ? <PassiveProductEvidence lines={enquiry.items.map(item => {
           const readiness = procurementReadiness(item);
           const { procurementEvidence } = parseJson<Partial<PacketItem>>(item.extractedJson, {});
@@ -1502,7 +1513,7 @@ export default async function EnquiryDetailPage({
           </ul>
         </details>
       ) : null}
-          {!passiveProducts && !passiveImage && <DocumentReviewCard
+          {!passiveProducts && !passiveImage && !attachmentIntegrity && <DocumentReviewCard
 
             attachments={enquiry.attachments}
 

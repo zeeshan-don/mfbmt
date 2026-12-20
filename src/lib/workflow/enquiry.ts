@@ -22,6 +22,7 @@ import { bodySupersessionIssue, retireProvisionalBodyReads } from "./verifiedBod
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { verifyBodySchedule,verifyNativeBodySchedule } from "../intake/bodyScheduleProof";
 import { readDemandTable } from "../intake/procurementTable";
+import { attachmentIntegrityDetail, proveAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
 import { passiveImageIntake, passiveImageReason } from "./passiveImageIntake";
 import { recordedOpaquePackagingUnit, passiveProductRouting, passiveProductReviewReason, passiveProductReadyReason } from "./passiveProductRouting";
 import { closedSetTableId, conserveClosedSetDemand, closedSetCompatibilityHoldReason, closedSetQuantityHoldReason, reconcileClosedSetCount, isQuietClosedSetReview } from "../intake/closedSetDemand";
@@ -1640,20 +1641,28 @@ export async function extractEnquiryById(
   });
   // This path only records that a complete, retained image packet awaits
   // evidence. It leaves Product, Message, sourcing and approval holds intact.
-  const potentialImages = !productRouting && unattendedMode && updateEnquiryStatus && requiresReview && !items.length &&
+  const imageEvidenceInput = !productRouting && unattendedMode && updateEnquiryStatus && requiresReview && !items.length &&
     !deadlineExpired && !sourceIncomplete && !sourceHistoryHold && !archivedBodyTables.length && !authored?.hasHistoricalBody &&
     !extraction.aiError && !legacy?.aiError && !governor.held && !structured.verification.length &&
     !packet.rows.length && !acceptedLegacy.length && !verifiedVisual && !legacy?.vision?.attempted &&
     sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" && sourceMessage.bodyRetained && sourceMatches &&
     sourceEmailFrom?.address && !sourceEmailFrom.contradictory && enquiry.contactId && enquiry.classification==="RFQ" &&
     (enquiry.classificationConfidence??0)>=0.65 && packageResult && !packet.references.length &&
-    passiveImageIntake({enquiryId:enquiry.id,messageId:sourceMessage.id,body:email.body,
+    {enquiryId:enquiry.id,messageId:sourceMessage.id,body:email.body,
       attachments:enquiry.attachments,readings:packageResult.documents,
-      roles:packet.decisions.filter(d=>d.sourceDocumentId!==sourceMessage.id),issues:packet.issues});
-  const imageContacts = potentialImages && sourceEmailFrom ? await exactInboundEmailContacts(sourceEmailFrom.address) : [];
-  const imagePending = potentialImages && imageContacts.length===1 && imageContacts[0].kind==="CUSTOMER" &&
+      roles:packet.decisions.filter(d=>d.sourceDocumentId!==sourceMessage.id),issues:packet.issues};
+  const potentialImages=imageEvidenceInput ? passiveImageIntake(imageEvidenceInput) : null;
+  const possibleIntegrityIssue=imageEvidenceInput && !potentialImages && flatBody.kind==="absent" &&
+    typeof sourceMessage?.body==="string" && enquiry.contactId ? proveAttachmentIntegrityDiagnostic({
+      ...imageEvidenceInput,originalBody:sourceMessage.body,contactId:enquiry.contactId,
+    }) : null;
+  const imageContacts=(potentialImages || possibleIntegrityIssue) && sourceEmailFrom
+    ? await exactInboundEmailContacts(sourceEmailFrom.address) : [];
+  const ownerImageRouting=imageContacts.length===1 && imageContacts[0].kind==="CUSTOMER" &&
     imageContacts[0].id===enquiry.contactId &&
-    (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL" ? potentialImages : null;
+    (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL";
+  const imagePending=ownerImageRouting ? potentialImages : null;
+  const attachmentIntegrityDiagnostic=ownerImageRouting ? possibleIntegrityIssue : null;
   const imageStructureUnverified = !items.length && packageResult?.documents.some(({originalBytesVerified,analysis})=>
     originalBytesVerified===true && analysis.format==="PNG" && analysis.metadata?.imageReaderState==="OCR_DISABLED" &&
     analysis.metadata?.frameCount===null);
@@ -1676,7 +1685,8 @@ export async function extractEnquiryById(
         ...(productRouting && retainedBodyWithPendingImage && passivelyPendingImage ? {passiveBodyWithPendingAttachment:{
           scope:"body_only",rowCount:items.length,layout:isolatedBodyLayout?.table.id,pendingAttachment:passivelyPendingImage,
         }} : {}),
-      }, catalogEntries: [...catalogEntries.values()], argusProductRouting:productRouting, argusImageIntakePending:imagePending }),
+      }, catalogEntries: [...catalogEntries.values()], argusProductRouting:productRouting, argusImageIntakePending:imagePending,
+        argusAttachmentIntegrityDiagnostic:attachmentIntegrityDiagnostic }),
       customerName: enquiry.customerName ?? extraction.extraction.customerName ?? undefined,
       deliveryLocation: context?.deliveryLocation ?? extraction.extraction.deliveryLocation ?? undefined,
       deliveryDate: requestedDeliveryDate ?? undefined,
@@ -1688,7 +1698,7 @@ export async function extractEnquiryById(
       urgency: context?.urgency ?? null,
       requestedDeliveryTimeframe: context?.requestedDeliveryTimeframe ?? null,
       customerInstructionsJson: stringifyJson(context?.instructions ?? []),
-      reviewReason: imagePending ? passiveImageReason : productRouting ? (requiresReview ? passiveProductReviewReason : passiveProductReadyReason) : requiresReview
+      reviewReason: attachmentIntegrityDiagnostic ? attachmentIntegrityDetail : imagePending ? passiveImageReason : productRouting ? (requiresReview ? passiveProductReviewReason : passiveProductReadyReason) : requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
           : sourceEmailFrom?.contradictory ? contradictoryEmailSenderReason
