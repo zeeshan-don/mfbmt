@@ -587,6 +587,10 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
   }
 
   if (cls === "RFQ" || (cls === "UNCLEAR" && attachmentCount > 0)) {
+    // A missing requested attachment blocks the extraction job below. Keep
+    // both records aligned with that hold rather than advertising a job that
+    // will never run. The source, classification and retained files stay put.
+    const heldAtIntake = cls === "UNCLEAR" || attachmentTrouble;
     const enquiry = await db.enquiry.create({
       data: {
         publicRef: await nextEnquiryRef(),
@@ -600,8 +604,8 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
         rawText: message.body ?? "",
         classification: cls,
         classificationConfidence: classification.result.confidence,
-        status: cls === "UNCLEAR" ? "NEEDS_REVIEW" : "EXTRACTING",
-        requiresReview: cls === "UNCLEAR" || uncertain || attachmentTrouble || unknownSender,
+        status: heldAtIntake ? "NEEDS_REVIEW" : "EXTRACTING",
+        requiresReview: heldAtIntake || uncertain || unknownSender,
         reviewReason:
           attachmentTrouble
             ? message.channel==="EMAIL" ? "The email provider did not supply the complete attachment set. Recover the missing source before sourcing." : "An attachment could not be downloaded from WhatsApp. Ask the customer to re-send it or upload it manually."
@@ -621,7 +625,7 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
       where: { id: message.id },
       data: {
         enquiryId: enquiry.id,
-        processingStatus: cls === "UNCLEAR" ? "NEEDS_REVIEW" : "PROCESSING",
+        processingStatus: heldAtIntake ? "NEEDS_REVIEW" : "PROCESSING",
       },
     });
     await db.attachment.updateMany({
@@ -629,14 +633,14 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
       data: { enquiryId: enquiry.id },
     });
 
-    if ((cls === "RFQ" || (cls === "UNCLEAR" && attachmentCount > 0)) && !attachmentTrouble) {
+    if (!attachmentTrouble) {
       await enqueueJob({
         type: JOB_TYPES.EXTRACT_ENQUIRY,
         payload: { enquiryId: enquiry.id },
         idempotencyKey: `extract:${enquiry.id}`,
       });
     }
-    return { outcome: "enquiry_created", enquiryId: enquiry.id };
+    return { outcome: attachmentTrouble ? "needs_review" : "enquiry_created", enquiryId: enquiry.id };
   }
 
   if (cls === "AVAILABILITY" || (cls === "UNCLEAR" && attachmentCount > 0)) {
