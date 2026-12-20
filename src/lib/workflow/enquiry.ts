@@ -1654,6 +1654,9 @@ export async function extractEnquiryById(
   const imagePending = potentialImages && imageContacts.length===1 && imageContacts[0].kind==="CUSTOMER" &&
     imageContacts[0].id===enquiry.contactId &&
     (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL" ? potentialImages : null;
+  const imageStructureUnverified = !items.length && packageResult?.documents.some(({originalBytesVerified,analysis})=>
+    originalBytesVerified===true && analysis.format==="PNG" && analysis.metadata?.imageReaderState==="OCR_DISABLED" &&
+    analysis.metadata?.frameCount===null);
   const recoveredImageReviewReason = "The page images could not be reloaded from storage, so the extracted text was recovered from a previously saved analysis. The original file needs to be read again and the products verified before sourcing.";
 
   await db.enquiry.update({
@@ -1716,6 +1719,8 @@ export async function extractEnquiryById(
               (structured.items.some(i=>i.procurementIssues.includes("manufacturer_pending"))
                 ? "A requested part has a manufacturer marked as pending; confirm it before supplier selection."
                 : "Some requested products still need specification or identity confirmation before sourcing.")
+          : imageStructureUnverified
+            ? "An original attachment could not be verified as one complete image. Argus retained the file and did not read or source products."
           : packet.issues.length || structured.verification.length
             ? "Some document roles or source mappings need review. Check the recorded procurement evidence."
           : recoveredFromSaved

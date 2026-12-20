@@ -1,5 +1,5 @@
 import {describe,expect,it} from "vitest";
-import {hasPassiveImageIntake, passiveImageIntake, passiveImageReason, readPassiveImageIntake, shortImageQuoteRequest} from "../src/lib/workflow/passiveImageIntake";
+import {hasPassiveImageIntake, passiveImageIntake, passiveImageReason, readPassiveImageIntake, shortImageQuoteRequest, currentImageQuoteWithoutProductRows} from "../src/lib/workflow/passiveImageIntake";
 import {enquiryNextStep} from "../src/lib/enquiries/workspace";
 const file={id:"image-1",messageId:"msg",sha256:"a".repeat(64),filename:"img.png",sizeBytes:100};
 const photo={attachmentId:file.id,originalBytesVerified:true,analysis:{format:"PNG",detectedMime:"image/png",pageCount:1,text:"",
@@ -30,9 +30,27 @@ describe("passive attachment intake is an evidence wait, never a product or appr
     {...fixture,readings:[{...photo,analysis:{...photo.analysis,metadata:{...photo.analysis.metadata,imageReaderState:"OCR_ERROR"}}}]},
     {...fixture,readings:[{...photo,analysis:{...photo.analysis,text:"known product"}}]},
     {...fixture,readings:[{...photo,analysis:{...photo.analysis,metadata:{...photo.analysis.metadata,frameCount:2}}}]},
+    {...fixture,readings:[{...photo,analysis:{...photo.analysis,metadata:{...photo.analysis.metadata,frameCount:null}}}]},
     {...fixture,readings:[{...photo,analysis:{...photo.analysis,metadata:{...photo.analysis.metadata,sizeBytes:999}}}]},
     {...fixture,roles:[{...role,role:"PROCUREMENT_DEMAND",decision:"READ_DEMAND"}]},
     {...fixture,issues:[...fixture.issues,"Graph timeout"]},
     {...fixture,roles:[{...role,sourceDocumentId:"another"}]}]) expect(passiveImageIntake(input)).toBeNull();
+ });
+});
+
+describe("current photo request with unsigned product identity",()=>{
+ const body="URGENT\nDear Sir's\nPlease urgently provide quotation with the best expedited delivery schedule by today for the following.\nThis is needed for ongoing outage.";
+ const suffix="\nThanks & Best Regards\nExample Team\nLogistics Department";
+ it("retains both requested-quantity and quantity-unseen cases without assigning them to a file",()=>{
+  for (const x of [body+suffix,body.replace("Sir's","Sir’s")+suffix,body+"\nQty: 20 Nos"+suffix]) {
+   expect(currentImageQuoteWithoutProductRows(x)).toBe(true);
+   const p=passiveImageIntake({...fixture,body:x});
+   expect(p?.kind).toBe("ATTACHMENT_NOT_READ");
+   expect(p).not.toHaveProperty("quantity");
+  }
+ });
+ it("does not mask an owned requirement, a second request, quote history, or unbound carrier substitution",()=>{
+  for(const x of [body+"\nM12 bolt 20 pcs"+suffix,body+suffix+"\nPlease also quote 5 seals.",body+"\nQty: 20 Nos\nQty: 3 ea"+suffix,
+    body.replace("delivery schedule","certified SS316 ball valve")+suffix]) expect(currentImageQuoteWithoutProductRows(x)).toBe(false);
  });
 });
