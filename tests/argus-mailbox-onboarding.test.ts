@@ -137,6 +137,24 @@ describe("Argus mailbox onboarding readiness", () => {
     expect(await getOnboardingReadiness()).toMatchObject({ splitEmail: { intakeReady: false }, canComplete: false });
   });
 
+  it("rejects different address aliases of the same Google account", async () => {
+    const rows = [gmailRow("SALES", "alias-a@example.test", [gmailRead, gmailSend]), gmailRow("PROCUREMENT", "alias-b@example.test", [gmailRead, gmailSend])];
+    for (const entry of rows) entry.configJson = JSON.stringify({ ...JSON.parse(entry.configJson), googleSubject: "one-verified-subject" });
+    mocks.mailboxes.mockResolvedValue(rows);
+    expect(await getOnboardingReadiness()).toMatchObject({ splitEmail: { distinctIdentities: false }, canComplete: false });
+  });
+
+  it.each([
+    ["same-tenant", "same-tenant", false],
+    ["same-tenant", undefined, false],
+    ["tenant-one", "tenant-two", true],
+  ])("checks mailbox role identity for Outlook aliases (%s/%s)", async (a, b, distinct) => {
+    const rows = [row("SALES", "alias-a@example.test"), row("PROCUREMENT", "alias-b@example.test")];
+    for (const [i, entry] of rows.entries()) entry.configJson = JSON.stringify({ ...JSON.parse(entry.configJson), graphUserId: "same-graph-account", tenantId: i === 0 ? a : b });
+    mocks.mailboxes.mockResolvedValue(rows);
+    expect(await getOnboardingReadiness()).toMatchObject({ splitEmail: { distinctIdentities: distinct }, canComplete: distinct });
+  });
+
   it("preserves the legacy or WhatsApp alternate path before split mode is configured", async () => {
     mocks.integration.mockResolvedValue({ key: "GMAIL", status: "CONNECTED" });
     expect(await getOnboardingReadiness()).toMatchObject({ splitEmail: null, canComplete: true });

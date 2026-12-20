@@ -782,7 +782,7 @@ export default async function SettingsPage({
       <section id="procurement" className="space-y-3">
         <h2 className="text-sm font-semibold text-ink">Procurement setup</h2>
         <p className="text-xs text-muted">
-          This section shows how the Orchestrator contacts suppliers and which procurement actions may run without a
+          This section shows the configured supplier mailbox and which procurement actions may run without a
           click. It reuses the company mailbox and the procurement automation policy.
         </p>
 
@@ -802,7 +802,7 @@ export default async function SettingsPage({
               <p>
                 <span className="text-muted">Sending status:</span>{" "}
                 <Badge tone={supplierSendingReady ? "ok" : "warn"}>
-                  {supplierSendingReady ? "Ready to send" : "Not ready to send"}
+                  {supplierSendingReady ? "Sending configured" : "Sending not configured"}
                 </Badge>
               </p>
             </div>
@@ -833,7 +833,7 @@ export default async function SettingsPage({
                 <Badge tone={supplierSendingReady ? "ok" : "warn"}>{supplierSendingReady ? "Done" : "Needed"}</Badge>
                 <span>
                   {supplierSendingReady
-                    ? "Supplier sending is ready. Each message still needs approval unless policy allows it."
+                    ? "This confirms setup only, not provider acceptance or delivery. Supplier messages still follow your approval policy."
                     : (splitMailboxes ? Boolean(procurement?.connected) : connectedMailbox === "Microsoft 365")
                       ? "Enable sending for the connected mailbox. Supplier messages can be prepared but not sent until then."
                       : "Connect a mailbox above before supplier email can be sent."}
