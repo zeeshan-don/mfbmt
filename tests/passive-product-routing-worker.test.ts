@@ -13,7 +13,7 @@ it("completes an intake read without owner work but keeps technical facts, opera
   const buyer="buyer-routing@example.invalid"; const now=new Date();
   await db.contact.create({data:{kind:"CUSTOMER",email:buyer}});
   await db.user.create({data:{email:"owner-routing@example.invalid",name:"Local observer",role:"OWNER",passwordHash:"fixture"}});
-  await db.sourcingPolicy.create({data:{organizationId:"org_mfbmt",pausedAt:now,outreachEnabled:false}});
+  await db.sourcingPolicy.create({data:{organizationId:"org_mfbmt",pausedAt:now,outreachEnabled:false,commercialWorkflow:"OWNER_APPROVAL"}});
   async function read(body:string,subject:string) {
     const externalMessageId=randomUUID();
     const {messageId}=await ingestInboundMessage({channel:"EMAIL",externalMessageId,from:buyer,subject:"Request for quotation "+subject,body});
@@ -61,6 +61,17 @@ it("completes an intake read without owner work but keeps technical facts, opera
   await updateManualItemFields({where:{id:sack.id},data:{quantity:122}});
   expect((await db.enquiry.findUniqueOrThrow({where:{id:multi.row.id}})).reviewReason).toBe("independent transport error");
   expect((await getOwnerWorkQueue({limit:80})).items.some(i=>i.kind==="CUSTOMER_QUOTATION"&&i.dealKey.includes(multi.row.id))).toBe(true);
+  // An existing paused/standing policy is not opt-in for the new disposition.
+  // The old narrow one-set receipt still suppresses its established notification.
+  await db.sourcingPolicy.updateMany({where:{organizationId:"org_mfbmt"},data:{commercialWorkflow:"LEGACY_STANDING"}});
+  const legacy=await read(["Please quote the following items.","Description","Quantity","Unit","Shellac Bottle","101","PCS","Jute Sack","66","Kg","Thanks"].join("\n"),"LEGACY");
+  expect(hasPassiveProductRouting(legacy.row)).toBe(false);
+  expect(legacy.notices.some(n=>n.type==="ENQUIRY_REVIEW")).toBe(true);
+  expect((await getOwnerWorkQueue({limit:80})).items.some(i=>i.kind==="ENQUIRY_REVIEW"&&i.dealKey.includes(legacy.row.id))).toBe(true);
+  const oldSet=await read("DEAR TEAM,\nPLEASE GIVE US BEST PRICE FOR FOLLOWING ITEMS ASAP\nSS316 Screw, 6 x 20mm, with M6 Nut and M6 Washer - 50,000 set\n\nThanks & Regards","LEGACY-SET");
+  expect(oldSet.row.items).toHaveLength(1);expect(oldSet.row.items[0]).toMatchObject({quantity:50000,unit:"set"});
+  expect(hasPassiveProductRouting(oldSet.row)).toBe(false);
+  expect(oldSet.notices.filter(n=>n.type==="ENQUIRY_REVIEW")).toEqual([]);
   expect((await db.sourcingPolicy.findFirstOrThrow()).pausedAt).toEqual(now);
  });
 },90000);

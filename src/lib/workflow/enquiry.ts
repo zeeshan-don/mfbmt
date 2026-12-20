@@ -1524,10 +1524,15 @@ export async function extractEnquiryById(
     confirmedBuyer:knownBodyCustomer,issues:packet.issues,items,
     noUnrelatedHold:!deadlineExpired && !unreadableFiles && !autoSourcingBlocked && !isTransientAiFailure && !governor.held,
   });
-  const quietConfirmedSet=unattendedMode && updateEnquiryStatus && requiresReview && quietSetReview && !sourceIncomplete &&
+  // A policy record alone does not opt legacy tenants into autonomous
+  // product routing. Keep the existing narrow quiet-set notification rule
+  // below independently; this disposition controls only owner surfaces.
+  const ownerProductAutomation = unattendedMode && updateEnquiryStatus && knownBodyCustomer &&
+    (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL";
+  const quietConfirmedSet=ownerProductAutomation && requiresReview && quietSetReview && !sourceIncomplete &&
     !extraction.aiError && !sourceHistoryHold && !sourceEmailFrom?.contradictory && sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND";
   const productRouting=quietConfirmedSet ? {version:1,enquiryId:enquiry.id,messageId:sourceMessage!.id,lineCount:1,status:"NEEDS_REVIEW"} : passiveProductRouting({
-    enquiryId:enquiry.id,messageId:sourceMessage?.id,autonomous:unattendedMode && updateEnquiryStatus,
+    enquiryId:enquiry.id,messageId:sourceMessage?.id,autonomous:ownerProductAutomation,
     knownBuyer:knownBodyCustomer,requiresReview,
     fullyRead:verifiedBody && flatBody.kind==="verified" && !flatBody.unresolvedContext && !hasAttachments &&
       sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" && enquiry.classification==="RFQ",
