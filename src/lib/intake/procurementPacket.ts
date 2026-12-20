@@ -413,7 +413,16 @@ function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: S
     missingFields: row.description.trim() ? [] : ["Product identity"],
     confidence: { description: row.description.trim() ? 0.98 : 0.2, quantity: row.quantity == null ? 0 : 0.96, unit: row.unit == null ? 0 : 0.96 },
   };
-  const options = { strictUnits: true, industrial: true };
+  // Only the exact indexed note from a proved current authored body is a
+  // source role. Never feed attachment/reference text or model-assigned notes
+  // into the bolt/nut/washer attribute normalizer.
+  const externalNotes = Object.entries(row.otherFields ?? {})
+    .filter(([header, cell]) => /^external\s+note$/i.test(header.trim()) && !!String(cell.value ?? "").trim());
+  const verifiedFastenerNote = verifiedAuthoredBodyDocumentId === row.sourceDocumentId && row.filename === "Email body" &&
+    !row.issues.length && externalNotes.length === 1
+    ? { sourceRef, text: String(externalNotes[0][1].value) }
+    : undefined;
+  const options = { strictUnits: true, industrial: true, verifiedFastenerNote };
   const [baseline] = finalizeItems([input], options);
   const linked = technicalEvidence(row, baseline, references, uniqueTags);
   const support = Object.fromEntries(linked.filter((entry) => entry.decision === "stated").map((entry) => [entry.field, entry.value]));
@@ -479,7 +488,11 @@ function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: S
     procurementEvidence: row, technicalEvidence: linked,
     technicalCandidates: rankTechnicalClauses(description, category, clauses),
     procurementIssues: [...new Set(procurementIssues)],
-    ...(review.length ? { rowReview: { flags: [...new Set(review)], reasons: [...new Set(review.map(issue=>conflictReasons.get(issue) ?? issue))], rowIndex: row.rowNumber, unsure: true } } : {}),
+    ...(review.length ? { rowReview: {
+      flags: [...new Set([...(normalized.rowReview?.flags ?? []), ...review])],
+      reasons: [...new Set([...(normalized.rowReview?.reasons ?? []), ...review.map(issue=>conflictReasons.get(issue) ?? issue)])],
+      rowIndex: row.rowNumber, unsure: true,
+    } } : {}),
   };
 }
 

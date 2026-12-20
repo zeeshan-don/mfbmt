@@ -27,6 +27,7 @@ import { fallbackVisionModel, selectVisionModel } from "./vision-model";
 import { transcribeImageRows, type VisionRow, type VisionTranscriptionResult } from "./visionTranscription";
 import { inferCategoryFromDescription, hasValveTypePrefix, ATTRIBUTE_LABELS, type AttributeKey } from "../catalog/categories";
 import { isFastenerCategory, parseFastenerSpec } from "../fasteners/spec";
+import { structuralBoltRoleValue, structuralBoltSourceRoles } from "../fasteners/structuralBoltRoles";
 import { quoteBlockingFields, quoteBlockingMessage } from "../fasteners/requirements";
 import { attachRowEvidence, sourceRowsFrom } from "./rowEvidence";
 import {
@@ -760,12 +761,27 @@ function categoryFor(item: ExtractedItem) {
  * schemas without changing MFBMT's existing generic category requirements or
  * its versioned fastener matcher.
  */
-export function finalizeItems(items: ExtractedItem[], options: { industrial?: boolean; strictUnits?: boolean } = {}): ItemDraft[] {
+export function finalizeItems(items: ExtractedItem[], options: {
+  industrial?: boolean;
+  strictUnits?: boolean;
+  verifiedFastenerNote?: { sourceRef: string; text: string };
+} = {}): ItemDraft[] {
   return items.map((item) => {
     const category = categoryFor(item);
-    const fastenerCategory = isFastenerCategory(category?.name) || isFastenerCategory(item.category);
+    const note = items.length === 1 && options.verifiedFastenerNote?.sourceRef === item.sourceRef
+      ? options.verifiedFastenerNote?.text ?? null
+      : null;
+    const boltRoles = structuralBoltSourceRoles(item.description, note);
+    const fastenerCategory = isFastenerCategory(category?.name) || isFastenerCategory(item.category) || !!boltRoles;
     const valveBody = explicitA351ValveBody(item.description);
-    const statedMaterial = valveBody?.material ?? (item.material?.trim() || extractAttributes(item.description).material);
+    const attributeText = boltRoles?.primaryText ?? item.description;
+    const attrs = extractAttributes(attributeText);
+    const statedMaterial = boltRoles
+      ? (boltRoles.material ?? (item.material ? structuralBoltRoleValue(item.material) : null) ?? structuralBoltRoleValue(attrs.material))
+      : valveBody?.material ?? (item.material?.trim() || attrs.material);
+    const grade = boltRoles
+      ? (boltRoles.grade ?? (boltRoles.otherSpecs.boltPropertyClass ? null : structuralBoltRoleValue(item.grade) ?? structuralBoltRoleValue(attrs.grade)))
+      : valveBody?.grade ?? item.grade ?? attrs.grade;
     const pressure = valvePoundPressureClass(item.description, item.unit);
     const material = fastenerCategory && /^(?:(?:hot[ -]*dip|electro)[ -]+)?galvani[sz]ed$/i.test(statedMaterial?.trim() ?? "")
       ? null
@@ -789,25 +805,25 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
       size: fastenerCategory
         ? (extractFastenerDimension(item.description) ?? item.size)
         : normalizeSize(item.size) ?? item.size ?? extractAttributes(item.description).size,
-      material: normalizeMaterial(material),
-      grade: normalizeGrade(valveBody?.grade ?? item.grade ?? extractAttributes(item.description).grade),
-      pressureRating: normalizePressure(pressure ?? item.pressureRating ?? extractAttributes(item.description).pressureRating),
-      schedule: normalizeSchedule(item.schedule ?? extractAttributes(item.description).schedule),
-      standard: (item.standard ?? extractAttributes(item.description).standard)?.toUpperCase() ?? null,
-      category: category?.name ?? item.category ?? "Other Industrial Supplies",
-      otherSpecs: item.otherSpecs ?? {},
+      material: boltRoles?.material ?? normalizeMaterial(material),
+      grade: normalizeGrade(grade),
+      pressureRating: normalizePressure(pressure ?? item.pressureRating ?? attrs.pressureRating),
+      schedule: normalizeSchedule(item.schedule ?? attrs.schedule),
+      standard: (boltRoles ? boltRoles.standard : item.standard ?? attrs.standard)?.toUpperCase() ?? null,
+      category: boltRoles ? "Industrial Fasteners" : category?.name ?? item.category ?? "Other Industrial Supplies",
+      otherSpecs: { ...item.otherSpecs, ...boltRoles?.otherSpecs },
       fastenerSpec: fastenerCategory
-        ? (item.fastenerSpec ??
+        ? ((!boltRoles ? item.fastenerSpec : null) ??
           parseFastenerSpec({
-            description: item.description,
-            size: extractFastenerDimension(item.description) ?? item.size,
+            description: attributeText,
+            size: extractFastenerDimension(attributeText) ?? item.size,
             material,
-            grade: item.grade,
-            standard: item.standard,
+            grade: boltRoles ? grade : item.grade,
+            standard: boltRoles ? boltRoles.standard : item.standard,
             rawText: item.description,
             // A vision model may shorten the description. The structured words
             // it recorded explicitly still carry the stated length and finish.
-            extraText: [
+            extraText: boltRoles ? null : [
               item.otherSpecs?.length,
               item.otherSpecs?.threadLength,
               item.otherSpecs?.finishWording,
@@ -821,6 +837,31 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
           }))
         : item.fastenerSpec,
     };
+
+    if (boltRoles && normalized.fastenerSpec) {
+      // The same scoped source roles govern the secondary matching record. In
+      // particular, a specification token cannot become a property class
+      // because a generic parser accepts it in an unrelated fastener context.
+      const spec = normalized.fastenerSpec;
+      const provenance = { ...spec.provenance };
+      if (!boltRoles.standard) delete provenance.standard;
+      else if (provenance.standard) provenance.standard = { ...provenance.standard, originalValue: boltRoles.otherSpecs.boltStandard };
+      if (boltRoles.otherSpecs.boltPropertyClass && !grade) delete provenance.propertyClass;
+      normalized.fastenerSpec = {
+        ...spec, material: boltRoles.material ?? spec.material, standard: boltRoles.standard,
+        propertyClass: boltRoles.otherSpecs.boltPropertyClass ? grade : spec.propertyClass,
+        provenance,
+      };
+      if (boltRoles.review) {
+        const flag = "structural_fastener_assembly_verification";
+        normalized.rowReview = {
+          ...item.rowReview,
+          flags: [...new Set([...(item.rowReview?.flags ?? []), flag])],
+          reasons: [...new Set([...(item.rowReview?.reasons ?? []), boltRoles.review])],
+          unsure: true,
+        };
+      }
+    }
 
     // A diameter may only be stated as "8 MM"; the validated fastener spec is
     // then the canonical value for the line's size field.
