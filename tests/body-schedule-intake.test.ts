@@ -12,6 +12,35 @@ async function accept(body:string,attachmentFetchIncomplete=false,bodyHtml?:stri
   return p.enquiryId!;
 }
 describe("body schedule through normal mail intake",()=>{
+  it("recovers the explicit units and order counts of a wrapped numbered schedule", async () => {
+    const body = [
+      "Please quote the following items.",
+      "Number Description Unit of Measure Quantity ExternalNote",
+      "1 M12 x 50 hex bolt DIN 933 A2-70 Each 23 ;Item Text: Retain zinc-free finish",
+      "confirm grade A2-70 on the certificate.",
+      "2 M8 flat washer DIN 125 Number 105 ;Item Text: Pack on supplier standard",
+      "complete packing slip for each shipment.",
+      "3 M10 flange nut DIN 6923 class 8 Set 5 ;Item Text: 20 pieces per set.",
+      "",
+      "Best regards,",
+      "Example sender",
+    ].join("\n");
+    const id = await accept(body);
+    expect(await extractEnquiryById(id)).toEqual({items:3,requiresReview:true});
+    const rows = await db.enquiryItem.findMany({where:{enquiryId:id,retiredAt:null},orderBy:{lineNo:"asc"}});
+    expect(rows.map(r=>[r.description,r.quantity,r.unit])).toEqual([
+      ["M12 x 50 hex bolt DIN 933 A2-70",23,"pcs"],
+      ["M8 flat washer DIN 125",105,"pcs"],
+      ["M10 flange nut DIN 6923 class 8",5,"set"],
+    ]);
+    expect(JSON.parse(rows[0].extractedJson ?? "{}").otherSpecs.source_external_note)
+      .toBe(";Item Text: Retain zinc-free finish\nconfirm grade A2-70 on the certificate.");
+    expect(JSON.parse((await db.enquiry.findUniqueOrThrow({where:{id}})).extractedJson ?? "{}").procurement.bodyVerification)
+      .toMatchObject({completeBody:false,spans:[{from:3,to:4},{from:5,to:6},{from:7,to:7}]});
+    expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:id}}})).toBe(0);
+    expect(await db.outboundMessage.count()).toBe(0);
+  });
+
   it("reads both records, including duplicate product names, without AI or owner edits",async()=>{
     const body="Please quote the following items.\nDescription\nQuantity\nUnit\nM12 x 50 hex bolt DIN 933 A2-70\n40\nPCS\nM12 x 50 hex bolt DIN 933 A2-70\n4\nPack\nThanks";
     const id=await accept(body);

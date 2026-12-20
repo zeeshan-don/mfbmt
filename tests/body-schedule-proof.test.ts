@@ -66,3 +66,29 @@ describe("additional source columns and unknown UOMs",()=>{
     expect(result.kind==="verified" && Boolean(result.unresolvedContext)).toBe(true);
   });
 });
+
+describe("wrapped indexed body schedules", () => {
+  const source = [
+    "Please quote the items below.",
+    "Number Description Unit of Measure Quantity ExternalNote",
+    "1 M12 x 50 hex bolt DIN 933 A2-70 Each 23 ;Item Text: retain bag label.",
+    "2 M8 nut DIN 934 Number 105 ;Item Text: 42 mm outer packing diameter.",
+    "Best regards,"
+  ].join("\n");
+  it("links an exact source unit and quantity with the preserved written note", () => {
+    expect(verifyBodySchedule(source)).toMatchObject({kind:"verified",table:{rows:[
+      {rowNumber:3,cells:["1","M12 x 50 hex bolt DIN 933 A2-70","Each","23",";Item Text: retain bag label."]},
+      {rowNumber:4,cells:["2","M8 nut DIN 934","Number","105",";Item Text: 42 mm outer packing diameter."]}
+    ]}});
+  });
+  it.each([
+    source.replace("2 M8 nut","3 M8 nut"),
+    source.replace("2 M8 nut","1 M8 nut"),
+    source.replace(" 105 ;Item Text:", " ;Item Text:"),
+    source.replace(" ;Item Text: 42 mm outer packing diameter.",""),
+    source.replace("Best regards,", "Best regards,\nPlease also quote 7 pcs."),
+    "Only for reference\n" + source.replace("Please quote the items below.","-----Original Message-----"),
+  ])("holds a lost/duplicate boundary or quoted/extra demand", (changed) => {
+    expect(verifyBodySchedule(changed)).toMatchObject({kind:"hold"});
+  });
+});

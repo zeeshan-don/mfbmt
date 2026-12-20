@@ -26,6 +26,8 @@ const product = (s:string) => s.length >= 2 && s.length <= 600 && /\p{L}/u.test(
  */
 export function verifyBodySchedule(body:string): Result {
   const entries:SourceLine[] = body.split(/\r?\n/).flatMap((s,i)=>s.trim() ? [{n:i+1,s:s.trim()}] : []);
+  const indexed = checkWrappedIndexedSchedule(body, entries);
+  if (indexed.kind !== "absent") return indexed;
   const h = entries.map(x=>lower(x.s));
   const layouts = h.flatMap((v,i) => descHeader.test(v) && qtyHeader.test(h[i+1]??"") && uomHeader.test(h[i+2]??"")
     ? [{i,count:3,kind:"separate" as const}]
@@ -183,4 +185,61 @@ function checkColumnSchedule(body:string):Result {
   const header=names.map((name,i)=>cols[i]==="desc"?"Description":cols[i]==="qty"?"Quantity":cols[i]==="unit"?"Unit":name);
   const table:ExtractedTable={id:"email-body:columns:1",source:"Email body",sheet:null,page:null,slide:null,units:[],confidence:"HIGH",header,rows};
   return {kind:"verified",table,spans,headersOriginal:names,...(partial?{unresolvedContext:partial}:{})};
+}
+
+
+// A plain-text mail conversion may preserve table columns on one physical line,
+// then wrap the explicit per-item note over several following lines. A complete
+// numbered run and the note marker make the split observable; without them do
+// not pick a number from a specification or a note.
+function checkWrappedIndexedSchedule(body: string, entries: readonly SourceLine[]): Result {
+  const header = /^(?:number|line(?: no\.?)?|no\.?)\s+(?:item\s+)?description\s+(?:unit of measure|uom)\s+(?:quantity|qty)\s+external\s*note$/i;
+  const candidates = entries.flatMap(({s}, i) => header.test(s) ? [i] : []);
+  if (!candidates.length) return {kind:"absent"};
+  const hold = (reason: string): Result => ({kind:"hold",reason});
+  const at = candidates[0];
+  if (candidates.length !== 1 || history.test(body) || body.length > 20_000 || entries.length > 1500) {
+    return hold("The numbered body schedule is quoted, repeated, or incomplete.");
+  }
+  const intro = entries.slice(0,at).map(row => row.s).join("\n");
+  if (!request.test(intro) || extra.test(intro) || /\b\d[\d.,]*\s+(?:pcs?|each|sets?|packs?|units?|kg)\b/i.test(intro)) {
+    return hold("The current request or its scope outside the numbered table is unclear.");
+  }
+  const rowStart = /^([1-9]\d{0,2})\s+(.+?)\s+([a-z][a-z.]{0,14})\s+([\d,.]+)\s+(;\s*item\s+(?:text|note)\s*:\s*.*)$/i;
+  const rows: ExtractedTable["rows"] = [];
+  const spans: Array<{from:number;to:number}> = [];
+  let n = at + 1;
+  for (; n < entries.length && !footer.test(entries[n].s); ) {
+    const first = entries[n], match = rowStart.exec(first.s);
+    if (!match || Number(match[1]) !== rows.length + 1 || !product(match[2]) ||
+        !qtyText.test(match[4]) || procurementQuantity(match[4]).quantity == null) {
+      return hold("A numbered row lost its description, written unit, quantity, or item-note marker.");
+    }
+    const [ , label, description, unit, quantity, firstNote] = match;
+    const note = [firstNote];
+    let last = first.n;
+    n += 1;
+    while (n < entries.length && !rowStart.test(entries[n].s) && !footer.test(entries[n].s)) {
+      const next = entries[n];
+      if (new RegExp(`^${rows.length + 2}\\s`).test(next.s) || /;\s*item\s+(?:text|note)\s*:/i.test(next.s) ||
+          extra.test(next.s) || next.n !== last + 1 || note.length >= 30) {
+        return hold("An item note could not be separated from another possible request row.");
+      }
+      note.push(next.s);
+      last = next.n;
+      n += 1;
+    }
+    // Keep note wording as a separate source cell so dimensions and quantities
+    // in it never overwrite the ordered unit/count or a neighbor's attributes.
+    rows.push({rowNumber:first.n,cells:[label,description,unit,quantity,note.join("\n")]});
+    spans.push({from:first.n,to:last});
+  }
+  const tail = entries.slice(n).slice(1);
+  if (!rows.length || tail.some(({s}) => rowStart.test(s) || extra.test(s) || /\b\d[\d.,]*\s+(?:pcs?|each|sets?|packs?|units?|kg)\b/i.test(s))) {
+    return hold("Text after the numbered schedule may contain another request.");
+  }
+  const headers = ["Number","Description","Unit","Quantity","External note"];
+  return {kind:"verified",headersOriginal:entries[at].s.split(/\s+(?=Description\b|Unit of Measure\b|UOM\b|Quantity\b|Qty\b|External\s*Note\b)/i),spans,
+    unresolvedContext:"The numbered rows are verified. Their external item notes remain separate and may contain sourcing requirements.",
+    table:{id:"email-body:indexed-wrapped:1",source:"Email body",sheet:null,page:null,slide:null,units:[],confidence:"HIGH",header:headers,rows}};
 }

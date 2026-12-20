@@ -4,7 +4,7 @@ import { normalizeUnit } from "./normalize";
 export function procurementUnit(raw: string | null | undefined): string | null {
   if (!raw?.trim() || /^qty\.?$/i.test(raw.trim())) return null;
   const value = raw.trim().toLowerCase().replace(/[²³]/g, (exponent) => exponent === "²" ? "2" : "3");
-  const unit = /^(?:tons?|tonnes?|metric tons?)$/.test(value) ? "t" : normalizeUnit(value);
+  const unit = /^(?:tons?|tonnes?|metric tons?)$/.test(value) ? "t" : value === "number" ? "pcs" : normalizeUnit(value);
   return /^[a-z0-9 .]+$/.test(value) && isKnownUnit(unit) ? unit : null;
 }
 
