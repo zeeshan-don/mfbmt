@@ -19,6 +19,7 @@ import {
   verifyBatchNegotiationDispatch,
 } from "../src/lib/unattended/batchNegotiation";
 import { getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
+import { nativeSupplierOfferOwnerTaskExclusions } from "../src/lib/workflow/nativeSupplierOfferOwnerTask";
 
 const initial = new Date("2026-12-21T06:00:00Z");
 const atMinute = (minute: number) => new Date(initial.getTime() + minute * 60_000);
@@ -191,6 +192,16 @@ describe("grouped negotiations with separate inboxes", () => {
       const current = await db.sourcingOfferVersion.findMany({ where: { batchId: batch.id, status: "VALID" } });
       expect(current).toHaveLength(2);
       expect(current.every((offer) => Number(offer.unitPrice) === 94)).toBe(true);
+      const mirrors = await db.supplierOffer.findMany({where:{ sourcingOfferVersionId:{in:current.map(o => o.id)} }});
+      expect(mirrors).toHaveLength(2);
+      expect(await nativeSupplierOfferOwnerTaskExclusions(organizationId, mirrors.map(o=>o.id)))
+        .toEqual(new Set(mirrors.map(o=>o.id)));
+      expect(await nativeSupplierOfferOwnerTaskExclusions("org_mfbmt", mirrors.map(o=>o.id))).toEqual(new Set());
+      expect(mirrors.every(o => o.verificationStatus === "UNVERIFIED")).toBe(true);
+      await db.supplierOffer.update({ where:{ id:mirrors[0].id }, data:{ unitPrice:93 }});
+      expect(await nativeSupplierOfferOwnerTaskExclusions(organizationId, mirrors.map(o=>o.id)))
+        .toEqual(new Set([mirrors[1].id]));
+      await db.supplierOffer.update({ where:{ id:mirrors[0].id }, data:{ unitPrice:94 }});
       expect((await companyEnquirySettlementReadiness(enquiryIds[0], policy)).ready).toBe(true);
       expect((await companyEnquirySettlementReadiness(enquiryIds[1], policy)).ready).toBe(true);
       const pending = await db.enquiryItem.findFirstOrThrow({ where: { enquiryId: enquiryIds[1] } });
@@ -340,4 +351,115 @@ describe("grouped negotiations with separate inboxes", () => {
       expect(policyRow.organizationId).toBe(organizationId);
     });
   }, 120_000);
+});
+
+describe("independent company comparison", () => {
+  it("prepares only the exact, independently priced line when another requested line is unresolved", async () => {
+    resetRecordedTransportMessages();
+    setSourcingClock(initial);
+    const nonce = randomUUID().slice(0, 8);
+    const { id: organizationId } = await rawDb.organization.create({
+      data: { slug: "partial-comparison-" + nonce, name: "Partial comparison fixture", country: "AE", defaultCurrency: "AED" },
+    });
+    try {
+      await runWithTenant({ organizationId, source: "test" }, async () => {
+        await db.sourcingPolicy.create({ data: {
+          organizationId, sourcingMode: "COMPANY_ROUNDS", commercialWorkflow: "OWNER_APPROVAL",
+          outreachEnabled: true, negotiationEnabled: false, maxOrderValueAed: 800,
+        } });
+        const policy = (await getSourcingPolicy())!;
+        const supplier = await db.supplier.create({ data: {
+          name: "Fixture supplier", email: "supplier-" + nonce + "@example.test", status: "ACTIVE",
+        } });
+        const address = "procurement-" + nonce + "@example.test";
+        for (const [role, mailbox] of [["SALES", "sales-" + nonce + "@example.test"], ["PROCUREMENT", address]] as const) {
+          await saveMailboxConnection({ role, address: mailbox, provider: "GMAIL", status: "CONNECTED",
+            config: { sendingEnabled: true, grantedScopes: ["gmail.readonly", "gmail.send"] },
+            secrets: { ACCESS_TOKEN: "fake", EXPIRES_AT: String(Date.now() + 600_000) } });
+        }
+        const enquiry = await db.enquiry.create({ data: {
+          organizationId, publicRef: "INDEPENDENT-" + nonce, channel: "EMAIL", rawText: "Quote both requested items.", status: "READY",
+        } });
+        const description = "SS316 Ball Valve 1 inch PN16 Flanged";
+        const exact = await db.enquiryItem.create({ data: {
+          enquiryId: enquiry.id, description, lineNo: 1, category: "Valves", material: "SS316",
+          size: "1 inch", pressureRating: "PN16", unit: "pcs", quantity: 4, reviewStatus: "PENDING", sourceRef: "Email body line 1",
+          extractedJson: '{"rowReview":{"flags":[]}}', quantityToSource: 4, stockIsStale: false,
+        } });
+        const conflict = await db.enquiryItem.create({ data: {
+          enquiryId: enquiry.id, description: "M39 bolts: 200 mm and 240 mm overall", lineNo: 2, unit: "pcs", quantity: 20,
+          reviewStatus: "NEEDS_CLARIFICATION", missingFields: '["length"]', sourceRef: "Email body line 2",
+        } });
+        const token = nonce + "FIXTURE";
+        const canonicalKey = "valve-ss316-pn16-1in-flanged";
+        const batch = await db.sourcingBatch.create({ data: {
+          organizationId, supplierId: supplier.id, supplierName: supplier.name, supplierEmail: supplier.email!,
+          correlationToken: token, operationKey: "independent-" + nonce, sentAt: initial, status: "SENT", lineCount: 1,
+        } });
+        const line = await db.sourcingBatchLine.create({ data: {
+          organizationId, batchId: batch.id, lineNo: 1, lineRef: "L1", canonicalKey, description, quantity: 4, unit: "pcs",
+        } });
+        const demand = await db.sourcingDemand.create({ data: {
+          organizationId, enquiryId: enquiry.id, enquiryItemId: exact.id, description, canonicalKey,
+          quantity: 4, toSource: 4, status: "BATCHED",
+        } });
+        const allocation = await db.sourcingBatchLineAllocation.create({ data: {
+          organizationId, batchLineId: line.id, demandId: demand.id, enquiryId: enquiry.id, enquiryItemId: exact.id, quantity: 4,
+        } });
+        setSourcingClock(atMinute(2));
+        const reply = {
+          externalMessageId: "current-" + nonce, internetMessageId: "<current-" + nonce + "@example.test>",
+          provider: "GMAIL" as const, from: supplier.email!, subject: "Re: [ARGUS-RFQ:" + token + "]",
+          body: "Line 1 | SKU L1 | " + description + " | Quoted quantity: 4 pcs | AED 94.00 per pc delivered | available 8 pcs | lead time: 2 days | valid until 2026-12-31",
+          receivedAt: atMinute(1), mailboxRole: "PROCUREMENT" as const, mailboxAddress: address,
+        };
+        expect(await ingestUnattendedSupplierReply(reply)).toMatchObject({ status:"MATCHED", quotedLines:1 });
+        const outcome = await companyEnquirySettlementReadiness(enquiry.id, policy);
+        expect(outcome).toMatchObject({ready:false, independentComparisons:[{
+          enquiryItemId: exact.id, lineNo: 1, requestedQuantity: 4, unit: "pcs", deliveredTotalAed: 376,
+        }]});
+        if (outcome.ready || !outcome.independentComparisons) throw new Error("Expected one independent comparison");
+        const [{ offerVersionId, sourceReplyId }] = outcome.independentComparisons;
+        expect(await companyEnquirySettlementReadiness(enquiry.id, policy)).toEqual(outcome);
+        const parsedReply = await db.supplierEmailReply.findUniqueOrThrow({where:{id:sourceReplyId}});
+        const parsed = JSON.parse(parsedReply.extractedJson ?? "{}");
+        const exactMirror = await db.supplierOffer.findFirstOrThrow({where:{sourcingOfferVersionId:offerVersionId}});
+        expect(await nativeSupplierOfferOwnerTaskExclusions(organizationId, [exactMirror.id])).toEqual(new Set([exactMirror.id]));
+        for (const change of [{description:null}, {notes:"Options only: subject to confirmation"}]) {
+          const altered = { ...parsed, rows: parsed.rows.map((r: object) => ({...r, ...change})) };
+          await db.supplierEmailReply.update({where:{id:sourceReplyId},data:{extractedJson:JSON.stringify(altered)}});
+          expect(await companyEnquirySettlementReadiness(enquiry.id, policy)).not.toHaveProperty("independentComparisons");
+          expect(await nativeSupplierOfferOwnerTaskExclusions(organizationId, [exactMirror.id])).toEqual(new Set());
+        }
+        await db.supplierEmailReply.update({where:{id:sourceReplyId},data:{extractedJson:parsedReply.extractedJson}});
+        const nativeReply = await db.sourcingMessage.findFirstOrThrow({where:{batchId:batch.id,kind:"REPLY"}});
+        await db.sourcingMessage.update({where:{id:nativeReply.id},data:{body:nativeReply.body + " ".repeat(1300) + " | Options only"}});
+        expect(await companyEnquirySettlementReadiness(enquiry.id, policy)).not.toHaveProperty("independentComparisons");
+        expect(await nativeSupplierOfferOwnerTaskExclusions(organizationId, [exactMirror.id])).toEqual(new Set());
+        await db.sourcingMessage.update({where:{id:nativeReply.id},data:{body:nativeReply.body}});
+        expect(await companyEnquirySettlementReadiness(enquiry.id, { ...policy, maxOrderValueAed: 300 }))
+          .not.toHaveProperty("independentComparisons");
+        expect(await companyEnquirySettlementReadiness(enquiry.id, { ...policy, pausedAt: atMinute(2) }))
+          .not.toHaveProperty("independentComparisons");
+        // Non-comparable alternatives must not rank even if marked eligible upstream.
+        await db.sourcingOfferVersion.update({ where:{id:offerVersionId}, data:{matchStatus:"POSSIBLE"} });
+        expect(await companyEnquirySettlementReadiness(enquiry.id, policy)).not.toHaveProperty("independentComparisons");
+        await db.sourcingOfferVersion.update({ where:{id:offerVersionId}, data:{matchStatus:"EXACT"} });
+        // The supplier's quantity available does not authorize pricing a changed allocation.
+        await db.sourcingBatchLineAllocation.update({ where:{id:allocation.id}, data:{quantity:5} });
+        expect(await companyEnquirySettlementReadiness(enquiry.id, policy)).not.toHaveProperty("independentComparisons");
+        await db.sourcingBatchLineAllocation.update({ where:{id:allocation.id}, data:{quantity:4} });
+        await db.supplierEmailReply.update({ where:{id:sourceReplyId}, data:{mailboxAddress:"wrong@example.test"} });
+        expect(await companyEnquirySettlementReadiness(enquiry.id, policy)).not.toHaveProperty("independentComparisons");
+        expect(await db.enquiryItem.findUnique({where:{id:conflict.id}})).toMatchObject({ reviewStatus:"NEEDS_CLARIFICATION", quantity:20 });
+        expect(await db.sourcingAllocationPlan.count()).toBe(0);
+        expect(await db.customerQuotation.count()).toBe(0);
+        expect(await db.purchaseOrder.count()).toBe(0);
+        expect(await db.approval.count()).toBe(0);
+        expect(getRecordedTransportMessages()).toHaveLength(0);
+      });
+    } finally {
+      setSourcingClock(null);
+    }
+  });
 });

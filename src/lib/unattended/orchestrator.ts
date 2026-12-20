@@ -30,7 +30,7 @@ import { mailboxRoleForOutboundKind, mailboxSenderForRole } from "../email/mailb
 import { runCompanySourcingTick } from "./rounds";
 import { sweepCompanyRfqDispatch, type CompanyDispatchSweep } from "./companyDispatchRecovery";
 import { companyRfqAcceptedHold, companyRfqInFlightHold } from "./companyRfqLineFence";
-import { companyEnquirySettlementReadiness, processCompanyNegotiationsForEnquiry } from "./batchNegotiation";
+import { companyEnquirySettlementReadiness, processCompanyNegotiationsForEnquiry, type IndependentLineComparison } from "./batchNegotiation";
 
 // The model picks presentation only. Procurement facts and recipients never enter
 // its prompt. This latency-bounded preflight is deliberately outside the
@@ -124,6 +124,8 @@ export type UnattendedRunSummary = {
   };
   purchaseOrders?: Array<{ id: string; poNumber: string; supplierName: string; status: string; messageStatus: string | null }>;
   acceptanceReviewsProcessed: Array<{ reviewId: string; ok: boolean; reason?: string; salesOrderId?: string }>;
+  /** Internal read-only comparisons; not allocations, customer prices or approvals. */
+  independentComparisons?: IndependentLineComparison[];
   blockedReason?: string;
 };
 
@@ -405,6 +407,7 @@ export async function runUnattendedForEnquiry(
         await advanceCompanyAllocationAndQuote({ enquiryId, actorId, actorLabel, policy, autoRelease: options.autoRelease, summary });
       } else {
         summary.blockedReason = readiness.reason;
+        if (readiness.independentComparisons?.length) summary.independentComparisons = readiness.independentComparisons;
       }
     } else {
       summary.blockedReason = "Sourcing automation is paused.";
