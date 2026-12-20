@@ -45,12 +45,12 @@ function uncredited(i:Inventory,b:RequestedOptions,now:Date){
     i.matchedProductId===null&&i.stockMatchStatus===null&&!i.stockIsStale&&Boolean(i.inventoryCheckedAt&&
       Number.isFinite(i.inventoryCheckedAt.getTime())&&i.inventoryCheckedAt<=now&&!isStockStale(i.inventoryCheckedAt,now));
 }
-const vendorSelect={id:true,name:true,domain:true,website:true,email:true,notes:true,contacts:{select:{email:true},orderBy:[{isPrimary:"desc" as const},{id:"asc" as const}]}} as const;
+const vendorSelect={id:true,name:true,domain:true,website:true,email:true,notes:true} as const;
 async function currentVendors(c:Client,organizationId:string,addresses:readonly string[]):Promise<Vendor[]> {
   if(!addresses.length)return [];
   return c.supplier.findMany({where:{organizationId,status:"ACTIVE",identityStatus:"VERIFIED",isDemo:false,doNotContact:false,bouncedAt:null,
     OR:[{email:{in:[...addresses],mode:"insensitive"}},{contacts:{some:{organizationId,email:{in:[...addresses],mode:"insensitive"}}}}]},
-    select:{...vendorSelect,contacts:{...vendorSelect.contacts,where:{organizationId}}},orderBy:{id:"asc"},take:30});
+    select:{...vendorSelect,contacts:{select:{email:true},where:{organizationId},orderBy:[{isPrimary:"desc"},{id:"asc"}]}},orderBy:{id:"asc"},take:30});
 }
 type Scope={organizationId:string;enquiryId:string;lineId:string;policy:Policy;excluded:ReadonlySet<string>;now:Date};
 export async function readSourceOptionForDiscovery(c:Client,i:Scope){
@@ -142,6 +142,7 @@ export async function collectSourceOptionsObservations(input:Input):Promise<numb
     // Serialize the evidence ledger for this tenant+row. Recheck policy and
     // source after discovery; changes in pause, stock, exclusions, or source
     // invalidate this run before anything is written.
+    await tx.$queryRaw`SELECT id FROM "SourcingPolicy" WHERE "organizationId"=${input.organizationId} FOR SHARE`;
     await tx.$queryRaw`SELECT id FROM "EnquiryItem" WHERE id=${input.lineId} AND "enquiryId"=${input.enquiryId}
       AND "organizationId"=${input.organizationId} FOR UPDATE`;
     const policy=await tx.sourcingPolicy.findFirst({where:{organizationId:input.organizationId}});
