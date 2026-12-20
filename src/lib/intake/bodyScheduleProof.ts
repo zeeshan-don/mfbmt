@@ -1,4 +1,5 @@
 import { singleStockRow } from "./singleStockRow";
+import {requisitionGrid} from "./requisitionGrid";
 import type { ExtractedTable } from "./documents-core";
 import { procurementQuantity, procurementUnit } from "../catalog/procurementUnits";
 
@@ -26,6 +27,7 @@ const product = (s:string) => s.length >= 2 && s.length <= 600 && /\p{L}/u.test(
  * part numbers or prices. No inference of units, quantities or missing cells.
  */
 export function verifyBodySchedule(body:string): Result {
+  const req = requisitionGrid(body); if (req.kind !== "absent") return req;
   const entries:SourceLine[] = body.split(/\r?\n/).flatMap((s,i)=>s.trim() ? [{n:i+1,s:s.trim()}] : []);
   const bundle = checkExplicitSetSchedule(body, entries);
   if (bundle.kind !== "absent") return bundle;

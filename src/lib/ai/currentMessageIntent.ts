@@ -63,7 +63,7 @@ export function decisiveCurrentIntent(
 ): ClassificationResult | null {
   const { body, subject } = scope;
   const subjectRequest = /^\s*(?:rfq\b|request\s+for\s+(?:a\s+)?(?:quotation|quote|pricing)\b|quotation\s+request\b)/i.test(subject);
-  const asks = requestQuote.test(body) || expeditedQuote.test(body) || solicitedOffer.test(body) || body.split(/\r?\n/).some(stockAndPriceRequest);
+  const asks = requestQuote.test(body) || expeditedQuote.test(body) || solicitedOffer.test(body) || body.split(/\r?\n/).some(stockAndPriceRequest) || /\bwe would (?:greatly )?appreciate (?:it )?if you could (?:please )?(?:provide|submit|send) (?:us )?your (?:most )?(?:competitive |best )?(?:quotation|quote)\b/i.test(body);
   const need = bodyDemand.test(body) && input.hasAttachments;
   const other = referenceOnly.test(body);
   const offer = ownOffer.test(body);
