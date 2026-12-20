@@ -77,3 +77,53 @@ describe("Outlook separator and authored enquiry boundary", () => {
     expect(routed.isQuotationRequest).toBe(false);
   });
 });
+
+
+const signedCard = [
+  "[cid:9d82f5-local-signature]",
+  "Avery Jordan",
+  "Senior Procurement Officer",
+  "Operations",
+  "M +1 202 555 0123<tel:+1%20202%20555%200123>",
+  "T +1 202 555 0184<tel:+1%20202%20555%200184>",
+  "E avery.jordan@buyer.example<mailto:avery.jordan@buyer.example>",
+  "A PO Box 89, Sample City, Exampleland",
+  "buyer.example<https://buyer.example/> [cid:unlinked-icon] [cid:net-icon] <https://www.linkedin.com/company/sample/>",
+].join("\n");
+
+describe("bounded signed reminders", () => {
+  it("routes a complete contact footer only as a reminder without removing current text", () => {
+    const { authored, routed } = asInbound("Kind reminder\n\n" + signedCard + "\n" + outlookHistory);
+    expect(authored.body).toContain(signedCard);
+    expect(authored.body).not.toContain("old pipe clamps");
+    expect(routed).toMatchObject({ classification: "FOLLOW_UP", isQuotationRequest: false });
+  });
+
+  it("retains an authored new request after the footer", () => {
+    const { authored, routed } = asInbound("Kind reminder\n\n" + signedCard +
+      "\nPlease quote for 3 new washers.\n" + outlookHistory);
+    expect(authored.body).toContain("Please quote for 3 new washers.");
+    expect(routed.classification).toBe("RFQ");
+  });
+
+  it.each([
+    "[cid:harmless-photo]",
+    signedCard.replace("Operations", "Change the dimensions before sourcing"),
+    signedCard + "\nPlease verify the supplier is authorized",
+    signedCard.replace("mailto:avery.jordan@", "mailto:someone-else@"),
+    signedCard.replace("0123>", "0128>"),
+    signedCard.replace("Avery Jordan", "Need Washers"),
+    signedCard.replace("https://www.linkedin.com/company/sample/", "https://unrelated.example/item-request"),
+  ])("does not assume an incomplete or mixed tail is only a signature", tail => {
+    const { authored, routed } = asInbound("Kind reminder\n\n" + tail + "\n" + outlookHistory);
+    expect(authored.body).toContain(tail);
+    expect(routed.classification).not.toBe("FOLLOW_UP");
+  });
+
+  it("does not use this signature exception with an actual unresolved attachment", () => {
+    const { authored } = asInbound("Kind reminder\n\n" + signedCard + "\n" + outlookHistory);
+    const routed = ruleClassify({ text: authored.body, subject: "Re: Prior requisition", channel: "EMAIL",
+      hasAttachments: true, allowAi: false, sourceHasQuotedHistory: true });
+    expect(routed.classification).not.toBe("FOLLOW_UP");
+  });
+});

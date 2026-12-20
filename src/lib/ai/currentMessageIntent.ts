@@ -1,3 +1,4 @@
+import { isSignedReminderOnly } from "./reminderSignature";
 import { stockAndPriceRequest } from "../intake/singleStockRow";
 import type { ClassificationResult } from "../validation/extraction";
 
@@ -110,7 +111,8 @@ export function decisiveCurrentIntent(
   if (other && !asks) return make("BUSINESS_OTHER", "The current sender supplies material for reference, not a new quotation request.");
   if (!asks && !need && acceptsCounterpartOffer.test(body))
     return make("FOLLOW_UP", "The current sender accepts previously discussed pricing, not a new quotation request.");
-  if (!asks && !need && onlyRemindsAboutExistingRequest(body, scope.hasHistory))
+  if (!asks && !need && (onlyRemindsAboutExistingRequest(body, scope.hasHistory) ||
+      (!input.hasAttachments && scope.hasHistory && isSignedReminderOnly(body))))
     return make("FOLLOW_UP", "The current sender is reminding the recipient about an existing request in the conversation.");
 
   if (delivery && !asks) return make("FOLLOW_UP", "The current sender asks about delivery or fulfillment, not a new quotation.");
