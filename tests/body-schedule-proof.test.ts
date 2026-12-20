@@ -125,3 +125,36 @@ describe("other complete authored body formats", () => {
     expect(verifyBodySchedule(source)).toMatchObject({kind:"hold"});
   });
 });
+
+describe("a mailer wrap within an anchored additional-details cell", () => {
+  const header=["Please quote these items.","PR","Code","Details","Additional details","Qty","Unit","Plant"];
+  const before=["581002","68321","Bench clamp","Use base plate C41","5","PC","9020"];
+  const firstNote="Machined shell with bearing seat and a replaceable outer sleeve,";
+  const secondNote="Retain key 7 mm and package label.";
+  const current=["581005","68388","Guide bush",firstNote,secondNote,"6","XUQ","9020"];
+  const after=["581030","68420","Table liner","","14","EA","9020"];
+  const source=[...header,...before,...current,...after,"","Thanks,"].join("\r\n");
+  it("repairs exactly one local wrap without moving neighboring cells, changing a unit or inventing the blank note",()=>{
+    const p=verifyBodySchedule(source);
+    expect(p).toMatchObject({kind:"verified",spans:[{from:9,to:15},{from:16,to:23},{from:24,to:30}]});
+    if(p.kind!=="verified") throw new Error("Expected the whole table to be mapped");
+    expect(p.unresolvedContext).toBeUndefined();
+    expect(p.table.rows.map(r=>r.cells)).toEqual([
+      before, [...current.slice(0,3),firstNote+" "+secondNote,...current.slice(5)], after,
+    ]);
+  });
+  it.each([
+    source.replace(firstNote,firstNote.slice(0,-1)),
+    source.replace(secondNote,"105"),
+    source.replace(secondNote,"Also quote 7 pcs."),
+    source.replace("Guide bush","Enlarged interference-fit guide bush for the overhung spindle head"),
+    source.replace("581030\r\n68420","581005\r\n68388"),
+    source.replace("581030\r\n68420","581030\r\n"),
+    source.replace("14\r\nEA","14\r\n"),
+    source.replace("Table liner\r\n\r\n14","Table liner\r\n14"),
+    source.replace("Thanks,","Further unscoped demand"),
+    source.replace("Thanks,","Thanks,\r\n19 PC"),
+  ])("holds a misplaced, missing or uncertain cell rather than certifying the table", input=>{
+    expect(verifyBodySchedule(input)).toMatchObject({kind:"hold"});
+  });
+});

@@ -170,27 +170,64 @@ function checkColumnSchedule(body:string):Result {
   const firstRole=cols[0];if(firstRole!=="id"&&firstRole!=="part")return held("The row identity column could not be verified.");
   const rows:ExtractedTable["rows"]=[],spans:Array<{from:number;to:number}>=[];
   const identity=(s:string)=>/^[a-z0-9][a-z0-9._/-]{0,64}$/i.test(s)&&/\d/.test(s);
-  let k=at+cols.length*stride,partial:string|null=null;
+  const validCell=(tag:Col,c:string)=>
+    !(c.length>1500 || tag==="desc"&&!product(c) ||
+      tag==="qty"&&(!qtyText.test(c)||qtyText.exec(c)?.[2]||procurementQuantity(c).quantity==null) ||
+      tag==="unit"&&!procurementUnit(c)&&!/^[a-z]{1,10}$/i.test(c) ||
+      (tag==="id"||tag==="part")&&!identity(c) || tag==="price"&&c!==""&&!/^[\d .,]+$/.test(c));
+  const canRecoverWrap=stride===1 && cols.join(",")==="id,part,desc,note,qty,unit,site";
+  let k=at+cols.length*stride,partial:string|null=null,recoveredWrap=false;
   while(k<lines.length && lines[k]?.trim()){
     // A footer starts only on a clean record boundary, never inside a record.
     if(footer.test(lines[k].trim())) break;
     if(!identity(lines[k].trim())) { if(!rows.length)return held("The first original source row was not identifiable.");partial="Unclassified text follows the source table.";break;}
-    const cells:string[]=[];
-    for(let n=0;n<cols.length;n++){
-      const index=k+n*stride, c=lines[index]?.trim()??"",tag=cols[n];
-      if(index>=lines.length || c.length>1500 || stride===2&&index>k&&lines[index-1].trim())return held("The source table lost a cell boundary.");
-      if(tag==="desc"&&!product(c)||tag==="qty"&&(!qtyText.test(c)||qtyText.exec(c)?.[2]||procurementQuantity(c).quantity==null)||
-        tag==="unit"&&!procurementUnit(c)&&!/^[a-z]{1,10}$/i.test(c)||(tag==="id"||tag==="part")&&!identity(c)||tag==="price"&&c!==""&&!/^[\d .,]+$/.test(c))return held("A product, quantity, unit or identifier is missing or shifted.");
-      cells.push(c);
+    const fixed=cols.map((_,i)=>lines[k+i*stride]?.trim()??"");
+    const fixedValid=cols.every((tag,i)=>{
+      const index=k+i*stride;
+      return index<lines.length && !(stride===2&&index>k&&lines[index-1].trim()) && validCell(tag,fixed[i]);
+    });
+    let cells=fixedValid?fixed:null;
+    let consumed=cols.length*stride;
+    // A one-cell-per-line mailer can wrap a longer, comma-delimited
+    // specification. Only recover this anchored seven-column layout; do
+    // not infer an omitted empty cell or guess where arbitrary text belongs.
+    if (!cells && canRecoverWrap) {
+      const [id,part,desc,note,line2,qty,unit,site] = lines.slice(k,k+8).map(s=>s.trim());
+      const word = note?.match(/^\S+/)?.[0];
+      const next = lines[k+8]?.trim();
+      const atEnd = lines.slice(k+8).every(s=>!s.trim());
+      const nextIsFooter = footer.test(lines.slice(k+8).find(s=>s.trim())?.trim()??"");
+      const nextIsRow = Boolean(next && identity(next) && identity(lines[k+9]?.trim()??"") &&
+        product(lines[k+10]?.trim()??""));
+      if (site && identity(site) && validCell("id",id) && validCell("part",part) && product(desc) &&
+          product(note) && note.endsWith(",") && !/[,;:/-]$/.test(desc) && word &&
+          // The first specification line demonstrates that the description
+          // plus the next word would have fit. An apparent description wrap
+          // cannot be moved into the separate details cell.
+          desc.length+1+word.length<=note.length &&
+          product(line2) && /^[\p{L}\d]/u.test(line2) &&
+          validCell("qty",qty) && validCell("unit",unit) &&
+          (atEnd || nextIsFooter || nextIsRow)) {
+        cells=[id,part,desc,note+" "+line2,qty,unit,site];
+        consumed=8;
+        recoveredWrap=true;
+      }
     }
+    if(!cells)return held("A product, quantity, unit or identifier is missing or shifted.");
     const lastNonempty=cells.reduce((end,c,i)=>c?i:end,0);
-    rows.push({rowNumber:k+1,cells});spans.push({from:k+1,to:k+lastNonempty*stride+1});
-    k+=cols.length*stride;
+    rows.push({rowNumber:k+1,cells});spans.push({from:k+1,to:k+lastNonempty*stride+(consumed-cols.length*stride)+1});
+    k+=consumed;
     if(stride===2 && k<=lines.length&&lines[k-1]?.trim())return held("The spacing between source rows changed.");
   }
   if(!rows.length)return held("No complete source rows were found.");
   const tail=lines.slice(k).map(s=>s.trim()).filter(Boolean);
   if(tail.length && (!footer.test(tail[0]) || tail.some(s=>qtyText.test(s)||/\d+\s*(?:pcs?|pieces?|kg|sets?)\b/i.test(s) || qtyHeader.test(lower(s)))))partial="Text outside the extracted table still needs reconciliation.";
+  // A recovered wrap can be trusted only when every source row reconciles
+  // and the independent requisition/item-code anchors are unique.
+  if (recoveredWrap && (partial || rows.length<2 ||
+      new Set(rows.map(r=>JSON.stringify(r.cells.slice(0,2)))).size!==rows.length)) {
+    return held("Wrapped source details could not be reconciled to a complete table.");
+  }
   const header=names.map((name,i)=>cols[i]==="desc"?"Description":cols[i]==="qty"?"Quantity":cols[i]==="unit"?"Unit":name);
   const table:ExtractedTable={id:"email-body:columns:1",source:"Email body",sheet:null,page:null,slide:null,units:[],confidence:"HIGH",header,rows};
   return {kind:"verified",table,spans,headersOriginal:names,...(partial?{unresolvedContext:partial}:{})};
