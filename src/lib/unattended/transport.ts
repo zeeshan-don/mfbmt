@@ -139,6 +139,53 @@ function recordMessage(input: TransportInput, outcome: ProviderOutcome): void {
   });
 }
 
+function recordTransport(sendInput:TransportInput):ProviderOutcome {
+  const mode = recordingConfig.mode;
+  if (mode === "throw") {
+    throw new Error("Simulated transport crash before recording.");
+  }
+  if (mode === "uncertain") {
+    const outcome: ProviderOutcome = { outcome: "UNKNOWN", error: "Simulated uncertain provider outcome." };
+    recordMessage(sendInput, outcome);
+    return outcome;
+  }
+  if (mode === "fail") {
+    const outcome: ProviderOutcome = { outcome: "FAILED_SAFE", error: "Simulated provider rejection." };
+    recordMessage(sendInput, outcome);
+    return outcome;
+  }
+  deliveredCount += 1;
+  if (recordingConfig.failAfter != null && deliveredCount > recordingConfig.failAfter) {
+    // Provider accepted the message, then the response was lost. This is the
+    // uncertain case, never a safe failure.
+    const outcome: ProviderOutcome = { outcome: "UNKNOWN", error: "Simulated response loss after provider acceptance." };
+    recordMessage(sendInput, outcome);
+    return outcome;
+  }
+  const outcome: ProviderOutcome = {
+    outcome: "SENT",
+    simulated: true,
+    providerMessageId: `rec-${randomUUID()}`,
+    providerThreadId: sendInput.threadId ?? `rec-thread-${randomUUID()}`,
+    detail: "Recorded by the local recording transport. No external delivery was attempted.",
+  };
+  recordMessage(sendInput, outcome);
+  return outcome;
+}
+
+/** Lets a rehearsal use the same recorder without passing through mailbox
+ * token refresh or any real transport. The caller separately validates current
+ * scope, database, policy, synthetic identity and durable claim. */
+export function recordWithNoProvider(input:TransportInput):ProviderOutcome {
+  if(process.env.NODE_ENV!=="test" || process.env.ARGUS_TRANSPORT!=="recording" ||
+    process.env.ARGUS_RECORD_SOURCE_OPTIONS!=="1" || input.kind!=="SUPPLIER_OPTIONS_REHEARSAL" ||
+    input.mailboxRole!=="PROCUREMENT" ||
+    ![input.from,input.to].every(value=>typeof value==="string"&&/^[a-z0-9._+-]+@[a-z0-9.-]+\.test$/i.test(value))) {
+    return {outcome:"FAILED_SAFE",error:"Recording-only supplier options are not enabled."};
+  }
+  return recordTransport(input);
+}
+
 export async function deliverThroughTransport(input: TransportInput): Promise<ProviderOutcome> {
   // Split mode blocks sends for a disconnected role before any provider or
   // recording side effect. The sender address comes from the role's own row.
@@ -163,39 +210,7 @@ export async function deliverThroughTransport(input: TransportInput): Promise<Pr
     from: fromAddress,
     mailboxRole: resolvedMailbox.mode === "SPLIT" && resolvedMailbox.ok ? resolvedMailbox.role : input.mailboxRole ?? null,
   };
-  if (isRecordingTransport()) {
-    const mode = recordingConfig.mode;
-    if (mode === "throw") {
-      throw new Error("Simulated transport crash before recording.");
-    }
-    if (mode === "uncertain") {
-      const outcome: ProviderOutcome = { outcome: "UNKNOWN", error: "Simulated uncertain provider outcome." };
-      recordMessage(sendInput, outcome);
-      return outcome;
-    }
-    if (mode === "fail") {
-      const outcome: ProviderOutcome = { outcome: "FAILED_SAFE", error: "Simulated provider rejection." };
-      recordMessage(sendInput, outcome);
-      return outcome;
-    }
-    deliveredCount += 1;
-    if (recordingConfig.failAfter != null && deliveredCount > recordingConfig.failAfter) {
-      // Provider accepted the message, then the response was lost. This is the
-      // uncertain case, never a safe failure.
-      const outcome: ProviderOutcome = { outcome: "UNKNOWN", error: "Simulated response loss after provider acceptance." };
-      recordMessage(sendInput, outcome);
-      return outcome;
-    }
-    const outcome: ProviderOutcome = {
-      outcome: "SENT",
-      simulated: true,
-      providerMessageId: `rec-${randomUUID()}`,
-      providerThreadId: input.threadId ?? `rec-thread-${randomUUID()}`,
-      detail: "Recorded by the local recording transport. No external delivery was attempted.",
-    };
-    recordMessage(sendInput, outcome);
-    return outcome;
-  }
+  if (isRecordingTransport()) return recordTransport(sendInput);
 
   const attachments: OutgoingAttachment[] = (sendInput.attachments ?? []).map((attachment) => ({
     filename: attachment.filename,

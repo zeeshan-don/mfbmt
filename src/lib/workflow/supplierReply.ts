@@ -1251,6 +1251,10 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   const body = inbound.text;
   const bodyTables = inbound.tables;
 
+  const { ingestRecordedOptionReply } = await import("../unattended/sourceOptionsDispatch");
+  const optionsReply = await ingestRecordedOptionReply(input, body);
+  if (optionsReply) return optionsReply;
+
   // Grouped unattended sourcing: replies correlated to a supplier thread are
   // handled by the thread-aware extractor and immutable offer versions. Other
   // replies (including purchase-order acknowledgements) fall through to the

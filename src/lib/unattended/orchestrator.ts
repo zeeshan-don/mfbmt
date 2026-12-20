@@ -26,6 +26,7 @@ import {
   resolveAutomationActorId,
 } from "./resale";
 import { deliverThroughTransport } from "./transport";
+import { runRecordedOptionsDispatch, sourceOptionsRecordingEnabled } from "./sourceOptionsDispatch";
 import { mailboxRoleForOutboundKind, mailboxSenderForRole } from "../email/mailboxes";
 import { runCompanySourcingTick } from "./rounds";
 import { sweepCompanyRfqDispatch, type CompanyDispatchSweep } from "./companyDispatchRecovery";
@@ -101,6 +102,7 @@ export type UnattendedRunSummary = {
     clarifications: number;
     negotiations: number;
     reminders: number;
+    recordedOptions?: Awaited<ReturnType<typeof runRecordedOptionsDispatch>>;
   };
   allocation: {
     planId: string | null;
@@ -395,6 +397,8 @@ export async function runUnattendedForEnquiry(
     },
     acceptanceReviewsProcessed: [],
   };
+
+  if (sourceOptionsRecordingEnabled()) summary.messages.recordedOptions = await runRecordedOptionsDispatch(enquiryId);
 
   // 2. Planning window, freeze and grouped RFQ dispatch.
   // Company-wide scheduled rounds replace per-enquiry RFQ dispatch. Discovery
