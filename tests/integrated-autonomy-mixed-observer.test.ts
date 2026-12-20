@@ -1,0 +1,73 @@
+import {it,expect,vi} from "vitest";
+import {writeFileSync} from "node:fs";
+import path from "node:path";
+import {createHash} from "node:crypto";
+import {db,rawDb} from "../src/lib/db";
+import {saveMailboxConnection} from "../src/lib/email/mailboxes";
+import {syncEmailIntake} from "../src/lib/email/sync";
+import {runWithTenant} from "../src/lib/tenant";
+import {runNextJob} from "../src/lib/workflow/process";
+import {getOwnerWorkQueue} from "../src/lib/workflow/ownerWorkQueue";
+import {hasPassiveProductRouting} from "../src/lib/workflow/passiveProductRouting";
+import {getRecordedTransportMessages} from "../src/lib/unattended/transport";
+import {buildPlanPayload} from "../src/lib/unattended/planning";
+import {procurementReadiness} from "../src/lib/workflow/procurementReadiness";
+const org="org_mfbmt", sender="buyer@mixed.example", sales="sales@mixed.example", procurement="procurement@mixed.example", mid="<mixed-one@mixed.example>";
+const order=[
+ ["DIN 933 hex bolt M12 x 50 mm full thread grade 8.8 zinc plated",3],
+ ["DIN 931 hex bolts M12, metric coarse",25],
+ ["Hex bolt M39 x 240 mm carbon steel grade 8.8; overall length: 240 mm; item text: overall length 200 mm",20],
+ ["DIN 933 hex bolt M16 x 70 mm full thread grade 8.8 zinc plated",5],
+] as const;
+const body=["Dear Sales Team,","Please quote the following items.","Description","Quantity","Unit",...order.flatMap(([s,n])=>[s,String(n),"EA"]),"Thank you."].join("\n");
+it("observes four real mail-worker outcomes without treating an empty review queue as proof of sourcing",async()=>{
+ const now=Date.now(),httpAttempt:string[]=[];const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
+ const f=vi.spyOn(globalThis,"fetch").mockImplementation(async (input,init)=>{
+   const url=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);
+   const auth=new Headers(init?.headers).get("Authorization"),who=auth==="Bearer mixed-sales"?sales:auth==="Bearer mixed-proc"?procurement:null;
+   if(!who||url.origin!=="https://gmail.googleapis.com"||!url.pathname.startsWith("/gmail/v1/users/me/")||(init?.method??"GET")!=="GET"){httpAttempt.push(url.hostname);throw Error("Blocked external attempt");}
+   const p=url.pathname.slice("/gmail/v1/users/me/".length);
+   if(p==="profile")return Response.json({emailAddress:who,historyId:"900"});
+   if(p==="messages")return Response.json({messages:who===sales?[{id:"fixture-mixed"}]:[]});
+   if(p==="messages/fixture-mixed"&&who===sales)return Response.json({id:"fixture-mixed",threadId:"thread-mixed",internalDate:String(now),labelIds:["INBOX"],
+      payload:{mimeType:"text/plain",headers:[{name:"From",value:sender},{name:"To",value:sales},{name:"Subject",value:"Mixed fasteners request for quotation"},{name:"Message-ID",value:mid}],body:{data:Buffer.from(body).toString("base64url")}}});
+   throw Error("Unknown synthetic endpoint "+p);
+ });
+ try{await runWithTenant({organizationId:org,source:"test"},async()=>{
+    await db.contact.create({data:{email:sender,kind:"CUSTOMER"}});
+    await db.user.create({data:{email:"owner@mixed.example",name:"Synthetic owner",role:"OWNER",passwordHash:"unused"}});
+    for(const [role,address,token] of [["SALES",sales,"mixed-sales"],["PROCUREMENT",procurement,"mixed-proc"]] as const)
+      await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:role+"-mixed",grantedScopes:["https://www.googleapis.com/auth/gmail.readonly"]},secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(now+3600000)}});
+    await db.sourcingPolicy.create({data:{organizationId:org,outreachEnabled:true,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",pausedAt:null}});
+    await db.organization.update({where:{id:org},data:{inventoryMode:"STOCK_FIRST"}});
+    const loc=await db.inventoryLocation.create({data:{name:"Synthetic depot",code:"LOCAL-MIXED"}});
+    for(const [i,sku,onhand] of [[0,"SYN-B12-50",9],[3,"SYN-B16-70",0]] as const){
+      const product=await db.product.create({data:{name:order[i][0],sku,category:"Fasteners",unit:"pcs",grade:"8.8",standard:"DIN 933"}});
+      await db.inventoryStock.create({data:{productId:product.id,locationId:loc.id,quantityOnHand:onhand,lastUpdatedAt:new Date(now)}});
+    }
+    const supplier=await db.supplier.create({data:{name:"Synthetic verified candidate",email:"supplier@mixed.example",status:"ACTIVE"}});
+    await db.supplierProduct.create({data:{supplierId:supplier.id,title:order[3][0]}});
+    const sync=await syncEmailIntake({trigger:"poll"});expect(sync).toMatchObject({ok:true,processed:1});
+    const jobs:unknown[]=[];
+    for(const type of ["INGEST_MESSAGE","EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH","SOURCING_ENQUIRY"] as const){
+      const job=await runNextJob("integrated-mixed",{organizationId:org,types:[type]});jobs.push({type,...job});
+    }
+    const msg=await db.message.findFirstOrThrow({where:{externalMessageId:mid}});
+    const e=await db.enquiry.findUniqueOrThrow({where:{id:msg.enquiryId!}});
+    const lines=await db.enquiryItem.findMany({where:{enquiryId:e.id,retiredAt:null},orderBy:{lineNo:"asc"}});
+    const before=[await db.message.count(),await db.enquiryItem.count(),await db.backgroundJob.count()];
+    await syncEmailIntake({trigger:"poll"});
+    const after=[await db.message.count(),await db.enquiryItem.count(),await db.backgroundJob.count()];
+    const q=await getOwnerWorkQueue({limit:80});const notes=await db.notification.findMany({where:{link:"/enquiries/"+e.id}});
+    const plan=await buildPlanPayload(e.id);const sends=getRecordedTransportMessages();
+    const result={sha:process.env.ARGUS_INTEGRATION_SHA,runAt:new Date().toISOString(),fixture:"SYN-MIXED-4",fixtureHash:hash(body),jobs,
+      enquiry:{id:e.id,status:e.status,classified:e.classification,reason:e.reviewReason,passive:hasPassiveProductRouting(e)},
+      queue:q.items.filter(x=>x.dealKey.includes(e.id)).map(x=>({kind:x.kind,title:x.title})),notices:notes.map(x=>x.type),
+      rows:lines.map(x=>({id:x.id,line:x.lineNo,description:x.description,qty:x.quantity,unit:x.unit,source:x.sourceKey,readiness:procurementReadiness(x),
+       spec:x.fastenerSpecJson,review:x.reviewStatus,stock:x.inventoryStatus,fromStock:x.quantityFromStock,toSource:x.quantityToSource,matchedProduct:x.matchedProductId})),
+      plan:{sendable:plan.lines,uncovered:plan.uncovered},captured:sends.map(s=>({kind:s.kind,role:s.mailboxRole,outcome:s.outcome})),externalAttempts:httpAttempt,duplicateBefore:before,duplicateAfter:after};
+    if(process.env.ARGUS_INTEGRATION_RECEIPT_DIR)writeFileSync(path.join(process.env.ARGUS_INTEGRATION_RECEIPT_DIR,"mixed-observed.json"),JSON.stringify(result,null,2));
+    expect(lines.map(l=>l.quantity)).toEqual([3,25,20,5]);expect(after).toEqual(before);expect(httpAttempt).toEqual([]);
+    // This test checks faithful intake and observes commercial progress, not full release acceptance.
+  });}finally{f.mockRestore();await rawDb.$disconnect();}
+},90000);
