@@ -21,7 +21,7 @@ import { bodySupersessionIssue, retireProvisionalBodyReads } from "./verifiedBod
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { verifyBodySchedule,verifyNativeBodySchedule } from "../intake/bodyScheduleProof";
 import { readDemandTable } from "../intake/procurementTable";
-import { closedSetTableId, conserveClosedSetDemand } from "../intake/closedSetDemand";
+import { closedSetTableId, conserveClosedSetDemand, closedSetCompatibilityHoldReason, closedSetQuantityHoldReason, reconcileClosedSetCount, isQuietClosedSetReview } from "../intake/closedSetDemand";
 import { proveOrderedScrewAssemblyBody, orderedScrewAssemblyDraft } from "../intake/orderedScrewAssembly";
 import { procurementUnit } from "../catalog/procurementUnits";
 import { runSourcingForItem } from "../sourcing/engine";
@@ -820,7 +820,7 @@ export async function extractEnquiryById(
   } : null;
   const flatBody:ReturnType<typeof verifyBodySchedule> = assemblyProof && assemblySource ? {
     kind:"verified",spans:[{from:assemblyProof.rowNumber,to:assemblyProof.rowNumber}],
-    unresolvedContext:"The screw, nut and washer were requested as one set. Any technical confirmation must apply to the complete assembly.",
+    unresolvedContext:closedSetCompatibilityHoldReason,
     table:{id:closedSetTableId,source:"Email body",sheet:null,page:null,slide:null,confidence:"HIGH",units:[],
       header:["Description","Quantity","Unit"],rows:[{rowNumber:assemblyProof.rowNumber,
         cells:[assemblyProof.description,assemblyProof.quantityLiteral,assemblyProof.unitLiteral]}]},
@@ -835,8 +835,9 @@ export async function extractEnquiryById(
     if (flatBody.unresolvedContext) packet.issues.push(flatBody.unresolvedContext);
     {
       const parsed = readDemandTable(flatBody.table,true);
+      if (assemblySource) parsed.rows=reconcileClosedSetCount(assemblyProof,parsed.rows);
       ambiguousBodyTableQuantity = parsed.rows.some(row => row.issues.includes("quantity_notation_ambiguous"));
-      if (ambiguousBodyTableQuantity) packet.issues.push(ambiguousOrderQuantityReason);
+      if (ambiguousBodyTableQuantity) packet.issues.push(assemblySource?closedSetQuantityHoldReason:ambiguousOrderQuantityReason);
       if (!parsed.recognized || parsed.issues.length || parsed.rows.length !== flatBody.spans.length ||
           parsed.rows.some((row, i) => {
             const ambiguous = row.issues.includes("quantity_notation_ambiguous");
@@ -1542,7 +1543,7 @@ export async function extractEnquiryById(
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
           : sourceEmailFrom?.contradictory ? contradictoryEmailSenderReason
           : sourceHistoryHold ? sourceHistoryReason
-          : (ambiguousEmailQuantity || ambiguousBodyTableQuantity) ? ambiguousOrderQuantityReason
+          : (ambiguousEmailQuantity || ambiguousBodyTableQuantity) ? (assemblySource?closedSetQuantityHoldReason:ambiguousOrderQuantityReason)
           : sourceIncomplete ? (sourceMeta.attachmentFetchIncomplete
             ? "An email attachment was not retrieved. Recover the missing source before sourcing."
             : "The retained message may be truncated. Recover its complete body before sourcing.")
@@ -1734,7 +1735,12 @@ export async function extractEnquiryById(
 
   // Only alert when the enquiry actually needs a human decision. Auto-sourced
   // enquiries are visible in the enquiries list and need no alert.
-  if (items.length > 0 && requiresReview) {
+  const quietSetReview=isQuietClosedSetReview({
+    proof:assemblySource,conserved:setMerge.kind==="CONSERVED" && !structured.verification.length,
+    confirmedBuyer:knownBodyCustomer,issues:packet.issues,items,
+    noUnrelatedHold:!deadlineExpired && !unreadableFiles && !autoSourcingBlocked && !isTransientAiFailure && !governor.held,
+  });
+  if (items.length > 0 && requiresReview && !quietSetReview) {
     const { notifyOwner } = await import("../audit");
     await notifyOwner({
       type: "ENQUIRY_REVIEW",
