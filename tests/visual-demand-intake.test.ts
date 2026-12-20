@@ -70,7 +70,7 @@ describe("visual-only RFQ intake", () => {
     const eligible=makeDocument("image001.png",1000,520);
     const icons=[makeDocument("image002.png",35,35),makeDocument("image003.png",72,72)];
     const packet=classifyProcurementPacket([...icons,eligible],{
-      id:"synthetic",body:"Please urgently provide us your quotation with your best delivery today for the following.\nQty: 12 Nos.",subject:null,
+      id:"synthetic",body:"Please urgently provide us your quotation with your best delivery today for the following.\nQty: 12 Nos.\n\nThanks & best regards\n" + "Company signature ".repeat(45),subject:null,
     });
     expect(packet.visionReviewDocuments).toEqual([eligible]);
     expect(packet.issues).toEqual(expect.arrayContaining([expect.stringMatching(/image002.*No sufficiently clear/),expect.stringMatching(/image003.*No sufficiently clear/)]));

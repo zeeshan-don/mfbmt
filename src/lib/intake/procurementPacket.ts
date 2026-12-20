@@ -81,7 +81,7 @@ function visualScheduleCandidate(document: SourceDocument): boolean {
 }
 
 function currentQuoteContext(email: { body: string; subject?: string | null }) {
-  const body = email.body.slice(0, 12000).split(/^\s*(?:>|From\s*:|On .+ wrote:|[- ]{2,}(?:original|forwarded) message|(?:kind regards|best regards|regards|sincerely)\s*[,!]?\s*$)/im)[0];
+  const body = email.body.slice(0, 12000).split(/^\s*(?:>|From\s*:|On .+ wrote:|[- ]{2,}(?:original|forwarded) message|(?:(?:thanks|thank you)[\t \u00a0]*(?:&|and)[\t \u00a0]*)?(?:kind regards|best regards|regards|sincerely)[\t \u00a0]*[,!]?[\t \u00a0]*\r?$)/im)[0];
   const subject = email.subject ?? "";
   const intent = decisiveCurrentIntent({hasAttachments:true}, {
     body,subject:"",hasHistory:false,authoredLineCount:body.split(/\r?\n/).length,
