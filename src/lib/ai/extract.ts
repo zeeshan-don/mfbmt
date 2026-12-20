@@ -777,7 +777,7 @@ export function finalizeItems(items: ExtractedItem[], options: {
     const attributeText = boltRoles?.primaryText ?? item.description;
     const attrs = extractAttributes(attributeText);
     const statedMaterial = boltRoles
-      ? (boltRoles.material ?? (item.material ? structuralBoltRoleValue(item.material) : null) ?? structuralBoltRoleValue(attrs.material))
+      ? (boltRoles.material ?? (boltRoles.otherSpecs.boltMaterial ? null : structuralBoltRoleValue(item.material) ?? structuralBoltRoleValue(attrs.material)))
       : valveBody?.material ?? (item.material?.trim() || attrs.material);
     const grade = boltRoles
       ? (boltRoles.grade ?? (boltRoles.otherSpecs.boltPropertyClass ? null : structuralBoltRoleValue(item.grade) ?? structuralBoltRoleValue(attrs.grade)))
@@ -848,7 +848,7 @@ export function finalizeItems(items: ExtractedItem[], options: {
       else if (provenance.standard) provenance.standard = { ...provenance.standard, originalValue: boltRoles.otherSpecs.boltStandard };
       if (boltRoles.otherSpecs.boltPropertyClass && !grade) delete provenance.propertyClass;
       normalized.fastenerSpec = {
-        ...spec, material: boltRoles.material ?? spec.material, standard: boltRoles.standard,
+        ...spec, material: boltRoles.otherSpecs.boltMaterial ? boltRoles.material : spec.material, standard: boltRoles.standard,
         propertyClass: boltRoles.otherSpecs.boltPropertyClass ? grade : spec.propertyClass,
         provenance,
       };

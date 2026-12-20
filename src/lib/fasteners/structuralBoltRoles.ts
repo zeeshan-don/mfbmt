@@ -60,9 +60,14 @@ export function structuralBoltSourceRoles(description: string, rowNote: string |
     }
   }
   const standards = new Map<string, string>();
+  const competingStandards = new Map<string, string>();
   for (const clause of boltClauses) {
     if (/\b(?:compatible|replacement|alternative|equivalent|instead|not|or)\b/i.test(clause)) continue;
     for (const match of clause.matchAll(BOLT_DESIGNATION)) {
+      // An unprefixed token in "ASTM F3125 Grade A325" is a qualified
+      // grade token, not our narrowly bound standalone product designation.
+      const bareAtExplicitLabel = /^\s*(?:bolts?\s*[:=-]|material\s+specification\s*:)\s*$/i.test(clause.slice(0, match.index));
+      if (!/^ASTM/i.test(match[0]) && !bareAtExplicitLabel) continue;
       const key = match[0].match(/A325M?/i)![0].toUpperCase();
       if (!standards.has(key) || !/\bASTM/i.test(standards.get(key)!)) standards.set(key, match[0]);
       const trailing = clause.slice(match.index + match[0].length);
@@ -70,10 +75,20 @@ export function structuralBoltSourceRoles(description: string, rowNote: string |
       if (grade && PROPERTY_CLASS.test(grade)) statedGrades.push(grade);
       const coating = trailing.match(/^\s*\/\s*((?:ASTM[\s-]*)?A153M?)(?![A-Z0-9])/i)?.[1];
       if (coating) coatingStandards.push(coating);
+      const alternate = trailing.match(/^\s*\/\s*((?:ASTM[\s-]*)?[A-Z]\d{2,5}M?)(?![A-Z0-9])/i)?.[1];
+      if (alternate && !coating && alternate.replace(/^ASTM[\s-]*/i, "").toUpperCase() !== key) {
+        competingStandards.set(alternate.replace(/[\s-]/g, "").toUpperCase(), alternate);
+      }
     }
   }
   if (!standards.size) return null;
-  const originalStandard = standards.size === 1 ? [...standards.values()][0] : null;
+  for (const clause of boltClauses) {
+    for (const m of clause.matchAll(/\b(?:ASTM[\s-]*[A-Z]\d{2,5}M?|(?:DIN|ISO)\s+\d{2,5})(?![A-Z0-9])/gi)) {
+      if (/^ASTM[\s-]*(?:A325M?|A153M?)$/i.test(m[0])) continue;
+      competingStandards.set(m[0].replace(/[\s-]/g, "").toUpperCase(), m[0]);
+    }
+  }
+  const originalStandard = standards.size === 1 && !competingStandards.size ? [...standards.values()][0] : null;
   const standard = originalStandard?.replace(/^ASTM[\s-]*/i, "ASTM ").toUpperCase() ?? null;
   const grade = one(statedGrades);
   const material = one(materials);
@@ -81,7 +96,7 @@ export function structuralBoltSourceRoles(description: string, rowNote: string |
   const nut = one(nutStated);
   const washer = one(washerStated);
   const assembly = !!(nutStated.length || washerStated.length || /\b(?:assy|assembly)\b|\b\d+[NW]\s*\+\s*\d+[NW]\b/i.test(primary));
-  const competing = standards.size > 1 || new Set(statedGrades).size > 1 || !!(materials.length && !material);
+  const competing = competingStandards.size > 0 || standards.size > 1 || new Set(statedGrades).size > 1 || !!(materials.length && !material);
   return {
     // Strip only the bound design designation and its companion coating/class
     // tokens. Retain all other original fields; return the untouched item text
@@ -91,7 +106,7 @@ export function structuralBoltSourceRoles(description: string, rowNote: string |
     grade,
     standard,
     otherSpecs: {
-      boltStandard: [...standards.values()].join(" / "),
+      boltStandard: [...standards.values(), ...competingStandards.values()].join(" / "),
       ...(materials.length ? { boltMaterial: material ?? materials.join(" / ") } : {}),
       ...(statedGrades.length ? { boltPropertyClass: [...new Set(statedGrades)].join(" / ") } : {}),
       ...(nutStated.length ? { nutDesignation: nut ?? nutStated.join(" / ") } : {}),

@@ -70,6 +70,13 @@ describe("proved structural bolt semantic roles", () => {
       otherSpecs: { boltStandard: "ASTM A325 / ASTM A325M", boltPropertyClass: "10.9 / 8.8" },
       rowReview: { unsure: true } });
   });
+  it("does not retype an A325 grade qualifier or silently choose among multiple designs", () => {
+    expect(structuralBoltSourceRoles("Hex bolt M20 ASTM F3125 Grade A325", null)).toBeNull();
+    const [mixed] = finalizeItems([localRow("Hex bolt M20 ASTM A325/F3125")]);
+    expect(mixed).toMatchObject({ standard: null, fastenerSpec: { standard: null },
+      otherSpecs: { boltStandard: "ASTM A325 / F3125" },
+      rowReview: { flags: ["structural_fastener_assembly_verification"] } });
+  });
   it("does not borrow an optional source note across multiple rows", () => {
     const rows = [localRow("Hex bolt M18 ASTM A325"), { ...localRow("Hex bolt M20 ASTM A325"), sourceRef: "row 3" }];
     const out = finalizeItems(rows, { verifiedFastenerNote: { sourceRef: rows[0].sourceRef, text: "NUT: ASTM A563M" } });
