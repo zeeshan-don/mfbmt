@@ -2,6 +2,7 @@ import { tableQuoteBasis, textQuoteBasis, type QuoteBasisEvidence } from "./quot
 import ExcelJS from "exceljs";
 import { parseInboundBody } from "../email/inboundBody";
 import { combineExpressFees, readExpressFee, withoutExpressTerms, type ExpressFee } from "./expressFee";
+import { combineStandardChargeEvidence, readStandardChargeEvidence, withoutStandardChargeTerms, type StandardChargeEvidence } from "./standardChargeEvidence";
 
 /**
  * Deterministic document/reply parsing for the unattended flow.
@@ -294,6 +295,7 @@ function splitCsv(text: string, delimiter: string): string[][] {
 // ── Supplier reply extraction ───────────────────────────────────────────────
 
 export type SupplierReplyRow = {
+  standardCharges?: StandardChargeEvidence[];
   expressFee?: ExpressFee | null;
   /** Current authored quote row only. Availability, MOQ, pack and defaulted units are never price-basis evidence. */
   quoteBasisEvidence?: QuoteBasisEvidence;
@@ -325,6 +327,7 @@ export type SupplierReplyRow = {
 };
 
 export type SupplierReplyParsed = {
+  standardCharges?: StandardChargeEvidence[];
   expressFee?: ExpressFee | null;
   rows: SupplierReplyRow[];
   currency: string | null;
@@ -452,7 +455,7 @@ export function parseSupplierReplyText(
   const now = options.now;
   const sourceRef = options.sourceRef ?? "Reply body";
   const standardTerms = withoutExpressTerms(text);
-  const currency = inferCurrency(standardTerms);
+  const currency = inferCurrency(withoutStandardChargeTerms(standardTerms));
   const replaceAll = /\b(?:replaces? (?:the )?(?:entire|whole|all)|full revised (?:offer|quotation)|supersedes? (?:all|previous))\b/i.test(text);
   const declaredLineCount = (() => {
     const match = text.match(/\b(?:all|total)\s+(\d{1,3})\s+(?:lines?|items?)\b/i);
@@ -495,6 +498,7 @@ export function parseSupplierReplyText(
   const allLinesTerms = messageLines.filter((line) => /^\s*(?:all\s+(?:quoted\s+)?(?:unit\s+)?prices|(?:freight|shipping)\s+for\s+all(?:\s+lines?)?)\b/i.test(line));
   const commercialHeader = [...new Set([...preamble, ...allLinesTerms])].join("\n");
   const expressFromText = readExpressFee(commercialHeader, `${sourceRef} express shipment terms`, (day) => weekdayLeadDays(day, now));
+  const standardCharges=readStandardChargeEvidence(commercialHeader,sourceRef+" standard shipment terms");
   const replyBasis = statedPriceBasis(commercialHeader);
   const freightFromText = readFreightPerShipment(commercialHeader);
 
@@ -583,6 +587,7 @@ export function parseSupplierReplyText(
         expressLeadTimeDays: null,
         expressSurcharge: null,
         freightPerShipment: parsePrice(get("freight")),
+        standardCharges: readStandardChargeEvidence([get("notes"),quotedPrice,get("freight")?"Freight per shipment: "+get("freight"):""].join("\n"),sourceRef+" table "+(tableIndex+1)+" row "+(rowIndex+2)),
         validityDate,
         validityIssue,
         moq: parseNumber(get("moq")),
@@ -664,8 +669,9 @@ export function parseSupplierReplyText(
       // Simpler explicit: look for currency before or after a number on the first line.
       let unitPrice: number | null = null;
       let rowCurrency: string | null = null;
-      const firstLinePrice = firstLine.match(/\b(?:unit\s*price|price|rate)?\s*[:\-]?\s*(AED|USD|EUR|GBP|SAR|QAR)\s*([\d,]+(?:\.\d+)?)/i)
-        ?? firstLine.match(/(?:unit\s*price|price|rate)\s*[:\-]?\s*([\d,]+(?:\.\d+)?)\s*(AED|USD|EUR|GBP|SAR|QAR)?/i);
+      const goodsFirstLine = withoutStandardChargeTerms(firstLine);
+      const firstLinePrice = goodsFirstLine.match(/\b(?:unit\s*price|price|rate)?\s*[:\-]?\s*(AED|USD|EUR|GBP|SAR|QAR)\s*([\d,]+(?:\.\d+)?)/i)
+        ?? goodsFirstLine.match(/(?:unit\s*price|price|rate)\s*[:\-]?\s*([\d,]+(?:\.\d+)?)\s*(AED|USD|EUR|GBP|SAR|QAR)?/i);
       if (firstLinePrice) {
         if (CURRENCY.test(firstLinePrice[1])) {
           rowCurrency = firstLinePrice[1].toUpperCase();
@@ -675,7 +681,7 @@ export function parseSupplierReplyText(
           rowCurrency = (firstLinePrice[2] ?? currency ?? "").toUpperCase() || null;
         }
       } else {
-        const explicit = combined.match(/\b(?:unit\s*price|price|rate)\s*[:\-]?\s*(AED|USD|EUR|GBP|SAR|QAR)?\s*([\d,]+(?:\.\d+)?)/i);
+        const explicit = withoutStandardChargeTerms(combined).match(/\b(?:unit\s*price|price|rate)\s*[:\-]?\s*(AED|USD|EUR|GBP|SAR|QAR)?\s*([\d,]+(?:\.\d+)?)/i);
         if (explicit) {
           rowCurrency = (explicit[1] ?? currency ?? "").toUpperCase() || null;
           unitPrice = parsePrice(explicit[2]);
@@ -707,6 +713,7 @@ export function parseSupplierReplyText(
         expressSurcharge: null,
         expressFee: readExpressFee(combined, `${sourceRef} line ${entry.lineIndex + 1}`, (day) => weekdayLeadDays(day, now)),
         freightPerShipment: readFreightPerShipment(combined),
+        standardCharges: readStandardChargeEvidence(combined,sourceRef+" line "+(entry.lineIndex+1)),
         validityDate,
         validityIssue,
         moq: parseNumber(combined.match(/\bMOQ\s*[:\-]?\s*([\d,]+(?:\.\d+)?)/i)?.[1] ?? null),
@@ -750,6 +757,7 @@ export function parseSupplierReplyText(
       expressLeadTimeDays: expressFee?.lead ?? null,
       expressSurcharge: expressFee?.amount ?? null,
       freightPerShipment: row.freightPerShipment ?? freightFromText ?? null,
+      standardCharges: combineStandardChargeEvidence(row.standardCharges, standardCharges),
     };
   });
   return {
@@ -761,6 +769,7 @@ export function parseSupplierReplyText(
     expressFee: expressFromText,
     expressSurcharge: expressFromText?.amount ?? null,
     freightPerShipment: freightFromText ?? null,
+    standardCharges,
     replaceAll,
     declaredLineCount,
     source: "TEXT",
@@ -887,6 +896,7 @@ export async function parseSupplierReply(input: {
       expressFee: textParsed.expressFee ?? null,
       expressSurcharge: textParsed.expressSurcharge,
       freightPerShipment: textParsed.freightPerShipment,
+      standardCharges: textParsed.standardCharges,
       replaceAll: textParsed.replaceAll,
       declaredLineCount: textParsed.declaredLineCount,
       source: "TEXT",
@@ -895,6 +905,7 @@ export async function parseSupplierReply(input: {
   // Merge rows: attachment rows add detail; if both body and attachment quote the
   // same line, prefer the attachment only when the body row is ambiguous.
   const byLine = new Map<number, SupplierReplyRow>();
+  const chargeEvidenceByLine = new Map<number, StandardChargeEvidence[]>();
   const withoutLine: SupplierReplyRow[] = [];
   for (const part of parts) {
     for (const row of part.rows) {
@@ -902,6 +913,7 @@ export async function parseSupplierReply(input: {
         withoutLine.push(row);
         continue;
       }
+      chargeEvidenceByLine.set(row.lineNo,combineStandardChargeEvidence(chargeEvidenceByLine.get(row.lineNo),row.standardCharges));
       const existing = byLine.get(row.lineNo);
       if (!existing || (existing.ambiguous && !row.ambiguous) || (!existing.declined && row.declined && existing.ambiguous)) {
         byLine.set(row.lineNo, row);
@@ -925,7 +937,8 @@ export async function parseSupplierReply(input: {
   return {
     rows: [...byLine.values(), ...withoutLine].map(row=>{
       const fee=combineExpressFees([row.expressFee,expressFee]);
-      return {...row,expressFee:fee,expressSurcharge:fee?.amount??null,expressLeadTimeDays:fee?.lead??null};
+      return {...row,expressFee:fee,expressSurcharge:fee?.amount??null,expressLeadTimeDays:fee?.lead??null,
+        standardCharges:combineStandardChargeEvidence(textParsed.standardCharges,row.standardCharges,row.lineNo==null?undefined:chargeEvidenceByLine.get(row.lineNo))};
     }).sort((a, b) => (a.lineNo ?? 9999) - (b.lineNo ?? 9999)),
     currency: first.currency ?? textParsed.currency,
     validityDate: first.validityDate ?? textParsed.validityDate,
@@ -934,6 +947,7 @@ export async function parseSupplierReply(input: {
     expressLeadTimeDays: expressFee?.lead ?? null,
     expressSurcharge: expressFee?.amount ?? null,
     freightPerShipment: first.freightPerShipment ?? textParsed.freightPerShipment,
+    standardCharges: textParsed.standardCharges,
     replaceAll: parts.some((part) => part.replaceAll),
     declaredLineCount: parts.find((part) => part.declaredLineCount != null)?.declaredLineCount ?? null,
     source: parts.length > 1 || parts[0].source === "DOCUMENT" ? "MIXED" : parts[0].source,

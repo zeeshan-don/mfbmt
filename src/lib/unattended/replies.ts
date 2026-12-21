@@ -1,4 +1,5 @@
 import { getMailboxConnection, isSplitMailboxMode } from "../email/mailboxes";
+import { unaccountedStandardCharge } from "./standardChargeEvidence";
 import { nativeOfferQuantityIssue } from "./native-offer-quantity";
 import { loadNativeProposalScope, provisionalOfferReason } from "./nativeProposalScope";
 import { SUPPLIER_CLARIFICATION_TERMS, SUPPLIER_NEGOTIATION_TERMS } from "./commercialWording";
@@ -741,6 +742,7 @@ export async function ingestUnattendedSupplierReply(
     const currency = row?.currency ?? parsed.currency ?? null;
     const unitPrice = row?.unitPrice ?? null;
     const priceBasis = row?.priceBasis ?? "UNKNOWN";
+    const standardChargeIssue = unaccountedStandardCharge(priceBasis,row?.standardCharges);
     const freightPerShipment = row?.freightPerShipment ?? parsed.freightPerShipment ?? null;
     const leadTimeDays = row?.leadTimeDays ?? parsed.leadTimeDays ?? null;
     const expressLeadTimeDays = row?.expressLeadTimeDays ?? parsed.expressLeadTimeDays ?? null;
@@ -749,8 +751,8 @@ export async function ingestUnattendedSupplierReply(
     let eligible = responseStatus === "QUOTED" && match.eligible;
     let exclusionReason = responseStatus === "QUOTED" ? match.reason : args.reason ?? null;
     if (responseStatus === "QUOTED") {
-      if (quantityIssue) {
-        eligible = false; exclusionReason = quantityIssue;
+      if (quantityIssue || standardChargeIssue) {
+        eligible = false; exclusionReason = quantityIssue ?? standardChargeIssue;
       } else if (unitPrice == null || unitPrice <= 0) {
         eligible = false;
         exclusionReason = "Unit price is missing or invalid.";
@@ -817,6 +819,8 @@ export async function ingestUnattendedSupplierReply(
           receivedAt: receivedAt.toISOString(),
           matchReason: match.reason,
           expressFee: row?.expressFee ?? null,
+          standardCharges: row?.standardCharges ?? [],
+          standardChargeIssue,
           ...(proposalOnly?{commercialScope:"REFERENCE_ONLY"}:{}),
           ...(quantityIssue?{nativeQuantityOption:true,quantityIssue}:{}),
           declaredLineCount: parsed.declaredLineCount,
@@ -827,7 +831,7 @@ export async function ingestUnattendedSupplierReply(
       },
     });
 
-    if (responseStatus === "QUOTED" && unitPrice != null && !proposalOnly && !quantityIssue) {
+    if (responseStatus === "QUOTED" && unitPrice != null && !proposalOnly && !quantityIssue && !standardChargeIssue) {
       const canonical = canonicalKeyForItem({
         description: item.description,
         category: item.category,

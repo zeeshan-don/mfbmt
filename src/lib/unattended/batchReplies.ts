@@ -1,4 +1,5 @@
 import { db } from "../db";
+import { unaccountedStandardCharge } from "./standardChargeEvidence";
 import { parseJson, stringifyJson } from "../json";
 import { parseInboundBody } from "../email/inboundBody";
 import { getMailboxConnection, isSplitMailboxMode } from "../email/mailboxes";
@@ -734,6 +735,7 @@ async function createBatchOfferVersion(args: {
   const currency = row?.currency ?? args.parsedCurrency ?? null;
   const unitPrice = row?.unitPrice ?? null;
   const priceBasis = row?.priceBasis ?? "UNKNOWN";
+  const standardChargeIssue=unaccountedStandardCharge(priceBasis,row?.standardCharges);
   const freightPerShipment = row?.freightPerShipment ?? null;
   const leadTimeDays = row?.leadTimeDays ?? null;
   const expressLeadTimeDays = row?.expressLeadTimeDays ?? null;
@@ -741,7 +743,10 @@ async function createBatchOfferVersion(args: {
   let eligible = responseStatus === "QUOTED" && match.eligible;
   let exclusionReason = responseStatus === "QUOTED" ? match.reason : args.reason;
   if (responseStatus === "QUOTED") {
-    if (unitPrice == null || unitPrice <= 0) {
+    if (standardChargeIssue) {
+      eligible = false;
+      exclusionReason = standardChargeIssue;
+    } else if (unitPrice == null || unitPrice <= 0) {
       eligible = false;
       exclusionReason = "Unit price is missing or invalid.";
     } else if (!currency) {
@@ -821,6 +826,8 @@ async function createBatchOfferVersion(args: {
         receivedAt: args.receivedAt.toISOString(),
         matchReason: match.reason,
         expressFee: row?.expressFee ?? null,
+        standardCharges: row?.standardCharges ?? [],
+        standardChargeIssue,
         notes: row?.notes ?? null,
       }),
       receivedAt: args.receivedAt,
@@ -867,7 +874,7 @@ async function createBatchOfferVersion(args: {
     },
   }).catch(() => undefined);
 
-  if (responseStatus === "QUOTED" && unitPrice != null) {
+  if (responseStatus === "QUOTED" && unitPrice != null && !standardChargeIssue) {
     const canonical =
       demand?.canonicalKey ??
       canonicalKeyForItem({
