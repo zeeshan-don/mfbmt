@@ -132,6 +132,9 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
      supplierAuthentication:"NOT_VERIFIED",supplierAuthenticationBlocker:"GMAIL_MESSAGE_API_NO_TRUSTED_SENDER_ATTESTATION",
      independentlyVerifiedSku:false,commerciallyUsable:false});
    expect(rebind.lines).toHaveLength(7);
+   for(const proof of rebind.lines)expect(proof).toMatchObject({skuAuthorityState:"CHECKED",skuAuthority:{
+     version:1,buyerBasis:scenario==="unavailable"?"NONE":"EDITABLE_STOCK_CONVENTION_ONLY",
+     supplierBasis:"CURRENT_FIRST_PARTY_RESEARCH_ONLY",independentlyVerifiedSku:false,commerciallyUsable:false}});
    expect(rebind.lines.map((r:{lineId:string})=>r.lineId)).toEqual(rows.map(r=>r.id));
    expect(rebind.lines.every((r:{reason:string;rowDigests:string[];requiredTrust:string[]})=>
      r.reason===(scenario==="unavailable"?"UNVERIFIED_NET_QUANTITY":"CURRENT_PROCUREMENT_RECEIPT_UNVERIFIED")&&

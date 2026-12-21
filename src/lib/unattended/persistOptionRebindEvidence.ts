@@ -7,6 +7,7 @@ import { sourcingNow } from "./clock";
 import { hashPacket, type OptionMetadata } from "./sourceOptionsGroup";
 import type { OptionPacket } from "./sourceOptionsHandoff";
 import { assessOptionsRebind } from "./optionExactRebind";
+import { auditOptionSkuAuthority } from "./optionSkuAuthority";
 
 type Claim = {purpose?:string;commerciallyUsable?:boolean;outboundId?:string;enquiryId?:string;
   sourceFormat?:string;providerNativeReplyId?:string|null;providerReceivedAt?:string|null;receivedBodyDigest?:string};
@@ -65,7 +66,7 @@ export async function persistOptionRebindEvidence(i:{
     const native=!!nativeId&&claim.providerReceivedAt===reply.receivedAt.toISOString(), boundNoPositiveTrust="INDEPENDENT_BUYER_AND_SUPPLIER_SKU_PROOF_NEEDED";
     const senderAttestation=supplierSenderAttestationForMailboxReader(reply.provider);
     const rows=data.rows;
-    const scopeChecks=meta.members.map(m=>{
+    const scopeChecks=(await Promise.all(meta.members.map(async m=>{
       const options=rows.filter(r=>r?.lineId===m.lineId||r?.sourceLineKey===m.sourceLineKey||r?.lineNo===m.lineNo);
       if(!options.length)return null;
       const base={lineId:m.lineId,sourceLineKey:m.sourceLineKey,commerciallyUsable:false,
@@ -88,7 +89,14 @@ export async function persistOptionRebindEvidence(i:{
           !!c.outboundId&&parents.some(p=>p.id===c.outboundId)&&Array.isArray(d?.rows)&&
           d.rows.some(r=>r?.sourceLineKey===m.sourceLineKey||r?.lineId===m.lineId);
       }))return no("NEWER_OR_AMBIGUOUS_CURRENT_SUPPLIER_REPLY");
-      if(m.inventoryBasis==="MARKET_RESEARCH_NO_STOCK_CLAIM")return {...base,sourceBodyHash:packet.sourceBodyHash,reason:"UNVERIFIED_NET_QUANTITY"};
+      // Read-only authority check, strictly diagnostic. This cannot upgrade
+      // seller/stock policy or change the nonbinding receipt itself.
+      const audit=await auditOptionSkuAuthority(tx,{organizationId:i.organizationId,enquiryId:i.enquiryId,
+        lineId:m.lineId,supplierId:reply.supplierId!,buyerAddress:enquiry.customerEmail!,sourceLineKey:packet.sourceLineKey,
+        sourceBodyHash:packet.sourceBodyHash,sourceDescription:m.description,requestUnit:m.requestUnit,now:current}).catch(()=>null);
+      const currentEvidence={...base,sourceBodyHash:packet.sourceBodyHash,skuAuthority:audit,
+        skuAuthorityState:audit?"CHECKED":"RECHECK_NEEDED"};
+      if(m.inventoryBasis==="MARKET_RESEARCH_NO_STOCK_CLAIM")return {...currentEvidence,reason:"UNVERIFIED_NET_QUANTITY"};
       const check=assessOptionsRebind({now:current,tenant:i.organizationId,enquiryId:i.enquiryId,member:m,rows,skuProof:null,
         pricingCurrency:enquiry.currency??"",confirmedDeliveryLocation:enquiry.deliveryLocation,verifiedNetQuantity:packet.requestedQuantity,
         source:{organizationId:i.organizationId,enquiryId:i.enquiryId,lineId:m.lineId,sourceLineKey:m.sourceLineKey,
@@ -98,8 +106,8 @@ export async function persistOptionRebindEvidence(i:{
           providerMessageId:parent.providerMessageId!,externalReplyId:nativeId!,inReplyTo:reply.inReplyTo!,
           replyFrom:reply.fromAddress,receiptAt:reply.receivedAt,providerReceivedAt:reply.receivedAt,sentAt,
           latestReplyAt:reply.receivedAt,latestReplyId:nativeId!,senderVerification:senderAttestation.status}});
-      return {...base,sourceBodyHash:packet.sourceBodyHash,reason:check.kind==="OPTIONS_ONLY"?check.reason:"CURRENT_PROCUREMENT_RECEIPT_UNVERIFIED"};
-    }).filter(r=>r!==null);
+      return {...currentEvidence,reason:check.kind==="OPTIONS_ONLY"?check.reason:"CURRENT_PROCUREMENT_RECEIPT_UNVERIFIED"};
+    }))).filter(r=>r!==null);
     if(!scopeChecks.length)return;
     const evidence={version:1,purpose:"OPTION_REBIND_DIAGNOSTIC_ONLY",provider:reply.provider,
       providerInboundId:nativeId,internetMessageId:reply.internetMessageId,providerOutboundId:parent.providerMessageId,rawBodyDigest:i.rawBodyDigest,
