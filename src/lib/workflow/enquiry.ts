@@ -857,18 +857,21 @@ export async function extractEnquiryById(
   const inboundImageEmail=sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" &&
     (enquiry.attachments.some(inboundImageAttachmentHint) || documents.some(d=>d.kind==="image"));
   const inboundOfficeEmail=sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" && enquiry.attachments.some(inboundOfficeAttachmentHint);
+  let unidentifiedOfficeSender=false;
   if((inboundImageEmail || inboundOfficeEmail) && sourceMessage && sourceEmailFrom) {
     const authenticationFailure=hasRecordedEmailAuthenticationFailure(sourceMeta.emailHeaders);
     const linked=sourceEmailFrom.address && !sourceEmailFrom.contradictory && !authenticationFailure
       ? await exactInboundEmailContacts(sourceEmailFrom.address) : [];
     const trusted=linked.length===1 && linked[0].kind==="CUSTOMER" && linked[0].id===enquiry.contactId;
-    if(!trusted) {
-      const officeLocal=inboundOfficeEmail && updateEnquiryStatus && unattendedMode && !enquiry.items.length &&
+    unidentifiedOfficeSender=inboundOfficeEmail&&!trusted;
+    const officeMode = unidentifiedOfficeSender && unattendedMode &&
+      (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL";
+    if(!trusted && (inboundImageEmail || officeMode)) {
+      const officeLocal=officeMode && updateEnquiryStatus && unattendedMode && !enquiry.items.length &&
         !authenticationFailure && sourceEmailFrom.address && !sourceEmailFrom.contradictory &&
         ((enquiry.contactId===null && linked.length===0)||(linked.length===1 && linked[0].id===enquiry.contactId && linked[0].kind==="UNKNOWN")) &&
         enquiry.classification==="RFQ" && (enquiry.classificationConfidence??0)>=.65 && sourceMatches && !sourceIncomplete && !sourceHistoryHold &&
-        !authored?.hasHistoricalBody && !archivedBodyTables.length && packageResult && isAuthoredOfficeRequest(email.body) &&
-        (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL"
+        !authored?.hasHistoricalBody && !archivedBodyTables.length && packageResult && isAuthoredOfficeRequest(email.body)
         ? await proveFirstContactOffice({enquiryId:enquiry.id,contactId:enquiry.contactId,source:sourceMessage,body:email.body,
            attachments:enquiry.attachments,readings:packageResult.documents}) : null;
       const imageHold=inboundImageEmail && !officeLocal &&updateEnquiryStatus && unattendedMode && !enquiry.items.length && enquiry.classification==="RFQ" &&
@@ -1153,7 +1156,7 @@ export async function extractEnquiryById(
   const organization = await getCurrentOrganization();
   const industrialSpecs = organization?.procurementProfile === "INDUSTRIAL";
   const limits = await getOrgLimits();
-  const useLegacyReader = !exactCardException && !assemblySource && !exactReplay && !sourceEmailFrom?.contradictory && (allowedDemandDocuments.length > 0 || directMessage);
+  const useLegacyReader = !unidentifiedOfficeSender && !exactCardException && !assemblySource && !exactReplay && !sourceEmailFrom?.contradictory && (allowedDemandDocuments.length > 0 || directMessage);
   let legacy = useLegacyReader
     ? await extractEnquiry({
         text: directMessage ? email.body : "", subject: null, documents: extractionDocuments,
@@ -1271,8 +1274,8 @@ export async function extractEnquiryById(
         structured.items.some(item => item.procurementEvidence.sourceDocumentId !== exactReplay.scope.messageId)) rejectExactBodyReplay();
   }
   const governor = await governExtraction({
-    deterministicOnly: Boolean(exactReplay),
-    enquiryId: enquiry.id, items: sourceEmailFrom?.contradictory || verifiedVisual || (verifiedBody && !knownBodyCustomer && env.AI_FOR_UNKNOWN_SENDERS!=="true") ? [] : extraction.items,
+    deterministicOnly: Boolean(exactReplay)||unidentifiedOfficeSender,
+    enquiryId: enquiry.id, items: unidentifiedOfficeSender || sourceEmailFrom?.contradictory || verifiedVisual || (verifiedBody && !knownBodyCustomer && env.AI_FOR_UNKNOWN_SENDERS!=="true") ? [] : extraction.items,
     sourceDocuments: extractionDocuments, body: directMessage ? email.body : "",
   });
   const packetEvidence = { governor, cardDemandVerification:orderedCard && verifiedBody && structured.verification.length===0 ? orderedCard.card : null, bodyVerification:verifiedBody && flatBody.kind==="verified" ? {method:"original_body_cells",scope:"source_body_rows_only",headersOriginal:flatBody.headersOriginal,completeBody:!flatBody.unresolvedContext,spans:flatBody.spans,...(flatBody.technicalAppendix?.length?{technicalAppendix:flatBody.technicalAppendix}:{}),...(flatBody.referenceAppendix?{requisitionAppendixReconciled:true,referenceAppendix:flatBody.referenceAppendix}:{})} : null, visualVerification: verifiedVisual?.method ?? null, orderedRasterVerification:orderedTable?.proof ?? null,

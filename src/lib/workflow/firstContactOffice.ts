@@ -57,7 +57,7 @@ export async function proveFirstContactOffice(input:{enquiryId:string;contactId:
   if(file.messageId!==source.id||!hash(file.sha256)||!Number.isSafeInteger(file.contentVersion)||!Number.isSafeInteger(file.sizeBytes)||file.sizeBytes<1||
      !read||read.filename!==file.filename||!read.originalBytesVerified)return null;
   const a=read.analysis,m=a.metadata;
-  if(a.extensionMismatch||a.declaredMimeMismatch||a.encrypted||m.encrypted||m.sizeBytes!==file.sizeBytes)return null;
+  if(!m||!a.detectedMime||a.extensionMismatch||a.declaredMimeMismatch||a.encrypted||m.encrypted||m.sizeBytes!==file.sizeBytes)return null;
   const kind=a.format==="PDF"&&a.detectedMime===officeMime[0]?"PDF":a.format==="XLSX"&&a.detectedMime===officeMime[1]?"XLSX":
     a.format==="PNG"&&a.detectedMime==="image/png"&&m.frameCount===1&&m.width===1&&m.height===1&&a.pageCount===1&&!a.text.trim()&&!a.tables?.length?"DECORATION":null;
   if(!kind)return null;
@@ -65,7 +65,7 @@ export async function proveFirstContactOffice(input:{enquiryId:string;contactId:
   receipts.push({id,messageId,filename,sha256,sizeBytes,contentVersion,kind,detectedFormat:a.format,detectedMime:a.detectedMime,processingStatus:a.processingStatus});
  }
  const native=substantive[0],a=native.analysis;
- if(a.metadata.skippedSheets||a.metadata.skippedRows||a.metadata.skippedPages||a.metadata.formulaCount||a.processingStatus!=="COMPLETED"||a.unreadable||a.ocrUsed||a.imagePages?.length||a.images?.length||excludedDocument.test(native.filename.replace(/[-_]/g," "))||
+ if(!a.metadata||a.metadata.skippedSheets||a.metadata.skippedRows||a.metadata.skippedPages||a.metadata.formulaCount||a.processingStatus!=="COMPLETED"||a.unreadable||a.ocrUsed||a.imagePages?.length||a.images?.length||excludedDocument.test(native.filename.replace(/[-_]/g," "))||
     excludedDocument.test(a.text.slice(0,1200))||(a.tables?.length??0)!==1)return null;
  const t=a.tables![0];
  if(t.confidence!=="HIGH"||t.workbook?.hidden||!t.pdf&&(!t.workbook||!t.sheet)||t.pdf&&(!t.page||a.pageCount!==1||t.pdf.notes?.length))return null;
@@ -78,12 +78,14 @@ export async function proveFirstContactOffice(input:{enquiryId:string;contactId:
  const first=demand.rows[0].rowNumber;
  if(t.workbook?t.workbook.rows.some(r=>r.rowNumber>=first&&!offsets.has(r.rowNumber)&&Object.values(r.cells).some(c=>c.value!==null&&String(c.value??"").trim())):
     t.rows.some(r=>!offsets.has(r.rowNumber)&&r.cells.some(c=>c.trim())))return null;
- const prior=demand.rows[0].headers[0]?.headerCells[0]?.address;
- if(t.workbook&&(!prior||demand.rows.some((r,i)=>r.rowNumber!==first+i)))return null;
+ const nativeHeader=t.workbook?.rows.find(r=>r.rowNumber===first-1);
+ if(t.workbook&&(!nativeHeader||demand.rows.some((r,i)=>r.rowNumber!==first+i)||
+   Object.values(nativeHeader.cells).filter(c=>String(c.value??"").trim()).length!==4||
+   Object.values(nativeHeader.cells).some(c=>commercial.test(String(c.value??"")))))return null;
  const rows:Omit<OfficeLine,"catalogue">[]=[];
  for(const [i,r] of demand.rows.entries()){
   if(!r.quantity||!Number.isFinite(r.quantity)||r.quantity<=0||r.issues.length||!r.unit||!["numeric","delimited_quantity"].includes(r.quantityMethod)||
-      !hasProductEvidence(r.description)||excludedDocument.test(r.description)||commercial.test(r.description)||r.fields.itemNumber?.value==null||
+      Object.values(r.otherFields??{}).some(c=>String(c.value??"").trim())||!hasProductEvidence(r.description)||excludedDocument.test(r.description)||commercial.test(r.description)||r.fields.itemNumber?.value==null||
       String(r.fields.itemNumber.value)!==String(i+1))return null;
   const fields={} as OfficeLine["fields"];
   for(const k of ["description","quantity","unit"] as const){
