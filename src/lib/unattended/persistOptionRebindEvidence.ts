@@ -1,6 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import { db } from "../db";
 import { parseJson, stringifyJson } from "../json";
+import { supplierSenderAttestationForMailboxReader } from "../email/supplierSenderAttestation";
 import { lockCommercialEnquiry } from "../commercial/enquiryLock";
 import { sourcingNow } from "./clock";
 import { hashPacket, type OptionMetadata } from "./sourceOptionsGroup";
@@ -62,13 +63,14 @@ export async function persistOptionRebindEvidence(i:{
       orderBy:[{receivedAt:"desc"},{id:"desc"}],take:101});
     const nativeId=typeof claim.providerNativeReplyId==="string"&&/^[a-z0-9_+=./-]{1,512}$/i.test(claim.providerNativeReplyId)?claim.providerNativeReplyId:null;
     const native=!!nativeId&&claim.providerReceivedAt===reply.receivedAt.toISOString(), boundNoPositiveTrust="INDEPENDENT_BUYER_AND_SUPPLIER_SKU_PROOF_NEEDED";
+    const senderAttestation=supplierSenderAttestationForMailboxReader(reply.provider);
     const rows=data.rows;
     const scopeChecks=meta.members.map(m=>{
       const options=rows.filter(r=>r?.lineId===m.lineId||r?.sourceLineKey===m.sourceLineKey||r?.lineNo===m.lineNo);
       if(!options.length)return null;
       const base={lineId:m.lineId,sourceLineKey:m.sourceLineKey,commerciallyUsable:false,
         authoredRows:options.length,rowDigests:options.map(r=>hashPacket([r.rawHeader,r.rawCells])),
-        requiredTrust:[boundNoPositiveTrust]};
+        requiredTrust:[boundNoPositiveTrust,"PROVIDER_ATTESTED_SUPPLIER_MAILBOX_REQUIRED"]};
       const no=(reason:string)=>({...base,reason});
       if(!native||!Number.isFinite(current.getTime())||reply.receivedAt<sentAt||reply.receivedAt>current)
         return no("CURRENT_PROCUREMENT_RECEIPT_UNVERIFIED");
@@ -95,13 +97,14 @@ export async function persistOptionRebindEvidence(i:{
           mailboxRole:"PROCUREMENT",mailboxAddress:reply.mailboxAddress!,supplierAddress:reply.fromAddress,provider:reply.provider,
           providerMessageId:parent.providerMessageId!,externalReplyId:nativeId!,inReplyTo:reply.inReplyTo!,
           replyFrom:reply.fromAddress,receiptAt:reply.receivedAt,providerReceivedAt:reply.receivedAt,sentAt,
-          latestReplyAt:reply.receivedAt,latestReplyId:nativeId!,senderVerification:"NOT_VERIFIED"}});
+          latestReplyAt:reply.receivedAt,latestReplyId:nativeId!,senderVerification:senderAttestation.status}});
       return {...base,sourceBodyHash:packet.sourceBodyHash,reason:check.kind==="OPTIONS_ONLY"?check.reason:"CURRENT_PROCUREMENT_RECEIPT_UNVERIFIED"};
     }).filter(r=>r!==null);
     if(!scopeChecks.length)return;
     const evidence={version:1,purpose:"OPTION_REBIND_DIAGNOSTIC_ONLY",provider:reply.provider,
       providerInboundId:nativeId,internetMessageId:reply.internetMessageId,providerOutboundId:parent.providerMessageId,rawBodyDigest:i.rawBodyDigest,
-      receivedAt:reply.receivedAt.toISOString(),nativeMailboxReceipt:native,supplierAuthentication:"NOT_VERIFIED",
+      receivedAt:reply.receivedAt.toISOString(),nativeMailboxReceipt:native,supplierAuthentication:senderAttestation.status,
+      supplierAuthenticationBlocker:senderAttestation.blocker,
       independentlyVerifiedSku:false,commerciallyUsable:false,lines:scopeChecks};
     const extractedJson=stringifyJson({...data,exactRebind:evidence});
     if(extractedJson===reply.extractedJson)return;

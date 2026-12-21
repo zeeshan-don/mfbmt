@@ -129,12 +129,14 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
    const proposalRows=proposals.flatMap(s=>JSON.parse(s.extractedJson??"{}").rows??[]);
    const rebind=JSON.parse(proposals[0]?.extractedJson??"{}").exactRebind;
    expect(rebind).toMatchObject({purpose:"OPTION_REBIND_DIAGNOSTIC_ONLY",nativeMailboxReceipt:true,provider:"GMAIL",providerInboundId:"native-options-"+scenario,providerOutboundId:delivery.providerMessageId,
-     supplierAuthentication:"NOT_VERIFIED",independentlyVerifiedSku:false,commerciallyUsable:false});
+     supplierAuthentication:"NOT_VERIFIED",supplierAuthenticationBlocker:"GMAIL_MESSAGE_API_NO_TRUSTED_SENDER_ATTESTATION",
+     independentlyVerifiedSku:false,commerciallyUsable:false});
    expect(rebind.lines).toHaveLength(7);
    expect(rebind.lines.map((r:{lineId:string})=>r.lineId)).toEqual(rows.map(r=>r.id));
    expect(rebind.lines.every((r:{reason:string;rowDigests:string[];requiredTrust:string[]})=>
      r.reason===(scenario==="unavailable"?"UNVERIFIED_NET_QUANTITY":"CURRENT_PROCUREMENT_RECEIPT_UNVERIFIED")&&
-     /^[a-f0-9]{64}$/.test(r.rowDigests[0])&&r.requiredTrust.includes("INDEPENDENT_BUYER_AND_SUPPLIER_SKU_PROOF_NEEDED"))).toBe(true);
+     /^[a-f0-9]{64}$/.test(r.rowDigests[0])&&r.requiredTrust.includes("INDEPENDENT_BUYER_AND_SUPPLIER_SKU_PROOF_NEEDED")&&
+     r.requiredTrust.includes("PROVIDER_ATTESTED_SUPPLIER_MAILBOX_REQUIRED"))).toBe(true);
    const genuineOffers=await db.sourcingOfferVersion.count(),ledgerAfterReply=await db.outboundMessage.findMany({select:{kind:true,status:true}});
    const final={rows:proposalRows,dbSentAt:delivery.sentAt?.toISOString(),providerMessageId:delivery.providerMessageId,receiptAt,supplierPoll,afterJobs,allSupplierReplies:await db.supplierEmailReply.findMany({select:{matchingStatus:true,extractionStatus:true,fromAddress:true,mailboxRole:true,subject:true,correlationJson:true}}),sourceRows:7,role:"PROCUREMENT",priceableOffers:genuineOffers,ledgerAfterReply,customerQuotes:await db.customerQuotation.count(),purchaseOrders:await db.purchaseOrder.count()};
    writeFileSync(join(receipt,"seven-reply-"+scenario+".json"),JSON.stringify(final,null,2));
