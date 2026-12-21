@@ -1,3 +1,4 @@
+import { currentOrderedPngScope,orderedPngTableId } from "../workflow/orderedPngTable";
 import {boundRodSpec,matchBoundRodListing} from "../sourcing/metricRodEvidence";
 import {anchorCapabilityMismatch} from "../sourcing/anchorCapability";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
@@ -1177,6 +1178,8 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
 
   const results: DiscoveredLine[] = [];
   const governorBudget = createGovernorRunBudget();
+  const rasterFor=(row:{extractedJson:string|null})=>parseJson<{procurementEvidence?:{tableId?:string;raster?:{sha256:string;cells?:[string,string,string,string]};rowNumber:number;sourceDocumentId:string}}>(row.extractedJson,{})?.procurementEvidence;
+  const orderedRaster=withinCap.some(row=>rasterFor(row)?.tableId===orderedPngTableId) ? await currentOrderedPngScope(enquiry).catch(()=>null) : null;
   for (const rawItem of withinCap) {
     let item = rawItem;
     const unit = procurementUnit(item.unit);
@@ -1186,6 +1189,19 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       !(item.reviewStatus === "CONFIRMED" && item.specConfirmedAt && visualReview.reviewed);
     const buyerGap = buyerSpecificationGap(item);
     const gasketHold = requisitionGasketDiscoveryHeld(item);
+    const raster=rasterFor(item);
+    const cells=raster?.raster?.cells;
+    const rasterHold=raster?.tableId===orderedPngTableId && (!orderedRaster || raster.raster?.sha256!==orderedRaster.sha256 ||
+      raster.sourceDocumentId!==orderedRaster.attachmentId || !Number.isInteger(raster.rowNumber) || raster.rowNumber<1 || raster.rowNumber>orderedRaster.count ||
+      !cells || cells[0]!==String(raster.rowNumber) || cells[1]!==item.description ||
+      !/^[0-9,]+$/.test(cells[2]) || Number(cells[2].replace(/,/g,""))!==Number(item.quantity) || procurementUnit(cells[3])!==unit);
+    if(rasterHold){
+      const reason="The retained original no longer matches this ordered image table. No sourcing was attempted.";
+      await db.sourcingDiscoveryLine.update({where:{enquiryId_enquiryItemId:{enquiryId,enquiryItemId:item.id}},
+        data:{status:"SKIPPED",resultJson:stringifyJson({action:"NONE",reason}),completedAt:now}});
+      results.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,action:"NONE",reason,qualified:[],evidenceCount:0});
+      continue;
+    }
     const intrinsicClarification = Boolean(buyerGap) || visualHold || gasketHold ||
       item.reviewStatus === "REJECTED" ||
       !unit ||

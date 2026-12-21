@@ -22,6 +22,7 @@ import { bodySupersessionIssue, retireProvisionalBodyReads } from "./verifiedBod
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { verifyBodySchedule,verifyNativeBodySchedule } from "../intake/bodyScheduleProof";
 import { readDemandTable } from "../intake/procurementTable";
+import { orderedTableDeclaration,readOrderedPngTable } from "./orderedPngTable";
 import { readIntactTableObservation } from "./retainedTableObservation";
 import { attachmentIntegrityDetail, proveAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
 import { passiveImageIntake, passiveCardReason, passiveImageReason } from "./passiveImageIntake";
@@ -943,6 +944,38 @@ export async function extractEnquiryById(
       }
     }
   }
+  // Only a complete, single original requested by a uniquely matched buyer can
+  // join the ordinary structured pipeline. A readable sibling in a mixed
+  // packet (including an unverified image) is never a full order schedule.
+  const orderedCandidate = process.env.ARGUS_ORDERED_TABLE_OCR==="true" &&
+    unattendedMode && !exactReplay && updateEnquiryStatus && sourceMessage?.channel==="EMAIL" &&
+    sourceMessage.direction==="INBOUND" && sourceMessage.bodyRetained && sourceMatches && !sourceIncomplete &&
+    !sourceHistoryHold && !authored?.hasHistoricalBody && !archivedBodyTables.length && flatBody.kind==="absent" &&
+    !sourceEmailFrom?.contradictory && sourceEmailFrom?.address && enquiry.contactId && enquiry.classification==="RFQ" &&
+    (enquiry.classificationConfidence??0)>=0.65 && enquiry.attachments.length===1 && packageResult?.documents.length===1 &&
+    !packageResult.summary.duplicates.length && !packet.rows.length && !packet.demandDocuments.length &&
+    !packet.references.length && packet.issues.length===1 && packet.decisions.length===2 &&
+    packet.decisions[1].role==="UNKNOWN" && packet.decisions[1].decision==="REVIEW" &&
+    packet.decisions[1].sourceDocumentId===enquiry.attachments[0].id &&
+    packet.issues[0]===packet.decisions[1].filename+": "+packet.decisions[1].rationale &&
+    orderedTableDeclaration(email.body);
+  const orderedBuyers=orderedCandidate && sourceEmailFrom?.address
+    ? await exactInboundEmailContacts(sourceEmailFrom.address) : [];
+  const orderedTable = orderedCandidate && orderedBuyers.length===1 &&
+    orderedBuyers[0].kind==="CUSTOMER" && orderedBuyers[0].id===enquiry.contactId &&
+    sourceMessage?.body && enquiry.contactId && packageResult &&
+    (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL"
+    ? await readOrderedPngTable({enquiryId:enquiry.id,messageId:sourceMessage.id,body:sourceMessage.body,
+      authored:email.body,contactId:enquiry.contactId,attachments:enquiry.attachments,readings:packageResult.documents,readOriginal:readAttachment})
+    : null;
+  if(orderedTable){
+    packet.rows.push(...orderedTable.rows);
+    packet.decisions[1]={...packet.decisions[1],role:"PROCUREMENT_DEMAND",decision:"EXTRACT_ROWS",confidence:0.96,
+      rationale:"Current buyer named this sole original and stated its item count; both whole-table reads agreed on each numbered row."};
+    packet.issues=[];
+    knownBodyCustomer=true;
+  }
+
   let bodyScheduleHeld = flatBody.kind!=="absent" && (!verifiedBody || packet.issues.length>0);
   const structured = extractProcurementRows(packet, {
     verifiedAuthoredBodyDocumentId: verifiedBody ? sourceMessage?.id : undefined,
@@ -990,7 +1023,7 @@ export async function extractEnquiryById(
   }
   if (hasAttachments && !packageResult) packet.issues.push("The document package could not be read.");
   let unreadableFiles = await db.attachment.count({
-    where: { enquiryId: enquiry.id,
+    where: { enquiryId: enquiry.id, ...(orderedTable ? {id:{not:orderedTable.proof.attachmentId}} : {}),
       // Generic OCR warnings keep the attachment partial. This sole card is an
       // exact corroboration of the authored order, not an unread demand file.
       ...(orderedCard && verifiedBody && structured.verification.length===0 ? {NOT:{
@@ -1152,7 +1185,7 @@ export async function extractEnquiryById(
     enquiryId: enquiry.id, items: sourceEmailFrom?.contradictory || verifiedVisual || (verifiedBody && !knownBodyCustomer && env.AI_FOR_UNKNOWN_SENDERS!=="true") ? [] : extraction.items,
     sourceDocuments: extractionDocuments, body: directMessage ? email.body : "",
   });
-  const packetEvidence = { governor, cardDemandVerification:orderedCard && verifiedBody && structured.verification.length===0 ? orderedCard.card : null, bodyVerification:verifiedBody && flatBody.kind==="verified" ? {method:"original_body_cells",scope:"source_body_rows_only",headersOriginal:flatBody.headersOriginal,completeBody:!flatBody.unresolvedContext,spans:flatBody.spans,...(flatBody.technicalAppendix?.length?{technicalAppendix:flatBody.technicalAppendix}:{}),...(flatBody.referenceAppendix?{requisitionAppendixReconciled:true,referenceAppendix:flatBody.referenceAppendix}:{})} : null, visualVerification: verifiedVisual?.method ?? null,
+  const packetEvidence = { governor, cardDemandVerification:orderedCard && verifiedBody && structured.verification.length===0 ? orderedCard.card : null, bodyVerification:verifiedBody && flatBody.kind==="verified" ? {method:"original_body_cells",scope:"source_body_rows_only",headersOriginal:flatBody.headersOriginal,completeBody:!flatBody.unresolvedContext,spans:flatBody.spans,...(flatBody.technicalAppendix?.length?{technicalAppendix:flatBody.technicalAppendix}:{}),...(flatBody.referenceAppendix?{requisitionAppendixReconciled:true,referenceAppendix:flatBody.referenceAppendix}:{})} : null, visualVerification: verifiedVisual?.method ?? null, orderedRasterVerification:orderedTable?.proof ?? null,
     roles: [...packet.decisions, ...(packageResult?.summary.duplicates ?? []).flatMap((duplicate) => {
       const original = packet.decisions.find((entry) => entry.sourceDocumentId === duplicate.duplicateOf);
       return original ? [{ ...original, sourceDocumentId: duplicate.attachmentId, filename: duplicate.filename,
@@ -1689,9 +1722,9 @@ export async function extractEnquiryById(
     enquiryId:enquiry.id,messageId:sourceMessage?.id,autonomous:ownerProductAutomation,
     knownBuyer:knownBodyCustomer,requiresReview,retainedIndexedNotes,retainedRequisitionNotes,
     ...(retainedBodyWithPendingImage && orderedContextNote?{orderedContextNote}:{}),
-    fullyRead:verifiedBody && flatBody.kind==="verified" && (!flatBody.unresolvedContext || retainedIndexedNotes || retainedRequisitionNotes || retainedBodyWithPendingImage) &&
+    fullyRead:!!orderedTable || (verifiedBody && flatBody.kind==="verified" && (!flatBody.unresolvedContext || retainedIndexedNotes || retainedRequisitionNotes || retainedBodyWithPendingImage) &&
       (!hasAttachments || !!passivelyPendingImage || !!orderedCard) &&
-      sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" && enquiry.classification==="RFQ",
+      sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" && enquiry.classification==="RFQ"),
     independentHold:!!(sourceEmailFrom?.contradictory || sourceIncomplete || sourceHistoryHold || ambiguousEmailQuantity ||
       ambiguousBodyTableQuantity || (bodyScheduleHeld && !sourceOnlyInfo) || deadlineExpired ||
       (!passivelyPendingImage && (unreadableFiles || autoSourcingBlocked)) ||

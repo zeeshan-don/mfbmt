@@ -35,18 +35,30 @@ function otsuThreshold(gray:Buffer):number|null {
  * Keep the original diagnostic and unresolved sibling in every outcome. */
 export async function readIntactTableObservation(diagnostic:Diagnostic, attachments:readonly Stored[],
   readOriginal:(location:string)=>Promise<Buffer>) {
-  const dataPath=process.env.ARGUS_LOCAL_TABLE_OCR_DATA;
-  if (!dataPath || !path.isAbsolute(dataPath) || /^[/\\]{2}/.test(dataPath) || path.basename(dataPath)!=="eng.traineddata") return null;
   if(diagnostic.files.length!==2||attachments.length!==2||new Set(diagnostic.files.map(x=>x.id)).size!==2||
     new Set(diagnostic.files.map(x=>x.sha256)).size!==2||diagnostic.files.filter(x=>x.structure==="UNVERIFIED").length!==1)return null;
   const f=diagnostic.files.find(x=>x.structure==="SINGLE_FRAME");
   const stored=f && attachments.find(x=>x.id===f.id);
   if (!f||!stored||stored.messageId!==diagnostic.messageId||stored.sha256!==f.sha256||
     stored.sizeBytes!==f.sizeBytes||f.sizeBytes<33||f.sizeBytes>MAX_FILE) return null;
+  const source=await readIntactLocalPng(stored,readOriginal);
+  if(!source)return null;
+  const result=evaluateUnassignedVisualTableEvidence({mode:"local-ocr-rehearsal",context:"CURRENT_BUYER_REQUEST",...source});
+  if(result.status!=="unassigned")return null;
+  return {version:1, messageId:diagnostic.messageId,enquiryId:diagnostic.enquiryId,attachmentId:f.id,
+    sourceWidth:source.receipt.width,sourceHeight:source.receipt.height,method:"TESSERACT_TWO_PREPROCESSINGS",...result};
+}
+
+/** Read from a hash-bound stored PNG, with explicit local language data only.
+ * This parser cannot establish the PNG's purpose in the current email. */
+export async function readIntactLocalPng(f:Stored,readOriginal:(location:string)=>Promise<Buffer>) {
+  const dataPath=process.env.ARGUS_LOCAL_TABLE_OCR_DATA;
+  if (!dataPath || !path.isAbsolute(dataPath) || /^[/\\]{2}/.test(dataPath) || path.basename(dataPath)!=="eng.traineddata") return null;
+  if(!/^[a-f0-9]{64}$/.test(f.sha256)||!Number.isSafeInteger(f.sizeBytes)||f.sizeBytes<33||f.sizeBytes>MAX_FILE)return null;
   try {
     const dataStat=await stat(dataPath);
     if(!dataStat.isFile()||dataStat.size<1||dataStat.size>MAX_DATA)return null;
-    const original=await readOriginal(stored.storagePath);
+    const original=await readOriginal(f.storagePath);
     if(original.length!==f.sizeBytes||createHash("sha256").update(original).digest("hex")!==f.sha256||
       originalFrameCount(original,"PNG")!==1) return null;
     const width=original.readUInt32BE(16), height=original.readUInt32BE(20);
@@ -75,11 +87,7 @@ export async function readIntactTableObservation(diagnostic:Diagnostic, attachme
           if(!data.tsv)return null;
           passes.push({profile,tsv:data.tsv});
         }
-        const result=evaluateUnassignedVisualTableEvidence({mode:"local-ocr-rehearsal",context:"CURRENT_BUYER_REQUEST",
-          original,receipt:{sha256:f.sha256,byteLength:f.sizeBytes,width,height,originalFrameCount:1},passes});
-        if(result.status!=="unassigned")return null;
-        return {version:1, messageId:diagnostic.messageId, enquiryId:diagnostic.enquiryId, attachmentId:f.id,
-          sourceWidth:width,sourceHeight:height,method:"TESSERACT_TWO_PREPROCESSINGS",...result};
+        return {original,receipt:{sha256:f.sha256,byteLength:f.sizeBytes,width,height,originalFrameCount:1},passes};
       };
       return await Promise.race([run(),new Promise<null>(resolve=>{timer=setTimeout(()=>{expired=true;resolve(null);},30000);})]);
     } finally {expired=true;if(timer)clearTimeout(timer);if(worker)await worker.terminate().catch(()=>{});}
