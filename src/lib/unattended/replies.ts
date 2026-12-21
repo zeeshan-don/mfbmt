@@ -1,3 +1,4 @@
+import { getMailboxConnection, isSplitMailboxMode } from "../email/mailboxes";
 import { nativeOfferQuantityIssue } from "./native-offer-quantity";
 import { loadNativeProposalScope, provisionalOfferReason } from "./nativeProposalScope";
 import { SUPPLIER_CLARIFICATION_TERMS, SUPPLIER_NEGOTIATION_TERMS } from "./commercialWording";
@@ -468,6 +469,48 @@ export async function ingestUnattendedSupplierReply(
       };
     }
   }
+
+  // Native autonomous offers use the same connected Procurement principal as
+  // company-wide sourcing. A correlation ID is not permission to apply a reply
+  // delivered to Sales, before the actual request, or older than a prior quote.
+  if (policy.commercialWorkflow === "OWNER_APPROVAL" && await isSplitMailboxMode()) {
+    const procurement = await getMailboxConnection("PROCUREMENT");
+    const envelopeAt = input.providerReceivedAt?.getTime();
+    const request = await db.sourcingMessage.findFirst({
+      where: { threadId: thread.id, enquiryId: thread.enquiryId,
+        kind: { in: ["RFQ_INITIAL", "RFQ_AMENDMENT"] }, status: "SENT", sentAt: { not: null } },
+      orderBy: [{ sentAt: "desc" }, { id: "desc" }],
+    });
+    const receipt = request?.outboundMessageId ? await db.outboundMessage.findUnique({
+      where: { id: request.outboundMessageId },
+      select: { organizationId: true, status: true, kind: true, providerMessageId: true, operationKey: true,
+        recipient: true, sentAt: true, mailboxRole: true },
+    }) : null;
+    const newer = await db.sourcingOfferVersion.findFirst({
+      where: { threadId: thread.id, receivedAt: { gt: receivedAt } },
+      select: { id: true },
+    });
+    let reason: string|null=null;
+    if (!procurement || procurement.status !== "CONNECTED" || procurement.provider !== input.provider ||
+        procurement.address.trim().toLowerCase() !== input.mailboxAddress?.trim().toLowerCase() || input.mailboxRole !== "PROCUREMENT")
+      reason="The reply did not arrive in the active Procurement inbox.";
+    else if (!["CORRELATION_TOKEN", "PROVIDER_THREAD", "IN_REPLY_TO"].includes(found.method))
+      reason="The reply has no reference to the active supplier RFQ.";
+    else if (!Number.isSafeInteger(envelopeAt) || receivedAt.getTime()!==envelopeAt || receivedAt.getTime()>now.getTime() ||
+        !thread.firstSentAt || !request?.sentAt || !receipt?.sentAt || receipt.organizationId!==thread.organizationId ||
+        receipt.status!=="SENT" || receipt.kind!=="SUPPLIER_RFQ" || receipt.mailboxRole!=="PROCUREMENT" ||
+        !request.providerMessageId || receipt.providerMessageId!==request.providerMessageId || receipt.operationKey!==request.operationKey ||
+        receipt.recipient.trim().toLowerCase()!==thread.supplierEmail.trim().toLowerCase() ||
+        request.sentAt.getTime()!==receipt.sentAt.getTime() || receivedAt<=request.sentAt)
+      reason="Provider receipt does not prove a reply after the active sent RFQ.";
+    else if (newer) reason="A newer supplier response has already been recorded.";
+    if(reason){
+      await db.sourcingEvent.create({data:{enquiryId:thread.enquiryId,threadId:thread.id,
+        type:"reply.native_scope_ignored",payloadJson:stringifyJson({externalMessageId:input.externalMessageId,reason})}});
+      return {handled:true,status:"NEEDS_REVIEW",threadId:thread.id,enquiryId:thread.enquiryId,reason};
+    }
+  }
+
 
   const inbound = await parseInboundBody({ plain: input.body, html: input.bodyHtml });
   const parsed = await parseSupplierReply({
