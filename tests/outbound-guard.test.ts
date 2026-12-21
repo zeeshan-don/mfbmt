@@ -13,6 +13,13 @@ describe("E2E outbound recipient guard", () => {
     expect(decision.allowed).toBe(false);
   });
 
+  it.each([
+    ["buyer@example.test", "buyer@example.test"],
+    ["supplier@example.test", "@example.test"],
+  ])("keeps deny mode closed irrespective of configured recipients", (recipient, allowlist) => {
+    expect(outboundRecipientDecision(recipient, " DENY ", allowlist).allowed).toBe(false);
+  });
+
   it("allows an exact allowlisted address only", () => {
     const allowlist = "e2e-supplier-a@example.test, e2e-customer@example.test";
     expect(outboundRecipientDecision("e2e-supplier-a@example.test", "allowlist", allowlist).allowed).toBe(true);

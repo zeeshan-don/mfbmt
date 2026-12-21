@@ -38,6 +38,11 @@ export function outboundRecipientDecision(
   const parsedMode = parseOutboundMode(mode);
   if (parsedMode === "off") return { allowed: true };
 
+  // Deny is an independent kill switch: retained allowlist entries are inert.
+  if (parsedMode === "deny") {
+    return { allowed: false, reason: "Outbound email is disabled in this test environment." };
+  }
+
   const address = to.trim().toLowerCase();
   if (parsedMode === "invalid") {
     // An unreadable setting must fail closed: a typo should never silently
