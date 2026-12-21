@@ -62,8 +62,8 @@ it("observes four real mail-worker outcomes without treating an empty review que
    expect(process.env.NODE_ENV).toBe("test");
    expect(process.env.ARGUS_TRANSPORT).toBe("recording");
    expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");
-   expect(process.env.OCR_LANG_PATH).toBeTruthy();
-   env.OCR_PROVIDER="auto";env.OCR_LANG_PATH=process.env.OCR_LANG_PATH;
+   const training=process.env.OCR_LANG_PATH;if(!training)throw Error("Offline local OCR data required");
+   env.OCR_PROVIDER="auto";env.OCR_LANG_PATH=training;
  }
  const img=ocrCycle?await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="2430" height="440"><rect width="2430" height="440" fill="#fff"/>'+
    ["Material No. "+cardNumber+" Material List. "+cardDescription,"Description: "+cardDescription,"Unit: EA","End of material card."].map((x,i)=>'<text x="25" y="'+(68+96*i)+'" fill="#000" font-family="Arial" font-size="40">'+x+'</text>').join("")+"</svg>")).png().toBuffer():null;
