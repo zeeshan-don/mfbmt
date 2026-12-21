@@ -18,6 +18,10 @@ it("proves actual written WhatsApp line provenance without changing quantities o
   {lineNo:2,sourceLine:3,description:"SS M10 LOCKNUT",quantity:95,writtenUnit:"PCS"},
  ]);
 });
+it("compares persisted ordinals rather than the accidental storage iteration order",()=> {
+ expect(verify({...base,lines:[rows[1],rows[0]]})).toEqual(verify(base));
+ expect(verify({...base,lines:[rows[0],{...rows[1],lineNo:1}]})).toBeNull();
+});
 it.each([
  ["unwritten unit", input(text.replace("95PCS","95"))],
  ["quoted prior request", input("Forwarded message:\n> "+text.replaceAll("\n","\n> "))],

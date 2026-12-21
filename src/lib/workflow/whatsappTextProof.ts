@@ -20,9 +20,11 @@ export function verifyRetainedWhatsAppProducts(input:{ source:NativeSource|null;
  if(proof.kind!=="verified" || proof.table.id!=="email-body:compact-numbered:1" ||
    proof.unresolvedContext || proof.table.rows.length!==input.lines.length ||
    !input.lines.length || input.lines.length>100) return null;
+ // The database read is unordered; each persisted ordinal must still match exactly.
+ const saved=[...input.lines].sort((a,b)=>a.lineNo-b.lineNo);
  const checked=[];
  for(const [idx,row] of proof.table.rows.entries()){
-  const line=input.lines[idx]; const [ordinal,description,quantity,unit]=row.cells,amount=Number(quantity);
+  const line=saved[idx]; const [ordinal,description,quantity,unit]=row.cells,amount=Number(quantity);
   // Only positive, unambiguous integer counts; preserve written quantities and labels.
   if(line.lineNo!==idx+1 || ordinal!==String(idx+1) || line.description!==description ||
    !/^[1-9]\d{0,8}$/.test(quantity) || !Number.isSafeInteger(amount) || amount!==line.quantity ||
