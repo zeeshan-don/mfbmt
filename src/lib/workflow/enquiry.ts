@@ -22,6 +22,7 @@ import { bodySupersessionIssue, retireProvisionalBodyReads } from "./verifiedBod
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { verifyBodySchedule,verifyNativeBodySchedule } from "../intake/bodyScheduleProof";
 import { readDemandTable } from "../intake/procurementTable";
+import { readIntactTableObservation } from "./retainedTableObservation";
 import { attachmentIntegrityDetail, proveAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
 import { passiveImageIntake, passiveImageReason } from "./passiveImageIntake";
 import { recordedOpaquePackagingUnit, passiveProductRouting, passiveProductReviewReason, passiveProductReadyReason } from "./passiveProductRouting";
@@ -30,7 +31,7 @@ import { proveOrderedScrewAssemblyBody, orderedScrewAssemblyDraft } from "../int
 import { procurementUnit } from "../catalog/procurementUnits";
 import { runSourcingForItem } from "../sourcing/engine";
 import {
-  assertAllowedUpload,
+  assertAllowedUpload, readAttachment,
   saveAttachmentForOrganization,
   storageReadiness,
 } from "../storage";
@@ -1667,6 +1668,7 @@ export async function extractEnquiryById(
     (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL";
   const imagePending=ownerImageRouting ? potentialImages : null;
   const attachmentIntegrityDiagnostic=ownerImageRouting ? possibleIntegrityIssue : null;
+  const tableObservation = attachmentIntegrityDiagnostic ? await readIntactTableObservation(attachmentIntegrityDiagnostic,enquiry.attachments,readAttachment) : null;
   const imageStructureUnverified = !items.length && packageResult?.documents.some(({originalBytesVerified,analysis})=>
     originalBytesVerified===true && analysis.format==="PNG" && analysis.metadata?.imageReaderState==="OCR_DISABLED" &&
     analysis.metadata?.frameCount===null);
@@ -1690,7 +1692,7 @@ export async function extractEnquiryById(
           scope:"body_only",rowCount:items.length,layout:isolatedBodyLayout?.table.id,pendingAttachment:passivelyPendingImage,
         }} : {}),
       }, catalogEntries: [...catalogEntries.values()], argusProductRouting:productRouting, argusImageIntakePending:imagePending,
-        argusAttachmentIntegrityDiagnostic:attachmentIntegrityDiagnostic }),
+        argusAttachmentIntegrityDiagnostic:attachmentIntegrityDiagnostic, ...(tableObservation ? {argusUnassignedTableObservation:tableObservation} : {}) }),
       customerName: enquiry.customerName ?? extraction.extraction.customerName ?? undefined,
       deliveryLocation: context?.deliveryLocation ?? extraction.extraction.deliveryLocation ?? undefined,
       deliveryDate: requestedDeliveryDate ?? undefined,
