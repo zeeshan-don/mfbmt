@@ -968,7 +968,7 @@ export async function extractEnquiryById(
     ? await readOrderedPngTable({enquiryId:enquiry.id,messageId:sourceMessage.id,body:sourceMessage.body,
       authored:email.body,contactId:enquiry.contactId,attachments:enquiry.attachments,readings:packageResult.documents,readOriginal:readAttachment})
     : null;
-  const orderedTable=orderedTableProof?.proof && (!enquiry.items.length || orderedPngRowsMatch(enquiry.items,orderedTableProof.proof)) ? orderedTableProof : null;
+  const orderedTable=orderedTableProof && "proof" in orderedTableProof && (!enquiry.items.length || orderedPngRowsMatch(enquiry.items,orderedTableProof.proof)) ? orderedTableProof : null;
   if(orderedTable){
     packet.rows.push(...orderedTable.rows);
     packet.decisions[1]={...packet.decisions[1],role:"PROCUREMENT_DEMAND",decision:"EXTRACT_ROWS",confidence:0.96,
@@ -1773,7 +1773,7 @@ export async function extractEnquiryById(
     imageContacts[0].id===enquiry.contactId &&
     (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL";
   const imagePending=ownerImageRouting ? potentialImages : null;
-  const orderedTablePending=orderedTableProof?.pending && !items.length && !enquiry.items.length && !deadlineExpired &&
+  const orderedTablePending=orderedTableProof && "pending" in orderedTableProof && !items.length && !enquiry.items.length && !deadlineExpired &&
     !structured.verification.length && !legacy && !extraction.aiError && !governor.held &&
     !imagePending && !possibleIntegrityIssue ? orderedTableProof.pending : null;
   const attachmentIntegrityDiagnostic=ownerImageRouting ? possibleIntegrityIssue : null;
