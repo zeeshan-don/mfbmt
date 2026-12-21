@@ -120,12 +120,16 @@ it("matches explicit returned proposal quantities and one safe negotiation on re
   const d=JSON.parse(row.metadataJson).members[0].description;
   const text="Line | Description | Quoted qty | Unit | Unit price | Currency | Available qty | MOQ | Deviations\n"+
    "1 | "+d+" | 25 | EA | 3.25 | AED | 10 | 50 | None";
-  const reply={provider:"MICROSOFT365" as const,externalMessageId:"option-e2e-reply",internetMessageId:"<revised-request@argus-opt-supplier.test>",from:x.from,subject:"Re: "+row.subject,inReplyTo:row.providerMessageId,
+  const reply={providerReceivedAt:new Date(),provider:"MICROSOFT365" as const,externalMessageId:"option-e2e-reply",internetMessageId:"<revised-request@argus-opt-supplier.test>",from:x.from,subject:"Re: "+row.subject,inReplyTo:row.providerMessageId,
     mailboxRole:"PROCUREMENT",mailboxAddress:procurement,body:text};
-  for(const overrides of [{from:"other@else.test"},{mailboxRole:"SALES"},{receivedAt:new Date(0)},{inReplyTo:"rec-unrelated"}]){
+  for(const overrides of [{from:"other@else.test"},{mailboxRole:"SALES"},{providerReceivedAt:new Date(0)},{providerReceivedAt:new Date(Date.now()+300000)},{inReplyTo:"rec-unrelated"}]){
    await expect(ingestSupplierReply({...reply,...overrides})).resolves.toMatchObject({status:"UNMATCHED"});
    expect(await db.supplierEmailReply.count()).toBe(0);
   }
+  const fallback={...reply,externalMessageId:"option-no-native-time",providerReceivedAt:undefined};
+  await expect(ingestSupplierReply(fallback)).resolves.toMatchObject({status:"MATCHED"});
+  expect(getRecordedTransportMessages()).toHaveLength(1);
+  reply.providerReceivedAt=new Date();
   await expect(ingestSupplierReply(reply)).resolves.toMatchObject({status:"MATCHED"});
   const r=await db.supplierEmailReply.findFirstOrThrow({where:{externalMessageId:reply.externalMessageId}});
   expect(JSON.parse(r.extractedJson??"{}").rows[0]).toMatchObject({lineId:x.l,quotedQty:25,availableQty:10,moq:50,unitPrice:3.25,currency:"AED",commerciallyUsable:false});
@@ -136,7 +140,7 @@ it("matches explicit returned proposal quantities and one safe negotiation on re
   await expect(ingestSupplierReply(reply)).resolves.toMatchObject({status:"MATCHED",duplicate:true});
   await runUnattendedForEnquiry(x.e);
   expect(getRecordedTransportMessages()).toHaveLength(2);
-  const revision={...reply,externalMessageId:"option-e2e-revision",inReplyTo:negotiation.providerMessageId,subject:negotiation.subject,body:text.replace("3.25 | AED | 10 | 50","3.1 | AED | 25 | 1")};
+  const revision={...reply,providerReceivedAt:new Date(),externalMessageId:"option-e2e-revision",inReplyTo:negotiation.providerMessageId,subject:negotiation.subject,body:text.replace("3.25 | AED | 10 | 50","3.1 | AED | 25 | 1")};
   await expect(ingestSupplierReply(revision)).resolves.toMatchObject({status:"MATCHED"});
   const amended=await db.supplierEmailReply.findFirstOrThrow({where:{externalMessageId:revision.externalMessageId}});
   expect(JSON.parse(amended.extractedJson??"{}").rows[0]).toMatchObject({moq:1,availableQty:25,unitPrice:3.1,commerciallyUsable:false});
