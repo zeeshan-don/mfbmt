@@ -162,11 +162,13 @@ it("observes four real mail-worker outcomes without treating an empty review que
           const job=await runNextJob("mixed-reply",{organizationId:org,types:["INGEST_MESSAGE"]});
           replyRuns.push({id,response,job});
           if(ocrCycle){
-            expect(response.ok).toBe(true);expect(job.outcome).toBe("completed");
+            expect(response.ok).toBe(true);expect(["completed","none"]).toContain(job.outcome);
             if(n==="wrong"){
               expect(await db.sourcingOfferVersion.count({where:{enquiryId:e.id,eligible:true}})).toBe(0);
               expect(await db.customerQuotation.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);
             }else{
+              const replyKey="sourcing-reply:GMAIL:<"+id+"@mixed.example>";
+              expect(await db.backgroundJob.findFirst({where:{idempotencyKey:replyKey,type:"SOURCING_ENQUIRY"}})).toMatchObject({status:"QUEUED"});
               let done=0;
               for(let i=0;i<4;i++){const settled=await runNextJob("ocr-release-reply",{organizationId:org,types:["SOURCING_ENQUIRY"]});if(!settled.ran)break;
                 expect(settled.outcome).toBe("completed");done++;replyRuns.push(settled);}

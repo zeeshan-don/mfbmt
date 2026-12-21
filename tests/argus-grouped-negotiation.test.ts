@@ -1,4 +1,3 @@
-import { verifiedMailboxReceiptTime } from "../src/lib/email/verified-receipt-time";
 import { proveAmendedPrice } from "../src/lib/unattended/company-amendment-price-proof";
 import { parseSupplierReply } from "../src/lib/unattended/extract";
 import { tableQuoteBasis, textQuoteBasis } from "../src/lib/unattended/quoted-quantity-basis";
