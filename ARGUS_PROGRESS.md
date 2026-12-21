@@ -23,3 +23,4 @@ The only master status checklist is [ARGUS_ACCEPTANCE_CRITERIA.md](ARGUS_ACCEPTA
 - From real simulated Gmail intake across four starting inventory cases: 7/7 rows each, three cases produced one grouped recorded procurement RFQ each, verified full did not, seven original supplier options per applicable case plus the revision parsed and retained. Exact-price promotion and final approvals remained zero in this nonbinding scenario. No external sends or paid calls.
 - Original latest active release and the private local pin are independent. Release/rollout unchanged; never infer live readiness from this checkout.
 
+- RC4 evidence: `4cc775f4ddc8700d901207a1dbe1ee4cc37d9ad7`, receipt `master-rc4-scoped`. Strict TypeScript passed. Scoped offline output: Tests  26 passed (26). Only the follow-on supplier attachment paths are rerun in RC5; the archived and external stages remain tracked in the master QA checklist.
