@@ -1,3 +1,4 @@
+import { currentMessageScope } from "../ai/currentMessageIntent";
 import {currentAutonomousOrderedTable,currentUnverifiedOrderedTable} from "./orderedPngTable";
 import { currentAttachmentIntegrityDiagnostic, integrityContactSelect, integrityFilesSelect, integrityMessageSelect,
   readAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
@@ -83,6 +84,68 @@ export function createEnquiryDealKeyResolver(orders: Array<{ id: string; enquiry
     const orderIds = orderIdsByEnquiry.get(enquiryId) ?? [];
     return orderIds.length === 1 ? `order:${orderIds[0]}` : `enquiry:${enquiryId}`;
   };
+}
+
+type PendingAcceptanceIdentity = {
+  id: string;
+  quotationId: string;
+  quotationVersion: number;
+  customerPoNumber: string | null;
+  salesOrderId: string | null;
+  fromAddress: string | null;
+  bodySummary: string | null;
+  customerId: string | null;
+};
+
+type ActiveOrderIdentity = {
+  id: string;
+  quotationId: string;
+  quotationVersion: number;
+  customerPoNumber: string | null;
+  customerEmail: string | null;
+  customerId: string | null;
+};
+
+const poReference = (ref: string | null) => ref?.trim() || null;
+const buyerAddress = (address: string | null) => address?.trim().toLowerCase() || null;
+
+function authoredBuyerPoReference(review: Pick<PendingAcceptanceIdentity, "bodySummary" | "customerPoNumber">) {
+  const expected = poReference(review.customerPoNumber);
+  if (!expected || !review.bodySummary) return null;
+  // The extraction field on a pending review is a suggestion, not identity proof.
+  // Match a clearly written header in the current authored body, never quoted history.
+  const { body } = currentMessageScope(review.bodySummary, null, "EMAIL");
+  const refs = body.split(/\r?\n/).flatMap(line => {
+    const m = /^\s*(?:purchase\s+order|p\.?o\.?)(?:\s+(?:no\.?|number|ref\.?))?\s*[:#]\s*([a-z0-9][a-z0-9._/\-]{0,119})\s*$/i.exec(line);
+    return m ? [m[1]] : [];
+  });
+  return refs.length === 1 && refs[0] === expected ? refs[0] : null;
+}
+
+
+/**
+ * An enquiry or even a quotation can be referenced by separate customer POs.
+ * Correlate only a persisted order link or the unique matching buyer, customer
+ * authored PO reference, quotation and revision. Distinct/ambiguous reviews remain
+ * separately discoverable without changing either financial decision.
+ */
+export function customerAcceptanceDealKey(review: PendingAcceptanceIdentity, orders: readonly ActiveOrderIdentity[]) {
+  const standalone = `customer-acceptance:${review.id}`;
+  const ref = poReference(review.customerPoNumber);
+  const sender = buyerAddress(review.fromAddress);
+  const scoped = orders.filter(order => order.quotationId === review.quotationId &&
+    order.quotationVersion === review.quotationVersion &&
+    (!review.customerId || !order.customerId || order.customerId === review.customerId));
+
+  if (review.salesOrderId) {
+    const linked = scoped.find(order => order.id === review.salesOrderId);
+    const orderPo = linked ? poReference(linked.customerPoNumber) : null;
+    return linked && (!ref || !orderPo || ref === orderPo) ? `order:${linked.id}` : standalone;
+  }
+  if (!ref || !sender || !authoredBuyerPoReference(review)) return standalone;
+  const samePo = scoped.filter(order => poReference(order.customerPoNumber) === ref &&
+    buyerAddress(order.customerEmail) === sender);
+  return samePo.length === 1 ? `order:${samePo[0].id}` : standalone;
 }
 
 function agePriority(date: Date, now: Date, overdueMs: number): OwnerWorkPriority {
@@ -189,7 +252,7 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
       where: { status: { in: ["AWAITING_APPROVAL", "APPROVED"] } },
       orderBy: { createdAt: "asc" },
       take: 20,
-      include: { salesOrder: { select: { id: true, orderNumber: true, customerName: true } }, supplier: { select: { name: true } } },
+      include: { salesOrder: { select: { id: true, orderNumber: true, customerName: true, customerPoNumber: true } }, supplier: { select: { name: true } } },
     }),
     db.purchaseOrder.findMany({
       where: {
@@ -283,7 +346,8 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
       where: { status: { notIn: ["CLOSED", "CANCELLED"] } },
       orderBy: { updatedAt: "asc" },
       take: 100,
-      select: { id: true, enquiryId: true, orderNumber: true, customerName: true, status: true, updatedAt: true },
+      select: { id: true, enquiryId: true, orderNumber: true, customerName: true, status: true, updatedAt: true,
+        quotationId: true, quotationVersion: true, customerPoNumber: true, customerEmail: true, customerId: true },
     }),
   ]);
 
@@ -387,12 +451,13 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
   }
 
   for (const review of acceptances) {
+    const customerPo = authoredBuyerPoReference(review);
     add({
       id: `customer-acceptance:${review.id}`,
-      dealKey: dealKeyForEnquiry(review.quotation.enquiryId),
+      dealKey: customerAcceptanceDealKey(review, activeOrders),
       kind: "CUSTOMER_ACCEPTANCE",
       title: "Review customer acceptance or PO",
-      detail: `${review.quotation.customerName} · ${review.quotation.quoteNumber} v${review.quotationVersion} · Received ${formatDate(review.receivedAt, timeZone)}.`,
+      detail: `${review.quotation.customerName} · ${customerPo ? `Customer PO ${customerPo} · ` : ""}${review.quotation.quoteNumber} v${review.quotationVersion} · Received ${formatDate(review.receivedAt, timeZone)}.`,
       action: "Compare with quotation",
       href: `/orders/acceptance/${review.id}`,
       priority: "urgent",
@@ -407,7 +472,7 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
       dealKey: `order:${po.salesOrder.id}`,
       kind: awaitingApproval ? "PURCHASE_ORDER_APPROVAL" : "PURCHASE_ORDER_SEND",
       title: awaitingApproval ? "Approve supplier purchase order" : "Send approved supplier purchase order",
-      detail: `${po.supplier.name} · ${po.poNumber} · ${po.salesOrder.customerName} · ${po.salesOrder.orderNumber}`,
+      detail: `${po.supplier.name} · ${po.poNumber} · ${po.salesOrder.customerName} · ${po.salesOrder.orderNumber}${po.salesOrder.customerPoNumber ? ` · Customer PO ${po.salesOrder.customerPoNumber}` : ""}`,
       action: awaitingApproval ? "Review purchase order" : "Send approved PO",
       href: `/orders/${po.salesOrder.id}`,
       priority: "high",
