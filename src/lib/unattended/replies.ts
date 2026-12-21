@@ -488,7 +488,7 @@ export async function ingestUnattendedSupplierReply(
     }) : null;
     const newer = await db.sourcingOfferVersion.findFirst({
       where: { threadId: thread.id, receivedAt: { gt: receivedAt } },
-      select: { id: true },
+      select: { id: true, receivedAt: true },
     });
     let reason: string|null=null;
     if (!procurement || procurement.status !== "CONNECTED" || procurement.provider !== input.provider ||
