@@ -1,4 +1,6 @@
-import { createHash } from "node:crypto";
+import { buildOptionsGroup, groupMeta, hashPacket, planOptionReservations, type OptionMetadata as Meta } from "./sourceOptionsGroup";
+import { readOptionReplyRows } from "./sourceOptionsReplyRows";
+import { resolveOptionInventory } from "./optionInventory";
 import type { Prisma } from "@prisma/client";
 import { db } from "../db";
 import { requireTenantId } from "../tenant";
@@ -10,11 +12,12 @@ import { sourcingNow } from "./clock";
 import { prepareSourceOptions, readOptionsDiscoveryObservation, type OptionPacket } from "./sourceOptionsHandoff";
 import { normalizeOutreachEmail } from "./outreachShortlist";
 import { recordWithNoProvider } from "./transport";
-import type { SourcingPolicyRecord } from "./policy";
+import { negotiationPermission, type SourcingPolicyRecord } from "./policy";
+import { optionFollowupText } from "./sourceOptionsFollowup";
 
 export const OPTIONS_REHEARSAL_KIND="SUPPLIER_OPTIONS_REHEARSAL";
+export const OPTIONS_RECORDED_NEGOTIATION="SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL";
 type Client=Prisma.TransactionClient;
-const packetDigest=(p:OptionPacket)=>createHash("sha256").update(JSON.stringify(p)).digest("hex");
 const address=(value:unknown)=>{
  const normalized=normalizeOutreachEmail(value);
  return normalized&&/^[a-z0-9._+-]+@[a-z0-9.-]+\.test$/.test(normalized)?normalized:null;
@@ -86,26 +89,25 @@ async function currentPackets(c:Client,organizationId:string,enquiryId:string) {
  // Do not consume an extra contact if any normal path has already reserved this source line.
  const exactReserved=new Set([...legacy,...round,...manual].map(r=>r.enquiryItemId?keyById.get(r.enquiryItemId):null));
  const byId=new Map(suppliers.map(s=>[s.id,s]));
+ const inventory=enquiry.items;
  const packets=new Map<string,OptionPacket>();
  for(const observationRow of observations){
   const observation=readOptionsDiscoveryObservation(observationRow),brief=briefs.get(observationRow.enquiryItemId);
-  const item=enquiry.items.find(i=>i.id===observationRow.enquiryItemId),s=observation&&byId.get(observation.supplierId);
-  if(!observation||!brief||!item||!s||exactReserved.has(brief.sourceKey)||item.quantityToSource==null||
+  const item=inventory.find(i=>i.id===observationRow.enquiryItemId),s=observation&&byId.get(observation.supplierId);
+  if(!observation||!brief||!item||!s||exactReserved.has(brief.sourceKey)||
     !s.email||!s.website||!s.domain||/\bsample\b|test only|do not use/i.test(s.name+" "+(s.notes??"")))continue;
   const contactAddresses=[s.email,...s.contacts.flatMap(r=>r.email?[r.email]:[])].map(address);
   if(contactAddresses.some(a=>!a||excludedAddress(a,excluded)))continue;
+  const stored={inventoryStatus:item.inventoryStatus,quantityFromStock:item.quantityFromStock,quantityToSource:item.quantityToSource,matchedProductId:item.matchedProductId,stockMatchStatus:item.stockMatchStatus,checkedAt:item.inventoryCheckedAt,stale:item.stockIsStale};
+  const live=await resolveOptionInventory(c,{organizationId,buyerAddress,brief,briefs:briefs.values(),policy,now,stored});
   const packet=prepareSourceOptions(brief,{source,policy,observation,deniedRecipients:[...excluded],priorContacts:[],
     supplier:{...s,email:s.email,website:s.website,domain:s.domain,bounced:Boolean(s.bouncedAt),contacts:s.contacts.flatMap(r=>r.email?[{email:r.email}]:[])},
-    stock:{organizationId,enquiryItemId:item.id,inventoryStatus:item.inventoryStatus,quantityFromStock:item.quantityFromStock,
-      quantityToSource:item.quantityToSource,matchedProductId:item.matchedProductId,stockMatchStatus:item.stockMatchStatus,
-      checkedAt:item.inventoryCheckedAt,stale:item.stockIsStale},
+    stock:{...live,organizationId,enquiryItemId:item.id},
     mailbox:{organizationId,role:"PROCUREMENT",address:mailbox.address,connected:true,sendEnabled:true}});
   if(packet&&address(packet.to)&&!packets.has(packet.operationKey))packets.set(packet.operationKey,packet);
  }
  return [...packets.values()].sort((a,b)=>a.lineId.localeCompare(b.lineId)||a.to.localeCompare(b.to));
 }
-type Meta={mode?:string;sourceLineKey?:string;hash?:string;supplierId?:string;from?:string;correlation?:string;lineId?:string};
-const key=(packet:OptionPacket)=>"options-rehearsal:"+packet.operationKey;
 async function reserve(enquiryId:string,organizationId:string) {
  return db.$transaction(async tx=>{
   await lockCommercialEnquiry(tx,enquiryId);
@@ -113,26 +115,51 @@ async function reserve(enquiryId:string,organizationId:string) {
     tx.outboundMessage.findMany({where:{organizationId,kind:OPTIONS_REHEARSAL_KIND,relatedType:"Enquiry",relatedId:enquiryId},
       select:{operationKey:true,recipient:true,metadataJson:true}})]);
   const holds=old.map(row=>({...row,meta:parseJson<Meta>(row.metadataJson,{})}));
-  const reserved:OptionPacket[]=[];
-  for(const packet of packets){
-   const operationKey=key(packet),hash=packetDigest(packet);
-   const previous=holds.find(r=>r.operationKey===operationKey);
-   if(previous){
-    if(previous.meta.hash===hash&&previous.recipient===packet.to)reserved.push(packet);
-    continue;
-   }
-   const sameLine=holds.filter(r=>r.meta.sourceLineKey===packet.sourceLineKey);
-   if(sameLine.length>=packet.contactLimit||sameLine.some(r=>r.meta.supplierId===packet.supplierId||r.recipient===packet.to))continue;
-   const meta={mode:"OPTIONS_ONLY",hash,sourceLineKey:packet.sourceLineKey,supplierId:packet.supplierId,
-    from:packet.from,correlation:packet.correlation,lineId:packet.lineId};
-   const metadataJson=stringifyJson(meta);
-   await tx.outboundMessage.create({data:{organizationId,operationKey,kind:OPTIONS_REHEARSAL_KIND,channel:"EMAIL",recipient:packet.to,
-     subject:packet.subject,body:packet.text,relatedType:"Enquiry",relatedId:enquiryId,metadataJson,maxAttempts:1}});
-   holds.push({operationKey,recipient:packet.to,meta,metadataJson});reserved.push(packet);
+  const groups=planOptionReservations(packets,holds);
+  for(const group of groups){
+   if(holds.some(r=>r.operationKey===group.operationKey))continue;
+   await tx.outboundMessage.create({data:{organizationId,operationKey:group.operationKey,kind:OPTIONS_REHEARSAL_KIND,channel:"EMAIL",recipient:group.to,
+    subject:group.subject,body:group.text,relatedType:"Enquiry",relatedId:enquiryId,metadataJson:stringifyJson(groupMeta(group)),maxAttempts:1}});
   }
-  return reserved;
+  return groups;
  },{timeout:20000});
 }
+
+/** One recorded supplier-only clarification/revision, never a commitment. */
+async function negotiateOptions(g:ReturnType<typeof buildOptionsGroup>,organizationId:string){
+ if(!g||!sourceOptionsRecordingEnabled())return;
+ const id=g.operationKey,enquiryId=g.enquiryId,hash=hashPacket(g);
+ const prepare=async(c:Client)=>{
+  const now=sourcingNow(),[p,parent]=await Promise.all([c.sourcingPolicy.findFirst({where:{organizationId}}),c.outboundMessage.findFirst({where:{organizationId,operationKey:id,relatedType:"Enquiry",relatedId:enquiryId,kind:OPTIONS_REHEARSAL_KIND,status:"SENT",recipient:g.to},select:{id:true,providerMessageId:true,sentAt:true,metadataJson:true}})]);
+  if(!p||!policyOn(p)||!negotiationPermission(p as unknown as SourcingPolicyRecord).allowed||!parent?.providerMessageId||!parent.sentAt||parent.sentAt>now||
+     !Number.isFinite(p.maxWaitHours)||p.maxWaitHours<=0||now.valueOf()-parent.sentAt.valueOf()>Math.min(p.maxWaitHours,24)*3600000||parseJson<Meta>(parent.metadataJson,{}).hash!==hash)return null;
+  const replies=await c.supplierEmailReply.findMany({where:{organizationId,supplierId:g.supplierId,inReplyTo:{in:[parent.providerMessageId,"<"+parent.providerMessageId+">"]},
+    mailboxRole:"PROCUREMENT",mailboxAddress:g.from,fromAddress:g.to,receivedAt:{gte:parent.sentAt,lte:now}},orderBy:[{receivedAt:"desc"},{id:"desc"}],take:2,
+    select:{id:true,subject:true,receivedAt:true,reviewStatus:true,matchingStatus:true,correlationJson:true,extractedJson:true,internetMessageId:true}});
+  const last=replies[0];
+  if(!last||replies[1]?.receivedAt.valueOf()===last.receivedAt.valueOf()||last.matchingStatus!=="MATCHED"||last.reviewStatus!=="DISMISSED")return null;
+  const correlation=parseJson<{purpose?:string;outboundId?:string;commerciallyUsable?:boolean}>(last.correlationJson,{});
+  const proposal=parseJson<{purpose?:string;commerciallyUsable?:boolean;rows?:unknown}>(last.extractedJson,{});
+  if(correlation?.outboundId!==parent.id||correlation?.purpose!=="OPTION_PROPOSAL_ONLY"||correlation.commerciallyUsable!==false||
+     proposal?.purpose!=="OPTION_PROPOSAL_ONLY"||proposal.commerciallyUsable!==false)return null;
+  const text=optionFollowupText(proposal.rows,g.members),subject="Re: "+g.subject;
+  return text?{text,subject,parent:parent.providerMessageId,replyId:last.id,inReplyTo:last.internetMessageId??parent.providerMessageId}:null;
+ };
+ const first=await prepare(db);
+ if(!first)return;
+ const operationKey="option-negotiation:"+id;
+ const meta={...groupMeta(g),rootOperationKey:id,revisionRound:1,triggerReply:first.replyId};
+ await sendOutboundOnce({operationKey,kind:OPTIONS_RECORDED_NEGOTIATION,channel:"EMAIL",recipient:g.to,subject:first.subject,body:first.text,relatedType:"Enquiry",relatedId:enquiryId,metadata:meta,maxAttempts:1},
+ async({id:outId})=>db.$transaction(async tx=>{
+  await lockCommercialEnquiry(tx,enquiryId);
+  const [current,packets,ledger]=await Promise.all([prepare(tx),currentPackets(tx,organizationId,enquiryId),tx.outboundMessage.findFirst({where:{id:outId,organizationId,operationKey,kind:OPTIONS_RECORDED_NEGOTIATION,status:"SENDING",recipient:g.to,body:first.text,subject:first.subject},select:{metadataJson:true}})]);
+  const lines=g.members.map(m=>packets.find(p=>m.operationKey===p.operationKey));
+  if(!sourceOptionsRecordingEnabled()||!current||!ledger||parseJson<{triggerReply?:string}>(ledger.metadataJson,{}).triggerReply!==first.replyId||
+    hashPacket(current)!==hashPacket(first)||!lines.every((x):x is OptionPacket=>!!x)||hashPacket(buildOptionsGroup(lines))!==hash)return {outcome:"FAILED_SAFE",error:"Options request changed before negotiation."};
+  return recordWithNoProvider({to:g.to,from:g.from,subject:first.subject,text:first.text,kind:OPTIONS_RECORDED_NEGOTIATION,mailboxRole:"PROCUREMENT",inReplyTo:first.inReplyTo,references:first.parent});
+ },{timeout:20000}));
+}
+
 /** Never opened in production or a real mailbox. Uses the normal durable
  * outbound claim against a loopback test database, then writes only to the
  * recorder, with no OAuth, provider URL or transport injection route. */
@@ -141,7 +168,7 @@ export async function runRecordedOptionsDispatch(enquiryId:string) {
  if(!sourceOptionsRecordingEnabled())return count;
  const organizationId=await requireTenantId();
  for(const frozen of await reserve(enquiryId,organizationId)){
-  const hash=packetDigest(frozen),operationKey=key(frozen);
+  const hash=hashPacket(frozen),operationKey=frozen.operationKey;
   const result=await sendOutboundOnce({operationKey,kind:OPTIONS_REHEARSAL_KIND,channel:"EMAIL",recipient:frozen.to,
     subject:frozen.subject,body:frozen.text,relatedType:"Enquiry",relatedId:enquiryId,maxAttempts:1},
     async({id})=>db.$transaction(async tx=>{
@@ -149,8 +176,9 @@ export async function runRecordedOptionsDispatch(enquiryId:string) {
       const [fresh,row]=await Promise.all([currentPackets(tx,organizationId,enquiryId),
        tx.outboundMessage.findFirst({where:{id,organizationId,operationKey,kind:OPTIONS_REHEARSAL_KIND,status:"SENDING",recipient:frozen.to,
           subject:frozen.subject,body:frozen.text,relatedType:"Enquiry",relatedId:enquiryId},select:{metadataJson:true}})]);
+      const live=frozen.members.map(m=>fresh.find(p=>p.operationKey===m.operationKey));
       if(!sourceOptionsRecordingEnabled()||!row||parseJson<Meta>(row.metadataJson,{}).hash!==hash||
-         !fresh.some(p=>p.operationKey===frozen.operationKey&&packetDigest(p)===hash))return {outcome:"FAILED_SAFE",error:"Current options source, inventory, permit or recipient proof changed."};
+         (!live.every((p):p is OptionPacket=>!!p)||hashPacket(buildOptionsGroup(live))!==hash))return {outcome:"FAILED_SAFE",error:"Current options source, inventory, permit or recipient proof changed."};
       return recordWithNoProvider({to:frozen.to,from:frozen.from,subject:frozen.subject,text:frozen.text,html:frozen.html,kind:OPTIONS_REHEARSAL_KIND,
         mailboxRole:"PROCUREMENT"});
     },{timeout:20000}));
@@ -158,32 +186,33 @@ export async function runRecordedOptionsDispatch(enquiryId:string) {
   else if(result.status==="UNCERTAIN"||result.status==="IN_PROGRESS")count.uncertain++;
   else if(result.status==="ALREADY_SENT")count.duplicate++;
   else count.held++;
+  if(result.status==="ALREADY_SENT"||result.status==="SENT")await negotiateOptions(frozen,organizationId);
  }
  return count;
 }
 
 type Reply={provider:string;externalMessageId:string;from:string;fromName?:string|null;subject?:string|null;
  inReplyTo?:string|null;references?:string|null;mailboxRole?:string|null;mailboxAddress?:string|null;
- internetMessageId?:string|null;providerThreadId?:string|null;body:string;receivedAt?:Date;attachments?:unknown[]};
+ internetMessageId?:string|null;providerThreadId?:string|null;body:string;bodyHtml?:string|null;receivedAt?:Date;attachments?:unknown[]};
 /** Claims only our separately marked reply lane before any exact RFQ
  * correlator sees it. Invalid matches stay unlinked, never become offers. */
 export async function ingestRecordedOptionReply(input:Reply,body:string):Promise<
- {handled:true;duplicate?:boolean;replyId?:string;status:"UNMATCHED";reason:string}|null> {
+ {handled:true;duplicate?:boolean;replyId?:string;status:"UNMATCHED"|"MATCHED";reason:string}|null> {
  if(!sourceOptionsRecordingEnabled())return null;
  const found=[...new Set([...(input.subject??"").matchAll(/\[ARGUS-OPTIONS:([a-f0-9]{32})\]/gi)].map(m=>m[1].toLowerCase()))];
  const statedOptions=/\[ARGUS-OPTIONS:/i.test(input.subject??"");
  const parent=input.inReplyTo?.trim().replace(/^<|>$/g,"")??"";
  if(!statedOptions&&!/^rec-[a-z0-9-]+$/i.test(parent))return null;
  const organizationId=await requireTenantId();
- const row=/^rec-[a-z0-9-]+$/i.test(parent)?await db.outboundMessage.findFirst({where:{organizationId,kind:OPTIONS_REHEARSAL_KIND,
+ const row=/^rec-[a-z0-9-]+$/i.test(parent)?await db.outboundMessage.findFirst({where:{organizationId,kind:{in:[OPTIONS_REHEARSAL_KIND,OPTIONS_RECORDED_NEGOTIATION]},
     status:"SENT",providerMessageId:parent},select:{id:true,recipient:true,metadataJson:true,subject:true,sentAt:true,relatedId:true}}):null;
  if(!statedOptions&&!row)return null;
  const meta=parseJson<Meta>(row?.metadataJson,{});
  const from=address(input.from),to=address(input.mailboxAddress);
  const hold={handled:true as const,status:"UNMATCHED" as const,reason:"This options-only response was not bound to a current test delivery."};
- if(!from||!to||!row||!row.sentAt||!meta.supplierId||!meta.correlation||!meta.lineId||meta.mode!=="OPTIONS_ONLY"||
+ if(!from||!to||!row||!row.sentAt||!meta.supplierId||!meta.correlation||(!meta.lineId&&!meta.members?.length)||meta.mode!=="OPTIONS_ONLY"||
     row.recipient!==from||meta.from!==to||input.mailboxRole!=="PROCUREMENT"||input.attachments?.length||found.length!==1||
-    found[0]!==meta.correlation||!body.trim()||body.length>10000||!input.externalMessageId?.trim())return hold;
+    found[0]!==meta.correlation||(input.receivedAt&&(!Number.isFinite(input.receivedAt.valueOf())||input.receivedAt<row.sentAt))||!body.trim()||body.length>10000||!input.externalMessageId?.trim())return hold;
  const [mailboxRow,blocked,supplier]=await Promise.all([
   db.mailboxConnection.findFirst({where:{organizationId,role:"PROCUREMENT"},select:{address:true,status:true,provider:true}}),
   db.excludedContact.findMany({where:{organizationId},select:{identifier:true}}),
@@ -192,18 +221,22 @@ export async function ingestRecordedOptionReply(input:Reply,body:string):Promise
  const denied=new Set(blocked.map(r=>r.identifier.trim().toLowerCase()));
  if(mailboxRow?.status!=="CONNECTED"||address(mailboxRow.address)!==to||mailboxRow.provider!==input.provider||
    address(supplier?.email)!==from||excludedAddress(from,denied)||excludedAddress(to,denied))return hold;
+ const advance=async()=>{if(!meta.members?.length||!row.relatedId)return;const pp=await currentPackets(db,organizationId,row.relatedId);const members=meta.members.map(m=>pp.find(p=>p.operationKey===m.operationKey));if(!members.every((p):p is OptionPacket=>!!p))return;const g=buildOptionsGroup(members);if(g&&hashPacket(g)===meta.hash)await negotiateOptions(g,organizationId);};
  const old=await db.supplierEmailReply.findFirst({where:{organizationId,provider:input.provider,externalMessageId:input.externalMessageId},
-  select:{id:true}});
- if(old)return {handled:true,duplicate:true,replyId:old.id,status:"UNMATCHED",reason:"Options response previously retained."};
+  select:{id:true,matchingStatus:true,inReplyTo:true,correlationJson:true,fromAddress:true}});
+ if(old){if(old.fromAddress!==from||old.inReplyTo!==input.inReplyTo||parseJson<{outboundId?:string}>(old.correlationJson,{}).outboundId!==row.id)return hold;if(old.matchingStatus==="MATCHED")await advance();return {handled:true,duplicate:true,replyId:old.id,status:old.matchingStatus==="MATCHED"?"MATCHED":"UNMATCHED",reason:"Options response previously retained."};}
  try{
+  const proposals=await readOptionReplyRows(input.body,input.bodyHtml,meta.members??[]);
+  const matched=proposals.rows.length>0;
   const reply=await db.supplierEmailReply.create({data:{organizationId,supplierId:meta.supplierId,provider:input.provider,
    externalMessageId:input.externalMessageId,providerThreadId:input.providerThreadId??null,internetMessageId:input.internetMessageId??null,
    inReplyTo:input.inReplyTo??null,referencesHeader:input.references??null,fromAddress:from,fromName:input.fromName??null,subject:input.subject??null,
    bodySummary:body.trim().slice(0,4000),receivedAt:input.receivedAt??new Date(),processedAt:new Date(),
-   matchingStatus:"UNMATCHED",reviewStatus:"DISMISSED",extractionStatus:"NO_TERMS",mailboxRole:"PROCUREMENT",mailboxAddress:to,
-   correlationJson:stringifyJson({purpose:"OPTION_PROPOSAL_ONLY",outboundId:row.id,lineId:meta.lineId,enquiryId:row.relatedId,commerciallyUsable:false})},
+   matchingStatus:matched?"MATCHED":"UNMATCHED",reviewStatus:"DISMISSED",extractionStatus:matched?"EXTRACTED":"NO_TERMS",extractedJson:matched?stringifyJson(proposals):null,mailboxRole:"PROCUREMENT",mailboxAddress:to,
+   correlationJson:stringifyJson({purpose:"OPTION_PROPOSAL_ONLY",outboundId:row.id,lineId:meta.lineId,lines:proposals.rows.map(r=>r.lineId),enquiryId:row.relatedId,commerciallyUsable:false})},
    select:{id:true}});
-  return {handled:true,replyId:reply.id,status:"UNMATCHED",reason:"Supplier options retained as reference only."};
+  if(matched)await advance();
+  return {handled:true,replyId:reply.id,status:matched?"MATCHED":"UNMATCHED",reason:"Supplier options retained as reference only."};
  }catch(err){
   if(typeof err==="object"&&err&&"code" in err&&err.code==="P2002")return {handled:true,duplicate:true,status:"UNMATCHED",reason:"Options response previously retained."};
   throw err;

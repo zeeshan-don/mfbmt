@@ -109,3 +109,36 @@ it("concurrent workers leave one durable unknown claim unretried; changing opt-i
  });
 });
 
+
+it("matches explicit returned proposal quantities and one safe negotiation on real worker, with wrong sender, stale, wrong role and duplicate guards",async()=>{
+ const fetch=enable();
+ await fixture(async x=>{
+  await db.sourcingPolicy.update({where:{organizationId:x.tenant},data:{followUpEnabled:true,negotiationEnabled:true,maxNegotiationRounds:1}});
+  await runUnattendedForEnquiry(x.e);
+  const row=await db.outboundMessage.findFirstOrThrow({where:{kind:OPTIONS_REHEARSAL_KIND,relatedId:x.e}});
+  const d=JSON.parse(row.metadataJson).members[0].description;
+  const text="Line | Description | Quoted qty | Unit | Unit price | Currency | Available qty | MOQ | Deviations\n"+
+   "1 | "+d+" | 25 | EA | 3.25 | AED | 10 | 50 | None";
+  const reply={provider:"MICROSOFT365" as const,externalMessageId:"option-e2e-reply",internetMessageId:"<revised-request@argus-opt-supplier.test>",from:x.from,subject:"Re: "+row.subject,inReplyTo:row.providerMessageId,
+    mailboxRole:"PROCUREMENT",mailboxAddress:procurement,body:text};
+  for(const overrides of [{from:"other@else.test"},{mailboxRole:"SALES"},{receivedAt:new Date(0)},{inReplyTo:"rec-unrelated"}]){
+   await expect(ingestSupplierReply({...reply,...overrides})).resolves.toMatchObject({status:"UNMATCHED"});
+   expect(await db.supplierEmailReply.count()).toBe(0);
+  }
+  await expect(ingestSupplierReply(reply)).resolves.toMatchObject({status:"MATCHED"});
+  const r=await db.supplierEmailReply.findFirstOrThrow({where:{externalMessageId:reply.externalMessageId}});
+  expect(JSON.parse(r.extractedJson??"{}").rows[0]).toMatchObject({lineId:x.l,quotedQty:25,availableQty:10,moq:50,unitPrice:3.25,currency:"AED",commerciallyUsable:false});
+  expect(await db.supplierQuote.count({where:{enquiryId:x.e}})).toBe(0);
+  const negotiation=await db.outboundMessage.findFirstOrThrow({where:{kind:"SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL",relatedId:x.e}});
+  expect(negotiation).toMatchObject({status:"SENT",recipient:x.from,attempts:1,maxAttempts:1});expect(negotiation.body).toContain("without the higher minimum");
+  expect(negotiation.body).not.toMatch(/competitor|award|will buy/i);
+  await expect(ingestSupplierReply(reply)).resolves.toMatchObject({status:"MATCHED",duplicate:true});
+  await runUnattendedForEnquiry(x.e);
+  expect(getRecordedTransportMessages()).toHaveLength(2);
+  const revision={...reply,externalMessageId:"option-e2e-revision",inReplyTo:negotiation.providerMessageId,subject:negotiation.subject,body:text.replace("3.25 | AED | 10 | 50","3.1 | AED | 25 | 1")};
+  await expect(ingestSupplierReply(revision)).resolves.toMatchObject({status:"MATCHED"});
+  const amended=await db.supplierEmailReply.findFirstOrThrow({where:{externalMessageId:revision.externalMessageId}});
+  expect(JSON.parse(amended.extractedJson??"{}").rows[0]).toMatchObject({moq:1,availableQty:25,unitPrice:3.1,commerciallyUsable:false});
+  expect(getRecordedTransportMessages()).toHaveLength(2);expect(fetch).not.toHaveBeenCalled();
+ });
+});
