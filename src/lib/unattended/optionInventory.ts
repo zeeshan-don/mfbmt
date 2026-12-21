@@ -20,11 +20,12 @@ function binding(v:unknown,now:Date):v is Binding {
  * configured, unexpired buyer/wording/unit -> SKU convention can refine an
  * options-only inquiry. This result is transient: it is never used to authorize
  * stock allocation, an offer, a purchase or a customer price. */
-export async function resolveOptionInventory(c:Pick<Prisma.TransactionClient,"product">,i:Context):Promise<OptionsStock>{
+export async function resolveOptionInventory(c:Pick<Prisma.TransactionClient,"product"|"organization">,i:Context):Promise<OptionsStock>{
  const unknown:OptionsStock={inventoryStatus:"CLARIFY",quantityFromStock:0,quantityToSource:i.brief.quantity,matchedProductId:null,
    stockMatchStatus:null,checkedAt:i.now,stale:false};
  // Do not turn a stale legacy check or failed check into proof of zero.
- const fallback=i.stored.matchedProductId||i.stored.quantityFromStock>0?unknown:i.stored;
+ const fallback=i.stored.matchedProductId||i.stored.quantityFromStock>0?unknown:
+   i.stored.inventoryStatus==="NONE"?{...i.stored,inventoryStatus:"CLARIFY"}:i.stored;
  if(getTenantId()!==i.organizationId||i.policy.organizationId!==i.organizationId||!Number.isFinite(i.now.valueOf()))return {...unknown,checkedAt:null,stale:true};
  const settings=parseJson<unknown>(i.policy.escalationJson,null);
  if(!record(settings)||!Array.isArray(settings.optionInventoryBindings)||settings.optionInventoryBindings.length>300)return fallback;
@@ -33,6 +34,8 @@ export async function resolveOptionInventory(c:Pick<Prisma.TransactionClient,"pr
  const selected=matches(i.brief);
  if(selected.length!==1)return fallback;
  const [bound]=selected;
+ const business=await c.organization.findFirst({where:{id:i.organizationId},select:{inventoryMode:true}});
+ if(business?.inventoryMode!=="STOCK_FIRST")return unknown;
  // A common SKU for independent lines cannot be counted twice. Continue their
  // nonbinding price research; a joint stock allocation is a later stage.
  if(Array.from(i.briefs).some(b=>b.lineId!==i.brief.lineId&&matches(b).some(m=>m.productId===bound.productId)))return unknown;

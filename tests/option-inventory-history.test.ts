@@ -19,6 +19,7 @@ it("provides evidence-only nonbinding quantities across unknown, physical zero, 
    policy:{organizationId:org,escalationJson:JSON.stringify({optionInventoryBindings:b})},now,stored:noCredit});
   const out=(s:typeof noCredit|Awaited<ReturnType<typeof lookup>>)=>optionStockBasis(s,30,now);
   expect(out(await lookup())).toEqual({basis:"MARKET_RESEARCH_NO_STOCK_CLAIM",quantity:30});
+  expect(optionStockBasis({...noCredit,inventoryStatus:"NONE"},30,now)?.basis).toBe("MARKET_RESEARCH_NO_STOCK_CLAIM");
   expect(out(await lookup([term]))).toEqual({basis:"MARKET_RESEARCH_NO_STOCK_CLAIM",quantity:30});
   const stock=await db.inventoryStock.create({data:{organizationId:org,productId:product.id,locationId:loc.id,quantityOnHand:0,quantityReserved:0,lastUpdatedAt:stamp}});
   expect(out(await lookup([term]))).toEqual({basis:"ZERO_VERIFIED_COVERAGE",quantity:30});
@@ -31,6 +32,9 @@ it("provides evidence-only nonbinding quantities across unknown, physical zero, 
   expect((await lookup([term])).inventoryStatus).toEqual("AVAILABLE");expect(out(await lookup([term]))).toBeNull();
   await db.inventoryStock.update({where:{id:stock.id},data:{lastUpdatedAt:new Date(now.getTime()-100*86400000)}});
   expect(out(await lookup([term]))?.basis).toEqual("MARKET_RESEARCH_NO_STOCK_CLAIM");
+  await db.organization.update({where:{id:org},data:{inventoryMode:"SOURCING_FIRST"}});
+  await db.inventoryStock.update({where:{id:stock.id},data:{lastUpdatedAt:stamp}});
+  expect(out(await lookup([term]))?.basis).toBe("MARKET_RESEARCH_NO_STOCK_CLAIM");
   expect(await db.stockReservation.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);
  });
 });
@@ -47,5 +51,6 @@ it("ranks current proof then fulfilled history/quotation/catalogue evidence; kee
   expect(optionCapabilityMatches("MS NUT&BOLT 16X70","MS nut and bolt 16 × 70")).toBe(true);
   expect(optionCapabilityMatches("MS NUT&BOLT 16X70","MS nut and bolt 16 × 75")).toBe(false);
   expect(optionCapabilityMatches("M16 hex bolt","M16\nhex bolt")).toBe(false);
+  expect(optionCapabilityMatches("M16 hex bolt","We do not sell M16 hex bolt")).toBe(false);
  });
 });

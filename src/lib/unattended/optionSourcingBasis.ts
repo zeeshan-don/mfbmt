@@ -29,6 +29,8 @@ export function optionCapabilityMatches(description:string, capabilityText:strin
   const normalize=(s:string)=>s.normalize("NFC").toLowerCase().replace(/(\d)\s*[x×]\s*(?=\d)/gu,"$1x")
     .replace(/\s*&\s*/g," and ").replace(/[^\p{L}\p{N}.,/x"-]+/gu," ").trim();
   const needle=normalize(description);
-  return needle.length>0 && capabilityText.split(/[\r\n]+/).some(line=>(" "+normalize(line)+" ").includes(" "+needle+" "));
+  return needle.length>0 && capabilityText.split(/[\r\n]+/).some(line=>
+    !/\b(?:we (?:do not|don't|cannot|can't) (?:offer|supply|sell)|not (?:available|sold|supplied)|no longer (?:stocked|supplied|offered|available)|discontinued)\b/i.test(line)&&
+    (" "+normalize(line)+" ").includes(" "+needle+" "));
 }
 
