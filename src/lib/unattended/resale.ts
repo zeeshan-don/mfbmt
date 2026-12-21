@@ -1,3 +1,5 @@
+import { allocateLandedMinor, priceFasterBasket, type CostRow, type CostBasket, type FasterQuoteRow } from "./basketCost";
+import type { PricingRuleLike } from "../pricing/rules";
 import { db } from "../db";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
@@ -11,10 +13,6 @@ import { getSourcingPolicy, customerQuotingPermission, purchasingPermission, isO
 import { bindQuotationApproval, bindPurchaseOrderApproval } from "../commercial/sendFlow";
 import { enqueueUnattendedMessage, dispatchPendingForEnquiry } from "./planning";
 import { checkReleasedPlanValidity, invalidatePlan } from "./allocation";
-
-function round2(value: number): number {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
-}
 
 function addEvent(enquiryId: string | null, type: string, payload: Record<string, unknown>): Promise<unknown> {
   return db.sourcingEvent
@@ -50,86 +48,25 @@ function deliveryDateLabel(date: Date | null): string {
   return date.toLocaleDateString("en-GB", { weekday: "long", day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
 }
 
-type FasterSolverLine = { enquiryItemId: string; lineTotalMinor: number; unitPriceMinor?: number; purchaseQty?: number };
-
-/**
- * Recalculate the faster-delivery alternative line by line. The incremental
- * delivery charge is allocated to the affected products, and each line keeps
- * its own applicable pricing rule (category / customer tier / global).
- */
+/** A faster price uses the actual alternative supplier baskets, never source order or the standard price. */
 async function fasterQuotationTotals(input: {
   enquiryId: string;
   plan: { id: string; standardTotal: unknown; fasterTotal: unknown; solverJson: string; currency: string };
-  quotationItems: Array<{ id: string; description: string; quantity: number; costPrice: number | null; unitPrice: number | null }>;
-  rules: Array<{ id: string; scope: string; category: string | null; customerTier?: string | null; type: string; value: number; priority: number; isActive: boolean; createdAt?: Date }>;
-  customerTier: string;
-  taxRatePct: number;
-  minMarginPct: number;
-}): Promise<{ subtotal: number; taxAmount: number; total: number; fasterCostTotal: number } | null> {
-  const { sellingPriceFromCost, resolvePricingRule } = await import("../pricing/rules");
-  const standardTotal = Number(input.plan.standardTotal);
-  const fasterTotal = Number(input.plan.fasterTotal);
-  if (!Number.isFinite(standardTotal) || !Number.isFinite(fasterTotal) || input.quotationItems.length === 0) return null;
-  const solver = parseJson<{ faster?: { lines?: FasterSolverLine[] } | null }>(input.plan.solverJson, {});
-  const fasterLines = solver.faster?.lines ?? [];
-  if (fasterLines.length === 0) return null;
-
-  const [planLines, items] = await Promise.all([
-    db.sourcingAllocationLine.findMany({ where: { planId: input.plan.id }, select: { enquiryItemId: true, unitPrice: true, purchaseQty: true } }),
-    db.enquiryItem.findMany({ where: { enquiryId: input.enquiryId }, select: { id: true, description: true, category: true, quantity: true } }),
-  ]);
-  const categoryByItem = new Map(items.map((item) => [item.id, item.category]));
-  const itemIdByKey = new Map<string, string>();
-  for (const item of items) {
-    itemIdByKey.set(`${item.description.trim().toLowerCase()}|${item.quantity}`, item.id);
-  }
-  const standardLineByItem = new Map<string, number>();
-  for (const line of planLines) {
-    standardLineByItem.set(line.enquiryItemId, Number(line.unitPrice ?? 0) * Number(line.purchaseQty ?? 0));
-  }
-  const fasterLineByItem = new Map<string, number>();
-  for (const line of fasterLines) {
-    fasterLineByItem.set(line.enquiryItemId, line.lineTotalMinor / 100);
-  }
-
-  // Match quotation items to sourcing lines. Same description + quantity wins,
-  // otherwise fall back to the stable procurement order.
-  const matchedItemIds: Array<string | null> = input.quotationItems.map((line, index) => {
-    const byKey = itemIdByKey.get(`${line.description.trim().toLowerCase()}|${line.quantity}`);
-    if (byKey) return byKey;
-    const byOrder = planLines[index]?.enquiryItemId;
-    return byOrder ?? items[index]?.id ?? null;
-  });
-
-  const sumStandardLines = matchedItemIds.reduce((sum, id) => sum + (id ? standardLineByItem.get(id) ?? 0 : 0), 0);
-  const sumFasterLines = matchedItemIds.reduce((sum, id) => sum + (id ? fasterLineByItem.get(id) ?? 0 : 0), 0);
-  const residual = fasterTotal - standardTotal - (sumFasterLines - sumStandardLines);
-  const residualBase = sumFasterLines > 0 ? sumFasterLines : 1;
-
-  let subtotal = 0;
-  let computedCost = 0;
-  for (let index = 0; index < input.quotationItems.length; index += 1) {
-    const line = input.quotationItems[index];
-    const itemId = matchedItemIds[index];
-    const baseCost = line.costPrice;
-    if (baseCost == null || !Number.isFinite(baseCost) || line.quantity <= 0) return null;
-    const stdLine = itemId ? standardLineByItem.get(itemId) ?? baseCost * line.quantity : baseCost * line.quantity;
-    const fastLine = itemId ? fasterLineByItem.get(itemId) ?? stdLine : stdLine;
-    const residualShare = residual * (stdLine / residualBase);
-    const incremental = (fastLine - stdLine + residualShare) / line.quantity;
-    const fasterUnitCost = round2(baseCost + incremental);
-    const category = itemId ? categoryByItem.get(itemId) ?? null : null;
-    const rule = resolvePricingRule(input.rules, category, input.customerTier);
-    const price = sellingPriceFromCost(fasterUnitCost, rule, null, input.minMarginPct);
-    if (price == null || price <= 0) return null;
-    subtotal += round2(price * line.quantity);
-    computedCost += fasterUnitCost * line.quantity;
-  }
-  subtotal = round2(subtotal);
-  const taxAmount = round2(subtotal * (input.taxRatePct / 100));
-  return { subtotal, taxAmount, total: round2(subtotal + taxAmount), fasterCostTotal: round2(computedCost) };
+  quotationItems: FasterQuoteRow[];
+  rules: PricingRuleLike[];
+  customerTier: string; taxRatePct: number; minMarginPct: number; quotationCurrency: string;
+}) {
+  if (!input.plan.currency || input.plan.currency !== input.quotationCurrency || input.plan.fasterTotal == null) return null;
+  const faster = parseJson<{faster?: {lines?:CostRow[]; supplierTotals?:CostBasket[]}|null}|null>(input.plan.solverJson, null)?.faster;
+  if (!faster?.lines || !faster.supplierTotals) return null;
+  const costs = allocateLandedMinor(faster.lines, faster.supplierTotals);
+  if (!costs) return null;
+  const total = Number(input.plan.fasterTotal);
+  const ids = await db.enquiryItem.findMany({where:{enquiryId:input.enquiryId, retiredAt:null,reviewStatus:{not:"REJECTED"}},select:{id:true,category:true}});
+  if (ids.length !== input.quotationItems.length) return null;
+  return priceFasterBasket({lineCosts:costs,items:input.quotationItems,category:new Map(ids.map(i=>[i.id,i.category])),
+    totalMinor:Math.round(total*100),rules:input.rules,tier:input.customerTier,minimumMargin:input.minMarginPct,taxPct:input.taxRatePct});
 }
-
 
 /**
  * Create (or reuse) the customer-safe quotation for the released sourcing
@@ -264,6 +201,7 @@ export async function createAndSendCustomerQuotation(input: {
           enquiryId: input.enquiryId,
           plan,
           quotationItems: quotation.items,
+          quotationCurrency: quotation.currency,
           rules,
           customerTier: customer?.tier ?? "STANDARD",
           taxRatePct,

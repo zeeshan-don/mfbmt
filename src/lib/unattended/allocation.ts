@@ -1,3 +1,4 @@
+import { allocateLandedMinor, type CostBasket } from "./basketCost";
 import { loadNativeProposalScope, provisionalOfferReason } from "./nativeProposalScope";
 import { createHash } from "node:crypto";
 import type { Prisma } from "@prisma/client";
@@ -915,6 +916,7 @@ export async function releaseAllocationPlan(input: {
       totalMinor: number;
       subtotalMinor?: number;
       freightMinor?: number;
+      discountMinor?: number;
       expressSurchargeMinor?: number;
     }>
   >(candidate.suppliersJson, []);
@@ -1139,29 +1141,15 @@ async function linkApprovedOffersForPlan(
     status: string;
     deliveryDate: Date | null;
   }>,
-  supplierTotals: Array<{
-    supplierId: string;
-    subtotalMinor?: number;
-    freightMinor?: number;
-    expressSurchargeMinor?: number;
-  }>,
+  supplierTotals: CostBasket[],
 ): Promise<void> {
   const awarded = lines.filter(
     (line) => line.status === "AWARDED" && line.offerVersionId && line.supplierId,
   );
   if (awarded.length === 0) return;
-  const supplierById = new Map(supplierTotals.map((entry) => [entry.supplierId, entry]));
-  const subtotalBySupplier = new Map<string, number>();
-  for (const line of awarded) {
-    const supplierId = line.supplierId as string;
-    subtotalBySupplier.set(
-      supplierId,
-      (subtotalBySupplier.get(supplierId) ?? 0) + toMinor(line.lineTotal as never),
-    );
-  }
-  const expressRemaining = new Map(
-    supplierTotals.map((entry) => [entry.supplierId, entry.expressSurchargeMinor ?? 0]),
-  );
+  const landedById = allocateLandedMinor(awarded.map(line=>({enquiryItemId:line.enquiryItemId,supplierId:line.supplierId!,
+    lineTotalMinor:toMinor(line.lineTotal as never),option:line.option})),supplierTotals);
+  if (!landedById) throw new Error("Awarded line costs do not reconcile to the recorded supplier baskets.");
   for (const line of awarded) {
     const offer = await db.supplierOffer.findFirst({
       where: { sourcingOfferVersionId: line.offerVersionId as string },
@@ -1170,18 +1158,7 @@ async function linkApprovedOffersForPlan(
     if (!offer) {
       throw new Error(`No supplier offer exists for awarded line ${line.lineNo}.`);
     }
-    const supplierId = line.supplierId as string;
-    const supplier = supplierById.get(supplierId);
-    const lineTotalMinor = toMinor(line.lineTotal as never);
-    const supplierSubtotal = subtotalBySupplier.get(supplierId) ?? lineTotalMinor;
-    const freightShare =
-      supplier && supplierSubtotal > 0
-        ? Math.round(((supplier.freightMinor ?? 0) * lineTotalMinor) / supplierSubtotal)
-        : 0;
-    const remainingExpress = expressRemaining.get(supplierId) ?? 0;
-    const expressShare = line.option === "EXPRESS" && remainingExpress > 0 ? remainingExpress : 0;
-    if (expressShare > 0) expressRemaining.set(supplierId, 0);
-    const landedMinor = lineTotalMinor + freightShare + expressShare;
+    const landedMinor = landedById.get(line.enquiryItemId)!;
     const requestedForCost = Math.max(0, line.requestedQty - line.stockQty) || line.purchaseQty || line.requestedQty;
     await db.supplierOffer.update({
       where: { id: offer.id },
