@@ -963,7 +963,7 @@ export async function releaseAllocationPlan(input: {
   }
 
   try {
-    await linkApprovedOffersForPlan(candidate.id, candidate.enquiryId, lines, supplierTotals);
+    await linkApprovedOffersForPlan(candidate.id, candidate.enquiryId, candidate.currency, lines, supplierTotals);
   } catch (error) {
     const reason = error instanceof Error ? error.message : "Could not link approved offers.";
     return { released: false, planId: candidate.id, version: candidate.version, reason };
@@ -1125,6 +1125,7 @@ export async function checkReleasedPlanValidity(enquiryId: string): Promise<{
 async function linkApprovedOffersForPlan(
   planId: string,
   enquiryId: string,
+  currency: string,
   lines: Array<{
     enquiryItemId: string;
     lineNo: number;
@@ -1187,6 +1188,7 @@ async function linkApprovedOffersForPlan(
       data: {
         landedCostJson: stringifyJson({
           landed: {
+            currency,
             total: fromMinor(landedMinor),
             effectiveQuantity: line.purchaseQty,
             requestedQuantity: requestedForCost,

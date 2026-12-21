@@ -1,3 +1,5 @@
+import { sourcingNow } from "../unattended/clock";
+import { commercialProposalBlock, procurementOfferIds } from "../commercial/proposalDispatchEvidence";
 import { governorEnabled } from "../ai/governor";
 import { verifyOutboundDraft } from "../unattended/outboundGovernor";
 import { bufferHash } from "../pdf/documents";
@@ -84,6 +86,8 @@ export async function createQuotationDraft(input: {
   paymentTerms?: string | null;
   deliveryTerms?: string | null;
   deliveryAddress?: string | null;
+  /** Unattended final approvals must not turn unfinished sourcing into owner work. */
+  requireCompleteCommercialPricing?: boolean;
 }): Promise<{ ok: true; quotationId: string; unpriced: string[]; complianceWarnings: string[] } | { ok: false; error: string }> {
   const enquiry = await db.enquiry.findUnique({
     where: { id: input.enquiryId },
@@ -100,7 +104,17 @@ export async function createQuotationDraft(input: {
     return { ok: false, error: "Confirm a positive quantity and a valid unit for every product before preparing a quotation." };
   }
   const existing = enquiry.quotations.find((q) => q.status === "DRAFT" || q.status === "AWAITING_APPROVAL");
-  if (existing) return { ok: true, quotationId: existing.id, unpriced: [], complianceWarnings: [] };
+  if (existing) {
+    if (input.requireCompleteCommercialPricing) {
+      const ids = new Set(existing.items.map(line => line.enquiryItemId));
+      if (!existing.internalCostComplete || existing.items.length !== enquiry.items.length ||
+          enquiry.items.some(line => !ids.has(line.id)) ||
+          existing.items.some(line => line.costIncomplete || line.unitPrice == null || line.unitPrice <= 0 || line.priceStatus !== "PRICED")) {
+        return { ok: false, error: "The existing draft does not cover all current products with verified prices." };
+      }
+    }
+    return { ok: true, quotationId: existing.id, unpriced: [], complianceWarnings: [] };
+  }
 
   const org = await getCurrentOrganization();
   const rules = await db.pricingRule.findMany();
@@ -124,6 +138,7 @@ export async function createQuotationDraft(input: {
   const complianceWarnings: string[] = [];
   const lineDrafts: LineDraft[] = [];
 
+  const pricingTime = sourcingNow();
   for (const item of await currentInventoryCoverage(enquiry.items)) {
     const offer = item.offers.find((candidate) => candidate.id === item.approvedOfferId) ?? null;
     const { fromStock: stockQuantity, toSource: procureQuantity } = inventoryCoverage(item);
@@ -138,8 +153,17 @@ export async function createQuotationDraft(input: {
       const snapshot = parseJson<LandedSnapshot>(offer.landedCostJson, {});
       const landed = snapshot.landed;
       const costCurrency = landed?.currency ?? snapshot.targetCurrency;
-      const complete = Boolean(landed?.complete) && landed?.total != null &&
-        (!costCurrency || costCurrency.toUpperCase() === currency) &&
+      const presentCurrency = typeof costCurrency === "string" && costCurrency.trim().toUpperCase() === currency;
+      const acceptedOffer = !input.requireCompleteCommercialPricing || (
+        presentCurrency && (!snapshot.targetCurrency || snapshot.targetCurrency.trim().toUpperCase() === currency) &&
+        offer.isEligible && ["EXACT", "EQUIVALENT"].includes(offer.matchStatus) &&
+        !offer.awaitingConfirmation && offer.validityDate != null && offer.validityDate.getTime() > pricingTime.getTime() &&
+        offer.leadTimeDays != null && Number.isInteger(offer.leadTimeDays) && offer.leadTimeDays >= 0 &&
+        snapshot.evaluation?.eligible !== false && snapshot.evaluation?.rankable !== false &&
+        (!landed?.missing || (Array.isArray(landed.missing) && landed.missing.length === 0))
+      );
+      const complete = acceptedOffer && landed?.complete === true && typeof landed.total === "number" &&
+        Number.isFinite(landed.total) && landed.total > 0 && (!costCurrency || presentCurrency) &&
         landed.requestedQuantity === procureQuantity;
       const perUnit =
         complete && landed?.total != null && (landed.requestedQuantity ?? 0) > 0
@@ -222,6 +246,22 @@ export async function createQuotationDraft(input: {
     });
   }
 
+  if (input.requireCompleteCommercialPricing) {
+    if (!lineDrafts.length || lineDrafts.length !== enquiry.items.length || unpriced.length ||
+        lineDrafts.some(line => line.costIncomplete || line.priceStatus !== "PRICED")) {
+      return { ok: false, error: `Awaiting verified pricing for ${enquiry.items.length - lineDrafts.filter(line => !line.costIncomplete && line.priceStatus === "PRICED").length} of ${enquiry.items.length} product(s); no final quotation or approval has been created.` };
+    }
+    const block = await commercialProposalBlock(db, {
+      organizationId: enquiry.organizationId, enquiryId: enquiry.id, ownerWorkflow: true,
+      offerIds: procurementOfferIds(lineDrafts),
+    });
+    if (block) return { ok: false, error: block };
+  }
+  const defaultExpiry = (input.requireCompleteCommercialPricing ? pricingTime.getTime() : Date.now()) + (org?.quotationValidityDays ?? 14) * 86400000;
+  // A customer's commercial promise cannot outlive the earliest current purchased line.
+  const validityDate = new Date(lineDrafts.reduce((end, line) => input.requireCompleteCommercialPricing && line.procureQuantity > 0 && line.validityDate ?
+    Math.min(end, line.validityDate.getTime()) : end, defaultExpiry));
+
   const pricedLines = lineDrafts.filter((line) => line.priceStatus === "PRICED");
   const subtotal = round2(pricedLines.reduce((sum, line) => sum + (line.lineTotal ?? 0), 0));
   const taxAmount = org?.taxEnabled ? round2(subtotal * ((org.taxRatePct ?? 0) / 100)) : 0;
@@ -273,7 +313,7 @@ export async function createQuotationDraft(input: {
       // Only text the owner explicitly enters as customer-facing notes is printed.
       // Internal pricing warnings stay in the approval payload and audit trail.
       notes: input.notes?.trim() || null,
-      validityDate: new Date(Date.now() + (org?.quotationValidityDays ?? 14) * 24 * 60 * 60 * 1000),
+      validityDate,
       status: "AWAITING_APPROVAL",
       changeSummary,
       isDemo: enquiry.isDemo,

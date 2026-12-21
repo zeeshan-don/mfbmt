@@ -168,8 +168,8 @@ export async function createAndSendCustomerQuotation(input: {
     return { ok: false, reason };
   }
   const validity = await checkReleasedPlanValidity(input.enquiryId);
-  if (validity.invalidated) {
-    const reason = `Released plan was invalidated: ${validity.reason}`;
+  if (!validity.valid) {
+    const reason = `No current released plan: ${validity.reason ?? "unverified"}`;
     await addEvent(input.enquiryId, "customer_quote.blocked", { reason, planId: plan.id });
     return { ok: false, reason };
   }
@@ -194,7 +194,13 @@ export async function createAndSendCustomerQuotation(input: {
   }
   if (ownerWorkflow) {
     const draft = existingQuotations.find((quote) => ["DRAFT", "AWAITING_APPROVAL"].includes(quote.status));
-    if (draft) {
+    if (draft && draft.internalCostComplete && draft.items.length > 0 && draft.items.every(
+      line => !line.costIncomplete && line.priceStatus === "PRICED" && line.unitPrice != null && line.unitPrice > 0)) {
+      const currentIds = await db.enquiryItem.findMany({ where: { enquiryId: input.enquiryId, retiredAt: null, reviewStatus: { not: "REJECTED" } }, select: { id: true } });
+      const draftIds = new Set(draft.items.map(line => line.enquiryItemId));
+      if (currentIds.length !== draft.items.length || currentIds.some(line => !draftIds.has(line.id))) {
+        return { ok: false, reason: "The final draft does not cover every current product." };
+      }
       const activeBinding = await db.approval.findFirst({
         where: {
           entityId: draft.id,
@@ -224,6 +230,7 @@ export async function createAndSendCustomerQuotation(input: {
       paymentTerms: null,
       deliveryTerms: null,
       deliveryAddress: null,
+      requireCompleteCommercialPricing: ownerWorkflow,
     });
     if (!draft.ok) {
       await addEvent(input.enquiryId, "customer_quote.blocked", { reason: draft.error, planId: plan.id });
