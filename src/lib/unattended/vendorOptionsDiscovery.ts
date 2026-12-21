@@ -13,6 +13,7 @@ import { isRequestedOptionsCandidate,sourceBackedOptions,type RequestedOptions }
 import { exactOfficialObservation } from "./officialEvidenceFreshness";
 import { hasOfficialOutreachContact,normalizeOutreachEmail,supplierOutreachAddress,verifiedPageKey } from "./outreachShortlist";
 import { sourcingNow } from "./clock";
+import { recordOptionProviderUsage } from "./optionUsage";
 import type { SourcingPolicyRecord } from "./policy";
 
 export const OPTION_DISCOVERY_SOURCE="OPTIONS_DISCOVERY" as const;
@@ -181,15 +182,20 @@ export async function collectSourceOptionsObservations(input:Input):Promise<Opti
     const usage=providerUsage!;
     const remaining=allowance-(usage.providerRequests??allowance);
     usage.adapterInvocations++;
+    let measuredRequests:number|null=null, cachedResponses:number|null=null;
     try {
       const response=await webSearchAdapter.search([phrase],{request:{description:brief.description,quantity:brief.quantity,unit:brief.unit},
         fetchPages:true,providerStrategy:"FALLBACK",searchCacheTtlDays:1,providerRequestLimit:remaining});
       const runs=response.providerRuns;
       if (!Array.isArray(runs) || runs.some(r=>!Number.isSafeInteger(r.requests)||(r.requests??-1)<0)) {
         usage.providerRequests=null;usage.reusedProviderResponses=null;
-      } else if (usage.providerRequests!==null && usage.reusedProviderResponses!==null) {
-        usage.providerRequests+=runs.reduce((n,r)=>n+(r.requests??0),0);
-        usage.reusedProviderResponses+=runs.filter(r=>r.reused===true).length;
+      } else {
+        measuredRequests=runs.reduce((n,r)=>n+(r.requests??0),0);
+        cachedResponses=runs.filter(r=>r.reused===true).length;
+        if (usage.providerRequests!==null && usage.reusedProviderResponses!==null) {
+          usage.providerRequests+=measuredRequests;
+          usage.reusedProviderResponses+=cachedResponses;
+        }
       }
       return response;
     } catch(error) {
@@ -197,6 +203,16 @@ export async function collectSourceOptionsObservations(input:Input):Promise<Opti
       // there was no external attempt or start another phrase blindly.
       usage.providerRequests=null;usage.reusedProviderResponses=null;
       throw error;
+    } finally {
+      // A later source/policy change may reject research evidence; it cannot
+      // erase provider activity that already happened. A telemetry write
+      // failure must not change the lookup, retry or outreach decision.
+      await recordOptionProviderUsage({
+        organizationId:input.organizationId,enquiryId:input.enquiryId,enquiryItemId:input.lineId,
+        sourceMessageId:brief.sourceMessageId,sourceKey:brief.sourceKey,sourceBodyHash:brief.sourceBodyHash,
+        phase:input.retry?"RECOVERY":"INITIAL",providerRequests:measuredRequests,
+        reusedProviderResponses:cachedResponses,requestLimit:remaining,
+      }).catch(()=>{console.warn("[option-usage] Could not record supplier search counts.");});
     }
   };
   try {lookup=await search(brief.description+" supplier product catalogue");

@@ -53,7 +53,7 @@ export default async function UsagePage({ searchParams }: { searchParams: Promis
           ["Enquiries received", usage.enquiriesReceived],
           ["Supplier RFQs created", usage.rfqsCreated],
           ["Quotations sent", usage.quotationsSent],
-          ["Search queries", usage.searchQueries],
+          ["Search queries logged", usage.searchQueries],
           ["AI calls", usage.aiCalls],
           ["Input tokens", usage.aiInputTokens.toLocaleString("en-GB")],
           ["Output tokens", usage.aiOutputTokens.toLocaleString("en-GB")],
@@ -65,6 +65,16 @@ export default async function UsagePage({ searchParams }: { searchParams: Promis
           </Card>
         ))}
       </div>
+
+      <Card>
+        <CardHeader title="Supplier options search" description="Recorded provider requests and cache reuse. These are counts, not provider charges." />
+        <div className="space-y-1 px-4 py-4 text-xs text-soft">
+          {usage.optionProviderUsage?.providerRequests != null ? (
+            <p>{usage.optionProviderUsage.providerRequests.toLocaleString("en-GB")} provider requests recorded ({usage.optionProviderUsage.recoveryProviderRequests} on recovery); {usage.optionProviderUsage.reusedProviderResponses?.toLocaleString("en-GB")} provider responses reused.</p>
+          ) : <p>No measured supplier options requests were recorded for this month.</p>}
+          {usage.optionProviderUsage?.incomplete ? <p>Some activity could not be measured or verified. Recorded counts are not a total.</p> : null}
+        </div>
+      </Card>
 
       <Card>
         <CardHeader title="How this is calculated" description="Every number below is queryable from the organization's own records." />

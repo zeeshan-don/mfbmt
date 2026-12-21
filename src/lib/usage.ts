@@ -2,6 +2,7 @@ import PDFDocument from "pdfkit";
 import { db } from "./db";
 import { getRate } from "./costing/fx";
 import { monthBounds } from "./limits";
+import { loadOptionProviderUsage, type OptionUsageSummary } from "./unattended/optionUsage";
 
 export type MonthlyUsage = {
   month: string;
@@ -9,6 +10,7 @@ export type MonthlyUsage = {
   rfqsCreated: number;
   quotationsSent: number;
   searchQueries: number;
+  optionProviderUsage: OptionUsageSummary | null;
   aiInputTokens: number;
   aiOutputTokens: number;
   aiCostUsd: number;
@@ -20,7 +22,7 @@ export type MonthlyUsage = {
 export async function getMonthlyUsage(month?: string): Promise<MonthlyUsage> {
   const { start, end, label } = monthBounds(month);
   const range = { gte: start, lt: end };
-  const [enquiriesReceived, rfqsCreated, quotationsSent, searchQueries, ai, rate] = await Promise.all([
+  const [enquiriesReceived, rfqsCreated, quotationsSent, searchQueries, ai, rate, optionProviderUsage] = await Promise.all([
     db.enquiry.count({ where: { createdAt: range } }),
     db.supplierQuote.count({ where: { createdAt: range } }),
     db.customerQuotation.count({ where: { sentAt: range } }),
@@ -31,6 +33,7 @@ export async function getMonthlyUsage(month?: string): Promise<MonthlyUsage> {
       _count: { _all: true },
     }),
     getRate("USD", "AED").catch(() => null),
+    loadOptionProviderUsage({since:start,until:end}),
   ]);
   const aiCostUsd = ai._sum.estimatedCostUsd ?? 0;
   return {
@@ -39,6 +42,7 @@ export async function getMonthlyUsage(month?: string): Promise<MonthlyUsage> {
     rfqsCreated,
     quotationsSent,
     searchQueries,
+    optionProviderUsage,
     aiInputTokens: ai._sum.inputTokens ?? 0,
     aiOutputTokens: ai._sum.outputTokens ?? 0,
     aiCostUsd,
@@ -60,6 +64,11 @@ export function usageCsv(usage: MonthlyUsage): string {
     ["rfqs_created", usage.rfqsCreated],
     ["quotations_sent", usage.quotationsSent],
     ["search_queries", usage.searchQueries],
+    ["option_provider_requests_recorded", usage.optionProviderUsage?.providerRequests ?? null],
+    ["option_provider_responses_reused", usage.optionProviderUsage?.reusedProviderResponses ?? null],
+    ["option_recovery_provider_requests_recorded", usage.optionProviderUsage?.recoveryProviderRequests ?? null],
+    ["option_provider_operations_unmeasured", usage.optionProviderUsage?.unknownOperations ?? null],
+    ["option_provider_usage_incomplete", usage.optionProviderUsage ? String(usage.optionProviderUsage.incomplete) : "not recorded"],
     ["ai_calls", usage.aiCalls],
     ["ai_input_tokens", usage.aiInputTokens],
     ["ai_output_tokens", usage.aiOutputTokens],
@@ -85,7 +94,10 @@ export async function usagePdf(usage: MonthlyUsage): Promise<Buffer> {
     ["Enquiries received", String(usage.enquiriesReceived)],
     ["Supplier RFQs created", String(usage.rfqsCreated)],
     ["Quotations sent", String(usage.quotationsSent)],
-    ["Search queries", String(usage.searchQueries)],
+    ["Search queries logged", String(usage.searchQueries)],
+    ["Options provider requests recorded", usage.optionProviderUsage?.providerRequests == null ? "not recorded" : String(usage.optionProviderUsage.providerRequests)],
+    ["Options provider responses reused", usage.optionProviderUsage?.reusedProviderResponses == null ? "not recorded" : String(usage.optionProviderUsage.reusedProviderResponses)],
+    ["Options recovery requests recorded", usage.optionProviderUsage?.recoveryProviderRequests == null ? "not recorded" : String(usage.optionProviderUsage.recoveryProviderRequests)],
     ["AI calls", String(usage.aiCalls)],
     ["AI input tokens", String(usage.aiInputTokens)],
     ["AI output tokens", String(usage.aiOutputTokens)],
@@ -95,6 +107,8 @@ export async function usagePdf(usage: MonthlyUsage): Promise<Buffer> {
   ];
   doc.moveDown(0.5).fontSize(10);
   for (const [label, value] of rows) doc.text(`${label}: ${value}`);
+  if (usage.optionProviderUsage?.incomplete) doc.text("Some options search counts are unavailable; recorded counts are not a total.");
+  doc.text("Options search counts do not report provider charges.");
   doc.moveDown(1).fontSize(8).fillColor("#666").text("Generated from deterministic usage records. No supplier cost or margin is included.");
   doc.end();
   return finished;

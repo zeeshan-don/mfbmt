@@ -44,6 +44,7 @@ import { formatDate, formatDateTime, formatMoney, formatQty, timeAgo, truncate }
 import { Badge, Button, ButtonLink, Card, CardHeader, EmptyState, Notice, statusTone, inputClass } from "@/components/ui";
 import { ProcurementReview } from "@/components/procurement-review";
 import { discoveryDisplay, discoverySummary, optionResearchDisplay, publicLeadUrl, providerOutcomeLabel, supplierContactStatusLabel, officialContactPageUrl } from "@/lib/workflow/sourcing-discovery-display";
+import { loadOptionProviderUsage } from "@/lib/unattended/optionUsage";
 import { publicSourcingEvidence } from "@/lib/workflow/sourcing-discovery-evidence";
 import { ArgusSourcingPanel } from "@/components/argus-sourcing-panel";
 import { previewOfferSelection } from "@/lib/unattended/selection";
@@ -386,7 +387,7 @@ export default async function EnquiryDetailPage({
   const progress = activityTab ? await recentProgressForEnquiry(user.organizationId, enquiry.id, 6) : [];
 
   const ownerOverview = overviewTab && user.role === "OWNER";
-  const [discoveryRows, latestPlan, latestQuote, evidence, supplierSends, latestJob, supplierRecovery] = await Promise.all([
+  const [discoveryRows, latestPlan, latestQuote, evidence, supplierSends, latestJob, supplierRecovery, optionsUsage] = await Promise.all([
     overviewTab || suppliersTab ? db.sourcingDiscoveryLine.findMany({ where: { organizationId: user.organizationId, enquiryId: enquiry.id, enquiryItemId: { in: enquiry.items.map((item) => item.id) } }, select: { enquiryItemId: true, status: true, updatedAt: true, resultJson: true } }) : [],
     db.sourcingAllocationPlan.findFirst({ where: { enquiryId: enquiry.id }, orderBy: { version: "desc" } }),
     Promise.resolve(enquiry.quotations[0] ?? null),
@@ -394,6 +395,7 @@ export default async function EnquiryDetailPage({
     ownerOverview ? enquiryRfqSendAttention(user.organizationId, enquiry.id) : [],
     ownerOverview ? latestOverviewJob(user.organizationId, enquiry.id) : null,
     ownerOverview ? enquirySupplierRecoveryAttention(user.organizationId, enquiry.id) : [],
+    suppliersTab && canViewCosts ? loadOptionProviderUsage({organizationId:user.organizationId,enquiryId:enquiry.id}) : null,
   ]);
   const discoveryByItem = new Map(discoveryRows.map((row) => [row.enquiryItemId, row]));
   const discovery = discoverySummary(discoveryRows);
@@ -1900,6 +1902,12 @@ export default async function EnquiryDetailPage({
           {enquiry.items.length ? (
             <details className="min-w-0 space-y-3 rounded-control border border-line p-4">
               <summary className="argus-focus cursor-pointer rounded text-sm font-medium text-ink">Supplier search by product</summary>
+              {optionsUsage ? <div className="text-xs text-soft">
+                {optionsUsage.providerRequests!=null
+                  ? <p>Options search: {optionsUsage.providerRequests} provider requests recorded ({optionsUsage.recoveryProviderRequests} on recovery); {optionsUsage.reusedProviderResponses} provider responses reused.</p>
+                  : <p>Options search request counts are unavailable.</p>}
+                {optionsUsage.incomplete ? <p>Some activity could not be measured or verified. Recorded counts are not a total.</p> : null}
+              </div> : null}
               {enquiry.items.map((item) => {
                 const supplierSearch = supplierSearchEligibility(item);
                 const automatic = discoveryDisplay(discoveryByItem.get(item.id));
