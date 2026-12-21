@@ -474,6 +474,7 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
         processingStatus: "IGNORED",
         body: null,
         bodyRetained: false,
+        rawMeta: stringifyJson({ ...parseJson<Record<string,unknown>>(message.rawMeta,{}),detachedQuote:undefined }),
         bodyHash: null,
         subject: null,
         fromName: null,
@@ -668,6 +669,24 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     return { outcome: "needs_review", enquiryId: enquiry.id };
   }
 
+  // Detached supplier mail remains correspondence. Only retain source-bound observations;
+  // never create enquiry items, supplier offers, outreach, inventory or buyer pricing here.
+  if (cls==="SUPPLIER" && message.direction==="INBOUND" && message.channel==="EMAIL" &&
+      message.bodyRetained && authored && !authored.ambiguousHtml && !replyMeta.bodyTruncated &&
+      !attachmentTrouble && !replyMeta.authoredInlineAttachmentAmbiguous && !emailFrom?.contradictory && message.organizationId===await requireTenantId()) {
+    const {observeDetachedQuote}=await import("../intake/detachedQuote");
+    const observation=await observeDetachedQuote({body:authored.body,hasHistory:authored.hasHistoricalBody,
+      messageId:message.id,organizationId:message.organizationId,files:message.attachments,
+      bodyTables:parseJson<ExtractedTable[]>(message.bodyTablesJson,[])});
+    if(observation){
+      const saved=await db.message.updateMany({where:{id:message.id,organizationId:message.organizationId,
+        enquiryId:null,body:message.body,bodyRetained:true,rawMeta:message.rawMeta,classification:"SUPPLIER",
+        processingStatus:{not:"IGNORED"}},data:{processingStatus:"PROCESSED",rawMeta:stringifyJson({
+          ...parseJson<Record<string,unknown>>(message.rawMeta,{}),detachedQuote:observation})}});
+      if(saved.count!==1)throw Error("Detached quotation input changed during extraction.");
+      return {outcome:"not_rfq"};
+    }
+  }
   await db.message.update({
     where: { id: message.id },
     data: { processingStatus: "PROCESSED" },
