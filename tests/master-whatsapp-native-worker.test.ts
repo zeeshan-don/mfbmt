@@ -63,7 +63,7 @@ it.runIf(process.env.ARGUS_QA_WHATSAPP==="1")("runs a WhatsApp enquiry through t
  }
  async function work(org:string){
    const results=[];
-   for(const type of ["INGEST_MESSAGE","INGEST_MESSAGE","EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH"] as const)results.push({type,result:await runNextJob("qa-whatsapp-worker",{organizationId:org,types:[type]})});
+   for(const type of ["INGEST_MESSAGE","INGEST_MESSAGE","EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH","SOURCING_ENQUIRY"] as const)results.push({type,result:await runNextJob("qa-whatsapp-worker",{organizationId:org,types:[type]})});
    return results;
  }
  try{
@@ -106,6 +106,7 @@ it.runIf(process.env.ARGUS_QA_WHATSAPP==="1")("runs a WhatsApp enquiry through t
      expect(proof).toMatchObject({messageId:m!.id,sourceSha256:digest(m!.body!),rows:[expect.objectContaining({sourceLine:4,writtenUnit:"NOS"}),expect.objectContaining({sourceLine:5,writtenUnit:"NOS"})]});
      expect(m?.enquiry?.items.every(i=>i.inventoryCheckedAt instanceof Date)).toBe(true);
    }
+   expect([aa,bb].every(x=>x.jobs.every(j=>j.status==="COMPLETED"))).toBe(true);
    expect([aa.outbox,bb.outbox,aa.drafts,bb.drafts,aa.supplierMessages,bb.supplierMessages,receipt.recorded,egress.length]).toEqual([0,0,0,0,0,0,0,0]);
  }finally{Object.assign(env,prior);fetchMock.mockRestore();resetRecordedTransportMessages();}
 },120000);

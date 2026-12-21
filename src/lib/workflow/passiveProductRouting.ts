@@ -76,9 +76,11 @@ export function passiveProductRouting(input:Args):Marker|null {
 }
 
 export function hasPassiveProductRouting(record:{id:string;status:string;reviewReason?:string|null;extractedJson?:string|null}):boolean {
-  if(!["NEEDS_REVIEW","READY"].includes(record.status) ||
-    record.reviewReason!==(record.status==="READY"?passiveProductReadyReason:passiveProductReviewReason)) return false;
-  const meta=parseJson<{argusProductRouting?:Partial<Marker>}|null>(record.extractedJson,null)?.argusProductRouting;
+  if(!["NEEDS_REVIEW","READY"].includes(record.status)) return false;
+  const meta=parseJson<{argusProductRouting?:Partial<Marker>&{origin?:string;firstContact?:boolean}}|null>(record.extractedJson,null)?.argusProductRouting;
+  const firstContact=meta?.origin==="WHATSAPP_NATIVE_TEXT" && meta.firstContact===true;
+  if(firstContact && record.status!=="NEEDS_REVIEW") return false;
+  if(record.reviewReason!==(record.status==="READY"?passiveProductReadyReason:firstContact?passiveWhatsAppFirstContactReason:passiveProductReviewReason)) return false;
   return !!meta && meta.version===1 && meta.enquiryId===record.id && meta.status===record.status && typeof meta.messageId==="string" &&
     meta.messageId.length>0 && Number.isSafeInteger(meta.lineCount) && Number(meta.lineCount)>0;
 }

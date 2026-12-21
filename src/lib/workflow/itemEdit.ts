@@ -20,7 +20,7 @@ import {
 } from "../fasteners/spec";
 
 import type { Prisma } from "@prisma/client";
-import { passiveProductReadyReason, passiveProductReviewReason } from "./passiveProductRouting";
+import { passiveProductReadyReason, passiveProductReviewReason, passiveWhatsAppFirstContactReason } from "./passiveProductRouting";
 
 const editedProductReviewReason = "Product lines were edited after Argus read the original request. The earlier automatic review status no longer applies.";
 
@@ -29,7 +29,7 @@ const editedProductReviewReason = "Product lines were edited after Argus read th
 // Change only that reason, never an independently raised fault or approval.
 async function invalidateEditedProductRouting(tx: Prisma.TransactionClient, enquiryId: string) {
   await tx.enquiry.updateMany({
-    where: { id: enquiryId, reviewReason: { in: [passiveProductReviewReason, passiveProductReadyReason] } },
+    where: { id: enquiryId, reviewReason: { in: [passiveProductReviewReason, passiveProductReadyReason, passiveWhatsAppFirstContactReason] } },
     data: { reviewReason: editedProductReviewReason },
   });
 }

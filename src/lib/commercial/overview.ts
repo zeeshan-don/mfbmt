@@ -7,7 +7,7 @@ import { currentPartialCardIds } from "../enquiries/current-partial-card";
 import { currentIntegrityOnlyEnquiryIds } from "../enquiries/current-integrity-records";
 import { attachmentIntegrityDetail, attachmentIntegrityTitle } from "../workflow/attachmentIntegrityDiagnostic";
 import { hasPassiveImageIntake, passiveCardReason, passiveCardExceptionReason, passiveImageReason } from "../workflow/passiveImageIntake";
-import { hasPassiveProductRouting, passiveProductReviewReason, passiveProductReadyReason } from "../workflow/passiveProductRouting";
+import { hasPassiveProductRouting, passiveProductReviewReason, passiveProductReadyReason, passiveWhatsAppFirstContactReason } from "../workflow/passiveProductRouting";
 import { db } from "../db";
 import { parseJson } from "../json";
 
@@ -300,7 +300,7 @@ export async function actionableProductCounts() {
     for (;;) {
       const candidates: (Parameters<typeof currentIntegrityOnlyEnquiryIds>[0][number] & {_count:{items:number}})[] =
         await db.enquiry.findMany({ where: { archivedAt: null,
-          OR: [{status:"NEEDS_REVIEW",reviewReason:{in:[passiveProductReviewReason,passiveImageReason,passiveCardReason,passiveCardExceptionReason,attachmentIntegrityDetail,unknownImageTitle,firstOfficeTitle]}},
+          OR: [{status:"NEEDS_REVIEW",reviewReason:{in:[passiveProductReviewReason,passiveWhatsAppFirstContactReason,passiveImageReason,passiveCardReason,passiveCardExceptionReason,attachmentIntegrityDetail,unknownImageTitle,firstOfficeTitle]}},
             {status:"READY",reviewReason:passiveProductReadyReason,
               items:{some:{retiredAt:null, reviewStatus:"NEEDS_CLARIFICATION"}}}] },
           orderBy:{id:"asc"}, take:64, ...(cursor?{cursor:{id:cursor},skip:1}:{}),
