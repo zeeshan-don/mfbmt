@@ -14,3 +14,7 @@ Baseline local candidate: fedbe57b424751589b2e1b72262a224a187537ed. Production r
 | Controlled live test | Not established here; no live test proposed as a substitute for local fix. |
 | Production | Not verified; no deploy. |
 | Commercial onboarding | AED 15,000/month value and production outcome not independently demonstrated. |
+
+## Superseding scope update: local 88932e5
+
+The seven-line capture precondition advanced: seven exact lines in every case; eligible supplier and source-qualified 7-member nonbinding request in all three applicable scenarios. Confirmed full stock triggered no search/send. These are local recording-transport results, not actual delivery or eligible offers. First-contact synthetic JPEG read 2/2 preliminary products unattended; unknown customer remains non-commercial. The first subsequent failure observed at this revision is a current supplier reply that produced zero structured matched proposal rows. Production and paid onboarding remain unverified. Keep baseline evidence above for comparison, not as the new checkpoint.
