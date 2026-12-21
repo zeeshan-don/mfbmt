@@ -1,4 +1,5 @@
 import { isStockStale } from "../inventory/matching";
+import { normalizeOutreachEmail } from "./outreachShortlist";
 
 export type OptionsStock = { inventoryStatus:string; quantityFromStock:number; quantityToSource:number|null;
   matchedProductId:string|null; stockMatchStatus:string|null; checkedAt:Date|null; stale:boolean };
@@ -34,3 +35,23 @@ export function optionCapabilityMatches(description:string, capabilityText:strin
     (" "+normalize(line)+" ").includes(" "+needle+" "));
 }
 
+/** A cited manufacturer or distributor name is not a sales statement. Require
+ * a supplier-side offer/catalogue context as well as the exact buyer wording
+ * (allowed typography only). This still cannot establish current price,
+ * availability, exact interchangeability, or an authorized recipient. */
+export function optionSellerCapability(description:string, capabilityText:string):boolean {
+ return optionCapabilityMatches(description,capabilityText) &&
+  /\b(?:we (?:supply|manufacture|distribute|sell|stock)|our (?:current )?(?:products|catalogue|catalog|range)|add to (?:cart|basket)|(?:request|get) (?:a )?quote)\b/i.test(capabilityText);
+}
+
+/** A domain suppression applies to its subdomains; a single excluded
+ * mailbox does not suppress every supplier from that domain. */
+export function optionSourceAddressDenied(value:unknown, exclusions:ReadonlySet<string>):boolean {
+ const email=normalizeOutreachEmail(value);
+ if(!email)return false;
+ const domain=email.split("@")[1];
+ return [...exclusions].some(raw=>{
+  const normalized=raw.trim().toLowerCase(),host=normalized.replace(/^@/,"").replace(/^www\./,"");
+  return normalized===email||Boolean(host.includes(".")&&!host.includes("@")&&(domain===host||domain.endsWith("."+host)));
+ });
+}

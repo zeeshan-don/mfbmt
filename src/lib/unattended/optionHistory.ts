@@ -1,5 +1,5 @@
 import type { Prisma } from "@prisma/client";
-import { optionCapabilityMatches } from "./optionSourcingBasis";
+import { optionCapabilityMatches,optionSourceAddressDenied } from "./optionSourcingBasis";
 import { normalizeOutreachEmail } from "./outreachShortlist";
 
 export type HistorySignal={kind:"FULFILLED_PURCHASE"|"PRIOR_WRITTEN_QUOTE"|"WORKSPACE_CATALOGUE";recordId:string;observedAt:string;previousResponseHours?:number;metRecordedDeliveryDate?:boolean};
@@ -8,9 +8,6 @@ export type OptionLead={supplierId:string|null;name:string;signals:HistorySignal
 type Scope={organizationId:string;enquiryId:string;excluded:ReadonlySet<string>;now:Date};
 const scopedSeller=(organizationId:string)=>({select:{id:true,name:true,email:true,notes:true,contacts:{where:{organizationId},select:{email:true},orderBy:[{isPrimary:"desc" as const},{id:"asc" as const}]}}});
 type Seller={id:string;name:string;email:string|null;notes:string|null;contacts:{email:string|null}[]};
-function denied(address:string,excluded:ReadonlySet<string>) {
- const [_,domain]=address.split("@");return excluded.has(address)||Boolean(domain&&(excluded.has(domain)||excluded.has("@"+domain)));
-}
 export function optionHistoryRank(lead:OptionLead){
  const unique=new Set(lead.signals.map(s=>s.kind));
  // Real historical performance is a tie-breaker, never an authority to quote.
@@ -23,7 +20,8 @@ export function compareOptionLeads(a:OptionLead,b:OptionLead){
  const aHours=hours(a),bHours=hours(b);
  return optionHistoryRank(b)-optionHistoryRank(a)||metric(b)-metric(a)||
   (Number(aHours===undefined)-Number(bHours===undefined))||(aHours!==undefined&&bHours!==undefined?aHours-bHours:0)||
-  (b.signals.at(0)?.observedAt??"").localeCompare(a.signals.at(0)?.observedAt??"")||a.name.localeCompare(b.name)||(a.supplierId??a.researchDomain??"").localeCompare(b.supplierId??b.researchDomain??"");
+  (b.signals.at(0)?.observedAt??"").localeCompare(a.signals.at(0)?.observedAt??"")||
+  (b.observedAt??"").localeCompare(a.observedAt??"")||a.name.localeCompare(b.name)||(a.supplierId??a.researchDomain??"").localeCompare(b.supplierId??b.researchDomain??"");
 }
 type Quantity={toString():string}|number;
 type Receipt={quantityAccepted:Quantity;quantityRejected:Quantity;condition:string;discrepancyType:string|null;
@@ -66,7 +64,7 @@ export async function findOptionHistory(c:Prisma.TransactionClient,i:Scope,descr
  function add(s:Seller,desc:string,kind:HistorySignal["kind"],id:string,at:Date|null,metrics:Partial<Pick<HistorySignal,"previousResponseHours"|"metRecordedDeliveryDate">>={}){
   if(!at||!optionCapabilityMatches(description,desc)||!s.name.trim()||/test only|do not use|\bsample\b/i.test([s.name,s.notes].join(" ")))return;
   const addresses=[s.email,...s.contacts.map(r=>r.email)].map(a=>normalizeOutreachEmail(a)).filter((a):a is string=>Boolean(a));
-  if(addresses.includes(buyer)||addresses.some(a=>denied(a,i.excluded)))return;
+  if(addresses.includes(buyer)||addresses.some(a=>optionSourceAddressDenied(a,i.excluded)))return;
   const lead=leads.get(s.id)??{supplierId:s.id,name:s.name,signals:[],hasCurrentFirstPartyProof:false};
   if(!lead.signals.some(sig=>sig.kind===kind))lead.signals.push({kind,recordId:id,observedAt:at.toISOString(),...metrics});
   lead.signals.sort((a,b)=>b.observedAt.localeCompare(a.observedAt));leads.set(s.id,lead);

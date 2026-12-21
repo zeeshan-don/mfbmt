@@ -1,10 +1,10 @@
 import type { Prisma } from "@prisma/client";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { exactOfficialObservation,isCurrentWebEvidenceTime } from "./officialEvidenceFreshness";
-import { optionCapabilityMatches } from "./optionSourcingBasis";
+import { optionSellerCapability } from "./optionSourcingBasis";
 import { normalizeOutreachEmail } from "./outreachShortlist";
 import { publicLeadUrl } from "../workflow/sourcing-discovery-display";
-import type { OptionLead } from "./optionHistory";
+import {compareOptionLeads,rankOptionLeads,type OptionLead} from "./optionHistory";
 type Contact=Parameters<typeof exactOfficialObservation>[0]["contact"];
 type Candidate={email:string;proof:{sourceUrl:string;observedProductAt:string;capabilityText:string;contactProvenance:Contact}};
 const hostOf=(s:string)=>{try{return new URL(s).hostname.toLowerCase().replace(/^www\./,"");}catch{return "";}};
@@ -15,8 +15,7 @@ function restricted(domain:string,excluded:ReadonlySet<string>){
 function asProspect(candidate:Candidate,description:string,buyer:string,excluded:ReadonlySet<string>,now:Date){
  const p=candidate.proof,url=publicLeadUrl(p.sourceUrl),contact=publicLeadUrl(p.contactProvenance?.officialContactUrl as string??null);
  if(!url||!contact||!url.startsWith("https://")||!contact.startsWith("https://")||!/^\/(?:.*\/)?(?:products?|catalog(?:ue)?s?|stock)(?:\/|$)/i.test(new URL(url).pathname)||
-   !/\b(?:we (?:supply|manufacture|distribute|sell)|our (?:products|catalogue|catalog|range)|manufacturer|distributor|add to (?:cart|basket)|request (?:a )?quote)\b/i.test(p.capabilityText)||
-   !optionCapabilityMatches(description,p.capabilityText)||supplierSourcePurpose(p.sourceUrl,p.capabilityText)!=="OTHER")return null;
+   !optionSellerCapability(description,p.capabilityText)||supplierSourcePurpose(p.sourceUrl,p.capabilityText)!=="OTHER")return null;
  const known=exactOfficialObservation({...p,contact:p.contactProvenance,email:candidate.email},now);
  const domain=hostOf(url),buyerDomain=normalizeOutreachEmail(buyer)?.split("@")[1];
  if(!known||!domain||restricted(domain,excluded)||candidate.email===buyer||excluded.has(candidate.email)||!buyerDomain||
@@ -52,6 +51,12 @@ export async function findPublicOptionProspects(c:Pick<Prisma.TransactionClient,
   ...[v.email,...v.contacts.map(a=>a.email)].map(a=>normalizeOutreachEmail(a)?.split("@")[1])]),
   ...connections.map(a=>normalizeOutreachEmail(a.address)?.split("@")[1])].filter((v):v is string=>Boolean(v)).map(v=>v.toLowerCase()));
  const found=new Map<string,OptionLead>();
- for(const v of entries){const d=v.researchDomain!;if(!hosts.includes(d)||restricted(d,taken)||found.has(d))continue;found.set(d,v);}
- return [...found.values()].slice(0,10);
+ for(const v of entries){
+  const d=v.researchDomain!;
+  if(!hosts.includes(d)||restricted(d,taken))continue;
+  const previous=found.get(d);
+  if(!previous||compareOptionLeads(v,previous)<0||compareOptionLeads(v,previous)===0&&v.officialPage!<previous.officialPage!)
+    found.set(d,v);
+ }
+ return rankOptionLeads(found.values());
 }

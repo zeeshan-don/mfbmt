@@ -5,7 +5,7 @@ import { getTenantId } from "../tenant";
 import { parseJson,stringifyJson } from "../json";
 import {findPublicOptionProspects,prospectKey} from "./optionProspects";
 import { resolveOptionInventory } from "./optionInventory";
-import { optionCapabilityMatches,optionStockBasis,type OptionsStock } from "./optionSourcingBasis";
+import { optionSellerCapability,optionSourceAddressDenied,optionStockBasis,type OptionsStock } from "./optionSourcingBasis";
 import { findOptionHistory,rankOptionLeads,compareOptionLeads,type OptionLead } from "./optionHistory";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import type { SourcingCandidate } from "../sourcing/types";
@@ -43,7 +43,15 @@ type Inventory={
   stockMatchStatus:string|null;stockIsStale:boolean;inventoryCheckedAt:Date|null;
 };
 
-const limited=(email:string,excluded:ReadonlySet<string>)=>{const host=email.split("@")[1];return excluded.has(email)||Boolean(host&&(excluded.has(host)||excluded.has("@"+host)));};
+async function researchExclusions(c:Pick<Client,"mailboxConnection">,organizationId:string,excluded:ReadonlySet<string>,buyer:string){
+  const merged=new Set(excluded);
+  const mailboxes=await c.mailboxConnection.findMany({where:{organizationId},select:{address:true}});
+  for(const address of [buyer,...mailboxes.map(m=>m.address)]){
+    const email=normalizeOutreachEmail(address);
+    if(email)merged.add(email.split("@")[1]);
+  }
+  return merged;
+}
 const vendorSelect={id:true,name:true,domain:true,website:true,email:true,notes:true} as const;
 async function currentVendors(c:Client,organizationId:string,addresses:readonly string[]):Promise<Vendor[]> {
   if(!addresses.length)return [];
@@ -87,14 +95,16 @@ function contactBlock(candidate:SourcingCandidate): Array<{email:string;contact:
   });
 }
 function accepted(p:Proof,b:RequestedOptions,v:Vendor,email:string,buyer:string,excluded:ReadonlySet<string>,now:Date) {
-  if(email===buyer||limited(email,excluded)||[v.email,...v.contacts.map(x=>x.email)].some(a=>a&&limited(a.trim().toLowerCase(),excluded))||
+  const buyerHost=normalizeOutreachEmail(buyer)?.split("@")[1],emailHost=email.split("@")[1];
+  if(email===buyer||!buyerHost||!emailHost||buyerHost.endsWith("."+emailHost)||
+    optionSourceAddressDenied(email,excluded)||[v.email,...v.contacts.map(x=>x.email)].some(a=>a&&optionSourceAddressDenied(a,excluded))||
     /test only|do not use|(?:^|\s)sample(?:\s|$)/i.test(v.name+" "+(v.notes??""))||
     supplierOutreachAddress(v.email,v.contacts)!==email||p.sourceMessageId!==b.sourceMessageId||p.sourceKey!==b.sourceKey||
     p.sourceBodyHash!==b.sourceBodyHash||p.purpose!==purpose||p.version!==1||p.observedProductPage!==true||
     typeof p.sourceUrl!=="string"||!p.sourceUrl.startsWith("https://")||!verifiedPageKey(p.sourceUrl)||
     !/\/(?:products?|catalog(?:ue)?s?|stock)(?:\/|$)/i.test(new URL(p.sourceUrl).pathname)||
     typeof p.capabilityText!=="string"||p.capabilityText.length>12000||
-    !optionCapabilityMatches(b.description,p.capabilityText)||
+    !optionSellerCapability(b.description,p.capabilityText)||
     supplierSourcePurpose(p.sourceUrl,p.capabilityText)!=="OTHER"||
     !hasOfficialOutreachContact({supplierWebsite:v.website,supplierDomain:v.domain,email,capabilityUrl:p.sourceUrl,contact:p.contactProvenance}))return null;
   return exactOfficialObservation({sourceUrl:p.sourceUrl,observedProductAt:p.observedProductAt,capabilityText:p.capabilityText,email,contact:p.contactProvenance},now);
@@ -136,9 +146,10 @@ export async function collectSourceOptionsObservations(input:Input):Promise<Opti
   const empty=(providerOutcome:string):OptionSearchResult=>({eligible:0,shortlist:[],providerOutcome});
   if(!max||brief.description.length>200||getTenantId()!==input.organizationId)return empty("NOT_ELIGIBLE");
   const stock=await basis(db,input);if(!optionStockBasis(stock,brief.quantity,input.now))return {...empty(stock.inventoryStatus==="AVAILABLE"?"COVERED":"NOT_ELIGIBLE"),stock};
-  const history=await findOptionHistory(db,input,brief.description,buyerAddress);
-  const researchScope=digest([input.organizationId,input.enquiryId,brief.sourceMessageId,brief.sourceKey,brief.sourceBodyHash,
-    brief.quantity,brief.unit,input.policy.version,input.policy.escalationJson,buyerAddress,[...input.excluded].sort()]);
+  const excludedFromResearch=await researchExclusions(db,input.organizationId,input.excluded,buyerAddress);
+  const history=await findOptionHistory(db,{...input,excluded:excludedFromResearch},brief.description,buyerAddress);
+  const researchScope=digest(["seller-context-rank-v2",input.organizationId,input.enquiryId,brief.sourceMessageId,brief.sourceKey,brief.sourceBodyHash,
+    brief.quantity,brief.unit,input.policy.version,input.policy.escalationJson,buyerAddress,[...excludedFromResearch].sort()]);
   let providerUsage:OptionProviderUsage|undefined;
   function result(eligible:number,providerOutcome:string):OptionSearchResult{
     const same=previous?.researchScope===researchScope ? previous : null;
@@ -152,7 +163,7 @@ export async function collectSourceOptionsObservations(input:Input):Promise<Opti
   const prior=previous?.researchScope===researchScope&&Array.isArray(previous.shortlist)?previous.shortlist.filter(v=>v&&typeof v==="object"&&v.supplierId===null).slice(0,10):[];
   const oldDomains=prior.length?await findPublicOptionProspects(db,input.organizationId,brief.description,buyerAddress,input.excluded,input.now,[],prior):[];
   for(const lead of oldDomains)history.set(prospectKey(lead.researchDomain!),lead);
-  const saved=await observations(db,input);
+  const saved=await observations(db,{...input,excluded:excludedFromResearch});
   if(saved.length){
     for(const h of saved){const lead=history.get(h.supplierId)??{supplierId:h.supplierId,name:h.name,signals:[],hasCurrentFirstPartyProof:false};lead.hasCurrentFirstPartyProof=true;history.set(h.supplierId,lead);}
     return result(Math.min(max,new Set(saved.map(x=>x.supplierId)).size),"CURRENT_PROOF_REUSED");
@@ -251,16 +262,18 @@ export async function collectSourceOptionsObservations(input:Input):Promise<Opti
     if(!current||digest(current.brief)!==digest(brief)||current.buyerAddress!==buyerAddress)return empty("SOURCE_OR_INVENTORY_CHANGED");
     const latest=await basis(tx,{...input,source:current,inventory:current.line,policy,now});
     if(!optionStockBasis(latest,brief.quantity,now)||latest.inventoryStatus!==stock.inventoryStatus||latest.matchedProductId!==stock.matchedProductId||latest.quantityToSource!==stock.quantityToSource)return empty("SOURCE_OR_INVENTORY_CHANGED");
-    const concurrent=await observations(tx,{...input,policy,excluded,now});
+    const currentResearchExclusions=await researchExclusions(tx,input.organizationId,excluded,buyerAddress);
+    if(digest([...currentResearchExclusions].sort())!==digest([...excludedFromResearch].sort()))return empty("POLICY_CHANGED");
+    const concurrent=await observations(tx,{...input,policy,excluded:currentResearchExclusions,now});
     if(concurrent.length)return result(Math.min(max,new Set(concurrent.map(x=>x.supplierId)).size),"CURRENT_PROOF_REUSED");
-    const prospectLeads=await findPublicOptionProspects(tx,input.organizationId,brief.description,buyerAddress,excluded,now,candidates);
+    const prospectLeads=await findPublicOptionProspects(tx,input.organizationId,brief.description,buyerAddress,currentResearchExclusions,now,candidates);
     for(const lead of prospectLeads)history.set(prospectKey(lead.researchDomain!),lead);
     const vendors=await currentVendors(tx,input.organizationId,[...new Set(candidates.map(c=>c.email))]);
     const seenEmails=new Set<string>(),seenSuppliers=new Set<string>();
     const ranked=candidates.flatMap(({email,proof})=>{
       const matches=vendors.filter(v=>supplierOutreachAddress(v.email,v.contacts)===email);
       if(matches.length!==1)return [];
-      const v=matches[0];if(!accepted(proof,brief,v,email,buyerAddress,excluded,now))return [];
+      const v=matches[0];if(!accepted(proof,brief,v,email,buyerAddress,currentResearchExclusions,now))return [];
       const lead=history.get(v.id)??{supplierId:v.id,name:v.name,signals:[],hasCurrentFirstPartyProof:false};
       lead.hasCurrentFirstPartyProof=true;history.set(v.id,lead);return [{email,proof,lead}];
     }).sort((a,b)=>compareOptionLeads(a.lead,b.lead)||a.email.localeCompare(b.email)||a.proof.sourceUrl.localeCompare(b.proof.sourceUrl));
@@ -268,7 +281,7 @@ export async function collectSourceOptionsObservations(input:Input):Promise<Opti
       if(seenSuppliers.size>=max)break;
       const matches=vendors.filter(v=>supplierOutreachAddress(v.email,v.contacts)===email);
       if(matches.length!==1||seenEmails.has(email)||seenSuppliers.has(matches[0].id))continue;
-      const v=matches[0],o=accepted(proof,brief,v,email,buyerAddress,excluded,now);
+      const v=matches[0],o=accepted(proof,brief,v,email,buyerAddress,currentResearchExclusions,now);
       if(!o)continue;
       seenEmails.add(email);seenSuppliers.add(v.id);
       const id="optionsproof_"+digest([input.organizationId,input.enquiryId,input.lineId,v.id,email,proof.sourceBodyHash,
