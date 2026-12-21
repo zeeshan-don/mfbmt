@@ -230,6 +230,9 @@ describe("grouped negotiations with separate inboxes", () => {
       await db.sourcingPolicy.update({ where: { id: policyRow.id }, data: { negotiationEnabled: false, resaleMode: true, customerQuotingEnabled: true } });
       await db.user.create({ data: { organizationId, email: "owner-" + nonce + "@fixture.example", name: "Fixture Owner", role: "OWNER", passwordHash: "not-for-login" } });
       await db.pricingRule.create({ data: { scope: "GLOBAL", type: "TARGET_MARGIN", value: 20, priority: 1, isActive: true } });
+      // The amendment and its member allocations must share the same fixture clock.
+      // Otherwise allocations inserted by Postgres after the fixed scenario date look newly added.
+      await db.sourcingBatchLineAllocation.updateMany({ where: { batchLineId: line.id }, data: { createdAt: initial } });
       const allocations = await db.sourcingBatchLineAllocation.findMany({ where: { batchLineId: line.id }, orderBy: { id: "asc" } });
       const firstItem = allocations.find(row => row.enquiryId === id)!.enquiryItemId;
       const mapping = allocations.map(a => ({ id: a.id, enquiryId: a.enquiryId, enquiryItemId: a.enquiryItemId, demandId: a.demandId,
