@@ -1,3 +1,4 @@
+import { verifiedMailboxReceiptTime } from "../src/lib/email/verified-receipt-time";
 import { proveAmendedPrice } from "../src/lib/unattended/company-amendment-price-proof";
 import { parseSupplierReply } from "../src/lib/unattended/extract";
 import { tableQuoteBasis, textQuoteBasis } from "../src/lib/unattended/quoted-quantity-basis";
@@ -505,16 +506,31 @@ describe("native legacy quote owner-task boundary", () => {
         const snapshot = {enquiryItemId:item.id,lineNo:1,description,quantity:5,unit:"pcs",toSource:5,fromStock:0};
         const request = await db.sourcingMessage.create({data:{
           enquiryId:enquiry.id,threadId:thread.id,kind:"RFQ_INITIAL",round:1,operationKey,recipient:supplier.email!,status:"SENT",
-          sentAt:initial,body:description,providerMessageId,outboundMessageId:receipt.id,
+          sentAt:initial,body:description,providerMessageId,outboundMessageId:receipt.id,mailboxRole:"PROCUREMENT",senderAddress:mailbox,
           decisionJson:JSON.stringify({rfqLineSnapshot:[snapshot]}),
         }});
         setSourcingClock(atMinute(2));
-        await expect(ingestUnattendedSupplierReply({
-          externalMessageId:"legacy-in-" + nonce,provider:"GMAIL",from:supplier.email!,
+        const source = {
+          externalMessageId:"legacy-in-" + nonce,provider:"GMAIL" as const,from:supplier.email!,
           subject:"Re: [ARGUS-RFQ:" + correlation + "]",mailboxRole:"PROCUREMENT",mailboxAddress:mailbox,
           body:"Line 1 | SKU STEEL316 | " + description + " | 5 pcs | AED 2.50 per pc delivered | available 5 pcs | lead time: 2 days | valid until 2026-12-31",
           receivedAt:atMinute(1),
-        })).resolves.toMatchObject({handled:true,status:"MATCHED",quotedLines:1});
+        };
+        const providerDate = (date: Date) => verifiedMailboxReceiptTime("GMAIL",String(date.getTime()),atMinute(2));
+        const providerReceivedAt = providerDate(source.receivedAt);
+        expect(providerReceivedAt).toEqual(source.receivedAt);
+        await expect(ingestUnattendedSupplierReply({...source,externalMessageId:source.externalMessageId+"-missing-date"}))
+          .resolves.toMatchObject({handled:true,status:"NEEDS_REVIEW",reason:expect.stringMatching(/provider receipt/i)});
+        const preSend = new Date(initial.getTime()-60_000);
+        await expect(ingestUnattendedSupplierReply({...source,externalMessageId:source.externalMessageId+"-predates-rfq",
+          providerReceivedAt:providerDate(preSend),receivedAt:preSend}))
+          .resolves.toMatchObject({handled:true,status:"NEEDS_REVIEW",reason:expect.stringMatching(/provider receipt/i)});
+        await expect(ingestUnattendedSupplierReply({...source,externalMessageId:source.externalMessageId+"-sales",
+          providerReceivedAt,mailboxRole:"SALES",mailboxAddress:"sales-" + nonce + "@example.test"}))
+          .resolves.toMatchObject({handled:true,status:"NEEDS_REVIEW",reason:expect.stringMatching(/Procurement inbox/i)});
+        expect(await db.supplierOffer.count({where:{enquiryItemId:item.id}})).toBe(0);
+        await expect(ingestUnattendedSupplierReply({...source,providerReceivedAt}))
+          .resolves.toMatchObject({handled:true,status:"MATCHED",quotedLines:1});
         const offer = await db.supplierOffer.findFirstOrThrow({where:{enquiryItemId:item.id}});
         const excluded = () => nativeSupplierOfferOwnerTaskExclusions(organizationId,[offer.id]);
         expect(await excluded()).toEqual(new Set([offer.id]));
