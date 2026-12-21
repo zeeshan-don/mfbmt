@@ -20,7 +20,7 @@ export async function beginEmailExtraction(lease: ExtractionLease): Promise<Emai
       WHERE "id" = ${lease.jobId} AND "organizationId" = ${lease.organizationId}
         AND "type" = 'EXTRACT_ENQUIRY' AND "status" = 'PROCESSING'
         AND "lockedBy" = ${lease.workerId} AND "attempts" = ${lease.attempt}
-        AND "leaseExpiresAt" > clock_timestamp()
+        AND "leaseExpiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
       FOR UPDATE
     )
     UPDATE "Message" m SET "processingStatus" = 'PROCESSING'
@@ -44,7 +44,7 @@ export async function settleEmailExtraction(fence: EmailExtractionFence, require
       WHERE "id" = ${fence.jobId} AND "organizationId" = ${fence.organizationId}
         AND "type" = 'EXTRACT_ENQUIRY' AND "status" = 'PROCESSING'
         AND "lockedBy" = ${fence.workerId} AND "attempts" = ${fence.attempt}
-        AND "leaseExpiresAt" > clock_timestamp()
+        AND "leaseExpiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
       FOR UPDATE
     )
     UPDATE "Message" m SET "processingStatus" = ${requiresReview ? "NEEDS_REVIEW" : "PROCESSED"}
