@@ -1,10 +1,11 @@
-
 import { createHash } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { db } from "../db";
 import { getTenantId } from "../tenant";
 import { parseJson,stringifyJson } from "../json";
-import { isStockStale } from "../inventory/matching";
+import { resolveOptionInventory } from "./optionInventory";
+import { optionCapabilityMatches,optionStockBasis,type OptionsStock } from "./optionSourcingBasis";
+import { findOptionHistory,rankOptionLeads,optionHistoryRank,type OptionLead } from "./optionHistory";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import type { SourcingCandidate } from "../sourcing/types";
 import { isRequestedOptionsCandidate,sourceBackedOptions,type RequestedOptions } from "../workflow/sourceBackedOptions";
@@ -18,7 +19,6 @@ const purpose="OPTIONS_ONLY" as const;
 type Policy=Pick<SourcingPolicyRecord,"organizationId"|"version"|"pausedAt"|"outreachEnabled"|"maxItemsPerEnquiry"|"escalationJson">;
 type Client=Prisma.TransactionClient;
 const digest=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const textKey=(v:string)=>v.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N}.,/×"-]+/gu," ").trim();
 const object=(v:unknown):v is Record<string,unknown>=>Boolean(v&&typeof v==="object"&&!Array.isArray(v));
 const cap=(p:Policy)=>{
   if(!p.organizationId||!Number.isSafeInteger(p.version)||p.version<1||!Number.isSafeInteger(p.maxItemsPerEnquiry)||
@@ -41,10 +41,9 @@ type Inventory={
   stockMatchStatus:string|null;stockIsStale:boolean;inventoryCheckedAt:Date|null;
 };
 function uncredited(i:Inventory,b:RequestedOptions,now:Date){
-  return i.id===b.lineId&&["CLARIFY","NONE"].includes(i.inventoryStatus)&&i.quantityFromStock===0&&i.quantityToSource===b.quantity&&
-    i.matchedProductId===null&&i.stockMatchStatus===null&&!i.stockIsStale&&Boolean(i.inventoryCheckedAt&&
-      Number.isFinite(i.inventoryCheckedAt.getTime())&&i.inventoryCheckedAt<=now&&!isStockStale(i.inventoryCheckedAt,now));
+  return i.id===b.lineId&&optionStockBasis({...i,checkedAt:i.inventoryCheckedAt,stale:i.stockIsStale},b.quantity,now)!==null;
 }
+const limited=(email:string,excluded:ReadonlySet<string>)=>{const host=email.split("@")[1];return excluded.has(email)||Boolean(host&&(excluded.has(host)||excluded.has("@"+host)));};
 const vendorSelect={id:true,name:true,domain:true,website:true,email:true,notes:true} as const;
 async function currentVendors(c:Client,organizationId:string,addresses:readonly string[]):Promise<Vendor[]> {
   if(!addresses.length)return [];
@@ -67,9 +66,10 @@ export async function readSourceOptionForDiscovery(c:Client,i:Scope){
     c.contact.findFirst({where:{id:enquiry.contactId,organizationId,kind:"CUSTOMER"},select:{email:true,organizationId:true,kind:true}}),
   ]);
   const email=normalizeOutreachEmail(message?.fromAddress),domain=email?.split("@")[1];
-  const brief=sourceBackedOptions({enquiry,message,buyer,lines:enquiry.items,now,
-    excluded:!email||excluded.has(email)||Boolean(domain&&(excluded.has(domain)||excluded.has("@"+domain)))}).get(lineId);
-  return brief&&email?{brief,line,buyerAddress:email}:null;
+  const briefs=sourceBackedOptions({enquiry,message,buyer,lines:enquiry.items,now,
+    excluded:!email||excluded.has(email)||Boolean(domain&&(excluded.has(domain)||excluded.has("@"+domain)))});
+  const brief=briefs.get(lineId);
+  return brief&&email?{brief,line,buyerAddress:email,briefs}:null;
 }
 function contactBlock(candidate:SourcingCandidate): Array<{email:string;contact:ContactProof}> {
   const e=candidate.evidence,b=e?.publicContacts??e?.contacts;
@@ -87,26 +87,29 @@ function contactBlock(candidate:SourcingCandidate): Array<{email:string;contact:
   });
 }
 function accepted(p:Proof,b:RequestedOptions,v:Vendor,email:string,buyer:string,excluded:ReadonlySet<string>,now:Date) {
-  if(email===buyer||excluded.has(email)||[v.email,...v.contacts.map(x=>x.email)].some(a=>a&&excluded.has(a.trim().toLowerCase()))||
+  if(email===buyer||limited(email,excluded)||[v.email,...v.contacts.map(x=>x.email)].some(a=>a&&limited(a.trim().toLowerCase(),excluded))||
     /test only|do not use|(?:^|\s)sample(?:\s|$)/i.test(v.name+" "+(v.notes??""))||
     supplierOutreachAddress(v.email,v.contacts)!==email||p.sourceMessageId!==b.sourceMessageId||p.sourceKey!==b.sourceKey||
     p.sourceBodyHash!==b.sourceBodyHash||p.purpose!==purpose||p.version!==1||p.observedProductPage!==true||
     typeof p.sourceUrl!=="string"||!p.sourceUrl.startsWith("https://")||!verifiedPageKey(p.sourceUrl)||
     !/\/(?:products?|catalog(?:ue)?s?|stock)(?:\/|$)/i.test(new URL(p.sourceUrl).pathname)||
     typeof p.capabilityText!=="string"||p.capabilityText.length>12000||
-    !p.capabilityText.split(/[\r\n]+/).some(s=>(" "+textKey(s)+" ").includes(" "+textKey(b.description)+" "))||
+    !optionCapabilityMatches(b.description,p.capabilityText)||
     supplierSourcePurpose(p.sourceUrl,p.capabilityText)!=="OTHER"||
     !hasOfficialOutreachContact({supplierWebsite:v.website,supplierDomain:v.domain,email,capabilityUrl:p.sourceUrl,contact:p.contactProvenance}))return null;
   return exactOfficialObservation({sourceUrl:p.sourceUrl,observedProductAt:p.observedProductAt,capabilityText:p.capabilityText,email,contact:p.contactProvenance},now);
 }
-type Input=Scope&{source:{brief:RequestedOptions;buyerAddress:string};inventory:Inventory};
+type Input=Scope&{source:{brief:RequestedOptions;buyerAddress:string;briefs:Map<string,RequestedOptions>};inventory:Inventory};
+async function basis(c:Client,i:Input){
+ const r=i.inventory;return resolveOptionInventory(c,{organizationId:i.organizationId,buyerAddress:i.source.buyerAddress,brief:i.source.brief,briefs:i.source.briefs.values(),policy:i.policy,now:i.now,stored:{...r,stale:r.stockIsStale,checkedAt:r.inventoryCheckedAt}});
+}
 const fields=(i:Input)=>({organizationId:i.organizationId,enquiryId:i.enquiryId,enquiryItemId:i.lineId,source:OPTION_DISCOVERY_SOURCE,qualified:false});
 async function observations(c:Client,i:Input) {
-  const rows=await c.sourcingCandidateEvidence.findMany({where:fields(i),select:{supplierId:true,evidenceJson:true},take:40,
+  const rows=await c.sourcingCandidateEvidence.findMany({where:fields(i),select:{supplierName:true,supplierId:true,evidenceJson:true},take:40,
     orderBy:[{createdAt:"desc"},{id:"asc"}]});
   const parsed=rows.flatMap(r=>{
     const proof=parseJson<Proof|null>(r.evidenceJson,null),email=normalizeOutreachEmail(proof?.contactProvenance?.verifiedEmail);
-    return r.supplierId&&email&&proof&&proof.policyVersion===i.policy.version?[{supplierId:r.supplierId,email,proof}]:[];
+    return r.supplierId&&email&&proof&&proof.policyVersion===i.policy.version?[{supplierId:r.supplierId,name:r.supplierName,email,proof}]:[];
   });
   const vendors=await currentVendors(c,i.organizationId,[...new Set(parsed.map(x=>x.email))]);
   return parsed.filter(row=>{const v=vendors.find(s=>s.id===row.supplierId);return v&&accepted(row.proof,i.source.brief,v,row.email,
@@ -115,19 +118,28 @@ async function observations(c:Client,i:Input) {
 
 /** Separate, unqualified capability/contact observations. No supplier, offer,
  * stock credit, contact slot, dispatch or normal exact sourcing row is created. */
-export async function collectSourceOptionsObservations(input:Input):Promise<number> {
+export type OptionSearchResult={eligible:number;shortlist:OptionLead[];providerOutcome:string;stock?:OptionsStock};
+export async function collectSourceOptionsObservations(input:Input):Promise<OptionSearchResult> {
   const max=cap(input.policy),{brief,buyerAddress}=input.source;
-  if(!max||!uncredited(input.inventory,brief,input.now)||brief.description.length>200||getTenantId()!==input.organizationId)return 0;
+  const empty=(providerOutcome:string):OptionSearchResult=>({eligible:0,shortlist:[],providerOutcome});
+  if(!max||brief.description.length>200||getTenantId()!==input.organizationId)return empty("NOT_ELIGIBLE");
+  const stock=await basis(db,input);if(!optionStockBasis(stock,brief.quantity,input.now))return {...empty(stock.inventoryStatus==="AVAILABLE"?"COVERED":"NOT_ELIGIBLE"),stock};
+  const history=await findOptionHistory(db,input,brief.description,buyerAddress);
+  function result(eligible:number,providerOutcome:string):OptionSearchResult{return {eligible,providerOutcome,shortlist:rankOptionLeads(history.values()),stock};}
   const saved=await observations(db,input);
-  if(saved.length)return Math.min(max,new Set(saved.map(x=>x.supplierId)).size);
+  if(saved.length){
+    for(const h of saved){const lead=history.get(h.supplierId)??{supplierId:h.supplierId,name:h.name,signals:[],hasCurrentFirstPartyProof:false};lead.hasCurrentFirstPartyProof=true;history.set(h.supplierId,lead);}
+    return result(Math.min(max,new Set(saved.map(x=>x.supplierId)).size),"CURRENT_PROOF_REUSED");
+  }
   const {webSearchAdapter}=await import("../sourcing/adapters/web");
-  if(!webSearchAdapter.available())return 0;
-  const result=await webSearchAdapter.search([brief.description+" supplier product catalogue"],{
+  if(!webSearchAdapter.available())return result(0,"PROVIDER_UNAVAILABLE");
+  let lookup:Awaited<ReturnType<typeof webSearchAdapter.search>>;
+  try{lookup=await webSearchAdapter.search([brief.description+" supplier product catalogue"],{
     request:{description:brief.description,quantity:brief.quantity,unit:brief.unit},
     fetchPages:true,providerStrategy:"FALLBACK",searchCacheTtlDays:1,
-  });
-  if(!["OK","PARTIAL"].includes(result.status))return 0;
-  const candidates=result.candidates.slice(0,20).flatMap(c=>{
+  });}catch{return result(0,"PROVIDER_FAILED");}
+  if(!["OK","PARTIAL"].includes(lookup.status))return result(0,lookup.status);
+  const candidates=lookup.candidates.slice(0,20).flatMap(c=>{
     const listing=c.evidence?.firstPartyListing,link=verifiedPageKey(c.sourceUrl);
     if(c.isDemo||!object(listing)||!link||link!==verifiedPageKey(listing.sourceUrl)||typeof listing.text!=="string"||
       !listing.text.trim()||listing.text.length>12000||typeof listing.observedAt!=="string"||typeof c.sourceUrl!=="string"||
@@ -137,7 +149,7 @@ export async function collectSourceOptionsObservations(input:Input):Promise<numb
       policyVersion:input.policy.version,observedProductPage:true as const,sourceUrl:c.sourceUrl!,observedProductAt:listing.observedAt as string,
       capabilityText:listing.text as string,contactProvenance:contact}}));
   }).slice(0,60);
-  if(!candidates.length)return 0;
+  if(!candidates.length)return result(0,lookup.status);
   return db.$transaction(async tx=>{
     // Serialize the evidence ledger for this tenant+row. Recheck policy and
     // source after discovery; changes in pause, stock, exclusions, or source
@@ -146,17 +158,27 @@ export async function collectSourceOptionsObservations(input:Input):Promise<numb
     await tx.$queryRaw`SELECT id FROM "EnquiryItem" WHERE id=${input.lineId} AND "enquiryId"=${input.enquiryId}
       AND "organizationId"=${input.organizationId} FOR UPDATE`;
     const policy=await tx.sourcingPolicy.findFirst({where:{organizationId:input.organizationId}});
-    if(!policy||policy.version!==input.policy.version||policy.escalationJson!==input.policy.escalationJson||!optionsDiscoveryAllowed(policy))return 0;
+    if(!policy||policy.version!==input.policy.version||policy.escalationJson!==input.policy.escalationJson||!optionsDiscoveryAllowed(policy))return empty("POLICY_CHANGED");
     const excluded=new Set((await tx.excludedContact.findMany({where:{organizationId:input.organizationId},select:{identifier:true}}))
       .map(r=>r.identifier.trim().toLowerCase()));
     const now=sourcingNow();
     const current=await readSourceOptionForDiscovery(tx,{...input,policy,excluded,now});
-    if(!current||digest(current.brief)!==digest(brief)||current.buyerAddress!==buyerAddress||!uncredited(current.line,current.brief,now))return 0;
+    if(!current||digest(current.brief)!==digest(brief)||current.buyerAddress!==buyerAddress)return empty("SOURCE_OR_INVENTORY_CHANGED");
+    const latest=await basis(tx,{...input,source:current,inventory:current.line,policy,now});
+    if(!optionStockBasis(latest,brief.quantity,now)||latest.inventoryStatus!==stock.inventoryStatus||latest.matchedProductId!==stock.matchedProductId||latest.quantityToSource!==stock.quantityToSource)return empty("SOURCE_OR_INVENTORY_CHANGED");
     const concurrent=await observations(tx,{...input,policy,excluded,now});
-    if(concurrent.length)return Math.min(max,new Set(concurrent.map(x=>x.supplierId)).size);
+    if(concurrent.length)return result(Math.min(max,new Set(concurrent.map(x=>x.supplierId)).size),"CURRENT_PROOF_REUSED");
     const vendors=await currentVendors(tx,input.organizationId,[...new Set(candidates.map(c=>c.email))]);
     const seenEmails=new Set<string>(),seenSuppliers=new Set<string>();
-    for(const {email,proof} of candidates.sort((a,b)=>a.email.localeCompare(b.email)||a.proof.sourceUrl.localeCompare(b.proof.sourceUrl))){
+    const ranked=candidates.flatMap(({email,proof})=>{
+      const matches=vendors.filter(v=>supplierOutreachAddress(v.email,v.contacts)===email);
+      if(matches.length!==1)return [];
+      const v=matches[0];if(!accepted(proof,brief,v,email,buyerAddress,excluded,now))return [];
+      const lead=history.get(v.id)??{supplierId:v.id,name:v.name,signals:[],hasCurrentFirstPartyProof:false};
+      lead.hasCurrentFirstPartyProof=true;history.set(v.id,lead);return [{email,proof,lead}];
+    }).sort((a,b)=>optionHistoryRank(b.lead)-optionHistoryRank(a.lead)||
+      (b.lead.signals[0]?.observedAt??"").localeCompare(a.lead.signals[0]?.observedAt??"")||a.email.localeCompare(b.email)||a.proof.sourceUrl.localeCompare(b.proof.sourceUrl));
+    for(const {email,proof} of ranked){
       if(seenSuppliers.size>=max)break;
       const matches=vendors.filter(v=>supplierOutreachAddress(v.email,v.contacts)===email);
       if(matches.length!==1||seenEmails.has(email)||seenSuppliers.has(matches[0].id))continue;
@@ -169,7 +191,6 @@ export async function collectSourceOptionsObservations(input:Input):Promise<numb
         reason:"First-party capability and contact observed for options only; no exact product, stock, offer or dispatch proof.",
         evidenceJson:stringifyJson(proof),createdAt:o.checkedAt}],skipDuplicates:true});
     }
-    return seenSuppliers.size;
+    return result(seenSuppliers.size,lookup.status);
   });
 }
-

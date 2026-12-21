@@ -1202,16 +1202,17 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       results.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,action:"NONE",reason,qualified:[],evidenceCount:0});
       continue;
     }
-    const intrinsicClarification = Boolean(buyerGap) || visualHold || gasketHold ||
+    const unsafeSource = Boolean(buyerGap) || visualHold || gasketHold ||
       item.reviewStatus === "REJECTED" ||
       !unit ||
       item.quantity == null ||
       item.quantity <= 0 ||
-      readinessMissing.some((field) => /^(?:product identity|product type|quantity|unit)$/i.test(field));
+      readinessMissing.some((field) => /^(?:quantity|unit)$/i.test(field));
+    const identityGap=readinessMissing.some(field=>/^(?:product identity|product type)$/i.test(field));
     const optionScope={organizationId:enquiry.organizationId,enquiryId,lineId:item.id,policy:normalizedPolicy,excluded:excludedIdentifiers,now};
-    const optionSource=!intrinsicClarification && optionsDiscoveryAllowed(normalizedPolicy) && isRequestedOptionsCandidate(item)
+    const optionSource=!unsafeSource && optionsDiscoveryAllowed(normalizedPolicy) && isRequestedOptionsCandidate(item)
       ? await readSourceOptionForDiscovery(db,optionScope) : null;
-    const needsClarification=intrinsicClarification || item.reviewStatus==="NEEDS_CLARIFICATION" && !optionSource;
+    const needsClarification=unsafeSource || (identityGap || item.reviewStatus==="NEEDS_CLARIFICATION") && !optionSource;
     if (buyerGap?.kind==="shellac-container" && !visualHold && !gasketHold && item.reviewStatus!=="REJECTED") {
       const research=await findBuyerWordingResearch(enquiry,item,excludedIdentifiers,now);
       if (research) {
@@ -1276,16 +1277,26 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       : { ...item, stockIsStale: true, matchedProductId: null, quantityFromStock: 0, inventoryStatus: "UNCHECKED" };
     if (optionSource) {
       let optionObservations=0;
+      let shortlist:Awaited<ReturnType<typeof collectSourceOptionsObservations>>["shortlist"]=[];
+      let providerOutcome="PROVIDER_FAILED";
+      let optionStock:Awaited<ReturnType<typeof collectSourceOptionsObservations>>["stock"];
       try {
-        optionObservations=await collectSourceOptionsObservations({...optionScope,source:optionSource,inventory:effectiveItem,now:sourcingNow()});
+        const research=await collectSourceOptionsObservations({...optionScope,source:optionSource,inventory:effectiveItem,now:sourcingNow()});
+        optionObservations=research.eligible;shortlist=research.shortlist;providerOutcome=research.providerOutcome;optionStock=research.stock;
       } catch {
         await writeAudit({action:"sourcing.options_discovery_failed",entityType:"EnquiryItem",entityId:item.id,
           actorLabel:"sourcing-discovery",meta:{mode:"options_only"}}).catch(()=>undefined);
       }
+      if(providerOutcome==="COVERED"&&optionStock?.inventoryStatus==="AVAILABLE"){
+        const reason="Current warehouse stock covers this buyer's configured SKU for nonbinding sourcing; no supplier research or order was started.";
+        await db.sourcingDiscoveryLine.update({where:{enquiryId_enquiryItemId:{enquiryId,enquiryItemId:item.id}},data:{status:"DONE",resultJson:stringifyJson({action:"NONE",reason,scope:"OPTIONS_ONLY",inventoryStatus:"AVAILABLE",stockQty:optionStock.quantityFromStock,toSource:0}),completedAt:now}});
+        results.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,action:"NONE",reason,qualified:[],evidenceCount:0});continue;
+      }
       const reason=optionObservations ? "First-party supplier capability and contact collected for options only; stock and exact matches are unconfirmed."
+        : shortlist.length ? "Workspace supplier history is available; current capability and contact still need verification. No RFQ is queued."
         : "No current first-party supplier option was verified. Stock and product match remain unconfirmed.";
       await db.sourcingDiscoveryLine.update({where:{enquiryId_enquiryItemId:{enquiryId,enquiryItemId:item.id}},
-        data:{status:"SKIPPED",resultJson:stringifyJson({action:"OPTIONS_DISCOVERY",reason,qualified:[],optionObservations}),completedAt:now}});
+        data:{status:"SKIPPED",resultJson:stringifyJson({action:"OPTIONS_DISCOVERY",reason,qualified:[],optionObservations,shortlist,providerOutcome,inventoryStatus:optionStock?.inventoryStatus??"UNCHECKED",stockQty:optionStock?.matchedProductId?optionStock.quantityFromStock:null,toSource:optionStock?.matchedProductId?optionStock.quantityToSource:null}),completedAt:now}});
       results.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,action:"OPTIONS_DISCOVERY",reason,
         qualified:[],evidenceCount:optionObservations});
       continue;
