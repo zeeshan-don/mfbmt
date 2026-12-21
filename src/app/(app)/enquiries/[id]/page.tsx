@@ -56,7 +56,7 @@ import { enquiryNextStep, enquiryReviewPresentation, enquiryTab, enquiryTabHref 
 import { attachmentIntegrityDetail, attachmentIntegrityTitle, currentAttachmentIntegrityDiagnostic,
   integrityContactSelect, readAttachmentIntegrityDiagnostic } from "@/lib/workflow/attachmentIntegrityDiagnostic";
 import { currentUnknownImageIds } from "@/lib/enquiries/current-unknown-image";
-import { currentFirstContactProducts,localProductsDetail } from "@/lib/workflow/firstContactLocalProducts";
+import { currentFirstContactProducts,localProductsDetail,localProductsTitle } from "@/lib/workflow/firstContactLocalProducts";
 import { readUnknownImageHold,unknownImageDetail,unknownImageTitle } from "@/lib/workflow/unknownSenderImageHold";
 import { currentPartialCardIds } from "@/lib/enquiries/current-partial-card";
 import { passiveCardDetail, passiveCardReason, passiveCardExceptionDetail, passiveCardExceptionReason, passiveImageDetail, passiveImageReason, readPassiveImageIntake } from "@/lib/workflow/passiveImageIntake";
@@ -217,6 +217,7 @@ export default async function EnquiryDetailPage({
   const tablePending=await currentUnverifiedOrderedTable(enquiry,enquiry.items.length).catch(()=>false);
   const unknownImage=enquiry.reviewReason===unknownImageTitle && (await currentUnknownImageIds([enquiry])).has(enquiry.id);
   const localImageProducts=unknownImage?currentFirstContactProducts(enquiry.extractedJson,readUnknownImageHold(enquiry)):null;
+  const attachmentTitle=localImageProducts?localProductsTitle:unknownImageTitle;
   const attachmentDetail=localImageProducts?localProductsDetail:unknownImageDetail;
   const imageIntake = readPassiveImageIntake(enquiry);
   const currentCard=imageIntake?.kind==="ATTACHMENT_CARD_OBSERVED" && (await currentPartialCardIds([enquiry])).has(enquiry.id);
@@ -496,9 +497,9 @@ export default async function EnquiryDetailPage({
     requestReview,
     passiveProducts,
     passiveImage,
-    partialCard:unknownImage?{title:unknownImageTitle,detail:attachmentDetail}:partialCard?{title:cardTitle,detail:cardDetail}:null,
+    partialCard:unknownImage?{title:attachmentTitle,detail:attachmentDetail}:partialCard?{title:cardTitle,detail:cardDetail}:null,
     attachmentIntegrity:attachmentIntegrity?{title:attachmentIntegrityTitle,detail:attachmentIntegrityDetail}:tablePending?{title:orderedTablePendingTitle,detail:orderedTablePendingDetail}:null,
-    productCount: enquiry.items.length,
+    productCount: localImageProducts?.rows.length??enquiry.items.length,
     productBlockers: total - readyForRfq,
     sourcingBlockers,
     hasProspectiveSuppliers: Boolean(attention?.reviewOnlyCount) || discovery.leads > 0,
@@ -547,7 +548,7 @@ export default async function EnquiryDetailPage({
         customerName={enquiry.customerName || enquiry.customerPhone || "Customer enquiry"}
         location={enquiry.deliveryLocation ?? null}
         deliveryLabel={deliveryLabelFor(workspaceDeliveryDate)}
-        statusLabel={unknownImage?unknownImageTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
+        statusLabel={unknownImage?attachmentTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
         statusTone={(passiveProducts || passiveImage || tablePending) ? "neutral" : statusTone(enquiry.status)}
         receivedLabel={formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
         enquiryId={enquiry.id}
@@ -606,7 +607,7 @@ export default async function EnquiryDetailPage({
           <EnquiryWorkspaceOverview
             enquiryId={enquiry.id}
             nextStep={nextStep}
-            products={total}
+            products={localImageProducts?.rows.length??total}
             ready={readyForRfq}
             quoteValue={latestQuote ? formatMoney(latestQuote.total, latestQuote.currency) : null}
             blockers={{ products: passiveProducts ? 0 : total - readyForRfq, sourcing: sourcingBlockers, approvals: enquiry.approvals.length }}
@@ -633,7 +634,7 @@ export default async function EnquiryDetailPage({
       {productsTab ? (
         <section id="products" aria-labelledby="products-title" className="min-w-0 space-y-4">
         {attachmentIntegrity || passiveImage || tablePending ? <div className="space-y-1 rounded-control border border-line p-4">
-          <h2 id="products-title" className="text-sm font-semibold text-ink">{unknownImage?unknownImageTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:passiveImageReason}</h2>
+          <h2 id="products-title" className="text-sm font-semibold text-ink">{unknownImage?attachmentTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:passiveImageReason}</h2>
           <p className="text-sm text-soft">{unknownImage?attachmentDetail:attachmentIntegrity?attachmentIntegrityDetail:tablePending?orderedTablePendingDetail:partialCard?cardDetail:passiveImageDetail}</p>
           {localImageProducts ? <ol aria-label="Locally read products">{localImageProducts.rows.map(r=><li key={r.ordinal}>
             {r.ordinal}. {r.description} · {r.quantityLiteral} {r.unit} · {r.catalogue.state==="UNKNOWN"?"Stock unknown":"Catalogue available at check: "+r.catalogue.available+" "+r.unit}

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { detectDocumentFormat } from "../intake/formats";
 import { parseEmailAddress } from "../intake/identity";
 import { parseJson } from "../json";
-import { currentImageQuoteWithoutProductRows, type passiveImageIntake } from "./passiveImageIntake";
+import { currentImageQuoteWithoutProductRows, shortImageQuoteRequest, type passiveImageIntake } from "./passiveImageIntake";
 
 export const unknownImageTitle = "Sender not established";
 export const unknownImageDetail = "Argus kept the original images and did not send them to AI. No product, quote or outreach was created.";
@@ -37,7 +37,7 @@ export function currentUnknownImageSender(m:Source):string|null {
  return address;
 }
 
-export const explicitSingleRasterRequest=(body:string)=>/^(?:(?:hi|hello|dear)(?: (?:team|sir|sales team|madam|all))?[.! ,]*\s+)?(?:please|kindly)\s+(?:quote(?:\s+us)?|(?:send|provide)(?: us)? (?:a|your) quot(?:ation|e) for)\s+(?:the )?(?:attached (?:table|list|photo|image|items)|items (?:shown |listed )?in the attached (?:table|image|photo))[.! ]*$/i.test(body.trim());
+export const explicitSingleRasterRequest=(body:string)=>shortImageQuoteRequest(body)||/^(?:(?:hi|hello|dear)(?: (?:team|sir|sales team|madam|all))?[.! ,]*\s+)?(?:please|kindly)\s+(?:quote(?:\s+us)?|(?:send|provide)(?: us)? (?:a|your) quot(?:ation|e) for)\s+(?:the )?(?:attached (?:table|list|photo|image|items)|items (?:shown |listed )?in the attached (?:table|image|photo))[.! ]*$/i.test(body.trim());
 const currentQuote=(body:string)=>explicitSingleRasterRequest(body)||currentImageQuoteWithoutProductRows(body) ||
  /^(?:(?:dear|hi) (?:team|sir|all)[.,!]?\s*\n\s*)?(?:please|kindly)\s+(?:quote|send (?:your |a )?quotation for|provide (?:a |your )?quote for)\s+(?:the )?(?:attached (?:image|photo|picture|item|list)s?|items? (?:in the image|shown in the image))[.!]?\s*$/i.test(body.trim());
 

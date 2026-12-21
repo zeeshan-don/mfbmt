@@ -11,6 +11,7 @@ import {saveMailboxConnection} from "../src/lib/email/mailboxes";
 import {syncEmailIntake} from "../src/lib/email/sync";
 import {runWithTenant} from "../src/lib/tenant";
 import {runNextJob} from "../src/lib/workflow/process";
+import {activeEnquiryRows} from "../src/lib/commercial/overview";
 import {getOwnerWorkQueue} from "../src/lib/workflow/ownerWorkQueue";
 import {unknownImageDetail,unknownImageTitle} from "../src/lib/workflow/unknownSenderImageHold";
 
@@ -145,6 +146,7 @@ it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time imag
     expect(local).toMatchObject({sourceSha:row.attachments[0].sha256,attachmentId:row.attachments[0].id,messageId:msg.id});
     expect(local.rows.every((r:{bounds:unknown[]})=>r.bounds.length===4)).toBe(true);
     expect(local.rows.map((r:{catalogue:{available:number|null}})=>r.catalogue.available)).toEqual(c.id==="new-local-png"?[23,null]:[null,null]);
+    expect((await activeEnquiryRows(12)).find(e=>e.id===row.id)).toMatchObject({itemCount:2,stageLabel:"Products read locally"});
     expect(html).toContain("Locally read products");expect(html).toContain(expectedTables[c.id][0][0]);
     expect(row.items).toEqual([]);expect(jobs).toEqual([]);expect(heldReviews).toBe(0);
     expect(await db.contact.findUniqueOrThrow({where:{id:row.contactId!},select:{kind:true}})).toEqual({kind:"UNKNOWN"});

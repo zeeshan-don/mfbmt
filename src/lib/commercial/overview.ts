@@ -1,5 +1,6 @@
 import { currentUnknownImageIds } from "../enquiries/current-unknown-image";
-import { unknownImageTitle } from "../workflow/unknownSenderImageHold";
+import { currentFirstContactProducts,localProductsTitle } from "../workflow/firstContactLocalProducts";
+import { readUnknownImageHold,unknownImageTitle } from "../workflow/unknownSenderImageHold";
 import { currentPartialCardIds } from "../enquiries/current-partial-card";
 import { currentIntegrityOnlyEnquiryIds } from "../enquiries/current-integrity-records";
 import { attachmentIntegrityDetail, attachmentIntegrityTitle } from "../workflow/attachmentIntegrityDiagnostic";
@@ -224,18 +225,20 @@ export async function activeEnquiryRows(limit = 6): Promise<ActiveEnquiryRow[]> 
   const [integrityOnly,partialCards,unknownImage] = await Promise.all([currentIntegrityOnlyEnquiryIds(enquiries),currentPartialCardIds(enquiries),currentUnknownImageIds(enquiries)]);
   return enquiries.map((enquiry) => {
     const quotation = enquiry.quotations[0] ?? null;
-    const first = enquiry.items[0]?.description ?? "Awaiting product lines";
-    const summary = enquiry._count.items > 1 ? `${first} +${enquiry._count.items - 1} more` : first;
+    const local=unknownImage.has(enquiry.id)?currentFirstContactProducts(enquiry.extractedJson,readUnknownImageHold(enquiry)):null;
+    const itemCount=local?.rows.length??enquiry._count.items;
+    const first = local?.rows[0]?.description ?? enquiry.items[0]?.description ?? "Awaiting product lines";
+    const summary = itemCount > 1 ? `${first} +${itemCount - 1} more` : first;
     return {
       id: enquiry.id,
       publicRef: enquiry.publicRef,
       customer: enquiry.customerName || enquiry.customerPhone || enquiry.customerEmail || "Unnamed customer",
       productSummary: summary,
-      itemCount: enquiry._count.items,
+      itemCount,
       value: quotation?.total ?? null,
       currency: quotation?.currency ?? enquiry.currency ?? "AED",
       stage: enquiry.status,
-      stageLabel: unknownImage.has(enquiry.id) ? unknownImageTitle : partialCards.has(enquiry.id) ? (enquiry.reviewReason===passiveCardExceptionReason?passiveCardExceptionReason:passiveCardReason) : businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry),
+      stageLabel: local ? localProductsTitle : unknownImage.has(enquiry.id) ? unknownImageTitle : partialCards.has(enquiry.id) ? (enquiry.reviewReason===passiveCardExceptionReason?passiveCardExceptionReason:passiveCardReason) : businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry),
         hasPassiveImageIntake(enquiry, enquiry.items.length), integrityOnly.has(enquiry.id)),
       dueLabel: enquiry.deliveryDate
         ? enquiry.deliveryDate.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })

@@ -17,6 +17,7 @@ type LocalLine={ordinal:number;description:string;quantity:number;quantityLitera
  catalogue:{state:"UNKNOWN"|"EXACT_NAME_AND_UNIT";available:number|null;observedAt:string}};
 export type FirstContactProducts={kind:"FIRST_CONTACT_LOCAL_TABLE";version:1;sourceSha:string;attachmentId:string;messageId:string;bodySha:string;
  senderSha:string;enquiryId:string;contactId:string|null;rows:LocalLine[]};
+export const localProductsTitle="Products read locally";
 export const localProductsDetail="Argus read the product table locally and checked your catalogue. These are source readings, not approved order lines. No external service, stock reservation or supplier outreach was used.";
 // The message, independently of its attachment, must assign the single image to the current request.
 // Do not silently discard a count or instructions in the body or infer demand from an issued quote.
