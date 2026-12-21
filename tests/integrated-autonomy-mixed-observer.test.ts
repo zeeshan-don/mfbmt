@@ -138,7 +138,7 @@ it("observes four real mail-worker outcomes without treating an empty review que
       const a=await db.attachment.findMany({where:{messageId:msg.id}});
       expect(a).toHaveLength(1);expect(a[0]).toMatchObject({sha256:imgHash,filename:cardName,sizeBytes:img!.length,extractionStatus:"OCR_USED"});
       expect(msg.body).toBe(body);
-      expect(JSON.parse(e.extractedJson??"{}").procurement?.cardDemandVerification).toMatchObject({attachmentId:a[0].id,filename:cardName,sha256:imgHash,materialNumber:cardNumber,amountSourceLine:4});
+      expect(JSON.parse(e.extractedJson??"{}").procurement?.cardDemandVerification).toMatchObject({id:a[0].id,filename:cardName,sha256:imgHash,materialNumber:cardNumber,amountSourceLine:4});
       expect(lines).toHaveLength(1);expect(lines[0]).toMatchObject({description:cardDescription,quantity:5,quantityToSource:5});
       expect(lines[0].inventoryCheckedAt).toBeTruthy();
       expect(jobs.map(j=>(j as {outcome?:string}).outcome)).toEqual(["completed","completed","completed","completed"]);
