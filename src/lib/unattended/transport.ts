@@ -53,6 +53,26 @@ let deliveredCount = 0;
 let recordedMessages: RecordedTransportMessage[] = [];
 let recordedSeq = 0;
 
+// The simulated receiver observes its acceptance independently of what the
+// sending worker gets back. This is fixture evidence, never a mailbox API or
+// a source of automatic reconciliation in the application.
+type RecordedProviderReceipt = Readonly<{
+  attemptSequence: number;
+  mailboxRole: MailboxRole | null;
+  from: string;
+  to: string;
+  subject: string;
+  bodyDigest: string;
+  providerMessageId: string;
+  providerThreadId: string;
+}>;
+let recordedProviderReceipts: RecordedProviderReceipt[] = [];
+
+export function getRecordingProviderReceipts(mailboxRole: MailboxRole): RecordedProviderReceipt[] {
+  if (process.env.NODE_ENV !== "test") return [];
+  return recordedProviderReceipts.filter(receipt => receipt.mailboxRole === mailboxRole).map(receipt => ({ ...receipt }));
+}
+
 export function isRecordingTransport(): boolean {
   return process.env.ARGUS_TRANSPORT === "recording" || process.env.NODE_ENV === "test";
 }
@@ -76,6 +96,7 @@ export function resetRecordingTransportCount(): void {
 
 export function resetRecordedTransportMessages(): void {
   recordedMessages = [];
+  recordedProviderReceipts = [];
   recordedSeq = 0;
 }
 
@@ -155,6 +176,20 @@ function recordTransport(sendInput:TransportInput):ProviderOutcome {
     return outcome;
   }
   deliveredCount += 1;
+  const providerMessageId = `rec-${randomUUID()}`;
+  const providerThreadId = sendInput.threadId ?? `rec-thread-${randomUUID()}`;
+  if (process.env.NODE_ENV === "test") {
+    recordedProviderReceipts.push({
+      attemptSequence: recordedSeq + 1,
+      mailboxRole: sendInput.mailboxRole ?? null,
+      from: sendInput.from ?? "",
+      to: sendInput.to,
+      subject: sendInput.subject,
+      bodyDigest: createHash("sha256").update(sendInput.text, "utf8").digest("hex"),
+      providerMessageId,
+      providerThreadId,
+    });
+  }
   if (recordingConfig.failAfter != null && deliveredCount > recordingConfig.failAfter) {
     // Provider accepted the message, then the response was lost. This is the
     // uncertain case, never a safe failure.
@@ -165,8 +200,8 @@ function recordTransport(sendInput:TransportInput):ProviderOutcome {
   const outcome: ProviderOutcome = {
     outcome: "SENT",
     simulated: true,
-    providerMessageId: `rec-${randomUUID()}`,
-    providerThreadId: sendInput.threadId ?? `rec-thread-${randomUUID()}`,
+    providerMessageId,
+    providerThreadId,
     detail: "Recorded by the local recording transport. No external delivery was attempted.",
   };
   recordMessage(sendInput, outcome);
