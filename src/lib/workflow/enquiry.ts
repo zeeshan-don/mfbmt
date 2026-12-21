@@ -26,6 +26,7 @@ import { orderedTableDeclaration,orderedPngRowsMatch,orderedTablePendingDetail,r
 import { readIntactTableObservation } from "./retainedTableObservation";
 import { attachmentIntegrityDetail, proveAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
 import { passiveImageIntake, passiveCardReason, passiveCardExceptionReason, passiveImageReason } from "./passiveImageIntake";
+import { hasRecordedEmailAuthenticationFailure, inboundImageAttachmentHint, proveUnknownImageHold, unknownImageTitle } from "./unknownSenderImageHold";
 import { proveAuthoredSingleCardDemand, provePassiveNamedCardException } from "./singleCardDemand";
 import { observeAuthoredCardPacket, passivePartialCard } from "./authoredCardEvidence";
 import { recordedOpaquePackagingUnit, passiveProductRouting, passiveProductReviewReason, passiveProductReadyReason } from "./passiveProductRouting";
@@ -521,7 +522,11 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     email: emailFrom ? emailFrom.address : parseEmailAddress(contact?.email) || parseEmailAddress(message.fromAddress),
     contactKind: contact?.kind,
   });
-  const allowAi = !emailFrom?.contradictory && (!unknownSender || env.AI_FOR_UNKNOWN_SENDERS === "true");
+  // A text-classification opt-in does not authorize a provider read for an
+  // inbound image enquiry without an exact, currently established buyer.
+  const unestablishedImageSender=!!(emailFrom && message.attachments.some(inboundImageAttachmentHint) &&
+    (emailFrom.contradictory || !emailFrom.address || contact?.kind!=="CUSTOMER" || hasRecordedEmailAuthenticationFailure(senderHeaders)));
+  const allowAi = !unestablishedImageSender && !emailFrom?.contradictory && (!unknownSender || env.AI_FOR_UNKNOWN_SENDERS === "true");
 
   const authored=message.channel==="EMAIL" ? scopeRetainedCustomerEmail(message.body??"",message.subject,
     parseJson<{htmlReplyScope?:StoredHtmlReplyScope}>(message.rawMeta,{}).htmlReplyScope) : null;
@@ -831,6 +836,45 @@ export async function extractEnquiryById(
   const sourceHistoryReason="A table or text in the email could not be assigned to the current request rather than quoted history. Confirm the current scope before sourcing.";
   if(sourceHistoryHold) packet.issues.push(sourceHistoryReason);
   const storedBodyTables = authored?.disregardArchivedTables ? [] : archivedBodyTables;
+  // Lock this boundary before model extraction, governance, stock or sourcing.
+  // Original image analysis above is local. No image or its OCR text may cross
+  // to a model merely because a text-classification opt-in is enabled.
+  const inboundImageEmail=sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" &&
+    (enquiry.attachments.some(inboundImageAttachmentHint) || documents.some(d=>d.kind==="image"));
+  if(inboundImageEmail && sourceMessage && sourceEmailFrom) {
+    const authenticationFailure=hasRecordedEmailAuthenticationFailure(sourceMeta.emailHeaders);
+    const linked=sourceEmailFrom.address && !sourceEmailFrom.contradictory && !authenticationFailure
+      ? await exactInboundEmailContacts(sourceEmailFrom.address) : [];
+    const trusted=linked.length===1 && linked[0].kind==="CUSTOMER" && linked[0].id===enquiry.contactId;
+    if(!trusted) {
+      const imageHold=updateEnquiryStatus && unattendedMode && !enquiry.items.length && enquiry.classification==="RFQ" &&
+        (enquiry.classificationConfidence??0)>=.65 && ((enquiry.contactId===null && linked.length===0)||
+          (linked.length===1 && linked[0].id===enquiry.contactId && linked[0].kind==="UNKNOWN")) &&
+        !authenticationFailure && sourceEmailFrom.address && !sourceEmailFrom.contradictory && sourceMatches && !sourceIncomplete &&
+        !sourceHistoryHold && !authored?.hasHistoricalBody && !archivedBodyTables.length && packageResult &&
+        (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL"
+        ? proveUnknownImageHold({enquiryId:enquiry.id,contactId:enquiry.contactId,source:sourceMessage,authoredBody:email.body,files:enquiry.attachments,readings:packageResult.documents})
+        : null;
+      const reason=imageHold ? unknownImageTitle :
+        sourceEmailFrom.contradictory ? contradictoryEmailSenderReason :
+        authenticationFailure ? "The email reported an authentication failure. The original images were not sent to AI." :
+        !sourceEmailFrom.address || linked.length>1 || Boolean(enquiry.contactId && linked.every(c=>c.id!==enquiry.contactId))
+          ? "The linked contact does not reliably identify this image sender. No images were sent to AI." :
+        sourceIncomplete ? "The provider did not supply the complete attachment set. No images were sent to AI." :
+        sourceHistoryHold ? sourceHistoryReason :
+        !packageResult || packageResult.documents.length!==enquiry.attachments.length ||
+          packageResult.documents.some(r=>r.originalBytesVerified!==true || r.analysis.extensionMismatch || r.analysis.declaredMimeMismatch || ["FAILED","PASSWORD_PROTECTED","UNSUPPORTED"].includes(r.analysis.processingStatus))
+          ? "The original image could not be fully retrieved or validated. No images were sent to AI." :
+          "The sender or complete image source is not established. No images were sent to AI.";
+      if(updateEnquiryStatus) await db.enquiry.updateMany({
+        where:{id:enquiry.id,contactId:enquiry.contactId,rawText:enquiry.rawText,status:{in:["NEW","EXTRACTING","NEEDS_REVIEW","READY"]}},
+        data:{status:"NEEDS_REVIEW",requiresReview:true,reviewReason:reason,
+          extractedJson:stringifyJson({...parseJson<Record<string,unknown>>(enquiry.extractedJson,{}),argusUnknownImageHold:imageHold})},
+      });
+      await options.onTerminalEmailExtraction?.(true);
+      return {items:enquiry.items.length,requiresReview:true};
+    }
+  }
   // A vertical, flattened schedule is already machine-readable. Enumerate rows from
   // the retained original, not the model output. Never interleave its rows with a
   // competing attachment or silently ignore a malformed second row.

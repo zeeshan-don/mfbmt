@@ -1,6 +1,7 @@
 import {currentAutonomousOrderedTable,currentUnverifiedOrderedTable} from "./orderedPngTable";
 import { currentAttachmentIntegrityDiagnostic, integrityContactSelect, integrityFilesSelect, integrityMessageSelect,
   readAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
+import { currentUnknownImageIds } from "../enquiries/current-unknown-image";
 import { currentPartialCardIds } from "../enquiries/current-partial-card";
 import { hasPassiveImageIntake } from "./passiveImageIntake";
 import { hasPassiveProductRouting } from "./passiveProductRouting";
@@ -133,14 +134,14 @@ async function firstActionableEnquiries() {
         }
       }
     }
-    const partialCards=await currentPartialCardIds(batch.filter(r=>r._count.items===0));
+    const [partialCards,unknownImage]=await Promise.all([currentPartialCardIds(batch.filter(r=>r._count.items===0)),currentUnknownImageIds(batch.filter(r=>r._count.items===0))]);
     const orderedTables=new Set((await Promise.all(batch.map(async row=>{
       const hide=await (row.status==="READY" && row._count.items>0 ? currentAutonomousOrderedTable(row)
         : currentUnverifiedOrderedTable(row,row._count.items)).catch(()=>false);
       return hide ? row.id : null;
     }))).filter(Boolean));
     results.push(...batch.filter(row=>!orderedTables.has(row.id) && !hasPassiveProductRouting(row) && !hasPassiveImageIntake(row,row._count.items) &&
-      !integrityOnly.has(row.id) && !partialCards.has(row.id)));
+      !integrityOnly.has(row.id) && !partialCards.has(row.id) && !unknownImage.has(row.id)));
     if(results.length>=30 || batch.length<30) break;
     batch=await page(batch[batch.length-1].id);
   }

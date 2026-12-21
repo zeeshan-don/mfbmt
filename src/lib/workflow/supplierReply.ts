@@ -22,6 +22,7 @@ import { ensureSourcingApproval } from "./approvals";
 import { OFFER_PROVENANCE_LABELS, classifyOfferProvenance, offerSourceFor } from "../procurement/provenance";
 import { env } from "../env";
 import { enqueueJob } from "./jobs";
+import { inboundImageAttachmentHint } from "./unknownSenderImageHold";
 import { JOB_TYPES } from "../constants";
 import {
   correlatePurchaseOrderReply,
@@ -1370,6 +1371,13 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
       quoteId: duplicate.supplierQuoteId,
       enqueueFailed: duplicateEnqueueFailed,
     };
+  }
+
+  // The established supplier and correlated reply routes have already had
+  // their chance. Do not send an unverified image (or its OCR probe) to the
+  // generic intent model just because unknown-text AI is enabled.
+  if(!supplier && (input.attachments ?? []).some(inboundImageAttachmentHint)){
+    return {handled:false,reason:"An image from an unverified supplier goes to the mailbox's ordinary local intake."};
   }
 
   // An unknown sender is evaluated for supplier intent before customer intake.
