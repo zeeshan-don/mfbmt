@@ -184,6 +184,8 @@ it("renews exact expired web proof append-only, rejects stale pages and requires
       searchSpy.mockResolvedValueOnce(result(replacement, later, email));
       expect((await discoverEnquiryLines(enquiry.id)).lines[0].qualified).toEqual([]);
       expect(await reads()).toHaveLength(2);
+      const conflictingAddr=await db.sourcingDiscoveryLine.findFirstOrThrow({where:{enquiryId:enquiry.id}});
+      expect(JSON.parse(conflictingAddr.resultJson).ordinaryNoContact).toBeNull();
       searchSpy.mockResolvedValueOnce(result(replacement, later));
       expect((await discoverEnquiryLines(enquiry.id)).lines[0].qualified[0]?.supplierEmail).toBe(replacement);
       const records = await reads();

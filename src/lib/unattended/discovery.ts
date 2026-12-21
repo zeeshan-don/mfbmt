@@ -751,7 +751,7 @@ async function discoverForLine(input: {
         limits: { webSearchEnabled: true, maxSearchQueries },
       } as any;
       type SearchResult = Awaited<ReturnType<typeof webSearchAdapter.search>>;
-      let completeFreshChecks=true, checkedProductWithoutContact=false;
+      let completeFreshChecks=true, checkedProductWithoutContact=false, contactNeedsRecheck=false;
       async function qualifySearchResult(result: SearchResult) {
         completeFreshChecks &&= result.status==="OK" && !result.budgetStopped &&
           result.queries.length>0 && result.queries.every(q=>q.status==="OK");
@@ -903,10 +903,16 @@ async function discoverForLine(input: {
             }, sourcingNow());
             const email = observation?.email;
             if (!email || !observation) {
-              if (observedProductPage && publicCatalogueUrl && credibleLead && contactCheckStatus==="CHECKED" &&
-                  contactProvenance.siteStatus!=="BLOCKED" && contactProvenance.siteStatus!=="INACCESSIBLE" &&
-                  contactProvenance.siteStatus!=="ROBOTS" && observedProductAt && isCurrentWebEvidenceTime(new Date(observedProductAt),sourcingNow())) {
-                checkedProductWithoutContact=true;
+              if(observedProductPage&&publicCatalogueUrl&&credibleLead){
+                // A currently published or contradictory address is a live
+                // evidence conflict, not a finished search for an absent contact.
+                const pageReportsAddress=receivedPages.some(page=>page?.status==="PUBLIC_PAGE" &&
+                  Array.isArray(page.emails) && page.emails.some((address:unknown)=>typeof address==="string"&&validEmail(address)));
+                const contactChecked=contactCheckStatus==="CHECKED"&&contactProvenance.siteStatus!=="BLOCKED" &&
+                  contactProvenance.siteStatus!=="INACCESSIBLE"&&contactProvenance.siteStatus!=="ROBOTS" &&
+                  observedProductAt&&isCurrentWebEvidenceTime(new Date(observedProductAt),sourcingNow());
+                if(contactChecked&&!hasPublishedEmail&&!pageReportsAddress)checkedProductWithoutContact=true;
+                else contactNeedsRecheck=true;
               }
               const reason =
                 proposedEmail ? "Catalogue lead; current product and address observations need verification before outreach." :
@@ -1081,7 +1087,7 @@ async function discoverForLine(input: {
       // Do not freeze provider failures, throttles, incomplete checks or a
       // directory/spec-only guess. A completed current catalogue/contact pass
       // with zero eligible recipients is a quiet recorded disposition.
-      if(completeFreshChecks&&checkedProductWithoutContact&&bySupplier.size===0){
+      if(completeFreshChecks&&checkedProductWithoutContact&&!contactNeedsRecheck&&bySupplier.size===0){
         ordinaryNoContact={version:1,scope:ordinaryScope,checkedAt:now.toISOString()};
       }
     } catch (error) {
