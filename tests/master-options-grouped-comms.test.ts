@@ -46,5 +46,9 @@ it("matches seven declared option lines, keeps scarce, MOQ and alternative disti
 it("keeps an explicit zero availability and an unrecognized currency label out of payable terms",async()=>{
  const txt=header+"\n1 | "+p[0].description+" | 30 | NOS | 2.25 | TBD | 0 | 1 | 3 days | 2027-01-30 | None";
  const result=await readOptionReplyRows(txt,null,p);
- expect(result.rows[0]).toMatchObject({availableQty:0,currency:null,quantityStatus:"PARTIAL_AVAILABILITY",commerciallyUsable:false});
+ const explicit=await readOptionReplyRows(txt.replace("| 0 | 1 |","| No stock | 1 |"),null,p);
+ expect(explicit.rows[0]).toMatchObject({availableQty:0,availabilityStatus:"NONE_DECLARED",quantityStatus:"NO_AVAILABILITY",unitPrice:2.25});
+ const blank=await readOptionReplyRows(txt.replace("| 0 | 1 |","|  | 1 |"),null,p);
+ expect(blank.rows[0]).toMatchObject({availableQty:null,availabilityStatus:"NOT_STATED",quantityStatus:"AVAILABILITY_UNCONFIRMED"});
+ expect(result.rows[0]).toMatchObject({availableQty:0,currency:null,availabilityStatus:"ZERO_STATED",quantityStatus:"NO_AVAILABILITY",commerciallyUsable:false});
 });

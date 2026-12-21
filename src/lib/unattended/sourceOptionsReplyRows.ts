@@ -34,12 +34,14 @@ export async function readOptionReplyRows(plain:string,html:string|null|undefine
    const qty=positive(get("quantity")),price=positive(get("price")),unit=procurementUnit(get("unit")),currency=currencies.has(get("currency").toUpperCase())?get("currency").toUpperCase():null;
    const deviations=get("deviations"),same=clean(m.description)===clean(get("description"));
    const basis=unit!==null&&unit===procurementUnit(m.requestUnit)&&qty===m.requestedQuantity;
-   const moq=positive(get("moq")),avail=/^0(?:\.0+)?$/.test(get("available"))?0:positive(get("available"));
+   const rawAvailable=get("available"),noStock=/^(?:out of stock|no stock|not available|unavailable|none)$/i.test(rawAvailable);
+   const zero=/^0(?:\.0+)?$/.test(rawAvailable),moq=positive(get("moq")),avail=zero||noStock?0:positive(rawAvailable);
+   const availabilityStatus=zero?"ZERO_STATED":noStock?"NONE_DECLARED":avail!==null?"AMOUNT_STATED":rawAvailable?"UNPARSED":"NOT_STATED";
    proposals.push({lineId:m.lineId,lineNo,sourceLineKey:m.sourceLineKey,locator:{table:ti+1,row:idx+2},rawHeader:header,rawCells:cells,
-    description:get("description"),quotedQty:qty,quotedUnit:get("unit")||null,unitPrice:price,currency,availableQty:avail,moq,packSize:positive(get("pack")),
+    description:get("description"),quotedQty:qty,quotedUnit:get("unit")||null,unitPrice:price,currency,availableQty:avail,availabilityStatus,moq,packSize:positive(get("pack")),
     leadTime:get("lead")||null,validUntil:get("valid")||null,deliveryTerms:get("terms")||null,freight:get("freight")||null,deviations:deviations||null,
     specification:same&&/^(?:none|no deviations?|as requested|nil|n\/a)$/i.test(deviations)?"AS_DESCRIBED_NOT_TECHNICALLY_VERIFIED":"ALTERNATIVE_OR_UNSPECIFIED",
-    quantityStatus:!basis?"DIFFERENT_OR_UNSPECIFIED":moq!==null&&moq>m.requestedQuantity?"MOQ_EXCEEDS_REQUEST":avail!==null&&avail<m.requestedQuantity?"PARTIAL_AVAILABILITY":"QUOTED_AS_REQUESTED",
+    quantityStatus:avail===0?"NO_AVAILABILITY":!basis?"DIFFERENT_OR_UNSPECIFIED":moq!==null&&moq>m.requestedQuantity?"MOQ_EXCEEDS_REQUEST":avail!==null&&avail<m.requestedQuantity?"PARTIAL_AVAILABILITY":avail===null?"AVAILABILITY_UNCONFIRMED":"QUOTED_AS_REQUESTED",
     commerciallyUsable:false});
   }
  }
