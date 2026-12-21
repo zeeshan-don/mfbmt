@@ -24,7 +24,7 @@ const expected = [
 const buyer = "buyer@seven-qa.test", sales = "sales@seven-qa.test", proc = "procurement@seven-qa.test";
 const vendor = "sales@precision-fasteners.test", site="https://precision-fasteners.test", page=site+"/catalogue/fasteners";
 type Scenario="unavailable"|"zero"|"partial"|"full";
-const scenarios:Scenario[]=["unavailable","zero","partial","full"];
+const scenarios:Scenario[]=process.env.ARGUS_QA_SCENARIO==="unavailable"?["unavailable"]:["unavailable","zero","partial","full"];
 it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current seven-line enquiry from Gmail with %s starting inventory", async scenario=>{
  assertIsolatedTestEnvironment();expect(process.env.ARGUS_TRANSPORT).toBe("recording");
  const receipt=process.env.ARGUS_INTEGRATION_RECEIPT_DIR;if(!receipt)throw Error("Separate local receipt directory required");
@@ -118,13 +118,15 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
    const prices=["1.80","0.85","1.55","2.20","1.25","0.93","2.60"];
    const offer=["Line | Description | Quoted qty | Unit | Unit price | Currency | Available qty | MOQ | Lead time | Valid until | Deviations",...expected.map(([d],i)=>[i+1,d,expectedQuantities[i],"NOS",prices[i],"AED",200,1,"5 days",new Date(Date.now()+31*86400000).toISOString().slice(0,10),i===2?"Partial thread offered instead of full thread":"None"].join(" | "))].join("\n");
    inbound.push({id:"native-options-"+scenario,from:vendor,parent:delivery.providerMessageId!,subject:"Re: "+delivery.subject,body:offer});
-   await syncEmailIntake({trigger:"poll"});
+   const receiptAt=new Date().toISOString();const supplierPoll=await syncEmailIntake({trigger:"poll"});
+   const afterJobs=[];for(const type of ["INGEST_MESSAGE","EXTRACT_SUPPLIER_REPLY"] as const)afterJobs.push({type,...await runNextJob("qa-seven-reply",{organizationId:tenant.id,types:[type]})});
    const proposals=await db.supplierEmailReply.findMany({where:{supplierId:vendorRow.id,mailboxRole:"PROCUREMENT"}});
    const proposalRows=proposals.flatMap(s=>JSON.parse(s.extractedJson??"{}").rows??[]);
    const genuineOffers=await db.sourcingOfferVersion.count(),ledgerAfterReply=await db.outboundMessage.findMany({select:{kind:true,status:true}});
-   const final={rows:proposalRows,sourceRows:7,role:"PROCUREMENT",priceableOffers:genuineOffers,ledgerAfterReply,customerQuotes:await db.customerQuotation.count(),purchaseOrders:await db.purchaseOrder.count()};
+   const final={rows:proposalRows,dbSentAt:delivery.sentAt?.toISOString(),providerMessageId:delivery.providerMessageId,receiptAt,supplierPoll,afterJobs,allSupplierReplies:await db.supplierEmailReply.findMany({select:{matchingStatus:true,extractionStatus:true,fromAddress:true,mailboxRole:true,subject:true,correlationJson:true}}),sourceRows:7,role:"PROCUREMENT",priceableOffers:genuineOffers,ledgerAfterReply,customerQuotes:await db.customerQuotation.count(),purchaseOrders:await db.purchaseOrder.count()};
    writeFileSync(join(receipt,"seven-reply-"+scenario+".json"),JSON.stringify(final,null,2));
-   expect(proposalRows).toHaveLength(7);expect(JSON.stringify(proposalRows)).toContain("Partial thread");expect(genuineOffers).toBe(0);
+   expect(proposalRows).toHaveLength(7);expect(proposalRows.map(r=>[r.lineNo,r.description,r.quotedQty,r.quotedUnit,r.unitPrice,r.currency,r.commerciallyUsable])).toEqual(expected.map(([desc],i)=>[i+1,desc,expectedQuantities[i],"NOS",Number(prices[i]),"AED",false]));
+   expect(proposalRows[2].deviations).toBe("Partial thread offered instead of full thread");expect(proposalRows[2].specification).toBe("ALTERNATIVE_OR_UNSPECIFIED");expect(genuineOffers).toBe(0);
    expect(final.customerQuotes).toBe(0);expect(final.purchaseOrders).toBe(0);
    const countBefore=await db.supplierEmailReply.count();await syncEmailIntake({trigger:"poll"});expect(await db.supplierEmailReply.count()).toBe(countBefore);
   }
