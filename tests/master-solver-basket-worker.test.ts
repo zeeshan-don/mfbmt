@@ -30,7 +30,7 @@ it("awards the timely two-line exact supplier from real replies after comparing 
       customerQuotingEnabled:false,resaleMode:false,allowSplitFulfilment:true,allowSurplusPurchases:false,
       commercialWorkflow:"LEGACY_STANDING",maxItemsPerEnquiry:20,paused:false},{id:owner.id,label:"Fixture owner"});
     const labels=["Express exact","Regular exact","Inadequate specs or stock"];
-    const suppliers=[];
+    const suppliers: Array<{id:string;email:string|null}>=[];
     for(const [offset,label] of labels.entries()){
       const supplier=await db.supplier.create({data:{name:label,email:"offer"+offset+"@vendor.test",status:"ACTIVE",identityStatus:"VERIFIED",country:"AE"}});
       suppliers.push(supplier);
