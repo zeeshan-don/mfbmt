@@ -19,7 +19,7 @@ it("discovers a new public supplier not in any approved tenant match; preserves 
     contactProvenance:[{status:"PUBLIC_PAGE",sourceUrl:contact,emails:[email],retrievedAt:now}]}};}
  const active=vi.spyOn(webSearchAdapter,"available").mockReturnValue(true);
  const web=vi.spyOn(webSearchAdapter,"search").mockResolvedValue({adapter:"PUBLIC_WEB",label:"Controlled public listing",status:"OK",queries:[],
-  candidates:[listing("newvendor.test","We supply "+d),listing("blocked.test","We supply "+d),listing("customer.test","We supply "+d),
+  candidates:[listing("newvendor.test","We supply "+d),listing("blocked.test","We supply "+d),listing("catalogue.blocked.test","We supply "+d),listing("customer.test","We supply "+d),
     listing("noise.test","We do not supply "+d),listing("publication.test","Trade news: "+d)]});
  try{await runWithTenant({organizationId:org.id,source:"test"},async()=>{
    await db.contact.create({data:{organizationId:org.id,kind:"CUSTOMER",email:buyer}});

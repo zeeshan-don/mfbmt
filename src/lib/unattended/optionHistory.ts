@@ -6,7 +6,7 @@ export type HistorySignal={kind:"FULFILLED_PURCHASE"|"PRIOR_WRITTEN_QUOTE"|"WORK
 export type OptionLead={supplierId:string|null;name:string;signals:HistorySignal[];hasCurrentFirstPartyProof:boolean;
  researchDomain?:string;officialPage?:string;observedAt?:string};
 type Scope={organizationId:string;enquiryId:string;excluded:ReadonlySet<string>;now:Date};
-const seller={select:{id:true,name:true,email:true,notes:true,contacts:{select:{email:true},orderBy:[{isPrimary:"desc" as const},{id:"asc" as const}]}}};
+const scopedSeller=(organizationId:string)=>({select:{id:true,name:true,email:true,notes:true,contacts:{where:{organizationId},select:{email:true},orderBy:[{isPrimary:"desc" as const},{id:"asc" as const}]}}});
 type Seller={id:string;name:string;email:string|null;notes:string|null;contacts:{email:string|null}[]};
 function denied(address:string,excluded:ReadonlySet<string>) {
  const [_,domain]=address.split("@");return excluded.has(address)||Boolean(domain&&(excluded.has(domain)||excluded.has("@"+domain)));
@@ -49,7 +49,7 @@ export function rankOptionLeads(leads:Iterable<OptionLead>):OptionLead[] {
 export async function findOptionHistory(c:Prisma.TransactionClient,i:Scope,description:string,buyer:string):Promise<Map<string,OptionLead>>{
  const leads=new Map<string,OptionLead>();
  if(!description.trim()||description.length>200)return leads;
- const {organizationId}=i,contains={contains:description,mode:"insensitive" as const};
+ const {organizationId}=i,seller=scopedSeller(organizationId),contains={contains:description,mode:"insensitive" as const};
  const eligible={organizationId,status:"ACTIVE",doNotContact:false,bouncedAt:null,isDemo:false};
  const [catalogue,quotes,orders]=await Promise.all([
   c.supplierProduct.findMany({where:{organizationId,isDemo:false,title:contains,lastSeenAt:{lte:i.now},supplier:eligible},

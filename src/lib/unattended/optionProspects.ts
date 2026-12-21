@@ -37,9 +37,10 @@ export async function findPublicOptionProspects(c:Pick<Prisma.TransactionClient,
     researchDomain:p.researchDomain,officialPage:p.officialPage,observedAt:p.observedAt}]:[])];
  const hosts=[...new Set(entries.map(x=>x.researchDomain!))].slice(0,30);
  if(!hosts.length)return [];
- const domains=hosts.flatMap(h=>[h,"www."+h]);
+ const parents=[...new Set(hosts.flatMap(h=>{const parts=h.split(".");return parts.slice(0,-1).map((_p,k)=>parts.slice(k).join("."));}))].slice(0,150);
+ const domains=parents.flatMap(h=>[h,"www."+h]);
  const [existing,connections]=await Promise.all([
-  c.supplier.findMany({where:{organizationId:org,OR:[{domain:{in:domains,mode:"insensitive"}},...hosts.flatMap(d=>[
+  c.supplier.findMany({where:{organizationId:org,OR:[{domain:{in:domains,mode:"insensitive"}},...parents.flatMap(d=>[
     {email:{endsWith:"@"+d,mode:"insensitive" as const}},{website:{contains:"://"+d,mode:"insensitive" as const}},
     {website:{contains:"://www."+d,mode:"insensitive" as const}},{contacts:{some:{organizationId:org,email:{endsWith:"@"+d,mode:"insensitive" as const}}}}])]},
    select:{email:true,domain:true,website:true,contacts:{where:{organizationId:org},select:{email:true}}},take:101}),
