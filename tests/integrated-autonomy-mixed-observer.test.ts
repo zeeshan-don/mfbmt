@@ -1,3 +1,5 @@
+import sharp from "sharp";
+import {env} from "../src/lib/env";
 import {exerciseNativeReceiptAudit} from "./acceptance/native-receipt-audit";
 import {exerciseNativeQuoteScope} from "./acceptance/native-offer-scope";
 import {runSyntheticOwnerCycle,type SimInbound} from "./acceptance/owner-cycle-local";
@@ -29,7 +31,7 @@ vi.mock("@/lib/auth",async (original)=>{
   return {...actual,requireOwner:async()=>({organizationId:"org_mfbmt",organizationTimezone:"Asia/Dubai",id:"mixed-test-viewer",role:"OWNER"}),requirePermission:async()=>({organizationId:"org_mfbmt",organizationTimezone:"Asia/Dubai",id:"mixed-test-viewer",role:"OWNER"})};
 });
 const scenario=process.env.ARGUS_TEST_MIXED_VARIANT??"original";
-const receiptRun=scenario==="native-receipt-audit";const scopeRun=receiptRun||scenario==="native-offer-scope";const cycle=scenario==="owner-cycle";
+const receiptRun=scenario==="native-receipt-audit";const scopeRun=receiptRun||scenario==="native-offer-scope";const ocrCycle=scenario==="ocr-release-cycle";const cycle=scenario==="owner-cycle"||ocrCycle;
 const optionsRun=scenario==="options-mixed";
 const domain=(optionsRun||cycle||scopeRun)?"mixed.test":"mixed.example", org="org_mfbmt", sender="buyer@"+domain,sales="sales@"+domain, procurement="procurement@"+domain,supplierAddress="supplier@"+domain, mid="<mixed-one@"+domain+">";
 const optionalVendor="catalog@options-vendor.test",optionalWeb="https://options-vendor.test",optionalPage=optionalWeb+"/products/bolts";
@@ -42,9 +44,11 @@ const sourceSchedule=[
 ] as const;
 const order=single?[sourceSchedule[3]]:sourceSchedule;
 const targetLine=single?1:4;
-const body=["Dear Sales Team,","Please quote the following items.","Description","Quantity","Unit",...order.flatMap(([s,n])=>[s,String(n),"EA"]),"Thank you."].join("\n");
+const plainBody=["Dear Sales Team,","Please quote the following items.","Description","Quantity","Unit",...order.flatMap(([s,n])=>[s,String(n),"EA"]),"Thank you."].join("\n");
+const cardName="release-cycle-card.png", cardNumber="RC552", cardDescription=sourceSchedule[3][0];
+const body=ocrCycle?["Please quote the following:","Material No: "+cardNumber,"Description: "+cardDescription,"Qty: 5 Nos","Attachment: "+cardName].join("\n"):plainBody;
 it("observes four real mail-worker outcomes without treating an empty review queue as proof of sourcing",async()=>{
- expect(["original","exact-only","single-provisional","material-complete","options-mixed","owner-cycle","native-offer-scope","native-receipt-audit"]).toContain(scenario);
+ expect(["original","exact-only","single-provisional","material-complete","options-mixed","owner-cycle","ocr-release-cycle","native-offer-scope","native-receipt-audit"]).toContain(scenario);
  if(optionsRun){
    const caps={sourceUrl:optionalPage,observedAt:new Date(Date.now()-3000).toISOString(),text:"Industrial bolt range\n"+sourceSchedule[1][0]+" available in various lengths. Options by enquiry."};
    vi.spyOn(webSearchAdapter,"available").mockReturnValue(true);
@@ -53,6 +57,17 @@ it("observes four real mail-worker outcomes without treating an empty review que
        publicContacts:{contactCheckStatus:"CHECKED",emailSourceUrls:{[optionalVendor]:optionalWeb+"/contact"}},contactProvenance:[{status:"PUBLIC_PAGE",sourceUrl:optionalWeb+"/contact",emails:[optionalVendor],retrievedAt:caps.observedAt}]}
    }]});
  }
+ const savedOcr={provider:env.OCR_PROVIDER,lang:env.OCR_LANG_PATH};
+ if(ocrCycle){
+   expect(process.env.NODE_ENV).toBe("test");
+   expect(process.env.ARGUS_TRANSPORT).toBe("recording");
+   expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");
+   expect(process.env.OCR_LANG_PATH).toBeTruthy();
+   env.OCR_PROVIDER="auto";env.OCR_LANG_PATH=process.env.OCR_LANG_PATH;
+ }
+ const img=ocrCycle?await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="2430" height="440"><rect width="2430" height="440" fill="#fff"/>'+
+   ["Material No. "+cardNumber+" Material List. "+cardDescription,"Description: "+cardDescription,"Unit: EA","End of material card."].map((x,i)=>'<text x="25" y="'+(68+96*i)+'" fill="#000" font-family="Arial" font-size="40">'+x+'</text>').join("")+"</svg>")).png().toBuffer():null;
+ const imgHash=img?createHash("sha256").update(img).digest("hex"):null;
  const now=Date.now(),httpAttempt:string[]=[];const incomingSales:SimInbound[]=[];const incomingReplies:Array<{id:string;from:string;subject:string;body:string;thread:string;parent:string;nativeDate?:number}>=[];const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
  const f=vi.spyOn(globalThis,"fetch").mockImplementation(async (input,init)=>{
    const url=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);
@@ -67,8 +82,13 @@ it("observes four real mail-worker outcomes without treating an empty review que
       return Response.json({id:m.id,threadId:m.thread,internalDate:String("nativeDate" in m && typeof m.nativeDate==="number"?m.nativeDate:Date.now()),labelIds:["INBOX"],payload:{mimeType:"text/plain",
         headers:[{name:"From",value:m.from},{name:"To",value:who},{name:"Subject",value:m.subject},{name:"In-Reply-To",value:m.parent},{name:"Message-ID",value:"<"+m.id+"@mixed.example>"}],body:{data:Buffer.from(m.body).toString("base64url")}}});
     }
-    if(p==="messages/fixture-mixed"&&who===sales)return Response.json({id:"fixture-mixed",threadId:"thread-mixed",internalDate:String(now),labelIds:["INBOX"],
-      payload:{mimeType:"text/plain",headers:[{name:"From",value:sender},{name:"To",value:sales},{name:"Subject",value:"Mixed fasteners request for quotation"},{name:"Message-ID",value:mid}],body:{data:Buffer.from(body).toString("base64url")}}});
+    if(p==="messages/fixture-mixed/attachments/raster"&&who===sales&&img)return Response.json({size:img.length,data:img.toString("base64url")});
+    if(p==="messages/fixture-mixed"&&who===sales){
+      const headers=[{name:"From",value:sender},{name:"To",value:sales},{name:"Subject",value:ocrCycle?"RFQ with a current named material card":"Mixed fasteners request for quotation"},{name:"Message-ID",value:mid}];
+      const text={size:Buffer.byteLength(body),data:Buffer.from(body).toString("base64url")};
+      const payload=img?{mimeType:"multipart/mixed",headers,parts:[{mimeType:"text/plain",body:text},{mimeType:"image/png",filename:cardName,body:{attachmentId:"raster",size:img.length}}]}:{mimeType:"text/plain",headers,body:text};
+      return Response.json({id:"fixture-mixed",threadId:"thread-mixed",internalDate:String(now),labelIds:["INBOX"],payload});
+    }
    throw Error("Unknown synthetic endpoint "+p);
  });
  try{await runWithTenant({organizationId:org,source:"test"},async()=>{
@@ -113,6 +133,20 @@ it("observes four real mail-worker outcomes without treating an empty review que
     const plan=await buildPlanPayload(e.id);const sends=getRecordedTransportMessages();
     const replyOriginal=sends.find(m=>m.kind==="RFQ_INITIAL"&&m.mailboxRole==="PROCUREMENT"&&m.providerMessageId&&m.to===supplierAddress);
     const replyRuns:unknown[]=[];
+    const counts=async()=>Promise.all([db.message.count(),db.enquiry.count(),db.enquiryItem.count(),db.supplierThread.count(),db.sourcingOfferVersion.count(),db.customerQuotation.count(),db.purchaseOrder.count(),db.outboundMessage.count()]);
+    if(ocrCycle){
+      const a=await db.attachment.findMany({where:{messageId:msg.id}});
+      expect(a).toHaveLength(1);expect(a[0]).toMatchObject({sha256:imgHash,filename:cardName,sizeBytes:img!.length,extractionStatus:"OCR_USED"});
+      expect(msg.body).toBe(body);
+      expect(JSON.parse(e.extractedJson??"{}").procurement?.cardDemandVerification).toMatchObject({attachmentId:a[0].id,filename:cardName,sha256:imgHash,materialNumber:cardNumber,amountSourceLine:4});
+      expect(lines).toHaveLength(1);expect(lines[0]).toMatchObject({description:cardDescription,quantity:5,quantityToSource:5});
+      expect(lines[0].inventoryCheckedAt).toBeTruthy();
+      expect(jobs.map(j=>(j as {outcome?:string}).outcome)).toEqual(["completed","completed","completed","completed"]);
+      expect(q.items.filter(x=>x.dealKey.includes(e.id))).toEqual([]);expect(notes).toEqual([]);
+      expect(ui.productCTAs).toEqual([]);expect(ui.overviewCTAs).toEqual([]);
+      expect(replyOriginal).toBeTruthy();expect(sends).toHaveLength(1);expect(sends[0]).toMatchObject({kind:"RFQ_INITIAL",mailboxRole:"PROCUREMENT",simulated:true,outcome:"SENT"});
+      expect(await db.customerQuotation.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);
+    }
     if(receiptRun){const thread=await db.supplierThread.findFirstOrThrow({where:{enquiryId:e.id,supplierId:supplier.id}});expect(replyOriginal?.providerMessageId).toBeTruthy();await exerciseNativeReceiptAudit({id:e.id,lineId:lines[0].id,org,vendor:supplierAddress,description:sourceSchedule[3][0],subject:"Re: RFQ [ARGUS-RFQ:"+thread.correlationToken+"]",thread:replyOriginal!.providerThreadId??"scope-thread",parent:replyOriginal!.providerMessageId!,mail:async(m)=>{incomingReplies.push(m);return syncEmailIntake({trigger:"poll"});},wrongSales:async(m)=>{incomingSales.push(m);return syncEmailIntake({trigger:"poll"});}});}
     if(scopeRun&&!receiptRun){const thread=await db.supplierThread.findFirstOrThrow({where:{enquiryId:e.id,supplierId:supplier.id}});expect(replyOriginal?.providerMessageId).toBeTruthy();await exerciseNativeQuoteScope({id:e.id,lineId:lines[0].id,org,vendor:supplierAddress,description:sourceSchedule[3][0],subject:"Re: RFQ [ARGUS-RFQ:"+thread.correlationToken+"]",thread:replyOriginal!.providerThreadId??"scope-thread",parent:replyOriginal!.providerMessageId!,repoll:()=>syncEmailIntake({trigger:"poll"}),mail:async(m)=>{incomingReplies.push(m);return syncEmailIntake({trigger:"poll"});}});}
     if(replyOriginal&&!scopeRun){
@@ -127,6 +161,18 @@ it("observes four real mail-worker outcomes without treating an empty review que
           const response=await syncEmailIntake({trigger:"poll"});
           const job=await runNextJob("mixed-reply",{organizationId:org,types:["INGEST_MESSAGE"]});
           replyRuns.push({id,response,job});
+          if(ocrCycle){
+            expect(response.ok).toBe(true);expect(job.outcome).toBe("completed");
+            if(n==="wrong"){
+              expect(await db.sourcingOfferVersion.count({where:{enquiryId:e.id,eligible:true}})).toBe(0);
+              expect(await db.customerQuotation.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);
+            }else{
+              let done=0;
+              for(let i=0;i<4;i++){const settled=await runNextJob("ocr-release-reply",{organizationId:org,types:["SOURCING_ENQUIRY"]});if(!settled.ran)break;
+                expect(settled.outcome).toBe("completed");done++;replyRuns.push(settled);}
+              expect(done).toBeGreaterThanOrEqual(1);
+            }
+          }
         }
         const tick=await runUnattendedForEnquiry(e.id);
         replyRuns.push({settlement:tick});
@@ -179,6 +225,22 @@ it("observes four real mail-worker outcomes without treating an empty review que
       const final=events.find(x=>x.type==="customer_quote.awaiting_approval");expect(JSON.parse(final!.payloadJson)).toMatchObject({recommendedSellingPrice:15,internalPurchasingCost:12.5,recipient:sender,sender:sales,mailboxRole:"SALES"});expect(po).toHaveLength(0);
     }
     if(cycle){await runSyntheticOwnerCycle({id:e.id,quoteId:cq[0].id,owner:owner.id,buyer:sender,sales,mail:async(m)=>{incomingSales.push(m);return syncEmailIntake({trigger:"poll"});}});}
+    if(ocrCycle){
+      const settledBefore=await counts();
+      expect(getRecordedTransportMessages().map(m=>m.kind)).toEqual(["RFQ_INITIAL","CUSTOMER_QUOTE","CUSTOMER_PO"]);
+      expect((await syncEmailIntake({trigger:"poll"})).ok).toBe(true);
+      for(const type of ["INGEST_MESSAGE","EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH","SOURCING_ENQUIRY"] as const){
+       for(let j=0;j<6;j++){const job=await runNextJob("ocr-release-repeat",{organizationId:org,types:[type]});if(!job.ran)break;}
+      }
+      const settledAfter=await counts();expect(settledAfter).toEqual(settledBefore);
+      expect(getRecordedTransportMessages()).toHaveLength(3);expect(httpAttempt).toEqual([]);
+      if(process.env.ARGUS_INTEGRATION_RECEIPT_DIR)writeFileSync(path.join(process.env.ARGUS_INTEGRATION_RECEIPT_DIR,"ocr-release-cycle.json"),
+        JSON.stringify({pin:process.env.ARGUS_INTEGRATION_SHA,originalAttachmentHash:imgHash,originalBodyHash:hash(body),rows:1,inventoryQuantityToSource:5,
+          relatedOfferVersions:versions.filter(v=>v.eligible&&v.matchStatus==="EXACT").length,preOfferOwnerTasks:q.items.filter(x=>x.dealKey.includes(e.id)).length,
+          postOfferApproval:postQueue.map(t=>t.kind),counterexampleWrongSenderNeverQualified:true,
+          recorded:getRecordedTransportMessages().map(m=>({kind:m.kind,role:m.mailboxRole,simulated:m.simulated})),
+          outboundProviderAttempts:httpAttempt,settledBefore,settledAfter,modelBoundary:"local synthetic buyer PO extraction; not a live API or delivery proof"},null,2));
+    }
     if(scenario==="single-provisional"){
       expect(plan.lines.find(l=>l.lineNo===targetLine)?.provisionalQuoteFields).toContain("material");
       expect(cq,"unresolved material must never become a final price draft merely because this is the only row").toHaveLength(0);
@@ -199,5 +261,5 @@ it("observes four real mail-worker outcomes without treating an empty review que
     if(materialComplete){expect(plan.lines.find(l=>l.lineNo===targetLine)?.provisionalQuoteFields??[]).toEqual([]);}
     expect(after).toEqual(before);expect(httpAttempt).toEqual([]);
     // This test checks faithful intake and observes commercial progress, not full release acceptance.
-  });}finally{f.mockRestore();vi.restoreAllMocks();await rawDb.$disconnect();}
+  });}finally{f.mockRestore();vi.restoreAllMocks();env.OCR_PROVIDER=savedOcr.provider;env.OCR_LANG_PATH=savedOcr.lang;await rawDb.$disconnect();}
 },90000);
