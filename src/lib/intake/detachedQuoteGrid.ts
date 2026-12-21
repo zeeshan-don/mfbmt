@@ -23,7 +23,13 @@ export async function transcribeQuoteGrid(bytes:Buffer,format:string,sourceId:st
  const ygrid=collapse(Array.from({length:h-headerEnd-2},(_,i)=>i+headerEnd+2).filter(y=>frac(y,231)>.85));
  if(!xgrid.length||!ygrid.length)return [];
  if(xgrid[0]>3)xgrid.unshift(0); if(w-1-xgrid.at(-1)!>3)xgrid.push(w-1);
- const ys=[headerEnd-1,...ygrid];if(h-1-ys.at(-1)!>3)ys.push(h-1);
+ const ys=[headerEnd-1,...ygrid],lastRule=ys.at(-1)!;
+ // Some screenshots end in a solid strip outside the table. A strip that
+ // covers virtually the whole width and is shorter than any supported row
+ // cannot be treated as an extra incomplete data row.
+ const solidTrim=h-1-lastRule<10 && Array.from({length:h-lastRule-1},(_,i)=>lastRule+i+1)
+  .every(y=>frac(y,175)>.85);
+ if(h-1-lastRule>3&&!solidTrim)ys.push(h-1);
  if(xgrid.length<5||xgrid.length>9||ys.length<2||ys.length>26||xgrid.some((n,i)=>i&&n-xgrid[i-1]<18)||
   ys.some((n,i)=>i&&(n-ys[i-1]<10||n-ys[i-1]>180))||(xgrid.length-1)*(ys.length-1)>125)return [];
  const {createWorker,PSM}=await import("tesseract.js");
@@ -68,7 +74,25 @@ export async function transcribeQuoteGrid(bytes:Buffer,format:string,sourceId:st
    for(let col=0;col<xgrid.length-1;col++){
     const left=xgrid[col]+2,top=ys[row]+2,width=xgrid[col+1]-left-1,height=ys[row+1]-top-1;
     if(width<=0||height<=0||width>1800||width*height>160_000)return [];
-    const b=await sharp(bytes,{limitInputPixels:4_000_000}).extract({left,top,width,height}).greyscale().resize({width:Math.min(width*4,4000)}).linear(1.4,-50).extend({top:10,bottom:10,left:10,right:10,background:"#fff"}).png().toBuffer();cells.push(await read(b));
+    const crop=()=>sharp(bytes,{limitInputPixels:4_000_000}).extract({left,top,width,height}).greyscale();
+    const b=await crop().resize({width:Math.min(width*4,4000)}).linear(1.4,-50).extend({top:10,bottom:10,left:10,right:10,background:"#fff"}).png().toBuffer();
+    let value=await read(b);
+    if(/^(?:no\.?|s(?:r|l)?\.?\s*no\.?|line|item no)$/i.test(header[col])&&!/^[1-9]\d{0,2}$/.test(value)){
+     // Re-examine only the geometry-bound cell, not the surrounding row
+     // numbers. Require two recognitions to read the same printed number.
+     const glyph=await crop().threshold(150).trim({background:"#fff",threshold:1}).resize({height:56})
+      .extend({left:18,right:18,top:18,bottom:18,background:"#fff"}).png().toBuffer();
+     try {
+      const results=[];
+      for(const mode of [PSM.SINGLE_CHAR,PSM.SINGLE_LINE]){
+       await worker.setParameters({tessedit_pageseg_mode:mode,tessedit_char_whitelist:"0123456789"});
+       results.push((await worker.recognize(glyph)).data);
+      }
+      const n=results[0].text.trim();
+      if(/^[1-9]\d{0,2}$/.test(n)&&results.every(r=>r.confidence>=75&&r.text.trim()===n))value=n;
+     }finally{await worker.setParameters({tessedit_pageseg_mode:PSM.SINGLE_LINE,tessedit_char_whitelist:""});}
+    }
+    cells.push(value);
    }
    rows.push({rowNumber:row+1,cells});
   }
