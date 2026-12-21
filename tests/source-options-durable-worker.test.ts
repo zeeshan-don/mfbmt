@@ -43,7 +43,7 @@ async function fixture(f:(x:{e:string;m:string;l:string;tenant:string;s:string;e
   const ev=await db.sourcingCandidateEvidence.create({data:{organizationId:tenant.id,enquiryId:e.id,enquiryItemId:l.id,supplierId:supplier.id,
     supplierName:supplier.name,source:"OPTIONS_DISCOVERY",qualified:false,evidenceJson:JSON.stringify({
     purpose:"OPTIONS_ONLY",version:1,sourceMessageId:m.id,sourceKey:options.sourceKey,sourceBodyHash:options.sourceBodyHash,policyVersion:1,
-    observedProductPage:true,sourceUrl:website+"/products/fasteners",observedProductAt:now.toISOString(),capabilityText:"Stock product "+l.description,
+    observedProductPage:true,sourceUrl:website+"/products/fasteners",observedProductAt:now.toISOString(),capabilityText:"Our current catalogue\nProduct: "+l.description,
     contactProvenance:{hasPublicEmail:true,contactCheckStatus:"CHECKED",verificationStatus:"VERIFIED_PUBLIC_EMAIL",officialContactUrl:page,
       verifiedEmail:from,pages:[{status:"PUBLIC_PAGE",sourceUrl:page,emails:[from],retrievedAt:now.toISOString()}]},
    })}});
@@ -97,6 +97,16 @@ it("concurrent workers leave one durable unknown claim unretried; changing opt-i
   expect((await runRecordedOptionsDispatch(x.e)).captured).toBe(0);
   expect(await db.outboundMessage.count({where:{kind:OPTIONS_REHEARSAL_KIND}})).toBe(0);
   await db.sourcingCandidateEvidence.update({where:{id:x.ev},data:{qualified:false}});
+  // Old cached-looking product labels are not attributable supplier evidence,
+  // even if the exact buyer wording and a verified contact happen to match.
+  const kept=await db.sourcingCandidateEvidence.findFirstOrThrow({where:{id:x.ev}});
+  const sourceLine=await db.enquiryItem.findFirstOrThrow({where:{id:x.l},select:{description:true}});
+  await db.sourcingCandidateEvidence.update({where:{id:x.ev},data:{evidenceJson:JSON.stringify({
+    ...JSON.parse(kept.evidenceJson),capabilityText:"Stock product "+sourceLine.description,
+  })}});
+  expect((await runRecordedOptionsDispatch(x.e)).captured).toBe(0);
+  expect(await db.outboundMessage.count({where:{kind:OPTIONS_REHEARSAL_KIND}})).toBe(0);
+  await db.sourcingCandidateEvidence.update({where:{id:x.ev},data:{evidenceJson:kept.evidenceJson}});
   configureRecordingTransport({mode:"uncertain"});
   await Promise.all([runRecordedOptionsDispatch(x.e),runRecordedOptionsDispatch(x.e)]);
   expect(getRecordedTransportMessages()).toHaveLength(1);

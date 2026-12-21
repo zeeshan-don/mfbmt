@@ -1,5 +1,6 @@
 import { isStockStale } from "../inventory/matching";
 import { normalizeOutreachEmail } from "./outreachShortlist";
+import { compareExplicitOptionWording } from "./optionFastenerWording";
 
 export type OptionsStock = { inventoryStatus:string; quantityFromStock:number; quantityToSource:number|null;
   matchedProductId:string|null; stockMatchStatus:string|null; checkedAt:Date|null; stale:boolean };
@@ -36,12 +37,13 @@ export function optionCapabilityMatches(description:string, capabilityText:strin
 }
 
 /** A cited manufacturer or distributor name is not a sales statement. Require
- * a supplier-side offer/catalogue context as well as the exact buyer wording
- * (allowed typography only). This still cannot establish current price,
+ * a supplier-side offer/catalogue context plus either literal buyer wording
+ * or a closed, explicitly stated same-row metric bolt match. This cannot establish current price,
  * availability, exact interchangeability, or an authorized recipient. */
 export function optionSellerCapability(description:string, capabilityText:string):boolean {
- return optionCapabilityMatches(description,capabilityText) &&
-  /\b(?:we (?:supply|manufacture|distribute|sell|stock)|our (?:current )?(?:products|catalogue|catalog|range)|add to (?:cart|basket)|(?:request|get) (?:a )?quote)\b/i.test(capabilityText);
+ if(!description||description.length>240||!capabilityText||capabilityText.length>12000||
+    !/\b(?:we (?:supply|manufacture|distribute|sell|stock)|our (?:current )?(?:products|catalogue|catalog|range)|add to (?:cart|basket)|(?:request|get) (?:a )?quote)\b/i.test(capabilityText))return false;
+ return compareExplicitOptionWording(description,capabilityText)??optionCapabilityMatches(description,capabilityText);
 }
 
 /** A domain suppression applies to its subdomains; a single excluded

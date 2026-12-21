@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { hasNonbindingBodyTerms } from "./sourceOptionsTerms";
 
-import { optionStockBasis, optionCapabilityMatches } from "./optionSourcingBasis";
+import { optionStockBasis, optionSellerCapability } from "./optionSourcingBasis";
 import { parseJson } from "../json";
 import { sourceBackedOptions, type RequestedOptions } from "../workflow/sourceBackedOptions";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
@@ -78,7 +78,7 @@ export function prepareSourceOptions(brief:RequestedOptions, state:OptionState):
    !hasOfficialOutreachContact({supplierWebsite:s.website,supplierDomain:s.domain,email:to,capabilityUrl:o.sourceUrl,contact:o.contactProvenance})||
    !exactOfficialObservation({...o,contact:o.contactProvenance,email:to},source.now)||supplierSourcePurpose(o.sourceUrl,o.capabilityText)!=="OTHER"||
    !/\/(?:products?|catalog(?:ue)?s?|stock)(?:\/|$)/i.test(new URL(o.sourceUrl).pathname)||
-   !optionCapabilityMatches(brief.description,o.capabilityText))return null;
+   !optionSellerCapability(brief.description,o.capabilityText))return null;
  if(state.priorContacts.length>=contactLimit||state.priorContacts.some(c=>c.supplierId===s.id||normalizeOutreachEmail(c.email)===to))return null;
  const sourceLineKey=digest([tenant,brief.sourceMessageId,brief.sourceKey]);
  const op=digest(["OPTIONS_ONLY",sourceLineKey,s.id]),correlation=op.slice(0,32);
