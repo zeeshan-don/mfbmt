@@ -43,6 +43,8 @@ export type PacketItem = ItemDraft & {
   technicalEvidence: FieldProvenance[];
   technicalCandidates: ClauseCandidate[];
   procurementIssues: string[];
+  /** Literal body evidence only. Never used as an exact stock or RFQ match. */
+  authoredFastenerWording?: AuthoredFastenerWording;
 };
 
 const specification = /technical specification|engineering standard|piping and pipeline valves|scope of this specification|manufacturer(?:'s)? catalog(?:ue)?|installation requirements|inspection and testing/i;
@@ -386,12 +388,54 @@ function verifiedBodyHexBolt(row: SourceRow) {
   return { noun, standard };
 }
 
+export type AuthoredFastenerWording = {
+  scope: "AUTHORED_BODY_DESCRIPTION_ONLY";
+  sourceDocumentId: string;
+  rowRef: string;
+  statedKind: "SELF_LOCKING_NUT" | "TAPPING_BOLT" | "NUT_BOLT_PAIR";
+  statedPhrase: string;
+  canonicalFamily: "LOCK_NUT" | null;
+  materialLiteral: string | null;
+  threadCoverageLiteral: string | null;
+};
+
+/** Descriptive observations from the proved description cell only.
+ * A pair is not a stock SKU, a tapping bolt is not a hex bolt, and naming a
+ * lock nut doesn't name its locking mechanism or all of its specifications. */
+function authoredFastenerWording(row: SourceRow, rowRef: string): AuthoredFastenerWording | null {
+  if(row.issues.length || row.quantity==null || row.quantity<=0 || !row.unit || row.description.length>240) return null;
+  const description=row.description.trim();
+  if(/\b(?:not|except|excluding|instead|alternatives?|either|or|equivalent|without|suitable for|for use with|refer to|substitut\w*)\b|[<>@\r\n]/i.test(description)) return null;
+  const lead=/^(SS|MS)\s+/i.exec(description);
+  const product=description.slice(lead?.[0].length??0);
+  const candidates: [AuthoredFastenerWording["statedKind"],RegExp][]=[
+    ["SELF_LOCKING_NUT",/^self[ -]+locking\s+nuts?\b/i],
+    ["TAPPING_BOLT",/^tapping\s+bolts?\b/i],
+    ["NUT_BOLT_PAIR",/^(?:nuts?\s*(?:&|\+|and\b)\s*bolts?|bolts?\s*(?:&|\+|and\b)\s*nuts?)\b/i],
+  ];
+  for(const [statedKind,pattern] of candidates){
+    const noun=pattern.exec(product)?.[0];
+    if(!noun)continue;
+    const rest=product.slice(noun.length);
+    if(/\b(?:bolts?|nuts?|washers?|studs?|rods?|screws?|anchors?)\b|[&+]/i.test(rest))return null;
+    const written=[...rest.matchAll(/\bfull(?:y)?[ -]+thread(?:ed)?\b/gi)];
+    const threadCoverageLiteral=statedKind==="TAPPING_BOLT"&&written.length===1&&
+      !/\b(?:half|partial(?:ly)?|part)[ -]+thread(?:ed)?\b/i.test(rest)?written[0][0]:null;
+    return {scope:"AUTHORED_BODY_DESCRIPTION_ONLY",sourceDocumentId:row.sourceDocumentId,rowRef,
+      statedKind,statedPhrase:noun,canonicalFamily:statedKind==="SELF_LOCKING_NUT"?"LOCK_NUT":null,
+      materialLiteral:lead?.[1]??null,threadCoverageLiteral};
+  }
+  return null;
+}
+
 function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: Set<string>, clauses: ClauseCandidate[],
   verifiedAuthoredBodyDocumentId?: string): PacketItem {
   const description = row.description.trim() ? row.description : `Unspecified product (row ${row.rowNumber})`;
   const sourceRef = [row.filename, row.sheet ? `sheet "${row.sheet}"` : null, row.page ? `page ${row.page}` : null,
     row.tableId ? `table ${row.tableId.split(":").at(-1)}` : null, `row ${row.rowNumber}`].filter(Boolean).join(" ");
   const category = demandCategory(description);
+  const authoredWording = verifiedAuthoredBodyDocumentId === row.sourceDocumentId && row.filename === "Email body"
+    ? authoredFastenerWording(row,sourceRef) : null;
   const bodyHexBolt = verifiedAuthoredBodyDocumentId === row.sourceDocumentId && row.filename === "Email body"
     ? verifiedBodyHexBolt(row) : null;
   const material = valueOf(row, "material") ?? description.match(/\b(?:A351\s+(?:CF8M|CF3M|CF8|CF3)|(?:SS\s*)?(?:316L|304L)|A216\s+WCB)\b/i)?.[0];
@@ -491,6 +535,7 @@ function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: S
   return {
     ...normalized, description, sourceEvidence: normalized.sourceEvidence ? { ...normalized.sourceEvidence, originalDescription: row.description } : undefined, category: category ?? normalized.category, sourceKey: row.key,
     procurementEvidence: row, technicalEvidence: linked,
+    ...(authoredWording ? { authoredFastenerWording:authoredWording } : {}),
     technicalCandidates: rankTechnicalClauses(description, category, clauses),
     procurementIssues: [...new Set(procurementIssues)],
     ...(review.length ? { rowReview: {
