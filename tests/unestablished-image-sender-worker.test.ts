@@ -43,9 +43,10 @@ it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time imag
  const priced={name:"offered.png",bytes:await makeTable(expectedTables["new-local-png"],"png",true),status:200};
  const samples=[
   {id:"new-local-png",from:"raster-png@image-fixture.invalid",body:guide,files:[tbl],change:null,ocr:false},
-  {id:"new-local-jpeg",from:"raster-jpeg@image-fixture.invalid",body:guide,files:[jpg],change:null,ocr:false},
+  {id:"new-local-jpeg",from:"raster-jpeg@image-fixture.invalid",body:"Kindly quote the attached table.",files:[jpg],change:null,ocr:true},
   {id:"new-priced",from:"raster-price@image-fixture.invalid",body:guide,files:[priced],change:null,ocr:false},
   {id:"new-mixed",from:"raster-mixed@image-fixture.invalid",body:guide,files:[tbl,priced],change:null,ocr:false},
+  {id:"transport-auth-failure",from:"auth-mismatch@image-fixture.invalid",body:guide,files:[tbl],change:null,ocr:false},
   {id:"first-visual",from:first,body:guide,files:[file],change:null,ocr:false},
   {id:"first-ocr",from:"local-ocr@image-fixture.invalid",body:guide,files:[file],change:null,ocr:true},
   {id:"unknown-complete-order",from:"complete@image-fixture.invalid",body:closed,files:[file],change:null,ocr:true},
@@ -83,7 +84,8 @@ it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time imag
   }
   return Response.json({id,threadId:"thread-"+id,internalDate:String(now+n*1000),labelIds:["INBOX"],payload:{mimeType:"multipart/mixed",
    headers:[{name:"From",value:c.from},{name:"To",value:sales},{name:"Subject",value:"Request for quotation"},
-     {name:"Message-ID",value:"<"+id+"@image-fixture.invalid>"}],
+     {name:"Message-ID",value:"<"+id+"@image-fixture.invalid>"},
+     ...(c.id==="transport-auth-failure"?[{name:"Authentication-Results",value:"fixture.invalid; dmarc=pass"},{name:"Authentication-Results",value:"fixture.invalid; dkim=fail"}]:[])],
    parts:[{mimeType:"text/plain",body:{size:Buffer.byteLength(c.body),data:Buffer.from(c.body).toString("base64url")}},
      ...c.files.map((f,i)=>({mimeType:f.name.endsWith(".jpeg")?"image/jpeg":"image/png",filename:f.name,body:{attachmentId:String(i),size:f.bytes.length}}))]}});
  });
@@ -103,7 +105,10 @@ it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time imag
   const queue=async(id:string)=>(await getOwnerWorkQueue({limit:100})).items.filter(x=>x.dealKey.includes(id)).map(x=>x.kind);
   let savedId="",savedMessage="";
   for(const [i,c] of samples.entries()){
-   n=i+1;env.OCR_PROVIDER=c.ocr?"auto":"none";env.OCR_LANG_PATH=training;env.OCR_LANGUAGES="eng";
+   n=i+1;env.OCR_PROVIDER=c.ocr?"auto":"none";env.OCR_LANG_PATH=training;
+   // JPEG case uses the shipped language data, not an extra experimental flag.
+   if(c.id==="new-local-jpeg"){delete process.env.ARGUS_LOCAL_TABLE_OCR_DATA;env.OCR_LANG_PATH="";}
+   else process.env.ARGUS_LOCAL_TABLE_OCR_DATA=path.join(training,"eng.traineddata");env.OCR_LANGUAGES="eng";
    // Deliberately configure model and opt-in for unknown text. No real API may be attempted.
    const fakeProvider=c.from!==known && c.from!==nonBuyer && c.id!=="text-only-unknown";
    env.AI_PROVIDER=fakeProvider?"openai":"none";env.AI_API_KEY=fakeProvider?"synthetic-token-never-used":"";env.AI_FOR_UNKNOWN_SENDERS="true";
@@ -157,6 +162,10 @@ it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time imag
    else if(c.id==="text-only-unknown"){expect(final.classification).toBe("RFQ");expect(row.attachments).toEqual([]);expect(passive).toBe(false);}
    else {
     expect(row.items).toEqual([]);expect(passive).toBe(false);
+    if(c.id==="transport-auth-failure"){
+     expect(row.reviewReason).toContain("authentication failure");expect(JSON.parse(final.rawMeta??"{}").emailHeaders["Authentication-Results"]).toBe("dkim=fail");
+     expect(JSON.parse(row.extractedJson!).firstContactProducts).toBeNull();
+    }
     if(c.id!=="unknown-complete-order")expect(jobs).toContain("ENQUIRY_REVIEW");
     if(c.id==="transport-unavailable")expect(JSON.parse(final.rawMeta??"{}").attachmentFetchIncomplete).toBe(true);
    }

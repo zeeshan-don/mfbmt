@@ -1,3 +1,4 @@
+import { recordedAuthenticationFailure } from "../intake/reported-email-auth";
 import { verifiedMailboxReceiptTime } from "./verified-receipt-time";
 import { env } from "../env";
 import { ingestInboundMessage, isSenderExcluded } from "../workflow/enquiry";
@@ -685,7 +686,7 @@ async function gmailMessage(
     await isSoleBlankInlineLogo(acc.plain,acc.html,{
       ...accepted[0],inlineContentId:onlyInline.inlineContentId,explicitInline:onlyInline.explicitInline,
     });
-  const gmailHeaders: Record<string, string> = {};
+  const gmailHeaders: Record<string, string> = recordedAuthenticationFailure(payload.headers);
   for (const name of ["List-Unsubscribe", "List-Unsubscribe-Post", "Auto-Submitted", "Precedence", "X-Mailer", "X-Campaign", "X-Mailgun-Sid"]) {
     const value = header(payload, name);
     if (value) gmailHeaders[name] = value;
@@ -1136,7 +1137,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     };
   }
 
-  const graphHeaders: Record<string, string> = {};
+  const graphHeaders: Record<string, string> = recordedAuthenticationFailure(message.internetMessageHeaders);
   for (const h of message.internetMessageHeaders ?? []) {
     if (!h.name) continue;
     const lower = h.name.toLowerCase();

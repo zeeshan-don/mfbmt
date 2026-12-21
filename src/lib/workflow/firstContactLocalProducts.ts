@@ -6,7 +6,7 @@ import { availableQuantity,isStockStale } from "../inventory/matching";
 import { readOrderedVisualCells } from "../intake/visualTableEvidence";
 import { readDemandTable } from "../intake/procurementTable";
 import { readIntactLocalRaster } from "./retainedTableObservation";
-import type { proveUnknownImageHold } from "./unknownSenderImageHold";
+import { explicitSingleRasterRequest, type proveUnknownImageHold } from "./unknownSenderImageHold";
 import {parseJson} from "../json";
 import {stockTextDisagrees} from "./orderedPngTable";
 
@@ -20,16 +20,16 @@ export type FirstContactProducts={kind:"FIRST_CONTACT_LOCAL_TABLE";version:1;sou
 export const localProductsDetail="Argus read the product table locally and checked your catalogue. These are source readings, not approved order lines. No external service, stock reservation or supplier outreach was used.";
 // The message, independently of its attachment, must assign the single image to the current request.
 // Do not silently discard a count or instructions in the body or infer demand from an issued quote.
-const exclusiveRequest=(body:string)=>/^(?:(?:hi|hello|dear)(?: (?:team|sir|sales team|madam|all))?[.! ,]*\s+)?(?:please|kindly)\s+(?:quote(?:\s+us)?|(?:send|provide)(?: us)? (?:a|your) quot(?:ation|e) for)\s+(?:the )?(?:attached (?:table|list|photo|image|items)|items (?:shown |listed )?in the attached (?:table|image|photo))[.! ]*$/i.test(body.trim());
+
 
 export async function readFirstContactLocalProducts(input:{anchor:Anchor;authored:string;files:readonly Stored[];
  text:string;readOriginal:Parameters<typeof readIntactLocalRaster>[1]}):Promise<FirstContactProducts|null>{
  const {anchor}=input;
- if(!exclusiveRequest(input.authored)||input.files.length!==1||anchor.files.length!==1)return null;
+ if(!explicitSingleRasterRequest(input.authored)||input.files.length!==1||anchor.files.length!==1)return null;
  const f=input.files[0],ref=anchor.files[0];
  if(f.id!==ref.id||f.enquiryId!==anchor.enquiryId||f.messageId!==anchor.messageId||f.sha256!==ref.sha256||f.sizeBytes!==ref.sizeBytes)return null;
  const language=process.env.ARGUS_LOCAL_TABLE_OCR_DATA ||
-   (env.OCR_PROVIDER!=="none"&&env.OCR_LANG_PATH&&path.isAbsolute(env.OCR_LANG_PATH)?path.join(env.OCR_LANG_PATH,"eng.traineddata"):undefined);
+   (env.OCR_PROVIDER!=="none"?path.join(env.OCR_LANG_PATH&&path.isAbsolute(env.OCR_LANG_PATH)?env.OCR_LANG_PATH:process.cwd(),"eng.traineddata"):undefined);
  const doc=await readIntactLocalRaster(f,input.readOriginal,ref.format,language);
  if(!doc||doc.receipt.width!==ref.width||doc.receipt.height!==ref.height)return null;
  const seen=readOrderedVisualCells(doc.passes,null,ref.width,ref.height);

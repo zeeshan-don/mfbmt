@@ -37,7 +37,8 @@ export function currentUnknownImageSender(m:Source):string|null {
  return address;
 }
 
-const currentQuote=(body:string)=>currentImageQuoteWithoutProductRows(body) ||
+export const explicitSingleRasterRequest=(body:string)=>/^(?:(?:hi|hello|dear)(?: (?:team|sir|sales team|madam|all))?[.! ,]*\s+)?(?:please|kindly)\s+(?:quote(?:\s+us)?|(?:send|provide)(?: us)? (?:a|your) quot(?:ation|e) for)\s+(?:the )?(?:attached (?:table|list|photo|image|items)|items (?:shown |listed )?in the attached (?:table|image|photo))[.! ]*$/i.test(body.trim());
+const currentQuote=(body:string)=>explicitSingleRasterRequest(body)||currentImageQuoteWithoutProductRows(body) ||
  /^(?:(?:dear|hi) (?:team|sir|all)[.,!]?\s*\n\s*)?(?:please|kindly)\s+(?:quote|send (?:your |a )?quotation for|provide (?:a |your )?quote for)\s+(?:the )?(?:attached (?:image|photo|picture|item|list)s?|items? (?:in the image|shown in the image))[.!]?\s*$/i.test(body.trim());
 
 export function proveUnknownImageHold(input:{enquiryId:string;contactId:string|null;source:Source;authoredBody:string;files:Packet["attachments"];readings:Packet["readings"]}):Hold|null {
