@@ -1264,13 +1264,19 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     const { ingestUnattendedSupplierReply } = await import("../unattended/replies");
     const routed = await ingestUnattendedSupplierReply(input);
     if (routed) {
-      if (routed.enquiryId && !routed.duplicate) {
-        await enqueueJob({
-          type: JOB_TYPES.SOURCING_ENQUIRY,
-          payload: { enquiryId: routed.enquiryId },
-          idempotencyKey: `sourcing-reply:${input.provider}:${input.externalMessageId}`,
-          maxAttempts: 3,
-        }).catch(() => undefined);
+      if (routed.enquiryId) {
+        // The reply may have committed before the queue insert. Verify/create the
+        // same durable job on re-delivery; never replay extraction or dispatch.
+        try {
+          await enqueueJob({
+            type: JOB_TYPES.SOURCING_ENQUIRY,
+            payload: { enquiryId: routed.enquiryId },
+            idempotencyKey: `sourcing-reply:${input.provider}:${input.externalMessageId}`,
+            maxAttempts: 3,
+          });
+        } catch {
+          return { ...routed, enqueueFailed: true };
+        }
       }
       return routed as SupplierReplyResult;
     }

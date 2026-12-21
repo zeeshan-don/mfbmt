@@ -1,4 +1,5 @@
-import { expect } from "vitest";
+import { expect,vi } from "vitest";
+import * as jobs from "../../src/lib/workflow/jobs";
 import { db } from "../../src/lib/db";
 import { runUnattendedForEnquiry } from "../../src/lib/unattended/orchestrator";
 import { runNextJob } from "../../src/lib/workflow/process";
@@ -7,6 +8,7 @@ import { lineBlock } from "../fixtures/argus-unattended";
 
 export async function exerciseNativeQuoteScope(input: {
   id: string; lineId: string; org: string; vendor: string; description: string; subject: string; thread: string; parent: string;
+  repoll: ()=>Promise<unknown>;
   mail: (message:{id:string;from:string;subject:string;thread:string;parent:string;body:string})=>Promise<unknown>;
 }) {
   const {id,lineId,org,vendor,description}=input;
@@ -16,9 +18,24 @@ export async function exerciseNativeQuoteScope(input: {
   const history="\n\nOn Mon, Nov 2, 2026, <archived@vendor.test> wrote:\n> "+(header+row(3,1.01,3)).replaceAll("\n","\n> ");
   const submit=async(tag:string,from:string,body:string)=>{
     const msg={id:"mixed-reply-"+tag,from,subject:input.subject,thread:input.thread,parent:input.parent,body};
-    await input.mail(msg);
     const externalId="<"+msg.id+"@mixed.example>";
     const key="sourcing-reply:GMAIL:"+externalId;
+    if(tag==="current-exact"){
+      const enqueue=jobs.enqueueJob;
+      let interrupted=false;
+      const spy=vi.spyOn(jobs,"enqueueJob").mockImplementation(async(args,client)=>{
+        if(!interrupted&&args.idempotencyKey===key){interrupted=true;throw Error("synthetic transient queue failure");}
+        return enqueue(args,client);
+      });
+      try{
+        const failed=await input.mail(msg);
+        expect(interrupted).toBe(true);expect(failed).toMatchObject({ok:false});
+        expect(await db.backgroundJob.count({where:{idempotencyKey:key}})).toBe(0);
+        expect(await db.sourcingOfferVersion.count({where:{enquiryId:id,status:"VALID",eligible:true}})).toBe(1);
+        expect(await db.customerQuotation.count({where:{enquiryId:id}})).toBe(0);
+      }finally{spy.mockRestore();}
+      await input.repoll();
+    } else await input.mail(msg);
     const queued=await db.backgroundJob.findFirstOrThrow({where:{idempotencyKey:key,type:"SOURCING_ENQUIRY"}});
     expect(queued.status).toBe("QUEUED");
     for(let i=0;i<10;i++){

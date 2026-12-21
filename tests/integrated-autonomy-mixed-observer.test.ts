@@ -112,7 +112,7 @@ it("observes four real mail-worker outcomes without treating an empty review que
     const plan=await buildPlanPayload(e.id);const sends=getRecordedTransportMessages();
     const replyOriginal=sends.find(m=>m.kind==="RFQ_INITIAL"&&m.mailboxRole==="PROCUREMENT"&&m.providerMessageId&&m.to===supplierAddress);
     const replyRuns:unknown[]=[];
-    if(scopeRun){const thread=await db.supplierThread.findFirstOrThrow({where:{enquiryId:e.id,supplierId:supplier.id}});expect(replyOriginal?.providerMessageId).toBeTruthy();await exerciseNativeQuoteScope({id:e.id,lineId:lines[0].id,org,vendor:supplierAddress,description:sourceSchedule[3][0],subject:"Re: RFQ [ARGUS-RFQ:"+thread.correlationToken+"]",thread:replyOriginal!.providerThreadId??"scope-thread",parent:replyOriginal!.providerMessageId!,mail:async(m)=>{incomingReplies.push(m);return syncEmailIntake({trigger:"poll"});}});}
+    if(scopeRun){const thread=await db.supplierThread.findFirstOrThrow({where:{enquiryId:e.id,supplierId:supplier.id}});expect(replyOriginal?.providerMessageId).toBeTruthy();await exerciseNativeQuoteScope({id:e.id,lineId:lines[0].id,org,vendor:supplierAddress,description:sourceSchedule[3][0],subject:"Re: RFQ [ARGUS-RFQ:"+thread.correlationToken+"]",thread:replyOriginal!.providerThreadId??"scope-thread",parent:replyOriginal!.providerMessageId!,repoll:()=>syncEmailIntake({trigger:"poll"}),mail:async(m)=>{incomingReplies.push(m);return syncEmailIntake({trigger:"poll"});}});}
     if(replyOriginal&&!scopeRun){
       const thread=await db.supplierThread.findFirst({where:{enquiryId:e.id,supplierId:supplier.id}});
       if(thread){
