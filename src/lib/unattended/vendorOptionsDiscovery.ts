@@ -97,7 +97,12 @@ function accepted(p:Proof,b:RequestedOptions,v:Vendor,email:string,buyer:string,
     !hasOfficialOutreachContact({supplierWebsite:v.website,supplierDomain:v.domain,email,capabilityUrl:p.sourceUrl,contact:p.contactProvenance}))return null;
   return exactOfficialObservation({sourceUrl:p.sourceUrl,observedProductAt:p.observedProductAt,capabilityText:p.capabilityText,email,contact:p.contactProvenance},now);
 }
-type Input=Scope&{source:{brief:RequestedOptions;buyerAddress:string;briefs:Map<string,RequestedOptions>};inventory:Inventory};
+export function optionProviderFailureKind(message:unknown){
+  const m=String(message instanceof Error?message.message:message??"").slice(0,1000);
+  if(/\b(?:401|403|denied|unauthori[sz]ed|forbidden|credential|budget|payment|quota exceeded|insufficient credit|unsupported|not configured)\b/i.test(m))return "PROVIDER_DENIED_OR_UNAVAILABLE";
+  return /\b(?:429|502|503|504|ECONNRESET|ETIMEDOUT|EAI_AGAIN|temporar(?:y|ily)|timeout|timed out|provider outage|rate limited)\b/i.test(m)?"TRANSIENT_PROVIDER_FAILURE":"PROVIDER_FAILED";
+}
+type Input=Scope&{retry?:boolean;source:{brief:RequestedOptions;buyerAddress:string;briefs:Map<string,RequestedOptions>};inventory:Inventory};
 async function basis(c:Client,i:Input){
  const r=i.inventory;return resolveOptionInventory(c,{organizationId:i.organizationId,buyerAddress:i.source.buyerAddress,brief:i.source.brief,briefs:i.source.briefs.values(),policy:i.policy,now:i.now,stored:{...r,stale:r.stockIsStale,checkedAt:r.inventoryCheckedAt}});
 }
@@ -138,9 +143,12 @@ export async function collectSourceOptionsObservations(input:Input):Promise<Opti
   const search=(phrase:string)=>webSearchAdapter.search([phrase],{request:{description:brief.description,quantity:brief.quantity,unit:brief.unit},fetchPages:true,providerStrategy:"FALLBACK",searchCacheTtlDays:1});
   try {lookup=await search(brief.description+" supplier product catalogue");
     // Do not repeat on rate limit/outage; use one alternative wording only when explicitly budgeted and no listing came back.
-    if(limit>=2&&lookup.status==="OK"&&lookup.candidates.length===0)lookup=await search(brief.description+" manufacturer distributor contact");
-  }catch{return result(0,"PROVIDER_FAILED");}
-  if(!["OK","PARTIAL"].includes(lookup.status))return result(0,lookup.status);
+    if(!input.retry&&limit>=(cfg.maxOptionSearchRetries===1?3:2)&&lookup.status==="OK"&&lookup.candidates.length===0)lookup=await search(brief.description+" manufacturer distributor contact");
+  }catch(error){return result(0,optionProviderFailureKind(error));}
+  if(!["OK","PARTIAL"].includes(lookup.status)){
+    const detail=optionProviderFailureKind(lookup.queries.map(q=>q.error??"").join("; "));
+    return result(0,detail==="PROVIDER_DENIED_OR_UNAVAILABLE"?detail:lookup.status==="FAILED"?detail:lookup.status);
+  }
   const candidates=lookup.candidates.slice(0,20).flatMap(c=>{
     const listing=c.evidence?.firstPartyListing,link=verifiedPageKey(c.sourceUrl);
     if(c.isDemo||!object(listing)||!link||link!==verifiedPageKey(listing.sourceUrl)||typeof listing.text!=="string"||

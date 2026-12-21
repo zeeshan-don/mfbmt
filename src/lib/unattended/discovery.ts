@@ -21,6 +21,7 @@ import { isRequestedOptionsCandidate } from "../workflow/sourceBackedOptions";
 import { collectSourceOptionsObservations, optionsDiscoveryAllowed, readSourceOptionForDiscovery } from "./vendorOptionsDiscovery";
 import { findBuyerWordingResearch } from "./buyerWordingResearch";
 import { requisitionGasketDiscoveryHeld, requisitionGasketHandoffHold } from "../intake/requisitionGasketHold";
+import { enqueueOptionRecovery,optionRecoveryKey,optionRecoveryToken } from "./optionDiscoveryRecovery";
 import { inventoryCoverage } from "../inventory/coverage";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
 import { matchProduct } from "../inventory/matching";
@@ -1295,8 +1296,15 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       const reason=optionObservations ? "First-party supplier capability and contact collected for options only; stock and exact matches are unconfirmed."
         : shortlist.length ? "Workspace supplier history is available; current capability and contact still need verification. No RFQ is queued."
         : "No current first-party supplier option was verified. Stock and product match remain unconfirmed.";
-      await db.sourcingDiscoveryLine.update({where:{enquiryId_enquiryItemId:{enquiryId,enquiryItemId:item.id}},
-        data:{status:"SKIPPED",resultJson:stringifyJson({action:"OPTIONS_DISCOVERY",reason,qualified:[],optionObservations,shortlist,providerOutcome,inventoryStatus:optionStock?.inventoryStatus??"UNCHECKED",stockQty:optionStock?.matchedProductId?optionStock.quantityFromStock:null,toSource:optionStock?.matchedProductId?optionStock.quantityToSource:null}),completedAt:now}});
+      const outcome={action:"OPTIONS_DISCOVERY",reason,qualified:[],optionObservations,shortlist,providerOutcome,inventoryStatus:optionStock?.inventoryStatus??"UNCHECKED",stockQty:optionStock?.matchedProductId?optionStock.quantityFromStock:null,toSource:optionStock?.matchedProductId?optionStock.quantityToSource:null};
+      const key={enquiryId_enquiryItemId:{enquiryId,enquiryItemId:item.id}};
+      const token=optionRecoveryToken(enquiry.organizationId,enquiryId,optionSource.brief,normalizedPolicy,providerOutcome);
+      if(token)await db.$transaction(async tx=>{
+        const job=await enqueueOptionRecovery(tx,enquiry.organizationId,token,now);
+        const current=job.created?null:await tx.backgroundJob.findFirst({where:{id:job.id,organizationId:enquiry.organizationId},select:{status:true}});
+        const scheduled=job.created||["PENDING","QUEUED","PROCESSING","RETRYING"].includes(current?.status??"");
+        await tx.sourcingDiscoveryLine.update({where:key,data:{status:"SKIPPED",resultJson:stringifyJson({...outcome,retryKey:optionRecoveryKey(enquiry.organizationId,token),retryDisposition:scheduled?"SCHEDULED":"RETRY_EXHAUSTED"}),completedAt:now}});
+      });else await db.sourcingDiscoveryLine.update({where:key,data:{status:"SKIPPED",resultJson:stringifyJson(outcome),completedAt:now}});
       results.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,action:"OPTIONS_DISCOVERY",reason,
         qualified:[],evidenceCount:optionObservations});
       continue;

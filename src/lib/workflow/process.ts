@@ -326,6 +326,10 @@ export async function processJob(jobId: string, workerId: string): Promise<{ ok:
       const result = await orchestrateProcurementReview(payload.enquiryId);
       return { ok: true, message: `Procurement review: ${result.status}, ${result.comparisons ?? 0} comparison(s)` };
     }
+    case JOB_TYPES.RETRY_OPTION_DISCOVERY: {
+      const {retryOptionDiscovery}=await import("../unattended/optionDiscoveryRecovery");
+      return {ok:true,message:await retryOptionDiscovery(job.organizationId,job.idempotencyKey,payload)};
+    }
     case JOB_TYPES.SOURCING_ENQUIRY: {
       if (!payload.enquiryId) throw new InvalidJobPayloadError("Missing enquiryId");
       const { runUnattendedForEnquiry } = await import("../unattended/orchestrator");
