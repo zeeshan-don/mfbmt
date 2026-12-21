@@ -9,12 +9,12 @@ import {setSourcingClock} from "../src/lib/unattended/clock";
 import {ingestInboundMessage, processInboundMessage, extractEnquiryById} from "../src/lib/workflow/enquiry";
 import {runUnattendedForEnquiry} from "../src/lib/unattended/orchestrator";
 import {ingestSupplierReply} from "../src/lib/workflow/supplierReply";
-import {getRecordedTransportMessages,resetRecordedTransportMessages} from "../src/lib/unattended/transport";
+import {getRecordedTransportMessages,isRecordingTransport,resetRecordedTransportMessages} from "../src/lib/unattended/transport";
 import {assertIsolatedTestEnvironment} from "./acceptance/argus-flow";
 
 it("awards the timely two-line exact supplier from real replies after comparing delivered totals",async()=>{
   assertIsolatedTestEnvironment();
-  expect(process.env.NODE_ENV).toBe("test");expect(process.env.ARGUS_TRANSPORT).toBe("recording");
+  expect(process.env.NODE_ENV).toBe("test");expect(isRecordingTransport()).toBe(true);
   const calls:string[]=[];
   const fence=vi.spyOn(globalThis,"fetch").mockImplementation(async request=>{
     calls.push(new URL(typeof request==="string"||request instanceof URL?request:request.url).origin);
