@@ -52,7 +52,7 @@ Behaviour (`src/lib/email/outbound-guard.ts`):
 - `off` (or unset) — the guard is inert. **Production must stay `off`**; the app refuses to start in
   production with the guard enabled.
 
-Domain entries are supported (`@your-test-domain.tld`). Matching is on the full address suffix, so
+Domain entries are supported only for local test configurations, not hosted Preview. Matching is on the full address suffix, so
 `supplier@notyour-test-domain.tld` and `supplier@your-test-domain.tld.evil.com` are both denied.
 
 ## 4. Verify the guard before running the workflow
