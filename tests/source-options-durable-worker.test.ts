@@ -147,3 +147,37 @@ it("matches explicit returned proposal quantities and one safe negotiation on re
   expect(getRecordedTransportMessages()).toHaveLength(2);expect(fetch).not.toHaveBeenCalled();
  });
 });
+
+it("binds a genuine provider-dated recorded supplier CSV to its original bytes; unrelated and partly parsed files never become exact offers",async()=>{
+ const fetch=enable();
+ await fixture(async x=>{
+  await db.sourcingPolicy.update({where:{organizationId:x.tenant},data:{followUpEnabled:true,negotiationEnabled:true,maxNegotiationRounds:1}});
+  await runUnattendedForEnquiry(x.e);
+  const sent=await db.outboundMessage.findFirstOrThrow({where:{kind:OPTIONS_REHEARSAL_KIND,relatedId:x.e}});
+  const d=JSON.parse(sent.metadataJson).members[0].description;
+  const header="Line,Description,Quoted qty,Unit,Unit price,Currency,Available qty,MOQ,Deviations";
+  const request={provider:"MICROSOFT365" as const,from:x.from,subject:"Re: "+sent.subject,inReplyTo:sent.providerMessageId,mailboxRole:"PROCUREMENT",mailboxAddress:procurement,
+   body:"Dear Team, Please find attached our quotation. Thank you.",providerReceivedAt:new Date()};
+  const content=Buffer.from(header+"\r\n1,\""+d+"\",25,EA,2.79,AED,0,1,None","utf8");
+  const attachments=[{filename:"current-offer.csv",buffer:content}];
+  await expect(ingestSupplierReply({...request,attachments,from:"other@else.test",externalMessageId:"unknownfile"})).resolves.toMatchObject({status:"UNMATCHED"});
+  await expect(ingestSupplierReply({...request,attachments,providerReceivedAt:undefined,externalMessageId:"no-proof-file"})).resolves.toMatchObject({status:"UNMATCHED"});
+  expect(await db.supplierEmailReply.count()).toBe(0);
+  const r={...request,attachments,externalMessageId:"genuine-csv-id"};
+  await expect(ingestSupplierReply(r)).resolves.toMatchObject({status:"MATCHED"});await expect(ingestSupplierReply(r)).resolves.toMatchObject({duplicate:true});
+  const stored=await db.supplierEmailReply.findFirstOrThrow({where:{externalMessageId:r.externalMessageId},include:{attachments:true}});
+  const sha=createHash("sha256").update(content).digest("hex");
+  expect(stored.attachments).toHaveLength(1);expect(stored.attachments[0]).toMatchObject({sha256:sha,filename:"current-offer.csv",sizeBytes:content.length,organizationId:x.tenant,processingStatus:"COMPLETED"});
+  const {readAttachment}=await import("../src/lib/storage");expect(await readAttachment(stored.attachments[0].storagePath)).toEqual(content);
+  const proof=JSON.parse(stored.extractedJson!);expect(proof).toMatchObject({attachmentState:"COMPLETE",commerciallyUsable:false});
+  expect(proof.rows[0]).toMatchObject({lineId:x.l,quantityStatus:"NO_AVAILABILITY",unitPrice:2.79,currency:"AED",locator:{attachmentSha256:sha,row:2}});
+  const partial={...r,externalMessageId:"partial-csv-id",attachments:[{filename:"revised.csv",buffer:Buffer.concat([content,Buffer.from("\r\n99,Other,4,PCS,4.12,USD,99,1,None")])}]};
+  await ingestSupplierReply(partial);
+  const partialRow=await db.supplierEmailReply.findFirstOrThrow({where:{externalMessageId:partial.externalMessageId},include:{attachments:true}});
+  expect(partialRow.extractionStatus).toBe("FAILED");expect(JSON.parse(partialRow.extractedJson!)).toMatchObject({attachmentState:"PARTIAL",unboundRows:1});expect(partialRow.attachments[0].processingStatus).toBe("PARTIAL");
+  const quarantine={...r,attachmentFetchIncomplete:true,externalMessageId:"provider-failed-second-file"};
+  await ingestSupplierReply(quarantine);const unresolved=await db.supplierEmailReply.findFirstOrThrow({where:{externalMessageId:quarantine.externalMessageId}});
+  expect(JSON.parse(unresolved.extractedJson!)).toMatchObject({attachmentState:"UNRESOLVED",rows:[]});
+  expect(getRecordedTransportMessages()).toHaveLength(1);expect(await db.supplierQuote.count()).toBe(0);expect(fetch).not.toHaveBeenCalled();
+ });
+});

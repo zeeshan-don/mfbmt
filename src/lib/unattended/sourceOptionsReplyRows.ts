@@ -19,6 +19,9 @@ export async function readOptionReplyRows(plain:string,html:string|null|undefine
    rows.push(trimmed.split(sep).map(s=>s.trim()));
   }flush();
  }
+ return readOptionMatrices(matrices,members);
+}
+export function readOptionMatrices(matrices:readonly string[][][],members:readonly OptionMember[]){
  const proposals=[];let unbound=0;
  for(const [ti,matrix] of matrices.entries()){
   const [header,...rows]=matrix;

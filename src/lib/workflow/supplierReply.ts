@@ -927,6 +927,8 @@ export type SupplierReplyInput = {
   receivedAt?: Date;
   /** Native mailbox receipt time only; never sender date or a poll-time fallback. */
   providerReceivedAt?: Date;
+  /** Native fetch or upload validation omitted an attachment; not a complete offer. */
+  attachmentFetchIncomplete?: boolean;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
   /** Mailbox role that received this message while split mailboxes are enabled. */
   mailboxRole?: string | null;

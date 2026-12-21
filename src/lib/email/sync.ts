@@ -584,6 +584,7 @@ async function gmailMessage(
     bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
     receivedAt, providerReceivedAt,
     attachments: accepted,
+    attachmentFetchIncomplete: attachmentFailures.length > 0,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,
   } as any);
@@ -1027,6 +1028,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     bodyHtml: message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
     receivedAt, providerReceivedAt,
     attachments: accepted,
+    attachmentFetchIncomplete: attachmentFailures.length > 0,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,
   } as any);

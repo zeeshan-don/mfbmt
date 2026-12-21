@@ -1,5 +1,6 @@
 import { buildOptionsGroup, groupMeta, hashPacket, planOptionReservations, type OptionMetadata as Meta } from "./sourceOptionsGroup";
 import { readOptionReplyRows } from "./sourceOptionsReplyRows";
+import { readRecordedAttachmentOptions } from "./sourceOptionsAttachment";
 import { resolveOptionInventory } from "./optionInventory";
 import type { Prisma } from "@prisma/client";
 import { db } from "../db";
@@ -193,7 +194,7 @@ export async function runRecordedOptionsDispatch(enquiryId:string) {
 
 type Reply={providerReceivedAt?:Date;provider:string;externalMessageId:string;from:string;fromName?:string|null;subject?:string|null;
  inReplyTo?:string|null;references?:string|null;mailboxRole?:string|null;mailboxAddress?:string|null;
- internetMessageId?:string|null;providerThreadId?:string|null;body:string;bodyHtml?:string|null;receivedAt?:Date;attachments?:unknown[]};
+ internetMessageId?:string|null;providerThreadId?:string|null;body:string;bodyHtml?:string|null;receivedAt?:Date;attachmentFetchIncomplete?:boolean;attachments?:Array<{filename:string;buffer:Buffer}>};
 /** Claims only our separately marked reply lane before any exact RFQ
  * correlator sees it. Invalid matches stay unlinked, never become offers. */
 export async function ingestRecordedOptionReply(input:Reply,body:string):Promise<
@@ -210,9 +211,10 @@ export async function ingestRecordedOptionReply(input:Reply,body:string):Promise
  const meta=parseJson<Meta>(row?.metadataJson,{});
  const from=address(input.from),to=address(input.mailboxAddress);
  const hold={handled:true as const,status:"UNMATCHED" as const,reason:"This options-only response was not bound to a current test delivery."};
+ const hasFiles=Boolean(input.attachments?.length||input.attachmentFetchIncomplete);
  const native=input.providerReceivedAt;const received=native??input.receivedAt??new Date();const now=sourcingNow();
  if(!from||!to||!row||!row.sentAt||!meta.supplierId||!meta.correlation||(!meta.lineId&&!meta.members?.length)||meta.mode!=="OPTIONS_ONLY"||
-    row.recipient!==from||meta.from!==to||input.mailboxRole!=="PROCUREMENT"||input.attachments?.length||found.length!==1||
+    row.recipient!==from||meta.from!==to||input.mailboxRole!=="PROCUREMENT"||(hasFiles&&!native)||found.length!==1||
     found[0]!==meta.correlation||!Number.isFinite(received.valueOf())||received<row.sentAt||received>now||!body.trim()||body.length>10000||!input.externalMessageId?.trim())return hold;
  const [mailboxRow,blocked,supplier]=await Promise.all([
   db.mailboxConnection.findFirst({where:{organizationId,role:"PROCUREMENT"},select:{address:true,status:true,provider:true}}),
@@ -227,14 +229,16 @@ export async function ingestRecordedOptionReply(input:Reply,body:string):Promise
   select:{id:true,matchingStatus:true,inReplyTo:true,correlationJson:true,fromAddress:true}});
  if(old){if(old.fromAddress!==from||old.inReplyTo!==input.inReplyTo||parseJson<{outboundId?:string}>(old.correlationJson,{}).outboundId!==row.id)return hold;if(old.matchingStatus==="MATCHED")await advance();return {handled:true,duplicate:true,replyId:old.id,status:old.matchingStatus==="MATCHED"?"MATCHED":"UNMATCHED",reason:"Options response previously retained."};}
  try{
-  const proposals=await readOptionReplyRows(input.body,input.bodyHtml,meta.members??[]);
+  const doc=hasFiles?await readRecordedAttachmentOptions({organizationId,provider:input.provider,externalMessageId:input.externalMessageId,receivedAt:received,body:input.body,html:input.bodyHtml,members:meta.members??[],files:input.attachments??[],incomplete:input.attachmentFetchIncomplete===true}):null;
+  const proposals=doc?.proposals??await readOptionReplyRows(input.body,input.bodyHtml,meta.members??[]);
   const matched=proposals.rows.length>0;
   const reply=await db.supplierEmailReply.create({data:{organizationId,supplierId:meta.supplierId,provider:input.provider,
    externalMessageId:input.externalMessageId,providerThreadId:input.providerThreadId??null,internetMessageId:input.internetMessageId??null,
    inReplyTo:input.inReplyTo??null,referencesHeader:input.references??null,fromAddress:from,fromName:input.fromName??null,subject:input.subject??null,
    bodySummary:body.trim().slice(0,4000),receivedAt:received,processedAt:new Date(),
-   matchingStatus:matched?"MATCHED":"UNMATCHED",reviewStatus:"DISMISSED",extractionStatus:matched?"EXTRACTED":"NO_TERMS",extractedJson:matched?stringifyJson(proposals):null,mailboxRole:"PROCUREMENT",mailboxAddress:to,
-   correlationJson:stringifyJson({purpose:"OPTION_PROPOSAL_ONLY",outboundId:row.id,providerReceivedAt:native?.toISOString()??null,sourceFormat:"options-envelope-v1",receivedBodyDigest:hashPacket([input.body,input.bodyHtml??null]),lineId:meta.lineId,lines:proposals.rows.map(r=>r.lineId),enquiryId:row.relatedId,commerciallyUsable:false})},
+   matchingStatus:matched?"MATCHED":"UNMATCHED",reviewStatus:"DISMISSED",extractionStatus:doc&&doc.state!=="COMPLETE"?"FAILED":matched?"EXTRACTED":"NO_TERMS",extractedJson:matched||doc?stringifyJson({...proposals,...(doc?{attachmentState:doc.state,attachmentNote:doc.note}:{})}):null,
+   ...(doc?.files.length?{attachments:{create:doc.files.map(f=>({...f,organizationId}))}}:{}),mailboxRole:"PROCUREMENT",mailboxAddress:to,
+   correlationJson:stringifyJson({purpose:"OPTION_PROPOSAL_ONLY",outboundId:row.id,providerReceivedAt:native?.toISOString()??null,sourceFormat:doc?"options-tabular-attachment-v1":"options-envelope-v1",...(doc?{attachmentState:doc.state,attachmentNote:doc.note}:{}),receivedBodyDigest:hashPacket([input.body,input.bodyHtml??null]),lineId:meta.lineId,lines:proposals.rows.map(r=>r.lineId),enquiryId:row.relatedId,commerciallyUsable:false})},
    select:{id:true}});
   if(matched)await advance();
   return {handled:true,replyId:reply.id,status:matched?"MATCHED":"UNMATCHED",reason:"Supplier options retained as reference only."};
