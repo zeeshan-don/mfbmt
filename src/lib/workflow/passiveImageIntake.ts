@@ -1,5 +1,7 @@
 import { parseJson } from "../json";
 
+export const passiveCardReason = "Product card partially read";
+export const passiveCardDetail = "Argus retained the labelled specifications on the material card. The complete demand and its quantity are not established. No product, quotation or supplier outreach was created.";
 export const passiveImageReason = "Attachment not read yet";
 export const passiveImageDetail = "Argus has the original images but no image reading is available for this request. No products or quotation were created.";
 type Attachment = { id:string; messageId:string|null; sha256:string; sizeBytes:number; filename:string };
@@ -11,7 +13,7 @@ type Reading = {
   };
 };
 type Role = { sourceDocumentId:string; filename:string; role:string; decision:string; rationale:string };
-type Pending = { version:1; kind:"ATTACHMENT_NOT_READ"; enquiryId:string; messageId:string; attachments:{id:string; sha256:string}[] };
+type Pending = { version:1; kind:"ATTACHMENT_NOT_READ"|"ATTACHMENT_CARD_OBSERVED"; enquiryId:string; messageId:string; attachments:{id:string; sha256:string; processingStatus?:string; sizeBytes?:number; confidence?:unknown}[]; contactId?:string; sourceBodySha?:string };
 type RecordShape = { id:string; status:string; reviewReason?:string|null; extractedJson?:string|null };
 
 // Authored clause (not a forwarded subject or image name) must independently ask
@@ -90,19 +92,27 @@ export function passiveImageIntake(input:{
 }
 
 export function readPassiveImageIntake(record:RecordShape):Pending|null {
-  if(record.status!=="NEEDS_REVIEW" || record.reviewReason!==passiveImageReason) return null;
+  if(record.status!=="NEEDS_REVIEW" || (record.reviewReason!==passiveImageReason && record.reviewReason!==passiveCardReason)) return null;
   const p=parseJson<{argusImageIntakePending?:Pending}|null>(record.extractedJson,null)?.argusImageIntakePending;
-  if(!p || p.version!==1 || p.kind!=="ATTACHMENT_NOT_READ" || p.enquiryId!==record.id ||
+  if(!p || p.version!==1 || p.kind!==(record.reviewReason===passiveCardReason?"ATTACHMENT_CARD_OBSERVED":"ATTACHMENT_NOT_READ") || p.enquiryId!==record.id ||
      typeof p.messageId!=="string" || !p.messageId || !Array.isArray(p.attachments) || p.attachments.length<1 ||
      p.attachments.length>12 || !p.attachments.every(file=>file && typeof file.id==="string" && file.id &&
        typeof file.sha256==="string" && /^[a-f0-9]{64}$/.test(file.sha256)) ||
      new Set(p.attachments.map(file=>file.id)).size!==p.attachments.length ||
      new Set(p.attachments.map(file=>file.sha256)).size!==p.attachments.length) return null;
+  if(p.kind==="ATTACHMENT_CARD_OBSERVED") {
+    const card=parseJson<{argusCardEvidence?:{kind?:string;messageId?:string;enquiryId?:string;completeDemand?:boolean;quantityAssociated?:boolean;observations?:{attachmentId:string;sha256:string}[];unassignedAttachments?:{id:string;sha256:string}[]}}>(record.extractedJson,{}).argusCardEvidence;
+    if(!p.sourceBodySha || !/^[a-f0-9]{64}$/.test(p.sourceBodySha) || !p.contactId || !p.attachments.every(f=>Number.isSafeInteger(f.sizeBytes) && Number(f.sizeBytes)>0 && typeof f.confidence==="number" && f.confidence>=0 && f.confidence<=100) || card?.kind!=="UNASSIGNED_IMAGE_CARD_EVIDENCE" || card.messageId!==p.messageId || card.enquiryId!==p.enquiryId || card.completeDemand!==false || card.quantityAssociated!==false ||
+      !Array.isArray(card.observations) || card.observations.length!==1 || !Array.isArray(card.unassignedAttachments) || card.unassignedAttachments.length!==p.attachments.length-1) return null;
+    const read=card.observations[0];
+    if(!read || !p.attachments.some(f=>f.id===read.attachmentId && f.sha256===read.sha256 && ["PARTIAL","COMPLETED"].includes(f.processingStatus??"")) ||
+      !p.attachments.filter(f=>f.id!==read.attachmentId).every(f=>f.processingStatus==="NEEDS_REVIEW" && card.unassignedAttachments!.some(u=>u?.id===f.id && u.sha256===f.sha256))) return null;
+  }
   return p;
 }
 
 /** Existing product corrections invalidate the adjacent evidence state in
  * queries as soon as an active product row is present. */
 export function hasPassiveImageIntake(record:RecordShape, activeRows:number):boolean {
-  return activeRows===0 && readPassiveImageIntake(record)!==null;
+  return activeRows===0 && readPassiveImageIntake(record)?.kind==="ATTACHMENT_NOT_READ";
 }

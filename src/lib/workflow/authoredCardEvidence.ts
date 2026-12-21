@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { currentImageQuoteWithoutProductRows, type passiveImageIntake } from "./passiveImageIntake";
 
 type Source = Parameters<typeof passiveImageIntake>[0];
@@ -40,7 +41,7 @@ export function observeAuthoredCardPacket(input:Source){
  const bodyLines=input.body.split(/\r?\n/);
  const amounts=bodyLines.map((line,i)=>({line:i+1,text:line.trim(),m:/^\s*qty\s*:\s*([1-9]\d{0,7})\s+(nos|pcs|ea|sets?|kg)\s*\.?\s*$/i.exec(line)})).filter(e=>e.m);
  if(amounts.length>1)return null;
- const observations=[];
+ const observations: ({attachmentId:string;sha256:string} & NonNullable<ReturnType<typeof readMaterialCardObservation>>)[]=[];
  for(const file of input.attachments){
    if(!file.id || file.messageId!==input.messageId || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.sizeBytes)||file.sizeBytes<=0)return null;
    const readings=input.readings.filter(x=>x.attachmentId===file.id);
@@ -59,4 +60,27 @@ export function observeAuthoredCardPacket(input:Source){
    observations,unassignedAttachments:input.attachments.filter(f=>!observations.some(o=>o.attachmentId===f.id)).map(f=>({id:f.id,sha256:f.sha256})),
    authoredAmount:supplied?{scope:"BODY_ONLY" as const,line:supplied.line,quote:supplied.text,value:Number(supplied.m![1]),unit:supplied.m![2]}:null,
    quantityAssociated:false,completeDemand:false};
+}
+
+// A local card OCR can convert an unknown packet into *an observation*, not a
+// completed enquiry. Never turn an unrelated operational fault into this state.
+export function passivePartialCard(input:Source, card:ReturnType<typeof observeAuthoredCardPacket>,originalBody:string,contactId:string){
+ if(!contactId || !originalBody || !card || card.observations.length!==1 || input.roles.length!==input.attachments.length ||
+    input.issues.length!==input.attachments.length || new Set(input.issues).size!==input.issues.length)return null;
+ const cardId=card.observations[0].attachmentId;
+ const proven=[];
+ for(const file of input.attachments){
+   const rr=input.roles.filter(d=>d.sourceDocumentId===file.id);
+   const a=input.readings.find(r=>r.attachmentId===file.id)?.analysis as Reading|undefined;
+   if(rr.length!==1 || rr[0].filename!==file.filename || rr[0].role!=="UNKNOWN" || rr[0].decision!=="REVIEW" ||
+     rr[0].rationale!=="No sufficiently clear procurement schedule or technical-reference structure was found." ||
+     !input.issues.includes(file.filename+": "+rr[0].rationale) || !a || a.tables?.length || a.images?.length ||
+     a.metadata?.encrypted===true || !Number.isSafeInteger(a.metadata?.width) || !Number.isSafeInteger(a.metadata?.height) ||
+     Number(a.metadata?.width)<=0 || Number(a.metadata?.height)<=0)return null;
+   if(file.id!==cardId && (a.status!=="NEEDS_REVIEW" || a.processingStatus!=="NEEDS_REVIEW" || a.text.replace(/\s+/g,"").length>=10 || /(?:qty|quantity|[0-9]\s*(?:pcs?|nos|ea|sets?|kg)|\bM[0-9])/i.test(a.text) ||
+      typeof a.metadata?.ocrConfidence!=="number" || !Number.isFinite(a.metadata.ocrConfidence) ||
+      a.metadata.ocrConfidence<0 || a.metadata.ocrConfidence>100))return null;
+   proven.push({id:file.id,sha256:file.sha256,processingStatus:a.processingStatus,sizeBytes:file.sizeBytes,confidence:a.metadata?.ocrConfidence});
+ }
+ return {version:1 as const,kind:"ATTACHMENT_CARD_OBSERVED" as const,enquiryId:input.enquiryId,messageId:input.messageId,contactId,sourceBodySha:createHash("sha256").update(originalBody).digest("hex"),attachments:proven};
 }

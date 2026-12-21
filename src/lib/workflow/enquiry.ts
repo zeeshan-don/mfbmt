@@ -24,8 +24,8 @@ import { verifyBodySchedule,verifyNativeBodySchedule } from "../intake/bodySched
 import { readDemandTable } from "../intake/procurementTable";
 import { readIntactTableObservation } from "./retainedTableObservation";
 import { attachmentIntegrityDetail, proveAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
-import { passiveImageIntake, passiveImageReason } from "./passiveImageIntake";
-import { observeAuthoredCardPacket } from "./authoredCardEvidence";
+import { passiveImageIntake, passiveCardReason, passiveImageReason } from "./passiveImageIntake";
+import { observeAuthoredCardPacket, passivePartialCard } from "./authoredCardEvidence";
 import { recordedOpaquePackagingUnit, passiveProductRouting, passiveProductReviewReason, passiveProductReadyReason } from "./passiveProductRouting";
 import { closedSetTableId, conserveClosedSetDemand, closedSetCompatibilityHoldReason, closedSetQuantityHoldReason, reconcileClosedSetCount, isQuietClosedSetReview } from "../intake/closedSetDemand";
 import { proveOrderedScrewAssemblyBody, orderedScrewAssemblyDraft } from "../intake/orderedScrewAssembly";
@@ -1677,7 +1677,7 @@ export async function extractEnquiryById(
       attachments:enquiry.attachments,readings:packageResult.documents,
       roles:packet.decisions.filter(d=>d.sourceDocumentId!==sourceMessage.id),issues:packet.issues};
   const cardObservation=imageEvidenceInput ? observeAuthoredCardPacket(imageEvidenceInput) : null;
-  const potentialImages=imageEvidenceInput ? passiveImageIntake(imageEvidenceInput) : null;
+  const potentialImages=imageEvidenceInput ? passiveImageIntake(imageEvidenceInput) ?? passivePartialCard(imageEvidenceInput,cardObservation,sourceMessage?.body??"",enquiry.contactId??"") : null;
   const possibleIntegrityIssue=imageEvidenceInput && !potentialImages && flatBody.kind==="absent" &&
     typeof sourceMessage?.body==="string" && enquiry.contactId ? proveAttachmentIntegrityDiagnostic({
       ...imageEvidenceInput,originalBody:sourceMessage.body,contactId:enquiry.contactId,
@@ -1725,7 +1725,7 @@ export async function extractEnquiryById(
       urgency: context?.urgency ?? null,
       requestedDeliveryTimeframe: context?.requestedDeliveryTimeframe ?? null,
       customerInstructionsJson: stringifyJson(context?.instructions ?? []),
-      reviewReason: attachmentIntegrityDiagnostic ? attachmentIntegrityDetail : imagePending ? passiveImageReason : productRouting ? (requiresReview ? passiveProductReviewReason : passiveProductReadyReason) : requiresReview
+      reviewReason: attachmentIntegrityDiagnostic ? attachmentIntegrityDetail : imagePending ? (imagePending.kind==="ATTACHMENT_CARD_OBSERVED" ? passiveCardReason : passiveImageReason) : productRouting ? (requiresReview ? passiveProductReviewReason : passiveProductReadyReason) : requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
           : sourceEmailFrom?.contradictory ? contradictoryEmailSenderReason

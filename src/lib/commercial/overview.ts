@@ -1,6 +1,7 @@
+import { currentPartialCardIds } from "../enquiries/current-partial-card";
 import { currentIntegrityOnlyEnquiryIds } from "../enquiries/current-integrity-records";
 import { attachmentIntegrityDetail, attachmentIntegrityTitle } from "../workflow/attachmentIntegrityDiagnostic";
-import { hasPassiveImageIntake, passiveImageReason } from "../workflow/passiveImageIntake";
+import { hasPassiveImageIntake, passiveCardReason, passiveImageReason } from "../workflow/passiveImageIntake";
 import { hasPassiveProductRouting, passiveProductReviewReason, passiveProductReadyReason } from "../workflow/passiveProductRouting";
 import { db } from "../db";
 import { parseJson } from "../json";
@@ -218,7 +219,7 @@ export async function activeEnquiryRows(limit = 6): Promise<ActiveEnquiryRow[]> 
     },
   });
 
-  const integrityOnly = await currentIntegrityOnlyEnquiryIds(enquiries);
+  const [integrityOnly,partialCards] = await Promise.all([currentIntegrityOnlyEnquiryIds(enquiries),currentPartialCardIds(enquiries)]);
   return enquiries.map((enquiry) => {
     const quotation = enquiry.quotations[0] ?? null;
     const first = enquiry.items[0]?.description ?? "Awaiting product lines";
@@ -232,7 +233,7 @@ export async function activeEnquiryRows(limit = 6): Promise<ActiveEnquiryRow[]> 
       value: quotation?.total ?? null,
       currency: quotation?.currency ?? enquiry.currency ?? "AED",
       stage: enquiry.status,
-      stageLabel: businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry),
+      stageLabel: partialCards.has(enquiry.id) ? passiveCardReason : businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry),
         hasPassiveImageIntake(enquiry, enquiry.items.length), integrityOnly.has(enquiry.id)),
       dueLabel: enquiry.deliveryDate
         ? enquiry.deliveryDate.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })
@@ -291,17 +292,17 @@ export async function actionableProductCounts() {
     for (;;) {
       const candidates: (Parameters<typeof currentIntegrityOnlyEnquiryIds>[0][number] & {_count:{items:number}})[] =
         await db.enquiry.findMany({ where: { archivedAt: null,
-          OR: [{status:"NEEDS_REVIEW",reviewReason:{in:[passiveProductReviewReason,passiveImageReason,attachmentIntegrityDetail]}},
+          OR: [{status:"NEEDS_REVIEW",reviewReason:{in:[passiveProductReviewReason,passiveImageReason,passiveCardReason,attachmentIntegrityDetail]}},
             {status:"READY",reviewReason:passiveProductReadyReason,
               items:{some:{retiredAt:null, reviewStatus:"NEEDS_CLARIFICATION"}}}] },
           orderBy:{id:"asc"}, take:64, ...(cursor?{cursor:{id:cursor},skip:1}:{}),
           select: {id:true,status:true,reviewReason:true,extractedJson:true,channel:true,classification:true,contactId:true,items:{where:{retiredAt:null,reviewStatus:{not:"REJECTED"}},select:{id:true},take:1},
             _count:{select:{items:{where:{retiredAt:null,reviewStatus:"NEEDS_CLARIFICATION"}}}}} });
-      const integrityOnly = await currentIntegrityOnlyEnquiryIds(candidates);
+      const [integrityOnly,partialCards] = await Promise.all([currentIntegrityOnlyEnquiryIds(candidates),currentPartialCardIds(candidates)]);
       for (const candidate of candidates) {
         if (!hasPassiveProductRouting(candidate) &&
             !(Array.isArray(candidate.items) && hasPassiveImageIntake(candidate, candidate.items.length)) &&
-            !integrityOnly.has(candidate.id)) continue;
+            !integrityOnly.has(candidate.id) && !partialCards.has(candidate.id)) continue;
         if (candidate.status === "NEEDS_REVIEW") needsReview--;
         const count = candidate._count?.items;
         if (Number.isSafeInteger(count) && count >= 0) clarifications -= count;

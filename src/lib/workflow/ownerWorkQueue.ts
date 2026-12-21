@@ -1,5 +1,6 @@
 import { currentAttachmentIntegrityDiagnostic, integrityContactSelect, integrityFilesSelect, integrityMessageSelect,
   readAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
+import { currentPartialCardIds } from "../enquiries/current-partial-card";
 import { hasPassiveImageIntake } from "./passiveImageIntake";
 import { hasPassiveProductRouting } from "./passiveProductRouting";
 import { db } from "../db";
@@ -131,8 +132,9 @@ async function firstActionableEnquiries() {
         }
       }
     }
+    const partialCards=await currentPartialCardIds(batch.filter(r=>r._count.items===0));
     results.push(...batch.filter(row=>!hasPassiveProductRouting(row) && !hasPassiveImageIntake(row,row._count.items) &&
-      !integrityOnly.has(row.id)));
+      !integrityOnly.has(row.id) && !partialCards.has(row.id)));
     if(results.length>=30 || batch.length<30) break;
     batch=await page(batch[batch.length-1].id);
   }
