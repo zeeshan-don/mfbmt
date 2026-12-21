@@ -178,11 +178,16 @@ function prepareOffer(
   const fx = offer.currency.toUpperCase() === policy.currency.toUpperCase()
     ? 1
     : policy.fxRates?.[offer.currency.toUpperCase()] ?? 0;
-  let purchaseQty = requiredQty;
-  const pack = offer.packSize != null && offer.packSize > 0 ? offer.packSize : null;
-  if (pack) purchaseQty = Math.ceil(purchaseQty / pack - 1e-9) * pack;
-  const moq = offer.moq != null && offer.moq > 0 ? offer.moq : null;
-  if (moq) purchaseQty = Math.max(purchaseQty, moq);
+  const pack = offer.packSize ?? null;
+  const moq = offer.moq ?? 0;
+  if ((pack != null && (!Number.isFinite(pack) || pack <= 0)) || !Number.isFinite(moq) || moq < 0) {
+    return { excluded: "Supplier did not state a usable pack size or minimum order." };
+  }
+  // Apply the MOQ first, then round up to whole packs. Rounding in the
+  // opposite order could create an unsellable quantity such as 13 in packs of 6.
+  const minPurchase = Math.max(requiredQty, moq);
+  const purchaseQty = pack == null ? minPurchase : Math.ceil(minPurchase / pack - 1e-9) * pack;
+  if (!Number.isFinite(purchaseQty) || purchaseQty <= 0) return { excluded: "Purchase quantity could not be established." };
   const surplusQty = Math.max(0, round2(purchaseQty - requiredQty));
   if (surplusQty > 0 && !policy.allowSurplusPurchases) {
     return { excluded: `Purchase would create surplus (${surplusQty}) without permission.` };
@@ -401,16 +406,13 @@ export function solveDeliveredBasket(input: {
   type BasketScore = { total: number; equivalentLines: number; lastLeadDays: number; sumLeadDays: number; tie: string };
   let best: (BasketScore & { chosen: Chosen[] }) | null = null;
 
-  const minVariableByRemaining = (startIndex: number): number => {
-    let sum = 0;
-    for (let index = startIndex; index < orderedLines.length; index += 1) {
-      const line = orderedLines[index];
-      const options = preparedByLine.get(line.enquiryItemId) ?? [];
-      const bestVariable = Math.min(...options.map((entry) => entry.variableMinor + entry.expressSurchargeMinor));
-      sum += bestVariable;
-    }
-    return sum;
-  };
+  // A prospective item's express charge may be included in an already open
+  // supplier shipment. Only its goods cost is an unconditional lower bound.
+  const minimumGoodsSuffix = new Array<number>(orderedLines.length + 1).fill(0);
+  for (let index = orderedLines.length - 1; index >= 0; index--) {
+    const options = preparedByLine.get(orderedLines[index].enquiryItemId) ?? [];
+    minimumGoodsSuffix[index] = minimumGoodsSuffix[index + 1] + Math.min(...options.map(entry => entry.variableMinor));
+  }
 
   const evaluate = (chosen: Chosen[]): BasketScore => {
     const grouped = new Map<string, { offer: SolverOffer; purchaseQty: number; variableMinor: number; expressSurchargeMinor: number }[]>();
@@ -441,7 +443,8 @@ export function solveDeliveredBasket(input: {
   };
 
   const chosen: Chosen[] = [];
-  const search = (index: number) => {
+  const expressBySupplier = new Map<string, number>();
+  const search = (index: number, goodsMinor: number, knownExpressMinor: number) => {
     if (exhausted) return;
     if (nodes >= maxNodes) {
       exhausted = true;
@@ -467,26 +470,32 @@ export function solveDeliveredBasket(input: {
     }
     const line = orderedLines[index];
     const options = preparedByLine.get(line.enquiryItemId) ?? [];
-    const remainingVariable = minVariableByRemaining(index + 1);
+
     const lockedSupplier =
       policy.allowSplitFulfilment === false ? (chosen[0]?.prepared.offer.supplierId ?? null) : null;
-    // Conservative lower bound: variable costs of all remaining lines plus the
-    // variable cost of this line, no negative supplier effects assumed.
+    // A shipment's existing surcharge is monotone: adding another line
+    // can raise the supplier maximum, never charge that maximum twice.
+    // Omitted freight and additional future express charges are non-negative.
     for (const prepared of options) {
-      if (lockedSupplier && prepared.offer.supplierId !== lockedSupplier) continue;
-      if (best) {
-        const partialVariable = chosen.reduce((sum, entry) => sum + entry.prepared.variableMinor + entry.prepared.expressSurchargeMinor, 0);
-        const lowerBound =
-          partialVariable + prepared.variableMinor + prepared.expressSurchargeMinor + remainingVariable - maxTotalDiscount;
-        if (lowerBound > best.total + 1e-6) continue;
-      }
+      const supplier = prepared.offer.supplierId;
+      if (lockedSupplier && supplier !== lockedSupplier) continue;
+      const priorExpress = expressBySupplier.get(supplier) ?? 0;
+      const nextSupplierExpress = Math.max(priorExpress, prepared.expressSurchargeMinor);
+      const nextExpress = knownExpressMinor + nextSupplierExpress - priorExpress;
+      const nextGoods = goodsMinor + prepared.variableMinor;
+      const lowerBound = nextGoods + nextExpress + minimumGoodsSuffix[index + 1] - maxTotalDiscount;
+      if (best && lowerBound > best.total + 1e-6) continue;
+
       chosen.push({ prepared, line });
-      search(index + 1);
+      if (nextSupplierExpress > 0) expressBySupplier.set(supplier, nextSupplierExpress);
+      search(index + 1, nextGoods, nextExpress);
       chosen.pop();
+      if (priorExpress > 0) expressBySupplier.set(supplier, priorExpress);
+      else expressBySupplier.delete(supplier);
       if (exhausted) return;
     }
   };
-  search(0);
+  search(0, 0, 0);
 
   if (exhausted && !best) {
     return {
