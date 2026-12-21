@@ -46,13 +46,14 @@ it.runIf(process.env.ARGUS_QA_WHATSAPP==="1")("runs a WhatsApp enquiry through t
    const tenant=await rawDb.organization.create({data:{name:"Fixture WhatsApp "+suffix,slug:"whatsapp-"+suffix+"-"+randomUUID(),country:"AE",inventoryMode:"STOCK_FIRST"}});
    const contact=await runWithTenant(scope(tenant.id),async()=>{
      await saveIntegration({key:"WHATSAPP",status:"CONNECTED",config:appCfg,secrets:{PHONE_NUMBER_ID:account,WABA_ID:"100000000009991"}});
+     await db.sourcingPolicy.create({data:{organizationId:tenant.id,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false,pausedAt:t,sourcingMode:"LEGACY_ENQUIRY"}});
      return isKnown?db.contact.create({data:{phone:"+"+phone,kind:"CUSTOMER",name:"Established Account A Buyer"}}):null;
    });
    return {tenant,contact};
  }
  async function snapshot(org:string){
    return runWithTenant(scope(org),async()=>{
-     const messages=await db.message.findMany({where:{channel:"WHATSAPP"},orderBy:{externalMessageId:"asc"},include:{enquiry:{select:{id:true,rawText:true,contactId:true,requiresReview:true,reviewReason:true,status:true,items:{where:{retiredAt:null},orderBy:{lineNo:"asc"},select:{description:true,quantity:true,unit:true,inventoryCheckedAt:true}}}}}});
+     const messages=await db.message.findMany({where:{channel:"WHATSAPP"},orderBy:{externalMessageId:"asc"},include:{enquiry:{select:{id:true,rawText:true,extractedJson:true,contactId:true,requiresReview:true,reviewReason:true,status:true,items:{where:{retiredAt:null},orderBy:{lineNo:"asc"},select:{description:true,quantity:true,unit:true,inventoryCheckedAt:true}}}}}});
      const contacts=await db.contact.findMany({select:{id:true,phone:true,kind:true}});
      const jobs=await db.backgroundJob.findMany({select:{type:true,status:true}});
      return {messages,contacts,jobs,eventCount:await db.webhookEvent.count({where:{provider:"WHATSAPP"}}),enquiryCount:await db.enquiry.count(),
@@ -98,7 +99,13 @@ it.runIf(process.env.ARGUS_QA_WHATSAPP==="1")("runs a WhatsApp enquiry through t
      expect(m?.enquiry?.items.every(i=>/^(nos|pcs)$/i.test(i.unit??""))).toBe(true);
    }
    expect([aa.eventCount,bb.eventCount,aa.enquiryCount,bb.enquiryCount]).toEqual([2,1,1,1]);expect(receipt.replayStable).toBe(true);
-   expect(aa.ownerQueue).toEqual([]);
+   expect([aa.ownerQueue,bb.ownerQueue,aa.notifications,bb.notifications]).toEqual([[],[],0,0]);
+   expect([known?.processingStatus,unknown?.processingStatus]).toEqual(["PROCESSED","PROCESSED"]);
+   expect([known,unknown].map(m=>JSON.parse(m?.enquiry?.extractedJson??"{}").argusProductRouting?.firstContact)).toEqual([false,true]);
+   for(const m of [known,unknown]) { const proof=JSON.parse(m?.enquiry?.extractedJson??"{}").argusWhatsAppTextProof;
+     expect(proof).toMatchObject({messageId:m!.id,sourceSha256:digest(m!.body!),rows:[expect.objectContaining({sourceLine:4,writtenUnit:"NOS"}),expect.objectContaining({sourceLine:5,writtenUnit:"NOS"})]});
+     expect(m?.enquiry?.items.every(i=>i.inventoryCheckedAt instanceof Date)).toBe(true);
+   }
    expect([aa.outbox,bb.outbox,aa.drafts,bb.drafts,aa.supplierMessages,bb.supplierMessages,receipt.recorded,egress.length]).toEqual([0,0,0,0,0,0,0,0]);
  }finally{Object.assign(env,prior);fetchMock.mockRestore();resetRecordedTransportMessages();}
 },120000);

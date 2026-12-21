@@ -5,6 +5,7 @@ import { procurementUnit } from "../catalog/procurementUnits";
 // approval and inventory permissions. This module deliberately grants none.
 export const passiveProductReviewReason = "Argus retained the buyer’s original lines. Unresolved specifications remain recorded; no owner action is requested.";
 export const passiveProductReadyReason = "Argus is handling the verified product lines; no owner action is requested.";
+export const passiveWhatsAppFirstContactReason = "Argus read the written WhatsApp product lines locally. The sender is a new contact; no external quote or purchase is authorized by this read.";
 type SourceRow = {key:string;description:string;quantity:number|null;unit:string|null;sourceDocumentId:string;rowNumber:number;filename?:string;
   issues?:string[];fields?:{unit?:{value?:unknown;address?:unknown}};otherFields?:Record<string,{value?:unknown;address?:unknown}>};
 type Line = {sourceKey?:string|null;specSource?:string|null;specConfirmedAt?:Date|null;approvedOfferId?:string|null;

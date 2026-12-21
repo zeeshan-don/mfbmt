@@ -34,6 +34,8 @@ import { observeAuthoredCardPacket, passivePartialCard } from "./authoredCardEvi
 import { recordedOpaquePackagingUnit, passiveProductRouting, passiveProductReviewReason, passiveProductReadyReason } from "./passiveProductRouting";
 import { closedSetTableId, conserveClosedSetDemand, closedSetCompatibilityHoldReason, closedSetQuantityHoldReason, reconcileClosedSetCount, isQuietClosedSetReview } from "../intake/closedSetDemand";
 import { proveOrderedScrewAssemblyBody, orderedScrewAssemblyDraft } from "../intake/orderedScrewAssembly";
+import { verifyRetainedWhatsAppProducts } from "./whatsappTextProof";
+import { passiveWhatsAppFirstContactReason } from "./passiveProductRouting";
 import { procurementUnit } from "../catalog/procurementUnits";
 import { runSourcingForItem } from "../sourcing/engine";
 import {
@@ -739,7 +741,7 @@ export async function extractEnquiryById(
 
   const updateEnquiryStatus = ["NEW", "EXTRACTING", "NEEDS_REVIEW", "READY"].includes(enquiry.status);
   const sourceMessage = await db.message.findUnique({ where: { enquiryId: enquiry.id } });
-  const sourceMeta = parseJson<{attachmentFetchIncomplete?:boolean;bodyTruncated?:boolean;simpleBodyTable?:boolean;htmlReplyScope?:StoredHtmlReplyScope;emailHeaders?:Record<string,string>|null}>(sourceMessage?.rawMeta ?? "{}",{});
+  const sourceMeta = parseJson<{attachmentFetchIncomplete?:boolean;bodyTruncated?:boolean;simpleBodyTable?:boolean;htmlReplyScope?:StoredHtmlReplyScope;emailHeaders?:Record<string,string>|null;whatsappPriceEligible?:boolean;whatsappReplyToId?:string;pendingMedia?:unknown[]}>(sourceMessage?.rawMeta ?? "{}",{});
   const sourceEmailFrom = sourceMessage?.channel === "EMAIL" ? recordedEmailFrom(sourceMessage.fromAddress, sourceMeta.emailHeaders) : null;
   if (exactReplay && (enquiry.attachments.length || sourceMessage?.id !== exactReplay.scope.messageId ||
       exactBodySourceFingerprint(sourceMessage) !== exactReplay.sourceFingerprint ||
@@ -1811,7 +1813,19 @@ export async function extractEnquiryById(
         isolatedBodyLayout.table.rows[i]?.cells[isolatedBodyLayout.table.header.indexOf(orderedContextNote)])));
   const sourceOnlyInfo=sourcePackagingOnly || retainedIndexedNotes || retainedRequisitionNotes || retainedBodyWithPendingImage;
   const passivelyPendingImage=retainedRequisitionNotes || retainedBodyWithPendingImage ? pendingBodyImage : null;
-  const productRouting=quietConfirmedSet ? {version:1,enquiryId:enquiry.id,messageId:sourceMessage!.id,lineCount:1,status:"NEEDS_REVIEW"} : passiveProductRouting({
+  const waTextProof = unattendedMode && updateEnquiryStatus && requiresReview && !deadlineExpired && !packet.issues.length &&
+    !structured.verification.length && !governor.held && !unresolvedSource && !isTransientAiFailure && !autoSourcingBlocked &&
+    !unreadableFiles && !hasOcrRowsToReview && sourceMessage?.channel==="WHATSAPP" && enquiry.contactId &&
+    (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}))?.commercialWorkflow==="OWNER_APPROVAL"
+    ? verifyRetainedWhatsAppProducts({source:sourceMessage,enquiryText:enquiry.rawText,lines:items,
+      nativeText:sourceMeta.whatsappPriceEligible===true&&!sourceMeta.pendingMedia?.length,providerReply:!!sourceMeta.whatsappReplyToId,hasAttachments,
+      currentRfq:enquiry.classification==="RFQ" && enquiry.classificationConfidence>=0.65}) : null;
+  const waPhone=waTextProof ? canonicalPhone(sourceMessage?.fromAddress) : "";
+  const waContacts=waPhone ? await db.contact.findMany({where:{phone:waPhone},select:{id:true,kind:true},take:2}) : [];
+  const waIdentity=waContacts.length===1 && waContacts[0].id===enquiry.contactId && ["CUSTOMER","UNKNOWN"].includes(waContacts[0].kind) ? waContacts[0] : null;
+  const waRouting=waTextProof && waIdentity ? {version:1,enquiryId:enquiry.id,messageId:waTextProof.messageId,lineCount:waTextProof.rows.length,status:"NEEDS_REVIEW",
+    origin:"WHATSAPP_NATIVE_TEXT",firstContact:waIdentity.kind!=="CUSTOMER"} : null;
+  const productRouting=waRouting ?? (quietConfirmedSet ? {version:1,enquiryId:enquiry.id,messageId:sourceMessage!.id,lineCount:1,status:"NEEDS_REVIEW"} : passiveProductRouting({
     enquiryId:enquiry.id,messageId:sourceMessage?.id,autonomous:ownerProductAutomation,
     knownBuyer:knownBodyCustomer,requiresReview,retainedIndexedNotes,retainedRequisitionNotes,
     ...(retainedBodyWithPendingImage && orderedContextNote?{orderedContextNote}:{}),
@@ -1823,7 +1837,7 @@ export async function extractEnquiryById(
       (!passivelyPendingImage && (unreadableFiles || autoSourcingBlocked)) ||
       extraction.aiError || governor.held || (packet.issues.length && !sourceOnlyInfo) || structured.verification.length || hasOcrRowsToReview),
     sources:packet.rows,lines:items,
-  });
+  }));
   // This path only records that a complete, retained image packet awaits
   // evidence. It leaves Product, Message, sourcing and approval holds intact.
   const imageEvidenceInput = !productRouting && unattendedMode && updateEnquiryStatus && requiresReview && !items.length &&
@@ -1876,7 +1890,7 @@ export async function extractEnquiryById(
         ...(productRouting && retainedBodyWithPendingImage && passivelyPendingImage ? {passiveBodyWithPendingAttachment:{
           scope:"body_only",rowCount:items.length,layout:isolatedBodyLayout?.table.id,pendingAttachment:passivelyPendingImage,
         }} : {}),
-      }, ...(cardObservation ? {argusCardEvidence:cardObservation} : {}), catalogEntries: [...catalogEntries.values()], argusProductRouting:productRouting, argusImageIntakePending:imagePending,
+      }, ...(cardObservation ? {argusCardEvidence:cardObservation} : {}), catalogEntries: [...catalogEntries.values()], argusProductRouting:productRouting, ...(waRouting&&waTextProof?{argusWhatsAppTextProof:waTextProof}:{}), argusImageIntakePending:imagePending,
         argusAttachmentIntegrityDiagnostic:attachmentIntegrityDiagnostic, argusOrderedTablePending:orderedTablePending, ...(tableObservation ? {argusUnassignedTableObservation:tableObservation} : {}) }),
       customerName: enquiry.customerName ?? extraction.extraction.customerName ?? undefined,
       deliveryLocation: context?.deliveryLocation ?? extraction.extraction.deliveryLocation ?? undefined,
@@ -1889,7 +1903,7 @@ export async function extractEnquiryById(
       urgency: context?.urgency ?? null,
       requestedDeliveryTimeframe: context?.requestedDeliveryTimeframe ?? null,
       customerInstructionsJson: stringifyJson(context?.instructions ?? []),
-      reviewReason: attachmentIntegrityDiagnostic ? attachmentIntegrityDetail : orderedTablePending ? orderedTablePendingDetail : imagePending ? (imagePending.kind==="ATTACHMENT_CARD_OBSERVED" ? (namedCardException===imagePending?passiveCardExceptionReason:passiveCardReason) : passiveImageReason) : productRouting ? (requiresReview ? passiveProductReviewReason : passiveProductReadyReason) : requiresReview
+      reviewReason: attachmentIntegrityDiagnostic ? attachmentIntegrityDetail : orderedTablePending ? orderedTablePendingDetail : imagePending ? (imagePending.kind==="ATTACHMENT_CARD_OBSERVED" ? (namedCardException===imagePending?passiveCardExceptionReason:passiveCardReason) : passiveImageReason) : productRouting ? (waRouting?.firstContact ? passiveWhatsAppFirstContactReason : requiresReview ? passiveProductReviewReason : passiveProductReadyReason) : requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
           : sourceEmailFrom?.contradictory ? contradictoryEmailSenderReason
@@ -2107,6 +2121,8 @@ export async function extractEnquiryById(
     });
   }
   // A transient fallback may schedule another extraction and is not a terminal mail read.
+  if(waRouting && sourceMessage) await db.message.updateMany({where:{id:sourceMessage.id,channel:"WHATSAPP",bodyHash:sourceMessage.bodyHash,
+    enquiryId:enquiry.id,processingStatus:"PROCESSING"},data:{processingStatus:"PROCESSED"}});
   if (!isTransientAiFailure) await options.onTerminalEmailExtraction?.(requiresReview && !productRouting);
   return { items: items.length, requiresReview };
 }
