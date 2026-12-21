@@ -1,3 +1,4 @@
+import {parseJson} from "../json";
 import {createHash} from "node:crypto";
 import {hasProductEvidence} from "../ai/segmentation";
 import {decisiveCurrentIntent} from "../ai/currentMessageIntent";
@@ -26,21 +27,50 @@ export function orderedTableDeclaration(body:string) {
   return {count:Number(m[1]),filename:m[2]};
 }
 
+
+function knownStockReader(source:ProcessedPackageDocument["analysis"]):"not-used"|"fresh-raster-ocr"|null{
+  if(source.tables?.length||source.images?.length||source.encrypted||source.metadata?.encrypted)return null;
+  if(source.metadata?.imageReaderState==="OCR_DISABLED"&&source.processingStatus==="NEEDS_REVIEW"&&
+    source.status==="NEEDS_REVIEW"&&!source.text.trim())return "not-used";
+  // A successful normal read may still be PARTIAL for image OCR quality. It
+  // contributes only tentative text, not a native or independently bound table.
+  if(source.status==="OCR_USED"&&source.ocrUsed===true&&source.processingStage==="OCR"&&!source.unreadable&&
+    (source.processingStatus==="PARTIAL"||source.processingStatus==="COMPLETED")&&
+    source.text.trim()&&source.text.length<=20_000&&source.metadata?.imageReaderState===undefined)return "fresh-raster-ocr";
+  return null;
+}
+
+function stockTextDisagrees(text:string, rows:ReadonlyArray<{cells:[string,string,string,string]}>):boolean {
+  const found=new Set<number>();
+  const normalize=(value:string)=>value.replace(/[\t \u00a0]+/g," ").trim();
+  for(const line of text.split(/\r?\n/).map(normalize)){
+    // Fail if the tentative stock OCR exposes a competing commercial table or
+    // footer. Unstructured prose is never used to fill in any cell.
+    if(/\bdescription\b.*\b(?:price|rate|amount|currency|discount)\b/i.test(line)||
+      /^(?:sub\s*total|grand total|quotation valid|for reference only)\b/i.test(line))return true;
+    const m=/^([1-9]\d?) +([^|]{5,360}) +([1-9][\d,]{0,11}) +([a-z]{1,5})$/i.exec(line);
+    if(!m||!hasProductEvidence(m[2])||!procurementUnit(m[4]))continue;
+    const i=Number(m[1]), current=rows[i-1]?.cells;
+    if(!current||found.has(i)||m[2]!==normalize(current[1])||m[3]!==current[2]||
+      procurementUnit(m[4])!==procurementUnit(current[3]))return true;
+    found.add(i);
+  }
+  return false;
+}
+
 export async function readOrderedPngTable(input:Input) {
   if(!gate()||input.attachments.length!==1||input.readings.length!==1||
     !input.contactId||!input.messageId||!input.enquiryId)return null;
   const a=input.attachments[0],entry=input.readings[0],source=entry.analysis;
-  const role=orderedTableDeclaration(input.authored);
+  const role=orderedTableDeclaration(input.authored),stockReader=knownStockReader(source);
   if(!role||a.messageId!==input.messageId||a.enquiryId!==input.enquiryId||a.filename!==role.filename||
     entry.attachmentId!==a.id||entry.filename!==a.filename||!entry.originalBytesVerified||
     source.format!=="PNG"||source.detectedMime!=="image/png"||source.extensionMismatch||source.declaredMimeMismatch||
-    source.metadata?.frameCount!==1||source.metadata.imageReaderState!=="OCR_DISABLED"||
-    source.pageCount!==1||source.text.trim()||source.tables?.length||source.images?.length||
-    source.processingStatus!=="NEEDS_REVIEW")return null;
+    source.metadata?.frameCount!==1||source.pageCount!==1||source.metadata.sizeBytes!==a.sizeBytes||!stockReader)return null;
   const result=await readIntactLocalPng(a,input.readOriginal);
   if(!result||result.receipt.width!==source.metadata.width||result.receipt.height!==source.metadata.height)return null;
   const seen=readOrderedVisualCells(result.passes,role.count,result.receipt.width,result.receipt.height);
-  if(!seen||seen.rows.some(({cells:[,desc,,unit]})=>!hasProductEvidence(desc)||!procurementUnit(unit)))return null;
+  if(!seen||(stockReader==="fresh-raster-ocr"&&stockTextDisagrees(source.text,seen.rows))||seen.rows.some(({cells:[,desc,,unit]})=>!hasProductEvidence(desc)||!procurementUnit(unit)))return null;
   const table:ExtractedTable={id:orderedPngTableId,source:a.filename,page:null,sheet:null,slide:null,
     header:seen.headers,rows:seen.rows.map((r,i)=>({rowNumber:i+1,cells:r.cells})),units:[],confidence:"HIGH"};
   const bound=readDemandTable(table,true);
@@ -49,7 +79,7 @@ export async function readOrderedPngTable(input:Input) {
       r.description!==seen.rows[i].cells[1]||r.rowNumber!==i+1)) return null;
   const proof={version:1,kind:"ORIGINAL_ORDERED_SINGLE_PNG",enquiryId:input.enquiryId,messageId:input.messageId,contactId:input.contactId,
     bodySha256:digest(input.body),attachmentId:a.id,sha256:a.sha256,filename:a.filename,byteLength:a.sizeBytes,
-    width:result.receipt.width,height:result.receipt.height,count:role.count,headers:seen.headers,profiles:result.passes.map(p=>p.profile)};
+    width:result.receipt.width,height:result.receipt.height,count:role.count,headers:seen.headers,stockReader,profiles:result.passes.map(p=>p.profile)};
   const rows=bound.rows.map((r,i)=>({...r,sourceDocumentId:a.id,filename:a.filename,tableId:orderedPngTableId,
     key:JSON.stringify([a.id,orderedPngTableId,r.rowNumber]),raster:{sha256:a.sha256,cells:seen.rows[i].cells,bounds:seen.rows[i].bounds}}));
   return {proof,rows};
@@ -89,4 +119,50 @@ export async function currentOrderedPngScope(enquiry:{
   if(identities.length!==1||identities[0].id!==enquiry.contactId)return null;
   const original=await readAttachment(a.storagePath).catch(()=>null);
   return original&&original.length===a.sizeBytes&&createHash("sha256").update(original).digest("hex")===a.sha256?proof:null;
+}
+
+
+type ExistingOrderedRow={
+  sourceKey:string|null;description:string;quantity:number|null;unit:string|null;
+  extractedJson:string|null;specSource:string|null;specConfirmedAt:Date|null;approvedOfferId:string|null;
+};
+
+export function orderedPngRowsMatch(
+  lines:readonly ExistingOrderedRow[],
+  proof:{attachmentId:string;sha256:string;count:number},
+):boolean{
+  if(lines.length!==proof.count)return false;
+  const sequence=new Set<number>();
+  for(const line of lines){
+    const r=parseJson<{procurementEvidence?:{sourceDocumentId?:string;tableId?:string;rowNumber?:number;
+      raster?:{sha256?:string;cells?:[string,string,string,string]}}}>(line.extractedJson,{})?.procurementEvidence;
+    const cells=r?.raster?.cells, position=r?.rowNumber;
+    if(!position||!Number.isInteger(position)||position<1||position>proof.count||sequence.has(position)||
+      !r||r.tableId!==orderedPngTableId||r.sourceDocumentId!==proof.attachmentId||r.raster?.sha256!==proof.sha256||
+      line.sourceKey!==JSON.stringify([proof.attachmentId,orderedPngTableId,position])||line.specSource!=="EXTRACTED"||
+      line.specConfirmedAt||line.approvedOfferId||!Array.isArray(cells)||cells.length!==4||
+      cells[0]!==String(position)||cells[1]!==line.description||
+      typeof cells[2]!=="string"||!/^[0-9,]+$/.test(cells[2])||Number(cells[2].replace(/,/g,""))!==line.quantity||
+      !procurementUnit(line.unit)||procurementUnit(cells[3])!==procurementUnit(line.unit))return false;
+    sequence.add(position);
+  }
+  return true;
+}
+
+/** This only removes a redundant "start sourcing" owner task for a fully
+ * current autonomous table. It does not grant any sourcing or mail authority. */
+export async function currentAutonomousOrderedTable(record:{
+  id:string;status:string;classification:string;contactId:string|null;extractedJson:string|null
+}):Promise<boolean>{
+  if(!gate()||record.status!=="READY"||
+    !parseJson<{procurement?:{orderedRasterVerification?:unknown}}>(record.extractedJson,{})?.procurement?.orderedRasterVerification)return false;
+  const {db}=await import("../db");
+  const [policy,proof]=await Promise.all([
+    db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}),
+    currentOrderedPngScope(record),
+  ]);
+  if(policy?.commercialWorkflow!=="OWNER_APPROVAL"||!proof)return false;
+  const lines=await db.enquiryItem.findMany({where:{enquiryId:record.id,retiredAt:null,reviewStatus:{not:"REJECTED"}},take:31,
+    select:{sourceKey:true,description:true,quantity:true,unit:true,specSource:true,specConfirmedAt:true,approvedOfferId:true,extractedJson:true}});
+  return orderedPngRowsMatch(lines,proof);
 }

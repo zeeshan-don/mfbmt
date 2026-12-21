@@ -1,3 +1,4 @@
+import {currentAutonomousOrderedTable} from "./orderedPngTable";
 import { currentAttachmentIntegrityDiagnostic, integrityContactSelect, integrityFilesSelect, integrityMessageSelect,
   readAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
 import { currentPartialCardIds } from "../enquiries/current-partial-card";
@@ -133,7 +134,9 @@ async function firstActionableEnquiries() {
       }
     }
     const partialCards=await currentPartialCardIds(batch.filter(r=>r._count.items===0));
-    results.push(...batch.filter(row=>!hasPassiveProductRouting(row) && !hasPassiveImageIntake(row,row._count.items) &&
+    const orderedTables=new Set((await Promise.all(batch.filter(row=>row.status==="READY" && row._count.items>0)
+      .map(async row=>(await currentAutonomousOrderedTable(row).catch(()=>false))?row.id:null))).filter(Boolean));
+    results.push(...batch.filter(row=>!orderedTables.has(row.id) && !hasPassiveProductRouting(row) && !hasPassiveImageIntake(row,row._count.items) &&
       !integrityOnly.has(row.id) && !partialCards.has(row.id)));
     if(results.length>=30 || batch.length<30) break;
     batch=await page(batch[batch.length-1].id);

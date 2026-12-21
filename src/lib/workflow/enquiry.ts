@@ -22,7 +22,7 @@ import { bodySupersessionIssue, retireProvisionalBodyReads } from "./verifiedBod
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { verifyBodySchedule,verifyNativeBodySchedule } from "../intake/bodyScheduleProof";
 import { readDemandTable } from "../intake/procurementTable";
-import { orderedTableDeclaration,readOrderedPngTable } from "./orderedPngTable";
+import { orderedTableDeclaration,orderedPngRowsMatch,readOrderedPngTable } from "./orderedPngTable";
 import { readIntactTableObservation } from "./retainedTableObservation";
 import { attachmentIntegrityDetail, proveAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
 import { passiveImageIntake, passiveCardReason, passiveImageReason } from "./passiveImageIntake";
@@ -961,13 +961,14 @@ export async function extractEnquiryById(
     orderedTableDeclaration(email.body);
   const orderedBuyers=orderedCandidate && sourceEmailFrom?.address
     ? await exactInboundEmailContacts(sourceEmailFrom.address) : [];
-  const orderedTable = orderedCandidate && orderedBuyers.length===1 &&
+  const orderedTableProof = orderedCandidate && orderedBuyers.length===1 &&
     orderedBuyers[0].kind==="CUSTOMER" && orderedBuyers[0].id===enquiry.contactId &&
     sourceMessage?.body && enquiry.contactId && packageResult &&
     (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL"
     ? await readOrderedPngTable({enquiryId:enquiry.id,messageId:sourceMessage.id,body:sourceMessage.body,
       authored:email.body,contactId:enquiry.contactId,attachments:enquiry.attachments,readings:packageResult.documents,readOriginal:readAttachment})
     : null;
+  const orderedTable=orderedTableProof && (!enquiry.items.length || orderedPngRowsMatch(enquiry.items,orderedTableProof.proof)) ? orderedTableProof : null;
   if(orderedTable){
     packet.rows.push(...orderedTable.rows);
     packet.decisions[1]={...packet.decisions[1],role:"PROCUREMENT_DEMAND",decision:"EXTRACT_ROWS",confidence:0.96,
