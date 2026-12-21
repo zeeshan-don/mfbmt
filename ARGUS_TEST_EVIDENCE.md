@@ -1,0 +1,16 @@
+# Argus test evidence
+
+Local development baseline: fedbe57b424751589b2e1b72262a224a187537ed. Fixtures here do not reference Hamza's live mailbox or send mail. Exact runnable harness: tests/master-seven-native-worker.test.ts (`ARGUS_QA_SEVEN=1`, `ARGUS_RECORD_SOURCE_OPTIONS=1`, recording transport, disposable loopback PostgreSQL and network fence). Use a new receipt directory and unused port each run. Baseline command after exporting these env vars: `./run-integration.ps1 -Label qa-seven-inventory-base -Port 57171 -Tests tests/master-seven-native-worker.test.ts`. The runner and socket fence were local workspace helpers at that pin, not application code. Intake body SHA-256 12e37722c49db3bd52a8d151217e49e6d2e05d4d8d0d25a04f5cca5f72b4e808. Each scenario has its own tenant with separate mailboxes and a verified synthetic supplier; provider results are simulated. No enquiry/lines/shortages/sourcing messages/pre-approved intermediates are inserted. Duplicate native poll is asserted. Supplier history not seeded in this baseline.
+
+| Stock fixture | Native jobs completed | Correct source rows | App stock decision | Option briefs | Search calls | Grouped drafts | Recorded sends | Owner questions |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| No recorded stock | 4/4 | 7/7 | 7 CLARIFY | 0 | 0 | 0 | 0 | 0 |
+| Seven warehouse balances of zero | 4/4 | 7/7 | 7 CLARIFY | 0 | 0 | 0 | 0 | 0 |
+| Seven balances of half demand | 4/4 | 7/7 | 7 CLARIFY | 0 | 0 | 0 | 0 | 0 |
+| Seven balances of full demand | 4/4 | 7/7 | 7 CLARIFY | 0 | 0 | 0 | 0 | 0 |
+
+All four acceptance scenarios RED on that baseline. Same 7 input rows repeated in four independent scenarios, not 28 different products. Snapshot before/after polling again: 1 enquiry, 7 rows, zero sourcing messages/outbox unchanged in each. No supplier/customer API HTTP attempts from the fixture. Prisma's dependency update check at setup was denied at the socket fence; this is **not a successful network request**. Database stopped cleanly. No live sends, live receipts, current matched quotes, POs or approvals proved here. No operating cost inferred from a local simulation. The stock fixture provides semantically identical titles but does not on its own prove a technical equivalence; exact-identity tests must not weaken provenance.
+
+Independent reading of existing same-pin receipt for first-time images: four targeted files, 13/13 tests passed, nevertheless first-visual and first-ocr cases both persisted ZERO products with RFQ/NEEDS_REVIEW; one known explicitly scoped order retained one row, qty 17. Replay of twelve message classifications unchanged, 0 outbox and no external requests. Source faults were not silently converted to success. Existing test was a containment test, not unattended processing acceptance. Source: local .overnight-fedbe57-order-draft-image-local/{started.json,unestablished-image-observed.json,unestablished-image-controls.json,test.log}.
+
+A separate named Argus-seven-line-test.md is not tracked or present in the authorized checkout at the baseline. Use the directive's actual Section 12 and separate input oracle; do not pretend to implement unprovided attachment-only conditions. Touch no production instance for these jobs. Historic results on other SHAs are not current integrated acceptance.

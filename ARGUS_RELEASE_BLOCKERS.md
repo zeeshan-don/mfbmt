@@ -1,0 +1,16 @@
+# Release blockers
+
+Baseline local candidate: fedbe57b424751589b2e1b72262a224a187537ed. Production revision is not independently established by this QA run. A build or preview SHA is not production verification.
+
+1. **P1 nonbinding sourcing:** clean 7-line buyer enquiry extracts all 7 rows but never searches or prepares a supplier RFQ across all 4 inventory variants. Re-run normal poll → jobs → receipt on the integrated repairs, then run real simulated supplier responses.
+2. **P1 first-time image:** legitimate unknown sender with usable image remained at zero products on the baseline. Independently verify attachment bytes → local OCR → persisted exact products → actual inventory/discovery progress. Suppressing a prompt does not close this.
+3. **P1 commercial continuity:** proving nonbinding option capture is not proving a matched offer. Seven-line case needs valid current terms, quantified deviations, best eligible landed cost, negotiation and only intended approvals; a fabricated or automatically accepted alternative fails. No supplier outreach in this local acceptance may actually leave the fixture.
+4. **Release evidence outstanding:** combined SHA full regression, historic authorized batches (and true classifications), previously unseen cases, cross-tenant/retry, 100-concurrent/1,000-line performance, deployment/rollback configuration and fresh controlled-live proof. The broad tests are pending, not an assertion every branch is broken.
+
+| Verdict | Status on this baseline |
+|---|---|
+| Local functional | Incomplete: supplied acceptance case reproduced red. |
+| Integration | Incomplete: no independent seven-line end-to-end flow. |
+| Controlled live test | Not established here; no live test proposed as a substitute for local fix. |
+| Production | Not verified; no deploy. |
+| Commercial onboarding | AED 15,000/month value and production outcome not independently demonstrated. |
