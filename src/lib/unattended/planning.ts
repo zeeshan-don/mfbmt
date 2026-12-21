@@ -2,6 +2,7 @@ import { commercialProposalBlock, procurementOfferIds } from "../commercial/prop
 import { readBodyCatalogueIdentity } from "../sourcing/bodyCatalogueIdentity";
 import { readCompanyAmendmentSnapshot } from "./company-amendment-snapshot";
 import { companyRfqLineHolds } from "./companyRfqLineFence";
+import { ordinaryNoContactDescription,readOrdinaryNoContact } from "./ordinaryContactExhaustion";
 import { normalizeDemandSpec, originalDemandIdentity } from "../sourcing/consolidation";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
@@ -355,7 +356,8 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
         description: item.description,
         reason: reserved.length
           ? "No further qualified automatic contacts are available; previous outreach slots remain reserved."
-          : "No vetted automatic outreach contact. Review supplier leads or confirm capability and contact details.",
+          : readOrdinaryNoContact(result.ordinaryNoContact) ? ordinaryNoContactDescription
+            : "No vetted automatic outreach contact. Review supplier leads or confirm capability and contact details.",
       });
       continue;
     }

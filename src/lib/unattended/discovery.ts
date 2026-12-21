@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { currentOrderedPngScope,orderedPngTableId } from "../workflow/orderedPngTable";
 import {boundRodSpec,matchBoundRodListing} from "../sourcing/metricRodEvidence";
 import {anchorCapabilityMismatch} from "../sourcing/anchorCapability";
@@ -20,6 +21,7 @@ import { buyerSpecificationGap } from "../workflow/buyerSpecificationGap";
 import { isRequestedOptionsCandidate } from "../workflow/sourceBackedOptions";
 import { collectSourceOptionsObservations, optionsDiscoveryAllowed, readSourceOptionForDiscovery } from "./vendorOptionsDiscovery";
 import { findBuyerWordingResearch } from "./buyerWordingResearch";
+import { readOrdinaryNoContact, type OrdinaryNoContact } from "./ordinaryContactExhaustion";
 import { requisitionGasketDiscoveryHeld, requisitionGasketHandoffHold } from "../intake/requisitionGasketHold";
 import { enqueueOptionRecovery,optionRecoveryKey,optionRecoveryToken } from "./optionDiscoveryRecovery";
 import { inventoryCoverage } from "../inventory/coverage";
@@ -327,7 +329,8 @@ function searchCacheCandidates(payloadJson: string): Array<{
 }
 
 async function discoverForLine(input: {
-  enquiry: { id: string; publicRef: string; deliveryLocation: string | null; deliveryDate: Date | null; extractedJson?: string | null };
+  enquiry: { id: string; publicRef: string; rawText: string; currency: string | null; deliveryLocation: string | null; deliveryDate: Date | null;
+    responseDeadline: Date | null; extractedJson?: string | null };
   item: {
     id: string;
     lineNo: number;
@@ -354,7 +357,10 @@ async function discoverForLine(input: {
     industrialSpecJson: string | null;
     extractedJson: string | null;
     sourceRef?: string | null;
+    sourceKey?: string | null;
   };
+  previousNoContact: unknown;
+  toSource: number;
   policy: SourcingPolicyRecord;
   now: Date;
   excludedIdentifiers: Set<string>;
@@ -368,7 +374,7 @@ async function discoverForLine(input: {
     evidenceJson: string;
     createdAt?: Date;
   }>;
-}): Promise<{ qualified: QualifiedCandidate[]; evidence: Array<Record<string, unknown>> }> {
+}): Promise<{ qualified: QualifiedCandidate[]; evidence: Array<Record<string, unknown>>; ordinaryNoContact: OrdinaryNoContact|null }> {
   const { item, now, policy, excludedIdentifiers } = input;
   const catalogue = readBodyCatalogueIdentity(item, input.enquiry.extractedJson);
   const evidenceOut: Array<Record<string, unknown>> = [];
@@ -687,8 +693,22 @@ async function discoverForLine(input: {
     }
   }
 
+  // Inventory timestamps and routine attempt counters are not new demand.
+  // The fingerprint changes only with the scoped source, sourcing terms,
+  // policy/exclusions or the quantity actually needing research.
+  const ordinaryScope=createHash("sha256").update(JSON.stringify(["ordinary-no-contact-v1",
+    policy.organizationId,input.enquiry.id,input.enquiry.rawText,input.enquiry.extractedJson,input.enquiry.currency,
+    input.enquiry.deliveryLocation,input.enquiry.deliveryDate,input.enquiry.responseDeadline,
+    item.id,item.sourceKey,item.sourceRef,item.description,item.category,item.brand,primarySize,secondarySize,
+    item.material,item.grade,item.pressureRating,item.schedule,item.standard,item.quantity,item.unit,input.toSource,
+    item.fastenerSpecJson,item.industrialSpecJson,item.extractedJson,item.reviewStatus,
+    policy.version,policy.escalationJson,[...excludedIdentifiers].sort(),
+  ])).digest("hex");
+  let ordinaryNoContact=readOrdinaryNoContact(input.previousNoContact);
+  if(!ordinaryNoContact||ordinaryNoContact.scope!==ordinaryScope||new Date(ordinaryNoContact.checkedAt)>now)ordinaryNoContact=null;
   const { webSearchAdapter } = await import("../sourcing/adapters/web");
   const freshAllowed =
+    !ordinaryNoContact &&
     policy.outreachEnabled === true &&
     policy.pausedAt == null &&
     freshConfig.allowFreshSearch !== false &&
@@ -731,7 +751,10 @@ async function discoverForLine(input: {
         limits: { webSearchEnabled: true, maxSearchQueries },
       } as any;
       type SearchResult = Awaited<ReturnType<typeof webSearchAdapter.search>>;
+      let completeFreshChecks=true, checkedProductWithoutContact=false;
       async function qualifySearchResult(result: SearchResult) {
+        completeFreshChecks &&= result.status==="OK" && !result.budgetStopped &&
+          result.queries.length>0 && result.queries.every(q=>q.status==="OK");
 
         if ((result.status === "OK" || result.status === "PARTIAL") && result.candidates.length > 0) {
           for (const candidate of result.candidates) {
@@ -880,6 +903,11 @@ async function discoverForLine(input: {
             }, sourcingNow());
             const email = observation?.email;
             if (!email || !observation) {
+              if (observedProductPage && publicCatalogueUrl && credibleLead && contactCheckStatus==="CHECKED" &&
+                  contactProvenance.siteStatus!=="BLOCKED" && contactProvenance.siteStatus!=="INACCESSIBLE" &&
+                  contactProvenance.siteStatus!=="ROBOTS" && observedProductAt && isCurrentWebEvidenceTime(new Date(observedProductAt),sourcingNow())) {
+                checkedProductWithoutContact=true;
+              }
               const reason =
                 proposedEmail ? "Catalogue lead; current product and address observations need verification before outreach." :
                 hasPublishedEmail ? "Published business email needs verification before sending." :
@@ -1050,6 +1078,12 @@ async function discoverForLine(input: {
           if (plan && reason) evidenceOut.push(governorEvidence(plan, reason, outcome));
         }
       }
+      // Do not freeze provider failures, throttles, incomplete checks or a
+      // directory/spec-only guess. A completed current catalogue/contact pass
+      // with zero eligible recipients is a quiet recorded disposition.
+      if(completeFreshChecks&&checkedProductWithoutContact&&bySupplier.size===0){
+        ordinaryNoContact={version:1,scope:ordinaryScope,checkedAt:now.toISOString()};
+      }
     } catch (error) {
       // Record the failure but don't block discovery
       evidenceOut.push({
@@ -1114,7 +1148,7 @@ async function discoverForLine(input: {
     },
   }).catch(() => undefined);
   void policy;
-  return { qualified, evidence: evidenceOut };
+  return { qualified, evidence: evidenceOut, ordinaryNoContact: qualified.length?null:ordinaryNoContact };
 }
 
 export async function discoverEnquiryLines(enquiryId: string, options: { maxItemsOverride?: number; lineIds?: readonly string[] } = {}): Promise<{
@@ -1347,16 +1381,22 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       continue;
     }
 
-    const existingEvidence = await db.sourcingCandidateEvidence.findMany({
-      where: { enquiryId, enquiryItemId: item.id },
-      select: { supplierId: true, supplierName: true, source: true, qualified: true, reason: true, evidenceJson: true, createdAt: true },
-    });
+    const [existingEvidence,priorDiscovery] = await Promise.all([
+      db.sourcingCandidateEvidence.findMany({
+        where: { enquiryId, enquiryItemId: item.id },
+        select: { supplierId: true, supplierName: true, source: true, qualified: true, reason: true, evidenceJson: true, createdAt: true },
+      }),
+      db.sourcingDiscoveryLine.findFirst({where:{organizationId:enquiry.organizationId,enquiryId,enquiryItemId:item.id},select:{resultJson:true}}),
+    ]);
     const discovered = await discoverForLine({
       enquiry: {
         id: enquiry.id,
         publicRef: enquiry.publicRef,
+        rawText: enquiry.rawText,
+        currency: enquiry.currency,
         deliveryLocation: enquiry.deliveryLocation,
         deliveryDate: enquiry.deliveryDate,
+        responseDeadline: enquiry.responseDeadline,
         extractedJson: enquiry.extractedJson,
       },
       item: {
@@ -1375,6 +1415,8 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
         fastenerSpecJson: item.fastenerSpecJson,
         industrialSpecJson: item.industrialSpecJson,
       },
+      previousNoContact:parseJson<{ordinaryNoContact?:unknown}|null>(priorDiscovery?.resultJson,null)?.ordinaryNoContact,
+      toSource,
       policy: normalizedPolicy,
       now,
       excludedIdentifiers,
@@ -1430,6 +1472,7 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
 
     const resultPayload = {
       action: "DISCOVER",
+      ordinaryNoContact:discovered.ordinaryNoContact,
       toSource,
       stockQty: coverage.fromStock,
       inventoryStatus: coverage.status,
