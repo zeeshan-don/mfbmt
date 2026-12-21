@@ -20,14 +20,32 @@ vi.mock("@/lib/auth",async(o)=>({...await o<typeof import("@/lib/auth")>(),
 it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time image cases locally, revalidates the passive marker and leaves true source faults actionable",async()=>{
  const receipt=process.env.ARGUS_INTEGRATION_RECEIPT_DIR,training=process.env.OCR_LANG_PATH,org="org_mfbmt";
  if(!receipt||!training||process.env.ARGUS_TRANSPORT!=="recording"||new URL(process.env.DATABASE_URL!).hostname!=="127.0.0.1")throw Error("A fenced local fixture is required");
+ vi.stubEnv("ARGUS_LOCAL_TABLE_OCR_DATA",path.join(training,"eng.traineddata"));
  const known="known-buyer@image-fixture.invalid",nonBuyer="known-vendor-contact@image-fixture.invalid",first="first-contact@image-fixture.invalid",sales="sales@image-fixture.invalid",proc="proc@image-fixture.invalid";
  const title="Hex Bolt M8X18MM SS316 DIN 933";
  const card=await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1750" height="440"><rect width="1750" height="440" fill="white"/>'+
    ["Material No. MW123 Material List. "+title,"Description: "+title,"Unit: EA","End of material card."].map((line,i)=>'<text x="25" y="'+(68+96*i)+'" fill="black" font-family="Arial" font-size="40">'+line+'</text>').join("")+"</svg>")).png().toBuffer();
  const closed="Please quote the following:\nMaterial No: MW123\nDescription: "+title+"\nQty: 17 Nos\nAttachment: item-card.png";
  const guide="Dear team,\nPlease quote the attached image.";
+ const makeTable=async(lines:Array<[string,number]>,type:"png"|"jpeg",price=false)=>{
+   const texts=(words:string[],y:number)=>words.map((word,i)=>'<text x="'+[24,98,505,581][i]+'" y="'+y+'">'+word+'</text>').join("");
+   const image=sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="660" height="220"><rect width="660" height="220" fill="white"/><g font-family="Arial" font-size="19" fill="#151515">'+
+    texts(["Line","Description","Qty",price?"Price":"Unit"],42)+lines.map(([name,q],i)=>texts([String(1+i),name,String(q),"PCS"],101+i*58)).join("")+'</g></svg>'));
+   return type==="jpeg"?image.jpeg({quality:96}).toBuffer():image.png().toBuffer();
+ };
+ const expectedTables:Record<string,Array<[string,number]>>={
+   "new-local-png":[["M18 x 85 Hex Bolt DIN 933 A4-80",26],["M12 Hex Nut DIN 934 A4-80",60]],
+   "new-local-jpeg":[["Steel Bearing 6305",12],["Copper Valve 50mm",36]],
+ };
  const file={name:"item-card.png",bytes:card,status:200};
+ const tbl={name:"demand.png",bytes:await makeTable(expectedTables["new-local-png"],"png"),status:200};
+ const jpg={name:"request.jpeg",bytes:await makeTable(expectedTables["new-local-jpeg"],"jpeg"),status:200};
+ const priced={name:"offered.png",bytes:await makeTable(expectedTables["new-local-png"],"png",true),status:200};
  const samples=[
+  {id:"new-local-png",from:"raster-png@image-fixture.invalid",body:guide,files:[tbl],change:null,ocr:false},
+  {id:"new-local-jpeg",from:"raster-jpeg@image-fixture.invalid",body:guide,files:[jpg],change:null,ocr:false},
+  {id:"new-priced",from:"raster-price@image-fixture.invalid",body:guide,files:[priced],change:null,ocr:false},
+  {id:"new-mixed",from:"raster-mixed@image-fixture.invalid",body:guide,files:[tbl,priced],change:null,ocr:false},
   {id:"first-visual",from:first,body:guide,files:[file],change:null,ocr:false},
   {id:"first-ocr",from:"local-ocr@image-fixture.invalid",body:guide,files:[file],change:null,ocr:true},
   {id:"unknown-complete-order",from:"complete@image-fixture.invalid",body:closed,files:[file],change:null,ocr:true},
@@ -67,10 +85,13 @@ it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time imag
    headers:[{name:"From",value:c.from},{name:"To",value:sales},{name:"Subject",value:"Request for quotation"},
      {name:"Message-ID",value:"<"+id+"@image-fixture.invalid>"}],
    parts:[{mimeType:"text/plain",body:{size:Buffer.byteLength(c.body),data:Buffer.from(c.body).toString("base64url")}},
-     ...c.files.map((f,i)=>({mimeType:"image/png",filename:f.name,body:{attachmentId:String(i),size:f.bytes.length}}))]}});
+     ...c.files.map((f,i)=>({mimeType:f.name.endsWith(".jpeg")?"image/jpeg":"image/png",filename:f.name,body:{attachmentId:String(i),size:f.bytes.length}}))]}});
  });
  const observed:unknown[]=[];
  try{await runWithTenant({organizationId:org,source:"test"},async()=>{
+  const sku=await db.product.create({data:{sku:"image-fixture",name:expectedTables["new-local-png"][0][0],category:"Fastener",unit:"pcs"}});
+  const loc=await db.inventoryLocation.create({data:{code:"IMAGE-FIXTURE",name:"Fixture stock"}});
+  await db.inventoryStock.create({data:{productId:sku.id,locationId:loc.id,quantityOnHand:30,quantityReserved:7}});
   await db.contact.create({data:{email:known,kind:"CUSTOMER"}});
   await db.contact.create({data:{email:nonBuyer,kind:"SUPPLIER"}});
   const unrelated=await db.contact.create({data:{email:"other-buyer@image-fixture.invalid",kind:"CUSTOMER"}});
@@ -113,7 +134,20 @@ it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time imag
     proof:!!JSON.parse(row.extractedJson??"{}").argusUnknownImageHold,fileStatus:row.attachments.map(f=>({status:f.processingStatus,extraction:f.extractionStatus,metadata:JSON.parse(f.metadataJson??"{}")})),
     items:row.items.length,qty:row.items[0]?.quantity??null,messageStatus:final.processingStatus,transportIncomplete:!!JSON.parse(final.rawMeta??"{}").attachmentFetchIncomplete});
    writeFileSync(path.join(receipt,"unestablished-image-observed.json"),JSON.stringify({head:process.env.ARGUS_INTEGRATION_SHA,observed,failures,transport},null,2));
-   if(["first-visual","first-ocr"].includes(c.id)){
+   if(expectedTables[c.id]){
+    const local=JSON.parse(row.extractedJson!).firstContactProducts;
+    expect(local?.rows?.map((r:{description:string;quantity:number;unit:string})=>[r.description,r.quantity,r.unit])).toEqual(expectedTables[c.id].map(([d,q])=>[d,q,"PCS"]));
+    expect(local).toMatchObject({sourceSha:row.attachments[0].sha256,attachmentId:row.attachments[0].id,messageId:msg.id});
+    expect(local.rows.every((r:{bounds:unknown[]})=>r.bounds.length===4)).toBe(true);
+    expect(local.rows.map((r:{catalogue:{available:number|null}})=>r.catalogue.available)).toEqual(c.id==="new-local-png"?[23,null]:[null,null]);
+    expect(html).toContain("Locally read products");expect(html).toContain(expectedTables[c.id][0][0]);
+    expect(row.items).toEqual([]);expect(jobs).toEqual([]);expect(heldReviews).toBe(0);
+    expect(await db.contact.findUniqueOrThrow({where:{id:row.contactId!},select:{kind:true}})).toEqual({kind:"UNKNOWN"});
+    expect(await db.outboundMessage.count()).toBe(0);
+    writeFileSync(path.join(receipt,c.id+"-verified.json"),JSON.stringify({local,cases:expectedTables[c.id],ownerJobs:jobs,mail:0},null,2));
+   } else if(["new-priced","new-mixed"].includes(c.id)){
+    expect(JSON.parse(row.extractedJson!).firstContactProducts).toBeNull();expect(row.items).toHaveLength(0);expect(html).not.toContain("Locally read products");
+   } else if(["first-visual","first-ocr"].includes(c.id)){
     expect((await db.contact.findUniqueOrThrow({where:{id:row.contactId!},select:{kind:true}})).kind).toBe("UNKNOWN");expect(row.reviewReason).toBe(unknownImageTitle);expect(row.items).toEqual([]);expect(jobs).toEqual([]);expect(passive).toBe(true);
     expect(heldReviews).toBe(0);expect(html).not.toContain("Verify the sender before re-reading");expect(html).not.toContain("Review the original request");expect(html).not.toContain("Re-read with vision");
     expect(row.attachments[0].sha256).toBe(createHash("sha256").update(card).digest("hex"));
@@ -148,5 +182,5 @@ it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time imag
   expect(await counts()).toEqual(before);
   writeFileSync(path.join(receipt,"unestablished-image-controls.json"),JSON.stringify({before,after:await counts(),outbox:0,external:failures,transport,
     staleBodyAndContactRemainActionable:true,noAutoContactLink:true}));
- });}finally{fetch.mockRestore();await rawDb.$disconnect();}
+ });}finally{fetch.mockRestore();vi.unstubAllEnvs();await rawDb.$disconnect();}
 },600000);

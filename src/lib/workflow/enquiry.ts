@@ -26,6 +26,7 @@ import { orderedTableDeclaration,orderedPngRowsMatch,orderedTablePendingDetail,r
 import { readIntactTableObservation } from "./retainedTableObservation";
 import { attachmentIntegrityDetail, proveAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
 import { passiveImageIntake, passiveCardReason, passiveCardExceptionReason, passiveImageReason } from "./passiveImageIntake";
+import { readFirstContactLocalProducts } from "./firstContactLocalProducts";
 import { hasRecordedEmailAuthenticationFailure, inboundImageAttachmentHint, proveUnknownImageHold, unknownImageTitle } from "./unknownSenderImageHold";
 import { proveAuthoredSingleCardDemand, provePassiveNamedCardException } from "./singleCardDemand";
 import { observeAuthoredCardPacket, passivePartialCard } from "./authoredCardEvidence";
@@ -855,6 +856,10 @@ export async function extractEnquiryById(
         (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL"
         ? proveUnknownImageHold({enquiryId:enquiry.id,contactId:enquiry.contactId,source:sourceMessage,authoredBody:email.body,files:enquiry.attachments,readings:packageResult.documents})
         : null;
+      // An unestablished identity cannot authorize external vision or supplier mail, but does not prevent local reading.
+      const firstContactProducts=imageHold && packageResult?.documents.length===1
+        ? await readFirstContactLocalProducts({anchor:imageHold,authored:email.body,files:enquiry.attachments,
+            text:packageResult.documents[0].analysis.text,readOriginal:readAttachment}) : null;
       const reason=imageHold ? unknownImageTitle :
         sourceEmailFrom.contradictory ? contradictoryEmailSenderReason :
         authenticationFailure ? "The email reported an authentication failure. The original images were not sent to AI." :
@@ -869,7 +874,7 @@ export async function extractEnquiryById(
       if(updateEnquiryStatus) await db.enquiry.updateMany({
         where:{id:enquiry.id,contactId:enquiry.contactId,rawText:enquiry.rawText,status:{in:["NEW","EXTRACTING","NEEDS_REVIEW","READY"]}},
         data:{status:"NEEDS_REVIEW",requiresReview:true,reviewReason:reason,
-          extractedJson:stringifyJson({...parseJson<Record<string,unknown>>(enquiry.extractedJson,{}),argusUnknownImageHold:imageHold})},
+          extractedJson:stringifyJson({...parseJson<Record<string,unknown>>(enquiry.extractedJson,{}),argusUnknownImageHold:imageHold,firstContactProducts})},
       });
       await options.onTerminalEmailExtraction?.(true);
       return {items:enquiry.items.length,requiresReview:true};

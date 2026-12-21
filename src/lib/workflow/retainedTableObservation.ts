@@ -52,7 +52,11 @@ export async function readIntactTableObservation(diagnostic:Diagnostic, attachme
 /** Read from a hash-bound stored PNG, with explicit local language data only.
  * This parser cannot establish the PNG's purpose in the current email. */
 export async function readIntactLocalPng(f:Stored,readOriginal:(location:string)=>Promise<Buffer>) {
-  const dataPath=process.env.ARGUS_LOCAL_TABLE_OCR_DATA;
+  return readIntactLocalRaster(f,readOriginal,"PNG",process.env.ARGUS_LOCAL_TABLE_OCR_DATA);
+}
+
+/** Strictly local PNG/JPEG decoder with unchanged size and dual-read limits. */
+export async function readIntactLocalRaster(f:Stored,readOriginal:(location:string)=>Promise<Buffer>,format:"PNG"|"JPEG",dataPath:string|undefined) {
   if (!dataPath || !path.isAbsolute(dataPath) || /^[/\\]{2}/.test(dataPath) || path.basename(dataPath)!=="eng.traineddata") return null;
   if(!/^[a-f0-9]{64}$/.test(f.sha256)||!Number.isSafeInteger(f.sizeBytes)||f.sizeBytes<33||f.sizeBytes>MAX_FILE)return null;
   try {
@@ -60,10 +64,12 @@ export async function readIntactLocalPng(f:Stored,readOriginal:(location:string)
     if(!dataStat.isFile()||dataStat.size<1||dataStat.size>MAX_DATA)return null;
     const original=await readOriginal(f.storagePath);
     if(original.length!==f.sizeBytes||createHash("sha256").update(original).digest("hex")!==f.sha256||
-      originalFrameCount(original,"PNG")!==1) return null;
-    const width=original.readUInt32BE(16), height=original.readUInt32BE(20);
-    if(!width||!height||width*height*16>MAX_PIXELS||width*4>6000||height*4>6000)return null;
+      originalFrameCount(original,format)!==1) return null;
     const sharp=(await import("sharp")).default;
+    const meta=await sharp(original,{limitInputPixels:MAX_PIXELS/16,failOn:"warning"}).metadata();
+    if(meta.format!==format.toLowerCase()||(meta.orientation!==undefined&&meta.orientation!==1))return null;
+    const width=meta.width,height=meta.height;
+    if(!width||!height||width*height*16>MAX_PIXELS||width*4>6000||height*4>6000)return null;
     const image=sharp(original,{limitInputPixels:MAX_PIXELS/16,failOn:"warning"}).resize(width*4,height*4,{kernel:"lanczos3"}).greyscale();
     const threshold=otsuThreshold(await image.clone().raw().toBuffer());
     if(threshold===null)return null;

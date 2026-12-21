@@ -56,7 +56,8 @@ import { enquiryNextStep, enquiryReviewPresentation, enquiryTab, enquiryTabHref 
 import { attachmentIntegrityDetail, attachmentIntegrityTitle, currentAttachmentIntegrityDiagnostic,
   integrityContactSelect, readAttachmentIntegrityDiagnostic } from "@/lib/workflow/attachmentIntegrityDiagnostic";
 import { currentUnknownImageIds } from "@/lib/enquiries/current-unknown-image";
-import { unknownImageDetail,unknownImageTitle } from "@/lib/workflow/unknownSenderImageHold";
+import { currentFirstContactProducts,localProductsDetail } from "@/lib/workflow/firstContactLocalProducts";
+import { readUnknownImageHold,unknownImageDetail,unknownImageTitle } from "@/lib/workflow/unknownSenderImageHold";
 import { currentPartialCardIds } from "@/lib/enquiries/current-partial-card";
 import { passiveCardDetail, passiveCardReason, passiveCardExceptionDetail, passiveCardExceptionReason, passiveImageDetail, passiveImageReason, readPassiveImageIntake } from "@/lib/workflow/passiveImageIntake";
 import {currentUnverifiedOrderedTable,orderedTablePendingDetail,orderedTablePendingTitle} from "@/lib/workflow/orderedPngTable";
@@ -215,6 +216,8 @@ export default async function EnquiryDetailPage({
     && !sourceMeta.attachmentFetchIncomplete && !sourceMeta.bodyTruncated && (originalMessage.body?.length ?? 0) < 20_000;
   const tablePending=await currentUnverifiedOrderedTable(enquiry,enquiry.items.length).catch(()=>false);
   const unknownImage=enquiry.reviewReason===unknownImageTitle && (await currentUnknownImageIds([enquiry])).has(enquiry.id);
+  const localImageProducts=unknownImage?currentFirstContactProducts(enquiry.extractedJson,readUnknownImageHold(enquiry)):null;
+  const attachmentDetail=localImageProducts?localProductsDetail:unknownImageDetail;
   const imageIntake = readPassiveImageIntake(enquiry);
   const currentCard=imageIntake?.kind==="ATTACHMENT_CARD_OBSERVED" && (await currentPartialCardIds([enquiry])).has(enquiry.id);
   const passiveImage = unknownImage || !!(imageIntake && (imageIntake.kind!=="ATTACHMENT_CARD_OBSERVED" || currentCard) && !enquiry.items.length && originalMessage?.channel==="EMAIL" &&
@@ -493,7 +496,7 @@ export default async function EnquiryDetailPage({
     requestReview,
     passiveProducts,
     passiveImage,
-    partialCard:unknownImage?{title:unknownImageTitle,detail:unknownImageDetail}:partialCard?{title:cardTitle,detail:cardDetail}:null,
+    partialCard:unknownImage?{title:unknownImageTitle,detail:attachmentDetail}:partialCard?{title:cardTitle,detail:cardDetail}:null,
     attachmentIntegrity:attachmentIntegrity?{title:attachmentIntegrityTitle,detail:attachmentIntegrityDetail}:tablePending?{title:orderedTablePendingTitle,detail:orderedTablePendingDetail}:null,
     productCount: enquiry.items.length,
     productBlockers: total - readyForRfq,
@@ -631,7 +634,10 @@ export default async function EnquiryDetailPage({
         <section id="products" aria-labelledby="products-title" className="min-w-0 space-y-4">
         {attachmentIntegrity || passiveImage || tablePending ? <div className="space-y-1 rounded-control border border-line p-4">
           <h2 id="products-title" className="text-sm font-semibold text-ink">{unknownImage?unknownImageTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:passiveImageReason}</h2>
-          <p className="text-sm text-soft">{unknownImage?unknownImageDetail:attachmentIntegrity?attachmentIntegrityDetail:tablePending?orderedTablePendingDetail:partialCard?cardDetail:passiveImageDetail}</p>
+          <p className="text-sm text-soft">{unknownImage?attachmentDetail:attachmentIntegrity?attachmentIntegrityDetail:tablePending?orderedTablePendingDetail:partialCard?cardDetail:passiveImageDetail}</p>
+          {localImageProducts ? <ol aria-label="Locally read products">{localImageProducts.rows.map(r=><li key={r.ordinal}>
+            {r.ordinal}. {r.description} · {r.quantityLiteral} {r.unit} · {r.catalogue.state==="UNKNOWN"?"Stock unknown":"Catalogue available at check: "+r.catalogue.available+" "+r.unit}
+          </li>)}</ol>:null}
         </div> : passiveProducts ? <PassiveProductEvidence lines={enquiry.items.map(item => {
           const readiness = procurementReadiness(item);
           const { procurementEvidence } = parseJson<Partial<PacketItem>>(item.extractedJson, {});

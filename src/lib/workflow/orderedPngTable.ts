@@ -40,7 +40,7 @@ function knownStockReader(source:ProcessedPackageDocument["analysis"]):"not-used
   return null;
 }
 
-function stockTextDisagrees(text:string, rows:ReadonlyArray<{cells:[string,string,string,string]}>):boolean {
+export function stockTextDisagrees(text:string, rows:ReadonlyArray<{cells:[string,string,string,string]}>):boolean {
   const found=new Set<number>();
   const normalize=(value:string)=>value.replace(/[\t \u00a0]+/g," ").trim();
   for(const line of text.split(/\r?\n/).map(normalize)){

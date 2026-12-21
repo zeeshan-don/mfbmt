@@ -249,8 +249,8 @@ function compareVisualTableReads(
 // Activated buyer tables require all visible OCR rows, not a promising subset.
 // Each physical row is consecutive and agrees with a separately stated count in
 // the current buyer's message. Exactly four labelled columns, single-line cells.
-export function readOrderedVisualCells(passes:readonly VisualTableOcrPass[], count:number,width:number,height:number) {
-  if(!Number.isInteger(count)||count<1||count>30||passes.length!==2||
+export function readOrderedVisualCells(passes:readonly VisualTableOcrPass[], count:number|null,width:number,height:number) {
+  if((count!==null&&(!Number.isInteger(count)||count<1||count>30))||passes.length!==2||
      passes[0]?.profile!=="sparse-lanczos"||passes[1]?.profile!=="sparse-lanczos-binarized"||
      passes[0].tsv===passes[1].tsv) return null;
   const read=(p:VisualTableOcrPass)=>{
@@ -260,7 +260,7 @@ export function readOrderedVisualCells(passes:readonly VisualTableOcrPass[], cou
     if(h<8)return null;
     const lines=collate(pass.words,h);
     const [header,...body]=lines;
-    if(!header||header.length!==4||body.length!==count||
+    if(!header||header.length!==4||body.length<1||body.length>30||(count!==null && body.length!==count)||
       !/^(line|item|no|sr|serial)$/i.test(label(header[0].text))||!HEADER_DESC.test(label(header[1].text))||
       !HEADER_QTY.test(label(header[2].text))||!HEADER_UNIT.test(label(header[3].text))||
       header.some((w,i)=>i>0&&w.left-right(header[i-1])<h))return null;
@@ -286,7 +286,7 @@ export function readOrderedVisualCells(passes:readonly VisualTableOcrPass[], cou
     return {headers:header.map(w=>w.text),rows};
   };
   const a=read(passes[0]),b=read(passes[1]);
-  if(!a||!b||a.headers.some((v,i)=>v!==b.headers[i])||
+  if(!a||!b||a.rows.length!==b.rows.length||a.headers.some((v,i)=>v!==b.headers[i])||
      a.rows.some(({cells,bounds},i)=>cells.some((v,j)=>v!==b.rows[i].cells[j]||
        !samePosition(bounds[j],b.rows[i].bounds[j]))))return null;
   return a;
