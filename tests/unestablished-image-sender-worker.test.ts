@@ -148,7 +148,7 @@ it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time imag
     const local=JSON.parse(row.extractedJson!).firstContactProducts;
     expect(local?.rows?.map((r:{description:string;quantity:number;unit:string})=>[r.description,r.quantity,r.unit])).toEqual(expectedTables[c.id].map(([d,q])=>[d,q,"PCS"]));
     expect(local).toMatchObject({sourceSha:row.attachments[0].sha256,attachmentId:row.attachments[0].id,messageId:msg.id});
-    if(c.id==="new-camera-jpeg")expect(local.imageFrame).toEqual({displayWidth:1980,displayHeight:660,orientation:6,ocrScale:1});
+    if(c.id==="new-camera-jpeg")expect(local.imageFrame).toEqual({displayWidth:1980,displayHeight:660,orientation:6,ocrScale:1.5});
     expect(local.rows.every((r:{bounds:unknown[]})=>r.bounds.length===4)).toBe(true);
     expect(local.rows.map((r:{catalogue:{available:number|null}})=>r.catalogue.available)).toEqual(c.id==="new-local-png"?[23,null]:[null,null]);
     expect((await activeEnquiryRows(12)).find(e=>e.id===row.id)).toMatchObject({itemCount:2,stageLabel:"Products read locally"});

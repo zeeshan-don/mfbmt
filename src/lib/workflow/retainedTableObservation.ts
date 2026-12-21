@@ -73,11 +73,12 @@ export async function readIntactLocalRaster(f:Stored,readOriginal:(location:stri
     const width=adaptive?(meta.autoOrient?.width??meta.width):meta.width;
     const height=adaptive?(meta.autoOrient?.height??meta.height):meta.height;
     if(!width||!height||width*height>limit)return null;
-    const scale=adaptive?Math.floor(Math.min(4,Math.sqrt(MAX_PIXELS/(width*height)),6000/width,6000/height)):4;
-    if(scale<1||width*height*scale*scale>MAX_PIXELS||width*scale>6000||height*scale>6000)return null;
+    const scale=adaptive?Math.floor(4*Math.min(4,Math.sqrt(MAX_PIXELS/(width*height)),6000/width,6000/height))/4:4;
+    const targetW=Math.round(width*scale),targetH=Math.round(height*scale);
+    if(scale<1||targetW*targetH>MAX_PIXELS||targetW>6000||targetH>6000)return null;
     let image=sharp(original,{limitInputPixels:limit,failOn:"warning"});
     if(adaptive)image=image.rotate();
-    image=image.resize(width*scale,height*scale,{kernel:"lanczos3"}).greyscale();
+    image=image.resize(targetW,targetH,{kernel:"lanczos3"}).greyscale();
     const threshold=otsuThreshold(await image.clone().raw().toBuffer());
     if(threshold===null)return null;
     const [plain,binary]=await Promise.all([image.clone().png().toBuffer(),image.clone().threshold(threshold).png().toBuffer()]);
