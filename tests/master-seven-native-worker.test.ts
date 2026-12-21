@@ -14,6 +14,8 @@ import { buildPlanPayload } from "../src/lib/unattended/planning";
 import { getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
 import { webSearchAdapter } from "../src/lib/sourcing/adapters/web";
 import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
+import { readAttachment } from "../src/lib/storage";
+import { makeCurrentOfficeQuote } from "./fixtures/supplierOptionOffice";
 
 const body = "DEAR SIR,\n\nPLEASE QUOTE U SBETS PRICE FOR THE FOLLOWING ITEM.\n\n1.SS BOLT 16X70-30NOS\n2.SS SELF LOCKING NUT M16-50NOS\n3.MS TAPPING BOLT FULL THREAD M20X40-50NOS\n4.MS NUT&BOLT 20X70-80NOS\n5.MS NUT&BOLT 16X60-50NOS\n6.MS NUT&BOLT 12X50-50NOS\n7.MS NUT&BOLT 18X80-12NOS";
 // Transcribed separately from the source. Do not derive these expectations from the parser.
@@ -24,6 +26,8 @@ const expected = [
 const buyer = "buyer@seven-qa.test", sales = "sales@seven-qa.test", proc = "procurement@seven-qa.test";
 const vendor = "sales@precision-fasteners.test", site="https://precision-fasteners.test", page=site+"/catalogue/fasteners";
 type Scenario="unavailable"|"zero"|"partial"|"full";
+type MailAttachment={filename:string;text:string}|{filename:string;mime:string;bytes:Buffer};
+const fileBytes=(f:MailAttachment)=>"bytes" in f?f.bytes:Buffer.from(f.text);
 const scenarios:Scenario[]=process.env.ARGUS_QA_SCENARIO==="unavailable"?["unavailable"]:["unavailable","zero","partial","full"];
 it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current seven-line enquiry from Gmail with %s starting inventory", async scenario=>{
  assertIsolatedTestEnvironment();expect(process.env.ARGUS_TRANSPORT).toBe("recording");
@@ -31,7 +35,8 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
  const start=Date.now(), id="seven-"+scenario, mid="<"+id+"@seven-qa.test>";
  const tenant=await rawDb.organization.create({data:{slug:id+"-"+randomUUID(),name:"Fixture Industrial Buyer",country:"AE",inventoryMode:"STOCK_FIRST"}});
  const nativeCsv=process.env.ARGUS_QA_SUPPLIER_MIME==="1"&&scenario==="unavailable";
- const inbound:Array<{id:string;from:string;subject:string;parent:string;body:string;file?:{filename:string;text:string}}>=[], fetchedFiles:string[]=[];
+ const nativeOffice=process.env.ARGUS_QA_SUPPLIER_OFFICE==="1"&&scenario==="unavailable";
+ const inbound:Array<{id:string;from:string;subject:string;parent:string;body:string;thread?:string;file?:MailAttachment;companions?:MailAttachment[]}>=[], fetchedFiles:string[]=[];
  const unexpected:string[]=[],obsTime=new Date(start-2000).toISOString();
  const fetchMock=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
   const u=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);
@@ -43,11 +48,18 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
    if(p==="messages")return Response.json({messages:box===sales?[{id}]:inbound.map(r=>({id:r.id}))});
    if(p==="history")return Response.json({historyId:String(661+inbound.length),history:box===proc?inbound.map((r,i)=>({id:String(662+i),messagesAdded:[{message:{id:r.id,labelIds:["INBOX"]}}]})):[]});
    const incoming=box===proc&&inbound.find(r=>p==="messages/"+r.id);
-   const fileMessage=box===proc&&inbound.find(r=>r.file&&p==="messages/"+r.id+"/attachments/quote");
-   if(fileMessage&&fileMessage.file){const bytes=Buffer.from(fileMessage.file.text);fetchedFiles.push(fileMessage.id);return Response.json({data:bytes.toString("base64url"),size:bytes.length});}
+   const route=p.match(/^messages\/([^/]+)\/attachments\/(quote(?:-\d+)?)$/);
+   const fileMessage=box===proc&&route&&inbound.find(r=>r.file&&r.id===route[1]);
+   if(fileMessage&&fileMessage.file&&route){
+    const f=[fileMessage.file,...(fileMessage.companions??[])][route[2]==="quote"?0:Number(route[2].slice(6))];
+    if(f){const bytes=fileBytes(f);fetchedFiles.push(fileMessage.id);return Response.json({data:bytes.toString("base64url"),size:bytes.length});}
+   }
    if(incoming){const headers=[{name:"From",value:incoming.from},{name:"To",value:proc},{name:"Subject",value:incoming.subject},{name:"In-Reply-To",value:incoming.parent},{name:"Message-ID",value:"<"+incoming.id+"@precision-fasteners.test>"}];const text={mimeType:"text/plain",body:{data:Buffer.from(incoming.body).toString("base64url")}};
-    const payload=incoming.file?{mimeType:"multipart/mixed",headers,parts:[text,{mimeType:"text/csv",filename:incoming.file.filename,headers:[{name:"Content-Disposition",value:"attachment; filename="+incoming.file.filename}],body:{attachmentId:"quote",size:Buffer.byteLength(incoming.file.text)}}]}:{...text,headers};
-    return Response.json({id:incoming.id,threadId:"proc-"+id,internalDate:String(Date.now()),labelIds:["INBOX"],payload});}
+    const payload=incoming.file?{mimeType:"multipart/mixed",headers,parts:[text,...[incoming.file,...(incoming.companions??[])].map((f,j)=>({
+      mimeType:"mime" in f?f.mime:"text/csv",filename:f.filename,headers:[{name:"Content-Disposition",value:"attachment; filename="+f.filename}],
+      body:{attachmentId:j>0?"quote-"+j:"quote",size:fileBytes(f).length},
+    }))]}:{...text,headers};
+    return Response.json({id:incoming.id,threadId:incoming.thread??"proc-"+id,internalDate:String(Date.now()),labelIds:["INBOX"],payload});}
    if(p==="messages/"+id&&box===sales)return Response.json({id,threadId:id,internalDate:String(start),labelIds:["INBOX"],
     payload:{mimeType:"text/plain",headers:[{name:"From",value:buyer},{name:"To",value:sales},{name:"Subject",value:"Fastener quote request"},{name:"Message-ID",value:mid}],body:{data:Buffer.from(body).toString("base64url")}}});
   }
@@ -180,6 +192,63 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
     const negatives={state:neg.attachmentState,rows:neg.rows?.length??0,confirmedOffers:await db.sourcingOfferVersion.count(),customerQuotes:await db.customerQuotation.count(),purchaseOrders:await db.purchaseOrder.count(),ownerTasks:attention.length,negotiations:await db.outboundMessage.count({where:{kind:"SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"}}),unconfiguredFetch:unexpected};
     writeFileSync(join(receipt,"native-supplier-attachment.json"),JSON.stringify({pin:process.env.ARGUS_INTEGRATION_SHA,source:"Exact 7 anonymous products from section 12; synthetic supplier covers and CSV, genuine Gmail attachment fetch and application DB",sha256:hash,bytes:Buffer.byteLength(doc.text),providerFetched:fetchedFiles,saved:read.documents,rows:revisedRows.map((r:any)=>[r.lineNo,r.unitPrice,r.currency,r.locator?.attachmentSha256]),negatives},null,2));
     expect(fetchedFiles).toContain(wrong);expect(negatives).toEqual({state:"UNRESOLVED",rows:0,confirmedOffers:0,customerQuotes:0,purchaseOrders:0,ownerTasks:0,negotiations:1,unconfiguredFetch:[]});
+   }
+   if(nativeOffice){
+    const sample=(price:number):[number,string,number,string,number,string][]=>expected.map(([d,n],i)=>[i+1,d,n,"NOS",i===2?price:Number(prices[i]),"AED"]);
+    const pdfDoc:MailAttachment={filename:"current-quote.pdf",mime:"application/pdf",bytes:await makeCurrentOfficeQuote("PDF",sample(1.46))};
+    const xlsxDoc:MailAttachment={filename:"current-quote.xlsx",mime:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",bytes:await makeCurrentOfficeQuote("XLSX",sample(1.44))};
+    const formulas:MailAttachment={...xlsxDoc,filename:"formula-quote.xlsx",bytes:await makeCurrentOfficeQuote("XLSX",sample(1.44),true)};
+    const malformed:MailAttachment={filename:"broken-quote.pdf",mime:"application/pdf",bytes:Buffer.from("%PDF-1.7\n"+"Not a valid PDF document. ".repeat(24))};
+    const cover="Please find attached our quotation.";
+    const submit=(id:string,files:MailAttachment[],body=cover,thread=follow.providerThreadId!)=>{
+     inbound.push({id,from:vendor,parent:follow.providerMessageId!,subject:"Re: "+follow.subject,body,thread,file:files[0],companions:files.slice(1)});
+    };
+    const find=(id:string)=>db.supplierEmailReply.findFirst({where:{externalMessageId:"<"+id+"@precision-fasteners.test>"},
+      include:{attachments:true}});
+    const rowsOut=[];
+    for(const [doc,format,price] of [[pdfDoc,"PDF",1.46],[xlsxDoc,"XLSX",1.44]] as const){
+     const id="office-"+format.toLowerCase(),hash=createHash("sha256").update(fileBytes(doc)).digest("hex");
+     submit(id,[doc]);
+     expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true});
+     const reply=await find(id);
+     expect(reply,JSON.parse(reply?.extractedJson??"{}").attachmentNote).toMatchObject({matchingStatus:"MATCHED",extractionStatus:"EXTRACTED",mailboxRole:"PROCUREMENT",providerThreadId:follow.providerThreadId});
+     expect(reply?.attachments).toHaveLength(1);
+     expect(reply?.attachments[0]).toMatchObject({sha256:hash,sizeBytes:fileBytes(doc).length,filename:doc.filename});
+     expect(await readAttachment(reply!.attachments[0].storagePath)).toEqual(fileBytes(doc));
+     const data=JSON.parse(reply?.extractedJson??"{}");
+     expect(data).toMatchObject({attachmentState:"COMPLETE",commerciallyUsable:false});
+     expect(data.exactRebind).toBeUndefined();
+     expect(data.rows.map((r:any)=>[r.lineNo,r.description,r.quotedQty,r.quotedUnit,r.unitPrice,r.currency])).toEqual(sample(price));
+     expect(data.rows[2].locator).toMatchObject(format==="PDF"?
+        {filename:doc.filename,attachmentSha256:hash,page:1,row:4,sheet:null,tableId:"pdf:1:1",cells:[{address:"column 1, row 4",value:"3"},{address:"column 2, row 4",value:expected[2][0]},{address:"column 3, row 4",value:"50"},{address:"column 4, row 4",value:"NOS"},{address:"column 5, row 4",value:"1.46"},{address:"column 6, row 4",value:"AED"}]}:
+        {filename:doc.filename,attachmentSha256:hash,page:null,row:5,sheet:"Supplier offers",cells:[{address:"A5",value:3},{address:"B5",value:expected[2][0]},{address:"C5",value:50},{address:"D5",value:"NOS"},{address:"E5",value:1.44},{address:"F5",value:"AED"}]});
+     rowsOut.push({format,hash,sha256:reply?.attachments[0].sha256,values:data.rows});
+    }
+    submit("office-body-price",[pdfDoc],cover+"\nUnit price for line 3 is 99.00 AED, not the document price.");
+    submit("office-mixed",[pdfDoc,xlsxDoc]);
+    submit("office-broken",[malformed]);
+    submit("office-formula",[formulas]);
+    submit("office-wrong-thread",[xlsxDoc],cover,"different-procurement-conversation");
+    expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true});
+    const held=[];
+    for(const reason of ["body-price","mixed","broken","formula"]){
+     const saved=await find("office-"+reason);
+     expect(saved).toMatchObject({matchingStatus:"UNMATCHED",mailboxRole:"PROCUREMENT"});
+     const json=JSON.parse(saved?.extractedJson??"{}");
+     expect(json).toMatchObject({attachmentState:"UNRESOLVED",commerciallyUsable:false,rows:[]});
+     expect(json.attachmentNote).toBeTruthy();
+     if(reason!=="mixed")expect(saved?.attachments).toHaveLength(1);
+     held.push({reason,state:json.attachmentState,note:json.attachmentNote});
+    }
+    expect(await find("office-wrong-thread")).toBeNull();
+    const totals={offers:await db.sourcingOfferVersion.count(),quotes:await db.customerQuotation.count(),orders:await db.purchaseOrder.count(),
+      extraSend:await db.outboundMessage.count({where:{kind:"SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"}})-1,
+      ownerWork:(await getOwnerWorkQueue({limit:100})).items.filter(x=>x.dealKey.includes(e.id)).length};
+    expect(totals).toEqual({offers:0,quotes:0,orders:0,extraSend:0,ownerWork:0});
+    expect(unexpected).toEqual([]);
+    writeFileSync(join(receipt,"native-supplier-office-attachments.json"),JSON.stringify({
+     pin:process.env.ARGUS_INTEGRATION_SHA,rows:rowsOut,held,totals,wrongConversation:false,network:unexpected,
+    },null,2));
    }
    const countBefore=await db.supplierEmailReply.count();await syncEmailIntake({trigger:"poll"});expect(await db.supplierEmailReply.count()).toBe(countBefore);expect(await db.outboundMessage.count({where:{kind:"SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"}})).toBe(1);
 

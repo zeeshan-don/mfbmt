@@ -207,15 +207,18 @@ export async function ingestRecordedOptionReply(input:Reply,body:string):Promise
  if(!statedOptions&&!/^rec-[a-z0-9-]+$/i.test(parent))return null;
  const organizationId=await requireTenantId();
  const row=/^rec-[a-z0-9-]+$/i.test(parent)?await db.outboundMessage.findFirst({where:{organizationId,kind:{in:[OPTIONS_REHEARSAL_KIND,OPTIONS_RECORDED_NEGOTIATION]},
-    status:"SENT",providerMessageId:parent},select:{id:true,recipient:true,metadataJson:true,subject:true,sentAt:true,relatedId:true}}):null;
+    status:"SENT",providerMessageId:parent},select:{id:true,recipient:true,metadataJson:true,subject:true,sentAt:true,relatedId:true,providerThreadId:true}}):null;
  if(!statedOptions&&!row)return null;
  const meta=parseJson<Meta>(row?.metadataJson,{});
  const from=address(input.from),to=address(input.mailboxAddress);
  const hold={handled:true as const,status:"UNMATCHED" as const,reason:"This options-only response was not bound to a current test delivery."};
  const hasFiles=Boolean(input.attachments?.length||input.attachmentFetchIncomplete);
+ const officeAttachment=input.attachments?.some(f=>/\.(?:pdf|xlsx)$/i.test(f.filename));
  const native=input.providerReceivedAt;const received=native??input.receivedAt??new Date();const now=sourcingNow();
  if(!from||!to||!row||!row.sentAt||!meta.supplierId||!meta.correlation||(!meta.lineId&&!meta.members?.length)||meta.mode!=="OPTIONS_ONLY"||
     row.recipient!==from||meta.from!==to||input.mailboxRole!=="PROCUREMENT"||(hasFiles&&!native)||found.length!==1||
+    (officeAttachment&&(!row.providerThreadId||row.providerThreadId!==input.providerThreadId||
+      !/^[a-z0-9_+=./-]{1,512}$/i.test(input.providerNativeReplyId??"")))||
     found[0]!==meta.correlation||!Number.isFinite(received.valueOf())||received<row.sentAt||received>now||!body.trim()||body.length>10000||!input.externalMessageId?.trim())return hold;
  const [mailboxRow,blocked,supplier]=await Promise.all([
   db.mailboxConnection.findFirst({where:{organizationId,role:"PROCUREMENT"},select:{address:true,status:true,provider:true}}),

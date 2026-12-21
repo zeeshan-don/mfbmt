@@ -4,6 +4,7 @@ import { parseInboundBody } from "../email/inboundBody";
 import { assertAllowedUpload, readAttachment, saveBuffer, storageDriver } from "../storage";
 import { buildTenantAttachmentKey } from "../storage-config";
 import { readOptionMatrices } from "./sourceOptionsReplyRows";
+import { readOfficeOptionTable } from "./sourceOptionsOfficeTable";
 import type { OptionMember } from "./sourceOptionsGroup";
 const sha=(b:Buffer|string)=>createHash("sha256").update(b).digest("hex");
 const okCover=(s:string)=>/^(?:(?:dear|hello|hi)\s+(?:team|sir|procurement)[,.!]?\s*)?(?:(?:please |kindly )?(?:find|see) (?:our |the )?attached (?:our |the )?(?:supplier )?(?:quotation|quote|offer)(?: (?:as requested|for your review))?|(?:our |the )?(?:quotation|quote|offer) (?:is )?attached)[.,!]*(?:\s+(?:thanks|thank you|regards)[.,!]*)?$/i.test(s.replace(/\s+/g," ").trim());
@@ -18,13 +19,14 @@ export async function readRecordedAttachmentOptions(i:Context){
  if(i.files.length!==1||i.incomplete)return no("The supplier attachment set is incomplete or contains multiple documents; no offer was inferred.");
  if(storageDriver!=="local"||!i.members.length)return no("The attachment cannot be retained and read in this local evidence lane.");
  const {filename,buffer}=i.files[0];
- if(!Buffer.isBuffer(buffer)||!buffer.length||buffer.length>128*1024||!/^[-\w() .]{1,110}\.(?:csv|tsv)$/i.test(filename))return no("This attachment format or size is not supported by the local tabular offer reader.");
- const check=assertAllowedUpload(buffer,filename);
- if(!check.ok||check.filename!==filename||!["CSV","TSV"].includes(check.detection?.format??""))return no("The attachment did not pass the file-type and size checks.");
  const lower=filename.toLowerCase();
- if(!((lower.endsWith(".csv")&&check.detection?.format==="CSV")||(lower.endsWith(".tsv")&&check.detection?.format==="TSV")))return no("Filename and decoded document type disagree.");
+ const extension=lower.match(/\.(csv|tsv|pdf|xlsx)$/)?.[1];
+ if(!Buffer.isBuffer(buffer)||!buffer.length||buffer.length>128*1024||!/^[\-\w() .]{1,110}\.(?:csv|tsv|pdf|xlsx)$/i.test(filename)||!extension)return no("This attachment format or size is not supported by the local tabular offer reader.");
+ const check=assertAllowedUpload(buffer,filename);
+ if(!check.ok||check.filename!==filename)return no("The attachment did not pass the file-type and size checks.");
+ if(check.detection?.format!==extension.toUpperCase()||check.detection.extensionMismatch)return no("Filename and decoded document type disagree.");
  const hash=sha(buffer),id=sha(JSON.stringify(["local-options-doc-v1",i.organizationId,i.provider,i.externalMessageId,filename,hash]));
- const key=buildTenantAttachmentKey(i.organizationId,id,i.receivedAt.toISOString().slice(0,7),lower.endsWith(".csv")?".csv":".tsv");
+ const key=buildTenantAttachmentKey(i.organizationId,id,i.receivedAt.toISOString().slice(0,7),"."+extension);
  let raw:Buffer;
  try{
   const saved=await saveBuffer(buffer,key,check.mime);raw=await readAttachment(key);
@@ -37,7 +39,12 @@ export async function readRecordedAttachmentOptions(i:Context){
  files:[{...file,extractionNote:note}]});
  if(!okCover(current.text)||current.tables.length)return ret("The current cover message does not unambiguously identify the attachment as its sole quotation.");
  let cells:string[][];
- try{
+ let nativeOffice:Awaited<ReturnType<typeof readOfficeOptionTable>>|null=null;
+ if(extension==="pdf"||extension==="xlsx"){
+  nativeOffice=await readOfficeOptionTable(raw,extension==="pdf"?"PDF":"XLSX");
+  if(!nativeOffice.ok)return ret(nativeOffice.note);
+  cells=nativeOffice.matrix;
+ }else try{
   const txt=new TextDecoder("utf-8",{fatal:true}).decode(raw);
   if(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(txt))return ret("The attachment contains unsupported control characters.");
   cells=parse(txt,{delimiter:lower.endsWith(".csv")?",":"\t",bom:true,skip_empty_lines:true,relax_column_count:false,max_record_size:8000});
@@ -50,6 +57,6 @@ export async function readRecordedAttachmentOptions(i:Context){
  const state=complete?"COMPLETE" as const:"PARTIAL" as const;
  const note=complete?"Every attachment row was read as a nonbinding supplier option.":"Some attachment rows lack an unambiguous RFQ line or stated commercial fields. The original file and recognized rows are retained; pricing remains blocked.";
  return {state,note,files:[{...file,extractionStatus:complete?"TEXT_OK":"NEEDS_REVIEW",processingStatus:complete?"COMPLETED":"PARTIAL",extractionNote:note}],
- proposals:{...extracted,unansweredLineIds:unanswered,responseCoverage:unanswered.length?"PARTIAL_RFQ_RESPONSE":"ALL_RFQ_LINES_REPRESENTED",documents:[{filename,sha256:hash,size:raw.length,status:state}],rows:extracted.rows.map(r=>({...r,locator:{...r.locator,filename,attachmentSha256:hash}}))}};
+ proposals:{...extracted,unansweredLineIds:unanswered,responseCoverage:unanswered.length?"PARTIAL_RFQ_RESPONSE":"ALL_RFQ_LINES_REPRESENTED",documents:[{filename,sha256:hash,size:raw.length,status:state}],rows:extracted.rows.map(r=>({...r,locator:{...r.locator,...(nativeOffice?.ok?nativeOffice.rows[r.locator.row-2]:{}),filename,attachmentSha256:hash}}))}};
 }
 
