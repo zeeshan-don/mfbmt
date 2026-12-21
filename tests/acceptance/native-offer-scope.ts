@@ -17,8 +17,17 @@ export async function exerciseNativeQuoteScope(input: {
   const submit=async(tag:string,from:string,body:string)=>{
     const msg={id:"mixed-reply-"+tag,from,subject:input.subject,thread:input.thread,parent:input.parent,body};
     await input.mail(msg);
-    await runNextJob("native-offer-scope",{organizationId:org,types:["INGEST_MESSAGE"]});
-    await runUnattendedForEnquiry(id);
+    const externalId="<"+msg.id+"@mixed.example>";
+    const key="sourcing-reply:GMAIL:"+externalId;
+    const queued=await db.backgroundJob.findFirstOrThrow({where:{idempotencyKey:key,type:"SOURCING_ENQUIRY"}});
+    expect(queued.status).toBe("QUEUED");
+    for(let i=0;i<10;i++){
+      const job=await runNextJob("native-offer-scope",{organizationId:org,types:["SOURCING_ENQUIRY"]});
+      if (!job.ran) break;
+      expect(job.outcome).toBe("completed");
+    }
+    const done=await db.backgroundJob.findUniqueOrThrow({where:{id:queued.id}});
+    expect(done.status).toBe("COMPLETED");expect(done.lastError).toBeNull();
   };
   const noPricing=async(tag:string)=>{
     expect(await db.customerQuotation.count({where:{enquiryId:id}}),tag+" cannot reach customer pricing").toBe(0);
