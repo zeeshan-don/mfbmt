@@ -1,3 +1,6 @@
+import {readCustomerOrderConfirmationDraft} from "../../src/lib/orders/customerOrderConfirmation";
+import SalesOrderPage from "@/app/(app)/orders/[id]/page";
+import {renderToStaticMarkup} from "react-dom/server";
 import {expect,vi} from "vitest";
 import {db} from "../../src/lib/db";
 import {approveAndSendApproval} from "../../src/lib/workflow/approvals";
@@ -9,7 +12,7 @@ import {getOwnerWorkQueue} from "../../src/lib/workflow/ownerWorkQueue";
 import fs from "node:fs";
 import path from "node:path";
 export type SimInbound={id:string;from:string;subject:string;body:string;thread:string;parent:string};
-export async function runSyntheticOwnerCycle(input:{id:string;quoteId:string;owner:string;buyer:string;sales:string;mail:(m:SimInbound)=>Promise<unknown>}){
+export async function runSyntheticOwnerCycle(input:{id:string;quoteId:string;owner:string;buyer:string;sales:string;verifyOrderConfirmationDraft?:boolean;mail:(m:SimInbound)=>Promise<unknown>}){
  const writes:Record<string,unknown>={};
  const save=()=>{if(process.env.ARGUS_INTEGRATION_RECEIPT_DIR)fs.writeFileSync(path.join(process.env.ARGUS_INTEGRATION_RECEIPT_DIR,"owner-cycle.json"),JSON.stringify(writes,null,2));};
  // This scenario must fail before any operation unless every address, database and transport is artificial.
@@ -44,6 +47,35 @@ export async function runSyntheticOwnerCycle(input:{id:string;quoteId:string;own
    expect(extract).toHaveBeenCalledTimes(1);expect(reviews).toHaveLength(1);expect(reviews[0].status).toBe("CONVERTED");expect(pos).toHaveLength(1);
    expect(pos[0].status).toMatch(/DRAFT|APPROVAL/);expect(approvals.filter(x=>x.type==="SUPPLIER_PO"&&x.contentHash)).toHaveLength(1);
    expect(getRecordedTransportMessages().map(r=>r.kind).sort()).toEqual(["CUSTOMER_QUOTE","RFQ_INITIAL"]);
+   if(input.verifyOrderConfirmationDraft){
+     const order=await db.salesOrder.findUniqueOrThrow({where:{id:reviews[0].salesOrderId!}});
+     writes.confirmationBinding=await db.salesOrder.findUniqueOrThrow({where:{id:order.id},select:{status:true,customerEmail:true,customerPoNumber:true,idempotencyKey:true,acceptanceSource:true,currency:true,quotationVersion:true,
+       quotation:{select:{status:true,version:true,sentChannel:true,sentAt:true,sentTo:true,providerMessageId:true,currency:true,validityDate:true,
+         items:{select:{id:true,quantity:true,unitPrice:true,unit:true,description:true}}}},
+       lines:{select:{customerQuotationItemId:true,description:true,quantity:true,unit:true,unitPrice:true}}}});
+     writes.confirmationSourceLedger=await db.sourcingMessage.findFirst({where:{enquiryId:input.id,kind:"CUSTOMER_QUOTE"},select:{
+       kind:true,status:true,operationKey:true,outboundMessageId:true,providerMessageId:true,mailboxRole:true,senderAddress:true,recipient:true,sentAt:true}});
+     writes.confirmationOutbox=await db.outboundMessage.findFirst({where:{kind:"CUSTOMER_QUOTATION"},select:{kind:true,status:true,operationKey:true,providerMessageId:true,recipient:true,sentAt:true}});
+     save();
+     const confirmation=await readCustomerOrderConfirmationDraft(order);
+     expect(confirmation).toMatchObject({from:input.sales,to:input.buyer,orderId:order.id});
+     expect(confirmation?.subject).toContain("SYN-OWNER-PO-27");
+     expect(confirmation?.body).toContain(desc+" | 5 pcs");
+     expect(await db.orderStatusEvent.count({where:{salesOrderId:order.id,entityType:"CustomerOrderConfirmationDraft",toStatus:"DRAFT"}})).toBe(1);
+     expect(await db.outboundMessage.count({where:{OR:[{kind:"CUSTOMER_ORDER_CONFIRMATION"},{recipient:input.buyer,kind:{not:"CUSTOMER_QUOTATION"}}]}})).toBe(0);
+     expect(await db.approval.count({where:{type:"CUSTOMER_ORDER_CONFIRMATION"}})).toBe(0);
+     const orderView=renderToStaticMarkup(await SalesOrderPage({params:Promise.resolve({id:order.id}),searchParams:Promise.resolve({})}));
+     expect(orderView).toContain("Customer order confirmation draft");
+     expect(orderView).toContain(confirmation!.subject);
+     expect(orderView).toContain("Not sent.");
+     await input.mail({id:"mixed-sales-linked",from:input.buyer,subject:"Re: "+capture[0].subject,body,thread,parent});
+     await runUnattendedForEnquiry(input.id);
+     expect(await db.orderStatusEvent.count({where:{salesOrderId:order.id,entityType:"CustomerOrderConfirmationDraft"}})).toBe(1);
+     expect(await db.purchaseOrder.count()).toBe(1);
+     writes.confirmationDraft={status:"DRAFT",role:"SALES",recipient:confirmation!.to,body:confirmation!.body,visible:true,replayDrafts:1};
+     save();
+   }
+
    // Finish this same observed deal. The installed fixture has mocked provider reads:
    // all outbound attempts, including deliberate repeat clicks, must stay on recording transport.
    expect(vi.isMockFunction(globalThis.fetch)).toBe(true);

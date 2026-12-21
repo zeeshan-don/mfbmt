@@ -1,3 +1,5 @@
+import { exactConfirmationSourceRows } from "./customerOrderConfirmationSource";
+import { recordCustomerOrderConfirmationDraft, type NativeOrderConfirmationProof } from "./customerOrderConfirmation";
 import { db } from "../db";
 import { notifyOwner, writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
@@ -288,6 +290,7 @@ export async function recordCustomerAcceptanceReview(input: {
   evidence?: Record<string, unknown>;
   receivedAt?: Date;
   reviewId?: string | null;
+  confirmationReceipt?: NativeOrderConfirmationProof;
 }): Promise<RecordAcceptanceResult> {
   const quotation = await db.customerQuotation.findUnique({
     where: { id: input.quotationId },
@@ -370,6 +373,7 @@ export async function recordCustomerAcceptanceReview(input: {
     quotationVersion: quotation.version,
     quotationCurrency: quotation.currency,
     isPurchaseOrder,
+    ...(!comparison.blocking.length && !comparison.warnings.length && input.confirmationReceipt ? {confirmationReceipt:input.confirmationReceipt} : {}),
     blocking: comparison.blocking,
     warnings: comparison.warnings,
     discrepancies: comparison.discrepancies,
@@ -520,6 +524,8 @@ export async function ingestCustomerAcceptanceReply(input: {
   /** Raw rich body from Gmail/Graph, retained as structured table evidence. */
   bodyHtml?: string | null;
   receivedAt?: Date;
+  providerReceivedAt?: Date;
+  sourcePacketComplete?: boolean;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
   mailboxRole?: string | null;
   mailboxAddress?: string | null;
@@ -756,6 +762,30 @@ export async function ingestCustomerAcceptanceReply(input: {
     return { handled: false, reason: "The reply neither contained a purchase order nor acceptance wording." };
   }
 
+  const native = input.providerReceivedAt;
+  const current = native ? await parseInboundBody({ plain: input.body, html: input.bodyHtml, authoredReplyOnly: true }) : null;
+  const mailboxAddress = input.mailboxAddress?.trim().toLowerCase();
+  const exactParent = Boolean(input.inReplyTo && quotation.providerMessageId &&
+    input.inReplyTo.trim().toLowerCase() === quotation.providerMessageId.trim().toLowerCase());
+  const exactThread = Boolean(input.providerThreadId && quotation.providerThreadId && input.providerThreadId === quotation.providerThreadId);
+  const confirmationReceipt: NativeOrderConfirmationProof | undefined =
+    input.sourcePacketComplete === true && failures.length === 0 && input.mailboxRole === "SALES" && mailboxAddress &&
+    (input.provider === "GMAIL" || input.provider === "MICROSOFT365") && input.externalMessageId && native &&
+    Number.isFinite(native.getTime()) && native.getTime() === input.receivedAt?.getTime() && quotation.sentAt &&
+    native > quotation.sentAt && native.getTime() <= Date.now() && quotation.providerMessageId &&
+    (exactParent || exactThread) && quotation.sentTo?.trim().toLowerCase() === from &&
+    current?.text === body && JSON.stringify(current.tables) === JSON.stringify(bodyTables) &&
+    extraction.status === "OK" && extraction.data.is_purchase_order && extraction.data.po_number &&
+    extraction.data.currency?.trim().toUpperCase() === quotation.currency &&
+    stored.length === 0 && extraction.data.lines.length === quotation.items.length &&
+    exactConfirmationSourceRows(body,bodyTables,extraction.data.lines,quotation.currency) && extraction.data.lines.every(line =>
+      line.quantity != null && line.quantity > 0 && line.unit && line.unit_price != null && line.unit_price > 0 &&
+      line.evidence.some(e => e.quote && [body, ...documents.map(d=>d.text)].some(source => source.includes(e.quote!))))
+    ? { version:1, provider:input.provider, providerReceivedAt:native.toISOString(), externalMessageId:input.externalMessageId,
+        quotationId:quotation.id, quotationVersion:quotation.version, quotationProviderMessageId:quotation.providerMessageId,
+        buyer:from, mailboxAddress }
+    : undefined;
+
   const recorded = await recordCustomerAcceptanceReview({
     quotationId: quotation.id,
     extraction,
@@ -774,6 +804,7 @@ export async function ingestCustomerAcceptanceReply(input: {
     },
     receivedAt: input.receivedAt,
     reviewId: review.id,
+    confirmationReceipt,
   });
 
   if (!recorded.ok) {
@@ -855,6 +886,7 @@ export function reviewPurchaseOrder(review: { extractionJson: string }): Custome
 export async function convertAcceptanceReview(input: {
   reviewId: string;
   decision: "ACCEPT_ORIGINAL" | "APPROVE_REVISED" | "REJECT";
+  prepareCustomerConfirmation?: boolean;
   reason?: string | null;
   userId: string;
   actorLabel: string;
@@ -932,16 +964,25 @@ export async function convertAcceptanceReview(input: {
     return { ok: false, error: result.error, blocking: result.discrepancies };
   }
 
-  await db.customerAcceptanceReview.updateMany({
-    where: { id: review.id, status: "PENDING" },
-    data: {
-      status: "CONVERTED",
-      reviewedById: input.userId,
-      reviewedAt: new Date(),
-      reviewNote: input.reason?.trim() || null,
-      salesOrderId: result.salesOrderId,
-    },
+  await db.$transaction(async tx => {
+    const current = await tx.customerAcceptanceReview.updateMany({
+      where: { id: review.id, status: "PENDING", quotationVersion: review.quotationVersion,
+        comparisonJson: review.comparisonJson, extractionJson: review.extractionJson },
+      data: {
+        status: "CONVERTED",
+        reviewedById: input.userId,
+        reviewedAt: new Date(),
+        reviewNote: input.reason?.trim() || null,
+        salesOrderId: result.salesOrderId,
+      },
+    });
+    if (current.count === 1 && !result.duplicate && input.prepareCustomerConfirmation === true &&
+        input.decision === "ACCEPT_ORIGINAL" && comparison.isPurchaseOrder &&
+        !comparison.blocking.length && !comparison.warnings.length) {
+      await recordCustomerOrderConfirmationDraft(tx, { orderId: result.salesOrderId, reviewId: review.id });
+    }
   });
+
   return { ok: true, salesOrderId: result.salesOrderId, orderNumber: result.orderNumber, duplicate: result.duplicate };
 }
 

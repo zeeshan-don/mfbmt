@@ -226,7 +226,7 @@ it("observes four real mail-worker outcomes without treating an empty review que
       expect(cq[0].status).toBe("AWAITING_APPROVAL");
       const final=events.find(x=>x.type==="customer_quote.awaiting_approval");expect(JSON.parse(final!.payloadJson)).toMatchObject({recommendedSellingPrice:15,internalPurchasingCost:12.5,recipient:sender,sender:sales,mailboxRole:"SALES"});expect(po).toHaveLength(0);
     }
-    if(cycle){await runSyntheticOwnerCycle({id:e.id,quoteId:cq[0].id,owner:owner.id,buyer:sender,sales,mail:async(m)=>{incomingSales.push(m);return syncEmailIntake({trigger:"poll"});}});}
+    if(cycle){await runSyntheticOwnerCycle({id:e.id,quoteId:cq[0].id,owner:owner.id,buyer:sender,sales,verifyOrderConfirmationDraft:ocrCycle,mail:async(m)=>{incomingSales.push(m);return syncEmailIntake({trigger:"poll"});}});}
     if(ocrCycle){
       const settledBefore=await counts();
       expect(getRecordedTransportMessages().map(m=>m.kind)).toEqual(["RFQ_INITIAL","CUSTOMER_QUOTE","CUSTOMER_PO"]);

@@ -1,3 +1,4 @@
+import { readCustomerOrderConfirmationDraft } from "@/lib/orders/customerOrderConfirmation";
 import { randomUUID } from "node:crypto";
 import { notFound } from "next/navigation";
 import { db } from "@/lib/db";
@@ -97,6 +98,7 @@ export default async function SalesOrderPage({
   const deliveryInvoices = new Map(invoices.filter((invoice) => invoice.deliveryId && invoice.status !== "VOID").map((invoice) => [invoice.deliveryId!, invoice]));
 
   const receivableInvoices = invoicesEligibleForReceipt(invoices);
+  const confirmationDraft = await readCustomerOrderConfirmationDraft(order);
 
   return (
     <div className="space-y-5">
@@ -118,6 +120,19 @@ export default async function SalesOrderPage({
           </>
         }
       />
+
+      {confirmationDraft ? (
+        <Card>
+          <CardHeader title="Customer order confirmation draft" description="Not sent. This is separate from the quotation, supplier purchase order and invoice." />
+          <dl className="space-y-1 px-4 pb-3 text-sm">
+            <div><dt className="inline font-medium">From: </dt><dd className="inline">{confirmationDraft.from}</dd></div>
+            <div><dt className="inline font-medium">To: </dt><dd className="inline">{confirmationDraft.to}</dd></div>
+            <div><dt className="inline font-medium">Subject: </dt><dd className="inline">{confirmationDraft.subject}</dd></div>
+          </dl>
+          <pre className="whitespace-pre-wrap break-words px-4 pb-4 text-sm">{confirmationDraft.body}</pre>
+        </Card>
+      ) : null}
+
 
       {flags.error ? (
         <Notice tone="danger" title="Action not completed">

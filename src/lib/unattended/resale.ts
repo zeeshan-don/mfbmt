@@ -518,6 +518,7 @@ export async function processAcceptanceReviewUnattended(input: {
   const converted = await convertAcceptanceReview({
     reviewId: review.id,
     decision: "ACCEPT_ORIGINAL",
+    prepareCustomerConfirmation: ownerWorkflow,
     reason: `Standing purchasing permission (policy v${policy.version}); exact match to issued quotation ${quotation.quoteNumber} v${quotation.version}.`,
     userId: input.actorId,
     actorLabel: input.actorLabel,
