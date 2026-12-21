@@ -7,6 +7,7 @@ import { classifyMessage } from "../ai/classify";
 import { extractEnquiry, finalizeItems, EXTRACTION_PROMPT_VERSION, type SourceDocument, type ItemDraft } from "../ai/extract";
 import { itemDedupeKey } from "../ai/segmentation";
 import { provePassiveRequisitionBody } from "../intake/passiveRequisitionBody";
+import {applyAuthoredPacketScope,authoredPacketScope} from "../intake/authoredPacketScope";
 import { processDocumentPackage } from "../intake/documentPackage";
 import type { ProcessDocumentPackageResult } from "../intake/documentPackage";
 import { classifyProcurementPacket, correspondenceExtraction, extractProcurementRows, hasExplicitMessageDemand, visualDemandIssue, type PacketItem } from "../intake/procurementPacket";
@@ -909,10 +910,19 @@ export async function extractEnquiryById(
       return {items:enquiry.items.length,requiresReview:true};
     }
   }
+  const declaredPacketScope=sourceMessage?.channel==="EMAIL" && enquiry.attachments.length ? authoredPacketScope(email.body) : {kind:"absent" as const};
+  const nativePacketScope=applyAuthoredPacketScope(packet,{
+    scope:declaredPacketScope,files:enquiry.attachments,documents,readings:packageResult?.documents,
+    messageId:sourceMessage?.id??"",originalBody:sourceMessage?.body??"",
+    verifiedCurrent:Boolean(sourceMessage?.direction==="INBOUND"&&sourceMessage.bodyRetained&&sourceEmailFrom?.address&&
+      !sourceEmailFrom.contradictory&&!hasRecordedEmailAuthenticationFailure(sourceMeta.emailHeaders)&&
+      sourceMatches&&!sourceIncomplete&&!sourceHistoryHold&&!authored?.hasHistoricalBody&&!archivedBodyTables.length&&
+      enquiry.classification==="RFQ"&&(enquiry.classificationConfidence??0)>=.65),
+  });
   // A vertical, flattened schedule is already machine-readable. Enumerate rows from
   // the retained original, not the model output. Never interleave its rows with a
   // competing attachment or silently ignore a malformed second row.
-  const originalBodyProof = sourceMessage?.channel === "EMAIL" && sourceMatches && !sourceHistoryHold
+  const originalBodyProof = !nativePacketScope && sourceMessage?.channel === "EMAIL" && sourceMatches && !sourceHistoryHold
     ? storedBodyTables.length ? verifyNativeBodySchedule(email.body,storedBodyTables,sourceMeta.simpleBodyTable===true) : verifyBodySchedule(email.body)
     : {kind:"absent" as const};
 
@@ -1276,11 +1286,11 @@ export async function extractEnquiryById(
         structured.items.some(item => item.procurementEvidence.sourceDocumentId !== exactReplay.scope.messageId)) rejectExactBodyReplay();
   }
   const governor = await governExtraction({
-    deterministicOnly: Boolean(exactReplay)||unidentifiedOfficeSender,
+    deterministicOnly: Boolean(exactReplay)||unidentifiedOfficeSender||Boolean(nativePacketScope),
     enquiryId: enquiry.id, items: unidentifiedOfficeSender || sourceEmailFrom?.contradictory || verifiedVisual || (verifiedBody && !knownBodyCustomer && env.AI_FOR_UNKNOWN_SENDERS!=="true") ? [] : extraction.items,
     sourceDocuments: extractionDocuments, body: directMessage ? email.body : "",
   });
-  const packetEvidence = { governor, cardDemandVerification:orderedCard && verifiedBody && structured.verification.length===0 ? orderedCard.card : null, bodyVerification:verifiedBody && flatBody.kind==="verified" ? {method:"original_body_cells",scope:"source_body_rows_only",headersOriginal:flatBody.headersOriginal,completeBody:!flatBody.unresolvedContext,spans:flatBody.spans,...(flatBody.technicalAppendix?.length?{technicalAppendix:flatBody.technicalAppendix}:{}),...(flatBody.referenceAppendix?{requisitionAppendixReconciled:true,referenceAppendix:flatBody.referenceAppendix}:{})} : null, visualVerification: verifiedVisual?.method ?? null, orderedRasterVerification:orderedTable?.proof ?? null,
+  const packetEvidence = { governor, ...(nativePacketScope?{authoredPacketScope:nativePacketScope}:{}), cardDemandVerification:orderedCard && verifiedBody && structured.verification.length===0 ? orderedCard.card : null, bodyVerification:verifiedBody && flatBody.kind==="verified" ? {method:"original_body_cells",scope:"source_body_rows_only",headersOriginal:flatBody.headersOriginal,completeBody:!flatBody.unresolvedContext,spans:flatBody.spans,...(flatBody.technicalAppendix?.length?{technicalAppendix:flatBody.technicalAppendix}:{}),...(flatBody.referenceAppendix?{requisitionAppendixReconciled:true,referenceAppendix:flatBody.referenceAppendix}:{})} : null, visualVerification: verifiedVisual?.method ?? null, orderedRasterVerification:orderedTable?.proof ?? null,
     roles: [...packet.decisions, ...(packageResult?.summary.duplicates ?? []).flatMap((duplicate) => {
       const original = packet.decisions.find((entry) => entry.sourceDocumentId === duplicate.duplicateOf);
       return original ? [{ ...original, sourceDocumentId: duplicate.attachmentId, filename: duplicate.filename,
@@ -1940,6 +1950,7 @@ export async function extractEnquiryById(
             ? "An original attachment could not be verified as one complete image. Argus retained the file and did not read or source products."
           : imagePayloadUnavailable
             ? "Argus could not prepare an original attachment for the configured image reader. No products were read or sourced."
+          : nativePacketScope?.kind==="UNVERIFIED_EXPLICIT_PACKET_SCOPE" ? nativePacketScope.reason
           : packet.issues.length || structured.verification.length
             ? "Some document roles or source mappings need review. Check the recorded procurement evidence."
           : recoveredFromSaved
