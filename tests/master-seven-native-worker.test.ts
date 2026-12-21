@@ -30,6 +30,7 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
  const receipt=process.env.ARGUS_INTEGRATION_RECEIPT_DIR;if(!receipt)throw Error("Separate local receipt directory required");
  const start=Date.now(), id="seven-"+scenario, mid="<"+id+"@seven-qa.test>";
  const tenant=await rawDb.organization.create({data:{slug:id+"-"+randomUUID(),name:"Fixture Industrial Buyer",country:"AE",inventoryMode:"STOCK_FIRST"}});
+ const inbound:Array<{id:string;from:string;subject:string;parent:string;body:string}>=[];
  const unexpected:string[]=[],obsTime=new Date(start-2000).toISOString();
  const fetchMock=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
   const u=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);
@@ -37,9 +38,11 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
   const box=token==="Bearer fixture-sales"?sales:token==="Bearer fixture-proc"?proc:null;
   const p=u.pathname.replace(/^\/gmail\/v1\/users\/me\//,"");
   if(u.origin==="https://gmail.googleapis.com"&&(init?.method??"GET")==="GET"&&box){
-   if(p==="profile")return Response.json({emailAddress:box,historyId:"661"});
-   if(p==="messages")return Response.json({messages:box===sales?[{id}]:[]});
-   if(p==="history")return Response.json({historyId:"661",history:[]});
+   if(p==="profile")return Response.json({emailAddress:box,historyId:String(661+(box===proc?inbound.length:0))});
+   if(p==="messages")return Response.json({messages:box===sales?[{id}]:inbound.map(r=>({id:r.id}))});
+   if(p==="history")return Response.json({historyId:String(661+inbound.length),history:box===proc?inbound.map((r,i)=>({id:String(662+i),messagesAdded:[{message:{id:r.id,labelIds:["INBOX"]}}]})):[]});
+   const incoming=box===proc&&inbound.find(r=>p==="messages/"+r.id);
+   if(incoming)return Response.json({id:incoming.id,threadId:"proc-"+id,internalDate:String(Date.now()),labelIds:["INBOX"],payload:{mimeType:"text/plain",headers:[{name:"From",value:incoming.from},{name:"To",value:proc},{name:"Subject",value:incoming.subject},{name:"In-Reply-To",value:incoming.parent},{name:"Message-ID",value:"<"+incoming.id+"@precision-fasteners.test>"}],body:{data:Buffer.from(incoming.body).toString("base64url")}}});
    if(p==="messages/"+id&&box===sales)return Response.json({id,threadId:id,internalDate:String(start),labelIds:["INBOX"],
     payload:{mimeType:"text/plain",headers:[{name:"From",value:buyer},{name:"To",value:sales},{name:"Subject",value:"Fastener quote request"},{name:"Message-ID",value:mid}],body:{data:Buffer.from(body).toString("base64url")}}});
   }
@@ -55,16 +58,20 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
  }]});
  try{await runWithTenant({organizationId:tenant.id,source:"test"},async()=>{
   resetRecordedTransportMessages();const customer=await db.contact.create({data:{email:buyer,kind:"CUSTOMER"}});
-  await db.supplier.create({data:{name:"Precision Fasteners",email:vendor,domain:"precision-fasteners.test",website:site,status:"ACTIVE",identityStatus:"VERIFIED"}});
-  await db.sourcingPolicy.create({data:{organizationId:tenant.id,outreachEnabled:true,pausedAt:null,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",
-    escalationJson:JSON.stringify({allowSourceOptionsDiscovery:true,allowRecordedSourceOptions:true,maxContactsPerLine:3})}});
+  const vendorRow=await db.supplier.create({data:{name:"Precision Fasteners",email:vendor,domain:"precision-fasteners.test",website:site,status:"ACTIVE",identityStatus:"VERIFIED"}});
+  const bindings:Array<{buyerAddress:string;description:string;orderUnit:string;sku:string;productId:string;validUntil:string}>=[];
   if(scenario!=="unavailable"){
    const warehouse=await db.inventoryLocation.create({data:{name:"Test warehouse",code:"QA-WH"}});
    for(const [i,[name,qty]] of expected.entries()){
     const product=await db.product.create({data:{name,sku:"QA-SKU-"+(i+1),category:"Fasteners",unit:"pcs"}});
-    await db.inventoryStock.create({data:{productId:product.id,locationId:warehouse.id,quantityOnHand:scenario==="zero"?0:scenario==="partial"?qty/2:qty,lastUpdatedAt:new Date(start)}});
+    await db.inventoryStock.create({data:{productId:product.id,locationId:warehouse.id,quantityOnHand:scenario==="zero"?0:scenario==="partial"?qty/2+2:qty,quantityReserved:scenario==="partial"?2:0,lastUpdatedAt:new Date(start)}});
+    bindings.push({buyerAddress:buyer,description:name,orderUnit:"NOS",productId:product.id,sku:product.sku,validUntil:new Date(start+30*86400000).toISOString()});
    }
   }
+  // Separate preexisting business policy/ledger facts from system decisions after receiving the message.
+  if(scenario==="partial")await db.supplierProduct.createMany({data:expected.map(([name])=>({supplierId:vendorRow.id,title:name,lastSeenAt:new Date(start-86400000)}))});
+  await db.sourcingPolicy.create({data:{organizationId:tenant.id,outreachEnabled:true,pausedAt:null,followUpEnabled:true,negotiationEnabled:true,maxNegotiationRounds:1,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",
+    escalationJson:JSON.stringify({allowSourceOptionsDiscovery:true,allowRecordedSourceOptions:true,maxContactsPerLine:3,optionInventoryBindings:bindings})}});
   for(const [role,address,token] of [["SALES",sales,"fixture-sales"],["PROCUREMENT",proc,"fixture-proc"]] as const)
    await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:role+"-seven",sendingEnabled:role==="PROCUREMENT",
     grantedScopes:["https://www.googleapis.com/auth/gmail.readonly",...(role==="PROCUREMENT"?["https://www.googleapis.com/auth/gmail.send"]:[])]},secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(start+3600000)}});
@@ -82,9 +89,12 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
   const offers=await db.sourcingOfferVersion.count(),po=await db.purchaseOrder.count(),quote=await db.customerQuotation.count();
   const getCounts=()=>Promise.all([db.enquiry.count(),db.enquiryItem.count(),db.sourcingMessage.count(),db.outboundMessage.count()]);
   const before=await getCounts();await syncEmailIntake({trigger:"poll"});const after=await getCounts();
+  const provisionalInventory=rows.map(r=>{const d=disc.find(x=>x.enquiryItemId===r.id),v=d?JSON.parse(d.resultJson):{};return {line:r.lineNo,status:v.inventoryStatus??null,stock:v.stockQty??null,toSource:v.toSource??null,action:v.action??null,signals:v.shortlist??null};});
+  const optionOutboxes=await db.outboundMessage.findMany({where:{relatedType:"Enquiry",relatedId:e.id,kind:"SUPPLIER_OPTIONS_REHEARSAL"}});
   const measured={pin:process.env.ARGUS_INTEGRATION_SHA??null,scenario,bodyHash:createHash("sha256").update(body).digest("hex"),
    classification:e.classification,rows:rows.map(r=>({description:r.description,line:r.lineNo,qty:r.quantity,unit:r.unit,material:r.material,grade:r.grade,
     stock:r.inventoryStatus,toSource:r.quantityToSource,fromStock:r.quantityFromStock,matchedSku:!!r.matchedProductId,readiness:procurementReadiness(r).reasons,canRequest:procurementReadiness(r).canRequest})),
+   provisionalInventory,outboxes:optionOutboxes.map(o=>({kind:o.kind,status:o.status,recipient:o.recipient,body:o.body,subject:o.subject,meta:JSON.parse(o.metadataJson)})),
    options:[...options.values()].map(x=>x.lineNo),searchCalls:search.mock.calls.length,discovery:disc.map(d=>({action:JSON.parse(d.resultJson).action,status:d.status})),
    groupedDrafts:plan.suppliers.length,planLines:plan.lines.length,uncovered:plan.uncovered.map(u=>({line:u.lineNo,reason:u.reason})),
    recorded:sent.map(x=>({kind:x.kind,role:x.mailboxRole,to:x.to,text:x.text})),ledger:msgs.map(x=>({kind:x.kind,status:x.status,body:x.body})),
@@ -96,11 +106,27 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
   expect(before).toEqual(after);expect(unexpected).toEqual([]);expect(measured.owner).toEqual([]);
   expect(sent.every(s=>s.simulated&&s.mailboxRole==="PROCUREMENT"&&s.to===vendor)).toBe(true);
   if(scenario==="full"){
-   expect(sent).toHaveLength(0);expect(rows.map(r=>r.quantityFromStock)).toEqual(expected.map(v=>v[1])); 
+   expect(sent).toHaveLength(0);expect(optionOutboxes).toHaveLength(0);expect(provisionalInventory.map(r=>[r.status,r.stock,r.toSource])).toEqual(expected.map(v=>["AVAILABLE",v[1],0])); 
   }else{
-   const rfqTexts=[...msgs.filter(x=>/RFQ|OPTIONS/i.test(x.kind)).map(x=>x.body),...sent.filter(x=>/RFQ|OPTIONS/i.test(x.kind)).map(x=>x.text)];
+   const rfqTexts=[...optionOutboxes.map(o=>o.body),...msgs.filter(x=>/RFQ|OPTIONS/i.test(x.kind)).map(x=>x.body),...sent.filter(x=>/RFQ|OPTIONS/i.test(x.kind)).map(x=>x.text)];
    expect(expected.filter(([description])=>!rfqTexts.some(t=>t.includes(description))).map(x=>x[0]),"each eligible line must reach a grounded, nonbinding supplier request").toEqual([]);
-   if(scenario==="partial")expect(rows.map(r=>r.quantityToSource)).toEqual(expected.map(v=>v[1]/2));
+   expect(optionOutboxes).toHaveLength(1);const delivery=optionOutboxes[0];expect(delivery).toMatchObject({status:"SENT",recipient:vendor});expect(delivery.providerMessageId).toBeTruthy();
+   const expectedQuantities=expected.map(v=>scenario==="partial"?v[1]/2:v[1]);
+   expect(provisionalInventory.map(r=>[r.stock,r.toSource])).toEqual(expected.map((v,j)=>scenario==="unavailable"?[null,null]:[scenario==="partial"?v[1]/2:0,expectedQuantities[j]]));
+   expect(sent.filter(s=>s.kind==="SUPPLIER_OPTIONS_REHEARSAL")).toHaveLength(1);
+   // The synthetic vendor explicitly cannot meet the requested thread specification on item 3. Prices are invented *only* by the external service simulator.
+   const prices=["1.80","0.85","1.55","2.20","1.25","0.93","2.60"];
+   const offer=["Line | Description | Quoted qty | Unit | Unit price | Currency | Available qty | MOQ | Lead time | Valid until | Deviations",...expected.map(([d],i)=>[i+1,d,expectedQuantities[i],"NOS",prices[i],"AED",200,1,"5 days",new Date(Date.now()+31*86400000).toISOString().slice(0,10),i===2?"Partial thread offered instead of full thread":"None"].join(" | "))].join("\n");
+   inbound.push({id:"native-options-"+scenario,from:vendor,parent:delivery.providerMessageId!,subject:"Re: "+delivery.subject,body:offer});
+   await syncEmailIntake({trigger:"poll"});
+   const proposals=await db.supplierEmailReply.findMany({where:{supplierId:vendorRow.id,mailboxRole:"PROCUREMENT"}});
+   const proposalRows=proposals.flatMap(s=>JSON.parse(s.extractedJson??"{}").rows??[]);
+   const genuineOffers=await db.sourcingOfferVersion.count(),ledgerAfterReply=await db.outboundMessage.findMany({select:{kind:true,status:true}});
+   const final={rows:proposalRows,sourceRows:7,role:"PROCUREMENT",priceableOffers:genuineOffers,ledgerAfterReply,customerQuotes:await db.customerQuotation.count(),purchaseOrders:await db.purchaseOrder.count()};
+   writeFileSync(join(receipt,"seven-reply-"+scenario+".json"),JSON.stringify(final,null,2));
+   expect(proposalRows).toHaveLength(7);expect(JSON.stringify(proposalRows)).toContain("Partial thread");expect(genuineOffers).toBe(0);
+   expect(final.customerQuotes).toBe(0);expect(final.purchaseOrders).toBe(0);
+   const countBefore=await db.supplierEmailReply.count();await syncEmailIntake({trigger:"poll"});expect(await db.supplierEmailReply.count()).toBe(countBefore);
   }
  });}finally{fetchMock.mockRestore();availability.mockRestore();search.mockRestore();resetRecordedTransportMessages();}
 },120000);
