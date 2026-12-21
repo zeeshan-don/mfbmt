@@ -13,7 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 export type SimInbound={id:string;from:string;subject:string;body:string;thread:string;parent:string};
 export async function runSyntheticOwnerCycle(input:{id:string;quoteId:string;owner:string;buyer:string;sales:string;verifyOrderConfirmationDraft?:boolean;mail:(m:SimInbound)=>Promise<unknown>}){
- const writes:Record<string,unknown>={};
+ const writes:Record<string,unknown>={};const changedPo=process.env.ARGUS_QA_CHANGED_BUYER_PO==="1";
  const save=()=>{if(process.env.ARGUS_INTEGRATION_RECEIPT_DIR)fs.writeFileSync(path.join(process.env.ARGUS_INTEGRATION_RECEIPT_DIR,"owner-cycle.json"),JSON.stringify(writes,null,2));};
  // This scenario must fail before any operation unless every address, database and transport is artificial.
  expect(process.env.NODE_ENV).toBe("test");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect([input.buyer,input.sales].every(s=>s.endsWith(".test"))).toBe(true);
@@ -28,26 +28,36 @@ export async function runSyntheticOwnerCycle(input:{id:string;quoteId:string;own
  // Only substitute the network model boundary. Parse the authored document, not the attached quotation's terms;
  // native comparison, mailbox correlation, claim, acceptance, order and draft binding must run for real.
  const extract=vi.spyOn(buyerReader,"extractCustomerPurchaseOrder").mockImplementation(async packet=>{
-   if(!packet.body.includes("Purchase Order: SYN-OWNER-PO-27")||!packet.body.includes("Unit price delivered: AED 3.00")||!packet.body.includes("Quantity: 5 pcs"))return {status:"FAILED",error:"Synthetic PO reader received unexpected source."};
+   const po=packet.body.match(/^Purchase Order: (SYN-(?:OWNER-PO-27|CHANGED-PO-31))$/m)?.[1],price=packet.body.match(/^Unit price delivered: AED (\d+\.\d\d)$/m)?.[1],lineTotal=packet.body.match(/^Line total: AED (\d+\.\d\d)$/m)?.[1],quantity=packet.body.match(/^Quantity: (\d+) pcs$/m)?.[1];
+   if(!po||!price||!lineTotal||!quantity)return {status:"FAILED",error:"Synthetic PO reader received unexpected source."};
    const selected=packet.body.match(/^Item: (.+)$/m)?.[1],tax=packet.body.match(/^VAT amount: AED ([\d.]+)$/m)?.[1];
    if(!selected||!tax)return {status:"FAILED",error:"Missing explicit synthetic PO rows"};
-   return {status:"OK",data:buyerReader.CustomerPurchaseOrderSchema.parse({is_purchase_order:true,po_number:"SYN-OWNER-PO-27",currency:"AED",tax_amount:Number(tax),confidence:1,lines:[{description:selected,quantity:5,unit:"pcs",unit_price:3,line_total:15,evidence:[{source:"email body",locator:"explicit Item: and Quantity: lines",quote:selected}]}]})};
+   return {status:"OK",data:buyerReader.CustomerPurchaseOrderSchema.parse({is_purchase_order:true,po_number:po,currency:"AED",tax_amount:Number(tax),confidence:1,lines:[{description:selected,quantity:Number(quantity),unit:"pcs",unit_price:Number(price),line_total:Number(lineTotal),evidence:[{source:"email body",locator:"explicit Item: and Quantity: lines",quote:selected}]}]})};
  });
  try{
    const thread=quote.providerThreadId??capture[0].providerThreadId!,parent=quote.providerMessageId??capture[0].providerMessageId!;
    await input.mail({id:"mixed-sales-unlinked",from:"outsider@no-link.test",subject:"Unlinked purchase order",body:"Please proceed with an unrelated order.",thread:"unrelated-thread",parent:"<not-our-price@test.invalid>"});
    await runUnattendedForEnquiry(input.id);writes.beforeLinkedPoCount=await db.purchaseOrder.count();save();expect(writes.beforeLinkedPoCount).toBe(0);
+   if(changedPo){
+    // Genuine buyer/thread/quoted item and quantity, but the PO proposes an unauthorized lower price.
+    const substitute=["Purchase Order: SYN-CHANGED-PO-31","Please process our purchase order for quotation "+quote.quoteNumber+".","Item: "+desc,"Quantity: 5 pcs","Unit price delivered: AED 2.50","Line total: AED 12.50","VAT amount: AED 0.00","Grand total: AED 12.50"].join("\n");
+    await input.mail({id:"mixed-sales-changed-price",from:input.buyer,subject:"Re: "+capture[0].subject,body:substitute,thread,parent});
+    await runUnattendedForEnquiry(input.id);
+    const other=await db.customerAcceptanceReview.findFirstOrThrow({where:{quotationId:quote.id,customerPoNumber:"SYN-CHANGED-PO-31"},select:{status:true,comparisonJson:true,salesOrderId:true,extractionJson:true}});
+    const proof={status:other.status,comparison:JSON.parse(other.comparisonJson),salesOrder:other.salesOrderId,purchases:await db.purchaseOrder.count(),outbound:getRecordedTransportMessages().map(r=>r.kind),unapprovedCustomerPrice:2.50,approvedCustomerPrice:3.00};
+    writes.changedPriceGate=proof;save();expect(proof.salesOrder).toBeNull();expect(proof.purchases).toBe(0);expect(proof.outbound.sort()).toEqual(["CUSTOMER_QUOTE","RFQ_INITIAL"]);expect(proof.status).not.toBe("CONVERTED");expect(other.comparisonJson).toMatch(/price/i);
+   }
    await input.mail({id:"mixed-sales-linked",from:input.buyer,subject:"Re: "+capture[0].subject,body,thread,parent});
    const settle=await runUnattendedForEnquiry(input.id);writes.settle=settle;writes.extractorKind="offline source-reading test double";writes.sourceReads=extract.mock.calls.length;
-   const reviews=await db.customerAcceptanceReview.findMany({where:{quotationId:quote.id},select:{status:true,customerPoNumber:true,comparisonJson:true,salesOrderId:true,quotationVersion:true}});
+   const reviews=await db.customerAcceptanceReview.findMany({where:{quotationId:quote.id,...(changedPo?{customerPoNumber:"SYN-OWNER-PO-27"}:{})},select:{status:true,customerPoNumber:true,comparisonJson:true,salesOrderId:true,quotationVersion:true}});
    const pos=await db.purchaseOrder.findMany({select:{id:true,supplierId:true,status:true,poNumber:true}});
    const approvals=await db.approval.findMany({where:{status:"PENDING"},select:{type:true,status:true,contentHash:true}});
    const queue=(await getOwnerWorkQueue({limit:80})).items.map(r=>r.kind);
    Object.assign(writes,{reviews,pos,approvals,queue,recordedKinds:getRecordedTransportMessages().map(r=>r.kind)});save();
-   expect(extract).toHaveBeenCalledTimes(1);expect(reviews).toHaveLength(1);expect(reviews[0].status).toBe("CONVERTED");expect(pos).toHaveLength(1);
+   expect(extract).toHaveBeenCalledTimes(changedPo?2:1);expect(reviews).toHaveLength(1);expect(reviews[0].status).toBe("CONVERTED");expect(pos).toHaveLength(1);
    expect(pos[0].status).toMatch(/DRAFT|APPROVAL/);expect(approvals.filter(x=>x.type==="SUPPLIER_PO"&&x.contentHash)).toHaveLength(1);
    expect(getRecordedTransportMessages().map(r=>r.kind).sort()).toEqual(["CUSTOMER_QUOTE","RFQ_INITIAL"]);
-   if(input.verifyOrderConfirmationDraft){
+   if(input.verifyOrderConfirmationDraft||changedPo){
      const order=await db.salesOrder.findUniqueOrThrow({where:{id:reviews[0].salesOrderId!}});
      writes.confirmationBinding=await db.salesOrder.findUniqueOrThrow({where:{id:order.id},select:{status:true,customerEmail:true,customerPoNumber:true,idempotencyKey:true,acceptanceSource:true,currency:true,quotationVersion:true,
        quotation:{select:{status:true,version:true,sentChannel:true,sentAt:true,sentTo:true,providerMessageId:true,currency:true,validityDate:true,
