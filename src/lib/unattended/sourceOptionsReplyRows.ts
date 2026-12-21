@@ -4,6 +4,7 @@ import type { OptionMember } from "./sourceOptionsGroup";
 
 const clean=(s:string)=>s.trim().replace(/\s+/g," ").toLowerCase();
 const positive=(s:string)=>s.trim()!==""&&/^(?:[1-9]\d*|0)(?:\.\d+)?$/.test(s.trim())&&Number.isFinite(Number(s))&&Number(s)>0?Number(s):null;
+const currencies=new Set(Intl.supportedValuesOf("currency"));
 const columns:Record<string,string>={line:"line","line no":"line","rfq line":"line",item:"line",description:"description","offered description":"description","product description":"description",
  "quoted quantity":"quantity","quoted qty":"quantity",quantity:"quantity",qty:"quantity",currency:"currency",unit:"unit",uom:"unit","unit price":"price",
  "available qty":"available",availability:"available","available quantity":"available",moq:"moq","min order qty":"moq","pack size":"pack", "lead time":"lead","lead time (days)":"lead", "valid until":"valid","delivery terms":"terms","freight":"freight",deviations:"deviations",deviation:"deviations"};
@@ -30,10 +31,10 @@ export async function readOptionReplyRows(plain:string,html:string|null|undefine
    if(!/^\d{1,3}$/.test(get("line"))){unbound++;continue;}
    const lineNo=Number(get("line")),m=members.find(m=>m.lineNo===lineNo);
    if(!m||!get("description")){unbound++;continue;}
-   const qty=positive(get("quantity")),price=positive(get("price")),unit=procurementUnit(get("unit")),currency=/^[A-Z]{3}$/.test(get("currency"))?get("currency"):null;
+   const qty=positive(get("quantity")),price=positive(get("price")),unit=procurementUnit(get("unit")),currency=currencies.has(get("currency").toUpperCase())?get("currency").toUpperCase():null;
    const deviations=get("deviations"),same=clean(m.description)===clean(get("description"));
    const basis=unit!==null&&unit===procurementUnit(m.requestUnit)&&qty===m.requestedQuantity;
-   const moq=positive(get("moq")),avail=positive(get("available"));
+   const moq=positive(get("moq")),avail=/^0(?:\.0+)?$/.test(get("available"))?0:positive(get("available"));
    proposals.push({lineId:m.lineId,lineNo,sourceLineKey:m.sourceLineKey,locator:{table:ti+1,row:idx+2},rawHeader:header,rawCells:cells,
     description:get("description"),quotedQty:qty,quotedUnit:get("unit")||null,unitPrice:price,currency,availableQty:avail,moq,packSize:positive(get("pack")),
     leadTime:get("lead")||null,validUntil:get("valid")||null,deliveryTerms:get("terms")||null,freight:get("freight")||null,deviations:deviations||null,

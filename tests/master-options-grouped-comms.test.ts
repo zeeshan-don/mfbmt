@@ -42,3 +42,9 @@ it("matches seven declared option lines, keeps scarce, MOQ and alternative disti
  expect((await readOptionReplyRows("Thanks."+old,null,members)).rows).toHaveLength(0);
 });
 
+
+it("keeps an explicit zero availability and an unrecognized currency label out of payable terms",async()=>{
+ const txt=header+"\n1 | "+p[0].description+" | 30 | NOS | 2.25 | TBD | 0 | 1 | 3 days | 2027-01-30 | None";
+ const result=await readOptionReplyRows(txt,null,p);
+ expect(result.rows[0]).toMatchObject({availableQty:0,currency:null,quantityStatus:"PARTIAL_AVAILABILITY",commerciallyUsable:false});
+});

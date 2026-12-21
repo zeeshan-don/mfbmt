@@ -178,7 +178,7 @@ function recordTransport(sendInput:TransportInput):ProviderOutcome {
  * scope, database, policy, synthetic identity and durable claim. */
 export function recordWithNoProvider(input:TransportInput):ProviderOutcome {
   if(process.env.NODE_ENV!=="test" || process.env.ARGUS_TRANSPORT!=="recording" ||
-    process.env.ARGUS_RECORD_SOURCE_OPTIONS!=="1" || input.kind!=="SUPPLIER_OPTIONS_REHEARSAL" ||
+    process.env.ARGUS_RECORD_SOURCE_OPTIONS!=="1" || !["SUPPLIER_OPTIONS_REHEARSAL","SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"].includes(input.kind) ||
     input.mailboxRole!=="PROCUREMENT" ||
     ![input.from,input.to].every(value=>typeof value==="string"&&/^[a-z0-9._+-]+@[a-z0-9.-]+\.test$/i.test(value))) {
     return {outcome:"FAILED_SAFE",error:"Recording-only supplier options are not enabled."};
