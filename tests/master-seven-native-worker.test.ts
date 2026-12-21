@@ -30,7 +30,8 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
  const receipt=process.env.ARGUS_INTEGRATION_RECEIPT_DIR;if(!receipt)throw Error("Separate local receipt directory required");
  const start=Date.now(), id="seven-"+scenario, mid="<"+id+"@seven-qa.test>";
  const tenant=await rawDb.organization.create({data:{slug:id+"-"+randomUUID(),name:"Fixture Industrial Buyer",country:"AE",inventoryMode:"STOCK_FIRST"}});
- const inbound:Array<{id:string;from:string;subject:string;parent:string;body:string}>=[];
+ const nativeCsv=process.env.ARGUS_QA_SUPPLIER_MIME==="1"&&scenario==="unavailable";
+ const inbound:Array<{id:string;from:string;subject:string;parent:string;body:string;file?:{filename:string;text:string}}>=[], fetchedFiles:string[]=[];
  const unexpected:string[]=[],obsTime=new Date(start-2000).toISOString();
  const fetchMock=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
   const u=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);
@@ -42,7 +43,11 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
    if(p==="messages")return Response.json({messages:box===sales?[{id}]:inbound.map(r=>({id:r.id}))});
    if(p==="history")return Response.json({historyId:String(661+inbound.length),history:box===proc?inbound.map((r,i)=>({id:String(662+i),messagesAdded:[{message:{id:r.id,labelIds:["INBOX"]}}]})):[]});
    const incoming=box===proc&&inbound.find(r=>p==="messages/"+r.id);
-   if(incoming)return Response.json({id:incoming.id,threadId:"proc-"+id,internalDate:String(Date.now()),labelIds:["INBOX"],payload:{mimeType:"text/plain",headers:[{name:"From",value:incoming.from},{name:"To",value:proc},{name:"Subject",value:incoming.subject},{name:"In-Reply-To",value:incoming.parent},{name:"Message-ID",value:"<"+incoming.id+"@precision-fasteners.test>"}],body:{data:Buffer.from(incoming.body).toString("base64url")}}});
+   const fileMessage=box===proc&&inbound.find(r=>r.file&&p==="messages/"+r.id+"/attachments/quote");
+   if(fileMessage&&fileMessage.file){const bytes=Buffer.from(fileMessage.file.text);fetchedFiles.push(fileMessage.id);return Response.json({data:bytes.toString("base64url"),size:bytes.length});}
+   if(incoming){const headers=[{name:"From",value:incoming.from},{name:"To",value:proc},{name:"Subject",value:incoming.subject},{name:"In-Reply-To",value:incoming.parent},{name:"Message-ID",value:"<"+incoming.id+"@precision-fasteners.test>"}];const text={mimeType:"text/plain",body:{data:Buffer.from(incoming.body).toString("base64url")}};
+    const payload=incoming.file?{mimeType:"multipart/mixed",headers,parts:[text,{mimeType:"text/csv",filename:incoming.file.filename,headers:[{name:"Content-Disposition",value:"attachment; filename="+incoming.file.filename}],body:{attachmentId:"quote",size:Buffer.byteLength(incoming.file.text)}}]}:{...text,headers};
+    return Response.json({id:incoming.id,threadId:"proc-"+id,internalDate:String(Date.now()),labelIds:["INBOX"],payload});}
    if(p==="messages/"+id&&box===sales)return Response.json({id,threadId:id,internalDate:String(start),labelIds:["INBOX"],
     payload:{mimeType:"text/plain",headers:[{name:"From",value:buyer},{name:"To",value:sales},{name:"Subject",value:"Fastener quote request"},{name:"Message-ID",value:mid}],body:{data:Buffer.from(body).toString("base64url")}}});
   }
@@ -140,7 +145,8 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
    const followups=await db.outboundMessage.findMany({where:{kind:"SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL",relatedId:e.id}});
    expect(followups).toHaveLength(1);const follow=followups[0];expect(follow.status).toBe("SENT");expect(follow.providerMessageId).toBeTruthy();expect(follow.body).toMatch(/Line 3/i);
    const revised=offer.replace("1.55 | AED","1.48 | AED").replace("Partial thread offered instead of full thread","None");
-   inbound.push({id:"revised-options-"+scenario,from:vendor,parent:follow.providerMessageId!,subject:"Re: "+follow.subject,body:revised});
+   const doc={filename:"Revised-offer.csv",text:revised.split("\n").map(row=>row.split(" | ").join(",")).join("\r\n")+"\r\n"};
+   inbound.push({id:"revised-options-"+scenario,from:vendor,parent:follow.providerMessageId!,subject:"Re: "+follow.subject,body:nativeCsv?"Please find attached our quotation.":revised,...(nativeCsv?{file:doc}:{})});
    await syncEmailIntake({trigger:"poll"});const all=await db.supplierEmailReply.findMany({where:{supplierId:vendorRow.id,mailboxRole:"PROCUREMENT"}});
    const current=all.find(r=>r.inReplyTo===follow.providerMessageId);const revisedRows=JSON.parse(current?.extractedJson??"{}").rows??[];
    const newRebind=JSON.parse(current?.extractedJson??"{}").exactRebind;
@@ -151,6 +157,19 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
    writeFileSync(join(receipt,"seven-revised-"+scenario+".json"),JSON.stringify(round,null,2));
    expect(revisedRows).toHaveLength(7);expect(revisedRows[2]).toMatchObject({lineNo:3,unitPrice:1.48,deviations:"None",commerciallyUsable:false});
    expect(current!.id).not.toBe(proposals[0].id);expect(round.originalPrice).toBe(1.55);expect([round.priceableOffers,round.customerQuotes,round.purchases,round.negotiations]).toEqual([0,0,0,1]);
+   if(nativeCsv){
+    const hash=createHash("sha256").update(doc.text).digest("hex"),read=JSON.parse(current?.extractedJson??"{}");
+    expect(fetchedFiles).toContain("revised-options-"+scenario);expect(read.attachmentState).toBe("COMPLETE");
+    expect(read.documents).toEqual([expect.objectContaining({filename:doc.filename,sha256:hash,size:Buffer.byteLength(doc.text),status:"COMPLETE"})]);
+    expect(revisedRows.map((r:any)=>[r.lineNo,r.description,r.quotedQty,r.unitPrice,r.currency,r.locator?.attachmentSha256])).toEqual(expected.map(([d,n],i)=>[i+1,d,n,i===2?1.48:Number(prices[i]),"AED",hash]));
+    // A reply which explicitly disowns the identical attached prices is not a new offer on the same RFQ thread.
+    const wrong="scope-mismatch-"+scenario;inbound.push({id:wrong,from:vendor,parent:follow.providerMessageId!,subject:"Re: "+follow.subject,body:"For filing only. The attached table is historical pricing from a different enquiry, not a quotation for this request.",file:doc});
+    await syncEmailIntake({trigger:"poll"});const other=await db.supplierEmailReply.findFirstOrThrow({where:{externalMessageId:"<"+wrong+"@precision-fasteners.test>"}}),neg=JSON.parse(other.extractedJson??"{}");
+    const attention=(await getOwnerWorkQueue({limit:100})).items.filter(x=>x.dealKey.includes(e.id));
+    const negatives={state:neg.attachmentState,rows:neg.rows?.length??0,confirmedOffers:await db.sourcingOfferVersion.count(),customerQuotes:await db.customerQuotation.count(),purchaseOrders:await db.purchaseOrder.count(),ownerTasks:attention.length,negotiations:await db.outboundMessage.count({where:{kind:"SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"}}),unconfiguredFetch:unexpected};
+    writeFileSync(join(receipt,"native-supplier-attachment.json"),JSON.stringify({pin:process.env.ARGUS_INTEGRATION_SHA,source:"Exact 7 anonymous products from section 12; synthetic supplier covers and CSV, genuine Gmail attachment fetch and application DB",sha256:hash,bytes:Buffer.byteLength(doc.text),providerFetched:fetchedFiles,saved:read.documents,rows:revisedRows.map((r:any)=>[r.lineNo,r.unitPrice,r.currency,r.locator?.attachmentSha256]),negatives},null,2));
+    expect(fetchedFiles).toContain(wrong);expect(negatives).toEqual({state:"UNRESOLVED",rows:0,confirmedOffers:0,customerQuotes:0,purchaseOrders:0,ownerTasks:0,negotiations:1,unconfiguredFetch:[]});
+   }
    const countBefore=await db.supplierEmailReply.count();await syncEmailIntake({trigger:"poll"});expect(await db.supplierEmailReply.count()).toBe(countBefore);expect(await db.outboundMessage.count({where:{kind:"SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"}})).toBe(1);
 
    // Retiring one source row while a response is in flight invalidates only its line-level match.
