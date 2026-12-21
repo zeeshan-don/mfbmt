@@ -29,13 +29,34 @@ type Scenario="unavailable"|"zero"|"partial"|"full";
 type MailAttachment={filename:string;text:string}|{filename:string;mime:string;bytes:Buffer};
 const fileBytes=(f:MailAttachment)=>"bytes" in f?f.bytes:Buffer.from(f.text);
 const scenarios:Scenario[]=process.env.ARGUS_QA_SCENARIO==="unavailable"?["unavailable"]:["unavailable","zero","partial","full"];
-it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current seven-line enquiry from Gmail with %s starting inventory", async scenario=>{
+type SellerEvidence="attributable-catalogue"|"generic-original"|"reference-only";
+const cases:Array<{scenario:Scenario;sellerEvidence:SellerEvidence}>=[
+ ...scenarios.map(scenario=>({scenario,sellerEvidence:"attributable-catalogue" as const})),
+ {scenario:"unavailable",sellerEvidence:"generic-original"},
+ {scenario:"unavailable",sellerEvidence:"reference-only"},
+];
+// Separately authored seller-side fixture, not computed from the buyer or the
+// buyer oracle. These are discussable ranges; no exact grade/SKU, current stock,
+// price, or technical-approval claim is made.
+const tradeCatalogue=[
+ "Precision Fasteners Trade Counter | Our current products include the trade ranges below.",
+ "PF-B39 | MS NUT&BOLT 18X80 | matching nut bundles by request",
+ "PF-L16 | SS SELF LOCKING NUT M16 | ask for available locking styles",
+ "PF-P29 | MS NUT&BOLT 16X60 | companion nut supplied as a bundle option",
+ "PF-T20 | MS TAPPING BOLT FULL THREAD M20X40 | confirm coating and grade options",
+ "PF-B17 | SS BOLT 16X70 | available head patterns vary by range",
+ "PF-W11 | M10 flat washers | ask for material options",
+ "PF-P22 | MS NUT&BOLT 20X70 | matching nut bundles by request",
+ "PF-P15 | MS NUT&BOLT 12X50 | companion nut supplied as a bundle option",
+ "Request a quote from the trade desk to confirm variant, present availability and delivery.",
+].join("\n");
+it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(cases)("follows the current seven-line enquiry from Gmail with $scenario inventory and $sellerEvidence", async ({scenario,sellerEvidence})=>{
  assertIsolatedTestEnvironment();expect(process.env.ARGUS_TRANSPORT).toBe("recording");
  const receipt=process.env.ARGUS_INTEGRATION_RECEIPT_DIR;if(!receipt)throw Error("Separate local receipt directory required");
- const start=Date.now(), id="seven-"+scenario, mid="<"+id+"@seven-qa.test>";
+ const start=Date.now(), id="seven-"+scenario+(sellerEvidence==="attributable-catalogue"?"":"-"+sellerEvidence), mid="<"+id+"@seven-qa.test>";
  const tenant=await rawDb.organization.create({data:{slug:id+"-"+randomUUID(),name:"Fixture Industrial Buyer",country:"AE",inventoryMode:"STOCK_FIRST"}});
- const nativeCsv=process.env.ARGUS_QA_SUPPLIER_MIME==="1"&&scenario==="unavailable";
- const nativeOffice=process.env.ARGUS_QA_SUPPLIER_OFFICE==="1"&&scenario==="unavailable";
+ const nativeCsv=process.env.ARGUS_QA_SUPPLIER_MIME==="1"&&scenario==="unavailable"&&sellerEvidence==="attributable-catalogue";
+ const nativeOffice=process.env.ARGUS_QA_SUPPLIER_OFFICE==="1"&&scenario==="unavailable"&&sellerEvidence==="attributable-catalogue";
  const inbound:Array<{id:string;from:string;subject:string;parent:string;body:string;thread?:string;file?:MailAttachment;companions?:MailAttachment[]}>=[], fetchedFiles:string[]=[];
  const unexpected:string[]=[],obsTime=new Date(start-2000).toISOString();
  const fetchMock=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
@@ -70,7 +91,10 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
  const availability=vi.spyOn(webSearchAdapter,"available").mockReturnValue(true);
  const search=vi.spyOn(webSearchAdapter,"search").mockResolvedValue({adapter:"PUBLIC_WEB",label:"Fixture catalogue",status:"OK",queries:[],candidates:[{
   adapter:"PUBLIC_WEB",sourceUrl:page,supplierName:"Precision Fasteners",title:"Fastener catalogue",retrievedAt:new Date(start),evidence:{
-  listingType:"SUPPLIER_SITE",firstPartyListing:{sourceUrl:page,observedAt:obsTime,text:"Industrial fasteners supplied, variants on request:\n"+expected.map(x=>x[0]).join("\n")},
+  listingType:"SUPPLIER_SITE",firstPartyListing:{sourceUrl:page,observedAt:obsTime,text:
+    sellerEvidence==="attributable-catalogue"?tradeCatalogue:sellerEvidence==="generic-original"
+     ?"Industrial fasteners supplied, variants on request:\n"+expected.map(x=>x[0]).join("\n")
+     :"Technical comparison index, for reference only. This dealer does not sell the examples below.\n"+expected.map(x=>x[0]).join("\n")},
   publicContacts:{contactCheckStatus:"CHECKED",emailSourceUrls:{[vendor]:site+"/contact"}},contactProvenance:[{status:"PUBLIC_PAGE",sourceUrl:site+"/contact",emails:[vendor],retrievedAt:obsTime}]}
  }]});
  try{await runWithTenant({organizationId:tenant.id,source:"test"},async()=>{
@@ -108,7 +132,7 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
   const before=await getCounts();await syncEmailIntake({trigger:"poll"});const after=await getCounts();
   const provisionalInventory=rows.map(r=>{const d=disc.find(x=>x.enquiryItemId===r.id),v=d?JSON.parse(d.resultJson):{};return {line:r.lineNo,status:v.inventoryStatus??null,stock:v.stockQty??null,toSource:v.toSource??null,action:v.action??null,signals:v.shortlist??null};});
   const optionOutboxes=await db.outboundMessage.findMany({where:{relatedType:"Enquiry",relatedId:e.id,kind:"SUPPLIER_OPTIONS_REHEARSAL"}});
-  const measured={pin:process.env.ARGUS_INTEGRATION_SHA??null,scenario,bodyHash:createHash("sha256").update(body).digest("hex"),
+  const measured={pin:process.env.ARGUS_INTEGRATION_SHA??null,scenario,sellerEvidence,bodyHash:createHash("sha256").update(body).digest("hex"),
    classification:e.classification,rows:rows.map(r=>({description:r.description,line:r.lineNo,qty:r.quantity,unit:r.unit,material:r.material,grade:r.grade,
     stock:r.inventoryStatus,toSource:r.quantityToSource,fromStock:r.quantityFromStock,matchedSku:!!r.matchedProductId,readiness:procurementReadiness(r).reasons,canRequest:procurementReadiness(r).canRequest})),
    provisionalInventory,outboxes:optionOutboxes.map(o=>({kind:o.kind,status:o.status,recipient:o.recipient,body:o.body,subject:o.subject,meta:JSON.parse(o.metadataJson)})),
@@ -116,13 +140,20 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
    groupedDrafts:plan.suppliers.length,planLines:plan.lines.length,uncovered:plan.uncovered.map(u=>({line:u.lineNo,reason:u.reason})),
    recorded:sent.map(x=>({kind:x.kind,role:x.mailboxRole,to:x.to,text:x.text})),ledger:msgs.map(x=>({kind:x.kind,status:x.status,body:x.body})),
    jobOutcomes:jobs,owner:q.items.filter(x=>x.dealKey.includes(e.id)).map(x=>x.kind),offers,customerQuotes:quote,purchaseOrders:po,externalAttempts:unexpected,before,after,elapsedMs:Date.now()-start};
-  writeFileSync(join(receipt,"seven-"+scenario+".json"),JSON.stringify(measured,null,2));
+  writeFileSync(join(receipt,id+".json"),JSON.stringify(measured,null,2));
   expect(m.body).toBe(body);expect(e.classification).toBe("RFQ");expect(rows.map(r=>[r.description,r.quantity])).toEqual(expected.map(([d,n])=>[d,n]));
   expect(rows.every(r=>/^(pcs|nos)$/i.test(r.unit??""))).toBe(true);
   expect(rows.filter(r=>r.grade!=null&&r.grade!=="")).toEqual([]);expect([offers,quote,po]).toEqual([0,0,0]);
   expect(before).toEqual(after);expect(unexpected).toEqual([]);expect(measured.owner).toEqual([]);
   expect(sent.every(s=>s.simulated&&s.mailboxRole==="PROCUREMENT"&&s.to===vendor)).toBe(true);
-  if(scenario==="full"){
+  if(sellerEvidence!=="attributable-catalogue"){
+   expect(measured.options).toEqual([1,2,3,4,5,6,7]);
+   expect(search.mock.calls).toHaveLength(7);
+   expect(provisionalInventory.map(r=>[r.status,r.stock,r.toSource])).toEqual(expected.map(()=>["CLARIFY",null,null]));
+   expect(sent).toEqual([]);expect(optionOutboxes).toEqual([]);
+   expect(msgs.filter(s=>/RFQ|OPTIONS/i.test(s.kind))).toEqual([]);
+   expect(await db.supplierEmailReply.count()).toBe(0);
+  }else if(scenario==="full"){
    expect(sent).toHaveLength(0);expect(optionOutboxes).toHaveLength(0);expect(provisionalInventory.map(r=>[r.status,r.stock,r.toSource])).toEqual(expected.map(v=>["AVAILABLE",v[1],0])); 
   }else{
    const rfqTexts=[...optionOutboxes.map(o=>o.body),...msgs.filter(x=>/RFQ|OPTIONS/i.test(x.kind)).map(x=>x.body),...sent.filter(x=>/RFQ|OPTIONS/i.test(x.kind)).map(x=>x.text)];
