@@ -164,7 +164,7 @@ it("binds a genuine provider-dated recorded supplier CSV to its original bytes; 
   await expect(ingestSupplierReply({...request,attachments,providerReceivedAt:undefined,externalMessageId:"no-proof-file"})).resolves.toMatchObject({status:"UNMATCHED"});
   expect(await db.supplierEmailReply.count()).toBe(0);
   const r={...request,attachments,externalMessageId:"genuine-csv-id"};
-  await expect(ingestSupplierReply(r)).resolves.toMatchObject({status:"MATCHED"});await expect(ingestSupplierReply(r)).resolves.toMatchObject({duplicate:true});
+  const received=await ingestSupplierReply(r);expect(received,received.reason).toMatchObject({status:"MATCHED"});await expect(ingestSupplierReply(r)).resolves.toMatchObject({duplicate:true});
   const stored=await db.supplierEmailReply.findFirstOrThrow({where:{externalMessageId:r.externalMessageId},include:{attachments:true}});
   const sha=createHash("sha256").update(content).digest("hex");
   expect(stored.attachments).toHaveLength(1);expect(stored.attachments[0]).toMatchObject({sha256:sha,filename:"current-offer.csv",sizeBytes:content.length,organizationId:x.tenant,processingStatus:"COMPLETED"});

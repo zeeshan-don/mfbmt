@@ -6,7 +6,7 @@ import { buildTenantAttachmentKey } from "../storage-config";
 import { readOptionMatrices } from "./sourceOptionsReplyRows";
 import type { OptionMember } from "./sourceOptionsGroup";
 const sha=(b:Buffer|string)=>createHash("sha256").update(b).digest("hex");
-const okCover=(s:string)=>/^(?:(?:dear|hello|hi)\s+(?:team|sir|procurement)[,.!]?\s*)?(?:(?:please |kindly )?(?:find|see) (?:our |the )?attached (?:supplier )?(?:quotation|quote|offer)(?: (?:as requested|for your review))?|(?:our |the )?(?:quotation|quote|offer) (?:is )?attached)[.,!]*(?:\s+(?:thanks|thank you|regards)[.,!]*)?$/i.test(s.replace(/\s+/g," ").trim());
+const okCover=(s:string)=>/^(?:(?:dear|hello|hi)\s+(?:team|sir|procurement)[,.!]?\s*)?(?:(?:please |kindly )?(?:find|see) (?:our |the )?attached (?:our |the )?(?:supplier )?(?:quotation|quote|offer)(?: (?:as requested|for your review))?|(?:our |the )?(?:quotation|quote|offer) (?:is )?attached)[.,!]*(?:\s+(?:thanks|thank you|regards)[.,!]*)?$/i.test(s.replace(/\s+/g," ").trim());
 type FileIn={filename:string;buffer:Buffer};
 type Context={organizationId:string;provider:string;externalMessageId:string;receivedAt:Date;body:string;html?:string|null;
  members:OptionMember[];files:FileIn[];incomplete:boolean};

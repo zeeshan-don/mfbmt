@@ -241,7 +241,7 @@ export async function ingestRecordedOptionReply(input:Reply,body:string):Promise
    correlationJson:stringifyJson({purpose:"OPTION_PROPOSAL_ONLY",outboundId:row.id,providerReceivedAt:native?.toISOString()??null,sourceFormat:doc?"options-tabular-attachment-v1":"options-envelope-v1",...(doc?{attachmentState:doc.state,attachmentNote:doc.note}:{}),receivedBodyDigest:hashPacket([input.body,input.bodyHtml??null]),lineId:meta.lineId,lines:proposals.rows.map(r=>r.lineId),enquiryId:row.relatedId,commerciallyUsable:false})},
    select:{id:true}});
   if(matched)await advance();
-  return {handled:true,replyId:reply.id,status:matched?"MATCHED":"UNMATCHED",reason:"Supplier options retained as reference only."};
+  return {handled:true,replyId:reply.id,status:matched?"MATCHED":"UNMATCHED",reason:doc?.note??"Supplier options retained as reference only."};
  }catch(err){
   if(typeof err==="object"&&err&&"code" in err&&err.code==="P2002")return {handled:true,duplicate:true,status:"UNMATCHED",reason:"Options response previously retained."};
   throw err;
