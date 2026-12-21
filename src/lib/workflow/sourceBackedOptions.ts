@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { findCategory, inferCategoryFromDescription } from "../catalog/categories";
 import { procurementUnit } from "../catalog/procurementUnits";
 import { scopeRetainedCustomerEmail, type StoredHtmlReplyScope } from "../email/inboundBody";
 import { verifyBodySchedule, verifyNativeBodySchedule } from "../intake/bodyScheduleProof";
@@ -30,6 +31,20 @@ const display=(s:string)=>s.replace(/\s+/g," ").trim();
 const email=(s:string|null)=>s?.trim().toLowerCase()||null;
 function object(v:unknown):v is Record<string,unknown> {return !!v&&typeof v==="object"&&!Array.isArray(v);}
 function empty(v:unknown):boolean{return Array.isArray(v)&&v.length===0;}
+// A missing exact variant is not the same as an unidentified family. This
+// predicate is only a shortlist hint until the retained source is re-proved.
+// No category, dimension, grade or subtype is written back to an item.
+function hasWrittenFamilyAndReference(line:OptionsLine) {
+  const s=line.description;
+  const family=inferCategoryFromDescription(s);
+  if(!family||family.name==="Other Industrial Supplies"||family.name==="Industrial Services"||
+      family.name!==findCategory(line.category)?.name||s.length>200||
+      !/\b(?:M\s*)?\d+(?:[./]\d+)?(?:\s*[x×]\s*\d+(?:[./]\d+)?)?\b/i.test(s)||
+      /\b(?:not|no|except|excluding|instead|alternative|either|or|equivalent|without|suitable for|for use with|refer to|substitut\w*|unknown|unspecified|assorted|cancel\w*)\b/i.test(s))return false;
+  // A category word alone, e.g. "fastener M12", is insufficient even to
+  // request variants. Use an explicit product noun for this family.
+  return family.name!=="Industrial Fasteners"||/\b(?:bolts?|nuts?|washers?|screws?|studs?|anchors?|rods?|rivets?|pins?)\b/i.test(s);
+}
 function guards(line:OptionsLine) {
   const original=parseJson<unknown>(line.extractedJson,null);
   if (!object(original) || !object(original.procurementEvidence) || !Number.isSafeInteger(line.lineNo) ||
@@ -45,8 +60,10 @@ function guards(line:OptionsLine) {
       typeof ev.sourceDocumentId!=="string" || !ev.sourceDocumentId || ev.description!==line.description ||
       ev.quantity!==line.quantity || procurementUnit(typeof ev.unit==="string"?ev.unit:null)!==procurementUnit(line.unit)) return null;
   const r=procurementReadiness(line);
-  if (r.canRequest || !r.reasons.length || r.reasons.some(k=>!k.startsWith("missing:")||!rfqFields.has(k.slice(8)))) return null;
-  return {ev,missing:[...new Set(r.reasons.map(k=>k.slice(8)))].sort()};
+  const missingType=r.reasons.some(k=>k==="missing:product type"||k==="missing:fastener type");
+  if (r.canRequest || !r.reasons.length || (missingType&&!hasWrittenFamilyAndReference(line)) ||
+      r.reasons.some(k=>!k.startsWith("missing:")||(!rfqFields.has(k.slice(8))&&k!=="missing:product type"&&k!=="missing:fastener type"))) return null;
+  return {ev,missingType,missing:[...new Set(r.reasons.map(k=>k.slice(8)))].sort()};
 }
 export const isRequestedOptionsCandidate=(line:OptionsLine)=>Boolean(guards(line));
 /** A nonbinding source-derived request for variants does not grant a recipient,
@@ -80,27 +97,31 @@ export function sourceBackedOptions(input:{enquiry:OptionsEnquiry;message:Option
   if(!Array.isArray(raw)||raw.length>1||raw.some(t=>!object(t)||!Array.isArray(t.header)||!t.header.every(h=>typeof h==="string")||
      !Array.isArray(t.rows)||t.rows.length>=500||t.rows.some(r=>!object(r)||!Array.isArray(r.cells)||!r.cells.every(c=>typeof c==="string"))))return out;
   const proof=raw.length?verifyNativeBodySchedule(scoped.body,raw as ExtractedTable[],meta.simpleBodyTable===true):verifyBodySchedule(scoped.body);
-  if(proof.kind!=="verified"||proof.unresolvedContext||proof.technicalAppendix?.length||proof.technicalRequirements?.size||
-     !/^description\|quantity\|unit$/i.test(proof.table.header.join("|")))return out;
+  if(proof.kind!=="verified"||proof.unresolvedContext||proof.technicalAppendix?.length||proof.technicalRequirements?.size)return out;
+  const shape=proof.table.header.join("|").toLowerCase();
+  const numbered=raw.length===0 && proof.table.id==="email-body:compact-numbered:1" && shape==="line|description|quantity|unit";
+  if(!numbered && shape!=="description|quantity|unit")return out;
+  const unitIndex=numbered?3:2;
   const table=readDemandTable(proof.table,true);
   if(!table.recognized||table.issues.length||table.rows.length!==proof.spans.length)return out;
   const keys=input.lines.map(l=>l.sourceKey), numbers=input.lines.map(l=>l.lineNo), ids=input.lines.map(l=>l.id);
   for(const line of input.lines){
     const g=guards(line);
-    if(!g||g.ev.sourceDocumentId!==m.id||keys.filter(k=>k===line.sourceKey).length!==1||
+    if(!g||(g.missingType&&!numbered)||g.ev.sourceDocumentId!==m.id||keys.filter(k=>k===line.sourceKey).length!==1||
         numbers.filter(k=>k===line.lineNo).length!==1||ids.filter(k=>k===line.id).length!==1)continue;
     const idx=table.rows.findIndex(row=>row.rowNumber===g.ev.rowNumber);
     const row=table.rows[idx], span=proof.spans[idx], src=proof.table.rows[idx];
     if(!row||!span||!src||row.issues.length||row.quantity!==line.quantity||row.quantity==null||!line.sourceKey||
       display(row.description)!==display(line.description)||procurementUnit(row.unit)!==procurementUnit(line.unit)||
-      line.sourceKey!==JSON.stringify([m.id,"body-schedule",span.from,span.to])||src.cells.length!==3||
-      typeof src.cells[2]!=="string"||!procurementUnit(src.cells[2])||
+      line.sourceKey!==JSON.stringify([m.id,"body-schedule",span.from,span.to])||src.cells.length!==unitIndex+1||
+      (numbered&&(src.cells[0]!==String(line.lineNo)||idx!==line.lineNo-1||span.from!==span.to))||
+      typeof src.cells[unitIndex]!=="string"||!procurementUnit(src.cells[unitIndex])||
       /(?:[\u0000-\u001f<>@]|https?:|www\.|\b(?:versus|either|instead of|or|e-?mail|contact me|ignore previous)\b)/i.test(row.description)||
       !Array.isArray(p.bodyVerification.spans)||p.bodyVerification.spans.filter(s=>object(s)&&s.from===span.from&&s.to===span.to).length!==1)continue;
     const supplierQuestion="Please quote available options for the description as written and state the "+g.missing.join(", ")+
       " for each option. A proposed option is not approval of a substitution.";
     out.set(line.id,{kind:"NONBINDING_SUPPLIER_OPTIONS",lineId:line.id,lineNo:line.lineNo,description:row.description,
-      quantity:row.quantity,unit:src.cells[2],sourceMessageId:m.id,sourceKey:line.sourceKey,sourceBodyHash:m.bodyHash,
+      quantity:row.quantity,unit:src.cells[unitIndex],sourceMessageId:m.id,sourceKey:line.sourceKey,sourceBodyHash:m.bodyHash,
       missing:g.missing,supplierQuestion});
   }
   return out;
