@@ -50,10 +50,14 @@ it("ranks current proof then fulfilled history/quotation/catalogue evidence; kee
  await runWithTenant({organizationId:org,source:"test"},async()=>{
   const make=async(name:string,email:string)=>db.supplier.create({data:{name,organizationId:org,email,status:"ACTIVE",identityStatus:"VERIFIED"}});
   const prior=await make("Earlier seller","sales@earlier.example"),excluded=await make("Suppressed","sales@excluded.example");
-  for(const v of [prior,excluded])await db.supplierProduct.create({data:{organizationId:org,supplierId:v.id,title:d,lastSeenAt:new Date(now.getTime()-10000),unitPrice:1000,currency:"USD"}});
+  const saved=await Promise.all([prior,excluded].map(v=>db.supplierProduct.create({data:{organizationId:org,supplierId:v.id,title:d,lastSeenAt:new Date(now.getTime()-10000),unitPrice:1000,currency:"USD"}})));
   const history=await findOptionHistory(db,{organizationId:org,enquiryId:"no-live-enquiry",excluded:new Set(["excluded.example"]),now},d,buyerAddress);
-  const leads=rankOptionLeads(history.values());expect(leads).toHaveLength(1);expect(leads[0]).toMatchObject({supplierId:prior.id,hasCurrentFirstPartyProof:false,signals:[{kind:"WORKSPACE_CATALOGUE"}]});
-  expect(JSON.stringify(leads)).not.toMatch(/1000|USD|unitPrice/);
+  const leads=rankOptionLeads(history.values());
+  // No price, currency or incidental fields at any level. Compare typed data,
+  // not substrings that may occur in opaque database identifiers.
+  expect(leads).toEqual([{supplierId:prior.id,name:prior.name,hasCurrentFirstPartyProof:false,signals:[{
+    kind:"WORKSPACE_CATALOGUE",recordId:saved[0].id,observedAt:saved[0].lastSeenAt.toISOString(),
+  }]}]);
   const population=Array.from({length:14},(_,n)=>({...leads[0],supplierId:String(n),hasCurrentFirstPartyProof:n===13}));
   expect(rankOptionLeads(population)).toHaveLength(10);expect(rankOptionLeads(population)[0].supplierId).toBe("13");
   expect(optionCapabilityMatches("MS NUT&BOLT 16X70","MS nut and bolt 16 × 70")).toBe(true);

@@ -14,3 +14,12 @@ Controlled full seven-line offer matching through negotiation, both intended app
 - Reproduced on the baseline through the real intake, extraction and persisted database rows: seven exact lines, seven missing subtype pairs, zero nonbinding briefs. Before: two new regression tests failed. No exact eligibility or inventory inference was appropriate.
 - After: all seven original descriptions, quantities and literal NOS units produce source-verified, nonbinding briefs; no inferred subtype or grade; all seven remain ineligible for exact stock/commercial commitment. An unseen size progresses while negative/unknown descriptions stay isolated. Changing the printed row position, hash, or exclusion invalidates the relevant brief. No outbound messages were created by these evidence tests.
 - Local targeted run master-compact-v1: 32/32 passed across three test files, including the existing three-column and wording checks, on isolated local PostgreSQL. A brief is not a grouped RFQ draft or sent message. The independently integrated recipient/stock/offer and commercial paths are still required.
+
+## Combined candidate receipts
+
+The only master status checklist is [ARGUS_ACCEPTANCE_CRITERIA.md](ARGUS_ACCEPTANCE_CRITERIA.md). Its stage verdicts govern; do not duplicate them here.
+
+- RC3 exact build: `1d513c21589232018563991dc6cae6d5efff3701` (isolated candidate). `master-rc3-replay`: 73/74. The single failure was a brittle test substring `1000` matching an opaque catalogue ID; the rendered lead contained neither price nor currency. The revised test checks the exact public lead structure.
+- From real simulated Gmail intake across four starting inventory cases: 7/7 rows each, three cases produced one grouped recorded procurement RFQ each, verified full did not, seven original supplier options per applicable case plus the revision parsed and retained. Exact-price promotion and final approvals remained zero in this nonbinding scenario. No external sends or paid calls.
+- Original latest active release and the private local pin are independent. Release/rollout unchanged; never infer live readiness from this checkout.
+
