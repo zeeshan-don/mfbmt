@@ -25,6 +25,7 @@ import { readDemandTable } from "../intake/procurementTable";
 import { readIntactTableObservation } from "./retainedTableObservation";
 import { attachmentIntegrityDetail, proveAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
 import { passiveImageIntake, passiveCardReason, passiveImageReason } from "./passiveImageIntake";
+import { proveAuthoredSingleCardDemand } from "./singleCardDemand";
 import { observeAuthoredCardPacket, passivePartialCard } from "./authoredCardEvidence";
 import { recordedOpaquePackagingUnit, passiveProductRouting, passiveProductReviewReason, passiveProductReadyReason } from "./passiveProductRouting";
 import { closedSetTableId, conserveClosedSetDemand, closedSetCompatibilityHoldReason, closedSetQuantityHoldReason, reconcileClosedSetCount, isQuietClosedSetReview } from "../intake/closedSetDemand";
@@ -847,7 +848,25 @@ export async function extractEnquiryById(
     sourceDocumentId:sourceMessage.id,tableId:closedSetTableId,rowNumber:assemblyProof.rowNumber,
     description:assemblyProof.description,quantity:assemblyProof.quantity,unit:assemblyProof.unit,
   } : null;
-  const flatBody:ReturnType<typeof verifyBodySchedule> = assemblyProof && assemblySource ? {
+  const namedCardCandidate = originalBodyProof.kind==="absent" && sourceMessage?.direction==="INBOUND" &&
+    sourceMessage.bodyRetained && sourceMatches && !sourceIncomplete && sourceEmailFrom?.address && !sourceEmailFrom.contradictory &&
+    !sourceHistoryHold && !authored?.hasHistoricalBody && !archivedBodyTables.length && packageResult &&
+    !parseJson<{authoredInlineAttachmentAmbiguous?:boolean}>(sourceMessage.rawMeta,{})?.authoredInlineAttachmentAmbiguous &&
+    documents.length===1 && packet.references.length===0 && packet.rows.length===0 &&
+    packet.decisions.length===2 && packet.issues.length===1
+    ? proveAuthoredSingleCardDemand({messageId:sourceMessage.id,body:email.body,attachments:enquiry.attachments,readings:packageResult.documents}) : null;
+  const cardRole=namedCardCandidate && packet.decisions.find(rule=>rule.sourceDocumentId===namedCardCandidate.card.id &&
+    rule.filename===namedCardCandidate.card.filename && rule.role==="UNKNOWN" && (
+      rule.decision==="REVIEW" && packet.demandDocuments.length===0 && packet.visionReviewDocuments.length===0 &&
+      rule.rationale==="No sufficiently clear procurement schedule or technical-reference structure was found." &&
+      packet.issues[0]===rule.filename+": "+rule.rationale
+      || rule.decision==="READ_DEMAND" && packet.demandDocuments.length===1 && packet.visionReviewDocuments.length===1 &&
+      packet.demandDocuments[0]?.id===rule.sourceDocumentId && packet.visionReviewDocuments[0]?.id===rule.sourceDocumentId &&
+      !visualCoverageIssue(documents[0]) && packet.issues[0]===visualDemandIssue(rule.filename)));
+  const orderedCard=namedCardCandidate && cardRole ? namedCardCandidate : null;
+  const flatBody:ReturnType<typeof verifyBodySchedule> = orderedCard ?
+    {kind:"verified",spans:[orderedCard.span],table:orderedCard.table}
+    : assemblyProof && assemblySource ? {
     kind:"verified",spans:[{from:assemblyProof.rowNumber,to:assemblyProof.rowNumber}],
     unresolvedContext:closedSetCompatibilityHoldReason,
     table:{id:closedSetTableId,source:"Email body",sheet:null,page:null,slide:null,confidence:"HIGH",units:[],
@@ -861,7 +880,13 @@ export async function extractEnquiryById(
   let knownBodyCustomer = false;
   if (flatBody.kind === "hold") packet.issues.push(flatBody.reason);
   if (flatBody.kind === "verified" && sourceMessage && !sourceMeta.bodyTruncated && (sourceMessage.body?.length ?? 0)<20_000) {
-    if (hasAttachments) packet.issues.push(mixedBodyAttachmentReason);
+    if (orderedCard && cardRole) {
+      packet.issues=[];
+      packet.demandDocuments=[];
+      packet.visionReviewDocuments=[];
+      Object.assign(cardRole,{role:"TECHNICAL_REFERENCE",decision:"ENRICH_ONLY",confidence:1,
+        rationale:"The complete material card corroborates the explicitly named product. Quantity and unit come from this message only."});
+    } else if (hasAttachments) packet.issues.push(mixedBodyAttachmentReason);
     if (flatBody.unresolvedContext) packet.issues.push(flatBody.unresolvedContext);
     {
       const parsed = readDemandTable(flatBody.table,true);
@@ -886,6 +911,10 @@ export async function extractEnquiryById(
           })) {
         packet.issues.push("The original email table could not be mapped completely.");
       } else {
+        if (orderedCard && parsed.rows.length===1) for (const field of ["description","quantity","unit"]) {
+          const cell=parsed.rows[0].fields[field];
+          if(cell) cell.address="email body line "+(field==="description"?orderedCard.card.descriptionSourceLine:orderedCard.card.amountSourceLine);
+        }
         for (const [i,row] of parsed.rows.entries()) packet.rows.push({
           ...row,sourceDocumentId:sourceMessage.id,filename:"Email body",
           ...(assemblySource?{tableId:flatBody.table.id}:{}),
@@ -961,7 +990,12 @@ export async function extractEnquiryById(
   }
   if (hasAttachments && !packageResult) packet.issues.push("The document package could not be read.");
   let unreadableFiles = await db.attachment.count({
-    where: { enquiryId: enquiry.id, OR: [
+    where: { enquiryId: enquiry.id,
+      // Generic OCR warnings keep the attachment partial. This sole card is an
+      // exact corroboration of the authored order, not an unread demand file.
+      ...(orderedCard && verifiedBody && structured.verification.length===0 ? {NOT:{
+        id:orderedCard.card.id,sha256:orderedCard.card.sha256,extractionStatus:"OCR_USED",processingStatus:{in:["PARTIAL","COMPLETED"]},
+      }} : {}), OR: [
       { extractionStatus: "FAILED" },
       { processingStatus: { in: ["FAILED", "PARTIAL", "NEEDS_REVIEW", "PASSWORD_PROTECTED", "UNSUPPORTED"] } },
     ] },
@@ -1118,7 +1152,7 @@ export async function extractEnquiryById(
     enquiryId: enquiry.id, items: sourceEmailFrom?.contradictory || verifiedVisual || (verifiedBody && !knownBodyCustomer && env.AI_FOR_UNKNOWN_SENDERS!=="true") ? [] : extraction.items,
     sourceDocuments: extractionDocuments, body: directMessage ? email.body : "",
   });
-  const packetEvidence = { governor, bodyVerification:verifiedBody && flatBody.kind==="verified" ? {method:"original_body_cells",scope:"source_body_rows_only",headersOriginal:flatBody.headersOriginal,completeBody:!flatBody.unresolvedContext,spans:flatBody.spans,...(flatBody.technicalAppendix?.length?{technicalAppendix:flatBody.technicalAppendix}:{}),...(flatBody.referenceAppendix?{requisitionAppendixReconciled:true,referenceAppendix:flatBody.referenceAppendix}:{})} : null, visualVerification: verifiedVisual?.method ?? null,
+  const packetEvidence = { governor, cardDemandVerification:orderedCard && verifiedBody && structured.verification.length===0 ? orderedCard.card : null, bodyVerification:verifiedBody && flatBody.kind==="verified" ? {method:"original_body_cells",scope:"source_body_rows_only",headersOriginal:flatBody.headersOriginal,completeBody:!flatBody.unresolvedContext,spans:flatBody.spans,...(flatBody.technicalAppendix?.length?{technicalAppendix:flatBody.technicalAppendix}:{}),...(flatBody.referenceAppendix?{requisitionAppendixReconciled:true,referenceAppendix:flatBody.referenceAppendix}:{})} : null, visualVerification: verifiedVisual?.method ?? null,
     roles: [...packet.decisions, ...(packageResult?.summary.duplicates ?? []).flatMap((duplicate) => {
       const original = packet.decisions.find((entry) => entry.sourceDocumentId === duplicate.duplicateOf);
       return original ? [{ ...original, sourceDocumentId: duplicate.attachmentId, filename: duplicate.filename,
@@ -1656,7 +1690,7 @@ export async function extractEnquiryById(
     knownBuyer:knownBodyCustomer,requiresReview,retainedIndexedNotes,retainedRequisitionNotes,
     ...(retainedBodyWithPendingImage && orderedContextNote?{orderedContextNote}:{}),
     fullyRead:verifiedBody && flatBody.kind==="verified" && (!flatBody.unresolvedContext || retainedIndexedNotes || retainedRequisitionNotes || retainedBodyWithPendingImage) &&
-      (!hasAttachments || !!passivelyPendingImage) &&
+      (!hasAttachments || !!passivelyPendingImage || !!orderedCard) &&
       sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" && enquiry.classification==="RFQ",
     independentHold:!!(sourceEmailFrom?.contradictory || sourceIncomplete || sourceHistoryHold || ambiguousEmailQuantity ||
       ambiguousBodyTableQuantity || (bodyScheduleHeld && !sourceOnlyInfo) || deadlineExpired ||
