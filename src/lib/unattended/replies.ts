@@ -484,7 +484,7 @@ export async function ingestUnattendedSupplierReply(
     const receipt = request?.outboundMessageId ? await db.outboundMessage.findUnique({
       where: { id: request.outboundMessageId },
       select: { organizationId: true, status: true, kind: true, providerMessageId: true, operationKey: true,
-        recipient: true, sentAt: true, mailboxRole: true },
+        recipient: true, sentAt: true },
     }) : null;
     const newer = await db.sourcingOfferVersion.findFirst({
       where: { threadId: thread.id, receivedAt: { gt: receivedAt } },
@@ -498,7 +498,7 @@ export async function ingestUnattendedSupplierReply(
       reason="The reply has no reference to the active supplier RFQ.";
     else if (!Number.isSafeInteger(envelopeAt) || receivedAt.getTime()!==envelopeAt || receivedAt.getTime()>now.getTime() ||
         !thread.firstSentAt || !request?.sentAt || !receipt?.sentAt || receipt.organizationId!==thread.organizationId ||
-        receipt.status!=="SENT" || receipt.kind!=="SUPPLIER_RFQ" || receipt.mailboxRole!=="PROCUREMENT" ||
+        receipt.status!=="SENT" || receipt.kind!=="SUPPLIER_RFQ" || request.mailboxRole!=="PROCUREMENT" ||
         !request.providerMessageId || receipt.providerMessageId!==request.providerMessageId || receipt.operationKey!==request.operationKey ||
         receipt.recipient.trim().toLowerCase()!==thread.supplierEmail.trim().toLowerCase() ||
         request.sentAt.getTime()!==receipt.sentAt.getTime() || receivedAt<=request.sentAt)
@@ -506,7 +506,9 @@ export async function ingestUnattendedSupplierReply(
     else if (newer) reason="A newer supplier response has already been recorded.";
     if(reason){
       await db.sourcingEvent.create({data:{enquiryId:thread.enquiryId,threadId:thread.id,
-        type:"reply.native_scope_ignored",payloadJson:stringifyJson({externalMessageId:input.externalMessageId,reason})}});
+        type:"reply.native_scope_ignored",payloadJson:stringifyJson({externalMessageId:input.externalMessageId,reason,
+          providerReceivedAt:Number.isSafeInteger(envelopeAt)?input.providerReceivedAt?.toISOString():null,
+          rfqSentAt:request?.sentAt?.toISOString()??null,newerOfferReceivedAt:newer?.receivedAt.toISOString()??null})}});
       return {handled:true,status:"NEEDS_REVIEW",threadId:thread.id,enquiryId:thread.enquiryId,reason};
     }
   }
