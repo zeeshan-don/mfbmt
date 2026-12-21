@@ -3,7 +3,8 @@ import { optionCapabilityMatches } from "./optionSourcingBasis";
 import { normalizeOutreachEmail } from "./outreachShortlist";
 
 export type HistorySignal={kind:"FULFILLED_PURCHASE"|"PRIOR_WRITTEN_QUOTE"|"WORKSPACE_CATALOGUE";recordId:string;observedAt:string;previousResponseHours?:number;metRecordedDeliveryDate?:boolean};
-export type OptionLead={supplierId:string;name:string;signals:HistorySignal[];hasCurrentFirstPartyProof:boolean};
+export type OptionLead={supplierId:string|null;name:string;signals:HistorySignal[];hasCurrentFirstPartyProof:boolean;
+ researchDomain?:string;officialPage?:string;observedAt?:string};
 type Scope={organizationId:string;enquiryId:string;excluded:ReadonlySet<string>;now:Date};
 const seller={select:{id:true,name:true,email:true,notes:true,contacts:{select:{email:true},orderBy:[{isPrimary:"desc" as const},{id:"asc" as const}]}}};
 type Seller={id:string;name:string;email:string|null;notes:string|null;contacts:{email:string|null}[]};
@@ -13,7 +14,7 @@ function denied(address:string,excluded:ReadonlySet<string>) {
 export function optionHistoryRank(lead:OptionLead){
  const unique=new Set(lead.signals.map(s=>s.kind));
  // Real historical performance is a tie-breaker, never an authority to quote.
- return (lead.hasCurrentFirstPartyProof?16:0)+(unique.has("FULFILLED_PURCHASE")?4:0)+
+ return (lead.hasCurrentFirstPartyProof?(lead.supplierId?16:8):0)+(unique.has("FULFILLED_PURCHASE")?4:0)+
   (unique.has("PRIOR_WRITTEN_QUOTE")?2:0)+(unique.has("WORKSPACE_CATALOGUE")?1:0);
 }
 export function compareOptionLeads(a:OptionLead,b:OptionLead){
@@ -22,7 +23,7 @@ export function compareOptionLeads(a:OptionLead,b:OptionLead){
  const aHours=hours(a),bHours=hours(b);
  return optionHistoryRank(b)-optionHistoryRank(a)||metric(b)-metric(a)||
   (Number(aHours===undefined)-Number(bHours===undefined))||(aHours!==undefined&&bHours!==undefined?aHours-bHours:0)||
-  (b.signals.at(0)?.observedAt??"").localeCompare(a.signals.at(0)?.observedAt??"")||a.name.localeCompare(b.name)||a.supplierId.localeCompare(b.supplierId);
+  (b.signals.at(0)?.observedAt??"").localeCompare(a.signals.at(0)?.observedAt??"")||a.name.localeCompare(b.name)||(a.supplierId??a.researchDomain??"").localeCompare(b.supplierId??b.researchDomain??"");
 }
 type Quantity={toString():string}|number;
 type Receipt={quantityAccepted:Quantity;quantityRejected:Quantity;condition:string;discrepancyType:string|null;

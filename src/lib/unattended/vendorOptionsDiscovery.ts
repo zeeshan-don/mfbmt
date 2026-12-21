@@ -3,6 +3,7 @@ import type { Prisma } from "@prisma/client";
 import { db } from "../db";
 import { getTenantId } from "../tenant";
 import { parseJson,stringifyJson } from "../json";
+import {findPublicOptionProspects,prospectKey} from "./optionProspects";
 import { resolveOptionInventory } from "./optionInventory";
 import { optionCapabilityMatches,optionStockBasis,type OptionsStock } from "./optionSourcingBasis";
 import { findOptionHistory,rankOptionLeads,compareOptionLeads,type OptionLead } from "./optionHistory";
@@ -121,19 +122,26 @@ async function observations(c:Client,i:Input) {
 
 /** Separate, unqualified capability/contact observations. No supplier, offer,
  * stock credit, contact slot, dispatch or normal exact sourcing row is created. */
-export type OptionSearchResult={eligible:number;shortlist:OptionLead[];providerOutcome:string;stock?:OptionsStock};
+export type OptionSearchResult={eligible:number;shortlist:OptionLead[];providerOutcome:string;stock?:OptionsStock;researchScope?:string};
 export async function collectSourceOptionsObservations(input:Input):Promise<OptionSearchResult> {
   const max=cap(input.policy),{brief,buyerAddress}=input.source;
   const empty=(providerOutcome:string):OptionSearchResult=>({eligible:0,shortlist:[],providerOutcome});
   if(!max||brief.description.length>200||getTenantId()!==input.organizationId)return empty("NOT_ELIGIBLE");
   const stock=await basis(db,input);if(!optionStockBasis(stock,brief.quantity,input.now))return {...empty(stock.inventoryStatus==="AVAILABLE"?"COVERED":"NOT_ELIGIBLE"),stock};
   const history=await findOptionHistory(db,input,brief.description,buyerAddress);
-  function result(eligible:number,providerOutcome:string):OptionSearchResult{return {eligible,providerOutcome,shortlist:rankOptionLeads(history.values()),stock};}
+  const researchScope=digest([input.organizationId,input.enquiryId,brief.sourceMessageId,brief.sourceKey,brief.sourceBodyHash,input.policy.version,buyerAddress,[...input.excluded].sort()]);
+  function result(eligible:number,providerOutcome:string):OptionSearchResult{return {eligible,providerOutcome,shortlist:rankOptionLeads(history.values()),stock,researchScope};}
+  const earlier=await db.sourcingDiscoveryLine.findFirst({where:{organizationId:input.organizationId,enquiryId:input.enquiryId,enquiryItemId:input.lineId},select:{resultJson:true}});
+  const previous=parseJson<{researchScope?:string;shortlist?:OptionLead[]}|null>(earlier?.resultJson,null);
+  const prior=previous?.researchScope===researchScope&&Array.isArray(previous.shortlist)?previous.shortlist.filter(v=>v&&typeof v==="object"&&v.supplierId===null).slice(0,10):[];
+  const oldDomains=prior.length?await findPublicOptionProspects(db,input.organizationId,brief.description,buyerAddress,input.excluded,input.now,[],prior):[];
+  for(const lead of oldDomains)history.set(prospectKey(lead.researchDomain!),lead);
   const saved=await observations(db,input);
   if(saved.length){
     for(const h of saved){const lead=history.get(h.supplierId)??{supplierId:h.supplierId,name:h.name,signals:[],hasCurrentFirstPartyProof:false};lead.hasCurrentFirstPartyProof=true;history.set(h.supplierId,lead);}
     return result(Math.min(max,new Set(saved.map(x=>x.supplierId)).size),"CURRENT_PROOF_REUSED");
   }
+  if(oldDomains.length&&!input.retry)return result(0,"PUBLIC_RESEARCH_REUSED");
   const cfg=parseJson<Record<string,unknown>>(input.policy.escalationJson,{});
   const limit=cfg.maxSearchQueries??1;
   if(cfg.allowFreshSearch===false||typeof limit!=="number"||!Number.isSafeInteger(limit)||limit<1)return result(0,"FRESH_SEARCH_DISABLED");
@@ -178,6 +186,8 @@ export async function collectSourceOptionsObservations(input:Input):Promise<Opti
     if(!optionStockBasis(latest,brief.quantity,now)||latest.inventoryStatus!==stock.inventoryStatus||latest.matchedProductId!==stock.matchedProductId||latest.quantityToSource!==stock.quantityToSource)return empty("SOURCE_OR_INVENTORY_CHANGED");
     const concurrent=await observations(tx,{...input,policy,excluded,now});
     if(concurrent.length)return result(Math.min(max,new Set(concurrent.map(x=>x.supplierId)).size),"CURRENT_PROOF_REUSED");
+    const prospectLeads=await findPublicOptionProspects(tx,input.organizationId,brief.description,buyerAddress,excluded,now,candidates);
+    for(const lead of prospectLeads)history.set(prospectKey(lead.researchDomain!),lead);
     const vendors=await currentVendors(tx,input.organizationId,[...new Set(candidates.map(c=>c.email))]);
     const seenEmails=new Set<string>(),seenSuppliers=new Set<string>();
     const ranked=candidates.flatMap(({email,proof})=>{

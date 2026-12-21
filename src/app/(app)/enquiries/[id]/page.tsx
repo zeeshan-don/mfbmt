@@ -1938,7 +1938,7 @@ export default async function EnquiryDetailPage({
                         <summary className="cursor-pointer">Supplier research at last check{optionsResearch.leads.length ? " ("+optionsResearch.leads.length+" leads)" : ""}</summary>
                         <p className="mt-1">{optionsResearch.shortage===null ? "Stock coverage was not confirmed; no shortage is assumed." : "Quantity requiring supplier research: "+optionsResearch.shortage+" "+(item.unit??"")+". "}
                           {" "}These leads are not prices, confirmed availability, or orders.</p>
-                        {optionsResearch.leads.length ? <ol className="mt-1 list-decimal pl-5">{optionsResearch.leads.map(l=><li key={l.id}><strong>{l.name}</strong>: {l.source}</li>)}</ol> : null}
+                        {optionsResearch.leads.length ? <ol className="mt-1 list-decimal pl-5">{optionsResearch.leads.map(l=><li key={l.id}>{l.url ? <a className="text-accent underline" href={l.url} target="_blank" rel="noopener noreferrer">{l.name}</a> : <strong>{l.name}</strong>}: {l.source}</li>)}</ol> : null}
                       </details> : null}
                       {automatic?.label === "No qualifying suppliers" && !publicLeads.length && providerOutcome ? (
                         <span className="text-xs text-soft">Search incomplete: {providerOutcome}. Try the search again or review a known supplier’s official site.</span>

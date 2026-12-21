@@ -11,9 +11,15 @@ export function optionResearchDisplay(row:DiscoveryDisplayRow|undefined) {
   if(!row)return null;
   const data=parseJson<Record<string,unknown>|null>(row.resultJson,null);
   if(!data||data.action!=="OPTIONS_DISCOVERY")return null;
-  const leads:Array<{id:string;name:string;source:string}>=[];
+  const leads:Array<{id:string;name:string;source:string;url?:string}>=[];
   for(const v of Array.isArray(data.shortlist)?data.shortlist:[]){
     if(leads.length>=10)break;
+    if(v&&typeof v==="object"&&v.supplierId===null){
+      const page=typeof v.officialPage==="string"?publicLeadUrl(v.officialPage):null;
+      if(page&&page.startsWith("https://")&&typeof v.researchDomain==="string"&&v.name===v.researchDomain&&v.hasCurrentFirstPartyProof===true&&new URL(page).hostname.replace(/^www\./i,"")===v.researchDomain&&
+        !leads.some(l=>l.id==="domain:"+v.researchDomain))leads.push({id:"domain:"+v.researchDomain,name:v.researchDomain,source:"Official product and contact pages; not an approved recipient",url:page});
+      continue;
+    }
     if(!v||typeof v!=="object"||typeof v.supplierId!=="string"||!v.supplierId||typeof v.name!=="string"||!v.name.trim()||
       leads.some(l=>l.id===v.supplierId))continue;
     const kinds=new Set((Array.isArray(v.signals)?v.signals:[]).map((s:{kind?:string}|null)=>s?.kind));
@@ -23,7 +29,7 @@ export function optionResearchDisplay(row:DiscoveryDisplayRow|undefined) {
   }
   const n=typeof data.optionObservations==="number"&&Number.isSafeInteger(data.optionObservations)&&data.optionObservations>=0&&data.optionObservations<=3?data.optionObservations:0;
   const label=n?("Verified "+(n===1?"contact":"contacts")+" for nonbinding RFQ: "+n):data.retryDisposition==="SCHEDULED"?"Supplier search retry scheduled":
-    data.retryDisposition==="RETRY_EXHAUSTED"?"Supplier search retry finished without a verified contact":leads.length?"Historical supplier leads; contact not verified":"No verified supplier contact yet";
+    data.retryDisposition==="RETRY_EXHAUSTED"?"Supplier search retry finished without a verified contact":leads.some(l=>l.url)?"Supplier websites found; no approved recipient":leads.length?"Historical supplier leads; contact not verified":"No verified supplier contact yet";
   const shortage=(data.inventoryStatus==="NONE"||data.inventoryStatus==="PARTIAL")&&typeof data.toSource==="number"&&Number.isFinite(data.toSource)&&data.toSource>0?
     data.toSource:null;
   return {label,leads,eligible:n,shortage,waiting:data.retryDisposition==="SCHEDULED"};
