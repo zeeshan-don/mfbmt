@@ -61,6 +61,15 @@ describe("detached quote observation without inferred commercial data",()=>{
   expect(quoteTableRows(table([row("1","3","$1.25")],["No","Description","Qty","Unit","Price (EUR)"]),"synthetic:file")).toEqual([]);
   expect(quoteTableRows(table([row("1","3","$1.25")],["No","Description","Qty","Unit","Price (CAD)"]),"synthetic:file")[0].currency).toBe("CAD");
  });
+ it("never converts a signed quantity or credit into an unsigned quote",()=>{
+  const source="1. Washers-30NOS - 2.80 EA";
+  expect(quoteTextRows(source,"fixture")).toHaveLength(1);
+  for(const tail of ["2. Gasket - 3 NOS -4.50 EA","2. Gasket - 3 NOS - -4.50 EA",
+   "2. Gasket - 3 NOS −4.50 EA","2. Gasket -3 NOS - 4.50 EA","2. Gasket - 0 NOS - 4.50 EA"]){
+   expect(quoteTextRows(source+"\n"+tail,"synthetic:body")).toEqual([]);
+  }
+  expect(quoteTextRows("1. Bearing - 4 PCS @4.50 EA","fixture")).toHaveLength(1);
+ });
  it("only reads authored supplier offers while buyer request and historical quoted prices remain separate",()=>{
   const old="On Thursday, Alex wrote:\n> Please send prices for our new order.\n> 1. Gasket - 1 PCS - 5.50 EA";
   const present="We are pleased to provide the following quote.\n1. Washer - 2 NOS - 4.50 EA";

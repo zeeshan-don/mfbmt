@@ -16,8 +16,10 @@ const marker=String.raw`(?:`+currency+String.raw`|[$€£₹¥])`;
 const iso=new RegExp("^"+currency+"$","i");
 const number=new RegExp("^"+amount+"$");
 const price=new RegExp("^(?:("+marker+")\\s*)?("+amount+")(?:\\s*("+marker+"))?$","i");
-const authored=new RegExp(String.raw`^\s*(\d{1,3})\s*[.)]\s*(.{2,400}?)\s*[-\u2013\u2014]\s*(`+amount+String.raw`)\s*(`+units+String.raw`)\s*[-\u2013\u2014@]\s*(?:(`+marker+String.raw`)\s*)?(`+amount+String.raw`)(?:\s*(`+marker+String.raw`))?\s+(EA(?:CH)?|/PC|PER PIECE|PER SET|/SET)\s*$`,"i");
-const suggestsAuthoredRow=new RegExp(String.raw`^\s*\d{1,3}\s*[.)].{2,400}?[-\u2013\u2014]\s*\d[\d.,]*\s*(?:`+units+String.raw`)\s*[-\u2013\u2014@]`,"i");
+// The amount separator has a lexical boundary: a sign written adjacent to
+// the following numeral cannot become a priced offer.
+const authored=new RegExp(String.raw`^\s*(\d{1,3})\s*[.)]\s*(.{2,400}?)(?:\s*-\s+|(?<!\s)-(?=\d)|\s*[\u2013\u2014]\s*)(`+amount+String.raw`)\s*(`+units+String.raw`)(?:\s*-\s+|\s*[\u2013\u2014@]\s*)(?:(`+marker+String.raw`)\s*)?(`+amount+String.raw`)(?:\s*(`+marker+String.raw`))?\s+(EA(?:CH)?|/PC|PER PIECE|PER SET|/SET)\s*$`,"i");
+const suggestsAuthoredRow=new RegExp(String.raw`^\s*\d{1,3}\s*[.)].{2,400}?[-\u2013\u2014\u2212]\s*\d[\d.,]*\s*(?:`+units+String.raw`)\s*[-\u2013\u2014\u2212@]`,"i");
 const ordinal=/^[1-9]\d{0,2}$/;
 const footer=/^(?:grand total|sub[ -]?total|total(?: before tax| after tax| incl vat| excl vat)?|amount due|vat|tax)$/i;
 
