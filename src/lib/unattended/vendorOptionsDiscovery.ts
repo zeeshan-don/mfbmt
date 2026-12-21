@@ -24,7 +24,7 @@ const cap=(p:Policy)=>{
   if(!p.organizationId||!Number.isSafeInteger(p.version)||p.version<1||!Number.isSafeInteger(p.maxItemsPerEnquiry)||
     p.maxItemsPerEnquiry<1||!p.outreachEnabled||p.pausedAt)return 0;
   const config=parseJson<unknown>(p.escalationJson??"{}",null);
-  if(!object(config)||config.allowSourceOptionsDiscovery!==true||config.allowFreshSearch===false||config.maxSearchQueries===0)return 0;
+  if(!object(config)||config.allowSourceOptionsDiscovery!==true)return 0;
   const n=config.maxContactsPerLine??3;
   return typeof n==="number"&&Number.isSafeInteger(n)&&n>0?Math.min(n,3):0;
 };
@@ -40,9 +40,7 @@ type Inventory={
   id:string;inventoryStatus:string;quantityToSource:number|null;quantityFromStock:number;matchedProductId:string|null;
   stockMatchStatus:string|null;stockIsStale:boolean;inventoryCheckedAt:Date|null;
 };
-function uncredited(i:Inventory,b:RequestedOptions,now:Date){
-  return i.id===b.lineId&&optionStockBasis({...i,checkedAt:i.inventoryCheckedAt,stale:i.stockIsStale},b.quantity,now)!==null;
-}
+
 const limited=(email:string,excluded:ReadonlySet<string>)=>{const host=email.split("@")[1];return excluded.has(email)||Boolean(host&&(excluded.has(host)||excluded.has("@"+host)));};
 const vendorSelect={id:true,name:true,domain:true,website:true,email:true,notes:true} as const;
 async function currentVendors(c:Client,organizationId:string,addresses:readonly string[]):Promise<Vendor[]> {
@@ -131,13 +129,17 @@ export async function collectSourceOptionsObservations(input:Input):Promise<Opti
     for(const h of saved){const lead=history.get(h.supplierId)??{supplierId:h.supplierId,name:h.name,signals:[],hasCurrentFirstPartyProof:false};lead.hasCurrentFirstPartyProof=true;history.set(h.supplierId,lead);}
     return result(Math.min(max,new Set(saved.map(x=>x.supplierId)).size),"CURRENT_PROOF_REUSED");
   }
+  const cfg=parseJson<Record<string,unknown>>(input.policy.escalationJson,{});
+  const limit=cfg.maxSearchQueries??1;
+  if(cfg.allowFreshSearch===false||typeof limit!=="number"||!Number.isSafeInteger(limit)||limit<1)return result(0,"FRESH_SEARCH_DISABLED");
   const {webSearchAdapter}=await import("../sourcing/adapters/web");
   if(!webSearchAdapter.available())return result(0,"PROVIDER_UNAVAILABLE");
   let lookup:Awaited<ReturnType<typeof webSearchAdapter.search>>;
-  try{lookup=await webSearchAdapter.search([brief.description+" supplier product catalogue"],{
-    request:{description:brief.description,quantity:brief.quantity,unit:brief.unit},
-    fetchPages:true,providerStrategy:"FALLBACK",searchCacheTtlDays:1,
-  });}catch{return result(0,"PROVIDER_FAILED");}
+  const search=(phrase:string)=>webSearchAdapter.search([phrase],{request:{description:brief.description,quantity:brief.quantity,unit:brief.unit},fetchPages:true,providerStrategy:"FALLBACK",searchCacheTtlDays:1});
+  try {lookup=await search(brief.description+" supplier product catalogue");
+    // Do not repeat on rate limit/outage; use one alternative wording only when explicitly budgeted and no listing came back.
+    if(limit>=2&&lookup.status==="OK"&&lookup.candidates.length===0)lookup=await search(brief.description+" manufacturer distributor contact");
+  }catch{return result(0,"PROVIDER_FAILED");}
   if(!["OK","PARTIAL"].includes(lookup.status))return result(0,lookup.status);
   const candidates=lookup.candidates.slice(0,20).flatMap(c=>{
     const listing=c.evidence?.firstPartyListing,link=verifiedPageKey(c.sourceUrl);
