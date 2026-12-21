@@ -116,7 +116,7 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
    expect(sent.filter(s=>s.kind==="SUPPLIER_OPTIONS_REHEARSAL")).toHaveLength(1);
    // The synthetic vendor explicitly cannot meet the requested thread specification on item 3. Prices are invented *only* by the external service simulator.
    const prices=["1.80","0.85","1.55","2.20","1.25","0.93","2.60"];
-   const offer=["Line | Description | Quoted qty | Unit | Unit price | Currency | Available qty | MOQ | Lead time | Valid until | Deviations",...expected.map(([d],i)=>[i+1,d,expectedQuantities[i],"NOS",prices[i],"AED",200,1,"5 days",new Date(Date.now()+31*86400000).toISOString().slice(0,10),i===2?"Partial thread offered instead of full thread":"None"].join(" | "))].join("\n");
+   const offer=["Line | Description | Quoted qty | Unit | Unit price | Currency | Available qty | MOQ | Lead time | Valid until | Deviations",...expected.map(([d],i)=>[i+1,d,expectedQuantities[i],"NOS",prices[i],"AED",scenario==="partial"&&i===5?0:200,1,"5 days",new Date(Date.now()+31*86400000).toISOString().slice(0,10),i===2?"Partial thread offered instead of full thread":"None"].join(" | "))].join("\n");
    inbound.push({id:"native-options-"+scenario,from:vendor,parent:delivery.providerMessageId!,subject:"Re: "+delivery.subject,body:offer});
    const receiptAt=new Date().toISOString();const supplierPoll=await syncEmailIntake({trigger:"poll"});
    const afterJobs=[];for(const type of ["INGEST_MESSAGE","EXTRACT_SUPPLIER_REPLY"] as const)afterJobs.push({type,...await runNextJob("qa-seven-reply",{organizationId:tenant.id,types:[type]})});
@@ -128,7 +128,18 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
    expect(proposalRows).toHaveLength(7);expect(proposalRows.map(r=>[r.lineNo,r.description,r.quotedQty,r.quotedUnit,r.unitPrice,r.currency,r.commerciallyUsable])).toEqual(expected.map(([desc],i)=>[i+1,desc,expectedQuantities[i],"NOS",Number(prices[i]),"AED",false]));
    expect(proposalRows[2].deviations).toBe("Partial thread offered instead of full thread");expect(proposalRows[2].specification).toBe("ALTERNATIVE_OR_UNSPECIFIED");expect(genuineOffers).toBe(0);
    expect(final.customerQuotes).toBe(0);expect(final.purchaseOrders).toBe(0);
-   const countBefore=await db.supplierEmailReply.count();await syncEmailIntake({trigger:"poll"});expect(await db.supplierEmailReply.count()).toBe(countBefore);
+   if(scenario==="partial"){expect(proposalRows[5].availableQty).toBe(0);expect(proposalRows[5].quantityStatus).not.toBe("QUOTED_AS_REQUESTED");}
+   const followups=await db.outboundMessage.findMany({where:{kind:"SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL",relatedId:e.id}});
+   expect(followups).toHaveLength(1);const follow=followups[0];expect(follow.status).toBe("SENT");expect(follow.providerMessageId).toBeTruthy();expect(follow.body).toMatch(/Line 3/i);
+   const revised=offer.replace("1.55 | AED","1.48 | AED").replace("Partial thread offered instead of full thread","None");
+   inbound.push({id:"revised-options-"+scenario,from:vendor,parent:follow.providerMessageId!,subject:"Re: "+follow.subject,body:revised});
+   await syncEmailIntake({trigger:"poll"});const all=await db.supplierEmailReply.findMany({where:{supplierId:vendorRow.id,mailboxRole:"PROCUREMENT"}});
+   const current=all.find(r=>r.inReplyTo===follow.providerMessageId);const revisedRows=JSON.parse(current?.extractedJson??"{}").rows??[];
+   const round={revisionRows:revisedRows,initialReplyId:proposals[0]?.id,revisedReplyId:current?.id,originalPrice:proposalRows[2].unitPrice,priceableOffers:await db.sourcingOfferVersion.count(),customerQuotes:await db.customerQuotation.count(),purchases:await db.purchaseOrder.count(),negotiations:await db.outboundMessage.count({where:{kind:"SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"}})};
+   writeFileSync(join(receipt,"seven-revised-"+scenario+".json"),JSON.stringify(round,null,2));
+   expect(revisedRows).toHaveLength(7);expect(revisedRows[2]).toMatchObject({lineNo:3,unitPrice:1.48,deviations:"None",commerciallyUsable:false});
+   expect(current!.id).not.toBe(proposals[0].id);expect(round.originalPrice).toBe(1.55);expect([round.priceableOffers,round.customerQuotes,round.purchases,round.negotiations]).toEqual([0,0,0,1]);
+   const countBefore=await db.supplierEmailReply.count();await syncEmailIntake({trigger:"poll"});expect(await db.supplierEmailReply.count()).toBe(countBefore);expect(await db.outboundMessage.count({where:{kind:"SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"}})).toBe(1);
   }
  });}finally{fetchMock.mockRestore();availability.mockRestore();search.mockRestore();resetRecordedTransportMessages();}
 },120000);
