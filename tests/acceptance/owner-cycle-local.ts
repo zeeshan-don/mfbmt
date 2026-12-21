@@ -52,7 +52,15 @@ export async function runSyntheticOwnerCycle(input:{id:string;quoteId:string;own
    const reviews=await db.customerAcceptanceReview.findMany({where:{quotationId:quote.id,...(changedPo?{customerPoNumber:"SYN-OWNER-PO-27"}:{})},select:{status:true,customerPoNumber:true,comparisonJson:true,salesOrderId:true,quotationVersion:true}});
    const pos=await db.purchaseOrder.findMany({select:{id:true,supplierId:true,status:true,poNumber:true}});
    const approvals=await db.approval.findMany({where:{status:"PENDING"},select:{type:true,status:true,contentHash:true}});
-   const queue=(await getOwnerWorkQueue({limit:80})).items.map(r=>r.kind);
+   const actions=(await getOwnerWorkQueue({limit:80})).items,queue=actions.map(r=>r.kind);
+   if(changedPo&&process.env.ARGUS_QA_DISTINCT_PO_QUEUE==="1"){
+    const old=await db.customerAcceptanceReview.findFirstOrThrow({where:{quotationId:quote.id,customerPoNumber:"SYN-CHANGED-PO-31"}});
+    const expectedPurchase=pos[0],order=reviews[0].salesOrderId!;const observed=actions.map(a=>({kind:a.kind,id:a.id,href:a.href}));
+    writes.distinctPendingDecisions={oldReviewId:old.id,oldStatus:old.status,approvedOrderId:order,awaitingPurchase:expectedPurchase.id,actions:observed};save();
+    expect(old.status).toBe("PENDING");expect(observed).toContainEqual({kind:"CUSTOMER_ACCEPTANCE",id:"customer-acceptance:"+old.id,href:"/orders/acceptance/"+old.id});
+    expect(observed).toContainEqual({kind:"PURCHASE_ORDER_APPROVAL",id:"po-next:"+expectedPurchase.id,href:"/orders/"+order});
+    const view=renderToStaticMarkup(await SalesOrderPage({params:Promise.resolve({id:order}),searchParams:Promise.resolve({})}));expect(view).toMatch(/Approve purchase order/i);
+   }
    Object.assign(writes,{reviews,pos,approvals,queue,recordedKinds:getRecordedTransportMessages().map(r=>r.kind)});save();
    expect(extract).toHaveBeenCalledTimes(changedPo?2:1);expect(reviews).toHaveLength(1);expect(reviews[0].status).toBe("CONVERTED");expect(pos).toHaveLength(1);
    expect(pos[0].status).toMatch(/DRAFT|APPROVAL/);expect(approvals.filter(x=>x.type==="SUPPLIER_PO"&&x.contentHash)).toHaveLength(1);
