@@ -25,6 +25,7 @@ import { readDemandTable } from "../intake/procurementTable";
 import { readIntactTableObservation } from "./retainedTableObservation";
 import { attachmentIntegrityDetail, proveAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
 import { passiveImageIntake, passiveImageReason } from "./passiveImageIntake";
+import { observeAuthoredCardPacket } from "./authoredCardEvidence";
 import { recordedOpaquePackagingUnit, passiveProductRouting, passiveProductReviewReason, passiveProductReadyReason } from "./passiveProductRouting";
 import { closedSetTableId, conserveClosedSetDemand, closedSetCompatibilityHoldReason, closedSetQuantityHoldReason, reconcileClosedSetCount, isQuietClosedSetReview } from "../intake/closedSetDemand";
 import { proveOrderedScrewAssemblyBody, orderedScrewAssemblyDraft } from "../intake/orderedScrewAssembly";
@@ -1675,6 +1676,7 @@ export async function extractEnquiryById(
     {enquiryId:enquiry.id,messageId:sourceMessage.id,body:email.body,
       attachments:enquiry.attachments,readings:packageResult.documents,
       roles:packet.decisions.filter(d=>d.sourceDocumentId!==sourceMessage.id),issues:packet.issues};
+  const cardObservation=imageEvidenceInput ? observeAuthoredCardPacket(imageEvidenceInput) : null;
   const potentialImages=imageEvidenceInput ? passiveImageIntake(imageEvidenceInput) : null;
   const possibleIntegrityIssue=imageEvidenceInput && !potentialImages && flatBody.kind==="absent" &&
     typeof sourceMessage?.body==="string" && enquiry.contactId ? proveAttachmentIntegrityDiagnostic({
@@ -1710,7 +1712,7 @@ export async function extractEnquiryById(
         ...(productRouting && retainedBodyWithPendingImage && passivelyPendingImage ? {passiveBodyWithPendingAttachment:{
           scope:"body_only",rowCount:items.length,layout:isolatedBodyLayout?.table.id,pendingAttachment:passivelyPendingImage,
         }} : {}),
-      }, catalogEntries: [...catalogEntries.values()], argusProductRouting:productRouting, argusImageIntakePending:imagePending,
+      }, ...(cardObservation ? {argusCardEvidence:cardObservation} : {}), catalogEntries: [...catalogEntries.values()], argusProductRouting:productRouting, argusImageIntakePending:imagePending,
         argusAttachmentIntegrityDiagnostic:attachmentIntegrityDiagnostic, ...(tableObservation ? {argusUnassignedTableObservation:tableObservation} : {}) }),
       customerName: enquiry.customerName ?? extraction.extraction.customerName ?? undefined,
       deliveryLocation: context?.deliveryLocation ?? extraction.extraction.deliveryLocation ?? undefined,
