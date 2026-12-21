@@ -1,3 +1,4 @@
+import { nativeOfferQuantityIssue } from "./native-offer-quantity";
 import { loadNativeProposalScope, provisionalOfferReason } from "./nativeProposalScope";
 import { SUPPLIER_CLARIFICATION_TERMS, SUPPLIER_NEGOTIATION_TERMS } from "./commercialWording";
 import { db } from "../db";
@@ -690,6 +691,7 @@ export async function ingestUnattendedSupplierReply(
       : { status: "UNKNOWN", eligible: false, reason: args.reason ?? "No response for this line.", statedFields: {} };
 
     const match=proposalOnly?{...parsedMatch,status:"UNKNOWN",eligible:false,reason:provisionalOfferReason}:parsedMatch;
+    const quantityIssue = row && responseStatus === "QUOTED" && policy.commercialWorkflow === "OWNER_APPROVAL" ? nativeOfferQuantityIssue(row,line) : null;
     const validityDate = row ? parseValidity(row.validityIssue ? null : row.validityDate ?? parsed.validityDate) : null;
     const currency = row?.currency ?? parsed.currency ?? null;
     const unitPrice = row?.unitPrice ?? null;
@@ -702,7 +704,9 @@ export async function ingestUnattendedSupplierReply(
     let eligible = responseStatus === "QUOTED" && match.eligible;
     let exclusionReason = responseStatus === "QUOTED" ? match.reason : args.reason ?? null;
     if (responseStatus === "QUOTED") {
-      if (unitPrice == null || unitPrice <= 0) {
+      if (quantityIssue) {
+        eligible = false; exclusionReason = quantityIssue;
+      } else if (unitPrice == null || unitPrice <= 0) {
         eligible = false;
         exclusionReason = "Unit price is missing or invalid.";
       } else if (!currency) {
@@ -768,6 +772,7 @@ export async function ingestUnattendedSupplierReply(
           receivedAt: receivedAt.toISOString(),
           matchReason: match.reason,
           ...(proposalOnly?{commercialScope:"REFERENCE_ONLY"}:{}),
+          ...(quantityIssue?{nativeQuantityOption:true,quantityIssue}:{}),
           declaredLineCount: parsed.declaredLineCount,
           replaceAll: parsed.replaceAll,
           ambiguousReasons,
@@ -776,7 +781,7 @@ export async function ingestUnattendedSupplierReply(
       },
     });
 
-    if (responseStatus === "QUOTED" && unitPrice != null && !proposalOnly) {
+    if (responseStatus === "QUOTED" && unitPrice != null && !proposalOnly && !quantityIssue) {
       const canonical = canonicalKeyForItem({
         description: item.description,
         category: item.category,
@@ -830,7 +835,7 @@ export async function ingestUnattendedSupplierReply(
       await db.supplierQuoteItem.update({
         where: { id: legacyItem.id },
         data: {
-          unitPrice: responseStatus === "QUOTED" ? unitPrice : null,
+          unitPrice: responseStatus === "QUOTED" && !quantityIssue ? unitPrice : null,
           currency,
           moq: row?.moq ?? null,
           leadTimeDays,
@@ -840,7 +845,7 @@ export async function ingestUnattendedSupplierReply(
         },
       });
     }
-    if (responseStatus === "QUOTED" && unitPrice != null && !proposalOnly) {
+    if (responseStatus === "QUOTED" && unitPrice != null && !proposalOnly && !quantityIssue) {
       const supplier = await db.supplier.findUnique({ where: { id: thread.supplierId }, select: { name: true } });
       await db.supplierOffer.create({
         data: {
@@ -1111,6 +1116,7 @@ export async function queueClarificationsForEnquiry(enquiryId: string): Promise<
     const missing = activeLines.filter((line) => {
       const latest = latestByItem.get(line.enquiryItemId);
       if (!latest) return true;
+      if (parseJson<{nativeQuantityOption?:boolean}>(latest.evidenceJson,{}).nativeQuantityOption === true) return true;
       if (latest.status === "VALID" && ["QUOTED", "DECLINED", "NO_BID"].includes(latest.responseStatus)) return false;
       return latest.responseStatus === "UNRESOLVED" || latest.status !== "VALID";
     });

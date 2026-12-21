@@ -1,3 +1,4 @@
+import {exerciseNativeQuoteScope} from "./acceptance/native-offer-scope";
 import {runSyntheticOwnerCycle,type SimInbound} from "./acceptance/owner-cycle-local";
 import SupplierRepliesPage from "@/app/(app)/suppliers/replies/page";
 import {webSearchAdapter} from "../src/lib/sourcing/adapters/web";
@@ -27,22 +28,22 @@ vi.mock("@/lib/auth",async (original)=>{
   return {...actual,requireOwner:async()=>({organizationId:"org_mfbmt",organizationTimezone:"Asia/Dubai",id:"mixed-test-viewer",role:"OWNER"}),requirePermission:async()=>({organizationId:"org_mfbmt",organizationTimezone:"Asia/Dubai",id:"mixed-test-viewer",role:"OWNER"})};
 });
 const scenario=process.env.ARGUS_TEST_MIXED_VARIANT??"original";
-const cycle=scenario==="owner-cycle";
+const scopeRun=scenario==="native-offer-scope";const cycle=scenario==="owner-cycle";
 const optionsRun=scenario==="options-mixed";
-const domain=(optionsRun||cycle)?"mixed.test":"mixed.example", org="org_mfbmt", sender="buyer@"+domain,sales="sales@"+domain, procurement="procurement@"+domain,supplierAddress="supplier@"+domain, mid="<mixed-one@"+domain+">";
+const domain=(optionsRun||cycle||scopeRun)?"mixed.test":"mixed.example", org="org_mfbmt", sender="buyer@"+domain,sales="sales@"+domain, procurement="procurement@"+domain,supplierAddress="supplier@"+domain, mid="<mixed-one@"+domain+">";
 const optionalVendor="catalog@options-vendor.test",optionalWeb="https://options-vendor.test",optionalPage=optionalWeb+"/products/bolts";
-const single=cycle||scenario==="exact-only"||scenario==="single-provisional", materialComplete=cycle||optionsRun||scenario==="material-complete"||scenario==="exact-only";
+const single=scopeRun||cycle||scenario==="exact-only"||scenario==="single-provisional", materialComplete=scopeRun||cycle||optionsRun||scenario==="material-complete"||scenario==="exact-only";
 const sourceSchedule=[
  ["DIN 933 hex bolt M12 x 50 mm full thread grade 8.8 zinc plated",3],
  ["DIN 931 hex bolts M12, metric coarse",25],
  ["Hex bolt M39 x 240 mm carbon steel grade 8.8; overall length: 240 mm; item text: overall length 200 mm",20],
- [(materialComplete?"DIN 933 hex bolt M16 x 70 mm full thread carbon steel grade 8.8 zinc plated":"DIN 933 hex bolt M16 x 70 mm full thread grade 8.8 zinc plated"),5],
+ [(materialComplete?"DIN 933 hex bolt M16 x 70 mm full thread carbon steel grade 8.8 zinc plated":"DIN 933 hex bolt M16 x 70 mm full thread grade 8.8 zinc plated"),scopeRun?2:5],
 ] as const;
 const order=single?[sourceSchedule[3]]:sourceSchedule;
 const targetLine=single?1:4;
 const body=["Dear Sales Team,","Please quote the following items.","Description","Quantity","Unit",...order.flatMap(([s,n])=>[s,String(n),"EA"]),"Thank you."].join("\n");
 it("observes four real mail-worker outcomes without treating an empty review queue as proof of sourcing",async()=>{
- expect(["original","exact-only","single-provisional","material-complete","options-mixed","owner-cycle"]).toContain(scenario);
+ expect(["original","exact-only","single-provisional","material-complete","options-mixed","owner-cycle","native-offer-scope"]).toContain(scenario);
  if(optionsRun){
    const caps={sourceUrl:optionalPage,observedAt:new Date(Date.now()-3000).toISOString(),text:"Industrial bolt range\n"+sourceSchedule[1][0]+" available in various lengths. Options by enquiry."};
    vi.spyOn(webSearchAdapter,"available").mockReturnValue(true);
@@ -74,7 +75,7 @@ it("observes four real mail-worker outcomes without treating an empty review que
     const owner=await db.user.create({data:{email:"owner@"+domain,name:"Synthetic owner",role:"OWNER",passwordHash:"unused"}});
     for(const [role,address,token] of [["SALES",sales,"mixed-sales"],["PROCUREMENT",procurement,"mixed-proc"]] as const)
       await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:role+"-mixed",sendingEnabled:cycle||role==="PROCUREMENT",grantedScopes:(cycle||role==="PROCUREMENT")?["https://www.googleapis.com/auth/gmail.readonly","https://www.googleapis.com/auth/gmail.send"]:["https://www.googleapis.com/auth/gmail.readonly"]},secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(now+3600000)}});
-    await db.sourcingPolicy.create({data:{organizationId:org,outreachEnabled:true,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",pausedAt:null,...(cycle?{resaleMode:true,customerQuotingEnabled:true}:{}),...(optionsRun?{escalationJson:JSON.stringify({allowRecordedSourceOptions:true,allowSourceOptionsDiscovery:true,maxContactsPerLine:1})}:{})}});
+    await db.sourcingPolicy.create({data:{organizationId:org,outreachEnabled:true,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",pausedAt:null,...((cycle||scopeRun)?{resaleMode:true,customerQuotingEnabled:true}:{}),...(optionsRun?{escalationJson:JSON.stringify({allowRecordedSourceOptions:true,allowSourceOptionsDiscovery:true,maxContactsPerLine:1})}:{})}});
     await db.organization.update({where:{id:org},data:{inventoryMode:"STOCK_FIRST"}});
     const loc=await db.inventoryLocation.create({data:{name:"Synthetic depot",code:"LOCAL-MIXED"}});
     for(const [i,sku,onhand] of [[0,"SYN-B12-50",9],[3,"SYN-B16-70",0]] as const){
@@ -111,7 +112,8 @@ it("observes four real mail-worker outcomes without treating an empty review que
     const plan=await buildPlanPayload(e.id);const sends=getRecordedTransportMessages();
     const replyOriginal=sends.find(m=>m.kind==="RFQ_INITIAL"&&m.mailboxRole==="PROCUREMENT"&&m.providerMessageId&&m.to===supplierAddress);
     const replyRuns:unknown[]=[];
-    if(replyOriginal){
+    if(scopeRun){const thread=await db.supplierThread.findFirstOrThrow({where:{enquiryId:e.id,supplierId:supplier.id}});expect(replyOriginal?.providerMessageId).toBeTruthy();await exerciseNativeQuoteScope({id:e.id,lineId:lines[0].id,org,vendor:supplierAddress,description:sourceSchedule[3][0],subject:"Re: RFQ [ARGUS-RFQ:"+thread.correlationToken+"]",thread:replyOriginal!.providerThreadId??"scope-thread",parent:replyOriginal!.providerMessageId!,mail:async(m)=>{incomingReplies.push(m);return syncEmailIntake({trigger:"poll"});}});}
+    if(replyOriginal&&!scopeRun){
       const thread=await db.supplierThread.findFirst({where:{enquiryId:e.id,supplierId:supplier.id}});
       if(thread){
         const valid=new Date(Date.now()+14*86400000).toISOString().slice(0,10);
