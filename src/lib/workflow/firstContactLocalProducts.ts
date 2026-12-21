@@ -13,8 +13,9 @@ import {reconcileLocalCount,type ResolvedImageCount} from "../intake/localQuanti
 type Anchor=NonNullable<ReturnType<typeof proveUnknownImageHold>>;
 type Stored=Parameters<typeof readIntactLocalRaster>[0]&{enquiryId:string|null};
 type Box={left:number;top:number;width:number;height:number};
+type CatalogueRead={state:"UNKNOWN"|"EXACT_NAME_AND_UNIT";available:number|null;observedAt:string};
 type LocalLine={ordinal:number;description:string;quantity:number;quantityLiteral:string;unit:string;bounds:Box[];
- catalogue:{state:"UNKNOWN"|"EXACT_NAME_AND_UNIT";available:number|null;observedAt:string}};
+ catalogue:CatalogueRead};
 export type FirstContactProducts={kind:"FIRST_CONTACT_LOCAL_TABLE";version:1;sourceSha:string;attachmentId:string;messageId:string;bodySha:string;
  senderSha:string;enquiryId:string;contactId:string|null;imageFrame?:{displayWidth:number;displayHeight:number;orientation:number;ocrScale:number};quantityRechecks?:ResolvedImageCount[];rows:LocalLine[]};
 export const localProductsTitle="Products read locally";
@@ -48,7 +49,17 @@ export async function readFirstContactLocalProducts(input:{anchor:Anchor;authore
   rows.push({ordinal:i+1,description:cells[1],quantity:n,quantityLiteral:cells[2],unit:cells[3],bounds,
    catalogue:{state:"UNKNOWN",available:null,observedAt:checkedAt.toISOString()}});
  }
- // One tenant-scoped, read-only lookup for the entire image. No inventory mutation, pricing or commercial item allocation.
+ const checks=await readLocalCatalogue(rows);
+ rows.forEach((row,i)=>{row.catalogue=checks[i];});
+ return {kind:"FIRST_CONTACT_LOCAL_TABLE",version:1,sourceSha:ref.sha256,attachmentId:f.id,messageId:anchor.messageId,bodySha:anchor.bodySha,
+   senderSha:anchor.senderSha,enquiryId:anchor.enquiryId,contactId:anchor.contactId,imageFrame:{displayWidth:ref.width,displayHeight:ref.height,orientation:doc.orientation,ocrScale:doc.scale},quantityRechecks,rows};
+}
+
+/** Read-only exact-name/unit evidence shared by the unauthorized contact intake readers. */
+export async function readLocalCatalogue(input:readonly {description:string;unit:string}[]):Promise<CatalogueRead[]>{
+ const checkedAt=new Date();
+ const rows=input.map(r=>({...r,catalogue:{state:"UNKNOWN",available:null,observedAt:checkedAt.toISOString()} as CatalogueRead}));
+ // One tenant-scoped, read-only lookup for the entire packet. No inventory mutation, pricing or commercial item allocation.
  const products=await db.product.findMany({where:{name:{in:[...new Set(rows.map(r=>r.description))]},isDemo:false},
   select:{name:true,unit:true,stocks:{select:{quantityOnHand:true,quantityReserved:true,lastUpdatedAt:true,location:{select:{isDemo:true}}}}},take:121});
  if(products.length<121)for(const row of rows){
@@ -59,8 +70,7 @@ export async function readFirstContactLocalProducts(input:{anchor:Anchor;authore
   const available=stock.reduce((v,s)=>v+availableQuantity(s.quantityOnHand,s.quantityReserved),0);
   if(Number.isFinite(available))row.catalogue={state:"EXACT_NAME_AND_UNIT",available,observedAt:checkedAt.toISOString()};
  }
- return {kind:"FIRST_CONTACT_LOCAL_TABLE",version:1,sourceSha:ref.sha256,attachmentId:f.id,messageId:anchor.messageId,bodySha:anchor.bodySha,
-   senderSha:anchor.senderSha,enquiryId:anchor.enquiryId,contactId:anchor.contactId,imageFrame:{displayWidth:ref.width,displayHeight:ref.height,orientation:doc.orientation,ocrScale:doc.scale},quantityRechecks,rows};
+ return rows.map(r=>r.catalogue);
 }
 
 // Call only after revalidating the current hold's inbound source, original file metadata and contact identity.

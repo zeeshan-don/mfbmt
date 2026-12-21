@@ -22,6 +22,7 @@ import { ensureSourcingApproval } from "./approvals";
 import { OFFER_PROVENANCE_LABELS, classifyOfferProvenance, offerSourceFor } from "../procurement/provenance";
 import { env } from "../env";
 import { enqueueJob } from "./jobs";
+import { inboundOfficeAttachmentHint,isAuthoredOfficeRequest } from "./firstContactOffice";
 import { inboundImageAttachmentHint } from "./unknownSenderImageHold";
 import { JOB_TYPES } from "../constants";
 import {
@@ -1380,8 +1381,9 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   // The established supplier and correlated reply routes have already had
   // their chance. Do not send an unverified image (or its OCR probe) to the
   // generic intent model just because unknown-text AI is enabled.
-  if(!supplier && (input.attachments ?? []).some(inboundImageAttachmentHint)){
-    return {handled:false,reason:"An image from an unverified supplier goes to the mailbox's ordinary local intake."};
+  if(!supplier && (input.attachments ?? []).some(file=>inboundImageAttachmentHint(file)||
+       (inboundOfficeAttachmentHint(file)&&isAuthoredOfficeRequest(body)))){
+    return {handled:false,reason:"An image or buyer-requested document from an unverified supplier goes to ordinary local intake."};
   }
 
   // An unknown sender is evaluated for supplier intent before customer intake.
@@ -1389,6 +1391,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   // "please find attached" and puts every price in the PDF/XLSX.
   let senderIntent: SupplierIntentDetection | null = null;
   if (!supplier) {
+    const unknownOfficePacket=(input.attachments ?? []).some(inboundOfficeAttachmentHint);
     const probeDocuments: Array<{ filename: string; text: string }> = [];
     const quick = detectSupplierIntentByRules({
       subject: input.subject,
@@ -1412,12 +1415,12 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
       body,
       fromName: input.fromName ?? null,
       documents: probeDocuments,
-      // Unknown-sender privacy stays opt-in. A clearly priced business document
-      // may be assessed because it is not personal correspondence.
-      allowAi:
+      // Unverified PDF/XLSX packets may be routed by local rules; do not
+      // send their document text to a generic supplier-role cloud model.
+      allowAi: !unknownOfficePacket && (
         env.AI_FOR_UNKNOWN_SENDERS === "true" ||
         quick.supplierPlausible ||
-        probeDocuments.some((document) => /(?:aed|usd|eur|price|quotation|unit\s*price|سعر|عرض)/i.test(document.text.slice(0, 12_000))),
+        probeDocuments.some((document) => /(?:aed|usd|eur|price|quotation|unit\s*price|سعر|عرض)/i.test(document.text.slice(0, 12_000)))),
     });
     if (!senderIntent.supplierPlausible) {
       return { handled: false, reason: senderIntent.reason };

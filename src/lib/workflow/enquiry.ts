@@ -26,6 +26,7 @@ import { orderedTableDeclaration,orderedPngRowsMatch,orderedTablePendingDetail,r
 import { readIntactTableObservation } from "./retainedTableObservation";
 import { attachmentIntegrityDetail, proveAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
 import { passiveImageIntake, passiveCardReason, passiveCardExceptionReason, passiveImageReason } from "./passiveImageIntake";
+import { firstOfficeTitle,inboundOfficeAttachmentHint,isAuthoredOfficeRequest,proveFirstContactOffice } from "./firstContactOffice";
 import { readFirstContactLocalProducts } from "./firstContactLocalProducts";
 import { hasRecordedEmailAuthenticationFailure, inboundImageAttachmentHint, proveUnknownImageHold, unknownImageTitle } from "./unknownSenderImageHold";
 import { proveAuthoredSingleCardDemand, provePassiveNamedCardException } from "./singleCardDemand";
@@ -525,7 +526,7 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
   });
   // A text-classification opt-in does not authorize a provider read for an
   // inbound image enquiry without an exact, currently established buyer.
-  const unestablishedImageSender=!!(emailFrom && message.attachments.some(inboundImageAttachmentHint) &&
+  const unestablishedImageSender=!!(emailFrom && message.attachments.some(a=>inboundImageAttachmentHint(a)||inboundOfficeAttachmentHint(a)) &&
     (emailFrom.contradictory || !emailFrom.address || contact?.kind!=="CUSTOMER" || hasRecordedEmailAuthenticationFailure(senderHeaders)));
   const allowAi = !unestablishedImageSender && !emailFrom?.contradictory && (!unknownSender || env.AI_FOR_UNKNOWN_SENDERS === "true");
 
@@ -544,6 +545,19 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     headers: replyMeta.emailHeaders ?? null,
     allowAi:allowAi && !authored?.ambiguousHtml,
   });
+
+  // An acknowledgement with an inherited quote thread does not assign a
+  // reattached workbook to new demand. Keep the message and bytes, not a new RFQ.
+  const inheritedOfficeAcknowledgement=classification.result.classification==="UNCLEAR" && Boolean(authored?.hasHistoricalBody) &&
+    /^(?:(?:dear|hi|hello)\s+(?:sir|team|all)[.,!]?\s*\n+\s*)?(?:thank you|thanks|received|noted)(?:\s+(?:for the update|with thanks))?[.! ]*$/i.test(authored?.body.trim()??"") &&
+    Boolean(emailFrom?.address) && !emailFrom?.contradictory && !hasRecordedEmailAuthenticationFailure(senderHeaders) &&
+    !replyMeta.attachmentFetchIncomplete && !replyMeta.bodyTruncated && !replyMeta.authoredInlineAttachmentAmbiguous &&
+    message.attachments.some(inboundOfficeAttachmentHint);
+  if(inheritedOfficeAcknowledgement){
+    await db.message.update({where:{id:message.id},data:{classification:"FOLLOW_UP",classificationSource:"rule",
+      classificationConfidence:.96,classificationReason:"An authored acknowledgement does not request new products from the quoted thread.",processingStatus:"PROCESSED"}});
+    return {outcome:"classified"};
+  }
 
   await db.message.update({
     where: { id: message.id },
@@ -842,13 +856,22 @@ export async function extractEnquiryById(
   // to a model merely because a text-classification opt-in is enabled.
   const inboundImageEmail=sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" &&
     (enquiry.attachments.some(inboundImageAttachmentHint) || documents.some(d=>d.kind==="image"));
-  if(inboundImageEmail && sourceMessage && sourceEmailFrom) {
+  const inboundOfficeEmail=sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" && enquiry.attachments.some(inboundOfficeAttachmentHint);
+  if((inboundImageEmail || inboundOfficeEmail) && sourceMessage && sourceEmailFrom) {
     const authenticationFailure=hasRecordedEmailAuthenticationFailure(sourceMeta.emailHeaders);
     const linked=sourceEmailFrom.address && !sourceEmailFrom.contradictory && !authenticationFailure
       ? await exactInboundEmailContacts(sourceEmailFrom.address) : [];
     const trusted=linked.length===1 && linked[0].kind==="CUSTOMER" && linked[0].id===enquiry.contactId;
     if(!trusted) {
-      const imageHold=updateEnquiryStatus && unattendedMode && !enquiry.items.length && enquiry.classification==="RFQ" &&
+      const officeLocal=inboundOfficeEmail && updateEnquiryStatus && unattendedMode && !enquiry.items.length &&
+        !authenticationFailure && sourceEmailFrom.address && !sourceEmailFrom.contradictory &&
+        ((enquiry.contactId===null && linked.length===0)||(linked.length===1 && linked[0].id===enquiry.contactId && linked[0].kind==="UNKNOWN")) &&
+        enquiry.classification==="RFQ" && (enquiry.classificationConfidence??0)>=.65 && sourceMatches && !sourceIncomplete && !sourceHistoryHold &&
+        !authored?.hasHistoricalBody && !archivedBodyTables.length && packageResult && isAuthoredOfficeRequest(email.body) &&
+        (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL"
+        ? await proveFirstContactOffice({enquiryId:enquiry.id,contactId:enquiry.contactId,source:sourceMessage,body:email.body,
+           attachments:enquiry.attachments,readings:packageResult.documents}) : null;
+      const imageHold=inboundImageEmail && !officeLocal &&updateEnquiryStatus && unattendedMode && !enquiry.items.length && enquiry.classification==="RFQ" &&
         (enquiry.classificationConfidence??0)>=.65 && ((enquiry.contactId===null && linked.length===0)||
           (linked.length===1 && linked[0].id===enquiry.contactId && linked[0].kind==="UNKNOWN")) &&
         !authenticationFailure && sourceEmailFrom.address && !sourceEmailFrom.contradictory && sourceMatches && !sourceIncomplete &&
@@ -860,21 +883,22 @@ export async function extractEnquiryById(
       const firstContactProducts=imageHold && packageResult?.documents.length===1
         ? await readFirstContactLocalProducts({anchor:imageHold,authored:email.body,files:enquiry.attachments,
             text:packageResult.documents[0].analysis.text,readOriginal:readAttachment}) : null;
-      const reason=imageHold ? unknownImageTitle :
+      const reason=officeLocal ? firstOfficeTitle : imageHold ? unknownImageTitle :
         sourceEmailFrom.contradictory ? contradictoryEmailSenderReason :
         authenticationFailure ? "The email reported an authentication failure. The original images were not sent to AI." :
         !sourceEmailFrom.address || linked.length>1 || Boolean(enquiry.contactId && linked.every(c=>c.id!==enquiry.contactId))
           ? "The linked contact does not reliably identify this image sender. No images were sent to AI." :
         sourceIncomplete ? "The provider did not supply the complete attachment set. No images were sent to AI." :
-        sourceHistoryHold ? sourceHistoryReason :
+        sourceHistoryHold || inboundOfficeEmail&&authored?.hasHistoricalBody ? sourceHistoryReason :
         !packageResult || packageResult.documents.length!==enquiry.attachments.length ||
           packageResult.documents.some(r=>r.originalBytesVerified!==true || r.analysis.extensionMismatch || r.analysis.declaredMimeMismatch || ["FAILED","PASSWORD_PROTECTED","UNSUPPORTED"].includes(r.analysis.processingStatus))
           ? "The original image could not be fully retrieved or validated. No images were sent to AI." :
+          inboundOfficeEmail ? "The current document schedule could not be verified locally. No files were sent to AI." :
           "The sender or complete image source is not established. No images were sent to AI.";
       if(updateEnquiryStatus) await db.enquiry.updateMany({
         where:{id:enquiry.id,contactId:enquiry.contactId,rawText:enquiry.rawText,status:{in:["NEW","EXTRACTING","NEEDS_REVIEW","READY"]}},
         data:{status:"NEEDS_REVIEW",requiresReview:true,reviewReason:reason,
-          extractedJson:stringifyJson({...parseJson<Record<string,unknown>>(enquiry.extractedJson,{}),argusUnknownImageHold:imageHold,firstContactProducts})},
+          extractedJson:stringifyJson({...parseJson<Record<string,unknown>>(enquiry.extractedJson,{}),argusUnknownImageHold:imageHold,firstContactProducts,firstContactOffice:officeLocal})},
       });
       await options.onTerminalEmailExtraction?.(true);
       return {items:enquiry.items.length,requiresReview:true};
