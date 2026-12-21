@@ -122,6 +122,14 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
    const afterJobs=[];for(const type of ["INGEST_MESSAGE","EXTRACT_SUPPLIER_REPLY"] as const)afterJobs.push({type,...await runNextJob("qa-seven-reply",{organizationId:tenant.id,types:[type]})});
    const proposals=await db.supplierEmailReply.findMany({where:{supplierId:vendorRow.id,mailboxRole:"PROCUREMENT"}});
    const proposalRows=proposals.flatMap(s=>JSON.parse(s.extractedJson??"{}").rows??[]);
+   const rebind=JSON.parse(proposals[0]?.extractedJson??"{}").exactRebind;
+   expect(rebind).toMatchObject({purpose:"OPTION_REBIND_DIAGNOSTIC_ONLY",nativeMailboxReceipt:true,provider:"GMAIL",providerInboundId:"native-options-"+scenario,providerOutboundId:delivery.providerMessageId,
+     supplierAuthentication:"NOT_VERIFIED",independentlyVerifiedSku:false,commerciallyUsable:false});
+   expect(rebind.lines).toHaveLength(7);
+   expect(rebind.lines.map((r:{lineId:string})=>r.lineId)).toEqual(rows.map(r=>r.id));
+   expect(rebind.lines.every((r:{reason:string;rowDigests:string[];requiredTrust:string[]})=>
+     r.reason===(scenario==="unavailable"?"UNVERIFIED_NET_QUANTITY":"CURRENT_PROCUREMENT_RECEIPT_UNVERIFIED")&&
+     /^[a-f0-9]{64}$/.test(r.rowDigests[0])&&r.requiredTrust.includes("INDEPENDENT_BUYER_AND_SUPPLIER_SKU_PROOF_NEEDED"))).toBe(true);
    const genuineOffers=await db.sourcingOfferVersion.count(),ledgerAfterReply=await db.outboundMessage.findMany({select:{kind:true,status:true}});
    const final={rows:proposalRows,dbSentAt:delivery.sentAt?.toISOString(),providerMessageId:delivery.providerMessageId,receiptAt,supplierPoll,afterJobs,allSupplierReplies:await db.supplierEmailReply.findMany({select:{matchingStatus:true,extractionStatus:true,fromAddress:true,mailboxRole:true,subject:true,correlationJson:true}}),sourceRows:7,role:"PROCUREMENT",priceableOffers:genuineOffers,ledgerAfterReply,customerQuotes:await db.customerQuotation.count(),purchaseOrders:await db.purchaseOrder.count()};
    writeFileSync(join(receipt,"seven-reply-"+scenario+".json"),JSON.stringify(final,null,2));
@@ -135,11 +143,27 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
    inbound.push({id:"revised-options-"+scenario,from:vendor,parent:follow.providerMessageId!,subject:"Re: "+follow.subject,body:revised});
    await syncEmailIntake({trigger:"poll"});const all=await db.supplierEmailReply.findMany({where:{supplierId:vendorRow.id,mailboxRole:"PROCUREMENT"}});
    const current=all.find(r=>r.inReplyTo===follow.providerMessageId);const revisedRows=JSON.parse(current?.extractedJson??"{}").rows??[];
-   const round={revisionRows:revisedRows,initialReplyId:proposals[0]?.id,revisedReplyId:current?.id,originalPrice:proposalRows[2].unitPrice,priceableOffers:await db.sourcingOfferVersion.count(),customerQuotes:await db.customerQuotation.count(),purchases:await db.purchaseOrder.count(),negotiations:await db.outboundMessage.count({where:{kind:"SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"}})};
+   const newRebind=JSON.parse(current?.extractedJson??"{}").exactRebind;
+   expect(newRebind).toMatchObject({providerOutboundId:follow.providerMessageId,providerInboundId:"revised-options-"+scenario,supplierAuthentication:"NOT_VERIFIED",commerciallyUsable:false});
+   expect(newRebind.rawBodyDigest).not.toBe(rebind.rawBodyDigest);
+   expect(newRebind.lines[2].rowDigests).not.toEqual(rebind.lines[2].rowDigests);
+   const round={initialRebind:rebind,revisedRebind:newRebind,revisionRows:revisedRows,initialReplyId:proposals[0]?.id,revisedReplyId:current?.id,originalPrice:proposalRows[2].unitPrice,priceableOffers:await db.sourcingOfferVersion.count(),customerQuotes:await db.customerQuotation.count(),purchases:await db.purchaseOrder.count(),negotiations:await db.outboundMessage.count({where:{kind:"SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"}})};
    writeFileSync(join(receipt,"seven-revised-"+scenario+".json"),JSON.stringify(round,null,2));
    expect(revisedRows).toHaveLength(7);expect(revisedRows[2]).toMatchObject({lineNo:3,unitPrice:1.48,deviations:"None",commerciallyUsable:false});
    expect(current!.id).not.toBe(proposals[0].id);expect(round.originalPrice).toBe(1.55);expect([round.priceableOffers,round.customerQuotes,round.purchases,round.negotiations]).toEqual([0,0,0,1]);
    const countBefore=await db.supplierEmailReply.count();await syncEmailIntake({trigger:"poll"});expect(await db.supplierEmailReply.count()).toBe(countBefore);expect(await db.outboundMessage.count({where:{kind:"SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"}})).toBe(1);
+
+   // Retiring one source row while a response is in flight invalidates only its line-level match.
+   if(scenario==="zero"){
+    await db.enquiryItem.update({where:{id:rows[1].id},data:{retiredAt:new Date()}});
+    inbound.push({id:"source-changed-"+scenario,from:vendor,parent:follow.providerMessageId!,subject:"Re: "+follow.subject,body:revised});
+    await syncEmailIntake({trigger:"poll"});
+    const changed=await db.supplierEmailReply.findFirstOrThrow({where:{externalMessageId:"<source-changed-"+scenario+"@precision-fasteners.test>"}});
+    const local=JSON.parse(changed.extractedJson??"{}").exactRebind;
+    expect(local.lines[1]).toMatchObject({lineId:rows[1].id,reason:"CURRENT_DEMAND_UNVERIFIED"});
+    expect(local.lines[3]).toMatchObject({lineId:rows[3].id,reason:"CURRENT_PROCUREMENT_RECEIPT_UNVERIFIED"});
+    expect(await db.sourcingOfferVersion.count()).toBe(0);
+   }
   }
  });}finally{fetchMock.mockRestore();availability.mockRestore();search.mockRestore();resetRecordedTransportMessages();}
 },120000);

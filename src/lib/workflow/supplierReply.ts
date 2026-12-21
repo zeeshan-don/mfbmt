@@ -925,6 +925,8 @@ export type SupplierReplyInput = {
   /** Raw rich body from Gmail/Graph. It is parsed once and never flattened for AI extraction. */
   bodyHtml?: string | null;
   receivedAt?: Date;
+  /** Message resource ID, not the Internet Message-ID header. */
+  providerNativeReplyId?: string;
   /** Native mailbox receipt time only; never sender date or a poll-time fallback. */
   providerReceivedAt?: Date;
   /** Native fetch or upload validation omitted an attachment; not a complete offer. */

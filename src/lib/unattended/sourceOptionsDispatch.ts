@@ -1,3 +1,4 @@
+import { persistOptionRebindEvidence } from "./persistOptionRebindEvidence";
 import { buildOptionsGroup, groupMeta, hashPacket, planOptionReservations, type OptionMetadata as Meta } from "./sourceOptionsGroup";
 import { readOptionReplyRows } from "./sourceOptionsReplyRows";
 import { readRecordedAttachmentOptions } from "./sourceOptionsAttachment";
@@ -192,7 +193,7 @@ export async function runRecordedOptionsDispatch(enquiryId:string) {
  return count;
 }
 
-type Reply={providerReceivedAt?:Date;provider:string;externalMessageId:string;from:string;fromName?:string|null;subject?:string|null;
+type Reply={providerNativeReplyId?:string;providerReceivedAt?:Date;provider:string;externalMessageId:string;from:string;fromName?:string|null;subject?:string|null;
  inReplyTo?:string|null;references?:string|null;mailboxRole?:string|null;mailboxAddress?:string|null;
  internetMessageId?:string|null;providerThreadId?:string|null;body:string;bodyHtml?:string|null;receivedAt?:Date;attachmentFetchIncomplete?:boolean;attachments?:Array<{filename:string;buffer:Buffer}>};
 /** Claims only our separately marked reply lane before any exact RFQ
@@ -224,10 +225,16 @@ export async function ingestRecordedOptionReply(input:Reply,body:string):Promise
  const denied=new Set(blocked.map(r=>r.identifier.trim().toLowerCase()));
  if(mailboxRow?.status!=="CONNECTED"||address(mailboxRow.address)!==to||mailboxRow.provider!==input.provider||
    address(supplier?.email)!==from||excludedAddress(from,denied)||excludedAddress(to,denied))return hold;
+ const retainExactDiagnostics=async(replyId:string)=>{
+  if(!row.relatedId||!sourceOptionsRecordingEnabled())return;
+  const enquiryId=row.relatedId;
+  await persistOptionRebindEvidence({organizationId,enquiryId,replyId,
+    rawBodyDigest:hashPacket([input.body,input.bodyHtml??null]),currentPackets:tx=>currentPackets(tx,organizationId,enquiryId)});
+ };
  const advance=async()=>{if(!meta.members?.length||!row.relatedId)return;const pp=await currentPackets(db,organizationId,row.relatedId);const members=meta.members.map(m=>pp.find(p=>p.operationKey===m.operationKey));if(!members.every((p):p is OptionPacket=>!!p))return;const g=buildOptionsGroup(members);if(g&&hashPacket(g)===meta.hash)await negotiateOptions(g,organizationId);};
  const old=await db.supplierEmailReply.findFirst({where:{organizationId,provider:input.provider,externalMessageId:input.externalMessageId},
   select:{id:true,matchingStatus:true,inReplyTo:true,correlationJson:true,fromAddress:true}});
- if(old){if(old.fromAddress!==from||old.inReplyTo!==input.inReplyTo||parseJson<{outboundId?:string}>(old.correlationJson,{}).outboundId!==row.id)return hold;if(old.matchingStatus==="MATCHED")await advance();return {handled:true,duplicate:true,replyId:old.id,status:old.matchingStatus==="MATCHED"?"MATCHED":"UNMATCHED",reason:"Options response previously retained."};}
+ if(old){if(old.fromAddress!==from||old.inReplyTo!==input.inReplyTo||parseJson<{outboundId?:string}>(old.correlationJson,{}).outboundId!==row.id)return hold;if(old.matchingStatus==="MATCHED"){await retainExactDiagnostics(old.id);await advance();}return {handled:true,duplicate:true,replyId:old.id,status:old.matchingStatus==="MATCHED"?"MATCHED":"UNMATCHED",reason:"Options response previously retained."};}
  try{
   const doc=hasFiles?await readRecordedAttachmentOptions({organizationId,provider:input.provider,externalMessageId:input.externalMessageId,receivedAt:received,body:input.body,html:input.bodyHtml,members:meta.members??[],files:input.attachments??[],incomplete:input.attachmentFetchIncomplete===true}):null;
   const proposals=doc?.proposals??await readOptionReplyRows(input.body,input.bodyHtml,meta.members??[]);
@@ -238,9 +245,9 @@ export async function ingestRecordedOptionReply(input:Reply,body:string):Promise
    bodySummary:body.trim().slice(0,4000),receivedAt:received,processedAt:new Date(),
    matchingStatus:matched?"MATCHED":"UNMATCHED",reviewStatus:"DISMISSED",extractionStatus:doc&&doc.state!=="COMPLETE"?"FAILED":matched?"EXTRACTED":"NO_TERMS",extractedJson:matched||doc?stringifyJson({...proposals,...(doc?{attachmentState:doc.state,attachmentNote:doc.note}:{})}):null,
    ...(doc?.files.length?{attachments:{create:doc.files.map(f=>({...f,organizationId}))}}:{}),mailboxRole:"PROCUREMENT",mailboxAddress:to,
-   correlationJson:stringifyJson({purpose:"OPTION_PROPOSAL_ONLY",outboundId:row.id,providerReceivedAt:native?.toISOString()??null,sourceFormat:doc?"options-tabular-attachment-v1":"options-envelope-v1",...(doc?{attachmentState:doc.state,attachmentNote:doc.note}:{}),receivedBodyDigest:hashPacket([input.body,input.bodyHtml??null]),lineId:meta.lineId,lines:proposals.rows.map(r=>r.lineId),enquiryId:row.relatedId,commerciallyUsable:false})},
+   correlationJson:stringifyJson({purpose:"OPTION_PROPOSAL_ONLY",outboundId:row.id,providerReceivedAt:native?.toISOString()??null,providerNativeReplyId:input.providerNativeReplyId??null,sourceFormat:doc?"options-tabular-attachment-v1":"options-envelope-v1",...(doc?{attachmentState:doc.state,attachmentNote:doc.note}:{}),receivedBodyDigest:hashPacket([input.body,input.bodyHtml??null]),lineId:meta.lineId,lines:proposals.rows.map(r=>r.lineId),enquiryId:row.relatedId,commerciallyUsable:false})},
    select:{id:true}});
-  if(matched)await advance();
+  if(matched){if(!doc)await retainExactDiagnostics(reply.id);await advance();}
   return {handled:true,replyId:reply.id,status:matched?"MATCHED":"UNMATCHED",reason:doc?.note??"Supplier options retained as reference only."};
  }catch(err){
   if(typeof err==="object"&&err&&"code" in err&&err.code==="P2002")return {handled:true,duplicate:true,status:"UNMATCHED",reason:"Options response previously retained."};
