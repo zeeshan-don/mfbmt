@@ -53,6 +53,7 @@ export async function persistOptionRebindEvidence(i:{
        !Array.isArray(meta.members)||!meta.members.length||!digest(meta.hash)||meta.members.length>50||
        meta.members.some(m=>!m||typeof m.lineId!=="string"||typeof m.sourceLineKey!=="string"||!Number.isSafeInteger(m.lineNo))||parents.length>100||
        parent.providerMessageId!==reply.inReplyTo?.trim().replace(/^<|>$/g,""))return;
+    const sentAt=parent.sentAt;
     const packets=await i.currentPackets(tx);
     const recent=await tx.supplierEmailReply.findMany({where:{organizationId:i.organizationId,supplierId:reply.supplierId,
       fromAddress:reply.fromAddress,mailboxRole:"PROCUREMENT",mailboxAddress:reply.mailboxAddress,provider:reply.provider,
@@ -69,7 +70,7 @@ export async function persistOptionRebindEvidence(i:{
         authoredRows:options.length,rowDigests:options.map(r=>hashPacket([r.rawHeader,r.rawCells])),
         requiredTrust:[boundNoPositiveTrust]};
       const no=(reason:string)=>({...base,reason});
-      if(!native||!Number.isFinite(current.getTime())||reply.receivedAt<parent.sentAt||reply.receivedAt>current)
+      if(!native||!Number.isFinite(current.getTime())||reply.receivedAt<sentAt||reply.receivedAt>current)
         return no("CURRENT_PROCUREMENT_RECEIPT_UNVERIFIED");
       if(options.length!==1||options[0].lineId!==m.lineId||options[0].sourceLineKey!==m.sourceLineKey||options[0].lineNo!==m.lineNo)
         return no("NO_UNIQUE_AUTHORED_PRICING_ROW");
@@ -93,7 +94,7 @@ export async function persistOptionRebindEvidence(i:{
         envelope:{organizationId:i.organizationId,enquiryId:i.enquiryId,supplierId:reply.supplierId!,
           mailboxRole:"PROCUREMENT",mailboxAddress:reply.mailboxAddress!,supplierAddress:reply.fromAddress,provider:reply.provider,
           providerMessageId:parent.providerMessageId!,externalReplyId:nativeId!,inReplyTo:reply.inReplyTo!,
-          replyFrom:reply.fromAddress,receiptAt:reply.receivedAt,providerReceivedAt:reply.receivedAt,sentAt:parent.sentAt!,
+          replyFrom:reply.fromAddress,receiptAt:reply.receivedAt,providerReceivedAt:reply.receivedAt,sentAt,
           latestReplyAt:reply.receivedAt,latestReplyId:nativeId!,senderVerification:"NOT_VERIFIED"}});
       return {...base,sourceBodyHash:packet.sourceBodyHash,reason:check.kind==="OPTIONS_ONLY"?check.reason:"CURRENT_PROCUREMENT_RECEIPT_UNVERIFIED"};
     }).filter(r=>r!==null);
