@@ -25,8 +25,8 @@ import { readDemandTable } from "../intake/procurementTable";
 import { orderedTableDeclaration,orderedPngRowsMatch,readOrderedPngTable } from "./orderedPngTable";
 import { readIntactTableObservation } from "./retainedTableObservation";
 import { attachmentIntegrityDetail, proveAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
-import { passiveImageIntake, passiveCardReason, passiveImageReason } from "./passiveImageIntake";
-import { proveAuthoredSingleCardDemand } from "./singleCardDemand";
+import { passiveImageIntake, passiveCardReason, passiveCardExceptionReason, passiveImageReason } from "./passiveImageIntake";
+import { proveAuthoredSingleCardDemand, provePassiveNamedCardException } from "./singleCardDemand";
 import { observeAuthoredCardPacket, passivePartialCard } from "./authoredCardEvidence";
 import { recordedOpaquePackagingUnit, passiveProductRouting, passiveProductReviewReason, passiveProductReadyReason } from "./passiveProductRouting";
 import { closedSetTableId, conserveClosedSetDemand, closedSetCompatibilityHoldReason, closedSetQuantityHoldReason, reconcileClosedSetCount, isQuietClosedSetReview } from "../intake/closedSetDemand";
@@ -1042,6 +1042,22 @@ export async function extractEnquiryById(
   const ambiguousEmailQuantity = directMessage && bodyTables.length===0 && sourceMessage?.channel==="EMAIL" &&
     ambiguousInlineOrderQuantities(email.body).length>0;
   if(ambiguousEmailQuantity) packet.issues.push(ambiguousOrderQuantityReason);
+  // A known buyer can have a source-proven incomplete request even when both
+  // OCR and multimodal readers are configured. Do not send an already-resolved
+  // evidence exception to a model to guess. Incomplete transport and unknown
+  // buyers keep the existing path and its operational diagnostics.
+  const exactCardExceptionCandidate=originalBodyProof.kind==="absent" && unattendedMode && updateEnquiryStatus &&
+    sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" && sourceMessage.bodyRetained && sourceMatches &&
+    sourceEmailFrom?.address && !sourceEmailFrom.contradictory && enquiry.contactId && packageResult &&
+    enquiry.classification==="RFQ" && (enquiry.classificationConfidence??0)>=.65 && !sourceIncomplete && !sourceHistoryHold &&
+    !authored?.hasHistoricalBody && !archivedBodyTables.length && !packet.rows.length && !packet.references.length &&
+    !parseJson<{authoredInlineAttachmentAmbiguous?:boolean}>(sourceMessage.rawMeta,{}).authoredInlineAttachmentAmbiguous
+    ? provePassiveNamedCardException({enquiryId:enquiry.id,messageId:sourceMessage.id,body:email.body,
+      attachments:enquiry.attachments,readings:packageResult.documents,
+      roles:packet.decisions.filter(d=>d.sourceDocumentId!==sourceMessage.id),issues:packet.issues},sourceMessage.body??"",enquiry.contactId) : null;
+  const exactCardBuyer=exactCardExceptionCandidate && sourceEmailFrom?.address ? await exactInboundEmailContacts(sourceEmailFrom.address) : [];
+  const exactCardException=exactCardBuyer.length===1 && exactCardBuyer[0].kind==="CUSTOMER" && exactCardBuyer[0].id===enquiry.contactId &&
+    (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL" ? exactCardExceptionCandidate : null;
   // Creating this enquiry does not make a first-time sender a trusted contact.
   const visualReviewDocuments = new Set(packet.visionReviewDocuments);
   const visualReviewOnly = visualReviewDocuments.size > 0;
@@ -1064,7 +1080,7 @@ export async function extractEnquiryById(
   const organization = await getCurrentOrganization();
   const industrialSpecs = organization?.procurementProfile === "INDUSTRIAL";
   const limits = await getOrgLimits();
-  const useLegacyReader = !assemblySource && !exactReplay && !sourceEmailFrom?.contradictory && (allowedDemandDocuments.length > 0 || directMessage);
+  const useLegacyReader = !exactCardException && !assemblySource && !exactReplay && !sourceEmailFrom?.contradictory && (allowedDemandDocuments.length > 0 || directMessage);
   let legacy = useLegacyReader
     ? await extractEnquiry({
         text: directMessage ? email.body : "", subject: null, documents: extractionDocuments,
@@ -1745,7 +1761,8 @@ export async function extractEnquiryById(
       attachments:enquiry.attachments,readings:packageResult.documents,
       roles:packet.decisions.filter(d=>d.sourceDocumentId!==sourceMessage.id),issues:packet.issues};
   const cardObservation=imageEvidenceInput ? observeAuthoredCardPacket(imageEvidenceInput) : null;
-  const potentialImages=imageEvidenceInput ? passiveImageIntake(imageEvidenceInput) ?? passivePartialCard(imageEvidenceInput,cardObservation,sourceMessage?.body??"",enquiry.contactId??"") : null;
+  const namedCardException=imageEvidenceInput ? exactCardException : null;
+  const potentialImages=imageEvidenceInput ? passiveImageIntake(imageEvidenceInput) ?? passivePartialCard(imageEvidenceInput,cardObservation,sourceMessage?.body??"",enquiry.contactId??"") ?? namedCardException : null;
   const possibleIntegrityIssue=imageEvidenceInput && !potentialImages && flatBody.kind==="absent" &&
     typeof sourceMessage?.body==="string" && enquiry.contactId ? proveAttachmentIntegrityDiagnostic({
       ...imageEvidenceInput,originalBody:sourceMessage.body,contactId:enquiry.contactId,
@@ -1793,7 +1810,7 @@ export async function extractEnquiryById(
       urgency: context?.urgency ?? null,
       requestedDeliveryTimeframe: context?.requestedDeliveryTimeframe ?? null,
       customerInstructionsJson: stringifyJson(context?.instructions ?? []),
-      reviewReason: attachmentIntegrityDiagnostic ? attachmentIntegrityDetail : imagePending ? (imagePending.kind==="ATTACHMENT_CARD_OBSERVED" ? passiveCardReason : passiveImageReason) : productRouting ? (requiresReview ? passiveProductReviewReason : passiveProductReadyReason) : requiresReview
+      reviewReason: attachmentIntegrityDiagnostic ? attachmentIntegrityDetail : imagePending ? (imagePending.kind==="ATTACHMENT_CARD_OBSERVED" ? (namedCardException===imagePending?passiveCardExceptionReason:passiveCardReason) : passiveImageReason) : productRouting ? (requiresReview ? passiveProductReviewReason : passiveProductReadyReason) : requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
           : sourceEmailFrom?.contradictory ? contradictoryEmailSenderReason

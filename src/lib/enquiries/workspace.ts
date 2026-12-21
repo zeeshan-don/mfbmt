@@ -1,4 +1,4 @@
-import { passiveCardReason, passiveCardDetail, passiveImageReason, passiveImageDetail } from "../workflow/passiveImageIntake";
+import { passiveImageReason, passiveImageDetail } from "../workflow/passiveImageIntake";
 export const ENQUIRY_TABS = [
   { key: "overview", label: "Overview" },
   { key: "products", label: "Products" },
@@ -84,7 +84,7 @@ export function enquiryNextStep(input: {
   requestReview?: EnquiryReviewPresentation | null;
   passiveProducts?: boolean;
   passiveImage?: boolean;
-  partialCard?: boolean;
+  partialCard?: {title:string;detail:string}|null;
   attachmentIntegrity?: {title:string;detail:string}|null;
   productCount: number;
   productBlockers: number;
@@ -128,7 +128,7 @@ export function enquiryNextStep(input: {
     return { title: "Reading the customer’s request", detail: "Argus is preparing the product lines.", tab: "activity", action: "View progress" };
   }
   if (input.attachmentIntegrity) return {...input.attachmentIntegrity,tab:"products",action:"View attachment status"};
-  if (input.passiveImage && input.partialCard) return {title:passiveCardReason,detail:passiveCardDetail,tab:"products",action:"View original attachments"};
+  if (input.passiveImage && input.partialCard) return {...input.partialCard,tab:"products",action:"View original attachments"};
   if (input.passiveImage) return {title:passiveImageReason,detail:passiveImageDetail,tab:"products",action:"View original attachments"};
   if (input.passiveProducts && input.productCount && !input.quotationStatus) {
     return { title: "Product details recorded", detail: "The Products tab shows the original lines and any unresolved specifications. No product confirmation is requested.", tab: "products", action: "View product details" };

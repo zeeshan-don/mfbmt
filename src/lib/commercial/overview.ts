@@ -1,7 +1,7 @@
 import { currentPartialCardIds } from "../enquiries/current-partial-card";
 import { currentIntegrityOnlyEnquiryIds } from "../enquiries/current-integrity-records";
 import { attachmentIntegrityDetail, attachmentIntegrityTitle } from "../workflow/attachmentIntegrityDiagnostic";
-import { hasPassiveImageIntake, passiveCardReason, passiveImageReason } from "../workflow/passiveImageIntake";
+import { hasPassiveImageIntake, passiveCardReason, passiveCardExceptionReason, passiveImageReason } from "../workflow/passiveImageIntake";
 import { hasPassiveProductRouting, passiveProductReviewReason, passiveProductReadyReason } from "../workflow/passiveProductRouting";
 import { db } from "../db";
 import { parseJson } from "../json";
@@ -233,7 +233,7 @@ export async function activeEnquiryRows(limit = 6): Promise<ActiveEnquiryRow[]> 
       value: quotation?.total ?? null,
       currency: quotation?.currency ?? enquiry.currency ?? "AED",
       stage: enquiry.status,
-      stageLabel: partialCards.has(enquiry.id) ? passiveCardReason : businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry),
+      stageLabel: partialCards.has(enquiry.id) ? (enquiry.reviewReason===passiveCardExceptionReason?passiveCardExceptionReason:passiveCardReason) : businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry),
         hasPassiveImageIntake(enquiry, enquiry.items.length), integrityOnly.has(enquiry.id)),
       dueLabel: enquiry.deliveryDate
         ? enquiry.deliveryDate.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })
@@ -292,7 +292,7 @@ export async function actionableProductCounts() {
     for (;;) {
       const candidates: (Parameters<typeof currentIntegrityOnlyEnquiryIds>[0][number] & {_count:{items:number}})[] =
         await db.enquiry.findMany({ where: { archivedAt: null,
-          OR: [{status:"NEEDS_REVIEW",reviewReason:{in:[passiveProductReviewReason,passiveImageReason,passiveCardReason,attachmentIntegrityDetail]}},
+          OR: [{status:"NEEDS_REVIEW",reviewReason:{in:[passiveProductReviewReason,passiveImageReason,passiveCardReason,passiveCardExceptionReason,attachmentIntegrityDetail]}},
             {status:"READY",reviewReason:passiveProductReadyReason,
               items:{some:{retiredAt:null, reviewStatus:"NEEDS_CLARIFICATION"}}}] },
           orderBy:{id:"asc"}, take:64, ...(cursor?{cursor:{id:cursor},skip:1}:{}),

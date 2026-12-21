@@ -1,5 +1,5 @@
 import {describe,expect,it} from "vitest";
-import {proveAuthoredSingleCardDemand} from "../src/lib/workflow/singleCardDemand";
+import {proveAuthoredSingleCardDemand,provePassiveNamedCardException} from "../src/lib/workflow/singleCardDemand";
 const title="Hex Bolt M8X18MM SS316 DIN 933",sha="a".repeat(64);
 const body=["Please quote the following:","Material No: MW123","Description: "+title,"Qty: 17 Nos","Attachment: item-card.png"].join("\n");
 const raw=["Material No. MW123 Material List. "+title,"Description: "+title,"Unit: EA","End of material card."].join("\n");
@@ -31,5 +31,36 @@ describe("named card identity and body quantity are not interchangeable",()=>{
    (p:ReturnType<typeof make>)=>{p.readings[0].analysis.metadata.frameCount=2;},
    (p:ReturnType<typeof make>)=>{p.readings[0].analysis.metadata.ocrConfidence=70;},
   ]){const p=make();mutate(p);expect(proveAuthoredSingleCardDemand(p)).toBeNull();}
+ });
+});
+
+describe("exact backed passive exception",()=>{
+ const why="No sufficiently clear procurement schedule or technical-reference structure was found.";
+ const complete=()=>{
+   const f=make();
+   return {...f,enquiryId:"e",roles:[{sourceDocumentId:"a",filename:"item-card.png",role:"UNKNOWN",decision:"REVIEW",rationale:why}],
+     issues:["item-card.png: "+why]};
+ };
+ it("records a missing amount only on a closed request with complete originals; never invents qty",()=>{
+   const f=complete();
+   expect(provePassiveNamedCardException(f,f.body,"known")).toBeNull();
+   f.body=f.body.replace("Qty: 17 Nos\n","");
+   const result=provePassiveNamedCardException(f,f.body,"known");
+   expect(result?.resolution).toBe("ORDER_QUANTITY_NOT_STATED");
+   expect(result).not.toHaveProperty("quantity");
+   expect(result?.attachments[0].textSha).toMatch(/^[a-f0-9]{64}$/);
+ });
+ it("does not dismiss an operational issue, stale/poor evidence, truncated card or uncertain body role",()=>{
+   for(const change of [
+     (f:ReturnType<typeof complete>)=>{f.issues.push("Original bytes unavailable");},
+     (f:ReturnType<typeof complete>)=>{f.readings[0].analysis.processingStatus="FAILED";},
+     (f:ReturnType<typeof complete>)=>{f.readings[0].analysis.text="read interrupted";},
+     (f:ReturnType<typeof complete>)=>{f.readings[0].analysis.metadata.ocrConfidence=30;},
+     (f:ReturnType<typeof complete>)=>{f.roles[0].rationale="A document tried to download again";},
+     (f:ReturnType<typeof complete>)=>{f.body+="\nCheck below too";},
+   ]){
+     const f=complete();f.body=f.body.replace("Qty: 17 Nos\n","");change(f);
+     expect(provePassiveNamedCardException(f,f.body,"known")).toBeNull();
+   }
  });
 });

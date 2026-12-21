@@ -56,7 +56,7 @@ import { enquiryNextStep, enquiryReviewPresentation, enquiryTab, enquiryTabHref 
 import { attachmentIntegrityDetail, attachmentIntegrityTitle, currentAttachmentIntegrityDiagnostic,
   integrityContactSelect, readAttachmentIntegrityDiagnostic } from "@/lib/workflow/attachmentIntegrityDiagnostic";
 import { currentPartialCardIds } from "@/lib/enquiries/current-partial-card";
-import { passiveCardDetail, passiveCardReason, passiveImageDetail, passiveImageReason, readPassiveImageIntake } from "@/lib/workflow/passiveImageIntake";
+import { passiveCardDetail, passiveCardReason, passiveCardExceptionDetail, passiveCardExceptionReason, passiveImageDetail, passiveImageReason, readPassiveImageIntake } from "@/lib/workflow/passiveImageIntake";
 import { hasPassiveProductRouting } from "@/lib/workflow/passiveProductRouting";
 import { PassiveProductEvidence } from "@/components/passive-product-evidence";
 import { buildBuyerClarificationDraft } from "@/lib/enquiries/buyerClarificationDraft";
@@ -219,6 +219,9 @@ export default async function EnquiryDetailPage({
     enquiry.attachments.every(file=>imageIntake.attachments.some(known=>known.id===file.id &&
       known.sha256===file.sha256 && file.processingStatus===(imageIntake.kind==="ATTACHMENT_CARD_OBSERVED"?known.processingStatus:"NEEDS_REVIEW"))));
   const partialCard=passiveImage && imageIntake?.kind==="ATTACHMENT_CARD_OBSERVED";
+  const cardException=partialCard ? imageIntake.resolution : undefined;
+  const cardTitle=cardException?passiveCardExceptionReason:passiveCardReason;
+  const cardDetail=cardException?passiveCardExceptionDetail(cardException):passiveCardDetail;
   const integrityMarker=readAttachmentIntegrityDiagnostic(enquiry);
   const [integrityContact,integrityPolicy]=integrityMarker && !enquiry.items.length && originalMessage?.id===integrityMarker.messageId
     ? await Promise.all([
@@ -485,7 +488,7 @@ export default async function EnquiryDetailPage({
     requestReview,
     passiveProducts,
     passiveImage,
-    partialCard,
+    partialCard:partialCard?{title:cardTitle,detail:cardDetail}:null,
     attachmentIntegrity:attachmentIntegrity?{title:attachmentIntegrityTitle,detail:attachmentIntegrityDetail}:null,
     productCount: enquiry.items.length,
     productBlockers: total - readyForRfq,
@@ -536,7 +539,7 @@ export default async function EnquiryDetailPage({
         customerName={enquiry.customerName || enquiry.customerPhone || "Customer enquiry"}
         location={enquiry.deliveryLocation ?? null}
         deliveryLabel={deliveryLabelFor(workspaceDeliveryDate)}
-        statusLabel={partialCard?passiveCardReason:attachmentIntegrity?attachmentIntegrityTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
+        statusLabel={partialCard?cardTitle:attachmentIntegrity?attachmentIntegrityTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
         statusTone={(passiveProducts || passiveImage) ? "neutral" : statusTone(enquiry.status)}
         receivedLabel={formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
         enquiryId={enquiry.id}
@@ -622,8 +625,8 @@ export default async function EnquiryDetailPage({
       {productsTab ? (
         <section id="products" aria-labelledby="products-title" className="min-w-0 space-y-4">
         {attachmentIntegrity || passiveImage ? <div className="space-y-1 rounded-control border border-line p-4">
-          <h2 id="products-title" className="text-sm font-semibold text-ink">{attachmentIntegrity?attachmentIntegrityTitle:partialCard?passiveCardReason:passiveImageReason}</h2>
-          <p className="text-sm text-soft">{attachmentIntegrity?attachmentIntegrityDetail:partialCard?passiveCardDetail:passiveImageDetail}</p>
+          <h2 id="products-title" className="text-sm font-semibold text-ink">{attachmentIntegrity?attachmentIntegrityTitle:partialCard?cardTitle:passiveImageReason}</h2>
+          <p className="text-sm text-soft">{attachmentIntegrity?attachmentIntegrityDetail:partialCard?cardDetail:passiveImageDetail}</p>
         </div> : passiveProducts ? <PassiveProductEvidence lines={enquiry.items.map(item => {
           const readiness = procurementReadiness(item);
           const { procurementEvidence } = parseJson<Partial<PacketItem>>(item.extractedJson, {});

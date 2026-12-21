@@ -1,5 +1,16 @@
 import { parseJson } from "../json";
 
+const exceptionDetails = {
+  ORDER_QUANTITY_NOT_STATED:"The request does not state how many to quote. The card's unit describes the material and is not an order quantity.",
+  ADDITIONAL_CARD_UNASSIGNED:"The request names one card, but another card was also received and could not be assigned a role.",
+  NAMED_CARD_NOT_MATCHED:"The card named in the request does not match the original attachment that came with it.",
+  CARD_DETAILS_CONFLICT:"The request and the attached card disagree on the item details or unit.",
+} as const;
+export type CardException=keyof typeof exceptionDetails;
+export const passiveCardExceptionReason = "Product card not assigned";
+export function passiveCardExceptionDetail(code:CardException) {
+  return exceptionDetails[code]+" Argus kept the original message and attachments. No product, quotation or supplier outreach was created.";
+}
 export const passiveCardReason = "Product card partially read";
 export const passiveCardDetail = "Argus retained the labelled specifications on the material card. The complete demand and its quantity are not established. No product, quotation or supplier outreach was created.";
 export const passiveImageReason = "Attachment not read yet";
@@ -13,7 +24,7 @@ type Reading = {
   };
 };
 type Role = { sourceDocumentId:string; filename:string; role:string; decision:string; rationale:string };
-type Pending = { version:1; kind:"ATTACHMENT_NOT_READ"|"ATTACHMENT_CARD_OBSERVED"; enquiryId:string; messageId:string; attachments:{id:string; sha256:string; processingStatus?:string; sizeBytes?:number; confidence?:unknown}[]; contactId?:string; sourceBodySha?:string };
+type Pending = { version:1; kind:"ATTACHMENT_NOT_READ"|"ATTACHMENT_CARD_OBSERVED"; enquiryId:string; messageId:string; attachments:{id:string; sha256:string; processingStatus?:string; sizeBytes?:number; confidence?:unknown;filename?:string;textSha?:string}[]; contactId?:string; sourceBodySha?:string;resolution?:CardException };
 type RecordShape = { id:string; status:string; reviewReason?:string|null; extractedJson?:string|null };
 
 // Authored clause (not a forwarded subject or image name) must independently ask
@@ -92,14 +103,23 @@ export function passiveImageIntake(input:{
 }
 
 export function readPassiveImageIntake(record:RecordShape):Pending|null {
-  if(record.status!=="NEEDS_REVIEW" || (record.reviewReason!==passiveImageReason && record.reviewReason!==passiveCardReason)) return null;
+  if(record.status!=="NEEDS_REVIEW" || (![passiveImageReason,passiveCardReason,passiveCardExceptionReason].includes(record.reviewReason??""))) return null;
   const p=parseJson<{argusImageIntakePending?:Pending}|null>(record.extractedJson,null)?.argusImageIntakePending;
-  if(!p || p.version!==1 || p.kind!==(record.reviewReason===passiveCardReason?"ATTACHMENT_CARD_OBSERVED":"ATTACHMENT_NOT_READ") || p.enquiryId!==record.id ||
+  if(!p || p.version!==1 || p.kind!==(record.reviewReason===passiveImageReason?"ATTACHMENT_NOT_READ":"ATTACHMENT_CARD_OBSERVED") || p.enquiryId!==record.id ||
      typeof p.messageId!=="string" || !p.messageId || !Array.isArray(p.attachments) || p.attachments.length<1 ||
      p.attachments.length>12 || !p.attachments.every(file=>file && typeof file.id==="string" && file.id &&
        typeof file.sha256==="string" && /^[a-f0-9]{64}$/.test(file.sha256)) ||
      new Set(p.attachments.map(file=>file.id)).size!==p.attachments.length ||
      new Set(p.attachments.map(file=>file.sha256)).size!==p.attachments.length) return null;
+  if(record.reviewReason===passiveCardExceptionReason) {
+    const count=p.resolution==="ADDITIONAL_CARD_UNASSIGNED"?2:1;
+    if(!p.resolution || !Object.hasOwn(exceptionDetails,p.resolution) || !p.contactId || !/^[a-f0-9]{64}$/.test(p.sourceBodySha??"") ||
+      p.attachments.length!==count || !p.attachments.every(f=>f && typeof f.filename==="string" && /^[a-f0-9]{64}$/.test(f.textSha??"") &&
+        Number.isSafeInteger(f.sizeBytes) && Number(f.sizeBytes)>0 && typeof f.confidence==="number" && f.confidence>=90 && f.confidence<=100 &&
+        ["PARTIAL","COMPLETED"].includes(f.processingStatus??""))) return null;
+    return p;
+  }
+  if(p.resolution!==undefined) return null;
   if(p.kind==="ATTACHMENT_CARD_OBSERVED") {
     const card=parseJson<{argusCardEvidence?:{kind?:string;messageId?:string;enquiryId?:string;completeDemand?:boolean;quantityAssociated?:boolean;observations?:{attachmentId:string;sha256:string}[];unassignedAttachments?:{id:string;sha256:string}[]}}>(record.extractedJson,{}).argusCardEvidence;
     if(!p.sourceBodySha || !/^[a-f0-9]{64}$/.test(p.sourceBodySha) || !p.contactId || !p.attachments.every(f=>Number.isSafeInteger(f.sizeBytes) && Number(f.sizeBytes)>0 && typeof f.confidence==="number" && f.confidence>=0 && f.confidence<=100) || card?.kind!=="UNASSIGNED_IMAGE_CARD_EVIDENCE" || card.messageId!==p.messageId || card.enquiryId!==p.enquiryId || card.completeDemand!==false || card.quantityAssociated!==false ||
