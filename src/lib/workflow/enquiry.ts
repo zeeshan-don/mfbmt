@@ -22,7 +22,7 @@ import { bodySupersessionIssue, retireProvisionalBodyReads } from "./verifiedBod
 import { preservesFirstPassRows } from "../intake/secondPassSafety";
 import { verifyBodySchedule,verifyNativeBodySchedule } from "../intake/bodyScheduleProof";
 import { readDemandTable } from "../intake/procurementTable";
-import { orderedTableDeclaration,orderedPngRowsMatch,readOrderedPngTable } from "./orderedPngTable";
+import { orderedTableDeclaration,orderedPngRowsMatch,orderedTablePendingDetail,readOrderedPngTable } from "./orderedPngTable";
 import { readIntactTableObservation } from "./retainedTableObservation";
 import { attachmentIntegrityDetail, proveAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
 import { passiveImageIntake, passiveCardReason, passiveCardExceptionReason, passiveImageReason } from "./passiveImageIntake";
@@ -968,7 +968,7 @@ export async function extractEnquiryById(
     ? await readOrderedPngTable({enquiryId:enquiry.id,messageId:sourceMessage.id,body:sourceMessage.body,
       authored:email.body,contactId:enquiry.contactId,attachments:enquiry.attachments,readings:packageResult.documents,readOriginal:readAttachment})
     : null;
-  const orderedTable=orderedTableProof && (!enquiry.items.length || orderedPngRowsMatch(enquiry.items,orderedTableProof.proof)) ? orderedTableProof : null;
+  const orderedTable=orderedTableProof?.proof && (!enquiry.items.length || orderedPngRowsMatch(enquiry.items,orderedTableProof.proof)) ? orderedTableProof : null;
   if(orderedTable){
     packet.rows.push(...orderedTable.rows);
     packet.decisions[1]={...packet.decisions[1],role:"PROCUREMENT_DEMAND",decision:"EXTRACT_ROWS",confidence:0.96,
@@ -1773,6 +1773,9 @@ export async function extractEnquiryById(
     imageContacts[0].id===enquiry.contactId &&
     (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL";
   const imagePending=ownerImageRouting ? potentialImages : null;
+  const orderedTablePending=orderedTableProof?.pending && !items.length && !enquiry.items.length && !deadlineExpired &&
+    !structured.verification.length && !legacy && !extraction.aiError && !governor.held &&
+    !imagePending && !possibleIntegrityIssue ? orderedTableProof.pending : null;
   const attachmentIntegrityDiagnostic=ownerImageRouting ? possibleIntegrityIssue : null;
   const tableObservation = attachmentIntegrityDiagnostic ? await readIntactTableObservation(attachmentIntegrityDiagnostic,enquiry.attachments,readAttachment) : null;
   const imageStructureUnverified = !items.length && packageResult?.documents.some(({originalBytesVerified,analysis})=>
@@ -1798,7 +1801,7 @@ export async function extractEnquiryById(
           scope:"body_only",rowCount:items.length,layout:isolatedBodyLayout?.table.id,pendingAttachment:passivelyPendingImage,
         }} : {}),
       }, ...(cardObservation ? {argusCardEvidence:cardObservation} : {}), catalogEntries: [...catalogEntries.values()], argusProductRouting:productRouting, argusImageIntakePending:imagePending,
-        argusAttachmentIntegrityDiagnostic:attachmentIntegrityDiagnostic, ...(tableObservation ? {argusUnassignedTableObservation:tableObservation} : {}) }),
+        argusAttachmentIntegrityDiagnostic:attachmentIntegrityDiagnostic, argusOrderedTablePending:orderedTablePending, ...(tableObservation ? {argusUnassignedTableObservation:tableObservation} : {}) }),
       customerName: enquiry.customerName ?? extraction.extraction.customerName ?? undefined,
       deliveryLocation: context?.deliveryLocation ?? extraction.extraction.deliveryLocation ?? undefined,
       deliveryDate: requestedDeliveryDate ?? undefined,
@@ -1810,7 +1813,7 @@ export async function extractEnquiryById(
       urgency: context?.urgency ?? null,
       requestedDeliveryTimeframe: context?.requestedDeliveryTimeframe ?? null,
       customerInstructionsJson: stringifyJson(context?.instructions ?? []),
-      reviewReason: attachmentIntegrityDiagnostic ? attachmentIntegrityDetail : imagePending ? (imagePending.kind==="ATTACHMENT_CARD_OBSERVED" ? (namedCardException===imagePending?passiveCardExceptionReason:passiveCardReason) : passiveImageReason) : productRouting ? (requiresReview ? passiveProductReviewReason : passiveProductReadyReason) : requiresReview
+      reviewReason: attachmentIntegrityDiagnostic ? attachmentIntegrityDetail : orderedTablePending ? orderedTablePendingDetail : imagePending ? (imagePending.kind==="ATTACHMENT_CARD_OBSERVED" ? (namedCardException===imagePending?passiveCardExceptionReason:passiveCardReason) : passiveImageReason) : productRouting ? (requiresReview ? passiveProductReviewReason : passiveProductReadyReason) : requiresReview
         ? deadlineExpired
           ? `The customer's bid deadline (${responseDeadline?.toISOString().slice(0, 10)}) has passed. Confirm whether a late submission is still accepted before quoting.`
           : sourceEmailFrom?.contradictory ? contradictoryEmailSenderReason

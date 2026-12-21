@@ -57,6 +57,7 @@ import { attachmentIntegrityDetail, attachmentIntegrityTitle, currentAttachmentI
   integrityContactSelect, readAttachmentIntegrityDiagnostic } from "@/lib/workflow/attachmentIntegrityDiagnostic";
 import { currentPartialCardIds } from "@/lib/enquiries/current-partial-card";
 import { passiveCardDetail, passiveCardReason, passiveCardExceptionDetail, passiveCardExceptionReason, passiveImageDetail, passiveImageReason, readPassiveImageIntake } from "@/lib/workflow/passiveImageIntake";
+import {currentUnverifiedOrderedTable,orderedTablePendingDetail,orderedTablePendingTitle} from "@/lib/workflow/orderedPngTable";
 import { hasPassiveProductRouting } from "@/lib/workflow/passiveProductRouting";
 import { PassiveProductEvidence } from "@/components/passive-product-evidence";
 import { buildBuyerClarificationDraft } from "@/lib/enquiries/buyerClarificationDraft";
@@ -210,6 +211,7 @@ export default async function EnquiryDetailPage({
   // A separately detected source transport fault always wins over a product-only marker.
   const passiveProducts = hasPassiveProductRouting(enquiry) && originalMessage?.channel === "EMAIL"
     && !sourceMeta.attachmentFetchIncomplete && !sourceMeta.bodyTruncated && (originalMessage.body?.length ?? 0) < 20_000;
+  const tablePending=await currentUnverifiedOrderedTable(enquiry,enquiry.items.length).catch(()=>false);
   const imageIntake = readPassiveImageIntake(enquiry);
   const currentCard=imageIntake?.kind==="ATTACHMENT_CARD_OBSERVED" && (await currentPartialCardIds([enquiry])).has(enquiry.id);
   const passiveImage = !!(imageIntake && (imageIntake.kind!=="ATTACHMENT_CARD_OBSERVED" || currentCard) && !enquiry.items.length && originalMessage?.channel==="EMAIL" &&
@@ -447,7 +449,7 @@ export default async function EnquiryDetailPage({
   // Derived preview only. The current From must match a registered CUSTOMER
   // exactly, within this workspace, before the preview can show a recipient.
   const clarificationFrom = originalMessage?.channel === "EMAIL" ? originalMessage.fromAddress.trim() : "";
-  const buyerClarification = !passiveProducts && !passiveImage && !attachmentIntegrity && (productsTab || overviewTab) && originalMessage && clarificationFrom
+  const buyerClarification = !passiveProducts && !passiveImage && !attachmentIntegrity && !tablePending && (productsTab || overviewTab) && originalMessage && clarificationFrom
     ? await (async () => {
         const draftInput = { enquiry, message: originalMessage, lines: enquiry.items };
         const internalQuestions = buildBuyerClarificationDraft({ ...draftInput, buyer: null, excluded: false });
@@ -470,7 +472,7 @@ export default async function EnquiryDetailPage({
     : null;
   const buyerQuestionRows = new Set(buyerClarification?.questions.map(q => q.lineId) ?? []);
   const rowsForSourceReview = rowsToCheck.filter(({ item }) => !buyerQuestionRows.has(item.id));
-  const requestReview = (passiveProducts || passiveImage || attachmentIntegrity) ? null : enquiryReviewPresentation({
+  const requestReview = (passiveProducts || passiveImage || attachmentIntegrity || tablePending) ? null : enquiryReviewPresentation({
     status: enquiry.status,
     classification: enquiry.classification,
     requiresReview: enquiry.requiresReview,
@@ -489,7 +491,7 @@ export default async function EnquiryDetailPage({
     passiveProducts,
     passiveImage,
     partialCard:partialCard?{title:cardTitle,detail:cardDetail}:null,
-    attachmentIntegrity:attachmentIntegrity?{title:attachmentIntegrityTitle,detail:attachmentIntegrityDetail}:null,
+    attachmentIntegrity:attachmentIntegrity?{title:attachmentIntegrityTitle,detail:attachmentIntegrityDetail}:tablePending?{title:orderedTablePendingTitle,detail:orderedTablePendingDetail}:null,
     productCount: enquiry.items.length,
     productBlockers: total - readyForRfq,
     sourcingBlockers,
@@ -539,8 +541,8 @@ export default async function EnquiryDetailPage({
         customerName={enquiry.customerName || enquiry.customerPhone || "Customer enquiry"}
         location={enquiry.deliveryLocation ?? null}
         deliveryLabel={deliveryLabelFor(workspaceDeliveryDate)}
-        statusLabel={partialCard?cardTitle:attachmentIntegrity?attachmentIntegrityTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
-        statusTone={(passiveProducts || passiveImage) ? "neutral" : statusTone(enquiry.status)}
+        statusLabel={attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
+        statusTone={(passiveProducts || passiveImage || tablePending) ? "neutral" : statusTone(enquiry.status)}
         receivedLabel={formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
         enquiryId={enquiry.id}
         activeTab={activeTab}
@@ -624,9 +626,9 @@ export default async function EnquiryDetailPage({
 
       {productsTab ? (
         <section id="products" aria-labelledby="products-title" className="min-w-0 space-y-4">
-        {attachmentIntegrity || passiveImage ? <div className="space-y-1 rounded-control border border-line p-4">
-          <h2 id="products-title" className="text-sm font-semibold text-ink">{attachmentIntegrity?attachmentIntegrityTitle:partialCard?cardTitle:passiveImageReason}</h2>
-          <p className="text-sm text-soft">{attachmentIntegrity?attachmentIntegrityDetail:partialCard?cardDetail:passiveImageDetail}</p>
+        {attachmentIntegrity || passiveImage || tablePending ? <div className="space-y-1 rounded-control border border-line p-4">
+          <h2 id="products-title" className="text-sm font-semibold text-ink">{attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:passiveImageReason}</h2>
+          <p className="text-sm text-soft">{attachmentIntegrity?attachmentIntegrityDetail:tablePending?orderedTablePendingDetail:partialCard?cardDetail:passiveImageDetail}</p>
         </div> : passiveProducts ? <PassiveProductEvidence lines={enquiry.items.map(item => {
           const readiness = procurementReadiness(item);
           const { procurementEvidence } = parseJson<Partial<PacketItem>>(item.extractedJson, {});
@@ -1520,7 +1522,7 @@ export default async function EnquiryDetailPage({
           </ul>
         </details>
       ) : null}
-          {!passiveProducts && !passiveImage && !attachmentIntegrity && <DocumentReviewCard
+          {!passiveProducts && !passiveImage && !attachmentIntegrity && !tablePending && <DocumentReviewCard
 
             attachments={enquiry.attachments}
 
