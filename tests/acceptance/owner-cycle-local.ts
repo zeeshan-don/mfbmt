@@ -4,6 +4,7 @@ import {approveAndSendApproval} from "../../src/lib/workflow/approvals";
 import {getRecordedTransportMessages} from "../../src/lib/unattended/transport";
 import {runUnattendedForEnquiry} from "../../src/lib/unattended/orchestrator";
 import * as buyerReader from "../../src/lib/ai/customerPo";
+import {getMailboxConnection} from "../../src/lib/email/mailboxes";
 import {getOwnerWorkQueue} from "../../src/lib/workflow/ownerWorkQueue";
 import fs from "node:fs";
 import path from "node:path";
@@ -43,5 +44,40 @@ export async function runSyntheticOwnerCycle(input:{id:string;quoteId:string;own
    expect(extract).toHaveBeenCalledTimes(1);expect(reviews).toHaveLength(1);expect(reviews[0].status).toBe("CONVERTED");expect(pos).toHaveLength(1);
    expect(pos[0].status).toMatch(/DRAFT|APPROVAL/);expect(approvals.filter(x=>x.type==="SUPPLIER_PO"&&x.contentHash)).toHaveLength(1);
    expect(getRecordedTransportMessages().map(r=>r.kind).sort()).toEqual(["CUSTOMER_QUOTE","RFQ_INITIAL"]);
+   // Finish this same observed deal. The installed fixture has mocked provider reads:
+   // all outbound attempts, including deliberate repeat clicks, must stay on recording transport.
+   expect(vi.isMockFunction(globalThis.fetch)).toBe(true);
+   const [salesBox,procBox]=await Promise.all([getMailboxConnection("SALES"),getMailboxConnection("PROCUREMENT")]);
+   expect(salesBox?.address).toBe(input.sales);expect(procBox?.address).toMatch(/@mixed[.]test$/);
+   expect(procBox?.id).toBeTruthy();expect(procBox!.id).not.toBe(salesBox!.id);expect(procBox!.address).not.toBe(salesBox!.address);
+   const vendor=await db.supplier.findUniqueOrThrow({where:{id:pos[0].supplierId},select:{email:true}});
+   expect(vendor.email).toBe("supplier@mixed.test");
+   const poApproval=await db.approval.findFirstOrThrow({where:{entityId:pos[0].id,type:"SUPPLIER_PO",status:"PENDING"}});
+   expect(poApproval.boundRecipient).toBe(vendor.email);expect(poApproval.boundSender).toBe(procBox!.address);
+   const wrongPo=await approveAndSendApproval({approvalId:poApproval.id,userId:"not-an-owner",actorLabel:"role control"});
+   expect(wrongPo.ok).toBe(false);expect(getRecordedTransportMessages()).toHaveLength(2);
+   const poClick=await approveAndSendApproval({approvalId:poApproval.id,userId:input.owner,actorLabel:"Synthetic owner approving test purchase"});
+   writes.purchaseClick=poClick;save();expect(poClick.ok).toBe(true);
+   const sentPo=await db.purchaseOrder.findUniqueOrThrow({where:{id:pos[0].id},include:{lines:true}});
+   expect(sentPo.status).toBe("SENT");expect(sentPo.sentAt).not.toBeNull();expect(sentPo.lines).toHaveLength(1);
+   expect(Number(sentPo.lines[0].quantity)).toBe(5);expect(Number(sentPo.lines[0].unitPrice)).toBe(2.5);
+   const poMail=getRecordedTransportMessages().filter(x=>x.kind==="CUSTOMER_PO");expect(poMail).toHaveLength(1);
+   expect(poMail[0]).toMatchObject({simulated:true,outcome:"SENT",mailboxRole:"PROCUREMENT",from:procBox!.address,to:vendor.email});
+   expect(poMail[0].attachments.some(x=>x.contentType==="application/pdf"&&x.size>0)).toBe(true);
+   const duplicatePrice=await approveAndSendApproval({approvalId:a.id,userId:input.owner,actorLabel:"Repeated test price click"});
+   const duplicatePurchase=await approveAndSendApproval({approvalId:poApproval.id,userId:input.owner,actorLabel:"Repeated test purchase click"});
+   expect(duplicatePrice.ok).toBe(false);expect(duplicatePurchase.ok).toBe(false);
+   const allRecorded=getRecordedTransportMessages();expect(allRecorded).toHaveLength(3);
+   expect(allRecorded.every(x=>x.simulated&&x.outcome==="SENT")).toBe(true);
+   // No Gmail/Graph provider-send operation may even reach the offline fetch adapter.
+   const attemptedProviderSends=vi.mocked(globalThis.fetch).mock.calls.filter(([target])=>
+     /(?:messages[/]send|[/]sendmail|drafts[/][^/?]+[/]send)(?:[?]|$)/i.test(target instanceof Request?target.url:String(target)));
+   expect(attemptedProviderSends).toHaveLength(0);
+   writes.finalApprovalReceipts={nonOwnerPurchaseRejected:!wrongPo.ok,priceDuplicateRejected:!duplicatePrice.ok,
+     purchaseDuplicateRejected:!duplicatePurchase.ok,distinctMailboxIds:salesBox!.id!==procBox!.id,
+     recordedOnly:allRecorded.map(x=>({kind:x.kind,role:x.mailboxRole,from:x.from,to:x.to,simulated:x.simulated})),
+     providerSendCalls:attemptedProviderSends.length,poQuantity:Number(sentPo.lines[0].quantity),poUnitPrice:Number(sentPo.lines[0].unitPrice),
+     purchasePdfCaptured:true,status:sentPo.status};
+   save();
  }finally{extract.mockRestore();}
 }
