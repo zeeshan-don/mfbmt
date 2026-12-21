@@ -1,7 +1,7 @@
 import { it,expect } from "vitest";
 import { db } from "../src/lib/db";
 import { runWithTenant } from "../src/lib/tenant";
-import { findOptionHistory,rankOptionLeads } from "../src/lib/unattended/optionHistory";
+import { confirmedFulfilment,findOptionHistory,rankOptionLeads } from "../src/lib/unattended/optionHistory";
 import { resolveOptionInventory } from "../src/lib/unattended/optionInventory";
 import { optionStockBasis,optionCapabilityMatches } from "../src/lib/unattended/optionSourcingBasis";
 import type { RequestedOptions } from "../src/lib/workflow/sourceBackedOptions";
@@ -37,6 +37,14 @@ it("provides evidence-only nonbinding quantities across unknown, physical zero, 
   expect(out(await lookup([term]))?.basis).toBe("MARKET_RESEARCH_NO_STOCK_CLAIM");
   expect(await db.stockReservation.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);
  });
+});
+it("requires this same SKU line's accepted receipts, not order-wide status or an unrelated shipment",()=>{
+ const receipt={quantityAccepted:3,quantityRejected:0,condition:"OK",discrepancyType:null,goodsReceipt:{supplierId:"v",purchaseOrderId:"order",receivedAt:now}};
+ expect(confirmedFulfilment(6,"order","v",[receipt,receipt],now)).toEqual(now);
+ for(const records of [[],[receipt],[{...receipt,quantityAccepted:6,quantityRejected:1}],[{...receipt,quantityAccepted:6,discrepancyType:"DAMAGED"}],
+  [{...receipt,quantityAccepted:6,goodsReceipt:{...receipt.goodsReceipt,supplierId:"other"}}],[{...receipt,quantityAccepted:6,goodsReceipt:{...receipt.goodsReceipt,purchaseOrderId:"other"}}],
+  [{...receipt,quantityAccepted:6,goodsReceipt:{...receipt.goodsReceipt,receivedAt:new Date(now.valueOf()+1000)}}]])
+  expect(confirmedFulfilment(6,"order","v",records,now)).toBeNull();
 });
 it("ranks current proof then fulfilled history/quotation/catalogue evidence; keeps ten labels maximum and no invented suppliers, prices or promises",async()=>{
  await runWithTenant({organizationId:org,source:"test"},async()=>{

@@ -5,7 +5,7 @@ import { getTenantId } from "../tenant";
 import { parseJson,stringifyJson } from "../json";
 import { resolveOptionInventory } from "./optionInventory";
 import { optionCapabilityMatches,optionStockBasis,type OptionsStock } from "./optionSourcingBasis";
-import { findOptionHistory,rankOptionLeads,optionHistoryRank,type OptionLead } from "./optionHistory";
+import { findOptionHistory,rankOptionLeads,compareOptionLeads,type OptionLead } from "./optionHistory";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import type { SourcingCandidate } from "../sourcing/types";
 import { isRequestedOptionsCandidate,sourceBackedOptions,type RequestedOptions } from "../workflow/sourceBackedOptions";
@@ -186,8 +186,7 @@ export async function collectSourceOptionsObservations(input:Input):Promise<Opti
       const v=matches[0];if(!accepted(proof,brief,v,email,buyerAddress,excluded,now))return [];
       const lead=history.get(v.id)??{supplierId:v.id,name:v.name,signals:[],hasCurrentFirstPartyProof:false};
       lead.hasCurrentFirstPartyProof=true;history.set(v.id,lead);return [{email,proof,lead}];
-    }).sort((a,b)=>optionHistoryRank(b.lead)-optionHistoryRank(a.lead)||
-      (b.lead.signals[0]?.observedAt??"").localeCompare(a.lead.signals[0]?.observedAt??"")||a.email.localeCompare(b.email)||a.proof.sourceUrl.localeCompare(b.proof.sourceUrl));
+    }).sort((a,b)=>compareOptionLeads(a.lead,b.lead)||a.email.localeCompare(b.email)||a.proof.sourceUrl.localeCompare(b.proof.sourceUrl));
     for(const {email,proof} of ranked){
       if(seenSuppliers.size>=max)break;
       const matches=vendors.filter(v=>supplierOutreachAddress(v.email,v.contacts)===email);
