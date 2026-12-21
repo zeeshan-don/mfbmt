@@ -94,6 +94,9 @@ export type AdapterContext = {
   language?: string | null;
   /** Organization freshness preference for reusable public search evidence. */
   searchCacheTtlDays?: number;
+  /** Hard ceiling on actual provider attempts within this adapter invocation.
+   * Cache hits consume no slot; retries/fallback consume another slot. */
+  providerRequestLimit?: number;
   /** Integration diagnostics must contact the configured provider. */
   forceLiveSearch?: boolean;
   /** Present only for a persisted Deep Research run; adapters use it before paid calls. */

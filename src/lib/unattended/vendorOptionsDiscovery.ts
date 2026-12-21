@@ -100,7 +100,7 @@ function accepted(p:Proof,b:RequestedOptions,v:Vendor,email:string,buyer:string,
 }
 export function optionProviderFailureKind(message:unknown){
   const m=String(message instanceof Error?message.message:message??"").slice(0,1000);
-  if(/\b(?:401|403|denied|unauthori[sz]ed|forbidden|credential|budget|payment|quota exceeded|insufficient credit|unsupported|not configured)\b/i.test(m))return "PROVIDER_DENIED_OR_UNAVAILABLE";
+  if(/\b(?:401|402|403|432|denied|unauthori[sz]ed|forbidden|credential|budget|payment|quota exceeded|insufficient credit|unsupported|not configured)\b/i.test(m))return "PROVIDER_DENIED_OR_UNAVAILABLE";
   return /\b(?:429|502|503|504|ECONNRESET|ETIMEDOUT|EAI_AGAIN|temporar(?:y|ily)|timeout|timed out|provider outage|rate limited)\b/i.test(m)?"TRANSIENT_PROVIDER_FAILURE":"PROVIDER_FAILED";
 }
 type Input=Scope&{retry?:boolean;source:{brief:RequestedOptions;buyerAddress:string;briefs:Map<string,RequestedOptions>};inventory:Inventory};
@@ -122,17 +122,32 @@ async function observations(c:Client,i:Input) {
 
 /** Separate, unqualified capability/contact observations. No supplier, offer,
  * stock credit, contact slot, dispatch or normal exact sourcing row is created. */
-export type OptionSearchResult={eligible:number;shortlist:OptionLead[];providerOutcome:string;stock?:OptionsStock;researchScope?:string};
+export type OptionProviderUsage={
+  adapterInvocations:number;
+  providerRequests:number|null;
+  reusedProviderResponses:number|null;
+  providerRequestLimit:number;
+};
+export type OptionSearchResult={eligible:number;shortlist:OptionLead[];providerOutcome:string;stock?:OptionsStock;researchScope?:string;
+  providerUsage?:OptionProviderUsage; recoveryProviderUsage?:OptionProviderUsage; previousLookupHeld?:boolean};
 export async function collectSourceOptionsObservations(input:Input):Promise<OptionSearchResult> {
   const max=cap(input.policy),{brief,buyerAddress}=input.source;
   const empty=(providerOutcome:string):OptionSearchResult=>({eligible:0,shortlist:[],providerOutcome});
   if(!max||brief.description.length>200||getTenantId()!==input.organizationId)return empty("NOT_ELIGIBLE");
   const stock=await basis(db,input);if(!optionStockBasis(stock,brief.quantity,input.now))return {...empty(stock.inventoryStatus==="AVAILABLE"?"COVERED":"NOT_ELIGIBLE"),stock};
   const history=await findOptionHistory(db,input,brief.description,buyerAddress);
-  const researchScope=digest([input.organizationId,input.enquiryId,brief.sourceMessageId,brief.sourceKey,brief.sourceBodyHash,input.policy.version,buyerAddress,[...input.excluded].sort()]);
-  function result(eligible:number,providerOutcome:string):OptionSearchResult{return {eligible,providerOutcome,shortlist:rankOptionLeads(history.values()),stock,researchScope};}
-  const earlier=await db.sourcingDiscoveryLine.findFirst({where:{organizationId:input.organizationId,enquiryId:input.enquiryId,enquiryItemId:input.lineId},select:{resultJson:true}});
-  const previous=parseJson<{researchScope?:string;shortlist?:OptionLead[]}|null>(earlier?.resultJson,null);
+  const researchScope=digest([input.organizationId,input.enquiryId,brief.sourceMessageId,brief.sourceKey,brief.sourceBodyHash,
+    brief.quantity,brief.unit,input.policy.version,input.policy.escalationJson,buyerAddress,[...input.excluded].sort()]);
+  let providerUsage:OptionProviderUsage|undefined;
+  function result(eligible:number,providerOutcome:string):OptionSearchResult{
+    const same=previous?.researchScope===researchScope ? previous : null;
+    return {eligible,providerOutcome,shortlist:rankOptionLeads(history.values()),stock,researchScope,
+      providerUsage:providerUsage??(input.retry?undefined:same?.providerUsage),recoveryProviderUsage:same?.recoveryProviderUsage};
+  }
+  const earlier=await db.sourcingDiscoveryLine.findFirst({where:{organizationId:input.organizationId,enquiryId:input.enquiryId,enquiryItemId:input.lineId},
+    select:{resultJson:true,completedAt:true}});
+  const previous=parseJson<{researchScope?:string;shortlist?:OptionLead[];providerOutcome?:string;retryDisposition?:string;
+    providerUsage?:OptionProviderUsage;recoveryProviderUsage?:OptionProviderUsage}|null>(earlier?.resultJson,null);
   const prior=previous?.researchScope===researchScope&&Array.isArray(previous.shortlist)?previous.shortlist.filter(v=>v&&typeof v==="object"&&v.supplierId===null).slice(0,10):[];
   const oldDomains=prior.length?await findPublicOptionProspects(db,input.organizationId,brief.description,buyerAddress,input.excluded,input.now,[],prior):[];
   for(const lead of oldDomains)history.set(prospectKey(lead.researchDomain!),lead);
@@ -142,16 +157,52 @@ export async function collectSourceOptionsObservations(input:Input):Promise<Opti
     return result(Math.min(max,new Set(saved.map(x=>x.supplierId)).size),"CURRENT_PROOF_REUSED");
   }
   if(oldDomains.length&&!input.retry)return result(0,"PUBLIC_RESEARCH_REUSED");
+  const elapsed=earlier?.completedAt ? input.now.valueOf()-earlier.completedAt.valueOf() : NaN;
+  if (!input.retry && previous?.researchScope===researchScope && elapsed>=0 && elapsed<86_400_000 &&
+      (previous.retryDisposition==="SCHEDULED" || previous.retryDisposition==="RETRY_EXHAUSTED" ||
+       (previous.providerUsage?.adapterInvocations && ["TRANSIENT_PROVIDER_FAILURE","PROVIDER_DENIED_OR_UNAVAILABLE","PROVIDER_FAILED","RATE_LIMITED"].includes(previous.providerOutcome??"")))) {
+    // This is not reused evidence. Leave the durable earlier diagnostic and
+    // recovery slot intact rather than repeatedly paying after a failure.
+    return {...result(0,previous.providerOutcome??"PROVIDER_FAILED"),previousLookupHeld:true};
+  }
   const cfg=parseJson<Record<string,unknown>>(input.policy.escalationJson,{});
   const limit=cfg.maxSearchQueries??1;
   if(cfg.allowFreshSearch===false||typeof limit!=="number"||!Number.isSafeInteger(limit)||limit<1)return result(0,"FRESH_SEARCH_DISABLED");
+  const latestPolicy=await db.sourcingPolicy.findFirst({where:{organizationId:input.organizationId}});
+  if(!latestPolicy||!optionsDiscoveryAllowed(latestPolicy)||latestPolicy.version!==input.policy.version||
+    latestPolicy.escalationJson!==input.policy.escalationJson)return empty("POLICY_CHANGED");
   const {webSearchAdapter}=await import("../sourcing/adapters/web");
   if(!webSearchAdapter.available())return result(0,"PROVIDER_UNAVAILABLE");
+  const reserveRecovery=cfg.maxOptionSearchRetries===1&&limit>=2;
+  const allowance=input.retry?1:Math.min(6,limit-(reserveRecovery?1:0));
+  providerUsage={adapterInvocations:0,providerRequests:0,reusedProviderResponses:0,providerRequestLimit:allowance};
   let lookup:Awaited<ReturnType<typeof webSearchAdapter.search>>;
-  const search=(phrase:string)=>webSearchAdapter.search([phrase],{request:{description:brief.description,quantity:brief.quantity,unit:brief.unit},fetchPages:true,providerStrategy:"FALLBACK",searchCacheTtlDays:1});
+  const search=async(phrase:string)=>{
+    const usage=providerUsage!;
+    const remaining=allowance-(usage.providerRequests??allowance);
+    usage.adapterInvocations++;
+    try {
+      const response=await webSearchAdapter.search([phrase],{request:{description:brief.description,quantity:brief.quantity,unit:brief.unit},
+        fetchPages:true,providerStrategy:"FALLBACK",searchCacheTtlDays:1,providerRequestLimit:remaining});
+      const runs=response.providerRuns;
+      if (!Array.isArray(runs) || runs.some(r=>!Number.isSafeInteger(r.requests)||(r.requests??-1)<0)) {
+        usage.providerRequests=null;usage.reusedProviderResponses=null;
+      } else if (usage.providerRequests!==null && usage.reusedProviderResponses!==null) {
+        usage.providerRequests+=runs.reduce((n,r)=>n+(r.requests??0),0);
+        usage.reusedProviderResponses+=runs.filter(r=>r.reused===true).length;
+      }
+      return response;
+    } catch(error) {
+      // An adapter that threw did not return an attempt ledger. Do not claim
+      // there was no external attempt or start another phrase blindly.
+      usage.providerRequests=null;usage.reusedProviderResponses=null;
+      throw error;
+    }
+  };
   try {lookup=await search(brief.description+" supplier product catalogue");
-    // Do not repeat on rate limit/outage; use one alternative wording only when explicitly budgeted and no listing came back.
-    if(!input.retry&&limit>=(cfg.maxOptionSearchRetries===1?3:2)&&lookup.status==="OK"&&lookup.candidates.length===0)lookup=await search(brief.description+" manufacturer distributor contact");
+    // Count the hidden provider fallback/retry attempts too, not just strings.
+    if(!input.retry&&allowance>=2&&providerUsage.providerRequests!==null&&providerUsage.providerRequests<allowance&&
+      lookup.status==="OK"&&lookup.candidates.length===0)lookup=await search(brief.description+" manufacturer distributor contact");
   }catch(error){return result(0,optionProviderFailureKind(error));}
   if(!["OK","PARTIAL"].includes(lookup.status)){
     const detail=optionProviderFailureKind(lookup.queries.map(q=>q.error??"").join("; "));

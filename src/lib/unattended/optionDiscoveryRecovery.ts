@@ -52,7 +52,8 @@ export async function retryOptionDiscovery(organizationId:string,idempotencyKey:
  await db.sourcingDiscoveryLine.updateMany({where:compare,data:{status,completedAt:now,attempts:{increment:1},
   resultJson:stringifyJson({...prev,action:covered?"NONE":"OPTIONS_DISCOVERY",reason:covered?"Current stock covers the configured SKU.":x.eligible?
    "Current first-party capability and supplier contact verified for nonbinding options.":"The bounded research retry completed without a verified current contact.",
-   providerOutcome:x.providerOutcome,optionObservations:x.eligible,shortlist:x.shortlist,researchScope:x.researchScope,retryDisposition:disposition,
+   providerOutcome:x.providerOutcome,optionObservations:x.eligible,shortlist:x.shortlist,researchScope:x.researchScope,
+   recoveryProviderUsage:x.providerUsage,retryDisposition:disposition,
    inventoryStatus:x.stock?.inventoryStatus??"UNCHECKED",stockQty:x.stock?.matchedProductId?x.stock.quantityFromStock:null,
    toSource:x.stock?.matchedProductId?x.stock.quantityToSource:null})}});
  return disposition;

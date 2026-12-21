@@ -1280,10 +1280,14 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       let optionObservations=0;
       let shortlist:Awaited<ReturnType<typeof collectSourceOptionsObservations>>["shortlist"]=[];
       let providerOutcome="PROVIDER_FAILED";let researchScope:string|undefined;
+      let providerUsage:Awaited<ReturnType<typeof collectSourceOptionsObservations>>["providerUsage"];
+      let recoveryProviderUsage:typeof providerUsage;
+      let previousLookupHeld=false;
       let optionStock:Awaited<ReturnType<typeof collectSourceOptionsObservations>>["stock"];
       try {
         const research=await collectSourceOptionsObservations({...optionScope,source:optionSource,inventory:effectiveItem,now:sourcingNow()});
         optionObservations=research.eligible;shortlist=research.shortlist;providerOutcome=research.providerOutcome;optionStock=research.stock;researchScope=research.researchScope;
+        providerUsage=research.providerUsage;recoveryProviderUsage=research.recoveryProviderUsage;previousLookupHeld=research.previousLookupHeld===true;
       } catch {
         await writeAudit({action:"sourcing.options_discovery_failed",entityType:"EnquiryItem",entityId:item.id,
           actorLabel:"sourcing-discovery",meta:{mode:"options_only"}}).catch(()=>undefined);
@@ -1297,7 +1301,11 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
         : shortlist.some(lead=>lead.researchDomain) ? "New supplier websites were found; these are research leads, not approved recipients. No RFQ is queued."
         : shortlist.length ? "Workspace supplier history is available; current capability and contact still need verification. No RFQ is queued."
         : "No current first-party supplier option was verified. Stock and product match remain unconfirmed.";
-      const outcome={action:"OPTIONS_DISCOVERY",reason,qualified:[],optionObservations,shortlist,providerOutcome,researchScope,inventoryStatus:optionStock?.inventoryStatus??"UNCHECKED",stockQty:optionStock?.matchedProductId?optionStock.quantityFromStock:null,toSource:optionStock?.matchedProductId?optionStock.quantityToSource:null};
+      if(previousLookupHeld){
+        results.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,action:"OPTIONS_DISCOVERY",reason,qualified:[],evidenceCount:0});
+        continue;
+      }
+      const outcome={action:"OPTIONS_DISCOVERY",reason,qualified:[],optionObservations,shortlist,providerOutcome,researchScope,providerUsage,recoveryProviderUsage,inventoryStatus:optionStock?.inventoryStatus??"UNCHECKED",stockQty:optionStock?.matchedProductId?optionStock.quantityFromStock:null,toSource:optionStock?.matchedProductId?optionStock.quantityToSource:null};
       const key={enquiryId_enquiryItemId:{enquiryId,enquiryItemId:item.id}};
       const token=optionRecoveryToken(enquiry.organizationId,enquiryId,optionSource.brief,normalizedPolicy,providerOutcome);
       if(token)await db.$transaction(async tx=>{
