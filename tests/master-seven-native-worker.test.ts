@@ -150,9 +150,15 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(scenarios)("follows the current 
    await syncEmailIntake({trigger:"poll"});const all=await db.supplierEmailReply.findMany({where:{supplierId:vendorRow.id,mailboxRole:"PROCUREMENT"}});
    const current=all.find(r=>r.inReplyTo===follow.providerMessageId);const revisedRows=JSON.parse(current?.extractedJson??"{}").rows??[];
    const newRebind=JSON.parse(current?.extractedJson??"{}").exactRebind;
-   expect(newRebind).toMatchObject({providerOutboundId:follow.providerMessageId,providerInboundId:"revised-options-"+scenario,supplierAuthentication:"NOT_VERIFIED",commerciallyUsable:false});
-   expect(newRebind.rawBodyDigest).not.toBe(rebind.rawBodyDigest);
-   expect(newRebind.lines[2].rowDigests).not.toEqual(rebind.lines[2].rowDigests);
+   if(nativeCsv){
+    expect(newRebind).toBeUndefined();
+    expect(JSON.parse(current?.correlationJson??"{}")).toMatchObject({sourceFormat:"options-tabular-attachment-v1",
+      commerciallyUsable:false,providerNativeReplyId:"revised-options-"+scenario});
+   }else{
+    expect(newRebind).toMatchObject({providerOutboundId:follow.providerMessageId,providerInboundId:"revised-options-"+scenario,supplierAuthentication:"NOT_VERIFIED",commerciallyUsable:false});
+    expect(newRebind.rawBodyDigest).not.toBe(rebind.rawBodyDigest);
+    expect(newRebind.lines[2].rowDigests).not.toEqual(rebind.lines[2].rowDigests);
+   }
    const round={initialRebind:rebind,revisedRebind:newRebind,revisionRows:revisedRows,initialReplyId:proposals[0]?.id,revisedReplyId:current?.id,originalPrice:proposalRows[2].unitPrice,priceableOffers:await db.sourcingOfferVersion.count(),customerQuotes:await db.customerQuotation.count(),purchases:await db.purchaseOrder.count(),negotiations:await db.outboundMessage.count({where:{kind:"SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"}})};
    writeFileSync(join(receipt,"seven-revised-"+scenario+".json"),JSON.stringify(round,null,2));
    expect(revisedRows).toHaveLength(7);expect(revisedRows[2]).toMatchObject({lineNo:3,unitPrice:1.48,deviations:"None",commerciallyUsable:false});

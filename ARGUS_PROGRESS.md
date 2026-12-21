@@ -24,3 +24,6 @@ The only master status checklist is [ARGUS_ACCEPTANCE_CRITERIA.md](ARGUS_ACCEPTA
 - Original latest active release and the private local pin are independent. Release/rollout unchanged; never infer live readiness from this checkout.
 
 - RC4 evidence: `4cc775f4ddc8700d901207a1dbe1ee4cc37d9ad7`, receipt `master-rc4-scoped`. Strict TypeScript passed. Scoped offline output: Tests  26 passed (26). Only the follow-on supplier attachment paths are rerun in RC5; the archived and external stages remain tracked in the master QA checklist.
+- RC5 evidence: `fb996b00f38708bf96010cd6e6a7da82bc14bf68`, `master-rc5-attachments`: 10/10 in four scoped suites. Verified supplier CSV evidence is not an exact current offer, and the original and revised prices remain traceable and separate.
+- Next integration includes native open-supplier reference discovery and distinct receipt diagnostics for original/revised body rows; CSV remains nonbinding and carries file/row evidence rather than using the body receipt as an exact-SKU proof.
+
