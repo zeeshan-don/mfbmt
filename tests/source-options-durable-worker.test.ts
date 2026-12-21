@@ -116,6 +116,7 @@ it("matches explicit returned proposal quantities and one safe negotiation on re
   await db.sourcingPolicy.update({where:{organizationId:x.tenant},data:{followUpEnabled:true,negotiationEnabled:true,maxNegotiationRounds:1}});
   await runUnattendedForEnquiry(x.e);
   const row=await db.outboundMessage.findFirstOrThrow({where:{kind:OPTIONS_REHEARSAL_KIND,relatedId:x.e}});
+  expect(Math.abs(row.sentAt!.valueOf()-Date.now()),"The database must store a UTC instant, independent of its server time zone").toBeLessThan(120000);
   const d=JSON.parse(row.metadataJson).members[0].description;
   const text="Line | Description | Quoted qty | Unit | Unit price | Currency | Available qty | MOQ | Deviations\n"+
    "1 | "+d+" | 25 | EA | 3.25 | AED | 10 | 50 | None";
