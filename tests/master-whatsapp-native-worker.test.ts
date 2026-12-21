@@ -52,7 +52,7 @@ it.runIf(process.env.ARGUS_QA_WHATSAPP==="1")("runs a WhatsApp enquiry through t
  }
  async function snapshot(org:string){
    return runWithTenant(scope(org),async()=>{
-     const messages=await db.message.findMany({where:{channel:"WHATSAPP"},orderBy:{externalMessageId:"asc"},include:{enquiry:{select:{id:true,rawText:true,contactId:true,requiresReview:true,reviewReason:true,status:true,inventoryCheckedAt:true,items:{where:{retiredAt:null},orderBy:{lineNo:"asc"},select:{description:true,quantity:true,unit:true}}}}}});
+     const messages=await db.message.findMany({where:{channel:"WHATSAPP"},orderBy:{externalMessageId:"asc"},include:{enquiry:{select:{id:true,rawText:true,contactId:true,requiresReview:true,reviewReason:true,status:true,items:{where:{retiredAt:null},orderBy:{lineNo:"asc"},select:{description:true,quantity:true,unit:true,inventoryCheckedAt:true}}}}}});
      const contacts=await db.contact.findMany({select:{id:true,phone:true,kind:true}});
      const jobs=await db.backgroundJob.findMany({select:{type:true,status:true}});
      return {messages,contacts,jobs,eventCount:await db.webhookEvent.count({where:{provider:"WHATSAPP"}}),enquiryCount:await db.enquiry.count(),
