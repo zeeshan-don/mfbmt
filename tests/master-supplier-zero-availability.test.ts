@@ -6,5 +6,5 @@ const header="Line | Description | Quoted qty | Unit | Unit price | Currency | A
 it("retains a supplier's explicit zero as out of stock, distinct from an unreported availability",async()=>{
  const parse=async(v:string)=>(await readOptionReplyRows(header+"\n1 | Copper pipe | 12 | PCS | 2.00 | AED | "+v+" | 1 | None",null,[line])).rows[0];
  const zero=await parse("0"),absent=await parse("");expect(zero?.rawCells[6]).toBe("0");expect(absent?.rawCells[6]).toBe("");
- expect(zero?.availableQty).toBe(0);expect(zero?.quantityStatus).not.toBe("QUOTED_AS_REQUESTED");expect(absent?.availableQty).toBeNull();expect(zero?.commerciallyUsable).toBe(false);
+ expect(zero).toMatchObject({availableQty:0,unitPrice:2,currency:"AED",availabilityStatus:"ZERO_STATED",quantityStatus:"NO_AVAILABILITY",commerciallyUsable:false});expect(absent).toMatchObject({availableQty:null,availabilityStatus:"NOT_STATED",quantityStatus:"AVAILABILITY_UNCONFIRMED",commerciallyUsable:false});expect(await parse("No stock")).toMatchObject({availableQty:0,unitPrice:2,availabilityStatus:"NONE_DECLARED",quantityStatus:"NO_AVAILABILITY",commerciallyUsable:false});
 });
