@@ -16,7 +16,7 @@ type Box={left:number;top:number;width:number;height:number};
 type LocalLine={ordinal:number;description:string;quantity:number;quantityLiteral:string;unit:string;bounds:Box[];
  catalogue:{state:"UNKNOWN"|"EXACT_NAME_AND_UNIT";available:number|null;observedAt:string}};
 export type FirstContactProducts={kind:"FIRST_CONTACT_LOCAL_TABLE";version:1;sourceSha:string;attachmentId:string;messageId:string;bodySha:string;
- senderSha:string;enquiryId:string;contactId:string|null;rows:LocalLine[]};
+ senderSha:string;enquiryId:string;contactId:string|null;imageFrame?:{displayWidth:number;displayHeight:number;orientation:number;ocrScale:number};rows:LocalLine[]};
 export const localProductsTitle="Products read locally";
 export const localProductsDetail="Argus read the product table locally and checked your catalogue. These are source readings, not approved order lines. No external service, stock reservation or supplier outreach was used.";
 // The message, independently of its attachment, must assign the single image to the current request.
@@ -31,9 +31,9 @@ export async function readFirstContactLocalProducts(input:{anchor:Anchor;authore
  if(f.id!==ref.id||f.enquiryId!==anchor.enquiryId||f.messageId!==anchor.messageId||f.sha256!==ref.sha256||f.sizeBytes!==ref.sizeBytes)return null;
  const language=process.env.ARGUS_LOCAL_TABLE_OCR_DATA ||
    (env.OCR_PROVIDER!=="none"?path.join(env.OCR_LANG_PATH&&path.isAbsolute(env.OCR_LANG_PATH)?env.OCR_LANG_PATH:process.cwd(),"eng.traineddata"):undefined);
- const doc=await readIntactLocalRaster(f,input.readOriginal,ref.format,language);
+ const doc=await readIntactLocalRaster(f,input.readOriginal,ref.format,language,true);
  if(!doc||doc.receipt.width!==ref.width||doc.receipt.height!==ref.height)return null;
- const seen=readOrderedVisualCells(doc.passes,null,ref.width,ref.height);
+ const seen=readOrderedVisualCells(doc.passes,null,ref.width,ref.height,doc.scale);
  if(!seen||stockTextDisagrees(input.text,seen.rows))return null;
  const table=readDemandTable({id:"first-contact-local-table",source:ref.filename,page:null,sheet:null,slide:null,header:seen.headers,
  rows:seen.rows.map((r,i)=>({rowNumber:i+1,cells:r.cells})),units:[],confidence:"HIGH"},true);
@@ -58,7 +58,7 @@ export async function readFirstContactLocalProducts(input:{anchor:Anchor;authore
   if(Number.isFinite(available))row.catalogue={state:"EXACT_NAME_AND_UNIT",available,observedAt:checkedAt.toISOString()};
  }
  return {kind:"FIRST_CONTACT_LOCAL_TABLE",version:1,sourceSha:ref.sha256,attachmentId:f.id,messageId:anchor.messageId,bodySha:anchor.bodySha,
-   senderSha:anchor.senderSha,enquiryId:anchor.enquiryId,contactId:anchor.contactId,rows};
+   senderSha:anchor.senderSha,enquiryId:anchor.enquiryId,contactId:anchor.contactId,imageFrame:{displayWidth:ref.width,displayHeight:ref.height,orientation:doc.orientation,ocrScale:doc.scale},rows};
 }
 
 // Call only after revalidating the current hold's inbound source, original file metadata and contact identity.

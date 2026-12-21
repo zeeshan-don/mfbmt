@@ -249,13 +249,13 @@ function compareVisualTableReads(
 // Activated buyer tables require all visible OCR rows, not a promising subset.
 // Each physical row is consecutive and agrees with a separately stated count in
 // the current buyer's message. Exactly four labelled columns, single-line cells.
-export function readOrderedVisualCells(passes:readonly VisualTableOcrPass[], count:number|null,width:number,height:number) {
-  if((count!==null&&(!Number.isInteger(count)||count<1||count>30))||passes.length!==2||
+export function readOrderedVisualCells(passes:readonly VisualTableOcrPass[], count:number|null,width:number,height:number,scale=4) {
+  if(!Number.isInteger(scale)||scale<1||scale>4||(count!==null&&(!Number.isInteger(count)||count<1||count>30))||passes.length!==2||
      passes[0]?.profile!=="sparse-lanczos"||passes[1]?.profile!=="sparse-lanczos-binarized"||
      passes[0].tsv===passes[1].tsv) return null;
   const read=(p:VisualTableOcrPass)=>{
     const pass=readTsv(p.tsv);
-    if(!pass||pass.width!==width*4||pass.height!==height*4||pass.words.some(w=>!Number.isFinite(w.score)||w.score<88))return null;
+    if(!pass||pass.width!==width*scale||pass.height!==height*scale||pass.words.some(w=>!Number.isFinite(w.score)||w.score<88))return null;
     const h=median(pass.words.map(w=>w.height));
     if(h<8)return null;
     const lines=collate(pass.words,h);

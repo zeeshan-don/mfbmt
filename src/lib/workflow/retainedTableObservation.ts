@@ -56,7 +56,7 @@ export async function readIntactLocalPng(f:Stored,readOriginal:(location:string)
 }
 
 /** Strictly local PNG/JPEG decoder with unchanged size and dual-read limits. */
-export async function readIntactLocalRaster(f:Stored,readOriginal:(location:string)=>Promise<Buffer>,format:"PNG"|"JPEG",dataPath:string|undefined) {
+export async function readIntactLocalRaster(f:Stored,readOriginal:(location:string)=>Promise<Buffer>,format:"PNG"|"JPEG",dataPath:string|undefined,adaptive=false) {
   if (!dataPath || !path.isAbsolute(dataPath) || /^[/\\]{2}/.test(dataPath) || path.basename(dataPath)!=="eng.traineddata") return null;
   if(!/^[a-f0-9]{64}$/.test(f.sha256)||!Number.isSafeInteger(f.sizeBytes)||f.sizeBytes<33||f.sizeBytes>MAX_FILE)return null;
   try {
@@ -66,11 +66,18 @@ export async function readIntactLocalRaster(f:Stored,readOriginal:(location:stri
     if(original.length!==f.sizeBytes||createHash("sha256").update(original).digest("hex")!==f.sha256||
       originalFrameCount(original,format)!==1) return null;
     const sharp=(await import("sharp")).default;
-    const meta=await sharp(original,{limitInputPixels:MAX_PIXELS/16,failOn:"warning"}).metadata();
-    if(meta.format!==format.toLowerCase()||(meta.orientation!==undefined&&meta.orientation!==1))return null;
-    const width=meta.width,height=meta.height;
-    if(!width||!height||width*height*16>MAX_PIXELS||width*4>6000||height*4>6000)return null;
-    const image=sharp(original,{limitInputPixels:MAX_PIXELS/16,failOn:"warning"}).resize(width*4,height*4,{kernel:"lanczos3"}).greyscale();
+    const limit=adaptive?MAX_PIXELS:MAX_PIXELS/16;
+    const meta=await sharp(original,{limitInputPixels:limit,failOn:"warning"}).metadata();
+    const orientation=meta.orientation??1;
+    if(meta.format!==format.toLowerCase()||!Number.isInteger(orientation)||orientation<1||orientation>8||(!adaptive&&orientation!==1))return null;
+    const width=adaptive?(meta.autoOrient?.width??meta.width):meta.width;
+    const height=adaptive?(meta.autoOrient?.height??meta.height):meta.height;
+    if(!width||!height||width*height>limit)return null;
+    const scale=adaptive?Math.floor(Math.min(4,Math.sqrt(MAX_PIXELS/(width*height)),6000/width,6000/height)):4;
+    if(scale<1||width*height*scale*scale>MAX_PIXELS||width*scale>6000||height*scale>6000)return null;
+    let image=sharp(original,{limitInputPixels:limit,failOn:"warning"});
+    if(adaptive)image=image.rotate();
+    image=image.resize(width*scale,height*scale,{kernel:"lanczos3"}).greyscale();
     const threshold=otsuThreshold(await image.clone().raw().toBuffer());
     if(threshold===null)return null;
     const [plain,binary]=await Promise.all([image.clone().png().toBuffer(),image.clone().threshold(threshold).png().toBuffer()]);
@@ -93,7 +100,7 @@ export async function readIntactLocalRaster(f:Stored,readOriginal:(location:stri
           if(!data.tsv)return null;
           passes.push({profile,tsv:data.tsv});
         }
-        return {original,receipt:{sha256:f.sha256,byteLength:f.sizeBytes,width,height,originalFrameCount:1},passes};
+        return {original,orientation,scale,receipt:{sha256:f.sha256,byteLength:f.sizeBytes,width,height,originalFrameCount:1},passes};
       };
       return await Promise.race([run(),new Promise<null>(resolve=>{timer=setTimeout(()=>{expired=true;resolve(null);},30000);})]);
     } finally {expired=true;if(timer)clearTimeout(timer);if(worker)await worker.terminate().catch(()=>{});}

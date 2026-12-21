@@ -37,14 +37,18 @@ it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time imag
  const expectedTables:Record<string,Array<[string,number]>>={
    "new-local-png":[["M18 x 85 Hex Bolt DIN 933 A4-80",26],["M12 Hex Nut DIN 934 A4-80",60]],
    "new-local-jpeg":[["Steel Bearing 6305",12],["Copper Valve 50mm",36]],
+   "new-camera-jpeg":[["Bronze Pipe Valve",14],["Steel Bearing 6205",15]],
  };
  const file={name:"item-card.png",bytes:card,status:200};
  const tbl={name:"demand.png",bytes:await makeTable(expectedTables["new-local-png"],"png"),status:200};
  const jpg={name:"request.jpeg",bytes:await makeTable(expectedTables["new-local-jpeg"],"jpeg"),status:200};
+ const camera={name:"camera.jpeg",bytes:await sharp(await makeTable(expectedTables["new-camera-jpeg"],"png")).resize(1980,660).png().toBuffer()
+   .then(b=>sharp(b).rotate(270).jpeg({quality:96}).withMetadata({orientation:6}).toBuffer()),status:200};
  const priced={name:"offered.png",bytes:await makeTable(expectedTables["new-local-png"],"png",true),status:200};
  const samples=[
   {id:"new-local-png",from:"raster-png@image-fixture.invalid",body:guide,files:[tbl],change:null,ocr:false},
   {id:"new-local-jpeg",from:"raster-jpeg@image-fixture.invalid",body:"Kindly quote the attached table.",files:[jpg],change:null,ocr:true},
+  {id:"new-camera-jpeg",from:"camera-rfq@image-fixture.invalid",body:"Dear team,\nPlease quote.",files:[camera],change:null,ocr:true},
   {id:"new-priced",from:"raster-price@image-fixture.invalid",body:guide,files:[priced],change:null,ocr:false},
   {id:"new-mixed",from:"raster-mixed@image-fixture.invalid",body:guide,files:[tbl,priced],change:null,ocr:false},
   {id:"transport-auth-failure",from:"auth-mismatch@image-fixture.invalid",body:guide,files:[tbl],change:null,ocr:false},
@@ -144,6 +148,7 @@ it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time imag
     const local=JSON.parse(row.extractedJson!).firstContactProducts;
     expect(local?.rows?.map((r:{description:string;quantity:number;unit:string})=>[r.description,r.quantity,r.unit])).toEqual(expectedTables[c.id].map(([d,q])=>[d,q,"PCS"]));
     expect(local).toMatchObject({sourceSha:row.attachments[0].sha256,attachmentId:row.attachments[0].id,messageId:msg.id});
+    if(c.id==="new-camera-jpeg")expect(local.imageFrame).toEqual({displayWidth:1980,displayHeight:660,orientation:6,ocrScale:1});
     expect(local.rows.every((r:{bounds:unknown[]})=>r.bounds.length===4)).toBe(true);
     expect(local.rows.map((r:{catalogue:{available:number|null}})=>r.catalogue.available)).toEqual(c.id==="new-local-png"?[23,null]:[null,null]);
     expect((await activeEnquiryRows(12)).find(e=>e.id===row.id)).toMatchObject({itemCount:2,stageLabel:"Products read locally"});
