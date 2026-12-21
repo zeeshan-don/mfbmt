@@ -43,7 +43,7 @@ import { formatDate, formatDateTime, formatMoney, formatQty, timeAgo, truncate }
 
 import { Badge, Button, ButtonLink, Card, CardHeader, EmptyState, Notice, statusTone, inputClass } from "@/components/ui";
 import { ProcurementReview } from "@/components/procurement-review";
-import { discoveryDisplay, discoverySummary, publicLeadUrl, providerOutcomeLabel, supplierContactStatusLabel, officialContactPageUrl } from "@/lib/workflow/sourcing-discovery-display";
+import { discoveryDisplay, discoverySummary, optionResearchDisplay, publicLeadUrl, providerOutcomeLabel, supplierContactStatusLabel, officialContactPageUrl } from "@/lib/workflow/sourcing-discovery-display";
 import { publicSourcingEvidence } from "@/lib/workflow/sourcing-discovery-evidence";
 import { ArgusSourcingPanel } from "@/components/argus-sourcing-panel";
 import { previewOfferSelection } from "@/lib/unattended/selection";
@@ -1897,6 +1897,7 @@ export default async function EnquiryDetailPage({
               {enquiry.items.map((item) => {
                 const supplierSearch = supplierSearchEligibility(item);
                 const automatic = discoveryDisplay(discoveryByItem.get(item.id));
+                const optionsResearch=optionResearchDisplay(discoveryByItem.get(item.id));
                 const publicLeads = [...(leadsByItem.get(item.id)?.values() ?? [])];
                 const providerOutcome = providerByItem.get(item.id);
               const offers = item.offers;
@@ -1933,6 +1934,12 @@ export default async function EnquiryDetailPage({
                       </Badge>
 
                       {item.approvedOfferId ? <Badge tone="ok">Supplier approved</Badge> : null}
+                      {optionsResearch ? <details className="w-full text-xs text-soft">
+                        <summary className="cursor-pointer">Supplier research at last check{optionsResearch.leads.length ? " ("+optionsResearch.leads.length+" leads)" : ""}</summary>
+                        <p className="mt-1">{optionsResearch.shortage===null ? "Stock coverage was not confirmed; no shortage is assumed." : "Quantity requiring supplier research: "+optionsResearch.shortage+" "+(item.unit??"")+". "}
+                          {" "}These leads are not prices, confirmed availability, or orders.</p>
+                        {optionsResearch.leads.length ? <ol className="mt-1 list-decimal pl-5">{optionsResearch.leads.map(l=><li key={l.id}><strong>{l.name}</strong>: {l.source}</li>)}</ol> : null}
+                      </details> : null}
                       {automatic?.label === "No qualifying suppliers" && !publicLeads.length && providerOutcome ? (
                         <span className="text-xs text-soft">Search incomplete: {providerOutcome}. Try the search again or review a known supplier’s official site.</span>
                       ) : null}
