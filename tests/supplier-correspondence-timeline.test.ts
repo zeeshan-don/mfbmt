@@ -1,12 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-const { findPolicy, findReplies } = vi.hoisted(() => ({ findPolicy: vi.fn(), findReplies: vi.fn() }));
+const { findPolicy, findReplies, parents } = vi.hoisted(() => ({ findPolicy: vi.fn(), findReplies: vi.fn(), parents: vi.fn() }));
 vi.mock("../src/lib/db", () => ({ db: {
-  sourcingPolicy: { findUnique: findPolicy }, supplierEmailReply: { findMany: findReplies },
+  outboundMessage: {findMany:parents}, sourcingPolicy: { findUnique: findPolicy }, supplierEmailReply: { findMany: findReplies },
 } }));
 vi.mock("../src/lib/auth", () => ({ requireOwner: async () => ({ organizationId: "sample-org", organizationTimezone: "UTC" }) }));
 import Page from "../src/app/(app)/suppliers/replies/page";
-beforeEach(() => { findPolicy.mockReset(); findReplies.mockReset(); });
+beforeEach(() => { findPolicy.mockReset(); findReplies.mockReset(); parents.mockReset(); });
 describe("supplier correspondence landing page", () => {
   it("shows both grouped and unlinked messages in a read-only timeline without review prompts", async () => {
     findPolicy.mockResolvedValue({ commercialWorkflow: "OWNER_APPROVAL" });
@@ -27,5 +27,32 @@ describe("supplier correspondence landing page", () => {
     const html = renderToStaticMarkup(await Page({ searchParams:Promise.resolve({}) }));
     expect(findReplies.mock.calls[0][0].where).toEqual({ reviewStatus:"PENDING" });
     expect(html).toContain("Replies to review");
+  });
+});
+describe("provisional supplier correspondence", () => {
+  const scope={ purpose:"OPTION_PROPOSAL_ONLY",commerciallyUsable:false,outboundId:"s",enquiryId:"e",lineId:null,lines:["A","C"] };
+  const meta={mode:"OPTIONS_ONLY",from:"buy@fixture.test",members:[{lineId:"A"},{lineId:"B"},{lineId:"C"}]};
+  const parent={id:"s",relatedId:"e",recipient:"vendor@fixture.test",providerMessageId:"p",metadataJson:JSON.stringify(meta)};
+  const receipt={id:"r",receivedAt:new Date(0),subject:"Options follow-up",fromAddress:"vendor@fixture.test",mailboxRole:"PROCUREMENT",mailboxAddress:"buy@fixture.test",
+    inReplyTo:"<p>",matchingStatus:"UNMATCHED",correlationJson:JSON.stringify(scope)};
+  async function render(row=receipt,out=parent){
+    findPolicy.mockResolvedValue({commercialWorkflow:"OWNER_APPROVAL"});findReplies.mockResolvedValue([row]);parents.mockResolvedValue([out]);
+    return renderToStaticMarkup(await Page({ searchParams:Promise.resolve({}) }));
+  }
+  it("labels a partial reply to a grouped options revision without treating it as a final price or review task",async()=>{
+    const html=await render();expect(html).toContain("Supplier options (not an exact quote)");expect(html).not.toMatch(/Approve price|Verify offer|<form/);
+    expect(parents.mock.calls[0][0].where).toMatchObject({organizationId:"sample-org",relatedType:"Enquiry",status:"SENT",id:{in:["s"]},
+      kind:{in:["SUPPLIER_OPTIONS_REHEARSAL","SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"]}});
+  });
+  it("retains old separately bound single-row replies",async()=>{
+    const html=await render({...receipt,correlationJson:JSON.stringify({...scope,lines:undefined,lineId:"one"})},
+        {...parent,metadataJson:JSON.stringify({...meta,members:undefined,lineId:"one"})});
+    expect(html).toContain("Supplier options (not an exact quote)");
+  });
+  it.each(["foreign-line","duplicate-line","empty-lines","mixed-single","wrong-recipient","wrong-mailbox","wrong-parent","wrong-enquiry","wrong-mode"])("does not claim an evidenced option link: %s",async(key)=>{
+    const c={...scope,lines:key==="foreign-line"?["A","other"]:key==="duplicate-line"?["A","A"]:key==="empty-lines"?[]:["A","C"],lineId:key==="mixed-single"?"A":null};
+    const row={...receipt,correlationJson:JSON.stringify(c),mailboxRole:key==="wrong-mailbox"?"SALES":"PROCUREMENT",inReplyTo:key==="wrong-parent"?"other":"<p>"};
+    const out={...parent,relatedId:key==="wrong-enquiry"?"other":"e",recipient:key==="wrong-recipient"?"different@fixture.test":parent.recipient,metadataJson:JSON.stringify({...meta,mode:key==="wrong-mode"?"EXACT":"OPTIONS_ONLY"})};
+    expect(await render(row,out)).not.toContain("Supplier options (not an exact quote)");
   });
 });

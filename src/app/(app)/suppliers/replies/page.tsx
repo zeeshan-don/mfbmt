@@ -1,3 +1,4 @@
+import { optionCorrespondenceKinds, optionReceipt, verifiedOptionCorrespondence } from "@/lib/commercial/optionCorrespondence";
 import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
@@ -173,18 +174,13 @@ export default async function SupplierRepliesPage({
     });
     // An options reply is linked to a nonbinding research request, not a priced RFQ.
     // Never infer this display from its subject or the supplier's words.
-    const paired=timeline.flatMap(r=>{
-      const m=parseJson<{purpose?:string;commerciallyUsable?:boolean;outboundId?:string;enquiryId?:string;lineId?:string}>(r.correlationJson??"{}",{});
-      return m?.purpose==="OPTION_PROPOSAL_ONLY"&&m.commerciallyUsable===false&&typeof m.outboundId==="string"&&m.enquiryId&&m.lineId&&r.mailboxRole==="PROCUREMENT" ? [{r,m,id:m.outboundId}]:[];
-    });
-    const records=paired.length?await db.outboundMessage.findMany({where:{organizationId:user.organizationId,id:{in:paired.map(x=>x.id)},kind:"SUPPLIER_OPTIONS_REHEARSAL",status:"SENT",relatedType:"Enquiry"},
-      select:{id:true,recipient:true,providerMessageId:true,relatedId:true,metadataJson:true}}):[];
-    const optionReplies=new Set(paired.filter(({r,m,id})=>records.some(o=>{
-      const meta=parseJson<{mode?:string;lineId?:string;from?:string}>(o.metadataJson,{});
-      return o.id===id&&o.relatedId===m.enquiryId&&o.providerMessageId&&o.providerMessageId===r.inReplyTo?.trim().replace(/^<|>$/g,"")&&o.recipient.toLowerCase()===r.fromAddress.toLowerCase()&&
-        meta?.mode==="OPTIONS_ONLY"&&meta.lineId===m.lineId&&typeof meta.from==="string"&&meta.from.toLowerCase()===r.mailboxAddress?.toLowerCase();
-    })).map(x=>x.r.id));
-    const linked = timeline.filter((r) => r.matchingStatus === "MATCHED").length;
+    const parents=timeline.flatMap(reply => { const claim=optionReceipt(reply); return claim ? [claim.outboundId] : []; });
+    const records=parents.length ? await db.outboundMessage.findMany({
+      where:{ organizationId:user.organizationId, id:{in:[...new Set(parents)]}, kind:{in:optionCorrespondenceKinds}, status:"SENT", relatedType:"Enquiry" },
+      select:{id:true,recipient:true,providerMessageId:true,relatedId:true,metadataJson:true},
+    }) : [];
+    const optionReplies=new Set(timeline.filter(reply => records.some(out => verifiedOptionCorrespondence(reply,out))).map(r => r.id));
+    const linked = timeline.filter((r) => r.matchingStatus === "MATCHED" || optionReplies.has(r.id)).length;
     return (
       <AgentWorkspace title="Supplier correspondence"
         description="Recent supplier replies and their links to requests. No product review is required here."
