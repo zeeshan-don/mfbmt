@@ -1,4 +1,4 @@
-import { optionCorrespondenceKinds, optionReceipt, verifiedOptionCorrespondence } from "@/lib/commercial/optionCorrespondence";
+import { optionCorrespondenceKinds, optionReceipt, scopedOptionAttachmentReceipt, verifiedOptionAttachmentStatus, verifiedOptionCorrespondence } from "@/lib/commercial/optionCorrespondence";
 import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
@@ -174,12 +174,13 @@ export default async function SupplierRepliesPage({
     });
     // An options reply is linked to a nonbinding research request, not a priced RFQ.
     // Never infer this display from its subject or the supplier's words.
-    const parents=timeline.flatMap(reply => { const claim=optionReceipt(reply); return claim ? [claim.outboundId] : []; });
+    const parents=timeline.flatMap(reply => { const claim=optionReceipt(reply)??scopedOptionAttachmentReceipt(reply); return claim ? [claim.outboundId] : []; });
     const records=parents.length ? await db.outboundMessage.findMany({
       where:{ organizationId:user.organizationId, id:{in:[...new Set(parents)]}, kind:{in:optionCorrespondenceKinds}, status:"SENT", relatedType:"Enquiry" },
       select:{id:true,recipient:true,providerMessageId:true,relatedId:true,metadataJson:true},
     }) : [];
     const optionReplies=new Set(timeline.filter(reply => records.some(out => verifiedOptionCorrespondence(reply,out))).map(r => r.id));
+    const attachmentStates=new Map(timeline.flatMap(reply=>{const state=records.map(out=>verifiedOptionAttachmentStatus(reply,out)).find(Boolean);return state?[[reply.id,state] as const]:[];}));
     const linked = timeline.filter((r) => r.matchingStatus === "MATCHED" || optionReplies.has(r.id)).length;
     return (
       <AgentWorkspace title="Supplier correspondence"
@@ -194,7 +195,10 @@ export default async function SupplierRepliesPage({
               <li key={r.id} className="px-4 py-3">
                 <p className="text-sm font-medium">{r.subject || "No subject"}</p>
                 <p className="text-xs text-muted">{r.fromAddress} · {formatDateTime(r.receivedAt, tz)}</p>
-                <Badge>{optionReplies.has(r.id)?"Supplier options (not an exact quote)":r.matchingStatus === "MATCHED" ? "Linked to request" : "Not linked"}</Badge>
+                <Badge>{attachmentStates.get(r.id)==="UNRESOLVED"?"Supplier attachment not read":
+                  attachmentStates.get(r.id)==="PARTIAL"?"Some attachment rows read":
+                  optionReplies.has(r.id)?"Supplier options (not an exact quote)":r.matchingStatus === "MATCHED" ? "Linked to request" : "Not linked"}</Badge>
+                {attachmentStates.has(r.id)?<p className="mt-1 text-xs text-muted">This reply was not used for pricing.</p>:null}
               </li>
             ))}</ul>
           )}

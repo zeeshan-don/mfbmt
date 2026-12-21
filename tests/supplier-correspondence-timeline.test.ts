@@ -44,6 +44,22 @@ describe("provisional supplier correspondence", () => {
     expect(parents.mock.calls[0][0].where).toMatchObject({organizationId:"sample-org",relatedType:"Enquiry",status:"SENT",id:{in:["s"]},
       kind:{in:["SUPPLIER_OPTIONS_REHEARSAL","SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"]}});
   });
+  it.each(["UNRESOLVED","PARTIAL"] as const)("shows %s attachment status passively for a scoped native receipt",async state=>{
+    const claim={...scope,sourceFormat:"options-tabular-attachment-v1",attachmentState:state,providerNativeReplyId:"r-native",
+      providerReceivedAt:receipt.receivedAt.toISOString(),lines:state==="PARTIAL"?scope.lines:[]};
+    const html=await render({...receipt,matchingStatus:state==="PARTIAL"?"MATCHED":"UNMATCHED",correlationJson:JSON.stringify(claim)});
+    expect(html).toContain(state==="UNRESOLVED"?"Supplier attachment not read":"Some attachment rows read");
+    expect(html).toContain("This reply was not used for pricing.");
+    expect(html).not.toMatch(/Approve price|Verify offer|<form/);
+  });
+  it.each(["wrong-time","wrong-address","wrong-parent","unchecked-format","nonempty-unresolved"])("does not mislabel an attachment without current delivery evidence: %s",async change=>{
+    const claim={...scope,sourceFormat:change==="unchecked-format"?"options-envelope-v1":"options-tabular-attachment-v1",
+      attachmentState:"UNRESOLVED",providerNativeReplyId:"r-native",providerReceivedAt:new Date(change==="wrong-time"?10:0).toISOString(),
+      lines:change==="nonempty-unresolved"?["A"]:[]};
+    const row={...receipt,correlationJson:JSON.stringify(claim),inReplyTo:change==="wrong-parent"?"other":"<p>",
+      mailboxAddress:change==="wrong-address"?"other@fixture.test":receipt.mailboxAddress};
+    expect(await render(row)).not.toContain("Supplier attachment not read");
+  });
   it("retains old separately bound single-row replies",async()=>{
     const html=await render({...receipt,correlationJson:JSON.stringify({...scope,lines:undefined,lineId:"one"})},
         {...parent,metadataJson:JSON.stringify({...meta,members:undefined,lineId:"one"})});
