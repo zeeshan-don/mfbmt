@@ -12,7 +12,13 @@ import {ingestSupplierReply} from "../src/lib/workflow/supplierReply";
 import {getRecordedTransportMessages,isRecordingTransport,resetRecordedTransportMessages} from "../src/lib/unattended/transport";
 import {assertIsolatedTestEnvironment} from "./acceptance/argus-flow";
 
-it("awards the timely two-line exact supplier from real replies after comparing delivered totals",async()=>{
+it.each([
+  { fee:"AED", fx:"missing", regular:14, award:0, total:220, charge:10000 },
+  { fee:"USD", fx:"missing", regular:14, award:1, total:280, charge:0 },
+  { fee:"USD", fx:"stale", regular:14, award:1, total:280, charge:0 },
+  { fee:"USD", fx:"current", regular:28, award:0, total:490, charge:37000 },
+  { fee:"", fx:"missing", regular:14, award:1, total:280, charge:0 },
+])("prices only evidenced $fee express freight with $fx FX through the native supplier reply",async cases=>{
   assertIsolatedTestEnvironment();
   expect(process.env.NODE_ENV).toBe("test");expect(isRecordingTransport()).toBe(true);
   const calls:string[]=[];
@@ -23,6 +29,10 @@ it("awards the timely two-line exact supplier from real replies after comparing 
   const org=await rawDb.organization.create({data:{slug:"commercial-basket-"+randomUUID(),name:"Synthetic delivered basket",country:"AE",defaultCurrency:"AED",taxEnabled:false}});
   try { await runWithTenant({organizationId:org.id,source:"test"},async()=>{
     resetRecordedTransportMessages();setSourcingClock(fixture.FIXTURE_NOW);
+    if (cases.fx!=="missing") await db.exchangeRate.create({data:{
+      base:"USD",quote:"AED",rate:3.70,source:"Synthetic explicit business conversion",
+      fetchedAt:new Date(fixture.FIXTURE_NOW.getTime()-((cases.fx==="stale"?49:1)*3600000))
+    }});
     const buyer="buyer@basket.test";
     await db.contact.create({data:{email:buyer,kind:"CUSTOMER"}});
     const owner=await db.user.create({data:{name:"Fixture owner",email:"owner@basket.test",passwordHash:"unused",role:"OWNER"}});
@@ -60,11 +70,11 @@ it("awards the timely two-line exact supplier from real replies after comparing 
     expect(getRecordedTransportMessages().filter(r=>r.kind==="RFQ_INITIAL")).toHaveLength(3);
     for(const [i,supplier] of suppliers.entries()){
       const thread=threads.find(t=>t.supplierId===supplier.id)!;
-      const express=i===0?"Standard delivery: Friday (4 days). Express delivery: Tuesday, +AED 100 per shipment.":"";
+      const express=i===0?"Standard delivery: Friday (4 days). Express delivery: Tuesday, +"+(cases.fee?cases.fee+" ":"")+"100 per shipment.":"";
       const body=[
         "Currency: AED. All prices are delivered to Jebel Ali. Offer validity: 2026-12-31.",express,
-        fixture.lineBlock({lineNo:1,price:[6,14,1][i],leadText:i===0?"4 days":"2 days",material:i===2?"SS304":null}),
-        fixture.lineBlock({lineNo:2,price:[6,14,1][i],leadText:i===0?"4 days":"2 days",availability:i===2?9:100}),
+        fixture.lineBlock({lineNo:1,price:[6,cases.regular,1][i],leadText:i===0?"4 days":"2 days",material:i===2?"SS304":null}),
+        fixture.lineBlock({lineNo:2,price:[6,cases.regular,1][i],leadText:i===0?"4 days":"2 days",availability:i===2?9:100}),
       ].join("\n");
       const reply=await ingestSupplierReply({provider:"GMAIL",externalMessageId:"basket-reply-"+i+"@vendor.test",from:supplier.email!,
         subject:"Re: RFQ [ARGUS-RFQ:"+thread.correlationToken+"]",body,receivedAt:fixture.FIXTURE_NOW});
@@ -73,14 +83,23 @@ it("awards the timely two-line exact supplier from real replies after comparing 
     await runUnattendedForEnquiry(enquiryId);
     const versions=await db.sourcingOfferVersion.findMany({where:{enquiryId},orderBy:{createdAt:"asc"}});
     expect(versions.filter(v=>v.supplierId===suppliers[0].id).map(v=>[v.eligible,v.quantityAvailable,Number(v.expressSurchargePerShipment)])).toEqual([[true,100,100],[true,100,100]]);
+    for(const version of versions.filter(v=>v.supplierId===suppliers[0].id)){
+      expect(version.sourceReplyId).toBeTruthy();
+      expect(JSON.parse(version.evidenceJson).expressFee).toMatchObject({currency:cases.fee||null,amount:100,lead:1,
+        statement:expect.stringContaining("100 per shipment"),sourceRef:expect.stringContaining("express shipment terms")});
+    }
     expect(versions.filter(v=>v.supplierId===suppliers[2].id).some(v=>v.matchStatus!=="EXACT")).toBe(true);
     expect(versions.filter(v=>v.supplierId===suppliers[2].id).some(v=>v.quantityAvailable===9)).toBe(true);
     const plan=await db.sourcingAllocationPlan.findFirstOrThrow({where:{enquiryId},orderBy:{version:"desc"},include:{lines:true}});
     expect(plan.status).toBe("RELEASED");
-    expect(Number(plan.standardTotal)).toBe(220);
-    expect(plan.lines.map(r=>[r.supplierId,r.purchaseQty,r.option,r.status])).toEqual([[suppliers[0].id,10,"EXPRESS","AWARDED"],[suppliers[0].id,10,"EXPRESS","AWARDED"]]);
+    expect(Number(plan.standardTotal)).toBe(cases.total);
+    const awarded=suppliers[cases.award].id;
+    const option=cases.award===0?"EXPRESS":"STANDARD";
+    expect(plan.lines.map(r=>[r.supplierId,r.purchaseQty,r.option,r.status])).toEqual([[awarded,10,option,"AWARDED"],[awarded,10,option,"AWARDED"]]);
+    const frozenRates=Object.values(JSON.parse(plan.solverJson).expressPrices) as Array<{conversion?:{id:string;rate:number}}>
+    expect(frozenRates.every(row=>cases.fx==="current"?row.conversion?.rate===3.7&&!(!row.conversion.id):row.conversion==null)).toBe(true);
     const groups=JSON.parse(plan.suppliersJson);
-    expect(groups).toMatchObject([{supplierId:suppliers[0].id,expressSurchargeMinor:10000,subtotalMinor:12000,totalMinor:22000}]);
+    expect(groups).toMatchObject([{supplierId:awarded,expressSurchargeMinor:cases.charge,subtotalMinor:cases.total*100-cases.charge,totalMinor:cases.total*100}]);
     expect(await db.customerQuotation.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);
     expect(getRecordedTransportMessages().every(m=>m.simulated&&m.kind==="RFQ_INITIAL")).toBe(true);
     expect(calls).toEqual([]);

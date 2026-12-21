@@ -816,6 +816,7 @@ export async function ingestUnattendedSupplierReply(
           externalMessageId: input.externalMessageId,
           receivedAt: receivedAt.toISOString(),
           matchReason: match.reason,
+          expressFee: row?.expressFee ?? null,
           ...(proposalOnly?{commercialScope:"REFERENCE_ONLY"}:{}),
           ...(quantityIssue?{nativeQuantityOption:true,quantityIssue}:{}),
           declaredLineCount: parsed.declaredLineCount,

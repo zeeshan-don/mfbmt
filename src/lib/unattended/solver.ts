@@ -29,7 +29,9 @@ export type SolverOffer = {
   priceBasis: string;
   leadTimeDays?: number | null;
   expressLeadTimeDays?: number | null;
+  /** Per-shipment express surcharge in the policy currency, only after evidenced conversion. */
   expressSurchargeMinor?: number | null;
+  expressFeeReason?: string | null;
   /** Per-shipment freight for EX_WORKS offers, in minor units of the offer currency. */
   freightPerShipmentMinor?: number | null;
   validityDate?: Date | null;
@@ -235,7 +237,8 @@ function prepareOffer(
       };
     }
   }
-  return { excluded: "Cannot meet the required delivery date." };
+  return { excluded: expressLead != null && expressLead >= 0 && deadline && addDays(now, expressLead)<=deadline && offer.expressFeeReason
+    ? offer.expressFeeReason : "Cannot meet the required delivery date." };
 }
 
 type SupplierGroupTotals = {

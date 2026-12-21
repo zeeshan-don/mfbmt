@@ -820,6 +820,7 @@ async function createBatchOfferVersion(args: {
         attachmentNames: (args.input.attachments ?? []).map((file) => file.filename),
         receivedAt: args.receivedAt.toISOString(),
         matchReason: match.reason,
+        expressFee: row?.expressFee ?? null,
         notes: row?.notes ?? null,
       }),
       receivedAt: args.receivedAt,
