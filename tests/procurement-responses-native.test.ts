@@ -14,13 +14,14 @@ import { runNextJob } from "../src/lib/workflow/process";
 const expected=[["SS BOLT 16X70",30],["SS SELF LOCKING NUT M16",50],["MS TAPPING BOLT FULL THREAD M20X40",50],["MS NUT&BOLT 20X70",80],["MS NUT&BOLT 16X60",50],["MS NUT&BOLT 12X50",50],["MS NUT&BOLT 18X80",12]] as const;
 const seven="DEAR SIR,\n\nPLEASE QUOTE U SBETS PRICE FOR THE FOLLOWING ITEM.\n\n1.SS BOLT 16X70-30NOS\n\n2.SS SELF LOCKING NUT M16-50NOS\n\n3.MS TAPPING BOLT FULL THREAD M20X40-50NOS\n\n4.MS NUT&BOLT 20X70-80NOS\n\n5.MS NUT&BOLT 16X60-50NOS\n\n6.MS NUT&BOLT 12X50-50NOS\n\n7.MS NUT&BOLT 18X80-12NOS";
 afterEach(()=>{vi.unstubAllEnvs();vi.unstubAllGlobals()});
-it.each(["body","first-image","body-demand","image-demand","body-zero","body-full","body-partial","body-stale","body-bound","body-rfq","body-rfq-partial","body-rfq-reply","body-rfq-revision"] as const)("reaches a real scoped Responses tool from the Sales mailbox worker: %s",async(kind)=>{
+it.each(["body","first-image","body-demand","image-demand","body-zero","body-full","body-partial","body-stale","body-bound","body-rfq","body-rfq-partial","body-rfq-reply","body-rfq-revision","body-rfq-cost","body-rfq-restore","body-rfq-omit"] as const)("reaches a real scoped Responses tool from the Sales mailbox worker: %s",async(kind)=>{
  expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");
  const org=await rawDb.organization.create({data:{slug:"responses-"+randomUUID(),name:"Local agent fixture"}});
  const sales="sales@responses-fixture.test",proc="proc@responses-fixture.test",from="new@buyer-fixture.test";
  const detailedBody=kind.startsWith("body-");
  const sourcing=kind.startsWith("body-rfq");
- const hasReply=kind==="body-rfq-reply"||kind==="body-rfq-revision";
+ const restore=kind==="body-rfq-restore", quoteCheck=kind==="body-rfq-cost"||restore, omit=kind==="body-rfq-omit";
+ const hasReply=kind==="body-rfq-reply"||kind==="body-rfq-revision"||quoteCheck||omit;let firstRead:any, savedIds:string[]=[];
  const revise=kind==="body-rfq-revision";let serial=1;
  let nextReply:{to:string;subject:string;body:string;at:number;ref:string}|null=null;
  const prices=["2.00","1.00","1.50","2.00","1.00","0.50","2.00"];
@@ -48,7 +49,10 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
     output=fc("save_extracted_demand",{sourceId:observation.data.attachments[0].id,sourceVersion:observation.data.sourceVersion,rows});
    } else if((detailedBody||kind==="image-demand")&&n===3&&observation.ok)output=fc("get_inventory_coverage",{lineIds:observation.recordIds});
    if(hasReply&&(n===8||(revise&&n===12)))output=fc("read_supplier_reply",{});
-   if(hasReply&&(n===9||(revise&&n===13))&&observation?.ok)output=fc("record_supplier_offers",{sourceVersion:observation.data.sourceVersion,rows:expected.map(([description,quantity],i)=>({lineId:observation.data.lines.find((x:{lineNo:number})=>x.lineNo===i+1).id,description,quantityText:String(quantity),unitText:"NOS",priceText:revise&&serial===1&&i===0?"2.20":prices[i],currency:"AED",sourceLine:i+2}))});
+   if(hasReply&&(n===9||(revise&&n===13)||(omit&&n===10))){if(n!==10)firstRead=observation?.data;else expect(observation?.data?.unprocessedSourceLines).toEqual([3,4,5,6,7,8]);if(firstRead)output=fc("record_supplier_offers",{sourceVersion:firstRead.sourceVersion,rows:expected.flatMap(([description,quantity],i)=>(omit&&n===9&&i>0)||(omit&&n===10&&i===0)?[]:[{lineId:firstRead.lines.find((x:{lineNo:number})=>x.lineNo===i+1).id,description,quantityText:String(quantity),unitText:"NOS",priceText:revise&&serial===1&&i===0?"2.20":prices[i],currency:"AED",sourceLine:i+2}])});}
+   if(quoteCheck&&n===10){savedIds=observation?.recordIds??[];if(restore)return Response.json({error:"fixture transient"},{status:503});}
+   if(quoteCheck&&n===(restore?11:10)){if(restore)expect(JSON.stringify(data.input)).toContain(savedIds[0]);output=fc("calculate_commercial_plan",{offerIds:savedIds});}
+   if(quoteCheck&&n===(restore?12:11))expect(observation).toMatchObject({ok:false,code:"COMMERCIAL_INPUTS_INCOMPLETE",data:{standardTotal:null,unresolvedLines:7}});
    if(revise&&n===10&&observation?.ok)output=fc("plan_and_queue_negotiation",{offerIds:observation.recordIds,request:"BEST_PRICE_AND_LEAD_TIME"});
    if(sourcing&&n===4&&observation.ok)output=fc("research_supplier_candidates",{lineIds:observation.recordIds});
    if(sourcing&&n===5&&observation.ok)output=fc("rank_supplier_candidates",{lineIds:observation.data.lineIds});
@@ -132,11 +136,13 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
    expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true});
    const replyJob=await db.backgroundJob.findFirst({where:{type:"PROCUREMENT_AGENT_REPLY"}});
    expect(replyJob?.status).toBe("QUEUED");expect(await db.sourcingOfferVersion.count()).toBe(0);
-   await runNextJob("qa-reply-event",{organizationId:org.id,types:["PROCUREMENT_AGENT_REPLY" as never]});
+   const firstWorker=await runNextJob("qa-reply-event",{organizationId:org.id,types:["PROCUREMENT_AGENT_REPLY"]});
+   if(restore){expect(firstWorker.outcome).toBe("retry");const queued=await db.backgroundJob.findUniqueOrThrow({where:{id:replyJob!.id}});expect(queued.status).toBe("QUEUED");expect(queued.runAfter.valueOf()).toBeGreaterThan(Date.now());await new Promise(r=>setTimeout(r,Math.max(5,queued.runAfter.getTime()-Date.now()+200)));expect((await runNextJob("qa-restored-worker",{organizationId:org.id,types:["PROCUREMENT_AGENT_REPLY"]})).outcome).toBe("completed");}
    const offers=await db.sourcingOfferVersion.findMany({orderBy:{enquiryItemId:"asc"}});
    const items=await db.enquiryItem.findMany({orderBy:{lineNo:"asc"}});
    expect(items.map(item=>{const v=offers.find(o=>o.enquiryItemId===item.id);return [Number(v?.unitPrice),v?.currency,v?.version]})).toEqual(prices.map((p,i)=>[Number(revise&&i===0?"2.20":p),"AED",1]));
    expect(offers.every(o=>!o.eligible&&o.sourceReplyId)).toBe(true);expect(getRecordedTransportMessages()).toHaveLength(revise?3:2);
+   if(quoteCheck){const plan=await db.sourcingAllocationPlan.findFirst({where:{enquiryId:rfq.enquiryId},include:{lines:true}});expect(plan?.status).toBe("CANDIDATE");expect(plan?.standardTotal).toBeNull();expect(plan?.lines.every(l=>l.status==="UNRESOLVED")).toBe(true);expect(plan?.lines).toHaveLength(7);expect(await db.customerQuotation.count()).toBe(0);}
    if(revise){
     const negotiation=getRecordedTransportMessages()[2];expect(negotiation.to).toBe(rfq.recipient);expect(negotiation.text).toMatch(/best.*unit price/i);
     expect(negotiation.text).not.toMatch(/competitor|we (?:accept|place|confirm an order)|margin/i);
@@ -148,7 +154,7 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
     expect(getRecordedTransportMessages()).toHaveLength(3);
    }
   }
-  expect(calls.length).toBe(revise?14:hasReply?10:sourcing?7:detailedBody||kind==="image-demand"?4:2);
+  expect(calls.length).toBe(revise?14:restore?12:quoteCheck||omit?11:hasReply?10:sourcing?7:detailedBody||kind==="image-demand"?4:2);
   expect(calls[0].tools.map(t=>t.name)).toContain("read_request");expect(calls[0].store).toBe(false);
   const out=calls[1].input.find(i=>i.type==="function_call_output"&&i.call_id==="call_read_1");
   const rawOut=out?.output;const result=JSON.parse(String(Array.isArray(rawOut)?rawOut.find(v=>v.type==="input_text")?.text:rawOut));expect(result).toMatchObject({ok:true,code:"CURRENT_REQUEST",data:{body:request}});
