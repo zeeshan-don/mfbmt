@@ -87,8 +87,9 @@ export async function ingestCustomerCounterofferReply(input: {
 
   const existingReview = await db.customerAcceptanceReview.findFirst({
     where: { externalMessageId: input.externalMessageId },
-    select: { id: true, quotationId: true, extractionJson: true },
+    select: { id: true, quotationId: true, extractionJson: true, quotation:{select:{enquiryId:true}} },
   });
+  if(existingReview?.quotation?.enquiryId&&await(await import("../procurement/ownership")).isResponsesOwned(existingReview.quotation.enquiryId))return {handled:false,reason:"Replay belongs to the recorded procurement owner."};
   let reviewState: { status?: string; revisedQuotationId?: string | null } = {};
   if (existingReview?.extractionJson) {
     try { reviewState = JSON.parse(existingReview.extractionJson); } catch { reviewState = {}; }
@@ -183,6 +184,8 @@ export async function ingestCustomerCounterofferReply(input: {
 
   const quotation = candidates.find((candidate) => candidate.id === correlation.quotationId);
   if (!quotation) return { handled: false, reason: "Quotation disappeared before review." };
+  // The polled native receipt must go to the single owner; never enqueue a second pricing/clarification sender.
+  if(quotation.enquiryId&&await(await import("../procurement/ownership")).isResponsesOwned(quotation.enquiryId))return {handled:false,reason:"Current buyer reply belongs to the procurement processor."};
 
   const organizationId = await requireTenantId();
   const org = await db.organization.findUnique({ where: { id: organizationId } });

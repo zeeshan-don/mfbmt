@@ -1,11 +1,15 @@
-import { inject } from "vitest";
-import { cloneTestDatabase, DEFAULT_TEST_DATABASE_URL } from "./test-database";
+import { afterAll,inject } from "vitest";
+import { cloneTestDatabase, releaseFinishedTestDatabase, DEFAULT_TEST_DATABASE_URL } from "./test-database";
 
 const isolatedDatabase = process.env.SKIP_TEST_DB === "1"
   ? null
   : await cloneTestDatabase(inject("testDatabaseFixture"));
 process.env.DATABASE_URL = isolatedDatabase?.url ?? process.env.TEST_DATABASE_URL ?? DEFAULT_TEST_DATABASE_URL;
 if (isolatedDatabase) process.env.TEST_DATABASE_URL = isolatedDatabase.url;
+if(isolatedDatabase&&process.env.ARGUS_FIXTURE_RELEASE_PER_FILE==="1"){
+ const fixture=inject("testDatabaseFixture"),ownUrl=isolatedDatabase.url;
+ afterAll(()=>releaseFinishedTestDatabase(fixture,ownUrl),120000);
+}
 (process.env as Record<string, string>).NODE_ENV = "test";
 process.env.AUTH_SECRET = "test-secret-value-not-for-production";
 process.env.CREDENTIAL_ENCRYPTION_KEY = "test-encryption-key-not-for-production";

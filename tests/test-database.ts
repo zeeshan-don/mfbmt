@@ -60,6 +60,11 @@ export async function cloneTestDatabase(fixture: TestDatabaseFixture) {
   return { url: testDatabaseUrl(fixture.adminUrl, name), storageRoot: "./storage-test/" + name };
 }
 
+/** For a long single-worker release run, dispose just the completed file's local database instead of retaining hundreds until global teardown. */
+export async function releaseFinishedTestDatabase(fixture:TestDatabaseFixture,source:string){
+ const u=validateTestDatabaseUrl(source),name=u.pathname.slice(1);if(!/^argus_vt_[0-9a-f]{12}_test_$/.test(fixture.prefix)||!name.startsWith(fixture.prefix)||name===fixture.templateName||source!==testDatabaseUrl(fixture.adminUrl,name)||process.env.ARGUS_TRANSPORT!=="recording"||!process.env.NODE_OPTIONS?.includes("integration-net-fence"))throw Error("Expected this completed file's isolated local recording database");
+ const quoted=quoteTestName(name);const c=new PrismaClient({datasources:{db:{url:fixture.adminUrl}}});try{await c.$executeRawUnsafe("DROP DATABASE IF EXISTS "+quoted+" WITH (FORCE)");}finally{await c.$disconnect();}
+}
 export async function destroyTestFixture(fixture: TestDatabaseFixture) {
   const admin = new PrismaClient({ datasources: { db: { url: fixture.adminUrl } } });
   try {

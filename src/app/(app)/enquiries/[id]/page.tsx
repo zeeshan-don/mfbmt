@@ -111,6 +111,7 @@ import type { RowSourceEvidence } from "@/lib/ai/rowEvidence";
 
 import type { ExtractionResult } from "@/lib/validation/extraction";
 
+import {readProcurementProgress} from "@/lib/procurement/ownerProgress";
 import { recentProgressForEnquiry } from "@/lib/workflow/progress";
 import { priceReplyReviewKey } from "@/lib/pricing/customerPriceReply";
 import { replyWithApprovedPrice, replyWithApprovedPriceEmail } from "@/app/actions/priceReplies";
@@ -390,6 +391,7 @@ export default async function EnquiryDetailPage({
   const progress = activityTab ? await recentProgressForEnquiry(user.organizationId, enquiry.id, 6) : [];
 
   const ownerOverview = overviewTab && user.role === "OWNER";
+  const procurementProgress=ownerOverview?await readProcurementProgress(user.organizationId,enquiry.id):null;
   const [discoveryRows, latestPlan, latestQuote, evidence, supplierSends, latestJob, supplierRecovery, optionsUsage] = await Promise.all([
     overviewTab || suppliersTab ? db.sourcingDiscoveryLine.findMany({ where: { organizationId: user.organizationId, enquiryId: enquiry.id, enquiryItemId: { in: enquiry.items.map((item) => item.id) } }, select: { enquiryItemId: true, status: true, updatedAt: true, resultJson: true } }) : [],
     db.sourcingAllocationPlan.findFirst({ where: { enquiryId: enquiry.id }, orderBy: { version: "desc" } }),
@@ -612,6 +614,7 @@ export default async function EnquiryDetailPage({
       {flags.bulk || flags.profile ? <Notice tone="ok">Product changes applied.</Notice> : null}
       {overviewTab ? (
         <section aria-labelledby="overview-title" className="space-y-3">
+          {procurementProgress?<section aria-label="Automated procurement status" className="rounded-lg border p-3 text-sm"><p className="font-medium">{procurementProgress.stage}</p><p>{procurementProgress.next}{procurementProgress.due?<span> Scheduled: <time dateTime={procurementProgress.due}>{new Date(procurementProgress.due).toUTCString()}</time>.</span>:null}</p><details className="mt-1"><summary>View line coverage and RFQ receipts</summary><p>{procurementProgress.activeLines} stored line(s); {procurementProgress.pendingSourceLines} source row(s) outstanding; {procurementProgress.uncheckedRows} awaiting inventory; {procurementProgress.unconfirmedStock} with unconfirmed stock.</p><p>{procurementProgress.sent} RFQ dispatch receipt(s). A dispatch receipt does not establish an offer or inbox delivery.</p>{procurementProgress.receiptIds.map(r=><div key={r} className="break-all font-mono text-xs">{r.startsWith("rec-")?"Recording: ":"Provider: "}{r}</div>)}</details></section>:null}
           <EnquiryWorkspaceOverview
             enquiryId={enquiry.id}
             nextStep={nextStep}
