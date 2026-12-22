@@ -1,0 +1,60 @@
+import {createHash} from "node:crypto";
+import {Resolver} from "node:dns/promises";
+import {simpleParser} from "mailparser";
+import {dkimVerify} from "mailauth";
+import {z} from "zod";
+import {readOfficeOptionTable} from "../unattended/sourceOptionsOfficeTable";
+import {sellerQuote,bodySha} from "./firmEvidenceWire";
+import {parseJson} from "../json";
+const sha=(v:Buffer)=>createHash("sha256").update(v).digest("hex");
+const pin=z.object({supplierId:z.string().min(1),address:z.string().email(),domain:z.string().regex(/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/),from:z.string().datetime(),until:z.string().datetime()}).strict();
+export function ordinaryContact(policy:unknown,supplierId:string,address:string,at:Date,now=new Date()){
+ const p=z.object({enabled:z.literal(true),processor:z.literal("OPENAI_RESPONSES"),allowFirmCommercialEvidence:z.literal(true),allowCommercialData:z.literal(true),allowProcurementText:z.literal(true),ordinaryOfferContacts:z.array(pin).max(128)}).safeParse(policy);if(!p.success)return null;
+ const found=p.data.ordinaryOfferContacts.filter(x=>x.supplierId===supplierId&&x.address===address&&address.split("@")[1]===x.domain&&Date.parse(x.from)<=at.valueOf()&&Date.parse(x.until)>now.valueOf());return found.length===1?found[0]:null;
+}
+export async function fetchOriginalMime(provider:"GMAIL"|"MICROSOFT365",id:string,token:string){
+ const gmail=provider==="GMAIL",url=gmail?"https://gmail.googleapis.com/gmail/v1/users/me/messages/"+encodeURIComponent(id)+"?format=raw":"https://graph.microsoft.com/v1.0/me/messages/"+encodeURIComponent(id)+"/$value";
+ const response=await fetch(url,{headers:{authorization:"Bearer "+token},redirect:"error",cache:"no-store",signal:AbortSignal.timeout(7000)});if(!response.ok||!response.body)return null;
+ const reader=response.body.getReader(),chunks:Buffer[]=[];let length=0;
+ try{for(;;){const r=await reader.read();if(r.done)break;length+=r.value.length;if(length>720000){await reader.cancel();return null;}chunks.push(Buffer.from(r.value));}}finally{reader.releaseLock();}
+ const bytes=Buffer.concat(chunks);if(!gmail)return bytes;
+ const j=parseJson<{id?:string;raw?:string}>(bytes.toString(),{});return j.id===id&&typeof j.raw==="string"&&/^[A-Za-z0-9_-]+=*$/.test(j.raw)?Buffer.from(j.raw,"base64url"):null;
+}
+type Context={org:string;sender:string;recipient:string;subject:string;internetId:string;rfqRef:string;threadRef:string;at:Date;body:string;attachments:{filename:string;buffer:Buffer}[];domain:string};
+const norm=(s:string)=>s.replace(/\r\n/g,"\n").trim();
+export async function verifyOrdinaryMail(bytes:Buffer,c:Context,fixtureResolver?:NonNullable<Parameters<typeof dkimVerify>[1]>["resolver"]){
+ if(!bytes.length||bytes.length>512000||!c.subject.includes("[ARGUS-RFQ:"+c.threadRef+"]")||c.attachments.length>1)return null;
+ try{
+ const dns=new Resolver({timeout:1800,tries:1});const v=await dkimVerify(bytes,{strict:true,minBitLength:2048,maxSignatures:5,resolver:async(n,t)=>{
+ if(t!=="TXT"||!n.toLowerCase().endsWith("._domainkey."+c.domain))throw Error("Out of scope");
+ if(fixtureResolver){if(process.env.NODE_ENV!=="test")throw Error("Unexpected fixture");return fixtureResolver(n,t);}return dns.resolveTxt(n);
+ }});
+ const mail=await simpleParser(bytes,{skipHtmlToText:true,skipTextToHtml:true,skipImageLinks:true,maxHtmlLengthToParse:512000});
+ const heads=mail.headerLines.map(h=>h.key.toLowerCase()),must=["from","to","subject","date","message-id",...["mime-version","content-type","content-transfer-encoding","in-reply-to","references","reply-to"].filter(k=>heads.includes(k))];
+ if(must.some(k=>heads.filter(h=>h===k).length!==1)||["sender","cc","bcc","resent-from","resent-to","resent-sender"].some(k=>heads.includes(k))||mail.html||mail.from?.value.length!==1||mail.from.value[0].address?.toLowerCase()!==c.sender||Array.isArray(mail.to)||mail.to?.value.length!==1||mail.to.value[0].address?.toLowerCase()!==c.recipient||mail.replyTo&&!(mail.replyTo.value.length===1&&mail.replyTo.value[0].address?.toLowerCase()===c.sender)||mail.subject!==c.subject||mail.messageId!==c.internetId||norm(mail.text??"")!==norm(c.body)||mail.attachments.length!==c.attachments.length)return null;
+ if(!v.results.some(r=>r.status.result==="pass"&&r.signingDomain?.toLowerCase()===c.domain&&!r.status.testing&&!r.status.warnings?.length&&r.signatureTimeValid!==false&&!r.canonBodyLengthLimited&&r.canonBodyLength===r.canonBodyLengthTotal&&must.every(k=>r.signingHeaders?.keys.toLowerCase().split(/:\s*/).includes(k))))return null;
+ let pdf:string[][]|undefined;
+ if(mail.attachments.length){const f=mail.attachments[0];if(f.contentType!=="application/pdf"||f.content.length>131072||f.filename!==c.attachments[0].filename||!f.content.equals(c.attachments[0].buffer))return null;const read=await readOfficeOptionTable(f.content,"PDF");if(!read.ok)return null;pdf=read.matrix;}
+ const rawDigest=sha(bytes),claim=parseOrdinaryQuote(c,pdf,rawDigest);
+ return claim?{kind:"ORDINARY_DOMAIN_MAIL_V1" as const,domain:c.domain,rawDigest,attachmentDigest:mail.attachments.length?sha(mail.attachments[0].content):null,claim}:null;
+ }catch{return null;}
+}
+type TermsContext=Pick<Context,"org"|"sender"|"rfqRef"|"threadRef"|"at"|"body">;
+// No inference from omissions. Recognize ordinary explicit terms and a complete offer table;
+// extra clauses, alternate units, duplicates, qualified freight or unsupported layouts stay proposals.
+export function parseOrdinaryQuote(c:TermsContext,pdf:string[][]|undefined,rawDigest:string){
+ const values=new Map<string,string>(),lines=norm(c.body).split("\n").map(s=>s.trim()).filter(Boolean),table:string[][]=[];
+ for(const line of lines){if(!pdf&&/[|\t]/.test(line)){table.push(line.split(line.includes("|")?"|":"\t").map(s=>s.trim()));continue;}
+ const m=/^(quotation|quote no|revision|deliver to|payment terms|valid until|freight|duty|tax|lead time basis)\s*:\s*(.{1,140})$/i.exec(line);
+ if(!m||table.length)return null;const k=m[1].toLowerCase().replace("quote no","quotation");if(values.has(k))return null;values.set(k,m[2]);}
+ const m=pdf??table;if(m.length<2||m.length>51)return null;
+ const cols=m[0].map(s=>s.trim().toLowerCase()),names=["line","description","sku","specification","qty","unit","available qty","moq","pack size","unit price","currency","lead time (days)","deviations"];
+ if(cols.length!==names.length||names.some(n=>!cols.includes(n))||values.size!==9)return null;
+ if(!/^(?:0(?:\.0+)?%|explicitly zero)$/i.test(values.get("tax")??"")||!["freight","duty"].every(k=>/^included in unit price$/i.test(values.get(k)??""))||!/^calendar days from receipt of (?:po|purchase order)$/i.test(values.get("lead time basis")??""))return null;
+ const until=values.get("valid until")??"";if(!/^\d{4}-\d{2}-\d{2}$/.test(until))return null;
+ const expiry=Date.parse(until+"T00:00:00Z");if(!Number.isFinite(expiry)||new Date(expiry).toISOString().slice(0,10)!==until||expiry<=Math.max(Date.now(),c.at.valueOf())||expiry-c.at.valueOf()>366*86400000)return null;
+ const iat=Math.floor(c.at.valueOf()/1000),n=(s:string)=>/^\d{1,9}$/.test(s)?Number(s):NaN;
+ const rows=m.slice(1).map(r=>{const x=(s:string)=>r[cols.indexOf(s)]??"";return r.length!==cols.length?null:{lineNo:n(x("line")),wording:x("description"),sellerSku:x("sku"),canonicalDescription:x("specification"),unit:x("unit"),quantity:n(x("qty")),available:n(x("available qty")),moq:n(x("moq")),pack:n(x("pack size")),unitPrice:x("unit price"),currency:x("currency"),leadDays:n(x("lead time (days)")),deviations:/^(none|no deviations)$/i.test(x("deviations"))?"NONE":null};});
+ if(rows.some(x=>!x)||new Set(rows.map(x=>x?.lineNo)).size!==rows.length)return null;
+ const result=sellerQuote.safeParse({iss:"provider-domain-mail",sub:c.sender,aud:"argus-procurement:"+c.org,jti:rawDigest,iat,nbf:iat,exp:expiry/1000,version:1,sellerAddress:c.sender,rfqRef:c.rfqRef,threadRef:c.threadRef,quoteNumber:values.get("quotation"),revision:n(values.get("revision")??""),leadBasis:"CALENDAR_DAYS_FROM_RECEIPT_OF_PO",bodySha256:bodySha(c.body),destination:values.get("deliver to"),paymentTerms:values.get("payment terms"),freight:"INCLUDED_IN_UNIT_PRICE",duty:"INCLUDED_IN_UNIT_PRICE",tax:"EXPLICITLY_ZERO",completeDeliveredBasis:true,lines:rows});return result.success?result.data:null;
+}

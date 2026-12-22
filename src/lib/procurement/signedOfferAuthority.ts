@@ -4,11 +4,11 @@ import {requireTenantId} from "../tenant";
 import {parseEmailAddress} from "../intake/identity";
 import {procurementUnit} from "../catalog/procurementUnits";
 import {parseJson} from "../json";
-import {verifyCompanyEvidence,bodySha} from "./firmEvidenceWire";
+import {verifyCompanyEvidence,bodySha,sellerQuote,type QuoteClaim} from "./firmEvidenceWire";
 import {currentBuyerCatalogue} from "./buyerCatalogue";
 export type FirmClient=Pick<Prisma.TransactionClient,"appSetting"|"supplierEmailReply"|"sourcingMessage"|"supplierThread"|"supplierThreadLine"|"mailboxConnection"|"supplier"|"outboundMessage"|"enquiry"|"message"|"contact"|"enquiryItem"|"product"|"supplierProduct"|"inventoryStock">;
 type Keys={org:string;enquiryId:string;threadId:string;itemId:string;replyId:string;eventId:string;price:string;currency:string};
-type EventProof={proofDigest?:string;nativeId:string;connectionId:string;provider:string;replyId:string;requestId:string;complete:boolean};
+type EventProof={ordinary?:boolean;doc?:{sha256:string};proofDigest?:string;nativeId:string;connectionId:string;provider:string;replyId:string;requestId:string;complete:boolean};
 type Frozen={enquiryItemId:string;lineNo:number;description:string;quantity:number;unit:string;toSource:number;fromStock:number;supplierIds:string[]};
 type Policy={enabled?:boolean;processor?:string;allowCommercialData?:boolean;allowProcurementText?:boolean;allowFirmCommercialEvidence?:boolean;procurementMailbox?:string;receivingLocation?:string;permittedSupplierPaymentTerms?:string[]};
 type OfferRow={id:string;organizationId:string;enquiryId:string;enquiryItemId:string;threadId:string;supplierId:string;sourceReplyId:string|null;status:string;evidenceJson:string;eligible:boolean;matchStatus:string;unitPrice:unknown;currency:string|null;priceBasis:string;quantityAvailable:number|null;moq:number|null;packSize:number|null;leadTimeDays:number|null;freightPerShipment:unknown;validityDate:Date|null;paymentTerms:string|null};
@@ -31,7 +31,12 @@ export async function verifiedPartnerOffer(tx:FirmClient,k:Keys){
  if(!ev?.receivedAt||!d?.complete||!d.proofDigest||d.replyId!==replyId||ev.senderAddress?.toLowerCase()!==policy.procurementMailbox.toLowerCase())return null;
  const key="procurement.partner.reply.v1:"+eventId,seller=ev.recipient.toLowerCase(),evidence=await tx.appSetting.findFirst({where:{organizationId:org,key}});
  if(!evidence||bodySha(evidence.value)!==d.proofDigest)return null;
- const quote=verifyCompanyEvidence(evidence.value,"SUPPLIER_QUOTE",org,seller,ev.receivedAt);
+ let quote:QuoteClaim|null=null;
+ if(d.ordinary){const w=parseJson<{kind?:string;domain?:string;rawDigest?:string;attachmentDigest?:string|null;claim?:unknown}>(evidence.value,{}),q=sellerQuote.safeParse(w.claim);
+  if(w.kind!=="ORDINARY_DOMAIN_MAIL_V1"||!q.success||w.rawDigest!==q.data.jti||w.attachmentDigest!==(d.doc?.sha256??null)||q.data.aud!=="argus-procurement:"+org||q.data.exp*1000<=Date.now()||q.data.iat!==Math.floor(ev.receivedAt.valueOf()/1000))return null;
+  const t=await tx.supplierThread.findFirst({where:{organizationId:org,id:threadId,enquiryId},select:{supplierId:true}});if(!t||!w.domain||(await import("./ordinaryMail")).ordinaryContact(policy,t.supplierId,seller,ev.receivedAt)?.domain!==w.domain)return null;
+  quote=q.data;
+ }else quote=verifyCompanyEvidence(evidence.value,"SUPPLIER_QUOTE",org,seller,ev.receivedAt);
  if(!quote||quote.bodySha256!==bodySha(ev.body)||quote.sellerAddress.toLowerCase()!==seller||!policy.permittedSupplierPaymentTerms?.includes(quote.paymentTerms))return null;
  const [box,thread,source,request,enq,item,buyerMail]=await Promise.all([
   tx.mailboxConnection.findFirst({where:{id:d.connectionId,organizationId:org,status:"CONNECTED",role:"PROCUREMENT",provider:d.provider,address:{equals:policy.procurementMailbox,mode:"insensitive"}}}),

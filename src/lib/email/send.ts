@@ -48,6 +48,7 @@ function buildMime(input: {
   inReplyTo?: string;
   references?: string;
   mailboxCheckId?: string;
+  internetId?:string;
 }): string {
   const boundary = `mfbmt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   const headers = [
@@ -57,6 +58,7 @@ function buildMime(input: {
     "MIME-Version: 1.0",
     "X-Argus-Outbound: true",
   ];
+  if(input.internetId)headers.push("Message-ID: "+input.internetId);
   if (input.mailboxCheckId) headers.push(MAILBOX_CHECK_HEADER + ": " + input.mailboxCheckId);
   if (input.inReplyTo) headers.push(`In-Reply-To: ${encodeHeader(input.inReplyTo)}`);
   if (input.references) headers.push(`References: ${encodeHeader(input.references)}`);
@@ -131,6 +133,7 @@ export async function sendEmail(input: {
   mailboxRole?: MailboxRole | null;
   /** Split sender observed by the caller; this send must not change or drop it. */
   expectedSplitSender?: string;
+  controlledSupplierOperation?:string;
   mailboxCheckId?: string;
   expectedMailboxCheckProvider?: "gmail" | "microsoft365";
 }): Promise<SendEmailResult> {
@@ -255,7 +258,7 @@ export async function sendEmail(input: {
     const token = splitToken ?? await getAccessToken("microsoft");
     if (!token) return { ok: false, error: "Microsoft 365 needs to be reconnected in Settings." };
 
-    if (input.mailboxCheckId) {
+    if (input.mailboxCheckId||input.controlledSupplierOperation) {
       try {
         const response = await fetch("https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName", {
           headers: { Authorization: "Bearer " + token }, cache: "no-store", redirect: "error",
@@ -275,7 +278,10 @@ export async function sendEmail(input: {
     // "Maximum number of headers in one message should be less than or equal
     // to 5". MIME carries In-Reply-To/References (and any other headers)
     // inside the message body and is not subject to that cap.
+    const started=Date.now(),controlled=input.controlledSupplierOperation,mid=controlled?(await import("./ownedSentItem")).outboundInternetId(controlled,fromAddress,input.to,input.subject,input.text):null;
+    if(controlled&&(!mid||!input.expectedSplitSender||input.mailboxRole!=="PROCUREMENT"))return {ok:false,error:"Controlled Procurement operation was not pinned."};
     const mime = buildMime({
+      ...(mid?{internetId:mid}:{}),
       from: fromAddress,
       to: input.to,
       subject: input.subject,
@@ -323,6 +329,7 @@ export async function sendEmail(input: {
           : {}),
       };
     }
+    if(mid){const ids=await (await import("./ownedSentItem")).confirmOwnedSentItem(token,mid,fromAddress,input.to,input.subject,input.text,started);return ids?{ok:true,providerIds:ids}:{ok:false,uncertain:true,error:"Outlook accepted the request but the exact Sent Item has not been observed. Do not resend automatically."};}
     return { ok: true };
   } catch (error) {
     return {

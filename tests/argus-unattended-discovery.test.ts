@@ -1,3 +1,7 @@
+import {setPublicPageFetcherForTests} from "../src/lib/sourcing/pages";
+import {linkedPublicCatalogues} from "../src/lib/procurement/hostedLeadBridge";
+import {createHash} from "node:crypto";
+import {freezeOutreachPlan,dispatchPendingForEnquiry} from "../src/lib/unattended/planning";
 import { enqueueJob } from "../src/lib/workflow/jobs";
 import { runNextJob } from "../src/lib/workflow/process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -141,6 +145,16 @@ afterEach(async () => {
 });
 
 describe("Argus unattended fresh supplier discovery", () => {
+ it("verifies hosted search citations on the supplier's original pages and records only eligible grouped outreach",async()=>{
+  const org=await makeTenant("hosted"),origin="https://gulfvalves.test",url=origin+"/gate-valve",bad="https://badvalves.test/gate-valve";setSourcingClock(new Date(Date.now()+1500));availableSpy.mockReturnValue(false);
+  const fetches:string[]=[];setPublicPageFetcherForTests(async href=>{fetches.push(href);const u=new URL(href),email=u.hostname==="gulfvalves.test"?"sales@gulfvalves.test":"no-reply@badvalves.test";const text=u.pathname==="/gate-valve"?"We manufacture and supply "+ITEM_DESCRIPTION+". Request a quote.":"Sales: "+email;
+   return {ok:true,status:"OK",finalUrl:href,text,html:"<p>"+text+"</p>"+(u.pathname==="/gate-valve"?'<a href="/contact">Contact sales</a>':'<a href="mailto:'+email+'">'+email+'</a>'),links:u.pathname==="/gate-valve"?[u.origin+"/contact"]:[]};});
+  try{await runWithTenant({organizationId:org,source:"test"},async()=>{await seedPolicy({allowFreshSearch:true});const {enquiry,item}=await seedEnquiry();const version="c".repeat(64),key="procurement.web.v1:"+"b".repeat(64),digest=createHash("sha256").update(JSON.stringify([enquiry.id,version,item.id])).digest("hex"),usage=await db.aiUsage.create({data:{organizationId:org,enquiryId:enquiry.id,jobType:"procurement.web.responses",model:"fixture",provider:"openai",success:true}});
+   await db.appSetting.createMany({data:[{organizationId:org,key:"procurement.web.line.v1:"+digest,value:JSON.stringify({key})},{organizationId:org,key,value:JSON.stringify({status:"OBSERVED",enquiryId:enquiry.id,sourceVersion:version,lineIds:[item.id],usage:usage.id,sources:[url,bad].map(url=>({url,domain:new URL(url).hostname,retrievedAt:new Date().toISOString()}))})}]});
+   const links=await linkedPublicCatalogues(db,org,enquiry.id,version,item.id);expect(links).toEqual([url,bad]);expect(await linkedPublicCatalogues(db,org,enquiry.id,"wrong",item.id)).toEqual([]);await discoverEnquiryLines(enquiry.id,{lineIds:[item.id],hostedListings:new Map([[item.id,links]])});
+   const plan=await buildPlanPayload(enquiry.id);expect(fetches).toContain(origin+"/contact");expect(plan.suppliers.map(s=>s.supplierEmail)).toEqual(["sales@gulfvalves.test"]);expect(searchSpy).not.toHaveBeenCalled();await freezeOutreachPlan(enquiry.id);await dispatchPendingForEnquiry(enquiry.id);const sends=await db.sourcingMessage.findMany({where:{enquiryId:enquiry.id,kind:"RFQ_INITIAL"}});expect(sends).toHaveLength(1);expect(sends[0]).toMatchObject({recipient:"sales@gulfvalves.test",status:"SENT"});expect(await db.supplierOffer.count()).toBe(0);});
+  }finally{setPublicPageFetcherForTests(null);}
+ });
 it("renews exact expired web proof append-only, rejects stale pages and requires proof for a changed email", async () => {
     const orgId = await makeTenant("web-proof-freshness");
     await runWithTenant({ organizationId: orgId, source: "test" }, async () => {

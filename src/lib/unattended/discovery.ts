@@ -329,6 +329,7 @@ function searchCacheCandidates(payloadJson: string): Array<{
 }
 
 async function discoverForLine(input: {
+  hostedListings?:readonly string[];
   enquiry: { id: string; publicRef: string; rawText: string; currency: string | null; deliveryLocation: string | null; deliveryDate: Date | null;
     responseDeadline: Date | null; extractedJson?: string | null };
   item: {
@@ -708,13 +709,13 @@ async function discoverForLine(input: {
   if(!ordinaryNoContact||ordinaryNoContact.scope!==ordinaryScope||new Date(ordinaryNoContact.checkedAt)>now)ordinaryNoContact=null;
   const { webSearchAdapter } = await import("../sourcing/adapters/web");
   const freshAllowed =
-    !ordinaryNoContact &&
+    (!ordinaryNoContact || !!input.hostedListings?.length) &&
     policy.outreachEnabled === true &&
     policy.pausedAt == null &&
     freshConfig.allowFreshSearch !== false &&
     bySupplier.size < competitionTarget &&
     ![...bySupplier.values()].some(candidate => candidate.sources.includes("SEARCH")) &&
-    (!catalogue || catalogue.makers.length > 0) && webSearchAdapter.available();
+    (!catalogue || catalogue.makers.length > 0) && (!!input.hostedListings?.length || webSearchAdapter.available());
 
   if (freshAllowed) {
     try {
@@ -1055,10 +1056,10 @@ async function discoverForLine(input: {
       });
       const reserveLast = maxSearchQueries >= 2 && queries.length >= 2 && !alreadyGoverned;
       const baselineQueries = reserveLast ? queries.slice(0, -1) : queries;
-      const baseline = await webSearchAdapter.search(baselineQueries, context);
+      const baseline = input.hostedListings?.length ? await (await import("../procurement/hostedLeadBridge")).inspectHostedListings(input.hostedListings,context) : await webSearchAdapter.search(baselineQueries, context);
       const evidenceStart = evidenceOut.length;
       await qualifySearchResult(baseline);
-      if (reserveLast && bySupplier.size < competitionTarget &&
+      if (!input.hostedListings?.length && reserveLast && bySupplier.size < competitionTarget &&
           !baseline.budgetStopped && (baseline.status === "OK" || baseline.status === "PARTIAL")) {
         const reason = classifyGovernorNeed(baseline.candidates.length, evidenceOut.slice(evidenceStart));
         let plan: GovernorPlan | null = reason ? await planGovernorRecovery({ item: { ...item, size: primarySize, secondarySize }, country, reason, enquiryId: input.enquiry.id, runBudget: input.governorBudget }) : null;
@@ -1157,7 +1158,7 @@ async function discoverForLine(input: {
   return { qualified, evidence: evidenceOut, ordinaryNoContact: qualified.length?null:ordinaryNoContact };
 }
 
-export async function discoverEnquiryLines(enquiryId: string, options: { maxItemsOverride?: number; lineIds?: readonly string[] } = {}): Promise<{
+export async function discoverEnquiryLines(enquiryId: string, options: { maxItemsOverride?: number; lineIds?: readonly string[]; hostedListings?:ReadonlyMap<string,readonly string[]> } = {}): Promise<{
   lines: DiscoveredLine[];
   capBound: boolean;
   unprocessed: Array<{ enquiryItemId: string; lineNo: number; reason: string }>;
@@ -1395,6 +1396,7 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       db.sourcingDiscoveryLine.findFirst({where:{organizationId:enquiry.organizationId,enquiryId,enquiryItemId:item.id},select:{resultJson:true}}),
     ]);
     const discovered = await discoverForLine({
+      hostedListings: options.hostedListings?.get(item.id),
       enquiry: {
         id: enquiry.id,
         publicRef: enquiry.publicRef,

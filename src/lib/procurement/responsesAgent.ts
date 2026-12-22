@@ -22,7 +22,7 @@ import {configuredWire,responsesTurn,AgentWireError,procurementToolSpec,intakeTo
 const POLICY="procurement.agent.v1",promptVersion="procurement.v1.read";
 type Policy={enabled?:boolean;processor?:string;allowSalesText?:boolean;allowSalesImages?:boolean;allowSalesDocuments?:boolean;stockRecheckSeconds?:number;allowWhatsAppText?:boolean;allowWhatsAppImages?:boolean;whatsAppNumberId?:string;allowPublicResearch?:boolean;allowNonbindingRfq?:boolean;allowCommercialData?:boolean;stockQuotationTerms?:unknown;mailbox?:string};
 type Job={enquiryId:string;jobId:string;workerId:string;attempt:number};
-type State={version:1;engine:"RESPONSES";sourceVersion:string;phase:string;calls:number;read:boolean;demand?:boolean;stock?:boolean;remainingInputs?:number;uncheckedRows?:number;unknownStockCount?:number;probe?:Probe;probeRounds?:number;retryTools?:string;researched?:boolean;ranked?:string;rfq?:boolean;pricedStock?:string;pendingStockDraft?:string;boundStockDraft?:string;lastCode:string|null;nextAt?:string;lastResponseId?:string;model?:string};
+type State={version:1;engine:"RESPONSES";sourceVersion:string;phase:string;calls:number;read:boolean;demand?:boolean;stock?:boolean;remainingInputs?:number;uncheckedRows?:number;unknownStockCount?:number;probe?:Probe;probeRounds?:number;retryTools?:string;researched?:boolean;ranked?:string;rfq?:boolean;rfqReceipt?:string;pricedStock?:string;pendingStockDraft?:string;boundStockDraft?:string;lastCode:string|null;nextAt?:string;lastResponseId?:string;model?:string};
 type Tx=Prisma.TransactionClient;
 const h=(s:string)=>createHash("sha256").update(s).digest("hex");
 const key=(id:string)=>"procurement.agent.run.v1:"+id;
@@ -157,7 +157,7 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
      envelope=supplierResult;if(envelope.retryable)s.retryTools=envelope.code;else if(call.name==="research_public_supplier_leads"||envelope.ok)delete s.retryTools;
      if(envelope.ok&&call.name==="research_supplier_candidates")s.researched=true;
      if(envelope.ok&&call.name==="rank_supplier_candidates")s.ranked=(envelope.data as {planDigest:string}).planDigest;
-     if(envelope.ok&&call.name==="prepare_and_queue_rfq")s.rfq=true;
+     if(envelope.ok&&call.name==="prepare_and_queue_rfq"){s.rfq=true;s.rfqReceipt=envelope.code;}
     }
     if(envelope.ok&&["read_request","save_extracted_demand","get_inventory_coverage"].includes(call.name)){
      const cursor=await sourceWorklist(tx,org,j.enquiryId,src.data,src.data.allowImageProcessing?raster:null,src.data.allowDocumentProcessing?office:null);
@@ -172,7 +172,7 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
     out.push({type:"function_call_output",call_id:call.call_id,output});
    }
    await append(tx,org,j,s,"model-result:"+pre.n,"MODEL_RESULT",{ordinal:pre.n,responseId:reply.id,model:cfg.model,inputTokens:usage?.input_tokens??null,outputTokens:usage?.output_tokens??null,issue:reply.issue});
-   if(!reply.issue&&!out.length){s.phase=s.boundStockDraft?"AWAITING_QUOTATION_APPROVAL":s.rfq?"WAITING_SUPPLIER":s.stock?"INVENTORY_OBSERVED":s.demand?"INVENTORY_PENDING":s.read?"READ_AWAITING_EXTRACTION":"EXCEPTION";s.lastCode=s.boundStockDraft?"CUSTOMER_DRAFT_BOUND_FOR_OWNER":s.rfq?"RFQ_RECORDED_WAITING_REPLY":s.stock?"INVENTORY_OBSERVED":s.demand?"INVENTORY_NOT_YET_CHECKED":s.read?"DEMAND_NOT_YET_PERSISTED":"NO_VALID_TOOL_ACTION";if(s.remainingInputs||s.uncheckedRows){s.phase="PARTIAL_WORKLIST";s.lastCode="SOURCE_OR_INVENTORY_ROWS_OUTSTANDING";}}
+   if(!reply.issue&&!out.length){s.phase=s.boundStockDraft?"AWAITING_QUOTATION_APPROVAL":s.rfq?"WAITING_SUPPLIER":s.stock?"INVENTORY_OBSERVED":s.demand?"INVENTORY_PENDING":s.read?"READ_AWAITING_EXTRACTION":"EXCEPTION";s.lastCode=s.boundStockDraft?"CUSTOMER_DRAFT_BOUND_FOR_OWNER":s.rfq?(s.rfqReceipt==="RFQ_ACCEPTED_BY_TRANSPORT"?"RFQ_ACCEPTED_WAITING_REPLY":"RFQ_RECORDED_WAITING_REPLY"):s.stock?"INVENTORY_OBSERVED":s.demand?"INVENTORY_NOT_YET_CHECKED":s.read?"DEMAND_NOT_YET_PERSISTED":"NO_VALID_TOOL_ACTION";if(s.remainingInputs||s.uncheckedRows){s.phase="PARTIAL_WORKLIST";s.lastCode="SOURCE_OR_INVENTORY_ROWS_OUTSTANDING";}}
    if(!out.length&&!reply.issue&&s.unknownStockCount&&!s.remainingInputs&&!s.uncheckedRows)await planStockProbe(tx,org,j,s,src.data.stockRecheckSeconds);
    await put(tx,org,j,s);return out;
   });

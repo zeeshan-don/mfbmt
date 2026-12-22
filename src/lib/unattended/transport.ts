@@ -111,6 +111,7 @@ export type TransportAttachment = {
 };
 
 export type TransportInput = {
+  responsesGrant?:{id:string;org:string;enquiryId:string;operation:string};
   to: string;
   subject: string;
   text: string;
@@ -245,6 +246,9 @@ export async function deliverThroughTransport(input: TransportInput): Promise<Pr
     from: fromAddress,
     mailboxRole: resolvedMailbox.mode === "SPLIT" && resolvedMailbox.ok ? resolvedMailbox.role : input.mailboxRole ?? null,
   };
+  if(input.responsesGrant){const g=input.responsesGrant;
+    if(isRecordingTransport()||resolvedMailbox.mode!=="SPLIT"||!resolvedMailbox.ok||resolvedMailbox.role!=="PROCUREMENT"||!input.from||g.id!==await (await import("../procurement/outreachGrant")).currentOutreachGrant((await import("../db")).db,g.org,g.enquiryId,input.kind,input.to,input.from))return {outcome:"FAILED_SAFE",error:"The pinned outreach permission or split Procurement mailbox changed."};
+  }
   if (isRecordingTransport()) return recordTransport(sendInput);
 
   const attachments: OutgoingAttachment[] = (sendInput.attachments ?? []).map((attachment) => ({
@@ -253,6 +257,7 @@ export async function deliverThroughTransport(input: TransportInput): Promise<Pr
     contentType: attachment.contentType,
   }));
   const sent = await sendEmail({
+    ...(input.responsesGrant?{controlledSupplierOperation:input.responsesGrant.operation}:{}),
     to: sendInput.to,
     subject: sendInput.subject,
     text: sendInput.text,
@@ -266,6 +271,7 @@ export async function deliverThroughTransport(input: TransportInput): Promise<Pr
       : {}),
   });
   if (sent.ok) {
+    if(input.responsesGrant&&(sent.simulated===true||!sent.providerIds?.messageId))return {outcome:"UNKNOWN",error:"Controlled delivery has no confirmed native provider ID. Do not resend automatically."};
     return {
       outcome: "SENT",
       simulated: sent.simulated === true,

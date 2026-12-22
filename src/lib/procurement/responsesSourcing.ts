@@ -5,10 +5,10 @@ import {db} from "../db";
 import {parseJson} from "../json";
 import {discoverEnquiryLines} from "../unattended/discovery";
 import {buildPlanPayload,freezeOutreachPlan,dispatchPendingForEnquiry,type PlanPayload} from "../unattended/planning";
-import {isRecordingTransport} from "../unattended/transport";
+import {currentOutreachGrant} from "./outreachGrant";
 type Tx=Prisma.TransactionClient;
 type Job={jobId:string;workerId:string;attempt:number;enquiryId:string};
-type Source={sourceId:string;sourceVersion:string;allowNonbindingRfq:boolean};
+type Source={sourceId:string;sourceVersion:string;allowNonbindingRfq:boolean;allowPublicResearch?:boolean};
 export type SourcingResult={ok:boolean;code:string;data?:unknown;evidenceRefs:string[];recordIds:string[];retryable:boolean};
 const no=(code:string,retryable=false):SourcingResult=>({ok:false,code,retryable,evidenceRefs:[],recordIds:[]});
 const good=(code:string,data:unknown,recordIds:string[],evidenceRefs:string[]):SourcingResult=>({ok:true,code,data,recordIds,evidenceRefs,retryable:false});
@@ -33,7 +33,8 @@ export async function sourcingCall(org:string,j:Job,src:Source,name:string,args:
   const selected=eligible.filter(id=>a.data.lineIds.includes(id));
   if(!selected.length)return no("NO_VERIFIED_SHORTAGE_FOR_THIS_GROUP");
   if(name==="research_supplier_candidates"){
-   const actual=await discoverEnquiryLines(j.enquiryId,{lineIds:selected});
+   const linked=new Map<string,string[]>();if(src.allowPublicResearch&&process.env.ARGUS_RESPONSES_PUBLIC_SEARCH==="1"){const {linkedPublicCatalogues}=await import("./hostedLeadBridge");for(const id of selected){const urls=await linkedPublicCatalogues(db,org,j.enquiryId,src.sourceVersion,id);if(urls.length)linked.set(id,urls);}}
+   const actual=await discoverEnquiryLines(j.enquiryId,{lineIds:selected,hostedListings:linked});
    const evidence=await db.sourcingCandidateEvidence.findMany({where:{organizationId:org,enquiryId:j.enquiryId,enquiryItemId:{in:selected},qualified:true},select:{id:true,enquiryItemId:true,supplierId:true,source:true},orderBy:{id:"asc"}});
    // Supplier IDs and receipt references suffice; never expose confidential buyer or supplier addresses to a model.
    return good("SUPPLIER_RESEARCH_RECORDED",{lineIds:selected,lines:actual.lines.map(l=>({lineId:l.enquiryItemId,action:l.action,candidates:evidence.filter(e=>e.enquiryItemId===l.enquiryItemId).slice(0,10)})),unprocessed:actual.unprocessed.map(x=>x.enquiryItemId)},evidence.map(e=>e.id),[src.sourceId]);
@@ -45,20 +46,20 @@ export async function sourcingCall(org:string,j:Job,src:Source,name:string,args:
  }
  if(name!=="prepare_and_queue_rfq")return no("TOOL_NOT_ALLOWED");
  const arg=digestArg.safeParse(args);if(!arg.success||arg.data.planDigest!==pinnedDigest)return no("RANKED_PLAN_VERSION_REQUIRED");
- // Live dispatch is deliberately unavailable until controlled mailbox verification and rollout approval.
- if(process.env.ARGUS_TRANSPORT!=="recording"||!isRecordingTransport())return no("CONTROLLED_DISPATCH_VERIFICATION_REQUIRED");
+ const grant=await currentOutreachGrant(db,org,j.enquiryId,"RFQ_INITIAL");if(!grant)return no("CONTROLLED_DISPATCH_VERIFICATION_REQUIRED");
  const verify=async(c:Tx,p:PlanPayload)=>{
   if(!await permission(c,org,j,src)||digest(p,src.sourceVersion)!==pinnedDigest||!p.suppliers.length||!p.lines.length)throw Error("AGENT_PLAN_OR_LEASE_CHANGED");
+  for(const s of p.suppliers)if(await currentOutreachGrant(c,org,j.enquiryId,"RFQ_INITIAL",s.supplierEmail)!==grant)throw Error("OUTREACH_GRANT_CHANGED");
   const current=await active(c,org,j,src);
   if(p.lines.some(l=>l.supplierIds.length>3||l.toSource<=0||!current.some(x=>x.r.id===l.enquiryItemId&&x.coverage.coverage?.toSource===l.toSource)))throw Error("AGENT_COVERAGE_CHANGED");
  };
- const frozen=await freezeOutreachPlan(j.enquiryId,null,verify);
+ const frozen=await freezeOutreachPlan(j.enquiryId,null,verify,grant);
  const threadIds=frozen.supplierThreads.map(t=>t.threadId);
  const messages=await db.sourcingMessage.findMany({where:{organizationId:org,enquiryId:j.enquiryId,threadId:{in:threadIds},batchId:null,kind:"RFQ_INITIAL"},select:{id:true}});
  if(!messages.length)return no("NO_RFQ_QUEUED");
  const exactRfqMessageIds=messages.map(m=>m.id);
  const outcome=await dispatchPendingForEnquiry(j.enquiryId,{exactRfqMessageIds});
- const rows=await db.sourcingMessage.findMany({where:{organizationId:org,enquiryId:j.enquiryId,id:{in:exactRfqMessageIds}},select:{id:true,status:true,outboundMessageId:true,providerMessageId:true}});
- const ready=rows.length===exactRfqMessageIds.length&&rows.every(r=>["SENT","SIMULATED"].includes(r.status)&&r.outboundMessageId);
- return {ok:ready,code:ready?"RFQ_RECORDED":"RFQ_DISPATCH_PENDING",data:{planId:frozen.planId,version:frozen.version,receipts:rows,outcome},recordIds:exactRfqMessageIds,evidenceRefs:[src.sourceId],retryable:false};
+ const rows=await db.sourcingMessage.findMany({where:{organizationId:org,enquiryId:j.enquiryId,id:{in:exactRfqMessageIds}},select:{id:true,status:true,outboundMessageId:true,providerMessageId:true,decisionJson:true}});
+ const ready=rows.length===exactRfqMessageIds.length&&rows.every(r=>["SENT","SIMULATED"].includes(r.status)&&r.outboundMessageId&&(grant==="recording"||parseJson<{providerSimulated?:boolean}>(r.decisionJson,{}).providerSimulated===false));
+ return {ok:ready,code:ready?(grant==="recording"?"RFQ_RECORDED":"RFQ_ACCEPTED_BY_TRANSPORT"):"RFQ_DISPATCH_PENDING",data:{planId:frozen.planId,version:frozen.version,receipts:rows.map(({decisionJson,...r})=>r),outcome},recordIds:exactRfqMessageIds,evidenceRefs:[src.sourceId],retryable:false};
 }

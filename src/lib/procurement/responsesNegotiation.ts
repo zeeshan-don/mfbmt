@@ -3,7 +3,7 @@ import {db} from "../db";
 import {parseJson} from "../json";
 import {enqueueUnattendedMessage,dispatchPendingForEnquiry} from "../unattended/planning";
 import {SUPPLIER_NEGOTIATION_TERMS} from "../unattended/commercialWording";
-import {isRecordingTransport} from "../unattended/transport";
+import {currentOutreachGrant} from "./outreachGrant";
 type Client=Pick<Prisma.TransactionClient,"sourcingOfferVersion"|"supplierThreadLine"|"sourcingMessage"|"sourcingPolicy"|"appSetting"|"organization"|"enquiry">;
 type R={org:string;enquiryId:string;threadId:string;eventId:string;offerIds:string[]};
 type Window={startHour:number;endHour:number;minIntervalMinutes:number;maximumAgeHours:number};
@@ -38,20 +38,22 @@ export async function verifiedProposalNegotiation(c:Client,r:R,now=new Date()){
  return {lineNos:details.sort((a,b)=>a-b),enq,policy,window,event};
 }
 export async function queueProposalFollowup(tx:Prisma.TransactionClient,r:R,correlationToken:string,senderAddress:string|null){
- if(process.env.ARGUS_TRANSPORT!=="recording"||!isRecordingTransport()||!senderAddress)return null;
+ if(!senderAddress)return null;
  const checked=await verifiedProposalNegotiation(tx,r);if(!checked)return null;
  const {event,policy,window,enq,lineNos}=checked;
+ const grant=await currentOutreachGrant(tx,r.org,r.enquiryId,"NEGOTIATION",event.recipient,senderAddress);if(!grant)return null;
  const previous=await tx.sourcingMessage.findMany({where:{organizationId:r.org,enquiryId:r.enquiryId,threadId:r.threadId,kind:"NEGOTIATION"},orderBy:{round:"desc"}});
  const duplicate=previous.find(v=>parseJson<{agentEventId?:string}>(v.decisionJson,{}).agentEventId===r.eventId);
  if(duplicate)return duplicate.id;
  const round=(previous[0]?.round??0)+1;
  if(round>policy.maxNegotiationRounds||previous.some(v=>Date.now()-v.createdAt.getTime()<window.minIntervalMinutes*60000))return null;
- const queued=await enqueueUnattendedMessage({enquiryId:r.enquiryId,threadId:r.threadId,round,kind:"NEGOTIATION",operationKey:"negotiation:"+r.enquiryId+":"+r.threadId+":round:"+round,recipient:event.recipient,subject:"Negotiation RFQ "+enq.publicRef+" - round "+round+" - [ARGUS-RFQ:"+correlationToken+"]",body:["Dear Supplier,","","Thank you for your quotation for RFQ "+enq.publicRef+".","Please review your quotation and confirm your best and final unit price.","","Lines under review: "+lineNos.join(", "),"",SUPPLIER_NEGOTIATION_TERMS,"","Please reply to this email and keep the reference in the subject.","","Regards,","Procurement"].join("\n"),policyVersion:policy.version,decision:{round,quotedLineNos:lineNos,basis:"supplier_review",competingLineNos:[],competingEvidence:[],targetPriceStated:false,permission:"automatic_within_policy",policyVersion:policy.version,agentEventId:r.eventId,agentOfferIds:r.offerIds}}, {client:tx,senderAddress});
+ const queued=await enqueueUnattendedMessage({enquiryId:r.enquiryId,threadId:r.threadId,round,kind:"NEGOTIATION",operationKey:"negotiation:"+r.enquiryId+":"+r.threadId+":round:"+round,recipient:event.recipient,subject:"Negotiation RFQ "+enq.publicRef+" - round "+round+" - [ARGUS-RFQ:"+correlationToken+"]",body:["Dear Supplier,","","Thank you for your quotation for RFQ "+enq.publicRef+".","Please review your quotation and confirm your best and final unit price.","","Lines under review: "+lineNos.join(", "),"",SUPPLIER_NEGOTIATION_TERMS,"","Please reply to this email and keep the reference in the subject.","","Regards,","Procurement"].join("\n"),policyVersion:policy.version,decision:{responsesOutreachGrant:grant,round,quotedLineNos:lineNos,basis:"supplier_review",competingLineNos:[],competingEvidence:[],targetPriceStated:false,permission:"automatic_within_policy",policyVersion:policy.version,agentEventId:r.eventId,agentOfferIds:r.offerIds}}, {client:tx,senderAddress});
  return queued.message?.id??null;
 }
 export const dispatchProposalFollowup=async(enquiryId:string,id:string)=>{
- if(process.env.ARGUS_TRANSPORT!=="recording"||!isRecordingTransport())return false;
+ const m=await db.sourcingMessage.findFirst({where:{id,enquiryId,kind:"NEGOTIATION"}});if(!m)return false;
+ const grant=await currentOutreachGrant(db,m.organizationId,enquiryId,m.kind,m.recipient,m.senderAddress);if(!grant||parseJson<{responsesOutreachGrant?:string}>(m.decisionJson,{}).responsesOutreachGrant!==grant)return false;
  await dispatchPendingForEnquiry(enquiryId,{exactNegotiationMessageIds:[id]});
- const receipt=await db.sourcingMessage.findFirst({where:{id,enquiryId,kind:"NEGOTIATION",status:"SENT",outboundMessageId:{not:null},providerMessageId:{not:null}},select:{id:true}});
- return !!receipt;
+ const receipt=await db.sourcingMessage.findFirst({where:{id,enquiryId,kind:"NEGOTIATION",status:"SENT",outboundMessageId:{not:null},providerMessageId:{not:null}},select:{id:true,decisionJson:true}});
+ return !!receipt&&(grant==="recording"||parseJson<{providerSimulated?:boolean}>(receipt.decisionJson,{}).providerSimulated===false);
 };

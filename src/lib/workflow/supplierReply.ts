@@ -928,7 +928,7 @@ export type SupplierReplyInput = {
   receivedAt?: Date;
   /** Message resource ID, not the Internet Message-ID header. */
   providerNativeReplyId?: string;
-  nativeConnectionId?:string;providerAuthFailed?:boolean;
+  nativeConnectionId?:string;providerAuthFailed?:boolean;loadOriginalMime?:()=>Promise<Buffer|null>;
   /** Native mailbox receipt time only; never sender date or a poll-time fallback. */
   providerReceivedAt?: Date;
   /** Native fetch or upload validation omitted an attachment; not a complete offer. */

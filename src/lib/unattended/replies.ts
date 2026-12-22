@@ -21,6 +21,7 @@ import { descriptionMatches } from "./discovery";
 import type { BatchForReply } from "./batchReplies";
 
 export type UnattendedReplyInput = {
+  loadOriginalMime?:()=>Promise<Buffer|null>;
   provider: "GMAIL" | "MICROSOFT365" | "ZOHO_MAIL";
   externalMessageId: string;
   providerThreadId?: string | null;

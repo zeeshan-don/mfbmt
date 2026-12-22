@@ -653,7 +653,7 @@ export function awaitingEligibleSuppliers(sourcingLineCount: number, unprocessed
 }
 
 type BeforeRfqFreeze=(client:Prisma.TransactionClient,payload:PlanPayload)=>Promise<void>;
-export async function freezeOutreachPlan(enquiryId: string, presentation?: RfqPresentation | null,verify?:BeforeRfqFreeze): Promise<{
+export async function freezeOutreachPlan(enquiryId: string, presentation?: RfqPresentation | null,verify?:BeforeRfqFreeze,grant?:string): Promise<{
   planId: string;
   version: number;
   createdMessages: number;
@@ -675,11 +675,11 @@ export async function freezeOutreachPlan(enquiryId: string, presentation?: RfqPr
           lineCount: thread.lines.filter((line) => line.state !== "REMOVED").length,
         })) };
     }
-    return freezeOutreachPlanLocked(client, enquiryId, senderAddress, presentation,verify);
+    return freezeOutreachPlanLocked(client, enquiryId, senderAddress, presentation,verify,grant);
   }, { maxWait: 15_000, timeout: 60_000 });
 }
 
-async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null, presentation?: RfqPresentation | null, verify?:BeforeRfqFreeze) {
+async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null, presentation?: RfqPresentation | null, verify?:BeforeRfqFreeze,grant?:string) {
   const { plan, payload } = await writeCollectionPlan(client, enquiryId);
   if(verify)await verify(client,payload);
   const now = sourcingNow();
@@ -801,6 +801,7 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
         policyVersion: policy?.version ?? null,
         planVersion: payload.version,
         planHash: plan.hash,
+        ...(grant?{responsesOutreachGrant:grant}:{}),
         rfqLineSnapshot: lineItems,
         ...(gasketRfq.length?{gasketRfq}:{}),
         simulatedClock: now.toISOString(),
@@ -1900,6 +1901,9 @@ export async function dispatchPendingForEnquiry(
       blocked += 1;
       continue;
     }
+    const heldGrant=parseJson<{responsesOutreachGrant?:string}>(message.decisionJson,{}).responsesOutreachGrant;
+    const controlled=!["CUSTOMER_QUOTE","CUSTOMER_PO","CUSTOMER_INVOICE"].includes(message.kind)&&(!!heldGrant||await (await import("../procurement/ownership")).isResponsesOwned(enquiryId));
+    if(controlled&&(!heldGrant||await (await import("../procurement/outreachGrant")).currentOutreachGrant(db,message.organizationId,enquiryId,message.kind,message.recipient,message.senderAddress)!==heldGrant)){blocked++;continue;}
     const ownerWorkflow = isOwnerApprovalWorkflow(policy);
     const isCommercialKind = ["CUSTOMER_QUOTE", "CUSTOMER_PO", "CUSTOMER_INVOICE"].includes(message.kind);
     const messagePermission: PermissionDecision =
@@ -2110,6 +2114,7 @@ export async function dispatchPendingForEnquiry(
       const mailboxRole = (message.mailboxRole as "SALES" | "PROCUREMENT" | null) ?? mailboxRoleForOutboundKind(message.kind);
       const senderAddress = message.senderAddress ?? (await mailboxSenderForRole(mailboxRole));
       outcome = await deliverThroughTransport({
+        ...(controlled&&heldGrant!=="recording"?{responsesGrant:{id:heldGrant!,org:message.organizationId,enquiryId,operation:message.id}}:{}),
         to: message.recipient,
         subject: message.subject ?? "",
         text: message.body,

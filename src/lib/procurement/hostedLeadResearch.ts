@@ -36,7 +36,7 @@ export async function researchPublicLeads(org:string,j:Job,src:Source,raw:unknow
   const selected=rows.map(r=>{const cover=parseJson<{sourceVersion?:string;coverage?:{status?:string;checkedAt?:string}}>(r.matchedStockJson,{});const at=Date.parse(cover.coverage?.checkedAt??"");return cover.sourceVersion===src.sourceVersion&&cover.coverage?.status!=="CONFIRMED_COVERED"&&["UNKNOWN","CONFIRMED_SHORT","CONFIRMED_PARTIAL"].includes(cover.coverage?.status??"")&&Date.now()-at>=0&&Date.now()-at<900000?{id:r.id,term:publicFamily(r.description)}:null;});
   if(selected.some(r=>!r||!r.term))return {code:"PUBLIC_GENERIC_CATEGORY_NOT_ESTABLISHED"};
   const terms=[...new Set(selected.map(x=>x!.term!))].sort();if(terms.length>4)return {code:"PUBLIC_RESEARCH_BATCH_TOO_BROAD"};
-  const lineIds=rows.map(r=>r.id).sort(),key="procurement.web.v1:"+digest([org,j.enquiryId,src.sourceVersion,terms]);
+  const lineIds=rows.map(r=>r.id).sort(),key="procurement.web.v1:"+digest([org,j.enquiryId,src.sourceVersion,terms,lineIds]);
   const previous=await tx.appSetting.findFirst({where:{organizationId:org,key}});const cached=parseJson<{status?:string;sources?:Citation[];attempt?:number}>(previous?.value??null,{});
   if(cached.status==="OBSERVED"&&cached.sources?.length&&cached.sources.every(s=>Number.isFinite(Date.parse(s.retrievedAt))&&Date.now()-Date.parse(s.retrievedAt)<86400000))return {code:"PUBLIC_CITATIONS_OBSERVED",sources:cached.sources,lineIds};
   if(previous&&(cached.status!=="RETRYABLE"||(cached.attempt??0)>=2))return {code:"PUBLIC_RESEARCH_PREVIOUS_ATTEMPT_HELD"};
@@ -66,7 +66,8 @@ export async function researchPublicLeads(org:string,j:Job,src:Source,raw:unknow
  const confirmed=await db.$transaction(async tx=>{const row=await tx.appSetting.findFirst({where:{organizationId:org,key}}),s=parseJson<{usage?:string;status?:string}>(row?.value??null,{});if(s.status!=="IN_FLIGHT"||s.usage!==usage)return false;
   const lease=await tx.backgroundJob.findFirst({where:{id:j.jobId,organizationId:org,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}}}),policy=await tx.sourcingPolicy.findFirst({where:{organizationId:org}});
   const p=parseJson<Policy>((await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}))?.value??null,{});if(!lease||!policy||policy.pausedAt||policy.commercialWorkflow!=="OWNER_APPROVAL"||!p.enabled||!p.allowPublicResearch||p.processor!=="OPENAI_RESPONSES"){sources=[];status="REVOKED";}
-  await tx.appSetting.update({where:{organizationId_key:{organizationId:org,key}},data:{value:JSON.stringify({status,attempt,terms,lineIds,sources,usage,responseId})}});
+  await tx.appSetting.update({where:{organizationId_key:{organizationId:org,key}},data:{value:JSON.stringify({status,attempt,terms,lineIds,sources,usage,responseId,sourceVersion:src.sourceVersion,enquiryId:j.enquiryId})}});
+  if(status==="OBSERVED")for(const id of lineIds){const k="procurement.web.line.v1:"+digest([j.enquiryId,src.sourceVersion,id]),value=JSON.stringify({key});await tx.appSetting.upsert({where:{organizationId_key:{organizationId:org,key:k}},create:{organizationId:org,key:k,value},update:{value}});}
   if(token)await tx.aiUsage.updateMany({where:{id:usage,organizationId:org},data:{inputTokens:token.input_tokens,outputTokens:token.output_tokens,estimatedCostUsd:unit+(token.input_tokens*cfg.inputRate+token.output_tokens*cfg.outputRate)/1e6,success:status==="OBSERVED"}});
   return true;});
  return confirmed&&status==="OBSERVED"?data(sources,lineIds,false):no(confirmed?"PUBLIC_RESEARCH_"+status:"PUBLIC_RESEARCH_CHANGED",status==="RETRYABLE");
