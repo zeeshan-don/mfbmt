@@ -109,5 +109,11 @@ it.skipIf(process.env.ARGUS_TEST_WHATSAPP_MEDIA!=="1")("keeps a native first-tim
   expect(after.extracted.firstContactProducts.rows.map((r:{catalogue:{available:number|null}})=>r.catalogue.available)).toEqual([null,null]);
   const panel=await runWithTenant(tenant(B),()=>activeEnquiryRows(10));
   expect(panel.find(r=>r.id===after.enquiry)).toMatchObject({itemCount:2,stageLabel:"WhatsApp products read locally"});
+  // An intake proof no longer current must not suppress a genuine operational exception.
+  await runWithTenant(tenant(B),async()=>{
+   await db.webhookEvent.updateMany({where:{provider:"WHATSAPP",externalId:requestId},data:{status:"FAILED"}});
+   expect((await getOwnerWorkQueue({limit:100})).items.map(a=>a.kind)).toContain("ENQUIRY_REVIEW");
+   await db.webhookEvent.updateMany({where:{provider:"WHATSAPP",externalId:requestId},data:{status:"QUEUED"}});
+  });
  }finally{stub.mockRestore();Object.assign(env,prior);await rawDb.$disconnect();}
 },300_000);

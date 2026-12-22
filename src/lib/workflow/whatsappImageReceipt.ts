@@ -23,7 +23,7 @@ export type WaImageReceipt={
 type Message={id:string;externalMessageId:string;toPhoneNumberId:string|null;channel:string;direction:string;
  fromAddress:string;body:string|null;bodyRetained:boolean;classification:string|null;processingStatus:string;rawMeta:string|null};
 type File={id:string;filename:string;messageId:string|null;sha256:string;sizeBytes:number;mimeType:string|null};
-type Row={id:string;channel:string;status:string;reviewReason:string|null;classification:string;contactId:string|null;extractedJson:string|null};
+type Row={id:string;channel:string;status:string;reviewReason?:string|null;classification:string;contactId:string|null;extractedJson?:string|null};
 export type WaImageProof={version:1;messageId:string;externalId:string;receivingNumber:string;providerPayloadSha:string;
  anchor:FirstContactImageAnchor; receipt:WaImageReceipt};
 export function waMediaOrigin(message:Message,file:File){
@@ -56,7 +56,7 @@ export function readWaImage(row:Row):{proof:WaImageProof;products:FirstContactPr
  const proof=raw.argusWaImageProof;
  if(!proof||proof.version!==1||proof.anchor?.contactId!==row.contactId||proof.anchor.enquiryId!==row.id||proof.anchor.messageId!==proof.messageId||
       !proof.receipt||!whatsappImageSha(proof.providerPayloadSha)||!Array.isArray(proof.anchor.files)||proof.anchor.files.length!==1)return null;
- const products=currentFirstContactProducts(row.extractedJson,proof.anchor);
+ const products=currentFirstContactProducts(row.extractedJson??null,proof.anchor);
  return products?{proof,products}:null;
 }
 export function matchesWaImage(proof:WaImageProof,message:Message,file:File){
