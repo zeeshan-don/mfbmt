@@ -42,6 +42,18 @@ it("matches explicit equivalent metric wording without assuming a missing or con
 const bundleRequest="MS NUT&BOLT 20X70";
 const bundleEquivalent="We supply mild-steel bolt designation 20 × 70, supplied with matching mild steel nut.";
 const bundleMissing=bundleEquivalent.replace("matching mild steel nut","matching nut");
+
+it("does not lend an old catalogue header to a new section",()=>{
+ const head="Our current catalogue", record="PF-20 | MS NUT&BOLT 20X70";
+ for(const heading of ["Customer enquiry received, pending supplier confirmation:","Discontinued products:","Third-party catalogue excerpt (not our product):","", "x".repeat(421)]){
+  for(const row of [record,"MS NUT&BOLT 20X70",bundleEquivalent]){
+   expect(optionSellerCapability(bundleRequest,[head,heading,row].join("\n")),heading).toBe(false);
+  }
+ }
+ expect(optionSellerCapability(bundleRequest,["Our current products do not include",record].join("\n"))).toBe(false);
+ expect(optionSellerCapability(bundleRequest,[head,"WH-11 | Flat washers | sizes vary",record].join("\n"))).toBe(true);
+ expect(optionSellerCapability(bundleRequest,[head,"Buyer requests:",head,bundleEquivalent].join("\n"))).toBe(true);
+});
 const bundleConflict=bundleEquivalent.replace("20 × 70","20 × 75");
 
 it("preserves the joint mild-steel item, dimensions as written, and explicit nut scope",()=>{

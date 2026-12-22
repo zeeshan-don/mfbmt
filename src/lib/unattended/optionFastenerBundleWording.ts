@@ -7,7 +7,7 @@ const size=/(?:m([1-9]\d{0,2})\s*[x×]\s*([1-9]\d{0,3})\s*(?:mm|millimetres?|mil
 const rule=(pattern:RegExp)=>new RegExp(pattern.source.replaceAll("@MS@",material.source).replaceAll("@SIZE@",size.source));
 const compact=rule(/^@MS@\s+(?:nut\s*(?:&|\+|and)\s*bolt|bolt\s*(?:&|\+|and)\s*nut)(?:\s+(?:set|kit|bundle))?\s+@SIZE@$/);
 const explicit=rule(/^@MS@\s+bolt(?:,\s*|\s+)(?:(?:size|designation)\s*[:=]?\s*)?@SIZE@(?:,\s*|\s+)(?:supplied\s+|sold\s+|bundled\s+)?with\s+(?:a\s+)?matching\s+@MS@\s+nut(?:\s+m([1-9]\d{0,2}))?(?:\s+as\s+a\s+set)?$/);
-const ownedCatalogue=/\bour (?:current )?(?:product catalogue|catalogue|catalog|products|range)\b/i;
+const ownedCatalogue=/(?:^|\s\|\s)our (?:current )?(?:product catalogue|catalogue|catalog|products|range)(?:\s+(?:includes?|lists?)\s+(?:the\s+)?(?:(?:trade|product)\s+)?(?:ranges?|products?|items?)(?:\s+below)?)?:?$/i;
 const reference=/\b(?:for (?:technical )?reference only|manufacturer(?:'s)? reference|not (?:sold|supplied|stocked|available)|(?:do not|does not|don't|cannot) (?:sell|supply|stock)|sold separately|sold without nuts?)\b/i;
 const sale=/^we\s+(?:supply|manufacture|distribute|sell|stock)\s+/i;
 const note=/^(?:matching nut bundles? by request|companion nut supplied as a bundle option|available as a matched (?:set|bundle))$/i;
@@ -33,22 +33,28 @@ export function compareExplicitOptionBundleWording(description:string,listing:st
  if(description.length>240||/[\r\n]/.test(description))return null;
  const buyer=parse(tidy(description));
  if(!buyer)return null;
- let catalogue=false;
+ let catalogue=false, fenced=false;
  for(const physical of listing.split(/\r?\n/)){
-  if(physical.length>420)continue;
+  if(physical.length>420){catalogue=false;fenced=true;continue;}
   let row=tidy(physical);
-  if(reference.test(row)){catalogue=false;continue;}
+  if(reference.test(row)){catalogue=false;fenced=true;continue;}
   const direct=sale.test(row);
-  if(ownedCatalogue.test(row)){catalogue=true;continue;}
-  if(!direct&&!catalogue)continue;
-  if(direct)row=row.replace(sale,"");
+  if(ownedCatalogue.test(row)){catalogue=true;fenced=false;continue;}
+  if(!direct&&!catalogue){if(row)fenced=true;continue;}
+  if(direct&&fenced)continue;
+  if(direct){catalogue=false;row=row.replace(sale,"");}
   row=row.replace(/^(?:product|description)\s*:\s*/,"");
   const cells=row.split(/\s+\|\s+/);
   if(cells.length>1){
-   if(cells.length>3||!code.test(cells[0])||(cells.length===3&&!note.test(cells[2])))continue;
+   if(cells.length>3||!code.test(cells[0])||!/[0-9]/.test(cells[0])){catalogue=false;fenced=true;continue;}
+   if(cells.length===3&&!note.test(cells[2]))continue;
    row=cells[1];
   }
   const seller=parse(row);
+  // Only contiguous catalogue records inherit their own section header.
+  // An unlabelled heading, prose or blank closes the section, even if an older
+  // seller statement was valid. A separate direct statement stands on its own.
+  if(!seller&&cells.length===1){catalogue=false;fenced=true;}
   if(seller&&seller.kind===buyer.kind&&seller.diameter===buyer.diameter&&seller.length===buyer.length)return true;
  }
  return false;
