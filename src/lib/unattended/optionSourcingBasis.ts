@@ -1,6 +1,7 @@
 import { isStockStale } from "../inventory/matching";
 import { normalizeOutreachEmail } from "./outreachShortlist";
 import { compareExplicitOptionWording } from "./optionFastenerWording";
+import { compareExplicitOptionBundleWording } from "./optionFastenerBundleWording";
 
 export type OptionsStock = { inventoryStatus:string; quantityFromStock:number; quantityToSource:number|null;
   matchedProductId:string|null; stockMatchStatus:string|null; checkedAt:Date|null; stale:boolean };
@@ -43,7 +44,7 @@ export function optionCapabilityMatches(description:string, capabilityText:strin
 export function optionSellerCapability(description:string, capabilityText:string):boolean {
  if(!description||description.length>240||!capabilityText||capabilityText.length>12000||
     !/\b(?:we (?:supply|manufacture|distribute|sell|stock)|our (?:current )?(?:products|catalogue|catalog|range)|add to (?:cart|basket)|(?:request|get) (?:a )?quote)\b/i.test(capabilityText))return false;
- return compareExplicitOptionWording(description,capabilityText)??optionCapabilityMatches(description,capabilityText);
+ return compareExplicitOptionBundleWording(description,capabilityText)??compareExplicitOptionWording(description,capabilityText)??optionCapabilityMatches(description,capabilityText);
 }
 
 /** A domain suppression applies to its subdomains; a single excluded

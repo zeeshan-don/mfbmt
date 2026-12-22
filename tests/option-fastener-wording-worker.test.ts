@@ -39,7 +39,34 @@ it("matches explicit equivalent metric wording without assuming a missing or con
  expect(optionSellerCapability("MS NUT&BOLT 16X70","We supply MS nut and bolt 16 x 75")).toBe(false);
 });
 
-it("uses the same seller wording gate in real options discovery and current packet planning, with no transport",async()=>{
+const bundleRequest="MS NUT&BOLT 20X70";
+const bundleEquivalent="We supply mild-steel bolt designation 20 × 70, supplied with matching mild steel nut.";
+const bundleMissing=bundleEquivalent.replace("matching mild steel nut","matching nut");
+const bundleConflict=bundleEquivalent.replace("20 × 70","20 × 75");
+
+it("preserves the joint mild-steel item, dimensions as written, and explicit nut scope",()=>{
+ expect(optionSellerCapability(bundleRequest,bundleEquivalent)).toBe(true);
+ expect(optionSellerCapability(bundleRequest,"Our current products include trade ranges.\nRT-R20 | MS NUT&BOLT 20X70 | companion nut supplied as a bundle option")).toBe(true);
+ for(const bad of [bundleMissing,bundleConflict,bundleEquivalent.replace("matching mild steel nut","matching stainless steel nut"),
+   bundleEquivalent.replace("designation 20 × 70","M20 × 70 mm"),bundleEquivalent.replace(", supplied with matching mild steel nut",""),
+   bundleEquivalent.replace("supplied with","sold separately from"),bundleEquivalent.replace("with matching","with optional"),
+   "We supply mild steel bolt designation 20 × 70\nwith matching mild steel nut",
+   "Our current catalogue\nFor technical reference only:\nRT-R20 | MS NUT&BOLT 20X70",
+   "Our current catalogue\nRT-R20 | MS NUT&BOLT 20X70 | nuts sold separately",
+   "Manufacturer reference: MS NUT&BOLT 20X70",
+ ])expect(optionSellerCapability(bundleRequest,bad),bad).toBe(false);
+ const metric="MS NUT & BOLT SET M20 X 70 MM";
+ const measured="We supply mild steel bolt M20 × 70 mm, sold with matching mild-steel nut M20.";
+ expect(optionSellerCapability(metric,measured)).toBe(true);
+ expect(optionSellerCapability(metric,measured.replace(/nut M20/,"nut M22"))).toBe(false);
+ expect(optionSellerCapability(metric,measured.replace(/nut M20/,"nut"))).toBe(false);
+ expect(optionSellerCapability(metric,bundleEquivalent)).toBe(false);
+});
+
+it.each([
+ {family:"metric bolt",request,rephrased,exact,withoutThread,contradict},
+ {family:"bundled mild-steel bolt and nut",request:bundleRequest,rephrased:bundleEquivalent,exact:"We supply "+bundleRequest,withoutThread:bundleMissing,contradict:bundleConflict}
+])("uses the same $family gate in actual options discovery and current packet planning, with no transport",async({family,request,rephrased,exact,withoutThread,contradict})=>{
  const org=await rawDb.organization.create({data:{slug:"wording-"+randomUUID(),name:"Synthetic wording scoped tenant",country:"AE"}});
  const now=new Date(Date.now()-3000);
  const buyerAddress="buy@wording-customer.test",mailboxAddress="procurement@wording-tenant.test";
@@ -111,7 +138,7 @@ it("uses the same seller wording gate in real options discovery and current pack
    expect(await db.outboundMessage.count()).toBe(0);
    expect(search).toHaveBeenCalledTimes(1);
    expect(fetch).not.toHaveBeenCalled();
-   console.log("OPTIONS_WORDING_LOCAL",JSON.stringify({sourceLines:1,exact1:1,equivalent1:1,
+   console.log("OPTIONS_WORDING_LOCAL",JSON.stringify({family,sourceLines:1,exact1:1,equivalent1:1,
      unprovedCompetingCatalogues:3,qualifiedCommercialOffers:0,transport:0,network:0}));
  });}finally{search.mockRestore();available.mockRestore();fetch.mockRestore();}
 },90000);
