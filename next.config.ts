@@ -1,4 +1,7 @@
 import type { NextConfig } from "next";
+import {existsSync,readFileSync} from "node:fs";
+import path from "node:path";
+import {createRequire} from "node:module";
 
 const isDev = process.env.NODE_ENV !== "production";
 
@@ -30,6 +33,25 @@ const csp = [
 const localOnly = ["tmp-verify", ".next-verify", "backups", "storage", "storage-test", "test-results", ".cloud-attachments", ".freebuff", ".git", ".github", ".vercel", "eval", "tests", "docs"];
 const privateTraceFiles = [...localOnly.map(dir => `./${dir}/**/*`), "./.env*", "./.neon", "./*.md", "./*.zip", "**/mfbmt-tesseract/**"];
 
+// Next 15 emits dynamic externals for these MIME libraries but omits them from
+// serverless manifests on this checkout. Include only their installed production
+// dependency closure, using the same nested-package resolution as the server.
+function ordinaryMailRuntimeFiles(){
+ const project=process.cwd(),modules=path.join(project,"node_modules")+path.sep,seen=new Set<string>();
+ function visit(name:string,parent:string,optional=false){
+  if(!/^(?:@[\w.-]+\/)?[\w.-]+$/.test(name))throw Error("Invalid mail runtime package name");
+  const candidates=createRequire(parent).resolve.paths(name)??[];
+  const file=candidates.map(d=>path.resolve(d,name,"package.json")).find(f=>f.startsWith(modules)&&existsSync(f));
+  if(!file){if(optional)return;throw Error("Missing mail runtime dependency "+name);}
+  if(seen.has(file))return;seen.add(file);
+  const p=JSON.parse(readFileSync(file,"utf8")) as {dependencies?:Record<string,string>;optionalDependencies?:Record<string,string>};
+  for(const n of Object.keys({...p.dependencies,...p.optionalDependencies}))visit(n,file,!!p.optionalDependencies?.[n]);
+ }
+ for(const name of ["mailauth","mailparser"])visit(name,path.join(project,"package.json"));
+ const roots=[...seen].map(f=>path.dirname(f)).sort((a,b)=>a.length-b.length),dirs:string[]=[];
+ for(const d of roots)if(!dirs.some(p=>d.startsWith(p+path.sep)))dirs.push(d);
+ return dirs.map(d=>"./"+path.relative(project,d).replace(/\\/g,"/")+"/**/*");
+}
 const nextConfig: NextConfig = {
   // Allows a production build to be produced and run beside a running `next dev`
   // without the two fighting over the same .next directory.
@@ -51,7 +73,7 @@ const nextConfig: NextConfig = {
     return config;
   },
   outputFileTracingIncludes: {
-    "/**": ["./node_modules/tesseract.js-core/*.wasm", "./eng.traineddata"],
+    "/**": ["./node_modules/tesseract.js-core/*.wasm", "./eng.traineddata", ...ordinaryMailRuntimeFiles()],
   },
   experimental: {
     serverActions: { bodySizeLimit: "12mb" },
