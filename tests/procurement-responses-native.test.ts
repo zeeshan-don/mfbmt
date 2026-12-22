@@ -1,6 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import sharp from "sharp";
+import ExcelJS from "exceljs";
+import {makeCurrentOfficeQuote} from "./fixtures/supplierOptionOffice";
+import {createHash} from "node:crypto";
 import {resolve} from "node:path";
 import {runUnattendedForEnquiry} from "../src/lib/unattended/orchestrator";
 import {enqueueJob} from "../src/lib/workflow/jobs";
@@ -14,17 +17,23 @@ import { runNextJob } from "../src/lib/workflow/process";
 const expected=[["SS BOLT 16X70",30],["SS SELF LOCKING NUT M16",50],["MS TAPPING BOLT FULL THREAD M20X40",50],["MS NUT&BOLT 20X70",80],["MS NUT&BOLT 16X60",50],["MS NUT&BOLT 12X50",50],["MS NUT&BOLT 18X80",12]] as const;
 const seven="DEAR SIR,\n\nPLEASE QUOTE U SBETS PRICE FOR THE FOLLOWING ITEM.\n\n1.SS BOLT 16X70-30NOS\n\n2.SS SELF LOCKING NUT M16-50NOS\n\n3.MS TAPPING BOLT FULL THREAD M20X40-50NOS\n\n4.MS NUT&BOLT 20X70-80NOS\n\n5.MS NUT&BOLT 16X60-50NOS\n\n6.MS NUT&BOLT 12X50-50NOS\n\n7.MS NUT&BOLT 18X80-12NOS";
 afterEach(()=>{vi.unstubAllEnvs();vi.unstubAllGlobals()});
-it.each(["body","first-image","body-demand","image-demand","body-zero","body-full","body-partial","body-stale","body-bound","body-rfq","body-rfq-partial","body-rfq-reply","body-rfq-revision","body-rfq-cost","body-rfq-restore","body-rfq-omit"] as const)("reaches a real scoped Responses tool from the Sales mailbox worker: %s",async(kind)=>{
+it.each(["body","first-image","body-demand","image-demand","body-zero","body-full","body-partial","body-stale","body-bound","body-rfq","body-rfq-partial","body-rfq-reply","body-rfq-revision","body-rfq-cost","body-rfq-restore","body-rfq-omit","body-rfq-csv","body-rfq-xlsx","body-rfq-pdf","body-rfq-file-denied"] as const)("reaches a real scoped Responses tool from the Sales mailbox worker: %s",async(kind)=>{
  expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");
  const org=await rawDb.organization.create({data:{slug:"responses-"+randomUUID(),name:"Local agent fixture"}});
  const sales="sales@responses-fixture.test",proc="proc@responses-fixture.test",from="new@buyer-fixture.test";
  const detailedBody=kind.startsWith("body-");
  const sourcing=kind.startsWith("body-rfq");
  const restore=kind==="body-rfq-restore", quoteCheck=kind==="body-rfq-cost"||restore, omit=kind==="body-rfq-omit";
- const hasReply=kind==="body-rfq-reply"||kind==="body-rfq-revision"||quoteCheck||omit;let firstRead:any, savedIds:string[]=[];
+ const denyFile=kind==="body-rfq-file-denied";const docKind=kind==="body-rfq-csv"||denyFile?"CSV":kind==="body-rfq-xlsx"?"XLSX":kind==="body-rfq-pdf"?"PDF":null;
+ const hasReply=kind==="body-rfq-reply"||kind==="body-rfq-revision"||quoteCheck||omit||!!docKind;let firstRead:any, savedIds:string[]=[];
  const revise=kind==="body-rfq-revision";let serial=1;
  let nextReply:{to:string;subject:string;body:string;at:number;ref:string}|null=null;
  const prices=["2.00","1.00","1.50","2.00","1.00","0.50","2.00"];
+ const columns=["Line","Offered description","Currency","Quoted quantity","Unit","Unit price","Available quantity","MOQ","Pack size","Lead time (days)","Deviations"];
+ const table=[columns,...expected.map(([desc,q],i)=>[i+1,desc,"AED",q,"NOS",Number(prices[i]),q+10,1,1,3,"None"])];
+ let official:Buffer=Buffer.from(table.map(r=>r.join(",")).join("\r\n"));if(docKind==="XLSX"){const wb=new ExcelJS.Workbook();wb.addWorksheet("Offer").addRows(table);official=Buffer.from(await wb.xlsx.writeBuffer());}
+ if(docKind==="PDF")official=await makeCurrentOfficeQuote("PDF",expected.map(([d,q],i)=>[i+1,d,q,"NOS",Number(prices[i]),"AED"]));
+ const offerFile=docKind==="XLSX"?"offer.xlsx":docKind==="PDF"?"offer.pdf":"offer.csv";const fileSha=createHash("sha256").update(official).digest("hex");
  const isImage=kind==="first-image"||kind==="image-demand";
  const request=!isImage?seven:"Please quote all items in the attached image.";
  const svg='<svg xmlns="http://www.w3.org/2000/svg" width="680" height="210"><rect width="680" height="210" fill="#fff"/><g fill="#111" font-family="Arial" font-size="20">'+[["Line","Description","Qty","Unit"],["1","Copper Pipe Clamp","34","PCS"],["2","Rubber Flat Washer","72","PCS"]].map((r,i)=>'<text y="'+(40+60*i)+'">'+r.map((cell,k)=>'<tspan x="'+[22,98,528,605][k]+'">'+cell+'</tspan>').join("")+'</text>').join("")+'</g></svg>';
@@ -49,7 +58,7 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
     output=fc("save_extracted_demand",{sourceId:observation.data.attachments[0].id,sourceVersion:observation.data.sourceVersion,rows});
    } else if((detailedBody||kind==="image-demand")&&n===3&&observation.ok)output=fc("get_inventory_coverage",{lineIds:observation.recordIds});
    if(hasReply&&(n===8||(revise&&n===12)))output=fc("read_supplier_reply",{});
-   if(hasReply&&(n===9||(revise&&n===13)||(omit&&n===10))){if(n!==10)firstRead=observation?.data;else expect(observation?.data?.unprocessedSourceLines).toEqual([3,4,5,6,7,8]);if(firstRead)output=fc("record_supplier_offers",{sourceVersion:firstRead.sourceVersion,rows:expected.flatMap(([description,quantity],i)=>(omit&&n===9&&i>0)||(omit&&n===10&&i===0)?[]:[{lineId:firstRead.lines.find((x:{lineNo:number})=>x.lineNo===i+1).id,description,quantityText:String(quantity),unitText:"NOS",priceText:revise&&serial===1&&i===0?"2.20":prices[i],currency:"AED",sourceLine:i+2}])});}
+   if(hasReply&&(n===9||(revise&&n===13)||(omit&&n===10))){if(n!==10)firstRead=observation?.data;if(docKind){expect(firstRead?.document).toMatchObject({format:docKind,sha256:fileSha});expect(firstRead.document.rows).toHaveLength(7);}if(omit&&n===10)expect(observation?.data?.unprocessedSourceLines).toEqual([3,4,5,6,7,8]);if(firstRead)output=fc("record_supplier_offers",{sourceVersion:firstRead.sourceVersion,rows:expected.flatMap(([description,quantity],i)=>(omit&&n===9&&i>0)||(omit&&n===10&&i===0)?[]:[{lineId:firstRead.lines.find((x:{lineNo:number})=>x.lineNo===i+1).id,description,quantityText:String(quantity),unitText:"NOS",priceText:revise&&serial===1&&i===0?"2.20":prices[i],currency:"AED",sourceLine:i+2}])});}
    if(quoteCheck&&n===10){savedIds=observation?.recordIds??[];if(restore)return Response.json({error:"fixture transient"},{status:503});}
    if(quoteCheck&&n===(restore?11:10)){if(restore)expect(JSON.stringify(data.input)).toContain(savedIds[0]);output=fc("calculate_commercial_plan",{offerIds:savedIds});}
    if(quoteCheck&&n===(restore?12:11))expect(observation).toMatchObject({ok:false,code:"COMMERCIAL_INPUTS_INCOMPLETE",data:{standardTotal:null,unresolvedLines:7}});
@@ -65,14 +74,15 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
    if(p==="profile")return Response.json({emailAddress:addr,historyId:"123"});
    if(p==="messages")return Response.json({messages:addr===sales?[{id:"m-1"}]:nextReply?[{id:"supplier-r"+serial}]:[]});
    if(p==="history")return Response.json({history:addr===proc&&nextReply?[{id:"124",messagesAdded:[{message:{id:"supplier-r"+serial,threadId:"supplier-thread"}}]}]:[],historyId:nextReply?"124":"123"});
-   if(p==="messages/supplier-r"+serial&&addr===proc&&nextReply)return Response.json({id:"supplier-r"+serial,threadId:"supplier-thread",internalDate:String(nextReply.at),labelIds:["INBOX"],payload:{mimeType:"text/plain",headers:[{name:"From",value:nextReply.to},{name:"To",value:proc},{name:"Subject",value:nextReply.subject},{name:"In-Reply-To",value:nextReply.ref},{name:"Message-ID",value:"<offer-r"+serial+"@vendor-1.test>"}],body:{data:Buffer.from(nextReply.body).toString("base64url")}}});
+   if(docKind&&addr===proc&&p==="messages/supplier-r"+serial+"/attachments/quote-file")return Response.json({size:official.length,data:official.toString("base64url")});
+   if(p==="messages/supplier-r"+serial&&addr===proc&&nextReply)return Response.json({id:"supplier-r"+serial,threadId:"supplier-thread",internalDate:String(nextReply.at),labelIds:["INBOX"],payload:{mimeType:docKind?"multipart/mixed":"text/plain",headers:[{name:"From",value:nextReply.to},{name:"To",value:proc},{name:"Subject",value:nextReply.subject},{name:"In-Reply-To",value:nextReply.ref},{name:"Message-ID",value:"<offer-r"+serial+"@vendor-1.test>"}],...(docKind?{parts:[{mimeType:"text/plain",body:{data:Buffer.from(nextReply.body).toString("base64url")}},{mimeType:docKind==="CSV"?"text/csv":docKind==="PDF"?"application/pdf":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",filename:offerFile,body:{attachmentId:"quote-file",size:official.length}}]}:{body:{data:Buffer.from(nextReply.body).toString("base64url")}})}});
    if(p==="messages/m-1/attachments/a"&&addr===sales)return Response.json({size:bytes.length,data:bytes.toString("base64url")});
    if(p==="messages/m-1"&&addr===sales)return Response.json({id:"m-1",threadId:"t-1",internalDate:String(Date.now()-5000),labelIds:["INBOX"],payload:{mimeType:"multipart/mixed",headers:[{name:"From",value:from},{name:"To",value:sales},{name:"Subject",value:"Request for quotation"},{name:"Message-ID",value:"<req@responses-fixture.test>"}],parts:[{mimeType:"text/plain",body:{size:Buffer.byteLength(request),data:Buffer.from(request).toString("base64url")}},...(isImage?[{mimeType:"image/jpeg",filename:"request.jpg",body:{attachmentId:"a",size:bytes.length}}]:[])]}});
   }
   unexpected.push(u.hostname);throw Error("Unexpected fixture boundary");
  }));
  await runWithTenant({organizationId:org.id,source:"test"},async()=>{
-  await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",negotiationWindow:{startHour:0,endHour:24,minIntervalMinutes:1440,maximumAgeHours:24},allowNonbindingRfq:sourcing,allowProcurementText:hasReply,procurementMailbox:proc,allowSalesText:true,allowSalesImages:kind==="image-demand",mailbox:sales})}});
+  await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",negotiationWindow:{startHour:0,endHour:24,minIntervalMinutes:1440,maximumAgeHours:24},allowNonbindingRfq:sourcing,allowProcurementText:hasReply,allowProcurementDocuments:!!docKind&&!denyFile,procurementMailbox:proc,allowSalesText:true,allowSalesImages:kind==="image-demand",mailbox:sales})}});
   const bindings:Array<{buyerAddress:string;description:string;orderUnit:string;productId:string;sku:string;validUntil:string}>=[];
   if(detailedBody&&kind!=="body-demand"){
    await db.contact.create({data:{email:from,kind:"CUSTOMER"}});
@@ -132,16 +142,18 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
   if(hasReply){
    const rfq=await db.sourcingMessage.findFirstOrThrow({where:{kind:"RFQ_INITIAL",recipient:"quotes@vendor-1.test"}});
    const text=["Current offer",...expected.map(([d,q],i)=>(i+1)+". "+d+" | "+q+" NOS | AED "+(revise&&i===0?"2.20":prices[i])+" each")].join("\n");
-   nextReply={to:rfq.recipient,subject:"Re: "+rfq.subject,body:text,at:Date.now(),ref:rfq.providerMessageId!};
+   nextReply={to:rfq.recipient,subject:"Re: "+rfq.subject,body:docKind?"Please find our quotation attached.":text,at:Date.now(),ref:rfq.providerMessageId!};
    expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true});
    const replyJob=await db.backgroundJob.findFirst({where:{type:"PROCUREMENT_AGENT_REPLY"}});
    expect(replyJob?.status).toBe("QUEUED");expect(await db.sourcingOfferVersion.count()).toBe(0);
    const firstWorker=await runNextJob("qa-reply-event",{organizationId:org.id,types:["PROCUREMENT_AGENT_REPLY"]});
+   if(denyFile){expect(firstWorker.outcome).toBe("failed");expect(calls.length).toBe(7);expect(await db.sourcingOfferVersion.count()).toBe(0);expect(getRecordedTransportMessages()).toHaveLength(2);expect(JSON.stringify(calls)).not.toContain(fileSha);expect(await db.attachment.count({where:{sha256:fileSha}})).toBe(1);return;}
    if(restore){expect(firstWorker.outcome).toBe("retry");const queued=await db.backgroundJob.findUniqueOrThrow({where:{id:replyJob!.id}});expect(queued.status).toBe("QUEUED");expect(queued.runAfter.valueOf()).toBeGreaterThan(Date.now());await new Promise(r=>setTimeout(r,Math.max(5,queued.runAfter.getTime()-Date.now()+200)));expect((await runNextJob("qa-restored-worker",{organizationId:org.id,types:["PROCUREMENT_AGENT_REPLY"]})).outcome).toBe("completed");}
    const offers=await db.sourcingOfferVersion.findMany({orderBy:{enquiryItemId:"asc"}});
    const items=await db.enquiryItem.findMany({orderBy:{lineNo:"asc"}});
    expect(items.map(item=>{const v=offers.find(o=>o.enquiryItemId===item.id);return [Number(v?.unitPrice),v?.currency,v?.version]})).toEqual(prices.map((p,i)=>[Number(revise&&i===0?"2.20":p),"AED",1]));
    expect(offers.every(o=>!o.eligible&&o.sourceReplyId)).toBe(true);expect(getRecordedTransportMessages()).toHaveLength(revise?3:2);
+   if(docKind){const a=await db.attachment.findFirstOrThrow({where:{supplierReplyId:offers[0].sourceReplyId}});expect(a.sha256).toBe(fileSha);expect(offers.every(o=>JSON.parse(o.evidenceJson).document?.attachmentId===a.id&&JSON.parse(o.evidenceJson).document?.sha256===fileSha&&(docKind==="PDF"?o.quantityAvailable==null:o.quantityAvailable!=null)&&!o.eligible)).toBe(true);}
    if(quoteCheck){const plan=await db.sourcingAllocationPlan.findFirst({where:{enquiryId:rfq.enquiryId},include:{lines:true}});expect(plan?.status).toBe("CANDIDATE");expect(plan?.standardTotal).toBeNull();expect(plan?.lines.every(l=>l.status==="UNRESOLVED")).toBe(true);expect(plan?.lines).toHaveLength(7);expect(await db.customerQuotation.count()).toBe(0);}
    if(revise){
     const negotiation=getRecordedTransportMessages()[2];expect(negotiation.to).toBe(rfq.recipient);expect(negotiation.text).toMatch(/best.*unit price/i);
