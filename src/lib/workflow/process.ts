@@ -119,6 +119,10 @@ export async function processJob(jobId: string, workerId: string): Promise<{ ok:
   }
 
   switch (job.type) {
+    case JOB_TYPES.PROCUREMENT_AGENT_BUYER: {
+      if(!payload.eventId||!payload.enquiryId)throw new InvalidJobPayloadError("Missing current buyer event");
+      return (await import("../procurement/buyerEvent")).runResponsesBuyer({enquiryId:payload.enquiryId,eventId:payload.eventId,jobId:job.id,workerId,attempt:job.attempts});
+    }
     case JOB_TYPES.PROCUREMENT_AGENT_REPLY: {
       if(!payload.eventId||!payload.enquiryId)throw new InvalidJobPayloadError("Missing Procurement reply event");
       return (await import("../procurement/responsesReply")).runResponsesReply({enquiryId:payload.enquiryId,eventId:payload.eventId,jobId:job.id,workerId,attempt:job.attempts});

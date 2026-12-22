@@ -478,7 +478,8 @@ export async function recordCustomerAcceptanceReview(input: {
 
   // Enqueue sourcing so the unattended worker processes the acceptance review
   // through the normal scheduled path. Best-effort: a duplicate key is ignored.
-  if (!waitingForCompleteScope && quotation.enquiryId) {
+  const responsesOwned=!!quotation.enquiryId&&await(await import("../procurement/ownership")).isResponsesOwned(quotation.enquiryId);
+  if (!responsesOwned&&!waitingForCompleteScope && quotation.enquiryId) {
     const { enqueueJob } = await import("../workflow/jobs");
     const { JOB_TYPES } = await import("../constants");
     await enqueueJob({
@@ -489,7 +490,7 @@ export async function recordCustomerAcceptanceReview(input: {
     }).catch(() => undefined);
   }
 
-  if (waitingForCompleteScope) {
+  if (waitingForCompleteScope||responsesOwned) {
     // Keep the original receipt visible in Orders without an owner alert,
     // line review, outbound clarification or automatic approval.
   } else if (isPurchaseOrder) {
@@ -631,7 +632,9 @@ export async function ingestCustomerAcceptanceReply(input: {
     where: { externalMessageId: input.externalMessageId },
     select: { id: true },
   });
+  const responsesOwned=!!quotation.enquiryId&&await(await import("../procurement/ownership")).isResponsesOwned(quotation.enquiryId);
   if (existing) {
+    if(responsesOwned)await(await import("../procurement/buyerEvent")).captureBuyerEvent(existing.id,quotation.enquiryId,quotation.id,input,input.attachments?.length??0,false);
     return { handled: true, reviewId: existing.id, duplicate: true, quotationId: quotation.id, blocking: 0, warnings: 0 };
   }
 
@@ -729,6 +732,7 @@ export async function ingestCustomerAcceptanceReply(input: {
     }
   }
 
+  if(responsesOwned){const captured=await(await import("../procurement/buyerEvent")).captureBuyerEvent(review.id,quotation.enquiryId,quotation.id,input,Math.max(stored.length,input.attachments?.length??0),failures.length>0);return {handled:true,reviewId:review.id,quotationId:quotation.id,duplicate:false,blocking:captured?0:1,warnings:0};}
   let documents: Array<{ filename: string; text: string; pageCount?: number | null; status?: string | null; images?: string[] }> = [];
   if (stored.length > 0) {
     try {

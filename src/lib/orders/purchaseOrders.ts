@@ -240,6 +240,8 @@ class ProcurementConflictError extends Error {}
 export async function createSupplierPurchaseOrders(input: {
   salesOrderId: string;
   selections: PurchaseSelection[];
+  approvalNoticeInAppOnly?:boolean;
+  partnerPurchaseSource?:boolean;
   userId: string;
   actorLabel: string;
   internalNotes?: string | null;
@@ -363,7 +365,7 @@ export async function createSupplierPurchaseOrders(input: {
     if (group.currency !== currency) {
       return { ok: false, error: `One supplier PO cannot mix currencies (${group.currency} and ${currency}).` };
     }
-    const taxRate = dec(org?.taxEnabled ? org.taxRatePct : 0);
+    const taxRate = dec(input.partnerPurchaseSource?0:(org?.taxEnabled ? org.taxRatePct : 0));
     const totals = lineTotals({ quantity: requested, unitPrice: requestedPrice, taxRatePct: taxRate });
     group.lines.push({
       salesOrderLineId: line.id,
@@ -460,6 +462,14 @@ export async function createSupplierPurchaseOrders(input: {
           }
         }
 
+        const facts:import("../procurement/partnerPurchase").PurchaseFact[]=[];
+        const partner=await import("../procurement/partnerPurchase");if(input.partnerPurchaseSource){
+         if(!order.enquiryId)throw new ProcurementConflictError("No accepted enquiry scope.");
+         for(const l of draft.lines){const f=await partner.purchaseFact(tx,order.organizationId,order.enquiryId,l.supplierOfferId,draft.supplierId);
+          if(!f||f.tax!=="EXPLICITLY_ZERO"||!l.quantity.equals(f.qty)||!l.unitPrice.equals(f.price)||f.currency!==draft.currency||!(await import("../catalog/procurementUnits")).procurementUnit(l.unit)||(await import("../catalog/procurementUnits")).procurementUnit(l.unit)!==(await import("../catalog/procurementUnits")).procurementUnit(f.unit))throw new ProcurementConflictError("Current ordered SKU, quantity, supplier tax basis, freight or price could not be verified.");
+          facts.push(f);}
+         if(new Set(facts.map(f=>f.payment)).size!==1||new Set(facts.map(f=>f.destination)).size!==1)throw new ProcurementConflictError("Supplier terms cannot be combined into one commitment.");
+        }
         const po = await tx.purchaseOrder.create({
           data: {
             poNumber,
@@ -472,9 +482,9 @@ export async function createSupplierPurchaseOrders(input: {
             taxAmount,
             total,
             paymentTerms: draft.paymentTerms,
-            deliveryTerms: order.deliveryTerms,
-            deliveryLocation: order.deliveryAddress ?? draft.deliveryLocation,
-            expectedDeliveryDate: draft.expectedDeliveryDate,
+            deliveryTerms: facts.length?partner.supplierDelivery:order.deliveryTerms,
+            deliveryLocation: facts[0]?.destination??order.deliveryAddress??draft.deliveryLocation,
+            expectedDeliveryDate: facts.length?null:draft.expectedDeliveryDate,
             supplierNotes: input.supplierNotes?.trim() || null,
             internalNotes: input.internalNotes?.trim() || null,
             createdById: input.userId,
@@ -484,7 +494,7 @@ export async function createSupplierPurchaseOrders(input: {
                 supplierOfferId: line.supplierOfferId,
                 lineNo: line.lineNo,
                 description: line.description,
-                specs: line.specs,
+                specs: facts.length?partner.lineSpec(facts.find(f=>f.offerId===line.supplierOfferId)!):line.specs,
                 quantity: line.quantity,
                 unit: line.unit,
                 unitPrice: line.unitPrice,
@@ -498,6 +508,7 @@ export async function createSupplierPurchaseOrders(input: {
           },
         });
 
+        if(facts.length)await tx.appSetting.create({data:{organizationId:order.organizationId,key:partner.partnerPoKey(po.id),value:JSON.stringify({org:order.organizationId,enquiryId:order.enquiryId,purchaseId:po.id,salesOrderId:order.id,facts})}});
         await tx.approval.create({
           data: {
             type: "SUPPLIER_PO",
@@ -533,7 +544,7 @@ export async function createSupplierPurchaseOrders(input: {
           meta: { salesOrderId: order.id },
         });
         return po;
-      });
+      },input.partnerPurchaseSource?{timeout:30000}:undefined);
 
       await writeAudit({
         actorId: input.userId,
@@ -557,7 +568,7 @@ export async function createSupplierPurchaseOrders(input: {
         title: "A supplier purchase order needs your approval",
         body: `${created.poNumber} — ${draft.supplierName}, ${draft.currency} ${toMoneyString(total)}. Nothing has been sent.`,
         link: `/orders/${order.id}`,
-      });
+      },{inAppOnly:input.approvalNoticeInAppOnly===true});
       results.push({ id: created.id, poNumber: created.poNumber, supplierName: draft.supplierName, duplicate: false });
     } catch (error) {
       if (error instanceof ProcurementConflictError || error instanceof OrderLockError) {

@@ -13,6 +13,7 @@ const terms=z.object({payment:clause,delivery:clause,location:clause,extraDays:z
 type Anchor={org:string;enquiryId:string;eventId:string;quoteId:string;boxId:string;buyer:string;planId:string;planHash:string;policyHash:string;versions:string[];priceKey:string};
 const key=(id:string)=>"procurement.partner.quote.v1:"+id;
 const hold="Supplier evidence, customer pricing, stock, terms, mailbox or allocated quantities changed. Prepare a current quotation.";
+const buyerDelivery=(text:string)=>text+" Lead times start when our purchase order is received by the supplier.";
 const normalize=(v:string|null|undefined)=>String(v??"").trim().toLowerCase();
 async function readTerms(tx:Tx,org:string,enquiryId:string){
  const p=parseJson<{enabled?:boolean;processor?:string;allowCommercialData?:boolean;allowFirmCommercialEvidence?:boolean;mailbox?:string;customerQuoteTerms?:unknown}|null>((await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}))?.value??null,null),t=terms.safeParse(p?.customerQuoteTerms);
@@ -36,7 +37,7 @@ export async function draftPartnerQuote(tx:Tx,org:string,enquiryId:string,eventI
  if(existing){const a=parseJson<Anchor|null>((await tx.appSetting.findFirst({where:{organizationId:org,key:key(existing.id)}}))?.value??null,null);return a?.planId===plan.id&&a.planHash===planHash&&existing.status==="AWAITING_APPROVAL"&&!(await partnerQuoteBlock(tx,org,enquiryId,existing.id))?existing.id:null;}
  const release=await releaseAllocationPlan({enquiryId,actorLabel:"Procurement worker (verified allocation only)",locked:{client:tx,planId, inputHash:planHash}});if(!release.released||release.planId!==planId)return null;
  const deadline=new Date(Math.min(Date.now()+t.terms.validHours*3600000,...versions.map(v=>v.validityDate!.getTime())));
- const d=await createQuotationDraft({enquiryId,userId:"system-procurement",actorLabel:"Procurement worker (draft only)",requireCompleteCommercialPricing:true,paymentTerms:t.terms.payment,deliveryTerms:t.terms.delivery,deliveryAddress:t.terms.location,partnerDraft:{tx,customerName:t.name,validUntil:deadline,extraDays:t.terms.extraDays}});
+ const d=await createQuotationDraft({enquiryId,userId:"system-procurement",actorLabel:"Procurement worker (draft only)",requireCompleteCommercialPricing:true,paymentTerms:t.terms.payment,deliveryTerms:buyerDelivery(t.terms.delivery),deliveryAddress:t.terms.location,partnerDraft:{tx,customerName:t.name,validUntil:deadline,extraDays:t.terms.extraDays}});
  if(!d.ok)return null;
  const q=await tx.customerQuotation.findFirst({where:{id:d.quotationId,organizationId:org,enquiryId,status:"AWAITING_APPROVAL"},include:{items:true}});
  if(!q||q.currency!==plan.currency||q.internalCostTotal==null||Number(q.internalCostTotal)!==Number(plan.standardTotal)||!q.internalCostComplete||!q.total||q.items.length!==versions.length||q.items.some(l=>!l.supplierOfferId||l.priceStatus!=="PRICED"||l.leadTimeDays==null||l.stockQuantity!==0||l.procureQuantity!==l.quantity))throw Error("Partner quotation failed cost and quantity reconciliation");
@@ -65,7 +66,7 @@ export async function partnerQuoteBlock(tx:Tx,org:string,enquiryId:string,quoteI
  const a=parseJson<Anchor|null>(marker.value,null),t=await readTerms(tx,org,enquiryId);
  if(!a||!t||a.org!==org||a.enquiryId!==enquiryId||a.quoteId!==quoteId||t.box.id!==a.boxId||t.buyer!==a.buyer||t.termsKey!==a.policyHash||t.priceKey!==a.priceKey)return hold;
  const [q,plan]=await Promise.all([tx.customerQuotation.findFirst({where:{organizationId:org,id:quoteId,enquiryId},include:{items:true}}),tx.sourcingAllocationPlan.findFirst({where:{organizationId:org,id:a.planId,enquiryId,status:"RELEASED",inputHash:a.planHash},include:{lines:true}})]);
- if(!q||!plan||!q.validityDate||q.validityDate<=new Date()||normalize(q.customerEmail)!==t.buyer||q.paymentTerms!==t.terms.payment||q.deliveryTerms!==t.terms.delivery||q.deliveryAddress!==t.terms.location||q.items.length!==a.versions.length||plan.lines.length!==a.versions.length||!q.internalCostComplete||q.internalCostTotal!==Number(plan.standardTotal))return hold;
+ if(!q||!plan||!q.validityDate||q.validityDate<=new Date()||normalize(q.customerEmail)!==t.buyer||q.paymentTerms!==t.terms.payment||q.deliveryTerms!==buyerDelivery(t.terms.delivery)||q.deliveryAddress!==t.terms.location||q.items.length!==a.versions.length||plan.lines.length!==a.versions.length||!q.internalCostComplete||q.internalCostTotal!==Number(plan.standardTotal))return hold;
  const preview=await computeAllocationCandidate(enquiryId,{client:tx,preview:true});if(preview.summary.inputHash!==a.planHash||!preview.summary.coverage.complete)return hold;
  const vs=await tx.sourcingOfferVersion.findMany({where:{organizationId:org,enquiryId,id:{in:a.versions}}});if(vs.length!==a.versions.length)return hold;
  for(const v of vs){if(await partnerAuthorityState(tx,v)!=="VERIFIED")return hold;const row=q.items.find(l=>l.enquiryItemId===v.enquiryItemId);

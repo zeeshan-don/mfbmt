@@ -96,7 +96,7 @@ export async function createQuotationDraft(input: {
   const enquiry = await client.enquiry.findUnique({
     where: { id: input.enquiryId },
     include: {
-      items: { where: activeProcurementLines, include: { offers: true } },
+      items: { where: activeProcurementLines, orderBy:[{lineNo:"asc"},{id:"asc"}], include: { offers: true } },
       quotations: { orderBy: { version: "desc" }, include: { items: true } },
       customer: true,
     },

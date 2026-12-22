@@ -1,3 +1,4 @@
+import {isStockStale,availableQuantity} from "../inventory/matching";
 import {Prisma} from "@prisma/client";
 import {requireTenantId} from "../tenant";
 import {parseEmailAddress} from "../intake/identity";
@@ -5,10 +6,10 @@ import {procurementUnit} from "../catalog/procurementUnits";
 import {parseJson} from "../json";
 import {verifyCompanyEvidence,bodySha} from "./firmEvidenceWire";
 import {currentBuyerCatalogue} from "./buyerCatalogue";
-export type FirmClient=Pick<Prisma.TransactionClient,"appSetting"|"supplierEmailReply"|"sourcingMessage"|"supplierThread"|"supplierThreadLine"|"mailboxConnection"|"supplier"|"outboundMessage"|"enquiry"|"message"|"contact"|"enquiryItem"|"product"|"supplierProduct">;
+export type FirmClient=Pick<Prisma.TransactionClient,"appSetting"|"supplierEmailReply"|"sourcingMessage"|"supplierThread"|"supplierThreadLine"|"mailboxConnection"|"supplier"|"outboundMessage"|"enquiry"|"message"|"contact"|"enquiryItem"|"product"|"supplierProduct"|"inventoryStock">;
 type Keys={org:string;enquiryId:string;threadId:string;itemId:string;replyId:string;eventId:string;price:string;currency:string};
 type EventProof={proofDigest?:string;nativeId:string;connectionId:string;provider:string;replyId:string;requestId:string;complete:boolean};
-type Frozen={enquiryItemId:string;lineNo:number;description:string;quantity:number;unit:string;toSource:number;supplierIds:string[]};
+type Frozen={enquiryItemId:string;lineNo:number;description:string;quantity:number;unit:string;toSource:number;fromStock:number;supplierIds:string[]};
 type Policy={enabled?:boolean;processor?:string;allowCommercialData?:boolean;allowProcurementText?:boolean;allowFirmCommercialEvidence?:boolean;procurementMailbox?:string;receivingLocation?:string;permittedSupplierPaymentTerms?:string[]};
 type OfferRow={id:string;organizationId:string;enquiryId:string;enquiryItemId:string;threadId:string;supplierId:string;sourceReplyId:string|null;status:string;evidenceJson:string;eligible:boolean;matchStatus:string;unitPrice:unknown;currency:string|null;priceBasis:string;quantityAvailable:number|null;moq:number|null;packSize:number|null;leadTimeDays:number|null;freightPerShipment:unknown;validityDate:Date|null;paymentTerms:string|null};
 export async function partnerAuthorityState(tx:FirmClient & Pick<Prisma.TransactionClient,"sourcingOfferVersion">,v:OfferRow):Promise<"OTHER"|"VERIFIED"|"BLOCKED">{
@@ -59,5 +60,7 @@ export async function verifiedPartnerOffer(tx:FirmClient,k:Keys){
  if(enq.deliveryDate&&ev.receivedAt.getTime()+offer.leadDays*86400000>enq.deliveryDate.getTime()+86399999)return null;
  const product=await tx.product.findFirst({where:{organizationId:org,sku:rule.productSku},select:{id:true,unit:true}});
  if(!product||procurementUnit(product.unit)!==unit||await tx.supplierProduct.count({where:{organizationId:org,supplierId:supplier.id,productId:product.id,sku:binding[0].sellerSku}})!==1)return null;
- return {offer,validUntil:new Date(quote.exp*1000),paymentTerms:quote.paymentTerms,destination:quote.destination,revision:quote.revision,quoteNumber:quote.quoteNumber,sourceId:quote.jti,proofDigest:d.proofDigest,catalogueDigest:signed.digest,productId:product.id};
+ const stock=await tx.inventoryStock.findMany({where:{organizationId:org,productId:product.id},select:{quantityOnHand:true,quantityReserved:true,lastUpdatedAt:true}}),now=new Date();
+ if(!stock.length||stock.some(r=>isStockStale(r.lastUpdatedAt,now)||r.lastUpdatedAt>now||!Number.isFinite(r.quantityOnHand)||!Number.isFinite(r.quantityReserved)||r.quantityReserved<0)||Math.min(match[0].quantity,stock.reduce((sum,r)=>sum+availableQuantity(r.quantityOnHand,r.quantityReserved),0))!==match[0].fromStock)return null;
+ return {offer,tax:quote.tax,leadBasis:quote.leadBasis,validUntil:new Date(quote.exp*1000),paymentTerms:quote.paymentTerms,destination:quote.destination,revision:quote.revision,quoteNumber:quote.quoteNumber,sourceId:quote.jti,proofDigest:d.proofDigest,catalogueDigest:signed.digest,productId:product.id};
 }

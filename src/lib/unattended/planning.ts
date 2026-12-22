@@ -2350,6 +2350,7 @@ async function claimCommercialDispatch(
         supplier: { select: { email: true } }, lines: { select: { supplierOfferId: true } },
       } });
       liveRecipient = po?.supplier.email;
+      if(po)reason=(await(await import("../procurement/partnerPurchase")).partnerPurchaseBlock(tx,message.organizationId,message.enquiryId,documentId))??undefined;
       if (po) offerIds = po.lines.map(line => line.supplierOfferId);
     } else if (documentId) {
       liveRecipient = (await tx.customerInvoice.findUnique({ where: { id: documentId },

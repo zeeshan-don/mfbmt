@@ -32,7 +32,7 @@ const round2 = (value: number) => Math.round(value * 100) / 100;
 export async function bindQuotationApproval(quotationId: string): Promise<{ ok: boolean; approvalId?: string; error?: string }> {
   const quotation = await db.customerQuotation.findUnique({
     where: { id: quotationId },
-    include: { items: true, enquiry: { select: { publicRef: true, organizationId: true } } },
+    include: { items: {orderBy:{id:"asc"}}, enquiry: { select: { publicRef: true, organizationId: true } } },
   });
   if (!quotation) return { ok: false, error: "Quotation not found." };
   const stockBlock=await stockQuoteBlock(db,quotation.organizationId,quotation.enquiryId,quotation.id);if(stockBlock)return {ok:false,error:stockBlock};
@@ -421,7 +421,7 @@ export async function bindInvoiceApproval(invoiceId: string): Promise<{ ok: bool
  * owner approval against the exact document content before transmission.
  */
 export async function sendQuotationById(quotationId: string, policyVersion: number | null = null): Promise<{ ok: boolean; status?: string | null; reason?: string }> {
-  const quotation = await db.customerQuotation.findUnique({ where: { id: quotationId }, include: { items: true, enquiry: { select: { publicRef: true } } } });
+  const quotation = await db.customerQuotation.findUnique({ where: { id: quotationId }, include: { items: {orderBy:{id:"asc"}}, enquiry: { select: { publicRef: true } } } });
   if (!quotation) return { ok: false, reason: "Quotation not found." };
   const stockBlock=await stockQuoteBlock(db,quotation.organizationId,quotation.enquiryId,quotation.id);if(stockBlock)return {ok:false,status:"BLOCKED",reason:stockBlock};
   const offerIds = procurementOfferIds(quotation.items);
@@ -518,6 +518,7 @@ export async function sendPurchaseOrderById(poId: string, policyVersion: number 
   const order = await db.salesOrder.findUnique({ where: { id: po.salesOrderId }, select: { enquiryId: true, quotation: { select: { enquiryId: true } } } });
   const scopedEnquiryId = order?.enquiryId ?? order?.quotation.enquiryId;
   if (!scopedEnquiryId) return { ok: false, reason: "Purchase order is not linked to an enquiry." };
+  const partnerHold=await(await import("../procurement/partnerPurchase")).partnerPurchaseBlock(db,po.organizationId,scopedEnquiryId,po.id);if(partnerHold)return {ok:false,status:"BLOCKED",reason:partnerHold};
   const offerIds = po.lines.map(line => line.supplierOfferId);
   if (offerIds.some(Boolean)) {
     const sourceBlock = await commercialProposalBlock(db, { organizationId: po.organizationId, enquiryId: scopedEnquiryId,

@@ -386,6 +386,7 @@ export async function createAndSendCustomerQuotation(input: {
  */
 export async function processAcceptanceReviewUnattended(input: {
   reviewId: string;
+  draftOnly?:boolean;
   actorId: string;
   actorLabel: string;
 }): Promise<{
@@ -401,6 +402,7 @@ export async function processAcceptanceReviewUnattended(input: {
   const permission = ownerWorkflow
     ? { allowed: Boolean(policy && !policy.pausedAt), reason: policy?.pausedAt ? "Sourcing automation is paused." : undefined }
     : purchasingPermission(policy);
+  if(input.draftOnly&&(!ownerWorkflow||policy?.pausedAt))return {ok:false,reason:"The procurement worker can only prepare owner-approved commercial documents."};
   const review = await acceptanceReviewById(input.reviewId);
   if (!review) return { ok: false, reason: "Customer acceptance review not found." };
   const quotation = await db.customerQuotation.findUnique({ where: { id: review.quotationId }, include: { items: true } });
@@ -493,13 +495,14 @@ export async function processAcceptanceReviewUnattended(input: {
 
 export async function ensurePurchaseOrdersForSalesOrder(
   salesOrderId: string,
-  actor: { actorId: string; actorLabel: string },
+  actor: { actorId: string; actorLabel: string; draftOnly?:boolean },
 ): Promise<Array<{ id: string; poNumber: string; supplierName: string; status: string; messageStatus: string | null }>> {
   const policy = await policyRow();
   const ownerWorkflow = isOwnerApprovalWorkflow(policy);
   const permission = ownerWorkflow
     ? { allowed: Boolean(policy && !policy.pausedAt), reason: policy?.pausedAt ? "Sourcing automation is paused." : undefined }
     : purchasingPermission(policy);
+  if(actor.draftOnly&&(!ownerWorkflow||policy?.pausedAt))return [];
   const order = await db.salesOrder.findUnique({
     where: { id: salesOrderId },
     include: { lines: true, quotation: true },
@@ -640,6 +643,8 @@ export async function ensurePurchaseOrdersForSalesOrder(
   const created = await createSupplierPurchaseOrders({
     salesOrderId: order.id,
     selections,
+    approvalNoticeInAppOnly:actor.draftOnly===true,
+    partnerPurchaseSource:actor.draftOnly===true,
     userId: actor.actorId,
     actorLabel: actor.actorLabel,
     idempotencyKey: baseKey,
