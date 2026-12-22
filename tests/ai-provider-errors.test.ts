@@ -11,7 +11,8 @@ const config = vi.hoisted(() => ({
 }));
 
 vi.mock("../src/lib/env", () => ({ env: config }));
-vi.mock("../src/lib/limits", () => ({ aiBudgetStatus: async () => ({ allowed: true }) }));
+const budget = vi.hoisted(() => vi.fn(async () => ({ allowed: true })));
+vi.mock("../src/lib/limits", () => ({ aiBudgetStatus: budget }));
 vi.mock("../src/lib/ai/usage", () => ({ recordAiUsage: vi.fn(), estimateAiCostUsd: vi.fn() }));
 vi.mock("../src/lib/sourcing/research/costs", () => ({}));
 
@@ -27,6 +28,13 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+});
+
+it("makes no provider request when the spend check is unavailable", async () => {
+  budget.mockRejectedValueOnce(new Error("local metering unavailable"));
+  const provider=vi.fn(); vi.stubGlobal("fetch",provider);
+  await expect(completeJson(request,z.object({}))).resolves.toMatchObject({ok:false,budgetBlocked:true,failureKind:"budget_blocked"});
+  expect(provider).not.toHaveBeenCalled();
 });
 
 it("blocks Preview AI calls when a required variable is missing", async () => {

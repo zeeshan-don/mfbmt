@@ -127,14 +127,19 @@ export async function aiBudgetStatus(limit?: OrgLimits): Promise<{
   allowed: boolean;
   spentAed: number | null;
   budgetAed: number;
+  reason: "UNVALUED_CALLS" | "NO_FX" | "AT_LIMIT" | null;
   warning: "NONE" | "80" | "100";
 }> {
   const limits = limit ?? (await getOrgLimits());
-  const { start } = monthBounds();
+  const { start, end } = monthBounds();
   const sum = await db.aiUsage.aggregate({
-    where: { createdAt: { gte: start } },
+    where: { createdAt: { gte: start, lt: end } },
+    _count: { _all: true, estimatedCostUsd: true },
     _sum: { estimatedCostUsd: true },
   });
+  if (sum._count.estimatedCostUsd !== sum._count._all) {
+    return { allowed: false, spentAed: null, budgetAed: limits.monthlyAiBudgetAed, warning: "100", reason: "UNVALUED_CALLS" };
+  }
   const usd = sum._sum.estimatedCostUsd ?? 0;
   const rate = await getRate("USD", "AED").catch(() => null);
   // An unvalued budget must never fail open. Use the explicitly configured
@@ -144,13 +149,14 @@ export async function aiBudgetStatus(limit?: OrgLimits): Promise<{
   const effectiveRate = rate?.rate ?? fallbackRate;
   const spentAed = effectiveRate == null ? null : usd * effectiveRate;
   if (spentAed == null) {
-    return { allowed: false, spentAed: null, budgetAed: limits.monthlyAiBudgetAed, warning: "100" };
+    return { allowed: false, spentAed: null, budgetAed: limits.monthlyAiBudgetAed, warning: "100", reason: "NO_FX" };
   }
   const warning = spentAed >= limits.monthlyAiBudgetAed ? "100" : spentAed >= limits.monthlyAiBudgetAed * 0.8 ? "80" : "NONE";
   return {
     allowed: limits.monthlyAiBudgetAed === 0 ? false : spentAed < limits.monthlyAiBudgetAed,
     spentAed,
     budgetAed: limits.monthlyAiBudgetAed,
+    reason: warning === "100" ? "AT_LIMIT" : null,
     warning,
   };
 }

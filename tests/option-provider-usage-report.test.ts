@@ -7,6 +7,7 @@ import { runNextJob } from "../src/lib/workflow/process";
 import { discoverEnquiryLines } from "../src/lib/unattended/discovery";
 import { optionRetryTimer } from "../src/lib/unattended/optionDiscoveryRecovery";
 import { loadOptionProviderUsage, optionUsageEventType, recordOptionProviderUsage } from "../src/lib/unattended/optionUsage";
+import { aiBudgetStatus } from "../src/lib/limits";
 import { getMonthlyUsage, usageCsv } from "../src/lib/usage";
 
 vi.mock("../src/lib/env",async load=>{
@@ -80,6 +81,22 @@ it("rolls up four logged search phases, not SearchQuery rows or a mutable line s
  });}finally{timer.mockRestore();}
 },90000);
 
+it("distinguishes recorded free calls from missing AI valuation in reports and the paid budget gate", async () => {
+ const local=await tenant(),foreign=await tenant();
+ const ai=(organizationId:string,estimatedCostUsd:number|null)=>db.aiUsage.create({data:{organizationId,jobType:"cost-proof",provider:"local-fixture",model:"fixture",estimatedCostUsd}});
+ await runWithTenant({organizationId:foreign,source:"test"},()=>ai(foreign,null));
+ await runWithTenant({organizationId:local,source:"test"},async()=>{
+   await ai(local,0);
+   expect(await getMonthlyUsage()).toMatchObject({aiCalls:1,aiCostUsd:0,aiCostUnvaluedCalls:0});
+   expect((await aiBudgetStatus()).allowed).toBe(true);
+   await ai(local,0.25); await ai(local,null);
+   const mixed=await getMonthlyUsage();
+   expect(mixed).toMatchObject({aiCalls:3,aiCostUsd:null,aiCostAed:null,aiCostKnownSubtotalUsd:0.25,aiCostUnvaluedCalls:1});
+   expect(usageCsv(mixed)).toContain('"ai_cost_usd",""');
+   expect(usageCsv(mixed)).toContain('"ai_cost_unvalued_calls","1"');
+   expect(await aiBudgetStatus()).toMatchObject({allowed:false,spentAed:null,reason:"UNVALUED_CALLS"});
+ });
+});
 it("keeps missing provider counters unknown, and rejected foreign-source records do not add requests",async()=>{
  const local=await tenant(),foreign=await tenant();
  const foreignRow=await runWithTenant({organizationId:foreign,source:"test"},()=>intake(foreign,a,1,false));
