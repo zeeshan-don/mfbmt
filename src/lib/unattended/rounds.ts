@@ -235,6 +235,7 @@ async function discoverActiveEnquiries(policy: SourcingPolicyRecord, limit = 200
       organizationId,
       archivedAt: null,
       status: { notIn: ["CLOSED", "REJECTED", "IGNORED"] },
+      NOT: { items: { some: { sourceKey: { startsWith: "responses:" } } } },
     },
     select: { id: true },
     orderBy: { createdAt: "asc" },
@@ -310,6 +311,7 @@ async function upsertDemandsForRound(round: {
       organizationId,
       archivedAt: null,
       status: { notIn: ["CLOSED", "REJECTED", "IGNORED"] },
+      NOT: { items: { some: { sourceKey: { startsWith: "responses:" } } } },
       createdAt: { lte: round.cutoffAt },
     },
     include: {

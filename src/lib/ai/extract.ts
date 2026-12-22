@@ -596,6 +596,27 @@ function descriptionsOverlap(a: string, b: string): boolean {
 
 /** Rule-based line item parsing. Runs without an AI provider; lower confidence. */
 export function parseLineItems(text: string, sourceRef: string): ItemDraft[] {
+  // Numerals followed by punctuation are ambiguous in generic prose. For a complete
+  // physical list with an explicit terminal quantity/unit, keep the rows separate.
+  // Fall back to the regular reader for mixed tables, continuation clauses or uncertain layouts.
+  const numbered: ItemDraft[] = [];
+  const physical=text.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
+  let list=true;
+  for(const raw of physical){
+    const marker=raw.match(/^(\d{1,4})[.)]\s*(?=[A-Za-z])(.*)$/);
+    if(!marker){
+      if(!numbered.length&&/^(?:dear\b|(?:please|kindly)\s+(?:quote\b|provide (?:a |your )?quot(?:e|ation)\b))/i.test(raw)&&!/[0-9]/.test(raw))continue;
+      list=false;break;
+    }
+    const parsed=marker[2].match(/^(.+?)(?:\s*[-:|]\s*|\s+)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(pcs?|pieces?|nos?|each|ea|sets?|kg|kgs?|boxes?|rolls?|bags?|litres?|liters?)\.?$/i);
+    if(!parsed){list=false;break}
+    const q=Number(parsed[2].replace(/,/g,""));
+    if(!Number.isFinite(q)||q<=0||q>Number.MAX_SAFE_INTEGER){list=false;break}
+    const item=draftFor({description:parsed[1],quantity:q,unit:parsed[3],sourceRef,quote:raw});
+    if(!item){list=false;break}
+    numbered.push({...item,evidence:[...(item.evidence??[]),{field:"unit",value:parsed[3],quote:raw,sourceRef}]});
+  }
+  if(list&&numbered.length)return numbered;
   const interleaved = parseInterleavedRows(text, sourceRef);
   const segments = splitProductSegments(text);
   const items: ItemDraft[] = [];

@@ -1,0 +1,75 @@
+import { z } from "zod";
+import type { Prisma } from "@prisma/client";
+import { procurementUnit } from "../catalog/procurementUnits";
+import type { RasterProof } from "./responsesRaster";
+import {resolveOptionInventory} from "../unattended/optionInventory";
+import {parseEmailAddress} from "../intake/identity";
+import { checkInventoryForItem } from "../inventory/check";
+
+type Tx=Prisma.TransactionClient;
+type Current={sourceId:string;sourceVersion:string;body:string};
+type Result={ok:boolean;code:string;data?:unknown;evidenceRefs:string[];recordIds:string[];retryable:boolean};
+const reject=(code:string):Result=>({ok:false,code,evidenceRefs:[],recordIds:[],retryable:false});
+const row=z.object({sourceLine:z.number().int().min(1).max(100000),description:z.string().min(2).max(600),quantityText:z.string().max(40),unitText:z.string().min(1).max(24)}).strict();
+const batch=z.object({sourceId:z.string().min(1).max(200),sourceVersion:z.string().regex(/^[a-f0-9]{64}$/),rows:z.array(row).min(1).max(20)}).strict();
+const ids=z.object({lineIds:z.array(z.string().min(1).max(180)).min(1).max(20)}).strict();
+const normalized=(s:string)=>s.trim().replace(/\s+/g," ");
+const rx=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+// The model interprets the request. This adapter only binds an exact literal pair and a full description
+// back to the same current physical source line. Never infer a unit, item specification or missing count.
+export async function saveBodyDemand(tx:Tx,org:string,enquiryId:string,src:Current,args:unknown,raster:RasterProof|null=null):Promise<Result>{
+ const p=batch.safeParse(args);if(!p.success)return reject("INVALID_ARGUMENTS");
+ const image=raster?.id===p.data.sourceId&&raster.version===src.sourceVersion?raster:null;
+ if((!image&&p.data.sourceId!==src.sourceId)||p.data.sourceVersion!==src.sourceVersion)return reject("SOURCE_VERSION_MISMATCH");
+ const seen=new Set<number>(),source=src.body.split(/\r?\n/),out:string[]=[],accepted:number[]=[],held:{sourceLine:number;code:string}[]=[];
+ if(new Set(p.data.rows.map(r=>r.sourceLine)).size!==p.data.rows.length)return reject("DUPLICATE_SOURCE_LINE");
+ for(const r of p.data.rows){
+  const cell=image?.rows[r.sourceLine-1];const original=image?(cell?.cells.join("\t")??null):source[r.sourceLine-1],q=r.quantityText,u=r.unitText,d=normalized(r.description),unit=procurementUnit(u);
+  const fail=(code:string)=>held.push({sourceLine:r.sourceLine,code});
+  if(!original||seen.has(r.sourceLine)||original.length>1200){fail("INVALID_SOURCE_LINE");continue}seen.add(r.sourceLine);
+  if(!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(q)||!unit||!/[A-Za-z]/.test(d)){fail("UNSUPPORTED_QUANTITY_OR_UNIT");continue}
+  const quantity=Number(q.replace(/,/g,""));if(!Number.isFinite(quantity)||quantity<=0||quantity>Number.MAX_SAFE_INTEGER){fail("QUANTITY_OUT_OF_RANGE");continue}
+  const physical=normalized(original);const quoted=rx(d),amount=rx(q)+"\\s*"+rx(u);
+  const numbered="(?:\\d{1,4}[.)]\\s*(?=[^0-9])|[-•]\\s+)?";
+  const trailing=new RegExp("^"+numbered+quoted+"(?:\\s*[-:|;]\\s*|\\s+)"+amount+"[.;]?$","u");
+  const leading=new RegExp("^"+numbered+amount+"(?:\\s*[-:|;]\\s*|\\s+)"+quoted+"[.;]?$","u");
+  const bound=cell?cell.cells[0]===String(r.sourceLine)&&cell.cells[1]===d&&cell.cells[2]===q&&cell.cells[3]===u:!image&&(trailing.test(physical)||leading.test(physical));
+  if(!bound){fail("ROW_LITERAL_NOT_BOUND");continue}
+  const sourceKey="responses:"+src.sourceId+":"+(image?"a:"+image.id+":":"")+r.sourceLine;
+  const prior=await tx.enquiryItem.findFirst({where:{organizationId:org,enquiryId,sourceKey},select:{id:true,description:true,quantity:true,unit:true,extractedJson:true}});
+  if(prior){if(prior.description!==d||prior.quantity!==quantity||prior.unit!==unit||JSON.parse(prior.extractedJson??"{}").sourceVersion!==src.sourceVersion){fail("ROW_VERSION_CONFLICT");continue}out.push(prior.id);accepted.push(r.sourceLine);continue}
+  const created=await tx.enquiryItem.create({data:{organizationId:org,enquiryId,sourceKey,lineNo:r.sourceLine,description:d,rawText:original,quantity,unit,sourceRef:image?"attachment:"+image.id+"#row="+r.sourceLine:"message:"+src.sourceId+"#L"+r.sourceLine,extractedJson:JSON.stringify({engine:"RESPONSES",sourceVersion:src.sourceVersion,sourceId:src.sourceId,sourceLine:r.sourceLine,quantityText:q,unitText:u,descriptionEvidence:d,level:image?"VERIFIED_IMAGE_CELLS":"CURRENT_LINE_LITERAL",...(image&&cell?{raster:{attachmentId:image.id,sha256:image.sha256,role:"BUYER_RFQ_DEMAND_TABLE",cellBounds:cell.bounds}}:{})}),reviewStatus:"PENDING",sourcingStatus:"NOT_STARTED"},select:{id:true}});
+  out.push(created.id);accepted.push(r.sourceLine);
+ }
+ return {ok:out.length>0,code:held.length?"SOURCE_ROWS_PARTIALLY_BOUND":"DEMAND_ROWS_STORED",data:{accepted,held},evidenceRefs:[src.sourceId],recordIds:out,retryable:false};
+}
+export async function readStock(tx:Tx,org:string,enquiryId:string,src:Current,args:unknown):Promise<Result>{
+ const p=ids.safeParse(args);if(!p.success||new Set(p.data.lineIds).size!==p.data.lineIds.length)return reject("INVALID_LINE_IDS");
+ const rows=await tx.enquiryItem.findMany({where:{organizationId:org,enquiryId,id:{in:p.data.lineIds},retiredAt:null,sourceKey:{startsWith:"responses:"+src.sourceId+":"}},orderBy:{lineNo:"asc"}});
+ if(rows.length!==p.data.lineIds.length||rows.some(r=>JSON.parse(r.extractedJson??"{}").sourceVersion!==src.sourceVersion))return reject("LINE_SCOPE_OR_VERSION_MISMATCH");
+ const organization=await tx.organization.findUnique({where:{id:org},select:{inventoryMode:true}});
+ const message=await tx.message.findFirst({where:{id:src.sourceId,organizationId:org,enquiryId},select:{fromAddress:true,enquiry:{select:{contactId:true}}}});
+ const addr=parseEmailAddress(message?.fromAddress??"");
+ const buyer=message?.enquiry?.contactId&&addr?await tx.contact.findFirst({where:{id:message.enquiry.contactId,organizationId:org,kind:"CUSTOMER",email:{equals:addr,mode:"insensitive"}},select:{id:true}}):null;
+ const policy=buyer?await tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{organizationId:true,escalationJson:true}}):null;
+ // All active lines participate in duplicate-SKU exclusion, even when the model requests one sub-batch.
+ const all=policy?await tx.enquiryItem.findMany({where:{enquiryId,organizationId:org,retiredAt:null},select:{id:true,description:true,quantity:true,unit:true}}):[];
+ const briefs=all.filter(b=>b.quantity!=null&&b.unit).map(b=>({lineId:b.id,description:b.description,quantity:b.quantity!,unit:b.unit!}));
+ const lines=[];
+ for(const r of rows){
+  const o=await checkInventoryForItem(r.id);
+  const known=organization?.inventoryMode!=="SOURCING_FIRST"&&!o.stale&&!!o.matchedProductId&&["EXACT","EQUIVALENT"].includes(o.matchStatus??"")&&["AVAILABLE","PARTIAL","NONE"].includes(o.status);
+  const status=known?(o.status==="AVAILABLE"?"CONFIRMED_COVERED":o.status==="PARTIAL"?"CONFIRMED_PARTIAL":"CONFIRMED_SHORT"):"UNKNOWN";
+  let evidence={id:r.id,status,fromStock:known?o.fromStock:null,toSource:known?o.toSource:null,productId:o.matchedProductId,match:o.matchStatus as string|null,reason:o.note,checkedAt:new Date().toISOString(),basis:known?"PHYSICAL_MATCH":"UNKNOWN"};
+  const brief=briefs.find(b=>b.lineId===r.id);
+  if(!known&&policy&&brief&&addr){
+   const now=new Date(),provisional=await resolveOptionInventory(tx,{organizationId:org,buyerAddress:addr,brief,briefs,policy,now,stored:{inventoryStatus:"UNCHECKED",quantityFromStock:0,quantityToSource:null,matchedProductId:null,stockMatchStatus:null,checkedAt:null,stale:false}});
+   if(provisional.matchedProductId&&provisional.stockMatchStatus==="EXACT"&&!provisional.stale&&provisional.checkedAt&&["AVAILABLE","PARTIAL","NONE"].includes(provisional.inventoryStatus)){
+    evidence={...evidence,status:provisional.inventoryStatus==="AVAILABLE"?"CONFIRMED_COVERED":provisional.inventoryStatus==="PARTIAL"?"CONFIRMED_PARTIAL":"CONFIRMED_SHORT",fromStock:provisional.quantityFromStock,toSource:provisional.quantityToSource,productId:provisional.matchedProductId,match:provisional.stockMatchStatus,reason:"Fresh warehouse ledger for the buyer's configured wording/unit/SKU; planning only, not an allocation or a price.",basis:"BUYER_CONFIGURED_SKU_INFORMATIONAL"};
+   }
+  }
+  await tx.enquiryItem.updateMany({where:{id:r.id,enquiryId,organizationId:org,retiredAt:null},data:{inventoryStatus:known?o.status:"UNCHECKED",inventoryCheckedAt:new Date(evidence.checkedAt),stockIsStale:o.stale,stockMatchStatus:o.matchStatus,matchedProductId:known?o.matchedProductId:null,quantityFromStock:known?o.fromStock:0,quantityToSource:known&&o.toSource!=null?o.toSource:0,matchedStockJson:JSON.stringify({engine:"RESPONSES",sourceVersion:src.sourceVersion,coverage:evidence})}});
+  lines.push(evidence);
+ }
+ return {ok:true,code:"INVENTORY_OBSERVED",data:{lines},recordIds:rows.map(r=>r.id),evidenceRefs:[src.sourceId],retryable:false};
+}

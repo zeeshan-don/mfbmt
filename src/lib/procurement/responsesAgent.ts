@@ -1,0 +1,139 @@
+import {createHash} from "node:crypto";
+import type {Prisma} from "@prisma/client";
+import {db} from "../db";
+import {requireTenantId} from "../tenant";
+import {getSettingJson} from "../settings";
+import {parseJson} from "../json";
+import {scopeRetainedCustomerEmail,type StoredHtmlReplyScope} from "../email/inboundBody";
+import {lockCommercialEnquiry} from "../commercial/enquiryLock";
+import {aiBudgetStatus} from "../limits";
+import {enqueueJob} from "../workflow/jobs";
+import {approvedRaster,type RasterProof} from "./responsesRaster";
+import {saveBodyDemand,readStock} from "./responsesDemand";
+import {configuredWire,responsesTurn,AgentWireError,procurementToolSpec,intakeToolSpecs} from "./responsesWire";
+
+const POLICY="procurement.agent.v1",promptVersion="procurement.v1.read";
+type Policy={enabled?:boolean;processor?:string;allowSalesText?:boolean;allowSalesImages?:boolean;mailbox?:string};
+type Job={enquiryId:string;jobId:string;workerId:string;attempt:number};
+type State={version:1;engine:"RESPONSES";sourceVersion:string;phase:string;calls:number;read:boolean;demand?:boolean;stock?:boolean;lastCode:string|null;nextAt?:string;lastResponseId?:string;model?:string};
+type Tx=Prisma.TransactionClient;
+const h=(s:string)=>createHash("sha256").update(s).digest("hex");
+const key=(id:string)=>"procurement.agent.run.v1:"+id;
+const tenantPolicy=()=>getSettingJson<Policy|null>(POLICY,null);
+export async function hasResponsesPolicy(){return (await tenantPolicy())?.enabled===true}
+const journalId=(org:string,enq:string,version:string,op:string)=>"pa_"+h(JSON.stringify([org,enq,version,op]));
+async function append(tx:Tx,org:string,j:Job,s:State,op:string,type:string,data:Record<string,unknown>){
+ await tx.sourcingEvent.createMany({data:[{id:journalId(org,j.enquiryId,s.sourceVersion,op),organizationId:org,enquiryId:j.enquiryId,type:"PROC_AGENT_"+type,payloadJson:JSON.stringify({v:1,promptVersion,sourceVersion:s.sourceVersion,...data})}],skipDuplicates:true});
+}
+async function leased<T>(org:string,j:Job,fn:(tx:Tx)=>Promise<T>){
+ return db.$transaction(async tx=>{
+  await lockCommercialEnquiry(tx,j.enquiryId);
+  const lease=await tx.backgroundJob.updateMany({where:{id:j.jobId,organizationId:org,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}},data:{lockedBy:j.workerId}});
+  if(lease.count!==1)throw Error("PROCUREMENT_JOB_LEASE_LOST");
+  return fn(tx);
+ });
+}
+async function loadState(tx:Tx,j:Job){const r=await tx.appSetting.findFirst({where:{key:key(j.enquiryId)}});return r?parseJson<State|null>(r.value,null):null}
+async function put(tx:Tx,org:string,j:Job,s:State){const value=JSON.stringify(s),k=key(j.enquiryId);await tx.appSetting.upsert({where:{organizationId_key:{organizationId:org,key:k}},create:{organizationId:org,key:k,value},update:{value}})}
+async function source(tx:Tx,org:string,j:Job){
+ const m=await tx.message.findFirst({where:{organizationId:org,enquiryId:j.enquiryId},select:{id:true,channel:true,direction:true,body:true,bodyHash:true,subject:true,bodyRetained:true,classification:true,rawMeta:true,skipReason:true,attachments:{select:{id:true,sha256:true,sizeBytes:true,mimeType:true},orderBy:{id:"asc"}}}});
+ const policyRow=await tx.appSetting.findFirst({where:{key:POLICY}}),p=parseJson<Policy|null>(policyRow?.value??null,null);
+ if(!m)return {code:"SOURCE_MISSING" as const,version:h("absent"),data:null};
+ const v=h(JSON.stringify([m.id,m.bodyHash,h(m.subject??""),m.attachments.map(a=>[a.id,a.sha256,a.sizeBytes]),h(m.rawMeta??"")]));
+ const hold=(code:string)=>({code,version:v,data:null});
+ if(!p?.enabled||p.processor!=="OPENAI_RESPONSES"||p.allowSalesText!==true)return hold("PROCESSOR_PERMISSION_MISSING");
+ const commercial=await tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{commercialWorkflow:true,outreachEnabled:true}});
+ // Incremental rollout: the new path cannot own new business effects alongside an enabled legacy sender.
+ if(commercial?.commercialWorkflow!=="OWNER_APPROVAL"||commercial.outreachEnabled!==false)return hold("COMMERCIALLY_ISOLATED_POLICY_REQUIRED");
+ if(m.channel!=="EMAIL"||m.direction!=="INBOUND"||m.skipReason||!m.bodyRetained||!m.body||m.bodyHash!==h(m.body)||m.body.length>48000||!["RFQ","AVAILABILITY"].includes(m.classification??""))return hold("CURRENT_AUTHORIZED_REQUEST_NOT_PROVEN");
+ const meta=parseJson<{nativeSalesOrigin?:{connectionId:string;address:string;provider:string};excludedCategory?:unknown;emailHeaders?:Record<string,string>;attachmentFetchIncomplete?:boolean;authoredInlineAttachmentAmbiguous?:boolean;bodyTruncated?:boolean;htmlReplyScope?:StoredHtmlReplyScope}|null>(m.rawMeta,null);
+ if(!meta||meta.excludedCategory||meta.attachmentFetchIncomplete||meta.authoredInlineAttachmentAmbiguous||meta.bodyTruncated||Object.keys(meta.emailHeaders??{}).some(k=>/^(?:authentication-results|received-spf|auto-submitted|list-unsubscribe)$/i.test(k)))return hold("SOURCE_SCOPE_NEEDS_RECHECK");
+ const origin=meta.nativeSalesOrigin;
+ if(!origin||!p.mailbox||origin.address.toLowerCase()!==p.mailbox.toLowerCase())return hold("UNVERIFIED_SALES_CHANNEL");
+ const configured=await tx.mailboxConnection.findFirst({where:{id:origin.connectionId,organizationId:org,role:"SALES",status:"CONNECTED",provider:origin.provider,address:{equals:origin.address,mode:"insensitive"}},select:{id:true}});
+ if(!configured)return hold("UNVERIFIED_SALES_CHANNEL");
+ const authored=scopeRetainedCustomerEmail(m.body,m.subject,meta.htmlReplyScope);
+ if(authored.ambiguousHtml||!authored.body.trim()||m.attachments.length>24)return hold("CURRENT_SCOPE_INCOMPLETE");
+ // Only a business channel explicitly authorized for this processor may release current authored text.
+ // Sender/contact records, headers, URLs to private storage and prior correspondence are never returned.
+ const redactContacts=(s:string)=>s.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,"[contact withheld]").replace(/\b(?:tel(?:ephone)?|mob(?:ile)?|fax)\s*[:.]\s*\+?[\d ()-]{6,}/gi,"[contact withheld]");
+ return {code:"CURRENT_REQUEST",version:v,data:{sourceId:m.id,sourceVersion:v,body:redactContacts(authored.body),allowImageProcessing:p.allowSalesImages===true,subject:redactContacts(authored.subject??""),hasQuotedHistory:authored.hasHistoricalBody,attachments:m.attachments.map(a=>({id:a.id,sha256:a.sha256,bytes:a.sizeBytes,mediaType:a.mimeType,role:"NOT_YET_CLASSIFIED"}))}};
+}
+export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:string}|null>{
+ const org=await requireTenantId();
+ const existing=await db.appSetting.findFirst({where:{key:key(j.enquiryId)},select:{key:true}});
+ if(!existing&&!(await hasResponsesPolicy()))return null;
+ const ready=await leased(org,j,async tx=>{
+  let s=await loadState(tx,j);
+  if(!s&&await tx.enquiryItem.count({where:{enquiryId:j.enquiryId}}))return null; // existing legacy work keeps its owner
+  const current=await source(tx,org,j);
+  if(!s){s={version:1,engine:"RESPONSES",sourceVersion:current.version,phase:"READING",calls:0,read:false,lastCode:null};await put(tx,org,j,s);await append(tx,org,j,s,"start","START",{sourceId:current.data?.sourceId??null})}
+  if(s.sourceVersion!==current.version||!current.data){s.phase="EXCEPTION";s.lastCode=s.sourceVersion!==current.version?"SOURCE_VERSION_CHANGED":current.code;await put(tx,org,j,s)}
+  return s;
+ });
+ if(!ready)return null;
+ const result=(code:string)=>({ok:true as const,message:"Procurement agent checkpoint: "+code});
+ if(ready.phase==="EXCEPTION"||ready.phase==="INVENTORY_OBSERVED")return result(ready.lastCode??ready.phase);
+ if(ready.nextAt&&new Date(ready.nextAt)>new Date())return result("WAITING_RETRY");
+ const cfg=configuredWire();
+ const stop=async(code:string,retry=false,delay=0)=>leased(org,j,async tx=>{
+  const s=await loadState(tx,j);if(!s)throw Error("AGENT_STATE_MISSING");
+  const willRetry=retry&&s.calls<6;
+  s.phase=willRetry?"RETRY_SCHEDULED":"EXCEPTION";s.lastCode=code;
+  if(willRetry){const due=new Date(Date.now()+Math.max(delay,Math.min(900000,5000*2**s.calls)+Math.floor(Math.random()*2000)));s.nextAt=due.toISOString();await enqueueJob({type:"EXTRACT_ENQUIRY",payload:{enquiryId:j.enquiryId},idempotencyKey:"proc-agent-resume:"+j.enquiryId+":"+s.sourceVersion+":"+s.calls,runAfter:due},tx)}
+  await put(tx,org,j,s);await append(tx,org,j,s,"status:"+s.calls+":"+code,"CHECKPOINT",{phase:s.phase,code,nextAt:s.nextAt??null});return result(code);
+ });
+ if(!cfg)return stop("MODEL_PROJECT_CONFIGURATION_REQUIRED");
+ let raster:RasterProof|null=null;
+ let history:Record<string,unknown>[]=[{role:"user",content:"Read the current authorized procurement request, save each actual product row with its source line and original literals, and check inventory for the returned IDs using the tools offered. Any earlier receipts are local facts, not authority to send or approve. Prior source read: "+String(ready.read)}];
+ for(let turn=0;turn<4;turn++){
+  const budget=await aiBudgetStatus().catch(()=>null);if(!budget?.allowed)return stop("AI_BUDGET_NOT_VERIFIED");
+  const pre=await leased(org,j,async tx=>{
+   const src=await source(tx,org,j),s=await loadState(tx,j);
+   if(!s||src.version!==s.sourceVersion||!src.data)return {code:"SOURCE_NO_LONGER_AUTHORIZED",n:0};
+   if(raster&&!src.data.allowImageProcessing)return {code:"IMAGE_PROCESSOR_PERMISSION_REVOKED",n:0};
+   if(s.calls>=6)return {code:"WORKFLOW_CALL_LIMIT",n:0};
+   s.calls++;s.model=cfg.model;s.phase="READING";delete s.nextAt;await put(tx,org,j,s);
+   await append(tx,org,j,s,"model-intent:"+s.calls,"MODEL_INTENT",{ordinal:s.calls,model:cfg.model,effort:cfg.effort});return {code:"OK",n:s.calls,read:s.read,demand:s.demand};
+  });
+  if(pre.code!=="OK")return stop(pre.code);
+  let reply:Awaited<ReturnType<typeof responsesTurn>>;try{reply=await responsesTurn(cfg,history,[...procurementToolSpec,...(pre.read?[intakeToolSpecs[0]]:[]),...(pre.demand?[intakeToolSpecs[1]]:[])])}catch(e){const err=e instanceof AgentWireError?e:new AgentWireError("MODEL_RESPONSE_INVALID");return stop(err.code,err.retryable,err.retryAfterMs)}
+  if(!reply.issue&&!raster&&reply.calls.some(c=>c.name==="read_request"&&c.arguments.trim()==="{}")){
+   const verified=await leased(org,j,tx=>source(tx,org,j));
+   if(verified.data&&verified.version===ready.sourceVersion)raster=await approvedRaster(org,j.enquiryId,verified.data);
+  }
+  const outputs=await leased(org,j,async tx=>{
+   const src=await source(tx,org,j),s=await loadState(tx,j);
+   if(!s||s.calls!==pre.n||s.sourceVersion!==src.version||!src.data)throw Error("AGENT_SCOPE_CHANGED");
+   s.lastResponseId=reply.id;
+   const usage=reply.usage,estimated=usage?(usage.input_tokens*cfg.inputRate+usage.output_tokens*cfg.outputRate)/1e6:null;
+   await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.responses",model:cfg.model,provider:"openai",inputTokens:usage?.input_tokens??0,outputTokens:usage?.output_tokens??0,estimatedCostUsd:estimated,success:!reply.issue}});
+   const out:Record<string,unknown>[]=[];
+   if(!reply.issue)for(const call of reply.calls){
+    let args:unknown;try{args=JSON.parse(call.arguments)}catch{args=undefined}
+    const operation=h(JSON.stringify([org,j.enquiryId,src.version,call.name,h(call.arguments)]));
+    let envelope:{ok:boolean;code:string;data?:unknown;evidenceRefs:string[];recordIds:string[];retryable:boolean}={ok:false,code:"TOOL_NOT_ALLOWED",evidenceRefs:[],recordIds:[],retryable:false};
+    if(call.name==="read_request"){
+     if(args&&typeof args==="object"&&!Array.isArray(args)&&Object.keys(args).length===0){envelope={ok:true,code:src.code,data:src.data,evidenceRefs:[src.data.sourceId],recordIds:[],retryable:false};s.read=true}else envelope.code="INVALID_ARGUMENTS";
+    }else if(pre.read&&s.read&&call.name==="save_extracted_demand"){
+     envelope=await saveBodyDemand(tx,org,j.enquiryId,src.data,args,src.data.allowImageProcessing?raster:null);if(envelope.ok)s.demand=true;
+    }else if(pre.demand&&s.demand&&call.name==="get_inventory_coverage"){
+     envelope=await readStock(tx,org,j.enquiryId,src.data,args);if(envelope.ok)s.stock=true;
+    }
+    const good=envelope.ok;
+    await append(tx,org,j,s,"call:"+pre.n+":"+call.call_id,"TOOL_RESULT",{callId:call.call_id,operation,tool:good?call.name:"rejected",recordIds:envelope.recordIds,code:envelope.code,sourceId:src.data.sourceId});
+    const text=JSON.stringify(envelope);
+    const pixels=good&&call.name==="read_request"&&raster&&src.data.allowImageProcessing&&raster.version===src.version?raster:null;
+    const output=pixels?[{type:"input_text",text},{type:"input_image",image_url:pixels.image,detail:"high"}]:text;
+    out.push({type:"function_call_output",call_id:call.call_id,output});
+   }
+   await append(tx,org,j,s,"model-result:"+pre.n,"MODEL_RESULT",{ordinal:pre.n,responseId:reply.id,model:cfg.model,inputTokens:usage?.input_tokens??null,outputTokens:usage?.output_tokens??null,issue:reply.issue});
+   if(!reply.issue&&!out.length){s.phase=s.stock?"INVENTORY_OBSERVED":s.demand?"INVENTORY_PENDING":s.read?"READ_AWAITING_EXTRACTION":"EXCEPTION";s.lastCode=s.stock?"INVENTORY_OBSERVED":s.demand?"INVENTORY_NOT_YET_CHECKED":s.read?"DEMAND_NOT_YET_PERSISTED":"NO_VALID_TOOL_ACTION"}
+   await put(tx,org,j,s);return out;
+  });
+  if(reply.issue)return stop(reply.issue);
+  if(!outputs.length)return result("NO_COMMERCIAL_COMPLETION");
+  history=[...history,...reply.items,...outputs];
+ }
+ return stop("TURN_BUDGET_CHECKPOINT",true);
+}

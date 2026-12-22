@@ -69,6 +69,8 @@ import type { ExtractedTable } from "../intake/documents-core";
 import { env } from "../env";
 
 export type IngestInput = {
+  /** Internal mailbox adapter provenance; never derived from an email header or tool argument. */
+  nativeSalesOrigin?: {connectionId:string; address:string; provider:"GMAIL"|"MICROSOFT365"};
   channel: "WHATSAPP" | "EMAIL" | "MANUAL" | "DEMO";
   externalMessageId: string;
   from: string;
@@ -281,6 +283,7 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
       processingStatus: excluded ? "IGNORED" : "QUEUED",
       rawMeta: stringifyJson({
         channel: input.channel,
+        nativeSalesOrigin: !excluded && input.channel === "EMAIL" ? input.nativeSalesOrigin : undefined,
         excludedCategory: excluded ? (exclusion?.category ?? null) : null,
         emailHeaders: excluded ? null : (input.headers ?? null),
         attachmentFetchIncomplete: !excluded && input.channel==="EMAIL" && input.attachmentFetchIncomplete===true ? true : undefined,
@@ -556,7 +559,9 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     (emailFrom.contradictory || !emailFrom.address || contact?.kind!=="CUSTOMER" || hasRecordedEmailAuthenticationFailure(senderHeaders)));
   const unestablishedWaImage=message.channel==="WHATSAPP"&&unknownSender&&
     parseJson<{whatsappNativeImage?:boolean}>(message.rawMeta,{}).whatsappNativeImage===true;
-  const allowAi = !unestablishedWaImage && !unestablishedImageSender && !emailFrom?.contradictory && (!unknownSender || env.AI_FOR_UNKNOWN_SENDERS === "true");
+  // Once a tenant selects the procurement processor, do not transmit the same source to a legacy classifier.
+  const procurementAgent = await (await import("../procurement/responsesAgent")).hasResponsesPolicy();
+  const allowAi = !procurementAgent && !unestablishedWaImage && !unestablishedImageSender && !emailFrom?.contradictory && (!unknownSender || env.AI_FOR_UNKNOWN_SENDERS === "true");
 
   const authored=message.channel==="EMAIL" ? scopeRetainedCustomerEmail(message.body??"",message.subject,
     parseJson<{htmlReplyScope?:StoredHtmlReplyScope}>(message.rawMeta,{}).htmlReplyScope) : null;

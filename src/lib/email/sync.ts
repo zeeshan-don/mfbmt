@@ -197,7 +197,7 @@ export type SyncResult = {
   mailboxes?: Array<{ role: string; address: string; ok: boolean; processed: number; skipped: number; failed: number; detail: string }>;
 };
 
-type MailboxContext = { role: MailboxRole; address: string } | null;
+type MailboxContext = { role: MailboxRole; address: string; connectionId?: string } | null;
 
 const emptyResult = (detail: string, ok = false): SyncResult => ({
   ok,
@@ -302,7 +302,7 @@ export async function syncEmailIntake(
 
 async function syncOneSplitMailbox(row: MailboxRow, trigger: "poll" | "push" | "manual" | "initial"): Promise<SyncResult> {
   const role = row.role as MailboxRole;
-  const context: MailboxContext = { role, address: row.address };
+  const context: MailboxContext = { role, address: row.address, connectionId: row.id };
   const config = parseJson<EmailConfig>(row.configJson ?? "{}", {});
   const provider = row.provider === "GMAIL" ? "gmail" : row.provider === "ZOHO_MAIL" ? "zoho" : "microsoft365";
   const token = await getMailboxAccessToken(row);
@@ -696,6 +696,7 @@ async function gmailMessage(
 
   const result = await ingestInboundMessage({
     channel: "EMAIL",
+    nativeSalesOrigin: mailboxContext?.role==="SALES" && mailboxContext.connectionId ? {connectionId:mailboxContext.connectionId,address:mailboxContext.address,provider:"GMAIL"} : undefined,
     externalMessageId: messageId,
     from,
     fromName: parseEmailDisplayName(rawFrom),

@@ -8,7 +8,8 @@ import type { RequestedOptions } from "../workflow/sourceBackedOptions";
 import type { OptionsStock } from "./optionSourcingBasis";
 
 type Binding={buyerAddress:string;description:string;orderUnit:string;productId:string;sku:string;validUntil:string};
-type Context={organizationId:string;buyerAddress:string;brief:RequestedOptions;briefs:Iterable<RequestedOptions>;
+type StockBrief=Pick<RequestedOptions,"lineId"|"description"|"unit"|"quantity">;
+type Context={organizationId:string;buyerAddress:string;brief:StockBrief;briefs:Iterable<StockBrief>;
  policy:{organizationId:string;escalationJson:string|null};now:Date;stored:OptionsStock};
 const wording=(s:string)=>s.normalize("NFC").toLowerCase().trim().replace(/\s+/g," ");
 const record=(v:unknown):v is Record<string,unknown>=>typeof v==="object"&&v!==null&&!Array.isArray(v);
@@ -30,7 +31,7 @@ export async function resolveOptionInventory(c:Pick<Prisma.TransactionClient,"pr
  const settings=parseJson<unknown>(i.policy.escalationJson,null);
  if(!record(settings)||!Array.isArray(settings.optionInventoryBindings)||settings.optionInventoryBindings.length>300)return fallback;
  const valid=settings.optionInventoryBindings.filter(v=>binding(v,i.now)&&v.buyerAddress.trim().toLowerCase()===i.buyerAddress.toLowerCase().trim()) as Binding[];
- const matches=(b:RequestedOptions)=>valid.filter(v=>wording(v.description)===wording(b.description)&&procurementUnit(v.orderUnit)!==null&&procurementUnit(v.orderUnit)===procurementUnit(b.unit));
+ const matches=(b:StockBrief)=>valid.filter(v=>wording(v.description)===wording(b.description)&&procurementUnit(v.orderUnit)!==null&&procurementUnit(v.orderUnit)===procurementUnit(b.unit));
  const selected=matches(i.brief);
  if(selected.length!==1)return fallback;
  const [bound]=selected;

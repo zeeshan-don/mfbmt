@@ -121,6 +121,8 @@ export async function processJob(jobId: string, workerId: string): Promise<{ ok:
     }
     case JOB_TYPES.EXTRACT_ENQUIRY: {
       if (!payload.enquiryId) throw new InvalidJobPayloadError("Missing enquiryId");
+      const agentResult=await (await import("../procurement/responsesAgent")).runResponsesExtraction({enquiryId:payload.enquiryId,jobId:job.id,workerId,attempt:job.attempts});
+      if(agentResult) return agentResult;
       const fence = job.status === "PROCESSING" && job.lockedBy === workerId
         ? await beginEmailExtraction({ jobId: job.id, organizationId: job.organizationId,
           enquiryId: payload.enquiryId, workerId, attempt: job.attempts })
