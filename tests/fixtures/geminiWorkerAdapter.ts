@@ -61,14 +61,14 @@ export function createGeminiWorkerAdapter(send:Send,limit=24):typeof responsesTu
   const check=result.safeParse(raw);if(!check.success)fail("GEMINI_TEST_INVALID_RESPONSE");
   const {candidates,usageMetadata:u}=check.data;const native=candidates[0].content;const ops=native.parts.flatMap(p=>p.functionCall?[p.functionCall]:[]);
   if(ops.length>1||native.parts.some(p=>p.functionCall&&p.text!==undefined)||(!ops.length&&!native.parts.some(p=>typeof p.text==="string"&&p.text.trim().length&&!p.thought)))fail("GEMINI_TEST_INVALID_RESPONSE");
+  const output=(u.candidatesTokenCount??0)+(u.thoughtsTokenCount??0);
+  if(u.totalTokenCount!==u.promptTokenCount+output)fail("GEMINI_TEST_USAGE_UNACCOUNTED");
   const id=check.data.responseId??"gemini-local-"+randomUUID();const calls:Awaited<ReturnType<typeof responsesTurn>>["calls"]=[],items:Item[]=[];
   if(ops.length){const op=ops[0],callId=op.id??"gemini-call-"+randomUUID(),args=JSON.stringify(op.args);
    if(!declarations.some(d=>d.name===op.name)||memory.has(callId)||args.length>12000)fail("GEMINI_TEST_UNOFFERED_OR_DUPLICATE");
    memory.set(callId,{turn:native,name:op.name,args,nativeId:op.id});
    const c={type:"function_call" as const,id:callId,call_id:callId,name:op.name,arguments:args};calls.push(c);items.push(c);
   }
-  const output=(u.candidatesTokenCount??0)+(u.thoughtsTokenCount??0);
-  if(u.totalTokenCount!==u.promptTokenCount+output)fail("GEMINI_TEST_USAGE_UNACCOUNTED");
   return {id,usage:{input_tokens:u.promptTokenCount,output_tokens:output},calls,items,issue:null};
  };
 }

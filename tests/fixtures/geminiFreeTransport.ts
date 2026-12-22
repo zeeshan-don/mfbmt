@@ -1,0 +1,37 @@
+import {request} from "node:https";
+import {setTimeout as sleep} from "node:timers/promises";
+import type {NativeRequest} from "./geminiWorkerAdapter";
+/** Explicit opt-in, single run: the caller must first verify THIS key's
+ * AI Studio project is Free (not paid or Payment required), then verify a
+ * nonzero model quota. No environment file is loaded by this module. */
+export function prepareGeminiFreeTransport(){
+ const flag="SYNTHETIC_FREE_PROJECT_VERIFIED",model="gemini-3.1-flash-lite";
+ if(process.env.ARGUS_TEST_GEMINI_LIVE!==flag||process.env.ARGUS_TEST_GEMINI_MODEL_QUOTA!=="VERIFIED_FREE"||
+    process.env.ARGUS_TRANSPORT!=="recording"||process.env.NODE_ENV!=="test"||
+    process.env.WEB_SEARCH_PROVIDER!=="none"||process.env.EMAIL_INTAKE_PROVIDER!=="none"||
+    process.env.AI_PROVIDER!=="none"||!process.env.NODE_OPTIONS?.includes("gemini-only-network.cjs")||
+    !process.env.NODE_OPTIONS?.includes("private-env.cjs")||new URL(process.env.DATABASE_URL!).hostname!=="127.0.0.1")throw Error("Free-only synthetic test isolation required");
+ const key=process.env.ARGUS_TEST_GEMINI_KEY;if(!key||!/^(?:AIza[A-Za-z0-9_-]{32,48}|AQ\.[A-Za-z0-9_.-]{30,400})$/.test(key))throw Error("Dedicated verified test key not supplied");
+ const url=new URL("https://generativelanguage.googleapis.com/v1beta/models/"+model+":generateContent");let count=0,last=0,failed=false;
+ const receipt:{attempt:number;http:number;tools:string[];tokens:number;requestId:string|null}[]=[];
+ return {receipt,send:async(body:NativeRequest):Promise<unknown>=>{
+   if(failed||count>=24)throw Error("Single run stopped; no retry");
+   const data=JSON.stringify(body);
+   if(data.length>160000||data.includes("data:image")||data.includes("Commercial evidence JWS:")||/AIza[\w-]{30,}/.test(data)||data.includes(key))throw Error("Unsafe or oversized model input");
+   const wait=4400-(Date.now()-last);if(wait>0)await sleep(wait);last=Date.now();count++;
+   return new Promise((resolve,reject)=>{
+    const rec={attempt:count,http:0,tools:[] as string[],tokens:0,requestId:null as string|null};receipt.push(rec);
+    const stop=(m:string)=>{failed=true;reject(Error(m))};
+    const req=request(url,{method:"POST",agent:false,rejectUnauthorized:true,headers:{"content-type":"application/json","x-goog-api-key":key,"content-length":Buffer.byteLength(data)},signal:AbortSignal.timeout(30000)},res=>{
+      const chunks:Buffer[]=[];let size=0;rec.http=res.statusCode??0;
+      if(rec.http!==200){res.resume();stop("Gemini HTTP "+rec.http+"; no retry");return}
+      res.on("data",(b:Buffer)=>{size+=b.length;if(size>600000){res.destroy();stop("Gemini response too large")}else chunks.push(b)});
+      res.on("error",()=>stop("Gemini response interrupted; no retry"));
+      res.on("end",()=>{try{const raw=JSON.parse(Buffer.concat(chunks).toString("utf8"));rec.requestId=typeof raw.responseId==="string"&&/^[\w.:-]{1,170}$/.test(raw.responseId)?raw.responseId:null;
+       rec.tokens=typeof raw.usageMetadata?.totalTokenCount==="number"?raw.usageMetadata.totalTokenCount:0;
+       rec.tools=(raw.candidates?.[0]?.content?.parts??[]).map((p:{functionCall?:{name?:string}})=>p.functionCall?.name).filter((s:unknown)=>typeof s==="string"&&/^[a-z_]{1,80}$/.test(s));
+       resolve(raw)}catch{stop("Unreadable Gemini response; no retry")}});
+    });req.on("error",()=>stop("Gemini connection unavailable; no retry"));req.end(data);
+   });
+ }};
+}
