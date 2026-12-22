@@ -1,3 +1,5 @@
+import {AgentWireError} from "../../src/lib/procurement/responsesWire";
+import {classifyGeminiTransportFailure} from "./geminiTransportOutcome";
 import {request} from "node:https";
 import {setTimeout as sleep} from "node:timers/promises";
 import type {NativeRequest} from "./geminiWorkerAdapter";
@@ -13,25 +15,26 @@ export function prepareGeminiFreeTransport(){
     !process.env.NODE_OPTIONS?.includes("private-env.cjs")||new URL(process.env.DATABASE_URL!).hostname!=="127.0.0.1")throw Error("Free-only synthetic test isolation required");
  const key=process.env.ARGUS_TEST_GEMINI_KEY;if(!key||!/^(?:AIza[A-Za-z0-9_-]{32,48}|AQ\.[A-Za-z0-9_.-]{30,400})$/.test(key))throw Error("Dedicated verified test key not supplied");
  const url=new URL("https://generativelanguage.googleapis.com/v1beta/models/"+model+":generateContent");let count=0,last=0,failed=false;
- const receipt:{attempt:number;http:number;tools:string[];tokens:number;requestId:string|null}[]=[];
+ const receipt:{attempt:number;http:number;tools:string[];tokens:number|null;requestId:string|null;elapsedMs:number;outcome:string}[]=[];
  return {receipt,send:async(body:NativeRequest):Promise<unknown>=>{
    if(failed||count>=24)throw Error("Single run stopped; no retry");
    const data=JSON.stringify(body);
    if(data.length>160000||data.includes("data:image")||data.includes("Commercial evidence JWS:")||/AIza[\w-]{30,}/.test(data)||data.includes(key))throw Error("Unsafe or oversized model input");
    const wait=4400-(Date.now()-last);if(wait>0)await sleep(wait);last=Date.now();count++;
    return new Promise((resolve,reject)=>{
-    const rec={attempt:count,http:0,tools:[] as string[],tokens:0,requestId:null as string|null};receipt.push(rec);
-    const stop=(m:string)=>{failed=true;reject(Error(m))};
-    const req=request(url,{method:"POST",agent:false,rejectUnauthorized:true,headers:{"content-type":"application/json","x-goog-api-key":key,"content-length":Buffer.byteLength(data)},signal:AbortSignal.timeout(30000)},res=>{
+    const start=Date.now(),deadline=AbortSignal.timeout(30000);let settled=false;
+    const rec={attempt:count,http:0,tools:[] as string[],tokens:null as number|null,requestId:null as string|null,elapsedMs:0,outcome:"IN_FLIGHT"};receipt.push(rec);
+    const stop=(code:string)=>{if(settled)return;settled=true;failed=true;rec.elapsedMs=Date.now()-start;rec.outcome=code;reject(new AgentWireError(code,false))};
+    try{const req=request(url,{method:"POST",agent:false,rejectUnauthorized:true,headers:{"content-type":"application/json","x-goog-api-key":key,"content-length":Buffer.byteLength(data)},signal:deadline},res=>{
       const chunks:Buffer[]=[];let size=0;rec.http=res.statusCode??0;
-      if(rec.http!==200){res.resume();stop("Gemini HTTP "+rec.http+"; no retry");return}
-      res.on("data",(b:Buffer)=>{size+=b.length;if(size>600000){res.destroy();stop("Gemini response too large")}else chunks.push(b)});
-      res.on("error",()=>stop("Gemini response interrupted; no retry"));
+      if(rec.http!==200){res.resume();stop("MODEL_HTTP_"+rec.http);return}
+      res.on("data",(b:Buffer)=>{size+=b.length;if(size>600000){res.destroy();stop("MODEL_RESPONSE_TOO_LARGE")}else chunks.push(b)});
+      res.on("aborted",()=>stop(classifyGeminiTransportFailure(null,deadline.aborted,true)));res.on("error",e=>stop(classifyGeminiTransportFailure(e,deadline.aborted,true)));
       res.on("end",()=>{try{const raw=JSON.parse(Buffer.concat(chunks).toString("utf8"));rec.requestId=typeof raw.responseId==="string"&&/^[\w.:-]{1,170}$/.test(raw.responseId)?raw.responseId:null;
-       rec.tokens=typeof raw.usageMetadata?.totalTokenCount==="number"?raw.usageMetadata.totalTokenCount:0;
+       rec.tokens=typeof raw.usageMetadata?.totalTokenCount==="number"?raw.usageMetadata.totalTokenCount:null;
        rec.tools=(raw.candidates?.[0]?.content?.parts??[]).map((p:{functionCall?:{name?:string}})=>p.functionCall?.name).filter((s:unknown)=>typeof s==="string"&&/^[a-z_]{1,80}$/.test(s));
-       resolve(raw)}catch{stop("Unreadable Gemini response; no retry")}});
-    });req.on("error",()=>stop("Gemini connection unavailable; no retry"));req.end(data);
+       if(!settled){settled=true;rec.elapsedMs=Date.now()-start;rec.outcome="RESPONSE_RECEIVED";resolve(raw)}}catch{stop("MODEL_RESPONSE_INVALID")}});
+    });req.on("error",e=>stop(classifyGeminiTransportFailure(e,deadline.aborted,rec.http>0)));req.end(data);}catch(e){stop(classifyGeminiTransportFailure(e,deadline.aborted,rec.http>0));}
    });
  }};
 }

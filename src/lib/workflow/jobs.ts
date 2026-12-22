@@ -1,4 +1,5 @@
 import { applicationJobRetryBlock, isApplicationDeliveryHold } from "./applicationGovernor";
+import {grantReplyResume,unknownReplyMessage} from "../procurement/replyTurnFence";
 import { Prisma } from "@prisma/client";
 import { db } from "../db";
 import { rawDb } from "../db-base";
@@ -323,9 +324,11 @@ export async function retryJob(jobId: string, actor: string) {
   if (job.status === JOB_STATUS.COMPLETED) throw new Error("This job already completed; there is nothing to retry.");
   if (job.status === JOB_STATUS.CANCELLED) throw new Error("This job was cancelled. Queue a new job instead.");
   if (job.status !== JOB_STATUS.FAILED) throw new Error("Only a failed job can be retried.");
+  const explicitReplyResume=job.type===JOB_TYPES.PROCUREMENT_AGENT_REPLY&&job.lastError===unknownReplyMessage;
   const retryBlock = applicationJobRetryBlock(job.lastError);
   if (retryBlock) throw new Error(retryBlock);
-  const result = await db.backgroundJob.updateMany({
+  await db.$transaction(async tx=>{
+  const result = await tx.backgroundJob.updateMany({
     where: { id: jobId, organizationId, status: JOB_STATUS.FAILED, lastError: job.lastError },
     data: {
       status: JOB_STATUS.QUEUED,
@@ -341,6 +344,8 @@ export async function retryJob(jobId: string, actor: string) {
     },
   });
   if (result.count === 0) throw new Error("The job changed while it was being retried. Reload and try again.");
+  if(explicitReplyResume) await grantReplyResume(tx,organizationId,job);
+  });
 }
 
 export async function cancelJob(jobId: string) {
