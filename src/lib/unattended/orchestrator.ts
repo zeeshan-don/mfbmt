@@ -360,6 +360,9 @@ export async function runUnattendedForEnquiry(
   enquiryId: string,
   options: { autoRelease?: boolean } = {},
 ): Promise<UnattendedRunSummary> {
+  if(await (await import("../procurement/ownership")).isResponsesOwned(enquiryId)){
+    return {policyMode:true,enquiryId,clock:sourcingNow().toISOString(),discovery:{discovered:0,stockCovered:0,clarify:0,hardCap:0,qualifiedLines:0},plan:{version:null,status:null,frozen:false},messages:{initialQueuedOrSent:0,amendments:0,clarifications:0,negotiations:0,reminders:0},allocation:{planId:null,version:null,status:null,standardTotal:null,fasterTotal:null,firstComparableTotal:null,quotedReduction:null,realizedSavings:null,coverageComplete:null,released:false},acceptanceReviewsProcessed:[],blockedReason:"This enquiry is owned by the Responses procurement worker. No legacy dispatch."};
+  }
   const policyRow = await db.sourcingPolicy.findFirst();
   if (!policyRow) throw new Error("Sourcing policy is not configured.");
   const policy = loadPolicy(policyRow);

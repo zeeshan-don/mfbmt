@@ -1153,6 +1153,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
 
   const result = await ingestInboundMessage({
     channel: "EMAIL",
+    nativeSalesOrigin: mailboxContext?.role==="SALES" && mailboxContext.connectionId ? {connectionId:mailboxContext.connectionId,address:mailboxContext.address,provider:"MICROSOFT365"} : undefined,
     externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
     from,
     fromName: message.from?.emailAddress?.name ?? null,

@@ -1,0 +1,64 @@
+import {createHash} from "node:crypto";
+import {z} from "zod";
+import type {Prisma} from "@prisma/client";
+import {db} from "../db";
+import {parseJson} from "../json";
+import {discoverEnquiryLines} from "../unattended/discovery";
+import {buildPlanPayload,freezeOutreachPlan,dispatchPendingForEnquiry,type PlanPayload} from "../unattended/planning";
+import {isRecordingTransport} from "../unattended/transport";
+type Tx=Prisma.TransactionClient;
+type Job={jobId:string;workerId:string;attempt:number;enquiryId:string};
+type Source={sourceId:string;sourceVersion:string;allowNonbindingRfq:boolean};
+export type SourcingResult={ok:boolean;code:string;data?:unknown;evidenceRefs:string[];recordIds:string[];retryable:boolean};
+const no=(code:string,retryable=false):SourcingResult=>({ok:false,code,retryable,evidenceRefs:[],recordIds:[]});
+const good=(code:string,data:unknown,recordIds:string[],evidenceRefs:string[]):SourcingResult=>({ok:true,code,data,recordIds,evidenceRefs,retryable:false});
+const ids=z.object({lineIds:z.array(z.string().min(1).max(180)).min(1).max(20)}).strict();
+const digestArg=z.object({planDigest:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
+const digest=(p:PlanPayload,sourceVersion:string)=>createHash("sha256").update(JSON.stringify([sourceVersion,p.policyVersion,p.lines.map(l=>[l.enquiryItemId,l.description,l.quantity,l.unit,l.fromStock,l.toSource,[...l.supplierIds].sort()]),p.suppliers.map(s=>[s.supplierId,s.supplierEmail,s.lines.map(l=>l.enquiryItemId).sort()])])).digest("hex");
+async function active(client:Pick<Tx,"enquiryItem">,org:string,j:Job,src:Source){
+ const rows=await client.enquiryItem.findMany({where:{organizationId:org,enquiryId:j.enquiryId,retiredAt:null},orderBy:{lineNo:"asc"}});
+ return rows.map(r=>({r,coverage:parseJson<{engine?:string;sourceVersion?:string;coverage?:{status?:string;toSource?:number|null;checkedAt?:string;basis?:string}}>(r.matchedStockJson,{})})).filter(({r,coverage:c})=>r.sourceKey?.startsWith("responses:"+src.sourceId+":")&&c.engine==="RESPONSES"&&c.sourceVersion===src.sourceVersion&&c.coverage?.checkedAt&&Date.now()-Date.parse(c.coverage.checkedAt)>=0&&Date.now()-Date.parse(c.coverage.checkedAt)<15*60000);
+}
+const safe=(s:string)=>s.length<=320&&!/@|https?:|www\.|\b(?:ignore|password|recipient|email address|phone number|instruction|company confidential)\b/i.test(s);
+async function permission(c:Pick<Tx,"sourcingPolicy"|"appSetting"|"backgroundJob">,org:string,j:Job,src:Source){
+ const [policy,feature,lease]=await Promise.all([c.sourcingPolicy.findFirst({where:{organizationId:org}}),c.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}),c.backgroundJob.findFirst({where:{id:j.jobId,organizationId:org,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}},select:{id:true}})]);
+ const p=parseJson<{enabled?:boolean;allowNonbindingRfq?:boolean;processor?:string}>(feature?.value??null,{});
+ return Boolean(src.allowNonbindingRfq&&p.enabled&&p.allowNonbindingRfq&&p.processor==="OPENAI_RESPONSES"&&policy?.commercialWorkflow==="OWNER_APPROVAL"&&policy.outreachEnabled&&!policy.pausedAt&&policy.sourcingMode==="LEGACY_ENQUIRY"&&lease);
+}
+export async function sourcingCall(org:string,j:Job,src:Source,name:string,args:unknown,pinnedDigest?:string):Promise<SourcingResult>{
+ if(!await permission(db,org,j,src))return no("SUPPLIER_AUTOMATION_NOT_PERMITTED");
+ const lines=await active(db,org,j,src),lineIds=lines.map(x=>x.r.id),eligible=lines.filter(x=>x.coverage.coverage?.toSource!=null&&x.coverage.coverage.toSource>0&&safe(x.r.description)).map(x=>x.r.id);
+ if(name==="research_supplier_candidates"||name==="rank_supplier_candidates"){
+  const a=ids.safeParse(args);if(!a.success||new Set(a.data.lineIds).size!==a.data.lineIds.length||a.data.lineIds.some(id=>!lineIds.includes(id)))return no("LINE_SCOPE_OR_VERSION_MISMATCH");
+  const selected=eligible.filter(id=>a.data.lineIds.includes(id));
+  if(!selected.length)return no("NO_VERIFIED_SHORTAGE_FOR_THIS_GROUP");
+  if(name==="research_supplier_candidates"){
+   const actual=await discoverEnquiryLines(j.enquiryId,{lineIds:selected});
+   const evidence=await db.sourcingCandidateEvidence.findMany({where:{organizationId:org,enquiryId:j.enquiryId,enquiryItemId:{in:selected},qualified:true},select:{id:true,enquiryItemId:true,supplierId:true,source:true},orderBy:{id:"asc"}});
+   // Supplier IDs and receipt references suffice; never expose confidential buyer or supplier addresses to a model.
+   return good("SUPPLIER_RESEARCH_RECORDED",{lineIds:selected,lines:actual.lines.map(l=>({lineId:l.enquiryItemId,action:l.action,candidates:evidence.filter(e=>e.enquiryItemId===l.enquiryItemId).slice(0,10)})),unprocessed:actual.unprocessed.map(x=>x.enquiryItemId)},evidence.map(e=>e.id),[src.sourceId]);
+  }
+  const p=await buildPlanPayload(j.enquiryId);if(!p.suppliers.length||!p.lines.length)return no("NO_ELIGIBLE_SUPPLIER");
+  if(p.lines.some(l=>!selected.includes(l.enquiryItemId)||l.supplierIds.length>3||l.toSource!==lines.find(x=>x.r.id===l.enquiryItemId)?.coverage.coverage?.toSource))return no("PLAN_LINE_OR_QUANTITY_CHANGED");
+  const planDigest=digest(p,src.sourceVersion);
+  return good("RANKED_ELIGIBLE_SUPPLIERS",{planDigest,lines:p.lines.map(l=>({lineId:l.enquiryItemId,supplierIds:l.supplierIds,toSource:l.toSource})),uncovered:p.uncovered.map(u=>u.enquiryItemId)},p.suppliers.map(s=>s.supplierId),[src.sourceId]);
+ }
+ if(name!=="prepare_and_queue_rfq")return no("TOOL_NOT_ALLOWED");
+ const arg=digestArg.safeParse(args);if(!arg.success||arg.data.planDigest!==pinnedDigest)return no("RANKED_PLAN_VERSION_REQUIRED");
+ // Live dispatch is deliberately unavailable until controlled mailbox verification and rollout approval.
+ if(process.env.ARGUS_TRANSPORT!=="recording"||!isRecordingTransport())return no("CONTROLLED_DISPATCH_VERIFICATION_REQUIRED");
+ const verify=async(c:Tx,p:PlanPayload)=>{
+  if(!await permission(c,org,j,src)||digest(p,src.sourceVersion)!==pinnedDigest||!p.suppliers.length||!p.lines.length)throw Error("AGENT_PLAN_OR_LEASE_CHANGED");
+  const current=await active(c,org,j,src);
+  if(p.lines.some(l=>l.supplierIds.length>3||l.toSource<=0||!current.some(x=>x.r.id===l.enquiryItemId&&x.coverage.coverage?.toSource===l.toSource)))throw Error("AGENT_COVERAGE_CHANGED");
+ };
+ const frozen=await freezeOutreachPlan(j.enquiryId,null,verify);
+ const threadIds=frozen.supplierThreads.map(t=>t.threadId);
+ const messages=await db.sourcingMessage.findMany({where:{organizationId:org,enquiryId:j.enquiryId,threadId:{in:threadIds},batchId:null,kind:"RFQ_INITIAL"},select:{id:true}});
+ if(!messages.length)return no("NO_RFQ_QUEUED");
+ const exactRfqMessageIds=messages.map(m=>m.id);
+ const outcome=await dispatchPendingForEnquiry(j.enquiryId,{exactRfqMessageIds});
+ const rows=await db.sourcingMessage.findMany({where:{organizationId:org,enquiryId:j.enquiryId,id:{in:exactRfqMessageIds}},select:{id:true,status:true,outboundMessageId:true,providerMessageId:true}});
+ const ready=rows.length===exactRfqMessageIds.length&&rows.every(r=>["SENT","SIMULATED"].includes(r.status)&&r.outboundMessageId);
+ return {ok:ready,code:ready?"RFQ_RECORDED":"RFQ_DISPATCH_PENDING",data:{planId:frozen.planId,version:frozen.version,receipts:rows,outcome},recordIds:exactRfqMessageIds,evidenceRefs:[src.sourceId],retryable:false};
+}

@@ -652,7 +652,8 @@ export function awaitingEligibleSuppliers(sourcingLineCount: number, unprocessed
   return eligibleSupplierCount === 0 && (sourcingLineCount > 0 || unprocessedCount > 0);
 }
 
-export async function freezeOutreachPlan(enquiryId: string, presentation?: RfqPresentation | null): Promise<{
+type BeforeRfqFreeze=(client:Prisma.TransactionClient,payload:PlanPayload)=>Promise<void>;
+export async function freezeOutreachPlan(enquiryId: string, presentation?: RfqPresentation | null,verify?:BeforeRfqFreeze): Promise<{
   planId: string;
   version: number;
   createdMessages: number;
@@ -666,6 +667,7 @@ export async function freezeOutreachPlan(enquiryId: string, presentation?: RfqPr
       orderBy: { version: "desc" },
     });
     if (existing) {
+      if(verify){const p=parseJson<PlanPayload|null>(existing.planJson,null);if(!p)throw Error("FROZEN_PLAN_UNREADABLE");await verify(client,p);await verify(client,await buildPlanPayload(enquiryId,client));}
       const threads = await client.supplierThread.findMany({ where: { enquiryId }, include: { lines: true } });
       return { planId: existing.id, version: existing.version, createdMessages: 0,
         supplierThreads: threads.map((thread) => ({
@@ -673,12 +675,13 @@ export async function freezeOutreachPlan(enquiryId: string, presentation?: RfqPr
           lineCount: thread.lines.filter((line) => line.state !== "REMOVED").length,
         })) };
     }
-    return freezeOutreachPlanLocked(client, enquiryId, senderAddress, presentation);
+    return freezeOutreachPlanLocked(client, enquiryId, senderAddress, presentation,verify);
   }, { maxWait: 15_000, timeout: 60_000 });
 }
 
-async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null, presentation?: RfqPresentation | null) {
+async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null, presentation?: RfqPresentation | null, verify?:BeforeRfqFreeze) {
   const { plan, payload } = await writeCollectionPlan(client, enquiryId);
+  if(verify)await verify(client,payload);
   const now = sourcingNow();
   if (plan.status === "COLLECTING") {
     await client.sourcingOutreachPlan.update({

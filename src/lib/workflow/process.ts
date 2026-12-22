@@ -99,6 +99,11 @@ export async function processJob(jobId: string, workerId: string): Promise<{ ok:
   if (!job) return { ok: false, message: "Job not found" };
   const payload = parseJson<Record<string, string>>(job.payloadJson, {});
 
+  if(["REPROCESS_DOCUMENTS","CHECK_INVENTORY","CHECK_INVENTORY_BATCH","RUN_SOURCING","RUN_DEEP_RESEARCH","SEND_SUPPLIER_RFQ","RETRY_OPTION_DISCOVERY","SOURCING_ENQUIRY","REVIEW_PROCUREMENT"].includes(job.type)){
+    const ownerId=await enquiryIdForJob(payload);
+    if(ownerId&&await (await import("../procurement/ownership")).isResponsesOwned(ownerId))return {ok:true,message:"Responses procurement owns this enquiry; no legacy action was executed."};
+  }
+
   // One durable checkpoint when work starts. Failures here never affect the job.
   if (!job.type.startsWith("OPS_")) {
     const enquiryId = await enquiryIdForJob(payload);
