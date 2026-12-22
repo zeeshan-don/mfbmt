@@ -8,6 +8,9 @@ import { ingestUnattendedSupplierReply } from "../src/lib/unattended/replies";
 import { getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
 
 const ROUND_NOW = new Date("2026-12-21T06:00:00.000Z"); // 10:00 Asia/Dubai Monday
+// The discovery snapshot must follow the recorded item edit, independent of the host clock.
+const DISCOVERY_COMPLETED_AT = new Date("2026-12-20T09:00:00.000Z");
+const DISCOVERED_ITEM_EDITED_AT = new Date(DISCOVERY_COMPLETED_AT.getTime() - 30 * 60 * 1000);
 
 describe("company-wide consolidated sourcing rounds", () => {
   it("runs one round, sends one RFQ per supplier with 50 and 20 lines, keeps customers confidential and is idempotent", async () => {
@@ -103,6 +106,7 @@ describe("company-wide consolidated sourcing rounds", () => {
             quantityFromStock: 0,
             quantityToSource: quantity,
             sourcingStatus: "NOT_STARTED",
+            updatedAt: DISCOVERED_ITEM_EDITED_AT,
           },
         });
         items.push({ id: item.id, enquiryId: enquiry.id, productIndex, quantity });
@@ -126,6 +130,7 @@ describe("company-wide consolidated sourcing rounds", () => {
               quantityFromStock: 0,
               quantityToSource: repeatQty,
               sourcingStatus: "NOT_STARTED",
+              updatedAt: DISCOVERED_ITEM_EDITED_AT,
             },
           });
           items.push({ id: repeat.id, enquiryId: otherEnquiry.id, productIndex, quantity: repeatQty });
@@ -140,7 +145,7 @@ describe("company-wide consolidated sourcing rounds", () => {
             supplierEmail: supplierA.email,
             vendorType: "PROSPECT",
             score: 0.9,
-            sources: ["TEST_FIXTURE"],
+            sources: ["INTERNAL_CATALOG"],
             evidence: [],
           });
         }
@@ -151,17 +156,22 @@ describe("company-wide consolidated sourcing rounds", () => {
             supplierEmail: supplierB.email,
             vendorType: "PROSPECT",
             score: 0.85,
-            sources: ["TEST_FIXTURE"],
+            sources: ["INTERNAL_CATALOG"],
             evidence: [],
           });
         }
+        await db.sourcingCandidateEvidence.createMany({ data: qualified.map(row => ({
+          organizationId, enquiryId: item.enquiryId, enquiryItemId: item.id, supplierId: String(row.supplierId),
+          supplierName: String(row.supplierName), source: "INTERNAL_CATALOG", qualified: true,
+          evidenceJson: JSON.stringify({ capabilityText: `SS316 Ball Valve ${item.productIndex + 1} inch PN16 Flanged` }),
+        })) });
         await db.sourcingDiscoveryLine.create({
           data: {
             organizationId,
             enquiryId: item.enquiryId,
             enquiryItemId: item.id,
             status: "DONE",
-            completedAt: new Date("2026-12-20T09:00:00.000Z"),
+            completedAt: DISCOVERY_COMPLETED_AT,
             resultJson: JSON.stringify({
               action: "DISCOVER",
               stockQty: 0,

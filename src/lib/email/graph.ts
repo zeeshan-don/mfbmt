@@ -128,6 +128,7 @@ export type GraphAttachmentRecord = {
   contentType?: string;
   size?: number;
   isInline?: boolean;
+  contentId?: string;
   contentBytes?: string;
 };
 
@@ -145,15 +146,55 @@ function attachmentSize(attachment: GraphAttachmentRecord): number {
   return Math.ceil((length * 3) / 4);
 }
 
+const MAX_BODY_SCAN = 2 * 1024 * 1024;
+
+export function normalizedContentId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const id = raw.trim().replace(/^<([^<>]+)>$/, "$1");
+  return id.length > 0 && id.length <= 255 && !/[\s<>\u0000-\u001f\u007f]/.test(id) ? id : null;
+}
+
+const BODY_TOKENS = /<!--[\s\S]*?(?:-->|$)|<(script|style|textarea|template)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|<([a-z][\w:-]*)\b((?:[^"'<>]|"[^"]*"|'[^']*')*)>/gi;
+const QUOTED_CONTAINER = /^(?:gmail_quote|gmail_quote_container|gmail_attr|yahoo_quoted|protonmail_quote|(?:x_)*divrplyfwdmsg|(?:x_)*outlookmessageheader|moz-cite-prefix|appleoriginalcontents)$/i;
+
+/** Only authored CID image sources trigger Graph reads by default. Gmail can
+ * request a second scan of all sources to prove a named MIME part is quoted-only. */
+export function graphInlineImageReferences(html: string, options: { includeQuoted?: boolean } = {}): { contentIds: string[]; limited: boolean; malformed: boolean } {
+  const ids = new Set<string>();
+  const scan = html.slice(0, MAX_BODY_SCAN);
+  let malformed = false;
+  for (const token of scan.matchAll(BODY_TOKENS)) {
+    const tag = token[2]?.toLowerCase();
+    if (!tag) continue;
+    const attributes = [...token[3].matchAll(/(?:^|\s)([^\s="'<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)];
+    if (!options.includeQuoted && (tag === "blockquote" || attributes.some((attr) =>
+      /^(?:class|id)$/i.test(attr[1]) &&
+      (attr[2] ?? attr[3] ?? attr[4] ?? "").split(/\s+/).some((value) => QUOTED_CONTAINER.test(value))))) break;
+    if (tag !== "img") continue;
+    const source = attributes.find((attr) => attr[1].toLowerCase() === "src");
+    const encoded = source?.[2] ?? source?.[3] ?? source?.[4] ?? "";
+    if (!/^cid:/i.test(encoded.trim())) continue;
+    let decoded: string;
+    try { decoded = decodeURIComponent(encoded.trim().slice(4)); } catch { malformed = true; continue; }
+    const id = normalizedContentId(decoded);
+    if (!id) { malformed = true; continue; }
+    if (ids.has(id)) continue;
+    if (ids.size >= GRAPH_MAX_ATTACHMENTS) return { contentIds: [...ids], limited: true, malformed };
+    ids.add(id);
+  }
+  return { contentIds: [...ids], limited: html.length > MAX_BODY_SCAN, malformed };
+}
+
 /**
  * Downloads file attachments for one message with pagination and hard limits.
  * Item and reference attachments are reported, never silently treated as files.
- * Inline signature images are skipped. Returning failures lets the caller record
- * them without losing the email.
+ * Only inline files referenced by authored CID image tags are read. Returning
+ * failures lets the caller retain the email while holding incomplete intake.
  */
 export async function downloadGraphAttachments(
   token: string,
   messageId: string,
+  referencedContentIds: readonly string[] = [],
 ): Promise<GraphAttachmentResult> {
   const result: GraphAttachmentResult = {
     attachments: [],
@@ -167,11 +208,18 @@ export async function downloadGraphAttachments(
     `/me/messages/${encodeURIComponent(messageId)}/attachments?$top=50`,
   );
   let totalBytes = 0;
+  const referenced = new Set(referencedContentIds);
+  const seen = new Map<string, GraphAttachmentResult["attachments"][number] | null>();
 
   while (url && result.pages < GRAPH_MAX_ATTACHMENT_PAGES) {
     let response: Response;
     try {
-      response = await graphFetch(url, token);
+      const page = new URL(url);
+      if (page.origin !== new URL(GRAPH_BASE).origin || page.username || page.password || page.hash) {
+        result.failures.push("The attachment list contained an untrusted continuation.");
+        break;
+      }
+      response = await graphFetch(url, token, { redirect: "error" });
     } catch (error) {
       result.failures.push(
         error instanceof Error ? `Attachment list failed: ${error.message}` : "Attachment list failed.",
@@ -183,32 +231,59 @@ export async function downloadGraphAttachments(
       break;
     }
     result.pages += 1;
-    const data = (await response.json()) as {
+    const data = await response.json().catch(() => null) as {
       value?: GraphAttachmentRecord[];
       "@odata.nextLink"?: string;
-    };
+    } | null;
+    if (!Array.isArray(data?.value)) {
+      result.failures.push("The attachment list was not readable.");
+      break;
+    }
 
-    for (const attachment of data.value ?? []) {
-      const type = attachment["@odata.type"] ?? "";
-      if (type === "#microsoft.graph.itemAttachment" || type === "#microsoft.graph.referenceAttachment") {
-        result.unsupported.push(attachment.name ?? type.replace("#microsoft.graph.", "").replace("Attachment", " attachment"));
+    let exceededCount = false;
+    for (const attachment of data.value) {
+      if (!attachment || typeof attachment !== "object") {
+        result.failures.push("The attachment list contained an unreadable record.");
         continue;
       }
-      if (attachment.isInline) {
+      const type = attachment["@odata.type"] ?? "";
+      const unsupportedType = type === "#microsoft.graph.itemAttachment" || type === "#microsoft.graph.referenceAttachment";
+      const cid = normalizedContentId(attachment.contentId);
+      const isReferenced = Boolean(cid && referenced.has(cid));
+      if (attachment.isInline && !isReferenced && !unsupportedType) {
         result.skippedInline += 1;
         continue;
       }
-      if (!attachment.name || !attachment.contentBytes) {
-        if (attachment.name) result.failures.push(`${attachment.name}: not a readable file attachment.`);
+      if (isReferenced && cid) {
+        // Never choose a candidate arbitrarily when the same CID has more than
+        // one Graph record, even across pages.
+        if (seen.has(cid)) {
+          const previous = seen.get(cid);
+          if (previous) result.attachments = result.attachments.filter((file) => file !== previous);
+          seen.set(cid, null);
+          result.failures.push("An inline image matched more than one attachment; no candidate was used.");
+          continue;
+        }
+        seen.set(cid, null);
+      }
+      if (unsupportedType || (isReferenced && !/^image\//i.test(attachment.contentType ?? ""))) {
+        result.unsupported.push(attachment.name ?? (isReferenced ? "Referenced inline image" :
+          type.replace("#microsoft.graph.", "").replace("Attachment", " attachment")));
+        continue;
+      }
+      if (typeof attachment.name !== "string" || !attachment.name || typeof attachment.contentBytes !== "string" || !attachment.contentBytes) {
+        if (attachment.name || isReferenced) result.failures.push(`${attachment.name ?? "Inline image"}: not a readable file attachment.`);
         continue;
       }
       if (result.attachments.length >= GRAPH_MAX_ATTACHMENTS) {
-        result.failures.push(
-          `Only the first ${GRAPH_MAX_ATTACHMENTS} attachments of this email were read. The rest are listed for review.`,
+        if (!exceededCount) result.failures.push(
+          `Only the first ${GRAPH_MAX_ATTACHMENTS} attachments of this email were read. Check the remaining files in the original email.`,
         );
-        break;
+        exceededCount = true;
+        continue;
       }
-      const size = attachmentSize(attachment);
+      const size = Math.max(attachmentSize(attachment), Math.floor(attachment.contentBytes.length * 3 / 4) -
+        (attachment.contentBytes.endsWith("==") ? 2 : attachment.contentBytes.endsWith("=") ? 1 : 0));
       if (size > MAX_UPLOAD_MB * 1024 * 1024) {
         result.failures.push(`${attachment.name}: larger than the ${MAX_UPLOAD_MB} MB limit.`);
         continue;
@@ -228,12 +303,14 @@ export async function downloadGraphAttachments(
         result.failures.push(`${attachment.name}: the file content is empty or too large.`);
         continue;
       }
+      if (totalBytes + buffer.length > GRAPH_MAX_TOTAL_ATTACHMENT_BYTES) {
+        result.failures.push(`${attachment.name}: attachment size limit for one email reached.`);
+        continue;
+      }
       totalBytes += buffer.length;
-      result.attachments.push({
-        filename: attachment.name,
-        buffer,
-        mimeType: attachment.contentType ?? "application/octet-stream",
-      });
+      const file = { filename: attachment.name, buffer, mimeType: attachment.contentType ?? "application/octet-stream" };
+      result.attachments.push(file);
+      if (isReferenced && cid) seen.set(cid, file);
     }
 
     url = data["@odata.nextLink"] ?? null;
@@ -243,5 +320,7 @@ export async function downloadGraphAttachments(
     result.failures.push("The attachment list was too long to read completely. Open the email to check it.");
   }
 
+  const missing = [...referenced].filter((id) => !seen.has(id)).length;
+  if (missing) result.failures.push(`${missing} referenced inline image(s) were missing from the accessible attachment list.`);
   return result;
 }

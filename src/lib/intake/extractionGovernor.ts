@@ -47,6 +47,7 @@ export async function governExtraction(input: {
   items: ItemDraft[];
   sourceDocuments: SourceDocument[];
   body: string;
+  deterministicOnly?: boolean;
 }): Promise<Result> {
   const result: Result = { checked: input.items.length, held: 0, semanticReviews: 0 };
   // Review acceptance comes from an owner action on a persisted row, not
@@ -77,7 +78,7 @@ export async function governExtraction(input: {
       addExtractionHold(item, "governor_duplicate_row", "More than one extracted product uses the same source row.");
     }
   }
-  if (!governorEnabled()) {
+  if (input.deterministicOnly || !governorEnabled()) {
     result.held = input.items.filter((item) => item.rowReview?.flags.some((flag) => flag.startsWith("governor_"))).length;
     return result;
   }

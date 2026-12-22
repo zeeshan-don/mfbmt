@@ -1,3 +1,4 @@
+import { missingPublicCapability } from "../src/lib/unattended/publicCapability";
 import { describe, expect, it } from "vitest";
 import { hasOfficialOutreachContact, shortlistOutreach, type OutreachCandidate } from "../src/lib/unattended/outreachShortlist";
 
@@ -10,6 +11,28 @@ function vendor(id: string, extra: Partial<OutreachCandidate> = {}): OutreachCan
 }
 
 describe("Argus automatic RFQ shortlist", () => {
+  it("does not treat an incidental bare digit as nominal size or a generic catalogue as NACE proof", () => {
+    const request={description:"Gate valve, API 600, NACE",material:"SS316",size:"2",standard:"API 600"};
+    expect(missingPublicCapability(request,{},"Gate valve, API 600, stainless steel 316; models 1 and 2.")).toMatch(/nominal size.*NACE/i);
+    expect(missingPublicCapability(request,{size:"2 in"},"2 inch gate valve SS316 API 600 NACE MR0175")).toBeNull();
+  });
+
+  it("requires an exact source product for an M-size fastener when the page has no parsed size field", () => {
+    const request = { description:"Bright zinc threaded rod M18 1 m", size:"M18" };
+    expect(missingPublicCapability(request, {}, "Bright zinc threaded rod M18 1 m")).toBeNull();
+    expect(missingPublicCapability({...request, grade:"8.8"}, {}, request.description)).toMatch(/grade/i);
+    expect(missingPublicCapability(request, {}, "Threaded rod, model M18")).toMatch(/nominal size/i);
+    expect(missingPublicCapability(request, {}, "Bright zinc threaded rod M180 1 m")).toMatch(/nominal size/i);
+    expect(missingPublicCapability(request, {}, request.description + " and M20")).toMatch(/nominal size/i);
+    expect(missingPublicCapability(request, {}, "Not available: "+request.description)).toMatch(/nominal size/i);
+    expect(missingPublicCapability(request, {}, "Protective sleeve suitable for "+request.description)).toMatch(/nominal size/i);
+    expect(missingPublicCapability(request, {}, "Accessory for "+request.description)).toMatch(/nominal size/i);
+    expect(missingPublicCapability(request, {}, "Spare parts for "+request.description)).toMatch(/nominal size/i);
+    expect(missingPublicCapability(request, {}, "Bright zinc threaded rod 1 m\nSize M18 on another item")).toMatch(/nominal size/i);
+    const other={description:"Industrial proximity sensor M18",size:"M18"};
+    expect(missingPublicCapability(other, {}, other.description)).toMatch(/nominal size/i);
+  });
+
   it("takes the three best-qualified bidders even when candidates arrive weakest first", () => {
     const candidates = [
       vendor("generic", { relevanceScore: 1 }),
@@ -55,9 +78,14 @@ describe("Argus automatic RFQ shortlist", () => {
         contactCheckStatus: "CHECKED",
         officialContactUrl: "https://www.vendor.example/contact",
         hasPublicEmail: true,
+        verifiedEmail: "sales@vendor.example",
+        pages: [{status:"PUBLIC_PAGE",sourceUrl:"https://www.vendor.example/contact",emails:["sales@vendor.example"]}],
       },
     };
     expect(hasOfficialOutreachContact(entry)).toBe(true);
+    expect(hasOfficialOutreachContact({ ...entry, email: "purchasing@vendor.example" })).toBe(false);
+    expect(hasOfficialOutreachContact({ ...entry, contact: {...entry.contact,pages:[]} })).toBe(false);
+    expect(hasOfficialOutreachContact({ ...entry, contact: {...entry.contact,pages:[{status:"PUBLIC_PAGE",sourceUrl:"https://vendor.example/contact",emails:["info@vendor.example"]}]} })).toBe(false);
     expect(hasOfficialOutreachContact({ ...entry, contact: { ...entry.contact, hasPublicEmail: false } })).toBe(false);
     expect(hasOfficialOutreachContact({ ...entry, contact: { ...entry.contact, contactCheckStatus: "NOT_CHECKED" } })).toBe(false);
     expect(hasOfficialOutreachContact({ ...entry, email: "sales@impostor-vendor.example" })).toBe(false);

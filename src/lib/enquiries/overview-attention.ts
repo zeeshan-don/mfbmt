@@ -128,6 +128,12 @@ export function enquiryOverviewAttention(input: {
   });
 
   const sendGroups: AttentionGroup[] = [
+    { key: "AMENDMENT_RECEIPT_RECONCILE", title: "Amendment delivery and quantities need reconciliation", detail: "Argus could not match the amendment to its sending record. Do not resend. Check the procurement mailbox and affected lines before using these totals.", lineNumbers: [] },
+    { key: "AMENDMENT_SENT_RECONCILE", title: "Amendment sent; quantities need reconciliation", detail: "The supplier email was sent, but Argus could not match its quantities to the enquiry lines. Do not resend. Compare the sent amendment with the affected lines before using these totals.", lineNumbers: [] },
+    { key: "AMENDMENT_TEST_RECONCILE", title: "Test amendment quantities need reconciliation", detail: "No external email was sent. The recorded test amendment does not match the enquiry totals. Check the affected lines before live sending.", lineNumbers: [] },
+    { key: "EARLIER_LEGACY_RFQ_UNCERTAIN", title: "An earlier supplier send needs checking", detail: "Argus held the grouped draft because one of its lines was part of an earlier request with an unconfirmed send. Confirm the earlier outcome before retrying.", lineNumbers: [] },
+    { key: "EARLIER_LEGACY_RFQ_ACCEPTED", title: "A supplier request already covers these lines", detail: "Argus did not send a repeat request after sourcing mode changed. Keep any remaining quantities on the earlier supplier request.", lineNumbers: [] },
+    { key: "INITIAL_DRAFT_UNLINKED", title: "An older supplier draft is on hold", detail: "Argus could not find a linked send record for this frozen draft. It did not rebuild or retry the draft. Check the original supplier thread before creating another request.", lineNumbers: [] },
     { key: "OUTLOOK_DAILY_QUOTA", title: "Outlook reached its daily sending limit", detail: "Outlook rejected these supplier emails, so they did not go out. Wait for sending to become available before retrying.", lineNumbers: [] },
     { key: "MAILBOX", title: "Procurement mailbox needs attention", detail: "A recorded supplier send failure pointed to the procurement mailbox. Check its connection and sending access in Settings.", lineNumbers: [] },
     { key: "GOVERNOR_HOLD", title: "Governor held a supplier request", detail: "The message could not be confirmed against the current product lines or terms. It was not sent. Check the affected lines and the draft.", lineNumbers: [] },
@@ -180,6 +186,12 @@ export function enquiryOverviewAttention(input: {
     } else if (reviewOnlyCount) {
       summary += " Argus did not use those unverified leads for automatic quote requests.";
     }
+  } else if (sendGroups.some(group => group.key === "AMENDMENT_RECEIPT_RECONCILE")) {
+    summary = "Amendment delivery and quantities need reconciliation. Do not resend.";
+  } else if (sendGroups.some(group => group.key === "AMENDMENT_SENT_RECONCILE")) {
+    summary = "A supplier amendment was sent, but its quantities need reconciliation. Do not resend.";
+  } else if (sendGroups.some(group => group.key === "AMENDMENT_TEST_RECONCILE")) {
+    summary = "A recorded test amendment needs a quantity check. No external email was sent for that amendment.";
   } else if (quotaCount) {
     summary = quotaCount === supplierMessageCount
       ? "Outlook reached its daily sending limit. The affected supplier emails did not go out."

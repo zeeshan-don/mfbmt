@@ -1,3 +1,5 @@
+import { enqueueJob } from "../src/lib/workflow/jobs";
+import { runNextJob } from "../src/lib/workflow/process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { db, rawDb } from "../src/lib/db";
@@ -5,6 +7,7 @@ import { runWithTenant } from "../src/lib/tenant";
 import { setSourcingClock } from "../src/lib/unattended/clock";
 import { saveSourcingPolicy } from "../src/lib/unattended/policy";
 import { discoverEnquiryLines } from "../src/lib/unattended/discovery";
+import { buildPlanPayload } from "../src/lib/unattended/planning";
 import { runUnattendedForEnquiry } from "../src/lib/unattended/orchestrator";
 import { webSearchAdapter } from "../src/lib/sourcing/adapters/web";
 import type { AdapterResult } from "../src/lib/sourcing/types";
@@ -26,6 +29,16 @@ function searchResult(overrides: Partial<AdapterResult> = {}): AdapterResult {
     note: undefined,
     ...overrides,
   } as AdapterResult;
+}
+
+function firstParty(sourceUrl:string,text:string,email:string|null,checkedAt=FIXED_CLOCK) {
+  const contactUrl=new URL("/contact",sourceUrl).href;
+  return {
+    firstPartyListing:{sourceUrl,text,observedAt:checkedAt.toISOString()},
+    publicContacts:{emails:email?[email]:[],sourceUrl,contactCheckStatus:"CHECKED",retrievedAt:checkedAt.toISOString(),provenance:"PUBLIC_PAGE_ENRICHMENT",
+      emailSourceUrls:email?{[email]:contactUrl}:{},contactLinks:email?[contactUrl]:[]},
+    contactProvenance:email?[{sourceUrl:contactUrl,status:"PUBLIC_PAGE",emails:[email],retrievedAt:checkedAt.toISOString()}]:[],
+  };
 }
 
 async function makeTenant(label: string) {
@@ -128,6 +141,62 @@ afterEach(async () => {
 });
 
 describe("Argus unattended fresh supplier discovery", () => {
+it("renews exact expired web proof append-only, rejects stale pages and requires proof for a changed email", async () => {
+    const orgId = await makeTenant("web-proof-freshness");
+    await runWithTenant({ organizationId: orgId, source: "test" }, async () => {
+      await seedPolicy({ competitionTarget: 1, maxSearchQueries: 1 });
+      const { enquiry } = await seedEnquiry();
+      const sourceUrl = "https://recheckvendor.example/valve";
+      const email = "sales@recheckvendor.example";
+      const replacement = "quotes@recheckvendor.example";
+      const result = (observedEmail: string, checkedAt: Date, contradictEmail?: string) => {
+        const evidence = firstParty(sourceUrl, ITEM_DESCRIPTION, observedEmail, checkedAt);
+        if (contradictEmail) evidence.contactProvenance[0].emails = [contradictEmail];
+        return searchResult({ candidates: [{ adapter: "PUBLIC_WEB", sourceUrl,
+          supplierName: "Fixture Valves", title: ITEM_DESCRIPTION, snippet: ITEM_DESCRIPTION,
+          retrievedAt: new Date(), evidence }] });
+      };
+      const reads = () => db.sourcingCandidateEvidence.findMany({
+        where: { enquiryId: enquiry.id, source: "SEARCH", qualified: true }, orderBy: { createdAt: "asc" },
+      });
+      searchSpy.mockResolvedValueOnce(result(email, FIXED_CLOCK));
+      const original = (await discoverEnquiryLines(enquiry.id)).lines[0].qualified[0];
+      expect(original?.supplierEmail).toBe(email);
+      expect(await reads()).toHaveLength(1);
+      expect((await reads())[0].createdAt).toEqual(FIXED_CLOCK);
+      await discoverEnquiryLines(enquiry.id);
+      expect(searchSpy).toHaveBeenCalledTimes(1);
+      expect(await reads()).toHaveLength(1);
+
+      const later = new Date(FIXED_CLOCK.getTime() + 49 * 60 * 60_000);
+      setSourcingClock(later);
+      // The provider result itself is recent, but the official page observations are not.
+      searchSpy.mockResolvedValueOnce(result(email, FIXED_CLOCK));
+      expect((await discoverEnquiryLines(enquiry.id)).lines[0].qualified).toEqual([]);
+      expect(await reads()).toHaveLength(1);
+
+      searchSpy.mockResolvedValueOnce(result(email, later));
+      expect((await discoverEnquiryLines(enquiry.id)).lines[0].qualified[0]?.supplierEmail).toBe(email);
+      expect((await reads()).map((row) => row.createdAt)).toEqual([FIXED_CLOCK, later]);
+
+      // A canonical supplier contact can be updated separately by an authorized operator.
+      await db.supplier.update({ where: { id: original.supplierId }, data: { email: replacement } });
+      searchSpy.mockResolvedValueOnce(result(replacement, later, email));
+      expect((await discoverEnquiryLines(enquiry.id)).lines[0].qualified).toEqual([]);
+      expect(await reads()).toHaveLength(2);
+      const conflictingAddr=await db.sourcingDiscoveryLine.findFirstOrThrow({where:{enquiryId:enquiry.id}});
+      expect(JSON.parse(conflictingAddr.resultJson).ordinaryNoContact).toBeNull();
+      searchSpy.mockResolvedValueOnce(result(replacement, later));
+      expect((await discoverEnquiryLines(enquiry.id)).lines[0].qualified[0]?.supplierEmail).toBe(replacement);
+      const records = await reads();
+      expect(records).toHaveLength(3);
+      expect(new Set(records.map((record) => record.id)).size).toBe(3);
+      expect(records.map((row) => JSON.parse(row.evidenceJson).contactProvenance.verifiedEmail).sort())
+        .toEqual([replacement, email, email].sort());
+      expect(await db.outboundMessage.count({ where: { relatedId: enquiry.id } })).toBe(0);
+    });
+  }, 120_000);
+
   it("avoids an external query when sufficient eligible supplier coverage exists", async () => {
     const orgId = await makeTenant("covered");
     await runWithTenant({ organizationId: orgId, source: "test" }, async () => {
@@ -175,7 +244,7 @@ describe("Argus unattended fresh supplier discovery", () => {
         evidence: {
           provider: "serper",
           specifications: { grade: "A350 LF2 Class 1", standard: "ASME B16.5" },
-          publicContacts: { emails: ["sales@" + name + ".example"] },
+          ...firstParty("https://" + name + ".example/flanges","3 inch " + family + ", ASTM A350 LF2 Class 1, Class 150, raised face, ASME B16.5, SAMSS-011","sales@" + name + ".example"),
         },
         retrievedAt: new Date(),
       });
@@ -189,6 +258,32 @@ describe("Argus unattended fresh supplier discovery", () => {
       expect(rejected?.reason).toMatch(/type conflicts/);
     });
   }, 120_000);
+
+  it("checks all returned bidders before taking three, rejecting a guessed email and unseen specifications", async () => {
+    const orgId = await makeTenant("depth");
+    await runWithTenant({organizationId:orgId,source:"test"}, async()=>{
+      await seedPolicy({competitionTarget:3,maxContactsPerLine:3,maxSearchQueries:1});
+      const {enquiry}=await seedEnquiry();
+      const candidate=(name:string, variant:"exact"|"bare"|"missing"|"unseen"|"guessed"="exact")=>{
+        const sourceUrl="https://"+name+".example/gate-valve";
+        const email="sales@"+name+".example";
+        const supplierText=variant==="missing"?"Gate Valve SS316 API 600":ITEM_DESCRIPTION;
+        const proof=firstParty(sourceUrl,supplierText,variant==="guessed"?"info@"+name+".example":email);
+        if(variant==="guessed") proof.publicContacts.emails=[email];
+        return { adapter:"PUBLIC_WEB",sourceUrl,supplierName:name,title:ITEM_DESCRIPTION,snippet:ITEM_DESCRIPTION, retrievedAt: FIXED_CLOCK, evidence:
+          variant==="bare"?{email,specifications:ITEM_SPECS}:variant==="unseen"?{...proof,firstPartyListing:null}:proof };
+      };
+      searchSpy.mockResolvedValueOnce(searchResult({candidates:[
+        candidate("x-guess","guessed"),candidate("x-unseen","unseen"),candidate("x-no-size","missing"),
+        candidate("z-exact"),candidate("y-exact"),candidate("w-exact"),candidate("a-exact"),candidate("x-bare","bare"),
+      ]}));
+      const discovery=await discoverEnquiryLines(enquiry.id);
+      expect(discovery.lines[0].qualified).toHaveLength(4);
+      expect(new Set((await buildPlanPayload(enquiry.id)).suppliers.map(s=>s.supplierName))).toEqual(new Set(["a-exact","w-exact","y-exact"]));
+      expect(await db.outboundMessage.count()).toBe(0);
+      expect(await db.sourcingMessage.count()).toBe(0);
+    });
+  },120_000);
 
   it("recovers a provider failure, qualifies a new prospect from partial results, and reuses evidence without duplicate prospects or RFQs", async () => {
     const orgId = await makeTenant("fresh");
@@ -241,7 +336,7 @@ describe("Argus unattended fresh supplier discovery", () => {
               evidence: {
                 provider: "tavily",
                 specifications: ITEM_SPECS,
-                publicContacts: [{ email: "sales@gulfvalveworks.example" }],
+                ...firstParty("https://gulfvalveworks.example/gate-valve",ITEM_DESCRIPTION + " flanged gate valve","sales@gulfvalveworks.example"),
               },
               retrievedAt: new Date(),
             },
@@ -254,7 +349,7 @@ describe("Argus unattended fresh supplier discovery", () => {
               evidence: {
                 provider: "tavily",
                 specifications: ITEM_SPECS,
-                publicContacts: [{ email: "sales@gulfvalveworks.example" }],
+                ...firstParty("https://gulfvalveworks.example/gate-valve",ITEM_DESCRIPTION + " flanged gate valve","sales@gulfvalveworks.example"),
               },
               retrievedAt: new Date(),
             },
@@ -267,7 +362,7 @@ describe("Argus unattended fresh supplier discovery", () => {
               evidence: {
                 provider: "tavily",
                 specifications: { material: "SS304", size: "DN25", standard: "API 600" },
-                publicContacts: [{ email: "sales@cheapvalves.example" }],
+                ...firstParty("https://cheapvalves.example/gate-valve","Gate valve DN25 SS304 API 600","sales@cheapvalves.example"),
               },
               retrievedAt: new Date(),
             },
@@ -280,7 +375,7 @@ describe("Argus unattended fresh supplier discovery", () => {
               evidence: {
                 provider: "tavily",
                 specifications: ITEM_SPECS,
-                publicContacts: [],
+                ...firstParty("https://nocontact.example/gate-valve",ITEM_DESCRIPTION,null),
               },
               retrievedAt: new Date(),
             },
@@ -343,3 +438,91 @@ describe("Argus unattended fresh supplier discovery", () => {
     });
   }, 120_000);
 });
+
+it("keeps ordinary sourcing quiet and does not search persistently when no first-party contact is verified",async()=>{
+ const orgId=await makeTenant("quiet-no-contact");
+ const at=new Date("2026-12-14T06:00:00Z");
+ setSourcingClock(at);
+ const network=vi.spyOn(globalThis,"fetch").mockRejectedValue(new Error("No external provider or send allowed"));
+ try{await runWithTenant({organizationId:orgId,source:"test"},async()=>{
+   await seedPolicy({competitionTarget:2,maxContactsPerLine:3,maxSearchQueries:2,country:"AE",allowFreshSearch:true});
+   await db.user.create({data:{organizationId:orgId,email:"owner@quiet-local.test",name:"Local owner",role:"OWNER",passwordHash:"unused-test-only"}});
+   const {enquiry,item}=await seedEnquiry();
+   const url="https://ordinary-no-contact.test/products/gate-valve";
+   const guessed="https://ordinary-guessed-contact.test/products/gate-valve";
+   searchSpy.mockImplementation(async queries=>searchResult({
+     queries:queries.map(query=>({query,status:"OK",resultCount:2})),
+     candidates:[
+       {adapter:"PUBLIC_WEB",supplierName:"Valve catalogue without current contact",title:ITEM_DESCRIPTION,
+        sourceUrl:url,evidence:{specifications:ITEM_SPECS,...firstParty(url,ITEM_DESCRIPTION+" flanged gate valve",null,at)},retrievedAt:at},
+       {adapter:"PUBLIC_WEB",supplierName:"Catalogue with unverified address",title:ITEM_DESCRIPTION,sourceUrl:guessed,
+        snippet:"Possible contact sales@ordinary-guessed-contact.test (not independently verified)",
+        evidence:{specifications:ITEM_SPECS,...firstParty(guessed,ITEM_DESCRIPTION+" flanged gate valve",null,at)},retrievedAt:at},
+     ],
+   }));
+   await enqueueJob({type:"SOURCING_ENQUIRY",payload:{enquiryId:enquiry.id},idempotencyKey:"native-quiet-research:"+enquiry.id});
+   expect(await runNextJob("quiet-ordinary-discovery",{organizationId:orgId,types:["SOURCING_ENQUIRY"]})).toMatchObject({ran:true,outcome:"completed"});
+   const initial=await db.sourcingDiscoveryLine.findFirstOrThrow({where:{enquiryId:enquiry.id,enquiryItemId:item.id}});
+   expect(initial.status).toBe("DONE");
+   const first=JSON.parse(initial.resultJson);
+   expect(first).toMatchObject({action:"DISCOVER",qualified:[],ordinaryNoContact:{
+     version:1,scope:expect.stringMatching(/^[a-f0-9]{64}$/),checkedAt:at.toISOString(),
+   }});
+   expect(searchSpy.mock.calls.map(([q])=>q.length)).toEqual([1,1]);
+   const plan=await buildPlanPayload(enquiry.id);
+   expect(plan.suppliers).toHaveLength(0);
+   expect(plan.lines).toHaveLength(0);
+   expect(plan.uncovered).toMatchObject([{enquiryItemId:item.id,
+     reason:"Argus checked the catalogue and did not verify a current supplier contact. Research leads are saved; this check did not send an RFQ."}]);
+   const evidence=await db.sourcingCandidateEvidence.findMany({where:{enquiryId:enquiry.id,enquiryItemId:item.id}});
+   expect(evidence.filter(e=>e.qualified)).toHaveLength(0);
+   expect(evidence.filter(e=>JSON.parse(e.evidenceJson).reviewLead===true).length).toBeGreaterThan(0);
+   const governor=evidence.find(e=>e.supplierName==="sourcing-governor");
+   expect(JSON.parse(governor?.evidenceJson??"{}")).toMatchObject({governor:true,reasonClass:"MISSING_CONTACT_EVIDENCE",recoveryOutcome:"NO_QUALIFIED_SUPPLIER"});
+   for(let i=1;i<=3;i++){
+     setSourcingClock(new Date(at.valueOf()+i*5*60_000));
+     await enqueueJob({type:"SOURCING_TICK",payload:{},idempotencyKey:"quiet-ordinary-tick:"+enquiry.id+":"+i});
+     expect(await runNextJob("quiet-ordinary-tick",{organizationId:orgId,types:["SOURCING_TICK"]})).toMatchObject({ran:true,outcome:"completed"});
+   }
+   const after=await db.enquiryItem.findFirstOrThrow({where:{id:item.id}});
+   expect(after.clarificationQuestion).toBeNull();
+   expect(await db.outboundMessage.count()).toBe(0);
+   expect(await db.sourcingMessage.count()).toBe(0);
+   expect(await db.supplierThread.count()).toBe(0);
+   expect(await db.supplierOffer.count()).toBe(0);
+   expect(await db.approval.count()).toBe(0);
+   expect(await db.notification.count()).toBe(0);
+   expect(network).not.toHaveBeenCalled();
+   expect(searchSpy.mock.calls.map(([q])=>q.length)).toEqual([1,1]);
+   const quiet=await db.sourcingDiscoveryLine.findFirstOrThrow({where:{enquiryId:enquiry.id,enquiryItemId:item.id}});
+   expect(JSON.parse(quiet.resultJson)).toMatchObject({ordinaryNoContact:first.ordinaryNoContact,qualified:[]});
+   expect(await db.sourcingCandidateEvidence.count({where:{enquiryId:enquiry.id,enquiryItemId:item.id}})).toBe(evidence.length);
+
+   // The ordinary manual source was revised in the workspace. No operator
+   // override to qualification or the recorded exhaustion state is inserted.
+   await db.enquiry.update({where:{id:enquiry.id},data:{rawText:ITEM_DESCRIPTION+"; revised required quantity 12 pcs"}});
+   await db.enquiryItem.update({where:{id:item.id},data:{quantity:12,quantityToSource:12}});
+   const verifiedAt=new Date(at.valueOf()+15*60_000);
+   searchSpy.mockImplementation(async(queries,ctx)=>{
+     expect(ctx.request.quantity).toBe(12);
+     return searchResult({
+       queries:queries.map(query=>({query,status:"OK",resultCount:1})),
+       candidates:[{adapter:"PUBLIC_WEB",supplierName:"Reopened fixture catalogue",title:ITEM_DESCRIPTION,
+         sourceUrl:url,evidence:{specifications:ITEM_SPECS,...firstParty(url,ITEM_DESCRIPTION+" flanged gate valve",
+           "sales@ordinary-no-contact.test",verifiedAt)},retrievedAt:verifiedAt}],
+     });
+   });
+   const renewed=await discoverEnquiryLines(enquiry.id);
+   expect(renewed.lines[0].qualified).toHaveLength(1);
+   expect(searchSpy.mock.calls.length).toBeGreaterThan(2);
+   const latest=await db.sourcingDiscoveryLine.findFirstOrThrow({where:{enquiryId:enquiry.id,enquiryItemId:item.id}});
+   expect(JSON.parse(latest.resultJson)).toMatchObject({ordinaryNoContact:null,toSource:12,qualified:[{
+     supplierName:"Reopened fixture catalogue",
+   }]});
+   expect(await db.supplierOffer.count()).toBe(0);
+   expect(await db.outboundMessage.count()).toBe(0);
+   expect(network).not.toHaveBeenCalled();
+   console.log("ORDINARY_NO_CONTACT_BOUNDED",JSON.stringify({priorInitialAndRecoveryPhrases:2,repeatTicks:3,
+     repeatPhrases:0,changedQuantity:12,reopenedSearch:true,newQualifiedDiscovery:1,ownerPrompts:0,outbound:0}));
+ });}finally{network.mockRestore();}
+},90000);

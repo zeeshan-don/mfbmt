@@ -47,3 +47,51 @@ Synthetic mail and search tests verify application behavior, not permissions, ex
 - An isolated Gmail adapter run ingested, extracted, and stock-checked 100 synthetic Sales enquiries. Five misrouted messages were quarantined; replay duplicated no work. No real Google requests were made.
 - In a separate 100-enquiry workflow simulation, Argus used recorded Procurement RFQs, captured two verified test supplier replies and compared offers for all 100 enquiries. It prepared 100 priced customer quotation drafts with pending owner approvals and transmitted no commercial drafts. This is not a live email throughput or deliverability claim.
 - Grouped negotiation and the Procurement purchase/Sales invoice Send controls were checked separately with recording transport. No live owner, customer, or supplier email was sent. The invoice check used recorded proof of delivery before drafting.
+
+## Acceptance decision: supervised pilot vs. paid unattended service
+
+A private, recording-only demo is not acceptance of production service. A green test
+suite or a mailbox with sending consent is not delivery proof. Review the feature
+scope actually promised before a decision on the AED 15,000 commitment. This is
+a product-readiness decision, not a valuation or a projection of returns.
+
+Record the exact candidate and deployed revision, evidence type (local simulation,
+provider acceptance, recipient receipt, or customer acceptance), date, and reviewer
+for each gate below. Keep source messages and attested private evidence in the
+authorized workspace, not in Git. A status check or field named "verified" alone
+is not evidence.
+
+1. **Final combined release:** type check, production build, login and worker
+   health on the intended revision; full tests pass without unexplained failures.
+   Exercise a separately isolated deployment and restore. Keep automatic sending
+   and purchasing disabled in the demo. Record who can pause the worker and
+   what to do with ambiguous send receipts so nothing is sent twice.
+2. **Meaning and supplier fit:** grade previously unseen, representative
+   in-scope requests without using their answers for tuning. Cover a straightforward
+   exact maker/part with units and quantity, a multi-line partial quote, and a
+   change/reminder/notice that must not start new sourcing. Verify every
+   critical field and current supplier evidence, not just the product description.
+   No invented fields, wrong recipient or repeated send. Show safe holds, missing
+   coverage, and normal completions as separate counts; do not claim that holding
+   every request is success. Agree the coverage expectation with the owner.
+3. **Approved live round-trip:** only with separate authorization, use a fresh
+   non-sensitive case and exact pre-approved recipient(s) in the intended workspace.
+   Confirm distinct Sales/Procurement identities (not aliases), allowed sender,
+   provider acceptance, independent recipient receipt and reply matched by the
+   intended thread. On timeout, retry, and reprocessing verify exactly one RFQ.
+   A simulated provider receipt, self-check, or Sent Items entry alone is not an
+   end-to-end supplier test. Do not use historic customer mail or other tenants.
+4. **Commercial close, if sold:** show price, exact specs, quality evidence and
+   delivered lead time side by side; request unavailable facts rather than
+   inventing them. Demonstrate supplier purchase and customer invoice drafts
+   separately, with correct roles, exact recipients, prices and approvals, and
+   no charge/purchase/send merely from preparing or reloading a draft.
+5. **Operational and commercial fit:** verify Ali's data isolation, retention and
+   deletion scope, backup/restore, owner escalation workflow and spend/latency
+   against agreed limits on a representative pilot. Ensure both sides agree on
+   deliverables, limits and support before the commitment. Provider charges,
+   supplier stock and commercial savings are not established by local fixtures.
+
+Record the decision as **demo only**, **approved supervised pilot**, or **approved
+paid scope**. A narrow supervised pilot is not authorization for unattended
+operations, contacting Ali, charging or accepting funds, or production deployment.

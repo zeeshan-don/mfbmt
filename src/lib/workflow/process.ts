@@ -1,5 +1,6 @@
 import { governApplicationFailure, InvalidJobPayloadError, type ApplicationFailure } from "./applicationGovernor";
 import { db } from "../db";
+import { beginEmailExtraction, settleEmailExtraction } from "./emailExtractionStatus";
 import { parseJson } from "../json";
 import { claimJob, completeJob, failJob, heartbeatJob, releaseExpiredJobs, LEASE_MS, type JobScope } from "./jobs";
 import { processInboundMessage, extractEnquiryById, checkEnquiryInventory } from "./enquiry";
@@ -93,10 +94,15 @@ async function runCounterofferFollowup(payload: Record<string, string>): Promise
   return { ok: true, message: "Counteroffer follow-up processed." };
 }
 
-export async function processJob(jobId: string, _workerId: string): Promise<{ ok: boolean; message: string; failure?: ApplicationFailure }> {
+export async function processJob(jobId: string, workerId: string): Promise<{ ok: boolean; message: string; failure?: ApplicationFailure }> {
   const job = await db.backgroundJob.findUnique({ where: { id: jobId } });
   if (!job) return { ok: false, message: "Job not found" };
   const payload = parseJson<Record<string, string>>(job.payloadJson, {});
+
+  if(["REPROCESS_DOCUMENTS","CHECK_INVENTORY","CHECK_INVENTORY_BATCH","RUN_SOURCING","RUN_DEEP_RESEARCH","SEND_SUPPLIER_RFQ","RETRY_OPTION_DISCOVERY","SOURCING_ENQUIRY","REVIEW_PROCUREMENT"].includes(job.type)){
+    const ownerId=await enquiryIdForJob(payload);
+    if(ownerId&&await (await import("../procurement/ownership")).isResponsesOwned(ownerId))return {ok:true,message:"Responses procurement owns this enquiry; no legacy action was executed."};
+  }
 
   // One durable checkpoint when work starts. Failures here never affect the job.
   if (!job.type.startsWith("OPS_")) {
@@ -113,6 +119,18 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
   }
 
   switch (job.type) {
+    case JOB_TYPES.PROCUREMENT_STOCK_RECHECK: {
+      if(!payload.enquiryId||!payload.version||!/^\d+$/.test(payload.round??""))throw new InvalidJobPayloadError("Missing scoped warehouse recheck");
+      return (await import("../procurement/responsesAgent")).runProcurementStockRecheck({enquiryId:payload.enquiryId,jobId:job.id,workerId,attempt:job.attempts},payload.version,Number(payload.round),payload.cursor??"");
+    }
+    case JOB_TYPES.PROCUREMENT_AGENT_BUYER: {
+      if(!payload.eventId||!payload.enquiryId)throw new InvalidJobPayloadError("Missing current buyer event");
+      return (await import("../procurement/buyerEvent")).runResponsesBuyer({enquiryId:payload.enquiryId,eventId:payload.eventId,jobId:job.id,workerId,attempt:job.attempts});
+    }
+    case JOB_TYPES.PROCUREMENT_AGENT_REPLY: {
+      if(!payload.eventId||!payload.enquiryId)throw new InvalidJobPayloadError("Missing Procurement reply event");
+      return (await import("../procurement/responsesReply")).runResponsesReply({enquiryId:payload.enquiryId,eventId:payload.eventId,jobId:job.id,workerId,attempt:job.attempts});
+    }
     case JOB_TYPES.INGEST_MESSAGE: {
       if (!payload.messageId) throw new InvalidJobPayloadError("Missing messageId");
       const result = await processInboundMessage(payload.messageId);
@@ -120,7 +138,16 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
     }
     case JOB_TYPES.EXTRACT_ENQUIRY: {
       if (!payload.enquiryId) throw new InvalidJobPayloadError("Missing enquiryId");
-      const result = await extractEnquiryById(payload.enquiryId, { forceDocumentProcessing: String(payload.forceDocumentProcessing) === "true" });
+      const agentResult=await (await import("../procurement/responsesAgent")).runResponsesExtraction({enquiryId:payload.enquiryId,jobId:job.id,workerId,attempt:job.attempts});
+      if(agentResult) return agentResult;
+      const fence = job.status === "PROCESSING" && job.lockedBy === workerId
+        ? await beginEmailExtraction({ jobId: job.id, organizationId: job.organizationId,
+          enquiryId: payload.enquiryId, workerId, attempt: job.attempts })
+        : null;
+      const result = await extractEnquiryById(payload.enquiryId, {
+        forceDocumentProcessing: String(payload.forceDocumentProcessing) === "true",
+        onTerminalEmailExtraction: fence ? requiresReview => settleEmailExtraction(fence, requiresReview) : undefined,
+      });
       return {
         ok: true,
         message: `${result.items} product line${result.items === 1 ? "" : "s"} extracted${
@@ -317,6 +344,10 @@ export async function processJob(jobId: string, _workerId: string): Promise<{ ok
       const { orchestrateProcurementReview } = await import("../procurement/review");
       const result = await orchestrateProcurementReview(payload.enquiryId);
       return { ok: true, message: `Procurement review: ${result.status}, ${result.comparisons ?? 0} comparison(s)` };
+    }
+    case JOB_TYPES.RETRY_OPTION_DISCOVERY: {
+      const {retryOptionDiscovery}=await import("../unattended/optionDiscoveryRecovery");
+      return {ok:true,message:await retryOptionDiscovery(job.organizationId,job.idempotencyKey,payload)};
     }
     case JOB_TYPES.SOURCING_ENQUIRY: {
       if (!payload.enquiryId) throw new InvalidJobPayloadError("Missing enquiryId");

@@ -8,6 +8,7 @@ import { emailSyncState } from "@/lib/email/sync";
 import { microsoftConfigured, microsoftConnectionState } from "@/lib/email/oauth";
 import { ensureIntegrations } from "@/lib/integrations/store";
 import { listMailboxConnections } from "@/lib/email/mailboxes";
+import { createMailboxDeliveryCheckPreview } from "@/lib/email/mailboxDeliveryCheck";
 import { readMailboxSetupState } from "@/lib/onboarding/readiness";
 import { getIntegrationHealthByKey } from "@/lib/integrations/health";
 import { PERMISSIONS, ROLES, INTEGRATION_STATUS_LABELS } from "@/lib/constants";
@@ -17,6 +18,7 @@ import { Badge, Button, Card, CardHeader, Notice, PageHeader, inputClass, status
 import { WhatsAppConnect } from "@/components/whatsapp-connect";
 import {
   testIntegrationAction,
+  sendMailboxDeliveryCheckAction,
   processPreviewJobsAction,
   syncEmailNowAction,
   saveOutlookPreferencesAction,
@@ -63,6 +65,7 @@ export default async function SettingsPage({
   searchParams,
 }: {
   searchParams: Promise<{
+    mailboxCheck?: string;
     tested?: string;
     result?: string;
     saved?: string;
@@ -315,6 +318,7 @@ export default async function SettingsPage({
       ) : null}
       {flags.wa === "connected" ? <Notice tone="ok">WhatsApp linked. Run a connection test to confirm it.</Notice> : null}
       {flags.sync ? <Notice tone="info" title="Mailbox check">{flags.sync}</Notice> : null}
+      {flags.mailboxCheck ? <Notice tone="info" title="Mailbox delivery check">{flags.mailboxCheck}</Notice> : null}
       {flags.disconnected ? <Notice tone="info">Mailbox disconnected.</Notice> : null}
       {flags.tested ? (
         <Notice tone={flags.result?.startsWith("CONNECTED") ? "ok" : "warn"} title={`Connection test: ${flags.tested}`}>
@@ -427,6 +431,7 @@ export default async function SettingsPage({
             {(["SALES", "PROCUREMENT"] as const).map((role) => {
               const state = mailboxByRole.get(role);
               const row = state?.row;
+              const deliveryCheck = row && state?.connected ? createMailboxDeliveryCheckPreview(row, user.id) : null;
               const label = role === "SALES" ? "Sales" : "Procurement";
               const purpose = role === "SALES"
                 ? "Receives customer enquiries and replies. Sends customer quotes and invoices."
@@ -514,6 +519,23 @@ export default async function SettingsPage({
                       </form>
                     ) : null}
                   </div>
+                  {deliveryCheck ? (
+                    <details className="mt-3 border-t border-line pt-2">
+                      <summary className="cursor-pointer font-medium text-ink">Mailbox delivery check</summary>
+                      <div className="space-y-1 py-2 text-muted">
+                        <p>From: {deliveryCheck.address}</p>
+                        <p>To: {deliveryCheck.address}</p>
+                        <p>Subject: {deliveryCheck.subject}</p>
+                        <p>{deliveryCheck.body}</p>
+                        <p>One message to this same mailbox only. The provider can accept it without confirming delivery.</p>
+                      </div>
+                      <form action={sendMailboxDeliveryCheckAction}>
+                        <input type="hidden" name="role" value={role} />
+                        <input type="hidden" name="previewToken" value={deliveryCheck.token} />
+                        <Button size="sm" type="submit">Send one check to this mailbox</Button>
+                      </form>
+                    </details>
+                  ) : null}
                 </div>
               );
             })}
@@ -760,7 +782,7 @@ export default async function SettingsPage({
       <section id="procurement" className="space-y-3">
         <h2 className="text-sm font-semibold text-ink">Procurement setup</h2>
         <p className="text-xs text-muted">
-          This section shows how the Orchestrator contacts suppliers and which procurement actions may run without a
+          This section shows the configured supplier mailbox and which procurement actions may run without a
           click. It reuses the company mailbox and the procurement automation policy.
         </p>
 
@@ -780,7 +802,7 @@ export default async function SettingsPage({
               <p>
                 <span className="text-muted">Sending status:</span>{" "}
                 <Badge tone={supplierSendingReady ? "ok" : "warn"}>
-                  {supplierSendingReady ? "Ready to send" : "Not ready to send"}
+                  {supplierSendingReady ? "Sending configured" : "Sending not configured"}
                 </Badge>
               </p>
             </div>
@@ -811,7 +833,7 @@ export default async function SettingsPage({
                 <Badge tone={supplierSendingReady ? "ok" : "warn"}>{supplierSendingReady ? "Done" : "Needed"}</Badge>
                 <span>
                   {supplierSendingReady
-                    ? "Supplier sending is ready. Each message still needs approval unless policy allows it."
+                    ? "This confirms setup only, not provider acceptance or delivery. Supplier messages still follow your approval policy."
                     : (splitMailboxes ? Boolean(procurement?.connected) : connectedMailbox === "Microsoft 365")
                       ? "Enable sending for the connected mailbox. Supplier messages can be prepared but not sent until then."
                       : "Connect a mailbox above before supplier email can be sent."}

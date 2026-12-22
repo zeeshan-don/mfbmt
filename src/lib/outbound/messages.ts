@@ -39,7 +39,7 @@ export type ProviderOutcome =
       simulated?: boolean;
       detail?: string;
     }
-  | { outcome: "FAILED_SAFE"; error: string }
+  | { outcome: "FAILED_SAFE"; error: string; retryAfterMs?: number }
   | { outcome: "UNKNOWN"; error: string };
 
 export type OutboundSendResult = {
@@ -231,7 +231,7 @@ export async function markOutboundSent(input: {
        SET status = 'SENT',
            "providerMessageId" = ${input.providerMessageId ?? null},
            "providerThreadId" = ${input.providerThreadId ?? null},
-           "sentAt" = now(),
+           "sentAt" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
            "claimToken" = NULL,
            "leaseExpiresAt" = NULL,
            "lastError" = NULL,

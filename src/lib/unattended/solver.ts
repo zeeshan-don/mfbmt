@@ -29,11 +29,16 @@ export type SolverOffer = {
   priceBasis: string;
   leadTimeDays?: number | null;
   expressLeadTimeDays?: number | null;
+  /** Per-shipment express surcharge in the policy currency, only after evidenced conversion. */
   expressSurchargeMinor?: number | null;
-  /** Per-shipment freight for EX_WORKS offers, in minor units of the offer currency. */
+  expressFeeReason?: string | null;
+  /** Per-shipment freight for EX_WORKS offers in policy currency, after any evidenced conversion. */
   freightPerShipmentMinor?: number | null;
+  standardFreightShipmentKey?: string | null;
+  standardFreightReason?: string | null;
   validityDate?: Date | null;
   eligible: boolean;
+  matchStatus?: string | null;
   exclusionReason?: string | null;
 };
 
@@ -153,9 +158,14 @@ function prepareOffer(
   deadline: Date | null,
 ): PreparedOffer | { excluded: string } {
   if (!offer.eligible) return { excluded: offer.exclusionReason ?? "Offer is not eligible." };
+  if (!/^[A-Z]{3}$/i.test(offer.currency) || !Number.isFinite(offer.unitPriceMinor) || offer.unitPriceMinor <= 0) {
+    return { excluded: "No comparable supplier price and currency." };
+  }
+  if (offer.matchStatus != null && !["EXACT","EQUIVALENT"].includes(offer.matchStatus))
+    return { excluded: "No verified exact or approved-equivalent specification." };
   if (offer.priceBasis === "EX_WORKS") {
     if (offer.freightPerShipmentMinor == null || offer.freightPerShipmentMinor <= 0) {
-      return { excluded: "Ex-works offer has no stated freight per shipment." };
+      return { excluded: offer.standardFreightReason ?? "Ex-works offer has no stated freight per shipment." };
     }
   } else if (offer.priceBasis !== "DELIVERED") {
     return { excluded: "Price basis is not delivered." };
@@ -172,22 +182,27 @@ function prepareOffer(
   const fx = offer.currency.toUpperCase() === policy.currency.toUpperCase()
     ? 1
     : policy.fxRates?.[offer.currency.toUpperCase()] ?? 0;
-  let purchaseQty = requiredQty;
-  const pack = offer.packSize != null && offer.packSize > 0 ? offer.packSize : null;
-  if (pack) purchaseQty = Math.ceil(purchaseQty / pack - 1e-9) * pack;
-  const moq = offer.moq != null && offer.moq > 0 ? offer.moq : null;
-  if (moq) purchaseQty = Math.max(purchaseQty, moq);
+  const pack = offer.packSize ?? null;
+  const moq = offer.moq ?? 0;
+  if ((pack != null && (!Number.isFinite(pack) || pack <= 0)) || !Number.isFinite(moq) || moq < 0) {
+    return { excluded: "Supplier did not state a usable pack size or minimum order." };
+  }
+  // Apply the MOQ first, then round up to whole packs. Rounding in the
+  // opposite order could create an unsellable quantity such as 13 in packs of 6.
+  const minPurchase = Math.max(requiredQty, moq);
+  const purchaseQty = pack == null ? minPurchase : Math.ceil(minPurchase / pack - 1e-9) * pack;
+  if (!Number.isFinite(purchaseQty) || purchaseQty <= 0) return { excluded: "Purchase quantity could not be established." };
   const surplusQty = Math.max(0, round2(purchaseQty - requiredQty));
   if (surplusQty > 0 && !policy.allowSurplusPurchases) {
     return { excluded: `Purchase would create surplus (${surplusQty}) without permission.` };
   }
-  if (offer.quantityAvailable != null && offer.quantityAvailable > 0 && offer.quantityAvailable < purchaseQty - 1e-9) {
+  if (offer.quantityAvailable != null && (!Number.isFinite(offer.quantityAvailable) || offer.quantityAvailable < purchaseQty - 1e-9)) {
     return { excluded: "Supplier cannot provide the required quantity." };
   }
   const unitMinor = Math.round(offer.unitPriceMinor * fx);
   const lineTotalMinor = Math.round(unitMinor * purchaseQty);
   const lead = offer.leadTimeDays;
-  if (lead == null || lead < 0) return { excluded: "Delivery lead time is unknown." };
+  if (lead == null || !Number.isFinite(lead) || lead < 0) return { excluded: "Delivery lead time is unknown." };
   const standardDate = addDays(now, lead);
   const base = {
     offer,
@@ -210,7 +225,7 @@ function prepareOffer(
   }
   const expressLead = offer.expressLeadTimeDays;
   const expressSurcharge = offer.expressSurchargeMinor ?? null;
-  if (expressLead != null && expressLead >= 0 && expressSurcharge != null) {
+  if (expressLead != null && Number.isFinite(expressLead) && expressLead >= 0 && expressSurcharge != null && Number.isFinite(expressSurcharge) && expressSurcharge >= 0) {
     const expressDate = addDays(now, expressLead);
     if (!deadline || expressDate.getTime() <= deadline.getTime()) {
       return {
@@ -224,7 +239,8 @@ function prepareOffer(
       };
     }
   }
-  return { excluded: "Cannot meet the required delivery date." };
+  return { excluded: expressLead != null && expressLead >= 0 && deadline && addDays(now, expressLead)<=deadline && offer.expressFeeReason
+    ? offer.expressFeeReason : "Cannot meet the required delivery date." };
 }
 
 type SupplierGroupTotals = {
@@ -246,6 +262,14 @@ function supplierTotals(
   // not once per line. Several express lines on one combined shipment pay it once.
   const express = Math.max(0, ...chosen.map((entry) => entry.expressSurchargeMinor));
   const shipments = new Set(chosen.map((entry) => groupKey(entry.offer))).size;
+  const quotedShipment=chosen.find(({offer})=>offer.standardFreightShipmentKey)?.offer;
+  if(quotedShipment && (new Set(chosen.map(row=>row.expressSurchargeMinor>0)).size>1 || chosen.some(({offer})=>offer.priceBasis!=="EX_WORKS" ||
+      offer.standardFreightShipmentKey!==quotedShipment.standardFreightShipmentKey ||
+      offer.freightPerShipmentMinor!==quotedShipment.freightPerShipmentMinor))){
+    // Same supplier does not prove the same shipment. An unbound additional charge
+    // is neither zero nor the maximum of two different quoted fees.
+    return {subtotal,freight:0,discount:0,express,total:Number.POSITIVE_INFINITY};
+  }
   const offerFreight = Math.max(
     0,
     ...chosen.map((entry) =>
@@ -390,20 +414,20 @@ export function solveDeliveredBasket(input: {
   let exhausted = false;
 
   type Chosen = { prepared: PreparedOffer; line: SolverLine };
-  let best: { total: number; chosen: Chosen[]; tie: string } | null = null;
+  // Cost is primary amongst verified feasible offers. For equal delivered cost,
+  // prefer exact specification, then earliest complete delivery, then stable ID.
+  type BasketScore = { total: number; equivalentLines: number; lastLeadDays: number; sumLeadDays: number; tie: string };
+  let best: (BasketScore & { chosen: Chosen[] }) | null = null;
 
-  const minVariableByRemaining = (startIndex: number): number => {
-    let sum = 0;
-    for (let index = startIndex; index < orderedLines.length; index += 1) {
-      const line = orderedLines[index];
-      const options = preparedByLine.get(line.enquiryItemId) ?? [];
-      const bestVariable = Math.min(...options.map((entry) => entry.variableMinor + entry.expressSurchargeMinor));
-      sum += bestVariable;
-    }
-    return sum;
-  };
+  // A prospective item's express charge may be included in an already open
+  // supplier shipment. Only its goods cost is an unconditional lower bound.
+  const minimumGoodsSuffix = new Array<number>(orderedLines.length + 1).fill(0);
+  for (let index = orderedLines.length - 1; index >= 0; index--) {
+    const options = preparedByLine.get(orderedLines[index].enquiryItemId) ?? [];
+    minimumGoodsSuffix[index] = minimumGoodsSuffix[index + 1] + Math.min(...options.map(entry => entry.variableMinor));
+  }
 
-  const evaluate = (chosen: Chosen[]): { total: number; tie: string } => {
+  const evaluate = (chosen: Chosen[]): BasketScore => {
     const grouped = new Map<string, { offer: SolverOffer; purchaseQty: number; variableMinor: number; expressSurchargeMinor: number }[]>();
     for (const entry of chosen) {
       const key = entry.prepared.offer.supplierId;
@@ -420,16 +444,20 @@ export function solveDeliveredBasket(input: {
     for (const [supplierId, list] of grouped) {
       total += supplierTotals(supplierId, list, policy, currency).total;
     }
-    if (!Number.isFinite(total)) return { total, tie: "" };
+    const equivalentLines = chosen.filter(x=>x.prepared.offer.matchStatus==="EQUIVALENT").length;
+    const lastLeadDays = Math.max(0,...chosen.map(x=>x.prepared.leadTimeDays));
+    const sumLeadDays = chosen.reduce((sum,x)=>sum+x.prepared.leadTimeDays,0);
+    if (!Number.isFinite(total)) return { total, equivalentLines, lastLeadDays, sumLeadDays, tie: "" };
     const tie = chosen
       .map((entry) => `${entry.line.lineNo}:${entry.prepared.offer.id}`)
       .sort()
       .join("|");
-    return { total, tie };
+    return { total, equivalentLines, lastLeadDays, sumLeadDays, tie };
   };
 
   const chosen: Chosen[] = [];
-  const search = (index: number) => {
+  const expressBySupplier = new Map<string, number>();
+  const search = (index: number, goodsMinor: number, knownExpressMinor: number) => {
     if (exhausted) return;
     if (nodes >= maxNodes) {
       exhausted = true;
@@ -442,34 +470,45 @@ export function solveDeliveredBasket(input: {
       if (
         !best ||
         evaluated.total < best.total - 1e-6 ||
-        (Math.abs(evaluated.total - best.total) <= 1e-6 && evaluated.tie < best.tie)
+        (Math.abs(evaluated.total - best.total) <= 1e-6 && (
+          evaluated.equivalentLines - best.equivalentLines ||
+          evaluated.lastLeadDays - best.lastLeadDays ||
+          evaluated.sumLeadDays - best.sumLeadDays ||
+          (evaluated.tie < best.tie ? -1 : evaluated.tie > best.tie ? 1 : 0)
+        ) < 0)
       ) {
-        best = { total: evaluated.total, chosen: [...chosen], tie: evaluated.tie };
+        best = { ...evaluated, chosen: [...chosen] };
       }
       return;
     }
     const line = orderedLines[index];
     const options = preparedByLine.get(line.enquiryItemId) ?? [];
-    const remainingVariable = minVariableByRemaining(index + 1);
+
     const lockedSupplier =
       policy.allowSplitFulfilment === false ? (chosen[0]?.prepared.offer.supplierId ?? null) : null;
-    // Conservative lower bound: variable costs of all remaining lines plus the
-    // variable cost of this line, no negative supplier effects assumed.
+    // A shipment's existing surcharge is monotone: adding another line
+    // can raise the supplier maximum, never charge that maximum twice.
+    // Omitted freight and additional future express charges are non-negative.
     for (const prepared of options) {
-      if (lockedSupplier && prepared.offer.supplierId !== lockedSupplier) continue;
-      if (best) {
-        const partialVariable = chosen.reduce((sum, entry) => sum + entry.prepared.variableMinor + entry.prepared.expressSurchargeMinor, 0);
-        const lowerBound =
-          partialVariable + prepared.variableMinor + prepared.expressSurchargeMinor + remainingVariable - maxTotalDiscount;
-        if (lowerBound > best.total + 1e-6) continue;
-      }
+      const supplier = prepared.offer.supplierId;
+      if (lockedSupplier && supplier !== lockedSupplier) continue;
+      const priorExpress = expressBySupplier.get(supplier) ?? 0;
+      const nextSupplierExpress = Math.max(priorExpress, prepared.expressSurchargeMinor);
+      const nextExpress = knownExpressMinor + nextSupplierExpress - priorExpress;
+      const nextGoods = goodsMinor + prepared.variableMinor;
+      const lowerBound = nextGoods + nextExpress + minimumGoodsSuffix[index + 1] - maxTotalDiscount;
+      if (best && lowerBound > best.total + 1e-6) continue;
+
       chosen.push({ prepared, line });
-      search(index + 1);
+      if (nextSupplierExpress > 0) expressBySupplier.set(supplier, nextSupplierExpress);
+      search(index + 1, nextGoods, nextExpress);
       chosen.pop();
+      if (priorExpress > 0) expressBySupplier.set(supplier, priorExpress);
+      else expressBySupplier.delete(supplier);
       if (exhausted) return;
     }
   };
-  search(0);
+  search(0, 0, 0);
 
   if (exhausted && !best) {
     return {

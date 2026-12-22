@@ -11,6 +11,7 @@ import type {
   SourcingCandidate,
 } from "../types";
 import { extractMoq, extractPriceFromText, extractSpecsFromText, extractLeadTimeDays } from "../extract";
+import { verifiedPageKey } from "../../unattended/outreachShortlist";
 import { normalizeDomain } from "../contacts";
 import { recoverOfficialSupplierContacts, uncheckedOfficialContacts } from "../contactRecovery";
 import { fetchPublicPage } from "../pages";
@@ -36,17 +37,19 @@ async function boundedPageFetch(url: string, context: AdapterContext) {
     if (slot > now) await new Promise((resolve) => setTimeout(resolve, slot - now));
     return fetchPublicPage(url);
   };
-  if (context.forceLiveSearch) return perform();
+  const fetchWithObservation = async () => {
+    const page = await perform();
+    return { page, observedAt: page.ok ? new Date().toISOString() : null };
+  };
+  if (context.forceLiveSearch) return fetchWithObservation();
   const { value } = await reuseSourcingWork(
     "PUBLIC_PAGE",
     { url, contactCheckVersion: 2 },
-    async () => ({
-      page: await perform(),
-    }),
+    fetchWithObservation,
     // An exhausted local worker is not evidence that this site was inaccessible.
     ({ page }) => page.ok ? 24 * 60 * 60 * 1_000 : page.note === HOST_PAGE_BUDGET_EXHAUSTED ? 0 : 60 * 1_000,
   );
-  return value.page;
+  return value;
 }
 
 export async function enrichCandidatesWithPublicContacts(candidates: SourcingCandidate[], context: AdapterContext): Promise<void> {
@@ -65,15 +68,34 @@ export async function enrichCandidatesWithPublicContacts(candidates: SourcingCan
   for (const group of [...byHost.values()].slice(0, PAGE_ENRICHMENT_MAX_CANDIDATES)) {
     const originListing = group[0].sourceUrl;
     if (!originListing) continue;
-    const recovered = await recoverOfficialSupplierContacts(originListing, (url) => boundedPageFetch(url, context), {
+    const observedPages = new Map<string, { text: string; observedAt: string | null }>();
+    const recovered = await recoverOfficialSupplierContacts(originListing, async (url) => {
+      const { page, observedAt } = await boundedPageFetch(url, context);
+      if (page.ok && normalizeDomain(page.finalUrl) === normalizeDomain(originListing)) {
+        const key = verifiedPageKey(page.finalUrl);
+        // Old cache entries may not have an observation timestamp. Preserve
+        // their contact hints but do not upgrade them to fresh proof.
+        if (key) observedPages.set(key, { text: page.text.trim().slice(0, 12000), observedAt: observedAt ?? null });
+      }
+      return page;
+    }, {
       maxPages: PAGE_ENRICHMENT_MAX_PAGES_PER_CANDIDATE,
     }).catch(() => null);
     if (!recovered) continue;
     // Contacts come from the supplier's own site, not the product assertion.
     // Share that contact provenance across the domain's results without
     // changing any candidate's specifications, price or source listing.
+    const contactProvenance = recovered.contactProvenance.map((entry) => ({
+      ...entry, retrievedAt: observedPages.get(verifiedPageKey(entry.sourceUrl) ?? "")?.observedAt ?? null,
+    }));
     for (const candidate of group) {
-      candidate.evidence = { ...(candidate.evidence ?? {}), ...recovered };
+      const key = verifiedPageKey(candidate.sourceUrl);
+      const listing = key ? observedPages.get(key) : null;
+      candidate.evidence = { ...(candidate.evidence ?? {}), ...recovered,
+        publicContacts: { ...recovered.publicContacts, retrievedAt: contactProvenance[0]?.retrievedAt ?? null },
+        contactProvenance,
+        ...(listing?.text ? { firstPartyListing: { sourceUrl: candidate.sourceUrl, text: listing.text, observedAt: listing.observedAt } } : {}),
+      };
     }
   }
 }
@@ -264,6 +286,10 @@ class BudgetStopError extends Error {
   }
 }
 
+class ProviderAttemptLimitError extends Error {
+  constructor() { super("Search provider request limit reached for this phase."); }
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -274,9 +300,13 @@ function delay(ms: number): Promise<void> {
  */
 async function searchWithRetry(
   provider: Provider, query: string, context: AdapterContext, options: ProviderOptions, onRequest: () => void,
+  takeProviderSlot: () => boolean,
 ): Promise<SearchHit[]> {
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    // This path is not run for shared-cache hits. Preserve a real transient
+    // failure when there is no authorized slot left for our inline retry.
+    if (!takeProviderSlot()) throw lastError ?? new ProviderAttemptLimitError();
     let reservationId: string | null = null;
     try {
       if (context.researchBudget) {
@@ -373,12 +403,13 @@ type ProviderCall = {
   httpStatus?: number;
   latencyMs: number;
   budgetStopped: boolean;
+  attemptLimitStopped?: boolean;
   requests: number;
   reused?: boolean;
   retrievedAt?: Date;
 };
 
-async function callProvider(provider: Provider, query: string, context: AdapterContext): Promise<ProviderCall> {
+async function callProvider(provider: Provider, query: string, context: AdapterContext, takeProviderSlot: () => boolean): Promise<ProviderCall> {
   const startedAt = Date.now();
   let requests = 0;
   const options: ProviderOptions = {
@@ -393,7 +424,7 @@ async function callProvider(provider: Provider, query: string, context: AdapterC
   };
   try {
     const perform = async () => ({
-      hits: await searchWithRetry(provider, query, context, options, () => { requests += 1; }),
+      hits: await searchWithRetry(provider, query, context, options, () => { requests += 1; }, takeProviderSlot),
       retrievedAt: new Date().toISOString(),
     });
     const positiveTtl = Math.min(DISCOVERY_TTL_MS, (context.searchCacheTtlDays ?? 2) * 86_400_000);
@@ -408,14 +439,15 @@ async function callProvider(provider: Provider, query: string, context: AdapterC
       budgetStopped: false, requests, reused, retrievedAt: new Date(value.retrievedAt),
     };
   } catch (error) {
-    if (error instanceof BudgetStopError) {
+    if (error instanceof BudgetStopError || error instanceof ProviderAttemptLimitError) {
       return {
         provider,
         hits: [],
         status: "SKIPPED",
-        error: error.reason,
+        error: error instanceof BudgetStopError ? error.reason : error.message,
         latencyMs: Date.now() - startedAt,
         budgetStopped: true,
+        attemptLimitStopped: error instanceof ProviderAttemptLimitError,
         requests,
       };
     }
@@ -489,6 +521,14 @@ export const webSearchAdapter: SearchAdapter = {
     let providerFailures = 0;
     let budgetStopped = false;
     let budgetStopReason: string | null = null;
+    let attemptLimitStopped = false;
+    let remaining = context.providerRequestLimit;
+    const takeProviderSlot = () => {
+      if (remaining === undefined) return true;
+      if (!Number.isSafeInteger(remaining) || remaining <= 0) return false;
+      remaining -= 1;
+      return true;
+    };
 
     const mergeHit = (hit: SearchHit, providerName: string, query: string, rank: number, retrievedAt: Date) => {
       const key = hit.url;
@@ -547,7 +587,7 @@ export const webSearchAdapter: SearchAdapter = {
         const beforeProvider = candidates.length;
         for (let index = 0; index < queries.length; index += 1) {
           const query = queries[index];
-          const call = await callProvider(provider, query, context);
+          const call = await callProvider(provider, query, context, takeProviderSlot);
           providerRuns.push({
             provider: provider.name,
             query,
@@ -560,6 +600,7 @@ export const webSearchAdapter: SearchAdapter = {
           });
           if (call.budgetStopped) {
             budgetStopped = true;
+            attemptLimitStopped ||= call.attemptLimitStopped === true;
             budgetStopReason = call.error ?? "Research budget stopped before this provider call.";
             runs.push({ query, status: "SKIPPED", resultCount: 0, error: budgetStopReason });
             break;
@@ -610,7 +651,7 @@ export const webSearchAdapter: SearchAdapter = {
         for (const provider of chain) {
           if (!triedProviders.includes(provider.name)) triedProviders.push(provider.name);
         }
-        const calls = await Promise.all(chain.map((provider) => callProvider(provider, query, context)));
+        const calls = await Promise.all(chain.map((provider) => callProvider(provider, query, context, takeProviderSlot)));
         let querySuccesses = 0;
         for (const call of calls) {
           providerRuns.push({
@@ -625,6 +666,7 @@ export const webSearchAdapter: SearchAdapter = {
           });
           if (call.budgetStopped) {
             budgetStopped = true;
+            attemptLimitStopped ||= call.attemptLimitStopped === true;
             budgetStopReason = call.error ?? "Research budget stopped before this provider call.";
             continue;
           }
@@ -666,7 +708,7 @@ export const webSearchAdapter: SearchAdapter = {
     const uniqueFallbackNotes = [...new Set(fallbackNotes)];
 
     const status: AdapterStatus =
-      budgetStopped && successfulQueries === 0
+      budgetStopped && successfulQueries === 0 && !(attemptLimitStopped && failedQueries > 0)
         ? "SKIPPED"
         : successfulQueries > 0 && (failedQueries > 0 || providerFailures > 0)
           ? "PARTIAL"

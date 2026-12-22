@@ -1,3 +1,4 @@
+import { EMAIL_COUNT_PROMPT, normalizeEmailCount } from "../intake/emailCountEvidence";
 import {
   AIExtractionEnvelopeSchema,
   parseExtractedItemRow,
@@ -26,6 +27,7 @@ import { fallbackVisionModel, selectVisionModel } from "./vision-model";
 import { transcribeImageRows, type VisionRow, type VisionTranscriptionResult } from "./visionTranscription";
 import { inferCategoryFromDescription, hasValveTypePrefix, ATTRIBUTE_LABELS, type AttributeKey } from "../catalog/categories";
 import { isFastenerCategory, parseFastenerSpec } from "../fasteners/spec";
+import { structuralBoltRoleValue, structuralBoltSourceRoles } from "../fasteners/structuralBoltRoles";
 import { quoteBlockingFields, quoteBlockingMessage } from "../fasteners/requirements";
 import { attachRowEvidence, sourceRowsFrom } from "./rowEvidence";
 import {
@@ -88,7 +90,23 @@ export type ExtractionInput = {
  * `attempted` means the image-bearing path was selected. `succeeded` requires
  * a validated response to that image-bearing request.
  */
+export type VisionSourceRead = {
+  filename: string;
+  page: number | null;
+  complete: boolean;
+  demandRowNumbers: number[]; explicitlyNonDemand?: boolean;
+  /** True only for a pixel-only prompt, not merely when OCR was unavailable. */
+  blind?: boolean;
+  /** Requested and actual identities are deliberately separate: a provider can route aliases. */
+  requestedModel?: string;
+  provider?: string;
+  providerModel?: string;
+};
+
 export type VisionReadingStatus = {
+  /** Records pages that were actually sent and the accepted vision row locators.
+   * This is call provenance, not independent confirmation of the extracted values. */
+  sourceReads?: VisionSourceRead[];
   attempted: boolean;
   succeeded: boolean;
   model: string | null;
@@ -578,19 +596,64 @@ function descriptionsOverlap(a: string, b: string): boolean {
 
 /** Rule-based line item parsing. Runs without an AI provider; lower confidence. */
 export function parseLineItems(text: string, sourceRef: string): ItemDraft[] {
+  // Numerals followed by punctuation are ambiguous in generic prose. For a complete
+  // physical list with an explicit terminal quantity/unit, keep the rows separate.
+  // Fall back to the regular reader for mixed tables, continuation clauses or uncertain layouts.
+  const numbered: ItemDraft[] = [];
+  const physical=text.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
+  let list=true;
+  for(const raw of physical){
+    const marker=raw.match(/^(\d{1,4})[.)]\s*(?=[A-Za-z])(.*)$/);
+    if(!marker){
+      if(!numbered.length&&/^(?:dear\b|(?:please|kindly)\s+(?:quote\b|provide (?:a |your )?quot(?:e|ation)\b))/i.test(raw)&&!/[0-9]/.test(raw))continue;
+      list=false;break;
+    }
+    const parsed=marker[2].match(/^(.+?)(?:\s*[-:|]\s*|\s+)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(pcs?|pieces?|nos?|each|ea|sets?|kg|kgs?|boxes?|rolls?|bags?|litres?|liters?)\.?$/i);
+    if(!parsed){list=false;break}
+    const q=Number(parsed[2].replace(/,/g,""));
+    if(!Number.isFinite(q)||q<=0||q>Number.MAX_SAFE_INTEGER){list=false;break}
+    const item=draftFor({description:parsed[1],quantity:q,unit:parsed[3],sourceRef,quote:raw});
+    if(!item){list=false;break}
+    numbered.push({...item,evidence:[...(item.evidence??[]),{field:"unit",value:parsed[3],quote:raw,sourceRef}]});
+  }
+  if(list&&numbered.length)return numbered;
   const interleaved = parseInterleavedRows(text, sourceRef);
   const segments = splitProductSegments(text);
   const items: ItemDraft[] = [];
+  const each = /^(?:ea|each)$/i;
+  const claimKey = (row: ReturnType<typeof parseQuantityAndDescription>) =>
+    JSON.stringify([row.quantity, row.unit, normalizeDescriptionForComparison(row.description.replace(/[.;,!?]+$/, "").trim())]);
+  let eachRows: Map<string, string | null> | undefined;
   for (const segment of segments) {
     const parsed = parseQuantityAndDescription(segment);
+    const literalUnit = parsed.unit;
+    const isEach = literalUnit !== null && each.test(literalUnit);
+    if (isEach && !eachRows) {
+      eachRows = new Map();
+      for (const raw of text.split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line || line.length > 300 || line.startsWith(">")) continue;
+        const source = parseQuantityAndDescription(line);
+        if (!source.unit || !each.test(source.unit) || source.quantity == null) continue;
+        const key = claimKey(source);
+        eachRows.set(key, eachRows.has(key) ? null : line);
+      }
+    }
+    // Sentence segmentation can join lines or synthesize punctuation. Ground
+    // the literal count unit in a unique physical line before normalizing it.
+    const eachQuote = isEach ? eachRows?.get(claimKey(parsed)) : undefined;
     const item = draftFor({
       description: parsed.description,
       quantity: parsed.quantity,
-      unit: parsed.unit,
+      unit: isEach && !eachQuote ? null : literalUnit,
       sourceRef,
-      quote: segment,
+      quote: eachQuote ?? segment,
     });
-    if (item) items.push(item);
+    if (item) {
+      items.push(eachQuote && literalUnit
+        ? { ...item, evidence: [...(item.evidence ?? []), { field: "unit", value: literalUnit, sourceRef, quote: eachQuote }] }
+        : item);
+    }
   }
   // The interleaved reader already has the exact quantity and unit for these
   // rows; the sentence reader sees the same description without them.
@@ -659,7 +722,7 @@ function splitProductSegments(text: string): string[] {
 }
 
 function parseLeadingQuantity(value: string): { quantity: number; unit: string | null } | null {
-  const leading = value.match(/^(\d[\d,\.]*)\s*(pieces?|pcs?|nos?|units?|sets?|kgs?|m|meters?|metres?|boxes?|box|rolls?|drums?|bags?|litres?|liters?|tonnes?|tons?)?\b[\s.:,\-��]*(.*)$/i);
+  const leading = value.match(/^(\d[\d,\.]*)\s*(pieces?|pcs?|nos?|(?<=\s)(?:ea|each)(?![-/.][a-z0-9])|units?|sets?|kgs?|m|meters?|metres?|boxes?|box|rolls?|drums?|bags?|litres?|liters?|tonnes?|tons?)?\b[\s.:,\-��]*(.*)$/i);
   if (!leading) return null;
   const rest = leading[3].trim();
   if (/^[#"/”]/.test(rest)) return null;
@@ -682,7 +745,7 @@ function parseQuantityAndDescription(chunk: string): { quantity: number | null; 
   const text = stripLeadingConnectors(chunk.replace(/\s+/g, " ").trim());
   const leading = parseLeadingQuantity(text);
   if (leading) {
-    const match = text.match(/^(\d[\d,\.]*)\s*(pieces?|pcs?|nos?|units?|sets?|kgs?|m|meters?|metres?|boxes?|box|rolls?|drums?|bags?|litres?|liters?|tonnes?|tons?)?\b[\s.:,\-–—]*(.*)$/i);
+    const match = text.match(/^(\d[\d,\.]*)\s*(pieces?|pcs?|nos?|(?<=\s)(?:ea|each)(?![-/.][a-z0-9])|units?|sets?|kgs?|m|meters?|metres?|boxes?|box|rolls?|drums?|bags?|litres?|liters?|tonnes?|tons?)?\b[\s.:,\-–—]*(.*)$/i);
     const description = match ? match[3].trim() : text;
     return { quantity: leading.quantity, unit: leading.unit, description: description.replace(/^of\s+/i, "") };
   }
@@ -691,7 +754,7 @@ function parseQuantityAndDescription(chunk: string): { quantity: number | null; 
   // product wording on whichever side of the quantity has product evidence;
   // never take a trailing header/footer as the product description.
   const unitQuantity = text.match(
-    /\b(\d[\d,\.]*)\s*(pieces?|pcs?|nos?|units?|sets?|kgs?|meters?|metres?|m|boxes?|box|rolls?|drums?|bags?|litres?|liters?)\b/i,
+    /\b(\d[\d,\.]*)\s*(pieces?|pcs?|nos?|(?<=\s)(?:ea|each)(?![-/.][a-z0-9])|units?|sets?|kgs?|meters?|metres?|m|boxes?|box|rolls?|drums?|bags?|litres?|liters?)\b/i,
   );
   if (unitQuantity && unitQuantity.index != null) {
     const quantity = Number(unitQuantity[1].replace(/,/g, ""));
@@ -743,12 +806,27 @@ function categoryFor(item: ExtractedItem) {
  * schemas without changing MFBMT's existing generic category requirements or
  * its versioned fastener matcher.
  */
-export function finalizeItems(items: ExtractedItem[], options: { industrial?: boolean; strictUnits?: boolean } = {}): ItemDraft[] {
+export function finalizeItems(items: ExtractedItem[], options: {
+  industrial?: boolean;
+  strictUnits?: boolean;
+  verifiedFastenerNote?: { sourceRef: string; text: string };
+} = {}): ItemDraft[] {
   return items.map((item) => {
     const category = categoryFor(item);
-    const fastenerCategory = isFastenerCategory(category?.name) || isFastenerCategory(item.category);
+    const note = items.length === 1 && options.verifiedFastenerNote?.sourceRef === item.sourceRef
+      ? options.verifiedFastenerNote?.text ?? null
+      : null;
+    const boltRoles = structuralBoltSourceRoles(item.description, note);
+    const fastenerCategory = isFastenerCategory(category?.name) || isFastenerCategory(item.category) || !!boltRoles;
     const valveBody = explicitA351ValveBody(item.description);
-    const statedMaterial = valveBody?.material ?? (item.material?.trim() || extractAttributes(item.description).material);
+    const attributeText = boltRoles?.primaryText ?? item.description;
+    const attrs = extractAttributes(attributeText);
+    const statedMaterial = boltRoles
+      ? (boltRoles.material ?? (boltRoles.otherSpecs.boltMaterial ? null : structuralBoltRoleValue(item.material) ?? structuralBoltRoleValue(attrs.material)))
+      : valveBody?.material ?? (item.material?.trim() || attrs.material);
+    const grade = boltRoles
+      ? (boltRoles.grade ?? (boltRoles.otherSpecs.boltPropertyClass ? null : structuralBoltRoleValue(item.grade) ?? structuralBoltRoleValue(attrs.grade)))
+      : valveBody?.grade ?? item.grade ?? attrs.grade;
     const pressure = valvePoundPressureClass(item.description, item.unit);
     const material = fastenerCategory && /^(?:(?:hot[ -]*dip|electro)[ -]+)?galvani[sz]ed$/i.test(statedMaterial?.trim() ?? "")
       ? null
@@ -772,25 +850,25 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
       size: fastenerCategory
         ? (extractFastenerDimension(item.description) ?? item.size)
         : normalizeSize(item.size) ?? item.size ?? extractAttributes(item.description).size,
-      material: normalizeMaterial(material),
-      grade: normalizeGrade(valveBody?.grade ?? item.grade ?? extractAttributes(item.description).grade),
-      pressureRating: normalizePressure(pressure ?? item.pressureRating ?? extractAttributes(item.description).pressureRating),
-      schedule: normalizeSchedule(item.schedule ?? extractAttributes(item.description).schedule),
-      standard: (item.standard ?? extractAttributes(item.description).standard)?.toUpperCase() ?? null,
-      category: category?.name ?? item.category ?? "Other Industrial Supplies",
-      otherSpecs: item.otherSpecs ?? {},
+      material: boltRoles?.material ?? normalizeMaterial(material),
+      grade: normalizeGrade(grade),
+      pressureRating: normalizePressure(pressure ?? item.pressureRating ?? attrs.pressureRating),
+      schedule: normalizeSchedule(item.schedule ?? attrs.schedule),
+      standard: (boltRoles ? boltRoles.standard : item.standard ?? attrs.standard)?.toUpperCase() ?? null,
+      category: boltRoles ? "Industrial Fasteners" : category?.name ?? item.category ?? "Other Industrial Supplies",
+      otherSpecs: { ...item.otherSpecs, ...boltRoles?.otherSpecs },
       fastenerSpec: fastenerCategory
-        ? (item.fastenerSpec ??
+        ? ((!boltRoles ? item.fastenerSpec : null) ??
           parseFastenerSpec({
-            description: item.description,
-            size: extractFastenerDimension(item.description) ?? item.size,
+            description: attributeText,
+            size: extractFastenerDimension(attributeText) ?? item.size,
             material,
-            grade: item.grade,
-            standard: item.standard,
+            grade: boltRoles ? grade : item.grade,
+            standard: boltRoles ? boltRoles.standard : item.standard,
             rawText: item.description,
             // A vision model may shorten the description. The structured words
             // it recorded explicitly still carry the stated length and finish.
-            extraText: [
+            extraText: boltRoles ? null : [
               item.otherSpecs?.length,
               item.otherSpecs?.threadLength,
               item.otherSpecs?.finishWording,
@@ -804,6 +882,31 @@ export function finalizeItems(items: ExtractedItem[], options: { industrial?: bo
           }))
         : item.fastenerSpec,
     };
+
+    if (boltRoles && normalized.fastenerSpec) {
+      // The same scoped source roles govern the secondary matching record. In
+      // particular, a specification token cannot become a property class
+      // because a generic parser accepts it in an unrelated fastener context.
+      const spec = normalized.fastenerSpec;
+      const provenance = { ...spec.provenance };
+      if (!boltRoles.standard) delete provenance.standard;
+      else if (provenance.standard) provenance.standard = { ...provenance.standard, originalValue: boltRoles.otherSpecs.boltStandard };
+      if (boltRoles.otherSpecs.boltPropertyClass && !grade) delete provenance.propertyClass;
+      normalized.fastenerSpec = {
+        ...spec, material: boltRoles.otherSpecs.boltMaterial ? boltRoles.material : spec.material, standard: boltRoles.standard,
+        propertyClass: boltRoles.otherSpecs.boltPropertyClass ? grade : spec.propertyClass,
+        provenance,
+      };
+      if (boltRoles.review) {
+        const flag = "structural_fastener_assembly_verification";
+        normalized.rowReview = {
+          ...item.rowReview,
+          flags: [...new Set([...(item.rowReview?.flags ?? []), flag])],
+          reasons: [...new Set([...(item.rowReview?.reasons ?? []), boltRoles.review])],
+          unsure: true,
+        };
+      }
+    }
 
     // A diameter may only be stated as "8 MM"; the validated fastener spec is
     // then the canonical value for the line's size field.
@@ -1155,8 +1258,25 @@ export type ExtractionOutput = {
 };
 
 /** Bump when the prompt or the deterministic filters change. */
-export const EXTRACTION_PROMPT_VERSION = "2026-12-11.spec-checklist.1";
-const VISION_PAGE_CONCURRENCY = 3;
+export const EXTRACTION_PROMPT_VERSION = "2026-12-20.visual-trace.1";
+const REMOTE_VISION_PAGE_CONCURRENCY = 3;
+
+function visionPageConcurrency(): number {
+  // Local OpenAI-compatible servers are often configured with one inference
+  // slot. Starting multiple page requests there consumes their individual
+  // timeout while they wait for that slot. Keep remote requests parallel.
+  if (env.AI_PROVIDER === "openai") {
+    try {
+      const { protocol, hostname } = new URL(env.AI_BASE_URL);
+      if ((protocol === "http:" || protocol === "https:") &&
+          (hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "localhost")) return 1;
+    } catch {
+      // Matching a host is not configuration validation. The provider reports
+      // invalid endpoint configuration through its existing error path.
+    }
+  }
+  return REMOTE_VISION_PAGE_CONCURRENCY;
+}
 
 /**
  * Safe in-process cache. Keyed by the exact inputs, image content fingerprints
@@ -1178,13 +1298,15 @@ export function imageFingerprint(dataUrl: string): string {
   return createHash("sha256").update(dataUrl).digest("hex");
 }
 
-function extractionCacheKey(input: ExtractionInput, options: { industrial?: boolean; secondPass?: boolean; enquiryId?: string }): string {
+function extractionCacheKey(input: ExtractionInput, options: { industrial?: boolean; secondPass?: boolean; enquiryId?: string; visionVerificationModel?: string; blindVisionRead?: boolean }): string {
   return createHash("sha256")
     .update(
       JSON.stringify([
         EXTRACTION_PROMPT_VERSION,
         env.AI_MODEL,
         env.AI_VISION_MODEL,
+        options.visionVerificationModel ?? null,
+        options.blindVisionRead === true, env.AI_PROVIDER, env.AI_BASE_URL,
         options.industrial ? "industrial" : "general",
         options.secondPass ? "second" : "first",
         options.enquiryId ?? null,
@@ -1424,7 +1546,7 @@ export function expandCombinedFasteners(items: ItemDraft[]): ItemDraft[] {
 
 export async function extractEnquiry(
   input: ExtractionInput,
-  options: { industrial?: boolean; strictUnits?: boolean; allowAi?: boolean; secondPass?: boolean; force?: boolean; enquiryId?: string } = {},
+  options: { industrial?: boolean; strictUnits?: boolean; allowAi?: boolean; secondPass?: boolean; force?: boolean; enquiryId?: string; visionVerificationModel?: string; blindVisionRead?: boolean } = {},
 ): Promise<ExtractionOutput> {
   const documents = input.documents;
   const deterministicContext = extractCustomerContext({
@@ -1505,7 +1627,9 @@ export async function extractEnquiry(
 
   // Page renders and photos go to the vision model. OCR text remains in the
   // prompt so the model can compare both readings.
-  const visionModel = selectVisionModel();
+  const verificationModel = options.visionVerificationModel?.trim();
+  const blindVision = options.blindVisionRead === true || Boolean(verificationModel);
+  const visionModel = verificationModel || selectVisionModel();
   // Vision model selection is centralized in selectVisionModel(); see that module for
   // the exact Preview-only / production behavior.
   const imageRefs = imageReferences(documents);
@@ -1519,7 +1643,7 @@ export async function extractEnquiry(
     const controller = new AbortController();
     const signal = controller.signal;
     let activeModel = visionModel;
-    const alternateModel = fallbackVisionModel(visionModel);
+    const alternateModel = verificationModel ? null : fallbackVisionModel(visionModel);
     const timeoutMessage = "The image reading time limit was reached. Pages already read are available for review.";
     const timedOut = new Promise<VisionTranscriptionResult>((resolve) => {
       signal.addEventListener("abort", () => resolve({
@@ -1541,6 +1665,7 @@ export async function extractEnquiry(
     const groupNotes: string[] = [];
     const failures: string[] = [];
     const catalogSources = new Set<ImageReference>();
+    const sourceReads: VisionSourceRead[] = [];
     let rowCountSeen: number | null = null;
     let readGroups = 0;
 
@@ -1550,15 +1675,18 @@ export async function extractEnquiry(
         ? document?.text
         : document?.pages?.find((page) => page.page === reference.page)?.text;
       const where = `${reference.filename}${reference.page != null ? ` page ${reference.page}` : " image"}`;
+      // Snapshot before yielding: later pages may switch to a fallback model.
+      const requestedModel = activeModel;
+      const provider = env.AI_PROVIDER;
       const transcription = await Promise.race([timedOut, transcribeImageRows({
         images: [reference.image],
-        ocrText: pageText,
-        unreadableHint,
-        sourceRef: where,
-        model: activeModel,
+        ocrText: blindVision ? null : pageText,
+        unreadableHint: blindVision ? null : unreadableHint,
+        sourceRef: blindVision ? null : where,
+        model: requestedModel,
         signal,
       })]);
-      return { reference, where, transcription, pageText };
+      return { reference, where, transcription, pageText, requestedModel, provider };
     };
 
     const readings: Awaited<ReturnType<typeof readPage>>[] = [];
@@ -1566,9 +1694,10 @@ export async function extractEnquiry(
     const timer = setTimeout(() => controller.abort(), env.AI_VISION_TOTAL_TIMEOUT_MS);
     const providerUnavailable = (transcription: VisionTranscriptionResult) =>
       !transcription.ok && [502, 503, 504].includes(transcription.providerStatus ?? 0);
+    const pageConcurrency = visionPageConcurrency();
     try {
-      for (let index = 0; index < selected.length; index += VISION_PAGE_CONCURRENCY) {
-        let batch = await Promise.all(selected.slice(index, index + VISION_PAGE_CONCURRENCY).map(readPage));
+      for (let index = 0; index < selected.length; index += pageConcurrency) {
+        let batch = await Promise.all(selected.slice(index, index + pageConcurrency).map(readPage));
         if (alternateModel && activeModel === visionModel && !signal.aborted &&
             batch.some(({ transcription }) => providerUnavailable(transcription))) {
           activeModel = alternateModel;
@@ -1585,8 +1714,13 @@ export async function extractEnquiry(
     } finally {
       clearTimeout(timer);
     }
-    for (const { reference, where, transcription, pageText } of readings) {
-      if (!transcription.ok || transcription.rows.length === 0) {
+    for (const { reference, where, transcription, pageText, requestedModel, provider } of readings) {
+      const sourceRead: VisionSourceRead = {
+        filename: reference.filename, page: reference.page, complete: false, demandRowNumbers: [],
+        blind: blindVision, requestedModel, provider, providerModel: transcription.ok ? transcription.providerModel : undefined,
+      };
+      sourceReads.push(sourceRead);
+      if (!blindVision && (!transcription.ok || transcription.rows.length === 0)) {
         const recovered = parseOcrRequestTable(pageText ?? "", where);
         if (recovered.length > 0) {
           ocrItems.push(...finalizeItems(recovered, options));
@@ -1628,6 +1762,23 @@ export async function extractEnquiry(
         image: reference,
       });
       items.push(...built.items);
+      const demand = transcription.rows.filter((row) => !row.reference);
+      const rowNumbers = demand.map((row) => row.rowIndex);
+      sourceRead.demandRowNumbers = rowNumbers;
+      if (transcription.pageRole === "NON_DEMAND" && transcription.rows.length === 0 && !transcription.splitRetry) {
+        sourceRead.explicitlyNonDemand = true;
+      }
+      // Overlapping split crops cannot establish that two identical neighboring
+      // rows were one row. Preserve the recovery for review, not automatic proof.
+      sourceRead.complete =
+        !transcription.splitRetry &&
+        transcription.pageRole !== "UNCLEAR" &&
+        (transcription.pageRole !== "NON_DEMAND" || sourceRead.explicitlyNonDemand === true) &&
+        transcription.rowCountSeen !== null && transcription.rowCountSeen === transcription.rows.length &&
+        transcription.rejected.length === 0 && transcription.unreadableParts.length === 0 &&
+        !transcription.rows.some((row) => row.unsure || row.flags.length > 0) &&
+        transcription.rows.every((row, index) => row.rowIndex === index + 1) &&
+        built.rejected.length === 0 && built.items.length === demand.length;
       rejectedRows.push(...built.rejected.map((row) => `${where} row ${row.rowIndex}: ${row.error}`));
     }
     for (const entry of selected.slice(readings.length)) {
@@ -1653,12 +1804,13 @@ export async function extractEnquiry(
     const vision: VisionReadingStatus = {
       attempted: true,
       succeeded: readGroups > 0,
+      sourceReads,
       model: activeModel,
       imageCount: readings.length,
       environment: env.VERCEL_ENV || "local",
       provider: env.AI_PROVIDER,
       elapsedMs: Math.round(performance.now() - started),
-      includedOcrText: documents.some((doc) => doc.images?.length && doc.text.trim().length > 0),
+      includedOcrText: !blindVision && readings.some(({pageText}) => Boolean(pageText?.trim())),
       includedStructuredTables: documents.some((doc) => (doc.tables?.length ?? 0) > 0),
       error: stopReason,
       dailyQuota: /per.?day|daily/i.test(stopReason ?? ""),
@@ -1690,7 +1842,12 @@ export async function extractEnquiry(
         ]
           .filter(Boolean)
           .join(" ") || null;
-      const dedupedItems = dedupeExtractedItems([...items, ...ocrItems, ...textItems]);
+      // Blind results must not silently gain rows from a failed image's OCR.
+      // In mixed packets, still retain deterministically parsed non-image documents.
+      const blindTextItems = blindVision ? textItems.filter(item => documents.every(doc =>
+        !doc.images?.length || !(item.sourceRef ?? "").startsWith(doc.filename),
+      )) : textItems;
+      const dedupedItems = dedupeExtractedItems([...items, ...ocrItems, ...blindTextItems]);
       const catalogOnly = catalogEntries.length > 0 && dedupedItems.length === 0;
       const requestText = documents.flatMap((doc) =>
         sourceBlocks(doc).filter((block) =>
@@ -1778,6 +1935,7 @@ export async function extractEnquiry(
       "Before you return, count the product rows you found and verify the items array has exactly that many entries; if any are missing, add them. " +
       "First segment the content semantically. Then return products only where the text provides evidence of an actual requested item. " +
       secondPassNote +
+      (options.strictUnits && !input.correspondenceOnly && documents.length === 0 ? EMAIL_COUNT_PROMPT : "") +
       "Return JSON only matching this shape: {\"isRfq\":boolean,\"classification\":\"RFQ\"|\"AVAILABILITY\"|\"FOLLOW_UP\"|\"SUPPLIER\"|\"BUSINESS_OTHER\"|\"PERSONAL\"|\"UNCLEAR\",\"classificationConfidence\":0..1,\"classificationReason\":string," +
       "\"customerName\":string|null,\"customerPhone\":string|null,\"customerEmail\":string|null,\"deliveryLocation\":string|null,\"deliveryDate\":string|null,\"responseDeadline\":string|null,\"responseDeadlineEvidence\":{\"field\":string,\"value\":string,\"sourceRef\":string,\"quote\":string}|null,\"currency\":string|null," +
       "\"customerContext\":{\"greeting\":string|null,\"urgency\":string|null,\"requestedDeliveryTimeframe\":string|null,\"deliveryLocation\":string|null,\"instructions\":string[],\"commercialRequirements\":string[],\"certifications\":string[],\"notes\":string[]}," +
@@ -1854,7 +2012,9 @@ export async function extractEnquiry(
   const parsedRows = parseModelItems(ai.data.items ?? []);
   const customerContext = mergeCustomerContext(ai.data.customerContext, deterministicContext);
   const sanitizedItems = sanitizeAiItems(parsedRows.items, customerContext);
-  const aiItems = expandCombinedFasteners(withEvidence(dedupeExtractedItems(finalizeItems(sanitizedItems, options))));
+  const groundedItems = options.strictUnits && !input.correspondenceOnly && documents.length === 0
+    ? sanitizedItems.map((item) => normalizeEmailCount(item, input.text)) : sanitizedItems;
+  const aiItems = expandCombinedFasteners(withEvidence(dedupeExtractedItems(finalizeItems(groundedItems, options))));
   // Safety net: the deterministic parser may have found rows the model dropped.
   // Append any rule-parsed item that is not already represented, so a missed
   // row still reaches the enquiry instead of disappearing silently.

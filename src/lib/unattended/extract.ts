@@ -1,5 +1,9 @@
+import { tableQuoteBasis, textQuoteBasis, type QuoteBasisEvidence } from "./quoted-quantity-basis";
 import ExcelJS from "exceljs";
 import { parseInboundBody } from "../email/inboundBody";
+import { combineExpressFees, readExpressFee, withoutExpressTerms, type ExpressFee } from "./expressFee";
+import { combineStandardChargeEvidence, readStandardChargeEvidence, withoutStandardChargeTerms, type StandardChargeEvidence } from "./standardChargeEvidence";
+import { readQuoteWideExw, readSingleShipmentDeclaration } from "./standardFreight";
 
 /**
  * Deterministic document/reply parsing for the unattended flow.
@@ -292,6 +296,12 @@ function splitCsv(text: string, delimiter: string): string[][] {
 // ── Supplier reply extraction ───────────────────────────────────────────────
 
 export type SupplierReplyRow = {
+  quoteWideExw?: string | null;
+  quoteWideSingleShipment?: string | null;
+  standardCharges?: StandardChargeEvidence[];
+  expressFee?: ExpressFee | null;
+  /** Current authored quote row only. Availability, MOQ, pack and defaulted units are never price-basis evidence. */
+  quoteBasisEvidence?: QuoteBasisEvidence;
   lineNo: number | null;
   sku: string | null;
   description: string | null;
@@ -320,6 +330,8 @@ export type SupplierReplyRow = {
 };
 
 export type SupplierReplyParsed = {
+  standardCharges?: StandardChargeEvidence[];
+  expressFee?: ExpressFee | null;
   rows: SupplierReplyRow[];
   currency: string | null;
   validityDate: string | null;
@@ -445,7 +457,8 @@ export function parseSupplierReplyText(
 ): SupplierReplyParsed {
   const now = options.now;
   const sourceRef = options.sourceRef ?? "Reply body";
-  const currency = inferCurrency(text);
+  const standardTerms = withoutExpressTerms(text);
+  const currency = inferCurrency(withoutStandardChargeTerms(standardTerms));
   const replaceAll = /\b(?:replaces? (?:the )?(?:entire|whole|all)|full revised (?:offer|quotation)|supersedes? (?:all|previous))\b/i.test(text);
   const declaredLineCount = (() => {
     const match = text.match(/\b(?:all|total)\s+(\d{1,3})\s+(?:lines?|items?)\b/i);
@@ -471,17 +484,11 @@ export function parseSupplierReplyText(
   })();
   const invalidHeaderDate = Boolean(headerIso && !validityFromText);
   const leadFromText = (() => {
-    const days = text.match(/\b(?:standard\s+)?(?:lead time|delivery(?: within)?)\s*[:\-]?\s*(\d{1,3})\s*(?:business\s+|working\s+)?days?/i);
+    const days = standardTerms.match(/\b(?:standard\s+)?(?:lead time|delivery(?: within)?)\s*[:\-]?\s*(\d{1,3})\s*(?:business\s+|working\s+)?days?/i);
     if (days) return Number(days[1]);
-    const weekday = text.match(/\b(?:standard\s+)?delivery\s*(?:on|by)?\s*(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i);
+    const weekday = standardTerms.match(/\b(?:standard\s+)?delivery\s*(?:on|by)?\s*(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i);
     if (weekday) return weekdayLeadDays(weekday[1], now);
     return null;
-  })();
-  const expressFromText = (() => {
-    const match = text.match(/\bexpress(?:\s+delivery)?(?:\s+(?:on|by))?\s*(monday|tuesday|wednesday|thursday|friday|saturday|sunday)?[^.\n]{0,80}?(?:AED|USD|EUR|GBP|SAR|QAR)?\s*([\d,]+(?:\.\d+)?)\s*(?:per|\/)?\s*shipment/i);
-    return match
-      ? { lead: weekdayLeadDays(match[1] ?? "wednesday", now), surcharge: parsePrice(match[2]) }
-      : null;
   })();
   // Reply-wide defaults are permitted only in the preamble, or in an
   // explicit all-lines declaration. Never copy a row's freight/basis to its
@@ -493,7 +500,11 @@ export function parseSupplierReplyText(
   const preamble = messageLines.slice(0, firstRow < 0 ? undefined : firstRow);
   const allLinesTerms = messageLines.filter((line) => /^\s*(?:all\s+(?:quoted\s+)?(?:unit\s+)?prices|(?:freight|shipping)\s+for\s+all(?:\s+lines?)?)\b/i.test(line));
   const commercialHeader = [...new Set([...preamble, ...allLinesTerms])].join("\n");
+  const expressFromText = readExpressFee(commercialHeader, `${sourceRef} express shipment terms`, (day) => weekdayLeadDays(day, now));
+  const standardCharges=readStandardChargeEvidence(commercialHeader,sourceRef+" standard shipment terms");
   const replyBasis = statedPriceBasis(commercialHeader);
+  const quoteWideExw=replyBasis==="EX_WORKS"?readQuoteWideExw(commercialHeader):null;
+  const quoteWideSingleShipment=quoteWideExw?readSingleShipmentDeclaration(commercialHeader,text):null;
   const freightFromText = readFreightPerShipment(commercialHeader);
 
   const rows: SupplierReplyRow[] = [];
@@ -569,6 +580,7 @@ export function parseSupplierReplyText(
       const validityIssue = !validityDate && isoCalendarDate.test(rawValidity) ? invalidValidityReason : undefined;
       const row: SupplierReplyRow = {
         lineNo: lineMatch ? Number(lineMatch[1]) : null,
+        quoteBasisEvidence: tableQuoteBasis(table.header, cells),
         sku: get("sku") || null,
         description,
         quantity,
@@ -580,6 +592,7 @@ export function parseSupplierReplyText(
         expressLeadTimeDays: null,
         expressSurcharge: null,
         freightPerShipment: parsePrice(get("freight")),
+        standardCharges: readStandardChargeEvidence([get("notes"),quotedPrice,get("freight")?"Freight per shipment: "+get("freight"):""].join("\n"),sourceRef+" table "+(tableIndex+1)+" row "+(rowIndex+2)),
         validityDate,
         validityIssue,
         moq: parseNumber(get("moq")),
@@ -661,8 +674,9 @@ export function parseSupplierReplyText(
       // Simpler explicit: look for currency before or after a number on the first line.
       let unitPrice: number | null = null;
       let rowCurrency: string | null = null;
-      const firstLinePrice = firstLine.match(/\b(?:unit\s*price|price|rate)?\s*[:\-]?\s*(AED|USD|EUR|GBP|SAR|QAR)\s*([\d,]+(?:\.\d+)?)/i)
-        ?? firstLine.match(/(?:unit\s*price|price|rate)\s*[:\-]?\s*([\d,]+(?:\.\d+)?)\s*(AED|USD|EUR|GBP|SAR|QAR)?/i);
+      const goodsFirstLine = withoutStandardChargeTerms(firstLine);
+      const firstLinePrice = goodsFirstLine.match(/\b(?:unit\s*price|price|rate)?\s*[:\-]?\s*(AED|USD|EUR|GBP|SAR|QAR)\s*([\d,]+(?:\.\d+)?)/i)
+        ?? goodsFirstLine.match(/(?:unit\s*price|price|rate)\s*[:\-]?\s*([\d,]+(?:\.\d+)?)\s*(AED|USD|EUR|GBP|SAR|QAR)?/i);
       if (firstLinePrice) {
         if (CURRENCY.test(firstLinePrice[1])) {
           rowCurrency = firstLinePrice[1].toUpperCase();
@@ -672,7 +686,7 @@ export function parseSupplierReplyText(
           rowCurrency = (firstLinePrice[2] ?? currency ?? "").toUpperCase() || null;
         }
       } else {
-        const explicit = combined.match(/\b(?:unit\s*price|price|rate)\s*[:\-]?\s*(AED|USD|EUR|GBP|SAR|QAR)?\s*([\d,]+(?:\.\d+)?)/i);
+        const explicit = withoutStandardChargeTerms(combined).match(/\b(?:unit\s*price|price|rate)\s*[:\-]?\s*(AED|USD|EUR|GBP|SAR|QAR)?\s*([\d,]+(?:\.\d+)?)/i);
         if (explicit) {
           rowCurrency = (explicit[1] ?? currency ?? "").toUpperCase() || null;
           unitPrice = parsePrice(explicit[2]);
@@ -681,16 +695,18 @@ export function parseSupplierReplyText(
       const quantity = parseNumber(combined.match(/\b(?:qty|quantity|available|availability|stock)\s*[:\-]?\s*([\d,]+(?:\.\d+)?)/i)?.[1] ?? null)
         ?? parseNumber(firstLine.match(/(\d+(?:\.\d+)?)\s*(?:pcs|pieces?|units?|nos|m|kg|sets?)\b/i)?.[1] ?? null);
       const availability = parseNumber(combined.match(/\b(?:available|availability|stock)\s*[:\-]?\s*([\d,]+(?:\.\d+)?)/i)?.[1] ?? null) ?? quantity;
-      const lead = combined.match(/\b(?:lead\s*time|delivery)\s*[:\-]?\s*([^\n;|.]+)/i)?.[1] ?? null;
+      const lead = withoutExpressTerms(combined).match(/\b(?:lead\s*time|delivery)\s*[:\-]?\s*([^\n;|.]+)/i)?.[1] ?? null;
       const validity = combined.match(/\b(?:valid(?:ity)?(?:\s+until)?|expires?)\s*[:\-]?\s*([^\n;|.]+)/i)?.[1] ?? null;
       const validityDate = parseIsoOrDaysDate(validity, now);
       const validityIssue = !validityDate && isoCalendarDate.test(validity ?? "") ? invalidValidityReason : undefined;
       const material = combined.match(/\b(?:material\s*[:\-]?\s*)?(SS\s*\d{3,4}L?|Carbon Steel|Ductile Iron|Brass|Bronze|PVC|CPVC|HDPE)\b/i)?.[1] ?? null;
       const grade = combined.match(/\b(?:grade\s*[:\-]?\s*)([A-Z0-9-]+)/i)?.[1] ?? null;
-      const size = combined.match(/\b(?:size\s*[:\-]?\s*)([0-9./]+\s*(?:inch|in|mm|DN)?)\b/i)?.[1] ?? null;
+      // A supplier's pack size is a purchase multiple, never a valve diameter or product dimension.
+      const size = combined.replace(/\b(?:pack(?:ing)?|package)\s+size\b/gi, "pack count").match(/\b(?:size\s*[:\-]?\s*)([0-9./]+\s*(?:inch|in|mm|DN)?)\b/i)?.[1] ?? null;
       const unitMatch = combined.match(/(\d+(?:\.\d+)?)\s*(pcs|pieces?|nos|units?|m|kg|sets?|boxes?)\b/i);
       const row: SupplierReplyRow = {
         lineNo: entry.lineNo,
+        quoteBasisEvidence: textQuoteBasis(blockText),
         sku,
         description,
         quantity,
@@ -701,7 +717,9 @@ export function parseSupplierReplyText(
         leadTimeDays: lead ? weekdayLeadDays(lead, now) : null,
         expressLeadTimeDays: null,
         expressSurcharge: null,
+        expressFee: readExpressFee(combined, `${sourceRef} line ${entry.lineIndex + 1}`, (day) => weekdayLeadDays(day, now)),
         freightPerShipment: readFreightPerShipment(combined),
+        standardCharges: readStandardChargeEvidence(combined,sourceRef+" line "+(entry.lineIndex+1)),
         validityDate,
         validityIssue,
         moq: parseNumber(combined.match(/\bMOQ\s*[:\-]?\s*([\d,]+(?:\.\d+)?)/i)?.[1] ?? null),
@@ -731,6 +749,7 @@ export function parseSupplierReplyText(
 
   // Apply reply-level defaults.
   const normalized = rows.map((row) => {
+    const expressFee = combineExpressFees([row.expressFee,expressFromText]);
     const validityIssue = row.validityIssue ??
       (!row.declined && !row.validityDate && invalidHeaderDate ? invalidValidityReason : undefined);
     return {
@@ -740,9 +759,13 @@ export function parseSupplierReplyText(
       validityIssue,
       ambiguous: row.ambiguous || Boolean(validityIssue && !row.declined),
       leadTimeDays: row.leadTimeDays ?? leadFromText,
-      expressLeadTimeDays: row.expressLeadTimeDays ?? expressFromText?.lead ?? null,
-      expressSurcharge: row.expressSurcharge ?? expressFromText?.surcharge ?? null,
+      expressFee,
+      expressLeadTimeDays: expressFee?.lead ?? null,
+      expressSurcharge: expressFee?.amount ?? null,
       freightPerShipment: row.freightPerShipment ?? freightFromText ?? null,
+      standardCharges: combineStandardChargeEvidence(row.standardCharges, standardCharges),
+      quoteWideExw: row.priceBasis==="EX_WORKS"?quoteWideExw:null,
+      quoteWideSingleShipment:row.priceBasis==="EX_WORKS"?quoteWideSingleShipment:null,
     };
   });
   return {
@@ -751,8 +774,10 @@ export function parseSupplierReplyText(
     validityDate: validityFromText,
     leadTimeDays: leadFromText,
     expressLeadTimeDays: expressFromText?.lead ?? null,
-    expressSurcharge: expressFromText?.surcharge ?? null,
+    expressFee: expressFromText,
+    expressSurcharge: expressFromText?.amount ?? null,
     freightPerShipment: freightFromText ?? null,
+    standardCharges,
     replaceAll,
     declaredLineCount,
     source: "TEXT",
@@ -876,8 +901,10 @@ export async function parseSupplierReply(input: {
       validityDate: textParsed.validityDate,
       leadTimeDays: textParsed.leadTimeDays,
       expressLeadTimeDays: textParsed.expressLeadTimeDays,
+      expressFee: textParsed.expressFee ?? null,
       expressSurcharge: textParsed.expressSurcharge,
       freightPerShipment: textParsed.freightPerShipment,
+      standardCharges: textParsed.standardCharges,
       replaceAll: textParsed.replaceAll,
       declaredLineCount: textParsed.declaredLineCount,
       source: "TEXT",
@@ -886,6 +913,7 @@ export async function parseSupplierReply(input: {
   // Merge rows: attachment rows add detail; if both body and attachment quote the
   // same line, prefer the attachment only when the body row is ambiguous.
   const byLine = new Map<number, SupplierReplyRow>();
+  const chargeEvidenceByLine = new Map<number, StandardChargeEvidence[]>();
   const withoutLine: SupplierReplyRow[] = [];
   for (const part of parts) {
     for (const row of part.rows) {
@@ -893,9 +921,15 @@ export async function parseSupplierReply(input: {
         withoutLine.push(row);
         continue;
       }
+      chargeEvidenceByLine.set(row.lineNo,combineStandardChargeEvidence(chargeEvidenceByLine.get(row.lineNo),row.standardCharges));
       const existing = byLine.get(row.lineNo);
       if (!existing || (existing.ambiguous && !row.ambiguous) || (!existing.declined && row.declined && existing.ambiguous)) {
         byLine.set(row.lineNo, row);
+      } else if (existing.unitPrice != null && row.unitPrice != null && Math.abs(existing.unitPrice - row.unitPrice) <= 1e-9 && existing.quoteBasisEvidence && row.quoteBasisEvidence &&
+        (row.quoteBasisEvidence.contradictory || (existing.quoteBasisEvidence.capacity && row.quoteBasisEvidence.capacity &&
+          (existing.quoteBasisEvidence.capacity.quantity !== row.quoteBasisEvidence.capacity.quantity ||
+           existing.quoteBasisEvidence.capacity.unit !== row.quoteBasisEvidence.capacity.unit)) || new Set([...existing.quoteBasisEvidence.stated,...row.quoteBasisEvidence.stated].map(q=>JSON.stringify([q.quantity,q.unit]))).size > 1)) {
+        existing.quoteBasisEvidence.contradictory = true;
       } else if (existing.unitPrice != null && row.unitPrice != null && Math.abs(existing.unitPrice - row.unitPrice) > 1e-9) {
         // Contradictory attachment/body: keep unresolved for that row.
         byLine.set(row.lineNo, {
@@ -907,14 +941,21 @@ export async function parseSupplierReply(input: {
     }
   }
   const first = parts.find((part) => part.rows.length > 0) ?? textParsed;
+  const expressFee = combineExpressFees([textParsed.expressFee,...parts.map(part=>part.expressFee)]);
   return {
-    rows: [...byLine.values(), ...withoutLine].sort((a, b) => (a.lineNo ?? 9999) - (b.lineNo ?? 9999)),
+    rows: [...byLine.values(), ...withoutLine].map(row=>{
+      const fee=combineExpressFees([row.expressFee,expressFee]);
+      return {...row,expressFee:fee,expressSurcharge:fee?.amount??null,expressLeadTimeDays:fee?.lead??null,
+        standardCharges:combineStandardChargeEvidence(textParsed.standardCharges,row.standardCharges,row.lineNo==null?undefined:chargeEvidenceByLine.get(row.lineNo))};
+    }).sort((a, b) => (a.lineNo ?? 9999) - (b.lineNo ?? 9999)),
     currency: first.currency ?? textParsed.currency,
     validityDate: first.validityDate ?? textParsed.validityDate,
     leadTimeDays: first.leadTimeDays ?? textParsed.leadTimeDays,
-    expressLeadTimeDays: first.expressLeadTimeDays ?? textParsed.expressLeadTimeDays,
-    expressSurcharge: first.expressSurcharge ?? textParsed.expressSurcharge,
+    expressFee,
+    expressLeadTimeDays: expressFee?.lead ?? null,
+    expressSurcharge: expressFee?.amount ?? null,
     freightPerShipment: first.freightPerShipment ?? textParsed.freightPerShipment,
+    standardCharges: textParsed.standardCharges,
     replaceAll: parts.some((part) => part.replaceAll),
     declaredLineCount: parts.find((part) => part.declaredLineCount != null)?.declaredLineCount ?? null,
     source: parts.length > 1 || parts[0].source === "DOCUMENT" ? "MIXED" : parts[0].source,

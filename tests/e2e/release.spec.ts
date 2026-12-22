@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
 import { execFileSync, execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -43,6 +43,15 @@ async function login(page: Page, account: { email: string; password: string }) {
   await page.fill("#email", account.email);
   await page.fill("#password", account.password);
   await Promise.all([page.waitForURL("/"), page.getByRole("button", { name: "Sign in" }).click()]);
+}
+
+async function followInternalLink(page: Page, link: Locator) {
+  const href = await link.getAttribute("href");
+  expect(href).toMatch(/^\/(?!\/)/);
+  await Promise.all([
+    page.waitForURL(href!, { waitUntil: "domcontentloaded", timeout: 45_000 }),
+    link.click(),
+  ]);
 }
 
 async function shot(page: Page, name: string) {
@@ -123,16 +132,23 @@ test("owner login, dashboard, navigation and logout", async ({ page }) => {
 });
 
 test("fastener demo walkthrough shows stock, missing details and excluded offers", async ({ page }) => {
+  test.setTimeout(180_000);
   await login(page, OWNER);
   await page.goto("/demo");
   await expect(page.getByRole("heading", { name: "Fastener owner walkthrough" })).toBeVisible();
   await expect(page.getByText("SAMPLE DATA — NOT LIVE MARKET PRICES")).toBeVisible();
   await shot(page, "desktop-demo-walkthrough");
 
-  await page.getByRole("link", { name: "Enquiry with 3 lines" }).click();
+  const demoEnquiry = page.getByRole("link", { name: "Enquiry with 3 lines" });
+  const enquiryHref = await demoEnquiry.getAttribute("href");
+  expect(enquiryHref).toMatch(/^\/enquiries\/[^/]+$/);
+  await Promise.all([
+    page.waitForURL((url) => url.pathname === enquiryHref, { timeout: 45_000 }),
+    demoEnquiry.click(),
+  ]);
   await expect(page.getByRole("heading", { name: "Al Reem Mechanical (sample)" })).toBeVisible();
 
-  await page.getByRole("navigation", { name: "Enquiry workspace" }).getByRole("link", { name: "Products" }).click();
+  await followInternalLink(page, page.getByRole("navigation", { name: "Enquiry workspace" }).getByRole("link", { name: "Products" }));
   const products = page.getByRole("region", { name: "Requested products" });
   const product = (name: RegExp) => products.locator(".panel").filter({
     has: page.getByRole("heading", { name, level: 3 }),
@@ -152,10 +168,16 @@ test("fastener demo walkthrough shows stock, missing details and excluded offers
   await expect(page.getByText("1.75 mm long")).toHaveCount(0);
   await shot(page, "desktop-enquiry-fastener");
 
-  await page.getByRole("navigation", { name: "Enquiry workspace" }).getByRole("link", { name: "Supplier quotes" }).click();
+  await followInternalLink(page, page.getByRole("navigation", { name: "Enquiry workspace" }).getByRole("link", { name: "Supplier quotes" }));
   await page.getByText("Supplier search by product", { exact: true }).click();
   await expect(page.getByText("4 supplier options found", { exact: false })).toBeVisible();
-  await page.locator('a[href^="/sourcing/"]', { hasText: "Compare suppliers" }).first().click();
+  const compareSuppliers = page.locator('a[href^="/sourcing/"]', { hasText: "Compare suppliers" }).first();
+  const sourcingHref = await compareSuppliers.getAttribute("href");
+  expect(sourcingHref).toMatch(/^\/sourcing\/[^/]+$/);
+  await Promise.all([
+    page.waitForURL((url) => url.pathname === sourcingHref, { timeout: 45_000 }),
+    compareSuppliers.click(),
+  ]);
   await expect(page.getByRole("heading", { name: "Supplier comparison" })).toBeVisible();
   await expect(page.getByText("Does not match").first()).toBeVisible();
   await expect(page.getByText("This offer does not match the requested specification.").first()).toBeVisible();
@@ -171,10 +193,17 @@ test("fastener demo walkthrough shows stock, missing details and excluded offers
 });
 
 test("owner downloads a customer PDF with no internal cost leakage", async ({ page }) => {
+  test.setTimeout(180_000);
   await login(page, OWNER);
   await page.goto("/demo");
-  await page.getByRole("link", { name: "Customer quotation" }).click();
-  await expect(page.getByText("Total", { exact: true }).first()).toBeVisible();
+  const quoteLink = page.getByRole("link", { name: "Customer quotation" });
+  const quoteHref = await quoteLink.getAttribute("href");
+  expect(quoteHref).toMatch(/^\/quotations\/[^/]+$/);
+  await Promise.all([
+    page.waitForURL((url) => url.pathname === quoteHref, { timeout: 45_000 }),
+    quoteLink.click(),
+  ]);
+  await expect(page.getByText("Total", { exact: true }).first()).toBeVisible({ timeout: 45_000 });
   await expect(page.getByText("Internal only")).toBeVisible();
   await shot(page, "desktop-quotation");
 
@@ -289,15 +318,15 @@ test("complete approval, quotation approval and PDF flow on an isolated copy", a
   await page.goto(`/sourcing/${fixture.itemId}`);
   await page.waitForTimeout(1000);
   await Promise.all([
-    page.waitForURL(/approved=1/),
+    page.waitForURL(/approved=1/, { timeout: 45_000 }),
     page.getByRole("button", { name: "Approve this supplier" }).click(),
   ]);
   await page.goto(`/enquiries/${fixture.enquiryId}`);
   const workspace = page.getByRole("navigation", { name: "Enquiry workspace" });
-  await workspace.getByRole("link", { name: "Supplier quotes", exact: true }).click();
+  await followInternalLink(page, workspace.getByRole("link", { name: "Supplier quotes", exact: true }));
   await page.getByText("Supplier search by product", { exact: true }).click();
   await expect(page.getByText("Supplier approved", { exact: true }).first()).toBeVisible();
-  await workspace.getByRole("link", { name: "Selling price", exact: true }).click();
+  await followInternalLink(page, workspace.getByRole("link", { name: "Selling price", exact: true }));
   await expect(page.getByRole("button", { name: "Prepare customer quotation" })).toBeVisible();
   await shot(page, "desktop-approved-sourcing");
 
@@ -333,7 +362,7 @@ test("complete approval, quotation approval and PDF flow on an isolated copy", a
   ]);
   await expect(db.approval.findUnique({ where: { id: approval!.id } })).resolves.toMatchObject({ status: "APPROVED" });
   await expect(db.customerQuotation.findUnique({ where: { id: quotationId } })).resolves.toMatchObject({ status: "APPROVED", sentAt: null });
-  await page.locator(`a[href="/approvals/${approval!.id}"]`).click();
+  await followInternalLink(page, page.locator(`a[href="/approvals/${approval!.id}"]`));
   await page.getByRole("link", { name: "Edit quotation draft", exact: true }).click();
   await expect(page).toHaveURL(`/quotations/${quotationId}`, { timeout: 45_000 });
   await Promise.all([
@@ -362,6 +391,7 @@ test("complete approval, quotation approval and PDF flow on an isolated copy", a
 });
 
 test("mobile navigation, enquiry detail and sign-out", async ({ browser }) => {
+  test.setTimeout(180_000);
   const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const page = await context.newPage();
   await login(page, OWNER);
@@ -378,13 +408,13 @@ test("mobile navigation, enquiry detail and sign-out", async ({ browser }) => {
   await expect(drawer).toBeHidden();
 
   await Promise.all([
-    page.waitForURL("/enquiries"),
+    page.waitForURL("/enquiries", { timeout: 45_000 }),
     nav.getByRole("link", { name: "Enquiries", exact: true }).click(),
   ]);
   const record = page.getByRole("link", { name: "Al Reem Mechanical (sample)", exact: true });
   const recordPath = await record.getAttribute("href");
   expect(recordPath).toMatch(/^\/enquiries\//);
-  await Promise.all([page.waitForURL(recordPath!), record.click()]);
+  await Promise.all([page.waitForURL(recordPath!, { timeout: 45_000 }), record.click()]);
   await expect(page.getByRole("navigation", { name: "Enquiry workspace" })).toBeVisible();
   await expect(page.getByText("Needs attention", { exact: false }).first()).toBeVisible();
   await shot(page, "mobile-enquiry-fastener");

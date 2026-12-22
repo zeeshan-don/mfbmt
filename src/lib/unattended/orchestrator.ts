@@ -1,3 +1,4 @@
+import { SUPPLIER_REMINDER_TERMS } from "./commercialWording";
 import { randomUUID } from "node:crypto";
 import { db, rawDb } from "../db";
 import { requireTenantId } from "../tenant";
@@ -16,7 +17,7 @@ import {
 } from "./planning";
 import { queueClarificationsForEnquiry, startNegotiationRound } from "./replies";
 import { chooseRfqPresentation, type RfqOptionalQuestion, type RfqPresentationSignals } from "./rfqPresentation";
-import { explicitSupplierQuoteCurrency } from "./supplierRfq";
+import { currentCustomerQuoteCurrency, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
 import { computeAllocationCandidate, releaseAllocationPlan, checkReleasedPlanValidity } from "./allocation";
 import {
   createAndSendCustomerQuotation,
@@ -25,9 +26,12 @@ import {
   resolveAutomationActorId,
 } from "./resale";
 import { deliverThroughTransport } from "./transport";
+import { runRecordedOptionsDispatch, sourceOptionsRecordingEnabled } from "./sourceOptionsDispatch";
 import { mailboxRoleForOutboundKind, mailboxSenderForRole } from "../email/mailboxes";
 import { runCompanySourcingTick } from "./rounds";
-import { companyEnquirySettlementReadiness, processCompanyNegotiationsForEnquiry } from "./batchNegotiation";
+import { sweepCompanyRfqDispatch, type CompanyDispatchSweep } from "./companyDispatchRecovery";
+import { companyRfqAcceptedHold, companyRfqInFlightHold } from "./companyRfqLineFence";
+import { companyEnquirySettlementReadiness, processCompanyNegotiationsForEnquiry, type IndependentLineComparison } from "./batchNegotiation";
 
 // The model picks presentation only. Procurement facts and recipients never enter
 // its prompt. This latency-bounded preflight is deliberately outside the
@@ -39,7 +43,7 @@ async function choosePresentationForNewRfq(
 ) {
   if (lines.length === 0) return null;
   try {
-    const enquiry = await db.enquiry.findUnique({ where: { id: enquiryId }, select: { deliveryLocation: true, deliveryDate: true, rawText: true } });
+    const enquiry = await db.enquiry.findUnique({ where: { id: enquiryId }, select: { deliveryLocation: true, deliveryDate: true, ...rfqCustomerTermSourceSelect } });
     if (!enquiry) return null;
     const relevantQuestions: RfqOptionalQuestion[] = ["ALTERNATIVE_OFFER"];
     if (lines.some((line) => line.toSource > 1)) relevantQuestions.push("PARTIAL_SUPPLY");
@@ -52,7 +56,7 @@ async function choosePresentationForNewRfq(
       hasDeliveryLocation: Boolean(enquiry.deliveryLocation?.trim()),
       hasDeliveryDate: Boolean(enquiry.deliveryDate),
       // Enquiry.currency defaults to AED even when the customer did not request it.
-      hasCurrency: Boolean(explicitSupplierQuoteCurrency(enquiry.rawText)),
+      hasCurrency: Boolean(currentCustomerQuoteCurrency(enquiry)),
       relevantQuestions,
     });
   } catch {
@@ -98,6 +102,7 @@ export type UnattendedRunSummary = {
     clarifications: number;
     negotiations: number;
     reminders: number;
+    recordedOptions?: Awaited<ReturnType<typeof runRecordedOptionsDispatch>>;
   };
   allocation: {
     planId: string | null;
@@ -121,6 +126,8 @@ export type UnattendedRunSummary = {
   };
   purchaseOrders?: Array<{ id: string; poNumber: string; supplierName: string; status: string; messageStatus: string | null }>;
   acceptanceReviewsProcessed: Array<{ reviewId: string; ok: boolean; reason?: string; salesOrderId?: string }>;
+  /** Internal read-only comparisons; not allocations, customer prices or approvals. */
+  independentComparisons?: IndependentLineComparison[];
   blockedReason?: string;
 };
 
@@ -250,7 +257,7 @@ export async function queueRemindersForEnquiry(enquiryId: string): Promise<numbe
     const body = [
       "Dear Supplier,",
       "",
-      `Our RFQ ${enquiry?.publicRef ?? ""} is still awaiting your quotation. Please reply with your best delivered unit price in AED for the requested lines, or advise any line you cannot supply.`,
+      `Our RFQ ${enquiry?.publicRef ?? ""} is still awaiting your quotation. ${SUPPLIER_REMINDER_TERMS}`,
       "",
       `Please keep the reference [ARGUS-RFQ:${thread.correlationToken}] in the subject.`,
       "",
@@ -353,6 +360,9 @@ export async function runUnattendedForEnquiry(
   enquiryId: string,
   options: { autoRelease?: boolean } = {},
 ): Promise<UnattendedRunSummary> {
+  if(await (await import("../procurement/ownership")).isResponsesOwned(enquiryId)){
+    return {policyMode:true,enquiryId,clock:sourcingNow().toISOString(),discovery:{discovered:0,stockCovered:0,clarify:0,hardCap:0,qualifiedLines:0},plan:{version:null,status:null,frozen:false},messages:{initialQueuedOrSent:0,amendments:0,clarifications:0,negotiations:0,reminders:0},allocation:{planId:null,version:null,status:null,standardTotal:null,fasterTotal:null,firstComparableTotal:null,quotedReduction:null,realizedSavings:null,coverageComplete:null,released:false},acceptanceReviewsProcessed:[],blockedReason:"This enquiry is owned by the Responses procurement worker. No legacy dispatch."};
+  }
   const policyRow = await db.sourcingPolicy.findFirst();
   if (!policyRow) throw new Error("Sourcing policy is not configured.");
   const policy = loadPolicy(policyRow);
@@ -391,6 +401,8 @@ export async function runUnattendedForEnquiry(
     acceptanceReviewsProcessed: [],
   };
 
+  if (sourceOptionsRecordingEnabled()) summary.messages.recordedOptions = await runRecordedOptionsDispatch(enquiryId);
+
   // 2. Planning window, freeze and grouped RFQ dispatch.
   // Company-wide scheduled rounds replace per-enquiry RFQ dispatch. Discovery
   // and verified customer acceptance processing continue between rounds.
@@ -402,6 +414,7 @@ export async function runUnattendedForEnquiry(
         await advanceCompanyAllocationAndQuote({ enquiryId, actorId, actorLabel, policy, autoRelease: options.autoRelease, summary });
       } else {
         summary.blockedReason = readiness.reason;
+        if (readiness.independentComparisons?.length) summary.independentComparisons = readiness.independentComparisons;
       }
     } else {
       summary.blockedReason = "Sourcing automation is paused.";
@@ -450,7 +463,10 @@ export async function runUnattendedForEnquiry(
         (payload.suppliers.length > 0 || !hasSourcingLines) &&
         (await db.sourcingDiscoveryLine.count({ where: { enquiryId, status: "PENDING" } })) === 0);
     const waitingForSuppliers = awaitingEligibleSuppliers(summary.discovery.discovered, payload.unprocessed.length, payload.suppliers.length);
-    if (waitingForSuppliers) summary.blockedReason = "No eligible supplier yet. Outreach remains open for more evidence.";
+    const carriesCompanyHold = payload.uncovered.find(({ reason }) => reason === companyRfqInFlightHold) ??
+      payload.uncovered.find(({ reason }) => reason === companyRfqAcceptedHold);
+    if (carriesCompanyHold) summary.blockedReason = carriesCompanyHold.reason;
+    else if (waitingForSuppliers) summary.blockedReason = "No eligible supplier yet. Outreach remains open for more evidence.";
     if (canFreeze && !waitingForSuppliers) {
       const presentation = !policy.pausedAt && outreachPermission(policy).allowed
         ? await choosePresentationForNewRfq(enquiryId, "INITIAL", payload.lines.filter((line) => line.toSource > 0 && line.supplierIds.length > 0))
@@ -678,11 +694,13 @@ export async function runUnattendedTick(): Promise<{
   summaries: Array<{ enquiryId: string; allocationStatus: string | null; blockedReason?: string }>;
   digest: { id: string; status: string; localDate: string; created: boolean } | null;
   companyRound?: unknown;
+  companyRecovery?: CompanyDispatchSweep;
 }> {
   const policy = await getSourcingPolicy();
   if (!policy) return { enquiries: 0, summaries: [], digest: null };
+  const companyMode = isCompanyRoundMode(policy);
   let companyRound: unknown = null;
-  if (isCompanyRoundMode(policy)) {
+  if (companyMode) {
     companyRound = await runCompanySourcingTick();
   }
   const enquiryIds = new Set<string>();
@@ -704,6 +722,12 @@ export async function runUnattendedTick(): Promise<{
     if (review.quotation?.enquiryId) enquiryIds.add(review.quotation.enquiryId);
   }
 
+  // Freeze the already eligible direct enquiry list, then reconcile exact
+  // company ledgers without contacting any provider. Unreconciled or accepted
+  // company lines also have a separate fence at planning and permit issuance.
+  const companyRecovery = companyMode ? null : await sweepCompanyRfqDispatch({allowOutbound:false}).catch(() => ({
+    checked:0,attempted:0,sent:0,uncertain:0,errors:1,heldUnlinkedDrafts:0,
+  }));
   const summaries: Array<{ enquiryId: string; allocationStatus: string | null; blockedReason?: string }> = [];
   for (const enquiryId of enquiryIds) {
     try {
@@ -727,6 +751,8 @@ export async function runUnattendedTick(): Promise<{
     summaries,
     digest: digest ? { id: digest.id, status: digest.status, localDate: digest.localDate, created: digest.created } : null,
     ...(companyRound ? { companyRound } : {}),
+    ...(companyRecovery && (companyRecovery.checked || companyRecovery.errors || companyRecovery.heldUnlinkedDrafts)
+      ? { companyRecovery } : {}),
   };
 }
 

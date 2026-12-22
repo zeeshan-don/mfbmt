@@ -1,5 +1,6 @@
 "use server";
 
+import {createHash} from "node:crypto";
 import { revalidateOrgPath } from "@/lib/revalidate";
 import { redirect } from "next/navigation";
 import { db } from "@/lib/db";
@@ -17,6 +18,15 @@ import {
   importCatalogueProducts,
   type CatalogueProduct,
 } from "@/lib/catalog/catalogue";
+
+export async function importBuyerCatalogueAction(formData:FormData){
+ const user=await authorizeOwner();if(!user)redirect("/login");
+ const file=formData.get("catalogue");if(!(file instanceof File)||file.size<1||file.size>80000)redirect("/inventory/import?error=Choose+a+registered+buyer+catalogue");
+ const {importCompanyBuyerCatalogue}=await import("@/lib/procurement/buyerCatalogue");
+ const okay=await importCompanyBuyerCatalogue(user.organizationId,user.id,String(formData.get("buyer")??""),(await file.text()).trim());
+ if(!okay)redirect("/inventory/import?error=Catalogue+identity%2C+scope+or+version+not+verified");
+ revalidateOrgPath(user.organizationId,"/inventory/import");redirect("/inventory/import?registered=1");
+}
 
 export async function previewInventoryImportAction(formData: FormData) {
   const user = await authorizeOwner();
@@ -36,6 +46,7 @@ export async function previewInventoryImportAction(formData: FormData) {
     const tabular = await readTabular(buffer);
     const token = `import:${Date.now().toString(36)}`;
     await setSettingJson(token, {
+      sourceDigest:createHash("sha256").update(buffer).digest("hex"),ownerId:user.id,
       headers: tabular.headers,
       rows: tabular.rows.slice(0, 3000),
       sheetName: tabular.sheetName,
@@ -53,10 +64,11 @@ export async function runInventoryImportAction(formData: FormData) {
   if (!user) redirect("/login");
 
   const token = String(formData.get("token") ?? "");
+  if(!/^import:[a-z0-9]+$/.test(token))redirect("/inventory/import?error=Invalid+inventory+import");
   const setting = await db.appSetting.findFirst({ where: { key: token } });
   if (!setting) redirect("/inventory/import?error=This+import+has+expired.+Upload+the+file+again.");
 
-  const parsed = JSON.parse(setting.value) as { headers: string[]; rows: string[][]; filename: string };
+  const parsed = JSON.parse(setting.value) as { headers: string[]; rows: string[][]; filename: string;sourceDigest?:string;ownerId?:string };
   const mapping: ColumnMapping = {};
   for (const field of MAPPABLE_FIELDS) {
     const raw = formData.get(`map_${field.key}`);
@@ -70,6 +82,7 @@ export async function runInventoryImportAction(formData: FormData) {
   try {
     const report = await importInventory({
       rows: parsed.rows,
+      sourceDigest:parsed.ownerId===user.id?parsed.sourceDigest:undefined,
       mapping,
       defaultLocationCode: locationCode,
       defaultLocationName: locationName,

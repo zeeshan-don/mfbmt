@@ -1,3 +1,4 @@
+import { OWNER_ALERT_FOOTER, OWNER_ALERT_SUBJECT_PREFIX } from "./email/ownerAlertFormat";
 import { db } from "./db";
 import { rawDb } from "./db-base";
 import { getTenantId, TenantContextError } from "./tenant";
@@ -65,7 +66,7 @@ export async function notifyOwner(input: {
   title: string;
   body?: string;
   link?: string;
-}) {
+}, delivery?:{inAppOnly:boolean}) {
   try {
     const owners = await db.user.findMany({ where: { role: "OWNER", isActive: true }, select: { id: true, email: true, name: true } });
     const notificationIds: string[] = [];
@@ -80,6 +81,7 @@ export async function notifyOwner(input: {
         perOwner.push({ notificationId: created.id, owner });
       }
     }
+    if(delivery?.inAppOnly)return;
     // In-app notification is durable; email is a best-effort deep-link. A
     // mailbox failure must never fail the business action that triggered it.
     try {
@@ -92,7 +94,7 @@ export async function notifyOwner(input: {
           input.body ?? input.title,
           absoluteLink ? `Open: ${absoluteLink}` : "",
           "",
-          "This is an automated notification. No customer or supplier message was sent by this alert.",
+          OWNER_ALERT_FOOTER,
         ].filter(Boolean).join("\n");
         // Alerts use the same ledger, so a retried business action cannot send
         // the same approval alert twice.
@@ -102,7 +104,7 @@ export async function notifyOwner(input: {
             kind: "NOTIFICATION",
             channel: "EMAIL",
             recipient: owner.email,
-            subject: `[Procurement] ${input.title}`,
+            subject: OWNER_ALERT_SUBJECT_PREFIX + input.title,
             body,
             relatedType: "Notification",
             relatedId: notificationId,
@@ -111,7 +113,7 @@ export async function notifyOwner(input: {
           async () => {
             const sent = await sendEmail({
               to: owner.email,
-              subject: `[Procurement] ${input.title}`,
+              subject: OWNER_ALERT_SUBJECT_PREFIX + input.title,
               text: body,
             });
             if (sent.ok) {

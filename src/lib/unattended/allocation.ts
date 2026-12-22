@@ -1,10 +1,16 @@
+import { allocateLandedMinor, type CostBasket } from "./basketCost";
+import { priceStandardFreight, standardFreightFromVersion, type StandardFreightPrice } from "./standardFreight";
+import { expressFeeFromVersion, loadExpressConversions, priceExpressFee, type ExpressPriceEvidence } from "./expressFee";
+import { loadNativeProposalScope, provisionalOfferReason } from "./nativeProposalScope";
 import { createHash } from "node:crypto";
+import {partnerAuthorityState} from "../procurement/signedOfferAuthority";
 import type { Prisma } from "@prisma/client";
 import { db, rawDb } from "../db";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { sourcingNow } from "./clock";
-import { getSourcingPolicy, type SourcingPolicyRecord } from "./policy";
+import { companyQuantityOfferFence, quantityHoldReason, staleOfferReason } from "./company-quantity-offer-fence";
+import { getSourcingPolicy, isCompanyRoundMode, type SourcingPolicyRecord } from "./policy";
 import {
   solveDeliveredBasket,
   toMinor,
@@ -39,6 +45,8 @@ type LatestVersion = {
   leadTimeDays: number | null;
   expressLeadTimeDays: number | null;
   expressSurchargePerShipment: unknown;
+  sourceReplyId: string | null;
+  evidenceJson: string;
   freightPerShipment: unknown;
   validityDate: Date | null;
   matchStatus: string;
@@ -91,6 +99,8 @@ function planInputHash(input: {
     priceBasis: string;
   }>;
   initialOffers: Array<{ id: string; versionId: string; unitPrice: unknown; eligible: boolean }>;
+  expressPrices: Record<string, ExpressPriceEvidence>;
+  standardFreightPrices: Record<string,StandardFreightPrice>;
   overrides: Record<string, string>;
 }): string {
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
@@ -112,29 +122,38 @@ async function loadFxRates(
   return rates;
 }
 
-function mapSolverOffer(version: LatestVersion): SolverOffer {
+function mapSolverOffer(version: LatestVersion, expressPrice?: ExpressPriceEvidence, standardFreight?:StandardFreightPrice): SolverOffer {
   const isQuoted = version.responseStatus === "QUOTED";
   const unitPrice = version.unitPrice == null ? null : Number(version.unitPrice);
+  const currency = version.currency?.trim().toUpperCase() ?? "";
+  const exclusionReason = !isQuoted ? "Supplier declined or did not quote this line."
+    : !/^[A-Z]{3}$/.test(currency) ? "Supplier did not state the quote currency."
+    : unitPrice == null || !Number.isFinite(unitPrice) || unitPrice <= 0 ? "Supplier did not state a usable unit price."
+    : version.quantityAvailable == null ? "Supplier did not state the available quantity."
+    : !isVerifiedOfferSpecification(version.matchStatus) ? "The quoted product has no verified exact or approved-equivalent specification."
+    : null;
   return {
     id: version.id,
     enquiryItemId: version.enquiryItemId,
     supplierId: version.supplierId,
     supplierName: version.supplierName,
     unitPriceMinor: isQuoted && unitPrice != null ? toMinor(unitPrice) : 0,
-    currency: (version.currency ?? "AED").toUpperCase(),
+    currency,
+    matchStatus: version.matchStatus,
     moq: version.moq,
     packSize: version.packSize,
     quantityAvailable: version.quantityAvailable,
     priceBasis: version.priceBasis,
     leadTimeDays: version.leadTimeDays,
     expressLeadTimeDays: version.expressLeadTimeDays,
-    expressSurchargeMinor:
-      version.expressSurchargePerShipment == null ? null : toMinor(version.expressSurchargePerShipment as never),
-    freightPerShipmentMinor:
-      version.freightPerShipment == null ? null : toMinor(version.freightPerShipment as never),
+    expressSurchargeMinor: expressPrice?.minor ?? null,
+    expressFeeReason: expressPrice?.reason ?? null,
+    freightPerShipmentMinor:standardFreight?.minor ?? null,
+    standardFreightShipmentKey:standardFreight?.fee?.shipmentKey ?? null,
+    standardFreightReason:standardFreight?.reason ?? null,
     validityDate: version.validityDate,
-    eligible: version.eligible && isQuoted,
-    exclusionReason: version.exclusionReason ?? (isQuoted ? null : "Supplier declined or did not quote this line."),
+    eligible: version.eligible && exclusionReason === null,
+    exclusionReason: version.exclusionReason ?? exclusionReason,
   };
 }
 
@@ -201,7 +220,14 @@ export async function computeAllocationCandidate(
     where: { enquiryId },
     orderBy: [{ enquiryItemId: "asc" }, { version: "desc" }],
   });
-  const allVersions = allVersionsRaw as unknown as LatestVersion[];
+  const fence = isCompanyRoundMode(policy) ? await companyQuantityOfferFence(enquiryId, client) : null;
+  const proposalScope=await loadNativeProposalScope(client,enquiryId,policy.commercialWorkflow==="OWNER_APPROVAL");
+  const allVersions:LatestVersion[]=[];
+  for(const v of fence?.blocked?[]:allVersionsRaw.filter(x=>!fence?.reject.has(x.id))){
+   const source=v.batchId?"OTHER":await partnerAuthorityState(client,v);
+   const blocked=source==="BLOCKED"||(!v.batchId&&source!=="VERIFIED"&&proposalScope(v.threadId,v.enquiryItemId));
+   allVersions.push(blocked?{...v,eligible:false,matchStatus:"UNKNOWN",exclusionReason:provisionalOfferReason}:v);
+  }
   const latestPlan = await client.sourcingAllocationPlan.findFirst({
     where: { enquiryId },
     orderBy: { version: "desc" },
@@ -294,13 +320,23 @@ export async function computeAllocationCandidate(
     });
   }
 
+  const expressCandidates = [...new Map([...latestValidByThreadItem.values(), ...initialByThreadItem.values()]
+    .filter(version=>version.expressSurchargePerShipment!=null || version.expressLeadTimeDays!=null)
+    .map(version=>[version.id, expressFeeFromVersion(version)] as const)).entries()].sort(([a],[b])=>a.localeCompare(b));
+  const expressConversions=await loadExpressConversions(client,enquiry.organizationId,
+    expressCandidates.flatMap(([,fee])=>fee?.currency?[fee.currency]:[]),now);
+  const expressPrices:Record<string,ExpressPriceEvidence>=Object.fromEntries(expressCandidates.map(([id,fee])=>[id,priceExpressFee(fee,expressConversions)]));
+  const freightCandidates=[...new Map([...latestValidByThreadItem.values(),...initialByThreadItem.values()]
+    .filter(v=>v.priceBasis==="EX_WORKS").map(v=>[v.id,standardFreightFromVersion(v)] as const)).entries()].sort(([a],[b])=>a.localeCompare(b));
+  const standardFx=await loadExpressConversions(client,enquiry.organizationId,freightCandidates.flatMap(([,fee])=>fee?[fee.currency]:[]),now);
+  const standardFreightPrices:Record<string,StandardFreightPrice>=Object.fromEntries(freightCandidates.map(([id,fee])=>[id,priceStandardFreight(fee,standardFx)]));
   const currentOffers: SolverOffer[] = [];
   const initialOffers: SolverOffer[] = [];
   for (const version of latestValidByThreadItem.values()) {
-    currentOffers.push(mapSolverOffer(version));
+    currentOffers.push(mapSolverOffer(version,expressPrices[version.id],standardFreightPrices[version.id]));
   }
   for (const version of initialByThreadItem.values()) {
-    initialOffers.push(mapSolverOffer(version));
+    initialOffers.push(mapSolverOffer(version,expressPrices[version.id],standardFreightPrices[version.id]));
   }
 
   // Solver inputs cover only lines with sourcing demand. Stock-covered lines
@@ -586,6 +622,8 @@ export async function computeAllocationCandidate(
     initialOffers: [...initialByThreadItem.values()]
       .map((version) => ({ id: `${version.threadId}:${version.enquiryItemId}`, versionId: version.id, unitPrice: version.unitPrice == null ? null : String(version.unitPrice), eligible: version.eligible }))
       .sort((a, b) => a.id.localeCompare(b.id)),
+    expressPrices,
+    standardFreightPrices,
     overrides: Object.fromEntries(Object.entries(effectiveOverrides).sort(([a], [b]) => a.localeCompare(b))),
   });
 
@@ -620,6 +658,8 @@ export async function computeAllocationCandidate(
       tieBreak: initial.tieBreak,
     },
     fxRates,
+    expressPrices,
+    standardFreightPrices,
     futureDeadline: fasterDeadline?.toISOString() ?? null,
     clock: now.toISOString(),
     overrides: effectiveOverrides,
@@ -837,6 +877,7 @@ export async function releaseAllocationPlan(input: {
   enquiryId: string;
   actorLabel: string;
   actorId?: string | null;
+  locked?:{client:Prisma.TransactionClient;planId:string;inputHash:string};
 }): Promise<{
   released: boolean;
   planId?: string;
@@ -844,13 +885,21 @@ export async function releaseAllocationPlan(input: {
   reason?: string;
   summary?: AllocationSummary;
 }> {
+  const client=input.locked?.client??db;
   const policy = await getSourcingPolicy();
   if (!policy) return { released: false, reason: "Sourcing policy not found." };
-  const candidate = await db.sourcingAllocationPlan.findFirst({
+  const candidate = await client.sourcingAllocationPlan.findFirst({
     where: { enquiryId: input.enquiryId },
     orderBy: { version: "desc" },
   });
   if (!candidate) return { released: false, reason: "No allocation plan is available." };
+  if(input.locked&&(candidate.id!==input.locked.planId||candidate.inputHash!==input.locked.inputHash||policy.commercialWorkflow!=="OWNER_APPROVAL"||policy.pausedAt||isCompanyRoundMode(policy)))return {released:false,reason:"The pinned native plan or authorized policy changed."};
+  if (isCompanyRoundMode(policy)) {
+    const reason = await companyQuantityPlanBlock(input.enquiryId, candidate.id);
+    if (reason) return { released: false, planId: candidate.id, reason };
+  }
+  const sourceBlock=await nativeAwardedProposalBlock(candidate.enquiryId,candidate.id,policy.commercialWorkflow==="OWNER_APPROVAL",client);
+  if(sourceBlock)return {released:false,planId:candidate.id,reason:sourceBlock};
   if (candidate.status === "RELEASED") {
     return { released: true, planId: candidate.id, version: candidate.version, summary: summarizePlan(candidate) };
   }
@@ -866,11 +915,11 @@ export async function releaseAllocationPlan(input: {
       coverage.uncovered && coverage.uncovered.length > 0
         ? `Allocation plan is not complete: ${coverage.uncovered.length} line(s) are unresolved (e.g. line ${coverage.uncovered[0].lineNo}: ${coverage.uncovered[0].reason}).`
         : "Allocation plan is not complete; every line must be resolved before release.";
-    await db.sourcingAllocationPlan.update({
+    await client.sourcingAllocationPlan.update({
       where: { id: candidate.id },
       data: { invalidatedAt: sourcingNow(), invalidatedReason: reason },
     });
-    await db.sourcingEvent.create({
+    await client.sourcingEvent.create({
       data: {
         enquiryId: input.enquiryId,
         type: "allocation.release_blocked",
@@ -884,7 +933,7 @@ export async function releaseAllocationPlan(input: {
   const total = candidate.standardTotal == null ? null : Number(candidate.standardTotal);
   if (policy.maxEnquiryExposureAed != null && total != null && total > policy.maxEnquiryExposureAed) {
     const reason = `Plan total ${total.toFixed(2)} AED exceeds the configured maximum enquiry exposure ${policy.maxEnquiryExposureAed.toFixed(2)} AED.`;
-    await db.sourcingEvent.create({
+    await client.sourcingEvent.create({
       data: { enquiryId: input.enquiryId, type: "allocation.release_blocked", payloadJson: stringifyJson({ planId: candidate.id, reason }) },
     });
     return { released: false, planId: candidate.id, version: candidate.version, reason };
@@ -896,6 +945,7 @@ export async function releaseAllocationPlan(input: {
       totalMinor: number;
       subtotalMinor?: number;
       freightMinor?: number;
+      discountMinor?: number;
       expressSurchargeMinor?: number;
     }>
   >(candidate.suppliersJson, []);
@@ -904,7 +954,7 @@ export async function releaseAllocationPlan(input: {
       const value = fromMinor(supplierTotal.totalMinor);
       if (value > policy.maxOrderValueAed) {
         const reason = `Supplier order value ${value.toFixed(2)} AED for ${supplierTotal.supplierName} exceeds the configured maximum order value ${policy.maxOrderValueAed.toFixed(2)} AED.`;
-        await db.sourcingEvent.create({
+        await client.sourcingEvent.create({
           data: { enquiryId: input.enquiryId, type: "allocation.release_blocked", payloadJson: stringifyJson({ planId: candidate.id, reason }) },
         });
         return { released: false, planId: candidate.id, version: candidate.version, reason };
@@ -915,28 +965,63 @@ export async function releaseAllocationPlan(input: {
     return { released: false, planId: candidate.id, version: candidate.version, reason: "Sourcing is paused." };
   }
 
-  const lines = await db.sourcingAllocationLine.findMany({
+  const lines = await client.sourcingAllocationLine.findMany({
     where: { planId: candidate.id },
     orderBy: { lineNo: "asc" },
   });
 
+  const frozen = parseJson<{ expressPrices?: Record<string,ExpressPriceEvidence>; standardFreightPrices?:Record<string,StandardFreightPrice>; faster?: { lines?: Array<{ offerId: string; option: string }> } }>(candidate.solverJson,{});
+  const expressIds=[...new Set([
+    ...lines.filter(line=>line.option==="EXPRESS").map(line=>line.offerVersionId),
+    ...(frozen.faster?.lines??[]).filter(line=>line.option==="EXPRESS").map(line=>line.offerId),
+  ])];
+  if (expressIds.length) {
+    const versions=await client.sourcingOfferVersion.findMany({where:{enquiryId:candidate.enquiryId,organizationId:candidate.organizationId,
+      id:{in:expressIds.filter((id):id is string=>Boolean(id))}}});
+    const fees=new Map(versions.map(version=>[version.id,expressFeeFromVersion(version)]));
+    const latest=await loadExpressConversions(client,candidate.organizationId,[...fees.values()].flatMap(fee=>fee?.currency?[fee.currency]:[]),sourcingNow());
+    for(const id of expressIds){
+      const saved=id?frozen.expressPrices?.[id]:null;
+      const current=priceExpressFee(id?fees.get(id)??null:null,latest);
+      if(!saved||saved.minor==null||current.minor==null||JSON.stringify(saved)!==JSON.stringify(current)){
+        return {released:false,planId:candidate.id,reason:"Express shipment fee evidence has changed or is missing; recompute before release."};
+      }
+    }
+  }
+
+  const selected=[...new Set([...lines.map(line=>line.offerVersionId),...(frozen.faster?.lines??[]).map(line=>line.offerId)]
+    .filter((id):id is string=>Boolean(id)))];
+  if(selected.length){
+    const exw=await client.sourcingOfferVersion.findMany({where:{enquiryId:candidate.enquiryId,organizationId:candidate.organizationId,
+      id:{in:selected},priceBasis:"EX_WORKS"}});
+    const fees=exw.map(version=>({version,fee:standardFreightFromVersion(version)}));
+    const rates=await loadExpressConversions(client,candidate.organizationId,fees.flatMap(({fee})=>fee?[fee.currency]:[]),sourcingNow());
+    for(const {version,fee} of fees){
+      const saved=frozen.standardFreightPrices?.[version.id];
+      const current=priceStandardFreight(fee,rates);
+      if(!version.eligible||version.status!=="VALID"||!saved||saved.minor==null||current.minor==null||JSON.stringify(saved)!==JSON.stringify(current)){
+        return {released:false,planId:candidate.id,reason:"The standard shipment fee or currency conversion is no longer established; recompute before release."};
+      }
+    }
+  }
+
   // Reserve stock atomically for every STOCK line. If stock changed since the
   // plan was computed, the release is blocked and the plan is invalidated.
   try {
-    const reserved = await reserveStockForPlan(candidate.id, candidate.organizationId, lines, sourcingNow());
+    const reserved = await reserveStockForPlan(candidate.id, candidate.organizationId, lines, sourcingNow(),input.locked?.client);
     if (!reserved.ok) {
-      await db.sourcingAllocationPlan.update({
+      await client.sourcingAllocationPlan.update({
         where: { id: candidate.id },
         data: { status: "INVALIDATED", invalidatedAt: sourcingNow(), invalidatedReason: reserved.reason },
       });
-      await db.sourcingEvent.create({
+      await client.sourcingEvent.create({
         data: { enquiryId: input.enquiryId, type: "allocation.release_blocked", payloadJson: stringifyJson({ planId: candidate.id, reason: reserved.reason }) },
       });
       return { released: false, planId: candidate.id, version: candidate.version, reason: reserved.reason };
     }
   } catch (error) {
     const reason = error instanceof Error ? error.message : "Stock reservation failed.";
-    await db.sourcingAllocationPlan.update({
+    await client.sourcingAllocationPlan.update({
       where: { id: candidate.id },
       data: { status: "INVALIDATED", invalidatedAt: sourcingNow(), invalidatedReason: reason },
     });
@@ -944,17 +1029,17 @@ export async function releaseAllocationPlan(input: {
   }
 
   try {
-    await linkApprovedOffersForPlan(candidate.id, candidate.enquiryId, lines, supplierTotals);
+    await linkApprovedOffersForPlan(candidate.id, candidate.enquiryId, candidate.currency, lines, supplierTotals,client);
   } catch (error) {
     const reason = error instanceof Error ? error.message : "Could not link approved offers.";
     return { released: false, planId: candidate.id, version: candidate.version, reason };
   }
 
-  const released = await db.sourcingAllocationPlan.update({
+  const released = await client.sourcingAllocationPlan.update({
     where: { id: candidate.id },
     data: { status: "RELEASED", releasedAt: sourcingNow() },
   });
-  await writeAudit({
+  if(input.locked)await client.auditLog.create({data:{organizationId:candidate.organizationId,action:"sourcing_allocation.released",entityType:"SourcingAllocationPlan",entityId:candidate.id,actorLabel:input.actorLabel,metaJson:stringifyJson({enquiryId:input.enquiryId,version:candidate.version,total:candidate.standardTotal?.toString()??null,lines:lines.length})}});else await writeAudit({
     action: "sourcing_allocation.released",
     entityType: "SourcingAllocationPlan",
     entityId: candidate.id,
@@ -967,7 +1052,7 @@ export async function releaseAllocationPlan(input: {
       lines: lines.length,
     },
   });
-  await db.sourcingEvent.create({
+  await client.sourcingEvent.create({
     data: {
       enquiryId: input.enquiryId,
       type: "allocation.released",
@@ -993,16 +1078,17 @@ async function reserveStockForPlan(
     status: string;
   }>,
   now: Date,
+  locked?:Prisma.TransactionClient,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const stockLines = lines.filter((line) => line.status === "STOCK" && line.stockQty > 0);
   if (stockLines.length === 0) return { ok: true };
-  const items = await db.enquiryItem.findMany({
+  const items = await (locked??db).enquiryItem.findMany({
     where: { id: { in: stockLines.map((line) => line.enquiryItemId) } },
     select: { id: true, lineNo: true, description: true, matchedProductId: true, unit: true, stockIsStale: true },
   });
   const itemById = new Map(items.map((item) => [item.id, item]));
 
-  return rawDb.$transaction(async (tx) => {
+  const reserve=async (tx:Prisma.TransactionClient) => {
     const plannedByStock = new Map<string, number>();
     const plans: Array<{ line: (typeof stockLines)[number]; productId: string; allocations: Array<{ locationId: string; quantity: number }> }> = [];
     for (const line of stockLines) {
@@ -1075,7 +1161,8 @@ async function reserveStockForPlan(
       }
     }
     return { ok: true as const };
-  });
+  };
+  return locked?reserve(locked):rawDb.$transaction(reserve);
 }
 
 /**
@@ -1106,6 +1193,7 @@ export async function checkReleasedPlanValidity(enquiryId: string): Promise<{
 async function linkApprovedOffersForPlan(
   planId: string,
   enquiryId: string,
+  currency: string,
   lines: Array<{
     enquiryItemId: string;
     lineNo: number;
@@ -1119,55 +1207,32 @@ async function linkApprovedOffersForPlan(
     status: string;
     deliveryDate: Date | null;
   }>,
-  supplierTotals: Array<{
-    supplierId: string;
-    subtotalMinor?: number;
-    freightMinor?: number;
-    expressSurchargeMinor?: number;
-  }>,
+  supplierTotals: CostBasket[],
+  client:Prisma.TransactionClient=db,
 ): Promise<void> {
   const awarded = lines.filter(
     (line) => line.status === "AWARDED" && line.offerVersionId && line.supplierId,
   );
   if (awarded.length === 0) return;
-  const supplierById = new Map(supplierTotals.map((entry) => [entry.supplierId, entry]));
-  const subtotalBySupplier = new Map<string, number>();
+  const landedById = allocateLandedMinor(awarded.map(line=>({enquiryItemId:line.enquiryItemId,supplierId:line.supplierId!,
+    lineTotalMinor:toMinor(line.lineTotal as never),option:line.option})),supplierTotals);
+  if (!landedById) throw new Error("Awarded line costs do not reconcile to the recorded supplier baskets.");
   for (const line of awarded) {
-    const supplierId = line.supplierId as string;
-    subtotalBySupplier.set(
-      supplierId,
-      (subtotalBySupplier.get(supplierId) ?? 0) + toMinor(line.lineTotal as never),
-    );
-  }
-  const expressRemaining = new Map(
-    supplierTotals.map((entry) => [entry.supplierId, entry.expressSurchargeMinor ?? 0]),
-  );
-  for (const line of awarded) {
-    const offer = await db.supplierOffer.findFirst({
+    const offer = await client.supplierOffer.findFirst({
       where: { sourcingOfferVersionId: line.offerVersionId as string },
       orderBy: { createdAt: "desc" },
     });
     if (!offer) {
       throw new Error(`No supplier offer exists for awarded line ${line.lineNo}.`);
     }
-    const supplierId = line.supplierId as string;
-    const supplier = supplierById.get(supplierId);
-    const lineTotalMinor = toMinor(line.lineTotal as never);
-    const supplierSubtotal = subtotalBySupplier.get(supplierId) ?? lineTotalMinor;
-    const freightShare =
-      supplier && supplierSubtotal > 0
-        ? Math.round(((supplier.freightMinor ?? 0) * lineTotalMinor) / supplierSubtotal)
-        : 0;
-    const remainingExpress = expressRemaining.get(supplierId) ?? 0;
-    const expressShare = line.option === "EXPRESS" && remainingExpress > 0 ? remainingExpress : 0;
-    if (expressShare > 0) expressRemaining.set(supplierId, 0);
-    const landedMinor = lineTotalMinor + freightShare + expressShare;
+    const landedMinor = landedById.get(line.enquiryItemId)!;
     const requestedForCost = Math.max(0, line.requestedQty - line.stockQty) || line.purchaseQty || line.requestedQty;
-    await db.supplierOffer.update({
+    await client.supplierOffer.update({
       where: { id: offer.id },
       data: {
         landedCostJson: stringifyJson({
           landed: {
+            currency,
             total: fromMinor(landedMinor),
             effectiveQuantity: line.purchaseQty,
             requestedQuantity: requestedForCost,
@@ -1181,16 +1246,39 @@ async function linkApprovedOffersForPlan(
         procurementQuantity: line.purchaseQty,
       },
     });
-    await db.enquiryItem.update({
+    await client.enquiryItem.update({
       where: { id: line.enquiryItemId },
       data: { approvedOfferId: offer.id, sourcingStatus: "APPROVED" },
     });
   }
 }
 
+async function companyQuantityPlanBlock(enquiryId: string, planId: string): Promise<string | null> {
+  const fence = await companyQuantityOfferFence(enquiryId);
+  if (fence.blocked) return quantityHoldReason;
+  if (!fence.reject.size) return null;
+  const stale = await db.sourcingAllocationLine.findFirst({ where: { planId, plan: { enquiryId }, offerVersionId: { in: [...fence.reject] } }, select: { id: true } });
+  return stale ? staleOfferReason : null;
+}
+
+async function nativeAwardedProposalBlock(enquiryId:string,planId:string,ownerWorkflow:boolean,client:Prisma.TransactionClient=db) {
+  const lines=await client.sourcingAllocationLine.findMany({where:{planId,status:"AWARDED",offerVersionId:{not:null}},select:{offerVersionId:true}});
+  if(!lines.length)return null;
+  const native=await client.sourcingOfferVersion.findMany({where:{enquiryId,id:{in:lines.flatMap(x=>x.offerVersionId?[x.offerVersionId]:[])},batchId:null}});
+  if(!native.length)return null;
+  const scope=await loadNativeProposalScope(client,enquiryId,ownerWorkflow);
+  for(const v of native){const authority=await partnerAuthorityState(client,v);if(authority==="BLOCKED"||(authority!=="VERIFIED"&&scope(v.threadId,v.enquiryItemId)))return provisionalOfferReason;}return null;
+}
+
 async function releasedPlanStaleReason(plan: NonNullable<PlanRow>): Promise<string | null> {
   const policy = await getSourcingPolicy();
   if (!policy) return "Sourcing policy was removed.";
+  const sourceBlock=await nativeAwardedProposalBlock(plan.enquiryId,plan.id,policy.commercialWorkflow==="OWNER_APPROVAL");
+  if(sourceBlock)return sourceBlock;
+  if (isCompanyRoundMode(policy)) {
+    const reason = await companyQuantityPlanBlock(plan.enquiryId, plan.id);
+    if (reason) return reason;
+  }
   if (policy.version !== plan.policyVersion) {
     const solver = parseJson<{ policySnapshot?: { maxNegotiationRounds?: number; allowSurplusPurchases?: boolean } }>(plan.solverJson, {});
     void solver;

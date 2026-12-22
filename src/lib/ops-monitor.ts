@@ -167,12 +167,12 @@ export async function runOpsCheck(): Promise<{ alerted: string[] }> {
   }
 
   const [allowance, budget] = await Promise.all([enquiryAllowanceStatus(), aiBudgetStatus()]);
-  const warningKey = `${allowance.warning}:${budget.warning}`;
+  const warningKey = `${allowance.warning}:${budget.warning}:${budget.reason ?? "none"}`;
   const lastLimitWarning = await getSettingJson<string>(LIMIT_WARNING_KEY, "");
   if ((allowance.warning !== "NONE" || budget.warning !== "NONE") && lastLimitWarning !== warningKey) {
     await alertOwner({
       type: "OPS_LIMIT_WARNING",
-      title: allowance.warning === "100" || budget.warning === "100" ? "You have reached a monthly usage limit" : "A monthly usage limit is at 80%",
+      title: budget.spentAed == null ? "AI spend cannot be verified" : allowance.warning === "100" || budget.warning === "100" ? "You have reached a monthly usage limit" : "A monthly usage limit is at 80%",
       body: [
         `Enquiries used: ${allowance.used} of ${allowance.allowance}.`,
         `AI budget used: ${budget.spentAed == null ? "not available" : `${budget.spentAed.toFixed(2)} of ${budget.budgetAed} AED`}.`,

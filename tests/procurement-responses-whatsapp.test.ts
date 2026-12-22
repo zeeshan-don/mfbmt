@@ -1,0 +1,49 @@
+import {it,expect,vi} from "vitest";
+import {randomUUID,createHash,createHmac} from "node:crypto";
+import sharp from "sharp";
+import {resolve} from "node:path";
+import {POST} from "../src/app/api/webhooks/whatsapp/route";
+import {env} from "../src/lib/env";
+import {db,rawDb} from "../src/lib/db";
+import {runWithTenant} from "../src/lib/tenant";
+import {saveIntegration} from "../src/lib/integrations/store";
+import {runNextJob} from "../src/lib/workflow/process";
+it.each(["text","image","wrong-company-grant"] as const)("uses only the granted WhatsApp company receipt on the native procurement worker: %s",async mode=>{
+ const testUrl=new URL(process.env.DATABASE_URL??"invalid://missing");if(testUrl.hostname!=="127.0.0.1"||!testUrl.pathname.includes("_test_")||process.env.ARGUS_TRANSPORT!=="recording"||!process.env.NODE_OPTIONS?.includes("integration-net-fence"))throw Error("Recording-only loopback required");
+ const nonce=randomUUID().replace(/-/g,""),acct="16000"+String(BigInt("0x"+nonce.slice(0,7))),user="12025550404",business="13000000000012",isImage=mode==="image",deny=mode==="wrong-company-grant";
+ const secret="wa-recording-"+nonce,prev=env.META_APP_SECRET;env.META_APP_SECRET=secret;
+ const org=await rawDb.organization.create({data:{slug:"agent-wa-"+nonce,name:"Controlled business"}});
+ const now=Math.floor(Date.now()/1000)-5,id="wamid."+nonce,buyer="Please quote these items.\n1. Copper Pipe Clamp | 34 PCS\n2. Rubber Flat Washer | 72 PCS";
+ const caption="Please quote all items in the attached image.",mid="1100044321";
+ const rule=(vals:string[],y:number)=>vals.map((v,i)=>'<text x="'+[22,98,528,605][i]+'" y="'+y+'">'+v+'</text>').join("");
+ const original=await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="680" height="210"><rect width="680" height="210" fill="white"/><g fill="#111" font-family="Arial" font-size="20">'+rule(["Line","Description","Qty","Unit"],40)+rule(["1","Copper Pipe Clamp","34","PCS"],100)+rule(["2","Rubber Flat Washer","72","PCS"],160)+'</g></svg>')).jpeg({quality:96,chromaSubsampling:"4:4:4"}).toBuffer();
+ const sum=createHash("sha256").update(original).digest("base64"),remote="https://lookaside.fbsbx.com/whatsapp_business/attachments?mid="+mid;
+ const raw=JSON.stringify({object:"whatsapp_business_account",entry:[{id:business,changes:[{field:"messages",value:{messaging_product:"whatsapp",metadata:{phone_number_id:acct},contacts:[{wa_id:user,profile:{name:"Recorded buyer"}}],messages:[{id,from:user,timestamp:String(now),...(isImage?{type:"image",image:{id:mid,mime_type:"image/jpeg",sha256:sum,caption}}:{type:"text",text:{body:buyer}})}]}}]}]});
+ const deliver=async()=>{const r=await POST(new Request("http://127.0.0.1/api/webhooks/whatsapp",{method:"POST",body:raw,headers:{"content-type":"application/json","x-hub-signature-256":"sha256="+createHmac("sha256",secret).update(raw).digest("hex")}}));expect(r.status).toBe(200);return r.json();};
+ const observed:string[]=[];let calls=0,media=0;const token="wa-private-fake-"+nonce;
+ vi.stubEnv("ARGUS_RESPONSES_ENABLED","1");vi.stubEnv("ARGUS_RESPONSES_API_KEY","mock-private-api");vi.stubEnv("ARGUS_RESPONSES_INPUT_USD_PER_M","1");vi.stubEnv("ARGUS_RESPONSES_OUTPUT_USD_PER_M","2");vi.stubEnv("ARGUS_LOCAL_TABLE_OCR_DATA",resolve("eng.traineddata"));
+ const mock=vi.spyOn(globalThis,"fetch").mockImplementation(async(i,init)=>{const url=typeof i==="string"?i:i instanceof URL?i.href:i.url;
+  if(isImage&&new Headers(init?.headers).get("authorization")==="Bearer "+token){
+   if(url==="https://graph.facebook.com/"+env.META_GRAPH_API_VERSION+"/"+mid){media++;return Response.json({id:mid,url:remote,mime_type:"image/jpeg",sha256:sum,file_size:original.length});}
+   if(url===remote){media++;return new Response(Uint8Array.from(original),{headers:{"Content-Type":"image/jpeg","Content-Length":String(original.length)}});}
+  }
+  if(url!=="https://api.openai.com/v1/responses"||new Headers(init?.headers).get("authorization")!=="Bearer mock-private-api"){observed.push(new URL(url).hostname);throw Error("Unrecorded request");}
+  const data=JSON.parse(String(init?.body)),n=++calls;expect(JSON.stringify(data)).not.toContain(user);expect(JSON.stringify(data)).not.toContain(acct);expect(JSON.stringify(data)).not.toContain(token);const prior=data.input.findLast((x:{type:string})=>x.type==="function_call_output"),pixels=Array.isArray(prior?.output)?prior.output:null;
+  const out=prior?JSON.parse(pixels?pixels.find((x:{type:string})=>x.type==="input_text").text:prior.output):null;
+  const fn=(name:string,args:unknown)=>[{type:"function_call",id:"wa_fn_"+n,call_id:"wa_c_"+n,name,arguments:JSON.stringify(args)}];let output:unknown[]=[];
+  if(n===1)output=fn("read_request",{});if(n===2){expect(out?.data?.body).toBe(isImage?caption:buyer);if(isImage)expect(pixels?.some((x:{type:string})=>x.type==="input_image")).toBe(true);output=fn("save_extracted_demand",{sourceId:isImage?out.data.attachments[0].id:out.data.sourceId,sourceVersion:out.data.sourceVersion,rows:[{sourceLine:isImage?1:2,description:"Copper Pipe Clamp",quantityText:"34",unitText:"PCS"},{sourceLine:isImage?2:3,description:"Rubber Flat Washer",quantityText:"72",unitText:"PCS"}]});}
+  if(n===3){expect(out.recordIds).toHaveLength(2);output=fn("get_inventory_coverage",{lineIds:out.recordIds});}
+  return Response.json({id:"wa_mock_"+n,status:"completed",usage:{input_tokens:20,output_tokens:9},output});
+ });
+ try{await runWithTenant({organizationId:org.id,source:"test"},async()=>{
+  await saveIntegration({key:"WHATSAPP",status:"CONNECTED",config:{source:"LOCAL_FIXTURE"},secrets:{PHONE_NUMBER_ID:acct,WABA_ID:business,ACCESS_TOKEN:token}});
+  await db.sourcingPolicy.create({data:{organizationId:org.id,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false}});
+  await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",allowWhatsAppText:true,allowWhatsAppImages:isImage,whatsAppNumberId:deny?"190000007999":acct,allowSalesText:false,allowSalesImages:false})}});
+  expect(await deliver()).toMatchObject({processed:[{outcome:"accepted",organizationId:org.id}]});expect(await deliver()).toMatchObject({processed:[{outcome:"duplicate"}]});
+  expect(await runNextJob("wa-entry",{organizationId:org.id,types:["INGEST_MESSAGE"]})).toMatchObject({outcome:"completed"});expect(await runNextJob("wa-agent",{organizationId:org.id,types:["EXTRACT_ENQUIRY"]})).toMatchObject({outcome:"completed"});
+  const message=await db.message.findFirstOrThrow({where:{externalMessageId:id}});expect(message.channel).toBe("WHATSAPP");expect(await db.webhookEvent.count({where:{externalId:id}})).toBe(1);
+  const items=await db.enquiryItem.findMany({orderBy:{lineNo:"asc"}});const state=await db.appSetting.findFirst({where:{key:"procurement.agent.run.v1:"+message.enquiryId}});
+  if(deny){expect(calls).toBe(0);expect(items).toHaveLength(0);expect(JSON.parse(state!.value).lastCode).toBe("UNVERIFIED_WHATSAPP_CHANNEL");}else{expect(calls,JSON.stringify({state:state?JSON.parse(state.value).lastCode:null,intent:message.classification})).toBe(4);expect(items.map(r=>[r.description,r.quantity,r.unit])).toEqual([["Copper Pipe Clamp",34,"pcs"],["Rubber Flat Washer",72,"pcs"]]);expect(items.every(r=>r.inventoryCheckedAt&&r.sourceRef)).toBe(true);if(isImage)expect(items.every(r=>JSON.parse(r.extractedJson!).raster?.sha256===createHash("sha256").update(original).digest("hex"))).toBe(true);}
+  expect(await db.contact.count({where:{kind:"CUSTOMER"}})).toBe(0);expect(await db.outboundMessage.count()).toBe(0);expect(media).toBe(isImage?2:0);expect(observed).toEqual([]);
+ });}finally{env.META_APP_SECRET=prev;mock.mockRestore();vi.unstubAllEnvs();}
+},90000);

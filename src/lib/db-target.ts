@@ -21,7 +21,7 @@ export function productionDatabaseHosts(): string[] {
     .split(",")
     .map((value) => value.trim().toLowerCase())
     .filter(Boolean);
-  const hosts = configured.length > 0 ? configured : DEFAULT_PRODUCTION_HOSTS;
+  const hosts = [...DEFAULT_PRODUCTION_HOSTS, ...configured];
 
   // A Neon branch has pooled and unpooled endpoints with different hostnames.
   // Deny both forms even if only one was configured.

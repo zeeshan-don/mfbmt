@@ -1,5 +1,27 @@
+import { evaluateFastenerReadiness } from "../fasteners/requirements";
+import { parseFastenerSpecJson } from "../fasteners/spec";
 import type { RfqOptionalQuestion, RfqPresentation } from "./rfqPresentation";
+import { rfqRequirementLines, type RfqRequirement } from "./rfqRequirements";
+import { withGasketRfqSpecification, type GasketRfqSnapshot } from "./gasketRfqPresentation";
 import { formatRfqQuantity, hasUnambiguousRfqNominalContext, isBareRfqNominalSize, labelRfqNominalSizes } from "./rfqSpecs";
+
+const provisionalFieldLabels = { material:"material", propertyClass:"strength grade", finish:"finish" } as const;
+export type ProvisionalFastenerField = keyof typeof provisionalFieldLabels;
+
+/** Scoped to real provisional types under an explicit owner-approval policy.
+ * These are supplier proposals, not an inferred requirement or equivalence. */
+export function provisionalFastenerQuoteFields(
+  specJson: string | null | undefined, ownerApprovalWorkflow: boolean,
+): ProvisionalFastenerField[] {
+  if (!ownerApprovalWorkflow) return [];
+  const spec = parseFastenerSpecJson(specJson);
+  if (!spec?.type || spec.type === "OTHER") return [];
+  const readiness = evaluateFastenerReadiness(spec);
+  if (readiness.level !== "RFQ_WITH_CLARIFICATION" || !readiness.purchaseBlocked || !readiness.canQuote) return [];
+  const fields = readiness.clarifications.map(({key})=>key).filter((key):key is ProvisionalFastenerField =>
+    key === "material" || key === "propertyClass");
+  return fields.length && spec.finish == null ? [...fields,"finish"] : fields;
+}
 
 export type SupplierRfq = {
   supplierName?: string | null;
@@ -7,7 +29,8 @@ export type SupplierRfq = {
   deliveryLocation?: string | null;
   deliveryDate?: Date | null;
   requestedCurrency?: string | null;
-  lines: ReadonlyArray<{ lineNo: number; description: string; quantity: number; unit: string; exactRequestedQuantity?: number }>;
+  buyerRequirements?: readonly RfqRequirement[];
+  lines: ReadonlyArray<{ lineNo: number; description: string; quantity: number; unit: string; gasketRfq?: GasketRfqSnapshot; exactRequestedQuantity?: number; provisionalQuoteFields?: readonly ProvisionalFastenerField[] }>;
   correlationToken: string;
   amendment: boolean;
   removedLineNos?: readonly number[];
@@ -51,6 +74,7 @@ function optionalQuestions(input: SupplierRfq): string[] {
   if (!input.lines.length || !input.presentation) return [];
   return [...new Set(input.presentation.optionalQuestions)]
     .filter((question) => {
+      if (question === "TECHNICAL_DATASHEET" && input.buyerRequirements?.includes("datasheet")) return false;
       if (!Object.hasOwn(questionWording, question)) return false;
       if (question === "PARTIAL_SUPPLY") return input.lines.length > 1 || input.lines.some((line) => line.quantity > 1);
       if (question === "MILL_CERTIFICATE") return input.lines.some((line) =>
@@ -114,11 +138,13 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
 
   const rows = input.lines.map((line) => ({
     lineNo: line.lineNo,
-    specification: formatRfqSpecification(line.description),
+    specification: withGasketRfqSpecification(formatRfqSpecification(line.description), line.gasketRfq),
     quantity: `${formatRfqQuantity(line.quantity, line.exactRequestedQuantity)} ${plain(line.unit)}`.trimEnd(),
   }));
-  const deliveryLocation = known(input.deliveryLocation);
-  const deliveryDate = formatDeliveryDate(input.deliveryDate);
+  const exw = input.buyerRequirements?.includes("exw") === true;
+  const requirementLines = rfqRequirementLines(input.buyerRequirements);
+  const deliveryLocation = exw ? null : known(input.deliveryLocation);
+  const deliveryDate = exw ? null : formatDeliveryDate(input.deliveryDate);
   const presentation = input.presentation;
   const deliveryEmphasis = deliveryDate ?? (deliveryLocation && deliveryLocation.length <= 40 ? deliveryLocation : null);
   const emphasis = rows.length && presentation?.subjectEmphasis === "DELIVERY" && deliveryEmphasis
@@ -140,16 +166,29 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
       : presentation?.introduction === "DELIVERY_FOCUSED" && (deliveryDate || deliveryLocation)
         ? `Could you quote the ${rows.length === 1 ? "item" : "items"} below and confirm delivery availability for RFQ ${reference}?`
         : `Could you quote the ${rows.length === 1 ? "item" : "items"} below for RFQ ${reference}?`;
-  const terms = rows.length ? [
-    deliveryLocation ? `Delivery destination: ${deliveryLocation}` : "Delivery location is to be confirmed. Please quote supply only and state the collection point.",
+  const terms = [
+    ...requirementLines,
+    ...(rows.length ? [
+    exw ? null : deliveryLocation ? `Delivery destination: ${deliveryLocation}` : "Delivery location is to be confirmed. Please quote supply only and state the collection point.",
     deliveryDate ? `Required delivery date: ${deliveryDate}` : null,
     requestedCurrency ? `Requested quote currency: ${requestedCurrency}` : null,
-  ].filter((value): value is string => value !== null) : [];
+    ].filter((value): value is string => value !== null) : []),
+  ];
+  const provisionalRequests = input.lines.flatMap((line) => {
+    const labels = [...new Set(line.provisionalQuoteFields ?? [])]
+      .filter(field=>Object.hasOwn(provisionalFieldLabels,field)).map(field=>provisionalFieldLabels[field]);
+    return labels.length ? [
+      "Line " + line.lineNo + ": Still to be confirmed: " + labels.join(", ") +
+      ". For quotation only, state your proposed specifications for these fields separately. No substitution or order is authorized.",
+    ] : [];
+  });
   const requests = rows.length ? [
     deliveryLocation
       ? `Unit price ${requestedCurrency ? `in ${requestedCurrency}` : "and currency"}, with freight listed separately, quantity available, and standard lead time.`
       : `Unit price ${requestedCurrency ? `in ${requestedCurrency}` : "and currency"}, quantity available, and standard lead time.`,
+    ...(deliveryLocation ? ["If express delivery is available, please state its lead time and separate cost per shipment."] : []),
     "Quote validity, minimum order or pack size if applicable, and any deviations from the specification.",
+    ...provisionalRequests,
     ...optionalQuestions(input),
   ] : [];
   const reply = rows.length

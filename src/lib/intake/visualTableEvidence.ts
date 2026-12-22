@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 type Box = { left: number; top: number; width: number; height: number };
-type Word = Box & { text: string };
+type Word = Box & { text: string; score: number };
 type Pass = { width: number; height: number; words: Word[] };
 type Row = { row: number; description: string; quantityLiteral: string; unitLiteral: string; bounds: Box };
 type Read = { width: number; height: number; rows: Row[] };
@@ -77,7 +77,7 @@ function readTsv(tsv: string): Pass | null {
     const text = fields[11]?.trim();
     if (!text) continue;
     if (!width || left + w > width || top + h > height || words.length >= MAX_WORDS || fields.length !== 12 || text.length > 125) return null;
-    words.push({ left, top, width: w, height: h, text });
+    words.push({ left, top, width: w, height: h, text, score: Number(fields[10]) });
   }
   return width && height && words.length ? { width, height, words } : null;
 }
@@ -243,4 +243,51 @@ function compareVisualTableReads(
           !samePosition(row.bounds, other.bounds);
       })) return { status: "held", reason: "READS_DISAGREE" };
   return { status: "evidence-only", sourceSha256: createHash("sha256").update(original).digest("hex"), profiles: passes.map((pass) => pass.profile), rows: a.rows };
+}
+
+
+// Activated buyer tables require all visible OCR rows, not a promising subset.
+// Each physical row is consecutive and agrees with a separately stated count in
+// the current buyer's message. Exactly four labelled columns, single-line cells.
+export function readOrderedVisualCells(passes:readonly VisualTableOcrPass[], count:number|null,width:number,height:number,scale=4) {
+  if(!Number.isInteger(scale*4)||scale<1||scale>4||(count!==null&&(!Number.isInteger(count)||count<1||count>30))||passes.length!==2||
+     passes[0]?.profile!=="sparse-lanczos"||passes[1]?.profile!=="sparse-lanczos-binarized"||
+     passes[0].tsv===passes[1].tsv) return null;
+  const read=(p:VisualTableOcrPass)=>{
+    const pass=readTsv(p.tsv);
+    if(!pass||pass.width!==Math.round(width*scale)||pass.height!==Math.round(height*scale)||pass.words.some(w=>!Number.isFinite(w.score)||w.score<88))return null;
+    const h=median(pass.words.map(w=>w.height));
+    if(h<8)return null;
+    const lines=collate(pass.words,h);
+    const [header,...body]=lines;
+    if(!header||header.length!==4||body.length<1||body.length>30||(count!==null && body.length!==count)||
+      !/^(line|item|no|sr|serial)$/i.test(label(header[0].text))||!HEADER_DESC.test(label(header[1].text))||
+      !HEADER_QTY.test(label(header[2].text))||!HEADER_UNIT.test(label(header[3].text))||
+      header.some((w,i)=>i>0&&w.left-right(header[i-1])<h))return null;
+    const starts=header.slice(1).map(w=>w.left-h*.7);
+    const rows:Array<{cells:[string,string,string,string]; bounds:[Box,Box,Box,Box]}>=[];
+    for(const [i, line] of body.entries()){
+      if(i&&cy(line[0])-cy(body[i-1][0])<h*1.15)return null;
+      const columns:[Word[],Word[],Word[],Word[]]=[[],[],[],[]];
+      for(const word of line){
+        if(starts.some(x=>word.left<x&&right(word)>x))return null;
+        const index=starts.filter(x=>word.left>=x).length;
+        columns[index].push(word);
+      }
+      const [ordinal,description,amount,unit]=columns.map(textOf);
+      if(columns[0].length!==1||columns[2].length!==1||columns[3].length!==1||ordinal!==String(i+1)||
+        description.length<5||description.length>360||!/^[\x20-\x7e]+$/.test(description)||
+        !/^(?:[1-9]\d{0,8}|[1-9]\d{0,2}(?:,\d{3}){1,2})$/.test(amount)||
+        !UNIT.test(unit)||/^(?:notes?|total|subtotal|terms?|condition|delivery|packing|freight|price|offer|sample|optional|ignore|see|alternative)\b/i.test(description))return null;
+      rows.push({cells:[ordinal,description,amount,unit],
+        bounds:[union(columns[0],pass.width,pass.height),union(columns[1],pass.width,pass.height),
+          union(columns[2],pass.width,pass.height), union(columns[3],pass.width,pass.height)]});
+    }
+    return {headers:header.map(w=>w.text),rows};
+  };
+  const a=read(passes[0]),b=read(passes[1]);
+  if(!a||!b||a.rows.length!==b.rows.length||a.headers.some((v,i)=>v!==b.headers[i])||
+     a.rows.some(({cells,bounds},i)=>cells.some((v,j)=>v!==b.rows[i].cells[j]||
+       !samePosition(bounds[j],b.rows[i].bounds[j]))))return null;
+  return a;
 }

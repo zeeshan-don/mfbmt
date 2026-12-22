@@ -1,10 +1,19 @@
 import { expect, it } from "vitest";
-import { discoveryDisplay, discoverySummary, providerOutcomeLabel, publicLeadUrl, supplierContactStatusLabel, officialContactPageUrl } from "../src/lib/workflow/sourcing-discovery-display";
+import { discoveryDisplay, discoverySummary, optionResearchDisplay, providerOutcomeLabel, publicLeadUrl, supplierContactStatusLabel, officialContactPageUrl } from "../src/lib/workflow/sourcing-discovery-display";
 
 const row = (status: string, data: object = {}) => ({
   enquiryItemId: "line", status, resultJson: JSON.stringify(data), updatedAt: new Date(0),
 });
 
+it("shows owner-facing options-stage work, not 'skipped', delivered email or exact supplier qualification",()=>{
+ const x=row("SKIPPED",{action:"OPTIONS_DISCOVERY",optionObservations:1,inventoryStatus:"CLARIFY",toSource:null,
+  shortlist:[{supplierId:"s",name:"Real fixture business",hasCurrentFirstPartyProof:true,signals:[{kind:"WORKSPACE_CATALOGUE"}]}]});
+ const history=row("SKIPPED",{action:"OPTIONS_DISCOVERY",optionObservations:0,retryDisposition:"SCHEDULED",shortlist:[{supplierId:"h",name:"Past seller",signals:[{kind:"FULFILLED_PURCHASE"}]}]});
+ expect(discoveryDisplay(x)).toMatchObject({label:"Verified contact for nonbinding RFQ: 1",qualified:0});
+ expect(optionResearchDisplay(x)).toMatchObject({eligible:1,shortage:null,leads:[{name:"Real fixture business",source:"Official catalogue and contact; Workspace catalogue"}]});
+ expect(discoveryDisplay(history)?.label).toBe("Supplier search retry scheduled");
+ expect(discoverySummary([x,history])).toEqual({checked:2,leads:0,noMatch:0,skipped:0,failed:0,waiting:1});
+});
 it("reports a completed unattended run with zero candidates, without claiming a successful web search", () => {
   const rows = Array.from({ length: 47 }, () => row("DONE", { action: "DISCOVER", qualified: [] }));
   expect(discoveryDisplay(rows[0])?.label).toBe("No qualifying suppliers");
@@ -21,7 +30,8 @@ it("distinguishes queued, stock-covered, skipped, failed and positive discovery"
 });
 
 it("shows provider outcomes without exposing raw provider text", () => {
-  expect(providerOutcomeLabel("PARTIAL")).toBe("Web search returned no usable results");
+  expect(providerOutcomeLabel("PARTIAL")).toBe("Web search incomplete; some results may have been checked");
+  expect(providerOutcomeLabel("EMPTY")).toBe("Web search returned no usable results");
   expect(providerOutcomeLabel("FAILED")).toBe("Web search failed");
   expect(providerOutcomeLabel("authorization: SECRET")).toBeNull();
 });

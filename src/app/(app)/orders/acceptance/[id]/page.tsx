@@ -11,6 +11,7 @@ import {
 import { Badge, Button, Card, CardHeader, DataTable, Notice, PageHeader, Td, Th, inputClass, statusTone } from "@/components/ui";
 import {
   acceptanceReviewById,
+  awaitingCompleteBuyerAcceptance,
   reviewComparison,
   reviewPurchaseOrder,
 } from "@/lib/orders/customerAcceptance";
@@ -40,6 +41,7 @@ export default async function AcceptanceReviewPage({
   );
   const blocking = flags.blocking ? parseJson<Array<{ code: string; message: string }>>(flags.blocking, []) : [];
   const pending = review.status === "PENDING";
+  const waitingForScope=review.status===awaitingCompleteBuyerAcceptance;
   const readable = comparison.isPurchaseOrder && purchaseOrder != null;
 
   return (
@@ -53,7 +55,7 @@ export default async function AcceptanceReviewPage({
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <Badge tone={statusTone(review.status)} dot>
-              {review.status.toLowerCase()}
+              {waitingForScope?"Waiting for complete buyer acceptance":review.status.toLowerCase()}
             </Badge>
             <Link href="/orders" className="text-xs font-medium text-accent hover:underline">
               All sales orders
@@ -61,6 +63,10 @@ export default async function AcceptanceReviewPage({
           </div>
         }
       />
+
+      {waitingForScope ? <Notice tone="info" title="The buyer has not accepted the quote as issued">
+        The original quotation and buyer reply are retained. No order or purchasing approval was created. A later matching buyer purchase order can proceed normally.
+      </Notice> : null}
 
       {flags.error ? (
         <Notice tone="danger" title="Action not completed">

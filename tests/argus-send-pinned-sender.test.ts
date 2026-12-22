@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useExactMockOutboundRecipients } from "./exact-mocked-outbound-fixture";
 
 const mocks = vi.hoisted(() => ({
   resolveSendMailbox: vi.fn(),
@@ -34,16 +35,19 @@ const mailbox = (address: string) => ({
 });
 
 const address = "sales@example.test";
+const buyer = "buyer@example.test";
+const supplier = "supplier@example.test";
 const quote = {
   kind: "CUSTOMER_QUOTE",
   mailboxRole: "SALES",
   from: address,
-  to: "buyer@example.test",
+  to: buyer,
   subject: "Quote",
   text: "Approved quote",
 } as const;
 
 describe("send-time split mailbox identity", () => {
+  useExactMockOutboundRecipients(buyer, supplier);
   beforeEach(() => {
     vi.resetAllMocks();
     vi.stubEnv("NODE_ENV", "development");
@@ -107,6 +111,43 @@ describe("send-time split mailbox identity", () => {
     await expect(deliverThroughTransport(quote)).resolves.toMatchObject({
       outcome: "FAILED_SAFE",
       error: expect.stringMatching(/no email was sent/),
+    });
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [429, "FAILED_SAFE", "Daily Message/Recipient limit exceeded"],
+    [403, "FAILED_SAFE", "SmtpSubmissionPermanent5XXException RefuseQuota"],
+    [503, "UNKNOWN", "Outlook service temporarily unavailable"],
+    [408, "UNKNOWN", "Outlook request timed out"],
+  ] as const)("does not count Outlook %i as sent or fall back to Sales", async (status, outcome, message) => {
+    const procurement = "procurement@example.test";
+    mocks.resolveSendMailbox.mockReset().mockResolvedValue({
+      ...mailbox(procurement), role:"PROCUREMENT", token:"synthetic-procurement-token",
+    });
+    mocks.fetch.mockReset().mockResolvedValueOnce(Response.json({error:{message}},{status}));
+
+    await expect(deliverThroughTransport({
+      kind:"RFQ_INITIAL",mailboxRole:"PROCUREMENT",from:procurement,to:supplier,
+      subject:"Synthetic grouped RFQ",text:"M10 bolt, 12 pcs; M12 nut, 4 pcs. Quote delivered price and lead time.",
+    })).resolves.toMatchObject({outcome,error:message});
+    expect(mocks.resolveSendMailbox.mock.calls).toEqual([["PROCUREMENT"],["PROCUREMENT"]]);
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+    const [url, req] = mocks.fetch.mock.calls[0];
+    expect(url).toBe("https://graph.microsoft.com/v1.0/me/sendMail");
+    expect(req.headers.Authorization).toBe("Bearer synthetic-procurement-token");
+    const mime = Buffer.from(req.body,"base64").toString("utf8");
+    expect(mime).toContain("From: " + procurement);
+    expect(mime).toContain("To: supplier@example.test");
+  });
+
+  it("keeps a generic Graph 429 retryable with bounded backoff, unlike daily quota", async () => {
+    mocks.resolveSendMailbox.mockResolvedValueOnce(mailbox(address));
+    mocks.fetch.mockResolvedValueOnce(Response.json({error:{message:"Microsoft Graph is throttling requests."}},{
+      status:429,headers:{"Retry-After":"45"},
+    }));
+    await expect(deliverThroughTransport(quote)).resolves.toMatchObject({
+      outcome:"FAILED_SAFE",retryAfterMs:45_000,
     });
     expect(mocks.fetch).toHaveBeenCalledTimes(1);
   });

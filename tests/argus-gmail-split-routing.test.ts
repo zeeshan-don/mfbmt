@@ -56,9 +56,11 @@ beforeEach(() => {
     if (!payload) throw new Error("Unexpected synthetic request");
     return Response.json({
       id: payload.id, threadId: "thread-" + payload.id, labelIds: ["INBOX"],
+      internalDate: payload.id === "supplier1" ? String(Date.parse("2025-10-10T02:00:00Z")) : undefined,
       payload: {
         mimeType: "text/plain",
         headers: [
+          { name: "Date", value: "Mon, 21 Dec 2037 02:00:00 GMT" },
           { name: "From", value: payload.from }, { name: "Subject", value: payload.subject },
           { name: "Message-ID", value: "<" + payload.id + "@example.test>" },
           { name: "In-Reply-To", value: "<original-quote@example.test>" },
@@ -78,7 +80,9 @@ it("uses distinct Gmail tokens, routes Sales intake and Procurement replies, and
   expect(m.supplier).toHaveBeenCalledWith(expect.objectContaining({
     mailboxRole: "PROCUREMENT", mailboxAddress: procurement, from: "vendor@example.test",
     inReplyTo: "<original-quote@example.test>", providerThreadId: "thread-supplier1",
+    providerReceivedAt: new Date("2025-10-10T02:00:00Z"),
   }));
+  expect(m.supplier).toHaveBeenCalledWith(expect.objectContaining({ providerThreadId: "thread-wrong1", providerReceivedAt: undefined }));
   expect(m.audit).toHaveBeenCalledWith(expect.objectContaining({ action: "email.wrong_inbox_quarantined" }));
   expect(m.persist).toHaveBeenCalledWith(expect.objectContaining({
     row: expect.objectContaining({ role: "SALES" }), config: expect.objectContaining({ historyId: "100" }),

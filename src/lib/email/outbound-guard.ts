@@ -6,9 +6,8 @@
  * receive mail and an empty allowlist denies everything.
  *
  * The guard is pure so it can be tested without a provider, and it is inert
- * unless switched on. `productionConfigProblems()` refuses to start a production
- * deployment with the guard enabled, so test configuration can never change how
- * a real deployment sends.
+ * unless switched on. Production refuses to start with the guard enabled; only
+ * a verified, isolated Preview configuration can opt into restricted delivery.
  */
 
 export type OutboundMode = "off" | "deny" | "allowlist";
@@ -37,6 +36,11 @@ export function outboundRecipientDecision(
 ): OutboundDecision {
   const parsedMode = parseOutboundMode(mode);
   if (parsedMode === "off") return { allowed: true };
+
+  // Deny is an independent kill switch: retained allowlist entries are inert.
+  if (parsedMode === "deny") {
+    return { allowed: false, reason: "Outbound email is disabled in this test environment." };
+  }
 
   const address = to.trim().toLowerCase();
   if (parsedMode === "invalid") {

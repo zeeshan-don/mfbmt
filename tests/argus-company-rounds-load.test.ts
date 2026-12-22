@@ -79,6 +79,8 @@ it.skipIf(!enabled)("consolidates 100 enquiries / 1,000 lines into 400 groups an
           description: "SS316 Ball Valve " + size + " PN16 Flanged", category: "Valves", material: "SS316",
           size, pressureRating: "PN16", unit: "pcs", quantity,
           reviewStatus: "CONFIRMED", inventoryStatus: "NONE", quantityFromStock: 0, quantityToSource: quantity,
+          // Historical fixture: the completed discovery follows the last item edit. Never use today’s DB time for an earlier simulated round.
+          createdAt:new Date(seededAt.getTime()-1800000),updatedAt:new Date(seededAt.getTime()-1800000),
           sourcingStatus: "NOT_STARTED",
         };
       });
@@ -91,12 +93,17 @@ it.skipIf(!enabled)("consolidates 100 enquiries / 1,000 lines into 400 groups an
             qualified: suppliers.filter(({ start, end }) => item.productIndex >= start && item.productIndex < end)
               .map(({ id, name, email }) => ({
                 supplierId: id, supplierName: name, supplierEmail: email, vendorType: "PROSPECT", score: 0.9,
-                sources: ["TEST_FIXTURE"], evidence: [],
+                sources: ["INTERNAL_CATALOG"], evidence: [],
               })),
           }),
         })),
       });
 
+      await db.sourcingCandidateEvidence.createMany({ data: items.flatMap(item =>
+        suppliers.filter(s => item.productIndex >= s.start && item.productIndex < s.end).map(s => ({
+          organizationId, enquiryId: item.enquiryId, enquiryItemId: item.id, supplierId: s.id, supplierName: s.name,
+          source: "INTERNAL_CATALOG", qualified: true, evidenceJson: JSON.stringify({ capabilityText: item.description }),
+        }))) });
       const roundStarted = performance.now();
       const tick = await runCompanySourcingTick();
       const roundMs = performance.now() - roundStarted;

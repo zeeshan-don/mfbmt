@@ -1,14 +1,29 @@
+import { createHash } from "node:crypto";
+import { currentOrderedPngScope,orderedPngTableId } from "../workflow/orderedPngTable";
+import {boundRodSpec,matchBoundRodListing} from "../sourcing/metricRodEvidence";
+import {anchorCapabilityMismatch} from "../sourcing/anchorCapability";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareValvePressureEvidence, valvePressureNeedsConfirmation } from "../sourcing/valvePressureEvidence";
-import { extractListingSize } from "../sourcing/extract";
+import { hasOfficialOutreachContact, normalizeOutreachEmail, supplierOutreachAddress, verifiedPageKey } from "./outreachShortlist";
+import { exactOfficialObservation, isCurrentWebEvidenceTime, officialObservationEvidenceId } from "./officialEvidenceFreshness";
+import { missingPublicCapability } from "./publicCapability";
+import { extractListingSize, extractSpecsFromText } from "../sourcing/extract";
 import { sizeToMm } from "../catalog/normalize";
 import { isValveDescription } from "../catalog/valveIntake";
+import { readBodyCatalogueIdentity, bodyCatalogueCapabilityMatches, bodyCatalogueSearchQueries } from "../sourcing/bodyCatalogueIdentity";
 import { buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, valveDesignCodes, compareA352GradeEvidence, a333Grade, a333GradeEvidence, a333PipeNominalSizeMatches, a350Grade, a350GradeEvidence, a351CastGrade, a351CastGradeEvidence, gateValveNominalSizeMatches, jsFlangeModifierNeedsConfirmation, flangeNominalSizeEvidence, normalizeA352Grade, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { db } from "../db";
 import { getTenantId } from "../tenant";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { applyInventoryCheck } from "../inventory/check";
+import { buyerSpecificationGap } from "../workflow/buyerSpecificationGap";
+import { isRequestedOptionsCandidate } from "../workflow/sourceBackedOptions";
+import { collectSourceOptionsObservations, optionsDiscoveryAllowed, readSourceOptionForDiscovery } from "./vendorOptionsDiscovery";
+import { findBuyerWordingResearch } from "./buyerWordingResearch";
+import { readOrdinaryNoContact, type OrdinaryNoContact } from "./ordinaryContactExhaustion";
+import { requisitionGasketDiscoveryHeld, requisitionGasketHandoffHold } from "../intake/requisitionGasketHold";
+import { enqueueOptionRecovery,optionRecoveryKey,optionRecoveryToken } from "./optionDiscoveryRecovery";
 import { inventoryCoverage } from "../inventory/coverage";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
 import { matchProduct } from "../inventory/matching";
@@ -184,6 +199,7 @@ export async function offeredSpecMismatch(
   const flangeNominal = offered.size && item.size ? flangeNominalSizeEvidence(item.description, item.size, offered.size, capabilityText) : null;
   if (offered.size && item.size && flangeNominal !== "RANGE" && flangeNominal !== "EXACT" && normalizeSize(offered.size) !== normalizeSize(item.size) &&
     !gateValveNominalSizeMatches(item.description, item.size, offered.size) &&
+    !(/^\d+(?:\.\d+)?\s*mm$/i.test(offered.size) && Number.parseFloat(offered.size)===boundRodSpec(item.description)?.lengthMm && matchBoundRodListing(item.description,item.size,capabilityText)) &&
     !a333PipeNominalSizeMatches(item.description, item.material, item.size, offered.size, item.standard)) {
     return `Offered size ${offered.size} does not match requested ${item.size}.`;
   }
@@ -260,7 +276,7 @@ export type DiscoveredLine = {
   enquiryItemId: string;
   lineNo: number;
   description: string;
-  action: "NONE" | "DISCOVER" | "HARD_CAP" | "CLARIFY";
+  action: "NONE" | "DISCOVER" | "HARD_CAP" | "CLARIFY" | "RESEARCH_ONLY" | "OPTIONS_DISCOVERY";
   reason?: string;
   qualified: QualifiedCandidate[];
   evidenceCount: number;
@@ -313,7 +329,8 @@ function searchCacheCandidates(payloadJson: string): Array<{
 }
 
 async function discoverForLine(input: {
-  enquiry: { id: string; publicRef: string; deliveryLocation: string | null; deliveryDate: Date | null };
+  enquiry: { id: string; publicRef: string; rawText: string; currency: string | null; deliveryLocation: string | null; deliveryDate: Date | null;
+    responseDeadline: Date | null; extractedJson?: string | null };
   item: {
     id: string;
     lineNo: number;
@@ -339,7 +356,11 @@ async function discoverForLine(input: {
     fastenerSpecJson: string | null;
     industrialSpecJson: string | null;
     extractedJson: string | null;
+    sourceRef?: string | null;
+    sourceKey?: string | null;
   };
+  previousNoContact: unknown;
+  toSource: number;
   policy: SourcingPolicyRecord;
   now: Date;
   excludedIdentifiers: Set<string>;
@@ -353,8 +374,9 @@ async function discoverForLine(input: {
     evidenceJson: string;
     createdAt?: Date;
   }>;
-}): Promise<{ qualified: QualifiedCandidate[]; evidence: Array<Record<string, unknown>> }> {
+}): Promise<{ qualified: QualifiedCandidate[]; evidence: Array<Record<string, unknown>>; ordinaryNoContact: OrdinaryNoContact|null }> {
   const { item, now, policy, excludedIdentifiers } = input;
+  const catalogue = readBodyCatalogueIdentity(item, input.enquiry.extractedJson);
   const evidenceOut: Array<Record<string, unknown>> = [];
   const extracted = parseJson<{ secondarySize?: unknown; otherSpecs?: { secondarySize?: unknown } }>(item.extractedJson ?? "{}", {});
   const persistedIndustrial = parseIndustrialSpecJsonSafe(item.industrialSpecJson);
@@ -401,6 +423,11 @@ async function discoverForLine(input: {
     priceOnRequest?: boolean;
     capabilityText?: string;
     listingTitle?: string | null;
+    observedProductPage?: boolean;
+    observedProductAt?: string | null;
+    /** An already persisted row may qualify again but never renew itself. */
+    existingObservation?: boolean;
+    contactProvenance?: Parameters<typeof hasOfficialOutreachContact>[0]["contact"];
     offeredSpec?: { material?: string | null; grade?: string | null; size?: string | null; standard?: string | null };
   }) => {
     const { supplier, source } = args;
@@ -427,6 +454,18 @@ async function discoverForLine(input: {
         });
         return;
       }
+    }
+    const anchorMismatch=anchorCapabilityMismatch(item.description,capabilityText,args.listingTitle);
+    if (anchorMismatch) {
+      evidenceOut.push({supplierId:supplier.id,supplierName:supplier.name,source,qualified:false,reason:anchorMismatch,
+        evidenceJson:{detail:args.detail,sourceUrl:args.sourceUrl??null,reviewLead:true}});
+      return;
+    }
+    if (catalogue && !bodyCatalogueCapabilityMatches(catalogue, capabilityText)) {
+      evidenceOut.push({ supplierId:supplier.id, supplierName:supplier.name, source, qualified:false,
+        reason: "The supplier evidence does not show the exact manufacturer and part number stated by the buyer.",
+        evidenceJson: { detail:args.detail, sourceUrl:args.sourceUrl??null, reviewLead:true } });
+      return;
     }
     const relevance = descriptionMatches(item.description, capabilityText);
     if (relevance < 0.55) {
@@ -463,7 +502,7 @@ async function discoverForLine(input: {
       });
       return;
     }
-    const email = validEmail(supplier.email) ?? validEmail(supplier.contacts.find((contact) => contact.email)?.email);
+    const email = supplierOutreachAddress(supplier.email, supplier.contacts);
     if (!email) {
       evidenceOut.push({
         supplierId: supplier.id,
@@ -473,6 +512,17 @@ async function discoverForLine(input: {
         reason: "No valid email contact is recorded.",
         evidenceJson: { detail: args.detail },
       });
+      return;
+    }
+    const webProofMissing = source === "SEARCH" &&
+      (!args.observedProductPage || !hasOfficialOutreachContact({
+        supplierWebsite:supplier.website, supplierDomain:supplier.domain, email, capabilityUrl:args.sourceUrl, contact:args.contactProvenance,
+      }) || !exactOfficialObservation({ sourceUrl: args.sourceUrl, observedProductAt: args.observedProductAt,
+        capabilityText, email, contact: args.contactProvenance }, sourcingNow()));
+    if (webProofMissing || source === "SEARCH_CACHE" || (source === "MANUAL_EVIDENCE" && supplier.identityStatus !== "VERIFIED")) {
+      evidenceOut.push({ supplierId:supplier.id, supplierName:supplier.name, source, qualified:false,
+        reason: "Catalogue lead; the exact supplier address or product listing needs verification before outreach.",
+        evidenceJson: { detail:args.detail, sourceUrl:args.sourceUrl, reviewLead:true, contactProvenance:args.contactProvenance } });
       return;
     }
     const vendorType: "APPROVED" | "PROSPECT" =
@@ -493,13 +543,13 @@ async function discoverForLine(input: {
         evidence: [{ source, detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest }],
       });
     }
-    evidenceOut.push({
+    if (!args.existingObservation) evidenceOut.push({
       supplierId: supplier.id,
       supplierName: supplier.name,
       source,
       qualified: true,
       reason: null,
-      evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest, vendorType, listingTitle: args.listingTitle?.slice(0, 350), capabilityText: capabilityText.slice(0, 1800), compoundConfirmed: dimensionMatch === "MATCH" },
+      evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, priceOnRequest: args.priceOnRequest, vendorType, listingTitle: args.listingTitle?.slice(0, 350), capabilityText: capabilityText.slice(0, web ? 12000 : 1800), compoundConfirmed: dimensionMatch === "MATCH", observedProductPage: args.observedProductPage, observedProductAt: args.observedProductAt, contactProvenance: args.contactProvenance },
     });
   };
 
@@ -593,115 +643,85 @@ async function discoverForLine(input: {
         });
         continue;
       }
-      const email = validEmail(entry.supplierEmail ?? entry.email ?? null);
-      if (!email) continue;
-      let supplier = await db.supplier.findFirst({
-        where: {
-          OR: [
-            { email: { equals: email, mode: "insensitive" } },
-            { contacts: { some: { email: { equals: email, mode: "insensitive" } } } },
-          ],
-        },
-        select: supplierSelect,
-      });
-      // Cached search results may name a supplier that is not yet registered.
-      // Create a prospect (unverified) record from the cached evidence instead
-      // of discarding it, so discovery can still evaluate the supplier. No
-      // identity, email or capability is invented beyond what the cache states.
-      if (!supplier) {
-        const prospectName = String((entry as Record<string, unknown>).supplierName ?? (entry as Record<string, unknown>).name ?? entry.title ?? "").trim();
-        if (!prospectName) continue;
-        try {
-          const created = await db.supplier.create({
-            data: {
-              organizationId: getTenantId() ?? "__unset__",
-              name: prospectName,
-              email,
-              status: "ACTIVE",
-              identityStatus: "UNVERIFIED",
-              website: typeof entry.sourceUrl === "string" ? entry.sourceUrl : null,
-              discoveredFromUrl: typeof entry.sourceUrl === "string" ? entry.sourceUrl : (cache.sourceUrl ?? null),
-              discoveredAt: now,
-              notes: "Discovered from cached search evidence; unverified.",
-            },
-            select: supplierSelect,
-          });
-          supplier = created as unknown as typeof supplier;
-        } catch {
-          supplier = await db.supplier.findFirst({
-            where: { email: { equals: email, mode: "insensitive" } },
-            select: supplierSelect,
-          });
-          if (!supplier) continue;
-        }
-      }
-      if (!supplier) continue;
-      const directoryOnly = entry.directoryOnly === true || /directory/i.test(entry.kind ?? "");
-      if (directoryOnly && !entry.priceOnRequest) {
+      if (descriptionMatches(item.description, detailText) >= 0.55) {
         evidenceOut.push({
-          supplierId: supplier.id,
-          supplierName: supplier.name,
-          source: "SEARCH_CACHE",
-          qualified: false,
-          reason: "Directory mention alone is not item-specific contactable evidence.",
-          evidenceJson: { detail: entry.title ?? cache.sourceUrl ?? "directory mention", cacheId: cache.id },
+          supplierId:null, supplierName:entry.supplierName ?? entry.title ?? "Cached listing",
+          source:"SEARCH_CACHE",qualified:false,reason:"Cached catalogue lead; recheck the exact product and published address before outreach.",
+          evidenceJson:{ detail:entry.title ?? "cached listing", sourceUrl, reviewLead:true, cacheId:cache.id },
         });
-        continue;
       }
-      await consider({
-        supplier: supplier as unknown as SupplierRow,
-        source: "SEARCH_CACHE",
-        score: 0.75,
-        detail: `Cached search evidence: ${entry.title ?? cache.sourceUrl ?? "listing"}`,
-        sourceUrl,
-        priceOnRequest: entry.priceOnRequest === true,
-        capabilityText: detailText,
-        listingTitle: entry.title,
-      });
     }
   }
 
   // 4. Fresh configured search provider (cold discovery) — gated by real need.
-  // Search only when internal sources and valid cache cannot satisfy the
-  // configured competition threshold, the policy allows broader outreach, the
-  // contact limit is not reached, and recent search evidence is not still valid.
+  // Compare the bounded set of verified suppliers before the separate RFQ cap.
+  // Cached lead hints cannot suppress fresh search; revalidated recent first-party evidence can.
   const freshConfig = parseJson<{
     maxSearchQueries?: number;
     competitionTarget?: number;
-    maxContactsPerLine?: number;
     country?: string | null;
     researchTimeoutMs?: number;
     allowFreshSearch?: boolean;
   }>(policy.escalationJson ?? "{}", {});
   const competitionTarget = Math.max(1, Math.min(10, freshConfig.competitionTarget ?? 2));
-  const maxContactsPerLine = Math.max(1, Math.min(50, freshConfig.maxContactsPerLine ?? 15));
   const maxSearchQueries = Math.max(1, Math.min(5, freshConfig.maxSearchQueries ?? 2));
-  const searchEvidenceTtlMs = 48 * 60 * 60 * 1000;
-  // Provider failure outcomes have no supplierId. They must not block the next
-  // tick from retrying the configured search provider after an outage.
-  const recentSearchEvidence = input.existingEvidence.some(
-    (row) =>
-      row.source === "SEARCH" &&
-      row.supplierId != null &&
-      row.qualified &&
-      (!secondarySize || parseJson<{ compoundConfirmed?: boolean }>(row.evidenceJson, {}).compoundConfirmed === true) &&
-      row.createdAt != null &&
-      now.getTime() - new Date(row.createdAt).getTime() < searchEvidenceTtlMs,
-  );
+  // 4. Existing recorded evidence rows (idempotent re-runs).
+  for (const existing of input.existingEvidence) {
+    if (!existing.supplierId) continue;
+    const saved = parseJson<{ compoundConfirmed?: boolean; capabilityText?: string; sourceUrl?: string; detail?: string; priceOnRequest?: boolean; listingTitle?: string; observedProductPage?: boolean; observedProductAt?: string; contactProvenance?: Parameters<typeof hasOfficialOutreachContact>[0]["contact"] }>(existing.evidenceJson, {});
+    const qualifiedRecentSearch = existing.source === "SEARCH" &&
+      isCurrentWebEvidenceTime(existing.createdAt, now) &&
+      (!secondarySize || saved.compoundConfirmed === true) && Boolean(saved.capabilityText);
+    if (existing.qualified && (existing.source === "MANUAL_EVIDENCE" || qualifiedRecentSearch)) {
+      const supplier = await db.supplier.findUnique({ where: { id: existing.supplierId }, select: supplierSelect });
+      if (supplier) {
+        await consider({
+          supplier: supplier as unknown as SupplierRow,
+          source: existing.source,
+          score: 1,
+          detail: saved.detail ?? "Recorded sourcing evidence.",
+          sourceUrl: saved.sourceUrl,
+          listingTitle: saved.listingTitle,
+          priceOnRequest: saved.priceOnRequest,
+          observedProductPage: saved.observedProductPage,
+          observedProductAt: saved.observedProductAt,
+          existingObservation: true,
+          contactProvenance: saved.contactProvenance,
+          capabilityText: saved.capabilityText ?? `${existing.supplierName} ${existing.evidenceJson}`,
+        });
+      }
+    }
+  }
+
+  // Inventory timestamps and routine attempt counters are not new demand.
+  // The fingerprint changes only with the scoped source, sourcing terms,
+  // policy/exclusions or the quantity actually needing research.
+  const ordinaryScope=createHash("sha256").update(JSON.stringify(["ordinary-no-contact-v1",
+    policy.organizationId,input.enquiry.id,input.enquiry.rawText,input.enquiry.extractedJson,input.enquiry.currency,
+    input.enquiry.deliveryLocation,input.enquiry.deliveryDate,input.enquiry.responseDeadline,
+    item.id,item.sourceKey,item.sourceRef,item.description,item.category,item.brand,primarySize,secondarySize,
+    item.material,item.grade,item.pressureRating,item.schedule,item.standard,item.quantity,item.unit,input.toSource,
+    item.fastenerSpecJson,item.industrialSpecJson,item.extractedJson,item.reviewStatus,
+    policy.version,policy.escalationJson,[...excludedIdentifiers].sort(),
+  ])).digest("hex");
+  let ordinaryNoContact=readOrdinaryNoContact(input.previousNoContact);
+  if(!ordinaryNoContact||ordinaryNoContact.scope!==ordinaryScope||new Date(ordinaryNoContact.checkedAt)>now)ordinaryNoContact=null;
   const { webSearchAdapter } = await import("../sourcing/adapters/web");
   const freshAllowed =
+    !ordinaryNoContact &&
     policy.outreachEnabled === true &&
     policy.pausedAt == null &&
     freshConfig.allowFreshSearch !== false &&
     bySupplier.size < competitionTarget &&
-    bySupplier.size < maxContactsPerLine &&
-    !recentSearchEvidence &&
-    webSearchAdapter.available();
+    ![...bySupplier.values()].some(candidate => candidate.sources.includes("SEARCH")) &&
+    (!catalogue || catalogue.makers.length > 0) && webSearchAdapter.available();
 
   if (freshAllowed) {
     try {
       const country = freshConfig.country ?? "AE";
-      const queries = buildUnattendedSearchQueries({
+      const queries = catalogue
+        ? bodyCatalogueSearchQueries(catalogue, country === "AE" ? "UAE" : country, maxSearchQueries)
+        : buildUnattendedSearchQueries({
         ...item,
         size: primarySize,
         secondarySize,
@@ -731,11 +751,14 @@ async function discoverForLine(input: {
         limits: { webSearchEnabled: true, maxSearchQueries },
       } as any;
       type SearchResult = Awaited<ReturnType<typeof webSearchAdapter.search>>;
+      let completeFreshChecks=true, checkedProductWithoutContact=false, contactNeedsRecheck=false;
       async function qualifySearchResult(result: SearchResult) {
+        completeFreshChecks &&= result.status==="OK" && !result.budgetStopped &&
+          result.queries.length>0 && result.queries.every(q=>q.status==="OK");
 
         if ((result.status === "OK" || result.status === "PARTIAL") && result.candidates.length > 0) {
           for (const candidate of result.candidates) {
-            if (bySupplier.size >= maxContactsPerLine) break;
+
             const evidence = (candidate.evidence ?? {}) as Record<string, unknown>;
             const rawSpecs = (evidence.specifications ?? {}) as Record<string, unknown>;
             const offeredSpec = {
@@ -754,7 +777,19 @@ async function discoverForLine(input: {
             })();
             const snippet = candidate.snippet ?? (evidence.snippet as string | undefined) ?? "";
             const displayName = String(candidate.supplierName ?? candidate.title ?? "search listing").trim();
-            const capability = [candidate.title, snippet].filter(Boolean).join(" ");
+            const webLead = [candidate.title, snippet].filter(Boolean).join(" ");
+            const listing = evidence.firstPartyListing as { sourceUrl?: unknown; text?: unknown; observedAt?: unknown } | undefined;
+            const observedProductAt = typeof listing?.observedAt === "string" ? listing.observedAt : null;
+            const listingKey = verifiedPageKey(listing?.sourceUrl);
+            const observedProductPage = Boolean(listingKey && listingKey === verifiedPageKey(sourceUrl) && typeof listing?.text === "string" && listing.text.trim());
+            const capability = observedProductPage ? String(listing?.text).slice(0,12000) : webLead;
+            if (observedProductPage) {
+              const observed = extractSpecsFromText(capability);
+              offeredSpec.material = observed.material ?? null;
+              offeredSpec.grade = observed.grade ?? null;
+              offeredSpec.size = observed.size ?? null;
+              offeredSpec.standard = observed.standard ?? null;
+            }
             const purpose = supplierSourcePurpose(sourceUrl, capability);
             if (purpose !== "OTHER") {
               evidenceOut.push({
@@ -773,18 +808,16 @@ async function discoverForLine(input: {
               (namedCompound && familyMatch === "MATCH" && Boolean(gradeText) && (" " + capabilityText + " ").includes(" " + gradeText + " "));
             const contactRecord = (evidence.publicContacts ?? evidence.contacts) as Record<string, unknown> | undefined;
             const contacts = normalizePublicContacts(contactRecord ?? null);
-            const evidenceEmail = typeof evidence.email === "string" ? evidence.email : null;
             const rawContactCheck = contactRecord?.contactCheckStatus;
             const contactCheckStatus = rawContactCheck === "CHECKED" || rawContactCheck === "INCOMPLETE" || rawContactCheck === "NOT_CHECKED"
               ? rawContactCheck : null;
-            const contactEmail = preferredContactEmail(contacts) ?? (contactCheckStatus === null ? validEmail(evidenceEmail) : null);
+
             const safeOfficialContactUrl = (link: unknown) => {
               if (typeof link !== "string") return null;
               try {
                 const a = new URL(sourceUrl ?? ""), b = new URL(link);
                 if (!["https:", "http:"].includes(b.protocol) || b.username || b.password ||
                   a.hostname.replace(/^www\./i, "") !== b.hostname.replace(/^www\./i, "")) return null;
-                b.search = "";
                 b.hash = "";
                 return b.toString();
               } catch { return null; }
@@ -798,10 +831,13 @@ async function discoverForLine(input: {
             const verifiedPublicEmail = preferredContactEmail(contacts);
             const publishedEmailSources = emailSources && typeof emailSources === "object" && !Array.isArray(emailSources)
               ? emailSources as Record<string, unknown> : {};
-            const officialContactUrl = [verifiedPublicEmail, ...publishedUnverified]
-              .filter((address): address is string => Boolean(address))
-              .map((email) => safeOfficialContactUrl(publishedEmailSources[email]))
-              .find(Boolean) ?? contactLinks[0] ?? null;
+            const officialContactUrl = verifiedPublicEmail ? safeOfficialContactUrl(publishedEmailSources[verifiedPublicEmail]) : null;
+            const receivedPages = Array.isArray(evidence.contactProvenance) ? evidence.contactProvenance : [];
+            const contactEmail = verifiedPublicEmail && officialContactUrl && hasOfficialOutreachContact({
+              supplierWebsite:sourceUrl, supplierDomain:null, email:verifiedPublicEmail, capabilityUrl:sourceUrl,
+              contact:{hasPublicEmail:true,contactCheckStatus,verificationStatus:"VERIFIED_PUBLIC_EMAIL",
+                officialContactUrl,verifiedEmail:verifiedPublicEmail,pages:receivedPages},
+            }) ? verifiedPublicEmail : null;
             const contactClassification = classifyContactMethod({
               contacts,
               priceOnRequest: evidence.priceOnRequest === true || candidate.priceText == null,
@@ -821,7 +857,8 @@ async function discoverForLine(input: {
               retrievedAt: contacts.retrievedAt ?? now.toISOString(),
               verificationStatus: contactEmail ? "VERIFIED_PUBLIC_EMAIL" : contactStatus,
               provenance: contacts.provenance,
-              pages: (evidence.contactProvenance as unknown[]) ?? [],
+              pages: receivedPages,
+              verifiedEmail: contactEmail,
               siteStatus: contactRecord?.siteStatus ?? null,
               contactCheckStatus,
               hasPublishedEmail,
@@ -830,14 +867,18 @@ async function discoverForLine(input: {
               hasPublicPhone: contacts.phones.length > 0,
               officialContactUrl,
             };
-            const mismatch = valveListingConflict(item, { title: candidate.title, url: sourceUrl }) ??
+            const mismatch = anchorCapabilityMismatch(item.description,observedProductPage ? capability : "",candidate.title) ??
+              (catalogue && (!observedProductPage || !bodyCatalogueCapabilityMatches(catalogue, capability))
+              ? "Catalogue lead; verify the exact manufacturer and part number on the official product page first." : null) ??
+              valveListingConflict(item, { title: candidate.title, url: sourceUrl }) ??
               conflictingFlangeEvidence(item.description, capability) ??
               (familyMatch === "MISMATCH" ? "Offered fitting type conflicts with the request." :
                 dimensionMatch === "MISMATCH" ? "Offered run and branch size do not match the request." : null) ??
               await offeredSpecMismatch(item, { ...offeredSpec, ...(secondarySize ? { size: null } : {}) }, capability) ??
               (valvePressureNeedsConfirmation({ requestedDescription: item.description, requestedPressure: item.pressureRating, offeredEvidence: capability }) ?
                 "Catalogue lead; the requested valve pressure class needs exact confirmation before outreach." : null) ??
-              ((dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") ? "Catalogue lead; run and branch sizes need confirmation before outreach." : null);
+              ((dimensionMatch === "UNCONFIRMED" || familyMatch === "UNCONFIRMED") ? "Catalogue lead; run and branch sizes need confirmation before outreach." : null) ??
+              (observedProductPage ? missingPublicCapability({ ...item, size:dimensionMatch === "MATCH" ? null : primarySize }, offeredSpec, capability) : "Catalogue lead; the original supplier product page was not verified.");
             if (mismatch) {
               evidenceOut.push({
                 supplierId: null,
@@ -856,9 +897,25 @@ async function discoverForLine(input: {
               });
               continue;
             }
-            const email = validEmail(contactEmail);
-            if (!email) {
+            const proposedEmail = validEmail(contactEmail);
+            const observation = exactOfficialObservation({
+              sourceUrl, observedProductAt, capabilityText: capability, email: proposedEmail, contact: contactProvenance,
+            }, sourcingNow());
+            const email = observation?.email;
+            if (!email || !observation) {
+              if(observedProductPage&&publicCatalogueUrl&&credibleLead){
+                // A currently published or contradictory address is a live
+                // evidence conflict, not a finished search for an absent contact.
+                const pageReportsAddress=receivedPages.some(page=>page?.status==="PUBLIC_PAGE" &&
+                  Array.isArray(page.emails) && page.emails.some((address:unknown)=>typeof address==="string"&&validEmail(address)));
+                const contactChecked=contactCheckStatus==="CHECKED"&&contactProvenance.siteStatus!=="BLOCKED" &&
+                  contactProvenance.siteStatus!=="INACCESSIBLE"&&contactProvenance.siteStatus!=="ROBOTS" &&
+                  observedProductAt&&isCurrentWebEvidenceTime(new Date(observedProductAt),sourcingNow());
+                if(contactChecked&&!hasPublishedEmail&&!pageReportsAddress)checkedProductWithoutContact=true;
+                else contactNeedsRecheck=true;
+              }
               const reason =
+                proposedEmail ? "Catalogue lead; current product and address observations need verification before outreach." :
                 hasPublishedEmail ? "Published business email needs verification before sending." :
                 contactCheckStatus === "NOT_CHECKED" ? "Business email not checked for this catalogue lead." :
                 contactCheckStatus === "INCOMPLETE" ? "Business email check was incomplete." :
@@ -939,8 +996,8 @@ async function discoverForLine(input: {
                   email,
                   phone: contacts.phones[0] ?? null,
                   whatsapp: contacts.phones[0] ?? null,
-                  sourceUrl: sourceUrl ?? contacts.sourceUrl ?? null,
-                  retrievedAt: contacts.retrievedAt ? new Date(contacts.retrievedAt) : now,
+                  sourceUrl: officialContactUrl,
+                  retrievedAt: observation.checkedAt,
                   isPrimary: true,
                 },
               }).catch(() => undefined);
@@ -952,7 +1009,10 @@ async function discoverForLine(input: {
               detail: `Fresh search result: ${candidate.supplierName ?? "listing"}`,
               sourceUrl,
               priceOnRequest: true,
-              capabilityText: `${candidate.supplierName ?? ""} ${candidate.title ?? ""} ${snippet}`,
+              capabilityText: capability,
+              observedProductPage,
+              observedProductAt,
+              contactProvenance,
               listingTitle: candidate.title,
               offeredSpec,
             });
@@ -998,7 +1058,7 @@ async function discoverForLine(input: {
       const baseline = await webSearchAdapter.search(baselineQueries, context);
       const evidenceStart = evidenceOut.length;
       await qualifySearchResult(baseline);
-      if (reserveLast && bySupplier.size < Math.min(competitionTarget, maxContactsPerLine) &&
+      if (reserveLast && bySupplier.size < competitionTarget &&
           !baseline.budgetStopped && (baseline.status === "OK" || baseline.status === "PARTIAL")) {
         const reason = classifyGovernorNeed(baseline.candidates.length, evidenceOut.slice(evidenceStart));
         let plan: GovernorPlan | null = reason ? await planGovernorRecovery({ item: { ...item, size: primarySize, secondarySize }, country, reason, enquiryId: input.enquiry.id, runBudget: input.governorBudget }) : null;
@@ -1024,6 +1084,12 @@ async function discoverForLine(input: {
           if (plan && reason) evidenceOut.push(governorEvidence(plan, reason, outcome));
         }
       }
+      // Do not freeze provider failures, throttles, incomplete checks or a
+      // directory/spec-only guess. A completed current catalogue/contact pass
+      // with zero eligible recipients is a quiet recorded disposition.
+      if(completeFreshChecks&&checkedProductWithoutContact&&!contactNeedsRecheck&&bySupplier.size===0){
+        ordinaryNoContact={version:1,scope:ordinaryScope,checkedAt:now.toISOString()};
+      }
     } catch (error) {
       // Record the failure but don't block discovery
       evidenceOut.push({
@@ -1041,30 +1107,6 @@ async function discoverForLine(input: {
         actorLabel: "sourcing-discovery",
         meta: { status: "FAILED", error: error instanceof Error ? error.message.slice(0, 200) : "unknown" },
       }).catch(() => undefined);
-    }
-  }
-
-  // 4. Existing recorded evidence rows (idempotent re-runs).
-  for (const existing of input.existingEvidence) {
-    if (!existing.supplierId) continue;
-    const saved = parseJson<{ compoundConfirmed?: boolean; capabilityText?: string; sourceUrl?: string; detail?: string; priceOnRequest?: boolean; listingTitle?: string }>(existing.evidenceJson, {});
-    const qualifiedRecentSearch = existing.source === "SEARCH" &&
-      existing.createdAt != null && now.getTime() - new Date(existing.createdAt).getTime() < searchEvidenceTtlMs &&
-      (!secondarySize || saved.compoundConfirmed === true) && Boolean(saved.capabilityText);
-    if (existing.qualified && (existing.source === "MANUAL_EVIDENCE" || qualifiedRecentSearch)) {
-      const supplier = await db.supplier.findUnique({ where: { id: existing.supplierId }, select: supplierSelect });
-      if (supplier) {
-        await consider({
-          supplier: supplier as unknown as SupplierRow,
-          source: existing.source,
-          score: 1,
-          detail: saved.detail ?? "Recorded sourcing evidence.",
-          sourceUrl: saved.sourceUrl,
-          listingTitle: saved.listingTitle,
-          priceOnRequest: saved.priceOnRequest,
-          capabilityText: saved.capabilityText ?? `${existing.supplierName} ${existing.evidenceJson}`,
-        });
-      }
     }
   }
 
@@ -1112,7 +1154,7 @@ async function discoverForLine(input: {
     },
   }).catch(() => undefined);
   void policy;
-  return { qualified, evidence: evidenceOut };
+  return { qualified, evidence: evidenceOut, ordinaryNoContact: qualified.length?null:ordinaryNoContact };
 }
 
 export async function discoverEnquiryLines(enquiryId: string, options: { maxItemsOverride?: number; lineIds?: readonly string[] } = {}): Promise<{
@@ -1177,19 +1219,60 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
 
   const results: DiscoveredLine[] = [];
   const governorBudget = createGovernorRunBudget();
+  const rasterFor=(row:{extractedJson:string|null})=>parseJson<{procurementEvidence?:{tableId?:string;raster?:{sha256:string;cells?:[string,string,string,string]};rowNumber:number;sourceDocumentId:string}}>(row.extractedJson,{})?.procurementEvidence;
+  const orderedRaster=withinCap.some(row=>rasterFor(row)?.tableId===orderedPngTableId) ? await currentOrderedPngScope(enquiry).catch(()=>null) : null;
   for (const rawItem of withinCap) {
     let item = rawItem;
     const unit = procurementUnit(item.unit);
     const readinessMissing = parseJson<string[]>(item.missingFields, []);
-    const needsClarification =
+    const visualReview = parseJson<{ rowReview?: { flags?: string[]; reviewed?: boolean } }>(item.extractedJson, {}).rowReview;
+    const visualHold = visualReview?.flags?.includes("governor_visual_source_needs_review") &&
+      !(item.reviewStatus === "CONFIRMED" && item.specConfirmedAt && visualReview.reviewed);
+    const buyerGap = buyerSpecificationGap(item);
+    const gasketHold = requisitionGasketDiscoveryHeld(item);
+    const raster=rasterFor(item);
+    const cells=raster?.raster?.cells;
+    const rasterHold=raster?.tableId===orderedPngTableId && (!orderedRaster || raster.raster?.sha256!==orderedRaster.sha256 ||
+      raster.sourceDocumentId!==orderedRaster.attachmentId || !Number.isInteger(raster.rowNumber) || raster.rowNumber<1 || raster.rowNumber>orderedRaster.count ||
+      !cells || cells[0]!==String(raster.rowNumber) || cells[1]!==item.description ||
+      !/^[0-9,]+$/.test(cells[2]) || Number(cells[2].replace(/,/g,""))!==Number(item.quantity) || procurementUnit(cells[3])!==unit);
+    if(rasterHold){
+      const reason="The retained original no longer matches this ordered image table. No sourcing was attempted.";
+      await db.sourcingDiscoveryLine.update({where:{enquiryId_enquiryItemId:{enquiryId,enquiryItemId:item.id}},
+        data:{status:"SKIPPED",resultJson:stringifyJson({action:"NONE",reason}),completedAt:now}});
+      results.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,action:"NONE",reason,qualified:[],evidenceCount:0});
+      continue;
+    }
+    const unsafeSource = Boolean(buyerGap) || visualHold || gasketHold ||
       item.reviewStatus === "REJECTED" ||
       !unit ||
       item.quantity == null ||
       item.quantity <= 0 ||
-      item.reviewStatus === "NEEDS_CLARIFICATION" ||
-      readinessMissing.some((field) => /^(?:product identity|product type|quantity|unit)$/i.test(field));
+      readinessMissing.some((field) => /^(?:quantity|unit)$/i.test(field));
+    const identityGap=readinessMissing.some(field=>/^(?:product identity|product type)$/i.test(field));
+    const optionScope={organizationId:enquiry.organizationId,enquiryId,lineId:item.id,policy:normalizedPolicy,excluded:excludedIdentifiers,now};
+    const optionSource=!unsafeSource && optionsDiscoveryAllowed(normalizedPolicy) && isRequestedOptionsCandidate(item)
+      ? await readSourceOptionForDiscovery(db,optionScope) : null;
+    const needsClarification=unsafeSource || (identityGap || item.reviewStatus==="NEEDS_CLARIFICATION") && !optionSource;
+    if (buyerGap?.kind==="shellac-container" && !visualHold && !gasketHold && item.reviewStatus!=="REJECTED") {
+      const research=await findBuyerWordingResearch(enquiry,item,excludedIdentifiers,now);
+      if (research) {
+        const reason=research.leads.length
+          ? "Workspace supplier leads use the buyer’s wording. Variant, stock and exact offer remain unverified; no RFQ is queued."
+          : "No matching workspace supplier leads for the original wording. Exact match and supplier outreach remain unverified.";
+        await db.sourcingDiscoveryLine.update({
+          where:{enquiryId_enquiryItemId:{enquiryId,enquiryItemId:item.id}},
+          data:{status:"SKIPPED",resultJson:stringifyJson({action:"RESEARCH_ONLY",reason,research,qualified:[]}),completedAt:now},
+        });
+        results.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,action:"RESEARCH_ONLY",reason,
+          qualified:[],evidenceCount:research.leads.length});
+        continue;
+      }
+    }
     if (needsClarification) {
-      const reason = `Line requires clarification before outreach: ${
+      const reason = gasketHold ? requisitionGasketHandoffHold
+        : buyerGap ? "Wait for buyer clarification on the item or order basis. Do not source this row yet."
+        : visualHold ? "Verify the AI-read product against the original image before sourcing." : `Line requires clarification before outreach: ${
         readinessMissing.length > 0 ? readinessMissing.join(", ") : "quantity or unit is missing"
       }.`;
       await db.sourcingDiscoveryLine.update({
@@ -1233,6 +1316,48 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
     const effectiveItem = checkedAtFresh
       ? item
       : { ...item, stockIsStale: true, matchedProductId: null, quantityFromStock: 0, inventoryStatus: "UNCHECKED" };
+    if (optionSource) {
+      let optionObservations=0;
+      let shortlist:Awaited<ReturnType<typeof collectSourceOptionsObservations>>["shortlist"]=[];
+      let providerOutcome="PROVIDER_FAILED";let researchScope:string|undefined;
+      let providerUsage:Awaited<ReturnType<typeof collectSourceOptionsObservations>>["providerUsage"];
+      let recoveryProviderUsage:typeof providerUsage;
+      let previousLookupHeld=false;
+      let optionStock:Awaited<ReturnType<typeof collectSourceOptionsObservations>>["stock"];
+      try {
+        const research=await collectSourceOptionsObservations({...optionScope,source:optionSource,inventory:effectiveItem,now:sourcingNow()});
+        optionObservations=research.eligible;shortlist=research.shortlist;providerOutcome=research.providerOutcome;optionStock=research.stock;researchScope=research.researchScope;
+        providerUsage=research.providerUsage;recoveryProviderUsage=research.recoveryProviderUsage;previousLookupHeld=research.previousLookupHeld===true;
+      } catch {
+        await writeAudit({action:"sourcing.options_discovery_failed",entityType:"EnquiryItem",entityId:item.id,
+          actorLabel:"sourcing-discovery",meta:{mode:"options_only"}}).catch(()=>undefined);
+      }
+      if(providerOutcome==="COVERED"&&optionStock?.inventoryStatus==="AVAILABLE"){
+        const reason="Current warehouse stock covers this buyer's configured SKU for nonbinding sourcing; no supplier research or order was started.";
+        await db.sourcingDiscoveryLine.update({where:{enquiryId_enquiryItemId:{enquiryId,enquiryItemId:item.id}},data:{status:"DONE",resultJson:stringifyJson({action:"NONE",reason,scope:"OPTIONS_ONLY",inventoryStatus:"AVAILABLE",stockQty:optionStock.quantityFromStock,toSource:0}),completedAt:now}});
+        results.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,action:"NONE",reason,qualified:[],evidenceCount:0});continue;
+      }
+      const reason=optionObservations ? "First-party supplier capability and contact collected for options only; stock and exact matches are unconfirmed."
+        : shortlist.some(lead=>lead.researchDomain) ? "New supplier websites were found; these are research leads, not approved recipients. No RFQ is queued."
+        : shortlist.length ? "Workspace supplier history is available; current capability and contact still need verification. No RFQ is queued."
+        : "No current first-party supplier option was verified. Stock and product match remain unconfirmed.";
+      if(previousLookupHeld){
+        results.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,action:"OPTIONS_DISCOVERY",reason,qualified:[],evidenceCount:0});
+        continue;
+      }
+      const outcome={action:"OPTIONS_DISCOVERY",reason,qualified:[],optionObservations,shortlist,providerOutcome,researchScope,providerUsage,recoveryProviderUsage,inventoryStatus:optionStock?.inventoryStatus??"UNCHECKED",stockQty:optionStock?.matchedProductId?optionStock.quantityFromStock:null,toSource:optionStock?.matchedProductId?optionStock.quantityToSource:null};
+      const key={enquiryId_enquiryItemId:{enquiryId,enquiryItemId:item.id}};
+      const token=optionRecoveryToken(enquiry.organizationId,enquiryId,optionSource.brief,normalizedPolicy,providerOutcome);
+      if(token)await db.$transaction(async tx=>{
+        const job=await enqueueOptionRecovery(tx,enquiry.organizationId,token,now);
+        const current=job.created?null:await tx.backgroundJob.findFirst({where:{id:job.id,organizationId:enquiry.organizationId},select:{status:true}});
+        const scheduled=job.created||["PENDING","QUEUED","PROCESSING","RETRYING"].includes(current?.status??"");
+        await tx.sourcingDiscoveryLine.update({where:key,data:{status:"SKIPPED",resultJson:stringifyJson({...outcome,retryKey:optionRecoveryKey(enquiry.organizationId,token),retryDisposition:scheduled?"SCHEDULED":"RETRY_EXHAUSTED"}),completedAt:now}});
+      });else await db.sourcingDiscoveryLine.update({where:key,data:{status:"SKIPPED",resultJson:stringifyJson(outcome),completedAt:now}});
+      results.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,action:"OPTIONS_DISCOVERY",reason,
+        qualified:[],evidenceCount:optionObservations});
+      continue;
+    }
     const [current] = await currentInventoryCoverage([effectiveItem]);
     const coverage = inventoryCoverage(current);
     const toSource = coverage.toSource;
@@ -1262,16 +1387,23 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       continue;
     }
 
-    const existingEvidence = await db.sourcingCandidateEvidence.findMany({
-      where: { enquiryId, enquiryItemId: item.id },
-      select: { supplierId: true, supplierName: true, source: true, qualified: true, reason: true, evidenceJson: true, createdAt: true },
-    });
+    const [existingEvidence,priorDiscovery] = await Promise.all([
+      db.sourcingCandidateEvidence.findMany({
+        where: { enquiryId, enquiryItemId: item.id },
+        select: { supplierId: true, supplierName: true, source: true, qualified: true, reason: true, evidenceJson: true, createdAt: true },
+      }),
+      db.sourcingDiscoveryLine.findFirst({where:{organizationId:enquiry.organizationId,enquiryId,enquiryItemId:item.id},select:{resultJson:true}}),
+    ]);
     const discovered = await discoverForLine({
       enquiry: {
         id: enquiry.id,
         publicRef: enquiry.publicRef,
+        rawText: enquiry.rawText,
+        currency: enquiry.currency,
         deliveryLocation: enquiry.deliveryLocation,
         deliveryDate: enquiry.deliveryDate,
+        responseDeadline: enquiry.responseDeadline,
+        extractedJson: enquiry.extractedJson,
       },
       item: {
         ...effectiveItem,
@@ -1289,6 +1421,8 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
         fastenerSpecJson: item.fastenerSpecJson,
         industrialSpecJson: item.industrialSpecJson,
       },
+      previousNoContact:parseJson<{ordinaryNoContact?:unknown}|null>(priorDiscovery?.resultJson,null)?.ordinaryNoContact,
+      toSource,
       policy: normalizedPolicy,
       now,
       excludedIdentifiers,
@@ -1300,35 +1434,51 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
     // but avoid unbounded duplicates on replay by keying on supplier+source+detail).
     const evidenceKey = (id: unknown, source: unknown, qualified: unknown, reason: unknown, json: string) => {
       const proof = parseJson<{ sourceUrl?: string; status?: string; detail?: string; error?: string; reviewLead?: boolean;
-        contactProvenance?: { contactCheckStatus?: string; hasPublishedEmail?: boolean; hasPublicEmail?: boolean; hasContactForm?: boolean; hasPublicPhone?: boolean; officialContactUrl?: string | null } }>(json, {});
+        contactProvenance?: { contactCheckStatus?: string; hasPublishedEmail?: boolean; hasPublicEmail?: boolean; hasContactForm?: boolean; hasPublicPhone?: boolean; verifiedEmail?: string | null; officialContactUrl?: string | null } }>(json, {});
       const contact = proof.contactProvenance;
       return JSON.stringify([id, source, qualified === true, proof.reviewLead === true, proof.sourceUrl ?? null, proof.status ?? reason ?? null, proof.detail ?? proof.error?.slice(0, 120) ?? null,
-        contact?.contactCheckStatus ?? null, contact?.hasPublishedEmail === true, contact?.hasPublicEmail === true, contact?.hasContactForm === true, contact?.hasPublicPhone === true, contact?.officialContactUrl ?? null]);
+        contact?.contactCheckStatus ?? null, contact?.hasPublishedEmail === true, contact?.hasPublicEmail === true, contact?.hasContactForm === true, contact?.hasPublicPhone === true,
+        normalizeOutreachEmail(contact?.verifiedEmail), verifiedPageKey(contact?.officialContactUrl)]);
     };
     const existingKeys = new Set(
       existingEvidence.map((row) => evidenceKey(row.supplierId ?? row.supplierName, row.source, row.qualified, row.reason, row.evidenceJson)),
     );
     for (const row of discovered.evidence) {
-      const key = evidenceKey(row.supplierId ?? row.supplierName ?? "", row.source, row.qualified, row.reason, JSON.stringify(row.evidenceJson ?? {}));
+      const data = {
+        enquiryId,
+        enquiryItemId: item.id,
+        supplierId: (row.supplierId as string | null) ?? null,
+        supplierName: String(row.supplierName ?? ""),
+        source: String(row.source ?? "UNKNOWN"),
+        qualified: row.qualified === true,
+        reason: (row.reason as string | null) ?? null,
+        score: Number(row.score ?? (row.qualified ? 0.8 : 0)),
+        evidenceJson: stringifyJson(row.evidenceJson ?? {}),
+      };
+      if (data.source === "SEARCH" && data.qualified) {
+        const proof = parseJson<{ sourceUrl?: string; capabilityText?: string; observedProductAt?: string;
+          observedProductPage?: boolean; contactProvenance?: Parameters<typeof hasOfficialOutreachContact>[0]["contact"] }>(data.evidenceJson, {});
+        const observation = data.supplierId && proof.observedProductPage === true && exactOfficialObservation({
+          sourceUrl: proof.sourceUrl, observedProductAt: proof.observedProductAt, capabilityText: proof.capabilityText,
+          email: proof.contactProvenance?.verifiedEmail, contact: proof.contactProvenance,
+        }, sourcingNow());
+        if (!observation || !data.supplierId) continue;
+        const id = officialObservationEvidenceId({ enquiryId, enquiryItemId: item.id, supplierId: data.supplierId, observation });
+        // Sourcing readers expire web rows by createdAt. Record the original
+        // verified observation time, not the time a cached result is replayed.
+        await db.sourcingCandidateEvidence.createMany({ data: [{ ...data, id, createdAt: observation.checkedAt }],
+          skipDuplicates: true });
+        continue;
+      }
+      const key = evidenceKey(data.supplierId ?? data.supplierName, data.source, data.qualified, data.reason, data.evidenceJson);
       if (existingKeys.has(key)) continue;
       existingKeys.add(key);
-      await db.sourcingCandidateEvidence.create({
-        data: {
-          enquiryId,
-          enquiryItemId: item.id,
-          supplierId: (row.supplierId as string | null) ?? null,
-          supplierName: String(row.supplierName ?? ""),
-          source: String(row.source ?? "UNKNOWN"),
-          qualified: row.qualified === true,
-          reason: (row.reason as string | null) ?? null,
-          score: Number(row.score ?? (row.qualified ? 0.8 : 0)),
-          evidenceJson: stringifyJson(row.evidenceJson ?? {}),
-        },
-      });
+      await db.sourcingCandidateEvidence.create({ data });
     }
 
     const resultPayload = {
       action: "DISCOVER",
+      ordinaryNoContact:discovered.ordinaryNoContact,
       toSource,
       stockQty: coverage.fromStock,
       inventoryStatus: coverage.status,

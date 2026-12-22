@@ -1,4 +1,5 @@
 import { db } from "../db";
+import type {Prisma} from "@prisma/client";
 import { writeAudit } from "../audit";
 import { stringifyJson } from "../json";
 import { nextNumber } from "../workflow/sequences";
@@ -588,6 +589,8 @@ export async function createSalesOrderFromAcceptance(
     actorLabel: string;
     resolution?: AcceptanceResolution | null;
     idempotencyKey?: string | null;
+    /** Internal, server-only exact native email acceptance recheck under the order transaction. */
+    verifyNativeEmailBeforeInsert?:(tx:Prisma.TransactionClient)=>Promise<boolean>;
   },
 ): Promise<SalesOrderCreationResult> {
   const quotation = await loadQuotationSnapshot(input.quotationId);
@@ -697,6 +700,7 @@ export async function createSalesOrderFromAcceptance(
   try {
     orderNumber = await nextNumber("SO");
     const created = await db.$transaction(async (tx) => {
+      if(input.verifyNativeEmailBeforeInsert&&(input.source!=="EMAIL_ACCEPTANCE"||!await input.verifyNativeEmailBeforeInsert(tx)))throw Error("The issued quotation or its verified buyer reply changed before the order was recorded.");
       const order = await tx.salesOrder.create({
         data: {
           orderNumber,
@@ -805,7 +809,7 @@ export async function createSalesOrderFromAcceptance(
         meta: { quotationId: quotation.id, quotationVersion: quotation.version, source, currency },
       });
       return order;
-    });
+    },input.verifyNativeEmailBeforeInsert?{timeout:30000}:undefined);
 
     await writeAudit({
       actorId: input.userId,

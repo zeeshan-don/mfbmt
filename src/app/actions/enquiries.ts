@@ -7,7 +7,7 @@ import { authorize, authorizeOwner } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
 import { queueSupplierSearch } from "@/lib/workflow/queueSupplierSearch";
 import { activeProcurementLines } from "@/lib/workflow/procurementReadiness";
-import { updateEnquiryItemValues, parseQuantityInput } from "@/lib/workflow/itemEdit";
+import { updateEnquiryItemValues, updateManualItemFields, parseQuantityInput } from "@/lib/workflow/itemEdit";
 import { applyInventoryCheck } from "@/lib/inventory/check";
 import { extractEnquiryById } from "@/lib/workflow/enquiry";
 import { createQuotationDraft } from "@/lib/workflow/quotations";
@@ -200,7 +200,7 @@ export async function confirmFastenerAction(formData: FormData) {
   const missing = readiness.quoteMissing.map((field) => field.label);
   const confirmedAt = new Date();
 
-  await db.enquiryItem.update({
+  await updateManualItemFields({
     where: { id: item.id },
     data: {
       description: str(formData.get("description")) ?? item.description,
@@ -308,7 +308,7 @@ export async function acceptSuggestionsAction(formData: FormData) {
     });
     const readiness = evaluateFastenerReadiness(next);
 
-    await db.enquiryItem.update({
+    await updateManualItemFields({
       where: { id: item.id },
       data: {
         material: next.material ?? null,
@@ -449,7 +449,7 @@ export async function bulkApplyAction(formData: FormData) {
       source: "OWNER",
     });
 
-    await db.enquiryItem.update({
+    await updateManualItemFields({
       where: { id: item.id },
       data: {
         fastenerSpecJson: stringifyJson(next),
@@ -590,7 +590,7 @@ export async function applyProfileAction(formData: FormData) {
       source: "OWNER",
     });
 
-    await db.enquiryItem.update({
+    await updateManualItemFields({
       where: { id: item.id },
       data: {
         fastenerSpecJson: stringifyJson(next),
@@ -811,7 +811,7 @@ export async function saveFieldUpdatesAction(formData: FormData) {
       source: "OWNER",
     });
 
-    await db.enquiryItem.update({
+    await updateManualItemFields({
       where: { id: item.id },
       data: {
         fastenerSpecJson: stringifyJson(next),
@@ -913,6 +913,24 @@ export async function cancelSourcingAction(formData: FormData) {
   }
   revalidateOrgPath(user.organizationId, `/enquiries/${targetEnquiryId}`);
   redirect(`/enquiries/${targetEnquiryId}?tab=supplier-quotes&sourcing=cancelled`);
+}
+
+/** Intentionally separate from Retry. Synchronous: no job and no follow-up. */
+export async function exactBodyReplayAction(formData: FormData) {
+  const owner = await authorizeOwner();
+  if (!owner) redirect("/login");
+  const enquiryId = String(formData.get("enquiryId") ?? "");
+  const snapshot = String(formData.get("snapshot") ?? "");
+  if (!/^[a-zA-Z0-9_-]{1,100}$/.test(enquiryId)) redirect("/enquiries");
+  const link = `/enquiries/${enquiryId}?tab=products`;
+  if (formData.get("confirmExactReplay") !== "yes") redirect(link + "&extraction=exact-blocked");
+  try {
+    await extractEnquiryById(enquiryId, { exactOwnerReplay: { ownerId: owner.id, snapshot } });
+  } catch {
+    redirect(link + "&extraction=exact-blocked");
+  }
+  // No realtime publisher, notification, worker or mailbox operation.
+  redirect(link + "&extraction=exact-completed");
 }
 
 export async function retryExtractionAction(formData: FormData) {

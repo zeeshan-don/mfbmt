@@ -1,3 +1,4 @@
+import { currentMessageScope, isOrdinaryEmailHistoryDivider } from "../ai/currentMessageIntent";
 import { extractHtml, type ExtractedTable } from "../intake/documents-core";
 
 export type InboundBody = {
@@ -15,7 +16,7 @@ function splitReplyText(text: string): { authored: string; hasHistory: boolean }
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const cut = lines.findIndex((raw, index) => {
     const line = raw.trim();
-    if (/^(?:>|_{5,}$|(?:-+\s*)?(?:Original Message|Forwarded message)\s*(?:-+|:)?$)/i.test(line)) return true;
+    if (isOrdinaryEmailHistoryDivider(line) || /^(?:>|_{5,}$)/i.test(line)) return true;
     if (/^On\s+/i.test(line)) {
       // Mobile clients sometimes wrap "On [date], [sender] wrote:".
       for (let size = 1; size <= 3; size++) {
@@ -87,5 +88,42 @@ export async function parseInboundBody(input: {
       ? currentHtmlText.authored
       : currentPlain.authored,
     tables,
+  };
+}
+
+
+export type StoredHtmlReplyScope = { authoredLineCount: number | null; authoredHasTable: boolean };
+
+/** Record only a boundary into the retained original, not another copy of the
+ * mail. A marker in HTML alone does not prove an unrelated plain alternate. */
+export async function identifyStoredHtmlReplyScope(retainedBody:string, html:string):Promise<StoredHtmlReplyScope|undefined> {
+  const quoted=splitReplyHtml(html.slice(0,MAX_BODY_CHARS));
+  if(!quoted.hasHistory) return;
+  const authoredHasTable=/<table\b/i.test(quoted.authored);
+  const authored=(await extractHtml(Buffer.from(quoted.authored,"utf8"),"Email body")).text.trim();
+  if(!authored) return {authoredLineCount:retainedBody.trim()?null:0,authoredHasTable};
+  const raw=retainedBody.split(/\r?\n/);
+  const leading=raw.findIndex(line=>line.trim().length>0);
+  const prefix=authored.split(/\r?\n/);
+  const exact=leading>=0 && prefix.every((line,i)=>raw[leading+i]?.trim()===line.trim());
+  return {authoredLineCount:exact?leading+prefix.length:null,authoredHasTable};
+}
+
+export function scopeRetainedCustomerEmail(body:string,subject:string|null|undefined,html?:StoredHtmlReplyScope) {
+  const plain=currentMessageScope(body,subject,"EMAIL");
+  const lines=body.split(/\r?\n/);
+  const plainHistory=plain.authoredLineCount<lines.length;
+  const ambiguousHtml=html?.authoredLineCount===null;
+  const htmlCount=html?.authoredLineCount;
+  const limit=ambiguousHtml&&!plainHistory?0:
+    Math.min(plain.authoredLineCount,htmlCount==null?lines.length:htmlCount);
+  const hasHistoricalBody=plainHistory||Boolean(html);
+  return {
+    body:hasHistoricalBody?lines.slice(0,limit).join("\n"):body,
+    subject:plain.subject,
+    hasHistoricalBody,ambiguousHtml,
+    // Old HTML tables must never be repurposed from an ambiguous packet.
+    disregardArchivedTables:hasHistoricalBody,
+    archivedTablesMayContainCurrentDemand:hasHistoricalBody&&(!html||html.authoredHasTable),
   };
 }

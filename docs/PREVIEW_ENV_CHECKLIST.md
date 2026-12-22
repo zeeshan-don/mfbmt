@@ -29,7 +29,7 @@ to this repository, never paste one into an issue, chat or test fixture.
 | `DATABASE_URL_UNPOOLED` | Migrations | Only needed if you run `prisma migrate deploy` from CI |
 | `AUTH_SECRET` | Session signing | ≥ 32 random chars, not an example value, different from production |
 | `CREDENTIAL_ENCRYPTION_KEY` | Encrypts stored provider credentials | ≥ 32 random chars, **different** from `AUTH_SECRET` |
-| `APP_URL` | OAuth callbacks, links | Must be the https Preview origin |
+| `APP_URL` | OAuth callbacks, links | Exact HTTPS origin of the platform-provided Preview deployment or Preview branch, never a production alias; register the matching OAuth callback |
 | `STORAGE_DRIVER` | File storage adapter | `s3` for Preview — the blocker on the current deployment |
 | `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Private staging bucket | Use a separate bucket/prefix from production |
 | `S3_FORCE_PATH_STYLE` | Some S3-compatible endpoints | `true` for MinIO/R2-style endpoints |
@@ -64,11 +64,14 @@ to this repository, never paste one into an issue, chat or test fixture.
 1. `vercel env ls` — confirm each name exists with **Preview** scope (values stay hidden).
 2. Deploy the Preview.
 3. `vercel curl https://<preview>/login` → expect `200` and the sign-in page.
-4. `npm run smoke:staging` with `STAGING_URL=https://<preview>` — read-only checks only (see
+4. With the trial paused and `E2E_OUTBOUND_MODE=deny`, run `npm run smoke:staging` with `STAGING_URL=https://<preview>` — read-only checks only (see
    `docs/STAGING_SMOKE.md`).
 5. Open Integrations and run each check; expect `Configured — not verified` → `Verified`.
 
 ## 6. Guard rails
+
+- Confirm the exact deployment, environment, Git SHA and staging database branch in the Vercel and database dashboards before connecting mail. Enable Vercel's own system environment metadata; do not set `VERCEL`, `VERCEL_ENV`, `VERCEL_URL`, `VERCEL_BRANCH_URL` or `VERCEL_PROJECT_PRODUCTION_URL` manually as a substitute for a hosted Preview.
+- A Preview refuses to boot without its own verified Vercel deployment/branch origin and isolated database, or with its mail guard unset/invalid. Start in `deny`; turn on an explicit individual-address allowlist only for a separately approved trial. Wildcard/domain entries do not qualify a hosted Preview.
 
 - `E2E_OUTBOUND_MODE` must be absent or `off` in Production. A production deployment that sets it refuses
   to start (`productionConfigProblems`).

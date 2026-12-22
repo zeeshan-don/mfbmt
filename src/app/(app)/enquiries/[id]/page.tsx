@@ -43,7 +43,8 @@ import { formatDate, formatDateTime, formatMoney, formatQty, timeAgo, truncate }
 
 import { Badge, Button, ButtonLink, Card, CardHeader, EmptyState, Notice, statusTone, inputClass } from "@/components/ui";
 import { ProcurementReview } from "@/components/procurement-review";
-import { discoveryDisplay, discoverySummary, publicLeadUrl, providerOutcomeLabel, supplierContactStatusLabel, officialContactPageUrl } from "@/lib/workflow/sourcing-discovery-display";
+import { discoveryDisplay, discoverySummary, optionResearchDisplay, publicLeadUrl, providerOutcomeLabel, supplierContactStatusLabel, officialContactPageUrl } from "@/lib/workflow/sourcing-discovery-display";
+import { loadOptionProviderUsage } from "@/lib/unattended/optionUsage";
 import { publicSourcingEvidence } from "@/lib/workflow/sourcing-discovery-evidence";
 import { ArgusSourcingPanel } from "@/components/argus-sourcing-panel";
 import { previewOfferSelection } from "@/lib/unattended/selection";
@@ -52,10 +53,26 @@ import { ArgusWorkspaceHeader } from "@/components/argus-workspace-header";
 import { EnquiryWorkspaceOverview } from "@/components/enquiry-workspace-overview";
 import { enquiryOverviewAttention } from "@/lib/enquiries/overview-attention";
 import { enquiryRfqSendAttention, enquirySupplierRecoveryAttention, latestOverviewJob } from "@/lib/enquiries/overview-send-attention";
-import { enquiryNextStep, enquiryTab, enquiryTabHref } from "@/lib/enquiries/workspace";
+import { enquiryNextStep, enquiryReviewPresentation, enquiryTab, enquiryTabHref } from "@/lib/enquiries/workspace";
+import { attachmentIntegrityDetail, attachmentIntegrityTitle, currentAttachmentIntegrityDiagnostic,
+  integrityContactSelect, readAttachmentIntegrityDiagnostic } from "@/lib/workflow/attachmentIntegrityDiagnostic";
+import { currentFirstContactOfficeIds } from "@/lib/enquiries/current-first-contact-office";
+import { firstOfficeDetail,firstOfficeTitle,readFirstContactOffice } from "@/lib/workflow/firstContactOffice";
+import { currentWaImageIds } from "@/lib/enquiries/current-whatsapp-image";
+import { readWaImage,waImageTitle } from "@/lib/workflow/whatsappImageReceipt";
+import { currentUnknownImageIds } from "@/lib/enquiries/current-unknown-image";
+import { currentFirstContactProducts,localProductsDetail,localProductsTitle } from "@/lib/workflow/firstContactLocalProducts";
+import { readUnknownImageHold,unknownImageDetail,unknownImageTitle } from "@/lib/workflow/unknownSenderImageHold";
+import { currentPartialCardIds } from "@/lib/enquiries/current-partial-card";
+import { passiveCardDetail, passiveCardReason, passiveCardExceptionDetail, passiveCardExceptionReason, passiveImageDetail, passiveImageReason, readPassiveImageIntake } from "@/lib/workflow/passiveImageIntake";
+import {currentUnverifiedOrderedTable,orderedTablePendingDetail,orderedTablePendingTitle} from "@/lib/workflow/orderedPngTable";
+import { hasPassiveProductRouting } from "@/lib/workflow/passiveProductRouting";
+import { PassiveProductEvidence } from "@/components/passive-product-evidence";
+import { buildBuyerClarificationDraft } from "@/lib/enquiries/buyerClarificationDraft";
 import { SellingPriceSimulator } from "@/components/selling-price-simulator";
 import { businessStageLabel } from "@/lib/commercial/overview";
 import { supplierReplyEvidenceId } from "@/lib/procurement/evidence";
+import { EXACT_BODY_REPLAY_ACTION, previewExactBodyReplay } from "@/lib/workflow/exactBodyReplay";
 
 import {
 
@@ -68,6 +85,7 @@ import {
   cancelSourcingAction,
 
   retryExtractionAction,
+  exactBodyReplayAction,
 
   reprocessEnquiryDocumentsAction,
 
@@ -93,6 +111,7 @@ import type { RowSourceEvidence } from "@/lib/ai/rowEvidence";
 
 import type { ExtractionResult } from "@/lib/validation/extraction";
 
+import {readProcurementProgress} from "@/lib/procurement/ownerProgress";
 import { recentProgressForEnquiry } from "@/lib/workflow/progress";
 import { priceReplyReviewKey } from "@/lib/pricing/customerPriceReply";
 import { replyWithApprovedPrice, replyWithApprovedPriceEmail } from "@/app/actions/priceReplies";
@@ -172,6 +191,11 @@ export default async function EnquiryDetailPage({
 
 
   if (!storedEnquiry) notFound();
+  const exactReplayCompleted = flags.extraction === "exact-completed" && user.role === "OWNER" &&
+    await db.auditLog.count({ where: { entityType: "Enquiry", entityId: storedEnquiry.id, action: EXACT_BODY_REPLAY_ACTION } }) > 0;
+  const exactReplayPreview = productsTab && user.role === "OWNER"
+    ? await previewExactBodyReplay(user.organizationId, storedEnquiry.id, user.id)
+    : null;
   const org = sellingTab && canViewCosts
     ? await db.organization.findUnique({ where: { id: user.organizationId }, select: { minMarginPct: true } })
     : null;
@@ -191,6 +215,38 @@ export default async function EnquiryDetailPage({
     orderBy: { receivedAt: "asc" },
     ...(!productsTab && !activityTab ? { take: 1 } : {}),
   });
+  const originalMessage = messages.find(({ direction }) => direction === "INBOUND");
+  const sourceMeta = parseJson<{attachmentFetchIncomplete?: boolean; bodyTruncated?: boolean}>(originalMessage?.rawMeta ?? "{}", {});
+  // A separately detected source transport fault always wins over a product-only marker.
+  const passiveProducts = hasPassiveProductRouting(enquiry) && originalMessage?.channel === "EMAIL"
+    && !sourceMeta.attachmentFetchIncomplete && !sourceMeta.bodyTruncated && (originalMessage.body?.length ?? 0) < 20_000;
+  const tablePending=await currentUnverifiedOrderedTable(enquiry,enquiry.items.length).catch(()=>false);
+  const unknownImage=enquiry.reviewReason===unknownImageTitle && (await currentUnknownImageIds([enquiry])).has(enquiry.id);
+  const localOffice=enquiry.reviewReason===firstOfficeTitle&&(await currentFirstContactOfficeIds([enquiry])).has(enquiry.id)?readFirstContactOffice(enquiry):null;
+  const waLocal=enquiry.reviewReason===waImageTitle&&(await currentWaImageIds([enquiry])).has(enquiry.id)?readWaImage(enquiry):null;
+  const localImageProducts=waLocal?.products??(unknownImage?currentFirstContactProducts(enquiry.extractedJson,readUnknownImageHold(enquiry)):null);
+  const attachmentTitle=waLocal?waImageTitle:localImageProducts?localProductsTitle:unknownImageTitle;
+  const attachmentDetail=localImageProducts?localProductsDetail:unknownImageDetail;
+  const imageIntake = readPassiveImageIntake(enquiry);
+  const currentCard=imageIntake?.kind==="ATTACHMENT_CARD_OBSERVED" && (await currentPartialCardIds([enquiry])).has(enquiry.id);
+  const passiveImage = !!localOffice || !!waLocal || unknownImage || !!(imageIntake && (imageIntake.kind!=="ATTACHMENT_CARD_OBSERVED" || currentCard) && !enquiry.items.length && originalMessage?.channel==="EMAIL" &&
+    originalMessage.id===imageIntake.messageId && originalMessage.processingStatus==="NEEDS_REVIEW" &&
+    !sourceMeta.attachmentFetchIncomplete && !sourceMeta.bodyTruncated &&
+    enquiry.attachments.length===imageIntake.attachments.length &&
+    enquiry.attachments.every(file=>imageIntake.attachments.some(known=>known.id===file.id &&
+      known.sha256===file.sha256 && file.processingStatus===(imageIntake.kind==="ATTACHMENT_CARD_OBSERVED"?known.processingStatus:"NEEDS_REVIEW"))));
+  const partialCard=passiveImage && imageIntake?.kind==="ATTACHMENT_CARD_OBSERVED";
+  const cardException=partialCard ? imageIntake.resolution : undefined;
+  const cardTitle=cardException?passiveCardExceptionReason:passiveCardReason;
+  const cardDetail=cardException?passiveCardExceptionDetail(cardException):passiveCardDetail;
+  const integrityMarker=readAttachmentIntegrityDiagnostic(enquiry);
+  const [integrityContact,integrityPolicy]=integrityMarker && !enquiry.items.length && originalMessage?.id===integrityMarker.messageId
+    ? await Promise.all([
+        db.contact.findUnique({where:{id:integrityMarker.contactId},select:integrityContactSelect}).catch(()=>null),
+        db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null),
+      ]) : [null,null];
+  const attachmentIntegrity=!!(integrityMarker && currentAttachmentIntegrityDiagnostic(enquiry,enquiry.items.length,
+    originalMessage,integrityContact,enquiry.attachments,integrityPolicy?.commercialWorkflow==="OWNER_APPROVAL"));
   const priceReplyDrafts = sellingTab ? await db.customerPriceReply.findMany({
     where: { message: { enquiryId: enquiry.id } },
     include: { message: { select: { body: true, channel: true, receivedAt: true, subject: true, fromAddress: true } }, product: { select: { sku: true, name: true } } },
@@ -335,7 +391,8 @@ export default async function EnquiryDetailPage({
   const progress = activityTab ? await recentProgressForEnquiry(user.organizationId, enquiry.id, 6) : [];
 
   const ownerOverview = overviewTab && user.role === "OWNER";
-  const [discoveryRows, latestPlan, latestQuote, evidence, supplierSends, latestJob, supplierRecovery] = await Promise.all([
+  const procurementProgress=ownerOverview?await readProcurementProgress(user.organizationId,enquiry.id):null;
+  const [discoveryRows, latestPlan, latestQuote, evidence, supplierSends, latestJob, supplierRecovery, optionsUsage] = await Promise.all([
     overviewTab || suppliersTab ? db.sourcingDiscoveryLine.findMany({ where: { organizationId: user.organizationId, enquiryId: enquiry.id, enquiryItemId: { in: enquiry.items.map((item) => item.id) } }, select: { enquiryItemId: true, status: true, updatedAt: true, resultJson: true } }) : [],
     db.sourcingAllocationPlan.findFirst({ where: { enquiryId: enquiry.id }, orderBy: { version: "desc" } }),
     Promise.resolve(enquiry.quotations[0] ?? null),
@@ -343,6 +400,7 @@ export default async function EnquiryDetailPage({
     ownerOverview ? enquiryRfqSendAttention(user.organizationId, enquiry.id) : [],
     ownerOverview ? latestOverviewJob(user.organizationId, enquiry.id) : null,
     ownerOverview ? enquirySupplierRecoveryAttention(user.organizationId, enquiry.id) : [],
+    suppliersTab && canViewCosts ? loadOptionProviderUsage({organizationId:user.organizationId,enquiryId:enquiry.id}) : null,
   ]);
   const discoveryByItem = new Map(discoveryRows.map((row) => [row.enquiryItemId, row]));
   const discovery = discoverySummary(discoveryRows);
@@ -393,7 +451,7 @@ export default async function EnquiryDetailPage({
       return {
         id: item.id,
         lineNo: item.lineNo,
-        needsProductReview: !readiness.canRequest,
+        needsProductReview: !passiveProducts && !readiness.canRequest,
         productReviewReasons: readiness.reasons,
         covered: Boolean(item.approvedOfferId) || inventoryCoverage(item).covered,
       };
@@ -405,11 +463,53 @@ export default async function EnquiryDetailPage({
     latestJob,
   }) : null;
   const sourcingBlockers = attention?.sourcingCount ?? discovery.failed + discovery.noMatch;
-  const needsRequestReview = Boolean(enquiry.requiresReview && enquiry.reviewReason);
-  const nextStep = enquiryNextStep({
+  // Derived preview only. The current From must match a registered CUSTOMER
+  // exactly, within this workspace, before the preview can show a recipient.
+  const clarificationFrom = originalMessage?.channel === "EMAIL" ? originalMessage.fromAddress.trim() : "";
+  const buyerClarification = !passiveProducts && !passiveImage && !attachmentIntegrity && !tablePending && (productsTab || overviewTab) && originalMessage && clarificationFrom
+    ? await (async () => {
+        const draftInput = { enquiry, message: originalMessage, lines: enquiry.items };
+        const internalQuestions = buildBuyerClarificationDraft({ ...draftInput, buyer: null, excluded: false });
+        if (!internalQuestions) return null;
+        const scope = { organizationId: user.organizationId };
+        const [buyer, exclusion] = await Promise.all([
+          enquiry.contactId ? db.contact.findFirst({
+            where: { ...scope, id: enquiry.contactId, kind: "CUSTOMER",
+              email: { equals: clarificationFrom, mode: "insensitive" } },
+            select: { organizationId: true, kind: true, email: true },
+          }) : null,
+          db.excludedContact.findFirst({
+            where: { ...scope, identifier: { equals: clarificationFrom, mode: "insensitive" } },
+            select: { id: true },
+          }),
+        ]);
+        if (exclusion) return null;
+        return buyer ? buildBuyerClarificationDraft({ ...draftInput, buyer, excluded: false }) : internalQuestions;
+      })()
+    : null;
+  const buyerQuestionRows = new Set(buyerClarification?.questions.map(q => q.lineId) ?? []);
+  const rowsForSourceReview = rowsToCheck.filter(({ item }) => !buyerQuestionRows.has(item.id));
+  const requestReview = (passiveProducts || passiveImage || attachmentIntegrity || tablePending) ? null : enquiryReviewPresentation({
     status: enquiry.status,
-    needsRequestReview,
-    productCount: enquiry.items.length,
+    classification: enquiry.classification,
+    requiresReview: enquiry.requiresReview,
+    reason: enquiry.reviewReason===unknownImageTitle ? "Sender or original image evidence changed since the attachment was held." : enquiry.reviewReason,
+    hasIncompleteSource: originalMessage?.channel === "EMAIL" && (
+      sourceMeta.attachmentFetchIncomplete === true || sourceMeta.bodyTruncated === true ||
+      (originalMessage.body?.length ?? 0) >= 20_000
+    ),
+    lines: overviewTab ? enquiry.items.map((item) => ({
+      lineNo: item.lineNo, ...procurementReadiness(item),
+    })) : [],
+  });
+  const defaultNextStep = enquiryNextStep({
+    status: enquiry.status,
+    requestReview,
+    passiveProducts,
+    passiveImage,
+    partialCard:localOffice?{title:firstOfficeTitle,detail:firstOfficeDetail}:(unknownImage||waLocal)?{title:attachmentTitle,detail:attachmentDetail}:partialCard?{title:cardTitle,detail:cardDetail}:null,
+    attachmentIntegrity:attachmentIntegrity?{title:attachmentIntegrityTitle,detail:attachmentIntegrityDetail}:tablePending?{title:orderedTablePendingTitle,detail:orderedTablePendingDetail}:null,
+    productCount: localOffice?.rows.length??localImageProducts?.rows.length??enquiry.items.length,
     productBlockers: total - readyForRfq,
     sourcingBlockers,
     hasProspectiveSuppliers: Boolean(attention?.reviewOnlyCount) || discovery.leads > 0,
@@ -419,6 +519,16 @@ export default async function EnquiryDetailPage({
     quotationOutcome: latestQuote?.outcome,
     allCovered,
   });
+
+  const nextStep = buyerClarification && total > 0 && !latestQuote && !supplierApprovals.length && !quotationApprovals.length &&
+    enquiry.items.every(item => buyerQuestionRows.has(item.id) || procurementReadiness(item).canRequest) ? {
+      title: buyerClarification.addressable ? "Buyer clarification draft ready" : "Waiting for a verified buyer",
+      detail: buyerClarification.addressable
+        ? "Argus prepared one draft for the unclear lines. Nothing has been sent."
+        : "There are questions for the buyer, but Argus has not verified a recipient or prepared an addressed email.",
+      tab: "products" as const,
+      action: "View buyer questions",
+    } : defaultNextStep;
 
   function approvalList() {
     return tabApprovals.length > 0 ? (
@@ -448,8 +558,8 @@ export default async function EnquiryDetailPage({
         customerName={enquiry.customerName || enquiry.customerPhone || "Customer enquiry"}
         location={enquiry.deliveryLocation ?? null}
         deliveryLabel={deliveryLabelFor(workspaceDeliveryDate)}
-        statusLabel={businessStageLabel(enquiry.status, latestQuote)}
-        statusTone={statusTone(enquiry.status)}
+        statusLabel={localOffice?firstOfficeTitle:(unknownImage||waLocal)?attachmentTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
+        statusTone={(passiveProducts || passiveImage || tablePending) ? "neutral" : statusTone(enquiry.status)}
         receivedLabel={formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
         enquiryId={enquiry.id}
         activeTab={activeTab}
@@ -475,66 +585,81 @@ export default async function EnquiryDetailPage({
       {flags.quotation ? <Notice tone="ok">Invoice quotation prepared. Review and approve it in Selling price.</Notice> : null}
       {flags.sourcing === "queued" ? <Notice tone="info">Supplier search queued.</Notice> : null}
       {flags.sourcing === "cancelled" ? <Notice tone="info">Supplier search cancelled.</Notice> : null}
-      {flags.extraction ? <Notice tone="info">Request reading restarted.</Notice> : null}
+      {exactReplayCompleted ? (
+        <Notice tone="ok">Exact source re-read completed. No jobs, supplier searches, alerts, drafts, or email were started.</Notice>
+      ) : flags.extraction === "exact-blocked" ? (
+        <Notice tone="warn">The exact re-read was blocked or could not be confirmed. Check this enquiry before retrying.</Notice>
+      ) : flags.extraction && flags.extraction !== "exact-completed" ? <Notice tone="info">Request reading restarted.</Notice> : null}
+      {exactReplayPreview ? (
+        <details className="rounded-xl border p-4">
+          <summary className="cursor-pointer font-medium">Review the one-time re-read without sending</summary>
+          <p className="mt-2 text-sm text-soft">
+            {storedEnquiry.publicRef}: re-read the same {exactReplayPreview.expectedRows} source-bound product rows
+            from the original stored email. Keep the original email and product row IDs.
+            Do not run inventory, sourcing, pricing, notifications, or any delivery.
+          </p>
+          <form action={exactBodyReplayAction} className="mt-3 space-y-3">
+            <input type="hidden" name="enquiryId" value={storedEnquiry.id} />
+            <input type="hidden" name="snapshot" value={exactReplayPreview.snapshot} />
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" name="confirmExactReplay" value="yes" required />
+              Re-read only this enquiry from the displayed original source.
+            </label>
+            <Button type="submit" size="sm" variant="primary">Confirm exact re-read</Button>
+          </form>
+        </details>
+      ) : null}
       {flags.documents ? <Notice tone="info">Documents queued for review.</Notice> : null}
       {flags.page ? <Notice tone="info">The page was marked unreadable.</Notice> : null}
       {flags.bulk || flags.profile ? <Notice tone="ok">Product changes applied.</Notice> : null}
       {overviewTab ? (
         <section aria-labelledby="overview-title" className="space-y-3">
+          {procurementProgress?<section aria-label="Automated procurement status" className="rounded-lg border p-3 text-sm"><p className="font-medium">{procurementProgress.stage}</p><p>{procurementProgress.next}{procurementProgress.due?<span> Scheduled: <time dateTime={procurementProgress.due}>{new Date(procurementProgress.due).toUTCString()}</time>.</span>:null}</p><details className="mt-1"><summary>View line coverage and RFQ receipts</summary><p>{procurementProgress.activeLines} stored line(s); {procurementProgress.pendingSourceLines} source row(s) outstanding; {procurementProgress.uncheckedRows} awaiting inventory; {procurementProgress.unconfirmedStock} with unconfirmed stock.</p><p>{procurementProgress.sent} RFQ dispatch receipt(s). A dispatch receipt does not establish an offer or inbox delivery.</p>{procurementProgress.receiptIds.map(r=><div key={r} className="break-all font-mono text-xs">{r.startsWith("rec-")?"Recording: ":"Provider: "}{r}</div>)}</details></section>:null}
           <EnquiryWorkspaceOverview
             enquiryId={enquiry.id}
             nextStep={nextStep}
-            products={total}
+            products={localOffice?.rows.length??localImageProducts?.rows.length??total}
             ready={readyForRfq}
             quoteValue={latestQuote ? formatMoney(latestQuote.total, latestQuote.currency) : null}
-            blockers={{ products: total - readyForRfq, sourcing: sourcingBlockers, approvals: enquiry.approvals.length }}
+            blockers={{ products: passiveProducts ? 0 : total - readyForRfq, sourcing: sourcingBlockers, approvals: enquiry.approvals.length }}
             attention={attention}
           />
-      {enquiry.requiresReview && enquiry.reviewReason ? (
-
-        <Notice tone="warn" title="This request needs a check">
-
-          {enquiry.reviewReason}
-
-          {enquiry.status === "NEEDS_REVIEW" ? (
-
-            <div className="mt-2 flex flex-wrap gap-2">
-
-              <form action={markAsRfqAction}>
-
-                <input type="hidden" name="enquiryId" value={enquiry.id} />
-
-                <Button size="sm" variant="primary">
-
-                  Treat as a quotation request
-
-                </Button>
-
-              </form>
-
-              <form action={closeEnquiryAction}>
-
-                <input type="hidden" name="enquiryId" value={enquiry.id} />
-
-                <input type="hidden" name="status" value="IGNORED" />
-
-                <Button size="sm">Not a quotation request</Button>
-
-              </form>
-
-            </div>
-
+          {requestReview?.kind === "classification" ? (
+            <Notice tone="warn" title="Quotation classification">
+              <div className="mt-2 flex flex-wrap gap-2">
+                <form action={markAsRfqAction}>
+                  <input type="hidden" name="enquiryId" value={enquiry.id} />
+                  <Button size="sm" variant="primary">Treat as a quotation request</Button>
+                </form>
+                <form action={closeEnquiryAction}>
+                  <input type="hidden" name="enquiryId" value={enquiry.id} />
+                  <input type="hidden" name="status" value="IGNORED" />
+                  <Button size="sm">Not a quotation request</Button>
+                </form>
+              </div>
+            </Notice>
           ) : null}
-
-        </Notice>
-
-      ) : null}
         </section>
       ) : null}
 
       {productsTab ? (
         <section id="products" aria-labelledby="products-title" className="min-w-0 space-y-4">
-        <div className="min-w-0 space-y-4">
+        {attachmentIntegrity || passiveImage || tablePending ? <div className="space-y-1 rounded-control border border-line p-4">
+          <h2 id="products-title" className="text-sm font-semibold text-ink">{localOffice?firstOfficeTitle:(unknownImage||waLocal)?attachmentTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:passiveImageReason}</h2>
+          <p className="text-sm text-soft">{localOffice?firstOfficeDetail:(unknownImage||waLocal)?attachmentDetail:attachmentIntegrity?attachmentIntegrityDetail:tablePending?orderedTablePendingDetail:partialCard?cardDetail:passiveImageDetail}</p>
+          {localOffice?<ol aria-label="Locally read document products">{localOffice.rows.map(r=><li key={r.ordinal}>
+            {r.ordinal}. {r.description} · {String(r.fields.quantity.value)} {String(r.fields.unit.value)} · {r.sheet?"Sheet "+r.sheet:"Page "+r.page}, {r.fields.quantity.address} · {r.catalogue.state==="UNKNOWN"?"Stock unknown":"Catalogue available at check: "+r.catalogue.available+" "+r.unit}
+          </li>)}</ol>:null}
+          {localImageProducts ? <ol aria-label="Locally read products">{localImageProducts.rows.map(r=><li key={r.ordinal}>
+            {r.ordinal}. {r.description} · {r.quantityLiteral} {r.unit} · {r.catalogue.state==="UNKNOWN"?"Stock unknown":"Catalogue available at check: "+r.catalogue.available+" "+r.unit}
+          </li>)}</ol>:null}
+        </div> : passiveProducts ? <PassiveProductEvidence lines={enquiry.items.map(item => {
+          const readiness = procurementReadiness(item);
+          const { procurementEvidence } = parseJson<Partial<PacketItem>>(item.extractedJson, {});
+          return { id: item.id, lineNo: item.lineNo, description: item.description, quantity: item.quantity, unit: item.unit,
+            source: procurementEvidence?.description ?? item.rawText,
+            reasons: readiness.reasons, sourceRef: item.sourceRef, stockStatus: item.stockMatchStatus };
+        })} /> : <div className="min-w-0 space-y-4">
 
           <div className="flex flex-wrap items-center justify-between gap-2">
 
@@ -553,13 +678,34 @@ export default async function EnquiryDetailPage({
             </div>
 
           </div>
-      {rowsToCheck.length > 0 ? (
+            {buyerClarification ? (
+        <Card>
+          <CardHeader
+            title={buyerClarification.addressable ? "Buyer clarification draft (not sent)" : "Buyer questions (no verified recipient)"}
+            description="Only the rows needing essential details are listed. Ready rows keep their own sourcing status."
+          />
+          <div className="space-y-2 px-4 py-3 text-sm">
+            {buyerClarification.addressable ? (<>
+              <p><strong>To:</strong> {buyerClarification.recipient}</p>
+              <p><strong>Subject:</strong> {buyerClarification.subject}</p>
+              <pre className="whitespace-pre-wrap break-words font-sans">{buyerClarification.body}</pre>
+            </>) : (
+              <ul className="list-disc space-y-2 pl-5">
+                {buyerClarification.questions.map(q => <li key={q.lineId}>
+                  <strong>Line {q.lineNo} ({q.description}):</strong> {q.question}
+                </li>)}
+              </ul>
+            )}
+          </div>
+        </Card>
+      ) : null}
+      {rowsForSourceReview.length > 0 ? (
 
         <Card>
 
           <CardHeader
 
-            title={`${rowsToCheck.length} row${rowsToCheck.length === 1 ? "" : "s"} to check against the image`}
+            title={`${rowsForSourceReview.length} row${rowsForSourceReview.length === 1 ? "" : "s"} to check against the original`}
 
             description="Only these rows are uncertain. Every other row continues automatically."
 
@@ -569,7 +715,7 @@ export default async function EnquiryDetailPage({
 
             <div className="space-y-2">
 
-              {rowsToCheck.map(({ item, flags, reasons }) => (
+              {rowsForSourceReview.map(({ item, flags, reasons }) => (
 
                 <form
 
@@ -1383,7 +1529,7 @@ export default async function EnquiryDetailPage({
             </Card>
 
           ) : null}
-        </div>
+        </div>}
           <details className="min-w-0 space-y-3 rounded-control border border-line p-4">
             <summary className="argus-focus cursor-pointer rounded text-sm font-medium text-ink">Original request, attachments and customer details</summary>
       {procurementContext.procurement?.roles?.length ? (
@@ -1400,7 +1546,7 @@ export default async function EnquiryDetailPage({
           </ul>
         </details>
       ) : null}
-          <DocumentReviewCard
+          {!passiveProducts && !passiveImage && !attachmentIntegrity && !tablePending && <DocumentReviewCard
 
             attachments={enquiry.attachments}
 
@@ -1416,7 +1562,7 @@ export default async function EnquiryDetailPage({
 
             idValue={enquiry.id}
 
-          />
+          />}
 
           <Card>
 
@@ -1762,9 +1908,16 @@ export default async function EnquiryDetailPage({
           {enquiry.items.length ? (
             <details className="min-w-0 space-y-3 rounded-control border border-line p-4">
               <summary className="argus-focus cursor-pointer rounded text-sm font-medium text-ink">Supplier search by product</summary>
+              {optionsUsage ? <div className="text-xs text-soft">
+                {optionsUsage.providerRequests!=null
+                  ? <p>Options search: {optionsUsage.providerRequests} provider requests recorded ({optionsUsage.recoveryProviderRequests} on recovery); {optionsUsage.reusedProviderResponses} provider responses reused.</p>
+                  : <p>Options search request counts are unavailable.</p>}
+                {optionsUsage.incomplete ? <p>Some activity could not be measured or verified. Recorded counts are not a total.</p> : null}
+              </div> : null}
               {enquiry.items.map((item) => {
                 const supplierSearch = supplierSearchEligibility(item);
                 const automatic = discoveryDisplay(discoveryByItem.get(item.id));
+                const optionsResearch=optionResearchDisplay(discoveryByItem.get(item.id));
                 const publicLeads = [...(leadsByItem.get(item.id)?.values() ?? [])];
                 const providerOutcome = providerByItem.get(item.id);
               const offers = item.offers;
@@ -1801,6 +1954,12 @@ export default async function EnquiryDetailPage({
                       </Badge>
 
                       {item.approvedOfferId ? <Badge tone="ok">Supplier approved</Badge> : null}
+                      {optionsResearch ? <details className="w-full text-xs text-soft">
+                        <summary className="cursor-pointer">Supplier research at last check{optionsResearch.leads.length ? " ("+optionsResearch.leads.length+" leads)" : ""}</summary>
+                        <p className="mt-1">{optionsResearch.shortage===null ? "Stock coverage was not confirmed; no shortage is assumed." : "Quantity requiring supplier research: "+optionsResearch.shortage+" "+(item.unit??"")+". "}
+                          {" "}These leads are not prices, confirmed availability, or orders.</p>
+                        {optionsResearch.leads.length ? <ol className="mt-1 list-decimal pl-5">{optionsResearch.leads.map(l=><li key={l.id}>{l.url ? <a className="text-accent underline" href={l.url} target="_blank" rel="noopener noreferrer">{l.name}</a> : <strong>{l.name}</strong>}: {l.source}</li>)}</ol> : null}
+                      </details> : null}
                       {automatic?.label === "No qualifying suppliers" && !publicLeads.length && providerOutcome ? (
                         <span className="text-xs text-soft">Search incomplete: {providerOutcome}. Try the search again or review a known supplier’s official site.</span>
                       ) : null}
@@ -1881,14 +2040,14 @@ export default async function EnquiryDetailPage({
 
                     ) : null}
 
-                    <SupplierSearchControl
+                    {!passiveProducts && <SupplierSearchControl
                       state={supplierSearch}
                       enquiryId={enquiry.id}
                       itemId={item.id}
                       leadsAvailable={item.sourcingStatus === "LEADS_READY"}
                       action={runSourcingAction}
                       cancelAction={cancelSourcingAction}
-                    />
+                    />}
 
                   </div>
                   </Card>

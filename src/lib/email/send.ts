@@ -5,6 +5,8 @@ import { getIntegration, saveIntegration } from "../integrations/store";
 import { getCurrentOrganization } from "../organization";
 import { outboundRecipientDecision } from "./outbound-guard";
 import { resolveSendMailbox, type MailboxRole } from "./mailboxes";
+import { isOutlookDailyQuotaRejection } from "./outlookSendError";
+import { graphRetryDelayMs } from "./graph";
 
 export type OutgoingAttachment = { filename: string; content: Buffer; contentType: string };
 
@@ -27,6 +29,8 @@ export async function activeEmailProvider(): Promise<"gmail" | "microsoft365" | 
   return "none";
 }
 
+import { MAILBOX_CHECK_BODY, MAILBOX_CHECK_SUBJECT, MAILBOX_CHECK_HEADER, isMailboxCheckId } from "./mailboxCheckContent";
+
 function encodeHeader(value: string): string {
   return value.replace(/[\r\n]+/g, " ").slice(0, 900);
 }
@@ -43,6 +47,7 @@ function buildMime(input: {
   attachments: OutgoingAttachment[];
   inReplyTo?: string;
   references?: string;
+  mailboxCheckId?: string;
 }): string {
   const boundary = `mfbmt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   const headers = [
@@ -52,6 +57,7 @@ function buildMime(input: {
     "MIME-Version: 1.0",
     "X-Argus-Outbound: true",
   ];
+  if (input.mailboxCheckId) headers.push(MAILBOX_CHECK_HEADER + ": " + input.mailboxCheckId);
   if (input.inReplyTo) headers.push(`In-Reply-To: ${encodeHeader(input.inReplyTo)}`);
   if (input.references) headers.push(`References: ${encodeHeader(input.references)}`);
 
@@ -98,6 +104,8 @@ export type SendEmailResult =
       error: string;
       /** True when the provider may have accepted the message despite the error. */
       uncertain?: boolean;
+      /** Bounded wait for a confirmed transient throttling rejection. */
+      retryAfterMs?: number;
     };
 
 /**
@@ -123,6 +131,8 @@ export async function sendEmail(input: {
   mailboxRole?: MailboxRole | null;
   /** Split sender observed by the caller; this send must not change or drop it. */
   expectedSplitSender?: string;
+  mailboxCheckId?: string;
+  expectedMailboxCheckProvider?: "gmail" | "microsoft365";
 }): Promise<SendEmailResult> {
   // In split mode the role's mailbox is resolved first; a disconnected role
   // blocks the send and never falls back to the other mailbox.
@@ -138,6 +148,13 @@ export async function sendEmail(input: {
       ok: false,
       error: "The configured sender changed. Review and approve the message with the current mailbox before sending.",
     };
+  }
+  if (input.mailboxCheckId !== undefined && (!isMailboxCheckId(input.mailboxCheckId) || splitMailbox.mode !== "SPLIT" || !splitMailbox.ok ||
+      !input.expectedSplitSender || !input.expectedMailboxCheckProvider || input.expectedMailboxCheckProvider !== splitMailbox.provider ||
+      input.to.trim().toLowerCase() !== splitMailbox.address.trim().toLowerCase() ||
+      input.subject !== MAILBOX_CHECK_SUBJECT || input.text !== MAILBOX_CHECK_BODY ||
+      input.attachments?.length || input.threadId || input.inReplyTo || input.references)) {
+    return { ok: false, error: "The mailbox delivery check no longer matches the verified self-recipient." };
   }
   const splitToken = splitMailbox.mode === "SPLIT" && splitMailbox.ok ? splitMailbox.token : null;
   // Demo mode is an adapter, not a warning: no provider request is made.
@@ -197,6 +214,7 @@ export async function sendEmail(input: {
           subject: input.subject,
           text: input.text,
           attachments: input.attachments ?? [],
+          mailboxCheckId: input.mailboxCheckId,
           inReplyTo: isRoleGmail ? splitReplyTo : input.inReplyTo,
           references: isRoleGmail ? splitReferences.join(" ") || undefined : input.references,
         }),
@@ -237,6 +255,21 @@ export async function sendEmail(input: {
     const token = splitToken ?? await getAccessToken("microsoft");
     if (!token) return { ok: false, error: "Microsoft 365 needs to be reconnected in Settings." };
 
+    if (input.mailboxCheckId) {
+      try {
+        const response = await fetch("https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName", {
+          headers: { Authorization: "Bearer " + token }, cache: "no-store", redirect: "error",
+        });
+        const profile = response.ok ? await response.json() as { mail?: string; userPrincipalName?: string } : null;
+        const address = profile?.mail?.trim() || profile?.userPrincipalName?.trim();
+        if (address?.toLowerCase() !== fromAddress.trim().toLowerCase()) {
+          return { ok: false, error: "Outlook could not verify the expected sender for this check; no email was sent." };
+        }
+      } catch {
+        return { ok: false, error: "Outlook could not verify the expected sender for this check; no email was sent." };
+      }
+    }
+
     // Send as MIME (base64-encoded RFC 822) instead of JSON. The JSON path
     // caps internetMessageHeaders at 5 entries, which Microsoft rejects with
     // "Maximum number of headers in one message should be less than or equal
@@ -248,6 +281,7 @@ export async function sendEmail(input: {
       subject: input.subject,
       text: input.text,
       attachments: input.attachments ?? [],
+      mailboxCheckId: input.mailboxCheckId,
       inReplyTo: input.inReplyTo,
       references: input.references,
     });
@@ -267,7 +301,10 @@ export async function sendEmail(input: {
         // body was not JSON; keep raw text
       }
       if (response.status === 401 || response.status === 403) {
-        await saveIntegration({
+        // Some Outlook quota denials use a permission-shaped response. The
+        // confirmed daily cap isn't a request to modify mailbox authorization.
+        if (isOutlookDailyQuotaRejection(message)) return { ok:false, error:message };
+        if (!input.mailboxCheckId) await saveIntegration({
           key: "MICROSOFT365",
           config: { sendingEnabled: false },
           lastError: "Microsoft no longer permits sending from this mailbox. Grant the sending permission again in Settings.",
@@ -281,6 +318,9 @@ export async function sendEmail(input: {
         ok: false,
         error: message || `Microsoft Graph returned HTTP ${response.status}.`,
         uncertain: response.status >= 500 || response.status === 408,
+        ...(response.status === 429 && !isOutlookDailyQuotaRejection(message)
+          ? { retryAfterMs: Math.max(30_000, graphRetryDelayMs(response, 0)) }
+          : {}),
       };
     }
     return { ok: true };

@@ -937,6 +937,8 @@ export async function approveAndSendApproval(input: {
   if (!["CUSTOMER_QUOTATION", "SUPPLIER_PO", "CUSTOMER_INVOICE"].includes(approval.type)) {
     return { ok: false, error: "This approval type is not a commercial document send." };
   }
+  if(approval.type==="SUPPLIER_PO"&&approval.enquiryId){const stale=await(await import("../procurement/partnerPurchase")).invalidatePartnerPurchase(approval.organizationId,approval.enquiryId,approval.entityId,approval.id);if(stale)return {ok:false,error:stale};}
+  if(approval.type==="CUSTOMER_QUOTATION"&&approval.enquiryId){const guard=await import("../procurement/stockDraftEvidence");const invalid=await guard.invalidateChangedStockDraft(approval.organizationId,approval.enquiryId,approval.entityId,approval.id);if(invalid)return {ok:false,error:invalid};}
   if (approval.status === "PENDING") {
     const decision = await decideApproval({
       approvalId: approval.id,

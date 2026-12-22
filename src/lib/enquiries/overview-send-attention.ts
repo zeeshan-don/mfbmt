@@ -1,5 +1,7 @@
 import { db } from "../db";
 import { parseJson } from "../json";
+import { legacyRfqAcceptedHold, legacyRfqInFlightHold } from "../unattended/companyRfqLineFence";
+import { OUTLOOK_DAILY_QUOTA_ERROR_PATTERN } from "../email/outlookSendError";
 import type { SupplierRecoveryAttention, SupplierSendAttention } from "./overview-attention";
 
 /** Only load current RFQ outcomes and recorded line references. No mail body,
@@ -7,9 +9,23 @@ import type { SupplierRecoveryAttention, SupplierSendAttention } from "./overvie
 export async function enquiryRfqSendAttention(organizationId: string, enquiryId: string) {
   return db.$queryRaw<SupplierSendAttention[]>`
     SELECT CASE
+      WHEN m.status = 'SENT' AND m.kind = 'RFQ_AMENDMENT' AND m."batchId" IS NOT NULL
+        AND m."decisionJson"::jsonb->>'companyAmendmentProjectionHold' = 'true'
+        THEN CASE WHEN outbound.status IS DISTINCT FROM 'SENT'
+          OR outbound."operationKey" IS DISTINCT FROM m."operationKey" OR outbound.recipient IS DISTINCT FROM m.recipient
+          OR outbound.subject IS DISTINCT FROM m.subject OR outbound.body IS DISTINCT FROM m.body
+          OR outbound."providerMessageId" IS DISTINCT FROM m."providerMessageId"
+          OR (m."decisionJson"::jsonb->>'providerAcceptanceUnverified') = 'true'
+          THEN 'AMENDMENT_RECEIPT_RECONCILE'
+          WHEN m."decisionJson"::jsonb->>'providerSimulated' = 'true' OR COALESCE(m."providerMessageId", '') LIKE 'rec-%'
+          THEN 'AMENDMENT_TEST_RECONCILE' ELSE 'AMENDMENT_SENT_RECONCILE' END
       WHEN m.status = 'SENT' THEN 'AUTO_SENT'
+      WHEN m.status IN ('QUEUED','FAILED_SAFE') AND m."batchId" IS NOT NULL AND m.error = ${legacyRfqInFlightHold}
+        THEN 'EARLIER_LEGACY_RFQ_UNCERTAIN'
+      WHEN m.status IN ('QUEUED','FAILED_SAFE') AND m."batchId" IS NOT NULL AND m.error = ${legacyRfqAcceptedHold}
+        THEN 'EARLIER_LEGACY_RFQ_ACCEPTED'
       WHEN m.status = 'FAILED_SAFE' AND outbound.status = 'FAILED_SAFE'
-        AND COALESCE(outbound."lastError", '') ~* '(daily[[:space:]]+message[[:space:]]*/[[:space:]]*recipient[[:space:]]+limit[[:space:]]+exceeded|(^|[^[:alnum:]_])refusequota([^[:alnum:]_]|$))'
+        AND COALESCE(outbound."lastError", '') ~* ${OUTLOOK_DAILY_QUOTA_ERROR_PATTERN}
         THEN 'OUTLOOK_DAILY_QUOTA'
       WHEN m.status IN ('QUEUED', 'FAILED_SAFE') AND m."decisionJson"::jsonb->>'rfqSourceReviewHold' = 'true'
         THEN 'GOVERNOR_HOLD'
@@ -29,6 +45,13 @@ export async function enquiryRfqSendAttention(organizationId: string, enquiryId:
           WHERE b."batchId" = m."batchId" AND a."organizationId" = m."organizationId"
             AND i."enquiryId" = ${enquiryId} AND a."enquiryId" = ${enquiryId}
             AND i."retiredAt" IS NULL AND a."createdAt" <= m."createdAt")
+      WHEN m.kind = 'RFQ_AMENDMENT' AND m."batchId" IS NOT NULL THEN
+        ARRAY(SELECT DISTINCT i."lineNo" FROM "SourcingBatchLineAllocation" a
+          JOIN "SourcingBatchLine" b ON b.id = a."batchLineId" AND b."organizationId" = m."organizationId"
+          JOIN "EnquiryItem" i ON i.id = a."enquiryItemId" AND i."organizationId" = m."organizationId"
+          WHERE b."batchId" = m."batchId" AND a."organizationId" = m."organizationId"
+            AND i."enquiryId" = ${enquiryId} AND a."enquiryId" = ${enquiryId} AND i."retiredAt" IS NULL
+            AND m."decisionJson"::jsonb->'amendedAllocationIds' @> jsonb_build_array(a.id) ORDER BY i."lineNo")
       WHEN m.kind = 'RFQ_INITIAL' THEN
         ARRAY(SELECT l."lineNo" FROM "SupplierThreadLine" l
           JOIN "EnquiryItem" i ON i.id = l."enquiryItemId" AND i."organizationId" = m."organizationId"
@@ -55,15 +78,47 @@ export async function enquiryRfqSendAttention(organizationId: string, enquiryId:
       AND (m."enquiryId" = ${enquiryId} OR (m."batchId" IS NOT NULL AND EXISTS (
         SELECT 1 FROM "SourcingBatchLineAllocation" a
         JOIN "SourcingBatchLine" b ON b.id = a."batchLineId" AND b."organizationId" = m."organizationId"
-        WHERE b."batchId" = m."batchId" AND a."organizationId" = m."organizationId" AND a."enquiryId" = ${enquiryId})))
+        WHERE b."batchId" = m."batchId" AND a."organizationId" = m."organizationId" AND a."enquiryId" = ${enquiryId}
+          AND (m.kind <> 'RFQ_AMENDMENT' OR m."decisionJson"::jsonb->>'companyAmendmentProjectionHold' IS DISTINCT FROM 'true'
+            OR m."decisionJson"::jsonb->'amendedAllocationIds' @> jsonb_build_array(a.id)))))
       AND m.kind IN ('RFQ_INITIAL', 'RFQ_AMENDMENT')
       AND (m.status IN ('FAILED_SAFE', 'UNCERTAIN')
         OR (m.status = 'QUEUED' AND (m."decisionJson"::jsonb#>>'{outboundGovernor,result,ok}' = 'false'
-          OR m."decisionJson"::jsonb->>'rfqSourceReviewHold' = 'true'))
+          OR m."decisionJson"::jsonb->>'rfqSourceReviewHold' = 'true'
+          OR (m."batchId" IS NOT NULL AND m.error IN (${legacyRfqInFlightHold},${legacyRfqAcceptedHold}))))
+        OR (m.status = 'SENT' AND m.kind = 'RFQ_AMENDMENT' AND m."batchId" IS NOT NULL
+          AND m."decisionJson"::jsonb->>'companyAmendmentProjectionHold' = 'true')
         OR (m.status = 'SENT'
         AND m."decisionJson"::jsonb->>'permission' = 'automatic_within_policy'
         AND m."decisionJson"::jsonb->>'providerSimulated' IS DISTINCT FROM 'true'
+        AND m."decisionJson"::jsonb->>'providerAcceptanceUnverified' IS DISTINCT FROM 'true'
         AND COALESCE(m."providerMessageId", '') NOT LIKE 'rec-%'))
+    UNION ALL
+    SELECT 'INITIAL_DRAFT_UNLINKED' AS status, ARRAY(
+      SELECT DISTINCT i."lineNo" FROM "SourcingBatchLine" l
+      JOIN "SourcingBatchLineAllocation" a ON a."batchLineId" = l.id AND a."organizationId" = l."organizationId"
+      JOIN "EnquiryItem" i ON i.id = a."enquiryItemId" AND i."organizationId" = a."organizationId"
+      WHERE l."batchId" = batch.id AND l."organizationId" = batch."organizationId"
+        AND a."enquiryId" = ${enquiryId} AND i."enquiryId" = ${enquiryId} AND i."retiredAt" IS NULL
+      ORDER BY i."lineNo"
+    ) AS "lineNumbers"
+    FROM "SourcingBatch" batch
+    WHERE batch."organizationId" = ${organizationId} AND batch.status = 'DRAFT'
+      AND EXISTS (
+        SELECT 1 FROM "SourcingBatchLine" l JOIN "SourcingBatchLineAllocation" a
+          ON a."batchLineId" = l.id AND a."organizationId" = l."organizationId"
+         WHERE l."batchId" = batch.id AND l."organizationId" = batch."organizationId" AND a."enquiryId" = ${enquiryId}
+      )
+      AND EXISTS (
+        SELECT 1 FROM "SourcingEvent" e WHERE e."organizationId" = batch."organizationId"
+          AND e.type = 'batch.initial_draft_hold' AND e."payloadJson"::jsonb->>'batchId' = batch.id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM "SourcingMessage" m JOIN "OutboundMessage" o
+          ON o.id = m."outboundMessageId" AND o."organizationId" = m."organizationId" AND o."operationKey" = m."operationKey"
+         WHERE m."organizationId" = batch."organizationId" AND m."batchId" = batch.id AND m.kind = 'RFQ_INITIAL'
+           AND m."operationKey" = batch."operationKey"
+      )
   `;
 }
 

@@ -5,6 +5,7 @@ import { runWithTenant } from "../src/lib/tenant";
 import { setSourcingClock } from "../src/lib/unattended/clock";
 import { saveSourcingPolicy } from "../src/lib/unattended/policy";
 import { computeAllocationCandidate } from "../src/lib/unattended/allocation";
+import { parseSupplierReply, type SupplierReplyRow } from "../src/lib/unattended/extract";
 import { applyOfferSelection, previewOfferSelection } from "../src/lib/unattended/selection";
 import { canSeeSupplierCosts } from "../src/lib/auth";
 import { lockCommercialEnquiry } from "../src/lib/commercial/enquiryLock";
@@ -23,6 +24,7 @@ describe("Argus supplier selection and override", () => {
   let offerA1: string;
   let offerA2: string;
   let offerB1: string;
+  let offerBareFreight: string;
   let offerExpired: string;
   let offerOffSpec: string;
   let offerInfeasible: string;
@@ -153,6 +155,7 @@ describe("Argus supplier selection and override", () => {
         leadTimeDays: number;
         freightPerShipment?: number;
         priceBasis?: string;
+        source?: { replyId: string; row: SupplierReplyRow };
         exclusionReason?: string | null;
         validityDate?: Date | null;
         matchStatus?: string;
@@ -176,6 +179,13 @@ describe("Argus supplier selection and override", () => {
             quantityAvailable: input.quantityAvailable ?? 100,
             leadTimeDays: input.leadTimeDays,
             freightPerShipment: input.freightPerShipment ?? 0,
+            sourceReplyId: input.source?.replyId,
+            evidenceJson: input.source ? JSON.stringify({
+              sourceRef: input.source.row.sourceRef,
+              quoteWideExw: input.source.row.quoteWideExw,
+              quoteWideSingleShipment: input.source.row.quoteWideSingleShipment,
+              standardCharges: input.source.row.standardCharges,
+            }) : undefined,
             validityDate: input.validityDate === undefined ? new Date("2027-01-30T00:00:00.000Z") : input.validityDate,
             matchStatus: input.matchStatus ?? "EXACT",
             eligible: input.eligible ?? true,
@@ -203,19 +213,61 @@ describe("Argus supplier selection and override", () => {
           leadTimeDays: 4,
         })
       ).id;
+      // This suite starts after reply matching. Seed an already-matched synthetic
+      // receipt, but derive its commercial evidence from actual authored text.
+      const bravoBody = [
+        "Currency: AED. Offer validity: 2027-01-30.",
+        "Price basis: EXW.",
+        "Standard freight AED 5 per shipment.",
+        "All quoted lines will ship together in one combined shipment.",
+        "Line 1 | SKU BRAVO-DN25 | Gate valve DN25 SS316 | Qty: 10 pcs | AED 110 per pc | available 100 pcs | lead time: 1 day | valid until 2027-01-30",
+        "",
+        "On Tue, Dec 15, 2026, Procurement wrote:",
+        "> Standard freight USD 900 per shipment.",
+      ].join("\n");
+      const bravoParsed = await parseSupplierReply({body:bravoBody, now:NOW});
+      expect(bravoParsed.rows).toHaveLength(1);
+      const [bravoTerms] = bravoParsed.rows;
+      expect(bravoTerms).toMatchObject({lineNo:1, quantity:10, unitPrice:110, currency:"AED", priceBasis:"EX_WORKS",
+        freightPerShipment:5, leadTimeDays:1, quoteWideExw:"Price basis: EXW.",
+        quoteWideSingleShipment:"All quoted lines will ship together in one combined shipment."});
+      expect(bravoTerms.standardCharges).toEqual([{kind:"STANDARD_FREIGHT", coverage:"NOT_PROVEN_INCLUDED",
+        sourceRef:"Reply body standard shipment terms", statement:"Standard freight AED 5 per shipment."}]);
+      if(bravoTerms.unitPrice==null||bravoTerms.leadTimeDays==null||bravoTerms.freightPerShipment==null||!bravoTerms.validityDate){
+        throw new Error("The synthetic current Bravo quote was not fully parsed.");
+      }
+      const bravoReply=await db.supplierEmailReply.create({data:{
+        supplierId:supplierB.id, provider:"GMAIL", externalMessageId:`selection-bravo-${RUN}@example.test`,
+        fromAddress:supplierB.email!, subject:`Re: RFQ [ARGUS-RFQ:${threadB.correlationToken}]`, bodySummary:bravoBody,
+        extractedJson:JSON.stringify(bravoParsed), extractionStatus:"EXTRACTED", matchingStatus:"MATCHED",
+        correlationJson:JSON.stringify({method:"CORRELATION_TOKEN",threadId:threadB.id}), receivedAt:NOW, processedAt:NOW,
+      }});
       offerB1 = (
         await makeOffer({
           threadId: threadB.id,
           supplierId: supplierB.id,
           supplierName: supplierB.name,
           enquiryItemId: item1,
-          unitPrice: 110,
-          leadTimeDays: 1,
-          freightPerShipment: 5,
-          priceBasis: "EX_WORKS",
+          unitPrice: bravoTerms.unitPrice,
+          leadTimeDays: bravoTerms.leadTimeDays,
+          freightPerShipment: bravoTerms.freightPerShipment,
+          priceBasis: bravoTerms.priceBasis,
+          validityDate: new Date(bravoTerms.validityDate),
           matchStatus: "EQUIVALENT",
+          source: { replyId: bravoReply.id, row: bravoTerms },
         })
       ).id;
+      const bareSupplier = await db.supplier.create({
+        data: {name:"Unscoped Freight", email:"unscoped-freight@example.test", status:"ACTIVE", identityStatus:"VERIFIED"},
+      });
+      const bareThread = await db.supplierThread.create({
+        data: {enquiryId, supplierId:bareSupplier.id, supplierEmail:bareSupplier.email!, status:"ACTIVE",
+          token:`tok-bare-${RUN}`, correlationToken:`corr-bare-${RUN}`},
+      });
+      offerBareFreight = (await makeOffer({
+        threadId:bareThread.id, supplierId:bareSupplier.id, supplierName:bareSupplier.name, enquiryItemId:item1,
+        unitPrice:1, leadTimeDays:1, freightPerShipment:5, priceBasis:"EX_WORKS",
+      })).id;
       offerExpired = (
         await makeOffer({
           threadId: threadC.id,
@@ -288,6 +340,20 @@ describe("Argus supplier selection and override", () => {
       expect(preview.previous.standardTotal).toBe(1250);
       expect(await db.sourcingAllocationPlan.count({ where: { enquiryId } })).toBe(plansBefore);
       expect(await db.outboundMessage.count()).toBe(outboundBefore);
+    });
+  });
+
+  it("cannot pin a bare freight amount even when the EXW goods are cheaper", async () => {
+    await runWithTenant({ organizationId:orgId, source:"test" }, async () => {
+      const before=await db.sourcingAllocationPlan.findFirstOrThrow({where:{enquiryId},orderBy:{version:"desc"}});
+      const outboxBefore=await db.outboundMessage.count();
+      const reason=/Ex-works standard freight.*explicit currency.*one-shipment declaration/i;
+      expect(await previewOfferSelection({enquiryId,offerVersionId:offerBareFreight})).toMatchObject({ok:false,error:reason});
+      expect(await applyOfferSelection({enquiryId,offerVersionId:offerBareFreight})).toMatchObject({ok:false,error:reason});
+      const after=await db.sourcingAllocationPlan.findFirstOrThrow({where:{enquiryId},orderBy:{version:"desc"}});
+      expect(after.id).toBe(before.id);
+      expect(Number(after.standardTotal)).toBe(1250);
+      expect(await db.outboundMessage.count()).toBe(outboxBefore);
     });
   });
 

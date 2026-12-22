@@ -6,6 +6,7 @@ import { getWhatsAppConnection } from "../integrations/whatsapp";
 import { sendWhatsAppText } from "../intake/whatsapp";
 import { isSenderExcluded } from "../workflow/enquiry";
 import { parseJson } from "../json";
+import { scopeRetainedCustomerEmail, type StoredHtmlReplyScope } from "../email/inboundBody";
 import { sendOutboundOnce } from "../outbound/messages";
 import { sha256 } from "../crypto";
 import { writeAudit } from "../audit";
@@ -16,8 +17,7 @@ import { enqueueJob } from "../workflow/jobs";
 import { JOB_TYPES } from "../constants";
 import { governorEnabled } from "../ai/governor";
 import { verifyOutboundDraft } from "../unattended/outboundGovernor";
-import { getRelevantCustomerPriceHistory } from "./customerPriceHistory";
-import { productSearchText, requiredSearchTokens, searchThreshold, searchTokens, tokenOverlap } from "../catalog/search";
+import { procurementUnit } from "../catalog/procurementUnits";
 export { getRelevantCustomerPriceHistory } from "./customerPriceHistory";
 import { whatsappDigits, whatsappPeerKey } from "./whatsAppHistory";
 
@@ -29,6 +29,18 @@ export async function priceReplyMode(): Promise<Mode> {
   if (mode === "AUTO") return "AUTO";
   return "DRAFT";
 }
+// An explicit WhatsApp AUTO opt-in predates procurement policies. Keep that
+// legacy route only in a tenant without a policy or with LEGACY_STANDING.
+// Check the inbound message's tenant again on delivery, including queued jobs.
+async function permitsUnreviewedWhatsAppPrice(organizationId: string): Promise<boolean> {
+  if (!organizationId) return false;
+  const policy = await db.sourcingPolicy.findUnique({
+    where: { organizationId }, select: { commercialWorkflow: true },
+  });
+  return policy === null || policy?.commercialWorkflow === "LEGACY_STANDING";
+}
+
+const OWNER_PRICE_APPROVAL = "The customer price reply is a final draft awaiting owner approval.";
 const WINDOW_MS = 24 * 60 * 60 * 1_000;
 const AUTO_WAIT_MS = 60_000;
 const MAX_QUANTITY = 100_000;
@@ -47,9 +59,9 @@ export function validReplyQuantity(quantity: number): boolean {
 }
 
 /** Only an unambiguous, single-product price request can trigger auto-send. */
-export function explicitPriceRequest(text: string): { product: string; quantity: number; unit: string } | null {
+function parseExplicitPriceRequest(text: string): { product: string; quantity: number; unit: string; skuOnly: boolean } | null {
   if (/[\r\n]/.test(text) || text.length > 450) return null;
-  const match = text.trim().match(/^(?:hello[!, ]+|hi[!, ]+)?(?:please\s+)?(?:price(?:\s+for|\s+of)?|how\s+much\s+for)\s*[:\-]?\s*(\d{1,6})(?:\s+(pcs|pieces?|kg|m|litres?|l|boxes?|sets?|bags?|drums?|rolls?|cartons?|pairs?)\s+(?:of\s+)?|\s*[x×]\s*)\s*(?:sku\s*[:#]?\s+)?(.+?)[?!]?$/i);
+  const match = text.trim().match(/^(?:hello[!, ]+|hi[!, ]+)?(?:please\s+)?(?:price(?:\s+for|\s+of)?|how\s+much\s+for)\s*[:\-]?\s*(\d{1,6})(?:\s+(pcs|pieces?|kg|m|litres?|l|boxes?|sets?|bags?|drums?|rolls?|cartons?|pairs?)\s+(?:of\s+)?|\s*[x×]\s*)\s*(?:(sku)\s*[:#]?\s+)?(.+?)[?!]?$/i);
   if (!match) {
     // A price check without an explicit quantity ("What is the price of X?")
     // is still an unambiguous single-product request; quote one piece.
@@ -57,14 +69,19 @@ export function explicitPriceRequest(text: string): { product: string; quantity:
     if (priceOf) {
       const product = priceOf[1].trim();
       if (product && product.length <= 200) {
-        return { quantity: 1, unit: "pcs", product };
+        return { quantity: 1, unit: "pcs", product, skuOnly: /^sku(?:\s|[:#])/i.test(product) };
       }
     }
     return null;
   }
   const quantity = Number(match[1]);
   if (!validReplyQuantity(quantity)) return null;
-  return { quantity, unit: normalizeUnit(match[2]), product: match[3].trim() };
+  return { quantity, unit: normalizeUnit(match[2]), product: match[4].trim(), skuOnly: Boolean(match[3]) };
+}
+
+export function explicitPriceRequest(text: string): { product: string; quantity: number; unit: string } | null {
+  const parsed = parseExplicitPriceRequest(text);
+  return parsed ? { product: parsed.product, quantity: parsed.quantity, unit: parsed.unit } : null;
 }
 
 export function renderPriceReply(input: {
@@ -88,97 +105,51 @@ export function renderPriceReply(input: {
   ].join("\n");
 }
 
-async function matchingProduct(value: string) {
-  const names = [...new Set([value, ...[" × ", " x ", "×", "x"].map((separator) =>
-    value.replace(/(?<=\d)\s*[x×]\s*(?=\d)/gi, separator),
-  )])];
-  const matches = await db.product.findMany({
-    where: { isDemo: false, OR: [{ sku: { equals: value, mode: "insensitive" } }, { name: { in: names, mode: "insensitive" } }] },
-    select: { id: true, name: true, sku: true },
-    take: 2,
-  });
-  if (matches.length === 1) return { id: matches[0].id };
-
-  // Fallback: tolerate wording differences between a customer's description
-  // (for example "MS 8.8 FULL THREAD BOLT (DIN-933) 6x12") and the stored
-  // product name ("MS 8.8 FT 6x12") by matching on normalised search tokens.
-  // Ambiguous results (more than one product with the same best score) still
-  // resolve to null so callers keep asking for clarification.
-  const queryTokens = searchTokens(value);
-  if (queryTokens.length === 0) return null;
-  const required = requiredSearchTokens(queryTokens);
-  const threshold = searchThreshold(queryTokens);
-  const candidates = await db.product.findMany({
-    where: { isDemo: false },
-    select: { id: true, name: true, sku: true },
-  });
-  const scored = candidates
-    .map((product) => {
-      const textTokens = searchTokens(productSearchText(product));
-      return { product, textTokens, score: tokenOverlap(queryTokens, textTokens) };
-    })
-    .filter((entry) => required.every((token) => entry.textTokens.includes(token)))
-    .filter((entry) => entry.score >= threshold)
-    .sort((a, b) => b.score - a.score || a.product.name.localeCompare(b.product.name));
-  if (scored.length === 0) return null;
-  const bestScore = scored[0].score;
-  const best = scored.filter((entry) => entry.score === bestScore);
-  return best.length === 1 ? { id: best[0].product.id } : null;
+/**
+ * Match the two typography forms of a written dimensional separator only.
+ * Preserve every other character, plus spacing, numbers, units and all specs.
+ * A unit-marked standalone dimension prevents normalizing model/SKU letters.
+ */
+function dimensionNameVariants(value: string): string[] {
+  const separators = [...value.matchAll(/(?<![\p{L}\p{N}_/-])m?\d+(?:[.,]\d+)?[ \t]*[x×](?=[ \t]*\d+(?:[.,]\d+)?[ \t]*(?:mm|cm|inch(?:es)?)(?![\p{L}\p{N}_/-]))/giu)]
+    .map(match => match.index + match[0].length - 1);
+  if (!separators.length || separators.length > 4) return [value];
+  return separators.reduce<string[]>((variants, index) => variants.flatMap(name =>
+    ["x", "×"].map(separator => name.slice(0, index) + separator + name.slice(index + 1))), [value]);
 }
 
-async function previousQuotationPrice(
-  product: { id: string; name: string; sku: string },
-  customerId: string | null,
-  unit: string,
-  quantity: number,
-): Promise<{ amountFils: number; createdAt: Date; quoteNumber: string; status: string; validityDate: Date | null } | null> {
-  let customerName: string | null = null;
-  if (customerId) {
-    try {
-      const c = await db.customer.findFirst({ where: { id: customerId }, select: { name: true } });
-      customerName = c?.name ?? null;
-    } catch { /* ignore */ }
-  }
-  if (!customerName) return null;
-  // Stock check: never quote a price when there isn't enough stock to fulfil.
-  try {
-    const prod = await db.product.findFirst({
-      where: { id: product.id, isDemo: false },
-      include: { stocks: true },
-    });
-    const now = new Date();
-    const stock = (prod?.stocks ?? []).reduce((sum: number, row: any) => sum +
-      (row.organizationId === prod?.organizationId && !isStockStale(row.lastUpdatedAt, now)
-        ? availableQuantity(row.quantityOnHand, row.quantityReserved)
-        : 0), 0);
-    if (stock < quantity) return null;
-  } catch { return null; }
-  try {
-    const quotations = await db.customerQuotation.findMany({
-      where: { customerName: { contains: customerName, mode: "insensitive" } },
-      orderBy: { createdAt: "desc" },
-      take: 15,
-      include: { items: true },
-    });
-    const productTokens = searchTokens(`${product.name} ${product.sku}`);
-    let best: { amountFils: number; createdAt: Date; quoteNumber: string; status: string; validityDate: Date | null } | null = null;
-    for (const q of quotations) {
-      for (const item of q.items) {
-        if (item.unitPrice == null || item.unitPrice <= 0) continue;
-        if (normalizeUnit(item.unit) !== unit) continue;
-        const itemTokens = searchTokens(item.description);
-        const overlap = tokenOverlap(productTokens, itemTokens);
-        if (productTokens.length > 0 && overlap < 0.4) continue;
-        const createdAt = q.createdAt;
-        if (!best || createdAt > best.createdAt) {
-          best = { amountFils: Math.round(item.unitPrice * 100), createdAt, quoteNumber: q.quoteNumber, status: q.status, validityDate: q.validityDate };
-        }
-      }
-    }
-    return best;
-  } catch {
-    return null;
-  }
+// Similarity is useful for RFQ discovery, never as identity for a customer price.
+async function matchingProduct(value: string, allowDimensionNameVariants = false) {
+  const names = allowDimensionNameVariants ? dimensionNameVariants(value) : [value];
+  const matches = await db.product.findMany({
+    where: { isDemo: false, OR: [
+      { sku: { equals: value, mode: "insensitive" } },
+      ...names.map(name => ({ name: { equals: name, mode: "insensitive" as const } })),
+    ] },
+    select: { id: true }, take: 2,
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+const lastQuoteReference = /^(?:(?:the )?same (?:item|product) (?:as|from|in)|(?:the )?same as|(?:the )?(?:item|product) (?:from|in)) (?:your|the) (?:last|previous) (?:quote|quotation)$/i;
+
+// Resolve identity only, from a single product on the last quotation actually sent
+// to this customer before their request. Never import its price, quantity or terms.
+async function lastQuotedProduct(customerId: string, organizationId: string, receivedAt: Date, unit: string) {
+  const quotes = await db.customerQuotation.findMany({
+    where: { organizationId, customerId, isDemo: false, status: "SENT", sentAt: { lt: receivedAt } },
+    orderBy: [{ sentAt: "desc" }, { id: "desc" }], take: 2,
+    select: { id: true, sentAt: true, items: { take: 2, select: {
+      description: true, specs: true, technicalNotes: true, certification: true, countryOfOrigin: true, unit: true,
+    } } },
+  });
+  const q = quotes[0];
+  if (!q?.sentAt || q.sentAt.getTime() === quotes[1]?.sentAt?.getTime() || q.items.length !== 1) return null;
+  const item = q.items[0];
+  if (item.specs?.trim() || item.technicalNotes?.trim() || item.certification?.trim() || item.countryOfOrigin?.trim() ||
+      !unit || procurementUnit(item.unit) !== unit || !item.description.trim()) return null;
+  const product = await matchingProduct(item.description.trim());
+  return product ? { product, quotationId: q.id } : null;
 }
 
 async function approvedPrice(productId: string, unit: string, quantity: number) {
@@ -223,7 +194,12 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
   if (isWhatsApp && (!message.toPhoneNumberId || !parseJson<{ whatsappPriceEligible?: boolean }>(message.rawMeta, {}).whatsappPriceEligible)) return null;
   if (isEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(message.fromAddress)) return null;
 
-  const exact = explicitPriceRequest(message.body);
+  // The shortcut below may queue supplier sourcing on an inventory miss.
+  // For an email thread with quoted history, use the normal scoped enquiry
+  // path instead of the shortcut's full-body/legacy single-line fallback.
+  if (isEmail && scopeRetainedCustomerEmail(message.body,message.subject,
+    parseJson<{htmlReplyScope?:StoredHtmlReplyScope}>(message.rawMeta,{}).htmlReplyScope).hasHistoricalBody) return null;
+  const exact = parseExplicitPriceRequest(message.body);
   const items = message.enquiry.items;
   const item = items.length === 1 ? items[0] : undefined;
   // Extracted product details can suggest a draft. Only the original, anchored
@@ -233,56 +209,15 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
     : null);
   if (!request || request.quantity == null || request.quantity <= 0 || (!exact && items.length !== 1)) return null;
 
-  const customerKey = whatsappDigits(message.fromAddress);
-  // Retrieve a small, relevant slice of historical commercial observations.
-  // This never sends anything and never replaces the approved price below.
-  const history = await getRelevantCustomerPriceHistory({
-    customerId: message.enquiry.customerId,
-    customerPhone: isEmail ? null : message.fromAddress,
-    product: request.product,
-    quantity: request.quantity,
-    unit: request.unit,
-    limit: 8,
-  });
-
-  // Resolve contextual product references such as "same as last time" from
-  // unambiguous historical evidence. A correct product match still does not
-  // make an old price valid.
-  let resolvedProduct = request.product;
-  let product = await matchingProduct(resolvedProduct);
-  if (!product) {
-    const candidateIds = [...new Set(history.filter((row) => row.productId).map((row) => row.productId as string))];
-    const contextual = /same as (?:last time|before)|another \d+|we bought|last month|same spec/i.test(resolvedProduct);
-    if (candidateIds.length === 1) {
-      const candidate = history.find((row) => row.productId === candidateIds[0]);
-      resolvedProduct = candidate?.sku ?? candidate?.productName ?? resolvedProduct;
-      request.product = resolvedProduct;
-      product = await matchingProduct(resolvedProduct);
-    } else if (contextual && candidateIds.length > 1) {
-      await writeAudit({
-        action: "whatsapp.price_reply_ambiguous_history",
-        entityType: "Enquiry",
-        entityId: message.enquiry.id,
-        meta: { candidateProductIds: candidateIds, customerKey },
-      });
-      try {
-        await db.enquiry.update({
-          where: { id: message.enquiry.id },
-          data: { status: "NEEDS_REVIEW", requiresReview: true, reviewReason: "Multiple previous products match this request; clarification is required." },
-        });
-      } catch {
-        // Best-effort status update.
-      }
-      return null;
-    }
-  }
+  // Keep the buyer-authored request immutable. A unique fuzzy match, unrelated
+  // historical SKU or ambiguous previous quote is not a reason to interrupt either
+  // person or fabricate a price. Fall back to the regular procurement worker.
+  const referential = Boolean(exact && lastQuoteReference.test(exact.product));
+  const prior = referential && message.enquiry.customerId
+    ? await lastQuotedProduct(message.enquiry.customerId, message.organizationId, message.receivedAt, request.unit)
+    : null;
+  const product = referential ? prior?.product : await matchingProduct(request.product, Boolean(exact && !exact.skuOnly));
   if (!product) return null;
-
-  const productRecord = await db.product.findFirst({
-    where: { id: product.id },
-    select: { id: true, name: true, sku: true },
-  });
-  if (!productRecord) return null;
 
   // If the item isn't available, don't quote a price. Instead kick off
   // sourcing so supplier options can be gathered and a quotation sent later.
@@ -314,29 +249,12 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
   } catch { /* best-effort */ }
 
   const snapshot = await approvedPrice(product.id, request.unit, request.quantity);
-  const quotationFallback = !snapshot
-    ? await previousQuotationPrice(productRecord, message.enquiry.customerId, request.unit, request.quantity)
-    : null;
-  if (!snapshot && !quotationFallback) return null;
-
-  const usedQuotation = !snapshot && !!quotationFallback;
-  const priceAmountFils = snapshot ? snapshot.price.amountFils : quotationFallback!.amountFils;
-  const priceVersion = snapshot ? snapshot.price.updatedAt : quotationFallback!.createdAt;
-  const priceBody = snapshot
-    ? snapshot.body
-    : `${renderPriceReply({ product: productRecord.name, quantity: request.quantity, unit: request.unit, amountFils: quotationFallback!.amountFils, taxTreatment: "EXCLUDED" })}\n\nNote: price based on previous quotation ${quotationFallback!.quoteNumber} dated ${quotationFallback!.createdAt.toISOString().slice(0, 10)}. Subject to confirmation.`;
-
-  // Automation: allow auto-send of quotation-based replies only when the
-  // quotation is recent, still valid, and was actually sent/approved.
-  const quotationAutoEligible = usedQuotation && (() => {
-    const q = quotationFallback!;
-    const ageDays = (Date.now() - q.createdAt.getTime()) / 86400000;
-    if (ageDays > 30) return false;
-    if (q.validityDate && q.validityDate.getTime() < Date.now()) return false;
-    if (!["APPROVED", "SENT"].includes(q.status)) return false;
-    return true;
-  })();
-  const autoReply = snapshot ? snapshot.price.autoReply : quotationAutoEligible;
+  // Historical quote amounts are context, never a substitute for a currently
+  // applicable approved price in this shortcut. The full RFQ route may source a fresh offer.
+  if (!snapshot) return null;
+  const priceVersion = snapshot.price.updatedAt;
+  const priceBody = snapshot.body;
+  const autoReply = snapshot.price.autoReply && !prior;
 
   await writeAudit({
     action: "whatsapp.price_reply_prepared",
@@ -346,18 +264,17 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
       productId: product.id,
       quantity: request.quantity,
       unit: request.unit,
-      priceSource: usedQuotation ? "PREVIOUS_QUOTATION" : "APPROVED_SELLING_PRICE",
-      quotationRef: usedQuotation ? quotationFallback!.quoteNumber : null,
-      historicalRecords: history.length,
-      historicalAffectedReply: history.length > 0,
-      historicalEvidence: history.slice(0, 5).map((row) => ({
-        id: row.id, source: row.source, approved: row.approved, rank: row.rank, product: row.productName ?? row.sku, priceText: row.priceText,
-      })),
+      priceSource: "APPROVED_SELLING_PRICE",
+      identitySource: prior ? "CUSTOMER_LAST_SENT_QUOTATION" : "EXACT_CATALOGUE",
+      quotationRef: prior?.quotationId ?? null,
+      authoredProduct: request.product,
+      sourceMessageId: message.id,
+      sourceBodyHash: sha256(message.body),
     },
   });
   const data = {
     productId: product.id, quantity: request.quantity, unit: request.unit,
-    priceVersion, body: priceBody, exactTextMatch: Boolean(exact), lastDetail: null,
+    priceVersion, body: priceBody, exactTextMatch: Boolean(exact) && !prior, lastDetail: null,
   };
   await db.customerPriceReply.createMany({ data: [{ messageId: message.id, ...data }], skipDuplicates: true });
   if (refresh) await db.customerPriceReply.updateMany({
@@ -365,7 +282,8 @@ export async function prepareCustomerPriceReply(enquiryId: string, refresh = fal
     data: { ...data, exactTextMatch: false },
   });
   const draft = await db.customerPriceReply.findFirst({ where: { messageId: message.id } });
-  if (isWhatsApp && draft?.status === "DRAFT" && mode === "AUTO" && draft.exactTextMatch && autoReply && !refresh) {
+  if (isWhatsApp && draft?.status === "DRAFT" && mode === "AUTO" && draft.exactTextMatch && autoReply && !refresh &&
+      await permitsUnreviewedWhatsAppPrice(message.organizationId)) {
     await enqueueJob({
       type: JOB_TYPES.WHATSAPP_PRICE_REPLY, payload: { replyId: draft.id, enquiryId },
       idempotencyKey: `whatsapp-price:${draft.id}`, runAfter: new Date(Date.now() + AUTO_WAIT_MS), maxAttempts: 2,
@@ -390,6 +308,9 @@ async function checkSend(id: string, expectedReview: string | null) {
     return { ok: false as const, detail: "The draft changed or sending is disabled." };
   }
   const { message } = draft;
+  if (expectedReview === null && !await permitsUnreviewedWhatsAppPrice(message.organizationId)) {
+    return { ok: false as const, detail: OWNER_PRICE_APPROVAL };
+  }
   const recipient = whatsappDigits(message.fromAddress);
   const [connection, excluded, snapshot] = await Promise.all([
     getWhatsAppConnection(),
@@ -455,13 +376,16 @@ export async function sendCustomerPriceReply(id: string, expectedReview: string 
       return { ok: false as const, detail: decision.reason };
     }
   }
+  const operationKey = `whatsapp-price:${ready.draft.messageId}`;
+  let withheldBeforeProvider = false;
   const result = await sendOutboundOnce({
-    operationKey: `whatsapp-price:${ready.draft.messageId}`, kind: "CUSTOMER_PRICE_REPLY",
+    operationKey, kind: "CUSTOMER_PRICE_REPLY",
     channel: "WHATSAPP", recipient: ready.recipient, body: ready.draft.body,
     relatedType: "CustomerPriceReply", relatedId: id, maxAttempts: 1,
   }, async () => {
     const latest = await checkSend(id, expectedReview);
     if (!latest.ok || latest.draft.body !== ready.draft.body || latest.recipient !== ready.recipient) {
+      withheldBeforeProvider = !latest.ok && latest.detail === OWNER_PRICE_APPROVAL;
       return { outcome: "FAILED_SAFE", error: latest.ok ? "The reply changed before sending." : latest.detail };
     }
     const sent = await sendWhatsAppText(latest.recipient, latest.draft.body, {
@@ -475,6 +399,20 @@ export async function sendCustomerPriceReply(id: string, expectedReview: string 
       ? { outcome: "UNKNOWN", error: "Meta did not return a confirmed message ID. Check the conversation before resending." }
       : { outcome: "FAILED_SAFE", error: "Meta refused the price reply. Review the conversation before retrying manually." };
   });
+  // The tenant can enable owner approvals after the outbox claim but before
+  // delivery. Only unwind this operation's own definite BEFORE-provider veto,
+  // never a provider response, uncertain/accepted delivery, or another claim.
+  if (withheldBeforeProvider && result.messageId && result.detail === OWNER_PRICE_APPROVAL &&
+      (result.status === "FAILED_SAFE" || result.status === "EXHAUSTED")) {
+    await db.outboundMessage.updateMany({
+      where: { id: result.messageId, organizationId: ready.draft.message.organizationId,
+        operationKey, kind: "CUSTOMER_PRICE_REPLY", relatedId: id, status: "FAILED_SAFE",
+        lastError: OWNER_PRICE_APPROVAL, providerMessageId: null, sentAt: null, claimToken: null },
+      data: { status: "PENDING", attempts: 0, nextAttemptAt: null },
+    });
+    await db.customerPriceReply.updateMany({ where: { id, status: "DRAFT" }, data: { lastDetail: OWNER_PRICE_APPROVAL } });
+    return { ok: false as const, detail: OWNER_PRICE_APPROVAL };
+  }
   const sent = result.status === "SENT" || result.status === "ALREADY_SENT";
   if (result.status !== "IN_PROGRESS") {
     await db.customerPriceReply.updateMany({
@@ -494,7 +432,7 @@ export async function sendCustomerPriceReplyEmail(id: string, expectedReview: st
   if (!draft || draft.status !== "DRAFT") return { ok: false, detail: "The draft is no longer available." };
   const mode = await priceReplyMode();
   if (mode === "OFF") return { ok: false, detail: "Price replies are disabled." };
-  if (expectedReview !== null && priceReplyReviewKey(draft) !== expectedReview) {
+  if (!expectedReview || priceReplyReviewKey(draft) !== expectedReview) {
     return { ok: false, detail: "The draft changed. Review and refresh it before sending." };
   }
   const { message } = draft;

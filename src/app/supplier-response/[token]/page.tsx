@@ -48,6 +48,10 @@ export default async function SupplierResponsePage({
         <Notice tone="ok" title="Thank you — your quotation was received">
           {companyName} procurement will review your price and contact you if anything needs clarification.
         </Notice>
+      ) : quote.items.length > 1 ? (
+        <Notice tone="warn" title="This RFQ has multiple items">
+          Reply to the RFQ email with a separate price for each line. A single price cannot be assigned to this group.
+        </Notice>
       ) : (
         <>
           {flags.error ? <Notice tone="danger" title="Could not submit">{flags.error}</Notice> : null}
@@ -73,7 +77,7 @@ export default async function SupplierResponsePage({
               </label>
               <label className="block text-xs text-soft">
                 Currency *
-                <input name="currency" defaultValue="AED" maxLength={3} required className={`${inputClass} mt-1`} />
+                <input name="currency" placeholder="e.g. AED" maxLength={3} required className={`${inputClass} mt-1`} />
               </label>
               <label className="block text-xs text-soft">
                 Minimum order quantity
@@ -85,7 +89,8 @@ export default async function SupplierResponsePage({
               </label>
               <label className="block text-xs text-soft">
                 Does your price include delivery? *
-                <select name="priceBasis" defaultValue="DELIVERED" className={`${inputClass} mt-1`}>
+                <select name="priceBasis" required defaultValue="" className={`${inputClass} mt-1`}>
+                  <option value="" disabled>Choose delivery basis</option>
                   <option value="DELIVERED">Yes — the unit price includes delivery</option>
                   <option value="EX_WORKS">No — freight is extra / not stated</option>
                 </select>
@@ -96,7 +101,7 @@ export default async function SupplierResponsePage({
               </label>
               <label className="block text-xs text-soft">
                 Quote valid for (days)
-                <input name="validityDays" inputMode="numeric" defaultValue="14" className={`${inputClass} mt-1 tabular`} />
+                <input name="validityDays" inputMode="numeric" placeholder="Days from submission" className={`${inputClass} mt-1 tabular`} />
               </label>
             </div>
             <div className="rounded-control border border-line bg-elevated/40 px-3 py-3">
@@ -159,11 +164,11 @@ export default async function SupplierResponsePage({
                 <input name="quantityAvailable" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
               </label>
               <label className="block text-xs text-soft">
-                Other charges
+                Other charges (enter 0 if none or included)
                 <input name="otherCharges" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
               </label>
               <label className="block text-xs text-soft">
-                Taxes / VAT
+                Additional taxes / VAT (enter 0 if none or included)
                 <input name="taxes" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
               </label>
               <label className="block text-xs text-soft">

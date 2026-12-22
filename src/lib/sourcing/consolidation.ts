@@ -3,6 +3,7 @@ import { normalizeGrade, normalizeMaterial, normalizeSize } from "../catalog/nor
 import { parseIndustrialSpecJson } from "../catalog/industrialSpec";
 import { parseFastenerSpecJson } from "../fasteners/spec";
 import { procurementUnit } from "../catalog/procurementUnits";
+import type { BodyCatalogueIdentity } from "./bodyCatalogueIdentity";
 
 /**
  * Deterministic industrial demand normalisation.
@@ -47,6 +48,7 @@ type ItemLike = {
   standard?: string | null;
   unit?: string | null;
   industrialSpecJson?: string | null;
+  verifiedBodyCatalogueIdentity?: BodyCatalogueIdentity | null;
   fastenerSpecJson?: string | null;
 };
 
@@ -121,11 +123,14 @@ export function normalizeDemandSpec(item: ItemLike, context?: {
     : null;
   return {
     description: item.description.replace(/\s+/g, " ").trim(),
-    variantIdentity: variantIdentity(spec),
+    variantIdentity: item.verifiedBodyCatalogueIdentity
+      ? JSON.stringify([variantIdentity(spec) ?? "", originalDemandIdentity(item.verifiedBodyCatalogueIdentity.makerLabel),
+          originalDemandIdentity(item.verifiedBodyCatalogueIdentity.partNumber)])
+      : variantIdentity(spec),
     category: clean(item.category) ?? firstString(spec, ["category", "productCategory", "type"]),
     brand: clean(item.brand) ?? firstString(spec, ["brand", "manufacturer"]),
-    manufacturer: firstString(spec, ["manufacturer", "maker", "brand"]),
-    partNumber: firstString(spec, ["partNumber", "partNo", "mpn", "model"]),
+    manufacturer: item.verifiedBodyCatalogueIdentity?.makerLabel ?? firstString(spec, ["manufacturer", "maker", "brand"]),
+    partNumber: item.verifiedBodyCatalogueIdentity?.partNumber ?? firstString(spec, ["partNumber", "partNo", "mpn", "model"]),
     sku: firstString(spec, ["sku", "catalogueNo", "catalogNo", "code"]),
     material: materialRaw ? normalizeMaterial(materialRaw) : null,
     grade: gradeRaw ? normalizeGrade(gradeRaw) : null,

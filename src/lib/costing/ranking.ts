@@ -48,7 +48,7 @@ export function evaluateOffer(offer: RankableOffer, input: RankInput): Evaluatio
   else blockers.push("This offer does not match the requested specification.");
 
   if (offer.supplierStatus === "BLOCKED") blockers.push("Supplier is blocked.");
-  if (offer.unitPrice == null || offer.unitPrice <= 0) blockers.push("No price is published or confirmed.");
+  if (offer.unitPrice == null || !Number.isFinite(offer.unitPrice) || offer.unitPrice <= 0) blockers.push("No price is published or confirmed.");
   if (!offer.landed.currencyKnown) blockers.push("The offer does not state a currency.");
 
   if (offer.quantityAvailable != null && offer.quantityAvailable < input.requiredQuantity) {
@@ -119,7 +119,10 @@ export function rankOffers<T extends RankableOffer>(offers: T[], input: RankInpu
 
   const complete = evaluated
     .filter((entry) => entry.evaluation.rankable && entry.offer.landed.total != null)
-    .sort((a, b) => (a.offer.landed.total ?? 0) - (b.offer.landed.total ?? 0));
+    .sort((a, b) => (a.offer.landed.total ?? 0) - (b.offer.landed.total ?? 0) ||
+      Number(b.offer.matchStatus === "EXACT") - Number(a.offer.matchStatus === "EXACT") ||
+      (a.offer.leadTimeDays ?? Number.POSITIVE_INFINITY) - (b.offer.leadTimeDays ?? Number.POSITIVE_INFINITY) ||
+      a.offer.id.localeCompare(b.offer.id));
 
   complete.forEach((entry, index) => {
     entry.rank = index + 1;

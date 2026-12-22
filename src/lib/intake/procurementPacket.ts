@@ -1,3 +1,5 @@
+import { visualCoverageIssue } from "./visualSourceCoverage";
+import { decisiveCurrentIntent } from "../ai/currentMessageIntent";
 import { finalizeItems, parseLineItems, type ExtractionOutput, type ItemDraft, type SourceDocument } from "../ai/extract";
 import { attachRowEvidence } from "../ai/rowEvidence";
 import { extractCustomerContext, extractResponseDeadline, hasProductEvidence, parseStatedDate, normalizeDescriptionForComparison } from "../ai/segmentation";
@@ -6,6 +8,7 @@ import { hasValveTypePrefix } from "../catalog/categories";
 import { valveOperationFromLine, valveTypeFromLine } from "../catalog/valveIntake";
 import { normalizeSize } from "../catalog/normalize";
 import { readDemandTable, type DemandRow } from "./procurementTable";
+import { authoredBoltDescriptionConflict, indexedBodyNoteConflicts } from "./indexedBodyNoteConflicts";
 import { indexTechnicalClauses, rankTechnicalClauses, type ClauseCandidate } from "./technicalClauses";
 
 type Role = "PROCUREMENT_DEMAND" | "TECHNICAL_REFERENCE" | "CORRESPONDENCE" | "UNKNOWN";
@@ -40,6 +43,8 @@ export type PacketItem = ItemDraft & {
   technicalEvidence: FieldProvenance[];
   technicalCandidates: ClauseCandidate[];
   procurementIssues: string[];
+  /** Literal body evidence only. Never used as an exact stock or RFQ match. */
+  authoredFastenerWording?: AuthoredFastenerWording;
 };
 
 const specification = /technical specification|engineering standard|piping and pipeline valves|scope of this specification|manufacturer(?:'s)? catalog(?:ue)?|installation requirements|inspection and testing/i;
@@ -47,6 +52,47 @@ const normative = /\b(?:shall|must comply|applicable standards|table of contents
 const orderContext = /\b(?:material take[ -]?off|bill of quantit(?:y|ies)|purchase order|rfq (?:schedule|line items)|procurement schedule|material requisition|mto|boq)\b/i;
 const sample = /(?:^|[\s(])(?:sample|example|illustrative|template|catalogue|catalog)\b/i;
 
+
+const visualReferenceName = /\b(?:brochures?|catalog(?:ue)?s?|data ?sheets?|technical specifications?|company profiles?)\b/i;
+const visualScheduleName = /\b(?:rfq|boq|mto|(?:material|purchase) requisition|line items?|(?:requested )?(?:items?|products?|parts?|materials?) (?:list|schedule)|bill of (?:materials|quantit(?:y|ies))|(?:quote|procurement) schedule)\b/i;
+const quoteRequest = /\b(?:request for (?:a )?quot(?:ation|e)|(?:please|kindly|pls|(?:can|could|would) you)\s+(?:please\s+)?(?:quote|price|(?:send|provide|submit|share|offer)(?:\s+(?:me|us|your|a|the|best|competitive)){0,5}\s+(?:price|pricing|quote|quotation|offer)))\b/i;
+const attachmentMention = /\b(?:attach(?:ed|ments?)|enclos(?:ed|ures?)|(?:see|shown in|listed in|from|as per|in) (?:the |this )?(?:images?|photos?|pictures?|scans?|screenshots?|sheets?))\b/i;
+const visualMention = /\b(?:images?|photos?|pictures?|scans?|screenshots?)\b/i;
+const demandMention = /\b(?:bom|boq|mto|(?:items?|products?|parts?|materials?) (?:list|schedule)|bill of materials|(?:requested|required) (?:items?|products?|parts?|materials?|quantities))\b/i;
+
+const readableName = (filename: string) => filename.replace(/\.[a-z0-9]{1,8}$/i, "").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[^a-z0-9]+/gi, " ").trim();
+
+function isDecorativeImage(document: SourceDocument): boolean {
+  // Inline placement and filenames cannot distinguish a quote screenshot from a logo.
+  // A decoded single pixel cannot contain a readable product schedule.
+  return document.kind === "image" && document.metadata?.frameCount === 1 &&
+    document.metadata.width === 1 && document.metadata.height === 1 && !document.text.trim();
+}
+
+const completedTransaction = /\b(?:tax invoice|commercial invoice|delivery order|delivery note|packing list|goods received note|signed delivery|payment receipt)\b/i;
+
+export const visualDemandIssue = (filename: string) => filename + ": Verify the image-derived products and quantities before sourcing.";
+
+function visualScheduleCandidate(document: SourceDocument): boolean {
+  if (!(document.kind === "image" || document.kind === "pdf") || !document.images?.some(Boolean) ||
+    document.recoveredFromSaved || isDecorativeImage(document) || visualReferenceName.test(readableName(document.filename)) ||
+    completedTransaction.test(readableName(document.filename)) || completedTransaction.test(document.text.slice(0, 360))) return false;
+  if (document.kind !== "image") return true;
+  const { width, height } = document.metadata ?? {};
+  return !(typeof width === "number" && typeof height === "number" &&
+    (width < 120 || height < 55 || (height < 150 && width / height > 5)));
+}
+
+function currentQuoteContext(email: { body: string; subject?: string | null }) {
+  const body = email.body.slice(0, 12000).split(/^\s*(?:>|From\s*:|On .+ wrote:|[- ]{2,}(?:original|forwarded) message|(?:(?:thanks|thank you)[\t \u00a0]*(?:&|and)[\t \u00a0]*)?(?:kind regards|best regards|regards|sincerely)[\t \u00a0]*[,!]?[\t \u00a0]*\r?$)/im)[0];
+  const subject = email.subject ?? "";
+  const intent = decisiveCurrentIntent({hasAttachments:true}, {
+    body,subject:"",hasHistory:false,authoredLineCount:body.split(/\r?\n/).length,
+  });
+  const bodyRequestsQuote = intent?.classification === "RFQ" || !intent && quoteRequest.test(body);
+  const explicit = bodyRequestsQuote || quoteRequest.test(subject) || /\b(?:RFQ|quot(?:e|ation) request)\b/i.test(subject);
+  return { body, subject, explicit, bodyRequestsQuote };
+}
 export function classifyProcurementPacket(
   documents: SourceDocument[],
   email: { id: string; body: string; subject?: string | null },
@@ -57,6 +103,22 @@ export function classifyProcurementPacket(
   }];
   const rows: SourceRow[] = [];
   const demandDocuments: SourceDocument[] = [];
+  const visionReviewDocuments: SourceDocument[] = [];
+  const quoteContext = currentQuoteContext(email);
+  const visualCandidates = quoteContext.explicit ? documents.filter(visualScheduleCandidate) : [];
+  const currentRequest = quoteContext.subject + " " + quoteContext.body;
+  const mentionsAttachment = attachmentMention.test(currentRequest) && !/\bfor (?:your )?reference only\b/i.test(quoteContext.body);
+  const singleFile = documents.filter((document) => !isDecorativeImage(document)).length === 1;
+  const singleImageRequested = visualCandidates.length === 1 && (
+    singleFile || visualMention.test(currentRequest) ||
+    (demandMention.test(currentRequest) && documents.every((document) => document.kind === "image"))
+  );
+  // At most two explicitly associated companion images can be classified as
+  // non-demand by both independent readers, handling unlabeled inline logos.
+  const namedVisualSchedule = visualCandidates.some(doc=>
+    currentRequest.toLowerCase().includes(doc.filename.toLowerCase()) ||
+    (mentionsAttachment && visualScheduleName.test(readableName(doc.filename))),
+  );
   const references: SourceDocument[] = [];
   const issues: string[] = [];
   for (const document of documents) {
@@ -67,6 +129,10 @@ export function classifyProcurementPacket(
         ...(documentType ? { documentType } : {}) });
       if (outcome === "REVIEW") issues.push(`${document.filename}: ${rationale}`);
     };
+    if (isDecorativeImage(document)) {
+      decision("CORRESPONDENCE", 0.95, "The decoded single-pixel image contains no product schedule.", "SKIP");
+      continue;
+    }
     const preamble = document.text.slice(0, 14000);
     const isReference = specification.test(preamble) && (normative.test(preamble) || /catalog/i.test(preamble));
     const delimited = document.kind !== "excel" || ["CSV", "TSV"].includes(document.format ?? "");
@@ -116,8 +182,50 @@ export function classifyProcurementPacket(
         /^\s*\d+(?:[.,]\d+)?\s+(?:pcs?|each|nos|ea|sets?|kg|lot)\b/i.test(line) && hasProductEvidence(line));
     if (document.kind !== "excel" && ((directlyRequested && flattenedSchedule) || (explicitLines && !forwarded)) && !sample.test(preamble.slice(0, 450))) {
       demandDocuments.push(document);
+      if (document.kind === "image") {
+        visionReviewDocuments.push(document);
+        issues.push(visualDemandIssue(document.filename));
+        const coverage = visualCoverageIssue(document);
+        if (coverage) issues.push(document.filename + ": " + coverage);
+      }
       decision("PROCUREMENT_DEMAND", 0.85, "A demand schedule or explicitly quantified product line supports a document demand reading.", "READ_DEMAND");
       continue;
+    }
+    if (visualCandidates.includes(document)) {
+      const nameMentioned = Boolean(document.filename && currentRequest.toLowerCase().includes(document.filename.toLowerCase()));
+      const labelSuggestsSchedule = visualScheduleName.test(readableName(document.filename)) || flattenedSchedule;
+      // If several files are present, a generic "please quote attached" does
+      // not tell us which of them is demand. Require a filename, schedule
+      // signal, or unambiguous reference to the single image.
+      const { width, height } = document.metadata ?? {};
+      // A short quote request often contains the schedule as its only large
+      // image, without literally saying "attached". This widens reading only.
+      const soleSubstantialPhoto = document.kind === "image" && singleFile && quoteRequest.test(quoteContext.body) &&
+        !/\b(?:for (?:your )?reference only|do not quote|no quote needed)\b/i.test(quoteContext.body) &&
+        typeof width === "number" && typeof height === "number" && width >= 300 && height >= 140 && width / height <= 5;
+      // A short, explicit current request can send an image-only packet with
+      // no written attachment marker. Read its bounded substantial images as
+      // candidates. Other images remain unresolved until separately accounted
+      // for; neither size nor the mere presence of an image can release a hold.
+      const implicitImagePacket = document.kind === "image" && quoteContext.bodyRequestsQuote &&
+        quoteContext.body.length <= 420 && visualCandidates.length <= 3 &&
+        documents.every(doc=>doc.kind==="image") &&
+        visualCandidates.some(doc=>{
+          const size = doc.metadata;
+          return typeof size?.width==="number" && typeof size.height==="number" &&
+            size.width >= 300 && size.height >= 140 && size.width / size.height <= 5;
+        }) &&
+        !/\b(?:for (?:your )?reference only|do not quote|no quote needed)\b/i.test(quoteContext.body);
+      const companionPhoto = namedVisualSchedule && visualCandidates.length <= 3 && document.kind === "image";
+      if (nameMentioned || (mentionsAttachment && (labelSuggestsSchedule || singleImageRequested)) || soleSubstantialPhoto || companionPhoto || implicitImagePacket) {
+        demandDocuments.push(document);
+        visionReviewDocuments.push(document);
+        decision("UNKNOWN", 0.55, "The quote request points to an image or scan that may contain the product list. Read the image and verify the products and quantities before sourcing.", "READ_DEMAND");
+        issues.push(visualDemandIssue(document.filename));
+        const coverage = visualCoverageIssue(document);
+        if (coverage) issues.push(document.filename + ": " + coverage);
+        continue;
+      }
     }
     if (forwarded) {
       decision("CORRESPONDENCE", 0.97, "Forwarded message without an identifiable procurement schedule.", "CONTEXT_ONLY");
@@ -125,7 +233,7 @@ export function classifyProcurementPacket(
     }
     decision("UNKNOWN", 0.35, "No sufficiently clear procurement schedule or technical-reference structure was found.", "REVIEW");
   }
-  return { decisions, rows, demandDocuments, references, issues };
+  return { decisions, rows, demandDocuments, visionReviewDocuments, references, issues };
 }
 
 const valueOf = (row: SourceRow, field: string) => row.fields[field]?.value?.toString().trim() || null;
@@ -254,17 +362,88 @@ function technicalEvidence(row: SourceRow, baseline: ItemDraft, references: Sour
   return evidence;
 }
 
-function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: Set<string>, clauses: ClauseCandidate[]): PacketItem {
+/**
+ * A verified authored-body row may spell the noun before its qualifier and
+ * put the standard in its own additional-details cell. Bind that single
+ * corroborated product identity without flattening metadata or adjacent rows.
+ */
+function verifiedBodyHexBolt(row: SourceRow) {
+  if (row.issues.length || valueOf(row, "standard")) return null;
+  const noun = row.description.trim().match(/^(?:bolts?[\s,;:\-]+hex(?:agon(?:al)?)?(?:[\s,;:\-]+head)?|hex(?:agon(?:al)?)?(?:[\s,;:\-]+head)?[\s,;:\-]+bolts?)\b/i)?.[0];
+  if (!noun) return null;
+  const detailCells = Object.entries(row.otherFields ?? {}).filter(([column]) =>
+    /^(?:additional details|additional description|technical details)(?:\s+\[[A-Z]+\d+\])?$/i.test(column.trim()));
+  if (detailCells.length !== 1) return null;
+  const cell = detailCells[0][1];
+  if (cell.hidden || cell.mergedFrom || cell.formula || typeof cell.value !== "string") return null;
+  const detail = cell.value.trim();
+  const combined = row.description + " " + detail;
+  if (/\b(?:not|except|alternative|instead|equivalent|reference only|replac\w*|substitut\w*|or|nuts?|washers?|studs?|anchors?|assembl\w*|kits?|socket|allen|u[ -]?bolts?|t[ -]?bolts?|countersunk|flanged?|partial(?:ly)?)\b/i.test(combined)) return null;
+  const standard = detail.match(/\bDIN\s*933\b/i)?.[0];
+  if (!standard || /\bDIN\s*933\s*[/–-]\s*\d/i.test(detail)) return null;
+  // More than one standards token may express a different design or an
+  // alternative. Keep the existing hold rather than choose between them.
+  const standards = [...combined.matchAll(/\b(?:DIN|ISO|ASTM|ASME|ANSI|JIS|BS(?:\s+EN)?|EN)\s*[.-]?\s*[A-Z]?\d{2,6}(?:[-.:]\d+)?\b/gi)];
+  if (standards.length !== 1 || !/^DIN\s*933$/i.test(standards[0][0])) return null;
+  return { noun, standard };
+}
+
+export type AuthoredFastenerWording = {
+  scope: "AUTHORED_BODY_DESCRIPTION_ONLY";
+  sourceDocumentId: string;
+  rowRef: string;
+  statedKind: "SELF_LOCKING_NUT" | "TAPPING_BOLT" | "NUT_BOLT_PAIR";
+  statedPhrase: string;
+  canonicalFamily: "LOCK_NUT" | null;
+  materialLiteral: string | null;
+  threadCoverageLiteral: string | null;
+};
+
+/** Descriptive observations from the proved description cell only.
+ * A pair is not a stock SKU, a tapping bolt is not a hex bolt, and naming a
+ * lock nut doesn't name its locking mechanism or all of its specifications. */
+function authoredFastenerWording(row: SourceRow, rowRef: string): AuthoredFastenerWording | null {
+  if(row.issues.length || row.quantity==null || row.quantity<=0 || !row.unit || row.description.length>240) return null;
+  const description=row.description.trim();
+  if(/\b(?:not|except|excluding|instead|alternatives?|either|or|equivalent|without|suitable for|for use with|refer to|substitut\w*)\b|[<>@\r\n]/i.test(description)) return null;
+  const lead=/^(SS|MS)\s+/i.exec(description);
+  const product=description.slice(lead?.[0].length??0);
+  const candidates: [AuthoredFastenerWording["statedKind"],RegExp][]=[
+    ["SELF_LOCKING_NUT",/^self[ -]+locking\s+nuts?\b/i],
+    ["TAPPING_BOLT",/^tapping\s+bolts?\b/i],
+    ["NUT_BOLT_PAIR",/^(?:nuts?\s*(?:&|\+|and\b)\s*bolts?|bolts?\s*(?:&|\+|and\b)\s*nuts?)\b/i],
+  ];
+  for(const [statedKind,pattern] of candidates){
+    const noun=pattern.exec(product)?.[0];
+    if(!noun)continue;
+    const rest=product.slice(noun.length);
+    if(/\b(?:bolts?|nuts?|washers?|studs?|rods?|screws?|anchors?)\b|[&+]/i.test(rest))return null;
+    const written=[...rest.matchAll(/\bfull(?:y)?[ -]+thread(?:ed)?\b/gi)];
+    const threadCoverageLiteral=statedKind==="TAPPING_BOLT"&&written.length===1&&
+      !/\b(?:half|partial(?:ly)?|part)[ -]+thread(?:ed)?\b/i.test(rest)?written[0][0]:null;
+    return {scope:"AUTHORED_BODY_DESCRIPTION_ONLY",sourceDocumentId:row.sourceDocumentId,rowRef,
+      statedKind,statedPhrase:noun,canonicalFamily:statedKind==="SELF_LOCKING_NUT"?"LOCK_NUT":null,
+      materialLiteral:lead?.[1]??null,threadCoverageLiteral};
+  }
+  return null;
+}
+
+function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: Set<string>, clauses: ClauseCandidate[],
+  verifiedAuthoredBodyDocumentId?: string): PacketItem {
   const description = row.description.trim() ? row.description : `Unspecified product (row ${row.rowNumber})`;
   const sourceRef = [row.filename, row.sheet ? `sheet "${row.sheet}"` : null, row.page ? `page ${row.page}` : null,
     row.tableId ? `table ${row.tableId.split(":").at(-1)}` : null, `row ${row.rowNumber}`].filter(Boolean).join(" ");
   const category = demandCategory(description);
+  const authoredWording = verifiedAuthoredBodyDocumentId === row.sourceDocumentId && row.filename === "Email body"
+    ? authoredFastenerWording(row,sourceRef) : null;
+  const bodyHexBolt = verifiedAuthoredBodyDocumentId === row.sourceDocumentId && row.filename === "Email body"
+    ? verifiedBodyHexBolt(row) : null;
   const material = valueOf(row, "material") ?? description.match(/\b(?:A351\s+(?:CF8M|CF3M|CF8|CF3)|(?:SS\s*)?(?:316L|304L)|A216\s+WCB)\b/i)?.[0];
   const input = {
     description, quantity: row.quantity, unit: row.unit, sourceRef, category,
     size: statedSize(row), material, grade: valueOf(row, "grade"),
     pressureRating: valueOf(row, "pressureRating") ?? description.match(/\b\d{2,4}\s*#/)?.[0],
-    standard: valueOf(row, "standard"), schedule: valueOf(row, "schedule"),
+    standard: valueOf(row, "standard") ?? (bodyHexBolt ? "DIN 933" : null), schedule: valueOf(row, "schedule"),
     otherSpecs: Object.fromEntries([
       ...Object.entries({
         certification: valueOf(row, "certification"),
@@ -278,7 +457,16 @@ function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: S
     missingFields: row.description.trim() ? [] : ["Product identity"],
     confidence: { description: row.description.trim() ? 0.98 : 0.2, quantity: row.quantity == null ? 0 : 0.96, unit: row.unit == null ? 0 : 0.96 },
   };
-  const options = { strictUnits: true, industrial: true };
+  // Only the exact indexed note from a proved current authored body is a
+  // source role. Never feed attachment/reference text or model-assigned notes
+  // into the bolt/nut/washer attribute normalizer.
+  const externalNotes = Object.entries(row.otherFields ?? {})
+    .filter(([header, cell]) => /^external\s+note$/i.test(header.trim()) && !!String(cell.value ?? "").trim());
+  const verifiedFastenerNote = verifiedAuthoredBodyDocumentId === row.sourceDocumentId && row.filename === "Email body" &&
+    !row.issues.length && externalNotes.length === 1
+    ? { sourceRef, text: String(externalNotes[0][1].value) }
+    : undefined;
+  const options = { strictUnits: true, industrial: true, verifiedFastenerNote };
   const [baseline] = finalizeItems([input], options);
   const linked = technicalEvidence(row, baseline, references, uniqueTags);
   const support = Object.fromEntries(linked.filter((entry) => entry.decision === "stated").map((entry) => [entry.field, entry.value]));
@@ -292,17 +480,69 @@ function finalizeRow(row: SourceRow, references: SourceDocument[], uniqueTags: S
     },
   }], options);
   const [normalized] = attachRowEvidence([finalized], [{ ref: sourceRef, text: description }]);
+  if (bodyHexBolt && finalized.fastenerSpec?.type === "HEX_BOLT" && normalized.sourceEvidence) {
+    // The parser already recognized the bolt family, but row evidence only
+    // knows the qualifier-first wording by default. This exact pair proves
+    // the source's reversed wording without changing the original title.
+    const provenance = { ...finalized.fastenerSpec.provenance };
+    if (provenance.type) provenance.type = { ...provenance.type, originalValue: bodyHexBolt.noun };
+    if (provenance.standard) provenance.standard = { ...provenance.standard, originalValue: bodyHexBolt.standard };
+    normalized.fastenerSpec = { ...finalized.fastenerSpec, provenance };
+    normalized.missingFields = normalized.missingFields.filter((field) => field !== "Product type");
+    const evidence = normalized.sourceEvidence;
+    normalized.sourceEvidence = { ...evidence, productType: {
+      stated: "HEX BOLT", ambiguous: false, restored: false, reviewRequired: false,
+    }, reviewRequired: evidence.finish?.reviewRequired ?? true, note: evidence.finish?.disagreement ? evidence.note : null };
+  }
   if (input.size) normalized.size = /^DN\s/i.test(input.size) ? input.size : normalizeSize(input.size) ?? input.size;
   const procurementIssues = [...row.issues];
+  const sourceNote = row.otherFields?.["External note"]?.value;
+  const noteConflicts = verifiedAuthoredBodyDocumentId === row.sourceDocumentId &&
+    row.filename === "Email body" && typeof sourceNote === "string" &&
+    /^;\s*item\s+(?:text|note)\s*:/i.test(sourceNote) ? indexedBodyNoteConflicts(row.description, sourceNote) : [];
+  if (verifiedAuthoredBodyDocumentId === row.sourceDocumentId && row.filename === "Email body" && row.issues.length===0) {
+    for (const conflict of authoredBoltDescriptionConflict(row.description)) {
+      if(!noteConflicts.some(v=>v.field===conflict.field)) noteConflicts.push(conflict);
+    }
+  }
+  const conflictReasons = new Map(noteConflicts.map(conflict => [
+    "technical_conflict:" + conflict.field, conflict.reason,
+  ]));
+  for (const {field, reason} of noteConflicts) {
+    procurementIssues.push("technical_conflict:" + field);
+    // Leave the written product text and note intact, but do not publish
+    // a guessed canonical specification where original evidence conflicts.
+    if (field === "lengthMm") {
+      const normalizedLength = normalized.fastenerSpec?.lengthMm;
+      const duplicateLength = normalized.size?.match(/^\s*(\d+(?:\.\d+)?)\s*mm\s*$/i)?.[1];
+      if (normalizedLength != null && Number(duplicateLength) === normalizedLength) normalized.size = null;
+    } else {
+      normalized.grade = null;
+    }
+    if (normalized.fastenerSpec) {
+      const provenance = { ...normalized.fastenerSpec.provenance };
+      delete provenance[field === "lengthMm" ? "lengthMm" : "propertyClass"];
+      normalized.fastenerSpec = { ...normalized.fastenerSpec, provenance,
+        [field === "lengthMm" ? "lengthMm" : "propertyClass"]: null,
+        reviewNotes: [...(normalized.fastenerSpec.reviewNotes ?? []).slice(0,8), reason],
+      };
+    }
+    normalized.missingFields = [...new Set([...normalized.missingFields, field === "lengthMm" ? "Length" : "Grade"])];
+  }
   for (const entry of linked) if (entry.decision === "conflict") procurementIssues.push(`technical_conflict:${entry.field}`);
   if (!category && normalized.category === "Other Industrial Supplies") procurementIssues.push("category_uncertain");
   const review = procurementIssues.filter((issue) => !["quantity_missing_or_invalid", "unit_missing_or_invalid"].includes(issue));
   return {
     ...normalized, description, sourceEvidence: normalized.sourceEvidence ? { ...normalized.sourceEvidence, originalDescription: row.description } : undefined, category: category ?? normalized.category, sourceKey: row.key,
     procurementEvidence: row, technicalEvidence: linked,
+    ...(authoredWording ? { authoredFastenerWording:authoredWording } : {}),
     technicalCandidates: rankTechnicalClauses(description, category, clauses),
     procurementIssues: [...new Set(procurementIssues)],
-    ...(review.length ? { rowReview: { flags: [...new Set(review)], reasons: [...new Set(review)], rowIndex: row.rowNumber, unsure: true } } : {}),
+    ...(review.length ? { rowReview: {
+      flags: [...new Set([...(normalized.rowReview?.flags ?? []), ...review])],
+      reasons: [...new Set([...(normalized.rowReview?.reasons ?? []), ...review.map(issue=>conflictReasons.get(issue) ?? issue)])],
+      rowIndex: row.rowNumber, unsure: true,
+    } } : {}),
   };
 }
 
@@ -371,7 +611,8 @@ export function verifyProcurementRows(rows: SourceRow[], items: PacketItem[], re
   return issues;
 }
 
-export function extractProcurementRows(packet: ReturnType<typeof classifyProcurementPacket>) {
+export function extractProcurementRows(packet: ReturnType<typeof classifyProcurementPacket>,
+  options: { verifiedAuthoredBodyDocumentId?: string } = {}) {
   const tagCounts = new Map<string, number>();
   for (const row of packet.rows) {
     const value = technicalLink(row)?.key;
@@ -379,7 +620,7 @@ export function extractProcurementRows(packet: ReturnType<typeof classifyProcure
   }
   const uniqueTags = new Set([...tagCounts].filter(([, count]) => count === 1).map(([tag]) => tag));
   const clauses = indexTechnicalClauses(packet.references);
-  const candidates = packet.rows.map((row) => finalizeRow(row, packet.references, uniqueTags, clauses));
+  const candidates = packet.rows.map((row) => finalizeRow(row, packet.references, uniqueTags, clauses, options.verifiedAuthoredBodyDocumentId));
   const verification = verifyProcurementRows(packet.rows, candidates, packet.references);
   const supplied = new Set<string>();
   const items = candidates.filter((item) => {
@@ -425,5 +666,14 @@ export function correspondenceExtraction(email: { id: string; body: string; subj
 
 /** Preserve direct purchase requests in message-only workflows. */
 export function hasExplicitMessageDemand(body: string): boolean {
-  return parseLineItems(body, "Email body").some((item) => item.quantity != null && item.quantity > 0);
+  if (parseLineItems(body, "Email body").some((item) => item.quantity != null && item.quantity > 0)) return true;
+
+  // This only lets the original text reach the extractor. Do not turn the
+  // matched number or words into a product, or treat this as permission to source.
+  return body.split(/\r?\n/).some((line) => {
+    const ask = line.match(/^\s*(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|(?:please|kindly|pls)\s+)(?:quote|price|provide\s+(?:a\s+)?(?:quote|quotation)\s+for)\s+(?:for\s+)?([^?\n]+)/i);
+    if (!ask) return false;
+    const quantified = ask[1].match(/^([1-9]\d*(?:,\d{3})*(?:\.\d+)?)\s+(?!AED\b|USD\b|EUR\b|GBP\b|INR\b|days?\b|weeks?\b|hours?\b)(.+)/i);
+    return Boolean(quantified && hasProductEvidence(quantified[2]));
+  });
 }

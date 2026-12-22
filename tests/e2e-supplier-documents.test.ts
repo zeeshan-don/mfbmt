@@ -222,6 +222,42 @@ describe("supplier quotation request and response", () => {
     expect(quote?.sentAt).toBeNull();
   });
 
+  it("does not infer taxes, extra fees or technical equivalence from a supplier selecting delivery included",async()=>{
+    const {owner,item,supplier}=await setup();
+    const made=await createSupplierQuoteRequest({supplierId:supplier.id,enquiryItemId:item.id,userId:owner.id,actorLabel:owner.name});
+    if(!made.ok)throw Error(made.error);
+    const quote=await db.supplierQuote.findUniqueOrThrow({where:{id:made.quoteId}});
+    expect((await recordSupplierResponse({token:quote.token,unitPrice:12,currency:"AED",priceBasis:"DELIVERED",shippingCost:8})).ok).toBe(false);
+    expect((await recordSupplierResponse({token:quote.token,unitPrice:12,currency:"AED",validityDays:Number.NaN})).ok).toBe(false);
+    expect(await db.supplierOffer.count({where:{enquiryItemId:item.id}})).toBe(0);
+    const result=await recordSupplierResponse({token:quote.token,unitPrice:12,currency:"AED",priceBasis:"DELIVERED"});
+    expect(result.ok).toBe(true);
+    const received=await db.supplierOffer.findFirstOrThrow({where:{enquiryItemId:item.id}});
+    const scoped=await db.supplierQuoteItem.findFirstOrThrow({where:{quoteId:quote.id}});
+    expect(received.shippingCost).toBe(0);expect(scoped.shippingCost).toBe(0);
+    expect([received.taxes,received.otherCharges,scoped.taxes,scoped.otherCharges]).toEqual([null,null,null,null]);
+    expect(JSON.parse(received.landedCostJson!)).toMatchObject({landed:{complete:false,total:null}});
+    expect(received.productTitle).not.toBe(item.description);
+    expect(["EXACT","EQUIVALENT"]).not.toContain(received.matchStatus);
+    expect(received.verificationStatus).toBe("UNVERIFIED");
+    expect(JSON.parse(received.evidenceJson!)).toMatchObject({statedSpecs:{description:null}});
+    expect(await db.customerQuotation.count()).toBe(0);
+    expect(await db.purchaseOrder.count()).toBe(0);
+  });
+
+  it("never applies a single unscoped form price to a multiple-item RFQ", async () => {
+    const { owner,item,supplier } = await setup();
+    const made = await createSupplierQuoteRequest({supplierId:supplier.id,enquiryItemId:item.id,userId:owner.id,actorLabel:owner.name});
+    if (!made.ok) throw Error(made.error);
+    const quote = await db.supplierQuote.findUniqueOrThrow({where:{id:made.quoteId}});
+    await db.supplierQuoteItem.create({data:{quoteId:quote.id,description:"A second, distinct requested item",quantity:2,unit:"EA"}});
+    const result = await recordSupplierResponse({token:quote.token,unitPrice:12,currency:"AED",priceBasis:"DELIVERED"});
+    expect(result.ok).toBe(false);
+    expect(await db.supplierOffer.count({where:{enquiryItemId:item.id}})).toBe(0);
+    expect(await db.supplierQuoteItem.count({where:{quoteId:quote.id,unitPrice:{not:null}}})).toBe(0);
+    expect((await db.supplierQuote.findUniqueOrThrow({where:{id:quote.id}})).status).not.toBe("RESPONDED");
+  });
+
   it("records a supplier response as unverified evidence and recomputes landed cost", async () => {
     const { owner, item, supplier } = await setup();
     const created = await createSupplierQuoteRequest({

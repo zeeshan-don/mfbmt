@@ -14,8 +14,15 @@ export async function currentInventoryCoverage<T extends StoredCoverage>(
   client: Pick<Prisma.TransactionClient, "inventoryStock" | "stockReservation"> = db,
 ): Promise<T[]> {
   const now = new Date();
-  const planned = items.filter((item) => inventoryCoverage(item, now).fromStock > 0);
-  if (!planned.length) return items;
+  const candidates = items.map((item) => {
+    const coverage = inventoryCoverage(item, now);
+    const checked = coverage.status === "CLARIFY" && (item.quantityFromStock > 0 || item.matchedProductId || item.stockMatchStatus)
+      ? { ...item, inventoryStatus: "CLARIFY", quantityFromStock: 0, matchedProductId: null, stockMatchStatus: null }
+      : item;
+    return { checked, coverage };
+  });
+  const planned = candidates.filter(({ coverage }) => coverage.fromStock > 0).map(({ checked }) => checked);
+  if (!planned.length) return candidates.map(({ checked }) => checked);
   const productIds = [...new Set(planned.flatMap((item) => item.matchedProductId ? [item.matchedProductId] : []))];
   const [stocks, reservations] = await Promise.all([
     client.inventoryStock.findMany({
@@ -44,17 +51,23 @@ export async function currentInventoryCoverage<T extends StoredCoverage>(
     }
   }
   const plannedIds = new Set(planned.map((item) => item.id));
-  return items.map((item) => {
+  return candidates.map(({ checked: item }) => {
     if (!item.matchedProductId || !plannedIds.has(item.id)) return item;
     const rows = (byProduct.get(item.matchedProductId) ?? []).filter((row) => !isStockStale(row.lastUpdatedAt, now));
     const unit = procurementUnit(item.unit);
     const physicalUnit = procurementUnit(rows[0]?.product.unit);
-    if (!rows.length || !unit || !physicalUnit) return { ...item, quantityFromStock: 0, stockIsStale: true };
+    if (!rows.length || !unit || !physicalUnit) {
+      return { ...item, quantityFromStock: 0, inventoryStatus: "UNCHECKED", stockIsStale: true };
+    }
     const available = rows.reduce((total, row) => {
       const own = holds.get(JSON.stringify([item.id, row.productId, row.locationId])) ?? 0;
       return total + availableQuantity(row.quantityOnHand, row.quantityReserved - Math.min(row.quantityReserved, own));
     }, 0);
-    const current = Math.min(item.quantityFromStock, convertQuantity(available, physicalUnit, unit) ?? 0);
+    const convertedAvailable = convertQuantity(available, physicalUnit, unit);
+    if (convertedAvailable == null) {
+      return { ...item, quantityFromStock: 0, inventoryStatus: "UNCHECKED" };
+    }
+    const current = Math.min(item.quantityFromStock, convertedAvailable);
     return { ...item, quantityFromStock: current, inventoryStatus: current === 0 ? "NONE" : current < (item.quantity ?? Infinity) ? "PARTIAL" : "AVAILABLE" };
   });
 }

@@ -99,6 +99,15 @@ describe("Settings: separate Gmail mailbox controls", () => {
     expect(markup).toContain("sign-in are unavailable");
   });
 
+  it("does not present stored sending permission as proof a supplier email was delivered", async () => {
+    state.connections.mockResolvedValue([{ role: "PROCUREMENT", status: "CONNECTED", provider: "MICROSOFT365", address: "procurement@example.test" }]);
+    state.mailboxStatus.mockResolvedValue({ connected: true, sendingEnabled: true });
+    const markup = await settingsMarkup();
+    expect(markup).toContain("Sending configured");
+    expect(markup).toContain("This confirms setup only, not provider acceptance or delivery.");
+    expect(markup).not.toContain("Ready to send");
+  });
+
   it("keeps one connected role bound to its address and does not send through it for the other role", async () => {
     state.env.GMAIL_CLIENT_ID = "dummy-config-only";
     state.env.GMAIL_CLIENT_SECRET = "dummy-config-only";

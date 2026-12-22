@@ -1,3 +1,4 @@
+import { optionCorrespondenceKinds, optionReceipt, scopedOptionAttachmentReceipt, verifiedOptionAttachmentStatus, verifiedOptionCorrespondence } from "@/lib/commercial/optionCorrespondence";
 import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
@@ -155,14 +156,59 @@ function AiStatusBadge({ status }: { status: string | null | undefined }) {
 export default async function SupplierRepliesPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; saved?: string }>;
+  searchParams: Promise<{ error?: string; saved?: string; view?: string }>;
 }) {
   const user = await requireOwner();
   const tz = user.organizationTimezone;
   const flags = await searchParams;
+  const policy = await db.sourcingPolicy.findUnique({
+    where: { organizationId: user.organizationId }, select: { commercialWorkflow: true },
+  });
+  if (policy?.commercialWorkflow === "OWNER_APPROVAL" && flags.view !== "tools") {
+    // This is a correspondence log, not a work queue. Include grouped/legacy
+    // replies and unmatched evidence; matching a message never verifies a price.
+    const timeline = await db.supplierEmailReply.findMany({
+      where: { organizationId: user.organizationId },
+      orderBy: [{ receivedAt: "desc" }, { id: "desc" }], take: 50,
+      select: { id: true, receivedAt: true, fromAddress: true, subject: true, matchingStatus: true, inReplyTo:true,correlationJson:true,mailboxRole:true,mailboxAddress:true },
+    });
+    // An options reply is linked to a nonbinding research request, not a priced RFQ.
+    // Never infer this display from its subject or the supplier's words.
+    const parents=timeline.flatMap(reply => { const claim=optionReceipt(reply)??scopedOptionAttachmentReceipt(reply); return claim ? [claim.outboundId] : []; });
+    const records=parents.length ? await db.outboundMessage.findMany({
+      where:{ organizationId:user.organizationId, id:{in:[...new Set(parents)]}, kind:{in:optionCorrespondenceKinds}, status:"SENT", relatedType:"Enquiry" },
+      select:{id:true,recipient:true,providerMessageId:true,relatedId:true,metadataJson:true},
+    }) : [];
+    const optionReplies=new Set(timeline.filter(reply => records.some(out => verifiedOptionCorrespondence(reply,out))).map(r => r.id));
+    const attachmentStates=new Map(timeline.flatMap(reply=>{const state=records.map(out=>verifiedOptionAttachmentStatus(reply,out)).find(Boolean);return state?[[reply.id,state] as const]:[];}));
+    const linked = timeline.filter((r) => r.matchingStatus === "MATCHED" || optionReplies.has(r.id)).length;
+    return (
+      <AgentWorkspace title="Supplier correspondence"
+        description="Recent supplier replies and their links to requests. No product review is required here."
+        icon={Inbox} metrics={[{ label: "Recent replies", value: timeline.length }, { label: "Linked", value: linked }]}
+        actions={<ButtonLink href="/suppliers/replies?view=tools">Optional correction tools</ButtonLink>}>
+        {flags.error ? <Notice tone="danger" title="Action could not be completed">{flags.error}</Notice> : null}
+        {flags.saved ? <Notice tone="ok">Supplier reply updated.</Notice> : null}
+        <AgentQueue id="supplier-correspondence-log" title="Latest 50 replies" count={timeline.length}>
+          {timeline.length === 0 ? <p className="p-4 text-sm text-muted">No replies received yet.</p> : (
+            <ul className="divide-y divide-line">{timeline.map((r) => (
+              <li key={r.id} className="px-4 py-3">
+                <p className="text-sm font-medium">{r.subject || "No subject"}</p>
+                <p className="text-xs text-muted">{r.fromAddress} · {formatDateTime(r.receivedAt, tz)}</p>
+                <Badge>{attachmentStates.get(r.id)==="UNRESOLVED"?"Supplier attachment not read":
+                  attachmentStates.get(r.id)==="PARTIAL"?"Some attachment rows read":
+                  optionReplies.has(r.id)?"Supplier options (not an exact quote)":r.matchingStatus === "MATCHED" ? "Linked to request" : "Not linked"}</Badge>
+                {attachmentStates.has(r.id)?<p className="mt-1 text-xs text-muted">This reply was not used for pricing.</p>:null}
+              </li>
+            ))}</ul>
+          )}
+        </AgentQueue>
+      </AgentWorkspace>
+    );
+  }
 
   const replies = await db.supplierEmailReply.findMany({
-    where: { reviewStatus: "PENDING" },
+    where: { reviewStatus: policy?.commercialWorkflow === "OWNER_APPROVAL" ? { in: ["PENDING", "RETAINED"] } : "PENDING" },
     orderBy: { receivedAt: "desc" },
     take: 50,
     include: {

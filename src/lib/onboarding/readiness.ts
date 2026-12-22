@@ -28,6 +28,21 @@ export async function readMailboxSetupState(row: MailboxRow) {
   return { connected, sendingEnabled, address };
 }
 
+// The OAuth setup protects new connections against role aliases. Recheck the
+// same invariant on stored rows (including older or imported connections)
+// before representing setup as complete. Stable provider IDs stay server-side.
+async function rolesShareProviderAccount(rows: MailboxRow[]): Promise<boolean> {
+  const sales = rows.find(({ role }) => role === "SALES");
+  const procurement = rows.find(({ role }) => role === "PROCUREMENT");
+  if (!sales || !procurement || sales.provider !== procurement.provider) return false;
+  if (sales.provider !== "GMAIL" && sales.provider !== "MICROSOFT365") return false;
+  const [a, b] = await Promise.all([getMailboxConfig(sales), getMailboxConfig(procurement)]);
+  const id = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  if (sales.provider === "GMAIL") return Boolean(id(a.googleSubject)) && id(a.googleSubject) === id(b.googleSubject);
+  return Boolean(id(a.graphUserId)) && id(a.graphUserId) === id(b.graphUserId) &&
+    (!id(a.tenantId) || !id(b.tenantId) || id(a.tenantId) === id(b.tenantId));
+}
+
 export async function getOnboardingReadiness() {
   const [org, whatsapp, gmail, microsoft, mailboxes, products, rules, worker] = await Promise.all([
     getCurrentOrganization(),
@@ -47,7 +62,7 @@ export async function getOnboardingReadiness() {
   })) : [];
   const splitEmail = split ? {
     roles,
-    distinctIdentities: new Set(roles.map(({ address }) => address).filter(Boolean)).size === MAILBOX_ROLES.length,
+    distinctIdentities: new Set(roles.map(({ address }) => address).filter(Boolean)).size === MAILBOX_ROLES.length && !(await rolesShareProviderAccount(mailboxes)),
     intakeReady: roles.every(({ connected }) => connected),
     sendingReady: roles.every(({ sendingEnabled }) => sendingEnabled),
   } : null;

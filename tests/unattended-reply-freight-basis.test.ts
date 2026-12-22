@@ -73,6 +73,22 @@ describe("supplier-stated freight basis", () => {
     ] });
   });
 
+  it("does not read separately stated shipping or VAT as the goods currency or their unit price", async () => {
+    const result=await parse("All goods delivered to Jebel Ali.\nPrices do not include VAT.\nFreight USD30 per shipment.\nLine 1 | Heavy duty valve | Unit price 125");
+    expect(result.rows).toMatchObject([{lineNo:1,unitPrice:125,currency:null,priceBasis:"DELIVERED",
+      standardCharges:expect.arrayContaining([
+        expect.objectContaining({kind:"SUPPLIER_TAX",coverage:"NOT_PROVEN_INCLUDED",statement:"Prices do not include VAT."}),
+        expect.objectContaining({kind:"STANDARD_FREIGHT",coverage:"NOT_PROVEN_INCLUDED",statement:"Freight USD30 per shipment."}),
+      ])}]);
+    for(const inline of ["AED 125 per pc including VAT","AED 125 per pc, including VAT","AED 125 per pc plus 5% VAT"]){
+      const parsed=await parse(row(1,inline));
+      expect(parsed.rows).toMatchObject([{unitPrice:125,currency:"AED",standardCharges:[{
+        kind:"SUPPLIER_TAX",coverage:inline.includes("plus")?"NOT_PROVEN_INCLUDED":"ALREADY_INCLUDED"}]}]);
+    }
+    const benign=await parse("VAT Registration No. 12345\n"+row(1,"AED 125 per pc; delivery included"));
+    expect(benign.rows).toMatchObject([{lineNo:1,unitPrice:125,currency:"AED",priceBasis:"DELIVERED",standardCharges:[]}]);
+  });
+
   it("accepts an explicit supplier table column for delivered unit price", async () => {
     const html = `<table><tr><th>Line</th><th>Description</th><th>Delivered unit price</th><th>Currency</th></tr>
       <tr><td>1</td><td>Gate valve</td><td>125</td><td>AED</td></tr></table>`;

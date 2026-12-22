@@ -1,6 +1,9 @@
+import { recordedAuthenticationFailure } from "../intake/reported-email-auth";
+import { verifiedMailboxReceiptTime } from "./verified-receipt-time";
 import { env } from "../env";
 import { ingestInboundMessage, isSenderExcluded } from "../workflow/enquiry";
 import { htmlToText } from "../sourcing/pages";
+import { isSoleBlankInlineLogo } from "./inlineLogoDecoration";
 import { getAccessToken } from "./oauth";
 import { getIntegration, saveIntegration } from "../integrations/store";
 import { parseJson } from "../json";
@@ -15,13 +18,16 @@ import { ingestSupplierReply } from "../workflow/supplierReply";
 import { ingestCustomerAcceptanceReply } from "../orders/customerAcceptance";
 import { ingestCustomerCounterofferReply } from "../orders/customerCounteroffer";
 import { withMutex } from "../concurrency/mutex";
-import { downloadGraphAttachments, graphErrorDetail, graphFetch, graphMailboxProfile } from "./graph";
+import { downloadGraphAttachments, graphErrorDetail, graphFetch, graphInlineImageReferences, graphMailboxProfile, normalizedContentId } from "./graph";
 import { enqueueJob } from "../workflow/jobs";
 import { db } from "../db";
 import { captureProcurementEmail } from "../procurement/emailCapture";
 import { JOB_TYPES } from "../constants";
 import { getMailboxAccessToken, listMailboxConnections, updateMailboxPollState, type MailboxRole, type MailboxRow } from "./mailboxes";
+import { fetchPolledGmailAttachment, type GmailAttachmentPollRetry } from "./gmailAttachmentPoll";
 import { pollSplitGmailInbox, type GmailSplitContinuation } from "./gmailSplitInbox";
+import { isOwnMailboxDeliveryCheck } from "./mailboxDeliveryCheck";
+import { MAILBOX_CHECK_HEADER, MAILBOX_CHECK_SUBJECT, singleMailboxCheckAddress } from "./mailboxCheckContent";
 
 /**
  * Automatic mailbox intake.
@@ -144,17 +150,33 @@ function header(part: GmailPart, name: string): string | null {
   return part.headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? null;
 }
 
+type GmailAttachment = { filename: string; attachmentId?: string; data?: string; contentId: string | null; inlineContentId: string | null; explicitInline:boolean };
+const MAX_GMAIL_ATTACHMENTS = 10;
+
 function collectParts(
   part: GmailPart,
-  acc: { plain: string; html: string; attachments: Array<{ filename: string; attachmentId: string }> },
+  acc: { plain: string; html: string; attachments: GmailAttachment[] },
 ) {
-  if (part.mimeType === "text/plain" && part.body?.data) {
-    acc.plain += decodeBase64Url(part.body.data).toString("utf8");
-  } else if (part.mimeType === "text/html" && part.body?.data) {
-    acc.html += decodeBase64Url(part.body.data).toString("utf8");
+  const mime = part.mimeType?.toLowerCase() ?? "";
+  const disposition = header(part, "Content-Disposition") ?? "";
+  const contentId = normalizedContentId(header(part, "Content-ID"));
+  // A named file is not a multipart plain-text alternative. Keep genuine
+  // attachments separately even when Gmail supplies their bytes inline.
+  if (part.filename || /^attachment(?:;|$)/i.test(disposition.trim()) ||
+      (mime.startsWith("image/") && contentId) || mime === "message/rfc822") {
+    const imageFormat = /^(?:png|jpeg|gif|webp|bmp|tiff)$/.test(mime.slice(6)) ? mime.slice(6) : "bin";
+    const inlineContentId = mime.startsWith("image/") && !/^attachment(?:;|$)/i.test(disposition.trim()) ? contentId : null;
+    acc.attachments.push({
+      filename: part.filename || (inlineContentId ? "inline-image-" + (acc.attachments.length + 1) + "." + imageFormat : "attachment.bin"),
+      attachmentId:part.body?.attachmentId, data:part.body?.data, contentId, inlineContentId,
+      explicitInline:/^inline\s*(?:;|$)/i.test(disposition.trim()),
+    });
+    return;
   }
-  if (part.filename && part.body?.attachmentId) {
-    acc.attachments.push({ filename: part.filename, attachmentId: part.body.attachmentId });
+  if (mime === "text/plain" && part.body?.data) {
+    acc.plain += decodeBase64Url(part.body.data).toString("utf8");
+  } else if (mime === "text/html" && part.body?.data) {
+    acc.html += decodeBase64Url(part.body.data).toString("utf8");
   }
   for (const child of part.parts ?? []) collectParts(child, acc);
 }
@@ -175,7 +197,7 @@ export type SyncResult = {
   mailboxes?: Array<{ role: string; address: string; ok: boolean; processed: number; skipped: number; failed: number; detail: string }>;
 };
 
-type MailboxContext = { role: MailboxRole; address: string } | null;
+type MailboxContext = { role: MailboxRole; address: string; connectionId?: string } | null;
 
 const emptyResult = (detail: string, ok = false): SyncResult => ({
   ok,
@@ -280,7 +302,7 @@ export async function syncEmailIntake(
 
 async function syncOneSplitMailbox(row: MailboxRow, trigger: "poll" | "push" | "manual" | "initial"): Promise<SyncResult> {
   const role = row.role as MailboxRole;
-  const context: MailboxContext = { role, address: row.address };
+  const context: MailboxContext = { role, address: row.address, connectionId: row.id };
   const config = parseJson<EmailConfig>(row.configJson ?? "{}", {});
   const provider = row.provider === "GMAIL" ? "gmail" : row.provider === "ZOHO_MAIL" ? "zoho" : "microsoft365";
   const token = await getMailboxAccessToken(row);
@@ -416,6 +438,7 @@ async function gmailMessage(
   token: string,
   id: string,
   mailboxContext: MailboxContext = null,
+  attachmentRetry?: GmailAttachmentPollRetry,
 ): Promise<{ ok: true; ingested: boolean } | { ok: false; error: string }> {
   const fetchMessage = async () => fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=full`, {
     headers: { Authorization: `Bearer ${token}` },
@@ -476,23 +499,64 @@ async function gmailMessage(
   const messageId = header(payload, "Message-ID") ?? `gmail-${message.id}`;
   const inReplyTo = header(payload, "In-Reply-To");
   const references = header(payload, "References");
-  const acc = { plain: "", html: "", attachments: [] as Array<{ filename: string; attachmentId: string }> };
+  const acc = { plain: "", html: "", attachments: [] as GmailAttachment[] };
   collectParts(payload, acc);
+  if (mailboxContext && subject === MAILBOX_CHECK_SUBJECT && await isOwnMailboxDeliveryCheck({
+    mailbox: mailboxContext, provider: "gmail", from: singleMailboxCheckAddress(rawFrom),
+    to: singleMailboxCheckAddress(header(payload, "To")), subject, body: acc.plain,
+    checkId: header(payload, MAILBOX_CHECK_HEADER),
+    hasOtherContent: payload.mimeType?.toLowerCase() !== "text/plain" || Boolean(acc.html || acc.attachments.length || header(payload, "Cc") || header(payload, "Bcc")),
+  })) return { ok: true, ingested: false };
 
   const attachmentFailures: string[] = [];
   const attachments: Array<{ filename: string; buffer: Buffer }> = [];
-  for (const attachment of acc.attachments.slice(0, 10)) {
-    const att = await fetch(
-      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${message.id}/attachments/${attachment.attachmentId}`,
-      { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" },
-    );
+  const authoredInline = graphInlineImageReferences(acc.html);
+  const allInline = graphInlineImageReferences(acc.html,{includeQuoted:true});
+  const currentIds=new Set(authoredInline.contentIds), allIds=new Set(allInline.contentIds);
+  if(authoredInline.limited||authoredInline.malformed) attachmentFailures.push("Not every current inline image reference in the email could be checked.");
+  const proofComplete=!authoredInline.limited&&!authoredInline.malformed&&!allInline.limited&&!allInline.malformed;
+  const onlyQuoted=(part:GmailAttachment)=>Boolean(proofComplete&&part.inlineContentId&&
+    allIds.has(part.inlineContentId)&&!currentIds.has(part.inlineContentId));
+  const retained=acc.attachments.filter(part=>!(part.explicitInline&&onlyQuoted(part)));
+  if(retained.some(onlyQuoted)) attachmentFailures.push("An image appears only in quoted text but its attachment role is unclear.");
+  if(!proofComplete && retained.some(part=>part.inlineContentId && !currentIds.has(part.inlineContentId)))
+    attachmentFailures.push("The email's inline images could not be fully assigned to current or quoted content.");
+  // Count MIME parts, not HTML references. A current image can appear twice in
+  // the body; two different parts claiming that reference cannot prove its source.
+  const candidatesById=new Map<string,number>();
+  for(const part of retained) {
+    if(part.contentId && currentIds.has(part.contentId))
+      candidatesById.set(part.contentId,(candidatesById.get(part.contentId)??0)+1);
+  }
+  const authoredInlineAttachmentAmbiguous=[...candidatesById.values()].some(count=>count>1);
+  if(authoredInlineAttachmentAmbiguous) attachmentFailures.push("Multiple Gmail attachments claim one current inline image.");
+  const presentIds=new Set(retained.map(part=>part.inlineContentId));
+  if(authoredInline.contentIds.some(id=>!presentIds.has(id))) attachmentFailures.push("A current inline image referenced by the email was not supplied.");
+  if(retained.length>MAX_GMAIL_ATTACHMENTS) attachmentFailures.push("The email has more attachments than can be read safely in one intake.");
+  for (const attachment of retained.slice(0, MAX_GMAIL_ATTACHMENTS)) {
+    if(attachment.data){
+      attachments.push({filename:attachment.filename,buffer:decodeBase64Url(attachment.data)});
+      continue;
+    }
+    if(!attachment.attachmentId){
+      attachmentFailures.push("The mail provider did not supply one of the retained attachments.");
+      continue;
+    }
+    const retryThisGet = attachmentRetry && mailboxContext && message.id === id &&
+      /^[A-Za-z0-9_-]+={0,2}$/.test(attachment.attachmentId) && attachment.attachmentId.length<=4096;
+    const att = retryThisGet
+      ? await fetchPolledGmailAttachment({messageId:id, attachmentId:attachment.attachmentId, token, retry:attachmentRetry})
+      : await fetch(
+          "https://gmail.googleapis.com/gmail/v1/users/me/messages/"+encodeURIComponent(message.id)+"/attachments/"+encodeURIComponent(attachment.attachmentId),
+          { headers: { Authorization: "Bearer "+token }, cache: "no-store" },
+        );
     if (!att.ok) {
       attachmentFailures.push(`${attachment.filename}: download failed (HTTP ${att.status}).`);
       continue;
     }
     const payloadJson = (await att.json()) as { data?: string };
     if (!payloadJson.data) {
-      attachmentFailures.push(`${attachment.filename}: Meta returned no content.`);
+      attachmentFailures.push(`${attachment.filename}: Gmail returned no content.`);
       continue;
     }
     attachments.push({ filename: attachment.filename, buffer: decodeBase64Url(payloadJson.data) });
@@ -500,12 +564,16 @@ async function gmailMessage(
 
   const accepted = await ingestAttachmentSet(attachments, attachmentFailures);
   const plainBody = bodyText(acc);
-  const receivedAt = message.internalDate ? new Date(Number(message.internalDate)) : new Date();
+  const providerReceivedAt = verifiedMailboxReceiptTime("GMAIL", message.internalDate);
+  const nativeDate = message.internalDate ? new Date(Number(message.internalDate)) : null;
+  const receivedAt = nativeDate && Number.isFinite(nativeDate.getTime()) ? nativeDate : new Date();
 
   // A reply from a known supplier is routed to the RFQ ingestion path first. If
   // it is not a supplier email, normal customer intake continues unchanged.
   const supplierReply = await ingestSupplierReply({
     provider: "GMAIL",
+    nativeConnectionId:mailboxContext?.connectionId,providerAuthFailed:Object.keys(recordedAuthenticationFailure(payload.headers)).length>0,
+    providerNativeReplyId: message.id,
     externalMessageId: messageId,
     providerThreadId: message.threadId ?? null,
     internetMessageId: messageId,
@@ -516,8 +584,9 @@ async function gmailMessage(
     subject,
     body: plainBody,
     bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
-    receivedAt,
+    receivedAt, providerReceivedAt,
     attachments: accepted,
+    attachmentFetchIncomplete: attachmentFailures.length > 0,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,
   } as any);
@@ -577,7 +646,8 @@ async function gmailMessage(
     subject,
     body: plainBody,
     bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
-    receivedAt,
+    receivedAt, providerReceivedAt,
+    sourcePacketComplete: attachmentFailures.length === 0 && (acc.html?.length ?? 0) < 2 * 1024 * 1024 && plainBody.length < 2 * 1024 * 1024,
     attachments: accepted,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,
@@ -608,7 +678,18 @@ async function gmailMessage(
     return { ok: true, ingested: false };
   }
 
-  const gmailHeaders: Record<string, string> = {};
+
+  // Only the Sales enquiry intake suppresses a proved decorative inline
+  // logo. Supplier/reply paths above keep their original evidence, and any
+  // ambiguity, real attachment or current prose keeps normal intake intact.
+  const onlyInline = retained[0];
+  const omitDecorativeLogo = proofComplete && attachmentFailures.length===0 &&
+    retained.length===1 && currentIds.size===1 && allIds.size===1 && accepted.length===1 &&
+    onlyInline.inlineContentId!==null && currentIds.has(onlyInline.inlineContentId) &&
+    await isSoleBlankInlineLogo(acc.plain,acc.html,{
+      ...accepted[0],inlineContentId:onlyInline.inlineContentId,explicitInline:onlyInline.explicitInline,
+    });
+  const gmailHeaders: Record<string, string> = recordedAuthenticationFailure(payload.headers);
   for (const name of ["List-Unsubscribe", "List-Unsubscribe-Post", "Auto-Submitted", "Precedence", "X-Mailer", "X-Campaign", "X-Mailgun-Sid"]) {
     const value = header(payload, name);
     if (value) gmailHeaders[name] = value;
@@ -616,15 +697,20 @@ async function gmailMessage(
 
   const result = await ingestInboundMessage({
     channel: "EMAIL",
+    nativeSalesOrigin: mailboxContext?.role==="SALES" && mailboxContext.connectionId ? {connectionId:mailboxContext.connectionId,address:mailboxContext.address,provider:"GMAIL"} : undefined,
     externalMessageId: messageId,
     from,
     fromName: parseEmailDisplayName(rawFrom),
     subject,
-    body: plainBody,
-    bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
+    // Only genuine MIME text/plain is an alternate. An HTML-only message
+    // must be normalized by the same parser that proves its authored scope.
+    body: acc.plain.trim(),
+    bodyHtml: acc.html || null,
     receivedAt,
     conversationExternalId: message.threadId ?? null,
-    attachments: accepted,
+    attachments: omitDecorativeLogo ? [] : accepted,
+    attachmentFetchIncomplete: attachmentFailures.length>0,
+    authoredInlineAttachmentAmbiguous,
     headers: gmailHeaders,
   });
 
@@ -644,6 +730,9 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string, ma
   // Split Gmail roles use a durable, account-bound cursor. Scheduled polling
   // is sufficient; never create or replace a legacy Gmail Pub/Sub watch.
   if (mailboxContext) {
+    // The ingest callback only runs after the split poll has checked the
+    // original connected mailbox identity with this same access token.
+    const attachmentRetry: GmailAttachmentPollRetry | undefined = trigger==="poll" ? {remaining:1} : undefined;
     return pollSplitGmailInbox({
       token,
       account: mailboxContext.address,
@@ -654,7 +743,7 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string, ma
       query: env.EMAIL_FILTER || "",
       maxMessages: env.EMAIL_MAX_MESSAGES_PER_RUN,
       pace: () => new Promise((resolve) => setTimeout(resolve, 120)),
-      ingest: (id) => gmailMessage(token, id, mailboxContext),
+      ingest: (id) => gmailMessage(token, id, mailboxContext, attachmentRetry),
     });
   }
   let processed = 0;
@@ -840,7 +929,7 @@ async function ensureGmailWatch(
 // ---------------------------------------------------------------------------
 
 const GRAPH_SELECT =
-  "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,toRecipients,receivedDateTime,body,hasAttachments";
+  "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,toRecipients,ccRecipients,bccRecipients,receivedDateTime,body,hasAttachments";
 
 /** Metadata-only select used for the first Sent Items pass. The body is fetched
  * later, only for messages that look like procurement mail. */
@@ -872,6 +961,8 @@ type GraphMessage = {
   hasAttachments?: boolean;
   internetMessageHeaders?: Array<{ name?: string; value?: string }>;
   toRecipients?: Array<{ emailAddress?: { address?: string; name?: string } }>;
+  ccRecipients?: Array<{ emailAddress?: { address?: string; name?: string } }>;
+  bccRecipients?: Array<{ emailAddress?: { address?: string; name?: string } }>;
   /** Present when a delta page reports a message removed from the folder. */
   "@removed"?: { reason?: string };
 };
@@ -891,14 +982,26 @@ type MessageOutcome = {
 async function graphIngest(token: string, message: GraphMessage, mailboxContext: MailboxContext = null): Promise<MessageOutcome> {
   const from = parseEmailAddress(message.from?.emailAddress?.address ?? "");
   if (!from) throw new Error("Message has no usable sender address.");
+  if (mailboxContext && message.subject === MAILBOX_CHECK_SUBJECT && await isOwnMailboxDeliveryCheck({
+    mailbox: mailboxContext, provider: "microsoft365", from,
+    to: message.toRecipients?.length === 1 ? message.toRecipients[0]?.emailAddress?.address ?? null : null,
+    subject: message.subject, body: message.body?.content ?? "", checkId: graphHeader(message, MAILBOX_CHECK_HEADER),
+    hasOtherContent: message.hasAttachments !== false || (message.body?.contentType ?? "").toLowerCase() !== "text" ||
+      Boolean(message.ccRecipients?.length || message.bccRecipients?.length),
+  })) return { ingested: false, ignored: true, outcome: "IGNORED", attachmentsProcessed: 0, attachmentsFailed: 0 };
 
   // Contact exclusions are checked before any attachment is downloaded.
   const exclusion = await isSenderExcluded({ channel: "EMAIL", from });
   const attachmentFailures: string[] = [];
   const attachments: Array<{ filename: string; buffer: Buffer }> = [];
 
-  if (message.hasAttachments && !exclusion.excluded) {
-    const downloaded = await downloadGraphAttachments(token, message.id);
+  const isHtml = message.body?.contentType?.toLowerCase() === "html";
+  // Graph hasAttachments deliberately excludes inline attachments.
+  const inline = isHtml && !exclusion.excluded ? graphInlineImageReferences(message.body?.content ?? "") : null;
+  if (inline?.limited) attachmentFailures.push("Not all referenced inline images could be checked within intake limits.");
+  if (inline?.malformed) attachmentFailures.push("An inline image reference in the email was not readable.");
+  if (!exclusion.excluded && (message.hasAttachments || inline?.contentIds.length)) {
+    const downloaded = await downloadGraphAttachments(token, message.id, inline?.contentIds);
     attachmentFailures.push(...downloaded.failures);
     for (const name of downloaded.unsupported) {
       attachmentFailures.push(`${name}: this attachment type is not supported.`);
@@ -909,11 +1012,15 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
   const accepted = await ingestAttachmentSet(attachments, attachmentFailures);
 
   const bodyTextValue =
-    message.body?.contentType === "html" ? htmlToText(message.body.content ?? "") : (message.body?.content ?? "");
-  const receivedAt = message.receivedDateTime ? new Date(message.receivedDateTime) : new Date();
+    isHtml ? htmlToText(message.body?.content ?? "") : (message.body?.content ?? "");
+  const providerReceivedAt = verifiedMailboxReceiptTime("MICROSOFT365", message.receivedDateTime);
+  const nativeDate = message.receivedDateTime ? new Date(message.receivedDateTime) : null;
+  const receivedAt = nativeDate && Number.isFinite(nativeDate.getTime()) ? nativeDate : new Date();
 
   const supplierReply = await ingestSupplierReply({
     provider: "MICROSOFT365",
+    nativeConnectionId:mailboxContext?.connectionId,providerAuthFailed:Object.keys(recordedAuthenticationFailure(message.internetMessageHeaders)).length>0,
+    providerNativeReplyId: message.id,
     externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
     providerThreadId: message.conversationId ?? null,
     internetMessageId: message.internetMessageId ?? null,
@@ -924,8 +1031,9 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     subject: message.subject ?? null,
     body: bodyTextValue,
     bodyHtml: message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
-    receivedAt,
+    receivedAt, providerReceivedAt,
     attachments: accepted,
+    attachmentFetchIncomplete: attachmentFailures.length > 0,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,
   } as any);
@@ -994,7 +1102,8 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     subject: message.subject ?? null,
     body: bodyTextValue,
     bodyHtml: message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
-    receivedAt,
+    receivedAt, providerReceivedAt,
+    sourcePacketComplete: attachmentFailures.length === 0 && (message.body?.content?.length ?? 0) < 2 * 1024 * 1024 && bodyTextValue.length < 2 * 1024 * 1024,
     attachments: accepted,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,
@@ -1035,7 +1144,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     };
   }
 
-  const graphHeaders: Record<string, string> = {};
+  const graphHeaders: Record<string, string> = recordedAuthenticationFailure(message.internetMessageHeaders);
   for (const h of message.internetMessageHeaders ?? []) {
     if (!h.name) continue;
     const lower = h.name.toLowerCase();
@@ -1046,16 +1155,19 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
 
   const result = await ingestInboundMessage({
     channel: "EMAIL",
+    nativeSalesOrigin: mailboxContext?.role==="SALES" && mailboxContext.connectionId ? {connectionId:mailboxContext.connectionId,address:mailboxContext.address,provider:"MICROSOFT365"} : undefined,
     externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
     from,
     fromName: message.from?.emailAddress?.name ?? null,
     subject: message.subject ?? null,
-    body: bodyTextValue,
-    bodyHtml:
-      message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
+    // Graph returns one body representation; its generic display flattening
+    // is not an independent text/plain alternative for current-source proof.
+    body: isHtml ? "" : bodyTextValue,
+    bodyHtml: isHtml ? (message.body?.content ?? "") : null,
     receivedAt,
     conversationExternalId: message.conversationId ?? null,
     attachments: accepted,
+    attachmentFetchIncomplete: attachmentFailures.length > 0,
     headers: graphHeaders,
   });
 

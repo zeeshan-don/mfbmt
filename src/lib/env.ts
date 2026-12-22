@@ -9,6 +9,7 @@ if (process.env.FILE_STORAGE_DRIVER && !process.env.STORAGE_DRIVER) {
 
 import { z } from "zod";
 import { stagingDatabaseProblem } from "./db-target";
+import { parseAllowlist, parseOutboundMode } from "./email/outbound-guard";
 import { storageConfigProblems } from "./storage-config";
 
 /**
@@ -77,6 +78,8 @@ const schema = z.object({
   AI_BASE_URL: z.string().default("https://api.openai.com/v1"),
   AI_MODEL: z.string().default("gpt-4o-mini"),
   AI_VISION_MODEL: z.string().default(""),
+  // Optional independent model for a second original-pixel read. No fallback to the first reader.
+  AI_VISION_VERIFIER_MODEL: z.string().default(""),
   /**
    * Central AI gateway model routing. Each capability may be pointed at a
    * different model without touching business logic; an unset capability falls
@@ -149,9 +152,8 @@ const schema = z.object({
   EMAIL_FOLDER: z.string().default("inbox"),
   /**
    * Staging/E2E outbound restriction. "off" leaves normal sending untouched;
-   * "deny"/"allowlist" restricts recipients to E2E_OUTBOUND_ALLOWLIST and
-   * denies everything when that list is empty. Production refuses to start with
-   * it enabled. See lib/email/outbound-guard.ts.
+   * "deny" prevents every send; "allowlist" restricts recipients to the list.
+   * Hosted Preview requires one of these restrictions. Production rejects both.
    */
   E2E_OUTBOUND_MODE: z.string().default("off"),
   E2E_OUTBOUND_ALLOWLIST: z.string().default(""),
@@ -243,6 +245,42 @@ const INSECURE_SECRETS = new Set([
 
 export type ConfigProblem = { variable: string; problem: string };
 
+const PRODUCTION_WEB_HOSTS = new Set([
+  "systems.zeeshstudios.in", "mfbmt.vercel.app", "mfbmt-zeesh.vercel.app", "mfbmt-git-main-zeesh.vercel.app",
+]);
+
+function previewPlatformProblem(appUrl: string): string | null {
+  const validVercelHost = (value: string | undefined) => !!value && /^[a-z0-9-]+[.]vercel[.]app$/i.test(value);
+  const deployedHost = process.env.VERCEL_URL;
+  const branchHost = process.env.VERCEL_BRANCH_URL;
+  const productionHost = process.env.VERCEL_PROJECT_PRODUCTION_URL;
+  if (process.env.VERCEL !== "1" || process.env.VERCEL_ENV !== "preview" ||
+      !validVercelHost(deployedHost) || !productionHost || !/^[a-z0-9-]+(?:[.][a-z0-9-]+)+$/i.test(productionHost)) {
+    return "Preview requires the platform-provided Vercel deployment, environment and production-origin metadata.";
+  }
+  try {
+    const { hostname, protocol, pathname, port, username, password, hash, search } = new URL(appUrl);
+    const isOrigin = protocol === "https:" && pathname === "/" && !port && !username && !password && !hash && !search;
+    const matchesPreview = hostname === deployedHost!.toLowerCase() ||
+      (validVercelHost(branchHost) && hostname === branchHost!.toLowerCase());
+    if (isOrigin && matchesPreview && hostname !== productionHost.toLowerCase() &&
+        !PRODUCTION_WEB_HOSTS.has(hostname) && !PRODUCTION_WEB_HOSTS.has(deployedHost!.toLowerCase()) &&
+        deployedHost!.toLowerCase() !== productionHost.toLowerCase()) return null;
+  } catch { /* An invalid URL fails closed below. */ }
+  return "APP_URL must be this deployment's exact Vercel Preview origin, not any production URL.";
+}
+
+function previewOutboundProblem(input: typeof env): string | null {
+  const mode = parseOutboundMode(input.E2E_OUTBOUND_MODE);
+  if (mode === "deny") return null;
+  // A controlled trial may send only to approved individual addresses, never to
+  // an entire domain or to a display-name/recipient-list string.
+  const recipients = parseAllowlist(input.E2E_OUTBOUND_ALLOWLIST);
+  if (mode === "allowlist" && recipients.length > 0 && recipients.every((address) =>
+    /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:[.][a-z0-9-]+)+$/i.test(address))) return null;
+  return "Preview requires deny mode or an allowlist containing only explicit email addresses.";
+}
+
 /**
  * Problems that make a production deployment unsafe. An empty list means the
  * deployment may start. Development returns [] so local work is never blocked.
@@ -285,7 +323,8 @@ export function productionConfigProblems(input: typeof env = env): ConfigProblem
   if (input.DEMO_MODE === "true") {
     problems.push({ variable: "DEMO_MODE", problem: "must be false in production." });
   }
-  if ((input.E2E_OUTBOUND_MODE ?? "off").trim().toLowerCase() !== "off" && (input.E2E_OUTBOUND_MODE ?? "").trim() !== "") {
+  if (parseOutboundMode(input.E2E_OUTBOUND_MODE) !== "off" &&
+      (previewPlatformProblem(input.APP_URL) || stagingDatabaseProblem(input.DATABASE_URL) || previewOutboundProblem(input))) {
     problems.push({
       variable: "E2E_OUTBOUND_MODE",
       problem: "must be off in production. A test recipient allowlist must never govern real customer or supplier mail.",
@@ -311,15 +350,17 @@ export function productionConfigProblems(input: typeof env = env): ConfigProblem
  */
 export function previewConfigProblems(input: typeof env = env): ConfigProblem[] {
   if (process.env.VERCEL_ENV !== "preview") return [];
-  const problem = stagingDatabaseProblem(input.DATABASE_URL);
-  return problem
-    ? [
-        {
-          variable: "DATABASE_URL",
-          problem: `${problem} Preview deployments must use the isolated staging Neon branch.`,
-        },
-      ]
-    : [];
+  const problems: ConfigProblem[] = [];
+  const platformProblem = previewPlatformProblem(input.APP_URL);
+  if (platformProblem) problems.push({ variable: "APP_URL", problem: platformProblem });
+  const databaseProblem = stagingDatabaseProblem(input.DATABASE_URL);
+  if (databaseProblem) problems.push({
+    variable: "DATABASE_URL",
+    problem: `${databaseProblem} Preview deployments must use the isolated staging Neon branch.`,
+  });
+  const outboundProblem = previewOutboundProblem(input);
+  if (outboundProblem) problems.push({ variable: "E2E_OUTBOUND_MODE", problem: outboundProblem });
+  return problems;
 }
 
 export function assertRuntimeConfig(): void {
@@ -333,7 +374,7 @@ export function assertRuntimeConfig(): void {
 }
 
 export function assertProductionConfig(): void {
-  const problems = productionConfigProblems();
+  const problems = [...productionConfigProblems(), ...previewConfigProblems()];
   if (problems.length === 0) return;
   throw new Error(
     `Refusing to start in production with an unsafe configuration:\n${problems

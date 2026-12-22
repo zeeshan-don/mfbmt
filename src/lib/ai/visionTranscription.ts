@@ -63,6 +63,9 @@ export type VisionRow = {
 };
 
 export type VisionTranscription = {
+  /** Identity explicitly reported by the provider for every accepted part. */
+  providerModel?: string;
+  pageRole?: "DEMAND" | "NON_DEMAND" | "UNCLEAR";
   rows: VisionRow[];
   /** Rows the model returned that could not be validated at all. */
   rejected: Array<{ rowIndex: number; error: string }>;
@@ -83,6 +86,7 @@ export type VisionTranscriptionResult =
  * row cannot reject the entire read.
  */
 const RawTranscriptionSchema = z.object({
+  pageRole: z.unknown().optional(),
   rowCountSeen: z.unknown().optional(),
   rows: z.array(z.unknown()),
   unreadableParts: z.unknown().optional(),
@@ -364,6 +368,7 @@ function normalizeRow(
  * with a reason; its neighbours are still returned.
  */
 export function normalizeTranscription(data: unknown, ocrText: string | null = null): {
+  pageRole?: VisionTranscription["pageRole"];
   rows: VisionRow[];
   rejected: Array<{ rowIndex: number; error: string }>;
   rowCountSeen: number | null;
@@ -407,7 +412,10 @@ export function normalizeTranscription(data: unknown, ocrText: string | null = n
     last.reasons.push(`${shortfall} Check the bottom of the image for a missing row.`);
   }
   const notes = [textOf(parsed.data.notes, 600), mismatch].filter(Boolean).join(" ") || null;
+  const kind = parsed.data.pageRole;
+  const pageRole = kind === "NON_DEMAND" || kind === "DEMAND" || kind === "UNCLEAR" ? kind : undefined;
   return {
+    ...(pageRole ? {pageRole} : {}),
     rows,
     rejected,
     rowCountSeen,
@@ -421,11 +429,12 @@ function transcriptionPrompt(unreadableHint: string | null): string {
     "You read photographed and scanned purchasing documents for an industrial trader, including product catalogs, requests for quotation and mixed pages. " +
     "Read the image itself; the attached OCR text is only a cross-check and may be wrong. " +
     "Return JSON only, with no markdown: " +
-    '{"rowCountSeen":number,"rows":[{"rowIndex":number,"role":"REQUEST"|"CATALOG","description":string,"sectionHeading":string|null,"rowText":string,"quantity":number|null,' +
+    '{"pageRole":"DEMAND"|"NON_DEMAND"|"UNCLEAR","rowCountSeen":number,"rows":[{"rowIndex":number,"role":"REQUEST"|"CATALOG","description":string,"sectionHeading":string|null,"rowText":string,"quantity":number|null,' +
     '"attributes":{"productFamily"?:{"value":string,"evidence":string},"partNumber"?:{...},"unit"?:{...},"size"?:{...},"length"?:{...},"thread"?:{...},"material"?:{...},"grade"?:{...},"finish"?:{...},"standard"?:{...},"certification"?:{...}},' +
     '"extraAttributes"?:[{"label":string,"value":string,"evidence":string}],"unsure":boolean,"unsureReason":string|null}],' +
     '"unreadableParts":string[],"notes":string|null}. ' +
     "Rules: " +
+    "0. Set pageRole to NON_DEMAND and return zero requested rows for a logo, signature, contact card, invoice, completed delivery record, or other clearly non-request attachment. An illegible or ambiguous page is UNCLEAR, not NON_DEMAND. Never treat a quantity from an invoice/fulfilled record as new demand. " +
     "1. One table row, one entry. A description wrapped over two or more lines is a single row: join the lines in order and keep the full wording. A section heading that applies to many rows is not a product row. " +
     "2. Copy the description exactly as printed (part numbers, size, length, finish, country tokens). Never translate, expand, shorten or normalise it. " +
     "3. Read the visual structure first: section headings, table headings, grouped columns such as 'Description / Size', 'Type / Finish' and 'Quality / Grade', and where each column ends. A cell belongs to the column it sits under. " +
@@ -536,7 +545,9 @@ async function requestTranscription(
       images,
       // One JSON object per row is short; low effort keeps thought tokens from
       // consuming the output budget while still letting the model inspect layout.
-      reasoningEffort: "low",
+      // OpenAI-compatible endpoints may reject reasoning_effort on vision
+      // models without thinking support. Keep the hint on first-party OpenAI.
+      ...(/^https:\/\/api\.openai\.com(?:\/|$)/i.test(env.AI_BASE_URL) ? { reasoningEffort: "low" as const } : {}),
       timeoutMs: env.AI_VISION_TIMEOUT_MS,
       signal,
       jobType: "extraction.vision_transcription",
@@ -575,7 +586,7 @@ export async function transcribeImageRows(options: {
   attempts += 1;
   if (first.ok) {
     const normalized = normalizeTranscription(first.data, ocrText);
-    return { ok: true, ...normalized, attempts, splitRetry: false };
+    return { ok: true, ...normalized, providerModel: first.providerModel, attempts, splitRetry: false };
   }
 
   if ((first.truncated || first.invalidOutput) && !signal?.aborted && options.images.length === 1) {
@@ -610,6 +621,7 @@ export async function transcribeImageRows(options: {
           notes,
           attempts,
           splitRetry: true,
+          providerModel: top.providerModel && top.providerModel === bottom.providerModel ? top.providerModel : undefined,
         };
       }
       // A half that failed means the read is incomplete; report it rather than

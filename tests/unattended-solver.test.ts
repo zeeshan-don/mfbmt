@@ -52,6 +52,26 @@ describe("delivered-cost solver", () => {
     expect(result.supplierTotals.find((entry) => entry.supplierId === "A")).toBeUndefined();
   });
 
+  it("compares only valid price, stock, delivery and specification, preferring exact/faster on equal delivered cost", () => {
+    const subset=[line("l1",1)];
+    const sample=(id:string,extra:Partial<SolverOffer>)=>offer({id,enquiryItemId:"l1",supplierId:id,unitPriceMinor:1000,
+      matchStatus:"EXACT",quantityAvailable:20,...extra});
+    const compare = [
+      sample("a-order", {leadTimeDays:3}),
+      sample("b-fast-equivalent", {leadTimeDays:0, matchStatus:"EQUIVALENT"}),
+      sample("z-fast-exact", {leadTimeDays:1}),
+      sample("missing-currency", {unitPriceMinor:500,currency:""}),
+      sample("out-of-stock", {unitPriceMinor:500,quantityAvailable:0}),
+      sample("missing-lead", {unitPriceMinor:500,leadTimeDays:null}),
+      sample("spec-not-verified", {unitPriceMinor:500, matchStatus:"POSSIBLE"}),
+    ];
+    const result=solveDeliveredBasket({lines:subset,offers:compare,now:NOW,policy:policy()});
+    expect(result.feasible).toBe(true);
+    expect(result.lines[0]?.offerId).toBe("z-fast-exact");
+    expect(result.lines[0]?.leadTimeDays).toBe(1);
+    expect(result.totalMinor).toBe(10000);
+  });
+
   it("charges shared freight once per supplier shipment across lines and applies a conditional discount once", () => {
     const lines = [line("l1", 1), line("l2", 2)];
     const offers = [

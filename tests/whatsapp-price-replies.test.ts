@@ -1,5 +1,6 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { useExactMockOutboundRecipients } from "./exact-mocked-outbound-fixture";
 import { rawDb } from "../src/lib/db";
 import { runWithTenant } from "../src/lib/tenant";
 import { setSettingJson } from "../src/lib/settings";
@@ -32,7 +33,9 @@ vi.mock("../src/lib/ai/provider", async (importOriginal) => ({
 const org = `price-${randomUUID()}`;
 const otherOrg = `price-${randomUUID()}`;
 const productName = "M12 × 50 mm A4-70 stainless-steel hex bolt";
-const customerPhone = "971501223344";
+const customerPhone = "12025550118";
+const autoCustomerPhone = "12025550119";
+const businessPhone = "12025550120";
 const asOrg = <T,>(work: () => Promise<T>, organizationId = org) => runWithTenant({ organizationId, source: "test" }, work);
 
 let productId: string;
@@ -85,6 +88,7 @@ async function makeRequest(options: { body?: string; minutesAgo?: number; eligib
 }
 
 describe("approved WhatsApp pricing", () => {
+  useExactMockOutboundRecipients(customerPhone, autoCustomerPhone);
   it("recognizes unambiguous requests and handles currency without floating-point input parsing", () => {
     expect(explicitPriceRequest(`Price for 500 pieces of ${productName}?`)).toEqual({ quantity: 500, unit: "pcs", product: productName });
     expect(explicitPriceRequest("Spec M12 × 50 mm; please quote 500")).toBeNull();
@@ -97,10 +101,10 @@ describe("approved WhatsApp pricing", () => {
     await asOrg(() => setSettingJson(HISTORY_SETTING, true));
     const externalMessageId = randomUUID();
     const raw = JSON.stringify({ entry: [{ changes: [{ field: "history", value: {
-      metadata: { phone_number_id: fixture.phoneId, display_phone_number: "971555000001" },
+      metadata: { phone_number_id: fixture.phoneId, display_phone_number: businessPhone },
       messages: [{ id: externalMessageId, from: customerPhone, type: "text", text: { body: "Price for 20 x BOLT-M12?" } }],
       history: [{ threads: [{ id: customerPhone, messages: [
-        { from: "971555000001", id: externalMessageId, type: "text", text: { body: "BOLT-M12 AED 2.30 each." }, timestamp: Math.floor(Date.now() / 1000) - 600 },
+        { from: businessPhone, id: externalMessageId, type: "text", text: { body: "BOLT-M12 AED 2.30 each." }, timestamp: Math.floor(Date.now() / 1000) - 600 },
       ] }] }],
     } }] }] });
     const signature = "sha256=" + createHmac("sha256", env.META_APP_SECRET).update(raw).digest("hex");
@@ -191,7 +195,7 @@ describe("approved WhatsApp pricing", () => {
 
   it("queues only opt-in auto replies and never retries an uncertain delivery automatically", async () => {
     const body = `Price for 20 pieces of ${productName.replace("×", "x")}?`;
-    const recent = await makeRequest({ body, minutesAgo: 2, from: "971501223345" });
+    const recent = await makeRequest({ body, minutesAgo: 2, from: autoCustomerPhone });
     await asOrg(() => setSettingJson(PRICE_REPLY_SETTING, "OFF"));
     expect(await asOrg(() => prepareCustomerPriceReply(recent.enquiry.id))).toBeNull();
     await asOrg(() => setSettingJson(PRICE_REPLY_SETTING, "AUTO"));
