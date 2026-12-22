@@ -8,14 +8,15 @@ import {scopeRetainedCustomerEmail,type StoredHtmlReplyScope} from "../email/inb
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
 import {aiBudgetStatus} from "../limits";
 import {enqueueJob} from "../workflow/jobs";
+import {calculateCoveredStockPlan} from "./responsesStockCost";
 import {sourcingCall,type SourcingResult} from "./responsesSourcing";
 import {hasRecordedEmailAuthenticationFailure} from "../workflow/unknownSenderImageHold";
 import {approvedRaster,type RasterProof} from "./responsesRaster";
 import {saveBodyDemand,readStock} from "./responsesDemand";
-import {configuredWire,responsesTurn,AgentWireError,procurementToolSpec,intakeToolSpecs,supplierTools} from "./responsesWire";
+import {configuredWire,responsesTurn,AgentWireError,procurementToolSpec,intakeToolSpecs,supplierTools,stockCostTool} from "./responsesWire";
 
 const POLICY="procurement.agent.v1",promptVersion="procurement.v1.read";
-type Policy={enabled?:boolean;processor?:string;allowSalesText?:boolean;allowSalesImages?:boolean;allowNonbindingRfq?:boolean;mailbox?:string};
+type Policy={enabled?:boolean;processor?:string;allowSalesText?:boolean;allowSalesImages?:boolean;allowNonbindingRfq?:boolean;allowCommercialData?:boolean;mailbox?:string};
 type Job={enquiryId:string;jobId:string;workerId:string;attempt:number};
 type State={version:1;engine:"RESPONSES";sourceVersion:string;phase:string;calls:number;read:boolean;demand?:boolean;stock?:boolean;researched?:boolean;ranked?:string;rfq?:boolean;lastCode:string|null;nextAt?:string;lastResponseId?:string;model?:string};
 type Tx=Prisma.TransactionClient;
@@ -59,7 +60,7 @@ async function source(tx:Tx,org:string,j:Job){
  // Only a business channel explicitly authorized for this processor may release current authored text.
  // Sender/contact records, headers, URLs to private storage and prior correspondence are never returned.
  const redactContacts=(s:string)=>s.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,"[contact withheld]").replace(/\b(?:tel(?:ephone)?|mob(?:ile)?|fax)\s*[:.]\s*\+?[\d ()-]{6,}/gi,"[contact withheld]");
- return {code:"CURRENT_REQUEST",version:v,data:{sourceId:m.id,sourceVersion:v,body:redactContacts(authored.body),allowImageProcessing:p.allowSalesImages===true,allowNonbindingRfq:p.allowNonbindingRfq===true&&commercial.outreachEnabled,subject:redactContacts(authored.subject??""),hasQuotedHistory:authored.hasHistoricalBody,attachments:m.attachments.map(a=>({id:a.id,sha256:a.sha256,bytes:a.sizeBytes,mediaType:a.mimeType,role:"NOT_YET_CLASSIFIED"}))}};
+ return {code:"CURRENT_REQUEST",version:v,data:{sourceId:m.id,sourceVersion:v,body:redactContacts(authored.body),allowImageProcessing:p.allowSalesImages===true,allowCommercialData:p.allowCommercialData===true,allowNonbindingRfq:p.allowNonbindingRfq===true&&commercial.outreachEnabled,subject:redactContacts(authored.subject??""),hasQuotedHistory:authored.hasHistoricalBody,attachments:m.attachments.map(a=>({id:a.id,sha256:a.sha256,bytes:a.sizeBytes,mediaType:a.mimeType,role:"NOT_YET_CLASSIFIED"}))}};
 }
 export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:string}|null>{
  const org=await requireTenantId();
@@ -98,10 +99,10 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
    if(raster&&!src.data.allowImageProcessing)return {code:"IMAGE_PROCESSOR_PERMISSION_REVOKED",n:0};
    if(s.calls>=maxCalls)return {code:"WORKFLOW_CALL_LIMIT",n:0};
    s.calls++;s.model=cfg.model;s.phase="READING";delete s.nextAt;await put(tx,org,j,s);
-   await append(tx,org,j,s,"model-intent:"+s.calls,"MODEL_INTENT",{ordinal:s.calls,model:cfg.model,effort:cfg.effort});return {code:"OK",n:s.calls,read:s.read,demand:s.demand,stock:s.stock,researched:s.researched,ranked:s.ranked,rfq:src.data.allowNonbindingRfq};
+   await append(tx,org,j,s,"model-intent:"+s.calls,"MODEL_INTENT",{ordinal:s.calls,model:cfg.model,effort:cfg.effort});return {code:"OK",n:s.calls,read:s.read,demand:s.demand,stock:s.stock,commercial:src.data.allowCommercialData,researched:s.researched,ranked:s.ranked,rfq:src.data.allowNonbindingRfq};
   });
   if(pre.code!=="OK")return stop(pre.code);
-  let reply:Awaited<ReturnType<typeof responsesTurn>>;try{reply=await responsesTurn(cfg,history,[...procurementToolSpec,...(pre.read?[intakeToolSpecs[0]]:[]),...(pre.demand?[intakeToolSpecs[1]]:[]),...(pre.rfq&&pre.stock?[supplierTools[0]]:[]),...(pre.rfq&&pre.researched?[supplierTools[1]]:[]),...(pre.rfq&&pre.ranked?[supplierTools[2]]:[])])}catch(e){const err=e instanceof AgentWireError?e:new AgentWireError("MODEL_RESPONSE_INVALID");return stop(err.code,err.retryable,err.retryAfterMs)}
+  let reply:Awaited<ReturnType<typeof responsesTurn>>;try{reply=await responsesTurn(cfg,history,[...procurementToolSpec,...(pre.read?[intakeToolSpecs[0]]:[]),...(pre.demand?[intakeToolSpecs[1]]:[]),...(pre.commercial&&pre.stock?[stockCostTool]:[]),...(pre.rfq&&pre.stock?[supplierTools[0]]:[]),...(pre.rfq&&pre.researched?[supplierTools[1]]:[]),...(pre.rfq&&pre.ranked?[supplierTools[2]]:[])])}catch(e){const err=e instanceof AgentWireError?e:new AgentWireError("MODEL_RESPONSE_INVALID");return stop(err.code,err.retryable,err.retryAfterMs)}
   if(!reply.issue&&!raster&&reply.calls.some(c=>c.name==="read_request"&&c.arguments.trim()==="{}")){
    const verified=await leased(org,j,tx=>source(tx,org,j));
    if(verified.data&&verified.version===ready.sourceVersion)raster=await approvedRaster(org,j.enquiryId,verified.data);
@@ -136,6 +137,7 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
     }else if(pre.demand&&s.demand&&call.name==="get_inventory_coverage"){
      envelope=await readStock(tx,org,j.enquiryId,src.data,args);if(envelope.ok)s.stock=true;
     }
+    if(pre.commercial&&pre.stock&&s.stock&&call.name==="calculate_commercial_plan")envelope=await calculateCoveredStockPlan(tx,org,j.enquiryId,src.data,args);
     const supplierResult=material.get(call.call_id);
     if(supplierResult&&src.data.allowNonbindingRfq){
      envelope=supplierResult;

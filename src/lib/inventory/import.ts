@@ -1,3 +1,4 @@
+import {recordOwnerInventoryValuation} from "./valuation";
 import { db } from "../db";
 import { loadExcelWorkbook } from "../exceljs";
 import { sniffType } from "../storage";
@@ -30,6 +31,11 @@ export const MAPPABLE_FIELDS = [
   { key: "quantity", label: "Quantity on hand", required: true },
   { key: "reserved", label: "Reserved quantity", required: false },
   { key: "location", label: "Location", required: false },
+  {key:"landedUnitCost",label:"Landed unit cost",required:false},
+  {key:"valuationCurrency",label:"Valuation currency",required:false},
+  {key:"valuationBasis",label:"Valuation basis",required:false},
+  {key:"valuationRef",label:"Valuation source reference",required:false},
+  {key:"valuationUntil",label:"Valuation valid until",required:false},
 ] as const;
 
 export type MappingField = (typeof MAPPABLE_FIELDS)[number]["key"];
@@ -52,6 +58,7 @@ function cellToString(value: unknown): string {
 }
 
 const GUESS: Record<MappingField, RegExp> = {
+  landedUnitCost:/^landed unit cost$/i,valuationCurrency:/^valuation currency$/i,valuationBasis:/^valuation basis$/i,valuationRef:/^valuation source reference$/i,valuationUntil:/^valuation valid until$/i,
   sku: /(sku|code|item ?code|part ?no|product ?code)/i,
   name: /(name|description|product|item|particular)/i,
   category: /(category|group|family|type)/i,
@@ -154,6 +161,7 @@ export function guessMapping(headers: string[]): ColumnMapping {
   headers.forEach((header, index) => {
     for (const field of MAPPABLE_FIELDS) {
       if (mapping[field.key] != null) continue;
+      if(/^(?:landed unit cost|valuation .+)$/i.test(header.trim())&&!["landedUnitCost","valuationCurrency","valuationBasis","valuationRef","valuationUntil"].includes(field.key))continue;
       // "Product family" and "Item group" describe the category, not the
       // product name, so leave the name column for the item/description header.
       if (field.key === "name" && /(family|group|categor|type)/i.test(header)) continue;
@@ -176,6 +184,7 @@ export async function importInventory(options: {
   defaultLocationCode: string;
   defaultLocationName: string;
   userId: string;
+  sourceDigest?: string;
 }): Promise<ImportReport> {
   const { rows, mapping, userId } = options;
   if (mapping.name == null || mapping.quantity == null) {
@@ -310,7 +319,7 @@ export async function importInventory(options: {
     const previous = await db.inventoryStock.findUnique({
       where: { productId_locationId: { productId: product.id, locationId } },
     });
-    await db.inventoryStock.upsert({
+    const stock=await db.inventoryStock.upsert({
       where: { productId_locationId: { productId: product.id, locationId } },
       update: {
         quantityOnHand: quantity,
@@ -326,6 +335,8 @@ export async function importInventory(options: {
         source: "IMPORT",
       },
     });
+    const hasValue=["landedUnitCost","valuationCurrency","valuationBasis","valuationRef","valuationUntil"].some(k=>mapping[k as MappingField]!=null);
+    if(hasValue){const verified=await recordOwnerInventoryValuation(userId,stock,{sku:pick("sku"),unit:pick("unit"),sourceDigest:options.sourceDigest??"",rowNumber,unitCost:pick("landedUnitCost"),currency:pick("valuationCurrency"),sourceRef:pick("valuationRef"),basis:pick("valuationBasis"),validUntil:pick("valuationUntil")});if(!verified)report.errors.push({row:rowNumber,message:"Stock imported without a verified landed valuation; cost remains unknown."});}
     const delta = quantity - (previous?.quantityOnHand ?? 0);
     if (delta !== 0 || !previous) {
       await db.inventoryMovement.create({

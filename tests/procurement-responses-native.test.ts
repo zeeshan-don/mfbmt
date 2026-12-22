@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import sharp from "sharp";
 import ExcelJS from "exceljs";
+import {importInventory,guessMapping} from "../src/lib/inventory/import";
 import {makeCurrentOfficeQuote} from "./fixtures/supplierOptionOffice";
 import {createHash} from "node:crypto";
 import {resolve} from "node:path";
@@ -17,10 +18,11 @@ import { runNextJob } from "../src/lib/workflow/process";
 const expected=[["SS BOLT 16X70",30],["SS SELF LOCKING NUT M16",50],["MS TAPPING BOLT FULL THREAD M20X40",50],["MS NUT&BOLT 20X70",80],["MS NUT&BOLT 16X60",50],["MS NUT&BOLT 12X50",50],["MS NUT&BOLT 18X80",12]] as const;
 const seven="DEAR SIR,\n\nPLEASE QUOTE U SBETS PRICE FOR THE FOLLOWING ITEM.\n\n1.SS BOLT 16X70-30NOS\n\n2.SS SELF LOCKING NUT M16-50NOS\n\n3.MS TAPPING BOLT FULL THREAD M20X40-50NOS\n\n4.MS NUT&BOLT 20X70-80NOS\n\n5.MS NUT&BOLT 16X60-50NOS\n\n6.MS NUT&BOLT 12X50-50NOS\n\n7.MS NUT&BOLT 18X80-12NOS";
 afterEach(()=>{vi.unstubAllEnvs();vi.unstubAllGlobals()});
-it.each(["body","first-image","body-demand","image-demand","body-zero","body-full","body-partial","body-stale","body-bound","body-rfq","body-rfq-partial","body-rfq-reply","body-rfq-revision","body-rfq-cost","body-rfq-restore","body-rfq-omit","body-rfq-csv","body-rfq-xlsx","body-rfq-pdf","body-rfq-file-denied"] as const)("reaches a real scoped Responses tool from the Sales mailbox worker: %s",async(kind)=>{
+it.each(["body","first-image","body-demand","image-demand","body-zero","body-full","body-partial","body-stale","body-bound","body-rfq","body-rfq-partial","body-rfq-reply","body-rfq-revision","body-rfq-cost","body-rfq-restore","body-rfq-omit","body-rfq-csv","body-rfq-xlsx","body-rfq-pdf","body-rfq-file-denied","body-full-valued","body-full-value-missing","body-full-margin"] as const)("reaches a real scoped Responses tool from the Sales mailbox worker: %s",async(kind)=>{
  expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");
  const org=await rawDb.organization.create({data:{slug:"responses-"+randomUUID(),name:"Local agent fixture"}});
  const sales="sales@responses-fixture.test",proc="proc@responses-fixture.test",from="new@buyer-fixture.test";
+ const marginCase=kind==="body-full-margin";const stockValue=kind==="body-full-valued"||kind==="body-full-value-missing"||marginCase;const partialValue=kind==="body-full-value-missing";
  const detailedBody=kind.startsWith("body-");
  const sourcing=kind.startsWith("body-rfq");
  const restore=kind==="body-rfq-restore", quoteCheck=kind==="body-rfq-cost"||restore, omit=kind==="body-rfq-omit";
@@ -63,6 +65,8 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
    if(quoteCheck&&n===(restore?11:10)){if(restore)expect(JSON.stringify(data.input)).toContain(savedIds[0]);output=fc("calculate_commercial_plan",{offerIds:savedIds});}
    if(quoteCheck&&n===(restore?12:11))expect(observation).toMatchObject({ok:false,code:"COMMERCIAL_INPUTS_INCOMPLETE",data:{standardTotal:null,unresolvedLines:7}});
    if(revise&&n===10&&observation?.ok)output=fc("plan_and_queue_negotiation",{offerIds:observation.recordIds,request:"BEST_PRICE_AND_LEAD_TIME"});
+   if(stockValue&&n===4&&observation.ok)output=fc("calculate_commercial_plan",{lineIds:observation.recordIds});
+   if(stockValue&&n===5){expect(observation).toMatchObject(partialValue?{ok:false,code:"STOCK_VALUATION_INCOMPLETE",data:{costTotal:null}}:{ok:true,code:"VERIFIED_STOCK_COST_PLAN",data:{costTotal:"444.00",currency:"AED",purchaseQuantity:0}});}
    if(sourcing&&n===4&&observation.ok)output=fc("research_supplier_candidates",{lineIds:observation.recordIds});
    if(sourcing&&n===5&&observation.ok)output=fc("rank_supplier_candidates",{lineIds:observation.data.lineIds});
    if(sourcing&&n===6&&observation.ok)output=fc("prepare_and_queue_rfq",{planDigest:observation.data.planDigest});
@@ -82,17 +86,19 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
   unexpected.push(u.hostname);throw Error("Unexpected fixture boundary");
  }));
  await runWithTenant({organizationId:org.id,source:"test"},async()=>{
-  await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",negotiationWindow:{startHour:0,endHour:24,minIntervalMinutes:1440,maximumAgeHours:24},allowNonbindingRfq:sourcing,allowProcurementText:hasReply,allowProcurementDocuments:!!docKind&&!denyFile,procurementMailbox:proc,allowSalesText:true,allowSalesImages:kind==="image-demand",mailbox:sales})}});
+  await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",negotiationWindow:{startHour:0,endHour:24,minIntervalMinutes:1440,maximumAgeHours:24},allowNonbindingRfq:sourcing,allowCommercialData:stockValue||quoteCheck,allowProcurementText:hasReply,allowProcurementDocuments:!!docKind&&!denyFile,procurementMailbox:proc,allowSalesText:true,allowSalesImages:kind==="image-demand",mailbox:sales})}});
+  if(stockValue){await db.organization.update({where:{id:org.id},data:{defaultCurrency:"AED",taxEnabled:marginCase,taxRatePct:marginCase?5:0,minMarginPct:0}});await db.pricingRule.create({data:{type:marginCase?"TARGET_MARGIN":"PERCENT_MARKUP",value:20,scope:"GLOBAL",isActive:true}});const u=await db.user.create({data:{email:"owner@"+org.slug+".test",name:"Stock import owner",role:"OWNER",passwordHash:"non-login-test-account"}});const headers=["SKU","Product name","Unit","Quantity on hand","Reserved quantity","Landed unit cost","Valuation currency","Valuation basis","Valuation source reference","Valuation valid until"];const values=expected.map(([d,q],i)=>["CTRL-"+(i+1),d,"pcs",String(q+2),"2",partialValue&&i===2?"":prices[i],"AED","ALL_IN_LANDED_EX_RECOVERABLE_TAX","ERP-COST-"+i,new Date(Date.now()+86400000).toISOString().slice(0,10)]);const actual=await importInventory({rows:values,mapping:guessMapping(headers),userId:u.id,defaultLocationCode:"RS-TEST",defaultLocationName:"Test warehouse",sourceDigest:createHash("sha256").update([headers,...values].map(r=>r.join(",")).join("\n")).digest("hex")});expect(actual.created).toBe(7);}
   const bindings:Array<{buyerAddress:string;description:string;orderUnit:string;productId:string;sku:string;validUntil:string}>=[];
   if(detailedBody&&kind!=="body-demand"){
    await db.contact.create({data:{email:from,kind:"CUSTOMER"}});
-   const location=await db.inventoryLocation.create({data:{name:"Test warehouse",code:"RS-TEST"}});
+   if(!stockValue){const location=await db.inventoryLocation.create({data:{name:"Test warehouse",code:"RS-TEST"}});
    for(const [i,[description,q]] of expected.entries()){
     const product=await db.product.create({data:{name:kind==="body-bound"?"Warehouse catalogue part "+(i+1):description,sku:"CTRL-"+(i+1),category:"Fasteners",unit:"pcs"}});
     const qty=kind==="body-full"||kind==="body-stale"||kind==="body-bound"?q:(kind==="body-partial"||kind==="body-rfq-partial")?([12,50,0,0,0,0,0][i]):0;
     await db.inventoryStock.create({data:{locationId:location.id,productId:product.id,quantityOnHand:qty+2,quantityReserved:2,lastUpdatedAt:new Date(Date.now()-(kind==="body-stale"?365*86400000:2000))}});
     bindings.push({buyerAddress:from,description,orderUnit:"NOS",productId:product.id,sku:product.sku,validUntil:new Date(Date.now()+7*86400000).toISOString()});
    }
+  }
   }
   if(sourcing){
    resetRecordedTransportMessages();
@@ -114,8 +120,9 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
    expect(persisted.every(x=>x.unit==="pcs"&&x.inventoryCheckedAt&&x.sourceKey&&JSON.parse(x.extractedJson!).unitText==="NOS")).toBe(true);
    expect(persisted.some(x=>x.grade)).toBe(false);
    const coverage=JSON.parse(String(calls[3]?.input.find(i=>i.type==="function_call_output"&&i.call_id==="call_3")?.output));
-   expect(coverage.data.lines).toHaveLength(7);const want=kind==="body-full"||kind==="body-bound"?[0,0,0,0,0,0,0]:(kind==="body-partial"||kind==="body-rfq-partial")?[18,0,50,80,50,50,12]:kind==="body-zero"||sourcing?[30,50,50,80,50,50,12]:[null,null,null,null,null,null,null];
+   expect(coverage.data.lines).toHaveLength(7);const want=stockValue||kind==="body-full"||kind==="body-bound"?[0,0,0,0,0,0,0]:(kind==="body-partial"||kind==="body-rfq-partial")?[18,0,50,80,50,50,12]:kind==="body-zero"||sourcing?[30,50,50,80,50,50,12]:[null,null,null,null,null,null,null];
    expect(coverage.data.lines.map((x:{toSource:number|null})=>x.toSource)).toEqual(want);
+   if(stockValue){const out=calls[4]?.input.find(x=>x.type==="function_call_output"&&x.call_id==="call_4");expect(out, "reachable cost tool must return an actual result").toBeDefined();const v=JSON.parse(String(out?.output));expect(v.code).toBe(partialValue?"STOCK_VALUATION_INCOMPLETE":"VERIFIED_STOCK_COST_PLAN");if(!partialValue)expect(v.data).toMatchObject(marginCase?{sellingSubtotal:"555.50",tax:"27.78",sellingTotal:"583.28"}:{sellingSubtotal:"532.80",tax:"0.00",sellingTotal:"532.80"});if(!partialValue)expect(v.data.lines.map((x:{total:string})=>x.total)).toEqual(["60.00","50.00","75.00","160.00","50.00","25.00","24.00"]);expect(getRecordedTransportMessages().filter(x=>x.subject.includes(org.slug))).toHaveLength(0);}
    if(kind==="body-bound")expect(coverage.data.lines.every((r:{basis:string})=>r.basis==="BUYER_CONFIGURED_SKU_INFORMATIONAL")).toBe(true);
    expect(coverage.data.lines.map((x:{status:string})=>x.status)).toEqual(want.map((q,i)=>q==null?"UNKNOWN":q===0?"CONFIRMED_COVERED":q<expected[i][1]?"CONFIRMED_PARTIAL":"CONFIRMED_SHORT"));
   }
@@ -166,7 +173,7 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
     expect(getRecordedTransportMessages()).toHaveLength(3);
    }
   }
-  expect(calls.length).toBe(revise?14:restore?12:quoteCheck||omit?11:hasReply?10:sourcing?7:detailedBody||kind==="image-demand"?4:2);
+  expect(calls.length).toBe(stockValue?5:revise?14:restore?12:quoteCheck||omit?11:hasReply?10:sourcing?7:detailedBody||kind==="image-demand"?4:2);
   expect(calls[0].tools.map(t=>t.name)).toContain("read_request");expect(calls[0].store).toBe(false);
   const out=calls[1].input.find(i=>i.type==="function_call_output"&&i.call_id==="call_read_1");
   const rawOut=out?.output;const result=JSON.parse(String(Array.isArray(rawOut)?rawOut.find(v=>v.type==="input_text")?.text:rawOut));expect(result).toMatchObject({ok:true,code:"CURRENT_REQUEST",data:{body:request}});

@@ -76,7 +76,7 @@ async function authorized(tx:Tx,org:string,j:Job){
  if(lease.count!==1)throw Error("REPLY_JOB_LEASE_LOST");
  const event=await tx.sourcingMessage.findFirst({where:{id:j.eventId,enquiryId:j.enquiryId,organizationId:org,kind:"PROCUREMENT_AGENT_REPLY",mailboxRole:"PROCUREMENT"}});
  const d=parseJson<Decision|null>(event?.decisionJson??null,null);
- const p=parseJson<{enabled?:boolean;processor?:string;allowProcurementText?:boolean;allowProcurementDocuments?:boolean;procurementMailbox?:string}|null>((await tx.appSetting.findFirst({where:{key:"procurement.agent.v1"}}))?.value??null,null);
+ const p=parseJson<{enabled?:boolean;processor?:string;allowProcurementText?:boolean;allowProcurementDocuments?:boolean;allowCommercialData?:boolean;procurementMailbox?:string}|null>((await tx.appSetting.findFirst({where:{key:"procurement.agent.v1"}}))?.value??null,null);
  if(!p?.enabled||p.processor!=="OPENAI_RESPONSES"||!p.allowProcurementText||!event?.receivedAt||!d?.complete||(d.doc&&p.allowProcurementDocuments!==true)||!event.threadId||event.threadId!==d.threadId||p.procurementMailbox?.toLowerCase()!==event.senderAddress?.toLowerCase()||d.sourceVersion!==version(d.replyId,event.threadId,d.nativeId,event.body,event.receivedAt,d.doc))return null;
  const box=await tx.mailboxConnection.findFirst({where:{id:d.connectionId,role:"PROCUREMENT",provider:d.provider,organizationId:org,status:"CONNECTED",address:{equals:p.procurementMailbox,mode:"insensitive"}},select:{id:true}});
  const thread=await tx.supplierThread.findFirst({where:{id:event.threadId,organizationId:org,enquiryId:j.enquiryId,supplierEmail:{equals:event.recipient,mode:"insensitive"}}});
@@ -86,16 +86,16 @@ async function authorized(tx:Tx,org:string,j:Job){
  const refs=await tx.supplierThreadLine.findMany({where:{organizationId:org,threadId:thread.id,state:{not:"REMOVED"}},orderBy:{lineNo:"asc"}});
  const current=await tx.enquiryItem.findMany({where:{organizationId:org,enquiryId:j.enquiryId,id:{in:refs.map(r=>r.enquiryItemId)},retiredAt:null}});
  const lines=refs.flatMap(r=>{const found=current.find(c=>c.id===r.enquiryItemId);return found?[{id:found.id,lineNo:r.lineNo,description:found.description,quantity:r.requestedQty,unit:r.unit,sourceKey:found.sourceKey}]:[]});
- return {event,d,thread,supplier,lines};
+ return {event,d,thread,supplier,lines,allowCommercialData:p.allowCommercialData===true};
 }
 const esc=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
 export async function runResponsesReply(j:Job){
  const org=await requireTenantId(),cfg=configuredWire();if(!cfg)return {ok:false,message:"Supplier model project configuration missing."};
- let history:Record<string,unknown>[]=[{role:"user",content:"A verified Procurement mailbox event is ready. Read only the current supplier reply. Record proposed values with exact evidence. Never imply commercial authority."}],seen=false,returningSaved=false,negotiated=false;
+ let history:Record<string,unknown>[]=[{role:"user",content:"A verified Procurement mailbox event is ready. Read only the current supplier reply. Record proposed values with exact evidence. Never imply commercial authority."}],seen=false,returningSaved=false,negotiated=false,allowCommercialData=false;
  let document:VerifiedOfferDocument|null=null;
  const budgetKey="procurement.reply.budget:"+j.eventId,receiptKey="procurement.reply.result:"+j.eventId;
  for(let n=0;n<5;n++){
-  const pre=await db.$transaction(async tx=>{const scope=await authorized(tx,org,j);if(!scope)return "SCOPE";
+  const pre=await db.$transaction(async tx=>{const scope=await authorized(tx,org,j);if(!scope)return "SCOPE";allowCommercialData=scope.allowCommercialData;
    const saved=parseJson<Receipt|null>((await tx.appSetting.findFirst({where:{organizationId:org,key:receiptKey}}))?.value??null,null);
    if(saved?.sourceVersion===scope.d.sourceVersion){
     if(saved.phase==="FINISHED")return "RECORDED";
@@ -111,7 +111,7 @@ export async function runResponsesReply(j:Job){
   if(!(await aiBudgetStatus()).allowed)return {ok:false,message:"Supplier interpretation budget unavailable."};
   if(!document){const scoped=await db.$transaction(tx=>authorized(tx,org,j));if(scoped?.d.doc){document=await verifiedOfferDocument(org,scoped.d.replyId,scoped.d.doc,scoped.lines);if(!document)return {ok:false,message:"Stored supplier document could not be verified; no terms inferred."};}}
   const offeredWrite=seen&&!returningSaved;
-  let reply:Awaited<ReturnType<typeof responsesTurn>>;try{reply=await responsesTurn(cfg,history,[read,...(offeredWrite?[write]:[]),...(returningSaved&&!negotiated?[negotiate]:[]),...(returningSaved?[calculate]:[])])}catch(x){const failure=x instanceof AgentWireError&&x.retryable?{kind:"TEMPORARY" as const,retry:true,message:"Supplier interpretation provider temporarily unavailable before any new business effect."}: {kind:"CONFIGURATION" as const,retry:false,message:"Supplier interpretation provider rejected or returned an invalid response."};return {ok:false,message:failure.message,failure}}
+  let reply:Awaited<ReturnType<typeof responsesTurn>>;try{reply=await responsesTurn(cfg,history,[read,...(offeredWrite?[write]:[]),...(returningSaved&&!negotiated?[negotiate]:[]),...(returningSaved&&allowCommercialData?[calculate]:[])])}catch(x){const failure=x instanceof AgentWireError&&x.retryable?{kind:"TEMPORARY" as const,retry:true,message:"Supplier interpretation provider temporarily unavailable before any new business effect."}: {kind:"CONFIGURATION" as const,retry:false,message:"Supplier interpretation provider rejected or returned an invalid response."};return {ok:false,message:failure.message,failure}}
   let negotiation:{id:string;sent:boolean}|null=null;
   if(!reply.issue&&returningSaved&&!negotiated&&reply.calls.length===1&&reply.calls[0].name==="plan_and_queue_negotiation"){
    let args:unknown;try{args=JSON.parse(reply.calls[0].arguments)}catch{}
@@ -165,7 +165,7 @@ export async function runResponsesReply(j:Job){
       }
      }
     }
-    if(c.name==="calculate_commercial_plan"&&returningSaved){
+    if(c.name==="calculate_commercial_plan"&&returningSaved&&scope.allowCommercialData){
      const pick=calcArgs.safeParse(args);code="OFFER_SCOPE_CHANGED";
      const receipt=parseJson<Receipt|null>((await tx.appSetting.findFirst({where:{organizationId:org,key:receiptKey}}))?.value??null,null);
      if(pick.success&&receipt?.sourceVersion===d.sourceVersion&&new Set(pick.data.offerIds).size===pick.data.offerIds.length&&pick.data.offerIds.every(id=>receipt.recordIds.includes(id))){
