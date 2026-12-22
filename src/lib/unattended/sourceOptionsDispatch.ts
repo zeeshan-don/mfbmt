@@ -286,7 +286,9 @@ export async function ingestRecordedOptionReply(input:Reply,body:string):Promise
     row.recipient!==from||meta.from!==to||input.mailboxRole!=="PROCUREMENT"||(hasFiles&&!native)||found.length!==1||
     (officeAttachment&&(!row.providerThreadId||row.providerThreadId!==input.providerThreadId||
       !/^[a-z0-9_+=./-]{1,512}$/i.test(input.providerNativeReplyId??"")))||
-    found[0]!==meta.correlation||!Number.isFinite(received.valueOf())||received<row.sentAt||received>now||!body.trim()||body.length>10000||!input.externalMessageId?.trim())return hold;
+    found[0]!==meta.correlation||!Number.isFinite(received.valueOf())||!body.trim()||body.length>10000||!input.externalMessageId?.trim())return hold;
+ if(received<row.sentAt)return {...hold,reason:"The reply time predates the recorded request."};
+ if(received>now)return {...hold,reason:"The reply time time is later than the current processing time."};
  const [mailboxRow,blocked,supplier]=await Promise.all([
   db.mailboxConnection.findFirst({where:{organizationId,role:"PROCUREMENT"},select:{address:true,status:true,provider:true}}),
   db.excludedContact.findMany({where:{organizationId},select:{identifier:true}}),

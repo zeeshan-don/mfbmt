@@ -201,7 +201,17 @@ it("binds a genuine provider-dated recorded supplier CSV to its original bytes; 
   await expect(ingestSupplierReply({...request,attachments,from:"other@else.test",externalMessageId:"unknownfile"})).resolves.toMatchObject({status:"UNMATCHED"});
   await expect(ingestSupplierReply({...request,attachments,providerReceivedAt:undefined,externalMessageId:"no-proof-file"})).resolves.toMatchObject({status:"UNMATCHED"});
   expect(await db.supplierEmailReply.count()).toBe(0);
-  const r={...request,attachments,externalMessageId:"genuine-csv-id"};
+  // The simulated supplier must receive the durable dispatch before responding.
+  // PostgreSQL timestamps and the Windows wall clock can round differently;
+  // do not relax the real chronology checks to accommodate a racing fixture.
+  const sentTime=sent.sentAt!.valueOf();
+  expect(Math.abs(Date.now()-sentTime)).toBeLessThan(5000);
+  await expect(ingestSupplierReply({...request,attachments,externalMessageId:"csv-before-delivery",providerReceivedAt:new Date(sentTime-1)})).resolves.toMatchObject({status:"UNMATCHED",reason:"The reply time predates the recorded request."});
+  await expect(ingestSupplierReply({...request,attachments,externalMessageId:"future-csv",providerReceivedAt:new Date(Date.now()+60000)})).resolves.toMatchObject({status:"UNMATCHED",reason:"The reply time time is later than the current processing time."});
+  const waitMs=Math.max(0,sentTime+1-Date.now());
+  if(waitMs>0)await new Promise(resolve=>setTimeout(resolve,waitMs+2));
+  const providerReceivedAt=new Date(); expect(providerReceivedAt.valueOf()).toBeGreaterThanOrEqual(sentTime);
+  const r={...request,attachments,externalMessageId:"genuine-csv-id",providerReceivedAt};
   const received=await ingestSupplierReply(r);expect(received,received.reason).toMatchObject({status:"MATCHED"});await expect(ingestSupplierReply(r)).resolves.toMatchObject({duplicate:true});
   const stored=await db.supplierEmailReply.findFirstOrThrow({where:{externalMessageId:r.externalMessageId},include:{attachments:true}});
   const sha=createHash("sha256").update(content).digest("hex");
