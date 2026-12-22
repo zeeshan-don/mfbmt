@@ -25,6 +25,11 @@ const csp = [
   "upgrade-insecure-requests",
 ].join("; ");
 
+// Runtime mail/uploads, local verification databases and previous builds must not be packed into a server route.
+// Keep the two explicit OCR runtime assets below. Nothing in these private directories is application source.
+const localOnly = ["tmp-verify", ".next-verify", "backups", "storage", "storage-test", "test-results", ".cloud-attachments", ".freebuff"];
+const privateTraceFiles = [...localOnly.map(dir => `./${dir}/**/*`), "./.env", "./.env.local", "./.env.production.local"];
+
 const nextConfig: NextConfig = {
   // Allows a production build to be produced and run beside a running `next dev`
   // without the two fighting over the same .next directory.
@@ -34,11 +39,24 @@ const nextConfig: NextConfig = {
   // through a JS import, so Next's file tracing does not see them. Without
   // these entries the OCR worker dies with ENOENT under /var/task and aborts
   // the whole background-job invocation.
+  outputFileTracingExcludes: { "*": privateTraceFiles, "/**": privateTraceFiles },
+  // Next 15 runs a first NFT pass during server compilation, before applying route exclusions.
+  // Mirror directory exclusions there so a checkout with large local fixtures need not enumerate them.
+  webpack(config, { isServer, dev }) {
+    if (isServer && !dev) for (const plugin of config.plugins ?? []) {
+      if (plugin?.constructor?.name === "TraceEntryPointsPlugin" && Array.isArray(plugin.traceIgnores)) {
+        plugin.traceIgnores.push(...localOnly.map(dir => `**/${dir}/**`));
+      }
+    }
+    return config;
+  },
   outputFileTracingIncludes: {
     "/**": ["./node_modules/tesseract.js-core/*.wasm", "./eng.traineddata"],
   },
   experimental: {
     serverActions: { bodySizeLimit: "12mb" },
+    webpackMemoryOptimizations: true,
+    webpackBuildWorker: true,
   },
   eslint: { ignoreDuringBuilds: true },
   async headers() {
