@@ -7,6 +7,8 @@ import { outboundRecipientDecision } from "./outbound-guard";
 import { resolveSendMailbox, type MailboxRole } from "./mailboxes";
 import { isOutlookDailyQuotaRejection } from "./outlookSendError";
 import { graphRetryDelayMs } from "./graph";
+import { getTenantId } from "../tenant";
+import { trialRoute,laneMarked } from "./controlledMailTrial";
 
 export type OutgoingAttachment = { filename: string; content: Buffer; contentType: string };
 
@@ -142,6 +144,14 @@ export async function sendEmail(input: {
   const splitMailbox = await resolveSendMailbox(input.mailboxRole);
   if (splitMailbox.mode === "SPLIT" && !splitMailbox.ok) {
     return { ok: false, error: splitMailbox.reason };
+  }
+  const trialOrg=splitMailbox.mode==="SPLIT"&&splitMailbox.ok?splitMailbox.row?.organizationId:getTenantId();
+  if (trialOrg?.startsWith("argus-mailtrial-")||process.env.ARGUS_CONTROLLED_MAIL_ROUTE) {
+    try { const r=trialRoute(trialOrg??""); if(r?.mode==="stage"&&!(splitMailbox.mode==="SPLIT"&&splitMailbox.ok&&splitMailbox.role===input.mailboxRole&&
+      ((splitMailbox.role==="SALES"&&splitMailbox.provider==="gmail"&&splitMailbox.address===r.sales&&input.to===r.buyer)||
+      (splitMailbox.role==="PROCUREMENT"&&splitMailbox.provider==="microsoft365"&&splitMailbox.address===r.procurement&&input.to===r.supplier))&&
+      laneMarked(r,splitMailbox.role,input.subject)))return {ok:false,error:"Unmarked or unauthorized controlled trial envelope; no email sent."}; }
+    catch {return {ok:false,error:"Controlled trial route unavailable; no email sent."};}
   }
   if (input.expectedSplitSender != null && (
     splitMailbox.mode !== "SPLIT" ||

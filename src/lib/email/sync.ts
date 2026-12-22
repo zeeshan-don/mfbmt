@@ -25,6 +25,7 @@ import { captureProcurementEmail } from "../procurement/emailCapture";
 import { JOB_TYPES } from "../constants";
 import { getMailboxAccessToken, listMailboxConnections, updateMailboxPollState, type MailboxRole, type MailboxRow } from "./mailboxes";
 import { fetchPolledGmailAttachment, type GmailAttachmentPollRetry } from "./gmailAttachmentPoll";
+import {trialRoute,trialRoles,pollTrial,excludeIncoming,excludeTrialSent,gmailAllowed,issuedTrialReply,type TrialRoute,type TrialCursor} from "./controlledMailTrial";
 import { pollSplitGmailInbox, type GmailSplitContinuation } from "./gmailSplitInbox";
 import { isOwnMailboxDeliveryCheck } from "./mailboxDeliveryCheck";
 import { MAILBOX_CHECK_HEADER, MAILBOX_CHECK_SUBJECT, singleMailboxCheckAddress } from "./mailboxCheckContent";
@@ -77,6 +78,7 @@ function addStats(previous: Partial<EmailStats> | undefined, run: Partial<EmailS
 }
 
 type EmailConfig = {
+  trialCursor?:TrialCursor;
   /** Gmail incremental cursor (history id). */
   historyId?: string;
   /** Gmail watch expiry (epoch ms). */
@@ -197,7 +199,7 @@ export type SyncResult = {
   mailboxes?: Array<{ role: string; address: string; ok: boolean; processed: number; skipped: number; failed: number; detail: string }>;
 };
 
-type MailboxContext = { role: MailboxRole; address: string; connectionId?: string } | null;
+type MailboxContext = { role: MailboxRole; address: string; connectionId?: string;trial?:TrialRoute } | null;
 
 const emptyResult = (detail: string, ok = false): SyncResult => ({
   ok,
@@ -216,9 +218,12 @@ export async function syncEmailIntake(
   options: { trigger?: "poll" | "push" | "manual" | "initial" } = {},
 ): Promise<SyncResult> {
   // A sync for one company must never block another company's mailbox.
-  const lockKey = `email-sync:${await requireTenantId()}`;
+  const ownerTenant = await requireTenantId(); const lockKey = `email-sync:${ownerTenant}`;
   const lock = await withMutex(lockKey, async () => {
     const splitMailboxes = await listMailboxConnections();
+    const route=trialRoute(ownerTenant);
+    if(route&&!trialRoles(route,splitMailboxes))return emptyResult("Trial roles do not match. No mailbox was polled.");
+    if(route?.mode==="stage"&&splitMailboxes.some(m=>m.status!=="CONNECTED"))return emptyResult("Both trial roles must be connected. No mailbox was polled.");
     if (splitMailboxes.length > 0) {
       return syncSplitMailboxes(splitMailboxes, options.trigger ?? "poll");
     }
@@ -302,7 +307,7 @@ export async function syncEmailIntake(
 
 async function syncOneSplitMailbox(row: MailboxRow, trigger: "poll" | "push" | "manual" | "initial"): Promise<SyncResult> {
   const role = row.role as MailboxRole;
-  const context: MailboxContext = { role, address: row.address, connectionId: row.id };
+  const trial=trialRoute(row.organizationId);const context: MailboxContext = { role, address: row.address, connectionId: row.id,...(trial?{trial}:{}) };
   const config = parseJson<EmailConfig>(row.configJson ?? "{}", {});
   const provider = row.provider === "GMAIL" ? "gmail" : row.provider === "ZOHO_MAIL" ? "zoho" : "microsoft365";
   const token = await getMailboxAccessToken(row);
@@ -317,12 +322,14 @@ async function syncOneSplitMailbox(row: MailboxRow, trigger: "poll" | "push" | "
       ? `${role} mailbox authorisation expired. Reconnect it in Settings.`
       : `${role} mailbox changed during sync. Its latest settings were kept.`);
   }
-  const result =
+  let scoped:InternalSyncResult|undefined;
+  if(trial?.mode==="stage"){const scan=await pollTrial(trial,row,token,config.trialCursor,id=>gmailMessage(token,id,context),m=>graphIngest(token,m,context),GRAPH_SELECT,async(ref,conversation)=>{const sent=await db.sourcingMessage.findMany({where:{organizationId:row.organizationId,kind:{in:["RFQ_INITIAL","NEGOTIATION","CLARIFICATION","RFQ_AMENDMENT"]},status:"SENT",mailboxRole:"PROCUREMENT",senderAddress:trial.procurement,recipient:trial.supplier,providerThreadId:conversation,providerMessageId:{not:null},subject:{contains:ref},sentAt:{gte:new Date(trial.since),lte:new Date(trial.until)}},select:{enquiryId:true,subject:true,providerMessageId:true},take:21});return issuedTrialReply(trial,ref,sent);});scoped={ok:true,processed:scan.processed,skipped:scan.skipped,failed:0,detail:"Dedicated trial route only",initialCompleted:true,nextConfig:{trialCursor:scan.cursor}};}
+  const result = scoped??(
     provider === "gmail"
       ? await syncGmail(token, config, trigger, context)
       : provider === "microsoft365"
         ? await syncGraph(token, config, trigger, context, row)
-        : await syncZoho(token, config, trigger);
+        : await syncZoho(token, config, trigger));
   const now = new Date().toISOString();
   const stats = result.stats ? addStats(config.stats, result.stats) : (config.stats ?? EMPTY_STATS);
   const saved = await updateMailboxPollState({
@@ -441,7 +448,7 @@ async function gmailMessage(
   attachmentRetry?: GmailAttachmentPollRetry,
 ): Promise<{ ok: true; ingested: boolean } | { ok: false; error: string }> {
   const fetchMessage = async () => fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=full`, {
-    headers: { Authorization: `Bearer ${token}` },
+    ...(mailboxContext?.trial?{redirect:"error" as const}:{}),headers: { Authorization: `Bearer ${token}` },
     cache: "no-store",
   });
   let response = await fetchMessage();
@@ -487,6 +494,8 @@ async function gmailMessage(
     labelIds?: string[];
     payload?: GmailPart;
   };
+  if(mailboxContext?.trial?.mode==="stage"&&(Date.parse(mailboxContext.trial.until)<=Date.now()||!gmailAllowed(mailboxContext.trial,message,id)))return {ok:true,ingested:false};
+  if(mailboxContext?.trial?.mode==="exclude"&&excludeIncoming(mailboxContext.trial,mailboxContext.role,singleMailboxCheckAddress(header(message.payload??{},"From")),singleMailboxCheckAddress(header(message.payload??{},"To")),header(message.payload??{},"Subject")??undefined))return {ok:true,ingested:false};
   if (mailboxContext && message.labelIds?.some((label) => ["DRAFT", "SENT", "SPAM", "TRASH"].includes(label))) {
     return { ok: true, ingested: false };
   }
@@ -981,6 +990,7 @@ type MessageOutcome = {
 };
 
 async function graphIngest(token: string, message: GraphMessage, mailboxContext: MailboxContext = null): Promise<MessageOutcome> {
+  if(mailboxContext?.trial?.mode==="exclude"&&excludeIncoming(mailboxContext.trial,mailboxContext.role,message.from?.emailAddress?.address?.toLowerCase()??null,message.toRecipients?.length===1?message.toRecipients[0].emailAddress?.address?.toLowerCase()??null:null,message.subject))return {ingested:false,ignored:true,outcome:"IGNORED",attachmentsProcessed:0,attachmentsFailed:0};
   const from = parseEmailAddress(message.from?.emailAddress?.address ?? "");
   if (!from) throw new Error("Message has no usable sender address.");
   if (mailboxContext && message.subject === MAILBOX_CHECK_SUBJECT && await isOwnMailboxDeliveryCheck({
@@ -1587,6 +1597,7 @@ async function syncGraphSentItems(
       scanned += 1;
       try {
         const metadata = message as GraphMessage;
+        const trial=mailboxRow?trialRoute(mailboxRow.organizationId):null;if(trial?.mode==="exclude"&&metadata.toRecipients?.length===1&&!metadata.ccRecipients?.length&&!metadata.bccRecipients?.length&&excludeTrialSent(trial,metadata.from?.emailAddress?.address,metadata.toRecipients[0].emailAddress?.address,received,metadata.subject)){continue;}
         const subject = metadata.subject ?? null;
         const internetMessageId = metadata.internetMessageId ?? null;
         const argusHeader = (metadata.internetMessageHeaders ?? []).some(
@@ -1800,6 +1811,7 @@ async function ensureGraphSubscription(
  * worker; a failure is reported in Settings and polling continues meanwhile.
  */
 export async function renewEmailSubscriptions(): Promise<{ ok: boolean; detail: string }> {
+  if(trialRoute(await requireTenantId())?.mode==="stage")return {ok:true,detail:"Trial uses scoped polling only; no provider subscriptions changed."};
   const provider = await activeEmailProvider();
   if (provider === "none") return { ok: false, detail: "No mailbox is connected." };
   const key = provider === "gmail" ? "GMAIL" : provider === "microsoft365" ? "MICROSOFT365" : "ZOHO_MAIL";

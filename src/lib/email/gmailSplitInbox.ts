@@ -35,6 +35,7 @@ const tokenValid = (value: string | null) =>
 
 type GmailInboxInput = {
   token: string;
+  label?: string;
   account: string;
   configAccount?: string;
   subject?: string;
@@ -187,9 +188,9 @@ async function pollLane(
         if (state.mode === "history") {
           url.searchParams.set("startHistoryId", state.base!);
           url.searchParams.set("historyTypes", "messageAdded");
-          url.searchParams.set("labelId", "INBOX");
+          url.searchParams.set("labelId", input.label??"INBOX");if(input.label)url.searchParams.append("historyTypes","labelAdded");
         } else {
-          url.searchParams.set("labelIds", "INBOX");
+          url.searchParams.set("labelIds", input.label??"INBOX");
           if (input.query) url.searchParams.set("q", input.query);
         }
         if (state.token) url.searchParams.set("pageToken", state.token);
@@ -204,10 +205,10 @@ async function pollLane(
         const data = (await response.json()) as {
           nextPageToken?: string;
           messages?: { id?: string }[];
-          history?: { messagesAdded?: { message?: { id?: string } }[] }[];
+          history?: { messagesAdded?: { message?: { id?: string } }[];labelsAdded?:{labelIds?:string[];message?:{id?:string}}[] }[];
         };
         const ids = state.mode === "history"
-          ? (data.history ?? []).flatMap(row => (row.messagesAdded ?? []).map(item => item.message?.id))
+          ? (data.history ?? []).flatMap(row => [...(row.messagesAdded ?? []).map(item => item.message?.id),...(input.label?(row.labelsAdded??[]).filter(x=>x.labelIds?.includes(input.label!)).map(x=>x.message?.id):[])])
           : (data.messages ?? []).map(item => item.id);
         if (ids.length > 20_000 || ids.some(id => typeof id !== "string" || !MESSAGE.test(id))) {
           return finish(false, "Gmail returned invalid message identifiers; the cursor was not advanced.");

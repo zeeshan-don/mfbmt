@@ -22,6 +22,7 @@ import type { Prisma } from "@prisma/client";
 import { lockCommercialEnquiry } from "../commercial/enquiryLock";
 import { db, rawDb } from "../db";
 import { requireTenantId } from "../tenant";
+import {trialRoute,stageSubject} from "../email/controlledMailTrial";
 import { refreshSalesOrderStatus } from "../orders/state";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
@@ -557,6 +558,8 @@ export async function enqueueUnattendedMessage(input: {
   // mailbox so the dispatch blocks with a clear reason and never uses the other.
   const mailboxRole = mailboxRoleForOutboundKind(input.kind);
   const senderAddress = transaction ? transaction.senderAddress : await mailboxSenderForRole(mailboxRole);
+
+  if (organizationId.startsWith("argus-mailtrial-")) { const r=trialRoute(organizationId); if(!r||!mailboxRole)throw Error("Missing scoped trial sender"); input={...input,subject:stageSubject(r,mailboxRole,senderAddress,input.recipient,input.subject)}; }
 
   // Durable ledger row first: PENDING. The unique (organizationId, operationKey)
   // constraint prevents duplicate enqueue on retries.

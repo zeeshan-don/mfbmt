@@ -1,4 +1,5 @@
 import { db } from "../db";
+import {trialRoute,stageSubject} from "../email/controlledMailTrial";
 import { mailboxRoleForApprovalType, mailboxSenderForRole } from "../email/mailboxes";
 import { parseJson, stringifyJson } from "../json";
 import { sourcingNow } from "../unattended/clock";
@@ -22,6 +23,7 @@ export async function enqueueReviewedCommercialMessage(input: Input, binding: Bi
   const { approvalType, outboundKind } = commercialKind[input.kind];
   const mailboxRole = mailboxRoleForApprovalType(approvalType);
   const senderAddress = await mailboxSenderForRole(mailboxRole);
+  if(binding.organizationId.startsWith("argus-mailtrial-")){const r=trialRoute(binding.organizationId);if(!r)throw Error("Missing controlled commercial route");input={...input,subject:stageSubject(r,mailboxRole,senderAddress,input.recipient,input.subject)};}
   await db.$transaction(async (tx) => {
     await lockCommercialEnquiry(tx, input.enquiryId);
     const key = { organizationId: binding.organizationId, operationKey: input.operationKey };

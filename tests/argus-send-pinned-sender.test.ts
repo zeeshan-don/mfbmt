@@ -62,6 +62,16 @@ describe("send-time split mailbox identity", () => {
     vi.unstubAllEnvs();
   });
 
+  it("fails before provider lookup for an unmarked or wrong-lane trial send", async()=>{
+    const {sendEmail}=await import("../src/lib/email/send"), org="argus-mailtrial-sendguard",marker="a".repeat(32);
+    const route={mode:"stage",tenant:org,marker,sharedTestCorrespondent:true,sales:address,procurement:"proc@fixture.test",buyer,supplier:buyer,gmailLabel:"Label_33",graphFolder:"AAMkIsolatedFolder123",graphUser:"p1",since:new Date(Date.now()-50000).toISOString(),until:new Date(Date.now()+300000).toISOString()};
+    vi.stubEnv("DATABASE_URL","postgres://fixture@127.0.0.1/argus_mailtrial_sendguard");vi.stubEnv("ARGUS_CONTROLLED_MAIL_ROUTE",JSON.stringify(route));
+    mocks.resolveSendMailbox.mockReset().mockResolvedValue({...mailbox(address),provider:"gmail",row:{organizationId:org}});
+    for(const [to,sub] of [[buyer,"ordinary"],[buyer,"[ARGUS-TRIAL:"+marker+"] [ARGUS-ROLE:SUPPLIER]"],[supplier,"[ARGUS-TRIAL:"+marker+"] [ARGUS-ROLE:BUYER]"]]){
+      const result=await sendEmail({mailboxRole:"SALES",to,subject:sub,text:"Synthetic guard."});expect(result).toMatchObject({ok:false});}
+    expect(mocks.fetch).not.toHaveBeenCalled();expect(mocks.getIntegration).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["the role was rebound", mailbox("sales-new@example.test")],
     ["split routing was removed", { mode: "LEGACY" }],

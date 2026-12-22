@@ -78,6 +78,30 @@ describe("split mailbox sync", () => {
     vi.unstubAllEnvs();
   });
 
+  it("uses the isolated route at the actual sync entry; no unrelated full-body fetch or fallback",async()=>{
+   const org="argus-mailtrial-entry", marker="ab".repeat(16),r={mode:"stage",tenant:org,marker,sharedTestCorrespondent:true,sales:"sales@trial.test",procurement:"proc@trial.test",buyer:"owner@trial.test",supplier:"owner@trial.test",gmailLabel:"Label_33",graphFolder:"AAMkIsolatedFolder123",graphUser:"p1",since:new Date(Date.now()-60000).toISOString(),until:new Date(Date.now()+3600000).toISOString()};
+   vi.stubEnv("DATABASE_URL","postgres://fixture@127.0.0.1/argus_mailtrial_entry");vi.stubEnv("AUTH_SECRET","isolated-fixture-secret-only-123");vi.stubEnv("ARGUS_CONTROLLED_MAIL_ROUTE",JSON.stringify(r));mocks.requireTenantId.mockResolvedValue(org);
+   const box=(role:"SALES"|"PROCUREMENT",address:string,provider:string)=>({...makeMailbox(role,"CONNECTED"),organizationId:org,configJson:"{}",provider,address});
+   mocks.listMailboxConnections.mockResolvedValue([box("SALES",r.sales,"GMAIL"),box("PROCUREMENT",r.procurement,"MICROSOFT365")]);
+   mocks.ingestInboundMessage.mockResolvedValue({messageId:"synthetic",duplicate:false,ignored:false});const tags="[ARGUS-TRIAL:"+marker+"] [ARGUS-ROLE:BUYER]";
+   const reqs:string[]=[];vi.stubGlobal("fetch",vi.fn(async(v:any)=>{const u=new URL(v);reqs.push(u.toString());const path=decodeURIComponent(u.pathname);
+    if(path.endsWith("/labels/"+r.gmailLabel))return Response.json({id:r.gmailLabel,name:"Argus Trial "+marker,type:"user"});if(path.endsWith("/profile"))return Response.json({emailAddress:r.sales,historyId:"42"});
+    if(path.endsWith("/messages")&&u.hostname==="gmail.googleapis.com"){expect(u.searchParams.get("labelIds")).toBe(r.gmailLabel);return Response.json({messages:[{id:"ok"},{id:"wrong"},{id:"ok"}]});}
+    if(path.endsWith("/wrong")||path.endsWith("/ok")){const good=path.endsWith("/ok"),id=good?"ok":"wrong";if(!good)expect(u.searchParams.get("format")).toBe("metadata");return Response.json({id,threadId:"t-"+id,internalDate:String(Date.now()-1500),labelIds:[r.gmailLabel],payload:{mimeType:"text/plain",headers:[{name:"From",value:r.buyer},{name:"To",value:r.sales},{name:"Subject",value:good?tags:"ordinary mail"}],body:{data:Buffer.from("Please quote 7 synthetic washers.").toString("base64url")}}})}
+    if(path.endsWith("/me"))return Response.json({id:r.graphUser,mail:r.procurement});if(path.endsWith("/inbox")||path.endsWith("/sentitems"))return Response.json({id:"system"});if(path.endsWith(r.graphFolder))return Response.json({id:r.graphFolder,displayName:"Argus Trial "+marker});
+    if(path.endsWith("/delta")&&path.includes(r.graphFolder))return Response.json({value:[],"@odata.deltaLink":u.origin+u.pathname+"?$deltatoken=synth"});throw Error("Unexpected fixture URL");}));
+   const got=await syncEmailIntake();expect(got,JSON.stringify(got)).toMatchObject({ok:true,processed:1,skipped:1,failed:0});expect(mocks.ingestInboundMessage).toHaveBeenCalledTimes(1);expect(reqs.filter(u=>u.includes("format=full"))).toHaveLength(1);expect(mocks.graphFetch).not.toHaveBeenCalled();expect(mocks.activeEmailProvider).not.toHaveBeenCalled();expect(mocks.updateMailboxPollState).toHaveBeenCalledTimes(2);
+   mocks.requireTenantId.mockResolvedValue("normal-business");const before=reqs.length;await expect(syncEmailIntake()).rejects.toThrow(/tenant/);expect(reqs).toHaveLength(before);
+  });
+
+  it("protected production ingress excludes the marked control but preserves ordinary buyer mail",async()=>{
+   const p={mode:"exclude",tenant:"tenant",marker:"ef".repeat(16),sharedTestCorrespondent:true,sales:"sales@trial.test",procurement:"proc@trial.test",buyer:"owner@trial.test",supplier:"owner@trial.test",gmailLabel:"Label_33",graphFolder:"AAMkIsolatedFolder123",graphUser:"p1",since:new Date(Date.now()-60000).toISOString(),until:new Date(Date.now()+3600000).toISOString()};
+   vi.stubEnv("ARGUS_CONTROLLED_MAIL_ROUTE",JSON.stringify(p));const sales={...makeMailbox("SALES","CONNECTED"),provider:"GMAIL",address:p.sales,configJson:"{}"},proc={...makeMailbox("PROCUREMENT","CONNECTED"),address:p.procurement,configJson:"{}"};mocks.listMailboxConnections.mockResolvedValue([sales,proc]);mocks.ingestInboundMessage.mockResolvedValue({messageId:"normal-case",duplicate:false,ignored:false});
+   const sub="[ARGUS-TRIAL:"+p.marker+"]",common={id:"x",from:{emailAddress:{address:p.supplier}},toRecipients:[{emailAddress:{address:p.procurement}}],subject:sub,receivedDateTime:new Date().toISOString()};mocks.graphFetch.mockResolvedValue(Response.json({value:[common],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?token=end"}));
+   vi.stubGlobal("fetch",vi.fn(async(v:any)=>{const u=new URL(v);if(u.pathname.endsWith("/profile"))return Response.json({emailAddress:p.sales,historyId:"1"});if(u.pathname.endsWith("/messages")){expect(u.searchParams.get("labelIds")).toBe("INBOX");return Response.json({messages:[{id:"synthetic"},{id:"ordinary"}]})}const id=u.pathname.split("/").at(-1)!;return Response.json({id,threadId:id,labelIds:["INBOX"],internalDate:String(Date.now()-1000),payload:{mimeType:"text/plain",headers:[{name:"From",value:p.buyer},{name:"To",value:p.sales},{name:"Subject",value:id==="ordinary"?"Normal enquiry":sub}],body:{data:Buffer.from("Please quote 7 washers.").toString("base64url")}}})}));
+   const result=await syncEmailIntake();expect(result,JSON.stringify(result)).toMatchObject({ok:true,processed:1,skipped:2});expect(mocks.ingestInboundMessage).toHaveBeenCalledTimes(1);expect(JSON.stringify(mocks.ingestInboundMessage.mock.calls)).toContain("Normal enquiry");expect(JSON.stringify(mocks.ingestSupplierReply.mock.calls)).not.toContain(sub);
+  });
+
   it("never fetches a disconnected role's token, while NEEDS_ATTENTION can recover", async () => {
     const sales = makeMailbox("SALES", "DISCONNECTED");
     const procurement = makeMailbox("PROCUREMENT", "NEEDS_ATTENTION");
