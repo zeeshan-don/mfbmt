@@ -1,5 +1,5 @@
 import { applicationJobRetryBlock, isApplicationDeliveryHold } from "./applicationGovernor";
-import {grantReplyResume,unknownReplyMessage} from "../procurement/replyTurnFence";
+import {grantReplyResume,unknownReplyMessage,correctionHeldMessage,correctionInterruptedMessage} from "../procurement/replyTurnFence";
 import { Prisma } from "@prisma/client";
 import { db } from "../db";
 import { rawDb } from "../db-base";
@@ -324,6 +324,7 @@ export async function retryJob(jobId: string, actor: string) {
   if (job.status === JOB_STATUS.COMPLETED) throw new Error("This job already completed; there is nothing to retry.");
   if (job.status === JOB_STATUS.CANCELLED) throw new Error("This job was cancelled. Queue a new job instead.");
   if (job.status !== JOB_STATUS.FAILED) throw new Error("Only a failed job can be retried.");
+  if(job.type===JOB_TYPES.PROCUREMENT_AGENT_REPLY&&(job.lastError===correctionHeldMessage||job.lastError===correctionInterruptedMessage))throw Error(job.lastError);
   const explicitReplyResume=job.type===JOB_TYPES.PROCUREMENT_AGENT_REPLY&&job.lastError===unknownReplyMessage;
   const retryBlock = applicationJobRetryBlock(job.lastError);
   if (retryBlock) throw new Error(retryBlock);
