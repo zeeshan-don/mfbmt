@@ -3,6 +3,7 @@ import { priceStandardFreight, standardFreightFromVersion, type StandardFreightP
 import { expressFeeFromVersion, loadExpressConversions, priceExpressFee, type ExpressPriceEvidence } from "./expressFee";
 import { loadNativeProposalScope, provisionalOfferReason } from "./nativeProposalScope";
 import { createHash } from "node:crypto";
+import {partnerAuthorityState} from "../procurement/signedOfferAuthority";
 import type { Prisma } from "@prisma/client";
 import { db, rawDb } from "../db";
 import { writeAudit } from "../audit";
@@ -221,8 +222,12 @@ export async function computeAllocationCandidate(
   });
   const fence = isCompanyRoundMode(policy) ? await companyQuantityOfferFence(enquiryId, client) : null;
   const proposalScope=await loadNativeProposalScope(client,enquiryId,policy.commercialWorkflow==="OWNER_APPROVAL");
-  const allVersions = (fence?.blocked ? [] : allVersionsRaw.filter(v => !fence?.reject.has(v.id)).map(v=>
-    !v.batchId && proposalScope(v.threadId,v.enquiryItemId)?{...v,eligible:false,matchStatus:"UNKNOWN",exclusionReason:provisionalOfferReason}:v)) as unknown as LatestVersion[];
+  const allVersions:LatestVersion[]=[];
+  for(const v of fence?.blocked?[]:allVersionsRaw.filter(x=>!fence?.reject.has(x.id))){
+   const source=v.batchId?"OTHER":await partnerAuthorityState(client,v);
+   const blocked=source==="BLOCKED"||(!v.batchId&&source!=="VERIFIED"&&proposalScope(v.threadId,v.enquiryItemId));
+   allVersions.push(blocked?{...v,eligible:false,matchStatus:"UNKNOWN",exclusionReason:provisionalOfferReason}:v);
+  }
   const latestPlan = await client.sourcingAllocationPlan.findFirst({
     where: { enquiryId },
     orderBy: { version: "desc" },
@@ -1253,10 +1258,10 @@ async function companyQuantityPlanBlock(enquiryId: string, planId: string): Prom
 async function nativeAwardedProposalBlock(enquiryId:string,planId:string,ownerWorkflow:boolean) {
   const lines=await db.sourcingAllocationLine.findMany({where:{planId,status:"AWARDED",offerVersionId:{not:null}},select:{offerVersionId:true}});
   if(!lines.length)return null;
-  const native=await db.sourcingOfferVersion.findMany({where:{enquiryId,id:{in:lines.flatMap(x=>x.offerVersionId?[x.offerVersionId]:[])},batchId:null},select:{threadId:true,enquiryItemId:true}});
+  const native=await db.sourcingOfferVersion.findMany({where:{enquiryId,id:{in:lines.flatMap(x=>x.offerVersionId?[x.offerVersionId]:[])},batchId:null}});
   if(!native.length)return null;
   const scope=await loadNativeProposalScope(db,enquiryId,ownerWorkflow);
-  return native.some(v=>scope(v.threadId,v.enquiryItemId))?provisionalOfferReason:null;
+  for(const v of native){const authority=await partnerAuthorityState(db,v);if(authority==="BLOCKED"||(authority!=="VERIFIED"&&scope(v.threadId,v.enquiryItemId)))return provisionalOfferReason;}return null;
 }
 
 async function releasedPlanStaleReason(plan: NonNullable<PlanRow>): Promise<string | null> {

@@ -4,6 +4,9 @@ import sharp from "sharp";
 import ExcelJS from "exceljs";
 import {approveAndSendApproval} from "../src/lib/workflow/approvals";
 import {sendQuotationById} from "../src/lib/commercial/sendFlow";
+import {importCompanyBuyerCatalogue} from "../src/lib/procurement/buyerCatalogue";
+import {releaseAllocationPlan,computeAllocationCandidate} from "../src/lib/unattended/allocation";
+import {controlledPartners,commercialSpec,textDigest} from "./fixtures/procurementPartner";
 import {importInventory,guessMapping} from "../src/lib/inventory/import";
 import {makeCurrentOfficeQuote} from "./fixtures/supplierOptionOffice";
 import {createHash} from "node:crypto";
@@ -20,17 +23,18 @@ import { runNextJob } from "../src/lib/workflow/process";
 const expected=[["SS BOLT 16X70",30],["SS SELF LOCKING NUT M16",50],["MS TAPPING BOLT FULL THREAD M20X40",50],["MS NUT&BOLT 20X70",80],["MS NUT&BOLT 16X60",50],["MS NUT&BOLT 12X50",50],["MS NUT&BOLT 18X80",12]] as const;
 const seven="DEAR SIR,\n\nPLEASE QUOTE U SBETS PRICE FOR THE FOLLOWING ITEM.\n\n1.SS BOLT 16X70-30NOS\n\n2.SS SELF LOCKING NUT M16-50NOS\n\n3.MS TAPPING BOLT FULL THREAD M20X40-50NOS\n\n4.MS NUT&BOLT 20X70-80NOS\n\n5.MS NUT&BOLT 16X60-50NOS\n\n6.MS NUT&BOLT 12X50-50NOS\n\n7.MS NUT&BOLT 18X80-12NOS";
 afterEach(()=>{vi.unstubAllEnvs();vi.unstubAllGlobals()});
-it.each(["body","first-image","body-demand","image-demand","body-zero","body-full","body-partial","body-stale","body-bound","body-rfq","body-rfq-partial","body-rfq-reply","body-rfq-revision","body-rfq-cost","body-rfq-restore","body-rfq-omit","body-rfq-csv","body-rfq-xlsx","body-rfq-pdf","body-rfq-file-denied","body-full-valued","body-full-value-missing","body-full-margin","body-full-draft","body-full-send","body-full-reprice"] as const)("reaches a real scoped Responses tool from the Sales mailbox worker: %s",async(kind)=>{
+it.each(["body","first-image","body-demand","image-demand","body-zero","body-full","body-partial","body-stale","body-bound","body-rfq","body-rfq-partial","body-rfq-reply","body-rfq-revision","body-rfq-firm","body-rfq-firm-revoked","body-rfq-cost","body-rfq-restore","body-rfq-omit","body-rfq-csv","body-rfq-xlsx","body-rfq-pdf","body-rfq-file-denied","body-full-valued","body-full-value-missing","body-full-margin","body-full-draft","body-full-send","body-full-reprice"] as const)("reaches a real scoped Responses tool from the Sales mailbox worker: %s",async(kind)=>{
  expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");
  const org=await rawDb.organization.create({data:{slug:"responses-"+randomUUID(),name:"Local agent fixture"}});
  const sales="sales@responses-fixture.test",proc="proc@responses-fixture.test",from="new@buyer-fixture.test";
+ const revoked=kind==="body-rfq-firm-revoked",firm=kind==="body-rfq-firm"||revoked;let privateEnvelope="";const providers=firm?controlledPartners(org.id,from,"quotes@vendor-1.test"):null;if(providers)vi.stubEnv("ARGUS_COMMERCIAL_EVIDENCE_PUBLIC_KEYS",JSON.stringify(providers.keys));
  const stockSend=kind==="body-full-send",reprice=kind==="body-full-reprice";const stockDraft=kind==="body-full-draft"||stockSend||reprice;if(stockDraft)resetRecordedTransportMessages();const marginCase=kind==="body-full-margin";const stockValue=kind==="body-full-valued"||kind==="body-full-value-missing"||marginCase||stockDraft;const partialValue=kind==="body-full-value-missing";
  const detailedBody=kind.startsWith("body-");
  const sourcing=kind.startsWith("body-rfq");
  const restore=kind==="body-rfq-restore", quoteCheck=kind==="body-rfq-cost"||restore, omit=kind==="body-rfq-omit";
  const denyFile=kind==="body-rfq-file-denied";const docKind=kind==="body-rfq-csv"||denyFile?"CSV":kind==="body-rfq-xlsx"?"XLSX":kind==="body-rfq-pdf"?"PDF":null;
- const hasReply=kind==="body-rfq-reply"||kind==="body-rfq-revision"||quoteCheck||omit||!!docKind;let firstRead:any, savedIds:string[]=[];
- const revise=kind==="body-rfq-revision";let serial=1;
+ const hasReply=kind==="body-rfq-reply"||kind==="body-rfq-revision"||firm||quoteCheck||omit||!!docKind;let firstRead:any, savedIds:string[]=[];
+ const revise=kind==="body-rfq-revision"||firm;let serial=1;
  let nextReply:{to:string;subject:string;body:string;at:number;ref:string}|null=null;
  const prices=["2.00","1.00","1.50","2.00","1.00","0.50","2.00"];
  const columns=["Line","Offered description","Currency","Quoted quantity","Unit","Unit price","Available quantity","MOQ","Pack size","Lead time (days)","Deviations"];
@@ -63,6 +67,8 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
    } else if((detailedBody||kind==="image-demand")&&n===3&&observation.ok)output=fc("get_inventory_coverage",{lineIds:observation.recordIds});
    if(hasReply&&(n===8||(revise&&n===12)))output=fc("read_supplier_reply",{});
    if(hasReply&&(n===9||(revise&&n===13)||(omit&&n===10))){if(n!==10)firstRead=observation?.data;if(docKind){expect(firstRead?.document).toMatchObject({format:docKind,sha256:fileSha});expect(firstRead.document.rows).toHaveLength(7);}if(omit&&n===10)expect(observation?.data?.unprocessedSourceLines).toEqual([3,4,5,6,7,8]);if(firstRead)output=fc("record_supplier_offers",{sourceVersion:firstRead.sourceVersion,rows:expected.flatMap(([description,quantity],i)=>(omit&&n===9&&i>0)||(omit&&n===10&&i===0)?[]:[{lineId:firstRead.lines.find((x:{lineNo:number})=>x.lineNo===i+1).id,description,quantityText:String(quantity),unitText:"NOS",priceText:revise&&serial===1&&i===0?"2.20":prices[i],currency:"AED",sourceLine:i+2}])});}
+   if(firm&&n===14){expect(observation?.recordIds).toHaveLength(7);output=fc("calculate_commercial_plan",{offerIds:observation.recordIds});}
+   if(firm&&n===15)expect(observation).toMatchObject({ok:true,code:"COST_CANDIDATE_REQUIRES_RELEASE",data:{standardTotal:444,unresolvedLines:0}});
    if(quoteCheck&&n===10){savedIds=observation?.recordIds??[];if(restore)return Response.json({error:"fixture transient"},{status:503});}
    if(quoteCheck&&n===(restore?11:10)){if(restore)expect(JSON.stringify(data.input)).toContain(savedIds[0]);output=fc("calculate_commercial_plan",{offerIds:savedIds});}
    if(quoteCheck&&n===(restore?12:11))expect(observation).toMatchObject({ok:false,code:"COMMERCIAL_INPUTS_INCOMPLETE",data:{standardTotal:null,unresolvedLines:7}});
@@ -89,7 +95,8 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
   unexpected.push(u.hostname);throw Error("Unexpected fixture boundary");
  }));
  await runWithTenant({organizationId:org.id,source:"test"},async()=>{
-  await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",negotiationWindow:{startHour:0,endHour:24,minIntervalMinutes:1440,maximumAgeHours:24},allowNonbindingRfq:sourcing,allowCommercialData:stockValue||quoteCheck,stockQuotationTerms:stockDraft?{paymentTerms:"Thirty days from invoice",deliveryTerms:"Ex warehouse, customer collection only",collectionLocation:"Controlled warehouse",readyInDays:2,validDays:1}:undefined,allowProcurementText:hasReply,allowProcurementDocuments:!!docKind&&!denyFile,procurementMailbox:proc,allowSalesText:true,allowSalesImages:kind==="image-demand",mailbox:sales})}});
+  await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",negotiationWindow:{startHour:0,endHour:24,minIntervalMinutes:1440,maximumAgeHours:24},allowNonbindingRfq:sourcing,allowFirmCommercialEvidence:firm,receivingLocation:firm?"Controlled warehouse":undefined,permittedSupplierPaymentTerms:firm?["Net 30 days"]:undefined,allowCommercialData:stockValue||quoteCheck||firm,stockQuotationTerms:stockDraft?{paymentTerms:"Thirty days from invoice",deliveryTerms:"Ex warehouse, customer collection only",collectionLocation:"Controlled warehouse",readyInDays:2,validDays:1}:undefined,allowProcurementText:hasReply,allowProcurementDocuments:!!docKind&&!denyFile,procurementMailbox:proc,allowSalesText:true,allowSalesImages:kind==="image-demand",mailbox:sales})}});
+  if(firm){await db.organization.update({where:{id:org.id},data:{defaultCurrency:"AED",taxEnabled:false,taxRatePct:0,minMarginPct:0}});await db.pricingRule.create({data:{type:"PERCENT_MARKUP",value:20,scope:"GLOBAL",isActive:true}});await db.user.create({data:{email:"owner@"+org.slug+".test",name:"Controlled owner",role:"OWNER",passwordHash:"non-login-test-account"}});}
   if(stockValue){await db.organization.update({where:{id:org.id},data:{defaultCurrency:"AED",taxEnabled:marginCase,taxRatePct:marginCase?5:0,minMarginPct:0}});await db.pricingRule.create({data:{type:marginCase?"TARGET_MARGIN":"PERCENT_MARKUP",value:20,scope:"GLOBAL",isActive:true}});const u=await db.user.create({data:{email:"owner@"+org.slug+".test",name:"Stock import owner",role:"OWNER",passwordHash:"non-login-test-account"}});const headers=["SKU","Product name","Unit","Quantity on hand","Reserved quantity","Landed unit cost","Valuation currency","Valuation basis","Valuation source reference","Valuation valid until"];const values=expected.map(([d,q],i)=>["CTRL-"+(i+1),d,"pcs",String(q+2),"2",partialValue&&i===2?"":prices[i],"AED","ALL_IN_LANDED_EX_RECOVERABLE_TAX","ERP-COST-"+i,new Date(Date.now()+86400000).toISOString().slice(0,10)]);const actual=await importInventory({rows:values,mapping:guessMapping(headers),userId:u.id,defaultLocationCode:"RS-TEST",defaultLocationName:"Test warehouse",sourceDigest:createHash("sha256").update([headers,...values].map(r=>r.join(",")).join("\n")).digest("hex")});expect(actual.created).toBe(7);}
   const bindings:Array<{buyerAddress:string;description:string;orderUnit:string;productId:string;sku:string;validUntil:string}>=[];
   if(detailedBody&&kind!=="body-demand"){
@@ -107,7 +114,9 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
    resetRecordedTransportMessages();
    for(const n of [1,2]){
     const supplier=await db.supplier.create({data:{name:"Controlled fastener supplier "+n,email:"quotes@vendor-"+n+".test",domain:"vendor-"+n+".test",website:"https://vendor-"+n+".test",status:"ACTIVE",identityStatus:"VERIFIED"}});
-    await db.supplierProduct.createMany({data:expected.map(([description],i)=>({supplierId:supplier.id,title:description,sku:"CONTROL-"+n+"-"+i,sourceUrl:"https://vendor-"+n+".test/catalogue/"+i,lastSeenAt:new Date(Date.now()-60000)}))});
+    const products=firm?await db.product.findMany({where:{organizationId:org.id}}):[];
+    if(providers&&n===1){const cat=providers.issue("buyer",{lines:expected.map(([wording],i)=>({wording,unit:"NOS",productSku:"CTRL-"+(i+1),canonicalDescription:commercialSpec[i],suppliers:[{supplierId:supplier.id,sellerSku:"CONTROL-1-"+i}]}))});const owner=await db.user.findFirstOrThrow({where:{role:"OWNER"}});expect(await importCompanyBuyerCatalogue(org.id,owner.id,from,cat)).toBe(true);}
+    await db.supplierProduct.createMany({data:expected.map(([description],i)=>({supplierId:supplier.id,productId:products.find(x=>x.sku==="CTRL-"+(i+1))?.id,title:description,sku:"CONTROL-"+n+"-"+i,sourceUrl:"https://vendor-"+n+".test/catalogue/"+i,lastSeenAt:new Date(Date.now()-60000)}))});
    }
   }
   await db.sourcingPolicy.create({data:{organizationId:org.id,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",outreachEnabled:sourcing,followUpEnabled:revise,negotiationEnabled:revise,maxNegotiationRounds:1,pausedAt:null,escalationJson:JSON.stringify({allowFreshSearch:false,optionInventoryBindings:bindings})}});
@@ -170,14 +179,15 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
     const negotiation=getRecordedTransportMessages()[2];expect(negotiation.to).toBe(rfq.recipient);expect(negotiation.text).toMatch(/best.*unit price/i);
     expect(negotiation.text).not.toMatch(/competitor|we (?:accept|place|confirm an order)|margin/i);
     serial=2;nextReply={...nextReply,body:["Revised current offer",...expected.map(([d,q],i)=>(i+1)+". "+d+" | "+q+" NOS | AED "+prices[i]+" each")].join("\n"),at:Date.now(),subject:"Re: "+negotiation.subject,ref:negotiation.providerMessageId!};
+    if(providers){const e=await db.enquiry.findUniqueOrThrow({where:{id:rfq.enquiryId}}),t=await db.supplierThread.findUniqueOrThrow({where:{id:rfq.threadId!}});privateEnvelope=providers.issue("seller",{sellerAddress:rfq.recipient,rfqRef:e.publicRef,threadRef:t.correlationToken,quoteNumber:"CONTROLLED-Q-111",revision:2,bodySha256:textDigest(nextReply.body),destination:e.deliveryLocation||"Controlled warehouse",paymentTerms:"Net 30 days",freight:"INCLUDED_IN_UNIT_PRICE",duty:"INCLUDED_IN_UNIT_PRICE",tax:"EXPLICITLY_ZERO",completeDeliveredBasis:true,lines:expected.map(([wording,q],i)=>({lineNo:i+1,wording,sellerSku:"CONTROL-1-"+i,canonicalDescription:commercialSpec[i],unit:"NOS",quantity:q,available:q+10,moq:1,pack:1,unitPrice:prices[i],currency:"AED",leadDays:3,deviations:"NONE"}))});nextReply.body+="\nCommercial evidence JWS: "+privateEnvelope;}
     await syncEmailIntake({trigger:"poll"});await runNextJob("qa-revision",{organizationId:org.id,types:["PROCUREMENT_AGENT_REPLY"]});
     const all=await db.sourcingOfferVersion.findMany({orderBy:{version:"asc"}});
     expect(all).toHaveLength(14);expect(all.filter(v=>v.enquiryItemId===items[0].id).map(v=>[v.version,Number(v.unitPrice)])).toEqual([[1,2.2],[2,2]]);
-    expect(all.every(v=>!v.eligible)).toBe(true);
+    if(!firm)expect(all.every(v=>!v.eligible)).toBe(true);else{expect(all.filter(v=>v.version===1).every(v=>!v.eligible)).toBe(true);expect(all.filter(v=>v.version===2&&v.eligible&&v.status==="VALID")).toHaveLength(7);expect(await db.supplierOffer.count({where:{isEligible:true,matchStatus:"EXACT"}})).toBe(7);expect(JSON.stringify(calls)).not.toContain(privateEnvelope);const plan=await db.sourcingAllocationPlan.findFirst({where:{enquiryId:rfq.enquiryId},include:{lines:true}});expect(Number(plan?.standardTotal)).toBe(444);expect(plan?.lines.filter(r=>r.status==="AWARDED")).toHaveLength(7);if(revoked){vi.stubEnv("ARGUS_COMMERCIAL_EVIDENCE_PUBLIC_KEYS",JSON.stringify(providers!.keys.filter(k=>k.purpose!=="SUPPLIER_QUOTE")));expect((await releaseAllocationPlan({enquiryId:rfq.enquiryId,actorLabel:"Controlled recheck"})).released).toBe(false);const recomputed=await computeAllocationCandidate(rfq.enquiryId);expect(recomputed.summary.standardTotal).toBeNull();expect(recomputed.summary.coverage.unresolvedLines).toBe(7);expect(await db.sourcingAllocationPlan.count({where:{status:"RELEASED"}})).toBe(0);expect(await db.customerQuotation.count()).toBe(0);}}
     expect(getRecordedTransportMessages()).toHaveLength(3);
    }
   }
-  expect(calls.length).toBe(stockDraft?6:stockValue?5:revise?14:restore?12:quoteCheck||omit?11:hasReply?10:sourcing?7:detailedBody||kind==="image-demand"?4:2);
+  expect(calls.length).toBe(stockDraft?6:stockValue?5:firm?15:revise?14:restore?12:quoteCheck||omit?11:hasReply?10:sourcing?7:detailedBody||kind==="image-demand"?4:2);
   expect(calls[0].tools.map(t=>t.name)).toContain("read_request");expect(calls[0].store).toBe(false);
   const out=calls[1].input.find(i=>i.type==="function_call_output"&&i.call_id==="call_read_1");
   const rawOut=out?.output;const result=JSON.parse(String(Array.isArray(rawOut)?rawOut.find(v=>v.type==="input_text")?.text:rawOut));expect(result).toMatchObject({ok:true,code:"CURRENT_REQUEST",data:{body:request}});

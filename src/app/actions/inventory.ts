@@ -19,6 +19,15 @@ import {
   type CatalogueProduct,
 } from "@/lib/catalog/catalogue";
 
+export async function importBuyerCatalogueAction(formData:FormData){
+ const user=await authorizeOwner();if(!user)redirect("/login");
+ const file=formData.get("catalogue");if(!(file instanceof File)||file.size<1||file.size>80000)redirect("/inventory/import?error=Choose+a+registered+buyer+catalogue");
+ const {importCompanyBuyerCatalogue}=await import("@/lib/procurement/buyerCatalogue");
+ const okay=await importCompanyBuyerCatalogue(user.organizationId,user.id,String(formData.get("buyer")??""),(await file.text()).trim());
+ if(!okay)redirect("/inventory/import?error=Catalogue+identity%2C+scope+or+version+not+verified");
+ revalidateOrgPath(user.organizationId,"/inventory/import");redirect("/inventory/import?registered=1");
+}
+
 export async function previewInventoryImportAction(formData: FormData) {
   const user = await authorizeOwner();
   if (!user) redirect("/login");

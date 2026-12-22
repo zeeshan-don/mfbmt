@@ -1,7 +1,8 @@
+import {partnerAuthorityState,type FirmClient} from "../procurement/signedOfferAuthority";
 import type { Prisma } from "@prisma/client";
 import { loadNativeProposalScope, provisionalOfferReason } from "../unattended/nativeProposalScope";
 
-type EvidenceClient = Pick<Prisma.TransactionClient, "supplierOffer" | "sourcingOfferVersion" | "sourcingMessage" | "enquiryItem">;
+type EvidenceClient = FirmClient & Pick<Prisma.TransactionClient, "supplierOffer" | "sourcingOfferVersion" | "sourcingMessage" | "enquiryItem">;
 type QuoteLine = { supplierOfferId: string | null; procureQuantity: number };
 
 export function procurementOfferIds(lines: readonly QuoteLine[]) {
@@ -27,10 +28,10 @@ export async function commercialProposalBlock(
     ? [[offer.sourcingOfferVersionId, offer.enquiryItemId] as const] : []));
   const versions = await client.sourcingOfferVersion.findMany({
     where: { organizationId: input.organizationId, enquiryId: input.enquiryId, id: { in: [...keys.keys()] }, batchId: null },
-    select: { id: true, threadId: true, enquiryItemId: true },
+
   });
   const linked = versions.filter(version => keys.get(version.id) === version.enquiryItemId);
   if (!linked.length) return null;
   const isProposal = await loadNativeProposalScope(client, input.enquiryId, input.ownerWorkflow);
-  return linked.some(version => isProposal(version.threadId, version.enquiryItemId)) ? provisionalOfferReason : null;
+  for(const v of linked){const source=await partnerAuthorityState(client,v);if(source==="BLOCKED"||(source!=="VERIFIED"&&isProposal(v.threadId,v.enquiryItemId)))return provisionalOfferReason;}return null;
 }

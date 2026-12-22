@@ -4,19 +4,19 @@ import { parseJson } from "@/lib/json";
 import { MAPPABLE_FIELDS, guessMapping } from "@/lib/inventory/import";
 import { Button, ButtonLink, Card, CardHeader, Notice, PageHeader, inputClass } from "@/components/ui";
 import { PendingSubmitButton } from "@/components/pending-submit-button";
-import { previewInventoryImportAction, runInventoryImportAction } from "@/app/actions/inventory";
+import { importBuyerCatalogueAction, previewInventoryImportAction, runInventoryImportAction } from "@/app/actions/inventory";
 
 export const dynamic = "force-dynamic";
 
 export default async function InventoryImportPage({
   searchParams,
 }: {
-  searchParams: Promise<{ token?: string; error?: string }>;
+  searchParams: Promise<{ token?: string; error?: string; registered?:string }>;
 }) {
   await requireOwner();
   const params = await searchParams;
 
-  const setting = params.token ? await db.appSetting.findFirst({ where: { key: params.token } }) : null;
+  const setting = params.token && /^import:[a-z0-9]+$/.test(params.token) ? await db.appSetting.findFirst({ where: { key: params.token } }) : null;
   const parsed = setting
     ? parseJson<{ headers: string[]; rows: string[][]; sheetName: string; filename: string }>(setting.value, {
         headers: [],
@@ -46,6 +46,14 @@ export default async function InventoryImportPage({
 
       {params.error ? <Notice tone="danger" title="Import problem">{params.error}</Notice> : null}
 
+      {params.registered==="1"?<p role="status">The buyer’s current catalogue was verified and linked.</p>:null}
+      {!params.token?<details className="px-4 py-2"><summary>Optional partner-issued buyer catalogue</summary>
+       <form action={importBuyerCatalogueAction} className="space-y-2 py-3">
+        <p>For a pre-registered buyer or ERP issuer only. A catalogue establishes wording and SKU relationships, not prices or permission to buy.</p>
+        <label>Known buyer email <input className={inputClass} type="email" name="buyer" required /></label>
+        <label>Signed catalogue file <input type="file" name="catalogue" accept=".jws,.jwt,text/plain" required /></label>
+        <Button>Verify and link catalogue</Button>
+       </form></details>:null}
       {!parsed ? (
         <Card>
           <CardHeader title="Upload a spreadsheet" description="Excel (.xlsx) or CSV. Every sheet with a matching header row is combined; sheets with a different layout are skipped." />
