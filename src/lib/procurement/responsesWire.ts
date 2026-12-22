@@ -9,6 +9,7 @@ export const intakeToolSpecs=[
  tool("get_inventory_coverage","Look up authoritative inventory for active line IDs returned by save_extracted_demand. Unknown stock is not a confirmed shortage.",{lineIds:{type:"array",items:str}})];
 const lineSet={lineIds:{type:"array",items:str}};
 export const stockDraftTool=tool("prepare_customer_quotation","Prepare an approval-bound Sales quotation from the exact current fully costed stock plan. This cannot approve or send the document.",{planDigest:str});
+export const publicLeadTool=tool("research_public_supplier_leads","Look up generic public supplier catalogue sources for current shortages or unknown stock. Citations are leads, never eligibility, price, stock, or recipients. Do not supply free-text queries.",lineSet);
 export const stockCostTool=tool("calculate_commercial_plan","Calculate exact current, evidenced stock costs for all covered lines, without authorizing a sale, a purchase or a stock reservation.",lineSet);
 export const supplierTools=[tool("research_supplier_candidates","Run scoped supplier research for open stock needs using server-selected search terms and recorded evidence.",lineSet),tool("rank_supplier_candidates","Rank real research evidence, not named external recipients; return a versioned plan.",lineSet),tool("prepare_and_queue_rfq","Queue and dispatch exclusively nonbinding, grouped requests to eligible contacts in the current locked plan.",{planDigest:str})];
 type InputItem=Record<string,unknown>;

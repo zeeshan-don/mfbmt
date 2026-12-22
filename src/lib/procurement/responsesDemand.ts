@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { Prisma } from "@prisma/client";
 import { procurementUnit } from "../catalog/procurementUnits";
+import type {OfficeDemand} from "./responsesDemandOffice";
 import type { RasterProof } from "./responsesRaster";
 import {resolveOptionInventory} from "../unattended/optionInventory";
 import {parseEmailAddress} from "../intake/identity";
@@ -18,29 +19,30 @@ const rx=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
 // A conservative worklist, not an extractor: numbered or quantity-shaped source
 // lines are candidates for interpretation, not product facts. Only saveBodyDemand
 // may bind facts; retries reconstruct the cursor from tenant/source-bound rows.
-export async function sourceWorklist(tx:Tx,org:string,enquiryId:string,src:Current,raster:RasterProof|null){
- const physical=src.body.split(/\r?\n/),indices=raster?raster.rows.map((_,i)=>i+1):physical.flatMap((line,i)=>{
+export async function sourceWorklist(tx:Tx,org:string,enquiryId:string,src:Current,raster:RasterProof|null,office:OfficeDemand|null=null){
+ const physical=src.body.split(/\r?\n/),indices=office?office.rows.map((_,i)=>i+1):raster?raster.rows.map((_,i)=>i+1):physical.flatMap((line,i)=>{
   const s=line.trim(),end=/(\d(?:[\d,.]*\d)?)\s*([a-z]{1,12})[.;]?\s*$/i.exec(s),start=/^(\d(?:[\d,.]*\d)?)\s+([a-z]{1,12})\s+.+/i.exec(s);
   return /^\d{1,4}[.)]\s*[\p{L}]/u.test(s)||(end&&procurementUnit(end[2]))||(start&&procurementUnit(start[2]))?[i+1]:[];
  });
- const rows=await tx.enquiryItem.findMany({where:{organizationId:org,enquiryId,retiredAt:null,sourceKey:{startsWith:"responses:"+src.sourceId+":"}},select:{id:true,extractedJson:true,inventoryCheckedAt:true},orderBy:[{lineNo:"asc"},{id:"asc"}]});
- const assigned=new Set<number>(),unchecked:string[]=[];let current=0;
+ const rows=await tx.enquiryItem.findMany({where:{organizationId:org,enquiryId,retiredAt:null,sourceKey:{startsWith:"responses:"+src.sourceId+":"}},select:{id:true,extractedJson:true,inventoryCheckedAt:true,matchedStockJson:true},orderBy:[{lineNo:"asc"},{id:"asc"}]});
+ const assigned=new Set<number>(),unchecked:string[]=[];let current=0,unknownStockCount=0;
  for(const row of rows){const e=JSON.parse(row.extractedJson??"{}");if(e.sourceVersion!==src.sourceVersion)continue;current++;
-  if(raster?e.raster?.attachmentId===raster.id:!e.raster)assigned.add(e.sourceLine);
-  if(!row.inventoryCheckedAt)unchecked.push(row.id);}
+  if(office?e.office?.attachmentId===office.id:raster?e.raster?.attachmentId===raster.id:!e.raster&&!e.office)assigned.add(e.sourceLine);
+  if(!row.inventoryCheckedAt)unchecked.push(row.id);else{const stock=JSON.parse(row.matchedStockJson??"{}");if(stock.sourceVersion===src.sourceVersion&&stock.coverage?.status==="UNKNOWN")unknownStockCount++;}}
  const pending=indices.filter(i=>!assigned.has(i));
- return {pendingSourceLines:pending.slice(0,20),remainingSourceLineCount:pending.length,uncheckedLineIds:unchecked.slice(0,20),uncheckedLineCount:unchecked.length,storedRows:current,batchSize:20};
+ return {pendingSourceLines:pending.slice(0,20),remainingSourceLineCount:pending.length,uncheckedLineIds:unchecked.slice(0,20),uncheckedLineCount:unchecked.length,storedRows:current,unknownStockCount,batchSize:20};
 }
 // The model interprets the request. This adapter only binds an exact literal pair and a full description
 // back to the same current physical source line. Never infer a unit, item specification or missing count.
-export async function saveBodyDemand(tx:Tx,org:string,enquiryId:string,src:Current,args:unknown,raster:RasterProof|null=null):Promise<Result>{
+export async function saveBodyDemand(tx:Tx,org:string,enquiryId:string,src:Current,args:unknown,raster:RasterProof|null=null,office:OfficeDemand|null=null):Promise<Result>{
  const p=batch.safeParse(args);if(!p.success)return reject("INVALID_ARGUMENTS");
  const image=raster?.id===p.data.sourceId&&raster.version===src.sourceVersion?raster:null;
- if((!image&&p.data.sourceId!==src.sourceId)||p.data.sourceVersion!==src.sourceVersion)return reject("SOURCE_VERSION_MISMATCH");
+ const doc=office?.id===p.data.sourceId&&office.version===src.sourceVersion?office:null;
+ if((!doc&&!image&&p.data.sourceId!==src.sourceId)||p.data.sourceVersion!==src.sourceVersion)return reject("SOURCE_VERSION_MISMATCH");
  const seen=new Set<number>(),source=src.body.split(/\r?\n/),out:string[]=[],accepted:number[]=[],held:{sourceLine:number;code:string}[]=[];
  if(new Set(p.data.rows.map(r=>r.sourceLine)).size!==p.data.rows.length)return reject("DUPLICATE_SOURCE_LINE");
  for(const r of p.data.rows){
-  const cell=image?.rows[r.sourceLine-1];const original=image?(cell?.cells.join("\t")??null):source[r.sourceLine-1],q=r.quantityText,u=r.unitText,d=normalized(r.description),unit=procurementUnit(u);
+  const officeRow=doc?.rows[r.sourceLine-1],cell=image?.rows[r.sourceLine-1];const original=doc?officeRow?.cells.join("\t")??null:image?(cell?.cells.join("\t")??null):source[r.sourceLine-1],q=r.quantityText,u=r.unitText,d=normalized(r.description),unit=procurementUnit(u);
   const fail=(code:string)=>held.push({sourceLine:r.sourceLine,code});
   if(!original||seen.has(r.sourceLine)||original.length>1200){fail("INVALID_SOURCE_LINE");continue}seen.add(r.sourceLine);
   if(!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(q)||!unit||!/[A-Za-z]/.test(d)){fail("UNSUPPORTED_QUANTITY_OR_UNIT");continue}
@@ -49,14 +51,14 @@ export async function saveBodyDemand(tx:Tx,org:string,enquiryId:string,src:Curre
   const numbered="(?:\\d{1,4}[.)]\\s*(?=[^0-9])|[-•]\\s+)?";
   const trailing=new RegExp("^"+numbered+quoted+"(?:\\s*[-:|;]\\s*|\\s+)"+amount+"[.;]?$","u");
   const leading=new RegExp("^"+numbered+amount+"(?:\\s*[-:|;]\\s*|\\s+)"+quoted+"[.;]?$","u");
-  const bound=cell?cell.cells[0]===String(r.sourceLine)&&cell.cells[1]===d&&cell.cells[2]===q&&cell.cells[3]===u:!image&&(trailing.test(physical)||leading.test(physical));
+  const bound=doc?!!officeRow&&officeRow.cells[1]===d&&officeRow.cells[2]===q&&officeRow.cells[3]===u:cell?cell.cells[0]===String(r.sourceLine)&&cell.cells[1]===d&&cell.cells[2]===q&&cell.cells[3]===u:!image&&(trailing.test(physical)||leading.test(physical));
   if(!bound){fail("ROW_LITERAL_NOT_BOUND");continue}
-  const sourceKey="responses:"+src.sourceId+":"+(image?"a:"+image.id+":":"")+r.sourceLine;
-  const label=!image?original.trim().match(/^(\d{1,4})[.)](?=\s*[A-Za-z])/):null;
+  const sourceKey="responses:"+src.sourceId+":"+(doc?"d:"+doc.id+":":image?"a:"+image.id+":":"")+r.sourceLine;
+  const label=!image&&!doc?original.trim().match(/^(\d{1,4})[.)](?=\s*[A-Za-z])/):null;
   const lineNo=label&&Number(label[1])>0?Number(label[1]):r.sourceLine;
   const prior=await tx.enquiryItem.findFirst({where:{organizationId:org,enquiryId,sourceKey},select:{id:true,description:true,quantity:true,unit:true,extractedJson:true}});
   if(prior){if(prior.description!==d||prior.quantity!==quantity||prior.unit!==unit||JSON.parse(prior.extractedJson??"{}").sourceVersion!==src.sourceVersion){fail("ROW_VERSION_CONFLICT");continue}out.push(prior.id);accepted.push(r.sourceLine);continue}
-  const created=await tx.enquiryItem.create({data:{organizationId:org,enquiryId,sourceKey,lineNo,description:d,rawText:original,quantity,unit,sourceRef:image?"attachment:"+image.id+"#row="+r.sourceLine:"message:"+src.sourceId+"#L"+r.sourceLine,extractedJson:JSON.stringify({engine:"RESPONSES",sourceVersion:src.sourceVersion,sourceId:src.sourceId,sourceLine:r.sourceLine,quantityText:q,unitText:u,descriptionEvidence:d,level:image?"VERIFIED_IMAGE_CELLS":"CURRENT_LINE_LITERAL",...(image&&cell?{raster:{attachmentId:image.id,sha256:image.sha256,role:"BUYER_RFQ_DEMAND_TABLE",cellBounds:cell.bounds}}:{})}),reviewStatus:"PENDING",sourcingStatus:"NOT_STARTED"},select:{id:true}});
+  const created=await tx.enquiryItem.create({data:{organizationId:org,enquiryId,sourceKey,lineNo,description:d,rawText:original,quantity,unit,sourceRef:doc&&officeRow?"attachment:"+doc.id+"#row="+officeRow.locator.row:image?"attachment:"+image.id+"#row="+r.sourceLine:"message:"+src.sourceId+"#L"+r.sourceLine,extractedJson:JSON.stringify({engine:"RESPONSES",sourceVersion:src.sourceVersion,sourceId:src.sourceId,sourceLine:r.sourceLine,quantityText:q,unitText:u,descriptionEvidence:d,level:doc?"VERIFIED_OFFICE_CELLS":image?"VERIFIED_IMAGE_CELLS":"CURRENT_LINE_LITERAL",...(doc&&officeRow?{office:{attachmentId:doc.id,sha256:doc.sha256,format:doc.format,locator:officeRow.locator,rowDigest:officeRow.digest}}:{}),...(image&&cell?{raster:{attachmentId:image.id,sha256:image.sha256,role:"BUYER_RFQ_DEMAND_TABLE",cellBounds:cell.bounds}}:{})}),reviewStatus:"PENDING",sourcingStatus:"NOT_STARTED"},select:{id:true}});
   out.push(created.id);accepted.push(r.sourceLine);
  }
  return {ok:out.length>0,code:held.length?"SOURCE_ROWS_PARTIALLY_BOUND":"DEMAND_ROWS_STORED",data:{accepted,held},evidenceRefs:[src.sourceId],recordIds:out,retryable:false};

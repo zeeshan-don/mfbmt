@@ -119,6 +119,10 @@ export async function processJob(jobId: string, workerId: string): Promise<{ ok:
   }
 
   switch (job.type) {
+    case JOB_TYPES.PROCUREMENT_STOCK_RECHECK: {
+      if(!payload.enquiryId||!payload.version||!/^\d+$/.test(payload.round??""))throw new InvalidJobPayloadError("Missing scoped warehouse recheck");
+      return (await import("../procurement/responsesAgent")).runProcurementStockRecheck({enquiryId:payload.enquiryId,jobId:job.id,workerId,attempt:job.attempts},payload.version,Number(payload.round),payload.cursor??"");
+    }
     case JOB_TYPES.PROCUREMENT_AGENT_BUYER: {
       if(!payload.eventId||!payload.enquiryId)throw new InvalidJobPayloadError("Missing current buyer event");
       return (await import("../procurement/buyerEvent")).runResponsesBuyer({enquiryId:payload.enquiryId,eventId:payload.eventId,jobId:job.id,workerId,attempt:job.attempts});

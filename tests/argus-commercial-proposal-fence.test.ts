@@ -8,6 +8,7 @@ const m = vi.hoisted(() => ({
 }));
 vi.mock("../src/lib/db", () => ({
   db: {
+    appSetting:{findFirst:async (arg:{where:{organizationId:string}})=>{expect(arg.where.organizationId).toBe("org");return null;}},customerQuotationItem:{count:async (arg:{where:{organizationId:string;quotationId:string}})=>{expect(arg.where).toMatchObject({organizationId:"org",quotationId:"doc",stockUnitCost:{not:null}});return 0;}},
     sourcingPolicy: { findFirst: m.policy }, sourcingMessage: { findMany: m.messages, update: m.update },
     customerQuotation: { findUnique: m.quote }, purchaseOrder: { findUnique: m.po },
     supplierOffer: { findMany: m.tenantOffers }, sourcingOfferVersion: { findMany: m.tenantVersions },
@@ -67,6 +68,8 @@ function mockDispatch(kind: "CUSTOMER_QUOTE" | "CUSTOMER_PO", sources: ReturnTyp
   let hash: string | undefined;
   m.approve.mockImplementation(async (input) => { hash = input.currentHash; return { ok: true, approvalId: "a" }; });
   m.tx.mockImplementation(async (cb) => cb({
+    // Native legacy documents in this fixture have no registered partner/stock proof markers or stock valuation.
+    appSetting:{findFirst:async (arg:{where:{organizationId:string}})=>{expect(arg.where.organizationId).toBe("org");return null;}},customerQuotationItem:{count:async (arg:{where:{organizationId:string;quotationId:string}})=>{expect(arg.where).toMatchObject({organizationId:"org",quotationId:"doc",stockUnitCost:{not:null}});return 0;}},
     sourcingMessage: { findUnique: async () => msg, findMany: m.source, update: m.update },
     customerQuotation: { findUnique: m.quote }, purchaseOrder: { findUnique: m.po },
     supplierOffer: { findMany: m.tenantOffers }, sourcingOfferVersion: { findMany: m.tenantVersions },

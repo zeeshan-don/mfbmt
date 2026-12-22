@@ -186,6 +186,7 @@ export async function POST(request: Request) {
           toPhoneNumberId: message.toPhoneNumberId ?? null,
           body: exclusion.excluded ? "" : message.text,
           receivedAt: message.timestamp,
+          whatsappProcurementReceipt:!exclusion.excluded&&message.hasProviderTimestamp&&(message.type==="text"||message.type==="image")&&message.toPhoneNumberId?{version:1,kind:message.type,number:message.toPhoneNumberId,payloadSha:payloadHash,receivedAt:message.timestamp.toISOString()}:undefined,
           whatsappNativeImage: !exclusion.excluded && message.type==="image" && message.hasProviderTimestamp,
           whatsappPriceEligible: !exclusion.excluded && message.type === "text" && message.hasProviderTimestamp,
           whatsappReplyToId: !exclusion.excluded ? message.replyToMessageId : undefined,

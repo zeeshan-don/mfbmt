@@ -466,7 +466,7 @@ export async function processAcceptanceReviewUnattended(input: {
     reviewId: review.id,
     decision: "ACCEPT_ORIGINAL",
     prepareCustomerConfirmation: ownerWorkflow,
-    reason: `Standing purchasing permission (policy v${policy.version}); exact match to issued quotation ${quotation.quoteNumber} v${quotation.version}.`,
+    reason: ownerWorkflow ? `Buyer accepted issued quotation ${quotation.quoteNumber} v${quotation.version}. Supplier purchase requires separate owner approval.` : `Standing purchasing permission (policy v${policy.version}); exact match to issued quotation ${quotation.quoteNumber} v${quotation.version}.`,
     userId: input.actorId,
     actorLabel: input.actorLabel,
   });

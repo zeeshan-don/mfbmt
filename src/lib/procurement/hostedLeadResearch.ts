@@ -1,0 +1,73 @@
+import {createHash} from "node:crypto";
+import {z} from "zod";
+import {db} from "../db";
+import {parseJson} from "../json";
+import {requireTenantId} from "../tenant";
+import {aiBudgetStatus,getOrgLimits} from "../limits";
+import {getRate} from "../costing/fx";
+import {env} from "../env";
+import {CATEGORIES,inferCategoryFromDescription} from "../catalog/categories";
+import {publicLeadUrl} from "../workflow/sourcing-discovery-display";
+import {configuredWire} from "./responsesWire";
+import type {SourcingResult} from "./responsesSourcing";
+type Job={enquiryId:string;jobId:string;workerId:string;attempt:number};
+type Source={sourceId:string;sourceVersion:string;allowPublicResearch:boolean};
+type Policy={enabled?:boolean;processor?:string;allowPublicResearch?:boolean;publicSearchLimit?:number};
+const ids=z.object({lineIds:z.array(z.string().min(1).max(180)).min(1).max(20)}).strict();
+const no=(code:string,retryable=false):SourcingResult=>({ok:false,code,retryable,recordIds:[],evidenceRefs:[]});
+const digest=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
+type Citation={url:string;domain:string;retrievedAt:string};
+function publicFamily(original:string){const category=inferCategoryFromDescription(original);if(!category||!CATEGORIES.includes(category)||["Other Industrial Supplies","Industrial Services"].includes(category.name))return null;
+ const vocabulary:string[]=original.toLowerCase().match(/[a-z]+/g)??[];const publicNames=category.synonyms.filter(word=>word.split(" ").every(w=>vocabulary.includes(w))).slice(0,3);
+ return [category.name,...publicNames].join(" / ");}
+// Never forward the user's raw product description, search suggestion, supplier/recipient,
+// dimensions, reference numbers, locations, original mail or commercial history to public search.
+export async function researchPublicLeads(org:string,j:Job,src:Source,raw:unknown):Promise<SourcingResult>{
+ const a=ids.safeParse(raw),cfg=configuredWire(),unit=Number(process.env.ARGUS_RESPONSES_SEARCH_FEE_USD);
+ if(!a.success||new Set(a.data.lineIds).size!==a.data.lineIds.length)return no("INVALID_LINE_IDS");
+ if(await requireTenantId()!==org||!src.allowPublicResearch||process.env.ARGUS_RESPONSES_PUBLIC_SEARCH!=="1"||!cfg||!Number.isFinite(unit)||unit<=0||unit>5)return no("PUBLIC_SEARCH_NOT_CONFIGURED");
+ const limits=await getOrgLimits();if(!limits.webSearchEnabled)return no("PUBLIC_SEARCH_NOT_PERMITTED");
+ const rate=await getRate("USD","AED").catch(()=>null),fx=rate?.rate??env.FIXED_USD_AED;if(!Number.isFinite(fx)||fx<=0)return no("PUBLIC_SEARCH_BUDGET_NOT_VERIFIED");
+ const query=await db.$transaction(async tx=>{
+  await tx.$queryRaw`SELECT id FROM "Organization" WHERE id=${org} FOR UPDATE`;
+  const [lease,feature,policy,rows]=await Promise.all([tx.backgroundJob.findFirst({where:{id:j.jobId,organizationId:org,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}}}),tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}),tx.sourcingPolicy.findFirst({where:{organizationId:org}}),tx.enquiryItem.findMany({where:{organizationId:org,enquiryId:j.enquiryId,id:{in:a.data.lineIds},retiredAt:null,sourceKey:{startsWith:"responses:"+src.sourceId+":"}},select:{id:true,description:true,matchedStockJson:true}})]);
+  const p=parseJson<Policy>(feature?.value??null,{}),max=p.publicSearchLimit;
+  if(!lease||policy?.pausedAt||policy?.commercialWorkflow!=="OWNER_APPROVAL"||p.enabled!==true||p.processor!=="OPENAI_RESPONSES"||p.allowPublicResearch!==true||typeof max!=="number"||!Number.isSafeInteger(max)||max<1||max>10||rows.length!==a.data.lineIds.length)return {code:"PUBLIC_RESEARCH_SCOPE_NOT_PERMITTED"};
+  const selected=rows.map(r=>{const cover=parseJson<{sourceVersion?:string;coverage?:{status?:string;checkedAt?:string}}>(r.matchedStockJson,{});const at=Date.parse(cover.coverage?.checkedAt??"");return cover.sourceVersion===src.sourceVersion&&cover.coverage?.status!=="CONFIRMED_COVERED"&&["UNKNOWN","CONFIRMED_SHORT","CONFIRMED_PARTIAL"].includes(cover.coverage?.status??"")&&Date.now()-at>=0&&Date.now()-at<900000?{id:r.id,term:publicFamily(r.description)}:null;});
+  if(selected.some(r=>!r||!r.term))return {code:"PUBLIC_GENERIC_CATEGORY_NOT_ESTABLISHED"};
+  const terms=[...new Set(selected.map(x=>x!.term!))].sort();if(terms.length>4)return {code:"PUBLIC_RESEARCH_BATCH_TOO_BROAD"};
+  const lineIds=rows.map(r=>r.id).sort(),key="procurement.web.v1:"+digest([org,j.enquiryId,src.sourceVersion,terms]);
+  const previous=await tx.appSetting.findFirst({where:{organizationId:org,key}});const cached=parseJson<{status?:string;sources?:Citation[];attempt?:number}>(previous?.value??null,{});
+  if(cached.status==="OBSERVED"&&cached.sources?.length&&cached.sources.every(s=>Number.isFinite(Date.parse(s.retrievedAt))&&Date.now()-Date.parse(s.retrievedAt)<86400000))return {code:"PUBLIC_CITATIONS_OBSERVED",sources:cached.sources,lineIds};
+  if(previous&&(cached.status!=="RETRYABLE"||(cached.attempt??0)>=2))return {code:"PUBLIC_RESEARCH_PREVIOUS_ATTEMPT_HELD"};
+  const jobs=await tx.aiUsage.count({where:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.web.responses"}});if(jobs>=max)return {code:"PUBLIC_SEARCH_LIMIT"};
+  const budget=await aiBudgetStatus(limits);const reserve=unit+(cfg.inputRate*16000+cfg.outputRate*256)/1e6;
+  if(!budget.allowed||budget.spentAed==null||budget.spentAed+reserve*fx>budget.budgetAed)return {code:"PUBLIC_SEARCH_BUDGET_HELD"};
+  const usage=await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.web.responses",provider:"openai",model:cfg.model,inputTokens:0,outputTokens:0,estimatedCostUsd:reserve,success:false}});
+  const attempt=(cached.attempt??0)+1,value=JSON.stringify({status:"IN_FLIGHT",usage:usage.id,attempt,lineIds,terms});
+  await tx.appSetting.upsert({where:{organizationId_key:{organizationId:org,key}},create:{organizationId:org,key,value},update:{value}});return {code:"AUTHORIZED",key,terms,lineIds,usage:usage.id,attempt};
+ },{timeout:30000});
+ const data=(sources:Citation[],lineIds:string[],cache:boolean):SourcingResult=>({ok:true,code:"PUBLIC_CITATIONS_OBSERVED",data:{lineIds,sources,cache,eligibility:"UNVERIFIED_RESEARCH_ONLY",recipientCount:0,shortageAssumed:false},retryable:false,recordIds:[],evidenceRefs:[src.sourceId]});
+ if(query.code==="PUBLIC_CITATIONS_OBSERVED"&&query.sources&&query.lineIds)return data(query.sources,query.lineIds,true);
+ if(!query.key||!query.terms||!query.lineIds||!query.usage)return no(query.code);
+ const {key,terms,lineIds,usage,attempt}=query;
+ let status="FAILED",token:{input_tokens:number;output_tokens:number}|null=null,sources:Citation[]=[],responseId:string|null=null;
+ try{
+  const response=await fetch("https://api.openai.com/v1/responses",{method:"POST",redirect:"error",cache:"no-store",signal:AbortSignal.timeout(cfg.timeoutMs),headers:{authorization:"Bearer "+cfg.key,"content-type":"application/json"},body:JSON.stringify({model:cfg.model,reasoning:{effort:cfg.effort},store:false,max_output_tokens:256,max_tool_calls:1,tools:[{type:"web_search",search_context_size:"low"}],include:["web_search_call.action.sources"],input:"Find official manufacturer or distributor catalogue pages for these public industrial product categories. Give source links only. Categories: "+terms.join("; ")})});
+  if(!response.ok){status=response.status===429||response.status>=500||response.status===408?"RETRYABLE":"DENIED";}
+  else{const raw=await response.text();if(raw.length>500000)throw Error("RESPONSE_TOO_LARGE");
+   const schema=z.object({id:z.string().min(1).max(256),status:z.literal("completed"),usage:z.object({input_tokens:z.number().int().nonnegative(),output_tokens:z.number().int().nonnegative()}),output:z.array(z.record(z.unknown())).max(30)}),v=schema.parse(JSON.parse(raw));token=v.usage;responseId=v.id;
+   const searches=v.output.filter(x=>x.type==="web_search_call"),out=searches.length===1?searches[0]:null;
+   const entries=z.object({type:z.literal("web_search_call"),status:z.literal("completed"),action:z.object({type:z.literal("search"),sources:z.array(z.object({type:z.literal("url"),url:z.string().max(2000)})).max(100)})}).safeParse(out);
+   if(entries.success){const seen=new Set<string>();for(const {url} of entries.data.action.sources){const clean=publicLeadUrl(url);if(!clean?.startsWith("https://")||seen.has(clean))continue;const path=new URL(clean).pathname;if(!/^\/[a-z0-9/_.,-]{0,220}$/i.test(path)||/\b(?:auth|login|reset|session|token|private|invite|password)\b|[a-z0-9_-]{65,}/i.test(path))continue;seen.add(clean);sources.push({url:clean,domain:new URL(clean).hostname,retrievedAt:new Date().toISOString()});if(sources.length===10)break;}}
+   status=sources.length?"OBSERVED":"NO_VERIFIED_SEARCH_RESULTS";
+  }
+ }catch{status="RETRYABLE";}
+ const confirmed=await db.$transaction(async tx=>{const row=await tx.appSetting.findFirst({where:{organizationId:org,key}}),s=parseJson<{usage?:string;status?:string}>(row?.value??null,{});if(s.status!=="IN_FLIGHT"||s.usage!==usage)return false;
+  const lease=await tx.backgroundJob.findFirst({where:{id:j.jobId,organizationId:org,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}}}),policy=await tx.sourcingPolicy.findFirst({where:{organizationId:org}});
+  const p=parseJson<Policy>((await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}))?.value??null,{});if(!lease||!policy||policy.pausedAt||policy.commercialWorkflow!=="OWNER_APPROVAL"||!p.enabled||!p.allowPublicResearch||p.processor!=="OPENAI_RESPONSES"){sources=[];status="REVOKED";}
+  await tx.appSetting.update({where:{organizationId_key:{organizationId:org,key}},data:{value:JSON.stringify({status,attempt,terms,lineIds,sources,usage,responseId})}});
+  if(token)await tx.aiUsage.updateMany({where:{id:usage,organizationId:org},data:{inputTokens:token.input_tokens,outputTokens:token.output_tokens,estimatedCostUsd:unit+(token.input_tokens*cfg.inputRate+token.output_tokens*cfg.outputRate)/1e6,success:status==="OBSERVED"}});
+  return true;});
+ return confirmed&&status==="OBSERVED"?data(sources,lineIds,false):no(confirmed?"PUBLIC_RESEARCH_"+status:"PUBLIC_RESEARCH_CHANGED",status==="RETRYABLE");
+}

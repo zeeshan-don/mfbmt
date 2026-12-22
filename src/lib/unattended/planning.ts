@@ -1811,8 +1811,14 @@ export async function dispatchPendingForEnquiry(
   let blocked = 0;
   let skipped = 0;
 
-  const rfqRecovery = await rfqDispatchRecoveryCandidates(messages);
-  for (const message of messages) {
+  // A commercial approval authorizes dispatch of exactly its bound operation.
+  // Separately reconcile already-attempted RFQs in this enquiry from their
+  // verified linked outbox. These rows never enter the dispatch worklist.
+  const reconciliation = options.exactCommercialOperationKey ? [...messages,...await db.sourcingMessage.findMany({
+    where:{enquiryId,status:"SENDING",kind:{in:["RFQ_INITIAL","RFQ_AMENDMENT"]},outboundMessageId:{not:null}},orderBy:{createdAt:"asc"},
+  })] : messages;
+  const rfqRecovery = await rfqDispatchRecoveryCandidates(reconciliation);
+  for (const message of reconciliation) {
     if (!isRfqDispatchKind(message.kind) || !message.outboundMessageId || !rfqRecovery.has(message.outboundMessageId)) continue;
     const recovered = await recoverLinkedRfqDispatch(message);
     if (recovered === "UNCERTAIN") uncertain += 1;

@@ -93,6 +93,7 @@ export type IngestInput = {
   /** WhatsApp media that has not been downloaded yet. Resolved by the worker. */
   mediaRefs?: WhatsAppMediaRef[];
   whatsappNativeImage?:boolean;
+  whatsappProcurementReceipt?:{version:1;kind:"text"|"image";number:string;payloadSha:string;receivedAt:string};
   whatsappPriceEligible?: boolean;
   whatsappReplyToId?: string;
 };
@@ -283,6 +284,7 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
       processingStatus: excluded ? "IGNORED" : "QUEUED",
       rawMeta: stringifyJson({
         channel: input.channel,
+        whatsappProcurementReceipt:!excluded&&input.channel==="WHATSAPP"?input.whatsappProcurementReceipt:undefined,
         nativeSalesOrigin: !excluded && input.channel === "EMAIL" ? input.nativeSalesOrigin : undefined,
         excludedCategory: excluded ? (exclusion?.category ?? null) : null,
         emailHeaders: excluded ? null : (input.headers ?? null),
