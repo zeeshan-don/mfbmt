@@ -10,7 +10,11 @@ import { explicitSingleRasterRequest, type proveUnknownImageHold } from "./unkno
 import {parseJson} from "../json";
 import {reconcileLocalCount,type ResolvedImageCount} from "../intake/localQuantityCrop";
 
-type Anchor=NonNullable<ReturnType<typeof proveUnknownImageHold>>;
+type MailAnchor=NonNullable<ReturnType<typeof proveUnknownImageHold>>;
+export type FirstContactImageAnchor=Pick<MailAnchor,"enquiryId"|"contactId"|"messageId"|"senderSha"|"bodySha">&{
+ files:Array<Pick<MailAnchor["files"][number],"id"|"sha256"|"sizeBytes"|"filename"|"format"|"width"|"height">>
+};
+type Anchor=FirstContactImageAnchor;
 type Stored=Parameters<typeof readIntactLocalRaster>[0]&{enquiryId:string|null};
 type Box={left:number;top:number;width:number;height:number};
 type CatalogueRead={state:"UNKNOWN"|"EXACT_NAME_AND_UNIT";available:number|null;observedAt:string};

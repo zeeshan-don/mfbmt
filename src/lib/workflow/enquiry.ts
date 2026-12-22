@@ -28,6 +28,7 @@ import { readIntactTableObservation } from "./retainedTableObservation";
 import { attachmentIntegrityDetail, proveAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
 import { passiveImageIntake, passiveCardReason, passiveCardExceptionReason, passiveImageReason } from "./passiveImageIntake";
 import { firstOfficeTitle,inboundOfficeAttachmentHint,isAuthoredOfficeRequest,proveFirstContactOffice } from "./firstContactOffice";
+import { proveWaImage,waImageTitle,waImageUnresolved,whatsappImageSha,type WaImageReceipt } from "./whatsappImageReceipt";
 import { readFirstContactLocalProducts } from "./firstContactLocalProducts";
 import { hasRecordedEmailAuthenticationFailure, inboundImageAttachmentHint, proveUnknownImageHold, unknownImageTitle } from "./unknownSenderImageHold";
 import { proveAuthoredSingleCardDemand, provePassiveNamedCardException } from "./singleCardDemand";
@@ -89,6 +90,7 @@ export type IngestInput = {
   authoredInlineAttachmentAmbiguous?: boolean;
   /** WhatsApp media that has not been downloaded yet. Resolved by the worker. */
   mediaRefs?: WhatsAppMediaRef[];
+  whatsappNativeImage?:boolean;
   whatsappPriceEligible?: boolean;
   whatsappReplyToId?: string;
 };
@@ -288,6 +290,7 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
         authoredRfqTermsVersion: !excluded && input.channel==="EMAIL" ? 1 : undefined,
         bodyTruncated: !excluded && input.channel==="EMAIL" && bodyTruncated ? true : undefined,
         pendingMedia: excluded ? [] : (input.mediaRefs ?? []),
+        whatsappNativeImage:input.channel==="WHATSAPP"&&!excluded&&input.whatsappNativeImage===true ? true:undefined,
         whatsappPriceEligible: input.channel === "WHATSAPP" && !excluded && input.whatsappPriceEligible === true ? true : undefined,
         whatsappReplyToId: input.channel === "WHATSAPP" && !excluded ? input.whatsappReplyToId : undefined,
       }),
@@ -386,7 +389,7 @@ async function resolvePendingMedia(message: {
   id: string;
   rawMeta: string | null;
 }): Promise<{ downloaded: number; failures: string[] }> {
-  const meta = parseJson<{ pendingMedia?: WhatsAppMediaRef[] }>(message.rawMeta, {});
+  const meta = parseJson<{ pendingMedia?: WhatsAppMediaRef[];whatsappNativeImage?:boolean;whatsappNativeImageReceipt?:WaImageReceipt }>(message.rawMeta, {});
   const pending = meta.pendingMedia ?? [];
   if (pending.length === 0) return { downloaded: 0, failures: [] };
 
@@ -399,8 +402,22 @@ async function resolvePendingMedia(message: {
   const failures: string[] = [];
   let downloaded = 0;
   const remaining: WhatsAppMediaRef[] = [];
-
+  let nativeReceipt=meta.whatsappNativeImageReceipt;
   for (const ref of pending) {
+    const native=meta.whatsappNativeImage===true&&pending.length===1&&(ref.mimeType==="image/png"||ref.mimeType==="image/jpeg")?ref.mimeType:null;
+    const expected=native?whatsappImageSha(ref.sha256):null;
+    // After a worker stops between writing the original and settling pending
+    // media, reuse the same hash-bound file for this exact message, not another image.
+    if(expected&&native){
+      const old=await db.attachment.findFirst({where:{messageId:message.id,sha256:expected,mimeType:native}});
+      if(old){
+        const bytes=await readAttachment(old.storagePath).catch(()=>null);
+        if(bytes&&bytes.length===old.sizeBytes&&sha256(bytes)===expected){
+          nativeReceipt={version:1,mediaId:ref.id,filename:old.filename,attachmentId:old.id,sha256:expected,mimeType:native,sizeBytes:old.sizeBytes};
+          downloaded+=1;continue;
+        }
+      }
+    }
     const result = await downloadWhatsAppMediaWithRetry(ref.id);
     if (!result.ok) {
       if (!result.permanent) {
@@ -410,6 +427,9 @@ async function resolvePendingMedia(message: {
       }
       failures.push(`${ref.filename ?? ref.id}: ${result.error}`);
       continue;
+    }
+    if(expected&&sha256(result.buffer)!==expected){
+      failures.push("WhatsApp did not supply the same image identified by its media checksum.");continue;
     }
     const filename =
       ref.filename ??
@@ -421,7 +441,7 @@ async function resolvePendingMedia(message: {
     }
     const stored = await saveAttachmentForOrganization(result.buffer, check.filename, organizationId);
     try {
-      await db.attachment.create({
+      const attachment=await db.attachment.create({
         data: {
           messageId: message.id,
           filename: check.filename,
@@ -433,6 +453,9 @@ async function resolvePendingMedia(message: {
           storagePath: stored.storagePath,
         },
       });
+      if(expected&&native===check.mime&&native){
+        nativeReceipt={version:1,mediaId:ref.id,filename:attachment.filename,attachmentId:attachment.id,sha256:expected,mimeType:native,sizeBytes:attachment.sizeBytes};
+      }
       downloaded += 1;
     } catch {
       failures.push(`${filename}: already received.`);
@@ -441,7 +464,7 @@ async function resolvePendingMedia(message: {
 
   await db.message.update({
     where: { id: message.id },
-    data: { rawMeta: stringifyJson({ ...meta, pendingMedia: remaining, mediaFailures: failures }) },
+    data: { rawMeta: stringifyJson({ ...meta, pendingMedia: remaining, mediaFailures: failures, whatsappNativeImageReceipt:nativeReceipt }) },
   });
   return { downloaded, failures };
 }
@@ -531,7 +554,9 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
   // inbound image enquiry without an exact, currently established buyer.
   const unestablishedImageSender=!!(emailFrom && message.attachments.some(a=>inboundImageAttachmentHint(a)||inboundOfficeAttachmentHint(a)) &&
     (emailFrom.contradictory || !emailFrom.address || contact?.kind!=="CUSTOMER" || hasRecordedEmailAuthenticationFailure(senderHeaders)));
-  const allowAi = !unestablishedImageSender && !emailFrom?.contradictory && (!unknownSender || env.AI_FOR_UNKNOWN_SENDERS === "true");
+  const unestablishedWaImage=message.channel==="WHATSAPP"&&unknownSender&&
+    parseJson<{whatsappNativeImage?:boolean}>(message.rawMeta,{}).whatsappNativeImage===true;
+  const allowAi = !unestablishedWaImage && !unestablishedImageSender && !emailFrom?.contradictory && (!unknownSender || env.AI_FOR_UNKNOWN_SENDERS === "true");
 
   const authored=message.channel==="EMAIL" ? scopeRetainedCustomerEmail(message.body??"",message.subject,
     parseJson<{htmlReplyScope?:StoredHtmlReplyScope}>(message.rawMeta,{}).htmlReplyScope) : null;
@@ -859,6 +884,35 @@ export async function extractEnquiryById(
   // to a model merely because a text-classification opt-in is enabled.
   const inboundImageEmail=sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" &&
     (enquiry.attachments.some(inboundImageAttachmentHint) || documents.some(d=>d.kind==="image"));
+  const waImage=sourceMessage?.channel==="WHATSAPP"&&sourceMessage.direction==="INBOUND"&&
+    (enquiry.attachments.some(inboundImageAttachmentHint)||documents.some(d=>d.kind==="image"));
+  if(waImage&&sourceMessage){
+    const phone=canonicalPhone(sourceMessage.fromAddress);
+    const contacts=phone?await db.contact.findMany({where:{phone},select:{id:true,kind:true},take:2}):[];
+    const trusted=contacts.length===1&&contacts[0].kind==="CUSTOMER"&&contacts[0].id===enquiry.contactId;
+    if(!trusted){
+      const [file]=enquiry.attachments,[reading]=packageResult?.documents??[];
+      const eligible=updateEnquiryStatus&&unattendedMode&&sourceMatches&&!enquiry.items.length&&enquiry.classification==="RFQ"&&
+        (enquiry.classificationConfidence??0)>=.65&&contacts.length===1&&contacts[0].kind==="UNKNOWN"&&contacts[0].id===enquiry.contactId&&
+        enquiry.attachments.length===1&&packageResult?.documents.length===1&&reading&&file&&enquiry.contactId;
+      const event=eligible?await db.webhookEvent.findFirst({where:{provider:"WHATSAPP",externalId:sourceMessage.externalMessageId,
+        status:{in:["QUEUED","PROCESSED"]}},select:{payloadHash:true}}):null;
+      const proof=eligible&&event&&(await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}))?.commercialWorkflow==="OWNER_APPROVAL"
+        ?proveWaImage({enquiryId:enquiry.id,contactId:eligible,message:sourceMessage,file,reading,payloadSha:event.payloadHash}):null;
+      const products=proof?await readFirstContactLocalProducts({anchor:proof.anchor,authored:email.body,files:[file],text:reading.analysis.text,readOriginal:readAttachment}):null;
+      if(updateEnquiryStatus) await db.$transaction(async tx=>{
+        const linked=await tx.message.updateMany({where:{id:sourceMessage.id,enquiryId:enquiry.id,bodyHash:sourceMessage.bodyHash,
+           rawMeta:sourceMessage.rawMeta,processingStatus:{in:["PROCESSING","NEEDS_REVIEW"]}},data:{processingStatus:"NEEDS_REVIEW"}});
+        if(linked.count!==1)return;
+        const updated=await tx.enquiry.updateMany({where:{id:enquiry.id,contactId:enquiry.contactId,rawText:enquiry.rawText,
+           status:{in:["NEW","EXTRACTING","NEEDS_REVIEW","READY"]}},data:{status:"NEEDS_REVIEW",requiresReview:true,
+           reviewReason:products?waImageTitle:waImageUnresolved,extractedJson:stringifyJson({...parseJson<Record<string,unknown>>(enquiry.extractedJson,{}),
+             argusWaImageProof:products?proof:null,firstContactProducts:products})}});
+        if(updated.count!==1)throw new Error("The enquiry changed while its WhatsApp image was read.");
+      });
+      return {items:enquiry.items.length,requiresReview:true};
+    }
+  }
   const inboundOfficeEmail=sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" && enquiry.attachments.some(inboundOfficeAttachmentHint);
   let unidentifiedOfficeSender=false;
   if((inboundImageEmail || inboundOfficeEmail) && sourceMessage && sourceEmailFrom) {
