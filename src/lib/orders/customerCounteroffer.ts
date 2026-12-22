@@ -100,6 +100,11 @@ export async function ingestCustomerCounterofferReply(input: {
     return { handled: true, duplicate: true, quotationId: existingReview.quotationId };
   }
   if (existingReview) {
+    // This table is shared with accepted, incomplete and other PO receipts.
+    // Polling those unchanged receipts must not start a counteroffer workflow.
+    if (!["CLARIFICATION_PENDING","REVISION_PENDING","REVISION_CREATED"].includes(reviewState.status ?? "")) {
+      return { handled: true, duplicate: true, quotationId: existingReview.quotationId };
+    }
     const organizationId = await requireTenantId();
     await enqueueJob({
       type: JOB_TYPES.PROCESS_COUNTEROFFER,

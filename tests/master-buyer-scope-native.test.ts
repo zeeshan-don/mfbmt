@@ -75,6 +75,8 @@ it.runIf(process.env.ARGUS_QA_BUYER_SCOPE==="1")("keeps a genuine partial accept
   await runWithTenant(scope(tenant.id),async()=>{
    await db.user.create({data:{email:"owner@buyer-revision.test",name:"Fixture Owner",passwordHash:"not-used",role:"OWNER",isActive:true}});
    const cust=await db.customer.create({data:{name:"Synthetic Buyer",email:buyer}});
+   // A genuinely established Sales customer, not an unclassified first-contact sender.
+   await db.contact.create({data:{name:cust.name,email:buyer,kind:"CUSTOMER"}});
    const req=await db.enquiry.create({data:{publicRef:"ENQ-SCOPE-872",channel:"EMAIL",customerId:cust.id,customerName:cust.name,customerEmail:buyer,
       classification:"RFQ",rawText:"Please quote 10 pcs "+one+" and 5 pcs "+two+".",status:"QUOTED",currency:"AED"}});
    await db.sourcingPolicy.create({data:{organizationId:tenant.id,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false,
@@ -141,9 +143,9 @@ it.runIf(process.env.ARGUS_QA_BUYER_SCOPE==="1")("keeps a genuine partial accept
       expect(order.lines.map(l=>[l.description,Number(l.quantity),Number(l.unitPrice)]).sort()).toEqual(known.map(l=>[l.d,l.n,l.p]).sort());
       expect(Number(order.total)).toBe(550);
     }
-    const count=await db.customerAcceptanceReview.count();const before=await stages();round+=1;
+    const count=await db.customerAcceptanceReview.count();const jobsBefore=await db.backgroundJob.count();const before=await stages();round+=1;
     const replay=await syncEmailIntake({trigger:"poll"});expect(replay,replay.detail).toMatchObject({ok:true,processed:0});
-    expect(await db.customerAcceptanceReview.count()).toBe(count);expect(await stages()).toEqual(before);round+=1;
+    expect(await db.customerAcceptanceReview.count()).toBe(count);expect(await db.backgroundJob.count()).toBe(jobsBefore);expect(await stages()).toEqual(before);round+=1;
    }
    expect(outside).toEqual([]);expect(extract).toHaveBeenCalledTimes(3);
    save({initial,final:await stages()});
