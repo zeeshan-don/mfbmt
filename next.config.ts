@@ -27,8 +27,8 @@ const csp = [
 
 // Runtime mail/uploads, local verification databases and previous builds must not be packed into a server route.
 // Keep the two explicit OCR runtime assets below. Nothing in these private directories is application source.
-const localOnly = ["tmp-verify", ".next-verify", "backups", "storage", "storage-test", "test-results", ".cloud-attachments", ".freebuff"];
-const privateTraceFiles = [...localOnly.map(dir => `./${dir}/**/*`), "./.env", "./.env.local", "./.env.production.local"];
+const localOnly = ["tmp-verify", ".next-verify", "backups", "storage", "storage-test", "test-results", ".cloud-attachments", ".freebuff", ".git", ".github", ".vercel", "eval", "tests", "docs"];
+const privateTraceFiles = [...localOnly.map(dir => `./${dir}/**/*`), "./.env*", "./.neon", "./*.md", "./*.zip", "**/mfbmt-tesseract/**"];
 
 const nextConfig: NextConfig = {
   // Allows a production build to be produced and run beside a running `next dev`
@@ -45,7 +45,7 @@ const nextConfig: NextConfig = {
   webpack(config, { isServer, dev }) {
     if (isServer && !dev) for (const plugin of config.plugins ?? []) {
       if (plugin?.constructor?.name === "TraceEntryPointsPlugin" && Array.isArray(plugin.traceIgnores)) {
-        plugin.traceIgnores.push(...localOnly.map(dir => `**/${dir}/**`));
+        plugin.traceIgnores.push(...localOnly.map(dir => `**/${dir}/**`), "**/.env*", "**/.neon", "**/mfbmt-tesseract/**");
       }
     }
     return config;
