@@ -9,12 +9,19 @@ import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
 import { configureRecordingTransport, getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
 import { OPTIONS_REHEARSAL_KIND,runRecordedOptionsDispatch,sourceOptionsRecordingEnabled } from "../src/lib/unattended/sourceOptionsDispatch";
 import { example } from "./fixtures/source-options";
+import { buildOptionsGroup,groupMeta,type GroupRequest } from "../src/lib/unattended/sourceOptionsGroup";
+import { prepareSourceOptions, readOptionsDiscoveryObservation } from "../src/lib/unattended/sourceOptionsHandoff";
+import { setSourcingClock } from "../src/lib/unattended/clock";
+import type { SourcingPolicyRecord } from "../src/lib/unattended/policy";
 const policyFlags={allowSourceOptionsDiscovery:true,allowRecordedSourceOptions:true,maxContactsPerLine:2};
 const procurement="procurement@opt-business.test";
-afterEach(()=>{vi.unstubAllGlobals();vi.unstubAllEnvs();resetRecordedTransportMessages();configureRecordingTransport(null);});
-async function fixture(f:(x:{e:string;m:string;l:string;tenant:string;s:string;ev:string;from:string})=>Promise<void>){
+afterEach(()=>{vi.unstubAllGlobals();vi.unstubAllEnvs();resetRecordedTransportMessages();configureRecordingTransport(null);setSourcingClock(null);});
+type FixtureState={e:string;m:string;l:string;tenant:string;s:string;ev:string;from:string;
+ group:GroupRequest;alternate:(t:Date)=>Promise<string>};
+async function fixture(f:(x:FixtureState)=>Promise<void>,grouped=false){
  assertIsolatedTestEnvironment();
- const x=example(),tenant=await rawDb.organization.create({data:{slug:"test-options-"+randomUUID(),name:"Synthetic options business",country:"AE"}});
+ const x=example(undefined,undefined,grouped?["DIN 931 HEX BOLT M16 metric coarse"]:[]),
+  tenant=await rawDb.organization.create({data:{slug:"test-options-"+randomUUID(),name:"Synthetic options business",country:"AE"}});
  await runWithTenant({organizationId:tenant.id,source:"test"},async()=>{
   const buyer=await db.contact.create({data:{organizationId:tenant.id,email:x.buyer.email,kind:"CUSTOMER"}});
   const convo=await db.conversation.create({data:{organizationId:tenant.id,contactId:buyer.id,channel:"EMAIL"}});
@@ -24,30 +31,51 @@ async function fixture(f:(x:{e:string;m:string;l:string;tenant:string;s:string;e
    direction:"INBOUND",fromAddress:x.buyer.email,bodyRetained:true,body:x.message.body,subject:x.message.subject,classification:"RFQ",processingStatus:"PROCESSED",
    bodyHash:createHash("sha256").update(x.message.body).digest("hex")}});
   // The current fixture is an independently parsed 3-column schedule.
-  const evidence=JSON.parse(x.lines[0].extractedJson);evidence.procurementEvidence.sourceDocumentId=m.id;
-  const key=JSON.parse(x.lines[0].sourceKey);key[0]=m.id;
-  const {id:fixtureId,...line}=x.lines[0];
-  const l=await db.enquiryItem.create({data:{...line,organizationId:tenant.id,enquiryId:e.id,sourceKey:JSON.stringify(key),
+  const lines=await Promise.all(x.lines.map(async ({id:fixtureId,...line})=>{
+   const evidence=JSON.parse(line.extractedJson);evidence.procurementEvidence.sourceDocumentId=m.id;
+   const key=JSON.parse(line.sourceKey);key[0]=m.id;
+   return db.enquiryItem.create({data:{...line,organizationId:tenant.id,enquiryId:e.id,sourceKey:JSON.stringify(key),
     extractedJson:JSON.stringify(evidence),inventoryStatus:"CLARIFY",inventoryCheckedAt:new Date(),quantityToSource:25,quantityFromStock:0}});
+  }));
+  const l=lines[0];
   const report=JSON.parse(x.enquiry.extractedJson);report.procurement.roles[0].sourceDocumentId=m.id;
   const enquiry=await db.enquiry.update({where:{id:e.id},data:{extractedJson:JSON.stringify(report)}});
-  await db.sourcingPolicy.create({data:{organizationId:tenant.id,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"COMPANY_ROUNDS",
-   outreachEnabled:true,escalationJson:JSON.stringify(policyFlags)}});
+  const policy=await db.sourcingPolicy.create({data:{organizationId:tenant.id,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"COMPANY_ROUNDS",
+   outreachEnabled:true,escalationJson:JSON.stringify({...policyFlags,maxContactsPerLine:grouped?1:2})}});
   await db.mailboxConnection.create({data:{organizationId:tenant.id,role:"PROCUREMENT",provider:"MICROSOFT365",address:procurement,status:"CONNECTED",
     configJson:JSON.stringify({sendingEnabled:true,grantedScopes:["Mail.Send"]})}});
-  const from="sales@argus-opt-supplier.test",website="https://argus-opt-supplier.test",page=website+"/contact";
-  const supplier=await db.supplier.create({data:{organizationId:tenant.id,name:"Synthetic options vendor",email:from,website,domain:"argus-opt-supplier.test",status:"ACTIVE",identityStatus:"VERIFIED"}});
-  const now=new Date();
-  const options=sourceBackedOptions({enquiry,message:{...m,_count:{attachments:0}},buyer,lines:[l],now,excluded:false}).get(l.id)!;
-  expect(options).toBeDefined();
-  const ev=await db.sourcingCandidateEvidence.create({data:{organizationId:tenant.id,enquiryId:e.id,enquiryItemId:l.id,supplierId:supplier.id,
-    supplierName:supplier.name,source:"OPTIONS_DISCOVERY",qualified:false,evidenceJson:JSON.stringify({
-    purpose:"OPTIONS_ONLY",version:1,sourceMessageId:m.id,sourceKey:options.sourceKey,sourceBodyHash:options.sourceBodyHash,policyVersion:1,
-    observedProductPage:true,sourceUrl:website+"/products/fasteners",observedProductAt:now.toISOString(),capabilityText:"Our current catalogue\nProduct: "+l.description,
-    contactProvenance:{hasPublicEmail:true,contactCheckStatus:"CHECKED",verificationStatus:"VERIFIED_PUBLIC_EMAIL",officialContactUrl:page,
-      verifiedEmail:from,pages:[{status:"PUBLIC_PAGE",sourceUrl:page,emails:[from],retrievedAt:now.toISOString()}]},
-   })}});
-  await f({e:e.id,m:m.id,l:l.id,tenant:tenant.id,s:supplier.id,ev:ev.id,from});
+  const now=new Date(),source={enquiry,message:{...m,_count:{attachments:0}},buyer,lines,now,excluded:false};
+  const briefs=sourceBackedOptions(source);
+  const vendor=async(domain:string,observed:Date)=>{
+   const from="sales@"+domain,website="https://"+domain,page=website+"/contact";
+   const supplier=await db.supplier.create({data:{organizationId:tenant.id,name:"Synthetic options vendor "+domain,email:from,
+    website,domain,status:"ACTIVE",identityStatus:"VERIFIED"}});
+   const evidence=await Promise.all(lines.map(line=>{
+    const brief=briefs.get(line.id)!;expect(brief).toBeDefined();
+    return db.sourcingCandidateEvidence.create({data:{organizationId:tenant.id,enquiryId:e.id,enquiryItemId:line.id,supplierId:supplier.id,
+     supplierName:supplier.name,source:"OPTIONS_DISCOVERY",qualified:false,evidenceJson:JSON.stringify({
+      purpose:"OPTIONS_ONLY",version:1,sourceMessageId:m.id,sourceKey:brief.sourceKey,sourceBodyHash:brief.sourceBodyHash,policyVersion:1,
+      observedProductPage:true,sourceUrl:website+"/products/fasteners",observedProductAt:observed.toISOString(),
+      capabilityText:"Our current catalogue\nProduct: "+line.description,
+      contactProvenance:{hasPublicEmail:true,contactCheckStatus:"CHECKED",verificationStatus:"VERIFIED_PUBLIC_EMAIL",officialContactUrl:page,
+        verifiedEmail:from,pages:[{status:"PUBLIC_PAGE",sourceUrl:page,emails:[from],retrievedAt:observed.toISOString()}]},
+     })}});
+   }));
+   return {supplier,from,website,domain,evidence};
+  };
+  const original=await vendor("argus-opt-supplier.test",now);
+  const packets=original.evidence.map((ev,i)=>prepareSourceOptions(briefs.get(lines[i].id)!,{
+   source,policy:policy as unknown as SourcingPolicyRecord,observation:readOptionsDiscoveryObservation(ev)!,
+   deniedRecipients:[],priorContacts:[],
+   supplier:{...original.supplier,email:original.from,website:original.website,domain:original.domain,bounced:false,contacts:[]},
+   stock:{organizationId:tenant.id,enquiryItemId:lines[i].id,inventoryStatus:"CLARIFY",quantityFromStock:0,
+    quantityToSource:25,matchedProductId:null,stockMatchStatus:null,checkedAt:now,stale:false},
+   mailbox:{organizationId:tenant.id,role:"PROCUREMENT",address:procurement,connected:true,sendEnabled:true}
+  }));
+  expect(packets.every(Boolean)).toBe(true);
+  const group=buildOptionsGroup(packets.flatMap(p=>p?[p]:[]))!;
+  await f({e:e.id,m:m.id,l:l.id,tenant:tenant.id,s:original.supplier.id,ev:original.evidence[0].id,from:original.from,
+   group,alternate:async t=>(await vendor("a-verified-alternate.test",t)).from});
  });
 }
 function enable(){
@@ -190,4 +218,55 @@ it("binds a genuine provider-dated recorded supplier CSV to its original bytes; 
   expect(JSON.parse(unresolved.extractedJson!)).toMatchObject({attachmentState:"UNRESOLVED",rows:[]});
   expect(getRecordedTransportMessages()).toHaveLength(1);expect(await db.supplierQuote.count()).toBe(0);expect(fetch).not.toHaveBeenCalled();
  });
+});
+
+it.each(["expiry","withdrawal","unknown","claimed","prior-attempt","provider-receipt","reconciled","no-current-alternate","still-current","paused"] as const)(
+ "grouped reservation replacement is limited to untouched and positively stale holds: %s",async control=>{
+ const fetch=enable();
+ await fixture(async x=>{
+  expect(x.group.members.map(m=>m.lineNo)).toEqual([1,2]);
+  const time=new Date(Date.now()+(control==="withdrawal"||control==="still-current"?1:49)*3600000);
+  const recordedAt=new Date(Date.now()+10);
+  const old=await db.outboundMessage.create({data:{organizationId:x.tenant,kind:OPTIONS_REHEARSAL_KIND,channel:"EMAIL",
+   operationKey:x.group.operationKey,recipient:x.from,subject:x.group.subject,body:x.group.text,relatedType:"Enquiry",relatedId:x.e,
+   metadataJson:JSON.stringify(groupMeta(x.group)),createdAt:recordedAt,maxAttempts:1,
+   ...(control==="unknown"?{status:"UNKNOWN",attempts:1,claimedAt:recordedAt}:{}),
+   ...(control==="claimed"?{claimedAt:recordedAt,claimToken:"existing-claim",leaseExpiresAt:time}:{}),
+   ...(control==="prior-attempt"?{attempts:1}:{}),
+   ...(control==="provider-receipt"?{providerMessageId:"recorded-old-receipt"}:{}),
+   ...(control==="reconciled"?{reconciledAt:recordedAt}:{})
+  }});
+  const alternate=control==="no-current-alternate"?null:await x.alternate(time);
+  if(control==="withdrawal")await db.supplier.update({where:{id:x.s},data:{doNotContact:true}});
+  if(control==="paused")await db.sourcingPolicy.update({where:{organizationId:x.tenant},data:{pausedAt:recordedAt}});
+  setSourcingClock(time);
+  const results=await Promise.all([runRecordedOptionsDispatch(x.e),runRecordedOptionsDispatch(x.e)]);
+  const untouched=await db.outboundMessage.findUniqueOrThrow({where:{id:old.id}});
+  if(control==="expiry"||control==="withdrawal"){
+   expect(untouched).toMatchObject({status:"CANCELLED",attempts:0,providerMessageId:null,claimToken:null,claimedAt:null});
+   expect(untouched.lastError).toContain("Retired before any attempt");
+   expect(results.reduce((total,x)=>total+x.captured,0)).toBe(1);
+   const messages=getRecordedTransportMessages();
+   expect(messages).toHaveLength(1);expect(messages[0]).toMatchObject({to:alternate,from:procurement,simulated:true});
+   expect(messages[0].text).toContain("Line 1: DIN 931 HEX BOLT M12 metric coarse");
+   expect(messages[0].text).toContain("Line 2: DIN 931 HEX BOLT M16 metric coarse");
+   const all=await db.outboundMessage.findMany({where:{relatedId:x.e},select:{status:true,recipient:true,attempts:true},orderBy:{createdAt:"asc"}});
+   expect(all).toEqual(expect.arrayContaining([{status:"CANCELLED",recipient:x.from,attempts:0},{status:"SENT",recipient:alternate,attempts:1}]));
+   expect(all).toHaveLength(2);
+   expect((await runRecordedOptionsDispatch(x.e)).captured).toBe(0);
+   expect(getRecordedTransportMessages()).toHaveLength(1);
+  } else if(control==="still-current"){
+   expect(untouched).toMatchObject({status:"SENT",attempts:1,recipient:x.from});
+   expect(results.reduce((total,r)=>total+r.captured,0)).toBe(1);
+   expect(getRecordedTransportMessages()).toHaveLength(1);
+   expect(getRecordedTransportMessages()[0].to).toBe(x.from);
+   expect(await db.outboundMessage.count({where:{relatedId:x.e}})).toBe(1);
+  } else {
+   expect(untouched).toEqual(old);
+   expect(results.every(result=>result.captured===0)).toBe(true);
+   expect(getRecordedTransportMessages()).toHaveLength(0);
+   expect(await db.outboundMessage.count({where:{relatedId:x.e}})).toBe(1);
+  }
+  expect(fetch).not.toHaveBeenCalled();
+ },true);
 });

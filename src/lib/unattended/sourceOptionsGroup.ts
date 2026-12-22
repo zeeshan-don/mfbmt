@@ -27,12 +27,27 @@ export function buildOptionsGroup(packets:readonly OptionPacket[]):GroupRequest|
 }
 // Reserve under the enquiry lock. Membership is immutable once a distinct
 // provider operation exists, even across restart, partial delivery or changes.
-export function planOptionReservations(packets:readonly OptionPacket[],prior:readonly OptionReservation[]){
+export function planOptionReservations(packets:readonly OptionPacket[],prior:readonly OptionReservation[],
+ retiredKeys:ReadonlySet<string>=new Set()){
+ // An obsolete operation frees capacity, not its existing idempotency key.
+ // If the same group is ever eligible again, consider other suppliers before
+ // consuming capacity with a group the outbound ledger cannot claim.
+ let remaining=packets;
+ for(;;){
+  const groups=planActiveReservations(remaining,prior);
+  const retiredMembers=new Set(groups.filter(g=>retiredKeys.has(g.operationKey)).flatMap(g=>g.members.map(m=>m.operationKey)));
+  if(!retiredMembers.size)return groups;
+  const next=remaining.filter(p=>!retiredMembers.has(p.operationKey));
+  if(next.length===remaining.length)return groups.filter(g=>!retiredKeys.has(g.operationKey));
+  remaining=next;
+ }
+}
+function planActiveReservations(packets:readonly OptionPacket[],prior:readonly OptionReservation[]){
  const groups:GroupRequest[]=[],pending=new Map<string,OptionPacket[]>(),occupied=new Map<string,{supplier?:string;to:string}[]>();
  const at=new Map(packets.map(p=>[p.operationKey,p]));
  for(const r of prior){
   const members=r.meta.members;
-  const keys=Array.isArray(members)&&members.length?members.map(m=>m.sourceLineKey):(r.meta.sourceLineKey?[r.meta.sourceLineKey]:[]);
+  const keys=Array.isArray(members)&&members.length?members.map(m=>m?.sourceLineKey):(r.meta.sourceLineKey?[r.meta.sourceLineKey]:[]);
   // An older/corrupt operation cannot safely be assigned to any line.
   if(!keys.length||keys.some(k=>!k))return [];
   for(const k of new Set(keys))occupied.set(k,[...(occupied.get(k)??[]),{supplier:r.meta.supplierId,to:r.recipient}]);

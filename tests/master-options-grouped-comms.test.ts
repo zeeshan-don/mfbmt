@@ -28,6 +28,10 @@ it("prepares one nonbinding, numbered enquiry per supplier; caps and frozen hist
  expect(planOptionReservations(p.slice(1),[left])).toEqual([]);
  expect(planOptionReservations(p.map(r=>({...r,to:"other@outreach.test",supplierId:"foreign"})),[left])).toEqual([]);
  expect(buildOptionsGroup([p[0],{...p[1],tenant:"other"}])).toBeNull();
+ const alternate=p.map((r,i)=>({...r,operationKey:"alternate"+i,to:"sales@other-vendor.test",supplierId:"S2"}));
+ // A retirement does not re-open its former key or consume the freed cap.
+ expect(planOptionReservations([...p,...alternate],[],new Set([g.operationKey]))).toEqual([buildOptionsGroup(alternate)]);
+ expect(planOptionReservations(alternate,[left])).toEqual([]);
 });
 const header="Line | Description | Quoted qty | Unit | Unit price | Currency | Available qty | MOQ | Lead time | Valid until | Deviations";
 it("matches seven declared option lines, keeps scarce, MOQ and alternative distinct; contact, quantities, currencies and historical text never become commercial authority",async()=>{

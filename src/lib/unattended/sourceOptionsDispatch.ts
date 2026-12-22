@@ -12,7 +12,9 @@ import { sendOutboundOnce } from "../outbound/messages";
 import { sourceBackedOptions } from "../workflow/sourceBackedOptions";
 import { sourcingNow } from "./clock";
 import { prepareSourceOptions, readOptionsDiscoveryObservation, type OptionPacket } from "./sourceOptionsHandoff";
-import { normalizeOutreachEmail } from "./outreachShortlist";
+import { hasOfficialOutreachContact, normalizeOutreachEmail } from "./outreachShortlist";
+import { exactOfficialObservation } from "./officialEvidenceFreshness";
+import { optionSellerCapability } from "./optionSourcingBasis";
 import { recordWithNoProvider } from "./transport";
 import { negotiationPermission, type SourcingPolicyRecord } from "./policy";
 import { optionFollowupText } from "./sourceOptionsFollowup";
@@ -110,16 +112,81 @@ async function currentPackets(c:Client,organizationId:string,enquiryId:string) {
  }
  return [...packets.values()].sort((a,b)=>a.lineId.localeCompare(b.lineId)||a.to.localeCompare(b.to));
 }
+const RETIRED_RESERVATION="Retired before any attempt: current supplier evidence did not support the reserved contact; an eligible alternate covered the same source line.";
+const neverClaimed={attempts:0,claimToken:null,claimedAt:null,leaseExpiresAt:null,nextAttemptAt:null,
+ providerMessageId:null,providerThreadId:null,sentAt:null,reconciledAt:null} as const;
+const neverClaimedFields={attempts:true,claimToken:true,claimedAt:true,leaseExpiresAt:true,nextAttemptAt:true,
+ providerMessageId:true,providerThreadId:true,sentAt:true,reconciledAt:true} as const;
+function cleanReservation(row:Record<keyof typeof neverClaimed,unknown>){
+ return Object.entries(neverClaimed).every(([key,value])=>row[key as keyof typeof neverClaimed]===value);
+}
+type ReservationScope={organizationId:string;relatedType:"Enquiry";relatedId:string;kind:typeof OPTIONS_REHEARSAL_KIND};
+type RetirementProof={recipient:string;supplierId:string;createdAt:Date;replacement:OptionPacket};
+/** Require positive evidence that the selected supplier is obsolete. Absence
+ * from a capped discovery shortlist, disabled policy or a transient load is
+ * not evidence of revocation. Check the exact reserved seller + member here. */
+async function reservedSupplierObsolete(tx:Client,scope:ReservationScope,proof:RetirementProof,now:Date){
+ const {organizationId,relatedId}=scope,{recipient,supplierId,createdAt,replacement}=proof;
+ const supplier=await tx.supplier.findFirst({where:{id:supplierId,organizationId},
+  select:{email:true,website:true,domain:true,identityStatus:true,status:true,doNotContact:true,bouncedAt:true,isDemo:true}});
+ if(!supplier)return false;
+ if(supplier.doNotContact||supplier.bouncedAt||supplier.isDemo||supplier.status!=="ACTIVE"||
+    supplier.identityStatus!=="VERIFIED"||(supplier.email!==null&&address(supplier.email)!==recipient))return true;
+ const rows=await tx.sourcingCandidateEvidence.findMany({where:{organizationId,enquiryId:relatedId,enquiryItemId:replacement.lineId,
+   supplierId,source:"OPTIONS_DISCOVERY",qualified:false},select:{id:true,organizationId:true,enquiryId:true,enquiryItemId:true,
+   supplierId:true,source:true,qualified:true,evidenceJson:true},take:251});
+ if(rows.length>250||createdAt>=now)return false;
+ let formerlySupported=false;
+ for(const row of rows){
+  const o=readOptionsDiscoveryObservation(row);
+  if(!o||o.policyVersion!==replacement.policyVersion||o.sourceBodyHash!==replacement.sourceBodyHash||
+     hashPacket([organizationId,o.sourceMessageId,o.sourceKey])!==replacement.sourceLineKey||
+     !optionSellerCapability(replacement.description,o.capabilityText)||
+     !hasOfficialOutreachContact({supplierWebsite:supplier.website,supplierDomain:supplier.domain,email:recipient,
+        capabilityUrl:o.sourceUrl,contact:o.contactProvenance}))continue;
+  const observation={...o,contact:o.contactProvenance,email:recipient};
+  if(exactOfficialObservation(observation,now))return false;
+  if(exactOfficialObservation(observation,createdAt))formerlySupported=true;
+ }
+ return formerlySupported;
+}
 async function reserve(enquiryId:string,organizationId:string) {
  return db.$transaction(async tx=>{
   await lockCommercialEnquiry(tx,enquiryId);
+  const scope:ReservationScope={organizationId,kind:OPTIONS_REHEARSAL_KIND,relatedType:"Enquiry",relatedId:enquiryId};
   const [packets,old]=await Promise.all([currentPackets(tx,organizationId,enquiryId),
-    tx.outboundMessage.findMany({where:{organizationId,kind:OPTIONS_REHEARSAL_KIND,relatedType:"Enquiry",relatedId:enquiryId},
-      select:{operationKey:true,recipient:true,metadataJson:true}})]);
-  const holds=old.map(row=>({...row,meta:parseJson<Meta>(row.metadataJson,{})}));
-  const groups=planOptionReservations(packets,holds);
+    tx.outboundMessage.findMany({where:scope,orderBy:[{createdAt:"asc"},{id:"asc"}],
+      select:{id:true,createdAt:true,status:true,lastError:true,operationKey:true,recipient:true,metadataJson:true,...neverClaimedFields}})]);
+  const holds=old.map(row=>{
+   const parsed=parseJson<Meta|null>(row.metadataJson,null);
+   return {...row,meta:parsed&&typeof parsed==="object"&&!Array.isArray(parsed)?parsed:{}};
+  });
+  const existing=new Set(holds.map(r=>r.operationKey));
+  const retired=new Set(holds.filter(r=>r.status==="CANCELLED"&&r.lastError===RETIRED_RESERVATION&&cleanReservation(r)).map(r=>r.operationKey));
+  const now=sourcingNow();
+  for(const r of holds){
+   const members=r.meta.members,supplierId=r.meta.supplierId;
+   if(r.status!=="PENDING"||r.lastError!==null||!cleanReservation(r)||r.meta.mode!=="OPTIONS_ONLY"||!supplierId||
+      !address(r.recipient)||!Array.isArray(members)||!members.length||members.length>50||
+      members.some(m=>!m?.lineId||!m.sourceLineKey||!m.operationKey)||
+      !packets.some(p=>p.supplierId!==supplierId&&p.to!==r.recipient&&members.some(m=>m.lineId===p.lineId&&m.sourceLineKey===p.sourceLineKey)))continue;
+   const possible=planOptionReservations(packets,holds.filter(h=>h.id!==r.id&&!retired.has(h.operationKey)),new Set([...retired,r.operationKey]));
+   const alternatives=possible.filter(g=>!existing.has(g.operationKey)&&g.supplierId!==supplierId&&g.to!==r.recipient)
+      .flatMap(g=>g.members).filter(p=>members.some(m=>m.lineId===p.lineId&&m.sourceLineKey===p.sourceLineKey));
+   for(const replacement of alternatives){
+    if(!await reservedSupplierObsolete(tx,scope,{recipient:r.recipient,supplierId,createdAt:r.createdAt,replacement},now))continue;
+    // The generic claim is also a conditional UPDATE. If it wins first,
+    // retire nothing; never free a spent or possibly spent contact slot.
+    const update=await tx.outboundMessage.updateMany({where:{...scope,id:r.id,operationKey:r.operationKey,recipient:r.recipient,
+      metadataJson:r.metadataJson,status:"PENDING",lastError:null,...neverClaimed},
+      data:{status:"CANCELLED",lastError:RETIRED_RESERVATION}});
+    if(update.count===1)retired.add(r.operationKey);
+    break;
+   }
+  }
+  const groups=planOptionReservations(packets,holds.filter(r=>!retired.has(r.operationKey)),retired);
   for(const group of groups){
-   if(holds.some(r=>r.operationKey===group.operationKey))continue;
+   if(existing.has(group.operationKey))continue;
    await tx.outboundMessage.create({data:{organizationId,operationKey:group.operationKey,kind:OPTIONS_REHEARSAL_KIND,channel:"EMAIL",recipient:group.to,
     subject:group.subject,body:group.text,relatedType:"Enquiry",relatedId:enquiryId,metadataJson:stringifyJson(groupMeta(group)),maxAttempts:1}});
   }
