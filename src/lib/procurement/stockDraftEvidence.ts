@@ -51,7 +51,7 @@ export async function prepareStockQuotation(tx:Tx,org:string,enquiryId:string,sr
 export async function stockQuoteBlock(c:Tx,org:string,enquiryId:string,quoteId:string){
  const hold="The stock valuation, available quantity, commercial terms or recipient changed. Prepare a current quotation before sending.";
  const marker=await c.appSetting.findFirst({where:{organizationId:org,key:sourceKey(quoteId)}});
- if(!marker){return await c.customerQuotationItem.count({where:{organizationId:org,quotationId:quoteId,stockUnitCost:{not:null}}})?hold:null;}
+ if(!marker){return await c.customerQuotationItem.count({where:{organizationId:org,quotationId:quoteId,stockUnitCost:{not:null}}})?hold:await(await import("./partnerQuote")).partnerQuoteBlock(c,org,enquiryId,quoteId);}
  const a=parseJson<Anchor|null>(marker.value,null),p=await currentPolicy(c,org);
  if(!a||a.org!==org||a.enquiryId!==enquiryId||a.quoteId!==quoteId||!p||p.hash!==a.termsHash||p.box.id!==a.salesBoxId)return hold;
  const q=await c.customerQuotation.findFirst({where:{id:quoteId,organizationId:org,enquiryId},select:{currency:true,customerEmail:true,validityDate:true,subtotal:true,taxAmount:true,total:true,internalCostTotal:true,internalCostComplete:true,items:true,enquiry:{select:{customerEmail:true}}}});
@@ -64,7 +64,7 @@ export async function stockQuoteBlock(c:Tx,org:string,enquiryId:string,quoteId:s
  return null;
 }
 export async function invalidateChangedStockDraft(org:string,enquiryId:string,quoteId:string,approvalId:string){
- const tracked=await db.appSetting.findFirst({where:{organizationId:org,key:sourceKey(quoteId)},select:{key:true}});if(!tracked)return null;
+ const tracked=await db.appSetting.findFirst({where:{organizationId:org,key:sourceKey(quoteId)},select:{key:true}});if(!tracked)return (await import("./partnerQuote")).invalidatePartnerQuote(org,enquiryId,quoteId,approvalId);
  return db.$transaction(async tx=>{
   await (await import("../commercial/enquiryLock")).lockCommercialEnquiry(tx,enquiryId);
   const q=await tx.customerQuotation.findFirst({where:{id:quoteId,organizationId:org,enquiryId,sentAt:null,status:{in:["AWAITING_APPROVAL","APPROVED"]}},select:{id:true}});if(!q)return null;

@@ -7,6 +7,7 @@ import {requireTenantId} from "../tenant";
 import {parseInboundBody} from "../email/inboundBody";
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
 import {enqueueJob} from "../workflow/jobs";
+import {draftPartnerQuote,partnerQuoteBlock} from "./partnerQuote";
 import {verifiedPartnerOffer} from "./signedOfferAuthority";
 import {splitFirmEnvelope} from "./firmEvidenceWire";
 import {aiBudgetStatus} from "../limits";
@@ -30,7 +31,9 @@ const read=tool("read_supplier_reply","Read the current authorized supplier repl
 const write=tool("record_supplier_offers","Record separately stated current offers, binding exact description, quantity, unit, currency and unit price to the original source line. Unknown terms remain unknown.",{sourceVersion:{type:"string"},rows:{type:"array",items:{type:"object",properties:fields,required:Object.keys(fields),additionalProperties:false}}});
 const negotiate=tool("plan_and_queue_negotiation","Ask the same supplier nonbindingly for its best price, lead time and offer terms, only for exact current proposals, within tenant policy. Never reveal competitors or promise an order.",{offerIds:{type:"array",items:{type:"string"}},request:{type:"string",enum:["BEST_PRICE_AND_LEAD_TIME"]}});
 const calculate=tool("calculate_commercial_plan","Compute the existing allocator's candidate from current verified records. Do not release, quote, purchase or supply totals yourself.",{offerIds:{type:"array",items:{type:"string"}}});
-type Receipt={sourceVersion:string;phase:"OFFERS_RECORDED"|"FINISHED";recordIds:string[];unansweredLineIds:string[];negotiationId?:string};
+const prepare=tool("prepare_customer_quotation","Prepare an exact verified supplier-funded customer quote for owner approval. This does not send it or authorize a purchase.",{planId:{type:"string"},inputHash:{type:"string"}});
+const draftArgs=z.object({planId:z.string().min(1).max(180),inputHash:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
+type Receipt={plan?:{id:string;hash:string};pendingQuote?:string;boundQuote?:string;approvalId?:string;sourceVersion:string;phase:"OFFERS_RECORDED"|"FINISHED";recordIds:string[];unansweredLineIds:string[];negotiationId?:string};
 const calcArgs=z.object({offerIds:z.array(z.string().min(1).max(180)).min(1).max(20)}).strict();
 const nArgs=z.object({offerIds:z.array(z.string().max(180)).min(1).max(20),request:z.literal("BEST_PRICE_AND_LEAD_TIME")}).strict();
 const shape=z.object({sourceVersion:z.string().regex(/^[a-f0-9]{64}$/),rows:z.array(z.object({lineId:z.string().max(200),description:z.string().min(2).max(600),quantityText:z.string().min(1).max(30),unitText:z.string().min(1).max(20),priceText:z.string().min(1).max(24),currency:z.string().regex(/^[A-Z]{3}$/),sourceLine:z.number().int().positive().max(10000)}).strict()).min(1).max(20)}).strict();
@@ -93,16 +96,29 @@ async function authorized(tx:Tx,org:string,j:Job){
  return {event,d,thread,supplier,lines,allowCommercialData:p.allowCommercialData===true};
 }
 const esc=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+async function finishBinding(org:string,j:Job,id:string,receiptKey:string){
+ const allowed=await db.$transaction(async tx=>{const scope=await authorized(tx,org,j);if(!scope?.allowCommercialData)return false;
+  const r=parseJson<Receipt|null>((await tx.appSetting.findFirst({where:{organizationId:org,key:receiptKey}}))?.value??null,null);
+  return r?.sourceVersion===scope.d.sourceVersion&&r.pendingQuote===id&&!(await partnerQuoteBlock(tx,org,j.enquiryId,id));},{timeout:25000});
+ if(!allowed)return null;const b=await (await import("../commercial/sendFlow")).bindQuotationApproval(id);if(!b.ok||!b.approvalId)return null;
+ return db.$transaction(async tx=>{const scoped=await authorized(tx,org,j);if(!scoped?.allowCommercialData)return null;const row=await tx.appSetting.findFirst({where:{organizationId:org,key:receiptKey}});
+  const s=parseJson<Receipt|null>(row?.value??null,null);if(!s||s.sourceVersion!==scoped.d.sourceVersion||s.pendingQuote!==id)return null;
+  const a=await tx.approval.findFirst({where:{organizationId:org,enquiryId:j.enquiryId,id:b.approvalId,entityId:id,type:"CUSTOMER_QUOTATION",status:"PENDING",invalidatedAt:null,contentHash:{not:null},boundMailboxRole:"SALES"}});
+  if(!a||await partnerQuoteBlock(tx,org,j.enquiryId,id))return null;delete s.pendingQuote;s.boundQuote=id;s.approvalId=a.id;
+  await tx.appSetting.update({where:{organizationId_key:{organizationId:org,key:receiptKey}},data:{value:JSON.stringify(s)}});return a.id;},{timeout:25000});
+}
 export async function runResponsesReply(j:Job){
  const org=await requireTenantId(),cfg=configuredWire();if(!cfg)return {ok:false,message:"Supplier model project configuration missing."};
  let history:Record<string,unknown>[]=[{role:"user",content:"A verified Procurement mailbox event is ready. Read only the current supplier reply. Record proposed values with exact evidence. Never imply commercial authority."}],seen=false,returningSaved=false,negotiated=false,allowCommercialData=false;
- let document:VerifiedOfferDocument|null=null;
+ let document:VerifiedOfferDocument|null=null,planAvailable=false;
  const budgetKey="procurement.reply.budget:"+j.eventId,receiptKey="procurement.reply.result:"+j.eventId;
  for(let n=0;n<5;n++){
+  let repairQuote:string|null=null;
   const pre=await db.$transaction(async tx=>{const scope=await authorized(tx,org,j);if(!scope)return "SCOPE";allowCommercialData=scope.allowCommercialData;
    const saved=parseJson<Receipt|null>((await tx.appSetting.findFirst({where:{organizationId:org,key:receiptKey}}))?.value??null,null);
    if(saved?.sourceVersion===scope.d.sourceVersion){
-    if(saved.phase==="FINISHED")return "RECORDED";
+    if(saved.pendingQuote){repairQuote=saved.pendingQuote;return "BIND_PENDING";}
+    if(saved.phase==="FINISHED")return "RECORDED";planAvailable=!!saved.plan&&!saved.boundQuote;
     if(!returningSaved&&Array.isArray(saved.recordIds)&&saved.recordIds.length){
      returningSaved=true;negotiated=Boolean(saved.negotiationId);
      history=[{role:"user",content:"Resume this supplier event after the verified offers were recorded. Current server receipt (identifiers only): "+JSON.stringify({recordIds:saved.recordIds,unansweredLineIds:saved.unansweredLineIds??[],negotiationAlreadySent:negotiated})}];
@@ -111,11 +127,12 @@ export async function runResponsesReply(j:Job){
    const row=await tx.appSetting.findFirst({where:{key:budgetKey}});const count=Number(row?.value??0);if(!Number.isInteger(count)||count>=12)return "LIMIT";
    await tx.appSetting.upsert({where:{organizationId_key:{organizationId:org,key:budgetKey}},create:{organizationId:org,key:budgetKey,value:String(count+1)},update:{value:String(count+1)}});return "READY";
   });
+  if(pre==="BIND_PENDING"&&repairQuote){if(!await finishBinding(org,j,repairQuote,receiptKey))return {ok:false,message:"A saved customer draft still requires a current exact approval binding."};continue;}
   if(pre!=="READY")return {ok:pre==="RECORDED",message:"Supplier reply checkpoint: "+pre};
   if(!(await aiBudgetStatus()).allowed)return {ok:false,message:"Supplier interpretation budget unavailable."};
   if(!document){const scoped=await db.$transaction(tx=>authorized(tx,org,j));if(scoped?.d.doc){document=await verifiedOfferDocument(org,scoped.d.replyId,scoped.d.doc,scoped.lines);if(!document)return {ok:false,message:"Stored supplier document could not be verified; no terms inferred."};}}
   const offeredWrite=seen&&!returningSaved;
-  let reply:Awaited<ReturnType<typeof responsesTurn>>;try{reply=await responsesTurn(cfg,history,[read,...(offeredWrite?[write]:[]),...(returningSaved&&!negotiated?[negotiate]:[]),...(returningSaved&&allowCommercialData?[calculate]:[])])}catch(x){const failure=x instanceof AgentWireError&&x.retryable?{kind:"TEMPORARY" as const,retry:true,message:"Supplier interpretation provider temporarily unavailable before any new business effect."}: {kind:"CONFIGURATION" as const,retry:false,message:"Supplier interpretation provider rejected or returned an invalid response."};return {ok:false,message:failure.message,failure}}
+  let reply:Awaited<ReturnType<typeof responsesTurn>>;try{reply=await responsesTurn(cfg,history,[read,...(offeredWrite?[write]:[]),...(returningSaved&&!negotiated?[negotiate]:[]),...(returningSaved&&allowCommercialData?[calculate]:[]),...(returningSaved&&allowCommercialData&&planAvailable?[prepare]:[])])}catch(x){const failure=x instanceof AgentWireError&&x.retryable?{kind:"TEMPORARY" as const,retry:true,message:"Supplier interpretation provider temporarily unavailable before any new business effect."}: {kind:"CONFIGURATION" as const,retry:false,message:"Supplier interpretation provider rejected or returned an invalid response."};return {ok:false,message:failure.message,failure}}
   let negotiation:{id:string;sent:boolean}|null=null;
   if(!reply.issue&&returningSaved&&!negotiated&&reply.calls.length===1&&reply.calls[0].name==="plan_and_queue_negotiation"){
    let args:unknown;try{args=JSON.parse(reply.calls[0].arguments)}catch{}
@@ -188,10 +205,17 @@ export async function runResponsesReply(j:Job){
        if(current?.status==="RELEASED"){code="EXISTING_RELEASE_REQUIRES_VERSION_CHECK";}
        else {const plan=await computeAllocationCandidate(j.enquiryId,{client:tx});
         const coverage=plan.summary.coverage;ok=coverage.complete===true&&plan.summary.standardTotal!==null;
+        if(ok){planAvailable=true;await tx.appSetting.update({where:{organizationId_key:{organizationId:org,key:receiptKey}},data:{value:JSON.stringify({...receipt,plan:{id:plan.plan.id,hash:plan.summary.inputHash}})}});}
         code=ok?"COST_CANDIDATE_REQUIRES_RELEASE":"COMMERCIAL_INPUTS_INCOMPLETE";records.push(plan.plan.id);
         data={version:plan.plan.version,inputHash:plan.summary.inputHash,currency:plan.summary.currency,standardTotal:ok?plan.summary.standardTotal:null,unresolvedLines:coverage.unresolvedLines,uncovered:coverage.uncovered,unprocessedLines:coverage.unprocessedLines,nextAction:ok?"VERIFY_ALLOCATION_AND_PRICING_BEFORE_DRAFT":"OBTAIN_MISSING_VERIFIED_TERMS"};
        }
       }
+     }
+    }
+    if(c.name==="prepare_customer_quotation"&&returningSaved&&scope.allowCommercialData&&planAvailable){
+     const pick=draftArgs.safeParse(args);const receipt=parseJson<Receipt|null>((await tx.appSetting.findFirst({where:{organizationId:org,key:receiptKey}}))?.value??null,null);code="CURRENT_ALLOCATION_AND_TERMS_REQUIRED";
+     if(pick.success&&receipt?.plan?.id===pick.data.planId&&receipt.plan.hash===pick.data.inputHash&&receipt.sourceVersion===d.sourceVersion){
+      const id=await draftPartnerQuote(tx,org,j.enquiryId,j.eventId,receipt.plan.id,receipt.plan.hash);if(id){records.push(id);ok=true;code="DRAFT_REQUIRES_EXACT_BINDING";await tx.appSetting.update({where:{organizationId_key:{organizationId:org,key:receiptKey}},data:{value:JSON.stringify({...receipt,pendingQuote:id})}});}
      }
     }
     if(c.name==="plan_and_queue_negotiation"&&returningSaved&&!negotiated){
@@ -202,7 +226,8 @@ export async function runResponsesReply(j:Job){
     list.push({type:"function_call_output",call_id:c.call_id,output:JSON.stringify({ok,code,data,recordIds:records,evidenceRefs:[d.replyId]})});
    }
    return list;
-  });
+  },{timeout:30000});
+  for(const out of outputs){const o=parseJson<{code?:string;recordIds?:string[]}|null>(String(out.output),null);if(o?.code!=="DRAFT_REQUIRES_EXACT_BINDING"||!o.recordIds?.[0])continue;const id=o.recordIds[0],a=await finishBinding(org,j,id,receiptKey);out.output=JSON.stringify({ok:!!a,code:a?"CUSTOMER_DRAFT_BOUND_FOR_OWNER":"CUSTOMER_BINDING_INCOMPLETE",data:{status:a?"AWAITING_APPROVAL":"DRAFT_NOT_BOUND"},recordIds:a?[id,a]:[id]});if(a)planAvailable=false;}
   if(!outputs.length){
    if(reply.issue||!returningSaved)return {ok:false,message:"Supplier event ended without a verified action: "+(reply.issue??"NO_TOOL")};
    const finished=await db.$transaction(async tx=>{const scope=await authorized(tx,org,j);if(!scope)return false;

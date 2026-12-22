@@ -89,9 +89,10 @@ export async function createQuotationDraft(input: {
   deliveryAddress?: string | null;
   /** Unattended final approvals must not turn unfinished sourcing into owner work. */
   requireCompleteCommercialPricing?: boolean;
+  partnerDraft?:{tx:Prisma.TransactionClient;customerName:string;validUntil:Date;extraDays:number};
   stockDraft?:{tx:Prisma.TransactionClient;prices:ReadonlyMap<string,{productId:string;unitCost:string;unitSellingPrice:string;quantity:number;expires:string}>;readyInDays:number;validUntil:Date;customerName:string;subtotal:string;tax:string;total:string;cost:string};
 }): Promise<{ ok: true; quotationId: string; unpriced: string[]; complianceWarnings: string[] } | { ok: false; error: string }> {
-  const client=input.stockDraft?.tx??db;
+  const client=input.stockDraft?.tx??input.partnerDraft?.tx??db;
   const enquiry = await client.enquiry.findUnique({
     where: { id: input.enquiryId },
     include: {
@@ -244,7 +245,7 @@ export async function createQuotationDraft(input: {
       procureUnitCost,
       costIncomplete: unitCost == null,
       supplierOfferId: offer?.id ?? null,
-      leadTimeDays: verifiedStock?input.stockDraft!.readyInDays:offer?.leadTimeDays ?? null,
+      leadTimeDays: verifiedStock?input.stockDraft!.readyInDays:offer?.leadTimeDays==null?null:offer.leadTimeDays+(input.partnerDraft?.extraDays??0),
       // A supplier's named delivery place is not an Incoterm. Keep it separate.
       deliveryTerms: null,
       deliveryLocation: offer?.deliveryLocation ?? null,
@@ -263,7 +264,7 @@ export async function createQuotationDraft(input: {
     });
     if (block) return { ok: false, error: block };
   }
-  const defaultExpiry = input.stockDraft?input.stockDraft.validUntil.getTime():(input.requireCompleteCommercialPricing ? pricingTime.getTime() : Date.now()) + (org?.quotationValidityDays ?? 14) * 86400000;
+  const defaultExpiry = input.partnerDraft?input.partnerDraft.validUntil.getTime():input.stockDraft?input.stockDraft.validUntil.getTime():(input.requireCompleteCommercialPricing ? pricingTime.getTime() : Date.now()) + (org?.quotationValidityDays ?? 14) * 86400000;
   // A customer's commercial promise cannot outlive the earliest current purchased line.
   const validityDate = new Date(lineDrafts.reduce((end, line) => input.requireCompleteCommercialPricing && (line.procureQuantity > 0||Boolean(input.stockDraft)) && line.validityDate ?
     Math.min(end, line.validityDate.getTime()) : end, defaultExpiry));
@@ -302,9 +303,9 @@ export async function createQuotationDraft(input: {
     data: {
       enquiryId: enquiry.id,
       customerId: customer?.id ?? null,
-      quoteNumber: await nextQuoteNumber(org?.quotationPrefix || "QT",input.stockDraft?.tx),
+      quoteNumber: await nextQuoteNumber(org?.quotationPrefix || "QT",input.stockDraft?.tx??input.partnerDraft?.tx),
       version,
-      customerName: input.stockDraft?.customerName??enquiry.customerName ?? "Customer",
+      customerName: input.partnerDraft?.customerName??input.stockDraft?.customerName??enquiry.customerName ?? "Customer",
       customerPhone: enquiry.customerPhone,
       customerEmail: enquiry.customerEmail,
       currency,
@@ -328,7 +329,7 @@ export async function createQuotationDraft(input: {
     },
   });
 
-  if(input.stockDraft){await client.auditLog.create({data:{organizationId:enquiry.organizationId,actorLabel:input.actorLabel,action:"quotation.inventory_draft_created",entityType:"CustomerQuotation",entityId:quotation.id,metaJson:stringifyJson({version,total,currency})}});return {ok:true,quotationId:quotation.id,unpriced,complianceWarnings};}
+  if(input.partnerDraft||input.stockDraft){await client.auditLog.create({data:{organizationId:enquiry.organizationId,actorLabel:input.actorLabel,action:input.partnerDraft?"quotation.partner_offer_draft_created":"quotation.inventory_draft_created",entityType:"CustomerQuotation",entityId:quotation.id,metaJson:stringifyJson({version,total,currency})}});return {ok:true,quotationId:quotation.id,unpriced,complianceWarnings};}
   await db.approval.create({
     data: {
       type: "CUSTOMER_QUOTATION",
