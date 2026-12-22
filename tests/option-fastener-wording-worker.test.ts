@@ -59,6 +59,15 @@ it("keeps supply evidence on the product record, including unstructured and metr
 
 const bundleRequest="MS NUT&BOLT 20X70";
 const bundleEquivalent="We supply mild-steel bolt designation 20 × 70, supplied with matching mild steel nut.";
+it("retains qualified sales claims and does not truncate a contrary specification",()=>{
+ const statement="We supply SS BOLT 16X70 and MS NUT&BOLT 12X50 industrial fasteners for sale. Email sales@local-fixture.test";
+ expect(optionSellerCapability("MS NUT&BOLT 12X50",statement)).toBe(true);
+ expect(optionSellerCapability("SS BOLT 16X70",statement)).toBe(true);
+ expect(optionSellerCapability("MS NUT&BOLT 12X50",statement.replace("industrial fasteners for sale","but not for sale"))).toBe(false);
+ expect(optionSellerCapability("MS NUT&BOLT 12X50",statement.replace("Email sales@local-fixture.test","length 55 mm"))).toBe(false);
+ expect(optionSellerCapability("MS NUT&BOLT 12X50",statement.replace("and MS NUT&BOLT 12X50","and bolts compatible with MS NUT&BOLT 12X50"))).toBe(false);
+ expect(optionSellerCapability(request,"We supply "+request+"; length 75 mm")).toBe(false);
+});
 const bundleMissing=bundleEquivalent.replace("matching mild steel nut","matching nut");
 
 it("does not lend an old catalogue header to a new section",()=>{

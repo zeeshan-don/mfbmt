@@ -1,7 +1,7 @@
 import { isStockStale } from "../inventory/matching";
 import { normalizeOutreachEmail } from "./outreachShortlist";
 import { compareExplicitOptionWording } from "./optionFastenerWording";
-import { compareExplicitOptionBundleWording } from "./optionFastenerBundleWording";
+import { compareExplicitOptionBundleWording, boundedDirectSalesStatement } from "./optionFastenerBundleWording";
 
 export type OptionsStock = { inventoryStatus:string; quantityFromStock:number; quantityToSource:number|null;
   matchedProductId:string|null; stockMatchStatus:string|null; checkedAt:Date|null; stale:boolean };
@@ -45,8 +45,8 @@ function scopedOptionSellerMatch(description:string, listing:string):boolean {
   if(owns.test(row)){catalogue=true;fenced=false;continue;}
   if(direct.test(row)&&!fenced){
    // A sentence about the seller does not attribute a second sentence to it.
-   const clause=row.split(/[;!?]|\.(?=\s|$)/,1)[0].trim();
-   if(match(clause))return true; catalogue=false;continue;
+   const clause=boundedDirectSalesStatement(row);
+   if(clause&&match(clause))return true; catalogue=false;continue;
   }
   if(!catalogue)continue;
   const cells=row.split(/\s+\|\s+/);

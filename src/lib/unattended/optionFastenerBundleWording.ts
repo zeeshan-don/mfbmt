@@ -29,6 +29,14 @@ function parse(row:string):Mark|null {
  return b?mark(b,true):null;
 }
 
+/** Accept a second sentence only when it is contact or catalogue metadata.
+ * Never drop contrary product specifications by truncating at punctuation. */
+export function boundedDirectSalesStatement(s:string):string|null {
+ const [statement,...tail]=s.split(/[;!?]|\.(?=\s|$)/).map(v=>v.trim()).filter(Boolean);
+ const metadata=/^(?:(?:manufacturer part number|part number|sku)\s*[:#]?\s+[a-z0-9][a-z0-9_-]{1,50}|e-?mail\s*:?\s+[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})$/i;
+ return statement&&tail.every(v=>metadata.test(v))?statement:null;
+}
+
 export function compareExplicitOptionBundleWording(description:string,listing:string):boolean|null {
  if(description.length>240||/[\r\n]/.test(description))return null;
  const buyer=parse(tidy(description));
@@ -42,7 +50,10 @@ export function compareExplicitOptionBundleWording(description:string,listing:st
   if(ownedCatalogue.test(row)){catalogue=true;fenced=false;continue;}
   if(!direct&&!catalogue){if(row)fenced=true;continue;}
   if(direct&&fenced)continue;
-  if(direct){catalogue=false;row=row.replace(sale,"");}
+  if(direct){
+   catalogue=false;const claim=boundedDirectSalesStatement(row);if(!claim){fenced=true;continue;}
+   row=claim.replace(sale,"").replace(/(?: industrial fasteners)? for sale$/i,"");
+  }
   row=row.replace(/^(?:product|description)\s*:\s*/,"");
   const cells=row.split(/\s+\|\s+/);
   if(cells.length>1){
@@ -51,6 +62,18 @@ export function compareExplicitOptionBundleWording(description:string,listing:st
    row=cells[1];
   }
   const seller=parse(row);
+  // A single affirmative sales statement may enumerate multiple complete products.
+  // Match only a complete standalone bundle phrase, never join component descriptions.
+  if(direct&&!seller&&!/\b(?:except|excluding|without|not|instead|only)\b/i.test(row)){
+   const marks=[...row.matchAll(/\s+and\s+/g)];
+   if(marks.length>0&&marks.length<=6){
+    const starts=[0,...marks.map(m=>m.index!+m[0].length)],ends=[...marks.map(m=>m.index!),row.length];
+    for(const a of starts)for(const z of ends)if(z>a){
+     const item=parse(row.slice(a,z));
+     if(item&&item.kind===buyer.kind&&item.diameter===buyer.diameter&&item.length===buyer.length)return true;
+    }
+   }
+  }
   // Only contiguous catalogue records inherit their own section header.
   // An unlabelled heading, prose or blank closes the section, even if an older
   // seller statement was valid. A separate direct statement stands on its own.
