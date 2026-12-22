@@ -2061,7 +2061,7 @@ model CustomerAcceptanceReview {
   extractionJson    String            @default("{}")
   comparisonJson    String            @default("{}")
   customerPoNumber  String?
-  status            String            @default("PENDING") // PENDING | CONVERTED | REJECTED | DISMISSED
+  status            String            @default("PENDING") // PENDING | WAITING_FOR_COMPLETE_BUYER_ACCEPTANCE | CONVERTED | REJECTED | DISMISSED
   receivedAt        DateTime          @default(now())
   reviewedById      String?
   reviewedAt        DateTime?

@@ -277,6 +277,8 @@ export type RecordAcceptanceResult =
  * Stores one acceptance review. Idempotent on the provider message id so a
  * mailbox replay cannot create a second review or a second order.
  */
+export const awaitingCompleteBuyerAcceptance = "WAITING_FOR_COMPLETE_BUYER_ACCEPTANCE";
+
 export async function recordCustomerAcceptanceReview(input: {
   quotationId: string;
   extraction: AcceptanceExtraction;
@@ -291,6 +293,7 @@ export async function recordCustomerAcceptanceReview(input: {
   receivedAt?: Date;
   reviewId?: string | null;
   confirmationReceipt?: NativeOrderConfirmationProof;
+  authoredBuyerScopeReceipt?: NativeOrderConfirmationProof;
 }): Promise<RecordAcceptanceResult> {
   const quotation = await db.customerQuotation.findUnique({
     where: { id: input.quotationId },
@@ -361,6 +364,16 @@ export async function recordCustomerAcceptanceReview(input: {
     }
   }
 
+  // A fully read native PO with only changed or omitted quantities is a
+  // genuine buyer response, but not acceptance of this issued quote.
+  const scopeReceipt = input.authoredBuyerScopeReceipt;
+  const waitingForCompleteScope = Boolean(isPurchaseOrder && scopeReceipt &&
+    scopeReceipt.quotationId===quotation.id && scopeReceipt.quotationVersion===quotation.version &&
+    scopeReceipt.externalMessageId===input.externalMessageId &&
+    comparison.blocking.length + comparison.warnings.length > 0 &&
+    comparison.blocking.every(entry=>entry.code==="QUANTITY") &&
+    comparison.warnings.every(entry=>entry.code==="MISSING_LINE"));
+  const status=waitingForCompleteScope ? awaitingCompleteBuyerAcceptance : "PENDING";
   const extractionJson = stringifyJson({
     status: input.extraction.status,
     error: input.extraction.status === "OK" ? null : input.extraction.error,
@@ -373,6 +386,7 @@ export async function recordCustomerAcceptanceReview(input: {
     quotationVersion: quotation.version,
     quotationCurrency: quotation.currency,
     isPurchaseOrder,
+    ...(waitingForCompleteScope ? {buyerScopeDisposition:"INCOMPLETE_QUOTATION_ACCEPTANCE", authoredBuyerScopeReceipt:scopeReceipt} : {}),
     ...(!comparison.blocking.length && !comparison.warnings.length && input.confirmationReceipt ? {confirmationReceipt:input.confirmationReceipt} : {}),
     blocking: comparison.blocking,
     warnings: comparison.warnings,
@@ -393,6 +407,7 @@ export async function recordCustomerAcceptanceReview(input: {
     await db.customerAcceptanceReview.updateMany({
       where: { id: reviewId, status: "PENDING" },
       data: {
+        status,
         extractionJson,
         comparisonJson,
         attachmentsJson,
@@ -415,6 +430,7 @@ export async function recordCustomerAcceptanceReview(input: {
           bodySummary: input.bodySummary?.slice(0, 6000) ?? null,
           bodyTablesJson: input.bodyTables?.length ? stringifyJson(input.bodyTables) : null,
           attachmentsJson,
+          status,
           extractionJson,
           comparisonJson,
           customerPoNumber: purchaseOrderData?.po_number ?? null,
@@ -456,12 +472,13 @@ export async function recordCustomerAcceptanceReview(input: {
       isPurchaseOrder,
       blocking: comparison.blocking.length,
       warnings: comparison.warnings.length,
+      status,
     },
   });
 
   // Enqueue sourcing so the unattended worker processes the acceptance review
   // through the normal scheduled path. Best-effort: a duplicate key is ignored.
-  if (quotation.enquiryId) {
+  if (!waitingForCompleteScope && quotation.enquiryId) {
     const { enqueueJob } = await import("../workflow/jobs");
     const { JOB_TYPES } = await import("../constants");
     await enqueueJob({
@@ -472,7 +489,10 @@ export async function recordCustomerAcceptanceReview(input: {
     }).catch(() => undefined);
   }
 
-  if (isPurchaseOrder) {
+  if (waitingForCompleteScope) {
+    // Keep the original receipt visible in Orders without an owner alert,
+    // line review, outbound clarification or automatic approval.
+  } else if (isPurchaseOrder) {
     const partial = comparison.warnings.some(entry => entry.code === "MISSING_LINE");
     const differences = comparison.blocking.length + comparison.warnings.length;
     await notifyOwner({
@@ -772,7 +792,7 @@ export async function ingestCustomerAcceptanceReply(input: {
   const exactParent = Boolean(input.inReplyTo && quotation.providerMessageId &&
     input.inReplyTo.trim().toLowerCase() === quotation.providerMessageId.trim().toLowerCase());
   const exactThread = Boolean(input.providerThreadId && quotation.providerThreadId && input.providerThreadId === quotation.providerThreadId);
-  const confirmationReceipt: NativeOrderConfirmationProof | undefined =
+  const authoredBuyerScopeReceipt: NativeOrderConfirmationProof | undefined =
     input.sourcePacketComplete === true && failures.length === 0 && input.mailboxRole === "SALES" && mailboxAddress &&
     (input.provider === "GMAIL" || input.provider === "MICROSOFT365") && input.externalMessageId && native &&
     Number.isFinite(native.getTime()) && native.getTime() === input.receivedAt?.getTime() && quotation.sentAt &&
@@ -781,7 +801,7 @@ export async function ingestCustomerAcceptanceReply(input: {
     current?.text === body && JSON.stringify(current.tables) === JSON.stringify(bodyTables) &&
     extraction.status === "OK" && extraction.data.is_purchase_order && extraction.data.po_number &&
     extraction.data.currency?.trim().toUpperCase() === quotation.currency &&
-    stored.length === 0 && extraction.data.lines.length === quotation.items.length &&
+    stored.length === 0 &&
     exactConfirmationSourceRows(body,bodyTables,extraction.data.lines,quotation.currency) && extraction.data.lines.every(line =>
       line.quantity != null && line.quantity > 0 && line.unit && line.unit_price != null && line.unit_price > 0 &&
       line.evidence.some(e => e.quote && [body, ...documents.map(d=>d.text)].some(source => source.includes(e.quote!))))
@@ -790,6 +810,8 @@ export async function ingestCustomerAcceptanceReply(input: {
         buyer:from, mailboxAddress }
     : undefined;
 
+  const confirmationReceipt=authoredBuyerScopeReceipt && extraction.status==="OK" && extraction.data.lines.length===quotation.items.length
+    ? authoredBuyerScopeReceipt : undefined;
   const recorded = await recordCustomerAcceptanceReview({
     quotationId: quotation.id,
     extraction,
@@ -809,6 +831,7 @@ export async function ingestCustomerAcceptanceReply(input: {
     receivedAt: input.receivedAt,
     reviewId: review.id,
     confirmationReceipt,
+    authoredBuyerScopeReceipt,
   });
 
   if (!recorded.ok) {
@@ -827,7 +850,7 @@ export async function ingestCustomerAcceptanceReply(input: {
 /** Pending reviews with the comparison summary needed by the owner screen. */
 export async function pendingAcceptanceReviews() {
   return db.customerAcceptanceReview.findMany({
-    where: { status: "PENDING" },
+    where: { status: { in:["PENDING",awaitingCompleteBuyerAcceptance] } },
     orderBy: { receivedAt: "desc" },
     take: 50,
     include: {

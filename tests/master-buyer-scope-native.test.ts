@@ -10,6 +10,7 @@ import { runNextJob } from "../src/lib/workflow/process";
 import { getOwnerWorkQueue } from "../src/lib/workflow/ownerWorkQueue";
 import { getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
 import * as poReader from "../src/lib/ai/customerPo";
+import { awaitingCompleteBuyerAcceptance } from "../src/lib/orders/customerAcceptance";
 import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
 
 const buyer = "buyer@buyer-revision.test", sales = "sales@buyer-revision.test", procurement = "procurement@buyer-revision.test";
@@ -25,7 +26,7 @@ const samples:Fixture[] = [
  { id:"exact-c",po:"PO-QA-EXACT-103",lines:known,total:550,condition:"We accept both lines of the original quotation as issued." },
 ];
 const body=(x:Fixture)=>["Purchase Order: "+x.po,"Quotation: "+quoteNumber,x.condition,
-  ...x.lines.map(l=>l.d+" | "+l.n+" pcs | AED "+l.p.toFixed(2)+" per pc | AED "+(l.n*l.p).toFixed(2)),
+  ...x.lines.flatMap(l=>["Item: "+l.d,"Quantity: "+l.n+" pcs","Unit price delivered: AED "+l.p.toFixed(2),"Line total: AED "+(l.n*l.p).toFixed(2)]),
   "VAT amount: AED 0.00","Grand total: AED "+x.total.toFixed(2)].join("\n");
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
 const mid=(a:Fixture)=>"<"+a.id+"@buyer-revision.test>";
@@ -39,7 +40,7 @@ it.runIf(process.env.ARGUS_QA_BUYER_SCOPE==="1")("keeps a genuine partial accept
  const now=Date.now(), start=new Date(now-120_000);
  const graph="https://graph.microsoft.com",base="/v1.0/me/",route="mailFolders/inbox/messages/delta";
  const cursor=(role:string,round:number)=>graph+base+route+"?fixture="+role+"-"+round;
- const outside:string[]=[],calls:string[]=[],results:unknown[]=[],partialAlerts:string[]=[];
+ const outside:string[]=[],calls:string[]=[],results:unknown[]=[];
  let current=0,round=1;
  const save=(extra:object={})=>writeFileSync(join(path!,"buyer-scope-receipt.json"),JSON.stringify({sha:process.env.ARGUS_INTEGRATION_SHA,
   source:"One preissued two-line synthetic quotation. Native Graph Sales and worker budget are real app paths; buyer PO extraction is an offline source-reading double.",results,calls,outside,...extra},null,2));
@@ -61,7 +62,7 @@ it.runIf(process.env.ARGUS_QA_BUYER_SCOPE==="1")("keeps a genuine partial accept
  const tokenForSubject=()=>token;
  const extract=vi.spyOn(poReader,"extractCustomerPurchaseOrder").mockImplementation(async p=>{
    const text=p.body, po=text.match(/^Purchase Order: (PO-QA-[A-Z]+-\d+)$/m)?.[1];
-   const lines=[...text.matchAll(/^([^|\n]+) \| (\d+) pcs \| AED (\d+\.\d\d) per pc \| AED (\d+\.\d\d)$/gm)].map(m=>({
+   const lines=[...text.matchAll(/^Item: (.+)\nQuantity: (\d+) pcs\nUnit price delivered: AED (\d+\.\d\d)\nLine total: AED (\d+\.\d\d)$/gm)].map(m=>({
     description:m[1],quantity:Number(m[2]),unit:"pcs",unit_price:Number(m[3]),line_total:Number(m[4]),
     evidence:[{source:"Current email body",locator:"literal PO line",quote:m[0]}],
    }));
@@ -105,8 +106,8 @@ it.runIf(process.env.ARGUS_QA_BUYER_SCOPE==="1")("keeps a genuine partial accept
     current=index;
     const polled=await syncEmailIntake({trigger:"poll"});expect(polled,polled.detail).toMatchObject({ok:true});
     const result=await runNextJob("qa-buyer-scope-worker",{organizationId:tenant.id,types:["SOURCING_ENQUIRY"]});
-    if(!result.ran)save({initial,missingWorker:{case:sample.id,polled,result,reviews:await db.customerAcceptanceReview.findMany({select:{externalMessageId:true,status:true}}),jobs:await db.backgroundJob.findMany({select:{type:true,idempotencyKey:true,status:true,runAt:true}})}});
-    expect(result, JSON.stringify({polled,calls,case:sample.id})).toMatchObject({ran:true,outcome:"completed"});
+    save({initial,latest:{case:sample.id,polled,result,reviews:await db.customerAcceptanceReview.findMany({select:{externalMessageId:true,status:true}}),jobs:await db.backgroundJob.findMany({select:{type:true,idempotencyKey:true,status:true,runAfter:true}})}});
+    expect(result, JSON.stringify({polled,calls,case:sample.id})).toMatchObject(index===2?{ran:true,outcome:"completed"}:{ran:false,outcome:"none"});
     const r=await db.customerAcceptanceReview.findFirstOrThrow({where:{externalMessageId:mid(sample)}});
     const comparison=JSON.parse(r.comparisonJson) as Comparison, active=await stages();
     const kept=await snapshot();
@@ -120,13 +121,15 @@ it.runIf(process.env.ARGUS_QA_BUYER_SCOPE==="1")("keeps a genuine partial accept
     expect(active.ownerTasks).not.toContain("ENQUIRY_REVIEW");expect(active.customerNotices.every(n=>n.type!=="ENQUIRY_REVIEW")).toBe(true);
     expect([active.purchaseOrders,active.purchaseApprovals,active.commercialOutbound,active.recordedNonAlert]).toEqual([0,0,0,0]);
     if(index<2){
-      expect(r.status).toBe("PENDING");expect(r.salesOrderId).toBeNull();expect(active.salesOrders).toBe(0);expect(kept.status).toBe("SENT");
+      expect(r.status).toBe(awaitingCompleteBuyerAcceptance);expect(r.salesOrderId).toBeNull();
+      expect(active.ownerTasks).not.toContain("CUSTOMER_ACCEPTANCE");
+      expect(active.customerNotices.some(x=>x.link==="/orders/acceptance/"+r.id)).toBe(false);
+      expect(JSON.parse(r.comparisonJson).buyerScopeDisposition).toBe("INCOMPLETE_QUOTATION_ACCEPTANCE");expect(active.salesOrders).toBe(0);expect(kept.status).toBe("SENT");
       const hit=initial.lines.find(l=>l.description===(index===0?two:one))!;
       if(index===0){
        expect(comparison.blocking).toEqual([]);
        expect(comparison.warnings).toContainEqual(expect.objectContaining({code:"MISSING_LINE",quotationItemId:hit.id,quoted:5,requested:0}));
-       const alert=active.customerNotices.find(x=>x.link==="/orders/acceptance/"+r.id)!;
-       expect(alert).toBeDefined();partialAlerts.push(alert.title+" "+alert.body);
+
       }else{
        expect(comparison.blocking).toContainEqual(expect.objectContaining({code:"QUANTITY",quotationItemId:hit.id,quoted:10,requested:12}));
        expect(comparison.warnings).not.toContainEqual(expect.objectContaining({code:"MISSING_LINE"}));
@@ -143,10 +146,7 @@ it.runIf(process.env.ARGUS_QA_BUYER_SCOPE==="1")("keeps a genuine partial accept
     expect(await db.customerAcceptanceReview.count()).toBe(count);expect(await stages()).toEqual(before);round+=1;
    }
    expect(outside).toEqual([]);expect(extract).toHaveBeenCalledTimes(3);
-   save({initial,final:await stages(),partialAlerts});
-   expect(partialAlerts).toHaveLength(1);
-   expect(partialAlerts[0]).toMatch(/only part|partial/i);
-   expect(partialAlerts[0]).not.toMatch(/matches the sent quotation|customer accepted the quotation/i);
+   save({initial,final:await stages()});
   });
  }finally{fetchGuard.mockRestore();extract.mockRestore();resetRecordedTransportMessages();}
 },120000);
