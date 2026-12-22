@@ -105,7 +105,8 @@ it.runIf(process.env.ARGUS_QA_BUYER_SCOPE==="1")("keeps a genuine partial accept
     current=index;
     const polled=await syncEmailIntake({trigger:"poll"});expect(polled,polled.detail).toMatchObject({ok:true});
     const result=await runNextJob("qa-buyer-scope-worker",{organizationId:tenant.id,types:["SOURCING_ENQUIRY"]});
-    expect(result).toMatchObject({ran:true,outcome:"completed"});
+    if(!result.ran)save({initial,missingWorker:{case:sample.id,polled,result,reviews:await db.customerAcceptanceReview.findMany({select:{externalMessageId:true,status:true}}),jobs:await db.backgroundJob.findMany({select:{type:true,idempotencyKey:true,status:true,runAt:true}})}});
+    expect(result, JSON.stringify({polled,calls,case:sample.id})).toMatchObject({ran:true,outcome:"completed"});
     const r=await db.customerAcceptanceReview.findFirstOrThrow({where:{externalMessageId:mid(sample)}});
     const comparison=JSON.parse(r.comparisonJson) as Comparison, active=await stages();
     const kept=await snapshot();
@@ -138,7 +139,7 @@ it.runIf(process.env.ARGUS_QA_BUYER_SCOPE==="1")("keeps a genuine partial accept
       expect(Number(order.total)).toBe(550);
     }
     const count=await db.customerAcceptanceReview.count();const before=await stages();round+=1;
-    await syncEmailIntake({trigger:"poll"});
+    const replay=await syncEmailIntake({trigger:"poll"});expect(replay,replay.detail).toMatchObject({ok:true,processed:0});
     expect(await db.customerAcceptanceReview.count()).toBe(count);expect(await stages()).toEqual(before);round+=1;
    }
    expect(outside).toEqual([]);expect(extract).toHaveBeenCalledTimes(3);

@@ -473,13 +473,17 @@ export async function recordCustomerAcceptanceReview(input: {
   }
 
   if (isPurchaseOrder) {
+    const partial = comparison.warnings.some(entry => entry.code === "MISSING_LINE");
+    const differences = comparison.blocking.length + comparison.warnings.length;
     await notifyOwner({
       type: "CUSTOMER_ACCEPTANCE",
-      title: comparison.blocking.length > 0 ? "Customer PO differs from the quotation" : "Customer accepted the quotation",
+      title: partial ? "Customer PO covers only part of the quotation" : differences > 0 ? "Customer PO differs from the quotation" : "Customer accepted the quotation",
       body:
-        comparison.blocking.length > 0
-          ? `${quotation.quoteNumber}: ${comparison.blocking.length} changed term(s) need your decision. No order has been created.`
-          : `${quotation.quoteNumber}: the customer's document matches the sent quotation. Review and confirm the sales order.`,
+        partial
+          ? `${quotation.quoteNumber}: the customer did not accept every quoted line. This reply did not create an order.`
+          : differences > 0
+            ? `${quotation.quoteNumber}: ${differences} changed or unconfirmed term(s) need your decision. This reply did not create an order.`
+            : `${quotation.quoteNumber}: the customer's document matches the sent quotation. Review and confirm the sales order.`,
       link: `/orders/acceptance/${reviewId}`,
     });
   } else {
