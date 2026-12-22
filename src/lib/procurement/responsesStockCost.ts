@@ -9,7 +9,7 @@ import {requireTenantId} from "../tenant";
 type Tx=Prisma.TransactionClient;
 const batch=z.object({lineIds:z.array(z.string().min(1).max(180)).min(1).max(20)}).strict();
 const hash=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
-export async function calculateCoveredStockPlan(tx:Tx,org:string,enquiryId:string,src:{sourceId:string;sourceVersion:string;allowCommercialData:boolean},input:unknown){
+export async function calculateCoveredStockPlan(tx:Tx,org:string,enquiryId:string,src:{sourceId:string;sourceVersion:string;allowCommercialData:boolean},input:unknown,persist=true){
  const no=(code:string,missing:string[]=[])=>({ok:false,code,data:{costTotal:null,missing},recordIds:[] as string[],evidenceRefs:[] as string[],retryable:false});
  const p=batch.safeParse(input);if(!src.allowCommercialData||!p.success||await requireTenantId()!==org||new Set(p.data.lineIds).size!==p.data.lineIds.length)return no("COST_SCOPE_REQUIRED");
  const enq=await tx.enquiry.findFirst({where:{id:enquiryId,organizationId:org,archivedAt:null},select:{currency:true,customer:{select:{tier:true}},organization:{select:{defaultCurrency:true,taxEnabled:true,taxRatePct:true,minMarginPct:true}}}});if(!enq)return no("COST_SCOPE_REQUIRED");
@@ -38,6 +38,7 @@ export async function calculateCoveredStockPlan(tx:Tx,org:string,enquiryId:strin
  const taxRate=enq.organization.taxEnabled?enq.organization.taxRatePct:0;const tax=pricesReady&&Number.isFinite(taxRate)&&taxRate>=0&&taxRate<=100?sale.mul(String(taxRate)).div(100).toDecimalPlaces(2,Prisma.Decimal.ROUND_HALF_UP):null;
  const snapshot={version:1,sourceVersion:src.sourceVersion,currency,costTotal:total.toFixed(2),purchaseQuantity:0,pricingState:tax?"PRICED":"VERIFIED_COST_ONLY",sellingSubtotal:tax?sale.toFixed(2):null,tax:tax?.toFixed(2)??null,taxRate:enq.organization.taxEnabled?taxRate:0,sellingTotal:tax?sale.plus(tax).toFixed(2):null,lines},digest=hash(snapshot);
  const key="procurement.stock.cost.v1:"+enquiryId,value=JSON.stringify({...snapshot,digest});
+ if(!persist)return {ok:true,code:"VERIFIED_STOCK_COST_PLAN",data:{...snapshot,digest},recordIds:[key],evidenceRefs:[src.sourceId,...refs],retryable:false};
  const receipt=await tx.appSetting.upsert({where:{organizationId_key:{organizationId:org,key}},create:{organizationId:org,key,value},update:{value},select:{key:true}});
  return {ok:true,code:"VERIFIED_STOCK_COST_PLAN",data:{...snapshot,digest},recordIds:[receipt.key],evidenceRefs:[src.sourceId,...refs],retryable:false};
 }

@@ -1,3 +1,4 @@
+import {stockQuoteBlock} from "../procurement/stockDraftEvidence";
 import { commercialProposalBlock, procurementOfferIds } from "./proposalDispatchEvidence";
 import { db } from "../db";
 import { stringifyJson } from "../json";
@@ -34,6 +35,7 @@ export async function bindQuotationApproval(quotationId: string): Promise<{ ok: 
     include: { items: true, enquiry: { select: { publicRef: true, organizationId: true } } },
   });
   if (!quotation) return { ok: false, error: "Quotation not found." };
+  const stockBlock=await stockQuoteBlock(db,quotation.organizationId,quotation.enquiryId,quotation.id);if(stockBlock)return {ok:false,error:stockBlock};
   const org = await db.organization.findUnique({ where: { id: quotation.organizationId }, select: { email: true, name: true } });
   const recipient = (quotation.customerEmail ?? "").trim();
   const mailboxRole = mailboxRoleForApprovalType("CUSTOMER_QUOTATION");
@@ -421,6 +423,7 @@ export async function bindInvoiceApproval(invoiceId: string): Promise<{ ok: bool
 export async function sendQuotationById(quotationId: string, policyVersion: number | null = null): Promise<{ ok: boolean; status?: string | null; reason?: string }> {
   const quotation = await db.customerQuotation.findUnique({ where: { id: quotationId }, include: { items: true, enquiry: { select: { publicRef: true } } } });
   if (!quotation) return { ok: false, reason: "Quotation not found." };
+  const stockBlock=await stockQuoteBlock(db,quotation.organizationId,quotation.enquiryId,quotation.id);if(stockBlock)return {ok:false,status:"BLOCKED",reason:stockBlock};
   const offerIds = procurementOfferIds(quotation.items);
   if (offerIds.some(Boolean)) {
     const sourceBlock = await commercialProposalBlock(db, { organizationId: quotation.organizationId, enquiryId: quotation.enquiryId,
@@ -500,7 +503,7 @@ export async function sendQuotationById(quotationId: string, policyVersion: numb
     decision: { relatedId: quotation.id, correlationToken: token, version: quotation.version, attachmentSha256: attachmentHash, expectedHashPreview: hash, pdfPath: stored.storagePath, simulatedClock: sourcingNow().toISOString() },
     metadata: { quotationId: quotation.id, quoteNumber: quotation.quoteNumber, pdfPath: stored.storagePath, correlationToken: token },
   }, { organizationId: quotation.organizationId, entityId: quotation.id, approvalId: preflight.approvalId, hash: hash, approvedSender: senderAddress });
-  await dispatchPendingForEnquiry(quotation.enquiryId);
+  await dispatchPendingForEnquiry(quotation.enquiryId,{exactCommercialOperationKey:operationKey});
   const message = await db.sourcingMessage.findUnique({ where: { organizationId_operationKey: { organizationId: quotation.organizationId, operationKey } } });
   if (message?.status === "CANCELLED") return { ok: false, status: message.status, reason: message.error ?? "Approval is not valid for the current document." };
   if (message?.status === "UNCERTAIN") return { ok: false, status: message.status, reason: "Provider outcome is uncertain and requires reconciliation." };
@@ -614,7 +617,7 @@ export async function sendPurchaseOrderById(poId: string, policyVersion: number 
     decision: { relatedId: po.id, correlationToken: token, attachmentSha256: bufferHash(pdf.buffer), pdfPath: stored.storagePath, simulatedClock: sourcingNow().toISOString() },
     metadata: { purchaseOrderId: po.id, poNumber: po.poNumber, supplierId: po.supplierId, correlationToken: token },
   }, { organizationId: po.organizationId, entityId: po.id, approvalId: poPreflight.approvalId, hash: poHash, approvedSender: poSender });
-  await dispatchPendingForEnquiry(scopedEnquiryId);
+  await dispatchPendingForEnquiry(scopedEnquiryId,{exactCommercialOperationKey:operationKey});
   const message = await db.sourcingMessage.findUnique({ where: { organizationId_operationKey: { organizationId: po.organizationId, operationKey } } });
   if (message?.status === "CANCELLED") return { ok: false, status: message.status, reason: message.error ?? "Approval is not valid for the current document." };
   if (message?.status === "UNCERTAIN") return { ok: false, status: message.status, reason: "Provider outcome is uncertain and requires reconciliation." };
@@ -700,7 +703,7 @@ export async function sendInvoiceById(invoiceId: string, policyVersion: number |
     decision: { relatedId: invoice.id, attachmentSha256: bufferHash(pdf.buffer), pdfPath: stored.storagePath, simulatedClock: sourcingNow().toISOString() },
     metadata: { invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, pdfPath: stored.storagePath },
   }, { organizationId: invoice.organizationId, entityId: invoice.id, approvalId: invoicePreflight.approvalId, hash: invoiceHash, approvedSender: invoiceSender });
-  await dispatchPendingForEnquiry(scopedEnquiryId);
+  await dispatchPendingForEnquiry(scopedEnquiryId,{exactCommercialOperationKey:operationKey});
   const message = await db.sourcingMessage.findUnique({ where: { organizationId_operationKey: { organizationId: invoice.organizationId, operationKey } } });
   if (message?.status === "CANCELLED") return { ok: false, status: message.status, reason: message.error ?? "Approval is not valid for the current document." };
   if (message?.status === "UNCERTAIN") return { ok: false, status: message.status, reason: "Provider outcome is uncertain and requires reconciliation." };

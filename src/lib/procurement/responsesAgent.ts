@@ -8,17 +8,18 @@ import {scopeRetainedCustomerEmail,type StoredHtmlReplyScope} from "../email/inb
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
 import {aiBudgetStatus} from "../limits";
 import {enqueueJob} from "../workflow/jobs";
+import {prepareStockQuotation,bindStockDraft} from "./stockDraftEvidence";
 import {calculateCoveredStockPlan} from "./responsesStockCost";
 import {sourcingCall,type SourcingResult} from "./responsesSourcing";
 import {hasRecordedEmailAuthenticationFailure} from "../workflow/unknownSenderImageHold";
 import {approvedRaster,type RasterProof} from "./responsesRaster";
 import {saveBodyDemand,readStock} from "./responsesDemand";
-import {configuredWire,responsesTurn,AgentWireError,procurementToolSpec,intakeToolSpecs,supplierTools,stockCostTool} from "./responsesWire";
+import {configuredWire,responsesTurn,AgentWireError,procurementToolSpec,intakeToolSpecs,supplierTools,stockCostTool,stockDraftTool} from "./responsesWire";
 
 const POLICY="procurement.agent.v1",promptVersion="procurement.v1.read";
-type Policy={enabled?:boolean;processor?:string;allowSalesText?:boolean;allowSalesImages?:boolean;allowNonbindingRfq?:boolean;allowCommercialData?:boolean;mailbox?:string};
+type Policy={enabled?:boolean;processor?:string;allowSalesText?:boolean;allowSalesImages?:boolean;allowNonbindingRfq?:boolean;allowCommercialData?:boolean;stockQuotationTerms?:unknown;mailbox?:string};
 type Job={enquiryId:string;jobId:string;workerId:string;attempt:number};
-type State={version:1;engine:"RESPONSES";sourceVersion:string;phase:string;calls:number;read:boolean;demand?:boolean;stock?:boolean;researched?:boolean;ranked?:string;rfq?:boolean;lastCode:string|null;nextAt?:string;lastResponseId?:string;model?:string};
+type State={version:1;engine:"RESPONSES";sourceVersion:string;phase:string;calls:number;read:boolean;demand?:boolean;stock?:boolean;researched?:boolean;ranked?:string;rfq?:boolean;pricedStock?:string;pendingStockDraft?:string;boundStockDraft?:string;lastCode:string|null;nextAt?:string;lastResponseId?:string;model?:string};
 type Tx=Prisma.TransactionClient;
 const h=(s:string)=>createHash("sha256").update(s).digest("hex");
 const key=(id:string)=>"procurement.agent.run.v1:"+id;
@@ -60,7 +61,7 @@ async function source(tx:Tx,org:string,j:Job){
  // Only a business channel explicitly authorized for this processor may release current authored text.
  // Sender/contact records, headers, URLs to private storage and prior correspondence are never returned.
  const redactContacts=(s:string)=>s.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,"[contact withheld]").replace(/\b(?:tel(?:ephone)?|mob(?:ile)?|fax)\s*[:.]\s*\+?[\d ()-]{6,}/gi,"[contact withheld]");
- return {code:"CURRENT_REQUEST",version:v,data:{sourceId:m.id,sourceVersion:v,body:redactContacts(authored.body),allowImageProcessing:p.allowSalesImages===true,allowCommercialData:p.allowCommercialData===true,allowNonbindingRfq:p.allowNonbindingRfq===true&&commercial.outreachEnabled,subject:redactContacts(authored.subject??""),hasQuotedHistory:authored.hasHistoricalBody,attachments:m.attachments.map(a=>({id:a.id,sha256:a.sha256,bytes:a.sizeBytes,mediaType:a.mimeType,role:"NOT_YET_CLASSIFIED"}))}};
+ return {code:"CURRENT_REQUEST",version:v,data:{sourceId:m.id,sourceVersion:v,body:redactContacts(authored.body),allowImageProcessing:p.allowSalesImages===true,allowCommercialData:p.allowCommercialData===true,stockDraftEnabled:Boolean(p.stockQuotationTerms)&&p.allowCommercialData===true,allowNonbindingRfq:p.allowNonbindingRfq===true&&commercial.outreachEnabled,subject:redactContacts(authored.subject??""),hasQuotedHistory:authored.hasHistoricalBody,attachments:m.attachments.map(a=>({id:a.id,sha256:a.sha256,bytes:a.sizeBytes,mediaType:a.mimeType,role:"NOT_YET_CLASSIFIED"}))}};
 }
 export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:string}|null>{
  const org=await requireTenantId();
@@ -76,7 +77,7 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
  });
  if(!ready)return null;
  const result=(code:string)=>({ok:true as const,message:"Procurement agent checkpoint: "+code});
- if(ready.phase==="EXCEPTION"||ready.phase==="WAITING_SUPPLIER")return result(ready.lastCode??ready.phase);
+ if(ready.phase==="EXCEPTION"||ready.phase==="WAITING_SUPPLIER"||ready.phase==="AWAITING_QUOTATION_APPROVAL")return result(ready.lastCode??ready.phase);
  if(ready.nextAt&&new Date(ready.nextAt)>new Date())return result("WAITING_RETRY");
  const cfg=configuredWire();
  const cap=(v:string|undefined,d:number,max:number)=>v&&/^\d+$/.test(v)?Math.max(1,Math.min(max,Number(v))):d;
@@ -99,10 +100,10 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
    if(raster&&!src.data.allowImageProcessing)return {code:"IMAGE_PROCESSOR_PERMISSION_REVOKED",n:0};
    if(s.calls>=maxCalls)return {code:"WORKFLOW_CALL_LIMIT",n:0};
    s.calls++;s.model=cfg.model;s.phase="READING";delete s.nextAt;await put(tx,org,j,s);
-   await append(tx,org,j,s,"model-intent:"+s.calls,"MODEL_INTENT",{ordinal:s.calls,model:cfg.model,effort:cfg.effort});return {code:"OK",n:s.calls,read:s.read,demand:s.demand,stock:s.stock,commercial:src.data.allowCommercialData,researched:s.researched,ranked:s.ranked,rfq:src.data.allowNonbindingRfq};
+   await append(tx,org,j,s,"model-intent:"+s.calls,"MODEL_INTENT",{ordinal:s.calls,model:cfg.model,effort:cfg.effort});return {code:"OK",n:s.calls,read:s.read,demand:s.demand,stock:s.stock,commercial:src.data.allowCommercialData,pricedStock:src.data.stockDraftEnabled?s.pricedStock:undefined,researched:s.researched,ranked:s.ranked,rfq:src.data.allowNonbindingRfq};
   });
   if(pre.code!=="OK")return stop(pre.code);
-  let reply:Awaited<ReturnType<typeof responsesTurn>>;try{reply=await responsesTurn(cfg,history,[...procurementToolSpec,...(pre.read?[intakeToolSpecs[0]]:[]),...(pre.demand?[intakeToolSpecs[1]]:[]),...(pre.commercial&&pre.stock?[stockCostTool]:[]),...(pre.rfq&&pre.stock?[supplierTools[0]]:[]),...(pre.rfq&&pre.researched?[supplierTools[1]]:[]),...(pre.rfq&&pre.ranked?[supplierTools[2]]:[])])}catch(e){const err=e instanceof AgentWireError?e:new AgentWireError("MODEL_RESPONSE_INVALID");return stop(err.code,err.retryable,err.retryAfterMs)}
+  let reply:Awaited<ReturnType<typeof responsesTurn>>;try{reply=await responsesTurn(cfg,history,[...procurementToolSpec,...(pre.read?[intakeToolSpecs[0]]:[]),...(pre.demand?[intakeToolSpecs[1]]:[]),...(pre.commercial&&pre.stock?[stockCostTool]:[]),...(pre.pricedStock?[stockDraftTool]:[]),...(pre.rfq&&pre.stock?[supplierTools[0]]:[]),...(pre.rfq&&pre.researched?[supplierTools[1]]:[]),...(pre.rfq&&pre.ranked?[supplierTools[2]]:[])])}catch(e){const err=e instanceof AgentWireError?e:new AgentWireError("MODEL_RESPONSE_INVALID");return stop(err.code,err.retryable,err.retryAfterMs)}
   if(!reply.issue&&!raster&&reply.calls.some(c=>c.name==="read_request"&&c.arguments.trim()==="{}")){
    const verified=await leased(org,j,tx=>source(tx,org,j));
    if(verified.data&&verified.version===ready.sourceVersion)raster=await approvedRaster(org,j.enquiryId,verified.data);
@@ -137,7 +138,8 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
     }else if(pre.demand&&s.demand&&call.name==="get_inventory_coverage"){
      envelope=await readStock(tx,org,j.enquiryId,src.data,args);if(envelope.ok)s.stock=true;
     }
-    if(pre.commercial&&pre.stock&&s.stock&&call.name==="calculate_commercial_plan")envelope=await calculateCoveredStockPlan(tx,org,j.enquiryId,src.data,args);
+    if(pre.commercial&&pre.stock&&s.stock&&call.name==="calculate_commercial_plan"){const calc=await calculateCoveredStockPlan(tx,org,j.enquiryId,src.data,args);envelope=calc;s.pricedStock=calc.ok&&"digest" in calc.data&&calc.data.pricingState==="PRICED"?calc.data.digest:undefined;}
+    if(pre.pricedStock&&call.name==="prepare_customer_quotation"&&s.pricedStock===pre.pricedStock){envelope=await prepareStockQuotation(tx,org,j.enquiryId,src.data,args,s.pricedStock);if(envelope.ok)s.pendingStockDraft=envelope.recordIds[0];}
     const supplierResult=material.get(call.call_id);
     if(supplierResult&&src.data.allowNonbindingRfq){
      envelope=supplierResult;
@@ -153,10 +155,15 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
     out.push({type:"function_call_output",call_id:call.call_id,output});
    }
    await append(tx,org,j,s,"model-result:"+pre.n,"MODEL_RESULT",{ordinal:pre.n,responseId:reply.id,model:cfg.model,inputTokens:usage?.input_tokens??null,outputTokens:usage?.output_tokens??null,issue:reply.issue});
-   if(!reply.issue&&!out.length){s.phase=s.rfq?"WAITING_SUPPLIER":s.stock?"INVENTORY_OBSERVED":s.demand?"INVENTORY_PENDING":s.read?"READ_AWAITING_EXTRACTION":"EXCEPTION";s.lastCode=s.rfq?"RFQ_RECORDED_WAITING_REPLY":s.stock?"INVENTORY_OBSERVED":s.demand?"INVENTORY_NOT_YET_CHECKED":s.read?"DEMAND_NOT_YET_PERSISTED":"NO_VALID_TOOL_ACTION"}
+   if(!reply.issue&&!out.length){s.phase=s.boundStockDraft?"AWAITING_QUOTATION_APPROVAL":s.rfq?"WAITING_SUPPLIER":s.stock?"INVENTORY_OBSERVED":s.demand?"INVENTORY_PENDING":s.read?"READ_AWAITING_EXTRACTION":"EXCEPTION";s.lastCode=s.boundStockDraft?"CUSTOMER_DRAFT_BOUND_FOR_OWNER":s.rfq?"RFQ_RECORDED_WAITING_REPLY":s.stock?"INVENTORY_OBSERVED":s.demand?"INVENTORY_NOT_YET_CHECKED":s.read?"DEMAND_NOT_YET_PERSISTED":"NO_VALID_TOOL_ACTION"}
    await put(tx,org,j,s);return out;
   });
   if(reply.issue)return stop(reply.issue);
+  for(const entry of outputs){if(typeof entry.output!=="string")continue;const v=parseJson<{code?:string;recordIds?:string[]}>(entry.output,{});if(v.code!=="STOCK_DRAFT_NEEDS_BINDING"||!v.recordIds?.[0])continue;
+   const id=v.recordIds[0],allowed=await leased(org,j,async tx=>{const s=await loadState(tx,j),src=await source(tx,org,j);return s?.pendingStockDraft===id&&src.data?.stockDraftEnabled&&src.version===s.sourceVersion});
+   const bound=allowed?await bindStockDraft(id,org,j.enquiryId):{ok:false,code:"DRAFT_SCOPE_CHANGED",recordIds:[],evidenceRefs:[],retryable:false};entry.output=JSON.stringify(bound);
+   await leased(org,j,async tx=>{const s=await loadState(tx,j);if(!s||s.pendingStockDraft!==id)return;if(bound.ok){s.boundStockDraft=id;delete s.pendingStockDraft;}await put(tx,org,j,s);await append(tx,org,j,s,"stock-draft-bound:"+pre.n,"DRAFT_BINDING",{code:bound.code,recordIds:bound.recordIds});});
+  }
   if(!outputs.length)return result("NO_COMMERCIAL_COMPLETION");
   history=[...history,...reply.items,...outputs];
  }

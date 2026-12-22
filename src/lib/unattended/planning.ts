@@ -1780,7 +1780,7 @@ async function governorGateBeforeClaim(message: DispatchMessage, prepared: Prepa
 
 export async function dispatchPendingForEnquiry(
   enquiryId: string,
-  options: { batchId?: string; exactRfqMessageIds?: readonly string[]; exactNegotiationMessageIds?: readonly string[]; recoveryOnly?: boolean; requireCompanyMode?: boolean } = {},
+  options: { batchId?: string; exactRfqMessageIds?: readonly string[]; exactNegotiationMessageIds?: readonly string[]; exactCommercialOperationKey?:string; recoveryOnly?: boolean; requireCompanyMode?: boolean } = {},
 ): Promise<{
   attempted: number;
   sent: number;
@@ -1790,7 +1790,7 @@ export async function dispatchPendingForEnquiry(
   skipped: number;
 }> {
   const restrictedIds = options.exactRfqMessageIds ?? options.exactNegotiationMessageIds;
-  if(options.exactRfqMessageIds&&options.exactNegotiationMessageIds)throw Error("Conflicting dispatch restrictions");
+  if([options.exactRfqMessageIds,options.exactNegotiationMessageIds,options.exactCommercialOperationKey].filter(Boolean).length>1)throw Error("Conflicting dispatch restrictions");
   if (restrictedIds && restrictedIds.length === 0) return { attempted: 0, sent: 0, failedSafe: 0, uncertain: 0, blocked: 0, skipped: 0 };
   const policyRow = await db.sourcingPolicy.findFirst();
   const policy = policyRow ? loadPolicy(policyRow) : null;
@@ -1799,6 +1799,7 @@ export async function dispatchPendingForEnquiry(
       enquiryId,
       status: { in: ["QUEUED", "FAILED_SAFE", "SENDING"] },
       ...(options.batchId ? { batchId: options.batchId } : {}),
+      ...(options.exactCommercialOperationKey?{operationKey:options.exactCommercialOperationKey,kind:{in:["CUSTOMER_QUOTE","CUSTOMER_PO","CUSTOMER_INVOICE"]}}:{}),
       ...(restrictedIds ? { id: { in: [...restrictedIds] }, kind: { in: options.exactNegotiationMessageIds?["NEGOTIATION"]:["RFQ_INITIAL", "RFQ_AMENDMENT"] } } : {}),
     },
     orderBy: { createdAt: "asc" },
@@ -2342,6 +2343,7 @@ async function claimCommercialDispatch(
         customerEmail: true, items: { select: { supplierOfferId: true, procureQuantity: true } },
       } });
       liveRecipient = quote?.customerEmail;
+      if(quote)reason=(await (await import("../procurement/stockDraftEvidence")).stockQuoteBlock(tx,message.organizationId,message.enquiryId,documentId))??undefined;
       if (quote) offerIds = procurementOfferIds(quote.items);
     } else if (documentId && message.kind === "CUSTOMER_PO") {
       const po = await tx.purchaseOrder.findUnique({ where: { id: documentId }, select: {
