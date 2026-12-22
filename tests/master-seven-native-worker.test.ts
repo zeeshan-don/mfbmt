@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { db, rawDb } from "../src/lib/db";
 import { saveMailboxConnection } from "../src/lib/email/mailboxes";
 import { syncEmailIntake } from "../src/lib/email/sync";
@@ -50,6 +50,10 @@ const tradeCatalogue=[
  "PF-P15 | MS NUT&BOLT 12X50 | companion nut supplied as a bundle option",
  "Request a quote from the trade desk to confirm variant, present availability and delivery.",
 ].join("\n");
+// The original options workflow is intentionally a recording-only feature in this fixture.
+// Scope its prerequisite to this file, not every synthetic test or production configuration.
+beforeEach(()=>{if(process.env.ARGUS_QA_SEVEN==="1"){assertIsolatedTestEnvironment();expect(process.env.ARGUS_TRANSPORT).toBe("recording");vi.stubEnv("ARGUS_RECORD_SOURCE_OPTIONS","1");}});
+afterEach(()=>vi.unstubAllEnvs());
 it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(cases)("follows the current seven-line enquiry from Gmail with $scenario inventory and $sellerEvidence", async ({scenario,sellerEvidence})=>{
  assertIsolatedTestEnvironment();expect(process.env.ARGUS_TRANSPORT).toBe("recording");
  const receipt=process.env.ARGUS_INTEGRATION_RECEIPT_DIR;if(!receipt)throw Error("Separate local receipt directory required");

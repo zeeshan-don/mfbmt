@@ -701,7 +701,8 @@ export function parseSupplierReplyText(
       const validityIssue = !validityDate && isoCalendarDate.test(validity ?? "") ? invalidValidityReason : undefined;
       const material = combined.match(/\b(?:material\s*[:\-]?\s*)?(SS\s*\d{3,4}L?|Carbon Steel|Ductile Iron|Brass|Bronze|PVC|CPVC|HDPE)\b/i)?.[1] ?? null;
       const grade = combined.match(/\b(?:grade\s*[:\-]?\s*)([A-Z0-9-]+)/i)?.[1] ?? null;
-      const size = combined.match(/\b(?:size\s*[:\-]?\s*)([0-9./]+\s*(?:inch|in|mm|DN)?)\b/i)?.[1] ?? null;
+      // A supplier's pack size is a purchase multiple, never a valve diameter or product dimension.
+      const size = combined.replace(/\b(?:pack(?:ing)?|package)\s+size\b/gi, "pack count").match(/\b(?:size\s*[:\-]?\s*)([0-9./]+\s*(?:inch|in|mm|DN)?)\b/i)?.[1] ?? null;
       const unitMatch = combined.match(/(\d+(?:\.\d+)?)\s*(pcs|pieces?|nos|units?|m|kg|sets?|boxes?)\b/i);
       const row: SupplierReplyRow = {
         lineNo: entry.lineNo,

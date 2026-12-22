@@ -1927,8 +1927,8 @@ model ExchangeRate {
   source         String
   fetchedAt      DateTime     @default(now())
 
+  // Independent tenant providers can publish different FX observations with the same timestamp.
   @@unique([organizationId, base, quote, fetchedAt])
-  @@unique([base, quote, fetchedAt])
   @@index([organizationId])
 }
 
