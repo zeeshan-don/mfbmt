@@ -105,6 +105,11 @@ export async function submitSupplierResponseAction(formData: FormData) {
     redirect(`/supplier-response/${token}?error=Use+a+three-letter+currency+such+as+AED`);
   }
 
+  const priceBasis = str(formData.get("priceBasis"));
+  if (priceBasis !== "DELIVERED" && priceBasis !== "EX_WORKS") {
+    redirect(`/supplier-response/${token}?error=Choose+whether+delivery+is+included`);
+  }
+
   // The public form has no session. The token identifies the tenant; the
   // response is then written entirely inside that tenant's context.
   const tokenQuote = await rawDb.supplierQuote.findFirst({
@@ -134,8 +139,7 @@ export async function submitSupplierResponseAction(formData: FormData) {
     moq: optionalNumber(formData.get("moq")),
     quantityAvailable: optionalNumber(formData.get("quantityAvailable")),
     leadTimeDays: optionalNumber(formData.get("leadTimeDays")),
-    priceBasis:
-      String(formData.get("priceBasis") ?? "") === "EX_WORKS" ? "EX_WORKS" : "DELIVERED",
+    priceBasis,
     shippingCost: optionalNumber(formData.get("shippingCost")),
     otherCharges: optionalNumber(formData.get("otherCharges")),
     taxes: optionalNumber(formData.get("taxes")),
