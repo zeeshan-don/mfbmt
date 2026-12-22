@@ -10,7 +10,7 @@ export const routeName=(r:TrialRoute)=>"Argus Trial "+r.marker;
 export function trialRoute(tenant:string,raw=process.env.ARGUS_CONTROLLED_MAIL_ROUTE,dsn=process.env.DATABASE_URL):TrialRoute|null{
  const reserved=tenant.startsWith("argus-mailtrial-");
  if(!raw){if(reserved)throw Error("Dedicated trial route missing; ordinary intake is forbidden.");return null}
- const r=shape.parse(JSON.parse(raw));if(r.exactIdTrial?!(r.gmailLabel==="EXACT_RECEIPTS_ONLY"&&r.graphFolder==="EXACT_RECEIPTS_ONLY"&&r.sharedTestCorrespondent):r.gmailLabel==="EXACT_RECEIPTS_ONLY"||r.graphFolder==="EXACT_RECEIPTS_ONLY")throw Error("Inconsistent exact receipt mode");if(Date.parse(r.since)>=Date.parse(r.until)||Date.parse(r.until)-Date.parse(r.since)>86400000)throw Error("Bounded route window required");if((r.sharedTestCorrespondent?!(r.buyer===r.supplier&&new Set([r.sales,r.procurement,r.buyer]).size===3):new Set([r.sales,r.procurement,r.buyer,r.supplier]).size!==4)||!/^[A-Za-z0-9_=+-]{12,512}$/.test(r.graphFolder))throw Error("Distinct roles and opaque folder ID required");
+ const decoded=JSON.parse(raw);if(!reserved&&decoded?.mode==="exclude"&&typeof decoded.tenant==="string"&&decoded.tenant!==tenant)return null;const r=shape.parse(decoded);if(r.exactIdTrial?!(r.gmailLabel==="EXACT_RECEIPTS_ONLY"&&r.graphFolder==="EXACT_RECEIPTS_ONLY"&&r.sharedTestCorrespondent):r.gmailLabel==="EXACT_RECEIPTS_ONLY"||r.graphFolder==="EXACT_RECEIPTS_ONLY")throw Error("Inconsistent exact receipt mode");if(Date.parse(r.since)>=Date.parse(r.until)||Date.parse(r.until)-Date.parse(r.since)>86400000)throw Error("Bounded route window required");if((r.sharedTestCorrespondent?!(r.buyer===r.supplier&&new Set([r.sales,r.procurement,r.buyer]).size===3):new Set([r.sales,r.procurement,r.buyer,r.supplier]).size!==4)||!/^[A-Za-z0-9_=+-]{12,512}$/.test(r.graphFolder))throw Error("Distinct roles and opaque folder ID required");
  if(r.mode==="stage"){if(!reserved||r.tenant!==tenant||!dsn)throw Error("Dedicated trial tenant required");const u=new URL(dsn),now=Date.now();if(!["postgres:","postgresql:"].includes(u.protocol)||u.hostname!=="127.0.0.1"||!!u.search||!!u.hash||!/^\/argus_mailtrial_[a-z0-9_]+$/.test(u.pathname)||Date.parse(r.since)>now||Date.parse(r.until)<=now||Date.parse(r.until)>now+86400000)throw Error("Isolated local database and current 24-hour route required");}
  else if(reserved)throw Error("Dedicated trial cannot use a production exclusion");else if(r.tenant!==tenant)return null;
  return r;
@@ -30,6 +30,12 @@ export function stageSubject(r:TrialRoute,role:string,from:string|null|undefined
  return [trialTag(r),...(r.sharedTestCorrespondent?[laneTag(role)]:[]),subject].join(" ");
 }
 export function excludeIncoming(r:TrialRoute,role:string,from:string|null,to:string|null,subject:string|undefined,internetId?:string){const wireRole=role==="SALES"?"buyer":role==="PROCUREMENT"?"supplier":null;const reserved=!!(r.exactIdTrial&&wireRole&&internetId&&new RegExp("^<argus[.]"+r.marker+"[.]"+wireRole+"[.][a-f0-9]{32}@[A-Za-z0-9.-]+>$").test(internetId));return r.mode==="exclude"&&(marked(r,subject)||reserved)&&((role==="SALES"&&from===r.buyer&&to===r.sales)||(role==="PROCUREMENT"&&from===r.supplier&&to===r.procurement));}
+/** Forwarding has no native role or To field. Its authenticated tenant plus the exact
+ * reserved subject marker can quarantine synthetic forwards, never authorize intake. */
+export function ignoreTrialForward(r:TrialRoute,from:string,subject:string|undefined,mid:string){
+ if(r.mode==="stage")return true;
+ return marked(r,subject)||excludeIncoming(r,"SALES",singleMailboxCheckAddress(from),r.sales,undefined,mid)||excludeIncoming(r,"PROCUREMENT",singleMailboxCheckAddress(from),r.procurement,undefined,mid);
+}
 export function excludeTrialSent(r:TrialRoute,from:string|undefined,to:string|undefined,when:number,subject:string|undefined){return r.mode==="exclude"&&marked(r,subject)&&from?.toLowerCase()===r.procurement&&to?.toLowerCase()===r.supplier&&when>=Date.parse(r.since)&&when<=Date.parse(r.until);}
 type Headers={name?:string;value?:string}[];
 export function gmailAllowed(r:TrialRoute,m:{id?:string;internalDate?:string;labelIds?:string[];payload?:{headers?:Headers}},id:string,expectedMid?:string){
