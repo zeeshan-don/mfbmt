@@ -928,6 +928,7 @@ export type SupplierReplyInput = {
   receivedAt?: Date;
   /** Message resource ID, not the Internet Message-ID header. */
   providerNativeReplyId?: string;
+  nativeConnectionId?:string;providerAuthFailed?:boolean;
   /** Native mailbox receipt time only; never sender date or a poll-time fallback. */
   providerReceivedAt?: Date;
   /** Native fetch or upload validation omitted an attachment; not a complete offer. */
@@ -1270,7 +1271,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     const { ingestUnattendedSupplierReply } = await import("../unattended/replies");
     const routed = await ingestUnattendedSupplierReply(input);
     if (routed) {
-      if (routed.enquiryId) {
+      if (routed.enquiryId && !await (await import("../procurement/ownership")).isResponsesOwned(routed.enquiryId)) {
         // The reply may have committed before the queue insert. Verify/create the
         // same durable job on re-delivery; never replay extraction or dispatch.
         try {

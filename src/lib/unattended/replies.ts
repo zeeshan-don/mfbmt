@@ -515,6 +515,9 @@ export async function ingestUnattendedSupplierReply(
   }
 
 
+  if(await (await import("../procurement/ownership")).isResponsesOwned(thread.enquiryId)){
+    return (await import("../procurement/responsesReply")).captureResponsesReply(thread,input,found.method);
+  }
   const inbound = await parseInboundBody({ plain: input.body, html: input.bodyHtml });
   const parsed = await parseSupplierReply({
     body: input.body,

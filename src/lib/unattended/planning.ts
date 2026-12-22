@@ -1575,7 +1575,11 @@ async function currentOutboundEvidence(message: DispatchMessage, prepared: Prepa
   const relevant = Array.isArray(explicitLineNos) ? new Set(explicitLineNos) : null;
   const lines = thread.lines.filter((line) => line.state !== "REMOVED" && (!relevant || relevant.has(line.lineNo)));
   if (lines.some((line) => !byId.has(line.enquiryItemId))) return null;
-  if (message.kind === "NEGOTIATION") {
+  if(message.kind==="NEGOTIATION"&&typeof decision.agentEventId==="string"){
+    if(!Array.isArray(decision.agentOfferIds)||!decision.agentOfferIds.every((v):v is string=>typeof v==="string"))return null;
+    const checked=await (await import("../procurement/responsesNegotiation")).verifiedProposalNegotiation(db,{org:message.organizationId,enquiryId:message.enquiryId,threadId:message.threadId,eventId:decision.agentEventId,offerIds:decision.agentOfferIds});
+    if(!checked||JSON.stringify(checked.lineNos)!==JSON.stringify(lines.map(l=>l.lineNo).sort((a,b)=>a-b)))return null;
+  }else if (message.kind === "NEGOTIATION") {
     const valid = await db.sourcingOfferVersion.findMany({
       where: { organizationId: message.organizationId, threadId: message.threadId, enquiryId: message.enquiryId,
         enquiryItemId: { in: lines.map((line) => line.enquiryItemId) }, status: "VALID", responseStatus: "QUOTED",
@@ -1776,7 +1780,7 @@ async function governorGateBeforeClaim(message: DispatchMessage, prepared: Prepa
 
 export async function dispatchPendingForEnquiry(
   enquiryId: string,
-  options: { batchId?: string; exactRfqMessageIds?: readonly string[]; recoveryOnly?: boolean; requireCompanyMode?: boolean } = {},
+  options: { batchId?: string; exactRfqMessageIds?: readonly string[]; exactNegotiationMessageIds?: readonly string[]; recoveryOnly?: boolean; requireCompanyMode?: boolean } = {},
 ): Promise<{
   attempted: number;
   sent: number;
@@ -1785,7 +1789,8 @@ export async function dispatchPendingForEnquiry(
   blocked: number;
   skipped: number;
 }> {
-  const restrictedIds = options.exactRfqMessageIds;
+  const restrictedIds = options.exactRfqMessageIds ?? options.exactNegotiationMessageIds;
+  if(options.exactRfqMessageIds&&options.exactNegotiationMessageIds)throw Error("Conflicting dispatch restrictions");
   if (restrictedIds && restrictedIds.length === 0) return { attempted: 0, sent: 0, failedSafe: 0, uncertain: 0, blocked: 0, skipped: 0 };
   const policyRow = await db.sourcingPolicy.findFirst();
   const policy = policyRow ? loadPolicy(policyRow) : null;
@@ -1794,7 +1799,7 @@ export async function dispatchPendingForEnquiry(
       enquiryId,
       status: { in: ["QUEUED", "FAILED_SAFE", "SENDING"] },
       ...(options.batchId ? { batchId: options.batchId } : {}),
-      ...(restrictedIds ? { id: { in: [...restrictedIds] }, kind: { in: ["RFQ_INITIAL", "RFQ_AMENDMENT"] } } : {}),
+      ...(restrictedIds ? { id: { in: [...restrictedIds] }, kind: { in: options.exactNegotiationMessageIds?["NEGOTIATION"]:["RFQ_INITIAL", "RFQ_AMENDMENT"] } } : {}),
     },
     orderBy: { createdAt: "asc" },
   });

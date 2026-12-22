@@ -572,6 +572,7 @@ async function gmailMessage(
   // it is not a supplier email, normal customer intake continues unchanged.
   const supplierReply = await ingestSupplierReply({
     provider: "GMAIL",
+    nativeConnectionId:mailboxContext?.connectionId,providerAuthFailed:Object.keys(recordedAuthenticationFailure(payload.headers)).length>0,
     providerNativeReplyId: message.id,
     externalMessageId: messageId,
     providerThreadId: message.threadId ?? null,
@@ -1018,6 +1019,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
 
   const supplierReply = await ingestSupplierReply({
     provider: "MICROSOFT365",
+    nativeConnectionId:mailboxContext?.connectionId,providerAuthFailed:Object.keys(recordedAuthenticationFailure(message.internetMessageHeaders)).length>0,
     providerNativeReplyId: message.id,
     externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
     providerThreadId: message.conversationId ?? null,

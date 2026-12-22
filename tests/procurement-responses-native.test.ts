@@ -14,12 +14,16 @@ import { runNextJob } from "../src/lib/workflow/process";
 const expected=[["SS BOLT 16X70",30],["SS SELF LOCKING NUT M16",50],["MS TAPPING BOLT FULL THREAD M20X40",50],["MS NUT&BOLT 20X70",80],["MS NUT&BOLT 16X60",50],["MS NUT&BOLT 12X50",50],["MS NUT&BOLT 18X80",12]] as const;
 const seven="DEAR SIR,\n\nPLEASE QUOTE U SBETS PRICE FOR THE FOLLOWING ITEM.\n\n1.SS BOLT 16X70-30NOS\n\n2.SS SELF LOCKING NUT M16-50NOS\n\n3.MS TAPPING BOLT FULL THREAD M20X40-50NOS\n\n4.MS NUT&BOLT 20X70-80NOS\n\n5.MS NUT&BOLT 16X60-50NOS\n\n6.MS NUT&BOLT 12X50-50NOS\n\n7.MS NUT&BOLT 18X80-12NOS";
 afterEach(()=>{vi.unstubAllEnvs();vi.unstubAllGlobals()});
-it.each(["body","first-image","body-demand","image-demand","body-zero","body-full","body-partial","body-stale","body-bound","body-rfq","body-rfq-partial"] as const)("reaches a real scoped Responses tool from the Sales mailbox worker: %s",async(kind)=>{
+it.each(["body","first-image","body-demand","image-demand","body-zero","body-full","body-partial","body-stale","body-bound","body-rfq","body-rfq-partial","body-rfq-reply","body-rfq-revision"] as const)("reaches a real scoped Responses tool from the Sales mailbox worker: %s",async(kind)=>{
  expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");
  const org=await rawDb.organization.create({data:{slug:"responses-"+randomUUID(),name:"Local agent fixture"}});
  const sales="sales@responses-fixture.test",proc="proc@responses-fixture.test",from="new@buyer-fixture.test";
  const detailedBody=kind.startsWith("body-");
  const sourcing=kind.startsWith("body-rfq");
+ const hasReply=kind==="body-rfq-reply"||kind==="body-rfq-revision";
+ const revise=kind==="body-rfq-revision";let serial=1;
+ let nextReply:{to:string;subject:string;body:string;at:number;ref:string}|null=null;
+ const prices=["2.00","1.00","1.50","2.00","1.00","0.50","2.00"];
  const isImage=kind==="first-image"||kind==="image-demand";
  const request=!isImage?seven:"Please quote all items in the attached image.";
  const svg='<svg xmlns="http://www.w3.org/2000/svg" width="680" height="210"><rect width="680" height="210" fill="#fff"/><g fill="#111" font-family="Arial" font-size="20">'+[["Line","Description","Qty","Unit"],["1","Copper Pipe Clamp","34","PCS"],["2","Rubber Flat Washer","72","PCS"]].map((r,i)=>'<text y="'+(40+60*i)+'">'+r.map((cell,k)=>'<tspan x="'+[22,98,528,605][k]+'">'+cell+'</tspan>').join("")+'</text>').join("")+'</g></svg>';
@@ -43,6 +47,9 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
     const rows=[{sourceLine:1,description:"Copper Pipe Clamp",quantityText:"34",unitText:"PCS"},{sourceLine:2,description:"Rubber Flat Washer",quantityText:"72",unitText:"PCS"}];
     output=fc("save_extracted_demand",{sourceId:observation.data.attachments[0].id,sourceVersion:observation.data.sourceVersion,rows});
    } else if((detailedBody||kind==="image-demand")&&n===3&&observation.ok)output=fc("get_inventory_coverage",{lineIds:observation.recordIds});
+   if(hasReply&&(n===8||(revise&&n===12)))output=fc("read_supplier_reply",{});
+   if(hasReply&&(n===9||(revise&&n===13))&&observation?.ok)output=fc("record_supplier_offers",{sourceVersion:observation.data.sourceVersion,rows:expected.map(([description,quantity],i)=>({lineId:observation.data.lines.find((x:{lineNo:number})=>x.lineNo===i+1).id,description,quantityText:String(quantity),unitText:"NOS",priceText:revise&&serial===1&&i===0?"2.20":prices[i],currency:"AED",sourceLine:i+2}))});
+   if(revise&&n===10&&observation?.ok)output=fc("plan_and_queue_negotiation",{offerIds:observation.recordIds,request:"BEST_PRICE_AND_LEAD_TIME"});
    if(sourcing&&n===4&&observation.ok)output=fc("research_supplier_candidates",{lineIds:observation.recordIds});
    if(sourcing&&n===5&&observation.ok)output=fc("rank_supplier_candidates",{lineIds:observation.data.lineIds});
    if(sourcing&&n===6&&observation.ok)output=fc("prepare_and_queue_rfq",{planDigest:observation.data.planDigest});
@@ -52,15 +59,16 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
   const p=u.pathname.replace("/gmail/v1/users/me/","");
   if(u.origin==="https://gmail.googleapis.com"&&(!opts?.method||opts.method==="GET")){
    if(p==="profile")return Response.json({emailAddress:addr,historyId:"123"});
-   if(p==="messages")return Response.json({messages:addr===sales?[{id:"m-1"}]:[]});
-   if(p==="history")return Response.json({history:[],historyId:"123"});
+   if(p==="messages")return Response.json({messages:addr===sales?[{id:"m-1"}]:nextReply?[{id:"supplier-r"+serial}]:[]});
+   if(p==="history")return Response.json({history:addr===proc&&nextReply?[{id:"124",messagesAdded:[{message:{id:"supplier-r"+serial,threadId:"supplier-thread"}}]}]:[],historyId:nextReply?"124":"123"});
+   if(p==="messages/supplier-r"+serial&&addr===proc&&nextReply)return Response.json({id:"supplier-r"+serial,threadId:"supplier-thread",internalDate:String(nextReply.at),labelIds:["INBOX"],payload:{mimeType:"text/plain",headers:[{name:"From",value:nextReply.to},{name:"To",value:proc},{name:"Subject",value:nextReply.subject},{name:"In-Reply-To",value:nextReply.ref},{name:"Message-ID",value:"<offer-r"+serial+"@vendor-1.test>"}],body:{data:Buffer.from(nextReply.body).toString("base64url")}}});
    if(p==="messages/m-1/attachments/a"&&addr===sales)return Response.json({size:bytes.length,data:bytes.toString("base64url")});
    if(p==="messages/m-1"&&addr===sales)return Response.json({id:"m-1",threadId:"t-1",internalDate:String(Date.now()-5000),labelIds:["INBOX"],payload:{mimeType:"multipart/mixed",headers:[{name:"From",value:from},{name:"To",value:sales},{name:"Subject",value:"Request for quotation"},{name:"Message-ID",value:"<req@responses-fixture.test>"}],parts:[{mimeType:"text/plain",body:{size:Buffer.byteLength(request),data:Buffer.from(request).toString("base64url")}},...(isImage?[{mimeType:"image/jpeg",filename:"request.jpg",body:{attachmentId:"a",size:bytes.length}}]:[])]}});
   }
   unexpected.push(u.hostname);throw Error("Unexpected fixture boundary");
  }));
  await runWithTenant({organizationId:org.id,source:"test"},async()=>{
-  await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",allowNonbindingRfq:sourcing,allowSalesText:true,allowSalesImages:kind==="image-demand",mailbox:sales})}});
+  await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",negotiationWindow:{startHour:0,endHour:24,minIntervalMinutes:1440,maximumAgeHours:24},allowNonbindingRfq:sourcing,allowProcurementText:hasReply,procurementMailbox:proc,allowSalesText:true,allowSalesImages:kind==="image-demand",mailbox:sales})}});
   const bindings:Array<{buyerAddress:string;description:string;orderUnit:string;productId:string;sku:string;validUntil:string}>=[];
   if(detailedBody&&kind!=="body-demand"){
    await db.contact.create({data:{email:from,kind:"CUSTOMER"}});
@@ -79,7 +87,7 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
     await db.supplierProduct.createMany({data:expected.map(([description],i)=>({supplierId:supplier.id,title:description,sku:"CONTROL-"+n+"-"+i,sourceUrl:"https://vendor-"+n+".test/catalogue/"+i,lastSeenAt:new Date(Date.now()-60000)}))});
    }
   }
-  await db.sourcingPolicy.create({data:{organizationId:org.id,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",outreachEnabled:sourcing,pausedAt:null,escalationJson:JSON.stringify({allowFreshSearch:false,optionInventoryBindings:bindings})}});
+  await db.sourcingPolicy.create({data:{organizationId:org.id,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",outreachEnabled:sourcing,followUpEnabled:revise,negotiationEnabled:revise,maxNegotiationRounds:1,pausedAt:null,escalationJson:JSON.stringify({allowFreshSearch:false,optionInventoryBindings:bindings})}});
   for(const [role,addr,token] of [["SALES",sales,"qa-sales"],["PROCUREMENT",proc,"qa-proc"]] as const)
    await saveMailboxConnection({role,provider:"GMAIL",address:addr,status:"CONNECTED",config:{accountEmail:addr,googleSubject:role,sendingEnabled:sourcing&&role==="PROCUREMENT",grantedScopes:["https://www.googleapis.com/auth/gmail.readonly",...(sourcing&&role==="PROCUREMENT"?["https://www.googleapis.com/auth/gmail.send"]:[])]},secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(Date.now()+3600000)}});
   expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true,processed:1});
@@ -117,7 +125,30 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
    await runNextJob("qa-second-worker",{organizationId:org.id,types:["EXTRACT_ENQUIRY"]});
    expect(getRecordedTransportMessages()).toHaveLength(2);expect(await db.sourcingMessage.count({where:{kind:"RFQ_INITIAL"}})).toBe(2);
   }
-  expect(calls.length).toBe(sourcing?7:detailedBody||kind==="image-demand"?4:2);
+  if(hasReply){
+   const rfq=await db.sourcingMessage.findFirstOrThrow({where:{kind:"RFQ_INITIAL",recipient:"quotes@vendor-1.test"}});
+   const text=["Current offer",...expected.map(([d,q],i)=>(i+1)+". "+d+" | "+q+" NOS | AED "+(revise&&i===0?"2.20":prices[i])+" each")].join("\n");
+   nextReply={to:rfq.recipient,subject:"Re: "+rfq.subject,body:text,at:Date.now(),ref:rfq.providerMessageId!};
+   expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true});
+   const replyJob=await db.backgroundJob.findFirst({where:{type:"PROCUREMENT_AGENT_REPLY"}});
+   expect(replyJob?.status).toBe("QUEUED");expect(await db.sourcingOfferVersion.count()).toBe(0);
+   await runNextJob("qa-reply-event",{organizationId:org.id,types:["PROCUREMENT_AGENT_REPLY" as never]});
+   const offers=await db.sourcingOfferVersion.findMany({orderBy:{enquiryItemId:"asc"}});
+   const items=await db.enquiryItem.findMany({orderBy:{lineNo:"asc"}});
+   expect(items.map(item=>{const v=offers.find(o=>o.enquiryItemId===item.id);return [Number(v?.unitPrice),v?.currency,v?.version]})).toEqual(prices.map((p,i)=>[Number(revise&&i===0?"2.20":p),"AED",1]));
+   expect(offers.every(o=>!o.eligible&&o.sourceReplyId)).toBe(true);expect(getRecordedTransportMessages()).toHaveLength(revise?3:2);
+   if(revise){
+    const negotiation=getRecordedTransportMessages()[2];expect(negotiation.to).toBe(rfq.recipient);expect(negotiation.text).toMatch(/best.*unit price/i);
+    expect(negotiation.text).not.toMatch(/competitor|we (?:accept|place|confirm an order)|margin/i);
+    serial=2;nextReply={...nextReply,body:["Revised current offer",...expected.map(([d,q],i)=>(i+1)+". "+d+" | "+q+" NOS | AED "+prices[i]+" each")].join("\n"),at:Date.now(),subject:"Re: "+negotiation.subject,ref:negotiation.providerMessageId!};
+    await syncEmailIntake({trigger:"poll"});await runNextJob("qa-revision",{organizationId:org.id,types:["PROCUREMENT_AGENT_REPLY"]});
+    const all=await db.sourcingOfferVersion.findMany({orderBy:{version:"asc"}});
+    expect(all).toHaveLength(14);expect(all.filter(v=>v.enquiryItemId===items[0].id).map(v=>[v.version,Number(v.unitPrice)])).toEqual([[1,2.2],[2,2]]);
+    expect(all.every(v=>!v.eligible)).toBe(true);
+    expect(getRecordedTransportMessages()).toHaveLength(3);
+   }
+  }
+  expect(calls.length).toBe(revise?14:hasReply?10:sourcing?7:detailedBody||kind==="image-demand"?4:2);
   expect(calls[0].tools.map(t=>t.name)).toContain("read_request");expect(calls[0].store).toBe(false);
   const out=calls[1].input.find(i=>i.type==="function_call_output"&&i.call_id==="call_read_1");
   const rawOut=out?.output;const result=JSON.parse(String(Array.isArray(rawOut)?rawOut.find(v=>v.type==="input_text")?.text:rawOut));expect(result).toMatchObject({ok:true,code:"CURRENT_REQUEST",data:{body:request}});
@@ -126,7 +157,7 @@ it.each(["body","first-image","body-demand","image-demand","body-zero","body-ful
   expect(events.some(e=>e.type==="PROC_AGENT_COMPLETED")).toBe(false);expect(JSON.stringify(events)).not.toContain("data:image");
   if(kind==="first-image")expect(JSON.stringify(calls)).not.toContain("data:image");
   expect(JSON.stringify(events)).not.toContain(request);expect(JSON.stringify(calls)).not.toContain(from);
-  expect(await db.outboundMessage.count()).toBe(sourcing?2:0);expect(await db.purchaseOrder.count()).toBe(0);
+  expect(await db.outboundMessage.count()).toBe(revise?3:sourcing?2:0);expect(await db.purchaseOrder.count()).toBe(0);
   expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY"}})).toBe(0);expect(unexpected).toEqual([]);
  });
 },90000);
