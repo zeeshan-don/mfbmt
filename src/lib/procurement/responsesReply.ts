@@ -162,7 +162,7 @@ export async function runResponsesReply(j:Job){
   const outputs=await db.$transaction(async tx=>{
    const scope=await authorized(tx,org,j);if(!scope)throw Error("REPLY_SCOPE_CHANGED");const {event,thread,d,lines,supplier}=scope;
    const usage=reply.usage;
-   await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,provider:"openai",model:cfg.model,jobType:"procurement.reply.responses",inputTokens:usage?.input_tokens??0,outputTokens:usage?.output_tokens??0,estimatedCostUsd:usage?(usage.input_tokens*cfg.inputRate+usage.output_tokens*cfg.outputRate)/1000000:null,success:!reply.issue}});
+   await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,provider:cfg.provider??"openai",model:cfg.model,jobType:"procurement.reply.responses",inputTokens:usage?.input_tokens??0,outputTokens:usage?.output_tokens??0,estimatedCostUsd:usage?(usage.input_tokens*cfg.inputRate+usage.output_tokens*cfg.outputRate)/1000000:null,success:!reply.issue}});
    const list:Record<string,unknown>[]=[];if(reply.issue)return list;
    for(const c of reply.calls){
     let args:unknown;try{args=JSON.parse(c.arguments)}catch{}

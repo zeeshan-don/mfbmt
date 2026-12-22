@@ -137,7 +137,7 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
    if(!s||s.calls!==pre.n||s.sourceVersion!==src.version||!src.data)throw Error("AGENT_SCOPE_CHANGED");
    s.lastResponseId=reply.id;
    const usage=reply.usage,estimated=usage?(usage.input_tokens*cfg.inputRate+usage.output_tokens*cfg.outputRate)/1e6:null;
-   await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.responses",model:cfg.model,provider:"openai",inputTokens:usage?.input_tokens??0,outputTokens:usage?.output_tokens??0,estimatedCostUsd:estimated,success:!reply.issue}});
+   await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.responses",model:cfg.model,provider:cfg.provider??"openai",inputTokens:usage?.input_tokens??0,outputTokens:usage?.output_tokens??0,estimatedCostUsd:estimated,success:!reply.issue}});
    const out:Record<string,unknown>[]=[];
    if(!reply.issue)for(const call of reply.calls){
     let args:unknown;try{args=JSON.parse(call.arguments)}catch{args=undefined}
