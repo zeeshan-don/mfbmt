@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useExactMockOutboundRecipients } from "./exact-mocked-outbound-fixture";
 
 const mocks = vi.hoisted(() => ({
   resolveSendMailbox: vi.fn(),
@@ -34,16 +35,19 @@ const mailbox = (address: string) => ({
 });
 
 const address = "sales@example.test";
+const buyer = "buyer@example.test";
+const supplier = "supplier@example.test";
 const quote = {
   kind: "CUSTOMER_QUOTE",
   mailboxRole: "SALES",
   from: address,
-  to: "buyer@example.test",
+  to: buyer,
   subject: "Quote",
   text: "Approved quote",
 } as const;
 
 describe("send-time split mailbox identity", () => {
+  useExactMockOutboundRecipients(buyer, supplier);
   beforeEach(() => {
     vi.resetAllMocks();
     vi.stubEnv("NODE_ENV", "development");
@@ -124,7 +128,7 @@ describe("send-time split mailbox identity", () => {
     mocks.fetch.mockReset().mockResolvedValueOnce(Response.json({error:{message}},{status}));
 
     await expect(deliverThroughTransport({
-      kind:"RFQ_INITIAL",mailboxRole:"PROCUREMENT",from:procurement,to:"supplier@example.test",
+      kind:"RFQ_INITIAL",mailboxRole:"PROCUREMENT",from:procurement,to:supplier,
       subject:"Synthetic grouped RFQ",text:"M10 bolt, 12 pcs; M12 nut, 4 pcs. Quote delivered price and lead time.",
     })).resolves.toMatchObject({outcome,error:message});
     expect(mocks.resolveSendMailbox.mock.calls).toEqual([["PROCUREMENT"],["PROCUREMENT"]]);

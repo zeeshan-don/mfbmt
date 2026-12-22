@@ -1,4 +1,5 @@
 import {beforeEach,describe,expect,it,vi} from "vitest";
+import { useExactMockOutboundRecipients } from "./exact-mocked-outbound-fixture";
 import {prepareCustomerPriceReply, priceReplyReviewKey, renderPriceReply, sendCustomerPriceReply, sendCustomerPriceReplyEmail} from "../src/lib/pricing/customerPriceReply";
 const f=vi.hoisted(()=>({
  db:{outboundMessage:{updateMany:vi.fn()},sourcingPolicy:{findUnique:vi.fn()},customerPriceReply:{findFirst:vi.fn(),createMany:vi.fn(),updateMany:vi.fn()},message:{findUnique:vi.fn(),findFirst:vi.fn()},whatsAppPriceMessage:{findFirst:vi.fn()},product:{findFirst:vi.fn(),findMany:vi.fn()}},
@@ -19,10 +20,12 @@ const now=new Date(),version=new Date(+now-600_000);
 const product={id:"p",sku:"B-1",organizationId:"org-A",name:"Bolt B-1",unit:"pcs"};
 const approved={organizationId:"org-A",active:true,unit:"pcs",validUntil:new Date(+now+86400000),quantityLimit:100,taxTreatment:"INCLUDED",amountFils:100,updatedAt:version,autoReply:true};
 const stock={organizationId:"org-A",quantityOnHand:100,quantityReserved:0,lastUpdatedAt:now};
-const message={id:"m",organizationId:"org-A",channel:"WHATSAPP",fromAddress:"971501234567",toPhoneNumberId:"wa",body:"Price for 25 x B-1",direction:"INBOUND",classification:"RFQ",bodyRetained:true,rawMeta:'{"whatsappPriceEligible":true}',receivedAt:new Date(+now-120000),createdAt:new Date(+now-120000),conversationId:"c",conversation:{contact:{kind:"CUSTOMER"}},externalMessageId:"ext",enquiry:{id:"e",organizationId:"org-A",items:[],archivedAt:null,isDemo:false},_count:{attachments:0}};
+const fixturePhone = "12025550117";
+const fixtureEmail = "buyer@example.test";
+const message={id:"m",organizationId:"org-A",channel:"WHATSAPP",fromAddress:fixturePhone,toPhoneNumberId:"wa",body:"Price for 25 x B-1",direction:"INBOUND",classification:"RFQ",bodyRetained:true,rawMeta:'{"whatsappPriceEligible":true}',receivedAt:new Date(+now-120000),createdAt:new Date(+now-120000),conversationId:"c",conversation:{contact:{kind:"CUSTOMER"}},externalMessageId:"ext",enquiry:{id:"e",organizationId:"org-A",items:[],archivedAt:null,isDemo:false},_count:{attachments:0}};
 const draft={id:"d",messageId:"m",productId:"p",unit:"pcs",quantity:25,exactTextMatch:true,status:"DRAFT",priceVersion:version,body:renderPriceReply({product:product.name,quantity:25,unit:"pcs",amountFils:100,taxTreatment:"INCLUDED"}),message};
 function setPolicy(mode:string|null){f.db.sourcingPolicy.findUnique.mockResolvedValue(mode===null?null:{commercialWorkflow:mode});}
-function emailDraft(){return {...draft,message:{...message,channel:"EMAIL",fromAddress:"buyer@example.test"}};}
+function emailDraft(){return {...draft,message:{...message,channel:"EMAIL",fromAddress:fixtureEmail}};}
 function noDelivery(){expect(f.sendEmail).not.toHaveBeenCalled();expect(f.sendWA).not.toHaveBeenCalled();}
 beforeEach(()=>{vi.resetAllMocks();f.getMode.mockResolvedValue("AUTO");setPolicy("OWNER_APPROVAL");
  f.db.message.findUnique.mockResolvedValue(message);f.db.product.findMany.mockResolvedValue([{id:"p"}]);
@@ -33,6 +36,7 @@ beforeEach(()=>{vi.resetAllMocks();f.getMode.mockResolvedValue("AUTO");setPolicy
  f.outbox.mockImplementation(async(_input,callback)=>{const op=await callback();return {messageId:"ledger",status:op.outcome==="FAILED_SAFE"?"EXHAUSTED":op.outcome,detail:op.error??"mock"};});
 });
 describe("final purchase / customer pricing boundary: price shortcut",()=>{
+ useExactMockOutboundRecipients(fixturePhone, fixtureEmail);
  it("prepares exact approved in-stock WhatsApp price without queuing a send for OWNER_APPROVAL",async()=>{
   expect(await prepareCustomerPriceReply("e")).toBe("d");expect(f.db.customerPriceReply.createMany).toHaveBeenCalledOnce();
   expect(f.db.sourcingPolicy.findUnique).toHaveBeenCalledWith({where:{organizationId:"org-A"},select:{commercialWorkflow:true}});
@@ -68,7 +72,7 @@ describe("final purchase / customer pricing boundary: price shortcut",()=>{
   setPolicy(mode);const email=emailDraft();f.db.customerPriceReply.findFirst.mockResolvedValue(email);
   for(const review of [null,"","outdated"]) expect((await sendCustomerPriceReplyEmail("d",review)).ok).toBe(false);
   noDelivery();expect((await sendCustomerPriceReplyEmail("d",priceReplyReviewKey(email))).ok).toBe(true);
-  expect(f.sendEmail).toHaveBeenCalledWith(expect.objectContaining({to:"buyer@example.test",mailboxRole:"SALES",text:email.body}));expect(f.sendWA).not.toHaveBeenCalled();});
+  expect(f.sendEmail).toHaveBeenCalledWith(expect.objectContaining({to:fixtureEmail,mailboxRole:"SALES",text:email.body}));expect(f.sendWA).not.toHaveBeenCalled();});
 });
 const fullName = "M12 × 50 mm A4-70 stainless-steel hex bolt";
 const asciiName = fullName.replace("×", "x");
