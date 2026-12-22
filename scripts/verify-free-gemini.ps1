@@ -3,6 +3,7 @@
 param([Parameter(Mandatory=$true)][string]$VerifiedProject,
       [Parameter(Mandatory=$true)][string]$VerifiedKeySuffix,
       [Parameter(Mandatory=$true)][switch]$VerifiedFreeModelQuota,
+      [switch]$ReplyOnly,
       [int]$Port=57251)
 $ErrorActionPreference='Stop'
 if(!$VerifiedFreeModelQuota -or $VerifiedProject -ne 'Gemini Project' -or $VerifiedKeySuffix -cnotmatch '^[A-Za-z0-9_-]{4}$' -or $Port -lt 50000 -or $Port -gt 65000){throw 'Independently match Free (not Payment required), the exact masked key and positive model quota in AI Studio before this run'}
@@ -18,6 +19,10 @@ $key=$Matches[1];$text=$null
 if(!$key.EndsWith($VerifiedKeySuffix,[StringComparison]::Ordinal)){throw 'The key does not match the separately verified Free project'}
 $sha=(git rev-parse HEAD).Trim();git diff --quiet HEAD -- 'src' 'tests' 'scripts/verify-free-gemini.ps1';if($LASTEXITCODE -ne 0){throw 'Freeze the tested source before live validation'}
 $work=Join-Path $root ('tmp-verify/gemini-free-once-'+$sha.Substring(0,12));if(Test-Path -LiteralPath $work){throw 'This revision has a prior run; do not repeat automatically'}
+if($ReplyOnly){
+ $old=Join-Path $root 'tmp-verify/gemini-free-once-ebd06f7969b5/gemini-turn-evidence.json'
+ if(!(Test-Path -LiteralPath $old -PathType Leaf) -or (Get-FileHash -LiteralPath $old).Hash -ne 'BEF9DCD043CCC58A9C6C8B169E87A17658E0B1D0821E898B9634080D3A5BC409'){throw 'Prior synthetic RFQ receipt changed or missing; refuse reconstruction'}
+}
 $pg=Join-Path $env:ProgramFiles 'PostgreSQL/16/bin';if(!(Test-Path -LiteralPath (Join-Path $pg 'pg_ctl.exe'))){throw 'Local PostgreSQL 16 is required'}
 if([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains $Port){throw 'Loopback fixture port is busy'}
 [void](New-Item -ItemType Directory -Path $work)
@@ -32,7 +37,8 @@ try{
  & (Join-Path $pg 'pg_ctl.exe') -D $cluster -l (Join-Path $work 'postgres.log') -o "-h 127.0.0.1 -p $Port" -w start;if($LASTEXITCODE -ne 0){throw 'Disposable cluster did not start'};$running=$true
  & (Join-Path $pg 'createdb.exe') -h 127.0.0.1 -p $Port -U postgres mfbmt_test;if($LASTEXITCODE -ne 0){throw 'Disposable database did not initialize'}
  $env:ARGUS_TEST_GEMINI_LIVE='SYNTHETIC_FREE_PROJECT_VERIFIED';$env:ARGUS_TEST_GEMINI_MODEL_QUOTA='VERIFIED_FREE';$env:ARGUS_TEST_GEMINI_KEY=$key;$key=$null
- & node './node_modules/vitest/vitest.mjs' run --maxWorkers=1 'tests/procurement-responses-native.test.ts' '-t' 'body-rfq-ordinary-buyer-po-gemini-live$' *> (Join-Path $work 'test.log')
+ $case=if($ReplyOnly){'body-rfq-gemini-reply-only-live$'}else{'body-rfq-ordinary-buyer-po-gemini-live$'}
+ & node './node_modules/vitest/vitest.mjs' run --maxWorkers=1 'tests/procurement-responses-native.test.ts' '-t' $case *> (Join-Path $work 'test.log')
  $exit=$LASTEXITCODE
 }finally{
  $env:ARGUS_TEST_GEMINI_KEY=$null;$key=$null
