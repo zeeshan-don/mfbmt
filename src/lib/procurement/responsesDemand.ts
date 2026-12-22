@@ -15,6 +15,22 @@ const batch=z.object({sourceId:z.string().min(1).max(200),sourceVersion:z.string
 const ids=z.object({lineIds:z.array(z.string().min(1).max(180)).min(1).max(20)}).strict();
 const normalized=(s:string)=>s.trim().replace(/\s+/g," ");
 const rx=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+// A conservative worklist, not an extractor: numbered or quantity-shaped source
+// lines are candidates for interpretation, not product facts. Only saveBodyDemand
+// may bind facts; retries reconstruct the cursor from tenant/source-bound rows.
+export async function sourceWorklist(tx:Tx,org:string,enquiryId:string,src:Current,raster:RasterProof|null){
+ const physical=src.body.split(/\r?\n/),indices=raster?raster.rows.map((_,i)=>i+1):physical.flatMap((line,i)=>{
+  const s=line.trim(),end=/(\d(?:[\d,.]*\d)?)\s*([a-z]{1,12})[.;]?\s*$/i.exec(s),start=/^(\d(?:[\d,.]*\d)?)\s+([a-z]{1,12})\s+.+/i.exec(s);
+  return /^\d{1,4}[.)]\s*[\p{L}]/u.test(s)||(end&&procurementUnit(end[2]))||(start&&procurementUnit(start[2]))?[i+1]:[];
+ });
+ const rows=await tx.enquiryItem.findMany({where:{organizationId:org,enquiryId,retiredAt:null,sourceKey:{startsWith:"responses:"+src.sourceId+":"}},select:{id:true,extractedJson:true,inventoryCheckedAt:true},orderBy:[{lineNo:"asc"},{id:"asc"}]});
+ const assigned=new Set<number>(),unchecked:string[]=[];let current=0;
+ for(const row of rows){const e=JSON.parse(row.extractedJson??"{}");if(e.sourceVersion!==src.sourceVersion)continue;current++;
+  if(raster?e.raster?.attachmentId===raster.id:!e.raster)assigned.add(e.sourceLine);
+  if(!row.inventoryCheckedAt)unchecked.push(row.id);}
+ const pending=indices.filter(i=>!assigned.has(i));
+ return {pendingSourceLines:pending.slice(0,20),remainingSourceLineCount:pending.length,uncheckedLineIds:unchecked.slice(0,20),uncheckedLineCount:unchecked.length,storedRows:current,batchSize:20};
+}
 // The model interprets the request. This adapter only binds an exact literal pair and a full description
 // back to the same current physical source line. Never infer a unit, item specification or missing count.
 export async function saveBodyDemand(tx:Tx,org:string,enquiryId:string,src:Current,args:unknown,raster:RasterProof|null=null):Promise<Result>{
