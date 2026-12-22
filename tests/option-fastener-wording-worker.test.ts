@@ -39,6 +39,24 @@ it("matches explicit equivalent metric wording without assuming a missing or con
  expect(optionSellerCapability("MS NUT&BOLT 16X70","We supply MS nut and bolt 16 x 75")).toBe(false);
 });
 
+it("keeps supply evidence on the product record, including unstructured and metric items",()=>{
+ const weak="SS SELF LOCKING NUT M16";
+ for(const d of [weak,request]){
+  for(const bad of [
+   "Our current catalogue\nDiscontinued products:\n"+d,
+   "Our current catalogue\nNon-selling document:\n"+d,
+   "Our current catalogue\nCustomer enquiry received:\nProduct: "+d,
+   "Our current catalogue\nWS-01 | Flat washers | "+d,
+   "We supply flat washers. Another source lists "+d,
+   "Reference only:\nWe supply "+d,
+   "Request a quote\n"+d
+  ])expect(optionSellerCapability(d,bad),bad).toBe(false);
+  for(const good of ["We supply "+d,"Our catalogue\nProduct: "+d,"Our current catalogue\nWS-01 | Flat washers | optional\nPR-01 | "+d,
+   "Our catalogue\nCustomer enquiry received:\nOur current catalogue\nProduct: "+d])
+   expect(optionSellerCapability(d,good),good).toBe(true);
+ }
+});
+
 const bundleRequest="MS NUT&BOLT 20X70";
 const bundleEquivalent="We supply mild-steel bolt designation 20 × 70, supplied with matching mild steel nut.";
 const bundleMissing=bundleEquivalent.replace("matching mild steel nut","matching nut");
@@ -85,6 +103,8 @@ it.each([
  const catalogue=[
   ["exact",exact],["equivalent",rephrased],["missing",withoutThread],["conflict",contradict],
   ["reference",rephrased.replace("We supply ","Manufacturer reference: ")],
+  ["retired-section","Our current catalogue\nDiscontinued products:\n"+request],
+  ["buyer-section","Our current catalogue\nCustomer enquiry received:\nProduct: "+request],
  ] as const;
  const address=(id:string)=>"sales@"+id+"-wording.test";
  const listing=(id:string,text:string):SourcingCandidate=>{
@@ -151,6 +171,6 @@ it.each([
    expect(search).toHaveBeenCalledTimes(1);
    expect(fetch).not.toHaveBeenCalled();
    console.log("OPTIONS_WORDING_LOCAL",JSON.stringify({family,sourceLines:1,exact1:1,equivalent1:1,
-     unprovedCompetingCatalogues:3,qualifiedCommercialOffers:0,transport:0,network:0}));
+     unprovedCompetingCatalogues:catalogue.length-rows.length,qualifiedCommercialOffers:0,transport:0,network:0}));
  });}finally{search.mockRestore();available.mockRestore();fetch.mockRestore();}
 },90000);
