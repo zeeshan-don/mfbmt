@@ -948,17 +948,30 @@ export async function extractEnquiryById(
         authenticationFailure ? "The email reported an authentication failure. The original images were not sent to AI." :
         !sourceEmailFrom.address || linked.length>1 || Boolean(enquiry.contactId && linked.every(c=>c.id!==enquiry.contactId))
           ? "The linked contact does not reliably identify this image sender. No images were sent to AI." :
-        sourceIncomplete ? "The provider did not supply the complete attachment set. No images were sent to AI." :
+        sourceIncomplete ? (sourceMeta.attachmentFetchIncomplete
+          ? "The provider did not supply the complete attachment set. No images were sent to AI."
+          : "The retained email body may be truncated. No attachments were sent to AI.") :
         sourceHistoryHold || inboundOfficeEmail&&authored?.hasHistoricalBody ? sourceHistoryReason :
+        !sourceMatches || !sourceMessage.bodyRetained ? "The retained email could not be verified against this enquiry. No attachments were sent to AI." :
         !packageResult || packageResult.documents.length!==enquiry.attachments.length ||
           packageResult.documents.some(r=>r.originalBytesVerified!==true || r.analysis.extensionMismatch || r.analysis.declaredMimeMismatch || ["FAILED","PASSWORD_PROTECTED","UNSUPPORTED"].includes(r.analysis.processingStatus))
           ? "The original image could not be fully retrieved or validated. No images were sent to AI." :
           inboundOfficeEmail ? "The current document schedule could not be verified locally. No files were sent to AI." :
-          "The sender or complete image source is not established. No images were sent to AI.";
+          linked.length===0 || linked[0].kind==="UNKNOWN"
+            ? "The sender is not a confirmed contact for this workspace. Argus kept the original images and did not send them to AI."
+            : "The email address is not linked to a confirmed buyer in this workspace. Argus kept the original images and did not send them to AI.";
+      const storedExtraction=parseJson<Record<string,unknown>|null>(enquiry.extractedJson,null)??{};
+      const previousProcurement=storedExtraction.procurement;
+      const previousPacket=previousProcurement && typeof previousProcurement==="object" && !Array.isArray(previousProcurement)
+        ? previousProcurement as Record<string,unknown> : {};
+      const previousIssues=Array.isArray(previousPacket.issues)?previousPacket.issues.filter((issue):issue is string=>typeof issue==="string"):[];
+      // Keep the evidence contract and explicitly revoke any old ordered
+      // raster proof. The issue prevents a later item edit clearing this hold.
+      const procurement={...previousPacket,orderedRasterVerification:null,issues:[...new Set([...previousIssues,reason])]};
       if(updateEnquiryStatus) await db.enquiry.updateMany({
         where:{id:enquiry.id,contactId:enquiry.contactId,rawText:enquiry.rawText,status:{in:["NEW","EXTRACTING","NEEDS_REVIEW","READY"]}},
         data:{status:"NEEDS_REVIEW",requiresReview:true,reviewReason:reason,
-          extractedJson:stringifyJson({...parseJson<Record<string,unknown>>(enquiry.extractedJson,{}),argusUnknownImageHold:imageHold,firstContactProducts,firstContactOffice:officeLocal})},
+          extractedJson:stringifyJson({...storedExtraction,procurement,argusUnknownImageHold:imageHold,firstContactProducts,firstContactOffice:officeLocal})},
       });
       await options.onTerminalEmailExtraction?.(true);
       return {items:enquiry.items.length,requiresReview:true};
