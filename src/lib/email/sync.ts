@@ -199,7 +199,7 @@ export type SyncResult = {
   mailboxes?: Array<{ role: string; address: string; ok: boolean; processed: number; skipped: number; failed: number; detail: string }>;
 };
 
-type MailboxContext = { role: MailboxRole; address: string; connectionId?: string;trial?:TrialRoute } | null;
+type MailboxContext = { role: MailboxRole; address: string; connectionId?: string;trial?:TrialRoute;receiptMid?:string } | null;
 
 const emptyResult = (detail: string, ok = false): SyncResult => ({
   ok,
@@ -222,7 +222,7 @@ export async function syncEmailIntake(
   const lock = await withMutex(lockKey, async () => {
     const splitMailboxes = await listMailboxConnections();
     const route=trialRoute(ownerTenant);
-    if(route&&!trialRoles(route,splitMailboxes))return emptyResult("Trial roles do not match. No mailbox was polled.");
+    if(route&&(splitMailboxes.some(m=>m.organizationId!==ownerTenant)||!trialRoles(route,splitMailboxes)))return emptyResult("Trial roles do not match. No mailbox was polled.");
     if(route?.mode==="stage"&&splitMailboxes.some(m=>m.status!=="CONNECTED"))return emptyResult("Both trial roles must be connected. No mailbox was polled.");
     if (splitMailboxes.length > 0) {
       return syncSplitMailboxes(splitMailboxes, options.trigger ?? "poll");
@@ -309,6 +309,7 @@ async function syncOneSplitMailbox(row: MailboxRow, trigger: "poll" | "push" | "
   const role = row.role as MailboxRole;
   const trial=trialRoute(row.organizationId);const context: MailboxContext = { role, address: row.address, connectionId: row.id,...(trial?{trial}:{}) };
   const config = parseJson<EmailConfig>(row.configJson ?? "{}", {});
+  if(trial?.mode==="stage"&&trial.exactIdTrial&&!(await import("./exactTrialReceipts")).trialLaneReceipts(trial,row,config.trialCursor).length)return emptyResult("No exact receipt authorized for this role; its credential was not accessed.",true);
   const provider = row.provider === "GMAIL" ? "gmail" : row.provider === "ZOHO_MAIL" ? "zoho" : "microsoft365";
   const token = await getMailboxAccessToken(row);
   if (!token) {
@@ -323,7 +324,7 @@ async function syncOneSplitMailbox(row: MailboxRow, trigger: "poll" | "push" | "
       : `${role} mailbox changed during sync. Its latest settings were kept.`);
   }
   let scoped:InternalSyncResult|undefined;
-  if(trial?.mode==="stage"){const scan=await pollTrial(trial,row,token,config.trialCursor,id=>gmailMessage(token,id,context),m=>graphIngest(token,m,context),GRAPH_SELECT,async(ref,conversation)=>{const sent=await db.sourcingMessage.findMany({where:{organizationId:row.organizationId,kind:{in:["RFQ_INITIAL","NEGOTIATION","CLARIFICATION","RFQ_AMENDMENT"]},status:"SENT",mailboxRole:"PROCUREMENT",senderAddress:trial.procurement,recipient:trial.supplier,providerThreadId:conversation,providerMessageId:{not:null},subject:{contains:ref},sentAt:{gte:new Date(trial.since),lte:new Date(trial.until)}},select:{enquiryId:true,subject:true,providerMessageId:true},take:21});return issuedTrialReply(trial,ref,sent);});scoped={ok:true,processed:scan.processed,skipped:scan.skipped,failed:0,detail:"Dedicated trial route only",initialCompleted:true,nextConfig:{trialCursor:scan.cursor}};}
+  if(trial?.mode==="stage"){const scan=await pollTrial(trial,row,token,config.trialCursor,(id,receiptMid)=>gmailMessage(token,id,{...context,receiptMid}),m=>graphIngest(token,m,context),GRAPH_SELECT,async(ref,conversation)=>{const sent=await db.sourcingMessage.findMany({where:{organizationId:row.organizationId,kind:{in:["RFQ_INITIAL","NEGOTIATION","CLARIFICATION","RFQ_AMENDMENT"]},status:"SENT",mailboxRole:"PROCUREMENT",senderAddress:trial.procurement,recipient:trial.supplier,providerThreadId:conversation,providerMessageId:{not:null},subject:{contains:ref},sentAt:{gte:new Date(trial.since),lte:new Date(trial.until)}},select:{enquiryId:true,subject:true,providerMessageId:true},take:21});return issuedTrialReply(trial,ref,sent);});scoped={ok:true,processed:scan.processed,skipped:scan.skipped,failed:0,detail:"Dedicated trial route only",initialCompleted:true,nextConfig:{trialCursor:scan.cursor}};}
   const result = scoped??(
     provider === "gmail"
       ? await syncGmail(token, config, trigger, context)
@@ -447,6 +448,15 @@ async function gmailMessage(
   mailboxContext: MailboxContext = null,
   attachmentRetry?: GmailAttachmentPollRetry,
 ): Promise<{ ok: true; ingested: boolean } | { ok: false; error: string }> {
+  const excluded=mailboxContext?.trial;
+  if(excluded?.mode==="exclude"&&excluded.exactIdTrial){
+    // Identify a test message without fetching its content. On metadata errors, do not fall through.
+    const u=new URL("https://gmail.googleapis.com/gmail/v1/users/me/messages/"+encodeURIComponent(id));u.searchParams.set("format","metadata");for(const k of ["From","To","Subject","Message-ID"])u.searchParams.append("metadataHeaders",k);
+    const res=await fetch(u,{headers:{Authorization:"Bearer "+token},cache:"no-store",redirect:"error",signal:AbortSignal.timeout(8000)});
+    if(!res.ok)return {ok:false,error:"Protected Gmail envelope lookup failed; message not read."};
+    const m=await res.json();if(m.id!==id||!Array.isArray(m.payload?.headers))return {ok:false,error:"Invalid protected Gmail envelope; message not read."};
+    if(excludeIncoming(excluded,mailboxContext!.role,singleMailboxCheckAddress(header(m.payload,"From")),singleMailboxCheckAddress(header(m.payload,"To")),header(m.payload,"Subject")??undefined,header(m.payload,"Message-ID")??undefined))return {ok:true,ingested:false};
+  }
   const fetchMessage = async () => fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=full`, {
     ...(mailboxContext?.trial?{redirect:"error" as const}:{}),headers: { Authorization: `Bearer ${token}` },
     cache: "no-store",
@@ -494,8 +504,8 @@ async function gmailMessage(
     labelIds?: string[];
     payload?: GmailPart;
   };
-  if(mailboxContext?.trial?.mode==="stage"&&(Date.parse(mailboxContext.trial.until)<=Date.now()||!gmailAllowed(mailboxContext.trial,message,id)))return {ok:true,ingested:false};
-  if(mailboxContext?.trial?.mode==="exclude"&&excludeIncoming(mailboxContext.trial,mailboxContext.role,singleMailboxCheckAddress(header(message.payload??{},"From")),singleMailboxCheckAddress(header(message.payload??{},"To")),header(message.payload??{},"Subject")??undefined))return {ok:true,ingested:false};
+  if(mailboxContext?.trial?.mode==="stage"&&(Date.parse(mailboxContext.trial.until)<=Date.now()||!gmailAllowed(mailboxContext.trial,message,id,mailboxContext.receiptMid)))return {ok:true,ingested:false};
+  if(mailboxContext?.trial?.mode==="exclude"&&excludeIncoming(mailboxContext.trial,mailboxContext.role,singleMailboxCheckAddress(header(message.payload??{},"From")),singleMailboxCheckAddress(header(message.payload??{},"To")),header(message.payload??{},"Subject")??undefined,header(message.payload??{},"Message-ID")??undefined))return {ok:true,ingested:false};
   if (mailboxContext && message.labelIds?.some((label) => ["DRAFT", "SENT", "SPAM", "TRASH"].includes(label))) {
     return { ok: true, ingested: false };
   }
@@ -990,7 +1000,7 @@ type MessageOutcome = {
 };
 
 async function graphIngest(token: string, message: GraphMessage, mailboxContext: MailboxContext = null): Promise<MessageOutcome> {
-  if(mailboxContext?.trial?.mode==="exclude"&&excludeIncoming(mailboxContext.trial,mailboxContext.role,message.from?.emailAddress?.address?.toLowerCase()??null,message.toRecipients?.length===1?message.toRecipients[0].emailAddress?.address?.toLowerCase()??null:null,message.subject))return {ingested:false,ignored:true,outcome:"IGNORED",attachmentsProcessed:0,attachmentsFailed:0};
+  if(mailboxContext?.trial?.mode==="exclude"&&excludeIncoming(mailboxContext.trial,mailboxContext.role,message.from?.emailAddress?.address?.toLowerCase()??null,message.toRecipients?.length===1?message.toRecipients[0].emailAddress?.address?.toLowerCase()??null:null,message.subject,message.internetMessageId))return {ingested:false,ignored:true,outcome:"IGNORED",attachmentsProcessed:0,attachmentsFailed:0};
   const from = parseEmailAddress(message.from?.emailAddress?.address ?? "");
   if (!from) throw new Error("Message has no usable sender address.");
   if (mailboxContext && message.subject === MAILBOX_CHECK_SUBJECT && await isOwnMailboxDeliveryCheck({
