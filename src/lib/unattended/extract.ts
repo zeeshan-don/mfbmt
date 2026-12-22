@@ -3,6 +3,7 @@ import ExcelJS from "exceljs";
 import { parseInboundBody } from "../email/inboundBody";
 import { combineExpressFees, readExpressFee, withoutExpressTerms, type ExpressFee } from "./expressFee";
 import { combineStandardChargeEvidence, readStandardChargeEvidence, withoutStandardChargeTerms, type StandardChargeEvidence } from "./standardChargeEvidence";
+import { readQuoteWideExw, readSingleShipmentDeclaration } from "./standardFreight";
 
 /**
  * Deterministic document/reply parsing for the unattended flow.
@@ -295,6 +296,8 @@ function splitCsv(text: string, delimiter: string): string[][] {
 // ── Supplier reply extraction ───────────────────────────────────────────────
 
 export type SupplierReplyRow = {
+  quoteWideExw?: string | null;
+  quoteWideSingleShipment?: string | null;
   standardCharges?: StandardChargeEvidence[];
   expressFee?: ExpressFee | null;
   /** Current authored quote row only. Availability, MOQ, pack and defaulted units are never price-basis evidence. */
@@ -500,6 +503,8 @@ export function parseSupplierReplyText(
   const expressFromText = readExpressFee(commercialHeader, `${sourceRef} express shipment terms`, (day) => weekdayLeadDays(day, now));
   const standardCharges=readStandardChargeEvidence(commercialHeader,sourceRef+" standard shipment terms");
   const replyBasis = statedPriceBasis(commercialHeader);
+  const quoteWideExw=replyBasis==="EX_WORKS"?readQuoteWideExw(commercialHeader):null;
+  const quoteWideSingleShipment=quoteWideExw?readSingleShipmentDeclaration(commercialHeader,text):null;
   const freightFromText = readFreightPerShipment(commercialHeader);
 
   const rows: SupplierReplyRow[] = [];
@@ -758,6 +763,8 @@ export function parseSupplierReplyText(
       expressSurcharge: expressFee?.amount ?? null,
       freightPerShipment: row.freightPerShipment ?? freightFromText ?? null,
       standardCharges: combineStandardChargeEvidence(row.standardCharges, standardCharges),
+      quoteWideExw: row.priceBasis==="EX_WORKS"?quoteWideExw:null,
+      quoteWideSingleShipment:row.priceBasis==="EX_WORKS"?quoteWideSingleShipment:null,
     };
   });
   return {

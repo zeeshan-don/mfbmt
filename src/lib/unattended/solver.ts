@@ -32,8 +32,10 @@ export type SolverOffer = {
   /** Per-shipment express surcharge in the policy currency, only after evidenced conversion. */
   expressSurchargeMinor?: number | null;
   expressFeeReason?: string | null;
-  /** Per-shipment freight for EX_WORKS offers, in minor units of the offer currency. */
+  /** Per-shipment freight for EX_WORKS offers in policy currency, after any evidenced conversion. */
   freightPerShipmentMinor?: number | null;
+  standardFreightShipmentKey?: string | null;
+  standardFreightReason?: string | null;
   validityDate?: Date | null;
   eligible: boolean;
   matchStatus?: string | null;
@@ -163,7 +165,7 @@ function prepareOffer(
     return { excluded: "No verified exact or approved-equivalent specification." };
   if (offer.priceBasis === "EX_WORKS") {
     if (offer.freightPerShipmentMinor == null || offer.freightPerShipmentMinor <= 0) {
-      return { excluded: "Ex-works offer has no stated freight per shipment." };
+      return { excluded: offer.standardFreightReason ?? "Ex-works offer has no stated freight per shipment." };
     }
   } else if (offer.priceBasis !== "DELIVERED") {
     return { excluded: "Price basis is not delivered." };
@@ -260,6 +262,14 @@ function supplierTotals(
   // not once per line. Several express lines on one combined shipment pay it once.
   const express = Math.max(0, ...chosen.map((entry) => entry.expressSurchargeMinor));
   const shipments = new Set(chosen.map((entry) => groupKey(entry.offer))).size;
+  const quotedShipment=chosen.find(({offer})=>offer.standardFreightShipmentKey)?.offer;
+  if(quotedShipment && (new Set(chosen.map(row=>row.expressSurchargeMinor>0)).size>1 || chosen.some(({offer})=>offer.priceBasis!=="EX_WORKS" ||
+      offer.standardFreightShipmentKey!==quotedShipment.standardFreightShipmentKey ||
+      offer.freightPerShipmentMinor!==quotedShipment.freightPerShipmentMinor))){
+    // Same supplier does not prove the same shipment. An unbound additional charge
+    // is neither zero nor the maximum of two different quoted fees.
+    return {subtotal,freight:0,discount:0,express,total:Number.POSITIVE_INFINITY};
+  }
   const offerFreight = Math.max(
     0,
     ...chosen.map((entry) =>

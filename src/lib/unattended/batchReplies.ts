@@ -827,6 +827,8 @@ async function createBatchOfferVersion(args: {
         matchReason: match.reason,
         expressFee: row?.expressFee ?? null,
         standardCharges: row?.standardCharges ?? [],
+        quoteWideExw: row?.quoteWideExw ?? null,
+        quoteWideSingleShipment: row?.quoteWideSingleShipment ?? null,
         standardChargeIssue,
         notes: row?.notes ?? null,
       }),
@@ -874,7 +876,7 @@ async function createBatchOfferVersion(args: {
     },
   }).catch(() => undefined);
 
-  if (responseStatus === "QUOTED" && unitPrice != null && !standardChargeIssue) {
+  if (responseStatus === "QUOTED" && unitPrice != null && !standardChargeIssue && priceBasis!=="EX_WORKS") {
     const canonical =
       demand?.canonicalKey ??
       canonicalKeyForItem({

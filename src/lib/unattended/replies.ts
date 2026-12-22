@@ -820,6 +820,8 @@ export async function ingestUnattendedSupplierReply(
           matchReason: match.reason,
           expressFee: row?.expressFee ?? null,
           standardCharges: row?.standardCharges ?? [],
+          quoteWideExw: row?.quoteWideExw ?? null,
+          quoteWideSingleShipment: row?.quoteWideSingleShipment ?? null,
           standardChargeIssue,
           ...(proposalOnly?{commercialScope:"REFERENCE_ONLY"}:{}),
           ...(quantityIssue?{nativeQuantityOption:true,quantityIssue}:{}),
@@ -831,7 +833,7 @@ export async function ingestUnattendedSupplierReply(
       },
     });
 
-    if (responseStatus === "QUOTED" && unitPrice != null && !proposalOnly && !quantityIssue && !standardChargeIssue) {
+    if (responseStatus === "QUOTED" && unitPrice != null && !proposalOnly && !quantityIssue && !standardChargeIssue && priceBasis!=="EX_WORKS") {
       const canonical = canonicalKeyForItem({
         description: item.description,
         category: item.category,

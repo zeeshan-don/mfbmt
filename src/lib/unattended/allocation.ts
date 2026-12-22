@@ -1,4 +1,5 @@
 import { allocateLandedMinor, type CostBasket } from "./basketCost";
+import { priceStandardFreight, standardFreightFromVersion, type StandardFreightPrice } from "./standardFreight";
 import { expressFeeFromVersion, loadExpressConversions, priceExpressFee, type ExpressPriceEvidence } from "./expressFee";
 import { loadNativeProposalScope, provisionalOfferReason } from "./nativeProposalScope";
 import { createHash } from "node:crypto";
@@ -98,6 +99,7 @@ function planInputHash(input: {
   }>;
   initialOffers: Array<{ id: string; versionId: string; unitPrice: unknown; eligible: boolean }>;
   expressPrices: Record<string, ExpressPriceEvidence>;
+  standardFreightPrices: Record<string,StandardFreightPrice>;
   overrides: Record<string, string>;
 }): string {
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
@@ -119,7 +121,7 @@ async function loadFxRates(
   return rates;
 }
 
-function mapSolverOffer(version: LatestVersion, expressPrice?: ExpressPriceEvidence): SolverOffer {
+function mapSolverOffer(version: LatestVersion, expressPrice?: ExpressPriceEvidence, standardFreight?:StandardFreightPrice): SolverOffer {
   const isQuoted = version.responseStatus === "QUOTED";
   const unitPrice = version.unitPrice == null ? null : Number(version.unitPrice);
   const currency = version.currency?.trim().toUpperCase() ?? "";
@@ -145,8 +147,9 @@ function mapSolverOffer(version: LatestVersion, expressPrice?: ExpressPriceEvide
     expressLeadTimeDays: version.expressLeadTimeDays,
     expressSurchargeMinor: expressPrice?.minor ?? null,
     expressFeeReason: expressPrice?.reason ?? null,
-    freightPerShipmentMinor:
-      version.freightPerShipment == null ? null : toMinor(version.freightPerShipment as never),
+    freightPerShipmentMinor:standardFreight?.minor ?? null,
+    standardFreightShipmentKey:standardFreight?.fee?.shipmentKey ?? null,
+    standardFreightReason:standardFreight?.reason ?? null,
     validityDate: version.validityDate,
     eligible: version.eligible && exclusionReason === null,
     exclusionReason: version.exclusionReason ?? exclusionReason,
@@ -318,13 +321,17 @@ export async function computeAllocationCandidate(
   const expressConversions=await loadExpressConversions(client,enquiry.organizationId,
     expressCandidates.flatMap(([,fee])=>fee?.currency?[fee.currency]:[]),now);
   const expressPrices:Record<string,ExpressPriceEvidence>=Object.fromEntries(expressCandidates.map(([id,fee])=>[id,priceExpressFee(fee,expressConversions)]));
+  const freightCandidates=[...new Map([...latestValidByThreadItem.values(),...initialByThreadItem.values()]
+    .filter(v=>v.priceBasis==="EX_WORKS").map(v=>[v.id,standardFreightFromVersion(v)] as const)).entries()].sort(([a],[b])=>a.localeCompare(b));
+  const standardFx=await loadExpressConversions(client,enquiry.organizationId,freightCandidates.flatMap(([,fee])=>fee?[fee.currency]:[]),now);
+  const standardFreightPrices:Record<string,StandardFreightPrice>=Object.fromEntries(freightCandidates.map(([id,fee])=>[id,priceStandardFreight(fee,standardFx)]));
   const currentOffers: SolverOffer[] = [];
   const initialOffers: SolverOffer[] = [];
   for (const version of latestValidByThreadItem.values()) {
-    currentOffers.push(mapSolverOffer(version,expressPrices[version.id]));
+    currentOffers.push(mapSolverOffer(version,expressPrices[version.id],standardFreightPrices[version.id]));
   }
   for (const version of initialByThreadItem.values()) {
-    initialOffers.push(mapSolverOffer(version,expressPrices[version.id]));
+    initialOffers.push(mapSolverOffer(version,expressPrices[version.id],standardFreightPrices[version.id]));
   }
 
   // Solver inputs cover only lines with sourcing demand. Stock-covered lines
@@ -611,6 +618,7 @@ export async function computeAllocationCandidate(
       .map((version) => ({ id: `${version.threadId}:${version.enquiryItemId}`, versionId: version.id, unitPrice: version.unitPrice == null ? null : String(version.unitPrice), eligible: version.eligible }))
       .sort((a, b) => a.id.localeCompare(b.id)),
     expressPrices,
+    standardFreightPrices,
     overrides: Object.fromEntries(Object.entries(effectiveOverrides).sort(([a], [b]) => a.localeCompare(b))),
   });
 
@@ -646,6 +654,7 @@ export async function computeAllocationCandidate(
     },
     fxRates,
     expressPrices,
+    standardFreightPrices,
     futureDeadline: fasterDeadline?.toISOString() ?? null,
     clock: now.toISOString(),
     overrides: effectiveOverrides,
@@ -953,7 +962,7 @@ export async function releaseAllocationPlan(input: {
     orderBy: { lineNo: "asc" },
   });
 
-  const frozen = parseJson<{ expressPrices?: Record<string,ExpressPriceEvidence>; faster?: { lines?: Array<{ offerId: string; option: string }> } }>(candidate.solverJson,{});
+  const frozen = parseJson<{ expressPrices?: Record<string,ExpressPriceEvidence>; standardFreightPrices?:Record<string,StandardFreightPrice>; faster?: { lines?: Array<{ offerId: string; option: string }> } }>(candidate.solverJson,{});
   const expressIds=[...new Set([
     ...lines.filter(line=>line.option==="EXPRESS").map(line=>line.offerVersionId),
     ...(frozen.faster?.lines??[]).filter(line=>line.option==="EXPRESS").map(line=>line.offerId),
@@ -968,6 +977,22 @@ export async function releaseAllocationPlan(input: {
       const current=priceExpressFee(id?fees.get(id)??null:null,latest);
       if(!saved||saved.minor==null||current.minor==null||JSON.stringify(saved)!==JSON.stringify(current)){
         return {released:false,planId:candidate.id,reason:"Express shipment fee evidence has changed or is missing; recompute before release."};
+      }
+    }
+  }
+
+  const selected=[...new Set([...lines.map(line=>line.offerVersionId),...(frozen.faster?.lines??[]).map(line=>line.offerId)]
+    .filter((id):id is string=>Boolean(id)))];
+  if(selected.length){
+    const exw=await db.sourcingOfferVersion.findMany({where:{enquiryId:candidate.enquiryId,organizationId:candidate.organizationId,
+      id:{in:selected},priceBasis:"EX_WORKS"}});
+    const fees=exw.map(version=>({version,fee:standardFreightFromVersion(version)}));
+    const rates=await loadExpressConversions(db,candidate.organizationId,fees.flatMap(({fee})=>fee?[fee.currency]:[]),sourcingNow());
+    for(const {version,fee} of fees){
+      const saved=frozen.standardFreightPrices?.[version.id];
+      const current=priceStandardFreight(fee,rates);
+      if(!version.eligible||version.status!=="VALID"||!saved||saved.minor==null||current.minor==null||JSON.stringify(saved)!==JSON.stringify(current)){
+        return {released:false,planId:candidate.id,reason:"The standard shipment fee or currency conversion is no longer established; recompute before release."};
       }
     }
   }
