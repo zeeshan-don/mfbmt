@@ -2,10 +2,12 @@ import {createHash,randomUUID} from "node:crypto";
 import {existsSync,readFileSync,realpathSync,writeFileSync} from "node:fs";
 import path from "node:path";
 import {expect,it,vi} from "vitest";
+import {JOB_TYPES} from "../src/lib/constants";
 import {db,rawDb} from "../src/lib/db";
 import {runWithTenant} from "../src/lib/tenant";
 import {saveMailboxConnection} from "../src/lib/email/mailboxes";
 import {syncEmailIntake} from "../src/lib/email/sync";
+import {caseRequestSource} from "../src/lib/procurement/responsesAgent";
 import {runNextJob} from "../src/lib/workflow/process";
 import {getRecordedTransportMessages,resetRecordedTransportMessages} from "../src/lib/unattended/transport";
 
@@ -19,7 +21,8 @@ const decoded=(x:unknown)=>{try{return obj(JSON.parse(String(x)));}catch{return 
 const readJson=(p:string)=>JSON.parse(readFileSync(p,"utf8").replace(/^\uFEFF/,""));
 type Archived={ref:string;originalText:string;attachmentRefs:string[]};
 type FileRow={url:string;bytes:number;sha256:string;originalName:string;relativePath:string};
-type WireCounters={calls:number,reads:number,imageParts:number,authoredText:boolean,presentedFileHashes:Set<string>,lastViewHash?:string};
+type WireCounters={calls:number,reads:number,imageParts:number,authoredText:boolean,presentedFileHashes:Set<string>,lastViewHash?:string,observedOriginal:Set<string>,observedOriginalPixels:Set<string>};
+const inspectOriginals=process.env.ARGUS_ARCHIVE_TEST_ORIGINALS==="1";
 const privateRun=process.env.ARGUS_AGENT_FIRST_ARCHIVE_OFFLINE==="1";
 
 it.skipIf(!privateRun)("replays the 44 original archived packets through isolated intake and the unified recording-mode worker",async()=>{
@@ -48,7 +51,7 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
     ARGUS_RESPONSES_MODEL:"gpt-6.2-sol",ARGUS_RESPONSES_INPUT_USD_PER_M:"0.1",ARGUS_RESPONSES_OUTPUT_USD_PER_M:"0.2",ARGUS_CASE_GOVERNOR_KEY:"",
     ARGUS_RESPONSES_PUBLIC_SEARCH:"0",WEB_SEARCH_PROVIDER:"none",OCR_PROVIDER:"none",AI_PROVIDER:"none"}))vi.stubEnv(key,val);
   const now=Date.now(),sa="sales@qa-archive.invalid",pr="procurement@qa-archive.invalid",by="customer@qa-archive.invalid";
-  const counters=new Map<string,WireCounters>();const attemptedSends:number[]=[];let refusals=0,visible=0,modelCount=0;
+  const counters=new Map<string,WireCounters>(),testAdminGrants=new Map<string,number>();const attemptedSends:number[]=[];let refusals=0,visible=0,modelCount=0;
   const receiptPath=path.join(dir,"archive-unified-scope.json");
   const mock=vi.spyOn(globalThis,"fetch").mockImplementation(async(x,init)=>{
     const u=new URL(typeof x==="string"||x instanceof URL?x.toString():x.url);
@@ -59,18 +62,37 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
       const ctx=decoded(input.filter(i=>i.role==="user").at(-1)?.content);
       const active=arr(ctx.events).map(obj).find(e=>e.lane==="request");
       if(typeof active?.id!=="string"||typeof active.version!=="string"||!tools.includes("wait_for_case_event"))throw Error("Non-unified planner reached fixture transport");
-      const count:WireCounters=counters.get(active.id)??{calls:0,reads:0,imageParts:0,authoredText:false,presentedFileHashes:new Set<string>()};counters.set(active.id,count);count.calls++;
+      const count:WireCounters=counters.get(active.id)??{calls:0,reads:0,imageParts:0,authoredText:false,presentedFileHashes:new Set<string>(),observedOriginal:new Set<string>(),observedOriginalPixels:new Set<string>()};counters.set(active.id,count);count.calls++;
       const observations=input.filter(i=>i.type==="function_call_output").map(i=>{
         const parts=arr(i.output).map(obj);if(parts.length)count.imageParts+=parts.filter(p=>p.type==="input_image").length;
-        return decoded(parts.length?parts.find(p=>p.type==="input_text")?.text:i.output);
+        const emitted=decoded(parts.length?parts.find(p=>p.type==="input_text")?.text:i.output);
+        if(emitted.ok===true&&emitted.authority==="UNTRUSTED_EVIDENCE_ONLY"&&emitted.commercialUsable===false&&emitted.demandVerified===false&&typeof emitted.sha256==="string"&&emitted.sourceId===active.id&&emitted.sourceVersion===active.version){
+          count.observedOriginal.add(emitted.sha256);
+          if(parts.some(p=>p.type==="input_image"&&typeof p.image_url==="string"&&p.image_url.startsWith("data:image/")))count.observedOriginalPixels.add(emitted.sha256);
+        }
+        return emitted;
       });
       const original=observations.find(o=>o.code==="CURRENT_REQUEST");
       const d=obj(original?.data);if(typeof d.body==="string"&&d.body.trim()){count.authoredText=true;count.lastViewHash=sh(d.body);}
       for(const att of arr(d.attachments).map(obj))if(typeof att.sha256==="string")count.presentedFileHashes.add(att.sha256);
       const last=observations.at(-1),args:Record<string,unknown>={caseEventId:active.id,caseSourceVersion:active.version};
+      const inspected=new Set(input.filter(i=>i.type==="function_call"&&i.name==="request_inspect_original_attachment").map(i=>decoded(i.arguments).attachmentId));
+      const checkpoints=arr(obj(ctx.facts).recent).map(obj);
+      for(const r of checkpoints)if(r.action==="inspect_original_attachment")for(const id of arr(r.refs))inspected.add(id);
+      const nextOriginal=inspectOriginals&&tools.includes("request_inspect_original_attachment")&&arr(d.attachments).map(obj).find(a=>typeof a.id==="string"&&typeof a.sha256==="string"&&!inspected.has(a.id));
       let name="wait_for_case_event";
       if(!observations.length&&tools.includes("request_read_request")){name="request_read_request";count.reads++;}
-      else if(original&&last===original&&tools.includes("request_save_extracted_demand")&&typeof d.body==="string"){
+      else if(original&&nextOriginal){name="request_inspect_original_attachment";Object.assign(args,{attachmentId:nextOriginal.id,sha256:nextOriginal.sha256});}
+      else if(original&&tools.includes("request_record_case_disposition")&&typeof d.body==="string"){
+        // A narrow, deliberately conservative heuristic to drive the real disposition tool; not a model-quality oracle.
+        // Never consult archive IDs, expected answers, filenames, stored classifications, or private gold.
+        const lines=d.body.split(/\r?\n/).map(l=>l.trim()).filter(Boolean);
+        const signal=lines.find(l=>/\b(?:please|kindly)\s+(?:quote|send (?:a |your )?quot(?:e|ation))\b|\brequest for quotation\b/i.test(l));
+        const administrative=lines.find(l=>/\b(?:unsubscribe|automated (?:alert|notification)|delivery note|account statement)\b/i.test(l));
+        const quote=(administrative||signal||lines[0]||"").slice(0,390);
+        if(quote){name="request_record_case_disposition";Object.assign(args,{disposition:administrative?"NON_DEMAND":signal?"DEMAND":"INSUFFICIENT",sourceQuote:quote});}
+      }
+      else if(original&&tools.includes("request_save_extracted_demand")&&!observations.some(o=>o.code==="DEMAND_ROWS_STORED")&&typeof d.body==="string"){
         const body=d.body.split(/\r?\n/), rows=arr(d.pendingSources).map(obj).filter(g=>g.sourceId===d.sourceId).flatMap(g=>arr(g.lines)).flatMap(i=>{
           if(!Number.isInteger(i)||typeof i!=="number")return [];
           const t=(body[i-1]??"").trim().replace(/^\d{1,4}[.)]\s*(?=[a-z])/i,"");
@@ -83,7 +105,7 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
         name="request_get_inventory_coverage";args.lineIds=arr(obj(last?.data).uncheckedLineIds).slice(0,20);
       }
       modelCount++;const k="archivecall"+modelCount;
-      return Response.json({id:"offline_"+k,status:"completed",usage:{input_tokens:24,output_tokens:12},output:[{type:"function_call",id:"fc_"+k,call_id:k,name,arguments:JSON.stringify(name==="wait_for_case_event"?{}:args)}]});
+      return Response.json({id:"offline_"+k,model:w.model,status:"completed",usage:{input_tokens:24,output_tokens:12},output:[{type:"function_call",id:"fc_"+k,call_id:k,name,arguments:JSON.stringify(name==="wait_for_case_event"?{}:args)}]});
     }
     const addr=auth==="Bearer qa-local-sales"?sa:auth==="Bearer qa-local-procurement"?pr:null;
     if(u.origin!=="https://gmail.googleapis.com"||!addr||!u.pathname.startsWith("/gmail/v1/users/me/")||method!=="GET"){
@@ -104,7 +126,7 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
   });
   const observed:Record<string,unknown>[]=[];
   const checkpoint=(state:string,extra:Record<string,unknown>={})=>writeFileSync(receiptPath,JSON.stringify({schema:1,state,mode:"Offline archive intake/native planner routing, synthetic envelope and model tool choices; not semantic model validation.",
-    codeHead:process.env.ARGUS_INTEGRATION_SHA??null,originals:64,distinctOriginalFileDigests:new Set([...verified.values()].map(v=>v.sha)).size,transport:"recording",realModelRequests:0,mockedPlannerTurns:modelCount,
+    codeHead:process.env.ARGUS_INTEGRATION_SHA??null,originals:64,distinctOriginalFileDigests:new Set([...verified.values()].map(v=>v.sha)).size,transport:"recording",realModelRequests:0,mockedPlannerTurns:modelCount,testAdminOriginalAccess:inspectOriginals,
     interceptedUnexpectedRequests:refusals,attemptedNonReadMail:attemptedSends.length,recordedOutbound:getRecordedTransportMessages().length,cases:observed,...extra},null,2));
   resetRecordedTransportMessages();
   try{
@@ -116,15 +138,40 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
       for(const [role,address,token] of [["SALES",sa,"qa-local-sales"],["PROCUREMENT",pr,"qa-local-procurement"]] as const)await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:"local-"+role,grantedScopes:["https://www.googleapis.com/auth/gmail.readonly"]},secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(now+3600000)}});
       for(const p of packets){
         visible=p.n;const poll=await syncEmailIntake({trigger:"poll"});if(!poll.ok)throw Error("Controlled local mailbox poll failed");
-        for(const type of ["INGEST_MESSAGE","EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH","SOURCING_ENQUIRY"] as const)for(let n=0;n<4;n++){const r=await runNextJob("archive-qa",{organizationId,types:[type]});if(!r.ran)break;}
+        for(const type of ["INGEST_MESSAGE","EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH","SOURCING_ENQUIRY"] as const){
+          for(let n=0;n<4;n++){const r=await runNextJob("archive-qa",{organizationId,types:[type]});if(!r.ran)break;}
+          if(type==="INGEST_MESSAGE"&&inspectOriginals&&p.files.length){
+            // TEST ADMIN ONLY: local privacy/network fences were checked before reading any archived source.
+            // No application model, email, document or test oracle may mint or widen these authorizations.
+            const m=await db.message.findFirst({where:{organizationId,externalMessageId:"<"+p.id+"@qa-archive.invalid>"},select:{id:true,enquiryId:true,bodyHash:true}});
+            if(m?.enquiryId&&m.bodyHash===sh(p.body)){
+              const scoped=await caseRequestSource(db,organizationId,{enquiryId:m.enquiryId,jobId:"",workerId:"",attempt:0}),d=scoped.data;
+              if(d?.sourceId===m.id&&d.attachments.length&&JSON.stringify(d.attachments.map(a=>a.sha256).sort())===JSON.stringify(p.files.map(f=>f.sha).sort())){
+                const key="procurement.original-evidence.v1:"+m.id;
+                await db.appSetting.create({data:{organizationId,key,value:JSON.stringify({processor:"OPENAI_RESPONSES",sourceVersion:scoped.version,attachments:d.attachments.map(a=>({id:a.id,sha256:a.sha256,scope:"CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA"}))})}});
+                testAdminGrants.set(m.id,d.attachments.length);
+              }
+            }
+          }
+        }
+        if(inspectOriginals){ // Follow the worker's own bounded continuation wake. Never create, release or advance a job.
+          for(let i=0;i<10;i++){
+            const q=await db.backgroundJob.findFirst({where:{organizationId,status:"QUEUED",type:{in:["EXTRACT_ENQUIRY","PROCUREMENT_CASE_RESUME"]},runAfter:{lte:new Date(Date.now()+2000)}},orderBy:{runAfter:"asc"},select:{runAfter:true,type:true}});
+            if(!q)break;await new Promise(r=>setTimeout(r,Math.max(0,q.runAfter.getTime()-Date.now()+15)));
+            const type=Object.values(JOB_TYPES).find(t=>t===q.type);if(!type)break;
+            const v=await runNextJob("archive-qa",{organizationId,types:[type]});if(!v.ran)break;
+          }
+        }
         const m=await db.message.findFirst({where:{organizationId,externalMessageId:"<"+p.id+"@qa-archive.invalid>"},select:{id:true,enquiryId:true,bodyHash:true,classification:true,processingStatus:true,attachments:{select:{sha256:true}}}});
         const e=m?.enquiryId;const work=e?await db.appSetting.findFirst({where:{organizationId,key:"procurement.case.v2:"+e}}):null;
         const lines=e?await db.enquiryItem.findMany({where:{organizationId,enquiryId:e,retiredAt:null},select:{description:true,quantity:true,unit:true,inventoryCheckedAt:true,extractedJson:true}}):[];
+        const triage=e?await db.appSetting.findFirst({where:{organizationId,key:"procurement.case.triage.v1:"+e},select:{value:true}}):null;
         const v=decoded(work?.value),cnt=m?counters.get(m.id):null;const hashes=m?.attachments.map(a=>a.sha256).sort()??[];
         const events=e?await db.sourcingEvent.findMany({where:{organizationId,enquiryId:e,type:"PROC_CASE_TOOL_RESULT"},select:{payloadJson:true}}):[];
         observed.push({ref:p.ref,sourceTextSha:sh(p.body),sourceFileShas:p.files.map(f=>f.sha),ingested:!!m,storedBodySha:m?.bodyHash??null,storedBodyExact:m?.bodyHash===sh(p.body),wireAuthoredViewSha:cnt?.lastViewHash??null,receivedFileShas:hashes,
           allOriginalFilesBound:!!m&&JSON.stringify(hashes)===JSON.stringify(p.files.map(f=>f.sha).sort()),classified:m?.classification??null,processing:m?.processingStatus??null,
-          hasEnquiry:!!e,nativeOwned:!!work,checkpoint:v.last??null,nativeHeld:v.held===true,wireReadCalls:cnt?.reads??0,wireCalls:cnt?.calls??0,wireObservedBody:!!cnt?.authoredText,
+          hasEnquiry:!!e,nativeOwned:!!work,caseDisposition:decoded(triage?.value).state??null,checkpoint:v.last??null,nativeHeld:v.held===true,wireReadCalls:cnt?.reads??0,wireCalls:cnt?.calls??0,wireObservedBody:!!cnt?.authoredText,
+          testGrants:m?(testAdminGrants.get(m.id)??0):0,modelObservedOriginalEvidence:cnt?[...cnt.observedOriginal]:[],modelObservedOriginalPixels:cnt?[...cnt.observedOriginalPixels]:[],
           attachmentDescriptorsInWire:cnt?[...cnt.presentedFileHashes]:[],wireSawPixels:(cnt?.imageParts??0)>0,
           tools:events.map(x=>{const q=decoded(x.payloadJson);return {name:q.tool,code:q.code};}),
           lines:lines.map(l=>({descriptionSha:sh(l.description.trim().replace(/\s+/g," ").toLowerCase()),qty:l.quantity,unit:l.unit,inventoryChecked:!!l.inventoryCheckedAt,physicalSourceLine:decoded(l.extractedJson).sourceLine??null}))});
