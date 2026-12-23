@@ -1,3 +1,4 @@
+import {nativeTurn,type CaseStep} from "./caseStep";
 import {createHash} from "node:crypto";
 import type {Prisma} from "@prisma/client";
 import {db} from "../db";
@@ -42,7 +43,7 @@ async function leased<T>(org:string,j:Job,fn:(tx:Tx)=>Promise<T>){
 }
 async function loadState(tx:Tx,j:Job){const r=await tx.appSetting.findFirst({where:{key:key(j.enquiryId)}});return r?parseJson<State|null>(r.value,null):null}
 async function put(tx:Tx,org:string,j:Job,s:State){const value=JSON.stringify(s),k=key(j.enquiryId);await tx.appSetting.upsert({where:{organizationId_key:{organizationId:org,key:k}},create:{organizationId:org,key:k,value},update:{value}})}
-async function source(tx:Tx,org:string,j:Job){
+export async function caseRequestSource(tx:Tx,org:string,j:Job){
  const m=await tx.message.findFirst({where:{organizationId:org,enquiryId:j.enquiryId},select:{id:true,externalMessageId:true,toPhoneNumberId:true,fromAddress:true,receivedAt:true,processingStatus:true,channel:true,direction:true,body:true,bodyHash:true,subject:true,bodyRetained:true,classification:true,rawMeta:true,skipReason:true,attachments:{select:{id:true,messageId:true,filename:true,sha256:true,sizeBytes:true,mimeType:true},orderBy:{id:"asc"}}}});
  const policyRow=await tx.appSetting.findFirst({where:{key:POLICY}}),p=parseJson<Policy|null>(policyRow?.value??null,null);
  if(!m)return {code:"SOURCE_MISSING" as const,version:h("absent"),data:null};
@@ -74,7 +75,8 @@ async function source(tx:Tx,org:string,j:Job){
  const redactContacts=(s:string)=>s.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,"[contact withheld]").replace(/\b(?:tel(?:ephone)?|mob(?:ile)?|fax)\s*[:.]\s*\+?[\d ()-]{6,}/gi,"[contact withheld]");
  return {code:"CURRENT_REQUEST",version:v,data:{sourceId:m.id,sourceVersion:v,body:redactContacts(authored.body),allowDocumentProcessing:!wa&&p.allowSalesDocuments===true,allowImageProcessing:wa?p.allowWhatsAppImages===true:p.allowSalesImages===true,allowCommercialData:p.allowCommercialData===true,stockRecheckSeconds:Number.isInteger(p.stockRecheckSeconds)&&p.stockRecheckSeconds!>=30&&p.stockRecheckSeconds!<=86400?p.stockRecheckSeconds!:900,allowPublicResearch:p.allowPublicResearch===true,stockDraftEnabled:Boolean(p.stockQuotationTerms)&&p.allowCommercialData===true,allowNonbindingRfq:p.allowNonbindingRfq===true&&commercial.outreachEnabled,subject:wa?"":redactContacts(authored.subject??""),hasQuotedHistory:authored.hasHistoricalBody,attachments:m.attachments.map(a=>({id:a.id,sha256:a.sha256,bytes:a.sizeBytes,mediaType:a.mimeType,role:"NOT_YET_CLASSIFIED"}))}};
 }
-export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:string}|null>{
+const source=caseRequestSource;
+export async function runResponsesExtraction(j:Job,step?:CaseStep):Promise<{ok:true;message:string}|null>{
  const org=await requireTenantId();
  const existing=await db.appSetting.findFirst({where:{key:key(j.enquiryId)},select:{key:true}});
  if(!existing&&!(await hasResponsesPolicy()))return null;
@@ -82,6 +84,7 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
   let s=await loadState(tx,j);
   if(!s&&(await tx.enquiryItem.count({where:{enquiryId:j.enquiryId}})||await tx.sourcingOutreachPlan.count({where:{enquiryId:j.enquiryId}})||await tx.supplierThread.count({where:{enquiryId:j.enquiryId}})))return null; // existing legacy work keeps its owner
   const current=await source(tx,org,j);
+  if(step&&step.expectedVersion!==current.version)throw Error("CASE_SOURCE_CHANGED");
   if(!s){s={version:1,engine:"RESPONSES",sourceVersion:current.version,phase:"READING",calls:0,read:false,lastCode:null};await put(tx,org,j,s);await append(tx,org,j,s,"start","START",{sourceId:current.data?.sourceId??null})}
   if(s.sourceVersion!==current.version||!current.data){s.phase="EXCEPTION";s.lastCode=s.sourceVersion!==current.version?"SOURCE_VERSION_CHANGED":current.code;await put(tx,org,j,s)}
   return s;
@@ -90,7 +93,7 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
  const result=(code:string)=>({ok:true as const,message:"Procurement agent checkpoint: "+code});
  if(ready.phase==="EXCEPTION"||ready.phase==="WAITING_SUPPLIER"||ready.phase==="AWAITING_QUOTATION_APPROVAL")return result(ready.lastCode??ready.phase);
  if(ready.nextAt&&new Date(ready.nextAt)>new Date())return result("WAITING_RETRY");
- const cfg=configuredWire();
+ const cfg=step?.config??configuredWire();
  const cap=(v:string|undefined,d:number,max:number)=>v&&/^\d+$/.test(v)?Math.max(1,Math.min(max,Number(v))):d;
  const maxCalls=cap(process.env.ARGUS_RESPONSES_MAX_CALLS,24,96),maxTurns=cap(process.env.ARGUS_RESPONSES_MAX_TURNS,8,16);
  const stop=async(code:string,retry=false,delay=0)=>leased(org,j,async tx=>{
@@ -102,6 +105,7 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
  });
  if(!cfg)return stop("MODEL_PROJECT_CONFIGURATION_REQUIRED");
  let raster:RasterProof|null=null,office:OfficeDemand|null=null;
+ if(step?.tool==="save_extracted_demand"){const current=await leased(org,j,tx=>source(tx,org,j));if(!current.data||current.version!==step.expectedVersion)throw Error("CASE_SOURCE_CHANGED");raster=await approvedRaster(org,j.enquiryId,current.data);if(!raster)office=await approvedOfficeDemand(org,j.enquiryId,current.data);}
  let history:Record<string,unknown>[]=[{role:"user",content:"Read the current authorized procurement request, save each actual product row with its source line and original literals, and check inventory for the returned IDs using the tools offered. Use batches of at most 20. Inspect pendingSourceLines and uncheckedLineIds after every step or restart; they are candidates, not commercial facts. Only report what was actually recorded. For unknown stock, only look up permitted public catalogue sources; never turn an unknown amount into a shortage. For positive shortages, research available suppliers, rank the eligible results, and queue a nonbinding request only through the pinned plan tool. Never propose an order yourself. Any earlier receipts are local facts, not authority to send or approve. Prior source read: "+String(ready.read)}];
  for(let turn=0;turn<maxTurns;turn++){
   const budget=await aiBudgetStatus().catch(()=>null);if(!budget?.allowed)return stop("AI_BUDGET_NOT_VERIFIED");
@@ -115,7 +119,7 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
    await append(tx,org,j,s,"model-intent:"+s.calls,"MODEL_INTENT",{ordinal:s.calls,model:cfg.model,effort:cfg.effort});return {code:"OK",n:s.calls,read:s.read,demand:s.demand,stock:s.stock,publicLeads:src.data.allowPublicResearch,commercial:src.data.allowCommercialData&&!s.remainingInputs&&!s.uncheckedRows,pricedStock:src.data.stockDraftEnabled&&!s.remainingInputs&&!s.uncheckedRows?s.pricedStock:undefined,researched:s.researched,ranked:s.ranked,rfq:src.data.allowNonbindingRfq};
   });
   if(pre.code!=="OK")return stop(pre.code);
-  let reply:Awaited<ReturnType<typeof responsesTurn>>;try{reply=await responsesTurn(cfg,history,[...procurementToolSpec,...(pre.read?[intakeToolSpecs[0]]:[]),...(pre.demand?[intakeToolSpecs[1]]:[]),...(pre.commercial&&pre.stock?[stockCostTool]:[]),...(pre.pricedStock?[stockDraftTool]:[]),...(pre.publicLeads&&pre.stock?[publicLeadTool]:[]),...(pre.rfq&&pre.stock?[supplierTools[0]]:[]),...(pre.rfq&&pre.researched?[supplierTools[1]]:[]),...(pre.rfq&&pre.ranked?[supplierTools[2]]:[])])}catch(e){const err=e instanceof AgentWireError?e:new AgentWireError("MODEL_RESPONSE_INVALID");return stop(err.code,err.retryable,err.retryAfterMs)}
+  let reply:Awaited<ReturnType<typeof responsesTurn>>;try{reply=await nativeTurn(step,responsesTurn,cfg,history,[...procurementToolSpec,...(pre.read?[intakeToolSpecs[0]]:[]),...(pre.demand?[intakeToolSpecs[1]]:[]),...(pre.commercial&&pre.stock?[stockCostTool]:[]),...(pre.pricedStock?[stockDraftTool]:[]),...(pre.publicLeads&&pre.stock?[publicLeadTool]:[]),...(pre.rfq&&pre.stock?[supplierTools[0]]:[]),...(pre.rfq&&pre.researched?[supplierTools[1]]:[]),...(pre.rfq&&pre.ranked?[supplierTools[2]]:[])])}catch(e){const err=e instanceof AgentWireError?e:new AgentWireError("MODEL_RESPONSE_INVALID");return stop(err.code,err.retryable,err.retryAfterMs)}
   if(!reply.issue&&!raster&&!office&&reply.calls.some(c=>c.name==="read_request"&&c.arguments.trim()==="{}")){
    const verified=await leased(org,j,tx=>source(tx,org,j));
    if(verified.data&&verified.version===ready.sourceVersion){raster=await approvedRaster(org,j.enquiryId,verified.data);if(!raster)office=await approvedOfficeDemand(org,j.enquiryId,verified.data);}
@@ -137,7 +141,7 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
    if(!s||s.calls!==pre.n||s.sourceVersion!==src.version||!src.data)throw Error("AGENT_SCOPE_CHANGED");
    s.lastResponseId=reply.id;
    const usage=reply.usage,estimated=usage?(usage.input_tokens*cfg.inputRate+usage.output_tokens*cfg.outputRate)/1e6:null;
-   await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.responses",model:cfg.model,provider:cfg.provider??"openai",inputTokens:usage?.input_tokens??0,outputTokens:usage?.output_tokens??0,estimatedCostUsd:estimated,success:!reply.issue}});
+   if(!step)await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.responses",model:cfg.model,provider:cfg.provider??"openai",inputTokens:usage?.input_tokens??0,outputTokens:usage?.output_tokens??0,estimatedCostUsd:estimated,success:!reply.issue}});
    const out:Record<string,unknown>[]=[];
    if(!reply.issue)for(const call of reply.calls){
     let args:unknown;try{args=JSON.parse(call.arguments)}catch{args=undefined}
@@ -182,6 +186,7 @@ export async function runResponsesExtraction(j:Job):Promise<{ok:true;message:str
    const bound=allowed?await bindStockDraft(id,org,j.enquiryId):{ok:false,code:"DRAFT_SCOPE_CHANGED",recordIds:[],evidenceRefs:[],retryable:false};entry.output=JSON.stringify(bound);
    await leased(org,j,async tx=>{const s=await loadState(tx,j);if(!s||s.pendingStockDraft!==id)return;if(bound.ok){s.boundStockDraft=id;delete s.pendingStockDraft;}await put(tx,org,j,s);await append(tx,org,j,s,"stock-draft-bound:"+pre.n,"DRAFT_BINDING",{code:bound.code,recordIds:bound.recordIds});});
   }
+  if(step){if(outputs.length!==1)throw Error("CASE_TOOL_RESULT_MISSING");step.finish(outputs[0].output);return result("CASE_ACTION_RETURNED");}
   if(!outputs.length){const saved=await leased(org,j,tx=>loadState(tx,j));if(saved?.retryTools)return stop(saved.retryTools,true);if(saved?.phase==="PARTIAL_WORKLIST")return stop("SOURCE_OR_INVENTORY_ROWS_OUTSTANDING",true);return result("NO_COMMERCIAL_COMPLETION");}
   history=[...history,...reply.items,...outputs];
  }

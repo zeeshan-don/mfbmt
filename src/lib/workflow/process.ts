@@ -118,6 +118,10 @@ export async function processJob(jobId: string, workerId: string): Promise<{ ok:
     }
   }
 
+  if(payload.enquiryId&&([JOB_TYPES.EXTRACT_ENQUIRY,JOB_TYPES.PROCUREMENT_AGENT_REPLY,JOB_TYPES.PROCUREMENT_AGENT_BUYER,JOB_TYPES.PROCUREMENT_STOCK_RECHECK] as string[]).includes(job.type)){
+    const elected=await (await import("../procurement/caseRuntime")).runAgentFirstCase({enquiryId:payload.enquiryId,jobId:job.id,workerId,attempt:job.attempts},job.type);
+    if(elected)return elected;
+  }
   switch (job.type) {
     case JOB_TYPES.PROCUREMENT_STOCK_RECHECK: {
       if(!payload.enquiryId||!payload.version||!/^\d+$/.test(payload.round??""))throw new InvalidJobPayloadError("Missing scoped warehouse recheck");

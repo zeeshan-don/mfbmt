@@ -1,3 +1,4 @@
+import {nativeTurn,type CaseStep} from "./caseStep";
 import {createHash} from "node:crypto";
 import type {Prisma} from "@prisma/client";
 import {z} from "zod";
@@ -62,9 +63,11 @@ function nativePurchase(s:ValidScope,raw:unknown){
 }
 function explicitWholeQuote(s:ValidScope){const text=s.event.body.trim().replace(/\s+/g," ").toLowerCase(),id=(s.q.quoteNumber+" v"+s.q.version).toLowerCase();return s.q.taxAmount===0&&s.q.internalCostComplete&&s.q.total>0&&!s.s.tables.length&&["we accept quotation "+id+" in full as issued.","i accept quotation "+id+" in full as issued.","we accept all items, prices and terms of quotation "+id+" as issued."].includes(text);}
 type State={email?:boolean;phase:"NEW"|"ACCEPTED"|"DRAFTED"|"COUNTER";counter?:{id?:string;call:string;args:string;code:string};calls:number;ids:string[];terminal?:{id?:string;call:string;review:string}};
-export async function runResponsesBuyer(j:Job){
- const org=await requireTenantId(),wire=configuredWire();if(!wire)return {ok:false,message:"Buyer Responses project not configured."};
- const k=key(j.eventId);let history:Record<string,unknown>[]=[{role:"user",content:"Evaluate this incoming buyer response. Read the current business packet before using the offered transaction tools."}],readBefore=false,restored=false;
+export const caseBuyerTools=[read,save,explicit,counter,prepare];
+export {scope as caseBuyerScope};
+export async function runResponsesBuyer(j:Job,step?:CaseStep){
+ const org=await requireTenantId(),wire=step?.config??configuredWire();if(!wire)return {ok:false,message:"Buyer Responses project not configured."};
+ const k=key(j.eventId);let history:Record<string,unknown>[]=[{role:"user",content:"Evaluate this incoming buyer response. Read the current business packet before using the offered transaction tools."}],readBefore=step?.readProven===true,restored=false;
  async function leased<T>(fn:(tx:Tx,s:ValidScope,state:State)=>Promise<T>){return db.$transaction(async tx=>{const s=await scope(tx,org,j);if(!s)return null;
   const row=await tx.appSetting.findFirst({where:{organizationId:org,key:k}}),state=parseJson<State>(row?.value??null,{phase:"NEW",calls:0,ids:[]});const result=await fn(tx,s,state),value=JSON.stringify(state);
   await tx.appSetting.upsert({where:{organizationId_key:{organizationId:org,key:k}},create:{organizationId:org,key:k,value},update:{value}});return result;},{timeout:30000});}
@@ -84,8 +87,8 @@ export async function runResponsesBuyer(j:Job){
   if(pre.counter){const t=pre.counter;history=[{role:"user",content:"Acknowledge this recorded counteroffer outcome. No actions are available."},{type:"function_call",id:t.id,call_id:t.call,name:"prepare_counteroffer_revision",arguments:t.args},{type:"function_call_output",call_id:t.call,output:JSON.stringify({ok:true,code:t.code,recordIds:pre.ids})}];}
   if(pre.terminal){const t=pre.terminal;history=[{role:"user",content:"Acknowledge the stored approved-draft preparation result. No actions are available."},{type:"function_call",id:t.id,call_id:t.call,name:"prepare_purchase_approval",arguments:JSON.stringify({reviewId:t.review})},{type:"function_call_output",call_id:t.call,output:JSON.stringify({ok:true,code:"ACCEPTED_ORDER_AND_PURCHASE_APPROVALS_PREPARED",recordIds:pre.ids})}];}
   if(!(await aiBudgetStatus()).allowed)return {ok:false,message:"Buyer interpretation budget unavailable."};
-  let turnOut:Awaited<ReturnType<typeof responsesTurn>>;try{turnOut=await responsesTurn(wire,history,pre.terminal||pre.counter?[]:[read,...(readBefore&&pre.phase==="NEW"?[save,counter,explicit]:[]),...(pre.phase==="ACCEPTED"?[prepare]:[])])}catch(e){return {ok:false,message:"Buyer interpretation provider unavailable.",failure:{kind:"TEMPORARY" as const,retry:e instanceof AgentWireError&&e.retryable,message:"Buyer provider unavailable before the next business effect."}};}
-  await leased(async(tx,s)=>{const u=turnOut.usage;await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,provider:wire.provider??"openai",model:wire.model,jobType:"procurement.buyer.responses",inputTokens:u?.input_tokens??0,outputTokens:u?.output_tokens??0,estimatedCostUsd:u?(u.input_tokens*wire.inputRate+u.output_tokens*wire.outputRate)/1000000:null,success:!turnOut.issue}});return true;});
+  let turnOut:Awaited<ReturnType<typeof responsesTurn>>;try{turnOut=await nativeTurn(step,responsesTurn,wire,history,pre.terminal||pre.counter?[]:[read,...(readBefore&&pre.phase==="NEW"?[save,counter,explicit]:[]),...(pre.phase==="ACCEPTED"?[prepare]:[])])}catch(e){return {ok:false,message:"Buyer interpretation provider unavailable.",failure:{kind:"TEMPORARY" as const,retry:e instanceof AgentWireError&&e.retryable,message:"Buyer provider unavailable before the next business effect."}};}
+  if(!step)await leased(async(tx,s)=>{const u=turnOut.usage;await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,provider:wire.provider??"openai",model:wire.model,jobType:"procurement.buyer.responses",inputTokens:u?.input_tokens??0,outputTokens:u?.output_tokens??0,estimatedCostUsd:u?(u.input_tokens*wire.inputRate+u.output_tokens*wire.outputRate)/1000000:null,success:!turnOut.issue}});return true;});
   if(pre.counter){if(turnOut.issue||turnOut.calls.length)return {ok:false,message:"Counteroffer disposition recorded; acknowledgement incomplete."};const ack=await leased(async(tx,s,state)=>{if(state.phase!=="COUNTER"||state.counter?.call!==pre.counter!.call)return false;delete state.counter;return true;});return {ok:!!ack,message:ack?"Buyer counteroffer recorded. No purchase was authorized.":"Counteroffer acknowledgement could not be recorded."};}
   if(pre.terminal){if(turnOut.issue||turnOut.calls.length)return {ok:false,message:"Drafts exist; final acknowledgement is incomplete."};
    const ack=await leased(async(tx,s,state)=>{if(state.phase!=="DRAFTED"||state.terminal?.call!==pre.terminal!.call)return false;delete state.terminal;return true;});
@@ -125,16 +128,17 @@ export async function runResponsesBuyer(j:Job){
    }
   }
   await leased(async(tx,s)=>{await tx.sourcingEvent.create({data:{organizationId:org,enquiryId:j.enquiryId,type:"PROC_AGENT_BUYER_TOOL",payloadJson:JSON.stringify({callId:c.call_id,code:result.code,eventId:j.eventId,ids:result.recordIds??[]})}});return true;});
+  if(step){step.finish(JSON.stringify(result));return {ok:true,message:"Case buyer action returned."};}
   history=[...history,...turnOut.items,{type:"function_call_output",call_id:c.call_id,output:JSON.stringify(result)}];
 
  }
  return {ok:false,message:"Buyer turn budget exhausted; saved source and action state retained."};
 }
 
-type Job={eventId:string;enquiryId:string;jobId:string;workerId:string;attempt:number};
+type Job={eventId:string;enquiryId:string;jobId:string;workerId:string;attempt:number;expectedVersion?:string};
 async function scope(tx:Tx,org:string,j:Job){
  await lockCommercialEnquiry(tx,j.enquiryId);const lease=await tx.backgroundJob.updateMany({where:{id:j.jobId,organizationId:org,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}},data:{lockedBy:j.workerId}});if(!lease.count)return null;
- const event=await tx.sourcingMessage.findFirst({where:{id:j.eventId,organizationId:org,enquiryId:j.enquiryId,kind:"PROCUREMENT_AGENT_BUYER",status:"RECEIVED",mailboxRole:"SALES"}}),s=parseJson<Source|null>(event?.decisionJson??null,null);if(!s||!event?.receivedAt||s.hash!==hash([s.review,s.quote,s.version,s.external,event.receivedAt.toISOString(),event.body,s.tables]))return null;
+ const event=await tx.sourcingMessage.findFirst({where:{id:j.eventId,organizationId:org,enquiryId:j.enquiryId,kind:"PROCUREMENT_AGENT_BUYER",status:"RECEIVED",mailboxRole:"SALES"}}),s=parseJson<Source|null>(event?.decisionJson??null,null);if(!s||j.expectedVersion&&s.hash!==j.expectedVersion||!event?.receivedAt||s.hash!==hash([s.review,s.quote,s.version,s.external,event.receivedAt.toISOString(),event.body,s.tables]))return null;
  const q=await tx.customerQuotation.findFirst({where:{id:s.quote,organizationId:org,enquiryId:j.enquiryId,status:"SENT",version:s.version,providerMessageId:s.parent,sentTo:event.recipient,customerEmail:event.recipient},include:{items:{orderBy:{id:"asc"}}}});
  if(!q?.sentAt||q.sentAt>=event.receivedAt||!q.validityDate||q.validityDate<new Date()||!event.senderAddress||await tx.customerQuotation.findFirst({where:{organizationId:org,enquiryId:j.enquiryId,status:"SENT",version:{gt:q.version},sentAt:{not:null}},select:{id:true}}))return null;
  const [a,review,box,p,policy]=await Promise.all([tx.approval.findFirst({where:{organizationId:org,enquiryId:j.enquiryId,entityId:q.id,type:"CUSTOMER_QUOTATION",status:"APPROVED",documentVersion:"v"+q.version,boundRecipient:event.recipient,boundSender:event.senderAddress,boundMailboxRole:"SALES",invalidatedAt:null,contentHash:{not:null}}}),tx.customerAcceptanceReview.findFirst({where:{id:s.review,organizationId:org,quotationId:q.id,quotationVersion:q.version,externalMessageId:s.external,fromAddress:event.recipient,mailboxRole:"SALES",mailboxAddress:event.senderAddress}}),tx.mailboxConnection.findFirst({where:{id:s.box,organizationId:org,role:"SALES",status:"CONNECTED",provider:s.provider,address:event.senderAddress}}),tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}),tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{commercialWorkflow:true,pausedAt:true}})]);
