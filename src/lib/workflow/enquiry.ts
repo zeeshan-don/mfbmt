@@ -567,6 +567,13 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
 
   const authored=message.channel==="EMAIL" ? scopeRetainedCustomerEmail(message.body??"",message.subject,
     parseJson<{htmlReplyScope?:StoredHtmlReplyScope}>(message.rawMeta,{}).htmlReplyScope) : null;
+  // Messages in the elected native channel are inspection cases, not RFQs. Keep this
+  // before the legacy classifier and exit: neither source type nor demand is inferred here.
+  if (procurementAgent && process.env.ARGUS_AGENT_FIRST_ENABLED==="1") {
+    const {admitNeutralCase}=await import("../procurement/caseTriage");
+    const intake=await admitNeutralCase(message.id,contact?.id??null);
+    if(intake)return intake;
+  }
   const classification = await classifyMessage({
     text: authored?.body ?? message.body ?? "",
     subject: message.subject,
