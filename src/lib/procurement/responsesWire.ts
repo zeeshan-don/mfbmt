@@ -14,7 +14,7 @@ export const stockCostTool=tool("calculate_commercial_plan","Calculate exact cur
 export const supplierTools=[tool("research_supplier_candidates","Run scoped supplier research for open stock needs using server-selected search terms and recorded evidence.",lineSet),tool("rank_supplier_candidates","Rank real research evidence, not named external recipients; return a versioned plan.",lineSet),tool("prepare_and_queue_rfq","Queue and dispatch exclusively nonbinding, grouped requests to eligible contacts in the current locked plan.",{planDigest:str})];
 type InputItem=Record<string,unknown>;
 const call=z.object({type:z.literal("function_call"),id:z.string().max(256).optional(),call_id:z.string().regex(/^[A-Za-z0-9_.:-]{1,180}$/),name:z.string().max(100),arguments:z.string().max(12000)}).passthrough();
-const response=z.object({id:z.string().min(1).max(256),status:z.string(),output:z.array(z.record(z.unknown())).max(32),usage:z.object({input_tokens:z.number().int().nonnegative(),output_tokens:z.number().int().nonnegative()}).nullable().optional()});
+const response=z.object({id:z.string().min(1).max(256),model:z.string().min(1).max(128).optional(),status:z.string(),output:z.array(z.record(z.unknown())).max(32),usage:z.object({input_tokens:z.number().int().nonnegative(),output_tokens:z.number().int().nonnegative()}).nullable().optional()});
 export class AgentWireError extends Error {constructor(readonly code:string,readonly retryable=false,readonly retryAfterMs=0){super(code)}}
 export type AgentWireConfig={purpose?:"case_planner"|"case_governor";provider?:"openai"|"gemini";key:string;model:string;effort:string;maxOutput:number;timeoutMs:number;inputRate:number;outputRate:number};
 export function configuredWire():AgentWireConfig|null {
@@ -39,5 +39,5 @@ export async function responsesTurn(config:AgentWireConfig,input:InputItem[],too
   if(elem.type==="message"){if(Array.isArray(elem.content)&&elem.content.some((c:unknown)=>typeof c==="object"&&c!==null&&"type" in c&&c.type==="refusal"))issue="MODEL_REFUSED";continue}
   issue="MODEL_OUTPUT_KIND_UNSUPPORTED";
  }
- return {id:data.id,usage:data.usage??null,calls,items,issue};
+ return {id:data.id,...(data.model?{returnedModel:data.model}:{}),usage:data.usage??null,calls,items,issue};
 }

@@ -5,7 +5,7 @@ import { explicitSingleRasterRequest } from "../workflow/unknownSenderImageHold"
 import { readIntactLocalRaster } from "../workflow/retainedTableObservation";
 import { readOrderedVisualCells } from "../intake/visualTableEvidence";
 
-export type RasterProof={id:string;sha256:string;version:string;image:string;rows:NonNullable<ReturnType<typeof readOrderedVisualCells>>["rows"]};
+export type RasterProof={frame?:1;width?:number;height?:number;orientation?:number;id:string;sha256:string;version:string;image:string;rows:NonNullable<ReturnType<typeof readOrderedVisualCells>>["rows"]};
 type Source={sourceId:string;sourceVersion:string;body:string;hasQuotedHistory:boolean;allowImageProcessing:boolean;attachments:Array<{id:string;sha256:string;mediaType:string}>};
 // The only released pixels are four locally verified table cells per row. Headers, page margins,
 // adjacent material, embedded file metadata and unrelated correspondence do not cross the boundary.

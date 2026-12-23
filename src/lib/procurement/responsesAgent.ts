@@ -1,3 +1,6 @@
+import {checkCaseRasterAuthorization,proveCaseRasterRows} from "./caseRasterRows";
+import {authorizeCaseOriginalSelection} from "./caseOriginalEvidence";
+import {readCaseTriage,caseTriageKey} from "./caseTriage";
 import {nativeTurn,type CaseStep} from "./caseStep";
 import {createHash} from "node:crypto";
 import type {Prisma} from "@prisma/client";
@@ -23,7 +26,7 @@ import {configuredWire,responsesTurn,AgentWireError,procurementToolSpec,intakeTo
 const POLICY="procurement.agent.v1",promptVersion="procurement.v1.read";
 type Policy={enabled?:boolean;processor?:string;allowSalesText?:boolean;allowSalesImages?:boolean;allowSalesDocuments?:boolean;stockRecheckSeconds?:number;allowWhatsAppText?:boolean;allowWhatsAppImages?:boolean;whatsAppNumberId?:string;allowPublicResearch?:boolean;allowNonbindingRfq?:boolean;allowCommercialData?:boolean;stockQuotationTerms?:unknown;mailbox?:string};
 type Job={enquiryId:string;jobId:string;workerId:string;attempt:number};
-type State={version:1;engine:"RESPONSES";sourceVersion:string;phase:string;calls:number;read:boolean;demand?:boolean;stock?:boolean;remainingInputs?:number;uncheckedRows?:number;unknownStockCount?:number;probe?:Probe;probeRounds?:number;retryTools?:string;researched?:boolean;ranked?:string;rfq?:boolean;rfqReceipt?:string;pricedStock?:string;pendingStockDraft?:string;boundStockDraft?:string;lastCode:string|null;nextAt?:string;lastResponseId?:string;model?:string};
+type State={boundMedia?:Record<string,string>;version:1;engine:"RESPONSES";sourceVersion:string;phase:string;calls:number;read:boolean;demand?:boolean;stock?:boolean;remainingInputs?:number;uncheckedRows?:number;unknownStockCount?:number;probe?:Probe;probeRounds?:number;retryTools?:string;researched?:boolean;ranked?:string;rfq?:boolean;rfqReceipt?:string;pricedStock?:string;pendingStockDraft?:string;boundStockDraft?:string;lastCode:string|null;nextAt?:string;lastResponseId?:string;model?:string};
 type Tx=Prisma.TransactionClient;
 const h=(s:string)=>createHash("sha256").update(s).digest("hex");
 const key=(id:string)=>"procurement.agent.run.v1:"+id;
@@ -44,7 +47,8 @@ async function leased<T>(org:string,j:Job,fn:(tx:Tx)=>Promise<T>){
 async function loadState(tx:Tx,j:Job){const r=await tx.appSetting.findFirst({where:{key:key(j.enquiryId)}});return r?parseJson<State|null>(r.value,null):null}
 async function put(tx:Tx,org:string,j:Job,s:State){const value=JSON.stringify(s),k=key(j.enquiryId);await tx.appSetting.upsert({where:{organizationId_key:{organizationId:org,key:k}},create:{organizationId:org,key:k,value},update:{value}})}
 export async function caseRequestSource(tx:Tx,org:string,j:Job){
- const m=await tx.message.findFirst({where:{organizationId:org,enquiryId:j.enquiryId},select:{id:true,externalMessageId:true,toPhoneNumberId:true,fromAddress:true,receivedAt:true,processingStatus:true,channel:true,direction:true,body:true,bodyHash:true,subject:true,bodyRetained:true,classification:true,rawMeta:true,skipReason:true,attachments:{select:{id:true,messageId:true,filename:true,sha256:true,sizeBytes:true,mimeType:true},orderBy:{id:"asc"}}}});
+ const marker=await tx.appSetting.findUnique({where:{organizationId_key:{organizationId:org,key:caseTriageKey(j.enquiryId)}},select:{value:true}}),origin=parseJson<{sourceId?:string}>(marker?.value??null,{}).sourceId;
+ const m=await tx.message.findFirst({where:{organizationId:org,enquiryId:j.enquiryId,...(marker?{id:origin??"missing-neutral-source"}:{})},select:{id:true,externalMessageId:true,toPhoneNumberId:true,fromAddress:true,receivedAt:true,processingStatus:true,channel:true,direction:true,body:true,bodyHash:true,subject:true,bodyRetained:true,classification:true,rawMeta:true,skipReason:true,attachments:{select:{id:true,messageId:true,filename:true,sha256:true,sizeBytes:true,mimeType:true},orderBy:{id:"asc"}}}});
  const policyRow=await tx.appSetting.findFirst({where:{key:POLICY}}),p=parseJson<Policy|null>(policyRow?.value??null,null);
  if(!m)return {code:"SOURCE_MISSING" as const,version:h("absent"),data:null};
  const v=h(JSON.stringify([m.id,m.bodyHash,h(m.subject??""),m.attachments.map(a=>[a.id,a.sha256,a.sizeBytes]),h(m.rawMeta??"")]));
@@ -53,7 +57,8 @@ export async function caseRequestSource(tx:Tx,org:string,j:Job){
  const commercial=await tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{commercialWorkflow:true,outreachEnabled:true}});
  // Incremental rollout: the new path cannot own new business effects alongside an enabled legacy sender.
  if(commercial?.commercialWorkflow!=="OWNER_APPROVAL"||(commercial.outreachEnabled&&p.allowNonbindingRfq!==true))return hold("COMMERCIALLY_ISOLATED_POLICY_REQUIRED");
- if(!["EMAIL","WHATSAPP"].includes(m.channel)||m.direction!=="INBOUND"||m.skipReason||!m.bodyRetained||!m.body||m.bodyHash!==h(m.body)||m.body.length>48000||!["RFQ","AVAILABILITY"].includes(m.classification??""))return hold("CURRENT_AUTHORIZED_REQUEST_NOT_PROVEN");
+ let triage:Awaited<ReturnType<typeof readCaseTriage>>=null;if(marker){try{triage=await readCaseTriage(tx,org,j.enquiryId,m.id)}catch{return hold("TRIAGE_SOURCE_CHANGED_OR_REVOKED")}if(!triage)return hold("TRIAGE_SOURCE_CHANGED_OR_REVOKED");}
+ if(!["EMAIL","WHATSAPP"].includes(m.channel)||m.direction!=="INBOUND"||m.skipReason||!m.bodyRetained||!m.body||m.bodyHash!==h(m.body)||m.body.length>48000||(!triage&&!["RFQ","AVAILABILITY"].includes(m.classification??"")))return hold("CURRENT_AUTHORIZED_REQUEST_NOT_PROVEN");
  const meta=parseJson<{nativeSalesOrigin?:{connectionId:string;address:string;provider:string};excludedCategory?:unknown;emailHeaders?:Record<string,string>;attachmentFetchIncomplete?:boolean;authoredInlineAttachmentAmbiguous?:boolean;bodyTruncated?:boolean;htmlReplyScope?:StoredHtmlReplyScope}|null>(m.rawMeta,null);
  if(!meta||meta.excludedCategory||meta.attachmentFetchIncomplete||meta.authoredInlineAttachmentAmbiguous||meta.bodyTruncated||hasRecordedEmailAuthenticationFailure(meta.emailHeaders)||Object.entries(meta.emailHeaders??{}).some(([k,v])=>/^list-unsubscribe/i.test(k)||(/^auto-submitted$/i.test(k)&&v.trim().toLowerCase()!=="no")))return hold("SOURCE_SCOPE_NEEDS_RECHECK");
  const wa=m.channel==="WHATSAPP";
@@ -61,7 +66,7 @@ export async function caseRequestSource(tx:Tx,org:string,j:Job){
   const x=parseJson<{whatsappProcurementReceipt?:{version:number;kind:string;number:string;payloadSha:string;receivedAt:string};pendingMedia?:unknown[];mediaFailures?:unknown[];whatsappReplyToId?:string}>(m.rawMeta,{}),r=x.whatsappProcurementReceipt;
   if(!r||r.version!==1||!["text","image"].includes(r.kind)||!p.whatsAppNumberId||r.number!==p.whatsAppNumberId||m.toPhoneNumberId!==r.number||!m.externalMessageId||r.receivedAt!==m.receivedAt.toISOString()||m.receivedAt>new Date()||!/^[a-f0-9]{64}$/.test(r.payloadSha)||x.pendingMedia?.length||x.mediaFailures?.length||x.whatsappReplyToId)return hold("UNVERIFIED_WHATSAPP_CHANNEL");
   const account=await tx.integration.findFirst({where:{organizationId:org,key:"WHATSAPP",status:"CONNECTED"},select:{id:true}}),receipt=await tx.webhookEvent.findFirst({where:{organizationId:org,provider:"WHATSAPP",externalId:m.externalMessageId,payloadHash:r.payloadSha,status:{in:["QUEUED","PROCESSED"]}},select:{id:true}});
-  if(!account||!receipt||(r.kind==="text"?m.attachments.length!==0:m.attachments.length!==1||!waMediaOrigin(m,m.attachments[0])))return hold("UNVERIFIED_WHATSAPP_ORIGINAL");
+  if(!account||!receipt||(r.kind==="text"?m.attachments.length!==0:m.attachments.length!==1||(!triage&&!waMediaOrigin(m,m.attachments[0]))))return hold("UNVERIFIED_WHATSAPP_ORIGINAL");
  }else{
  const origin=meta.nativeSalesOrigin;
  if(!origin||!p.mailbox||origin.address.toLowerCase()!==p.mailbox.toLowerCase())return hold("UNVERIFIED_SALES_CHANNEL");
@@ -73,7 +78,7 @@ export async function caseRequestSource(tx:Tx,org:string,j:Job){
  // Only a business channel explicitly authorized for this processor may release current authored text.
  // Sender/contact records, headers, URLs to private storage and prior correspondence are never returned.
  const redactContacts=(s:string)=>s.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,"[contact withheld]").replace(/\b(?:tel(?:ephone)?|mob(?:ile)?|fax)\s*[:.]\s*\+?[\d ()-]{6,}/gi,"[contact withheld]");
- return {code:"CURRENT_REQUEST",version:v,data:{sourceId:m.id,sourceVersion:v,body:redactContacts(authored.body),allowDocumentProcessing:!wa&&p.allowSalesDocuments===true,allowImageProcessing:wa?p.allowWhatsAppImages===true:p.allowSalesImages===true,allowCommercialData:p.allowCommercialData===true,stockRecheckSeconds:Number.isInteger(p.stockRecheckSeconds)&&p.stockRecheckSeconds!>=30&&p.stockRecheckSeconds!<=86400?p.stockRecheckSeconds!:900,allowPublicResearch:p.allowPublicResearch===true,stockDraftEnabled:Boolean(p.stockQuotationTerms)&&p.allowCommercialData===true,allowNonbindingRfq:p.allowNonbindingRfq===true&&commercial.outreachEnabled,subject:wa?"":redactContacts(authored.subject??""),hasQuotedHistory:authored.hasHistoricalBody,attachments:m.attachments.map(a=>({id:a.id,sha256:a.sha256,bytes:a.sizeBytes,mediaType:a.mimeType,role:"NOT_YET_CLASSIFIED"}))}};
+ return {code:"CURRENT_REQUEST",version:v,data:{sourceId:m.id,sourceVersion:v,triage:triage?.state??null,body:redactContacts(authored.body),allowDocumentProcessing:!wa&&p.allowSalesDocuments===true,allowImageProcessing:wa?p.allowWhatsAppImages===true:p.allowSalesImages===true,allowCommercialData:p.allowCommercialData===true,stockRecheckSeconds:Number.isInteger(p.stockRecheckSeconds)&&p.stockRecheckSeconds!>=30&&p.stockRecheckSeconds!<=86400?p.stockRecheckSeconds!:900,allowPublicResearch:p.allowPublicResearch===true,stockDraftEnabled:Boolean(p.stockQuotationTerms)&&p.allowCommercialData===true,allowNonbindingRfq:p.allowNonbindingRfq===true&&commercial.outreachEnabled,subject:wa?"":redactContacts(authored.subject??""),hasQuotedHistory:authored.hasHistoricalBody,attachments:m.attachments.map(a=>({id:a.id,sha256:a.sha256,bytes:a.sizeBytes,mediaType:a.mimeType,role:"NOT_YET_CLASSIFIED"}))}};
 }
 const source=caseRequestSource;
 export async function runResponsesExtraction(j:Job,step?:CaseStep):Promise<{ok:true;message:string}|null>{
@@ -91,7 +96,7 @@ export async function runResponsesExtraction(j:Job,step?:CaseStep):Promise<{ok:t
  });
  if(!ready)return null;
  const result=(code:string)=>({ok:true as const,message:"Procurement agent checkpoint: "+code});
- if(ready.phase==="EXCEPTION"||ready.phase==="WAITING_SUPPLIER"||ready.phase==="AWAITING_QUOTATION_APPROVAL")return result(ready.lastCode??ready.phase);
+ if(ready.phase==="EXCEPTION"||(!step||step.tool!=="read_request")&&(ready.phase==="WAITING_SUPPLIER"||ready.phase==="AWAITING_QUOTATION_APPROVAL"))return result(ready.lastCode??ready.phase);
  if(ready.nextAt&&new Date(ready.nextAt)>new Date())return result("WAITING_RETRY");
  const cfg=step?.config??configuredWire();
  const cap=(v:string|undefined,d:number,max:number)=>v&&/^\d+$/.test(v)?Math.max(1,Math.min(max,Number(v))):d;
@@ -105,7 +110,11 @@ export async function runResponsesExtraction(j:Job,step?:CaseStep):Promise<{ok:t
  });
  if(!cfg)return stop("MODEL_PROJECT_CONFIGURATION_REQUIRED");
  let raster:RasterProof|null=null,office:OfficeDemand|null=null;
- if(step?.tool==="save_extracted_demand"){const current=await leased(org,j,tx=>source(tx,org,j));if(!current.data||current.version!==step.expectedVersion)throw Error("CASE_SOURCE_CHANGED");raster=await approvedRaster(org,j.enquiryId,current.data);if(!raster)office=await approvedOfficeDemand(org,j.enquiryId,current.data);}
+ if(step?.tool==="save_extracted_demand"){const current=await leased(org,j,tx=>source(tx,org,j));if(!current.data||current.version!==step.expectedVersion)throw Error("CASE_SOURCE_CHANGED");const sourceId=step.args?.sourceId,att=current.data.attachments.find(a=>a.id===sourceId);
+  if(!current.data.triage){raster=await approvedRaster(org,j.enquiryId,current.data);if(!raster)office=await approvedOfficeDemand(org,j.enquiryId,current.data);}
+  else if(att&&current.data.triage==="DEMAND"){if(/^image\//.test(att.mediaType)){raster=await proveCaseRasterRows(org,j.enquiryId,current.data,att.id,step.args);}
+   else {const grant=await authorizeCaseOriginalSelection(org,j.enquiryId,current.data,att);if(grant?.mode==="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA")office=await approvedOfficeDemand(org,j.enquiryId,current.data);}}
+ }
  let history:Record<string,unknown>[]=[{role:"user",content:"Read the current authorized procurement request, save each actual product row with its source line and original literals, and check inventory for the returned IDs using the tools offered. Use batches of at most 20. Inspect pendingSourceLines and uncheckedLineIds after every step or restart; they are candidates, not commercial facts. Only report what was actually recorded. For unknown stock, only look up permitted public catalogue sources; never turn an unknown amount into a shortage. For positive shortages, research available suppliers, rank the eligible results, and queue a nonbinding request only through the pinned plan tool. Never propose an order yourself. Any earlier receipts are local facts, not authority to send or approve. Prior source read: "+String(ready.read)}];
  for(let turn=0;turn<maxTurns;turn++){
   const budget=await aiBudgetStatus().catch(()=>null);if(!budget?.allowed)return stop("AI_BUDGET_NOT_VERIFIED");
@@ -115,12 +124,12 @@ export async function runResponsesExtraction(j:Job,step?:CaseStep):Promise<{ok:t
    if(office&&!src.data.allowDocumentProcessing)return {code:"DOCUMENT_PROCESSOR_PERMISSION_REVOKED",n:0};
    if(raster&&!src.data.allowImageProcessing)return {code:"IMAGE_PROCESSOR_PERMISSION_REVOKED",n:0};
    if(s.calls>=maxCalls)return {code:"WORKFLOW_CALL_LIMIT",n:0};
-   s.calls++;s.model=cfg.model;s.phase="READING";delete s.nextAt;await put(tx,org,j,s);
+   s.calls++;s.model=cfg.model;if(!step||!["WAITING_SUPPLIER","AWAITING_QUOTATION_APPROVAL"].includes(s.phase))s.phase="READING";delete s.nextAt;await put(tx,org,j,s);
    await append(tx,org,j,s,"model-intent:"+s.calls,"MODEL_INTENT",{ordinal:s.calls,model:cfg.model,effort:cfg.effort});return {code:"OK",n:s.calls,read:s.read,demand:s.demand,stock:s.stock,publicLeads:src.data.allowPublicResearch,commercial:src.data.allowCommercialData&&!s.remainingInputs&&!s.uncheckedRows,pricedStock:src.data.stockDraftEnabled&&!s.remainingInputs&&!s.uncheckedRows?s.pricedStock:undefined,researched:s.researched,ranked:s.ranked,rfq:src.data.allowNonbindingRfq};
   });
   if(pre.code!=="OK")return stop(pre.code);
   let reply:Awaited<ReturnType<typeof responsesTurn>>;try{reply=await nativeTurn(step,responsesTurn,cfg,history,[...procurementToolSpec,...(pre.read?[intakeToolSpecs[0]]:[]),...(pre.demand?[intakeToolSpecs[1]]:[]),...(pre.commercial&&pre.stock?[stockCostTool]:[]),...(pre.pricedStock?[stockDraftTool]:[]),...(pre.publicLeads&&pre.stock?[publicLeadTool]:[]),...(pre.rfq&&pre.stock?[supplierTools[0]]:[]),...(pre.rfq&&pre.researched?[supplierTools[1]]:[]),...(pre.rfq&&pre.ranked?[supplierTools[2]]:[])])}catch(e){const err=e instanceof AgentWireError?e:new AgentWireError("MODEL_RESPONSE_INVALID");return stop(err.code,err.retryable,err.retryAfterMs)}
-  if(!reply.issue&&!raster&&!office&&reply.calls.some(c=>c.name==="read_request"&&c.arguments.trim()==="{}")){
+  if(!step&&!reply.issue&&!raster&&!office&&reply.calls.some(c=>c.name==="read_request"&&c.arguments.trim()==="{}")){
    const verified=await leased(org,j,tx=>source(tx,org,j));
    if(verified.data&&verified.version===ready.sourceVersion){raster=await approvedRaster(org,j.enquiryId,verified.data);if(!raster)office=await approvedOfficeDemand(org,j.enquiryId,verified.data);}
   }
@@ -150,7 +159,10 @@ export async function runResponsesExtraction(j:Job,step?:CaseStep):Promise<{ok:t
     if(call.name==="read_request"){
      if(args&&typeof args==="object"&&!Array.isArray(args)&&Object.keys(args).length===0){envelope={ok:true,code:src.code,data:src.data,evidenceRefs:[src.data.sourceId],recordIds:[],retryable:false};s.read=true}else envelope.code="INVALID_ARGUMENTS";
     }else if(pre.read&&s.read&&call.name==="save_extracted_demand"){
-     envelope=await saveBodyDemand(tx,org,j.enquiryId,src.data,args,src.data.allowImageProcessing?raster:null,src.data.allowDocumentProcessing?office:null);if(envelope.ok)s.demand=true;
+     const attachment=src.data.attachments.find(a=>a.id===(args as {sourceId?:string})?.sourceId);
+     let canWrite=true;if(step&&src.data.triage&&attachment){canWrite=src.data.triage==="DEMAND"&&(raster?await checkCaseRasterAuthorization(org,j.enquiryId,src.data,attachment.id,tx):office?(await authorizeCaseOriginalSelection(org,j.enquiryId,src.data,attachment,tx))?.mode==="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA":false);}
+     if(!canWrite){envelope.code="ORIGINAL_ROW_PROOF_INSUFFICIENT";}else{envelope=await saveBodyDemand(tx,org,j.enquiryId,src.data,args,src.data.allowImageProcessing?raster:null,src.data.allowDocumentProcessing?office:null);if(envelope.ok)s.demand=true;
+      if(step&&attachment&&src.data.triage&&envelope.ok&&(raster||office)){const pending=await sourceWorklist(tx,org,j.enquiryId,src.data,raster,office);if(!pending.pendingSources.some(p=>p.sourceId===attachment.id)){s.boundMedia??={};s.boundMedia[attachment.id]=attachment.sha256;}}}
     }else if(pre.demand&&s.demand&&call.name==="get_inventory_coverage"){
      envelope=await readStock(tx,org,j.enquiryId,src.data,args);if(envelope.ok)s.stock=true;
     }
@@ -201,6 +213,13 @@ async function planStockProbe(tx:Tx,org:string,j:Job,s:State,delaySeconds:number
  const p={round:(s.probeRounds??0)+1,due:new Date(Date.now()+delaySeconds*1000).toISOString(),cursor:"",resolved:0};s.probe=p;
  await enqueueJob({type:"PROCUREMENT_STOCK_RECHECK",payload:{enquiryId:j.enquiryId,version:s.sourceVersion,round:String(p.round),cursor:p.cursor},idempotencyKey:probeOperation(j,s,p),runAfter:new Date(p.due)},tx);
  await tx.jobProgressEvent.create({data:{organizationId:org,enquiryId:j.enquiryId,jobId:j.jobId,state:"INVENTORY",message:s.unknownStockCount+" line(s) have unconfirmed stock. A warehouse recheck is scheduled; no shortage or purchase is assumed.",detailJson:JSON.stringify({nextAt:p.due,round:p.round})}});
+}
+// This tool schedules a qualified warehouse read only; no outreach or commercial action follows from the timer itself.
+export async function caseScheduleWarehouseRead(tx:Tx,org:string,j:Job,version:string){
+ const s=await loadState(tx,j),src=await source(tx,org,j);
+ if(!src.data||!s||src.version!==version||s.sourceVersion!==version||!s.unknownStockCount||s.remainingInputs||s.uncheckedRows||s.boundStockDraft||s.probe||(s.probeRounds??0)>=2)return {ok:false,code:"WAREHOUSE_RECHECK_NOT_CURRENT"};
+ await planStockProbe(tx,org,j,s,src.data.stockRecheckSeconds);if(!s.probe)return {ok:false,code:"WAREHOUSE_RECHECK_NOT_AUTHORIZED"};
+ await put(tx,org,j,s);return {ok:true,code:"WAREHOUSE_RECHECK_SCHEDULED"};
 }
 export async function runProcurementStockRecheck(j:Job,version:string,round:number,cursor:string){
  const org=await requireTenantId();return leased(org,j,async tx=>{
