@@ -1,4 +1,5 @@
 #!/usr/bin/env tsx
+import { assertIsolatedDatabaseUrl } from "./safety";
 /**
  * verify-research-workflow-e2e.ts — disposable-DB end-to-end check.
  *
@@ -378,6 +379,8 @@ async function runE2E(fixture: Fixture): Promise<void> {
 
 async function main(): Promise<void> {
   try {
+    // A test-only historical research fixture; reject hosted/production before any write.
+    assertIsolatedDatabaseUrl(process.env.DATABASE_URL ?? "", "research workflow fixture");
     const fixture = await createFixtures();
     await runE2E(fixture);
     console.log("OK: research workflow, monetary ledger, cancellation release, and unpriced ceiling.");

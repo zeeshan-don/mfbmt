@@ -8,7 +8,7 @@ describe("Argus unattended sourcing acceptance fixture", () => {
   it(
     "runs the 50-line fixture from workbook intake through grouped RFQs, negotiation, clarification and released allocation",
     async () => {
-      summary = await runSourcingAcceptance({ logPrefix: "acceptance" });
+      summary = await runSourcingAcceptance({ historicalCheckpoint: "precutover-classified", logPrefix: "acceptance" });
       expect(summary.plan).not.toBeNull();
       const plan = summary.plan!;
       expect(plan.status).toBe("RELEASED");
@@ -63,6 +63,7 @@ describe("Argus unattended resale fixture", () => {
     "produces one customer quote and PDF, zero POs before acceptance, then one sales order and three supplier POs after exact acceptance",
     async () => {
       resale = await runSourcingAcceptance({
+      historicalCheckpoint: "precutover-classified",
         logPrefix: "resale",
         resale: true,
         ownerEmail: `argus-visual-${Date.now()}@example.test`,

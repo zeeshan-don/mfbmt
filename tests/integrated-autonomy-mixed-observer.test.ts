@@ -1,3 +1,5 @@
+import {randomUUID} from "node:crypto";
+import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
 import sharp from "sharp";
 import {env} from "../src/lib/env";
 import {exerciseNativeReceiptAudit} from "./acceptance/native-receipt-audit";
@@ -47,7 +49,7 @@ const targetLine=single?1:4;
 const plainBody=["Dear Sales Team,","Please quote the following items.","Description","Quantity","Unit",...order.flatMap(([s,n])=>[s,String(n),"EA"]),"Thank you."].join("\n");
 const cardName="release-cycle-card.png", cardNumber="RC552", cardDescription=sourceSchedule[3][0];
 const body=ocrCycle?["Please quote the following:","Material No: "+cardNumber,"Description: "+cardDescription,"Qty: 5 Nos","Attachment: "+cardName].join("\n"):plainBody;
-it("observes four real mail-worker outcomes without treating an empty review queue as proof of sourcing",async()=>{
+it("preserves four pre-cutover downstream mail-worker outcomes and does not promote a fresh unconsented message to sourcing",async()=>{
  expect(["original","exact-only","single-provisional","material-complete","options-mixed","owner-cycle","ocr-release-cycle","native-offer-scope","native-receipt-audit"]).toContain(scenario);
  if(optionsRun){
    const caps={sourceUrl:optionalPage,observedAt:new Date(Date.now()-3000).toISOString(),text:"Industrial bolt range\n"+sourceSchedule[1][0]+" available in various lengths. Options by enquiry."};
@@ -110,10 +112,20 @@ it("observes four real mail-worker outcomes without treating an empty review que
     if(optionsRun)await db.supplier.create({data:{name:"Synthetic Options Vendor",email:optionalVendor,domain:"options-vendor.test",website:optionalWeb,status:"ACTIVE",identityStatus:"VERIFIED"}});
     const sync=await syncEmailIntake({trigger:"poll"});expect(sync).toMatchObject({ok:true,processed:1});
     const jobs:unknown[]=[];
-    for(const type of ["INGEST_MESSAGE","EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH","SOURCING_ENQUIRY"] as const){
+    const ingestJob=await runNextJob("integrated-mixed",{organizationId:org,types:["INGEST_MESSAGE"]});jobs.push({type:"INGEST_MESSAGE",...ingestJob});expect(ingestJob.outcome).toBe("completed");
+    const retained=await db.message.findFirstOrThrow({where:{organizationId:org,externalMessageId:mid},include:{attachments:true}});
+    expect(retained.enquiryId).toBeNull();expect(retained.classificationSource).toBeNull();expect(retained.body).toBe(body);
+    // Old mailbox, sourcing and approvals remain one existing owner's history. Create
+    // an independent dated synthetic prior checkpoint; the new held message stays untouched.
+    const meta=JSON.parse(retained.rawMeta??"{}");delete meta.nativePendingCutoverV1;
+    const prior=await db.message.create({data:{organizationId:org,conversationId:retained.conversationId,channel:"EMAIL",externalMessageId:"archive-"+randomUUID(),direction:"INBOUND",fromAddress:retained.fromAddress,toAddress:retained.toAddress,subject:retained.subject,body:retained.body,bodyHash:retained.bodyHash,bodyRetained:true,bodyTablesJson:retained.bodyTablesJson,rawMeta:JSON.stringify(meta),processingStatus:"QUEUED",receivedAt:new Date(now-3600000),createdAt:new Date(now-3600000)}});
+    // Both fixture records reference the same original synthetic blob bytes, no provider refetch.
+    for(const a of retained.attachments)await db.attachment.create({data:{organizationId:org,messageId:prior.id,filename:a.filename,storedName:"archive-"+randomUUID(),mimeType:a.mimeType,detectedMime:a.detectedMime,sizeBytes:a.sizeBytes,sha256:a.sha256,storagePath:a.storagePath}});
+    const legacy=await seedPreCutoverClassifiedEnquiryForRegression(org,prior.id,"previously-classified");
+    for(const type of ["EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH","SOURCING_ENQUIRY"] as const){
       const job=await runNextJob("integrated-mixed",{organizationId:org,types:[type]});jobs.push({type,...job});
     }
-    const msg=await db.message.findFirstOrThrow({where:{externalMessageId:mid}});
+    const msg=await db.message.findFirstOrThrow({where:{id:prior.id,enquiryId:legacy}});
     const e=await db.enquiry.findUniqueOrThrow({where:{id:msg.enquiryId!}});
     const lines=await db.enquiryItem.findMany({where:{enquiryId:e.id,retiredAt:null},orderBy:{lineNo:"asc"}});
     const before=[await db.message.count(),await db.enquiryItem.count(),await db.backgroundJob.count()];
@@ -201,7 +213,7 @@ it("observes four real mail-worker outcomes without treating an empty review que
     const repliesPage=renderToStaticMarkup(await SupplierRepliesPage({searchParams:Promise.resolve({})}));
     const postUi={referenceOptionsLabel:repliesPage.includes("Supplier options (not an exact quote)"),replyReviewCTAs:repliesPage.includes("Confirm extracted values"),overviewCTAs:cta(postOverview),productCTAs:cta(postProducts),overviewSha:hash(postOverview),productsSha:hash(postProducts)};
     const optionEvidence=await db.sourcingCandidateEvidence.findMany({where:{enquiryId:e.id,source:"OPTIONS_DISCOVERY"},select:{enquiryItemId:true,qualified:true,source:true,supplierId:true,evidenceJson:true}});
-    const result={optionLedger,optionEvidence,postQueue,postNotices,postUi,receiptOfReply,replyRuns,versions,approvals,po,cq,draftPrincipals,events,outbound,background,sha:process.env.ARGUS_INTEGRATION_SHA,runAt:new Date().toISOString(),fixture:scenario==="original"?"SYN-MIXED-4":scenario,fixtureHash:hash(body),jobs,ui,
+    const result={testMode:"PRESERVED_PRE_CUTOVER_WORKER_CHECKPOINT",newUnconsentedSourceHeld:true,optionLedger,optionEvidence,postQueue,postNotices,postUi,receiptOfReply,replyRuns,versions,approvals,po,cq,draftPrincipals,events,outbound,background,sha:process.env.ARGUS_INTEGRATION_SHA,runAt:new Date().toISOString(),fixture:scenario==="original"?"SYN-MIXED-4":scenario,fixtureHash:hash(body),jobs,ui,
       enquiry:{id:e.id,status:e.status,classified:e.classification,reason:e.reviewReason,passive:hasPassiveProductRouting(e)},
       queue:q.items.filter(x=>x.dealKey.includes(e.id)).map(x=>({kind:x.kind,title:x.title})),notices:notes.map(x=>x.type),
       rows:lines.map(x=>({id:x.id,line:x.lineNo,description:x.description,qty:x.quantity,unit:x.unit,source:x.sourceKey,sourceRow:x.extractedJson,status:x.sourcingStatus,checkedAt:x.inventoryCheckedAt,readiness:procurementReadiness(x),
@@ -231,7 +243,17 @@ it("observes four real mail-worker outcomes without treating an empty review que
       const settledBefore=await counts();
       expect(getRecordedTransportMessages().map(m=>m.kind)).toEqual(["RFQ_INITIAL","CUSTOMER_QUOTE","CUSTOMER_PO"]);
       expect((await syncEmailIntake({trigger:"poll"})).ok).toBe(true);
-      for(const type of ["INGEST_MESSAGE","EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH","SOURCING_ENQUIRY"] as const){
+      const ingestJob=await runNextJob("integrated-mixed",{organizationId:org,types:["INGEST_MESSAGE"]});jobs.push({type:"INGEST_MESSAGE",...ingestJob});expect(ingestJob.outcome).toBe("completed");
+    const retained=await db.message.findFirstOrThrow({where:{organizationId:org,externalMessageId:mid},include:{attachments:true}});
+    expect(retained.enquiryId).toBeNull();expect(retained.classificationSource).toBeNull();expect(retained.body).toBe(body);
+    // Old mailbox, sourcing and approvals remain one existing owner's history. Create
+    // an independent dated synthetic prior checkpoint; the new held message stays untouched.
+    const meta=JSON.parse(retained.rawMeta??"{}");delete meta.nativePendingCutoverV1;
+    const prior=await db.message.create({data:{organizationId:org,conversationId:retained.conversationId,channel:"EMAIL",externalMessageId:"archive-"+randomUUID(),direction:"INBOUND",fromAddress:retained.fromAddress,toAddress:retained.toAddress,subject:retained.subject,body:retained.body,bodyHash:retained.bodyHash,bodyRetained:true,bodyTablesJson:retained.bodyTablesJson,rawMeta:JSON.stringify(meta),processingStatus:"QUEUED",receivedAt:new Date(now-3600000),createdAt:new Date(now-3600000)}});
+    // Both fixture records reference the same original synthetic blob bytes, no provider refetch.
+    for(const a of retained.attachments)await db.attachment.create({data:{organizationId:org,messageId:prior.id,filename:a.filename,storedName:"archive-"+randomUUID(),mimeType:a.mimeType,detectedMime:a.detectedMime,sizeBytes:a.sizeBytes,sha256:a.sha256,storagePath:a.storagePath}});
+    const legacy=await seedPreCutoverClassifiedEnquiryForRegression(org,prior.id,"previously-classified");
+    for(const type of ["EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH","SOURCING_ENQUIRY"] as const){
        for(let j=0;j<6;j++){const job=await runNextJob("ocr-release-repeat",{organizationId:org,types:[type]});if(!job.ran)break;}
       }
       const settledAfter=await counts();expect(settledAfter).toEqual(settledBefore);

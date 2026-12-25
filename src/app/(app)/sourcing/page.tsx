@@ -194,6 +194,7 @@ export default async function SourcingPage({
                   })
                   .sort((a, b) => a.rank - b.rank);
                 const best = eligible[0];
+                const observedStock = supplierSearchEligibility(item);
                 const exact = item.offers.filter((offer) => offer.matchStatus === "EXACT").length;
                 return (
                   <tr key={item.id} className="hover:bg-elevated/60">
@@ -213,7 +214,7 @@ export default async function SourcingPage({
                         {item.enquiry.customerName ?? item.enquiry.publicRef}
                       </Link>
                     </Td>
-                    <Td align="right">{supplierSearchEligibility(item).toSource ?? "—"} {item.unit}</Td>
+                    <Td align="right">{observedStock.stockKnown ? [observedStock.toSource, item.unit].filter(x => x != null).join(" ") : "Not confirmed"}</Td>
                     <Td align="right">
                       {item.offers.length}
                       {automatic?.qualified ? <span className="block text-[11px] text-soft">{automatic.qualified} automatic supplier leads</span> : null}

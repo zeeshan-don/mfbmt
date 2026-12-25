@@ -247,9 +247,9 @@ export async function deliverThroughTransport(input: TransportInput): Promise<Pr
     mailboxRole: resolvedMailbox.mode === "SPLIT" && resolvedMailbox.ok ? resolvedMailbox.role : input.mailboxRole ?? null,
   };
   if(input.responsesGrant){const g=input.responsesGrant,client=(await import("../db")).db;
-    if(isRecordingTransport()||resolvedMailbox.mode!=="SPLIT"||!resolvedMailbox.ok||resolvedMailbox.role!=="PROCUREMENT"||!input.from||g.id!==await (await import("../procurement/outreachGrant")).currentOutreachGrant(client,g.org,g.enquiryId,input.kind,input.to,input.from))return {outcome:"FAILED_SAFE",error:"The pinned outreach permission or split Procurement mailbox changed."};
-    const durable=await import("../procurement/durableOutreachGrant");
-    if(durable.isDurableOutreachGrant(g.id)&&!await durable.claimDurableOutreachSend(client,{org:g.org,enquiryId:g.enquiryId,grantId:g.id,kind:input.kind,recipient:input.to,sender:input.from,operation:g.operation}))return {outcome:"FAILED_SAFE",error:"The durable outreach quota, operation or verified recipient changed; no delivery attempted."};
+    const durable=await import("../procurement/durableOutreachGrant"),preliminary=(await import("../procurement/nativePreliminaryOptions")).isPreliminaryGrantId(g.id);
+    if(isRecordingTransport()&&!(preliminary&&durable.preliminaryRecordingEnvironment())||resolvedMailbox.mode!=="SPLIT"||!resolvedMailbox.ok||resolvedMailbox.role!=="PROCUREMENT"||!input.from||g.id!==await (await import("../procurement/outreachGrant")).currentOutreachGrant(client,g.org,g.enquiryId,input.kind,input.to,input.from))return {outcome:"FAILED_SAFE",error:"The pinned outreach permission or split Procurement mailbox changed."};
+    if((preliminary||durable.isDurableOutreachGrant(g.id))&&!await durable.claimDurableOutreachSend(client,{org:g.org,enquiryId:g.enquiryId,grantId:g.id,kind:input.kind,recipient:input.to,sender:input.from,operation:g.operation,subject:input.subject,body:input.text}))return {outcome:"FAILED_SAFE",error:"The durable outreach quota, operation or verified recipient changed; no delivery attempted."};
   }
   if (isRecordingTransport()) return recordTransport(sendInput);
 
@@ -273,7 +273,7 @@ export async function deliverThroughTransport(input: TransportInput): Promise<Pr
       : {}),
   });
   if (sent.ok) {
-    if(input.responsesGrant&&(sent.simulated===true||!sent.providerIds?.messageId||(input.responsesGrant.id.startsWith("durable:")&&!sent.providerIds?.threadId)))return {outcome:"UNKNOWN",error:"Controlled delivery has no confirmed native provider identifiers. Do not resend automatically."};
+    if(input.responsesGrant&&(sent.simulated===true||!sent.providerIds?.messageId||((input.responsesGrant.id.startsWith("durable:")||input.responsesGrant.id.startsWith("durable-options:"))&&!sent.providerIds?.threadId)))return {outcome:"UNKNOWN",error:"Controlled delivery has no confirmed native provider identifiers. Do not resend automatically."};
     return {
       outcome: "SENT",
       simulated: sent.simulated === true,

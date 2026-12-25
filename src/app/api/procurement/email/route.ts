@@ -41,7 +41,8 @@ export async function POST(request: Request) {
   } catch {
     return NextResponse.json({ error: "Invalid JSON." }, { status: 400 });
   }
-  if (!payload?.messageId || !payload.from || !payload.to || typeof payload.text !== "string") {
+  if (!payload || typeof payload.messageId !== "string" || !payload.messageId.trim() || typeof payload.from !== "string" || !payload.from.trim() || typeof payload.to !== "string" || !payload.to.trim() || typeof payload.text !== "string" ||
+      (payload.direction !== undefined && payload.direction !== "INBOUND" && payload.direction !== "OUTBOUND") || (payload.receivedAt !== undefined && (typeof payload.receivedAt !== "string" || !Number.isFinite(Date.parse(payload.receivedAt))))) {
     return NextResponse.json({ error: "messageId, from, to and text are required." }, { status: 422 });
   }
 
@@ -66,12 +67,12 @@ export async function POST(request: Request) {
       internetMessageId: payload.internetMessageId ?? null,
       inReplyTo: payload.inReplyTo ?? null,
       references: payload.references ?? null,
-      receivedAt: payload.receivedAt ? new Date(payload.receivedAt) : new Date(),
+      receivedAt: payload.receivedAt ? new Date(payload.receivedAt) : undefined,
       buyerEmail: payload.buyerEmail ?? null,
       enquiryId: payload.enquiryId ?? null,
       supplierId: payload.supplierId ?? null,
     }),
   );
 
-  return NextResponse.json(result);
+  return NextResponse.json(result, {status:result.ok?200:409});
 }

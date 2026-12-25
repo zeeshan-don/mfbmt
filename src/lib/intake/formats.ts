@@ -374,10 +374,38 @@ function zipFormat(buffer: Buffer): DocumentFormatId {
   return "ZIP";
 }
 
+/** CFB directory stream names are UTF-16LE, not ordinary Latin-1 text.
+ * Some real Outlook messages therefore lack the older byte-search marker.
+ * Recognize only a structurally valid first directory sector with a root,
+ * exact MAPI message-class stream and at least one additional property stream.
+ * The MSG parser still validates the actual bytes and content separately. */
+function hasOutlookDirectoryEvidence(buffer:Buffer):boolean{
+ if(buffer.length<1024||buffer.readUInt16LE(28)!==0xfffe)return false;
+ const version=buffer.readUInt16LE(26),shift=buffer.readUInt16LE(30);
+ if(!(version===3&&shift===9||version===4&&shift===12))return false;
+ const sector=2**shift,idx=buffer.readUInt32LE(48),start=(idx+1)*sector;
+ if(!Number.isSafeInteger(start)||start<sector||start+sector>buffer.length)return false;
+ const names:string[]=[];
+ let root=false;
+ for(let offset=start;offset<start+sector;offset+=128){
+  const type=buffer[offset+66],size=buffer.readUInt16LE(offset+64);
+  if(type===0)continue;
+  if(size<2||size>64||size%2||buffer.readUInt16LE(offset+size-2)!==0)return false;
+  const name=buffer.subarray(offset,offset+size-2).toString("utf16le");
+  if(type===5&&offset===start&&name==="Root Entry")root=true;
+  if(type===2&&/^__substg1\.0_[0-9a-f]{8}$/i.test(name)){
+   const sizeLow=buffer.readUInt32LE(offset+120),sizeHigh=buffer.readUInt32LE(offset+124),sid=buffer.readUInt32LE(offset+116);
+   if(sizeHigh||!sizeLow||sizeLow>buffer.length||sid>=0xfffffffa)return false;
+   names.push(name.toUpperCase());
+  }
+ }
+ return root&&new Set(names).size===names.length&&names.length>=2&&names.some(n=>/^__SUBSTG1\.0_001A001[EF]$/.test(n));
+}
 function oleFormat(buffer: Buffer): DocumentFormatId {
+  if(hasOutlookDirectoryEvidence(buffer))return "MSG";
   const sample = buffer.subarray(0, Math.min(buffer.length, 2 * 1024 * 1024)).toString("latin1");
   for (const [marker, format] of OLE_MARKERS) {
-    if (marker.test(sample)) return format;
+    if (format!=="MSG"&&marker.test(sample)) return format;
   }
   return "UNKNOWN";
 }

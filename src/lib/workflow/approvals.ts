@@ -1,3 +1,4 @@
+import { nativeApprovalBlock } from "../procurement/nativeApprovalGate";
 import { queueSupplierSearch } from "./queueSupplierSearch";
 import { activeProcurementLines, procurementReadiness } from "./procurementReadiness";
 import { db } from "../db";
@@ -93,6 +94,7 @@ async function verifyPurchaseOrderDecisionBinding(
     include: { lines: { orderBy: { lineNo: "asc" } }, supplier: true },
   });
   if (!po) return "Purchase order not found.";
+  const shipment=await(await import("../procurement/partnerPurchase")).currentPurchaseShipment(db,po.organizationId,po);if(!shipment.ok)return shipment.error;
   const pdf = await buildPurchaseOrderPdfBuffer(po.id);
   if (!pdf.ok) return pdf.error;
   const org = await db.organization.findUnique({ where: { id: po.organizationId }, select: { email: true } });
@@ -106,6 +108,7 @@ async function verifyPurchaseOrderDecisionBinding(
     return "The purchase order sender mailbox changed after approval binding. Review and approve the updated purchase order.";
   }
   const hash = purchaseOrderContentHash({
+    shipmentAuthorityDigest:shipment.authorityDigest,
     po: {
       id: po.id,
       organizationId: po.organizationId,
@@ -370,6 +373,9 @@ export async function decideApproval(input: {
     return { ok: false, error: "This item has already been decided." };
   }
 
+  const nativeBlock=await nativeApprovalBlock(db,{organizationId:approval.organizationId,type:approval.type,entityId:approval.entityId,approvalId:approval.id,actorId:input.userId,stage:input.decision==="APPROVED"?"APPROVE":"REJECT"});
+  if(nativeBlock)return {ok:false,error:nativeBlock};
+
   // ---- CUSTOMER_QUOTATION -------------------------------------------------
   if (approval.type === "CUSTOMER_QUOTATION") {
     const quotation = await db.customerQuotation.findUnique({
@@ -379,6 +385,8 @@ export async function decideApproval(input: {
     if (!quotation) return { ok: false, error: "The quotation no longer exists." };
     if (quotation.status === "APPROVED") return { ok: false, error: "This quotation was already approved." };
     if (input.decision === "APPROVED") {
+      const currentSource=await (await import("../procurement/stockDraftEvidence")).stockQuoteBlock(db,quotation.organizationId,quotation.enquiryId,quotation.id);
+      if(currentSource)return {ok:false,error:currentSource};
       const bindingProblem = await verifyQuotationDecisionBinding(approval, quotation);
       if (bindingProblem) return { ok: false, error: bindingProblem };
     }
@@ -783,6 +791,9 @@ export async function decideApproval(input: {
     if (!po) return { ok: false, error: "The purchase order no longer exists." };
 
     if (input.decision === "APPROVED") {
+      if(!approval.enquiryId)return {ok:false,error:"Purchase is not linked to the native enquiry."};
+      const currentSource=await (await import("../procurement/partnerPurchase")).partnerPurchaseBlock(db,po.organizationId,approval.enquiryId,po.id);
+      if(currentSource)return {ok:false,error:currentSource};
       const bindingProblem = await verifyPurchaseOrderDecisionBinding(approval, po.id);
       if (bindingProblem) return { ok: false, error: bindingProblem };
       const result = await approveSupplierPurchaseOrder({
@@ -937,6 +948,8 @@ export async function approveAndSendApproval(input: {
   if (!["CUSTOMER_QUOTATION", "SUPPLIER_PO", "CUSTOMER_INVOICE"].includes(approval.type)) {
     return { ok: false, error: "This approval type is not a commercial document send." };
   }
+  const nativeBlock=await nativeApprovalBlock(db,{organizationId:approval.organizationId,type:approval.type,entityId:approval.entityId,approvalId:approval.id,actorId:input.userId,stage:approval.status==="APPROVED"?"SEND":"APPROVE"});
+  if(nativeBlock)return {ok:false,error:nativeBlock};
   if(approval.type==="SUPPLIER_PO"&&approval.enquiryId){const stale=await(await import("../procurement/partnerPurchase")).invalidatePartnerPurchase(approval.organizationId,approval.enquiryId,approval.entityId,approval.id);if(stale)return {ok:false,error:stale};}
   if(approval.type==="CUSTOMER_QUOTATION"&&approval.enquiryId){const guard=await import("../procurement/stockDraftEvidence");const invalid=await guard.invalidateChangedStockDraft(approval.organizationId,approval.enquiryId,approval.entityId,approval.id);if(invalid)return {ok:false,error:invalid};}
   if (approval.status === "PENDING") {

@@ -1,3 +1,4 @@
+import {readRetainedUnmatchedSupplierSource} from "@/lib/procurement/retainedSupplierSourceView";
 import { optionCorrespondenceKinds, optionReceipt, scopedOptionAttachmentReceipt, verifiedOptionAttachmentStatus, verifiedOptionCorrespondence } from "@/lib/commercial/optionCorrespondence";
 import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
@@ -153,6 +154,32 @@ function AiStatusBadge({ status }: { status: string | null | undefined }) {
   return <Badge tone={tone}>AI {status.replaceAll("_", " ").toLowerCase()}</Badge>;
 }
 
+function RetainedOriginal({source}:{source:Awaited<ReturnType<typeof readRetainedUnmatchedSupplierSource>>}){
+ if(!source)return null;
+ return <details className="my-2 rounded-control border border-line px-3 py-2 text-xs">
+   <summary className="font-medium">Retained original supplier message (read only)</summary>
+   <p className="my-2 text-muted">Not a verified quotation. No procurement action was started by retaining this source.</p>
+   {source.bodyTruncated||source.attachmentIncomplete?<p className="text-muted">The original packet is incomplete; no missing evidence is inferred.</p>:null}
+   <p className="font-medium break-words">{source.subject??"No subject"}</p>
+   <pre className="mt-2 whitespace-pre-wrap break-words font-sans">{source.body??"No retained text"}</pre>
+   {source.attachments.length?<ul className="mt-2 space-y-1">{source.attachments.map(a=><li key={a.id}><a className="underline" href={`/api/files/${encodeURIComponent(a.id)}`}>{a.filename}</a></li>)}</ul>:null}
+ </details>;
+}
+
+function NativeSourceObservations({source}:{source:import("@/lib/procurement/supplierReplySourceInspection").SourceInspection|null}){
+ if(!source)return null;
+ return <details className="mt-2 rounded-control border border-line p-2 text-xs text-soft">
+  <summary className="cursor-pointer font-medium">Original supplier observations (not verified pricing)</summary>
+  <p className="mt-1">These are the supplier&apos;s stated text or cells, not matched offers or a request for approval.</p>
+  {source.warnings.map((w,i)=><p key={i} className="mt-1">{w}</p>)}
+  {source.observations.length>0?<ul className="mt-2 divide-y divide-line">{source.observations.map((o,i)=><li key={i} className="py-1 break-words">
+   <p className="font-medium">{o.locator}</p><p className="whitespace-pre-wrap">{o.literal.join(" | ")}</p>
+   {o.amount?<p>Written unit price: {o.amount.written} {o.amount.currency??"(currency unknown)"}</p>:null}
+  </li>)}</ul>:null}
+  {source.files.map((f,i)=><p key={i} className="mt-1 break-words">{f.filename}: {f.status.toLowerCase().replaceAll("_"," ")}</p>)}
+ </details>;
+}
+
 export default async function SupplierRepliesPage({
   searchParams,
 }: {
@@ -170,7 +197,7 @@ export default async function SupplierRepliesPage({
     const timeline = await db.supplierEmailReply.findMany({
       where: { organizationId: user.organizationId },
       orderBy: [{ receivedAt: "desc" }, { id: "desc" }], take: 50,
-      select: { id: true, receivedAt: true, fromAddress: true, subject: true, matchingStatus: true, inReplyTo:true,correlationJson:true,mailboxRole:true,mailboxAddress:true },
+      select: { id: true, receivedAt: true, fromAddress: true, subject: true, matchingStatus: true, inReplyTo:true,correlationJson:true,mailboxRole:true,mailboxAddress:true,extractedJson:true },
     });
     // An options reply is linked to a nonbinding research request, not a priced RFQ.
     // Never infer this display from its subject or the supplier's words.
@@ -181,7 +208,10 @@ export default async function SupplierRepliesPage({
     }) : [];
     const optionReplies=new Set(timeline.filter(reply => records.some(out => verifiedOptionCorrespondence(reply,out))).map(r => r.id));
     const attachmentStates=new Map(timeline.flatMap(reply=>{const state=records.map(out=>verifiedOptionAttachmentStatus(reply,out)).find(Boolean);return state?[[reply.id,state] as const]:[];}));
+    const {readSupplierReplySourceInspection}=await import("@/lib/procurement/supplierReplySourceInspection");
+    const matchedInspections=new Map(await Promise.all(timeline.filter(r=>r.matchingStatus==="MATCHED"&&r.extractedJson?.includes('"nativeSourceInspection"')).map(async r=>[r.id,await readSupplierReplySourceInspection(user.organizationId,user.id,r.id)] as const)));
     const linked = timeline.filter((r) => r.matchingStatus === "MATCHED" || optionReplies.has(r.id)).length;
+    const originals=new Map(await Promise.all(timeline.filter(r=>r.matchingStatus==="UNMATCHED").map(async r=>[r.id,await readRetainedUnmatchedSupplierSource(user.organizationId,user.id,r.id)] as const)));
     return (
       <AgentWorkspace title="Supplier correspondence"
         description="Recent supplier replies and their links to requests. No product review is required here."
@@ -199,6 +229,8 @@ export default async function SupplierRepliesPage({
                   attachmentStates.get(r.id)==="PARTIAL"?"Some attachment rows read":
                   optionReplies.has(r.id)?"Supplier options (not an exact quote)":r.matchingStatus === "MATCHED" ? "Linked to request" : "Not linked"}</Badge>
                 {attachmentStates.has(r.id)?<p className="mt-1 text-xs text-muted">This reply was not used for pricing.</p>:null}
+                <RetainedOriginal source={originals.get(r.id)??null}/>
+                <NativeSourceObservations source={matchedInspections.get(r.id)??null}/>
               </li>
             ))}</ul>
           )}
@@ -217,6 +249,8 @@ export default async function SupplierRepliesPage({
       attachments: true,
     },
   });
+
+  const originals=new Map(await Promise.all(replies.filter(r=>r.matchingStatus==="UNMATCHED").map(async r=>[r.id,await readRetainedUnmatchedSupplierSource(user.organizationId,user.id,r.id)] as const)));
 
   const possibleQuoteIds = [
     ...new Set(
@@ -360,6 +394,7 @@ export default async function SupplierRepliesPage({
                     <p className="whitespace-pre-wrap break-words text-xs text-soft">
                       {truncate(reply.bodySummary ?? "", 600)}
                     </p>
+                    <RetainedOriginal source={originals.get(reply.id)??null}/>
 
                     <DocumentReviewCard
                       attachments={reply.attachments}

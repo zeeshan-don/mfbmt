@@ -1,3 +1,4 @@
+import {nativeIntakeEnabled} from "./defaultIntakePolicy";
 import {createHash} from "node:crypto";
 import {z} from "zod";
 import type {Prisma} from "@prisma/client";
@@ -16,12 +17,12 @@ type Reason=typeof codes[number];
 const pick=z.object({candidateId:hex,evidenceId:id,reasonCodes:z.array(z.enum(codes)).min(1).max(8)}).strict();
 const selection=z.object({evidenceVersion:hex,lines:z.array(z.object({lineId:id,choices:z.array(pick).min(1).max(3)}).strict()).min(1).max(50)}).strict();
 type Selection=z.infer<typeof selection>;
-const stored=z.object({organizationId:id,enquiryId:id,sourceVersion:hex,choice:selection,decisionDigest:hex}).strict();
+const stored=z.object({organizationId:id,enquiryId:id,sourceVersion:hex,choice:selection,decisionDigest:hex,selectedReplayProof:hex.optional()}).strict();
 export const caseChooseShortlistTool={type:"function",name:"choose_supplier_shortlist",strict:true,description:"Choose 1–3 distinct actual suppliers for each listed line, using exact candidate and evidence IDs from the current inspection. Cite only reason codes offered for that exact evidence. Pre-RFQ price, quality certification, availability and delivery commitments are unknown unless explicitly evidenced. No addresses, free-text claims or purchases.",parameters:{type:"object",additionalProperties:false,properties:{evidenceVersion:{type:"string"},lines:{type:"array",items:{type:"object",additionalProperties:false,properties:{lineId:{type:"string"},choices:{type:"array",items:{type:"object",additionalProperties:false,properties:{candidateId:{type:"string"},evidenceId:{type:"string"},reasonCodes:{type:"array",items:{type:"string",enum:codes}}},required:["candidateId","evidenceId","reasonCodes"]}}},required:["lineId","choices"]}}},required:["evidenceVersion","lines"]}};
 export const caseInspectShortlistTool={type:"function",name:"inspect_supplier_shortlist",strict:true,description:"Inspect scoped, fresh candidates eligible for a nonbinding RFQ, including comparable evidence and unverified commercial dimensions; then make your own selection.",parameters:{type:"object",properties:{},additionalProperties:false,required:[]}};
 type Option={candidateId:string;supplierId:string;address:string;matchedSpecificationCount:number;evidence:Array<{evidenceId:string;reasonCodes:Reason[];digest:string;observed:number}>};
 type Line={lineId:string;limit:number;options:Option[]};
-type Snap={version:string;lines:Line[];grant:string};
+type Snap={version:string;scopeVersion:string;lines:Line[];grant:string};
 function fail(code:string):never{throw Error(code)}
 const key=(org:string,enquiry:string,v:string)=>"procurement.case.shortlist.v1:"+hash([org,enquiry,v]);
 const reason=(c:ShortlistNativeCandidate,e:ShortlistNativeCandidate["evidence"][number]):Reason[]=>{
@@ -32,7 +33,7 @@ const reason=(c:ShortlistNativeCandidate,e:ShortlistNativeCandidate["evidence"][
 async function snapshot(tx:Tx,org:string,enquiry:string,v:string):Promise<Snap>{
  if(org!==await requireTenantId()||!hex.safeParse(v).success)fail("SHORTLIST_SCOPE_REQUIRED");
  const cfg=parseJson<{agentFirst?:{enabled?:boolean;maxCalls?:number;maxUsd?:number}}>((await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"},select:{value:true}}))?.value??null,{}).agentFirst;
- if(process.env.ARGUS_AGENT_FIRST_ENABLED!=="1"||cfg?.enabled!==true||!Number.isInteger(cfg.maxCalls)||!(cfg.maxCalls!>=1&&cfg.maxCalls!<=96)||!(typeof cfg.maxUsd==="number"&&cfg.maxUsd>0&&cfg.maxUsd<=1000))throw Error("SHORTLIST_AGENT_CONSENT_REQUIRED");
+ if(!nativeIntakeEnabled()||cfg?.enabled!==true||!Number.isInteger(cfg.maxCalls)||!(cfg.maxCalls!>=1&&cfg.maxCalls!<=96)||!(typeof cfg.maxUsd==="number"&&cfg.maxUsd>0&&cfg.maxUsd<=1000))throw Error("SHORTLIST_AGENT_CONSENT_REQUIRED");
  const [policy,caseRow]=await Promise.all([tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{commercialWorkflow:true,outreachEnabled:true,pausedAt:true,sourcingMode:true}}),tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.case.v2:"+enquiry},select:{value:true}})]);
  if(!(policy?.commercialWorkflow==="OWNER_APPROVAL"&&policy.outreachEnabled&&!policy.pausedAt&&policy.sourcingMode==="LEGACY_ENQUIRY")||parseJson<{version?:string}>(caseRow?.value??null,{}).version!==v)fail("SHORTLIST_SOURCE_OR_POLICY_CHANGED");
  const s=await caseRequestSource(tx,org,{enquiryId:enquiry,jobId:"",workerId:"",attempt:0});
@@ -59,7 +60,7 @@ async function snapshot(tx:Tx,org:string,enquiry:string,v:string):Promise<Snap>{
   stamps.push([r.sourceKey,line.lineNo,line.description,line.sourceVariant,line.quantity,line.unit,line.fromStock,line.toSource,coverage.coverage?.checkedAt]);lines.push({lineId:r.id,limit:group!.limit,options});
  }
  if(!lines.length||lines.length>50||lines.reduce((n,l)=>n+l.options.reduce((m,c)=>m+c.evidence.length,0),0)>512)fail("SHORTLIST_CANDIDATE_SCOPE_EMPTY_OR_TOO_LARGE");
- return {version:hash([org,enquiry,v,plan.policyVersion,grant,stamps,lines]),lines,grant};
+ return {version:hash([org,enquiry,v,plan.policyVersion,grant,stamps,lines]),scopeVersion:hash([org,enquiry,v,plan.policyVersion,grant,stamps]),lines,grant};
 }
 export function validateCaseChoice(s:Snap,input:unknown){
  const p=selection.safeParse(input);if(!p.success)throw Error("SHORTLIST_CHOICE_INVALID");
@@ -76,6 +77,20 @@ export function validateCaseChoice(s:Snap,input:unknown){
  }
  return {choice:d,chosen};
 }
+// Bind only the explicitly selected, source-backed options in addition to
+// the original full candidate-version decision. A frozen retry may lose
+// unrelated options through its own reserved slots; chosen evidence cannot
+// change, age out, move to a different address or broaden the authorization.
+function selectedReplayProof(s:Snap,choice:Selection){
+ return hash([s.scopeVersion,choice.lines.map(l=>{
+  const line=s.lines.find(x=>x.lineId===l.lineId);if(!line)throw Error("SHORTLIST_LINE_SCOPE_MISMATCH");
+  return [l.lineId,line.limit,l.choices.map(p=>{
+   const c=line.options.find(x=>x.candidateId===p.candidateId),e=c?.evidence.find(x=>x.evidenceId===p.evidenceId);
+   if(!c||!e)throw Error("SHORTLIST_NATIVE_EVIDENCE_CHANGED");
+   return [p,c.supplierId,c.address,c.matchedSpecificationCount,e];
+  })];
+ })]);
+}
 type Result={ok:boolean;code:string;data?:Record<string,unknown>;recordIds:string[]};
 const error=(e:unknown):Result=>({ok:false,code:e instanceof Error&&/^SHORTLIST_[A-Z_]+$/.test(e.message)?e.message:"SHORTLIST_RECHECK_REQUIRED",recordIds:[]});
 export async function inspectCaseShortlist(tx:Tx,org:string,enquiry:string,v:string):Promise<Result>{
@@ -86,7 +101,7 @@ export async function inspectCaseShortlist(tx:Tx,org:string,enquiry:string,v:str
 export async function selectCaseShortlist(tx:Tx,org:string,enquiry:string,v:string,args:unknown):Promise<Result>{
  try{
   await lockCommercialEnquiry(tx,enquiry);const s=await snapshot(tx,org,enquiry,v),{choice,chosen}=validateCaseChoice(s,args);
-  const k=key(org,enquiry,v),decisionDigest=hash([org,enquiry,v,choice]);
+  const k=key(org,enquiry,v),decisionDigest=hash([org,enquiry,v,choice]),replayProof=selectedReplayProof(s,choice);
   // The owner-authorized standing outreach policy caps distinct recipients per enquiry.
   // Enforce it before the selection is locked, so an over-cap choice is refused
   // deterministically (and can be re-chosen) instead of failing later inside RFQ
@@ -97,18 +112,28 @@ export async function selectCaseShortlist(tx:Tx,org:string,enquiry:string,v:stri
    if(!standing.success||recipients.size>standing.data.maxRecipientsPerEnquiry)throw Error("SHORTLIST_RECIPIENT_CAP_EXCEEDED");
   }
   const old=await tx.appSetting.findFirst({where:{organizationId:org,key:k},select:{value:true}});
-  if(old){const r=stored.safeParse(parseJson(old.value,null));if(!r.success||r.data.decisionDigest!==decisionDigest)throw Error("SHORTLIST_ALREADY_SELECTED");}
+  if(old){const r=stored.safeParse(parseJson(old.value,null));if(!r.success||r.data.decisionDigest!==decisionDigest||r.data.selectedReplayProof&&r.data.selectedReplayProof!==replayProof)throw Error("SHORTLIST_ALREADY_SELECTED");}
   else{
    if(await tx.sourcingOutreachPlan.count({where:{organizationId:org,enquiryId:enquiry,status:"FROZEN"}})||await tx.supplierThread.count({where:{organizationId:org,enquiryId:enquiry}}))throw Error("SHORTLIST_EXISTING_OUTREACH_HELD");
-   await tx.appSetting.create({data:{organizationId:org,key:k,value:JSON.stringify({organizationId:org,enquiryId:enquiry,sourceVersion:v,choice,decisionDigest})}});
+   await tx.appSetting.create({data:{organizationId:org,key:k,value:JSON.stringify({organizationId:org,enquiryId:enquiry,sourceVersion:v,choice,decisionDigest,selectedReplayProof:replayProof})}});
   }
   return {ok:true,code:"SHORTLIST_SELECTED",data:{decisionDigest,lines:choice.lines.map(l=>({lineId:l.lineId,candidateIds:l.choices.map(c=>c.candidateId)}))},recordIds:[...new Set([...chosen.values()].flat())]};
  }catch(e){return error(e);}
 }
-export async function projectCaseShortlist(tx:Tx,org:string,enquiry:string,v:string,_baseline:PlanPayload):Promise<PlanPayload>{
+export async function projectCaseShortlist(tx:Tx,org:string,enquiry:string,v:string,_baseline:PlanPayload,frozenReplayPlanId?:string):Promise<PlanPayload>{
  const row=await tx.appSetting.findFirst({where:{organizationId:org,key:key(org,enquiry,v)},select:{value:true}}),r=stored.safeParse(parseJson(row?.value??null,null));
  if(!r.success||r.data.organizationId!==org||r.data.enquiryId!==enquiry||r.data.sourceVersion!==v||r.data.decisionDigest!==hash([org,enquiry,v,r.data.choice]))throw Error("SHORTLIST_SELECTION_REQUIRED");
- const s=await snapshot(tx,org,enquiry,v),{chosen}=validateCaseChoice(s,r.data.choice);
+ const s=await snapshot(tx,org,enquiry,v);
+ let choice=r.data.choice;
+ if(frozenReplayPlanId&&choice.evidenceVersion!==s.version){
+  const frozen=await tx.sourcingOutreachPlan.findFirst({where:{organizationId:org,enquiryId:enquiry,id:frozenReplayPlanId,status:"FROZEN"},select:{id:true}});
+  if(!frozen||!r.data.selectedReplayProof||selectedReplayProof(s,choice)!==r.data.selectedReplayProof)throw Error("SHORTLIST_STALE");
+  // Only the persisted immutable choices from the matching frozen plan may
+  // be rechecked at the current candidate version. No new selection is made.
+  choice={...choice,evidenceVersion:s.version};
+ }
+ const {chosen}=validateCaseChoice(s,choice);
+ if(r.data.selectedReplayProof&&selectedReplayProof(s,r.data.choice)!==r.data.selectedReplayProof)throw Error("SHORTLIST_NATIVE_EVIDENCE_CHANGED");
  const p=await buildPlanPayload(enquiry,tx,{choices:chosen,observe:(lineId,_limit,candidates)=>{
   const sels=r.data.choice.lines.find(l=>l.lineId===lineId);if(!sels)return;
   for(const picked of sels.choices){const old=s.lines.find(l=>l.lineId===lineId)?.options.find(c=>c.candidateId===picked.candidateId),ev=old?.evidence.find(e=>e.evidenceId===picked.evidenceId);

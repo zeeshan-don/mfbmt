@@ -20,6 +20,8 @@ storage-test/
 test-results/
 playwright-report/
 tmp-verify/
+# Disposable local integration databases, provider fixtures and private test receipts.
+/.overnight-*/
 tsconfig.tsbuildinfo
 prisma/dev.db
 order-sample.pdf

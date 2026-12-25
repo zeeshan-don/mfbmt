@@ -2,16 +2,20 @@ import { describe, it, expect } from "vitest";
 import { randomUUID } from "node:crypto";
 import { ingestInboundMessage,processInboundMessage,extractEnquiryById } from "../src/lib/workflow/enquiry";
 import { db } from "../src/lib/db";
+import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
 
 async function accept(body:string,attachmentFetchIncomplete=false,bodyHtml?:string) {
   const key=randomUUID(),from=key+"@example.invalid";
   await db.contact.create({data:{email:from,kind:"CUSTOMER"}});
   const {messageId}=await ingestInboundMessage({channel:"EMAIL",externalMessageId:key,from,subject:"Request for quotation",body,bodyHtml,attachmentFetchIncomplete});
   const p=await processInboundMessage(messageId);
-  expect(Boolean(p.enquiryId)).toBe(true);
-  return p.enquiryId!;
+  expect(p.outcome).toBe("agent_policy_held");expect(p.enquiryId).toBeFalsy();
+  // All assertions below exercise historical classified downstream semantics:
+  // the new unprovisioned source is held above; a test-only prior checkpoint
+  // feeds the exact same retained bytes to the old case continuation.
+  return seedPreCutoverClassifiedEnquiryForRegression("org_mfbmt",messageId);
 }
-describe("body schedule through normal mail intake",()=>{
+describe("historical classified body schedule retains downstream proof and safeguards",()=>{
 
   it("explains source-bound conflicts on the worker's persisted rows and sends nothing", async () => {
     const body=[

@@ -235,7 +235,7 @@ export async function heartbeatJob(jobId: string, workerId: string): Promise<boo
 }
 
 /** Marks the job complete only if this worker still owns an unexpired lease. */
-export async function completeJob(jobId: string, workerId: string, progress?: string): Promise<boolean> {
+export async function completeJob(jobId: string, workerId: string, progress?: string, parked = false): Promise<boolean> {
   const result = await rawDb.backgroundJob.updateMany({
     where: {
       id: jobId,
@@ -244,7 +244,7 @@ export async function completeJob(jobId: string, workerId: string, progress?: st
       OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { gt: new Date() } }],
     },
     data: {
-      status: JOB_STATUS.COMPLETED,
+      status: parked ? JOB_STATUS.PARKED : JOB_STATUS.COMPLETED,
       progress: progress ?? "Done",
       lockedAt: null,
       lockedBy: null,
@@ -261,8 +261,9 @@ export async function completeJob(jobId: string, workerId: string, progress?: st
  * or a job already reclaimed by someone else) returns `"lost"` and mutates
  * nothing, so the new owner's state is preserved.
  */
-export async function failJob(jobId: string, workerId: string, error: string, options: { stopRetry?: boolean } = {}): Promise<"retry" | "failed" | "lost"> {
+export async function failJob(jobId: string, workerId: string, error: string, options: { stopRetry?: boolean; retryAfterMs?: number } = {}): Promise<"retry" | "failed" | "lost"> {
   const stopRetry = options.stopRetry === true;
+  const providerDelaySeconds=typeof options.retryAfterMs==="number"&&Number.isFinite(options.retryAfterMs)?Math.max(0,Math.min(900,Math.ceil(options.retryAfterMs/1000))):0;
   const operatorProgress = isApplicationDeliveryHold(error) ? "Delivery unconfirmed - reconcile outbound record" : "Stopped - needs review";
   const rows = await rawDb.$queryRaw<Array<{ status: string }>>`
     UPDATE "BackgroundJob"
@@ -270,7 +271,7 @@ export async function failJob(jobId: string, workerId: string, error: string, op
            "lastError" = ${error.slice(0, 900)},
            "runAfter" = CASE
              WHEN ${stopRetry} OR attempts >= "maxAttempts" THEN "runAfter"
-             ELSE ${queueUtcNow} + make_interval(secs => LEAST(900, (20 * power(2, GREATEST(attempts - 1, 0)))::int))
+             ELSE ${queueUtcNow} + make_interval(secs => GREATEST(${providerDelaySeconds}, LEAST(900, (20 * power(2, GREATEST(attempts - 1, 0)))::int)))
            END,
            "lockedAt" = NULL,
            "lockedBy" = NULL,
@@ -365,14 +366,15 @@ export async function cancelJob(jobId: string) {
 }
 
 export async function queueStats() {
-  const [queued, processing, failed, completed, cancelled] = await Promise.all([
+  const [queued, processing, failed, completed, cancelled, parked] = await Promise.all([
     db.backgroundJob.count({ where: { status: JOB_STATUS.QUEUED } }),
     db.backgroundJob.count({ where: { status: JOB_STATUS.PROCESSING } }),
     db.backgroundJob.count({ where: { status: JOB_STATUS.FAILED } }),
     db.backgroundJob.count({ where: { status: JOB_STATUS.COMPLETED } }),
     db.backgroundJob.count({ where: { status: JOB_STATUS.CANCELLED } }),
+    db.backgroundJob.count({ where: { status: JOB_STATUS.PARKED } }),
   ]);
-  return { queued, processing, failed, completed, cancelled };
+  return { queued, processing, failed, completed, cancelled, parked };
 }
 
 export async function recentJobs(limit = 40) {

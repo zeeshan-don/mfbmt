@@ -5,6 +5,7 @@ import { requireOwner } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
 import { formatMoney, timeAgo, truncate } from "@/lib/format";
 import { Badge, Button, ButtonLink, Card, CardHeader, Notice, PageHeader } from "@/components/ui";
+import { nativeApprovalBlock } from "@/lib/procurement/nativeApprovalGate";
 import { approveAndSendAction, decideApprovalAction } from "@/app/actions/approvals";
 
 export const dynamic = "force-dynamic";
@@ -54,6 +55,10 @@ export default async function ApprovalDetailPage({
   const canSendApproved = isCommercial && approval.status === "APPROVED" &&
     Boolean(approval.contentHash && !approval.invalidatedAt && (!approval.expiresAt || approval.expiresAt.getTime() >= Date.now())) &&
     Boolean(document && !document.sentAt && (invoice ? ["ISSUED", "AWAITING_APPROVAL"].includes(document.status) : document.status === "APPROVED"));
+
+  const approvalTarget={organizationId:user.organizationId,type:approval.type,entityId:approval.entityId,approvalId:approval.id,actorId:user.id};
+  const releaseBlock=approval.status==="PENDING"||canSendApproved?await nativeApprovalBlock(db,{...approvalTarget,stage:approval.status==="PENDING"?"APPROVE":"SEND"}).catch(()=>"The current approval binding could not be verified. No action was executed."):null;
+  const rejectBlock=approval.status==="PENDING"?await nativeApprovalBlock(db,{...approvalTarget,stage:"REJECT"}).catch(()=>"The current approval binding could not be verified."):null;
 
   return (
     <div className="max-w-full space-y-5 overflow-x-hidden">
@@ -107,6 +112,7 @@ export default async function ApprovalDetailPage({
                 <p><span className="text-muted">Item count: </span>{text(payload.itemCount)}</p>
                 <p><span className="text-muted">Original comparable quotation: </span>{money(payload.originalComparableQuotation, payload.currency)}</p>
                 <p><span className="text-muted">Final negotiated purchasing cost: </span>{money(payload.finalNegotiatedPurchasingCost, payload.currency)}</p>
+                {payload.supplierShipmentCharge&&typeof payload.supplierShipmentCharge==="object"?<><p><span className="text-muted">Goods subtotal: </span>{money(payload.goodsSubtotal,payload.currency)}</p><p><span className="text-muted">Supplier-payable shipment: </span>{money((payload.supplierShipmentCharge as {amount?:unknown}).amount,payload.currency)}</p><p><span className="text-muted">Supplier tax: </span>{money(payload.taxAmount,payload.currency)}</p></>:null}
                 <p><span className="text-muted">Negotiated reduction: </span>{money(payload.negotiatedReduction, payload.currency)}</p>
                 <p><span className="text-muted">Delivery commitment: </span>{text(payload.deliveryCommitment)}</p>
                 <p><span className="text-muted">Specification verification: </span>{text(payload.specificationVerification)}</p>
@@ -224,7 +230,7 @@ export default async function ApprovalDetailPage({
             <Card>
               <CardHeader title="Decision" description="Owner only. Actions are recorded in the audit trail." />
               <div className="space-y-3 px-4 pb-4">
-                {isCommercial ? (
+                {releaseBlock ? <Notice tone="warn">{releaseBlock}</Notice> : isCommercial ? (
                   <form action={approveAndSendAction} className="space-y-2">
                     <input type="hidden" name="approvalId" value={approval.id} />
                     <label className="block text-[11px] text-muted">
@@ -240,7 +246,7 @@ export default async function ApprovalDetailPage({
                     <Button type="submit" variant="primary" className="w-full">Approve</Button>
                   </form>
                 )}
-                {isCommercial ? (
+                {isCommercial && !releaseBlock ? (
                   <form action={decideApprovalAction}>
                     <input type="hidden" name="approvalId" value={approval.id} />
                     <input type="hidden" name="decision" value="APPROVED" />
@@ -248,7 +254,7 @@ export default async function ApprovalDetailPage({
                     <Button type="submit" variant="secondary" className="w-full">Approve without sending</Button>
                   </form>
                 ) : null}
-                <form action={decideApprovalAction} className="space-y-2">
+                {!rejectBlock ? <><form action={decideApprovalAction} className="space-y-2">
                   <input type="hidden" name="approvalId" value={approval.id} />
                   <input type="hidden" name="decision" value="REJECTED" />
                   <label className="block text-[11px] text-muted">
@@ -263,6 +269,7 @@ export default async function ApprovalDetailPage({
                   <input type="hidden" name="returnTo" value="list" />
                   <Button type="submit" variant="ghost" className="w-full">Request changes</Button>
                 </form>
+                </> : null}
                 <ButtonLink href="/approvals" variant="ghost" size="sm">Back to approvals</ButtonLink>
               </div>
             </Card>
@@ -274,7 +281,8 @@ export default async function ApprovalDetailPage({
                 <p><span className="text-muted">By: </span>{approval.decidedBy?.name ?? "Owner"}</p>
                 {approval.reason ? <p><span className="text-muted">Reason: </span>{approval.reason}</p> : null}
                 {approval.invalidatedReason ? <p className="text-warn">{approval.invalidatedReason}</p> : null}
-                {canSendApproved ? (
+                {canSendApproved && releaseBlock ? <Notice tone="warn">{releaseBlock}</Notice> : null}
+                {canSendApproved && !releaseBlock ? (
                   <form action={approveAndSendAction} className="py-2">
                     <input type="hidden" name="approvalId" value={approval.id} />
                     <Button type="submit" variant="primary" className="w-full">Send approved document</Button>

@@ -1,3 +1,6 @@
+import {readLegacySingleMailboxSources} from "@/lib/email/legacySingleMailboxSource";
+import {readParkedBuyerSources} from "@/lib/procurement/historicalBuyerOriginal";
+import {readParkedManualSources} from "@/lib/procurement/retainedManualSourceView";
 import { applicationJobRetryBlock } from "@/lib/workflow/applicationGovernor";
 import Link from "next/link";
 import { db } from "@/lib/db";
@@ -24,9 +27,13 @@ const JOB_LABELS: Record<string, string> = {
   BUILD_QUOTATION: "Preparing a quotation",
 };
 
-export default async function ActivityPage() {
+export default async function ActivityPage({searchParams}:{searchParams:Promise<{retained?:string}>}) {
   const user = await requireUser();
   const tz = user.organizationTimezone;
+  const flags=await searchParams;
+  const singleSources=user.role==="OWNER"?await readLegacySingleMailboxSources(user.organizationId,user.id,flags.retained):[];
+  const retained=user.role==="OWNER"?await readParkedManualSources(user.organizationId,user.id,flags.retained):[];
+  const buyerSources=user.role==="OWNER"?await readParkedBuyerSources(user.organizationId,user.id,flags.retained):[];
 
   const [logs, jobs, notifications, outbound] = await Promise.all([
     db.auditLog.findMany({ orderBy: { createdAt: "desc" }, take: 60 }),
@@ -49,8 +56,33 @@ export default async function ActivityPage() {
         description="A permanent record of what happened, who did it and when. Staff work is visible here too."
       />
 
+      {singleSources.length>0?<section id="retained-single-mailbox"><Card>
+        <CardHeader title="Retained single-mailbox correspondence" description="Original evidence only, waiting for separately connected Sales and Procurement mailboxes. No commercial action was executed."/>
+        <ul className="divide-y divide-line">{singleSources.map(r=><li key={r.id} className="p-4 text-xs"><details><summary className="font-medium">{r.subject??"Incoming correspondence"} · {formatDateTime(r.receivedAt,tz)}</summary><p className="my-2 text-muted">Connected mailbox: {r.account}</p><pre className="my-2 whitespace-pre-wrap break-words font-sans">{r.body}</pre>{r.attachments.map(a=><p key={a.id}><a className="underline" href={`/api/files/${encodeURIComponent(a.id)}`}>{a.filename}</a></p>)}</details></li>)}</ul>
+      </Card></section>:null}
       <div className="grid gap-5 lg:grid-cols-3">
         <div className="min-w-0 space-y-5 lg:col-span-2">
+          {user.role==="OWNER"&&buyerSources.length>0?<section id="retained-buyer-sources"><Card>
+            <CardHeader title="Retained buyer correspondence" description="Original evidence only. No quotation, order or commercial action was executed."/>
+            <ul className="divide-y divide-line">{buyerSources.map(r=><li key={r.id} className="p-4 text-xs"><details><summary className="font-medium">{r.subject??"Buyer correspondence"} · {formatDateTime(r.receivedAt,tz)}</summary>
+              <p className="my-2 text-muted">{r.quoteId?`Exact historical quotation: ${r.quoteId}`:"No uniquely verified quotation association."}</p>
+              <pre className="my-2 whitespace-pre-wrap break-words font-sans">{r.body}</pre>
+              {r.attachments.map(a=><p key={a.id}><a className="underline" href={`/api/files/${encodeURIComponent(a.id)}`}>{a.filename}</a></p>)}
+            </details></li>)}</ul>
+          </Card></section>:null}
+          {user.role==="OWNER"&&retained.length>0?<section id="retained-procurement-sources"><Card>
+            <CardHeader title="Retained procurement submissions" description="Original evidence only. No quotation, order or send was created by retaining it."/>
+            <ul className="divide-y divide-line">{retained.map(r=><li key={r.id} className="p-4 text-xs">
+              <details><summary className="font-medium">{r.kind==="OWNER_MANUAL"?"Manual request":"Unverified supplier form"} · {formatDateTime(r.receivedAt,tz)}</summary>
+                {r.kind!=="OWNER_MANUAL"?<p className="my-2 text-muted">Historical supplier quotation reference: {r.quoteId}</p>:null}
+                {r.contact?<p className="mt-2 text-muted">{[r.contact.name,r.contact.email,r.contact.phone].filter(Boolean).join(" · ")}</p>:null}
+                {r.incomplete?<p className="text-muted">Some original files were not retained.</p>:null}
+                <pre className="my-2 whitespace-pre-wrap break-words font-sans">{r.body}</pre>
+                {r.attachments.map(a=><p key={a.id}><a className="underline" href={`/api/files/${encodeURIComponent(a.id)}`}>{a.filename}</a></p>)}
+              </details>
+            </li>)}</ul>
+          </Card></section>:null}
+
           <Card>
             <CardHeader title="Decision and work history" description="Audit trail — entries cannot be edited or deleted in the app." />
             {logs.length === 0 ? (

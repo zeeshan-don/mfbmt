@@ -1,5 +1,7 @@
 import { procurementUnit, procurementQuantity } from "../catalog/procurementUnits";
-import {parseVerticalDemandTable} from "./responsesVerticalTable";
+import {parseVerticalDemandTable,parseVerifiedTabularDemandTable} from "./responsesVerticalTable";
+import {ambiguousTextOrderQuantityCell} from "../intake/orderQuantityNotation";
+import {authoredBoltDescriptionConflict,indexedBodyNoteConflicts} from "../intake/indexedBodyNoteConflicts";
 
 /** A literal current-source table candidate. This is not an extraction or an authorization.
  * The caller must independently bind a model proposal to every exact field and source version. */
@@ -16,6 +18,9 @@ export type PlaintextTableRow = {
   /** Only explicit vertical identity columns; full original description remains authoritative. */
   identityFields?: {label:"manufacturer"|"partNumber"|"item";sourceLine:number;from:number;to:number;text:string}[];
   literalCoreAlternatives?: string[];
+  /** Separate written short description and exact physical Item Text must survive the combined native display. */
+  orderDescription?:string; technicalNote?:string; technicalConflicts?:Array<{field:string;reason:string}>; quantityAmbiguous?:true;
+  originalColumns?:Array<{label:string;text:string;sourceLines:number[]}>;
 };
 export type PlaintextDemandTable = {
   scope: "none" | "recognized" | "ambiguous";
@@ -107,8 +112,9 @@ function competingUnmarkedRow(s: string, outside=false): boolean {
   }
   return false;
 }
-export function parsePlaintextDemandTable(body: string, options?: { hasQuotedHistory?: boolean }): PlaintextDemandTable {
+export function parsePlaintextDemandTable(body: string, options?: { hasQuotedHistory?: boolean;nativeBodyTableVerified?:boolean }): PlaintextDemandTable {
   if (typeof body !== "string" || !body.length) return empty();
+  const tabular=parseVerifiedTabularDemandTable(body,options);if(tabular.scope!=="none")return tabular;
   const lines = body.split(/\r?\n/), clean = lines.map(normalize);
   const headers = clean.flatMap((s, i) => header.test(s) ? [i] : []);
   const halfHeaders = clean.flatMap((s, i) => headerLike.test(s) && !header.test(s) ? [i] : []);
@@ -136,7 +142,10 @@ export function parsePlaintextDemandTable(body: string, options?: { hasQuotedHis
     if (!note || !/[\p{L}\p{N}]/u.test(note)) return false;
     const description = normalize(current.anchor.product + " " + note);
     if (description.length > 600 || invalidText(description) || current.sourceLines.length > 20) return false;
-    rows.push({sourceLine:current.anchor.sourceLine,headerLine:headerIndex+1,unitSpan:current.anchor.unitSpan,quantitySpan:current.anchor.quantitySpan,description,quantityText:current.anchor.quantityText,unitText:current.anchor.unitText,sourceLines:[...current.sourceLines],rawText:current.sourceLines.map(n=>lines[n-1]).join("\n")});
+    const technicalNote=current.sourceLines.map((n,i)=>i===0?lines[n-1].slice(lines[n-1].search(/;\s*item\s+text\s*:/i)).trim():lines[n-1].trim()).join("\n");
+    const conflicts=indexedBodyNoteConflicts(current.anchor.product,technicalNote);
+    for(const c of authoredBoltDescriptionConflict(current.anchor.product))if(!conflicts.some(x=>x.field===c.field))conflicts.push(c);
+    rows.push({sourceLine:current.anchor.sourceLine,headerLine:headerIndex+1,unitSpan:current.anchor.unitSpan,quantitySpan:current.anchor.quantitySpan,description,quantityText:current.anchor.quantityText,unitText:current.anchor.unitText,sourceLines:[...current.sourceLines],rawText:current.sourceLines.map(n=>lines[n-1]).join("\n"),orderDescription:current.anchor.product,technicalNote,...(conflicts.length?{technicalConflicts:conflicts}:{}),...(ambiguousTextOrderQuantityCell(current.anchor.quantityText)?{quantityAmbiguous:true as const}:{})});
     for (const sourceLine of current.sourceLines) ownerByLine.push({sourceLine,owner:current.anchor.sourceLine});
     current = null;
     return true;

@@ -3,17 +3,43 @@ import {hash,type Memory} from "./caseActions";
 import type {CaseFrame,Scope} from "./casePlanner";
 import type {GovernorObservation,GovernorCandidate,GovernorTrigger} from "./caseGovernor";
 import {caseRequestSource} from "./responsesAgent";
+import {authorizeCaseOriginalSelection} from "./caseOriginalEvidence";
 import {parseJson} from "../json";
 import {sourceWorklist} from "./responsesDemand";
 import {parsePlaintextDemandTable} from "./responsesPlaintextTable";
 type Tx=Prisma.TransactionClient;
+/** Three identical successful save codes do not imply a loop when the native
+ * receipts carry disjoint rows of the same still-current original. Prove this
+ * from persisted scoped rows and literal source locators, not a model claim. */
+async function verifiedDemandBatchProgress(tx:Tx,sc:Scope,m:Memory,f:CaseFrame,prior:Memory["history"]){
+ const last=prior.at(-1),active=last&&f.events.find(e=>e.lane==="request"&&e.id===last.event&&e.version===last.version);
+ if(!last||!active||active.version!==m.version||f.facts.triage!=="DEMAND"||prior.length!==3||!prior.every(r=>r.ok&&r.action==="save_extracted_demand"&&["DEMAND_ROWS_STORED","SOURCE_ROWS_PARTIALLY_BOUND"].includes(r.code)&&r.event===active.id&&r.version===active.version&&r.refs.length>0&&r.refs.length<=20))return false;
+ const refs=prior.flatMap(r=>r.refs),unique=new Set(refs);if(unique.size!==refs.length||refs.some(id=>typeof id!=="string"||!id))return false;
+ if(m.history.slice(0,-3).some(r=>r.event===active.id&&r.version===active.version&&r.action==="save_extracted_demand"&&r.refs.some(id=>unique.has(id))))return false;
+ const original=await caseRequestSource(tx,sc.tenant,{enquiryId:sc.enquiry,jobId:"",workerId:"",attempt:0}),src=original.data;
+ if(!src||original.version!==active.version||src.sourceVersion!==active.version||src.sourceId!==active.id||src.triage!=="DEMAND")return false;
+ const prefix="responses:"+src.sourceId+":";
+ const rows=await tx.enquiryItem.findMany({where:{organizationId:sc.tenant,enquiryId:sc.enquiry,id:{in:refs},retiredAt:null,sourceKey:{startsWith:prefix}},select:{id:true,sourceKey:true,sourceRef:true,extractedJson:true}});
+ if(rows.length!==refs.length||new Set(rows.map(r=>r.id)).size!==refs.length||new Set(rows.map(r=>r.sourceKey)).size!==refs.length||new Set(rows.map(r=>r.sourceRef)).size!==refs.length)return false;
+ const lineCount=src.body.split(/\r?\n/).length;
+ return rows.every(r=>{
+  const e=parseJson<{engine?:string;sourceId?:string;sourceVersion?:string;sourceLine?:number;office?:{attachmentId?:string;sha256?:string;locator?:{row?:number;sheet?:string};deterministicPacket?:boolean};raster?:{attachmentId?:string;sha256?:string}}>(r.extractedJson,{});
+  if(!unique.has(r.id)||e.engine!=="RESPONSES"||e.sourceId!==active.id||e.sourceVersion!==active.version||!Number.isSafeInteger(e.sourceLine)||e.sourceLine!<1||!r.sourceRef)return false;
+  if(e.office||e.raster){if(e.office&&e.raster)return false;const a=e.office??e.raster!,current=src.attachments.find(x=>x.id===a.attachmentId&&x.sha256===a.sha256),row=e.office?e.office.locator?.row:e.sourceLine;
+   return !!current&&Number.isSafeInteger(row)&&row!>0&&r.sourceKey===prefix+(e.office?"d:":"a:")+current.id+":"+e.sourceLine&&r.sourceRef===(e.office?.deterministicPacket&&e.office.locator?.sheet?"attachment:"+current.id+"#sheet="+encodeURIComponent(e.office.locator.sheet)+"&row="+row:"attachment:"+current.id+"#row="+row);}
+  const start="message:"+src.sourceId+"#L";
+  if(!r.sourceRef.startsWith(start)||r.sourceKey!==prefix+e.sourceLine||e.sourceLine!>lineCount)return false;
+  const span=/^(\d+)(?:-L(\d+))?$/.exec(r.sourceRef.slice(start.length));
+  return !!span&&Number(span[1])===e.sourceLine&&(!span[2]||Number(span[2])>=e.sourceLine!&&Number(span[2])<=lineCount);
+ });
+}
 export async function investigateCase(tx:Tx,sc:Scope,m:Memory,f:CaseFrame){
  const last=m.history.at(-1);if(!last)return null;
  // Save arguments refer to physical source lines, not persisted item IDs. A successful
  // partial batch is progress and stays with Sol; only a positively failed body save
  // can request one bounded, already-authorized re-read of the same event.
- const sourceFailure=(r:Memory["history"][number])=>!r.ok&&r.action==="save_extracted_demand"&&["SOURCE_ROWS_PARTIALLY_BOUND","INVALID_ARGUMENTS","DUPLICATE_SOURCE_LINE"].includes(r.code)&&!(r.targetLines?.length)&&!r.refs.length;
- if(last.action==="save_extracted_demand"&&last.ok&&last.code==="SOURCE_ROWS_PARTIALLY_BOUND")return null;
+ const sourceFailure=(r:Memory["history"][number])=>!r.ok&&r.action==="save_extracted_demand"&&["SOURCE_ROWS_PARTIALLY_BOUND","INVALID_ARGUMENTS","DUPLICATE_SOURCE_LINE","WORKSHEET_ROW_NOT_BOUND"].includes(r.code)&&!(r.targetLines?.length)&&!r.refs.length;
+
  if(sourceFailure(last)){
   const active=f.events.find(e=>e.id===last.event&&e.version===last.version&&e.lane==="request");
   if(!active||active.version!==m.version)return null;
@@ -24,25 +50,41 @@ export async function investigateCase(tx:Tx,sc:Scope,m:Memory,f:CaseFrame){
   if(grants.length!==1||f.facts.triage!=="DEMAND")return held("SOURCE_VALIDATION_FAILED");
   const original=await caseRequestSource(tx,sc.tenant,{enquiryId:sc.enquiry,jobId:"",workerId:"",attempt:0});
   const data=original.data;
-  if(!data||original.version!==active.version||data.sourceId!==active.id||data.sourceVersion!==active.version||data.triage!=="DEMAND"||data.attachments.length||data.hasQuotedHistory)return held("SOURCE_VALIDATION_FAILED");
-  const table=parsePlaintextDemandTable(data.body,{hasQuotedHistory:data.hasQuotedHistory});
-  if(table.scope==="ambiguous"||table.unresolved.length)return held("SOURCE_VALIDATION_FAILED");
-  const work=await sourceWorklist(tx,sc.tenant,sc.enquiry,data,null);
-  if(!Number.isSafeInteger(work.remainingSourceLineCount)||work.remainingSourceLineCount<=0||!work.pendingSources.length||work.pendingSources.some(p=>p.sourceId!==active.id))return held("SOURCE_VALIDATION_FAILED");
+  if(!data||original.version!==active.version||data.sourceId!==active.id||data.sourceVersion!==active.version||data.triage!=="DEMAND"||data.hasQuotedHistory)return held("SOURCE_VALIDATION_FAILED");
+  let proof:string|number;
+  if(data.attachments.length){
+   // Allow ONE delegated read-only reinspection, only for the same already inspected workbook,
+   // current tenant/digest/grant and a failed binding. Never expose original content to a parallel processor.
+   const a=data.attachments[0],grantHash=f.facts.originalGrant;
+   if(data.attachments.length!==1||!data.allowDocumentProcessing||!a||a.mediaType!=="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"||typeof grantHash!=="string"||!m.history.some(h=>h.ok&&h.event===active.id&&h.version===active.version&&h.action==="inspect_original_attachment"&&h.code==="ORIGINAL_CELL_EVIDENCE"&&h.file?.id===a.id&&h.file.sha===a.sha256&&h.file.grant===grantHash)||!await authorizeCaseOriginalSelection(sc.tenant,sc.enquiry,data,a,tx))return held("SOURCE_VALIDATION_FAILED");
+   proof=hash(JSON.stringify([a.id,a.sha256,grantHash]));
+  }else{
+   const table=parsePlaintextDemandTable(data.body,{hasQuotedHistory:data.hasQuotedHistory,nativeBodyTableVerified:data.nativeBodyTableVerified});
+   if(table.scope==="ambiguous"||table.unresolved.length)return held("SOURCE_VALIDATION_FAILED");
+   const work=await sourceWorklist(tx,sc.tenant,sc.enquiry,data,null);
+   if(!Number.isSafeInteger(work.remainingSourceLineCount)||work.remainingSourceLineCount<=0||!work.pendingSources.length||work.pendingSources.some(p=>p.sourceId!==active.id))return held("SOURCE_VALIDATION_FAILED");
+   proof=work.remainingSourceLineCount;
+  }
   // Opaque event entity, no raw source content, literal values, or unpersisted line ID.
   const entity="l"+hash(JSON.stringify([sc.tenant,sc.enquiry,active.id,active.version,"request-source-recheck"])).slice(0,16);
-  const observations:GovernorObservation[]=( [["STATUS","INCOMPLETE"],["ATTEMPT_COUNT",attempts]] as const).map(([field,value])=>({id:"o"+hash(JSON.stringify([entity,field,value,m.revision,active.version,last.code,work.remainingSourceLineCount])).slice(0,16),entity,kind:"TOOL_HISTORY",field,value,revision:m.revision,sourceVersion:active.version}));
-  const observationIds=observations.map(o=>o.id),id="a"+hash(JSON.stringify([entity,m.revision,active.version,"request_read_request",work.remainingSourceLineCount])).slice(0,16);
+  const observations:GovernorObservation[]=( [["STATUS","INCOMPLETE"],["ATTEMPT_COUNT",attempts]] as const).map(([field,value])=>({id:"o"+hash(JSON.stringify([entity,field,value,m.revision,active.version,last.code,proof])).slice(0,16),entity,kind:"TOOL_HISTORY",field,value,revision:m.revision,sourceVersion:active.version}));
+  const observationIds=observations.map(o=>o.id),id="a"+hash(JSON.stringify([entity,m.revision,active.version,"request_read_request",proof])).slice(0,16);
   const options=[{id,event:active.id,version:active.version,tool:"request_read_request",code:"RECHECK_SOURCE",line:null,observationIds}];
-  const snapshotVersion=hash(JSON.stringify([sc.tenant,sc.enquiry,m.revision,active,observations,options,work.remainingSourceLineCount]));
+  const snapshotVersion=hash(JSON.stringify([sc.tenant,sc.enquiry,m.revision,active,observations,options,proof]));
   const candidates:GovernorCandidate[]=[{id,code:"RECHECK_SOURCE",snapshotVersion,observationIds}];
   return {snapshotVersion,trigger:"SOURCE_VALIDATION_FAILED" as const,observations,candidates,options};
  }
+ // An explicitly paused Sales reading exception may only use the bounded current-source retry above.
+ // Never enter the general inventory/supplier/commercial investigation branch from that lane.
+ if(f.facts.pausedIntake===true)return null;
  const prior=m.history.slice(-3);
  let trigger:GovernorTrigger|undefined;
  if(!last.ok&&/CONFLICT|STALE|CHANGED/.test(last.code))trigger="SOURCE_CONTRADICTION";
  else if(!last.ok&&/INCOMPLETE|MISSING|INVALID|NO_ELIGIBLE|NO_VERIFIED|CORRECTION/.test(last.code))trigger="SOURCE_VALIDATION_FAILED";
- else if(prior.length===3&&prior.every(a=>a.event===last.event&&a.action===last.action&&a.code===last.code)&&!/^get_inventory|^read_/.test(last.action))trigger="REPEATED_NO_PROGRESS";
+ else if(prior.length===3&&prior.every(a=>a.event===last.event&&a.action===last.action&&a.code===last.code)&&!/^get_inventory|^read_/.test(last.action)){
+  if(last.action==="save_extracted_demand"&&await verifiedDemandBatchProgress(tx,sc,m,f,prior))return null;
+  trigger="REPEATED_NO_PROGRESS";
+ }
  if(!trigger)return null;
  const target=[...new Set(last.targetLines??[])];if(target.length>6)return {snapshotVersion:hash("over-bound:"+m.revision),trigger,candidates:[],observations:[],options:[]};
  const rows=target.length?await tx.enquiryItem.findMany({where:{id:{in:target},organizationId:sc.tenant,enquiryId:sc.enquiry,retiredAt:null},orderBy:{lineNo:"asc"},take:6,select:{id:true,quantity:true,unit:true,extractedJson:true,matchedStockJson:true,sourceRef:true}}):[];

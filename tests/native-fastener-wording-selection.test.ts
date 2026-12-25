@@ -1,0 +1,64 @@
+import {expect,it,vi} from "vitest";
+import {randomUUID} from "node:crypto";
+import {db,rawDb} from "../src/lib/db";
+import {runWithTenant} from "../src/lib/tenant";
+import {saveMailboxConnection} from "../src/lib/email/mailboxes";
+import {nativeReadingPreview,provisionNativeReading} from "../src/lib/procurement/existingTenantIntakePolicy";
+import {ingestInboundMessage,processInboundMessage} from "../src/lib/workflow/enquiry";
+import {runNextJob} from "../src/lib/workflow/process";
+import {webSearchAdapter} from "../src/lib/sourcing/adapters/web";
+import {getRecordedTransportMessages,resetRecordedTransportMessages} from "../src/lib/unattended/transport";
+import {buildPlanPayload,freezeOutreachPlan,type PlanPayload} from "../src/lib/unattended/planning";
+import {caseRfqPlanDigest} from "../src/lib/procurement/responsesSourcing";
+import {currentOutreachGrant} from "../src/lib/procurement/outreachGrant";
+const examples=[{family:"metric bolt",request:"SS316 BOLT M16 X 70 MM METRIC COARSE FULL THREAD",rephrased:"We supply fully-threaded bolts, 316 stainless steel, M16 diameter, length 70 millimetres, metric coarse.",missing:"We supply fully-threaded bolts, 316 stainless steel, M16 diameter, length 70 millimetres.",conflict:"We supply fully-threaded bolts, 316 stainless steel, M16 diameter, length 75 millimetres, metric coarse."},
+ {family:"bundled mild-steel bolt and nut",request:"MS NUT&BOLT 20X70",rephrased:"We supply mild-steel bolt designation 20 x 70, supplied with matching mild steel nut.",missing:"We supply mild-steel bolt designation 20 x 70, supplied with matching nut.",conflict:"We supply mild-steel bolt designation 20 x 75, supplied with matching mild steel nut."}];
+it.each(examples)("native scoped supplier research and selection preserves $family wording without transport",async({family,request,rephrased,missing,conflict})=>{
+ expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
+ const org=(await rawDb.organization.create({data:{name:"Native wording fixture",slug:"native-wording-"+randomUUID(),defaultCurrency:"AED"}})).id;
+ const sales="sales@wording-owner.invalid",proc="proc@wording-owner.invalid",buyer="buyer@wording-owner.invalid",now=new Date(Date.now()-1000),body="Dear Sir,\nPlease quote the following items.\n1."+request+"-25NOS";
+ const catalogue=[["exact","We supply "+request],["equivalent",rephrased],["missing",missing],["conflict",conflict],["reference",rephrased.replace("We supply ","Manufacturer reference: ")],["retired-section","Our current catalogue\nDiscontinued products:\n"+request],["buyer-section","Our current catalogue\nCustomer enquiry received:\nProduct: "+request]];
+ const host=(n:string)=>n+"-wording.test",address=(n:string)=>"sales@"+host(n);
+ const result={adapter:"PUBLIC_WEB",label:"Scoped original fixture catalogues",status:"OK" as const,queries:[],candidates:catalogue.map(([id,text])=>{const sourceUrl="https://"+host(id)+"/products/bolts",contactUrl="https://"+host(id)+"/contact",email=address(id);return {adapter:"PUBLIC_WEB",title:"First party product catalogue",supplierName:id+" wording",sourceUrl,retrievedAt:now,evidence:{listingType:"SUPPLIER_SITE",firstPartyListing:{sourceUrl,text,observedAt:now.toISOString()},publicContacts:{contactCheckStatus:"CHECKED",emails:[email],sourceUrl:sourceUrl,retrievedAt:now.toISOString(),provenance:"PUBLIC_PAGE_ENRICHMENT",siteStatus:"OK",emailSourceUrls:{[email]:contactUrl}},contactProvenance:[{sourceUrl:contactUrl,status:"PUBLIC_PAGE",emails:[email],retrievedAt:now.toISOString()}]}};}),providerRuns:[{provider:"controlled",query:"fixture",status:"OK" as const,resultCount:catalogue.length,latencyMs:0,requests:1}]};
+ const available=vi.spyOn(webSearchAdapter,"available").mockReturnValue(true),search=vi.spyOn(webSearchAdapter,"search").mockResolvedValue(result);
+ const steps=["read_request","record_case_disposition","save_extracted_demand","get_inventory_coverage","research_supplier_candidates","inspect_supplier_shortlist","choose_supplier_shortlist"],calls:string[]=[],outcomes:unknown[]=[];
+ let caseId="",version="";
+ for(const [k,v] of Object.entries({ARGUS_AGENT_FIRST_ENABLED:"1",ARGUS_RESPONSES_ENABLED:"1",ARGUS_RESPONSES_MODEL:"gpt-6.2-sol",ARGUS_RESPONSES_API_KEY:"fixture-only",ARGUS_RESPONSES_INPUT_USD_PER_M:"2",ARGUS_RESPONSES_OUTPUT_USD_PER_M:"10",ARGUS_RESPONSES_MAX_TURNS:"16",ARGUS_RESPONSES_MAX_CALLS:"24",ARGUS_RESPONSES_PUBLIC_SEARCH:"0",WEB_SEARCH_PROVIDER:"none"}))vi.stubEnv(k,v);
+ resetRecordedTransportMessages();
+ try{await runWithTenant({organizationId:org,source:"test"},async()=>{
+ const owner=await db.user.create({data:{name:"Owner",email:randomUUID()+"@fixture.invalid",role:"OWNER",passwordHash:"fixture",isActive:true}});await db.contact.create({data:{email:buyer,kind:"CUSTOMER"}});
+ let mailboxId="";for(const [role,email] of [["SALES",sales],["PROCUREMENT",proc]] as const){const box=await saveMailboxConnection({role,provider:"GMAIL",address:email,status:"CONNECTED",config:{accountEmail:email,googleSubject:"fixture-"+role,sendingEnabled:role==="PROCUREMENT",grantedScopes:["https://www.googleapis.com/auth/gmail.readonly",...(role==="PROCUREMENT"?["https://www.googleapis.com/auth/gmail.send"]:[])]},secrets:{ACCESS_TOKEN:"fixture-only",REFRESH_TOKEN:"fixture-only",EXPIRES_AT:String(Date.now()+3600000)}});if(role==="SALES")mailboxId=box.id;}
+ const location=await db.inventoryLocation.create({data:{name:"Fixture warehouse",code:"QA"}}),product=await db.product.create({data:{name:request,sku:"QA-1",category:"Fasteners",unit:"pcs"}});await db.inventoryStock.create({data:{productId:product.id,locationId:location.id,quantityOnHand:0,quantityReserved:0,lastUpdatedAt:now}});
+ await db.sourcingPolicy.create({data:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:true,sourcingMode:"LEGACY_ENQUIRY",escalationJson:JSON.stringify({allowFreshSearch:true,competitionTarget:2,maxSearchQueries:1,maxContactsPerLine:3,optionInventoryBindings:[{buyerAddress:buyer,description:request,orderUnit:"NOS",productId:product.id,sku:product.sku,validUntil:new Date(Date.now()+86400000).toISOString()}]})}});
+ await db.appSetting.create({data:{organizationId:org,key:"commercial.limits",value:JSON.stringify({monthlyAiBudgetAed:30,webSearchEnabled:true})}});
+ const actor={id:owner.id,organizationId:org,role:"OWNER"},preview=await nativeReadingPreview(actor);expect(await provisionNativeReading(actor,preview!.stamp,true)).toBe("READY");
+ const mail=await ingestInboundMessage({channel:"EMAIL",externalMessageId:randomUUID(),from:buyer,to:sales,subject:"Request for quotation",body,nativeSalesOrigin:{provider:"GMAIL",address:sales,connectionId:mailboxId},headers:{From:buyer}});
+ const admitted=await processInboundMessage(mail.messageId);expect(admitted.outcome).toBe("neutral_case_created");caseId=admitted.enquiryId!;
+ vi.stubGlobal("fetch",async(url:RequestInfo|URL,init?:RequestInit)=>{expect(String(url)).toBe("https://api.openai.com/v1/responses");const q=JSON.parse(String(init?.body));expect(q.model).toBe("gpt-6.2-sol");expect(q.tools.every((t:{type:string})=>t.type!=="web_search")).toBe(true);
+ const frame=JSON.parse(q.input.filter((r:{role?:string;content?:string})=>r.role==="user"&&r.content?.startsWith('{"task"')).at(-1).content),e=frame.events[0];version=e.version;
+ const prior=q.input.filter((r:{type?:string})=>r.type==="function_call_output").at(-1);if(prior?.output)outcomes.push(JSON.parse(prior.output));
+ const next=steps[calls.length]??"wait",name=next==="wait"?"wait_for_case_event":"request_"+next,args:Record<string,unknown>=next==="wait"?{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"}:{caseEventId:e.id,caseSourceVersion:e.version};
+ if(next==="record_case_disposition")Object.assign(args,{disposition:"DEMAND",sourceQuote:"Please quote the following items."});
+ if(next==="save_extracted_demand"){const props=q.tools.find((t:{name:string})=>t.name===name).parameters.properties;Object.assign(args,props.bodyRows?{sourceId:e.id,bodyRows:[3]}:{sourceId:e.id,sourceVersion:e.version,rows:[{sourceLine:3,description:request,quantityText:"25",unitText:"NOS"}]});}
+ if(next==="get_inventory_coverage"||next==="research_supplier_candidates")Object.assign(args,{lineIds:frame.facts.stockRows.map((r:{lineId:string})=>r.lineId)});
+ if(next==="choose_supplier_shortlist"){const observed=JSON.parse(prior.output);type Candidate={candidateId:string;evidence:{evidenceId:string;reasonCodes:string[]}[]};const lines=[];for(const l of observed.data.lines as {lineId:string;candidates:Candidate[]}[]){const choices=[];for(const c of l.candidates){const ev=c.evidence[0];choices.push({candidateId:c.candidateId,evidenceId:ev.evidenceId,reasonCodes:["FIRST_PARTY_LISTING","QUALIFIED_CONTACT","PRODUCT_MATCH","PRICE_NEEDS_RFQ"]});}Object.assign(args,{evidenceVersion:observed.data.evidenceVersion});lines.push({lineId:l.lineId,choices:choices.slice(0,3)});}Object.assign(args,{lines});}
+ expect(q.tools.some((t:{name:string})=>t.name===name),JSON.stringify({name,tools:q.tools.map((t:{name:string})=>t.name)})).toBe(true);calls.push(next);return Response.json({id:"fixture-"+calls.length,model:q.model,status:"completed",output:[{type:"function_call",name,arguments:JSON.stringify(args),call_id:"call-"+calls.length}],usage:{input_tokens:1,output_tokens:1}});});
+ const job=await runNextJob("native-wording",{organizationId:org,types:["EXTRACT_ENQUIRY"]});
+ const line=await db.enquiryItem.findFirstOrThrow({where:{enquiryId:caseId,organizationId:org,retiredAt:null}}),evidence=await db.sourcingCandidateEvidence.findMany({where:{organizationId:org,enquiryId:caseId,enquiryItemId:line.id}}),qualified=evidence.filter(r=>r.qualified),selected=await buildPlanPayload(caseId);
+ console.log("NATIVE_FASTENER_WORDING "+JSON.stringify({family,job,calls,source:[line.description,line.quantity,line.unit],stock:JSON.parse(line.matchedStockJson??"{}").coverage,searchCalls:search.mock.calls.length,evidence:evidence.map(r=>[r.supplierName,r.qualified,r.reason]),selected:selected.suppliers.map(s=>s.supplierEmail),outcomes}));
+ expect([line.description,line.quantity,line.unit]).toEqual([request,25,"pcs"]);expect(JSON.parse(line.matchedStockJson??"{}").coverage).toMatchObject({status:"CONFIRMED_SHORT",toSource:25});
+ expect(qualified.map(r=>r.supplierName).sort()).toEqual(["equivalent wording","exact wording"]);expect(selected.suppliers.map(s=>s.supplierEmail).sort()).toEqual([address("equivalent"),address("exact")]);expect(selected.lines[0].description).toBe(request);
+ expect(await db.supplierOffer.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);expect(await db.approval.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);expect(getRecordedTransportMessages()).toHaveLength(0);
+ const state=JSON.parse((await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:"procurement.agent.run.v1:"+caseId}})).value);expect(state.ranked).toBe(caseRfqPlanDigest(selected,version));
+ const verify=async(c:Parameters<NonNullable<Parameters<typeof freezeOutreachPlan>[2]>>[0],p:PlanPayload,sender:string|null)=>{expect(p.suppliers).toHaveLength(2);for(const s of p.suppliers)expect(await currentOutreachGrant(c,org,caseId,"RFQ_INITIAL",s.supplierEmail,sender)).toBe("recording");return "recording";};
+ // The same supplier and unchanged email cannot keep a selected candidate
+ // eligible if its current attributed product record changes to a conflicting one.
+ const checked=qualified.find(r=>r.supplierName==="equivalent wording")!;
+ await db.sourcingCandidateEvidence.update({where:{id:checked.id},data:{evidenceJson:JSON.stringify({...JSON.parse(checked.evidenceJson),capabilityText:conflict})}});
+ const changed=await buildPlanPayload(caseId);expect(changed.suppliers.map(s=>s.supplierEmail)).not.toContain(address("equivalent"));
+ await expect(freezeOutreachPlan(caseId,null,verify,"recording",version)).rejects.toThrow();expect(await db.outboundMessage.count()).toBe(0);
+ await db.sourcingCandidateEvidence.update({where:{id:checked.id},data:{evidenceJson:checked.evidenceJson}});
+ const frozen=await freezeOutreachPlan(caseId,null,verify,"recording",version);expect(frozen.createdMessages).toBe(2);
+ const pending=await db.sourcingMessage.findMany({where:{enquiryId:caseId,kind:"RFQ_INITIAL"}});expect(pending).toHaveLength(2);expect(pending.every(p=>p.body.includes(request)&&!p.body.includes(rephrased)&&p.status==="QUEUED"&&p.providerMessageId===null)).toBe(true);expect(getRecordedTransportMessages()).toHaveLength(0);console.log("NATIVE_FASTENER_PLAN_RECHECK "+JSON.stringify({family,contradictorySelectedEvidenceDenied:true,frozenUnsent:pending.length,retainsBuyerWording:true,recordedTransport:0}));
+ });}finally{vi.unstubAllGlobals();vi.unstubAllEnvs();search.mockRestore();available.mockRestore();}
+},90000);

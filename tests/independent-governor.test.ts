@@ -67,14 +67,14 @@ describe("Independent Governor transport", () => {
   it("does not treat missing configuration, missing tenancy, or exhausted budgets as approval", async () => {
     mocks.env.AI_GOVERNOR_OPENAI_API_KEY = "";
     expect(governorEnabled()).toBe(true);
-    await expect(reviewWithGovernor(options, schema)).resolves.toEqual({ ok: false, reason: "unconfigured" });
+    await expect(reviewWithGovernor(options, schema)).resolves.toEqual({ ok: false, reason: "unconfigured", diagnostic: "MISSING_CREDENTIAL" });
     mocks.env.AI_GOVERNOR_OPENAI_API_KEY = "mock-independent-key";
     mocks.tenant.mockReturnValueOnce(undefined);
-    await expect(reviewWithGovernor(options, schema)).resolves.toEqual({ ok: false, reason: "unconfigured" });
+    await expect(reviewWithGovernor(options, schema)).resolves.toEqual({ ok: false, reason: "unconfigured", diagnostic: "NO_TENANT" });
     mocks.budget.mockRejectedValueOnce(new Error("budget system offline"));
-    await expect(reviewWithGovernor(options, schema)).resolves.toEqual({ ok: false, reason: "budget" });
-    mocks.budget.mockResolvedValueOnce({ allowed: false });
-    await expect(reviewWithGovernor(options, schema)).resolves.toEqual({ ok: false, reason: "budget" });
+    await expect(reviewWithGovernor(options, schema)).resolves.toEqual({ ok: false, reason: "budget", diagnostic: "BUDGET_UNAVAILABLE" });
+    mocks.budget.mockResolvedValueOnce({ allowed: false, reason:"MONTHLY_LIMIT" });
+    await expect(reviewWithGovernor(options, schema)).resolves.toEqual({ ok: false, reason: "budget", diagnostic:"MONTHLY_LIMIT" });
     expect(mocks.fetch).not.toHaveBeenCalled();
   });
 
@@ -89,9 +89,8 @@ describe("Independent Governor transport", () => {
 
   it("backs off provider quota errors without using the primary model", async () => {
     mocks.fetch.mockResolvedValue(new Response(null, { status: 429 }));
-    for (let i = 0; i < 2; i++) {
-      await expect(reviewWithGovernor(options, schema)).resolves.toEqual({ ok: false, reason: "unavailable" });
-    }
+    await expect(reviewWithGovernor(options, schema)).resolves.toEqual({ ok: false, reason: "unavailable", diagnostic: "HTTP_429" });
+    await expect(reviewWithGovernor(options, schema)).resolves.toEqual({ ok: false, reason: "unavailable", diagnostic: "PROVIDER_COOLDOWN" });
     expect(mocks.fetch).toHaveBeenCalledTimes(1);
   });
 });

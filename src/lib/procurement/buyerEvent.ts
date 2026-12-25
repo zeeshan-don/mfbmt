@@ -1,4 +1,4 @@
-import {nativeTurn,type CaseStep} from "./caseStep";
+import {nativeTurn,hasRegisteredCaseStep,enterNativeCaseStep,type CaseStep} from "./caseStep";
 import {createHash} from "node:crypto";
 import type {Prisma} from "@prisma/client";
 import {z} from "zod";
@@ -9,7 +9,7 @@ import {lockCommercialEnquiry} from "../commercial/enquiryLock";
 import {enqueueJob} from "../workflow/jobs";
 import {parseInboundBody} from "../email/inboundBody";
 import {aiBudgetStatus} from "../limits";
-import {configuredWire,responsesTurn,AgentWireError} from "./responsesWire";
+import {responsesTurn,AgentWireError} from "./responsesWire";
 import {exactConfirmationSourceRows} from "../orders/customerOrderConfirmationSource";
 import {CustomerPurchaseOrderSchema} from "../ai/customerPo";
 import {stockQuoteBlock} from "./stockDraftEvidence";
@@ -19,10 +19,18 @@ import type {ExtractedTable} from "../intake/documents-core";
 type Tx=Prisma.TransactionClient;
 const hash=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const key=(id:string)=>"procurement.buyer.action.v1:"+id;
-type Capture={providerAuthFailed?:boolean;loadOriginalMime?:()=>Promise<Buffer|null>;subject?:string|null;internetMessageId?:string|null;provider:"GMAIL"|"MICROSOFT365"|"ZOHO_MAIL";externalMessageId:string;providerThreadId?:string|null;inReplyTo?:string|null;from:string;body:string;bodyHtml?:string|null;receivedAt?:Date;providerReceivedAt?:Date;sourcePacketComplete?:boolean;mailboxRole?:string|null;mailboxAddress?:string|null};
-type Source={domainProof?:string;review:string;quote:string;version:number;box:string;provider:"GMAIL"|"MICROSOFT365";external:string;parent:string;thread:string|null;hash:string;tables:ExtractedTable[]};
+type Capture={providerAuthFailed?:boolean;loadOriginalMime?:()=>Promise<Buffer|null>;subject?:string|null;internetMessageId?:string|null;provider:"GMAIL"|"MICROSOFT365"|"ZOHO_MAIL";externalMessageId:string;providerThreadId?:string|null;inReplyTo?:string|null;from:string;body:string;bodyHtml?:string|null;rawPlainBody?:string|null;receivedAt?:Date;providerReceivedAt?:Date;sourcePacketComplete?:boolean;mailboxRole?:string|null;mailboxAddress?:string|null};
+type Source={domainProof?:string;sourcePacket?:string;review:string;quote:string;version:number;box:string;provider:"GMAIL"|"MICROSOFT365";external:string;parent:string;thread:string|null;hash:string;tables:ExtractedTable[]};
+/** Same immutable sender-evidence binding for the worker and final PO gate. */
+export function currentBuyerSenderProof(event:{decisionJson:string|null;receivedAt:Date|null;body:string}){
+ const s=parseJson<Source|null>(event.decisionJson,null);
+ return s&&event.receivedAt&&/^[a-f0-9]{64}$/.test(s.domainProof??"")&&/^[a-f0-9]{64}$/.test(s.sourcePacket??"")&&s.hash===hash([s.review,s.quote,s.version,s.external,event.receivedAt.toISOString(),event.body,s.tables,s.domainProof,s.sourcePacket])?s:null;
+}
+export const BUYER_DOMAIN_PROOF_REQUIRED="Positive aligned sender evidence is not established for this buyer response. Original evidence retained; no purchase or order was authorized.";
+const BUYER_COMMERCIAL_READING_HELD="Current procurement is paused or lacks commercial reading authority. Buyer source retained without progressing a purchase or order.";
 export async function captureBuyerEvent(review:string,enquiry:string,quote:string,i:Capture,attachments:number,failed:boolean){
  const org=await requireTenantId(),now=new Date(),c=await parseInboundBody({plain:i.body,html:i.bodyHtml,authoredReplyOnly:true});
+ if(!await (await import("./activeCaseOwnership")).isActiveV2Case(db,org,enquiry))return false;
  const q=await db.customerQuotation.findFirst({where:{id:quote,organizationId:org,enquiryId:enquiry,status:"SENT"}});
  const box=await db.mailboxConnection.findFirst({where:{organizationId:org,role:"SALES",status:"CONNECTED",provider:i.provider,address:{equals:i.mailboxAddress??"",mode:"insensitive"}},select:{id:true}});
  const p=parseJson<{enabled?:boolean;processor?:string;mailbox?:string;allowSalesText?:boolean;allowCommercialData?:boolean}|null>((await db.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}))?.value??null,null);
@@ -32,12 +40,42 @@ export async function captureBuyerEvent(review:string,enquiry:string,quote:strin
  ((!!i.inReplyTo&&i.inReplyTo===q.providerMessageId)||(!!i.providerThreadId&&i.providerThreadId===q.providerThreadId))&&i.sourcePacketComplete&&!failed;
  const reason=!receipt?"Sales mailbox, buyer, or exact previously issued quotation receipt is not established.":!p?.enabled||p.processor!=="OPENAI_RESPONSES"||!p.allowSalesText||!p.allowCommercialData?"Current Sales text and commercial processing are not permitted.":attachments||!c.text||Buffer.byteLength(c.text)>24000?"Buyer originals retained; this packet requires a supported document reader or bounded body.":null;
  if(reason||!q||!q.providerMessageId||!at||!box||!mail||(i.provider!=="GMAIL"&&i.provider!=="MICROSOFT365")){await db.customerAcceptanceReview.updateMany({where:{id:review,organizationId:org,status:"PENDING"},data:{status:"WAITING_FOR_COMPLETE_BUYER_ACCEPTANCE",reviewNote:reason??"Current acceptance scope incomplete."}});return false;}
- const memory=parseJson<{last?:string;history?:{action:string;code:string;ok:boolean}[]}>((await db.appSetting.findFirst({where:{organizationId:org,key:"procurement.case.v2:"+enquiry},select:{value:true}}))?.value??null,{}),last=memory.history?.at(-1);
+ // Provider identity/recipient/thread alone is not a positive sender proof.
+ // Ordinary signed email needs no customer-installed or custom signature: reuse
+ // the existing domain-aligned MIME verifier. Unsupported or unverified source
+ // remains in its existing acceptance review, without a commercial event.
+ const op="procurement:buyer:"+hash([org,box.id,i.externalMessageId]);
+ const sourcePacket=hash([review,quote,q.version,box.id,i.provider,i.externalMessageId,i.internetMessageId??null,i.inReplyTo??null,i.providerThreadId??null,i.subject??null,addr,mail,at.toISOString(),i.body,i.bodyHtml??null,i.rawPlainBody??null,c.text,c.tables]);
+ const oldEvent=await db.sourcingMessage.findFirst({where:{organizationId:org,operationKey:op}}),oldSource=parseJson<Source|null>(oldEvent?.decisionJson??null,null);
+ const commercial=await db.sourcingPolicy.findFirst({where:{organizationId:org},select:{commercialWorkflow:true,pausedAt:true}});
+ // A broad pause or absent current purchasing authorization is not lifted by
+ // a new message. Retain it; no raw provider/DNS proof fetch solely for commerce.
+ if(!commercial||commercial.pausedAt||commercial.commercialWorkflow!=="OWNER_APPROVAL"){
+  if(!oldEvent)await db.customerAcceptanceReview.updateMany({where:{id:review,organizationId:org,status:"PENDING"},data:{status:"WAITING_FOR_COMPLETE_BUYER_ACCEPTANCE",reviewNote:BUYER_COMMERCIAL_READING_HELD,extractionJson:JSON.stringify({status:"BUYER_SOURCE_ONLY_PAUSED",sourcePacket})}});
+  return false;
+ }
  let domainProof:string|null=null;
- if(last?.action==="calculate_commercial_plan"&&!last.ok&&last.code==="OFFER_SCOPE_CHANGED"&&i.loadOriginalMime&&i.subject&&i.internetMessageId&&i.externalMessageId===i.internetMessageId&&i.inReplyTo===q.providerMessageId){const raw=await i.loadOriginalMime().catch(()=>null);if(raw)domainProof=await(await import("./ordinaryMail")).verifyBuyerDomainMail(raw,{sender:addr,recipient:mail,subject:i.subject,internetId:i.internetMessageId,body:c.text,attachments:[],domain:addr.split("@")[1]??""});}
- const s:Source={...(domainProof?{domainProof}:{}),review,quote,version:q.version,box:box.id,provider:i.provider,external:i.externalMessageId,parent:q.providerMessageId,thread:q.providerThreadId,hash:hash([review,quote,q.version,i.externalMessageId,at.toISOString(),c.text,c.tables,...(domainProof?[domainProof]:[])]),tables:c.tables};
- return db.$transaction(async tx=>{await lockCommercialEnquiry(tx,enquiry);const op="procurement:buyer:"+hash([org,box.id,i.externalMessageId]);const prev=await tx.sourcingMessage.findFirst({where:{organizationId:org,operationKey:op}});
+ // Reuse only an already verified, exact current packet on a provider replay.
+ if(oldEvent?.kind==="PROCUREMENT_AGENT_BUYER"&&oldSource?.sourcePacket===sourcePacket&&/^[a-f0-9]{64}$/.test(oldSource.domainProof??"")&&oldSource.review===review&&oldSource.quote===quote&&oldSource.version===q.version&&oldSource.box===box.id&&oldSource.provider===i.provider&&oldSource.parent===q.providerMessageId&&oldSource.thread===q.providerThreadId&&oldEvent.body===c.text&&oldEvent.receivedAt?.valueOf()===at.valueOf())domainProof=oldSource.domainProof!;
+ else if((!i.bodyHtml||i.rawPlainBody)&&i.loadOriginalMime&&i.subject&&i.internetMessageId&&i.externalMessageId===i.internetMessageId){
+  const raw=await i.loadOriginalMime().catch(()=>null);
+  if(raw)domainProof=await(await import("./ordinaryMail")).verifyBuyerDomainMail(raw,{sender:addr,recipient:mail,subject:i.subject,internetId:i.internetMessageId,body:i.body,attachments:[],domain:addr.split("@")[1]??"",observedInReplyTo:i.inReplyTo,rawPlainBody:i.rawPlainBody,bodyHtml:i.bodyHtml});
+ }
+ if(!domainProof){
+  if(!oldEvent)await db.customerAcceptanceReview.updateMany({where:{id:review,organizationId:org,status:"PENDING"},data:{status:"WAITING_FOR_COMPLETE_BUYER_ACCEPTANCE",reviewNote:BUYER_DOMAIN_PROOF_REQUIRED,extractionJson:JSON.stringify({status:"BUYER_SOURCE_ONLY_UNVERIFIED",sourcePacket})}});
+  return false;
+ }
+ const s:Source={domainProof,sourcePacket,review,quote,version:q.version,box:box.id,provider:i.provider,external:i.externalMessageId,parent:q.providerMessageId,thread:q.providerThreadId,hash:hash([review,quote,q.version,i.externalMessageId,at.toISOString(),c.text,c.tables,domainProof,sourcePacket]),tables:c.tables};
+ return db.$transaction(async tx=>{await lockCommercialEnquiry(tx,enquiry);if(!await (await import("./activeCaseOwnership")).isActiveV2Case(tx,org,enquiry))return false;const prev=await tx.sourcingMessage.findFirst({where:{organizationId:org,operationKey:op}});
  if(prev&&(prev.kind!=="PROCUREMENT_AGENT_BUYER"||parseJson<Source|null>(prev.decisionJson,null)?.hash!==s.hash))return false;
+ if(!prev){const r=await tx.customerAcceptanceReview.findFirst({where:{organizationId:org,id:review,quotationId:quote,externalMessageId:i.externalMessageId}});if(!r)return false;
+  if(r.status!=="PENDING"){
+   const stored=parseJson<{status?:string;sourcePacket?:string}>(r.extractionJson,{});
+   if(r.status!=="WAITING_FOR_COMPLETE_BUYER_ACCEPTANCE"||!((r.reviewNote===BUYER_DOMAIN_PROOF_REQUIRED&&stored.status==="BUYER_SOURCE_ONLY_UNVERIFIED")||(r.reviewNote===BUYER_COMMERCIAL_READING_HELD&&stored.status==="BUYER_SOURCE_ONLY_PAUSED"))||stored.sourcePacket!==sourcePacket)return false;
+   // The same original can gain positive evidence on a later exact replay.
+   if((await tx.customerAcceptanceReview.updateMany({where:{organizationId:org,id:review,status:r.status,reviewNote:r.reviewNote,extractionJson:r.extractionJson},data:{status:"PENDING",reviewNote:null,extractionJson:JSON.stringify({status:"PENDING",sourcePacket})}})).count!==1)return false;
+  }
+ }
  const e=prev??await tx.sourcingMessage.create({data:{organizationId:org,enquiryId:enquiry,operationKey:op,kind:"PROCUREMENT_AGENT_BUYER",status:"RECEIVED",mailboxRole:"SALES",senderAddress:mail,recipient:addr,body:c.text,receivedAt:at,decisionJson:JSON.stringify(s)}});
  await enqueueJob({type:"PROCUREMENT_AGENT_BUYER",payload:{enquiryId:enquiry,eventId:e.id},idempotencyKey:op,maxAttempts:5},tx);return true;});
 }
@@ -77,7 +115,8 @@ type State={email?:boolean;phase:"NEW"|"ACCEPTED"|"DRAFTED"|"COUNTER";counter?:{
 export const caseBuyerTools=[read,save,explicit,counter,prepare];
 export {scope as caseBuyerScope};
 export async function runResponsesBuyer(j:Job,step?:CaseStep){
- const org=await requireTenantId(),wire=step?.config??configuredWire();if(!wire)return {ok:false,message:"Buyer Responses project not configured."};
+ if(!hasRegisteredCaseStep(step))return {ok:true,message:"PROCUREMENT_V1_EXECUTION_RETIRED: Native buyer event worker required."};
+ const org=await requireTenantId();if(!await enterNativeCaseStep(step,org,j,"buyer"))return {ok:true,message:"NATIVE_CASE_STEP_NOT_CURRENT"};const wire=step.config;
  const k=key(j.eventId);let history:Record<string,unknown>[]=[{role:"user",content:"Evaluate this incoming buyer response. Read the current business packet before using the offered transaction tools."}],readBefore=step?.readProven===true,restored=false;
  async function leased<T>(fn:(tx:Tx,s:ValidScope,state:State)=>Promise<T>){return db.$transaction(async tx=>{const s=await scope(tx,org,j);if(!s)return null;
   const row=await tx.appSetting.findFirst({where:{organizationId:org,key:k}}),state=parseJson<State>(row?.value??null,{phase:"NEW",calls:0,ids:[]});const result=await fn(tx,s,state),value=JSON.stringify(state);
@@ -99,7 +138,6 @@ export async function runResponsesBuyer(j:Job,step?:CaseStep){
   if(pre.terminal){const t=pre.terminal;history=[{role:"user",content:"Acknowledge the stored approved-draft preparation result. No actions are available."},{type:"function_call",id:t.id,call_id:t.call,name:"prepare_purchase_approval",arguments:JSON.stringify({reviewId:t.review})},{type:"function_call_output",call_id:t.call,output:JSON.stringify({ok:true,code:"ACCEPTED_ORDER_AND_PURCHASE_APPROVALS_PREPARED",recordIds:pre.ids})}];}
   if(!(await aiBudgetStatus()).allowed)return {ok:false,message:"Buyer interpretation budget unavailable."};
   let turnOut:Awaited<ReturnType<typeof responsesTurn>>;try{turnOut=await nativeTurn(step,responsesTurn,wire,history,pre.terminal||pre.counter?[]:[read,...(readBefore&&pre.phase==="NEW"?[save,counter,explicit]:[]),...(pre.phase==="ACCEPTED"?[prepare]:[])])}catch(e){return {ok:false,message:"Buyer interpretation provider unavailable.",failure:{kind:"TEMPORARY" as const,retry:e instanceof AgentWireError&&e.retryable,message:"Buyer provider unavailable before the next business effect."}};}
-  if(!step)await leased(async(tx,s)=>{const u=turnOut.usage;await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,provider:wire.provider??"openai",model:wire.model,jobType:"procurement.buyer.responses",inputTokens:u?.input_tokens??0,outputTokens:u?.output_tokens??0,estimatedCostUsd:u?(u.input_tokens*wire.inputRate+u.output_tokens*wire.outputRate)/1000000:null,success:!turnOut.issue}});return true;});
   if(pre.counter){if(turnOut.issue||turnOut.calls.length)return {ok:false,message:"Counteroffer disposition recorded; acknowledgement incomplete."};const ack=await leased(async(tx,s,state)=>{if(state.phase!=="COUNTER"||state.counter?.call!==pre.counter!.call)return false;delete state.counter;return true;});return {ok:!!ack,message:ack?"Buyer counteroffer recorded. No purchase was authorized.":"Counteroffer acknowledgement could not be recorded."};}
   if(pre.terminal){if(turnOut.issue||turnOut.calls.length)return {ok:false,message:"Drafts exist; final acknowledgement is incomplete."};
    const ack=await leased(async(tx,s,state)=>{if(state.phase!=="DRAFTED"||state.terminal?.call!==pre.terminal!.call)return false;delete state.terminal;return true;});
@@ -149,7 +187,7 @@ export async function runResponsesBuyer(j:Job,step?:CaseStep){
 type Job={eventId:string;enquiryId:string;jobId:string;workerId:string;attempt:number;expectedVersion?:string};
 async function scope(tx:Tx,org:string,j:Job){
  await lockCommercialEnquiry(tx,j.enquiryId);const lease=await tx.backgroundJob.updateMany({where:{id:j.jobId,organizationId:org,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}},data:{lockedBy:j.workerId}});if(!lease.count)return null;
- const event=await tx.sourcingMessage.findFirst({where:{id:j.eventId,organizationId:org,enquiryId:j.enquiryId,kind:"PROCUREMENT_AGENT_BUYER",status:"RECEIVED",mailboxRole:"SALES"}}),s=parseJson<Source|null>(event?.decisionJson??null,null);if(!s||j.expectedVersion&&s.hash!==j.expectedVersion||!event?.receivedAt||s.hash!==hash([s.review,s.quote,s.version,s.external,event.receivedAt.toISOString(),event.body,s.tables,...(s.domainProof?[s.domainProof]:[])]))return null;
+ const event=await tx.sourcingMessage.findFirst({where:{id:j.eventId,organizationId:org,enquiryId:j.enquiryId,kind:"PROCUREMENT_AGENT_BUYER",status:"RECEIVED",mailboxRole:"SALES"}}),s=event?currentBuyerSenderProof(event):null;if(!s||!event?.receivedAt||j.expectedVersion&&s.hash!==j.expectedVersion)return null;
  const q=await tx.customerQuotation.findFirst({where:{id:s.quote,organizationId:org,enquiryId:j.enquiryId,status:"SENT",version:s.version,providerMessageId:s.parent,sentTo:event.recipient,customerEmail:event.recipient},include:{items:{orderBy:{id:"asc"}}}});
  if(!q?.sentAt||q.sentAt>=event.receivedAt||!q.validityDate||q.validityDate<new Date()||!event.senderAddress||await tx.customerQuotation.findFirst({where:{organizationId:org,enquiryId:j.enquiryId,status:"SENT",version:{gt:q.version},sentAt:{not:null}},select:{id:true}}))return null;
  const [a,review,box,p,policy]=await Promise.all([tx.approval.findFirst({where:{organizationId:org,enquiryId:j.enquiryId,entityId:q.id,type:"CUSTOMER_QUOTATION",status:"APPROVED",documentVersion:"v"+q.version,boundRecipient:event.recipient,boundSender:event.senderAddress,boundMailboxRole:"SALES",invalidatedAt:null,contentHash:{not:null}}}),tx.customerAcceptanceReview.findFirst({where:{id:s.review,organizationId:org,quotationId:q.id,quotationVersion:q.version,externalMessageId:s.external,fromAddress:event.recipient,mailboxRole:"SALES",mailboxAddress:event.senderAddress}}),tx.mailboxConnection.findFirst({where:{id:s.box,organizationId:org,role:"SALES",status:"CONNECTED",provider:s.provider,address:event.senderAddress}}),tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}),tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{commercialWorkflow:true,pausedAt:true}})]);

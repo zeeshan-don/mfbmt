@@ -22,6 +22,7 @@ import {
 import { formatDate, formatMoney, formatQty, truncate } from "../format";
 import { parseJson } from "../json";
 import { OPERATION_TOOLS } from "./operations";
+import { isRetiredAssistantOperation } from "./retiredOperations";
 
 /**
  * The owner's business tool registry.
@@ -237,7 +238,7 @@ function enquiryLineSummary(items: Array<{ inventoryStatus: string; sourcingStat
 
 // ── Registry ───────────────────────────────────────────────────────────────
 
-export const ASSISTANT_TOOLS: AssistantTool[] = [
+const HISTORICAL_ASSISTANT_TOOLS: AssistantTool[] = [
   ...OPERATION_TOOLS,
   {
     name: "email.syncNow",
@@ -2580,6 +2581,8 @@ export const ASSISTANT_TOOLS: AssistantTool[] = [
     },
   },
 ];
+
+export const ASSISTANT_TOOLS = HISTORICAL_ASSISTANT_TOOLS.filter(tool => !isRetiredAssistantOperation(tool.name));
 
 export function assistantTool(name: string): AssistantTool | null {
   return ASSISTANT_TOOLS.find((tool) => tool.name === name) ?? null;

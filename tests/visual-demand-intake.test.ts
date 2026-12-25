@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import sharp from "sharp";
 import { classifyProcurementPacket } from "../src/lib/intake/procurementPacket";
-import { ingestInboundMessage, processInboundMessage, extractEnquiryById } from "../src/lib/workflow/enquiry";
+import { ingestInboundMessage, extractEnquiryById } from "../src/lib/workflow/enquiry";
 import { discoverEnquiryLines } from "../src/lib/unattended/discovery";
 import { db } from "../src/lib/db";
 import { rawDb } from "../src/lib/db-base";
@@ -11,6 +11,7 @@ import { runWithTenant } from "../src/lib/tenant";
 import { JOB_TYPES } from "../src/lib/constants";
 import { runNextJob } from "../src/lib/workflow/process";
 import { env } from "../src/lib/env";
+import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
 
 const completeJson = vi.hoisted(() => vi.fn());
 vi.mock("../src/lib/ai/provider", async (original) => ({
@@ -49,12 +50,13 @@ async function intake(customer: boolean, filename = "rfq-photo.png", mailBody = 
     channel: "EMAIL", externalMessageId: key, from, subject: "RFQ", body: mailBody,
     attachments: [{ filename, buffer }],
   });
-  const result = await processInboundMessage(pending.messageId);
-  expect(result.enquiryId).toBeTruthy();
-  return result.enquiryId!;
+  // These legacy visual-reader contracts start from a genuinely previously
+  // classified extraction job. They are not tests of newly received Sales
+  // admission; the native image integration tests exercise that entry point.
+  return seedPreCutoverClassifiedEnquiryForRegression("org_mfbmt",pending.messageId,"previously-classified");
 }
 
-describe("visual-only RFQ intake", () => {
+describe("historical admitted visual RFQ extraction and packet classification", () => {
   it("routes a short current quote with two substantial unnamed files for reading, not acceptance", () => {
     const first=makeDocument("image001.png",550,220), second=makeDocument("image002.png",350,330);
     const email={id:"synthetic",body:"Hello,\nPlease send quote.\nRegards,\nSender",subject:null};
@@ -94,6 +96,7 @@ describe("visual-only RFQ intake", () => {
     const ingested=await ingestInboundMessage({channel:"EMAIL",from,externalMessageId:key,subject:"Enquiry",
       body:"Hello,\nPlease send quote.\nRegards,\nSender",
       attachments:[{filename:"image001.png",buffer:a},{filename:"image002.png",buffer:b}]});
+    await seedPreCutoverClassifiedEnquiryForRegression("org_mfbmt",ingested.messageId,"previously-classified");
     expect(await runNextJob("visual-fixture",{organizationId:"org_mfbmt",types:[JOB_TYPES.INGEST_MESSAGE]})).toMatchObject({outcome:"completed"});
     const message=await db.message.findUniqueOrThrow({where:{id:ingested.messageId}});
     expect(message.enquiryId).toBeTruthy();
@@ -117,7 +120,7 @@ describe("visual-only RFQ intake", () => {
     expect(classifyProcurementPacket([photo], { id: "test", body: "Thanks for your message.\n> " + body }).visionReviewDocuments).toHaveLength(0);
   });
 
-  it("runs real image attachment intake and keeps vision-only lines out of unattended sourcing", async () => {
+  it("continues a previously admitted image attachment and keeps vision-only lines out of unattended sourcing", async () => {
     if (!(await db.sourcingPolicy.findFirst())) await db.sourcingPolicy.create({data:{organizationId:"org_mfbmt",outreachEnabled:true}});
     const enquiryId = await intake(true);
     const initial = await extractEnquiryById(enquiryId, {forceDocumentProcessing:true});
@@ -184,6 +187,7 @@ describe("visual-only RFQ intake", () => {
         attachments: [{ filename: "attached-rfq-schedule.png", buffer }],
       };
       const first = await ingestInboundMessage(inbound);
+      await seedPreCutoverClassifiedEnquiryForRegression(organizationId,first.messageId,"previously-classified");
       for (const type of [JOB_TYPES.INGEST_MESSAGE, JOB_TYPES.EXTRACT_ENQUIRY]) {
         expect(await runNextJob("visual-regression-worker", {
           organizationId, types: [type],
@@ -227,7 +231,7 @@ describe("visual-only RFQ intake", () => {
         filename:"reference.png",buffer:Buffer.concat([companion,Buffer.from("unattested tail")]),
       }],
     });
-    const {enquiryId}=await processInboundMessage(pending.messageId);
+    const enquiryId=await seedPreCutoverClassifiedEnquiryForRegression("org_mfbmt",pending.messageId,"previously-classified");
     expect(enquiryId).toBeTruthy();
     expect(await extractEnquiryById(enquiryId!,{forceDocumentProcessing:true})).toMatchObject({items:1,requiresReview:true});
     expect(visualCalls().map(([req])=>req.model)).toEqual(["first-test-reader","first-test-reader"]);
@@ -237,9 +241,9 @@ describe("visual-only RFQ intake", () => {
     expect(await db.outboundMessage.count()).toBe(0);
   });
 
-  // Updated: the former CUSTOMER-only reading restriction was removed, so a first-time
-  // (UNKNOWN) sender's image RFQ is read by AI like a known customer's. Outbound stays untouched.
-  it("sends first-time sender pixels to AI and extracts the product lines", async () => {
+  // Historical positive permit was already bound to an UNKNOWN sender source;
+  // no fresh mailbox or processor consent is inferred. Outbound stays untouched.
+  it("preserves reading of a pre-cutover admitted UNKNOWN sender image and its product lines", async () => {
     const enquiryId = await intake(false);
     await extractEnquiryById(enquiryId);
     await extractEnquiryById(enquiryId, {forceDocumentProcessing:true});

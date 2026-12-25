@@ -27,6 +27,7 @@ export type ExtractedTable = {
     bounds: { left: number; right: number; top: number; bottom: number };
     tableNumber: string | null;
     title: string | null;
+    isolatedLeadingLine?: {text:string;x:number;y:number};
     headerRows: string[][];
     section?: string;
     notes?: string[];

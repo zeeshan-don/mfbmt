@@ -223,6 +223,13 @@ export function readPdfTables(page: PDFPage, pdf: typeof import("mupdf"), layout
       const merged = (row: number) => xs.slice(1, -1).some((col) => !covers(col, ys[row].axis, ys[row + 1].axis));
       const headerEnd = ys.slice(1).findIndex((row) => covers(row, left, right)) + 1;
       const header = values[0].map((_, col) => values.slice(0, headerEnd).map((row) => row[col]).filter(Boolean).join("\n"));
+      // Only one literal line outside this ruled area, physically above the
+      // top rail and within its horizontal span. The consumer independently
+      // decides whether the line is safe to treat as a heading and reconciles
+      // every original page token against the table and that exact line.
+      const outside=lines.filter(l=>l.x<bounds.left-1||l.x>bounds.right||l.y<=bounds.top||l.y>=bounds.bottom);
+      const h=outside.length===1?outside[0]:null;
+      const isolatedLeadingLine=h&&Number.isFinite(h.x)&&Number.isFinite(h.y)&&h.x>=bounds.left-1&&h.x<=bounds.right&&h.y<bounds.top-2&&bounds.top-h.y<=120?{text:h.text.trim(),x:h.x,y:h.y}:undefined;
       const caption = captions.filter((line) => line.y < top.axis && top.axis - line.y < 75)
         .sort((a, b) => b.y - a.y)[0];
       if (caption) matched.add(caption);
@@ -237,7 +244,7 @@ export function readPdfTables(page: PDFPage, pdf: typeof import("mupdf"), layout
           ...(merged(headerEnd + index) ? { merged: true } : {}),
         })),
         pdf: { bounds, tableNumber: caption?.text.trim().match(captionPattern)?.[1] ?? null,
-          title: caption?.text.trim() ?? null, headerRows: values.slice(0, headerEnd) },
+          title: caption?.text.trim() ?? null, ...(isolatedLeadingLine?{isolatedLeadingLine}:{}), headerRows: values.slice(0, headerEnd) },
       });
     }
   }

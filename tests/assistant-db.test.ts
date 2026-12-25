@@ -1,10 +1,12 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import type { SessionUser } from "../src/lib/auth";
 import { db } from "../src/lib/db";
 import { rawDb } from "../src/lib/db-base";
 import { runWithTenant } from "../src/lib/tenant";
-import { confirmAssistantPendingAction } from "../src/lib/assistant/engine";
+import { confirmAssistantPendingAction, runAssistantTurn } from "../src/lib/assistant/engine";
+import { RETIRED_ASSISTANT_OPERATION } from "../src/lib/assistant/retiredOperations";
+import * as gateway from "../src/lib/ai/gateway";
 import { assistantTool } from "../src/lib/assistant/tools";
 import { notifyAssistantJobWatchers } from "../src/lib/assistant/notify";
 import { enqueueJob } from "../src/lib/workflow/jobs";
@@ -111,6 +113,42 @@ afterAll(async () => {
 });
 
 describe("assistant pending actions", () => {
+  it("parks persisted retired confirmation aliases and direct instructions without procurement effects", async () => {
+    await runWithTenant({ organizationId: MFBMT, source: "test" }, async () => {
+      const before = { jobs: await db.backgroundJob.count(), approvals: await db.approval.count(), usage: await db.aiUsage.count(), quotes: await db.customerQuotation.count(), rfqs: await db.supplierQuote.count() };
+      const payload = JSON.stringify({ quoteId: "untrusted-old-id", decision: "APPROVED" });
+      for (const toolName of ["supplierRfqs.sendReminder", "quotations.release", "purchaseOrders.send", "approvals.approveAll", "permissions.approve"]) {
+        const action = await db.assistantPendingAction.create({ data: { userId: owner.id, conversationId, title: toolName, toolName, argsJson: payload, preview: "Old cached instruction", status: "PENDING" } });
+        const res = await confirmAssistantPendingAction({ id: action.id, user: owner });
+        expect(res).toMatchObject({ ok: false, error: RETIRED_ASSISTANT_OPERATION });
+        expect(await db.assistantPendingAction.findUnique({ where: { id: action.id }, select: { status: true, argsJson: true } })).toEqual({ status: "FAILED", argsJson: payload });
+      }
+      for (const instruction of ["Process all pending enquiries", "Approve all pending approvals", "Send quotation QT-0001", "Research suppliers", "Reprocess enquiry ENQ-0001"]) {
+        expect(await runAssistantTurn({ conversationId, user: owner, instruction })).toMatchObject({ ok: false, error: RETIRED_ASSISTANT_OPERATION });
+      }
+      expect({ jobs: await db.backgroundJob.count(), approvals: await db.approval.count(), usage: await db.aiUsage.count(), quotes: await db.customerQuotation.count(), rfqs: await db.supplierQuote.count() }).toEqual(before);
+    });
+  });
+
+  it("rejects an entire scripted model plan that proposes a retired procurement tool", async () => {
+    const planned = vi.spyOn(gateway, "completeForCapability").mockResolvedValue({
+      ok: true, data: { message: null, actions: [
+        { tool: "customers.create", args: { name: "MUST-NOT-BE-CREATED" } },
+        { tool: "approvals.bulkApprove", args: { decision: "APPROVED" } },
+      ], done: false },
+    } as never);
+    try {
+      await runWithTenant({ organizationId: MFBMT, source: "test" }, async () => {
+        const before = { customers: await db.customer.count(), approvals: await db.approval.count(), jobs: await db.backgroundJob.count() };
+        const result = await runAssistantTurn({ conversationId, user: owner, instruction: "Act on my saved instructions." });
+        expect(planned).toHaveBeenCalledTimes(1);
+        expect(result.ok).toBe(true);
+        const msg = await db.assistantMessage.findUniqueOrThrow({ where: { id: result.messageId } });
+        expect(msg.content).toBe(RETIRED_ASSISTANT_OPERATION);
+        expect({ customers: await db.customer.count(), approvals: await db.approval.count(), jobs: await db.backgroundJob.count() }).toEqual(before);
+      });
+    } finally { planned.mockRestore(); }
+  });
   it("executes a confirmed action exactly once under simultaneous confirmation", async () => {
     const setup = await runWithTenant({ organizationId: MFBMT, source: "test" }, async () => {
       const product = await db.product.create({

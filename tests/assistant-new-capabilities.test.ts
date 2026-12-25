@@ -57,15 +57,11 @@ describe("new capability tool registry", () => {
   const expected: Array<{ name: string; category: string; consequential: boolean }> = [
     { name: "email.syncNow", category: "WRITE", consequential: false },
     { name: "priceReplies.getMode", category: "READ", consequential: false },
-    { name: "priceReplies.setMode", category: "CONSEQUENTIAL", consequential: true },
     { name: "supplierRfqs.listAwaitingReplies", category: "READ", consequential: false },
-    { name: "supplierRfqs.prepareReminder", category: "WRITE", consequential: false },
-    { name: "supplierRfqs.sendReminder", category: "CONSEQUENTIAL", consequential: true },
     { name: "purchaseOrders.getReceivable", category: "READ", consequential: false },
     { name: "purchaseOrders.prepareGoodsReceipt", category: "READ", consequential: false },
     { name: "purchaseOrders.recordGoodsReceipt", category: "CONSEQUENTIAL", consequential: true },
     { name: "suppliers.discoverContacts", category: "READ", consequential: false },
-    { name: "suppliers.researchForProduct", category: "WRITE", consequential: false },
   ];
 
   for (const e of expected) {
@@ -79,15 +75,13 @@ describe("new capability tool registry", () => {
   }
 });
 
-describe("priceReplies.setMode round-trip", () => {
-  it("saves and reads back the mode", async () => {
-    const tool = assistantTool("priceReplies.setMode")!;
-    const res = await tool.execute({ mode: "DRAFT" }, { user: owner } as never);
-    expect(res.ok).toBe(true);
+describe("retired procurement shortcuts", () => {
+  it("never exposes the old price-mode, sourced research, or reminder executors", async () => {
+    for (const name of ["priceReplies.setMode", "supplierRfqs.prepareReminder", "supplierRfqs.sendReminder", "suppliers.researchForProduct"]) {
+      expect(assistantTool(name)).toBeNull();
+    }
     const read = assistantTool("priceReplies.getMode")!;
-    const r2 = await read.execute({}, { user: owner } as never);
-    expect(r2.ok).toBe(true);
-    expect(((r2 as { data?: { mode?: string } }).data?.mode) ?? (r2 as { summary?: string }).summary).toContain("DRAFT");
+    expect((await read.execute({}, { user: owner } as never)).ok).toBe(true);
   });
 });
 

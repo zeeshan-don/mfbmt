@@ -447,6 +447,7 @@ describe("customer purchase order comparison and conversion", () => {
     const first = await ingestCustomerAcceptanceReply(input);
     expect(first.handled).toBe(true);
     if (!first.handled) return;
+    if (!first.reviewId) throw new Error("Expected an actual CustomerAcceptanceReview, not a parked historical source.");
     expect(first.quotationId).toBe(fixture.quotation.id);
 
     const review = await db.customerAcceptanceReview.findUnique({ where: { id: first.reviewId } });

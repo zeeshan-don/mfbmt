@@ -1,3 +1,4 @@
+import {nativeIntakeEnabled} from "./defaultIntakePolicy";
 import {createHash,randomUUID} from "node:crypto";
 import {z} from "zod";
 import type {Prisma,PrismaClient} from "@prisma/client";
@@ -14,7 +15,7 @@ const digest=z.string().regex(/^[a-f0-9]{64}$/);
 const hash=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
 export const STANDING_OUTREACH_POLICY_KEY="procurement.verified-outreach.v1";
 export const standingOutreachPolicySchema=z.object({
- enabled:z.boolean(),generation:z.string().uuid(),mailboxConnectionId:identifier,mailboxAddress:email,
+ preliminaryOptions:z.boolean().optional(),enabled:z.boolean(),generation:z.string().uuid(),mailboxConnectionId:identifier,mailboxAddress:email,
  kinds:z.array(kind).min(1).max(2),maxRecipientsPerEnquiry:z.number().int().min(1).max(12),
  maxSendsPerEnquiry:z.number().int().min(1).max(48),maxSendsPerDay:z.number().int().min(1).max(1000),
  issuedAt:z.string().datetime(),expiresAt:z.string().datetime(),approvedBy:identifier,
@@ -32,11 +33,11 @@ const claimKey=(id:string)=>"procurement.verified-outreach.claim.v1:"+hash(id);
 const countKey=(e:string)=>"procurement.verified-outreach.count.v1:"+hash(e);
 const dayKey=(d:string)=>"procurement.verified-outreach.day.v1:"+d;
 const countSchema=z.number().int().min(0).max(1000000);
-export const durableOutreachPermittedEnvironment=()=>process.env.NODE_ENV!=="test"&&process.env.ARGUS_TRANSPORT==="live"&&process.env.ARGUS_AGENT_FIRST_ENABLED==="1"&&process.env.ARGUS_RESPONSES_ENABLED==="1"&&process.env.ARGUS_RESPONSES_OUTREACH_GRANT===undefined&&!process.env.ARGUS_CONTROLLED_MAIL_ROUTE;
+export const durableOutreachPermittedEnvironment=()=>process.env.NODE_ENV!=="test"&&process.env.ARGUS_TRANSPORT==="live"&&nativeIntakeEnabled()&&process.env.ARGUS_RESPONSES_ENABLED==="1"&&process.env.ARGUS_RESPONSES_OUTREACH_GRANT===undefined&&!process.env.ARGUS_CONTROLLED_MAIL_ROUTE;
 export const isDurableOutreachGrant=(id:string)=>id.startsWith("durable:");
 async function read(c:Pick<Tx,"appSetting">,org:string,k:string){return (await c.appSetting.findFirst({where:{organizationId:org,key:k},select:{value:true}}))?.value??null}
-async function activePolicy(c:Tx,org:string,k:string,now=new Date()){
- if(!durableOutreachPermittedEnvironment()||org.startsWith("argus-mailtrial-"))return null;
+async function activePolicy(c:Tx,org:string,k:string,now=new Date(),recording=false){
+ if(!durableOutreachPermittedEnvironment()&&!recording||org.startsWith("argus-mailtrial-"))return null;
  const p=standingOutreachPolicySchema.safeParse(parseJson(await read(c,org,STANDING_OUTREACH_POLICY_KEY),null));
  if(!p.success||!p.data.enabled||!p.data.kinds.some(x=>x===k)||Date.parse(p.data.issuedAt)>+now||Date.parse(p.data.expiresAt)<=+now)return null;
  const f=parseJson<{enabled?:boolean;processor?:string;allowNonbindingRfq?:boolean;allowProcurementText?:boolean;procurementMailbox?:string;agentFirst?:{enabled?:boolean;maxCalls?:number;maxUsd?:number}}>(await read(c,org,"procurement.agent.v1"),{});
@@ -47,6 +48,17 @@ async function activePolicy(c:Tx,org:string,k:string,now=new Date()){
  ]);
  if(!f.enabled||f.processor!=="OPENAI_RESPONSES"||!f.allowNonbindingRfq||f.procurementMailbox?.toLowerCase()!==p.data.mailboxAddress||f.agentFirst?.enabled!==true||!Number.isInteger(f.agentFirst.maxCalls)||!(f.agentFirst.maxCalls!>=1&&f.agentFirst.maxCalls!<=96)||!(typeof f.agentFirst.maxUsd==="number"&&f.agentFirst.maxUsd>0&&f.agentFirst.maxUsd<=1000)||!box||!owner||policy?.commercialWorkflow!=="OWNER_APPROVAL"||!policy.outreachEnabled||policy.pausedAt||policy.sourcingMode!=="LEGACY_ENQUIRY"||(k==="NEGOTIATION"&&(!f.allowProcurementText||!policy.followUpEnabled||!policy.negotiationEnabled)))return null;
  return {policy:p.data,policyVersion:policy.version};
+}
+export function preliminaryRecordingEnvironment(){
+ if(process.env.NODE_ENV!=="test"||process.env.ARGUS_TRANSPORT!=="recording"||!process.env.NODE_OPTIONS?.includes("integration-net-fence"))return false;
+ try{const url=new URL(process.env.DATABASE_URL??"");return url.hostname==="127.0.0.1"&&/test/i.test(url.pathname);}catch{return false;}
+}
+export async function activePreliminaryPolicy(c:Tx,org:string){
+ const p=await activePolicy(c,org,"RFQ_INITIAL",new Date(),preliminaryRecordingEnvironment());
+ return p?.policy.preliminaryOptions===true?p:null;
+}
+export async function preliminaryQuotaAvailable(c:Tx,org:string,enquiryId:string,p:z.infer<typeof standingOutreachPolicySchema>,n:number){
+ return Number.isSafeInteger(n)&&n>0&&await readCount(c,org,countKey(enquiryId))+n<=p.maxSendsPerEnquiry&&await readCount(c,org,dayKey(new Date().toISOString().slice(0,10)))+n<=p.maxSendsPerDay;
 }
 export async function durablePlanningScope(c:Tx,org:string,enquiryId:string,k:string,recipient?:string,sender?:string|null){
  if(k!=="RFQ_INITIAL")return null;
@@ -105,6 +117,7 @@ export async function issueDurableOutreachGrant(c:Tx,a:{organizationId:string;en
   return {lineId,evidenceId:e.id,digest:createHash("sha256").update(e.evidenceJson).digest("hex"),observed:e.createdAt.getTime()};
  }))})));
  if(!recipients.length||recipients.length>p.policy.maxRecipientsPerEnquiry)throw Error("DURABLE_OUTREACH_RECIPIENT_CAP");
+ const preliminary=await(await import("./nativePreliminaryOptions")).existingPreliminaryRecipients(c,org,a.enquiryId);if(new Set([...preliminary.map(x=>x.address),...recipients.map(x=>x.address)]).size>p.policy.maxRecipientsPerEnquiry||recipients.some(r=>r.lineIds.some(l=>new Set([...preliminary.filter(x=>x.lineIds.includes(l)).map(x=>x.supplierId),...recipients.filter(x=>x.lineIds.includes(l)).map(x=>x.supplierId)]).size>3)))throw Error("DURABLE_OUTREACH_RECIPIENT_CAP");
  const g=grantSchema.parse({id:"durable:"+randomUUID(),organizationId:org,enquiryId:a.enquiryId,generation:p.policy.generation,sourceId:a.sourceId,sourceVersion:a.sourceVersion,planDigest:a.planDigest,planPayloadHash:planStamp(a.plan),policyVersion:p.policyVersion,mailboxConnectionId:p.policy.mailboxConnectionId,sender:p.policy.mailboxAddress,kinds:p.policy.kinds,expires:expires.toISOString(),recipients});
  for(const r of g.recipients)if(!await recipientStillCurrent(c,g,r))throw Error("DURABLE_OUTREACH_RECIPIENT_CHANGED");
  const prior=await read(c,org,key(a.enquiryId));
@@ -133,19 +146,23 @@ async function readCount(c:Tx,org:string,k:string){
 }
 async function write(c:Tx,org:string,key:string,value:unknown){const json=JSON.stringify(value);await c.appSetting.upsert({where:{organizationId_key:{organizationId:org,key}},create:{organizationId:org,key,value:json},update:{value:json}})}
 /** Atomic quota reservation before any provider side effect. Never refund or re-use a claim, including unknown outcomes. */
-export async function claimDurableOutreachSend(c:Pick<PrismaClient,"$transaction">,a:{org:string;enquiryId:string;grantId:string;kind:string;recipient:string;sender:string|null;operation:string}):Promise<boolean>{
- if(!isDurableOutreachGrant(a.grantId)||!durableOutreachPermittedEnvironment())return false;
+export async function claimDurableOutreachSend(c:Pick<PrismaClient,"$transaction">,a:{org:string;enquiryId:string;grantId:string;kind:string;recipient:string;sender:string|null;operation:string;subject?:string;body?:string}):Promise<boolean>{
+ const options=await import("./nativePreliminaryOptions"),preliminary=options.isPreliminaryGrantId(a.grantId);
+ if(!preliminary&&!isDurableOutreachGrant(a.grantId)||!durableOutreachPermittedEnvironment()&&!(preliminary&&preliminaryRecordingEnvironment()))return false;
  return c.$transaction(async tx=>{
   const locked=await tx.$queryRaw<Array<{key:string}>>`SELECT "key" FROM "AppSetting" WHERE "organizationId"=${a.org} AND "key"=${STANDING_OUTREACH_POLICY_KEY} FOR UPDATE`;
   if(!locked.length)return false;
-  const checked=await activeGrant(tx,a.org,a.enquiryId,a.kind,a.recipient,a.sender);
+  const checked=preliminary&&a.kind==="CLARIFICATION"?await options.validatePreliminaryDispatch(tx,a):preliminary?null:await activeGrant(tx,a.org,a.enquiryId,a.kind,a.recipient,a.sender);
   if(!checked||checked.grant.id!==a.grantId)return false;
+  if(!preliminary){
+  const normal=checked as NonNullable<Awaited<ReturnType<typeof activeGrant>>>;
   const m=await tx.sourcingMessage.findFirst({where:{id:a.operation,organizationId:a.org,enquiryId:a.enquiryId,kind:a.kind,status:"SENDING",recipient:a.recipient,senderAddress:a.sender,mailboxRole:"PROCUREMENT"},select:{id:true,threadId:true,decisionJson:true}});
   if(!m?.threadId||parseJson<{responsesOutreachGrant?:string}>(m.decisionJson,{}).responsesOutreachGrant!==a.grantId)return false;
-  const r=checked.grant.recipients.find(x=>x.address===a.recipient)!;
+  const r=normal.grant.recipients.find(x=>x.address===a.recipient)!;
   const thread=await tx.supplierThread.findFirst({where:{id:m.threadId,organizationId:a.org,enquiryId:a.enquiryId,supplierId:r.supplierId,supplierEmail:r.address},select:{id:true,firstSentAt:true,providerMessageId:true,lines:{where:{state:{not:"REMOVED"}},select:{enquiryItemId:true}}}});
   if(!thread||thread.lines.length!==r.lineIds.length||thread.lines.some(l=>!r.lineIds.includes(l.enquiryItemId)))return false;
   if(a.kind==="NEGOTIATION"&&(!thread.firstSentAt||!thread.providerMessageId||!await tx.sourcingMessage.findFirst({where:{organizationId:a.org,enquiryId:a.enquiryId,threadId:thread.id,kind:"RFQ_INITIAL",status:"SENT",recipient:a.recipient,providerMessageId:{not:null},outboundMessageId:{not:null}},select:{id:true}})))return false;
+  }
   const today=new Date().toISOString().slice(0,10),ck=countKey(a.enquiryId),dk=dayKey(today),op=claimKey(a.operation);
   if(await read(tx,a.org,op)!==null)return false;
   const [caseCount,dailyCount]=await Promise.all([readCount(tx,a.org,ck),readCount(tx,a.org,dk)]);

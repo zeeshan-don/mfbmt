@@ -1,14 +1,15 @@
-import { exactConfirmationSourceRows } from "./customerOrderConfirmationSource";
+import { retainHistoricalBuyerOriginal } from "../procurement/historicalBuyerOriginal";
+import { isActiveV2Case } from "../procurement/activeCaseOwnership";
+import { RETIRED_PROCUREMENT_REASON } from "../procurement/retiredWorkflow";
 import { recordCustomerOrderConfirmationDraft, type NativeOrderConfirmationProof } from "./customerOrderConfirmation";
 import { db } from "../db";
-import { notifyOwner, writeAudit } from "../audit";
+import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { requireTenantId } from "../tenant";
 import { parseInboundBody } from "../email/inboundBody";
 import type { ExtractedTable } from "../intake/documents-core";
-import { processDocumentPackage } from "../intake/documentPackage";
 import { assertAllowedUpload, saveAttachmentForOrganization, storageReadiness } from "../storage";
-import { extractCustomerPurchaseOrder, type CustomerPurchaseOrder } from "../ai/customerPo";
+import type { CustomerPurchaseOrder } from "../ai/customerPo";
 import {
   previewCustomerAcceptance,
   type AcceptanceDiscrepancy,
@@ -91,8 +92,6 @@ function sameMessageId(a: string | null | undefined, b: string | null | undefine
 // A correlated email is only claimed by acceptance intake when it actually
 // carries a purchase order or acceptance wording. A plain reply must continue
 // through ordinary customer intake.
-const ACCEPTANCE_LANGUAGE =
-  /\b(?:accept(?:ed|ance)?|approv(?:ed|al)|confirm(?:ed|ation)?|proceed|go ahead|place (?:the|an|this) order|purchase order|order confirmation|po(?:\s*(?:number|no\.?|#))?)\b/i;
 
 function sameAddress(a: string | null | undefined, b: string | null | undefined): boolean {
   if (!a || !b) return false;
@@ -300,6 +299,7 @@ export async function recordCustomerAcceptanceReview(input: {
     include: { items: { orderBy: { id: "asc" } } },
   });
   if (!quotation) return { ok: false, error: "Quotation not found." };
+  if (!await isActiveV2Case(db,await requireTenantId(),quotation.enquiryId)) return {ok:false,error:RETIRED_PROCUREMENT_REASON};
   if (!["APPROVED", "SENT"].includes(quotation.status)) {
     return { ok: false, error: "Only an approved or sent quotation can be accepted." };
   }
@@ -476,46 +476,6 @@ export async function recordCustomerAcceptanceReview(input: {
     },
   });
 
-  // Enqueue sourcing so the unattended worker processes the acceptance review
-  // through the normal scheduled path. Best-effort: a duplicate key is ignored.
-  const responsesOwned=!!quotation.enquiryId&&await(await import("../procurement/ownership")).isResponsesOwned(quotation.enquiryId);
-  if (!responsesOwned&&!waitingForCompleteScope && quotation.enquiryId) {
-    const { enqueueJob } = await import("../workflow/jobs");
-    const { JOB_TYPES } = await import("../constants");
-    await enqueueJob({
-      type: JOB_TYPES.SOURCING_ENQUIRY,
-      payload: { enquiryId: quotation.enquiryId },
-      idempotencyKey: `sourcing-acceptance:${reviewId}`,
-      maxAttempts: 3,
-    }).catch(() => undefined);
-  }
-
-  if (waitingForCompleteScope||responsesOwned) {
-    // Keep the original receipt visible in Orders without an owner alert,
-    // line review, outbound clarification or automatic approval.
-  } else if (isPurchaseOrder) {
-    const partial = comparison.warnings.some(entry => entry.code === "MISSING_LINE");
-    const differences = comparison.blocking.length + comparison.warnings.length;
-    await notifyOwner({
-      type: "CUSTOMER_ACCEPTANCE",
-      title: partial ? "Customer PO covers only part of the quotation" : differences > 0 ? "Customer PO differs from the quotation" : "Customer accepted the quotation",
-      body:
-        partial
-          ? `${quotation.quoteNumber}: the customer did not accept every quoted line. This reply did not create an order.`
-          : differences > 0
-            ? `${quotation.quoteNumber}: ${differences} changed or unconfirmed term(s) need your decision. This reply did not create an order.`
-            : `${quotation.quoteNumber}: the customer's document matches the sent quotation. Review and confirm the sales order.`,
-      link: `/orders/acceptance/${reviewId}`,
-    });
-  } else {
-    await notifyOwner({
-      type: "CUSTOMER_ACCEPTANCE",
-      title: "A customer reply needs acceptance review",
-      body: `${quotation.quoteNumber}: the reply matched the quotation but did not contain a readable purchase order.`,
-      link: `/orders/acceptance/${reviewId}`,
-    });
-  }
-
   return {
     ok: true,
     reviewId: reviewId as string,
@@ -528,7 +488,7 @@ export async function recordCustomerAcceptanceReview(input: {
 
 export type IngestAcceptanceResult =
   | { handled: false; reason: string }
-  | { handled: true; reviewId: string; duplicate: boolean; quotationId: string | null; blocking: number; warnings: number };
+  | { handled: true; reviewId: string | null; sourceMessageId?:string; duplicate: boolean; quotationId: string | null; blocking: number; warnings: number };
 
 /**
  * Reads a customer email (and its attachments) and records an acceptance review
@@ -536,7 +496,7 @@ export type IngestAcceptanceResult =
  * customer intake continues unchanged when no strong correlation exists.
  */
 export async function ingestCustomerAcceptanceReply(input: {
-  providerAuthFailed?:boolean;loadOriginalMime?:()=>Promise<Buffer|null>;
+  providerAuthFailed?:boolean;loadOriginalMime?:()=>Promise<Buffer|null>;nativeConnectionId?:string|null;providerNativeReplyId?:string|null;rawPlainBody?:string|null;
   provider: "GMAIL" | "MICROSOFT365" | "ZOHO_MAIL";
   externalMessageId: string;
   providerThreadId?: string | null;
@@ -619,7 +579,14 @@ export async function ingestCustomerAcceptanceReply(input: {
     })),
   );
 
+  const retain=async()=>{
+    const source=await retainHistoricalBuyerOriginal(input);
+    return {handled:true as const,reviewId:null,sourceMessageId:source.messageId,duplicate:source.duplicate,quotationId:source.quotationId,blocking:1,warnings:0};
+  };
   if (correlation.status !== "MATCHED" || !correlation.quotationId) {
+    // Sender-only evidence is not a quote association and must not suppress a
+    // genuinely new Sales enquiry. Strong but ambiguous references are parked.
+    if(correlation.confidence>=0.9)return retain();
     return { handled: false, reason: correlation.reasons[0] ?? "No strong quotation identifier." };
   }
 
@@ -628,14 +595,15 @@ export async function ingestCustomerAcceptanceReply(input: {
     include: { items: { orderBy: { id: "asc" } } },
   });
   if (!quotation) return { handled: false, reason: "Quotation disappeared before review." };
+  // Only the durable, current V2 owner may claim a commercial response.
+  if(!await isActiveV2Case(db,await requireTenantId(),quotation.enquiryId))return retain();
 
   const existing = await db.customerAcceptanceReview.findFirst({
     where: { externalMessageId: input.externalMessageId },
     select: { id: true },
   });
-  const responsesOwned=!!quotation.enquiryId&&await(await import("../procurement/ownership")).isResponsesOwned(quotation.enquiryId);
   if (existing) {
-    if(responsesOwned)await(await import("../procurement/buyerEvent")).captureBuyerEvent(existing.id,quotation.enquiryId,quotation.id,input,input.attachments?.length??0,false);
+    await(await import("../procurement/buyerEvent")).captureBuyerEvent(existing.id,quotation.enquiryId,quotation.id,input,input.attachments?.length??0,false);
     return { handled: true, reviewId: existing.id, duplicate: true, quotationId: quotation.id, blocking: 0, warnings: 0 };
   }
 
@@ -733,123 +701,8 @@ export async function ingestCustomerAcceptanceReply(input: {
     }
   }
 
-  if(responsesOwned){const captured=await(await import("../procurement/buyerEvent")).captureBuyerEvent(review.id,quotation.enquiryId,quotation.id,input,Math.max(stored.length,input.attachments?.length??0),failures.length>0);return {handled:true,reviewId:review.id,quotationId:quotation.id,duplicate:false,blocking:captured?0:1,warnings:0};}
-  let documents: Array<{ filename: string; text: string; pageCount?: number | null; status?: string | null; images?: string[] }> = [];
-  if (stored.length > 0) {
-    try {
-      const packageResult = await processDocumentPackage({
-        key: `customer-acceptance:${review.id}`,
-        attachments: stored.map((attachment) => ({
-          id: attachment.id,
-          filename: attachment.filename,
-          mimeType: attachment.mimeType,
-          storagePath: attachment.storagePath,
-          sha256: attachment.sha256,
-        })),
-      });
-      documents = packageResult.documents.map((entry) => ({
-        filename: entry.filename,
-        text: entry.analysis.text,
-        status: entry.analysis.status,
-        pageCount: entry.analysis.pageCount,
-        images: entry.analysis.images,
-      }));
-      failures.push(
-        ...packageResult.summary.failures.map((failure) => `${failure.filename}: ${failure.reason}`),
-        ...packageResult.summary.unsupported.map((failure) => `${failure.filename}: ${failure.reason}`),
-      );
-    } catch (error) {
-      failures.push(error instanceof Error ? error.message.slice(0, 200) : "Document processing failed.");
-    }
-  }
-
-  const extraction = await extractCustomerPurchaseOrder({
-    subject: input.subject,
-    body,
-    bodyTables,
-    fromName: input.fromName,
-    fromAddress: from,
-    documents,
-    quotationNumber: quotation.quoteNumber,
-    quotationCurrency: quotation.currency,
-    quotationItems: quotation.items.map((item, index) => ({
-      ref: `QT-ITEM-${index + 1}`,
-      description: item.description,
-      specs: item.specs,
-      quantity: item.quantity,
-      unit: item.unit,
-      unitPrice: item.unitPrice,
-    })),
-  });
-
-  const isPurchaseOrder = extraction.status === "OK" && extraction.data.is_purchase_order === true;
-  if (!isPurchaseOrder && !ACCEPTANCE_LANGUAGE.test(`${input.subject ?? ""}\n${body}`)) {
-    // Do not claim a plain reply. Remove the placeholder review and let normal
-    // customer intake process the message.
-    await db.attachment.deleteMany({ where: { acceptanceReviewId: review.id } }).catch(() => ({ count: 0 }));
-    await db.customerAcceptanceReview.deleteMany({ where: { id: review.id } }).catch(() => ({ count: 0 }));
-    return { handled: false, reason: "The reply neither contained a purchase order nor acceptance wording." };
-  }
-
-  const native = input.providerReceivedAt;
-  const current = native ? await parseInboundBody({ plain: input.body, html: input.bodyHtml, authoredReplyOnly: true }) : null;
-  const mailboxAddress = input.mailboxAddress?.trim().toLowerCase();
-  const exactParent = Boolean(input.inReplyTo && quotation.providerMessageId &&
-    input.inReplyTo.trim().toLowerCase() === quotation.providerMessageId.trim().toLowerCase());
-  const exactThread = Boolean(input.providerThreadId && quotation.providerThreadId && input.providerThreadId === quotation.providerThreadId);
-  const authoredBuyerScopeReceipt: NativeOrderConfirmationProof | undefined =
-    input.sourcePacketComplete === true && failures.length === 0 && input.mailboxRole === "SALES" && mailboxAddress &&
-    (input.provider === "GMAIL" || input.provider === "MICROSOFT365") && input.externalMessageId && native &&
-    Number.isFinite(native.getTime()) && native.getTime() === input.receivedAt?.getTime() && quotation.sentAt &&
-    native > quotation.sentAt && native.getTime() <= Date.now() && quotation.providerMessageId &&
-    (exactParent || exactThread) && quotation.sentTo?.trim().toLowerCase() === from &&
-    current?.text === body && JSON.stringify(current.tables) === JSON.stringify(bodyTables) &&
-    extraction.status === "OK" && extraction.data.is_purchase_order && extraction.data.po_number &&
-    extraction.data.currency?.trim().toUpperCase() === quotation.currency &&
-    stored.length === 0 &&
-    exactConfirmationSourceRows(body,bodyTables,extraction.data.lines,quotation.currency) && extraction.data.lines.every(line =>
-      line.quantity != null && line.quantity > 0 && line.unit && line.unit_price != null && line.unit_price > 0 &&
-      line.evidence.some(e => e.quote && [body, ...documents.map(d=>d.text)].some(source => source.includes(e.quote!))))
-    ? { version:1, provider:input.provider, providerReceivedAt:native.toISOString(), externalMessageId:input.externalMessageId,
-        quotationId:quotation.id, quotationVersion:quotation.version, quotationProviderMessageId:quotation.providerMessageId,
-        buyer:from, mailboxAddress }
-    : undefined;
-
-  const confirmationReceipt=authoredBuyerScopeReceipt && extraction.status==="OK" && extraction.data.lines.length===quotation.items.length
-    ? authoredBuyerScopeReceipt : undefined;
-  const recorded = await recordCustomerAcceptanceReview({
-    quotationId: quotation.id,
-    extraction,
-    externalMessageId: input.externalMessageId,
-    provider: input.provider,
-    fromAddress: from,
-    subject: input.subject,
-    bodySummary: body,
-    bodyTables,
-    attachments: stored,
-    evidence: {
-      providerThreadId: input.providerThreadId ?? null,
-      internetMessageId: input.internetMessageId ?? null,
-      correlation: { method: correlation.method, confidence: correlation.confidence },
-      attachmentFailures: failures,
-    },
-    receivedAt: input.receivedAt,
-    reviewId: review.id,
-    confirmationReceipt,
-    authoredBuyerScopeReceipt,
-  });
-
-  if (!recorded.ok) {
-    return { handled: false, reason: recorded.error };
-  }
-  return {
-    handled: true,
-    reviewId: recorded.reviewId,
-    duplicate: recorded.duplicate,
-    quotationId: quotation.id,
-    blocking: recorded.blocking,
-    warnings: recorded.warnings,
-  };
+  const captured=await(await import("../procurement/buyerEvent")).captureBuyerEvent(review.id,quotation.enquiryId,quotation.id,input,Math.max(stored.length,input.attachments?.length??0),failures.length>0);
+  return {handled:true,reviewId:review.id,quotationId:quotation.id,duplicate:false,blocking:captured?0:1,warnings:0};
 }
 
 /** Pending reviews with the comparison summary needed by the owner screen. */

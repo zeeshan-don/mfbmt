@@ -8,14 +8,17 @@ import {sourceWorklist} from "./responsesDemand";
 import {parsePlaintextDemandTable} from "./responsesPlaintextTable";
 import {procurementToolSpec,intakeToolSpecs,stockCostTool,stockDraftTool,supplierTools,publicLeadTool,type AgentWireConfig} from "./responsesWire";
 import type {CaseFrame,Pick,Reply,Receipt,Scope,ToolSpec} from "./casePlanner";
-import type {CaseStep} from "./caseStep";
+import {enrollNativeCaseStep,type CaseStep} from "./caseStep";
 import {parseJson} from "../json";
 import {caseOriginalGrantKey,caseOriginalEvidenceTool,inspectCaseOriginal} from "./caseOriginalEvidence";
-import {caseDispositionTool,recordCaseDisposition} from "./caseTriage";
+import {caseDispositionTool,recordCaseDisposition,caseTriageKey} from "./caseTriage";
 import {db} from "../db";
+import {readVerifiedPausedSalesConsent} from "./existingTenantIntakePolicy";
+import {parseEmailAddress} from "../intake/identity";
 import {requireTenantId} from "../tenant";
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
 import {caseInspectShortlistTool,caseChooseShortlistTool,inspectCaseShortlist,selectCaseShortlist,projectCaseShortlist} from "./caseShortlist";
+import {preliminaryWorkSummary} from "./preliminarySupplierResearch";
 import {caseRfqPlanDigest} from "./responsesSourcing";
 import {buildPlanPayload} from "../unattended/planning";
 import {loadFence} from "./replyTurnFence";
@@ -24,22 +27,33 @@ type Tx=Prisma.TransactionClient;
 export type CaseJob={enquiryId:string;jobId:string;workerId:string;attempt:number};
 export type FileObservation={id:string;sha:string;grant:string;code:string};
 export type Recent={file?:FileObservation;targetLines?:string[];event:string;version:string;action:string;code:string;ok:boolean;refs:string[]};
-export type Memory={files?:FileObservation[];pending?:import("./caseRecovery").Pending;restore?:import("./caseRecovery").Pending;revision:number;version:string;calls:number;charge:number;last:string;history:Recent[];claim?:string;held?:boolean;resultKey?:string;eventFingerprint?:string;lastWake?:string;lastProof?:string;reads?:Record<string,string>;lastGovernorVersion?:string};
+export type Memory={modelRateLimit?:{failures:number;jobId?:string;proof?:string;notBefore?:number;expiresAt?:number;exhausted?:boolean};files?:FileObservation[];pending?:import("./caseRecovery").Pending;restore?:import("./caseRecovery").Pending;revision:number;version:string;calls:number;charge:number;last:string;history:Recent[];claim?:string;held?:boolean;resultKey?:string;eventFingerprint?:string;lastWake?:string;lastProof?:string;reads?:Record<string,string>;lastGovernorVersion?:string};
 export const hash=(v:string)=>createHash("sha256").update(v).digest("hex");
 const warehouseTimer:ToolSpec={type:"function",name:"schedule_warehouse_recheck",description:"Schedule one delayed, source-bound warehouse recheck for lines with unknown stock. A warehouse timer does not authorize sourcing or sending.",strict:true,parameters:{type:"object",properties:{},required:[],additionalProperties:false}};
 type Stored={calls?:number;nextAt?:string;boundMedia?:Record<string,string>;unknownStockCount?:number;probe?:unknown;probeRounds?:number;sourceVersion?:string;read?:boolean;demand?:boolean;stock?:boolean;pricedStock?:string;researched?:boolean;ranked?:string;rfq?:boolean;boundStockDraft?:string;uncheckedRows?:number;remainingInputs?:number};
 import {restrictToRevisedRead,type NewRevisionRead} from "./caseCommercialRevision";
 import {protectBoundQuote} from "./caseIssuedQuote";
-import {caseWaitProofs,parkForPendingOwnerDecision} from "./caseWait";
-export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory):Promise<CaseFrame|null>{
+import {caseWaitProofs,parkForPendingOwnerDecision,parkForVerifiedCounterRevision} from "./caseWait";
+export const pausedIntakeActions=new Set(["read_request","inspect_original_attachment","record_case_disposition","save_extracted_demand"]);
+type PausedScope={consentDigest:string;pausedAt:string;sourceId:string;sourceVersion:string};
+export async function pausedSalesScope(tx:Tx,org:string,j:CaseJob):Promise<PausedScope|null>{
+ const permit=await readVerifiedPausedSalesConsent(tx,org);if(!permit)return null;
+ const src=await caseRequestSource(tx,org,j);
+ if(!src.data||!src.data.triage||!await tx.appSetting.findFirst({where:{organizationId:org,key:caseTriageKey(j.enquiryId)},select:{key:true}}))return null;
+ const msg=await tx.message.findFirst({where:{organizationId:org,id:src.data.sourceId,enquiryId:j.enquiryId,channel:"EMAIL",direction:"INBOUND",bodyRetained:true,skipReason:null},select:{rawMeta:true}});
+ const origin=parseJson<{nativeSalesOrigin?:{connectionId:string;provider:string;address:string}}>(msg?.rawMeta??null,{}).nativeSalesOrigin;
+ if(!origin||parseEmailAddress(origin.address)!==parseEmailAddress(permit.mailbox)||!["GMAIL","MICROSOFT365"].includes(origin.provider)||!await tx.mailboxConnection.findFirst({where:{organizationId:org,id:origin.connectionId,role:"SALES",status:"CONNECTED",provider:origin.provider,address:{equals:permit.mailbox,mode:"insensitive"}},select:{id:true}}))return null;
+ return {consentDigest:permit.consentDigest,pausedAt:permit.pausedAt,sourceId:src.data.sourceId,sourceVersion:src.version};
+}
+export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused?:PausedScope):Promise<CaseFrame|null>{
  const tenant=scope.tenant, enq=scope.enquiry, src=await caseRequestSource(tx,tenant,j);
- if(!src.data||src.version!==m.version)return null;
+ if(!src.data||src.version!==m.version||paused&&(paused.sourceId!==src.data.sourceId||paused.sourceVersion!==src.version))return null;
  const row=await tx.appSetting.findFirst({where:{organizationId:tenant,key:"procurement.agent.run.v1:"+enq}});
  const s=parseJson<Stored|null>(row?.value??null,null);if(!s||s.sourceVersion!==src.version)return null;
  // A pre-upgrade table case can carry an obsolete completed cursor. Recheck the current
  // body once per frame before allowing any inventory/commercial/outbound action. Preserve
  // attachment obligations; this read never repairs or rewrites earlier rows.
- const tableScope=parsePlaintextDemandTable(src.data.body,{hasQuotedHistory:src.data.hasQuotedHistory});
+ const tableScope=parsePlaintextDemandTable(src.data.body,{hasQuotedHistory:src.data.hasQuotedHistory,nativeBodyTableVerified:src.data.nativeBodyTableVerified});
  let tableIncomplete=false;
  if(tableScope.scope!=="none"&&(!src.data.triage||src.data.triage==="DEMAND")&&(s.read||s.demand||s.stock||s.remainingInputs!==undefined)){
   const current=await sourceWorklist(tx,tenant,enq,src.data,null);
@@ -52,30 +66,79 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory):Promi
  const f:CaseFrame={revision:m.revision,events:[],operations:[],facts:{recent:m.history.slice(-18),waitCorrectionPending:m.last==="UNSUPPORTED_WAIT",remainingSourceRows:s.remainingInputs??null,uncheckedStock:s.uncheckedRows??null}};
  const add=(id:string,version:string,lane:"request"|"supplier"|"buyer",tools:Record<string,unknown>[])=>{
   f.events.push({id,version,lane});for(const spec of tools){const n=String(spec.name);
-   f.operations.push({eventId:id,spec:spec as ToolSpec,effect:n==="prepare_and_queue_rfq"||n==="plan_and_queue_negotiation"?"outbound":/^(read_|get_|inspect_)/.test(n)?"read":"write"});}
+   f.operations.push({eventId:id,spec:spec as ToolSpec,effect:n==="prepare_and_queue_rfq"||n==="prepare_and_queue_preliminary_options"||n==="plan_and_queue_negotiation"?"outbound":/^(read_|get_|inspect_)/.test(n)?"read":"write"});}
  };
  const intakePhase=parseJson<{phase?:string}>(row?.value??null,{}).phase;
- const pendingMedia=src.data.triage==="DEMAND"?src.data.attachments.filter(a=>s.boundMedia?.[a.id]!==a.sha256&&!m.history.some(r=>r.event===src.data!.sourceId&&r.version===src.version&&r.action==="inspect_original_attachment"&&r.ok&&r.code==="ORIGINAL_VERIFIED_DECORATION"&&r.refs[0]===src.data!.sourceId&&r.refs[1]===a.id&&r.refs[2]===a.sha256)).map(a=>a.id):[];
- const ready=!tableIncomplete&&!s.uncheckedRows&&!s.remainingInputs&&!pendingMedia.length;
- const canTime=!!s.unknownStockCount&&ready&&!s.probe&&(s.probeRounds??0)<2&&!s.boundStockDraft;
  const originalGrant=src.data.attachments.length?(await tx.appSetting.findFirst({where:{organizationId:tenant,key:caseOriginalGrantKey(src.data.sourceId)},select:{value:true}}))?.value:null;
  const grantSig=hash(originalGrant??"NONE");
+ const pendingMedia=src.data.triage==="DEMAND"?src.data.attachments.filter(a=>s.boundMedia?.[a.id]!==a.sha256&&!m.history.some(r=>r.event===src.data!.sourceId&&r.version===src.version&&r.action==="inspect_original_attachment"&&r.ok&&["ORIGINAL_VERIFIED_DECORATION","ORIGINAL_VERIFIED_REFERENCE"].includes(r.code??"")&&(r.code!=="ORIGINAL_VERIFIED_REFERENCE"||m.files?.some(f=>f.id===a.id&&f.sha===a.sha256&&f.grant===grantSig&&f.code===r.code))&&r.refs[0]===src.data!.sourceId&&r.refs[1]===a.id&&r.refs[2]===a.sha256)).map(a=>a.id):[];
+ const ready=!tableIncomplete&&!s.uncheckedRows&&!s.remainingInputs&&!pendingMedia.length;
+ const canTime=!!s.unknownStockCount&&ready&&!s.probe&&(s.probeRounds??0)<2&&!s.boundStockDraft;
  const files=src.data.attachments.map(a=>{const r=m.files?.find(x=>x.id===a.id&&x.sha===a.sha256&&x.grant===grantSig);return {id:a.id,sha256:a.sha256,code:r?.code??"UNINSPECTED"}});
  const retryableFiles=files.filter(a=>!["ORIGINAL_NO_SAFE_VIEW","ORIGINAL_FORMAT_MISMATCH","ORIGINAL_INTEGRITY_MISMATCH","ORIGINAL_FORMAT_NOT_SUPPORTED","ORIGINAL_SIZE_OUTSIDE_LIMIT"].includes(a.code));
  const scopedInspect={...caseOriginalEvidenceTool,parameters:{...caseOriginalEvidenceTool.parameters,properties:{attachmentId:{type:"string",enum:retryableFiles.map(f=>f.id)},sha256:{type:"string",enum:retryableFiles.map(f=>f.sha256)}}}};
  const inspect=retryableFiles.length>0&&(!!originalGrant||src.data.attachments.some(a=>a.mediaType==="image/png"&&a.bytes<=256))&&s.read&&src.data.attachments.length>0&&(src.data.allowImageProcessing||src.data.allowDocumentProcessing)?[scopedInspect]:[];
  const triage=src.data.triage;
+ // For one already-inspected, version-bound buyer workbook, select physical cells instead
+ // of copying identifiers, normalised descriptions and units back through the model.
+ // This is the same demand-write capability: there is no new authority, mail or commitment.
+ const att=src.data.attachments[0];
+ const cellSelection=triage==="DEMAND"&&!src.data.body.trim()&&!src.data.hasQuotedHistory&&src.data.allowDocumentProcessing&&src.data.attachments.length===1&&att.mediaType==="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"&&files[0]?.code==="ORIGINAL_CELL_EVIDENCE"&&!!originalGrant;
+ const save=cellSelection?{...intakeToolSpecs[0],description:"Select the purchase-demand rows from the inspected workbook by their physical worksheet row numbers (the row property). Select up to 20 rows in one call; do not select headers. The service binds their complete exact original descriptions, quantities and stated units. A missing order unit stays unknown. Do not transcribe cell contents, choose unrelated rows, or make a commercial commitment.",parameters:{type:"object",additionalProperties:false,required:["sourceId","worksheetRows"],properties:{sourceId:{type:"string",enum:[att.id]},worksheetRows:{type:"array",items:{type:"integer"}}}}}:triage==="DEMAND"&&tableScope.scope==="recognized"&&!src.data.attachments.length?{...intakeToolSpecs[0],description:"Select up to 20 requested rows of the verified current authored body table by their physical sourceLine numbers. The service binds every exact product, original quantity, written unit and associated technical note. Do not select a header, another message, or unrelated text.",parameters:{type:"object",additionalProperties:false,required:["sourceId","bodyRows"],properties:{sourceId:{type:"string",enum:[src.data.sourceId]},bodyRows:{type:"array",items:{type:"integer"}}}}}:intakeToolSpecs[0];
  const nativeLimit=process.env.ARGUS_RESPONSES_MAX_CALLS;const requestCap=nativeLimit&&/^\d+$/.test(nativeLimit)?Math.max(1,Math.min(96,Number(nativeLimit))):24;const available=(s.calls??0)<requestCap&&(!s.nextAt||Date.parse(s.nextAt)<=Date.now());
  if(triage&&triage!=="DEMAND"){
   if(triage==="PENDING"&&available&&intakePhase!=="EXCEPTION")add(src.data.sourceId,src.version,"request",[...procurementToolSpec,...inspect,...(s.read?[caseDispositionTool]:[])]);
- }else if(available&&intakePhase!=="EXCEPTION")add(src.data.sourceId,src.version,"request",!tableIncomplete&&["WAITING_SUPPLIER","AWAITING_QUOTATION_APPROVAL"].includes(intakePhase??"")?[...procurementToolSpec]:[...procurementToolSpec,...inspect,...(s.read?[intakeToolSpecs[0]]:[]),...(s.demand&&!tableIncomplete?[intakeToolSpecs[1]]:[]),
+ }else if(available&&intakePhase!=="EXCEPTION")add(src.data.sourceId,src.version,"request",!tableIncomplete&&["WAITING_SUPPLIER","AWAITING_QUOTATION_APPROVAL"].includes(intakePhase??"")?[...procurementToolSpec]:[...procurementToolSpec,...inspect,...(s.read?[save]:[]),...(s.demand&&!tableIncomplete?[intakeToolSpecs[1]]:[]),
   ...(canTime?[warehouseTimer]:[]),...(s.stock&&ready&&src.data.allowCommercialData?[stockCostTool]:[]),...(s.pricedStock&&ready&&src.data.stockDraftEnabled&&!s.boundStockDraft?[stockDraftTool]:[]),
-  ...(src.data.allowPublicResearch&&s.stock?[publicLeadTool]:[]),...(src.data.allowNonbindingRfq&&s.stock&&!s.rfq?[supplierTools[0]]:[]),
+  ...(src.data.allowPublicResearch&&s.stock?[publicLeadTool]:[]),...((src.data.allowNonbindingRfq||src.data.allowPublicResearch)&&s.stock&&!s.rfq?[supplierTools[0]]:[]),
   ...(src.data.allowNonbindingRfq&&s.researched&&!s.rfq?[caseInspectShortlistTool,caseChooseShortlistTool]:[]),...(src.data.allowNonbindingRfq&&s.ranked&&ready&&!s.rfq?[supplierTools[2]]:[])]);
- const rows=!tableIncomplete&&(!triage||triage==="DEMAND")&&s.demand?await tx.enquiryItem.findMany({where:{organizationId:tenant,enquiryId:enq,retiredAt:null,sourceKey:{startsWith:"responses:"+src.data.sourceId+":"}},select:{id:true,lineNo:true,matchedStockJson:true},orderBy:{lineNo:"asc"},take:81}):[];
+ // With two substantive originals, no inventory or commercial work is
+ // offered until both are independently bound (or a sibling is a verified
+ // exclusion). A readable first page alone is not an accepted complete demand.
+ const pairPending=src.data.attachments.length===2&&src.data.attachments.every(a=>["image/png","image/jpeg"].includes(a.mediaType))&&pendingMedia.length>0;
+ if(pairPending)f.operations=f.operations.filter(o=>o.eventId===src.data!.sourceId&&pausedIntakeActions.has(o.spec.name));
+ if(paused){
+  // Isolated source-only frame.  In particular, do not even query supplier/reply,
+  // stock quantity, pricing, approval, outreach or scheduled warehouse facts.
+  f.operations=f.operations.filter(o=>o.eventId===paused.sourceId&&pausedIntakeActions.has(o.spec.name));
+  f.events=f.events.filter(e=>e.id===paused.sourceId&&e.lane==="request");
+  const complete=triage==="DEMAND"&&!!s.demand&&s.remainingInputs===0&&!tableIncomplete&&!pendingMedia.length;
+  f.facts={pausedIntake:true,pausedIntakeComplete:complete,triage,remainingSourceRows:s.remainingInputs??null,
+   originalInspections:files,originalGrant:grantSig,unresolvedOriginals:pendingMedia,
+   recent:m.history.filter(h=>h.event===paused.sourceId&&h.version===paused.sourceVersion&&pausedIntakeActions.has(h.action)).slice(-18)};
+  if(complete)f.operations=[];
+  f.waits=[];
+  f.authorizationStamp=hash(JSON.stringify([paused.consentDigest,paused.pausedAt,paused.sourceId,paused.sourceVersion,grantSig,src.data.allowDocumentProcessing,src.data.allowImageProcessing,f.events]));
+  return f;
+ }
+ const rows=!tableIncomplete&&(!triage||triage==="DEMAND")&&s.demand?await tx.enquiryItem.findMany({where:{organizationId:tenant,enquiryId:enq,retiredAt:null,sourceKey:{startsWith:"responses:"+src.data.sourceId+":"}},select:{id:true,lineNo:true,description:true,unit:true,extractedJson:true,matchedStockJson:true},orderBy:{lineNo:"asc"},take:81}):[];
  const stockRows=rows.slice(0,80).map(r=>{const v=parseJson<{sourceVersion?:string;coverage?:{status?:string;fromStock?:number;toSource?:number;checkedAt?:string}}>(r.matchedStockJson,{});return {lineId:r.id,lineNo:r.lineNo,...(v.sourceVersion===src.version&&v.coverage?{status:v.coverage.status,fromStock:v.coverage.fromStock,toSource:v.coverage.toSource,checkedAt:v.coverage.checkedAt}:{status:"UNCHECKED"})}});
+ if(src.data.repairResearchOnly){
+  const exact=triage==="DEMAND"&&s.read&&s.demand&&s.remainingInputs===0&&!pendingMedia.length&&rows.length>0&&rows.length<=40&&rows.length===stockRows.length;
+  const unchecked=stockRows.filter(r=>r.status==="UNCHECKED").map(r=>r.lineId);
+  const history=m.history.filter(h=>h.event===src.data!.sourceId&&h.version===src.version&&["get_inventory_coverage","research_supplier_candidates"].includes(h.action));
+  const researches=history.filter(h=>h.ok&&h.action==="research_supplier_candidates"&&h.code==="PRELIMINARY_RESEARCH_ONLY");
+  const receipts=await tx.sourcingEvent.findMany({where:{organizationId:tenant,enquiryId:enq,type:"PRELIMINARY_CLARIFICATION_DRAFT",id:{in:researches.flatMap(h=>h.refs)}}});
+  const retained=receipts.map(r=>parseJson<{sourceId?:string;sourceVersion?:string;lineIds?:string[];unmatchedLineIds?:string[];sendAllowed?:boolean;commercialUse?:boolean;kind?:string}>(r.payloadJson,{})).filter(r=>r.sourceId===src.data!.sourceId&&r.sourceVersion===src.version&&r.kind==="UNSENT_CATALOGUE_CLARIFICATION"&&r.sendAllowed===false&&r.commercialUse===false);
+  const seen=new Set(retained.flatMap(r=>r.lineIds??[])),unmatched=[...new Set(retained.flatMap(r=>r.unmatchedLineIds??[]))];
+  const failed=history.some(h=>!h.ok)||researches.some(h=>(h.targetLines??[]).some(id=>!seen.has(id)));
+  const pending=stockRows.filter(r=>["UNKNOWN","CONFIRMED_SHORT","CONFIRMED_PARTIAL"].includes(r.status??"")&&!seen.has(r.lineId)).map(r=>r.lineId);
+  const lineIds=(unchecked.length?unchecked:pending).slice(0,20);
+  f.operations=[];f.events=[];f.waits=[];
+  if(exact&&!failed&&lineIds.length)add(src.data.sourceId,src.version,"request",[unchecked.length?intakeToolSpecs[1]:supplierTools[0]]);
+  f.facts={triage,repairResearchOnly:true,repairResearchComplete:exact&&!failed&&!lineIds.length&&!unmatched.length,repairResearchUnmatched:unmatched,repairResearchFailed:failed,repairPromotionLineIds:lineIds,stockRows,unresolvedOriginals:pendingMedia};
+  f.authorizationStamp=hash(JSON.stringify([src.data.repairResearchOnly,src.version,lineIds,stockRows,exact,failed,unmatched]));
+  return f;
+ }
  f.facts={...f.facts,triage:triage??"PRIOR_NATIVE_REQUEST",stockRows,originalInspections:files,originalGrant:grantSig,unresolvedOriginals:pendingMedia,additionalRows:rows.length>80,warehouseRecheckPending:!!s.probe};
- const sources=tableIncomplete||triage&&triage!=="DEMAND"?[]:await tx.sourcingMessage.findMany({where:{organizationId:tenant,enquiryId:enq,kind:{in:["PROCUREMENT_AGENT_REPLY","PROCUREMENT_AGENT_BUYER"]},status:"RECEIVED"},select:{id:true,kind:true},orderBy:[{receivedAt:"desc"},{id:"asc"}],take:33});
+ if(ready&&s.stock&&rows.length>0&&rows.length<=80&&att&&src.data.attachments.length===1&&files[0]?.code==="ORIGINAL_CELL_EVIDENCE"&&s.boundMedia?.[att.id]===att.sha256&&(src.data.allowNonbindingRfq||src.data.allowPublicResearch)&&stockRows.every(r=>typeof r.status==="string"&&r.status!=="UNCHECKED")){
+  const exact=rows.every(r=>{const x=parseJson<{sourceVersion?:string;office?:{attachmentId?:string;sha256?:string}}|null>(r.extractedJson,null);return x?.sourceVersion===src.version&&x.office?.attachmentId===att.id&&x.office.sha256===att.sha256;});
+  if(exact)f.facts.currentWorkbookProgress=preliminaryWorkSummary(rows.map((r,i)=>({id:r.id,description:r.description,unit:r.unit,status:stockRows[i].status??"UNCHECKED"})),m.history,src.data.sourceId,src.version,!!s.probe);
+ }
+ if(ready&&s.stock&&available&&triage==="DEMAND"&&!pairPending&&!src.data.readOnlyHeldReplay&&src.data.allowNonbindingRfq&&intakePhase!=="EXCEPTION"&&!s.boundStockDraft){
+  const options=await(await import("./nativePreliminaryOptions")).inspectPreliminaryOptions(tx,tenant,enq);if(options){f.facts.preliminaryOptions=options;f.operations.push({eventId:src.data.sourceId,effect:"outbound",spec:{type:"function",name:"prepare_and_queue_preliminary_options",description:"Choose one or more verified supplier groups from this current preliminary catalogue snapshot. Sends one grouped nonbinding request for options and missing information per chosen supplier under explicit owner permission; never assumes shortage, orders, price or unit. Use group IDs only.",strict:true,parameters:{type:"object",properties:{snapshot:{type:"string",enum:[options.snapshot]},groupIds:{type:"array",items:{type:"string",enum:options.groups.map(g=>g.groupId)}}},required:["snapshot","groupIds"],additionalProperties:false}}});}
+ }
+ const sources=pairPending||src.data.readOnlyHeldReplay||tableIncomplete||triage&&triage!=="DEMAND"?[]:await tx.sourcingMessage.findMany({where:{organizationId:tenant,enquiryId:enq,kind:{in:["PROCUREMENT_AGENT_REPLY","PROCUREMENT_AGENT_BUYER"]},status:"RECEIVED"},select:{id:true,kind:true},orderBy:[{receivedAt:"desc"},{id:"asc"}],take:33});
  if(sources.length>32)throw Error("CASE_EVENT_CAPACITY_REACHED"); // don't silently discard unvisited evidence
  const buyerReads:{id:string;quote:string;version:string;exact:boolean}[]=[];const revisions:NewRevisionRead[]=[]; for(const x of sources){
   const ej={...j,eventId:x.id};
@@ -117,13 +180,19 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory):Promi
  f.authorizationStamp=hash(JSON.stringify([originalGrant&&hash(originalGrant),src.data.allowCommercialData,src.data.allowImageProcessing,src.data.allowDocumentProcessing,src.data.allowNonbindingRfq,src.data.allowPublicResearch,f.events]));
  // Consent and retained sources are unchanged when a recovery turn temporarily narrows only the action menu.
  await restrictToRevisedRead(tx,scope,j,m,f,revisions);
- await protectBoundQuote(tx,scope,j,m,f,buyerReads);parkForPendingOwnerDecision(f,await tx.approval.count({where:{organizationId:tenant,enquiryId:enq,type:"SUPPLIER_PO",status:"PENDING",invalidatedAt:null,contentHash:{not:null},boundRecipient:{not:null}}}));return f;
+ await protectBoundQuote(tx,scope,j,m,f,buyerReads);if(!await parkForVerifiedCounterRevision(tx,tenant,enq,src.version,f,m.history.at(-1)))parkForPendingOwnerDecision(f,await tx.approval.count({where:{organizationId:tenant,enquiryId:enq,type:"SUPPLIER_PO",status:"PENDING",invalidatedAt:null,contentHash:{not:null},boundRecipient:{not:null}}}));return f;
 }
-export async function executeNativeCaseAction(j:CaseJob,p:Pick,cfg:AgentWireConfig,reply:Reply,readProven:boolean):Promise<Receipt>{
+export async function executeNativeCaseAction(j:CaseJob,p:Pick,cfg:AgentWireConfig,reply:Reply,readProven:boolean,authorize?:(tx:Tx)=>Promise<void>,pausedReading=false):Promise<Receipt>{
+ if(pausedReading&&(p.event.lane!=="request"||!pausedIntakeActions.has(p.operation.spec.name)))throw Error("PAUSED_INTAKE_ACTION_NOT_ALLOWED");
  if(reply.issue||reply.calls.length!==1||reply.calls[0].call_id!==p.call.call_id||reply.calls[0].name!==p.call.name)throw Error("CASE_DECISION_MISMATCH");
- if(p.event.lane==="request"&&["inspect_original_attachment","record_case_disposition","schedule_warehouse_recheck","inspect_supplier_shortlist","choose_supplier_shortlist"].includes(p.operation.spec.name)){
+ if(p.event.lane==="request"&&["inspect_original_attachment","record_case_disposition","schedule_warehouse_recheck","inspect_supplier_shortlist","choose_supplier_shortlist","prepare_and_queue_preliminary_options"].includes(p.operation.spec.name)){
   const org=await requireTenantId();
-  const checked=async(tx:Tx)=>{await lockCommercialEnquiry(tx,j.enquiryId);const lease=await tx.backgroundJob.count({where:{organizationId:org,id:j.jobId,lockedBy:j.workerId,attempts:j.attempt,status:"PROCESSING",leaseExpiresAt:{gt:new Date()}}});if(lease!==1)throw Error("CASE_JOB_LEASE_LOST");const original=await caseRequestSource(tx,org,j);if(!original.data||original.data.sourceId!==p.event.id||original.version!==p.event.version)throw Error("CASE_SOURCE_CHANGED");return original.data;};
+  const checked=async(tx:Tx)=>{await lockCommercialEnquiry(tx,j.enquiryId);const lease=await tx.backgroundJob.count({where:{organizationId:org,id:j.jobId,lockedBy:j.workerId,attempts:j.attempt,status:"PROCESSING",leaseExpiresAt:{gt:new Date()}}});if(lease!==1)throw Error("CASE_JOB_LEASE_LOST");if(authorize)await authorize(tx);const original=await caseRequestSource(tx,org,j);if(!original.data||original.data.sourceId!==p.event.id||original.version!==p.event.version)throw Error("CASE_SOURCE_CHANGED");return original.data;};
+  if(p.operation.spec.name==="prepare_and_queue_preliminary_options"){
+   const x=await db.$transaction(async tx=>{const src=await checked(tx);return (await import("./nativePreliminaryOptions")).queuePreliminaryOptions(tx,org,j,src.sourceVersion,p.args)},{timeout:45000});
+   const dispatch=x.ok?await(await import("../unattended/planning")).dispatchPendingForEnquiry(j.enquiryId,{exactPreliminaryMessageIds:x.recordIds}):null;
+   return {ref:p.intent,outcome:{ok:x.ok,code:x.code,output:JSON.stringify({...x,dispatch}),refs:x.recordIds}};
+  }
   if(p.operation.spec.name==="inspect_supplier_shortlist"||p.operation.spec.name==="choose_supplier_shortlist"){
    const x=await db.$transaction(async tx=>{const src=await checked(tx);
     if(p.operation.spec.name==="inspect_supplier_shortlist")return inspectCaseShortlist(tx,org,j.enquiryId,src.sourceVersion);
@@ -142,12 +211,14 @@ export async function executeNativeCaseAction(j:CaseJob,p:Pick,cfg:AgentWireConf
   catch(e){const err=e instanceof Error?e.message:"";if(!/^TRIAGE_(ORIGINAL_INSPECTION_REQUIRED|EVIDENCE_NOT_CURRENT|DISPOSITION_ALREADY_RECORDED)$/.test(err))throw e;return {ref:p.intent,outcome:{ok:false,code:err,output:JSON.stringify({ok:false,code:err}),refs:[]}}}
  }
  let output:unknown,used=false;
- const step:CaseStep={config:cfg,args:p.args,expectedVersion:p.event.version,readProven,tool:p.operation.spec.name,
+ const candidateStep:CaseStep={config:cfg,args:p.args,expectedVersion:p.event.version,readProven,tool:p.operation.spec.name,...(authorize?{authorize}:{}),pausedReading,
   consume:(offered)=>{if(used||!offered.some(x=>x.name===p.operation.spec.name))throw Error("CASE_NATIVE_PRECONDITION");used=true;
    const call={type:"function_call" as const,id:p.call.id,call_id:p.call.call_id,name:p.operation.spec.name,arguments:JSON.stringify(p.args)};
    return {id:reply.id,...(reply.returnedModel?{returnedModel:reply.returnedModel}:{}),usage:null,calls:[call],items:[],issue:null};},
   finish:(value)=>{if(output!==undefined)throw Error("CASE_RESULT_ALREADY_RECORDED");output=value;}
  };
+ if(p.event.lane!=="request"&&p.event.lane!=="supplier"&&p.event.lane!=="buyer")throw Error("CASE_NO_NATIVE_ADAPTER");
+ const step=await enrollNativeCaseStep({tenant:await requireTenantId(),job:j,lane:p.event.lane,eventId:p.event.id,version:p.event.version,intent:p.intent,wireTool:p.call.name,callId:p.call.call_id,rawArguments:p.call.arguments,replyId:reply.id},candidateStep);
  if(p.event.lane==="request")await runResponsesExtraction(j,step);
  else if(p.event.lane==="supplier")await runResponsesReply({...j,eventId:p.event.id,expectedVersion:p.event.version},step);
  else if(p.event.lane==="buyer")await runResponsesBuyer({...j,eventId:p.event.id,expectedVersion:p.event.version},step);

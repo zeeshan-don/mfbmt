@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { createHash,randomUUID } from "node:crypto";
+import { describe, expect, it,vi } from "vitest";
 import { alternateWorkbook, gateDescription, ogsBody, ogsSubject, ogsWorkbook, technicalPdf, waferDescription } from "./fixtures/ogs-procurement";
 import { analyzeDocument } from "../src/lib/intake/documentIntelligence";
 import { classifyProcurementPacket, extractProcurementRows, verifyProcurementRows, type PacketItem } from "../src/lib/intake/procurementPacket";
@@ -11,6 +11,10 @@ import { updateEnquiryItemValues } from "../src/lib/workflow/itemEdit";
 import { createDraftSupplierQuoteRequest } from "../src/lib/workflow/supplierQuotes";
 import { runSourcingForItem } from "../src/lib/sourcing/engine";
 import { runWithTenant } from "../src/lib/tenant";
+import {saveMailboxConnection} from "../src/lib/email/mailboxes";
+import {syncEmailIntake} from "../src/lib/email/sync";
+import {runNextJob} from "../src/lib/workflow/process";
+import {nativeReadingPreview,provisionNativeReading} from "../src/lib/procurement/existingTenantIntakePolicy";
 
 async function workbookSource(buffer: Buffer, id: string) {
   const doc = await analyzeDocument(buffer, "material.xlsx");
@@ -168,3 +172,50 @@ describe.skipIf(process.env.SKIP_TEST_DB === "1")("OGS packet persistence and re
     }
   }, 60_000);
 });
+
+
+// Security regression only, NOT replacement acceptance for the 19-line OGS
+// end-to-end test above. The original packet has multiple worksheets, formulas,
+// missing units and a reference PDF without explicit authored role assignment.
+// A fail-closed hold proves nothing about native 19-row persistence parity.
+it("retains the exact complex original OGS packet without commercial effects when native binding cannot verify it",async()=>{
+ expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
+ const nonce=randomUUID(),org=(await rawDb.organization.create({data:{slug:"ogs-native-hold-"+nonce,name:"OGS packet recording fixture",procurementProfile:"INDUSTRIAL"}})).id,sales="sales@"+nonce+".test",proc="procurement@"+nonce+".test",buyer="buyer@"+nonce+".test",mid="<"+nonce+"@ogs.test>",now=Date.now();
+ const files=[{name:"Manual Valves - Air Cooler Upgrade.xlsx",mime:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",bytes:await ogsWorkbook()},{name:"Piping and Pipeline Valves.pdf",mime:"application/pdf",bytes:await technicalPdf()}];
+ const digests=files.map(x=>createHash("sha256").update(x.bytes).digest("hex"));
+ const unexpected:string[]=[],actions:string[]=[];
+ for(const [k,v] of Object.entries({ARGUS_AGENT_FIRST_ENABLED:"1",ARGUS_RESPONSES_ENABLED:"1",ARGUS_RESPONSES_MODEL:"gpt-6.2-sol",ARGUS_RESPONSES_API_KEY:"fixture-only",ARGUS_RESPONSES_INPUT_USD_PER_M:"1",ARGUS_RESPONSES_OUTPUT_USD_PER_M:"2",ARGUS_RESPONSES_MAX_CALLS:"16",ARGUS_CASE_GOVERNOR_KEY:"fixture-governor",ARGUS_CASE_GOVERNOR_INPUT_USD_PER_M:"8",ARGUS_CASE_GOVERNOR_OUTPUT_USD_PER_M:"40"}))vi.stubEnv(k,v);
+ const fetch=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
+  const u=new URL(String(input)),token=new Headers(init?.headers).get("authorization"),address=token==="Bearer ogs-sales"?sales:token==="Bearer ogs-proc"?proc:null;
+  if(u.origin==="https://gmail.googleapis.com"&&address&&(init?.method??"GET")==="GET"){
+   const p=u.pathname.replace(/^\/gmail\/v1\/users\/me\//,"");if(p==="profile")return Response.json({emailAddress:address,historyId:"107"});if(p==="messages")return Response.json({messages:address===sales?[{id:nonce}]:[]});if(p==="history")return Response.json({historyId:"107",history:[]});
+   for(const [i,f] of files.entries())if(p===`messages/${nonce}/attachments/${i}`&&address===sales)return Response.json({size:f.bytes.length,data:f.bytes.toString("base64url")});
+   if(p===`messages/${nonce}`&&address===sales)return Response.json({id:nonce,threadId:nonce,internalDate:String(now),labelIds:["INBOX"],payload:{mimeType:"multipart/mixed",headers:[{name:"From",value:buyer},{name:"To",value:sales},{name:"Subject",value:ogsSubject},{name:"Message-ID",value:mid},{name:"Authentication-Results",value:"fixture; dmarc=pass"}],parts:[{mimeType:"text/plain",body:{size:Buffer.byteLength(ogsBody),data:Buffer.from(ogsBody).toString("base64url")}},...files.map((f,i)=>({mimeType:f.mime,filename:f.name,body:{attachmentId:String(i),size:f.bytes.length}}))]}});
+  }
+  if(u.origin==="https://api.openai.com"&&u.pathname==="/v1/responses"){
+   const q=JSON.parse(String(init?.body)),menu=q.tools.map((t:{name:string})=>t.name);
+   const send=(name:string,args:unknown)=>{actions.push(name);return Response.json({id:"ogs-"+randomUUID(),model:q.model,status:"completed",output:[{type:"function_call",name,arguments:JSON.stringify(args),call_id:randomUUID()}],usage:{input_tokens:4,output_tokens:2}})};
+   if(menu.includes("escalate_exception"))return send("escalate_exception",{code:"INSUFFICIENT_EVIDENCE"});
+   expect(q.model).toBe("gpt-6.2-sol");const f=JSON.parse(q.input.filter((v:{role?:string;content?:string})=>v.role==="user"&&v.content?.startsWith('{"task"')).at(-1).content),e=f.events[0];
+   const choose=(name:string,args:Record<string,unknown>={})=>{expect(menu).toContain("request_"+name);return send("request_"+name,{caseEventId:e.id,caseSourceVersion:e.version,...args});};
+   if(!actions.length)return choose("read_request");
+   if(menu.includes("request_inspect_original_attachment")){const next=f.facts.originalInspections.find((a:{code:string;sha256:string})=>a.code==="UNINSPECTED"&&digests.includes(a.sha256));if(next)return choose("inspect_original_attachment",{attachmentId:next.id,sha256:next.sha256});}
+   if(menu.includes("request_record_case_disposition")&&!actions.includes("request_record_case_disposition"))return choose("record_case_disposition",{disposition:"DEMAND",sourceQuote:ogsBody.split("\n")[0]});
+   return send("wait_for_case_event",{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"});
+  }
+  unexpected.push(u.origin+u.pathname);throw Error("No external calls from OGS fixture");
+ });
+ try{await runWithTenant({organizationId:org,source:"test"},async()=>{
+  const owner=await db.user.create({data:{email:"owner@"+nonce+".test",name:"Fixture owner",passwordHash:"unused",role:"OWNER",isActive:true}});
+  await db.contact.create({data:{email:buyer,kind:"CUSTOMER"}});await db.sourcingPolicy.create({data:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false}});await db.appSetting.create({data:{key:"commercial.limits",value:JSON.stringify({monthlyAiBudgetAed:500,webSearchEnabled:false})}});
+  for(const [role,address,token] of [["SALES",sales,"ogs-sales"],["PROCUREMENT",proc,"ogs-proc"]] as const)await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:role+nonce,grantedScopes:["https://www.googleapis.com/auth/gmail.readonly"]},secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(now+3600000)}});
+  const actor={id:owner.id,organizationId:org,role:"OWNER"},preview=await nativeReadingPreview(actor);expect(preview?.status).toBe("AUTHORIZE");expect(await provisionNativeReading(actor,preview!.stamp,true)).toBe("READY");
+  expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({processed:1,failed:0});expect((await runNextJob("ogs-packet-ingress",{organizationId:org,types:["INGEST_MESSAGE"]})).outcome).toBe("completed");
+  const m=await db.message.findFirstOrThrow({where:{externalMessageId:mid},include:{attachments:true}});expect(m.enquiryId).toBeTruthy();expect(m.attachments.map(a=>a.sha256).sort()).toEqual([...digests].sort());expect((await db.enquiry.findUniqueOrThrow({where:{id:m.enquiryId!}})).publicRef).toMatch(/^CASE-/);
+  expect((await runNextJob("ogs-packet-native",{organizationId:org,types:["EXTRACT_ENQUIRY"]})).outcome).toBe("completed");
+  const memory=JSON.parse((await db.appSetting.findUniqueOrThrow({where:{organizationId_key:{organizationId:org,key:"procurement.case.v2:"+m.enquiryId}}})).value);
+  expect(actions).toContain("request_read_request");expect(actions).toContain("request_inspect_original_attachment");
+  expect(memory.history.some((h:{code:string;ok:boolean})=>h.ok===false&&h.code.startsWith("ORIGINAL_"))).toBe(true);expect(memory.history.some((h:{code:string;ok:boolean})=>h.code==="TRIAGE_DEMAND"&&h.ok)).toBe(false);
+  expect(await db.enquiryItem.count()).toBe(0);expect(await db.approval.count()).toBe(0);expect(await db.supplierThread.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);expect(unexpected).toEqual([]);
+ });}finally{fetch.mockRestore();vi.unstubAllEnvs();}
+},120000);

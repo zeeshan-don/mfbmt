@@ -1,3 +1,4 @@
+import { isRetiredAssistantOperation } from "./retiredOperations";
 import type { AssistantTool } from "./tools";
 import { db } from "../db";
 import { writeAudit } from "../audit";
@@ -85,7 +86,7 @@ function normalKey(...parts: Array<string | null | undefined>): string {
     .join("|");
 }
 
-export const OPERATION_TOOLS: AssistantTool[] = [
+const HISTORICAL_OPERATION_TOOLS: AssistantTool[] = [
   {
     name: "catalog.get",
     title: "Read a product",
@@ -2234,8 +2235,8 @@ export const OPERATION_TOOLS: AssistantTool[] = [
 // Aliases for the bulk approval tool so natural phrasing ("approve those
 // permissions", "approve all pending approvals") resolves regardless of the
 // exact tool name the planner chooses.
-const _approveAllBase = OPERATION_TOOLS.find((t) => t.name === "approvals.approveAll");
-const _searchBase = OPERATION_TOOLS.find((t) => t.name === "approvals.search");
+const _approveAllBase = HISTORICAL_OPERATION_TOOLS.find((t) => t.name === "approvals.approveAll");
+const _searchBase = HISTORICAL_OPERATION_TOOLS.find((t) => t.name === "approvals.search");
 if (_approveAllBase) {
   for (const alias of [
     { name: "approvals.approve", title: "Approve pending owner approvals" },
@@ -2248,8 +2249,8 @@ if (_approveAllBase) {
     { name: "permissions.approveAll", title: "Approve permissions in bulk" },
     { name: "permissions.approve", title: "Approve permissions in bulk" },
   ]) {
-    if (!OPERATION_TOOLS.some((t) => t.name === alias.name)) {
-      OPERATION_TOOLS.push({ ..._approveAllBase, name: alias.name, title: alias.title });
+    if (!HISTORICAL_OPERATION_TOOLS.some((t) => t.name === alias.name)) {
+      HISTORICAL_OPERATION_TOOLS.push({ ..._approveAllBase, name: alias.name, title: alias.title });
     }
   }
 }
@@ -2258,8 +2259,11 @@ if (_searchBase) {
     { name: "approvals.list", title: "List owner approvals" },
     { name: "approvals.pending", title: "List pending owner approvals" },
   ]) {
-    if (!OPERATION_TOOLS.some((t) => t.name === alias.name)) {
-      OPERATION_TOOLS.push({ ..._searchBase, name: alias.name, title: alias.title });
+    if (!HISTORICAL_OPERATION_TOOLS.some((t) => t.name === alias.name)) {
+      HISTORICAL_OPERATION_TOOLS.push({ ..._searchBase, name: alias.name, title: alias.title });
     }
   }
 }
+
+// Only the active operations are exported; historical executors are unreachable.
+export const OPERATION_TOOLS = HISTORICAL_OPERATION_TOOLS.filter(tool => !isRetiredAssistantOperation(tool.name));

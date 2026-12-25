@@ -1,0 +1,49 @@
+// Native is a routing default, not an authority to spend, send, or ignore a pause.
+export const nativeIntakeEnabled = () => {
+  const value = process.env.ARGUS_AGENT_FIRST_ENABLED;
+  return value === undefined || value === "1";
+};
+
+type Setup = {
+  sales: string | null; procurement: string | null; whatsapp: string | null;
+  caseCalls: number; monthlyAed: number; research: boolean; outreach: boolean;
+};
+
+// Called by the authenticated owner setup action, never from sender-provided text.
+// A later cancellation/revocation must not be overwritten by an inbound message.
+export function deriveIntakePolicy(s: Setup) {
+  const validMail = (v: string | null) => !!v && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
+  const sales = validMail(s.sales) ? s.sales!.trim().toLowerCase() : null;
+  const procurement = validMail(s.procurement) ? s.procurement!.trim().toLowerCase() : null;
+  const wa = s.whatsapp && /^\d{5,30}$/.test(s.whatsapp) ? s.whatsapp : null;
+  if ((!sales && !wa) || (sales && procurement === sales) || !Number.isFinite(s.monthlyAed) || s.monthlyAed <= 0) return null;
+  const maxCalls = Number.isInteger(s.caseCalls) && s.caseCalls >= 1 && s.caseCalls <= 96 ? s.caseCalls : 24;
+  return {
+    enabled: true, processor: "OPENAI_RESPONSES", allowFirstContactTriage: true,
+    agentFirst: {enabled: true, governor: true, maxCalls, maxUsd: Math.min(0.75, s.monthlyAed / 4)},
+    mailbox: sales ?? undefined, allowSalesText: !!sales, allowSalesDocuments: !!sales, allowSalesImages: !!sales,
+    whatsAppNumberId: wa ?? undefined, allowWhatsAppText: !!wa, allowWhatsAppImages: !!wa,
+    scopedOriginalsAtIntake: true,
+    // Tool eligibility only, not a grant: dispatch still verifies the separate standing authority.
+    procurementMailbox: procurement ?? undefined, allowProcurementText: !!procurement,
+    allowNonbindingRfq: !!procurement && s.outreach, allowPublicResearch: s.research, publicSearchLimit: s.research ? 2 : undefined,
+  };
+}
+
+// Only standalone request wording can scope one inspected original when the body is empty.
+// Replies, revisions, acceptance and incidental mentions are not treated as new enquiries.
+export function attachmentRequestSubject(subject:string|null|undefined){
+ return typeof subject==="string" && /^(?:(?:please|kindly)\s+)?(?:quote\s+(?:the\s+)?(?:following(?:\s+items?)?|attached(?:\s+(?:items?|workbook|spreadsheet|schedule|request))?)|request\s+for\s+(?:a\s+)?quotation|rfq)[.!:]?$/i.test(subject.trim());
+}
+
+// Extend an old, affirmatively elected Responses policy only during authenticated normal
+// onboarding. Do not overwrite explicit disables, change processor/mailboxes, or widen channel permissions.
+export function upgradedIntakePolicy(previous:unknown, proposed:NonNullable<ReturnType<typeof deriveIntakePolicy>>){
+ if(!previous||typeof previous!=="object"||Array.isArray(previous))return null;
+ const p=previous as Record<string,unknown>;
+ if(p.enabled!==true||p.processor!==proposed.processor||Object.hasOwn(p,"agentFirst"))return null;
+ const salesBound=proposed.mailbox&&p.allowSalesText===true&&typeof p.mailbox==="string"&&p.mailbox.toLowerCase()===proposed.mailbox;
+ const waBound=proposed.whatsAppNumberId&&p.allowWhatsAppText===true&&p.whatsAppNumberId===proposed.whatsAppNumberId;
+ if((!salesBound&&!waBound)||(p.allowSalesText===true&&!salesBound)||(p.allowWhatsAppText===true&&!waBound))return null;
+ return {...p,agentFirst:proposed.agentFirst}; // Existing grants are preserved, never broadened to automatic original reads.
+}

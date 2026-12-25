@@ -55,8 +55,23 @@ export async function readIntactLocalPng(f:Stored,readOriginal:(location:string)
   return readIntactLocalRaster(f,readOriginal,"PNG",process.env.ARGUS_LOCAL_TABLE_OCR_DATA);
 }
 
+// Native local row proving uses the packaged, pinned English trained data.
+// An explicit native opt-in is independent of the generic OCR provider; an
+// absent opt-in uses the packaged language only when generic OCR is enabled.
+// A wrong override must fail closed, not fall through to another location or a
+// remote worker language download. The decoder still verifies file and bounds.
+export function nativeTableLanguagePath():string|undefined {
+  const bundle=path.join(process.cwd(),"eng.traineddata");
+  const local=process.env.ARGUS_LOCAL_TABLE_OCR_DATA;
+  const exact=(p:string)=>path.isAbsolute(p)&&!/^[/\\]{2}/.test(p)&&path.resolve(p)===bundle;
+  if(local?.trim())return exact(local)?bundle:undefined;
+  if((process.env.OCR_PROVIDER??"auto").trim().toLowerCase()==="none")return undefined;
+  const generic=process.env.OCR_LANG_PATH;
+  if(generic?.trim()&&(!path.isAbsolute(generic)||!exact(path.join(generic,"eng.traineddata"))))return undefined;
+  return bundle;
+}
 /** Strictly local PNG/JPEG decoder with unchanged size and dual-read limits. */
-export async function readIntactLocalRaster(f:Stored,readOriginal:(location:string)=>Promise<Buffer>,format:"PNG"|"JPEG",dataPath:string|undefined,adaptive=false) {
+export async function readIntactLocalRaster(f:Stored,readOriginal:(location:string)=>Promise<Buffer>,format:"PNG"|"JPEG",dataPath:string|undefined,adaptive=false,closedCard=false) {
   if (!dataPath || !path.isAbsolute(dataPath) || /^[/\\]{2}/.test(dataPath) || path.basename(dataPath)!=="eng.traineddata") return null;
   if(!/^[a-f0-9]{64}$/.test(f.sha256)||!Number.isSafeInteger(f.sizeBytes)||f.sizeBytes<33||f.sizeBytes>MAX_FILE)return null;
   try {
@@ -73,7 +88,7 @@ export async function readIntactLocalRaster(f:Stored,readOriginal:(location:stri
     const width=adaptive?(meta.autoOrient?.width??meta.width):meta.width;
     const height=adaptive?(meta.autoOrient?.height??meta.height):meta.height;
     if(!width||!height||width*height>limit)return null;
-    const scale=adaptive?Math.floor(4*Math.min(4,Math.sqrt(MAX_PIXELS/(width*height)),6000/width,6000/height))/4:4;
+    const scale=closedCard?1:adaptive?Math.floor(4*Math.min(4,Math.sqrt(MAX_PIXELS/(width*height)),6000/width,6000/height))/4:4;
     const targetW=Math.round(width*scale),targetH=Math.round(height*scale);
     if(scale<1||targetW*targetH>MAX_PIXELS||targetW>6000||targetH>6000)return null;
     let image=sharp(original,{limitInputPixels:limit,failOn:"warning"});
@@ -93,10 +108,14 @@ export async function readIntactLocalRaster(f:Stored,readOriginal:(location:stri
         const created=await createWorker("eng",OEM.LSTM_ONLY,{langPath:path.dirname(dataPath),gzip:false,cacheMethod:"none",errorHandler:()=>{}});
         if(expired){await created.terminate();return null;}
         worker=created;
-        await worker.setParameters({tessedit_pageseg_mode:PSM.SPARSE_TEXT});
         const passes:VisualTableOcrPass[]=[];
-        for(const [profile,buffer] of [["sparse-lanczos",plain],["sparse-lanczos-binarized",binary]] as const){
+        // Full, already labelled closed-card text needs two independent page
+        // segmentations at native resolution, not sparse enlarged table cells.
+        // This mode never changes the ordinary table OCR profiles or parser.
+        const profiles=closedCard?[["native-card-auto",original,PSM.AUTO],["native-card-block",plain,PSM.SINGLE_BLOCK]] as const:[["sparse-lanczos",plain,PSM.SPARSE_TEXT],["sparse-lanczos-binarized",binary,PSM.SPARSE_TEXT]] as const;
+        for(const [profile,buffer,psm] of profiles){
           if(expired)return null;
+          await worker.setParameters({tessedit_pageseg_mode:psm});
           const {data}=await worker.recognize(buffer,{}, {text:false,tsv:true});
           if(!data.tsv)return null;
           passes.push({profile,tsv:data.tsv});

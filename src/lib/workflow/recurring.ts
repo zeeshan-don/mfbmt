@@ -28,6 +28,9 @@ export async function ensureRecurringJobs(now = Date.now()): Promise<void> {
       // a mailbox connected through OAuth must be polled even when the env flag
       // still says "none".
       const { db } = await import("../db");
+      // Only explicit post-cutover missing-policy receipts are eligible; failures
+      // do not prevent normal mailbox polling or other scheduled tenant work.
+      try{await (await import("../procurement/pendingIntakeReplay")).drainPendingSalesReadOnly(organizationId)}catch{/* next bounded schedule retries the same durable receipts */}
       const splitMailboxes = env.EMAIL_AUTO_SYNC === "true"
         ? await db.mailboxConnection.findMany({ select: { status: true } })
         : [];
@@ -73,19 +76,7 @@ export async function ensureRecurringJobs(now = Date.now()): Promise<void> {
         runAfter: new Date(learningSlot * 300_000),
         maxAttempts: 3,
       });
-      // Unattended sourcing: one durable tick per five-minute slot when the
-      // organization has opted in by saving a sourcing policy. Enqueues are
-      // idempotent, so overlapping workers plan the same tick only once.
-      const sourcingPolicy = await db.sourcingPolicy.findFirst({ select: { id: true } }).catch(() => null);
-      if (sourcingPolicy) {
-        await enqueueJob({
-          type: JOB_TYPES.SOURCING_TICK,
-          payload: {},
-          idempotencyKey: `sourcing-tick:${learningSlot}`,
-          runAfter: new Date(learningSlot * 300_000),
-          maxAttempts: 3,
-        });
-      }
+      // The agent resumes on case-scoped events; never enqueue the superseded global sourcing tick.
     });
   }
   // Operational checks and the daily digest use the same durable queue and keep

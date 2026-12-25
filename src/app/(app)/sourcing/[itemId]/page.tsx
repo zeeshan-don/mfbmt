@@ -182,12 +182,12 @@ export default async function SourcingDetailPage({
         </Card>
         <Card className="px-4 py-3">
           <p className="text-[11px] text-muted">Available from your stock</p>
-          <p className="text-lg font-semibold tabular text-ink">{formatQty(supplierSearch.fromStock, item.unit)}</p>
-          <p className="text-[11px] text-muted">{label(INVENTORY_STATUS_LABELS, supplierSearch.status)}</p>
+          <p className="text-lg font-semibold tabular text-ink">{supplierSearch.stockKnown ? formatQty(supplierSearch.fromStock, item.unit) : "Unknown"}</p>
+          <p className="text-[11px] text-muted">{label(INVENTORY_STATUS_LABELS, supplierSearch.displayStatus)}</p>
         </Card>
         <Card className="px-4 py-3">
           <p className="text-[11px] text-muted">Quantity to buy</p>
-          <p className="text-lg font-semibold tabular text-ink">{formatQty(supplierSearch.toSource, item.unit)}</p>
+          <p className="text-lg font-semibold tabular text-ink">{supplierSearch.stockKnown ? formatQty(supplierSearch.toSource, item.unit) : "Not confirmed"}</p>
         </Card>
       </div>
 

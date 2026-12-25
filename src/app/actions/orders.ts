@@ -1,16 +1,11 @@
 "use server";
 
+import { RETIRED_PROCUREMENT_REASON } from "@/lib/procurement/retiredWorkflow";
+
 import { redirect } from "next/navigation";
 import { authorizeOwner } from "@/lib/auth";
 import { revalidateOrgPath } from "@/lib/revalidate";
-import { createSalesOrderFromAcceptance, type AcceptanceLineInput } from "@/lib/orders/salesOrder";
-import {
-  approveSupplierPurchaseOrder,
-  createSupplierPurchaseOrders,
-  recordSupplierAcknowledgement,
-  reviewSupplierAcknowledgement,
-  sendSupplierPurchaseOrder,
-} from "@/lib/orders/purchaseOrders";
+import { recordSupplierAcknowledgement, reviewSupplierAcknowledgement } from "@/lib/orders/purchaseOrders";
 import { recordGoodsReceipt } from "@/lib/orders/receipts";
 import { recordDelivery, recordProofOfDelivery } from "@/lib/orders/delivery";
 import { issueCustomerInvoice } from "@/lib/orders/invoicing";
@@ -21,11 +16,7 @@ import {
   reverseCustomerPayment,
 } from "@/lib/orders/payments";
 import { closeSalesOrder, resolveOrderDiscrepancy } from "@/lib/orders/closure";
-import {
-  convertAcceptanceReview,
-  dismissAcceptanceReview,
-  rejectAcceptanceReview,
-} from "@/lib/orders/customerAcceptance";
+import { dismissAcceptanceReview, rejectAcceptanceReview } from "@/lib/orders/customerAcceptance";
 
 /**
  * Server actions for the commercial lifecycle.
@@ -57,95 +48,16 @@ function back(path: string, message: string, extra?: Record<string, string>): ne
   redirect(`${path}?${params.toString()}`);
 }
 
-export async function createSalesOrderAction(formData: FormData) {
-  const user = await requireOwnerOrLogin();
-  const quotationId = text(formData, "quotationId");
-  if (!quotationId) back("/orders", "Choose an approved quotation.");
-
-  const linesByItem = new Map<string, AcceptanceLineInput>();
-  for (const [key, raw] of formData.entries()) {
-    const match = /^item_(.+)_(qty|price|spec)$/.exec(key);
-    if (!match) continue;
-    const [, itemId, field] = match;
-    const value = String(raw).trim();
-    if (!value) continue;
-    const line = linesByItem.get(itemId) ?? { quotationItemId: itemId };
-    if (field === "qty") line.quantity = value;
-    if (field === "price") line.unitPrice = value;
-    if (field === "spec") line.specs = value;
-    linesByItem.set(itemId, line);
-  }
-
-  const decisionRaw = text(formData, "decision");
-  const decision =
-    decisionRaw === "ACCEPT_ORIGINAL" || decisionRaw === "APPROVE_REVISED" || decisionRaw === "REJECT" ? decisionRaw : null;
-
-  const result = await createSalesOrderFromAcceptance({
-    quotationId,
-    customerPoNumber: text(formData, "customerPoNumber") || null,
-    customerPoReference: text(formData, "customerPoReference") || null,
-    currency: text(formData, "currency") || null,
-    paymentTerms: text(formData, "paymentTerms") || null,
-    deliveryTerms: text(formData, "deliveryTerms") || null,
-    deliveryAddress: text(formData, "deliveryAddress") || null,
-    deliveryDate: text(formData, "deliveryDate") || null,
-    conditions: text(formData, "conditions") || null,
-    notes: text(formData, "notes") || null,
-    lines: [...linesByItem.values()],
-    source: "CUSTOMER_PO",
-    evidence: { recordedFrom: "orders screen", enteredBy: user.name },
-    resolution: decision ? { decision, reason: text(formData, "reason") || null } : null,
-    userId: user.id,
-    actorLabel: user.name,
-  });
-
-  revalidateOrgPath(user.organizationId, "/orders");
-  if (!result.ok) {
-    back(
-      "/orders",
-      result.error,
-      result.discrepancies ? { discrepancies: JSON.stringify(result.discrepancies) } : undefined,
-    );
-  }
-  revalidateOrgPath(user.organizationId, `/orders/${result.salesOrderId}`);
-  redirect(
-    `/orders/${result.salesOrderId}?saved=${encodeURIComponent(
-      result.duplicate ? "This acceptance was already converted; the existing sales order is shown." : `Sales order ${result.orderNumber} created.`,
-    )}`,
-  );
+export async function createSalesOrderAction(_formData: FormData) {
+  const owner=await authorizeOwner();
+  if(!owner)redirect("/login");
+  redirect("/orders?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
-export async function convertAcceptanceReviewAction(formData: FormData) {
-  const user = await requireOwnerOrLogin();
-  const reviewId = text(formData, "reviewId");
-  if (!reviewId) back("/orders", "Choose a customer acceptance to review.");
-  const decisionRaw = text(formData, "decision");
-  const decision =
-    decisionRaw === "APPROVE_REVISED" ? "APPROVE_REVISED" : "ACCEPT_ORIGINAL";
-  const result = await convertAcceptanceReview({
-    reviewId,
-    decision,
-    reason: text(formData, "reason") || null,
-    userId: user.id,
-    actorLabel: user.name,
-  });
-  revalidateOrgPath(user.organizationId, "/orders");
-  revalidateOrgPath(user.organizationId, `/orders/acceptance/${reviewId}`);
-  if (!result.ok) {
-    back(
-      `/orders/acceptance/${reviewId}`,
-      result.error,
-      result.blocking ? { blocking: JSON.stringify(result.blocking) } : undefined,
-    );
-  }
-  revalidateOrgPath(user.organizationId, `/orders/${result.salesOrderId}`);
-  redirect(
-    `/orders/${result.salesOrderId}?saved=${encodeURIComponent(
-      result.duplicate
-        ? "This acceptance was already converted; the existing sales order is shown."
-        : `Sales order ${result.orderNumber} created from the reviewed customer document.`,
-    )}`,
-  );
+export async function convertAcceptanceReviewAction(_formData: FormData) {
+  const owner=await authorizeOwner();
+  if(!owner)redirect("/login");
+  redirect("/orders?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
 export async function rejectAcceptanceReviewAction(formData: FormData) {
@@ -180,72 +92,22 @@ export async function dismissAcceptanceReviewAction(formData: FormData) {
   redirect(`/orders/acceptance/${reviewId}?saved=${encodeURIComponent("Acceptance review dismissed.")}`);
 }
 
-export async function createProcurementAction(formData: FormData) {
-  const user = await requireOwnerOrLogin();
-  const salesOrderId = text(formData, "salesOrderId");
-  const salesOrderLineId = text(formData, "salesOrderLineId");
-  const supplierOfferId = text(formData, "supplierOfferId");
-  const quantity = numberOrNull(formData, "quantity");
-  const price = numberOrNull(formData, "unitPrice");
-  if (!salesOrderId || !salesOrderLineId || !supplierOfferId) {
-    back(`/orders/${salesOrderId}`, "Choose an order line and a verified supplier offer.");
-  }
-
-  const result = await createSupplierPurchaseOrders({
-    salesOrderId,
-    selections: [
-      {
-        salesOrderLineId,
-        supplierOfferId,
-        quantity,
-        unitPrice: price,
-        reason: text(formData, "reason") || null,
-      },
-    ],
-    internalNotes: text(formData, "internalNotes") || null,
-    supplierNotes: text(formData, "supplierNotes") || null,
-    idempotencyKey: text(formData, "operationKey") || null,
-    userId: user.id,
-    actorLabel: user.name,
-  });
-  revalidateOrgPath(user.organizationId, `/orders/${salesOrderId}`);
-  if (!result.ok) back(`/orders/${salesOrderId}`, result.error);
-  const po = result.purchaseOrders[0];
-  redirect(
-    `/orders/${salesOrderId}?saved=${encodeURIComponent(
-      po ? `${po.poNumber} created for ${po.supplierName}; it needs your approval.` : "Purchase order already existed.",
-    )}`,
-  );
+export async function createProcurementAction(_formData: FormData) {
+  const owner=await authorizeOwner();
+  if(!owner)redirect("/login");
+  redirect("/orders?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
-export async function approvePurchaseOrderAction(formData: FormData) {
-  const user = await requireOwnerOrLogin();
-  const purchaseOrderId = text(formData, "purchaseOrderId");
-  const salesOrderId = text(formData, "salesOrderId");
-  const result = await approveSupplierPurchaseOrder({
-    purchaseOrderId,
-    userId: user.id,
-    actorLabel: user.name,
-    reason: text(formData, "reason") || null,
-  });
-  revalidateOrgPath(user.organizationId, `/orders/${salesOrderId}`);
-  if (!result.ok) back(`/orders/${salesOrderId}`, result.error);
-  redirect(`/orders/${salesOrderId}?saved=${encodeURIComponent("Purchase order approved. It has not been sent yet.")}`);
+export async function approvePurchaseOrderAction(_formData: FormData) {
+  const owner=await authorizeOwner();
+  if(!owner)redirect("/login");
+  redirect("/approvals?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
-export async function sendPurchaseOrderAction(formData: FormData) {
-  const user = await requireOwnerOrLogin();
-  const purchaseOrderId = text(formData, "purchaseOrderId");
-  const salesOrderId = text(formData, "salesOrderId");
-  const result = await sendSupplierPurchaseOrder({
-    purchaseOrderId,
-    userId: user.id,
-    actorLabel: user.name,
-    to: text(formData, "to") || null,
-  });
-  revalidateOrgPath(user.organizationId, `/orders/${salesOrderId}`);
-  if (!result.ok) back(`/orders/${salesOrderId}`, result.error);
-  redirect(`/orders/${salesOrderId}?saved=${encodeURIComponent(result.detail)}`);
+export async function sendPurchaseOrderAction(_formData: FormData) {
+  const owner=await authorizeOwner();
+  if(!owner)redirect("/login");
+  redirect("/approvals?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
 export async function recordAcknowledgementAction(formData: FormData) {

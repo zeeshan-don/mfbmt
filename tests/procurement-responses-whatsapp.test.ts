@@ -1,3 +1,4 @@
+import {seedPreCutoverResponsesOwnershipForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
 import {it,expect,vi} from "vitest";
 import {randomUUID,createHash,createHmac} from "node:crypto";
 import sharp from "sharp";
@@ -8,7 +9,7 @@ import {db,rawDb} from "../src/lib/db";
 import {runWithTenant} from "../src/lib/tenant";
 import {saveIntegration} from "../src/lib/integrations/store";
 import {runNextJob} from "../src/lib/workflow/process";
-it.each(["text","image","wrong-company-grant","case-text","case-image","case-governor"] as const)("uses only the granted WhatsApp company receipt on the native procurement worker: %s",async mode=>{
+it.each(["text","image","wrong-company-grant","case-text","case-image","case-governor","case-known-alias"] as const)("uses only the granted WhatsApp company receipt on the native procurement worker: %s",async mode=>{
  const testUrl=new URL(process.env.DATABASE_URL??"invalid://missing");if(testUrl.hostname!=="127.0.0.1"||!testUrl.pathname.includes("_test_")||process.env.ARGUS_TRANSPORT!=="recording"||!process.env.NODE_OPTIONS?.includes("integration-net-fence"))throw Error("Recording-only loopback required");
  const nonce=randomUUID().replace(/-/g,""),acct="16000"+String(BigInt("0x"+nonce.slice(0,7))),user="12025550404",business="13000000000012",caseMode=mode.startsWith("case-"),isImage=mode==="image"||mode==="case-image",deny=mode==="wrong-company-grant";
  const secret="wa-recording-"+nonce,prev=env.META_APP_SECRET;env.META_APP_SECRET=secret;
@@ -52,14 +53,35 @@ it.each(["text","image","wrong-company-grant","case-text","case-image","case-gov
  try{await runWithTenant({organizationId:org.id,source:"test"},async()=>{
   await saveIntegration({key:"WHATSAPP",status:"CONNECTED",config:{source:"LOCAL_FIXTURE"},secrets:{PHONE_NUMBER_ID:acct,WABA_ID:business,ACCESS_TOKEN:token}});
   await db.sourcingPolicy.create({data:{organizationId:org.id,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false}});
+  const aliasCase=mode==="case-known-alias",alias="buyer-editable-alias@example.invalid",sales="wa-sales@example.invalid";
+  if(aliasCase){await db.contact.create({data:{phone:"+"+user,email:alias,kind:"CUSTOMER",name:"Editable paired contact"}});await db.mailboxConnection.create({data:{organizationId:org.id,address:sales,provider:"GMAIL",role:"SALES",status:"CONNECTED"}});}
   if(caseMode&&isImage)await db.contact.create({data:{phone:"+"+user,kind:"CUSTOMER"}});
-  await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",...(caseMode?{allowFirstContactTriage:true,agentFirst:{enabled:true,maxCalls:24,maxUsd:100,governor:govCase}}:{}),allowWhatsAppText:true,allowWhatsAppImages:isImage,whatsAppNumberId:deny?"190000007999":acct,allowSalesText:false,allowSalesImages:false})}});
+  await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",...(caseMode?{allowFirstContactTriage:true,agentFirst:{enabled:true,maxCalls:24,maxUsd:100,governor:govCase}}:{}),allowWhatsAppText:true,allowWhatsAppImages:isImage,whatsAppNumberId:deny?"190000007999":acct,allowSalesText:aliasCase,allowSalesImages:false,...(aliasCase?{mailbox:sales,allowCommercialData:true,stockQuotationTerms:{paymentTerms:"NET 30",deliveryTerms:"Collect at warehouse",collectionLocation:"Fixture warehouse",readyInDays:3,validDays:7}}:{})})}});
   expect(await deliver()).toMatchObject({processed:[{outcome:"accepted",organizationId:org.id}]});expect(await deliver()).toMatchObject({processed:[{outcome:"duplicate"}]});
-  expect(await runNextJob("wa-entry",{organizationId:org.id,types:["INGEST_MESSAGE"]})).toMatchObject({outcome:"completed"});if(caseMode&&isImage){const m=await db.message.findFirstOrThrow({where:{externalMessageId:id}});const {caseRequestSource}=await import("../src/lib/procurement/responsesAgent");const v=await caseRequestSource(db,org.id,{enquiryId:m.enquiryId!,jobId:"",workerId:"",attempt:0});expect(v.data,"native source grant before fixture inspection: "+v.code).toBeTruthy();await db.appSetting.create({data:{key:"procurement.original-evidence.v1:"+m.id,value:JSON.stringify({processor:"OPENAI_RESPONSES",sourceVersion:v.version,attachments:v.data!.attachments.map(a=>({id:a.id,sha256:a.sha256,scope:"CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA"}))})}})}expect(await runNextJob("wa-agent",{organizationId:org.id,types:["EXTRACT_ENQUIRY"]})).toMatchObject({outcome:"completed"});
+  expect(await runNextJob("wa-entry",{organizationId:org.id,types:["INGEST_MESSAGE"]})).toMatchObject({outcome:"completed"});
+  if(!caseMode){const m=await db.message.findFirstOrThrow({where:{externalMessageId:id}});expect(m.enquiryId).toBeNull();expect(m.processingStatus).toBe("NEEDS_REVIEW");await seedPreCutoverResponsesOwnershipForRegression(org.id,m.id);}
+  if(caseMode&&isImage){const m=await db.message.findFirstOrThrow({where:{externalMessageId:id}});const {caseRequestSource}=await import("../src/lib/procurement/responsesAgent");const v=await caseRequestSource(db,org.id,{enquiryId:m.enquiryId!,jobId:"",workerId:"",attempt:0});expect(v.data,"native source grant before fixture inspection: "+v.code).toBeTruthy();await db.appSetting.create({data:{key:"procurement.original-evidence.v1:"+m.id,value:JSON.stringify({processor:"OPENAI_RESPONSES",sourceVersion:v.version,attachments:v.data!.attachments.map(a=>({id:a.id,sha256:a.sha256,scope:"CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA"}))})}})}expect(await runNextJob("wa-agent",{organizationId:org.id,types:["EXTRACT_ENQUIRY"]})).toMatchObject({outcome:"completed"});
   const message=await db.message.findFirstOrThrow({where:{externalMessageId:id}});expect(message.channel).toBe("WHATSAPP");expect(await db.webhookEvent.count({where:{externalId:id}})).toBe(1);
   const items=await db.enquiryItem.findMany({orderBy:{lineNo:"asc"}});const state=await db.appSetting.findFirst({where:{key:"procurement.agent.run.v1:"+message.enquiryId}});
   if(deny){expect(calls).toBe(0);expect(items).toHaveLength(0);expect(JSON.parse(state!.value).lastCode).toBe("UNVERIFIED_WHATSAPP_CHANNEL");}else{expect(calls,JSON.stringify({state:state?JSON.parse(state.value).lastCode:null,intent:message.classification,govTurns,triage})).toBe(caseMode?(govCase?7:5):4);expect(items.map(r=>[r.description,r.quantity,r.unit])).toEqual([["Copper Pipe Clamp",34,"pcs"],["Rubber Flat Washer",72,"pcs"]]);expect(items.every(r=>r.inventoryCheckedAt&&r.sourceRef)).toBe(true);if(isImage)expect(items.every(r=>JSON.parse(r.extractedJson!).raster?.sha256===createHash("sha256").update(original).digest("hex"))).toBe(true);}
   if(caseMode){const m=await db.appSetting.findFirstOrThrow({where:{key:"procurement.case.v2:"+message.enquiryId}});expect(triage).toBe(1);expect(inspection).toBe(Number(isImage));expect(govTurns).toBe(govCase?2:0);const budgeted=calls+triage+inspection+govTurns;expect(JSON.parse(m.value)).toMatchObject({calls:budgeted,last:"WAITING"});expect(await db.sourcingEvent.count({where:{type:"PROC_CASE_TOOL_RESULT"}})).toBe(calls-1+triage+inspection);expect(await db.aiUsage.count({where:{jobType:"procurement.case.case_planner"}})).toBe(budgeted-govTurns);if(govCase){expect(await db.sourcingEvent.count({where:{type:"PROC_CASE_GOVERNOR_DIRECTIVE"}})).toBe(1);expect(await db.aiUsage.count({where:{jobType:"procurement.case.case_governor"}})).toBe(2);expect(JSON.parse(m.value).history.map((x:any)=>x.code)).toContain("INVALID_DUPLICATE_INVENTORY_LINE_ID");}}
-  expect(await db.contact.count({where:{kind:"CUSTOMER"}})).toBe(caseMode&&isImage?1:0);expect(await db.outboundMessage.count()).toBe(0);expect(media).toBe(isImage?2:0);expect(observed).toEqual([]);
+  if(aliasCase){
+   const e=await db.enquiry.findUniqueOrThrow({where:{id:message.enquiryId!}});
+   const c=await db.contact.findFirstOrThrow({where:{organizationId:org.id,phone:"+"+user,email:alias,kind:"CUSTOMER"}});
+   expect(e).toMatchObject({contactId:c.id,customerEmail:null,classification:"RFQ"});
+   const {caseRequestSource}=await import("../src/lib/procurement/responsesAgent");
+   const {prepareStockQuotation}=await import("../src/lib/procurement/stockDraftEvidence");
+   const current=(await caseRequestSource(db,org.id,{enquiryId:e.id,jobId:"",workerId:"",attempt:0})).data!;
+   expect(current).toMatchObject({sourceId:message.id,allowCommercialData:true});
+   const digest="a".repeat(64);
+   expect(await db.$transaction(tx=>prepareStockQuotation(tx,org.id,e.id,current,{planDigest:digest},digest))).toMatchObject({ok:false,code:"CUSTOMER_RECIPIENT_NOT_VERIFIED"});
+   // Model a stale editable alias carried into this enquiry. It still cannot
+   // turn the signed WA message into authenticated Email source evidence.
+   await db.enquiry.update({where:{id:e.id},data:{customerEmail:alias}});
+   expect(await db.$transaction(tx=>prepareStockQuotation(tx,org.id,e.id,current,{planDigest:digest},digest))).toMatchObject({ok:false,code:"CUSTOMER_RECIPIENT_NOT_VERIFIED"});
+   expect(await db.customerQuotation.count()).toBe(0);expect(await db.approval.count()).toBe(0);expect(await db.salesOrder.count()+await db.purchaseOrder.count()).toBe(0);
+   console.log("NATIVE_WA_ALIAS_RECEIPT "+JSON.stringify({source:"WHATSAPP",sourceRows:items.length,verifiedCurrentNumber:true,editableEmailAliasDenied:true,staleEmailDenied:true,quote:0,approval:0,outbound:0}));
+  }
+  expect(await db.contact.count({where:{kind:"CUSTOMER"}})).toBe(caseMode&&isImage||aliasCase?1:0);expect(await db.outboundMessage.count()).toBe(0);expect(media).toBe(isImage?2:0);expect(observed).toEqual([]);
  });}finally{env.META_APP_SECRET=prev;mock.mockRestore();vi.unstubAllEnvs();}
 },90000);

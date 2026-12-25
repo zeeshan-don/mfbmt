@@ -1,3 +1,4 @@
+import {confirmedParkedPublicSupplierReceipt} from "@/lib/procurement/retiredManualEvidence";
 import { rawDb } from "@/lib/db-base";
 import { formatQty } from "@/lib/format";
 import { submitSupplierResponseAction } from "@/app/actions/intake";
@@ -10,7 +11,7 @@ export default async function SupplierResponsePage({
   searchParams,
 }: {
   params: Promise<{ token: string }>;
-  searchParams: Promise<{ submitted?: string; error?: string }>;
+  searchParams: Promise<{ submitted?: string; error?: string;retained?:string }>;
 }) {
   const { token } = await params;
   const flags = await searchParams;
@@ -28,6 +29,7 @@ export default async function SupplierResponsePage({
 
   const expired = quote ? quote.expiresAt.getTime() < Date.now() : false;
   const already = quote?.status === "RESPONDED";
+  const retained=!!quote&&!!flags.retained&&await confirmedParkedPublicSupplierReceipt(token,flags.retained);
 
   return (
     <main className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-4 py-10">
@@ -40,11 +42,15 @@ export default async function SupplierResponsePage({
         <Notice tone="danger" title="This link is not valid">
           Please contact {companyName} procurement for a new quotation request link.
         </Notice>
+      ) : retained ? (
+        <Notice tone="ok" title="Your submitted evidence was retained">
+          Your original response is saved for {companyName}. No quotation was accepted, purchase order committed, or email dispatched by this submission.
+        </Notice>
       ) : expired ? (
         <Notice tone="warn" title="This link has expired">
           Please contact {companyName} procurement and we will send a fresh request.
         </Notice>
-      ) : flags.submitted || already ? (
+      ) : already ? (
         <Notice tone="ok" title="Thank you — your quotation was received">
           {companyName} procurement will review your price and contact you if anything needs clarification.
         </Notice>
@@ -55,6 +61,7 @@ export default async function SupplierResponsePage({
       ) : (
         <>
           {flags.error ? <Notice tone="danger" title="Could not submit">{flags.error}</Notice> : null}
+          <Notice tone="warn" title="Historical response link">This form retains your submitted evidence only. It does not confirm pricing, create an order, or send a message.</Notice>
           <div className="mb-4 rounded-card border border-line bg-surface px-4 py-3 text-sm">
             <p className="text-xs text-muted">Requested by {companyName} · kindly quote:</p>
             {quote.items.map((item) => (

@@ -1,0 +1,87 @@
+import {RETIRED_PROCUREMENT_REASON} from "../src/lib/procurement/retiredWorkflow";
+import {readFileSync} from "node:fs";
+import {randomUUID,createHash} from "node:crypto";
+import {basename} from "node:path";
+import {expect,it} from "vitest";
+import {db} from "../src/lib/db";
+import {runWithTenant} from "../src/lib/tenant";
+import {ingestInboundMessage} from "../src/lib/workflow/enquiry";
+import {deriveIntakePolicy} from "../src/lib/procurement/defaultIntakePolicy";
+import {boundedBuyerWorkbook} from "../src/lib/procurement/buyerWorkbookCells";
+import {previewLegacyWorkbookTakeover,commitLegacyWorkbookTakeover} from "../src/lib/procurement/legacyWorkbookHandoffCommit";
+import {caseRequestSource} from "../src/lib/procurement/responsesAgent";
+import {inspectCaseOriginal,authorizeCaseOriginalSelection} from "../src/lib/procurement/caseOriginalEvidence";
+import {approvedOfficeDemand} from "../src/lib/procurement/responsesDemandOffice";
+import {saveBodyDemand} from "../src/lib/procurement/responsesDemand";
+it.skipIf(process.env.ARGUS_INCIDENT_WORKER_TEST!=="1")("atomic reviewed, paused, same-ID legacy workbook takeover; no fake model receipt or wake",async()=>{
+ expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
+ const file=process.env.ARGUS_VERIFIED_SAMPLE_XLSX!,raw=readFileSync(file);
+ expect(createHash("sha256").update(raw).digest("hex")).toBe(process.env.ARGUS_VERIFIED_SAMPLE_SHA);
+ const proof=await boundedBuyerWorkbook(raw);expect(proof).toHaveLength(19);
+ const org="org_mfbmt";
+ const actor=await db.user.create({data:{organizationId:org,email:"owner-handoff@example.invalid",name:"Local owner",passwordHash:"test-only-not-a-login",role:"OWNER",isActive:true}});
+ await runWithTenant({organizationId:org,userId:actor.id,source:"test"},async()=>{
+  const sales="reviewed-sales@example.invalid";
+  const pausedAt=new Date("2026-12-20T00:00:00Z");
+  await db.sourcingPolicy.upsert({where:{organizationId:org},create:{organizationId:org,pausedAt,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",outreachEnabled:false},update:{pausedAt,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",outreachEnabled:false}});
+  const connector=await db.mailboxConnection.create({data:{provider:"GMAIL",role:"SALES",status:"CONNECTED",address:sales}});
+  const {messageId}=await ingestInboundMessage({channel:"EMAIL",externalMessageId:randomUUID(),from:"controlled-buyer@example.invalid",to:sales,subject:"Please quote the following",body:"",nativeSalesOrigin:{provider:"GMAIL",address:sales,connectionId:connector.id},attachments:[{filename:basename(file),buffer:raw}]});
+  const msg=await db.message.findUniqueOrThrow({where:{id:messageId},include:{conversation:true,attachments:true}});expect(msg.attachments).toHaveLength(1);
+  const a=msg.attachments[0],e=await db.enquiry.create({data:{organizationId:org,publicRef:"LOCAL-OLD-HANDOFF",channel:"EMAIL",contactId:msg.conversation.contactId,conversationId:msg.conversationId,customerEmail:msg.fromAddress,rawText:"",status:"NEEDS_REVIEW",classification:"UNCLEAR",requiresReview:true,reviewReason:"Legacy review"}});
+  await db.message.update({where:{id:messageId},data:{enquiryId:e.id,processingStatus:"PROCESSED",classification:"UNCLEAR",classificationSource:"ai"}});
+  await db.attachment.update({where:{id:a.id},data:{enquiryId:e.id}});
+  // The fixture models terminal pre-cutover intake, never cancels live jobs.
+  await db.backgroundJob.updateMany({where:{organizationId:org,payloadJson:{contains:messageId}},data:{status:"COMPLETED",lockedBy:null,leaseExpiresAt:null}});
+  const ids:string[]=[];
+  for(const [i,r] of proof!.entries()){
+   const item=await db.enquiryItem.create({data:{organizationId:org,enquiryId:e.id,lineNo:i+1,sourceKey:"legacy:"+i,description:r.originalDescription,quantity:Number(r.cells[2]),unit:null,specSource:"EXTRACTED",reviewStatus:"NEEDS_REVIEW",missingFields:'["Unit","Operator"]',industrialSpecJson:'{"stale":true}',extractedJson:JSON.stringify({procurementEvidence:{sourceDocumentId:a.id,rowNumber:r.locator.row,description:r.originalDescription},rowReview:{flags:["governor_unavailable"]}})}});
+   ids.push(item.id);
+   await db.sourcingDiscoveryLine.create({data:{organizationId:org,enquiryId:e.id,enquiryItemId:item.id,status:"SKIPPED"}});
+  }
+  await db.sourcingOutreachPlan.create({data:{organizationId:org,enquiryId:e.id,status:"FROZEN",lineCount:0,supplierCount:0,hash:"recorded-empty-plan",planJson:JSON.stringify({suppliers:[],lines:[],duplicateContactGroups:[]})}});
+  const req={enquiryId:e.id,messageId,attachmentId:a.id};
+  await expect(previewLegacyWorkbookTakeover(req)).rejects.toThrow("HANDOFF_DOCUMENT_PROCESSOR_CONSENT_REQUIRED");
+  const policy=deriveIntakePolicy({sales,procurement:null,whatsapp:null,caseCalls:24,monthlyAed:10,research:false,outreach:false})!;
+  await db.appSetting.create({data:{organizationId:org,key:"procurement.agent.v1",value:JSON.stringify(policy)}});
+  const unauthorized=()=>runWithTenant({organizationId:org,source:"job"},()=>previewLegacyWorkbookTakeover(req));
+  await expect(unauthorized()).rejects.toThrow("HANDOFF_OWNER_SESSION_REQUIRED");
+  const first=await previewLegacyWorkbookTakeover(req);expect(first).toMatchObject({rowCount:19,paused:true,sendAllowed:false});
+  await db.enquiryItem.update({where:{id:ids[0]},data:{quantity:123456}});
+  await expect(commitLegacyWorkbookTakeover({...req,reviewedDigest:first.digest})).rejects.toThrow("HANDOFF_UNVERIFIED_OR_EDITED_ROW");
+  await db.enquiryItem.update({where:{id:ids[0]},data:{quantity:Number(proof![0].cells[2])}});
+  await expect(commitLegacyWorkbookTakeover({...req,reviewedDigest:first.digest})).rejects.toThrow("HANDOFF_STALE_REVIEW");
+  expect(await db.enquiryItem.count({where:{enquiryId:e.id,sourceKey:{startsWith:"responses:"}}})).toBe(0);
+  const emptyPlan=await db.sourcingOutreachPlan.findFirstOrThrow({where:{organizationId:org,enquiryId:e.id}});
+  await db.sourcingOutreachPlan.update({where:{id:emptyPlan.id},data:{planJson:JSON.stringify({suppliers:[{supplierId:"unverified"}],lines:[]})}});
+  await expect(previewLegacyWorkbookTakeover(req)).rejects.toThrow("HANDOFF_EXISTING_PLAN_PAYLOAD");
+  await db.sourcingOutreachPlan.update({where:{id:emptyPlan.id},data:{planJson:emptyPlan.planJson}});
+  const activeJob=await db.backgroundJob.create({data:{organizationId:org,type:"EXTRACT_ENQUIRY",payloadJson:JSON.stringify({enquiryId:e.id}),idempotencyKey:"handoff-stale-lease-test",status:"QUEUED"}});
+  await expect(previewLegacyWorkbookTakeover(req)).rejects.toThrow("HANDOFF_EXISTING_JOB_OR_EVIDENCE");
+  await db.backgroundJob.update({where:{id:activeJob.id},data:{status:"PARKED",attempts:1,type:"SEND_SUPPLIER_RFQ",progress:RETIRED_PROCUREMENT_REASON}});
+  await expect(previewLegacyWorkbookTakeover(req)).rejects.toThrow("HANDOFF_EXISTING_JOB_OR_EVIDENCE");
+  await db.backgroundJob.update({where:{id:activeJob.id},data:{type:"EXTRACT_ENQUIRY",attempts:2}});
+  await expect(previewLegacyWorkbookTakeover(req)).rejects.toThrow("HANDOFF_EXISTING_JOB_OR_EVIDENCE");
+  await db.backgroundJob.update({where:{id:activeJob.id},data:{attempts:1}});
+  const reviewed=await previewLegacyWorkbookTakeover(req);
+  expect(await commitLegacyWorkbookTakeover({...req,reviewedDigest:reviewed.digest})).toMatchObject({outcome:"COMMITTED_PAUSED",rowCount:19,sendAllowed:false});
+  expect(await commitLegacyWorkbookTakeover({...req,reviewedDigest:reviewed.digest})).toMatchObject({outcome:"ALREADY_COMMITTED",rowCount:19,sendAllowed:false});
+  const saved=await db.enquiryItem.findMany({where:{enquiryId:e.id},orderBy:{lineNo:"asc"}});expect(saved.map(r=>r.id)).toEqual(ids);
+  expect(saved.every((r,i)=>r.description===proof![i].cells[1]&&r.unit===null&&r.quantity===Number(proof![i].cells[2])&&r.inventoryStatus==="UNCHECKED"&&r.inventoryCheckedAt===null&&r.industrialSpecJson===(proof![i].technical?.industrialSpecJson??null))).toBe(true);
+  expect((await db.sourcingPolicy.findUniqueOrThrow({where:{organizationId:org}})).pausedAt?.toISOString()).toBe(pausedAt.toISOString());
+  expect(await db.sourcingOutreachPlan.count({where:{organizationId:org,enquiryId:e.id,status:"SUPERSEDED"}})).toBe(1);
+  const mem=JSON.parse((await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:"procurement.case.v2:"+e.id}})).value),run=JSON.parse((await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:"procurement.agent.run.v1:"+e.id}})).value);
+  expect(mem.history).toEqual([]);expect(mem.calls).toBe(0);expect(run.read).toBe(false);expect(run.boundMedia).toBeUndefined();
+  const job={enquiryId:e.id,jobId:"",workerId:"",attempt:0};
+  const current=await db.$transaction(tx=>caseRequestSource(tx,org,job));expect(current.data?.triage).toBe("PENDING");const src=current.data!;
+  const auth=await authorizeCaseOriginalSelection(org,e.id,src,src.attachments[0]);expect(auth).not.toBeNull();
+  const r=await inspectCaseOriginal(org,e.id,src,{attachmentId:a.id,sha256:a.sha256});expect(r.code).toBe("ORIGINAL_CELL_EVIDENCE");
+  const office=await approvedOfficeDemand(org,e.id,src,true);expect(office?.rows).toHaveLength(19);
+  // Real same-source adapter recognizes and preserves exactly the existing IDs.
+  const args={sourceId:a.id,worksheetRows:proof!.map(p=>p.locator.row)};
+  const verified=await db.$transaction(tx=>saveBodyDemand(tx,org,e.id,src,args,null,office));expect(verified.recordIds).toEqual(ids);
+  expect(await db.enquiryItem.count({where:{enquiryId:e.id}})).toBe(19);
+  expect(await db.outboundMessage.count({where:{organizationId:org}})).toBe(0);expect(await db.approval.count({where:{enquiryId:e.id}})).toBe(0);
+  expect(await db.backgroundJob.count({where:{organizationId:org,payloadJson:{contains:e.id},status:{in:["QUEUED","PROCESSING"]}}})).toBe(0);
+ });
+},120000);
+

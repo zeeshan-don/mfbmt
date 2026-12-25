@@ -104,33 +104,36 @@ describe("inbound message de-duplication", () => {
     expect(await db.message.count({ where: { externalMessageId } })).toBe(1);
   });
 
-  it("assigns distinct references to simultaneous availability enquiries and preserves them on retry", async () => {
-    const messages = ["M10 hex nuts", "M12 flat washers", "M8 threaded rods", "M10 drop-in anchors"].map((product) => ({
-      channel: "WHATSAPP" as const,
-      externalMessageId: `wa-availability-${randomUUID()}`,
-      from: "+971500000301",
-      body: `Do you have ${product} in stock?`,
-    }));
-    const ingested = await Promise.all(messages.map(ingestInboundMessage));
-    const results = await Promise.all(ingested.map(({ messageId }) => processInboundMessage(messageId!)));
-    expect(results.map(({ outcome }) => outcome)).toEqual(messages.map(() => "needs_review"));
-
-    const replay = await ingestInboundMessage(messages[0]);
-    expect(replay).toMatchObject({ duplicate: true, messageId: ingested[0].messageId });
-    expect(await processInboundMessage(replay.messageId!)).toEqual({
-      outcome: "enquiry_exists",
-      enquiryId: results[0].enquiryId,
-    });
-
-    const enquiries = await db.enquiry.findMany({
-      select: { publicRef: true, status: true },
-    });
-    expect(enquiries).toHaveLength(messages.length);
-    for (const enquiry of enquiries) {
-      expect(enquiry.publicRef).toMatch(/^ENQ-\d{4}-\d+$/);
-      expect(enquiry.status).toBe("NEEDS_REVIEW");
-    }
-    expect(new Set(enquiries.map(({ publicRef }) => publicRef)).size).toBe(messages.length);
+  it("assigns distinct native case references to simultaneous signed availability requests and preserves them on retry", async () => {
+    const {POST}=await import("../src/app/api/webhooks/whatsapp/route");
+    const {hmacSignature}=await import("../src/lib/crypto");
+    const {saveIntegration}=await import("../src/lib/integrations/store");
+    const {authorizedNativeWhatsAppFixture,recordingNativeWaPlanner}=await import("./fixtures/nativeWaRecording");
+    const number="100000000000904",org="org_mfbmt";
+    await saveIntegration({key:"WHATSAPP",status:"CONNECTED",secrets:{ACCESS_TOKEN:"fixture-token",WABA_ID:"fixture-waba",PHONE_NUMBER_ID:number}});
+    await authorizedNativeWhatsAppFixture(org,number);
+    const fixtures=["M10 hex nuts","M12 flat washers","M8 threaded rods","M10 drop-in anchors"].map(product=>({id:"wa-availability-"+randomUUID(),body:"Do you have "+product+" in stock?"}));
+    const now=String(Math.floor(Date.now()/1000));
+    const delivery=(f:typeof fixtures[number])=>{
+      const body=JSON.stringify({object:"whatsapp_business_account",entry:[{id:"fixture-waba",changes:[{field:"messages",value:{messaging_product:"whatsapp",metadata:{phone_number_id:number},messages:[{id:f.id,from:"971500000301",timestamp:now,type:"text",text:{body:f.body}}]}}]}]});
+      return POST(new Request("http://127.0.0.1/api/webhooks/whatsapp",{method:"POST",body,headers:{"content-type":"application/json","x-hub-signature-256":hmacSignature("test-app-secret",body)}}));
+    };
+    try{
+      const delivered=await Promise.all(fixtures.map(delivery));expect(delivered.every(r=>r.status===200)).toBe(true);
+      const raw=await Promise.all(fixtures.map(f=>db.message.findFirstOrThrow({where:{externalMessageId:f.id}})));
+      const results=await Promise.all(raw.map(({id})=>processInboundMessage(id)));
+      expect(results.map(({outcome})=>outcome)).toEqual(fixtures.map(()=>"neutral_case_created"));
+      const planner=recordingNativeWaPlanner(new Map(fixtures.map(f=>[f.body,{body:f.body,disposition:"INSUFFICIENT" as const}])));
+      try{await planner.run(org,fixtures.length);}finally{planner.restore();}
+      const replay=await delivery(fixtures[0]);expect(await replay.json()).toMatchObject({processed:[{outcome:"duplicate"}]});
+      expect(await processInboundMessage(raw[0].id)).toEqual({outcome:"enquiry_exists",enquiryId:results[0].enquiryId});
+      const enquiries=await db.enquiry.findMany({select:{id:true,publicRef:true,status:true,requiresReview:true}});
+      expect(enquiries).toHaveLength(fixtures.length);
+      for(const e of enquiries){expect(e.publicRef).toMatch(/^CASE-\d{4}-\d+$/);expect(e).toMatchObject({status:"NEEDS_REVIEW",requiresReview:true});}
+      expect(new Set(enquiries.map(({publicRef})=>publicRef)).size).toBe(fixtures.length);
+      expect(planner.trace.filter(x=>x.tool==="request_record_case_disposition")).toHaveLength(fixtures.length);
+      expect(await db.enquiryItem.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);expect(await db.approval.count()).toBe(0);
+    }finally{await db.appSetting.deleteMany({where:{organizationId:org,key:"procurement.agent.v1"}});}
   });
 
   it("does not store the body of a family message or create an enquiry", async () => {
@@ -155,7 +158,7 @@ describe("inbound message de-duplication", () => {
   });
 });
 
-it("retains source-row evidence through database retrieval and an owner subtype correction", async () => {
+it("retains prior-classified CSV source-row evidence through database retrieval and an owner subtype correction", async () => {
   const description = "NUT PART NO: NT33108 SIZE 8MM";
   const ingested = await ingestInboundMessage({
     channel: "EMAIL",
@@ -165,7 +168,8 @@ it("retains source-row evidence through database retrieval and an owner subtype 
     body: "Please quote the attached fasteners.",
     attachments: [{ filename: "fasteners.csv", buffer: Buffer.from(`DESCRIPTION,QTY,UOM\n${description},2500,PCS\n`) }],
   });
-  const { enquiryId } = await processInboundMessage(ingested.messageId);
+  const {seedPreCutoverClassifiedEnquiryForRegression} = await import("./fixtures/preCutoverClassifiedEnquiry");
+  const enquiryId = await seedPreCutoverClassifiedEnquiryForRegression("org_mfbmt", ingested.messageId, "previously-classified");
   expect(enquiryId).toBeTruthy();
   expect(await extractEnquiryById(enquiryId!)).toMatchObject({ items: 1, requiresReview: true });
 

@@ -30,6 +30,7 @@ export type ScheduledRunStats = {
   startedAt: string;
   finishedAt: string;
   claimed: number;
+  parked?: number;
   completed: number;
   retried: number;
   deadLettered: number;
@@ -80,6 +81,7 @@ export async function drainScheduledWork(options: DrainOptions): Promise<Schedul
   const plan = options.recurring ?? ensureRecurringJobs;
 
   let claimed = 0;
+  let parked = 0;
   let completed = 0;
   let retried = 0;
   let deadLettered = 0;
@@ -132,6 +134,7 @@ export async function drainScheduledWork(options: DrainOptions): Promise<Schedul
           if (!result.ran) return;
           claimed += 1;
           if (result.outcome === "completed") completed += 1;
+          else if (result.outcome === "parked") parked += 1;
           else if (result.outcome === "retry") retried += 1;
           else if (result.outcome === "failed") deadLettered += 1;
           else if (result.outcome === "lost") lostLease += 1;
@@ -153,6 +156,7 @@ export async function drainScheduledWork(options: DrainOptions): Promise<Schedul
     startedAt: startedAt.toISOString(),
     finishedAt: new Date(now()).toISOString(),
     claimed,
+    parked,
     completed,
     retried,
     deadLettered,

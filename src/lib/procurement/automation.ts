@@ -1,3 +1,5 @@
+import { retiredSupplierQuoteEntry } from "./retiredSupplierQuoteEntry";
+import { RETIRED_PROCUREMENT_REASON } from "./retiredWorkflow";
 import { db } from "@/lib/db";
 import { requireTenantId } from "@/lib/tenant";
 import { writeAudit } from "@/lib/audit";
@@ -773,19 +775,7 @@ export async function afterSupplierOffer(input: {
   quoteId: string;
   replyId?: string | null;
 }): Promise<void> {
-  const { hasUnattendedPolicy } = await import("../unattended/policy");
-  if (await hasUnattendedPolicy().catch(() => false)) {
-    const routed = await db.supplierQuote.findUnique({
-      where: { id: input.quoteId },
-      select: { enquiryId: true, enquiryItem: { select: { enquiryId: true } } },
-    });
-    const enquiryId = routed?.enquiryId ?? routed?.enquiryItem?.enquiryId ?? null;
-    if (enquiryId) {
-      const { runUnattendedForEnquiry } = await import("../unattended/orchestrator");
-      await runUnattendedForEnquiry(enquiryId).catch(() => undefined);
-    }
-    return;
-  }
+  if (await retiredSupplierQuoteEntry(input.quoteId,"offer")) return;
   const quote = await db.supplierQuote.findUnique({
     where: { id: input.quoteId },
     include: { enquiryItem: { select: { enquiryId: true, id: true } }, items: true },
@@ -812,142 +802,9 @@ export async function afterSupplierOffer(input: {
   });
 }
 
-export async function requestVerbalConfirmation(input: { buyerOfferId: string }, client: any = db): Promise<{ ok: boolean; quoteId?: string; sent?: boolean; detail: string }> {
-  const { hasUnattendedPolicy } = await import("../unattended/policy");
-  if (await hasUnattendedPolicy().catch(() => false)) {
-    return { ok: false, detail: "Unattended sourcing policy is enabled; legacy verbal confirmation is disabled." };
-  }
-  const organizationId = await requireTenantId();
-  const offer = await db.buyerOffer.findFirst({ where: { id: input.buyerOfferId, organizationId } });
-  if (!offer || !offer.awaitingConfirmation) return { ok: false, detail: "No awaiting verbal offer." };
-  const policy = await getProcurementAutomationPolicy(organizationId);
-  if (!policy.autoVerbalConfirmation) return { ok: false, detail: "Policy does not allow verbal confirmation." };
-
-  if (!offer.enquiryItemId) return { ok: false, detail: "Purchase line is ambiguous." };
-  const item = await db.enquiryItem.findFirst({ where: { id: offer.enquiryItemId, organizationId, retiredAt: null } });
-  if (!item) return { ok: false, detail: "Purchase line not found." };
-
-  let supplier = offer.supplierId
-    ? await db.supplier.findFirst({ where: { id: offer.supplierId, organizationId } })
-    : null;
-  if (!supplier && offer.supplierName) {
-    const matches = await db.supplier.findMany({ where: { organizationId, name: offer.supplierName } });
-    if (matches.length !== 1) return { ok: false, detail: "Supplier contact is ambiguous." };
-    supplier = matches[0];
-  }
-  if (!supplier || supplier.identityStatus !== "VERIFIED" || !supplier.email) {
-    return { ok: false, detail: "No verified supplier contact." };
-  }
-
-  const existing = await db.supplierQuote.findFirst({
-    where: { organizationId, supplierId: supplier.id, enquiryItemId: item.id, kind: "VERBAL_CONFIRMATION", status: { not: "EXPIRED" } },
-    orderBy: { createdAt: "desc" },
-  });
-  if (existing) {
-    return { ok: true, quoteId: existing.id, sent: ["SENT", "RESPONDED"].includes(existing.status), detail: "A confirmation request already exists." };
-  }
-
-  const crypto = await import("node:crypto");
-  const token = crypto.randomBytes(24).toString("base64url");
-  const correlationToken = crypto.randomBytes(8).toString("hex").toUpperCase();
-  const currency = offer.currency ?? "AED";
-  const buyerTerms = parseJson<Record<string, unknown>>(offer.termsJson, {});
-  const priceBasis = typeof buyerTerms.priceBasis === "string" ? buyerTerms.priceBasis : null;
-  const paymentTerms = typeof buyerTerms.paymentTerms === "string" ? buyerTerms.paymentTerms : null;
-  const quantity = item.quantity ?? 1;
-  const unit = item.unit ?? "pcs";
-  const subject = `Written confirmation requested — ${item.description}`.slice(0, 180);
-  const body = [
-    `Dear ${supplier.name},`,
-    "",
-    "We are recording a verbal agreement and need your written confirmation.",
-    "",
-    "Please confirm the following terms:",
-    `- Item: ${item.description}`,
-    `- Quantity: ${quantity} ${unit}`,
-    `- Price: ${offer.price ?? ""} ${currency}`,
-    `- Scope: ${offer.scope ?? item.description}`,
-    priceBasis ? `- Delivery: ${priceBasis}` : "- Delivery terms",
-    paymentTerms ? `- Payment terms: ${paymentTerms}` : "- Payment terms",
-    "",
-    "Please reply to this email confirming the terms above, or state any changes.",
-    "",
-    `Reference: RFQ-${correlationToken}`,
-  ].join("\n");
-
-  const quote = await db.supplierQuote.create({
-    data: {
-      organizationId,
-      kind: "VERBAL_CONFIRMATION",
-      supplierId: supplier.id,
-      enquiryItemId: item.id,
-      token,
-      correlationToken,
-      status: "AWAITING_APPROVAL",
-      expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
-      subject,
-      messageBody: body,
-      sentTo: supplier.email,
-      channel: "email",
-      requestedTermsJson: stringifyJson({ buyerOfferId: offer.id, buyerOfferVersion: offer.version, verbalConfirmation: true }),
-      items: {
-        create: [
-          {
-            organizationId,
-            description: item.description,
-            quantity,
-            unit,
-          },
-        ],
-      },
-    },
-  });
-
-  const approval = await client.approval.create({
-    data: {
-      organizationId,
-      type: "SUPPLIER_QUOTE_SEND",
-      entityType: "SupplierQuote",
-      entityId: quote.id,
-      enquiryId: offer.enquiryId,
-      status: "PENDING",
-      requestedBy: "Orchestrator",
-      payloadJson: stringifyJson({ supplier: supplier.name, subject, body, to: supplier.email, channel: "email" }),
-    },
-  });
-
-  let sent = false;
-  let delegated = false;
-  let sendDetail: string | undefined;
-  const approved = await client.approval.updateMany({
-    where: { id: approval.id, status: "PENDING" },
-    data: { status: "APPROVED", decidedAt: new Date(), reason: "Standing procurement policy: verbal confirmation." },
-  });
-  if (approved.count === 1) {
-    const { sendSupplierQuoteRequest } = await import("@/lib/workflow/supplierQuotes");
-    const result = await sendSupplierQuoteRequest(quote.id);
-    delegated = result.disposition === "DELEGATED";
-    sent = result.ok && !delegated;
-    sendDetail = result.detail;
-    if (!result.ok) {
-      await client.approval.updateMany({
-        where: { id: approval.id, status: "APPROVED" },
-        data: { status: "PENDING", decidedAt: null, reason: result.detail.slice(0, 500) },
-      });
-      await db.supplierQuote.update({
-        where: { id: quote.id },
-        data: { status: "AWAITING_APPROVAL", lastError: result.detail.slice(0, 600) },
-      });
-    }
-  }
-
-  await writeAudit({
-    action: sent ? "procurement.verbal_confirmation_sent" : delegated ?
-      "procurement.verbal_confirmation_delegated" : "procurement.verbal_confirmation_approval_required",
-    entityType: "SupplierQuote",
-    entityId: quote.id,
-    actorLabel: "Orchestrator",
-    meta: { buyerOfferId: offer.id, sent, delegated },
-  });
-  return { ok: true, quoteId: quote.id, sent, detail: sent ? "Confirmation request sent." : sendDetail ?? "Confirmation request needs approval." };
+/** Historical request entry, retained as a deterministic refusal for old callers.
+ * A verbal note does not authorize a new supplier quote, approval or email. */
+export async function requestVerbalConfirmation(_input: { buyerOfferId: string }, _client: unknown = db): Promise<{ ok: boolean; quoteId?: string; sent?: boolean; detail: string }> {
+  await requireTenantId();
+  return { ok: false, sent:false, detail: RETIRED_PROCUREMENT_REASON };
 }

@@ -1,3 +1,4 @@
+import {confirmedParkedManualReceipt} from "@/lib/procurement/retiredManualEvidence";
 import { requireUser } from "@/lib/auth";
 import { Button, ButtonLink, Card, CardHeader, Notice, PageHeader, inputClass, textareaClass } from "@/components/ui";
 import { createManualEnquiryAction } from "@/app/actions/intake";
@@ -7,10 +8,11 @@ export const dynamic = "force-dynamic";
 export default async function NewEnquiryPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string }>;
+  searchParams: Promise<{ error?: string;retained?:string }>;
 }) {
-  await requireUser();
-  const { error } = await searchParams;
+  const user=await requireUser();
+  const { error,retained } = await searchParams;
+  const saved=retained?await confirmedParkedManualReceipt(user.organizationId,user.id,retained):null;
 
   return (
     <div className="space-y-5">
@@ -21,6 +23,7 @@ export default async function NewEnquiryPage({
       />
 
       {error ? <Notice tone="danger" title="Could not add the request">{error}</Notice> : null}
+      {saved?<Notice tone="ok" title="Original request retained">The submitted evidence is saved for the company owner. No enquiry automation, quotation, order or email was executed. {!saved.complete?"Some files could not be retained; keep the original attachments. ":null}{user.role==="OWNER"?<a className="underline" href={`/activity?retained=${encodeURIComponent(retained!)}#retained-procurement-sources`}>View retained evidence</a>:null}</Notice>:null}
 
       <Card>
         <CardHeader
@@ -67,9 +70,9 @@ export default async function NewEnquiryPage({
 
           <div className="flex items-center justify-between gap-3 border-t border-line pt-3">
             <p className="text-[11px] text-muted">
-              The request is read and checked against stock automatically. Incomplete product details will be flagged for you instead of guessed.
+              The request is retained as original evidence. This manual input is not yet supported by the native procurement agent; nothing will be sent or committed.
             </p>
-            <Button variant="primary">Add request</Button>
+            <Button variant="primary">Retain request</Button>
           </div>
         </form>
       </Card>

@@ -1,3 +1,4 @@
+import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
 
 import { randomUUID } from "node:crypto";
 import ExcelJS from "exceljs";
@@ -26,7 +27,7 @@ async function rfqWorkbook(rows: number) {
 }
 
 describe("unknown sender email with an Excel RFQ attachment is read", () => {
-  it("does not block an UNKNOWN sender's empty-body email with a formula-numbered, wide Excel RFQ", async () => {
+  it("protects new unprovisioned mail and can still read an already-classified legacy Excel RFQ", async () => {
     if (!(await db.sourcingPolicy.count())) {
       await db.sourcingPolicy.create({ data: { organizationId: "org_mfbmt", outreachEnabled: false, commercialWorkflow: "OWNER_APPROVAL" } });
     }
@@ -37,8 +38,8 @@ describe("unknown sender email with an Excel RFQ attachment is read", () => {
       attachments: [{ filename: "SS MATERIAL.xlsx", buffer: await rfqWorkbook(6) }],
     });
     const processed = await processInboundMessage(messageId);
-    expect(processed.enquiryId).toBeTruthy();
-    const enquiryId = processed.enquiryId!;
+    expect(processed).toMatchObject({outcome:"agent_policy_held"});
+    const enquiryId = await seedPreCutoverClassifiedEnquiryForRegression("org_mfbmt",messageId);
     const contact = await db.contact.findFirst({ where: { email: from }, select: { kind: true } });
     expect(contact?.kind ?? "UNKNOWN").toBe("UNKNOWN");
 

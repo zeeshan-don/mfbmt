@@ -1,0 +1,48 @@
+import {randomUUID} from "node:crypto";
+import ExcelJS from "exceljs";
+import {it,expect,vi} from "vitest";
+import {db} from "../src/lib/db";
+import {ingestInboundMessage,processInboundMessage} from "../src/lib/workflow/enquiry";
+import {readHeldSalesMail} from "../src/lib/email/unmatchedProcurementReading";
+it("reads provider authentication failures and duplicate business identities locally only after native admission holds",async()=>{
+ expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");expect(process.env.ARGUS_TRANSPORT).toBe("recording");
+ const org="org_mfbmt",sales="sales@local.invalid";
+ const conn=await db.mailboxConnection.create({data:{organizationId:org,provider:"GMAIL",role:"SALES",status:"CONNECTED",address:sales}});
+ await db.sourcingPolicy.upsert({where:{organizationId:org},create:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false},update:{commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false}});
+ await db.appSetting.upsert({where:{organizationId_key:{organizationId:org,key:"procurement.agent.v1"}},create:{organizationId:org,key:"procurement.agent.v1",value:"{}"},update:{value:"{}"}});
+ const policy={enabled:true,processor:"OPENAI_RESPONSES",agentFirst:{enabled:true,maxCalls:8,maxUsd:0.5},allowSalesText:true,mailbox:sales,allowSalesDocuments:true,scopedOriginalsAtIntake:true,allowFirstContactTriage:true};
+ const config=async(p:unknown)=>db.appSetting.update({where:{organizationId_key:{organizationId:org,key:"procurement.agent.v1"}},data:{value:JSON.stringify(p)}});
+ await config(policy);
+ const workbook=new ExcelJS.Workbook(),sheet=workbook.addWorksheet("Items");sheet.addRow(["Sr. No.","Description","Final Qty"]);sheet.addRow([1,"M6 hex nut DIN 934 zinc-plated steel",10]);const bytes=Buffer.from(await workbook.xlsx.writeBuffer());
+ const fetch=vi.fn(()=>{throw Error("network disallowed")});vi.stubGlobal("fetch",fetch);
+ const ingest=(from:string,headers:Record<string,string>)=>ingestInboundMessage({channel:"EMAIL",externalMessageId:randomUUID(),from,to:sales,subject:"Please quote the following items",body:"Please quote the attached product schedule.",nativeSalesOrigin:{provider:"GMAIL",address:sales,connectionId:conn.id},headers,attachments:[{filename:"fixture.xlsx",buffer:bytes}]});
+ try{
+ const bad=await ingest("failed-auth@local.invalid",{"Authentication-Results":"fixture; dmarc=fail"});
+ expect(JSON.parse((await db.message.findUniqueOrThrow({where:{id:bad.messageId}})).rawMeta??"{}").nativePendingCutoverV1).toBe(true);
+ expect((await processInboundMessage(bad.messageId)).outcome).toBe("agent_source_held");
+ expect(await readHeldSalesMail(bad.messageId)).toBe("ALREADY_READ");
+ const dup="duplicate-business@local.invalid";
+ await db.contact.createMany({data:[{organizationId:org,email:dup,kind:"CUSTOMER"},{organizationId:org,email:dup,kind:"SUPPLIER"}]});
+ const duplicate=await ingest(dup,{});
+ expect((await processInboundMessage(duplicate.messageId)).outcome).toBe("agent_source_held");
+ const newsletter=await ingest("list-header@local.invalid",{"List-Unsubscribe":"<mailto:unsubscribe@example.invalid>"});
+ expect((await processInboundMessage(newsletter.messageId)).outcome).toBe("agent_source_held");
+ const auto=await ingest("auto-header@local.invalid",{"Auto-Submitted":"auto-generated"});
+ expect((await processInboundMessage(auto.messageId)).outcome).toBe("agent_source_held");
+ const results=(await db.appSetting.findMany({where:{key:{startsWith:"procurement.held-sales-reading.v1:"}}})).map(x=>JSON.parse(x.value));
+ expect(results).toHaveLength(4);
+ expect(results.every(r=>r.scope==="HELD_SALES_READ_ONLY"&&r.sendAllowed===false&&r.commercialUse===false&&r.attachments[0]?.kind==="XLSX_ROWS_READ"&&r.attachments[0].certainRows===1)).toBe(true);
+ expect(await db.enquiry.count()).toBe(0);expect(await db.supplierThread.count()).toBe(0);expect(await db.approval.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);expect(await db.aiUsage.count()).toBe(0);
+ const m=await db.message.findUniqueOrThrow({where:{id:bad.messageId}});expect(m.processingStatus).toBe("NEEDS_REVIEW");expect(m.enquiryId).toBeNull();expect(m.classificationSource).toBeNull();
+ const privateMail=await ingest("private-held@local.invalid",{"Authentication-Results":"fixture; dkim=fail"});
+ await db.excludedContact.create({data:{organizationId:org,identifier:"private-held@local.invalid",category:"PERSONAL"}});
+ expect((await processInboundMessage(privateMail.messageId)).outcome).toBe("ignored_personal");
+ expect(await readHeldSalesMail(privateMail.messageId)).toBe("HELD");
+ await config({...policy,allowSalesText:false});
+ const denied=await ingest("revoked@local.invalid",{"Authentication-Results":"fixture; dkim=fail"});
+ expect((await processInboundMessage(denied.messageId)).outcome).toBe("agent_source_held");
+ expect(await readHeldSalesMail(denied.messageId)).toBe("HELD");
+ expect(await db.appSetting.count({where:{key:{startsWith:"procurement.held-sales-reading.v1:"}}})).toBe(4);
+ expect(fetch).not.toHaveBeenCalled();
+ }finally{vi.unstubAllGlobals();}
+},60000);

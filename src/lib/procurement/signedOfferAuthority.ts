@@ -1,10 +1,11 @@
+import {procurementRequestSourceVersion} from "./requestSourceVersion";
 import {isStockStale,availableQuantity} from "../inventory/matching";
 import {Prisma} from "@prisma/client";
 import {requireTenantId} from "../tenant";
 import {parseEmailAddress} from "../intake/identity";
 import {procurementUnit} from "../catalog/procurementUnits";
 import {parseJson} from "../json";
-import {verifyCompanyEvidence,bodySha,sellerQuote,type QuoteClaim} from "./firmEvidenceWire";
+import {verifyCompanyEvidence,bodySha,ordinarySellerQuote,type OrdinaryQuoteClaim} from "./firmEvidenceWire";
 import {buyerCatalogueState} from "./buyerCatalogue";
 import {scopeRetainedCustomerEmail,type StoredHtmlReplyScope} from "../email/inboundBody";
 import {hasRecordedEmailAuthenticationFailure} from "../workflow/unknownSenderImageHold";
@@ -21,8 +22,14 @@ export async function partnerAuthorityState(tx:FirmClient & Pick<Prisma.Transact
  const latest=await tx.sourcingOfferVersion.findFirst({where:{organizationId:v.organizationId,threadId:v.threadId,enquiryItemId:v.enquiryItemId},orderBy:{version:"desc"},select:{id:true}});
  if(latest?.id!==v.id)return "BLOCKED";
  const snap=await verifiedPartnerOffer(tx,{org:v.organizationId,enquiryId:v.enquiryId,threadId:v.threadId,itemId:v.enquiryItemId,replyId:v.sourceReplyId,eventId:a.eventId,price:String(v.unitPrice),currency:v.currency});
- if(!snap||snap.sourceId!==a.sourceId||snap.proofDigest!==a.digest||snap.catalogueDigest!==a.catalogueDigest||snap.quoteNumber!==a.quoteNumber||snap.revision!==a.revision||!v.validityDate||snap.validUntil.valueOf()!==v.validityDate.valueOf()||v.paymentTerms!==snap.paymentTerms||v.priceBasis!=="DELIVERED"||String(v.freightPerShipment)!=="0"||v.quantityAvailable!==snap.offer.available||v.moq!==snap.offer.moq||v.packSize!==snap.offer.pack||v.leadTimeDays!==snap.offer.leadDays)return "BLOCKED";
+ if(!snap||snap.sourceId!==a.sourceId||snap.proofDigest!==a.digest||snap.catalogueDigest!==a.catalogueDigest||snap.quoteNumber!==a.quoteNumber||snap.revision!==a.revision||!v.validityDate||snap.validUntil.valueOf()!==v.validityDate.valueOf()||v.paymentTerms!==snap.paymentTerms||v.priceBasis!==(snap.shipmentCharge?"EX_WORKS":"DELIVERED")||String(v.freightPerShipment)!==String(snap.shipmentCharge?new Prisma.Decimal(snap.shipmentCharge.amount):0)||!freightEvidenceMatches(v.evidenceJson,snap.freightEvidence)||snap.shipmentCharge&&(snap.shipmentCharge.supplierId!==v.supplierId||JSON.stringify(parseJson<{shipmentCharge?:unknown}>(v.evidenceJson,{}).shipmentCharge)!==JSON.stringify(snap.shipmentCharge))||v.quantityAvailable!==snap.offer.available||v.moq!==snap.offer.moq||v.packSize!==snap.offer.pack||v.leadTimeDays!==snap.offer.leadDays)return "BLOCKED";
  return "VERIFIED";
+}
+type FreightEvidence=NonNullable<ReturnType<typeof import("./ordinaryMail").ordinaryExwFreightEvidence>>;
+function freightEvidenceMatches(json:string,expected:FreightEvidence|null){
+ const evidence=parseJson<Record<string,unknown>>(json,{});
+ if(!expected)return evidence.quoteWideExw===undefined&&evidence.quoteWideSingleShipment===undefined;
+ return ["quoteWideExw","quoteWideSingleShipment","standardCharges"].every(k=>JSON.stringify(evidence[k])===JSON.stringify(expected[k as keyof FreightEvidence]));
 }
 type NativeTerms={destination:string;currency:string;requiredDelivery:string|null;permittedPayments:string[]};
 function nativeTerms(enq:{deliveryLocation:string|null;deliveryDate:Date|null;currency:string|null;organization:{defaultCurrency:string}},policy:Policy):NativeTerms|null{
@@ -38,7 +45,7 @@ async function ordinaryNativeAuthority(tx:FirmClient,a:{org:string;enquiryId:str
  const age=(d:Date|null)=>d instanceof Date&&Number.isFinite(d.valueOf())&&d<=sentAt&&sentAt.valueOf()-d.valueOf()<=30*86400000;
  if(!pin||a.supplierIsDemo||!age(a.verifiedAt)||!policy.allowSalesText||!policy.mailbox)return null;
  const [m,i]=await Promise.all([
-  tx.message.findFirst({where:{organizationId:org,enquiryId,id:buyerSourceId,direction:"INBOUND",channel:"EMAIL"},select:{id:true,body:true,bodyHash:true,subject:true,rawMeta:true,fromAddress:true,bodyRetained:true,skipReason:true,receivedAt:true,attachments:{select:{id:true,sha256:true,sizeBytes:true},orderBy:{id:"asc"}}}}),
+  tx.message.findFirst({where:{organizationId:org,enquiryId,id:buyerSourceId,direction:"INBOUND",channel:"EMAIL"},select:{id:true,body:true,bodyHash:true,subject:true,rawMeta:true,bodyTablesJson:true,fromAddress:true,bodyRetained:true,skipReason:true,receivedAt:true,attachments:{select:{id:true,sha256:true,sizeBytes:true},orderBy:{id:"asc"}}}}),
   tx.enquiryItem.findFirst({where:{organizationId:org,enquiryId,id:itemId,retiredAt:null},select:{id:true,description:true,quantity:true,unit:true,sourceKey:true,sourceRef:true,rawText:true,extractedJson:true,matchedStockJson:true,matchedProductId:true,stockMatchStatus:true,inventoryCheckedAt:true,stockIsStale:true,quantityFromStock:true,quantityToSource:true}})
  ]);
  if(!m?.bodyRetained||!m.body||m.skipReason||m.attachments.length!==0||m.receivedAt>sentAt||bodySha(m.body)!==m.bodyHash||parseEmailAddress(m.fromAddress??"")?.toLowerCase()!==a.buyer||!i||i.description!==a.wording||i.quantity!==frozen.quantity||procurementUnit(i.unit??"")!==unit)return null;
@@ -47,7 +54,7 @@ async function ordinaryNativeAuthority(tx:FirmClient,a:{org:string;enquiryId:str
  if(!meta||meta.excludedCategory||meta.attachmentFetchIncomplete||meta.authoredInlineAttachmentAmbiguous||meta.bodyTruncated||hasRecordedEmailAuthenticationFailure(meta.emailHeaders)||Object.entries(meta.emailHeaders??{}).some(([k,v])=>/^list-unsubscribe/i.test(k)||(/^auto-submitted$/i.test(k)&&v.trim().toLowerCase()!=="no"))||!origin||typeof origin.address!=="string"||typeof origin.connectionId!=="string"||!["GMAIL","MICROSOFT365"].includes(origin.provider)||origin.address.toLowerCase()!==policy.mailbox.toLowerCase()||!await tx.mailboxConnection.findFirst({where:{organizationId:org,id:origin.connectionId,role:"SALES",status:"CONNECTED",provider:origin.provider,address:{equals:origin.address,mode:"insensitive"}},select:{id:true}}))return null;
  const authored=scopeRetainedCustomerEmail(m.body,m.subject,meta.htmlReplyScope);
  if(authored.ambiguousHtml||authored.hasHistoricalBody)return null;
- const sv=bodySha(JSON.stringify([m.id,m.bodyHash,bodySha(m.subject??""),m.attachments.map(f=>[f.id,f.sha256,f.sizeBytes]),bodySha(m.rawMeta??"")]));
+ const sv=procurementRequestSourceVersion(m);
  const e=parseJson<{engine?:string;sourceId?:string;sourceVersion?:string;sourceLine?:number;level?:string;descriptionEvidence?:string;quantityText?:string;unitText?:string}>(i.extractedJson,{});
  const c=parseJson<{engine?:string;sourceVersion?:string;coverage?:{id?:string;status?:string;basis?:string;match?:string;productId?:string;fromStock?:number;toSource?:number;checkedAt?:string}}>(i.matchedStockJson,{}),cov=c.coverage;
  const ln=e.sourceLine,raw=typeof ln==="number"&&Number.isInteger(ln)&&ln>0?authored.body.split(/\r?\n/)[ln-1]:null;
@@ -111,8 +118,8 @@ export async function verifiedPartnerOffer(tx:FirmClient,k:Keys){
  if(!ev?.receivedAt||!d?.complete||!d.proofDigest||d.replyId!==replyId||ev.senderAddress?.toLowerCase()!==policy.procurementMailbox.toLowerCase())return null;
  const key="procurement.partner.reply.v1:"+eventId,seller=ev.recipient.toLowerCase(),evidence=await tx.appSetting.findFirst({where:{organizationId:org,key}});
  if(!evidence||bodySha(evidence.value)!==d.proofDigest)return null;
- let quote:QuoteClaim|null=null;
- if(d.ordinary){const w=parseJson<{kind?:string;domain?:string;rawDigest?:string;attachmentDigest?:string|null;claim?:unknown}>(evidence.value,{}),q=sellerQuote.safeParse(w.claim);
+ let quote:OrdinaryQuoteClaim|null=null;
+ if(d.ordinary){const w=parseJson<{kind?:string;domain?:string;rawDigest?:string;attachmentDigest?:string|null;claim?:unknown}>(evidence.value,{}),q=ordinarySellerQuote.safeParse(w.claim);
   if(w.kind!=="ORDINARY_DOMAIN_MAIL_V1"||!q.success||w.rawDigest!==q.data.jti||w.attachmentDigest!==(d.doc?.sha256??null)||q.data.aud!=="argus-procurement:"+org||q.data.exp*1000<=Date.now()||q.data.iat!==Math.floor(ev.receivedAt.valueOf()/1000))return null;
   const t=await tx.supplierThread.findFirst({where:{organizationId:org,id:threadId,enquiryId},select:{supplierId:true}});if(!t||!w.domain||(await import("./ordinaryMail")).ordinaryContact(policy,t.supplierId,seller,ev.receivedAt)?.domain!==w.domain)return null;
   quote=q.data;
@@ -163,5 +170,8 @@ export async function verifiedPartnerOffer(tx:FirmClient,k:Keys){
  }
  const stock=await tx.inventoryStock.findMany({where:{organizationId:org,productId},select:{quantityOnHand:true,quantityReserved:true,lastUpdatedAt:true}}),now=new Date();
  if(!stock.length||stock.some(r=>isStockStale(r.lastUpdatedAt,now)||r.lastUpdatedAt>now||!Number.isFinite(r.quantityOnHand)||!Number.isFinite(r.quantityReserved)||r.quantityReserved<0)||Math.min(match[0].quantity,stock.reduce((sum,r)=>sum+availableQuantity(r.quantityOnHand,r.quantityReserved),0))!==match[0].fromStock)return null;
- return {offer,tax:quote.tax,leadBasis:quote.leadBasis,validUntil:new Date(quote.exp*1000),paymentTerms:quote.paymentTerms,destination:quote.destination,revision:quote.revision,quoteNumber:quote.quoteNumber,sourceId:quote.jti,proofDigest:d.proofDigest,catalogueDigest,productId};
+ const freightEvidence=quote.version===2?(await import("./ordinaryMail")).ordinaryExwFreightEvidence(quote):null;
+ if(quote.version===2&&(!d.ordinary||!freightEvidence||offer.currency!=="AED"||quote.lines.some(l=>l.currency!=="AED")))return null;
+ const shipmentCharge=quote.version===2?{kind:"SUPPLIER_PAYABLE_SHIPMENT" as const,amount:quote.freightTerms.amount,currency:quote.freightTerms.currency,quoteScope:bodySha(JSON.stringify([org,enquiryId,threadId,replyId,eventId,quote.quoteNumber,quote.revision,quote.destination,quote.lines,quote.freightTerms])),proofDigest:d.proofDigest,supplierId:supplier.id,supplierAddress:seller}:undefined;
+ return {offer,tax:quote.tax,leadBasis:quote.leadBasis,validUntil:new Date(quote.exp*1000),paymentTerms:quote.paymentTerms,destination:quote.destination,revision:quote.revision,quoteNumber:quote.quoteNumber,sourceId:quote.jti,proofDigest:d.proofDigest,catalogueDigest,productId,freightEvidence,shipmentCharge,deliveryBasis:shipmentCharge?"EXW_SUPPLIER_FREIGHT" as const:"DELIVERED" as const};
 }

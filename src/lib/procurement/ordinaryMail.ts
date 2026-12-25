@@ -1,10 +1,11 @@
 import {createHash} from "node:crypto";
 import {Resolver} from "node:dns/promises";
-import {simpleParser} from "mailparser";
+import {simpleParser,type ParsedMail} from "mailparser";
 import {dkimVerify} from "mailauth";
 import {z} from "zod";
 import {readOfficeOptionTable} from "../unattended/sourceOptionsOfficeTable";
-import {sellerQuote,bodySha} from "./firmEvidenceWire";
+import {ordinarySellerQuote,bodySha,type OrdinaryQuoteClaim} from "./firmEvidenceWire";
+import {readQuoteWideExw,readSingleShipmentDeclaration} from "../unattended/standardFreight";
 import {parseJson} from "../json";
 const sha=(v:Buffer)=>createHash("sha256").update(v).digest("hex");
 const pin=z.object({supplierId:z.string().min(1),address:z.string().email(),domain:z.string().regex(/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/),from:z.string().datetime(),until:z.string().datetime()}).strict();
@@ -24,7 +25,7 @@ type Context={org:string;sender:string;recipient:string;subject:string;internetI
 const norm=(s:string)=>s.replace(/\r\n/g,"\n").trim();
 // Validate ordinary provider-signed MIME through the existing verifier. This authenticates a domain message, not a human.
 type Envelope=Pick<Context,"sender"|"recipient"|"subject"|"internetId"|"body"|"attachments"|"domain">;
-async function alignedEnvelope(bytes:Buffer,c:Envelope,fixtureResolver?:NonNullable<Parameters<typeof dkimVerify>[1]>["resolver"]){
+async function alignedEnvelope(bytes:Buffer,c:Envelope,fixtureResolver?:NonNullable<Parameters<typeof dkimVerify>[1]>["resolver"],buyerRich=false){
  if(!bytes.length||bytes.length>512000||c.attachments.length>1||c.domain!==c.sender.split("@")[1]||!/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(c.domain))return null;
  try{
  const dns=new Resolver({timeout:1800,tries:1});const v=await dkimVerify(bytes,{strict:true,minBitLength:2048,maxSignatures:5,resolver:async(n,t)=>{
@@ -33,12 +34,68 @@ async function alignedEnvelope(bytes:Buffer,c:Envelope,fixtureResolver?:NonNulla
  }});
  const mail=await simpleParser(bytes,{skipHtmlToText:true,skipTextToHtml:true,skipImageLinks:true,maxHtmlLengthToParse:512000});
  const heads=mail.headerLines.map(h=>h.key.toLowerCase()),must=["from","to","subject","date","message-id",...["mime-version","content-type","content-transfer-encoding","in-reply-to","references","reply-to"].filter(k=>heads.includes(k))];
- if(must.some(k=>heads.filter(h=>h===k).length!==1)||["sender","cc","bcc","resent-from","resent-to","resent-sender"].some(k=>heads.includes(k))||mail.html||mail.from?.value.length!==1||mail.from.value[0].address?.toLowerCase()!==c.sender||Array.isArray(mail.to)||mail.to?.value.length!==1||mail.to.value[0].address?.toLowerCase()!==c.recipient||mail.replyTo&&!(mail.replyTo.value.length===1&&mail.replyTo.value[0].address?.toLowerCase()===c.sender)||mail.subject!==c.subject||mail.messageId!==c.internetId||norm(mail.text??"")!==norm(c.body)||mail.attachments.length!==c.attachments.length)return null;
+ if(must.some(k=>heads.filter(h=>h===k).length!==1)||["sender","cc","bcc","resent-from","resent-to","resent-sender"].some(k=>heads.includes(k))||(!buyerRich&&mail.html)||mail.from?.value.length!==1||mail.from.value[0].address?.toLowerCase()!==c.sender||Array.isArray(mail.to)||mail.to?.value.length!==1||mail.to.value[0].address?.toLowerCase()!==c.recipient||mail.replyTo&&!(mail.replyTo.value.length===1&&mail.replyTo.value[0].address?.toLowerCase()===c.sender)||mail.subject!==c.subject||mail.messageId!==c.internetId||norm(mail.text??"")!==norm(c.body)||mail.attachments.length!==c.attachments.length)return null;
  if(!v.results.some(r=>r.status.result==="pass"&&r.signingDomain?.toLowerCase()===c.domain&&!r.status.testing&&!r.status.warnings?.length&&r.signatureTimeValid!==false&&!r.canonBodyLengthLimited&&r.canonBodyLength===r.canonBodyLengthTotal&&must.every(k=>r.signingHeaders?.keys.toLowerCase().split(/:\s*/).includes(k))))return null;
  return mail;
  }catch{return null}
 }
-export async function verifyBuyerDomainMail(bytes:Buffer,c:Envelope){if(c.attachments.length)return null;const m=await alignedEnvelope(bytes,c);return m?sha(bytes):null}
+// Only a complete signed two-part presentation of the SAME text is eligible.
+// This does not use a browser or interpret links, CSS or arbitrary HTML.
+function equivalentBuyerAlternative(bytes:Buffer,mail:ParsedMail,plain:string,html:string){
+ const content=mail.headers.get("content-type") as {value?:string;params?:{boundary?:string}}|undefined;
+ const boundary=content?.params?.boundary;
+ if(content?.value!=="multipart/alternative"||!boundary||!/^[-a-zA-Z0-9_=+.]{1,70}$/.test(boundary)||!plain.trim()||!html.trim()||norm(mail.text??"")!==norm(plain)||typeof mail.html!=="string"||norm(mail.html)!==norm(html))return false;
+ const raw=bytes.toString("utf8").replace(/\r\n/g,"\n"),start=raw.indexOf("\n\n");
+ if(start<0)return false;
+ const parts=raw.slice(start+2).split("\n"),open="--"+boundary,close=open+"--";
+ const cuts=parts.flatMap((x,i)=>x===open||x===close?[i]:[]);
+ if(cuts.length!==3||parts[cuts[0]]!==open||parts[cuts[1]]!==open||parts[cuts[2]]!==close||parts.slice(0,cuts[0]).join("").trim()||parts.slice(cuts[2]+1).join("").trim())return false;
+ for(let i=0;i<2;i++){
+  const block=parts.slice(cuts[i]+1,cuts[i+1]),end=block.indexOf("");
+  if(end<1||end>2)return false;
+  const headers=block.slice(0,end);
+  const expected=i===0?"plain":"html";
+  if(headers.filter(h=>new RegExp("^Content-Type: text/"+expected+"(?:;\\s*charset=(?:\"(?:utf-8|us-ascii)\"|utf-8|us-ascii))?\\s*$","i").test(h)).length!==1||headers.some(h=>!/^Content-Type: /i.test(h)&&!/^Content-Transfer-Encoding: (?:7bit|8bit|quoted-printable|base64)\s*$/i.test(h))||headers.filter(h=>/^Content-Type:/i.test(h)).length!==1)return false;
+ }
+ const safeText=(v:string)=>!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/.test(v)&&!/(?:https?:\/\/|www\.|mailto:)/i.test(v);
+ const collapse=(v:string)=>v.replace(/\s+/g," ").trim();
+ const entities:Record<string,string>={"&amp;":"&","&lt;":"<","&gt;":">","&quot;":"\"","&#39;":"'","&apos;":"'","&nbsp;":" "};
+ let visible="",pos=0;const stack:string[]=[];
+ for(const token of html.matchAll(/<[^<>]*>|[^<]+/g)){
+  if(token.index!==pos)return false;pos+=token[0].length;
+  const rawToken=token[0];
+  if(rawToken.startsWith("<")){
+   const tag=/^<(\/?)(html|body|div|p|span|br|b|strong|i|em|u)(\s+dir=(?:"(?:ltr|auto)"|'(?:ltr|auto)'|(?:ltr|auto)))?\s*(\/?)>$/i.exec(rawToken);
+   if(!tag)return false;
+   const name=tag[2].toLowerCase(),block=["html","body","div","p","br"].includes(name);
+   if(tag[3]&&(!block||name==="br"||tag[1]))return false;
+   if(name==="br"){if(tag[1])return false;visible+=" ";continue;}
+   if(tag[4])return false;
+   if(tag[1]){if(stack.pop()!==name)return false;}else stack.push(name);
+   if(block)visible+=" ";
+  }else{
+   if(rawToken.includes(">")||/&(?!(?:amp|lt|gt|quot|apos|nbsp|#39);)/.test(rawToken))return false;
+   visible+=rawToken.replace(/&(?:amp|lt|gt|quot|apos|nbsp|#39);/g,e=>entities[e]);
+  }
+ }
+ return pos===html.length&&stack.length===0&&safeText(plain)&&safeText(visible)&&collapse(plain)===collapse(visible);
+}
+export async function verifyBuyerDomainMail(bytes:Buffer,c:Envelope&{observedInReplyTo?:string|null;rawPlainBody?:string|null;bodyHtml?:string|null}){
+ if(c.attachments.length)return null;
+ const rich=!!c.bodyHtml;
+ if(rich&&!c.rawPlainBody)return null;
+ const m=await alignedEnvelope(bytes,c,undefined,rich);
+ if(!m||(c.observedInReplyTo&&m.inReplyTo!==c.observedInReplyTo))return null;
+ if(rich&&!equivalentBuyerAlternative(bytes,m,c.rawPlainBody!,c.bodyHtml!))return null;
+ return sha(bytes);
+}
+/** A PO acknowledgement additionally requires the signed RFC parent itself.
+ * A provider-native message ID is never treated as an Internet Message-ID. */
+export async function verifySupplierAcknowledgementDomainMail(bytes:Buffer,c:Envelope&{parent:string}){
+ if(c.attachments.length)return null;
+ const m=await alignedEnvelope(bytes,c);
+ return m&&m.headerLines.filter(h=>h.key.toLowerCase()==="in-reply-to").length===1&&m.inReplyTo===c.parent?sha(bytes):null;
+}
 export async function verifyOrdinaryMail(bytes:Buffer,c:Context,fixtureResolver?:NonNullable<Parameters<typeof dkimVerify>[1]>["resolver"]){
  if(!c.subject.includes("[ARGUS-RFQ:"+c.threadRef+"]"))return null;
  try{const mail=await alignedEnvelope(bytes,c,fixtureResolver);if(!mail)return null;
@@ -60,7 +117,7 @@ type TermsContext=Pick<Context,"org"|"sender"|"rfqRef"|"threadRef"|"at"|"body">;
 const ORDINARY_COLUMNS=13;
 const pipeCells=(s:string)=>{const t=s.trim();return t.split("|").length-(t.endsWith("|")?1:0);};
 const quotedHistory=/^(?:>|on\s.+\swrote:\s*$|-{2,}\s*(?:original|forwarded)\s+message\s*-{2,}$)/i;
-const labelLine=/^(quotation|quote no|revision|deliver to|payment terms|valid until|freight|duty|tax|lead time basis)\s*:/i;
+const labelLine=/^(quotation|quote no|revision|deliver to|payment terms|valid until|freight|duty|tax|lead time basis|price basis|shipment|freight scope|freight payable to)\s*:/i;
 export type OrdinaryTableRow={text:string;start:number};
 export function ordinaryTableRows(body:string):{labels:string[];rows:OrdinaryTableRow[]}|null{
  const physical=norm(body).split("\n"),labels:string[]=[],rows:OrdinaryTableRow[]=[];let open:{parts:string[];start:number}|null=null,table=false;
@@ -101,16 +158,38 @@ export function parseOrdinaryQuote(c:TermsContext,pdf:string[][]|undefined,rawDi
  if(pdf){lines=norm(c.body).split("\n").map(s=>s.trim()).filter(Boolean);}
  else{const t=ordinaryTableRows(c.body);if(!t)return null;lines=t.labels;for(const r of t.rows)table.push(r.text.split(r.text.includes("|")?"|":"\t").map(s=>s.trim()));}
  for(const line of lines){if(pdf&&/[|\t]/.test(line))return null;
- const m=/^(quotation|quote no|revision|deliver to|payment terms|valid until|freight|duty|tax|lead time basis)\s*:\s*(.{1,140})$/i.exec(line);
+ const m=/^(quotation|quote no|revision|deliver to|payment terms|valid until|freight|duty|tax|lead time basis|price basis|shipment|freight scope|freight payable to)\s*:\s*(.{1,140})$/i.exec(line);
   if(!m)return null;const k=m[1].toLowerCase().replace("quote no","quotation");if(values.has(k))return null;values.set(k,m[2]);}
  const m=pdf??table;if(m.length<2||m.length>51)return null;
  const cols=m[0].map(s=>s.trim().toLowerCase()),names=["line","description","sku","specification","qty","unit","available qty","moq","pack size","unit price","currency","lead time (days)","deviations"];
- if(cols.length!==names.length||names.some(n=>!cols.includes(n))||values.size!==9)return null;
- if(!/^(?:0(?:\.0+)?%|explicitly zero)$/i.test(values.get("tax")??"")||!["freight","duty"].every(k=>/^included in unit price$/i.test(values.get(k)??""))||!/^calendar days from receipt of (?:po|purchase order)$/i.test(values.get("lead time basis")??""))return null;
+ if(cols.length!==names.length||names.some(n=>!cols.includes(n)))return null;
+ if(!/^(?:0(?:\.0+)?%|explicitly zero)$/i.test(values.get("tax")??"")||!/^included in unit price$/i.test(values.get("duty")??"")||!/^calendar days from receipt of (?:po|purchase order)$/i.test(values.get("lead time basis")??""))return null;
+ const included=/^included in unit price$/i.test(values.get("freight")??"");
+ const exw=included?null:ordinaryExwTerms(values);
+ if(included?values.size!==9:values.size!==13||!exw)return null;
  const until=values.get("valid until")??"";if(!/^\d{4}-\d{2}-\d{2}$/.test(until))return null;
  const expiry=Date.parse(until+"T00:00:00Z");if(!Number.isFinite(expiry)||new Date(expiry).toISOString().slice(0,10)!==until||expiry<=Math.max(Date.now(),c.at.valueOf())||expiry-c.at.valueOf()>366*86400000)return null;
  const iat=Math.floor(c.at.valueOf()/1000),n=(s:string)=>/^\d{1,9}$/.test(s)?Number(s):NaN;
  const rows=m.slice(1).map(r=>{const x=(s:string)=>r[cols.indexOf(s)]??"";return r.length!==cols.length?null:{lineNo:n(x("line")),wording:x("description"),sellerSku:x("sku"),canonicalDescription:x("specification"),unit:x("unit"),quantity:n(x("qty")),available:n(x("available qty")),moq:n(x("moq")),pack:n(x("pack size")),unitPrice:x("unit price"),currency:x("currency"),leadDays:n(x("lead time (days)")),deviations:/^(none|no deviations)$/i.test(x("deviations"))?"NONE":null};});
  if(rows.some(x=>!x)||new Set(rows.map(x=>x?.lineNo)).size!==rows.length)return null;
- const result=sellerQuote.safeParse({iss:"provider-domain-mail",sub:c.sender,aud:"argus-procurement:"+c.org,jti:rawDigest,iat,nbf:iat,exp:expiry/1000,version:1,sellerAddress:c.sender,rfqRef:c.rfqRef,threadRef:c.threadRef,quoteNumber:values.get("quotation"),revision:n(values.get("revision")??""),leadBasis:"CALENDAR_DAYS_FROM_RECEIPT_OF_PO",bodySha256:bodySha(c.body),destination:values.get("deliver to"),paymentTerms:values.get("payment terms"),freight:"INCLUDED_IN_UNIT_PRICE",duty:"INCLUDED_IN_UNIT_PRICE",tax:"EXPLICITLY_ZERO",completeDeliveredBasis:true,lines:rows});return result.success?result.data:null;
+ const result=ordinarySellerQuote.safeParse({iss:"provider-domain-mail",sub:c.sender,aud:"argus-procurement:"+c.org,jti:rawDigest,iat,nbf:iat,exp:expiry/1000,version:exw?2:1,sellerAddress:c.sender,rfqRef:c.rfqRef,threadRef:c.threadRef,quoteNumber:values.get("quotation"),revision:n(values.get("revision")??""),leadBasis:"CALENDAR_DAYS_FROM_RECEIPT_OF_PO",bodySha256:bodySha(c.body),destination:values.get("deliver to"),paymentTerms:values.get("payment terms"),freight:exw?"SEPARATE_PER_SHIPMENT":"INCLUDED_IN_UNIT_PRICE",duty:"INCLUDED_IN_UNIT_PRICE",tax:"EXPLICITLY_ZERO",completeDeliveredBasis:!exw,...(exw?{freightTerms:exw}:{}),lines:rows});return result.success?result.data:null;
+}
+
+// The scope clause is explicit so the optimizer may compare subsets without
+// pretending a full-order-only quotation guarantees the same partial freight.
+// Unknown duties, alternative freight/shipments/fees and miscellaneous clauses
+// are not accepted as commercial authority. The original literal statements
+// feed the deterministic standard-freight calculator without a model inference.
+const subsetScope="Applies to any subset of the quoted lines at their quoted quantities";
+function ordinaryExwTerms(values:Map<string,string>){
+ const basis="Price basis: "+(values.get("price basis")??""),shipmentDeclaration=values.get("shipment")??"",scope=values.get("freight scope")??"";
+ const fee=values.get("freight")??"",parts=/^(AED|USD|EUR|GBP|SAR|QAR|OMR|KWD|BHD) ((?:0|[1-9]\d{0,8})(?:\.\d{1,2})?) per shipment$/.exec(fee);
+ if(!parts||Number(parts[2])<=0||readQuoteWideExw(basis)!==basis||readSingleShipmentDeclaration(shipmentDeclaration)!==shipmentDeclaration||scope!==subsetScope||values.get("freight payable to")!=="supplier")return null;
+ return {amount:parts[2],currency:parts[1],basis,statement:"Freight: "+fee,shipmentDeclaration,scope,payee:"supplier" as const};
+}
+export function ordinaryExwFreightEvidence(q:OrdinaryQuoteClaim){
+ if(q.version!==2)return null;
+ const f=q.freightTerms,v=ordinaryExwTerms(new Map([["price basis",f.basis.replace(/^Price basis: /,"")],["shipment",f.shipmentDeclaration],["freight scope",f.scope],["freight",f.statement.replace(/^Freight: /,"")],["freight payable to",f.payee]]));
+ if(!v||JSON.stringify(v)!==JSON.stringify(f))return null;
+ return {quoteWideExw:f.basis,quoteWideSingleShipment:f.shipmentDeclaration,standardCharges:[{kind:"STANDARD_FREIGHT",coverage:"NOT_PROVEN_INCLUDED",sourceRef:"Reply body standard shipment terms",statement:f.statement}]};
 }

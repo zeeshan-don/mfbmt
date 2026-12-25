@@ -158,6 +158,79 @@ function mapSolverOffer(version: LatestVersion, expressPrice?: ExpressPriceEvide
   };
 }
 
+
+export type NativeIndependentComparison = {
+  enquiryItemId:string;
+  lineNo:number;
+  offerVersionId:string;
+  sourceReplyId:string;
+  requestedQuantity:number;
+  unit:string;
+  deliveredTotalAed:number;
+  validUntil:string;
+  deliveryDate:string|null;
+  internalOnly:true;
+};
+
+/**
+ * A line-specific comparable delivered price is not an allocated purchase or
+ * an enquiry-wide quote. Never apportion shipment fees, discounts, stock or
+ * a basket price here. Re-read the independently verified native authority
+ * every time, and keep the full case blocked while a sibling is unresolved.
+ */
+export async function readNativeIndependentComparisons(
+  enquiryId:string,
+  options:{client?:Prisma.TransactionClient;offerIds?:readonly string[]}={}
+):Promise<NativeIndependentComparison[]> {
+  const client=options.client??db,org=await (await import("../tenant")).requireTenantId(),now=sourcingNow();
+  if(!await (await import("../procurement/activeCaseOwnership")).isActiveV2Case(client,org,enquiryId))return [];
+  const [policy,enquiry]=await Promise.all([
+    client.sourcingPolicy.findFirst({where:{organizationId:org},select:{commercialWorkflow:true,pausedAt:true,maxItemsPerEnquiry:true,maxOrderValueAed:true,maxEnquiryExposureAed:true}}),
+    client.enquiry.findFirst({where:{id:enquiryId,organizationId:org,archivedAt:null},include:{items:{where:{retiredAt:null},orderBy:{lineNo:"asc"},take:51}}})
+  ]);
+  if(!policy||policy.pausedAt||policy.commercialWorkflow!=="OWNER_APPROVAL"||!enquiry||enquiry.items.length<2||enquiry.items.length>50)return [];
+  const {procurementReadiness}=await import("../workflow/procurementReadiness"),{procurementUnit}=await import("../catalog/procurementUnits");
+  const cap=Math.max(1,Math.min(50,policy.maxItemsPerEnquiry));
+  const ids=options.offerIds;
+  if(ids&&(!ids.length||ids.length>200||new Set(ids).size!==ids.length))return [];
+  const current=await client.sourcingOfferVersion.findMany({where:{organizationId:org,enquiryId,batchId:null,status:"VALID",eligible:true,matchStatus:"EXACT",priceBasis:"DELIVERED",currency:"AED",sourceReplyId:{not:null},validityDate:{gt:now},...(ids?{id:{in:[...ids]}}:{})},orderBy:[{enquiryItemId:"asc"},{version:"desc"}],take:201});
+  if(current.length>200)return [];
+  const requiredDate=enquiry.deliveryDate?new Date(Date.UTC(enquiry.deliveryDate.getUTCFullYear(),enquiry.deliveryDate.getUTCMonth(),enquiry.deliveryDate.getUTCDate(),23,59,59)):null;
+  const comparisons:NativeIndependentComparison[]=[];
+  for(const item of enquiry.items.slice(0,cap)){
+    const qty=item.quantity,unit=procurementUnit(item.unit??"");
+    if(!unit||qty==null||qty<=0||!Number.isFinite(qty)||!item.sourceRef?.trim()||!["PENDING","CONFIRMED"].includes(item.reviewStatus)||!procurementReadiness(item).canRequest||item.stockIsStale)continue;
+    const exact:typeof current=[];
+    for(const v of current.filter(v=>v.enquiryItemId===item.id)){
+      // Scope to independently delivered prices only, with no shared
+      // freight/quantity discount or ambiguous partial-stock cost.
+      if(v.freightPerShipment==null||Number(v.freightPerShipment)!==0||v.unitPrice==null||!Number.isFinite(Number(v.unitPrice))||Number(v.unitPrice)<=0||!v.validityDate||!v.sourceReplyId||await partnerAuthorityState(client,v)!=="VERIFIED")continue;
+      // The incomplete allocation candidate may reset its mutable quantityToSource
+      // projection. Bind the comparison instead to the authenticated original
+      // full-quantity RFQ snapshot revalidated by partnerAuthorityState.
+      const proof=parseJson<{partner?:{eventId?:string}}>(v.evidenceJson,{}).partner;
+      if(!proof?.eventId)continue;
+      const event=await client.sourcingMessage.findFirst({where:{organizationId:org,id:proof.eventId,enquiryId,threadId:v.threadId,kind:"PROCUREMENT_AGENT_REPLY",status:"RECEIVED"},select:{decisionJson:true}});
+      const requestId=parseJson<{requestId?:string}>(event?.decisionJson??null,{}).requestId;
+      if(!requestId)continue;
+      const request=await client.sourcingMessage.findFirst({where:{organizationId:org,id:requestId,enquiryId,threadId:v.threadId,kind:{in:["RFQ_INITIAL","RFQ_AMENDMENT"]},status:"SENT"},select:{decisionJson:true}});
+      const frozen=parseJson<{rfqLineSnapshot?:{enquiryItemId:string;quantity:number;fromStock:number;toSource:number;unit:string}[]}>(request?.decisionJson??null,{}).rfqLineSnapshot?.filter(r=>r.enquiryItemId===item.id);
+      if(frozen?.length!==1||frozen[0].quantity!==qty||frozen[0].fromStock!==0||frozen[0].toSource!==qty||procurementUnit(frozen[0].unit)!==unit)continue;
+      const line=await client.supplierThreadLine.findFirst({where:{organizationId:org,threadId:v.threadId,enquiryItemId:item.id,state:{not:"REMOVED"},requestedQty:qty},select:{unit:true}});
+      if(!line||procurementUnit(line.unit)!==unit)continue;
+      exact.push(v);
+    }
+    if(!exact.length)continue;
+    const best=solveDeliveredBasket({lines:[{enquiryItemId:item.id,lineNo:item.lineNo,quantity:qty,stockCovered:0,currency:"AED",mandatoryBrand:item.brand?.trim()||null}],offers:exact.map(v=>mapSolverOffer(v)),policy:{currency:"AED",requiredDate,allowSplitFulfilment:false,allowSurplusPurchases:false,shipmentFreightMinor:0,maxNodes:10000},now});
+    if(!best.feasible||best.lines.length!==1||best.totalMinor==null||best.totalMinor<=0||best.lines[0].purchaseQty!==qty)continue;
+    const choice=best.lines[0],offer=exact.find(v=>v.id===choice.offerId),deliveredTotalAed=fromMinor(best.totalMinor);
+    if(!offer?.sourceReplyId||!offer.validityDate||!Number.isFinite(deliveredTotalAed)||[policy.maxOrderValueAed,policy.maxEnquiryExposureAed].some(v=>v!=null&&(!Number.isFinite(Number(v))||deliveredTotalAed>Number(v))))continue;
+    comparisons.push({enquiryItemId:item.id,lineNo:item.lineNo,offerVersionId:offer.id,sourceReplyId:offer.sourceReplyId,requestedQuantity:qty,unit:item.unit!.trim().toLowerCase(),deliveredTotalAed,validUntil:offer.validityDate.toISOString(),deliveryDate:choice.deliveryDate?.slice(0,10)??null,internalOnly:true});
+  }
+  // Do not present an independent comparison as a full cost or readiness verdict.
+  return comparisons.length===enquiry.items.length?[]:comparisons;
+}
+
 export type AllocationPreview = {
   feasible: boolean;
   reason: string | null;
@@ -405,9 +478,16 @@ export async function computeAllocationCandidate(
     now,
   });
 
-  const standard = standardRaw as SolverResult;
-  const faster = fasterRaw as SolverResult | null;
-  const initial = initialRaw as SolverResult;
+  const omittedDemand=planLines.filter(line=>line.item.quantity==null||!Number.isFinite(line.item.quantity)||line.item.quantity<=0);
+  const unresolvedNativeDemand=omittedDemand.length>0&&await (await import("../procurement/activeCaseOwnership")).isActiveV2Case(client,enquiry.organizationId,enquiryId);
+  const holdUnresolved=(result:SolverResult):SolverResult=>unresolvedNativeDemand?{
+    status:"INFEASIBLE",feasible:false,currency:result.currency,totalMinor:null,lines:[],supplierTotals:[],
+    uncoveredLines:[...result.uncoveredLines,...omittedDemand.filter(line=>!result.uncoveredLines.some(entry=>entry.enquiryItemId===line.item.id)).map(line=>({enquiryItemId:line.item.id,reason:"Requested quantity is absent or ambiguous in source evidence."}))],
+    nodes:result.nodes,tieBreak:result.tieBreak,
+  }:result;
+  const standard = holdUnresolved(standardRaw as SolverResult);
+  const faster = fasterRaw?holdUnresolved(fasterRaw as SolverResult):null;
+  const initial = holdUnresolved(initialRaw as SolverResult);
 
   if (!standard.feasible && Object.keys(effectiveOverrides).length > 0) {
     const pinnedReasons = standard.uncoveredLines
@@ -539,7 +619,7 @@ export async function computeAllocationCandidate(
       deliveryDate: requiredDate ?? now,
       option: "STANDARD",
       status: allDeclined ? ("NO_BID" as const) : ("UNRESOLVED" as const),
-      reason: uncoveredReasonByItem.get(item.id) ?? "No feasible supplier quotation was received for this line.",
+      reason: uncoveredReasonByItem.get(item.id) ?? (unresolvedNativeDemand?"Whole-enquiry allocation is held by unresolved demand. Independently verified supplier evidence remains available.":"No feasible supplier quotation was received for this line."),
     };
   });
 
@@ -595,7 +675,7 @@ export async function computeAllocationCandidate(
     }
   }
 
-  const hash = planInputHash({
+  let hash = planInputHash({
     policy,
     requiredDate,
     fasterDeadline,
@@ -631,6 +711,8 @@ export async function computeAllocationCandidate(
     standardFreightPrices,
     overrides: Object.fromEntries(Object.entries(effectiveOverrides).sort(([a], [b]) => a.localeCompare(b))),
   });
+
+  if(unresolvedNativeDemand)hash=createHash("sha256").update("native-unresolved-order-quantity-v1:"+hash).digest("hex");
 
   const previewReason = standard.feasible
     ? null

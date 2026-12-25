@@ -1,3 +1,4 @@
+import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
 import { describe, expect, it, vi, beforeAll, afterAll } from "vitest";
 import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
@@ -290,7 +291,7 @@ describe("Argus split mailbox acceptance", () => {
     });
   });
 
-  it("feeds the 50-item enquiry through the mailbox adapter", async () => {
+  it("polls the actual adapter and holds unprovisioned new mail without legacy fallback", async () => {
     const g = (global as any).__argusMb;
     await runWithTenant({ organizationId: g.orgId, source: "test" }, async () => {
       setSourcingClock(fixtures.FIXTURE_NOW);
@@ -336,10 +337,20 @@ describe("Argus split mailbox acceptance", () => {
       expect(drainAll1.error).toBeNull();
       expect(drainAll1.completed).toBeGreaterThanOrEqual(1);
 
-      // Find the enquiry created by the pipeline
-      const enquiries = await db.enquiry.findMany({ orderBy: { createdAt: "desc" }, take: 5 });
-      expect(enquiries.length).toBeGreaterThan(0);
-      enquiryId = enquiries[0].id;
+      const fresh=await db.message.findFirstOrThrow({where:{organizationId:g.orgId,direction:"INBOUND",fromAddress:fixtures.FIXTURE_CUSTOMER.email,subject:graphMsg.subject as string}});
+      expect(fresh.enquiryId).toBeNull();expect(fresh.processingStatus).toBe("NEEDS_REVIEW");
+      expect(await db.enquiry.count({where:{organizationId:g.orgId}})).toBe(0);
+    });
+  }, 120_000);
+
+  it("continues a separately modelled, already-classified pre-cutover mailbox enquiry",async()=>{
+    const g=(global as typeof globalThis & {__argusMb:{orgId:string}}).__argusMb;
+    await runWithTenant({organizationId:g.orgId,source:"test"},async()=>{
+      // The following negotiation and split-routing fixtures model the historical contract,
+      // NOT a native activation or a new enquiry that bypasses a missing tenant policy.
+      const m=await db.message.findFirstOrThrow({where:{organizationId:g.orgId,direction:"INBOUND",fromAddress:fixtures.FIXTURE_CUSTOMER.email,enquiryId:null}});
+      enquiryId=await seedPreCutoverClassifiedEnquiryForRegression(g.orgId,m.id);
+      const resumed=await drainAll(200);expect(resumed.error).toBeNull();
     });
   }, 120_000);
 

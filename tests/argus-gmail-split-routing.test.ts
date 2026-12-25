@@ -2,13 +2,14 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const m = vi.hoisted(() => ({
   inbound: vi.fn(), supplier: vi.fn(), acceptance: vi.fn(), counteroffer: vi.fn(), audit: vi.fn(),
-  rows: vi.fn(), token: vi.fn(), persist: vi.fn(), active: vi.fn(),
+  rows: vi.fn(), token: vi.fn(), persist: vi.fn(), active: vi.fn(), isolatedRead:vi.fn(),
 }));
 vi.mock("../src/lib/workflow/enquiry", () => ({ ingestInboundMessage: m.inbound, isSenderExcluded: vi.fn() }));
 vi.mock("../src/lib/workflow/supplierReply", () => ({ ingestSupplierReply: m.supplier }));
 vi.mock("../src/lib/orders/customerAcceptance", () => ({ ingestCustomerAcceptanceReply: m.acceptance }));
 vi.mock("../src/lib/orders/customerCounteroffer", () => ({ ingestCustomerCounterofferReply: m.counteroffer }));
 vi.mock("../src/lib/audit", () => ({ writeAudit: m.audit }));
+vi.mock("../src/lib/email/unmatchedProcurementReading",()=>({readUnmatchedProcurementMail:m.isolatedRead}));
 vi.mock("../src/lib/email/mailboxes", () => ({
   listMailboxConnections: m.rows, getMailboxAccessToken: m.token, updateMailboxPollState: m.persist,
 }));
@@ -38,6 +39,7 @@ const tables = {
 beforeEach(() => {
   vi.resetAllMocks();
   m.audit.mockResolvedValue(undefined);
+  m.isolatedRead.mockResolvedValue("HELD"); // mail routing is independent of a separate local-only read grant
   m.persist.mockResolvedValue(true);
   m.inbound.mockResolvedValue({ duplicate: false });
   m.acceptance.mockResolvedValue({ handled: false });
@@ -83,6 +85,8 @@ it("uses distinct Gmail tokens, routes Sales intake and Procurement replies, and
     providerReceivedAt: new Date("2025-10-10T02:00:00Z"),
   }));
   expect(m.supplier).toHaveBeenCalledWith(expect.objectContaining({ providerThreadId: "thread-wrong1", providerReceivedAt: undefined }));
+  expect(m.isolatedRead).toHaveBeenCalledTimes(1);
+  expect(m.isolatedRead).toHaveBeenCalledWith(expect.objectContaining({provider:"GMAIL",connectionId:"PROCUREMENT",address:procurement,nativeId:"wrong1",from:"buyer@example.test"}));
   expect(m.audit).toHaveBeenCalledWith(expect.objectContaining({ action: "email.wrong_inbox_quarantined" }));
   expect(m.persist).toHaveBeenCalledWith(expect.objectContaining({
     row: expect.objectContaining({ role: "SALES" }), config: expect.objectContaining({ historyId: "100" }),

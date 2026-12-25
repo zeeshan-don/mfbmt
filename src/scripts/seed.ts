@@ -1,3 +1,4 @@
+import { assertIsolatedDatabaseUrl } from "./safety";
 import bcrypt from "bcryptjs";
 import { db } from "../lib/db";
 import { rawDb } from "../lib/db-base";
@@ -396,6 +397,8 @@ async function main() {
   // automated tests, and only when the operator has explicitly opted in.
   const problem = demoSeedProblem(process.env);
   if (problem) throw new Error(problem);
+  // The seeded historical workflow is a fixture, never a hosted or production executor.
+  assertIsolatedDatabaseUrl(process.env.DATABASE_URL ?? "", "demo seed");
 
   const organization = await rawDb.organization.findFirst({ orderBy: { createdAt: "asc" } });
   if (!organization) {

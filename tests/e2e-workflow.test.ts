@@ -14,8 +14,11 @@ import {
   updateQuotationLinePrice,
 } from "../src/lib/workflow/quotations";
 
+import {authorizedNativeWhatsAppFixture,recordingNativeWaPlanner} from "./fixtures/nativeWaRecording";
+import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
+
 const APP_SECRET = "test-app-secret";
-const PHONE_ID = "PNID-E2E";
+const PHONE_ID = "100000000000761";
 
 function whatsappPayload(input: { id: string; from: string; body: string; toPhoneNumberId?: string }) {
   return {
@@ -88,6 +91,7 @@ async function resetDatabase() {
   await db.session.deleteMany();
   await db.user.deleteMany();
   await db.integration.deleteMany();
+  await db.appSetting.deleteMany({where:{key:"procurement.agent.v1"}});
 }
 
 async function seedBasics() {
@@ -158,8 +162,36 @@ describe("end-to-end procurement workflow", () => {
     expect(await db.message.count()).toBe(0);
   });
 
-  it("runs a genuine WhatsApp RFQ from webhook to a released customer quotation", async () => {
+  it("runs a fresh signed first-contact WhatsApp inline RFQ through native source proof and exact partial inventory",async()=>{
+    await seedBasics();await authorizedNativeWhatsAppFixture("org_mfbmt",PHONE_ID);
+    const body="Please quote 20 pcs SS316 elbow, 1 inch.";
+    const externalId="wamid."+randomUUID(),payload=whatsappPayload({id:externalId,from:"971500000301",body});
+    expect((await deliver(payload)).status).toBe(200);expect((await deliver(payload)).status).toBe(200);
+    const message=await db.message.findFirstOrThrow({where:{externalMessageId:externalId}});
+    expect(await db.message.count({where:{externalMessageId:externalId}})).toBe(1);
+    expect(await db.webhookEvent.count({where:{externalId}})).toBe(1);
+    const opened=await processInboundMessage(message.id);expect(opened.outcome).toBe("neutral_case_created");
+    const id=opened.enquiryId!;
+    const planner=recordingNativeWaPlanner(new Map([[body,{body,disposition:"DEMAND",rows:[{sourceLine:1,description:"SS316 elbow, 1 inch",quantityText:"20",unitText:"pcs"}]}]]));
+    try{
+      await planner.run("org_mfbmt");
+      const enquiry=await db.enquiry.findUniqueOrThrow({where:{id}});expect(enquiry.classification).toBe("RFQ");
+      const rows=await db.enquiryItem.findMany({where:{enquiryId:id}});expect(rows,JSON.stringify(planner.trace)).toHaveLength(1);
+      expect(rows[0]).toMatchObject({description:"SS316 elbow, 1 inch",quantity:20,unit:"pcs",material:"SS316",inventoryStatus:"PARTIAL",quantityFromStock:6,quantityToSource:14});
+      expect(rows[0].size).toContain("1");expect(JSON.parse(rows[0].extractedJson!).inlineRequestProof).toMatchObject({rawText:body,quantityText:"20",unitText:"pcs"});
+      expect(planner.trace.map(x=>x.tool)).toEqual(expect.arrayContaining(["request_read_request","request_record_case_disposition","request_save_extracted_demand","request_get_inventory_coverage"]));
+      expect(await processInboundMessage(message.id)).toEqual({outcome:"enquiry_exists",enquiryId:id});
+      expect(await db.enquiryItem.count({where:{enquiryId:id}})).toBe(1);
+      expect(await db.outboundMessage.count({where:{relatedId:id}})).toBe(0);
+    }finally{planner.restore();}
+  });
+
+  // This deliberately exercises the historically classified case's manual commercial
+  // continuation, rather than reassigning a fresh native-owned case to another processor.
+  it("keeps a pre-cutover classified WhatsApp RFQ's commercial approval and released quotation working", async () => {
     await seedBasics();
+    // The source predates native intake and retains its recorded pre-cutover commercial mode.
+    await db.sourcingPolicy.upsert({where:{organizationId:"org_mfbmt"},create:{organizationId:"org_mfbmt",commercialWorkflow:"LEGACY_STANDING",outreachEnabled:false},update:{commercialWorkflow:"LEGACY_STANDING",outreachEnabled:false}});
     const owner = await db.user.create({
       data: {
         email: "owner-e2e@example.com",
@@ -185,9 +217,8 @@ describe("end-to-end procurement workflow", () => {
     await deliver(whatsappPayload({ id: externalId, from: "971500000301", body: "Please quote 20 pcs SS316 elbow, 1 inch." }));
     expect(await db.message.count({ where: { externalMessageId: externalId } })).toBe(1);
 
-    const processed = await processInboundMessage(message!.id);
-    expect(processed.enquiryId).toBeTruthy();
-    const enquiryId = processed.enquiryId!;
+    const enquiryId=await seedPreCutoverClassifiedEnquiryForRegression("org_mfbmt",message!.id,"previously-classified");
+    const processed=await processInboundMessage(message!.id);expect(processed).toEqual({outcome:"enquiry_exists",enquiryId});
     const enquiry = await db.enquiry.findUnique({ where: { id: enquiryId } });
     expect(enquiry?.classification).toBe("RFQ");
 
@@ -396,13 +427,21 @@ describe("end-to-end procurement workflow", () => {
     expect(priced!.taxAmount).toBeCloseTo(15, 2);
     expect(priced!.total).toBeCloseTo(315, 2);
 
+    // Repricing changes the approved content version. Use the replacement
+    // pending approval and prove that the obsolete approval cannot be replayed.
+    const currentApproval=await db.approval.findFirstOrThrow({where:{type:"CUSTOMER_QUOTATION",entityId:quotation!.id,status:"PENDING"}});
+    if(currentApproval.id!==quotationApproval!.id){
+      const stale=await db.approval.findUniqueOrThrow({where:{id:quotationApproval!.id}});
+      expect(stale.status).not.toBe("PENDING");
+      expect((await decideApproval({approvalId:stale.id,decision:"APPROVED",userId:owner.id,actorLabel:owner.name})).ok).toBe(false);
+    }
     const quotationDecision = await decideApproval({
-      approvalId: quotationApproval!.id,
+      approvalId: currentApproval.id,
       decision: "APPROVED",
       userId: owner.id,
       actorLabel: owner.name,
     });
-    expect(quotationDecision.ok).toBe(true);
+    expect(quotationDecision.ok,quotationDecision.ok?"":quotationDecision.error).toBe(true);
 
     const pdf = await generateAndStoreQuotationPdf(quotation!.id);
     if (!pdf.ok) console.error("PDF generation failed:", pdf.error);
@@ -447,8 +486,8 @@ describe("end-to-end procurement workflow", () => {
     expect(await db.backgroundJob.count()).toBe(0);
   });
 
-  it("routes an ambiguous message from an unknown sender to review without searching suppliers", async () => {
-    await seedBasics();
+  it("classifies non-demand from a freshly authorized unknown sender without searching suppliers", async () => {
+    await seedBasics();await authorizedNativeWhatsAppFixture("org_mfbmt",PHONE_ID);
     const externalId = `wamid.${randomUUID()}`;
     const response = await deliver(
       whatsappPayload({ id: externalId, from: "971500000777", body: "Bro, are we still meeting tomorrow at the cafe?" }),
@@ -456,12 +495,14 @@ describe("end-to-end procurement workflow", () => {
     expect(response.status).toBe(200);
 
     const message = await db.message.findFirst({ where: { externalMessageId: externalId } });
-    await processInboundMessage(message!.id);
+    const accepted=await processInboundMessage(message!.id);expect(accepted.outcome).toBe("neutral_case_created");
+    const body="Bro, are we still meeting tomorrow at the cafe?",planner=recordingNativeWaPlanner(new Map([[body,{body,disposition:"NON_DEMAND"}]]));
+    try{await planner.run("org_mfbmt");}finally{planner.restore();}
     const reloaded = await db.message.findFirst({ where: { externalMessageId: externalId } });
-    expect(["UNCLEAR", "OTHER", "PERSONAL"]).toContain(reloaded?.classification);
-
-    const enquiry = await db.enquiry.findFirst({ where: { conversationId: reloaded!.conversationId } });
-    if (enquiry) expect(enquiry.requiresReview).toBe(true);
+    expect(reloaded?.classification).toBe("BUSINESS_OTHER");
+    const enquiry = await db.enquiry.findUniqueOrThrow({where:{id:accepted.enquiryId!}});
+    expect(enquiry).toMatchObject({status:"IGNORED",requiresReview:false});
+    expect(await db.enquiryItem.count({where:{enquiryId:enquiry.id}})).toBe(0);
     expect(await db.backgroundJob.count({ where: { type: "RUN_SOURCING" } })).toBe(0);
     expect(await db.customerQuotation.count()).toBe(0);
   });

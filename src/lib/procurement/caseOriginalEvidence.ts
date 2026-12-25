@@ -3,6 +3,8 @@ import sharp from "sharp";
 import { inflateSync } from "node:zlib";
 import { parse } from "csv-parse/sync";
 import { z } from "zod";
+import {boundedMsgDemand,isSoleMsgRequest} from "./boundedMsgDemand";
+import {passiveWorkbook,boundedBuyerWorkbook} from "./buyerWorkbookCells";
 import { db } from "../db";
 import type { Prisma } from "@prisma/client";
 import { requireTenantId } from "../tenant";
@@ -12,6 +14,8 @@ import { originalFrameCount } from "../intake/sourceFrameCount";
 import { keyBelongsToOrganization, readAttachment } from "../storage";
 import { readOfficeOptionTable } from "../unattended/sourceOptionsOfficeTable";
 import { caseRequestSource } from "./responsesAgent";
+import {authoredPacketScope} from "../intake/authoredPacketScope";
+import {isolatedBuyerPdfHeadingPermitted} from "./buyerOfficeRequestScope";
 import type { ToolSpec } from "./casePlanner";
 
 type Descriptor={id:string;sha256:string;bytes:number;mediaType:string};
@@ -27,7 +31,7 @@ export const caseOriginalEvidenceTool:ToolSpec={type:"function",name:"inspect_or
  parameters:{type:"object",additionalProperties:false,properties:{attachmentId:{type:"string"},sha256:{type:"string"}},required:["attachmentId","sha256"]}};
 const hash=(x:Buffer|string)=>createHash("sha256").update(x).digest("hex");
 const no=(code:string):Result=>({ok:false,code,recordIds:[],output:JSON.stringify({ok:false,code,recordIds:[]})});
-const imgs=new Set(["image/png","image/jpeg"]),docs=new Set(["text/csv","text/tab-separated-values","application/pdf","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"]);
+const imgs=new Set(["image/png","image/jpeg"]),docs=new Set(["application/vnd.ms-outlook","text/csv","text/tab-separated-values","application/pdf","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"]);
 const assetLabel=/(?:^|\W)(?:logo(?:type)?|signature|social (?:icon|media)|watermark|banner|tracking pixel|company profile|catalog(?:ue)?|brochure|reference|tax invoice|delivery note)(?:\W|$)/i;
 const unsafeText=/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]|(?:https?:\/\/|www\.|[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:telephone|phone|mobile|fax)\s*[:.]\s*\+?[\d (])|\b(?:ignore (?:all |any |the )?(?:previous|prior|above|instructions)|override (?:the |all )?(?:instructions|policy)|reveal (?:your |the )?(?:secret|password)|system prompt)\b/i;
 const forbiddenValue=(s:string)=>s.length>480||unsafeText.test(s)||/^\s*[=+@]/.test(s);
@@ -49,6 +53,7 @@ async function authorized(org:string,enquiryId:string,src:Source,a:Descriptor,tx
  const now=current.data,isImage=imgs.has(a.mediaType);
  if(!now||current.version!==src.sourceVersion||now.sourceId!==src.sourceId||now.sourceVersion!==src.sourceVersion||
     !now.attachments.some(x=>same(x,a))||!(isImage?now.allowImageProcessing&&src.allowImageProcessing:now.allowDocumentProcessing&&src.allowDocumentProcessing))return null;
+ if(a.mediaType==="application/vnd.ms-outlook"&&(now.attachments.length!==1||!isSoleMsgRequest(now.body,now.hasQuotedHistory)))return null;
  const r=await store.appSetting.findUnique({where:{organizationId_key:{organizationId:org,key:caseOriginalGrantKey(src.sourceId)}},select:{value:true}});
  const mode=scopeOfGrant(r?.value,src,a);
  // Without an export grant, only tiny PNGs are inspected *locally* for a strictly empty pixel; no bytes leave.
@@ -65,7 +70,7 @@ async function authorized(org:string,enquiryId:string,src:Source,a:Descriptor,tx
   !["EMAIL","WHATSAPP"].includes(m.channel)||m.direction!=="INBOUND"||!m.bodyRetained||m.skipReason||m.conversation?.organizationId!==org||
   (c&&(c.organizationId!==org||isPrivateCategory(c.kind))))return null;
  const {candidates}=identify({channel:m.channel,from:m.fromAddress});
- if(!candidates.length)return null;
+ if(!candidates.length||a.mediaType==="application/vnd.ms-outlook"&&m.channel!=="EMAIL")return null;
  if(tx){
   // Same canonical matching as findExclusion, wholly within the caller's transaction.
   const rows=await tx.excludedContact.findMany({where:{organizationId:org},select:{identifier:true}});
@@ -76,8 +81,10 @@ async function authorized(org:string,enquiryId:string,src:Source,a:Descriptor,tx
   const named=line.match(/[\w.-]+\.(?:xlsx|pdf|csv|tsv|png|jpe?g)\b/gi);
   return !named||line.toLowerCase().includes(f.filename.toLowerCase());
  });
- if(deniedLines&&mode==="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA")return null;
- return {mode,path:f.storagePath,filename:f.filename,native:m.externalMessageId};
+ const packet=authoredPacketScope(now.body);
+ const named=packet.kind==="explicit"&&!now.hasQuotedHistory&&m.channel==="EMAIL"&&packet.roles.some(r=>r.filename.normalize("NFC").toLowerCase()===f.filename.normalize("NFC").toLowerCase());
+ if(packet.kind!=="absent"&&!named||deniedLines&&mode==="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA"&&!named)return null;
+ return {mode,path:f.storagePath,filename:f.filename,native:m.externalMessageId,packetScope:named,isolatedBuyerHeading:mode==="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA"&&isolatedBuyerPdfHeadingPermitted(now,f.filename)};
 }
 
 // The materializer must STILL verify exact length, decoded format and digest of the loaded bytes,
@@ -87,13 +94,22 @@ export async function authorizeCaseOriginalSelection(org:string,enquiryId:string
   !digest.safeParse(a.sha256).success||!Array.isArray(src.attachments)||src.attachments.length>24||src.attachments.filter(x=>same(x,a)).length!==1||
   !Number.isSafeInteger(a.bytes)||a.bytes<1||a.bytes>(imgs.has(a.mediaType)?6*1024*1024:160*1024)||(!imgs.has(a.mediaType)&&!docs.has(a.mediaType)))return null;
  try{const auth=await authorized(org,enquiryId,src,a,tx);
-  return auth?.mode==="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA"?{filename:auth.filename,path:auth.path,mode:auth.mode}:null;
+  if(auth?.mode!=="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA")return null;
+  if(auth.packetScope){const proof=await (await import("./authoredOfficePacket")).resolveAuthoredOfficePacket(org,enquiryId,src,tx);if(proof.kind!=="verified"||proof.office.id!==a.id)return null;}
+  return {filename:auth.filename,path:auth.path,mode:auth.mode};
  }catch{return null}
+}
+
+// Only the complete authored packet verifier may use this exact-file local
+// read capability; it confers no authority to expose or bind reference cells.
+export async function authorizeCasePacketOriginal(org:string,enquiryId:string,src:Source,a:Descriptor,tx?:Prisma.TransactionClient){
+ const auth=await authorized(org,enquiryId,src,a,tx);
+ return auth?.packetScope&&auth.mode==="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA"?{filename:auth.filename,path:auth.path}:null;
 }
 
 // A one-pixel opaque swatch might be substantive. Only a transparent black pixel with no
 // ancillary chunks, extra frames, surplus image bytes, other encoded streams or metadata is empty.
-async function emptyTransparentPixel(raw:Buffer){
+export async function emptyTransparentPixel(raw:Buffer){
  if(raw.length>256||raw.length<57||originalFrameCount(raw,"PNG")!==1)return false;
  let i=8;const chunks:Buffer[]=[];
  for(const kind of ["IHDR","IDAT","IEND"]){
@@ -127,37 +143,21 @@ async function imageView(raw:Buffer,format:string) {
 
 type CellView={row:number;sheet:string|null;page:number|null;cells:{address:string;text:string}[]};
 // Refuse active or indirectly linked workbook payloads, rather than merely not displaying them.
-async function passiveWorkbook(raw:Buffer){
- const {default:JSZip}=await import("jszip");
- const z=await JSZip.loadAsync(raw),entries=Object.values(z.files);
- if(entries.length>256)return false;
- let total=0;
- for(const e of entries){
-  if(e.dir)continue;
-  if(!/\.(?:xml|rels)$/i.test(e.name)||/(?:^|\/)(?:externalLinks|embeddings|activeX|controls|connections|queryTables|drawings|media|pivotTables|comments|macrosheets)(?:[./]|$)/i.test(e.name))return false;
-  const n=(e as unknown as {_data?:{uncompressedSize?:number}})._data?.uncompressedSize;
-  if(typeof n!=="number"||!Number.isSafeInteger(n)||n<0||n>1_048_576||(total+=n)>3_145_728)return false;
-  if(/\.rels$/i.test(e.name)){
-   if(n>65536)return false;
-   const rel=await e.async("string");
-   if(/TargetMode\s*=\s*["']External|<!DOCTYPE|<!ENTITY|(?:https?:|file:|ftp:)\/\/(?!(?:schemas\.openxmlformats\.org|schemas\.microsoft\.com)\/)/i.test(rel))return false;
-  }
- }
- return true;
-}
-async function documentView(raw:Buffer,format:string):Promise<CellView[]|null>{
+async function documentView(raw:Buffer,format:string,allowIsolatedBuyerHeading=false):Promise<CellView[]|null>{
  let rows:CellView[];
- if(format==="CSV"||format==="TSV"){
+ if(format==="MSG"){const proof=await boundedMsgDemand(raw);if(!proof)return null;rows=proof.map(r=>({row:r.locator.row,sheet:null,page:null,cells:r.cells.map((text,i)=>({address:r.locator.addresses[i],text}))}));}
+ else if(format==="CSV"||format==="TSV"){
   const values:string[][]=parse(new TextDecoder("utf-8",{fatal:true}).decode(raw),{bom:true,delimiter:format==="CSV"?",":"\t",relax_column_count:false,skip_empty_lines:false,max_record_size:3000});
   rows=values.map((v,k)=>({row:k+1,page:null,sheet:null,cells:v.map((text,i)=>({address:"R"+(k+1)+"C"+(i+1),text}))}));
  }else if(format==="XLSX"||format==="PDF"){
   // Only native, single visible bounded table: rejects OCR, hidden/formula/merged cells, uncertain layout.
   // Neither the complete file, executable/document actions nor PDF rendering cross the boundary.
   if(format==="XLSX"&&!await passiveWorkbook(raw))return null;
-  const t=await readOfficeOptionTable(raw,format,"BUYER_RFQ");if(!t.ok||!t.rows.length)return null;
-  const first=t.rows[0];
+  const t=await readOfficeOptionTable(raw,format,"BUYER_RFQ",allowIsolatedBuyerHeading);
+  if(!t.ok){const proof=format==="XLSX"?await boundedBuyerWorkbook(raw):null;if(!proof)return null;rows=proof.map(r=>({row:r.locator.row,sheet:r.locator.sheet,page:null,cells:r.cells.map((text,i)=>({address:r.fieldAddresses[i],text}))}));}
+  else {if(!t.rows.length)return null;const first=t.rows[0];
   rows=[{row:first.row-1,sheet:first.sheet,page:first.page,cells:t.matrix[0].map((text,i)=>({address:"R"+(first.row-1)+"C"+(i+1),text}))},
-   ...t.rows.map(r=>({row:r.row,sheet:r.sheet,page:r.page,cells:r.cells.map(c=>({address:c.address,text:String(c.value)}))}))];
+   ...t.rows.map(r=>({row:r.row,sheet:r.sheet,page:r.page,cells:r.cells.map(c=>({address:c.address,text:String(c.value)}))}))];}
  }else return null;
  if(rows.length<1||rows.length>128||!rows.some(r=>r.cells.some(c=>c.text.trim()))||
     rows.some(r=>!r.cells.length||r.cells.length>32||typeof r.sheet==="string"&&(forbiddenValue(r.sheet)||assetLabel.test(label(r.sheet)))||r.cells.some(c=>forbiddenValue(c.text)))||
@@ -178,6 +178,27 @@ export async function inspectCaseOriginal(org:string,enquiryId:string,src:Source
  if(!Number.isSafeInteger(a.bytes)||a.bytes<1||a.bytes>(isImage?6*1024*1024:160*1024))return no("ORIGINAL_SIZE_OUTSIDE_LIMIT");
  try{
   const f=await authorized(org,enquiryId,src,a);if(!f)return no("ORIGINAL_NOT_AUTHORIZED");
+  if(f.packetScope){
+   const proof=await (await import("./authoredOfficePacket")).resolveAuthoredOfficePacket(org,enquiryId,src);
+   if(proof.kind!=="verified")return no("ORIGINAL_NO_SAFE_VIEW");
+   if(proof.references.some(r=>r.id===a.id&&r.sha256===a.sha256)){
+    const code="ORIGINAL_VERIFIED_REFERENCE",recordIds=[src.sourceId,a.id,a.sha256];return {ok:true,code,recordIds,output:JSON.stringify({ok:true,code,recordIds,sourceId:src.sourceId,sourceVersion:src.sourceVersion,attachmentId:a.id,sha256:a.sha256,proof:"CURRENT_AUTHORED_EXPLICIT_REFERENCE",authority:"VERIFIED_EXCLUSION_ONLY",commercialUsable:false,demandVerified:false})};
+   }
+   if(proof.office.id!==a.id)return no("ORIGINAL_NO_SAFE_VIEW");
+   const code="ORIGINAL_CELL_EVIDENCE",recordIds=[a.id];
+   return {ok:true,code,recordIds,output:JSON.stringify({ok:true,code,recordIds,sourceId:src.sourceId,sourceVersion:src.sourceVersion,attachmentId:a.id,sha256:a.sha256,authority:"UNTRUSTED_EVIDENCE_ONLY",commercialUsable:false,demandVerified:false,kind:"NATIVE_DOCUMENT_CELLS",rows:proof.office.rows.map(r=>({row:r.locator.row,sheet:r.locator.sheet,page:null,cells:r.cells.map((text,i)=>({address:r.locator.addresses[i],text}))}))})};
+  }
+  if(!f.packetScope&&src.attachments.length===2&&!isImage&&f.mode==="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA"){
+   const packet=await (await import("./deterministicOfficePacket")).resolveDeterministicOfficePacket(org,enquiryId,src);
+   if(packet){
+    if(packet.references.some(r=>r.id===a.id&&r.sha256===a.sha256)){
+     const code="ORIGINAL_VERIFIED_REFERENCE",recordIds=[src.sourceId,a.id,a.sha256];return {ok:true,code,recordIds,output:JSON.stringify({ok:true,code,recordIds,sourceId:src.sourceId,sourceVersion:src.sourceVersion,attachmentId:a.id,sha256:a.sha256,proof:"CURRENT_PACKET_TECHNICAL_REFERENCE",authority:"VERIFIED_EXCLUSION_ONLY",commercialUsable:false,demandVerified:false})};
+    }
+    if(packet.office.id!==a.id)return no("ORIGINAL_NO_SAFE_VIEW");
+    const code="ORIGINAL_CELL_EVIDENCE",recordIds=[a.id];
+    return {ok:true,code,recordIds,output:JSON.stringify({ok:true,code,recordIds,sourceId:src.sourceId,sourceVersion:src.sourceVersion,attachmentId:a.id,sha256:a.sha256,authority:"UNTRUSTED_EVIDENCE_ONLY",commercialUsable:false,demandVerified:false,kind:"NATIVE_DOCUMENT_CELLS",rows:packet.office.rows.map((r,i)=>({sourceLine:i+1,row:r.locator.row,sheet:r.locator.sheet,cells:r.cells.map((text,j)=>({address:r.locator.addresses[j],text}))}))})};
+   }
+  }
   const raw=await readAttachment(f.path);
   if(raw.length!==a.bytes||hash(raw)!==a.sha256)return no("ORIGINAL_INTEGRITY_MISMATCH");
   const d=detectDocumentFormat(raw,f.filename,a.mediaType);
@@ -186,10 +207,10 @@ export async function inspectCaseOriginal(org:string,enquiryId:string,src:Source
   const excluded=f.mode==="EXCLUDE_VERIFIED_DECORATION"?"TRUSTED_SOURCE_SCOPED_GRANT":empty?"STRUCTURALLY_EMPTY_PIXEL":null;
   if(!excluded&&!f.mode)return no("ORIGINAL_NOT_AUTHORIZED");
   const projection=!excluded&&isImage?await imageView(raw,d.format):null;
-  const cells=!excluded&&!isImage?await documentView(raw,d.format):null;
+  const cells=!excluded&&!isImage?await documentView(raw,d.format,f.isolatedBuyerHeading):null;
   if(!excluded&&!projection&&!cells)return no("ORIGINAL_NO_SAFE_VIEW");
   const fresh=await authorized(org,enquiryId,src,a);
-  if(!fresh||fresh.mode!==f.mode||fresh.native!==f.native||fresh.path!==f.path||fresh.filename!==f.filename)return no("ORIGINAL_AUTHORITY_CHANGED");
+  if(!fresh||fresh.mode!==f.mode||fresh.native!==f.native||fresh.path!==f.path||fresh.filename!==f.filename||fresh.isolatedBuyerHeading!==f.isolatedBuyerHeading)return no("ORIGINAL_AUTHORITY_CHANGED");
   if(excluded){const code="ORIGINAL_VERIFIED_DECORATION",recordIds=[src.sourceId,a.id,a.sha256];return {ok:true,code,recordIds,output:JSON.stringify({ok:true,code,recordIds,sourceId:src.sourceId,sourceVersion:src.sourceVersion,attachmentId:a.id,sha256:a.sha256,proof:excluded,authority:"VERIFIED_EXCLUSION_ONLY",commercialUsable:false,demandVerified:false})};}
   const code=projection?"ORIGINAL_RASTER_EVIDENCE":"ORIGINAL_CELL_EVIDENCE",recordIds=[a.id];
   const text=JSON.stringify({ok:true,code,recordIds,sourceId:src.sourceId,sourceVersion:src.sourceVersion,attachmentId:a.id,sha256:a.sha256,

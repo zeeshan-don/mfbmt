@@ -26,6 +26,39 @@ export async function GET(
     return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
   }
 
+  // Supplemental unmatched originals have narrower owner-only authority than
+  // general tenant attachments. A signed URL cannot bypass current mailbox or
+  // sender privacy revocation for this specific parked source.
+  if(attachment.messageId){
+    const source=await rawDb.message.findFirst({where:{organizationId:attachment.organizationId,id:attachment.messageId},select:{externalMessageId:true,rawMeta:true}});
+    const meta=source?(await import("@/lib/json")).parseJson<{parkedProcurementReceipt?:{provider?:string;legacySingleMailboxV1?:unknown};parkedManualSource?:unknown;historicalBuyerOriginalV1?:unknown}>(source.rawMeta,{}):{};
+    if(meta.parkedManualSource){
+      if(!user||user.role!=="OWNER"||user.organizationId!==attachment.organizationId)return NextResponse.json({error:"Unauthorized."},{status:401});
+      const {runWithTenant}=await import("@/lib/tenant"),{readParkedManualSources}=await import("@/lib/procurement/retainedManualSourceView");
+      const [allowed]=await runWithTenant({organizationId:user.organizationId,source:"explicit"},()=>readParkedManualSources(user.organizationId,user.id,attachment.messageId!));
+      if(!allowed?.attachments.some(a=>a.id===attachment.id))return NextResponse.json({error:"Not found."},{status:404});
+    }
+    if(meta.parkedProcurementReceipt?.legacySingleMailboxV1){
+      if(!user||user.role!=="OWNER"||user.organizationId!==attachment.organizationId)return NextResponse.json({error:"Unauthorized."},{status:401});
+      const {runWithTenant}=await import("@/lib/tenant"),{readLegacySingleMailboxSources}=await import("@/lib/email/legacySingleMailboxSource");
+      const [allowed]=await runWithTenant({organizationId:user.organizationId,source:"explicit"},()=>readLegacySingleMailboxSources(user.organizationId,user.id,attachment.messageId!));
+      if(!allowed?.attachments.some(a=>a.id===attachment.id))return NextResponse.json({error:"Not found."},{status:404});
+    }
+    if(meta.historicalBuyerOriginalV1){
+      if(!user||user.role!=="OWNER"||user.organizationId!==attachment.organizationId)return NextResponse.json({error:"Unauthorized."},{status:401});
+      const {runWithTenant}=await import("@/lib/tenant"),{readParkedBuyerSources}=await import("@/lib/procurement/historicalBuyerOriginal");
+      const [allowed]=await runWithTenant({organizationId:user.organizationId,source:"explicit"},()=>readParkedBuyerSources(user.organizationId,user.id,attachment.messageId!));
+      if(!allowed?.attachments.some(a=>a.id===attachment.id))return NextResponse.json({error:"Not found."},{status:404});
+    }else if(meta.parkedProcurementReceipt&&!meta.parkedProcurementReceipt.legacySingleMailboxV1){
+      if(!user||user.role!=="OWNER"||user.organizationId!==attachment.organizationId)return NextResponse.json({error:"Unauthorized."},{status:401});
+      const reply=await rawDb.supplierEmailReply.findFirst({where:{organizationId:attachment.organizationId,externalMessageId:source!.externalMessageId,provider:meta.parkedProcurementReceipt.provider??"",matchingStatus:"UNMATCHED"},select:{id:true}});
+      if(!reply)return NextResponse.json({error:"Not found."},{status:404});
+      const {runWithTenant}=await import("@/lib/tenant"),{readRetainedUnmatchedSupplierSource}=await import("@/lib/procurement/retainedSupplierSourceView");
+      const allowed=await runWithTenant({organizationId:user.organizationId,source:"explicit"},()=>readRetainedUnmatchedSupplierSource(user.organizationId,user.id,reply.id));
+      if(!allowed?.attachments.some(a=>a.id===attachment.id))return NextResponse.json({error:"Not found."},{status:404});
+    }
+  }
+
   // Defence in depth: a new tenant-scoped key must carry the record's own
   // organization prefix. Legacy keys have no tenant prefix, so their ownership
   // is established by the database row checked above.

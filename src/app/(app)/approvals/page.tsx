@@ -4,6 +4,8 @@ import { requireOwner } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
 import { formatMoney, timeAgo, truncate } from "@/lib/format";
 import { Badge, Card, CardHeader, Notice, PageHeader, statusTone } from "@/components/ui";
+import { RETIRED_PROCUREMENT_REASON } from "@/lib/procurement/retiredWorkflow";
+import { nativeApprovalBlock, isProcurementDocumentApproval, retiredProcurementApprovalTypes } from "@/lib/procurement/nativeApprovalGate";
 import { ApprovalSections, type ApprovalItemView } from "@/components/approvals-sections";
 
 export const dynamic = "force-dynamic";
@@ -38,16 +40,20 @@ export default async function ApprovalsPage({
     include: { enquiry: { select: { id: true, publicRef: true } }, decidedBy: { select: { name: true } } },
   });
 
-  const items: ApprovalItemView[] = approvals.map((approval) => {
+  const caseKeys=approvals.filter(isProcurementDocumentApproval).flatMap(a=>a.enquiryId?["procurement.case.v2:"+a.enquiryId]:[]);
+  const currentNativeKeys=new Set(caseKeys.length?(await db.appSetting.findMany({where:{organizationId:user.organizationId,key:{in:[...new Set(caseKeys)]}},select:{key:true}})).map(r=>r.key):[]);
+  const items: ApprovalItemView[] = [];
+  for(const approval of approvals) {
     const payload = parseJson<Record<string, unknown>>(approval.payloadJson, {});
     const category = approval.category ?? CATEGORY_BY_TYPE[approval.type] ?? "EXCEPTION";
     const warnings = Array.isArray(payload.warnings) ? (payload.warnings as string[]) : [];
-    let excludedReason: string | null = null;
-    if (approval.expiresAt && approval.expiresAt.getTime() < Date.now()) excludedReason = "Approval expired.";
-    else if (approval.status !== "PENDING") excludedReason = "Already decided or invalidated.";
-    else if (warnings.some((warning) => /no price|missing/i.test(warning))) excludedReason = warnings.join(" ");
-    else if (category === "SUPPLIER_PURCHASE" && String(payload.customerAcceptanceStatus ?? "") !== "CONVERTED") excludedReason = "Verified customer acceptance is missing.";
-    return {
+    let excludedReason: string | null = retiredProcurementApprovalTypes.some(t=>t===approval.type)||isProcurementDocumentApproval(approval)&&(!approval.enquiryId||!currentNativeKeys.has("procurement.case.v2:"+approval.enquiryId))?RETIRED_PROCUREMENT_REASON:null;
+    if (!excludedReason && approval.expiresAt && approval.expiresAt.getTime() < Date.now()) excludedReason = "Approval expired.";
+    else if (!excludedReason && approval.status !== "PENDING") excludedReason = "Already decided or invalidated.";
+    else if (!excludedReason && warnings.some((warning) => /no price|missing/i.test(warning))) excludedReason = warnings.join(" ");
+    else if (!excludedReason && category === "SUPPLIER_PURCHASE" && String(payload.customerAcceptanceStatus ?? "") !== "CONVERTED") excludedReason = "Verified customer acceptance is missing.";
+    if(!excludedReason) excludedReason=await nativeApprovalBlock(db,{organizationId:user.organizationId,type:approval.type,entityId:approval.entityId,approvalId:approval.id,actorId:user.id,stage:"APPROVE"}).catch(()=>"Current approval binding could not be verified.");
+    items.push({
       id: approval.id,
       type: approval.type,
       category,
@@ -59,8 +65,8 @@ export default async function ApprovalsPage({
         customerName: payload.customerName ?? approval.enquiry?.customerName ?? null,
       },
       excludedReason,
-    };
-  });
+    });
+  }
 
   return (
     <div className="space-y-5">

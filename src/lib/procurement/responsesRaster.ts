@@ -2,10 +2,11 @@ import sharp from "sharp";
 import { db } from "../db";
 import { keyBelongsToOrganization,readAttachment } from "../storage";
 import { explicitSingleRasterRequest } from "../workflow/unknownSenderImageHold";
-import { readIntactLocalRaster } from "../workflow/retainedTableObservation";
+import { readIntactLocalRaster,nativeTableLanguagePath } from "../workflow/retainedTableObservation";
 import { readOrderedVisualCells } from "../intake/visualTableEvidence";
 
-export type RasterProof={frame?:1;width?:number;height?:number;orientation?:number;id:string;sha256:string;version:string;image:string;rows:NonNullable<ReturnType<typeof readOrderedVisualCells>>["rows"]};
+type RasterRows=NonNullable<ReturnType<typeof readOrderedVisualCells>>["rows"];
+export type RasterProof={frame?:1;width?:number;height?:number;orientation?:number;id:string;sha256:string;version:string;image:string;rows:RasterRows;declared?:{count:number;filename:string;bodySha256:string};pair?:{digest:string;offset:number;files:{id:string;sha256:string;rows:RasterRows}[]}};
 type Source={sourceId:string;sourceVersion:string;body:string;hasQuotedHistory:boolean;allowImageProcessing:boolean;attachments:Array<{id:string;sha256:string;mediaType:string}>};
 // The only released pixels are four locally verified table cells per row. Headers, page margins,
 // adjacent material, embedded file metadata and unrelated correspondence do not cross the boundary.
@@ -15,7 +16,7 @@ export async function approvedRaster(org:string,enquiryId:string,src:Source):Pro
  if(!fmt)return null;
  const file=await db.attachment.findFirst({where:{id:a.id,organizationId:org,messageId:src.sourceId,enquiryId,sha256:a.sha256},select:{id:true,messageId:true,sha256:true,sizeBytes:true,storagePath:true}});
  if(!file||keyBelongsToOrganization(file.storagePath,org).ownership!=="owned")return null;
- const doc=await readIntactLocalRaster(file,readAttachment,fmt,process.env.ARGUS_LOCAL_TABLE_OCR_DATA,true);
+ const doc=await readIntactLocalRaster(file,readAttachment,fmt,nativeTableLanguagePath(),true);
  if(!doc)return null;
  const {width:w,height:h}=doc.receipt;
  const observed=readOrderedVisualCells(doc.passes,null,w,h,doc.scale);

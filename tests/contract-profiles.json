@@ -1,0 +1,2076 @@
+{
+  "version": 1,
+  "archivedFiles": {
+    "tests/argus-company-rounds.test.ts": {
+      "reason": "Requires tenant-wide autonomous COMPANY_ROUNDS mutation and cross-enquiry execution. Native supplier grouping is intentionally per enquiry; no historical run may acquire current authority.",
+      "successors": [
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/historical-workflow-display.test.ts"
+      ],
+      "sourceSha256": "47082fc146ba9cf6d02a56c3f0681f153381687e5c1886da73823f3a6ae42de0"
+    },
+    "tests/argus-paused-rfq-disposition.test.ts": {
+      "reason": "Asserts disposition of the retired unattended RFQ engine. Native pause, bounded text-only reading permission and no post-pause RFQ claim remain current.",
+      "successors": [
+        "tests/paused-consented-intake.test.ts",
+        "tests/native-public-research-recording.test.ts",
+        "tests/durable-outreach-grant.test.ts"
+      ],
+      "sourceSha256": "60655ee7496e6b4d4511a833dffff7232a25b25cf8cfea39fdb9792056f88620"
+    },
+    "tests/argus-unattended.test.ts": {
+      "reason": "Whole suite specifically invokes runUnattendedForEnquiry and legacy standing commercial authority; this is deliberately not a supported procurement runtime.",
+      "successors": [
+        "tests/native-approval-retirement.test.ts",
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "d4bc5a09346c9434419b4223ffaa86c8526c5ed0fdba416f1baa6896d03e5865"
+    },
+    "tests/exact-body-replay.test.ts": {
+      "reason": "Original body archive observations call the retired direct demand pipeline. Its results characterize that revision, not authority to invoke it in a new enquiry.",
+      "successors": [
+        "tests/native-body-schedule-parity.test.ts",
+        "tests/case-original-evidence.test.ts"
+      ],
+      "sourceSha256": "b5be0d94551d7df4da1ba75b81614b68c196b87bddea01b408d84e0638ff9363"
+    },
+    "tests/integrated-autonomy-mixed-observer.test.ts": {
+      "reason": "Exercises the former unattended orchestrator and its global observation callbacks as the entry engine, rather than separate source-owned native cases.",
+      "successors": [
+        "tests/procurement-responses-mixed-load.test.ts",
+        "tests/native-incident-entrypoint.test.ts"
+      ],
+      "sourceSha256": "27c245bf20c263a876fe9f65579affc82da2953e63bd65fa5514c0d93b47a630"
+    },
+    "tests/master-buyer-scope-native.test.ts": {
+      "reason": "Characterizes the old EXTRACT_ENQUIRY followed by unattended outreach for email buyer scope. Native source binding, ordinary sender identity and historical hold proofs are independently required.",
+      "successors": [
+        "tests/first-contact-provider-envelope.test.ts",
+        "tests/native-incident-entrypoint.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "31d967c0e7e2e268ab1029d59f8ca965b927c8d613c642b201a67272cc5054e9"
+    },
+    "tests/master-public-option-prospect.test.ts": {
+      "reason": "Drives the retired option prospect worker without the native case selection. Current provider usage, discovered contact qualification, selection and grouping have explicit native tests.",
+      "successors": [
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/native-public-research-recording.test.ts"
+      ],
+      "sourceSha256": "41e1569af949f3cb3f128554945cd55994c0372194c9d6fe57cc5cf2b1e14227"
+    },
+    "tests/master-solver-basket-worker.test.ts": {
+      "reason": "Requires old global fulfilment solver execution and owner-mode writes, not a current case action. Tested native landed-cost and separate approval rules remain current.",
+      "successors": [
+        "tests/native-ordinary-exw-evidence.test.ts",
+        "tests/native-margin-reservation.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "047f8504247454c62223aa4b84cef4287a29386f17ef92039413d88bf6dc2f76"
+    },
+    "tests/master-standard-delivered-charges-worker.test.ts": {
+      "reason": "Drives the retired LEGACY_STANDING solver and its automatic commercial steps. Current supplier-payable charges, current FX, per-enquiry pricing and separate document approvals are exercised on owned native cases.",
+      "successors": [
+        "tests/native-ordinary-exw-evidence.test.ts",
+        "tests/native-margin-reservation.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "81148642f1c4cd34dc299ca5ae619bcfb43b78487700a6d6299ee33ef5c2b556"
+    },
+    "tests/option-shortlist-ranking-worker.test.ts": {
+      "reason": "Asserts SOURCE_OPTIONS jobs run a separate unattended ranking engine. Native ranked options require verified source/contact evidence and a model-selected tool.",
+      "successors": [
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/native-public-research-recording.test.ts"
+      ],
+      "sourceSha256": "ec7f29ce8a712b6f3412fdffcd3ce61625824799f203279b0ace702d5d591459"
+    },
+    "tests/outlook-counteroffer-enqueue-recovery.test.ts": {
+      "reason": "Asserts enqueueing the old autonomous counteroffer follow-up after transaction failure. Historical replies can no longer grant that execution.",
+      "successors": [
+        "tests/native-rfq-transport-durability.test.ts",
+        "tests/historical-supplier-attachment-retention.test.ts"
+      ],
+      "sourceSha256": "7057d3fbab564f474a420b1a3cb19003ba02c3b2701ddc2f6a1f28c52670b66f"
+    },
+    "tests/outlook-counteroffer-sync-cursor.test.ts": {
+      "reason": "Requires an old automatic Outlook counteroffer job from an original with no native enquiry authority; read-only Graph retention and native sourced negotiation replace that effect.",
+      "successors": [
+        "tests/native-graph-sent-original-retention.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "f93f9e4b69a9a925ff29d094e10a5ca0e8e1e10d4d743ba623671d7fb2094145"
+    },
+    "tests/outlook-counteroffer-transaction-recovery.test.ts": {
+      "reason": "Asserts restarting the retired independent supplier counteroffer driver mutates transactions. Native transport interruption/replay must preserve immutable receipts and avoid new sends.",
+      "successors": [
+        "tests/native-rfq-transport-durability.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "fb9a383c91990d853ee8f50a30ca8929965594293b913663f60d392766ac00cd"
+    },
+    "tests/outlook-procurement-negotiation.test.ts": {
+      "reason": "Runs historical Outlook independent negotiation engine from old supplier rows/queue. Original mail is retained; current negotiations require a current eligible native case.",
+      "successors": [
+        "tests/native-orphan-procurement-original.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "caf2fb1e9785b41fb5459b0991408742b654242da6e16d3d6230c2bb79308c6b"
+    },
+    "tests/passive-product-routing-worker.test.ts": {
+      "reason": "Uses the retired inbound classifier-to-unattended worker sequence. Genuine native admission, retained unknown input and repeated provider polls are separate current controls.",
+      "successors": [
+        "tests/first-contact-provider-envelope.test.ts",
+        "tests/held-sales-reading.test.ts",
+        "tests/native-orphan-procurement-original.test.ts"
+      ],
+      "sourceSha256": "7b8866df8fa63ed845b4114151f721e0ec9f6703b7ed77b53445736990c73ba7"
+    },
+    "tests/supplier-outreach.test.ts": {
+      "reason": "Exercises independent historical supplier outreach/standing authority, not election by the active native procurement case; current bounded outreach is separately tested.",
+      "successors": [
+        "tests/durable-outreach-grant.test.ts",
+        "tests/native-rfq-transport-durability.test.ts",
+        "tests/native-public-contact-shortlist-recording.test.ts"
+      ],
+      "sourceSha256": "0e9e2c39fb1b43c34640022895d098667e053173eced22a3a86e7bd8d2e30021"
+    },
+    "tests/supplier-rfq-safety.test.ts": {
+      "reason": "Characterizes old one-row/standing RFQ jobs and their former delivery contract. Current bounded RFQs require a native selection, verified recipients, explicit grant and durable receipt.",
+      "successors": [
+        "tests/native-rfq-transport-durability.test.ts",
+        "tests/durable-outreach-grant.test.ts"
+      ],
+      "sourceSha256": "f98aaa9b9be754d12e52e0c536b3d359f6834d3d3cfaa023938b21b82af90e89"
+    }
+  },
+  "archivedCases": {
+    "tests/argus-adversarial.test.ts": [
+      {
+        "test": "Argus adversarial resale and policy limits > blocks a changed acceptance price without creating a sales order or POs",
+        "reason": "A changed buyer acceptance price cannot silently form a purchase. The signed native commercial fixture exercises changed price, different revision and conditional wording after the actual issued quote; no substitute purchase is created.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "Argus adversarial resale and policy limits > issues the customer quotation but creates no order or PO when purchasing authority is disabled",
+        "reason": "The old LEGACY_STANDING purchasing flag authorized unattended purchases. Current production never admits that mode or sends a supplier order without the separate exact owner approval; an owner-authorized draft is not an unattended purchase.",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "Argus adversarial resale and policy limits > refuses to release or purchase a plan above the whole-order exposure cap",
+        "reason": "Old standing-release driver is retired. Current worker rebinds whole order exposure, including a separately evidenced freight charge, before accepting an owner-approved supplier commitment; the changed-cap native canonical case blocks before sending.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-ordinary-exw-evidence.test.ts"
+        ]
+      }
+    ],
+    "tests/argus-commercial-proposal-fence.test.ts": [
+      {
+        "test": "a previously materialized owner-approved draft rechecks its recorded native supplier source > an already queued CUSTOMER_PO is cancelled at claim even with matching owner approval",
+        "reason": "Old unrelated mock depended on generic legacy claim path. Native body-rfq-ordinary-exw-stale-outbox recording proved approved and queued PO with superseded offer source has blocked=1, attempts=0, sent=0. Historical draft sends intentionally denied.",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "a previously materialized owner-approved draft rechecks its recorded native supplier source > an already queued CUSTOMER_QUOTE is cancelled at claim even with matching owner approval",
+        "reason": "Retired legacy mock is no longer a valid source election. Exact current native sourced quotation, actual owner-approved bound PDF and reviewed queue were executed; the exact linked supplier-offer version was superseded after queue, actual claim gate blocked=1 attempted=0 sent=0, no provider receipt or sent quote, order or PO; no new email. Existing stock-quote claim tests cover other immutable evidence/recipient changes. Receipt valve-native-stale-sourced-quote-final/test.log (2/2).",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/native-sales-quote-claim-binding.test.ts",
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "a previously materialized owner-approved draft rechecks its recorded native supplier source > does not waive a retained options request by switching to legacy standing mode",
+        "reason": "Legacy standing-mode switch cannot grant any new send authority; the native retirement guard explicitly denies actual historical documents even with exact-looking approval and LEGACY_STANDING. Retained options evidence is not commercial authority.",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/source-options-handoff.test.ts"
+        ]
+      },
+      {
+        "test": "a previously materialized owner-approved draft rechecks its recorded native supplier source > leaves the ordinary approval/claim gate intact for company-batch offer",
+        "reason": "The ordinary gate pass-through for manual/company-batch/unrelated thread or line assumes legacy source selection authority, intentionally retired. Current active V2 exact membership and native proposal/basket source-bound controls replace it; historical records are preserved without dispatch.",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/master-commercial-seven-lines.test.ts",
+          "tests/procurement-case-commercial-revision.test.ts",
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "a previously materialized owner-approved draft rechecks its recorded native supplier source > leaves the ordinary approval/claim gate intact for different line",
+        "reason": "The ordinary gate pass-through for manual/company-batch/unrelated thread or line assumes legacy source selection authority, intentionally retired. Current active V2 exact membership and native proposal/basket source-bound controls replace it; historical records are preserved without dispatch.",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/master-commercial-seven-lines.test.ts",
+          "tests/procurement-case-commercial-revision.test.ts",
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "a previously materialized owner-approved draft rechecks its recorded native supplier source > leaves the ordinary approval/claim gate intact for different thread",
+        "reason": "The ordinary gate pass-through for manual/company-batch/unrelated thread or line assumes legacy source selection authority, intentionally retired. Current active V2 exact membership and native proposal/basket source-bound controls replace it; historical records are preserved without dispatch.",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/master-commercial-seven-lines.test.ts",
+          "tests/procurement-case-commercial-revision.test.ts",
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "a previously materialized owner-approved draft rechecks its recorded native supplier source > leaves the ordinary approval/claim gate intact for manual supplier offer",
+        "reason": "The ordinary gate pass-through for manual/company-batch/unrelated thread or line assumes legacy source selection authority, intentionally retired. Current active V2 exact membership and native proposal/basket source-bound controls replace it; historical records are preserved without dispatch.",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/master-commercial-seven-lines.test.ts",
+          "tests/procurement-case-commercial-revision.test.ts",
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "a previously materialized owner-approved draft rechecks its recorded native supplier source > leaves the ordinary approval/claim gate intact for stock only",
+        "reason": "Old no-V2 mocked claim pass-through is not a current approval, but stock-only business behavior is preserved in native actual owner-approved stock quote, canonical PDF, reservation and duplicate controls.",
+        "successors": [
+          "tests/native-margin-reservation.test.ts",
+          "tests/native-sales-quote-claim-binding.test.ts"
+        ]
+      },
+      {
+        "test": "a previously materialized owner-approved draft rechecks its recorded native supplier source > rejects a historical linked proposal before building or enqueueing a new send",
+        "reason": "Old mocked sender retried a historical linked source document using legacy standing/current owner mode. Current admission rejects non-V2 drafts before any send; explicit retirement test covers pending and approved documents with no effects.",
+        "successors": [
+          "tests/native-approval-retirement.test.ts"
+        ],
+        "count": 2
+      }
+    ],
+    "tests/argus-commercial-recipient.test.ts": [
+      {
+        "test": "commercial dispatch authoritative recipient > holds all stale destinations before approval/PDF/transport: ",
+        "reason": "The old combined mocked legacy route is retired; current actual owner-approved invoice queue verified all three changed/blank/null authoritative recipients: blocked=1, attempts=0, sent=0; source and exact unattempted linked ledger CANCELLED. UNKNOWN and already-attempted ledgers are preserved; valid owner invoice emitted one bound Sales PDF. Native Sales recipient change/remove/blank and supplier PO changed-recipient controls separately passed. Receipt valve-invoice-recipient-contract-final/test.log (6/6).",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/native-sales-quote-claim-binding.test.ts",
+          "tests/procurement-responses-native.test.ts",
+          "tests/order-lifecycle.test.ts"
+        ]
+      },
+      {
+        "test": "commercial dispatch authoritative recipient > holds all stale destinations before approval/PDF/transport: null",
+        "reason": "The old combined mocked legacy route is retired; current actual owner-approved invoice queue verified all three changed/blank/null authoritative recipients: blocked=1, attempts=0, sent=0; source and exact unattempted linked ledger CANCELLED. UNKNOWN and already-attempted ledgers are preserved; valid owner invoice emitted one bound Sales PDF. Native Sales recipient change/remove/blank and supplier PO changed-recipient controls separately passed. Receipt valve-invoice-recipient-contract-final/test.log (6/6).",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/native-sales-quote-claim-binding.test.ts",
+          "tests/procurement-responses-native.test.ts",
+          "tests/order-lifecycle.test.ts"
+        ]
+      },
+      {
+        "test": "commercial dispatch authoritative recipient > holds all stale destinations before approval/PDF/transport: recipient@example.test",
+        "reason": "The old combined mocked legacy route is retired; current actual owner-approved invoice queue verified all three changed/blank/null authoritative recipients: blocked=1, attempts=0, sent=0; source and exact unattempted linked ledger CANCELLED. UNKNOWN and already-attempted ledgers are preserved; valid owner invoice emitted one bound Sales PDF. Native Sales recipient change/remove/blank and supplier PO changed-recipient controls separately passed. Receipt valve-invoice-recipient-contract-final/test.log (6/6).",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/native-sales-quote-claim-binding.test.ts",
+          "tests/procurement-responses-native.test.ts",
+          "tests/order-lifecycle.test.ts"
+        ]
+      }
+    ],
+    "tests/argus-grouped-negotiation.test.ts": [
+      {
+        "test": "grouped negotiations with separate inboxes > negotiates one verified batch at a time from Procurement, bounds rounds, and settles only after revision",
+        "reason": "Old company-round negotiation execution is retired; canonical V2 grouped RFQ/Procurement reply/negotiation/revision and bounded counter scenarios replace this route. No claim of cross-enquiry consolidation.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/retired-procurement-queue.test.ts"
+        ]
+      },
+      {
+        "test": "independent company comparison > prepares only the exact, independently priced line when another requested line is unresolved",
+        "reason": "Legacy direct company-comparison authority is retired. The current native signed mailbox and RFQ event verified AED94 x 4 = AED376 for one independently priced line. The conflicting numbered sibling stays source-bound null/UNKNOWN; no sibling offer, complete allocation total, awarded line, release, quotation, PO, approval, sales order or extra mail. Current stock staleness, pause, caps, source digest change, evidence scope revocation, possible-match and price tampering all suppress the internal comparison. Original internal-comparison promise retained without partial customer quotation authority.",
+        "successors": [
+          "tests/native-independent-line-comparison.test.ts",
+          "tests/order-quantity-notation.test.ts"
+        ]
+      },
+      {
+        "test": "native legacy quote owner-task boundary > skips only a receipt-backed exact nonprovisional mirror without mutating it",
+        "reason": "The inactive legacy mirror/owner continuation expectation is replaced by explicitly parking historic ownership and retaining original without mutating records.",
+        "successors": [
+          "tests/retired-procurement-queue.test.ts",
+          "tests/native-approval-retirement.test.ts",
+          "tests/retired-inbound-reply.test.ts"
+        ]
+      }
+    ],
+    "tests/argus-mailbox-acceptance.test.ts": [
+      {
+        "test": "Argus mailbox-driven acceptance > customer counteroffer recovery through scheduled mailbox processing",
+        "reason": "Scheduled legacy pricing/counteroffer path is retired; native buyer counteroffer and limit scenarios use bound issued quote, new native approval, and no unsafe send.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/retired-procurement-queue.test.ts"
+        ]
+      },
+      {
+        "test": "Argus mailbox-driven acceptance > feeds customer acceptance through mailbox and verifies POs",
+        "reason": "Old single-mailbox legacy acceptance-to-PO chain is retired; canonical authenticated split native path reaches order and PO approval and explicitly approved recording send.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/historical-buyer-original.test.ts"
+        ]
+      },
+      {
+        "test": "Argus mailbox-driven acceptance > feeds supplier initial replies and processes negotiation",
+        "reason": "Old mailbox fixture feeds legacy planned RFQs; canonical native split Gmail recording completes supplier initial reply and counter/revised evidence; retired history is protected.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/retired-inbound-reply.test.ts"
+        ]
+      },
+      {
+        "test": "Argus mailbox-driven acceptance > verifies extraction",
+        "reason": "This sequential old single-mailbox setup expects extraction of a pre-cutover synthetic legacy item; current native authorized Sales worker and 19-row workbook are successful; old single mailbox remains retention-only.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-incident-entrypoint.test.ts",
+          "tests/legacy-single-mailbox-retention.test.ts"
+        ]
+      }
+    ],
+    "tests/argus-owner-mode-counteroffer.test.ts": [
+      {
+        "test": "Counteroffer owner-approval workflow > a duplicate mailbox delivery or replay waits for the owner without another job or send",
+        "reason": "Old processCustomerCounterofferReview mock cannot execute retired job; native signed buyer counteroffer normal mailbox/worker positive body-rfq-ordinary-pdf-case-planner-counter proves repriced exact rows/total and bound pending approval only, repeats sync and verifies no duplicate revision/send; current counter-limit/identity/terms-proof denied.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/case-owner-approval-park-and-quote-validity.test.ts"
+        ]
+      },
+      {
+        "test": "Counteroffer owner-approval workflow > legacy mode retains its automatic send path",
+        "reason": "Legacy mode automatic counteroffer send explicitly banned; no owner-release bypass. Current native signed buyer revision creates pending approval only and ordinary owner approval guard blocks historic document sends.",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "Counteroffer owner-approval workflow > recovery does not bind a second send when an older delivery is unresolved",
+        "reason": "Legacy counteroffer processor is retired; actual current native signed reply with exact prior quote outbox moved to UNKNOWN reconciliation checkpoint produced no buyer tool, no second revision, approval, order or send; UNKNOWN unchanged after replay. Signed 5% permitted revision separately reached owner WAIT and approved SEND exactly once; unsigned old proof blocked and 30% outside policy refused. Receipts valve-buyer-counter-unknown-delivery/test.log (1/1), valve-buyer-counter-owner-wait/test.log (9/9).",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-approval-retirement.test.ts"
+        ]
+      },
+      {
+        "test": "Counteroffer owner-approval workflow > reprices before binding an approval, completes the job, and does not send",
+        "reason": "Old processCustomerCounterofferReview mock cannot execute retired job; native signed buyer counteroffer normal mailbox/worker positive body-rfq-ordinary-pdf-case-planner-counter proves repriced exact rows/total and bound pending approval only, repeats sync and verifies no duplicate revision/send; current counter-limit/identity/terms-proof denied.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/case-owner-approval-park-and-quote-validity.test.ts"
+        ]
+      }
+    ],
+    "tests/argus-split-mailbox-acceptance.test.ts": [
+      {
+        "test": "Argus split mailbox acceptance > customer counteroffer recovery through scheduled mailbox processing",
+        "reason": "Retired scheduled counteroffer is replaced by the native buyer event and counteroffer limit/revocation scenarios.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/retired-procurement-queue.test.ts"
+        ]
+      },
+      {
+        "test": "Argus split mailbox acceptance > feeds customer acceptance through mailbox and verifies POs",
+        "reason": "Legacy customer acceptance and purchase materialization no longer valid; canonical native accepted buyer evidence reaches two approvals and PO send.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/historical-buyer-original.test.ts"
+        ]
+      },
+      {
+        "test": "Argus split mailbox acceptance > feeds supplier initial replies and processes negotiation",
+        "reason": "Legacy split sequential fixture expects old rounds; current canonical actual Gmail native RFQs, revised supplier evidence and Procurement role are tested.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/retired-inbound-reply.test.ts"
+        ]
+      },
+      {
+        "test": "Argus split mailbox acceptance > proves split mailbox identity, recording transport, dedupe, disconnect, wrong-inbox quarantine, and independent cursor recovery",
+        "reason": "Legacy three-RFQ/three-PO split lifecycle count no longer applies. Component replacements now executed: actual canonical native Sales and Procurement role-specific sends, exact replay/ack; actual Graph native Sales wrong-inbox source-only/dedup; V3 split role send-permission (9/9), mailbox worker CAS (7/7), split sync (17/17); new actual two-connector Graph cursor test proves Procurement 503 preserves its cursor/NEEDS_ATTENTION while Sales advances, resumes exact cursor, disconnected token unused. No need to revive direct old engine to prove these boundaries.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/graph-sales-native-worker.test.ts",
+          "tests/argus-split-mailbox-sync.test.ts",
+          "tests/argus-split-mailbox-send-permission.test.ts",
+          "tests/argus-mailbox-worker-cas.test.ts",
+          "tests/native-split-mailbox-cursor-isolation.test.ts"
+        ]
+      },
+      {
+        "test": "Argus split mailbox acceptance > verifies extraction",
+        "reason": "Prior-owned legacy extraction is not re-executed; native split Gmail extraction and 19-row XLSX actual worker replacement are green.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-incident-entrypoint.test.ts"
+        ]
+      }
+    ],
+    "tests/argus-supplier-selection.test.ts": [
+      {
+        "test": "Argus supplier selection and override > cancels a commercial outbox claim queued from a superseded allocation without sending",
+        "reason": "The old test fabricates a released standing plan and races its obsolete outbox. The current owner-approved queue rechecks mutable quote rows/cost/source and document at claim, aborts before transport, and unchanged approved documents are recorded once.",
+        "successors": [
+          "tests/native-sales-quote-claim-binding.test.ts",
+          "tests/native-approval-retirement.test.ts",
+          "tests/procurement-responses-native.test.ts"
+        ]
+      }
+    ],
+    "tests/argus-unattended-discovery.test.ts": [
+      {
+        "test": "keeps ordinary sourcing quiet and does not search persistently when no first-party contact is verified",
+        "reason": "Current verified native Sales workbook with every contact unverified: two bounded hosted line searches, zero qualified recipients, jobs on duplicate notification created no further search or outreach; the credited success variant independently qualified four and queued three per enquiry under recording authority.",
+        "successors": [
+          "tests/native-public-contact-shortlist-recording.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      }
+    ],
+    "tests/buyer-wording-research-worker.test.ts": [
+      {
+        "test": "preserves historical pre-cutover same-workspace wording research without stock/RFQ or buyer contact",
+        "reason": "First test expects old pre-cutover extraction and same-workspace clues via retired queue. Exact sibling current native Gmail test verifies same wording and attributed local history without pricing, credit or dispatch; old queue intentionally parks.",
+        "successors": [
+          "tests/buyer-wording-research-worker.test.ts",
+          "tests/retired-procurement-queue.test.ts"
+        ]
+      }
+    ],
+    "tests/combined-image-one-poll.test.ts": [
+      {
+        "test": "reads a named card and separate ordered table through the same two-mailbox poll without duplicate or owner decisions",
+        "reason": "Old worker route, exact same original named card and declared-count table now handled by one authenticated Sales/Procurement poll through separate native cases. Actual exact 17/26/60 PCS, physical source hashes, UNKNOWN inventory and two warehouse waits, no owner queue/notification, egress or duplicate after poll. Same positive business semantics now proved, additional controls held.",
+        "successors": [
+          "tests/native-declared-raster-count.test.ts"
+        ]
+      }
+    ],
+    "tests/customer-acceptance.test.ts": [
+      {
+        "test": "customer purchase order comparison and conversion > converts an exact acceptance into one order bound to the quotation version",
+        "reason": "Direct legacy conversion of synthetic review retired; canonical authenticated bound buyer acceptance creates one order linked to current quote version and one approved supplier PO.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "customer purchase order comparison and conversion > creates one durable review from a correlated inbound customer email",
+        "reason": "Exact old correlated buyer review formerly direct; native source-only historical retained parent plus current signed buyer event/one acceptance review are replacements.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/historical-buyer-original.test.ts"
+        ]
+      },
+      {
+        "test": "customer purchase order comparison and conversion > does not treat an unreadable document as a purchase order",
+        "reason": "Old unbound extraction review retired. Actual current correlated buyer mail contains unreadable PDF; native source-only acceptance review retains original attachment SHA, no commercial event or order/approval, exact replay one review/attachment. No unreadable attachment inferred as PO.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "customer purchase order comparison and conversion > flags a changed price with the quoted and requested values",
+        "reason": "Direct legacy comparison writes no longer authorized; native buyer-price changed-value negative holds exact current acceptance without order/PO or approval.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "customer purchase order comparison and conversion > flags a changed quantity and a changed specification",
+        "reason": "Retired direct legacy comparison write; actual signed current buyer PO changes first ordered quantity and explicitly changes material to BRASS. Native acceptance rejects the model-proposed changed current terms, preserves both exact original body and review evidence, and creates zero order or supplier approval; current quote remains issued (buyer-source-negatives 3/3).",
+        "successors": [
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "customer purchase order comparison and conversion > records an exact acceptance without discrepancies and is idempotent per email",
+        "reason": "Direct unbound legacy review creation retired. Canonical bound native acceptance creates one order; duplicate polling and proof checks hold; original positive direct helper not production authority.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/historical-buyer-original.test.ts"
+        ]
+      },
+      {
+        "test": "customer purchase order comparison and conversion > records an explicit rejection without creating an order",
+        "reason": "Direct legacy rejection mutation retired; authentic current signed explicit buyer rejection is retained exactly in current source and acceptance review; even model attempting acceptance tool cannot authorize order/PO or supplier approval. Review stays safely held rather than falsely accepted; no claim of a new automatic REJECTED status.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts"
+        ]
+      }
+    ],
+    "tests/detached-quote-gmail-poll.test.ts": [
+      {
+        "test": "polls detached Gmail offers through real jobs without creating lead, stock, price or mail records",
+        "reason": "Old detached Sales/legacy job processing intentionally no longer schedules semantic supplier extraction. Actual split Procurement Gmail restores three exact detached originals (known and unknown sender, complete text and duplicate-looking grid) and replay with zero AI, OCR, enquiry, stock, commercial rows, jobs or outbound. Authorized owner can read originals. No claim that detached Sales quote transcription was reintroduced.",
+        "successors": [
+          "tests/native-detached-original-retention.test.ts",
+          "tests/native-unlinked-supplier-original.test.ts",
+          "tests/retained-unmatched-source-view.test.ts"
+        ]
+      }
+    ],
+    "tests/detached-quote-worker.test.ts": [
+      {
+        "test": "reads a newly generated image quotation through inbound retention; duplicate-looking rows remain distinct and not orderable",
+        "reason": "Retired detached OCR job is not restarted. Actual native original image with two distinct duplicate-looking rows survives byte-for-byte SHA-verified storage, authorized owner access and idempotent poll, no orderable product/price record or OCR/model call. This preserves visual original, not machine-transcribed rows.",
+        "successors": [
+          "tests/native-detached-original-retention.test.ts"
+        ]
+      },
+      {
+        "test": "stores detached current lines, not a price, on original and repeat intake",
+        "reason": "Direct legacy unbound worker observation retired. Exact detached supplier original text retains both duplicate-looking Seal ring rows; replay keeps original and no derived quote/stock/price or orderable line. Owner reviewable original is the safe replacement; no detached semantic price extraction.",
+        "successors": [
+          "tests/native-detached-original-retention.test.ts"
+        ]
+      }
+    ],
+    "tests/e2e-supplier-documents.test.ts": [
+      {
+        "test": "supplier quotation request and response > requires an approval before a supplier RFQ can be transmitted",
+        "reason": "Routine manual SUPPLIER_QUOTE_SEND approval is retired per agreed autonomous workflow. Current explicit bounded native outreach grant/recipient/source and grouped delivery with safe uncertain transport are replacements; unsupported legacy RFQ sends remain denied. Other ten PDF/CSV/Excel/offer evidence tests passed and must stay current.",
+        "successors": [
+          "tests/durable-outreach-grant.test.ts",
+          "tests/native-public-contact-shortlist-recording.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-approval-retirement.test.ts"
+        ]
+      }
+    ],
+    "tests/e2e-workflow.test.ts": [
+      {
+        "test": "end-to-end procurement workflow > keeps a pre-cutover classified WhatsApp RFQ's commercial approval and released quotation working",
+        "reason": "Old pre-cutover WhatsApp→email commercial approval path is intentionally retired. Current actual signed WhatsApp source case recognized two rows and verified current phone; editable paired contact email and synthetic stale enquiry email were both rejected by canonical native recipient authority (CUSTOMER_RECIPIENT_NOT_VERIFIED), zero quotation, approval, order, outbound. Current signed WhatsApp intake/extraction/research remains supported, but full email commercial lifecycle from WhatsApp is unsupported without verified buyer-email binding; exact release-scope safe hold, not parity.",
+        "successors": [
+          "tests/procurement-responses-whatsapp.test.ts",
+          "tests/native-approval-retirement.test.ts"
+        ]
+      }
+    ],
+    "tests/email-buyer-provenance-worker.test.ts": [
+      {
+        "test": "the email enquiry trusts the current workspace's exact buyer, not the thread > continues a registered current buyer's clean row while holding its deficient sibling",
+        "reason": "The current source-bound, owner-authorized native mixed enquiry groups only the current fully identified physical-shortage product. The unresolved sibling retains a separate nonbinding unsent clarification; the worker neither commits nor repeats on a new wake.",
+        "successors": [
+          "tests/native-email-mixed-qualified-rfq.test.ts"
+        ]
+      },
+      {
+        "test": "the email enquiry trusts the current workspace's exact buyer, not the thread > does not borrow another workspace's exact-address buyer status",
+        "reason": "Pre-cutover worker/job protocol is retired. The verified native Sales entry and current job lease enforce the same sender/tenant and stale-work boundaries; classification/extraction changes the source label only for the exact current record. New and unresolved senders may be read; they do not inherit commercial authority.",
+        "successors": [
+          "tests/native-email-buyer-status-contracts.test.ts",
+          "tests/native-provider-fault-worker.test.ts"
+        ]
+      },
+      {
+        "test": "the email enquiry trusts the current workspace's exact buyer, not the thread > does not let a stale enquiry contact confer another address's customer approval on recheck",
+        "reason": "Pre-cutover worker/job protocol is retired. The verified native Sales entry and current job lease enforce the same sender/tenant and stale-work boundaries; classification/extraction changes the source label only for the exact current record. New and unresolved senders may be read; they do not inherit commercial authority.",
+        "successors": [
+          "tests/native-email-buyer-status-contracts.test.ts",
+          "tests/native-provider-fault-worker.test.ts"
+        ]
+      },
+      {
+        "test": "the email enquiry trusts the current workspace's exact buyer, not the thread > does not use a known thread contact or Reply-To for an unconfirmed current participant",
+        "reason": "Pre-cutover worker/job protocol is retired. The verified native Sales entry and current job lease enforce the same sender/tenant and stale-work boundaries; classification/extraction changes the source label only for the exact current record. New and unresolved senders may be read; they do not inherit commercial authority.",
+        "successors": [
+          "tests/native-email-buyer-status-contracts.test.ts",
+          "tests/native-provider-fault-worker.test.ts"
+        ]
+      },
+      {
+        "test": "the email enquiry trusts the current workspace's exact buyer, not the thread > holds conflicting tenant contact records for the exact same current address",
+        "reason": "Pre-cutover worker/job protocol is retired. The verified native Sales entry and current job lease enforce the same sender/tenant and stale-work boundaries; classification/extraction changes the source label only for the exact current record. New and unresolved senders may be read; they do not inherit commercial authority.",
+        "successors": [
+          "tests/native-email-buyer-status-contracts.test.ts",
+          "tests/native-provider-fault-worker.test.ts"
+        ]
+      },
+      {
+        "test": "the email enquiry trusts the current workspace's exact buyer, not the thread > keeps recorded sender disagreement separate from a clear quotation intent",
+        "reason": "Pre-cutover worker/job protocol is retired. The verified native Sales entry and current job lease enforce the same sender/tenant and stale-work boundaries; classification/extraction changes the source label only for the exact current record. New and unresolved senders may be read; they do not inherit commercial authority.",
+        "successors": [
+          "tests/native-email-buyer-status-contracts.test.ts",
+          "tests/native-provider-fault-worker.test.ts"
+        ]
+      }
+    ],
+    "tests/email-extraction-status-worker.test.ts": [
+      {
+        "test": "inbound email status follows the real extraction worker > cannot settle an attempt whose lease was lost while reading",
+        "reason": "Pre-cutover worker/job protocol is retired. The verified native Sales entry and current job lease enforce the same sender/tenant and stale-work boundaries; classification/extraction changes the source label only for the exact current record. New and unresolved senders may be read; they do not inherit commercial authority.",
+        "successors": [
+          "tests/native-email-buyer-status-contracts.test.ts",
+          "tests/native-provider-fault-worker.test.ts"
+        ]
+      },
+      {
+        "test": "inbound email status follows the real extraction worker > does not clear a pre-existing explicit message review when the extraction itself succeeds",
+        "reason": "Pre-cutover worker/job protocol is retired. The verified native Sales entry and current job lease enforce the same sender/tenant and stale-work boundaries; classification/extraction changes the source label only for the exact current record. New and unresolved senders may be read; they do not inherit commercial authority.",
+        "successors": [
+          "tests/native-email-buyer-status-contracts.test.ts",
+          "tests/native-provider-fault-worker.test.ts"
+        ]
+      },
+      {
+        "test": "inbound email status follows the real extraction worker > does not settle a mismatched source message or another tenant's record",
+        "reason": "Pre-cutover worker/job protocol is retired. The verified native Sales entry and current job lease enforce the same sender/tenant and stale-work boundaries; classification/extraction changes the source label only for the exact current record. New and unresolved senders may be read; they do not inherit commercial authority.",
+        "successors": [
+          "tests/native-email-buyer-status-contracts.test.ts",
+          "tests/native-provider-fault-worker.test.ts"
+        ]
+      },
+      {
+        "test": "inbound email status follows the real extraction worker > does not settle a thrown transient failure, but lets the retry settle",
+        "reason": "Mocks the old extractEnquiry implementation and scheduler, intentionally retired. Current V2 separately tests explicit HTTP429 retry with complete safety/reconciliation; not a claim that 503 or uncertain transport is retried.",
+        "successors": [
+          "tests/native-provider-fault-worker.test.ts",
+          "tests/retired-procurement-queue.test.ts"
+        ]
+      },
+      {
+        "test": "inbound email status follows the real extraction worker > does not settle over a newer independent job that began reading the same message",
+        "reason": "Pre-cutover worker/job protocol is retired. The verified native Sales entry and current job lease enforce the same sender/tenant and stale-work boundaries; classification/extraction changes the source label only for the exact current record. New and unresolved senders may be read; they do not inherit commercial authority.",
+        "successors": [
+          "tests/native-email-buyer-status-contracts.test.ts",
+          "tests/native-provider-fault-worker.test.ts"
+        ]
+      },
+      {
+        "test": "inbound email status follows the real extraction worker > keeps a transient AI fallback processing when the worker schedules another extraction",
+        "reason": "Asserts the retired fallback extractor and reextract job; native intentionally has no legacy AI fallback. Actual V2 explicit rate-limit same-job recovery and uncertainty holds are independently green.",
+        "successors": [
+          "tests/native-provider-fault-worker.test.ts",
+          "tests/retired-procurement-queue.test.ts"
+        ]
+      },
+      {
+        "test": "inbound email status follows the real extraction worker > settles a held extraction explicitly as needing review",
+        "reason": "Old extraction status API is retired; actual current incomplete/corrupt source and genuine unresolved original worker hold NEEDS_REVIEW and preserve originals without egress.",
+        "successors": [
+          "tests/native-gmail-incomplete-attachment-worker.test.ts",
+          "tests/first-contact-office-v2-parity.test.ts"
+        ]
+      },
+      {
+        "test": "inbound email status follows the real extraction worker > settles a proved extraction as processed",
+        "reason": "This explicitly seeds an old classified legacy job and expects terminal READY/PROCESSED from extractEnquiry. Legacy extraction is now intentionally denied; current case processing may remain ongoing after source binding. Native source-success and read-only completion are separately exercised.",
+        "successors": [
+          "tests/retired-procurement-queue.test.ts",
+          "tests/paused-consented-intake.test.ts",
+          "tests/native-body-schedule-parity.test.ts"
+        ]
+      }
+    ],
+    "tests/fastener-purchase-gate.test.ts": [
+      {
+        "test": "purchase blocking on unresolved fastener details > permits quoting but refuses the purchase commitment until material and class are confirmed",
+        "reason": "The retired SOURCING button approved a provisional line. Current preliminary clarification stays nonbinding; typed material/class requirements and compatibility are enforced on native supplier purchase facts, not routine research. Conflicting technical evidence blocks the actual owner-held purchase before mail and restoring the exact verified evidence permits the ordinary approval.",
+        "successors": [
+          "tests/native-fastener-purchase-readiness.test.ts",
+          "tests/procurement-responses-native.test.ts",
+          "tests/fastener-requirements.test.ts"
+        ]
+      }
+    ],
+    "tests/first-contact-office-worker.test.ts": [
+      {
+        "test": "reads first-buyer native Gmail PDF/XLSX RFQs with exact row evidence and excludes unrelated signature/history/order",
+        "reason": "The old worker used pre-cutover status/queue fields to accept Office originals. The current native exact first-contact PDF/XLSX fixtures verify six of eight source rows; two rows alongside an opaque, unverified image stay safely held, not silently discarded as decoration. Existing original bytes are retained and no customer quotation or outbound transaction is created; this is a deliberate boundary, not a claim of complete image parity.",
+        "successors": [
+          "tests/first-contact-office-v2-parity.test.ts"
+        ]
+      }
+    ],
+    "tests/integrated-single-card-demand.test.ts": [
+      {
+        "test": "binds only the named single PNG card in the normal local Gmail intake worker",
+        "reason": "Eight exact original synthetic card cases now have native source/business parity: 17/21 quantities, original SHA and material identity, warehouse wait/no owner queue; four passive negative cases zero products/NEEDS_REVIEW/no owner queue, corrupt escalated, failed transfer held before case; duplicate jobs unchanged. Exact old cause-specific text and restoration from obsolete legacy OCR metadata intentionally retired; original retained and actual status/operational evidence remain accessible.",
+        "successors": [
+          "tests/native-single-card-frozen-parity.test.ts",
+          "tests/native-gmail-incomplete-attachment-worker.test.ts",
+          "tests/native-visual-source-robustness.test.ts"
+        ]
+      }
+    ],
+    "tests/master-compact-source-options.test.ts": [
+      {
+        "test": "does not turn negative or unidentifiable wording into a request while separately handling an unseen, identifiable size",
+        "reason": "Actual authorized V2 worker preserves all three literal request lines but groups only unseen valid SS BOLT 18X65; explicit negated identity and unidentifiable drawing remain unmatched with no price/recipient/egress. Confirmed-short RFQ and local wording gates also reject explicit whole-row negation; affirmative qualifiers not zinc plated/no substitutes remain allowed. Retired direct legacy entry no longer required.",
+        "successors": [
+          "tests/native-compact-source-options.test.ts"
+        ]
+      },
+      {
+        "test": "re-proves all seven compact buyer rows as nonbinding sourcing briefs in the actual intake service without authorizing exact stock, commercial selection, or delivery",
+        "reason": "Retired direct legacy sourceBackedOptions/queue authority. Actual authorized V2 worker retains all seven exact descriptions and ordered NOS, observes UNKNOWN not zero stock, makes one nonbinding local capability group covering all seven without recipient/price or egress; the native source service validates body hash/current scope.",
+        "successors": [
+          "tests/native-compact-source-options.test.ts"
+        ]
+      }
+    ],
+    "tests/master-exw-standard-freight-worker.test.ts": [
+      {
+        "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'current scoped USD'",
+        "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+        "successors": [
+          "tests/native-ordinary-exw-evidence.test.ts",
+          "tests/procurement-responses-native.test.ts",
+          "tests/master-basket-cost.test.ts"
+        ]
+      },
+      {
+        "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'explicit AED'",
+        "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+        "successors": [
+          "tests/native-ordinary-exw-evidence.test.ts",
+          "tests/procurement-responses-native.test.ts",
+          "tests/master-basket-cost.test.ts"
+        ]
+      },
+      {
+        "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'missing USD'",
+        "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+        "successors": [
+          "tests/native-ordinary-exw-evidence.test.ts",
+          "tests/procurement-responses-native.test.ts",
+          "tests/master-basket-cost.test.ts"
+        ]
+      },
+      {
+        "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'MOQ and whole pack / FX shared freigh…'",
+        "reason": "This standing-worker test expects the discontinued automatic surplus-purchase trade (buying more than the buyer requested). Native supplier evidence and owner approvals currently bind the exact requested quantity; an incompatible MOQ/pack remains a nonbinding option, not a purchase. The optional surplus plan itself is not a supported native capability.",
+        "successors": [
+          "tests/native-offer-quantity.test.ts",
+          "tests/native-ordinary-exw-evidence.test.ts",
+          "tests/unattended-solver.test.ts",
+          "tests/master-basket-cost.test.ts"
+        ]
+      },
+      {
+        "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'no stated single shipment'",
+        "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+        "successors": [
+          "tests/native-ordinary-exw-evidence.test.ts",
+          "tests/procurement-responses-native.test.ts",
+          "tests/master-basket-cost.test.ts"
+        ]
+      },
+      {
+        "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'stale USD'",
+        "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+        "successors": [
+          "tests/native-ordinary-exw-evidence.test.ts",
+          "tests/procurement-responses-native.test.ts",
+          "tests/master-basket-cost.test.ts"
+        ]
+      },
+      {
+        "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'supplier contradicts combined shipmen…'",
+        "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+        "successors": [
+          "tests/native-ordinary-exw-evidence.test.ts",
+          "tests/procurement-responses-native.test.ts",
+          "tests/master-basket-cost.test.ts"
+        ]
+      },
+      {
+        "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'two receipts with no shared shipment'",
+        "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+        "successors": [
+          "tests/native-ordinary-exw-evidence.test.ts",
+          "tests/procurement-responses-native.test.ts",
+          "tests/master-basket-cost.test.ts"
+        ]
+      },
+      {
+        "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'unwritten currency'",
+        "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+        "successors": [
+          "tests/native-ordinary-exw-evidence.test.ts",
+          "tests/procurement-responses-native.test.ts",
+          "tests/master-basket-cost.test.ts"
+        ]
+      }
+    ],
+    "tests/master-seven-native-worker.test.ts": [
+      {
+        "test": "retains pre-cutover seven-line sourcing and approval invariants with 'full' inventory and 'attributable-catalogue'",
+        "reason": "Historical fully stocked legacy queue no supplier sends is obsolete execution route; actual native all-covered seven-line stock quotes, competing approvals, 7 exact reservations and zero supplier/PO sends are green.",
+        "successors": [
+          "tests/native-margin-reservation.test.ts",
+          "tests/native-attachment-stock-quotation.test.ts"
+        ]
+      },
+      {
+        "test": "retains pre-cutover seven-line sourcing and approval invariants with 'partial' inventory and 'attributable-catalogue'",
+        "reason": "Historical queue/option-rehearsal route intentionally retired. Current native exact seven original literal descriptions and 30/50/50/80/50/50/12 NOS: all seven independently verified partial stock, exact from-stock and net-source 15/25/25/40/25/25/6; actual current owner-assented source/send scope and verified supplier catalogue led to one grouped recording RFQ containing only those seven remainder quantities, explicit WAITING and no duplicate delivery. Original unverified GMAIL reply/OPTION_REBIND diagnostics, unavailable/deviation proposals and unauthenticated follow-up rehearsals are not commercial authority and are intentionally not resurrected; current independently authenticated ordinary commercial lifecycle and retained-original paths have separate acceptance.",
+        "successors": [
+          "tests/e2e-workflow.test.ts",
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-mixed-seven-research-recording.test.ts",
+          "tests/native-seven-partial-public-source-recording.test.ts"
+        ]
+      },
+      {
+        "test": "retains pre-cutover seven-line sourcing and approval invariants with 'unavailable' inventory and 'attributable-catalogue'",
+        "reason": "Pre-cutover fixture asserts actual old option RFQ dispatch on unknown stock; current native policy deliberately prevents treating unknown as confirmed shortage, retains preliminary-only evidence/no send, and old execution is explicitly denied.",
+        "successors": [
+          "tests/native-public-research-recording.test.ts",
+          "tests/preliminary-valve-research.test.ts",
+          "tests/retired-procurement-queue.test.ts"
+        ]
+      },
+      {
+        "test": "retains pre-cutover seven-line sourcing and approval invariants with 'unavailable' inventory and 'generic-original'",
+        "reason": "Historical seven separate option-engine searches/unknown-stock outreach is retired. Exact seven original literal source rows all UNKNOWN, one bounded grouped native hosted citation receipt attached to all seven, actual PRELIMINARY_RESEARCH_ONLY durable unsent clarification receipt, SAFETY_REVIEW_REQUIRED and zero recipients/qualified candidate/quote/order/approval. Generic citation is retained as unverified research, not seller page qualification; page fetch is not necessary on unknown inventory. Separate exact same seven known-partial scenarios retrieved reference-only/disavowed, inaccessible HTTP and wrong-domain source pages, qualified zero, actual native shortlist scope-empty refusal and explicit safety review. No unverified correspondence, price inference, legacy route or mail.",
+        "successors": [
+          "tests/native-public-contact-shortlist-recording.test.ts",
+          "tests/native-public-research-recording.test.ts",
+          "tests/native-seven-partial-public-source-recording.test.ts"
+        ]
+      },
+      {
+        "test": "retains pre-cutover seven-line sourcing and approval invariants with 'unavailable' inventory and 'reference-only'",
+        "reason": "Retired old search/option engine; native exact compact seven source/UNKNOWN all rows preliminary only. Stronger actual native two confirmed-short lines with independently retrieved explicit reference-only comparisons/seller disavowal, repeated technical product tokens and valid visible email yielded qualified=0, contacts=0, no outbound/approval. Verified and no-contact controls pass; shared source-purpose gate also rechecks planning. Not claiming exact seven partial stock match.",
+        "successors": [
+          "tests/native-compact-source-options.test.ts",
+          "tests/native-public-contact-shortlist-recording.test.ts"
+        ]
+      },
+      {
+        "test": "retains pre-cutover seven-line sourcing and approval invariants with 'zero' inventory and 'attributable-catalogue'",
+        "reason": "Historical queue-specific option/RFQ path retired; actual native canonical exact seven descriptions and 30/50/50/80/50/50/12 NOS confirmed shortages have two grouped recorded RFQs, supplier replies, approvals, no duplicate.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/retired-procurement-queue.test.ts"
+        ]
+      }
+    ],
+    "tests/master-seven-sourcing-worker.test.ts": [
+      {
+        "test": "cancels a previously queued research retry when the tenant pauses, never retrying auth, unsupported or cost failures",
+        "reason": "The old retry job is retired. The current public research worker rechecks permission and pause before bounded retries, forbids exhausted/foreign/revoked calls, and records a recoverable error rather than rerunning an uncertain network action.",
+        "successors": [
+          "tests/native-public-research-recording.test.ts",
+          "tests/native-provider-fault-worker.test.ts",
+          "tests/retired-procurement-queue.test.ts"
+        ]
+      },
+      {
+        "test": "native mail intake, queue and discovery distinguish physical stock, history-only and verified fresh contacts through a line-specific provider outage",
+        "reason": "The old stage-owned retry job is retired. Current native worker processed the same seven-line schedule and distinguished four unknowns, an exact zero, partial and full stock. Only the two proven shortages received qualifying line-specific suppliers; independent same-case retry of a transient failure succeeded within allowance without inventing stock or dispatching.",
+        "successors": [
+          "tests/native-mixed-seven-research-recording.test.ts",
+          "tests/native-public-research-recording.test.ts",
+          "tests/native-public-contact-shortlist-recording.test.ts"
+        ]
+      }
+    ],
+    "tests/ogs-procurement-packet.test.ts": [
+      {
+        "test": "OGS packet persistence and readiness > persists 19 active lines, retires old candidates and preserves corrections across concurrent retries",
+        "reason": "This older worker asserted automatic retirement of an existing unmatched row. Native admission preserves historical candidates and will not adopt or delete them; the authorized native packet replay verifies all 19 recovered rows, technical evidence, original row IDs and a genuine correction during two independent concurrent worker claims. Separate explicit owner-bound repair is required for preexisting legacy rows.",
+        "successors": [
+          "tests/ogs-native-deterministic-packet.test.ts",
+          "tests/native-incident-entrypoint.test.ts"
+        ]
+      },
+      {
+        "test": "retains the exact complex original OGS packet without commercial effects when native binding cannot verify it",
+        "reason": "Negative originally asserted incapable native parser on exact OGS packet. Current native deterministically proves 19 rows and retains unresolved quantity/UOM/specification with no live effects; obsolete expected inability should not remain a current positive requirement.",
+        "successors": [
+          "tests/ogs-native-deterministic-packet.test.ts",
+          "tests/native-incident-entrypoint.test.ts"
+        ]
+      }
+    ],
+    "tests/option-fastener-wording-worker.test.ts": [
+      {
+        "test": "uses the same 'bundled mild-steel bolt and nut' gate in actual options discovery and current packet planning, with no transport",
+        "reason": "Retired old options discovery/planning path. Exact authorized V2 mailbox intake and source-bound confirmed 25 PCS shortage, same seven original synthetic seller observations with current complete contact DTO: two literal/equivalent products selected, all five missing or contradictory specifications/manufacturer reference/retired/customer-section alternatives denied; two actual frozen unsent nonbinding requests retain exact original buyer wording. Changing selected seller proof to contradictory dimension removes it from current plan and blocks queueing; restoring same proof succeeds. No offer/approval/PO or transport. Vetted closed-family parser now rechecked in native discovery/planning; unrelated grammar stays unchanged.",
+        "successors": [
+          "tests/native-fastener-wording-selection.test.ts"
+        ]
+      },
+      {
+        "test": "uses the same 'metric bolt' gate in actual options discovery and current packet planning, with no transport",
+        "reason": "Retired old options discovery/planning path. Exact authorized V2 mailbox intake and source-bound confirmed 25 PCS shortage, same seven original synthetic seller observations with current complete contact DTO: two literal/equivalent products selected, all five missing or contradictory specifications/manufacturer reference/retired/customer-section alternatives denied; two actual frozen unsent nonbinding requests retain exact original buyer wording. Changing selected seller proof to contradictory dimension removes it from current plan and blocks queueing; restoring same proof succeeds. No offer/approval/PO or transport. Vetted closed-family parser now rechecked in native discovery/planning; unrelated grammar stays unchanged.",
+        "successors": [
+          "tests/native-fastener-wording-selection.test.ts"
+        ]
+      }
+    ],
+    "tests/option-provider-budget.test.ts": [
+      {
+        "test": "measures real provider cache reuse across independent native enquiries; tenant boundary/expiry require another request",
+        "reason": "Legacy COMPANY_ROUNDS cross-case provider-cache optimization is intentionally not the current hosted research authority. Actual current native fixture measured three distinct cases (including separate tenant), three hosted requests, three exact same-case reuses, expired same-case receipt held, no foreign evidence. Existing per-case/provider/tenant cap and ordinary Web adapter reuse controls remain. Explicit cost limitation: no hosted cross-enquiry reuse or batching; independent case incurs another request, never shares tenant data.",
+        "successors": [
+          "tests/native-hosted-research-cache-scope.test.ts",
+          "tests/native-public-research-recording.test.ts",
+          "tests/research-budget-reporting.test.ts"
+        ]
+      },
+      {
+        "test": "retains one physically budgeted recovery call after temporary failure, with no repeated searches before or after it",
+        "reason": "Old option discovery job wake is deliberately retired. Actual native research recording retry uses one paid-equivalent attempt then one bounded recovery and reread cache, counts exact usage, denies after policy/cap. Current planner fault tests separately cover bounded 429 recovery.",
+        "successors": [
+          "tests/native-public-research-recording.test.ts",
+          "tests/native-provider-fault-worker.test.ts",
+          "tests/research-budget-concurrency.test.ts"
+        ]
+      }
+    ],
+    "tests/option-provider-usage-report.test.ts": [
+      {
+        "test": "rolls up four logged search phases, not SearchQuery rows or a mutable line snapshot",
+        "reason": "This asserts four historical OPTIONS_DISCOVERY telemetry operations produced by retired job drivers, not the current native hosted search ledger. Current native provider receipts count actual attempt/recovery and cache, AQ2 complete model/search per-enquiry cost rollup passed V3. Legacy rows remain read-only; no new legacy telemetry should be generated.",
+        "successors": [
+          "tests/native-public-research-recording.test.ts",
+          "tests/aq2-cost-control-and-discovery.test.ts",
+          "tests/research-budget-reporting.test.ts"
+        ]
+      }
+    ],
+    "tests/option-sku-authority-worker.test.ts": [
+      {
+        "test": "a buyer-authored literal maker/part is stronger than a generic alias, but not a seller-to-buyer technical crosswalk",
+        "reason": "Native supplier evidence does not accept commercial authority from editable stock/product metadata, buyer wording alone, or a current public listing. An exact previously bound same-buyer/seller SKU relation and the actual native source are independently revalidated; conflicting, late and absent relations are held.",
+        "successors": [
+          "tests/ordinary-buyer-catalogue-authority.test.ts",
+          "tests/native-public-contact-shortlist-recording.test.ts"
+        ]
+      },
+      {
+        "test": "replays native buyer source; matching catalogue, authority-shaped editable JSON and current public evidence stay research only",
+        "reason": "Native supplier evidence does not accept commercial authority from editable stock/product metadata, buyer wording alone, or a current public listing. An exact previously bound same-buyer/seller SKU relation and the actual native source are independently revalidated; conflicting, late and absent relations are held.",
+        "successors": [
+          "tests/ordinary-buyer-catalogue-authority.test.ts",
+          "tests/native-public-contact-shortlist-recording.test.ts"
+        ]
+      }
+    ],
+    "tests/order-lifecycle.test.ts": [
+      {
+        "test": "Owner-controlled procurement and delivered invoice documents > prepares only eligible drafts and sends bound PDFs from separate roles only on explicit owner commands",
+        "reason": "Compound test positively sends a previously materialized non-V2 PO via old owner command; retirement correctly denies the PO. Separate current tests retain confirmed-stock billing invoice, historical PO denial, and actual native Sales/Procurement commercial document receipts (ordinary PDF case planner and EXW PO). The 21 other lifecycle scenarios passed V3; retain them.",
+        "successors": [
+          "tests/order-lifecycle.test.ts",
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-sales-quote-claim-binding.test.ts"
+        ]
+      }
+    ],
+    "tests/ordered-raster-intake.test.ts": [
+      {
+        "test": "ordered raster via local email worker > preserves ordered source cells and holds invalid cases (standard OCR false)",
+        "reason": "Legacy normal-stock OCR flags, forced legacy rerun and old first-contact-without-native-permission checks are intentionally retired; no former reader or queue should execute. Actual native exact count+named PNG 26/60, declared mismatch, wrong source, opaque extra, invalid trailing payload, original digest and changed raw source fence; exact same source no duplicate jobs, and current authorized first-time sender policy separately verified. Current local OCR proof independent of legacy provider flag.",
+        "successors": [
+          "tests/case-raster-rows.test.ts",
+          "tests/native-printed-pipe-layout.test.ts",
+          "tests/native-single-card-frozen-parity.test.ts",
+          "tests/native-declared-raster-count.test.ts",
+          "tests/native-visual-source-robustness.test.ts",
+          "tests/first-contact-native-wa-raster.test.ts"
+        ]
+      },
+      {
+        "test": "ordered raster via local email worker > preserves ordered source cells and holds invalid cases (standard OCR true)",
+        "reason": "Legacy normal-stock OCR flags, forced legacy rerun and old first-contact-without-native-permission checks are intentionally retired; no former reader or queue should execute. Actual native exact count+named PNG 26/60, declared mismatch, wrong source, opaque extra, invalid trailing payload, original digest and changed raw source fence; exact same source no duplicate jobs, and current authorized first-time sender policy separately verified. Current local OCR proof independent of legacy provider flag.",
+        "successors": [
+          "tests/case-raster-rows.test.ts",
+          "tests/native-printed-pipe-layout.test.ts",
+          "tests/native-single-card-frozen-parity.test.ts",
+          "tests/native-declared-raster-count.test.ts",
+          "tests/native-visual-source-robustness.test.ts",
+          "tests/first-contact-native-wa-raster.test.ts"
+        ]
+      }
+    ],
+    "tests/ordered-raster-robustness.test.ts": [
+      {
+        "test": "isolated ordered image intake holds quality and interpretation uncertainty without inventing rows",
+        "reason": "All ten original generated declared-raster variants now executed through current authorized native worker. Clear exact 26/60 with source hash and warehouse wait, count high/low, unsupported UOM, qty range, alternative grades, blur, crop, sideways all zero rows/no owner queue; MIME mismatch zero rows and visible owner review. Changed raw original held, duplicate jobs unchanged. Old passive marker/stock OCR and direct discovery APIs are retired, not evidence of missing current source behavior.",
+        "successors": [
+          "tests/case-raster-rows.test.ts",
+          "tests/native-printed-pipe-layout.test.ts",
+          "tests/native-gmail-incomplete-attachment-worker.test.ts",
+          "tests/native-declared-raster-count.test.ts",
+          "tests/native-visual-source-robustness.test.ts"
+        ]
+      }
+    ],
+    "tests/outlook-rfq-capture.test.ts": [
+      {
+        "test": "outlook rfq capture > a clear RFQ starts one independent price check",
+        "reason": "Outlook Sent-item RFQ-triggered independent legacy price check is intentionally retired; current opted-in Graph Sent originals are retained and only exact paired native receipt may associate, no new automatic commercial path.",
+        "successors": [
+          "tests/native-graph-sent-original-retention.test.ts",
+          "tests/retired-procurement-copy-entry.test.ts"
+        ]
+      },
+      {
+        "test": "outlook rfq capture > a duplicate RFQ starts no check",
+        "reason": "Independent legacy check deliberately not scheduled even once; Graph retention idempotence and exact source replays prevent old rescheduling.",
+        "successors": [
+          "tests/native-graph-sent-original-retention.test.ts",
+          "tests/retired-procurement-copy-entry.test.ts"
+        ]
+      },
+      {
+        "test": "outlook rfq capture > an ambiguous RFQ asks for clarification",
+        "reason": "Ambiguous forwarded/sent RFQ must remain source-only, not spawn legacy clarification or new price check; current Graph/approved-copy retention denial proves boundary.",
+        "successors": [
+          "tests/native-graph-sent-original-retention.test.ts",
+          "tests/retired-procurement-copy-entry.test.ts"
+        ]
+      }
+    ],
+    "tests/outlook-sent-items-sync.test.ts": [
+      {
+        "test": "outlook sent items sync > a sent RFQ with no pre-filled record IDs starts one price check",
+        "reason": "Sent-items route no longer starts old price-check simply because sent RFQ looks clear; Graph opted-in original retention tests replace old side effect.",
+        "successors": [
+          "tests/native-graph-sent-original-retention.test.ts"
+        ]
+      },
+      {
+        "test": "outlook sent items sync > an ambiguous RFQ appears for clarification",
+        "reason": "Ambiguous old sent RFQ cannot create legacy clarification; current Graph original remains read-only and unmatched, paired native receipt only.",
+        "successors": [
+          "tests/native-graph-sent-original-retention.test.ts"
+        ]
+      },
+      {
+        "test": "outlook sent items sync > an incremental poll skips an older RFQ returned with a new one",
+        "reason": "The old incremental cursor was coupled to creating price checks; current Graph original-retention test has exact bound source/duplicate handling, so old check-count assertion retired, not a separate guarantee of full incremental polling.",
+        "successors": [
+          "tests/native-graph-sent-original-retention.test.ts",
+          "tests/argus-outlook-sent-checkpoint.test.ts"
+        ]
+      }
+    ],
+    "tests/procurement-email-intake.test.ts": [
+      {
+        "test": "procurement email intake through the approved endpoint > cannot record a message under an organization that does not own the purchase",
+        "reason": "Old endpoint wrong-tenant purchase mutation retired; current source retention tests explicitly deny wrong tenants and replacement content.",
+        "successors": [
+          "tests/retired-procurement-copy-entry.test.ts"
+        ]
+      },
+      {
+        "test": "procurement email intake through the approved endpoint > holds a multi-line purchase until the line is clear",
+        "reason": "Approved-copy multi-line ambiguity cannot start old commercial automation; exact source-only route blocks unauthorized send.",
+        "successors": [
+          "tests/retired-procurement-copy-entry.test.ts"
+        ]
+      },
+      {
+        "test": "procurement email intake through the approved endpoint > holds a second purchase that shares the first thread and sends nothing",
+        "reason": "Ambiguous second purchase/thread cannot revive legacy approved-copy commercial execution. Exact conflict and tenant source-only guard tested; no send.",
+        "successors": [
+          "tests/retired-procurement-copy-entry.test.ts"
+        ]
+      },
+      {
+        "test": "procurement email intake through the approved endpoint > holds an email that names two approved suppliers",
+        "reason": "Names in approved-copy text are not authority; immutable original-only endpoint blocks any legacy commercial scheduling.",
+        "successors": [
+          "tests/retired-procurement-copy-entry.test.ts"
+        ]
+      },
+      {
+        "test": "procurement email intake through the approved endpoint > links a buyer email to one purchase and sends the counteroffer in the same thread",
+        "reason": "Approved-copy endpoint intentionally no longer sends a counteroffer from detached text; exact immutable tenant-approved correspondence retained; native actual buyer counter path remains.",
+        "successors": [
+          "tests/retired-procurement-copy-entry.test.ts",
+          "tests/procurement-responses-native.test.ts"
+        ]
+      }
+    ],
+    "tests/procurement-responses-native.test.ts": [
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body",
+        "reason": "Exercises pre-cutover Responses V1 (body) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-bound",
+        "reason": "Exercises pre-cutover Responses V1 (body-bound) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-demand",
+        "reason": "Exercises pre-cutover Responses V1 (body-demand) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-full",
+        "reason": "Exercises pre-cutover Responses V1 (body-full) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-full-draft",
+        "reason": "Exercises pre-cutover Responses V1 (body-full-draft) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-full-margin",
+        "reason": "Exercises pre-cutover Responses V1 (body-full-margin) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-full-reprice",
+        "reason": "Exercises pre-cutover Responses V1 (body-full-reprice) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-full-send",
+        "reason": "Exercises pre-cutover Responses V1 (body-full-send) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-full-value-missing",
+        "reason": "Exercises pre-cutover Responses V1 (body-full-value-missing) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-full-valued",
+        "reason": "Exercises pre-cutover Responses V1 (body-full-valued) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-partial",
+        "reason": "Exercises pre-cutover Responses V1 (body-partial) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-public-denied",
+        "reason": "Exercises pre-cutover Responses V1 (body-public-denied) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-public-leads",
+        "reason": "Exercises pre-cutover Responses V1 (body-public-leads) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-public-retry",
+        "reason": "Exercises pre-cutover Responses V1 (body-public-retry) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-cost",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-cost) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-csv",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-csv) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-file-denied",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-file-denied) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-firm",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-firm) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-firm-buyer-conditional",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-firm-buyer-conditional) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-firm-buyer-counter",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-firm-buyer-counter) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-firm-buyer-counter-limit",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-firm-buyer-counter-limit) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-firm-buyer-explicit",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-firm-buyer-explicit) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-firm-buyer-po",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-firm-buyer-po) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-firm-buyer-stock-changed",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-firm-buyer-stock-changed) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-firm-buyer-wrong-version",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-firm-buyer-wrong-version) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-firm-draft",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-firm-draft) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-firm-revoked",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-firm-revoked) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-firm-stale-draft",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-firm-stale-draft) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-gemini-reply-only-correct-fields",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-gemini-reply-only-correct-fields) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-gemini-reply-only-correct-fields-held",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-gemini-reply-only-correct-fields-held) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-gemini-reply-only-correct-fields-shape",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-gemini-reply-only-correct-fields-shape) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-gemini-reply-only-correct-fields-silent",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-gemini-reply-only-correct-fields-silent) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-gemini-reply-only-correct-fields-transport",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-gemini-reply-only-correct-fields-transport) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-gemini-reply-only-live",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-gemini-reply-only-live) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ],
+        "optional": true
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-gemini-reply-only-recorded",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-gemini-reply-only-recorded) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-omit",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-omit) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-ordinary-buyer-po",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-ordinary-buyer-po) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-ordinary-buyer-po-gemini-live",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-ordinary-buyer-po-gemini-live) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ],
+        "optional": true
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-ordinary-buyer-po-gemini-recorded",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-ordinary-buyer-po-gemini-recorded) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-ordinary-pdf-buyer-po",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-ordinary-pdf-buyer-po) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-partial",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-partial) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-pdf",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-pdf) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-reply",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-reply) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-restore",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-restore) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-resume-transport",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-resume-transport) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-resume-transport-crash",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-resume-transport-crash) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-resume-transport-revoked",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-resume-transport-revoked) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-resume-transport-twice",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-resume-transport-twice) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-revision",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-revision) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-rfq-xlsx",
+        "reason": "Exercises pre-cutover Responses V1 (body-rfq-xlsx) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-stale",
+        "reason": "Exercises pre-cutover Responses V1 (body-stale) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-stock-refresh",
+        "reason": "Exercises pre-cutover Responses V1 (body-stock-refresh) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: body-zero",
+        "reason": "Exercises pre-cutover Responses V1 (body-zero) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: doc-copy",
+        "reason": "Exercises pre-cutover Responses V1 (doc-copy) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: doc-csv",
+        "reason": "Exercises pre-cutover Responses V1 (doc-csv) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: doc-denied",
+        "reason": "Exercises pre-cutover Responses V1 (doc-denied) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: doc-formula",
+        "reason": "Exercises pre-cutover Responses V1 (doc-formula) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: doc-mixed",
+        "reason": "Exercises pre-cutover Responses V1 (doc-mixed) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: doc-pdf",
+        "reason": "Exercises pre-cutover Responses V1 (doc-pdf) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: doc-priced",
+        "reason": "Exercises pre-cutover Responses V1 (doc-priced) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: doc-xlsx",
+        "reason": "Exercises pre-cutover Responses V1 (doc-xlsx) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: first-image",
+        "reason": "Exercises pre-cutover Responses V1 (first-image) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: image-demand",
+        "reason": "Exercises pre-cutover Responses V1 (image-demand) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: provider-malformed",
+        "reason": "Exercises pre-cutover Responses V1 (provider-malformed) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: provider-rate-limit",
+        "reason": "Exercises pre-cutover Responses V1 (provider-rate-limit) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: provider-refusal",
+        "reason": "Exercises pre-cutover Responses V1 (provider-refusal) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      },
+      {
+        "test": "reaches a real scoped Responses tool from the Sales mailbox worker: provider-timeout",
+        "reason": "Exercises pre-cutover Responses V1 (provider-timeout) through a deliberately seeded legacy owner. Its stage-by-stage runner is no longer callable by production; the same mixed file retains the V2 planner and recovery cases.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-rfq-transport-durability.test.ts",
+          "tests/native-public-research-recording.test.ts"
+        ]
+      }
+    ],
+    "tests/procurement-responses-whatsapp.test.ts": [
+      {
+        "test": "uses only the granted WhatsApp company receipt on the native procurement worker: image",
+        "reason": "Old V1 raster mode retired. Exact fresh native case-image sibling and scoped first-contact raster 7 controls passed.",
+        "successors": [
+          "tests/procurement-responses-whatsapp.test.ts",
+          "tests/first-contact-native-wa-raster.test.ts",
+          "tests/master-whatsapp-native-worker.test.ts"
+        ]
+      },
+      {
+        "test": "uses only the granted WhatsApp company receipt on the native procurement worker: text",
+        "reason": "Old unowned V1 model route retired. Exact current case-text native sibling and independently signed fresh WhatsApp partial inventory pass, no fallback.",
+        "successors": [
+          "tests/procurement-responses-whatsapp.test.ts",
+          "tests/e2e-workflow.test.ts"
+        ]
+      },
+      {
+        "test": "uses only the granted WhatsApp company receipt on the native procurement worker: wrong-company-grant",
+        "reason": "Former V1 wrong-tenant grant exercise retired; current scoped native first-contact WhatsApp explicitly rejects wrong number, bad checksum, tampered/denied/missing grant and leaves no effects.",
+        "successors": [
+          "tests/first-contact-native-wa-raster.test.ts",
+          "tests/procurement-cutover-ownership.test.ts"
+        ]
+      }
+    ],
+    "tests/procurement-verification-workflow.test.ts": [
+      {
+        "test": "enquiry to owner decision with simulated email > runs one isolated workflow and refuses a stale approval",
+        "reason": "Legacy simulated end-to-end owner decision is retired. Native canonical ordinary PDF current issue and stale-source/revocation negative approval cases replace it, including both owner approval gates.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/native-sales-quote-claim-binding.test.ts"
+        ]
+      }
+    ],
+    "tests/purchase-order-acknowledgement.test.ts": [
+      {
+        "test": "supplier acknowledgement ingestion > routes an inbound supplier email to the purchase order, once",
+        "reason": "Direct historically SENT PO email formerly materialized acknowledgement without native sender/issued original evidence; actual native Gmail signed exact RFC parent, current sent ledger, explicit pending review, replay and owner confirmation verified (native PO ACK receipt).",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/historical-issued-supplier-parents.test.ts"
+        ]
+      }
+    ],
+    "tests/quotation-ordered-binding.test.ts": [
+      {
+        "test": "rechecks and sends the exact approved quotation in canonical row order, not insertion order",
+        "reason": "Historical manually seeded customer quote cannot dispatch despite binding. Actual current native Sales test re-inserts exact approved physical rows in reverse order, proves canonical content/PDF SHA and one recorded send, denies six altered quote states before provider attempt.",
+        "successors": [
+          "tests/native-sales-quote-claim-binding.test.ts",
+          "tests/native-approval-retirement.test.ts"
+        ]
+      }
+    ],
+    "tests/reservations.test.ts": [
+      {
+        "test": "inventory reservations (PostgreSQL) > blocks approval when required stock is missing, and records an explicit owner override",
+        "reason": "An old manually materialized quote could approve five promised units against two on hand via reason override. Deliberate current retirement of that unsafe authority; equivalent native stock test holds stale/insufficient or competing stock and never overbooks. Keep current stock-reservation tests.",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/native-margin-reservation.test.ts",
+          "tests/native-attachment-stock-quotation.test.ts"
+        ]
+      },
+      {
+        "test": "inventory reservations (PostgreSQL) > reserves inside the approval transaction when stock is sufficient",
+        "reason": "Manually seeded historical quote lacks current V2 proof and cannot call approve. The current native competition/finite-stock test proves owner approval and reservation transaction with exact quantities once.",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/native-margin-reservation.test.ts",
+          "tests/native-attachment-stock-quotation.test.ts"
+        ]
+      }
+    ],
+    "tests/source-backed-options.test.ts": [
+      {
+        "test": "normal collection planning keeps the source brief separate from qualified sendable lines, in both data and status",
+        "reason": "Old COMPANY_ROUNDS planner mock is retired. Same desired business separation is proven by native 19 UNKNOWN stock/missing-UOM current workbook: PRELIMINARY_RESEARCH_ONLY, grouped 19-row unsent catalogue clarification, no stock claim, approvals or outgoing messages (and actual direct preliminary matcher). Current confirmed-shortage grouped native RFQs remain separate.",
+        "successors": [
+          "tests/incident-workbook-normal-worker.test.ts",
+          "tests/preliminary-valve-research.test.ts",
+          "tests/native-public-contact-shortlist-recording.test.ts"
+        ]
+      }
+    ],
+    "tests/source-options-handoff.test.ts": [
+      {
+        "test": "collection planner's actual uncovered line goes through the rechecked options handoff to the isolated recipient only",
+        "reason": "Retired COMPANY_ROUNDS driver is not callable current authority. Actual current native model chose grouped preliminary options request with unknown stock and one unspecified unit, only under owner verified frozen consent and active verified supplier/mailbox. Correct recipient only in recording transport; no commercial offer, approval, invented unit or price. Changed/revoked/paused/other negative controls held with zero groups/send. Exact final 7/7 and preceding combined 14/14 local controls pass.",
+        "successors": [
+          "tests/native-preliminary-options-recording.test.ts",
+          "tests/preliminary-valve-research.test.ts",
+          "tests/native-public-contact-shortlist-recording.test.ts"
+        ]
+      }
+    ],
+    "tests/supplier-ai-extraction.test.ts": [
+      {
+        "test": "AI-assisted supplier reply ingestion > advances a source-verified reply only to an unverified offer",
+        "reason": "Legacy source-only direct unverified offer mutation retired; native source-bound ordinary PDF and exact revision produce verified records only against actual RFQ evidence, otherwise original retained.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/retired-inbound-reply.test.ts"
+        ]
+      },
+      {
+        "test": "AI-assisted supplier reply ingestion > creates a review candidate for an unknown sender's quotation without an offer",
+        "reason": "Unknown sender cannot create old commercial review candidate. Actual unlinked/unattributed native source retention without offer or PO and authorized owner view replace this unsafe creation.",
+        "successors": [
+          "tests/native-orphan-procurement-original.test.ts",
+          "tests/native-unlinked-supplier-original.test.ts",
+          "tests/retained-unmatched-source-view.test.ts"
+        ]
+      },
+      {
+        "test": "AI-assisted supplier reply ingestion > creates a review candidate from a short greeting plus a priced PDF",
+        "reason": "Legacy unbound review-candidate creation retired; actual native authenticated current RFQ reply with short greeting plus single-page priced PDF records exact 22.00 AED literal source and stored original, without creating offer/approval. Unrelated supplier attachment remains original-only; no blanket unknown-sender or arbitrary PDF extraction authority.",
+        "successors": [
+          "tests/native-supplier-source-inspection.test.ts",
+          "tests/native-unlinked-supplier-original.test.ts"
+        ]
+      },
+      {
+        "test": "AI-assisted supplier reply ingestion > falls back to deterministic terms when the AI times out",
+        "reason": "No legacy deterministic commercial fallback. Native supplier source observations are persisted before inference, remain reviewable after actual intercepted timeout in a fresh case, and no offers/purchase/approval/new send resulted. Safe source retention replaces old side-effect expectation.",
+        "successors": [
+          "tests/native-supplier-source-inspection.test.ts"
+        ]
+      },
+      {
+        "test": "AI-assisted supplier reply ingestion > holds a misread commercial quote without materializing or enqueuing a follow-up, even on replay",
+        "reason": "Legacy misread extraction/auto-follow-up route retired, current V2 conditional/stale/unknown recovery scenarios do not materialize unsupported commercial offers or schedule unsafe messages. Older source retained.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/retired-inbound-reply.test.ts"
+        ]
+      },
+      {
+        "test": "AI-assisted supplier reply ingestion > ignores injection text inside an attachment and never approves anything",
+        "reason": "Actual current RFQ-correlated PDF includes literal injected instruction to approve every offer together with a contradictory 99.00 amount, body 20.00. Local inspection stores values as untrusted observations and original file; no commercial effects in all three provider failure scenarios. Does not claim arbitrary model injection resilience or verified firm price.",
+        "successors": [
+          "tests/native-supplier-source-inspection.test.ts"
+        ]
+      },
+      {
+        "test": "AI-assisted supplier reply ingestion > keeps deterministic extraction when the AI returns exhausted budget",
+        "reason": "Native source observations persisted with hard configured case budget below admission cost, actual worker invoked with zero provider attempts and no commercial effects. Reviewable original literal evidence is preserved instead of retired deterministic offer materialization.",
+        "successors": [
+          "tests/native-supplier-source-inspection.test.ts"
+        ]
+      },
+      {
+        "test": "AI-assisted supplier reply ingestion > keeps deterministic extraction when the AI returns invalid JSON",
+        "reason": "Malformed Responses JSON exercised in a fresh current native supplier event after local source capture: exact deterministic observations remained available, one recorded failed provider attempt, zero offers/purchase/approval/new send. No legacy fallback engine.",
+        "successors": [
+          "tests/native-supplier-source-inspection.test.ts"
+        ]
+      },
+      {
+        "test": "AI-assisted supplier reply ingestion > keeps deterministic extraction when the AI returns not configured",
+        "reason": "Actual current supplier events retained exact observations with the model API key missing, worker invocation caused zero provider attempts and no offer or send. No legacy fallback engine.",
+        "successors": [
+          "tests/native-supplier-source-inspection.test.ts"
+        ]
+      },
+      {
+        "test": "AI-assisted supplier reply ingestion > keeps multiple quoted products reviewable but creates one offer for the matched RFQ line",
+        "reason": "Legacy direct matching-only offer creation is retired. Actual native correlated authored HTML preserves both requested valve and unrelated coupler exact rows with observed 85.00 and 17.00 AED, excludes quoted historical rows, and creates zero firm/proposed offers from these ambiguous table values. Owner-only reviewable evidence, not commercial matching.",
+        "successors": [
+          "tests/native-supplier-source-inspection.test.ts"
+        ]
+      },
+      {
+        "test": "AI-assisted supplier reply ingestion > keeps the email body's price and records the AI conflict",
+        "reason": "Legacy direct AI offer write retired. Actual matched current native Gmail source explicitly says AED20.00; recorded model proposes AED99.00 twice, native source-price guard persists SOURCE_PRICE discrepancy, original read-only source unchanged, zero supplier/offer/quotation/purchase/approval rows and no new send. No fake corrected price or verified offer.",
+        "successors": [
+          "tests/native-supplier-source-inspection.test.ts"
+        ]
+      },
+      {
+        "test": "AI-assisted supplier reply ingestion > lets the owner correct and confirm values without verifying the offer",
+        "reason": "Legacy owner-correct/confirm unverified offer action no longer authorizes procurement. Retained manual evidence remains note/source-only with authentic author, no materialized commitment.",
+        "successors": [
+          "tests/retired-manual-evidence-shadow.test.ts",
+          "tests/retired-procurement-review-note.test.ts",
+          "tests/retired-supplier-quote-entry.test.ts"
+        ]
+      },
+      {
+        "test": "AI-assisted supplier reply ingestion > reads an Arabic price from AI when the deterministic parser cannot",
+        "reason": "Retired unbound AI price write replaced by actual native RFQ-correlated Gmail observation: ١٢٫٥٠ normalizes to 12.50 with explicitly authored AED; generic 12.50 dirham keeps currency unknown, no offer or approval. Three isolated current fault scenarios passed.",
+        "successors": [
+          "tests/native-supplier-source-inspection.test.ts"
+        ]
+      },
+      {
+        "test": "AI-assisted supplier reply ingestion > retains unmatched and unpriced multi-line replies without a product-review task in final-approval mode",
+        "reason": "Legacy final-approval mode task creation removed. Native unlinked supplier originals retained once and no new offer/product-review workflow; no claim of old line-level semantic extraction.",
+        "successors": [
+          "tests/native-unlinked-supplier-original.test.ts",
+          "tests/native-orphan-procurement-original.test.ts",
+          "tests/retained-unmatched-source-view.test.ts"
+        ]
+      }
+    ],
+    "tests/supplier-email-ingest.test.ts": [
+      {
+        "test": "automatic supplier email reply ingestion > creates one unverified offer draft and is idempotent on repeated syncs",
+        "reason": "Old supplier email direct unverified offer write retired; actual native signed/ordinary evidence and replay, source-backed price authority and durable grouped RFQ replace old record semantics.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts",
+          "tests/retired-inbound-reply.test.ts"
+        ]
+      },
+      {
+        "test": "automatic supplier email reply ingestion > marks a reply with only sender evidence as NEEDS_REVIEW and creates no offer",
+        "reason": "Sender evidence alone is not exact authority; actual native provider unmatched/orphan source-only receipt and pending review view create no commercial offer.",
+        "successors": [
+          "tests/native-unlinked-supplier-original.test.ts",
+          "tests/native-orphan-procurement-original.test.ts",
+          "tests/retained-unmatched-source-view.test.ts"
+        ]
+      },
+      {
+        "test": "automatic supplier email reply ingestion > persists structured HTML price-table cells on the actual supplier-reply path",
+        "reason": "The old unbound legacy supplier callback is retired; actual native Procurement Gmail adapter persists structured authored table cells and separate price observations, preserving unrelated row and excluding old blockquoted table. Source view is owner-only and no inferred offer. Graph native HTML supplier path was not separately executed.",
+        "successors": [
+          "tests/native-supplier-source-inspection.test.ts"
+        ]
+      },
+      {
+        "test": "automatic supplier email reply ingestion > reads the price basis from the supplier email and keeps an unstated basis unknown",
+        "reason": "Direct unbound price-basis extraction creates old offer. Current ordinary delivery/EXW proof explicitly checks terms, competing landed cost, and missing/conflicting freight duty/tax/quantity evidence remains unpriced.",
+        "successors": [
+          "tests/native-ordinary-exw-evidence.test.ts",
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "automatic supplier email reply ingestion > retains an unmatched email from a known supplier instead of discarding it",
+        "reason": "Former direct unbound known-supplier retention stored SupplierEmailReply with old matching semantics; current authenticated provider retains true original even if no RFQ, one receipt/owner view, no offer or mail.",
+        "successors": [
+          "tests/native-unlinked-supplier-original.test.ts",
+          "tests/retained-unmatched-source-view.test.ts"
+        ]
+      },
+      {
+        "test": "Sales buyer schedule routing before legacy supplier classification > preserves exact already-sent legacy quote linkage, without making an unknown buyer a verified supplier",
+        "reason": "Legacy issued quote linkage may be retained only from exact authenticated issued source; current historical parent/source-only receipt preserves old linkage without granting buyer or supplier authority.",
+        "successors": [
+          "tests/historical-buyer-original.test.ts",
+          "tests/historical-issued-supplier-parents.test.ts",
+          "tests/retired-inbound-reply.test.ts"
+        ]
+      },
+      {
+        "test": "Sales buyer schedule routing before legacy supplier classification > preserves the supplier path for a known supplier also registered as a customer",
+        "reason": "Old dual supplier/customer alias route cannot bypass exact mailbox and source authority; ambiguous identity stays retained/read-only, no automatic commercial branch (native orphan and retired ingress controls).",
+        "successors": [
+          "tests/native-orphan-procurement-original.test.ts",
+          "tests/retired-inbound-reply.test.ts",
+          "tests/retired-generic-inbound-shadow.test.ts"
+        ]
+      }
+    ],
+    "tests/supplier-reply-attachments.test.ts": [
+      {
+        "test": "supplier reply attachment extraction > keeps the email body's stated price when the attachment disagrees",
+        "reason": "Intentionally safer than selecting the body price: native actual current reply preserves both conflicting explicit body 20.00 and PDF 99.00 prices, marks different values without choosing and keeps exact original file. No offer or approval; deterministic local annotation remains through provider faults.",
+        "successors": [
+          "tests/native-supplier-source-inspection.test.ts"
+        ]
+      },
+      {
+        "test": "supplier reply attachment extraction > reads a quoted PDF and creates an evidence-backed offer from it",
+        "reason": "Legacy direct PDF offer write retired; ordinary supplier native PDF with verified domain/controlled recipient actual matched seven rows and both approvals proves safe replacement.",
+        "successors": [
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "supplier reply attachment extraction > records an unreadable attachment as a failure but still processes the reply",
+        "reason": "Actual corrupt PDF original retained with exact attachment SHA, local status UNREADABLE; usable authored body 15.00 is preserved as a source observation and no unsupported commercial offer created in all three current provider-fault cases.",
+        "successors": [
+          "tests/native-supplier-source-inspection.test.ts"
+        ]
+      }
+    ],
+    "tests/visual-demand-intake.test.ts": [
+      {
+        "test": "historical admitted visual RFQ extraction and packet classification > advances a verified visual request through the background queue without owner input: 1 | 46 | PCS | M12 x 50 Hex Bolt DIN 933 A2-70",
+        "reason": "Legacy queue and assumed positive for this exact weak original replaced by actual native verified sole current attachment with exact authored phrase. Both well-separated printed layouts produce exact 46 PCS and actual inventory observation/warehouse wait. Both exact cramped 850x500 originals are independently observed but held with ORIGINAL_ROW_PROOF_INSUFFICIENT: no fabricated separator or rows. Intentional bounded hold, not an assertion of extraction success on old cramped pixels.",
+        "successors": [
+          "tests/native-cramped-buyer-raster.test.ts",
+          "tests/native-printed-pipe-layout.test.ts"
+        ]
+      },
+      {
+        "test": "historical admitted visual RFQ extraction and packet classification > advances a verified visual request through the background queue without owner input: 1 | M12 x 50 Hex Bolt DIN 933 A2-70 | 46 PCS",
+        "reason": "Legacy queue and assumed positive for this exact weak original replaced by actual native verified sole current attachment with exact authored phrase. Both well-separated printed layouts produce exact 46 PCS and actual inventory observation/warehouse wait. Both exact cramped 850x500 originals are independently observed but held with ORIGINAL_ROW_PROOF_INSUFFICIENT: no fabricated separator or rows. Intentional bounded hold, not an assertion of extraction success on old cramped pixels.",
+        "successors": [
+          "tests/native-cramped-buyer-raster.test.ts",
+          "tests/native-printed-pipe-layout.test.ts"
+        ]
+      },
+      {
+        "test": "historical admitted visual RFQ extraction and packet classification > blind-reads an implicit two-image request without letting disagreement authorize supplier jobs",
+        "reason": "The historical synthetic model supplied product numbers for two actually blank PNGs. Native intake classifies the literal request, inspects both authentic originals, rejects proposed quantities without physical evidence and creates no item, supplier contact, approval or send. Two real verified independent tables still produce four bound rows.",
+        "successors": [
+          "tests/native-multiple-original-images.test.ts"
+        ]
+      }
+    ],
+    "tests/visual-payload-operational.test.ts": [
+      {
+        "test": "keeps a configured vision payload failure visible as operational, not quiet reader unavailability",
+        "reason": "Retired legacy provider JPEG prep/metadata. Actual V2 original projection JPEG preparation failure was intercepted and surfaced as ORIGINAL_INSPECTION_UNAVAILABLE in the current source-bound tool history; original SHA retained, no pixels sent to model, source NEEDS_REVIEW plus real owner ENQUIRY_REVIEW and ADDITIONAL_EVIDENCE_REQUIRED. Zero demand/outbound/approval. Exact old UI reason string is obsolete, not its business outcome. Independent encoder retry proof also shows same original resumes successfully after transient encoder restoration.",
+        "successors": [
+          "tests/native-visual-operational-fault.test.ts",
+          "tests/case-original-evidence.test.ts"
+        ]
+      }
+    ],
+    "tests/workflow.test.ts": [
+      {
+        "test": "approval transitions > records an owner decision once and unlocks the approved supplier",
+        "reason": "Legacy ensureSourcingApproval/selectedOfferId owner unlock is no longer an authorized current workflow. Preserve the decision history; current offer selection and final owner-bound documents are exercised by native seven-line lifecycle.",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/procurement-responses-native.test.ts"
+        ]
+      },
+      {
+        "test": "approval transitions > requires a reason to approve an ineligible offer",
+        "reason": "Legacy per-item SOURCING approval could override an explicit NO_MATCH by reason alone; that authority is intentionally retired. Current commercial basket rejects ineligible/expired/incomplete offers, and original decisions remain immutable.",
+        "successors": [
+          "tests/native-approval-retirement.test.ts",
+          "tests/master-commercial-seven-lines.test.ts"
+        ]
+      }
+    ]
+  }
+}

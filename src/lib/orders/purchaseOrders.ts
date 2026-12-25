@@ -413,7 +413,7 @@ export async function createSupplierPurchaseOrders(input: {
 
     const subtotal = money(sum(draft.lines.map((line) => line.lineTotal)));
     const taxAmount = money(sum(draft.lines.map((line) => line.taxAmount)));
-    const total = money(subtotal.plus(taxAmount));
+    const goodsTotal = money(subtotal.plus(taxAmount));
     const poNumber = await nextNumber("PO");
 
     try {
@@ -421,6 +421,7 @@ export async function createSupplierPurchaseOrders(input: {
         // Serialize against every other obligation change for this order. The
         // procurement plan was calculated before the transaction and may be
         // stale, so remaining quantities are recomputed from locked rows here.
+        if(input.partnerPurchaseSource)await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id"=${organizationId} FOR UPDATE`;
         const lockedOrder = await lockSalesOrder(tx, order.id, { allowTerminal: true });
         if (lockedOrder.status === "CLOSED" || lockedOrder.status === "CANCELLED") {
           throw new ProcurementConflictError("This sales order is closed; no further purchase orders can be raised.");
@@ -470,6 +471,21 @@ export async function createSupplierPurchaseOrders(input: {
           facts.push(f);}
          if(new Set(facts.map(f=>f.payment)).size!==1||new Set(facts.map(f=>f.destination)).size!==1)throw new ProcurementConflictError("Supplier terms cannot be combined into one commitment.");
         }
+        let shipment:import("../procurement/partnerPurchase").SupplierShipmentCharge|null=null;
+        try{shipment=partner.supplierShipmentCharge(facts);}catch{throw new ProcurementConflictError("Supplier shipment terms do not bind one current quote and recipient.");}
+        const total=shipment?money(goodsTotal.plus(shipment.amount)):goodsTotal;
+        if(shipment){
+          const payee=await tx.supplier.findFirst({where:{organizationId,id:draft.supplierId},select:{email:true}});
+          if(shipment.supplierId!==draft.supplierId||payee?.email?.trim().toLowerCase()!==shipment.supplierAddress.toLowerCase()||draft.currency!=="AED"||!taxAmount.equals(0))throw new ProcurementConflictError("Supplier shipment payee or currency changed.");
+          await tx.$queryRaw`SELECT "organizationId" FROM "SourcingPolicy" WHERE "organizationId"=${organizationId} FOR UPDATE`;
+          const policy=await tx.sourcingPolicy.findFirst({where:{organizationId}});
+          if(!policy||policy.pausedAt||policy.commercialWorkflow!=="OWNER_APPROVAL")throw new ProcurementConflictError("Current owner-approved purchasing policy is unavailable.");
+          const prior=await tx.purchaseOrder.findMany({where:{organizationId,status:{notIn:["CANCELLED","REJECTED"]}},select:{id:true,supplierId:true,total:true,currency:true}});
+          if(policy.maxEnquiryExposureAed!=null&&(prior.some(p=>p.currency!=="AED")||prior.reduce((n,p)=>n.plus(p.total),total).gt(policy.maxEnquiryExposureAed))||policy.maxOrderValueAed!=null&&total.gt(policy.maxOrderValueAed)||prior.filter(p=>p.supplierId===draft.supplierId).length+1>policy.maxOrdersPerSupplier)throw new ProcurementConflictError("Supplier shipment-inclusive purchase exceeds verified AED exposure/order limit or existing currency cannot be compared.");
+          const earlier=await tx.purchaseOrder.findMany({where:{organizationId,supplierId:draft.supplierId,salesOrder:{enquiryId:order.enquiryId!}},select:{id:true}});
+          const anchors=await tx.appSetting.findMany({where:{organizationId,key:{in:earlier.map(p=>partner.partnerPoKey(p.id))}},select:{value:true}});
+          if(anchors.some(a=>{const f=parseJson<{facts?:import("../procurement/partnerPurchase").PurchaseFact[]}>(a.value,{}).facts;return f?.some(x=>x.shipmentCharge?.quoteScope===shipment!.quoteScope)}))throw new ProcurementConflictError("A supplier shipment already has a purchase commitment for this exact quote scope.");
+        }
         const po = await tx.purchaseOrder.create({
           data: {
             poNumber,
@@ -482,7 +498,7 @@ export async function createSupplierPurchaseOrders(input: {
             taxAmount,
             total,
             paymentTerms: draft.paymentTerms,
-            deliveryTerms: facts.length?partner.supplierDelivery:order.deliveryTerms,
+            deliveryTerms: facts.length?partner.supplierDeliveryFor(shipment):order.deliveryTerms,
             deliveryLocation: facts[0]?.destination??order.deliveryAddress??draft.deliveryLocation,
             expectedDeliveryDate: facts.length?null:draft.expectedDeliveryDate,
             supplierNotes: input.supplierNotes?.trim() || null,
@@ -509,6 +525,7 @@ export async function createSupplierPurchaseOrders(input: {
         });
 
         if(facts.length)await tx.appSetting.create({data:{organizationId:order.organizationId,key:partner.partnerPoKey(po.id),value:JSON.stringify({org:order.organizationId,enquiryId:order.enquiryId,purchaseId:po.id,salesOrderId:order.id,facts})}});
+        if(shipment){const full=await tx.purchaseOrder.findUniqueOrThrow({where:{id:po.id},include:{lines:{orderBy:{lineNo:"asc"}}}});await tx.purchaseOrderVersion.create({data:{organizationId,purchaseOrderId:po.id,version:po.version,status:po.status,source:"NATIVE_SHIPMENT_AUTHORITY",reason:"Immutable source-proved goods and shipment terms before owner approval",snapshotJson:JSON.stringify(partner.chargedPurchaseSnapshot(full,facts,shipment)),changeSummaryJson:"[]"}});}
         await tx.approval.create({
           data: {
             type: "SUPPLIER_PO",
@@ -522,6 +539,7 @@ export async function createSupplierPurchaseOrders(input: {
               supplierName: draft.supplierName,
               salesOrder: order.orderNumber,
               total: toMoneyString(total),
+              ...(shipment?{goodsSubtotal:toMoneyString(subtotal),shipmentCharge:shipment,taxAmount:toMoneyString(taxAmount)}:{}),
               currency: draft.currency,
               lines: draft.lines.map((line) => ({
                 description: line.description,
@@ -556,7 +574,7 @@ export async function createSupplierPurchaseOrders(input: {
           poNumber: created.poNumber,
           salesOrderId: order.id,
           supplierId: draft.supplierId,
-          total: toMoneyString(total),
+          total: toMoneyString(created.total),
           currency: draft.currency,
           selection: input.selections.filter((selection) =>
             draft.lines.some((line) => line.salesOrderLineId === selection.salesOrderLineId),
@@ -566,7 +584,7 @@ export async function createSupplierPurchaseOrders(input: {
       await notifyOwner({
         type: "PURCHASE_ORDER_APPROVAL",
         title: "A supplier purchase order needs your approval",
-        body: `${created.poNumber} — ${draft.supplierName}, ${draft.currency} ${toMoneyString(total)}. Nothing has been sent.`,
+        body: `${created.poNumber} — ${draft.supplierName}, ${draft.currency} ${toMoneyString(created.total)}. Nothing has been sent.`,
         link: `/orders/${order.id}`,
       },{inAppOnly:input.approvalNoticeInAppOnly===true});
       results.push({ id: created.id, poNumber: created.poNumber, supplierName: draft.supplierName, duplicate: false });
@@ -691,6 +709,7 @@ export function purchaseOrderBody(input: {
   paymentTerms: string | null;
   lines: Array<{ description: string; specs: string | null; quantity: number; unit: string; unitPrice: number; lineTotal: number }>;
   subtotal: number;
+  shipmentCharge?:number;
   taxAmount: number;
   total: number;
   supplierNotes: string | null;
@@ -710,6 +729,7 @@ export function purchaseOrderBody(input: {
     ...rows,
     "",
     `Subtotal: ${input.currency} ${input.subtotal.toFixed(2)}`,
+    ...(input.shipmentCharge!==undefined?[`Supplier-payable shipment: ${input.currency} ${input.shipmentCharge.toFixed(2)}`]:[]),
     `Tax: ${input.currency} ${input.taxAmount.toFixed(2)}`,
     `Total: ${input.currency} ${input.total.toFixed(2)}`,
     input.deliveryLocation ? `Deliver to: ${input.deliveryLocation}` : "",
@@ -1261,6 +1281,8 @@ export async function reviewSupplierAcknowledgement(input: {
         return { ok: false as const, error: "This supplier reply was already reviewed." };
       }
       const po = acknowledgement.purchaseOrder;
+      if(input.decision==="APPROVE"){const reason=await(await import("../procurement/nativePoAcknowledgement")).nativeAcknowledgementReviewBlock(tx,acknowledgement,input.userId);if(reason)return {ok:false as const,error:reason};}
+      if(input.decision==="APPROVE"&&await tx.purchaseOrderVersion.findFirst({where:{organizationId:po.organizationId,purchaseOrderId:po.id,source:"NATIVE_SHIPMENT_AUTHORITY"},select:{id:true}}))return {ok:false as const,error:"A shipment-priced purchase acknowledgement needs newly verified supplier goods and shipment terms; it cannot be treated as a goods-only revision."};
 
       if (input.decision === "DISMISS") {
         const claimed = await tx.supplierAcknowledgement.updateMany({

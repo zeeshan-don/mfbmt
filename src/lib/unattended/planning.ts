@@ -7,6 +7,7 @@ import { companyRfqLineHolds } from "./companyRfqLineFence";
 import { ordinaryNoContactDescription,readOrdinaryNoContact } from "./ordinaryContactExhaustion";
 import { normalizeDemandSpec, originalDemandIdentity } from "../sourcing/consolidation";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
+import { explicitFastenerSellerEvidence } from "./optionSourcingBasis";
 import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { compareOutreachCandidates, hasOfficialOutreachContact, normalizeOutreachEmail, shortlistOutreach, supplierOutreachAddress, type OutreachCandidate, type PriorOutreachSlot } from "./outreachShortlist";
 import { rfqLineDescription } from "./rfqSpecs";
@@ -319,6 +320,7 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
       const isOfficialSite = (entry: typeof evidence[number]) =>
         entry.source === "SEARCH" && Boolean(entry.details.capabilityText) &&
         supplierSourcePurpose(entry.details.sourceUrl, entry.details.capabilityText) === "OTHER" &&
+        explicitFastenerSellerEvidence(item.description,entry.details.capabilityText??"")!==false &&
         entry.details.observedProductPage === true && now.getTime() - entry.createdAt.getTime() < 48 * 60 * 60 * 1000 &&
         hasOfficialOutreachContact({
           supplierWebsite: row.website, supplierDomain: row.domain, email,
@@ -733,6 +735,34 @@ function frozenOutreachGrant(scope:string|undefined, verified:void|string):strin
   if(verified!==undefined&&verified!==scope)throw Error("OUTREACH_GRANT_CHANGED");
   return scope;
 }
+const nativeFreezeReceiptKey=(id:string)=>"procurement.case.rfq.freeze.v1:"+id;
+async function nativeFrozenDraftProof(c:Prisma.TransactionClient,org:string,enquiryId:string,planId:string,p:PlanPayload,planDigest:string,sourceVersion:string,senderAddress:string|null,grant:string){
+ if(!senderAddress||!grant||p.suppliers.length<1||new Set(p.suppliers.map(x=>x.supplierId)).size!==p.suppliers.length)throw Error("NATIVE_FROZEN_DRAFT_CHANGED");
+ const actual=await c.sourcingMessage.findMany({where:{organizationId:org,enquiryId,kind:"RFQ_INITIAL",batchId:null},orderBy:{operationKey:"asc"}});
+ if(actual.length!==p.suppliers.length)throw Error("NATIVE_FROZEN_DRAFT_CHANGED");
+ const proofs:unknown[]=[];
+ for(const m of actual){
+  const thread=m.threadId?await c.supplierThread.findFirst({where:{organizationId:org,id:m.threadId,enquiryId},include:{lines:{orderBy:{lineNo:"asc"}}}}):null;
+  const supplier=p.suppliers.find(x=>x.supplierId===thread?.supplierId);
+  const l=m.outboundMessageId?await c.outboundMessage.findFirst({where:{organizationId:org,id:m.outboundMessageId,operationKey:m.operationKey}}):null;
+  if(!thread||!supplier||!l||m.operationKey!==`rfq-initial:${planId}:${supplier.supplierId}`||m.recipient!==supplier.supplierEmail.toLowerCase()||thread.supplierEmail!==m.recipient||
+    m.mailboxRole!=="PROCUREMENT"||m.senderAddress!==senderAddress||m.round!==1||m.policyVersion!==p.policyVersion||l.kind!=="SUPPLIER_RFQ"||l.channel!=="EMAIL"||
+    l.relatedType!=="Enquiry"||l.relatedId!==enquiryId||l.recipient!==m.recipient||l.subject!==m.subject||l.body!==m.body)throw Error("NATIVE_FROZEN_DRAFT_CHANGED");
+  const selected=p.lines.filter(x=>supplier.lines.some(y=>y.enquiryItemId===x.enquiryItemId));
+  if(selected.length!==supplier.lines.length||thread.lines.length!==selected.length||selected.some(x=>!thread.lines.some(y=>y.enquiryItemId===x.enquiryItemId&&y.lineNo===x.lineNo&&y.requestedQty===x.toSource&&y.unit===x.unit&&y.state==="ACTIVE")))throw Error("NATIVE_FROZEN_DRAFT_CHANGED");
+  const decision=parseJson<Record<string,unknown>>(m.decisionJson,{}),metadata=parseJson<Record<string,unknown>>(l.metadataJson,{});
+  if(decision.planHash!==planDigest||decision.responsesOutreachGrant!==grant||JSON.stringify(decision.rfqLineSnapshot)!==JSON.stringify(selected)||
+    metadata.planId!==planId||metadata.supplierId!==supplier.supplierId||metadata.enquiryId!==enquiryId||metadata.threadId!==thread.id||metadata.sourcingKind!=="RFQ_INITIAL"||metadata.mailboxRole!==m.mailboxRole||metadata.senderAddress!==senderAddress||
+    (decision.html??null)!==(metadata.html??null)||JSON.stringify(metadata.attachmentStorage??[])!==m.attachmentStorageJson||JSON.stringify(metadata.attachments??[])!==m.attachmentsJson)throw Error("NATIVE_FROZEN_DRAFT_CHANGED");
+  // A retry returns an existing receipt; never reinterpret an uncertain send.
+  const pending=m.status==="QUEUED"&&l.status==="PENDING"&&l.attempts===0&&!m.sentAt&&!l.sentAt&&!m.providerMessageId&&!l.providerMessageId&&!thread.firstSentAt&&!l.claimToken;
+  const sent=["SENT","SIMULATED"].includes(m.status)&&l.status==="SENT"&&l.attempts>0&&!!m.sentAt&&!!l.sentAt&&!!m.providerMessageId&&m.providerMessageId===l.providerMessageId;
+  if(!pending&&!sent)throw Error("NATIVE_FROZEN_DRAFT_STATUS_NEEDS_RECONCILIATION");
+  proofs.push([m.id,l.id,m.operationKey,thread.id,thread.correlationToken,thread.token,thread.lines.map(y=>[y.id,y.enquiryItemId,y.lineNo,y.requestedQty,y.unit,y.state]),m.recipient,m.subject,m.body,m.attachmentsJson,m.attachmentStorageJson,
+    decision.planHash,decision.planVersion,decision.responsesOutreachGrant,decision.rfqLineSnapshot,decision.html??null,decision.ordinaryBuyerBindings??null,decision.gasketRfq??null,metadata.planId,metadata.supplierId,metadata.lineCount,l.relatedType,l.relatedId]);
+ }
+ return createHash("sha256").update(JSON.stringify([org,enquiryId,planId,sourceVersion,planDigest,p,grant,senderAddress,proofs])).digest("hex");
+}
 export async function freezeOutreachPlan(enquiryId: string, presentation?: RfqPresentation | null,verify?:BeforeRfqFreeze,grant?:string,shortlistVersion?:string): Promise<{
   planId: string;
   version: number;
@@ -756,8 +786,12 @@ export async function freezeOutreachPlan(enquiryId: string, presentation?: RfqPr
         const p=parseJson<PlanPayload|null>(existing.planJson,null);if(!p)throw Error("FROZEN_PLAN_UNREADABLE");
         effectiveGrant=frozenOutreachGrant(grant,await verify(client,p,senderAddress));
         const now=await buildPlanPayload(enquiryId,client);
-        const current=shortlistVersion?await (await import("../procurement/caseShortlist")).projectCaseShortlist(client,await requireTenantId(),enquiryId,shortlistVersion,now):now;
+        const current=shortlistVersion?await (await import("../procurement/caseShortlist")).projectCaseShortlist(client,await requireTenantId(),enquiryId,shortlistVersion,now,existing.id):now;
         if(frozenOutreachGrant(grant,await verify(client,current,senderAddress))!==effectiveGrant)throw Error("OUTREACH_GRANT_CHANGED");
+        if(shortlistVersion){
+         const org=await requireTenantId(),receipt=await client.appSetting.findFirst({where:{organizationId:org,key:nativeFreezeReceiptKey(existing.id)}});
+         if(!effectiveGrant||!receipt||existing.hash!==planHash(p)||receipt.value!==await nativeFrozenDraftProof(client,org,enquiryId,existing.id,p,existing.hash,shortlistVersion,senderAddress,effectiveGrant))throw Error("NATIVE_FROZEN_DRAFT_CHANGED");
+        }
       }
       const threads = await client.supplierThread.findMany({ where: { enquiryId,...(shortlistVersion?{supplierId:{in:parseJson<PlanPayload|null>(existing.planJson,null)?.suppliers.map(s=>s.supplierId)??[]}}:{}) }, include: { lines: true } });
       return { planId: existing.id, version: existing.version, createdMessages: 0,...(effectiveGrant?{outreachGrantId:effectiveGrant}:{}),
@@ -922,6 +956,12 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
     where: { id: plan.id },
     data: { lineCount: payload.lines.filter((line) => line.toSource > 0).length, supplierCount: payload.suppliers.length },
   });
+  if(shortlistVersion){
+    const org=await requireTenantId();
+    if(!effectiveGrant||plan.hash!==planHash(payload))throw Error("NATIVE_FROZEN_DRAFT_CHANGED");
+    const proof=await nativeFrozenDraftProof(client,org,enquiryId,plan.id,payload,plan.hash,shortlistVersion,senderAddress,effectiveGrant);
+    await client.appSetting.create({data:{organizationId:org,key:nativeFreezeReceiptKey(plan.id),value:proof}});
+  }
   return { planId: plan.id, version: plan.version, createdMessages, supplierThreads,...(effectiveGrant?{outreachGrantId:effectiveGrant}:{}) };
 }
 
@@ -1276,6 +1316,7 @@ type PreparedCommercialDispatch = {
   html: string | null;
   attachmentHashes: Array<{ filename: string; sha256: string; size: number }>;
   governorEvidence?: Record<string, unknown>;
+  issuedShipmentAuthority?:{digest:string;snapshot:unknown};
 };
 
 const changedCommercialRecipient = "The document recipient changed or was removed. Review the document and approve again.";
@@ -1397,6 +1438,7 @@ async function prepareCommercialDispatch(
       include: { lines: { orderBy: { lineNo: "asc" } }, supplier: true, salesOrder: true },
     });
     if (!po) return { ok: false, reason: "Purchase order not found at dispatch." };
+    const shipment=await(await import("../procurement/partnerPurchase")).currentPurchaseShipment(db,po.organizationId,po);if(!shipment.ok)return {ok:false,reason:shipment.error};
     if (!matchesCommercialRecipient(message.recipient, po.supplier.email)) {
       return { ok: false, reason: changedCommercialRecipient };
     }
@@ -1417,6 +1459,7 @@ async function prepareCommercialDispatch(
     }
     const attachmentHash = bufferHash(attachmentBuffer);
     const contentHash = purchaseOrderContentHash({
+      shipmentAuthorityDigest:shipment.authorityDigest,
       po: {
         id: po.id,
         organizationId: po.organizationId,
@@ -1461,6 +1504,7 @@ async function prepareCommercialDispatch(
     return {
       ok: true,
       approval: { id: allowed.approvalId ?? null, type: "SUPPLIER_PO", entityId: po.id, hash: contentHash },
+      ...(shipment.authorityDigest&&shipment.authoritySnapshot?{issuedShipmentAuthority:{digest:shipment.authorityDigest,snapshot:shipment.authoritySnapshot}}:{}),
       attachments: [{ filename: `${po.poNumber}.pdf`, content: attachmentBuffer, contentType: "application/pdf" }],
       threadId: po.providerThreadId ?? null,
       inReplyTo: null,
@@ -1469,6 +1513,7 @@ async function prepareCommercialDispatch(
       attachmentHashes: [{ filename: `${po.poNumber}.pdf`, sha256: attachmentHash, size: attachmentBuffer.length }],
       governorEvidence: {
         documentNumber: po.poNumber, currency: po.currency, total: po.total.toString(),
+        ...(shipment.charge?{goodsSubtotal:po.subtotal.toString(),supplierShipmentCharge:shipment.charge,taxAmount:po.taxAmount.toString(),shipmentAuthorityDigest:shipment.authorityDigest}:{}),
         terms: { payment: po.paymentTerms, delivery: po.deliveryTerms, location: po.deliveryLocation, expectedDeliveryDate: po.expectedDeliveryDate },
         lines: po.lines.map(({ lineNo, description, quantity, unit, unitPrice, lineTotal }) =>
           ({ lineNo, description, quantity, unit, unitPrice: unitPrice.toString(), lineTotal: lineTotal.toString() })),
@@ -1551,6 +1596,13 @@ async function prepareCommercialDispatch(
         terms: { invoiceDate: invoice.invoiceDate, dueDate: invoice.dueDate },
       },
     };
+  }
+  // Threadless, noncommercial options have their own exact source proof. Use it
+  // for the existing optional outbound Governor, never infer a firm RFQ thread.
+  if(message.kind==="CLARIFICATION"&&parseJson<{preliminaryOptions?:boolean}>(message.decisionJson,{}).preliminaryOptions===true){
+    const checked=await(await import("../procurement/nativePreliminaryOptions")).validatePreliminaryDispatch(db,{org:message.organizationId,enquiryId:message.enquiryId,recipient:message.recipient,sender:message.senderAddress});
+    if(!checked)return {ok:false,reason:"The preliminary options evidence or verified recipient changed."};
+    return {ok:true,attachments:[],attachmentHashes:[],threadId:null,inReplyTo:null,references:null,html:null,governorEvidence:checked.evidence};
   }
   // Supplier messages: real binary attachments + correct thread headers.
   const verified = await verifiedSupplierDispatchAttachments({
@@ -1879,7 +1931,7 @@ async function governorGateBeforeClaim(message: DispatchMessage, prepared: Prepa
 
 export async function dispatchPendingForEnquiry(
   enquiryId: string,
-  options: { batchId?: string; exactRfqMessageIds?: readonly string[]; exactNegotiationMessageIds?: readonly string[]; exactCommercialOperationKey?:string; recoveryOnly?: boolean; requireCompanyMode?: boolean } = {},
+  options: { batchId?: string; exactRfqMessageIds?: readonly string[]; exactNegotiationMessageIds?: readonly string[]; exactPreliminaryMessageIds?:readonly string[]; exactCommercialOperationKey?:string; recoveryOnly?: boolean; requireCompanyMode?: boolean } = {},
 ): Promise<{
   attempted: number;
   sent: number;
@@ -1888,8 +1940,8 @@ export async function dispatchPendingForEnquiry(
   blocked: number;
   skipped: number;
 }> {
-  const restrictedIds = options.exactRfqMessageIds ?? options.exactNegotiationMessageIds;
-  if([options.exactRfqMessageIds,options.exactNegotiationMessageIds,options.exactCommercialOperationKey].filter(Boolean).length>1)throw Error("Conflicting dispatch restrictions");
+  const restrictedIds = options.exactRfqMessageIds ?? options.exactNegotiationMessageIds ?? options.exactPreliminaryMessageIds;
+  if([options.exactRfqMessageIds,options.exactNegotiationMessageIds,options.exactPreliminaryMessageIds,options.exactCommercialOperationKey].filter(Boolean).length>1)throw Error("Conflicting dispatch restrictions");
   if (restrictedIds && restrictedIds.length === 0) return { attempted: 0, sent: 0, failedSafe: 0, uncertain: 0, blocked: 0, skipped: 0 };
   const policyRow = await db.sourcingPolicy.findFirst();
   const policy = policyRow ? loadPolicy(policyRow) : null;
@@ -1899,7 +1951,7 @@ export async function dispatchPendingForEnquiry(
       status: { in: ["QUEUED", "FAILED_SAFE", "SENDING"] },
       ...(options.batchId ? { batchId: options.batchId } : {}),
       ...(options.exactCommercialOperationKey?{operationKey:options.exactCommercialOperationKey,kind:{in:["CUSTOMER_QUOTE","CUSTOMER_PO","CUSTOMER_INVOICE"]}}:{}),
-      ...(restrictedIds ? { id: { in: [...restrictedIds] }, kind: { in: options.exactNegotiationMessageIds?["NEGOTIATION"]:["RFQ_INITIAL", "RFQ_AMENDMENT"] } } : {}),
+      ...(restrictedIds ? { id: { in: [...restrictedIds] }, kind: { in: options.exactPreliminaryMessageIds?["CLARIFICATION"]:options.exactNegotiationMessageIds?["NEGOTIATION"]:["RFQ_INITIAL", "RFQ_AMENDMENT"] } } : {}),
     },
     orderBy: { createdAt: "asc" },
   });
@@ -2000,6 +2052,7 @@ export async function dispatchPendingForEnquiry(
       continue;
     }
     const heldGrant=parseJson<{responsesOutreachGrant?:string}>(message.decisionJson,{}).responsesOutreachGrant;
+    if(message.kind==="CLARIFICATION"&&(!options.exactPreliminaryMessageIds?.includes(message.id)||!heldGrant||!heldGrant.startsWith("durable-options:"))){blocked++;continue;}
     const controlled=!["CUSTOMER_QUOTE","CUSTOMER_PO","CUSTOMER_INVOICE"].includes(message.kind)&&(!!heldGrant||await (await import("../procurement/ownership")).isResponsesOwned(enquiryId));
     if(controlled&&(!heldGrant||await (await import("../procurement/outreachGrant")).currentOutreachGrant(db,message.organizationId,enquiryId,message.kind,message.recipient,message.senderAddress)!==heldGrant)){blocked++;continue;}
     const ownerWorkflow = isOwnerApprovalWorkflow(policy);
@@ -2133,6 +2186,27 @@ export async function dispatchPendingForEnquiry(
       }
       if (isRfq) {
         if (!await cancelLinkedRfqBeforeClaim(message, prepared.reason.slice(0, 500))) continue;
+      } else if (prepared.reason===changedCommercialRecipient&&message.outboundMessageId&&["CUSTOMER_QUOTE","CUSTOMER_PO","CUSTOMER_INVOICE"].includes(message.kind)) {
+        // Early stale-recipient refusal is also a linked outbox cancellation.
+        // Recheck under the same enquiry lock, never rewrite an attempted,
+        // unknown or sent ledger (uncertain delivery still needs reconciliation).
+        const cancelled=await db.$transaction(async tx=>{
+          await lockCommercialEnquiry(tx,message.enquiryId);
+          const exact={id:message.id,organizationId:message.organizationId,enquiryId:message.enquiryId,operationKey:message.operationKey,outboundMessageId:message.outboundMessageId,decisionJson:message.decisionJson,recipient:message.recipient,status:{in:["QUEUED","FAILED_SAFE"]}};
+          if(!await tx.sourcingMessage.findFirst({where:exact,select:{id:true}}))return false;
+          const id=parseJson<{relatedId?:string}>(message.decisionJson,{}).relatedId;
+          if(!id)return false;
+          const org=message.organizationId;
+          const current=message.kind==="CUSTOMER_QUOTE"?(await tx.customerQuotation.findFirst({where:{id,organizationId:org,enquiryId:message.enquiryId},select:{customerEmail:true}}))?.customerEmail:
+            message.kind==="CUSTOMER_PO"?(await tx.purchaseOrder.findFirst({where:{id,organizationId:org,salesOrder:{enquiryId:message.enquiryId}},select:{supplier:{select:{email:true}}}}))?.supplier.email:
+            (await tx.customerInvoice.findFirst({where:{id,organizationId:org,salesOrder:{enquiryId:message.enquiryId}},select:{salesOrder:{select:{customerEmail:true}}}}))?.salesOrder.customerEmail;
+          if(matchesCommercialRecipient(message.recipient,current))return false;
+          const ledger=await tx.outboundMessage.updateMany({where:{id:message.outboundMessageId!,organizationId:org,operationKey:message.operationKey,recipient:message.recipient,relatedType:"Enquiry",relatedId:message.enquiryId,status:"PENDING",attempts:0,claimToken:null,claimedAt:null,leaseExpiresAt:null,providerMessageId:null,providerThreadId:null,sentAt:null},data:{status:"CANCELLED",lastError:changedCommercialRecipient}});
+          if(ledger.count!==1)return false;
+          if((await tx.sourcingMessage.updateMany({where:exact,data:{status:"CANCELLED",error:changedCommercialRecipient}})).count!==1)throw Error("COMMERCIAL_STALE_RECIPIENT_SOURCE_CHANGED");
+          return true;
+        });
+        if(!cancelled)continue;
       } else {
         await db.sourcingMessage.update({
           where: { id: message.id },
@@ -2246,7 +2320,7 @@ export async function dispatchPendingForEnquiry(
       await rawDb.$executeRaw`
         UPDATE "OutboundMessage"
            SET status = 'SENT', "providerMessageId" = ${outcome.providerMessageId ?? null},
-               "providerThreadId" = ${outcome.providerThreadId ?? null}, "sentAt" = ${sentAt},
+               "providerThreadId" = ${outcome.providerThreadId ?? null}, "sentAt" = (${sentAt.toISOString()}::timestamptz AT TIME ZONE 'UTC'),
                "lastError" = NULL, "claimToken" = NULL, "leaseExpiresAt" = NULL, "updatedAt" = now()
          WHERE id = ${message.outboundMessageId}
       `;
@@ -2328,18 +2402,15 @@ export async function dispatchPendingForEnquiry(
         if (quote) await db.enquiry.update({ where: { id: quote.enquiryId }, data: { status: "QUOTED" } });
       }
       if (message.kind === "CUSTOMER_PO" && relatedId) {
-        await db.purchaseOrder.updateMany({
-          where: { id: relatedId, status: { in: ["APPROVED", "SENT"] } },
-          data: {
-            status: "SENT",
-            sentAt,
-            sentChannel: outcome.simulated ? "DEMO" : "EMAIL",
-            sentTo: message.recipient,
-            sentSubject: message.subject,
-            providerMessageId: outcome.providerMessageId ?? null,
-            providerThreadId: outcome.providerThreadId ?? null,
-            lastError: null,
-          },
+        await db.$transaction(async tx=>{
+          const delivery={status:"SENT",sentAt,sentChannel:outcome.simulated?"DEMO":"EMAIL",sentTo:message.recipient,sentSubject:message.subject,providerMessageId:outcome.providerMessageId??null,providerThreadId:outcome.providerThreadId??null,lastError:null};
+          if(prepared.issuedShipmentAuthority&&prepared.approval){
+            // Provider acceptance is already recorded; preserve the exact approved
+            // snapshot and send receipt once, together with PO status. Never rebuild
+            // changed source or replace the first historical receipt on replay.
+            const issued={kind:"NATIVE_SUPPLIER_SHIPMENT_ISSUED_V1",authority:prepared.issuedShipmentAuthority,approvalId:prepared.approval.id,contentHash:prepared.approval.hash,attachments:prepared.attachmentHashes,recipient:message.recipient,sender:message.senderAddress,subject:message.subject,sentAt:sentAt.toISOString(),providerMessageId:outcome.providerMessageId??null,providerThreadId:outcome.providerThreadId??null};
+            await tx.purchaseOrder.updateMany({where:{organizationId:message.organizationId,id:relatedId,status:{in:["APPROVED","SENT"]},sentDocumentJson:null},data:{...delivery,sentDocumentJson:JSON.stringify(issued)}});
+          }else await tx.purchaseOrder.updateMany({where:{id:relatedId,status:{in:["APPROVED","SENT"]}},data:delivery});
         });
         await recordPurchasePriceHistory({ organizationId: message.organizationId, purchaseOrderId: relatedId }).catch(() => undefined);
       }
@@ -2433,6 +2504,7 @@ async function claimCommercialDispatch(
 ): Promise<{ ok: boolean; reason?: string }> {
   return db.$transaction(async (tx) => {
     // PDF generation and the provider call stay outside the transaction.
+    if(prepared.issuedShipmentAuthority){await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id"=${message.organizationId} FOR UPDATE`;await tx.$queryRaw`SELECT "organizationId" FROM "SourcingPolicy" WHERE "organizationId"=${message.organizationId} FOR UPDATE`;}
     await lockCommercialEnquiry(tx, message.enquiryId);
     const current = await tx.sourcingMessage.findUnique({
       where: { id: message.id },
@@ -2445,6 +2517,12 @@ async function claimCommercialDispatch(
     const decision = parseJson<{ planId?: string; relatedId?: string }>(current.decisionJson, {});
     // Recheck the authoritative recipient after PDF generation and Governor review.
     const documentId = typeof decision.relatedId === "string" ? decision.relatedId : null;
+    // Current exact native ownership is required again under the final lock.
+    // A retired or revoked case is held without rewriting its historical receipt.
+    if(documentId&&(message.kind==="CUSTOMER_QUOTE"||message.kind==="CUSTOMER_PO")){
+      const nativeBlock=await (await import("../procurement/nativeApprovalGate")).nativeApprovalBlock(tx,{organizationId:message.organizationId,type:message.kind==="CUSTOMER_QUOTE"?"CUSTOMER_QUOTATION":"SUPPLIER_PO",entityId:documentId,stage:"SEND"});
+      if(nativeBlock)return {ok:false,reason:nativeBlock};
+    }
     let liveRecipient: string | null | undefined;
     let offerIds: (string | null)[] = [];
     if (documentId && message.kind === "CUSTOMER_QUOTE") {

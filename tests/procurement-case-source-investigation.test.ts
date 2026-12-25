@@ -25,7 +25,28 @@ describe("Governor request source validation recovery",()=>{
   const plan=p!;let count=0;const turn=vi.fn(async()=>{count++;const o=plan.observations[0];const c=plan.candidates[0];return {issue:null,calls:[{name:count===1?"inspect_evidence":"direct_corrective_action",arguments:JSON.stringify(count===1?{entity:o.entity}:{actionId:c.id,snapshotVersion:plan.snapshotVersion,evidenceIds:c.observationIds}),call_id:"test-"+count}]};});
   expect(await reviewCaseWithGovernor({...plan,evidenceCodes:[plan.trigger],turn})).toEqual({kind:"correct",actionId:plan.candidates[0].id});expect(turn).toHaveBeenCalledTimes(2);
  });
- it("maintains Sol direct progress for successfully saved partial batches, even after three",async()=>{expect(await investigateCase(tx,scope,memory([receipt(undefined,true),receipt(undefined,true),receipt(undefined,true)]),frame)).toBeNull();expect(source).not.toHaveBeenCalled();});
+ const batches=(code="DEMAND_ROWS_STORED")=>[1,2,3].map(i=>({...receipt(code,true),refs:["line-"+i]}));
+ const proofRows=()=>[1,2,3].map(i=>({id:"line-"+i,sourceKey:`responses:${event.id}:${i}`,sourceRef:`message:${event.id}#L${i}`,extractedJson:JSON.stringify({engine:"RESPONSES",sourceVersion:v,sourceId:event.id,sourceLine:i})}));
+ const currentOriginal=()=>({...original,data:{...original.data,body:body+"\n3. Synthetic fitting 4 PCS"}});
+ it.each(["DEMAND_ROWS_STORED","SOURCE_ROWS_PARTIALLY_BOUND"])("maintains Sol direct progress after three independently persisted exact batches (%s)",async code=>{
+  source.mockResolvedValue(currentOriginal());item.mockResolvedValue(proofRows());
+  expect(await investigateCase(tx,scope,memory(batches(code)),frame)).toBeNull();
+  expect(item).toHaveBeenCalledWith(expect.objectContaining({where:{organizationId:scope.tenant,enquiryId:scope.enquiry,retiredAt:null,id:{in:["line-1","line-2","line-3"]},sourceKey:{startsWith:`responses:${event.id}:`}},select:expect.any(Object)}));
+ });
+ it.each(["overlap previous batch","overlap earlier receipt","empty refs","duplicate refs","stale receipt","stale persisted row","missing persisted row","ambiguous locator","foreign source row","partial overlap"])("still escalates three same action codes without distinct current source-bound progress: %s",async kind=>{
+  let h=batches(kind==="partial overlap"?"SOURCE_ROWS_PARTIALLY_BOUND":"DEMAND_ROWS_STORED"),rows=proofRows();
+  if(kind==="overlap previous batch"||kind==="partial overlap")h[2].refs=[h[1].refs[0]];
+  if(kind==="overlap earlier receipt")h=[{...h[0]},...h];
+  if(kind==="empty refs")h[1].refs=[];
+  if(kind==="duplicate refs")h[2].refs=["line-3","line-3"];
+  if(kind==="stale receipt")h[1].version=other;
+  if(kind==="stale persisted row")rows[2].extractedJson=JSON.stringify({engine:"RESPONSES",sourceVersion:other,sourceId:event.id,sourceLine:3});
+  if(kind==="missing persisted row")rows=rows.slice(0,2);
+  if(kind==="ambiguous locator")rows[2].sourceRef=rows[1].sourceRef;
+  if(kind==="foreign source row")rows[2].sourceKey="responses:foreign:3";
+  source.mockResolvedValue(currentOriginal());item.mockResolvedValue(rows);
+  const result=await investigateCase(tx,scope,memory(h),frame);expect(result?.trigger).toBe("REPEATED_NO_PROGRESS");expect(result?.options).toEqual([]);
+ });
  it("holds second same-event failure, including after an actual read",async()=>{const readReceipt:Recent={...receipt("CURRENT_REQUEST",true),action:"read_request",refs:[]};const plan=await investigateCase(tx,scope,memory([receipt(),readReceipt,receipt("INVALID_ARGUMENTS")]),frame);expect(plan?.trigger).toBe("RECOVERY_EXHAUSTED");expect(plan?.options).toEqual([]);expect(source).not.toHaveBeenCalled();const turn=vi.fn();expect((await reviewCaseWithGovernor({...plan!,evidenceCodes:[],turn})).kind).toBe("hold");expect(turn).not.toHaveBeenCalled();});
  it("does not count other source failures against a new source",async()=>{const plan=await investigateCase(tx,scope,memory([{...receipt(),event:"old",version:other},receipt()]),frame);expect(plan?.options).toHaveLength(1);});
  it.each(["stale frame","no read grant","write grant","mixed frame"])("never creates a correction for %s",async kind=>{const f:CaseFrame=kind==="stale frame"?{...frame,events:[{...event,version:other}]}:kind==="no read grant"?{...frame,operations:[]}:kind==="write grant"?{...frame,operations:[{...read,effect:"write"}]}:{...frame,facts:{triage:"MIXED"}};expect((await investigateCase(tx,scope,memory([receipt()]),f))?.options??[]).toEqual([]);expect(source).not.toHaveBeenCalled();});

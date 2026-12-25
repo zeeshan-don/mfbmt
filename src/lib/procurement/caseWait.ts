@@ -24,3 +24,29 @@ export function parkForPendingOwnerDecision(f:{operations:{spec:{name:string};ef
  f.operations=[];f.facts={...f.facts,pendingOwnerApproval:{status:"PENDING",next:"WAIT_FOR_OWNER_DECISION",dependencies:owner.map(d=>d.dependencyId)}};
  return true;
 }
+
+
+// A committed buyer-derived revision has reached a real pending owner decision.
+// Require its exact current signed buyer event, review, immutable quotation and
+// approval. This projects a wait only; never approves or clears a safety hold.
+export async function parkForVerifiedCounterRevision(tx:Prisma.TransactionClient,tenant:string,enquiry:string,version:string,f:Parameters<typeof parkForPendingOwnerDecision>[0],receipt:{event:string;version:string;action:string;code:string;ok:boolean;refs:string[]}|undefined){
+ if(!receipt?.ok||receipt.action!=="prepare_counteroffer_revision"||receipt.code!=="COUNTEROFFER_REVISION_AWAITING_APPROVAL"||receipt.refs.length!==3||!f.operations.every(o=>o.effect==="read"&&o.spec.name==="read_request"))return false;
+ const [reviewId,quoteId,approvalId]=receipt.refs;
+ const [event,review,q,a,marker]=await Promise.all([
+  tx.sourcingMessage.findFirst({where:{organizationId:tenant,enquiryId:enquiry,id:receipt.event,kind:"PROCUREMENT_AGENT_BUYER",status:"RECEIVED",mailboxRole:"SALES"}}),
+  tx.customerAcceptanceReview.findFirst({where:{organizationId:tenant,id:reviewId,status:"REVISION_AWAITING_APPROVAL",mailboxRole:"SALES"}}),
+  tx.customerQuotation.findFirst({where:{organizationId:tenant,enquiryId:enquiry,id:quoteId,status:"AWAITING_APPROVAL",sentAt:null}}),
+  tx.approval.findFirst({where:{organizationId:tenant,enquiryId:enquiry,id:approvalId,entityId:quoteId,entityType:"CustomerQuotation",type:"CUSTOMER_QUOTATION",status:"PENDING",invalidatedAt:null,contentHash:{not:null},boundMailboxRole:"SALES",boundRecipient:{not:null}}}),
+  tx.appSetting.findFirst({where:{organizationId:tenant,key:"procurement.partner.quote.v1:"+quoteId},select:{value:true}}),
+ ]);
+ if(!event||!review||!q||!a||!marker||a.expiresAt&&a.expiresAt<=new Date())return false;
+ const source=(await import("./buyerEvent")).currentBuyerSenderProof(event);
+ const {parseJson}=await import("../json");
+ const revision=parseJson<{revision?:{originalId?:string;eventId?:string;sourceVersion?:string;reviewId?:string}}>(marker.value,{}).revision;
+ if(!source||source.hash!==receipt.version||source.review!==reviewId||source.quote!==review.quotationId||source.version!==review.quotationVersion||source.external!==review.externalMessageId||review.fromAddress!==event.recipient||review.mailboxAddress!==event.senderAddress||revision?.eventId!==receipt.event||revision.sourceVersion!==receipt.version||revision.originalId!==source.quote||revision.reviewId!==reviewId||q.version!==source.version+1||a.documentVersion!=="v"+q.version||a.boundRecipient!==event.recipient||a.boundSender!==event.senderAddress)return false;
+ const proof=(f.waits??[]).find(w=>w.wakeOn==="OWNER_DECISION_RECORDED"&&w.dependencyId==="dep_"+hash(JSON.stringify([tenant,enquiry,version,"OWNER_DECISION_RECORDED",approvalId+":"+a.contentHash,null])).slice(0,24));
+ if(!proof||await(await import("./partnerQuote")).partnerQuoteBlock(tx,tenant,enquiry,quoteId))return false;
+ f.operations=[];f.facts={...f.facts,pendingOwnerApproval:{status:"PENDING",next:"WAIT_FOR_OWNER_DECISION",dependencies:[proof.dependencyId]}};
+ // The planner's zero-action branch selects the exact revision owner's proof.
+ f.waits=[proof];return true;
+}

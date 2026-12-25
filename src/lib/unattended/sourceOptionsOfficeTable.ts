@@ -1,4 +1,5 @@
 import { extractExcel, extractPdf, type ExtractedTable } from "../intake/documents-core";
+import {buyerDemandHeaderRole} from "../procurement/buyerOfficeRequestScope";
 
 type Format = "PDF" | "XLSX";
 type CellEvidence = { address:string; value:string|number };
@@ -20,7 +21,7 @@ const matrixSafe=(rows:readonly string[][],min=5)=> {
   rows.every(r=>r.length===header.length&&r.some(c=>c.trim())&&!r.some(unsafe));
 };
 
-function pdfTable(t:ExtractedTable,pages:Array<{page:number;text:string;ocr:boolean}>|undefined,heading:RegExp,min:number):Result {
+function pdfTable(t:ExtractedTable,pages:Array<{page:number;text:string;ocr:boolean}>|undefined,heading:RegExp,min:number,allowIsolatedBuyerHeading=false):Result {
  const matrix=[t.header,...t.rows.map(r=>r.cells)];
  if(!t.pdf||t.page!==1||t.sheet!==null||pages?.length!==1||pages[0].ocr||t.pdf.headerRows.length!==1||
     t.pdf.notes?.length||t.pdf.continuedFrom||t.confidence!=="HIGH"||!matrixSafe(matrix,min)||
@@ -28,6 +29,15 @@ function pdfTable(t:ExtractedTable,pages:Array<{page:number;text:string;ocr:bool
    return no("A single unambiguous page-one table with one header is required.");
  const pageLines=pages[0].text.trim().split(/\r?\n/);
  if(heading.test(pageLines[0]?.trim()))pageLines.shift();
+ else if(allowIsolatedBuyerHeading){
+  const leading=t.pdf.isolatedLeadingLine,first=pageLines[0]?.trim(),fields=matrix[0].map(buyerDemandHeaderRole);
+  // Not a title whitelist. Require complete native table geometry, exact
+  // isolated page text, harmless noun-like text only and the independently
+  // defined purchase-demand column roles. No terms or hidden extra amounts.
+  const neutral=typeof first==="string"&&first.length<=80&&/^[\p{L}]{2,}(?:[ \t]+[\p{L}]{2,}){0,5}$/u.test(first)&&!/\b(?:not|no|without|exclude|except|only|cancel|ignore|instead|replace|alternative|equivalent|substitute|former|previous|old|prior|revised|revision|draft|sample|example|template|reference|catalogue|catalog|quotation|quote|offer|purchase|order|po|invoice|price|pricing|cost|amount|total|discount|tax|vat|payment|terms|delivery|freight|duty|ship|dispatch|accept|confirm|approved|approval|supplier|customer|buyer|seller|bank|account|confidential)\b/i.test(first);
+  const exactColumns=fields.length>=3&&fields.length<=4&&!fields.includes(null)&&new Set(fields).size===fields.length&&["description","qty","unit"].every(k=>fields.includes(k as typeof fields[number]));
+  if(leading&&first===leading.text&&neutral&&exactColumns&&leading.y<t.pdf.bounds.top-2&&leading.x>=t.pdf.bounds.left-1&&leading.x<=t.pdf.bounds.right)pageLines.shift();
+ }
  // Do not silently discard another value or qualification outside the
  // table. Every remaining native page token must occur in a retained cell.
  if(tokens(pageLines.join(" ")).join("\n")!==tokens(matrix.flat().join(" ")).join("\n"))
@@ -73,12 +83,12 @@ function workbookTable(t:ExtractedTable,heading:RegExp,min:number):Result {
 
 /** These native table cells are retained as supplier options, never used
  * to authorize prices, changes or purchases. */
-export async function readOfficeOptionTable(raw:Buffer,format:Format,purpose:"SUPPLIER_QUOTE"|"BUYER_RFQ"="SUPPLIER_QUOTE"):Promise<Result>{
+export async function readOfficeOptionTable(raw:Buffer,format:Format,purpose:"SUPPLIER_QUOTE"|"BUYER_RFQ"="SUPPLIER_QUOTE",allowIsolatedBuyerHeading=false):Promise<Result>{
  const heading=purpose==="BUYER_RFQ"?/^(?:request for quot(?:e|ation)|RFQ|bill of quantities|enquiry)$/i:quoteHeading,min=purpose==="BUYER_RFQ"?3:5;
  const a=format==="PDF"?await extractPdf(raw,{nativeTextOnly:true,pageLimit:1}):await extractExcel(raw);
  if(a.status!=="TEXT_OK"||a.unreadable||a.ocrUsed||a.encrypted||a.images?.length||a.imagePages?.length||
    a.pageCount!==1||a.metadata?.skippedPages||a.metadata?.skippedSheets||a.metadata?.skippedRows||a.metadata?.formulaCount||
    a.metadata?.tableReviewPages||a.metadata?.textFailurePages||(a.tables?.length??0)!==1)
    return no("The quotation is not one complete native PDF table or worksheet. The original remains attached; no terms were inferred.");
- return format==="PDF"?pdfTable(a.tables![0],a.pages,heading,min):workbookTable(a.tables![0],heading,min);
+ return format==="PDF"?pdfTable(a.tables![0],a.pages,heading,min,purpose==="BUYER_RFQ"&&allowIsolatedBuyerHeading):workbookTable(a.tables![0],heading,min);
 }

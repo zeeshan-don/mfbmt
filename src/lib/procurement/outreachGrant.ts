@@ -22,11 +22,13 @@ async function currentExplicitOutreachGrant(c:Pick<Prisma.TransactionClient,"app
 
 /** Existing explicit trial scope has precedence; an invalid trial never widens to standing policy. */
 export async function currentOutreachGrant(c:Prisma.TransactionClient,org:string,enquiryId:string,kind:string,recipient?:string,sender?:string|null){
+ if(kind==="CLARIFICATION")return (await(await import("./nativePreliminaryOptions")).validatePreliminaryDispatch(c,{org,enquiryId,recipient,sender}))?.grant.id??null;
  if(!durableOutreachPermittedEnvironment())return currentExplicitOutreachGrant(c,org,enquiryId,kind,recipient,sender);
  return currentDurableOutreachGrant(c,org,enquiryId,kind,recipient,sender);
 }
 /** A planning scope is not a send grant. No side effect may use this token. */
 export async function outreachPlanningAllowed(c:Prisma.TransactionClient,org:string,enquiryId:string,kind:string,recipient?:string,sender?:string|null){
+ if(kind==="CLARIFICATION")return (await(await import("./nativePreliminaryOptions")).validatePreliminaryDispatch(c,{org,enquiryId,recipient,sender}))?.grant.id??null;
  if(!durableOutreachPermittedEnvironment())return currentExplicitOutreachGrant(c,org,enquiryId,kind,recipient,sender);
  return durablePlanningScope(c,org,enquiryId,kind,recipient,sender);
 }

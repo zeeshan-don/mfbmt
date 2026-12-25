@@ -206,8 +206,11 @@ describe("forwarding credential authorization", () => {
     );
     expect(response.status).toBe(200);
     const body = await response.json();
-    expect(body.status).toBe("LINKED");
+    expect(body.status).toBe("SOURCE_ONLY");
+    expect(body.supplierQuoteId).toBeUndefined();
     const row = await rawDb.procurementEmailMessage.findFirst({ where: { externalMessageId: messageId } });
+    expect(row).toMatchObject({supplierQuoteId:null,supplierReplyId:null,enquiryId:null});
+    expect(JSON.parse(row!.evidenceJson)).toMatchObject({commercialAuthority:false,existingNativeDelivery:null});
     expect(row?.organizationId).toBe("org_ogs");
   });
 

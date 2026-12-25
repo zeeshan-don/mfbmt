@@ -20,6 +20,12 @@ export function supplierSourcePurpose(url: string | null | undefined, text: stri
   // not positive supplier capability without a catalogue path or sales text.
   const opaqueVolumePdf = /\/vol[._ -]*(?:[ivxlcdm]+|\d+)[._ -]+of[._ -]+(?:[ivxlcdm]+|\d+)(?:[._ -]|\.pdf$)/i.test(path) && /\.pdf$/i.test(path);
   if (opaqueVolumePdf && !productPage && !sellingLanguage) return "REVIEW";
+  // A page-wide reference/comparison index, or a seller explicitly disavowing
+  // the examples on this page, supplies no product attribution. Keep this
+  // distinct from a product page merely referring to other goods or policies.
+  const referenceIndex = /\b(?:technical |product |specification )?(?:comparison|reference) (?:index|table|chart|list|guide) (?:provided |intended |is )?for (?:technical )?reference only\b/i.test(content);
+  const pageDisavowal = /\b(?:we|this (?:dealer|seller|supplier|distributor|manufacturer|company)) (?:do not|does not|don t|doesn t|cannot|can t) (?:sell|supply|offer|stock|manufacture|distribute) (?:these|the) (?:listed |illustrated |following )?(?:examples|items|products|goods)(?: (?:listed|shown|illustrated) (?:here|below|above)| (?:here|below|above))?\b/i.test(content);
+  if (referenceIndex || pageDisavowal) return "REVIEW";
   if (buyerPath || issuer || (tenderPath && !productPage) || (procurementProcess && !productPage && !sellingLanguage)) return "REVIEW";
   return "OTHER";
 }

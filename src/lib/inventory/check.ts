@@ -45,6 +45,8 @@ export function searchTokens(description: string): string[] {
 export type InventoryStatus = "AVAILABLE" | "PARTIAL" | "NONE" | "CLARIFY" | "NOT_CONFIGURED" | "UNCHECKED";
 
 export type InventoryCheckOutcome = {
+  /** True only for a current, physically matched stock observation, never a routing/allocation default. */
+  confirmedZero?: boolean;
   status: InventoryStatus;
   fromStock: number;
   toSource: number | null;
@@ -325,6 +327,7 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
   if (split.toSource === item.quantity && item.quantity > 0) {
     return {
       status: "NONE",
+      confirmedZero: convertedAvailable === 0 && usable.available === 0,
       fromStock: 0,
       toSource: item.quantity,
       matchedProductId: usable.product.id,
@@ -372,6 +375,7 @@ export async function applyInventoryCheck(itemId: string) {
       stockIsStale: outcome.stale,
       stockMatchStatus: outcome.matchStatus,
       matchedStockJson: stringifyJson({
+        confirmedZero: outcome.confirmedZero === true,
         candidates: outcome.candidates.map((candidate) => ({
           sku: candidate.sku,
           name: candidate.name,

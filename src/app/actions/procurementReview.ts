@@ -4,32 +4,31 @@ import { revalidatePath } from "next/cache";
 import { db } from "@/lib/db";
 import { requirePermission, requireUser } from "@/lib/auth";
 import { requireTenantId } from "@/lib/tenant";
-import { enqueueJob } from "@/lib/workflow/jobs";
-import { JOB_TYPES } from "@/lib/constants";
 import {
   recordBuyerOffer,
   confirmBuyerOffer,
-  orchestrateProcurementReview,
   recordDecision,
 } from "@/lib/procurement/review";
 
 export async function recordBuyerOfferAction(formData: FormData) {
-  await requirePermission("enquiries.view");
+  const actor = await requirePermission("enquiries.review");
   const orgId = await requireTenantId();
+  if (actor.organizationId !== orgId) throw new Error("Not authorized");
   const enquiryId = String(formData.get("enquiryId") || "");
   const supplierName = String(formData.get("supplierName") || "").trim();
-  if (!enquiryId || !supplierName) return;
+  if (!enquiryId || !supplierName) throw new Error("Purchase and supplier name are required.");
 
-  const enquiry = await db.enquiry.findFirst({ where: { id: enquiryId, organizationId: orgId } });
-  if (!enquiry) return;
+  const enquiry = await db.enquiry.findFirst({ where: { id: enquiryId, organizationId: orgId, archivedAt:null } });
+  if (!enquiry) throw new Error("Purchase not found.");
 
   const requestedItemId = String(formData.get("enquiryItemId") || "").trim();
   let enquiryItemId = requestedItemId
-    ? (await db.enquiryItem.findFirst({ where: { id: requestedItemId, enquiryId, organizationId: orgId } }))?.id ?? null
+    ? (await db.enquiryItem.findFirst({ where: { id: requestedItemId, enquiryId, organizationId: orgId, retiredAt:null } }))?.id ?? null
     : null;
   // When the buyer records an offer against a purchase with a single line,
-  // link that line automatically so verbal confirmation can target it. Hold
-  // the request when several lines remain plausible.
+  // retain that unambiguous line association with the note. Hold
+  // the line association when several lines remain plausible.
+  if (requestedItemId && !enquiryItemId) throw new Error("Purchase line not found.");
   if (!enquiryItemId) {
     const candidateItems = await db.enquiryItem.findMany({
       where: { enquiryId, organizationId: orgId, retiredAt: null },
@@ -40,7 +39,7 @@ export async function recordBuyerOfferAction(formData: FormData) {
 
   const verbal = formData.get("verbal") === "on";
   const priceBasis = String(formData.get("priceBasis") || "").trim() || null;
-  const offer = await recordBuyerOffer({
+  await recordBuyerOffer({
     enquiryId,
     enquiryItemId,
     supplierName,
@@ -50,25 +49,12 @@ export async function recordBuyerOfferAction(formData: FormData) {
     price: formData.get("price") ? Number(formData.get("price")) : null,
     currency: String(formData.get("currency") || "") || null,
     verbal,
-    source: String(formData.get("source") || "").trim() || (verbal ? "VERBAL" : "BUYER"),
+    source: verbal ? "VERBAL" : "BUYER",
     terms: { paymentTerms: formData.get("paymentTerms") || undefined, leadTime: formData.get("leadTime") || undefined, priceBasis: priceBasis || undefined },
-    evidence: { note: formData.get("evidence") || undefined, correspondence: formData.get("correspondence") || undefined },
+    evidence: { note: String(formData.get("evidence") || "") || undefined, correspondence: String(formData.get("correspondence") || "") || undefined, manualRecordedBy: { userId: actor.id, role: actor.role } },
   });
 
-  // One shared verification path for the worker and this action. It re-checks
-  // provenance (the independent offer must come from a different supplier and
-  // must not be a revision), every required commercial dimension, and the
-  // decimal price difference. A failed check is recorded on the comparison so
-  // the owner sees which fields are missing or different.
-  try {
-    await orchestrateProcurementReview(enquiryId);
-  } catch (error) {
-    console.error("procurement review failed", error);
-  }
-
-  try {
-    await enqueueJob({ type: JOB_TYPES.REVIEW_PROCUREMENT as any, payload: { enquiryId }, idempotencyKey: `procurement-review:${enquiryId}:${offer.id}` });
-  } catch (e) { console.error("enqueue review failed", e); }
+  // A retained note is not a request to run legacy comparisons, generate approvals or send email.
   revalidatePath(`/enquiries/${enquiryId}`);
   revalidatePath("/quote-tracking");
   revalidatePath("/price-review");
@@ -76,8 +62,9 @@ export async function recordBuyerOfferAction(formData: FormData) {
 }
 
 export async function confirmBuyerOfferAction(formData: FormData) {
-  await requirePermission("enquiries.view");
+  const actor = await requirePermission("enquiries.review");
   const orgId = await requireTenantId();
+  if (actor.organizationId !== orgId) throw new Error("Not authorized");
   const offerId = String(formData.get("offerId") || "").trim();
   if (!offerId) return;
   const offer = await db.buyerOffer.findFirst({ where: { id: offerId, organizationId: orgId } });

@@ -1,3 +1,5 @@
+import {hostedSearchCaseSpend} from "./hostedSearchCaseSpend";
+import {isActiveV2Case} from "./activeCaseOwnership";
 import {createHash} from "node:crypto";
 import {z} from "zod";
 import {db} from "../db";
@@ -12,7 +14,7 @@ import {configuredWire} from "./responsesWire";
 import type {SourcingResult} from "./responsesSourcing";
 type Job={enquiryId:string;jobId:string;workerId:string;attempt:number};
 type Source={sourceId:string;sourceVersion:string;allowPublicResearch:boolean};
-type Policy={enabled?:boolean;processor?:string;allowPublicResearch?:boolean;publicSearchLimit?:number};
+type Policy={enabled?:boolean;processor?:string;allowPublicResearch?:boolean;publicSearchLimit?:number;agentFirst?:{enabled?:boolean;maxCalls?:number;maxUsd?:number}};
 const ids=z.object({lineIds:z.array(z.string().min(1).max(180)).min(1).max(20)}).strict();
 const no=(code:string,retryable=false):SourcingResult=>({ok:false,code,retryable,recordIds:[],evidenceRefs:[]});
 const digest=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
@@ -30,9 +32,14 @@ export async function researchPublicLeads(org:string,j:Job,src:Source,raw:unknow
  const rate=await getRate("USD","AED").catch(()=>null),fx=rate?.rate??env.FIXED_USD_AED;if(!Number.isFinite(fx)||fx<=0)return no("PUBLIC_SEARCH_BUDGET_NOT_VERIFIED");
  const query=await db.$transaction(async tx=>{
   await tx.$queryRaw`SELECT id FROM "Organization" WHERE id=${org} FOR UPDATE`;
+  await tx.$queryRaw`SELECT "organizationId" FROM "SourcingPolicy" WHERE "organizationId"=${org} FOR UPDATE`;
+  await tx.$queryRaw`SELECT "key" FROM "AppSetting" WHERE "organizationId"=${org} AND "key" IN ('procurement.agent.v1','commercial.limits') FOR UPDATE`;
   const [lease,feature,policy,rows]=await Promise.all([tx.backgroundJob.findFirst({where:{id:j.jobId,organizationId:org,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}}}),tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}),tx.sourcingPolicy.findFirst({where:{organizationId:org}}),tx.enquiryItem.findMany({where:{organizationId:org,enquiryId:j.enquiryId,id:{in:a.data.lineIds},retiredAt:null,sourceKey:{startsWith:"responses:"+src.sourceId+":"}},select:{id:true,description:true,matchedStockJson:true}})]);
   const p=parseJson<Policy>(feature?.value??null,{}),max=p.publicSearchLimit;
   if(!lease||policy?.pausedAt||policy?.commercialWorkflow!=="OWNER_APPROVAL"||p.enabled!==true||p.processor!=="OPENAI_RESPONSES"||p.allowPublicResearch!==true||typeof max!=="number"||!Number.isSafeInteger(max)||max<1||max>10||rows.length!==a.data.lineIds.length)return {code:"PUBLIC_RESEARCH_SCOPE_NOT_PERMITTED"};
+  const owner=await tx.appSetting.findUnique({where:{organizationId_key:{organizationId:org,key:"procurement.case.v2:"+j.enquiryId}}});
+  const m=parseJson<{charge?:number;calls?:number;claim?:string;held?:boolean;pending?:{stage?:string;job?:string;attempt?:number}}>(owner?.value??null,{});
+  if(!await isActiveV2Case(tx,org,j.enquiryId)||!m.claim||m.held||m.pending?.stage!=="EXECUTING"||m.pending.job!==j.jobId||m.pending.attempt!==j.attempt)return {code:"PUBLIC_RESEARCH_SCOPE_NOT_PERMITTED"};
   const selected=rows.map(r=>{const cover=parseJson<{sourceVersion?:string;coverage?:{status?:string;checkedAt?:string}}>(r.matchedStockJson,{});const at=Date.parse(cover.coverage?.checkedAt??"");return cover.sourceVersion===src.sourceVersion&&cover.coverage?.status!=="CONFIRMED_COVERED"&&["UNKNOWN","CONFIRMED_SHORT","CONFIRMED_PARTIAL"].includes(cover.coverage?.status??"")&&Date.now()-at>=0&&Date.now()-at<900000?{id:r.id,term:publicFamily(r.description)}:null;});
   if(selected.some(r=>!r||!r.term))return {code:"PUBLIC_GENERIC_CATEGORY_NOT_ESTABLISHED"};
   const terms=[...new Set(selected.map(x=>x!.term!))].sort();if(terms.length>4)return {code:"PUBLIC_RESEARCH_BATCH_TOO_BROAD"};
@@ -43,6 +50,8 @@ export async function researchPublicLeads(org:string,j:Job,src:Source,raw:unknow
   const jobs=await tx.aiUsage.count({where:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.web.responses"}});if(jobs>=max)return {code:"PUBLIC_SEARCH_LIMIT"};
   const budget=await aiBudgetStatus(limits);const reserve=unit+(cfg.inputRate*16000+cfg.outputRate*256)/1e6;
   if(!budget.allowed||budget.spentAed==null||budget.spentAed+reserve*fx>budget.budgetAed)return {code:"PUBLIC_SEARCH_BUDGET_HELD"};
+  const spent=await hostedSearchCaseSpend(tx,org,j.enquiryId),cap=p.agentFirst;
+  if(!spent||cap?.enabled!==true||typeof cap.maxUsd!=="number"||!Number.isFinite(cap.maxUsd)||cap.maxUsd<=0||!Number.isSafeInteger(cap.maxCalls)||!Number.isSafeInteger(m.calls)||typeof m.charge!=="number"||!Number.isFinite(m.charge)||m.charge<0||m.calls!+spent.calls>=cap.maxCalls!||m.charge+spent.usd+reserve>cap.maxUsd)return {code:"PUBLIC_CASE_BUDGET_HELD"};
   const usage=await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.web.responses",provider:"openai",model:cfg.model,inputTokens:0,outputTokens:0,estimatedCostUsd:reserve,success:false}});
   const attempt=(cached.attempt??0)+1,value=JSON.stringify({status:"IN_FLIGHT",usage:usage.id,attempt,lineIds,terms});
   await tx.appSetting.upsert({where:{organizationId_key:{organizationId:org,key}},create:{organizationId:org,key,value},update:{value}});return {code:"AUTHORIZED",key,terms,lineIds,usage:usage.id,attempt};
@@ -63,9 +72,15 @@ export async function researchPublicLeads(org:string,j:Job,src:Source,raw:unknow
    status=sources.length?"OBSERVED":"NO_VERIFIED_SEARCH_RESULTS";
   }
  }catch{status="RETRYABLE";}
- const confirmed=await db.$transaction(async tx=>{const row=await tx.appSetting.findFirst({where:{organizationId:org,key}}),s=parseJson<{usage?:string;status?:string}>(row?.value??null,{});if(s.status!=="IN_FLIGHT"||s.usage!==usage)return false;
+ const confirmed=await db.$transaction(async tx=>{
+  await tx.$queryRaw`SELECT id FROM "Organization" WHERE id=${org} FOR UPDATE`;
+  await tx.$queryRaw`SELECT "organizationId" FROM "SourcingPolicy" WHERE "organizationId"=${org} FOR UPDATE`;
+  await tx.$queryRaw`SELECT "key" FROM "AppSetting" WHERE "organizationId"=${org} AND "key" IN ('procurement.agent.v1','commercial.limits') FOR UPDATE`;
+  const row=await tx.appSetting.findFirst({where:{organizationId:org,key}}),s=parseJson<{usage?:string;status?:string}>(row?.value??null,{});if(s.status!=="IN_FLIGHT"||s.usage!==usage)return false;
   const lease=await tx.backgroundJob.findFirst({where:{id:j.jobId,organizationId:org,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}}}),policy=await tx.sourcingPolicy.findFirst({where:{organizationId:org}});
   const p=parseJson<Policy>((await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}))?.value??null,{});if(!lease||!policy||policy.pausedAt||policy.commercialWorkflow!=="OWNER_APPROVAL"||!p.enabled||!p.allowPublicResearch||p.processor!=="OPENAI_RESPONSES"){sources=[];status="REVOKED";}
+  const actual=token?unit+(token.input_tokens*cfg.inputRate+token.output_tokens*cfg.outputRate)/1e6:null;
+  if(actual!==null&&actual>unit+(cfg.inputRate*16000+cfg.outputRate*256)/1e6){sources=[];status="USAGE_RECONCILIATION_REQUIRED";}
   await tx.appSetting.update({where:{organizationId_key:{organizationId:org,key}},data:{value:JSON.stringify({status,attempt,terms,lineIds,sources,usage,responseId,sourceVersion:src.sourceVersion,enquiryId:j.enquiryId})}});
   if(status==="OBSERVED")for(const id of lineIds){const k="procurement.web.line.v1:"+digest([j.enquiryId,src.sourceVersion,id]),value=JSON.stringify({key});await tx.appSetting.upsert({where:{organizationId_key:{organizationId:org,key:k}},create:{organizationId:org,key:k,value},update:{value}});}
   if(token)await tx.aiUsage.updateMany({where:{id:usage,organizationId:org},data:{inputTokens:token.input_tokens,cachedInputTokens:(token as { input_tokens_details?: { cached_tokens?: number } }).input_tokens_details?.cached_tokens??0,outputTokens:token.output_tokens,estimatedCostUsd:unit+(token.input_tokens*cfg.inputRate+token.output_tokens*cfg.outputRate)/1e6,success:status==="OBSERVED"}});

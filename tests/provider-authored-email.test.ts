@@ -1,3 +1,9 @@
+import {deriveIntakePolicy} from "../src/lib/procurement/defaultIntakePolicy";
+import {caseRequestSource} from "../src/lib/procurement/responsesAgent";
+import {approvedOfficeDemand} from "../src/lib/procurement/responsesDemandOffice";
+import {processJob} from "../src/lib/workflow/process";
+import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
+import {readAttachment,saveAttachmentForOrganization} from "../src/lib/storage";
 import { afterEach,beforeEach,describe,expect,it,vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { db } from "../src/lib/db";
@@ -44,14 +50,24 @@ beforeEach(async()=>{
   fixture.supplier.mockClear();
   if(!(await db.contact.findFirst({where:{email:buyer}}))) await db.contact.create({data:{email:buyer,kind:"CUSTOMER"}});
 });
-afterEach(()=>vi.unstubAllGlobals());
+afterEach(()=>{vi.unstubAllGlobals();vi.unstubAllEnvs();});
 
+let fixtureProvider:"GMAIL"|"MICROSOFT365"="GMAIL";
 function mailbox(provider:"GMAIL"|"MICROSOFT365"){
+  fixtureProvider=provider;
   fixture.mailboxes.mockResolvedValue([{id:"sales-fixture",organizationId:"org_mfbmt",role:"SALES",status:"CONNECTED",address:sales,provider,
     configJson:JSON.stringify({accountEmail:sales,grantedScopes:["Mail.Read","gmail.readonly"],autoSyncEnabled:true,
       ...(provider==="MICROSOFT365"?{deltaLink:"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?fixture=old"}:{})})}]);
 }
-async function pollAndRead(externalMessageId:string){
+async function pollAndRead(externalMessageId:string,wired=true){
+  const org="org_mfbmt";
+  // The adapter points to the same locally persisted provider route as the explicit
+  // synthetic owner data grant. No fixture mailbox without authority elects AI.
+  await db.mailboxConnection.upsert({where:{organizationId_role:{organizationId:org,role:"SALES"}},create:{id:"sales-fixture",organizationId:org,role:"SALES",status:"CONNECTED",address:sales,provider:fixtureProvider},update:{status:"CONNECTED",address:sales,provider:fixtureProvider}});
+  await db.sourcingPolicy.upsert({where:{organizationId:org},create:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",outreachEnabled:false},update:{pausedAt:null,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false}});
+  if(wired){const policy=deriveIntakePolicy({sales,procurement:null,whatsapp:null,caseCalls:24,monthlyAed:30,research:false,outreach:false})!;
+   await db.appSetting.upsert({where:{organizationId_key:{organizationId:org,key:"procurement.agent.v1"}},create:{organizationId:org,key:"procurement.agent.v1",value:JSON.stringify(policy)},update:{value:JSON.stringify(policy)}});
+  }else{await db.appSetting.deleteMany({where:{organizationId:org,key:"procurement.agent.v1"}});}
   const result=await syncEmailIntake({trigger:"poll"});
   expect(result,result.detail).toMatchObject({ok:true,processed:1});
   const message=await db.message.findFirstOrThrow({where:{externalMessageId}});
@@ -60,17 +76,58 @@ async function pollAndRead(externalMessageId:string){
   expect(await db.outboundMessage.count()).toBe(0);
   return {intake,message:stored};
 }
+async function historicalSourceCopy(messageId:string){
+  // Keep the live-shaped new retained source untouched. A distinct test-only
+  // pre-cutover copy exercises legacy stale-job safety against these same bytes.
+  const org="org_mfbmt",m=await db.message.findUniqueOrThrow({where:{id:messageId},include:{attachments:true}}),meta=JSON.parse(m.rawMeta??"{}");
+  delete meta.nativePendingCutoverV1;
+  const old=await db.message.create({data:{organizationId:org,conversationId:m.conversationId,channel:"EMAIL",externalMessageId:"historical-"+randomUUID(),direction:"INBOUND",fromAddress:m.fromAddress,toAddress:m.toAddress,subject:m.subject,body:m.body,bodyRetained:m.bodyRetained,bodyHash:m.bodyHash,bodyTablesJson:m.bodyTablesJson,rawMeta:JSON.stringify(meta),processingStatus:"QUEUED",receivedAt:new Date("2025-01-01T10:00:00Z"),createdAt:new Date("2025-01-01T10:00:00Z")}});
+  for(const a of m.attachments){const bytes=await readAttachment(a.storagePath),stored=await saveAttachmentForOrganization(bytes,a.filename,org);expect(stored.sha256).toBe(a.sha256);await db.attachment.create({data:{organizationId:org,messageId:old.id,filename:a.filename,mimeType:a.mimeType,detectedMime:a.detectedMime,...stored}});}
+  return seedPreCutoverClassifiedEnquiryForRegression(org,old.id,"previously-classified");
+}
+async function assertNativeHeld(got:Awaited<ReturnType<typeof pollAndRead>>){
+  expect(got.intake.outcome).toBe("agent_source_held");
+  expect(got.intake.enquiryId).toBeFalsy();
+  expect(got.message.processingStatus).toBe("NEEDS_REVIEW");
+  expect(got.message.classification).toBeNull();
+  expect(await db.attachment.count({where:{messageId:got.message.id,enquiryId:{not:null}}})).toBe(0);
+  expect(await db.appSetting.count({where:{key:"procurement.original-evidence.v1:"+got.message.id}})).toBe(0);
+  expect(await db.outboundMessage.count()).toBe(0);
+}
 async function assertOnlyNewAttachment(got:Awaited<ReturnType<typeof pollAndRead>>,filename:string){
-  expect(got.intake.outcome).toBe("enquiry_created");
-  expect(got.message.classification).toBe("RFQ");
-  expect(got.message.body).toContain(newLines.join("\n"));
+  expect(got.intake.outcome).toBe("neutral_case_created");
+  expect(got.message.classification).toBeNull();
+  expect(got.message.body?.replace(/\r/g,"")).toContain(newLines.join("\n"));
   expect(got.message.body).toContain(originalPart);
-  expect(got.message.rawMeta).toContain('"authoredLineCount":2');
-  const id=got.intake.enquiryId!;
+  expect(got.message.rawMeta).toContain('"authoredLineCount":2');expect(got.message.toAddress).toBe(sales);
+  const id=got.intake.enquiryId!,org="org_mfbmt";
   expect((await db.attachment.findMany({where:{messageId:got.message.id}})).map(x=>x.filename)).toEqual([filename]);
-  expect((await extractEnquiryById(id,{skipAutoSourcing:true})).items).toBe(1);
-  const row=await db.enquiryItem.findFirstOrThrow({where:{enquiryId:id}});
-  expect(row).toMatchObject({description:goods,quantity:16,unit:"pcs"});
+  const source=await db.$transaction(tx=>caseRequestSource(tx,org,{enquiryId:id,jobId:"",workerId:"",attempt:0}));
+  expect(source.code).toBe("CURRENT_REQUEST");expect(source.data?.body.replace(/\r/g,"").trim()).toBe(newLines.join("\n"));expect(source.data?.hasQuotedHistory).toBe(true);
+  const job=await db.backgroundJob.findFirstOrThrow({where:{idempotencyKey:"neutral-case:"+got.message.id}});
+  await db.backgroundJob.update({where:{id:job.id},data:{status:"PROCESSING",lockedBy:"provider-native-fixture",attempts:1,leaseExpiresAt:new Date(Date.now()+120000)}});
+  const journey=["read_request","inspect_original_attachment","record_case_disposition","save_extracted_demand","get_inventory_coverage","wait"],called:string[]=[];
+  try{
+   for(const [k,v] of Object.entries({ARGUS_RESPONSES_ENABLED:"1",ARGUS_RESPONSES_MODEL:"gpt-6.2-sol",ARGUS_RESPONSES_API_KEY:"fixture-only-sol",ARGUS_RESPONSES_INPUT_USD_PER_M:"2",ARGUS_RESPONSES_OUTPUT_USD_PER_M:"10",ARGUS_RESPONSES_MAX_TURNS:"8",ARGUS_RESPONSES_MAX_CALLS:"16",ARGUS_CASE_GOVERNOR_KEY:"fixture-only-governor",ARGUS_CASE_GOVERNOR_INPUT_USD_PER_M:"8",ARGUS_CASE_GOVERNOR_OUTPUT_USD_PER_M:"40"}))vi.stubEnv(k,v);
+   vi.stubGlobal("fetch",async(url:unknown,init?:RequestInit)=>{
+    expect(String(url)).toContain("api.openai.com/v1/responses");
+    const q=JSON.parse(String(init?.body));expect(q.model).toBe("gpt-6.2-sol");expect(JSON.stringify(q.input)).not.toContain(originalPart);expect(JSON.stringify(q.input)).not.toContain("12 January 2025");
+    const frame=JSON.parse(q.input.filter((v:{role?:string;content?:string})=>v.role==="user"&&v.content?.startsWith('{"task"')).at(-1).content);
+    const next=journey[called.length],name=next==="wait"?"wait_for_case_event":"request_"+next;expect(q.tools.map((t:{name:string})=>t.name)).toContain(name);
+    const args:Record<string,unknown>=next==="wait"?{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"}:{caseEventId:frame.events[0].id,caseSourceVersion:frame.events[0].version};
+    const att=frame.facts.originalInspections[0];
+    if(next==="inspect_original_attachment")Object.assign(args,{attachmentId:att.id,sha256:att.sha256});
+    if(next==="record_case_disposition")Object.assign(args,{disposition:"DEMAND",sourceQuote:newLines[1]});
+    if(next==="save_extracted_demand")Object.assign(args,{sourceId:att.id,sourceVersion:frame.events[0].version,rows:[{sourceLine:1,description:goods,quantityText:"16",unitText:"PCS"}]});
+    if(next==="get_inventory_coverage")Object.assign(args,{lineIds:frame.facts.stockRows.map((r:{lineId:string})=>r.lineId)});
+    called.push(name);return Response.json({id:"fixture_"+called.length,model:q.model,status:"completed",output:[{type:"function_call",name,arguments:JSON.stringify(args),call_id:"provider_"+called.length}],usage:{input_tokens:1,output_tokens:1}});
+   });
+   expect((await processJob(job.id,"provider-native-fixture")).ok).toBe(true);
+   const mem=JSON.parse((await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:"procurement.case.v2:"+id}})).value);
+   expect(called,JSON.stringify(mem.history)).toHaveLength(6);
+  }finally{vi.unstubAllEnvs();}
+  const rows=await db.enquiryItem.findMany({where:{enquiryId:id}});expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({description:goods,quantity:16,unit:"pcs"});
   const enquiry=await db.enquiry.findUniqueOrThrow({where:{id}});
   expect(enquiry.deliveryDate).toBeNull();expect(enquiry.responseDeadline).toBeNull();
   expect(await db.outboundMessage.count()).toBe(0);
@@ -94,6 +151,9 @@ function gmail(payload:GmailCase){
       if(id==="old-photo")return Response.json({data:png64});
       if(id==="second-image")return Response.json({data:Buffer.concat([Buffer.from(png64,"base64"),Buffer.from([0])]).toString("base64url")});
       if(id.startsWith("overflow-"))return Response.json({data:Buffer.from(csv.replace(",16,PCS",","+String(16+Number(id.slice(9)))+",PCS")).toString("base64url")});
+      // Distinct provider originals, same one-row demand, preserve duplicate-digest safety.
+      if(id==="new-gmail"||id==="duplicate-forward")return Response.json({data:Buffer.from(csv.replace(/\n/g,"\r\n")).toString("base64url")});
+      if(id==="matched")return Response.json({data:Buffer.from(csv.replace("Description,Quantity,Unit","Item Description,Requested Quantity,UOM")).toString("base64url")});
       return Response.json({data:csv64});
     }
     throw Error("Unexpected mocked Gmail route");
@@ -128,37 +188,41 @@ describe("provider-shaped current email bodies",()=>{
     expect(g.reads).toEqual(["new-gmail"]);
   });
 
+  it("does not authorize a supposedly fresh forward when its file digest is already retained on a prior source",async()=>{
+    const g=gmail({html:topHtml+"<blockquote>"+quotedHtml+"</blockquote>",parts:[csvPart("duplicate-forward")]});
+    const got=await pollAndRead(g.ext);expect(got.intake.outcome).toBe("neutral_case_created");
+    const id=got.intake.enquiryId!,source=await db.$transaction(tx=>caseRequestSource(tx,"org_mfbmt",{enquiryId:id,jobId:"",workerId:"",attempt:0}));
+    expect(source.data?.body.trim()).toBe(newLines.join("\n"));
+    expect(await approvedOfficeDemand("org_mfbmt",id,source.data!,true)).toBeNull();
+    expect(await db.enquiryItem.count({where:{enquiryId:id}})).toBe(0);expect(await db.outboundMessage.count()).toBe(0);
+  });
   it("keeps a current CID image, including directly supplied MIME image bytes",async()=>{
     const g=gmail({html:topHtml+"<img src='cid:actual-new@example.invalid'><img src='cid:actual-new@example.invalid'><blockquote>"+quotedHtml+"<img src='cid:quoted-old@example.invalid'></blockquote>",
       parts:[oldPhoto,nowPhoto,csvPart("real-file")]});
     const got=await pollAndRead(g.ext);
-    expect(got.intake.outcome).toBe("enquiry_created");
+    expect(got.intake.outcome).toBe("neutral_case_created");
     expect(g.reads).toEqual(["real-file"]);
     expect((await db.attachment.findMany({where:{messageId:got.message.id}})).map(x=>x.filename).sort()).toEqual(["actual-new.png","real-file.csv"]);
     expect(JSON.parse(got.message.rawMeta??"{}").attachmentFetchIncomplete).toBeUndefined();
   });
 
   it("holds distinct Gmail MIME attachments that claim the same authored inline image",async()=>{
-    // Different bytes under one CID are two candidates, not one proven original.
     const secondImage={...nowPhoto,filename:"second-claim.png",body:{attachmentId:"second-image"}};
     const g=gmail({html:topHtml+"<img src='cid:actual-new@example.invalid'>",parts:[nowPhoto,secondImage,csvPart("supplied-new")]});
-    const got=await pollAndRead(g.ext);
-    const id=got.intake.enquiryId!;
-    expect(got.intake.outcome).toBe("needs_review");
+    const got=await pollAndRead(g.ext);await assertNativeHeld(got);
     expect(g.reads).toEqual(["second-image","supplied-new"]);
     expect(JSON.parse(got.message.rawMeta??"{}")).toMatchObject({attachmentFetchIncomplete:true,authoredInlineAttachmentAmbiguous:true});
     const stored=await db.attachment.findMany({where:{messageId:got.message.id},select:{filename:true,sha256:true,enquiryId:true}});
     expect(stored.map(x=>x.filename).sort()).toEqual(["actual-new.png","second-claim.png","supplied-new.csv"]);
     expect(new Set(stored.map(x=>x.sha256)).size).toBe(3);
-    expect(stored.every(x=>x.enquiryId===id)).toBe(true);
-    const enq=await db.enquiry.findUniqueOrThrow({where:{id}});
-    expect(enq).toMatchObject({status:"NEEDS_REVIEW",requiresReview:true,reviewReason:expect.stringMatching(/more than one attachment claims the same image/i)});
-    expect(got.message.processingStatus).toBe("NEEDS_REVIEW");
-    // A manual/stale extraction job must also stop before opening any candidate.
-    expect(await extractEnquiryById(id,{forceDocumentProcessing:true})).toEqual({items:0,requiresReview:true});
-    expect(await db.documentPackage.count({where:{enquiryId:id}})).toBe(0);
-    expect(await db.enquiryItem.count({where:{enquiryId:id}})).toBe(0);
-    expect(await db.backgroundJob.count({where:{type:{in:["EXTRACT_ENQUIRY","SOURCING_ENQUIRY"]},payloadJson:{contains:id}}})).toBe(0);
+    expect(stored.every(x=>x.enquiryId===null)).toBe(true);
+    // An independently created historical copy verifies the legacy stale-job
+    // guard still stops before opening or choosing either ambiguous candidate.
+    const old=await historicalSourceCopy(got.message.id);
+    expect(await extractEnquiryById(old,{forceDocumentProcessing:true})).toEqual({items:0,requiresReview:true});
+    expect((await db.enquiry.findUniqueOrThrow({where:{id:old}})).reviewReason).toMatch(/more than one attachment claims the same image/i);
+    expect(await db.documentPackage.count({where:{enquiryId:old}})).toBe(0);
+    expect(await db.enquiryItem.count({where:{enquiryId:old}})).toBe(0);
     expect(await db.outboundMessage.count()).toBe(0);
   });
 
@@ -169,6 +233,7 @@ describe("provider-shaped current email bodies",()=>{
     const got=await pollAndRead(g.ext);
     expect(g.reads).toEqual(["old-photo","retained-fresh"]);
     expect(JSON.parse(got.message.rawMeta??"{}").attachmentFetchIncomplete).toBe(true);
+    await assertNativeHeld(got);
     expect((await db.attachment.findMany({where:{messageId:got.message.id}})).map(x=>x.filename).sort()).toEqual(["quoted-schedule.png","retained-fresh.csv"]);
   });
 
@@ -177,16 +242,14 @@ describe("provider-shaped current email bodies",()=>{
       parts:[oldPhoto,csvPart("retained") ]});
     const got=await pollAndRead(g.ext);
     expect(g.reads).toEqual(["old-photo","retained"]);
-    expect(JSON.parse(got.message.rawMeta??"{}").attachmentFetchIncomplete).toBe(true);
+    expect(JSON.parse(got.message.rawMeta??"{}").attachmentFetchIncomplete).toBe(true);await assertNativeHeld(got);
   });
 
   it("holds when a current referenced CID is not present in the provider payload",async()=>{
     const g=gmail({html:topHtml+"<img src='cid:missing-current@example.invalid'>",parts:[csvPart("available")]});
     const got=await pollAndRead(g.ext);
     expect(JSON.parse(got.message.rawMeta??"{}").attachmentFetchIncomplete).toBe(true);
-    expect(got.intake.enquiryId).toBeTruthy();
-    const enq=await db.enquiry.findUniqueOrThrow({where:{id:got.intake.enquiryId!}});
-    expect(enq.reviewReason).toMatch(/complete attachment set/i);
+    await assertNativeHeld(got);
   });
 
   it("preserves an actual matching text/plain alternate, with the ordinary forwarded divider intact",async()=>{
@@ -194,8 +257,7 @@ describe("provider-shaped current email bodies",()=>{
     const g=gmail({plain,html:topHtml+"<blockquote>"+quotedHtml+"</blockquote>",parts:[csvPart("matched")]});
     const got=await pollAndRead(g.ext);
     expect(got.message.body).toBe(plain);
-    expect(got.intake.outcome).toBe("enquiry_created");
-    expect((await extractEnquiryById(got.intake.enquiryId!,{skipAutoSourcing:true})).items).toBe(1);
+    await assertOnlyNewAttachment(got,"matched.csv");
   });
 
   it("keeps a conflicting genuine plain alternate held before any extraction",async()=>{
@@ -203,10 +265,12 @@ describe("provider-shaped current email bodies",()=>{
     const g=gmail({plain,html:topHtml+"<blockquote>"+quotedHtml+"</blockquote>",parts:[csvPart("mixed")]});
     const got=await pollAndRead(g.ext);
     expect(got.message.body).toBe(plain);
-    expect(got.intake.outcome).toBe("needs_review");
+    expect(got.intake.outcome).toBe("neutral_case_created");
     const id=got.intake.enquiryId!;
-    expect((await db.enquiry.findUniqueOrThrow({where:{id}})).reviewReason).toMatch(/formatted versions disagree/i);
-    expect(await db.backgroundJob.count({where:{type:"EXTRACT_ENQUIRY",payloadJson:{contains:id}}})).toBe(0);
+    const source=await db.$transaction(tx=>caseRequestSource(tx,"org_mfbmt",{enquiryId:id,jobId:"",workerId:"",attempt:0}));
+    expect(source.code).toBe("CURRENT_SCOPE_INCOMPLETE");expect(source.data).toBeNull();
+    expect(await db.enquiryItem.count({where:{enquiryId:id}})).toBe(0);
+    expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:id}}})).toBe(0);
   });
 
   it.each(["missing","overflow"] as const)("retains the valid Gmail attachment but holds an incomplete %s set",async(reason)=>{
@@ -215,15 +279,18 @@ describe("provider-shaped current email bodies",()=>{
     const got=await pollAndRead(g.ext);
     expect(g.reads).toHaveLength(reason==="missing"?2:10);
     expect(JSON.parse(got.message.rawMeta??"{}").attachmentFetchIncomplete).toBe(true);
-    expect(got.intake.enquiryId).toBeTruthy();
-    const id=got.intake.enquiryId!;
-    const enq=await db.enquiry.findUniqueOrThrow({where:{id}});
-    expect(enq.requiresReview).toBe(true);
-    expect(enq.reviewReason).toMatch(/complete attachment set/i);
+    await assertNativeHeld(got);
     expect(await db.attachment.count({where:{messageId:got.message.id}})).toBeGreaterThan(0);
-    expect(await db.backgroundJob.count({where:{type:{in:["EXTRACT_ENQUIRY","SOURCING_ENQUIRY"]},payloadJson:{contains:id}}})).toBe(0);
   });
 
+  it("retains a fresh provider message with absent tenant permission without a legacy enquiry",async()=>{
+    const g=gmail({html:topHtml,parts:[csvPart("unprovisioned")]});
+    const got=await pollAndRead(g.ext,false);
+    expect(got.intake.outcome).toBe("agent_policy_held");expect(got.intake.enquiryId).toBeFalsy();
+    expect(got.message.processingStatus).toBe("NEEDS_REVIEW");expect(got.message.classification).toBeNull();
+    expect((await db.attachment.findMany({where:{messageId:got.message.id}})).map(x=>x.filename)).toEqual(["unprovisioned.csv"]);
+    expect(await db.outboundMessage.count()).toBe(0);
+  });
   it.each(["Original Message","Forwarded message:","----- Original Message -----","Begin forwarded message:"])(
     "recognizes the same standalone divider in both plaintext parsers: %s",async(marker)=>{
       const fresh=newLines.join("\n"), text=fresh+"\n"+marker+"\n"+old;

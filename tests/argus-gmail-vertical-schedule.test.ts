@@ -5,8 +5,10 @@ import { saveMailboxConnection } from "../src/lib/email/mailboxes";
 import { syncEmailIntake } from "../src/lib/email/sync";
 import { runWithTenant } from "../src/lib/tenant";
 import { runNextJob } from "../src/lib/workflow/process";
+import {deriveIntakePolicy} from "../src/lib/procurement/defaultIntakePolicy";
+import {parsePlaintextDemandTable} from "../src/lib/procurement/responsesPlaintextTable";
 
-it("retains every Gmail plain-text RFQ cell through scheduled intake and worker extraction without delivery", async () => {
+it("retains every Gmail plain-text RFQ cell through authorized native scheduled intake and worker extraction without delivery", async () => {
   const sales="sales@body-schedule.example";
   const procurement="procurement@body-schedule.example";
   const buyer="buyer@body-schedule.example";
@@ -26,8 +28,23 @@ it("retains every Gmail plain-text RFQ cell through scheduled intake and worker 
   const externalId="<vertical-rfq@body-schedule.example>";
   const providerReads: string[]=[];
   const blockedCalls: string[]=[];
+  const literal=parsePlaintextDemandTable(retainedBody);expect(literal.scope).toBe("recognized");expect(literal.rows).toHaveLength(27);
+  const sourceRows=literal.rows.map(r=>r.sourceLine),modelCalls:string[]=[];
+  for(const [k,v] of Object.entries({ARGUS_AGENT_FIRST_ENABLED:"1",ARGUS_RESPONSES_ENABLED:"1",ARGUS_RESPONSES_MODEL:"gpt-6.2-sol",ARGUS_RESPONSES_API_KEY:"fixture-only-native",ARGUS_RESPONSES_INPUT_USD_PER_M:"2",ARGUS_RESPONSES_OUTPUT_USD_PER_M:"10",ARGUS_RESPONSES_MAX_CALLS:"16",ARGUS_RESPONSES_MAX_TURNS:"8",ARGUS_RESPONSES_PUBLIC_SEARCH:"0"}))vi.stubEnv(k,v);
   const fetchMock=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
     const url=new URL(typeof input==="string" || input instanceof URL?input.toString():input.url);
+    if(url.href==="https://api.openai.com/v1/responses"&&init?.method==="POST"){
+      const q=JSON.parse(String(init.body));expect(q.model).toBe("gpt-6.2-sol");
+      const frame=JSON.parse(q.input.filter((v:{role?:string;content?:string})=>v.role==="user"&&v.content?.startsWith('{"task"')).at(-1).content),request=frame.events[0];
+      const seen=(a:string)=>(frame.facts.recent as Array<{action:string;ok:boolean}>).some(v=>v.action===a&&v.ok);
+      const next=!seen("read_request")?"read_request":!seen("record_case_disposition")?"record_case_disposition":!seen("save_extracted_demand")||Number(frame.facts.remainingSourceRows)>0?"save_extracted_demand":!seen("get_inventory_coverage")||Number(frame.facts.uncheckedStock)>0?"get_inventory_coverage":"wait";
+      const name=next==="wait"?"wait_for_case_event":"request_"+next;expect(q.tools.some((t:{name:string})=>t.name===name)).toBe(true);
+      const args:Record<string,unknown>=next==="wait"?{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"}:{caseEventId:request.id,caseSourceVersion:request.version};
+      if(next==="record_case_disposition")Object.assign(args,{disposition:"DEMAND",sourceQuote:"Please quote the following items."});
+      if(next==="save_extracted_demand"){const cursor=Math.max(0,sourceRows.length-Number(frame.facts.remainingSourceRows||sourceRows.length));Object.assign(args,{sourceId:request.id,bodyRows:sourceRows.slice(cursor,cursor+20)});}
+      if(next==="get_inventory_coverage")Object.assign(args,{lineIds:frame.facts.stockRows.filter((x:{status:string})=>x.status==="UNCHECKED").slice(0,20).map((x:{lineId:string})=>x.lineId)});
+      modelCalls.push(name);return Response.json({id:"fixture-"+modelCalls.length,model:q.model,status:"completed",output:[{type:"function_call",name,arguments:JSON.stringify(args),call_id:"body-"+modelCalls.length}],usage:{input_tokens:1,output_tokens:1}});
+    }
     const auth=new Headers(init?.headers).get("Authorization");
     const role=auth==="Bearer isolated-sales"?"sales":auth==="Bearer isolated-procurement"?"procurement":null;
     const base="/gmail/v1/users/me/";
@@ -51,6 +68,9 @@ it("retains every Gmail plain-text RFQ cell through scheduled intake and worker 
   try {
     await runWithTenant({organizationId,source:"test"},async()=>{
       await db.contact.create({data:{email:buyer,kind:"CUSTOMER"}});
+      await db.sourcingPolicy.upsert({where:{organizationId},create:{organizationId,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false},update:{commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false,pausedAt:null}});
+      const policy=deriveIntakePolicy({sales,procurement,whatsapp:null,caseCalls:16,monthlyAed:20,research:false,outreach:false})!;
+      await db.appSetting.create({data:{organizationId,key:"procurement.agent.v1",value:JSON.stringify(policy)}});
       for(const [role,address,token] of [["SALES",sales,"isolated-sales"],["PROCUREMENT",procurement,"isolated-procurement"]] as const) {
         await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",
           config:{accountEmail:address,googleSubject:"synthetic-"+role,grantedScopes:["https://www.googleapis.com/auth/gmail.readonly"]},
@@ -65,24 +85,27 @@ it("retains every Gmail plain-text RFQ cell through scheduled intake and worker 
         expect(await runNextJob("vertical-gmail-fixture",{organizationId,types})).toMatchObject({ran:true,outcome:"completed"});
       }
       const enquiry=await db.enquiry.findFirstOrThrow({where:{rawText:retainedBody}});
-      const proof=JSON.parse(enquiry.extractedJson??"{}").procurement?.bodyVerification;
-      expect(proof).toMatchObject({method:"original_body_cells",completeBody:true,headersOriginal:headers});
-      expect(proof?.spans).toHaveLength(27);
+      const state=JSON.parse((await db.appSetting.findFirstOrThrow({where:{organizationId,key:"procurement.agent.run.v1:"+enquiry.id}})).value);
+      expect(state).toMatchObject({remainingInputs:0,uncheckedRows:0});
       const items=await db.enquiryItem.findMany({where:{enquiryId:enquiry.id,retiredAt:null},orderBy:{lineNo:"asc"}});
       expect(items).toHaveLength(27);
       const values=items.map(item=>{
-        const source=JSON.parse(item.extractedJson??"{}").procurementEvidence;
-        return [source?.otherFields?.PR?.value,source?.otherFields?.CODE?.value,item.description,
-          source?.otherFields?.["ADDITIONAL DETAILS"]?.value||"",String(item.quantity),source?.fields?.unit?.value,
-          source?.otherFields?.PLANT?.value];
+        const proof=JSON.parse(item.extractedJson??"{}").bodyTableProof;
+        expect(proof.originalColumns.map((c:{label:string})=>c.label)).toEqual(headers);
+        expect(proof.originalColumns.every((c:{sourceLines:number[]})=>c.sourceLines.every(n=>proof.sourceLines.includes(n)))).toBe(true);
+        expect(proof.quantityText).toBe(String(item.quantity));expect(proof.rawText).toBe(item.rawText);
+        return proof.originalColumns.map((c:{text:string})=>c.text);
       });
       expect(values.filter((value,i)=>JSON.stringify(value)!==JSON.stringify(rows[i])).length).toBe(0);
+      expect(modelCalls.filter(v=>v==="request_save_extracted_demand")).toHaveLength(2);
+      expect(modelCalls.filter(v=>v==="request_get_inventory_coverage")).toHaveLength(2);
       expect(await db.outboundMessage.count()).toBe(0);
       expect(providerReads).toContain("sales:messages/vertical-rfq");
       expect(blockedCalls).toEqual([]);
     });
   } finally {
     fetchMock.mockRestore();
+    vi.unstubAllEnvs();
     await rawDb.$disconnect();
   }
 },60_000);

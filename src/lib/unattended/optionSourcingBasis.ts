@@ -85,6 +85,15 @@ export function optionSellerCapability(description:string, capabilityText:string
  return compareExplicitOptionBundleWording(description,capabilityText)??scopedOptionSellerMatch(description,capabilityText);
 }
 
+/** Native public-source gate for the existing closed fastener grammars.
+ * Null means the request is outside either vetted grammar, so other product
+ * evidence rules stay in force. False must never fall back to token overlap.
+ * Even true only evidences a seller's written capability, not an offer. */
+export function explicitFastenerSellerEvidence(description:string,listing:string):boolean|null {
+ const applicable=compareExplicitOptionBundleWording(description,"")!==null||compareExplicitOptionWording(description,"")!==null;
+ return applicable?optionSellerCapability(description,listing):null;
+}
+
 /** A domain suppression applies to its subdomains; a single excluded
  * mailbox does not suppress every supplier from that domain. */
 export function optionSourceAddressDenied(value:unknown, exclusions:ReadonlySet<string>):boolean {

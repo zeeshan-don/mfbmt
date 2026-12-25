@@ -1,3 +1,4 @@
+import {nativeApprovalBlock} from "../procurement/nativeApprovalGate";
 import {stockQuoteBlock} from "../procurement/stockDraftEvidence";
 import { commercialProposalBlock, procurementOfferIds } from "./proposalDispatchEvidence";
 import { db } from "../db";
@@ -169,6 +170,7 @@ export async function bindPurchaseOrderApproval(poId: string): Promise<{ ok: boo
     include: { lines: { orderBy: { lineNo: "asc" }, include: { supplierOffer: { select: { sourcingOfferVersionId: true } } } }, supplier: true, salesOrder: { include: { quotation: true } } },
   });
   if (!po) return { ok: false, error: "Purchase order not found." };
+  const shipment=await(await import("../procurement/partnerPurchase")).currentPurchaseShipment(db,po.organizationId,po);if(!shipment.ok)return {ok:false,error:shipment.error};if(shipment.charge&&po.supplier.email?.trim().toLowerCase()!==shipment.charge.supplierAddress.toLowerCase())return {ok:false,error:"Supplier shipment payee changed."};
   const org = await db.organization.findUnique({ where: { id: po.organizationId }, select: { email: true, name: true } });
   const recipient = (po.supplier.email ?? "").trim();
   const mailboxRole = mailboxRoleForApprovalType("SUPPLIER_PO");
@@ -177,6 +179,7 @@ export async function bindPurchaseOrderApproval(poId: string): Promise<{ ok: boo
   if (!pdf.ok) return { ok: false, error: pdf.error };
   const attachmentHash = bufferHash(pdf.buffer);
   const hash = purchaseOrderContentHash({
+    shipmentAuthorityDigest:shipment.authorityDigest,
     po: {
       id: po.id,
       organizationId: po.organizationId,
@@ -208,8 +211,8 @@ export async function bindPurchaseOrderApproval(poId: string): Promise<{ ok: boo
     mailboxRole,
     attachmentHash,
   });
-  const originalTotal = po.lines.reduce((sum, line) => sum + Number(line.quantity) * Number(line.unitPrice), 0);
-  const finalTotal = Number(po.subtotal);
+  const originalTotal = po.lines.reduce((sum, line) => sum + Number(line.quantity) * Number(line.unitPrice), 0)+(shipment.charge?Number(shipment.charge.amount):0);
+  const finalTotal = shipment.charge?Number(po.total):Number(po.subtotal);
   const evidence = await Promise.all(
     po.lines.map(async (line) => {
       const versionId = line.supplierOffer?.sourcingOfferVersionId;
@@ -258,6 +261,7 @@ export async function bindPurchaseOrderApproval(poId: string): Promise<{ ok: boo
       customerAcceptanceStatus: review?.status ?? "MISSING",
       evidence: { lines: evidence, customerAcceptanceReviewId: review?.id ?? null, quotationVersion: po.salesOrder.quotationVersion },
     }),
+    ...(shipment.charge?{goodsSubtotal:Number(po.subtotal),supplierShipmentCharge:shipment.charge,taxAmount:Number(po.taxAmount),shipmentAuthorityDigest:shipment.authorityDigest}:{}),
     attachmentSha256: attachmentHash,
     attachmentFilename: `${po.poNumber}.pdf`,
     mailboxRole,
@@ -423,6 +427,8 @@ export async function bindInvoiceApproval(invoiceId: string): Promise<{ ok: bool
 export async function sendQuotationById(quotationId: string, policyVersion: number | null = null): Promise<{ ok: boolean; status?: string | null; reason?: string }> {
   const quotation = await db.customerQuotation.findUnique({ where: { id: quotationId }, include: { items: {orderBy:{id:"asc"}}, enquiry: { select: { publicRef: true } } } });
   if (!quotation) return { ok: false, reason: "Quotation not found." };
+  const nativeBlock=await nativeApprovalBlock(db,{organizationId:quotation.organizationId,type:"CUSTOMER_QUOTATION",entityId:quotation.id,stage:"SEND"});
+  if(nativeBlock)return {ok:false,status:"BLOCKED",reason:nativeBlock};
   const stockBlock=await stockQuoteBlock(db,quotation.organizationId,quotation.enquiryId,quotation.id);if(stockBlock)return {ok:false,status:"BLOCKED",reason:stockBlock};
   const offerIds = procurementOfferIds(quotation.items);
   if (offerIds.some(Boolean)) {
@@ -513,6 +519,9 @@ export async function sendQuotationById(quotationId: string, policyVersion: numb
 export async function sendPurchaseOrderById(poId: string, policyVersion: number | null = null): Promise<{ ok: boolean; status?: string | null; reason?: string }> {
   const po = await db.purchaseOrder.findUnique({ where: { id: poId }, include: { lines: { orderBy: { lineNo: "asc" } }, supplier: true, salesOrder: true } });
   if (!po) return { ok: false, reason: "Purchase order not found." };
+  const shipment=await(await import("../procurement/partnerPurchase")).currentPurchaseShipment(db,po.organizationId,po);if(!shipment.ok)return {ok:false,reason:shipment.error};
+  const nativeBlock=await nativeApprovalBlock(db,{organizationId:po.organizationId,type:"SUPPLIER_PO",entityId:po.id,stage:"SEND"});
+  if(nativeBlock)return {ok:false,status:"BLOCKED",reason:nativeBlock};
   const recipient = (po.supplier.email ?? "").trim();
   if (!recipient) return { ok: false, reason: "Supplier has no email address." };
   const order = await db.salesOrder.findUnique({ where: { id: po.salesOrderId }, select: { enquiryId: true, quotation: { select: { enquiryId: true } } } });
@@ -535,6 +544,7 @@ export async function sendPurchaseOrderById(poId: string, policyVersion: number 
   const poMailboxRole = mailboxRoleForApprovalType("SUPPLIER_PO");
   const poSender = (await mailboxAddressForRole(poMailboxRole)) ?? (org?.email ?? "").trim();
   const poHash = purchaseOrderContentHash({
+    shipmentAuthorityDigest:shipment.authorityDigest,
     po: {
       id: po.id,
       organizationId: po.organizationId,
@@ -598,6 +608,7 @@ export async function sendPurchaseOrderById(poId: string, policyVersion: number 
       lineTotal: Number(line.lineTotal),
     })),
     subtotal: Number(po.subtotal),
+    ...(shipment.charge?{shipmentCharge:Number(shipment.charge.amount)}:{}),
     taxAmount: Number(po.taxAmount),
     total: Number(po.total),
     supplierNotes: po.supplierNotes,

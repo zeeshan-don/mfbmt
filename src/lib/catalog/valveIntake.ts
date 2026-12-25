@@ -36,10 +36,13 @@ export function expandWorkbookValvePrefix(description: string): string {
 export function valveOperationFromLine(description: string): string | null {
   const matches: Array<[RegExp, string]> = [
     [/\bhand[\s-]*wheel\b/i, "Handwheel"],
-    [/\blever\s*[- ]?\s*operat(?:ed|ion)\b/i, "Lever"],
+    [/\blever(?:[\s-]*operat(?:ed|ion)\b|[\s-]+op\b\.?)/i, "Lever"],
     [/\bpneumatic(?:ally)?\s*(?:operat(?:ed|ion)|actuat(?:or|ed|ion))\b/i, "Pneumatic"],
     [/\b(?:electric(?:ally)?|motor)\s*[- ]?\s*(?:operat(?:ed|ion)|actuat(?:or|ed|ion))\b/i, "Electric"],
   ];
+  // A negated, optional or explicitly undetermined operator is not a buyer-stated mode.
+  const uncertain = /\b(?:not|no|without|excluding|optional|possibly|alternative(?:ly)?|tbd|to be confirmed)\s+(?:(?:an?|the|with)\s+)?(?:lever|hand[ -]?wheel|electric|motor|pneumatic)\b|\b(?:lever(?:[\s-]+(?:op\.?|operated))?|hand[ -]?wheel|pneumatic(?:ally)?[ -]+actuated|motor[ -]+operated)\s*(?:\(\s*)?(?:optional|tbd|if required|to be confirmed)\b/i;
+  if(uncertain.test(description))return null;
   const operations = matches.filter(([pattern]) => pattern.test(description));
   return operations.length === 1 ? operations[0][1] : null;
 }

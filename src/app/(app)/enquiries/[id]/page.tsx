@@ -51,6 +51,9 @@ import { previewOfferSelection } from "@/lib/unattended/selection";
 import { selectArgusOfferAction } from "@/app/actions/unattended";
 import { ArgusWorkspaceHeader } from "@/components/argus-workspace-header";
 import { EnquiryWorkspaceOverview } from "@/components/enquiry-workspace-overview";
+import { priorWorkflowReadOnly, priorWorkflowDetail } from "@/lib/enquiries/historical-workflow-display";
+import { historicalTextForOwner } from "@/lib/procurement/historicalTextCorrespondence";
+import { readNativeWorkbookPresentation, type NativeWorkbookPresentation } from "@/lib/enquiries/native-workbook-presentation";
 import { enquiryOverviewAttention } from "@/lib/enquiries/overview-attention";
 import { enquiryRfqSendAttention, enquirySupplierRecoveryAttention, latestOverviewJob } from "@/lib/enquiries/overview-send-attention";
 import { enquiryNextStep, enquiryReviewPresentation, enquiryTab, enquiryTabHref } from "@/lib/enquiries/workspace";
@@ -191,6 +194,9 @@ export default async function EnquiryDetailPage({
 
 
   if (!storedEnquiry) notFound();
+  const repairLinkEligible=user.role==="OWNER"&&storedEnquiry.channel==="EMAIL"&&!storedEnquiry.archivedAt&&!storedEnquiry.isDemo&&storedEnquiry.status==="NEEDS_REVIEW"&&storedEnquiry.attachments.length===1&&storedEnquiry.attachments[0].mimeType==="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"&&storedEnquiry.items.length>0;
+  const ownershipRows=await db.appSetting.findMany({where:{organizationId:user.organizationId,key:{in:["procurement.case.v2:"+id,"procurement.agent.run.v1:"+id,"procurement.case.triage.v1:"+id]}},select:{key:true}});
+  const repairAlreadyNative=ownershipRows.length>0;
   const exactReplayCompleted = flags.extraction === "exact-completed" && user.role === "OWNER" &&
     await db.auditLog.count({ where: { entityType: "Enquiry", entityId: storedEnquiry.id, action: EXACT_BODY_REPLAY_ACTION } }) > 0;
   const exactReplayPreview = productsTab && user.role === "OWNER"
@@ -216,7 +222,10 @@ export default async function EnquiryDetailPage({
     ...(!productsTab && !activityTab ? { take: 1 } : {}),
   });
   const originalMessage = messages.find(({ direction }) => direction === "INBOUND");
-  const sourceMeta = parseJson<{attachmentFetchIncomplete?: boolean; bodyTruncated?: boolean}>(originalMessage?.rawMeta ?? "{}", {});
+  const sourceMeta = parseJson<{attachmentFetchIncomplete?: boolean; bodyTruncated?: boolean; nativePendingCutoverV1?:boolean}>(originalMessage?.rawMeta ?? "{}", {});
+  const historicalWorkflow=priorWorkflowReadOnly({enquiryId:id,publicRef:enquiry.publicRef,ownershipKeys:ownershipRows.map(r=>r.key),pendingCutover:sourceMeta.nativePendingCutoverV1});
+  const priorCorrespondence=user.role==="OWNER"?await historicalTextForOwner(user.organizationId,user.id,id):[];
+  const priorSupplierFiles=user.role==="OWNER"?await (await import("@/lib/procurement/unlinkedSupplierReceipt")).historicalSupplierAttachmentsForOwner(user.organizationId,user.id,id):[];
   // A separately detected source transport fault always wins over a product-only marker.
   const passiveProducts = hasPassiveProductRouting(enquiry) && originalMessage?.channel === "EMAIL"
     && !sourceMeta.attachmentFetchIncomplete && !sourceMeta.bodyTruncated && (originalMessage.body?.length ?? 0) < 20_000;
@@ -391,6 +400,12 @@ export default async function EnquiryDetailPage({
   const progress = activityTab ? await recentProgressForEnquiry(user.organizationId, enquiry.id, 6) : [];
 
   const ownerOverview = overviewTab && user.role === "OWNER";
+  const workbookPresentation = overviewTab || productsTab ? await readNativeWorkbookPresentation(user.organizationId,enquiry.id,enquiry.items,enquiry.requiresReview) : new Map<string,NativeWorkbookPresentation>();
+  const routineUnitRows = new Set(enquiry.items.filter(item=>workbookPresentation.get(item.id)?.sourceUnitOnly).map(item=>item.id));
+  const routineUnitExample = enquiry.items.find(item=>routineUnitRows.has(item.id));
+  const routineUnitDetail = routineUnitExample ? workbookPresentation.get(routineUnitExample.id)?.unitDetail : null;
+  const workbookCaseState = [...workbookPresentation.values()].find(v=>v.caseDetail);
+  const workbookCaseDetail = workbookCaseState?.caseDetail;
   const procurementProgress=ownerOverview?await readProcurementProgress(user.organizationId,enquiry.id):null;
   const [discoveryRows, latestPlan, latestQuote, evidence, supplierSends, latestJob, supplierRecovery, optionsUsage] = await Promise.all([
     overviewTab || suppliersTab ? db.sourcingDiscoveryLine.findMany({ where: { organizationId: user.organizationId, enquiryId: enquiry.id, enquiryItemId: { in: enquiry.items.map((item) => item.id) } }, select: { enquiryItemId: true, status: true, updatedAt: true, resultJson: true } }) : [],
@@ -451,7 +466,7 @@ export default async function EnquiryDetailPage({
       return {
         id: item.id,
         lineNo: item.lineNo,
-        needsProductReview: !passiveProducts && !readiness.canRequest,
+        needsProductReview: !passiveProducts && !readiness.canRequest && !routineUnitRows.has(item.id),
         productReviewReasons: readiness.reasons,
         covered: Boolean(item.approvedOfferId) || inventoryCoverage(item).covered,
       };
@@ -499,7 +514,7 @@ export default async function EnquiryDetailPage({
       (originalMessage.body?.length ?? 0) >= 20_000
     ),
     lines: overviewTab ? enquiry.items.map((item) => ({
-      lineNo: item.lineNo, ...procurementReadiness(item),
+      lineNo: item.lineNo, ...procurementReadiness(item), ...(routineUnitRows.has(item.id)?{missingFields:[]}:{}),
     })) : [],
   });
   const defaultNextStep = enquiryNextStep({
@@ -510,7 +525,7 @@ export default async function EnquiryDetailPage({
     partialCard:localOffice?{title:firstOfficeTitle,detail:firstOfficeDetail}:(unknownImage||waLocal)?{title:attachmentTitle,detail:attachmentDetail}:partialCard?{title:cardTitle,detail:cardDetail}:null,
     attachmentIntegrity:attachmentIntegrity?{title:attachmentIntegrityTitle,detail:attachmentIntegrityDetail}:tablePending?{title:orderedTablePendingTitle,detail:orderedTablePendingDetail}:null,
     productCount: localOffice?.rows.length??localImageProducts?.rows.length??enquiry.items.length,
-    productBlockers: total - readyForRfq,
+    productBlockers: Math.max(0,total - readyForRfq - routineUnitRows.size),
     sourcingBlockers,
     hasProspectiveSuppliers: Boolean(attention?.reviewOnlyCount) || discovery.leads > 0,
     searchPending: discovery.waiting > 0,
@@ -520,7 +535,7 @@ export default async function EnquiryDetailPage({
     allCovered,
   });
 
-  const nextStep = buyerClarification && total > 0 && !latestQuote && !supplierApprovals.length && !quotationApprovals.length &&
+  const nextStep = historicalWorkflow ? {title:"Prior workflow — read only",detail:priorWorkflowDetail,tab:"activity" as const,action:"View recorded activity"} : buyerClarification && total > 0 && !latestQuote && !supplierApprovals.length && !quotationApprovals.length &&
     enquiry.items.every(item => buyerQuestionRows.has(item.id) || procurementReadiness(item).canRequest) ? {
       title: buyerClarification.addressable ? "Buyer clarification draft ready" : "Waiting for a verified buyer",
       detail: buyerClarification.addressable
@@ -528,6 +543,11 @@ export default async function EnquiryDetailPage({
         : "There are questions for the buyer, but Argus has not verified a recipient or prepared an addressed email.",
       tab: "products" as const,
       action: "View buyer questions",
+    } : routineUnitRows.size && routineUnitDetail && total-readyForRfq===routineUnitRows.size && !requestReview && !passiveProducts && !passiveImage && !attachmentIntegrity && !tablePending && !enquiry.approvals.length && !latestQuote && !sourcingBlockers && !attention?.jobFailed && !attention?.supplierMessageCount && !["CLOSED","REJECTED","IGNORED"].includes(enquiry.status) ? {
+      title: workbookCaseState?.paused ? "Automation paused" : workbookCaseState?.caseHeld || procurementProgress?.reason ? "Processing held for review" : "Supplier clarification before pricing",
+      detail: [routineUnitDetail,workbookCaseDetail,procurementProgress?.reason].filter(Boolean).join(" "),
+      tab:"products" as const,
+      action:"View original workbook details",
     } : defaultNextStep;
 
   function approvalList() {
@@ -558,8 +578,8 @@ export default async function EnquiryDetailPage({
         customerName={enquiry.customerName || enquiry.customerPhone || "Customer enquiry"}
         location={enquiry.deliveryLocation ?? null}
         deliveryLabel={deliveryLabelFor(workspaceDeliveryDate)}
-        statusLabel={localOffice?firstOfficeTitle:(unknownImage||waLocal)?attachmentTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
-        statusTone={(passiveProducts || passiveImage || tablePending) ? "neutral" : statusTone(enquiry.status)}
+        statusLabel={historicalWorkflow?"Prior workflow — read only":localOffice?firstOfficeTitle:(unknownImage||waLocal)?attachmentTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
+        statusTone={(historicalWorkflow || passiveProducts || passiveImage || tablePending) ? "neutral" : statusTone(enquiry.status)}
         receivedLabel={formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
         enquiryId={enquiry.id}
         activeTab={activeTab}
@@ -574,6 +594,12 @@ export default async function EnquiryDetailPage({
 
       ) : null}
 
+      {historicalWorkflow?<Notice tone="info" title="Prior workflow — read only">{priorWorkflowDetail} Recorded prior status: {enquiry.status.replaceAll("_"," ").toLowerCase()}.</Notice>:null}
+      {priorSupplierFiles.length>0?<section aria-label="Historical supplier reply originals" className="rounded-lg border p-3 text-sm"><p className="font-medium">Replies and files from earlier supplier RFQs</p><p>Original correspondence only. No prices, approvals or orders were created from these replies.</p>{priorSupplierFiles.map(s=><details key={s.id}><summary>{s.subject??"Supplier reply"} · {formatDateTime(s.receivedAt,tz)}</summary><pre className="whitespace-pre-wrap">{s.body}</pre>{s.attachments.map(a=><div key={a.id}><a href={"/api/files/"+encodeURIComponent(a.id)}>{a.filename}</a></div>)}</details>)}</section>:null}
+      {priorCorrespondence.length>0?<section aria-label="Historical quotation correspondence" className="rounded-lg border p-3 text-sm"><p className="font-medium">Replies to previously issued quotations</p><p>Original correspondence only. No price, acceptance, order or email was created from these replies.</p>{priorCorrespondence.map(r=><details key={r.id}><summary>{r.side==="BUYER"?"Buyer":"Supplier"} reply: {r.subject??"(no subject)"} · {formatDateTime(r.receivedAt,tz)}</summary><pre className="whitespace-pre-wrap break-words font-sans">{r.body}</pre></details>)}</section>:null}
+      {repairLinkEligible&&!repairAlreadyNative?(
+        <div className="text-xs text-soft"><Link prefetch={false} href={"/enquiries/"+encodeURIComponent(id)+"/repair-workbook"} className="font-medium underline">Verify a previously held original workbook</Link> (one-time source repair, if eligible; does not send)</div>
+      ):null}
       {flags.saved ? <Notice tone="ok">Saved.</Notice> : null}
 
       {flags.queued ? <Notice tone="info">Supplier search queued. Results will appear here shortly.</Notice> : null}
@@ -614,16 +640,18 @@ export default async function EnquiryDetailPage({
       {flags.bulk || flags.profile ? <Notice tone="ok">Product changes applied.</Notice> : null}
       {overviewTab ? (
         <section aria-labelledby="overview-title" className="space-y-3">
-          {procurementProgress?<section aria-label="Automated procurement status" className="rounded-lg border p-3 text-sm"><p className="font-medium">{procurementProgress.stage}</p><p>{procurementProgress.next}{procurementProgress.due?<span> Scheduled: <time dateTime={procurementProgress.due}>{new Date(procurementProgress.due).toUTCString()}</time>.</span>:null}</p><details className="mt-1"><summary>View line coverage and RFQ receipts</summary><p>{procurementProgress.activeLines} stored line(s); {procurementProgress.pendingSourceLines} source row(s) outstanding; {procurementProgress.uncheckedRows} awaiting inventory; {procurementProgress.unconfirmedStock} with unconfirmed stock.</p><p>{procurementProgress.sent} RFQ dispatch receipt(s). A dispatch receipt does not establish an offer or inbox delivery.</p>{procurementProgress.receiptIds.map(r=><div key={r} className="break-all font-mono text-xs">{r.startsWith("rec-")?"Recording: ":"Provider: "}{r}</div>)}</details></section>:null}
+          {procurementProgress?<section aria-label="Automated procurement status" className="rounded-lg border p-3 text-sm"><p className="font-medium">{historicalWorkflow?"Recorded prior-workflow progress":procurementProgress.stage}</p><p>{historicalWorkflow?"Stored checkpoint; this page does not start further processing.":procurementProgress.next}{!historicalWorkflow&&procurementProgress.due?<span> Scheduled: <time dateTime={procurementProgress.due}>{new Date(procurementProgress.due).toUTCString()}</time>.</span>:null}</p><details className="mt-1"><summary>View line coverage and RFQ receipts</summary><p>{procurementProgress.activeLines} stored line(s); {procurementProgress.pendingSourceLines} source row(s) outstanding; {procurementProgress.uncheckedRows} awaiting inventory; {procurementProgress.unconfirmedStock} with unconfirmed stock.</p><p>{procurementProgress.sent} RFQ dispatch receipt(s). A dispatch receipt does not establish an offer or inbox delivery.</p>{procurementProgress.receiptIds.map(r=><div key={r} className="break-all font-mono text-xs">{r.startsWith("rec-")?"Recording: ":"Provider: "}{r}</div>)}</details></section>:null}
           <EnquiryWorkspaceOverview
             enquiryId={enquiry.id}
             nextStep={nextStep}
             products={localOffice?.rows.length??localImageProducts?.rows.length??total}
             ready={readyForRfq}
             quoteValue={latestQuote ? formatMoney(latestQuote.total, latestQuote.currency) : null}
-            blockers={{ products: passiveProducts ? 0 : total - readyForRfq, sourcing: sourcingBlockers, approvals: enquiry.approvals.length }}
+            blockers={{ products: passiveProducts ? 0 : Math.max(0,total - readyForRfq - routineUnitRows.size), sourcing: sourcingBlockers, approvals: enquiry.approvals.length }}
             attention={attention}
           />
+          {routineUnitRows.size > 0 && routineUnitDetail ? <Notice tone="info" title={routineUnitRows.size+" source-verified lines with unstated order units"}>{routineUnitDetail}</Notice> : null}
+          {workbookCaseDetail && !["Automation paused","Processing held for review"].includes(nextStep.title) ? <Notice tone="warn" title={workbookCaseState?.paused?"Automation paused":"Processing held for review"}>{workbookCaseDetail}</Notice> : null}
           {requestReview?.kind === "classification" ? (
             <Notice tone="warn" title="Quotation classification">
               <div className="mt-2 flex flex-wrap gap-2">
@@ -644,6 +672,7 @@ export default async function EnquiryDetailPage({
 
       {productsTab ? (
         <section id="products" aria-labelledby="products-title" className="min-w-0 space-y-4">
+        {workbookCaseDetail ? <Notice tone="warn" title={workbookCaseState?.paused?"Automation paused":"Processing held for review"}>{workbookCaseDetail}</Notice> : null}
         {attachmentIntegrity || passiveImage || tablePending ? <div className="space-y-1 rounded-control border border-line p-4">
           <h2 id="products-title" className="text-sm font-semibold text-ink">{localOffice?firstOfficeTitle:(unknownImage||waLocal)?attachmentTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:passiveImageReason}</h2>
           <p className="text-sm text-soft">{localOffice?firstOfficeDetail:(unknownImage||waLocal)?attachmentDetail:attachmentIntegrity?attachmentIntegrityDetail:tablePending?orderedTablePendingDetail:partialCard?cardDetail:passiveImageDetail}</p>
@@ -987,7 +1016,8 @@ export default async function EnquiryDetailPage({
 
               const lineReadiness = procurementReadiness(item);
               const supplierSearch = supplierSearchEligibility(item);
-              const missing = lineReadiness.missingFields;
+              const workbookView=workbookPresentation.get(item.id);
+              const missing = workbookView?.unitUnstated?lineReadiness.missingFields.filter(field=>field.toLowerCase()!=="unit"):lineReadiness.missingFields;
               const proof = parseJson<Partial<PacketItem>>(item.extractedJson, {});
               const row = proof.procurementEvidence;
 
@@ -1134,7 +1164,7 @@ export default async function EnquiryDetailPage({
 
                                   ? "corrected — confirm before sourcing"
 
-                                  : "extracted — confirm before sourcing"}
+                                  : workbookView?.specificationFromWorkbook ? "read from the verified original workbook" : "extracted — confirm before sourcing"}
 
                             {item.specConfirmedAt ? ` · ${formatDate(item.specConfirmedAt, tz)}` : ""}
 
@@ -1188,9 +1218,9 @@ export default async function EnquiryDetailPage({
 
                     <div className="flex flex-wrap items-center gap-1.5">
 
-                      <Badge tone={statusTone(supplierSearch.status)}>
+                      <Badge tone={statusTone(supplierSearch.displayStatus)}>
 
-                        {label(INVENTORY_STATUS_LABELS, supplierSearch.status)}
+                        {label(INVENTORY_STATUS_LABELS, supplierSearch.displayStatus)}
 
                       </Badge>
                     </div>
@@ -1213,7 +1243,7 @@ export default async function EnquiryDetailPage({
 
                       <p className="text-[11px] text-muted">From your stock</p>
 
-                      <p className="text-sm font-medium tabular text-ink">{formatQty(supplierSearch.fromStock, item.unit)}</p>
+                      <p className="text-sm font-medium tabular text-ink">{supplierSearch.stockKnown ? formatQty(supplierSearch.fromStock, item.unit) : "Unknown"}</p>
 
                       {item.stockIsStale ? (
 
@@ -1227,7 +1257,7 @@ export default async function EnquiryDetailPage({
 
                       <p className="text-[11px] text-muted">To buy from a supplier</p>
 
-                      <p className="text-sm font-medium tabular text-ink">{formatQty(supplierSearch.toSource, item.unit)}</p>
+                      <p className="text-sm font-medium tabular text-ink">{supplierSearch.stockKnown ? formatQty(supplierSearch.toSource, item.unit) : "Not confirmed"}</p>
 
                     </div>
 
@@ -1241,6 +1271,7 @@ export default async function EnquiryDetailPage({
                       <ul className="mt-1">{lineReadiness.reasons.map((reason) => <li key={reason}>{reason.replaceAll("_", " ").replace(":", " · ")}</li>)}</ul>
                     </div>
                   ) : null}
+                  {workbookView?.unitUnstated ? <div className="border-t border-line px-4 py-3 text-xs text-soft"><p className="font-medium text-ink">Order unit not stated in original workbook</p><p className="mt-1">{workbookView.unitDetail}</p></div> : null}
                   {missing.length > 0 ? (
 
                     <div className="border-t border-warn/20 bg-warn/5 px-4 py-3">

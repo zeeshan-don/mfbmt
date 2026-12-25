@@ -7,6 +7,7 @@ import { compareValvePressureEvidence, valvePressureNeedsConfirmation } from "..
 import { hasOfficialOutreachContact, normalizeOutreachEmail, supplierOutreachAddress, verifiedPageKey } from "./outreachShortlist";
 import { exactOfficialObservation, isCurrentWebEvidenceTime, officialObservationEvidenceId } from "./officialEvidenceFreshness";
 import { missingPublicCapability } from "./publicCapability";
+import { explicitFastenerSellerEvidence } from "./optionSourcingBasis";
 import { extractListingSize, extractSpecsFromText } from "../sourcing/extract";
 import { sizeToMm } from "../catalog/normalize";
 import { isValveDescription } from "../catalog/valveIntake";
@@ -462,6 +463,11 @@ async function discoverForLine(input: {
       });
       return;
     }
+    const strictFastener = source === "SEARCH" || source === "SEARCH_CACHE" ? explicitFastenerSellerEvidence(item.description,capabilityText) : null;
+    if (strictFastener===false) {
+      evidenceOut.push({supplierId:supplier.id,supplierName:supplier.name,source,qualified:false,reason:"Catalogue lead; exact attributed fastener dimensions, thread and component wording need confirmation before outreach.",evidenceJson:{detail:args.detail,sourceUrl:args.sourceUrl??null,reviewLead:true}});
+      return;
+    }
     if (source === "SEARCH" || source === "SEARCH_CACHE") {
       const purpose = supplierSourcePurpose(args.sourceUrl, capabilityText);
       if (purpose !== "OTHER") {
@@ -486,7 +492,7 @@ async function discoverForLine(input: {
       return;
     }
     const relevance = descriptionMatches(item.description, capabilityText);
-    if (relevance < 0.55) {
+    if (relevance < 0.55 && strictFastener!==true) {
       evidenceOut.push({
         supplierId: supplier.id,
         supplierName: supplier.name,
@@ -808,6 +814,11 @@ async function discoverForLine(input: {
               offeredSpec.size = observed.size ?? null;
               offeredSpec.standard = observed.standard ?? null;
             }
+            const strictFastener = explicitFastenerSellerEvidence(item.description,capability);
+            if (strictFastener===false) {
+              evidenceOut.push({supplierId:null,supplierName:displayName,source:"SEARCH",qualified:false,reason:"Catalogue lead; exact attributed fastener dimensions, thread and component wording need confirmation before outreach.",evidenceJson:{detail:"Public fastener catalogue did not prove the requested literal scope",sourceUrl,reviewLead:true}});
+              continue;
+            }
             const purpose = supplierSourcePurpose(sourceUrl, capability);
             if (purpose !== "OTHER") {
               evidenceOut.push({
@@ -822,7 +833,7 @@ async function discoverForLine(input: {
             const gradeText = normalizedText(normalizeIndustrialSearchEvidence(item.grade ?? ""));
             const capabilityText = normalizedText(normalizeIndustrialSearchEvidence(capability));
             const namedCompound = /\b(?:sockolet|weldolet|threadolet|reducing tee|equal tee)\b/i.test(normalizeIndustrialSearchEvidence(item.description));
-            const credibleLead = supplierCatalogueSupportsReview(item, capability) || descriptionMatches(item.description, capability) >= 0.55 ||
+            const credibleLead = strictFastener===true || supplierCatalogueSupportsReview(item, capability) || descriptionMatches(item.description, capability) >= 0.55 ||
               (namedCompound && familyMatch === "MATCH" && Boolean(gradeText) && (" " + capabilityText + " ").includes(" " + gradeText + " "));
             const contactRecord = (evidence.publicContacts ?? evidence.contacts) as Record<string, unknown> | undefined;
             const contacts = normalizePublicContacts(contactRecord ?? null);

@@ -1,9 +1,10 @@
+import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { db } from "../src/lib/db";
 import { runWithTenant } from "../src/lib/tenant";
 import { extractEnquiry } from "../src/lib/ai/extract";
-import { ingestInboundMessage, processInboundMessage } from "../src/lib/workflow/enquiry";
+import { ingestInboundMessage } from "../src/lib/workflow/enquiry";
 import { claimJob, completeJob, enqueueJob } from "../src/lib/workflow/jobs";
 import { processJob, runNextJob } from "../src/lib/workflow/process";
 import { beginEmailExtraction } from "../src/lib/workflow/emailExtractionStatus";
@@ -25,7 +26,8 @@ async function accept(body: string) {
   const { messageId } = await ingestInboundMessage({
     channel: "EMAIL", externalMessageId: randomUUID(), from, subject: "Request for quotation", body,
   });
-  const { enquiryId } = await processInboundMessage(messageId);
+  // The worker-status tests start at an existing pre-cutover legacy extraction job.
+  const enquiryId=await seedPreCutoverClassifiedEnquiryForRegression(scope.organizationId,messageId,"previously-classified");
   expect(enquiryId).toBeTruthy();
   const job = await db.backgroundJob.findFirstOrThrow({
     where: { idempotencyKey: "extract:" + enquiryId },

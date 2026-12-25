@@ -1,7 +1,8 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
+import {authorizedNativeWhatsAppFixture,recordingNativeWaPlanner} from "./fixtures/nativeWaRecording";
 import { GET, POST } from "../src/app/api/webhooks/whatsapp/route";
 import { env } from "../src/lib/env";
 import { db, rawDb } from "../src/lib/db";
@@ -30,7 +31,8 @@ it.runIf(process.env.ARGUS_QA_WHATSAPP==="1")("runs a WhatsApp enquiry through t
  const secret="independent-whatsapp-fixture-"+randomUUID(), verification="local-challenge-"+randomUUID();
  Object.assign(env,{META_APP_SECRET:secret,WHATSAPP_VERIFY_TOKEN:verification,AI_FOR_UNKNOWN_SENDERS:"false"});
  const egress:string[]=[];
- const fetchMock=vi.spyOn(globalThis,"fetch").mockImplementation(async req=>{egress.push(new URL(typeof req==="string"?req:req instanceof URL?req.href:req.url).hostname);throw Error("No provider call is authorized in this fixture");});
+ const rowsFor=(rows:(string|number)[][])=>rows.map(([description,n],i)=>({sourceLine:i+4,description:String(description),quantityText:String(n),unitText:"NOS"}));
+ const planner=recordingNativeWaPlanner(new Map([[knownBody,{body:knownBody,disposition:"DEMAND",rows:rowsFor(knownRows)}],[otherBody,{body:otherBody,disposition:"DEMAND",rows:rowsFor(otherRows)}],[ackBody,{body:ackBody,disposition:"NON_DEMAND"}]]));
  resetRecordedTransportMessages();
  const providerDate=Math.floor(Date.now()/1000), t=new Date(providerDate*1000);
  const scope=(organizationId:string)=>({organizationId,source:"test" as const});
@@ -46,24 +48,26 @@ it.runIf(process.env.ARGUS_QA_WHATSAPP==="1")("runs a WhatsApp enquiry through t
    const tenant=await rawDb.organization.create({data:{name:"Fixture WhatsApp "+suffix,slug:"whatsapp-"+suffix+"-"+randomUUID(),country:"AE",inventoryMode:"STOCK_FIRST"}});
    const contact=await runWithTenant(scope(tenant.id),async()=>{
      await saveIntegration({key:"WHATSAPP",status:"CONNECTED",config:appCfg,secrets:{PHONE_NUMBER_ID:account,WABA_ID:"100000000009991"}});
-     await db.sourcingPolicy.create({data:{organizationId:tenant.id,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false,pausedAt:t,sourcingMode:"LEGACY_ENQUIRY"}});
+     await authorizedNativeWhatsAppFixture(tenant.id,account);
      return isKnown?db.contact.create({data:{phone:"+"+phone,kind:"CUSTOMER",name:"Established Account A Buyer"}}):null;
    });
    return {tenant,contact};
  }
  async function snapshot(org:string){
    return runWithTenant(scope(org),async()=>{
-     const messages=await db.message.findMany({where:{channel:"WHATSAPP"},orderBy:{externalMessageId:"asc"},include:{enquiry:{select:{id:true,rawText:true,extractedJson:true,contactId:true,requiresReview:true,reviewReason:true,status:true,items:{where:{retiredAt:null},orderBy:{lineNo:"asc"},select:{description:true,quantity:true,unit:true,inventoryCheckedAt:true}}}}}});
+     const messages=await db.message.findMany({where:{channel:"WHATSAPP"},orderBy:{externalMessageId:"asc"},include:{enquiry:{select:{id:true,rawText:true,extractedJson:true,contactId:true,requiresReview:true,reviewReason:true,status:true,items:{where:{retiredAt:null},orderBy:{lineNo:"asc"},select:{description:true,quantity:true,unit:true,inventoryCheckedAt:true,extractedJson:true}}}}}});
      const contacts=await db.contact.findMany({select:{id:true,phone:true,kind:true}});
      const jobs=await db.backgroundJob.findMany({select:{type:true,status:true}});
-     return {messages,contacts,jobs,eventCount:await db.webhookEvent.count({where:{provider:"WHATSAPP"}}),enquiryCount:await db.enquiry.count(),
+     const billable=await db.billableEnquiryUsage.count();
+     return {messages,contacts,jobs,billable,eventCount:await db.webhookEvent.count({where:{provider:"WHATSAPP"}}),enquiryCount:await db.enquiry.count(),
        ownerQueue:(await getOwnerWorkQueue({limit:70})).items.map(a=>a.kind),notifications:await db.notification.count(),
        outbox:await db.outboundMessage.count(),drafts:await db.customerPriceReply.count(),supplierMessages:await db.sourcingMessage.count()};
    });
  }
- async function work(org:string){
+ async function work(org:string,count:number){
    const results=[];
-   for(const type of ["INGEST_MESSAGE","INGEST_MESSAGE","EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH","SOURCING_ENQUIRY"] as const)results.push({type,result:await runNextJob("qa-whatsapp-worker",{organizationId:org,types:[type]})});
+   for(let i=0;i<count;i++)results.push(await runNextJob("qa-whatsapp-worker",{organizationId:org,types:["INGEST_MESSAGE"]}));
+   await planner.run(org,count);
    return results;
  }
  try{
@@ -79,35 +83,47 @@ it.runIf(process.env.ARGUS_QA_WHATSAPP==="1")("runs a WhatsApp enquiry through t
    expect(await receive(rawB)).toMatchObject({received:true,processed:[{id:fixtures.unknown,outcome:"accepted",organizationId:B.tenant.id}]});
    expect(await receive(ack)).toMatchObject({received:true,processed:[{id:fixtures.ack,outcome:"accepted",organizationId:A.tenant.id}]});
    expect(await receive(rawA)).toMatchObject({processed:[{id:fixtures.known,outcome:"duplicate"}]});
-   const worked={known:await work(A.tenant.id),unknown:await work(B.tenant.id)};
+   const worked={known:await work(A.tenant.id,2),unknown:await work(B.tenant.id,1)};
    const aa=await snapshot(A.tenant.id),bb=await snapshot(B.tenant.id);
    expect(await receive(rawA)).toMatchObject({processed:[{id:fixtures.known,outcome:"duplicate"}]});
    expect(await receive(rawB)).toMatchObject({processed:[{id:fixtures.unknown,outcome:"duplicate"}]});
    const replayA=await snapshot(A.tenant.id),replayB=await snapshot(B.tenant.id);
    const known=aa.messages.find(m=>m.externalMessageId===fixtures.known),unknown=bb.messages.find(m=>m.externalMessageId===fixtures.unknown),nonDemand=aa.messages.find(m=>m.externalMessageId===fixtures.ack);
    const receipt={pin:process.env.ARGUS_INTEGRATION_SHA,source:"Generated buyer RFQs and a non-demand confirmation via app's WhatsApp route, normal PostgreSQL worker, simulated Meta case",fixtureDigests:[digest(knownBody),digest(otherBody),digest(ackBody)],worked,
-      known:aa,unknown:bb,recorded:getRecordedTransportMessages().length,egress,
+      known:aa,unknown:bb,recorded:getRecordedTransportMessages().length,egress,modelFixtureTrace:planner.trace,
       replayStable:[[aa,replayA],[bb,replayB]].every(([a,b])=>JSON.stringify(a)===JSON.stringify(b))};
    writeFileSync(join(r,"whatsapp-native-worker.json"),JSON.stringify(receipt,null,2));
    expect(known).toMatchObject({body:knownBody,toPhoneNumberId:accountA,receivedAt:t,classification:"RFQ",enquiry:{rawText:knownBody,contactId:A.contact!.id}});
    expect(unknown).toMatchObject({body:otherBody,toPhoneNumberId:accountB,receivedAt:t,classification:"RFQ",enquiry:{rawText:otherBody,contactId:bb.contacts[0]?.id??null}});
-   expect(nonDemand).toMatchObject({body:ackBody,receivedAt:t,enquiryId:null});expect(nonDemand!.classification).not.toBe("RFQ");
+   expect(nonDemand).toMatchObject({body:ackBody,receivedAt:t,classification:"BUSINESS_OTHER",enquiry:{status:"IGNORED",requiresReview:false,items:[]}});
    expect(aa.messages.map(m=>m.externalMessageId)).toEqual([fixtures.known,fixtures.ack]);expect(bb.messages.map(m=>m.externalMessageId)).toEqual([fixtures.unknown]);
    expect(aa.contacts).toEqual([{id:A.contact!.id,phone:"+"+phone,kind:"CUSTOMER"}]);expect(bb.contacts.map(c=>c.kind)).toEqual(["UNKNOWN"]);expect(bb.contacts[0]?.id).not.toBe(A.contact!.id);
    for(const [m,rows] of [[known,knownRows],[unknown,otherRows]] as const){
      expect(m?.enquiry?.items.map(i=>[i.description,i.quantity])).toEqual(rows);
      expect(m?.enquiry?.items.every(i=>/^(nos|pcs)$/i.test(i.unit??""))).toBe(true);
    }
-   expect([aa.eventCount,bb.eventCount,aa.enquiryCount,bb.enquiryCount]).toEqual([2,1,1,1]);expect(receipt.replayStable).toBe(true);
+   expect([aa.eventCount,bb.eventCount,aa.enquiryCount,bb.enquiryCount,aa.billable,bb.billable]).toEqual([2,1,2,1,1,1]);expect(receipt.replayStable).toBe(true);
    expect([aa.ownerQueue,bb.ownerQueue,aa.notifications,bb.notifications]).toEqual([[],[],0,0]);
-   expect([known?.processingStatus,unknown?.processingStatus]).toEqual(["PROCESSED","PROCESSED"]);
-   expect([known,unknown].map(m=>JSON.parse(m?.enquiry?.extractedJson??"{}").argusProductRouting?.firstContact)).toEqual([false,true]);
-   for(const m of [known,unknown]) { const proof=JSON.parse(m?.enquiry?.extractedJson??"{}").argusWhatsAppTextProof;
-     expect(proof).toMatchObject({messageId:m!.id,sourceSha256:digest(m!.body!),rows:[expect.objectContaining({sourceLine:4,writtenUnit:"NOS"}),expect.objectContaining({sourceLine:5,writtenUnit:"NOS"})]});
+   for(const m of [known,unknown]){
+     expect(m?.enquiry?.requiresReview).toBe(false);
      expect(m?.enquiry?.items.every(i=>i.inventoryCheckedAt instanceof Date)).toBe(true);
+     expect(m?.enquiry?.items.map(i=>JSON.parse(i.extractedJson??"{}"))).toEqual([
+       expect.objectContaining({engine:"RESPONSES",sourceId:m!.id,sourceLine:4,unitText:"NOS"}),
+       expect.objectContaining({engine:"RESPONSES",sourceId:m!.id,sourceLine:5,unitText:"NOS"})]);
    }
-   expect([aa,bb].every(x=>x.jobs.every(j=>j.status==="COMPLETED"))).toBe(true);
+   expect([aa,bb].every(x=>x.jobs.filter(j=>["INGEST_MESSAGE","EXTRACT_ENQUIRY"].includes(j.type)).every(j=>j.status==="COMPLETED"))).toBe(true);
+   // The paused tenant retains its own pre-existing broad stop, not a hidden
+   // fallback. An otherwise authorized signed request may not call any model.
+   const C=await setup("paused","100000000000076",false);
+   await runWithTenant(scope(C.tenant.id),()=>db.sourcingPolicy.update({where:{organizationId:C.tenant.id},data:{pausedAt:t}}));
+   const before=planner.trace.length;
+   const paused=JSON.stringify(delivery("100000000000076","wamid.QA.Paused.24",knownBody));
+   expect(await receive(paused)).toMatchObject({processed:[{outcome:"accepted",organizationId:C.tenant.id}]});
+   await work(C.tenant.id,1);
+   const cc=await snapshot(C.tenant.id);
+   expect(planner.trace).toHaveLength(before);expect(cc.outbox).toBe(0);expect(cc.supplierMessages).toBe(0);expect(cc.billable).toBe(0);
+   expect(await runWithTenant(scope(C.tenant.id),async()=>db.enquiryItem.count())).toBe(0);
    expect([aa.outbox,bb.outbox,aa.drafts,bb.drafts,aa.supplierMessages,bb.supplierMessages,receipt.recorded,egress.length]).toEqual([0,0,0,0,0,0,0,0]);
- }finally{Object.assign(env,prior);fetchMock.mockRestore();resetRecordedTransportMessages();}
+ }finally{Object.assign(env,prior);planner.restore();resetRecordedTransportMessages();}
 },120000);
 

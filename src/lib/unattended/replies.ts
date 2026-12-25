@@ -1,27 +1,23 @@
 import { getMailboxConnection, isSplitMailboxMode } from "../email/mailboxes";
-import { unaccountedStandardCharge } from "./standardChargeEvidence";
-import { nativeOfferQuantityIssue } from "./native-offer-quantity";
-import { loadNativeProposalScope, provisionalOfferReason } from "./nativeProposalScope";
+import { loadNativeProposalScope } from "./nativeProposalScope";
 import { SUPPLIER_CLARIFICATION_TERMS, SUPPLIER_NEGOTIATION_TERMS } from "./commercialWording";
 import { db } from "../db";
+import {requireTenantId} from "../tenant";
+import {isActiveV2Case} from "../procurement/activeCaseOwnership";
+import {retainParkedProcurementMail} from "../procurement/retiredInbound";
+import {RETIRED_PROCUREMENT_REASON} from "../procurement/retiredWorkflow";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
-import { parseInboundBody } from "../email/inboundBody";
-import { matchProduct, type EquivalenceRule } from "../inventory/matching";
-import { parseFastenerSpecJson } from "../fasteners/spec";
-import { parseIndustrialSpecJson } from "../catalog/industrialSpec";
 import { sourcingNow } from "./clock";
-import { parseSupplierReply, type SupplierReplyRow } from "./extract";
 import { enqueueUnattendedMessage, dispatchPendingForEnquiry } from "./planning";
 import { outreachPermission, negotiationPermission, type SourcingPolicyRecord } from "./policy";
-import { recordOfferPriceHistory } from "./priceMemory";
 import { supervise } from "../supervisor";
-import { canonicalKeyForItem } from "../sourcing/consolidation";
 import { descriptionMatches } from "./discovery";
 import type { BatchForReply } from "./batchReplies";
 
 export type UnattendedReplyInput = {
   loadOriginalMime?:()=>Promise<Buffer|null>;
+  providerNativeReplyId?:string;nativeConnectionId?:string;providerAuthFailed?:boolean;attachmentFetchIncomplete?:boolean;
   provider: "GMAIL" | "MICROSOFT365" | "ZOHO_MAIL";
   externalMessageId: string;
   providerThreadId?: string | null;
@@ -56,7 +52,18 @@ export type UnattendedReplyResult = {
   declinedLines?: number;
   unresolvedLines?: number;
   ambiguous?: boolean;
+  sourceArchived?:boolean;
+  enqueueFailed?:boolean;
+  originalTransferRetry?:boolean;
+  unassignedOriginal?:boolean;
 };
+
+async function archiveInactiveReply(input:UnattendedReplyInput):Promise<UnattendedReplyResult>{
+ const {retainProvenUnlinkedSupplier:retain}=await import("../procurement/unlinkedSupplierReceipt");
+ const r=await retain(input)??await retain(input,false,true);
+ if(!r)return {handled:true,status:"NEEDS_REVIEW",enqueueFailed:true,originalTransferRetry:true,sourceArchived:true,reason:"A complete authenticated original is required; no case was assigned."};
+ return {...r,sourceArchived:true,enquiryId:r.relatedOriginalEnquiryId,reason:r.enqueueFailed?r.reason:RETIRED_PROCUREMENT_REASON};
+}
 
 const CORRELATION_PATTERN = /\[?ARGUS-RFQ:([a-f0-9]{16,64})\]?/gi;
 
@@ -231,87 +238,25 @@ async function findThreadBySender(input: UnattendedReplyInput, from: string): Pr
   return null;
 }
 
-function normalizeField(value: string | null | undefined): string {
-  return (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-}
-
-function buildRequestedSpec(item: {
-  description: string;
-  category: string | null;
-  brand: string | null;
-  size: string | null;
-  material: string | null;
-  grade: string | null;
-  pressureRating: string | null;
-  schedule: string | null;
-  standard: string | null;
-  fastenerSpecJson: string | null;
-  industrialSpecJson: string | null;
-}) {
-  return {
-    description: item.description,
-    category: item.category ?? undefined,
-    brand: item.brand ?? undefined,
-    size: item.size ?? undefined,
-    material: item.material ?? undefined,
-    grade: item.grade ?? undefined,
-    pressureRating: item.pressureRating ?? undefined,
-    schedule: item.schedule ?? undefined,
-    standard: item.standard ?? undefined,
-    fastenerSpec: parseFastenerSpecJson(item.fastenerSpecJson),
-    industrialSpec: parseIndustrialSpecJson(item.industrialSpecJson),
-  };
-}
-
-function evaluateRowMatch(
-  item: Parameters<typeof buildRequestedSpec>[0],
-  row: SupplierReplyRow,
-  equivalences: EquivalenceRule[],
-): { status: string; eligible: boolean; reason: string | null; statedFields: Record<string, string> } {
-  const requested = buildRequestedSpec(item);
-  const statedFields: Record<string, string> = {};
-  if (row.material) statedFields.material = row.material;
-  if (row.grade) statedFields.grade = row.grade;
-  if (row.size) statedFields.size = row.size;
-  if (row.standard) statedFields.standard = row.standard;
-  // A supplier quoting a line reference without restating a specification is
-  // treated as quoting the requested scope. Stated deviations are compared
-  // strictly and never overwritten with the requested value.
-  const candidate = {
-    description: row.description ?? item.description,
-    category: item.category ?? undefined,
-    brand: item.brand ?? undefined,
-    size: row.size ?? item.size ?? undefined,
-    material: row.material ?? item.material ?? undefined,
-    grade: row.grade ?? item.grade ?? undefined,
-    pressureRating: item.pressureRating ?? undefined,
-    schedule: item.schedule ?? undefined,
-    standard: row.standard ?? item.standard ?? undefined,
-    // Do not copy the requested structured spec onto the offer. The matcher
-    // derives the offered spec from the supplier-stated row fields so a
-    // stated deviation (for example SS304 for an SS316 line) is detected.
-  };
-  const match = matchProduct(requested, candidate, { equivalences });
-  const eligible = match.status === "EXACT" || match.status === "EQUIVALENT";
-  const reason = eligible
-    ? null
-    : match.mismatches.length > 0
-      ? match.mismatches.join("; ")
-      : `Specification match is ${match.status}${match.missing.length > 0 ? ` (missing ${match.missing.join(", ")})` : ""}.`;
-  return { status: match.status, eligible, reason, statedFields };
-}
-
-function parseValidity(value: string | null | undefined): Date | null {
-  if (!value) return null;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date;
-}
-
 export async function ingestUnattendedSupplierReply(
   input: UnattendedReplyInput,
 ): Promise<UnattendedReplyResult | null> {
   const policyRow = await db.sourcingPolicy.findFirst();
-  if (!policyRow) return null;
+  if (!policyRow) {
+    // Losing company configuration after a real RFQ went out must not route
+    // its reply into the previous quote extractor. A read-only receipt and
+    // a failed sync keep it recoverable; missing settings grant no model work.
+    if(!input.nativeConnectionId||!input.providerNativeReplyId||!input.inReplyTo||input.mailboxRole!=="PROCUREMENT"||!input.providerThreadId)return null;
+    const org=await requireTenantId(),from=input.from.trim().toLowerCase();
+    const box=await db.mailboxConnection.findFirst({where:{organizationId:org,id:input.nativeConnectionId,role:"PROCUREMENT",provider:input.provider,status:"CONNECTED",address:{equals:input.mailboxAddress??"",mode:"insensitive"}}});
+    const r=await db.sourcingMessage.findMany({where:{organizationId:org,kind:{in:["RFQ_INITIAL","RFQ_AMENDMENT"]},status:"SENT",outboundMessageId:{not:null},providerMessageId:input.inReplyTo,providerThreadId:input.providerThreadId,recipient:{equals:from,mode:"insensitive"}},select:{threadId:true,enquiryId:true,operationKey:true,outboundMessageId:true,sentAt:true},take:2});
+    if(!box||!(await(await import("../onboarding/readiness")).readMailboxSetupState(box)).connected||r.length!==1||!r[0].enquiryId||!r[0].threadId||!r[0].outboundMessageId||!r[0].sentAt||!input.providerReceivedAt||input.providerReceivedAt.getTime()!==input.receivedAt?.getTime()||input.providerReceivedAt<=r[0].sentAt||input.providerReceivedAt>new Date()||input.providerAuthFailed)return null;
+    const verified=await db.outboundMessage.findFirst({where:{organizationId:org,id:r[0].outboundMessageId,operationKey:r[0].operationKey,kind:"SUPPLIER_RFQ",status:"SENT",sentAt:r[0].sentAt,recipient:{equals:from,mode:"insensitive"},providerMessageId:input.inReplyTo,providerThreadId:input.providerThreadId},select:{id:true}});
+    if(!verified||!await isActiveV2Case(db,org,r[0].enquiryId))return null;
+    const reason="Native case reply retained for retry: the company sourcing policy is unavailable. No offer, order or outgoing mail was created.";
+    await retainParkedProcurementMail(input,r[0].enquiryId,reason);
+    throw new Error("NATIVE_REPLY_POLICY_UNAVAILABLE");
+  }
   const policy = loadPolicy(policyRow);
   const from = input.from.trim().toLowerCase();
   // Wrong-inbox replies may still match on strong thread evidence (correlation
@@ -395,16 +340,8 @@ export async function ingestUnattendedSupplierReply(
     };
   }
   if (batchMatch.batch) {
-    const { ingestBatchSupplierReply } = await import("./batchReplies");
-    return ingestBatchSupplierReply(
-      {
-        ...input,
-        from,
-        batch: batchMatch.batch,
-        method: batchMatch.method,
-      },
-      policy,
-    );
+    // A batch locator grants no case linkage. Preserve complete originals even for direct callers.
+    return archiveInactiveReply(input);
   }
   let found: { thread: Awaited<ReturnType<typeof db.supplierThread.findFirst>>; method: string; ambiguous?: boolean } | null =
     await findThreadForReply(input);
@@ -438,6 +375,11 @@ export async function ingestUnattendedSupplierReply(
     };
   }
   const thread = found.thread;
+  if(!await isActiveV2Case(db,await requireTenantId(),thread.enquiryId)){
+    // Do not attach historical correspondence to a guessed thread or sender.
+    // Reprove the actual sent parent and retain, or store the original unattached.
+    return archiveInactiveReply(input);
+  }
   // Sender verification: a correlation token alone is never proof of supplier
   // identity. The sender must be the thread's verified supplier contact.
   const senderCheck = await verifySupplierSender(thread.supplierId, thread.supplierEmail, from);
@@ -540,619 +482,9 @@ export async function ingestUnattendedSupplierReply(
   }
 
 
-  if(await (await import("../procurement/ownership")).isResponsesOwned(thread.enquiryId)){
-    return (await import("../procurement/responsesReply")).captureResponsesReply(thread,input,found.method);
-  }
-  const inbound = await parseInboundBody({ plain: input.body, html: input.bodyHtml });
-  const parsed = await parseSupplierReply({
-    body: input.body,
-    bodyHtml: input.bodyHtml ?? null,
-    attachments: input.attachments,
-    now,
-  });
-  const legacyQuote = await db.supplierQuote.findUnique({
-    where: { correlationToken: thread.correlationToken },
-    include: { items: true },
-  });
-
-  const inboundMessage =
-    existingInbound ??
-    (await db.sourcingMessage.create({
-      data: {
-        enquiryId: thread.enquiryId,
-        threadId: thread.id,
-        kind: "REPLY",
-        round: thread.round,
-        operationKey,
-        status: "RECEIVED",
-        recipient: from,
-        subject: input.subject ?? null,
-        body: inbound.text || input.body,
-        attachmentsJson: stringifyJson((input.attachments ?? []).map((file) => ({ filename: file.filename, size: file.buffer.length }))),
-        mailboxRole: input.mailboxRole ?? null,
-        senderAddress: input.mailboxAddress ?? null,
-        receivedAt,
-        decisionJson: stringifyJson({
-          correlationMethod: found.method,
-          senderVerified: true,
-          provider: input.provider,
-          externalMessageId: input.externalMessageId,
-          mailboxRole: input.mailboxRole ?? null,
-          mailboxAddress: input.mailboxAddress ?? null,
-          providerThreadId: input.providerThreadId ?? null,
-          internetMessageId: input.internetMessageId ?? null,
-          inReplyTo: input.inReplyTo ?? null,
-          parsedRows: parsed.rows.length,
-          declaredLineCount: parsed.declaredLineCount,
-          replaceAll: parsed.replaceAll,
-          currency: parsed.currency,
-          processingStatus: "PENDING",
-          simulatedClock: now.toISOString(),
-        }),
-      },
-    }));
-
-  const legacyReply =
-    (await db.supplierEmailReply.findFirst({
-      where: { organizationId: thread.organizationId, provider: input.provider, externalMessageId: input.externalMessageId },
-    })) ??
-    (await db.supplierEmailReply.create({
-      data: {
-        organizationId: thread.organizationId,
-        supplierQuoteId: legacyQuote?.id ?? null,
-        supplierId: thread.supplierId,
-        externalMessageId: input.externalMessageId,
-        provider: input.provider,
-        providerThreadId: input.providerThreadId ?? null,
-        internetMessageId: input.internetMessageId ?? null,
-        inReplyTo: input.inReplyTo ?? null,
-        referencesHeader: input.references ?? null,
-        fromAddress: from,
-        fromName: input.fromName ?? null,
-        subject: input.subject ?? null,
-        bodySummary: (inbound.text || input.body).slice(0, 1200),
-        bodyTablesJson: inbound.tables.length > 0 ? stringifyJson(inbound.tables) : null,
-        attachmentsJson: stringifyJson((input.attachments ?? []).map((file) => ({ filename: file.filename, size: file.buffer.length }))),
-        extractedJson: stringifyJson({
-          rows: parsed.rows,
-          currency: parsed.currency,
-          validityDate: parsed.validityDate,
-          leadTimeDays: parsed.leadTimeDays,
-          expressLeadTimeDays: parsed.expressLeadTimeDays,
-          expressSurcharge: parsed.expressSurcharge,
-          freightPerShipment: parsed.freightPerShipment,
-          replaceAll: parsed.replaceAll,
-          declaredLineCount: parsed.declaredLineCount,
-        }),
-        extractionStatus: "EXTRACTED",
-        matchingStatus: "MATCHED",
-        reviewStatus: "PENDING",
-        correlationJson: stringifyJson({
-          method: found.method,
-          senderVerified: true,
-          threadId: thread.id,
-          enquiryId: thread.enquiryId,
-          correlationToken: thread.correlationToken,
-        }),
-        mailboxRole: input.mailboxRole ?? null,
-        mailboxAddress: input.mailboxAddress ?? null,
-        receivedAt,
-        processedAt: now,
-      },
-    }));
-
-  const threadLines = await db.supplierThreadLine.findMany({
-    where: { threadId: thread.id, state: "ACTIVE" },
-    orderBy: { lineNo: "asc" },
-  });
-  const items = await db.enquiryItem.findMany({
-    where: { id: { in: threadLines.map((line) => line.enquiryItemId) } },
-  });
-  const itemById = new Map(items.map((item) => [item.id, item]));
-  const lineByNo = new Map(threadLines.map((line) => [line.lineNo, line]));
-  const equivalenceRows = await db.materialEquivalence.findMany({ where: { isActive: true } });
-  const equivalences: EquivalenceRule[] = equivalenceRows.map((rule) => ({
-    requestedMaterial: rule.requestedMaterial,
-    offeredMaterial: rule.offeredMaterial,
-    requestedGrade: rule.requestedGrade ?? "",
-    offeredGrade: rule.offeredGrade ?? "",
-  }));
-
-  // Group parsed rows by line number; duplicates with conflicting content are
-  // ambiguous and never silently overwrite one another.
-  const rowsByLine = new Map<number, SupplierReplyRow[]>();
-  const unassigned: SupplierReplyRow[] = [];
-  for (const row of parsed.rows) {
-    if (row.lineNo == null) {
-      unassigned.push(row);
-      continue;
-    }
-    const list = rowsByLine.get(row.lineNo) ?? [];
-    list.push(row);
-    rowsByLine.set(row.lineNo, list);
-  }
-  if (threadLines.length === 1 && unassigned.length === 1 && rowsByLine.size === 0) {
-    rowsByLine.set(threadLines[0].lineNo, [unassigned.pop()!]);
-  }
-  const ignoredRows: Array<{ lineNo: number | null; reason: string }> = [];
-  for (const row of unassigned) {
-    ignoredRows.push({ lineNo: row.lineNo, reason: "Row has no line number in a multi-line RFQ." });
-  }
-  for (const lineNo of rowsByLine.keys()) {
-    if (!lineByNo.has(lineNo)) {
-      ignoredRows.push({ lineNo, reason: "Line number is not part of this supplier's active RFQ." });
-    }
-  }
-
-  const ambiguousReasons: string[] = [];
-  if (parsed.declaredLineCount != null) {
-    const distinct = [...rowsByLine.keys()].filter((lineNo) => lineByNo.has(lineNo)).length;
-    if (parsed.declaredLineCount !== distinct) {
-      ambiguousReasons.push(
-        `Supplier declared ${parsed.declaredLineCount} line(s) but ${distinct} distinct active line(s) were parsed.`,
-      );
-    }
-  }
-  if (ignoredRows.length > 0) {
-    ambiguousReasons.push(`${ignoredRows.length} row(s) could not be matched to an active RFQ line.`);
-  }
-
-  const proposalScope=await loadNativeProposalScope(db,thread.enquiryId,policy.commercialWorkflow==="OWNER_APPROVAL");
-  const latestVersions = await db.sourcingOfferVersion.findMany({
-    where: { threadId: thread.id },
-    orderBy: [{ enquiryItemId: "asc" }, { version: "desc" }],
-  });
-  const latestByItem = new Map<string, (typeof latestVersions)[number]>();
-  for (const version of latestVersions) {
-    if (!latestByItem.has(version.enquiryItemId)) latestByItem.set(version.enquiryItemId, version);
-  }
-
-  let quotedLines = 0;
-  let declinedLines = 0;
-  let unresolvedLines = 0;
-  const processedLineNos = new Set<number>();
-
-  const createVersion = async (args: {
-    line: (typeof threadLines)[number];
-    item: (typeof items)[number];
-    row: SupplierReplyRow | null;
-    responseStatus: "QUOTED" | "DECLINED" | "NO_BID" | "UNRESOLVED";
-    reason?: string | null;
-    supersede: boolean;
-  }) => {
-    const { line, item, row, responseStatus } = args;
-    // Resume-safe: a reply interrupted after some lines reuses already-written
-    // versions for this exact source reply instead of duplicating them.
-    const existingForReply = await db.sourcingOfferVersion.findFirst({
-      where: {
-        threadId: thread.id,
-        enquiryItemId: item.id,
-        sourceReplyId: legacyReply.id,
-      },
-      orderBy: { version: "desc" },
-    });
-    if (existingForReply) return existingForReply;
-    const priorVersions = await db.sourcingOfferVersion.findMany({
-      where: { threadId: thread.id, enquiryItemId: item.id },
-      orderBy: { version: "desc" },
-    });
-    const nextVersion = (priorVersions[0]?.version ?? 0) + 1;
-    if (args.supersede && responseStatus !== "UNRESOLVED") {
-      await db.sourcingOfferVersion.updateMany({
-        where: { threadId: thread.id, enquiryItemId: item.id, status: "VALID" },
-        data: { status: "SUPERSEDED" },
-      });
-    }
-    const proposalOnly=proposalScope(thread.id,item.id);
-    const parsedMatch = row
-      ? evaluateRowMatch(
-          {
-            description: item.description,
-            category: item.category,
-            brand: item.brand,
-            size: item.size,
-            material: item.material,
-            grade: item.grade,
-            pressureRating: item.pressureRating,
-            schedule: item.schedule,
-            standard: item.standard,
-            fastenerSpecJson: item.fastenerSpecJson,
-            industrialSpecJson: item.industrialSpecJson,
-          },
-          row,
-          equivalences,
-        )
-      : { status: "UNKNOWN", eligible: false, reason: args.reason ?? "No response for this line.", statedFields: {} };
-
-    const match=proposalOnly?{...parsedMatch,status:"UNKNOWN",eligible:false,reason:provisionalOfferReason}:parsedMatch;
-    const quantityIssue = row && responseStatus === "QUOTED" && policy.commercialWorkflow === "OWNER_APPROVAL" ? nativeOfferQuantityIssue(row,line) : null;
-    const validityDate = row ? parseValidity(row.validityIssue ? null : row.validityDate ?? parsed.validityDate) : null;
-    const currency = row?.currency ?? parsed.currency ?? null;
-    const unitPrice = row?.unitPrice ?? null;
-    const priceBasis = row?.priceBasis ?? "UNKNOWN";
-    const standardChargeIssue = unaccountedStandardCharge(priceBasis,row?.standardCharges);
-    const freightPerShipment = row?.freightPerShipment ?? parsed.freightPerShipment ?? null;
-    const leadTimeDays = row?.leadTimeDays ?? parsed.leadTimeDays ?? null;
-    const expressLeadTimeDays = row?.expressLeadTimeDays ?? parsed.expressLeadTimeDays ?? null;
-    const expressSurcharge = row?.expressSurcharge ?? parsed.expressSurcharge ?? null;
-
-    let eligible = responseStatus === "QUOTED" && match.eligible;
-    let exclusionReason = responseStatus === "QUOTED" ? match.reason : args.reason ?? null;
-    if (responseStatus === "QUOTED") {
-      if (quantityIssue || standardChargeIssue) {
-        eligible = false; exclusionReason = quantityIssue ?? standardChargeIssue;
-      } else if (unitPrice == null || unitPrice <= 0) {
-        eligible = false;
-        exclusionReason = "Unit price is missing or invalid.";
-      } else if (!currency) {
-        eligible = false;
-        exclusionReason = "Currency is not stated.";
-      } else if (priceBasis === "EX_WORKS" && (freightPerShipment == null || freightPerShipment <= 0)) {
-        eligible = false;
-        exclusionReason = "Ex-works price has no stated freight per shipment and is not comparable as delivered.";
-      } else if (priceBasis !== "DELIVERED" && priceBasis !== "EX_WORKS") {
-        eligible = false;
-        exclusionReason = "The supplier did not say whether freight is included in the unit price.";
-      } else if (!validityDate) {
-        eligible = false;
-        exclusionReason = "Offer validity date is not stated.";
-      } else if (validityDate.getTime() < now.getTime()) {
-        eligible = false;
-        exclusionReason = "Offer has expired.";
-      } else if (leadTimeDays == null) {
-        eligible = false;
-        exclusionReason = "Delivery lead time is not stated.";
-      }
-    }
-
-    const versionStatus = responseStatus === "UNRESOLVED" ? "SUPERSEDED" : "VALID";
-    const version = await db.sourcingOfferVersion.create({
-      data: {
-        enquiryId: thread.enquiryId,
-        enquiryItemId: item.id,
-        threadId: thread.id,
-        supplierId: thread.supplierId,
-        supplierName: (await db.supplier.findUnique({ where: { id: thread.supplierId }, select: { name: true } }))?.name ?? "Supplier",
-        version: nextVersion,
-        status: versionStatus,
-        responseStatus,
-        unitPrice: unitPrice != null ? unitPrice : null,
-        currency,
-        priceBasis,
-        quantityAvailable: row?.availability ?? row?.quantity ?? null,
-        moq: row?.moq ?? null,
-        packSize: row?.packSize ?? null,
-        leadTimeDays,
-        expressLeadTimeDays,
-        expressSurchargePerShipment: expressSurcharge,
-        freightPerShipment,
-        validityDate,
-        offeredDescription: row?.description ?? null,
-        offeredMaterial: row?.material ?? null,
-        offeredGrade: row?.grade ?? null,
-        offeredSize: row?.size ?? null,
-        offeredStandard: row?.standard ?? null,
-        matchStatus: match.status,
-        eligible,
-        exclusionReason,
-        sourceReplyId: legacyReply.id,
-        supplierQuoteId: legacyQuote?.id ?? null,
-        supplierQuoteItemId: legacyQuote?.items.find((entry) => entry.enquiryItemId === item.id)?.id ?? null,
-        evidenceJson: stringifyJson({
-          sourceRef: row?.sourceRef ?? "No row",
-          statedFields: match.statedFields,
-          notes: row?.notes ?? null,
-          replyMessageId: inboundMessage.id,
-          externalMessageId: input.externalMessageId,
-          receivedAt: receivedAt.toISOString(),
-          matchReason: match.reason,
-          expressFee: row?.expressFee ?? null,
-          standardCharges: row?.standardCharges ?? [],
-          quoteWideExw: row?.quoteWideExw ?? null,
-          quoteWideSingleShipment: row?.quoteWideSingleShipment ?? null,
-          standardChargeIssue,
-          ...(proposalOnly?{commercialScope:"REFERENCE_ONLY"}:{}),
-          ...(quantityIssue?{nativeQuantityOption:true,quantityIssue}:{}),
-          declaredLineCount: parsed.declaredLineCount,
-          replaceAll: parsed.replaceAll,
-          ambiguousReasons,
-        }),
-        receivedAt,
-      },
-    });
-
-    if (responseStatus === "QUOTED" && unitPrice != null && !proposalOnly && !quantityIssue && !standardChargeIssue && priceBasis!=="EX_WORKS") {
-      const canonical = canonicalKeyForItem({
-        description: item.description,
-        category: item.category,
-        brand: item.brand,
-        size: item.size,
-        material: item.material,
-        grade: item.grade,
-        pressureRating: item.pressureRating,
-        schedule: item.schedule,
-        standard: item.standard,
-        unit: item.unit,
-        industrialSpecJson: item.industrialSpecJson,
-        fastenerSpecJson: item.fastenerSpecJson,
-      }).key;
-      const supplierNameRow = await db.supplier.findUnique({ where: { id: thread.supplierId }, select: { name: true } });
-      await recordOfferPriceHistory({
-        organizationId: thread.organizationId,
-        canonicalKey: canonical,
-        description: item.description,
-        specsJson: item.industrialSpecJson ?? item.fastenerSpecJson ?? "{}",
-        supplierId: thread.supplierId,
-        supplierName: supplierNameRow?.name ?? "Supplier",
-        sourceOfferVersionId: version.id,
-        enquiryId: thread.enquiryId,
-        enquiryItemId: item.id,
-        unitPrice,
-        previousPrice: priorVersions[0]?.unitPrice == null ? null : Number(priorVersions[0].unitPrice),
-        currency,
-        quantity: item.quantity,
-        moq: row?.moq ?? null,
-        freightPerShipment,
-        validityDate,
-        receivedAt,
-        evidence: {
-          sourceReplyId: legacyReply.id,
-          externalMessageId: input.externalMessageId,
-          sourceRef: row?.sourceRef ?? null,
-          attachmentNames: (input.attachments ?? []).map((file) => file.filename),
-          offeredPrice: unitPrice,
-          currency,
-          matchStatus: match.status,
-          eligible,
-        },
-      }).catch(() => undefined);
-    }
-
-    // Legacy per-line quote item and offer mirror for the existing UI. The
-    // immutable SourcingOfferVersion remains the authoritative record.
-    const legacyItem = legacyQuote?.items.find((entry) => entry.enquiryItemId === item.id);
-    if (legacyItem) {
-      await db.supplierQuoteItem.update({
-        where: { id: legacyItem.id },
-        data: {
-          unitPrice: responseStatus === "QUOTED" && !quantityIssue ? unitPrice : null,
-          currency,
-          moq: row?.moq ?? null,
-          leadTimeDays,
-          shippingCost: freightPerShipment,
-          validityDate: validityDate ?? legacyItem.validityDate,
-          notes: responseStatus === "DECLINED" ? "Declined by supplier" : row?.notes ?? null,
-        },
-      });
-    }
-    if (responseStatus === "QUOTED" && unitPrice != null && !proposalOnly && !quantityIssue) {
-      const supplier = await db.supplier.findUnique({ where: { id: thread.supplierId }, select: { name: true } });
-      await db.supplierOffer.create({
-        data: {
-          enquiryItemId: item.id,
-          supplierId: thread.supplierId,
-          supplierName: supplier?.name ?? "Supplier",
-          productTitle: row?.description ?? item.description,
-          matchStatus: match.status,
-          unitPrice,
-          currency,
-          quantityAvailable: row?.availability ?? row?.quantity ?? null,
-          moq: row?.moq ?? null,
-          shippingCost: freightPerShipment,
-          leadTimeDays,
-          deliveryLocation: (await db.enquiry.findUnique({ where: { id: thread.enquiryId }, select: { deliveryLocation: true } }))?.deliveryLocation ?? null,
-          validityDate,
-          status: "QUOTE_RECEIVED",
-          sourceType: "SUPPLIER_QUOTE",
-          quotedAt: receivedAt,
-          quoteRef: legacyReply.id,
-          verificationStatus: "UNVERIFIED",
-          isEligible: eligible,
-          ineligibilityReason: exclusionReason,
-          evidenceJson: stringifyJson({
-            sourcingOfferVersionId: version.id,
-            sourceRef: row?.sourceRef ?? null,
-            statedFields: match.statedFields,
-            replyId: legacyReply.id,
-          }),
-          offeredSpecJson: stringifyJson({
-            material: row?.material ?? null,
-            grade: row?.grade ?? null,
-            size: row?.size ?? null,
-            standard: row?.standard ?? null,
-          }),
-          offerSource: "INDEPENDENT",
-          version: nextVersion,
-          quoteItemId: legacyItem?.id ?? null,
-          sourcingOfferVersionId: version.id,
-        },
-      });
-    }
-    return version;
-  };
-
-  const replaceAllComplete =
-    parsed.replaceAll &&
-    (parsed.declaredLineCount == null || parsed.declaredLineCount === threadLines.length) &&
-    threadLines.every((line) => rowsByLine.has(line.lineNo));
-
-  for (const line of threadLines) {
-    const item = itemById.get(line.enquiryItemId);
-    if (!item) continue;
-    const rows = rowsByLine.get(line.lineNo);
-    if (!rows || rows.length === 0) {
-      if (replaceAllComplete) {
-        // A complete replacement offer that omits a line withdraws that line;
-        // no price is invented.
-        await createVersion({
-          line,
-          item,
-          row: null,
-          responseStatus: "NO_BID",
-          reason: "Omitted from a complete replacement offer.",
-          supersede: true,
-        });
-        declinedLines += 1;
-        processedLineNos.add(line.lineNo);
-      }
-      continue;
-    }
-    processedLineNos.add(line.lineNo);
-    const distinct = new Map<string, SupplierReplyRow>();
-    for (const row of rows) {
-      const key = `${row.declined ? "D" : "Q"}:${row.unitPrice ?? ""}:${row.currency ?? ""}:${row.availability ?? ""}:${row.leadTimeDays ?? ""}`;
-      distinct.set(key, row);
-    }
-    if (distinct.size > 1) {
-      ambiguousReasons.push(`Line ${line.lineNo} appears multiple times with conflicting values.`);
-      await createVersion({
-        line,
-        item,
-        row: rows[0],
-        responseStatus: "UNRESOLVED",
-        reason: `Line ${line.lineNo} has conflicting duplicate rows in the reply.`,
-        supersede: false,
-      });
-      unresolvedLines += 1;
-      continue;
-    }
-    const row = rows[0];
-    if (row.declined) {
-      await createVersion({ line, item, row, responseStatus: "DECLINED", reason: "Supplier declined this line.", supersede: true });
-      declinedLines += 1;
-      continue;
-    }
-    if (row.ambiguous || row.unitPrice == null || row.unitPrice <= 0) {
-      const reason = row.validityIssue
-        ? `Line ${line.lineNo}: ${row.validityIssue}`
-        : `Line ${line.lineNo} is ambiguous or has no usable unit price.`;
-      ambiguousReasons.push(reason);
-      await createVersion({
-        line,
-        item,
-        row,
-        responseStatus: "UNRESOLVED",
-        reason,
-        supersede: false,
-      });
-      unresolvedLines += 1;
-      continue;
-    }
-    await createVersion({ line, item, row, responseStatus: "QUOTED", supersede: true });
-    quotedLines += 1;
-  }
-
-  const ambiguous = ambiguousReasons.length > 0;
-  if (ambiguous) {
-    await db.sourcingEvent.create({
-      data: {
-        enquiryId: thread.enquiryId,
-        threadId: thread.id,
-        type: "reply.ambiguous",
-        payloadJson: stringifyJson({
-          replyId: legacyReply.id,
-          reasons: ambiguousReasons,
-          ignoredRows,
-          declaredLineCount: parsed.declaredLineCount,
-          parsedRows: parsed.rows.length,
-        }),
-      },
-    });
-  }
-
-  const validVersions = await db.sourcingOfferVersion.findMany({
-    where: { threadId: thread.id, status: "VALID" },
-    select: { responseStatus: true },
-  });
-  const hasQuoted = validVersions.some((version) => version.responseStatus === "QUOTED");
-  const allDeclined = validVersions.length >= threadLines.length && validVersions.every((version) => version.responseStatus !== "QUOTED");
-  await db.supplierThread.update({
-    where: { id: thread.id },
-    data: {
-      lastInboundAt: receivedAt,
-      status: hasQuoted ? "RESPONDED" : allDeclined ? "DECLINED" : "AWAITING",
-    },
-  });
-  if (legacyQuote) {
-    await db.supplierQuote.update({
-      where: { id: legacyQuote.id },
-      data: {
-        status: hasQuoted ? "RESPONDED" : allDeclined ? "DECLINED" : legacyQuote.status,
-        respondedAt: receivedAt,
-        responseNote: ambiguous ? `Ambiguous reply: ${ambiguousReasons.join(" ")}` : null,
-      },
-    });
-  }
-  await db.sourcingEvent.create({
-    data: {
-      enquiryId: thread.enquiryId,
-      threadId: thread.id,
-      type: "reply.ingested",
-      payloadJson: stringifyJson({
-        replyId: legacyReply.id,
-        inboundMessageId: inboundMessage.id,
-        quotedLines,
-        declinedLines,
-        unresolvedLines,
-        ambiguous,
-        parsedRows: parsed.rows.length,
-        ignoredRows: ignoredRows.length,
-      }),
-    },
-  });
-  await db.sourcingMessage.update({
-    where: { id: inboundMessage.id },
-    data: {
-      decisionJson: stringifyJson({
-        ...parseJson<Record<string, unknown>>(inboundMessage.decisionJson, {}),
-        processingStatus: "COMPLETE",
-        senderVerified: true,
-        quotedLines,
-        declinedLines,
-        unresolvedLines,
-        ambiguous,
-        ambiguousReasons,
-        completedAt: sourcingNow().toISOString(),
-      }),
-    },
-  });
-  await supervise({
-    organizationId: thread.organizationId,
-    subjectType: "SupplierThread",
-    subjectId: thread.id,
-    checkType: "message.reply_correlation",
-    status: ambiguous ? "WARN" : "PASS",
-    inputs: { from, method: found.method, externalMessageId: input.externalMessageId },
-    output: { quotedLines, declinedLines, unresolvedLines, ambiguous, ambiguousReasons },
-    evidence: { parsedRows: parsed.rows.length, sourceRefs: parsed.rows.map((row) => row.sourceRef).slice(0, 20) },
-    decision: ambiguous ? "REVIEW_AMBIGUOUS_LINES" : "APPLY_VERIFIED_REPLY",
-  });
-  await writeAudit({
-    action: "sourcing.reply_ingested",
-    entityType: "SupplierEmailReply",
-    entityId: legacyReply.id,
-    actorLabel: "sourcing-reply",
-    meta: {
-      threadId: thread.id,
-      quotedLines,
-      declinedLines,
-      unresolvedLines,
-      ambiguous,
-    },
-  }).catch(() => undefined);
-
-  return {
-    handled: true,
-    replyId: legacyReply.id,
-    status: "MATCHED",
-    quoteId: legacyQuote?.id ?? null,
-    threadId: thread.id,
-    enquiryId: thread.enquiryId,
-    quotedLines,
-    declinedLines,
-    unresolvedLines,
-    ambiguous,
-  };
+  const active=await isActiveV2Case(db,await requireTenantId(),thread.enquiryId);
+  if(!active)return archiveInactiveReply(input);
+  return (await import("../procurement/responsesReply")).captureResponsesReply(thread,input,found.method);
 }
 
 /**

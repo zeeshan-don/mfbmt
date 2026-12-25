@@ -15,6 +15,8 @@ import { getRecordedTransportMessages, resetRecordedTransportMessages } from "..
 import { webSearchAdapter } from "../src/lib/sourcing/adapters/web";
 import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
 import { readAttachment } from "../src/lib/storage";
+import {deriveIntakePolicy} from "../src/lib/procurement/defaultIntakePolicy";
+import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
 import { makeCurrentOfficeQuote } from "./fixtures/supplierOptionOffice";
 
 const body = "DEAR SIR,\n\nPLEASE QUOTE U SBETS PRICE FOR THE FOLLOWING ITEM.\n\n1.SS BOLT 16X70-30NOS\n2.SS SELF LOCKING NUT M16-50NOS\n3.MS TAPPING BOLT FULL THREAD M20X40-50NOS\n4.MS NUT&BOLT 20X70-80NOS\n5.MS NUT&BOLT 16X60-50NOS\n6.MS NUT&BOLT 12X50-50NOS\n7.MS NUT&BOLT 18X80-12NOS";
@@ -54,7 +56,7 @@ const tradeCatalogue=[
 // Scope its prerequisite to this file, not every synthetic test or production configuration.
 beforeEach(()=>{if(process.env.ARGUS_QA_SEVEN==="1"){assertIsolatedTestEnvironment();expect(process.env.ARGUS_TRANSPORT).toBe("recording");vi.stubEnv("ARGUS_RECORD_SOURCE_OPTIONS","1");}});
 afterEach(()=>vi.unstubAllEnvs());
-it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(cases)("follows the current seven-line enquiry from Gmail with $scenario inventory and $sellerEvidence", async ({scenario,sellerEvidence})=>{
+it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(cases)("retains pre-cutover seven-line sourcing and approval invariants with $scenario inventory and $sellerEvidence", async ({scenario,sellerEvidence})=>{
  assertIsolatedTestEnvironment();expect(process.env.ARGUS_TRANSPORT).toBe("recording");
  const receipt=process.env.ARGUS_INTEGRATION_RECEIPT_DIR;if(!receipt)throw Error("Separate local receipt directory required");
  const start=Date.now(), id="seven-"+scenario+(sellerEvidence==="attributable-catalogue"?"":"-"+sellerEvidence), mid="<"+id+"@seven-qa.test>";
@@ -122,11 +124,26 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(cases)("follows the current seve
     grantedScopes:["https://www.googleapis.com/auth/gmail.readonly",...(role==="PROCUREMENT"?["https://www.googleapis.com/auth/gmail.send"]:[])]},secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(start+3600000)}});
   const poll=await syncEmailIntake({trigger:"poll"});expect(poll).toMatchObject({ok:true,processed:1,failed:0});
   const jobs=[];
-  for(const type of ["INGEST_MESSAGE","EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH","SOURCING_ENQUIRY"] as const){
+  const intake=await runNextJob("seven-local-observer",{organizationId:tenant.id,types:["INGEST_MESSAGE"]});expect(intake.outcome).toBe("completed");jobs.push({type:"INGEST_MESSAGE",...intake});
+  const source=await db.message.findFirstOrThrow({where:{externalMessageId:mid},include:{_count:{select:{attachments:true}}}});
+  expect(source.body).toBe(body);expect(source.processingStatus).toBe("NEEDS_REVIEW");expect(source.enquiryId).toBeNull();expect(source._count.attachments).toBe(0);
+  expect(await db.enquiry.count()).toBe(0);
+  // A separate test-only pre-release checkpoint with its original archived
+  // envelope exercises legacy downstream invariants. The live-shaped held new
+  // provider receipt remains unchanged; neither this copy nor a mock legacy
+  // extraction is represented as native agent-first ingestion.
+  // The archived owner exists immediately BEFORE the fixture's simulated
+  // cutover. Retain its relative freshness for the original time-sensitive
+  // buyer/SKU authority checks; do not invent year-old stale evidence.
+  const meta=JSON.parse(source.rawMeta??"{}");delete meta.nativePendingCutoverV1;
+  const archived=await db.message.create({data:{organizationId:tenant.id,conversationId:source.conversationId,channel:"EMAIL",externalMessageId:"historical-"+randomUUID(),direction:"INBOUND",fromAddress:source.fromAddress,toAddress:source.toAddress,subject:source.subject,body:source.body,bodyRetained:source.bodyRetained,bodyHash:source.bodyHash,bodyTablesJson:source.bodyTablesJson,rawMeta:JSON.stringify(meta),processingStatus:"QUEUED",receivedAt:new Date(start-2000),createdAt:new Date(start-1500)}});
+  const enquiryId=await seedPreCutoverClassifiedEnquiryForRegression(tenant.id,archived.id,"previously-classified");
+  for(const type of ["EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH","SOURCING_ENQUIRY"] as const){
    jobs.push({type,...await runNextJob("seven-local-observer",{organizationId:tenant.id,types:[type]})});
   }
-  const m=await db.message.findFirstOrThrow({where:{externalMessageId:mid},include:{_count:{select:{attachments:true}}}});
-  const e=await db.enquiry.findUniqueOrThrow({where:{id:m.enquiryId!}});
+  const m=await db.message.findFirstOrThrow({where:{id:archived.id},include:{_count:{select:{attachments:true}}}});
+  const e=await db.enquiry.findUniqueOrThrow({where:{id:enquiryId}});
+  expect(await db.message.findUniqueOrThrow({where:{id:source.id}})).toMatchObject({enquiryId:null,processingStatus:"NEEDS_REVIEW",bodyHash:source.bodyHash});
   const rows=await db.enquiryItem.findMany({where:{enquiryId:e.id,retiredAt:null},orderBy:{lineNo:"asc"}});
   const options=sourceBackedOptions({enquiry:e,message:m,buyer:customer,lines:rows,excluded:false,now:new Date()});
   const plan=await buildPlanPayload(e.id),disc=await db.sourcingDiscoveryLine.findMany({where:{enquiryId:e.id}}),sent=getRecordedTransportMessages();
@@ -137,7 +154,7 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(cases)("follows the current seve
   const provisionalInventory=rows.map(r=>{const d=disc.find(x=>x.enquiryItemId===r.id),v=d?JSON.parse(d.resultJson):{};return {line:r.lineNo,status:v.inventoryStatus??null,stock:v.stockQty??null,toSource:v.toSource??null,action:v.action??null,signals:v.shortlist??null};});
   const optionOutboxes=await db.outboundMessage.findMany({where:{relatedType:"Enquiry",relatedId:e.id,kind:"SUPPLIER_OPTIONS_REHEARSAL"}});
   const measured={pin:process.env.ARGUS_INTEGRATION_SHA??null,scenario,sellerEvidence,bodyHash:createHash("sha256").update(body).digest("hex"),
-   classification:e.classification,rows:rows.map(r=>({description:r.description,line:r.lineNo,qty:r.quantity,unit:r.unit,material:r.material,grade:r.grade,
+   path:"EXPLICIT_PRE_CUTOVER_LEGACY_CHECKPOINT",heldNewReceiptId:source.id,classification:e.classification,rows:rows.map(r=>({description:r.description,line:r.lineNo,qty:r.quantity,unit:r.unit,material:r.material,grade:r.grade,
     stock:r.inventoryStatus,toSource:r.quantityToSource,fromStock:r.quantityFromStock,matchedSku:!!r.matchedProductId,readiness:procurementReadiness(r).reasons,canRequest:procurementReadiness(r).canRequest})),
    provisionalInventory,outboxes:optionOutboxes.map(o=>({kind:o.kind,status:o.status,recipient:o.recipient,body:o.body,subject:o.subject,meta:JSON.parse(o.metadataJson)})),
    options:[...options.values()].map(x=>x.lineNo),searchCalls:search.mock.calls.length,discovery:disc.map(d=>({action:JSON.parse(d.resultJson).action,status:d.status})),
@@ -300,4 +317,57 @@ it.runIf(process.env.ARGUS_QA_SEVEN==="1").each(cases)("follows the current seve
    }
   }
  });}finally{fetchMock.mockRestore();availability.mockRestore();search.mockRestore();resetRecordedTransportMessages();}
+},120000);
+
+it.runIf(process.env.ARGUS_QA_SEVEN==="1")("normal authorized Gmail native case binds the exact seven-line written request without inventing grades or inventory",async()=>{
+ assertIsolatedTestEnvironment();expect(process.env.ARGUS_TRANSPORT).toBe("recording");
+ const receipt=process.env.ARGUS_INTEGRATION_RECEIPT_DIR;if(!receipt)throw Error("Separate local receipt directory required");
+ const id="native-seven-"+randomUUID(),mid="<"+id+"@seven-qa.test>",start=Date.now();
+ const tenant=await rawDb.organization.create({data:{slug:id,name:"Authorized native fixture",country:"AE",inventoryMode:"STOCK_FIRST"}});
+ const calls:string[]=[],unexpected:string[]=[],journey=["read_request","record_case_disposition","save_extracted_demand","get_inventory_coverage","wait"];
+ try{
+  for(const [k,v] of Object.entries({ARGUS_RESPONSES_ENABLED:"1",ARGUS_RESPONSES_MODEL:"gpt-6.2-sol",ARGUS_RESPONSES_API_KEY:"fixture-only-sol",ARGUS_RESPONSES_INPUT_USD_PER_M:"2",ARGUS_RESPONSES_OUTPUT_USD_PER_M:"10",ARGUS_RESPONSES_MAX_TURNS:"8",ARGUS_RESPONSES_MAX_CALLS:"16",ARGUS_CASE_GOVERNOR_KEY:"fixture-only-governor",ARGUS_CASE_GOVERNOR_INPUT_USD_PER_M:"8",ARGUS_CASE_GOVERNOR_OUTPUT_USD_PER_M:"40"}))vi.stubEnv(k,v);
+  const fetch=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
+   const u=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);
+   if(u.origin==="https://gmail.googleapis.com"&&new Headers(init?.headers).get("Authorization")==="Bearer fixture-sales"){
+    const p=u.pathname.replace(/^\/gmail\/v1\/users\/me\//,"");
+    if(p==="profile")return Response.json({emailAddress:sales,historyId:"661"});
+    if(p==="messages")return Response.json({messages:[{id}]});
+    if(p==="history")return Response.json({historyId:"661",history:[]});
+    if(p==="messages/"+id)return Response.json({id,threadId:id,internalDate:String(start),labelIds:["INBOX"],payload:{mimeType:"text/plain",headers:[{name:"From",value:buyer},{name:"To",value:sales},{name:"Subject",value:"Fastener quote request"},{name:"Message-ID",value:mid}],body:{data:Buffer.from(body).toString("base64url")}}});
+   }
+   if(u.origin==="https://api.openai.com"&&u.pathname==="/v1/responses"){
+    // A local scripted wire response only: the actual model is not invoked.
+    const q=JSON.parse(String(init?.body));expect(q.model).toBe("gpt-6.2-sol");
+    const frame=JSON.parse(q.input.filter((v:{role?:string;content?:string})=>v.role==="user"&&v.content?.startsWith('{"task"')).at(-1).content);
+    const next=journey[calls.length],name=next==="wait"?"wait_for_case_event":"request_"+next;
+    expect(q.tools.map((x:{name:string})=>x.name)).toContain(name);
+    const args:Record<string,unknown>=next==="wait"?{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"}:{caseEventId:frame.events[0].id,caseSourceVersion:frame.events[0].version};
+    if(next==="record_case_disposition")Object.assign(args,{disposition:"DEMAND",sourceQuote:"PLEASE QUOTE U SBETS PRICE FOR THE FOLLOWING ITEM."});
+    if(next==="save_extracted_demand")Object.assign(args,{sourceId:frame.events[0].id,sourceVersion:frame.events[0].version,rows:expected.map(([description,quantity],i)=>({sourceLine:i+5,description,quantityText:String(quantity),unitText:"NOS"}))});
+    if(next==="get_inventory_coverage")Object.assign(args,{lineIds:frame.facts.stockRows.map((l:{lineId:string})=>l.lineId)});
+    calls.push(name);
+    return Response.json({id:"fixture_"+calls.length,model:q.model,status:"completed",output:[{type:"function_call",name,arguments:JSON.stringify(args),call_id:"call_"+calls.length}],usage:{input_tokens:1,output_tokens:1}});
+   }
+   unexpected.push(u.origin+":"+u.pathname);throw Error("Unconfigured recording fixture");
+  });
+  try{await runWithTenant({organizationId:tenant.id,source:"test"},async()=>{
+   await db.sourcingPolicy.create({data:{organizationId:tenant.id,outreachEnabled:false,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY"}});
+   await saveMailboxConnection({role:"SALES",provider:"GMAIL",address:sales,status:"CONNECTED",config:{accountEmail:sales,googleSubject:"native-seven-sales",sendingEnabled:false,grantedScopes:["https://www.googleapis.com/auth/gmail.readonly"]},secrets:{ACCESS_TOKEN:"fixture-sales",EXPIRES_AT:String(start+3600000)}});
+   const policy=deriveIntakePolicy({sales,procurement:null,whatsapp:null,caseCalls:16,monthlyAed:50,research:false,outreach:false})!;
+   await db.appSetting.create({data:{organizationId:tenant.id,key:"procurement.agent.v1",value:JSON.stringify(policy)}});
+   expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true,processed:1,failed:0});
+   expect(await runNextJob("native-seven-intake",{organizationId:tenant.id,types:["INGEST_MESSAGE"]})).toMatchObject({outcome:"completed"});
+   const m=await db.message.findFirstOrThrow({where:{externalMessageId:mid}});expect(m.enquiryId).toBeTruthy();
+   const e=await db.enquiry.findFirstOrThrow({where:{id:m.enquiryId!}});expect(e.publicRef).toMatch(/^CASE-/);
+   const worker=await runNextJob("native-seven-extraction",{organizationId:tenant.id,types:["EXTRACT_ENQUIRY"]});expect(worker.outcome).toBe("completed");
+   const raw=await db.appSetting.findFirstOrThrow({where:{key:"procurement.case.v2:"+e.id}}),mem=JSON.parse(raw.value);
+   expect(calls,JSON.stringify({last:mem.last,history:mem.history})).toHaveLength(5);
+   const rows=await db.enquiryItem.findMany({where:{enquiryId:e.id,retiredAt:null},orderBy:{lineNo:"asc"}});expect(rows.map(r=>[r.description,r.quantity])).toEqual(expected.map(([d,n])=>[d,n]));
+   expect(rows.every(r=>/^(pcs|nos)$/i.test(r.unit??"")&&!r.grade&&JSON.parse(r.matchedStockJson??"{}").coverage?.status==="UNKNOWN")).toBe(true);
+   expect(await db.outboundMessage.count()).toBe(0);expect(await db.approval.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);expect(await db.customerQuotation.count()).toBe(0);expect(unexpected).toEqual([]);
+   const before=await db.enquiryItem.count();await syncEmailIntake({trigger:"poll"});expect(await db.enquiryItem.count()).toBe(before);
+   writeFileSync(join(receipt,"seven-new-native-recording.json"),JSON.stringify({path:"AUTHORIZED_NATIVE_GMAIL",rows:rows.map(r=>({lineNo:r.lineNo,description:r.description,qty:r.quantity,unit:r.unit,coverage:JSON.parse(r.matchedStockJson??"{}").coverage})),calls,trace:mem.history.map((r:{action:string;code:string;ok:boolean})=>({action:r.action,code:r.code,ok:r.ok})),paidCalls:0,sent:0,approvals:0},null,2));
+  });}finally{fetch.mockRestore();}
+ }finally{vi.unstubAllEnvs();resetRecordedTransportMessages();}
 },120000);

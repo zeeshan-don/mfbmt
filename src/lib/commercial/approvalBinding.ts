@@ -1,3 +1,4 @@
+import { nativeApprovalBlock } from "../procurement/nativeApprovalGate";
 import { createHash } from "node:crypto";
 import { db } from "../db";
 import { parseJson, stringifyJson } from "../json";
@@ -122,10 +123,12 @@ export function purchaseOrderContentHash(input: {
   sender: string;
   mailboxRole?: string | null;
   attachmentHash?: string | null;
+  shipmentAuthorityDigest?:string;
 }): string {
   const po = input.po;
   return stableHash({
     kind: "SUPPLIER_PO",
+    ...(input.shipmentAuthorityDigest?{shipmentAuthorityDigest:input.shipmentAuthorityDigest}:{}),
     version: po.version,
     poNumber: po.poNumber,
     supplierId: po.supplierId,
@@ -359,6 +362,8 @@ export async function assertCommercialSendAllowed(input: {
   currentMailboxRole?: string | null;
   actorId?: string | null;
 }): Promise<{ ok: boolean; approvalId?: string | null; reason?: string }> {
+  const nativeBlock=await nativeApprovalBlock(db,{organizationId:input.organizationId,type:input.type,entityId:input.entityId,stage:"SEND"});
+  if(nativeBlock)return {ok:false,reason:nativeBlock};
   const mode = await commercialWorkflowMode(input.organizationId);
   const approval = await db.approval.findFirst({
     where: { organizationId: input.organizationId, type: input.type, entityId: input.entityId },

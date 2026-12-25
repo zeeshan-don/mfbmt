@@ -1,3 +1,4 @@
+import {bindLegacyMailbox,retainLegacySingleMailbox,SINGLE_MAILBOX_SOURCE_RETRY,type LegacyMailboxProof} from "./legacySingleMailboxSource";
 import { recordedAuthenticationFailure } from "../intake/reported-email-auth";
 import { verifiedMailboxReceiptTime } from "./verified-receipt-time";
 import { env } from "../env";
@@ -11,7 +12,7 @@ import { assertAllowedUpload } from "../storage";
 import { writeAudit } from "../audit";
 import { parseEmailAddress, parseEmailDisplayName } from "../intake/identity";
 import { activeEmailProvider } from "./send";
-import { getZohoAccessToken, syncZohoInbox, zohoMailboxProfile } from "./zoho";
+import { getZohoAccessToken, syncZohoInbox, zohoMailboxProfile, type ZohoMailboxScope } from "./zoho";
 import { graphClientState } from "./routing";
 import { requireTenantId } from "../tenant";
 import { ingestSupplierReply } from "../workflow/supplierReply";
@@ -22,6 +23,7 @@ import { downloadGraphAttachments, graphErrorDetail, graphFetch, graphInlineImag
 import { enqueueJob } from "../workflow/jobs";
 import { db } from "../db";
 import { captureProcurementEmail } from "../procurement/emailCapture";
+import { readUnmatchedProcurementMail } from "./unmatchedProcurementReading";
 import { JOB_TYPES } from "../constants";
 import { getMailboxAccessToken, listMailboxConnections, updateMailboxPollState, type MailboxRole, type MailboxRow } from "./mailboxes";
 import { fetchPolledGmailAttachment, type GmailAttachmentPollRetry } from "./gmailAttachmentPoll";
@@ -152,7 +154,7 @@ function header(part: GmailPart, name: string): string | null {
   return part.headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? null;
 }
 
-type GmailAttachment = { filename: string; attachmentId?: string; data?: string; contentId: string | null; inlineContentId: string | null; explicitInline:boolean };
+type GmailAttachment = { filename: string; attachmentId?: string; data?: string; size?:number; mime:string; contentId: string | null; inlineContentId: string | null; explicitInline:boolean };
 const MAX_GMAIL_ATTACHMENTS = 10;
 
 function collectParts(
@@ -170,7 +172,7 @@ function collectParts(
     const inlineContentId = mime.startsWith("image/") && !/^attachment(?:;|$)/i.test(disposition.trim()) ? contentId : null;
     acc.attachments.push({
       filename: part.filename || (inlineContentId ? "inline-image-" + (acc.attachments.length + 1) + "." + imageFormat : "attachment.bin"),
-      attachmentId:part.body?.attachmentId, data:part.body?.data, contentId, inlineContentId,
+      attachmentId:part.body?.attachmentId, data:part.body?.data, size:part.body?.size, mime, contentId, inlineContentId,
       explicitInline:/^inline\s*(?:;|$)/i.test(disposition.trim()),
     });
     return;
@@ -261,7 +263,7 @@ export async function syncEmailIntake(
     const stats = result.stats ? addStats(config.stats, result.stats) : (config.stats ?? EMPTY_STATS);
     await saveIntegration({
       key: integrationKey,
-      status: result.ok ? "CONNECTED" : "NEEDS_ATTENTION",
+      status: result.ok || (integrationKey!=="ZOHO_MAIL"&&result.detail.includes(SINGLE_MAILBOX_SOURCE_RETRY)) ? "CONNECTED" : "NEEDS_ATTENTION",
       lastError: result.ok ? null : result.detail,
       markSuccess: result.ok,
       accountLabel: result.nextConfig.accountEmail ?? undefined,
@@ -334,12 +336,12 @@ async function syncOneSplitMailbox(row: MailboxRow, trigger: "poll" | "push" | "
       ? await syncGmail(token, config, trigger, context)
       : provider === "microsoft365"
         ? await syncGraph(token, config, trigger, context, row)
-        : await syncZoho(token, config, trigger));
+        : await syncZoho(token, config, trigger, {connectionId:row.id,role,address:row.address}));
   const now = new Date().toISOString();
   const stats = result.stats ? addStats(config.stats, result.stats) : (config.stats ?? EMPTY_STATS);
   const saved = await updateMailboxPollState({
     row,
-    status: result.ok ? "CONNECTED" : "NEEDS_ATTENTION",
+    status: result.ok || (row.status==="CONNECTED"&&((row.role==="SALES"&&result.detail.includes("HISTORICAL_BUYER_SOURCE_RETRY"))||(row.role==="PROCUREMENT"&&result.detail.includes("ORIGINAL_SUPPLIER_SOURCE_RETRY")))) ? "CONNECTED" : "NEEDS_ATTENTION",
     config: {
       ...result.nextConfig,
       stats,
@@ -451,6 +453,7 @@ async function gmailMessage(
   id: string,
   mailboxContext: MailboxContext = null,
   attachmentRetry?: GmailAttachmentPollRetry,
+  legacyProof?:LegacyMailboxProof|null,
 ): Promise<{ ok: true; ingested: boolean } | { ok: false; error: string }> {
   const excluded=mailboxContext?.trial;
   if(excluded?.mode==="exclude"&&excluded.exactIdTrial){
@@ -521,7 +524,7 @@ async function gmailMessage(
     }
   }
   if(mailboxContext?.trial?.mode==="exclude"&&excludeIncoming(mailboxContext.trial,mailboxContext.role,singleMailboxCheckAddress(header(message.payload??{},"From")),singleMailboxCheckAddress(header(message.payload??{},"To")),header(message.payload??{},"Subject")??undefined,header(message.payload??{},"Message-ID")??undefined))return {ok:true,ingested:false};
-  if (mailboxContext && message.labelIds?.some((label) => ["DRAFT", "SENT", "SPAM", "TRASH"].includes(label))) {
+  if ((mailboxContext||legacyProof) && message.labelIds?.some((label) => ["DRAFT", "SENT", "SPAM", "TRASH"].includes(label))) {
     return { ok: true, ingested: false };
   }
   const payload = message.payload ?? {};
@@ -602,11 +605,18 @@ async function gmailMessage(
   const nativeDate = message.internalDate ? new Date(Number(message.internalDate)) : null;
   const receivedAt = nativeDate && Number.isFinite(nativeDate.getTime()) ? nativeDate : new Date();
 
+  if(!mailboxContext){
+    if(message.id!==id)return {ok:false,error:SINGLE_MAILBOX_SOURCE_RETRY};
+    try{const held=await retainLegacySingleMailbox(legacyProof??null,{nativeId:message.id,externalId:messageId,thread:message.threadId,internetId:header(payload,"Message-ID"),inReplyTo,references,from,fromName:parseEmailDisplayName(rawFrom),subject,body:plainBody,html:acc.html||null,receivedAt,providerReceivedAt:providerReceivedAt??null,attachments:accepted,incomplete:attachmentFailures.length>0,authFailed:Object.keys(recordedAuthenticationFailure(payload.headers)).length>0});return {ok:true,ingested:held.ingested};}
+    catch{return {ok:false,error:SINGLE_MAILBOX_SOURCE_RETRY};}
+  }
+
   // A reply from a known supplier is routed to the RFQ ingestion path first. If
   // it is not a supplier email, normal customer intake continues unchanged.
   const supplierReply = await ingestSupplierReply({
     provider: "GMAIL",
     loadOriginalMime:mailboxContext?.role==="PROCUREMENT"&&message.id===id?async()=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("GMAIL",message.id,token):undefined,
+    loadSentOriginalMime:mailboxContext?.role==="PROCUREMENT"&&message.id===id?async(parent:string)=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("GMAIL",parent,token):undefined,
     nativeConnectionId:mailboxContext?.connectionId,providerAuthFailed:Object.keys(recordedAuthenticationFailure(payload.headers)).length>0,
     providerNativeReplyId: message.id,
     externalMessageId: messageId,
@@ -620,6 +630,7 @@ async function gmailMessage(
     body: plainBody,
     bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
     receivedAt, providerReceivedAt,
+    sourcePacketComplete: attachmentFailures.length===0 && (acc.html?.length??0)<2*1024*1024 && plainBody.length<2*1024*1024,
     attachments: accepted,
     attachmentFetchIncomplete: attachmentFailures.length > 0,
     mailboxRole: mailboxContext?.role ?? null,
@@ -627,7 +638,10 @@ async function gmailMessage(
   } as any);
   if (supplierReply.handled) {
     if (supplierReply.enqueueFailed) {
-      return { ok: false, error: "Supplier reply follow-up could not be enqueued." };
+      return { ok: false, error: supplierReply.originalTransferRetry?"ORIGINAL_SUPPLIER_SOURCE_RETRY":"Supplier reply could not be completely retained or its follow-up queued." };
+    }
+    if(supplierReply.unassignedOriginal&&mailboxContext?.role==="PROCUREMENT"&&!mailboxContext.trial&&message.id===id){
+      await readUnmatchedProcurementMail({provider:"GMAIL",connectionId:mailboxContext.connectionId,address:mailboxContext.address,nativeId:message.id,from,subject,body:plainBody,attachments:accepted,partial:attachmentFailures.length>0});
     }
     if (attachmentFailures.length > 0) {
       await writeAudit({
@@ -644,6 +658,7 @@ async function gmailMessage(
   // Customer counteroffer requests are handled before acceptance reviews so a
   // revised quotation can be issued without creating a purchase order.
   const counteroffer = await ingestCustomerCounterofferReply({
+    nativeConnectionId:mailboxContext?.connectionId,providerNativeReplyId:message.id,providerAuthFailed:Object.keys(recordedAuthenticationFailure(payload.headers)).length>0,providerReceivedAt,sourcePacketComplete:attachmentFailures.length===0&&(acc.html?.length??0)<2*1024*1024&&plainBody.length<2*1024*1024,
     provider: "GMAIL",
     externalMessageId: messageId,
     providerThreadId: message.threadId ?? null,
@@ -670,6 +685,7 @@ async function gmailMessage(
   // A customer reply carrying a strong quotation reference is an acceptance,
   // not a new enquiry. It is stored for owner review; no order is created here.
   const acceptance = await ingestCustomerAcceptanceReply({
+    nativeConnectionId:mailboxContext?.connectionId,providerNativeReplyId:message.id===id?message.id:undefined,rawPlainBody:acc.plain,
     providerAuthFailed:Object.keys(recordedAuthenticationFailure(payload.headers)).length>0,loadOriginalMime:mailboxContext?.role==="SALES"&&message.id===id?async()=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("GMAIL",message.id,token):undefined,
     provider: "GMAIL",
     externalMessageId: messageId,
@@ -683,11 +699,12 @@ async function gmailMessage(
     body: plainBody,
     bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
     receivedAt, providerReceivedAt,
-    sourcePacketComplete: attachmentFailures.length === 0 && (acc.html?.length ?? 0) < 2 * 1024 * 1024 && plainBody.length < 2 * 1024 * 1024,
+    sourcePacketComplete: attachmentFailures.length === 0 && (acc.html?.length ?? 0) < 2 * 1024 * 1024 && plainBody.length < 2 * 1024 * 1024 && acc.plain.length < 2 * 1024 * 1024,
     attachments: accepted,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,
-  } as any);
+  } as any).catch((error:unknown)=>{if(error instanceof Error&&error.message==="HISTORICAL_BUYER_SOURCE_RETRY")return null;throw error;});
+  if(!acceptance)return {ok:false,error:"HISTORICAL_BUYER_SOURCE_RETRY"};
   if (acceptance.handled) {
     if (attachmentFailures.length > 0) {
       await writeAudit({
@@ -702,8 +719,11 @@ async function gmailMessage(
   }
 
   if (mailboxContext?.role === "PROCUREMENT") {
-    // Customer-like mail in Procurement that did not match a verified quotation
-    // thread is kept out of commercial records until it is resolved.
+    // Reading is separately scoped, local-only and never changes commercial routing.
+    // Retain the original unmatched/wrong-inbox quarantine even if read permission exists.
+    if(!mailboxContext.trial&&message.id===id){
+      await readUnmatchedProcurementMail({provider:"GMAIL",connectionId:mailboxContext.connectionId,address:mailboxContext.address,nativeId:message.id,from,subject,body:plainBody,attachments:accepted,partial:attachmentFailures.length>0});
+    }
     await writeAudit({
       action: "email.wrong_inbox_quarantined",
       entityType: "MailboxConnection",
@@ -731,12 +751,31 @@ async function gmailMessage(
     if (value) gmailHeaders[name] = value;
   }
 
+  // Scope recovery to ordinary standalone current Sales mail with a complete
+  // explicit Gmail attachment manifest. Only transient provider downloads may
+  // have been missing; unsafe formats, inline ambiguity, HTML, or changed
+  // message identity are never re-admitted by this receipt.
+  const transfer = mailboxContext?.role==="SALES" && mailboxContext.connectionId && !mailboxContext.trial &&
+    message.id===id && message.threadId && nativeDate && Number.isFinite(nativeDate.getTime()) &&
+    header(payload,"Message-ID")===messageId && singleMailboxCheckAddress(header(payload,"To"))===mailboxContext.address.toLowerCase() &&
+    !inReplyTo && !references && !acc.html && acc.plain.length<=20_000 && !omitDecorativeLogo &&
+    !Object.keys(gmailHeaders).length && proofComplete && !authoredInlineAttachmentAmbiguous &&
+    retained.length>0 && retained.length<=MAX_GMAIL_ATTACHMENTS && retained.every(a=>a.attachmentId&&!a.data&&!a.contentId&&!a.inlineContentId&&!a.explicitInline) &&
+    attachmentFailures.every(x=>/download failed \(HTTP (?:408|429|5[0-9]{2})\)\.$/.test(x)) &&
+    accepted.every(f=>retained.some(a=>a.filename===f.filename&&a.size===f.buffer.length))
+      ? await (await import("./gmailPartialTransfer")).verifiedGmailTransfer({connectionId:mailboxContext.connectionId,address:mailboxContext.address,
+        nativeId:message.id,threadId:message.threadId,envelope:[rawFrom,header(payload,"To"),subject,messageId,acc.plain.trim(),nativeDate.toISOString()],
+        parts:retained.map(a=>({id:a.attachmentId,name:a.filename,size:a.size,mime:a.mime}))})
+      : undefined;
   const result = await ingestInboundMessage({
     channel: "EMAIL",
+    gmailSalesTransfer:transfer,
     nativeSalesOrigin: mailboxContext?.role==="SALES" && mailboxContext.connectionId ? {connectionId:mailboxContext.connectionId,address:mailboxContext.address,provider:"GMAIL"} : undefined,
     externalMessageId: messageId,
     from,
     fromName: parseEmailDisplayName(rawFrom),
+    // Retain only the actual single provider recipient, never infer it from the mailbox.
+    to: singleMailboxCheckAddress(header(payload, "To")),
     subject,
     // Only genuine MIME text/plain is an alternate. An HTML-only message
     // must be normalized by the same parser that proves its authored scope.
@@ -804,8 +843,11 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string, ma
   }
   const profileData = (await profile.json()) as { historyId?: string; emailAddress?: string };
   const currentHistoryId = profileData.historyId ?? undefined;
+  const legacyProof=await bindLegacyMailbox("GMAIL",profileData.emailAddress,null);
+  if(!legacyProof)return {ok:false,processed,skipped,failed:1,detail:"Single mailbox identity could not be verified against its connected integration.",nextConfig:config};
 
   const ids: string[] = [];
+  let incompletePage=false;
 
   if (config.historyId) {
     // Incremental: only messages added since the last cursor.
@@ -843,6 +885,7 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string, ma
           }
         }
         pageToken = data.nextPageToken;
+        if(pageToken&&ids.length>=env.EMAIL_MAX_MESSAGES_PER_RUN)incompletePage=true;
       } while (pageToken && ids.length < env.EMAIL_MAX_MESSAGES_PER_RUN);
     } catch (error) {
       failures.push(error instanceof Error ? error.message : "Gmail history failed.");
@@ -875,11 +918,13 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string, ma
           messages?: Array<{ id: string }>;
           nextPageToken?: string;
         };
+        if((data.messages?.length??0)>env.EMAIL_MAX_MESSAGES_PER_RUN-ids.length)incompletePage=true;
         for (const message of data.messages ?? []) {
           ids.push(message.id);
           if (ids.length >= env.EMAIL_MAX_MESSAGES_PER_RUN) break;
         }
         pageToken = data.nextPageToken;
+        if(pageToken&&ids.length>=env.EMAIL_MAX_MESSAGES_PER_RUN)incompletePage=true;
       } while (pageToken && ids.length < env.EMAIL_MAX_MESSAGES_PER_RUN);
     } catch (error) {
       failures.push(error instanceof Error ? error.message : "Gmail list failed.");
@@ -891,7 +936,7 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string, ma
   for (let i = 0; i < unique.length; i++) {
     const id = unique[i];
     try {
-      const outcome = await gmailMessage(token, id, mailboxContext);
+      const outcome = await gmailMessage(token, id, mailboxContext,undefined,legacyProof);
       if (!outcome.ok) {
         failed += 1;
         failures.push(outcome.error);
@@ -916,9 +961,10 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string, ma
   // Mirrors the Graph sync behaviour and prevents a transient 403 from making
   // messages permanently unreadable.
   const nextConfig: Partial<EmailConfig> = {
-    historyId: failed === 0 ? (currentHistoryId ?? config.historyId) : config.historyId,
+    historyId: failed === 0 && failures.length===0 && !incompletePage && ids.length<=env.EMAIL_MAX_MESSAGES_PER_RUN ? (currentHistoryId ?? config.historyId) : config.historyId,
     accountEmail: profileData.emailAddress ?? config.accountEmail,
   };
+  if(incompletePage||ids.length>env.EMAIL_MAX_MESSAGES_PER_RUN){failed++;failures.push(SINGLE_MAILBOX_SOURCE_RETRY+" The bounded provider page was not exhausted.");}
   // Keep the watch alive whenever a sync runs; the renewal job does the same.
   const watch = await ensureGmailWatch(token);
   if (watch.ok) {
@@ -1015,7 +1061,7 @@ type MessageOutcome = {
   attachmentsFailed: number;
 };
 
-async function graphIngest(token: string, message: GraphMessage, mailboxContext: MailboxContext = null): Promise<MessageOutcome> {
+async function graphIngest(token: string, message: GraphMessage, mailboxContext: MailboxContext = null,legacyProof?:LegacyMailboxProof|null): Promise<MessageOutcome> {
   if(mailboxContext?.trial?.mode==="exclude"&&excludeIncoming(mailboxContext.trial,mailboxContext.role,message.from?.emailAddress?.address?.toLowerCase()??null,message.toRecipients?.length===1?message.toRecipients[0].emailAddress?.address?.toLowerCase()??null:null,message.subject,message.internetMessageId))return {ingested:false,ignored:true,outcome:"IGNORED",attachmentsProcessed:0,attachmentsFailed:0};
   const from = parseEmailAddress(message.from?.emailAddress?.address ?? "");
   if (!from) throw new Error("Message has no usable sender address.");
@@ -1054,9 +1100,15 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
   const nativeDate = message.receivedDateTime ? new Date(message.receivedDateTime) : null;
   const receivedAt = nativeDate && Number.isFinite(nativeDate.getTime()) ? nativeDate : new Date();
 
+  if(!mailboxContext){
+    const held=await retainLegacySingleMailbox(legacyProof??null,{nativeId:message.id,externalId:message.internetMessageId??`graph-${message.id}`,thread:message.conversationId,internetId:message.internetMessageId,inReplyTo:graphHeader(message,"In-Reply-To"),references:graphHeader(message,"References"),from,fromName:message.from?.emailAddress?.name,subject:message.subject,body:bodyTextValue,html:isHtml?message.body?.content:null,receivedAt,providerReceivedAt:providerReceivedAt??null,attachments:accepted,incomplete:attachmentFailures.length>0||!message.body||!message.body.contentType,authFailed:Object.keys(recordedAuthenticationFailure(message.internetMessageHeaders)).length>0});
+    return {ingested:held.ingested,ignored:held.ignored,outcome:held.ignored?"IGNORED":held.ingested?"OTHER":"DUPLICATE",attachmentsProcessed:accepted.length,attachmentsFailed:attachmentFailures.length};
+  }
+
   const supplierReply = await ingestSupplierReply({
     provider: "MICROSOFT365",
     loadOriginalMime:mailboxContext?.role==="PROCUREMENT"?async()=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("MICROSOFT365",message.id,token):undefined,
+    loadSentOriginalMime:mailboxContext?.role==="PROCUREMENT"?async(parent:string)=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("MICROSOFT365",parent,token):undefined,
     nativeConnectionId:mailboxContext?.connectionId,providerAuthFailed:Object.keys(recordedAuthenticationFailure(message.internetMessageHeaders)).length>0,
     providerNativeReplyId: message.id,
     externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
@@ -1070,6 +1122,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     body: bodyTextValue,
     bodyHtml: message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
     receivedAt, providerReceivedAt,
+    sourcePacketComplete: attachmentFailures.length===0 && (message.body?.content?.length??0)<2*1024*1024 && bodyTextValue.length<2*1024*1024,
     attachments: accepted,
     attachmentFetchIncomplete: attachmentFailures.length > 0,
     mailboxRole: mailboxContext?.role ?? null,
@@ -1077,7 +1130,10 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
   } as any);
   if (supplierReply.handled) {
     if (supplierReply.enqueueFailed) {
-      throw new Error("Supplier reply follow-up could not be enqueued.");
+      throw new Error(supplierReply.originalTransferRetry?"ORIGINAL_SUPPLIER_SOURCE_RETRY":"Supplier reply could not be completely retained or its follow-up queued.");
+    }
+    if(supplierReply.unassignedOriginal&&mailboxContext?.role==="PROCUREMENT"&&!mailboxContext.trial){
+      await readUnmatchedProcurementMail({provider:"MICROSOFT365",connectionId:mailboxContext.connectionId,address:mailboxContext.address,nativeId:message.id,from,subject:message.subject??null,body:bodyTextValue,attachments:accepted,partial:attachmentFailures.length>0});
     }
     if (attachmentFailures.length > 0) {
       await writeAudit({
@@ -1100,6 +1156,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
   // Customer counteroffer requests are handled before acceptance reviews so a
   // revised quotation can be issued without creating a purchase order.
   const counteroffer = await ingestCustomerCounterofferReply({
+    nativeConnectionId:mailboxContext?.connectionId,providerNativeReplyId:message.id,providerAuthFailed:Object.keys(recordedAuthenticationFailure(message.internetMessageHeaders)).length>0,providerReceivedAt,sourcePacketComplete:attachmentFailures.length===0&&(message.body?.content?.length??0)<2*1024*1024&&bodyTextValue.length<2*1024*1024,
     provider: "MICROSOFT365",
     externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
     providerThreadId: message.conversationId ?? null,
@@ -1129,6 +1186,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
   // A customer reply carrying a strong quotation reference is an acceptance,
   // not a new enquiry. It is stored for owner review; no order is created here.
   const acceptance = await ingestCustomerAcceptanceReply({
+    nativeConnectionId:mailboxContext?.connectionId,providerNativeReplyId:message.id,rawPlainBody:isHtml?null:message.body?.content??null,
     providerAuthFailed:Object.keys(recordedAuthenticationFailure(message.internetMessageHeaders)).length>0,loadOriginalMime:mailboxContext?.role==="SALES"&&message.id?async()=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("MICROSOFT365",message.id!,token):undefined,
     provider: "MICROSOFT365",
     externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
@@ -1140,7 +1198,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     fromName: message.from?.emailAddress?.name ?? null,
     subject: message.subject ?? null,
     body: bodyTextValue,
-    bodyHtml: message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
+    bodyHtml: isHtml ? (message.body?.content ?? "").slice(0, 2 * 1024 * 1024) : null,
     receivedAt, providerReceivedAt,
     sourcePacketComplete: attachmentFailures.length === 0 && (message.body?.content?.length ?? 0) < 2 * 1024 * 1024 && bodyTextValue.length < 2 * 1024 * 1024,
     attachments: accepted,
@@ -1167,6 +1225,9 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
   }
 
   if (mailboxContext?.role === "PROCUREMENT") {
+    if(!mailboxContext.trial){
+      await readUnmatchedProcurementMail({provider:"MICROSOFT365",connectionId:mailboxContext.connectionId,address:mailboxContext.address,nativeId:message.id,from,subject:message.subject??null,body:bodyTextValue,attachments:accepted,partial:attachmentFailures.length>0});
+    }
     await writeAudit({
       action: "email.wrong_inbox_quarantined",
       entityType: "MailboxConnection",
@@ -1198,6 +1259,8 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
     from,
     fromName: message.from?.emailAddress?.name ?? null,
+    // Graph's actual single recipient is needed to prove a new file in a forward.
+    to: message.toRecipients?.length === 1 ? singleMailboxCheckAddress(message.toRecipients[0]?.emailAddress?.address) : null,
     subject: message.subject ?? null,
     // Graph returns one body representation; its generic display flattening
     // is not an independent text/plain alternative for current-source proof.
@@ -1310,6 +1373,12 @@ async function syncGraph(
   });
   let scanned = 0;
   let accountEmail = config.accountEmail;
+  let legacyProof:LegacyMailboxProof|null=null;
+  if(!mailboxContext){
+    try{const profile=await graphMailboxProfile(currentToken);legacyProof=await bindLegacyMailbox("MICROSOFT365",profile.mailboxEmail,profile.id);accountEmail=legacyProof?.account;}
+    catch{return {ok:false,processed,skipped,failed:1,detail:"Single mailbox identity could not be verified.",nextConfig:config};}
+    if(!legacyProof)return {ok:false,processed,skipped,failed:1,detail:"Single mailbox identity could not be verified against its connected integration.",nextConfig:config};
+  }
   if (!accountEmail) {
     // A connection made by the pre-upgrade flow stored no mailbox address.
     try {
@@ -1349,7 +1418,7 @@ async function syncGraph(
     let response: Response;
     try {
       response = await graphFetch(url, currentToken, {
-        headers: { Prefer: 'outlook.body-content-type="text"' },
+        headers: { Prefer: mailboxContext?'outlook.body-content-type="text"':'outlook.body-content-type="html"' },
         redirect: "error",
       });
     } catch (error) {
@@ -1365,6 +1434,7 @@ async function syncGraph(
         : await getAccessToken("microsoft", { force: true });
       if (next) {
         currentToken = next;
+        if(!mailboxContext){try{const profile=await graphMailboxProfile(currentToken),rebound=await bindLegacyMailbox("MICROSOFT365",profile.mailboxEmail,profile.id);if(!rebound||JSON.stringify(rebound)!==JSON.stringify(legacyProof))return fail("Single mailbox identity changed during retry.");}catch{return fail("Single mailbox identity could not be reverified after token renewal.");}}
         continue;
       }
       return fail("Microsoft rejected the mailbox session. Reconnect Outlook in Settings.");
@@ -1419,7 +1489,7 @@ async function syncGraph(
       }
       scanned += 1;
       try {
-        const outcome = await graphIngest(currentToken, message, mailboxContext);
+        const outcome = await graphIngest(currentToken, message, mailboxContext,legacyProof);
         if (outcome.ingested) processed += 1;
         else skipped += 1;
         if (outcome.outcome === "ENQUIRY") enquiriesCreated += 1;
@@ -1473,7 +1543,7 @@ async function syncGraph(
     config.captureSentItems === true ||
     config.outboundSyncEnabled === true ||
     process.env.OUTLOOK_SENT_ITEMS_SYNC === "true";
-  if (sentEnabled) {
+  if (sentEnabled && mailboxContext) {
     const sentResult = await syncGraphSentItems(currentToken, config, accountEmail, mailboxRow);
     nextConfig.sentDeltaLink = sentResult.deltaLink;
     nextConfig.sentItemsDeltaLink = sentResult.deltaLink;
@@ -1576,6 +1646,7 @@ async function syncGraphSentItems(
         : await getAccessToken("microsoft", { force: true });
       if (next) {
         currentToken = next;
+
         continue;
       }
       return result("Outlook rejected the Sent Items session. Reconnect Outlook in Settings.");
@@ -1627,29 +1698,8 @@ async function syncGraphSentItems(
         const trial=mailboxRow?trialRoute(mailboxRow.organizationId):null;if(trial?.mode==="exclude"&&metadata.toRecipients?.length===1&&!metadata.ccRecipients?.length&&!metadata.bccRecipients?.length&&excludeTrialSent(trial,metadata.from?.emailAddress?.address,metadata.toRecipients[0].emailAddress?.address,received,metadata.subject)){continue;}
         const subject = metadata.subject ?? null;
         const internetMessageId = metadata.internetMessageId ?? null;
-        const argusHeader = (metadata.internetMessageHeaders ?? []).some(
-          (h) => h.name?.toLowerCase() === "x-argus-outbound" && /true|1|yes/i.test(h.value ?? ""),
-        );
-        const argusByMessageId = internetMessageId
-          ? await db.supplierQuote.findFirst({
-              where: { organizationId: await requireTenantId(), providerMessageId: internetMessageId },
-              select: { id: true },
-            })
-          : null;
-        const subjectTokens = [...new Set((subject?.match(/RFQ-([A-Z0-9]+)/gi) ?? []).map((m) => m.replace(/^RFQ-/i, "")))];
-        const argusByCorrelation =
-          subjectTokens.length > 0
-            ? await db.supplierQuote.findFirst({
-                where: { organizationId: await requireTenantId(), correlationToken: { in: subjectTokens } },
-                select: { id: true },
-              })
-            : null;
-        const isArgusSent = argusHeader || argusByMessageId !== null || argusByCorrelation !== null;
-        if (isArgusSent) {
-          skipped += 1;
-          continue;
-        }
-
+        // Author-controlled headers and RFQ tokens cannot discard or prove a native original.
+        // Exact delivery correlation is read-only after the opted-in source has been fetched.
         // Metadata-first: only fetch the body for mail that looks like a
         // procurement RFQ. Other Sent Items mail never downloads its body.
         if (!isProcurementSentMail(metadata)) {
@@ -1667,6 +1717,13 @@ async function syncGraphSentItems(
           throw new Error(detail || `Microsoft Graph message fetch failed (HTTP ${fullResponse.status}).`);
         }
         const full = (await fullResponse.json()) as GraphMessage;
+        const addrs=(xs:GraphMessage["toRecipients"])=>JSON.stringify((xs??[]).map(x=>x.emailAddress?.address?.trim().toLowerCase()??""));
+        if (!metadata.id || full.id !== metadata.id || typeof full.body?.content !== "string" ||
+            full.subject!==metadata.subject || (metadata.internetMessageId&&full.internetMessageId!==metadata.internetMessageId) ||
+            (metadata.conversationId&&full.conversationId!==metadata.conversationId) ||
+            (metadata.from?.emailAddress?.address&&full.from?.emailAddress?.address?.trim().toLowerCase()!==metadata.from.emailAddress.address.trim().toLowerCase()) ||
+            (metadata.toRecipients&&addrs(full.toRecipients)!==addrs(metadata.toRecipients)) ||
+            (metadata.receivedDateTime&&full.receivedDateTime&&Date.parse(metadata.receivedDateTime)!==Date.parse(full.receivedDateTime))) throw new Error("PROCUREMENT_SENT_ORIGINAL_INCOMPLETE");
 
         const from = parseEmailAddress(full.from?.emailAddress?.address ?? metadata.from?.emailAddress?.address ?? "");
         const recipients = full.toRecipients ?? metadata.toRecipients ?? [];
@@ -1675,25 +1732,12 @@ async function syncGraphSentItems(
           full.body?.contentType === "html" ? htmlToText(full.body.content ?? "") : (full.body?.content ?? "");
         const providerThreadId = full.conversationId ?? metadata.conversationId ?? null;
         const internetMessageIdFinal = full.internetMessageId ?? internetMessageId;
-        const text = `${subject ?? ""}\n${bodyTextValue}`;
-        const correlationTokens = [...new Set((text.match(/RFQ-([A-Z0-9]+)/gi) ?? []).map((m) => m.replace(/^RFQ-/i, "")))];
-        const argusByCorrelationBody =
-          correlationTokens.length > 0
-            ? await db.supplierQuote.findFirst({
-                where: { organizationId: await requireTenantId(), correlationToken: { in: correlationTokens } },
-                select: { id: true },
-              })
-            : null;
-        if (argusByCorrelationBody) {
-          skipped += 1;
-          continue;
-        }
-
         const capture = await captureProcurementEmail({
           provider: "MICROSOFT365",
+          ...(mailboxRow&&metadata.id?{providerOriginal:{connectionId:mailboxRow.id,nativeId:metadata.id,bodyType:full.body?.contentType??"text",rawBody:full.body?.content??"",cc:(full.ccRecipients??metadata.ccRecipients??[]).map(r=>r.emailAddress?.address??""),bcc:(full.bccRecipients??metadata.bccRecipients??[]).map(r=>r.emailAddress?.address??""),hasAttachments:full.hasAttachments??metadata.hasAttachments??null}}:{}),
           externalMessageId: internetMessageIdFinal ?? `graph-sent-${metadata.id}`,
           direction: "OUTBOUND",
-          from: (from ?? accountEmail ?? "").trim() || (accountEmail ?? ""),
+          from: from?.trim()??"",
           fromName: full.from?.emailAddress?.name ?? metadata.from?.emailAddress?.name ?? null,
           to: toAddress || "",
           subject,
@@ -1702,13 +1746,14 @@ async function syncGraphSentItems(
           internetMessageId: internetMessageIdFinal,
           inReplyTo: null,
           references: null,
-          receivedAt: full.receivedDateTime || metadata.receivedDateTime ? new Date((full.receivedDateTime ?? metadata.receivedDateTime) as string) : new Date(),
+          receivedAt: new Date(received),
           enquiryId: null,
           enquiryItemId: null,
           supplierId: null,
           buyerId: null,
           buyerEmail: from ?? accountEmail ?? null,
         });
+        if (!capture.ok) throw new Error("PROCUREMENT_ORIGINAL_REPLAY_CONFLICT");
         if (capture.duplicate) skipped += 1;
         else processed += 1;
       } catch (error) {
@@ -1896,13 +1941,13 @@ export async function renewEmailSubscriptions(): Promise<{ ok: boolean; detail: 
   return { ok: true, detail: subscription.detail };
 }
 
-async function syncZoho(token: string, config: EmailConfig, trigger: string): Promise<InternalSyncResult> {
+async function syncZoho(token: string, config: EmailConfig, trigger: string, scope?: ZohoMailboxScope): Promise<InternalSyncResult> {
   let processed = 0;
   let skipped = 0;
   let failed = 0;
   const failures: string[] = [];
 
-  const profile = await zohoMailboxProfile(token);
+  const profile = await zohoMailboxProfile(token, scope);
   if (!profile) {
     return {
       ok: false,
@@ -1916,7 +1961,7 @@ async function syncZoho(token: string, config: EmailConfig, trigger: string): Pr
   const accountEmail = profile.mailboxEmail;
 
   const max = env.EMAIL_MAX_MESSAGES_PER_RUN;
-  const out = await syncZohoInbox({ token, accountId: profile.accountId, config: config as Record<string, unknown>, maxMessages: max });
+  const out = await syncZohoInbox({ token, accountId: profile.accountId, config: config as Record<string, unknown>, maxMessages: max, scope });
   processed = out.processed;
   skipped = out.skipped;
   failed = out.failed;

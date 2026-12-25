@@ -1,14 +1,15 @@
+import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
 import {it,expect} from "vitest";
 import {randomUUID} from "node:crypto";
 import {db} from "../src/lib/db";
 import {runWithTenant} from "../src/lib/tenant";
-import {ingestInboundMessage,processInboundMessage} from "../src/lib/workflow/enquiry";
+import {ingestInboundMessage} from "../src/lib/workflow/enquiry";
 import {runNextJob} from "../src/lib/workflow/process";
 import {hasPassiveProductRouting} from "../src/lib/workflow/passiveProductRouting";
 import {updateEnquiryItemValues,updateManualItemFields} from "../src/lib/workflow/itemEdit";
 import {getOwnerWorkQueue} from "../src/lib/workflow/ownerWorkQueue";
 
-it("completes an intake read without owner work but keeps technical facts, operational alerts and final approval",async()=>{
+it("completes an already-classified pre-cutover read without owner work but keeps technical facts, operational alerts and final approval",async()=>{
  await runWithTenant({organizationId:"org_mfbmt",source:"test"},async()=>{
   const buyer="buyer-routing@example.invalid"; const now=new Date();
   await db.contact.create({data:{kind:"CUSTOMER",email:buyer}});
@@ -17,7 +18,7 @@ it("completes an intake read without owner work but keeps technical facts, opera
   async function read(body:string,subject:string) {
     const externalMessageId=randomUUID();
     const {messageId}=await ingestInboundMessage({channel:"EMAIL",externalMessageId,from:buyer,subject:"Request for quotation "+subject,body});
-    const {enquiryId}=await processInboundMessage(messageId); expect(enquiryId).toBeTruthy();
+    const enquiryId=await seedPreCutoverClassifiedEnquiryForRegression("org_mfbmt",messageId,"previously-classified");
     const expected=await db.backgroundJob.findFirstOrThrow({where:{idempotencyKey:"extract:"+enquiryId}});
     expect(await runNextJob("passive-routing",{organizationId:"org_mfbmt",types:["EXTRACT_ENQUIRY"]})).toMatchObject({jobId:expected.id,outcome:"completed"});
     const row=await db.enquiry.findUniqueOrThrow({where:{id:enquiryId!},include:{items:{where:{retiredAt:null}}}});

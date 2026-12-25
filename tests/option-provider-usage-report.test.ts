@@ -98,10 +98,22 @@ it("distinguishes recorded free calls from missing AI valuation in reports and t
  });
 });
 it("keeps missing provider counters unknown, and rejected foreign-source records do not add requests",async()=>{
+ // Read-only historical report contract. The fixture represents a persisted
+ // pre-cutover source/line; no old worker or live discovery is invoked.
+ async function retainedHistorical(organizationId:string,quantity:number){
+  expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");
+  const fetch=vi.fn(async()=>{throw Error("No network for historical report")});vi.stubGlobal("fetch",fetch);
+  const {messageId}=await ingestInboundMessage({channel:"EMAIL",externalMessageId:randomUUID(),from:buyer,subject:"Archived request for quotation",body:"Please quote "+a+" "+quantity+"NOS"});
+  const message=await db.message.findFirstOrThrow({where:{organizationId,id:messageId,enquiryId:null}});expect(message.bodyHash).toBeTruthy();
+  const enq=await db.enquiry.create({data:{organizationId,publicRef:"ARCHIVE-"+randomUUID(),channel:"EMAIL",conversationId:message.conversationId,customerEmail:buyer,rawText:message.body??"",classification:"RFQ",status:"READY"}});
+  const line=await db.enquiryItem.create({data:{organizationId,enquiryId:enq.id,description:a,quantity,unit:"NOS",sourceKey:"archive-line-"+message.id}});
+  const bound=await db.message.update({where:{id:message.id},data:{enquiryId:enq.id,classification:"RFQ",classificationSource:"rules",processingStatus:"PROCESSED"}});
+  expect(fetch).not.toHaveBeenCalled();return {enquiryId:enq.id,line,message:bound};
+ }
  const local=await tenant(),foreign=await tenant();
- const foreignRow=await runWithTenant({organizationId:foreign,source:"test"},()=>intake(foreign,a,1,false));
+ const foreignRow=await runWithTenant({organizationId:foreign,source:"test"},()=>retainedHistorical(foreign,1));
  await runWithTenant({organizationId:local,source:"test"},async()=>{
-  const {enquiryId,line,message}=await intake(local,a,30,false);
+  const {enquiryId,line,message}=await retainedHistorical(local,30);
   const event={organizationId:local,enquiryId,enquiryItemId:line.id,sourceMessageId:message.id,
    sourceKey:line.sourceKey!,sourceBodyHash:message.bodyHash!,phase:"INITIAL" as const,requestLimit:1};
   await recordOptionProviderUsage({...event,providerRequests:null,reusedProviderResponses:null});

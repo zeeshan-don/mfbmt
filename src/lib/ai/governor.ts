@@ -16,7 +16,7 @@ type ReviewOptions = {
   timeoutMs?: number;
 };
 type Failure = "unconfigured" | "budget" | "unavailable" | "invalid";
-export type GovernorResult<T> = { ok: true; data: T } | { ok: false; reason: Failure };
+export type GovernorResult<T> = { ok: true; data: T } | { ok: false; reason: Failure; diagnostic?: string };
 
 const ENDPOINT = "https://api.openai.com/v1/chat/completions";
 const MAX_PROMPT_CHARS = 100_000;
@@ -38,16 +38,16 @@ export async function reviewWithGovernor<S extends z.ZodTypeAny>(
 ): Promise<GovernorResult<z.infer<S>>> {
   const model = env.AI_GOVERNOR_MODEL.trim();
   const apiKey = env.AI_GOVERNOR_OPENAI_API_KEY.trim();
-  if (!governorEnabled() || !apiKey || !model || !getTenantId()) return { ok: false, reason: "unconfigured" };
+  if (!governorEnabled() || !apiKey || !model || !getTenantId()) return { ok: false, reason: "unconfigured", diagnostic: !governorEnabled() ? "DISABLED" : !apiKey ? "MISSING_CREDENTIAL" : !model ? "MISSING_MODEL" : "NO_TENANT" };
   if (options.system.length + options.user.length > MAX_PROMPT_CHARS) return { ok: false, reason: "invalid" };
-  if (active >= MAX_ACTIVE || Date.now() < retryAfter) return { ok: false, reason: "unavailable" };
+  if (active >= MAX_ACTIVE || Date.now() < retryAfter) return { ok: false, reason: "unavailable", diagnostic: active >= MAX_ACTIVE ? "CONCURRENCY_LIMIT" : "PROVIDER_COOLDOWN" };
 
   const started = Date.now();
   active++;
   try {
     const budget = await aiBudgetStatus().catch(() => null);
-    if (!budget?.allowed) return { ok: false, reason: "budget" };
-    if (Date.now() < retryAfter) return { ok: false, reason: "unavailable" };
+    if (!budget?.allowed) return { ok: false, reason: "budget", diagnostic: budget?.reason ?? "BUDGET_UNAVAILABLE" };
+    if (Date.now() < retryAfter) return { ok: false, reason: "unavailable", diagnostic: "PROVIDER_COOLDOWN" };
 
     const response = await fetch(ENDPOINT, {
       method: "POST",
@@ -70,7 +70,7 @@ export async function reviewWithGovernor<S extends z.ZodTypeAny>(
         const wait = Number(response.headers.get("Retry-After"));
         retryAfter = Date.now() + Math.max(COOLDOWN_MS, Math.min(5 * 60_000, Number.isFinite(wait) ? wait * 1_000 : 0));
       }
-      return { ok: false, reason: "unavailable" };
+      return { ok: false, reason: "unavailable", diagnostic: "HTTP_" + response.status };
     }
 
     const payload = (await response.json()) as {
@@ -103,8 +103,8 @@ export async function reviewWithGovernor<S extends z.ZodTypeAny>(
       error: verdict.success ? null : "Governor did not return a complete, valid verdict.",
     });
     return verdict.success ? { ok: true, data: verdict.data } : { ok: false, reason: "invalid" };
-  } catch {
-    return { ok: false, reason: "unavailable" };
+  } catch (error) {
+    return { ok: false, reason: "unavailable", diagnostic: error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name) ? "TIMEOUT" : "REQUEST_OR_USAGE_ERROR" };
   } finally {
     active--;
   }

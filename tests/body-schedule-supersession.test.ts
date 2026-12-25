@@ -1,8 +1,9 @@
+import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { JOB_TYPES } from "../src/lib/constants";
 import { db } from "../src/lib/db";
-import { extractEnquiryById, ingestInboundMessage, processInboundMessage } from "../src/lib/workflow/enquiry";
+import { extractEnquiryById, ingestInboundMessage } from "../src/lib/workflow/enquiry";
 import { bodySupersessionIssue } from "../src/lib/workflow/verifiedBodySupersession";
 
 const source=[
@@ -21,9 +22,8 @@ async function withEarlierAiRead(overrides: {
   const {messageId}=await ingestInboundMessage({
     channel:"EMAIL",externalMessageId:externalId,from,subject:"Request for quotation",body:source,
   });
-  const accepted=await processInboundMessage(messageId);
-  expect(accepted.enquiryId).toBeTruthy();
-  const enquiryId=accepted.enquiryId!;
+  // These rows and their owner edits already existed before the native cutover.
+  const enquiryId=await seedPreCutoverClassifiedEnquiryForRegression("org_mfbmt",messageId,"previously-classified");
   const rows=await Promise.all(["Bench clamp","AI guessed wrong part"].map((description,i)=>db.enquiryItem.create({data:{
     enquiryId,lineNo:i+1,description,quantity:9,unit:"pcs",sourceRef:"Email body",
     sourceKey:JSON.stringify(["legacy","Email body","old-ai-"+i]),specSource:i===1?overrides.specSource??"EXTRACTED":"EXTRACTED",
@@ -43,7 +43,7 @@ async function state(enquiryId:string) {
   return db.enquiryItem.findMany({where:{enquiryId},orderBy:{lineNo:"asc"}});
 }
 
-describe("complete wrapped original body replaces only untouched provisional AI lines",()=>{
+describe("pre-cutover classified enquiry: complete wrapped original replaces only untouched provisional AI lines",()=>{
   it("atomically archives duplicate-prone fallback lines, preserves their history and yields stable proof IDs on retry",async()=>{
     const {enquiryId,ids,rows}=await withEarlierAiRead();
     expect(await extractEnquiryById(enquiryId)).toMatchObject({items:3,requiresReview:true});

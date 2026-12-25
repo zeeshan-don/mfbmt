@@ -59,6 +59,17 @@ function cardMatches(card:NonNullable<ReturnType<typeof readClosedCard>>,authore
    (!authored.amount || procurementUnit(authored.amount[2])===card.unit);
 }
 
+// Shared deterministic literals for the native locally verified reader. Neither
+// helper supplies permission, quantity from the picture, or an OCR confidence claim.
+export function authoredSingleCardLiterals(body:string){
+ const a=readAuthoredCardRequest(body);if(!a?.amount||!procurementUnit(a.amount[2]))return null;
+ const {id,title,amount,fileRef,lines}=a;
+ return {materialNumber:id[1],description:title[1],quantityText:amount[1],unitText:amount[2],filename:fileRef[1],idSourceLine:lines[1].line,descriptionSourceLine:lines[2].line,amountSourceLine:lines[3].line,roleSourceLine:lines[4].line};
+}
+export function corroborateClosedMaterialCard(body:string,filename:string,raw:string){
+ const a=readAuthoredCardRequest(body),card=readClosedCard(raw),literals=authoredSingleCardLiterals(body);
+ return a&&card&&literals&&same(filename,a.fileRef[1])&&cardMatches(card,a)?{...literals,cardUnit:card.unit}:null;
+}
 /** Exact positive path: authored role, ID and quantity agree with one original. */
 export function proveAuthoredSingleCardDemand(input:{
  messageId:string;body:string;attachments:Packet["attachments"];readings:Packet["readings"];

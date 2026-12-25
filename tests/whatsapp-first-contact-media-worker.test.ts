@@ -12,6 +12,8 @@ import {runWithTenant} from "../src/lib/tenant";
 import {activeEnquiryRows} from "../src/lib/commercial/overview";
 import {getOwnerWorkQueue} from "../src/lib/workflow/ownerWorkQueue";
 import {runNextJob} from "../src/lib/workflow/process";
+import {authorizedNativeWhatsAppFixture,recordingNativeWaPlanner} from "./fixtures/nativeWaRecording";
+import {caseRequestSource} from "../src/lib/procurement/responsesAgent";
 
 const phone="12025550106", accountA="100000000000071",accountB="100000000000072",business="100000000000079";
 const providerMedia="100000005071088";
@@ -41,12 +43,14 @@ it.skipIf(process.env.ARGUS_TEST_WHATSAPP_MEDIA!=="1")("keeps a native first-tim
    if(u===mediaURL){fetches.push("bytes");return new Response(Uint8Array.from(original),{headers:{"Content-Type":"image/png","Content-Length":String(original.length)}});}
    attempts.push(new URL(u).hostname);throw Error("Unrecognised provider request");
  });
+ const planner=recordingNativeWaPlanner(new Map([[caption,{body:caption,disposition:"DEMAND",rows:fixtures.map(([description,q],i)=>({sourceLine:i+1,description,quantityText:String(q),unitText:"PCS"}))}]]),(input,init)=>stub.getMockImplementation()!(input,init));
+ vi.stubEnv("ARGUS_LOCAL_TABLE_OCR_DATA",path.resolve("eng.traineddata"));
  const tenant=(organizationId:string)=>({organizationId,source:"test" as const});
  const setup=async(label:string,num:string,known:boolean)=>{
   const org=await rawDb.organization.create({data:{name:"Media "+label,slug:"fixture-media-"+label+"-"+randomUUID(),country:"AE",inventoryMode:"STOCK_FIRST"}});
   await runWithTenant(tenant(org.id),async()=>{
    await saveIntegration({key:"WHATSAPP",status:"CONNECTED",config:{source:"SYNTHETIC_QA"},secrets:{ACCESS_TOKEN:"tenant-"+label+"-media-test",PHONE_NUMBER_ID:num,WABA_ID:business}});
-   await db.sourcingPolicy.create({data:{organizationId:org.id,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false,pausedAt:new Date(),sourcingMode:"LEGACY_ENQUIRY"}});
+   await authorizedNativeWhatsAppFixture(org.id,num);
    if(known)await db.contact.create({data:{phone:"+"+phone,kind:"CUSTOMER",name:"Account A buyer"}});
   });
   return org.id;
@@ -81,9 +85,9 @@ it.skipIf(process.env.ARGUS_TEST_WHATSAPP_MEDIA!=="1")("keeps a native first-tim
    const persisted=file?await readAttachment(file.storagePath):null;
    const c=await db.contact.findUniqueOrThrow({where:{id:enquiry.contactId!}});
    return {enquiry:enquiry.id,message:m.id,role:m.toPhoneNumberId,status:m.processingStatus,reason:enquiry.reviewReason,intent:m.classification,
-    contact:{id:c.id,kind:c.kind},files:enquiry.attachments.map(f=>({id:f.id,m:f.messageId,e:f.enquiryId,digest:f.sha256,size:f.sizeBytes,
+    contact:{id:c.id,kind:c.kind},nativeReceipt:JSON.parse(m.rawMeta??"{}").whatsappNativeImageReceipt,files:enquiry.attachments.map(f=>({id:f.id,m:f.messageId,e:f.enquiryId,digest:f.sha256,size:f.sizeBytes,mimeType:f.mimeType,
      detectedFormat:f.detectedFormat,text:f.textExtract,metadata:JSON.parse(f.metadataJson??"{}")})),
-    sameBytes:persisted?.equals(original)??false,items:enquiry.items.map(r=>[r.description,r.quantity,r.unit]),extracted:JSON.parse(enquiry.extractedJson??"{}"),
+    sameBytes:persisted?.equals(original)??false,items:enquiry.items.map(r=>[r.description,r.quantity,r.unit]),proofs:enquiry.items.map(r=>JSON.parse(r.extractedJson??"{}")),stock:enquiry.items.map(r=>JSON.parse(r.matchedStockJson??"{}").coverage?.status),extracted:JSON.parse(enquiry.extractedJson??"{}"),
     owner:(await getOwnerWorkQueue({limit:100})).items.map(q=>q.kind),
     counts:[await db.enquiry.count(),await db.attachment.count(),await db.backgroundJob.count(),await db.webhookEvent.count(),await db.outboundMessage.count(),await db.sourcingMessage.count()]};
   });
@@ -93,27 +97,26 @@ it.skipIf(process.env.ARGUS_TEST_WHATSAPP_MEDIA!=="1")("keeps a native first-tim
   const unrelated=await runWithTenant(tenant(A),async()=>({messages:await db.message.count(),files:await db.attachment.count(),
    contact:await db.contact.findFirst({select:{id:true,kind:true}})}));
   writeFileSync(path.join(dir,"whatsapp-first-contact-media.json"),JSON.stringify({pin:process.env.ARGUS_INTEGRATION_SHA,
-   pre,after,replay,unrelated,fetches,attempts,ingested,extracted},null,2));
+   pre,after,replay,unrelated,fetches,attempts,ingested,extracted,modelFixtureTrace:planner.trace},null,2));
   expect(ingested).toMatchObject({outcome:"completed"});expect(extracted).toMatchObject({outcome:"completed"});
   expect(after).toMatchObject({intent:"RFQ",contact:{kind:"UNKNOWN"},sameBytes:true,
-   files:[{m:pre.id,e:after.enquiry,digest:sum,size:original.length,detectedFormat:"PNG"}]});
+   files:[{m:pre.id,e:after.enquiry,digest:sum,size:original.length,mimeType:"image/png"}]});
   expect(unrelated).toMatchObject({messages:0,files:0,contact:{kind:"CUSTOMER"}});
   expect(unrelated.contact?.id).not.toBe(after.contact.id);
   expect(fetches).toEqual(["metadata","bytes"]);expect(attempts).toEqual([]);expect(replay).toEqual(after);
   expect(after.counts.slice(-2)).toEqual([0,0]);
-  expect(after.status).toBe("NEEDS_REVIEW");expect(after.owner).toEqual([]);expect(after.items).toEqual([]);
-  expect(after.extracted.argusWaImageProof).toMatchObject({messageId:after.message,externalId:requestId,receivingNumber:accountB,
-    receipt:{mediaId:providerMedia,sha256:sum,attachmentId:after.files[0].id}});
-  expect(after.extracted.firstContactProducts.rows.map((r:{description:string;quantity:number;unit:string})=>[r.description,r.quantity,r.unit]))
-   .toEqual(fixtures.map(([p,q])=>[p,q,"PCS"]));
-  expect(after.extracted.firstContactProducts.rows.map((r:{catalogue:{available:number|null}})=>r.catalogue.available)).toEqual([null,null]);
+  expect(after.owner).toEqual([]);expect(after.items).toEqual(fixtures.map(([description,q])=>[description,q,"pcs"]));
+  expect(after.nativeReceipt).toMatchObject({mediaId:providerMedia,sha256:sum,attachmentId:after.files[0].id});
+  expect(after.proofs).toEqual(fixtures.map((_,i)=>expect.objectContaining({engine:"RESPONSES",sourceId:after.message,sourceLine:i+1,unitText:"PCS",raster:expect.objectContaining({attachmentId:after.files[0].id,sha256:sum,frame:1})})));
+  expect(after.stock).toEqual(["UNKNOWN","UNKNOWN"]);
   const panel=await runWithTenant(tenant(B),()=>activeEnquiryRows(10));
-  expect(panel.find(r=>r.id===after.enquiry)).toMatchObject({itemCount:2,stageLabel:"WhatsApp products read locally"});
-  // An intake proof no longer current must not suppress a genuine operational exception.
+  expect(panel.find(r=>r.id===after.enquiry)).toMatchObject({itemCount:2});
+  // Revocation of the exact signed provider receipt prevents further source use,
+  // even when the prior local OCR proof is still stored.
   await runWithTenant(tenant(B),async()=>{
    await db.webhookEvent.updateMany({where:{provider:"WHATSAPP",externalId:requestId},data:{status:"FAILED"}});
-   expect((await getOwnerWorkQueue({limit:100})).items.map(a=>a.kind)).toContain("ENQUIRY_REVIEW");
+   const denied=await caseRequestSource(db,B,{enquiryId:after.enquiry,jobId:"",workerId:"",attempt:0});expect(denied.data).toBeNull();
    await db.webhookEvent.updateMany({where:{provider:"WHATSAPP",externalId:requestId},data:{status:"QUEUED"}});
   });
- }finally{stub.mockRestore();Object.assign(env,prior);await rawDb.$disconnect();}
+ }finally{planner.restore();stub.mockRestore();Object.assign(env,prior);await rawDb.$disconnect();}
 },300_000);

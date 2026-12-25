@@ -28,6 +28,7 @@ function renderPdf(input: {
   lines: Array<{ description: string; detail?: string | null; quantity: string; unit: string; unitPrice: string; lineTotal: string }>;
   currency: string;
   subtotal: number;
+  supplierShipment?:number;
   taxLabel?: string | null;
   taxAmount: number;
   total: number;
@@ -122,7 +123,8 @@ function renderPdf(input: {
       doc.text("Subtotal", totalsX, y, { width: totalsWidth * 0.5 });
       doc.text(money(input.subtotal, input.currency), totalsX, y, { width: totalsWidth, align: "right" });
       y += 14;
-      if (input.taxAmount > 0) {
+      if(input.supplierShipment!==undefined){doc.text("Supplier freight",totalsX,y,{width:totalsWidth*0.5});doc.text(money(input.supplierShipment,input.currency),totalsX,y,{width:totalsWidth,align:"right"});y+=14;}
+      if (input.taxAmount > 0 || input.supplierShipment!==undefined) {
         doc.text(input.taxLabel || "Tax", totalsX, y, { width: totalsWidth * 0.5 });
         doc.text(money(input.taxAmount, input.currency), totalsX, y, { width: totalsWidth, align: "right" });
         y += 14;
@@ -221,6 +223,7 @@ export async function buildPurchaseOrderPdfBuffer(purchaseOrderId: string): Prom
     include: { lines: { orderBy: { lineNo: "asc" } }, supplier: true, salesOrder: true },
   });
   if (!po) return { ok: false, error: "Purchase order not found." };
+  const shipment=await(await import("../procurement/partnerPurchase")).currentPurchaseShipment(db,po.organizationId,po);if(!shipment.ok)return {ok:false,error:shipment.error};
   const org = await db.organization.findUnique({ where: { id: po.organizationId } });
   if (!org) return { ok: false, error: "Organization not found." };
   const buffer = await renderPdf({
@@ -246,6 +249,7 @@ export async function buildPurchaseOrderPdfBuffer(purchaseOrderId: string): Prom
     })),
     currency: po.currency,
     subtotal: Number(po.subtotal),
+    ...(shipment.charge?{supplierShipment:Number(shipment.charge.amount)}:{}),
     taxLabel: org.taxLabel,
     taxAmount: Number(po.taxAmount),
     total: Number(po.total),

@@ -610,6 +610,19 @@ export async function ensurePurchaseOrdersForSalesOrder(
     group.lines.push(selection);
     newGroups.set(supplierId, group);
   }
+  let anySupplierShipment=false,foreignProposed=false;
+  if(actor.draftOnly){
+    const partner=await import("../procurement/partnerPurchase");
+    for(const group of newGroups.values()){
+      const facts=await Promise.all(group.lines.map(s=>partner.purchaseFact(db,order.organizationId,enquiryId,s.supplierOfferId,group.supplierId)));
+      if(facts.some(f=>f?.currency!=="AED"))foreignProposed=true;
+      if(facts.some(f=>!f)){await addEvent(enquiryId,"purchase_order.blocked",{salesOrderId,reason:"Current supplier price and shipment evidence could not be verified."});return [];}
+      try{const charge=partner.supplierShipmentCharge(facts.filter(f=>f!==null));if(charge){anySupplierShipment=true;group.total+=Number(charge.amount);}}
+      catch{await addEvent(enquiryId,"purchase_order.blocked",{salesOrderId,reason:"A supplier shipment cannot combine different quote scopes or payees."});return [];}
+    }
+    if(anySupplierShipment&&policy.maxEnquiryExposureAed!=null&&otherPos.some(p=>p.currency!=="AED")){await addEvent(enquiryId,"purchase_order.blocked",{salesOrderId,reason:"Existing foreign-currency purchase exposure cannot be safely compared with this AED shipment commitment."});return [];}
+    if(anySupplierShipment&&(policy.maxEnquiryExposureAed!=null||policy.maxOrderValueAed!=null)&&foreignProposed){await addEvent(enquiryId,"purchase_order.blocked",{salesOrderId,reason:"Shipment-inclusive exposure requires verified AED amounts for each proposed supplier order."});return [];}
+  }
   const existingExposure = otherPos.reduce((sum, po) => sum + Number(po.total), 0);
   const newExposure = [...newGroups.values()].reduce((sum, group) => sum + group.total, 0);
   if (policy.maxEnquiryExposureAed != null && existingExposure + newExposure > policy.maxEnquiryExposureAed) {

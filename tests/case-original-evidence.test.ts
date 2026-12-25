@@ -150,3 +150,12 @@ it("selected-original binding requires exact membership and full grant, even for
  expect(fake.read).not.toHaveBeenCalled();t.p.attachments[0].scope="EXCLUDE_VERIFIED_DECORATION";expect(await check()).toBeNull();
  expect(await authorizeCaseOriginalSelection(org,enq,t.src,{...t.a,id:"unrelated"})).toBeNull();
 });
+it("keeps an intact original's failed JPEG payload as recoverable operational failure, distinct from structural rejection",async()=>{
+ const t=await make(await img());
+ const jpeg=vi.spyOn(sharp.prototype,"jpeg").mockImplementationOnce(()=>{throw Error("Synthetic configured JPEG encoder error");});
+ expect((await t.run()).code).toBe("ORIGINAL_INSPECTION_UNAVAILABLE");expect(jpeg).toHaveBeenCalledTimes(1);
+ expect((await t.run()).code).toBe("ORIGINAL_RASTER_EVIDENCE"); // exact same current source/grant/bytes, no mutation
+ jpeg.mockRestore();
+ const invalid=await make(await sharp({create:{width:1,height:1,channels:3,background:"#000"}}).png().toBuffer());
+ expect((await invalid.run()).code).toBe("ORIGINAL_NO_SAFE_VIEW");
+});

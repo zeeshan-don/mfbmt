@@ -1,6 +1,7 @@
 import {afterEach,describe,expect,it,vi} from "vitest";
 import {generateKeyPairSync,sign} from "node:crypto";
 import {bodySha} from "../src/lib/procurement/firmEvidenceWire";
+import {procurementRequestSourceVersion} from "../src/lib/procurement/requestSourceVersion";
 import {captureOrdinaryBuyerBindings,partnerAuthorityState,verifiedPartnerOffer,type FirmClient} from "../src/lib/procurement/signedOfferAuthority";
 
 vi.mock("../src/lib/tenant",()=>({requireTenantId:async()=>"ws-a"}));
@@ -11,10 +12,10 @@ const org="ws-a",buyer="buyer@buyer.test",seller="sales@supplier.test",sales="sa
 const k={org,enquiryId:"e1",threadId:"t1",itemId:"i1",replyId:"r1",eventId:"v1",price:"2",currency:"AED"};
 const enc=(x:unknown)=>Buffer.from(JSON.stringify(x)).toString("base64url");
 
-function fixture(){
- const now=Date.now(),sentAt=new Date(now-60_000),receivedAt=new Date(now-30_000),checkedAt=new Date(now-90_000),old=new Date(now-120_000),earlier=new Date(now-180_000);
+function fixture(literalWording=wording){
+ const wording=literalWording,now=Date.now(),sentAt=new Date(now-60_000),receivedAt=new Date(now-30_000),checkedAt=new Date(now-90_000),old=new Date(now-120_000),earlier=new Date(now-180_000);
  const policy={enabled:true,processor:"OPENAI_RESPONSES",allowCommercialData:true,allowProcurementText:true,allowFirmCommercialEvidence:true,allowSalesText:true,mailbox:sales,procurementMailbox:proc,receivingLocation:"Warehouse A",permittedSupplierPaymentTerms:["NET 30"],ordinaryOfferContacts:[{supplierId:"s1",address:seller,domain:"supplier.test",from:earlier.toISOString(),until:new Date(now+3600_000).toISOString()}]};
- const raw=wording+" - 12 PCS",m={id:"m1",body:"Please quote:\n"+raw,bodyHash:"",subject:"Request for quotation",rawMeta:JSON.stringify({nativeSalesOrigin:{connectionId:"sales-box",address:sales,provider:"GMAIL"}}),fromAddress:buyer,bodyRetained:true,skipReason:null,receivedAt:earlier,attachments:[]};
+ const raw=wording+" - 12 PCS",m={id:"m1",body:"Please quote:\n"+raw,bodyHash:"",bodyTablesJson:null as string|null,subject:"Request for quotation",rawMeta:JSON.stringify({nativeSalesOrigin:{connectionId:"sales-box",address:sales,provider:"GMAIL"}}),fromAddress:buyer,bodyRetained:true,skipReason:null,receivedAt:earlier,attachments:[]};
  m.bodyHash=bodySha(m.body);
  const sv=bodySha(JSON.stringify([m.id,m.bodyHash,bodySha(m.subject),[],bodySha(m.rawMeta)]));
  const frozen={enquiryItemId:"i1",lineNo:2,description:wording,quantity:12,unit:"PCS",toSource:12,fromStock:0,supplierIds:["s1"]};
@@ -103,4 +104,44 @@ describe("ordinary native exact buyer catalogue authority",()=>{
   ["missing stock proof",(f:ReturnType<typeof fixture>)=>{f.item.matchedStockJson="{}"}],
   ["signed-supplier without buyer catalogue",(f:ReturnType<typeof fixture>)=>f.ordinary(false)]
  ] as const)("holds %s",async(_name,change)=>{const f=fixture();vi.stubEnv("ARGUS_COMMERCIAL_EVIDENCE_PUBLIC_KEYS","");expect(await f.freeze()).toHaveLength(1);change(f);expect(await f.verify()).toBeNull();});
+});
+it("ordinary offer authority cannot reuse a previous source hash after provider-table metadata changes",async()=>{
+ vi.stubEnv("ARGUS_COMMERCIAL_EVIDENCE_PUBLIC_KEYS","");
+ const f=fixture(),old=procurementRequestSourceVersion(f.m);expect(await f.freeze()).toHaveLength(1);expect(await f.verify()).not.toBeNull();
+ expect(old).toBe(bodySha(JSON.stringify([f.m.id,f.m.bodyHash,bodySha(f.m.subject),[],bodySha(f.m.rawMeta)])));
+ f.m.bodyTablesJson=JSON.stringify([{header:["Description","Qty","Unit"],rows:[{cells:["Different requirement","999","PCS"]}]}]);
+ expect(procurementRequestSourceVersion(f.m)).not.toBe(old);
+ expect(await f.verify()).toBeNull();
+ expect(await f.freeze()).toEqual([]);
+});
+// Neither mutable policy/catalogue metadata nor a seller's web listing is the
+// independently source-bound buyer product/stock authority. Exercise the exact
+// current ordinary RFQ-time binder and subsequent quote verifier, not the retired
+// options workflow or a fabricated public result as a commercial offer.
+it("editable standing SKU aliases and matching public listing do not replace an exact native physical binding",async()=>{
+ vi.stubEnv("ARGUS_COMMERCIAL_EVIDENCE_PUBLIC_KEYS","");
+ const f=fixture(),forged={purpose:"INDEPENDENTLY_VERIFIED",exact:true,authenticated:true,sku:f.p.sku,sellerSku:f.rel.sku,unit:"PCS",quantity:12};
+ f.rel.specs=JSON.stringify(forged);f.p.specs=JSON.stringify(forged);Object.assign(f.rel,{sourceUrl:"https://supplier.test/catalogue/washer"});
+ const stock=JSON.parse(f.item.matchedStockJson);
+ f.item.matchedStockJson=JSON.stringify({...stock,coverage:{...stock.coverage,basis:"EDITABLE_ALIAS",match:"EXACT"}});
+ expect(await f.freeze()).toEqual([]);expect(await f.verify()).toBeNull();expect(f.tx.product.findMany).not.toHaveBeenCalled();
+ // Even correct-looking current catalogue/web evidence cannot retroactively
+ // install a buyer binding once the supplier RFQ is frozen without it.
+ f.item.matchedStockJson=JSON.stringify(stock);
+ expect(await f.verify()).toBeNull();
+ expect(await f.freeze()).toHaveLength(1);expect(await f.verify()).not.toBeNull();
+});
+it("an exact authored maker/part literal still does not authorize an unbound seller technical SKU crosswalk",async()=>{
+ vi.stubEnv("ARGUS_COMMERCIAL_EVIDENCE_PUBLIC_KEYS","");
+ const f=fixture("Synthetic Works SPE-1670 Heavy Hex Bolt M16 x 70 full thread grade 8.8");
+ f.p.sku="BUYER-SPE-1670";f.rel.sku="SPE-1670";f.claim.lines[0].sellerSku="SPE-1670";
+ // Matching literal maker/part on both sides and public first-party wording
+ // are not the relation to the uniquely buyer-matched physical product.
+ const verifiedRelation={...f.rel};f.rel.productId="unrelated-product";Object.assign(f.rel,{sourceUrl:"https://supplier.test/catalogue/spe-1670"});
+ expect(await f.freeze()).toEqual([]);expect(await f.verify()).toBeNull();
+ Object.assign(f.rel,verifiedRelation);
+ expect(await f.verify()).toBeNull(); // no retroactive freeze from a late mapping
+ expect(await f.freeze()).toHaveLength(1);expect(await f.verify()).toMatchObject({productId:f.p.id});
+ f.claim.lines[0].sellerSku="SPE-1670-OTHER";
+ expect(await f.verify()).toBeNull(); // authenticated seller reply cannot change crosswalk
 });

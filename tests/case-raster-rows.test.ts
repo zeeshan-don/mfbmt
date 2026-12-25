@@ -44,6 +44,21 @@ describe("source-local image demand verification",()=>{
   expect(await auth(s)).toBe(false);expect(fake.read).not.toHaveBeenCalled();
  });
  it("allows two substantive siblings only when buyer specifically names the unique selected file",async()=>{const s={...source,body:"Please quote the items listed in attached items.jpg."};const g=modes(s);g.attachments[1].scope="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA";setup(s,[history[0]],g);expect(await auth(s)).toBe(true);fake.count.mockResolvedValue(2);expect(await auth(s)).toBe(false)});
+ it("rejects an oversized explicitly requested sibling before any local raster read",async()=>{
+  const s=structuredClone(source);s.body="Please quote all items in both attached images.";s.attachments[1].bytes=2000001;
+  const h=structuredClone(history);h[1]={event:"mail1",version:v,action:"inspect_original_attachment",ok:true,code:"ORIGINAL_RASTER_EVIDENCE",refs:[s.attachments[1].id]};
+  const g=modes(s);g.attachments[1].scope="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA";
+  setup(s,h,g);expect(await auth(s)).toBe(false);expect(fake.read).not.toHaveBeenCalled();
+ });
+ it("reads one generically named order sheet only when the current attached image is expressly requested for quote",async()=>{
+  const s=structuredClone(source);s.attachments=s.attachments.slice(0,1);s.body="Dear team,\nPlease quote the attached image.";
+  setup(s,[history[0]]);fake.file.mockResolvedValue({mode:"CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA",filename:"order-sheet.jpg",path:"owned-key"});expect(await auth(s)).toBe(true);
+  for(const name of ["purchase-order.jpg","order-confirmation.jpg","previous-order-sheet.jpg","supplier-quotation.jpg","order-sheet-invoice.jpg"]){
+   fake.file.mockResolvedValue({mode:"CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA",filename:name,path:"owned-key"});expect(await auth(s),name).toBe(false);
+  }
+  s.body="Please quote.";setup(s,[history[0]]);fake.file.mockResolvedValue({mode:"CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA",filename:"order-sheet.jpg",path:"owned-key"});expect(await auth(s)).toBe(false);
+  setup(source);fake.file.mockResolvedValue({mode:"CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA",filename:"order-sheet.jpg",path:"owned-key"});expect(await auth(source)).toBe(false);
+ });
  it("uses actual local two-pass Tesseract on an original JPEG, not model transcription or fabricated OCR words",async()=>{
    const content=[["Line","Description","Qty","Unit"],["1","Copper Pipe Clamp","34","PCS"],["2","Rubber Flat Washer","72","PCS"]];
    const svg='<svg xmlns="http://www.w3.org/2000/svg" width="680" height="210"><rect width="680" height="210" fill="#fff"/><g fill="#111" font-family="Arial" font-size="20">'+content.map((r,i)=>'<text y="'+(40+60*i)+'">'+r.map((cell,k)=>'<tspan x="'+[22,98,528,605][k]+'">'+cell+'</tspan>').join("")+'</text>').join("")+'</g></svg>';

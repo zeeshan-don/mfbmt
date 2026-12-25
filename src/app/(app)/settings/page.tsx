@@ -975,7 +975,7 @@ export default async function SettingsPage({
 
       <section id="verified-outreach" className="space-y-3">
         <Card>
-          <CardHeader title="Verified supplier outreach authorization" description="Separate owner permission for nonbinding price requests and negotiation only. Existing automatic actions never enable this permission." />
+          <CardHeader title="Verified supplier outreach authorization" description="Separate owner permission for nonbinding price requests, optional preliminary clarification and negotiation only. Existing automatic actions never enable this permission." />
           <div className="space-y-3 px-4 py-3 text-xs text-soft">
             <p><strong>{verifiedOutreachActive ? "Owner authorization active" : "Disabled"}</strong>{verifiedOutreachActive&&verifiedPolicy.success ? " until "+formatDateTime(verifiedPolicy.data.expiresAt,tz) : ""}. Actual sends still depend on current verified recipient, mailbox, source, case grant and budgets.</p>
             <p>Customer quotations, purchase orders and commitments still require independent approvals. This permission does not raise AI spending limits.</p>
@@ -1001,6 +1001,7 @@ export default async function SettingsPage({
             <label className="block text-xs text-soft">Authorization days
               <input className={inputClass} type="number" min={1} max={30} name="validDays" defaultValue={7} required />
             </label>
+            <label className="flex items-start gap-2 text-xs text-soft sm:col-span-2"><input type="checkbox" name="preliminaryOptions" value="yes" className="mt-1" /> Also allow Argus to ask verified suppliers for nonbinding product options and missing details before stock or specifications are confirmed, without making a purchase or price commitment. The same sending limits apply.</label>
             <label className="flex items-start gap-2 text-xs text-soft sm:col-span-2"><input type="checkbox" name="negotiation" value="yes" className="mt-1" /> Also permit nonbinding supplier negotiation messages within these same limits.</label>
             <label className="flex items-start gap-2 rounded-lg border border-line p-3 text-xs text-ink sm:col-span-2"><input type="checkbox" name="confirm" value="yes" required className="mt-1" /> I authorize Argus to send nonbinding requests for quotations from this exact mailbox to eligible verified supplier contacts, within the selected limits and duration. I can revoke this permission at any time.</label>
             <div className="sm:col-span-2"><Button variant="primary" size="sm" disabled={!verifiedProcurementMailbox}>Authorize bounded nonbinding outreach</Button></div>

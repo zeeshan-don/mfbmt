@@ -124,7 +124,7 @@ export async function governExtraction(input: {
     }, verdicts);
     if (!response.ok) {
       for (const row of selected.slice(offset)) {
-        addExtractionHold(row.item, "governor_extraction_unavailable", "The independent extraction reviewer was unavailable for this row.");
+        addExtractionHold(row.item, "governor_extraction_unavailable", `The independent extraction reviewer did not verify this row (${response.diagnostic ?? response.reason}). This is a processing issue, not a missing buyer specification.`);
       }
       break;
     }

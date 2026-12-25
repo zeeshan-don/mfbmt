@@ -47,7 +47,8 @@ describe("assistant tool registry", () => {
       expect(entry).not.toHaveProperty("execute");
       expect(entry).toHaveProperty("requiresConfirmation");
     }
-    expect(catalog.find((entry) => entry.name === "quotations.release")?.requiresConfirmation).toBe(true);
+    expect(catalog.find((entry) => entry.name === "quotations.release")).toBeUndefined();
+    expect(catalog.find((entry) => entry.name === "inventory.transfer")?.requiresConfirmation).toBe(true);
     expect(catalog.find((entry) => entry.name === "enquiries.search")?.requiresConfirmation).toBe(false);
   });
 });

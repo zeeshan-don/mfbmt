@@ -15,7 +15,7 @@ const enableInput=z.object({
  maxSendsPerDay:integer(1,1000),
  validDays:integer(1,30),
  confirm:z.literal("yes"),
- negotiation:z.enum(["yes","no"])
+ preliminaryOptions:z.enum(["yes","no"]),negotiation:z.enum(["yes","no"])
 }).strict().refine(v=>v.maxSendsPerEnquiry>=v.maxRecipientsPerEnquiry&&v.maxSendsPerDay>=v.maxSendsPerEnquiry);
 const agent=z.object({enabled:z.literal(true),processor:z.literal("OPENAI_RESPONSES"),allowNonbindingRfq:z.literal(true),allowProcurementText:z.boolean().optional(),procurementMailbox:z.string().email(),agentFirst:z.object({enabled:z.literal(true),maxCalls:z.number().int().min(1).max(96),maxUsd:z.number().positive().max(1000)}).passthrough()}).passthrough();
 const text=(f:FormData,k:string)=>{const v=f.getAll(k);return v.length===1&&typeof v[0]==="string"?v[0]:undefined;};
@@ -26,7 +26,7 @@ export async function setVerifiedOutreachPolicy(actor:OwnerActor,form:FormData){
  // The browser never chooses a tenant. Reject even a supplied contradictory ID.
  if(form.has("organizationId")&&text(form,"organizationId")!==actor.organizationId)return {ok:false as const,reason:"INVALID_TENANT"};
  const mode=text(form,"mode");if(mode!=="enable"&&mode!=="revoke")return {ok:false as const,reason:"INVALID_INPUT"};
- const p=mode==="enable"?enableInput.safeParse({mailboxConnectionId:text(form,"mailboxConnectionId"),maxRecipientsPerEnquiry:text(form,"maxRecipientsPerEnquiry"),maxSendsPerEnquiry:text(form,"maxSendsPerEnquiry"),maxSendsPerDay:text(form,"maxSendsPerDay"),validDays:text(form,"validDays"),confirm:text(form,"confirm"),negotiation:form.has("negotiation")?text(form,"negotiation"):"no"}):null;
+ const p=mode==="enable"?enableInput.safeParse({mailboxConnectionId:text(form,"mailboxConnectionId"),maxRecipientsPerEnquiry:text(form,"maxRecipientsPerEnquiry"),maxSendsPerEnquiry:text(form,"maxSendsPerEnquiry"),maxSendsPerDay:text(form,"maxSendsPerDay"),validDays:text(form,"validDays"),confirm:text(form,"confirm"),preliminaryOptions:form.has("preliminaryOptions")?text(form,"preliminaryOptions"):"no",negotiation:form.has("negotiation")?text(form,"negotiation"):"no"}):null;
  if(mode==="enable"&&!p?.success)return {ok:false as const,reason:"INVALID_INPUT"};
  const org=actor.organizationId;
  return runWithTenant({organizationId:org,userId:actor.id,source:"session"},()=>db.$transaction(async tx=>{
@@ -60,10 +60,10 @@ export async function setVerifiedOutreachPolicy(actor:OwnerActor,form:FormData){
   const ready=agent.safeParse(parseJson(initial?.value??"",null));
   if(!ready.success||ready.data.procurementMailbox.trim().toLowerCase()!==address||(v.negotiation==="yes"&&!ready.data.allowProcurementText))return {ok:false as const,reason:"NATIVE_PROCUREMENT_POLICY_REQUIRED"};
   const kinds:Array<"RFQ_INITIAL"|"NEGOTIATION">=v.negotiation==="yes"?["RFQ_INITIAL","NEGOTIATION"]:["RFQ_INITIAL"];
-  const next=standingOutreachPolicySchema.safeParse({enabled:true,generation,mailboxConnectionId:box.id,mailboxAddress:address,kinds,maxRecipientsPerEnquiry:v.maxRecipientsPerEnquiry,maxSendsPerEnquiry:v.maxSendsPerEnquiry,maxSendsPerDay:v.maxSendsPerDay,issuedAt:now.toISOString(),expiresAt:new Date(now.getTime()+v.validDays*86400000).toISOString(),approvedBy:owner.id});
+  const next=standingOutreachPolicySchema.safeParse({enabled:true,generation,mailboxConnectionId:box.id,mailboxAddress:address,kinds,preliminaryOptions:v.preliminaryOptions==="yes",maxRecipientsPerEnquiry:v.maxRecipientsPerEnquiry,maxSendsPerEnquiry:v.maxSendsPerEnquiry,maxSendsPerDay:v.maxSendsPerDay,issuedAt:now.toISOString(),expiresAt:new Date(now.getTime()+v.validDays*86400000).toISOString(),approvedBy:owner.id});
   if(!next.success)return {ok:false as const,reason:"INVALID_INPUT"};
   await tx.appSetting.upsert({where,create:{organizationId:org,key,value:JSON.stringify(next.data)},update:{value:JSON.stringify(next.data)}});
-  await tx.auditLog.create({data:{organizationId:org,actorId:owner.id,actorLabel:"Owner",action:"procurement.verified_outreach_authorized",entityType:"AppSetting",entityId:key,metaJson:JSON.stringify({generation,kinds,mailboxConnectionId:box.id,expiresAt:next.data.expiresAt,maxRecipientsPerEnquiry:v.maxRecipientsPerEnquiry,maxSendsPerEnquiry:v.maxSendsPerEnquiry,maxSendsPerDay:v.maxSendsPerDay,agentCaseUsdLimit:ready.data.agentFirst.maxUsd})}});
+  await tx.auditLog.create({data:{organizationId:org,actorId:owner.id,actorLabel:"Owner",action:"procurement.verified_outreach_authorized",entityType:"AppSetting",entityId:key,metaJson:JSON.stringify({generation,kinds,preliminaryOptions:v.preliminaryOptions==="yes",mailboxConnectionId:box.id,expiresAt:next.data.expiresAt,maxRecipientsPerEnquiry:v.maxRecipientsPerEnquiry,maxSendsPerEnquiry:v.maxSendsPerEnquiry,maxSendsPerDay:v.maxSendsPerDay,agentCaseUsdLimit:ready.data.agentFirst.maxUsd})}});
   return {ok:true as const,enabled:true};
  }));
 }

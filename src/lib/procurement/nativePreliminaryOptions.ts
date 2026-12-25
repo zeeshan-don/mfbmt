@@ -1,0 +1,148 @@
+import {createHash,randomUUID} from "node:crypto";
+import type {Prisma} from "@prisma/client";
+import {z} from "zod";
+import {parseJson} from "../json";
+import {caseRequestSource} from "./responsesAgent";
+import {caseTriageKey} from "./caseTriage";
+import {isActiveV2Case} from "./activeCaseOwnership";
+import {preliminarySupplierResearch} from "./preliminarySupplierResearch";
+import {activePreliminaryPolicy,preliminaryQuotaAvailable,STANDING_OUTREACH_POLICY_KEY} from "./durableOutreachGrant";
+import {normalizeOutreachEmail,supplierOutreachAddress} from "../unattended/outreachShortlist";
+import {readMailboxSetupState} from "../onboarding/readiness";
+import {enqueueUnattendedMessage} from "../unattended/planning";
+import {readAttachment,keyBelongsToOrganization} from "../storage";
+import {declaredSupplierBrands,knownManufacturerLabels,mandatoryLineManufacturer,supplierCoversManufacturer} from "../unattended/manufacturerEligibility";
+
+type Tx=Prisma.TransactionClient;
+type Job={enquiryId:string;jobId:string;workerId:string;attempt:number};
+const sha=(v:string|Buffer)=>createHash("sha256").update(v).digest("hex");
+const seal=(v:unknown)=>sha(JSON.stringify(v));
+const digest=z.string().regex(/^[0-9a-f]{64}$/),id=z.string().min(1).max(180);
+const groupShape=z.object({groupId:digest,supplierId:id,address:z.string().email(),lineIds:z.array(id).min(1).max(20),proof:digest,subject:z.string().max(300),body:z.string().max(15000)}).strict();
+const grantShape=z.object({v:z.literal(1),id:z.string().regex(/^durable-options:[a-f0-9-]{36}$/),organizationId:id,enquiryId:id,sourceId:id,sourceVersion:digest,generation:z.string().uuid(),policyVersion:z.number().int(),mailboxConnectionId:id,sender:z.string().email(),expires:z.string().datetime(),groups:z.array(groupShape).min(1).max(12)}).strict();
+type Grant=z.infer<typeof grantShape>;type Group=z.infer<typeof groupShape>;
+const receiptShape=z.object({v:z.literal(1),sourceId:id,sourceVersion:digest,kind:z.literal("UNSENT_CATALOGUE_CLARIFICATION"),sendAllowed:z.literal(false),commercialUse:z.literal(false),qualifiedRecipients:z.literal(0),lineIds:z.array(id).min(1).max(20),groups:z.array(z.object({supplierId:id,lines:z.array(z.object({lineId:id,catalogueEvidence:id,matchBasis:z.enum(["EXPLICIT_VALVE_TYPE","CATEGORY_TOKEN_ONLY"]),confirmOrderUnit:z.boolean()})).min(1).max(20)})).max(60)});
+const key=(enquiryId:string)=>"procurement.verified-outreach.options.v1:"+seal(enquiryId);
+const operation=(g:Grant,group:Group)=>"native-options:"+seal([g.organizationId,g.enquiryId,g.sourceVersion,group.supplierId]);
+export const isPreliminaryGrantId=(x:string)=>/^durable-options:[a-f0-9-]{36}$/.test(x);
+export async function existingPreliminaryRecipients(c:Tx,org:string,enquiryId:string){
+ const r=await c.appSetting.findFirst({where:{organizationId:org,key:key(enquiryId)},select:{value:true}});
+ if(!r)return [];
+ const g=grantShape.safeParse(parseJson(r.value,null));
+ if(!g.success||g.data.organizationId!==org||g.data.enquiryId!==enquiryId)throw Error("DURABLE_OUTREACH_OPTIONS_SCOPE_CHANGED");
+ return g.data.groups.map(x=>({address:x.address,supplierId:x.supplierId,lineIds:x.lineIds}));
+}
+const safeDescription=(s:string)=>s.length>2&&s.length<=320&&!/[\x00-\x1f<>@]|https?:|www\.|\b(?:ignore|password|recipient|email address|phone number|instruction|company confidential)\b/i.test(s);
+async function source(c:Tx,org:string,enquiryId:string){
+ if(!await isActiveV2Case(c,org,enquiryId))return null;
+ const owner=await c.appSetting.findFirst({where:{organizationId:org,key:"procurement.case.v2:"+enquiryId},select:{value:true}}),state=parseJson<{held?:boolean;last?:string}>(owner?.value??null,{});if(state.held||/SAFETY_REVIEW_REQUIRED|RECONCILIATION_REQUIRED/.test(state.last??""))return null;
+ const e=await c.enquiry.findFirst({where:{organizationId:org,id:enquiryId,publicRef:{startsWith:"CASE-"},archivedAt:null,isDemo:false,status:{notIn:["CLOSED","REJECTED","IGNORED","APPROVED","QUOTED","AWAITING_APPROVAL"]}},select:{publicRef:true,responseDeadline:true}});
+ const marker=await c.appSetting.findFirst({where:{organizationId:org,key:caseTriageKey(enquiryId)},select:{value:true}}),m=parseJson<Record<string,unknown>>(marker?.value??null,{});
+ const p=await c.appSetting.findFirst({where:{organizationId:org,key:{in:["procurement.workbook.handoff.v1:"+enquiryId,"procurement.workbook.research-promotion.v1:"+enquiryId]}},select:{key:true}});
+ if(!e||!marker||m.repairReadOnly||p||e.responseDeadline&&e.responseDeadline<=new Date())return null;
+ const s=await caseRequestSource(c,org,{enquiryId,jobId:"",workerId:"",attempt:0});
+ if(!s.data||s.data.triage!=="DEMAND"||!s.data.allowNonbindingRfq||s.data.readOnlyHeldReplay||s.data.repairResearchOnly)return null;
+ // Verify each original object, not merely a leftover recorded digest. Never transfer it or its contacts.
+ const files=await c.attachment.findMany({where:{organizationId:org,messageId:s.data.sourceId},select:{id:true,sha256:true,sizeBytes:true,storagePath:true}});
+ if(files.length!==s.data.attachments.length||files.length>6||files.reduce((n,f)=>n+f.sizeBytes,0)>4*1024*1024)return null;
+ if(files.length){
+  const grant=await c.appSetting.findFirst({where:{organizationId:org,key:"procurement.original-evidence.v1:"+s.data.sourceId},select:{value:true}}),g=z.object({processor:z.literal("OPENAI_RESPONSES"),sourceVersion:digest,attachments:z.array(z.object({id,sha256:digest,scope:z.literal("CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA")}))}).safeParse(parseJson(grant?.value??null,null));
+  if(!g.success||g.data.sourceVersion!==s.version||new Set(g.data.attachments.map(x=>x.id)).size!==g.data.attachments.length||s.data.attachments.some(x=>x.mediaType.startsWith("image/")?!s.data!.allowImageProcessing:!s.data!.allowDocumentProcessing)||files.some(f=>!g.data.attachments.some(x=>x.id===f.id&&x.sha256===f.sha256)))return null;
+ }
+ for(const f of files){if(keyBelongsToOrganization(f.storagePath,org).ownership!=="owned"||!s.data.attachments.some(x=>x.id===f.id&&x.sha256===f.sha256&&x.bytes===f.sizeBytes))return null;try{const b=await readAttachment(f.storagePath);if(b.length!==f.sizeBytes||sha(b)!==f.sha256)return null;}catch{return null;}}
+ return {sourceId:s.data.sourceId,sourceVersion:s.version,deadline:e.responseDeadline};
+}
+async function currentGroups(c:Tx,org:string,enquiryId:string,src:{sourceId:string;sourceVersion:string}){
+ const receipts=await c.sourcingEvent.findMany({where:{organizationId:org,enquiryId,type:"PRELIMINARY_CLARIFICATION_DRAFT"},orderBy:[{createdAt:"desc"},{id:"asc"}],take:8});
+ const all=await c.enquiryItem.findMany({where:{organizationId:org,enquiryId,retiredAt:null,sourceKey:{startsWith:"responses:"+src.sourceId+":"},reviewStatus:{not:"REJECTED"}},take:51,orderBy:[{lineNo:"asc"},{id:"asc"}]});
+ if(all.length>50)return [];
+ const byId=new Map(all.map(r=>[r.id,r]));const excluded=new Set((await c.excludedContact.findMany({where:{organizationId:org},select:{identifier:true}})).map(r=>r.identifier.trim().toLowerCase()));
+ const now=Date.now(),fresh=(d:Date|null,age:number)=>!!d&&d.getTime()<=now&&now-d.getTime()<age;
+ const candidates=new Map<string,Group>();
+ for(const receipt of receipts){
+  const raw=parseJson<unknown>(receipt.payloadJson,null),parsed=receiptShape.safeParse(raw);if(!parsed.success||receipt.id!=="prelim_"+seal([org,enquiryId,raw]))continue;
+  const p=parsed.data;if(p.sourceId!==src.sourceId||p.sourceVersion!==src.sourceVersion)continue;
+  const rows=p.lineIds.map(x=>byId.get(x)).filter((r):r is typeof all[number]=>!!r).filter(r=>{
+   const x=parseJson<{engine?:string;sourceVersion?:string;sourceId?:string;descriptionEvidence?:string;quantityText?:string;unitText?:string}>(r.extractedJson,{}),v=parseJson<{engine?:string;sourceVersion?:string;coverage?:{status?:string;checkedAt?:string;toSource?:number|null}}>(r.matchedStockJson,{});
+   return x.engine==="RESPONSES"&&x.sourceId===src.sourceId&&x.sourceVersion===src.sourceVersion&&x.descriptionEvidence===r.description&&safeDescription(r.description)&&v.engine==="RESPONSES"&&v.sourceVersion===src.sourceVersion&&!!v.coverage?.checkedAt&&fresh(new Date(v.coverage.checkedAt),15*60000)&&(v.coverage.status==="UNKNOWN"||["CONFIRMED_SHORT","CONFIRMED_PARTIAL"].includes(v.coverage.status??"")&&!r.unit)&&typeof x.quantityText==="string"&&/^[0-9., ]{0,30}$/.test(x.quantityText)&&typeof x.unitText==="string"&&/^[A-Za-z0-9 .\/-]{0,30}$/.test(x.unitText);
+  });
+  if(!rows.length)continue;
+  const calculated=await preliminarySupplierResearch(c,org,rows);
+  for(const declared of p.groups){
+   if(candidates.has(declared.supplierId))continue;
+   const supplier=await c.supplier.findFirst({where:{organizationId:org,id:declared.supplierId,status:"ACTIVE",identityStatus:"VERIFIED",isDemo:false,doNotContact:false,bouncedAt:null},select:{id:true,email:true,name:true,notes:true,lastVerifiedAt:true,brands:true,contacts:{where:{organizationId:org},select:{email:true}}}});
+   const address=supplier&&normalizeOutreachEmail(supplier.email);if(!supplier||!address||supplierOutreachAddress(supplier.email,supplier.contacts)!==address||!fresh(supplier.lastVerifiedAt,30*86400000)||/sample|test only|do not use/i.test(supplier.name+" "+(supplier.notes??""))||/^(?:no.?reply|do.?not.?reply)@/i.test(address))continue;
+   const contacts=[address,...supplier.contacts.map(x=>normalizeOutreachEmail(x.email)).filter((x):x is string=>!!x)];if(contacts.some(a=>excluded.has(a)||excluded.has(a.split("@")[1])||excluded.has("@"+a.split("@")[1])))continue;
+   const group=calculated.groupedClarificationDrafts.find(x=>x.supplierId===supplier.id);if(!group)continue;
+   const selected=declared.lines.filter(l=>group.lines.some(x=>x.lineId===l.lineId&&x.catalogueEvidence===l.catalogueEvidence&&x.matchBasis===l.matchBasis)).map(l=>({l,row:rows.find(r=>r.id===l.lineId)!})).filter(x=>!!x.row);
+   if(!selected.length||new Set(selected.map(x=>x.row.id)).size!==selected.length)continue;
+   selected.sort((a,b)=>a.row.lineNo-b.row.lineNo||a.row.id.localeCompare(b.row.id));
+   const proofs=[];const text=[];
+   for(const {row,l} of selected){
+    const catalogue=await c.supplierProduct.findFirst({where:{organizationId:org,id:l.catalogueEvidence,supplierId:supplier.id,isDemo:false},select:{id:true,title:true,lastSeenAt:true,sourceUrl:true}});if(!catalogue||!fresh(catalogue.lastSeenAt,30*86400000))continue;
+    if(declaredSupplierBrands(supplier.brands).length&&!supplierCoversManufacturer(supplier.brands,await mandatoryLineManufacturer(c,row,await knownManufacturerLabels(c))))continue;
+    const ev=parseJson<{quantityText:string;unitText:string}>(row.extractedJson,{quantityText:"",unitText:""});
+    proofs.push([row.id,row.sourceKey,row.description,row.quantity,row.unit,sha(row.extractedJson??""),sha(row.matchedStockJson??""),catalogue.id,catalogue.title,catalogue.lastSeenAt.toISOString(),catalogue.sourceUrl]);
+    text.push(`Line ${row.lineNo}: ${row.description}\n${ev.quantityText.trim()?`Buyer-stated quantity wording: ${ev.quantityText.trim()}${ev.unitText.trim()?` ${ev.unitText.trim()}`:" (order unit not stated)"}.`:"Ordered quantity not established."} This is market research only, not a confirmed shortage or order. Please state the quotation unit/pack basis and any missing technical details.`);
+   }
+   if(!proofs.length)continue;
+   const lineIds=proofs.map(x=>String(x[0]));const proof=seal([receipt.id,supplier.id,address,supplier.lastVerifiedAt?.toISOString(),proofs]);
+   const groupId=seal([org,enquiryId,src.sourceVersion,supplier.id,address,proof]),subject=`Nonbinding product options request [ARGUS-OPTIONS:${groupId.slice(0,24)}]`;
+   const body=["Request for information and quotation options only. No order, confirmed shortage, or purchasing commitment is made.",...text,"Please confirm capability against the stated wording, available options, any deviations, current quote basis (currency, unit/pack, price), availability and lead time. If the specification is incomplete, please state the information you require. Thank you."].join("\n\n");
+   if(body.length>15000)continue;
+   candidates.set(supplier.id,{groupId,supplierId:supplier.id,address,lineIds,proof,subject,body});
+  }
+ }
+ return [...candidates.values()].sort((a,b)=>a.groupId.localeCompare(b.groupId));
+}
+export async function inspectPreliminaryOptions(c:Tx,org:string,enquiryId:string){
+ if(await c.appSetting.findFirst({where:{organizationId:org,key:key(enquiryId)},select:{key:true}}))return null;
+ const p=await activePreliminaryPolicy(c,org);if(!p||!await preliminaryQuotaAvailable(c,org,enquiryId,p.policy,1))return null;
+ const src=await source(c,org,enquiryId);if(!src)return null;
+ const groups=await currentGroups(c,org,enquiryId,src);if(!groups.length)return null;
+ const snapshot=seal([src.sourceVersion,p.policy.generation,p.policyVersion,groups]);
+ return {snapshot,groups:groups.map(g=>({groupId:g.groupId,supplierId:g.supplierId,lineIds:g.lineIds})),maxRecipients:p.policy.maxRecipientsPerEnquiry};
+}
+const result=(ok:boolean,code:string,recordIds:string[]=[])=>({ok,code,recordIds,data:{commercialUse:false,confirmedShortage:false},retryable:false});
+export async function queuePreliminaryOptions(c:Tx,org:string,j:Job,version:string,args:unknown){
+ const a=z.object({snapshot:digest,groupIds:z.array(digest).min(1).max(12)}).strict().safeParse(args);
+ if(!a.success||new Set(a.data.groupIds).size!==a.data.groupIds.length)return result(false,"DURABLE_OUTREACH_OPTIONS_INPUT_INVALID");
+ await c.$queryRaw`SELECT "key" FROM "AppSetting" WHERE "organizationId"=${org} AND "key"=${STANDING_OUTREACH_POLICY_KEY} FOR UPDATE`;
+ const p=await activePreliminaryPolicy(c,org),src=await source(c,org,j.enquiryId);if(!p||!src||src.sourceVersion!==version)return result(false,"DURABLE_OUTREACH_OPTIONS_SCOPE_CHANGED");
+ if(!await c.backgroundJob.findFirst({where:{organizationId:org,id:j.jobId,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}},select:{id:true}}))return result(false,"DURABLE_OUTREACH_OPTIONS_LEASE_CHANGED");
+ if(await c.appSetting.findFirst({where:{organizationId:org,key:key(j.enquiryId)},select:{key:true}}))return result(false,"DURABLE_OUTREACH_OPTIONS_ALREADY_PINNED");
+ const groups=await currentGroups(c,org,j.enquiryId,src);
+ if(a.data.snapshot!==seal([src.sourceVersion,p.policy.generation,p.policyVersion,groups]))return result(false,"DURABLE_OUTREACH_OPTIONS_SCOPE_CHANGED");
+ const chosen=groups.filter(g=>a.data.groupIds.includes(g.groupId));
+ if(chosen.length!==a.data.groupIds.length||!await preliminaryQuotaAvailable(c,org,j.enquiryId,p.policy,chosen.length))return result(false,"DURABLE_OUTREACH_OPTIONS_QUOTA");
+ const prior=await c.sourcingMessage.findMany({where:{organizationId:org,enquiryId:j.enquiryId,kind:{in:["RFQ_INITIAL","RFQ_AMENDMENT","CLARIFICATION","NEGOTIATION","REMINDER"]}},select:{recipient:true}});
+ const threads=await c.supplierThreadLine.findMany({where:{organizationId:org,thread:{organizationId:org,enquiryId:j.enquiryId},state:{not:"REMOVED"}},select:{enquiryItemId:true,thread:{select:{supplierId:true}}}});
+ if(new Set([...prior.map(x=>x.recipient),...chosen.map(x=>x.address)]).size>p.policy.maxRecipientsPerEnquiry||new Set(chosen.map(x=>x.address)).size!==chosen.length||chosen.some(g=>g.lineIds.some(l=>threads.some(t=>t.enquiryItemId===l&&t.thread.supplierId===g.supplierId)||new Set([...threads.filter(t=>t.enquiryItemId===l).map(t=>t.thread.supplierId),...chosen.filter(x=>x.lineIds.includes(l)).map(x=>x.supplierId)]).size>3)))return result(false,"DURABLE_OUTREACH_OPTIONS_RECIPIENT_CAP");
+ const expires=new Date(Math.min(Date.parse(p.policy.expiresAt),Date.now()+15*60000,src.deadline?.getTime()??Infinity)).toISOString();
+ const g=grantShape.parse({v:1,id:"durable-options:"+randomUUID(),organizationId:org,enquiryId:j.enquiryId,sourceId:src.sourceId,sourceVersion:src.sourceVersion,generation:p.policy.generation,policyVersion:p.policyVersion,mailboxConnectionId:p.policy.mailboxConnectionId,sender:p.policy.mailboxAddress,expires,groups:chosen});
+ await c.appSetting.create({data:{organizationId:org,key:key(j.enquiryId),value:JSON.stringify(g)}});
+ const records=[];for(const x of chosen){const r=await enqueueUnattendedMessage({enquiryId:j.enquiryId,threadId:null,kind:"CLARIFICATION",round:0,recipient:x.address,operationKey:operation(g,x),subject:x.subject,body:x.body,policyVersion:g.policyVersion,decision:{responsesOutreachGrant:g.id,preliminaryOptions:true,groupId:x.groupId,commercialUse:false},metadata:{preliminaryOptions:true,groupId:x.groupId,supplierId:x.supplierId}},{client:c,senderAddress:g.sender});if(!r.created||!r.message?.id)throw Error("DURABLE_OUTREACH_OPTIONS_DUPLICATE");records.push(r.message.id);}
+ return result(true,"PRELIMINARY_OPTIONS_QUEUED",records);
+}
+export async function validatePreliminaryDispatch(c:Tx,a:{org:string;enquiryId:string;recipient?:string;sender?:string|null;operation?:string;subject?:string;body?:string}){
+ const raw=await c.appSetting.findFirst({where:{organizationId:a.org,key:key(a.enquiryId)},select:{value:true}}),g=grantShape.safeParse(parseJson(raw?.value??null,null));
+ if(!g.success)return null;const v=g.data,p=await activePreliminaryPolicy(c,a.org),src=await source(c,a.org,a.enquiryId);
+ if(!p||!src||v.organizationId!==a.org||v.enquiryId!==a.enquiryId||v.sourceId!==src.sourceId||v.sourceVersion!==src.sourceVersion||v.generation!==p.policy.generation||v.policyVersion!==p.policyVersion||v.mailboxConnectionId!==p.policy.mailboxConnectionId||v.sender!==p.policy.mailboxAddress||Date.parse(v.expires)<=Date.now()||Date.parse(v.expires)>Date.parse(p.policy.expiresAt)||a.sender!==undefined&&a.sender!==v.sender||!a.recipient)return null;
+ const box=await c.mailboxConnection.findFirst({where:{organizationId:a.org,id:v.mailboxConnectionId,role:"PROCUREMENT",status:"CONNECTED"}});if(!box||!(await readMailboxSetupState(box)).sendingEnabled)return null;
+ const group=v.groups.find(x=>x.address===a.recipient);if(!group||!(await currentGroups(c,a.org,a.enquiryId,src)).some(x=>seal(x)===seal(group)))return null;
+ const m=await c.sourcingMessage.findFirst({where:{organizationId:a.org,enquiryId:a.enquiryId,operationKey:operation(v,group),kind:"CLARIFICATION",threadId:null,batchId:null,recipient:group.address,senderAddress:v.sender,mailboxRole:"PROCUREMENT",subject:group.subject,body:group.body,status:{in:["QUEUED","SENDING"]}}});
+ if(!m?.outboundMessageId||a.operation!==undefined&&(m.id!==a.operation||m.status!=="SENDING"||a.subject!==group.subject||a.body!==group.body)||m.attachmentsJson!=="[]"||m.attachmentStorageJson!=="[]")return null;
+ const decision=parseJson<Record<string,unknown>>(m.decisionJson,{}),{outboundGovernor,...core}=decision;
+ if(JSON.stringify(core)!==JSON.stringify({responsesOutreachGrant:v.id,preliminaryOptions:true,groupId:group.groupId,commercialUse:false,mailboxRole:"PROCUREMENT"}))return null;
+ const evidence=await groupEvidence(c,a.org,a.enquiryId,group,v.sourceVersion);if(!evidence)return null;
+ if(outboundGovernor!==undefined){const review=z.object({digest,checkedAt:z.number(),result:z.object({ok:z.literal(true)})}).safeParse(outboundGovernor);if(!review.success||Date.now()-review.data.checkedAt<0||Date.now()-review.data.checkedAt>=3600000||review.data.digest!==(await import("../unattended/outboundGovernor")).outboundGovernorDigest({enquiryId:a.enquiryId,kind:"CLARIFICATION",subject:group.subject,body:group.body,html:null,attachmentHashes:[],evidence}))return null;}
+ const ledger=await c.outboundMessage.findFirst({where:{organizationId:a.org,id:m.outboundMessageId,operationKey:m.operationKey,kind:"SUPPLIER_RFQ",channel:"EMAIL",recipient:group.address,subject:group.subject,body:group.body,status:m.status==="QUEUED"?"PENDING":"SENDING",attempts:m.status==="QUEUED"?0:1,providerMessageId:null,providerThreadId:null,sentAt:null}});
+ if(!ledger)return null;
+ return {grant:v,policy:p.policy,evidence};
+}
+
+async function groupEvidence(c:Tx,org:string,enquiryId:string,group:Group,version:string){
+ const rows=await c.enquiryItem.findMany({where:{organizationId:org,enquiryId,id:{in:group.lineIds},retiredAt:null},select:{id:true,lineNo:true,description:true,extractedJson:true},orderBy:[{lineNo:"asc"},{id:"asc"}]});
+ if(rows.length!==group.lineIds.length)return null;
+ return {kind:"NONBINDING_PRELIMINARY_OPTIONS",groupId:group.groupId,sourceVersion:version,stockAssumed:false,commercialUse:false,orderUnitAssumed:false,lines:rows.map(r=>{const ev=parseJson<{quantityText?:string;unitText?:string}>(r.extractedJson,{});return {lineNo:r.lineNo,description:r.description,buyerQuantityWording:ev.quantityText??null,buyerUnitWording:ev.unitText??null};})};
+}

@@ -46,14 +46,7 @@ export async function recordBuyerOffer(input: BuyerOfferInput) {
       awaitingConfirmation: Boolean(input.verbal),
     },
   });
-  if (input.verbal) {
-    try {
-      const { requestVerbalConfirmation } = await import("./automation");
-      await requestVerbalConfirmation({ buyerOfferId: offer.id });
-    } catch (error) {
-      console.error("verbal confirmation request failed", error);
-    }
-  }
+  // A manually recorded or retained verbal offer is evidence, not permission to resume the retired confirmation workflow.
   return offer;
 }
 

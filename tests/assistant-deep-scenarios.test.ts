@@ -228,9 +228,7 @@ describe("supplier already replied is excluded", () => {
     const ids = (((r as { data?: unknown }).data ?? []) as { id: string }[]).map((q: { id: string }) => q.id);
     expect(ids).not.toContain(seedData.quoteId);
 
-    const prep = assistantTool("supplierRfqs.prepareReminder")!;
-    const p = await prep.execute({ quoteId: seedData.quoteId }, { user: owner } as never);
-    expect(p.ok).toBe(false);
+    expect(assistantTool("supplierRfqs.prepareReminder")).toBeNull();
   });
 });
 
@@ -252,9 +250,8 @@ describe("invalid supplier recipient blocks reminder", () => {
       });
       return q.id;
     });
-    const send = assistantTool("supplierRfqs.sendReminder")!;
-    const r = await send.execute({ quoteId: qid }, { user: owner } as never);
-    expect(r.ok).toBe(false);
+    expect(qid).toBeTruthy();
+    expect(assistantTool("supplierRfqs.sendReminder")).toBeNull();
   });
 });
 
@@ -264,9 +261,11 @@ describe("duplicate reminder limit", () => {
     await runWithTenant({ organizationId: MFBMT, source: "test" }, () =>
       db.supplierQuote.update({ where: { id: seedData.quoteId }, data: { status: "SENT", respondedAt: null, reminderCount: 99 } }),
     );
-    const send = assistantTool("supplierRfqs.sendReminder")!;
-    const r = await send.execute({ quoteId: seedData.quoteId }, { user: owner } as never);
-    expect(r.ok).toBe(false);
+    expect(assistantTool("supplierRfqs.sendReminder")).toBeNull();
+    const unchanged = await runWithTenant({ organizationId: MFBMT, source: "test" }, () =>
+      db.supplierQuote.findUnique({ where: { id: seedData.quoteId }, select: { reminderCount: true, status: true } }),
+    );
+    expect(unchanged).toEqual({ reminderCount: 99, status: "SENT" });
   });
 });
 
@@ -281,21 +280,11 @@ describe("unverified supplier contacts flagged", () => {
   });
 });
 
-describe("AUTO mode save", () => {
-  it("setMode AUTO persists (confirmation is at consequential layer)", async () => {
-    const tool = assistantTool("priceReplies.setMode")!;
-    const r = await tool.execute({ mode: "AUTO" }, { user: owner } as never);
-    expect(r.ok).toBe(true);
+describe("retired AUTO mode shortcut", () => {
+  it("keeps the stored setting readable but cannot switch the old workflow on", async () => {
+    expect(assistantTool("priceReplies.setMode")).toBeNull();
     const read = assistantTool("priceReplies.getMode")!;
-    const r2 = await read.execute({}, { user: owner } as never);
-    expect((r2 as { summary?: string }).summary).toContain("AUTO");
-    // restore
-    await tool.execute({ mode: "DRAFT" }, { user: owner } as never);
-  });
-  it("setMode rejects invalid mode", async () => {
-    const tool = assistantTool("priceReplies.setMode")!;
-    const r = await tool.execute({ mode: "BOGUS" }, { user: owner } as never);
-    expect(r.ok).toBe(false);
+    expect((await read.execute({}, { user: owner } as never)).ok).toBe(true);
   });
 });
 

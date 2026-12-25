@@ -1,5 +1,7 @@
 "use server";
 
+import { RETIRED_PROCUREMENT_REASON } from "@/lib/procurement/retiredWorkflow";
+
 import { redirect } from "next/navigation";
 import { requireOwner } from "@/lib/auth";
 import { db } from "@/lib/db";
@@ -8,9 +10,7 @@ import { getSettingJson, setSettingJson } from "@/lib/settings";
 import { writeAudit } from "@/lib/audit";
 import { requestWhatsAppPriceHistory } from "@/lib/integrations/whatsapp";
 import { addHistoricalPriceExcerpt, HISTORY_SETTING, reviewWhatsAppPriceMessage } from "@/lib/pricing/whatsAppHistory";
-import {
-  parseAedFils, prepareCustomerPriceReply, priceReplyMode, PRICE_REPLY_SETTING, sendCustomerPriceReply, sendCustomerPriceReplyEmail, validReplyQuantity,
-} from "@/lib/pricing/customerPriceReply";
+import { parseAedFils, PRICE_REPLY_SETTING, validReplyQuantity } from "@/lib/pricing/customerPriceReply";
 import { enqueueJob } from "@/lib/workflow/jobs";
 import { JOB_TYPES } from "@/lib/constants";
 
@@ -22,10 +22,7 @@ const value = (data: FormData, key: string): string => String(data.get(key) ?? "
 export async function savePriceReplySettings(data: FormData) {
   const owner = await requireOwner();
   const mode = value(data, "mode");
-  if (!["OFF", "DRAFT", "AUTO"].includes(mode)) return result(false, "Select a reply mode.");
-  if (mode === "AUTO" && data.get("confirmAuto") !== "on" && await priceReplyMode() !== "AUTO") {
-    return result(false, "Confirm that approved SKUs may send live replies.");
-  }
+  if (mode !== "OFF") return result(false, RETIRED_PROCUREMENT_REASON);
   await setSettingJson(PRICE_REPLY_SETTING, mode);
   await setSettingJson(HISTORY_SETTING, data.get("history") === "on");
   await writeAudit({
@@ -113,37 +110,8 @@ export async function addHistoricalPriceExcerptAction(data: FormData) {
   return result(added, added ? "Historical excerpt added for review." : "Enable history review and paste a valid staff price reply.");
 }
 
-export async function replyWithApprovedPrice(data: FormData) {
-  const owner = await requireOwner();
-  const id = value(data, "id");
-  const key = value(data, "reviewKey");
-  if (!id || !/^[a-f0-9]{64}$/.test(key)) return result(false, "Open and review the draft before sending.");
-  const sent = await sendCustomerPriceReply(id, key);
-  await writeAudit({
-    action: "whatsapp.price_reply_reviewed", entityType: "CustomerPriceReply", entityId: id,
-    actorId: owner.id, actorLabel: owner.name, meta: { sent: sent.ok },
-  });
-  return result(sent.ok, sent.ok ? "Price reply accepted." : sent.detail);
-}
+export async function replyWithApprovedPrice(_data: FormData) { await requireOwner(); return result(false, RETIRED_PROCUREMENT_REASON); }
 
-export async function replyWithApprovedPriceEmail(data: FormData) {
-  const owner = await requireOwner();
-  const id = value(data, "id");
-  const key = value(data, "reviewKey");
-  if (!id || !/^[a-f0-9]{64}$/.test(key)) return result(false, "Open and review the draft before sending.");
-  const sent = await sendCustomerPriceReplyEmail(id, key);
-  await writeAudit({
-    action: "email.price_reply_reviewed", entityType: "CustomerPriceReply", entityId: id,
-    actorId: owner.id, actorLabel: owner.name, meta: { sent: sent.ok },
-  });
-  return result(sent.ok, sent.ok ? "Price reply sent by email." : sent.detail);
-}
+export async function replyWithApprovedPriceEmail(_data: FormData) { await requireOwner(); return result(false, RETIRED_PROCUREMENT_REASON); }
 
-export async function refreshPriceReplyAction(data: FormData) {
-  await requireOwner();
-  const draft = await db.customerPriceReply.findFirst({
-    where: { id: value(data, "id"), status: "DRAFT" }, select: { message: { select: { enquiryId: true } } },
-  });
-  const refreshed = draft?.message.enquiryId && await prepareCustomerPriceReply(draft.message.enquiryId, true);
-  return result(Boolean(refreshed), refreshed ? "Draft refreshed. Review it before sending." : "There is no eligible price or live enquiry for this draft.");
-}
+export async function refreshPriceReplyAction(_data: FormData) { await requireOwner(); return result(false, RETIRED_PROCUREMENT_REASON); }

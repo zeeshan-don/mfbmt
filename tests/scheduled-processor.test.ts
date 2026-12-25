@@ -22,6 +22,7 @@ import {
 import { ensureRecurringJobs } from "../src/lib/workflow/recurring";
 import { acceptScheduledRun } from "../src/lib/workflow/schedule-endpoint";
 import { JOB_TYPES } from "../src/lib/constants";
+import { RETIRED_PROCUREMENT_REASON } from "../src/lib/procurement/retiredWorkflow";
 import { runWithTenant } from "../src/lib/tenant";
 import * as progress from "../src/lib/workflow/progress";
 
@@ -157,9 +158,15 @@ describe("bounded scheduled drain", () => {
     });
 
     expect(result.claimed).toBe(1);
-    expect(result.deadLettered).toBe(1);
+    // A retired inventory driver is visibly parked, not executed or disguised as a
+    // success. Preview still cannot claim a foreign tenant or another job type.
+    expect(result.deadLettered).toBe(0);
+    expect(result.completed).toBe(0);
+    expect(result.parked).toBe(1);
     expect(recurring).not.toHaveBeenCalled();
-    expect(await db.backgroundJob.findUnique({ where: { id: own.id } })).toMatchObject({ attempts: 1, status: "FAILED" });
+    expect(await db.backgroundJob.findUnique({ where: { id: own.id } })).toMatchObject({
+      attempts: 1, status: "PARKED", progress: RETIRED_PROCUREMENT_REASON, lastError: null,
+    });
     expect(await db.backgroundJob.findUnique({ where: { id: otherType } })).toMatchObject({ attempts: 0 });
     const untouched = await runWithTenant({ organizationId: "org_ogs", source: "internal" }, () =>
       db.backgroundJob.findUnique({ where: { id: otherTenant.id } }),

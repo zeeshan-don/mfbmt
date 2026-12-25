@@ -9,7 +9,8 @@ import { getOrgLimits } from "@/lib/limits";
 import { formatDateTime, formatTime } from "@/lib/format";
 import { JOB_STATUS } from "@/lib/constants";
 import { Badge, Button, Card, CardHeader, Notice, PageHeader, statusTone } from "@/components/ui";
-import { completeOnboardingAction } from "@/app/actions/settings";
+import { completeOnboardingAction, authorizeNativeReadingAction, authorizePausedSalesReadingAction, revokePausedSalesReadingAction } from "@/app/actions/settings";
+import { nativeReadingPreview, pausedSalesReadingPreview } from "@/lib/procurement/existingTenantIntakePolicy";
 
 export const dynamic = "force-dynamic";
 
@@ -26,10 +27,11 @@ type Step = {
 export default async function OnboardingPage({
   searchParams,
 }: {
-  searchParams: Promise<{ incomplete?: string }>;
+  searchParams: Promise<{ incomplete?: string; reading?: string; pausedReading?: string }>;
 }) {
-  await requireOwner();
+  const owner=await requireOwner();
   const flags = await searchParams;
+  const [reading,pausedReading]=await Promise.all([nativeReadingPreview(owner),pausedSalesReadingPreview(owner)]);
 
   const [readiness, ai, suppliers, exclusions, jobs] = await Promise.all([
     getOnboardingReadiness(),
@@ -112,7 +114,7 @@ export default async function OnboardingPage({
       status: aiState.configured ? (ai?.status === "CONNECTED" ? "CONNECTED" : "NEEDS_ATTENTION") : "NOT_CONFIGURED",
       detail: aiState.configured
         ? `Configured. Image reading is verified only by a vision check; text reading never proves it. It never invents quantities, specifications or prices.`
-        : `${aiState.reason ?? "Not configured."} Requests are read with the built-in parser and flagged for review.`,
+        : `${aiState.reason ?? "Not configured."} New requests wait for their authorized reader rather than switching to a different AI.`,
       href: "/settings#integrations",
       action: "Configure AI",
     },
@@ -219,6 +221,40 @@ export default async function OnboardingPage({
           : `Still needed: ${requiredOutstanding.map((step) => step.title.replace(/^\d+\.\s*/, "")).join(", ")}.`}
       </Notice>
 
+      <section id="business-enquiry-reading">
+        <Card>
+          <CardHeader title="Business enquiry reading" description="One permission for the automatic procurement assistant, not a workflow or developer switch." />
+          <div className="space-y-3 px-4 py-3 text-xs text-soft">
+            {flags.reading==="ready"?<Notice tone="ok">The permission is recorded. Existing sending restrictions and any pause are unchanged.</Notice>:flags.reading&&flags.reading!=="needed"?<Notice tone="warn">No new permission was saved. Refresh the connected account details and review the current scope below.</Notice>:null}
+            {!reading?<p>A valid connected business channel and a positive AI allowance are needed first. Connect the correct Sales mailbox or WhatsApp Business account. No message or attachment has been released by this setup page.</p>:reading.status==="READY"||reading.status==="AUTO_UPGRADE"?<p>The current business-reading permission is already recorded. Argus uses the native assistant for supported new enquiries. It still checks the original source, configured limits, and company pause before processing.</p>:reading.status==="HELD"?<p>An earlier permission was disabled, changed or could not be verified. We have not restored or broadened it. Contact your Argus operator to review that exact authorization. Connecting another account does not override it.</p>:<>
+              {reading.status==="UPGRADE"?<p>Authorize OpenAI to read business enquiry text from {reading.sales?<strong>{reading.sales}</strong>:null}{reading.whatsapp?" and your previously connected WhatsApp Business channel":null}{reading.procurement?<> and matched supplier text replies from <strong>{reading.procurement}</strong></>:null}. {reading.firstContact?"This includes first-time contacts where your existing policy allows them. ":""}{reading.salesDocuments||reading.salesImages||reading.whatsAppImages?"Relevant original documents or images may be processed only within the currently recorded source scope. ":""}{reading.webResearch?"Technical product details may be used in authorized public research. ":""}The previous restrictions are not widened. This does not release previously held messages or grant a new channel.</p>:<p>Allow OpenAI to inspect incoming business messages from {reading.sales?<strong>{reading.sales}</strong>:null}{reading.sales&&reading.whatsapp?" and ":null}{reading.whatsapp?"your connected WhatsApp Business number":null}, including first-time customers{reading.sales?", and business messages that arrived in this connected Sales inbox while waiting for this permission":""}. Argus identifies new enquiries and relevant originals (such as spreadsheets, PDFs and product images), and separates unrelated messages without asking you to approve each sender. Excluded private messages remain excluded. {reading.procurement?<>On <strong>{reading.procurement}</strong>, OpenAI may read relevant text replies to existing, matched supplier requests. Argus may also inspect unmatched incoming business mail locally to identify what it is, without sending unmatched contents to OpenAI, creating customer or supplier records, or granting sending rights. </>:null}{reading.webResearch?"Public supplier research may use the technical product details. ":""}This permission respects your AED {reading.monthlyAed} monthly AI limit.</p>}
+              <p>This does not authorize supplier emails, purchases or customer quotations. Existing sending permissions and both final owner approvals still apply. A company pause stays in effect.</p>
+              <form action={authorizeNativeReadingAction} className="space-y-2">
+                <input type="hidden" name="readingScope" value={reading.stamp}/>
+                <input type="hidden" name="authorizeReading" value="yes"/>
+                <Button variant="primary" size="sm">Allow business enquiry reading</Button>
+              </form>
+            </>}
+          </div>
+        </Card>
+      </section>
+
+      {pausedReading?<section id="paused-sales-reading">
+        <Card>
+          <CardHeader title="Optional: keep automation paused" description="A separate read-and-extract permission for the current company pause."/>
+          <div className="space-y-3 px-4 py-3 text-xs text-soft">
+            {flags.pausedReading==="revoked"?<Notice tone="ok">The optional reading permission has been removed. Automation remains paused.</Notice>:flags.pausedReading&&flags.pausedReading!=="ready"?<Notice tone="warn">No new permission was saved. Review the exact current pause and business-reading scope.</Notice>:null}
+            <p>Automation is paused. You may separately allow OpenAI to read and extract incoming Sales enquiries on <strong>{pausedReading.mailbox}</strong> within the existing monthly AI allowance (AED {pausedReading.monthlyAed}), including eligible Sales messages that arrived during this exact pause while waiting for this separate permission. {pausedReading.waitingSalesIntake?"This also covers eligible new messages held while waiting for the previously granted Sales reading permission, not historical mail. ":""}The current source permission, pause date and business identity must remain unchanged.</p>
+            <p>This does not allow inventory processing, supplier research, emails, negotiations, quotations, purchasing or other automation. It does not remove the pause.</p>
+            {pausedReading.status==="READY"?<><Notice tone="ok">Only Sales enquiry reading and extraction are authorized for this pause.</Notice><form action={revokePausedSalesReadingAction}><Button variant="secondary" size="sm">Stop reading while automation is paused</Button></form></>:<form action={authorizePausedSalesReadingAction}>
+              <input type="hidden" name="pausedReadingScope" value={pausedReading.stamp}/>
+              <input type="hidden" name="allowPausedReading" value="yes"/>
+              <Button variant="secondary" size="sm">Keep automation paused; allow reading and extracting incoming Sales enquiries</Button>
+            </form>}
+          </div>
+        </Card>
+      </section>:null}
+
       <Card>
         <CardHeader title="Steps" description="Required steps gate a live workflow; optional steps improve automation." />
         <ul className="divide-y divide-line">
@@ -265,8 +301,9 @@ export default async function OnboardingPage({
               Optional steps still open: {nonRequiredOutstanding.map((step) => step.title.replace(/^\d+\.\s*/, "")).join(", ")}.
             </p>
           ) : null}
+          <p className="text-xs text-soft">Finish the business-enquiry reading permission above. Connecting a mailbox does not authorize supplier outreach. You approve customer quotations and purchase orders separately.</p>
           <form action={completeOnboardingAction}>
-            <Button variant="primary" size="sm" disabled={!canComplete}>
+            <Button variant="primary" size="sm" disabled={!canComplete||(reading?.status!=="READY"&&reading?.status!=="AUTO_UPGRADE")}>
               Mark setup complete
             </Button>
           </form>

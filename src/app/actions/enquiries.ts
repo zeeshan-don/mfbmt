@@ -1,16 +1,15 @@
 "use server";
 
+import { RETIRED_PROCUREMENT_REASON } from "@/lib/procurement/retiredWorkflow";
+
 import { revalidateOrgPath } from "@/lib/revalidate";
 import { redirect } from "next/navigation";
 import { db } from "@/lib/db";
 import { authorize, authorizeOwner } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
-import { queueSupplierSearch } from "@/lib/workflow/queueSupplierSearch";
 import { activeProcurementLines } from "@/lib/workflow/procurementReadiness";
 import { updateEnquiryItemValues, updateManualItemFields, parseQuantityInput } from "@/lib/workflow/itemEdit";
 import { applyInventoryCheck } from "@/lib/inventory/check";
-import { extractEnquiryById } from "@/lib/workflow/enquiry";
-import { createQuotationDraft } from "@/lib/workflow/quotations";
 import { markAttachmentPageUnreadable } from "@/lib/intake/documentReview";
 import { stringifyJson } from "@/lib/json";
 import {
@@ -881,18 +880,8 @@ export async function recheckStockAction(formData: FormData) {
 export async function runSourcingAction(formData: FormData) {
   const user = await authorize("enquiries.review");
   if (!user) redirect("/login");
-
-  const itemId = String(formData.get("itemId") ?? "");
-  if (!itemId) redirect("/enquiries?error=Missing+product+line");
-
-  const result = await queueSupplierSearch(itemId);
-  if (!result.ok) {
-    const enquiryId = String(formData.get("enquiryId") ?? "");
-    redirect(`/enquiries/${enquiryId}?tab=supplier-quotes&error=${encodeURIComponent(result.error)}`);
-  }
-  revalidateOrgPath(user.organizationId, `/enquiries/${result.enquiryId}`);
-  redirect(`/enquiries/${result.enquiryId}?tab=supplier-quotes&sourcing=queued`);
-
+  const enquiryId = String(formData.get("enquiryId") ?? "");
+  redirect((enquiryId ? "/enquiries/"+encodeURIComponent(enquiryId) : "/enquiries")+"?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
 export async function cancelSourcingAction(formData: FormData) {
@@ -917,46 +906,24 @@ export async function cancelSourcingAction(formData: FormData) {
 
 /** Intentionally separate from Retry. Synchronous: no job and no follow-up. */
 export async function exactBodyReplayAction(formData: FormData) {
-  const owner = await authorizeOwner();
-  if (!owner) redirect("/login");
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
   const enquiryId = String(formData.get("enquiryId") ?? "");
-  const snapshot = String(formData.get("snapshot") ?? "");
-  if (!/^[a-zA-Z0-9_-]{1,100}$/.test(enquiryId)) redirect("/enquiries");
-  const link = `/enquiries/${enquiryId}?tab=products`;
-  if (formData.get("confirmExactReplay") !== "yes") redirect(link + "&extraction=exact-blocked");
-  try {
-    await extractEnquiryById(enquiryId, { exactOwnerReplay: { ownerId: owner.id, snapshot } });
-  } catch {
-    redirect(link + "&extraction=exact-blocked");
-  }
-  // No realtime publisher, notification, worker or mailbox operation.
-  redirect(link + "&extraction=exact-completed");
+  redirect((enquiryId ? "/enquiries/"+encodeURIComponent(enquiryId) : "/enquiries")+"?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
 export async function retryExtractionAction(formData: FormData) {
   const user = await authorizeOwner();
   if (!user) redirect("/login");
-
   const enquiryId = String(formData.get("enquiryId") ?? "");
-  if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
-
-  await extractEnquiryById(enquiryId);
-
-  revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?tab=products&extraction=retried`);
+  redirect((enquiryId ? "/enquiries/"+encodeURIComponent(enquiryId) : "/enquiries")+"?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
 export async function reprocessEnquiryDocumentsAction(formData: FormData) {
   const user = await authorizeOwner();
   if (!user) redirect("/login");
-
   const enquiryId = String(formData.get("enquiryId") ?? "");
-  if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
-
-  await extractEnquiryById(enquiryId, { forceDocumentProcessing: true });
-
-  revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?tab=products&documents=reprocessed`);
+  redirect((enquiryId ? "/enquiries/"+encodeURIComponent(enquiryId) : "/enquiries")+"?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
 export async function markDocumentPageUnreadableAction(formData: FormData) {
@@ -1052,14 +1019,8 @@ export async function closeEnquiryAction(formData: FormData) {
 export async function buildQuotationAction(formData: FormData) {
   const user = await authorizeOwner();
   if (!user) redirect("/login");
-
   const enquiryId = String(formData.get("enquiryId") ?? "");
-  if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
-
-  await createQuotationDraft({ enquiryId, userId: user.id, actorLabel: user.name });
-
-  revalidateOrgPath(user.organizationId, `/enquiries/${enquiryId}`);
-  redirect(`/enquiries/${enquiryId}?tab=selling-price&quotation=built`);
+  redirect((enquiryId ? "/enquiries/"+encodeURIComponent(enquiryId) : "/enquiries")+"?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
 export async function archiveEnquiryAction(formData: FormData) {

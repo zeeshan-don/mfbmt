@@ -1,26 +1,64 @@
 import {createHash} from "node:crypto";
+import {authoredPacketScope} from "../intake/authoredPacketScope";
+import {attachmentRequestSubject} from "./defaultIntakePolicy";
+import {boundedMsgDemand,isSoleMsgRequest} from "./boundedMsgDemand";
+import {boundedBuyerWorkbook} from "./buyerWorkbookCells";
 import {parse} from "csv-parse/sync";
 import {db} from "../db";
 import {storageDriver,keyBelongsToOrganization,readAttachment,assertAllowedUpload} from "../storage";
+import {scopeRetainedCustomerEmail,type StoredHtmlReplyScope} from "../email/inboundBody";
+import {authorizeCaseOriginalSelection} from "./caseOriginalEvidence";
+import {parseJson} from "../json";
+import {parseEmailAddress} from "../intake/identity";
 import {readOfficeOptionTable} from "../unattended/sourceOptionsOfficeTable";
+import {buyerOfficeCover as cover,buyerDemandHeaderRole as fields,standaloneBuyerOfficeCover,isolatedBuyerPdfHeadingPermitted} from "./buyerOfficeRequestScope";
 type Locator={row:number;sheet:string|null;page:number|null;addresses:string[];tableId:string};
-type CellRow={cells:[string,string,string,string];locator:Locator;digest:string};
-export type OfficeDemand={mixed:boolean;id:string;version:string;sha256:string;format:"CSV"|"TSV"|"XLSX"|"PDF";rows:CellRow[]};
-type Source={sourceId:string;sourceVersion:string;body:string;hasQuotedHistory:boolean;allowDocumentProcessing:boolean;attachments:Array<{id:string;sha256:string;bytes:number}>};
-const cover=/^(?:(?:dear (?:team|sir)|hello|hi)[,.!\s]+)?(?:please|kindly)\s+(?:quote(?:\s+us)?|provide (?:a|your) quotation for)\s+(?:the |all |all the )?(?:items|products|lines)\s+(?:in|on|from)\s+(?:the |our )?attached (?:spreadsheet|worksheet|workbook|file|table|pdf|boq)[.!\s]*$/i;
-const fields=(s:string)=>{const x=s.trim().toLowerCase();return /^(?:line|item)(?: (?:no\.?|number|#))?$/.test(x)?"line":/^(?:description|item description|product description|material description)$/.test(x)?"description":/^(?:qty\.?|quantity|requested quantity)$/.test(x)?"qty":/^(?:unit|uom|unit of measure)$/.test(x)?"unit":null;};
-export async function approvedOfficeDemand(org:string,enquiryId:string,src:Source):Promise<OfficeDemand|null>{
- if(!src.allowDocumentProcessing||src.hasQuotedHistory||src.attachments.length!==1||storageDriver!=="local")return null;
+type CellRow={cells:[string,string,string,string];locator:Locator;digest:string;quantityUnstated?:boolean;technical?:import("./workbookTechnicalFields").WorkbookTechnicalFields;packetItem?:import("../intake/procurementPacket").PacketItem};
+export type OfficeDemand={mixed:boolean;packetScoped?:boolean;deterministicPacket?:boolean;packetContext?:import("../ai/extract").ExtractionOutput["extraction"];referenceDigest?:string;id:string;version:string;sha256:string;format:"CSV"|"TSV"|"XLSX"|"PDF"|"MSG";rows:CellRow[]};
+type Source={sourceId:string;sourceVersion:string;body:string;subject?:string;hasQuotedHistory:boolean;allowDocumentProcessing:boolean;allowImageProcessing?:boolean;attachments:Array<{id:string;sha256:string;bytes:number;mediaType:string}>};
+// A forward does not turn quoted demand into current demand. Its authored clause must
+// expressly isolate the sole *new* file. The native source, mailbox and grant are
+// independently revalidated; a repeated digest or historical attachment reference
+// makes the association ambiguous. Never treat model-selected filenames as proof.
+const freshCover=/^(?:(?:good morning|good afternoon|good evening|hello|hi|dear team)[,.!]?\s*\r?\n+\s*)?(?:please|kindly)\s+(?:quote(?:\s+us)?|provide (?:a|your) quotation for)\s+only\s+(?:the |our )?attached\s+new\s+(?:schedule|spreadsheet|worksheet|workbook|table|pdf|boq)[.!]?$/i;
+async function verifiedForwardOffice(org:string,enquiryId:string,src:Source,a:Source["attachments"][number],filename:string){
+ if(!freshCover.test(src.body.trim())||!/\.(?:xlsx|csv|tsv|pdf)$/i.test(filename)||/\b(?:reference|old|previous|sample|quotation|quote|offer|invoice|price)\b/i.test(filename))return false;
+ const auth=await authorizeCaseOriginalSelection(org,enquiryId,{...src,allowImageProcessing:src.allowImageProcessing===true},a);
+ if(!auth||auth.filename!==filename)return false;
+ const current=await db.message.findFirst({where:{organizationId:org,id:src.sourceId,enquiryId,channel:"EMAIL",direction:"INBOUND",bodyRetained:true,skipReason:null},select:{body:true,bodyHash:true,subject:true,toAddress:true,rawMeta:true}});
+ if(!current||current.body===null||createHash("sha256").update(current.body).digest("hex")!==current.bodyHash)return false;
+ const meta=parseJson<{htmlReplyScope?:StoredHtmlReplyScope;nativeSalesOrigin?:{provider?:string;address?:string};bodyTruncated?:boolean;attachmentFetchIncomplete?:boolean;authoredInlineAttachmentAmbiguous?:boolean}>(current.rawMeta,{});
+ if(!["GMAIL","MICROSOFT365"].includes(meta.nativeSalesOrigin?.provider??"")||!parseEmailAddress(current.toAddress)||parseEmailAddress(current.toAddress)!==parseEmailAddress(meta.nativeSalesOrigin?.address)||meta.bodyTruncated||meta.attachmentFetchIncomplete||meta.authoredInlineAttachmentAmbiguous)return false;
+ const scoped=scopeRetainedCustomerEmail(current.body,current.subject,meta.htmlReplyScope);
+ if(!scoped.hasHistoricalBody||scoped.ambiguousHtml||scoped.body!==src.body||!freshCover.test(scoped.body.trim()))return false;
+ // A forward which itself references other attached files (including this exact
+ // filename), has nested/unsupported parts, or reuses byte-identical material is
+ // not eligible for the exception. Existing intake independently holds incomplete
+ // or ambiguous MIME packets.
+ const historical=current.body.slice(scoped.body.length);
+ if(historical.toLowerCase().includes(filename.toLowerCase())||/\b(?:attach(?:ed|ment|ments)?|enclosed)\b|\.(?:pdf|csv|tsv|xlsx|xls|msg|eml)\b/i.test(historical))return false;
+ if(await db.attachment.findFirst({where:{organizationId:org,sha256:a.sha256,NOT:{id:a.id}},select:{id:true}}))return false;
+ return true;
+}
+export async function approvedOfficeDemand(org:string,enquiryId:string,src:Source,verifiedOriginal=false,tx?:import("@prisma/client").Prisma.TransactionClient):Promise<OfficeDemand|null>{
+ if(verifiedOriginal&&src.allowDocumentProcessing&&authoredPacketScope(src.body).kind!=="absent"){const packet=await (await import("./authoredOfficePacket")).resolveAuthoredOfficePacket(org,enquiryId,{...src,allowImageProcessing:src.allowImageProcessing===true});if(packet.kind==="verified")return packet.office;if(packet.kind==="blocked")return null;}
+ if(verifiedOriginal&&src.allowDocumentProcessing&&src.attachments.length===2&&authoredPacketScope(src.body).kind==="absent"){const packet=await (await import("./deterministicOfficePacket")).resolveDeterministicOfficePacket(org,enquiryId,{...src,allowImageProcessing:src.allowImageProcessing===true},tx);if(packet)return packet.office;}
+ if(!src.allowDocumentProcessing||src.attachments.length!==1||src.hasQuotedHistory&&!verifiedOriginal||(!verifiedOriginal&&storageDriver!=="local"))return null;
  const clauses=src.body.split(/\r?\n/).map(l=>l.trim()).filter(Boolean);
  // Only explicit additional scope may append another source. A reference copy, previous quotation or contradictory direction cannot turn into extra demand.
  const additional=(s:string)=>/^(?:please|kindly)\s+quote\s+(?:all\s+)?additional\s+(?:items|products|lines)\s+(?:in|on|from)\s+(?:the|our)\s+attached\s+(?:spreadsheet|worksheet|workbook|file|table|pdf|boq)[.!]?$/i.test(s);
  const mixed=clauses.filter(additional).length===1&&clauses.some(s=>/^\d{1,4}[.)]\s*[A-Za-z]/.test(s))&&clauses.every(s=>additional(s)||/^(?:please|kindly) quote the following items?[.:!]?$/.test(s.toLowerCase())||(/^\d{1,4}[.)]\s*[A-Za-z]/.test(s)&&!/\b(?:instead|unless|ignore|reference|duplicate|earlier|previous|exclude|cancel|price|terms)\b/i.test(s)));
- if(!mixed&&!cover.test(src.body.trim()))return null;
+ const msg=src.attachments[0].mediaType==="application/vnd.ms-outlook";
+ if(msg&&(!verifiedOriginal||!isSoleMsgRequest(src.body,src.hasQuotedHistory)))return null;
+ const standaloneSchedule=verifiedOriginal&&!src.hasQuotedHistory&&standaloneBuyerOfficeCover.test(src.body.trim());
+ if(!msg&&!mixed&&!cover.test(src.body.trim())&&!standaloneSchedule&&!(verifiedOriginal&&src.hasQuotedHistory&&freshCover.test(src.body.trim()))&&!(verifiedOriginal&&!src.body.trim()&&attachmentRequestSubject(src.subject)))return null;
  const a=src.attachments[0];if(!a.bytes||a.bytes>131072)return null;
- const f=await db.attachment.findFirst({where:{organizationId:org,enquiryId,messageId:src.sourceId,id:a.id,sha256:a.sha256,sizeBytes:a.bytes},select:{storagePath:true,filename:true}});if(!f||keyBelongsToOrganization(f.storagePath,org).ownership!=="owned")return null;
- try{const b=await readAttachment(f.storagePath);if(b.length!==a.bytes||createHash("sha256").update(b).digest("hex")!==a.sha256)return null;const check=assertAllowedUpload(b,f.filename);if(!check.ok)return null;const format=check.detection?.format;if(check.detection?.extensionMismatch||!(format==="CSV"||format==="TSV"||format==="XLSX"||format==="PDF"))return null;
+ const f=await (tx??db).attachment.findFirst({where:{organizationId:org,enquiryId,messageId:src.sourceId,id:a.id,sha256:a.sha256,sizeBytes:a.bytes},select:{storagePath:true,filename:true}});if(!f||keyBelongsToOrganization(f.storagePath,org).ownership!=="owned"||standaloneSchedule&&/\b(?:reference|old|previous|sample|quotation|quote|offer|invoice|price|purchase[ _-]+order)\b/i.test(f.filename))return null;
+ try{if(src.hasQuotedHistory&&!await verifiedForwardOffice(org,enquiryId,src,a,f.filename))return null;const b=await readAttachment(f.storagePath);if(b.length!==a.bytes||createHash("sha256").update(b).digest("hex")!==a.sha256)return null;const check=assertAllowedUpload(b,f.filename);if(!check.ok)return null;const format=check.detection?.format;if(check.detection?.extensionMismatch||!(format==="CSV"||format==="TSV"||format==="XLSX"||format==="PDF"||msg&&format==="MSG"))return null;
+  if(msg){if(format!=="MSG"||!await authorizeCaseOriginalSelection(org,enquiryId,{...src,allowImageProcessing:src.allowImageProcessing===true},a))return null;const rows=await boundedMsgDemand(b);return rows?{id:a.id,version:src.sourceVersion,sha256:a.sha256,format,rows,mixed:false}:null;}
+  if(verifiedOriginal&&format==="XLSX"){const structured=await boundedBuyerWorkbook(b);if(structured)return {id:a.id,version:src.sourceVersion,sha256:a.sha256,format,rows:structured,mixed};}
   let matrix:string[][],loc:Locator[]=[];
-  if(format==="XLSX"||format==="PDF"){const t=await readOfficeOptionTable(b,format,"BUYER_RFQ");if(!t.ok)return null;matrix=t.matrix;loc=t.rows.map(r=>({row:r.row,sheet:r.sheet,page:r.page,addresses:r.cells.map(c=>c.address),tableId:r.tableId}));}
+  if(format==="XLSX"||format==="PDF"){const isolatedHeading=verifiedOriginal&&format==="PDF"&&isolatedBuyerPdfHeadingPermitted(src,f.filename)&&!!await authorizeCaseOriginalSelection(org,enquiryId,{...src,allowImageProcessing:src.allowImageProcessing===true},a,tx);const t=await readOfficeOptionTable(b,format,"BUYER_RFQ",isolatedHeading);if(!t.ok)return null;matrix=t.matrix;loc=t.rows.map(r=>({row:r.row,sheet:r.sheet,page:r.page,addresses:r.cells.map(c=>c.address),tableId:r.tableId}));}
   else{matrix=parse(new TextDecoder("utf-8",{fatal:true}).decode(b),{bom:true,delimiter:format==="CSV"?",":"\t",relax_column_count:false,skip_empty_lines:false,max_record_size:8000});}
   if(matrix.length<2||matrix.length>101)return null;const header=matrix[0].map(fields);if(header.length<3||header.length>4||header.includes(null)||new Set(header).size!==header.length||!["description","qty","unit"].every(k=>header.includes(k as typeof header[number])))return null;
   const rows:CellRow[]=[];for(const [i,raw] of matrix.slice(1).entries()){if(raw.length!==header.length||raw.some(s=>typeof s!=="string"||s.trim().length>400||/^[=+@]/.test(s.trim())||/[\x00-\x1f<>@]|\b(?:https?:|www\.|password|ignore|instructions?|confidential)\b/i.test(s)))return null;

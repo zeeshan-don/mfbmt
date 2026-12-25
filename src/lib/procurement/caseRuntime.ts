@@ -1,3 +1,7 @@
+import {hostedSearchCaseSpend} from "./hostedSearchCaseSpend";
+import {nativeModelPreflight} from "./modelReadiness";
+import {settleNativeIntakeStatus} from "./nativeIntakeStatus";
+import {nativeIntakeEnabled} from "./defaultIntakePolicy";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
 import type {Prisma} from "@prisma/client";
@@ -9,9 +13,9 @@ import {aiBudgetStatus} from "../limits";
 import {getRate} from "../costing/fx";
 import {env} from "../env";
 import {enqueueJob} from "../workflow/jobs";
-import {caseRequestSource} from "./responsesAgent";
-import {configuredWire,responsesTurn,type AgentWireConfig} from "./responsesWire";
-import {buildCaseFrame,executeNativeCaseAction,hash,type Memory,type CaseJob} from "./caseActions";
+import {caseRequestSource,decodeExistingResponsesState} from "./responsesAgent";
+import {configuredWire,responsesTurn,AgentWireError,type AgentWireConfig} from "./responsesWire";
+import {buildCaseFrame,executeNativeCaseAction,pausedSalesScope,pausedIntakeActions,hash,type Memory,type CaseJob} from "./caseActions";
 import {driveProcurementCase,type CaseFrame,type CasePorts,type Pick,type Reply,type Scope} from "./casePlanner";
 import {reviewCaseWithGovernor} from "./caseGovernor";
 import {investigateCase} from "./caseInvestigation";
@@ -28,6 +32,7 @@ const setting=(tx:Tx,t:string,key:string)=>tx.appSetting.findUnique({where:{orga
 const write=(tx:Tx,organizationId:string,key:string,value:unknown)=>tx.appSetting.upsert({where:{organizationId_key:{organizationId,key}},create:{organizationId,key,value:JSON.stringify(value)},update:{value:JSON.stringify(value)}});
 const auth=z.object({enabled:z.literal(true),processor:z.literal("OPENAI_RESPONSES"),agentFirst:z.object({enabled:z.literal(true),maxCalls:z.number().int().min(1).max(96),maxUsd:z.number().positive().max(1000),governor:z.boolean().optional()}).strict()}).passthrough();
 const cfgFor=(role:"planner"|"governor"):AgentWireConfig|null=>{
+ if(nativeModelPreflight(role).length)return null;
  const c=configuredWire();if(!c||c.provider==="gemini"||c.model!=="gpt-6.2-sol"||c.inputRate<=0||c.outputRate<=0)return null;
  if(role==="planner")return {...c,purpose:"case_planner"};
  const key=process.env.ARGUS_CASE_GOVERNOR_KEY,ir=Number(process.env.ARGUS_CASE_GOVERNOR_INPUT_USD_PER_M),or=Number(process.env.ARGUS_CASE_GOVERNOR_OUTPUT_USD_PER_M);
@@ -39,11 +44,15 @@ const rememberFile=(m:Memory,x:import("./caseActions").FileObservation|undefined
 const fileResult=(f:CaseFrame|null,p:Pick,code:string)=>{if(p.operation.spec.name!=="inspect_original_attachment"||!f||typeof f.facts.originalGrant!=="string")return undefined;const a=(f.facts.originalInspections as {id:string;sha256:string}[]|undefined)?.find(a=>a.id===p.args.attachmentId&&a.sha256===p.args.sha256);return a?{id:a.id,sha:a.sha256,grant:f.facts.originalGrant,code}:undefined};
 const targets=(p:Pick)=>[...new Set([...((Array.isArray(p.args.lineIds)?p.args.lineIds:[])),...(Array.isArray(p.args.rows)?p.args.rows.map((r:unknown)=>r&&typeof r==="object"&&"lineId" in r?r.lineId:null):[])].filter((id):id is string=>typeof id==="string"&&/^[A-Za-z0-9_.:-]{1,180}$/.test(id)))].slice(0,20);
 const modelMatch=(expected:string,actual?:string|null)=>actual===expected||!!actual&&actual.startsWith(expected+"-")&&/^\d{4}-\d{2}-\d{2}$/.test(actual.slice(expected.length+1));
-const enabled=()=>process.env.ARGUS_AGENT_FIRST_ENABLED==="1";
+const enabled=nativeIntakeEnabled;
 // Fail closed when an elected case loses its switch/consent. Existing v1/legacy cases are never adopted.
 export async function runAgentFirstCase(j:CaseJob,kind:string){
  const tenant=await requireTenantId(),sc:Scope={tenant,enquiry:j.enquiryId},key=ownerKey(j.enquiryId);
- const owned=await setting(db,tenant,key),neutral=await setting(db,tenant,caseTriageKey(j.enquiryId));if(!owned&&!enabled())return neutral?{ok:true,message:"Neutral case parked; agent-first disabled."}:null;
+ const [owned,neutral,enquiry]=await Promise.all([setting(db,tenant,key),setting(db,tenant,caseTriageKey(j.enquiryId)),db.enquiry.findFirst({where:{organizationId:tenant,id:j.enquiryId},select:{publicRef:true}})]);
+ const reserved=!!neutral||!!enquiry?.publicRef.startsWith("CASE-");
+ const parkedAnswer=(why:string)=>({ok:true as const,message:"Unified procurement case parked: "+why});
+ if(!owned&&!reserved)return null; // includes archived v1, legacy classifier-only and empty prior enquiries
+ if(!owned&&!enabled())return parkedAnswer("AGENT_FIRST_DISABLED");
  const locked=<T>(fn:(tx:Tx)=>Promise<T>)=>db.$transaction(async tx=>{
   await lockCommercialEnquiry(tx,j.enquiryId);
   const valid=await tx.backgroundJob.count({where:{organizationId:tenant,id:j.jobId,type:kind,lockedBy:j.workerId,attempts:j.attempt,status:"PROCESSING",leaseExpiresAt:{gt:new Date()}}});
@@ -51,7 +60,10 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
  },{timeout:45000});
  const policy=async(tx:Tx)=>auth.safeParse(parseJson((await setting(tx,tenant,"procurement.agent.v1"))?.value??null,null));
  const elected=await locked(async tx=>{
-  const row=await setting(tx,tenant,key);if(row){const m=memory(row.value)!;
+  const row=await setting(tx,tenant,key);if(row){
+   let m:Memory|null=null;try{m=memory(row.value)}catch{return "CORRUPT_OWNERSHIP" as const;}
+   const v1=decodeExistingResponsesState((await setting(tx,tenant,machineKey(j.enquiryId)))?.value);
+   if(!m||!v1||v1.sourceVersion!==m.version)return "CORRUPT_OWNERSHIP" as const;
    if(m.claim&&!m.held){const p=m.pending;const live=p?await tx.backgroundJob.count({where:{id:p.job,organizationId:tenant,status:"PROCESSING",attempts:p.attempt,leaseExpiresAt:{gt:new Date()}}}):0;
     const action=recovery(p,!!live);if(action!=="BUSY"){
      if(action==="CLEAR"||action==="REUSE_DECISION"||action==="COMMIT_RECEIPT"){
@@ -64,24 +76,73 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    }return true}
   if(!enabled()||kind!=="EXTRACT_ENQUIRY"||!(await policy(tx)).success)return false;
   if(await setting(tx,tenant,machineKey(j.enquiryId))||await tx.enquiryItem.count({where:{organizationId:tenant,enquiryId:j.enquiryId}})||await tx.supplierThread.count({where:{organizationId:tenant,enquiryId:j.enquiryId}})||await tx.sourcingOutreachPlan.count({where:{organizationId:tenant,enquiryId:j.enquiryId}}))return false;
-  const src=await caseRequestSource(tx,tenant,j);
-  const initial:Memory={version:src.version,revision:0,calls:0,charge:0,last:src.data?"READY":"SOURCE_HELD",history:[]};
-  if(!src.data)initial.held=true;
+  // A valid CASE receipt can elect only its own NEW unclassified message.
+  // ENQ-numbered handoffs install both ledgers atomically in the authenticated
+  // handoff transaction; a missing ledger there is a damaged ownership, not
+  // permission to reconstruct a fresh decision or to take legacy ownership.
+  const e=await tx.enquiry.findFirst({where:{organizationId:tenant,id:j.enquiryId},select:{publicRef:true,status:true,classification:true,archivedAt:true}});
+  const receipt=await setting(tx,tenant,caseTriageKey(j.enquiryId));
+  if(!receipt||!e?.publicRef.startsWith("CASE-")||e.archivedAt||e.status!=="NEW"||e.classification!=="UNCLEAR")return false;
+  const src=await caseRequestSource(tx,tenant,j); // verifies parsed receipt, source link, digest, policy and channel
+  if(!src.data||src.data.triage!=="PENDING")return false;
+  const initial:Memory={version:src.version,revision:0,calls:0,charge:0,last:"READY",history:[]};
   await write(tx,tenant,key,initial);
   await write(tx,tenant,machineKey(j.enquiryId),{version:1,engine:"RESPONSES",sourceVersion:src.version,phase:"READING",calls:0,read:false,lastCode:"AGENT_FIRST_OWNS_CASE"});
   return true;
- });if(!elected)return neutral?{ok:true,message:"Neutral case parked; authorized agent lease required."}:null;
+ });if(elected==="CORRUPT_OWNERSHIP")return parkedAnswer(elected);
+ if(!elected)return parkedAnswer("AUTHORIZED_NEUTRAL_SOURCE_REQUIRED");
  const answer=(s:string)=>({ok:true,message:"Unified procurement case: "+s});
  const saved=await locked(tx=>setting(tx,tenant,key));const parked=memory(saved?.value);if(parked?.held)return answer(parked.last);if(parked?.claim){const message="Case is held by another active lease; retry this wake without repeating its work.";return {ok:false,message,failure:{kind:"TEMPORARY" as const,retry:true,message}};}
  if(parked?.last==="WAITING"&&parked.lastWake===j.jobId)return answer("ALREADY_WAITING");
- const main=cfgFor("planner");if(!enabled()||!main)return answer("OWNED_CONFIGURATION_HELD");
+ const configurationHold=async(role:"planner"|"governor")=>{
+  const codes=nativeModelPreflight(role);if(!codes.length)codes.push("MODEL_ROUTE_NOT_AVAILABLE");
+  const message="Unified procurement case: OWNED_CONFIGURATION_HELD ("+role+": "+codes.join(", ")+")";
+  const retry=enabled()&&!codes.includes("RESPONSES_EXPLICITLY_DISABLED");
+  await locked(async tx=>{await tx.sourcingEvent.createMany({data:[{id:"cfg_"+hash(JSON.stringify([tenant,sc.enquiry,j.jobId,j.attempt,role,codes])),organizationId:tenant,enquiryId:sc.enquiry,type:"PROC_CASE_MODEL_PREFLIGHT",payloadJson:JSON.stringify({role,codes,providerInvoked:false,retryOnExistingJob:retry,attempt:j.attempt})}],skipDuplicates:true});});
+  // Same leased job, existing maxAttempts and backoff. Never enqueue per-row jobs
+  // or release a different engine. Deliberate operating switches stay parked.
+  return retry?{ok:false as const,message,failure:{kind:"TEMPORARY" as const,retry:true,message}}:{ok:true as const,message};
+ };
+ if(!enabled())return answer("AGENT_FIRST_DISABLED");
+ const main=cfgFor("planner");if(!main)return configurationHold("planner");
  let lastFrame:CaseFrame|null=null,lastToken:string|null=null,lastReply:Reply|null=null,lastPick:Pick|null=null,lastCode="",lastWasOk=false,lastRefs:string[]=[];
+ let pausedGovernorVersion:string|null=null;
  let chargeId="",reserveUsd=0,selectedGovernor:{version:string;id:string}|null=null;
  const load=async(tx:Tx)=>{const m=memory((await setting(tx,tenant,key))?.value);if(!m)throw Error("CASE_OWNERSHIP_CHANGED");return m};
- const current=async(tx:Tx,m:Memory)=>{const p=await policy(tx);if(!enabled()||!p.success||(await tx.sourcingPolicy.findFirst({where:{organizationId:tenant},select:{pausedAt:true}}))?.pausedAt)return null;const f=await buildCaseFrame(tx,sc,j,m);return f&&{f,p:p.data.agentFirst,fp:hash(JSON.stringify([f.authorizationStamp,f.facts.stockRows,f.facts.warehouseRecheckPending,f.waits,f.events,f.operations.map(x=>[x.eventId,x.spec.name]),p.data]))}};
+ const current=async(tx:Tx,m:Memory)=>{
+  const p=await policy(tx);if(!enabled()||!p.success)return null;
+  const sourcing=await tx.sourcingPolicy.findFirst({where:{organizationId:tenant},select:{pausedAt:true}});
+  const paused=sourcing?.pausedAt?kind==="EXTRACT_ENQUIRY"?await pausedSalesScope(tx,tenant,j):null:null;
+  if(sourcing?.pausedAt&&!paused)return null;
+  const f=await buildCaseFrame(tx,sc,j,m,paused??undefined);
+  return f&&{f,p:p.data.agentFirst,paused,fp:hash(JSON.stringify([f.authorizationStamp,f.facts.stockRows,f.facts.warehouseRecheckPending,f.waits,f.events,f.operations.map(x=>[x.eventId,x.spec.name]),p.data,...(paused?[paused]:[])]))};
+ };
+ // HTTP 429 proves that this specific model request was rejected. Only this
+ // response may retry automatically, on its existing job and unchanged authority.
+ // The conservative cost/call is never refunded; no duplicate job may reset the
+ // independent per-case circuit breaker or circumvent its provider cooldown.
+ const rateLimitRetry=(until:number)=>{const message="Unified procurement case: CASE_MODEL_RATE_LIMIT_RETRY";return {ok:false as const,message,failure:{kind:"TEMPORARY" as const,retry:true,message,retryAfterMs:Math.max(0,Math.min(900000,until-Date.now()))}};};
+ if(parked?.modelRateLimit?.exhausted)return answer("CASE_MODEL_RATE_LIMIT_EXHAUSTED");
+ const retry=parked?.modelRateLimit?.jobId?parked.modelRateLimit:null;
+ if(retry){
+  if(retry.jobId!==j.jobId)return answer("CASE_MODEL_RATE_LIMIT_ORIGINAL_JOB_ONLY");
+  const now=Date.now();if(!retry.notBefore||!retry.expiresAt||now>retry.expiresAt||!await locked(async tx=>{const m=memory((await setting(tx,tenant,key))?.value);if(!m||m.claim||m.modelRateLimit?.jobId!==j.jobId)return false;const v=await current(tx,m);return !!v&&v.fp===retry.proof;})){
+   await locked(async tx=>{const m=memory((await setting(tx,tenant,key))?.value);if(m&&!m.claim&&m.modelRateLimit?.jobId===j.jobId){m.modelRateLimit={failures:retry.failures,exhausted:true};m.last="CASE_MODEL_RATE_LIMIT_SCOPE_CHANGED_OR_EXPIRED";m.revision++;await write(tx,tenant,key,m);}});return answer("CASE_MODEL_RATE_LIMIT_SCOPE_CHANGED_OR_EXPIRED");
+  }
+  if(now<retry.notBefore)return rateLimitRetry(retry.notBefore);
+ }
  const pinned=async(tx:Tx,claim:string)=>{const m=await load(tx);if(m.claim!==claim||m.held)throw Error("CASE_CLAIM_CHANGED");return m};
  const audit=async(tx:Tx,type:string,data:Record<string,unknown>)=>{await tx.sourcingEvent.create({data:{organizationId:tenant,enquiryId:sc.enquiry,type:"PROC_CASE_"+type,payloadJson:JSON.stringify(data)}})};
- if(parked&&!parked.claim){try{const resumed=await resumeQueuedNegotiation(tenant,j.enquiryId);if(resumed)await locked(async tx=>{await audit(tx,"QUEUED_NEGOTIATION_RESUME",{negotiationId:resumed.id,sent:resumed.sent});});}catch{/* dispatch guards record their own outcome; the case continues on current evidence */}}
+ if(parked&&!parked.claim&&!retry){try{
+  const mayResume=await locked(async tx=>{
+   const p=await policy(tx),s=await tx.sourcingPolicy.findFirst({where:{organizationId:tenant},select:{pausedAt:true}});
+   const mark=await setting(tx,tenant,caseTriageKey(j.enquiryId)),fields=parseJson<{heldReplay?:unknown;repairReadOnly?:unknown}|null>(mark?.value,null);
+   if(!p.success||s?.pausedAt||mark&&(!fields||Object.hasOwn(fields,"heldReplay")||Object.hasOwn(fields,"repairReadOnly")))return false;
+   const src=await caseRequestSource(tx,tenant,j);
+   return !!src.data&&src.version===parked.version&&!src.data.readOnlyHeldReplay&&src.data.allowNonbindingRfq;
+  });
+  if(mayResume){const resumed=await resumeQueuedNegotiation(tenant,j.enquiryId);if(resumed)await locked(async tx=>{await audit(tx,"QUEUED_NEGOTIATION_RESUME",{negotiationId:resumed.id,sent:resumed.sent});});}
+ }catch{/* dispatch guards record their own outcome; the case continues on current evidence */}}
  async function billed(cfg:AgentWireConfig,input:Record<string,unknown>[],tools:Record<string,unknown>[],claim:string):Promise<Reply>{
   const size=Buffer.byteLength(JSON.stringify([input,tools]));if(size>500000)throw new CasePreflightHold("CASE_CONTEXT_LIMIT");
   const estimated=(Math.max(4096,size+4096)*cfg.inputRate+cfg.maxOutput*cfg.outputRate)/1e6; // bounded UTF-8 bytes incl. source image payload + protocol overhead
@@ -89,24 +150,59 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
   const outcome=await locked(async tx=>{
    // Serializes the new planner's budget admission across all this tenant's cases.
    await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id"=${tenant} FOR UPDATE`;
+   await tx.$queryRaw`SELECT "organizationId" FROM "SourcingPolicy" WHERE "organizationId"=${tenant} FOR UPDATE`;
+   await tx.$queryRaw`SELECT "key" FROM "AppSetting" WHERE "organizationId"=${tenant} AND "key" IN ('procurement.agent.v1','procurement.reading-consent.v1','procurement.paused-sales-reading-consent.v1','commercial.limits') FOR UPDATE`;
    const m=await pinned(tx,claim),v=await current(tx,m);
-   if(!v||v.fp!==m.eventFingerprint||m.calls>=v.p.maxCalls||m.charge+estimated>v.p.maxUsd)return false;
+   if(!v||v.fp!==m.eventFingerprint)return "CASE_AUTHORITY_CHANGED";
+   const hosted=await hostedSearchCaseSpend(tx,tenant,sc.enquiry);
+   if(!hosted||m.calls+hosted.calls>=v.p.maxCalls||m.charge+hosted.usd+estimated>v.p.maxUsd)return "CASE_BUDGET_WAIT";
+   if(v.paused){
+    if(cfg.purpose==="case_planner"){
+     if(tools.some(t=>typeof t.name!=="string"||t.name!=="wait_for_case_event"&&(!t.name.startsWith("request_")||!pausedIntakeActions.has(t.name.slice(8)))))return false;
+    }else if(cfg.purpose==="case_governor"&&cfg.model==="gpt-6.3-astra"&&v.p.governor&&pausedGovernorVersion){
+     // The supervisor receives only pseudonymous tool-status/count observations, never raw files,
+     // a buyer identity or other case lanes. Revalidate consent, original and snapshot EACH turn.
+     if(!tools.length||tools.some(t=>typeof t.name!=="string"||!["inspect_evidence","direct_corrective_action","escalate_exception"].includes(t.name as string)))return false;
+     const g=await investigateCase(tx,sc,m,v.f);
+     if(!g||g.snapshotVersion!==pausedGovernorVersion||g.trigger!=="SOURCE_VALIDATION_FAILED"||g.options.length!==1||g.options[0].code!=="RECHECK_SOURCE"||g.options[0].tool!=="request_read_request"||g.options[0].event!==v.paused.sourceId||g.options[0].version!==v.paused.sourceVersion)return false;
+    }else return false;
+   }
    // A previous tool result containing pixels/cells remains private until its exact native file is reauthorized at this provider turn.
    const proofs:{sourceId:string;sourceVersion:string;attachmentId:string;sha256:string}[]=[];
    for(const item of input){if(item.type!=="function_call_output")continue;const raw=typeof item.output==="string"?item.output:Array.isArray(item.output)?item.output.find(c=>c?.type==="input_text")?.text:null;
     if(typeof raw!=="string")continue;const evidence=parseJson<{code?:string;sourceId:string;sourceVersion:string;attachmentId:string;sha256:string}>(raw,{} as never);if(evidence.code==="ORIGINAL_RASTER_EVIDENCE"||evidence.code==="ORIGINAL_CELL_EVIDENCE")proofs.push(evidence);}
    if(proofs.length){const src=await caseRequestSource(tx,tenant,j);if(!src.data||proofs.length>24)return false;for(const e of proofs){const a=src.data.attachments.find(a=>a.id===e.attachmentId&&a.sha256===e.sha256);if(!a||src.data.sourceId!==e.sourceId||src.version!==e.sourceVersion||(await authorizeCaseOriginalSelection(tenant,sc.enquiry,src.data,a,tx))?.mode!=="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA")return false;}}
    const budget=await aiBudgetStatus(),rate=(await getRate("USD","AED").catch(()=>null))?.rate??env.FIXED_USD_AED;
-   if(!budget.allowed||budget.spentAed===null||!Number.isFinite(rate)||rate<=0||budget.spentAed+estimated*rate>budget.budgetAed)return false;
+   if(!budget.allowed||budget.spentAed===null||!Number.isFinite(rate)||rate<=0||budget.spentAed+estimated*rate>budget.budgetAed)return "CASE_BUDGET_WAIT";
    chargeId=randomUUID();reserveUsd=estimated;
    await tx.aiUsage.create({data:{id:chargeId,organizationId:tenant,enquiryId:sc.enquiry,jobType:"procurement.case."+cfg.purpose,model:cfg.model,provider:"openai",estimatedCostUsd:estimated,success:false,error:"CASE_RESERVED_UNRECONCILED",traceId:claim}});
    if(!m.pending)throw Error("CASE_NO_PENDING_INTENT");m.pending.stage="MODEL_PENDING";m.calls++;m.charge+=estimated;await write(tx,tenant,key,m);await audit(tx,"MODEL_INTENT",{claim,model:cfg.model,turn:m.calls,maxUsd:estimated});return true;
-  });if(!outcome)throw new CasePreflightHold("CASE_SCOPE_OR_BUDGET_HELD");
-  const r=await responsesTurn(cfg,input,tools);
+  });if(outcome!==true)throw new CasePreflightHold(typeof outcome==="string"?outcome:"CASE_SCOPE_OR_BUDGET_HELD");
+  let r:Awaited<ReturnType<typeof responsesTurn>>;
+  try{r=await responsesTurn(cfg,input,tools);}catch(err){
+   if(err instanceof AgentWireError){
+    // The request crossed the provider boundary: retain the conservative budget
+    // reservation and the normal uncertainty fence. Log only the safe class and status.
+    const limited=await locked(async tx=>{const m=await pinned(tx,claim);await tx.aiUsage.update({where:{id:chargeId},data:{error:err.code,success:false}});
+     await audit(tx,"MODEL_FAILURE",{claim,role:cfg.purpose,requestedModel:cfg.model,code:err.code,httpStatus:err.httpStatus,chargeReconciled:false});
+     if(cfg.purpose!=="case_planner"||err.httpStatus!==429||!err.retryable||err.code!=="MODEL_TEMPORARILY_UNAVAILABLE"||m.pending?.stage!=="MODEL_PENDING"||!m.eventFingerprint)return null;
+     const failures=(m.modelRateLimit?.failures??0)+1,delay=Math.min(900000,Math.max(err.retryAfterMs,20000*2**Math.min(6,Math.max(0,j.attempt-1))));
+     const now=Date.now(),exhausted=failures>=3;
+     // Unlike uncertain transport, the explicit rejection returned no model
+     // decision. Clear only the pending intent, retaining the entire charge.
+     m.pending.stage="RESERVED";delete m.pending.decision;
+     m.modelRateLimit=exhausted?{failures,exhausted:true}:{failures,jobId:j.jobId,proof:m.eventFingerprint,notBefore:now+delay,expiresAt:now+1800000};
+     await write(tx,tenant,key,m);await audit(tx,"MODEL_RATE_LIMIT",{claim,failures,exhausted,retryAfterMs:delay,retainedCharge:true});
+     return exhausted?"CASE_MODEL_RATE_LIMIT_EXHAUSTED":"CASE_MODEL_RATE_LIMIT_RETRY";
+    });
+    if(limited)throw new CasePreflightHold(limited);
+   }
+   throw err;
+  }
   await locked(async tx=>{const m=await pinned(tx,claim);const usage=r.usage,actual=usage?(usage.input_tokens*cfg.inputRate+usage.output_tokens*cfg.outputRate)/1e6:reserveUsd;
    await tx.aiUsage.update({where:{id:chargeId},data:{estimatedCostUsd:actual,inputTokens:usage?.input_tokens??0,cachedInputTokens:usage?.input_tokens_details?.cached_tokens??0,outputTokens:usage?.output_tokens??0,success:!!usage&&!r.issue,error:usage?r.issue:"MISSING_PROVIDER_USAGE"}});
    m.charge+=actual-reserveUsd;
-   if(m.pending&&usage&&actual<=reserveUsd&&modelMatch(cfg.model,r.returnedModel)){m.pending.stage="SETTLED";if(cfg.purpose==="case_planner")m.pending.decision={id:r.id,returnedModel:r.returnedModel,issue:r.issue,calls:r.calls.map(({name,arguments:args,call_id,id})=>({name,arguments:args,call_id,id}))};}
+   if(m.pending&&usage&&actual<=reserveUsd&&modelMatch(cfg.model,r.returnedModel)){if(cfg.purpose==="case_planner"&&m.modelRateLimit?.jobId===j.jobId)m.modelRateLimit={failures:m.modelRateLimit.failures};m.pending.stage="SETTLED";if(cfg.purpose==="case_planner")m.pending.decision={id:r.id,returnedModel:r.returnedModel,issue:r.issue,calls:r.calls.map(({name,arguments:args,call_id,id})=>({name,arguments:args,call_id,id}))};}
    await write(tx,tenant,key,m);
    await audit(tx,"MODEL_RESULT",{claim,requestedModel:cfg.model,returnedModel:r.returnedModel??null,providerId:r.id,environment:process.env.NODE_ENV==="test"?"TEST":"RUNTIME",inputTokens:usage?.input_tokens,outputTokens:usage?.output_tokens,tools:r.calls.map(x=>x.name),issue:r.issue});
    if(!usage||actual>reserveUsd||!modelMatch(cfg.model,r.returnedModel))return false;return true;
@@ -121,16 +217,23 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
   infer:async(input,tools)=>{const claim=lastToken;if(!claim)throw Error("CASE_NO_CLAIM");
    const packet=()=>locked(async tx=>{const m=await pinned(tx,claim),v=await current(tx,m);if(!v||v.fp!==m.eventFingerprint)throw new CasePreflightHold("CASE_AUTHORITY_CHANGED");
     if(!v.p.governor)return null;
+    if(v.paused){
+     const x=await investigateCase(tx,sc,m,v.f);if(!x)return null;
+     if(x.options.length===0)return x; // proven exhaustion/missing evidence: local safe hold, no provider
+     if(x.trigger!=="SOURCE_VALIDATION_FAILED"||x.options.length!==1||x.options[0].tool!=="request_read_request"||x.options[0].code!=="RECHECK_SOURCE"||x.options[0].event!==v.paused.sourceId||x.options[0].version!==v.paused.sourceVersion)return null;
+     return x;
+    }
     // Skip the stale review only when this wake is the authenticated revised reply restricted to reading.
     if(v.f.facts.revisedReplyReadOnly===true&&await negotiationSentAfterCommercialGap(tenant,j.enquiryId,m))return null;return investigateCase(tx,sc,m,v.f);});
    const plan=await packet();
-   const reuse=await locked(async tx=>{const m=await pinned(tx,claim);if(!m.restore)return null;const restore=m.restore;delete m.restore;
-    if(plan||restore.proof!==m.eventFingerprint||!restore.decision||!modelMatch(main.model,restore.decision.returnedModel)){m.held=true;m.last="RESTORED_DECISION_STALE";await write(tx,tenant,key,m);return "hold" as const;}
+   const reuse=await locked(async tx=>{const m=await pinned(tx,claim);if(!m.restore)return null;const v=await current(tx,m);if(!v||v.fp!==m.eventFingerprint)throw new CasePreflightHold("CASE_AUTHORITY_CHANGED");const restore=m.restore;delete m.restore;
+    if(plan||restore.proof!==m.eventFingerprint||!restore.decision||!modelMatch(main.model,restore.decision.returnedModel)||v.paused&&restore.decision.calls.some(c=>c.name!=="wait_for_case_event"&&(!c.name.startsWith("request_")||!pausedIntakeActions.has(c.name.slice(8))))){m.held=true;m.last="RESTORED_DECISION_STALE";await write(tx,tenant,key,m);return "hold" as const;}
     const d=restore.decision;m.pending={job:j.jobId,attempt:j.attempt,stage:"SETTLED",proof:restore.proof,decision:d};await write(tx,tenant,key,m);await audit(tx,"DECISION_RESTORED",{providerId:d.id,claim});return d;});
    if(reuse==="hold")throw Error("RESTORED_DECISION_STALE");
    if(reuse)return {...reuse,items:reuse.calls.map(x=>({type:"function_call",...x})),usage:null};
    if(!plan)return billed(main,input,tools,claim);
    const gov=cfgFor("governor");if(!gov)throw new CasePreflightHold("GOVERNOR_CONFIGURATION_REQUIRED");
+   pausedGovernorVersion=plan.snapshotVersion;
    const verdict=await reviewCaseWithGovernor({...plan,evidenceCodes:[plan.trigger],turn:async(i,t)=>billed(gov,i,t,claim)});
    const fresh=await packet();if(!fresh||fresh.snapshotVersion!==plan.snapshotVersion)throw new CasePreflightHold("GOVERNOR_EVIDENCE_CHANGED");
    await locked(async tx=>{await pinned(tx,claim);await audit(tx,"GOVERNOR_DIRECTIVE",{claim,snapshot:plan.snapshotVersion,...verdict})});
@@ -146,21 +249,41 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    }return result;
   },
   settle:async(_,claim,reply)=>{if(lastToken!==claim)throw Error("CASE_STALE_RESPONSE");lastReply=reply},
-  interrupt:(_,claim,why)=>locked(async tx=>{const m=await load(tx);if(m.claim!==claim)return;m.held=true;m.last=why;m.revision++;await write(tx,tenant,key,m);await audit(tx,"HELD",{why,claim});}),
+  interrupt:(_,claim,why)=>locked(async tx=>{const m=await load(tx);if(m.claim!==claim)return;m.held=true;m.last=why;m.revision++;await settleNativeIntakeStatus(tx,tenant,j,m,why);await write(tx,tenant,key,m);await audit(tx,"HELD",{why,claim});}),
   execute:async(_,claim,rev,pick)=>{
    const ck="procurement.case.effect.v2:"+pick.intent;
    const pre=await locked(async tx=>{const m=await pinned(tx,claim),v=await current(tx,m);if(!v||v.fp!==m.eventFingerprint||m.revision!==rev||!v.f.operations.some(x=>x.eventId===pick.event.id&&x.spec.name===pick.operation.spec.name))throw new CasePreflightHold("CASE_SNAPSHOT_SUPERSEDED");
+    if(v.f.facts.repairResearchOnly===true){
+     const args=parseJson<{lineIds?:string[]}>(pick.call.arguments,{}),allowed=v.f.facts.repairPromotionLineIds as string[];
+     if(!["get_inventory_coverage","research_supplier_candidates"].includes(pick.operation.spec.name)||!Array.isArray(args.lineIds)||!args.lineIds.length||args.lineIds.length>20||new Set(args.lineIds).size!==args.lineIds.length||args.lineIds.some(id=>!allowed.includes(id)))throw new CasePreflightHold("WORKBOOK_RESEARCH_LINE_SCOPE_CHANGED");
+    }
     if(selectedGovernor){const g=await investigateCase(tx,sc,m,v.f);if(g?.snapshotVersion!==selectedGovernor.version||!g.options.some(o=>o.id===selectedGovernor!.id&&o.event===pick.event.id&&o.version===pick.event.version&&o.tool===pick.call.name))throw new CasePreflightHold("GOVERNOR_VERSION_NO_LONGER_CURRENT");}
     if(!m.pending)throw Error("CASE_NO_ACTION_INTENT");m.pending.stage="EXECUTING";await write(tx,tenant,key,m);
     const repeat=pick.operation.effect==="outbound"||/^(prepare_|record_customer|record_issued)/.test(pick.operation.spec.name);
     const row=repeat?await setting(tx,tenant,ck):null;if(row){const u=parseJson<{done?:boolean;code?:string;refs?:string[]}>(row.value,{});if(!u.done||!u.code)throw Error("CASE_EFFECT_UNCERTAIN");return {replay:{code:u.code,refs:u.refs??[]},read:false,repeat}}
     if(repeat)await write(tx,tenant,ck,{claim,done:false});await audit(tx,"TOOL_INTENT",{claim,event:pick.event.id,sourceVersion:pick.event.version,tool:pick.call.name,intent:pick.intent});
-    return {read:m.reads?.[pick.event.id]===pick.event.version,repeat};
+    return {read:m.reads?.[pick.event.id]===pick.event.version,repeat,paused:v.paused};
    });
    lastPick=pick;
    if(pre.replay){lastWasOk=true;lastCode=pre.replay.code;lastRefs=pre.replay.refs;return {ref:pick.intent,outcome:{ok:true,code:pre.replay.code,output:JSON.stringify({ok:true,...pre.replay,replay:true}),refs:pre.replay.refs}}}
    if(!lastReply)throw Error("CASE_MODEL_RECEIPT_MISSING");
-   const result=await executeNativeCaseAction(j,pick,main,lastReply,pre.read);
+   const authorize=pick.event.lane==="request"?async(tx:Tx)=>{
+    // Close the gap between the outer planned effect and the actual native
+    // service's transaction. The authenticated owner action serializes on the
+    // organization row; current pause, policy, mailbox and consent rows are
+    // pinned before any local source effects are committed.
+    await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id"=${tenant} FOR UPDATE`;
+    await tx.$queryRaw`SELECT "organizationId" FROM "SourcingPolicy" WHERE "organizationId"=${tenant} FOR UPDATE`;
+    await tx.$queryRaw`SELECT "key" FROM "AppSetting" WHERE "organizationId"=${tenant} AND "key" IN ('procurement.agent.v1','procurement.reading-consent.v1','procurement.paused-sales-reading-consent.v1','commercial.limits') FOR UPDATE`;
+    if(pre.paused)await tx.$queryRaw`SELECT "id" FROM "MailboxConnection" WHERE "organizationId"=${tenant} AND "role"='SALES' FOR UPDATE`;
+    const m=await pinned(tx,claim),p=await policy(tx),pause=(await tx.sourcingPolicy.findFirst({where:{organizationId:tenant},select:{pausedAt:true}}))?.pausedAt;
+    if(!enabled()||!p.success||m.pending?.stage!=="EXECUTING")throw new CasePreflightHold("CASE_AUTHORITY_CHANGED");
+    if(pre.paused){
+     const actual=await pausedSalesScope(tx,tenant,j);
+     if(!pause||!actual||JSON.stringify(actual)!==JSON.stringify(pre.paused)||!pausedIntakeActions.has(pick.operation.spec.name))throw new CasePreflightHold("PAUSED_INTAKE_AUTHORITY_CHANGED");
+    }else if(pause)throw new CasePreflightHold("CASE_AUTHORITY_CHANGED");
+   }:undefined;
+   const result=await executeNativeCaseAction(j,pick,main,lastReply,pre.read,authorize,!!pre.paused);
    await locked(async tx=>{const m=await pinned(tx,claim);if(!m.pending)throw Error("CASE_RESULT_NO_CLAIM");
     m.pending.stage="FINISHED";m.pending.receipt={file:fileResult(lastFrame,pick,result.outcome.code),targetLines:targets(pick),event:pick.event.id,version:pick.event.version,action:pick.operation.spec.name,code:result.outcome.code,ok:result.outcome.ok,refs:result.outcome.refs};await write(tx,tenant,key,m);if(pre.repeat&&result.outcome.ok)await write(tx,tenant,ck,{done:true,code:result.outcome.code,refs:result.outcome.refs});
      // A deterministic pre-dispatch refusal (for example an outreach recipient cap or
@@ -173,9 +296,13 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
   close:(_,claim,code,proof)=>locked(async tx=>{const m=await pinned(tx,claim);
    if(code==="WAITING"){const cur=await current(tx,m);if(!proof||!cur||cur.fp!==m.eventFingerprint||!cur.f.waits?.some(d=>d.dependencyId===proof.dependencyId&&d.wakeOn===proof.wakeOn))throw new CasePreflightHold("CASE_SNAPSHOT_SUPERSEDED");await audit(tx,"WAIT_DEPENDENCY",{dependencyId:proof.dependencyId,wakeOn:proof.wakeOn,dueAt:proof.dueAt})}
    if(lastPick&&lastCode===code){const file=fileResult(lastFrame,lastPick,code);rememberFile(m,file);m.history.push({...(file?{file}:{}),targetLines:targets(lastPick),event:lastPick.event.id,version:lastPick.event.version,action:lastPick.operation.spec.name,code,ok:lastWasOk,refs:lastRefs});if(lastWasOk&&lastPick.operation.spec.name==="read_customer_acceptance"){m.reads??={};m.reads[lastPick.event.id]=lastPick.event.version}m.history=m.history.slice(-96)}
-   if(m.pending?.stage==="MODEL_PENDING"){m.held=true;m.last="MODEL_RECONCILIATION_REQUIRED";m.revision++;await write(tx,tenant,key,m);await audit(tx,"HELD",{claim,why:m.last});return;}if(["WAITING","SAFETY_REVIEW_REQUIRED","INVALID_WAIT_REVIEW"].includes(code))m.lastProof=m.eventFingerprint;else delete m.lastProof;delete m.claim;delete m.pending;delete m.eventFingerprint;m.revision++;m.last=code;m.lastWake=j.jobId;await write(tx,tenant,key,m);await audit(tx,"CHECKPOINT",{claim,code,rev:m.revision});lastPick=null;lastReply=null;lastToken=null;lastCode="";selectedGovernor=null;lastRefs=[];}),
+   if(m.pending?.stage==="MODEL_PENDING"){m.held=true;m.last="MODEL_RECONCILIATION_REQUIRED";m.revision++;await settleNativeIntakeStatus(tx,tenant,j,m,m.last);await write(tx,tenant,key,m);await audit(tx,"HELD",{claim,why:m.last});return;}await settleNativeIntakeStatus(tx,tenant,j,m,code);if(["WAITING","SAFETY_REVIEW_REQUIRED","INVALID_WAIT_REVIEW"].includes(code))m.lastProof=m.eventFingerprint;else delete m.lastProof;delete m.claim;delete m.pending;delete m.eventFingerprint;m.revision++;m.last=code;m.lastWake=j.jobId;await write(tx,tenant,key,m);await audit(tx,"CHECKPOINT",{claim,code,rev:m.revision});lastPick=null;lastReply=null;lastToken=null;lastCode="";selectedGovernor=null;lastRefs=[];}),
  };
  const verdict=await driveProcurementCase(sc,ports,10);
- if(verdict==="TURN_LIMIT"||verdict==="CASE_SNAPSHOT_SUPERSEDED")await locked(async tx=>{const m=await load(tx);if(!m.held&&!m.claim)await enqueueJob({type:"EXTRACT_ENQUIRY",payload:{enquiryId:j.enquiryId},idempotencyKey:"case-continuation:"+j.enquiryId+":"+m.revision,runAfter:new Date(Date.now()+1000)},tx)});
+ if(verdict==="GOVERNOR_CONFIGURATION_REQUIRED")return configurationHold("governor");
+ if(verdict==="CASE_MODEL_RATE_LIMIT_RETRY"){const m=await locked(load);return rateLimitRetry(m.modelRateLimit?.notBefore??Date.now());}
+ if(verdict==="CASE_MODEL_RATE_LIMIT_EXHAUSTED"){const message="Unified procurement case: CASE_MODEL_RATE_LIMIT_EXHAUSTED";return {ok:false as const,message,failure:{kind:"TEMPORARY" as const,retry:false,message}};}
+ if(verdict==="CASE_BUDGET_WAIT"){const message="Unified procurement case: CASE_BUDGET_WAIT (budget or configured call limit reached; no uncertain tool effect)";return {ok:false as const,message,failure:{kind:"TEMPORARY" as const,retry:true,message}};}
+ if(verdict==="TURN_LIMIT"||verdict==="CASE_SNAPSHOT_SUPERSEDED")await locked(async tx=>{const m=await load(tx);if(!m.held&&!m.claim&&!await setting(tx,tenant,"procurement.workbook.research-promotion.v1:"+j.enquiryId))await enqueueJob({type:"EXTRACT_ENQUIRY",payload:{enquiryId:j.enquiryId},idempotencyKey:"case-continuation:"+j.enquiryId+":"+m.revision,runAfter:new Date(Date.now()+1000)},tx)});
  return answer(verdict);
 }

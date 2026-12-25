@@ -1,0 +1,30 @@
+import {it,expect} from "vitest";
+import {randomUUID} from "node:crypto";
+import {db,rawDb} from "../src/lib/db";
+import {runWithTenant} from "../src/lib/tenant";
+import {saveMailboxConnection} from "../src/lib/email/mailboxes";
+import {readHistoricalParent} from "../src/lib/procurement/historicalParentReceipt";
+it("requires a single actually issued PO or a complete grouped delivery chain; a reused parent is not assigned",async()=>{
+ expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");
+ const n=randomUUID(),o=(await rawDb.organization.create({data:{name:"Old issuance fixture",slug:"issued-"+n}})).id;
+ await runWithTenant({organizationId:o,source:"test"},async()=>{
+ const box="proc@receipt.test",seller="seller@receipt.test",parent="<old-"+n+"@receipt.test>",thread="thread-"+n,sent=new Date(Date.now()-10000),at=new Date(Date.now()-1000);
+ await saveMailboxConnection({role:"PROCUREMENT",provider:"GMAIL",address:box,status:"CONNECTED",config:{accountEmail:box,googleSubject:"proc-"+n,grantedScopes:["https://www.googleapis.com/auth/gmail.readonly"]},secrets:{ACCESS_TOKEN:"fixture",EXPIRES_AT:String(Date.now()+600000)}});
+ const conn=await db.mailboxConnection.findFirstOrThrow({where:{role:"PROCUREMENT"}}),enq=await db.enquiry.create({data:{publicRef:"OLD-"+n,channel:"EMAIL",status:"QUOTED",rawText:"Prior request"}}),supplier=await db.supplier.create({data:{name:"Seller",email:seller,status:"ACTIVE",identityStatus:"VERIFIED"}});
+ const i={provider:"GMAIL",mailboxRole:"PROCUREMENT",mailboxAddress:box,nativeConnectionId:conn.id,providerNativeReplyId:n,externalMessageId:"<in@receipt.test>",internetMessageId:"<in@receipt.test>",receivedAt:at,providerReceivedAt:at,inReplyTo:parent,providerThreadId:thread,from:seller};
+ const q=await db.customerQuotation.create({data:{enquiryId:enq.id,quoteNumber:"QT-"+n,version:1,customerName:"Buyer",currency:"AED",subtotal:0,taxAmount:0,total:0}});
+ const sales=await db.salesOrder.create({data:{orderNumber:"SO-"+n,idempotencyKey:n,enquiryId:enq.id,quotationId:q.id,quotationVersion:1,customerName:"Buyer",currency:"AED"}});
+ const po=await db.purchaseOrder.create({data:{poNumber:"PO-"+n,idempotencyKey:n,salesOrderId:sales.id,supplierId:supplier.id,currency:"AED",status:"SENT",sentChannel:"EMAIL",sentAt:sent,sentTo:seller,providerThreadId:thread,providerMessageId:parent}});
+ expect(await readHistoricalParent(i)).toBeNull();
+ await db.purchaseOrder.update({where:{id:po.id},data:{approvedAt:new Date(sent.getTime()-1000)}});
+ expect(await readHistoricalParent(i)).toMatchObject({side:"SUPPLIER",quoteId:po.id,enquiryId:enq.id});
+ const t=await db.supplierThread.create({data:{enquiryId:enq.id,supplierId:supplier.id,supplierEmail:seller,token:n,correlationToken:n.replaceAll("-","")}});
+ const out=await db.outboundMessage.create({data:{operationKey:n,kind:"SUPPLIER_RFQ",channel:"EMAIL",recipient:seller,body:"Existing fixture",status:"SENT",sentAt:sent,providerThreadId:thread,providerMessageId:parent}});
+ const g=await db.sourcingMessage.create({data:{enquiryId:enq.id,threadId:t.id,kind:"RFQ_INITIAL",operationKey:n,status:"SENT",recipient:seller,providerThreadId:thread,providerMessageId:parent,mailboxRole:"PROCUREMENT",senderAddress:box,sentAt:sent,outboundMessageId:out.id}});
+ expect(await readHistoricalParent(i)).toBeNull();
+ await db.purchaseOrder.update({where:{id:po.id},data:{providerMessageId:"<different@receipt.test>"}});
+ expect(await readHistoricalParent(i)).toMatchObject({side:"SUPPLIER",quoteId:g.id,enquiryId:enq.id});
+ await db.outboundMessage.update({where:{id:out.id},data:{status:"UNKNOWN"}});expect(await readHistoricalParent(i)).toBeNull();
+ expect(await db.supplierAcknowledgement.count()+await db.approval.count()+await db.supplierOffer.count()+await db.backgroundJob.count()).toBe(0);
+ });
+},30000);

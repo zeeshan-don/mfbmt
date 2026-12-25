@@ -7,7 +7,7 @@ import { rawDb, db } from "../../src/lib/db";
 import { runWithTenant } from "../../src/lib/tenant";
 import { setSourcingClock } from "../../src/lib/unattended/clock";
 import { saveSourcingPolicy } from "../../src/lib/unattended/policy";
-import { ingestInboundMessage, processInboundMessage, extractEnquiryById } from "../../src/lib/workflow/enquiry";
+import { ingestInboundMessage, extractEnquiryById } from "../../src/lib/workflow/enquiry";
 import { processJob } from "../../src/lib/workflow/process";
 import { runUnattendedForEnquiry, sendDailyDigestIfDue } from "../../src/lib/unattended/orchestrator";
 import { ingestSupplierReply } from "../../src/lib/workflow/supplierReply";
@@ -16,6 +16,7 @@ import { recordSupplierAcknowledgement } from "../../src/lib/orders/purchaseOrde
 import { recordGoodsReceipt } from "../../src/lib/orders/receipts";
 import { recordDelivery, recordProofOfDelivery } from "../../src/lib/orders/delivery";
 import * as fixtures from "../fixtures/argus-unattended";
+import { seedPreCutoverClassifiedEnquiryForRegression } from "../fixtures/preCutoverClassifiedEnquiry";
 
 export function assertIsolatedTestEnvironment() {
   const url = process.env.DATABASE_URL ?? "";
@@ -34,6 +35,7 @@ export function assertIsolatedTestEnvironment() {
 export type SourcingAcceptanceSummary = Awaited<ReturnType<typeof runSourcingAcceptance>>;
 
 export async function runSourcingAcceptance(options: {
+  historicalCheckpoint: "precutover-classified";
   runId?: string;
   logPrefix?: string;
   resale?: boolean;
@@ -44,8 +46,9 @@ export async function runSourcingAcceptance(options: {
   postQuotePolicy?: { maxEnquiryExposureAed?: number | null; maxOrderValueAed?: number | null };
   ownerEmail?: string;
   ownerPassword?: string;
-} = {}) {
+}) {
   assertIsolatedTestEnvironment();
+  if (options.historicalCheckpoint !== "precutover-classified") throw new Error("This commercial regression requires an explicitly persisted pre-cutover enquiry checkpoint.");
   const log = (label: string, ...args: unknown[]) => console.log(`[${options.logPrefix ?? "acceptance"}] ${label}`, ...args);
   const runId = options.runId ?? randomUUID().slice(0, 8);
   const org = await rawDb.organization.create({
@@ -182,9 +185,12 @@ export async function runSourcingAcceptance(options: {
       attachments: [{ filename: "Customer-RFQ-50-Lines.xlsx", buffer: workbook }],
     });
     if (received.duplicate) throw new Error("Workbook ingest unexpectedly duplicated.");
-    const processed = await processInboundMessage(received.messageId);
-    const enquiryId = processed.enquiryId;
-    if (!enquiryId) throw new Error(`No enquiry created: ${processed.outcome}`);
+    // This 14 Dec 2026 corpus exercises the commercial contract of a legacy
+    // enquiry already classified before native cutover, not a current email.
+    // Retain exact workbook bytes and establish that historical checkpoint
+    // explicitly; current missing-consent intake must still hold normally.
+    await db.message.update({where:{id:received.messageId},data:{createdAt:fixtures.FIXTURE_NOW}});
+    const enquiryId = await seedPreCutoverClassifiedEnquiryForRegression(org.id, received.messageId, "previously-classified");
     const extracted = await extractEnquiryById(enquiryId);
     log("extraction", JSON.stringify(extracted));
     const items = await db.enquiryItem.findMany({ where: { enquiryId, retiredAt: null }, orderBy: [{ lineNo: "asc" }, { id: "asc" }] });

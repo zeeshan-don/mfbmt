@@ -99,7 +99,7 @@ it.skipIf(!enabled)("ingests, extracts and stock-checks 100 synthetic split Gmai
       expect(await db.message.count({ where: { channel: "EMAIL", direction: "INBOUND" } })).toBe(messageCount);
 
       const queueStart = performance.now();
-      const outcomes = { completed: 0, failed: 0, retry: 0, lost: 0 };
+      const outcomes = { completed: 0, failed: 0, retry: 0, lost: 0, parked: 0 };
       const types = [JOB_TYPES.INGEST_MESSAGE, JOB_TYPES.EXTRACT_ENQUIRY, JOB_TYPES.CHECK_INVENTORY, JOB_TYPES.CHECK_INVENTORY_BATCH] as const;
       for (let round = 0; round < 150; round++) {
         const jobs = await Promise.all(Array.from({ length: 4 }, (_, i) => runNextJob("gmail-load-" + run + "-" + i, { organizationId, types })));

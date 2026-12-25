@@ -69,7 +69,16 @@ import { identifyStoredHtmlReplyScope, parseInboundBody, scopeRetainedCustomerEm
 import type { ExtractedTable } from "../intake/documents-core";
 import { env } from "../env";
 
+export type ParkedProcurementReceipt = {provider:"GMAIL"|"MICROSOFT365"|"ZOHO_MAIL";providerThreadId:string|null;internetMessageId:string|null;inReplyTo:string|null;references:string|null;nativeId:string|null;connectionId:string|null;mailboxRole:string|null;mailboxAddress:string|null;reason:string;relatedEnquiryId:string|null;packetDigest?:string;packetComplete?:boolean};
+export type ParkedManualSource = {kind:"OWNER_MANUAL"|"UNVERIFIED_PUBLIC_SUPPLIER_FORM";actorId:string|null;quoteId:string|null;reason:string;contact?:{name:string;phone:string|null;email:string|null}};
 export type IngestInput = {
+  parkedManualSource?:ParkedManualSource;
+  /** Non-authorizing tenant-local Zoho receipt identity; never a V2 origin. */
+  zohoRetentionReceipt?: import("../email/zoho").ZohoRetentionReceipt;
+  /** Verified Gmail provider transfer manifest, not caller-supplied mail content. */
+  gmailSalesTransfer?: import("../email/gmailPartialTransfer").GmailSalesTransfer;
+  /** Internal non-executable provenance from a matched historical or isolated reply. */
+  parkedProcurementReceipt?:ParkedProcurementReceipt;
   /** Internal mailbox adapter provenance; never derived from an email header or tool argument. */
   nativeSalesOrigin?: {connectionId:string; address:string; provider:"GMAIL"|"MICROSOFT365"};
   channel: "WHATSAPP" | "EMAIL" | "MANUAL" | "DEMO";
@@ -184,6 +193,9 @@ async function resolveContact(input: {
 export async function ingestInboundMessage(input: IngestInput): Promise<IngestResult> {
   const existing = await db.message.findFirst({ where: { externalMessageId: input.externalMessageId } });
   if (existing) {
+    if (input.gmailSalesTransfer && !input.attachmentFetchIncomplete && await (await import("../email/gmailPartialTransfer")).recoverGmailTransfer(existing.id,input)) {
+      return {messageId:existing.id,duplicate:false,ignored:false,warnings:[]};
+    }
     return { messageId: existing.id, duplicate: true, ignored: existing.processingStatus === "IGNORED", warnings: [] };
   }
 
@@ -280,13 +292,18 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
       bodyTablesJson: excluded ? null : bodyTablesJson,
       bodyRetained: !excluded,
       bodyHash: excluded ? null : sha256(bodyText),
-      skipReason: excluded ? `Excluded contact (${exclusion?.category}). Content not stored.` : null,
+      skipReason: excluded ? `Excluded contact (${exclusion?.category}). Content not stored.` : input.parkedProcurementReceipt?.reason??input.parkedManualSource?.reason??null,
       receivedAt: input.receivedAt ?? new Date(),
-      processingStatus: excluded ? "IGNORED" : "QUEUED",
+      processingStatus: excluded ? "IGNORED" : (input.parkedProcurementReceipt||input.parkedManualSource) ? "NEEDS_REVIEW" : "QUEUED",
       rawMeta: stringifyJson({
         channel: input.channel,
         whatsappProcurementReceipt:!excluded&&input.channel==="WHATSAPP"?input.whatsappProcurementReceipt:undefined,
         nativeSalesOrigin: !excluded && input.channel === "EMAIL" ? input.nativeSalesOrigin : undefined,
+        gmailSalesTransfer: !excluded && input.channel==="EMAIL" && input.attachmentFetchIncomplete===true ? input.gmailSalesTransfer : undefined,
+        zohoRetentionReceipt: !excluded && input.channel==="EMAIL" ? input.zohoRetentionReceipt : undefined,
+        parkedProcurementReceipt:!excluded&&input.channel==="EMAIL"?input.parkedProcurementReceipt:undefined,
+        parkedManualSource:!excluded&&input.channel==="MANUAL"?input.parkedManualSource:undefined,
+        nativePendingCutoverV1: !input.parkedProcurementReceipt && !excluded && input.channel==="EMAIL" && input.nativeSalesOrigin?.connectionId && input.nativeSalesOrigin.address && ["GMAIL","MICROSOFT365"].includes(input.nativeSalesOrigin.provider) ? true : undefined,
         excludedCategory: excluded ? (exclusion?.category ?? null) : null,
         emailHeaders: excluded ? null : (input.headers ?? null),
         attachmentFetchIncomplete: !excluded && input.channel==="EMAIL" && input.attachmentFetchIncomplete===true ? true : undefined,
@@ -375,7 +392,9 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
     }
   }
 
-  if (input.channel==="EMAIL" && storageIncomplete) await db.message.update({where:{id:message.id},data:{rawMeta:stringifyJson({...parseJson<Record<string,unknown>>(message.rawMeta,{}),attachmentFetchIncomplete:true})}});
+  if ((input.channel==="EMAIL"||input.parkedManualSource) && storageIncomplete) await db.message.update({where:{id:message.id},data:{rawMeta:stringifyJson({...parseJson<Record<string,unknown>>(message.rawMeta,{}),attachmentFetchIncomplete:true})}});
+
+  if(input.parkedProcurementReceipt||input.parkedManualSource)return { messageId:message.id, duplicate:false, ignored:false, warnings };
 
   await enqueueJob({
     type: JOB_TYPES.INGEST_MESSAGE,
@@ -529,6 +548,9 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     return { outcome: "ignored_personal" };
   }
 
+  if(parseJson<{parkedProcurementReceipt?:unknown}>(message.rawMeta,{}).parkedProcurementReceipt)return {outcome:"historical_procurement_reply_parked"};
+  if(parseJson<{parkedManualSource?:unknown}>(message.rawMeta,{}).parkedManualSource)return {outcome:"manual_source_parked"};
+
   const replyMeta = parseJson<{attachmentFetchIncomplete?:boolean;authoredInlineAttachmentAmbiguous?:boolean;bodyTruncated?:boolean; whatsappPriceEligible?: boolean; whatsappReplyToId?: string; emailHeaders?: Record<string, string> | null }>(message.rawMeta, {});
   if (message.channel === "WHATSAPP" && replyMeta.whatsappPriceEligible && replyMeta.whatsappReplyToId &&
       message.body && /^(?:yes(?:\s*[,!]?\s*please)?|please (?:send|prepare) (?:a |the )?(?:formal )?quot(?:ation|e))[.!]?$/i.test(message.body.trim())) {
@@ -571,9 +593,14 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     parseJson<{htmlReplyScope?:StoredHtmlReplyScope}>(message.rawMeta,{}).htmlReplyScope) : null;
   // Messages in the elected native channel are inspection cases, not RFQs. Keep this
   // before the legacy classifier and exit: neither source type nor demand is inferred here.
-  if (procurementAgent && process.env.ARGUS_AGENT_FIRST_ENABLED==="1") {
+  if (message.channel === "EMAIL" || message.channel === "WHATSAPP") {
     const {admitNeutralCase}=await import("../procurement/caseTriage");
     const intake=await admitNeutralCase(message.id,contact?.id??null);
+    if(intake?.outcome==="agent_source_held"&&message.channel==="EMAIL"){
+      // Read a separately isolated local classification observation only; commercial
+      // rejection survives and no alternate processor or trusted demand is created.
+      await (await import("../email/unmatchedProcurementReading")).readHeldSalesMail(message.id);
+    }
     if(intake)return intake;
   }
   const classification = await classifyMessage({
@@ -807,6 +834,18 @@ export async function extractEnquiryById(
     if (updateEnquiryStatus) await db.enquiry.updateMany({
       where: { id: enquiry.id, status: { in: ["NEW", "EXTRACTING", "NEEDS_REVIEW", "READY"] } },
       data: { status:"NEEDS_REVIEW",requiresReview:true,reviewReason:ambiguousAuthoredInlineReason },
+    });
+    await options.onTerminalEmailExtraction?.(true);
+    return { items:0,requiresReview:true };
+  }
+  // A historical enquiry can still be retried after the provider reported an
+  // incomplete attachment transfer. Do not forward that partial packet to any
+  // model (or infer completeness from the remaining files). Keep all originals
+  // and prior rows intact, and make the original transport fault actionable.
+  if (sourceMessage?.channel==="EMAIL" && sourceMeta.attachmentFetchIncomplete===true) {
+    if (updateEnquiryStatus) await db.enquiry.updateMany({
+      where: { id: enquiry.id, status: { in: ["NEW", "EXTRACTING", "NEEDS_REVIEW", "READY"] } },
+      data: { status:"NEEDS_REVIEW",requiresReview:true,reviewReason:"An email attachment was not retrieved. Recover the missing source before sourcing." },
     });
     await options.onTerminalEmailExtraction?.(true);
     return { items:0,requiresReview:true };

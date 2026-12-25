@@ -22,6 +22,7 @@ import { canonicalPhone, parseEmailAddress } from "@/lib/intake/identity";
 import { retryJob } from "@/lib/workflow/jobs";
 import { drainScheduledWork, newScheduledInvocationId } from "@/lib/workflow/scheduled";
 import { getOrgLimits, saveOrgLimits } from "@/lib/limits";
+import { nativeReadingPreview, provisionNativeReading, restoreVerifiedNativeReadingForSetup, provisionPausedSalesReading, revokePausedSalesReading } from "@/lib/procurement/existingTenantIntakePolicy";
 import { getOnboardingReadiness } from "@/lib/onboarding/readiness";
 import { resolveTimezone } from "@/lib/timezones";
 import { BILLABLE_SERVICES, BILLING_UNITS } from "@/lib/sourcing/research/costs";
@@ -682,25 +683,46 @@ export async function retryJobAction(formData: FormData) {
   redirect("/activity?saved=1#jobs");
 }
 
-/** Marks first-time setup complete once the owner has reviewed every step. */
+/** Can also be used by an existing owner without changing setup, pause or outreach. */
+export async function authorizeNativeReadingAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+  const stamp=formData.getAll("readingScope"),confirmed=formData.getAll("authorizeReading");
+  if(stamp.length!==1||confirmed.length!==1||typeof stamp[0]!=="string"||confirmed[0]!=="yes"){
+    redirect("/onboarding?reading=denied#business-enquiry-reading");
+  }
+  const result=await provisionNativeReading(user,stamp[0],true);
+  revalidateOrgPath(user.organizationId,"/onboarding");
+  redirect("/onboarding?reading="+result.toLowerCase()+"#business-enquiry-reading");
+}
+
+/** Separate owner authorization: reads incoming Sales enquiries during this exact pause only. */
+export async function authorizePausedSalesReadingAction(formData:FormData){
+  const user=await authorizeOwner();if(!user)redirect("/login");
+  const stamps=formData.getAll("pausedReadingScope"),confirmed=formData.getAll("allowPausedReading");
+  if(stamps.length!==1||typeof stamps[0]!=="string"||confirmed.length!==1||confirmed[0]!=="yes")redirect("/onboarding?pausedReading=denied#paused-sales-reading");
+  const result=await provisionPausedSalesReading(user,stamps[0],true);
+  revalidateOrgPath(user.organizationId,"/onboarding");redirect("/onboarding?pausedReading="+result.toLowerCase()+"#paused-sales-reading");
+}
+export async function revokePausedSalesReadingAction(){
+  const user=await authorizeOwner();if(!user)redirect("/login");
+  const result=await revokePausedSalesReading(user);
+  revalidateOrgPath(user.organizationId,"/onboarding");redirect("/onboarding?pausedReading="+(result?"revoked":"denied")+"#paused-sales-reading");
+}
+
+/** Mark setup complete only after the distinct business-data permission has been resolved.
+ * A generic setup submission must not create processor or attachment consent. */
 export async function completeOnboardingAction() {
   const user = await authorizeOwner();
   if (!user) redirect("/login");
   const { org, canComplete } = await getOnboardingReadiness();
   if (!org || !canComplete) redirect("/onboarding?incomplete=1");
-  const completed = await db.organization.updateMany({
-    where: { id: org.id, onboardingCompletedAt: null },
-    data: { onboardingCompletedAt: new Date() },
-  });
-  if (!completed.count) redirect("/onboarding");
-  await writeAudit({
-    actorId: user.id,
-    actorLabel: user.name,
-    action: "onboarding.completed",
-    entityType: "Organization",
-    entityId: org.id,
-  });
-  revalidateOrgPath(user.organizationId, "/onboarding");
+  const reading=await nativeReadingPreview(user);
+  if(reading?.status==="AUTO_UPGRADE"&&!await restoreVerifiedNativeReadingForSetup(user))redirect("/onboarding?reading=changed#business-enquiry-reading");
+  if(reading?.status!=="READY"&&reading?.status!=="AUTO_UPGRADE")redirect("/onboarding?reading=needed#business-enquiry-reading");
+  await db.organization.updateMany({where:{id:org.id,onboardingCompletedAt:null,status:"ACTIVE"},data:{onboardingCompletedAt:new Date()}});
+  await writeAudit({actorId:user.id,actorLabel:user.name,action:"onboarding.completed",entityType:"Organization",entityId:org.id});
+  revalidateOrgPath(user.organizationId,"/onboarding");
   redirect("/onboarding");
 }
 

@@ -6,6 +6,7 @@ import { saveSourcingPolicy, getSourcingPolicy } from "../src/lib/unattended/pol
 import { setSourcingClock } from "../src/lib/unattended/clock";
 import { enqueueUnattendedMessage, dispatchPendingForEnquiry, retryFailedSafeMessage, reconcileUncertainSourcingMessage } from "../src/lib/unattended/planning";
 import { configureRecordingTransport, getRecordedTransportMessages, getRecordingProviderReceipts, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
+import { ingestInboundMessage, processInboundMessage } from "../src/lib/workflow/enquiry";
 import { saveMailboxConnection } from "../src/lib/email/mailboxes";
 import { formatSupplierRfq } from "../src/lib/unattended/supplierRfq";
 import { runSourcingAcceptance, assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
@@ -250,8 +251,24 @@ describe("Argus standing permissions, outbox safety and revocation", () => {
 });
 
 describe("Argus adversarial resale and policy limits", () => {
+  it("holds newly received Sales mail without native reading authority instead of using the historical commercial fixture", async () => {
+    const {org}=await newTenant("argus-current-no-native-consent");
+    await runWithTenant({organizationId:org.id,source:"test"},async()=>{
+      const sales="sales@current-native-held.test";
+      await saveMailboxConnection({role:"SALES",provider:"GMAIL",address:sales,status:"CONNECTED",
+        config:{accountEmail:sales,googleSubject:"current-held-sales",grantedScopes:["https://www.googleapis.com/auth/gmail.readonly"]},
+        secrets:{ACCESS_TOKEN:"fixture-only",EXPIRES_AT:String(Date.now()+600_000)}});
+      const connection=await db.mailboxConnection.findFirstOrThrow({where:{role:"SALES"}});
+      const msg=await ingestInboundMessage({channel:"EMAIL",externalMessageId:"current-held-"+randomUUID(),from:"buyer@current-native-held.test",to:sales,subject:"Please quote",body:"M6 hex nuts - 10 pcs",nativeSalesOrigin:{connectionId:connection.id,address:sales,provider:"GMAIL"}});
+      expect((await processInboundMessage(msg.messageId)).outcome).toBe("agent_policy_held");
+      expect((await db.message.findUniqueOrThrow({where:{id:msg.messageId}})).enquiryId).toBeNull();
+      expect(await db.enquiry.count()).toBe(0);expect(await db.enquiryItem.count()).toBe(0);
+      expect(await db.customerQuotation.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);
+    });
+  });
+
   it("keeps sourcing-only mode free of customer quotations and purchase orders", async () => {
-    const summary = await runSourcingAcceptance({ logPrefix: "sourcing-only" });
+    const summary = await runSourcingAcceptance({ historicalCheckpoint: "precutover-classified", logPrefix: "sourcing-only" });
     const resale = summary.resale as Record<string, unknown>;
     expect(resale.enabled).toBe(false);
     expect(resale.quotation).toBeUndefined();
@@ -264,6 +281,7 @@ describe("Argus adversarial resale and policy limits", () => {
 
   it("issues the customer quotation but creates no order or PO when purchasing authority is disabled", async () => {
     const summary = await runSourcingAcceptance({
+      historicalCheckpoint: "precutover-classified",
       logPrefix: "no-purchasing",
       resale: true,
       purchasingEnabled: false,
@@ -279,6 +297,7 @@ describe("Argus adversarial resale and policy limits", () => {
 
   it("refuses to release or purchase a plan above the whole-order exposure cap", async () => {
     const summary = await runSourcingAcceptance({
+      historicalCheckpoint: "precutover-classified",
       logPrefix: "exposure-cap",
       resale: true,
       maxEnquiryExposureAed: 50_000,
@@ -295,6 +314,7 @@ describe("Argus adversarial resale and policy limits", () => {
 
   it("blocks a changed acceptance price without creating a sales order or POs", async () => {
     const summary = await runSourcingAcceptance({
+      historicalCheckpoint: "precutover-classified",
       logPrefix: "changed-acceptance",
       resale: true,
       acceptanceOverrides: { priceDeltaOnFirst: -5 },

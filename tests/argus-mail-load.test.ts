@@ -121,7 +121,7 @@ it.skipIf(!enabled)("drains 200 synthetic Outlook messages across capped polls w
       expect(JSON.parse(salesMailbox?.configJson ?? "{}").deltaLink).toBe(urlFor("sales-delta"));
 
       const queueStart = performance.now();
-      const outcomes = { completed: 0, failed: 0, retry: 0, lost: 0 };
+      const outcomes = { completed: 0, failed: 0, retry: 0, lost: 0, parked: 0 };
       let admitted = 0;
       for (let batch = 0; batch < 200; batch++) {
         const jobs = await Promise.all(Array.from({ length: 4 }, (_, slot) =>

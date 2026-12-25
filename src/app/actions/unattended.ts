@@ -1,17 +1,15 @@
 "use server";
 
+import { RETIRED_PROCUREMENT_REASON } from "@/lib/procurement/retiredWorkflow";
+
 import { redirect } from "next/navigation";
-import { db } from "@/lib/db";
 import { authorizeOwner } from "@/lib/auth";
 import { revalidateOrgPath } from "@/lib/revalidate";
 import { getSourcingPolicy, saveSourcingPolicy } from "@/lib/unattended/policy";
-import { releaseAllocationPlan, computeAllocationCandidate } from "@/lib/unattended/allocation";
-import { reconcileUncertainSourcingMessage, retryFailedSafeMessage, dispatchPendingForEnquiry } from "@/lib/unattended/planning";
-import { runUnattendedForEnquiry } from "@/lib/unattended/orchestrator";
-import { writeAudit } from "@/lib/audit";
+import { reconcileUncertainSourcingMessage } from "@/lib/unattended/planning";
 import { recoverModelUncertainCase, type RecoveryReconciliation } from "@/lib/procurement/caseOwnerRecovery";
 import { runWithTenant } from "@/lib/tenant";
-import { applyOfferSelection, previewOfferSelection } from "@/lib/unattended/selection";
+import { previewOfferSelection } from "@/lib/unattended/selection";
 
 function text(form: FormData, key: string): string | null {
   const value = String(form.get(key) ?? "").trim();
@@ -76,27 +74,10 @@ export async function toggleArgusPausedAction(formData: FormData) {
   redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=argus-${paused ? "paused" : "resumed"}`);
 }
 
-export async function releaseArgusPlanAction(formData: FormData) {
-  const user = await authorizeOwner();
-  if (!user) redirect("/login");
-  const enquiryId = text(formData, "enquiryId");
-  const returnTo = safeReturnPath(text(formData, "returnTo"), enquiryId ? `/enquiries/${enquiryId}` : "/enquiries");
-  if (!enquiryId) redirect(returnTo);
-  const result = await releaseAllocationPlan({
-    enquiryId,
-    actorId: user.id,
-    actorLabel: user.name ?? user.email ?? "Owner",
-  });
-  await writeAudit({
-    action: "sourcing_allocation.owner_release",
-    entityType: "SourcingAllocationPlan",
-    entityId: result.planId ?? enquiryId,
-    actorId: user.id,
-    actorLabel: user.name ?? user.email ?? "Owner",
-    meta: { released: result.released, reason: result.reason ?? null },
-  }).catch(() => undefined);
-  revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
-  redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=${result.released ? "plan-released" : "plan-blocked"}`);
+export async function releaseArgusPlanAction(_formData: FormData) {
+  const owner=await authorizeOwner();
+  if(!owner)redirect("/login");
+  redirect("/enquiries?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
 export async function reconcileArgusMessageAction(formData: FormData) {
@@ -120,21 +101,10 @@ export async function reconcileArgusMessageAction(formData: FormData) {
   redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=reconciled`);
 }
 
-export async function retryArgusMessageAction(formData: FormData) {
-  const user = await authorizeOwner();
-  if (!user) redirect("/login");
-  const messageId = text(formData, "messageId");
-  const enquiryId = text(formData, "enquiryId");
-  const returnTo = safeReturnPath(text(formData, "returnTo"), enquiryId ? `/enquiries/${enquiryId}` : "/enquiries");
-  if (!messageId) redirect(returnTo);
-  const result = await retryFailedSafeMessage({
-    messageId,
-    actorId: user.id,
-    actorLabel: user.name ?? user.email ?? "Owner",
-  });
-  if (result.requeued && enquiryId) await dispatchPendingForEnquiry(enquiryId);
-  revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
-  redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=${result.requeued ? "requeued" : "retry-blocked"}`);
+export async function retryArgusMessageAction(_formData: FormData) {
+  const owner=await authorizeOwner();
+  if(!owner)redirect("/login");
+  redirect("/enquiries?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
 /**
@@ -178,29 +148,10 @@ export async function recoverModelUncertainCaseAction(formData: FormData) {
   revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
   redirect(returnTo + sep + (result.ok ? "saved=case-recovered" : "error=recovery-" + result.code.toLowerCase()));
 }
-export async function recomputeArgusAllocationAction(formData: FormData) {
-  const user = await authorizeOwner();
-  if (!user) redirect("/login");
-  const enquiryId = text(formData, "enquiryId");
-  const returnTo = safeReturnPath(text(formData, "returnTo"), enquiryId ? `/enquiries/${enquiryId}` : "/enquiries");
-  if (!enquiryId) redirect(returnTo);
-  try {
-    const computed = await computeAllocationCandidate(enquiryId);
-    await writeAudit({
-      action: "sourcing_allocation.recomputed",
-      entityType: "SourcingAllocationPlan",
-      entityId: computed.plan.id,
-      actorId: user.id,
-      actorLabel: user.name ?? user.email ?? "Owner",
-      meta: { version: computed.plan.version },
-    }).catch(() => undefined);
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : "Could not recalculate the basket.";
-    redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}error=${encodeURIComponent(reason)}`);
-  }
-  revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
-  revalidateOrgPath(user.organizationId, "/approvals");
-  redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=allocation-recomputed`);
+export async function recomputeArgusAllocationAction(_formData: FormData) {
+  const owner=await authorizeOwner();
+  if(!owner)redirect("/login");
+  redirect("/enquiries?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
 export async function selectArgusOfferAction(formData: FormData) {
@@ -223,28 +174,11 @@ export async function selectArgusOfferAction(formData: FormData) {
     redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}previewOffer=${encodeURIComponent(offerVersionId)}#compare-suppliers`);
   }
 
-  // Confirmation revalidates the exact offer version and persists the draft.
-  const applied = await applyOfferSelection({
-    enquiryId,
-    offerVersionId,
-    actorId: user.id,
-    actorLabel: user.name ?? user.email ?? "Owner",
-  });
-  if (!applied.ok) {
-    redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}error=${encodeURIComponent(applied.error)}`);
-  }
-  revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
-  revalidateOrgPath(user.organizationId, "/approvals");
-  redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=offer-selected#compare-suppliers`);
+  redirect(returnTo+(returnTo.includes("?")?"&":"?")+"error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
-export async function runArgusAction(formData: FormData) {
-  const user = await authorizeOwner();
-  if (!user) redirect("/login");
-  const enquiryId = text(formData, "enquiryId");
-  const returnTo = safeReturnPath(text(formData, "returnTo"), enquiryId ? `/enquiries/${enquiryId}` : "/enquiries");
-  if (!enquiryId) redirect(returnTo);
-  await runUnattendedForEnquiry(enquiryId);
-  revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
-  redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=argus-run`);
+export async function runArgusAction(_formData: FormData) {
+  const owner=await authorizeOwner();
+  if(!owner)redirect("/login");
+  redirect("/enquiries?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }

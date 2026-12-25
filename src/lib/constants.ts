@@ -40,6 +40,7 @@ export const ENQUIRY_STATUS_LABELS: Record<string, string> = {
 
 export const INVENTORY_STATUS_LABELS: Record<string, string> = {
   UNCHECKED: "Not checked yet",
+  UNKNOWN: "Stock not confirmed",
   AVAILABLE: "In stock",
   PARTIAL: "Partly in stock",
   SHORT: "Not in stock",
@@ -115,6 +116,7 @@ export const PRIVATE_CATEGORIES = ["FAMILY", "PERSONAL", "OTHER"] as const;
 
 /** The only durable queue states. UI, health and the worker share this list. */
 export const JOB_STATUS = {
+  PARKED: "PARKED",
   QUEUED: "QUEUED",
   PROCESSING: "PROCESSING",
   COMPLETED: "COMPLETED",
@@ -125,6 +127,7 @@ export type JobStatus = (typeof JOB_STATUS)[keyof typeof JOB_STATUS];
 export const ACTIVE_JOB_STATUSES: JobStatus[] = [JOB_STATUS.QUEUED, JOB_STATUS.PROCESSING];
 
 export const JOB_STATUS_LABELS: Record<string, string> = {
+  PARKED: "Parked: previous workflow retired",
   QUEUED: "Waiting to run",
   PROCESSING: "Running",
   COMPLETED: "Completed",

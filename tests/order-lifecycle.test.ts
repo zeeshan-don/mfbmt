@@ -1388,3 +1388,118 @@ describe("Owner-controlled procurement and delivered invoice documents", () => {
     }
   }, 90_000);
 });
+
+// Current invoice authority is intentionally independent of V2 procurement.
+// Preserve the original mixed order-lifecycle coverage above; this isolated
+// positive starts with an existing accepted historical sale and dispatches
+// exactly its on-hand stock, never a retired PO or a fictitious receipt.
+describe("Independent current billing and historical PO retirement",()=>{
+  it.each(["valid","recipient-changed","recipient-blank","recipient-null","recipient-unknown-ledger","recipient-attempted-ledger"] as const)("prepares the confirmed-stock-delivery invoice, binds its actual PDF to Sales, and enforces exact recipient at owner command: %s",async(mode)=>{
+    expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");
+    expect(process.env.ARGUS_TRANSPORT).toBe("recording");
+    expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
+    resetRecordedTransportMessages();
+    const fixture=await seed(),actor={userId:fixture.owner.id,actorLabel:fixture.owner.name};
+    const sales="sales@billing-fixture.test",procurement="procurement@billing-fixture.test";
+    await db.sourcingPolicy.upsert({where:{organizationId:fixture.owner.organizationId},create:{organizationId:fixture.owner.organizationId,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false},update:{commercialWorkflow:"OWNER_APPROVAL",pausedAt:null,outreachEnabled:false}});
+    try{
+      for(const [role,address] of [["SALES",sales],["PROCUREMENT",procurement]] as const)await saveMailboxConnection({role,provider:"MICROSOFT365",address,status:"CONNECTED",config:{accountEmail:address,graphUserId:"invoice-fixture-"+role,sendingEnabled:true,grantedScopes:["Mail.Read","Mail.Send"]},secrets:{ACCESS_TOKEN:"fixture-recording-only",EXPIRES_AT:String(Date.now()+3600000)}});
+      const accepted=await acceptedOrder(fixture);expect(accepted.ok).toBe(true);if(!accepted.ok)throw Error(accepted.error);
+      const id=accepted.salesOrderId,buyer=fixture.customer.email!;
+      expect(await ensurePurchaseOrdersForSalesOrder(id,{actorId:actor.userId,actorLabel:actor.actorLabel})).toEqual([]);
+      expect(await issueCustomerInvoice({salesOrderId:id,...actor})).toMatchObject({ok:false,error:/nothing delivered/i});
+      const line=await db.salesOrderLine.findFirstOrThrow({where:{salesOrderId:id,enquiryItemId:fixture.itemA.id}});
+      const metrics=await db.$transaction(tx=>orderMetrics(tx,id));expect(metrics.lines.find(x=>x.id===line.id)?.availableToDispatch.toString()).toBe("4");
+      const sentBefore=getRecordedTransportMessages().length;
+      const delivery=await recordDelivery({salesOrderId:id,lines:[{salesOrderLineId:line.id,quantity:4}],carrier:"Synthetic company van",...actor});
+      expect(delivery.ok).toBe(true);if(!delivery.ok)throw Error(delivery.error);
+      expect(await stockOnHand(fixture.productA.id)).toBe(0);
+      expect(await db.customerInvoice.count({where:{salesOrderId:id}})).toBe(0);
+      // Test-only signed proof document generated and retained through the real
+      // tenant storage boundary; no unsigned fabricated delivery status.
+      const PDFDocument=(await import("pdfkit")).default,doc=new PDFDocument(),chunks:Buffer[]=[];
+      const pdfBytesPromise=new Promise<Buffer>((resolve,reject)=>{doc.on("data",(chunk:Buffer)=>chunks.push(chunk));doc.on("end",()=>resolve(Buffer.concat(chunks)));doc.on("error",reject);});
+      doc.text("SYNTHETIC TEST PROOF OF DELIVERY");doc.text(delivery.deliveryNumber);doc.text("4 PCS M12 bolts — received in full for this dispatch.");doc.text("Signed: Fixture Site Receiver (test only)");doc.end();
+      const {saveAttachmentForOrganization,readAttachment}=await import("../src/lib/storage"),podBytes=await pdfBytesPromise;
+      const retained=await saveAttachmentForOrganization(podBytes,"synthetic-signed-pod.pdf",fixture.owner.organizationId);
+      expect(await readAttachment(retained.storagePath)).toEqual(podBytes);
+      const proof={deliveryId:delivery.deliveryId,receivedBy:"Fixture Site Receiver",proofPath:retained.storagePath,...actor};
+      await db.customer.update({where:{id:fixture.customer.id},data:{email:"changed-profile@billing-fixture.test"}});
+      await db.salesOrder.update({where:{id},data:{customerEmail:null}});
+      expect(await recordProofOfDelivery(proof)).toMatchObject({ok:false,error:/delivery is recorded.*no buyer email/i});
+      const preserved=await db.customerInvoice.findFirstOrThrow({where:{salesOrderId:id}});
+      expect(await db.approval.count({where:{entityId:preserved.id,type:"CUSTOMER_INVOICE"}})).toBe(0);
+      expect(getRecordedTransportMessages()).toHaveLength(sentBefore);
+      expect(await db.delivery.findUniqueOrThrow({where:{id:delivery.deliveryId}})).toMatchObject({status:"DELIVERED",proofOfDeliveryPath:retained.storagePath,receivedBy:"Fixture Site Receiver"});
+      await db.salesOrder.update({where:{id},data:{customerEmail:buyer}});
+      const outcomes=await Promise.all([recordProofOfDelivery(proof),recordProofOfDelivery(proof)]);
+      for(const result of outcomes)expect(result,JSON.stringify(result)).toMatchObject({ok:true,invoiceNumber:expect.any(String)});
+      const invoices=await db.customerInvoice.findMany({where:{salesOrderId:id},include:{lines:true}});expect(invoices).toHaveLength(1);const invoice=invoices[0];
+      expect(invoice.id).toBe(preserved.id);expect(invoice.status).toBe("AWAITING_APPROVAL");expect(invoice.sentAt).toBeNull();expect(Number(invoice.total)).toBe(20);expect(invoice.lines).toHaveLength(1);expect(Number(invoice.lines[0].quantity)).toBe(4);
+      const approvals=await db.approval.findMany({where:{entityId:invoice.id,type:"CUSTOMER_INVOICE"}});expect(approvals).toHaveLength(1);const a=approvals[0];
+      expect(a).toMatchObject({status:"PENDING",boundSender:sales,boundRecipient:buyer,boundMailboxRole:"SALES"});
+      expect(await sendInvoiceById(invoice.id)).toMatchObject({ok:false,status:"BLOCKED"});
+      expect(await recordCustomerPayment({amount:"1",customerId:fixture.customer.id,allocations:[{invoiceId:invoice.id,amount:"1"}],...actor})).toMatchObject({ok:false,error:/approve and send/i});
+      expect(await approveAndSendApproval({approvalId:a.id,userId:fixture.staff.id,actorLabel:fixture.staff.name})).toMatchObject({ok:false});
+      expect(await db.approval.findUniqueOrThrow({where:{id:a.id}})).toMatchObject({status:"PENDING"});
+      expect(await decideApproval({approvalId:a.id,decision:"APPROVED",...actor})).toMatchObject({ok:true});expect(getRecordedTransportMessages()).toHaveLength(sentBefore);
+      if(mode!=="valid"){
+        const {buildInvoicePdfBuffer,bufferHash}=await import("../src/lib/pdf/documents"),{enqueueReviewedCommercialMessage}=await import("../src/lib/commercial/approvedQueue"),{dispatchPendingForEnquiry}=await import("../src/lib/unattended/planning");
+        const pdf=await buildInvoicePdfBuffer(invoice.id);if(!pdf.ok)throw Error(pdf.error);const sha=bufferHash(pdf.buffer);expect(sha).toBe(JSON.parse(a.payloadJson).attachmentSha256);
+        const stored=await saveAttachmentForOrganization(pdf.buffer,invoice.invoiceNumber+".pdf",fixture.owner.organizationId);
+        await db.customerInvoice.update({where:{id:invoice.id},data:{pdfPath:stored.storagePath}});
+        const operationKey="customer-invoice:"+invoice.id;
+        await enqueueReviewedCommercialMessage({enquiryId:fixture.enquiry.id,threadId:null,kind:"CUSTOMER_INVOICE",round:1,operationKey,recipient:buyer,subject:"Invoice "+invoice.invoiceNumber,body:"Please find invoice "+invoice.invoiceNumber+" attached.",policyVersion:null,attachmentStorage:[{filename:invoice.invoiceNumber+".pdf",contentType:"application/pdf",storagePath:stored.storagePath,sha256:sha,sizeBytes:pdf.buffer.length}],decision:{relatedId:invoice.id,attachmentSha256:sha,pdfPath:stored.storagePath},metadata:{invoiceId:invoice.id,invoiceNumber:invoice.invoiceNumber,pdfPath:stored.storagePath}},{organizationId:fixture.owner.organizationId,entityId:invoice.id,approvalId:a.id,hash:a.contentHash!,approvedSender:sales});
+        const queued=await db.sourcingMessage.findFirstOrThrow({where:{operationKey,status:"QUEUED"}});expect(queued.outboundMessageId).toBeTruthy();
+        expect(await db.outboundMessage.findUniqueOrThrow({where:{id:queued.outboundMessageId!}})).toMatchObject({status:"PENDING",attempts:0,recipient:buyer});
+        const uncertain=mode==="recipient-unknown-ledger",attempted=mode==="recipient-attempted-ledger";
+        if(uncertain||attempted)await db.outboundMessage.update({where:{id:queued.outboundMessageId!},data:{status:uncertain?"UNKNOWN":"PENDING",attempts:1}});
+        await db.salesOrder.update({where:{id},data:{customerEmail:mode==="recipient-changed"||uncertain||attempted?"changed-destination@billing-fixture.test":mode==="recipient-blank"?"":null}});
+        const result=await dispatchPendingForEnquiry(fixture.enquiry.id,{exactCommercialOperationKey:operationKey});
+        expect(result,JSON.stringify(result)).toMatchObject({attempted:0,sent:0});
+        if(uncertain||attempted){
+          expect(await db.outboundMessage.findUniqueOrThrow({where:{id:queued.outboundMessageId!}})).toMatchObject({status:uncertain?"UNKNOWN":"PENDING",attempts:1,providerMessageId:null,sentAt:null});
+          expect((await db.sourcingMessage.findUniqueOrThrow({where:{id:queued.id}})).sentAt).toBeNull();
+        }else{
+          expect(result.blocked).toBe(1);
+          expect(await db.sourcingMessage.findUniqueOrThrow({where:{id:queued.id}})).toMatchObject({status:"CANCELLED",error:expect.stringMatching(/recipient changed or was removed/i)});
+          expect(await db.outboundMessage.findUniqueOrThrow({where:{id:queued.outboundMessageId!}})).toMatchObject({status:"CANCELLED",attempts:0,providerMessageId:null,sentAt:null});
+        }
+        expect((await db.customerInvoice.findUniqueOrThrow({where:{id:invoice.id}})).sentAt).toBeNull();expect(getRecordedTransportMessages()).toHaveLength(sentBefore);
+        console.log("INDEPENDENT_INVOICE_RECIPIENT_BLOCK "+JSON.stringify({mode,attempted:result.attempted,sent:result.sent,blocked:result.blocked}));return;
+      }
+      expect(await approveAndSendApproval({approvalId:a.id,...actor})).toMatchObject({ok:true,messageStatus:"SENT"});
+      const sends=getRecordedTransportMessages().slice(sentBefore);expect(sends).toHaveLength(1);const [recorded]=sends;
+      expect(recorded).toMatchObject({from:sales,to:buyer,mailboxRole:"SALES",kind:"CUSTOMER_INVOICE"});expect(recorded.attachments).toHaveLength(1);
+      const deliveredPdf=Buffer.from(recorded.attachments[0].contentBase64,"base64");expect(deliveredPdf.subarray(0,4).toString()).toBe("%PDF");
+      const {createHash}=await import("node:crypto");expect(createHash("sha256").update(deliveredPdf).digest("hex")).toBe(JSON.parse(a.payloadJson).attachmentSha256);
+      expect(await db.outboundMessage.findFirstOrThrow({where:{operationKey:`customer-invoice:${invoice.id}`}})).toMatchObject({status:"SENT",attempts:1});
+      expect(await db.customerInvoice.findUniqueOrThrow({where:{id:invoice.id}})).toMatchObject({status:"ISSUED",sentAt:expect.any(Date),sentTo:buyer});
+      expect(await approveAndSendApproval({approvalId:a.id,...actor})).toMatchObject({ok:false,messageStatus:"SENT"});
+      expect(await recordProofOfDelivery(proof)).toMatchObject({ok:true,status:"DELIVERED"});
+      expect(getRecordedTransportMessages()).toHaveLength(sentBefore+1);expect(await db.purchaseOrder.count({where:{salesOrderId:id}})).toBe(0);
+      console.log("INDEPENDENT_OWNER_INVOICE_RECEIPT "+JSON.stringify({deliveredQty:4,invoiceTotal:20,proofPdfBytes:podBytes.length,invoicePdfBytes:deliveredPdf.length,attachmentHashMatched:true,salesMailbox:true,staffDenied:true,missingRecipientRepaired:true,ownerApproveOnlyNoSend:true,ownerExplicitSends:1,purchaseOrders:0}));
+    }finally{await db.sourcingPolicy.updateMany({where:{organizationId:fixture.owner.organizationId},data:{commercialWorkflow:"LEGACY_STANDING"}});}
+  },90000);
+  it("a historical non-V2 PO draft cannot be approved or dispatched in current owner mode",async()=>{
+    expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
+    resetRecordedTransportMessages();const fixture=await seed(),actor={userId:fixture.owner.id,actorLabel:fixture.owner.name};
+    await db.sourcingPolicy.upsert({where:{organizationId:fixture.owner.organizationId},create:{organizationId:fixture.owner.organizationId,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false},update:{commercialWorkflow:"OWNER_APPROVAL",pausedAt:null,outreachEnabled:false}});
+    try{
+      for(const [role,address] of [["SALES","sales@historic-po-fixture.test"],["PROCUREMENT","procurement@historic-po-fixture.test"]] as const)await saveMailboxConnection({role,provider:"MICROSOFT365",address,status:"CONNECTED",config:{accountEmail:address,graphUserId:"historic-po-"+role,sendingEnabled:true,grantedScopes:["Mail.Read","Mail.Send"]},secrets:{ACCESS_TOKEN:"recording-only",EXPIRES_AT:String(Date.now()+3600000)}});
+      const accepted=await acceptedOrder(fixture);if(!accepted.ok)throw Error(accepted.error);
+      const drafts=await raisePurchaseOrder(fixture,accepted.salesOrderId);expect(drafts).toHaveLength(2);
+      const {RETIRED_PROCUREMENT_REASON}=await import("../src/lib/procurement/retiredWorkflow");
+      const before=getRecordedTransportMessages().length;
+      for(const draft of drafts){const bound=await bindPurchaseOrderApproval(draft.id);expect(bound.ok).toBe(true);const a=await db.approval.findUniqueOrThrow({where:{id:bound.approvalId!}}),po=await db.purchaseOrder.findUniqueOrThrow({where:{id:draft.id}});
+       expect(await decideApproval({approvalId:a.id,decision:"APPROVED",...actor})).toMatchObject({ok:false,error:RETIRED_PROCUREMENT_REASON});
+       expect(await approveAndSendApproval({approvalId:a.id,...actor})).toMatchObject({ok:false,error:RETIRED_PROCUREMENT_REASON});
+       expect(await sendPurchaseOrderById(draft.id)).toMatchObject({ok:false});
+       expect(await db.approval.findUniqueOrThrow({where:{id:a.id}})).toEqual(a);expect(await db.purchaseOrder.findUniqueOrThrow({where:{id:draft.id}})).toEqual(po);
+       expect(await db.outboundMessage.count({where:{operationKey:`supplier-po:${draft.id}`}})).toBe(0);
+      }
+      expect(getRecordedTransportMessages()).toHaveLength(before);
+      console.log("HISTORICAL_PO_RETIREMENT_RECEIPT "+JSON.stringify({drafts:drafts.length,approved:0,sent:0,priorRecordsUnchanged:true}));
+    }finally{await db.sourcingPolicy.updateMany({where:{organizationId:fixture.owner.organizationId},data:{commercialWorkflow:"LEGACY_STANDING"}});}
+  },90000);
+});

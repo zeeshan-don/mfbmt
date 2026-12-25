@@ -13,6 +13,13 @@ export const buyerCatalog=z.object({...common,version:z.literal(1),lines:z.array
 const quoteLine=z.object({lineNo:z.number().int().min(1).max(1000),wording:word,sellerSku:sku,canonicalDescription:word,unit:z.string().min(1).max(20),quantity:int,available:int,moq:int,pack:int,unitPrice:amount,currency:z.string().regex(/^[A-Z]{3}$/),leadDays:z.number().int().min(0).max(365),deviations:z.literal("NONE")}).strict();
 export const sellerQuote=z.object({...common,version:z.literal(1),sellerAddress:z.string().email().max(200),rfqRef:id,threadRef:id,quoteNumber:id,revision:int,leadBasis:z.literal("CALENDAR_DAYS_FROM_RECEIPT_OF_PO"),bodySha256:h,destination:word,paymentTerms:word,freight:z.literal("INCLUDED_IN_UNIT_PRICE"),duty:z.literal("INCLUDED_IN_UNIT_PRICE"),tax:z.enum(["INCLUDED_IN_UNIT_PRICE","EXPLICITLY_ZERO"]),completeDeliveredBasis:z.literal(true),lines:z.array(quoteLine).min(1).max(50)}).strict();
 export type QuoteClaim=z.infer<typeof sellerQuote>;
+// Ordinary provider-authenticated mail may independently bind a separate flat
+// standard freight charge. The company-signed V1 verifier below deliberately
+// remains on sellerQuote and never accepts this additional ordinary-mail schema.
+const ordinaryExwFee=z.object({amount:z.string().regex(/^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/),currency:z.enum(["AED","USD","EUR","GBP","SAR","QAR","OMR","KWD","BHD"]),basis:word,statement:word,shipmentDeclaration:word,scope:word,payee:z.literal("supplier")}).strict();
+export const ordinaryExwQuote=sellerQuote.extend({version:z.literal(2),freight:z.literal("SEPARATE_PER_SHIPMENT"),tax:z.literal("EXPLICITLY_ZERO"),completeDeliveredBasis:z.literal(false),freightTerms:ordinaryExwFee}).strict();
+export const ordinarySellerQuote=z.union([sellerQuote,ordinaryExwQuote]);
+export type OrdinaryQuoteClaim=z.infer<typeof ordinarySellerQuote>;
 const pin=z.object({organizationId:id,purpose:z.enum(["BUYER_CATALOGUE","SUPPLIER_QUOTE"]),issuer:id,subject:id,kid:z.string().regex(/^[a-z0-9_-]{2,64}$/i),publicKey:z.object({kty:z.literal("OKP"),crv:z.literal("Ed25519"),x:z.string().regex(/^[A-Za-z0-9_-]{43}$/)}).strict(),validFrom:z.string().datetime(),validUntil:z.string().datetime()}).strict();
 const header=z.object({alg:z.literal("EdDSA"),typ:z.enum(["argus-buyer-catalogue+jwt","argus-supplier-quote+jwt"]),kid:z.string().regex(/^[a-z0-9_-]{2,64}$/i)}).strict();
 const kinds={BUYER_CATALOGUE:"argus-buyer-catalogue+jwt",SUPPLIER_QUOTE:"argus-supplier-quote+jwt"} as const;

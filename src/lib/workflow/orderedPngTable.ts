@@ -59,7 +59,7 @@ export function stockTextDisagrees(text:string, rows:ReadonlyArray<{cells:[strin
 }
 
 
-const explicitTechnicalAlternatives=/\bor\s+(?:M\s*\d|(?:A[24]|B[78])-\d|(?:SS\s*)?3(?:04|16)\b|(?:DIN|ASTM|grade|class)\s*[a-z0-9-]+)|\bM\s*\d+\s*\/\s*M\s*\d+/i;
+export const explicitTechnicalAlternatives=/\bor\s+(?:M\s*\d|(?:A[24]|B[78])-\d|(?:SS\s*)?3(?:04|16)\b|(?:DIN|ASTM|grade|class)\s*[a-z0-9-]+)|\bM\s*\d+\s*\/\s*M\s*\d+/i;
 
 export const orderedTablePendingTitle="Item table not verified";
 export const orderedTablePendingDetail="Argus retained the original attachment but could not verify all items, quantities, units or variants. No products or supplier messages were created.";
