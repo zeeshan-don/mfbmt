@@ -12,6 +12,7 @@ import {readMailboxSetupState} from "../onboarding/readiness";
 import {enqueueUnattendedMessage} from "../unattended/planning";
 import {readAttachment,keyBelongsToOrganization} from "../storage";
 import {declaredSupplierBrands,knownManufacturerLabels,mandatoryLineManufacturer,supplierCoversManufacturer} from "../unattended/manufacturerEligibility";
+import {sourceFirstSourcingIntent,sourceExactCommercialQuantity} from "./sourceFirstCoverage";
 
 type Tx=Prisma.TransactionClient;
 type Job={enquiryId:string;jobId:string;workerId:string;attempt:number};
@@ -55,6 +56,7 @@ async function source(c:Tx,org:string,enquiryId:string){
 async function currentGroups(c:Tx,org:string,enquiryId:string,src:{sourceId:string;sourceVersion:string}){
  const receipts=await c.sourcingEvent.findMany({where:{organizationId:org,enquiryId,type:"PRELIMINARY_CLARIFICATION_DRAFT"},orderBy:[{createdAt:"desc"},{id:"asc"}],take:8});
  const all=await c.enquiryItem.findMany({where:{organizationId:org,enquiryId,retiredAt:null,sourceKey:{startsWith:"responses:"+src.sourceId+":"},reviewStatus:{not:"REJECTED"}},take:51,orderBy:[{lineNo:"asc"},{id:"asc"}]});
+ const company=await c.organization.findUnique({where:{id:org},select:{inventoryMode:true}});
  if(all.length>50)return [];
  const byId=new Map(all.map(r=>[r.id,r]));const excluded=new Set((await c.excludedContact.findMany({where:{organizationId:org},select:{identifier:true}})).map(r=>r.identifier.trim().toLowerCase()));
  const now=Date.now(),fresh=(d:Date|null,age:number)=>!!d&&d.getTime()<=now&&now-d.getTime()<age;
@@ -64,7 +66,7 @@ async function currentGroups(c:Tx,org:string,enquiryId:string,src:{sourceId:stri
   const p=parsed.data;if(p.sourceId!==src.sourceId||p.sourceVersion!==src.sourceVersion)continue;
   const rows=p.lineIds.map(x=>byId.get(x)).filter((r):r is typeof all[number]=>!!r).filter(r=>{
    const x=parseJson<{engine?:string;sourceVersion?:string;sourceId?:string;descriptionEvidence?:string;quantityText?:string;unitText?:string}>(r.extractedJson,{}),v=parseJson<{engine?:string;sourceVersion?:string;coverage?:{status?:string;checkedAt?:string;toSource?:number|null}}>(r.matchedStockJson,{});
-   return x.engine==="RESPONSES"&&x.sourceId===src.sourceId&&x.sourceVersion===src.sourceVersion&&x.descriptionEvidence===r.description&&safeDescription(r.description)&&v.engine==="RESPONSES"&&v.sourceVersion===src.sourceVersion&&!!v.coverage?.checkedAt&&fresh(new Date(v.coverage.checkedAt),15*60000)&&(v.coverage.status==="UNKNOWN"||["CONFIRMED_SHORT","CONFIRMED_PARTIAL"].includes(v.coverage.status??"")&&!r.unit)&&typeof x.quantityText==="string"&&/^[0-9., ]{0,30}$/.test(x.quantityText)&&typeof x.unitText==="string"&&/^[A-Za-z0-9 .\/-]{0,30}$/.test(x.unitText);
+   return !sourceFirstSourcingIntent(r,{org,enquiryId,sourceId:src.sourceId,sourceVersion:src.sourceVersion,inventoryMode:company?.inventoryMode},now)&&x.engine==="RESPONSES"&&x.sourceId===src.sourceId&&x.sourceVersion===src.sourceVersion&&x.descriptionEvidence===r.description&&safeDescription(r.description)&&v.engine==="RESPONSES"&&v.sourceVersion===src.sourceVersion&&!!v.coverage?.checkedAt&&fresh(new Date(v.coverage.checkedAt),15*60000)&&(v.coverage.status==="UNKNOWN"||["CONFIRMED_SHORT","CONFIRMED_PARTIAL"].includes(v.coverage.status??"")&&(!r.unit||!sourceExactCommercialQuantity(r)))&&typeof x.quantityText==="string"&&/^(?:(?:[0-9., ]{0,60})(?:e[+-]?\d{1,3})?)$/i.test(x.quantityText)&&typeof x.unitText==="string"&&/^[A-Za-z0-9 .\/-]{0,30}$/.test(x.unitText);
   });
   if(!rows.length)continue;
   const calculated=await preliminarySupplierResearch(c,org,rows);
@@ -83,7 +85,7 @@ async function currentGroups(c:Tx,org:string,enquiryId:string,src:{sourceId:stri
     if(declaredSupplierBrands(supplier.brands).length&&!supplierCoversManufacturer(supplier.brands,await mandatoryLineManufacturer(c,row,await knownManufacturerLabels(c))))continue;
     const ev=parseJson<{quantityText:string;unitText:string}>(row.extractedJson,{quantityText:"",unitText:""});
     proofs.push([row.id,row.sourceKey,row.description,row.quantity,row.unit,sha(row.extractedJson??""),sha(row.matchedStockJson??""),catalogue.id,catalogue.title,catalogue.lastSeenAt.toISOString(),catalogue.sourceUrl]);
-    text.push(`Line ${row.lineNo}: ${row.description}\n${ev.quantityText.trim()?`Buyer-stated quantity wording: ${ev.quantityText.trim()}${ev.unitText.trim()?` ${ev.unitText.trim()}`:" (order unit not stated)"}.`:"Ordered quantity not established."} This is market research only, not a confirmed shortage or order. Please state the quotation unit/pack basis and any missing technical details.`);
+    text.push(`Line ${row.lineNo}: ${row.description}\n${ev.quantityText.trim()?`Buyer-stated quantity wording: ${ev.quantityText.trim()}${ev.unitText.trim()?` ${ev.unitText.trim()}`:" (order unit not stated)"}.`:"Ordered quantity not established."} This is market research only, not a confirmed shortage or order. Please state the quotation unit/pack and exact supported order quantity/precision basis, and any missing technical details.`);
    }
    if(!proofs.length)continue;
    const lineIds=proofs.map(x=>String(x[0]));const proof=seal([receipt.id,supplier.id,address,supplier.lastVerifiedAt?.toISOString(),proofs]);

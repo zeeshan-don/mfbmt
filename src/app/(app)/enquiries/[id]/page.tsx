@@ -5,6 +5,7 @@ import { notFound } from "next/navigation";
 import { db } from "@/lib/db";
 
 import { requirePermission, canSeeSupplierCosts } from "@/lib/auth";
+import { enquirySenderDisplayInclude, enquiryDisplayNames } from "@/lib/enquiries/senderDisplay";
 
 import { parseJson } from "@/lib/json";
 
@@ -87,7 +88,7 @@ import {
 
   cancelSourcingAction,
 
-  retryExtractionAction,
+  retryNativeWorkbookSourceAction,
   exactBodyReplayAction,
 
   reprocessEnquiryDocumentsAction,
@@ -186,6 +187,7 @@ export default async function EnquiryDetailPage({
       quotations: { orderBy: { version: "desc" } },
 
       approvals: { where: { status: "PENDING" } },
+      ...enquirySenderDisplayInclude,
 
     },
 
@@ -194,9 +196,12 @@ export default async function EnquiryDetailPage({
 
 
   if (!storedEnquiry) notFound();
+  const customerDisplayName=(await enquiryDisplayNames([storedEnquiry],user.organizationId)).get(id);
   const repairLinkEligible=user.role==="OWNER"&&storedEnquiry.channel==="EMAIL"&&!storedEnquiry.archivedAt&&!storedEnquiry.isDemo&&storedEnquiry.status==="NEEDS_REVIEW"&&storedEnquiry.attachments.length===1&&storedEnquiry.attachments[0].mimeType==="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"&&storedEnquiry.items.length>0;
   const ownershipRows=await db.appSetting.findMany({where:{organizationId:user.organizationId,key:{in:["procurement.case.v2:"+id,"procurement.agent.run.v1:"+id,"procurement.case.triage.v1:"+id]}},select:{key:true}});
   const repairAlreadyNative=ownershipRows.length>0;
+  const nativeSourceRetry=productsTab&&user.role==="OWNER"&&ownershipRows.length===3&&storedEnquiry.items.length===0&&storedEnquiry.publicRef.startsWith("CASE-")&&storedEnquiry.attachments.length===1&&storedEnquiry.attachments[0].mimeType==="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"&&["NEW","NEEDS_REVIEW"].includes(storedEnquiry.status)
+    ? await (await import("@/lib/procurement/nativeWorkbookRetry")).previewNativeWorkbookRetry(id):null;
   const exactReplayCompleted = flags.extraction === "exact-completed" && user.role === "OWNER" &&
     await db.auditLog.count({ where: { entityType: "Enquiry", entityId: storedEnquiry.id, action: EXACT_BODY_REPLAY_ACTION } }) > 0;
   const exactReplayPreview = productsTab && user.role === "OWNER"
@@ -575,7 +580,7 @@ export default async function EnquiryDetailPage({
       <ArgusWorkspaceHeader
         publicRef={enquiry.publicRef}
         isDemo={enquiry.isDemo}
-        customerName={enquiry.customerName || enquiry.customerPhone || "Customer enquiry"}
+        customerName={customerDisplayName ?? "Customer enquiry"}
         location={enquiry.deliveryLocation ?? null}
         deliveryLabel={deliveryLabelFor(workspaceDeliveryDate)}
         statusLabel={historicalWorkflow?"Prior workflow — read only":localOffice?firstOfficeTitle:(unknownImage||waLocal)?attachmentTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
@@ -988,13 +993,15 @@ export default async function EnquiryDetailPage({
 
                 title="No products read yet"
 
-                description={enquiry.reviewReason?.trim() ? enquiry.reviewReason : "The request has not been turned into product lines. You can run the reading again or add the products by hand."}
+                description={nativeSourceRetry?`The original workbook can now be read (${nativeSourceRetry.rowCount} source rows). Retry the same enquiry once without duplicating the original email. ${nativeSourceRetry.paused?"Supplier sending remains paused.":"Current company permissions still apply."} The existing AI spending limit is unchanged.`:enquiry.reviewReason?.trim() ? enquiry.reviewReason : "The request has not been turned into product lines."}
 
                 action={
 
-                  <form action={retryExtractionAction}>
+                  nativeSourceRetry?<form action={retryNativeWorkbookSourceAction}>
 
                     <input type="hidden" name="enquiryId" value={enquiry.id} />
+                    <input type="hidden" name="reviewedDigest" value={nativeSourceRetry.digest} />
+                    <label className="mb-2 block text-xs text-muted"><input type="checkbox" name="confirmNativeRetry" value="1" required /> Re-read the original within the existing ${nativeSourceRetry.maxUsd.toFixed(2)} case budget (used ${nativeSourceRetry.spentUsd.toFixed(3)}).</label>
 
                     <Button size="sm" variant="primary">
 
@@ -1002,7 +1009,7 @@ export default async function EnquiryDetailPage({
 
                     </Button>
 
-                  </form>
+                  </form>:undefined
 
                 }
 
@@ -1737,7 +1744,7 @@ export default async function EnquiryDetailPage({
 
                 <dt className="text-muted">Name</dt>
 
-                <dd className="text-right text-ink">{enquiry.customerName ?? "Not provided"}</dd>
+                <dd className="text-right text-ink">{customerDisplayName ?? "Not provided"}</dd>
 
               </div>
 

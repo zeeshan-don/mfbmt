@@ -33,6 +33,24 @@ async function verifiedDemandBatchProgress(tx:Tx,sc:Scope,m:Memory,f:CaseFrame,p
   return !!span&&Number(span[1])===e.sourceLine&&(!span[2]||Number(span[2])>=e.sourceLine!&&Number(span[2])<=lineCount);
  });
 }
+/** A sequence of bounded ordinary-offer saves is progress only when exact
+ * disjoint persisted rows of the same immutable authenticated reply prove it. */
+async function verifiedSupplierBatchProgress(tx:Tx,sc:Scope,m:Memory,f:CaseFrame,prior:Memory["history"]){
+ const last=prior.at(-1),active=last&&f.events.find(e=>e.lane==="supplier"&&e.id===last.event&&e.version===last.version);
+ if(!last||!active||prior.length!==3||!prior.every(r=>r.ok&&r.action==="record_supplier_offers"&&r.code==="SOURCE_ROWS_PARTIALLY_RECORDED"&&r.event===active.id&&r.version===active.version&&r.refs.length>0&&r.refs.length<=20))return false;
+ const refs=prior.flatMap(r=>r.refs),unique=new Set(refs);
+ if(unique.size!==refs.length||m.history.slice(0,-3).some(r=>r.event===active.id&&r.version===active.version&&r.action==="record_supplier_offers"&&r.refs.some(id=>unique.has(id))))return false;
+ // Frame's progress was independently rebuilt under this case lease from the
+ // current reply proof and actual persisted rows, rather than a model claim.
+ const event=await tx.sourcingMessage.findFirst({where:{organizationId:sc.tenant,enquiryId:sc.enquiry,id:active.id,kind:"PROCUREMENT_AGENT_REPLY",status:"RECEIVED"},select:{threadId:true,decisionJson:true}});
+ const d=parseJson<{ordinary?:boolean;replyId?:string;sourceVersion?:string}>(event?.decisionJson??null,{});
+ if(!event?.threadId||!d.ordinary||!d.replyId||d.sourceVersion!==active.version)return false;
+ const rows=await tx.sourcingOfferVersion.findMany({where:{organizationId:sc.tenant,enquiryId:sc.enquiry,threadId:event.threadId,sourceReplyId:d.replyId,id:{in:refs}},select:{id:true,enquiryItemId:true,evidenceJson:true}});
+ const progress=(f.facts.supplierOfferProgress as {eventId:string;recordedSourceLines?:number[];pending?:unknown[]}[]|undefined)?.find(x=>x.eventId===active.id);
+ if(!progress?.recordedSourceLines||!progress.pending?.length||rows.length!==refs.length||new Set(rows.map(r=>r.enquiryItemId)).size!==refs.length)return false;
+ const physical=rows.map(r=>parseJson<{sourceVersion?:string;sourceLine?:number}>(r.evidenceJson,{}));
+ return new Set(physical.map(p=>p.sourceLine)).size===refs.length&&physical.every(p=>p.sourceVersion===active.version&&Number.isSafeInteger(p.sourceLine)&&progress.recordedSourceLines!.includes(p.sourceLine!));
+}
 export async function investigateCase(tx:Tx,sc:Scope,m:Memory,f:CaseFrame){
  const last=m.history.at(-1);if(!last)return null;
  // Save arguments refer to physical source lines, not persisted item IDs. A successful
@@ -77,12 +95,32 @@ export async function investigateCase(tx:Tx,sc:Scope,m:Memory,f:CaseFrame){
  // An explicitly paused Sales reading exception may only use the bounded current-source retry above.
  // Never enter the general inventory/supplier/commercial investigation branch from that lane.
  if(f.facts.pausedIntake===true)return null;
+ // Known offer-evidence validation failure may have one factual clarification
+ // as a safe corrective action. The service verifies the exact latest native
+ // event and prior sent recipient, never replaying an uncertain model call or
+ // deriving a price from the earlier failed extraction.
+ if(!last.ok&&["read_supplier_reply","record_supplier_offers","calculate_commercial_plan"].includes(last.action)&&/INCOMPLETE|MISSING|INVALID|NO_ELIGIBLE|NO_VERIFIED|CORRECTION|UNRESOLVED/.test(last.code)){
+  const active=f.events.find(e=>e.id===last.event&&e.version===last.version&&e.lane==="supplier");
+  if(active&&f.operations.some(o=>o.eventId===active.id&&o.spec.name==="ask_supplier_clarification"&&o.effect==="outbound"&&!Object.keys(o.spec.parameters.properties??{}).length)){
+   const verified=await(await import("./nativeSupplierClarification")).nativeSupplierClarificationCandidate(tx,sc.tenant,sc.enquiry,active.id);
+   if(verified?.sourceVersion===active.version){
+    const entity="l"+hash(JSON.stringify([sc.tenant,sc.enquiry,active.id,active.version,"supplier-source-clarification"])).slice(0,16),attempts=m.history.filter(r=>r.event===active.id&&r.version===active.version&&r.action===last.action&&!r.ok).length;
+    const observations:GovernorObservation[]=([["STATUS","INCOMPLETE"],["ATTEMPT_COUNT",attempts]] as const).map(([field,value])=>({id:"o"+hash(JSON.stringify([entity,field,value,m.revision,verified.digest])).slice(0,16),entity,kind:"TOOL_HISTORY",field,value,revision:m.revision,sourceVersion:active.version}));
+    const observationIds=observations.map(o=>o.id),id="a"+hash(JSON.stringify([entity,m.revision,verified.digest,"supplier_ask_supplier_clarification"])).slice(0,16);
+    const options=[{id,event:active.id,version:active.version,tool:"supplier_ask_supplier_clarification",code:"RECHECK_OFFER_TERMS",line:null,observationIds}];
+    const snapshotVersion=hash(JSON.stringify([sc.tenant,sc.enquiry,m.revision,active,verified.digest,observations,options]));
+    const candidates:GovernorCandidate[]=[{id,code:"RECHECK_OFFER_TERMS",snapshotVersion,observationIds}];
+    return {snapshotVersion,trigger:"SOURCE_VALIDATION_FAILED" as const,observations,candidates,options};
+   }
+  }
+ }
  const prior=m.history.slice(-3);
  let trigger:GovernorTrigger|undefined;
  if(!last.ok&&/CONFLICT|STALE|CHANGED/.test(last.code))trigger="SOURCE_CONTRADICTION";
  else if(!last.ok&&/INCOMPLETE|MISSING|INVALID|NO_ELIGIBLE|NO_VERIFIED|CORRECTION/.test(last.code))trigger="SOURCE_VALIDATION_FAILED";
  else if(prior.length===3&&prior.every(a=>a.event===last.event&&a.action===last.action&&a.code===last.code)&&!/^get_inventory|^read_/.test(last.action)){
   if(last.action==="save_extracted_demand"&&await verifiedDemandBatchProgress(tx,sc,m,f,prior))return null;
+  if(last.action==="record_supplier_offers"&&await verifiedSupplierBatchProgress(tx,sc,m,f,prior))return null;
   trigger="REPEATED_NO_PROGRESS";
  }
  if(!trigger)return null;

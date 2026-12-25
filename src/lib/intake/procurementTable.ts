@@ -53,12 +53,18 @@ const summaryRow = /^(?:(?:grand\s+)?(?:sub\s*)?total\b|notes?\b|remarks?\b|cont
 const text = (cell?: WorkbookCell) => cell?.value == null ? "" : String(cell.value);
 const headerText = (value: string) => value.toLowerCase().replace(/[._/]/g, " ").replace(/\s+/g, " ").trim();
 
+/** A row of order data often has a unit in one column. That value is not a
+ * second header row. Only an entire explicitly unit-only/merged continuation
+ * may contribute a following cell to the physical header evidence. */
+const unitHeaderRow = (row?: WorkbookRow) => !!row && Object.values(row.cells).every(cell =>
+  !text(cell).trim() || cell.mergedFrom || procurementUnit(text(cell).replace(/^\((.*)\)$/, "$1")));
 function mapColumns(row: WorkbookRow, next?: WorkbookRow): Column[] {
+  const nextHeader = unitHeaderRow(next) ? next : undefined;
   return Object.entries(row.cells).flatMap(([key, cell]) => {
     const index = Number(key);
     const header = text(cell).trim();
     if (!header || cell.mergedFrom && cell.mergedFrom.replace(/\d+/g, "") === cell.address.replace(/\d+/g, "")) return [];
-    const nextCell = next?.cells[index];
+    const nextCell = nextHeader?.cells[index];
     const explicit = header.match(/\s*[(\[]([^()\[\]]+)[)\]]\s*$/);
     const base = headerText(explicit ? header.slice(0, explicit.index).trim() : header);
     const quantity = base.match(qty);
@@ -177,7 +183,7 @@ export function readDemandTable(table: ExtractedTable, delimited = false): { row
       columns = mapped;
       mappedIndices = new Set(columns.map((column) => column.index));
       if (next && mapped.some((column) => column.headerCells.length > 1) &&
-        Object.values(next.cells).every((cell) => !text(cell).trim() || cell.mergedFrom || procurementUnit(text(cell).replace(/^\((.*)\)$/, "$1")))) offset += 1;
+        unitHeaderRow(next)) offset += 1;
       continue;
     }
     if (!columns.length) continue;

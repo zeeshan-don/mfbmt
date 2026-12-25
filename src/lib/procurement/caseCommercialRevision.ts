@@ -22,7 +22,8 @@ export async function restrictToRevisedRead(tx:T,s:Scope,j:CaseJob,m:Memory,f:Ca
  if(!ack.negotiationId||ack.sourceVersion!==prev.version)return;
  const sent=await tx.sourcingMessage.findFirst({where:{...common,id:ack.negotiationId,kind:"NEGOTIATION",status:"SENT",outboundMessageId:{not:null}},select:{sentAt:true,providerMessageId:true,recipient:true,senderAddress:true,decisionJson:true}});
  if(!sent||parseJson<{agentEventId?:string}>(sent.decisionJson,{}).agentEventId!==prev.event)return;
- const verified=await tx.supplier.findFirst({where:{id:x.supplier,organizationId:s.tenant,identityStatus:"VERIFIED",status:"ACTIVE",doNotContact:false,bouncedAt:null,email:{equals:x.recipient,mode:"insensitive"}},select:{id:true}});if(!verified)return;
+ const verified=await tx.supplier.findFirst({where:{id:x.supplier,organizationId:s.tenant,identityStatus:"VERIFIED",status:"ACTIVE",doNotContact:false,bouncedAt:null,email:{equals:x.recipient,mode:"insensitive"}},select:{id:true}});
+ if(!verified){const original=await tx.sourcingMessage.findFirst({where:{...common,id:x.request,kind:{in:["RFQ_INITIAL","RFQ_AMENDMENT"]},status:"SENT"}});if(!original||!await(await import("./signedOfferAuthority")).ordinaryCaseSupplierContact(tx,{org:s.tenant,enquiryId:s.enquiry,supplierId:x.supplier,seller:x.recipient,request:original,at:x.at}))return;}
  const n=await tx.supplierEmailReply.findFirst({where:{organizationId:s.tenant,id:x.reply,supplierId:x.supplier,matchingStatus:"MATCHED",mailboxRole:"PROCUREMENT"},select:{inReplyTo:true,fromAddress:true,mailboxAddress:true,receivedAt:true}});
  if(!n||!revisionMatches(x,{id:prev.event,version:prev.version,thread:x.thread,native:d.nativeId,request:d.requestId},sent,n,Date.now()))return;
  f.events=f.events.filter(e=>e.id===x.id&&e.version===x.version&&e.lane==="supplier");f.operations=f.operations.filter(o=>o.eventId===x.id&&o.effect==="read"&&o.spec.name==="read_supplier_reply");f.waits=[];f.facts.revisedReplyReadOnly=true;

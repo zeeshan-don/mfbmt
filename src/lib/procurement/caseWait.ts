@@ -1,13 +1,14 @@
 import {createHash} from "node:crypto";
 import type {Prisma} from "@prisma/client";
-export type WaitProof={dependencyId:string;wakeOn:"WAREHOUSE_JOB_DUE"|"SUPPLIER_REPLY_RECEIVED"|"OWNER_DECISION_RECORDED"|"CUSTOMER_ACCEPTANCE_RECEIVED";dueAt?:string};
+export type WaitProof={dependencyId:string;wakeOn:"WAREHOUSE_JOB_DUE"|"SUPPLIER_REPLY_RECEIVED"|"SUPPLIER_FOLLOWUP_DUE"|"OWNER_DECISION_RECORDED"|"CUSTOMER_ACCEPTANCE_RECEIVED";dueAt?:string};
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
-export async function caseWaitProofs(tx:Prisma.TransactionClient,tenant:string,enquiry:string,version:string,probe:unknown):Promise<WaitProof[]>{
+export async function caseWaitProofs(tx:Prisma.TransactionClient,tenant:string,enquiry:string,version:string,probe:unknown,reminders:readonly {requestId:string;dueAt:string;digest:string}[]=[]):Promise<WaitProof[]>{
  const out:WaitProof[]=[];const add=(wakeOn:WaitProof["wakeOn"],id:string,due?:Date)=>out.push({dependencyId:"dep_"+hash(JSON.stringify([tenant,enquiry,version,wakeOn,id,due?.toISOString()])).slice(0,24),wakeOn,...(due?{dueAt:due.toISOString()}:{})});
  const p=probe as {round?:number;cursor?:string}|null;if(p&&Number.isSafeInteger(p.round)&&typeof p.cursor==="string"){const k="procurement.stock.recheck:"+hash([enquiry,version,p.round,p.cursor].join("|"));const job=await tx.backgroundJob.findFirst({where:{organizationId:tenant,idempotencyKey:k,type:"PROCUREMENT_STOCK_RECHECK",status:"QUEUED"},select:{id:true,runAfter:true}});if(job)add("WAREHOUSE_JOB_DUE",job.id,job.runAfter)}
  const approvals=await tx.approval.findMany({where:{organizationId:tenant,enquiryId:enquiry,type:{in:["CUSTOMER_QUOTATION","SUPPLIER_PO"]},status:"PENDING",invalidatedAt:null,contentHash:{not:null},boundRecipient:{not:null}},select:{id:true,contentHash:true},orderBy:{id:"asc"},take:4});for(const a of approvals)add("OWNER_DECISION_RECORDED",a.id+":"+a.contentHash);
  const latest=await tx.sourcingMessage.findFirst({where:{organizationId:tenant,enquiryId:enquiry,kind:{in:["RFQ_INITIAL","NEGOTIATION"]},status:"SENT",providerMessageId:{not:null},threadId:{not:null},sentAt:{not:null}},select:{id:true,sentAt:true},orderBy:[{sentAt:"desc"},{id:"asc"}]});
  if(latest?.sentAt){const reply=await tx.sourcingMessage.findFirst({where:{organizationId:tenant,enquiryId:enquiry,kind:"PROCUREMENT_AGENT_REPLY",status:"RECEIVED",receivedAt:{gte:latest.sentAt}},select:{id:true}});if(!reply&&!approvals.length)add("SUPPLIER_REPLY_RECEIVED",latest.id)}
+ if(!approvals.length)for(const r of reminders){const due=new Date(r.dueAt);if(Number.isFinite(+due)&&+due>Date.now())add("SUPPLIER_FOLLOWUP_DUE",r.requestId+":"+r.digest,due);}
  const q=await tx.customerQuotation.findFirst({where:{organizationId:tenant,enquiryId:enquiry,status:"SENT",providerMessageId:{not:null},sentAt:{not:null}},select:{id:true,version:true,sentAt:true},orderBy:{version:"desc"}});if(q?.sentAt&&!approvals.length){const b=await tx.sourcingMessage.findFirst({where:{organizationId:tenant,enquiryId:enquiry,kind:"PROCUREMENT_AGENT_BUYER",status:"RECEIVED",receivedAt:{gte:q.sentAt}},select:{id:true}});if(!b)add("CUSTOMER_ACCEPTANCE_RECEIVED",q.id+":"+q.version)}
  return out;
 }

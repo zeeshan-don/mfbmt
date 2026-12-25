@@ -11,9 +11,9 @@ import {authorizeCaseOriginalSelection} from "./caseOriginalEvidence";
 import {parseJson} from "../json";
 import {parseEmailAddress} from "../intake/identity";
 import {readOfficeOptionTable} from "../unattended/sourceOptionsOfficeTable";
-import {buyerOfficeCover as cover,buyerDemandHeaderRole as fields,standaloneBuyerOfficeCover,isolatedBuyerPdfHeadingPermitted} from "./buyerOfficeRequestScope";
+import {buyerOfficeCover as cover,buyerDemandHeaderRole as fields,standaloneBuyerOfficeCover,soleBuyerWorkbookCover,isolatedBuyerPdfHeadingPermitted} from "./buyerOfficeRequestScope";
 type Locator={row:number;sheet:string|null;page:number|null;addresses:string[];tableId:string};
-type CellRow={cells:[string,string,string,string];locator:Locator;digest:string;quantityUnstated?:boolean;technical?:import("./workbookTechnicalFields").WorkbookTechnicalFields;packetItem?:import("../intake/procurementPacket").PacketItem};
+type CellRow={cells:[string,string,string,string];locator:Locator;digest:string;sourceQuantityText?:string;quantityUnstated?:boolean;technical?:import("./workbookTechnicalFields").WorkbookTechnicalFields;packetItem?:import("../intake/procurementPacket").PacketItem};
 export type OfficeDemand={mixed:boolean;packetScoped?:boolean;deterministicPacket?:boolean;packetContext?:import("../ai/extract").ExtractionOutput["extraction"];referenceDigest?:string;id:string;version:string;sha256:string;format:"CSV"|"TSV"|"XLSX"|"PDF"|"MSG";rows:CellRow[]};
 type Source={sourceId:string;sourceVersion:string;body:string;subject?:string;hasQuotedHistory:boolean;allowDocumentProcessing:boolean;allowImageProcessing?:boolean;attachments:Array<{id:string;sha256:string;bytes:number;mediaType:string}>};
 // A forward does not turn quoted demand into current demand. Its authored clause must
@@ -50,7 +50,7 @@ export async function approvedOfficeDemand(org:string,enquiryId:string,src:Sourc
  const mixed=clauses.filter(additional).length===1&&clauses.some(s=>/^\d{1,4}[.)]\s*[A-Za-z]/.test(s))&&clauses.every(s=>additional(s)||/^(?:please|kindly) quote the following items?[.:!]?$/.test(s.toLowerCase())||(/^\d{1,4}[.)]\s*[A-Za-z]/.test(s)&&!/\b(?:instead|unless|ignore|reference|duplicate|earlier|previous|exclude|cancel|price|terms)\b/i.test(s)));
  const msg=src.attachments[0].mediaType==="application/vnd.ms-outlook";
  if(msg&&(!verifiedOriginal||!isSoleMsgRequest(src.body,src.hasQuotedHistory)))return null;
- const standaloneSchedule=verifiedOriginal&&!src.hasQuotedHistory&&standaloneBuyerOfficeCover.test(src.body.trim());
+ const standaloneSchedule=verifiedOriginal&&!src.hasQuotedHistory&&(standaloneBuyerOfficeCover.test(src.body.trim())||soleBuyerWorkbookCover(src));
  if(!msg&&!mixed&&!cover.test(src.body.trim())&&!standaloneSchedule&&!(verifiedOriginal&&src.hasQuotedHistory&&freshCover.test(src.body.trim()))&&!(verifiedOriginal&&!src.body.trim()&&attachmentRequestSubject(src.subject)))return null;
  const a=src.attachments[0];if(!a.bytes||a.bytes>131072)return null;
  const f=await (tx??db).attachment.findFirst({where:{organizationId:org,enquiryId,messageId:src.sourceId,id:a.id,sha256:a.sha256,sizeBytes:a.bytes},select:{storagePath:true,filename:true}});if(!f||keyBelongsToOrganization(f.storagePath,org).ownership!=="owned"||standaloneSchedule&&/\b(?:reference|old|previous|sample|quotation|quote|offer|invoice|price|purchase[ _-]+order)\b/i.test(f.filename))return null;

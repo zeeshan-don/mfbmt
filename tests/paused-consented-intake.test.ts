@@ -57,11 +57,10 @@ it("explicit paused owner Sales reading runs only current source inspection, cla
  }));
  const unconsented=await send("agent_policy_held");expect(unconsented.id).toBeUndefined();expect(actions).toHaveLength(0);
  const localCount=()=>tenant(()=>db.appSetting.count({where:{key:{startsWith:"procurement.held-sales-reading.v1:"}}}));
- await send("agent_source_held",{"List-Unsubscribe":"<mailto:unsubscribe@fixture.invalid>"});expect(await localCount()).toBe(0);
+ await send("agent_policy_held",{"List-Unsubscribe":"<mailto:unsubscribe@fixture.invalid>"});expect(await localCount()).toBe(0);
  const p=await pausedSalesReadingPreview(actor);expect(p).not.toBeNull();expect(await provisionPausedSalesReading(actor,p!.stamp,true)).toBe("READY");
  expect(await verified()).toMatchObject({mailbox:sales,pausedAt:pause.toISOString()});
- await send("agent_source_held",{"Auto-Submitted":"auto-generated"});expect(await localCount()).toBe(1);expect(actions).toHaveLength(0);
- const id=(await send()).id!;expect((await run()).outcome).toBe("completed");
+ const id=(await send("neutral_case_created",{"Auto-Submitted":"auto-generated"})).id!;expect(await localCount()).toBe(0);expect(actions).toHaveLength(0);expect((await run()).outcome).toBe("completed");
  expect(actions).toEqual(permitted.slice(0,4));expect((await lines(id)).map(x=>[x.description,x.quantity,x.unit])).toEqual([["M6 hex nut DIN 934 zinc-plated steel",10,null],["M8 hex nut DIN 934 zinc-plated steel",20,null]]);
  expect((await lines(id)).every(x=>!x.inventoryCheckedAt)).toBe(true);
  const status=await tenant(()=>db.appSetting.findUniqueOrThrow({where:{organizationId_key:{organizationId:org,key:"procurement.case.v2:"+id}}}));

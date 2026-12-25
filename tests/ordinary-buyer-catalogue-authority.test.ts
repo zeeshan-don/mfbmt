@@ -31,6 +31,7 @@ function fixture(literalWording=wording){
  let catalogue:string|null=null,ordinary=true,stock=[{quantityOnHand:0,quantityReserved:0,lastUpdatedAt:old}],products=[p],relations=[rel],duplicate=1;
  const thread={id:"t1",supplierId:"s1",correlationToken:"TOKEN1"};
  const tx={
+  auditLog:{findFirst:vi.fn(async()=>null)},
   appSetting:{findFirst:vi.fn(async({where}:{where:{key:string;organizationId:string}})=>where.organizationId!==org?null:where.key==="procurement.agent.v1"?{value:JSON.stringify(policy)}:where.key==="procurement.partner.reply.v1:v1"?{value:evidence()}:where.key==="procurement.partner.buyer.v1:"+bodySha(buyer)&&catalogue!==null?{value:catalogue}:null)},
   sourcingMessage:{findFirst:vi.fn(async({where}:{where:{kind:string}})=>where.kind==="PROCUREMENT_AGENT_REPLY"?{...event,decisionJson:JSON.stringify({replyId:"r1",nativeId:"native1",connectionId:"proc-box",provider:"GMAIL",requestId:"req1",complete:true,ordinary,proofDigest:bodySha(evidence())})}:req)},
   supplierThread:{findFirst:vi.fn(async()=>thread)},supplierEmailReply:{findFirst:vi.fn(async()=>({supplierId:"s1"}))},supplierThreadLine:{findFirst:vi.fn(async()=>({requestedQty:12,unit:"pcs"}))},

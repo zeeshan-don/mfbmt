@@ -11,6 +11,8 @@ import { explicitFastenerSellerEvidence } from "./optionSourcingBasis";
 import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { compareOutreachCandidates, hasOfficialOutreachContact, normalizeOutreachEmail, shortlistOutreach, supplierOutreachAddress, type OutreachCandidate, type PriorOutreachSlot } from "./outreachShortlist";
 import { rfqLineDescription } from "./rfqSpecs";
+import { SOURCE_FIRST_BASIS,sourceFirstSourcingIntent,sourceFirstPlanCoverage,sourceExactCommercialQuantity } from "../procurement/sourceFirstCoverage";
+import { ordinaryQuantityValue } from "../procurement/ordinaryQuantity";
 import { formatSupplierRfq, provisionalFastenerQuoteFields, type ProvisionalFastenerField } from "./supplierRfq";
 import { currentPublicRfqCity, currentCustomerQuoteCurrency, currentCustomerRfqRequirements, readCurrentRfqRequirements, queuedRfqCurrencies, queuedRfqCurrencyIsSupported, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
 import { queuedRfqRequirementsMatch } from "./rfqRequirements";
@@ -85,6 +87,7 @@ export type PlanLineEntry = {
   sourceVariant?: string;
   manufacturer?: string | null;
   provisionalQuoteFields?: ProvisionalFastenerField[];
+  sourceFirstDemandDigest?: string;
 };
 
 export type PlanManufacturerGroup = {
@@ -290,6 +293,12 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
   const bestByEmail = new Map<string, RankedSupplier>();
   const recognizedAliases = new Map<string, Set<string>>();
   const rankedByItem = new Map<string, RankedSupplier[]>();
+  const sourceFirstRows=enquiry.items.some(item=>item.sourceKey?.startsWith("responses:")&&parseJson<{coverage?:{basis?:string}}>(item.matchedStockJson,{}).coverage?.basis===SOURCE_FIRST_BASIS);
+  const company=sourceFirstRows||enquiry.items.some(item=>item.sourceKey?.startsWith("responses:"))?await client.organization.findUnique({where:{id:enquiry.organizationId},select:{inventoryMode:true}}):null;
+  // Only a currently owned native enquiry can carry this distinct sourcing
+  // policy proof; no legacy plan is silently reinterpreted.
+  const sourceFirstCase=sourceFirstRows||company?.inventoryMode==="SOURCING_FIRST"?await (await import("../procurement/activeCaseOwnership")).isActiveV2Case(client,enquiry.organizationId,enquiry.id):false;
+  const sourceFirstSource=sourceFirstCase?(await (await import("../procurement/responsesAgent")).caseRequestSource(client,enquiry.organizationId,{enquiryId:enquiry.id,jobId:"",workerId:"",attempt:0})).data:null;
   for (const item of enquiry.items.slice(0, cap)) {
     const itemId = item.id;
     const candidates = itemCandidates.get(itemId) ?? [];
@@ -362,6 +371,17 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
     const result = results.get(item.id) ?? {};
     const exactGasket = gasketCandidates.get(item.id);
     const action = exactGasket ? (exactGasket.length?"DISCOVER":"CLARIFY") : String(result.action ?? "");
+    // A source-first marker left behind by a removed native owner must never
+    // become legacy supplier eligibility. Keep the active-case guard below.
+    if(!sourceFirstCase&&item.sourceKey?.startsWith("responses:")&&(company?.inventoryMode==="SOURCING_FIRST"||parseJson<{coverage?:{basis?:string}}>(item.matchedStockJson,{}).coverage?.basis===SOURCE_FIRST_BASIS||typeof result.sourceFirstDemandDigest==="string")){
+      uncovered.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,reason:"Active native source-first case authority is absent. No supplier request may be prepared."});continue;
+    }
+    const sourceFirstRequired=Boolean(sourceFirstCase&&item.sourceKey?.startsWith("responses:")&&(company?.inventoryMode==="SOURCING_FIRST"||parseJson<{coverage?:{basis?:string}}>(item.matchedStockJson,{}).coverage?.basis===SOURCE_FIRST_BASIS));
+    const sourceIntent=sourceFirstRequired&&sourceFirstSource?sourceFirstSourcingIntent(item,{org:enquiry.organizationId,enquiryId:enquiry.id,sourceId:sourceFirstSource.sourceId,sourceVersion:sourceFirstSource.sourceVersion,inventoryMode:company?.inventoryMode}):null;
+    if(sourceFirstRequired&&(!sourceIntent||action!=="DISCOVER"||result.sourceFirstDemandDigest!==sourceIntent.demandDigest)){
+      uncovered.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,reason:"Current source-first demand must be rechecked before supplier outreach. Physical inventory remains unknown."});
+      continue;
+    }
     const companyHold = companyHolds.get(item.id);
     if (companyHold) {
       uncovered.push({ enquiryItemId: item.id, lineNo: item.lineNo, description: item.description, reason: companyHold });
@@ -428,8 +448,8 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
       });
       continue;
     }
-    const toSource = Math.max(0, Number(exactGasket?item.quantity:result.toSource ?? item.quantity ?? 0));
-    const fromStock = exactGasket ? 0 : Math.max(0, Number(result.stockQty ?? item.quantityFromStock ?? 0));
+    const toSource = sourceIntent?sourceIntent.quantity:Math.max(0, Number(exactGasket?item.quantity:result.toSource ?? item.quantity ?? 0));
+    const fromStock = sourceIntent||exactGasket ? 0 : Math.max(0, Number(result.stockQty ?? item.quantityFromStock ?? 0));
     const provisional = provisionalFastenerQuoteFields(item.fastenerSpecJson, isOwnerApprovalWorkflow(policy));
     lines.push({
       enquiryItemId: item.id, lineNo: item.lineNo, description: rfqLineDescription(item),
@@ -438,6 +458,7 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
       supplierIds: chosen.map((candidate) => candidate.supplierId),
       sourceVariant: normalizeDemandSpec(item).variantIdentity ?? "",
       ...(provisional.length ? { provisionalQuoteFields: provisional } : {}),
+      ...(sourceIntent?{sourceFirstDemandDigest:sourceIntent.demandDigest}:{}),
     });
     for (const candidate of chosen) {
       const existing = suppliers.get(candidate.supplierId);
@@ -735,8 +756,8 @@ function frozenOutreachGrant(scope:string|undefined, verified:void|string):strin
   if(verified!==undefined&&verified!==scope)throw Error("OUTREACH_GRANT_CHANGED");
   return scope;
 }
-const nativeFreezeReceiptKey=(id:string)=>"procurement.case.rfq.freeze.v1:"+id;
-async function nativeFrozenDraftProof(c:Prisma.TransactionClient,org:string,enquiryId:string,planId:string,p:PlanPayload,planDigest:string,sourceVersion:string,senderAddress:string|null,grant:string){
+export const nativeFreezeReceiptKey=(id:string)=>"procurement.case.rfq.freeze.v1:"+id;
+export async function nativeFrozenDraftProof(c:Prisma.TransactionClient,org:string,enquiryId:string,planId:string,p:PlanPayload,planDigest:string,sourceVersion:string,senderAddress:string|null,grant:string){
  if(!senderAddress||!grant||p.suppliers.length<1||new Set(p.suppliers.map(x=>x.supplierId)).size!==p.suppliers.length)throw Error("NATIVE_FROZEN_DRAFT_CHANGED");
  const actual=await c.sourcingMessage.findMany({where:{organizationId:org,enquiryId,kind:"RFQ_INITIAL",batchId:null},orderBy:{operationKey:"asc"}});
  if(actual.length!==p.suppliers.length)throw Error("NATIVE_FROZEN_DRAFT_CHANGED");
@@ -759,9 +780,19 @@ async function nativeFrozenDraftProof(c:Prisma.TransactionClient,org:string,enqu
   const sent=["SENT","SIMULATED"].includes(m.status)&&l.status==="SENT"&&l.attempts>0&&!!m.sentAt&&!!l.sentAt&&!!m.providerMessageId&&m.providerMessageId===l.providerMessageId;
   if(!pending&&!sent)throw Error("NATIVE_FROZEN_DRAFT_STATUS_NEEDS_RECONCILIATION");
   proofs.push([m.id,l.id,m.operationKey,thread.id,thread.correlationToken,thread.token,thread.lines.map(y=>[y.id,y.enquiryItemId,y.lineNo,y.requestedQty,y.unit,y.state]),m.recipient,m.subject,m.body,m.attachmentsJson,m.attachmentStorageJson,
-    decision.planHash,decision.planVersion,decision.responsesOutreachGrant,decision.rfqLineSnapshot,decision.html??null,decision.ordinaryBuyerBindings??null,decision.gasketRfq??null,metadata.planId,metadata.supplierId,metadata.lineCount,l.relatedType,l.relatedId]);
+    decision.planHash,decision.planVersion,decision.responsesOutreachGrant,decision.rfqLineSnapshot,decision.html??null,decision.ordinaryBuyerBindings??null,decision.gasketRfq??null,metadata.planId,metadata.supplierId,metadata.lineCount,l.relatedType,l.relatedId,...(decision.ordinaryPublicSellerBindings!==undefined?[decision.ordinaryPublicSellerBindings]:[])]);
  }
  return createHash("sha256").update(JSON.stringify([org,enquiryId,planId,sourceVersion,planDigest,p,grant,senderAddress,proofs])).digest("hex");
+}
+/** Reuse the immutable native freeze proof for delayed no-reply research. A
+ * changed, failed or unconfirmed initial transmission is not reminder authority. */
+export async function verifiedNativeReminderPlan(c:Prisma.TransactionClient,org:string,enquiryId:string,sourceVersion:string,sender:string,grant:string){
+ try{
+  const p=await c.sourcingOutreachPlan.findFirst({where:{organizationId:org,enquiryId,status:"FROZEN"},orderBy:{version:"desc"}});if(!p)return null;
+  const payload=parseJson<PlanPayload|null>(p.planJson,null),receipt=await c.appSetting.findFirst({where:{organizationId:org,key:nativeFreezeReceiptKey(p.id)}});
+  if(!payload||!receipt||p.hash!==planHash(payload)||receipt.value!==await nativeFrozenDraftProof(c,org,enquiryId,p.id,payload,p.hash,sourceVersion,sender,grant))return null;
+  return {id:p.id,hash:p.hash,proof:receipt.value,payload};
+ }catch{return null;}
 }
 export async function freezeOutreachPlan(enquiryId: string, presentation?: RfqPresentation | null,verify?:BeforeRfqFreeze,grant?:string,shortlistVersion?:string): Promise<{
   planId: string;
@@ -911,8 +942,11 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
     const permission = outreachPermission(policy ? loadPolicy(policy) : null);
     // Only a newly frozen native case can establish this prospective identity.
     // No commercial fallback may be manufactured from a reply or an older RFQ.
-    const ordinaryBuyerBindings=effectiveGrant&&shortlistVersion&&process.env.ARGUS_AGENT_FIRST_ENABLED==="1"
-      ?await (await import("../procurement/signedOfferAuthority")).captureOrdinaryBuyerBindings(client,{org:enquiry.organizationId,enquiryId,supplierId:supplier.supplierId,sender:supplier.supplierEmail.toLowerCase(),sourceVersion:shortlistVersion,lines:lineItems,boundAt:new Date()})
+    const nativeCommercialFreeze=effectiveGrant&&shortlistVersion&&(await import("../procurement/defaultIntakePolicy")).nativeIntakeEnabled(),boundAt=new Date();
+    const ordinaryPublicSellerBindings=nativeCommercialFreeze&&senderAddress&&effectiveGrant&&shortlistVersion
+      ?await (await import("../procurement/publicOrdinarySellerAuthority")).capturePublicCaseSeller(client,{org:enquiry.organizationId,enquiryId,supplierId:supplier.supplierId,sender:supplier.supplierEmail.toLowerCase(),senderAddress,sourceVersion:shortlistVersion,lines:lineItems,boundAt,grantId:effectiveGrant,planId:plan.id}):[];
+    const ordinaryBuyerBindings=nativeCommercialFreeze&&shortlistVersion
+      ?await (await import("../procurement/signedOfferAuthority")).captureOrdinaryBuyerBindings(client,{org:enquiry.organizationId,enquiryId,supplierId:supplier.supplierId,sender:supplier.supplierEmail.toLowerCase(),sourceVersion:shortlistVersion,lines:lineItems,boundAt,publicBindings:ordinaryPublicSellerBindings})
       :[];
     const enqueued = await enqueueUnattendedMessage({
       enquiryId,
@@ -934,6 +968,7 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
         ...(effectiveGrant?{responsesOutreachGrant:effectiveGrant}:{}),
         rfqLineSnapshot: lineItems,
         ...(ordinaryBuyerBindings.length?{ordinaryBuyerBindings}:{}),
+        ...(ordinaryPublicSellerBindings.length?{ordinaryPublicSellerBindings}:{}),
         ...(gasketRfq.length?{gasketRfq}:{}),
         simulatedClock: now.toISOString(),
       },
@@ -1727,9 +1762,14 @@ async function currentOutboundEvidence(message: DispatchMessage, prepared: Prepa
   const lines = thread.lines.filter((line) => line.state !== "REMOVED" && (!relevant || relevant.has(line.lineNo)));
   if (lines.some((line) => !byId.has(line.enquiryItemId))) return null;
   if(message.kind==="NEGOTIATION"&&typeof decision.agentEventId==="string"){
-    if(!Array.isArray(decision.agentOfferIds)||!decision.agentOfferIds.every((v):v is string=>typeof v==="string"))return null;
-    const checked=await (await import("../procurement/responsesNegotiation")).verifiedProposalNegotiation(db,{org:message.organizationId,enquiryId:message.enquiryId,threadId:message.threadId,eventId:decision.agentEventId,offerIds:decision.agentOfferIds});
-    if(!checked||JSON.stringify(checked.lineNos)!==JSON.stringify(lines.map(l=>l.lineNo).sort((a,b)=>a-b)))return null;
+    if(decision.nativeClarification){
+      const checked=typeof decision.responsesOutreachGrant==="string"?await(await import("../procurement/nativeSupplierClarification")).validateNativeSupplierClarificationDispatch(db,{org:message.organizationId,enquiryId:message.enquiryId,grantId:decision.responsesOutreachGrant,kind:"NEGOTIATION",recipient:message.recipient,sender:message.senderAddress,operation:message.id,subject:message.subject??undefined,body:message.body},"queued"):null;
+      if(!checked||JSON.stringify(checked.lineNos)!==JSON.stringify(lines.map(l=>l.lineNo).sort((a,b)=>a-b)))return null;
+    }else{
+      if(!Array.isArray(decision.agentOfferIds)||!decision.agentOfferIds.every((v):v is string=>typeof v==="string"))return null;
+      const checked=await (await import("../procurement/responsesNegotiation")).verifiedProposalNegotiation(db,{org:message.organizationId,enquiryId:message.enquiryId,threadId:message.threadId,eventId:decision.agentEventId,offerIds:decision.agentOfferIds});
+      if(!checked||JSON.stringify(checked.lineNos)!==JSON.stringify(lines.map(l=>l.lineNo).sort((a,b)=>a-b)))return null;
+    }
   }else if (message.kind === "NEGOTIATION") {
     const valid = await db.sourcingOfferVersion.findMany({
       where: { organizationId: message.organizationId, threadId: message.threadId, enquiryId: message.enquiryId,
@@ -1850,6 +1890,17 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
   if (useFrozen && !Array.isArray(plan?.lines)) return false;
   const rows = queuedSnapshot ?? plan?.lines;
   if (queuedSnapshot && queuedSnapshot.length !== originals.length) return false;
+  // The frozen source-first quantity is an explicit policy decision, not
+  // warehouse evidence. Recheck before each provider claim, including recording
+  // and explicit trial grants which do not use the standing-grant validator.
+  const nativeOwner=await db.appSetting.findFirst({where:{organizationId,key:"procurement.case.v2:"+enquiryId},select:{key:true}});
+  if(nativeOwner){
+    const company=await db.organization.findUnique({where:{id:organizationId},select:{inventoryMode:true}});
+    if(company?.inventoryMode==="SOURCING_FIRST"||rows?.some(l=>l.sourceFirstDemandDigest!==undefined)){
+      const current=await db.$transaction(tx=>import("../procurement/responsesAgent").then(m=>m.caseRequestSource(tx,organizationId,{enquiryId,jobId:"",workerId:"",attempt:0})));
+      if(!current.data?.allowNonbindingRfq||!rows||!await sourceFirstPlanCoverage(db,{org:organizationId,enquiryId,sourceId:current.data.sourceId,sourceVersion:current.version},rows))return false;
+    }
+  }
   const snapshots = new Map(rows?.map((row) => [row.enquiryItemId, row]));
   const exactMembers=await currentGasketRfqMembers(db,{organizationId,supplierId:thread.supplierId,recipient:message.recipient,now:sourcingNow(),
     lines:originals.map(line=>({lineNo:line.lineNo,enquiryItemIds:[line.enquiryItemId]})),frozen:decision.gasketRfq});
@@ -1858,6 +1909,7 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
     const item = itemsById.get(line.enquiryItemId);
     const snapshot = snapshots.get(line.enquiryItemId);
     return Boolean(item && line.state !== "REMOVED" && canUseExactGasketRfqLine(item,exactMembers) &&
+      (!nativeOwner || (sourceExactCommercialQuantity(item) && ordinaryQuantityValue(line.requestedQty,line.unit))) &&
       item.lineNo === line.lineNo && item.unit === line.unit && (item.quantity ?? 0) >= line.requestedQty - 1e-8 &&
       (!rows || (snapshot && snapshot.lineNo === line.lineNo && snapshot.unit === line.unit &&
         snapshot.toSource === line.requestedQty && snapshot.quantity === item.quantity &&
@@ -1931,7 +1983,7 @@ async function governorGateBeforeClaim(message: DispatchMessage, prepared: Prepa
 
 export async function dispatchPendingForEnquiry(
   enquiryId: string,
-  options: { batchId?: string; exactRfqMessageIds?: readonly string[]; exactNegotiationMessageIds?: readonly string[]; exactPreliminaryMessageIds?:readonly string[]; exactCommercialOperationKey?:string; recoveryOnly?: boolean; requireCompanyMode?: boolean } = {},
+  options: { batchId?: string; exactRfqMessageIds?: readonly string[]; exactNegotiationMessageIds?: readonly string[]; exactPreliminaryMessageIds?:readonly string[]; exactReminderMessageIds?:readonly string[]; exactCommercialOperationKey?:string; recoveryOnly?: boolean; requireCompanyMode?: boolean } = {},
 ): Promise<{
   attempted: number;
   sent: number;
@@ -1940,8 +1992,8 @@ export async function dispatchPendingForEnquiry(
   blocked: number;
   skipped: number;
 }> {
-  const restrictedIds = options.exactRfqMessageIds ?? options.exactNegotiationMessageIds ?? options.exactPreliminaryMessageIds;
-  if([options.exactRfqMessageIds,options.exactNegotiationMessageIds,options.exactPreliminaryMessageIds,options.exactCommercialOperationKey].filter(Boolean).length>1)throw Error("Conflicting dispatch restrictions");
+  const restrictedIds = options.exactRfqMessageIds ?? options.exactNegotiationMessageIds ?? options.exactPreliminaryMessageIds ?? options.exactReminderMessageIds;
+  if([options.exactRfqMessageIds,options.exactNegotiationMessageIds,options.exactPreliminaryMessageIds,options.exactReminderMessageIds,options.exactCommercialOperationKey].filter(Boolean).length>1)throw Error("Conflicting dispatch restrictions");
   if (restrictedIds && restrictedIds.length === 0) return { attempted: 0, sent: 0, failedSafe: 0, uncertain: 0, blocked: 0, skipped: 0 };
   const policyRow = await db.sourcingPolicy.findFirst();
   const policy = policyRow ? loadPolicy(policyRow) : null;
@@ -1951,7 +2003,7 @@ export async function dispatchPendingForEnquiry(
       status: { in: ["QUEUED", "FAILED_SAFE", "SENDING"] },
       ...(options.batchId ? { batchId: options.batchId } : {}),
       ...(options.exactCommercialOperationKey?{operationKey:options.exactCommercialOperationKey,kind:{in:["CUSTOMER_QUOTE","CUSTOMER_PO","CUSTOMER_INVOICE"]}}:{}),
-      ...(restrictedIds ? { id: { in: [...restrictedIds] }, kind: { in: options.exactPreliminaryMessageIds?["CLARIFICATION"]:options.exactNegotiationMessageIds?["NEGOTIATION"]:["RFQ_INITIAL", "RFQ_AMENDMENT"] } } : {}),
+      ...(restrictedIds ? { id: { in: [...restrictedIds] }, kind: { in: options.exactPreliminaryMessageIds?["CLARIFICATION"]:options.exactNegotiationMessageIds?["NEGOTIATION"]:options.exactReminderMessageIds?["REMINDER"]:["RFQ_INITIAL", "RFQ_AMENDMENT"] } } : {}),
     },
     orderBy: { createdAt: "asc" },
   });
@@ -2052,7 +2104,12 @@ export async function dispatchPendingForEnquiry(
       continue;
     }
     const heldGrant=parseJson<{responsesOutreachGrant?:string}>(message.decisionJson,{}).responsesOutreachGrant;
+    const nativeClarification=message.kind==="NEGOTIATION"&&!!parseJson<{nativeClarification?:unknown}>(message.decisionJson,{}).nativeClarification;
+    if(nativeClarification&&(!options.exactNegotiationMessageIds?.includes(message.id)||message.status!=="QUEUED"||!heldGrant||!await(await import("../procurement/nativeSupplierClarification")).validateNativeSupplierClarificationDispatch(db,{org:message.organizationId,enquiryId,grantId:heldGrant,kind:"NEGOTIATION",recipient:message.recipient,sender:message.senderAddress,operation:message.id,subject:message.subject??undefined,body:message.body},"queued"))){blocked++;continue;}
     if(message.kind==="CLARIFICATION"&&(!options.exactPreliminaryMessageIds?.includes(message.id)||!heldGrant||!heldGrant.startsWith("durable-options:"))){blocked++;continue;}
+    // Only the native selected one-shot reminder operation reaches delivery.
+    // Generic dispatch/recovery and historical queued reminders stay parked.
+    if(message.kind==="REMINDER"&&(!options.exactReminderMessageIds?.includes(message.id)||message.status!=="QUEUED"||!heldGrant||!await(await import("../procurement/nativeSupplierReminder")).validateNativeReminderDispatch(db,{org:message.organizationId,enquiryId,grantId:heldGrant,kind:"REMINDER",recipient:message.recipient,sender:message.senderAddress,operation:message.id,subject:message.subject??undefined,body:message.body},"queued"))){blocked++;continue;}
     const controlled=!["CUSTOMER_QUOTE","CUSTOMER_PO","CUSTOMER_INVOICE"].includes(message.kind)&&(!!heldGrant||await (await import("../procurement/ownership")).isResponsesOwned(enquiryId));
     if(controlled&&(!heldGrant||await (await import("../procurement/outreachGrant")).currentOutreachGrant(db,message.organizationId,enquiryId,message.kind,message.recipient,message.senderAddress)!==heldGrant)){blocked++;continue;}
     const ownerWorkflow = isOwnerApprovalWorkflow(policy);
@@ -2265,6 +2322,7 @@ export async function dispatchPendingForEnquiry(
       blocked += 1;
       continue;
     }
+    if(nativeClarification&&(!heldGrant||!await(await import("../procurement/nativeSupplierClarification")).validateNativeSupplierClarificationDispatch(db,{org:message.organizationId,enquiryId,grantId:heldGrant,kind:"NEGOTIATION",recipient:message.recipient,sender:message.senderAddress,operation:message.id,subject:message.subject??undefined,body:message.body},"queued"))){blocked++;continue;}
     const rfqClaim = isRfq ? await claimLinkedRfqDispatch(reviewedMessage,prepared.attachmentHashes) : null;
     const claim = isRfq ? { ok: Boolean(rfqClaim) } : isCommercialKind
       ? await claimCommercialDispatch(reviewedMessage, prepared, ownerWorkflow, governance.reviewedDecision !== null)
@@ -2285,7 +2343,7 @@ export async function dispatchPendingForEnquiry(
     try {
       const mailboxRole = (message.mailboxRole as "SALES" | "PROCUREMENT" | null) ?? mailboxRoleForOutboundKind(message.kind);
       const senderAddress = message.senderAddress ?? (await mailboxSenderForRole(mailboxRole));
-      outcome = await deliverThroughTransport({
+      outcome = nativeClarification&&(!heldGrant||!await(await import("../procurement/nativeSupplierClarification")).validateNativeSupplierClarificationDispatch(db,{org:message.organizationId,enquiryId,grantId:heldGrant,kind:"NEGOTIATION",recipient:message.recipient,sender:senderAddress,operation:message.id,subject:message.subject??undefined,body:message.body,providerThreadId:prepared.threadId,inReplyTo:prepared.inReplyTo,references:prepared.references},"sending"))?{outcome:"FAILED_SAFE" as const,error:"Current supplier clarification authority changed; no delivery attempted."}:await deliverThroughTransport({
         ...(controlled&&heldGrant!=="recording"?{responsesGrant:{id:heldGrant!,org:message.organizationId,enquiryId,operation:message.id}}:{}),
         to: message.recipient,
         subject: message.subject ?? "",
@@ -2525,20 +2583,21 @@ async function claimCommercialDispatch(
     }
     let liveRecipient: string | null | undefined;
     let offerIds: (string | null)[] = [];
+    let quoteId:string|undefined;
     if (documentId && message.kind === "CUSTOMER_QUOTE") {
       const quote = await tx.customerQuotation.findUnique({ where: { id: documentId }, select: {
         customerEmail: true, items: { select: { supplierOfferId: true, procureQuantity: true } },
       } });
       liveRecipient = quote?.customerEmail;
       if(quote)reason=(await (await import("../procurement/stockDraftEvidence")).stockQuoteBlock(tx,message.organizationId,message.enquiryId,documentId))??undefined;
-      if (quote) offerIds = procurementOfferIds(quote.items);
+      if (quote) {offerIds = procurementOfferIds(quote.items);quoteId=documentId;}
     } else if (documentId && message.kind === "CUSTOMER_PO") {
       const po = await tx.purchaseOrder.findUnique({ where: { id: documentId }, select: {
-        supplier: { select: { email: true } }, lines: { select: { supplierOfferId: true } },
+        supplier: { select: { email: true } }, lines: { select: { supplierOfferId: true } },salesOrder:{select:{quotationId:true}},
       } });
       liveRecipient = po?.supplier.email;
       if(po)reason=(await(await import("../procurement/partnerPurchase")).partnerPurchaseBlock(tx,message.organizationId,message.enquiryId,documentId))??undefined;
-      if (po) offerIds = po.lines.map(line => line.supplierOfferId);
+      if (po) {offerIds = po.lines.map(line => line.supplierOfferId);quoteId=po.salesOrder.quotationId;}
     } else if (documentId) {
       liveRecipient = (await tx.customerInvoice.findUnique({ where: { id: documentId },
         select: { salesOrder: { select: { customerEmail: true } } } }))?.salesOrder.customerEmail;
@@ -2546,7 +2605,7 @@ async function claimCommercialDispatch(
     if (!matchesCommercialRecipient(message.recipient, liveRecipient)) reason = changedCommercialRecipient;
     if (!reason && offerIds.length) {
       reason = (await commercialProposalBlock(tx, { organizationId: message.organizationId, enquiryId: message.enquiryId,
-        ownerWorkflow, offerIds })) ?? undefined;
+        ownerWorkflow, offerIds,quoteId })) ?? undefined;
     }
     if (!reason && typeof decision.planId === "string" && message.kind !== "CUSTOMER_INVOICE") {
       const plan = await tx.sourcingAllocationPlan.findFirst({

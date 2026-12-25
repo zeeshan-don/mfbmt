@@ -5,6 +5,7 @@ const m = vi.hoisted(() => ({
   rows: vi.fn(), token: vi.fn(), persist: vi.fn(), active: vi.fn(), isolatedRead:vi.fn(),
 }));
 vi.mock("../src/lib/workflow/enquiry", () => ({ ingestInboundMessage: m.inbound, isSenderExcluded: vi.fn() }));
+vi.mock("../src/lib/email/terminalResetRouting",()=>({routeTerminalResetPacket:async()=>"none"}));
 vi.mock("../src/lib/workflow/supplierReply", () => ({ ingestSupplierReply: m.supplier }));
 vi.mock("../src/lib/orders/customerAcceptance", () => ({ ingestCustomerAcceptanceReply: m.acceptance }));
 vi.mock("../src/lib/orders/customerCounteroffer", () => ({ ingestCustomerCounterofferReply: m.counteroffer }));

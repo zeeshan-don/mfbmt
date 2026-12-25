@@ -28,6 +28,7 @@ import { requisitionGasketDiscoveryHeld, requisitionGasketHandoffHold } from "..
 import { enqueueOptionRecovery,optionRecoveryKey,optionRecoveryToken } from "./optionDiscoveryRecovery";
 import { inventoryCoverage } from "../inventory/coverage";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
+import { SOURCE_FIRST_BASIS,sourceFirstSourcingIntent } from "../procurement/sourceFirstCoverage";
 import { matchProduct } from "../inventory/matching";
 import { knownManufacturerLabels, mandatoryLineManufacturer, supplierCoversManufacturer, MANUFACTURER_NOT_COVERED_REASON } from "./manufacturerEligibility";
 import { parseFastenerSpecJson } from "../fasteners/spec";
@@ -1329,6 +1330,15 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
     // freshness window is enforced by the shortlist checks).
     const responsesOwnedStock = Boolean(item.sourceKey?.startsWith("responses:")) &&
       parseJson<{ engine?: string }>(item.matchedStockJson, {}).engine === "RESPONSES";
+    const sourceCompany=responsesOwnedStock?await db.organization.findUnique({where:{id:enquiry.organizationId},select:{inventoryMode:true}}):null;
+    const sourceFirstRequired=responsesOwnedStock&&(sourceCompany?.inventoryMode==="SOURCING_FIRST"||parseJson<{coverage?:{basis?:string}}>(item.matchedStockJson,{}).coverage?.basis===SOURCE_FIRST_BASIS);
+    const sourceScope=sourceFirstRequired?(await db.$transaction(tx=>import("../procurement/responsesAgent").then(m=>m.caseRequestSource(tx,enquiry.organizationId,{enquiryId,jobId:"",workerId:"",attempt:0})))).data:null;
+    const sourceIntent=sourceScope?.allowNonbindingRfq&&!sourceScope.repairResearchOnly?sourceFirstSourcingIntent(item,{org:enquiry.organizationId,enquiryId,sourceId:sourceScope.sourceId,sourceVersion:sourceScope.sourceVersion,inventoryMode:sourceCompany?.inventoryMode}):null;
+    if(sourceFirstRequired&&!sourceIntent){
+      const reason="Current source-first demand, permission or quantity changed; no supplier search was attempted.";
+      await db.sourcingDiscoveryLine.update({where:{enquiryId_enquiryItemId:{enquiryId,enquiryItemId:item.id}},data:{status:"SKIPPED",resultJson:stringifyJson({action:"CLARIFY",reason}),completedAt:now}});
+      results.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,action:"CLARIFY",reason,qualified:[],evidenceCount:0});continue;
+    }
     if (!responsesOwnedStock && (item.inventoryStatus === "UNCHECKED" || item.stockIsStale || !item.inventoryCheckedAt || item.inventoryCheckedAt.getTime() < now.getTime() - 24 * 60 * 60 * 1000)) {
       try {
         const checked = await applyInventoryCheck(item.id);
@@ -1394,8 +1404,8 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
         qualified:[],evidenceCount:optionObservations});
       continue;
     }
-    const [current] = await currentInventoryCoverage([effectiveItem]);
-    const coverage = inventoryCoverage(current);
+    const [current] = sourceIntent?[effectiveItem]:await currentInventoryCoverage([effectiveItem]);
+    const coverage = sourceIntent?{fromStock:0,toSource:sourceIntent.quantity,status:"UNCHECKED"}:inventoryCoverage(current);
     const toSource = coverage.toSource;
 
     if (toSource == null || toSource <= 0) {
@@ -1521,6 +1531,7 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       inventoryStatus: coverage.status,
       stockFresh: checkedAtFresh,
       stockMatchStatus: item.stockMatchStatus,
+      ...(sourceIntent?{stockBasis:SOURCE_FIRST_BASIS,sourceFirstDemandDigest:sourceIntent.demandDigest}:{}),
       qualified: discovered.qualified.map((candidate) => ({
         supplierId: candidate.supplierId,
         supplierName: candidate.supplierName,

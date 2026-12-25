@@ -6,12 +6,20 @@ import {currentStockValuation} from "../inventory/valuation";
 import {currentInventoryCoverage} from "../inventory/currentCoverage";
 import {parseJson} from "../json";
 import {requireTenantId} from "../tenant";
+import {readEffectiveNativePolicyJson} from "./nativeCommercialConsent";
+import {sourceExactCommercialQuantity} from "./sourceFirstCoverage";
 type Tx=Prisma.TransactionClient;
-const batch=z.object({lineIds:z.array(z.string().min(1).max(180)).min(1).max(20)}).strict();
+// Unlike stock lookup (per-call chunks), the deterministic costing operation
+// reconciles every active row in one immutable plan. Align its bound with the
+// native case frame (80), retaining full-set/version and live-stock checks.
+const batch=z.object({lineIds:z.array(z.string().min(1).max(180)).min(1).max(80)}).strict();
 const hash=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
 export async function calculateCoveredStockPlan(tx:Tx,org:string,enquiryId:string,src:{sourceId:string;sourceVersion:string;allowCommercialData:boolean},input:unknown,persist=true){
  const no=(code:string,missing:string[]=[])=>({ok:false,code,data:{costTotal:null,missing},recordIds:[] as string[],evidenceRefs:[] as string[],retryable:false});
  const p=batch.safeParse(input);if(!src.allowCommercialData||!p.success||await requireTenantId()!==org||new Set(p.data.lineIds).size!==p.data.lineIds.length)return no("COST_SCOPE_REQUIRED");
+ const [effective,commercial]=await Promise.all([readEffectiveNativePolicyJson(tx,org),tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{pausedAt:true,commercialWorkflow:true}})]);
+ const authority=parseJson<{enabled?:boolean;processor?:string;allowCommercialData?:boolean}>(effective,{});
+ if(authority.enabled!==true||authority.processor!=="OPENAI_RESPONSES"||authority.allowCommercialData!==true||!commercial||commercial.pausedAt||commercial.commercialWorkflow!=="OWNER_APPROVAL")return no("COST_SCOPE_REQUIRED");
  const enq=await tx.enquiry.findFirst({where:{id:enquiryId,organizationId:org,archivedAt:null},select:{currency:true,customer:{select:{tier:true}},organization:{select:{defaultCurrency:true,taxEnabled:true,taxRatePct:true,minMarginPct:true}}}});if(!enq)return no("COST_SCOPE_REQUIRED");
  const currency=(enq.currency||enq.organization.defaultCurrency||"").toUpperCase();if(!Intl.supportedValuesOf("currency").includes(currency))return no("COST_CURRENCY_UNVERIFIED");
  const inputs=await tx.enquiryItem.findMany({where:{organizationId:org,enquiryId,retiredAt:null},orderBy:{lineNo:"asc"}});
@@ -19,7 +27,7 @@ export async function calculateCoveredStockPlan(tx:Tx,org:string,enquiryId:strin
  const rules=await tx.pricingRule.findMany({where:{organizationId:org,isActive:true}});
  const rows=await currentInventoryCoverage(inputs,tx),now=new Date(),lines=[],missing=[],refs:string[]=[];let total=new Prisma.Decimal(0),sale=new Prisma.Decimal(0),pricesReady=true;
  for(const r of rows){
-  if(!r.unit||r.quantity==null||r.quantity<=0||r.inventoryStatus!=="AVAILABLE"||r.stockMatchStatus!=="EXACT"||r.stockIsStale||r.quantityFromStock!==r.quantity||!r.matchedProductId||!r.inventoryCheckedAt||r.inventoryCheckedAt>now||now.valueOf()-r.inventoryCheckedAt.valueOf()>15*60*1000){missing.push(r.id);continue;}
+  if(!r.unit||r.quantity==null||r.quantity<=0||!sourceExactCommercialQuantity(r)||r.inventoryStatus!=="AVAILABLE"||r.stockMatchStatus!=="EXACT"||r.stockIsStale||r.quantityFromStock!==r.quantity||!r.matchedProductId||!r.inventoryCheckedAt||r.inventoryCheckedAt>now||now.valueOf()-r.inventoryCheckedAt.valueOf()>15*60*1000){missing.push(r.id);continue;}
   const price=await currentStockValuation(tx,org,r.matchedProductId,r.unit,currency,now);
   if(!price){missing.push(r.id);continue;}
   const lineCost=new Prisma.Decimal(price.unitCost).mul(String(r.quantity)).toDecimalPlaces(2,Prisma.Decimal.ROUND_HALF_UP);total=total.plus(lineCost);

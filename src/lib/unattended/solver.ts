@@ -5,6 +5,7 @@
  * bounded branch-and-bound search with a conservative lower bound. When the
  * node budget is exhausted it reports HEURISTIC and never claims optimality.
  */
+import {ordinaryFullQuantityCompatible,ordinaryQuantityValue,exactOrdinaryLineMinor} from "../procurement/ordinaryQuantity";
 
 export type SolverLine = {
   enquiryItemId: string;
@@ -14,6 +15,9 @@ export type SolverLine = {
   currency: string;
   /** When set, silent EQUIVALENT brand substitution is blocked; only EXACT matches are eligible. */
   mandatoryBrand?: string | null;
+  /** The caller has independently verified original native full-demand evidence.
+   * Exact dimensional quantity, never a rounded stock-share or surplus request. */
+  exactNativeUnit?: string;
 };
 
 export type SolverOffer = {
@@ -42,6 +46,8 @@ export type SolverOffer = {
   eligible: boolean;
   matchStatus?: string | null;
   exclusionReason?: string | null;
+  /** Revalidated independently authenticated native offer for this exact demand. */
+  exactNativeAuthority?: boolean;
 };
 
 export type SolverPolicy = {
@@ -194,8 +200,9 @@ function prepareOffer(
   }
   // Apply the MOQ first, then round up to whole packs. Rounding in the
   // opposite order could create an unsellable quantity such as 13 in packs of 6.
+  if(line.exactNativeUnit&&(!offer.exactNativeAuthority||line.stockCovered!==0||requiredQty!==line.quantity||pack==null||offer.quantityAvailable==null||!ordinaryFullQuantityCompatible(requiredQty,offer.quantityAvailable,moq,pack,line.exactNativeUnit)))return {excluded:"The verified native order quantity must match stated availability, minimum and pack exactly."};
   const minPurchase = Math.max(requiredQty, moq);
-  const purchaseQty = pack == null ? minPurchase : Math.ceil(minPurchase / pack - 1e-9) * pack;
+  const purchaseQty = line.exactNativeUnit ? requiredQty : pack == null ? minPurchase : Math.ceil(minPurchase / pack - 1e-9) * pack;
   if (!Number.isFinite(purchaseQty) || purchaseQty <= 0) return { excluded: "Purchase quantity could not be established." };
   const surplusQty = Math.max(0, round2(purchaseQty - requiredQty));
   if (surplusQty > 0 && !policy.allowSurplusPurchases) {
@@ -205,7 +212,8 @@ function prepareOffer(
     return { excluded: "Supplier cannot provide the required quantity." };
   }
   const unitMinor = Math.round(offer.unitPriceMinor * fx);
-  const lineTotalMinor = Math.round(unitMinor * purchaseQty);
+  const lineTotalMinor = line.exactNativeUnit?exactOrdinaryLineMinor(unitMinor,purchaseQty):Math.round(unitMinor * purchaseQty);
+  if(line.exactNativeUnit&&!Number.isSafeInteger(lineTotalMinor))return {excluded:"The exact native line total exceeds safe commercial limits."};
   const lead = offer.leadTimeDays;
   if (lead == null || !Number.isFinite(lead) || lead < 0) return { excluded: "Delivery lead time is unknown." };
   const standardDate = addDays(now, lead);
@@ -322,7 +330,7 @@ export function solveDeliveredBasket(input: {
   const requiredQtyByLine = new Map(
     sourcingLines.map((line) => [
       line.enquiryItemId,
-      Math.max(0, round2(line.quantity - Math.min(line.quantity, Math.max(0, line.stockCovered ?? 0)))),
+      line.exactNativeUnit&&line.stockCovered===0&&ordinaryQuantityValue(line.quantity,line.exactNativeUnit)?line.quantity:Math.max(0, round2(line.quantity - Math.min(line.quantity, Math.max(0, line.stockCovered ?? 0)))),
     ]),
   );
 

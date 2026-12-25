@@ -15,7 +15,7 @@ export function procurementOfferIds(lines: readonly QuoteLine[]) {
  * lines and independent company-round evidence retain their usual gates. */
 export async function commercialProposalBlock(
   client: EvidenceClient,
-  input: { organizationId: string; enquiryId: string; ownerWorkflow: boolean; offerIds: readonly (string | null)[] },
+  input: { organizationId: string; enquiryId: string; ownerWorkflow: boolean; offerIds: readonly (string | null)[];quoteId?:string },
 ): Promise<string | null> {
   const ids = [...new Set(input.offerIds.filter((id): id is string => Boolean(id)))];
   if (!ids.length) return null;
@@ -33,5 +33,5 @@ export async function commercialProposalBlock(
   const linked = versions.filter(version => keys.get(version.id) === version.enquiryItemId);
   if (!linked.length) return null;
   const isProposal = await loadNativeProposalScope(client, input.enquiryId, input.ownerWorkflow);
-  for(const v of linked){const source=await partnerAuthorityState(client,v);if(source==="BLOCKED"||(source!=="VERIFIED"&&isProposal(v.threadId,v.enquiryItemId)))return provisionalOfferReason;}return null;
+  for(const v of linked){const source=await partnerAuthorityState(client,v,input.quoteId);if(source==="BLOCKED"||(source!=="VERIFIED"&&isProposal(v.threadId,v.enquiryItemId)))return provisionalOfferReason;}return null;
 }

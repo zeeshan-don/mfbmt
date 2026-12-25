@@ -1,3 +1,4 @@
+import { procurementWorkListScope } from "@/lib/enquiries/procurementListScope";
 import Link from "next/link";
 import { attachmentIntegrityTitle } from "@/lib/workflow/attachmentIntegrityDiagnostic";
 import { ArrowRight, ArrowUpRight, BadgeCheck, Inbox, Plus, Sparkles } from "lucide-react";
@@ -43,7 +44,7 @@ export default async function OverviewPage() {
     pendingExceptions,
     reductionAggregate,
   ] = await Promise.all([
-    db.enquiry.count({ where: { createdAt: { gte: dayStart } } }),
+    db.enquiry.count({ where: { createdAt: { gte: dayStart }, ...procurementWorkListScope } }),
     db.sourcingDemand.findMany({ where: { createdAt: { gte: dayStart } }, select: { canonicalKey: true } }),
     db.sourcingBatch.count({ where: { sentAt: { gte: dayStart }, status: { in: ["SENT", "RESPONDING", "CLOSED"] } } }),
     db.sourcingMessage.count({ where: { kind: "REPLY", receivedAt: { gte: dayStart } } }),

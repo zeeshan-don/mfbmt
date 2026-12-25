@@ -1,4 +1,5 @@
 import {nativeIntakeEnabled} from "./defaultIntakePolicy";
+import {SOURCE_FIRST_BASIS,sourceFirstPlanCoverage} from "./sourceFirstCoverage";
 import {createHash,randomUUID} from "node:crypto";
 import {z} from "zod";
 import type {Prisma,PrismaClient} from "@prisma/client";
@@ -9,21 +10,21 @@ import {knownManufacturerLabels,mandatoryLineManufacturer,supplierCoversManufact
 
 type Tx=Prisma.TransactionClient;
 const email=z.string().email().max(254).regex(/^[a-z0-9._%+-]+@[a-z0-9.-]+$/);
-const kind=z.enum(["RFQ_INITIAL","NEGOTIATION"]);
+const kind=z.enum(["RFQ_INITIAL","NEGOTIATION","REMINDER"]);
 const identifier=z.string().min(1).max(180);
 const digest=z.string().regex(/^[a-f0-9]{64}$/);
 const hash=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
 export const STANDING_OUTREACH_POLICY_KEY="procurement.verified-outreach.v1";
 export const standingOutreachPolicySchema=z.object({
  preliminaryOptions:z.boolean().optional(),enabled:z.boolean(),generation:z.string().uuid(),mailboxConnectionId:identifier,mailboxAddress:email,
- kinds:z.array(kind).min(1).max(2),maxRecipientsPerEnquiry:z.number().int().min(1).max(12),
+ kinds:z.array(kind).min(1).max(3),reminderDelayHours:z.number().int().min(1).max(12).optional(),maxRecipientsPerEnquiry:z.number().int().min(1).max(12),
  maxSendsPerEnquiry:z.number().int().min(1).max(48),maxSendsPerDay:z.number().int().min(1).max(1000),
  issuedAt:z.string().datetime(),expiresAt:z.string().datetime(),approvedBy:identifier,
-}).strict().refine(p=>new Set(p.kinds).size===p.kinds.length&&p.kinds.includes("RFQ_INITIAL")&&p.maxSendsPerEnquiry>=p.maxRecipientsPerEnquiry&&p.maxSendsPerDay>=p.maxSendsPerEnquiry&&Date.parse(p.expiresAt)>Date.parse(p.issuedAt)&&Date.parse(p.expiresAt)-Date.parse(p.issuedAt)<=30*86400000);
+}).strict().refine(p=>new Set(p.kinds).size===p.kinds.length&&p.kinds.includes("RFQ_INITIAL")&&(p.kinds.includes("REMINDER")===(p.reminderDelayHours!==undefined))&&p.maxSendsPerEnquiry>=p.maxRecipientsPerEnquiry&&p.maxSendsPerDay>=p.maxSendsPerEnquiry&&Date.parse(p.expiresAt)>Date.parse(p.issuedAt)&&Date.parse(p.expiresAt)-Date.parse(p.issuedAt)<=30*86400000);
 const grantSchema=z.object({
  id:z.string().regex(/^durable:[a-f0-9-]{36}$/),organizationId:identifier,enquiryId:identifier,generation:z.string().uuid(),
  sourceId:identifier,sourceVersion:digest,planDigest:digest,planPayloadHash:digest,policyVersion:z.number().int(),
- mailboxConnectionId:identifier,sender:email,kinds:z.array(kind).min(1).max(2),expires:z.string().datetime(),
+ mailboxConnectionId:identifier,sender:email,kinds:z.array(kind).min(1).max(3),expires:z.string().datetime(),
  recipients:z.array(z.object({supplierId:identifier,address:email,lineIds:z.array(identifier).min(1).max(50),proofs:z.array(z.object({lineId:identifier,evidenceId:identifier,digest:digest,observed:z.number().int()}).strict()).min(1).max(50)}).strict()).min(1).max(12),
 }).strict();
 type Grant=z.infer<typeof grantSchema>;
@@ -46,7 +47,7 @@ async function activePolicy(c:Tx,org:string,k:string,now=new Date(),recording=fa
  c.sourcingPolicy.findFirst({where:{organizationId:org}}),
  c.user.findFirst({where:{organizationId:org,id:p.data.approvedBy,role:"OWNER",isActive:true},select:{id:true}}),
  ]);
- if(!f.enabled||f.processor!=="OPENAI_RESPONSES"||!f.allowNonbindingRfq||f.procurementMailbox?.toLowerCase()!==p.data.mailboxAddress||f.agentFirst?.enabled!==true||!Number.isInteger(f.agentFirst.maxCalls)||!(f.agentFirst.maxCalls!>=1&&f.agentFirst.maxCalls!<=96)||!(typeof f.agentFirst.maxUsd==="number"&&f.agentFirst.maxUsd>0&&f.agentFirst.maxUsd<=1000)||!box||!owner||policy?.commercialWorkflow!=="OWNER_APPROVAL"||!policy.outreachEnabled||policy.pausedAt||policy.sourcingMode!=="LEGACY_ENQUIRY"||(k==="NEGOTIATION"&&(!f.allowProcurementText||!policy.followUpEnabled||!policy.negotiationEnabled)))return null;
+ if(!f.enabled||f.processor!=="OPENAI_RESPONSES"||!f.allowNonbindingRfq||f.procurementMailbox?.toLowerCase()!==p.data.mailboxAddress||f.agentFirst?.enabled!==true||!Number.isInteger(f.agentFirst.maxCalls)||!(f.agentFirst.maxCalls!>=1&&f.agentFirst.maxCalls!<=96)||!(typeof f.agentFirst.maxUsd==="number"&&f.agentFirst.maxUsd>0&&f.agentFirst.maxUsd<=1000)||!box||!owner||policy?.commercialWorkflow!=="OWNER_APPROVAL"||!policy.outreachEnabled||policy.pausedAt||policy.sourcingMode!=="LEGACY_ENQUIRY"||(k==="NEGOTIATION"&&(!f.allowProcurementText||!policy.followUpEnabled||!policy.negotiationEnabled))||(k==="REMINDER"&&(!f.allowProcurementText||!policy.followUpEnabled||p.data.reminderDelayHours===undefined)))return null;
  return {policy:p.data,policyVersion:policy.version};
 }
 export function preliminaryRecordingEnvironment(){
@@ -56,6 +57,17 @@ export function preliminaryRecordingEnvironment(){
 export async function activePreliminaryPolicy(c:Tx,org:string){
  const p=await activePolicy(c,org,"RFQ_INITIAL",new Date(),preliminaryRecordingEnvironment());
  return p?.policy.preliminaryOptions===true?p:null;
+}
+/** Explicit owner-audited reminder authority. Negotiation consent alone is
+ * deliberately insufficient, including in the strict local recording gate. */
+export async function activeReminderPolicy(c:Tx,org:string){
+ const p=await activePolicy(c,org,"REMINDER",new Date(),preliminaryRecordingEnvironment());if(!p||p.policy.reminderDelayHours===undefined)return null;
+ const policy=p.policy,delayHours=policy.reminderDelayHours;if(delayHours===undefined)return null;
+ const audits=await c.auditLog.findMany({where:{organizationId:org,actorId:policy.approvedBy,action:"procurement.verified_outreach_authorized",entityType:"AppSetting",entityId:STANDING_OUTREACH_POLICY_KEY,metaJson:{contains:policy.generation}},select:{metaJson:true},take:2});
+ if(audits.length!==1)return null;
+ const expected={generation:policy.generation,kinds:policy.kinds,reminderDelayHours:policy.reminderDelayHours,mailboxConnectionId:policy.mailboxConnectionId,expiresAt:policy.expiresAt,maxRecipientsPerEnquiry:policy.maxRecipientsPerEnquiry,maxSendsPerEnquiry:policy.maxSendsPerEnquiry,maxSendsPerDay:policy.maxSendsPerDay};
+ const audit=parseJson<Record<string,unknown>>(audits[0].metaJson,{});if(Object.entries(expected).some(([k,v])=>JSON.stringify(audit[k])!==JSON.stringify(v)))return null;
+ return {...p,delayHours};
 }
 export async function preliminaryQuotaAvailable(c:Tx,org:string,enquiryId:string,p:z.infer<typeof standingOutreachPolicySchema>,n:number){
  return Number.isSafeInteger(n)&&n>0&&await readCount(c,org,countKey(enquiryId))+n<=p.maxSendsPerEnquiry&&await readCount(c,org,dayKey(new Date().toISOString().slice(0,10)))+n<=p.maxSendsPerDay;
@@ -67,7 +79,7 @@ export async function durablePlanningScope(c:Tx,org:string,enquiryId:string,k:st
  const owner=parseJson<{version?:string}>(await read(c,org,"procurement.case.v2:"+enquiryId),{});
  return digest.safeParse(owner.version).success?"standing:"+p.policy.generation:null;
 }
-const planStamp=(p:PlanPayload)=>hash([p.policyVersion,p.lines.map(l=>[l.enquiryItemId,l.description,l.quantity,l.unit,l.fromStock,l.toSource,[...l.supplierIds].sort()]),p.suppliers.map(s=>[s.supplierId,s.supplierEmail,s.lines.map(l=>l.enquiryItemId).sort()])]);
+const planStamp=(p:PlanPayload)=>hash([p.policyVersion,p.lines.map(l=>[l.enquiryItemId,l.description,l.quantity,l.unit,l.fromStock,l.toSource,[...l.supplierIds].sort(),...(l.sourceFirstDemandDigest!==undefined?[SOURCE_FIRST_BASIS,l.sourceFirstDemandDigest]:[])]),p.suppliers.map(s=>[s.supplierId,s.supplierEmail,s.lines.map(l=>l.enquiryItemId).sort()])]);
 function planRecipients(p:PlanPayload){
  const result=p.suppliers.map(s=>({supplierId:s.supplierId,address:s.supplierEmail,lineIds:s.lines.map(l=>l.enquiryItemId).sort()}));
  if(new Set(result.map(r=>r.address)).size!==result.length||new Set(result.map(r=>r.supplierId)).size!==result.length||p.lines.some(l=>l.toSource>0&&(l.supplierIds.length<1||l.supplierIds.length>3||new Set(l.supplierIds).size!==l.supplierIds.length||l.supplierIds.some(id=>!result.some(r=>r.supplierId===id&&r.lineIds.includes(l.enquiryItemId)))))||result.some(r=>new Set(r.lineIds).size!==r.lineIds.length||r.lineIds.some(id=>!p.lines.some(l=>l.enquiryItemId===id&&l.toSource>0&&l.supplierIds.includes(r.supplierId)))))throw Error("DURABLE_OUTREACH_PLAN_INCOMPLETE");
@@ -100,7 +112,7 @@ async function recipientStillCurrent(c:Tx,g:Grant,r:Grant["recipients"][number],
 /** Only called by the locked, revalidated native shortlist freeze callback. */
 export async function issueDurableOutreachGrant(c:Tx,a:{organizationId:string;enquiryId:string;jobId:string;workerId:string;attempt:number;sourceId:string;sourceVersion:string;planDigest:string;plan:PlanPayload;senderAddress:string|null}){
  const org=a.organizationId,now=new Date(),p=await activePolicy(c,org,"RFQ_INITIAL",now);
- if(!p||a.senderAddress!==p.policy.mailboxAddress||a.plan.policyVersion!==p.policyVersion||!await sourceStillCurrent(c,a))throw Error("DURABLE_OUTREACH_SCOPE_CHANGED");
+ if(!p||a.senderAddress!==p.policy.mailboxAddress||a.plan.policyVersion!==p.policyVersion||!await sourceStillCurrent(c,a)||!await sourceFirstPlanCoverage(c,{org:a.organizationId,enquiryId:a.enquiryId,sourceId:a.sourceId,sourceVersion:a.sourceVersion},a.plan.lines))throw Error("DURABLE_OUTREACH_SCOPE_CHANGED");
  if(!await c.backgroundJob.findFirst({where:{id:a.jobId,organizationId:org,status:"PROCESSING",lockedBy:a.workerId,attempts:a.attempt,leaseExpiresAt:{gt:now}},select:{id:true}}))throw Error("DURABLE_OUTREACH_LEASE_REQUIRED");
  const enq=await c.enquiry.findFirst({where:{id:a.enquiryId,organizationId:org,archivedAt:null,isDemo:false,status:{notIn:["CLOSED","REJECTED","IGNORED","APPROVED","QUOTED","AWAITING_APPROVAL"]}},select:{responseDeadline:true}});
  if(!enq)throw Error("DURABLE_OUTREACH_ENQUIRY_CHANGED");
@@ -136,28 +148,37 @@ async function activeGrant(c:Tx,org:string,enquiryId:string,k:string,recipient?:
  if(!enq||enq.responseDeadline&&(enq.responseDeadline<=now||Date.parse(v.expires)>+enq.responseDeadline))return null;
  const plan=await c.sourcingOutreachPlan.findFirst({where:{organizationId:org,enquiryId,status:"FROZEN"},select:{planJson:true}});
  const q=parseJson<PlanPayload|null>(plan?.planJson??null,null);
- if(!q||planStamp(q)!==v.planPayloadHash)return null;
+ if(!q||planStamp(q)!==v.planPayloadHash||!await sourceFirstPlanCoverage(c,{org:v.organizationId,enquiryId:v.enquiryId,sourceId:v.sourceId,sourceVersion:v.sourceVersion},q.lines,k==="RFQ_INITIAL"?900000:null))return null;
  if(recipient!==undefined){const r=v.recipients.find(x=>x.address===recipient);if(!r||!await recipientStillCurrent(c,v,r,k==="RFQ_INITIAL"))return null}
  return {grant:v,policy:p.policy};
 }
 export async function currentDurableOutreachGrant(c:Tx,org:string,enquiryId:string,k:string,recipient?:string,sender?:string|null){return (await activeGrant(c,org,enquiryId,k,recipient,sender))?.grant.id??null}
+export async function currentDurableReminderScope(c:Tx,org:string,enquiryId:string,recipient:string,sender:string){
+ const p=await activeGrant(c,org,enquiryId,"REMINDER",recipient,sender);
+ return p?{id:p.grant.id,expires:p.grant.expires}:null;
+}
 async function readCount(c:Tx,org:string,k:string){
  const raw=await read(c,org,k);return raw===null?0:countSchema.parse(parseJson(raw,null));
 }
 async function write(c:Tx,org:string,key:string,value:unknown){const json=JSON.stringify(value);await c.appSetting.upsert({where:{organizationId_key:{organizationId:org,key}},create:{organizationId:org,key,value:json},update:{value:json}})}
 /** Atomic quota reservation before any provider side effect. Never refund or re-use a claim, including unknown outcomes. */
-export async function claimDurableOutreachSend(c:Pick<PrismaClient,"$transaction">,a:{org:string;enquiryId:string;grantId:string;kind:string;recipient:string;sender:string|null;operation:string;subject?:string;body?:string}):Promise<boolean>{
- const options=await import("./nativePreliminaryOptions"),preliminary=options.isPreliminaryGrantId(a.grantId);
- if(!preliminary&&!isDurableOutreachGrant(a.grantId)||!durableOutreachPermittedEnvironment()&&!(preliminary&&preliminaryRecordingEnvironment()))return false;
+export async function claimDurableOutreachSend(c:Pick<PrismaClient,"$transaction">,a:{org:string;enquiryId:string;grantId:string;kind:string;recipient:string;sender:string|null;operation:string;subject?:string;body?:string;providerThreadId?:string|null;inReplyTo?:string|null;references?:string|null}):Promise<boolean>{
+ const options=await import("./nativePreliminaryOptions"),preliminary=options.isPreliminaryGrantId(a.grantId),reminder=a.kind==="REMINDER";
+ const reminders=reminder?await import("./nativeSupplierReminder"):null,recordedReminder=reminders?.isRecordedReminderGrant(a.grantId)===true;
+ if(!preliminary&&!isDurableOutreachGrant(a.grantId)&&!recordedReminder||!durableOutreachPermittedEnvironment()&&!((preliminary||recordedReminder)&&preliminaryRecordingEnvironment()))return false;
  return c.$transaction(async tx=>{
   const locked=await tx.$queryRaw<Array<{key:string}>>`SELECT "key" FROM "AppSetting" WHERE "organizationId"=${a.org} AND "key"=${STANDING_OUTREACH_POLICY_KEY} FOR UPDATE`;
   if(!locked.length)return false;
-  const checked=preliminary&&a.kind==="CLARIFICATION"?await options.validatePreliminaryDispatch(tx,a):preliminary?null:await activeGrant(tx,a.org,a.enquiryId,a.kind,a.recipient,a.sender);
+  const checked=reminder?await reminders!.validateNativeReminderDispatch(tx,a):preliminary&&a.kind==="CLARIFICATION"?await options.validatePreliminaryDispatch(tx,a):preliminary?null:await activeGrant(tx,a.org,a.enquiryId,a.kind,a.recipient,a.sender);
   if(!checked||checked.grant.id!==a.grantId)return false;
-  if(!preliminary){
+  if(!preliminary&&!reminder){
   const normal=checked as NonNullable<Awaited<ReturnType<typeof activeGrant>>>;
   const m=await tx.sourcingMessage.findFirst({where:{id:a.operation,organizationId:a.org,enquiryId:a.enquiryId,kind:a.kind,status:"SENDING",recipient:a.recipient,senderAddress:a.sender,mailboxRole:"PROCUREMENT"},select:{id:true,threadId:true,decisionJson:true}});
   if(!m?.threadId||parseJson<{responsesOutreachGrant?:string}>(m.decisionJson,{}).responsesOutreachGrant!==a.grantId)return false;
+  if(a.kind==="NEGOTIATION"&&parseJson<{nativeClarification?:unknown}>(m.decisionJson,{}).nativeClarification){
+   await(await import("../commercial/enquiryLock")).lockCommercialEnquiry(tx,a.enquiryId);
+   if(!await(await import("./nativeSupplierClarification")).validateNativeSupplierClarificationDispatch(tx,a))return false;
+  }
   const r=normal.grant.recipients.find(x=>x.address===a.recipient)!;
   const thread=await tx.supplierThread.findFirst({where:{id:m.threadId,organizationId:a.org,enquiryId:a.enquiryId,supplierId:r.supplierId,supplierEmail:r.address},select:{id:true,firstSentAt:true,providerMessageId:true,lines:{where:{state:{not:"REMOVED"}},select:{enquiryItemId:true}}}});
   if(!thread||thread.lines.length!==r.lineIds.length||thread.lines.some(l=>!r.lineIds.includes(l.enquiryItemId)))return false;
@@ -187,7 +208,7 @@ export async function renewDurableNegotiationGrant(c:Tx,a:{org:string;enquiryId:
  const enq=await c.enquiry.findFirst({where:{id:a.enquiryId,organizationId:a.org,archivedAt:null,isDemo:false,status:{notIn:["CLOSED","REJECTED","IGNORED","APPROVED","QUOTED","AWAITING_APPROVAL"]}},select:{responseDeadline:true}});
  const plan=await c.sourcingOutreachPlan.findFirst({where:{organizationId:a.org,enquiryId:a.enquiryId,status:"FROZEN"},select:{planJson:true}});
  const current=parseJson<PlanPayload|null>(plan?.planJson??null,null);
- if(!lease||!enq||!current||planStamp(current)!==g.planPayloadHash)return null;
+ if(!lease||!enq||!current||planStamp(current)!==g.planPayloadHash||!await sourceFirstPlanCoverage(c,{org:g.organizationId,enquiryId:g.enquiryId,sourceId:g.sourceId,sourceVersion:g.sourceVersion},current.lines,null))return null;
  const thread=await c.supplierThread.findFirst({where:{id:a.threadId,organizationId:a.org,enquiryId:a.enquiryId,supplierId:r.supplierId,supplierEmail:a.recipient},select:{id:true,providerMessageId:true,providerThreadId:true,firstSentAt:true}});
  const initial=await c.sourcingMessage.findFirst({where:{id:a.requestId,organizationId:a.org,enquiryId:a.enquiryId,threadId:a.threadId,kind:"RFQ_INITIAL",status:"SENT",recipient:a.recipient,senderAddress:a.senderAddress,providerMessageId:{not:null},providerThreadId:{not:null},outboundMessageId:{not:null}},select:{id:true,decisionJson:true,providerMessageId:true,providerThreadId:true,sentAt:true}});
  const reply=await c.sourcingMessage.findFirst({where:{id:a.eventId,organizationId:a.org,enquiryId:a.enquiryId,threadId:a.threadId,kind:"PROCUREMENT_AGENT_REPLY",status:"RECEIVED",recipient:a.recipient},select:{decisionJson:true,receivedAt:true}});

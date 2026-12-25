@@ -4,6 +4,7 @@ import {procurementReadiness} from "../workflow/procurementReadiness";
 import {parseIndustrialSpecJson} from "../catalog/industrialSpec";
 import {procurementUnit} from "../catalog/procurementUnits";
 import {caseRequestSource} from "../procurement/responsesAgent";
+import {exactStoredWorkbookQuantities} from "../procurement/workbookQuantityProof";
 
 type Line=Parameters<typeof procurementReadiness>[0]&{id:string;sourceKey:string|null;sourceRef:string|null;rawText:string|null;specSource:string};
 type Current={sourceId:string;sourceVersion:string;triage:string|null;attachments:Array<{id:string;sha256:string;mediaType:string}>;allowDocumentProcessing:boolean;allowPublicResearch:boolean;allowNonbindingRfq:boolean};
@@ -60,7 +61,16 @@ export async function readNativeWorkbookPresentation(org:string,enquiryId:string
   if(!owner||!run||!policy)return empty;
   const source=(await caseRequestSource(tx,org,{enquiryId,jobId:"",attempt:0,workerId:""})).data;if(!source)return empty;
   const memory=parseJson<Memory>(owner.value,{}),machine=parseJson<Machine>(run.value,{});
-  for(const line of lines){const view=nativeWorkbookRowPresentation(line,source,machine,memory,events,!!policy.pausedAt,requiresReview);if(view)empty.set(line.id,view);}
+  const provenIds=lines.filter(l=>l.sourceKey?.startsWith("responses:")&&l.extractedJson?.includes('"VERIFIED_OFFICE_CELLS"')).map(l=>l.id);
+  const [stored,exact]=await Promise.all([tx.enquiryItem.findMany({where:{organizationId:org,enquiryId,id:{in:provenIds}},select:{id:true,quantity:true}}),
+   exactStoredWorkbookQuantities(tx,org,enquiryId,provenIds)]);
+  for(const line of lines){
+   // Substitute exact PostgreSQL quantity only if the caller supplied that
+   // current stored Prisma value. A stale or edited input still fails closed.
+   const current=stored.find(r=>r.id===line.id),q=exact.get(line.id);
+   if(!current||current.quantity!==line.quantity||q===undefined)continue;
+   const view=nativeWorkbookRowPresentation({...line,quantity:q},source,machine,memory,events,!!policy.pausedAt,requiresReview);if(view)empty.set(line.id,view);
+  }
   return empty;
  });}catch{return empty;}
 }

@@ -1,4 +1,4 @@
-import type {Prisma} from "@prisma/client";
+import {Prisma} from "@prisma/client";
 import { sourcingNow } from "../unattended/clock";
 import { commercialProposalBlock, procurementOfferIds } from "../commercial/proposalDispatchEvidence";
 import { governorEnabled } from "../ai/governor";
@@ -26,6 +26,7 @@ import { sendWhatsAppDocument, sendWhatsAppText } from "../intake/whatsapp";
 import { env, isDemoMode } from "../env";
 import { outboundOperationKey, sendOutboundOnce } from "../outbound/messages";
 import { correlationReference, correlationTokenFor } from "../orders/tokens";
+import {exactBlendedPrice} from "../procurement/mixedStockValuation";
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
 
@@ -89,7 +90,7 @@ export async function createQuotationDraft(input: {
   deliveryAddress?: string | null;
   /** Unattended final approvals must not turn unfinished sourcing into owner work. */
   requireCompleteCommercialPricing?: boolean;
-  partnerDraft?:{tx:Prisma.TransactionClient;customerName:string;validUntil:Date;extraDays:number};
+  partnerDraft?:{tx:Prisma.TransactionClient;customerName:string;validUntil:Date;extraDays:number;mixedStock?:{prices:ReadonlyMap<string,{productId:string;unitCost:string;unitSellingPrice:string;quantity:number;expires:string;cost:string}>;readyInDays:number;stockCostTotal:string;purchaseCostTotal:string}};
   stockDraft?:{tx:Prisma.TransactionClient;prices:ReadonlyMap<string,{productId:string;unitCost:string;unitSellingPrice:string;quantity:number;expires:string}>;readyInDays:number;validUntil:Date;customerName:string;subtotal:string;tax:string;total:string;cost:string};
 }): Promise<{ ok: true; quotationId: string; unpriced: string[]; complianceWarnings: string[] } | { ok: false; error: string }> {
   const client=input.stockDraft?.tx??input.partnerDraft?.tx??db;
@@ -141,16 +142,18 @@ export async function createQuotationDraft(input: {
   const unpriced: string[] = [];
   const complianceWarnings: string[] = [];
   const lineDrafts: LineDraft[] = [];
+  const mixed=input.partnerDraft?.mixedStock,mixedStockCosts:Prisma.Decimal[]=[],mixedPurchaseCosts:Prisma.Decimal[]=[];
 
   const pricingTime = sourcingNow();
   for (const item of await currentInventoryCoverage(enquiry.items,client)) {
-    const offer = item.offers.find((candidate) => candidate.id === item.approvedOfferId) ?? null;
     const { fromStock: stockQuantity, toSource: procureQuantity } = inventoryCoverage(item);
+    const offer = mixed&&procureQuantity===0?null:item.offers.find((candidate) => candidate.id === item.approvedOfferId) ?? null;
     const quantity = item.quantity;
     const unit = procurementUnit(item.unit);
     if (quantity == null || procureQuantity == null || !unit) continue;
 
     let procureUnitCost: number | null = null;
+    let procureTotal: number | null = null;
     let costStatus: LineDraft["costStatus"] = "UNKNOWN";
 
     if (offer) {
@@ -174,6 +177,7 @@ export async function createQuotationDraft(input: {
           ? landed.total / procureQuantity
           : null;
       procureUnitCost = perUnit;
+      procureTotal=complete?landed!.total!:null;
       costStatus = complete ? "COMPLETE" : "PARTIAL";
     }
 
@@ -183,15 +187,15 @@ export async function createQuotationDraft(input: {
 
     // Stock has no recorded acquisition cost, so any line that ships from stock
     // cannot be treated as a fully costed line.
-    const stockProof=input.stockDraft?.prices.get(item.id);
-    const verifiedStock=stockProof&&procureQuantity===0&&stockQuantity===quantity&&item.matchedProductId===stockProof.productId&&quantity===stockProof.quantity&&new Date(stockProof.expires)>pricingTime?stockProof:null;
-    if(verifiedStock)costStatus="COMPLETE";
+    const stockProof=input.stockDraft?.prices.get(item.id)??mixed?.prices.get(item.id);
+    const verifiedStock=stockProof&&stockQuantity>0&&(mixed?stockQuantity===stockProof.quantity&&new Prisma.Decimal(String(stockQuantity)).plus(String(procureQuantity)).equals(String(quantity)):procureQuantity===0&&stockQuantity===quantity&&quantity===stockProof.quantity)&&item.matchedProductId===stockProof.productId&&new Date(stockProof.expires)>pricingTime?stockProof:null;
+    if(verifiedStock&&procureQuantity===0)costStatus="COMPLETE";
     const stockCostKnown = stockQuantity === 0||Boolean(verifiedStock);
     if (!stockCostKnown) costStatus = costStatus === "COMPLETE" ? "PARTIAL" : costStatus;
 
     // A partial purchase cost cannot be spread across the whole line. That
     // would count any stock with unknown acquisition cost as free inventory.
-    const unitCost = verifiedStock?Number(verifiedStock.unitCost):costStatus === "COMPLETE" && procureQuantity === quantity ? procureUnitCost : null;
+    let unitCost = verifiedStock&&procureQuantity===0?Number(verifiedStock.unitCost):costStatus === "COMPLETE" && procureQuantity === quantity ? procureUnitCost : null;
 
     // Chemical lines need an SDS/MSDS on file. This is a checklist warning for the
     // owner, not a compliance claim and never a reason to hide the line.
@@ -204,6 +208,9 @@ export async function createQuotationDraft(input: {
     }
 
     const rule = resolvePricingRule(rules, item.category, customer?.tier ?? "STANDARD");
+    const currentStockCost=verifiedStock&&mixed?new Prisma.Decimal(verifiedStock.unitCost).mul(String(stockQuantity)).toDecimalPlaces(2,Prisma.Decimal.ROUND_HALF_UP):null;
+    const blended=mixed&&verifiedStock&&procureQuantity>0&&currentStockCost&&procureTotal!=null&&procureTotal>0&&costStatus==="COMPLETE"?exactBlendedPrice(currentStockCost.toFixed(2),String(procureTotal),quantity,rule,org?.minMarginPct??0):null;
+    if(mixed&&stockQuantity>0&&procureQuantity>0){if(!blended)return {ok:false,error:"The supported stock share and supplier shortage could not be priced together."};unitCost=blended.unitCost;}
     const isAutomaticRule = Boolean(rule && rule.type !== "MANUAL");
     const recommendation = isAutomaticRule
       ? recommendSellingPrice({
@@ -215,8 +222,12 @@ export async function createQuotationDraft(input: {
           customerTier: customer?.tier ?? "STANDARD",
         })
       : null;
-    const price = verifiedStock?Number(verifiedStock.unitSellingPrice):recommendation?.recommended?.price ?? sellingPriceFromCost(unitCost, rule, null, org?.minMarginPct ?? 0);
+    const price = blended?Number(blended.unitSellingPrice):verifiedStock?Number(verifiedStock.unitSellingPrice):recommendation?.recommended?.price ?? sellingPriceFromCost(unitCost, rule, null, org?.minMarginPct ?? 0);
     if (price == null || price <= 0) unpriced.push(item.description);
+    if(mixed){
+      if(stockQuantity>0){if(!verifiedStock||!currentStockCost||currentStockCost.toFixed(2)!==mixed.prices.get(item.id)?.cost)return {ok:false,error:"Current mixed stock valuation changed."};mixedStockCosts.push(currentStockCost);}
+      if(procureQuantity>0){if(procureTotal==null||procureTotal<=0||!offer||stockQuantity>0&&!blended)return {ok:false,error:"Mixed quotation requires independently costed supplier shortage."};mixedPurchaseCosts.push(new Prisma.Decimal(String(procureTotal)));}
+    }
 
     lineDrafts.push({
       enquiryItemId: item.id,
@@ -235,7 +246,7 @@ export async function createQuotationDraft(input: {
       unit,
       costPrice: unitCost,
       unitPrice: price != null && price > 0 ? price : null,
-      lineTotal: price != null && price > 0 ? round2(price * quantity) : null,
+      lineTotal: price != null && price > 0 ? mixed?new Prisma.Decimal(String(price)).mul(String(quantity)).toDecimalPlaces(2,Prisma.Decimal.ROUND_HALF_UP).toNumber():round2(price * quantity) : null,
       priceStatus: price != null && price > 0 ? "PRICED" : "UNPRICED",
       costStatus,
       pricingSource: price != null ? "RULE" : null,
@@ -245,11 +256,11 @@ export async function createQuotationDraft(input: {
       procureUnitCost,
       costIncomplete: unitCost == null,
       supplierOfferId: offer?.id ?? null,
-      leadTimeDays: verifiedStock?input.stockDraft!.readyInDays:offer?.leadTimeDays==null?null:offer.leadTimeDays+(input.partnerDraft?.extraDays??0),
+      leadTimeDays: verifiedStock?procureQuantity>0&&offer?.leadTimeDays!=null?Math.max(mixed!.readyInDays,offer.leadTimeDays+(input.partnerDraft?.extraDays??0)):(input.stockDraft?.readyInDays??mixed!.readyInDays):offer?.leadTimeDays==null?null:offer.leadTimeDays+(input.partnerDraft?.extraDays??0),
       // A supplier's named delivery place is not an Incoterm. Keep it separate.
       deliveryTerms: null,
       deliveryLocation: offer?.deliveryLocation ?? null,
-      validityDate: verifiedStock?new Date(verifiedStock.expires):offer?.validityDate ?? null,
+      validityDate: verifiedStock?new Date(Math.min(Date.parse(verifiedStock.expires),...(procureQuantity>0&&offer?.validityDate?[offer.validityDate.valueOf()]:[]))):offer?.validityDate ?? null,
     });
   }
 
@@ -266,19 +277,21 @@ export async function createQuotationDraft(input: {
   }
   const defaultExpiry = input.partnerDraft?input.partnerDraft.validUntil.getTime():input.stockDraft?input.stockDraft.validUntil.getTime():(input.requireCompleteCommercialPricing ? pricingTime.getTime() : Date.now()) + (org?.quotationValidityDays ?? 14) * 86400000;
   // A customer's commercial promise cannot outlive the earliest current purchased line.
-  const validityDate = new Date(lineDrafts.reduce((end, line) => input.requireCompleteCommercialPricing && (line.procureQuantity > 0||Boolean(input.stockDraft)) && line.validityDate ?
+  const validityDate = new Date(lineDrafts.reduce((end, line) => input.requireCompleteCommercialPricing && (line.procureQuantity > 0||Boolean(input.stockDraft)||Boolean(mixed)) && line.validityDate ?
     Math.min(end, line.validityDate.getTime()) : end, defaultExpiry));
 
   const pricedLines = lineDrafts.filter((line) => line.priceStatus === "PRICED");
-  const subtotal = round2(pricedLines.reduce((sum, line) => sum + (line.lineTotal ?? 0), 0));
-  const taxAmount = org?.taxEnabled ? round2(subtotal * ((org.taxRatePct ?? 0) / 100)) : 0;
-  const total = round2(subtotal + taxAmount);
+  const subtotal = mixed?pricedLines.reduce((sum,line)=>sum.plus(String(line.lineTotal??0)),new Prisma.Decimal(0)).toDecimalPlaces(2,Prisma.Decimal.ROUND_HALF_UP).toNumber():round2(pricedLines.reduce((sum, line) => sum + (line.lineTotal ?? 0), 0));
+  const taxAmount = org?.taxEnabled ? mixed?new Prisma.Decimal(String(subtotal)).mul(String(org.taxRatePct??0)).div(100).toDecimalPlaces(2,Prisma.Decimal.ROUND_HALF_UP).toNumber():round2(subtotal * ((org.taxRatePct ?? 0) / 100)) : 0;
+  const total = mixed?new Prisma.Decimal(String(subtotal)).plus(String(taxAmount)).toNumber():round2(subtotal + taxAmount);
   const internalCostComplete = lineDrafts.every((line) => !line.costIncomplete) && lineDrafts.length > 0;
+  const mixedStockCost=mixedStockCosts.reduce((n,v)=>n.plus(v),new Prisma.Decimal(0)),mixedPurchaseCost=mixedPurchaseCosts.reduce((n,v)=>n.plus(v),new Prisma.Decimal(0));
   const internalCost = internalCostComplete
-    ? round2(lineDrafts.reduce((sum, line) => sum + (line.costPrice ?? 0) * line.quantity, 0))
+    ? mixed?mixedStockCost.plus(mixedPurchaseCost).toDecimalPlaces(2,Prisma.Decimal.ROUND_HALF_UP).toNumber():round2(lineDrafts.reduce((sum, line) => sum + (line.costPrice ?? 0) * line.quantity, 0))
     : null;
 
   if(input.stockDraft&&(subtotal.toFixed(2)!==input.stockDraft.subtotal||taxAmount.toFixed(2)!==input.stockDraft.tax||total.toFixed(2)!==input.stockDraft.total||internalCost?.toFixed(2)!==input.stockDraft.cost||lineDrafts.some(l=>l.stockUnitCost==null||l.procureQuantity!==0)))return {ok:false,error:"The stock valuation or current quotation amount changed."};
+  if(mixed&&(!mixedStockCost.equals(mixed.stockCostTotal)||!mixedPurchaseCost.equals(mixed.purchaseCostTotal)||mixedStockCosts.length!==mixed.prices.size||!mixedPurchaseCosts.length||mixedPurchaseCosts.length!==lineDrafts.filter(l=>l.procureQuantity>0).length||mixedStockCosts.length!==lineDrafts.filter(l=>l.stockQuantity>0).length))return {ok:false,error:"The mixed stock and supplier costs no longer reconcile to the exact allocation."};
   const version = (enquiry.quotations[0]?.version ?? 0) + 1;
   const previous = enquiry.quotations[0] ?? null;
   const changeSummary = previous

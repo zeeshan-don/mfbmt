@@ -34,6 +34,8 @@ type Stored={calls?:number;nextAt?:string;boundMedia?:Record<string,string>;unkn
 import {restrictToRevisedRead,type NewRevisionRead} from "./caseCommercialRevision";
 import {protectBoundQuote} from "./caseIssuedQuote";
 import {caseWaitProofs,parkForPendingOwnerDecision,parkForVerifiedCounterRevision} from "./caseWait";
+import {soleBuyerWorkbookCover} from "./buyerOfficeRequestScope";
+import {ordinaryOfferWorklist} from "./supplierOfferProgress";
 export const pausedIntakeActions=new Set(["read_request","inspect_original_attachment","record_case_disposition","save_extracted_demand"]);
 type PausedScope={consentDigest:string;pausedAt:string;sourceId:string;sourceVersion:string};
 export async function pausedSalesScope(tx:Tx,org:string,j:CaseJob):Promise<PausedScope|null>{
@@ -65,8 +67,8 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
 
  const f:CaseFrame={revision:m.revision,events:[],operations:[],facts:{recent:m.history.slice(-18),waitCorrectionPending:m.last==="UNSUPPORTED_WAIT",remainingSourceRows:s.remainingInputs??null,uncheckedStock:s.uncheckedRows??null}};
  const add=(id:string,version:string,lane:"request"|"supplier"|"buyer",tools:Record<string,unknown>[])=>{
-  f.events.push({id,version,lane});for(const spec of tools){const n=String(spec.name);
-   f.operations.push({eventId:id,spec:spec as ToolSpec,effect:n==="prepare_and_queue_rfq"||n==="prepare_and_queue_preliminary_options"||n==="plan_and_queue_negotiation"?"outbound":/^(read_|get_|inspect_)/.test(n)?"read":"write"});}
+  if(!f.events.some(e=>e.id===id&&e.version===version&&e.lane===lane))f.events.push({id,version,lane});for(const spec of tools){const n=String(spec.name);
+   f.operations.push({eventId:id,spec:spec as ToolSpec,effect:n==="prepare_and_queue_rfq"||n==="prepare_and_queue_preliminary_options"||n==="plan_and_queue_negotiation"||n==="ask_supplier_clarification"?"outbound":/^(read_|get_|inspect_)/.test(n)?"read":"write"});}
  };
  const intakePhase=parseJson<{phase?:string}>(row?.value??null,{}).phase;
  const originalGrant=src.data.attachments.length?(await tx.appSetting.findFirst({where:{organizationId:tenant,key:caseOriginalGrantKey(src.data.sourceId)},select:{value:true}}))?.value:null;
@@ -83,13 +85,17 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
  // of copying identifiers, normalised descriptions and units back through the model.
  // This is the same demand-write capability: there is no new authority, mail or commitment.
  const att=src.data.attachments[0];
- const cellSelection=triage==="DEMAND"&&!src.data.body.trim()&&!src.data.hasQuotedHistory&&src.data.allowDocumentProcessing&&src.data.attachments.length===1&&att.mediaType==="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"&&files[0]?.code==="ORIGINAL_CELL_EVIDENCE"&&!!originalGrant;
+ const cellSelection=triage==="DEMAND"&&(!src.data.body.trim()||soleBuyerWorkbookCover(src.data))&&!src.data.hasQuotedHistory&&src.data.allowDocumentProcessing&&src.data.attachments.length===1&&att.mediaType==="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"&&files[0]?.code==="ORIGINAL_CELL_EVIDENCE"&&!!originalGrant;
  const save=cellSelection?{...intakeToolSpecs[0],description:"Select the purchase-demand rows from the inspected workbook by their physical worksheet row numbers (the row property). Select up to 20 rows in one call; do not select headers. The service binds their complete exact original descriptions, quantities and stated units. A missing order unit stays unknown. Do not transcribe cell contents, choose unrelated rows, or make a commercial commitment.",parameters:{type:"object",additionalProperties:false,required:["sourceId","worksheetRows"],properties:{sourceId:{type:"string",enum:[att.id]},worksheetRows:{type:"array",items:{type:"integer"}}}}}:triage==="DEMAND"&&tableScope.scope==="recognized"&&!src.data.attachments.length?{...intakeToolSpecs[0],description:"Select up to 20 requested rows of the verified current authored body table by their physical sourceLine numbers. The service binds every exact product, original quantity, written unit and associated technical note. Do not select a header, another message, or unrelated text.",parameters:{type:"object",additionalProperties:false,required:["sourceId","bodyRows"],properties:{sourceId:{type:"string",enum:[src.data.sourceId]},bodyRows:{type:"array",items:{type:"integer"}}}}}:intakeToolSpecs[0];
  const nativeLimit=process.env.ARGUS_RESPONSES_MAX_CALLS;const requestCap=nativeLimit&&/^\d+$/.test(nativeLimit)?Math.max(1,Math.min(96,Number(nativeLimit))):24;const available=(s.calls??0)<requestCap&&(!s.nextAt||Date.parse(s.nextAt)<=Date.now());
+ // The immutable, source-version-bound digest is also needed after a fresh
+ // planner context. No previous model/tool history is required to cite it;
+ // prepareStockQuotation still recalculates and verifies the complete plan.
+ const pinnedStockDraft=typeof s.pricedStock==="string"&&/^[a-f0-9]{64}$/.test(s.pricedStock)?{...stockDraftTool,parameters:{...stockDraftTool.parameters,properties:{planDigest:{type:"string",enum:[s.pricedStock]}}}}:null;
  if(triage&&triage!=="DEMAND"){
   if(triage==="PENDING"&&available&&intakePhase!=="EXCEPTION")add(src.data.sourceId,src.version,"request",[...procurementToolSpec,...inspect,...(s.read?[caseDispositionTool]:[])]);
  }else if(available&&intakePhase!=="EXCEPTION")add(src.data.sourceId,src.version,"request",!tableIncomplete&&["WAITING_SUPPLIER","AWAITING_QUOTATION_APPROVAL"].includes(intakePhase??"")?[...procurementToolSpec]:[...procurementToolSpec,...inspect,...(s.read?[save]:[]),...(s.demand&&!tableIncomplete?[intakeToolSpecs[1]]:[]),
-  ...(canTime?[warehouseTimer]:[]),...(s.stock&&ready&&src.data.allowCommercialData?[stockCostTool]:[]),...(s.pricedStock&&ready&&src.data.stockDraftEnabled&&!s.boundStockDraft?[stockDraftTool]:[]),
+  ...(canTime?[warehouseTimer]:[]),...(s.stock&&ready&&src.data.allowCommercialData?[stockCostTool]:[]),...(pinnedStockDraft&&s.stock&&ready&&src.data.stockDraftEnabled&&!s.boundStockDraft?[pinnedStockDraft]:[]),
   ...(src.data.allowPublicResearch&&s.stock?[publicLeadTool]:[]),...((src.data.allowNonbindingRfq||src.data.allowPublicResearch)&&s.stock&&!s.rfq?[supplierTools[0]]:[]),
   ...(src.data.allowNonbindingRfq&&s.researched&&!s.rfq?[caseInspectShortlistTool,caseChooseShortlistTool]:[]),...(src.data.allowNonbindingRfq&&s.ranked&&ready&&!s.rfq?[supplierTools[2]]:[])]);
  // With two substantive originals, no inventory or commercial work is
@@ -97,22 +103,22 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
  // exclusion). A readable first page alone is not an accepted complete demand.
  const pairPending=src.data.attachments.length===2&&src.data.attachments.every(a=>["image/png","image/jpeg"].includes(a.mediaType))&&pendingMedia.length>0;
  if(pairPending)f.operations=f.operations.filter(o=>o.eventId===src.data!.sourceId&&pausedIntakeActions.has(o.spec.name));
- if(paused){
+ if(paused||src.data.headerContentOnly){
   // Isolated source-only frame.  In particular, do not even query supplier/reply,
   // stock quantity, pricing, approval, outreach or scheduled warehouse facts.
-  f.operations=f.operations.filter(o=>o.eventId===paused.sourceId&&pausedIntakeActions.has(o.spec.name));
-  f.events=f.events.filter(e=>e.id===paused.sourceId&&e.lane==="request");
+  f.operations=f.operations.filter(o=>o.eventId===src.data!.sourceId&&pausedIntakeActions.has(o.spec.name));
+  f.events=f.events.filter(e=>e.id===src.data!.sourceId&&e.lane==="request");
   const complete=triage==="DEMAND"&&!!s.demand&&s.remainingInputs===0&&!tableIncomplete&&!pendingMedia.length;
-  f.facts={pausedIntake:true,pausedIntakeComplete:complete,triage,remainingSourceRows:s.remainingInputs??null,
+  f.facts={pausedIntake:!!paused,headerContentOnly:src.data.headerContentOnly,pausedIntakeComplete:complete,triage,remainingSourceRows:s.remainingInputs??null,
    originalInspections:files,originalGrant:grantSig,unresolvedOriginals:pendingMedia,
-   recent:m.history.filter(h=>h.event===paused.sourceId&&h.version===paused.sourceVersion&&pausedIntakeActions.has(h.action)).slice(-18)};
+   recent:m.history.filter(h=>h.event===src.data!.sourceId&&h.version===src.version&&pausedIntakeActions.has(h.action)).slice(-18)};
   if(complete)f.operations=[];
   f.waits=[];
-  f.authorizationStamp=hash(JSON.stringify([paused.consentDigest,paused.pausedAt,paused.sourceId,paused.sourceVersion,grantSig,src.data.allowDocumentProcessing,src.data.allowImageProcessing,f.events]));
+  f.authorizationStamp=hash(JSON.stringify([paused?.consentDigest??"HEADER_CONTENT_ONLY",paused?.pausedAt??null,src.data.sourceId,src.version,grantSig,src.data.allowDocumentProcessing,src.data.allowImageProcessing,f.events,...(src.data.headerContentOnly?["HEADER_CONTENT_ONLY"]:[])]));
   return f;
  }
  const rows=!tableIncomplete&&(!triage||triage==="DEMAND")&&s.demand?await tx.enquiryItem.findMany({where:{organizationId:tenant,enquiryId:enq,retiredAt:null,sourceKey:{startsWith:"responses:"+src.data.sourceId+":"}},select:{id:true,lineNo:true,description:true,unit:true,extractedJson:true,matchedStockJson:true},orderBy:{lineNo:"asc"},take:81}):[];
- const stockRows=rows.slice(0,80).map(r=>{const v=parseJson<{sourceVersion?:string;coverage?:{status?:string;fromStock?:number;toSource?:number;checkedAt?:string}}>(r.matchedStockJson,{});return {lineId:r.id,lineNo:r.lineNo,...(v.sourceVersion===src.version&&v.coverage?{status:v.coverage.status,fromStock:v.coverage.fromStock,toSource:v.coverage.toSource,checkedAt:v.coverage.checkedAt}:{status:"UNCHECKED"})}});
+ const stockRows=rows.slice(0,80).map(r=>{const v=parseJson<{sourceVersion?:string;coverage?:{status?:string;fromStock?:number|null;toSource?:number|null;checkedAt?:string;basis?:string;requiredSourcingQty?:number}}>(r.matchedStockJson,{});return {lineId:r.id,lineNo:r.lineNo,...(v.sourceVersion===src.version&&v.coverage?{status:v.coverage.status,fromStock:v.coverage.fromStock,toSource:v.coverage.toSource,checkedAt:v.coverage.checkedAt,basis:v.coverage.basis,...(v.coverage.basis==="SOURCING_FIRST_POLICY"?{requiredSourcingQty:v.coverage.requiredSourcingQty}:{})}:{status:"UNCHECKED"})}});
  if(src.data.repairResearchOnly){
   const exact=triage==="DEMAND"&&s.read&&s.demand&&s.remainingInputs===0&&!pendingMedia.length&&rows.length>0&&rows.length<=40&&rows.length===stockRows.length;
   const unchecked=stockRows.filter(r=>r.status==="UNCHECKED").map(r=>r.lineId);
@@ -140,13 +146,25 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
  }
  const sources=pairPending||src.data.readOnlyHeldReplay||tableIncomplete||triage&&triage!=="DEMAND"?[]:await tx.sourcingMessage.findMany({where:{organizationId:tenant,enquiryId:enq,kind:{in:["PROCUREMENT_AGENT_REPLY","PROCUREMENT_AGENT_BUYER"]},status:"RECEIVED"},select:{id:true,kind:true},orderBy:[{receivedAt:"desc"},{id:"asc"}],take:33});
  if(sources.length>32)throw Error("CASE_EVENT_CAPACITY_REACHED"); // don't silently discard unvisited evidence
- const buyerReads:{id:string;quote:string;version:string;exact:boolean}[]=[];const revisions:NewRevisionRead[]=[]; for(const x of sources){
+ const buyerReads:{id:string;quote:string;version:string;exact:boolean}[]=[];const revisions:NewRevisionRead[]=[];const supplierProgress:unknown[]=[]; for(const x of sources){
   const ej={...j,eventId:x.id};
   if(x.kind==="PROCUREMENT_AGENT_REPLY"){
+   // A safely matched unreadable/incomplete reply can be followed up even
+   // when offer materialization is correctly withheld. The model selects
+   // this exact nonbinding, server-composed clarification, not another offer.
+   const clarification=await(await import("./nativeSupplierClarification")).nativeSupplierClarificationCandidate(tx,tenant,enq,x.id);
+   if(clarification){supplierProgress.push(clarification);add(x.id,clarification.sourceVersion,"supplier",[(await import("./nativeSupplierClarification")).nativeClarificationTool]);}
    const nativeCount=Number((await tx.appSetting.findFirst({where:{organizationId:tenant,key:"procurement.reply.budget:"+x.id},select:{value:true}}))?.value??0);if(!Number.isInteger(nativeCount)||nativeCount>=12)continue;
    const p=await caseSupplierScope(tx,tenant,ej);if(!p)continue;
    const st=await tx.appSetting.findFirst({where:{organizationId:tenant,key:"procurement.reply.result:"+x.id}});
    const receipt=parseJson<{sourceVersion?:string;phase?:string;recordIds?:string[];plan?:unknown;boundQuote?:string;negotiationId?:string}>(st?.value??null,{});
+   const accepted=p.d.ordinary?await tx.sourcingOfferVersion.findMany({where:{organizationId:tenant,enquiryId:enq,threadId:p.thread.id,sourceReplyId:p.d.replyId},select:{id:true,enquiryItemId:true,evidenceJson:true,offeredDescription:true,unitPrice:true,currency:true}}):[];
+   const progress=p.d.ordinary?ordinaryOfferWorklist(p.ordinaryRows,p.lines,accepted,p.d.sourceVersion):null;
+   if(p.d.ordinary){
+    if(!progress){supplierProgress.push({eventId:x.id,code:"ORDINARY_REPLY_SOURCE_SCOPE_HELD"});continue;}
+    supplierProgress.push({eventId:x.id,recordedSourceLines:progress.recordedSourceLines,pending:progress.pending});
+    if(receipt.recordIds?.length&&progress.pending.length)continue; // never reuse a legacy incomplete event receipt
+   }
    const recorded=receipt.sourceVersion===p.d.sourceVersion&&!!receipt.recordIds?.length, read=m.history.some(r=>r.event===x.id&&r.version===p.d.sourceVersion&&r.action==="read_supplier_reply"&&r.ok);
    const fence=await loadFence(tx,tenant,x.id);
    if(receipt.phase==="FINISHED"||receipt.boundQuote||receipt.sourceVersion&&receipt.sourceVersion!==p.d.sourceVersion||fence&&["IN_FLIGHT","HELD","CORRECTION_HELD"].includes(fence.phase))continue;
@@ -165,8 +183,11 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
    add(x.id,p.s.hash,"buyer",[get,...(read&&!accepted?[po,explicit,counter]:[]),...(accepted?[prepare]:[])]);
   }
  }
- f.facts={...f.facts,recent:m.history.filter(r=>f.events.some(e=>e.id===r.event&&e.version===r.version)).slice(-18)};
- f.waits=await caseWaitProofs(tx,tenant,enq,src.version,s.probe);
+ f.facts={...f.facts,...(supplierProgress.length?{supplierOfferProgress:supplierProgress}:{}),recent:m.history.filter(r=>f.events.some(e=>e.id===r.event&&e.version===r.version)).slice(-18)};
+ const reminders=ready&&available&&triage==="DEMAND"&&!pairPending&&!src.data.readOnlyHeldReplay&&src.data.allowNonbindingRfq&&f.events.some(e=>e.id===src.data!.sourceId&&e.lane==="request")?await(await import("./nativeSupplierReminder")).nativeReminderCandidates(tx,tenant,enq,src.data.sourceId,src.version):[];
+ const dueReminders=reminders.filter(r=>Date.parse(r.dueAt)<=Date.now());
+ if(dueReminders.length){f.operations.push({eventId:src.data.sourceId,effect:"outbound",spec:{type:"function",name:"send_supplier_followup",description:"Send the single authorized nonbinding reminder for an exact initially sent RFQ whose supplier has not replied and whose owner-confirmed reminder delay is due. Choose one request ID only. The server revalidates current source, thread, recipient, consent, quota and duplicate suppression; never send an order or contact a new supplier.",strict:true,parameters:{type:"object",properties:{requestId:{type:"string",enum:dueReminders.map(r=>r.requestId)}},required:["requestId"],additionalProperties:false}}});f.facts.dueSupplierReminders=dueReminders.map(r=>({requestId:r.requestId,dueAt:r.dueAt}));}
+ f.waits=await caseWaitProofs(tx,tenant,enq,src.version,s.probe,reminders);
  // RFQs were frozen and queued for this case but no initial RFQ has been accepted by
  // transport (dispatch pending, or every send failed safe, e.g. outbound disabled).
  // Nothing the planner can do progresses the case until delivery is resolved by the
@@ -177,7 +198,7 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
   if(rfqs.length&&!rfqs.some(x=>["SENT","SIMULATED"].includes(x.status))&&!(await tx.sourcingMessage.count({where:{organizationId:tenant,enquiryId:enq,kind:{in:["PROCUREMENT_AGENT_REPLY","PROCUREMENT_AGENT_BUYER"]},status:"RECEIVED"}})))f.facts={...f.facts,rfqDispatchPending:true};
  }
 
- f.authorizationStamp=hash(JSON.stringify([originalGrant&&hash(originalGrant),src.data.allowCommercialData,src.data.allowImageProcessing,src.data.allowDocumentProcessing,src.data.allowNonbindingRfq,src.data.allowPublicResearch,f.events]));
+ f.authorizationStamp=hash(JSON.stringify([originalGrant&&hash(originalGrant),src.data.allowCommercialData,src.data.commercialScopeDigest,src.data.allowImageProcessing,src.data.allowDocumentProcessing,src.data.allowNonbindingRfq,src.data.allowPublicResearch,f.events,...(reminders.length?[reminders,dueReminders.map(r=>r.requestId)]:[])]));
  // Consent and retained sources are unchanged when a recovery turn temporarily narrows only the action menu.
  await restrictToRevisedRead(tx,scope,j,m,f,revisions);
  await protectBoundQuote(tx,scope,j,m,f,buyerReads);if(!await parkForVerifiedCounterRevision(tx,tenant,enq,src.version,f,m.history.at(-1)))parkForPendingOwnerDecision(f,await tx.approval.count({where:{organizationId:tenant,enquiryId:enq,type:"SUPPLIER_PO",status:"PENDING",invalidatedAt:null,contentHash:{not:null},boundRecipient:{not:null}}}));return f;
@@ -185,9 +206,21 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
 export async function executeNativeCaseAction(j:CaseJob,p:Pick,cfg:AgentWireConfig,reply:Reply,readProven:boolean,authorize?:(tx:Tx)=>Promise<void>,pausedReading=false):Promise<Receipt>{
  if(pausedReading&&(p.event.lane!=="request"||!pausedIntakeActions.has(p.operation.spec.name)))throw Error("PAUSED_INTAKE_ACTION_NOT_ALLOWED");
  if(reply.issue||reply.calls.length!==1||reply.calls[0].call_id!==p.call.call_id||reply.calls[0].name!==p.call.name)throw Error("CASE_DECISION_MISMATCH");
- if(p.event.lane==="request"&&["inspect_original_attachment","record_case_disposition","schedule_warehouse_recheck","inspect_supplier_shortlist","choose_supplier_shortlist","prepare_and_queue_preliminary_options"].includes(p.operation.spec.name)){
+ if(p.event.lane==="supplier"&&p.operation.spec.name==="ask_supplier_clarification"){
+  if(Object.keys(p.args).length)throw Error("CLARIFICATION_ARGUMENTS_INVALID");
+  const org=await requireTenantId(),service=await import("./nativeSupplierClarification");
+  const id=await db.$transaction(async tx=>{await lockCommercialEnquiry(tx,j.enquiryId);return service.queueNativeSupplierClarification(tx,org,j,p.event.id,p.event.version);},{isolationLevel:"Serializable",timeout:45000});
+  const sent=id?await service.dispatchNativeSupplierClarification(j.enquiryId,id):false,code=sent?"NONBINDING_SUPPLIER_CLARIFICATION_RECORDED":id?"CLARIFICATION_DELIVERY_NOT_CONFIRMED":"DURABLE_OUTREACH_CLARIFICATION_NOT_AUTHORIZED";
+  return {ref:p.intent,outcome:{ok:sent,code,output:JSON.stringify({ok:sent,code,recordIds:id?[id]:[]}),refs:id?[id]:[]}};
+ }
+ if(p.event.lane==="request"&&["inspect_original_attachment","record_case_disposition","schedule_warehouse_recheck","inspect_supplier_shortlist","choose_supplier_shortlist","prepare_and_queue_preliminary_options","send_supplier_followup"].includes(p.operation.spec.name)){
   const org=await requireTenantId();
   const checked=async(tx:Tx)=>{await lockCommercialEnquiry(tx,j.enquiryId);const lease=await tx.backgroundJob.count({where:{organizationId:org,id:j.jobId,lockedBy:j.workerId,attempts:j.attempt,status:"PROCESSING",leaseExpiresAt:{gt:new Date()}}});if(lease!==1)throw Error("CASE_JOB_LEASE_LOST");if(authorize)await authorize(tx);const original=await caseRequestSource(tx,org,j);if(!original.data||original.data.sourceId!==p.event.id||original.version!==p.event.version)throw Error("CASE_SOURCE_CHANGED");return original.data;};
+  if(p.operation.spec.name==="send_supplier_followup"){
+   const reminders=await import("./nativeSupplierReminder"),id=await db.$transaction(async tx=>reminders.queueNativeSupplierReminder(tx,org,j,await checked(tx),p.args.requestId),{timeout:45000});
+   if(!id){const x={ok:false,code:"DURABLE_OUTREACH_REMINDER_SCOPE_CHANGED"};return {ref:p.intent,outcome:{...x,output:JSON.stringify(x),refs:[]}};}
+   const x=await reminders.dispatchNativeSupplierReminder(j.enquiryId,id);return {ref:p.intent,outcome:{...x,output:JSON.stringify({...x,recordIds:[id]}),refs:[id]}};
+  }
   if(p.operation.spec.name==="prepare_and_queue_preliminary_options"){
    const x=await db.$transaction(async tx=>{const src=await checked(tx);return (await import("./nativePreliminaryOptions")).queuePreliminaryOptions(tx,org,j,src.sourceVersion,p.args)},{timeout:45000});
    const dispatch=x.ok?await(await import("../unattended/planning")).dispatchPendingForEnquiry(j.enquiryId,{exactPreliminaryMessageIds:x.recordIds}):null;
@@ -207,7 +240,12 @@ export async function executeNativeCaseAction(j:CaseJob,p:Pick,cfg:AgentWireConf
   if(p.operation.spec.name==="inspect_original_attachment"){
    const src=await db.$transaction(checked);const x=await inspectCaseOriginal(org,j.enquiryId,src,p.args);return {ref:p.intent,outcome:{ok:x.ok,code:x.code,output:x.output,refs:x.recordIds}};
   }
-  try{const d=await db.$transaction(async tx=>recordCaseDisposition(tx,org,j,await checked(tx),p.args));return {ref:p.intent,outcome:{...d,output:JSON.stringify(d),refs:[]}}}
+  try{const d=await db.$transaction(async tx=>recordCaseDisposition(tx,org,j,await checked(tx),p.args));
+   // Classification is durable independently of positive sender proof. Only
+   // this exact genuine Demand may attempt bounded current commercial reading;
+   // known customers, paused reading and unverified originals incur no raw fetch.
+   if(d.ok&&d.code==="TRIAGE_DEMAND"&&!pausedReading)await(await import("./nativeBuyerRecipient")).captureNativeBuyerRecipient(j,p.event.id,p.event.version).catch(()=>false);
+   return {ref:p.intent,outcome:{...d,output:JSON.stringify(d),refs:[]}}}
   catch(e){const err=e instanceof Error?e.message:"";if(!/^TRIAGE_(ORIGINAL_INSPECTION_REQUIRED|EVIDENCE_NOT_CURRENT|DISPOSITION_ALREADY_RECORDED)$/.test(err))throw e;return {ref:p.intent,outcome:{ok:false,code:err,output:JSON.stringify({ok:false,code:err}),refs:[]}}}
  }
  let output:unknown,used=false;

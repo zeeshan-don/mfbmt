@@ -1,3 +1,4 @@
+import { procurementWorkListScope } from "@/lib/enquiries/procurementListScope";
 import { db } from "@/lib/db";
 import { can, requirePermission } from "@/lib/auth";
 import { timeAgo } from "@/lib/format";
@@ -12,7 +13,7 @@ export default async function QuoteTrackingPage() {
   const user = await requirePermission("enquiries.view");
   const organizationId = user.organizationId;
   const [enquiries, offers] = await Promise.all([
-    db.enquiry.findMany({ where: { organizationId, archivedAt: null }, orderBy: { createdAt: "desc" }, take: 40 }),
+    db.enquiry.findMany({ where: { organizationId, archivedAt: null, ...procurementWorkListScope }, orderBy: { createdAt: "desc" }, take: 40 }),
     db.buyerOffer.findMany({
       where: { organizationId, enquiry: { organizationId } },
       orderBy: { createdAt: "desc" },

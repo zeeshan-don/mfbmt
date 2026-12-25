@@ -1,5 +1,6 @@
 import {createHash,createPublicKey,verify} from "node:crypto";
 import {z} from "zod";
+import {ordinaryQuantityValue} from "./ordinaryQuantity";
 // Offline verification with provisioned *public* keys using standard compact JWS
 // (RFC 7515 + RFC 8037). This integration has no signing key or network access.
 // A mailbox sender, web result, catalogue row, or model output cannot enroll an issuer.
@@ -17,8 +18,15 @@ export type QuoteClaim=z.infer<typeof sellerQuote>;
 // standard freight charge. The company-signed V1 verifier below deliberately
 // remains on sellerQuote and never accepts this additional ordinary-mail schema.
 const ordinaryExwFee=z.object({amount:z.string().regex(/^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/),currency:z.enum(["AED","USD","EUR","GBP","SAR","QAR","OMR","KWD","BHD"]),basis:word,statement:word,shipmentDeclaration:word,scope:word,payee:z.literal("supplier")}).strict();
-export const ordinaryExwQuote=sellerQuote.extend({version:z.literal(2),freight:z.literal("SEPARATE_PER_SHIPMENT"),tax:z.literal("EXPLICITLY_ZERO"),completeDeliveredBasis:z.literal(false),freightTerms:ordinaryExwFee}).strict();
-export const ordinarySellerQuote=z.union([sellerQuote,ordinaryExwQuote]);
+// Keep the separately signed V1 contract immutable. Only ordinary verified
+// MIME can carry authored dimensional quantities with up to 4 decimal places.
+const ordinaryAmount=z.number().finite().positive().max(999_999_999);
+const ordinaryLine=quoteLine.extend({quantity:ordinaryAmount,available:ordinaryAmount,moq:ordinaryAmount,pack:ordinaryAmount}).superRefine((line,ctx)=>{
+ for(const field of ["quantity","available","moq","pack"] as const)if(!ordinaryQuantityValue(line[field],line.unit))ctx.addIssue({code:z.ZodIssueCode.custom,path:[field],message:"An exact supported dimensional quantity is required"});
+});
+const ordinaryDeliveredQuote=sellerQuote.extend({lines:z.array(ordinaryLine).min(1).max(50)}).strict();
+export const ordinaryExwQuote=ordinaryDeliveredQuote.extend({version:z.literal(2),freight:z.literal("SEPARATE_PER_SHIPMENT"),tax:z.literal("EXPLICITLY_ZERO"),completeDeliveredBasis:z.literal(false),freightTerms:ordinaryExwFee}).strict();
+export const ordinarySellerQuote=z.union([ordinaryDeliveredQuote,ordinaryExwQuote]);
 export type OrdinaryQuoteClaim=z.infer<typeof ordinarySellerQuote>;
 const pin=z.object({organizationId:id,purpose:z.enum(["BUYER_CATALOGUE","SUPPLIER_QUOTE"]),issuer:id,subject:id,kid:z.string().regex(/^[a-z0-9_-]{2,64}$/i),publicKey:z.object({kty:z.literal("OKP"),crv:z.literal("Ed25519"),x:z.string().regex(/^[A-Za-z0-9_-]{43}$/)}).strict(),validFrom:z.string().datetime(),validUntil:z.string().datetime()}).strict();
 const header=z.object({alg:z.literal("EdDSA"),typ:z.enum(["argus-buyer-catalogue+jwt","argus-supplier-quote+jwt"]),kid:z.string().regex(/^[a-z0-9_-]{2,64}$/i)}).strict();

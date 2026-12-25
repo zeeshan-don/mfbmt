@@ -5,6 +5,7 @@ import {dkimVerify} from "mailauth";
 import {z} from "zod";
 import {readOfficeOptionTable} from "../unattended/sourceOptionsOfficeTable";
 import {ordinarySellerQuote,bodySha,type OrdinaryQuoteClaim} from "./firmEvidenceWire";
+import {parseOrdinaryQuantity} from "./ordinaryQuantity";
 import {readQuoteWideExw,readSingleShipmentDeclaration} from "../unattended/standardFreight";
 import {parseJson} from "../json";
 const sha=(v:Buffer)=>createHash("sha256").update(v).digest("hex");
@@ -89,6 +90,18 @@ export async function verifyBuyerDomainMail(bytes:Buffer,c:Envelope&{observedInR
  if(rich&&!equivalentBuyerAlternative(bytes,m,c.rawPlainBody!,c.bodyHtml!))return null;
  return sha(bytes);
 }
+/** A new buyer request is not an acceptance, a supplier quote, or authorization
+ * to contact an arbitrary reply-to. Bind the exact direct authored signed MIME
+ * and every retained original. Rich alternatives are restricted to the same
+ * inert, attachment-free plain+HTML interpretation used for buyer replies. */
+export async function verifyBuyerRequestDomainMail(bytes:Buffer,c:Envelope&{observedInReplyTo?:string|null;rawPlainBody?:string|null;bodyHtml?:string|null;attachments:Array<{filename:string;buffer:Buffer;mimeType?:string}>},fixtureResolver?:NonNullable<Parameters<typeof dkimVerify>[1]>["resolver"]){
+ if(c.observedInReplyTo||/^\s*(?:re|fw|fwd)\s*:/i.test(c.subject)||c.attachments.length>1)return null;
+ const rich=!!c.bodyHtml;if(rich&&(!c.rawPlainBody||c.attachments.length))return null;
+ const m=await alignedEnvelope(bytes,c,fixtureResolver,rich);if(!m||m.inReplyTo||m.references||m.headerLines.some(h=>/^(?:resent-|in-reply-to$|references$)/i.test(h.key)))return null;
+ if(rich&&!equivalentBuyerAlternative(bytes,m,c.rawPlainBody!,c.bodyHtml!))return null;
+ if(m.attachments.length){const f=m.attachments[0],src=c.attachments[0];if(!src||typeof f.filename!=="string"||f.filename!==src.filename||!f.content.length||f.content.length>131072||!f.content.equals(src.buffer)||(src.mimeType&&src.mimeType.toLowerCase()!==f.contentType.toLowerCase()))return null;}
+ return sha(bytes);
+}
 /** A PO acknowledgement additionally requires the signed RFC parent itself.
  * A provider-native message ID is never treated as an Internet Message-ID. */
 export async function verifySupplierAcknowledgementDomainMail(bytes:Buffer,c:Envelope&{parent:string}){
@@ -119,17 +132,21 @@ const pipeCells=(s:string)=>{const t=s.trim();return t.split("|").length-(t.ends
 const quotedHistory=/^(?:>|on\s.+\swrote:\s*$|-{2,}\s*(?:original|forwarded)\s+message\s*-{2,}$)/i;
 const labelLine=/^(quotation|quote no|revision|deliver to|payment terms|valid until|freight|duty|tax|lead time basis|price basis|shipment|freight scope|freight payable to)\s*:/i;
 export type OrdinaryTableRow={text:string;start:number};
-export function ordinaryTableRows(body:string):{labels:string[];rows:OrdinaryTableRow[]}|null{
- const physical=norm(body).split("\n"),labels:string[]=[],rows:OrdinaryTableRow[]=[];let open:{parts:string[];start:number}|null=null,table=false;
+export function ordinaryTableRows(body:string):{labels:string[];rows:OrdinaryTableRow[];delimiter:"|"|"\t"}|null{
+ const physical=norm(body).split("\n"),labels:string[]=[],rows:OrdinaryTableRow[]=[];let open:{parts:string[];start:number}|null=null,table=false,delimiter:"|"|"\t"="|";
  const joined=(o:{parts:string[]})=>o.parts.map(s=>s.trim()).join(" ");
  for(let i=0;i<physical.length;i++){
   const line=physical[i].trim();if(!line)continue;
   if(quotedHistory.test(line))return null;
   const pipes=line.includes("|");
   if(!table){
-   if(pipes||line.includes("\t")){table=true;if(pipes&&pipeCells(line)<ORDINARY_COLUMNS)open={parts:[line],start:i+1};else rows.push({text:line,start:i+1});continue;}
+   if(pipes||line.includes("\t")){table=true;delimiter=pipes?"|":"\t";if(delimiter==="\t"&&line.split("\t").length!==ORDINARY_COLUMNS)return null;if(delimiter==="|"&&pipeCells(line)<ORDINARY_COLUMNS)open={parts:[line],start:i+1};else rows.push({text:line,start:i+1});continue;}
    labels.push(line);continue;
   }
+  // An exact tab-delimited header establishes tab-separated columns for the
+  // entire table; technical descriptions may themselves contain literal pipes.
+  // Do not infer tab-wraps or switch delimiters within a packet.
+  if(delimiter==="\t"){if(line.split("\t").length!==ORDINARY_COLUMNS)return null;rows.push({text:line,start:i+1});continue;}
   if(open){
    // A continuation never begins a new numbered row and never carries a label.
    if(/^\d{1,9}\s*\|/.test(line)||labelLine.test(line))return null;
@@ -148,7 +165,7 @@ export function ordinaryTableRows(body:string):{labels:string[];rows:OrdinaryTab
   rows.push({text:line,start:i+1});
  }
  if(open)return null;
- return {labels,rows};
+ return {labels,rows,delimiter};
 }
 // Physical 1-based start line of each data row (header excluded), matching rejoined logical rows.
 export function ordinaryDataRowStarts(body:string):number[]{const t=ordinaryTableRows(body);return t?t.rows.slice(1).map(r=>r.start):[];}
@@ -156,7 +173,7 @@ export function parseOrdinaryQuote(c:TermsContext,pdf:string[][]|undefined,rawDi
  const values=new Map<string,string>(),table:string[][]=[];
  let lines:string[];
  if(pdf){lines=norm(c.body).split("\n").map(s=>s.trim()).filter(Boolean);}
- else{const t=ordinaryTableRows(c.body);if(!t)return null;lines=t.labels;for(const r of t.rows)table.push(r.text.split(r.text.includes("|")?"|":"\t").map(s=>s.trim()));}
+ else{const t=ordinaryTableRows(c.body);if(!t)return null;lines=t.labels;for(const r of t.rows)table.push(r.text.split(t.delimiter).map(s=>s.trim()));}
  for(const line of lines){if(pdf&&/[|\t]/.test(line))return null;
  const m=/^(quotation|quote no|revision|deliver to|payment terms|valid until|freight|duty|tax|lead time basis|price basis|shipment|freight scope|freight payable to)\s*:\s*(.{1,140})$/i.exec(line);
   if(!m)return null;const k=m[1].toLowerCase().replace("quote no","quotation");if(values.has(k))return null;values.set(k,m[2]);}
@@ -170,7 +187,7 @@ export function parseOrdinaryQuote(c:TermsContext,pdf:string[][]|undefined,rawDi
  const until=values.get("valid until")??"";if(!/^\d{4}-\d{2}-\d{2}$/.test(until))return null;
  const expiry=Date.parse(until+"T00:00:00Z");if(!Number.isFinite(expiry)||new Date(expiry).toISOString().slice(0,10)!==until||expiry<=Math.max(Date.now(),c.at.valueOf())||expiry-c.at.valueOf()>366*86400000)return null;
  const iat=Math.floor(c.at.valueOf()/1000),n=(s:string)=>/^\d{1,9}$/.test(s)?Number(s):NaN;
- const rows=m.slice(1).map(r=>{const x=(s:string)=>r[cols.indexOf(s)]??"";return r.length!==cols.length?null:{lineNo:n(x("line")),wording:x("description"),sellerSku:x("sku"),canonicalDescription:x("specification"),unit:x("unit"),quantity:n(x("qty")),available:n(x("available qty")),moq:n(x("moq")),pack:n(x("pack size")),unitPrice:x("unit price"),currency:x("currency"),leadDays:n(x("lead time (days)")),deviations:/^(none|no deviations)$/i.test(x("deviations"))?"NONE":null};});
+ const rows=m.slice(1).map(r=>{const x=(s:string)=>r[cols.indexOf(s)]??"",qty=(field:string)=>parseOrdinaryQuantity(x(field),x("unit"));return r.length!==cols.length?null:{lineNo:n(x("line")),wording:x("description"),sellerSku:x("sku"),canonicalDescription:x("specification"),unit:x("unit"),quantity:qty("qty"),available:qty("available qty"),moq:qty("moq"),pack:qty("pack size"),unitPrice:x("unit price"),currency:x("currency"),leadDays:n(x("lead time (days)")),deviations:/^(none|no deviations)$/i.test(x("deviations"))?"NONE":null};});
  if(rows.some(x=>!x)||new Set(rows.map(x=>x?.lineNo)).size!==rows.length)return null;
  const result=ordinarySellerQuote.safeParse({iss:"provider-domain-mail",sub:c.sender,aud:"argus-procurement:"+c.org,jti:rawDigest,iat,nbf:iat,exp:expiry/1000,version:exw?2:1,sellerAddress:c.sender,rfqRef:c.rfqRef,threadRef:c.threadRef,quoteNumber:values.get("quotation"),revision:n(values.get("revision")??""),leadBasis:"CALENDAR_DAYS_FROM_RECEIPT_OF_PO",bodySha256:bodySha(c.body),destination:values.get("deliver to"),paymentTerms:values.get("payment terms"),freight:exw?"SEPARATE_PER_SHIPMENT":"INCLUDED_IN_UNIT_PRICE",duty:"INCLUDED_IN_UNIT_PRICE",tax:"EXPLICITLY_ZERO",completeDeliveredBasis:!exw,...(exw?{freightTerms:exw}:{}),lines:rows});return result.success?result.data:null;
 }

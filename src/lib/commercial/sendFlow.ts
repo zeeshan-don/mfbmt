@@ -433,7 +433,7 @@ export async function sendQuotationById(quotationId: string, policyVersion: numb
   const offerIds = procurementOfferIds(quotation.items);
   if (offerIds.some(Boolean)) {
     const sourceBlock = await commercialProposalBlock(db, { organizationId: quotation.organizationId, enquiryId: quotation.enquiryId,
-      ownerWorkflow: await commercialWorkflowMode(quotation.organizationId) === "OWNER_APPROVAL", offerIds });
+      ownerWorkflow: await commercialWorkflowMode(quotation.organizationId) === "OWNER_APPROVAL", offerIds,quoteId:quotation.id });
     if (sourceBlock) return { ok: false, status: "BLOCKED", reason: sourceBlock };
   }
   const org = await db.organization.findUnique({ where: { id: quotation.organizationId }, select: { email: true, name: true } });
@@ -531,7 +531,7 @@ export async function sendPurchaseOrderById(poId: string, policyVersion: number 
   const offerIds = po.lines.map(line => line.supplierOfferId);
   if (offerIds.some(Boolean)) {
     const sourceBlock = await commercialProposalBlock(db, { organizationId: po.organizationId, enquiryId: scopedEnquiryId,
-      ownerWorkflow: await commercialWorkflowMode(po.organizationId) === "OWNER_APPROVAL", offerIds });
+      ownerWorkflow: await commercialWorkflowMode(po.organizationId) === "OWNER_APPROVAL", offerIds,quoteId:po.salesOrder.quotationId });
     if (sourceBlock) return { ok: false, status: "BLOCKED", reason: sourceBlock };
   }
   const org = await db.organization.findUnique({ where: { id: po.organizationId }, select: { email: true, name: true } });

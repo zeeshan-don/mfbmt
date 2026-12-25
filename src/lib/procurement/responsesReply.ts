@@ -1,3 +1,6 @@
+import {readEffectiveNativePolicyJson} from "./nativeCommercialConsent";
+import {ordinaryOfferWorklist} from "./supplierOfferProgress";
+import {ordinaryQuantityMatches} from "./ordinaryQuantity";
 import {nativeTurn,hasRegisteredCaseStep,enterNativeCaseStep,type CaseStep} from "./caseStep";
 import {explainRow,schemaFeedback,type Issue} from "./offerRejection";
 import {loadFence,storeFence,unknownReplyMessage,correctionHeldMessage,correctionInterruptedMessage,type ReplyFence} from "./replyTurnFence";
@@ -11,7 +14,7 @@ import {parseInboundBody} from "../email/inboundBody";
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
 import {enqueueJob} from "../workflow/jobs";
 import {draftPartnerQuote,partnerQuoteBlock} from "./partnerQuote";
-import {verifiedPartnerOffer} from "./signedOfferAuthority";
+import {ordinaryCaseSupplierContact,verifiedPartnerOffer} from "./signedOfferAuthority";
 import {splitFirmEnvelope,ordinarySellerQuote,type OrdinaryQuoteClaim} from "./firmEvidenceWire";
 import {aiBudgetStatus} from "../limits";
 import {verifiedOfferDocument,isCover,type DocumentRef,type VerifiedOfferDocument} from "./responsesOfferDocument";
@@ -38,8 +41,8 @@ const calculate=tool("calculate_commercial_plan","Compute the existing allocator
 const prepare=tool("prepare_customer_quotation","Prepare an exact verified supplier-funded customer quote for owner approval. This does not send it or authorize a purchase.",{planId:{type:"string"},inputHash:{type:"string"}});
 const draftArgs=z.object({planId:z.string().min(1).max(180),inputHash:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
 type Receipt={plan?:{id:string;hash:string};pendingQuote?:string;boundQuote?:string;approvalId?:string;sourceVersion:string;phase:"OFFERS_RECORDED"|"FINISHED";recordIds:string[];unansweredLineIds:string[];negotiationId?:string};
-const calcArgs=z.object({offerIds:z.array(z.string().min(1).max(180)).min(1).max(20)}).strict();
-const nArgs=z.object({offerIds:z.array(z.string().max(180)).min(1).max(20),request:z.literal("BEST_PRICE_AND_LEAD_TIME")}).strict();
+const calcArgs=z.object({offerIds:z.array(z.string().min(1).max(180)).min(1).max(50)}).strict();
+const nArgs=z.object({offerIds:z.array(z.string().max(180)).min(1).max(50),request:z.literal("BEST_PRICE_AND_LEAD_TIME")}).strict();
 const shape=z.object({sourceVersion:z.string().regex(/^[a-f0-9]{64}$/),rows:z.array(z.object({lineId:z.string().max(200),description:z.string().min(2).max(600),quantityText:z.string().min(1).max(30),unitText:z.string().min(1).max(20),priceText:z.string().min(1).max(24),currency:z.string().regex(/^[A-Z]{3}$/),sourceLine:z.number().int().positive().max(10000)}).strict()).min(1).max(20)}).strict();
 const offerEnvelope=shape.extend({rows:z.array(z.unknown()).min(1).max(20)});
 export async function captureResponsesReply(t:Scope,i:Native,method:string){
@@ -55,9 +58,11 @@ export async function captureResponsesReply(t:Scope,i:Native,method:string){
  const packet=splitFirmEnvelope(current.text);if(!packet)return failure("The optional commercial attachment envelope could not be separated safely.");
  const source=packet.body;let proof=packet.proof,ordinary=false;
  if(!proof&&i.loadOriginalMime&&!i.attachmentFetchIncomplete&&i.internetMessageId&&i.subject){
-  const flag=parseJson<unknown>((await db.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}))?.value??null,null);
-  const {ordinaryContact,verifyOrdinaryMail}=await import("./ordinaryMail");const seller=t.supplierEmail.trim().toLowerCase(),pin=ordinaryContact(flag,t.supplierId,seller,at),r=parseJson<{providerSimulated?:boolean}>(request.decisionJson,{});
-  if(pin&&(!(i.attachments?.length)||i.attachments.length===1&&i.attachments[0].buffer.length<=131072&&i.attachments[0].filename.toLowerCase().endsWith(".pdf")&&(flag as {allowProcurementDocuments?:boolean})?.allowProcurementDocuments===true)&&(r.providerSimulated===false||process.env.NODE_ENV==="test"&&process.env.ARGUS_TRANSPORT==="recording")&&await db.supplier.findFirst({where:{id:t.supplierId,organizationId:org,email:{equals:seller,mode:"insensitive"},status:"ACTIVE",identityStatus:"VERIFIED",doNotContact:false,bouncedAt:null},select:{id:true}})){
+  const flag=parseJson<unknown>(await readEffectiveNativePolicyJson(db,org),null);
+  const {verifyOrdinaryMail}=await import("./ordinaryMail");const seller=t.supplierEmail.trim().toLowerCase(),r=parseJson<{providerSimulated?:boolean}>(request.decisionJson,{});
+  const commercial=await db.sourcingPolicy.findFirst({where:{organizationId:org},select:{pausedAt:true,commercialWorkflow:true}});
+  const pin=commercial?.commercialWorkflow==="OWNER_APPROVAL"&&!commercial.pausedAt?await ordinaryCaseSupplierContact(db,{org,enquiryId:t.enquiryId,supplierId:t.supplierId,seller,request,at}):null;
+  if(pin&&(!(i.attachments?.length)||i.attachments.length===1&&i.attachments[0].buffer.length<=131072&&i.attachments[0].filename.toLowerCase().endsWith(".pdf")&&(flag as {allowProcurementDocuments?:boolean})?.allowProcurementDocuments===true)&&(r.providerSimulated===false||process.env.NODE_ENV==="test"&&process.env.ARGUS_TRANSPORT==="recording")){
    const thread=await db.supplierThread.findFirst({where:{id:t.id,organizationId:org,supplierId:t.supplierId},select:{correlationToken:true}});const enquiry=await db.enquiry.findFirst({where:{organizationId:org,id:t.enquiryId,archivedAt:null},select:{publicRef:true}});
    if(thread&&enquiry){const bytes=await i.loadOriginalMime().catch(()=>null);const verified=bytes?await verifyOrdinaryMail(bytes,{org,sender:seller,recipient:i.mailboxAddress!.trim().toLowerCase(),subject:i.subject,internetId:i.internetMessageId,rfqRef:enquiry.publicRef,threadRef:thread.correlationToken,at,body:source,attachments:i.attachments??[],domain:pin.domain}):null;if(verified){proof=JSON.stringify(verified);ordinary=true;}}
   }
@@ -112,7 +117,7 @@ async function authorized(tx:Tx,org:string,j:Job){
  if(lease.count!==1)throw Error("REPLY_JOB_LEASE_LOST");
  const event=await tx.sourcingMessage.findFirst({where:{id:j.eventId,enquiryId:j.enquiryId,organizationId:org,kind:"PROCUREMENT_AGENT_REPLY",mailboxRole:"PROCUREMENT"}});
  const d=parseJson<Decision|null>(event?.decisionJson??null,null);
- const p=parseJson<{enabled?:boolean;processor?:string;allowProcurementText?:boolean;allowProcurementDocuments?:boolean;allowCommercialData?:boolean;procurementMailbox?:string}|null>((await tx.appSetting.findFirst({where:{key:"procurement.agent.v1"}}))?.value??null,null);
+ const p=parseJson<{enabled?:boolean;processor?:string;allowProcurementText?:boolean;allowProcurementDocuments?:boolean;allowCommercialData?:boolean;procurementMailbox?:string}|null>(await readEffectiveNativePolicyJson(tx,org),null);
  if((j.expectedVersion&&j.expectedVersion!==d?.sourceVersion)||!p?.enabled||p.processor!=="OPENAI_RESPONSES"||!p.allowProcurementText||!event?.receivedAt||!d?.complete||(d.doc&&p.allowProcurementDocuments!==true)||!event.threadId||event.threadId!==d.threadId||p.procurementMailbox?.toLowerCase()!==event.senderAddress?.toLowerCase()||d.sourceVersion!==version(d.replyId,event.threadId,d.nativeId,event.body,event.receivedAt,d.doc,d.proofDigest))return null;
  const box=await tx.mailboxConnection.findFirst({where:{id:d.connectionId,role:"PROCUREMENT",provider:d.provider,organizationId:org,status:"CONNECTED",address:{equals:p.procurementMailbox,mode:"insensitive"}},select:{id:true}});
  const thread=await tx.supplierThread.findFirst({where:{id:event.threadId,organizationId:org,enquiryId:j.enquiryId,supplierEmail:{equals:event.recipient,mode:"insensitive"}}});
@@ -121,7 +126,24 @@ async function authorized(tx:Tx,org:string,j:Job){
  if(!box||!thread||!supplier||policy?.commercialWorkflow!=="OWNER_APPROVAL"||policy.pausedAt)return null;
  const refs=await tx.supplierThreadLine.findMany({where:{organizationId:org,threadId:thread.id,state:{not:"REMOVED"}},orderBy:{lineNo:"asc"}});
  const current=await tx.enquiryItem.findMany({where:{organizationId:org,enquiryId:j.enquiryId,id:{in:refs.map(r=>r.enquiryItemId)},retiredAt:null}});
- const lines=refs.flatMap(r=>{const found=current.find(c=>c.id===r.enquiryItemId);return found?[{id:found.id,lineNo:r.lineNo,description:found.description,quantity:r.requestedQty,unit:r.unit,sourceKey:found.sourceKey}]:[]});
+ const originalRequest=d.ordinary?await tx.sourcingMessage.findFirst({where:{organizationId:org,enquiryId:j.enquiryId,threadId:thread.id,id:d.requestId,kind:{in:["RFQ_INITIAL","RFQ_AMENDMENT"]},status:"SENT",outboundMessageId:{not:null}},select:{decisionJson:true}}):null;
+ const frozen=parseJson<{rfqLineSnapshot?:{enquiryItemId:string;lineNo:number;description:string;quantity:number;unit:string;toSource:number;supplierIds:string[]}[];ordinaryBuyerBindings?:{lineId:string;sourceVersion:string}[]}>(originalRequest?.decisionJson??null,{});
+ const lines=[];
+ for(const r of refs){
+  const found=current.find(c=>c.id===r.enquiryItemId);if(!found)continue;
+  let description=found.description;
+  // A supplier may quote the deterministic full technical wording sent in the
+  // RFQ, not just the original core display. Re-prove that exact physical buyer
+  // workbook row and attributes before allowing an enriched wording; no fuzzy
+  // alias or model-proposed rewrite receives firm authority.
+  const snap=frozen.rfqLineSnapshot?.filter(x=>x.enquiryItemId===found.id),bindings=frozen.ordinaryBuyerBindings?.filter(b=>b.lineId===found.id),source=/^responses:([^:]+):d:/.exec(found.sourceKey??"");
+  if(d.ordinary&&snap?.length===1&&bindings?.length===1&&source&&snap[0].description!==description&&snap[0].lineNo===r.lineNo&&snap[0].toSource===r.requestedQty&&snap[0].supplierIds.includes(thread.supplierId)&&procurementUnit(snap[0].unit)===procurementUnit(r.unit)){
+   const unit=procurementUnit(snap[0].unit);
+   const proven=unit?await(await import("./ordinaryWorkbookSource")).ordinaryWorkbookBuyerLine(tx,org,j.enquiryId,source[1],bindings[0].sourceVersion,found.id,snap[0].quantity,unit):null;
+   if(proven?.rfqDescription===snap[0].description)description=proven.rfqDescription;
+  }
+  lines.push({id:found.id,lineNo:r.lineNo,description,quantity:r.requestedQty,unit:r.unit,sourceKey:found.sourceKey});
+ }
  let ordinaryRows:{sourceLine:number;lineNo:number;description:string;quantity:number;unit:string;price:string;currency:string}[]=[];
  if(d.ordinary&&d.proofDigest){const stored=(await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.partner.reply.v1:"+event.id}}))?.value;const q=stored&&hash(stored)===d.proofDigest?ordinarySellerQuote.safeParse(parseJson<{claim?:OrdinaryQuoteClaim}>(stored,{}).claim):null;
  if(q?.success){const physical=(await import("./ordinaryMail")).ordinaryDataRowStarts(event.body);ordinaryRows=q.data.lines.map((l,i)=>({sourceLine:d.doc?i+2:physical[i]??0,lineNo:l.lineNo,description:l.wording,quantity:l.quantity,unit:l.unit,price:l.unitPrice,currency:l.currency}));}}
@@ -163,6 +185,11 @@ export async function runResponsesReply(j:Job,step?:CaseStep){
    else if(fence?.phase==="READ_OK")return "INTERPRET_HELD";
    const saved=parseJson<Receipt|null>((await tx.appSetting.findFirst({where:{organizationId:org,key:receiptKey}}))?.value??null,null);
    if(saved?.sourceVersion===scope.d.sourceVersion){
+    if(scope.d.ordinary){
+     const accepted=await tx.sourcingOfferVersion.findMany({where:{organizationId:org,enquiryId:j.enquiryId,threadId:scope.thread.id,sourceReplyId:scope.d.replyId},select:{id:true,enquiryItemId:true,evidenceJson:true,offeredDescription:true,unitPrice:true,currency:true}});
+     const progress=ordinaryOfferWorklist(scope.ordinaryRows,scope.lines,accepted,scope.d.sourceVersion);
+     if(!progress||progress.pending.length)return "SCOPE";
+    }
     if(saved.pendingQuote){repairQuote=saved.pendingQuote;return "BIND_PENDING";}
     if(saved.phase==="FINISHED")return "RECORDED";planAvailable=!!saved.plan&&!saved.boundQuote;
     if(!returningSaved&&Array.isArray(saved.recordIds)&&saved.recordIds.length){
@@ -230,15 +257,16 @@ export async function runResponsesReply(j:Job,step?:CaseStep){
       // neighbour. Neither of two rows claiming the same RFQ line wins by position.
       const ids=p.data.rows.map(x=>x&&typeof x==="object"&&"lineId" in x&&typeof x.lineId==="string"?x.lineId:null);
       const sources=event.body.split(/\r?\n/),held:string[]=[];
+      const before=await tx.sourcingOfferVersion.count({where:{organizationId:org,enquiryId:j.enquiryId,threadId:thread.id,sourceReplyId:d.replyId}}),newRecords:string[]=[];
       for(const [index,rawRow] of p.data.rows.entries()){
        const parsed=shape.shape.rows.element.safeParse(rawRow);if(!parsed.success){issues.push(...schemaFeedback(parsed.error.issues.map(x=>({path:["rows",index,...x.path]}))));continue;}
        const r=parsed.data;if(ids.indexOf(r.lineId)!==ids.lastIndexOf(r.lineId)){issues.push({row:index+1,lineNo:lines.find(l=>l.id===r.lineId)?.lineNo??null,sourceLine:r.sourceLine,codes:["DUPLICATE_LINE_ID"]});continue;}
        const l=lines.find(l=>l.id===r.lineId),raw=sources[r.sourceLine-1],price=r.priceText,q=r.quantityText;
        // A proposed unit price requires an exact physical source row carrying the requested quantity, unit and currency.
        const unit=procurementUnit(r.unitText);const cell=document?.rows.find(x=>x.sourceLine===r.sourceLine&&x.lineId===r.lineId);
-       const witness=scope.ordinaryRows.find(v=>v.lineNo===l?.lineNo&&v.sourceLine===r.sourceLine&&v.description===r.description&&v.quantity===Number(q)&&procurementUnit(v.unit)===unit&&v.price===price&&v.currency===r.currency);
+       const witness=scope.ordinaryRows.find(v=>v.lineNo===l?.lineNo&&v.sourceLine===r.sourceLine&&v.description===r.description&&ordinaryQuantityMatches(q,v.quantity,v.unit)&&procurementUnit(v.unit)===unit&&v.price===price&&v.currency===r.currency);
        const exactCell=!!cell&&cell.description===r.description&&cell.quotedQty===Number(q)&&cell.unit!=null&&procurementUnit(cell.unit)===unit&&cell.unitPrice===Number(price)&&cell.currency===r.currency;
-       if(!l||!unit||unit!==procurementUnit(l.unit)||r.description!==l.description||!/^\d+(?:\.\d{1,4})?$/.test(price)||!/^\d+(?:\.\d+)?$/.test(q)||Number(q)!==l.quantity||Number(price)<=0||Number(price)>1e12||(d.ordinary?!witness||(document&&!exactCell):document?!exactCell:!raw||!new RegExp("^\\s*"+l.lineNo+"[.)]\\s*"+esc(r.description)+"\\s*\\|\\s*"+esc(q)+"\\s*"+esc(r.unitText)+"\\s*\\|\\s*"+esc(r.currency)+"\\s+"+esc(price)+"\\s+(?:each|per unit)\\.?\\s*$","i").test(raw))){if(l)held.push(l.id);
+       if(!l||!unit||unit!==procurementUnit(l.unit)||r.description!==l.description||!/^\d+(?:\.\d{1,4})?$/.test(price)||!/^\d+(?:\.\d+)?$/.test(q)||(d.ordinary?!ordinaryQuantityMatches(q,l.quantity,l.unit):Number(q)!==l.quantity)||Number(price)<=0||Number(price)>1e12||(d.ordinary?!witness||(document&&!exactCell):document?!exactCell:!raw||!new RegExp("^\\s*"+l.lineNo+"[.)]\\s*"+esc(r.description)+"\\s*\\|\\s*"+esc(q)+"\\s*"+esc(r.unitText)+"\\s*\\|\\s*"+esc(r.currency)+"\\s+"+esc(price)+"\\s+(?:each|per unit)\\.?\\s*$","i").test(raw))){if(l)held.push(l.id);
         const ordinary=scope.ordinaryRows.find(v=>v.lineNo===l?.lineNo&&v.sourceLine===r.sourceLine);
         const tbl=cell?{description:cell.description,quantity:cell.quotedQty,unit:cell.unit,price:cell.unitPrice,currency:cell.currency}:undefined;
         issues.push(explainRow(r,index+1,l,d.ordinary&&!witness?{kind:"TABLE",cell:ordinary,literal:true}:document?{kind:"TABLE",cell:tbl,literal:false}:{kind:"TEXT",raw}));continue}
@@ -255,14 +283,25 @@ export async function runResponsesReply(j:Job,step?:CaseStep){
        const commercial=verified?{status:"VALID",eligible:true,matchStatus:"EXACT",priceBasis:verified.shipmentCharge?"EX_WORKS":"DELIVERED",quantityAvailable:verified.offer.available,moq:verified.offer.moq,packSize:verified.offer.pack,leadTimeDays:verified.offer.leadDays,validityDate:verified.validUntil,paymentTerms:verified.paymentTerms,freightPerShipment:verified.shipmentCharge?verified.shipmentCharge.amount:0,exclusionReason:null}:{};
        const created=await tx.sourcingOfferVersion.create({data:{organizationId:org,enquiryId:j.enquiryId,enquiryItemId:l.id,threadId:thread.id,supplierId:supplier.id,supplierName:supplier.name,version:(prior?.version??0)+1,status:"PROPOSED",responseStatus:"QUOTED",unitPrice:price,currency:r.currency,priceBasis:"UNKNOWN",quantityAvailable:cell?.available??null,moq:cell?.moq??null,packSize:cell?.pack??null,leadTimeDays:cell?.lead&&/^\d{1,3}$/.test(cell.lead)?Number(cell.lead):null,eligible:false,matchStatus:"PROPOSED",offeredDescription:r.description,receivedAt:event.receivedAt!,sourceReplyId:d.replyId,exclusionReason:"Current proposal only; firm SKU identity, availability, delivered terms, validity and approved allocation are not established.",...commercial,evidenceJson:JSON.stringify({...(partner?{partner}:{}),...(verified?.freightEvidence??{}),...(verified?.shipmentCharge?{shipmentCharge:verified.shipmentCharge}:{}),sourceVersion:d.sourceVersion,sourceLine:r.sourceLine,quantityText:q,unitText:r.unitText,priceText:price,currency:r.currency,quantityBasis:cell?.available!=null?"SEPARATE_QUOTED_AND_AVAILABLE_CELLS":"REQUESTED_QUANTITY_NOT_AVAILABILITY",requestId:d.requestId,...(cell&&document?{document:{attachmentId:document.ref.id,sha256:document.ref.sha256,rowDigest:cell.rowDigest,locator:cell.locator,available:cell.available,moq:cell.moq,pack:cell.pack,validUntil:cell.validUntil,freight:cell.freight,terms:cell.terms,deviations:cell.deviations}}:{})})}});
        if(verified)await tx.supplierOffer.create({data:{organizationId:org,enquiryItemId:l.id,supplierId:supplier.id,supplierName:supplier.name,productTitle:verified.offer.canonicalDescription,matchStatus:"EXACT",unitPrice:Number(price),currency:r.currency,quantityAvailable:verified.offer.available,moq:verified.offer.moq,shippingCost:verified.shipmentCharge?null:0,leadTimeDays:verified.offer.leadDays,deliveryLocation:verified.destination,validityDate:verified.validUntil,paymentTerms:verified.paymentTerms,status:"PRICE_CONFIRMED",sourceType:"SUPPLIER_QUOTE",quotedAt:event.receivedAt!,quoteRef:d.replyId,verificationStatus:"VERIFIED",isEligible:true,offerSource:"INDEPENDENT",version:created.version,sourcingOfferVersionId:created.id,evidenceJson:JSON.stringify({sourcingOfferVersionId:created.id,sourceReplyId:d.replyId,partner})}});
-       records.push(created.id);
+       records.push(created.id);newRecords.push(created.id);
       }
-      const recorded=await tx.sourcingOfferVersion.findMany({where:{organizationId:org,enquiryId:j.enquiryId,threadId:thread.id,sourceReplyId:d.replyId},select:{id:true,enquiryItemId:true,evidenceJson:true}});
+      const recorded=await tx.sourcingOfferVersion.findMany({where:{organizationId:org,enquiryId:j.enquiryId,threadId:thread.id,sourceReplyId:d.replyId},select:{id:true,enquiryItemId:true,evidenceJson:true,offeredDescription:true,unitPrice:true,currency:true}});
       const accounted=new Set(recorded.map(v=>parseJson<{sourceLine?:number}>(v.evidenceJson,{}).sourceLine));
-      const unprocessedSourceLines=document?Array.from({length:document.sourceLineCount},(_,i)=>i+2).filter(i=>!accounted.has(i)):sources.flatMap((s,i)=>/^\s*\d{1,4}[.)]\s*\S/.test(s)&&!accounted.has(i+1)?[i+1]:[]);
+      const work=d.ordinary?ordinaryOfferWorklist(scope.ordinaryRows,lines,recorded,d.sourceVersion):null;
+      if(d.ordinary&&!work)issues.push({row:0,lineNo:null,sourceLine:null,codes:["SOURCE_LINE"]});
+      const unprocessedSourceLines=work?work.pending.map(r=>r.sourceLine):document?Array.from({length:document.sourceLineCount},(_,i)=>i+2).filter(i=>!accounted.has(i)):sources.flatMap((s,i)=>/^\s*\d{1,4}[.)]\s*\S/.test(s)&&!accounted.has(i+1)?[i+1]:[]);
       const unansweredLineIds=lines.filter(l=>!recorded.some(r=>r.enquiryItemId===l.id)).map(l=>l.id);
       ok=recorded.length>0;code=issues.length||held.length||unprocessedSourceLines.length?"PARTIAL_PROPOSALS":"SOURCE_BOUND_PROPOSALS";data={held,unansweredLineIds,unprocessedSourceLines};
-      if(correcting&&unprocessedSourceLines.length&&!issues.length)issues=unprocessedSourceLines.slice(0,20).map(sourceLine=>({row:0,lineNo:null,sourceLine,codes:["SOURCE_LINE"]}));
+      // A valid incomplete bounded batch is forward progress, not an interpretation error.
+      // Keep the original read digest and immutable accepted rows, consume no extra
+      // correction allowance, and do not create a commercial receipt before all
+      // physically quoted rows have been accounted for. A zero-progress repeat
+      // still enters the single bounded correction/hold path.
+      if(work&&unprocessedSourceLines.length&&!issues.length&&!held.length&&recorded.length>before&&claim){
+       const s=await loadFence(tx,org,j.eventId);if(!s||s.claim!==claim.claim)throw Error("Supplier batch checkpoint changed");
+       await storeFence(tx,{...s,phase:"READ_OK",claim:undefined,issues:undefined,reason:"SOURCE_ROWS_STILL_PENDING",at:new Date().toISOString()});
+       ok=true;code="SOURCE_ROWS_PARTIALLY_RECORDED";records.splice(0,records.length,...newRecords);data={held,unansweredLineIds,unprocessedSourceLines,recordedSourceLines:work.recordedSourceLines,pending:work.pending};
+      }else if((correcting||work)&&unprocessedSourceLines.length&&!issues.length)issues=unprocessedSourceLines.slice(0,20).map(sourceLine=>({row:0,lineNo:null,sourceLine,codes:["SOURCE_LINE"]}));
       if(ok&&!issues.length&&!held.length&&!unprocessedSourceLines.length){if(correcting&&claim){const s=await loadFence(tx,org,j.eventId);if(!s||s.claim!==claim.claim)throw Error("Supplier correction changed");await storeFence(tx,{...s,phase:"SETTLED",reason:"CORRECTED_EVIDENCE_ACCEPTED",at:new Date().toISOString()});}returningSaved=true;records.splice(0,records.length,...recorded.map(v=>v.id));
        const value=JSON.stringify({sourceVersion:d.sourceVersion,phase:"OFFERS_RECORDED",recordIds:records,unansweredLineIds} satisfies Receipt);
        await tx.appSetting.upsert({where:{organizationId_key:{organizationId:org,key:receiptKey}},create:{organizationId:org,key:receiptKey,value},update:{value}});

@@ -1,0 +1,60 @@
+import {randomUUID,createHash} from "node:crypto";
+import {expect,it} from "vitest";
+import {db,rawDb} from "../src/lib/db";
+import {runWithTenant} from "../src/lib/tenant";
+import {saveMailboxConnection} from "../src/lib/email/mailboxes";
+import {readTerminalResetReply} from "../src/lib/email/terminalResetReply";
+import {readAttachment} from "../src/lib/storage";
+import type {SupplierReplyInput} from "../src/lib/workflow/supplierReply";
+
+const sha=(s:string|Buffer)=>createHash("sha256").update(s).digest("hex");
+it("preserves exact late old reset replies and parks unsent, ambiguous, wrong-identity and tampered reset locators without reviving old cases",async()=>{
+ expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
+ const org=(await rawDb.organization.create({data:{name:"Terminal reset fixture",slug:"terminal-reset-"+randomUUID()}})).id;
+ const other=(await rawDb.organization.create({data:{name:"Foreign fixture",slug:"foreign-reset-"+randomUUID()}})).id;
+ const proc="proc@reset-fixture.test",sales="sales@reset-fixture.test",supplier="seller@reset-fixture.test",receivedAt=new Date(Date.now()-1000),cutoffUtc=new Date(receivedAt.valueOf()-10000).toISOString(),sentAt=new Date(receivedAt.valueOf()-20000);
+ await runWithTenant({organizationId:org,source:"test"},async()=>{
+  const boxes=await Promise.all(([{role:"PROCUREMENT",address:proc},{role:"SALES",address:sales}] as const).map(({role,address})=>saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:"fixture-"+role,sendingEnabled:true,grantedScopes:["https://www.googleapis.com/auth/gmail.readonly","https://www.googleapis.com/auth/gmail.send"]},secrets:{ACCESS_TOKEN:"fixture-only",REFRESH_TOKEN:"fixture-only",EXPIRES_AT:String(Date.now()+3600000)}})));
+  const procurement=boxes[0],salesBox=boxes[1],owner=await db.user.create({data:{name:"Fixture owner",email:randomUUID()+"@fixture.test",role:"OWNER",isActive:true,passwordHash:"fixture"}});
+  async function tombstone(tag:string,wasSent:boolean){
+   const enquiryId="old-enquiry-"+tag,threadId="old-thread-"+tag,correlationToken=sha("token-"+tag).slice(0,32),token=sha("thread-"+tag).slice(0,32),providerMessageId=wasSent?`<old-${tag}@reset-fixture.test>`:null,providerThreadId=wasSent?`provider-old-${tag}`:null;
+   const t=await db.supplierThread.create({data:{id:threadId,enquiryId,supplierId:"deleted-supplier-"+tag,supplierEmail:supplier,correlationToken,token,status:"CLOSED",providerThreadId,providerMessageId,firstSentAt:wasSent?sentAt:null}});
+   const op="old-rfq-"+tag,o=await db.outboundMessage.create({data:{id:"old-outbound-"+tag,operationKey:op,kind:"SUPPLIER_RFQ",channel:"EMAIL",recipient:supplier,subject:"RFQ [ARGUS-RFQ:"+correlationToken+"]",body:"Original RFQ",status:wasSent?"SENT":"CANCELLED",providerThreadId,providerMessageId,sentAt:wasSent?sentAt:null,relatedType:"Enquiry",relatedId:enquiryId,metadataJson:JSON.stringify({mailboxRole:"PROCUREMENT",senderAddress:proc}),attempts:wasSent?1:0}});
+   const r=await db.sourcingMessage.create({data:{id:"old-sourcing-"+tag,enquiryId,threadId:t.id,kind:"RFQ_INITIAL",round:1,operationKey:op,status:wasSent?"SENT":"CANCELLED",recipient:supplier,subject:o.subject,body:o.body,providerThreadId,providerMessageId,sentAt:wasSent?sentAt:null,outboundMessageId:o.id,mailboxRole:"PROCUREMENT",senderAddress:proc}});
+   return {thread:{id:t.id,enquiryId,correlationToken,token,providerThreadId,providerMessageId,supplierEmail:supplier},sourcing:{id:r.id,enquiryId,threadId:t.id,operationKey:op,outboundMessageId:o.id,status:wasSent?"SENT":"QUEUED",providerThreadId,providerMessageId,recipient:supplier,kind:r.kind,sentAt:wasSent?sentAt.toISOString():null,mailboxRole:"PROCUREMENT",senderAddress:proc},outbound:{id:o.id,operationKey:op,status:wasSent?"SENT":"PENDING",relatedType:"Enquiry",relatedId:enquiryId,providerThreadId,providerMessageId,recipient:supplier,kind:o.kind,sentAt:wasSent?sentAt.toISOString():null}};
+  }
+  const first=await tombstone("a",true),second=await tombstone("b",true),unsent=await tombstone("c",false);
+  const resetRef=randomUUID(),key="procurement.operational-reset.v1:"+resetRef,manifest={version:1,organizationId:org,resetRef,cutoffUtc,enquiryIds:[first.thread.enquiryId,second.thread.enquiryId,unsent.thread.enquiryId],threads:[first.thread,second.thread,unsent.thread],sourcing:[first.sourcing,second.sourcing,unsent.sourcing],outbound:[first.outbound,second.outbound,unsent.outbound]},value=JSON.stringify(manifest);
+  await db.appSetting.create({data:{key,value}});await db.auditLog.create({data:{actorId:owner.id,action:"procurement.operational_reset",entityType:"Organization",entityId:org,metaJson:JSON.stringify({key,digest:sha(value),resetRef})}});
+  const make=(tag:string,over:Partial<SupplierReplyInput>={}):SupplierReplyInput=>({provider:"GMAIL",externalMessageId:`<${tag}@reset-fixture.test>`,internetMessageId:`<${tag}@reset-fixture.test>`,providerNativeReplyId:"native-"+tag,nativeConnectionId:procurement.id,providerThreadId:first.thread.providerThreadId,inReplyTo:first.thread.providerMessageId,references:first.thread.providerMessageId,from:supplier,subject:"Re: [ARGUS-RFQ:"+first.thread.correlationToken+"]",body:"Our offer is ready.",receivedAt,providerReceivedAt:receivedAt,mailboxRole:"PROCUREMENT",mailboxAddress:proc,sourcePacketComplete:true,attachmentFetchIncomplete:false,...over});
+  const stored=(i:SupplierReplyInput)=>db.message.findFirstOrThrow({where:{organizationId:org,externalMessageId:i.externalMessageId},include:{attachments:true}});
+  const late=make("late-exact",{bodyHtml:"<p>Our offer is ready.</p>",attachments:[{filename:"offer.csv",buffer:Buffer.from("Description,Qty\nWasher,10\n")} ]});
+  expect(await readTerminalResetReply(late)).toBe("retained");const saved=await stored(late);expect(saved).toMatchObject({enquiryId:null,processingStatus:"NEEDS_REVIEW",bodyRetained:true});expect(saved.attachments).toHaveLength(2);
+  const meta=JSON.parse(saved.rawMeta!);expect(meta.parkedProcurementReceipt).toMatchObject({packetComplete:true,relatedEnquiryId:null});expect(meta.terminalResetReplyV1.parent).toEqual({resetRef,enquiryId:first.thread.enquiryId,threadId:first.thread.id,sourcingId:first.sourcing.id,outboundId:first.outbound.id});
+  const packet=saved.attachments.find(a=>a.filename===meta.terminalResetReplyV1.packetFile)!;expect(JSON.parse((await readAttachment(packet.storagePath)).toString()).bodyHtml).toBe(late.bodyHtml);
+  expect(await readTerminalResetReply(late)).toBe("duplicate");expect(await readTerminalResetReply({...late,body:"Different reply"})).toBe("retry");expect(await db.message.count({where:{externalMessageId:late.externalMessageId}})).toBe(1);
+  const verifyUnassigned=async(i:SupplierReplyInput)=>{expect(await readTerminalResetReply(i)).toBe("retained");const m=await stored(i);expect(m.enquiryId).toBeNull();expect(JSON.parse(m.rawMeta!).terminalResetReplyV1.parent).toBeNull();};
+  await verifyUnassigned(make("unsent-token",{providerThreadId:null,inReplyTo:null,references:null,subject:"Re: [ARGUS-RFQ:"+unsent.thread.correlationToken+"]"}));
+  await verifyUnassigned(make("wrong-role",{mailboxRole:"SALES",mailboxAddress:sales,nativeConnectionId:salesBox.id}));
+  await verifyUnassigned(make("wrong-from",{from:"another@reset-fixture.test"}));
+  await verifyUnassigned(make("negative-sender",{providerAuthFailed:true}));
+  await verifyUnassigned(make("header-only-different-thread",{providerThreadId:"different-provider-thread"}));
+  await verifyUnassigned(make("conflicting-parents",{subject:"Re: [ARGUS-RFQ:"+first.thread.correlationToken+"] [ARGUS-RFQ:"+second.thread.correlationToken+"]",inReplyTo:second.thread.providerMessageId,references:first.thread.providerMessageId+" "+second.thread.providerMessageId}));
+  const corrupted=JSON.stringify({...manifest,cutoffUtc:new Date(Date.parse(cutoffUtc)+1000).toISOString()});await db.appSetting.update({where:{organizationId_key:{organizationId:org,key}},data:{value:corrupted}});
+  await verifyUnassigned(make("tampered-manifest"));
+  await db.appSetting.update({where:{organizationId_key:{organizationId:org,key}},data:{value:JSON.stringify({...manifest,cutoffUtc:"malformed"})}});
+  await verifyUnassigned(make("malformed-manifest"));
+  const planted=sha("planted-token").slice(0,32);await db.appSetting.update({where:{organizationId_key:{organizationId:org,key}},data:{value:JSON.stringify({...manifest,threads:[{...first.thread,correlationToken:planted},second.thread,unsent.thread]})}});
+  expect(await readTerminalResetReply(make("planted-token",{providerThreadId:null,inReplyTo:null,references:null,subject:"[ARGUS-RFQ:"+planted+"]"}))).toBe("none");
+  await db.appSetting.update({where:{organizationId_key:{organizationId:org,key}},data:{value}});
+  expect(await readTerminalResetReply(make("partial",{attachmentFetchIncomplete:true,sourcePacketComplete:false}))).toBe("retry");
+  expect(await readTerminalResetReply(make("unverified-box",{nativeConnectionId:"not-connected"}))).toBe("retry");
+  expect(await db.message.count({where:{externalMessageId:{in:["<partial@reset-fixture.test>","<unverified-box@reset-fixture.test>"]}}})).toBe(0);
+  const active=await db.enquiry.create({data:{publicRef:"CASE-ACTIVE-FIXTURE",channel:"EMAIL",rawText:"Another active enquiry",status:"SOURCING",classification:"RFQ"}}),activeThread=await db.supplierThread.create({data:{enquiryId:active.id,supplierId:"new-supplier",supplierEmail:supplier,correlationToken:sha("new-corr").slice(0,32),token:sha("new-token").slice(0,32),status:"AWAITING",providerThreadId:"current-provider-thread",providerMessageId:"<current@reset-fixture.test>"}});
+  const current=make("active-current",{providerThreadId:activeThread.providerThreadId,inReplyTo:activeThread.providerMessageId,references:activeThread.providerMessageId,subject:"Re: [ARGUS-RFQ:"+activeThread.correlationToken+"]",body:"New live quote. Earlier correspondence mentioned [ARGUS-RFQ:"+first.thread.correlationToken+"]"});
+  expect(await readTerminalResetReply(current)).toBe("none");expect(await readTerminalResetReply(make("new-unrelated",{providerThreadId:"new-unrelated-provider",inReplyTo:null,references:null,subject:"Request for new quote",body:"Please quote new washers."}))).toBe("none");
+  expect(await db.message.count({where:{externalMessageId:current.externalMessageId}})).toBe(0);
+  expect(await db.enquiry.count()).toBe(1);expect(await db.backgroundJob.count()).toBe(0);expect(await db.sourcingOfferVersion.count()).toBe(0);expect(await db.supplierEmailReply.count()).toBe(0);expect(await db.customerQuotation.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);expect(await db.approval.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(3);
+  const cross=await runWithTenant({organizationId:other,source:"test"},()=>readTerminalResetReply(make("foreign-token")));expect(cross).toBe("none");
+ });
+},150000);

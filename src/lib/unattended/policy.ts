@@ -104,6 +104,7 @@ export async function saveSourcingPolicy(
     normalizePolicy((await db.sourcingPolicy.create({
       data: {
         organizationId: await requireTenantId(),
+        commercialWorkflow: "OWNER_APPROVAL",
         // Every consequential live permission starts disabled.
         outreachEnabled: false,
         followUpEnabled: false,

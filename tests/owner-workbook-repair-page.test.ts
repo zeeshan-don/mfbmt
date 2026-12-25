@@ -43,7 +43,17 @@ it.skipIf(process.env.ARGUS_INCIDENT_WORKER_TEST!=="1")("signed-in owner preview
    await db.sourcingDiscoveryLine.create({data:{organizationId:org,enquiryId:e.id,enquiryItemId:item.id,status:"SKIPPED"}});
   }
   await db.sourcingOutreachPlan.create({data:{organizationId:org,enquiryId:e.id,status:"FROZEN",lineCount:0,supplierCount:0,hash:"fixture-empty-plan",planJson:JSON.stringify({suppliers:[],lines:[],duplicateContactGroups:[]})}});
-  return {enquiryId:e.id,messageId,ids};
+  // Old solver diagnostic: all requested rows present but no allocation authority.
+  // Its "pcs" and clock placeholders are historical presentation, not source units/delivery.
+  const clock=new Date("2026-01-01T00:00:00.000Z"),lines=proof!.map((r,i)=>({enquiryItemId:ids[i],lineNo:i+1,requestedQty:Number(r.cells[2]),unit:r.cells[3]||"pcs",
+   stockQty:0,purchaseQty:0,supplierId:null,supplierName:null,offerVersionId:null,unitPrice:null,lineTotal:null,leadTimeDays:null,deliveryDate:clock,option:"STANDARD",status:"UNRESOLVED",reason:"No comparable offer"}));
+  const coverage={totalLines:lines.length,awardedLines:0,stockCoveredLines:0,unresolvedLines:lines.length,coveredLines:0,complete:false,hardCap:47,unprocessedLines:[],
+   uncovered:lines.map(l=>({enquiryItemId:l.enquiryItemId,lineNo:l.lineNo,status:l.status,reason:l.reason})),purchaseQtyTotal:0,stockQtyTotal:0,surplusQtyTotal:0,
+   faster:{deadline:null,total:null,feasible:false},standardSolverStatus:"INFEASIBLE",firstComparableFeasible:false};
+  const solver={standard:{status:"INFEASIBLE",total:null,nodes:0,tieBreak:"",uncoveredLines:lines.map(l=>({enquiryItemId:l.enquiryItemId,reason:l.reason})),lines:[],supplierTotals:[]},
+   faster:null,firstComparable:{status:"INFEASIBLE",total:null,nodes:0,tieBreak:""},fxRates:{AED:1},expressPrices:{},standardFreightPrices:{},futureDeadline:null,clock:clock.toISOString(),overrides:{},droppedOverrides:[]};
+  const allocation=await db.sourcingAllocationPlan.create({data:{organizationId:org,enquiryId:e.id,version:1,inputHash:"fixture-inert-allocation",coverageJson:JSON.stringify(coverage),linesJson:JSON.stringify(lines),solverJson:JSON.stringify(solver),lines:{create:lines.map(l=>({...l,organizationId:org}))}},include:{lines:{orderBy:[{lineNo:"asc"},{id:"asc"}]}}});
+  return {enquiryId:e.id,messageId,ids,allocation};
  });
  const id=seeded.enquiryId,rows=()=>tenant(()=>db.enquiryItem.findMany({where:{organizationId:org,enquiryId:id},orderBy:{lineNo:"asc"}}));
  expect((await previewWorkbookRepairPage(id)).status).toBe("DENIED");
@@ -58,11 +68,39 @@ it.skipIf(process.env.ARGUS_INCIDENT_WORKER_TEST!=="1")("signed-in owner preview
  expect(first.rowCount).toBe(19);expect((await rows()).map(r=>r.id)).toEqual(seeded.ids);
  const confirm=(d:{reviewedDigest:string;consentDigest:string},confirmed=true)=>confirmWorkbookRepairPage({enquiryId:id,reviewedDigest:d.reviewedDigest,consentDigest:d.consentDigest,confirmed});
  expect((await confirm(first,false)).status).toBe("DENIED");
+ const allocation=seeded.allocation,line=allocation.lines[0],editPlan=(data:Parameters<typeof db.sourcingAllocationPlan.update>[0]["data"])=>tenant(()=>db.sourcingAllocationPlan.update({where:{id:allocation.id},data}));
+ const editLine=(data:Parameters<typeof db.sourcingAllocationLine.update>[0]["data"])=>tenant(()=>db.sourcingAllocationLine.update({where:{id:line.id},data}));
+ for(const [change,restore] of [
+  [{status:"RELEASED",releasedAt:new Date()},{status:"CANDIDATE",releasedAt:null}],
+  [{standardTotal:1},{standardTotal:null}],
+  [{suppliersJson:'[{"name":"Unverified"}]'},{suppliersJson:allocation.suppliersJson}],
+  [{linesJson:"[]"},{linesJson:allocation.linesJson}],
+  [{solverJson:JSON.stringify({...JSON.parse(allocation.solverJson),standard:{...JSON.parse(allocation.solverJson).standard,status:"TIMEOUT"}})},{solverJson:allocation.solverJson}],
+  [{overridesJson:'{"unverified":"offer"}'},{overridesJson:allocation.overridesJson}],
+ ] as const){await editPlan(change);expect((await previewWorkbookRepairPage(id)).status).toBe("BLOCKED");await editPlan(restore);}
+ for(const [change,restore] of [[{stockQty:1},{stockQty:0}],[{purchaseQty:1},{purchaseQty:0}],[{supplierId:"unverified"},{supplierId:null}],[{requestedQty:line.requestedQty+1},{requestedQty:line.requestedQty}],[{unit:"kg"},{unit:line.unit}],[{deliveryDate:new Date("2030-01-01")},{deliveryDate:line.deliveryDate}]] as const){
+  await editLine(change);expect((await previewWorkbookRepairPage(id)).status).toBe("BLOCKED");await editLine(restore);
+ }
+ const reservation=await tenant(()=>db.stockReservation.create({data:{organizationId:org,enquiryItemId:line.enquiryItemId,productId:"fixture-product",quantity:1,idempotencyKey:"fixture-old-reservation",expiresAt:new Date("2030-01-01")}}));
+ expect((await previewWorkbookRepairPage(id)).status).toBe("BLOCKED");
+ // Test-only reset in the disposable loopback database, never production data.
+ await tenant(()=>db.stockReservation.delete({where:{id:reservation.id}}));
+ const baseline=await tenant(()=>db.sourcingBaseline.create({data:{organizationId:org,enquiryId:id,total:1}}));
+ expect((await previewWorkbookRepairPage(id)).status).toBe("BLOCKED");await tenant(()=>db.sourcingBaseline.delete({where:{id:baseline.id}}));
+ const alternativeReason="Other source-only historical reason",json=JSON.parse(allocation.linesJson),coverage=JSON.parse(allocation.coverageJson);
+ json[0].reason=alternativeReason;coverage.uncovered[0].reason=alternativeReason;
+ await editLine({reason:alternativeReason});await editPlan({linesJson:JSON.stringify(json),coverageJson:JSON.stringify(coverage)});
+ expect((await previewWorkbookRepairPage(id)).status).toBe("READY");
+ expect((await confirm(first)).status).toBe("BLOCKED"); // valid but changed immutable snapshot
+ await editLine({reason:line.reason});await editPlan({linesJson:allocation.linesJson,coverageJson:allocation.coverageJson});
  await tenant(()=>db.enquiryItem.update({where:{id:seeded.ids[0]},data:{quantity:123456}}));expect((await confirm(first)).status).toBe("BLOCKED");
  await tenant(()=>db.enquiryItem.update({where:{id:seeded.ids[0]},data:{quantity:Number(proof![0].cells[2])}}));
  const fresh=await previewWorkbookRepairPage(id);expect(fresh.status).toBe("READY");if(fresh.status!=="READY")throw Error("fresh preview not eligible");
  expect(await confirm(fresh)).toMatchObject({status:"COMMITTED_PAUSED",rowCount:19,sendAllowed:false});
  expect(await confirm(fresh)).toMatchObject({status:"ALREADY_COMMITTED",rowCount:19,sendAllowed:false});
+ const retained=await tenant(()=>db.sourcingAllocationPlan.findUniqueOrThrow({where:{id:allocation.id},include:{lines:{orderBy:[{lineNo:"asc"},{id:"asc"}]}}}));
+ expect(retained).toEqual({...allocation,status:"SUPERSEDED"});
+ expect(await tenant(()=>db.auditLog.count({where:{organizationId:org,action:"enquiry.workbook_handoff_inert_allocation",entityId:allocation.id}}))).toBe(1);
  const key=workbookRepairJobKey(id,fresh.reviewedDigest);
  expect(await tenant(()=>db.backgroundJob.count({where:{organizationId:org,idempotencyKey:key}}))).toBe(1);
  expect((await previewWorkbookRepairPage(id))).toMatchObject({status:"COMMITTED",rowCount:19,jobStatus:"QUEUED"});

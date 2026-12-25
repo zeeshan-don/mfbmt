@@ -30,13 +30,13 @@ type Tx=Prisma.TransactionClient;
 export const partnerPoKey=(id:string)=>"procurement.partner.po.v1:"+id;
 export type SupplierShipmentCharge={kind:"SUPPLIER_PAYABLE_SHIPMENT";amount:string;currency:string;quoteScope:string;proofDigest:string;supplierId:string;supplierAddress:string};
 export type PurchaseFact={offerId:string;versionId:string;itemId:string;proof:string;catalogue:string;sku:string;description:string;qty:number;unit:string;price:string;currency:string;destination:string;payment:string;tax:string;lead:number;expires:string;quote:string;deliveryBasis?:"EXW_SUPPLIER_FREIGHT";shipmentCharge?:SupplierShipmentCharge};
-export async function purchaseFact(tx:Tx,org:string,enquiryId:string,offerId:string,supplierId:string):Promise<PurchaseFact|null>{
+export async function purchaseFact(tx:Tx,org:string,enquiryId:string,offerId:string,supplierId:string,quoteId?:string):Promise<PurchaseFact|null>{
  const o=await tx.supplierOffer.findFirst({where:{id:offerId,organizationId:org,supplierId,isEligible:true,verificationStatus:"VERIFIED",sourcingOfferVersionId:{not:null}}});
  if(!o?.sourcingOfferVersionId)return null;
  const v=await tx.sourcingOfferVersion.findFirst({where:{id:o.sourcingOfferVersionId,organizationId:org,enquiryId,supplierId,enquiryItemId:o.enquiryItemId,status:"VALID",eligible:true}});
- if(!v?.sourceReplyId||!v.unitPrice||!v.currency||await partnerAuthorityState(tx,v)!=="VERIFIED")return null;
+ if(!v?.sourceReplyId||!v.unitPrice||!v.currency||await partnerAuthorityState(tx,v,quoteId)!=="VERIFIED")return null;
  const ref=parseJson<{partner?:{eventId:string}}>(v.evidenceJson,{}).partner;if(!ref)return null;
- const a=await verifiedPartnerOffer(tx,{org,enquiryId,threadId:v.threadId,itemId:v.enquiryItemId,replyId:v.sourceReplyId,eventId:ref.eventId,price:String(v.unitPrice),currency:v.currency});
+ const a=await verifiedPartnerOffer(tx,{org,enquiryId,threadId:v.threadId,itemId:v.enquiryItemId,replyId:v.sourceReplyId,eventId:ref.eventId,price:String(v.unitPrice),currency:v.currency,offerVersionId:v.id},quoteId);
  if(!a)return null;
  const technical=await tx.enquiryItem.findFirst({where:{id:v.enquiryItemId,organizationId:org,enquiryId,retiredAt:null},select:{fastenerSpecJson:true}});
  if(!technical||!confirmedPurchaseFastener(technical.fastenerSpecJson,a.offer.canonicalDescription))return null;
@@ -78,7 +78,7 @@ export async function partnerPurchaseBlock(tx:Tx,org:string,enquiryId:string,id:
  const charged=await currentPurchaseShipment(tx,org,po);if(!charged.ok||charged.charge&&po.supplier.email?.trim().toLowerCase()!==charged.charge.supplierAddress.toLowerCase())return hold;
  if(charged.charge){const policy=await tx.sourcingPolicy.findFirst({where:{organizationId:org}}),current=await tx.purchaseOrder.findMany({where:{organizationId:org,status:{notIn:["CANCELLED","REJECTED"]}},select:{supplierId:true,total:true,currency:true}});if(!policy||policy.pausedAt||policy.commercialWorkflow!=="OWNER_APPROVAL"||policy.maxOrderValueAed!=null&&po.total.gt(policy.maxOrderValueAed)||policy.maxEnquiryExposureAed!=null&&(current.some(p=>p.currency!=="AED")||current.reduce((n,p)=>n.plus(p.total),new Prisma.Decimal(0)).gt(policy.maxEnquiryExposureAed))||current.filter(p=>p.supplierId===po.supplierId).length>policy.maxOrdersPerSupplier)return hold;}
  const plan=await tx.sourcingAllocationPlan.findFirst({where:{organizationId:org,enquiryId,status:"RELEASED"},orderBy:{version:"desc"},include:{lines:true}});if(!plan)return hold;
- for(const saved of a.facts){const live=await purchaseFact(tx,org,enquiryId,saved.offerId,po.supplierId),line=po.lines.find(l=>l.supplierOfferId===saved.offerId);if(!live||JSON.stringify(live)!==JSON.stringify(saved)||!line||line.specs!==lineSpec(live)||!line.quantity.equals(live.qty)||!line.unitPrice.equals(live.price)||!plan.lines.some(l=>l.enquiryItemId===saved.itemId&&l.status==="AWARDED"&&l.offerVersionId===live.versionId&&l.supplierId===po.supplierId&&l.purchaseQty===live.qty)||po.currency!==live.currency)return hold;}
+ for(const saved of a.facts){const live=await purchaseFact(tx,org,enquiryId,saved.offerId,po.supplierId,po.salesOrder.quotationId),line=po.lines.find(l=>l.supplierOfferId===saved.offerId);if(!live||JSON.stringify(live)!==JSON.stringify(saved)||!line||line.specs!==lineSpec(live)||!line.quantity.equals(live.qty)||!line.unitPrice.equals(live.price)||!plan.lines.some(l=>l.enquiryItemId===saved.itemId&&l.status==="AWARDED"&&l.offerVersionId===live.versionId&&l.supplierId===po.supplierId&&l.purchaseQty===live.qty)||po.currency!==live.currency)return hold;}
  return null;
 }
 export async function invalidatePartnerPurchase(org:string,enquiryId:string,id:string,approvalId:string){

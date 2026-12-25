@@ -26,6 +26,11 @@ function fixture(){
   mailboxConnection:{findFirst:vi.fn(async()=>({id:"mailbox"}))},
   user:{findFirst:vi.fn(async()=>({id:"owner"}))},
   sourcingPolicy:{findFirst:vi.fn(async()=>({commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:true,pausedAt:null,sourcingMode:"LEGACY_ENQUIRY",version:3,followUpEnabled:true,negotiationEnabled:true}))},
+  // Real dispatch now rereads the tenant inventory mode and all frozen line
+  // rows, even for an ordinary physical-stock grant. Mock the same exact
+  // scope rather than permitting a stale sourcing-first mode transition.
+  organization:{findUnique:vi.fn(async({where}:{where:{id:string}})=>where.id===org?{inventoryMode:"STOCK_FIRST"}:null)},
+  enquiryItem:{findMany:vi.fn(async({where}:{where:{organizationId:string;enquiryId:string;id:{in:string[]}}})=>where.organizationId===org&&where.enquiryId===enquiryId&&where.id.in.includes(lineId)?[{id:lineId,quantity:12,unit:"PCS",extractedJson:JSON.stringify({quantityText:"12",unitText:"PCS"}),matchedStockJson:JSON.stringify({engine:"RESPONSES",sourceVersion:v,coverage:{status:"CONFIRMED_SHORT",toSource:12,checkedAt:now.toISOString()}})}]:[])},
   enquiry:{findFirst:vi.fn(async()=>({responseDeadline:null}))},
   backgroundJob:{findFirst:vi.fn(async()=>({id:"job"}))},
   supplier:{findFirst:vi.fn(async()=>({name:"Fixture Company",email:recipient,contacts:[],identityStatus:"VERIFIED"}))},
@@ -58,6 +63,7 @@ it("pins exact shortlist and source, lease, recipient, mailbox and bounded expir
  const f=fixture(),id=await issueDurableOutreachGrant(f.c,f.a);
  expect(id).toMatch(/^durable:/);expect(await issueDurableOutreachGrant(f.c,f.a)).toBe(id);
  expect(await currentOutreachGrant(f.c,org,enquiryId,"RFQ_INITIAL",recipient,sender)).toBe(id);
+ f.tx.organization.findUnique.mockResolvedValueOnce({inventoryMode:"SOURCING_FIRST"});expect(await currentOutreachGrant(f.c,org,enquiryId,"RFQ_INITIAL",recipient,sender)).toBeNull();
  expect(await currentOutreachGrant(f.c,org,enquiryId,"RFQ_INITIAL","other@fixture.invalid",sender)).toBeNull();
  expect(await currentOutreachGrant(f.c,org,enquiryId,"RFQ_INITIAL",recipient,"other@fixture.invalid")).toBeNull();
  f.evidence.evidenceJson='{"changed":true}';expect(await currentOutreachGrant(f.c,org,enquiryId,"RFQ_INITIAL",recipient,sender)).toBeNull();

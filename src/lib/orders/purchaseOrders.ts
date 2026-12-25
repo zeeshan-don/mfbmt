@@ -466,7 +466,7 @@ export async function createSupplierPurchaseOrders(input: {
         const facts:import("../procurement/partnerPurchase").PurchaseFact[]=[];
         const partner=await import("../procurement/partnerPurchase");if(input.partnerPurchaseSource){
          if(!order.enquiryId)throw new ProcurementConflictError("No accepted enquiry scope.");
-         for(const l of draft.lines){const f=await partner.purchaseFact(tx,order.organizationId,order.enquiryId,l.supplierOfferId,draft.supplierId);
+         for(const l of draft.lines){const f=await partner.purchaseFact(tx,order.organizationId,order.enquiryId,l.supplierOfferId,draft.supplierId,order.quotationId);
           if(!f||f.tax!=="EXPLICITLY_ZERO"||!l.quantity.equals(f.qty)||!l.unitPrice.equals(f.price)||f.currency!==draft.currency||!(await import("../catalog/procurementUnits")).procurementUnit(l.unit)||(await import("../catalog/procurementUnits")).procurementUnit(l.unit)!==(await import("../catalog/procurementUnits")).procurementUnit(f.unit))throw new ProcurementConflictError("Current ordered SKU, quantity, supplier tax basis, freight or price could not be verified.");
           facts.push(f);}
          if(new Set(facts.map(f=>f.payment)).size!==1||new Set(facts.map(f=>f.destination)).size!==1)throw new ProcurementConflictError("Supplier terms cannot be combined into one commitment.");

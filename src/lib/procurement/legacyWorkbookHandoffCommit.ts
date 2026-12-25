@@ -15,6 +15,7 @@ import {readVerifiedPausedSalesConsent} from "./existingTenantIntakePolicy";
 import {enqueueJob} from "../workflow/jobs";
 import {JOB_TYPES} from "../constants";
 import {RETIRED_PROCUREMENT_REASON} from "./retiredWorkflow";
+import {inertHistoricalAllocation} from "./inertHistoricalAllocation";
 
 type Tx=Prisma.TransactionClient;
 const sha=(s:string|Buffer)=>createHash("sha256").update(s).digest("hex");
@@ -73,7 +74,16 @@ async function snapshot(tx:Tx,org:string,request:Request){
  };
  // Candidate evidence, active jobs and other downstream records also disqualify the
  // reset. Do not cancel or blindly overwrite work that might have acquired a lease.
- const ancillary={candidate:await tx.sourcingCandidateEvidence.count({where:w}),research:await tx.researchRun.count({where:w}),search:await tx.searchSession.count({where:{organizationId:org,enquiryItem:{enquiryId}}}),demand:await tx.sourcingDemand.count({where:w}),batch:await tx.sourcingBatchLineAllocation.count({where:w}),procurementEmail:await tx.procurementEmailMessage.count({where:{organizationId:org,OR:[{enquiryId},{enquiryItemId:{in:e.items.map(r=>r.id)}}]}}),allocation:await tx.sourcingAllocationPlan.count({where:w}),commercial:await tx.commercialFinding.count({where:{organizationId:org,comparison:{enquiryId}}}),customerPrice:await tx.customerPriceReply.count({where:{organizationId:org,messageId}}),
+ /** A previous solver may have persisted a diagnostic all-unresolved candidate.
+  * Lock the actual historical header and line rows before recognizing it. Every
+  * other allocation and any reservation/baseline still blocks the takeover. */
+ await tx.$queryRaw`SELECT "id" FROM "SourcingAllocationPlan" WHERE "organizationId"=${org} AND "enquiryId"=${enquiryId} FOR UPDATE`;
+ await tx.$queryRaw`SELECT l."id" FROM "SourcingAllocationLine" l JOIN "SourcingAllocationPlan" p ON l."planId"=p."id" WHERE p."organizationId"=${org} AND p."enquiryId"=${enquiryId} FOR UPDATE OF l`;
+ const allocations=await tx.sourcingAllocationPlan.findMany({where:w,include:{lines:{orderBy:[{lineNo:"asc"},{id:"asc"}]}},orderBy:{id:"asc"}});
+ if(allocations.length>1||allocations.some(p=>!inertHistoricalAllocation(p,org,enquiryId,e.items)))return fail("EXISTING_JOB_OR_EVIDENCE");
+ const reservations=await tx.stockReservation.count({where:{organizationId:org,OR:[{enquiryItemId:{in:e.items.map(r=>r.id)}},...allocations.map(p=>({idempotencyKey:{startsWith:"sourcing:plan:"+p.id+":"}}))]}});
+ const baselines=await tx.sourcingBaseline.count({where:w});
+ const ancillary={reservations,baselines,candidate:await tx.sourcingCandidateEvidence.count({where:w}),research:await tx.researchRun.count({where:w}),search:await tx.searchSession.count({where:{organizationId:org,enquiryItem:{enquiryId}}}),demand:await tx.sourcingDemand.count({where:w}),batch:await tx.sourcingBatchLineAllocation.count({where:w}),procurementEmail:await tx.procurementEmailMessage.count({where:{organizationId:org,OR:[{enquiryId},{enquiryItemId:{in:e.items.map(r=>r.id)}}]}}),commercial:await tx.commercialFinding.count({where:{organizationId:org,comparison:{enquiryId}}}),customerPrice:await tx.customerPriceReply.count({where:{organizationId:org,messageId}}),
   // Only a first-attempt retired read with a settled lease can be ignored.
   // Frozen sends, unknown outcomes, prior attempts, and active/unknown job types stay blockers.
   active:await tx.backgroundJob.count({where:{organizationId:org,status:{notIn:["COMPLETED","FAILED","CANCELLED"]},NOT:{status:"PARKED",type:{in:["EXTRACT_ENQUIRY","REPROCESS_DOCUMENTS","CHECK_INVENTORY","CHECK_INVENTORY_BATCH"]},attempts:1,progress:RETIRED_PROCUREMENT_REASON,lockedBy:null,leaseExpiresAt:null,lastError:null},OR:[{payloadJson:{contains:enquiryId}},{payloadJson:{contains:messageId}}]}}),
@@ -93,8 +103,8 @@ async function snapshot(tx:Tx,org:string,request:Request){
  // Compare the reviewed source, exact row state, policy, original grant, freeze
  // payload and terminal discoveries, not just counts. This digest contains no raw data.
  const oldGrant=await settings(tx,org,caseOriginalGrantKey(messageId));
- const digest=sha(JSON.stringify(["legacy-workbook-takeover-v1",plan.digest,m.rawMeta,m.bodyHash,m.subject,m.classification,m.classificationSource,m.processingStatus,f.storagePath,f.filename,e.items,plans,discovery,policy.value,sourcing.pausedAt.toISOString(),sourcing.updatedAt,oldGrant?.value??null,ancillary]));
- return {digest,record,plan,originals,e,m,plans,discovery,originalHash:f.sha256};
+ const digest=sha(JSON.stringify(["legacy-workbook-takeover-v1",plan.digest,m.rawMeta,m.bodyHash,m.subject,m.classification,m.classificationSource,m.processingStatus,f.storagePath,f.filename,e.items,plans,discovery,policy.value,sourcing.pausedAt.toISOString(),sourcing.updatedAt,oldGrant?.value??null,ancillary,allocations]));
+ return {digest,record,plan,originals,e,m,plans,discovery,allocations,originalHash:f.sha256};
 }
 /** Read-only owner-facing preview. Does not mutate the enquiry or return customer data. */
 export async function previewLegacyWorkbookTakeover(request:Request){
@@ -144,6 +154,15 @@ export async function commitLegacyWorkbookTakeover(request:Commit){
   // Empty frozen plan cannot confer authority; retire status only and retain its
   // original digest/content. Previous terminal skip receipts stay visible.
   for(const p of s.plans){const n=await tx.sourcingOutreachPlan.updateMany({where:{organizationId:org,enquiryId,id:p.id,status:"FROZEN",hash:p.hash,updatedAt:p.updatedAt,lineCount:0,supplierCount:0},data:{status:"SUPERSEDED"}});if(n.count!==1)return fail("STALE_PLAN")}
+  // Retain the entire old allocation and its line receipts. Only an independently
+  // checked zero-effect diagnostic becomes superseded, never a released plan.
+  for(const p of s.allocations){
+   const n=await tx.sourcingAllocationPlan.updateMany({where:{organizationId:org,enquiryId,id:p.id,status:"CANDIDATE",inputHash:p.inputHash,
+    version:p.version,releasedAt:null,invalidatedAt:null,linesJson:p.linesJson,coverageJson:p.coverageJson,solverJson:p.solverJson,
+    suppliersJson:p.suppliersJson,overridesJson:p.overridesJson,exclusionsJson:p.exclusionsJson},data:{status:"SUPERSEDED"}});
+   if(n.count!==1)return fail("STALE_PLAN");
+   await tx.auditLog.create({data:{organizationId:org,actorId:actor,actorLabel:"owner",action:"enquiry.workbook_handoff_inert_allocation",entityType:"SourcingAllocationPlan",entityId:p.id,metaJson:JSON.stringify({priorHash:sha(JSON.stringify(p)),handoffDigest:s.digest,authorityGranted:false,retainedRows:p.lines.length})}});
+  }
   await tx.appSetting.createMany({data:[
    {organizationId:org,key:ownerKey(enquiryId),value:JSON.stringify({version:src.sourceVersion,revision:0,calls:0,charge:0,last:"HANDOFF_PENDING_SOURCE_REVIEW",history:[]})},
    {organizationId:org,key:runKey(enquiryId),value:JSON.stringify({version:1,engine:"RESPONSES",sourceVersion:src.sourceVersion,phase:"READING",calls:0,read:false,demand:true,stock:false,uncheckedRows:s.originals.length,lastCode:"HANDOFF_PREBOUND_SOURCE_NO_MODEL_RECEIPT"})},

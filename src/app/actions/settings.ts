@@ -23,6 +23,8 @@ import { retryJob } from "@/lib/workflow/jobs";
 import { drainScheduledWork, newScheduledInvocationId } from "@/lib/workflow/scheduled";
 import { getOrgLimits, saveOrgLimits } from "@/lib/limits";
 import { nativeReadingPreview, provisionNativeReading, restoreVerifiedNativeReadingForSetup, provisionPausedSalesReading, revokePausedSalesReading } from "@/lib/procurement/existingTenantIntakePolicy";
+import { nativeCommercialPreview } from "@/lib/procurement/nativeCommercialConsent";
+import { nativeSupplierOutreachSetup } from "@/lib/procurement/durableOutreachOwner";
 import { getOnboardingReadiness } from "@/lib/onboarding/readiness";
 import { resolveTimezone } from "@/lib/timezones";
 import { BILLABLE_SERVICES, BILLING_UNITS } from "@/lib/sourcing/research/costs";
@@ -715,11 +717,13 @@ export async function revokePausedSalesReadingAction(){
 export async function completeOnboardingAction() {
   const user = await authorizeOwner();
   if (!user) redirect("/login");
-  const { org, canComplete } = await getOnboardingReadiness();
+  const { org, canComplete, splitEmail } = await getOnboardingReadiness();
   if (!org || !canComplete) redirect("/onboarding?incomplete=1");
   const reading=await nativeReadingPreview(user);
   if(reading?.status==="AUTO_UPGRADE"&&!await restoreVerifiedNativeReadingForSetup(user))redirect("/onboarding?reading=changed#business-enquiry-reading");
   if(reading?.status!=="READY"&&reading?.status!=="AUTO_UPGRADE")redirect("/onboarding?reading=needed#business-enquiry-reading");
+  if(splitEmail&&(await nativeCommercialPreview(user))?.status!=="READY")redirect("/onboarding?commercial=needed#commercial-draft-preparation");
+  if(splitEmail&&(await nativeSupplierOutreachSetup(user)).status!=="AUTHORIZED")redirect("/onboarding#supplier-sending-permission");
   await db.organization.updateMany({where:{id:org.id,onboardingCompletedAt:null,status:"ACTIVE"},data:{onboardingCompletedAt:new Date()}});
   await writeAudit({actorId:user.id,actorLabel:user.name,action:"onboarding.completed",entityType:"Organization",entityId:org.id});
   revalidateOrgPath(user.organizationId,"/onboarding");

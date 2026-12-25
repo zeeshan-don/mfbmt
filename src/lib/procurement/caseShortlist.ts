@@ -9,6 +9,7 @@ import {buildPlanPayload,type PlanPayload,type ShortlistNativeCandidate} from ".
 import {caseRequestSource} from "./responsesAgent";
 import {outreachPlanningAllowed} from "./outreachGrant";
 import {STANDING_OUTREACH_POLICY_KEY,standingOutreachPolicySchema} from "./durableOutreachGrant";
+import {SOURCE_FIRST_BASIS,sourceFirstSourcingIntent} from "./sourceFirstCoverage";
 type Tx=Prisma.TransactionClient;
 const hash=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const hex=z.string().regex(/^[a-f0-9]{64}$/),id=z.string().min(1).max(180);
@@ -41,12 +42,13 @@ async function snapshot(tx:Tx,org:string,enquiry:string,v:string):Promise<Snap>{
  const grant=await outreachPlanningAllowed(tx,org,enquiry,"RFQ_INITIAL");if(!grant)throw Error("SHORTLIST_OUTREACH_GRANT_REQUIRED");
  const raw=new Map<string,{limit:number;candidates:ShortlistNativeCandidate[]}>(),now=Date.now();
  const plan=await buildPlanPayload(enquiry,tx,{observe:(lineId,limit,candidates)=>{raw.set(lineId,{limit,candidates});}});
- const items=await tx.enquiryItem.findMany({where:{organizationId:org,enquiryId:enquiry,retiredAt:null},select:{id:true,sourceKey:true,matchedStockJson:true}});
+ const [items,company]=await Promise.all([tx.enquiryItem.findMany({where:{organizationId:org,enquiryId:enquiry,retiredAt:null}}),tx.organization.findUnique({where:{id:org},select:{inventoryMode:true}})]);
  const lines:Line[]=[],stamps:unknown[]=[];
  for(const line of plan.lines.filter(x=>x.toSource>0).sort((a,b)=>a.lineNo-b.lineNo)){
-  const r=items.find(i=>i.id===line.enquiryItemId),coverage=parseJson<{engine?:string;sourceVersion?:string;coverage?:{checkedAt?:string;toSource?:number}}>(r?.matchedStockJson??null,{});
+  const r=items.find(i=>i.id===line.enquiryItemId),coverage=parseJson<{engine?:string;sourceVersion?:string;coverage?:{checkedAt?:string;toSource?:number;basis?:string}}>(r?.matchedStockJson??null,{});
   const at=Date.parse(coverage.coverage?.checkedAt??"");
-  if(!r||!r.sourceKey?.startsWith("responses:"+s.data!.sourceId+":")||coverage.engine!=="RESPONSES"||coverage.sourceVersion!==v||!(now-at>=0&&now-at<900000)||coverage.coverage?.toSource!==line.toSource)fail("SHORTLIST_STOCK_SCOPE_CHANGED");
+  const policyDemand=r?sourceFirstSourcingIntent(r,{org,enquiryId:enquiry,sourceId:s.data!.sourceId,sourceVersion:v,inventoryMode:company?.inventoryMode},now):null;
+  if(!r||!r.sourceKey?.startsWith("responses:"+s.data!.sourceId+":")||coverage.engine!=="RESPONSES"||coverage.sourceVersion!==v||!(now-at>=0&&now-at<900000)||((company?.inventoryMode==="SOURCING_FIRST"||coverage.coverage?.basis===SOURCE_FIRST_BASIS||line.sourceFirstDemandDigest!==undefined)?!policyDemand||line.sourceFirstDemandDigest!==policyDemand.demandDigest||policyDemand.quantity!==line.toSource||line.quantity!==policyDemand.quantity||line.fromStock!==0:coverage.coverage?.toSource!==line.toSource))fail("SHORTLIST_STOCK_SCOPE_CHANGED");
   const group=raw.get(line.enquiryItemId);if(!group||group.limit<1)fail("SHORTLIST_NO_SCOPED_CANDIDATES");
   const options:Option[]=[];
   for(const c of group!.candidates){
@@ -57,7 +59,7 @@ async function snapshot(tx:Tx,org:string,enquiry:string,v:string):Promise<Snap>{
   }
   options.sort((a,b)=>a.candidateId.localeCompare(b.candidateId));
   if(!options.length)fail("SHORTLIST_NO_SCOPED_CANDIDATES");
-  stamps.push([r.sourceKey,line.lineNo,line.description,line.sourceVariant,line.quantity,line.unit,line.fromStock,line.toSource,coverage.coverage?.checkedAt]);lines.push({lineId:r.id,limit:group!.limit,options});
+  stamps.push([r.sourceKey,line.lineNo,line.description,line.sourceVariant,line.quantity,line.unit,line.fromStock,line.toSource,coverage.coverage?.checkedAt,...(policyDemand?[SOURCE_FIRST_BASIS,policyDemand.demandDigest]:[])]);lines.push({lineId:r.id,limit:group!.limit,options});
  }
  if(!lines.length||lines.length>50||lines.reduce((n,l)=>n+l.options.reduce((m,c)=>m+c.evidence.length,0),0)>512)fail("SHORTLIST_CANDIDATE_SCOPE_EMPTY_OR_TOO_LARGE");
  return {version:hash([org,enquiry,v,plan.policyVersion,grant,stamps,lines]),scopeVersion:hash([org,enquiry,v,plan.policyVersion,grant,stamps]),lines,grant};

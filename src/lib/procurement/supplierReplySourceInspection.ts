@@ -1,3 +1,4 @@
+import {readEffectiveNativePolicyJson} from "./nativeCommercialConsent";
 import {createHash} from "node:crypto";
 import type {Prisma} from "@prisma/client";
 import {db} from "../db";
@@ -64,14 +65,14 @@ export async function sourceInspectionAllowed(tx:Tx,i:SourceIdentity,documents:b
  if(!await isActiveV2Case(tx,i.org,i.enquiryId))return false;
  const [box,p,policy,supplier,thread,request,contacts]=await Promise.all([
   tx.mailboxConnection.findFirst({where:{organizationId:i.org,id:i.connectionId,provider:i.provider,role:"PROCUREMENT",status:"CONNECTED",address:{equals:i.mailbox,mode:"insensitive"}}}),
-  tx.appSetting.findFirst({where:{organizationId:i.org,key:"procurement.agent.v1"},select:{value:true}}),
+  readEffectiveNativePolicyJson(tx,i.org),
   tx.sourcingPolicy.findFirst({where:{organizationId:i.org},select:{pausedAt:true,commercialWorkflow:true}}),
   tx.supplier.findFirst({where:{organizationId:i.org,id:i.supplierId,email:{equals:i.sender,mode:"insensitive"},identityStatus:"VERIFIED",status:"ACTIVE",doNotContact:false,bouncedAt:null},select:{id:true}}),
   tx.supplierThread.findFirst({where:{organizationId:i.org,id:i.threadId,enquiryId:i.enquiryId,supplierId:i.supplierId,supplierEmail:{equals:i.sender,mode:"insensitive"}},select:{id:true}}),
   tx.sourcingMessage.findFirst({where:{organizationId:i.org,id:i.requestId,enquiryId:i.enquiryId,threadId:i.threadId,status:"SENT",mailboxRole:"PROCUREMENT",senderAddress:{equals:i.mailbox,mode:"insensitive"},recipient:{equals:i.sender,mode:"insensitive"},kind:{in:["RFQ_INITIAL","RFQ_AMENDMENT"]},outboundMessageId:{not:null}},select:{id:true,outboundMessageId:true,providerMessageId:true,operationKey:true}}),
   tx.contact.findMany({where:{organizationId:i.org,email:{equals:i.sender,mode:"insensitive"}},select:{kind:true,phone:true},take:3})
  ]);
- const scope=parseJson<{enabled?:boolean;processor?:string;allowProcurementText?:boolean;allowProcurementDocuments?:boolean;procurementMailbox?:string}|null>(p?.value??null,null);
+ const scope=parseJson<{enabled?:boolean;processor?:string;allowProcurementText?:boolean;allowProcurementDocuments?:boolean;procurementMailbox?:string}|null>(p,null);
  if(!box||!(await readMailboxSetupState(box)).connected||!scope?.enabled||scope.processor!=="OPENAI_RESPONSES"||scope.allowProcurementText!==true||address(scope.procurementMailbox)!==address(i.mailbox)||documents&&scope.allowProcurementDocuments!==true||!policy||policy.pausedAt||policy.commercialWorkflow!=="OWNER_APPROVAL"||!supplier||!thread||!request||contacts.length>1||contacts.some(c=>c.kind==="CUSTOMER")||(await isSenderExcluded({channel:"EMAIL",from:i.sender})).excluded)return false;
  for(const c of contacts)if(c.phone&&(await isSenderExcluded({channel:"WHATSAPP",from:c.phone})).excluded)return false;
  return !!await tx.outboundMessage.findFirst({where:{organizationId:i.org,id:request.outboundMessageId!,status:"SENT",kind:"SUPPLIER_RFQ",operationKey:request.operationKey,providerMessageId:request.providerMessageId,recipient:{equals:i.sender,mode:"insensitive"}},select:{id:true}});

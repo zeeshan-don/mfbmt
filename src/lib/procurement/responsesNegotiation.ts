@@ -1,45 +1,47 @@
 import type {Prisma} from "@prisma/client";
+import {readEffectiveNativePolicyJson} from "./nativeCommercialConsent";
+import {partnerAuthorityState} from "./signedOfferAuthority";
 import {db} from "../db";
 import {parseJson} from "../json";
 import {enqueueUnattendedMessage,dispatchPendingForEnquiry} from "../unattended/planning";
 import {SUPPLIER_NEGOTIATION_TERMS} from "../unattended/commercialWording";
 import {currentOutreachGrant} from "./outreachGrant";
 import {durableOutreachPermittedEnvironment,isDurableOutreachGrant,renewDurableNegotiationGrant} from "./durableOutreachGrant";
-type Client=Pick<Prisma.TransactionClient,"sourcingOfferVersion"|"supplierThreadLine"|"sourcingMessage"|"sourcingPolicy"|"appSetting"|"organization"|"enquiry">;
+type Client=Prisma.TransactionClient;
 type R={org:string;enquiryId:string;threadId:string;eventId:string;offerIds:string[]};
 type Window={startHour:number;endHour:number;minIntervalMinutes:number;maximumAgeHours:number};
-function windowOk(raw:unknown,tz:string,now:Date){
+export function windowOk(raw:unknown,tz:string,now:Date){
  if(!raw||typeof raw!=="object")return null;const v=raw as Window;
  if(![v.startHour,v.endHour,v.minIntervalMinutes,v.maximumAgeHours].every(Number.isInteger)||v.startHour<0||v.endHour>24||v.startHour>=v.endHour||v.minIntervalMinutes<1||v.minIntervalMinutes>43200||v.maximumAgeHours<1||v.maximumAgeHours>168)return null;
  try{const h=Number(new Intl.DateTimeFormat("en-GB",{timeZone:tz,hour:"2-digit",hourCycle:"h23"}).format(now));return h>=v.startHour&&h<v.endHour?v:null}catch{return null}
 }
 export async function verifiedProposalNegotiation(c:Client,r:R,now=new Date()){
- if(!r.offerIds.length||r.offerIds.length>20||r.offerIds.length!==new Set(r.offerIds).size)return null;
+ if(!r.offerIds.length||r.offerIds.length>50||r.offerIds.length!==new Set(r.offerIds).size)return null;
  const event=await c.sourcingMessage.findFirst({where:{id:r.eventId,organizationId:r.org,enquiryId:r.enquiryId,threadId:r.threadId,kind:"PROCUREMENT_AGENT_REPLY",status:"RECEIVED"}});
  const d=parseJson<{replyId?:string;sourceVersion?:string}|null>(event?.decisionJson??null,null);
  if(!event?.receivedAt||!d?.replyId||!d.sourceVersion)return null;
  const policy=await c.sourcingPolicy.findFirst({where:{organizationId:r.org}});
- const flag=parseJson<{enabled?:boolean;allowNonbindingRfq?:boolean;allowProcurementText?:boolean;negotiationWindow?:Window}|null>((await c.appSetting.findFirst({where:{organizationId:r.org,key:"procurement.agent.v1"}}))?.value??null,null);
+ const flag=parseJson<{enabled?:boolean;allowNonbindingRfq?:boolean;allowProcurementText?:boolean;negotiationWindow?:Window}|null>(await readEffectiveNativePolicyJson(c,r.org),null);
  const org=await c.organization.findFirst({where:{id:r.org},select:{timezone:true}});
  if(!flag?.enabled||!flag.allowNonbindingRfq||!flag.allowProcurementText||policy?.commercialWorkflow!=="OWNER_APPROVAL"||!policy.outreachEnabled||!policy.followUpEnabled||!policy.negotiationEnabled||policy.pausedAt||policy.maxNegotiationRounds<1)return null;
  const window=windowOk(flag.negotiationWindow,org?.timezone??"",now);
  if(!window||event.receivedAt>now||now.getTime()-event.receivedAt.getTime()>window.maximumAgeHours*3600000)return null;
  const enq=await c.enquiry.findFirst({where:{id:r.enquiryId,organizationId:r.org,archivedAt:null},select:{publicRef:true,responseDeadline:true}});
- if(!enq||(enq.responseDeadline&&enq.responseDeadline<=now))return null;
- const rows=await c.sourcingOfferVersion.findMany({where:{organizationId:r.org,enquiryId:r.enquiryId,threadId:r.threadId,id:{in:r.offerIds},status:"PROPOSED",responseStatus:"QUOTED",eligible:false,sourceReplyId:d.replyId},orderBy:{enquiryItemId:"asc"}});
+ if(!enq||(enq.responseDeadline&&enq.responseDeadline<=now)||await c.customerQuotation.findFirst({where:{organizationId:r.org,enquiryId:r.enquiryId,status:{in:["DRAFT","AWAITING_APPROVAL","APPROVED","SENT"]}},select:{id:true}}))return null;
+ const rows=await c.sourcingOfferVersion.findMany({where:{organizationId:r.org,enquiryId:r.enquiryId,threadId:r.threadId,id:{in:r.offerIds},responseStatus:"QUOTED",OR:[{status:"PROPOSED",eligible:false},{status:"VALID",eligible:true,matchStatus:"EXACT"}],sourceReplyId:d.replyId},orderBy:{enquiryItemId:"asc"}});
  if(rows.length!==r.offerIds.length)return null;
  const details=[];
  for(const o of rows){
   const proof=parseJson<{sourceVersion?:string}>(o.evidenceJson,{});
   const latest=await c.sourcingOfferVersion.findFirst({where:{organizationId:r.org,enquiryId:r.enquiryId,threadId:r.threadId,enquiryItemId:o.enquiryItemId},orderBy:{version:"desc"},select:{id:true}});
   const line=await c.supplierThreadLine.findFirst({where:{organizationId:r.org,threadId:r.threadId,enquiryItemId:o.enquiryItemId,state:{not:"REMOVED"}},select:{lineNo:true}});
-  if(!line||latest?.id!==o.id||!o.unitPrice||!o.currency||proof.sourceVersion!==d.sourceVersion)return null;
+  if(!line||latest?.id!==o.id||!o.unitPrice||!o.currency||proof.sourceVersion!==d.sourceVersion||o.status==="VALID"&&await partnerAuthorityState(c,o)!=="VERIFIED")return null;
   details.push(line.lineNo);
  }
  return {lineNos:details.sort((a,b)=>a-b),enq,policy,window,event};
 }
 type ReplyLease={jobId:string;workerId:string;attempt:number};
-async function verifiedDurableInitial(tx:Prisma.TransactionClient,r:R,event:{decisionJson:string;recipient:string;senderAddress:string|null;receivedAt:Date|null},senderAddress:string){
+export async function verifiedDurableInitial(tx:Prisma.TransactionClient,r:R,event:{decisionJson:string;recipient:string;senderAddress:string|null;receivedAt:Date|null},senderAddress:string){
  const d=parseJson<{requestId?:string}>(event.decisionJson,{});
  if(!d.requestId||!event.receivedAt||event.senderAddress!==senderAddress)return null;
  const request=await tx.sourcingMessage.findFirst({where:{id:d.requestId,organizationId:r.org,enquiryId:r.enquiryId,threadId:r.threadId,kind:"RFQ_INITIAL",status:"SENT",recipient:event.recipient,senderAddress,mailboxRole:"PROCUREMENT",sentAt:{lt:event.receivedAt},providerMessageId:{not:null},providerThreadId:{not:null},outboundMessageId:{not:null}}});

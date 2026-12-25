@@ -14,6 +14,7 @@ import {readVerifiedWorkbookResearchConsent} from "./existingTenantIntakePolicy"
 import {enqueueJob} from "../workflow/jobs";
 import {aiBudgetStatus} from "../limits";
 import {nativeModelPreflight} from "./modelReadiness";
+import {inertHistoricalAllocation} from "./inertHistoricalAllocation";
 type Tx=Prisma.TransactionClient;
 const hash=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex"),bytesHash=(v:Buffer)=>createHash("sha256").update(v).digest("hex"),hex=(v:unknown):v is string=>typeof v==="string"&&/^[a-f0-9]{64}$/.test(v);
 export const workbookResearchPromotionKey=(id:string)=>"procurement.workbook.research-promotion.v1:"+id;
@@ -27,13 +28,25 @@ const auditName="enquiry.workbook_research_promoted";
 const jobKey=(id:string,digest:string)=>"workbook-research-promotion:"+id+":"+digest;
 const stableRows=(rows:Awaited<ReturnType<Tx["enquiryItem"]["findMany"]>>)=>rows.map(r=>{const {updatedAt:_updated,inventoryStatus:_status,quantityFromStock:_from,quantityToSource:_to,inventoryCheckedAt:_checked,stockIsStale:_stale,stockMatchStatus:_match,matchedProductId:_product,matchedStockJson:_evidence,...source}=r;return source});
 const currentStock=(rows:Awaited<ReturnType<Tx["enquiryItem"]["findMany"]>>)=>rows.map(r=>[r.id,r.inventoryStatus,r.quantityFromStock,r.quantityToSource,r.inventoryCheckedAt,r.matchedStockJson,r.matchedProductId,r.stockMatchStatus,r.stockIsStale]);
-async function noEffects(tx:Tx,org:string,id:string,sourceId:string,rowIds:string[]){
- const w={organizationId:org,enquiryId:id};const effects=await Promise.all([
-  tx.supplierThread.count({where:w}),tx.sourcingMessage.count({where:w}),tx.sourcingOfferVersion.count({where:w}),tx.supplierOffer.count({where:{organizationId:org,enquiryItemId:{in:rowIds}}}),tx.supplierQuote.count({where:{organizationId:org,OR:[{enquiryId:id},{enquiryItemId:{in:rowIds}}]}}),tx.approval.count({where:w}),tx.customerQuotation.count({where:w}),tx.salesOrder.count({where:w}),tx.priceComparison.count({where:w}),tx.decisionPackage.count({where:w}),tx.buyerOffer.count({where:w}),tx.stockReservation.count({where:{organizationId:org,enquiryItemId:{in:rowIds}}}),tx.sourcingAllocationPlan.count({where:w}),tx.sourcingCandidateEvidence.count({where:w}),tx.researchRun.count({where:w}),tx.sourcingDemand.count({where:w}),tx.sourcingBatchLineAllocation.count({where:w}),tx.procurementEmailMessage.count({where:{organizationId:org,OR:[{enquiryId:id},{enquiryItemId:{in:rowIds}}]}}),tx.commercialFinding.count({where:{organizationId:org,comparison:{enquiryId:id}}}),tx.searchSession.count({where:{organizationId:org,enquiryItemId:{in:rowIds}}}),tx.specFieldHistory.count({where:{organizationId:org,enquiryItemId:{in:rowIds}}}),tx.customerPriceReply.count({where:{organizationId:org,messageId:sourceId}}),tx.outboundMessage.count({where:{organizationId:org,OR:[{relatedId:{in:[id,sourceId,...rowIds]}},{operationKey:{contains:id}},{metadataJson:{contains:id}}]}})
+async function noEffects(tx:Tx,org:string,id:string,sourceId:string,rows:Awaited<ReturnType<Tx["enquiryItem"]["findMany"]>>,repairDigest:string,actorId:string){
+ const w={organizationId:org,enquiryId:id},rowIds=rows.map(r=>r.id);const effects=await Promise.all([
+  tx.supplierThread.count({where:w}),tx.sourcingMessage.count({where:w}),tx.sourcingOfferVersion.count({where:w}),tx.supplierOffer.count({where:{organizationId:org,enquiryItemId:{in:rowIds}}}),tx.supplierQuote.count({where:{organizationId:org,OR:[{enquiryId:id},{enquiryItemId:{in:rowIds}}]}}),tx.approval.count({where:w}),tx.customerQuotation.count({where:w}),tx.salesOrder.count({where:w}),tx.priceComparison.count({where:w}),tx.decisionPackage.count({where:w}),tx.buyerOffer.count({where:w}),tx.stockReservation.count({where:{organizationId:org,enquiryItemId:{in:rowIds}}}),tx.sourcingBaseline.count({where:w}),tx.sourcingCandidateEvidence.count({where:w}),tx.researchRun.count({where:w}),tx.sourcingDemand.count({where:w}),tx.sourcingBatchLineAllocation.count({where:w}),tx.procurementEmailMessage.count({where:{organizationId:org,OR:[{enquiryId:id},{enquiryItemId:{in:rowIds}}]}}),tx.commercialFinding.count({where:{organizationId:org,comparison:{enquiryId:id}}}),tx.searchSession.count({where:{organizationId:org,enquiryItemId:{in:rowIds}}}),tx.specFieldHistory.count({where:{organizationId:org,enquiryItemId:{in:rowIds}}}),tx.customerPriceReply.count({where:{organizationId:org,messageId:sourceId}}),tx.outboundMessage.count({where:{organizationId:org,OR:[{relatedId:{in:[id,sourceId,...rowIds]}},{operationKey:{contains:id}},{metadataJson:{contains:id}}]}})
  ]);if(effects.some(Boolean))return null;
  const discovery=await tx.sourcingDiscoveryLine.findMany({where:w,orderBy:{id:"asc"}}),plans=await tx.sourcingOutreachPlan.findMany({where:w,orderBy:{id:"asc"}});
  if(discovery.some(d=>d.status!=="SKIPPED"||!rowIds.includes(d.enquiryItemId))||plans.some(p=>{const x=parseJson<{lines?:unknown[];suppliers?:unknown[]}>(p.planJson,{});return p.status!=="SUPERSEDED"||p.lineCount!==0||p.supplierCount!==0||x.lines?.length!==0||x.suppliers?.length!==0;}))return null;
- return hash([effects,discovery,plans]);
+ // A retained, superseded diagnostic is not an effect. Bind it to the exact
+ // audited repair and prove its full original payload remains unchanged.
+ const allocations=await tx.sourcingAllocationPlan.findMany({where:w,include:{lines:{orderBy:[{lineNo:"asc"},{id:"asc"}]}},orderBy:{id:"asc"}});
+ const receipts=[];
+ if(allocations.length>1)return null;
+ for(const p of allocations){
+  if(p.status!=="SUPERSEDED"||!inertHistoricalAllocation({...p,status:"CANDIDATE"},org,id,rows)||
+   await tx.stockReservation.count({where:{organizationId:org,idempotencyKey:{startsWith:"sourcing:plan:"+p.id+":"}}}))return null;
+  const metaJson=JSON.stringify({priorHash:hash({...p,status:"CANDIDATE"}),handoffDigest:repairDigest,authorityGranted:false,retainedRows:p.lines.length});
+  const a=await tx.auditLog.findFirst({where:{organizationId:org,actorId,action:"enquiry.workbook_handoff_inert_allocation",entityType:"SourcingAllocationPlan",entityId:p.id,metaJson},select:{id:true}});
+  if(!a)return null;receipts.push(a.id);
+ }
+ return allocations.length?hash([effects,discovery,plans,allocations,receipts]):hash([effects,discovery,plans]);
 }
 async function validated(tx:Tx,org:string,id:string,actorId:string,sourceId?:string){
  const [repairRow,triageRow,e,p]=await Promise.all([key(tx,org,kRepair(id)),key(tx,org,kTriage(id)),tx.enquiry.findFirst({where:{organizationId:org,id,archivedAt:null,isDemo:false,channel:"EMAIL",classification:"RFQ",status:{in:["EXTRACTING","READY","SOURCING"]}}}),tx.sourcingPolicy.findFirst({where:{organizationId:org}})]);
@@ -61,7 +74,7 @@ async function validated(tx:Tx,org:string,id:string,actorId:string,sourceId?:str
   if(r.lineNo!==i+1||r.retiredAt||r.reviewStatus!=="PENDING"||r.specSource!=="EXTRACTED"||r.specConfirmedAt||r.approvedOfferId||r.sourcingStatus!=="NOT_STARTED"||r.description!==o.cells[1]||r.rawText!==o.cells.join("\t")||r.quantity!==Number(o.cells[2])||r.unit!==(procurementUnit(o.cells[3])??null)||r.sourceKey!=="responses:"+msg.id+":d:"+f.id+":"+(i+1)||r.sourceRef!=="attachment:"+f.id+"#row="+o.locator.row||proof.engine!=="RESPONSES"||proof.sourceId!==msg.id||proof.sourceVersion!==mark.sourceVersion||proof.sourceLine!==i+1||proof.level!=="VERIFIED_OFFICE_CELLS"||proof.quantityText!==o.cells[2]||proof.unitText!==o.cells[3]||proof.descriptionEvidence!==o.cells[1]||proof.office?.attachmentId!==f.id||proof.office.sha256!==f.sha256||proof.office.rowDigest!==o.digest||proof.office.locator.row!==o.locator.row||proof.handoff?.digest!==repair.digest)return null;
   const fields={category:null,brand:null,size:null,material:null,grade:null,pressureRating:null,schedule:null,standard:null,industrialSpecJson:null,fastenerSpecJson:null,fastenerType:null,diameter:null,threadSeries:null,pitchMm:null,lengthMm:null,propertyClass:null,finish:null,...(o.technical??{})};if(Object.entries(fields).some(([k,v])=>r[k as keyof typeof r]!==v))return null;
  }
- const rowIds=rows.map(r=>r.id),effects=await noEffects(tx,org,id,msg.id,rowIds);if(!effects)return null;
+ const rowIds=rows.map(r=>r.id),effects=await noEffects(tx,org,id,msg.id,rows,repair.digest,actorId);if(!effects)return null;
  const frozen:Frozen={org,enquiryId:id,sourceId:msg.id,sourceVersion:mark.sourceVersion,attachmentId:f.id,originalSha:f.sha256,repairDigest:hash(repairRow!.value),triageDigest:hash(triageRow!.value),rowDigest:hash(stableRows(rows)),priorEffectsDigest:effects,readConsentDigest:read.consentDigest,policyDigest:read.policyDigest,sourcingDigest:hash(p),resumeAuditId:resume.id,actorId,rowIds};
  return {frozen,repair,rows,mark,resumeAt:resume.createdAt};
 }

@@ -167,7 +167,7 @@ async function documentView(raw:Buffer,format:string,allowIsolatedBuyerHeading=f
 
 /** Read-only projection for the elected agent. Caller's leased case frame also revalidates
  * source/version + processing grant before inference; never persist the projection in audit logs. */
-export async function inspectCaseOriginal(org:string,enquiryId:string,src:Source,args:unknown):Promise<Result>{
+export async function inspectCaseOriginal(org:string,enquiryId:string,src:Source,args:unknown,tx?:Prisma.TransactionClient):Promise<Result>{
  const req=request.safeParse(args);
  if(!req.success||!id.safeParse(src.sourceId).success||!digest.safeParse(src.sourceVersion).success||
     !Array.isArray(src.attachments)||src.attachments.length>24)return no("ORIGINAL_REQUEST_INVALID");
@@ -177,9 +177,9 @@ export async function inspectCaseOriginal(org:string,enquiryId:string,src:Source
  if(!isImage&&!docs.has(a.mediaType))return no("ORIGINAL_FORMAT_NOT_SUPPORTED");
  if(!Number.isSafeInteger(a.bytes)||a.bytes<1||a.bytes>(isImage?6*1024*1024:160*1024))return no("ORIGINAL_SIZE_OUTSIDE_LIMIT");
  try{
-  const f=await authorized(org,enquiryId,src,a);if(!f)return no("ORIGINAL_NOT_AUTHORIZED");
+  const f=await authorized(org,enquiryId,src,a,tx);if(!f)return no("ORIGINAL_NOT_AUTHORIZED");
   if(f.packetScope){
-   const proof=await (await import("./authoredOfficePacket")).resolveAuthoredOfficePacket(org,enquiryId,src);
+   const proof=await (await import("./authoredOfficePacket")).resolveAuthoredOfficePacket(org,enquiryId,src,tx);
    if(proof.kind!=="verified")return no("ORIGINAL_NO_SAFE_VIEW");
    if(proof.references.some(r=>r.id===a.id&&r.sha256===a.sha256)){
     const code="ORIGINAL_VERIFIED_REFERENCE",recordIds=[src.sourceId,a.id,a.sha256];return {ok:true,code,recordIds,output:JSON.stringify({ok:true,code,recordIds,sourceId:src.sourceId,sourceVersion:src.sourceVersion,attachmentId:a.id,sha256:a.sha256,proof:"CURRENT_AUTHORED_EXPLICIT_REFERENCE",authority:"VERIFIED_EXCLUSION_ONLY",commercialUsable:false,demandVerified:false})};
@@ -189,7 +189,7 @@ export async function inspectCaseOriginal(org:string,enquiryId:string,src:Source
    return {ok:true,code,recordIds,output:JSON.stringify({ok:true,code,recordIds,sourceId:src.sourceId,sourceVersion:src.sourceVersion,attachmentId:a.id,sha256:a.sha256,authority:"UNTRUSTED_EVIDENCE_ONLY",commercialUsable:false,demandVerified:false,kind:"NATIVE_DOCUMENT_CELLS",rows:proof.office.rows.map(r=>({row:r.locator.row,sheet:r.locator.sheet,page:null,cells:r.cells.map((text,i)=>({address:r.locator.addresses[i],text}))}))})};
   }
   if(!f.packetScope&&src.attachments.length===2&&!isImage&&f.mode==="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA"){
-   const packet=await (await import("./deterministicOfficePacket")).resolveDeterministicOfficePacket(org,enquiryId,src);
+    const packet=await (await import("./deterministicOfficePacket")).resolveDeterministicOfficePacket(org,enquiryId,src,tx);
    if(packet){
     if(packet.references.some(r=>r.id===a.id&&r.sha256===a.sha256)){
      const code="ORIGINAL_VERIFIED_REFERENCE",recordIds=[src.sourceId,a.id,a.sha256];return {ok:true,code,recordIds,output:JSON.stringify({ok:true,code,recordIds,sourceId:src.sourceId,sourceVersion:src.sourceVersion,attachmentId:a.id,sha256:a.sha256,proof:"CURRENT_PACKET_TECHNICAL_REFERENCE",authority:"VERIFIED_EXCLUSION_ONLY",commercialUsable:false,demandVerified:false})};
@@ -209,7 +209,7 @@ export async function inspectCaseOriginal(org:string,enquiryId:string,src:Source
   const projection=!excluded&&isImage?await imageView(raw,d.format):null;
   const cells=!excluded&&!isImage?await documentView(raw,d.format,f.isolatedBuyerHeading):null;
   if(!excluded&&!projection&&!cells)return no("ORIGINAL_NO_SAFE_VIEW");
-  const fresh=await authorized(org,enquiryId,src,a);
+  const fresh=await authorized(org,enquiryId,src,a,tx);
   if(!fresh||fresh.mode!==f.mode||fresh.native!==f.native||fresh.path!==f.path||fresh.filename!==f.filename||fresh.isolatedBuyerHeading!==f.isolatedBuyerHeading)return no("ORIGINAL_AUTHORITY_CHANGED");
   if(excluded){const code="ORIGINAL_VERIFIED_DECORATION",recordIds=[src.sourceId,a.id,a.sha256];return {ok:true,code,recordIds,output:JSON.stringify({ok:true,code,recordIds,sourceId:src.sourceId,sourceVersion:src.sourceVersion,attachmentId:a.id,sha256:a.sha256,proof:excluded,authority:"VERIFIED_EXCLUSION_ONLY",commercialUsable:false,demandVerified:false})};}
   const code=projection?"ORIGINAL_RASTER_EVIDENCE":"ORIGINAL_CELL_EVIDENCE",recordIds=[a.id];

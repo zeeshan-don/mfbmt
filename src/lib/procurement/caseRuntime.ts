@@ -151,7 +151,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    // Serializes the new planner's budget admission across all this tenant's cases.
    await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id"=${tenant} FOR UPDATE`;
    await tx.$queryRaw`SELECT "organizationId" FROM "SourcingPolicy" WHERE "organizationId"=${tenant} FOR UPDATE`;
-   await tx.$queryRaw`SELECT "key" FROM "AppSetting" WHERE "organizationId"=${tenant} AND "key" IN ('procurement.agent.v1','procurement.reading-consent.v1','procurement.paused-sales-reading-consent.v1','commercial.limits') FOR UPDATE`;
+   await tx.$queryRaw`SELECT "key" FROM "AppSetting" WHERE "organizationId"=${tenant} AND "key" IN ('procurement.agent.v1','procurement.reading-consent.v1','procurement.paused-sales-reading-consent.v1','procurement.commercial-consent.v1','commercial.limits') FOR UPDATE`;
    const m=await pinned(tx,claim),v=await current(tx,m);
    if(!v||v.fp!==m.eventFingerprint)return "CASE_AUTHORITY_CHANGED";
    const hosted=await hostedSearchCaseSpend(tx,tenant,sc.enquiry);
@@ -240,10 +240,10 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    if(verdict.kind!=="correct")throw new CasePreflightHold("GOVERNOR_"+verdict.code);
    const correction=fresh.options.find(x=>x.id===verdict.actionId);if(!correction)throw new CasePreflightHold("GOVERNOR_TARGET_CHANGED");
    const selected=tools.filter(x=>x.name===correction.tool||x.name==="wait_for_case_event");
-   const result=await billed(main,[...input,{role:"user",content:JSON.stringify({governorDirective:{action:correction.tool,caseEventId:correction.event,caseSourceVersion:correction.version,lineId:correction.line},instruction:"Current evidence review authorizes only this corrective check or a wait; it does not authorize a send."})}],selected,claim);
+   const result=await billed(main,[...input,{role:"user",content:JSON.stringify({governorDirective:{action:correction.tool,caseEventId:correction.event,caseSourceVersion:correction.version,lineId:correction.line},instruction:correction.tool==="supplier_ask_supplier_clarification"?"The Governor identified one nonbinding clarification as a possible correction. Only choose this exact scoped action or wait; existing owner outreach authority, never the Governor, determines whether delivery is allowed. No new recipient, purchase or commercial commitment.":"Current evidence review authorizes only this corrective check or a wait; it does not authorize a send."})}],selected,claim);
    if(result.calls.length!==1)throw new CasePreflightHold("CORRECTIVE_ACTION_NOT_SELECTED");
    const call=result.calls[0];if(call.name!=="wait_for_case_event"){const args=parseJson<{caseEventId?:string;caseSourceVersion?:string;lineIds?:unknown}>(call.arguments,{});
-    if(call.name!==correction.tool||args.caseEventId!==correction.event||args.caseSourceVersion!==correction.version||(correction.line===null?(correction.tool!=="request_read_request"||Object.keys(args).length!==2):("lineIds" in args&&(!Array.isArray(args.lineIds)||args.lineIds.length!==1||args.lineIds[0]!==correction.line))))throw new CasePreflightHold("CORRECTIVE_ACTION_OUT_OF_SCOPE");
+    if(call.name!==correction.tool||args.caseEventId!==correction.event||args.caseSourceVersion!==correction.version||(correction.line===null?(!["request_read_request","supplier_ask_supplier_clarification"].includes(correction.tool)||Object.keys(args).length!==2):("lineIds" in args&&(!Array.isArray(args.lineIds)||args.lineIds.length!==1||args.lineIds[0]!==correction.line))))throw new CasePreflightHold("CORRECTIVE_ACTION_OUT_OF_SCOPE");
     const check=await packet();if(!check||check.snapshotVersion!==fresh.snapshotVersion)throw new CasePreflightHold("GOVERNOR_EVIDENCE_CHANGED");
     selectedGovernor={version:fresh.snapshotVersion,id:correction.id};
    }return result;
@@ -274,7 +274,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
     // pinned before any local source effects are committed.
     await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id"=${tenant} FOR UPDATE`;
     await tx.$queryRaw`SELECT "organizationId" FROM "SourcingPolicy" WHERE "organizationId"=${tenant} FOR UPDATE`;
-    await tx.$queryRaw`SELECT "key" FROM "AppSetting" WHERE "organizationId"=${tenant} AND "key" IN ('procurement.agent.v1','procurement.reading-consent.v1','procurement.paused-sales-reading-consent.v1','commercial.limits') FOR UPDATE`;
+    await tx.$queryRaw`SELECT "key" FROM "AppSetting" WHERE "organizationId"=${tenant} AND "key" IN ('procurement.agent.v1','procurement.reading-consent.v1','procurement.paused-sales-reading-consent.v1','procurement.commercial-consent.v1','commercial.limits') FOR UPDATE`;
     if(pre.paused)await tx.$queryRaw`SELECT "id" FROM "MailboxConnection" WHERE "organizationId"=${tenant} AND "role"='SALES' FOR UPDATE`;
     const m=await pinned(tx,claim),p=await policy(tx),pause=(await tx.sourcingPolicy.findFirst({where:{organizationId:tenant},select:{pausedAt:true}}))?.pausedAt;
     if(!enabled()||!p.success||m.pending?.stage!=="EXECUTING")throw new CasePreflightHold("CASE_AUTHORITY_CHANGED");
@@ -294,7 +294,11 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    lastWasOk=result.outcome.ok;lastCode=result.outcome.code;lastRefs=result.outcome.refs;return result;
   },
   close:(_,claim,code,proof)=>locked(async tx=>{const m=await pinned(tx,claim);
-   if(code==="WAITING"){const cur=await current(tx,m);if(!proof||!cur||cur.fp!==m.eventFingerprint||!cur.f.waits?.some(d=>d.dependencyId===proof.dependencyId&&d.wakeOn===proof.wakeOn))throw new CasePreflightHold("CASE_SNAPSHOT_SUPERSEDED");await audit(tx,"WAIT_DEPENDENCY",{dependencyId:proof.dependencyId,wakeOn:proof.wakeOn,dueAt:proof.dueAt})}
+   if(code==="WAITING"){const cur=await current(tx,m);if(!proof||!cur||cur.fp!==m.eventFingerprint||!cur.f.waits?.some(d=>d.dependencyId===proof.dependencyId&&d.wakeOn===proof.wakeOn))throw new CasePreflightHold("CASE_SNAPSHOT_SUPERSEDED");await audit(tx,"WAIT_DEPENDENCY",{dependencyId:proof.dependencyId,wakeOn:proof.wakeOn,dueAt:proof.dueAt});
+    // A timer merely wakes the same native case. Only a later model-selected,
+    // source- and consent-bound outbound action may queue a reminder.
+    if(!cur.paused&&["SUPPLIER_REPLY_RECEIVED","SUPPLIER_FOLLOWUP_DUE"].includes(proof.wakeOn))for(const wake of cur.f.waits??[]){const due=Date.parse(wake.dueAt??"");if(wake.wakeOn==="SUPPLIER_FOLLOWUP_DUE"&&Number.isFinite(due)&&due>Date.now())await enqueueJob({type:"EXTRACT_ENQUIRY",payload:{enquiryId:j.enquiryId},idempotencyKey:"case-reminder-due:"+wake.dependencyId,runAfter:new Date(due)},tx);}
+   }
    if(lastPick&&lastCode===code){const file=fileResult(lastFrame,lastPick,code);rememberFile(m,file);m.history.push({...(file?{file}:{}),targetLines:targets(lastPick),event:lastPick.event.id,version:lastPick.event.version,action:lastPick.operation.spec.name,code,ok:lastWasOk,refs:lastRefs});if(lastWasOk&&lastPick.operation.spec.name==="read_customer_acceptance"){m.reads??={};m.reads[lastPick.event.id]=lastPick.event.version}m.history=m.history.slice(-96)}
    if(m.pending?.stage==="MODEL_PENDING"){m.held=true;m.last="MODEL_RECONCILIATION_REQUIRED";m.revision++;await settleNativeIntakeStatus(tx,tenant,j,m,m.last);await write(tx,tenant,key,m);await audit(tx,"HELD",{claim,why:m.last});return;}await settleNativeIntakeStatus(tx,tenant,j,m,code);if(["WAITING","SAFETY_REVIEW_REQUIRED","INVALID_WAIT_REVIEW"].includes(code))m.lastProof=m.eventFingerprint;else delete m.lastProof;delete m.claim;delete m.pending;delete m.eventFingerprint;m.revision++;m.last=code;m.lastWake=j.jobId;await write(tx,tenant,key,m);await audit(tx,"CHECKPOINT",{claim,code,rev:m.revision});lastPick=null;lastReply=null;lastToken=null;lastCode="";selectedGovernor=null;lastRefs=[];}),
  };

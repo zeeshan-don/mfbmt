@@ -8,9 +8,12 @@ import { storageDriver } from "@/lib/storage";
 import { getOrgLimits } from "@/lib/limits";
 import { formatDateTime, formatTime } from "@/lib/format";
 import { JOB_STATUS } from "@/lib/constants";
-import { Badge, Button, Card, CardHeader, Notice, PageHeader, statusTone } from "@/components/ui";
+import { Badge, Button, Card, CardHeader, Notice, PageHeader, statusTone, inputClass } from "@/components/ui";
 import { completeOnboardingAction, authorizeNativeReadingAction, authorizePausedSalesReadingAction, revokePausedSalesReadingAction } from "@/app/actions/settings";
 import { nativeReadingPreview, pausedSalesReadingPreview } from "@/lib/procurement/existingTenantIntakePolicy";
+import { nativeCommercialPreview } from "@/lib/procurement/nativeCommercialConsent";
+import { authorizeCommercialDraftingAction, revokeCommercialDraftingAction } from "@/app/actions/nativeCommercialConsent";
+import { nativeSupplierOutreachSetup } from "@/lib/procurement/durableOutreachOwner";
 
 export const dynamic = "force-dynamic";
 
@@ -27,11 +30,11 @@ type Step = {
 export default async function OnboardingPage({
   searchParams,
 }: {
-  searchParams: Promise<{ incomplete?: string; reading?: string; pausedReading?: string }>;
+  searchParams: Promise<{ incomplete?: string; reading?: string; pausedReading?: string; commercial?: string }>;
 }) {
   const owner=await requireOwner();
   const flags = await searchParams;
-  const [reading,pausedReading]=await Promise.all([nativeReadingPreview(owner),pausedSalesReadingPreview(owner)]);
+  const [reading,pausedReading,commercial,supplierSetup]=await Promise.all([nativeReadingPreview(owner),pausedSalesReadingPreview(owner),nativeCommercialPreview(owner),nativeSupplierOutreachSetup(owner)]);
 
   const [readiness, ai, suppliers, exclusions, jobs] = await Promise.all([
     getOnboardingReadiness(),
@@ -227,7 +230,7 @@ export default async function OnboardingPage({
           <div className="space-y-3 px-4 py-3 text-xs text-soft">
             {flags.reading==="ready"?<Notice tone="ok">The permission is recorded. Existing sending restrictions and any pause are unchanged.</Notice>:flags.reading&&flags.reading!=="needed"?<Notice tone="warn">No new permission was saved. Refresh the connected account details and review the current scope below.</Notice>:null}
             {!reading?<p>A valid connected business channel and a positive AI allowance are needed first. Connect the correct Sales mailbox or WhatsApp Business account. No message or attachment has been released by this setup page.</p>:reading.status==="READY"||reading.status==="AUTO_UPGRADE"?<p>The current business-reading permission is already recorded. Argus uses the native assistant for supported new enquiries. It still checks the original source, configured limits, and company pause before processing.</p>:reading.status==="HELD"?<p>An earlier permission was disabled, changed or could not be verified. We have not restored or broadened it. Contact your Argus operator to review that exact authorization. Connecting another account does not override it.</p>:<>
-              {reading.status==="UPGRADE"?<p>Authorize OpenAI to read business enquiry text from {reading.sales?<strong>{reading.sales}</strong>:null}{reading.whatsapp?" and your previously connected WhatsApp Business channel":null}{reading.procurement?<> and matched supplier text replies from <strong>{reading.procurement}</strong></>:null}. {reading.firstContact?"This includes first-time contacts where your existing policy allows them. ":""}{reading.salesDocuments||reading.salesImages||reading.whatsAppImages?"Relevant original documents or images may be processed only within the currently recorded source scope. ":""}{reading.webResearch?"Technical product details may be used in authorized public research. ":""}The previous restrictions are not widened. This does not release previously held messages or grant a new channel.</p>:<p>Allow OpenAI to inspect incoming business messages from {reading.sales?<strong>{reading.sales}</strong>:null}{reading.sales&&reading.whatsapp?" and ":null}{reading.whatsapp?"your connected WhatsApp Business number":null}, including first-time customers{reading.sales?", and business messages that arrived in this connected Sales inbox while waiting for this permission":""}. Argus identifies new enquiries and relevant originals (such as spreadsheets, PDFs and product images), and separates unrelated messages without asking you to approve each sender. Excluded private messages remain excluded. {reading.procurement?<>On <strong>{reading.procurement}</strong>, OpenAI may read relevant text replies to existing, matched supplier requests. Argus may also inspect unmatched incoming business mail locally to identify what it is, without sending unmatched contents to OpenAI, creating customer or supplier records, or granting sending rights. </>:null}{reading.webResearch?"Public supplier research may use the technical product details. ":""}This permission respects your AED {reading.monthlyAed} monthly AI limit.</p>}
+              {reading.status==="EXTEND_PROCUREMENT"?<p>You previously authorized the Sales inbox <strong>{reading.sales}</strong> before connecting your now-distinct Procurement mailbox <strong>{reading.procurement}</strong>. Confirm that OpenAI may read relevant text replies to exact matched supplier requests on the new mailbox; unmatched incoming business mail may be inspected locally without sending it to OpenAI. Existing Sales reading, attachment, research and AI spending limits remain unchanged; no historical messages are released and no sending right is granted.</p>:reading.status==="UPGRADE"?<p>Authorize OpenAI to read business enquiry text from {reading.sales?<strong>{reading.sales}</strong>:null}{reading.whatsapp?" and your previously connected WhatsApp Business channel":null}{reading.procurement?<> and matched supplier text replies from <strong>{reading.procurement}</strong></>:null}. {reading.firstContact?"This includes first-time contacts where your existing policy allows them. ":""}{reading.salesDocuments||reading.salesImages||reading.whatsAppImages?"Relevant original documents or images may be processed only within the currently recorded source scope. ":""}{reading.webResearch?"Technical product details may be used in authorized public research. ":""}The previous restrictions are not widened. This does not release previously held messages or grant a new channel.</p>:<p>Allow OpenAI to inspect incoming business messages from {reading.sales?<strong>{reading.sales}</strong>:null}{reading.sales&&reading.whatsapp?" and ":null}{reading.whatsapp?"your connected WhatsApp Business number":null}, including first-time customers{reading.sales?", and business messages that arrived in this connected Sales inbox while waiting for this permission":""}. Argus identifies new enquiries and relevant originals (such as spreadsheets, PDFs and product images), and separates unrelated messages without asking you to approve each sender. Excluded private messages remain excluded. {reading.procurement?<>On <strong>{reading.procurement}</strong>, OpenAI may read relevant text replies to existing, matched supplier requests. Argus may also inspect unmatched incoming business mail locally to identify what it is, without sending unmatched contents to OpenAI, creating customer or supplier records, or granting sending rights. </>:null}{reading.webResearch?"Public supplier research may use the technical product details. ":""}This permission respects your AED {reading.monthlyAed} monthly AI limit.</p>}
               <p>This does not authorize supplier emails, purchases or customer quotations. Existing sending permissions and both final owner approvals still apply. A company pause stays in effect.</p>
               <form action={authorizeNativeReadingAction} className="space-y-2">
                 <input type="hidden" name="readingScope" value={reading.stamp}/>
@@ -237,6 +240,61 @@ export default async function OnboardingPage({
             </>}
           </div>
         </Card>
+      </section>
+
+      <section id="commercial-draft-preparation">
+        <Card>
+          <CardHeader title="Prepare customer quotations and purchase drafts" description="Tell Argus your business's commercial terms once. No quotation or purchase is sent without its separate owner approval." />
+          <div className="space-y-3 px-4 py-3 text-xs text-soft">
+            {flags.commercial==="ready"?<Notice tone="ok">Current commercial preparation terms and permission are recorded. Both final approvals remain required.</Notice>:flags.commercial==="revoked"?<Notice tone="ok">Commercial draft preparation permission was removed. Existing documents, reading permission and any automation pause were not changed.</Notice>:flags.commercial?<Notice tone="warn">No new commercial permission was saved. Review the current business accounts, pricing rules and terms, then submit the form again.</Notice>:null}
+            {!commercial?<p>For the complete email procurement workflow, connect two different Sales and Procurement mailboxes, enable their verified read and send access, finish the business-reading permission for both accounts, and configure an automatic pricing or margin rule. Argus cannot guess your commercial terms or use an unverified account.</p>:commercial.status==="READY"?<>
+              <Notice tone="ok">Commercial preparation is authorized for {commercial.sales} and {commercial.procurement}, using {commercial.activePricingRules} current pricing rule(s). Both final approval buttons are still required to release documents. Any pause stays in effect.</Notice>
+              {commercial.previousTerms?<div className="space-y-1"><p>Receiving location: {commercial.previousTerms.receivingLocation}</p><p>Supplier payment terms: {commercial.previousTerms.permittedSupplierPaymentTerms.join("; ")}</p><p>Customer payment and delivery: {commercial.previousTerms.customerQuoteTerms.payment}; {commercial.previousTerms.customerQuoteTerms.delivery}; {commercial.previousTerms.customerQuoteTerms.location}</p><p>Quote validity: {commercial.previousTerms.customerQuoteTerms.validHours/24} days.</p></div>:null}
+              <p>To replace these terms, you can first stop the commercial preparation permission, then review and save a new set.</p>
+              <form action={revokeCommercialDraftingAction}><Button variant="secondary" size="sm">Stop commercial draft preparation</Button></form>
+            </>:<>
+              <p>Allow Argus to process matched supplier commercial replies and relevant attached PDFs received on <strong>{commercial.procurement}</strong>, compare independently verified offers, apply your configured {commercial.currency} pricing rules and prepare sales quotations from <strong>{commercial.sales}</strong> and supplier purchase drafts. This does not allow a supplier email or approve a quotation or purchase. Current outreach restrictions and any pause remain in force. Billing and pricing limits are rechecked.</p>
+              <form action={authorizeCommercialDraftingAction} className="space-y-3">
+                <input type="hidden" name="commercialScope" value={commercial.stamp}/><input type="hidden" name="authorizeCommercial" value="yes"/>
+                <div className="grid gap-3 md:grid-cols-2">
+                  <label>Receiving location for supplier deliveries<input name="receivingLocation" className={`${inputClass} mt-1`} defaultValue={commercial.previousTerms?.receivingLocation??""} placeholder={commercial.reviewAddress??"Your receiving warehouse"} maxLength={280} required /></label>
+                  <label>Permitted supplier payment terms (one exact term per line)<textarea name="supplierPayments" rows={3} className={`${inputClass} mt-1`} defaultValue={commercial.previousTerms?.permittedSupplierPaymentTerms.join("\n")??""} required /></label>
+                  <label>Customer payment terms<input name="customerPayment" className={`${inputClass} mt-1`} defaultValue={commercial.previousTerms?.customerQuoteTerms.payment??""} maxLength={280} required /></label>
+                  <label>Customer delivery terms<input name="customerDelivery" className={`${inputClass} mt-1`} defaultValue={commercial.previousTerms?.customerQuoteTerms.delivery??""} maxLength={280} required /></label>
+                  <label>Customer quotation delivery location<input name="customerLocation" className={`${inputClass} mt-1`} defaultValue={commercial.previousTerms?.customerQuoteTerms.location??""} maxLength={280} required /></label>
+                  <label>Extra delivery days beyond supplier lead time<input name="customerExtraDays" className={`${inputClass} mt-1`} type="number" min={0} max={30} defaultValue={commercial.previousTerms?.customerQuoteTerms.extraDays} required /></label>
+                  <label>Customer quotation validity (days)<input name="customerValidityDays" className={`${inputClass} mt-1`} type="number" min={1} max={90} defaultValue={commercial.previousTerms?commercial.previousTerms.customerQuoteTerms.validHours/24:commercial.reviewValidityDays>=1&&commercial.reviewValidityDays<=90?commercial.reviewValidityDays:undefined} required /></label>
+                </div>
+                <div className="space-y-2 rounded-control border border-line p-3">
+                  <label>Also prepare quotations from confirmed stock<select name="stockEnabled" className={`${inputClass} mt-1`} defaultValue={commercial.previousTerms?.stockQuotationTerms?"yes":"no"}><option value="no">No, not yet</option><option value="yes">Yes, apply the stock terms below</option></select></label>
+                  <p>If you select Yes, fill all five stock terms below. Argus never invents collection, availability or delivery commitments.</p>
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <label>Stock payment terms<input name="stockPayment" className={`${inputClass} mt-1`} maxLength={280} defaultValue={commercial.previousTerms?.stockQuotationTerms?.paymentTerms??""}/></label>
+                    <label>Stock delivery terms<input name="stockDelivery" className={`${inputClass} mt-1`} maxLength={280} defaultValue={commercial.previousTerms?.stockQuotationTerms?.deliveryTerms??""}/></label>
+                    <label>Stock collection location<input name="stockLocation" className={`${inputClass} mt-1`} maxLength={280} defaultValue={commercial.previousTerms?.stockQuotationTerms?.collectionLocation??""}/></label>
+                    <label>Stock readiness (days)<input name="stockReadyDays" className={`${inputClass} mt-1`} type="number" min={0} max={31} defaultValue={commercial.previousTerms?.stockQuotationTerms?.readyInDays}/></label>
+                    <label>Stock quotation validity (days)<input name="stockValidityDays" className={`${inputClass} mt-1`} type="number" min={1} max={90} defaultValue={commercial.previousTerms?.stockQuotationTerms?.validDays}/></label>
+                  </div>
+                </div>
+                <div className="space-y-2 rounded-control border border-line p-3">
+                  <label>Configure supplier negotiation timing<select name="negotiationTiming" className={`${inputClass} mt-1`} defaultValue={commercial.previousTerms?.negotiationWindow?"yes":"no"}><option value="no">No, not yet</option><option value="yes">Yes, use the times below</option></select></label>
+                  <p>Timing uses your company timezone ({commercial.timezone}). This alone does not grant sending rights or activate follow-ups, negotiations or additional rounds. Those still require separate supplier outreach authorization and configured limits.</p>
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <label>Earliest hour (0–23)<input name="negotiationStart" className={`${inputClass} mt-1`} type="number" min={0} max={23} defaultValue={commercial.previousTerms?.negotiationWindow?.startHour}/></label>
+                    <label>Latest hour (1–24, exclusive)<input name="negotiationEnd" className={`${inputClass} mt-1`} type="number" min={1} max={24} defaultValue={commercial.previousTerms?.negotiationWindow?.endHour}/></label>
+                    <label>Minimum minutes between messages<input name="negotiationInterval" className={`${inputClass} mt-1`} type="number" min={1} max={43200} defaultValue={commercial.previousTerms?.negotiationWindow?.minIntervalMinutes}/></label>
+                    <label>Maximum age of supplier quote to negotiate (hours)<input name="negotiationMaxAge" className={`${inputClass} mt-1`} type="number" min={1} max={168} defaultValue={commercial.previousTerms?.negotiationWindow?.maximumAgeHours}/></label>
+                  </div>
+                </div>
+                <Button variant="primary" size="sm">Authorize preparation using these terms</Button>
+              </form>
+            </>}
+          </div>
+        </Card>
+      </section>
+
+      <section id="supplier-sending-permission">
+        <Card><CardHeader title="Automatic supplier email permission" description="Choose bounded permission once for RFQs and optional negotiation or unanswered-RFQ reminders, not separately for every enquiry."/><div className="space-y-2 px-4 py-3 text-xs text-soft">{supplierSetup.status==="AUTHORIZED"?<Notice tone="ok">RFQ permission is recorded; {supplierSetup.negotiation?"nonbinding negotiation is also enabled":"negotiation is not enabled"}; {supplierSetup.reminderDelayHours?`one unanswered-RFQ reminder after ${supplierSetup.reminderDelayHours} hours is permitted`:"unanswered-RFQ reminders are not enabled"}. Actual sends still depend on current source and recipient checks.</Notice>:supplierSetup.status==="PAUSED"?<Notice tone="warn">Company automation is paused. This setup page will not resume it or send supplier emails.</Notice>:<Notice tone="warn">Supplier email permission is not yet active for the connected account.</Notice>}<p>Once your distinct Procurement mailbox is connected, authorize nonbinding supplier messages and choose the number and duration of permitted sends. Select Start automatic supplier RFQs in that form; enable unanswered-RFQ reminders and negotiation only if you want them. This does not release customer quotations or purchase orders and does not remove a pause.</p><a href="/settings#verified-outreach" className="inline-flex rounded-control border border-line px-3 py-2 text-xs">Review supplier email authorization</a></div></Card>
       </section>
 
       {pausedReading?<section id="paused-sales-reading">
@@ -303,10 +361,12 @@ export default async function OnboardingPage({
           ) : null}
           <p className="text-xs text-soft">Finish the business-enquiry reading permission above. Connecting a mailbox does not authorize supplier outreach. You approve customer quotations and purchase orders separately.</p>
           <form action={completeOnboardingAction}>
-            <Button variant="primary" size="sm" disabled={!canComplete||(reading?.status!=="READY"&&reading?.status!=="AUTO_UPGRADE")}>
+            <Button variant="primary" size="sm" disabled={!canComplete||(reading?.status!=="READY"&&reading?.status!=="AUTO_UPGRADE")||!!splitEmail&&(commercial?.status!=="READY"||supplierSetup.status!=="AUTHORIZED")}>
               Mark setup complete
             </Button>
           </form>
+          {splitEmail&&commercial?.status!=="READY"?<p className="text-xs text-muted">Finish the commercial draft preparation terms above for the complete email workflow.</p>:null}
+          {splitEmail&&supplierSetup.status!=="AUTHORIZED"?<p className="text-xs text-muted">Finish the automatic supplier email permission above for the complete email workflow.</p>:null}
           {requiredOutstanding.length > 0 ? (
             <p className="text-[11px] text-muted">Finish the required steps above to enable this button.</p>
           ) : null}

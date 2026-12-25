@@ -456,7 +456,7 @@ export async function processAcceptanceReviewUnattended(input: {
     await addEvent(enquiryId, "customer_acceptance.blocked", { reviewId: review.id, reason, salesOrderId: existingOrder.id });
     return { ok: false, reason };
   }
-  const validity = await checkReleasedPlanValidity(quotation.enquiryId);
+  const validity = await checkReleasedPlanValidity(quotation.enquiryId, quotation.id);
   if (validity.invalidated) {
     const reason = `Released plan was invalidated before acceptance: ${validity.reason}`;
     await addEvent(enquiryId, "customer_acceptance.blocked", { reviewId: review.id, reason });
@@ -537,7 +537,7 @@ export async function ensurePurchaseOrdersForSalesOrder(
     await addEvent(enquiryId, "purchase_order.blocked", { salesOrderId, reason: "No released allocation plan." });
     return [];
   }
-  const validity = await checkReleasedPlanValidity(enquiryId);
+  const validity = await checkReleasedPlanValidity(enquiryId, order.quotationId);
   if (validity.invalidated) {
     await addEvent(enquiryId, "purchase_order.blocked", { salesOrderId, planId: plan.id, reason: validity.reason });
     return [];
@@ -614,7 +614,7 @@ export async function ensurePurchaseOrdersForSalesOrder(
   if(actor.draftOnly){
     const partner=await import("../procurement/partnerPurchase");
     for(const group of newGroups.values()){
-      const facts=await Promise.all(group.lines.map(s=>partner.purchaseFact(db,order.organizationId,enquiryId,s.supplierOfferId,group.supplierId)));
+      const facts=await Promise.all(group.lines.map(s=>partner.purchaseFact(db,order.organizationId,enquiryId,s.supplierOfferId,group.supplierId,order.quotationId)));
       if(facts.some(f=>f?.currency!=="AED"))foreignProposed=true;
       if(facts.some(f=>!f)){await addEvent(enquiryId,"purchase_order.blocked",{salesOrderId,reason:"Current supplier price and shipment evidence could not be verified."});return [];}
       try{const charge=partner.supplierShipmentCharge(facts.filter(f=>f!==null));if(charge){anySupplierShipment=true;group.total+=Number(charge.amount);}}

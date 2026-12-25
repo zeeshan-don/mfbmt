@@ -1,3 +1,4 @@
+import {readEffectiveNativePolicyJson} from "./nativeCommercialConsent";
 import type {Prisma,Approval} from "@prisma/client";
 import {parseJson} from "../json";
 import {isActiveV2Case} from "./activeCaseOwnership";
@@ -62,11 +63,11 @@ export async function nativeApprovalBlock(tx:Prisma.TransactionClient,input:{org
  if(input.stage==="REJECT")return null; // A native owner may decline a draft even during a pause.
  const [policy,settings,box,owner]=await Promise.all([
   tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{commercialWorkflow:true,pausedAt:true}}),
-  tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"},select:{value:true}}),
+  readEffectiveNativePolicyJson(tx,org),
   tx.mailboxConnection.findFirst({where:{organizationId:org,role,address:{equals:canonical(approval.boundSender),mode:"insensitive"},status:"CONNECTED"},select:{id:true}}),
   tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.case.v2:"+approval.enquiryId},select:{value:true}}),
  ]);
- const p=parseJson<{enabled?:boolean;processor?:string;allowCommercialData?:boolean}|null>(settings?.value,null);
+ const p=parseJson<{enabled?:boolean;processor?:string;allowCommercialData?:boolean}|null>(settings,null);
  const m=parseJson<{held?:boolean;last?:string}|null>(owner?.value,null);
  if(policy?.commercialWorkflow!=="OWNER_APPROVAL"||policy.pausedAt||!p?.enabled||p.processor!=="OPENAI_RESPONSES"||p.allowCommercialData!==true||!box||!m||m.held||/SAFETY_REVIEW_REQUIRED|RECONCILIATION_REQUIRED/.test(m.last??""))return "The native procurement case is paused, held, or lacks current commercial authorization. No document was released.";
  if(approval.expiresAt&&approval.expiresAt<=new Date())return "The approved document has expired. Review a current draft.";

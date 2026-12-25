@@ -43,7 +43,9 @@ it("requires explicit current-owner consent to the exact verified source and bud
  expect(await provisionNativeReading(actor,changed!.stamp,true)).toBe("READY");
  expect(await provisionNativeReading(actor,changed!.stamp,true)).toBe("READY");
  const native=JSON.parse((await readPolicy())!.value);
- expect(native).toMatchObject({enabled:true,processor:"OPENAI_RESPONSES",mailbox:"other@controlled.invalid",allowSalesText:true,allowFirstContactTriage:true,allowSalesDocuments:true,allowProcurementText:true,allowUnmatchedProcurementTriage:true,allowPublicResearch:false,allowNonbindingRfq:false,agentFirst:{enabled:true}});
+ // Tool eligibility is separate from read-only mailbox send consent, the active company pause,
+ // and the independently authorized standing dispatch grant. It cannot itself send anything.
+ expect(native).toMatchObject({enabled:true,processor:"OPENAI_RESPONSES",mailbox:"other@controlled.invalid",allowSalesText:true,allowFirstContactTriage:true,allowSalesDocuments:true,allowProcurementText:true,allowUnmatchedProcurementTriage:true,allowPublicResearch:false,allowNonbindingRfq:true,agentFirst:{enabled:true}});
  expect(await tenant(org,()=>db.auditLog.count({where:{organizationId:org,action:"procurement.native_reading_authorized",actorId:own.id}}))).toBe(1);
  const waiting=()=>tenant(org,()=>db.$transaction(tx=>readVerifiedWaitingSalesConsent(tx,org)));
  expect(await waiting()).toMatchObject({actorId:own.id,mailbox:"other@controlled.invalid"});

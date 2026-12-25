@@ -1,3 +1,4 @@
+import { procurementWorkListScope } from "@/lib/enquiries/procurementListScope";
 import { currentIntegrityOnlyEnquiryIds } from "@/lib/enquiries/current-integrity-records";
 import { attachmentIntegrityTitle } from "@/lib/workflow/attachmentIntegrityDiagnostic";
 import { hasPassiveImageIntake } from "@/lib/workflow/passiveImageIntake";
@@ -10,6 +11,7 @@ import { timeAgo } from "@/lib/format";
 import { Badge, EmptyState, inputClass, ButtonLink } from "@/components/ui";
 import { activeProcurementLines } from "@/lib/workflow/procurementReadiness";
 import { businessStageLabel } from "@/lib/commercial/overview";
+import { enquirySenderDisplayInclude, enquiryDisplayNames } from "@/lib/enquiries/senderDisplay";
 
 export const dynamic = "force-dynamic";
 
@@ -100,6 +102,7 @@ export default async function EnquiriesPage({
   const pageRows = await db.enquiry.findMany({
     where: {
       archivedAt: null,
+      ...procurementWorkListScope,
       ...(status ? { status } : {}),
       AND: [filterWhere,
       (query
@@ -128,11 +131,12 @@ export default async function EnquiriesPage({
       },
       quotations: { select: { id: true, status: true, outcome: true, quoteNumber: true, total: true, currency: true }, orderBy: { version: "desc" }, take: 1 },
       salesOrders: { select: { orderNumber: true, status: true }, orderBy: { createdAt: "desc" }, take: 1 },
-      Message: { select: { receivedAt: true } },
+      ...enquirySenderDisplayInclude,
       _count: { select: { items: true } },
     },
   });
 
+  const displayNames=await enquiryDisplayNames(pageRows,user.organizationId);
   const attentionOnly = status === "NEEDS_REVIEW" || filter === "attention" || filter === "clarify";
   const integrityOnly = await currentIntegrityOnlyEnquiryIds(pageRows);
   const enquiries = attentionOnly ? pageRows.filter(e => !hasPassiveProductRouting(e) &&
@@ -222,7 +226,7 @@ export default async function EnquiriesPage({
                     <tr key={enquiry.id} className="border-t border-line/70 transition-colors hover:bg-elevated/40">
                       <td className="px-4 py-3">
                         <Link href={`/enquiries/${enquiry.id}`} className="font-medium text-ink hover:text-accent">
-                          {enquiry.customerName || enquiry.customerPhone || "Unnamed customer"}
+                          {displayNames.get(enquiry.id) ?? "Unnamed customer"}
                         </Link>
                         <span className="mt-0.5 block text-[11px] text-muted">
                           <span className="font-mono">{enquiry.publicRef}</span> · {enquiry.channel.toLowerCase()}

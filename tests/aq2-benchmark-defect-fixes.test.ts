@@ -106,7 +106,12 @@ describe("defect 3: multi-manufacturer shortlist above the standing recipient ca
     await db.sourcingPolicy.create({data:{organizationId:o,outreachEnabled:true,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",maxItemsPerEnquiry:20}});
     await db.appSetting.create({data:{organizationId:o,key:"procurement.agent.v1",value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",allowSalesText:true,allowProcurementText:true,allowNonbindingRfq:true,mailbox:sales,procurementMailbox:sender,agentFirst:{enabled:true,maxCalls:24,maxUsd:3},receivingLocation:"Dubai"})}});
     await db.appSetting.create({data:{organizationId:o,key:STANDING_OUTREACH_POLICY_KEY,value:JSON.stringify({enabled:true,generation:randomUUID(),mailboxConnectionId:proc.id,mailboxAddress:sender,kinds:["RFQ_INITIAL"],maxRecipientsPerEnquiry:12,maxSendsPerEnquiry:24,maxSendsPerDay:100,issuedAt:new Date(Date.now()-1000).toISOString(),expiresAt:new Date(Date.now()+86400000).toISOString(),approvedBy:owner.id})}});
-    const body="Please quote ten industrial lines.",subject="Price request",bh=createHash("sha256").update(body).digest("hex");
+    // The benchmark starts from a synthetic post-extraction snapshot. Supply
+    // actual authored quantity/unit lines so its positive RFQ case carries the
+    // same exact source witness now required of all native commercial quantities.
+    const descriptions=Array.from({length:10},(_,n)=>"Gate valve DN"+(25+n)+" SS316");
+    const authoredRows=descriptions.map((d,n)=>(n+1)+". "+d+" - 10 PCS");
+    const body=["Please quote ten industrial lines.",...authoredRows].join("\n"),subject="Price request",bh=createHash("sha256").update(body).digest("hex");
     const conv=await db.conversation.create({data:{channel:"EMAIL",externalId:randomUUID(),contactId:buyer.id}});
     const e=await db.enquiry.create({data:{publicRef:"ENQ-"+randomUUID(),channel:"EMAIL",conversationId:conv.id,contactId:buyer.id,customerEmail:buyer.email,rawText:body,status:"SOURCING",classification:"RFQ"}});
     const m=await db.message.create({data:{conversationId:conv.id,channel:"EMAIL",externalMessageId:randomUUID(),fromAddress:buyer.email!,toAddress:sales,subject,body,bodyHash:bh,classification:"RFQ",enquiryId:e.id,rawMeta:JSON.stringify({nativeSalesOrigin:{address:sales,provider:"GMAIL",connectionId:mbox.id}})}});
@@ -121,8 +126,8 @@ describe("defect 3: multi-manufacturer shortlist above the standing recipient ca
     const assign:number[][]=[[0,1],[2,3],[4,5],[6,7],[8,9],[10,11],[0,12],[1,2],[3,4],[5,6]];
     const lines:{id:string;sup:number[]}[]=[];const evId=new Map<string,string>();
     for(let n=0;n<10;n++){
-     const desc="Gate valve DN"+(25+n)+" SS316";
-     const l=await db.enquiryItem.create({data:{enquiryId:e.id,lineNo:n+1,description:desc,size:"DN"+(25+n),material:"SS316",quantity:10,unit:"PCS",sourceKey:"responses:"+m.id+":"+(n+1),matchedStockJson:JSON.stringify({engine:"RESPONSES",sourceVersion:v,coverage:{status:"CONFIRMED_SHORT",toSource:10,checkedAt:new Date().toISOString()}})}});
+     const desc=descriptions[n],sourceLine=n+2;
+     const l=await db.enquiryItem.create({data:{enquiryId:e.id,lineNo:n+1,description:desc,size:"DN"+(25+n),material:"SS316",quantity:10,unit:"PCS",sourceKey:"responses:"+m.id+":"+sourceLine,sourceRef:"message:"+m.id+"#L"+sourceLine,rawText:authoredRows[n],extractedJson:JSON.stringify({engine:"RESPONSES",sourceId:m.id,sourceVersion:v,sourceLine,descriptionEvidence:desc,quantityText:"10",unitText:"PCS",level:"CURRENT_LINE_LITERAL"}),matchedStockJson:JSON.stringify({engine:"RESPONSES",sourceVersion:v,coverage:{status:"CONFIRMED_SHORT",toSource:10,checkedAt:new Date().toISOString()}})}});
      const qualified=[];for(const k of assign[n]){const s=sups[k];const ev=await db.sourcingCandidateEvidence.create({data:{enquiryId:e.id,enquiryItemId:l.id,supplierId:s.id,supplierName:s.name,qualified:true,createdAt:new Date(Date.now()-60000),source:"INTERNAL_CATALOG",score:10,evidenceJson:JSON.stringify({capabilityText:desc,compoundConfirmed:true,priceOnRequest:true})}});evId.set(l.id+":"+k,ev.id);qualified.push({supplierId:s.id,supplierName:s.name,supplierEmail:s.email,vendorType:"APPROVED",score:10,sources:["INTERNAL_CATALOG"]});}
      await db.sourcingDiscoveryLine.create({data:{enquiryId:e.id,enquiryItemId:l.id,status:"DONE",resultJson:JSON.stringify({action:"DISCOVER",toSource:10,qualified})}});
      lines.push({id:l.id,sup:assign[n]});
@@ -144,6 +149,11 @@ describe("defect 3: multi-manufacturer shortlist above the standing recipient ca
     const baselinePlan=await buildPlanPayload(e.id);const p=await db.$transaction(tx=>projectCaseShortlist(tx,o,e.id,v,baselinePlan));
     expect(p.suppliers).toHaveLength(12);
     const digest=caseRfqPlanDigest(p,v);
+    const exactWitness=await db.enquiryItem.findFirstOrThrow({where:{id:lines[0].id},select:{extractedJson:true}});
+    await db.enquiryItem.update({where:{id:lines[0].id},data:{extractedJson:null}});
+    await expect(sourcingCall(o,j,source.data!,"prepare_and_queue_rfq",{planDigest:digest},digest)).rejects.toThrow("AGENT_COVERAGE_CHANGED");
+    expect(await db.sourcingMessage.count({where:{enquiryId:e.id,kind:"RFQ_INITIAL"}})).toBe(0);
+    await db.enquiryItem.update({where:{id:lines[0].id},data:{extractedJson:exactWitness.extractedJson}});
     const result=await sourcingCall(o,j,source.data!,"prepare_and_queue_rfq",{planDigest:digest},digest);
     expect(result.code,JSON.stringify(result)).not.toBe("SUPPLIER_SERVICE_RECHECK_REQUIRED");
     // Dispatch outcome depends on the mocked transport; the defect was RFQ preparation throwing before queueing.

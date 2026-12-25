@@ -28,6 +28,7 @@ vi.mock("../src/lib/workflow/enquiry", () => ({
   isSenderExcluded: async () => ({excluded:false}),
   ingestInboundMessage: mocks.ingestInboundMessage,
 }));
+vi.mock("../src/lib/email/terminalResetRouting",()=>({routeTerminalResetPacket:async()=>"none"}));
 vi.mock("../src/lib/workflow/supplierReply", () => ({
   ingestSupplierReply: mocks.ingestSupplierReply,
 }));

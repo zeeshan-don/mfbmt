@@ -5,7 +5,7 @@ import { expressFeeFromVersion, loadExpressConversions, priceExpressFee, type Ex
 import { loadNativeProposalScope, provisionalOfferReason } from "./nativeProposalScope";
 import { createHash } from "node:crypto";
 import {partnerAuthorityState} from "../procurement/signedOfferAuthority";
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { db, rawDb } from "../db";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
@@ -221,7 +221,8 @@ export async function readNativeIndependentComparisons(
       exact.push(v);
     }
     if(!exact.length)continue;
-    const best=solveDeliveredBasket({lines:[{enquiryItemId:item.id,lineNo:item.lineNo,quantity:qty,stockCovered:0,currency:"AED",mandatoryBrand:item.brand?.trim()||null}],offers:exact.map(v=>mapSolverOffer(v)),policy:{currency:"AED",requiredDate,allowSplitFulfilment:false,allowSurplusPurchases:false,shipmentFreightMinor:0,maxNodes:10000},now});
+    const fractional=!Number.isInteger(qty)||exact.some(v=>[v.quantityAvailable,v.moq,v.packSize].some(n=>n!=null&&!Number.isInteger(n)));
+    const best=solveDeliveredBasket({lines:[{enquiryItemId:item.id,lineNo:item.lineNo,quantity:qty,stockCovered:0,currency:"AED",mandatoryBrand:item.brand?.trim()||null,...(fractional?{exactNativeUnit:unit}:{})}],offers:exact.map(v=>({...mapSolverOffer(v),...(fractional?{exactNativeAuthority:true}:{})})),policy:{currency:"AED",requiredDate,allowSplitFulfilment:false,allowSurplusPurchases:false,shipmentFreightMinor:0,maxNodes:10000},now});
     if(!best.feasible||best.lines.length!==1||best.totalMinor==null||best.totalMinor<=0||best.lines[0].purchaseQty!==qty)continue;
     const choice=best.lines[0],offer=exact.find(v=>v.id===choice.offerId),deliveredTotalAed=fromMinor(best.totalMinor);
     if(!offer?.sourceReplyId||!offer.validityDate||!Number.isFinite(deliveredTotalAed)||[policy.maxOrderValueAed,policy.maxEnquiryExposureAed].some(v=>v!=null&&(!Number.isFinite(Number(v))||deliveredTotalAed>Number(v))))continue;
@@ -253,6 +254,9 @@ export type AllocationComputeOptions = {
   strict?: boolean;
   /** Calculate a preview without writing or superseding any plan. */
   preview?: boolean;
+  /** Exact already-bound native quote whose current reservation may count back
+   * toward its own originally established partial physical coverage. */
+  quoteId?:string;
   /** Ignore overrides stored on the latest plan (used for internal fallback). */
   ignoreStoredOverrides?: boolean;
   /** Caller-provided transaction for committing a pin and invalidating its approvals together. */
@@ -296,9 +300,10 @@ export async function computeAllocationCandidate(
   });
   const fence = isCompanyRoundMode(policy) ? await companyQuantityOfferFence(enquiryId, client) : null;
   const proposalScope=await loadNativeProposalScope(client,enquiryId,policy.commercialWorkflow==="OWNER_APPROVAL");
-  const allVersions:LatestVersion[]=[];
+  const allVersions:LatestVersion[]=[],verifiedNativeVersions=new Set<string>();
   for(const v of fence?.blocked?[]:allVersionsRaw.filter(x=>!fence?.reject.has(x.id))){
-   const source=v.batchId?"OTHER":await partnerAuthorityState(client,v);
+   const source=v.batchId?"OTHER":await partnerAuthorityState(client,v,options.quoteId);
+   if(source==="VERIFIED")verifiedNativeVersions.add(v.id);
    const blocked=source==="BLOCKED"||(!v.batchId&&source!=="VERIFIED"&&proposalScope(v.threadId,v.enquiryItemId));
    allVersions.push(blocked?{...v,eligible:false,matchStatus:"UNKNOWN",exclusionReason:provisionalOfferReason}:v);
   }
@@ -362,11 +367,32 @@ export async function computeAllocationCandidate(
     reason: string | null;
     withinCap: boolean;
   }> = [];
+  // Native sourcing-first is a full demand selection under current company
+  // policy, never inventory coverage. Keep source/quantity and mode immutable
+  // through the eventual commercial allocation; an old discovery result alone
+  // cannot authorize stock credits or a supplier-funded purchase.
+  const {SOURCE_FIRST_BASIS,sourceFirstSourcingIntent}=await import("../procurement/sourceFirstCoverage");
+  const nativeRows=enquiry.items.some(x=>x.sourceKey?.startsWith("responses:"));
+  const sourceCompany=nativeRows?await client.organization.findUnique({where:{id:enquiry.organizationId},select:{inventoryMode:true}}):null;
+  const sourceFirstEvidence=nativeRows&&enquiry.items.some(x=>parseJson<{coverage?:{basis?:string}}>(x.matchedStockJson,{}).coverage?.basis===SOURCE_FIRST_BASIS||typeof parseJson<Record<string,unknown>>(discoveryByItem.get(x.id)?.resultJson??null,{}).sourceFirstDemandDigest==="string");
+  const sourceFirstCase=(sourceFirstEvidence||sourceCompany?.inventoryMode==="SOURCING_FIRST")&&await (await import("../procurement/activeCaseOwnership")).isActiveV2Case(client,enquiry.organizationId,enquiryId);
+  const sourceFirstSource=sourceFirstCase?(await (await import("../procurement/responsesAgent")).caseRequestSource(client,enquiry.organizationId,{enquiryId,jobId:"",workerId:"",attempt:0})).data:null;
+  // A native stock-covered row deliberately never enters supplier discovery.
+  // Recognize that precise fresh source-bound warehouse observation rather than
+  // erroneously treating the absent discovery row as a shortage.
+  const stockOnlyInputs=sourceCompany?.inventoryMode==="STOCK_FIRST"?withinCapItems.filter(i=>i.sourceKey?.startsWith("responses:")&&i.quantity!=null&&i.quantity>0&&i.quantityFromStock>0&&i.quantityFromStock<=i.quantity):[];
+  const stockOnlySource=stockOnlyInputs.length&&await (await import("../procurement/activeCaseOwnership")).isActiveV2Case(client,enquiry.organizationId,enquiryId)?(await (await import("../procurement/responsesAgent")).caseRequestSource(client,enquiry.organizationId,{enquiryId,jobId:"",workerId:"",attempt:0})).data:null;
+  const freshStockOnly=stockOnlySource?.allowCommercialData&&stockOnlySource.triage==="DEMAND"?await (await import("../inventory/currentCoverage")).currentInventoryCoverage(stockOnlyInputs,client):[];
+  const stockOnlyProven=new Map(freshStockOnly.filter(i=>{
+    const p=parseJson<{engine?:string;sourceVersion?:string;coverage?:{id?:string;status?:string;basis?:string;match?:string;productId?:string;fromStock?:number;toSource?:number;checkedAt?:string}}>(i.matchedStockJson,{}),c=p.coverage,t=Date.parse(c?.checkedAt??"");
+    return !!(stockOnlySource&&i.sourceKey?.startsWith("responses:"+stockOnlySource.sourceId+":")&&p.engine==="RESPONSES"&&p.sourceVersion===stockOnlySource.sourceVersion&&c?.id===i.id&&c.basis==="PHYSICAL_MATCH"&&c.match==="EXACT"&&c.productId===i.matchedProductId&&!!i.matchedProductId&&c.fromStock===i.quantityFromStock&&c.toSource!==undefined&&c.toSource>=0&&i.quantity!=null&&new Prisma.Decimal(String(c.fromStock)).plus(String(c.toSource)).equals(String(i.quantity))&&(c.toSource===0?c.status==="CONFIRMED_COVERED"&&i.inventoryStatus==="AVAILABLE":c.status==="CONFIRMED_PARTIAL"&&i.inventoryStatus==="PARTIAL")&&i.stockMatchStatus==="EXACT"&&!i.stockIsStale&&i.inventoryCheckedAt?.getTime()===t&&now.getTime()-t>=0&&now.getTime()-t<900000);
+  }).map(i=>[i.id,i]));
+  const sourceFirstBlocked=new Set<string>();
   for (const item of enquiry.items) {
     const withinCap = withinCapItems.some((entry) => entry.id === item.id);
     const discovery = discoveryByItem.get(item.id);
     const result = discovery ? parseJson<Record<string, unknown>>(discovery.resultJson, {}) : {};
-    const action = withinCap ? String(result.action ?? "") : "HARD_CAP";
+    let action = withinCap ? String(result.action ?? "") : "HARD_CAP";
     const requestedQty = item.quantity ?? 0;
     let stockQty = withinCap && action === "NONE" ? Math.min(requestedQty, Number(result.stockQty ?? item.quantityFromStock ?? 0)) : 0;
     let toSource = withinCap && action === "DISCOVER" ? Math.max(0, Number(result.toSource ?? requestedQty - stockQty)) : withinCap && action === "NONE" ? 0 : requestedQty;
@@ -379,17 +405,35 @@ export async function computeAllocationCandidate(
       stockQty = Math.min(requestedQty, item.quantityFromStock);
       toSource = Math.max(0, requestedQty - stockQty);
     }
+    const currentPhysical=stockOnlyProven.get(item.id);
+    if(currentPhysical&&withinCap&&!discovery&&currentPhysical.quantityFromStock===requestedQty){action="NONE";stockQty=requestedQty;toSource=0;}
+    else if(currentPhysical&&withinCap&&action==="DISCOVER"&&currentPhysical.quantityFromStock<requestedQty){
+      const p=parseJson<{coverage?:{toSource?:number}}>(currentPhysical.matchedStockJson,{}).coverage,shortage=p?.toSource;
+      if(typeof shortage==="number"&&shortage>0&&result.toSource===shortage&&result.stockQty===currentPhysical.quantityFromStock){stockQty=currentPhysical.quantityFromStock;toSource=shortage;}
+      else {action="CLARIFY";stockQty=0;toSource=requestedQty;}
+    }
     if (overCapItems.some((entry) => entry.id === item.id)) {
       stockQty = 0;
       toSource = requestedQty;
+    }
+    // The retained source-first evidence is not transferable to a retired or
+    // unowned execution route. Explicitly hold that orphan instead of award.
+    if(!sourceFirstCase&&item.sourceKey?.startsWith("responses:")&&(sourceCompany?.inventoryMode==="SOURCING_FIRST"||parseJson<{coverage?:{basis?:string}}>(item.matchedStockJson,{}).coverage?.basis===SOURCE_FIRST_BASIS||typeof result.sourceFirstDemandDigest==="string")){
+      sourceFirstBlocked.add(item.id);action="CLARIFY";stockQty=0;toSource=requestedQty;
+    }
+    const sourceFirstRequired=sourceFirstCase&&item.sourceKey?.startsWith("responses:")&&(sourceCompany?.inventoryMode==="SOURCING_FIRST"||parseJson<{coverage?:{basis?:string}}>(item.matchedStockJson,{}).coverage?.basis===SOURCE_FIRST_BASIS||typeof result.sourceFirstDemandDigest==="string");
+    if(sourceFirstRequired){
+      const intent=sourceFirstSource?.allowCommercialData?sourceFirstSourcingIntent(item,{org:enquiry.organizationId,enquiryId,sourceId:sourceFirstSource.sourceId,sourceVersion:sourceFirstSource.sourceVersion,inventoryMode:sourceCompany?.inventoryMode},Date.now(),null):null;
+      stockQty=0;toSource=requestedQty;
+      if(!withinCap||action!=="DISCOVER"||!intent||result.sourceFirstDemandDigest!==intent.demandDigest||result.toSource!==intent.quantity){sourceFirstBlocked.add(item.id);action="CLARIFY";}
     }
     planLines.push({
       item,
       toSource,
       stockQty,
-      matchedProductId: action === "NONE" ? item.matchedProductId : null,
+      matchedProductId: action === "NONE"||stockQty>0&&!!currentPhysical ? item.matchedProductId : null,
       action,
-      reason: withinCap ? (typeof result.reason === "string" ? result.reason : null) : `Organization hard cap of ${cap} lines per enquiry reached.`,
+      reason: sourceFirstBlocked.has(item.id)?"Current source-first policy or exact source demand changed. No stock or purchase allocation is permitted.":withinCap ? (typeof result.reason === "string" ? result.reason : null) : `Organization hard cap of ${cap} lines per enquiry reached.`,
       withinCap,
     });
   }
@@ -407,10 +451,10 @@ export async function computeAllocationCandidate(
   const currentOffers: SolverOffer[] = [];
   const initialOffers: SolverOffer[] = [];
   for (const version of latestValidByThreadItem.values()) {
-    currentOffers.push(mapSolverOffer(version,expressPrices[version.id],standardFreightPrices[version.id]));
+    currentOffers.push({...mapSolverOffer(version,expressPrices[version.id],standardFreightPrices[version.id]),...(verifiedNativeVersions.has(version.id)?{exactNativeAuthority:true}:{})});
   }
   for (const version of initialByThreadItem.values()) {
-    initialOffers.push(mapSolverOffer(version,expressPrices[version.id],standardFreightPrices[version.id]));
+    initialOffers.push({...mapSolverOffer(version,expressPrices[version.id],standardFreightPrices[version.id]),...(verifiedNativeVersions.has(version.id)?{exactNativeAuthority:true}:{})});
   }
 
   // Solver inputs cover only lines with sourcing demand. Stock-covered lines
@@ -422,6 +466,9 @@ export async function computeAllocationCandidate(
       lineNo: line.item.lineNo,
       quantity: line.item.quantity ?? 0,
       stockCovered: line.stockQty,
+      // Only current independently revalidated fully sourced native demand can
+      // use the exact dimensional quantity solver; legacy/stock-share semantics stay unchanged.
+      ...(line.stockQty===0&&line.item.unit&&line.toSource===line.item.quantity&&currentOffers.some(o=>o.enquiryItemId===line.item.id&&o.eligible&&o.exactNativeAuthority&&(!Number.isInteger(line.item.quantity)||[o.quantityAvailable,o.moq,o.packSize].some(n=>n!=null&&!Number.isInteger(n))))?{exactNativeUnit:line.item.unit}:{}),
       currency: "AED",
       mandatoryBrand:
         (line.item as { brand?: string | null }).brand?.trim() ||
@@ -480,9 +527,9 @@ export async function computeAllocationCandidate(
 
   const omittedDemand=planLines.filter(line=>line.item.quantity==null||!Number.isFinite(line.item.quantity)||line.item.quantity<=0);
   const unresolvedNativeDemand=omittedDemand.length>0&&await (await import("../procurement/activeCaseOwnership")).isActiveV2Case(client,enquiry.organizationId,enquiryId);
-  const holdUnresolved=(result:SolverResult):SolverResult=>unresolvedNativeDemand?{
+  const holdUnresolved=(result:SolverResult):SolverResult=>unresolvedNativeDemand||sourceFirstBlocked.size>0?{
     status:"INFEASIBLE",feasible:false,currency:result.currency,totalMinor:null,lines:[],supplierTotals:[],
-    uncoveredLines:[...result.uncoveredLines,...omittedDemand.filter(line=>!result.uncoveredLines.some(entry=>entry.enquiryItemId===line.item.id)).map(line=>({enquiryItemId:line.item.id,reason:"Requested quantity is absent or ambiguous in source evidence."}))],
+    uncoveredLines:[...result.uncoveredLines,...omittedDemand.filter(line=>!result.uncoveredLines.some(entry=>entry.enquiryItemId===line.item.id)).map(line=>({enquiryItemId:line.item.id,reason:"Requested quantity is absent or ambiguous in source evidence."})),...[...sourceFirstBlocked].filter(id=>!result.uncoveredLines.some(entry=>entry.enquiryItemId===id)&&!omittedDemand.some(line=>line.item.id===id)).map(enquiryItemId=>({enquiryItemId,reason:"Current source-first policy or exact source demand changed."}))],
     nodes:result.nodes,tieBreak:result.tieBreak,
   }:result;
   const standard = holdUnresolved(standardRaw as SolverResult);
@@ -964,7 +1011,7 @@ export async function releaseAllocationPlan(input: {
   enquiryId: string;
   actorLabel: string;
   actorId?: string | null;
-  locked?:{client:Prisma.TransactionClient;planId:string;inputHash:string};
+  locked?:{client:Prisma.TransactionClient;planId:string;inputHash:string;nativeDraftStock?:{digest:string;customerTerms:{payment:string;delivery:string;location:string}}};
 }): Promise<{
   released: boolean;
   planId?: string;
@@ -988,6 +1035,7 @@ export async function releaseAllocationPlan(input: {
   const sourceBlock=await nativeAwardedProposalBlock(candidate.enquiryId,candidate.id,policy.commercialWorkflow==="OWNER_APPROVAL",client);
   if(sourceBlock)return {released:false,planId:candidate.id,reason:sourceBlock};
   if (candidate.status === "RELEASED") {
+    if(input.locked?.nativeDraftStock){const r=await client.auditLog.findFirst({where:{organizationId:candidate.organizationId,entityType:"SourcingAllocationPlan",entityId:candidate.id,action:"sourcing_allocation.released"},select:{metaJson:true}});if(parseJson<{nativeDraftStockDigest?:string}>(r?.metaJson??null,{}).nativeDraftStockDigest!==input.locked.nativeDraftStock.digest||await client.stockReservation.count({where:{organizationId:candidate.organizationId,idempotencyKey:{startsWith:"sourcing:plan:"+candidate.id+":"}}}))return {released:false,planId:candidate.id,reason:"The released stock plan has no matching native draft authority."};}
     return { released: true, planId: candidate.id, version: candidate.version, summary: summarizePlan(candidate) };
   }
   if (candidate.status !== "CANDIDATE") {
@@ -1095,7 +1143,16 @@ export async function releaseAllocationPlan(input: {
   // Reserve stock atomically for every STOCK line. If stock changed since the
   // plan was computed, the release is blocked and the plan is invalidated.
   try {
-    const reserved = await reserveStockForPlan(candidate.id, candidate.organizationId, lines, sourcingNow(),input.locked?.client);
+    let reserved:{ok:true}|{ok:false;reason:string};
+    if(input.locked?.nativeDraftStock){
+      const tx=input.locked.client;
+      // Lock current tenant's physical rows, without creating a reservation or
+      // changing stock balances. Only the later owner quotation approval reserves.
+      await tx.$queryRaw`SELECT s.id FROM "InventoryStock" s WHERE s."organizationId"=${candidate.organizationId} AND EXISTS (SELECT 1 FROM "EnquiryItem" i WHERE i."organizationId"=s."organizationId" AND i."enquiryId"=${candidate.enquiryId} AND i."matchedProductId"=s."productId" AND i."retiredAt" IS NULL) ORDER BY s.id FOR UPDATE OF s`;
+      const proof=await (await import("../procurement/mixedStockValuation")).mixedStockValuation(tx,candidate.organizationId,candidate.enquiryId,candidate.currency,lines,input.locked.nativeDraftStock.customerTerms);
+      const prior=await tx.stockReservation.count({where:{organizationId:candidate.organizationId,idempotencyKey:{startsWith:"sourcing:plan:"+candidate.id+":"}}});
+      reserved=proof?.digest===input.locked.nativeDraftStock.digest&&!prior&&await(await import("../procurement/activeCaseOwnership")).isActiveV2Case(tx,candidate.organizationId,candidate.enquiryId)?{ok:true}:{ok:false,reason:"The exact native mixed-stock proof changed; no stock was reserved."};
+    }else reserved=await reserveStockForPlan(candidate.id, candidate.organizationId, lines, sourcingNow(),input.locked?.client);
     if (!reserved.ok) {
       await client.sourcingAllocationPlan.update({
         where: { id: candidate.id },
@@ -1126,7 +1183,7 @@ export async function releaseAllocationPlan(input: {
     where: { id: candidate.id },
     data: { status: "RELEASED", releasedAt: sourcingNow() },
   });
-  if(input.locked)await client.auditLog.create({data:{organizationId:candidate.organizationId,action:"sourcing_allocation.released",entityType:"SourcingAllocationPlan",entityId:candidate.id,actorLabel:input.actorLabel,metaJson:stringifyJson({enquiryId:input.enquiryId,version:candidate.version,total:candidate.standardTotal?.toString()??null,lines:lines.length})}});else await writeAudit({
+  if(input.locked)await client.auditLog.create({data:{organizationId:candidate.organizationId,action:"sourcing_allocation.released",entityType:"SourcingAllocationPlan",entityId:candidate.id,actorLabel:input.actorLabel,metaJson:stringifyJson({enquiryId:input.enquiryId,version:candidate.version,total:candidate.standardTotal?.toString()??null,lines:lines.length,...(input.locked.nativeDraftStock?{nativeDraftStockDigest:input.locked.nativeDraftStock.digest}: {})})}});else await writeAudit({
     action: "sourcing_allocation.released",
     entityType: "SourcingAllocationPlan",
     entityId: candidate.id,
@@ -1256,7 +1313,7 @@ async function reserveStockForPlan(
  * Recompute the current inputs and invalidate a released plan when a reply,
  * stock change or policy change has made it stale. Returns true if invalidated.
  */
-export async function checkReleasedPlanValidity(enquiryId: string): Promise<{
+export async function checkReleasedPlanValidity(enquiryId: string, quoteId?:string): Promise<{
   valid: boolean;
   invalidated: boolean;
   reason?: string;
@@ -1271,7 +1328,7 @@ export async function checkReleasedPlanValidity(enquiryId: string): Promise<{
   // computeAllocationCandidate only after snapshotting; but that would decay
   // invalidated plans. Instead compare offer/stock/policy fingerprints stored
   // in the plan and re-read current state via a dry-run helper.
-  const staleReason = await releasedPlanStaleReason(latest);
+  const staleReason = await releasedPlanStaleReason(latest,quoteId);
   if (!staleReason) return { valid: true, invalidated: false };
   await invalidatePlan(latest.id, staleReason);
   return { valid: false, invalidated: true, reason: staleReason };
@@ -1348,19 +1405,19 @@ async function companyQuantityPlanBlock(enquiryId: string, planId: string): Prom
   return stale ? staleOfferReason : null;
 }
 
-async function nativeAwardedProposalBlock(enquiryId:string,planId:string,ownerWorkflow:boolean,client:Prisma.TransactionClient=db) {
+async function nativeAwardedProposalBlock(enquiryId:string,planId:string,ownerWorkflow:boolean,client:Prisma.TransactionClient=db,quoteId?:string) {
   const lines=await client.sourcingAllocationLine.findMany({where:{planId,status:"AWARDED",offerVersionId:{not:null}},select:{offerVersionId:true}});
   if(!lines.length)return null;
   const native=await client.sourcingOfferVersion.findMany({where:{enquiryId,id:{in:lines.flatMap(x=>x.offerVersionId?[x.offerVersionId]:[])},batchId:null}});
   if(!native.length)return null;
   const scope=await loadNativeProposalScope(client,enquiryId,ownerWorkflow);
-  for(const v of native){const authority=await partnerAuthorityState(client,v);if(authority==="BLOCKED"||(authority!=="VERIFIED"&&scope(v.threadId,v.enquiryItemId)))return provisionalOfferReason;}return null;
+  for(const v of native){const authority=await partnerAuthorityState(client,v,quoteId);if(authority==="BLOCKED"||(authority!=="VERIFIED"&&scope(v.threadId,v.enquiryItemId)))return provisionalOfferReason;}return null;
 }
 
-async function releasedPlanStaleReason(plan: NonNullable<PlanRow>): Promise<string | null> {
+async function releasedPlanStaleReason(plan: NonNullable<PlanRow>,quoteId?:string): Promise<string | null> {
   const policy = await getSourcingPolicy();
   if (!policy) return "Sourcing policy was removed.";
-  const sourceBlock=await nativeAwardedProposalBlock(plan.enquiryId,plan.id,policy.commercialWorkflow==="OWNER_APPROVAL");
+  const sourceBlock=await nativeAwardedProposalBlock(plan.enquiryId,plan.id,policy.commercialWorkflow==="OWNER_APPROVAL",db,quoteId);
   if(sourceBlock)return sourceBlock;
   if (isCompanyRoundMode(policy)) {
     const reason = await companyQuantityPlanBlock(plan.enquiryId, plan.id);

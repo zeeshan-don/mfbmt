@@ -26,13 +26,13 @@ it("reads provider authentication failures and duplicate business identities loc
  const duplicate=await ingest(dup,{});
  expect((await processInboundMessage(duplicate.messageId)).outcome).toBe("agent_source_held");
  const newsletter=await ingest("list-header@local.invalid",{"List-Unsubscribe":"<mailto:unsubscribe@example.invalid>"});
- expect((await processInboundMessage(newsletter.messageId)).outcome).toBe("agent_source_held");
+ expect((await processInboundMessage(newsletter.messageId)).outcome).toBe("neutral_case_created");
  const auto=await ingest("auto-header@local.invalid",{"Auto-Submitted":"auto-generated"});
- expect((await processInboundMessage(auto.messageId)).outcome).toBe("agent_source_held");
+ expect((await processInboundMessage(auto.messageId)).outcome).toBe("neutral_case_created");
  const results=(await db.appSetting.findMany({where:{key:{startsWith:"procurement.held-sales-reading.v1:"}}})).map(x=>JSON.parse(x.value));
- expect(results).toHaveLength(4);
+ expect(results).toHaveLength(2);
  expect(results.every(r=>r.scope==="HELD_SALES_READ_ONLY"&&r.sendAllowed===false&&r.commercialUse===false&&r.attachments[0]?.kind==="XLSX_ROWS_READ"&&r.attachments[0].certainRows===1)).toBe(true);
- expect(await db.enquiry.count()).toBe(0);expect(await db.supplierThread.count()).toBe(0);expect(await db.approval.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);expect(await db.aiUsage.count()).toBe(0);
+ expect(await db.enquiry.count()).toBe(2);expect(await db.supplierThread.count()).toBe(0);expect(await db.approval.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);expect(await db.aiUsage.count()).toBe(0);
  const m=await db.message.findUniqueOrThrow({where:{id:bad.messageId}});expect(m.processingStatus).toBe("NEEDS_REVIEW");expect(m.enquiryId).toBeNull();expect(m.classificationSource).toBeNull();
  const privateMail=await ingest("private-held@local.invalid",{"Authentication-Results":"fixture; dkim=fail"});
  await db.excludedContact.create({data:{organizationId:org,identifier:"private-held@local.invalid",category:"PERSONAL"}});
@@ -42,7 +42,7 @@ it("reads provider authentication failures and duplicate business identities loc
  const denied=await ingest("revoked@local.invalid",{"Authentication-Results":"fixture; dkim=fail"});
  expect((await processInboundMessage(denied.messageId)).outcome).toBe("agent_source_held");
  expect(await readHeldSalesMail(denied.messageId)).toBe("HELD");
- expect(await db.appSetting.count({where:{key:{startsWith:"procurement.held-sales-reading.v1:"}}})).toBe(4);
+ expect(await db.appSetting.count({where:{key:{startsWith:"procurement.held-sales-reading.v1:"}}})).toBe(2);
  expect(fetch).not.toHaveBeenCalled();
  }finally{vi.unstubAllGlobals();}
 },60000);

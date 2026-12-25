@@ -15,7 +15,8 @@ import { activeEmailProvider } from "./send";
 import { getZohoAccessToken, syncZohoInbox, zohoMailboxProfile, type ZohoMailboxScope } from "./zoho";
 import { graphClientState } from "./routing";
 import { requireTenantId } from "../tenant";
-import { ingestSupplierReply } from "../workflow/supplierReply";
+import { ingestSupplierReply, type SupplierReplyInput } from "../workflow/supplierReply";
+import { routeTerminalResetPacket } from "./terminalResetRouting";
 import { ingestCustomerAcceptanceReply } from "../orders/customerAcceptance";
 import { ingestCustomerCounterofferReply } from "../orders/customerCounteroffer";
 import { withMutex } from "../concurrency/mutex";
@@ -185,6 +186,27 @@ function collectParts(
   for (const child of part.parts ?? []) collectParts(child, acc);
 }
 
+function exactResetGmailBytes(encoded:string,bytes:Buffer,size?:number) {
+  return bytes.length>0 && /^[A-Za-z0-9_-]+={0,2}$/.test(encoded) &&
+    bytes.toString("base64url")===encoded.replace(/=+$/,"") &&
+    (size===undefined||size===bytes.length);
+}
+function exactResetGmailMimeTree(root:GmailPart) {
+  let count=0;
+  function visit(part:GmailPart,depth:number):boolean {
+    if(++count>100||depth>12)return false;
+    const mime=part.mimeType?.toLowerCase()??"",disp=header(part,"Content-Disposition")??"",
+      cid=normalizedContentId(header(part,"Content-ID")),b=part.body;
+    if(part.filename||/^attachment(?:;|$)/i.test(disp.trim())||mime.startsWith("image/")&&cid||mime==="message/rfc822")return true;
+    if(mime==="text/plain"||mime==="text/html"){
+      if(b?.data&&!exactResetGmailBytes(b.data,decodeBase64Url(b.data),b.size))return false;
+      if(!b?.data&&(b?.attachmentId||(b?.size??0)>0))return false;
+    }else if(!mime.startsWith("multipart/")&&(b?.data||b?.attachmentId||(b?.size??0)>0))return false;
+    return (part.parts??[]).every(p=>visit(p,depth+1));
+  }
+  return visit(root,0);
+}
+
 function bodyText(acc: { plain: string; html: string }): string {
   const plain = acc.plain.trim();
   if (plain.length > 0) return plain;
@@ -341,7 +363,11 @@ async function syncOneSplitMailbox(row: MailboxRow, trigger: "poll" | "push" | "
   const stats = result.stats ? addStats(config.stats, result.stats) : (config.stats ?? EMPTY_STATS);
   const saved = await updateMailboxPollState({
     row,
-    status: result.ok || (row.status==="CONNECTED"&&((row.role==="SALES"&&result.detail.includes("HISTORICAL_BUYER_SOURCE_RETRY"))||(row.role==="PROCUREMENT"&&result.detail.includes("ORIGINAL_SUPPLIER_SOURCE_RETRY")))) ? "CONNECTED" : "NEEDS_ATTENTION",
+    status: result.ok || (row.status==="CONNECTED" && (
+      (row.role==="SALES" && result.detail.includes("HISTORICAL_BUYER_SOURCE_RETRY")) ||
+      (row.role==="PROCUREMENT" && result.detail.includes("ORIGINAL_SUPPLIER_SOURCE_RETRY")) ||
+      result.detail.includes("TERMINAL_RESET_SOURCE_RETRY")
+    )) ? "CONNECTED" : "NEEDS_ATTENTION",
     config: {
       ...result.nextConfig,
       stats,
@@ -570,9 +596,12 @@ async function gmailMessage(
   const presentIds=new Set(retained.map(part=>part.inlineContentId));
   if(authoredInline.contentIds.some(id=>!presentIds.has(id))) attachmentFailures.push("A current inline image referenced by the email was not supplied.");
   if(retained.length>MAX_GMAIL_ATTACHMENTS) attachmentFailures.push("The email has more attachments than can be read safely in one intake.");
+  let exactRawGmailBytes=true;
   for (const attachment of retained.slice(0, MAX_GMAIL_ATTACHMENTS)) {
     if(attachment.data){
-      attachments.push({filename:attachment.filename,buffer:decodeBase64Url(attachment.data)});
+      const buffer=decodeBase64Url(attachment.data);
+      exactRawGmailBytes&&=exactResetGmailBytes(attachment.data,buffer,attachment.size);
+      attachments.push({filename:attachment.filename,buffer});
       continue;
     }
     if(!attachment.attachmentId){
@@ -591,14 +620,19 @@ async function gmailMessage(
       attachmentFailures.push(`${attachment.filename}: download failed (HTTP ${att.status}).`);
       continue;
     }
-    const payloadJson = (await att.json()) as { data?: string };
+    const payloadJson = (await att.json()) as { data?: string; size?: number };
     if (!payloadJson.data) {
       attachmentFailures.push(`${attachment.filename}: Gmail returned no content.`);
       continue;
     }
-    attachments.push({ filename: attachment.filename, buffer: decodeBase64Url(payloadJson.data) });
+    const buffer=decodeBase64Url(payloadJson.data);
+    exactRawGmailBytes&&=exactResetGmailBytes(payloadJson.data,buffer,attachment.size)&&
+      (payloadJson.size===undefined||payloadJson.size===buffer.length);
+    attachments.push({ filename: attachment.filename, buffer });
   }
 
+  // Observe complete transport before normal supported-format filtering.
+  const rawResetComplete=exactRawGmailBytes&&attachmentFailures.length===0&&attachments.length===retained.length&&exactResetGmailMimeTree(payload);
   const accepted = await ingestAttachmentSet(attachments, attachmentFailures);
   const plainBody = bodyText(acc);
   const providerReceivedAt = verifiedMailboxReceiptTime("GMAIL", message.internalDate);
@@ -613,7 +647,7 @@ async function gmailMessage(
 
   // A reply from a known supplier is routed to the RFQ ingestion path first. If
   // it is not a supplier email, normal customer intake continues unchanged.
-  const supplierReply = await ingestSupplierReply({
+  const supplierPacket: SupplierReplyInput = {
     provider: "GMAIL",
     loadOriginalMime:mailboxContext?.role==="PROCUREMENT"&&message.id===id?async()=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("GMAIL",message.id,token):undefined,
     loadSentOriginalMime:mailboxContext?.role==="PROCUREMENT"&&message.id===id?async(parent:string)=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("GMAIL",parent,token):undefined,
@@ -635,7 +669,20 @@ async function gmailMessage(
     attachmentFetchIncomplete: attachmentFailures.length > 0,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,
-  } as any);
+  };
+  const reset = await routeTerminalResetPacket(supplierPacket,{
+    body: acc.plain.trim(), toAddress: singleMailboxCheckAddress(header(payload,"To")),
+    internetMessageId: header(payload,"Message-ID"),
+    rawAttachments:attachments,
+    rawComplete:message.id===id&&proofComplete&&!authoredInlineAttachmentAmbiguous&&rawResetComplete&&
+      (acc.html?.length??0)<2*1024*1024&&acc.plain.length<2*1024*1024&&plainBody.length<2*1024*1024,
+    complete: message.id===id && proofComplete && !authoredInlineAttachmentAmbiguous &&
+      attachmentFailures.length===0 && (acc.html?.length??0)<2*1024*1024 &&
+      acc.plain.length<2*1024*1024 && plainBody.length<2*1024*1024,
+  });
+  if(reset === "retry") return {ok:false,error:"TERMINAL_RESET_SOURCE_RETRY"};
+  if(reset !== "none") return {ok:true,ingested:reset === "retained"};
+  const supplierReply = await ingestSupplierReply(supplierPacket);
   if (supplierReply.handled) {
     if (supplierReply.enqueueFailed) {
       return { ok: false, error: supplierReply.originalTransferRetry?"ORIGINAL_SUPPLIER_SOURCE_RETRY":"Supplier reply could not be completely retained or its follow-up queued." };
@@ -767,9 +814,14 @@ async function gmailMessage(
         nativeId:message.id,threadId:message.threadId,envelope:[rawFrom,header(payload,"To"),subject,messageId,acc.plain.trim(),nativeDate.toISOString()],
         parts:retained.map(a=>({id:a.attachmentId,name:a.filename,size:a.size,mime:a.mime}))})
       : undefined;
+  // Only retain provider provenance here. The raw MIME/DKIM proof is deferred
+  // until Sol classifies this exact current message as genuine native demand.
+  const nativeBuyerObservation=mailboxContext?.role==="SALES"&&mailboxContext.connectionId&&!mailboxContext.trial&&message.id===id&&providerReceivedAt&&header(payload,"Message-ID")===messageId&&proofComplete&&!omitDecorativeLogo&&!authoredInlineAttachmentAmbiguous&&!attachmentFailures.length&&retained.length===accepted.length&&retained.every(a=>!a.contentId&&!a.inlineContentId&&!a.explicitInline)
+    ? await(await import("../procurement/nativeBuyerRecipient")).observeNativeBuyerProvider({connectionId:mailboxContext.connectionId,provider:"GMAIL",address:mailboxContext.address,nativeId:message.id,threadId:message.threadId,internetId:messageId,providerAt:providerReceivedAt,from,to:singleMailboxCheckAddress(header(payload,"To")),subject,plain:acc.plain.trim(),html:acc.html||null,attachments:accepted,complete:true,negativeAuth:Object.keys(recordedAuthenticationFailure(payload.headers)).length>0,inReplyTo,references}).catch(()=>undefined):undefined;
   const result = await ingestInboundMessage({
     channel: "EMAIL",
     gmailSalesTransfer:transfer,
+    nativeBuyerObservation,
     nativeSalesOrigin: mailboxContext?.role==="SALES" && mailboxContext.connectionId ? {connectionId:mailboxContext.connectionId,address:mailboxContext.address,provider:"GMAIL"} : undefined,
     externalMessageId: messageId,
     from,
@@ -1083,8 +1135,10 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
   const inline = isHtml && !exclusion.excluded ? graphInlineImageReferences(message.body?.content ?? "") : null;
   if (inline?.limited) attachmentFailures.push("Not all referenced inline images could be checked within intake limits.");
   if (inline?.malformed) attachmentFailures.push("An inline image reference in the email was not readable.");
+  let exactRawGraphBytes=!exclusion.excluded&&typeof message.hasAttachments==="boolean";
   if (!exclusion.excluded && (message.hasAttachments || inline?.contentIds.length)) {
     const downloaded = await downloadGraphAttachments(token, message.id, inline?.contentIds);
+    exactRawGraphBytes&&=downloaded.rawTransportComplete===true&&downloaded.skippedInline===0;
     attachmentFailures.push(...downloaded.failures);
     for (const name of downloaded.unsupported) {
       attachmentFailures.push(`${name}: this attachment type is not supported.`);
@@ -1092,6 +1146,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     attachments.push(...downloaded.attachments.map((file) => ({ filename: file.filename, buffer: file.buffer })));
   }
 
+  const rawResetComplete=exactRawGraphBytes&&attachmentFailures.length===0;
   const accepted = await ingestAttachmentSet(attachments, attachmentFailures);
 
   const bodyTextValue =
@@ -1105,7 +1160,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     return {ingested:held.ingested,ignored:held.ignored,outcome:held.ignored?"IGNORED":held.ingested?"OTHER":"DUPLICATE",attachmentsProcessed:accepted.length,attachmentsFailed:attachmentFailures.length};
   }
 
-  const supplierReply = await ingestSupplierReply({
+  const supplierPacket: SupplierReplyInput = {
     provider: "MICROSOFT365",
     loadOriginalMime:mailboxContext?.role==="PROCUREMENT"?async()=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("MICROSOFT365",message.id,token):undefined,
     loadSentOriginalMime:mailboxContext?.role==="PROCUREMENT"?async(parent:string)=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("MICROSOFT365",parent,token):undefined,
@@ -1127,7 +1182,21 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     attachmentFetchIncomplete: attachmentFailures.length > 0,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,
-  } as any);
+  };
+  const reset = await routeTerminalResetPacket(supplierPacket,{
+    body: isHtml ? "" : bodyTextValue,
+    toAddress: message.toRecipients?.length===1?singleMailboxCheckAddress(message.toRecipients[0]?.emailAddress?.address):null,
+    internetMessageId: message.internetMessageId??null,
+    rawAttachments:attachments,
+    rawComplete:rawResetComplete&&Boolean(message.id&&message.body&&["text","html"].includes(message.body.contentType?.toLowerCase()??""))&&
+      (message.body?.content?.length??0)<2*1024*1024&&bodyTextValue.length<2*1024*1024,
+    complete: Boolean(message.id&&message.body&&message.body.contentType) &&
+      attachmentFailures.length===0 && (message.body?.content?.length??0)<2*1024*1024 && bodyTextValue.length<2*1024*1024,
+  });
+  if(reset === "retry") throw new Error("TERMINAL_RESET_SOURCE_RETRY");
+  if(reset !== "none") return {ingested:reset === "retained",ignored:reset === "duplicate",
+    outcome:reset === "duplicate"?"DUPLICATE":"OTHER",attachmentsProcessed:accepted.length,attachmentsFailed:0};
+  const supplierReply = await ingestSupplierReply(supplierPacket);
   if (supplierReply.handled) {
     if (supplierReply.enqueueFailed) {
       throw new Error(supplierReply.originalTransferRetry?"ORIGINAL_SUPPLIER_SOURCE_RETRY":"Supplier reply could not be completely retained or its follow-up queued.");
@@ -1253,8 +1322,12 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     }
   }
 
+  const nativeBuyerObservation=mailboxContext?.role==="SALES"&&mailboxContext.connectionId&&!mailboxContext.trial&&!exclusion.excluded&&providerReceivedAt&&!isHtml&&message.body?.contentType?.toLowerCase()==="text"&&!attachmentFailures.length&&!message.ccRecipients?.length&&!message.bccRecipients?.length&&typeof message.hasAttachments==="boolean"&&message.hasAttachments===(accepted.length>0)
+    ? await(await import("../procurement/nativeBuyerRecipient")).observeNativeBuyerProvider({connectionId:mailboxContext.connectionId,provider:"MICROSOFT365",address:mailboxContext.address,nativeId:message.id,threadId:message.conversationId,internetId:message.internetMessageId,providerAt:providerReceivedAt,from,to:message.toRecipients?.length===1?singleMailboxCheckAddress(message.toRecipients[0]?.emailAddress?.address):null,subject:message.subject??null,plain:bodyTextValue,attachments:accepted,complete:true,negativeAuth:Object.keys(recordedAuthenticationFailure(message.internetMessageHeaders)).length>0,inReplyTo:graphHeader(message,"In-Reply-To"),references:graphHeader(message,"References")}).catch(()=>undefined):undefined;
+
   const result = await ingestInboundMessage({
     channel: "EMAIL",
+    nativeBuyerObservation,
     nativeSalesOrigin: mailboxContext?.role==="SALES" && mailboxContext.connectionId ? {connectionId:mailboxContext.connectionId,address:mailboxContext.address,provider:"MICROSOFT365"} : undefined,
     externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
     from,

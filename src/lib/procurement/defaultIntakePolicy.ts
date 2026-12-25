@@ -26,7 +26,10 @@ export function deriveIntakePolicy(s: Setup) {
     scopedOriginalsAtIntake: true,
     // Tool eligibility only, not a grant: dispatch still verifies the separate standing authority.
     procurementMailbox: procurement ?? undefined, allowProcurementText: !!procurement,
-    allowNonbindingRfq: !!procurement && s.outreach, allowPublicResearch: s.research, publicSearchLimit: s.research ? 2 : undefined,
+    // This is tool eligibility for the scoped mailbox, not authority to send. A later
+    // owner outreach authorization must remain independently revocable, without
+    // changing or invalidating the business-reading consent.
+    allowNonbindingRfq: !!procurement, allowPublicResearch: s.research, publicSearchLimit: s.research ? 2 : undefined,
   };
 }
 

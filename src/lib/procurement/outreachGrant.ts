@@ -22,6 +22,7 @@ async function currentExplicitOutreachGrant(c:Pick<Prisma.TransactionClient,"app
 
 /** Existing explicit trial scope has precedence; an invalid trial never widens to standing policy. */
 export async function currentOutreachGrant(c:Prisma.TransactionClient,org:string,enquiryId:string,kind:string,recipient?:string,sender?:string|null){
+ if(kind==="REMINDER")return (await import("./nativeSupplierReminder")).currentNativeReminderGrant(c,org,enquiryId,recipient,sender);
  if(kind==="CLARIFICATION")return (await(await import("./nativePreliminaryOptions")).validatePreliminaryDispatch(c,{org,enquiryId,recipient,sender}))?.grant.id??null;
  if(!durableOutreachPermittedEnvironment())return currentExplicitOutreachGrant(c,org,enquiryId,kind,recipient,sender);
  return currentDurableOutreachGrant(c,org,enquiryId,kind,recipient,sender);

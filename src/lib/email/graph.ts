@@ -138,6 +138,7 @@ export type GraphAttachmentResult = {
   unsupported: string[];
   skippedInline: number;
   pages: number;
+  rawTransportComplete: boolean;
 };
 
 function attachmentSize(attachment: GraphAttachmentRecord): number {
@@ -202,6 +203,7 @@ export async function downloadGraphAttachments(
     unsupported: [],
     skippedInline: 0,
     pages: 0,
+    rawTransportComplete: true,
   };
 
   let url: string | null = graphMessageUrl(
@@ -298,6 +300,13 @@ export async function downloadGraphAttachments(
       } catch {
         result.failures.push(`${attachment.name}: the file content could not be decoded.`);
         continue;
+      }
+      // Reset-only inert proof requires exact transport bytes even when the
+      // normal attachment path accepts a file.
+      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(attachment.contentBytes) ||
+          buffer.toString("base64").replace(/=+$/,"")!==attachment.contentBytes.replace(/=+$/,"") ||
+          typeof attachment.size!=="number" || attachment.size!==buffer.length) {
+        result.rawTransportComplete=false;
       }
       if (buffer.length === 0 || buffer.length > MAX_UPLOAD_MB * 1024 * 1024) {
         result.failures.push(`${attachment.name}: the file content is empty or too large.`);

@@ -81,6 +81,8 @@ export type IngestInput = {
   parkedProcurementReceipt?:ParkedProcurementReceipt;
   /** Internal mailbox adapter provenance; never derived from an email header or tool argument. */
   nativeSalesOrigin?: {connectionId:string; address:string; provider:"GMAIL"|"MICROSOFT365"};
+  /** Internal exact provider envelope observation. Not sender authority until the native case has verified signed MIME. */
+  nativeBuyerObservation?: import("../procurement/nativeBuyerRecipient").NativeBuyerObservation;
   channel: "WHATSAPP" | "EMAIL" | "MANUAL" | "DEMO";
   externalMessageId: string;
   from: string;
@@ -299,6 +301,7 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
         channel: input.channel,
         whatsappProcurementReceipt:!excluded&&input.channel==="WHATSAPP"?input.whatsappProcurementReceipt:undefined,
         nativeSalesOrigin: !excluded && input.channel === "EMAIL" ? input.nativeSalesOrigin : undefined,
+        nativeBuyerObservation: !excluded&&!bodyTruncated&&input.nativeBuyerObservation ? (await import("../procurement/nativeBuyerRecipient")).retainNativeBuyerObservation(input):undefined,
         gmailSalesTransfer: !excluded && input.channel==="EMAIL" && input.attachmentFetchIncomplete===true ? input.gmailSalesTransfer : undefined,
         zohoRetentionReceipt: !excluded && input.channel==="EMAIL" ? input.zohoRetentionReceipt : undefined,
         parkedProcurementReceipt:!excluded&&input.channel==="EMAIL"?input.parkedProcurementReceipt:undefined,

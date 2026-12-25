@@ -1,3 +1,4 @@
+import {readEffectiveNativePolicyJson} from "./nativeCommercialConsent";
 import type {Prisma,SupplierAcknowledgement} from "@prisma/client";
 import {createHash} from "node:crypto";
 import {simpleParser} from "mailparser";
@@ -37,19 +38,27 @@ async function issued(tx:Tx,org:string,i:Input,poId?:string){
  const contacts=await tx.contact.findMany({where:{organizationId:org,email:{equals:sender,mode:"insensitive"}},select:{kind:true,phone:true},take:3});
  if(contacts.length>1||contacts.some(c=>c.kind==="CUSTOMER"))return null;
  for(const c of contacts)if(c.phone&&(await isSenderExcluded({channel:"WHATSAPP",from:c.phone})).excluded)return null;
- const policy=parseJson<{enabled?:boolean;processor?:string;allowProcurementText?:boolean;allowCommercialData?:boolean;procurementMailbox?:string}|null>((await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}))?.value??null,null);
+ const policy=parseJson<{enabled?:boolean;processor?:string;allowProcurementText?:boolean;allowCommercialData?:boolean;procurementMailbox?:string}|null>(await readEffectiveNativePolicyJson(tx,org),null);
  const sourcing=await tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{pausedAt:true,commercialWorkflow:true}});
  if(!policy?.enabled||policy.processor!=="OPENAI_RESPONSES"||policy.allowProcurementText!==true||policy.allowCommercialData!==true||addr(policy.procurementMailbox)!==mailbox||!sourcing||sourcing.pausedAt||sourcing.commercialWorkflow!=="OWNER_APPROVAL")return null;
  // Prequalify from the provider thread + exact opaque issued subject and explicit
  // current PO number/version. We do not look up a user-controlled provider ID.
- const candidates=await tx.purchaseOrder.findMany({where:{organizationId:org,status:"SENT",providerThreadId:thread,sentTo:{equals:sender,mode:"insensitive"},sentAt:{lt:at},providerMessageId:{not:null},supplier:{organizationId:org,email:{equals:sender,mode:"insensitive"},status:"ACTIVE",identityStatus:"VERIFIED",doNotContact:false,bouncedAt:null}},include:{supplier:true,salesOrder:{include:{quotation:true}},lines:{orderBy:{lineNo:"asc"}}},take:3});
+ const candidates=await tx.purchaseOrder.findMany({where:{organizationId:org,status:"SENT",providerThreadId:thread,sentTo:{equals:sender,mode:"insensitive"},sentAt:{lt:at},providerMessageId:{not:null},supplier:{organizationId:org,email:{equals:sender,mode:"insensitive"},status:{in:["ACTIVE","UNVERIFIED"]},doNotContact:false,bouncedAt:null,isDemo:false}},include:{supplier:true,salesOrder:{include:{quotation:true}},lines:{orderBy:{lineNo:"asc"}}},take:3});
  if(candidates.length!==1)return null;
  const po=candidates[0],enquiryId=po.salesOrder.enquiryId;
  if(poId&&po.id!==poId||!enquiryId||po.salesOrder.quotation.enquiryId!==enquiryId||po.salesOrder.organizationId!==org||!po.sentAt||!po.approvedAt||po.approvedAt>po.sentAt||!po.approvedById||!po.providerMessageId||!/^[A-Za-z0-9_+=/-]{1,512}$/.test(po.providerMessageId)||!po.correlationToken||!po.sentSubject||i.subject!=="Re: "+po.sentSubject||!po.sentSubject.includes("[PO-"+po.correlationToken+"]")||!sentence(po,i.body)||!po.lines.length||!await isActiveV2Case(tx,org,enquiryId))return null;
  const sim=po.sentChannel==="DEMO";
  if(sim?!(recordedMode()&&[sender,mailbox].every(x=>x.endsWith(".test"))):po.sentChannel!=="EMAIL")return null;
- const marker=parseJson<{org?:string;enquiryId?:string;purchaseId?:string;salesOrderId?:string;facts?:unknown[]}|null>((await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.partner.po.v1:"+po.id}}))?.value??null,null);
+ const marker=parseJson<{org?:string;enquiryId?:string;purchaseId?:string;salesOrderId?:string;facts?:import("./partnerPurchase").PurchaseFact[]}|null>((await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.partner.po.v1:"+po.id}}))?.value??null,null);
  if(!marker||marker.org!==org||marker.enquiryId!==enquiryId||marker.purchaseId!==po.id||marker.salesOrderId!==po.salesOrderId||!marker.facts?.length)return null;
+ // A new seller may be case-authenticated at the original approved purchase
+ // without being a globally enrolled supplier. Do not promote it: only read a
+ // factual acknowledgement of this exact already-issued order, after its own
+ // approved source/line evidence, provider receipt, and positive MIME proof.
+ if(po.supplier.identityStatus!=="VERIFIED"){
+  const {lineSpec}=await import("./partnerPurchase");
+  if(marker.facts.length!==po.lines.length||new Set(marker.facts.map(f=>f.offerId)).size!==po.lines.length||!marker.facts.every(f=>/^ordinary-case-seller-v1:[a-f0-9]{64}$/.test(f.catalogue)&&digest(f.proof)&&f.currency===po.currency&&po.lines.some(l=>l.supplierOfferId===f.offerId&&l.specs===lineSpec(f)&&l.quantity.equals(f.qty)&&l.unitPrice.equals(f.price))))return null;
+ }
  const events=await tx.sourcingEvent.findMany({where:{organizationId:org,enquiryId,type:"PROC_AGENT_BUYER_TOOL"},select:{payloadJson:true},take:100,orderBy:{createdAt:"desc"}});
  let native=false;
  for(const row of events){const p=parseJson<{eventId?:string;code?:string;ids?:string[]}>(row.payloadJson,{});

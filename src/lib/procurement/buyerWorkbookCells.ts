@@ -2,6 +2,7 @@ import {workbookTechnicalFields} from "./workbookTechnicalFields";
 import {createHash} from "node:crypto";
 import {extractExcel} from "../intake/documents-core";
 import {readDemandTable} from "../intake/procurementTable";
+
 export async function passiveWorkbook(raw:Buffer){
  const {default:JSZip}=await import("jszip");
  const z=await JSZip.loadAsync(raw),entries=Object.values(z.files);
@@ -40,8 +41,11 @@ export async function boundedBuyerWorkbook(raw:Buffer, reason?:(reason:string)=>
  if([...hiddenHeaderCols].some(n=>!permittedComponentCols.has(w.rows.flatMap(r=>r.cells[n]?[r.cells[n].address]:[])[0]?.replace(/\d+$/,"")??"")))return hold("hidden non-component column");
  const rows=[];
  const first=demand.rows[0],last=demand.rows[demand.rows.length-1];
- const headerRow=first.headers.flatMap(h=>h.headerCells).reduce((max,c)=>Math.max(max,Number(c.address.match(/\d+$/)?.[0]??0)),0);
- if(w.rows.some(r=>r.rowNumber<headerRow&&Object.values(r.cells).some(c=>c.value!=null&&c.value!=="")))return hold("additional material before header");
+ const headerCells=first.headers.flatMap(h=>h.headerCells),headerAddresses=new Set(headerCells.map(c=>c.address));
+ const headerRow=headerCells.reduce((max,c)=>Math.max(max,Number(c.address.match(/\d+$/)?.[0]??0)),0);
+ // Accept only physical mapped header evidence, including a genuinely explicit
+ // unit continuation. Do not silently drop a title, note, formula or unknown cell.
+ if(w.rows.some(r=>r.rowNumber<=headerRow&&Object.values(r.cells).some(c=>c.formula||(c.value!=null&&c.value!==""&&!headerAddresses.has(c.address)))))return hold("additional material before header");
  if(!headerRow||first.rowNumber!==headerRow+1||w.rows.some(r=>r.rowNumber>last.rowNumber&&Object.values(r.cells).some(c=>c.value!=null&&c.value!=="")))return hold("non-contiguous scope");
  for(const [i,r] of demand.rows.entries()){
    if(r.rowNumber!==first.rowNumber+i||r.issues.some(c=>c!=="unit_missing_or_invalid")||r.quantity==null||r.quantity<=0||!r.description||r.fields.unit?.value&&!r.unit)return hold("unsupported or inconsistent fields");
@@ -49,7 +53,14 @@ export async function boundedBuyerWorkbook(raw:Buffer, reason?:(reason:string)=>
    if(!phys||!quantity||num&&String(num.value).trim()!==String(i+1))return hold("unbound serial/quantity");
    if(quantity.hidden||r.fields.description?.hidden||r.fields.unit?.hidden||num?.hidden)return hold("hidden demand field");
    const hiddenAllowed=new Set(r.components.map(v=>v.address));if(Object.values(phys.cells).some(c=>c.hidden&&!hiddenAllowed.has(c.address)))return hold("hidden data outside the sum");
-   const cells=Object.values(phys.cells);if(cells.some(c=>c.formula&&c.address!==quantity.address))return hold("unexpected formula");
+   // A consecutive item-number column may use an inert A(previous)+1 formula.
+   // Its first value must be literal 1 and every saved result was checked
+   // against the next ordinal above. It is never quantity or spec evidence.
+   const previous=i>0?demand.rows[i-1].fields.itemNumber:null;
+   const serialFormula=!!num?.formula&&!!previous&&previous.address.replace(/\d+$/,"")===num.address.replace(/\d+$/,"")&&
+     Number(previous.address.match(/\d+$/)?.[0])===r.rowNumber-1&&num.formula.replace(/\s/g,"")===previous.address+"+1";
+   const cells=Object.values(phys.cells);
+   if(cells.some(c=>c.formula&&c.address!==quantity.address&&!(serialFormula&&c.address===num?.address)))return hold("unexpected formula");
    if(quantity.formula){
     if(!/^[A-Z]{1,3}[1-9]\d*(?:\s*\+\s*[A-Z]{1,3}[1-9]\d*)+$/.test(quantity.formula)||!r.components.length)return hold("unsupported quantity formula");
     const refs=quantity.formula.split("+").map(s=>s.trim());
@@ -61,10 +72,11 @@ export async function boundedBuyerWorkbook(raw:Buffer, reason?:(reason:string)=>
    const attrs=Object.entries(r.fields).filter(([k,c])=>!c.hidden&&!["itemNumber","description","quantity","unit","missingDrawing"].includes(k)&&c.value!=null&&c.value!=="");
    const description=[r.description,...attrs.map(([k,c])=>(r.headers.find(x=>x.field===k)?.header??k)+": "+String(c.value))].join(" | ").trim().replace(/\s+/g," ");if(description.length>600||unsafe(r.description))return hold("invalid source description");
    const rawUnit=r.fields.unit?.value;const unit=rawUnit==null?(r.unit??""):String(rawUnit);
+   const sourceQuantityText=String(quantity.value??r.quantity);
    const fields=[String(i+1),description,String(r.quantity),unit] as [string,string,string,string];
    const addresses=cells.filter(c=>!c.hidden).map(c=>c.address);const digest=createHash("sha256").update(JSON.stringify([r.headers,r.rowNumber,phys.cells,fields])).digest("hex");
    const fieldAddresses=[num?.address??"",[r.fields.description?.address,...attrs.map(([,c])=>c.address)].filter(Boolean).join(","),quantity.address,r.fields.unit?.address??""];
-   rows.push({cells:fields,originalDescription:r.description,technical:workbookTechnicalFields(r,digest),fieldAddresses,locator:{row:r.rowNumber,sheet:t.sheet,page:null,tableId:t.id,addresses},digest});
+   rows.push({cells:fields,sourceQuantityText,originalDescription:r.description,technical:workbookTechnicalFields(r,digest),fieldAddresses,locator:{row:r.rowNumber,sheet:t.sheet,page:null,tableId:t.id,addresses},digest});
  }
  return rows;
 }

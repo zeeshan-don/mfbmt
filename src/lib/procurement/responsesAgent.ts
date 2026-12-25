@@ -1,3 +1,4 @@
+import {readEffectiveNativePolicyJson} from "./nativeCommercialConsent";
 import {CasePreflightHold} from "./casePlanner";
 import {procurementRequestSourceVersion} from "./requestSourceVersion";
 import {proveNativeNamedCard,currentNativeCardSource,type NativeCardProof} from "./nativeSingleCardDemand";
@@ -56,7 +57,7 @@ async function put(tx:Tx,org:string,j:Job,s:State){const value=JSON.stringify(s)
 export async function caseRequestSource(tx:Tx,org:string,j:Job){
  const marker=await tx.appSetting.findUnique({where:{organizationId_key:{organizationId:org,key:caseTriageKey(j.enquiryId)}},select:{value:true}}),origin=parseJson<{sourceId?:string}>(marker?.value??null,{}).sourceId;
  const m=await tx.message.findFirst({where:{organizationId:org,enquiryId:j.enquiryId,...(marker?{id:origin??"missing-neutral-source"}:{})},select:{id:true,externalMessageId:true,toPhoneNumberId:true,fromAddress:true,receivedAt:true,processingStatus:true,channel:true,direction:true,body:true,bodyHash:true,bodyTablesJson:true,subject:true,bodyRetained:true,classification:true,rawMeta:true,skipReason:true,attachments:{select:{id:true,messageId:true,filename:true,sha256:true,sizeBytes:true,mimeType:true},orderBy:{id:"asc"}}}});
- const policyRow=await tx.appSetting.findFirst({where:{organizationId:org,key:POLICY}}),p=parseJson<Policy|null>(policyRow?.value??null,null);
+ const p=parseJson<Policy|null>(await readEffectiveNativePolicyJson(tx,org),null);
  if(!m)return {code:"SOURCE_MISSING" as const,version:h("absent"),data:null};
  const v=procurementRequestSourceVersion(m);
  const hold=(code:string)=>({code,version:v,data:null});
@@ -64,7 +65,8 @@ export async function caseRequestSource(tx:Tx,org:string,j:Job){
  const commercial=await tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{commercialWorkflow:true,outreachEnabled:true,pausedAt:true}});
  // Incremental rollout: the new path cannot own new business effects alongside an enabled legacy sender.
  let triage:Awaited<ReturnType<typeof readCaseTriage>>=null;if(marker){try{triage=await readCaseTriage(tx,org,j.enquiryId,m.id)}catch{return hold("TRIAGE_SOURCE_CHANGED_OR_REVOKED")}if(!triage)return hold("TRIAGE_SOURCE_CHANGED_OR_REVOKED");}
- const readOnlySource=!!(triage?.heldReplay||triage?.repairReadOnly);
+ const headerContentOnly=triage?.headerContentOnly===true;
+ const readOnlySource=!!(triage?.heldReplay||triage?.repairReadOnly||headerContentOnly);
  let repairResearchOnly:string|null=null;
  if(triage?.repairReadOnly){
   const promotion=await import("./workbookResearchPromotion");
@@ -79,7 +81,7 @@ export async function caseRequestSource(tx:Tx,org:string,j:Job){
  if(commercial?.commercialWorkflow!=="OWNER_APPROVAL"||(commercial.outreachEnabled&&p.allowNonbindingRfq!==true&&!readOnlySource&&!pausedRead))return hold("COMMERCIALLY_ISOLATED_POLICY_REQUIRED");
  if(!["EMAIL","WHATSAPP"].includes(m.channel)||m.direction!=="INBOUND"||m.skipReason||!m.bodyRetained||m.body===null||(!m.body.trim()&&!m.attachments.length)||m.bodyHash!==h(m.body)||m.body.length>48000||(!triage&&!["RFQ","AVAILABILITY"].includes(m.classification??"")))return hold("CURRENT_AUTHORIZED_REQUEST_NOT_PROVEN");
  const meta=parseJson<{nativeSalesOrigin?:{connectionId:string;address:string;provider:string};excludedCategory?:unknown;emailHeaders?:Record<string,string>;attachmentFetchIncomplete?:boolean;authoredInlineAttachmentAmbiguous?:boolean;bodyTruncated?:boolean;htmlReplyScope?:StoredHtmlReplyScope;simpleBodyTable?:boolean}|null>(m.rawMeta,null);
- if(!meta||meta.excludedCategory||meta.attachmentFetchIncomplete||meta.authoredInlineAttachmentAmbiguous||meta.bodyTruncated||hasRecordedEmailAuthenticationFailure(meta.emailHeaders)||Object.entries(meta.emailHeaders??{}).some(([k,v])=>/^list-unsubscribe/i.test(k)||(/^auto-submitted$/i.test(k)&&v.trim().toLowerCase()!=="no")))return hold("SOURCE_SCOPE_NEEDS_RECHECK");
+ if(!meta||meta.excludedCategory||meta.attachmentFetchIncomplete||meta.authoredInlineAttachmentAmbiguous||meta.bodyTruncated||hasRecordedEmailAuthenticationFailure(meta.emailHeaders)||((await import("./caseTriage")).headerContentOnlyScope(meta.emailHeaders)&&!headerContentOnly))return hold("SOURCE_SCOPE_NEEDS_RECHECK");
  const wa=m.channel==="WHATSAPP";
  if(wa){
   const x=parseJson<{whatsappProcurementReceipt?:{version:number;kind:string;number:string;payloadSha:string;receivedAt:string};pendingMedia?:unknown[];mediaFailures?:unknown[];whatsappReplyToId?:string}>(m.rawMeta,{}),r=x.whatsappProcurementReceipt;
@@ -109,7 +111,7 @@ export async function caseRequestSource(tx:Tx,org:string,j:Job){
   }catch{return hold("CURRENT_HTML_TABLE_NOT_VERIFIED")}
  }
 
- const result={code:"CURRENT_REQUEST",version:v,data:{sourceId:m.id,sourceVersion:v,triage:triage?.state??null,readOnlyHeldReplay:readOnlySource,repairResearchOnly,body:redactContacts(authored.body),nativeBodyTableVerified,allowDocumentProcessing:!wa&&p.allowSalesDocuments===true,allowImageProcessing:wa?p.allowWhatsAppImages===true:p.allowSalesImages===true,allowCommercialData:!commercial.pausedAt&&!readOnlySource&&p.allowCommercialData===true,stockRecheckSeconds:Number.isInteger(p.stockRecheckSeconds)&&p.stockRecheckSeconds!>=30&&p.stockRecheckSeconds!<=86400?p.stockRecheckSeconds!:900,allowPublicResearch:!commercial.pausedAt&&!readOnlySource&&p.allowPublicResearch===true,stockDraftEnabled:!commercial.pausedAt&&!readOnlySource&&Boolean(p.stockQuotationTerms)&&p.allowCommercialData===true,allowNonbindingRfq:!commercial.pausedAt&&!readOnlySource&&p.allowNonbindingRfq===true&&commercial.outreachEnabled,subject:wa?"":redactContacts(authored.subject??""),hasQuotedHistory:authored.hasHistoricalBody,attachments:m.attachments.map(a=>({id:a.id,sha256:a.sha256,bytes:a.sizeBytes,mediaType:a.mimeType,role:"NOT_YET_CLASSIFIED"}))}};
+ const result={code:"CURRENT_REQUEST",version:v,data:{sourceId:m.id,sourceVersion:v,triage:triage?.state??null,headerContentOnly,readOnlyHeldReplay:readOnlySource,repairResearchOnly,commercialScopeDigest:h(JSON.stringify(p)),body:redactContacts(authored.body),nativeBodyTableVerified,allowDocumentProcessing:!wa&&p.allowSalesDocuments===true,allowImageProcessing:wa?p.allowWhatsAppImages===true:p.allowSalesImages===true,allowCommercialData:!commercial.pausedAt&&!readOnlySource&&p.allowCommercialData===true,stockRecheckSeconds:Number.isInteger(p.stockRecheckSeconds)&&p.stockRecheckSeconds!>=30&&p.stockRecheckSeconds!<=86400?p.stockRecheckSeconds!:900,allowPublicResearch:!commercial.pausedAt&&!readOnlySource&&p.allowPublicResearch===true,stockDraftEnabled:!commercial.pausedAt&&!readOnlySource&&Boolean(p.stockQuotationTerms)&&p.allowCommercialData===true,allowNonbindingRfq:!commercial.pausedAt&&!readOnlySource&&p.allowNonbindingRfq===true&&commercial.outreachEnabled,subject:wa?"":redactContacts(authored.subject??""),hasQuotedHistory:authored.hasHistoricalBody,attachments:m.attachments.map(a=>({id:a.id,sha256:a.sha256,bytes:a.sizeBytes,mediaType:a.mimeType,role:"NOT_YET_CLASSIFIED"}))}};
  if(!await (await import("./caseRasterRows")).currentDeclaredRasterSource(tx,org,j.enquiryId,result.data))return hold("CURRENT_DECLARED_RASTER_CHANGED");
  if(!await currentNativeCardSource(tx,org,j.enquiryId,result.data))return hold("CURRENT_CARD_ORIGINAL_CHANGED");
  return result;

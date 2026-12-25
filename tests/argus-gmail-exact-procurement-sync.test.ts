@@ -5,6 +5,7 @@ vi.mock("../src/lib/email/send",()=>({activeEmailProvider:m.active}));
 vi.mock("../src/lib/tenant",()=>({requireTenantId:m.tenant}));
 vi.mock("../src/lib/concurrency/mutex",()=>({withMutex:m.mutex}));
 vi.mock("../src/lib/workflow/enquiry",()=>({isSenderExcluded:async()=>({excluded:false}),ingestInboundMessage:m.inbound}));
+vi.mock("../src/lib/email/terminalResetRouting",()=>({routeTerminalResetPacket:async()=>"none"}));
 vi.mock("../src/lib/workflow/supplierReply",()=>({ingestSupplierReply:m.supplier}));
 vi.mock("../src/lib/orders/customerAcceptance",()=>({ingestCustomerAcceptanceReply:async()=>({handled:false})}));
 vi.mock("../src/lib/orders/customerCounteroffer",()=>({ingestCustomerCounterofferReply:async()=>({handled:false})}));

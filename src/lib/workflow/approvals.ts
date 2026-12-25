@@ -456,10 +456,16 @@ export async function decideApproval(input: {
     let reservationsDuplicate = 0;
     let reservationsReleased = 0;
     let alreadyDecided = false;
+    let nativeStockAuthority=false;
+    const mixedRecheckError="The exact mixed stock and supplier proof changed. Prepare a current quotation; no approval or stock reservation was recorded.";
 
     try {
       await db.$transaction(async (tx) => {
         await lockCommercialEnquiry(tx, quotation.enquiryId);
+        const nativeMarkers=await tx.appSetting.findMany({where:{organizationId:quotation.organizationId,key:{in:["procurement.stock.quote.v1:"+quotation.id,"procurement.partner.quote.v1:"+quotation.id]}},select:{key:true,value:true}});
+        nativeStockAuthority=nativeMarkers.length>0;
+        const mixed=!!parseJson<{mixed?:unknown}>(nativeMarkers.find(x=>x.key.startsWith("procurement.partner.quote.v1:"))?.value??null,{}).mixed;
+        if(mixed&&input.decision==="APPROVED"&&await(await import("../procurement/stockDraftEvidence")).stockQuoteBlock(tx,quotation.organizationId,quotation.enquiryId,quotation.id))throw Error(mixedRecheckError);
         const claimed = await tx.approval.updateMany({
           where: { id: approval.id, status: "PENDING", contentHash: approval.contentHash },
           data: {
@@ -485,7 +491,7 @@ export async function decideApproval(input: {
             reservationsDuplicate = reserved.duplicates.length;
           } catch (error) {
             if (!(error instanceof InsufficientStockError)) throw error;
-            if (!input.reason?.trim()) throw error;
+            if (!input.reason?.trim()||nativeMarkers.length) throw error;
             stockOverride = error.lines;
           }
         } else {
@@ -503,16 +509,18 @@ export async function decideApproval(input: {
               ? { status: "APPROVED", approvedById: input.userId, approvedAt: new Date() }
               : { status: "DRAFT" },
         });
-      });
+        if(mixed&&input.decision==="APPROVED"&&await(await import("../procurement/stockDraftEvidence")).stockQuoteBlock(tx,quotation.organizationId,quotation.enquiryId,quotation.id))throw Error(mixedRecheckError);
+      },{timeout:30000});
     } catch (error) {
       if (error instanceof InsufficientStockError) {
         return {
           ok: false,
           error: `Insufficient stock for ${error.lines.length} line(s): ${error.lines
             .map((line) => `${line.description} need ${line.required}, available ${line.available}`)
-            .join("; ")}. Record an explicit override reason, or adjust stock.`,
+            .join("; ")}. ${nativeStockAuthority?"Recheck the physical stock and prepare a current native quotation; this cannot be overridden.":"Record an explicit override reason, or adjust stock."}`,
         };
       }
+      if(error instanceof Error&&error.message===mixedRecheckError)return {ok:false,error:mixedRecheckError};
       throw error;
     }
     if (alreadyDecided) return { ok: false, error: "This item has already been decided." };

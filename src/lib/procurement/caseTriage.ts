@@ -27,7 +27,8 @@ type Job={jobId:string;workerId:string;attempt:number;enquiryId:string};
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
 export const caseTriageKey=(enquiry:string)=>"procurement.case.triage.v1:"+enquiry;
 const dispositions=["DEMAND","NON_DEMAND","MIXED","INSUFFICIENT"] as const;
-const parsedMark=z.object({v:z.literal(1),sourceId:z.string(),organizationId:z.string(),enquiryId:z.string(),fingerprint:z.string().length(64),state:z.enum(["PENDING",...dispositions]),sourceVersion:z.string().nullable(),quoteHash:z.string().nullable(),heldReplay:z.object({consentKind:z.enum(["WAITING_POLICY","WAITING_PAUSE"]).optional(),actorId:z.string(),policyDigest:z.string().regex(/^[a-f0-9]{64}$/)}).strict().optional(),repairReadOnly:z.object({actorId:z.string().min(1),policyDigest:z.string().regex(/^[a-f0-9]{64}$/),consentDigest:z.string().regex(/^[a-f0-9]{64}$/),pausedAt:z.string().datetime()}).strict().optional()}).strict();
+export const headerContentOnlyScope=(headers?:Record<string,string>)=>Object.entries(headers??{}).some(([k,v])=>/^list-unsubscribe/i.test(k)||(/^auto-submitted$/i.test(k)&&(typeof v!=="string"||v.trim().toLowerCase()!=="no")));
+const parsedMark=z.object({v:z.literal(1),sourceId:z.string(),organizationId:z.string(),enquiryId:z.string(),fingerprint:z.string().length(64),state:z.enum(["PENDING",...dispositions]),sourceVersion:z.string().nullable(),quoteHash:z.string().nullable(),headerContentOnly:z.literal(true).optional(),heldReplay:z.object({consentKind:z.enum(["WAITING_POLICY","WAITING_PAUSE"]).optional(),actorId:z.string(),policyDigest:z.string().regex(/^[a-f0-9]{64}$/)}).strict().optional(),repairReadOnly:z.object({actorId:z.string().min(1),policyDigest:z.string().regex(/^[a-f0-9]{64}$/),consentDigest:z.string().regex(/^[a-f0-9]{64}$/),pausedAt:z.string().datetime()}).strict().optional()}).strict();
 const authShape=z.object({enabled:z.literal(true),processor:z.literal("OPENAI_RESPONSES"),agentFirst:z.object({enabled:z.literal(true),maxCalls:z.number().int().min(1).max(96),maxUsd:z.number().positive().max(1000),governor:z.boolean().optional()}).strict(),allowFirstContactTriage:z.boolean().optional(),allowSalesText:z.boolean().optional(),allowWhatsAppText:z.boolean().optional(),mailbox:z.string().optional(),whatsAppNumberId:z.string().optional()}).passthrough();
 const sourceFields={id:true,externalMessageId:true,organizationId:true,conversationId:true,enquiryId:true,direction:true,channel:true,fromAddress:true,toPhoneNumberId:true,body:true,bodyRetained:true,bodyHash:true,subject:true,rawMeta:true,skipReason:true,processingStatus:true,classification:true,classificationSource:true,classificationReason:true,classificationConfidence:true,createdAt:true,receivedAt:true,toAddress:true,conversation:{select:{organizationId:true,contactId:true}},attachments:{select:{id:true,sha256:true,sizeBytes:true,messageId:true,enquiryId:true,organizationId:true,mimeType:true,filename:true},orderBy:{id:"asc"}}} as const;
 type Source=Prisma.MessageGetPayload<{select:typeof sourceFields}>;
@@ -74,13 +75,13 @@ async function sourcePermitted(tx:Tx,org:string,m:Source,p:z.infer<typeof authSh
 }
 // Source verification is deliberately distinct from processor consent; no AI is
 // called while identifying what may be retained for an eventual explicit owner decision.
-async function pendingSalesCandidate(tx:Tx,org:string,m:Source,contactId:string|null,requireCutover=true){
+async function pendingSalesCandidate(tx:Tx,org:string,m:Source,contactId:string|null,requireCutover=true,freshHeaderOnly=false){
  if(!contactId||m.channel!=="EMAIL"||m.enquiryId||m.classification!==null||m.classificationSource!==null||m.classificationConfidence!==null||m.conversation.organizationId!==org||m.conversation.contactId!==contactId)return null;
  const meta=parseJson<Meta|null>(m.rawMeta,null),o=meta?.nativeSalesOrigin;
  if(!meta||requireCutover&&meta.nativePendingCutoverV1!==true||!o||!o.address||m.attachments.length>24||m.attachments.some(a=>a.sizeBytes<=0||!/^[a-f0-9]{64}$/.test(a.sha256)))return null;
- if(/^\s*(?:re|fw|fwd)\s*:/i.test(m.subject??"")||Object.entries(meta.emailHeaders??{}).some(([k,v])=>/^(?:in-reply-to|references|resent-|list-|auto-submitted)/i.test(k)&&v.trim()&&(k.toLowerCase()!=="auto-submitted"||v.trim().toLowerCase()!=="no")))return null;
+ if(!freshHeaderOnly&&(/^\s*(?:re|fw|fwd)\s*:/i.test(m.subject??"")||Object.entries(meta.emailHeaders??{}).some(([k,v])=>/^(?:in-reply-to|references|resent-|list-|auto-submitted)/i.test(k)&&v.trim()&&(k.toLowerCase()!=="auto-submitted"||v.trim().toLowerCase()!=="no"))))return null;
  const scope=scopeRetainedCustomerEmail(m.body??"",m.subject,meta.htmlReplyScope);
- if(scope.hasHistoricalBody||scope.ambiguousHtml||(!scope.body.trim()&&!m.attachments.length))return null;
+ if(!freshHeaderOnly&&scope.hasHistoricalBody||scope.ambiguousHtml||(!scope.body.trim()&&!m.attachments.length))return null;
  const contact=await tx.contact.findFirst({where:{organizationId:org,id:contactId},select:{kind:true,email:true}});
  if(!contact||!["UNKNOWN","CUSTOMER"].includes(contact.kind)||parseEmailAddress(contact.email)!==parseEmailAddress(m.fromAddress))return null;
  const box=await tx.mailboxConnection.findFirst({where:{organizationId:org,id:o.connectionId,address:{equals:o.address,mode:"insensitive"},provider:o.provider,status:"CONNECTED",role:"SALES"}});
@@ -94,9 +95,9 @@ async function pendingSalesCandidate(tx:Tx,org:string,m:Source,contactId:string|
  if(!await sourcePermitted(tx,org,m,{enabled:true,processor:"OPENAI_RESPONSES",agentFirst:{enabled:true,maxCalls:1,maxUsd:0.001},allowSalesText:true,allowFirstContactTriage:true,mailbox:box.address},contactId))return null;
  return {org,sourceId:m.id,contactId,fingerprint:hash(JSON.stringify([stamp(m),contactId,contact.kind,box.id,identityDigest,m.createdAt.toISOString(),m.toAddress])),connectionId:box.id,mailboxDigest:mailboxIdentityDigest(box.address),sourceCreatedAt:m.createdAt.toISOString()};
 }
-async function createNeutralCase(tx:Tx,org:string,m:Source,contactId:string|null,p:z.infer<typeof authShape>,heldReplay?:{consentKind?:"WAITING_POLICY"|"WAITING_PAUSE";actorId:string;policyDigest:string}){
+async function createNeutralCase(tx:Tx,org:string,m:Source,contactId:string|null,p:z.infer<typeof authShape>,heldReplay?:{consentKind?:"WAITING_POLICY"|"WAITING_PAUSE";actorId:string;policyDigest:string},headerContentOnly=false){
  const e=await tx.enquiry.create({data:{organizationId:org,publicRef:await nextNumber("CASE",4,tx),channel:m.channel,conversationId:m.conversationId,contactId,rawText:m.body??"",classification:"UNCLEAR",classificationConfidence:0,status:"NEW",requiresReview:false}});
- const mark:z.infer<typeof parsedMark>={v:1,sourceId:m.id,organizationId:org,enquiryId:e.id,fingerprint:stamp(m),state:"PENDING",sourceVersion:null,quoteHash:null,...(heldReplay?{heldReplay}:{})};
+ const mark:z.infer<typeof parsedMark>={v:1,sourceId:m.id,organizationId:org,enquiryId:e.id,fingerprint:stamp(m),state:"PENDING",sourceVersion:null,quoteHash:null,...(heldReplay?{heldReplay}:{}),...(headerContentOnly?{headerContentOnly:true}:{})};
  await tx.appSetting.create({data:{organizationId:org,key:caseTriageKey(e.id),value:JSON.stringify(mark)}});
  const claimed=await tx.message.updateMany({where:{id:m.id,organizationId:org,enquiryId:null,classificationSource:null},data:{enquiryId:e.id,processingStatus:"PROCESSING",classification:null,classificationSource:null,classificationConfidence:null,classificationReason:null}});
  if(claimed.count!==1)throw Error("TRIAGE_SOURCE_CONCURRENT_CHANGE");
@@ -173,13 +174,11 @@ export async function admitNeutralCase(messageId:string,contactId:string|null){
   // A generic pre-existing held source is never silently re-admitted through this path.
   if(m.processingStatus==="NEEDS_REVIEW")return {outcome:"retained_without_case"};
   const commercial=await tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{commercialWorkflow:true,pausedAt:true}});
-  // The native source reader already denies these header scopes. Do not create
-  // an unread neutral case that later dies at SOURCE_SCOPE_NEEDS_RECHECK. Keep
-  // the retained body for local noncommercial classification, regardless of
-  // whether the apparent message content is demand or correspondence. This is
-  // not a discard/filter or a new assertion about sender identity.
-  const headerHeld=m.channel==="EMAIL"&&Object.entries(parseJson<Meta|null>(m.rawMeta,null)?.emailHeaders??{}).some(([k,v])=>/^list-unsubscribe/i.test(k)||(/^auto-submitted$/i.test(k)&&(typeof v!=="string"||v.trim().toLowerCase()!=="no")));
-  if(commercial?.commercialWorkflow!=="OWNER_APPROVAL"||headerHeld||!await sourcePermitted(tx,org,m,p.data,contactId)){
+  // Ordinary automated/list headers alone do not classify a business message.
+  // Admit only this current authenticated source with an immutable read-only
+  // marker; it grants no buyer identity or operational authority.
+  const headerOnly=m.channel==="EMAIL"&&headerContentOnlyScope(parseJson<Meta|null>(m.rawMeta,null)?.emailHeaders);
+  if(commercial?.commercialWorkflow!=="OWNER_APPROVAL"||!await sourcePermitted(tx,org,m,p.data,contactId)){
    await tx.message.updateMany({where:{id:m.id,organizationId:org,enquiryId:null},data:{processingStatus:"NEEDS_REVIEW",classificationReason:"Agent-first inspection held: channel, contact, source or permission not verified."}});
    return {outcome:"agent_source_held"};
   }
@@ -187,16 +186,16 @@ export async function admitNeutralCase(messageId:string,contactId:string|null){
    // An ordinarily authorized, newly observed Sales source is not released
    // into a worker that will merely park on a broad pause. Keep its own narrow
    // post-cutover wait marker, tied to the exact policy and pause epoch.
-   const candidate=await pendingSalesCandidate(tx,org,m,contactId);
+   const candidate=await pendingSalesCandidate(tx,org,m,contactId,true,headerOnly);
    const paused=candidate?await readVerifiedPausedSalesConsent(tx,org):null;
    if(candidate&&paused&&paused.pausedAt===commercial.pausedAt.toISOString()&&candidate.mailboxDigest===mailboxIdentityDigest(paused.mailbox)){
-    return createNeutralCase(tx,org,m,contactId,p.data,{consentKind:"WAITING_PAUSE",actorId:paused.actorId,policyDigest:paused.policyDigest});
+    return createNeutralCase(tx,org,m,contactId,p.data,{consentKind:"WAITING_PAUSE",actorId:paused.actorId,policyDigest:paused.policyDigest},headerOnly);
    }
    const changed=await tx.message.updateMany({where:{organizationId:org,id:m.id,enquiryId:null,classificationSource:null,processingStatus:{in:["RECEIVED","QUEUED","PROCESSING"]}},data:{processingStatus:"NEEDS_REVIEW",classificationReason:waitingPausedSalesReason}});
-   if(candidate&&raw&&changed.count===1)await recordPendingSalesHold(tx,{...candidate,kind:"WAITING_PAUSE",pauseScope:{pausedAt:commercial.pausedAt.toISOString(),policyDigest:nativePolicyConsentDigest(JSON.parse(raw.value))}});
+   if(!headerOnly&&candidate&&raw&&changed.count===1)await recordPendingSalesHold(tx,{...candidate,kind:"WAITING_PAUSE",pauseScope:{pausedAt:commercial.pausedAt.toISOString(),policyDigest:nativePolicyConsentDigest(JSON.parse(raw.value))}});
    return {outcome:"agent_policy_held"};
   }
-  return createNeutralCase(tx,org,m,contactId,p.data);
+  return createNeutralCase(tx,org,m,contactId,p.data,undefined,headerOnly);
  });
 }
 // Recheck source ownership, revocation and source integrity inside the caller's transaction.
@@ -208,6 +207,7 @@ export async function readCaseTriage(tx:Tx,org:string,enquiry:string,sourceId:st
  if(!row){if(e?.publicRef.startsWith("CASE-"))throw Error("TRIAGE_MISSING_MARKER");return null;}
  const mark=parsedMark.parse(parseJson(row.value,null)),m=await readSource(tx,org,sourceId),p=await policy(tx,org);
  if(!nativeIntakeEnabled()||!p.success||!e||e.archivedAt||["REJECTED","CLOSED"].includes(e.status)||(mark.state==="PENDING"&&(e.status!=="NEW"||e.classification!=="UNCLEAR"))||!m||m.enquiryId!==enquiry||mark.organizationId!==org||mark.enquiryId!==enquiry||mark.sourceId!==sourceId||mark.fingerprint!==stamp(m)||!await sourcePermitted(tx,org,m,p.data,e.contactId))throw Error("TRIAGE_SOURCE_CHANGED_OR_REVOKED");
+ if(!!mark.headerContentOnly!==(m.channel==="EMAIL"&&headerContentOnlyScope(parseJson<Meta|null>(m.rawMeta,null)?.emailHeaders)))throw Error("TRIAGE_HEADER_SCOPE_CHANGED");
  if(mark.heldReplay){const consent=mark.heldReplay.consentKind==="WAITING_PAUSE"?await readVerifiedPausedSalesConsent(tx,org):await readVerifiedWaitingSalesConsent(tx,org);if(!consent||consent.actorId!==mark.heldReplay.actorId||consent.policyDigest!==mark.heldReplay.policyDigest)throw Error("TRIAGE_WAITING_SALES_CONSENT_REVOKED");}
  if(mark.repairReadOnly){
   if(mark.heldReplay)throw Error("TRIAGE_MIXED_REPAIR_SCOPE");
@@ -261,7 +261,7 @@ export async function recordCaseDisposition(tx:Tx,org:string,j:Job,source:{sourc
  // Never copy a model argument, Reply-To, a thread participant, a supplier, or an unverified first contact.
  let verifiedCustomer:string|undefined;
  let deliveryLocation:string|undefined,currency:string|undefined;
- if(active){
+ if(active&&!mark.headerContentOnly){
   const m=await readSource(tx,org,source.sourceId),e=await tx.enquiry.findFirst({where:{id:j.enquiryId,organizationId:org},select:{contactId:true,customerEmail:true,currency:true,deliveryLocation:true,...rfqCustomerTermSourceSelect}});
   if(m?.channel==="EMAIL"&&e?.contactId){
    const addr=parseEmailAddress(m.fromAddress);

@@ -919,6 +919,18 @@ export async function retryExtractionAction(formData: FormData) {
   redirect((enquiryId ? "/enquiries/"+encodeURIComponent(enquiryId) : "/enquiries")+"?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
+/** One-time native source repair, not the retired extraction action. */
+export async function retryNativeWorkbookSourceAction(formData: FormData) {
+  const user=await authorizeOwner();if(!user)redirect("/login");
+  const id=String(formData.get("enquiryId")??""),digest=String(formData.get("reviewedDigest")??"");
+  const target="/enquiries/"+encodeURIComponent(id)+"?tab=products";
+  if(formData.get("confirmNativeRetry")!=="1")redirect(target+"&error="+encodeURIComponent("Confirm the one-time original workbook re-read."));
+  let queued=false;
+  try{const {confirmNativeWorkbookRetry}=await import("@/lib/procurement/nativeWorkbookRetry");await confirmNativeWorkbookRetry(id,digest);queued=true;}catch{/* source, consent, budget or prior effects changed; no alternate route */}
+  revalidateOrgPath(user.organizationId,"/enquiries/"+id);
+  redirect(target+(queued?"&extraction=native-source-retry":"&error="+encodeURIComponent("Original workbook re-read was not authorized or the reviewed case changed. Nothing was restarted.")));
+}
+
 export async function reprocessEnquiryDocumentsAction(formData: FormData) {
   const user = await authorizeOwner();
   if (!user) redirect("/login");

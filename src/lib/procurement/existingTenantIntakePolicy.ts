@@ -14,8 +14,9 @@ const CONSENT="procurement.reading-consent.v1";
 const PAUSED="procurement.paused-sales-reading-consent.v1";
 type Actor={id:string;organizationId:string;role:string};
 type Tx=Prisma.TransactionClient;
+type ReadingClient=Pick<Tx,"user"|"organization"|"appSetting"|"sourcingPolicy"|"mailboxConnection"|"integration"|"auditLog">;
 type Proposed=NonNullable<ReturnType<typeof deriveIntakePolicy>>;
-type Candidate={sales:string|null;procurement:string|null;whatsapp:string|null;monthlyAed:number;maxCalls:number;webResearch:boolean;nonbindingToolEligible:boolean;stamp:string;status:"AUTHORIZE"|"UPGRADE"|"AUTO_UPGRADE"|"READY"|"HELD";replacement:Record<string,unknown>|null;oldValue:string|null;channelDigest:string;firstContact:boolean;salesDocuments:boolean;salesImages:boolean;whatsAppImages:boolean};
+type Candidate={sales:string|null;procurement:string|null;whatsapp:string|null;monthlyAed:number;maxCalls:number;webResearch:boolean;nonbindingToolEligible:boolean;stamp:string;status:"AUTHORIZE"|"UPGRADE"|"EXTEND_PROCUREMENT"|"AUTO_UPGRADE"|"READY"|"HELD";replacement:Record<string,unknown>|null;oldValue:string|null;channelDigest:string;firstContact:boolean;salesDocuments:boolean;salesImages:boolean;whatsAppImages:boolean};
 
 const object=(value:string|null):Record<string,unknown>|null=>{
  if(value===null)return null;
@@ -37,14 +38,14 @@ function previousActive(previous:Record<string,unknown>,proposed:Proposed){
  return (sales||wa)&&(!sales||!!proposed.mailbox&&text(previous.mailbox).toLowerCase()===proposed.mailbox)&&(!wa||!!proposed.whatsAppNumberId&&previous.whatsAppNumberId===proposed.whatsAppNumberId);
 }
 
-async function candidate(tx:Tx,actor:Actor):Promise<Candidate|null>{
+async function candidate(tx:ReadingClient,actor:Actor):Promise<Candidate|null>{
  const org=actor.organizationId;
  const [owner,workspace,old,limits,policy,mailboxes,whatsApp,record]=await Promise.all([
   tx.user.findFirst({where:{id:actor.id,organizationId:org,isActive:true,role:"OWNER"},select:{id:true}}),
   tx.organization.findUnique({where:{id:org},select:{status:true,procurementProfile:true}}),
   tx.appSetting.findFirst({where:{organizationId:org,key:POLICY},select:{value:true}}),
   tx.appSetting.findFirst({where:{organizationId:org,key:LIMITS},select:{value:true}}),
-  tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{commercialWorkflow:true,outreachEnabled:true}}),
+  tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{commercialWorkflow:true,outreachEnabled:true,pausedAt:true}}),
   tx.mailboxConnection.findMany({where:{organizationId:org},orderBy:{role:"asc"}}),
   tx.integration.findFirst({where:{organizationId:org,key:"WHATSAPP"},select:{id:true,status:true,configJson:true,secretsJson:true}}),
   tx.appSetting.findFirst({where:{organizationId:org,key:CONSENT},select:{value:true}}),
@@ -83,17 +84,26 @@ async function candidate(tx:Tx,actor:Actor):Promise<Candidate|null>{
  const channelDigest=sha([org,scoped.map(m=>[m.id,m.role,m.provider,m.address,m.connected,m.sending,m.identity,m.tenant]),whatsApp?.id??null,whatsapp]);
  const receipt=object(record?.value??null),recordActor=actorFromRecord(record?.value??null,org);
  const planner=receipt?.planner&&typeof receipt.planner==="object"&&!Array.isArray(receipt.planner)?receipt.planner as Record<string,unknown>:null;
- const audited=!!previous&&!!recordActor&&!!planner&&
-  receipt?.channelDigest===channelDigest&&receipt.permissionDigest===dataScope(previous)&&receipt.monthlyAed===monthlyAed&&
+ const auditedScope=!!previous&&!!recordActor&&!!planner&&
+  receipt?.permissionDigest===dataScope(previous)&&receipt.monthlyAed===monthlyAed&&
   planner.enabled===true&&planner.governor===true&&Number.isInteger(planner.maxCalls)&&Number(planner.maxCalls)>=1&&Number(planner.maxCalls)<=96&&
   typeof planner.maxUsd==="number"&&Number.isFinite(planner.maxUsd)&&planner.maxUsd>0&&planner.maxUsd<=1000&&
   !!await tx.user.findFirst({where:{id:recordActor.id,organizationId:org,role:"OWNER",isActive:true},select:{id:true}})&&
   !!await tx.auditLog.findFirst({where:{organizationId:org,actorId:recordActor.id,action:"procurement.native_reading_authorized",entityType:"Organization",entityId:org,metaJson:record!.value},select:{id:true}});
+ const audited=auditedScope&&receipt?.channelDigest===channelDigest;
  const alreadyActive=!!previous&&previousActive(previous,proposed);
  const restoreFits=audited&&!!planner&&Number(planner.maxCalls)<=proposed.agentFirst.maxCalls&&Number(planner.maxUsd)<=proposed.agentFirst.maxUsd;
- const status=old?alreadyActive?audited&&receipt?.scopeDigest===sha(previous)?"READY":"UPGRADE":updated?restoreFits?"AUTO_UPGRADE":"UPGRADE":"HELD":record?"HELD":"AUTHORIZE";
- const replacement:Record<string,unknown>|null=status==="AUTHORIZE"?{...proposed,...(proposed.procurementMailbox&&proposed.allowProcurementText?{allowUnmatchedProcurementTriage:true}:{})}:status==="UPGRADE"?updated??previous:status==="AUTO_UPGRADE"&&updated&&planner?{...updated,agentFirst:{enabled:true,governor:true,maxCalls:Number(planner.maxCalls),maxUsd:Number(planner.maxUsd)}}:null;
- const currentScope=status==="UPGRADE"||status==="AUTO_UPGRADE"?previous:proposed;
+ // Only a first consent made before a Procurement mailbox existed may be explicitly
+ // extended to that new distinct connected account. Its previous account identities,
+ // planner, budget, and data scope must still match. A prior restriction/disabled
+ // account is not equivalent to a missing account. Never invalidate a pause or a
+ // waiting-source consent with a scope expansion while old holds still exist.
+ const withoutNewProcurement=sha([org,scoped.filter(m=>m.role!=="PROCUREMENT").map(m=>[m.id,m.role,m.provider,m.address,m.connected,m.sending,m.identity,m.tenant]),whatsApp?.id??null,whatsapp]);
+ const canRequestExtension=!!previous&&alreadyActive&&auditedScope&&receipt?.mode==="AUTHORIZE"&&receipt.scopeDigest===sha(previous)&&receipt.channelDigest===withoutNewProcurement&&previous.allowSalesText===true&&previous.allowProcurementText===false&&!previous.procurementMailbox&&previous.allowNonbindingRfq===false&&!!procurement&&!!proposed.procurementMailbox;
+ const extensionHeld=canRequestExtension&&(!!policy?.pausedAt||!!await tx.appSetting.findFirst({where:{organizationId:org,key:{startsWith:"procurement.pending-sales.v1:"}},select:{key:true}}));
+ const status=canRequestExtension?extensionHeld?"HELD":"EXTEND_PROCUREMENT":old?alreadyActive?audited&&receipt?.scopeDigest===sha(previous)?"READY":"UPGRADE":updated?restoreFits?"AUTO_UPGRADE":"UPGRADE":"HELD":record?"HELD":"AUTHORIZE";
+ const replacement:Record<string,unknown>|null=status==="AUTHORIZE"?{...proposed,...(proposed.procurementMailbox&&proposed.allowProcurementText?{allowUnmatchedProcurementTriage:true}:{})}:status==="EXTEND_PROCUREMENT"?{...previous,procurementMailbox:proposed.procurementMailbox,allowProcurementText:true,allowNonbindingRfq:true,allowUnmatchedProcurementTriage:true}:status==="UPGRADE"?updated??previous:status==="AUTO_UPGRADE"&&updated&&planner?{...updated,agentFirst:{enabled:true,governor:true,maxCalls:Number(planner.maxCalls),maxUsd:Number(planner.maxUsd)}}:null;
+ const currentScope=status==="UPGRADE"||status==="AUTO_UPGRADE"||status==="READY"||status==="HELD"?previous:replacement??proposed;
  return {sales:currentScope?.allowSalesText===true?text(currentScope.mailbox)||null:null,procurement:currentScope?.allowProcurementText===true?text(currentScope.procurementMailbox)||null:null,whatsapp:currentScope?.allowWhatsAppText===true?text(currentScope.whatsAppNumberId)||null:null,monthlyAed,maxCalls:proposed.agentFirst.maxCalls,webResearch:currentScope?.allowPublicResearch===true,nonbindingToolEligible:currentScope?.allowNonbindingRfq===true,status,replacement,oldValue:old?.value??null,channelDigest,firstContact:currentScope?.allowFirstContactTriage===true,salesDocuments:currentScope?.allowSalesDocuments===true,salesImages:currentScope?.allowSalesImages===true,whatsAppImages:currentScope?.allowWhatsAppImages===true,
   stamp:sha(["native-reading-2026-v2",actor.id,org,old?.value??null,record?.value??null,channelDigest,monthlyAed,oldLimits?.webSearchEnabled??null,policy?.commercialWorkflow??null,policy?.outreachEnabled??null,replacement])};
 }
@@ -140,6 +150,13 @@ export async function restoreVerifiedNativeReadingForSetup(actor:Actor){
 
 /** Existing authenticated source and technical-research consent, not a sending
  * grant and not a permission upgrade. Promotion may consume only this active receipt. */
+export async function readVerifiedNativeBusinessConsent(tx:ReadingClient,org:string){
+ const record=await tx.appSetting.findFirst({where:{organizationId:org,key:CONSENT},select:{value:true}}),actor=actorFromRecord(record?.value??null,org),r=object(record?.value??null);
+ if(!record||!actor||!r)return null;
+ const c=await candidate(tx,actor),p=object(c?.oldValue??null);
+ if(c?.status!=="READY"||!p||!c.sales||!c.procurement||p.allowSalesText!==true||p.allowProcurementText!==true||r.scopeDigest!==sha(p)||r.permissionDigest!==dataScope(p)||r.channelDigest!==c.channelDigest||r.monthlyAed!==c.monthlyAed)return null;
+ return {actorId:actor.id,sales:c.sales,procurement:c.procurement,policyDigest:sha(p),consentDigest:sha(record.value),channelDigest:c.channelDigest,monthlyAed:c.monthlyAed};
+}
 export async function readVerifiedWorkbookResearchConsent(tx:Tx,org:string,ownerId:string){
  const record=await tx.appSetting.findFirst({where:{organizationId:org,key:CONSENT},select:{value:true}}),actor=actorFromRecord(record?.value??null,org),r=object(record?.value??null);
  if(!record||!actor||actor.id!==ownerId||!r)return null;
