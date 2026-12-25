@@ -1,6 +1,8 @@
 import { evaluateFastenerReadiness } from "../fasteners/requirements";
 import { parseFastenerSpecJson } from "../fasteners/spec";
 import type { RfqOptionalQuestion, RfqPresentation } from "./rfqPresentation";
+import { rfqRequirementLines, type RfqRequirement } from "./rfqRequirements";
+import { withGasketRfqSpecification, type GasketRfqSnapshot } from "./gasketRfqPresentation";
 import { formatRfqQuantity, hasUnambiguousRfqNominalContext, isBareRfqNominalSize, labelRfqNominalSizes } from "./rfqSpecs";
 
 const provisionalFieldLabels = { material:"material", propertyClass:"strength grade", finish:"finish" } as const;
@@ -27,7 +29,8 @@ export type SupplierRfq = {
   deliveryLocation?: string | null;
   deliveryDate?: Date | null;
   requestedCurrency?: string | null;
-  lines: ReadonlyArray<{ lineNo: number; description: string; quantity: number; unit: string; exactRequestedQuantity?: number; provisionalQuoteFields?: readonly ProvisionalFastenerField[] }>;
+  buyerRequirements?: readonly RfqRequirement[];
+  lines: ReadonlyArray<{ lineNo: number; description: string; quantity: number; unit: string; gasketRfq?: GasketRfqSnapshot; exactRequestedQuantity?: number; provisionalQuoteFields?: readonly ProvisionalFastenerField[] }>;
   correlationToken: string;
   amendment: boolean;
   removedLineNos?: readonly number[];
@@ -47,14 +50,16 @@ function known(value: string | null | undefined): string | null {
 export function explicitSupplierQuoteCurrency(sourceText: string | null | undefined): string | null {
   const original = (sourceText ?? "").split(/^\s*(?:>|On .+ wrote:|[- ]*(?:Original Message|Forwarded message)\b)/im, 1)[0];
   const pattern = /\b(?:(?:please\s+)?(?:quote|price|bid)\s+(?:all\s+items\s+)?in\s+|(?:requested|quote|quotation|pricing)\s+currency\s*[:=]\s*)([A-Z]{3})\b/gi;
-  const values = [...original.matchAll(pattern)];
+  const direct = /^\s*(?:please\s+)?(?:quote|price|bid)\s+([A-Z]{3})\s+(?=delivered\s+to\b)/gim;
+  const values = [...original.matchAll(pattern), ...original.matchAll(direct)];
   const allowed = new Set(Intl.supportedValuesOf("currency"));
   const found = new Set<string>();
   for (const match of values) {
     const currency = match[1].toUpperCase();
     const after = original.slice((match.index ?? 0) + match[0].length);
     if (/^\s*(?:\/|or\b|and\b)\s*[A-Z]{3}\b/i.test(after)) return null;
-    if (allowed.has(currency)) found.add(currency);
+    if (!allowed.has(currency)) return null;
+    found.add(currency);
   }
   return found.size === 1 ? [...found][0] : null;
 }
@@ -71,6 +76,7 @@ function optionalQuestions(input: SupplierRfq): string[] {
   if (!input.lines.length || !input.presentation) return [];
   return [...new Set(input.presentation.optionalQuestions)]
     .filter((question) => {
+      if (question === "TECHNICAL_DATASHEET" && input.buyerRequirements?.includes("datasheet")) return false;
       if (!Object.hasOwn(questionWording, question)) return false;
       if (question === "PARTIAL_SUPPLY") return input.lines.length > 1 || input.lines.some((line) => line.quantity > 1);
       if (question === "MILL_CERTIFICATE") return input.lines.some((line) =>
@@ -134,11 +140,13 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
 
   const rows = input.lines.map((line) => ({
     lineNo: line.lineNo,
-    specification: formatRfqSpecification(line.description),
+    specification: withGasketRfqSpecification(formatRfqSpecification(line.description), line.gasketRfq),
     quantity: `${formatRfqQuantity(line.quantity, line.exactRequestedQuantity)} ${plain(line.unit)}`.trimEnd(),
   }));
-  const deliveryLocation = known(input.deliveryLocation);
-  const deliveryDate = formatDeliveryDate(input.deliveryDate);
+  const exw = input.buyerRequirements?.includes("exw") === true;
+  const requirementLines = rfqRequirementLines(input.buyerRequirements);
+  const deliveryLocation = exw ? null : known(input.deliveryLocation);
+  const deliveryDate = exw ? null : formatDeliveryDate(input.deliveryDate);
   const presentation = input.presentation;
   const deliveryEmphasis = deliveryDate ?? (deliveryLocation && deliveryLocation.length <= 40 ? deliveryLocation : null);
   const emphasis = rows.length && presentation?.subjectEmphasis === "DELIVERY" && deliveryEmphasis
@@ -160,11 +168,14 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
       : presentation?.introduction === "DELIVERY_FOCUSED" && (deliveryDate || deliveryLocation)
         ? `Could you quote the ${rows.length === 1 ? "item" : "items"} below and confirm delivery availability for RFQ ${reference}?`
         : `Could you quote the ${rows.length === 1 ? "item" : "items"} below for RFQ ${reference}?`;
-  const terms = rows.length ? [
-    deliveryLocation ? `Delivery destination: ${deliveryLocation}` : "Delivery location is to be confirmed. Please quote supply only and state the collection point.",
+  const terms = [
+    ...requirementLines,
+    ...(rows.length ? [
+    exw ? null : deliveryLocation ? `Delivery destination: ${deliveryLocation}` : "Delivery location is to be confirmed. Please quote supply only and state the collection point.",
     deliveryDate ? `Required delivery date: ${deliveryDate}` : null,
     requestedCurrency ? `Requested quote currency: ${requestedCurrency}` : null,
-  ].filter((value): value is string => value !== null) : [];
+    ].filter((value): value is string => value !== null) : []),
+  ];
   const provisionalRequests = input.lines.flatMap((line) => {
     const labels = [...new Set(line.provisionalQuoteFields ?? [])]
       .filter(field=>Object.hasOwn(provisionalFieldLabels,field)).map(field=>provisionalFieldLabels[field]);

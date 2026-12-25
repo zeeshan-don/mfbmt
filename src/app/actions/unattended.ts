@@ -9,6 +9,8 @@ import { releaseAllocationPlan, computeAllocationCandidate } from "@/lib/unatten
 import { reconcileUncertainSourcingMessage, retryFailedSafeMessage, dispatchPendingForEnquiry } from "@/lib/unattended/planning";
 import { runUnattendedForEnquiry } from "@/lib/unattended/orchestrator";
 import { writeAudit } from "@/lib/audit";
+import { recoverModelUncertainCase, type RecoveryReconciliation } from "@/lib/procurement/caseOwnerRecovery";
+import { runWithTenant } from "@/lib/tenant";
 import { applyOfferSelection, previewOfferSelection } from "@/lib/unattended/selection";
 
 function text(form: FormData, key: string): string | null {
@@ -135,6 +137,47 @@ export async function retryArgusMessageAction(formData: FormData) {
   redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=${result.requeued ? "requeued" : "retry-blocked"}`);
 }
 
+/**
+ * Owner-only audited recovery of an agent case held as MODEL_UNCERTAIN.
+ * Reconciles listed UNKNOWN sends only after the owner confirms the mailbox check,
+ * then releases the hold and queues a normal case wake. See caseOwnerRecovery.ts.
+ */
+export async function recoverModelUncertainCaseAction(formData: FormData) {
+  const user = await authorizeOwner();
+  if (!user) redirect("/login");
+  const enquiryId = text(formData, "enquiryId");
+  const returnTo = safeReturnPath(text(formData, "returnTo"), enquiryId ? "/enquiries/" + enquiryId : "/enquiries");
+  const sep = returnTo.includes("?") ? "&" : "?";
+  if (!enquiryId) redirect(returnTo + sep + "error=invalid-recovery");
+  let reconciliations: RecoveryReconciliation[] = [];
+  const rawList = text(formData, "reconciliations");
+  if (rawList) {
+    try {
+      const parsed = JSON.parse(rawList);
+      if (!Array.isArray(parsed)) throw new Error("shape");
+      reconciliations = parsed.map((x) => ({
+        outboundMessageId: String(x?.outboundMessageId ?? ""),
+        resolution: String(x?.resolution ?? "") as RecoveryReconciliation["resolution"],
+        providerMessageId: x?.providerMessageId ? String(x.providerMessageId) : null,
+        providerThreadId: x?.providerThreadId ? String(x.providerThreadId) : null,
+      }));
+    } catch {
+      redirect(returnTo + sep + "error=invalid-recovery");
+    }
+  }
+  const result = await runWithTenant(
+    { organizationId: user.organizationId, userId: user.id, source: "session" },
+    () => recoverModelUncertainCase({
+      enquiryId: enquiryId!,
+      actor: { id: user.id, label: user.name ?? user.email ?? "Owner", role: user.role },
+      reason: text(formData, "reason") ?? "",
+      mailboxVerified: bool(formData, "mailboxVerified"),
+      reconciliations,
+    }),
+  );
+  revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
+  redirect(returnTo + sep + (result.ok ? "saved=case-recovered" : "error=recovery-" + result.code.toLowerCase()));
+}
 export async function recomputeArgusAllocationAction(formData: FormData) {
   const user = await authorizeOwner();
   if (!user) redirect("/login");

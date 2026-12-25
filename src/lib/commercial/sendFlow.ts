@@ -1,3 +1,5 @@
+import {stockQuoteBlock} from "../procurement/stockDraftEvidence";
+import { commercialProposalBlock, procurementOfferIds } from "./proposalDispatchEvidence";
 import { db } from "../db";
 import { stringifyJson } from "../json";
 import {
@@ -8,6 +10,7 @@ import {
   approvalPayloadForQuotation,
   approvalPayloadForPurchaseOrder,
   assertCommercialSendAllowed,
+  commercialWorkflowMode,
 } from "./approvalBinding";
 import {
   buildQuotationPdfBuffer,
@@ -29,9 +32,10 @@ const round2 = (value: number) => Math.round(value * 100) / 100;
 export async function bindQuotationApproval(quotationId: string): Promise<{ ok: boolean; approvalId?: string; error?: string }> {
   const quotation = await db.customerQuotation.findUnique({
     where: { id: quotationId },
-    include: { items: true, enquiry: { select: { publicRef: true, organizationId: true } } },
+    include: { items: {orderBy:{id:"asc"}}, enquiry: { select: { publicRef: true, organizationId: true } } },
   });
   if (!quotation) return { ok: false, error: "Quotation not found." };
+  const stockBlock=await stockQuoteBlock(db,quotation.organizationId,quotation.enquiryId,quotation.id);if(stockBlock)return {ok:false,error:stockBlock};
   const org = await db.organization.findUnique({ where: { id: quotation.organizationId }, select: { email: true, name: true } });
   const recipient = (quotation.customerEmail ?? "").trim();
   const mailboxRole = mailboxRoleForApprovalType("CUSTOMER_QUOTATION");
@@ -417,8 +421,15 @@ export async function bindInvoiceApproval(invoiceId: string): Promise<{ ok: bool
  * owner approval against the exact document content before transmission.
  */
 export async function sendQuotationById(quotationId: string, policyVersion: number | null = null): Promise<{ ok: boolean; status?: string | null; reason?: string }> {
-  const quotation = await db.customerQuotation.findUnique({ where: { id: quotationId }, include: { items: true, enquiry: { select: { publicRef: true } } } });
+  const quotation = await db.customerQuotation.findUnique({ where: { id: quotationId }, include: { items: {orderBy:{id:"asc"}}, enquiry: { select: { publicRef: true } } } });
   if (!quotation) return { ok: false, reason: "Quotation not found." };
+  const stockBlock=await stockQuoteBlock(db,quotation.organizationId,quotation.enquiryId,quotation.id);if(stockBlock)return {ok:false,status:"BLOCKED",reason:stockBlock};
+  const offerIds = procurementOfferIds(quotation.items);
+  if (offerIds.some(Boolean)) {
+    const sourceBlock = await commercialProposalBlock(db, { organizationId: quotation.organizationId, enquiryId: quotation.enquiryId,
+      ownerWorkflow: await commercialWorkflowMode(quotation.organizationId) === "OWNER_APPROVAL", offerIds });
+    if (sourceBlock) return { ok: false, status: "BLOCKED", reason: sourceBlock };
+  }
   const org = await db.organization.findUnique({ where: { id: quotation.organizationId }, select: { email: true, name: true } });
   const recipient = (quotation.customerEmail ?? "").trim();
   if (!recipient) return { ok: false, reason: "Quotation has no customer email." };
@@ -492,7 +503,7 @@ export async function sendQuotationById(quotationId: string, policyVersion: numb
     decision: { relatedId: quotation.id, correlationToken: token, version: quotation.version, attachmentSha256: attachmentHash, expectedHashPreview: hash, pdfPath: stored.storagePath, simulatedClock: sourcingNow().toISOString() },
     metadata: { quotationId: quotation.id, quoteNumber: quotation.quoteNumber, pdfPath: stored.storagePath, correlationToken: token },
   }, { organizationId: quotation.organizationId, entityId: quotation.id, approvalId: preflight.approvalId, hash: hash, approvedSender: senderAddress });
-  await dispatchPendingForEnquiry(quotation.enquiryId);
+  await dispatchPendingForEnquiry(quotation.enquiryId,{exactCommercialOperationKey:operationKey});
   const message = await db.sourcingMessage.findUnique({ where: { organizationId_operationKey: { organizationId: quotation.organizationId, operationKey } } });
   if (message?.status === "CANCELLED") return { ok: false, status: message.status, reason: message.error ?? "Approval is not valid for the current document." };
   if (message?.status === "UNCERTAIN") return { ok: false, status: message.status, reason: "Provider outcome is uncertain and requires reconciliation." };
@@ -504,6 +515,16 @@ export async function sendPurchaseOrderById(poId: string, policyVersion: number 
   if (!po) return { ok: false, reason: "Purchase order not found." };
   const recipient = (po.supplier.email ?? "").trim();
   if (!recipient) return { ok: false, reason: "Supplier has no email address." };
+  const order = await db.salesOrder.findUnique({ where: { id: po.salesOrderId }, select: { enquiryId: true, quotation: { select: { enquiryId: true } } } });
+  const scopedEnquiryId = order?.enquiryId ?? order?.quotation.enquiryId;
+  if (!scopedEnquiryId) return { ok: false, reason: "Purchase order is not linked to an enquiry." };
+  const partnerHold=await(await import("../procurement/partnerPurchase")).partnerPurchaseBlock(db,po.organizationId,scopedEnquiryId,po.id);if(partnerHold)return {ok:false,status:"BLOCKED",reason:partnerHold};
+  const offerIds = po.lines.map(line => line.supplierOfferId);
+  if (offerIds.some(Boolean)) {
+    const sourceBlock = await commercialProposalBlock(db, { organizationId: po.organizationId, enquiryId: scopedEnquiryId,
+      ownerWorkflow: await commercialWorkflowMode(po.organizationId) === "OWNER_APPROVAL", offerIds });
+    if (sourceBlock) return { ok: false, status: "BLOCKED", reason: sourceBlock };
+  }
   const org = await db.organization.findUnique({ where: { id: po.organizationId }, select: { email: true, name: true } });
   const pdf = await buildPurchaseOrderPdfBuffer(po.id);
   if (!pdf.ok) return { ok: false, reason: pdf.error };
@@ -583,11 +604,6 @@ export async function sendPurchaseOrderById(poId: string, policyVersion: number 
     reference,
   });
   const operationKey = `supplier-po:${po.id}`;
-  // Attribution: outbound is scoped to the enquiry. Resolve the linked enquiry
-  // from the sales order for the outbound ledger.
-  const order = await db.salesOrder.findUnique({ where: { id: po.salesOrderId }, select: { enquiryId: true, quotation: { select: { enquiryId: true } } } });
-  const scopedEnquiryId = order?.enquiryId ?? order?.quotation.enquiryId;
-  if (!scopedEnquiryId) return { ok: false, reason: "Purchase order is not linked to an enquiry." };
   await enqueueReviewedCommercialMessage({
     enquiryId: scopedEnquiryId,
     threadId: null,
@@ -602,7 +618,7 @@ export async function sendPurchaseOrderById(poId: string, policyVersion: number 
     decision: { relatedId: po.id, correlationToken: token, attachmentSha256: bufferHash(pdf.buffer), pdfPath: stored.storagePath, simulatedClock: sourcingNow().toISOString() },
     metadata: { purchaseOrderId: po.id, poNumber: po.poNumber, supplierId: po.supplierId, correlationToken: token },
   }, { organizationId: po.organizationId, entityId: po.id, approvalId: poPreflight.approvalId, hash: poHash, approvedSender: poSender });
-  await dispatchPendingForEnquiry(scopedEnquiryId);
+  await dispatchPendingForEnquiry(scopedEnquiryId,{exactCommercialOperationKey:operationKey});
   const message = await db.sourcingMessage.findUnique({ where: { organizationId_operationKey: { organizationId: po.organizationId, operationKey } } });
   if (message?.status === "CANCELLED") return { ok: false, status: message.status, reason: message.error ?? "Approval is not valid for the current document." };
   if (message?.status === "UNCERTAIN") return { ok: false, status: message.status, reason: "Provider outcome is uncertain and requires reconciliation." };
@@ -688,7 +704,7 @@ export async function sendInvoiceById(invoiceId: string, policyVersion: number |
     decision: { relatedId: invoice.id, attachmentSha256: bufferHash(pdf.buffer), pdfPath: stored.storagePath, simulatedClock: sourcingNow().toISOString() },
     metadata: { invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, pdfPath: stored.storagePath },
   }, { organizationId: invoice.organizationId, entityId: invoice.id, approvalId: invoicePreflight.approvalId, hash: invoiceHash, approvedSender: invoiceSender });
-  await dispatchPendingForEnquiry(scopedEnquiryId);
+  await dispatchPendingForEnquiry(scopedEnquiryId,{exactCommercialOperationKey:operationKey});
   const message = await db.sourcingMessage.findUnique({ where: { organizationId_operationKey: { organizationId: invoice.organizationId, operationKey } } });
   if (message?.status === "CANCELLED") return { ok: false, status: message.status, reason: message.error ?? "Approval is not valid for the current document." };
   if (message?.status === "UNCERTAIN") return { ok: false, status: message.status, reason: "Provider outcome is uncertain and requires reconciliation." };

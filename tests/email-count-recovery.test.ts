@@ -19,7 +19,7 @@ vi.mock("../src/lib/unattended/policy", async (load) => ({
 const description = "M12 × 50 mm fully threaded hex bolts, DIN 933, property class 8.8, zinc plated";
 const quote = "100 " + description;
 const body = "Could you quote " + quote + ", for delivery to Dubai?";
-function useModel(withProof: boolean) {
+function setupModel(withProof: boolean) {
   vi.mocked(extractEnquiry).mockImplementation(async (input) => {
     const parsed = parseExtractedItemRow({
       description, quantity: 100, unit: null, sourceRef: "Email body",
@@ -38,7 +38,7 @@ async function makeSkipped() {
   });
   const enquiry = await db.enquiry.create({ data: { publicRef: "COUNT-" + marker, channel: "EMAIL", rawText: body } });
   await db.message.update({ where: { id: messageId }, data: { enquiryId: enquiry.id } });
-  useModel(false);
+  setupModel(false);
   await extractEnquiryById(enquiry.id);
   const line = await db.enquiryItem.findFirstOrThrow({ where: { enquiryId: enquiry.id } });
   expect(line).toMatchObject({ unit: null, reviewStatus: "NEEDS_CLARIFICATION", missingFields: '["Unit"]' });
@@ -53,7 +53,7 @@ async function makeSkipped() {
 describe("recovering a unit-blocked original email", () => {
   it("repairs the same line, records evidence and queues exactly one new job on repeated reads", async () => {
     const { enquiry, line, where } = await makeSkipped();
-    useModel(true);
+    setupModel(true);
     await extractEnquiryById(enquiry.id, { forceDocumentProcessing: true });
     await extractEnquiryById(enquiry.id, { forceDocumentProcessing: true });
     const rows = await db.enquiryItem.findMany({ where: { enquiryId: enquiry.id } });
@@ -69,7 +69,7 @@ describe("recovering a unit-blocked original email", () => {
   it("never rewrites an owner-edited line or creates a second copy", async () => {
     const { enquiry, line, where } = await makeSkipped();
     await db.enquiryItem.update({ where: { id: line.id }, data: { specSource: "MANUAL" } });
-    useModel(true);
+    setupModel(true);
     await extractEnquiryById(enquiry.id, { forceDocumentProcessing: true });
     const rows = await db.enquiryItem.findMany({ where: { enquiryId: enquiry.id } });
     expect(rows).toHaveLength(1);

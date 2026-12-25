@@ -374,7 +374,7 @@ export async function decideApproval(input: {
   if (approval.type === "CUSTOMER_QUOTATION") {
     const quotation = await db.customerQuotation.findUnique({
       where: { id: approval.entityId },
-      include: { items: true },
+      include: { items: {orderBy:{id:"asc"}} },
     });
     if (!quotation) return { ok: false, error: "The quotation no longer exists." };
     if (quotation.status === "APPROVED") return { ok: false, error: "This quotation was already approved." };
@@ -937,6 +937,8 @@ export async function approveAndSendApproval(input: {
   if (!["CUSTOMER_QUOTATION", "SUPPLIER_PO", "CUSTOMER_INVOICE"].includes(approval.type)) {
     return { ok: false, error: "This approval type is not a commercial document send." };
   }
+  if(approval.type==="SUPPLIER_PO"&&approval.enquiryId){const stale=await(await import("../procurement/partnerPurchase")).invalidatePartnerPurchase(approval.organizationId,approval.enquiryId,approval.entityId,approval.id);if(stale)return {ok:false,error:stale};}
+  if(approval.type==="CUSTOMER_QUOTATION"&&approval.enquiryId){const guard=await import("../procurement/stockDraftEvidence");const invalid=await guard.invalidateChangedStockDraft(approval.organizationId,approval.enquiryId,approval.entityId,approval.id);if(invalid)return {ok:false,error:invalid};}
   if (approval.status === "PENDING") {
     const decision = await decideApproval({
       approvalId: approval.id,

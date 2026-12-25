@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { attachmentIntegrityTitle } from "@/lib/workflow/attachmentIntegrityDiagnostic";
 import { ArrowRight, ArrowUpRight, BadgeCheck, Inbox, Plus, Sparkles } from "lucide-react";
 import { Badge, Card, EmptyState } from "@/components/ui";
 import { requireUser } from "@/lib/auth";
@@ -213,7 +214,7 @@ export default async function OverviewPage() {
                         {enquiry.value == null ? "—" : money(enquiry.currency, enquiry.value)}
                       </td>
                       <td className="px-4 py-3">
-                        <Badge tone={enquiry.stage === "NEEDS_REVIEW" ? "warn" : enquiry.stage === "QUOTED" ? "ok" : "neutral"} dot>
+                        <Badge tone={enquiry.stageLabel === attachmentIntegrityTitle || enquiry.stageLabel === "Needs attention" ? "warn" : enquiry.stage === "QUOTED" ? "ok" : "neutral"} dot>
                           {enquiry.stageLabel}
                         </Badge>
                       </td>

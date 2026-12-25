@@ -11,8 +11,8 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
 
 export const DEFAULT_RESEARCH_LIMITS: ResearchLimits = {
   maxRounds: 3,
-  maxQueries: 20,
-  maxUrls: 20,
+  maxQueries: 8,
+  maxUrls: 12,
   maxPagesPerDomain: 5,
   maxConcurrentPages: 3,
   maxFollowUpAiPasses: 1,

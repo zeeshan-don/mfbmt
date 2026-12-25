@@ -86,6 +86,10 @@ export type AdapterContext = {
    * which a second index can contribute suppliers the first one missed.
    */
   providerStrategy?: "FALLBACK" | "AGGREGATE";
+  /** Optional provider allow-list when targeting specific indices. */
+  preferredProviders?: string[];
+  /** Optional provider deny-list so escalation skips already-tried primary providers. */
+  excludeProviders?: string[];
   /** Tavily depth. "advanced" is reserved for queries that need page evidence. */
   searchDepth?: "basic" | "advanced";
   /** ISO-3166 alpha-2 country used for provider geo-targeting, when supported. */
@@ -94,6 +98,9 @@ export type AdapterContext = {
   language?: string | null;
   /** Organization freshness preference for reusable public search evidence. */
   searchCacheTtlDays?: number;
+  /** Hard ceiling on actual provider attempts within this adapter invocation.
+   * Cache hits consume no slot; retries/fallback consume another slot. */
+  providerRequestLimit?: number;
   /** Integration diagnostics must contact the configured provider. */
   forceLiveSearch?: boolean;
   /** Present only for a persisted Deep Research run; adapters use it before paid calls. */

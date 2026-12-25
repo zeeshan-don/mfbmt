@@ -1,7 +1,9 @@
+import { recordedAuthenticationFailure } from "../intake/reported-email-auth";
 import { verifiedMailboxReceiptTime } from "./verified-receipt-time";
 import { env } from "../env";
 import { ingestInboundMessage, isSenderExcluded } from "../workflow/enquiry";
 import { htmlToText } from "../sourcing/pages";
+import { isSoleBlankInlineLogo } from "./inlineLogoDecoration";
 import { getAccessToken } from "./oauth";
 import { getIntegration, saveIntegration } from "../integrations/store";
 import { parseJson } from "../json";
@@ -22,6 +24,8 @@ import { db } from "../db";
 import { captureProcurementEmail } from "../procurement/emailCapture";
 import { JOB_TYPES } from "../constants";
 import { getMailboxAccessToken, listMailboxConnections, updateMailboxPollState, type MailboxRole, type MailboxRow } from "./mailboxes";
+import { fetchPolledGmailAttachment, type GmailAttachmentPollRetry } from "./gmailAttachmentPoll";
+import {trialRoute,trialRoles,pollTrial,excludeIncoming,excludeTrialSent,gmailAllowed,issuedTrialReply,supplierTrialRef,type TrialRoute,type TrialCursor,type GmailReplyPin} from "./controlledMailTrial";
 import { pollSplitGmailInbox, type GmailSplitContinuation } from "./gmailSplitInbox";
 import { isOwnMailboxDeliveryCheck } from "./mailboxDeliveryCheck";
 import { MAILBOX_CHECK_HEADER, MAILBOX_CHECK_SUBJECT, singleMailboxCheckAddress } from "./mailboxCheckContent";
@@ -74,6 +78,7 @@ function addStats(previous: Partial<EmailStats> | undefined, run: Partial<EmailS
 }
 
 type EmailConfig = {
+  trialCursor?:TrialCursor;
   /** Gmail incremental cursor (history id). */
   historyId?: string;
   /** Gmail watch expiry (epoch ms). */
@@ -194,7 +199,7 @@ export type SyncResult = {
   mailboxes?: Array<{ role: string; address: string; ok: boolean; processed: number; skipped: number; failed: number; detail: string }>;
 };
 
-type MailboxContext = { role: MailboxRole; address: string } | null;
+type MailboxContext = { role: MailboxRole; address: string; connectionId?: string;trial?:TrialRoute;receiptMid?:string;expectedGmailReply?:GmailReplyPin;verifyTrialReply?:(ref:string,thread:string)=>Promise<boolean> } | null;
 
 const emptyResult = (detail: string, ok = false): SyncResult => ({
   ok,
@@ -213,9 +218,12 @@ export async function syncEmailIntake(
   options: { trigger?: "poll" | "push" | "manual" | "initial" } = {},
 ): Promise<SyncResult> {
   // A sync for one company must never block another company's mailbox.
-  const lockKey = `email-sync:${await requireTenantId()}`;
+  const ownerTenant = await requireTenantId(); const lockKey = `email-sync:${ownerTenant}`;
   const lock = await withMutex(lockKey, async () => {
     const splitMailboxes = await listMailboxConnections();
+    const route=trialRoute(ownerTenant);
+    if(route&&(splitMailboxes.some(m=>m.organizationId!==ownerTenant)||!trialRoles(route,splitMailboxes)))return emptyResult("Trial roles do not match. No mailbox was polled.");
+    if(route?.mode==="stage"&&splitMailboxes.some(m=>m.status!=="CONNECTED"))return emptyResult("Both trial roles must be connected. No mailbox was polled.");
     if (splitMailboxes.length > 0) {
       return syncSplitMailboxes(splitMailboxes, options.trigger ?? "poll");
     }
@@ -299,8 +307,9 @@ export async function syncEmailIntake(
 
 async function syncOneSplitMailbox(row: MailboxRow, trigger: "poll" | "push" | "manual" | "initial"): Promise<SyncResult> {
   const role = row.role as MailboxRole;
-  const context: MailboxContext = { role, address: row.address };
+  const trial=trialRoute(row.organizationId);const context: MailboxContext = { role, address: row.address, connectionId: row.id,...(trial?{trial}:{}) };
   const config = parseJson<EmailConfig>(row.configJson ?? "{}", {});
+  if(trial?.mode==="stage"&&trial.exactIdTrial&&!(await import("./exactTrialReceipts")).trialLaneReceipts(trial,row,config.trialCursor).length)return emptyResult("No exact receipt authorized for this role; its credential was not accessed.",true);
   const provider = row.provider === "GMAIL" ? "gmail" : row.provider === "ZOHO_MAIL" ? "zoho" : "microsoft365";
   const token = await getMailboxAccessToken(row);
   if (!token) {
@@ -314,12 +323,18 @@ async function syncOneSplitMailbox(row: MailboxRow, trigger: "poll" | "push" | "
       ? `${role} mailbox authorisation expired. Reconnect it in Settings.`
       : `${role} mailbox changed during sync. Its latest settings were kept.`);
   }
-  const result =
+  let scoped:InternalSyncResult|undefined;
+  if(trial?.mode==="stage"){
+    const issued=async(ref:string,conversation:string)=>{const sent=await db.sourcingMessage.findMany({where:{organizationId:row.organizationId,kind:{in:["RFQ_INITIAL","NEGOTIATION","CLARIFICATION","RFQ_AMENDMENT"]},status:"SENT",mailboxRole:"PROCUREMENT",senderAddress:trial.procurement,recipient:trial.supplier,providerThreadId:conversation,providerMessageId:{not:null},subject:{contains:ref},sentAt:{gte:new Date(trial.since),lte:new Date(trial.until)}},select:{enquiryId:true,subject:true,providerMessageId:true},take:21});return issuedTrialReply(trial,ref,sent);};
+    const scan=await pollTrial(trial,row,token,config.trialCursor,(id,receiptMid,expectedGmailReply)=>gmailMessage(token,id,{...context,receiptMid,expectedGmailReply,verifyTrialReply:issued}),m=>graphIngest(token,m,context),GRAPH_SELECT,issued);
+    scoped={ok:true,processed:scan.processed,skipped:scan.skipped,failed:0,detail:"Dedicated trial route only",initialCompleted:true,nextConfig:{trialCursor:scan.cursor}};
+  }
+  const result = scoped??(
     provider === "gmail"
       ? await syncGmail(token, config, trigger, context)
       : provider === "microsoft365"
         ? await syncGraph(token, config, trigger, context, row)
-        : await syncZoho(token, config, trigger);
+        : await syncZoho(token, config, trigger));
   const now = new Date().toISOString();
   const stats = result.stats ? addStats(config.stats, result.stats) : (config.stats ?? EMPTY_STATS);
   const saved = await updateMailboxPollState({
@@ -435,9 +450,19 @@ async function gmailMessage(
   token: string,
   id: string,
   mailboxContext: MailboxContext = null,
+  attachmentRetry?: GmailAttachmentPollRetry,
 ): Promise<{ ok: true; ingested: boolean } | { ok: false; error: string }> {
+  const excluded=mailboxContext?.trial;
+  if(excluded?.mode==="exclude"&&excluded.exactIdTrial){
+    // Identify a test message without fetching its content. On metadata errors, do not fall through.
+    const u=new URL("https://gmail.googleapis.com/gmail/v1/users/me/messages/"+encodeURIComponent(id));u.searchParams.set("format","metadata");for(const k of ["From","To","Subject","Message-ID"])u.searchParams.append("metadataHeaders",k);
+    const res=await fetch(u,{headers:{Authorization:"Bearer "+token},cache:"no-store",redirect:"error",signal:AbortSignal.timeout(8000)});
+    if(!res.ok)return {ok:false,error:"Protected Gmail envelope lookup failed; message not read."};
+    const m=await res.json();if(m.id!==id||!Array.isArray(m.payload?.headers))return {ok:false,error:"Invalid protected Gmail envelope; message not read."};
+    if(excludeIncoming(excluded,mailboxContext!.role,singleMailboxCheckAddress(header(m.payload,"From")),singleMailboxCheckAddress(header(m.payload,"To")),header(m.payload,"Subject")??undefined,header(m.payload,"Message-ID")??undefined))return {ok:true,ingested:false};
+  }
   const fetchMessage = async () => fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=full`, {
-    headers: { Authorization: `Bearer ${token}` },
+    ...(mailboxContext?.trial?{redirect:"error" as const}:{}),headers: { Authorization: `Bearer ${token}` },
     cache: "no-store",
   });
   let response = await fetchMessage();
@@ -483,6 +508,19 @@ async function gmailMessage(
     labelIds?: string[];
     payload?: GmailPart;
   };
+  if(mailboxContext?.trial?.mode==="stage"){
+    const trial=mailboxContext.trial,role=mailboxContext.role;
+    if(Date.parse(trial.until)<=Date.now()||!gmailAllowed(trial,message,id,mailboxContext.receiptMid,role,mailboxContext.expectedGmailReply))return {ok:true,ingested:false};
+    // Procurement Gmail is exact-only. Recheck the metadata-pinned native thread
+    // AND subject, plus the actual scoped issued outreach row, on the full fetch
+    // before attachments, body parsing or business routing. Never infer a thread.
+    if(role==="PROCUREMENT"){
+      const expected=mailboxContext.expectedGmailReply,thread=message.threadId,ref=supplierTrialRef(header(message.payload??{},"Subject")??undefined);
+      if(!expected||!thread||thread!==expected.threadId||!ref||!mailboxContext.verifyTrialReply||
+         !await mailboxContext.verifyTrialReply(ref,thread))return {ok:true,ingested:false};
+    }
+  }
+  if(mailboxContext?.trial?.mode==="exclude"&&excludeIncoming(mailboxContext.trial,mailboxContext.role,singleMailboxCheckAddress(header(message.payload??{},"From")),singleMailboxCheckAddress(header(message.payload??{},"To")),header(message.payload??{},"Subject")??undefined,header(message.payload??{},"Message-ID")??undefined))return {ok:true,ingested:false};
   if (mailboxContext && message.labelIds?.some((label) => ["DRAFT", "SENT", "SPAM", "TRASH"].includes(label))) {
     return { ok: true, ingested: false };
   }
@@ -538,10 +576,14 @@ async function gmailMessage(
       attachmentFailures.push("The mail provider did not supply one of the retained attachments.");
       continue;
     }
-    const att = await fetch(
-      "https://gmail.googleapis.com/gmail/v1/users/me/messages/"+encodeURIComponent(message.id)+"/attachments/"+encodeURIComponent(attachment.attachmentId),
-      { headers: { Authorization: "Bearer "+token }, cache: "no-store" },
-    );
+    const retryThisGet = attachmentRetry && mailboxContext && message.id === id &&
+      /^[A-Za-z0-9_-]+={0,2}$/.test(attachment.attachmentId) && attachment.attachmentId.length<=4096;
+    const att = retryThisGet
+      ? await fetchPolledGmailAttachment({messageId:id, attachmentId:attachment.attachmentId, token, retry:attachmentRetry})
+      : await fetch(
+          "https://gmail.googleapis.com/gmail/v1/users/me/messages/"+encodeURIComponent(message.id)+"/attachments/"+encodeURIComponent(attachment.attachmentId),
+          { headers: { Authorization: "Bearer "+token }, cache: "no-store" },
+        );
     if (!att.ok) {
       attachmentFailures.push(`${attachment.filename}: download failed (HTTP ${att.status}).`);
       continue;
@@ -564,6 +606,9 @@ async function gmailMessage(
   // it is not a supplier email, normal customer intake continues unchanged.
   const supplierReply = await ingestSupplierReply({
     provider: "GMAIL",
+    loadOriginalMime:mailboxContext?.role==="PROCUREMENT"&&message.id===id?async()=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("GMAIL",message.id,token):undefined,
+    nativeConnectionId:mailboxContext?.connectionId,providerAuthFailed:Object.keys(recordedAuthenticationFailure(payload.headers)).length>0,
+    providerNativeReplyId: message.id,
     externalMessageId: messageId,
     providerThreadId: message.threadId ?? null,
     internetMessageId: messageId,
@@ -576,6 +621,7 @@ async function gmailMessage(
     bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
     receivedAt, providerReceivedAt,
     attachments: accepted,
+    attachmentFetchIncomplete: attachmentFailures.length > 0,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,
   } as any);
@@ -624,6 +670,7 @@ async function gmailMessage(
   // A customer reply carrying a strong quotation reference is an acceptance,
   // not a new enquiry. It is stored for owner review; no order is created here.
   const acceptance = await ingestCustomerAcceptanceReply({
+    providerAuthFailed:Object.keys(recordedAuthenticationFailure(payload.headers)).length>0,loadOriginalMime:mailboxContext?.role==="SALES"&&message.id===id?async()=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("GMAIL",message.id,token):undefined,
     provider: "GMAIL",
     externalMessageId: messageId,
     providerThreadId: message.threadId ?? null,
@@ -635,7 +682,8 @@ async function gmailMessage(
     subject,
     body: plainBody,
     bodyHtml: acc.html ? acc.html.slice(0, 2 * 1024 * 1024) : null,
-    receivedAt,
+    receivedAt, providerReceivedAt,
+    sourcePacketComplete: attachmentFailures.length === 0 && (acc.html?.length ?? 0) < 2 * 1024 * 1024 && plainBody.length < 2 * 1024 * 1024,
     attachments: accepted,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,
@@ -666,7 +714,18 @@ async function gmailMessage(
     return { ok: true, ingested: false };
   }
 
-  const gmailHeaders: Record<string, string> = {};
+
+  // Only the Sales enquiry intake suppresses a proved decorative inline
+  // logo. Supplier/reply paths above keep their original evidence, and any
+  // ambiguity, real attachment or current prose keeps normal intake intact.
+  const onlyInline = retained[0];
+  const omitDecorativeLogo = proofComplete && attachmentFailures.length===0 &&
+    retained.length===1 && currentIds.size===1 && allIds.size===1 && accepted.length===1 &&
+    onlyInline.inlineContentId!==null && currentIds.has(onlyInline.inlineContentId) &&
+    await isSoleBlankInlineLogo(acc.plain,acc.html,{
+      ...accepted[0],inlineContentId:onlyInline.inlineContentId,explicitInline:onlyInline.explicitInline,
+    });
+  const gmailHeaders: Record<string, string> = recordedAuthenticationFailure(payload.headers);
   for (const name of ["List-Unsubscribe", "List-Unsubscribe-Post", "Auto-Submitted", "Precedence", "X-Mailer", "X-Campaign", "X-Mailgun-Sid"]) {
     const value = header(payload, name);
     if (value) gmailHeaders[name] = value;
@@ -674,6 +733,7 @@ async function gmailMessage(
 
   const result = await ingestInboundMessage({
     channel: "EMAIL",
+    nativeSalesOrigin: mailboxContext?.role==="SALES" && mailboxContext.connectionId ? {connectionId:mailboxContext.connectionId,address:mailboxContext.address,provider:"GMAIL"} : undefined,
     externalMessageId: messageId,
     from,
     fromName: parseEmailDisplayName(rawFrom),
@@ -684,7 +744,7 @@ async function gmailMessage(
     bodyHtml: acc.html || null,
     receivedAt,
     conversationExternalId: message.threadId ?? null,
-    attachments: accepted,
+    attachments: omitDecorativeLogo ? [] : accepted,
     attachmentFetchIncomplete: attachmentFailures.length>0,
     authoredInlineAttachmentAmbiguous,
     headers: gmailHeaders,
@@ -706,6 +766,9 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string, ma
   // Split Gmail roles use a durable, account-bound cursor. Scheduled polling
   // is sufficient; never create or replace a legacy Gmail Pub/Sub watch.
   if (mailboxContext) {
+    // The ingest callback only runs after the split poll has checked the
+    // original connected mailbox identity with this same access token.
+    const attachmentRetry: GmailAttachmentPollRetry | undefined = trigger==="poll" ? {remaining:1} : undefined;
     return pollSplitGmailInbox({
       token,
       account: mailboxContext.address,
@@ -716,7 +779,7 @@ async function syncGmail(token: string, config: EmailConfig, trigger: string, ma
       query: env.EMAIL_FILTER || "",
       maxMessages: env.EMAIL_MAX_MESSAGES_PER_RUN,
       pace: () => new Promise((resolve) => setTimeout(resolve, 120)),
-      ingest: (id) => gmailMessage(token, id, mailboxContext),
+      ingest: (id) => gmailMessage(token, id, mailboxContext, attachmentRetry),
     });
   }
   let processed = 0;
@@ -953,6 +1016,7 @@ type MessageOutcome = {
 };
 
 async function graphIngest(token: string, message: GraphMessage, mailboxContext: MailboxContext = null): Promise<MessageOutcome> {
+  if(mailboxContext?.trial?.mode==="exclude"&&excludeIncoming(mailboxContext.trial,mailboxContext.role,message.from?.emailAddress?.address?.toLowerCase()??null,message.toRecipients?.length===1?message.toRecipients[0].emailAddress?.address?.toLowerCase()??null:null,message.subject,message.internetMessageId))return {ingested:false,ignored:true,outcome:"IGNORED",attachmentsProcessed:0,attachmentsFailed:0};
   const from = parseEmailAddress(message.from?.emailAddress?.address ?? "");
   if (!from) throw new Error("Message has no usable sender address.");
   if (mailboxContext && message.subject === MAILBOX_CHECK_SUBJECT && await isOwnMailboxDeliveryCheck({
@@ -992,6 +1056,9 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
 
   const supplierReply = await ingestSupplierReply({
     provider: "MICROSOFT365",
+    loadOriginalMime:mailboxContext?.role==="PROCUREMENT"?async()=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("MICROSOFT365",message.id,token):undefined,
+    nativeConnectionId:mailboxContext?.connectionId,providerAuthFailed:Object.keys(recordedAuthenticationFailure(message.internetMessageHeaders)).length>0,
+    providerNativeReplyId: message.id,
     externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
     providerThreadId: message.conversationId ?? null,
     internetMessageId: message.internetMessageId ?? null,
@@ -1004,6 +1071,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     bodyHtml: message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
     receivedAt, providerReceivedAt,
     attachments: accepted,
+    attachmentFetchIncomplete: attachmentFailures.length > 0,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,
   } as any);
@@ -1061,6 +1129,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
   // A customer reply carrying a strong quotation reference is an acceptance,
   // not a new enquiry. It is stored for owner review; no order is created here.
   const acceptance = await ingestCustomerAcceptanceReply({
+    providerAuthFailed:Object.keys(recordedAuthenticationFailure(message.internetMessageHeaders)).length>0,loadOriginalMime:mailboxContext?.role==="SALES"&&message.id?async()=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("MICROSOFT365",message.id!,token):undefined,
     provider: "MICROSOFT365",
     externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
     providerThreadId: message.conversationId ?? null,
@@ -1072,7 +1141,8 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     subject: message.subject ?? null,
     body: bodyTextValue,
     bodyHtml: message.body?.contentType === "html" ? (message.body.content ?? "").slice(0, 2 * 1024 * 1024) : null,
-    receivedAt,
+    receivedAt, providerReceivedAt,
+    sourcePacketComplete: attachmentFailures.length === 0 && (message.body?.content?.length ?? 0) < 2 * 1024 * 1024 && bodyTextValue.length < 2 * 1024 * 1024,
     attachments: accepted,
     mailboxRole: mailboxContext?.role ?? null,
     mailboxAddress: mailboxContext?.address ?? null,
@@ -1113,7 +1183,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
     };
   }
 
-  const graphHeaders: Record<string, string> = {};
+  const graphHeaders: Record<string, string> = recordedAuthenticationFailure(message.internetMessageHeaders);
   for (const h of message.internetMessageHeaders ?? []) {
     if (!h.name) continue;
     const lower = h.name.toLowerCase();
@@ -1124,6 +1194,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
 
   const result = await ingestInboundMessage({
     channel: "EMAIL",
+    nativeSalesOrigin: mailboxContext?.role==="SALES" && mailboxContext.connectionId ? {connectionId:mailboxContext.connectionId,address:mailboxContext.address,provider:"MICROSOFT365"} : undefined,
     externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
     from,
     fromName: message.from?.emailAddress?.name ?? null,
@@ -1553,6 +1624,7 @@ async function syncGraphSentItems(
       scanned += 1;
       try {
         const metadata = message as GraphMessage;
+        const trial=mailboxRow?trialRoute(mailboxRow.organizationId):null;if(trial?.mode==="exclude"&&metadata.toRecipients?.length===1&&!metadata.ccRecipients?.length&&!metadata.bccRecipients?.length&&excludeTrialSent(trial,metadata.from?.emailAddress?.address,metadata.toRecipients[0].emailAddress?.address,received,metadata.subject)){continue;}
         const subject = metadata.subject ?? null;
         const internetMessageId = metadata.internetMessageId ?? null;
         const argusHeader = (metadata.internetMessageHeaders ?? []).some(
@@ -1766,6 +1838,7 @@ async function ensureGraphSubscription(
  * worker; a failure is reported in Settings and polling continues meanwhile.
  */
 export async function renewEmailSubscriptions(): Promise<{ ok: boolean; detail: string }> {
+  if(trialRoute(await requireTenantId())?.mode==="stage")return {ok:true,detail:"Trial uses scoped polling only; no provider subscriptions changed."};
   const provider = await activeEmailProvider();
   if (provider === "none") return { ok: false, detail: "No mailbox is connected." };
   const key = provider === "gmail" ? "GMAIL" : provider === "microsoft365" ? "MICROSOFT365" : "ZOHO_MAIL";

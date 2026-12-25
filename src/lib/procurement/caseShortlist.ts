@@ -1,0 +1,124 @@
+import {createHash} from "node:crypto";
+import {z} from "zod";
+import type {Prisma} from "@prisma/client";
+import {requireTenantId} from "../tenant";
+import {lockCommercialEnquiry} from "../commercial/enquiryLock";
+import {parseJson} from "../json";
+import {buildPlanPayload,type PlanPayload,type ShortlistNativeCandidate} from "../unattended/planning";
+import {caseRequestSource} from "./responsesAgent";
+import {outreachPlanningAllowed} from "./outreachGrant";
+import {STANDING_OUTREACH_POLICY_KEY,standingOutreachPolicySchema} from "./durableOutreachGrant";
+type Tx=Prisma.TransactionClient;
+const hash=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
+const hex=z.string().regex(/^[a-f0-9]{64}$/),id=z.string().min(1).max(180);
+const codes=["QUALIFIED_CONTACT","PRODUCT_MATCH","DOCUMENTED_SPEC_MATCH","INTERNAL_CATALOG","COMPARABLE_PRIOR_QUOTE","VERIFIED_IDENTITY","FIRST_PARTY_LISTING","CATALOG_PRICE_RECORDED","PRICE_NEEDS_RFQ","DELIVERY_NEEDS_RFQ","AVAILABILITY_NEEDS_RFQ","QUALITY_NEEDS_RFQ"] as const;
+type Reason=typeof codes[number];
+const pick=z.object({candidateId:hex,evidenceId:id,reasonCodes:z.array(z.enum(codes)).min(1).max(8)}).strict();
+const selection=z.object({evidenceVersion:hex,lines:z.array(z.object({lineId:id,choices:z.array(pick).min(1).max(3)}).strict()).min(1).max(50)}).strict();
+type Selection=z.infer<typeof selection>;
+const stored=z.object({organizationId:id,enquiryId:id,sourceVersion:hex,choice:selection,decisionDigest:hex}).strict();
+export const caseChooseShortlistTool={type:"function",name:"choose_supplier_shortlist",strict:true,description:"Choose 1–3 distinct actual suppliers for each listed line, using exact candidate and evidence IDs from the current inspection. Cite only reason codes offered for that exact evidence. Pre-RFQ price, quality certification, availability and delivery commitments are unknown unless explicitly evidenced. No addresses, free-text claims or purchases.",parameters:{type:"object",additionalProperties:false,properties:{evidenceVersion:{type:"string"},lines:{type:"array",items:{type:"object",additionalProperties:false,properties:{lineId:{type:"string"},choices:{type:"array",items:{type:"object",additionalProperties:false,properties:{candidateId:{type:"string"},evidenceId:{type:"string"},reasonCodes:{type:"array",items:{type:"string",enum:codes}}},required:["candidateId","evidenceId","reasonCodes"]}}},required:["lineId","choices"]}}},required:["evidenceVersion","lines"]}};
+export const caseInspectShortlistTool={type:"function",name:"inspect_supplier_shortlist",strict:true,description:"Inspect scoped, fresh candidates eligible for a nonbinding RFQ, including comparable evidence and unverified commercial dimensions; then make your own selection.",parameters:{type:"object",properties:{},additionalProperties:false,required:[]}};
+type Option={candidateId:string;supplierId:string;address:string;matchedSpecificationCount:number;evidence:Array<{evidenceId:string;reasonCodes:Reason[];digest:string;observed:number}>};
+type Line={lineId:string;limit:number;options:Option[]};
+type Snap={version:string;lines:Line[];grant:string};
+function fail(code:string):never{throw Error(code)}
+const key=(org:string,enquiry:string,v:string)=>"procurement.case.shortlist.v1:"+hash([org,enquiry,v]);
+const reason=(c:ShortlistNativeCandidate,e:ShortlistNativeCandidate["evidence"][number]):Reason[]=>{
+ const a:Reason[]=["QUALIFIED_CONTACT","PRODUCT_MATCH","DELIVERY_NEEDS_RFQ","AVAILABILITY_NEEDS_RFQ","QUALITY_NEEDS_RFQ"];
+ if(e.exactSpec)a.push("DOCUMENTED_SPEC_MATCH");if(e.source==="INTERNAL_CATALOG")a.push("INTERNAL_CATALOG");if(e.source==="PRIOR_QUOTE")a.push("COMPARABLE_PRIOR_QUOTE");
+ if(c.verifiedIdentity)a.push("VERIFIED_IDENTITY");if(e.source==="SEARCH")a.push("FIRST_PARTY_LISTING");a.push(e.hasListedPrice&&e.source==="INTERNAL_CATALOG"?"CATALOG_PRICE_RECORDED":"PRICE_NEEDS_RFQ");return a;
+};
+async function snapshot(tx:Tx,org:string,enquiry:string,v:string):Promise<Snap>{
+ if(org!==await requireTenantId()||!hex.safeParse(v).success)fail("SHORTLIST_SCOPE_REQUIRED");
+ const cfg=parseJson<{agentFirst?:{enabled?:boolean;maxCalls?:number;maxUsd?:number}}>((await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"},select:{value:true}}))?.value??null,{}).agentFirst;
+ if(process.env.ARGUS_AGENT_FIRST_ENABLED!=="1"||cfg?.enabled!==true||!Number.isInteger(cfg.maxCalls)||!(cfg.maxCalls!>=1&&cfg.maxCalls!<=96)||!(typeof cfg.maxUsd==="number"&&cfg.maxUsd>0&&cfg.maxUsd<=1000))throw Error("SHORTLIST_AGENT_CONSENT_REQUIRED");
+ const [policy,caseRow]=await Promise.all([tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{commercialWorkflow:true,outreachEnabled:true,pausedAt:true,sourcingMode:true}}),tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.case.v2:"+enquiry},select:{value:true}})]);
+ if(!(policy?.commercialWorkflow==="OWNER_APPROVAL"&&policy.outreachEnabled&&!policy.pausedAt&&policy.sourcingMode==="LEGACY_ENQUIRY")||parseJson<{version?:string}>(caseRow?.value??null,{}).version!==v)fail("SHORTLIST_SOURCE_OR_POLICY_CHANGED");
+ const s=await caseRequestSource(tx,org,{enquiryId:enquiry,jobId:"",workerId:"",attempt:0});
+ if(s.version!==v||!s.data?.allowNonbindingRfq||s.data.triage&&s.data.triage!=="DEMAND")fail("SHORTLIST_SOURCE_OR_POLICY_CHANGED");
+ const grant=await outreachPlanningAllowed(tx,org,enquiry,"RFQ_INITIAL");if(!grant)throw Error("SHORTLIST_OUTREACH_GRANT_REQUIRED");
+ const raw=new Map<string,{limit:number;candidates:ShortlistNativeCandidate[]}>(),now=Date.now();
+ const plan=await buildPlanPayload(enquiry,tx,{observe:(lineId,limit,candidates)=>{raw.set(lineId,{limit,candidates});}});
+ const items=await tx.enquiryItem.findMany({where:{organizationId:org,enquiryId:enquiry,retiredAt:null},select:{id:true,sourceKey:true,matchedStockJson:true}});
+ const lines:Line[]=[],stamps:unknown[]=[];
+ for(const line of plan.lines.filter(x=>x.toSource>0).sort((a,b)=>a.lineNo-b.lineNo)){
+  const r=items.find(i=>i.id===line.enquiryItemId),coverage=parseJson<{engine?:string;sourceVersion?:string;coverage?:{checkedAt?:string;toSource?:number}}>(r?.matchedStockJson??null,{});
+  const at=Date.parse(coverage.coverage?.checkedAt??"");
+  if(!r||!r.sourceKey?.startsWith("responses:"+s.data!.sourceId+":")||coverage.engine!=="RESPONSES"||coverage.sourceVersion!==v||!(now-at>=0&&now-at<900000)||coverage.coverage?.toSource!==line.toSource)fail("SHORTLIST_STOCK_SCOPE_CHANGED");
+  const group=raw.get(line.enquiryItemId);if(!group||group.limit<1)fail("SHORTLIST_NO_SCOPED_CANDIDATES");
+  const options:Option[]=[];
+  for(const c of group!.candidates){
+   if(c.originSupplierId!==c.supplierId||options.some(o=>o.supplierId===c.supplierId)||await outreachPlanningAllowed(tx,org,enquiry,"RFQ_INITIAL",c.email)!==grant)continue;
+   const ev=c.evidence.filter(e=>now-e.observed>=0&&now-e.observed<48*3600_000).map(e=>({evidenceId:e.id,reasonCodes:reason(c,e),digest:e.digest,observed:e.observed})).sort((a,b)=>a.evidenceId.localeCompare(b.evidenceId));
+   if(!ev.length)continue;
+   const candidateId=hash([org,enquiry,v,line.enquiryItemId,c.supplierId]);options.push({candidateId,supplierId:c.supplierId,address:c.email,matchedSpecificationCount:c.confirmedSpecCount,evidence:ev});
+  }
+  options.sort((a,b)=>a.candidateId.localeCompare(b.candidateId));
+  if(!options.length)fail("SHORTLIST_NO_SCOPED_CANDIDATES");
+  stamps.push([r.sourceKey,line.lineNo,line.description,line.sourceVariant,line.quantity,line.unit,line.fromStock,line.toSource,coverage.coverage?.checkedAt]);lines.push({lineId:r.id,limit:group!.limit,options});
+ }
+ if(!lines.length||lines.length>50||lines.reduce((n,l)=>n+l.options.reduce((m,c)=>m+c.evidence.length,0),0)>512)fail("SHORTLIST_CANDIDATE_SCOPE_EMPTY_OR_TOO_LARGE");
+ return {version:hash([org,enquiry,v,plan.policyVersion,grant,stamps,lines]),lines,grant};
+}
+export function validateCaseChoice(s:Snap,input:unknown){
+ const p=selection.safeParse(input);if(!p.success)throw Error("SHORTLIST_CHOICE_INVALID");
+ const d=p.data;if(d.evidenceVersion!==s.version)throw Error("SHORTLIST_STALE");
+ const chosen=new Map<string,string[]>();if(d.lines.length!==s.lines.length)throw Error("SHORTLIST_LINE_SCOPE_MISMATCH");
+ for(const line of d.lines){
+  const l=s.lines.find(x=>x.lineId===line.lineId);if(!l||chosen.has(line.lineId)||line.choices.length>l.limit)throw Error("SHORTLIST_LINE_SCOPE_MISMATCH");
+  const accepted:string[]=[],contacts=new Set<string>();
+  for(const sel of line.choices){
+   const c=l.options.find(x=>x.candidateId===sel.candidateId),e=c?.evidence.find(x=>x.evidenceId===sel.evidenceId);
+   if(!c||!e||accepted.includes(c.supplierId)||contacts.has(c.address)||new Set(sel.reasonCodes).size!==sel.reasonCodes.length||sel.reasonCodes.some(r=>!e.reasonCodes.includes(r))||!sel.reasonCodes.some(r=>!r.endsWith("_NEEDS_RFQ")))throw Error("SHORTLIST_UNSUPPORTED_CHOICE");
+   accepted.push(c.supplierId);contacts.add(c.address);
+  }chosen.set(line.lineId,accepted);
+ }
+ return {choice:d,chosen};
+}
+type Result={ok:boolean;code:string;data?:Record<string,unknown>;recordIds:string[]};
+const error=(e:unknown):Result=>({ok:false,code:e instanceof Error&&/^SHORTLIST_[A-Z_]+$/.test(e.message)?e.message:"SHORTLIST_RECHECK_REQUIRED",recordIds:[]});
+export async function inspectCaseShortlist(tx:Tx,org:string,enquiry:string,v:string):Promise<Result>{
+ try{const s=await snapshot(tx,org,enquiry,v);
+  return {ok:true,code:"SHORTLIST_CANDIDATES_INSPECTED",data:{evidenceVersion:s.version,lines:s.lines.map(l=>({lineId:l.lineId,limit:l.limit,candidates:l.options.map(c=>({candidateId:c.candidateId,matchedSpecificationCount:c.matchedSpecificationCount,delivery:"NOT_VERIFIED",quantityAvailable:"NOT_VERIFIED",qualityCertification:"NOT_VERIFIED",evidenceIds:c.evidence.map(e=>e.evidenceId),evidence:c.evidence.map(e=>({evidenceId:e.evidenceId,reasonCodes:e.reasonCodes}))}))})),commercialStatus:"No verified comparable price, certification, availability or lead-time commitments at this stage."},recordIds:[]};
+ }catch(e){return error(e);}
+}
+export async function selectCaseShortlist(tx:Tx,org:string,enquiry:string,v:string,args:unknown):Promise<Result>{
+ try{
+  await lockCommercialEnquiry(tx,enquiry);const s=await snapshot(tx,org,enquiry,v),{choice,chosen}=validateCaseChoice(s,args);
+  const k=key(org,enquiry,v),decisionDigest=hash([org,enquiry,v,choice]);
+  // The owner-authorized standing outreach policy caps distinct recipients per enquiry.
+  // Enforce it before the selection is locked, so an over-cap choice is refused
+  // deterministically (and can be re-chosen) instead of failing later inside RFQ
+  // preparation when the durable grant is issued. The cap itself is not relaxed.
+  if(s.grant.startsWith("standing:")){
+   const standing=standingOutreachPolicySchema.safeParse(parseJson((await tx.appSetting.findFirst({where:{organizationId:org,key:STANDING_OUTREACH_POLICY_KEY},select:{value:true}}))?.value??null,null));
+   const recipients=new Set([...chosen.values()].flat());
+   if(!standing.success||recipients.size>standing.data.maxRecipientsPerEnquiry)throw Error("SHORTLIST_RECIPIENT_CAP_EXCEEDED");
+  }
+  const old=await tx.appSetting.findFirst({where:{organizationId:org,key:k},select:{value:true}});
+  if(old){const r=stored.safeParse(parseJson(old.value,null));if(!r.success||r.data.decisionDigest!==decisionDigest)throw Error("SHORTLIST_ALREADY_SELECTED");}
+  else{
+   if(await tx.sourcingOutreachPlan.count({where:{organizationId:org,enquiryId:enquiry,status:"FROZEN"}})||await tx.supplierThread.count({where:{organizationId:org,enquiryId:enquiry}}))throw Error("SHORTLIST_EXISTING_OUTREACH_HELD");
+   await tx.appSetting.create({data:{organizationId:org,key:k,value:JSON.stringify({organizationId:org,enquiryId:enquiry,sourceVersion:v,choice,decisionDigest})}});
+  }
+  return {ok:true,code:"SHORTLIST_SELECTED",data:{decisionDigest,lines:choice.lines.map(l=>({lineId:l.lineId,candidateIds:l.choices.map(c=>c.candidateId)}))},recordIds:[...new Set([...chosen.values()].flat())]};
+ }catch(e){return error(e);}
+}
+export async function projectCaseShortlist(tx:Tx,org:string,enquiry:string,v:string,_baseline:PlanPayload):Promise<PlanPayload>{
+ const row=await tx.appSetting.findFirst({where:{organizationId:org,key:key(org,enquiry,v)},select:{value:true}}),r=stored.safeParse(parseJson(row?.value??null,null));
+ if(!r.success||r.data.organizationId!==org||r.data.enquiryId!==enquiry||r.data.sourceVersion!==v||r.data.decisionDigest!==hash([org,enquiry,v,r.data.choice]))throw Error("SHORTLIST_SELECTION_REQUIRED");
+ const s=await snapshot(tx,org,enquiry,v),{chosen}=validateCaseChoice(s,r.data.choice);
+ const p=await buildPlanPayload(enquiry,tx,{choices:chosen,observe:(lineId,_limit,candidates)=>{
+  const sels=r.data.choice.lines.find(l=>l.lineId===lineId);if(!sels)return;
+  for(const picked of sels.choices){const old=s.lines.find(l=>l.lineId===lineId)?.options.find(c=>c.candidateId===picked.candidateId),ev=old?.evidence.find(e=>e.evidenceId===picked.evidenceId);
+   const current=candidates.find(c=>c.supplierId===old?.supplierId&&c.email===old?.address),proof=current?.evidence.find(e=>e.id===ev?.evidenceId);
+   if(!old||!ev||!proof||proof.digest!==ev.digest||proof.observed!==ev.observed||!picked.reasonCodes.every(code=>reason(current!,proof).includes(code)))throw Error("SHORTLIST_NATIVE_EVIDENCE_CHANGED");
+  }
+ }}),lines=p.lines.filter(l=>l.toSource>0);
+ if(lines.length!==chosen.size||lines.some(l=>{const ids=chosen.get(l.enquiryItemId);return !ids||l.supplierIds.length!==ids.length||l.supplierIds.some(i=>!ids.includes(i));}))throw Error("SHORTLIST_NATIVE_ELIGIBILITY_CHANGED");
+ for(const x of p.suppliers){
+  if(await outreachPlanningAllowed(tx,org,enquiry,"RFQ_INITIAL",x.supplierEmail)!==s.grant||x.lines.some(l=>!s.lines.find(y=>y.lineId===l.enquiryItemId)?.options.some(c=>c.supplierId===x.supplierId&&c.address===x.supplierEmail)))throw Error("SHORTLIST_RECIPIENT_CHANGED");
+ }
+ return p;
+}

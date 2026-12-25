@@ -1,14 +1,22 @@
+import { parseIndustrialSpecJson } from "../catalog/industrialSpec";
+import { knownManufacturerLabels, mandatoryLineManufacturer, supplierCoversManufacturer } from "./manufacturerEligibility";
+import { commercialProposalBlock, procurementOfferIds } from "../commercial/proposalDispatchEvidence";
 import { readBodyCatalogueIdentity } from "../sourcing/bodyCatalogueIdentity";
 import { readCompanyAmendmentSnapshot } from "./company-amendment-snapshot";
 import { companyRfqLineHolds } from "./companyRfqLineFence";
-import { procurementReadiness } from "../workflow/procurementReadiness";
+import { ordinaryNoContactDescription,readOrdinaryNoContact } from "./ordinaryContactExhaustion";
 import { normalizeDemandSpec, originalDemandIdentity } from "../sourcing/consolidation";
 import { supplierSourcePurpose } from "../sourcing/sourcePurpose";
 import { compareSupplierSpecificationRoles, normalizeIndustrialSearchEvidence } from "../sourcing/queries";
 import { compareOutreachCandidates, hasOfficialOutreachContact, normalizeOutreachEmail, shortlistOutreach, supplierOutreachAddress, type OutreachCandidate, type PriorOutreachSlot } from "./outreachShortlist";
 import { rfqLineDescription } from "./rfqSpecs";
 import { formatSupplierRfq, provisionalFastenerQuoteFields, type ProvisionalFastenerField } from "./supplierRfq";
-import { currentPublicRfqCity, currentCustomerQuoteCurrency, queuedRfqCurrencies, queuedRfqCurrencyIsSupported, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
+import { currentPublicRfqCity, currentCustomerQuoteCurrency, currentCustomerRfqRequirements, readCurrentRfqRequirements, queuedRfqCurrencies, queuedRfqCurrencyIsSupported, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
+import { queuedRfqRequirementsMatch } from "./rfqRequirements";
+import { currentGasketRfqSnapshots } from "./gasketRfqGuard";
+import { gasketRfqPayloadMatches } from "./gasketRfqPresentation";
+import { requisitionGasketDiscoveryHeld, requisitionGasketHandoffHold } from "../intake/requisitionGasketHold";
+import { currentGasketRfqOptions, currentGasketRfqMembers, canUseExactGasketRfqLine } from "./gasketRfqRouting";
 import { consolidatedRfqSupplierIsEligible, verifiedSupplierDispatchAttachments } from "./supplierDispatchSafety";
 import type { RfqPresentation } from "./rfqPresentation";
 import { createHash, randomUUID } from "node:crypto";
@@ -16,6 +24,7 @@ import type { Prisma } from "@prisma/client";
 import { lockCommercialEnquiry } from "../commercial/enquiryLock";
 import { db, rawDb } from "../db";
 import { requireTenantId } from "../tenant";
+import {trialRoute,stageSubject} from "../email/controlledMailTrial";
 import { refreshSalesOrderStatus } from "../orders/state";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
@@ -52,6 +61,8 @@ import { supervise } from "../supervisor";
 import { governorEnabled } from "../ai/governor";
 import { outboundGovernorDigest, verifyOutboundDraft, type OutboundGovernorInput, type DispatchReview } from "./outboundGovernor";
 
+import { isRequestedOptionsCandidate, sourceBackedOptions, type RequestedOptions } from "../workflow/sourceBackedOptions";
+
 export type PlanSupplierEntry = {
   supplierId: string;
   supplierName: string;
@@ -71,8 +82,51 @@ export type PlanLineEntry = {
   fromStock: number;
   supplierIds: string[];
   sourceVariant?: string;
+  manufacturer?: string | null;
   provisionalQuoteFields?: ProvisionalFastenerField[];
 };
+
+export type PlanManufacturerGroup = {
+  manufacturer: string;
+  normalizedKey: string;
+  enquiryItemIds: string[];
+  lineNos: number[];
+  supplierIds: string[];
+};
+
+export function lineManufacturer(item: { brand?: string | null; industrialSpecJson?: string | null }): string | null {
+  const fromSpec = parseIndustrialSpecJson(item.industrialSpecJson)?.attributes.manufacturer?.trim();
+  const fromBrand = item.brand?.trim();
+  const raw = fromSpec || fromBrand || "";
+  return raw ? raw : null;
+}
+
+export function groupLinesByManufacturer(
+  lines: Array<{ enquiryItemId: string; lineNo: number; manufacturer?: string | null; supplierIds?: string[] }>,
+): PlanManufacturerGroup[] {
+  const groups = new Map<string, { manufacturer: string; enquiryItemIds: string[]; lineNos: number[]; supplierIds: Set<string> }>();
+  for (const line of lines) {
+    const label = line.manufacturer?.trim() || "UNSPECIFIED";
+    const key = label.toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim() || "UNSPECIFIED";
+    let group = groups.get(key);
+    if (!group) {
+      group = { manufacturer: label, enquiryItemIds: [], lineNos: [], supplierIds: new Set<string>() };
+      groups.set(key, group);
+    }
+    group.enquiryItemIds.push(line.enquiryItemId);
+    group.lineNos.push(line.lineNo);
+    for (const sid of line.supplierIds ?? []) group.supplierIds.add(sid);
+  }
+  return [...groups.entries()]
+    .map(([normalizedKey, g]) => ({
+      manufacturer: g.manufacturer,
+      normalizedKey,
+      enquiryItemIds: g.enquiryItemIds,
+      lineNos: g.lineNos,
+      supplierIds: [...g.supplierIds].sort(),
+    }))
+    .sort((a, b) => a.normalizedKey.localeCompare(b.normalizedKey));
+}
 
 export type PlanPayload = {
   version: number;
@@ -81,7 +135,8 @@ export type PlanPayload = {
   freezeAt: string | null;
   suppliers: PlanSupplierEntry[];
   lines: PlanLineEntry[];
-  uncovered: Array<{ enquiryItemId: string | null; lineNo: number | null; description?: string; reason: string }>;
+  manufacturerGroups?: PlanManufacturerGroup[];
+  uncovered: Array<{ enquiryItemId: string | null; lineNo: number | null; description?: string; reason: string; supplierOptions?: RequestedOptions }>;
   capBound: boolean;
   unprocessed: Array<{ enquiryItemId: string; lineNo: number; reason: string }>;
   duplicateContactGroups: Array<{ email: string; supplierIds: string[]; winnerId: string }>;
@@ -95,7 +150,10 @@ function loadPolicy(row: NonNullable<Awaited<ReturnType<typeof db.sourcingPolicy
   } as unknown as SourcingPolicyRecord;
 }
 
-type RankedSupplier = OutreachCandidate & { supplierName: string; vendorType: string; sources: string[] };
+export type ShortlistNativeEvidence={id:string;source:string;observed:number;digest:string;hasListedPrice:boolean;exactSpec:boolean};
+export type ShortlistNativeCandidate=OutreachCandidate & {supplierName:string;vendorType:string;sources:string[];originSupplierId:string;evidence:ShortlistNativeEvidence[]};
+type RankedSupplier=ShortlistNativeCandidate;
+type ShortlistFilter={observe?:(lineId:string,limit:number,candidates:ShortlistNativeCandidate[])=>void;choices?:ReadonlyMap<string,readonly string[]>};
 type CapabilityEvidence = {
   capabilityText?: string;
   compoundConfirmed?: boolean;
@@ -116,7 +174,7 @@ function confirmedSpecifications(item: { material?: string | null; grade?: strin
   return Number(materialMatch) + [item.grade, item.size, item.standard, item.pressureRating].filter(explicit).length;
 }
 
-export async function buildPlanPayload(enquiryId: string, client: Prisma.TransactionClient = db): Promise<PlanPayload> {
+export async function buildPlanPayload(enquiryId: string, client: Prisma.TransactionClient = db, shortlist?:ShortlistFilter): Promise<PlanPayload> {
   const policyRow = await client.sourcingPolicy.findFirst();
   if (!policyRow) throw new Error("Sourcing policy not found.");
   const policy = loadPolicy(policyRow);
@@ -156,7 +214,14 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
     uncovered.push({ enquiryItemId: item.id, lineNo: item.lineNo, description: item.description, reason: "Unprocessed: " + reason });
   }
 
+  const gasketCandidates = new Map<string, Awaited<ReturnType<typeof currentGasketRfqOptions>>>();
+  for(const item of enquiry.items.slice(0,cap)) {
+    if(!requisitionGasketDiscoveryHeld(item))continue;
+    gasketCandidates.set(item.id,await currentGasketRfqOptions(client,{organizationId:enquiry.organizationId,line:item,now}));
+  }
   const itemCandidates = new Map(enquiry.items.slice(0, cap).map((item) => {
+    const gasket = gasketCandidates.get(item.id);
+    if(gasket)return [item.id,gasket.map(x=>({supplierId:x.supplierId,supplierEmail:x.email,score:0}))] as [string,Record<string,unknown>[]];
     const result = results.get(item.id) ?? {};
     const candidates = result.action === "DISCOVER" && Array.isArray(result.qualified)
       ? result.qualified.filter((candidate): candidate is Record<string, unknown> =>
@@ -170,9 +235,9 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
     client.supplier.findMany({
       where: { id: { in: supplierIds } },
       select: {
-        id: true, name: true, email: true, domain: true, website: true, status: true, identityStatus: true,
+        id: true, name: true, email: true, domain: true, website: true, status: true, identityStatus: true, brands: true,
         isDemo: true, notes: true, doNotContact: true, bouncedAt: true,
-        contacts: { select: { email: true }, orderBy: [{ isPrimary: "desc" }, { id: "asc" }] },
+        contacts: { where: { organizationId:enquiry.organizationId }, select: { email: true }, orderBy: [{ isPrimary: "desc" }, { id: "asc" }] },
       },
     }),
     // Existing REQUESTED/SENT quote rows are copies of our RFQs, not supplier track record.
@@ -184,7 +249,29 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
   const priorCapabilities = new Set(priorReplies.filter((row) => row.quote.enquiryId !== enquiryId)
     .map((row) => row.quote.supplierId + ":" + normalizedDescription(row.description)));
   const supplierById = new Map(supplierRows.map((row) => [row.id, row]));
+  // Manufacturer segregation (see manufacturerEligibility.ts): re-checked here so evidence
+  // qualified before this rule, or by any other path, can never put a supplier on a line
+  // whose mandatory manufacturer that supplier does not declare.
+  const manufacturerLabels = await knownManufacturerLabels(client);
+  const lineManufacturers = new Map<string, string | null>();
+  for (const item of enquiry.items.slice(0, cap)) lineManufacturers.set(item.id, await mandatoryLineManufacturer(client, item, manufacturerLabels));
+  const manufacturerCovered = (itemId: string, supplierId: string) => supplierCoversManufacturer(supplierById.get(supplierId)?.brands, lineManufacturers.get(itemId) ?? null);
   const excluded = new Set(excludedRows.map((row) => row.identifier.trim().toLowerCase()));
+  let optionsBriefs = new Map<string,RequestedOptions>();
+  // Keep the initial request distinct from evidence of an exact SKU or offer. This
+  // internal brief cannot enter suppliers/lines, be grouped, freeze a recipient or dispatch.
+  // Examine current source only for a retained known buyer with a missing-only line.
+  if (enquiry.contactId && enquiry.channel==="EMAIL" && enquiry.items.slice(0,cap).some(isRequestedOptionsCandidate)) {
+    const [source,buyer]=await Promise.all([
+      client.message.findFirst({where:{enquiryId:enquiry.id,organizationId:enquiry.organizationId,channel:"EMAIL",direction:"INBOUND"},
+        select:{id:true,organizationId:true,enquiryId:true,channel:true,direction:true,classification:true,subject:true,
+          bodyHash:true,rawMeta:true,bodyRetained:true,body:true,bodyTablesJson:true,fromAddress:true,_count:{select:{attachments:true}}}}),
+      client.contact.findFirst({where:{id:enquiry.contactId,organizationId:enquiry.organizationId,kind:"CUSTOMER"},
+        select:{email:true,organizationId:true,kind:true}}),
+    ]);
+    optionsBriefs=sourceBackedOptions({enquiry,message:source,buyer,lines:enquiry.items,now,
+      excluded:!source || excluded.has(source.fromAddress.trim().toLowerCase())});
+  }
   const threadBySupplier = new Map(activeThreads.map((thread) => [thread.supplierId, thread]));
   const canonicalByEmail = new Map<string, string>();
   const reservedByLine = new Map<string, PriorOutreachSlot[]>();
@@ -208,6 +295,7 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
     const ranked: RankedSupplier[] = [];
     for (const candidate of candidates) {
       const row = supplierById.get(String(candidate.supplierId));
+      if (row && !manufacturerCovered(itemId, row.id)) continue;
       if (!row || !["ACTIVE", "UNVERIFIED"].includes(row.status) || row.doNotContact || row.bouncedAt || row.isDemo ||
         /sample|test only|do not use/i.test(row.name + " " + (row.notes ?? ""))) continue;
       const email = normalizeOutreachEmail(candidate.supplierEmail);
@@ -216,6 +304,9 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
       const previous = threadBySupplier.get(row.id);
       if (previous && (normalizeOutreachEmail(previous.supplierEmail) !== email || ["CLOSED", "DECLINED"].includes(previous.status))) continue;
 
+      const exact = gasketCandidates.get(itemId);
+      const exactRecipient = exact?.find(option=>option.supplierId===row.id&&option.email===email);
+      if(exact&&!exactRecipient)continue;
       const evidence = (evidenceFor.get(itemId + ":" + row.id) ?? []).map((entry) => ({
         ...entry, details: parseJson<CapabilityEvidence>(entry.evidenceJson, {}),
       }));
@@ -233,7 +324,8 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
           supplierWebsite: row.website, supplierDomain: row.domain, email,
           capabilityUrl: entry.details.sourceUrl, contact: entry.details.contactProvenance,
         });
-      const vetted = evidence.filter((entry) => isOwnedCatalog(entry) || isComparableRfq(entry) || isManualEvidence(entry) || isOfficialSite(entry));
+      const vetted = evidence.filter((entry) => exactRecipient?exactRecipient.evidenceIds.includes(entry.id):
+        isOwnedCatalog(entry) || isComparableRfq(entry) || isManualEvidence(entry) || isOfficialSite(entry));
       if (!vetted.length) continue;
       const ownedCatalog = vetted.some(isOwnedCatalog);
       const respondedToComparableRfq = vetted.some(isComparableRfq);
@@ -244,11 +336,12 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
         supplierName: row.name,
         email,
         vendorType: verifiedIdentity && row.status === "ACTIVE" ? "APPROVED" : "PROSPECT",
-        specificCapability: vetted.some((e) => e.details.compoundConfirmed === true),
-        confirmedSpecCount: Math.max(0, ...vetted.map((e) => confirmedSpecifications(item, e.details.capabilityText ?? ""))),
+        specificCapability: !!exactRecipient || vetted.some((e) => e.details.compoundConfirmed === true),
+        confirmedSpecCount: exactRecipient ? 14 : Math.max(0, ...vetted.map((e) => confirmedSpecifications(item, e.details.capabilityText ?? ""))),
         ownedCatalog, officialSite, verifiedIdentity, respondedToComparableRfq,
         relevanceScore: Number.isFinite(candidate.score) ? Number(candidate.score) : 0,
         sources: [...new Set(vetted.map((e) => e.source))].sort(),
+        originSupplierId:row.id,evidence:shortlist?vetted.filter(e=>e.supplierId===row.id).map(e=>({id:e.id,source:e.source,observed:e.createdAt.valueOf(),digest:createHash("sha256").update(e.evidenceJson).digest("hex"),hasListedPrice:parseJson<{priceOnRequest?:boolean}>(e.evidenceJson,{}).priceOnRequest===false,exactSpec:e.details.compoundConfirmed===true})):[],
       };
       ranked.push(entry);
       const aliases = recognizedAliases.get(email) ?? new Set<string>();
@@ -265,7 +358,8 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
 
   for (const item of enquiry.items.slice(0, cap)) {
     const result = results.get(item.id) ?? {};
-    const action = String(result.action ?? "");
+    const exactGasket = gasketCandidates.get(item.id);
+    const action = exactGasket ? (exactGasket.length?"DISCOVER":"CLARIFY") : String(result.action ?? "");
     const companyHold = companyHolds.get(item.id);
     if (companyHold) {
       uncovered.push({ enquiryItemId: item.id, lineNo: item.lineNo, description: item.description, reason: companyHold });
@@ -278,10 +372,14 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
       });
       continue;
     }
-    if (!procurementReadiness(item).canRequest) {
+    const exactMembers = exactGasket?.length ? new Set([item.id]) : new Set<string>();
+    if (!canUseExactGasketRfqLine(item,exactMembers)) {
       uncovered.push({
         enquiryItemId: item.id, lineNo: item.lineNo, description: item.description,
-        reason: "The current product line needs source review before supplier outreach.",
+        reason: exactGasket ? requisitionGasketHandoffHold : optionsBriefs.has(item.id)
+          ? "Original request verified. A nonbinding supplier-options brief is available; no offer or purchase is approved."
+          : "The current product line needs source review before supplier outreach.",
+        ...(optionsBriefs.has(item.id) ? {supplierOptions:optionsBriefs.get(item.id)} : {}),
       });
       continue;
     }
@@ -296,6 +394,8 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
     const reserved = reservedByLine.get(item.id) ?? [];
     const candidates = (rankedByItem.get(item.id) ?? []).flatMap((candidate) => {
       const canonicalId = canonicalByEmail.get(candidate.email) ?? candidate.supplierId;
+      if(exactGasket&&canonicalId!==candidate.supplierId)return [];
+      if (!manufacturerCovered(item.id, candidate.supplierId) || !manufacturerCovered(item.id, canonicalId)) return [];
       // Never rewrite a historical line to a new contact or supplier alias.
       if (reserved.some((slot) => slot.supplierId === candidate.supplierId && slot.email === candidate.email)) return [candidate];
       const canonical = supplierById.get(canonicalId);
@@ -305,10 +405,15 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
         candidate.email !== supplierOutreachAddress(canonical.email, canonical.contacts) ||
         [canonical.email, ...canonical.contacts.map((contact) => contact.email)].some((address) => excluded.has(address?.trim().toLowerCase() ?? "")) ||
         (thread && ["CLOSED", "DECLINED"].includes(thread.status))) return [];
+      if (!manufacturerCovered(item.id, canonicalId)) return [];
       return [{ ...candidate, supplierId: canonicalId, supplierName: canonical.name,
         vendorType: canonical.identityStatus === "VERIFIED" && canonical.status === "ACTIVE" ? "APPROVED" : "PROSPECT" }];
     });
-    const chosen = shortlistOutreach(candidates, reserved, configuredContactLimit);
+    const eligible=shortlist?candidates.filter(c=>c.supplierId===c.originSupplierId&&shortlistOutreach([c],reserved,configuredContactLimit).length===1):[];
+    shortlist?.observe?.(item.id,Number.isFinite(configuredContactLimit)?Math.max(0,Math.min(3,Math.trunc(configuredContactLimit!))):3,eligible);
+    const requested=shortlist?.choices?.get(item.id);
+    const chosen = shortlistOutreach(shortlist?.choices?eligible.filter(c=>requested?.includes(c.supplierId)):candidates, reserved, configuredContactLimit);
+    if(shortlist?.choices&&requested&&(chosen.length!==requested.length||new Set(chosen.map(c=>c.supplierId)).size!==requested.length))throw Error("SHORTLIST_NATIVE_ELIGIBILITY_CHANGED");
     if (chosen.length === 0) {
       uncovered.push({
         enquiryItemId: item.id,
@@ -316,15 +421,17 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
         description: item.description,
         reason: reserved.length
           ? "No further qualified automatic contacts are available; previous outreach slots remain reserved."
-          : "No vetted automatic outreach contact. Review supplier leads or confirm capability and contact details.",
+          : readOrdinaryNoContact(result.ordinaryNoContact) ? ordinaryNoContactDescription
+            : "No vetted automatic outreach contact. Review supplier leads or confirm capability and contact details.",
       });
       continue;
     }
-    const toSource = Math.max(0, Number(result.toSource ?? item.quantity ?? 0));
-    const fromStock = Math.max(0, Number(result.stockQty ?? item.quantityFromStock ?? 0));
+    const toSource = Math.max(0, Number(exactGasket?item.quantity:result.toSource ?? item.quantity ?? 0));
+    const fromStock = exactGasket ? 0 : Math.max(0, Number(result.stockQty ?? item.quantityFromStock ?? 0));
     const provisional = provisionalFastenerQuoteFields(item.fastenerSpecJson, isOwnerApprovalWorkflow(policy));
     lines.push({
       enquiryItemId: item.id, lineNo: item.lineNo, description: rfqLineDescription(item),
+      manufacturer: lineManufacturer(item),
       quantity: item.quantity ?? toSource + fromStock, unit: item.unit ?? "pcs", toSource, fromStock,
       supplierIds: chosen.map((candidate) => candidate.supplierId),
       sourceVariant: normalizeDemandSpec(item).variantIdentity ?? "",
@@ -361,7 +468,8 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
     createdAt: now.toISOString(),
     freezeAt: new Date(now.getTime() + policy.planningDeadlineHours * 60 * 60 * 1000).toISOString(),
     suppliers: [...suppliers.values()].sort((a, b) => a.supplierId.localeCompare(b.supplierId)),
-    lines, uncovered, capBound: unprocessed.length > 0, unprocessed, duplicateContactGroups,
+    lines,
+    manufacturerGroups: groupLinesByManufacturer(lines), uncovered, capBound: unprocessed.length > 0, unprocessed, duplicateContactGroups,
   };
 }
 
@@ -397,11 +505,12 @@ export async function createOrUpdateCollectionPlan(enquiryId: string): Promise<{
   }, { maxWait: 15_000, timeout: 60_000 });
 }
 
-async function writeCollectionPlan(client: Prisma.TransactionClient, enquiryId: string): Promise<{
+async function writeCollectionPlan(client: Prisma.TransactionClient, enquiryId: string, shortlistVersion?:string): Promise<{
   plan: Awaited<ReturnType<typeof db.sourcingOutreachPlan.create>>;
   payload: PlanPayload;
 }> {
-  const payload = await buildPlanPayload(enquiryId, client);
+  const baseline = await buildPlanPayload(enquiryId, client);
+  const payload = shortlistVersion ? await (await import("../procurement/caseShortlist")).projectCaseShortlist(client,await requireTenantId(),enquiryId,shortlistVersion,baseline) : baseline;
   const existing = await client.sourcingOutreachPlan.findFirst({
     where: { enquiryId, status: "COLLECTING" },
     orderBy: { version: "desc" },
@@ -517,6 +626,8 @@ export async function enqueueUnattendedMessage(input: {
   const mailboxRole = mailboxRoleForOutboundKind(input.kind);
   const senderAddress = transaction ? transaction.senderAddress : await mailboxSenderForRole(mailboxRole);
 
+  if (organizationId.startsWith("argus-mailtrial-")) { const r=trialRoute(organizationId); if(!r||!mailboxRole)throw Error("Missing scoped trial sender"); input={...input,subject:stageSubject(r,mailboxRole,senderAddress,input.recipient,input.subject)}; }
+
   // Durable ledger row first: PENDING. The unique (organizationId, operationKey)
   // constraint prevents duplicate enqueue on retries.
   const outboundId = randomUUID();
@@ -611,33 +722,57 @@ export function awaitingEligibleSuppliers(sourcingLineCount: number, unprocessed
   return eligibleSupplierCount === 0 && (sourcingLineCount > 0 || unprocessedCount > 0);
 }
 
-export async function freezeOutreachPlan(enquiryId: string, presentation?: RfqPresentation | null): Promise<{
+type BeforeRfqFreeze=(client:Prisma.TransactionClient,payload:PlanPayload,senderAddress:string|null)=>Promise<void|string>;
+function frozenOutreachGrant(scope:string|undefined, verified:void|string):string|undefined {
+  // A standing planning scope is not an actual delivery authorization. Only the
+  // server-owned verified transaction callback may replace it with the per-case grant.
+  if(scope?.startsWith("standing:")){
+    if(typeof verified!=="string"||!verified.startsWith("durable:"))throw Error("DURABLE_OUTREACH_GRANT_REQUIRED");
+    return verified;
+  }
+  if(verified!==undefined&&verified!==scope)throw Error("OUTREACH_GRANT_CHANGED");
+  return scope;
+}
+export async function freezeOutreachPlan(enquiryId: string, presentation?: RfqPresentation | null,verify?:BeforeRfqFreeze,grant?:string,shortlistVersion?:string): Promise<{
   planId: string;
   version: number;
   createdMessages: number;
+  outreachGrantId?: string;
   supplierThreads: Array<{ threadId: string; supplierId: string; lineCount: number }>;
 }> {
   const senderAddress = await mailboxSenderForRole("PROCUREMENT");
   return db.$transaction(async (client) => {
     await lockCommercialEnquiry(client, enquiryId);
+    const caseOwner=await client.appSetting.findFirst({where:{organizationId:await requireTenantId(),key:"procurement.case.v2:"+enquiryId},select:{value:true}});
+    if(caseOwner&&(!shortlistVersion||!verify||!grant||parseJson<{version?:string}>(caseOwner.value,{}).version!==shortlistVersion))throw Error("SHORTLIST_SELECTION_REQUIRED");
+    if(shortlistVersion&&!caseOwner)throw Error("SHORTLIST_SOURCE_OR_POLICY_CHANGED");
     const existing = await client.sourcingOutreachPlan.findFirst({
       where: { enquiryId, status: "FROZEN" },
       orderBy: { version: "desc" },
     });
     if (existing) {
-      const threads = await client.supplierThread.findMany({ where: { enquiryId }, include: { lines: true } });
-      return { planId: existing.id, version: existing.version, createdMessages: 0,
+      let effectiveGrant=grant;
+      if(verify){
+        const p=parseJson<PlanPayload|null>(existing.planJson,null);if(!p)throw Error("FROZEN_PLAN_UNREADABLE");
+        effectiveGrant=frozenOutreachGrant(grant,await verify(client,p,senderAddress));
+        const now=await buildPlanPayload(enquiryId,client);
+        const current=shortlistVersion?await (await import("../procurement/caseShortlist")).projectCaseShortlist(client,await requireTenantId(),enquiryId,shortlistVersion,now):now;
+        if(frozenOutreachGrant(grant,await verify(client,current,senderAddress))!==effectiveGrant)throw Error("OUTREACH_GRANT_CHANGED");
+      }
+      const threads = await client.supplierThread.findMany({ where: { enquiryId,...(shortlistVersion?{supplierId:{in:parseJson<PlanPayload|null>(existing.planJson,null)?.suppliers.map(s=>s.supplierId)??[]}}:{}) }, include: { lines: true } });
+      return { planId: existing.id, version: existing.version, createdMessages: 0,...(effectiveGrant?{outreachGrantId:effectiveGrant}:{}),
         supplierThreads: threads.map((thread) => ({
           threadId: thread.id, supplierId: thread.supplierId,
           lineCount: thread.lines.filter((line) => line.state !== "REMOVED").length,
         })) };
     }
-    return freezeOutreachPlanLocked(client, enquiryId, senderAddress, presentation);
+    return freezeOutreachPlanLocked(client, enquiryId, senderAddress, presentation,verify,grant,shortlistVersion);
   }, { maxWait: 15_000, timeout: 60_000 });
 }
 
-async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null, presentation?: RfqPresentation | null) {
-  const { plan, payload } = await writeCollectionPlan(client, enquiryId);
+async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null, presentation?: RfqPresentation | null, verify?:BeforeRfqFreeze,grant?:string,shortlistVersion?:string) {
+  const { plan, payload } = await writeCollectionPlan(client, enquiryId,shortlistVersion);
+  const effectiveGrant=frozenOutreachGrant(grant,verify?await verify(client,payload,senderAddress):undefined);
   const now = sourcingNow();
   if (plan.status === "COLLECTING") {
     await client.sourcingOutreachPlan.update({
@@ -662,6 +797,8 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
 
   let createdMessages = 0;
   const supplierThreads: Array<{ threadId: string; supplierId: string; lineCount: number }> = [];
+  const buyerRequirements = currentCustomerRfqRequirements(enquiry);
+  if (buyerRequirements === null) return { planId: plan.id, version: plan.version, createdMessages, supplierThreads,...(effectiveGrant?{outreachGrantId:effectiveGrant}:{}) };
   for (const supplier of payload.suppliers) {
     if (supplier.lines.length === 0) continue;
     const supplierRow = await client.supplier.findUnique({
@@ -673,6 +810,9 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
       .map((line) => payload.lines.find((entry) => entry.enquiryItemId === line.enquiryItemId))
       .filter((line): line is PlanLineEntry => Boolean(line && line.toSource > 0));
     if (lineItems.length === 0) continue;
+    const gasketRfq = await currentGasketRfqSnapshots(client,{organizationId:enquiry.organizationId,supplierId:supplier.supplierId,
+      recipient:supplier.supplierEmail,lines:lineItems.map(line=>({lineNo:line.lineNo,enquiryItemIds:[line.enquiryItemId]})),now});
+    if (gasketRfq===null) continue;
 
     let thread = await client.supplierThread.findUnique({
       where: { organizationId_enquiryId_supplierId: { organizationId: await requireTenantId(), enquiryId, supplierId: supplier.supplierId } },
@@ -725,13 +865,21 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
       deliveryLocation: enquiry.deliveryLocation,
       deliveryDate: enquiry.deliveryDate,
       requestedCurrency: currentCustomerQuoteCurrency(enquiry),
+      buyerRequirements,
       presentation,
       lines: lineItems.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined,
+        gasketRfq:gasketRfq.find(snapshot=>snapshot.lineNo===line.lineNo),
         provisionalQuoteFields: policy?.commercialWorkflow === "OWNER_APPROVAL" ? line.provisionalQuoteFields : undefined })),
       correlationToken: thread.correlationToken,
       amendment: false,
     });
+    if (!gasketRfqPayloadMatches(body,html,"legacy",gasketRfq)) throw new Error("Verified gasket draft did not retain the exact numbered specifications.");
     const permission = outreachPermission(policy ? loadPolicy(policy) : null);
+    // Only a newly frozen native case can establish this prospective identity.
+    // No commercial fallback may be manufactured from a reply or an older RFQ.
+    const ordinaryBuyerBindings=effectiveGrant&&shortlistVersion&&process.env.ARGUS_AGENT_FIRST_ENABLED==="1"
+      ?await (await import("../procurement/signedOfferAuthority")).captureOrdinaryBuyerBindings(client,{org:enquiry.organizationId,enquiryId,supplierId:supplier.supplierId,sender:supplier.supplierEmail.toLowerCase(),sourceVersion:shortlistVersion,lines:lineItems,boundAt:new Date()})
+      :[];
     const enqueued = await enqueueUnattendedMessage({
       enquiryId,
       threadId: thread.id,
@@ -749,7 +897,10 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
         policyVersion: policy?.version ?? null,
         planVersion: payload.version,
         planHash: plan.hash,
+        ...(effectiveGrant?{responsesOutreachGrant:effectiveGrant}:{}),
         rfqLineSnapshot: lineItems,
+        ...(ordinaryBuyerBindings.length?{ordinaryBuyerBindings}:{}),
+        ...(gasketRfq.length?{gasketRfq}:{}),
         simulatedClock: now.toISOString(),
       },
       metadata: { planId: plan.id, supplierId: supplier.supplierId, lineCount: lineItems.length },
@@ -771,7 +922,7 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
     where: { id: plan.id },
     data: { lineCount: payload.lines.filter((line) => line.toSource > 0).length, supplierCount: payload.suppliers.length },
   });
-  return { planId: plan.id, version: plan.version, createdMessages, supplierThreads };
+  return { planId: plan.id, version: plan.version, createdMessages, supplierThreads,...(effectiveGrant?{outreachGrantId:effectiveGrant}:{}) };
 }
 
 async function ensureLegacySupplierQuote(client: Prisma.TransactionClient, input: {
@@ -880,6 +1031,7 @@ export async function recoverUncoveredRfqLines(input: { enquiryId: string; enqui
 }
 
 async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enquiryId: string, senderAddress: string | null, presentation?: RfqPresentation | null, allowedItemIds?: ReadonlySet<string>) {
+  if(await client.appSetting.findFirst({where:{organizationId:await requireTenantId(),key:"procurement.case.v2:"+enquiryId},select:{key:true}}))throw Error("SHORTLIST_AMENDMENT_REQUIRES_NEW_DECISION");
   const frozen = await client.sourcingOutreachPlan.findFirst({
     where: { enquiryId, status: "FROZEN" },
     orderBy: { version: "desc" },
@@ -967,10 +1119,15 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
   const messageIds: string[] = [];
   let addedLines = 0;
   let removedLines = 0;
+  const buyerRequirements = currentCustomerRfqRequirements(enquiry);
+  if (buyerRequirements === null) return { createdMessages, addedLines, removedLines, messageIds };
 
   for (const [supplierId, change] of changesBySupplier) {
     const supplier = change.supplier;
     if (!supplier) continue;
+    const gasketRfq = await currentGasketRfqSnapshots(client,{organizationId:enquiry.organizationId,supplierId,
+      recipient:supplier.supplierEmail,lines:change.added.map(line=>({lineNo:line.lineNo,enquiryItemIds:[line.enquiryItemId]})),now});
+    if (gasketRfq===null) continue;
     let thread = threadBySupplier.get(supplierId);
     if (!thread) {
       thread = await client.supplierThread.create({
@@ -1005,14 +1162,17 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
       deliveryLocation: enquiry.deliveryLocation,
       deliveryDate: enquiry.deliveryDate,
       requestedCurrency: currentCustomerQuoteCurrency(enquiry),
+      buyerRequirements,
       presentation,
       lines: change.added.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined,
+        gasketRfq:gasketRfq.find(snapshot=>snapshot.lineNo===line.lineNo),
         provisionalQuoteFields: policy?.commercialWorkflow === "OWNER_APPROVAL" ? line.provisionalQuoteFields : undefined })),
       removedLineNos: change.removed.map((line) => line.lineNo),
       correlationToken: thread.correlationToken,
       amendment,
     });
     if (change.added.length === 0 && change.removed.length === 0) continue;
+    if (!gasketRfqPayloadMatches(body,html,"legacy",gasketRfq)) throw new Error("Verified gasket draft did not retain the exact numbered specifications.");
     const permission = outreachPermission(policy ? loadPolicy(policy) : null);
     const enqueued = await enqueueUnattendedMessage({
       enquiryId,
@@ -1031,6 +1191,7 @@ async function queuePlanAmendmentsLocked(client: Prisma.TransactionClient, enqui
         planId: frozen.id,
         addedLineNos: change.added.map((line) => line.lineNo),
         rfqLineSnapshot: change.added,
+        ...(gasketRfq.length?{gasketRfq}:{}),
         removedLineNos: change.removed.map((line) => line.lineNo),
         planVersion: payload.version,
         simulatedClock: now.toISOString(),
@@ -1142,7 +1303,7 @@ async function prepareCommercialDispatch(
     if (!relatedId) return { ok: false, reason: "Quotation identifier is missing from the queued message." };
     const quotation = await db.customerQuotation.findUnique({
       where: { id: relatedId },
-      include: { items: true, enquiry: { select: { publicRef: true } } },
+      include: { items: {orderBy:{id:"asc"}}, enquiry: { select: { publicRef: true } } },
     });
     if (!quotation) return { ok: false, reason: "Quotation not found at dispatch." };
     if (!matchesCommercialRecipient(message.recipient, quotation.customerEmail)) {
@@ -1513,7 +1674,11 @@ async function currentOutboundEvidence(message: DispatchMessage, prepared: Prepa
   const relevant = Array.isArray(explicitLineNos) ? new Set(explicitLineNos) : null;
   const lines = thread.lines.filter((line) => line.state !== "REMOVED" && (!relevant || relevant.has(line.lineNo)));
   if (lines.some((line) => !byId.has(line.enquiryItemId))) return null;
-  if (message.kind === "NEGOTIATION") {
+  if(message.kind==="NEGOTIATION"&&typeof decision.agentEventId==="string"){
+    if(!Array.isArray(decision.agentOfferIds)||!decision.agentOfferIds.every((v):v is string=>typeof v==="string"))return null;
+    const checked=await (await import("../procurement/responsesNegotiation")).verifiedProposalNegotiation(db,{org:message.organizationId,enquiryId:message.enquiryId,threadId:message.threadId,eventId:decision.agentEventId,offerIds:decision.agentOfferIds});
+    if(!checked||JSON.stringify(checked.lineNos)!==JSON.stringify(lines.map(l=>l.lineNo).sort((a,b)=>a-b)))return null;
+  }else if (message.kind === "NEGOTIATION") {
     const valid = await db.sourcingOfferVersion.findMany({
       where: { organizationId: message.organizationId, threadId: message.threadId, enquiryId: message.enquiryId,
         enquiryItemId: { in: lines.map((line) => line.enquiryItemId) }, status: "VALID", responseStatus: "QUOTED",
@@ -1544,9 +1709,10 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
   if (message.kind !== "RFQ_INITIAL" && message.kind !== "RFQ_AMENDMENT") return true;
   const { organizationId, enquiryId } = message;
   const decision = parseJson<Record<string, unknown>>(message.decisionJson, {});
+  const html = typeof decision.html === "string" ? decision.html : null;
   const select = { id: true, enquiryId: true, lineNo: true, description: true, quantity: true, unit: true,
     category: true, reviewStatus: true, retiredAt: true, missingFields: true, extractedJson: true,
-    industrialSpecJson: true, fastenerSpecJson: true, size: true, schedule: true } as const;
+    brand: true, industrialSpecJson: true, fastenerSpecJson: true, size: true, schedule: true } as const;
   if (message.batchId) {
     if (message.kind === "RFQ_AMENDMENT" && !(await readCompanyAmendmentSnapshot(organizationId, message.batchId, decision, message.body))) return false;
     const amended = Array.isArray(decision.amendedAllocationIds) ? decision.amendedAllocationIds : [];
@@ -1556,9 +1722,10 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
         ...(message.kind === "RFQ_AMENDMENT" ? { id: { in: amended as string[] } } : { createdAt: { lte: message.createdAt } }) },
       select: { enquiryItemId: true, enquiryId: true, demand: { select: { enquiryId: true, enquiryItemId: true,
         organizationId: true, status: true, description: true, quantity: true } },
-        batchLine: { select: { id: true, description: true, specsJson: true } } },
+        batchLine: { select: { id: true, lineNo:true, description: true, specsJson: true } } },
     });
     if (!allocations.length || (message.kind === "RFQ_AMENDMENT" && allocations.length !== amended.length)) return false;
+    if (!queuedRfqRequirementsMatch(message.body, html, await readCurrentRfqRequirements(db, organizationId, allocations.map(a => a.enquiryId)))) return false;
     const cityDeclaration = message.body.match(/^Delivery destination: ([^\r\n.]+)\. Please quote the delivered unit price/gm);
     if(cityDeclaration) {
       if(cityDeclaration.length !== 1 || !allocations.every(a => a.enquiryId === enquiryId)) return false;
@@ -1571,6 +1738,17 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
       select: { ...select, sourceRef: true, enquiry: { select: { extractedJson:true } } },
     });
     const byId = new Map(items.map((item) => [item.id, item]));
+    let exactMembers=new Set<string>();
+    if(decision.gasketRfq!==undefined){
+      const batch=await db.sourcingBatch.findFirst({where:{organizationId,id:message.batchId},select:{supplierId:true}});
+      if(!batch)return false;
+      const byLine=new Map<number,string[]>();
+      for(const a of allocations){const ids=byLine.get(a.batchLine.lineNo)??[];ids.push(a.enquiryItemId);byLine.set(a.batchLine.lineNo,ids);}
+      const verified=await currentGasketRfqMembers(db,{organizationId,supplierId:batch.supplierId,recipient:message.recipient,now:sourcingNow(),
+        lines:[...byLine].map(([lineNo,enquiryItemIds])=>({lineNo,enquiryItemIds})),frozen:decision.gasketRfq});
+      if(!verified)return false;
+      exactMembers=verified;
+    }
     const variants = new Map<string, string>();
     return allocations.every((row) => {
       const item = byId.get(row.enquiryItemId);
@@ -1582,20 +1760,19 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
       variants.set(row.batchLine.id, current);
       return Boolean(item.enquiryId === row.enquiryId && row.demand.enquiryId === row.enquiryId &&
         row.demand.enquiryItemId === item.id && row.demand.organizationId === organizationId &&
-        row.demand.status !== "CLOSED" && procurementReadiness(item).canRequest &&
+        row.demand.status !== "CLOSED" && canUseExactGasketRfqLine(item,exactMembers) &&
         item.quantity === row.demand.quantity &&
         originalDemandIdentity(item.description) === originalDemandIdentity(row.demand.description) &&
         originalDemandIdentity(item.description) === originalDemandIdentity(row.batchLine.description));
     });
   }
   if (!message.threadId) return false;
-  if (queuedRfqCurrencies(message.body).length) {
-    const source = await db.enquiry.findFirst({ where: { id: enquiryId, organizationId }, select: rfqCustomerTermSourceSelect });
-    if (!queuedRfqCurrencyIsSupported(message.body, source)) return false;
-  }
+  const source = await db.enquiry.findFirst({ where: { id: enquiryId, organizationId }, select: rfqCustomerTermSourceSelect });
+  if (!source || !queuedRfqRequirementsMatch(message.body, html, currentCustomerRfqRequirements(source))) return false;
+  if (queuedRfqCurrencies(message.body).length && !queuedRfqCurrencyIsSupported(message.body, source)) return false;
   const thread = await db.supplierThread.findFirst({
     where: { id: message.threadId, organizationId, enquiryId },
-    select: { lines: { where: { organizationId }, select: { enquiryItemId: true, lineNo: true, requestedQty: true,
+    select: { supplierId:true, lines: { where: { organizationId }, select: { enquiryItemId: true, lineNo: true, requestedQty: true,
       unit: true, state: true, createdAt: true } } },
   });
   if (!thread) return false;
@@ -1622,10 +1799,13 @@ async function currentRfqLinesAreReady(message: DispatchMessage): Promise<boolea
   const rows = queuedSnapshot ?? plan?.lines;
   if (queuedSnapshot && queuedSnapshot.length !== originals.length) return false;
   const snapshots = new Map(rows?.map((row) => [row.enquiryItemId, row]));
+  const exactMembers=await currentGasketRfqMembers(db,{organizationId,supplierId:thread.supplierId,recipient:message.recipient,now:sourcingNow(),
+    lines:originals.map(line=>({lineNo:line.lineNo,enquiryItemIds:[line.enquiryItemId]})),frozen:decision.gasketRfq});
+  if(!exactMembers)return false;
   return originals.every((line) => {
     const item = itemsById.get(line.enquiryItemId);
     const snapshot = snapshots.get(line.enquiryItemId);
-    return Boolean(item && line.state !== "REMOVED" && procurementReadiness(item).canRequest &&
+    return Boolean(item && line.state !== "REMOVED" && canUseExactGasketRfqLine(item,exactMembers) &&
       item.lineNo === line.lineNo && item.unit === line.unit && (item.quantity ?? 0) >= line.requestedQty - 1e-8 &&
       (!rows || (snapshot && snapshot.lineNo === line.lineNo && snapshot.unit === line.unit &&
         snapshot.toSource === line.requestedQty && snapshot.quantity === item.quantity &&
@@ -1699,7 +1879,7 @@ async function governorGateBeforeClaim(message: DispatchMessage, prepared: Prepa
 
 export async function dispatchPendingForEnquiry(
   enquiryId: string,
-  options: { batchId?: string; exactRfqMessageIds?: readonly string[]; recoveryOnly?: boolean; requireCompanyMode?: boolean } = {},
+  options: { batchId?: string; exactRfqMessageIds?: readonly string[]; exactNegotiationMessageIds?: readonly string[]; exactCommercialOperationKey?:string; recoveryOnly?: boolean; requireCompanyMode?: boolean } = {},
 ): Promise<{
   attempted: number;
   sent: number;
@@ -1708,7 +1888,8 @@ export async function dispatchPendingForEnquiry(
   blocked: number;
   skipped: number;
 }> {
-  const restrictedIds = options.exactRfqMessageIds;
+  const restrictedIds = options.exactRfqMessageIds ?? options.exactNegotiationMessageIds;
+  if([options.exactRfqMessageIds,options.exactNegotiationMessageIds,options.exactCommercialOperationKey].filter(Boolean).length>1)throw Error("Conflicting dispatch restrictions");
   if (restrictedIds && restrictedIds.length === 0) return { attempted: 0, sent: 0, failedSafe: 0, uncertain: 0, blocked: 0, skipped: 0 };
   const policyRow = await db.sourcingPolicy.findFirst();
   const policy = policyRow ? loadPolicy(policyRow) : null;
@@ -1717,7 +1898,8 @@ export async function dispatchPendingForEnquiry(
       enquiryId,
       status: { in: ["QUEUED", "FAILED_SAFE", "SENDING"] },
       ...(options.batchId ? { batchId: options.batchId } : {}),
-      ...(restrictedIds ? { id: { in: [...restrictedIds] }, kind: { in: ["RFQ_INITIAL", "RFQ_AMENDMENT"] } } : {}),
+      ...(options.exactCommercialOperationKey?{operationKey:options.exactCommercialOperationKey,kind:{in:["CUSTOMER_QUOTE","CUSTOMER_PO","CUSTOMER_INVOICE"]}}:{}),
+      ...(restrictedIds ? { id: { in: [...restrictedIds] }, kind: { in: options.exactNegotiationMessageIds?["NEGOTIATION"]:["RFQ_INITIAL", "RFQ_AMENDMENT"] } } : {}),
     },
     orderBy: { createdAt: "asc" },
   });
@@ -1728,8 +1910,14 @@ export async function dispatchPendingForEnquiry(
   let blocked = 0;
   let skipped = 0;
 
-  const rfqRecovery = await rfqDispatchRecoveryCandidates(messages);
-  for (const message of messages) {
+  // A commercial approval authorizes dispatch of exactly its bound operation.
+  // Separately reconcile already-attempted RFQs in this enquiry from their
+  // verified linked outbox. These rows never enter the dispatch worklist.
+  const reconciliation = options.exactCommercialOperationKey ? [...messages,...await db.sourcingMessage.findMany({
+    where:{enquiryId,status:"SENDING",kind:{in:["RFQ_INITIAL","RFQ_AMENDMENT"]},outboundMessageId:{not:null}},orderBy:{createdAt:"asc"},
+  })] : messages;
+  const rfqRecovery = await rfqDispatchRecoveryCandidates(reconciliation);
+  for (const message of reconciliation) {
     if (!isRfqDispatchKind(message.kind) || !message.outboundMessageId || !rfqRecovery.has(message.outboundMessageId)) continue;
     const recovered = await recoverLinkedRfqDispatch(message);
     if (recovered === "UNCERTAIN") uncertain += 1;
@@ -1811,6 +1999,9 @@ export async function dispatchPendingForEnquiry(
       blocked += 1;
       continue;
     }
+    const heldGrant=parseJson<{responsesOutreachGrant?:string}>(message.decisionJson,{}).responsesOutreachGrant;
+    const controlled=!["CUSTOMER_QUOTE","CUSTOMER_PO","CUSTOMER_INVOICE"].includes(message.kind)&&(!!heldGrant||await (await import("../procurement/ownership")).isResponsesOwned(enquiryId));
+    if(controlled&&(!heldGrant||await (await import("../procurement/outreachGrant")).currentOutreachGrant(db,message.organizationId,enquiryId,message.kind,message.recipient,message.senderAddress)!==heldGrant)){blocked++;continue;}
     const ownerWorkflow = isOwnerApprovalWorkflow(policy);
     const isCommercialKind = ["CUSTOMER_QUOTE", "CUSTOMER_PO", "CUSTOMER_INVOICE"].includes(message.kind);
     const messagePermission: PermissionDecision =
@@ -2000,7 +2191,7 @@ export async function dispatchPendingForEnquiry(
       blocked += 1;
       continue;
     }
-    const rfqClaim = isRfq ? await claimLinkedRfqDispatch(reviewedMessage) : null;
+    const rfqClaim = isRfq ? await claimLinkedRfqDispatch(reviewedMessage,prepared.attachmentHashes) : null;
     const claim = isRfq ? { ok: Boolean(rfqClaim) } : isCommercialKind
       ? await claimCommercialDispatch(reviewedMessage, prepared, ownerWorkflow, governance.reviewedDecision !== null)
       : { ok: await claimOutboundMessage(reviewedMessage, rawDb, governance.reviewedDecision !== null) };
@@ -2021,6 +2212,7 @@ export async function dispatchPendingForEnquiry(
       const mailboxRole = (message.mailboxRole as "SALES" | "PROCUREMENT" | null) ?? mailboxRoleForOutboundKind(message.kind);
       const senderAddress = message.senderAddress ?? (await mailboxSenderForRole(mailboxRole));
       outcome = await deliverThroughTransport({
+        ...(controlled&&heldGrant!=="recording"?{responsesGrant:{id:heldGrant!,org:message.organizationId,enquiryId,operation:message.id}}:{}),
         to: message.recipient,
         subject: message.subject ?? "",
         text: message.body,
@@ -2253,12 +2445,31 @@ async function claimCommercialDispatch(
     const decision = parseJson<{ planId?: string; relatedId?: string }>(current.decisionJson, {});
     // Recheck the authoritative recipient after PDF generation and Governor review.
     const documentId = typeof decision.relatedId === "string" ? decision.relatedId : null;
-    const liveRecipient = !documentId ? null : message.kind === "CUSTOMER_QUOTE"
-      ? (await tx.customerQuotation.findUnique({ where: { id: documentId }, select: { customerEmail: true } }))?.customerEmail
-      : message.kind === "CUSTOMER_PO"
-        ? (await tx.purchaseOrder.findUnique({ where: { id: documentId }, select: { supplier: { select: { email: true } } } }))?.supplier.email
-        : (await tx.customerInvoice.findUnique({ where: { id: documentId }, select: { salesOrder: { select: { customerEmail: true } } } }))?.salesOrder.customerEmail;
+    let liveRecipient: string | null | undefined;
+    let offerIds: (string | null)[] = [];
+    if (documentId && message.kind === "CUSTOMER_QUOTE") {
+      const quote = await tx.customerQuotation.findUnique({ where: { id: documentId }, select: {
+        customerEmail: true, items: { select: { supplierOfferId: true, procureQuantity: true } },
+      } });
+      liveRecipient = quote?.customerEmail;
+      if(quote)reason=(await (await import("../procurement/stockDraftEvidence")).stockQuoteBlock(tx,message.organizationId,message.enquiryId,documentId))??undefined;
+      if (quote) offerIds = procurementOfferIds(quote.items);
+    } else if (documentId && message.kind === "CUSTOMER_PO") {
+      const po = await tx.purchaseOrder.findUnique({ where: { id: documentId }, select: {
+        supplier: { select: { email: true } }, lines: { select: { supplierOfferId: true } },
+      } });
+      liveRecipient = po?.supplier.email;
+      if(po)reason=(await(await import("../procurement/partnerPurchase")).partnerPurchaseBlock(tx,message.organizationId,message.enquiryId,documentId))??undefined;
+      if (po) offerIds = po.lines.map(line => line.supplierOfferId);
+    } else if (documentId) {
+      liveRecipient = (await tx.customerInvoice.findUnique({ where: { id: documentId },
+        select: { salesOrder: { select: { customerEmail: true } } } }))?.salesOrder.customerEmail;
+    }
     if (!matchesCommercialRecipient(message.recipient, liveRecipient)) reason = changedCommercialRecipient;
+    if (!reason && offerIds.length) {
+      reason = (await commercialProposalBlock(tx, { organizationId: message.organizationId, enquiryId: message.enquiryId,
+        ownerWorkflow, offerIds })) ?? undefined;
+    }
     if (!reason && typeof decision.planId === "string" && message.kind !== "CUSTOMER_INVOICE") {
       const plan = await tx.sourcingAllocationPlan.findFirst({
         where: { enquiryId: message.enquiryId },

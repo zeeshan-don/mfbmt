@@ -1,4 +1,4 @@
-type RfqLineSpec = { description: string; size?: string | null; schedule?: string | null; extractedJson?: string | null; industrialSpecJson?: string | null };
+type RfqLineSpec = { description: string; brand?: string | null; size?: string | null; schedule?: string | null; extractedJson?: string | null; industrialSpecJson?: string | null };
 function object(value: unknown): Record<string, unknown> { return value && typeof value === "object" ? value as Record<string, unknown> : {}; }
 function parse(raw?: string | null): Record<string, unknown> { try { return object(JSON.parse(raw ?? "{}")); } catch { return {}; } }
 function written(value: unknown): string | null { return typeof value === "string" && value.trim() && !/^(?:unknown|not stated|n\/?a|missing|-+)$/i.test(value.trim()) ? value.trim() : null; }
@@ -13,6 +13,9 @@ export function rfqLineDescription(item: RfqLineSpec): string {
   const primary = written(attrs.size) ?? written(item.size);
   const secondary = written(attrs.secondarySize) ?? written(extra.secondarySize);
   const schedule = written(attrs.schedule) ?? written(item.schedule);
+  const manufacturer = written(attrs.manufacturer) ?? written(item.brand);
+  const partNumber = written(attrs.partNumber);
+  const model = written(attrs.model);
   const description = item.description;
   const details: string[] = [];
   if (primary && secondary) {
@@ -27,6 +30,18 @@ export function rfqLineDescription(item: RfqLineSpec): string {
     const parsed = [...schedule.matchAll(sch)][0]?.[1] ?? (/^\d+[a-z]?$/i.test(schedule) ? schedule : null);
     const present = parsed ? [...description.matchAll(sch)].some(m => m[1].toLowerCase() === parsed.toLowerCase()) : (" " + alnum(description) + " ").includes(" " + alnum(schedule) + " ");
     if (!present) details.push(/^\d/.test(schedule) ? "Schedule " + schedule : schedule);
+  }
+  if (manufacturer) {
+    const present = (" " + alnum(description) + " ").includes(" " + alnum(manufacturer) + " ");
+    if (!present) details.push("Manufacturer " + manufacturer);
+  }
+  if (partNumber) {
+    const present = (" " + alnum(description) + " ").includes(" " + alnum(partNumber) + " ");
+    if (!present) details.push("P/N " + partNumber);
+  }
+  if (model) {
+    const present = (" " + alnum(description) + " ").includes(" " + alnum(model) + " ");
+    if (!present) details.push("Model " + model);
   }
   return details.length ? description + " (" + details.join("; ") + ")" : description;
 }

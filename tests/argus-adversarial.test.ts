@@ -1,11 +1,12 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { rawDb, db } from "../src/lib/db";
 import { runWithTenant } from "../src/lib/tenant";
 import { saveSourcingPolicy, getSourcingPolicy } from "../src/lib/unattended/policy";
 import { setSourcingClock } from "../src/lib/unattended/clock";
 import { enqueueUnattendedMessage, dispatchPendingForEnquiry, retryFailedSafeMessage, reconcileUncertainSourcingMessage } from "../src/lib/unattended/planning";
-import { configureRecordingTransport } from "../src/lib/unattended/transport";
+import { configureRecordingTransport, getRecordedTransportMessages, getRecordingProviderReceipts, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
+import { saveMailboxConnection } from "../src/lib/email/mailboxes";
 import { formatSupplierRfq } from "../src/lib/unattended/supplierRfq";
 import { runSourcingAcceptance, assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
 import { FIXTURE_NOW } from "./fixtures/argus-unattended";
@@ -47,6 +48,19 @@ async function seedingMessage(suffix: string, mode: "record" | "fail" | "uncerta
       maxNegotiationRounds: 1,
       paused: false,
     });
+    if (suffix === "uncertain" || suffix === "fail") {
+      const fixtureMailboxes = [
+        {role:"SALES", provider:"GMAIL", address:"sales@native-rfq-fixture.test",
+          grantedScopes:["https://www.googleapis.com/auth/gmail.send"]},
+        {role:"PROCUREMENT", provider:"MICROSOFT365", address:"procurement@native-rfq-fixture.test",
+          grantedScopes:["Mail.Send"]},
+      ] as const;
+      for (const {role,provider,address,grantedScopes} of fixtureMailboxes) {
+        await saveMailboxConnection({role,provider,address,status:"CONNECTED",
+          config:{accountEmail:address,sendingEnabled:true,grantedScopes:[...grantedScopes]},
+          secrets:{ACCESS_TOKEN:"offline-fixture-" + role, EXPIRES_AT:String(Date.now()+600_000)}});
+      }
+    }
     const supplier = await db.supplier.create({
       data: { name: `Supplier ${suffix}`, email: `supplier-${suffix}-${runId}@example.test`, status: "ACTIVE", identityStatus: "VERIFIED" },
     });
@@ -135,46 +149,84 @@ describe("Argus standing permissions, outbox safety and revocation", () => {
   });
 
   it("keeps FAILED_SAFE retryable and delivers once after the provider recovers", async () => {
+    resetRecordedTransportMessages();
     const seeded = await seedingMessage("fail", "fail");
     await runWithTenant({ organizationId: seeded.org.id, source: "test" }, async () => {
-      await dispatchPendingForEnquiry(seeded.enquiry.id);
-      let message = await db.sourcingMessage.findUniqueOrThrow({ where: { id: seeded.enqueued.message!.id } });
+      const source = () => db.sourcingMessage.findUniqueOrThrow({where:{id:seeded.enqueued.message!.id}});
+      const failed = await dispatchPendingForEnquiry(seeded.enquiry.id);
+      expect(failed).toMatchObject({attempted:1,sent:0,failedSafe:1,uncertain:0});
+      expect(getRecordedTransportMessages()).toMatchObject([
+        {kind:"RFQ_INITIAL",mailboxRole:"PROCUREMENT",outcome:"FAILED_SAFE",providerMessageId:null},
+      ]);
+      expect(getRecordingProviderReceipts("PROCUREMENT")).toEqual([]);
+      expect(getRecordingProviderReceipts("SALES")).toEqual([]);
+      const message = await source();
       expect(message.status).toBe("FAILED_SAFE");
-      const replay = await dispatchPendingForEnquiry(seeded.enquiry.id);
-      expect(replay.sent).toBe(0);
-      configureRecordingTransport({ mode: "record" });
-      const retried = await retryFailedSafeMessage({ messageId: message.id, actorLabel: "test" });
-      expect(retried.requeued).toBe(true);
-      const sent = await dispatchPendingForEnquiry(seeded.enquiry.id);
-      expect(sent.sent).toBe(1);
-      message = await db.sourcingMessage.findUniqueOrThrow({ where: { id: message.id } });
-      expect(message.status).toBe("SENT");
+      await expect(retryFailedSafeMessage({messageId:message.id,actorLabel:"Offline fixture operator"})).resolves.toMatchObject({requeued:true});
+      await saveSourcingPolicy({paused:true});
+      configureRecordingTransport({mode:"record"});
+      await expect(dispatchPendingForEnquiry(seeded.enquiry.id)).resolves.toMatchObject({attempted:0,sent:0});
+      await expect(source()).resolves.toMatchObject({status:"QUEUED",providerMessageId:null});
+      expect(getRecordedTransportMessages()).toHaveLength(1);
+      await saveSourcingPolicy({paused:false});
+      await expect(dispatchPendingForEnquiry(seeded.enquiry.id)).resolves.toMatchObject({attempted:1,sent:1});
+      await expect(source()).resolves.toMatchObject({status:"SENT",providerMessageId:expect.stringMatching(/^rec-/)});
+      expect(getRecordingProviderReceipts("PROCUREMENT")).toHaveLength(1);
+      expect(getRecordingProviderReceipts("SALES")).toEqual([]);
+      expect(getRecordedTransportMessages()).toHaveLength(2);
     });
   });
 
   it("treats an accepted-by-provider crash as UNCERTAIN and never resends it automatically", async () => {
+    resetRecordedTransportMessages();
     const seeded = await seedingMessage("uncertain", "record_fail_after_zero");
+    const outsider = await newTenant("rfq-ack-loss-unrelated-backlog");
+    const old = await rawDb.outboundMessage.create({data:{organizationId:outsider.org.id,
+      operationKey:"old-rfq",kind:"RFQ_INITIAL",channel:"EMAIL",recipient:"old@native-rfq-fixture.test",
+      subject:"Old RFQ not part of this run",body:"Old pending backlog",status:"PENDING",attempts:0}});
     await runWithTenant({ organizationId: seeded.org.id, source: "test" }, async () => {
-      await dispatchPendingForEnquiry(seeded.enquiry.id);
-      let message = await db.sourcingMessage.findUniqueOrThrow({ where: { id: seeded.enqueued.message!.id } });
-      expect(message.status).toBe("UNCERTAIN");
-      const second = await dispatchPendingForEnquiry(seeded.enquiry.id);
-      expect(second.sent).toBe(0);
-      expect(second.uncertain).toBeGreaterThanOrEqual(0);
-      message = await db.sourcingMessage.findUniqueOrThrow({ where: { id: message.id } });
-      expect(message.status).toBe("UNCERTAIN");
-      let outbound = await rawDb.outboundMessage.findFirstOrThrow({ where: { operationKey: `adv-uncertain-${seeded.runId}:rfq` } });
-      expect(outbound.status).toBe("UNKNOWN");
-      await reconcileUncertainSourcingMessage({
-        messageId: message.id,
-        resolution: "CONFIRMED_NOT_SENT",
-        actorLabel: "owner",
-      });
-      message = await db.sourcingMessage.findUniqueOrThrow({ where: { id: message.id } });
-      expect(message.status).toBe("CANCELLED");
-      outbound = await rawDb.outboundMessage.findFirstOrThrow({ where: { id: outbound.id } });
-      expect(outbound.status).toBe("CANCELLED");
+      const source = () => db.sourcingMessage.findUniqueOrThrow({where:{id:seeded.enqueued.message!.id}});
+      const ledger = () => rawDb.outboundMessage.findFirstOrThrow({where:{organizationId:seeded.org.id,
+        operationKey:`adv-uncertain-${seeded.runId}:rfq`}});
+      await expect(dispatchPendingForEnquiry(seeded.enquiry.id)).resolves.toMatchObject({attempted:1,sent:0,failedSafe:0,uncertain:1});
+      await expect(source()).resolves.toMatchObject({status:"UNCERTAIN",providerMessageId:null});
+      await expect(ledger()).resolves.toMatchObject({status:"UNKNOWN",attempts:1,providerMessageId:null,
+        lastError:expect.stringMatching(/response loss after provider acceptance/i)});
+      const attempts = getRecordedTransportMessages();
+      expect(attempts).toMatchObject([
+        {mailboxRole:"PROCUREMENT",from:"procurement@native-rfq-fixture.test",outcome:"UNKNOWN",providerMessageId:null},
+      ]);
+
+      // A healthy recording transport after recovery is not permission to resend.
+      configureRecordingTransport({mode:"record"});
+      await saveSourcingPolicy({paused:true});
+      await expect(dispatchPendingForEnquiry(seeded.enquiry.id)).resolves.toMatchObject({attempted:0,sent:0});
+      await saveSourcingPolicy({paused:false});
+      const repeated = await Promise.all([dispatchPendingForEnquiry(seeded.enquiry.id),dispatchPendingForEnquiry(seeded.enquiry.id)]);
+      expect(repeated.every(x=>x.attempted===0&&x.sent===0)).toBe(true);
+      await expect(ledger()).resolves.toMatchObject({status:"UNKNOWN",attempts:1});
+      await expect(source()).resolves.toMatchObject({status:"UNCERTAIN",providerMessageId:null});
+
+      // Use only the independent simulated Procurement receiver's receipt.
+      // Never fabricate CONFIRMED_NOT_SENT for an accepted delivery.
+      expect(getRecordingProviderReceipts("SALES")).toEqual([]);
+      const receipts = getRecordingProviderReceipts("PROCUREMENT");
+      expect(receipts).toHaveLength(1);
+      const [receipt] = receipts;
+      const current = await source();
+      expect(receipt).toMatchObject({attemptSequence:attempts[0].seq,from:"procurement@native-rfq-fixture.test",
+        to:current.recipient,subject:current.subject,bodyDigest:createHash("sha256").update(current.body).digest("hex"),
+        providerMessageId:expect.stringMatching(/^rec-/)});
+      await expect(reconcileUncertainSourcingMessage({messageId:current.id,resolution:"CONFIRMED_SENT",
+        actorLabel:"Offline fixture operator",note:"Matched independent synthetic receipt: "+receipt.providerMessageId})).resolves.toMatchObject({status:"SENT"});
+      await expect(source()).resolves.toMatchObject({status:"SENT",providerMessageId:null});
+      expect(JSON.parse((await source()).decisionJson).providerAcceptanceUnverified).toBe(true);
+      await expect(ledger()).resolves.toMatchObject({status:"SENT",attempts:1,reconciledAt:expect.any(Date),providerMessageId:null});
+      await expect(dispatchPendingForEnquiry(seeded.enquiry.id)).resolves.toMatchObject({attempted:0,sent:0});
+      expect(getRecordedTransportMessages()).toEqual(attempts);
+      expect(getRecordingProviderReceipts("PROCUREMENT")).toEqual(receipts);
     });
+    expect(await rawDb.outboundMessage.findUniqueOrThrow({where:{id:old.id}})).toEqual(old);
   });
 
   it("keeps one outbound effect under concurrent dispatch of the same queued message", async () => {

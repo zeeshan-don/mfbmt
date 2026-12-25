@@ -32,7 +32,8 @@ function rowBindsDemand(text: string, description: string, quantity: number, uni
   const index = ref.match(/ row ([1-9]\d*)$/)?.[1];
   if (!index) return false;
   const trimColumns = (s: string) => s.replace(/^[\s|]+|[\s|]+$/g, "");
-  let prefix = trimColumns(text.slice(0, offset)), suffix = trimColumns(text.slice(offset + description.length));
+  let prefix = trimColumns(text.slice(0, offset));
+  const suffix = trimColumns(text.slice(offset + description.length));
   if (offset && !/[\s|]/.test(text[offset-1])) return false;
   const tail = text[offset+description.length]; if (tail && !/[\s|]/.test(tail)) return false;
   if (prefix === index || prefix === index + ".") prefix = "";

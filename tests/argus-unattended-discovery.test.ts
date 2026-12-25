@@ -1,3 +1,9 @@
+import {setPublicPageFetcherForTests} from "../src/lib/sourcing/pages";
+import {linkedPublicCatalogues} from "../src/lib/procurement/hostedLeadBridge";
+import {createHash} from "node:crypto";
+import {freezeOutreachPlan,dispatchPendingForEnquiry} from "../src/lib/unattended/planning";
+import { enqueueJob } from "../src/lib/workflow/jobs";
+import { runNextJob } from "../src/lib/workflow/process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { db, rawDb } from "../src/lib/db";
@@ -139,6 +145,16 @@ afterEach(async () => {
 });
 
 describe("Argus unattended fresh supplier discovery", () => {
+ it("verifies hosted search citations on the supplier's original pages and records only eligible grouped outreach",async()=>{
+  const org=await makeTenant("hosted"),origin="https://gulfvalves.test",url=origin+"/gate-valve",bad="https://badvalves.test/gate-valve";setSourcingClock(new Date(Date.now()+1500));availableSpy.mockReturnValue(false);
+  const fetches:string[]=[];setPublicPageFetcherForTests(async href=>{fetches.push(href);const u=new URL(href),email=u.hostname==="gulfvalves.test"?"sales@gulfvalves.test":"no-reply@badvalves.test";const text=u.pathname==="/gate-valve"?"We manufacture and supply "+ITEM_DESCRIPTION+". Request a quote.":"Sales: "+email;
+   return {ok:true,status:"OK",finalUrl:href,text,html:"<p>"+text+"</p>"+(u.pathname==="/gate-valve"?'<a href="/contact">Contact sales</a>':'<a href="mailto:'+email+'">'+email+'</a>'),links:u.pathname==="/gate-valve"?[u.origin+"/contact"]:[]};});
+  try{await runWithTenant({organizationId:org,source:"test"},async()=>{await seedPolicy({allowFreshSearch:true});const {enquiry,item}=await seedEnquiry();const version="c".repeat(64),key="procurement.web.v1:"+"b".repeat(64),digest=createHash("sha256").update(JSON.stringify([enquiry.id,version,item.id])).digest("hex"),usage=await db.aiUsage.create({data:{organizationId:org,enquiryId:enquiry.id,jobType:"procurement.web.responses",model:"fixture",provider:"openai",success:true}});
+   await db.appSetting.createMany({data:[{organizationId:org,key:"procurement.web.line.v1:"+digest,value:JSON.stringify({key})},{organizationId:org,key,value:JSON.stringify({status:"OBSERVED",enquiryId:enquiry.id,sourceVersion:version,lineIds:[item.id],usage:usage.id,sources:[url,bad].map(url=>({url,domain:new URL(url).hostname,retrievedAt:new Date().toISOString()}))})}]});
+   const links=await linkedPublicCatalogues(db,org,enquiry.id,version,item.id);expect(links).toEqual([url,bad]);expect(await linkedPublicCatalogues(db,org,enquiry.id,"wrong",item.id)).toEqual([]);await discoverEnquiryLines(enquiry.id,{lineIds:[item.id],hostedListings:new Map([[item.id,links]])});
+   const plan=await buildPlanPayload(enquiry.id);expect(fetches).toContain(origin+"/contact");expect(plan.suppliers.map(s=>s.supplierEmail)).toEqual(["sales@gulfvalves.test"]);expect(searchSpy).not.toHaveBeenCalled();await freezeOutreachPlan(enquiry.id);await dispatchPendingForEnquiry(enquiry.id);const sends=await db.sourcingMessage.findMany({where:{enquiryId:enquiry.id,kind:"RFQ_INITIAL"}});expect(sends).toHaveLength(1);expect(sends[0]).toMatchObject({recipient:"sales@gulfvalves.test",status:"SENT"});expect(await db.supplierOffer.count()).toBe(0);});
+  }finally{setPublicPageFetcherForTests(null);}
+ });
 it("renews exact expired web proof append-only, rejects stale pages and requires proof for a changed email", async () => {
     const orgId = await makeTenant("web-proof-freshness");
     await runWithTenant({ organizationId: orgId, source: "test" }, async () => {
@@ -182,6 +198,8 @@ it("renews exact expired web proof append-only, rejects stale pages and requires
       searchSpy.mockResolvedValueOnce(result(replacement, later, email));
       expect((await discoverEnquiryLines(enquiry.id)).lines[0].qualified).toEqual([]);
       expect(await reads()).toHaveLength(2);
+      const conflictingAddr=await db.sourcingDiscoveryLine.findFirstOrThrow({where:{enquiryId:enquiry.id}});
+      expect(JSON.parse(conflictingAddr.resultJson).ordinaryNoContact).toBeNull();
       searchSpy.mockResolvedValueOnce(result(replacement, later));
       expect((await discoverEnquiryLines(enquiry.id)).lines[0].qualified[0]?.supplierEmail).toBe(replacement);
       const records = await reads();
@@ -434,3 +452,91 @@ it("renews exact expired web proof append-only, rejects stale pages and requires
     });
   }, 120_000);
 });
+
+it("keeps ordinary sourcing quiet and does not search persistently when no first-party contact is verified",async()=>{
+ const orgId=await makeTenant("quiet-no-contact");
+ const at=new Date("2026-12-14T06:00:00Z");
+ setSourcingClock(at);
+ const network=vi.spyOn(globalThis,"fetch").mockRejectedValue(new Error("No external provider or send allowed"));
+ try{await runWithTenant({organizationId:orgId,source:"test"},async()=>{
+   await seedPolicy({competitionTarget:2,maxContactsPerLine:3,maxSearchQueries:2,country:"AE",allowFreshSearch:true});
+   await db.user.create({data:{organizationId:orgId,email:"owner@quiet-local.test",name:"Local owner",role:"OWNER",passwordHash:"unused-test-only"}});
+   const {enquiry,item}=await seedEnquiry();
+   const url="https://ordinary-no-contact.test/products/gate-valve";
+   const guessed="https://ordinary-guessed-contact.test/products/gate-valve";
+   searchSpy.mockImplementation(async queries=>searchResult({
+     queries:queries.map(query=>({query,status:"OK",resultCount:2})),
+     candidates:[
+       {adapter:"PUBLIC_WEB",supplierName:"Valve catalogue without current contact",title:ITEM_DESCRIPTION,
+        sourceUrl:url,evidence:{specifications:ITEM_SPECS,...firstParty(url,ITEM_DESCRIPTION+" flanged gate valve",null,at)},retrievedAt:at},
+       {adapter:"PUBLIC_WEB",supplierName:"Catalogue with unverified address",title:ITEM_DESCRIPTION,sourceUrl:guessed,
+        snippet:"Possible contact sales@ordinary-guessed-contact.test (not independently verified)",
+        evidence:{specifications:ITEM_SPECS,...firstParty(guessed,ITEM_DESCRIPTION+" flanged gate valve",null,at)},retrievedAt:at},
+     ],
+   }));
+   await enqueueJob({type:"SOURCING_ENQUIRY",payload:{enquiryId:enquiry.id},idempotencyKey:"native-quiet-research:"+enquiry.id});
+   expect(await runNextJob("quiet-ordinary-discovery",{organizationId:orgId,types:["SOURCING_ENQUIRY"]})).toMatchObject({ran:true,outcome:"completed"});
+   const initial=await db.sourcingDiscoveryLine.findFirstOrThrow({where:{enquiryId:enquiry.id,enquiryItemId:item.id}});
+   expect(initial.status).toBe("DONE");
+   const first=JSON.parse(initial.resultJson);
+   expect(first).toMatchObject({action:"DISCOVER",qualified:[],ordinaryNoContact:{
+     version:1,scope:expect.stringMatching(/^[a-f0-9]{64}$/),checkedAt:at.toISOString(),
+   }});
+   expect(searchSpy.mock.calls.map(([q])=>q.length)).toEqual([1,1]);
+   const plan=await buildPlanPayload(enquiry.id);
+   expect(plan.suppliers).toHaveLength(0);
+   expect(plan.lines).toHaveLength(0);
+   expect(plan.uncovered).toMatchObject([{enquiryItemId:item.id,
+     reason:"Argus checked the catalogue and did not verify a current supplier contact. Research leads are saved; this check did not send an RFQ."}]);
+   const evidence=await db.sourcingCandidateEvidence.findMany({where:{enquiryId:enquiry.id,enquiryItemId:item.id}});
+   expect(evidence.filter(e=>e.qualified)).toHaveLength(0);
+   expect(evidence.filter(e=>JSON.parse(e.evidenceJson).reviewLead===true).length).toBeGreaterThan(0);
+   const governor=evidence.find(e=>e.supplierName==="sourcing-governor");
+   expect(JSON.parse(governor?.evidenceJson??"{}")).toMatchObject({governor:true,reasonClass:"MISSING_CONTACT_EVIDENCE",recoveryOutcome:"NO_QUALIFIED_SUPPLIER"});
+   for(let i=1;i<=3;i++){
+     setSourcingClock(new Date(at.valueOf()+i*5*60_000));
+     await enqueueJob({type:"SOURCING_TICK",payload:{},idempotencyKey:"quiet-ordinary-tick:"+enquiry.id+":"+i});
+     expect(await runNextJob("quiet-ordinary-tick",{organizationId:orgId,types:["SOURCING_TICK"]})).toMatchObject({ran:true,outcome:"completed"});
+   }
+   const after=await db.enquiryItem.findFirstOrThrow({where:{id:item.id}});
+   expect(after.clarificationQuestion).toBeNull();
+   expect(await db.outboundMessage.count()).toBe(0);
+   expect(await db.sourcingMessage.count()).toBe(0);
+   expect(await db.supplierThread.count()).toBe(0);
+   expect(await db.supplierOffer.count()).toBe(0);
+   expect(await db.approval.count()).toBe(0);
+   expect(await db.notification.count()).toBe(0);
+   expect(network).not.toHaveBeenCalled();
+   expect(searchSpy.mock.calls.map(([q])=>q.length)).toEqual([1,1]);
+   const quiet=await db.sourcingDiscoveryLine.findFirstOrThrow({where:{enquiryId:enquiry.id,enquiryItemId:item.id}});
+   expect(JSON.parse(quiet.resultJson)).toMatchObject({ordinaryNoContact:first.ordinaryNoContact,qualified:[]});
+   expect(await db.sourcingCandidateEvidence.count({where:{enquiryId:enquiry.id,enquiryItemId:item.id}})).toBe(evidence.length);
+
+   // The ordinary manual source was revised in the workspace. No operator
+   // override to qualification or the recorded exhaustion state is inserted.
+   await db.enquiry.update({where:{id:enquiry.id},data:{rawText:ITEM_DESCRIPTION+"; revised required quantity 12 pcs"}});
+   await db.enquiryItem.update({where:{id:item.id},data:{quantity:12,quantityToSource:12}});
+   const verifiedAt=new Date(at.valueOf()+15*60_000);
+   searchSpy.mockImplementation(async(queries,ctx)=>{
+     expect(ctx.request.quantity).toBe(12);
+     return searchResult({
+       queries:queries.map(query=>({query,status:"OK",resultCount:1})),
+       candidates:[{adapter:"PUBLIC_WEB",supplierName:"Reopened fixture catalogue",title:ITEM_DESCRIPTION,
+         sourceUrl:url,evidence:{specifications:ITEM_SPECS,...firstParty(url,ITEM_DESCRIPTION+" flanged gate valve",
+           "sales@ordinary-no-contact.test",verifiedAt)},retrievedAt:verifiedAt}],
+     });
+   });
+   const renewed=await discoverEnquiryLines(enquiry.id);
+   expect(renewed.lines[0].qualified).toHaveLength(1);
+   expect(searchSpy.mock.calls.length).toBeGreaterThan(2);
+   const latest=await db.sourcingDiscoveryLine.findFirstOrThrow({where:{enquiryId:enquiry.id,enquiryItemId:item.id}});
+   expect(JSON.parse(latest.resultJson)).toMatchObject({ordinaryNoContact:null,toSource:12,qualified:[{
+     supplierName:"Reopened fixture catalogue",
+   }]});
+   expect(await db.supplierOffer.count()).toBe(0);
+   expect(await db.outboundMessage.count()).toBe(0);
+   expect(network).not.toHaveBeenCalled();
+   console.log("ORDINARY_NO_CONTACT_BOUNDED",JSON.stringify({priorInitialAndRecoveryPhrases:2,repeatTicks:3,
+     repeatPhrases:0,changedQuantity:12,reopenedSearch:true,newQualifiedDiscovery:1,ownerPrompts:0,outbound:0}));
+ });}finally{network.mockRestore();}
+},90000);

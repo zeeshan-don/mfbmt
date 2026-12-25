@@ -45,6 +45,9 @@ import { BILLABLE_SERVICES, BILLING_UNITS } from "@/lib/sourcing/research/costs"
 import { ProfilesSection, type SavedProfile } from "@/components/profiles-section";
 import { getProcurementAutomationPolicy } from "@/lib/procurement/automation";
 import { ForwardingCredentialManager } from "@/components/forwarding-credential";
+import { saveVerifiedOutreachPolicyAction } from "@/app/actions/verified-outreach";
+import { STANDING_OUTREACH_POLICY_KEY, standingOutreachPolicySchema } from "@/lib/procurement/durableOutreachGrant";
+import { parseJson } from "@/lib/json";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -143,6 +146,10 @@ export default async function SettingsPage({
           ? byKey.get("ZOHO_MAIL")?.accountLabel
           : null;
   const mailboxConnections = await listMailboxConnections();
+  const verifiedPolicyRow=await db.appSetting.findUnique({where:{organizationId_key:{organizationId:orgId,key:STANDING_OUTREACH_POLICY_KEY}},select:{value:true}});
+  const verifiedPolicy=standingOutreachPolicySchema.safeParse(parseJson(verifiedPolicyRow?.value??"",null));
+  const verifiedProcurementMailbox=mailboxConnections.find(m=>m.organizationId===orgId&&m.role==="PROCUREMENT"&&m.status==="CONNECTED"&&["GMAIL","MICROSOFT365"].includes(m.provider));
+  const verifiedOutreachActive=verifiedPolicy.success&&verifiedPolicy.data.enabled&&Date.parse(verifiedPolicy.data.expiresAt)>Date.now();
   const splitMailboxes = mailboxConnections.length > 0;
   const mailboxProviders = [
     { key: "GMAIL", label: "Gmail", route: "gmail", available: Boolean(env.GMAIL_CLIENT_ID && env.GMAIL_CLIENT_SECRET) },
@@ -962,6 +969,46 @@ export default async function SettingsPage({
                 Save procurement setup
               </Button>
             </div>
+          </form>
+        </Card>
+      </section>
+
+      <section id="verified-outreach" className="space-y-3">
+        <Card>
+          <CardHeader title="Verified supplier outreach authorization" description="Separate owner permission for nonbinding price requests and negotiation only. Existing automatic actions never enable this permission." />
+          <div className="space-y-3 px-4 py-3 text-xs text-soft">
+            <p><strong>{verifiedOutreachActive ? "Owner authorization active" : "Disabled"}</strong>{verifiedOutreachActive&&verifiedPolicy.success ? " until "+formatDateTime(verifiedPolicy.data.expiresAt,tz) : ""}. Actual sends still depend on current verified recipient, mailbox, source, case grant and budgets.</p>
+            <p>Customer quotations, purchase orders and commitments still require independent approvals. This permission does not raise AI spending limits.</p>
+            {verifiedOutreachActive&&verifiedPolicy.success ? <p>Authorized limits: {verifiedPolicy.data.maxRecipientsPerEnquiry} recipients per enquiry, {verifiedPolicy.data.maxSendsPerEnquiry} sends per enquiry, {verifiedPolicy.data.maxSendsPerDay} sends per day.</p> : null}
+          </div>
+          <form action={saveVerifiedOutreachPolicyAction} className="grid gap-3 px-4 py-4 sm:grid-cols-2">
+            <input type="hidden" name="mode" value="enable" />
+            <label className="block text-xs text-soft sm:col-span-2">Exact Procurement mailbox
+              <select className={inputClass} name="mailboxConnectionId" required defaultValue="">
+                <option value="" disabled>Choose the verified mailbox</option>
+                {verifiedProcurementMailbox ? <option value={verifiedProcurementMailbox.id}>{verifiedProcurementMailbox.address}</option> : null}
+              </select>
+            </label>
+            <label className="block text-xs text-soft">Recipients per enquiry
+              <input className={inputClass} type="number" min={1} max={12} name="maxRecipientsPerEnquiry" defaultValue={3} required />
+            </label>
+            <label className="block text-xs text-soft">Sends per enquiry
+              <input className={inputClass} type="number" min={1} max={48} name="maxSendsPerEnquiry" defaultValue={6} required />
+            </label>
+            <label className="block text-xs text-soft">Sends per day (UTC)
+              <input className={inputClass} type="number" min={1} max={1000} name="maxSendsPerDay" defaultValue={30} required />
+            </label>
+            <label className="block text-xs text-soft">Authorization days
+              <input className={inputClass} type="number" min={1} max={30} name="validDays" defaultValue={7} required />
+            </label>
+            <label className="flex items-start gap-2 text-xs text-soft sm:col-span-2"><input type="checkbox" name="negotiation" value="yes" className="mt-1" /> Also permit nonbinding supplier negotiation messages within these same limits.</label>
+            <label className="flex items-start gap-2 rounded-lg border border-line p-3 text-xs text-ink sm:col-span-2"><input type="checkbox" name="confirm" value="yes" required className="mt-1" /> I authorize Argus to send nonbinding requests for quotations from this exact mailbox to eligible verified supplier contacts, within the selected limits and duration. I can revoke this permission at any time.</label>
+            <div className="sm:col-span-2"><Button variant="primary" size="sm" disabled={!verifiedProcurementMailbox}>Authorize bounded nonbinding outreach</Button></div>
+          </form>
+          <form action={saveVerifiedOutreachPolicyAction} className="px-4 pb-4">
+            <input type="hidden" name="mode" value="revoke" />
+            <Button variant="secondary" size="sm">Revoke verified outreach authorization</Button>
+            <p className="mt-2 text-xs text-muted">Revocation invalidates earlier case grants before new dispatch; it cannot recall mail already accepted by a provider.</p>
           </form>
         </Card>
       </section>

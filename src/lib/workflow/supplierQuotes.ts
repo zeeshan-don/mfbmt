@@ -924,7 +924,10 @@ export function validateSupplierResponse(input: SupplierResponseInput): string |
   ] as const) {
     if (value != null && (!Number.isFinite(value) || value < 0)) return `${label} must be a number of zero or more.`;
   }
-  if (input.validityDays != null && (input.validityDays < 1 || input.validityDays > 365)) {
+  if (input.priceBasis === "DELIVERED" && input.shippingCost != null && input.shippingCost > 0) {
+    return "Delivery is included, but a separate shipping charge was entered. Correct the delivery basis or the charge.";
+  }
+  if (input.validityDays != null && (!Number.isInteger(input.validityDays) || input.validityDays < 1 || input.validityDays > 365)) {
     return "Quote validity must be between 1 and 365 days.";
   }
   return null;
@@ -951,14 +954,16 @@ export async function recordSupplierResponse(
   if (quote.expiresAt.getTime() < Date.now()) return { ok: false, error: "This quotation link has expired." };
   if (quote.status === "RESPONDED") return { ok: false, error: "A response was already submitted for this request." };
 
+  if (quote.items.length > 1) return { ok: false, error: "Reply to the RFQ email with a separate price for each line." };
   const item = quote.items[0];
   if (!item || !quote.enquiryItemId) return { ok: false, error: "The request is incomplete." };
 
   const requested = await db.enquiryItem.findUnique({ where: { id: quote.enquiryItemId } });
   if (!requested) return { ok: false, error: "The request is incomplete." };
 
+  const offeredDescription = input.offeredDescription?.trim() || "";
   const offeredSpec = parseFastenerSpec({
-    description: input.offeredDescription ?? requested.description,
+    description: offeredDescription,
     size: input.size ?? null,
     material: input.material ?? null,
     grade: input.grade ?? null,
@@ -977,7 +982,7 @@ export async function recordSupplierResponse(
     ? industrialSpecFromFields(
         requestedIndustrial.category,
         {
-          description: input.offeredDescription ?? requested.description,
+          description: offeredDescription,
           size: input.size ?? null,
           material: input.material ?? null,
           grade: input.grade ?? null,
@@ -1008,7 +1013,7 @@ export async function recordSupplierResponse(
       industrialSpec: requestedIndustrial,
     },
     {
-      description: input.offeredDescription ?? requested.description,
+      description: offeredDescription,
       size: input.size ?? null,
       material: input.material ?? null,
       grade: input.grade ?? null,
@@ -1060,15 +1065,15 @@ export async function recordSupplierResponse(
       enquiryItemId: quote.enquiryItemId,
       supplierId: quote.supplierId,
       supplierName: quote.supplier.name,
-      productTitle: input.offeredDescription?.trim() || item.description,
+      productTitle: offeredDescription || "Supplier price (offered product not stated)",
       matchStatus: match.status,
       unitPrice: input.unitPrice,
       currency: input.currency.toUpperCase(),
       quantityAvailable: input.quantityAvailable ?? null,
       moq: input.moq ?? null,
       shippingCost: delivered ? input.shippingCost ?? 0 : input.shippingCost ?? null,
-      otherCharges: delivered ? input.otherCharges ?? 0 : input.otherCharges ?? null,
-      taxes: delivered ? input.taxes ?? 0 : input.taxes ?? null,
+      otherCharges: input.otherCharges ?? null,
+      taxes: input.taxes ?? null,
       leadTimeDays: input.leadTimeDays != null ? Math.round(input.leadTimeDays) : null,
       deliveryLocation: input.deliveryLocation ?? null,
       paymentTerms: input.paymentTerms ?? null,
@@ -1091,7 +1096,7 @@ export async function recordSupplierResponse(
         notes: input.notes ?? null,
         priceBasis: input.priceBasis ?? null,
         statedSpecs: {
-          description: input.offeredDescription ?? null,
+          description: offeredDescription || null,
           size: input.size ?? null,
           material: input.material ?? null,
           grade: input.grade ?? null,
@@ -1121,8 +1126,8 @@ export async function recordSupplierResponse(
       moq: input.moq ?? null,
       leadTimeDays: input.leadTimeDays != null ? Math.round(input.leadTimeDays) : null,
       shippingCost: delivered ? input.shippingCost ?? 0 : input.shippingCost ?? null,
-      otherCharges: delivered ? input.otherCharges ?? 0 : input.otherCharges ?? null,
-      taxes: delivered ? input.taxes ?? 0 : input.taxes ?? null,
+      otherCharges: input.otherCharges ?? null,
+      taxes: input.taxes ?? null,
       validityDate,
       notes: input.notes ?? null,
     },

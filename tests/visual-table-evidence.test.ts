@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { evaluateUnassignedVisualTableEvidence, evaluateVisualTableEvidence, type VisualTableOcrPass } from "../src/lib/intake/visualTableEvidence";
+import { evaluateUnassignedVisualTableEvidence, evaluateVisualTableEvidence, readOrderedVisualCells, type VisualTableOcrPass } from "../src/lib/intake/visualTableEvidence";
 
 const source = new Uint8Array([3, 7, 11, 29]);
 const heading = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext";
@@ -110,5 +110,31 @@ describe("local unassigned visual evidence", () => {
       { original, receipt: { ...receipt, width: 2 } },
       { original, receipt: { ...receipt, sha256: "bad-receipt" } },
     ]) expect(evaluateUnassignedVisualTableEvidence({ ...input, ...variant })).toEqual({ status: "held", reason: "SOURCE_INTEGRITY_UNPROVEN" });
+  });
+});
+
+
+describe("strict ordered visual cells",()=>{
+  function guardedTsv(changes:{dx?:number;change?:[string,string];score?:number;extra?:boolean}={}){
+    const head=heading+"\n1\t1\t0\t0\t0\t0\t0\t0\t1000\t460\t-1";
+    const cells:Array<Array<[string,number,number]>>=[
+      [["Line",10,32],["Description",120,106],["Qty",600,32],["Unit",800,40]],
+      [["1",12,14],["Hex",121,37],["Bolt",166,43],["26",602,23],["PCS",803,34]],
+      [["2",12,14],["Hex",121,37],["Nut",166,43],["30",602,23],["PCS",803,34]],
+    ];
+    if(changes.extra)cells.push([["Total",121,43],["56",604,23]]);
+    return [head,...cells.flatMap((row,i)=>row.map(([text,left,w],j)=>
+      ["5","1","1","1",i+1,j+1,left+(changes.dx??0),42+i*85,w,22,text==="Bolt"?(changes.score??95):95,
+        changes.change?.[0]===text?changes.change[1]:text].join("\t")))].join("\n");
+  }
+  it("retains exact ordered slots and rejects mismatches, unread rows, wrong geometry and a footer",()=>{
+    const pass=guardedTsv();
+    expect(readOrderedVisualCells(two(pass,guardedTsv({dx:1})),2,250,115)?.rows.map(x=>x.cells)).toEqual([
+      ["1","Hex Bolt","26","PCS"],["2","Hex Nut","30","PCS"]]);
+    for(const changed of [{dx:1,change:["26","28"] as [string,string]}, {dx:1,score:87},{dx:1,extra:true},{dx:55},
+      {dx:1,change:["2","3"] as [string,string]}]){
+      expect(readOrderedVisualCells(two(pass,guardedTsv(changed)),2,250,115)).toBeNull();
+    }
+    expect(readOrderedVisualCells(two(pass,guardedTsv({dx:1})),3,250,115)).toBeNull();
   });
 });

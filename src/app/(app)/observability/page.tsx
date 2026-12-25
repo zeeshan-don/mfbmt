@@ -1,3 +1,4 @@
+import { actionableProductCounts } from "@/lib/commercial/overview";
 import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
 import { formatDateTime } from "@/lib/format";
@@ -9,9 +10,9 @@ import { reconcileOutboundAction } from "./outbound-actions";
 export default async function ObservabilityPage() {
   const user = await requireOwner();
   const tz = user.organizationTimezone;
-  const [pendingApprovals, needsReview, failedJobs, deadLetters, integrations, outbound] = await Promise.all([
+  const [pendingApprovals, { needsReview }, failedJobs, deadLetters, integrations, outbound] = await Promise.all([
     db.approval.count({ where: { status: "PENDING" } }),
-    db.enquiry.count({ where: { status: "NEEDS_REVIEW" } }),
+    actionableProductCounts(),
     db.backgroundJob.count({ where: { status: "FAILED" } }),
     db.backgroundJob.count({ where: { status: "FAILED", deadLetteredAt: { not: null } } }),
     // Same health service as Settings and Integrations, so the three pages can
@@ -27,7 +28,7 @@ export default async function ObservabilityPage() {
       <PageHeader title="Observability" description="Operational counters, integration health and uncertain outbound messages." />
       <div className="grid gap-3 sm:grid-cols-4">
         <Card><div className="px-4 py-3"><p className="text-xs text-muted">Pending approvals</p><p className="text-2xl font-semibold tabular">{pendingApprovals}</p></div></Card>
-        <Card><div className="px-4 py-3"><p className="text-xs text-muted">Enquiries needing review</p><p className="text-2xl font-semibold tabular">{needsReview}</p></div></Card>
+        <Card><div className="px-4 py-3"><p className="text-xs text-muted">Enquiries needing owner review</p><p className="text-2xl font-semibold tabular">{needsReview}</p></div></Card>
         <Card><div className="px-4 py-3"><p className="text-xs text-muted">Failed jobs</p><p className="text-2xl font-semibold tabular">{failedJobs}</p></div></Card>
         <Card><div className="px-4 py-3"><p className="text-xs text-muted">Dead-lettered jobs</p><p className="text-2xl font-semibold tabular">{deadLetters}</p></div></Card>
       </div>

@@ -5,6 +5,7 @@ import { ingestInboundMessage } from "@/lib/workflow/enquiry";
 import { runWithTenant } from "@/lib/tenant";
 import { resolveForwardingOrganization } from "@/lib/integrations/forwarding";
 import { broadcastOrgRefresh } from "@/lib/realtime";
+import {trialRoute,ignoreTrialForward} from "@/lib/email/controlledMailTrial";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -50,6 +51,15 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: resolved.error }, { status: resolved.status });
   }
   const organization = { id: resolved.organizationId, status: "ACTIVE" };
+
+  // Forwarding is a separate authenticated ingress, not a native sync trigger.
+  // Never send a forwarded payload into a receipt-only stage or a reserved trial into production.
+  try {
+    const route=trialRoute(organization.id);
+    if(route&&ignoreTrialForward(route,payload.from,payload.subject,payload.messageId)){
+      return NextResponse.json({ok:true,duplicate:false,ignored:true,warnings:[]});
+    }
+  } catch {return NextResponse.json({error:"Mail routing configuration unavailable."},{status:503});}
 
   const attachments: Array<{ filename: string; buffer: Buffer }> = [];
   for (const attachment of (payload.attachments ?? []).slice(0, 10)) {

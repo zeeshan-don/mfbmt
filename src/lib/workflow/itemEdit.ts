@@ -19,6 +19,30 @@ import {
   type FastenerSpec,
 } from "../fasteners/spec";
 
+import type { Prisma } from "@prisma/client";
+import { passiveProductReadyReason, passiveProductReviewReason, passiveWhatsAppFirstContactReason } from "./passiveProductRouting";
+
+const editedProductReviewReason = "Product lines were edited after Argus read the original request. The earlier automatic review status no longer applies.";
+
+// Keep the original extraction snapshot for audit. The marker is only current
+// while both its matching status and the engine-issued reason still apply.
+// Change only that reason, never an independently raised fault or approval.
+async function invalidateEditedProductRouting(tx: Prisma.TransactionClient, enquiryId: string) {
+  await tx.enquiry.updateMany({
+    where: { id: enquiryId, reviewReason: { in: [passiveProductReviewReason, passiveProductReadyReason, passiveWhatsAppFirstContactReason] } },
+    data: { reviewReason: editedProductReviewReason },
+  });
+}
+
+/** Atomic companion for manual fastener field edits from the product screens. */
+export async function updateManualItemFields(args: { where: { id: string }; data: Prisma.EnquiryItemUpdateInput }) {
+  return db.$transaction(async (tx) => {
+    const updated = await tx.enquiryItem.update(args);
+    await invalidateEditedProductRouting(tx, updated.enquiryId);
+    return updated;
+  });
+}
+
 /**
  * Applies an owner correction to a product line and recomputes what is still
  * missing. The original extraction snapshot is never overwritten.
@@ -279,6 +303,7 @@ export async function updateEnquiryItemValues(input: {
       await tx.enquiry.update({ where: { id: existing.enquiryId }, data: { status: needsReview ? "NEEDS_REVIEW" : "READY", requiresReview: needsReview,
         reviewReason: needsReview ? enquiry.reviewReason ?? "One or more product lines need clarification or source review." : null } });
     }
+    await invalidateEditedProductRouting(tx, existing.enquiryId);
     return { updated };
   });
 

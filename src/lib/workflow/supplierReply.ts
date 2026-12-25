@@ -22,6 +22,8 @@ import { ensureSourcingApproval } from "./approvals";
 import { OFFER_PROVENANCE_LABELS, classifyOfferProvenance, offerSourceFor } from "../procurement/provenance";
 import { env } from "../env";
 import { enqueueJob } from "./jobs";
+import { inboundOfficeAttachmentHint,isAuthoredOfficeRequest } from "./firstContactOffice";
+import { inboundImageAttachmentHint } from "./unknownSenderImageHold";
 import { JOB_TYPES } from "../constants";
 import {
   correlatePurchaseOrderReply,
@@ -924,8 +926,13 @@ export type SupplierReplyInput = {
   /** Raw rich body from Gmail/Graph. It is parsed once and never flattened for AI extraction. */
   bodyHtml?: string | null;
   receivedAt?: Date;
+  /** Message resource ID, not the Internet Message-ID header. */
+  providerNativeReplyId?: string;
+  nativeConnectionId?:string;providerAuthFailed?:boolean;loadOriginalMime?:()=>Promise<Buffer|null>;
   /** Native mailbox receipt time only; never sender date or a poll-time fallback. */
   providerReceivedAt?: Date;
+  /** Native fetch or upload validation omitted an attachment; not a complete offer. */
+  attachmentFetchIncomplete?: boolean;
   attachments?: Array<{ filename: string; buffer: Buffer }>;
   /** Mailbox role that received this message while split mailboxes are enabled. */
   mailboxRole?: string | null;
@@ -1251,6 +1258,10 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   const body = inbound.text;
   const bodyTables = inbound.tables;
 
+  const { ingestRecordedOptionReply } = await import("../unattended/sourceOptionsDispatch");
+  const optionsReply = await ingestRecordedOptionReply(input, body);
+  if (optionsReply) return optionsReply;
+
   // Grouped unattended sourcing: replies correlated to a supplier thread are
   // handled by the thread-aware extractor and immutable offer versions. Other
   // replies (including purchase-order acknowledgements) fall through to the
@@ -1260,13 +1271,19 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     const { ingestUnattendedSupplierReply } = await import("../unattended/replies");
     const routed = await ingestUnattendedSupplierReply(input);
     if (routed) {
-      if (routed.enquiryId && !routed.duplicate) {
-        await enqueueJob({
-          type: JOB_TYPES.SOURCING_ENQUIRY,
-          payload: { enquiryId: routed.enquiryId },
-          idempotencyKey: `sourcing-reply:${input.provider}:${input.externalMessageId}`,
-          maxAttempts: 3,
-        }).catch(() => undefined);
+      if (routed.enquiryId && !await (await import("../procurement/ownership")).isResponsesOwned(routed.enquiryId)) {
+        // The reply may have committed before the queue insert. Verify/create the
+        // same durable job on re-delivery; never replay extraction or dispatch.
+        try {
+          await enqueueJob({
+            type: JOB_TYPES.SOURCING_ENQUIRY,
+            payload: { enquiryId: routed.enquiryId },
+            idempotencyKey: `sourcing-reply:${input.provider}:${input.externalMessageId}`,
+            maxAttempts: 3,
+          });
+        } catch {
+          return { ...routed, enqueueFailed: true };
+        }
       }
       return routed as SupplierReplyResult;
     }
@@ -1288,9 +1305,9 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   // Grouped supplier replies were checked above. Keep actual legacy-thread
   // candidates and verified suppliers on the supplier path.
   let salesBuyerWithoutVerifiedSupplier = false;
-  if (!supplier && input.mailboxRole === "SALES") {
-    const customer = await db.contact.findFirst({where:{email:from,kind:"CUSTOMER"},select:{id:true}});
-    if (customer) {
+  if (input.mailboxRole === "SALES") {
+    const contacts = await db.contact.findMany({where:{email:{equals:from,mode:"insensitive"}},select:{kind:true},take:2});
+    if (contacts.length === 1 && contacts[0].kind === "CUSTOMER") {
       const tokens = extractCorrelationTokens((input.subject ?? "") + "\n" + body);
       const referencedIds = [
         ...headerIds(input.inReplyTo),...headerIds(input.references),
@@ -1304,8 +1321,8 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
         where: { OR:contextSignals, sentAt:{not:null} },
         select:{id:true},
       });
-      if (!linked) return {handled:false,reason:"Known buyer in Sales without a matching supplier thread."};
-      salesBuyerWithoutVerifiedSupplier = true;
+      if (!linked && tokens.length === 0 && !/ARGUS-RFQ\s*:/i.test((input.subject ?? "") + "\n" + body)) return {handled:false,reason:"Known buyer in Sales without a matching supplier thread."};
+      salesBuyerWithoutVerifiedSupplier = !supplier;
     }
   }
 
@@ -1362,11 +1379,20 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     };
   }
 
+  // The established supplier and correlated reply routes have already had
+  // their chance. Do not send an unverified image (or its OCR probe) to the
+  // generic intent model just because unknown-text AI is enabled.
+  if(!supplier && (input.attachments ?? []).some(file=>inboundImageAttachmentHint(file)||
+       (inboundOfficeAttachmentHint(file)&&isAuthoredOfficeRequest(body)))){
+    return {handled:false,reason:"An image or buyer-requested document from an unverified supplier goes to ordinary local intake."};
+  }
+
   // An unknown sender is evaluated for supplier intent before customer intake.
   // Reading a priced attachment is necessary: a supplier often writes only
   // "please find attached" and puts every price in the PDF/XLSX.
   let senderIntent: SupplierIntentDetection | null = null;
   if (!supplier) {
+    const unknownOfficePacket=(input.attachments ?? []).some(inboundOfficeAttachmentHint);
     const probeDocuments: Array<{ filename: string; text: string }> = [];
     const quick = detectSupplierIntentByRules({
       subject: input.subject,
@@ -1390,12 +1416,12 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
       body,
       fromName: input.fromName ?? null,
       documents: probeDocuments,
-      // Unknown-sender privacy stays opt-in. A clearly priced business document
-      // may be assessed because it is not personal correspondence.
-      allowAi:
+      // Unverified PDF/XLSX packets may be routed by local rules; do not
+      // send their document text to a generic supplier-role cloud model.
+      allowAi: !unknownOfficePacket && (
         env.AI_FOR_UNKNOWN_SENDERS === "true" ||
         quick.supplierPlausible ||
-        probeDocuments.some((document) => /(?:aed|usd|eur|price|quotation|unit\s*price|سعر|عرض)/i.test(document.text.slice(0, 12_000))),
+        probeDocuments.some((document) => /(?:aed|usd|eur|price|quotation|unit\s*price|سعر|عرض)/i.test(document.text.slice(0, 12_000)))),
     });
     if (!senderIntent.supplierPlausible) {
       return { handled: false, reason: senderIntent.reason };
@@ -2085,7 +2111,36 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
     },
   });
 
-  if (!supplier) {
+  // Keep routine supplier mail as evidence rather than assigning it to the
+  // owner. This only changes notification delivery: a missing/ambiguous
+  // correlation or a missing price still cannot create a usable offer.
+  const routineReview = (!supplier || correlation.status !== "MATCHED" || !offerId) &&
+    matchedQuote?.kind !== "VERBAL_CONFIRMATION" && attachmentFailures.length === 0 &&
+    !counterofferEnqueueFailed && aiOutcome.status !== "FAILED";
+  const passiveReview = routineReview &&
+    (await db.sourcingPolicy.findUnique({
+      where: { organizationId }, select: { commercialWorkflow: true },
+    }))?.commercialWorkflow === "OWNER_APPROVAL";
+  if (passiveReview) {
+    // Retained is neither approved, verified nor dismissed. A concurrent
+    // explicit review/correction is never overwritten.
+    await db.supplierEmailReply.updateMany({
+      where: { id: reply.id, organizationId, reviewStatus: "PENDING" },
+      data: { reviewStatus: "RETAINED" },
+    });
+    await writeAudit({
+      action: "supplier_reply.retained_without_owner_task",
+      entityType: "SupplierEmailReply",
+      entityId: reply.id,
+      actorLabel: "system",
+      meta: {
+        reason: !supplier ? "unknown_sender" : correlation.status !== "MATCHED" ? "unlinked_reply" : "no_offer",
+        matchingStatus: correlation.status,
+        quoteId: correlation.quoteId,
+        offerId,
+      },
+    });
+  } else if (!supplier) {
     await notifyOwner({
       type: "SUPPLIER_REPLY_UNKNOWN",
       title: "A possible supplier price needs review",

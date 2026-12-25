@@ -1,3 +1,7 @@
+import { currentIntegrityOnlyEnquiryIds } from "@/lib/enquiries/current-integrity-records";
+import { attachmentIntegrityTitle } from "@/lib/workflow/attachmentIntegrityDiagnostic";
+import { hasPassiveImageIntake } from "@/lib/workflow/passiveImageIntake";
+import { hasPassiveProductRouting } from "@/lib/workflow/passiveProductRouting";
 import Link from "next/link";
 import { Inbox, Plus, Search } from "lucide-react";
 import { db } from "@/lib/db";
@@ -93,12 +97,12 @@ export default async function EnquiriesPage({
     }
   })();
 
-  const enquiries = await db.enquiry.findMany({
+  const pageRows = await db.enquiry.findMany({
     where: {
       archivedAt: null,
       ...(status ? { status } : {}),
-      ...filterWhere,
-      ...(query
+      AND: [filterWhere,
+      (query
         ? {
             OR: [
               { customerName: { contains: query } },
@@ -111,7 +115,7 @@ export default async function EnquiriesPage({
               { salesOrders: { some: { orderNumber: { contains: query } } } },
             ],
           }
-        : {}),
+        : {})],
     },
     orderBy: { createdAt: "desc" },
     take: 60,
@@ -129,6 +133,10 @@ export default async function EnquiriesPage({
     },
   });
 
+  const attentionOnly = status === "NEEDS_REVIEW" || filter === "attention" || filter === "clarify";
+  const integrityOnly = await currentIntegrityOnlyEnquiryIds(pageRows);
+  const enquiries = attentionOnly ? pageRows.filter(e => !hasPassiveProductRouting(e) &&
+    !hasPassiveImageIntake(e,e.items.length) && !integrityOnly.has(e.id)) : pageRows;
   return (
     <div className="space-y-5">
       <header className="flex flex-wrap items-end justify-between gap-3">
@@ -136,7 +144,7 @@ export default async function EnquiriesPage({
           <p className="argus-eyebrow">Commercial inbox</p>
           <h1 className="argus-serif mt-1 text-3xl text-ink">Enquiries</h1>
           <p className="mt-1 text-sm text-soft">
-            {enquiries.length} enquir{enquiries.length === 1 ? "y" : "ies"} shown. Every request is sourced and quoted automatically within your standing permissions.
+            {enquiries.length} enquir{enquiries.length === 1 ? "y" : "ies"} shown. Product details, sourcing progress and quotations are recorded here.
           </p>
         </div>
         <ButtonLink href="/enquiries/new" variant="primary">
@@ -179,13 +187,13 @@ export default async function EnquiriesPage({
         <div className="argus-card">
           <EmptyState
             icon={<Inbox size={18} aria-hidden />}
-            title={query || status || filter ? "No enquiries match this view" : "No enquiries yet"}
+            title={attentionOnly && pageRows.length === 60 ? "No owner reviews on this page" : query || status || filter ? "No enquiries match this view" : "No enquiries yet"}
             description={
-              query || status || filter
+              attentionOnly && pageRows.length === 60 ? "Use Older enquiries to continue, or switch to All to see the original product records." : query || status || filter
                 ? "Try clearing the filter or searching for a different customer or product."
                 : "Connect a mailbox in Settings, or add a request manually. Every new request appears here with its products, value and sourcing progress."
             }
-            action={<ButtonLink href="/settings">Connect a channel</ButtonLink>}
+            action={!query && !status && !filter ? <ButtonLink href="/settings">Connect a channel</ButtonLink> : undefined}
           />
         </div>
       ) : (
@@ -209,7 +217,7 @@ export default async function EnquiriesPage({
                   const order = enquiry.salesOrders[0] ?? null;
                   const first = enquiry.items[0]?.description ?? "Awaiting product lines";
                   const summary = enquiry.items.length > 1 ? `${first} +${enquiry.items.length - 1} more` : first;
-                  const stageLabel = order ? (order.status === "DELIVERED" || order.status === "CLOSED" ? "Delivery completed" : "Orders placed") : businessStageLabel(enquiry.status, quotation);
+                  const stageLabel = order ? (order.status === "DELIVERED" || order.status === "CLOSED" ? "Delivery completed" : "Orders placed") : businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry), hasPassiveImageIntake(enquiry,enquiry.items.length), integrityOnly.has(enquiry.id));
                   return (
                     <tr key={enquiry.id} className="border-t border-line/70 transition-colors hover:bg-elevated/40">
                       <td className="px-4 py-3">
@@ -232,7 +240,7 @@ export default async function EnquiriesPage({
                       <td className="px-4 py-3">
                         <Badge
                           tone={
-                            stageLabel === "Needs attention"
+                            stageLabel === "Needs attention" || stageLabel === attachmentIntegrityTitle
                               ? "warn"
                               : ["Quotation sent", "Quotation ready", "Customer confirmed", "Orders placed", "Delivery completed"].includes(stageLabel)
                                 ? "ok"
@@ -262,14 +270,14 @@ export default async function EnquiriesPage({
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
         <p>Showing {enquiries.length} enquir{enquiries.length === 1 ? "y" : "ies"}.</p>
-        {enquiries.length === 60 ? (
+        {pageRows.length === 60 ? (
           <Link
             href={(() => {
               const next = new URLSearchParams();
               if (status) next.set("status", status);
               if (filter) next.set("filter", filter);
               if (query) next.set("q", query);
-              next.set("after", enquiries[enquiries.length - 1].id);
+              next.set("after", pageRows[pageRows.length - 1].id);
               return `/enquiries?${next.toString()}`;
             })()}
             className="rounded-control border border-line bg-surface px-2.5 py-1.5 text-xs text-ink hover:bg-elevated"

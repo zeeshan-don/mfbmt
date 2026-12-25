@@ -1,11 +1,15 @@
 import { readBodyCatalogueIdentity } from "../sourcing/bodyCatalogueIdentity";
-import { currentPublicRfqCity, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
+import { currentPublicRfqCity, readCurrentRfqRequirements, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
+import { queuedRfqRequirementsMatch, rfqRequirementLines, type RfqRequirement } from "./rfqRequirements";
+import { gasketRfqPayloadMatches, type GasketRfqSnapshot } from "./gasketRfqPresentation";
+import { currentGasketRfqSnapshots } from "./gasketRfqGuard";
+import { requisitionGasketDiscoveryHeld } from "../intake/requisitionGasketHold";
 import { createHash, randomUUID } from "node:crypto";
 import { mailboxSenderForRole } from "../email/mailboxes";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
 import { inventoryCoverage } from "../inventory/coverage";
 import { companyAmendmentBody, currentCompanyAmendmentLines, applyAcceptedCompanyAmendment } from "./company-amendment-snapshot";
-import ExcelJS from "exceljs";
+import { loadExcelJs } from "../exceljs";
 import JSZip from "jszip";
 import { db } from "../db";
 import { requireTenantId } from "../tenant";
@@ -231,6 +235,7 @@ async function discoverActiveEnquiries(policy: SourcingPolicyRecord, limit = 200
       organizationId,
       archivedAt: null,
       status: { notIn: ["CLOSED", "REJECTED", "IGNORED"] },
+      NOT: { items: { some: { sourceKey: { startsWith: "responses:" } } } },
     },
     select: { id: true },
     orderBy: { createdAt: "asc" },
@@ -306,6 +311,7 @@ async function upsertDemandsForRound(round: {
       organizationId,
       archivedAt: null,
       status: { notIn: ["CLOSED", "REJECTED", "IGNORED"] },
+      NOT: { items: { some: { sourceKey: { startsWith: "responses:" } } } },
       createdAt: { lte: round.cutoffAt },
     },
     include: {
@@ -349,7 +355,8 @@ async function upsertDemandsForRound(round: {
     for (const item of enquiry.items) {
       const discovery = discoveryByItem.get(item.id);
       const result = discovery ? parseJson<Record<string, unknown>>(discovery.resultJson, {}) : {};
-      const action = String(result.action ?? "");
+      const exactGasket=requisitionGasketDiscoveryHeld(item);
+      const action = exactGasket?"CLARIFY":String(result.action ?? "");
       const quantity = Number(item.quantity ?? 0);
       if (!(quantity > 0)) continue;
       const { key, spec } = canonicalKeyForItem(
@@ -374,9 +381,9 @@ async function upsertDemandsForRound(round: {
           commercialContext: `currency:${enquiry.currency ?? "AED"}`,
         },
       );
-      const stockQty = action === "NONE" ? quantity : Math.max(0, Math.min(quantity, Number(result.stockQty ?? item.quantityFromStock ?? 0)));
+      const stockQty = exactGasket?0:action === "NONE" ? quantity : Math.max(0, Math.min(quantity, Number(result.stockQty ?? item.quantityFromStock ?? 0)));
       const reservedQty = Math.min(quantity, reservedByItem.get(item.id) ?? 0);
-      const toSource = action === "NONE" ? 0 : Math.max(0, Number(result.toSource ?? quantity - stockQty - reservedQty));
+      const toSource = exactGasket?quantity:action === "NONE" ? 0 : Math.max(0, Number(result.toSource ?? quantity - stockQty - reservedQty));
       const isConfirmed = confirmedItems.has(item.id);
       const isReserved = (reservedByItem.get(item.id) ?? 0) > 0;
       const deadlineCandidates = [enquiry.responseDeadline, enquiry.deliveryDate].filter(Boolean) as Date[];
@@ -487,11 +494,14 @@ type BatchLineDraft = {
   description: string;
   specs: string;
   specsJson: Record<string, unknown>;
+  gasketRfq?: GasketRfqSnapshot;
   quantity: number;
   unit: string;
   tiers: number[];
   allocations: Array<{ demandId: string; enquiryId: string; enquiryItemId: string; quantity: number; unit: string }>;
 };
+
+const supplierLineSpecification = (line: BatchLineDraft) => line.gasketRfq?.specification ?? line.specs;
 
 export function buildRfqEmail(input: {
   roundKey: string;
@@ -499,20 +509,23 @@ export function buildRfqEmail(input: {
   correlationToken: string;
   lines: BatchLineDraft[];
   hasXlsx: boolean; publicDeliveryCity?: string|null;
+  buyerRequirements?: readonly RfqRequirement[];
 }): { subject: string; body: string; html: string } {
   const subject = `RFQ ${input.roundKey} — ${input.lines.length} line${input.lines.length === 1 ? "" : "s"} — [ARGUS-RFQ:${input.correlationToken}]`;
   const header = "Line | Reference | Product & specification | Qty | Unit | Quantity tiers requested";
-  const quoteBasis = input.publicDeliveryCity ? `Delivery destination: ${input.publicDeliveryCity}. Please quote the delivered unit price and state express delivery lead time and cost separately.` : "Please quote supply-only and give the collection point. Leave delivery charges open until the destination is confirmed.";
+  const requirementLines = rfqRequirementLines(input.buyerRequirements);
+  const quoteBasis = input.buyerRequirements?.includes("exw") ? null : input.publicDeliveryCity ? `Delivery destination: ${input.publicDeliveryCity}. Please quote the delivered unit price and state express delivery lead time and cost separately.` : "Please quote supply-only and give the collection point. Leave delivery charges open until the destination is confirmed.";
   const offerFields = "For each line, please state the unit price and currency, available quantity, standard lead time, MOQ, pack size, offer validity, brand, any specification deviations, available certificates and warranty. If you cannot supply a line, please mark it declined.";
   const rows = input.lines.map(
     (line) =>
-      `${line.lineNo} | ${line.lineRef} | ${line.description}${line.specs ? ` (${line.specs})` : ""} | ${line.quantity} | ${line.unit} | ${line.tiers.join(" / ")}`,
+      `${line.lineNo} | ${line.lineRef} | ${line.description}${supplierLineSpecification(line) ? ` (${supplierLineSpecification(line)})` : ""} | ${line.quantity} | ${line.unit} | ${line.tiers.join(" / ")}`,
   );
   const body = [
     `Dear ${input.supplierName},`,
     "",
     `Please quote your best unit prices for the ${input.lines.length} line(s) below (RFQ ${input.roundKey}).`,
-    quoteBasis,
+    ...(quoteBasis ? [quoteBasis] : []),
+    ...requirementLines,
     "Aggregated quantities are indicative and non-binding. Final order quantities may be lower; please state unit prices for each quantity tier requested and your minimum order quantity.",
     "",
     header,
@@ -531,9 +544,10 @@ export function buildRfqEmail(input: {
   const escape = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const html = `<p>Dear ${escape(input.supplierName)},</p>
 <p>Please quote your best unit prices for the ${input.lines.length} line(s) below (RFQ ${escape(input.roundKey)}). Aggregated quantities are indicative and non-binding. Final order quantities may be lower; please state unit prices for each quantity tier requested and your minimum order quantity.</p>
-<p>${escape(quoteBasis)}</p>
+${quoteBasis ? `<p>${escape(quoteBasis)}</p>` : ""}
+${requirementLines.map(line => `<p>${escape(line)}</p>`).join("\n")}
 <table border="1" cellpadding="6" cellspacing="0"><thead><tr><th>Line</th><th>Reference</th><th>Product &amp; specification</th><th>Qty</th><th>Unit</th><th>Quantity tiers requested</th></tr></thead><tbody>
-${input.lines.map((line) => `<tr><td>${line.lineNo}</td><td>${escape(line.lineRef)}</td><td>${escape(line.description)}${line.specs ? ` (${escape(line.specs)})` : ""}</td><td>${line.quantity}</td><td>${escape(line.unit)}</td><td>${line.tiers.join(" / ")}</td></tr>`).join("\n")}
+${input.lines.map((line) => `<tr><td>${line.lineNo}</td><td>${escape(line.lineRef)}</td><td>${escape(line.description)}${supplierLineSpecification(line) ? ` (${escape(supplierLineSpecification(line))})` : ""}</td><td>${line.quantity}</td><td>${escape(line.unit)}</td><td>${line.tiers.join(" / ")}</td></tr>`).join("\n")}
 </tbody></table>
 <p>${escape(offerFields)}</p>
 <p>${input.hasXlsx ? "A spreadsheet with editable quotation columns is attached. You may reply with the completed spreadsheet or in the email body." : "You may reply in the email body or with a spreadsheet."}</p>
@@ -547,6 +561,7 @@ export async function buildDeterministicRfqXlsx(input: {
   roundKey: string;
   lines: BatchLineDraft[];
 }): Promise<Buffer> {
+  const ExcelJS = await loadExcelJs();
   const workbook = new ExcelJS.Workbook();
   const fixedDate = new Date("2026-01-01T00:00:00.000Z");
   workbook.created = fixedDate;
@@ -586,7 +601,7 @@ export async function buildDeterministicRfqXlsx(input: {
       lineNo: line.lineNo,
       lineRef: line.lineRef,
       description: line.description,
-      specs: line.specs,
+      specs: supplierLineSpecification(line),
       quantity: line.quantity,
       unit: line.unit,
       tiers: line.tiers.join(" / "),
@@ -807,6 +822,7 @@ async function createBatchesForRound(
 ): Promise<{ batchesCreated: number; batchesDispatched: number; lines: number; messagesQueued: number; unresolved: number; excludedSuppliers: string[] }> {
   const organizationId = round.organizationId;
   const { plans, unresolved, excludedSuppliers } = await buildSupplierPlans(round, policy);
+  let termsHeld = 0;
   let batchesCreated = 0;
   let messagesQueued = 0;
   let linesTotal = 0;
@@ -830,6 +846,15 @@ async function createBatchesForRound(
     const correlationToken = rfqToken(round.roundKey, organizationId, plan.supplierId);
     const primaryEnquiryId = plan.lines[0]?.allocations[0]?.enquiryId;
     if (!primaryEnquiryId) continue;
+    const enquiryIds = [...new Set(plan.lines.flatMap(line => line.allocations.map(a => a.enquiryId)))];
+    const buyerRequirements = await readCurrentRfqRequirements(db, organizationId, enquiryIds);
+    // Don't silently apply one contributor's terms across a mixed basket.
+    if (buyerRequirements === null) { termsHeld += plan.lines.length; continue; }
+    const sourceGasketLines=plan.lines.map(line=>({lineNo:line.lineNo,enquiryItemIds:line.allocations.map(a=>a.enquiryItemId)}));
+    const gasketRfq=await currentGasketRfqSnapshots(db,{organizationId,supplierId:plan.supplierId,
+      recipient:plan.supplierEmail,lines:sourceGasketLines,now:sourcingNow()});
+    if (gasketRfq===null) { termsHeld += plan.lines.length; continue; }
+    const rfqLines=plan.lines.map(line=>({...line,gasketRfq:gasketRfq.find(snapshot=>snapshot.lineNo===line.lineNo)}));
 
     // Build all attachment bytes before touching demand or queue state. A
     // storage failure may leave an unreferenced object, never a stranded demand.
@@ -837,7 +862,7 @@ async function createBatchesForRound(
     let attachmentStorage: Array<{ filename: string; contentType: string; storagePath: string; sha256: string; sizeBytes: number }> = [];
     const useXlsx = plan.lines.length > policy.batchAttachmentThreshold;
     if (useXlsx) {
-      const xlsx = await buildDeterministicRfqXlsx({ roundKey: round.roundKey, lines: plan.lines });
+      const xlsx = await buildDeterministicRfqXlsx({ roundKey: round.roundKey, lines: rfqLines });
       const filename = `RFQ-${round.roundKey}-${plan.lines.length}-lines.xlsx`;
       const key = `organizations/${organizationId}/rfq/${batchId}/${filename}`;
       const stored = await saveBuffer(
@@ -866,12 +891,14 @@ async function createBatchesForRound(
     const destinationSource = oneEnquiry ? await db.enquiry.findFirst({where:{organizationId,id:primaryEnquiryId}, select:{deliveryLocation:true,...rfqCustomerTermSourceSelect}}) : null;
     const { subject, body, html } = buildRfqEmail({
       publicDeliveryCity: destinationSource ? currentPublicRfqCity(destinationSource) : null,
+      buyerRequirements,
       roundKey: round.roundKey,
       supplierName: plan.supplierName,
       correlationToken,
-      lines: plan.lines,
+      lines: rfqLines,
       hasXlsx: useXlsx,
     });
+    if (!gasketRfqPayloadMatches(body,html,"company",gasketRfq)) { termsHeld += plan.lines.length; continue; }
     // Confidentiality check before anything reaches the outbound ledger.
     const confidentiality = checkSupplierConfidentiality({
       subject,
@@ -907,6 +934,12 @@ async function createBatchesForRound(
       const livePolicyRow = await tx.sourcingPolicy.findFirst();
       const livePolicy = livePolicyRow ? loadPolicy(livePolicyRow) : null;
       if (!livePolicy || livePolicy.version !== policy.version || !isCompanyRoundMode(livePolicy) || !outreachPermission(livePolicy).allowed) {
+        return null;
+      }
+      if (!queuedRfqRequirementsMatch(body, html, await readCurrentRfqRequirements(tx, organizationId, enquiryIds)) ||
+          (await currentGasketRfqSnapshots(tx,{organizationId,supplierId:plan.supplierId,recipient:plan.supplierEmail,
+            lines:sourceGasketLines,now:sourcingNow(),frozen:gasketRfq}))===null) {
+        termsHeld += plan.lines.length;
         return null;
       }
       const allocations = [...new Map(plan.lines.flatMap((line) => line.allocations).map((allocation) =>
@@ -967,6 +1000,7 @@ async function createBatchesForRound(
           policyVersion: policy.version,
           simulatedClock: sourcingNow().toISOString(),
           customerSafe: true,
+          ...(gasketRfq.length?{gasketRfq,gasketRfqXlsx:attachmentStorage[0]?.sha256??null}:{}),
         },
         metadata: {
           batchId,
@@ -1007,7 +1041,7 @@ async function createBatchesForRound(
     batchesDispatched: sentCount,
     lines: linesTotal,
     messagesQueued,
-    unresolved,
+    unresolved: unresolved + termsHeld,
     excludedSuppliers,
   };
 }
@@ -1055,12 +1089,21 @@ async function queueLateAmendments(round: { id: string; organizationId: string; 
       if (previous?.status === "CANCELLED" && JSON.stringify(parseJson<Record<string, unknown>>(previous.decisionJson, {}).companyAmendmentV1) === JSON.stringify(lines)) return null;
       const operationKey = `company-amendment:${batch.id}:after:${previous?.id ?? "initial"}`;
       const primary = lines[0].allocations[0].enquiryId;
+      const supplier=await tx.sourcingBatch.findFirst({where:{organizationId,id:batch.id},select:{supplierId:true}});
+      if(!supplier) return null;
+      // The current quantity-only format has no technical payload. Keep
+      // gasket amendments held rather than send a lossy reformulation.
+      const gasketAmend=await currentGasketRfqSnapshots(tx,{organizationId,supplierId:supplier.supplierId,recipient:batch.supplierEmail,
+        lines:lines.map(line=>({lineNo:line.lineNo,enquiryItemIds:line.allocations.map(a=>a.enquiryItemId)})),now:sourcingNow()});
+      if(gasketAmend===null||gasketAmend.length) return null;
+      const buyerRequirements = await readCurrentRfqRequirements(tx, organizationId, lines.flatMap(line => line.allocations.map(a => a.enquiryId)));
+      if (buyerRequirements === null) return null;
       const result = await enqueueUnattendedMessage({
         enquiryId: primary, threadId: null, kind: "RFQ_AMENDMENT", round: 1, operationKey, recipient: batch.supplierEmail,
         subject: `Amended RFQ ${round.roundKey} - quantity update - [ARGUS-RFQ:${batch.correlationToken}]`,
-        body: companyAmendmentBody(lines), batchId: batch.id, policyVersion: policy.version,
+        body: companyAmendmentBody(lines, buyerRequirements), batchId: batch.id, policyVersion: policy.version,
         decision: { companyRound: true, amendment: true, roundKey: round.roundKey, batchId: batch.id,
-          companyAmendmentV1: lines, amendedAllocationIds: lines.flatMap(line => line.allocations.map(a => a.id)) },
+          companyAmendmentV1: lines, buyerRequirements, amendedAllocationIds: lines.flatMap(line => line.allocations.map(a => a.id)) },
         metadata: { batchId: batch.id, roundId: round.id, roundKey: round.roundKey },
       }, { client: tx, senderAddress });
       return result.created && result.message ? { primary, id: result.message.id } : null;

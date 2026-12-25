@@ -4,10 +4,17 @@ import { normalizeUnit } from "./normalize";
 export function procurementUnit(raw: string | null | undefined): string | null {
   if (!raw?.trim() || /^qty\.?$/i.test(raw.trim())) return null;
   const value = raw.trim().toLowerCase().replace(/[²³]/g, (exponent) => exponent === "²" ? "2" : "3");
+  // Keep the existing general procurement/legacy gate: an exact opaque code needs an explicit native table cell.
   const unit = /^(?:tons?|tonnes?|metric tons?)$/.test(value) ? "t" : value === "number" ? "pcs" : normalizeUnit(value);
+  if (/^(?:rol|pac)$/.test(unit)) return null;
   return /^[a-z0-9 .]+$/.test(value) && isKnownUnit(unit) ? unit : null;
 }
 
+/** Exact native table unit field only: retain packaging code with no implied factor or alias. */
+export function procurementTableUnit(raw: string | null | undefined): string | null {
+  const token=raw?.trim().toLowerCase();
+  return token && /^(?:rol|pac)$/.test(token) && isKnownUnit(token) ? token : procurementUnit(raw);
+}
 /** A quantity field must contain a number or a number followed by a separated unit. */
 export function procurementQuantity(raw: string | null | undefined): { quantity: number | null; unit: string | null } {
   const match = raw?.trim().match(/^(\d{1,3}(?:[, ]\d{3})+(?:\.\d+)?|\d+\/\d+|\d+(?:[.,]\d+)?)(?:\s+([a-z][a-z0-9²³ .]*))?$/i);

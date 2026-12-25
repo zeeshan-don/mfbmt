@@ -1,3 +1,4 @@
+import { isSignedReminderOnly } from "./reminderSignature";
 import { stockAndPriceRequest } from "../intake/singleStockRow";
 import type { ClassificationResult } from "../validation/extraction";
 
@@ -5,6 +6,19 @@ import type { ClassificationResult } from "../validation/extraction";
 export function isOrdinaryEmailHistoryDivider(line:string): boolean {
   return /^\s*(?:[-_]{2,}\s*)?(?:original message|forwarded message|begin forwarded message)\s*:?\s*(?:[-_]{2,})?\s*$/i.test(line) ||
     /^\s*[-_]{2,}\s*forwarded\s*[-_]{2,}\s*$/i.test(line);
+}
+
+/**
+ * Outlook puts a standalone underscore bar immediately before the copied
+ * envelope headers. A decorative bar on its own is not a quote boundary.
+ */
+function isUnderscoreOutlookHistoryDivider(lines: readonly string[], index: number): boolean {
+  if (!/^\s*_{5,}\s*$/.test(lines[index] ?? "")) return false;
+  const offset = lines.slice(index + 1, index + 4).findIndex(line => line.trim().length > 0);
+  if (offset < 0) return false;
+  const first = index + 1 + offset;
+  const headers = [/^\s*From:\s*\S/i, /^\s*Sent:\s*\S/i, /^\s*To:\s*\S/i, /^\s*Subject:\s*\S/i];
+  return headers.every((header, i) => header.test(lines[first + i] ?? ""));
 }
 
 /** Return the sender's current turn, not someone else's quoted speech. */
@@ -21,7 +35,7 @@ export function currentMessageScope(text: string, subject: string | null | undef
       /^\s*(?:subject|objet|to)\s*:\s*\S/im.test(below);
     const wrappedReply = /^\s*on\s+\S/i.test(line) && /\bwrote\s*:\s*$/i.test([line, ...lines.slice(index+1,index+3)].join(" ").trim()) &&
       /^\s*>/m.test(below);
-    if (isOrdinaryEmailHistoryDivider(line) || /^\s*(?:>|on .+\bwrote\s*:)\s*/i.test(line) ||
+    if (isOrdinaryEmailHistoryDivider(line) || isUnderscoreOutlookHistoryDivider(lines, index) || /^\s*(?:>|on .+\bwrote\s*:)\s*/i.test(line) ||
         outlook || wrappedReply) {
       hasHistory = true;
       break;
@@ -97,7 +111,8 @@ export function decisiveCurrentIntent(
   if (other && !asks) return make("BUSINESS_OTHER", "The current sender supplies material for reference, not a new quotation request.");
   if (!asks && !need && acceptsCounterpartOffer.test(body))
     return make("FOLLOW_UP", "The current sender accepts previously discussed pricing, not a new quotation request.");
-  if (!asks && !need && onlyRemindsAboutExistingRequest(body, scope.hasHistory))
+  if (!asks && !need && (onlyRemindsAboutExistingRequest(body, scope.hasHistory) ||
+      (!input.hasAttachments && scope.hasHistory && isSignedReminderOnly(body))))
     return make("FOLLOW_UP", "The current sender is reminding the recipient about an existing request in the conversation.");
 
   if (delivery && !asks) return make("FOLLOW_UP", "The current sender asks about delivery or fulfillment, not a new quotation.");

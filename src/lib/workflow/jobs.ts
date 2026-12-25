@@ -1,4 +1,5 @@
 import { applicationJobRetryBlock, isApplicationDeliveryHold } from "./applicationGovernor";
+import {grantReplyResume,unknownReplyMessage,correctionHeldMessage,correctionInterruptedMessage} from "../procurement/replyTurnFence";
 import { Prisma } from "@prisma/client";
 import { db } from "../db";
 import { rawDb } from "../db-base";
@@ -10,6 +11,11 @@ import { getTenantId, requireTenantId } from "../tenant";
 export type JobType = (typeof JOB_TYPES)[keyof typeof JOB_TYPES];
 
 export type JobScope = { organizationId: string; types: readonly [JobType, ...JobType[]] };
+
+// Queue timestamps are Prisma DateTimes stored as UTC in PostgreSQL timestamps
+// without a time zone. Keep SQL comparisons and writes on that same clock,
+// rather than implicitly converting CURRENT_TIMESTAMP through the session zone.
+const queueUtcNow = Prisma.sql`(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')`;
 
 function jobScopeFilter(scope?: JobScope): Prisma.Sql {
   if (!scope) return Prisma.empty;
@@ -113,12 +119,12 @@ export async function releaseExpiredJobs(scope?: JobScope): Promise<{ requeued: 
      WHERE status = 'PROCESSING'
        ${jobScopeFilter(scope)}
        AND attempts < "maxAttempts"
-       AND COALESCE("leaseExpiresAt", "lockedAt" + make_interval(secs => ${Math.round(LEASE_MS() / 1000)})) < now()
+       AND COALESCE("leaseExpiresAt", "lockedAt" + make_interval(secs => ${Math.round(LEASE_MS() / 1000)})) < ${queueUtcNow}
   `;
   const failed = await rawDb.$executeRaw`
     UPDATE "BackgroundJob"
        SET status = 'FAILED',
-           "deadLetteredAt" = now(),
+           "deadLetteredAt" = ${queueUtcNow},
            "lastError" = COALESCE("lastError", 'The worker stopped before this job finished.'),
            "lockedAt" = NULL,
            "lockedBy" = NULL,
@@ -128,7 +134,7 @@ export async function releaseExpiredJobs(scope?: JobScope): Promise<{ requeued: 
      WHERE status = 'PROCESSING'
        ${jobScopeFilter(scope)}
        AND attempts >= "maxAttempts"
-       AND COALESCE("leaseExpiresAt", "lockedAt" + make_interval(secs => ${Math.round(LEASE_MS() / 1000)})) < now()
+       AND COALESCE("leaseExpiresAt", "lockedAt" + make_interval(secs => ${Math.round(LEASE_MS() / 1000)})) < ${queueUtcNow}
   `;
   return { requeued: Number(requeued), failed: Number(failed) };
 }
@@ -163,13 +169,13 @@ export async function claimJob(workerId: string, scope?: JobScope, excludeResear
     UPDATE "BackgroundJob"
        SET status = 'PROCESSING',
            "lockedBy" = ${workerId},
-           "lockedAt" = now(),
-           "heartbeatAt" = now(),
-           "leaseExpiresAt" = now() + make_interval(secs => ${leaseSeconds}),
+           "lockedAt" = ${queueUtcNow},
+           "heartbeatAt" = ${queueUtcNow},
+           "leaseExpiresAt" = ${queueUtcNow} + make_interval(secs => ${leaseSeconds}),
            attempts = attempts + 1
      WHERE id = (
        SELECT j.id FROM "BackgroundJob" j
-        WHERE j.status = 'QUEUED' AND j."runAfter" <= now() AND j.attempts < j."maxAttempts"
+        WHERE j.status = 'QUEUED' AND j."runAfter" <= ${queueUtcNow} AND j.attempts < j."maxAttempts"
           ${scope ? Prisma.sql`AND j."organizationId" = ${scope.organizationId} AND j."type" IN (${Prisma.join(scope.types)})` : Prisma.empty}
           ${excludeResearch ? Prisma.sql`AND j.type NOT IN ('RUN_DEEP_RESEARCH', 'RUN_SOURCING')` : Prisma.empty}
           AND (
@@ -189,7 +195,7 @@ export async function claimJob(workerId: string, scope?: JobScope, excludeResear
           (
             SELECT min(head."createdAt") FROM "BackgroundJob" head
              WHERE head."organizationId" = j."organizationId"
-               AND head.status = 'QUEUED' AND head."runAfter" <= now()
+               AND head.status = 'QUEUED' AND head."runAfter" <= ${queueUtcNow}
           ) ASC,
           j."runAfter" ASC, j."createdAt" ASC
         FOR UPDATE SKIP LOCKED
@@ -218,12 +224,12 @@ export async function heartbeatJob(jobId: string, workerId: string): Promise<boo
   const leaseSeconds = Math.round(LEASE_MS() / 1000);
   const result = await rawDb.$executeRaw`
     UPDATE "BackgroundJob"
-       SET "heartbeatAt" = now(),
-           "leaseExpiresAt" = now() + make_interval(secs => ${leaseSeconds})
+       SET "heartbeatAt" = ${queueUtcNow},
+           "leaseExpiresAt" = ${queueUtcNow} + make_interval(secs => ${leaseSeconds})
      WHERE id = ${jobId}
        AND status = 'PROCESSING'
        AND "lockedBy" = ${workerId}
-       AND ("leaseExpiresAt" IS NULL OR "leaseExpiresAt" > now())
+       AND ("leaseExpiresAt" IS NULL OR "leaseExpiresAt" > ${queueUtcNow})
   `;
   return Number(result) > 0;
 }
@@ -264,13 +270,13 @@ export async function failJob(jobId: string, workerId: string, error: string, op
            "lastError" = ${error.slice(0, 900)},
            "runAfter" = CASE
              WHEN ${stopRetry} OR attempts >= "maxAttempts" THEN "runAfter"
-             ELSE now() + make_interval(secs => LEAST(900, (20 * power(2, GREATEST(attempts - 1, 0)))::int))
+             ELSE ${queueUtcNow} + make_interval(secs => LEAST(900, (20 * power(2, GREATEST(attempts - 1, 0)))::int))
            END,
            "lockedAt" = NULL,
            "lockedBy" = NULL,
            "leaseExpiresAt" = NULL,
            "heartbeatAt" = NULL,
-           "deadLetteredAt" = CASE WHEN ${stopRetry} OR attempts >= "maxAttempts" THEN now() ELSE NULL END,
+           "deadLetteredAt" = CASE WHEN ${stopRetry} OR attempts >= "maxAttempts" THEN ${queueUtcNow} ELSE NULL END,
            progress = CASE
              WHEN ${stopRetry} OR attempts >= "maxAttempts" THEN 'Failed — needs manual retry'
              ELSE 'Will retry (attempt ' || (attempts + 1)::text || ')'
@@ -278,7 +284,7 @@ export async function failJob(jobId: string, workerId: string, error: string, op
      WHERE id = ${jobId}
        AND status = 'PROCESSING'
        AND "lockedBy" = ${workerId}
-       AND ("leaseExpiresAt" IS NULL OR "leaseExpiresAt" > now())
+       AND ("leaseExpiresAt" IS NULL OR "leaseExpiresAt" > ${queueUtcNow})
      RETURNING status
   `;
   const status = rows[0]?.status;
@@ -296,7 +302,7 @@ export async function releaseJobsForWorker(workerId: string): Promise<number> {
     UPDATE "BackgroundJob"
        SET status = CASE WHEN attempts >= "maxAttempts" THEN 'FAILED' ELSE 'QUEUED' END,
            "lastError" = COALESCE("lastError", 'Worker shut down before this job finished.'),
-           "deadLetteredAt" = CASE WHEN attempts >= "maxAttempts" THEN now() ELSE NULL END,
+           "deadLetteredAt" = CASE WHEN attempts >= "maxAttempts" THEN ${queueUtcNow} ELSE NULL END,
            "lockedAt" = NULL,
            "lockedBy" = NULL,
            "leaseExpiresAt" = NULL,
@@ -318,9 +324,12 @@ export async function retryJob(jobId: string, actor: string) {
   if (job.status === JOB_STATUS.COMPLETED) throw new Error("This job already completed; there is nothing to retry.");
   if (job.status === JOB_STATUS.CANCELLED) throw new Error("This job was cancelled. Queue a new job instead.");
   if (job.status !== JOB_STATUS.FAILED) throw new Error("Only a failed job can be retried.");
+  if(job.type===JOB_TYPES.PROCUREMENT_AGENT_REPLY&&(job.lastError===correctionHeldMessage||job.lastError===correctionInterruptedMessage))throw Error(job.lastError);
+  const explicitReplyResume=job.type===JOB_TYPES.PROCUREMENT_AGENT_REPLY&&job.lastError===unknownReplyMessage;
   const retryBlock = applicationJobRetryBlock(job.lastError);
   if (retryBlock) throw new Error(retryBlock);
-  const result = await db.backgroundJob.updateMany({
+  await db.$transaction(async tx=>{
+  const result = await tx.backgroundJob.updateMany({
     where: { id: jobId, organizationId, status: JOB_STATUS.FAILED, lastError: job.lastError },
     data: {
       status: JOB_STATUS.QUEUED,
@@ -336,6 +345,8 @@ export async function retryJob(jobId: string, actor: string) {
     },
   });
   if (result.count === 0) throw new Error("The job changed while it was being retried. Reload and try again.");
+  if(explicitReplyResume) await grantReplyResume(tx,organizationId,job);
+  });
 }
 
 export async function cancelJob(jobId: string) {

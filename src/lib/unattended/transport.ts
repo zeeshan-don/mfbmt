@@ -53,6 +53,26 @@ let deliveredCount = 0;
 let recordedMessages: RecordedTransportMessage[] = [];
 let recordedSeq = 0;
 
+// The simulated receiver observes its acceptance independently of what the
+// sending worker gets back. This is fixture evidence, never a mailbox API or
+// a source of automatic reconciliation in the application.
+type RecordedProviderReceipt = Readonly<{
+  attemptSequence: number;
+  mailboxRole: MailboxRole | null;
+  from: string;
+  to: string;
+  subject: string;
+  bodyDigest: string;
+  providerMessageId: string;
+  providerThreadId: string;
+}>;
+let recordedProviderReceipts: RecordedProviderReceipt[] = [];
+
+export function getRecordingProviderReceipts(mailboxRole: MailboxRole): RecordedProviderReceipt[] {
+  if (process.env.NODE_ENV !== "test") return [];
+  return recordedProviderReceipts.filter(receipt => receipt.mailboxRole === mailboxRole).map(receipt => ({ ...receipt }));
+}
+
 export function isRecordingTransport(): boolean {
   return process.env.ARGUS_TRANSPORT === "recording" || process.env.NODE_ENV === "test";
 }
@@ -76,6 +96,7 @@ export function resetRecordingTransportCount(): void {
 
 export function resetRecordedTransportMessages(): void {
   recordedMessages = [];
+  recordedProviderReceipts = [];
   recordedSeq = 0;
 }
 
@@ -90,6 +111,7 @@ export type TransportAttachment = {
 };
 
 export type TransportInput = {
+  responsesGrant?:{id:string;org:string;enquiryId:string;operation:string};
   to: string;
   subject: string;
   text: string;
@@ -139,6 +161,67 @@ function recordMessage(input: TransportInput, outcome: ProviderOutcome): void {
   });
 }
 
+function recordTransport(sendInput:TransportInput):ProviderOutcome {
+  const mode = recordingConfig.mode;
+  if (mode === "throw") {
+    throw new Error("Simulated transport crash before recording.");
+  }
+  if (mode === "uncertain") {
+    const outcome: ProviderOutcome = { outcome: "UNKNOWN", error: "Simulated uncertain provider outcome." };
+    recordMessage(sendInput, outcome);
+    return outcome;
+  }
+  if (mode === "fail") {
+    const outcome: ProviderOutcome = { outcome: "FAILED_SAFE", error: "Simulated provider rejection." };
+    recordMessage(sendInput, outcome);
+    return outcome;
+  }
+  deliveredCount += 1;
+  const providerMessageId = `rec-${randomUUID()}`;
+  const providerThreadId = sendInput.threadId ?? `rec-thread-${randomUUID()}`;
+  if (process.env.NODE_ENV === "test") {
+    recordedProviderReceipts.push({
+      attemptSequence: recordedSeq + 1,
+      mailboxRole: sendInput.mailboxRole ?? null,
+      from: sendInput.from ?? "",
+      to: sendInput.to,
+      subject: sendInput.subject,
+      bodyDigest: createHash("sha256").update(sendInput.text, "utf8").digest("hex"),
+      providerMessageId,
+      providerThreadId,
+    });
+  }
+  if (recordingConfig.failAfter != null && deliveredCount > recordingConfig.failAfter) {
+    // Provider accepted the message, then the response was lost. This is the
+    // uncertain case, never a safe failure.
+    const outcome: ProviderOutcome = { outcome: "UNKNOWN", error: "Simulated response loss after provider acceptance." };
+    recordMessage(sendInput, outcome);
+    return outcome;
+  }
+  const outcome: ProviderOutcome = {
+    outcome: "SENT",
+    simulated: true,
+    providerMessageId,
+    providerThreadId,
+    detail: "Recorded by the local recording transport. No external delivery was attempted.",
+  };
+  recordMessage(sendInput, outcome);
+  return outcome;
+}
+
+/** Lets a rehearsal use the same recorder without passing through mailbox
+ * token refresh or any real transport. The caller separately validates current
+ * scope, database, policy, synthetic identity and durable claim. */
+export function recordWithNoProvider(input:TransportInput):ProviderOutcome {
+  if(process.env.NODE_ENV!=="test" || process.env.ARGUS_TRANSPORT!=="recording" ||
+    process.env.ARGUS_RECORD_SOURCE_OPTIONS!=="1" || !["SUPPLIER_OPTIONS_REHEARSAL","SUPPLIER_OPTIONS_NEGOTIATION_REHEARSAL"].includes(input.kind) ||
+    input.mailboxRole!=="PROCUREMENT" ||
+    ![input.from,input.to].every(value=>typeof value==="string"&&/^[a-z0-9._+-]+@[a-z0-9.-]+\.test$/i.test(value))) {
+    return {outcome:"FAILED_SAFE",error:"Recording-only supplier options are not enabled."};
+  }
+  return recordTransport(input);
+}
+
 export async function deliverThroughTransport(input: TransportInput): Promise<ProviderOutcome> {
   // Split mode blocks sends for a disconnected role before any provider or
   // recording side effect. The sender address comes from the role's own row.
@@ -163,39 +246,12 @@ export async function deliverThroughTransport(input: TransportInput): Promise<Pr
     from: fromAddress,
     mailboxRole: resolvedMailbox.mode === "SPLIT" && resolvedMailbox.ok ? resolvedMailbox.role : input.mailboxRole ?? null,
   };
-  if (isRecordingTransport()) {
-    const mode = recordingConfig.mode;
-    if (mode === "throw") {
-      throw new Error("Simulated transport crash before recording.");
-    }
-    if (mode === "uncertain") {
-      const outcome: ProviderOutcome = { outcome: "UNKNOWN", error: "Simulated uncertain provider outcome." };
-      recordMessage(sendInput, outcome);
-      return outcome;
-    }
-    if (mode === "fail") {
-      const outcome: ProviderOutcome = { outcome: "FAILED_SAFE", error: "Simulated provider rejection." };
-      recordMessage(sendInput, outcome);
-      return outcome;
-    }
-    deliveredCount += 1;
-    if (recordingConfig.failAfter != null && deliveredCount > recordingConfig.failAfter) {
-      // Provider accepted the message, then the response was lost. This is the
-      // uncertain case, never a safe failure.
-      const outcome: ProviderOutcome = { outcome: "UNKNOWN", error: "Simulated response loss after provider acceptance." };
-      recordMessage(sendInput, outcome);
-      return outcome;
-    }
-    const outcome: ProviderOutcome = {
-      outcome: "SENT",
-      simulated: true,
-      providerMessageId: `rec-${randomUUID()}`,
-      providerThreadId: input.threadId ?? `rec-thread-${randomUUID()}`,
-      detail: "Recorded by the local recording transport. No external delivery was attempted.",
-    };
-    recordMessage(sendInput, outcome);
-    return outcome;
+  if(input.responsesGrant){const g=input.responsesGrant,client=(await import("../db")).db;
+    if(isRecordingTransport()||resolvedMailbox.mode!=="SPLIT"||!resolvedMailbox.ok||resolvedMailbox.role!=="PROCUREMENT"||!input.from||g.id!==await (await import("../procurement/outreachGrant")).currentOutreachGrant(client,g.org,g.enquiryId,input.kind,input.to,input.from))return {outcome:"FAILED_SAFE",error:"The pinned outreach permission or split Procurement mailbox changed."};
+    const durable=await import("../procurement/durableOutreachGrant");
+    if(durable.isDurableOutreachGrant(g.id)&&!await durable.claimDurableOutreachSend(client,{org:g.org,enquiryId:g.enquiryId,grantId:g.id,kind:input.kind,recipient:input.to,sender:input.from,operation:g.operation}))return {outcome:"FAILED_SAFE",error:"The durable outreach quota, operation or verified recipient changed; no delivery attempted."};
   }
+  if (isRecordingTransport()) return recordTransport(sendInput);
 
   const attachments: OutgoingAttachment[] = (sendInput.attachments ?? []).map((attachment) => ({
     filename: attachment.filename,
@@ -203,6 +259,7 @@ export async function deliverThroughTransport(input: TransportInput): Promise<Pr
     contentType: attachment.contentType,
   }));
   const sent = await sendEmail({
+    ...(input.responsesGrant?{controlledSupplierOperation:input.responsesGrant.operation}:{}),
     to: sendInput.to,
     subject: sendInput.subject,
     text: sendInput.text,
@@ -216,6 +273,7 @@ export async function deliverThroughTransport(input: TransportInput): Promise<Pr
       : {}),
   });
   if (sent.ok) {
+    if(input.responsesGrant&&(sent.simulated===true||!sent.providerIds?.messageId||(input.responsesGrant.id.startsWith("durable:")&&!sent.providerIds?.threadId)))return {outcome:"UNKNOWN",error:"Controlled delivery has no confirmed native provider identifiers. Do not resend automatically."};
     return {
       outcome: "SENT",
       simulated: sent.simulated === true,

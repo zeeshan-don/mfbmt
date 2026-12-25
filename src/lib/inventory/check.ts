@@ -1,5 +1,6 @@
 import { procurementUnit } from "../catalog/procurementUnits";
 import { procurementReadiness } from "../workflow/procurementReadiness";
+import { requisitionGasketDiscoveryHeld } from "../intake/requisitionGasketHold";
 import { requireTenantId } from "../tenant";
 import { db } from "../db";
 import { parseJson, stringifyJson } from "../json";
@@ -41,7 +42,7 @@ export function searchTokens(description: string): string[] {
  *   PARTIAL        — confirmed some stock, the rest must be sourced.
  *   CLARIFY        — the specification is incomplete, so stock must not be promised.
  */
-export type InventoryStatus = "AVAILABLE" | "PARTIAL" | "NONE" | "CLARIFY" | "NOT_CONFIGURED";
+export type InventoryStatus = "AVAILABLE" | "PARTIAL" | "NONE" | "CLARIFY" | "NOT_CONFIGURED" | "UNCHECKED";
 
 export type InventoryCheckOutcome = {
   status: InventoryStatus;
@@ -80,46 +81,34 @@ async function inventoryConfigured(): Promise<{ configured: boolean; sourcingFir
 /**
  * Checks your company's stock for one enquiry item. Only an exact (or explicitly
  * approved equivalent) match with a current stock record may fulfil stock;
- * anything weaker is reported and left to the owner.
+ * anything weaker stays unverified and does not create a review here.
  */
 export async function checkInventoryForItem(itemId: string): Promise<InventoryCheckOutcome> {
   const item = await db.enquiryItem.findUnique({ where: { id: itemId } });
   if (!item) throw new Error("Enquiry item not found");
 
-  const unit = procurementUnit(item.unit);
-  if (!procurementReadiness(item).canRequest || item.quantity == null || !unit) {
-    const provisionalTokens = searchTokens(item.description);
-    const provisional = provisionalTokens.length
-      ? await db.product.findMany({
-          where: {
-            OR: provisionalTokens.flatMap((token) => [{ name: { contains: token, mode: "insensitive" } }, { sku: { contains: token, mode: "insensitive" } }]),
-          },
-          include: { stocks: true },
-          take: 10,
-        })
-      : [];
-    const withStock = provisional
-      .map((product) => ({
-        sku: product.sku,
-        name: product.name,
-        available: product.stocks.reduce(
-          (sum, stock) => sum + availableQuantity(stock.quantityOnHand, stock.quantityReserved),
-          0,
-        ),
-      }))
-      .filter((entry) => entry.available > 0)
-      .sort((a, b) => b.available - a.available)[0];
-
+  if (requisitionGasketDiscoveryHeld(item)) {
     return {
       status: "CLARIFY",
       fromStock: 0,
       toSource: item.quantity != null && Number.isFinite(item.quantity) && item.quantity > 0 ? item.quantity : null,
+      matchedProductId: null, matchStatus: null, stale: false, candidates: [],
+      note: "This gasket needs a verified technical match before stock can be counted.",
+    };
+  }
+
+  const unit = procurementUnit(item.unit);
+  if (!procurementReadiness(item).canRequest || item.quantity == null || !unit) {
+    // Do not publish a related product's quantity under the buyer's unit.
+    // That is neither evidence of stock nor evidence of a stock shortage.
+    return {
+      status: "CLARIFY",
+      fromStock: 0,
+      toSource: unit && item.quantity != null && Number.isFinite(item.quantity) && item.quantity > 0 ? item.quantity : null,
       matchedProductId: null,
       matchStatus: null,
       stale: false,
-      note: withStock
-        ? `${item.clarificationQuestion ?? "This item needs more details."} ${withStock.available} ${item.unit} of ${withStock.sku} may be in stock, but it is not counted until the specification is confirmed.`
-        : (item.clarificationQuestion ?? "This item needs more details before stock can be checked."),
+      note: "Stock is unverified for this line; no stock was counted.",
       candidates: [],
     };
   }
@@ -281,6 +270,7 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
   // Skip empty and incompatible matches before selecting a SKU. Keep the
   // best fresh match as a fallback so the no-stock explanation is preserved.
   const usable = freshMatches.find((entry) => (entry.availableInRequestedUnit ?? 0) > 0)
+    ?? freshMatches.find((entry) => entry.availableInRequestedUnit != null)
     ?? freshMatches[0];
   const staleMatch = scored.find(
     (entry) => (entry.match.status === "EXACT" || entry.match.status === "EQUIVALENT") && entry.stale,
@@ -289,13 +279,13 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
   if (!usable) {
     if (staleMatch) {
       return {
-        status: "NONE",
+        status: "UNCHECKED",
         fromStock: 0,
         toSource: item.quantity,
         matchedProductId: staleMatch.product.id,
         matchStatus: staleMatch.match.status,
         stale: true,
-        note: `${staleMatch.product.sku} matches the request, but its stock record is older than 30 days. Confirm the physical quantity before promising stock, so nothing was counted.`,
+        note: `${staleMatch.product.sku} matches the request, but no current stock record supports availability.`,
         candidates,
       };
     }
@@ -322,8 +312,15 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
   }
 
   const convertedAvailable = usable.availableInRequestedUnit;
-  const effectiveAvailable = convertedAvailable == null ? 0 : convertedAvailable;
-  const split = stockSplit(item.quantity, sourcingFirst ? 0 : effectiveAvailable);
+  if (convertedAvailable == null) {
+    return {
+      status: "UNCHECKED", fromStock: 0, toSource: item.quantity, matchedProductId: usable.product.id,
+      matchStatus: usable.match.status, stale: false,
+      note: "The matching stock uses an incompatible unit; availability is unverified.",
+      candidates,
+    };
+  }
+  const split = stockSplit(item.quantity, sourcingFirst ? 0 : convertedAvailable);
 
   if (split.toSource === item.quantity && item.quantity > 0) {
     return {
@@ -338,7 +335,7 @@ export async function checkInventoryForItem(itemId: string): Promise<InventoryCh
           ? `${usable.product.sku} matches the request and your company's stock is confirmed at zero.`
           : sourcingFirst
             ? "The company is configured to source first, so nothing was taken from stock for this item."
-            : convertedAvailable == null ? "The matching stock uses an incompatible unit." : null,
+            : null,
       candidates,
     };
   }

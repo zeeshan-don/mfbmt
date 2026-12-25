@@ -169,7 +169,7 @@ describe("independent check recovery", () => {
       await db.supplierQuote.deleteMany({ where: { enquiryItemId: itemId, requestedTermsJson: { contains: "independentPriceCheck" } } });
     });
     await seedPending();
-    const [a, b] = await Promise.all([
+    await Promise.all([
       runWithTenant({ organizationId, source: "test" }, () => resumePendingIndependentChecks({ enquiryItemId: itemId, excludeSupplierId: supplierId })),
       runWithTenant({ organizationId, source: "test" }, () => resumePendingIndependentChecks({ enquiryItemId: itemId, excludeSupplierId: supplierId })),
     ]);

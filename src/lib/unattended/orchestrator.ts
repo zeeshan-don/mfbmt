@@ -26,11 +26,12 @@ import {
   resolveAutomationActorId,
 } from "./resale";
 import { deliverThroughTransport } from "./transport";
+import { runRecordedOptionsDispatch, sourceOptionsRecordingEnabled } from "./sourceOptionsDispatch";
 import { mailboxRoleForOutboundKind, mailboxSenderForRole } from "../email/mailboxes";
 import { runCompanySourcingTick } from "./rounds";
 import { sweepCompanyRfqDispatch, type CompanyDispatchSweep } from "./companyDispatchRecovery";
 import { companyRfqAcceptedHold, companyRfqInFlightHold } from "./companyRfqLineFence";
-import { companyEnquirySettlementReadiness, processCompanyNegotiationsForEnquiry } from "./batchNegotiation";
+import { companyEnquirySettlementReadiness, processCompanyNegotiationsForEnquiry, type IndependentLineComparison } from "./batchNegotiation";
 
 // The model picks presentation only. Procurement facts and recipients never enter
 // its prompt. This latency-bounded preflight is deliberately outside the
@@ -101,6 +102,7 @@ export type UnattendedRunSummary = {
     clarifications: number;
     negotiations: number;
     reminders: number;
+    recordedOptions?: Awaited<ReturnType<typeof runRecordedOptionsDispatch>>;
   };
   allocation: {
     planId: string | null;
@@ -124,6 +126,8 @@ export type UnattendedRunSummary = {
   };
   purchaseOrders?: Array<{ id: string; poNumber: string; supplierName: string; status: string; messageStatus: string | null }>;
   acceptanceReviewsProcessed: Array<{ reviewId: string; ok: boolean; reason?: string; salesOrderId?: string }>;
+  /** Internal read-only comparisons; not allocations, customer prices or approvals. */
+  independentComparisons?: IndependentLineComparison[];
   blockedReason?: string;
 };
 
@@ -356,6 +360,9 @@ export async function runUnattendedForEnquiry(
   enquiryId: string,
   options: { autoRelease?: boolean } = {},
 ): Promise<UnattendedRunSummary> {
+  if(await (await import("../procurement/ownership")).isResponsesOwned(enquiryId)){
+    return {policyMode:true,enquiryId,clock:sourcingNow().toISOString(),discovery:{discovered:0,stockCovered:0,clarify:0,hardCap:0,qualifiedLines:0},plan:{version:null,status:null,frozen:false},messages:{initialQueuedOrSent:0,amendments:0,clarifications:0,negotiations:0,reminders:0},allocation:{planId:null,version:null,status:null,standardTotal:null,fasterTotal:null,firstComparableTotal:null,quotedReduction:null,realizedSavings:null,coverageComplete:null,released:false},acceptanceReviewsProcessed:[],blockedReason:"This enquiry is owned by the Responses procurement worker. No legacy dispatch."};
+  }
   const policyRow = await db.sourcingPolicy.findFirst();
   if (!policyRow) throw new Error("Sourcing policy is not configured.");
   const policy = loadPolicy(policyRow);
@@ -394,6 +401,8 @@ export async function runUnattendedForEnquiry(
     acceptanceReviewsProcessed: [],
   };
 
+  if (sourceOptionsRecordingEnabled()) summary.messages.recordedOptions = await runRecordedOptionsDispatch(enquiryId);
+
   // 2. Planning window, freeze and grouped RFQ dispatch.
   // Company-wide scheduled rounds replace per-enquiry RFQ dispatch. Discovery
   // and verified customer acceptance processing continue between rounds.
@@ -405,6 +414,7 @@ export async function runUnattendedForEnquiry(
         await advanceCompanyAllocationAndQuote({ enquiryId, actorId, actorLabel, policy, autoRelease: options.autoRelease, summary });
       } else {
         summary.blockedReason = readiness.reason;
+        if (readiness.independentComparisons?.length) summary.independentComparisons = readiness.independentComparisons;
       }
     } else {
       summary.blockedReason = "Sourcing automation is paused.";

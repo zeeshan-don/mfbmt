@@ -66,7 +66,7 @@ export async function notifyOwner(input: {
   title: string;
   body?: string;
   link?: string;
-}) {
+}, delivery?:{inAppOnly:boolean}) {
   try {
     const owners = await db.user.findMany({ where: { role: "OWNER", isActive: true }, select: { id: true, email: true, name: true } });
     const notificationIds: string[] = [];
@@ -81,6 +81,7 @@ export async function notifyOwner(input: {
         perOwner.push({ notificationId: created.id, owner });
       }
     }
+    if(delivery?.inAppOnly)return;
     // In-app notification is durable; email is a best-effort deep-link. A
     // mailbox failure must never fail the business action that triggered it.
     try {

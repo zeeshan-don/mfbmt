@@ -79,6 +79,8 @@ it.skipIf(!enabled)("consolidates 100 enquiries / 1,000 lines into 400 groups an
           description: "SS316 Ball Valve " + size + " PN16 Flanged", category: "Valves", material: "SS316",
           size, pressureRating: "PN16", unit: "pcs", quantity,
           reviewStatus: "CONFIRMED", inventoryStatus: "NONE", quantityFromStock: 0, quantityToSource: quantity,
+          // Historical fixture: the completed discovery follows the last item edit. Never use today’s DB time for an earlier simulated round.
+          createdAt:new Date(seededAt.getTime()-1800000),updatedAt:new Date(seededAt.getTime()-1800000),
           sourcingStatus: "NOT_STARTED",
         };
       });

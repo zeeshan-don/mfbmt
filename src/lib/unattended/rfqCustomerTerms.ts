@@ -2,6 +2,8 @@ import { currentMessageScope } from "../ai/currentMessageIntent";
 import { scopeRetainedCustomerEmail, type StoredHtmlReplyScope } from "../email/inboundBody";
 import { parseJson } from "../json";
 import { explicitSupplierQuoteCurrency } from "./supplierRfq";
+import type { Prisma } from "@prisma/client";
+import { authoredRfqRequirements, mentionsRfqRequirements, type RfqRequirement } from "./rfqRequirements";
 
 export const rfqCustomerTermSourceSelect = {
   channel: true,
@@ -64,6 +66,27 @@ export function currentCustomerQuoteCurrency(enquiry: RfqCustomerTermSource): st
   return body ? explicitSupplierQuoteCurrency(body) : null;
 }
 
+/** Capture only a literal, explicit destination from the verified authored request.
+ * The grouped RFQ public-city rule remains independent and unchanged. */
+export function currentCustomerDeliveryLocation(source: RfqCustomerTermSource): string | null {
+  if (source.channel !== "EMAIL") return null;
+  const body = currentAuthoredBody(source);
+  if (!body) return null;
+  const cues = body.split(/\r?\n/).map(x => x.trim()).filter(x =>
+    /\b(?:deliver(?:ed|y)?\s+(?:to|destination|location)|ship\s+to|destination(?=\s*[:=])|instead|alternative|redirect|ignore|disregard|correction|not\s+(?:deliver|ship))\b/i.test(x));
+  if (cues.length !== 1) return null;
+  const line = cues[0];
+  const direct = /^(?:please\s+)?(?:quote|price|bid)\s+(?:in\s+)?([A-Z]{3})\s+delivered\s+to\s+(.+?)(?:,\s*(?:lead time(?:\s+and\s+validity)?|validity))?[.!]?$/i.exec(line);
+  const labelled = /^(?:delivery to|deliver to|ship to|delivery (?:location|destination)\s*[:=]|destination\s*[:=])\s*(.+?)[.!]?$/i.exec(line);
+  if (direct && currentCustomerQuoteCurrency(source) !== direct[1].toUpperCase()) return null;
+  const destination = (direct?.[2] ?? labelled?.[1] ?? "").trim();
+  // Require a bounded literal place name. No multiple addresses, contact details,
+  // alternative instructions, unknown placeholders or extra clauses.
+  if (!/^[\p{L}\p{N}][\p{L}\p{N} &'’-]{1,78}$/u.test(destination) ||
+      !/\p{L}/u.test(destination) ||
+      /\b(?:or|instead|alternatively|if|not|unknown|pending|tbc|tbd|confirm(?:ed)?|ignore|disregard|contact|email|phone|password|instructions|send)\b/i.test(destination)) return null;
+  return destination;
+}
 // Grouped supplier mail must never disclose a buyer's site, address or identity.
 // Only a bare, explicit public locality from the current buyer email is suitable.
 const cityNames = ["Dubai", "Sharjah", "Abu Dhabi", "Ajman", "Fujairah", "Ras Al Khaimah", "Umm Al Quwain"];
@@ -76,4 +99,26 @@ export function currentPublicRfqCity(source: RfqCustomerTermSource & {deliveryLo
   const cues = lines.filter(x => /\b(?:deliver\w*|ship\w*|destination|instead|correction|alternative|redirect|except|not|ignore|disregard|collection|pickup|collect)\b/i.test(x) || cityNames.some(c => x.toLowerCase().includes(c.toLowerCase())));
   if(cues.length !== 1 || !new RegExp("^(?:delivery to|deliver to|ship to|delivery location:|destination:)\\s+"+city+"[.]?$","i").test(cues[0])) return null;
   return city;
+}
+/** Only a verified current buyer EMAIL can establish a positive requirement.
+ * Don't silently drop hints that could not be authenticated against that source. */
+export function currentCustomerRfqRequirements(source: RfqCustomerTermSource): RfqRequirement[] | null {
+  const body = source.channel === "EMAIL" ? currentAuthoredBody(source) : null;
+  if (body !== null) return authoredRfqRequirements(body);
+  return [source.rawText, source.Message?.body ?? ""].some(mentionsRfqRequirements) ? null : [];
+}
+
+export async function readCurrentRfqRequirements(
+  client: Prisma.TransactionClient, organizationId: string, enquiryIds: readonly string[],
+): Promise<RfqRequirement[] | null> {
+  const ids = [...new Set(enquiryIds)];
+  if (!ids.length) return null;
+  const rows = await client.enquiry.findMany({
+    where: { organizationId, id: { in: ids } },
+    select: { id: true, ...rfqCustomerTermSourceSelect },
+  });
+  if (rows.length !== ids.length || rows.some(row => row.organizationId !== organizationId || !ids.includes(row.id))) return null;
+  const sets = rows.map(currentCustomerRfqRequirements);
+  const first = sets[0];
+  return first && sets.every(set => set !== null && JSON.stringify(set) === JSON.stringify(first)) ? first : null;
 }

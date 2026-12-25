@@ -124,11 +124,13 @@ export async function completeJson<S extends z.ZodTypeAny>(options: ChatOptions,
   // reached budget degrades to the rules parser instead of spending more.
   const budget = await aiBudgetStatus().catch(() => null);
   if (options.signal?.aborted) return timeoutResult;
-  if (budget && !budget.allowed) {
+  if (!budget?.allowed) {
     return {
       ok: false,
       budgetBlocked: true,
-      error: `Monthly AI budget reached (${budget.spentAed?.toFixed(2) ?? "unknown"} of ${budget.budgetAed} AED). The built-in parser will be used.`,
+      error: !budget || budget.spentAed == null
+        ? "AI spending could not be verified. The built-in parser will be used."
+        : `Monthly AI budget reached (${budget.spentAed.toFixed(2)} of ${budget.budgetAed} AED). The built-in parser will be used.`,
       failureKind: "budget_blocked",
     };
   }

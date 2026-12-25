@@ -464,7 +464,7 @@ async function answerRecord(scope: DrawerScope, record: unknown) {
     };
   }
   if (scope.pageType === "approvals") {
-    const approval = record as Prisma.ApprovalGetPayload<{}>;
+    const approval = record as Prisma.ApprovalGetPayload<Record<string, never>>;
     const lines = [
       `Approval ${approval.type.replaceAll("_", " ")} is ${approval.status}.`,
       `Subject: ${approval.entityType} ${approval.entityId}.`,

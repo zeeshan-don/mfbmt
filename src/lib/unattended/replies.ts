@@ -1,3 +1,7 @@
+import { getMailboxConnection, isSplitMailboxMode } from "../email/mailboxes";
+import { unaccountedStandardCharge } from "./standardChargeEvidence";
+import { nativeOfferQuantityIssue } from "./native-offer-quantity";
+import { loadNativeProposalScope, provisionalOfferReason } from "./nativeProposalScope";
 import { SUPPLIER_CLARIFICATION_TERMS, SUPPLIER_NEGOTIATION_TERMS } from "./commercialWording";
 import { db } from "../db";
 import { writeAudit } from "../audit";
@@ -17,6 +21,7 @@ import { descriptionMatches } from "./discovery";
 import type { BatchForReply } from "./batchReplies";
 
 export type UnattendedReplyInput = {
+  loadOriginalMime?:()=>Promise<Buffer|null>;
   provider: "GMAIL" | "MICROSOFT365" | "ZOHO_MAIL";
   externalMessageId: string;
   providerThreadId?: string | null;
@@ -323,6 +328,30 @@ export async function ingestUnattendedSupplierReply(
       // Sales must continue to the customer intake paths.
       const knownSupplier = await findSupplierBySenderEmail(from);
       if (!knownSupplier) return null;
+      // A company can legitimately be both our customer and our supplier. A Sales
+      // message from its single, exact CUSTOMER contact is not a supplier reply
+      // merely because the address is in the supplier catalogue. Keep every
+      // positive / ambiguous supplier reference on the existing hold path.
+      const buyerContacts = await db.contact.findMany({
+        where: { email: { equals: from, mode: "insensitive" } },
+        select: { kind: true }, take: 2,
+      });
+      if (buyerContacts.length === 1 && buyerContacts[0].kind === "CUSTOMER" &&
+          !threadEvidence && !/ARGUS-RFQ\s*:/i.test((input.subject ?? "") + "\n" + (input.body ?? ""))) {
+        const refs = [input.inReplyTo, input.references]
+          .flatMap(value => (value ?? "").split(/[\s,<>]+/))
+          .map(value => value.trim()).filter(value => value.length > 3);
+        const [existingThread, existingSentRef] = await Promise.all([
+          input.providerThreadId ? db.supplierThread.findFirst({
+            where: { providerThreadId: input.providerThreadId }, select: { id: true },
+          }) : null,
+          refs.length ? db.sourcingMessage.findFirst({
+            where: { providerMessageId: { in: [...new Set(refs.flatMap(value => [value, "<" + value + ">"]))] }, status: "SENT", kind: { in: ["RFQ_INITIAL", "RFQ_AMENDMENT", "NEGOTIATION", "CLARIFICATION"] } },
+            select: { id: true },
+          }) : null,
+        ]);
+        if (!existingThread && !existingSentRef) return null;
+      }
       await supervise({
         subjectType: "SupplierReply",
         subjectId: input.externalMessageId,
@@ -467,6 +496,53 @@ export async function ingestUnattendedSupplierReply(
     }
   }
 
+  // Native autonomous offers use the same connected Procurement principal as
+  // company-wide sourcing. A correlation ID is not permission to apply a reply
+  // delivered to Sales, before the actual request, or older than a prior quote.
+  if (policy.commercialWorkflow === "OWNER_APPROVAL" && await isSplitMailboxMode()) {
+    const procurement = await getMailboxConnection("PROCUREMENT");
+    const envelopeAt = input.providerReceivedAt?.getTime();
+    const request = await db.sourcingMessage.findFirst({
+      where: { threadId: thread.id, enquiryId: thread.enquiryId,
+        kind: { in: ["RFQ_INITIAL", "RFQ_AMENDMENT"] }, status: "SENT", sentAt: { not: null } },
+      orderBy: [{ sentAt: "desc" }, { id: "desc" }],
+    });
+    const receipt = request?.outboundMessageId ? await db.outboundMessage.findUnique({
+      where: { id: request.outboundMessageId },
+      select: { organizationId: true, status: true, kind: true, providerMessageId: true, operationKey: true,
+        recipient: true, sentAt: true },
+    }) : null;
+    const newer = await db.sourcingOfferVersion.findFirst({
+      where: { threadId: thread.id, receivedAt: { gt: receivedAt } },
+      select: { id: true, receivedAt: true },
+    });
+    let reason: string|null=null;
+    if (!procurement || procurement.status !== "CONNECTED" || procurement.provider !== input.provider ||
+        procurement.address.trim().toLowerCase() !== input.mailboxAddress?.trim().toLowerCase() || input.mailboxRole !== "PROCUREMENT")
+      reason="The reply did not arrive in the active Procurement inbox.";
+    else if (!["CORRELATION_TOKEN", "PROVIDER_THREAD", "IN_REPLY_TO"].includes(found.method))
+      reason="The reply has no reference to the active supplier RFQ.";
+    else if (!Number.isSafeInteger(envelopeAt) || receivedAt.getTime()!==envelopeAt || receivedAt.getTime()>now.getTime() ||
+        !thread.firstSentAt || !request?.sentAt || !receipt?.sentAt || receipt.organizationId!==thread.organizationId ||
+        receipt.status!=="SENT" || receipt.kind!=="SUPPLIER_RFQ" || request.mailboxRole!=="PROCUREMENT" ||
+        !request.providerMessageId || receipt.providerMessageId!==request.providerMessageId || receipt.operationKey!==request.operationKey ||
+        receipt.recipient.trim().toLowerCase()!==thread.supplierEmail.trim().toLowerCase() ||
+        request.sentAt.getTime()!==receipt.sentAt.getTime() || receivedAt<=request.sentAt)
+      reason="Provider receipt does not prove a reply after the active sent RFQ.";
+    else if (newer) reason="A newer supplier response has already been recorded.";
+    if(reason){
+      await db.sourcingEvent.create({data:{enquiryId:thread.enquiryId,threadId:thread.id,
+        type:"reply.native_scope_ignored",payloadJson:stringifyJson({externalMessageId:input.externalMessageId,reason,
+          providerReceivedAt:Number.isSafeInteger(envelopeAt)?input.providerReceivedAt?.toISOString():null,
+          rfqSentAt:request?.sentAt?.toISOString()??null,newerOfferReceivedAt:newer?.receivedAt.toISOString()??null})}});
+      return {handled:true,status:"NEEDS_REVIEW",threadId:thread.id,enquiryId:thread.enquiryId,reason};
+    }
+  }
+
+
+  if(await (await import("../procurement/ownership")).isResponsesOwned(thread.enquiryId)){
+    return (await import("../procurement/responsesReply")).captureResponsesReply(thread,input,found.method);
+  }
   const inbound = await parseInboundBody({ plain: input.body, html: input.bodyHtml });
   const parsed = await parseSupplierReply({
     body: input.body,
@@ -621,6 +697,7 @@ export async function ingestUnattendedSupplierReply(
     ambiguousReasons.push(`${ignoredRows.length} row(s) could not be matched to an active RFQ line.`);
   }
 
+  const proposalScope=await loadNativeProposalScope(db,thread.enquiryId,policy.commercialWorkflow==="OWNER_APPROVAL");
   const latestVersions = await db.sourcingOfferVersion.findMany({
     where: { threadId: thread.id },
     orderBy: [{ enquiryItemId: "asc" }, { version: "desc" }],
@@ -666,7 +743,8 @@ export async function ingestUnattendedSupplierReply(
         data: { status: "SUPERSEDED" },
       });
     }
-    const match = row
+    const proposalOnly=proposalScope(thread.id,item.id);
+    const parsedMatch = row
       ? evaluateRowMatch(
           {
             description: item.description,
@@ -686,10 +764,13 @@ export async function ingestUnattendedSupplierReply(
         )
       : { status: "UNKNOWN", eligible: false, reason: args.reason ?? "No response for this line.", statedFields: {} };
 
+    const match=proposalOnly?{...parsedMatch,status:"UNKNOWN",eligible:false,reason:provisionalOfferReason}:parsedMatch;
+    const quantityIssue = row && responseStatus === "QUOTED" && policy.commercialWorkflow === "OWNER_APPROVAL" ? nativeOfferQuantityIssue(row,line) : null;
     const validityDate = row ? parseValidity(row.validityIssue ? null : row.validityDate ?? parsed.validityDate) : null;
     const currency = row?.currency ?? parsed.currency ?? null;
     const unitPrice = row?.unitPrice ?? null;
     const priceBasis = row?.priceBasis ?? "UNKNOWN";
+    const standardChargeIssue = unaccountedStandardCharge(priceBasis,row?.standardCharges);
     const freightPerShipment = row?.freightPerShipment ?? parsed.freightPerShipment ?? null;
     const leadTimeDays = row?.leadTimeDays ?? parsed.leadTimeDays ?? null;
     const expressLeadTimeDays = row?.expressLeadTimeDays ?? parsed.expressLeadTimeDays ?? null;
@@ -698,7 +779,9 @@ export async function ingestUnattendedSupplierReply(
     let eligible = responseStatus === "QUOTED" && match.eligible;
     let exclusionReason = responseStatus === "QUOTED" ? match.reason : args.reason ?? null;
     if (responseStatus === "QUOTED") {
-      if (unitPrice == null || unitPrice <= 0) {
+      if (quantityIssue || standardChargeIssue) {
+        eligible = false; exclusionReason = quantityIssue ?? standardChargeIssue;
+      } else if (unitPrice == null || unitPrice <= 0) {
         eligible = false;
         exclusionReason = "Unit price is missing or invalid.";
       } else if (!currency) {
@@ -763,6 +846,13 @@ export async function ingestUnattendedSupplierReply(
           externalMessageId: input.externalMessageId,
           receivedAt: receivedAt.toISOString(),
           matchReason: match.reason,
+          expressFee: row?.expressFee ?? null,
+          standardCharges: row?.standardCharges ?? [],
+          quoteWideExw: row?.quoteWideExw ?? null,
+          quoteWideSingleShipment: row?.quoteWideSingleShipment ?? null,
+          standardChargeIssue,
+          ...(proposalOnly?{commercialScope:"REFERENCE_ONLY"}:{}),
+          ...(quantityIssue?{nativeQuantityOption:true,quantityIssue}:{}),
           declaredLineCount: parsed.declaredLineCount,
           replaceAll: parsed.replaceAll,
           ambiguousReasons,
@@ -771,7 +861,7 @@ export async function ingestUnattendedSupplierReply(
       },
     });
 
-    if (responseStatus === "QUOTED" && unitPrice != null) {
+    if (responseStatus === "QUOTED" && unitPrice != null && !proposalOnly && !quantityIssue && !standardChargeIssue && priceBasis!=="EX_WORKS") {
       const canonical = canonicalKeyForItem({
         description: item.description,
         category: item.category,
@@ -825,7 +915,7 @@ export async function ingestUnattendedSupplierReply(
       await db.supplierQuoteItem.update({
         where: { id: legacyItem.id },
         data: {
-          unitPrice: responseStatus === "QUOTED" ? unitPrice : null,
+          unitPrice: responseStatus === "QUOTED" && !quantityIssue ? unitPrice : null,
           currency,
           moq: row?.moq ?? null,
           leadTimeDays,
@@ -835,7 +925,7 @@ export async function ingestUnattendedSupplierReply(
         },
       });
     }
-    if (responseStatus === "QUOTED" && unitPrice != null) {
+    if (responseStatus === "QUOTED" && unitPrice != null && !proposalOnly && !quantityIssue) {
       const supplier = await db.supplier.findUnique({ where: { id: thread.supplierId }, select: { name: true } });
       await db.supplierOffer.create({
         data: {
@@ -1106,6 +1196,7 @@ export async function queueClarificationsForEnquiry(enquiryId: string): Promise<
     const missing = activeLines.filter((line) => {
       const latest = latestByItem.get(line.enquiryItemId);
       if (!latest) return true;
+      if (parseJson<{nativeQuantityOption?:boolean}>(latest.evidenceJson,{}).nativeQuantityOption === true) return true;
       if (latest.status === "VALID" && ["QUOTED", "DECLINED", "NO_BID"].includes(latest.responseStatus)) return false;
       return latest.responseStatus === "UNRESOLVED" || latest.status !== "VALID";
     });
@@ -1211,6 +1302,7 @@ export async function startNegotiationRound(
       participatingSuppliers: [],
     };
   }
+  const proposalScope=await loadNativeProposalScope(db,enquiryId,policy.commercialWorkflow==="OWNER_APPROVAL");
   const quotedThreads: Array<{ thread: (typeof threads)[number]; quotedLineNos: number[] }> = [];
   for (const thread of threads) {
     const versions = await db.sourcingOfferVersion.findMany({
@@ -1219,6 +1311,7 @@ export async function startNegotiationRound(
     });
     const activeLineNos = new Set(thread.lines.filter((line) => line.state === "ACTIVE").map((line) => line.lineNo));
     const quotedLineNos = versions
+      .filter(v=>!proposalScope(thread.id,v.enquiryItemId))
       .map((version) => thread.lines.find((line) => line.enquiryItemId === version.enquiryItemId)?.lineNo)
       .filter((lineNo): lineNo is number => lineNo != null && activeLineNos.has(lineNo))
       .sort((a, b) => a - b);
@@ -1241,7 +1334,7 @@ export async function startNegotiationRound(
       orderBy: [{ enquiryItemId: "asc" }, { version: "desc" }],
     });
     for (const version of versions) {
-      if (version.unitPrice == null || !version.currency) continue;
+      if (proposalScope(thread.id,version.enquiryItemId) || version.unitPrice == null || !version.currency) continue;
       if (version.validityDate && version.validityDate.getTime() < now.getTime()) continue;
       if (version.priceBasis !== "DELIVERED" && version.priceBasis !== "EX_WORKS") continue;
       const list = validQuotesByItem.get(version.enquiryItemId) ?? [];

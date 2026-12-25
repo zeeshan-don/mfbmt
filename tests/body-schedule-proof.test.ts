@@ -158,3 +158,31 @@ describe("a mailer wrap within an anchored additional-details cell", () => {
     expect(verifyBodySchedule(input)).toMatchObject({kind:"hold"});
   });
 });
+
+const oneBladeOrder = [
+  "Please quote for the below requirement.",
+  ...["Line","Item","Description","Order Unit","Order Qty","Unit Cost","Line Cost","1","P244","HACKSAW BLADE 12 INCH","PCS","500","",""],
+  "Additional description - 300mm Bi-Metal Hacksaw Blades 58922 - 24 TPI | HSS Bi-Metal.",
+  "Best Regards,", "Procurement Desk",
+].join("\n\n");
+it("retains a unique adjacent additional description without adding demand or advancing commercial readiness",()=>{
+  const proof=verifyBodySchedule(oneBladeOrder);
+  if(proof.kind!=="verified")throw Error(proof.kind);
+  expect(proof.unresolvedContext).toMatch(/outside the extracted table/);
+  expect(proof.table.header.at(-1)).toBe("Additional description after table");
+  const {rows}=readDemandTable(proof.table,true);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({description:"HACKSAW BLADE 12 INCH",quantity:500,unit:"pcs"});
+  expect(rows[0].otherFields?.["Additional description after table"]?.value).toBe("Additional description - 300mm Bi-Metal Hacksaw Blades 58922 - 24 TPI | HSS Bi-Metal.");
+});
+it.each([
+  oneBladeOrder.replace("24 TPI", "24 TPI, also quote 250 pcs"),
+  oneBladeOrder.replace("300mm Bi-Metal Hacksaw Blades", "300mm Hydraulic Valve"),
+  oneBladeOrder.replace("Best Regards,", "Additional item: Hex Nut 30 EA\n\nBest Regards,"),
+  oneBladeOrder.replace("Best Regards,", "Main enquiry has two price options.\n\nBest Regards,"),
+  oneBladeOrder.replace("Procurement Desk", "Procurement Desk\n\nPlease supply another 50"),
+  oneBladeOrder.replace("500\n\n\n\n\n\n", "500\n\n11.90\n\n5950\n\n"),
+])("never reconciles a note containing extra, competing or priced demand", (body)=>{
+  const proof=verifyBodySchedule(body);
+  expect(proof.kind!=="verified" || !proof.table.header.includes("Additional description after table")).toBe(true);
+});

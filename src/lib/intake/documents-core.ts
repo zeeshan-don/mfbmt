@@ -273,7 +273,7 @@ type MupdfTasks = {
  * Page numbers survive, so an extracted line can cite "page 2" even when OCR
  * was required.
  */
-export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
+export async function extractPdf(buffer: Buffer, limits: { nativeTextOnly?: boolean; pageLimit?: number } = {}): Promise<DocumentText> {
   const detection = detectDocumentFormat(buffer, "document.pdf");
   if (detection.encrypted) {
     return {
@@ -314,7 +314,11 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
         }
       };
       const declaredPageCount = document.countPages();
-      const pageCount = Math.min(declaredPageCount, MAX_PDF_PAGES);
+      const pageCount = Math.min(declaredPageCount, limits.pageLimit ?? MAX_PDF_PAGES, MAX_PDF_PAGES);
+      if (limits.nativeTextOnly && (pageCount < 1 || declaredPageCount !== pageCount)) return {
+        text: "", pageCount: declaredPageCount, status: "NEEDS_REVIEW",
+        note: "This PDF exceeds the native table page limit.", unreadable: true,
+      };
       const pageCapNote =
         declaredPageCount > pageCount
           ? ` Only the first ${pageCount} of ${declaredPageCount} pages were read; the remaining pages are kept in the original file and need review.`
@@ -381,7 +385,7 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
           ? textPages[0]?.text.match(/\b\d{1,2}[/-]\d{1,2}[/-]\d{4}\b/)?.[0] ?? null : null,
       };
       const addTableReviewImages = async (images: string[], pages: number[]) => {
-        if (!visionModelAvailable()) return;
+        if (limits.nativeTextOnly || !visionModelAvailable()) return;
         for (const page of tableReviewPages) {
           if (images.length >= maxVisionImages()) break;
           if (pages.includes(page)) continue;
@@ -409,6 +413,12 @@ export async function extractPdf(buffer: Buffer): Promise<DocumentText> {
           ...(images.length ? { images, imagePages } : {}),
         };
       }
+
+      if (limits.nativeTextOnly) return {
+        text: "", pageCount, status: "NEEDS_REVIEW",
+        note: "This native-only PDF reader did not find a readable text layer on every page.",
+        unreadable: true, tables, metadata: pageMetadata,
+      };
 
       // Mixed digital/scanned PDFs are common. Do not OCR a whole readable
       // document, and do not silently leave a scanned page empty: escalate only
@@ -1089,7 +1099,8 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
   // the most reliable input for the vision model across every raster format.
   // The second call preserves the long-standing fallback for byte-level images.
   const frameCount = originalFrameCount(buffer, detection.format);
-  const photo = visionModelAvailable() ? await toVisionImage(buffer, detection.mime) ??
+  const visionConfigured = visionModelAvailable();
+  const photo = visionConfigured ? await toVisionImage(buffer, detection.mime) ??
     await toVisionImage(working, "image/png") : null;
   if (!ocrEnabled()) {
     return {
@@ -1100,7 +1111,8 @@ export async function extractImage(buffer: Buffer): Promise<DocumentText> {
       unreadable: true,
       images: photo ? [photo] : undefined,
       format: detection.format,
-      metadata: { width, height, frameCount },
+      metadata: { width, height, frameCount,
+        imageReaderState:!visionConfigured ? "OCR_DISABLED" : photo ? "VISION_READY" : "VISION_PAYLOAD_UNAVAILABLE" },
     };
   }
 

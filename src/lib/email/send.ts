@@ -7,6 +7,8 @@ import { outboundRecipientDecision } from "./outbound-guard";
 import { resolveSendMailbox, type MailboxRole } from "./mailboxes";
 import { isOutlookDailyQuotaRejection } from "./outlookSendError";
 import { graphRetryDelayMs } from "./graph";
+import { getTenantId } from "../tenant";
+import { trialRoute,laneMarked } from "./controlledMailTrial";
 
 export type OutgoingAttachment = { filename: string; content: Buffer; contentType: string };
 
@@ -48,6 +50,7 @@ function buildMime(input: {
   inReplyTo?: string;
   references?: string;
   mailboxCheckId?: string;
+  internetId?:string;
 }): string {
   const boundary = `mfbmt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   const headers = [
@@ -57,6 +60,7 @@ function buildMime(input: {
     "MIME-Version: 1.0",
     "X-Argus-Outbound: true",
   ];
+  if(input.internetId)headers.push("Message-ID: "+input.internetId);
   if (input.mailboxCheckId) headers.push(MAILBOX_CHECK_HEADER + ": " + input.mailboxCheckId);
   if (input.inReplyTo) headers.push(`In-Reply-To: ${encodeHeader(input.inReplyTo)}`);
   if (input.references) headers.push(`References: ${encodeHeader(input.references)}`);
@@ -131,14 +135,26 @@ export async function sendEmail(input: {
   mailboxRole?: MailboxRole | null;
   /** Split sender observed by the caller; this send must not change or drop it. */
   expectedSplitSender?: string;
+  controlledSupplierOperation?:string;
   mailboxCheckId?: string;
   expectedMailboxCheckProvider?: "gmail" | "microsoft365";
 }): Promise<SendEmailResult> {
+  let providerSendStarted = false;
+  try {
   // In split mode the role's mailbox is resolved first; a disconnected role
   // blocks the send and never falls back to the other mailbox.
   const splitMailbox = await resolveSendMailbox(input.mailboxRole);
   if (splitMailbox.mode === "SPLIT" && !splitMailbox.ok) {
     return { ok: false, error: splitMailbox.reason };
+  }
+  const trialOrg=splitMailbox.mode==="SPLIT"&&splitMailbox.ok?splitMailbox.row?.organizationId:getTenantId();
+  let dualGmailStage=false;
+  if (trialOrg?.startsWith("argus-mailtrial-")||process.env.ARGUS_CONTROLLED_MAIL_ROUTE) {
+    try { const r=trialRoute(trialOrg??""); if(r?.mode==="stage"&&!(splitMailbox.mode==="SPLIT"&&splitMailbox.ok&&splitMailbox.role===input.mailboxRole&&
+      ((splitMailbox.role==="SALES"&&splitMailbox.provider==="gmail"&&splitMailbox.address===r.sales&&input.to===r.buyer)||
+      (splitMailbox.role==="PROCUREMENT"&&splitMailbox.provider===(r.procurementProvider==="GMAIL"?"gmail":"microsoft365")&&splitMailbox.address===r.procurement&&input.to===r.supplier))&&
+      laneMarked(r,splitMailbox.role,input.subject)))return {ok:false,error:"Unmarked or unauthorized controlled trial envelope; no email sent."}; dualGmailStage=r?.mode==="stage"&&r.procurementProvider==="GMAIL"; }
+    catch {return {ok:false,error:"Controlled trial route unavailable; no email sent."};}
   }
   if (input.expectedSplitSender != null && (
     splitMailbox.mode !== "SPLIT" ||
@@ -181,7 +197,9 @@ export async function sendEmail(input: {
     return { ok: false, error: "The recipient email address is not valid." };
   }
 
-  try {
+  // Set immediately before the provider send request is issued. An exception raised
+  // before that point (token lookup, MIME build, local validation) proves the provider
+  // never received the message, so it is a safe failure rather than an uncertain send.
     if (provider === "gmail") {
       const token = splitToken ?? await getAccessToken("gmail");
       if (!token) return { ok: false, error: "Gmail needs to be reconnected in Settings." };
@@ -221,6 +239,7 @@ export async function sendEmail(input: {
       ).toString("base64url");
       const gmailBody: { raw: string; threadId?: string } = { raw };
       if (input.threadId && (!isRoleGmail || splitReplyTo)) gmailBody.threadId = input.threadId;
+      providerSendStarted = true;
       const response = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
@@ -237,6 +256,10 @@ export async function sendEmail(input: {
         };
       }
       const data = (await response.json().catch(() => ({}))) as { id?: string; threadId?: string };
+      if(dualGmailStage&&(!data||typeof data.id!=="string"||typeof data.threadId!=="string"||
+        !/^[A-Za-z0-9_+=-]{1,512}$/.test(data.id)||!/^[A-Za-z0-9_+=-]{1,512}$/.test(data.threadId))){
+        return {ok:false,uncertain:true,error:"Gmail may have accepted the controlled trial message, but its exact message and thread identifiers were not verified. Do not resend automatically."};
+      }
       return { ok: true, providerIds: { messageId: data.id, threadId: data.threadId } };
     }
 
@@ -255,7 +278,7 @@ export async function sendEmail(input: {
     const token = splitToken ?? await getAccessToken("microsoft");
     if (!token) return { ok: false, error: "Microsoft 365 needs to be reconnected in Settings." };
 
-    if (input.mailboxCheckId) {
+    if (input.mailboxCheckId||input.controlledSupplierOperation) {
       try {
         const response = await fetch("https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName", {
           headers: { Authorization: "Bearer " + token }, cache: "no-store", redirect: "error",
@@ -275,7 +298,10 @@ export async function sendEmail(input: {
     // "Maximum number of headers in one message should be less than or equal
     // to 5". MIME carries In-Reply-To/References (and any other headers)
     // inside the message body and is not subject to that cap.
+    const started=Date.now(),controlled=input.controlledSupplierOperation,mid=controlled?(await import("./ownedSentItem")).outboundInternetId(controlled,fromAddress,input.to,input.subject,input.text):null;
+    if(controlled&&(!mid||!input.expectedSplitSender||input.mailboxRole!=="PROCUREMENT"))return {ok:false,error:"Controlled Procurement operation was not pinned."};
     const mime = buildMime({
+      ...(mid?{internetId:mid}:{}),
       from: fromAddress,
       to: input.to,
       subject: input.subject,
@@ -286,6 +312,7 @@ export async function sendEmail(input: {
       references: input.references,
     });
     const base64Mime = Buffer.from(mime).toString("base64");
+    providerSendStarted = true;
     const response = await fetch("https://graph.microsoft.com/v1.0/me/sendMail", {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "text/plain" },
@@ -323,20 +350,15 @@ export async function sendEmail(input: {
           : {}),
       };
     }
+    if(mid){const ids=await (await import("./ownedSentItem")).confirmOwnedSentItem(token,mid,fromAddress,input.to,input.subject,input.text,started);return ids?{ok:true,providerIds:ids}:{ok:false,uncertain:true,error:"Outlook accepted the request but the exact Sent Item has not been observed. Do not resend automatically."};}
     return { ok: true };
-  } catch (error) {
-    return {
-      ok: false,
-      error: error instanceof Error ? error.message : "Email send failed.",
-      uncertain: true,
-    };
-  }
 
   if (provider === "zoho") {
     const token = splitToken ?? await getZohoAccessToken();
     if (!token) return { ok: false, error: "Zoho Mail needs to be reconnected in Settings." };
     const profile = await zohoMailboxProfile(token as string);
     if (!profile) return { ok: false, error: "Zoho Mail needs to be reconnected in Settings." };
+    providerSendStarted = true;
     const result = await zohoSendEmail({
       token: token as string,
       accountId: (profile as { accountId: string }).accountId,
@@ -349,6 +371,18 @@ export async function sendEmail(input: {
     });
     if (!result.ok) return { ok: false, error: (result as { error: string }).error, uncertain: (result as { uncertain?: boolean }).uncertain };
     return { ok: true, providerIds: { messageId: (result as { messageId?: string }).messageId } };
+  }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Email send failed.";
+    // A local guard that refused the request before any provider accepted it may
+    // mark its error with preProviderSendFailure = true; that is also a safe failure.
+    const preProvider = !providerSendStarted || (typeof error === "object" && error !== null && (error as { preProviderSendFailure?: unknown }).preProviderSendFailure === true);
+    if (preProvider) return { ok: false, error: message + " No email was sent." };
+    return {
+      ok: false,
+      error: message,
+      uncertain: true,
+    };
   }
 }
 

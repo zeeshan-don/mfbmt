@@ -53,3 +53,15 @@ export function indexedBodyNoteConflicts(description: string, sourceNote: string
   });
   return conflicts;
 }
+
+/** Compare only repeated explicit overall-length labels in a single authored
+ * bolt description. Never compare thread/shoulder lengths, other parts, or
+ * dimensions carried in from another line or historical request. */
+export function authoredBoltDescriptionConflict(description:string):Conflict[] {
+  if(!ownBolt.test(description) || /\b(?:assembl(?:y|ies)|ass[ey]?[my]?|sets?|kits?|nuts?|washers?|studs?|spacers?|sleeves?|pins?|shoulders?|alternat(?:e|ive)s?|options?|either|or|previous(?:ly)?|formerly|supersedes?|replaces?|reference|historical|obsolete|packaging|range|maximum|minimum|max|min|not required|do not quote)\b|[+]|\b\d+[nw]\b/i.test(description))return [];
+  const diameters=[...description.matchAll(/\bM\s*(\d+(?:\.\d+)?)(?=\s*[,;:x*×]|\s|$)/gi)].map(m=>Number(m[1]));
+  if(new Set(diameters).size!==1)return [];
+  const lengths=[...new Set([...description.matchAll(/\boverall\s+length\s*[:=]?\s*(\d+(?:\.\d+)?)\s*mm\b/gi)].map(m=>Number(m[1])).filter(v=>v>0&&Number.isFinite(v)))].sort((a,b)=>a-b);
+  if(lengths.length<2)return [];
+  return [{field:"lengthMm",reason:"The buyer's description gives different overall bolt lengths: "+lengths.map(v=>v+" mm").join(" and ")+". No length was selected."}];
+}

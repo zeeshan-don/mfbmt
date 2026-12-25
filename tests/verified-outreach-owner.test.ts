@@ -1,0 +1,46 @@
+import {randomUUID} from "node:crypto";
+import {expect,it} from "vitest";
+import {db,rawDb} from "../src/lib/db";
+import {runWithTenant} from "../src/lib/tenant";
+import {setVerifiedOutreachPolicy} from "../src/lib/procurement/durableOutreachOwner";
+import {standingOutreachPolicySchema,STANDING_OUTREACH_POLICY_KEY as key} from "../src/lib/procurement/durableOutreachGrant";
+
+function form(values:Record<string,string>){const f=new FormData();for(const [k,v] of Object.entries(values))f.set(k,v);return f;}
+it("requires current tenant OWNER, exact connected send-authorized mailbox, native bounded policy and explicit limits; revoke rotates authorization",async()=>{
+ const url=new URL(process.env.DATABASE_URL??"invalid://none");if(url.hostname!=="127.0.0.1"||!/^\/argus_vt_[0-9a-f]{12}_test_/.test(url.pathname)||process.env.ARGUS_TRANSPORT!=="recording")throw Error("Isolated fixture required");
+ const org=(await rawDb.organization.create({data:{slug:"outreach-owner-"+randomUUID(),name:"Owner policy fixture"}})).id,other=(await rawDb.organization.create({data:{slug:"other-owner-"+randomUUID(),name:"Other fixture"}})).id;
+ const tenant=<T>(id:string,fn:()=>Promise<T>)=>runWithTenant({organizationId:id,source:"test"},fn);
+ const makeUser=(id:string,role:string)=>tenant(id,()=>db.user.create({data:{organizationId:id,email:randomUUID()+"@fixture.invalid",name:"Fixture",passwordHash:"not-a-login-secret",role,isActive:true}}));
+ const owner=await makeUser(org,"OWNER"),staff=await makeUser(org,"STAFF"),foreign=await makeUser(other,"OWNER");
+ const address="proc@fixture.invalid",makeBox=(id:string,role:string,address:string)=>tenant(id,()=>db.mailboxConnection.create({data:{organizationId:id,role,provider:"GMAIL",address,status:"CONNECTED",configJson:JSON.stringify({sendingEnabled:true,accountEmail:address,grantedScopes:["https://www.googleapis.com/auth/gmail.send"]})}}));
+ const box=await makeBox(org,"PROCUREMENT",address),sales=await makeBox(org,"SALES","sales@fixture.invalid"),otherBox=await makeBox(other,"PROCUREMENT","foreign@fixture.invalid");
+ const actor={id:owner.id,role:"OWNER",organizationId:org},policy=()=>tenant(org,()=>db.appSetting.findUnique({where:{organizationId_key:{organizationId:org,key}},select:{value:true}}));
+ const enable={mode:"enable",mailboxConnectionId:box.id,maxRecipientsPerEnquiry:"3",maxSendsPerEnquiry:"6",maxSendsPerDay:"30",validDays:"30",confirm:"yes",negotiation:"yes"};
+ expect(await policy()).toBeNull();
+ expect(await setVerifiedOutreachPolicy({...actor,id:staff.id,role:"STAFF"},form(enable))).toMatchObject({ok:false,reason:"OWNER_REQUIRED"});
+ expect(await setVerifiedOutreachPolicy({...actor,id:staff.id},form(enable))).toMatchObject({ok:false,reason:"OWNER_REQUIRED"});
+ expect(await setVerifiedOutreachPolicy({...actor,id:foreign.id},form(enable))).toMatchObject({ok:false,reason:"OWNER_REQUIRED"});
+ expect(await setVerifiedOutreachPolicy(actor,form({...enable,organizationId:other}))).toMatchObject({ok:false,reason:"INVALID_TENANT"});
+ expect(await setVerifiedOutreachPolicy(actor,form({...enable,confirm:"no"}))).toMatchObject({ok:false,reason:"INVALID_INPUT"});
+ expect(await setVerifiedOutreachPolicy(actor,form({...enable,maxSendsPerDay:"1"}))).toMatchObject({ok:false,reason:"INVALID_INPUT"});
+ expect(await setVerifiedOutreachPolicy(actor,form({...enable,validDays:"31"}))).toMatchObject({ok:false,reason:"INVALID_INPUT"});
+ expect(await setVerifiedOutreachPolicy(actor,form({...enable,mailboxConnectionId:sales.id}))).toMatchObject({ok:false,reason:"PROCUREMENT_MAILBOX_REQUIRED"});
+ expect(await setVerifiedOutreachPolicy(actor,form({...enable,mailboxConnectionId:otherBox.id}))).toMatchObject({ok:false,reason:"PROCUREMENT_MAILBOX_REQUIRED"});
+ expect(await setVerifiedOutreachPolicy(actor,form(enable))).toMatchObject({ok:false,reason:"NATIVE_PROCUREMENT_POLICY_REQUIRED"});
+ const native={enabled:true,processor:"OPENAI_RESPONSES",allowNonbindingRfq:true,allowProcurementText:true,procurementMailbox:address,agentFirst:{enabled:true,maxCalls:40,maxUsd:1}};
+ await tenant(org,()=>db.appSetting.create({data:{organizationId:org,key:"procurement.agent.v1",value:JSON.stringify(native)}}));
+ await tenant(org,()=>db.mailboxConnection.update({where:{id:box.id},data:{configJson:"{}"}}));
+ expect(await setVerifiedOutreachPolicy(actor,form(enable))).toMatchObject({ok:false,reason:"PROCUREMENT_SEND_CONSENT_REQUIRED"});
+ await tenant(org,()=>db.mailboxConnection.update({where:{id:box.id},data:{configJson:JSON.stringify({sendingEnabled:true,accountEmail:address,grantedScopes:["https://www.googleapis.com/auth/gmail.send"]})}}));
+ expect(await setVerifiedOutreachPolicy(actor,form(enable))).toMatchObject({ok:true,enabled:true});
+ const first=standingOutreachPolicySchema.parse(JSON.parse((await policy())!.value));expect(first).toMatchObject({enabled:true,mailboxConnectionId:box.id,mailboxAddress:address,kinds:["RFQ_INITIAL","NEGOTIATION"],approvedBy:owner.id,maxRecipientsPerEnquiry:3,maxSendsPerEnquiry:6,maxSendsPerDay:30});
+ expect(Date.parse(first.expiresAt)-Date.parse(first.issuedAt)).toBe(30*86400000);
+ expect(await setVerifiedOutreachPolicy(actor,form({mode:"revoke"}))).toMatchObject({ok:true,enabled:false});
+ const revoked=standingOutreachPolicySchema.parse(JSON.parse((await policy())!.value));expect(revoked.enabled).toBe(false);expect(revoked.generation).not.toBe(first.generation);
+ expect(await setVerifiedOutreachPolicy(actor,form({...enable,negotiation:"no"}))).toMatchObject({ok:true,enabled:true});const later=standingOutreachPolicySchema.parse(JSON.parse((await policy())!.value));expect(later.generation).not.toBe(first.generation);expect(later.kinds).toEqual(["RFQ_INITIAL"]);
+ await tenant(org,()=>db.appSetting.update({where:{organizationId_key:{organizationId:org,key}},data:{value:"malformed"}}));
+ expect(await setVerifiedOutreachPolicy(actor,form({mode:"revoke"}))).toMatchObject({ok:true,enabled:false});expect(await policy()).toBeNull();
+ expect(await tenant(other,()=>db.appSetting.count({where:{key}}))).toBe(0);
+ expect(await tenant(org,()=>db.auditLog.count({where:{entityId:key}}))).toBe(4);
+ expect(await tenant(org,()=>db.sourcingMessage.count())).toBe(0);expect(await tenant(org,()=>db.approval.count())).toBe(0);
+});

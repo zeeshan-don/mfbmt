@@ -1,3 +1,15 @@
+import { currentFirstContactOfficeIds } from "../enquiries/current-first-contact-office";
+import { firstOfficeTitle,readFirstContactOffice } from "../workflow/firstContactOffice";
+import { currentWaImageIds } from "../enquiries/current-whatsapp-image";
+import { readWaImage,waImageTitle } from "../workflow/whatsappImageReceipt";
+import { currentUnknownImageIds } from "../enquiries/current-unknown-image";
+import { currentFirstContactProducts,localProductsTitle } from "../workflow/firstContactLocalProducts";
+import { readUnknownImageHold,unknownImageTitle } from "../workflow/unknownSenderImageHold";
+import { currentPartialCardIds } from "../enquiries/current-partial-card";
+import { currentIntegrityOnlyEnquiryIds } from "../enquiries/current-integrity-records";
+import { attachmentIntegrityDetail, attachmentIntegrityTitle } from "../workflow/attachmentIntegrityDiagnostic";
+import { hasPassiveImageIntake, passiveCardReason, passiveCardExceptionReason, passiveImageReason } from "../workflow/passiveImageIntake";
+import { hasPassiveProductRouting, passiveProductReviewReason, passiveProductReadyReason, passiveWhatsAppFirstContactReason } from "../workflow/passiveProductRouting";
 import { db } from "../db";
 import { parseJson } from "../json";
 
@@ -65,11 +77,14 @@ const STAGE_LABELS: Record<string, string> = {
   IGNORED: "Ignored",
 };
 
-export function businessStageLabel(status: string, quotation?: { status?: string | null; outcome?: string | null } | null): string {
+export function businessStageLabel(status: string, quotation?: { status?: string | null; outcome?: string | null } | null, passiveProducts = false, passiveImage = false, attachmentIntegrity = false): string {
   if (quotation?.outcome === "WON") return "Customer confirmed";
   if (quotation && ["APPROVED", "SENT"].includes(quotation.status ?? "")) {
     return quotation.status === "SENT" ? "Quotation sent" : "Quotation ready";
   }
+  if (passiveImage && status==="NEEDS_REVIEW") return passiveImageReason;
+  if (attachmentIntegrity && status === "NEEDS_REVIEW") return attachmentIntegrityTitle;
+  if (passiveProducts && ["READY","NEEDS_REVIEW"].includes(status)) return "Product details recorded";
   return STAGE_LABELS[status] ?? status.toLowerCase().replaceAll("_", " ");
 }
 
@@ -198,10 +213,10 @@ export async function activeEnquiryRows(limit = 6): Promise<ActiveEnquiryRow[]> 
       customerName: true,
       customerPhone: true,
       customerEmail: true,
-      status: true,
+      reviewReason: true, extractedJson: true, status: true, channel: true, classification: true, contactId: true,
       currency: true,
       deliveryDate: true,
-      items: { select: { description: true }, take: 8 },
+      items: { where: {retiredAt:null,reviewStatus:{not:"REJECTED"}}, select: { id: true, description: true }, take: 8 },
       _count: { select: { items: true } },
       quotations: {
         orderBy: { version: "desc" },
@@ -211,20 +226,26 @@ export async function activeEnquiryRows(limit = 6): Promise<ActiveEnquiryRow[]> 
     },
   });
 
+  const [integrityOnly,partialCards,unknownImage,office,waImages] = await Promise.all([currentIntegrityOnlyEnquiryIds(enquiries),currentPartialCardIds(enquiries),currentUnknownImageIds(enquiries),currentFirstContactOfficeIds(enquiries),currentWaImageIds(enquiries)]);
   return enquiries.map((enquiry) => {
     const quotation = enquiry.quotations[0] ?? null;
-    const first = enquiry.items[0]?.description ?? "Awaiting product lines";
-    const summary = enquiry._count.items > 1 ? `${first} +${enquiry._count.items - 1} more` : first;
+    const local=unknownImage.has(enquiry.id)?currentFirstContactProducts(enquiry.extractedJson,readUnknownImageHold(enquiry)):null;
+    const officeProof=office.has(enquiry.id)?readFirstContactOffice(enquiry):null;
+    const waProof=waImages.has(enquiry.id)?readWaImage(enquiry):null;
+    const itemCount=officeProof?.rows.length??waProof?.products.rows.length??local?.rows.length??enquiry._count.items;
+    const first = officeProof?.rows[0]?.description ?? waProof?.products.rows[0]?.description ?? local?.rows[0]?.description ?? enquiry.items[0]?.description ?? "Awaiting product lines";
+    const summary = itemCount > 1 ? `${first} +${itemCount - 1} more` : first;
     return {
       id: enquiry.id,
       publicRef: enquiry.publicRef,
       customer: enquiry.customerName || enquiry.customerPhone || enquiry.customerEmail || "Unnamed customer",
       productSummary: summary,
-      itemCount: enquiry._count.items,
+      itemCount,
       value: quotation?.total ?? null,
       currency: quotation?.currency ?? enquiry.currency ?? "AED",
       stage: enquiry.status,
-      stageLabel: businessStageLabel(enquiry.status, quotation),
+      stageLabel: officeProof?firstOfficeTitle:waProof?waImageTitle:local ? localProductsTitle : unknownImage.has(enquiry.id) ? unknownImageTitle : partialCards.has(enquiry.id) ? (enquiry.reviewReason===passiveCardExceptionReason?passiveCardExceptionReason:passiveCardReason) : businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry),
+        hasPassiveImageIntake(enquiry, enquiry.items.length), integrityOnly.has(enquiry.id)),
       dueLabel: enquiry.deliveryDate
         ? enquiry.deliveryDate.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })
         : "—",
@@ -267,12 +288,46 @@ export async function recentActivityRows(limit = 5): Promise<ActivityRow[]> {
   });
 }
 
-export async function attentionRows(_overview: BusinessOverview): Promise<AttentionRow[]> {
-  const [needsReview, clarifications, lateDeliveries, blockedFindings] = await Promise.all([
+export async function actionableProductCounts() {
+  const [reviewCount, clarificationCount] = await Promise.all([
     db.enquiry.count({ where: { archivedAt: null, status: "NEEDS_REVIEW" } }),
     db.enquiryItem.count({
       where: { retiredAt: null, reviewStatus: "NEEDS_CLARIFICATION", enquiry: { archivedAt: null } },
     }),
+  ]);
+  let needsReview = reviewCount, clarifications = clarificationCount;
+  // Read matching marker candidates in bounded pages. Fail open to human-visible
+  // attention for malformed/older records; never suppress an operational finding.
+  if (reviewCount || clarificationCount) {
+    let cursor: string | undefined;
+    for (;;) {
+      const candidates: (Parameters<typeof currentIntegrityOnlyEnquiryIds>[0][number] & {_count:{items:number}})[] =
+        await db.enquiry.findMany({ where: { archivedAt: null,
+          OR: [{status:"NEEDS_REVIEW",reviewReason:{in:[passiveProductReviewReason,passiveWhatsAppFirstContactReason,passiveImageReason,passiveCardReason,passiveCardExceptionReason,attachmentIntegrityDetail,unknownImageTitle,firstOfficeTitle,waImageTitle]}},
+            {status:"READY",reviewReason:passiveProductReadyReason,
+              items:{some:{retiredAt:null, reviewStatus:"NEEDS_CLARIFICATION"}}}] },
+          orderBy:{id:"asc"}, take:64, ...(cursor?{cursor:{id:cursor},skip:1}:{}),
+          select: {id:true,status:true,reviewReason:true,extractedJson:true,channel:true,classification:true,contactId:true,items:{where:{retiredAt:null,reviewStatus:{not:"REJECTED"}},select:{id:true},take:1},
+            _count:{select:{items:{where:{retiredAt:null,reviewStatus:"NEEDS_CLARIFICATION"}}}}} });
+      const [integrityOnly,partialCards,unknownImage,office,waImages] = await Promise.all([currentIntegrityOnlyEnquiryIds(candidates),currentPartialCardIds(candidates),currentUnknownImageIds(candidates),currentFirstContactOfficeIds(candidates),currentWaImageIds(candidates)]);
+      for (const candidate of candidates) {
+        if (!hasPassiveProductRouting(candidate) &&
+            !(Array.isArray(candidate.items) && hasPassiveImageIntake(candidate, candidate.items.length)) &&
+            !integrityOnly.has(candidate.id) && !partialCards.has(candidate.id) && !unknownImage.has(candidate.id) && !office.has(candidate.id) && !waImages.has(candidate.id)) continue;
+        if (candidate.status === "NEEDS_REVIEW") needsReview--;
+        const count = candidate._count?.items;
+        if (Number.isSafeInteger(count) && count >= 0) clarifications -= count;
+      }
+      if (candidates.length < 64) break;
+      cursor = candidates[candidates.length - 1].id;
+    }
+  }
+  return {needsReview: Math.max(0,needsReview), clarifications: Math.max(0,clarifications)};
+}
+
+export async function attentionRows(_overview: BusinessOverview): Promise<AttentionRow[]> {
+  const [{needsReview,clarifications},lateDeliveries,blockedFindings] = await Promise.all([
+    actionableProductCounts(),
     db.purchaseOrder.count({
       where: { expectedDeliveryDate: { lt: new Date() }, status: { notIn: ["RECEIVED", "COMPLETED", "CANCELLED"] } },
     }),

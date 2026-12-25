@@ -1,7 +1,5 @@
 process.env.DEMO_MODE = process.env.DEMO_MODE ?? "true";
 import { test, expect, type Page } from "@playwright/test";
-import fs from "node:fs";
-import path from "node:path";
 import { applyE2eDatabaseTarget } from "./e2e-database";
 
 const OWNER = { email: "owner@mfbmt.local", password: "ChangeMe123!" };
@@ -83,7 +81,7 @@ test.beforeAll(async () => {
     });
 
     // buyer offer + review
-    const buyer = await db.buyerOffer.create({
+    await db.buyerOffer.create({
       data: {
         organizationId: "org_mfbmt",
         enquiryId: enquiry.id,

@@ -6,7 +6,7 @@ import { createSalesOrderAction } from "@/app/actions/orders";
 import { Badge, Button, Card, CardHeader, DataTable, EmptyState, Notice, PageHeader, Td, Th, inputClass, statusTone } from "@/components/ui";
 import { ownerOperationsBoard, salesOrderList } from "@/lib/orders/dashboard";
 import { quotationsAwaitingAcceptance } from "@/lib/orders/salesOrder";
-import { pendingAcceptanceReviews, reviewComparison } from "@/lib/orders/customerAcceptance";
+import { awaitingCompleteBuyerAcceptance, pendingAcceptanceReviews, reviewComparison } from "@/lib/orders/customerAcceptance";
 import { SALES_ORDER_STATUS_LABELS } from "@/lib/orders/state";
 import { toMoneyString } from "@/lib/orders/money";
 
@@ -96,6 +96,7 @@ export default async function OrdersPage({
           <ul className="divide-y divide-line">
             {acceptances.map((review) => {
               const comparison = reviewComparison(review);
+              const waitingForScope = review.status===awaitingCompleteBuyerAcceptance;
               return (
                 <li key={review.id}>
                   <Link
@@ -112,14 +113,16 @@ export default async function OrdersPage({
                       </span>
                     </span>
                     <span className="flex shrink-0 items-center gap-2">
-                      {comparison.blocking.length > 0 ? (
+                      {waitingForScope ? (
+                        <Badge tone="neutral">Waiting for complete buyer acceptance</Badge>
+                      ) : comparison.blocking.length > 0 ? (
                         <Badge tone="danger">{comparison.blocking.length} changed term(s)</Badge>
                       ) : comparison.isPurchaseOrder ? (
                         <Badge tone="ok">Matches quotation</Badge>
                       ) : (
                         <Badge tone="warn">Needs reading</Badge>
                       )}
-                      <span className="text-[11px] text-accent">Review →</span>
+                      <span className="text-[11px] text-accent">{waitingForScope?"View source →":"Review →"}</span>
                     </span>
                   </Link>
                 </li>

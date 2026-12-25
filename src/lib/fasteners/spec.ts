@@ -603,6 +603,8 @@ function normalizeHamzaSizeText(text: string): string {
     /(\s*)([\d./-]+)\s*[xX×]\s*([\d./-]+)(?:\s*[xX×]\s*([\d./-]+))?/g,
     (m, pre, a, b, c, offset, string) => {
       const before = string.slice(0, offset).trimEnd();
+      // Do not promote the back half of a decimal or fraction to a second metric occurrence.
+      if (/\d[.,/]$/.test(before)) return m;
       if (/[xX×Mm]$/.test(before)) return m;
       if (/\bM\d/i.test(m) || /mm|in\b/i.test(m)) return m;
       if (!/^[\d./-]+$/.test(a) || !/^[\d./-]+$/.test(b)) return m;
@@ -621,6 +623,13 @@ function normalizeHamzaSizeText(text: string): string {
       return `${pre}M${a} x ${b} mm`;
     },
   );
+}
+
+function currentFastenerDimensionText(value: string) {
+  return normalizeHamzaSizeText(value).split(
+    /\b(?:previous|prior\s+quote|original\s+quote|reference|sample\s+only|replacement\s+for|for\s+(?:the\s+)?(?:nut|washer)|(?:nut|washer)(?:'s)?\s+(?:pitch|thread|dimensions?))\b|\bref\.(?=\s|$)/iu,
+    1,
+  )[0].trim();
 }
 
 /** A same-row number followed by "MTR LONG" is a length, not the pitch or ordered
@@ -712,33 +721,68 @@ export function parseFastenerSpec(input: {
     threadSeries = "METRIC_COARSE";
   }
 
-  // Pitch: "M10 x 1.5 x 30", "M10-1.5", "1.5 mm pitch", "pitch 1.5",
-  // "1.25mm pitch" or "1.25 mm pitch".
+  // Use the first metric occurrence from the product wording, or from the
+  // dedicated size field if the product wording has none. Never borrow a
+  // later tuple, even when its nominal diameter is identical.
+  const metricMarker = /\bM\s*(\d+(?:\.\d+)?)(?=$|[\s×x.,;:()/\-])/iu;
+  let dimensionDescription = currentFastenerDimensionText(descriptionForParsing);
+  const primaryMetric = metricMarker.exec(dimensionDescription);
+  const dimensionSize = primaryMetric ? "" : currentFastenerDimensionText(input.size ?? "");
+  const firstMetric = primaryMetric ?? metricMarker.exec(dimensionSize);
+  const dimensionAnchor = primaryMetric ? dimensionDescription : dimensionSize;
+  const nextMetric = firstMetric
+    ? metricMarker.exec(dimensionAnchor.slice(firstMetric.index + firstMetric[0].length))
+    : null;
+  const stop = firstMetric && nextMetric ? firstMetric.index + firstMetric[0].length + nextMetric.index : undefined;
+  const currentDimensions = dimensionAnchor.slice(0, stop);
+  if (primaryMetric) dimensionDescription = currentDimensions;
+  const metricCallout = firstMetric && diameter === "M" + Number(firstMetric[1])
+    ? currentDimensions.slice(firstMetric.index) : "";
+  const dimensionExtra = currentFastenerDimensionText(input.extraText ?? "");
+  const dimensionText = [
+    dimensionDescription, primaryMetric ? "" : currentDimensions,
+    metricMarker.test(dimensionExtra) ? "" : dimensionExtra,
+  ].filter(Boolean).join(" ");
+
+  // Complete metric tuples are source evidence. A kit suffix such as
+  // "-1N+2W" is not the third dimension of a diameter/pitch/length tuple.
+  const tripleMatch = metricCallout.match(
+    /^M\s*(\d+(?:\.\d+)?)\s*[x×-]\s*(\d+(?:\.\d+)?)\s*([x×-])\s*(\d+(?:\.\d+)?)(?![\d/]|[.,]\d)(?:\s*mm\b|(?![\p{L}\p{N}_]|\s*(?:N(?:UTS?)?|W(?:ASHERS?)?)\b))/iu,
+  );
+  const tripleDiameter = Number(tripleMatch?.[1]);
+  const triplePitch = Number(tripleMatch?.[2]);
+  const tripleLength = Number(tripleMatch?.[4]);
+  const metricTriple = tripleMatch && triplePitch > 0 && triplePitch < tripleDiameter &&
+    tripleLength > 0 && (tripleMatch[3] !== "-" || tripleLength > triplePitch)
+    ? { pitch: triplePitch, length: tripleLength } : null;
+
+  // A two-dimension callout followed by an N/W kit count gives the
+  // fastener's length, even when that length is within the pitch range.
+  const kitMatch = lengthApplies(type) ? metricCallout.match(
+    /^M\s*\d+(?:\.\d+)?\s*[x×]\s*(\d+(?:\.\d+)?)(?![\d/]|[.,]\d)(?:\s*mm)?\s*[-x×]\s*\d+\s*(?:N(?:UTS?)?|W(?:ASHERS?)?)\b(?=\s*(?:[+.,;()/-]|$))/iu,
+  ) : null;
+  const kitLength = kitMatch ? Number(kitMatch[1]) : null;
+  const incompleteMetricCallout = !tripleMatch && kitLength == null &&
+    /^M\s*\d+(?:\.\d+)?\s*[x×-]\s*\d+(?:\.\d+)?(?!\d|\.\d)(?:[,/](?=\d)|(?:\s*mm)?\s*[x×-]\s*\d)/iu.test(metricCallout);
+
+  // A separately labelled same-row pitch takes precedence over shorthand.
   let pitchMm: number | null = null;
-  const explicitPitch = text.match(/\bpitch\s*(?:of\s*)?(\d+(?:\.\d+)?)\s*mm?\b/i);
+  const explicitPitch = dimensionText.match(/\bpitch\s*(?:of\s*)?[:=]?\s*(\d+(?:\.\d+)?)\s*mm\b/i);
   if (explicitPitch) pitchMm = Number(explicitPitch[1]);
   if (pitchMm == null) {
-    const pitchBeforeWord = text.match(/(\d+(?:\.\d+)?)\s*mm\s*pitch\b/i);
+    const pitchBeforeWord = dimensionText.match(/(\d+(?:\.\d+)?)\s*mm\s*pitch\b/i);
     if (pitchBeforeWord) pitchMm = Number(pitchBeforeWord[1]);
   }
   if (pitchMm == null) {
-    const pitchBeforeLoose = text.match(/(\d+(?:\.\d+)?)\s*pitch\b/i);
+    const pitchBeforeLoose = dimensionText.match(/(\d+(?:\.\d+)?)\s*pitch\b/i);
     if (pitchBeforeLoose) pitchMm = Number(pitchBeforeLoose[1]);
   }
-  if (pitchMm == null) {
-    const twoNumber = text.match(/\bM\s*\d+(?:\.\d+)?\s*[x×X-]\s*(\d+(?:\.\d+)?)\s*[x×X-]\s*(\d+(?:\.\d+)?)/);
-    if (twoNumber) pitchMm = Number(twoNumber[1]);
-  }
-  if (pitchMm == null) {
-    // M12 x 1.75 states a pitch; M10 x 30 states a length. A metric pitch is
-    // never above 4 mm in normal fastener sizes, so the value disambiguates.
-    const metricX = text.match(/\bM\s*\d+(?:\.\d+)?\s*[x×]\s*(\d+(?:\.\d+)?)\b/);
-    if (metricX && Number(metricX[1]) <= 4) pitchMm = Number(metricX[1]);
-  }
-  if (pitchMm == null) {
-    const dashPitch = text.match(/\bM\s*(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)\b/);
-    // M10-30 is a length shorthand; only treat it as pitch when the value is a plausible pitch.
-    if (dashPitch && Number(dashPitch[2]) <= 4) pitchMm = Number(dashPitch[2]);
+  if (pitchMm == null && metricTriple) pitchMm = metricTriple.pitch;
+  if (pitchMm == null && kitLength == null && !incompleteMetricCallout) {
+    // Preserve the existing convention for two-part shorthand only.
+    const metricPair = metricCallout.match(/^M\s*\d+(?:\.\d+)?\s*[x×-]\s*(\d+(?:\.\d+)?)(?![\d/]|[.,]\d)\b/u);
+    const candidate = Number(metricPair?.[1]);
+    if (candidate > 0 && candidate <= 4) pitchMm = candidate;
   }
 
   // Length: "x 30", "30 mm", "1 1/2 in", "1 m". Never use the diameter or pitch token.
@@ -747,17 +791,19 @@ export function parseFastenerSpec(input: {
   // `m(?!m)` avoids matching the "mm" in a millimetre callout.
   // "m"/"meter" means metres, but "MS" is mild steel and must never be
   // read as a length in metres.
-  const metreLength = text.match(/\b(\d+(?:\.\d+)?)\s*(?:meters?|metres?|m)\b/i);
+  const metreLength = dimensionText.match(/\b(\d+(?:\.\d+)?)\s*(?:meters?|metres?|m)\b/i);
   if (metreLength) lengthMm = Math.round(Number(metreLength[1]) * 1000 * 100) / 100;
-  const xLength = text.match(/\bM\s*\d+(?:\.\d+)?(?:\s*[x×X-]\s*\d+(?:\.\d+)?)?\s*[x×X]\s*(\d+(?:\.\d+)?)\s*(mm)?\b/i);
-  if (lengthMm == null && xLength) lengthMm = Number(xLength[1]);
-  // "M8 x 1.25" states a pitch, not a length. Only treat a single x-value as
-  // length when it is not the pitch ("M10 x 30" is a length).
-  const hasThirdDimension = /\bM\s*\d+(?:\.\d+)?\s*[x×X-]\s*\d+(?:\.\d+)?\s*[x×X-]\s*\d+(?:\.\d+)?/.test(text);
+  const xLength = metricCallout.match(
+    /^M\s*\d+(?:\.\d+)?\s*[x×]\s*(\d+(?:\.\d+)?)(?![\d/]|[.,]\d)(?:\s*mm\b|(?![\p{L}\p{N}_]))/iu,
+  );
+  if (lengthMm == null && metricTriple) lengthMm = metricTriple.length;
+  if (lengthMm == null && kitLength != null) lengthMm = kitLength;
+  if (lengthMm == null && !incompleteMetricCallout && xLength) lengthMm = Number(xLength[1]);
+  const hasThirdDimension = metricTriple != null;
   if (
     lengthMm != null &&
     pitchMm != null &&
-    Math.abs(lengthMm - pitchMm) < 0.001 &&
+    Math.abs(lengthMm - pitchMm) < 0.001 && kitLength == null &&
     !hasThirdDimension
   ) {
     lengthMm = null;
@@ -767,7 +813,7 @@ export function parseFastenerSpec(input: {
   // length when it is a plausible length (>= 5 mm); anything smaller is a
   // pitch and must not be repurposed as length.
   if (lengthMm == null) {
-    const spaceLength = text.match(/\bM\s*(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s*mm\b/i);
+    const spaceLength = metricCallout.match(/^M\s*(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s*mm\b/i);
     if (spaceLength && Number(spaceLength[2]) >= 5) {
       lengthMm = Number(spaceLength[2]);
       // Disambiguate against a pitch stated between diameter and length.
@@ -782,11 +828,11 @@ export function parseFastenerSpec(input: {
     }
   }
   if (lengthMm == null) {
-    const mmLength = text.match(/\b(?:length|len|l)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*mm\b/i);
+    const mmLength = dimensionText.match(/\b(?:length|len|l)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*mm\b/i);
     if (mmLength) lengthMm = Number(mmLength[1]);
   }
   if (lengthMm == null && system === "IMPERIAL") {
-    const inchLength = text.match(/\bx\s*(\d+(?:\s+\d+\/\d+|\/\d+)?)\s*(?:in\b|inch(?:es)?\b|")/i);
+    const inchLength = dimensionText.match(/\bx\s*(\d+(?:\s+\d+\/\d+|\/\d+)?)\s*(?:in\b|inch(?:es)?\b|")/i);
     if (inchLength) {
       const value = inchLength[1].trim();
       const whole = value.match(/^(\d+)\s+(\d+\/\d+)$/);
@@ -802,8 +848,8 @@ export function parseFastenerSpec(input: {
     }
   }
   if (lengthMm == null) {
-    const plainX = text.match(/\bx\s*(\d+(?:\.\d+)?)\s*mm\b/i);
-    if (plainX) lengthMm = Number(plainX[1]);
+    const plainX = dimensionText.match(/\bx\s*(\d+(?:\.\d+)?)\s*mm\b/i);
+    if (!incompleteMetricCallout && !firstMetric && plainX) lengthMm = Number(plainX[1]);
   }
   // A length written without any "x": "Hex Bolt 30 mm", "Socket Screw 40 mm".
   // The diameter and pitch readings are excluded, so no dimension is counted
@@ -814,20 +860,20 @@ export function parseFastenerSpec(input: {
   const bareBoltFamily = type === "HEX_BOLT" && !/\bhex(?:agon(?:al)?)?[\s-]+(?:head[\s-]+)?bolts?\b|\bbolts?[\s,;-]+hex(?:agon(?:al)?)?\b/i.test(description);
   const ambiguousMm = !diameter && (bareBoltFamily || /^\s*\d+(?:\.\d+)?\s*mm\b/i.test(description)) &&
     !/\b\d+(?:\.\d+)?\s*mm\s*(?:long|length)\b/i.test(description);
-  if (lengthMm == null && lengthApplies(type) && !ambiguousMm) {
+  if (lengthMm == null && lengthApplies(type) && !ambiguousMm && !incompleteMetricCallout) {
     const diameterNumber = diameter?.match(/(\d+(?:\.\d+)?)/)?.[1];
-    const tokens = [...text.matchAll(/\b(\d{1,4}(?:\.\d+)?)\s*mm\b/gi)]
+    const tokens = [...dimensionText.matchAll(/\b(\d{1,4}(?:\.\d+)?)\s*mm\b/gi)]
       .map((token) => ({ value: Number(token[1]), raw: token[0].trim() }))
       .filter((entry) => Number.isFinite(entry.value) && entry.value >= 5 && entry.value <= 6000)
       .filter((entry) => diameterNumber == null || entry.value !== Number(diameterNumber))
       .filter((entry) => pitchMm == null || Math.abs(entry.value - pitchMm) > 0.001)
-      .filter((entry) => !/\b(?:din|iso|astm|en|bs|ansi)\s*$/i.test(text.slice(0, Math.max(0, text.indexOf(entry.raw)))));
+      .filter((entry) => !/\b(?:din|iso|astm|en|bs|ansi)\s*$/i.test(dimensionText.slice(0, Math.max(0, dimensionText.indexOf(entry.raw)))));
     const last = tokens.at(-1);
     if (last) lengthMm = last.value;
   }
   // Imperial lengths without an "x": "1/2-13 UNC Hex Bolt 2 in".
   if (lengthMm == null && lengthApplies(type) && system === "IMPERIAL") {
-    const tokens = [...text.matchAll(/\b(\d+(?:\s+\d+\/\d+)?|\d+\/\d+)\s*(?:in\b|inch(?:es)?\b|")/gi)]
+    const tokens = [...dimensionText.matchAll(/\b(\d+(?:\s+\d+\/\d+)?|\d+\/\d+)\s*(?:in\b|inch(?:es)?\b|")/gi)]
       .map((token) => ({ value: token[1], raw: token[0].trim() }))
       .filter((entry) => entry.value.replace(/\s+/g, " ") !== (diameter ?? "").replace(/\s+/g, " "));
     const last = tokens.at(-1);

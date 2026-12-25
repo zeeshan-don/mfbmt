@@ -108,10 +108,12 @@ const mock = vi.hoisted(() => ({
   review: vi.fn(),
   transport: vi.fn(),
   db: {
+    appSetting: { findFirst: vi.fn().mockResolvedValue(null) },
     sourcingPolicy: { findFirst: vi.fn() },
     sourcingMessage: { findMany: vi.fn(), findFirst: vi.fn(), updateMany: vi.fn(), update: vi.fn() },
     sourcingBatch: { findFirst: vi.fn(), updateMany: vi.fn() },
     sourcingBatchLineAllocation: { findMany: vi.fn() },
+    enquiry: { findMany: vi.fn() },
     enquiryItem: { findMany: vi.fn() },
     supplier: { findFirst: vi.fn() },
     excludedContact: { findMany: vi.fn() },
@@ -184,6 +186,11 @@ describe("threadless company RFQ dispatch with recording-only transport", () => 
     mock.db.sourcingBatchLineAllocation.findMany.mockResolvedValue([{ enquiryItemId: "item", enquiryId: "enquiry",
       demand: { enquiryId: "enquiry", enquiryItemId: "item", organizationId: "tenant", status: "BATCHED", description, quantity: 3 },
       batchLine: { id: "line", description, specsJson: "{}" } }]);
+    // The brief authored source has no special supplier terms, but must be read from its own tenant.
+    const authoredBody = "Please quote the listed valve.";
+    mock.db.enquiry.findMany.mockResolvedValue([{ id: "enquiry", organizationId: "tenant", channel: "EMAIL",
+      rawText: authoredBody, Message: { organizationId: "tenant", channel: "EMAIL", direction: "INBOUND",
+        body: authoredBody, bodyRetained: true, subject: "RFQ", rawMeta: JSON.stringify({ authoredRfqTermsVersion: 1 }) } }]);
     // Prisma always returns the selected parent enquiry; this legacy line has no body-catalogue evidence.
     mock.db.enquiryItem.findMany.mockResolvedValue([{ id: "item", enquiryId: "enquiry", lineNo: 1, description,
       quantity: 3, unit: "pcs", sourceRef: null, extractedJson: null, enquiry: { extractedJson: null } }]);
@@ -204,6 +211,9 @@ describe("threadless company RFQ dispatch with recording-only transport", () => 
     expect(mock.transport).toHaveBeenCalledTimes(1);
     expect(mock.transport).toHaveBeenCalledWith(expect.objectContaining({
       to: "rfq@vendor.example", attachments: [{ filename, contentType, content }],
+    }));
+    expect(mock.db.enquiry.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { organizationId: "tenant", id: { in: ["enquiry"] } },
     }));
     expect(mock.db.enquiryItem.findMany).toHaveBeenCalledWith(expect.objectContaining({
       select: expect.objectContaining({ sourceRef: true, extractedJson: true, enquiry: { select: { extractedJson: true } } }),

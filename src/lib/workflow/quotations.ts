@@ -1,3 +1,6 @@
+import type {Prisma} from "@prisma/client";
+import { sourcingNow } from "../unattended/clock";
+import { commercialProposalBlock, procurementOfferIds } from "../commercial/proposalDispatchEvidence";
 import { governorEnabled } from "../ai/governor";
 import { verifyOutboundDraft } from "../unattended/outboundGovernor";
 import { bufferHash } from "../pdf/documents";
@@ -84,11 +87,16 @@ export async function createQuotationDraft(input: {
   paymentTerms?: string | null;
   deliveryTerms?: string | null;
   deliveryAddress?: string | null;
+  /** Unattended final approvals must not turn unfinished sourcing into owner work. */
+  requireCompleteCommercialPricing?: boolean;
+  partnerDraft?:{tx:Prisma.TransactionClient;customerName:string;validUntil:Date;extraDays:number};
+  stockDraft?:{tx:Prisma.TransactionClient;prices:ReadonlyMap<string,{productId:string;unitCost:string;unitSellingPrice:string;quantity:number;expires:string}>;readyInDays:number;validUntil:Date;customerName:string;subtotal:string;tax:string;total:string;cost:string};
 }): Promise<{ ok: true; quotationId: string; unpriced: string[]; complianceWarnings: string[] } | { ok: false; error: string }> {
-  const enquiry = await db.enquiry.findUnique({
+  const client=input.stockDraft?.tx??input.partnerDraft?.tx??db;
+  const enquiry = await client.enquiry.findUnique({
     where: { id: input.enquiryId },
     include: {
-      items: { where: activeProcurementLines, include: { offers: true } },
+      items: { where: activeProcurementLines, orderBy:[{lineNo:"asc"},{id:"asc"}], include: { offers: true } },
       quotations: { orderBy: { version: "desc" }, include: { items: true } },
       customer: true,
     },
@@ -100,23 +108,33 @@ export async function createQuotationDraft(input: {
     return { ok: false, error: "Confirm a positive quantity and a valid unit for every product before preparing a quotation." };
   }
   const existing = enquiry.quotations.find((q) => q.status === "DRAFT" || q.status === "AWAITING_APPROVAL");
-  if (existing) return { ok: true, quotationId: existing.id, unpriced: [], complianceWarnings: [] };
+  if (existing) {
+    if (input.requireCompleteCommercialPricing) {
+      const ids = new Set(existing.items.map(line => line.enquiryItemId));
+      if (!existing.internalCostComplete || existing.items.length !== enquiry.items.length ||
+          enquiry.items.some(line => !ids.has(line.id)) ||
+          existing.items.some(line => line.costIncomplete || line.unitPrice == null || line.unitPrice <= 0 || line.priceStatus !== "PRICED")) {
+        return { ok: false, error: "The existing draft does not cover all current products with verified prices." };
+      }
+    }
+    return { ok: true, quotationId: existing.id, unpriced: [], complianceWarnings: [] };
+  }
 
   const org = await getCurrentOrganization();
-  const rules = await db.pricingRule.findMany();
+  const rules = await client.pricingRule.findMany();
   let customer = enquiry.customer;
   if (!customer && enquiry.customerName?.trim()) {
-    customer = await db.customer.findFirst({
+    customer = await client.customer.findFirst({
       where: enquiry.customerEmail
         ? { OR: [{ email: { equals: enquiry.customerEmail, mode: "insensitive" } }, { name: enquiry.customerName }] }
         : { name: enquiry.customerName },
     });
     if (!customer) {
-      customer = await db.customer.create({
+      customer = await client.customer.create({
         data: { name: enquiry.customerName, email: enquiry.customerEmail, phone: enquiry.customerPhone },
       });
     }
-    await db.enquiry.update({ where: { id: enquiry.id }, data: { customerId: customer.id } });
+    await client.enquiry.update({ where: { id: enquiry.id }, data: { customerId: customer.id } });
   }
   const currency = (enquiry.currency || org?.defaultCurrency || "AED").toUpperCase();
 
@@ -124,7 +142,8 @@ export async function createQuotationDraft(input: {
   const complianceWarnings: string[] = [];
   const lineDrafts: LineDraft[] = [];
 
-  for (const item of await currentInventoryCoverage(enquiry.items)) {
+  const pricingTime = sourcingNow();
+  for (const item of await currentInventoryCoverage(enquiry.items,client)) {
     const offer = item.offers.find((candidate) => candidate.id === item.approvedOfferId) ?? null;
     const { fromStock: stockQuantity, toSource: procureQuantity } = inventoryCoverage(item);
     const quantity = item.quantity;
@@ -138,8 +157,17 @@ export async function createQuotationDraft(input: {
       const snapshot = parseJson<LandedSnapshot>(offer.landedCostJson, {});
       const landed = snapshot.landed;
       const costCurrency = landed?.currency ?? snapshot.targetCurrency;
-      const complete = Boolean(landed?.complete) && landed?.total != null &&
-        (!costCurrency || costCurrency.toUpperCase() === currency) &&
+      const presentCurrency = typeof costCurrency === "string" && costCurrency.trim().toUpperCase() === currency;
+      const acceptedOffer = !input.requireCompleteCommercialPricing || (
+        presentCurrency && (!snapshot.targetCurrency || snapshot.targetCurrency.trim().toUpperCase() === currency) &&
+        offer.isEligible && ["EXACT", "EQUIVALENT"].includes(offer.matchStatus) &&
+        !offer.awaitingConfirmation && offer.validityDate != null && offer.validityDate.getTime() > pricingTime.getTime() &&
+        offer.leadTimeDays != null && Number.isInteger(offer.leadTimeDays) && offer.leadTimeDays >= 0 &&
+        snapshot.evaluation?.eligible !== false && snapshot.evaluation?.rankable !== false &&
+        (!landed?.missing || (Array.isArray(landed.missing) && landed.missing.length === 0))
+      );
+      const complete = acceptedOffer && landed?.complete === true && typeof landed.total === "number" &&
+        Number.isFinite(landed.total) && landed.total > 0 && (!costCurrency || presentCurrency) &&
         landed.requestedQuantity === procureQuantity;
       const perUnit =
         complete && landed?.total != null && (landed.requestedQuantity ?? 0) > 0
@@ -155,12 +183,15 @@ export async function createQuotationDraft(input: {
 
     // Stock has no recorded acquisition cost, so any line that ships from stock
     // cannot be treated as a fully costed line.
-    const stockCostKnown = stockQuantity === 0;
+    const stockProof=input.stockDraft?.prices.get(item.id);
+    const verifiedStock=stockProof&&procureQuantity===0&&stockQuantity===quantity&&item.matchedProductId===stockProof.productId&&quantity===stockProof.quantity&&new Date(stockProof.expires)>pricingTime?stockProof:null;
+    if(verifiedStock)costStatus="COMPLETE";
+    const stockCostKnown = stockQuantity === 0||Boolean(verifiedStock);
     if (!stockCostKnown) costStatus = costStatus === "COMPLETE" ? "PARTIAL" : costStatus;
 
     // A partial purchase cost cannot be spread across the whole line. That
     // would count any stock with unknown acquisition cost as free inventory.
-    const unitCost = costStatus === "COMPLETE" && procureQuantity === quantity ? procureUnitCost : null;
+    const unitCost = verifiedStock?Number(verifiedStock.unitCost):costStatus === "COMPLETE" && procureQuantity === quantity ? procureUnitCost : null;
 
     // Chemical lines need an SDS/MSDS on file. This is a checklist warning for the
     // owner, not a compliance claim and never a reason to hide the line.
@@ -184,7 +215,7 @@ export async function createQuotationDraft(input: {
           customerTier: customer?.tier ?? "STANDARD",
         })
       : null;
-    const price = recommendation?.recommended?.price ?? sellingPriceFromCost(unitCost, rule, null, org?.minMarginPct ?? 0);
+    const price = verifiedStock?Number(verifiedStock.unitSellingPrice):recommendation?.recommended?.price ?? sellingPriceFromCost(unitCost, rule, null, org?.minMarginPct ?? 0);
     if (price == null || price <= 0) unpriced.push(item.description);
 
     lineDrafts.push({
@@ -210,17 +241,33 @@ export async function createQuotationDraft(input: {
       pricingSource: price != null ? "RULE" : null,
       stockQuantity,
       procureQuantity,
-      stockUnitCost: null,
+      stockUnitCost: verifiedStock?Number(verifiedStock.unitCost):null,
       procureUnitCost,
       costIncomplete: unitCost == null,
       supplierOfferId: offer?.id ?? null,
-      leadTimeDays: offer?.leadTimeDays ?? null,
+      leadTimeDays: verifiedStock?input.stockDraft!.readyInDays:offer?.leadTimeDays==null?null:offer.leadTimeDays+(input.partnerDraft?.extraDays??0),
       // A supplier's named delivery place is not an Incoterm. Keep it separate.
       deliveryTerms: null,
       deliveryLocation: offer?.deliveryLocation ?? null,
-      validityDate: offer?.validityDate ?? null,
+      validityDate: verifiedStock?new Date(verifiedStock.expires):offer?.validityDate ?? null,
     });
   }
+
+  if (input.requireCompleteCommercialPricing) {
+    if (!lineDrafts.length || lineDrafts.length !== enquiry.items.length || unpriced.length ||
+        lineDrafts.some(line => line.costIncomplete || line.priceStatus !== "PRICED")) {
+      return { ok: false, error: `Awaiting verified pricing for ${enquiry.items.length - lineDrafts.filter(line => !line.costIncomplete && line.priceStatus === "PRICED").length} of ${enquiry.items.length} product(s); no final quotation or approval has been created.` };
+    }
+    const block = await commercialProposalBlock(client, {
+      organizationId: enquiry.organizationId, enquiryId: enquiry.id, ownerWorkflow: true,
+      offerIds: procurementOfferIds(lineDrafts),
+    });
+    if (block) return { ok: false, error: block };
+  }
+  const defaultExpiry = input.partnerDraft?input.partnerDraft.validUntil.getTime():input.stockDraft?input.stockDraft.validUntil.getTime():(input.requireCompleteCommercialPricing ? pricingTime.getTime() : Date.now()) + (org?.quotationValidityDays ?? 14) * 86400000;
+  // A customer's commercial promise cannot outlive the earliest current purchased line.
+  const validityDate = new Date(lineDrafts.reduce((end, line) => input.requireCompleteCommercialPricing && (line.procureQuantity > 0||Boolean(input.stockDraft)) && line.validityDate ?
+    Math.min(end, line.validityDate.getTime()) : end, defaultExpiry));
 
   const pricedLines = lineDrafts.filter((line) => line.priceStatus === "PRICED");
   const subtotal = round2(pricedLines.reduce((sum, line) => sum + (line.lineTotal ?? 0), 0));
@@ -231,6 +278,7 @@ export async function createQuotationDraft(input: {
     ? round2(lineDrafts.reduce((sum, line) => sum + (line.costPrice ?? 0) * line.quantity, 0))
     : null;
 
+  if(input.stockDraft&&(subtotal.toFixed(2)!==input.stockDraft.subtotal||taxAmount.toFixed(2)!==input.stockDraft.tax||total.toFixed(2)!==input.stockDraft.total||internalCost?.toFixed(2)!==input.stockDraft.cost||lineDrafts.some(l=>l.stockUnitCost==null||l.procureQuantity!==0)))return {ok:false,error:"The stock valuation or current quotation amount changed."};
   const version = (enquiry.quotations[0]?.version ?? 0) + 1;
   const previous = enquiry.quotations[0] ?? null;
   const changeSummary = previous
@@ -251,13 +299,13 @@ export async function createQuotationDraft(input: {
           .map((line) => `Added ${line.description}.`),
       ].join(" ")
     : "Initial quotation version.";
-  const quotation = await db.customerQuotation.create({
+  const quotation = await client.customerQuotation.create({
     data: {
       enquiryId: enquiry.id,
       customerId: customer?.id ?? null,
-      quoteNumber: await nextQuoteNumber(org?.quotationPrefix || "QT"),
+      quoteNumber: await nextQuoteNumber(org?.quotationPrefix || "QT",input.stockDraft?.tx??input.partnerDraft?.tx),
       version,
-      customerName: enquiry.customerName ?? "Customer",
+      customerName: input.partnerDraft?.customerName??input.stockDraft?.customerName??enquiry.customerName ?? "Customer",
       customerPhone: enquiry.customerPhone,
       customerEmail: enquiry.customerEmail,
       currency,
@@ -266,14 +314,14 @@ export async function createQuotationDraft(input: {
       total,
       internalCostTotal: internalCost,
       internalCostComplete,
-      terms: buildQuoteTerms(org),
+      terms: buildQuoteTerms(org, validityDate),
       paymentTerms: input.paymentTerms?.trim() || null,
       deliveryTerms: input.deliveryTerms?.trim() || null,
       deliveryAddress: input.deliveryAddress?.trim() || null,
       // Only text the owner explicitly enters as customer-facing notes is printed.
       // Internal pricing warnings stay in the approval payload and audit trail.
       notes: input.notes?.trim() || null,
-      validityDate: new Date(Date.now() + (org?.quotationValidityDays ?? 14) * 24 * 60 * 60 * 1000),
+      validityDate,
       status: "AWAITING_APPROVAL",
       changeSummary,
       isDemo: enquiry.isDemo,
@@ -281,6 +329,7 @@ export async function createQuotationDraft(input: {
     },
   });
 
+  if(input.partnerDraft||input.stockDraft){await client.auditLog.create({data:{organizationId:enquiry.organizationId,actorLabel:input.actorLabel,action:input.partnerDraft?"quotation.partner_offer_draft_created":"quotation.inventory_draft_created",entityType:"CustomerQuotation",entityId:quotation.id,metaJson:stringifyJson({version,total,currency})}});return {ok:true,quotationId:quotation.id,unpriced,complianceWarnings};}
   await db.approval.create({
     data: {
       type: "CUSTOMER_QUOTATION",

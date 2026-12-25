@@ -75,6 +75,9 @@ const UNITS: Record<string, UnitDefinition> = {
   sets: { dimension: "count", toBase: null },
   box: { dimension: "count", toBase: null },
   boxes: { dimension: "count", toBase: null },
+  // Exact ERP packaging tokens; not aliases or convertible packaging counts.
+  rol: { dimension: "count", toBase: null },
+  pac: { dimension: "count", toBase: null },
   roll: { dimension: "count", toBase: null },
   rolls: { dimension: "count", toBase: null },
   coil: { dimension: "count", toBase: null },

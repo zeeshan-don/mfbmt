@@ -9,7 +9,7 @@ const approvedRetryJobs = new Set<string>([
   JOB_TYPES.REVIEW_PROCUREMENT, JOB_TYPES.SOURCING_ENQUIRY, JOB_TYPES.SOURCING_TICK,
 ]);
 const unsupported = "This job type has no approved retry rule. Review the workflow before running it again.";
-export type ApplicationFailure = { kind: "DELIVERY_UNCERTAIN" | "POLICY_BLOCKED" | "CONFIGURATION" | "INVALID_DATA" | "TEMPORARY" | "UNCLASSIFIED" | "UNSUPPORTED_JOB"; retry: boolean; message: string };
+export type ApplicationFailure = { kind: "MODEL_OUTCOME_UNCERTAIN" | "DELIVERY_UNCERTAIN" | "POLICY_BLOCKED" | "CONFIGURATION" | "INVALID_DATA" | "TEMPORARY" | "UNCLASSIFIED" | "UNSUPPORTED_JOB"; retry: boolean; message: string };
 export function isApplicationDeliveryHold(value: string | null | undefined): boolean { return value === uncertain; }
 export function applicationJobRetryBlock(value: string | null | undefined): string | null {
   if (isApplicationDeliveryHold(value)) return uncertain;

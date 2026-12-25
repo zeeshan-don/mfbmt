@@ -1,4 +1,16 @@
+import { currentMessageScope } from "../ai/currentMessageIntent";
+import {currentAutonomousOrderedTable,currentUnverifiedOrderedTable} from "./orderedPngTable";
+import { currentAttachmentIntegrityDiagnostic, integrityContactSelect, integrityFilesSelect, integrityMessageSelect,
+  readAttachmentIntegrityDiagnostic } from "./attachmentIntegrityDiagnostic";
+import { currentFirstContactOfficeIds } from "../enquiries/current-first-contact-office";
+import { currentWaImageIds } from "../enquiries/current-whatsapp-image";
+import { currentUnknownImageIds } from "../enquiries/current-unknown-image";
+import { currentPartialCardIds } from "../enquiries/current-partial-card";
+import { hasPassiveImageIntake } from "./passiveImageIntake";
+import { hasPassiveProductRouting } from "./passiveProductRouting";
 import { db } from "../db";
+import {requireTenantId} from "../tenant";
+import { nativeSupplierOfferOwnerTaskExclusions } from "./nativeSupplierOfferOwnerTask";
 import { formatDate } from "../format";
 
 export type OwnerWorkPriority = "urgent" | "high" | "normal";
@@ -75,8 +87,131 @@ export function createEnquiryDealKeyResolver(orders: Array<{ id: string; enquiry
   };
 }
 
+type PendingAcceptanceIdentity = {
+  id: string;
+  quotationId: string;
+  quotationVersion: number;
+  customerPoNumber: string | null;
+  salesOrderId: string | null;
+  fromAddress: string | null;
+  bodySummary: string | null;
+  customerId: string | null;
+};
+
+type ActiveOrderIdentity = {
+  id: string;
+  quotationId: string;
+  quotationVersion: number;
+  customerPoNumber: string | null;
+  customerEmail: string | null;
+  customerId: string | null;
+};
+
+const poReference = (ref: string | null) => ref?.trim() || null;
+const buyerAddress = (address: string | null) => address?.trim().toLowerCase() || null;
+
+function authoredBuyerPoReference(review: Pick<PendingAcceptanceIdentity, "bodySummary" | "customerPoNumber">) {
+  const expected = poReference(review.customerPoNumber);
+  if (!expected || !review.bodySummary) return null;
+  // The extraction field on a pending review is a suggestion, not identity proof.
+  // Match a clearly written header in the current authored body, never quoted history.
+  const { body } = currentMessageScope(review.bodySummary, null, "EMAIL");
+  const refs = body.split(/\r?\n/).flatMap(line => {
+    const m = /^\s*(?:purchase\s+order|p\.?o\.?)(?:\s+(?:no\.?|number|ref\.?))?\s*[:#]\s*([a-z0-9][a-z0-9._/\-]{0,119})\s*$/i.exec(line);
+    return m ? [m[1]] : [];
+  });
+  return refs.length === 1 && refs[0] === expected ? refs[0] : null;
+}
+
+
+/**
+ * An enquiry or even a quotation can be referenced by separate customer POs.
+ * Correlate only a persisted order link or the unique matching buyer, customer
+ * authored PO reference, quotation and revision. Distinct/ambiguous reviews remain
+ * separately discoverable without changing either financial decision.
+ */
+export function customerAcceptanceDealKey(review: PendingAcceptanceIdentity, orders: readonly ActiveOrderIdentity[]) {
+  const standalone = `customer-acceptance:${review.id}`;
+  const ref = poReference(review.customerPoNumber);
+  const sender = buyerAddress(review.fromAddress);
+  const scoped = orders.filter(order => order.quotationId === review.quotationId &&
+    order.quotationVersion === review.quotationVersion &&
+    (!review.customerId || !order.customerId || order.customerId === review.customerId));
+
+  if (review.salesOrderId) {
+    const linked = scoped.find(order => order.id === review.salesOrderId);
+    const orderPo = linked ? poReference(linked.customerPoNumber) : null;
+    return linked && (!ref || !orderPo || ref === orderPo) ? `order:${linked.id}` : standalone;
+  }
+  if (!ref || !sender || !authoredBuyerPoReference(review)) return standalone;
+  const samePo = scoped.filter(order => poReference(order.customerPoNumber) === ref &&
+    buyerAddress(order.customerEmail) === sender);
+  return samePo.length === 1 ? `order:${samePo[0].id}` : standalone;
+}
+
 function agePriority(date: Date, now: Date, overdueMs: number): OwnerWorkPriority {
   return now.getTime() - date.getTime() >= overdueMs ? "urgent" : "high";
+}
+
+async function firstActionableEnquiries() {
+  const page=(cursor?:string)=>
+    db.enquiry.findMany({
+      ...(cursor ? {cursor:{id:cursor},skip:1}:{}),
+      where: {
+        archivedAt: null,
+        status: { notIn: ["CLOSED", "IGNORED", "REJECTED"] },
+        OR: [
+          { status: "NEEDS_REVIEW" },
+          { status: "READY" },
+          { items: { some: { reviewStatus: "NEEDS_CLARIFICATION" } } },
+        ],
+      },
+      orderBy: [{createdAt:"asc"},{id:"asc"}],
+      take: 30,
+      select: {
+        id: true,
+        publicRef: true, reviewReason:true, extractedJson:true, channel:true, classification:true, contactId:true,
+        customerName: true,
+        status: true,
+        createdAt: true,
+        items: { where: { reviewStatus: "NEEDS_CLARIFICATION" }, select: { id: true } },
+        _count: {select:{items:{where:{retiredAt:null,reviewStatus:{not:"REJECTED"}}}}},
+      },
+    });
+  let batch=await page();
+  const results:typeof batch=[];
+  // The first 30 deals may all be running unattended. Page past them rather
+  // than allowing passive records to crowd an actionable incident off the queue.
+  while(true) {
+    const candidates=batch.filter(row=>row._count.items===0 && readAttachmentIntegrityDiagnostic(row));
+    const integrityOnly=new Set<string>();
+    if(candidates.length) {
+      const policy=await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null);
+      if(policy?.commercialWorkflow==="OWNER_APPROVAL") {
+        const sources=await db.enquiry.findMany({where:{id:{in:candidates.map(row=>row.id)}},select:{
+          id:true,Message:{select:integrityMessageSelect},contact:{select:integrityContactSelect},
+          attachments:{select:integrityFilesSelect},
+        }}).catch(()=>[]);
+        for(const row of candidates) {
+          const source=sources.find(s=>s.id===row.id);
+          if(source && currentAttachmentIntegrityDiagnostic(row,row._count.items,source.Message,
+             source.contact,source.attachments,true)) integrityOnly.add(row.id);
+        }
+      }
+    }
+    const empty=batch.filter(r=>r._count.items===0);
+    const [partialCards,unknownImage,office,waImages]=await Promise.all([currentPartialCardIds(empty),currentUnknownImageIds(empty),currentFirstContactOfficeIds(empty),currentWaImageIds(empty)]);
+    const orderedTables=new Set((await Promise.all(batch.map(async row=>{
+      const hide=await (row.status==="READY" && row._count.items>0 ? currentAutonomousOrderedTable(row)
+        : currentUnverifiedOrderedTable(row,row._count.items)).catch(()=>false);
+      return hide ? row.id : null;
+    }))).filter(Boolean));
+    results.push(...batch.filter(row=>!orderedTables.has(row.id) && !hasPassiveProductRouting(row) && !hasPassiveImageIntake(row,row._count.items) &&
+      !integrityOnly.has(row.id) && !partialCards.has(row.id) && !unknownImage.has(row.id) && !office.has(row.id) && !waImages.has(row.id)));
+    if(results.length>=30 || batch.length<30) break;
+    batch=await page(batch[batch.length-1].id);
+  }
+  return results.slice(0,30);
 }
 
 /**
@@ -90,27 +225,7 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
   const threeDaysAgo = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000);
 
   const [enquiries, approvals, offers, acceptances, purchaseOrders, overduePurchaseOrders, acknowledgements, discrepancies, overdueInvoices, overdueBills, customerQuotes, draftCustomerQuotes, approvedCustomerQuotes, supplierQuotes, failedResearch, activeOrders] = await Promise.all([
-    db.enquiry.findMany({
-      where: {
-        archivedAt: null,
-        status: { notIn: ["CLOSED", "IGNORED", "REJECTED"] },
-        OR: [
-          { status: "NEEDS_REVIEW" },
-          { status: "READY" },
-          { items: { some: { reviewStatus: "NEEDS_CLARIFICATION" } } },
-        ],
-      },
-      orderBy: { createdAt: "asc" },
-      take: 30,
-      select: {
-        id: true,
-        publicRef: true,
-        customerName: true,
-        status: true,
-        createdAt: true,
-        items: { where: { reviewStatus: "NEEDS_CLARIFICATION" }, select: { id: true } },
-      },
-    }),
+    firstActionableEnquiries(),
     db.approval.findMany({
       where: { status: "PENDING" },
       orderBy: { createdAt: "asc" },
@@ -138,7 +253,7 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
       where: { status: { in: ["AWAITING_APPROVAL", "APPROVED"] } },
       orderBy: { createdAt: "asc" },
       take: 20,
-      include: { salesOrder: { select: { id: true, orderNumber: true, customerName: true } }, supplier: { select: { name: true } } },
+      include: { salesOrder: { select: { id: true, orderNumber: true, customerName: true, customerPoNumber: true } }, supplier: { select: { name: true } } },
     }),
     db.purchaseOrder.findMany({
       where: {
@@ -232,7 +347,8 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
       where: { status: { notIn: ["CLOSED", "CANCELLED"] } },
       orderBy: { updatedAt: "asc" },
       take: 100,
-      select: { id: true, enquiryId: true, orderNumber: true, customerName: true, status: true, updatedAt: true },
+      select: { id: true, enquiryId: true, orderNumber: true, customerName: true, status: true, updatedAt: true,
+        quotationId: true, quotationVersion: true, customerPoNumber: true, customerEmail: true, customerId: true },
     }),
   ]);
 
@@ -318,7 +434,9 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
     });
   }
 
+  const handledNatively=offers.length?await nativeSupplierOfferOwnerTaskExclusions(await requireTenantId(),offers.map(offer=>offer.id)):new Set<string>();
   for (const offer of offers) {
+    if(handledNatively.has(offer.id)) continue;
     const enquiry = offer.enquiryItem.enquiry;
     add({
       id: `offer-verification:${offer.id}`,
@@ -334,12 +452,13 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
   }
 
   for (const review of acceptances) {
+    const customerPo = authoredBuyerPoReference(review);
     add({
       id: `customer-acceptance:${review.id}`,
-      dealKey: dealKeyForEnquiry(review.quotation.enquiryId),
+      dealKey: customerAcceptanceDealKey(review, activeOrders),
       kind: "CUSTOMER_ACCEPTANCE",
       title: "Review customer acceptance or PO",
-      detail: `${review.quotation.customerName} · ${review.quotation.quoteNumber} v${review.quotationVersion} · Received ${formatDate(review.receivedAt, timeZone)}.`,
+      detail: `${review.quotation.customerName} · ${customerPo ? `Customer PO ${customerPo} · ` : ""}${review.quotation.quoteNumber} v${review.quotationVersion} · Received ${formatDate(review.receivedAt, timeZone)}.`,
       action: "Compare with quotation",
       href: `/orders/acceptance/${review.id}`,
       priority: "urgent",
@@ -354,7 +473,7 @@ export async function getOwnerWorkQueue(options?: { limit?: number; now?: Date; 
       dealKey: `order:${po.salesOrder.id}`,
       kind: awaitingApproval ? "PURCHASE_ORDER_APPROVAL" : "PURCHASE_ORDER_SEND",
       title: awaitingApproval ? "Approve supplier purchase order" : "Send approved supplier purchase order",
-      detail: `${po.supplier.name} · ${po.poNumber} · ${po.salesOrder.customerName} · ${po.salesOrder.orderNumber}`,
+      detail: `${po.supplier.name} · ${po.poNumber} · ${po.salesOrder.customerName} · ${po.salesOrder.orderNumber}${po.salesOrder.customerPoNumber ? ` · Customer PO ${po.salesOrder.customerPoNumber}` : ""}`,
       action: awaitingApproval ? "Review purchase order" : "Send approved PO",
       href: `/orders/${po.salesOrder.id}`,
       priority: "high",

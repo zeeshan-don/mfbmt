@@ -160,7 +160,7 @@ function renderPdf(input: {
 export async function buildQuotationPdfBuffer(quotationId: string): Promise<{ ok: true; buffer: Buffer; recipient: string } | { ok: false; error: string }> {
   const quotation = await db.customerQuotation.findUnique({
     where: { id: quotationId },
-    include: { items: true, enquiry: true },
+    include: { items: {orderBy:{id:"asc"}}, enquiry: true },
   });
   if (!quotation) return { ok: false, error: "Quotation not found." };
   const org = await db.organization.findUnique({ where: { id: quotation.organizationId } });
