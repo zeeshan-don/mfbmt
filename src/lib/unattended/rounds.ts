@@ -9,7 +9,7 @@ import { mailboxSenderForRole } from "../email/mailboxes";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
 import { inventoryCoverage } from "../inventory/coverage";
 import { companyAmendmentBody, currentCompanyAmendmentLines, applyAcceptedCompanyAmendment } from "./company-amendment-snapshot";
-import ExcelJS from "exceljs";
+import { loadExcelJs } from "../exceljs";
 import JSZip from "jszip";
 import { db } from "../db";
 import { requireTenantId } from "../tenant";
@@ -561,6 +561,7 @@ export async function buildDeterministicRfqXlsx(input: {
   roundKey: string;
   lines: BatchLineDraft[];
 }): Promise<Buffer> {
+  const ExcelJS = await loadExcelJs();
   const workbook = new ExcelJS.Workbook();
   const fixedDate = new Date("2026-01-01T00:00:00.000Z");
   workbook.created = fixedDate;

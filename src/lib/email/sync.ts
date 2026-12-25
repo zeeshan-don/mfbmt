@@ -25,7 +25,7 @@ import { captureProcurementEmail } from "../procurement/emailCapture";
 import { JOB_TYPES } from "../constants";
 import { getMailboxAccessToken, listMailboxConnections, updateMailboxPollState, type MailboxRole, type MailboxRow } from "./mailboxes";
 import { fetchPolledGmailAttachment, type GmailAttachmentPollRetry } from "./gmailAttachmentPoll";
-import {trialRoute,trialRoles,pollTrial,excludeIncoming,excludeTrialSent,gmailAllowed,issuedTrialReply,type TrialRoute,type TrialCursor} from "./controlledMailTrial";
+import {trialRoute,trialRoles,pollTrial,excludeIncoming,excludeTrialSent,gmailAllowed,issuedTrialReply,supplierTrialRef,type TrialRoute,type TrialCursor,type GmailReplyPin} from "./controlledMailTrial";
 import { pollSplitGmailInbox, type GmailSplitContinuation } from "./gmailSplitInbox";
 import { isOwnMailboxDeliveryCheck } from "./mailboxDeliveryCheck";
 import { MAILBOX_CHECK_HEADER, MAILBOX_CHECK_SUBJECT, singleMailboxCheckAddress } from "./mailboxCheckContent";
@@ -199,7 +199,7 @@ export type SyncResult = {
   mailboxes?: Array<{ role: string; address: string; ok: boolean; processed: number; skipped: number; failed: number; detail: string }>;
 };
 
-type MailboxContext = { role: MailboxRole; address: string; connectionId?: string;trial?:TrialRoute;receiptMid?:string } | null;
+type MailboxContext = { role: MailboxRole; address: string; connectionId?: string;trial?:TrialRoute;receiptMid?:string;expectedGmailReply?:GmailReplyPin;verifyTrialReply?:(ref:string,thread:string)=>Promise<boolean> } | null;
 
 const emptyResult = (detail: string, ok = false): SyncResult => ({
   ok,
@@ -324,7 +324,11 @@ async function syncOneSplitMailbox(row: MailboxRow, trigger: "poll" | "push" | "
       : `${role} mailbox changed during sync. Its latest settings were kept.`);
   }
   let scoped:InternalSyncResult|undefined;
-  if(trial?.mode==="stage"){const scan=await pollTrial(trial,row,token,config.trialCursor,(id,receiptMid)=>gmailMessage(token,id,{...context,receiptMid}),m=>graphIngest(token,m,context),GRAPH_SELECT,async(ref,conversation)=>{const sent=await db.sourcingMessage.findMany({where:{organizationId:row.organizationId,kind:{in:["RFQ_INITIAL","NEGOTIATION","CLARIFICATION","RFQ_AMENDMENT"]},status:"SENT",mailboxRole:"PROCUREMENT",senderAddress:trial.procurement,recipient:trial.supplier,providerThreadId:conversation,providerMessageId:{not:null},subject:{contains:ref},sentAt:{gte:new Date(trial.since),lte:new Date(trial.until)}},select:{enquiryId:true,subject:true,providerMessageId:true},take:21});return issuedTrialReply(trial,ref,sent);});scoped={ok:true,processed:scan.processed,skipped:scan.skipped,failed:0,detail:"Dedicated trial route only",initialCompleted:true,nextConfig:{trialCursor:scan.cursor}};}
+  if(trial?.mode==="stage"){
+    const issued=async(ref:string,conversation:string)=>{const sent=await db.sourcingMessage.findMany({where:{organizationId:row.organizationId,kind:{in:["RFQ_INITIAL","NEGOTIATION","CLARIFICATION","RFQ_AMENDMENT"]},status:"SENT",mailboxRole:"PROCUREMENT",senderAddress:trial.procurement,recipient:trial.supplier,providerThreadId:conversation,providerMessageId:{not:null},subject:{contains:ref},sentAt:{gte:new Date(trial.since),lte:new Date(trial.until)}},select:{enquiryId:true,subject:true,providerMessageId:true},take:21});return issuedTrialReply(trial,ref,sent);};
+    const scan=await pollTrial(trial,row,token,config.trialCursor,(id,receiptMid,expectedGmailReply)=>gmailMessage(token,id,{...context,receiptMid,expectedGmailReply,verifyTrialReply:issued}),m=>graphIngest(token,m,context),GRAPH_SELECT,issued);
+    scoped={ok:true,processed:scan.processed,skipped:scan.skipped,failed:0,detail:"Dedicated trial route only",initialCompleted:true,nextConfig:{trialCursor:scan.cursor}};
+  }
   const result = scoped??(
     provider === "gmail"
       ? await syncGmail(token, config, trigger, context)
@@ -504,7 +508,18 @@ async function gmailMessage(
     labelIds?: string[];
     payload?: GmailPart;
   };
-  if(mailboxContext?.trial?.mode==="stage"&&(Date.parse(mailboxContext.trial.until)<=Date.now()||!gmailAllowed(mailboxContext.trial,message,id,mailboxContext.receiptMid)))return {ok:true,ingested:false};
+  if(mailboxContext?.trial?.mode==="stage"){
+    const trial=mailboxContext.trial,role=mailboxContext.role;
+    if(Date.parse(trial.until)<=Date.now()||!gmailAllowed(trial,message,id,mailboxContext.receiptMid,role,mailboxContext.expectedGmailReply))return {ok:true,ingested:false};
+    // Procurement Gmail is exact-only. Recheck the metadata-pinned native thread
+    // AND subject, plus the actual scoped issued outreach row, on the full fetch
+    // before attachments, body parsing or business routing. Never infer a thread.
+    if(role==="PROCUREMENT"){
+      const expected=mailboxContext.expectedGmailReply,thread=message.threadId,ref=supplierTrialRef(header(message.payload??{},"Subject")??undefined);
+      if(!expected||!thread||thread!==expected.threadId||!ref||!mailboxContext.verifyTrialReply||
+         !await mailboxContext.verifyTrialReply(ref,thread))return {ok:true,ingested:false};
+    }
+  }
   if(mailboxContext?.trial?.mode==="exclude"&&excludeIncoming(mailboxContext.trial,mailboxContext.role,singleMailboxCheckAddress(header(message.payload??{},"From")),singleMailboxCheckAddress(header(message.payload??{},"To")),header(message.payload??{},"Subject")??undefined,header(message.payload??{},"Message-ID")??undefined))return {ok:true,ingested:false};
   if (mailboxContext && message.labelIds?.some((label) => ["DRAFT", "SENT", "SPAM", "TRASH"].includes(label))) {
     return { ok: true, ingested: false };
@@ -655,6 +670,7 @@ async function gmailMessage(
   // A customer reply carrying a strong quotation reference is an acceptance,
   // not a new enquiry. It is stored for owner review; no order is created here.
   const acceptance = await ingestCustomerAcceptanceReply({
+    providerAuthFailed:Object.keys(recordedAuthenticationFailure(payload.headers)).length>0,loadOriginalMime:mailboxContext?.role==="SALES"&&message.id===id?async()=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("GMAIL",message.id,token):undefined,
     provider: "GMAIL",
     externalMessageId: messageId,
     providerThreadId: message.threadId ?? null,
@@ -1113,6 +1129,7 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
   // A customer reply carrying a strong quotation reference is an acceptance,
   // not a new enquiry. It is stored for owner review; no order is created here.
   const acceptance = await ingestCustomerAcceptanceReply({
+    providerAuthFailed:Object.keys(recordedAuthenticationFailure(message.internetMessageHeaders)).length>0,loadOriginalMime:mailboxContext?.role==="SALES"&&message.id?async()=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("MICROSOFT365",message.id!,token):undefined,
     provider: "MICROSOFT365",
     externalMessageId: message.internetMessageId ?? `graph-${message.id}`,
     providerThreadId: message.conversationId ?? null,

@@ -246,8 +246,10 @@ export async function deliverThroughTransport(input: TransportInput): Promise<Pr
     from: fromAddress,
     mailboxRole: resolvedMailbox.mode === "SPLIT" && resolvedMailbox.ok ? resolvedMailbox.role : input.mailboxRole ?? null,
   };
-  if(input.responsesGrant){const g=input.responsesGrant;
-    if(isRecordingTransport()||resolvedMailbox.mode!=="SPLIT"||!resolvedMailbox.ok||resolvedMailbox.role!=="PROCUREMENT"||!input.from||g.id!==await (await import("../procurement/outreachGrant")).currentOutreachGrant((await import("../db")).db,g.org,g.enquiryId,input.kind,input.to,input.from))return {outcome:"FAILED_SAFE",error:"The pinned outreach permission or split Procurement mailbox changed."};
+  if(input.responsesGrant){const g=input.responsesGrant,client=(await import("../db")).db;
+    if(isRecordingTransport()||resolvedMailbox.mode!=="SPLIT"||!resolvedMailbox.ok||resolvedMailbox.role!=="PROCUREMENT"||!input.from||g.id!==await (await import("../procurement/outreachGrant")).currentOutreachGrant(client,g.org,g.enquiryId,input.kind,input.to,input.from))return {outcome:"FAILED_SAFE",error:"The pinned outreach permission or split Procurement mailbox changed."};
+    const durable=await import("../procurement/durableOutreachGrant");
+    if(durable.isDurableOutreachGrant(g.id)&&!await durable.claimDurableOutreachSend(client,{org:g.org,enquiryId:g.enquiryId,grantId:g.id,kind:input.kind,recipient:input.to,sender:input.from,operation:g.operation}))return {outcome:"FAILED_SAFE",error:"The durable outreach quota, operation or verified recipient changed; no delivery attempted."};
   }
   if (isRecordingTransport()) return recordTransport(sendInput);
 
@@ -271,7 +273,7 @@ export async function deliverThroughTransport(input: TransportInput): Promise<Pr
       : {}),
   });
   if (sent.ok) {
-    if(input.responsesGrant&&(sent.simulated===true||!sent.providerIds?.messageId))return {outcome:"UNKNOWN",error:"Controlled delivery has no confirmed native provider ID. Do not resend automatically."};
+    if(input.responsesGrant&&(sent.simulated===true||!sent.providerIds?.messageId||(input.responsesGrant.id.startsWith("durable:")&&!sent.providerIds?.threadId)))return {outcome:"UNKNOWN",error:"Controlled delivery has no confirmed native provider identifiers. Do not resend automatically."};
     return {
       outcome: "SENT",
       simulated: sent.simulated === true,

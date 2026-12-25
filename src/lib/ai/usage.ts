@@ -8,6 +8,7 @@ export type AiUsageInput = {
   provider: string;
   model: string;
   inputTokens: number;
+  cachedInputTokens?: number;
   outputTokens: number;
   estimatedCostUsd?: number | null;
   enquiryId?: string | null;
@@ -21,9 +22,10 @@ export type AiUsageInput = {
   traceId?: string | null;
 };
 
-export function estimateAiCostUsd(inputTokens: number, outputTokens: number): number {
+export function estimateAiCostUsd(inputTokens: number, outputTokens: number, cachedInputTokens = 0, cachedInputCostPer1MUsd?: number): number {
   return (
-    (Math.max(0, inputTokens) / 1_000_000) * env.AI_INPUT_COST_PER_1M_USD +
+    (Math.max(0, inputTokens - Math.max(0, cachedInputTokens)) / 1_000_000) * env.AI_INPUT_COST_PER_1M_USD +
+    (Math.max(0, Math.min(inputTokens, cachedInputTokens)) / 1_000_000) * (cachedInputCostPer1MUsd ?? env.AI_INPUT_COST_PER_1M_USD) +
     (Math.max(0, outputTokens) / 1_000_000) * env.AI_OUTPUT_COST_PER_1M_USD
   );
 }
@@ -39,10 +41,11 @@ export async function recordAiUsage(input: AiUsageInput): Promise<void> {
         provider: input.provider.slice(0, 80),
         model: input.model.slice(0, 120),
         inputTokens: Math.max(0, Math.trunc(input.inputTokens)),
+        cachedInputTokens: Math.max(0, Math.trunc(input.cachedInputTokens ?? 0)),
         outputTokens: Math.max(0, Math.trunc(input.outputTokens)),
         estimatedCostUsd:
           input.estimatedCostUsd === undefined
-            ? estimateAiCostUsd(input.inputTokens, input.outputTokens)
+            ? estimateAiCostUsd(input.inputTokens, input.outputTokens, input.cachedInputTokens ?? 0)
             : input.estimatedCostUsd,
         enquiryId: input.enquiryId ?? null,
         success: input.success ?? true,

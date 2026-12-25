@@ -15,7 +15,7 @@ const state = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/auth", () => ({ requireOwner: async () => ({ organizationTimezone: "Asia/Dubai" }) }));
 vi.mock("@/lib/db", () => ({
-  db: new Proxy({}, { get: () => ({ findFirst: async () => null, findMany: async () => [], count: async () => 0 }) }),
+  db: new Proxy({}, { get: () => ({ findFirst: async () => null, findUnique: async () => null, findMany: async () => [], count: async () => 0 }) }),
 }));
 vi.mock("@/lib/organization", () => ({ getCurrentOrganization: async () => null }));
 vi.mock("@/lib/env", () => ({

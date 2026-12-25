@@ -8,13 +8,14 @@ const codes = new Set<string>([...triggers,"SOURCE_CONFLICT","NO_CANDIDATES","NO
 const reasons = ["INSUFFICIENT_EVIDENCE","CONTRADICTION_UNRESOLVED","NO_SAFE_CORRECTION"] as const;
 const digest = /^[0-9a-f]{64}$/, actionId=/^a[0-9a-f]{16}$/, observationId=/^o[0-9a-f]{16}$/, entityId=/^l[0-9a-f]{16}$/;
 const kinds = ["REQUEST","EXTRACTION","INVENTORY","SOURCING","OFFER","NEGOTIATION","TOOL_HISTORY"] as const;
-const fields = ["QUANTITY","UNIT","CONTACT_COUNT","CANDIDATE_COUNT","ATTEMPT_COUNT","LEAD_DAYS","UNIT_PRICE","CURRENCY","MATCH_STATE","LENGTH_MM","DIAMETER_MM","STATUS"] as const;
+const fields = ["QUANTITY","UNIT","CONTACT_COUNT","CANDIDATE_COUNT","ATTEMPT_COUNT","LEAD_DAYS","UNIT_PRICE","CURRENCY","MATCH_STATE","LENGTH_MM","DIAMETER_MM","STATUS","INPUT_FAILURE"] as const;
 export type GovernorObservation = {id:string;entity:string;sourceVersion:string;kind:typeof kinds[number];field:typeof fields[number];value:number|string;revision:number};
 export type GovernorCandidate = {id:string;code:string;snapshotVersion?:string;observationIds?:readonly string[]};
 type Item = Record<string,unknown>;
 type Turn = (input:Item[], tools:Item[])=>Promise<{calls:readonly {name:string;arguments:string;call_id:string}[];issue:string|null;items?:Item[]}>;
 export type CaseGovernorInput={trigger:GovernorTrigger;candidates:ReadonlyArray<GovernorCandidate>;evidenceCodes:readonly string[];snapshotVersion?:string;observations?:readonly GovernorObservation[];turn:Turn};
 const enumValues:Partial<Record<GovernorObservation["field"],readonly string[]>>={
+ INPUT_FAILURE:["DUPLICATE_INVENTORY_LINE_ID"],
  UNIT:["EA","EACH","PC","PCS","NOS","SET","SETS","PAIR","PACK","KG","M","M2","M3","L","ROLL","BOX","UNKNOWN"],
  CURRENCY:["AED","USD","EUR","GBP","INR","SAR","OMR","QAR","BHD","KWD","UNKNOWN"],
  MATCH_STATE:["EXACT","PARTIAL","CONFLICT","MISSING","UNKNOWN","VERIFIED","UNVERIFIED"],
@@ -22,6 +23,7 @@ const enumValues:Partial<Record<GovernorObservation["field"],readonly string[]>>
 };
 function project(o:GovernorObservation):GovernorObservation|null{
  if(!observationId.test(o.id)||!entityId.test(o.entity)||!digest.test(o.sourceVersion)||!kinds.includes(o.kind)||!fields.includes(o.field)||!Number.isInteger(o.revision)||o.revision<0||o.revision>999999)return null;
+ if(o.field==="INPUT_FAILURE"&&o.kind!=="TOOL_HISTORY")return null;
  const e=enumValues[o.field];
  if(e?typeof o.value!=="string"||!e.includes(o.value):typeof o.value!=="number"||!Number.isFinite(o.value)||o.value<0||o.value>1e12)return null;
  if(o.field.endsWith("_COUNT")&&!Number.isSafeInteger(o.value))return null;

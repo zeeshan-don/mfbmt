@@ -1,3 +1,4 @@
+import { recordBillableEnquiryUsage } from "../billing/enquiryMeter";
 import {createHash} from "node:crypto";
 import type {Prisma} from "@prisma/client";
 import {z} from "zod";
@@ -10,6 +11,8 @@ import {JOB_TYPES} from "../constants";
 import {enqueueJob} from "../workflow/jobs";
 import {nextNumber} from "../workflow/sequences";
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
+import {authoredQuoteRevisionEvidence} from "./caseQuoteRevision";
+import {currentCustomerDeliveryLocation,currentCustomerQuoteCurrency,rfqCustomerTermSourceSelect} from "../unattended/rfqCustomerTerms";
 
 type Tx=Prisma.TransactionClient;
 type Job={jobId:string;workerId:string;attempt:number;enquiryId:string};
@@ -112,34 +115,45 @@ export async function recordCaseDisposition(tx:Tx,org:string,j:Job,source:{sourc
  const mark=await readCaseTriage(tx,org,j.enquiryId,source.sourceId);
  const current=await (await import("./responsesAgent")).caseRequestSource(tx,org,j);
  if(!mark||!current.data||current.version!==source.sourceVersion||current.data.sourceId!==source.sourceId||current.data.body!==source.body||!current.data.body.includes(d.sourceQuote))throw Error("TRIAGE_EVIDENCE_NOT_CURRENT");
- if(current.data.attachments.length&&["DEMAND","NON_DEMAND"].includes(d.disposition)){
+ // A prior-quote request which has fallen through into neutral intake is not
+ // proof of a new procurement demand. Even an erroneous DEMAND proposal quoting
+ // a genuine product line must not promote the revision table. Retain the full
+ // source for reconciliation, including any mixed/possibly new product rows.
+ const revisionEvidence=d.disposition==="DEMAND"?authoredQuoteRevisionEvidence(current.data.body):null;
+ const disposition=revisionEvidence?"MIXED":d.disposition;
+ if(current.data.attachments.length&&["DEMAND","NON_DEMAND"].includes(disposition)){
   const row=await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.case.v2:"+j.enquiryId},select:{value:true}});
   const memory=parseJson<{history?:Array<{event?:string;version?:string;action?:string;code?:string;ok?:boolean;refs?:string[]}>}>(row?.value??null,{});
   // The source version pins the complete stable (id, digest, byte length) manifest.
   if(!current.data.attachments.every(a=>memory.history?.some(r=>r.ok===true&&r.event===source.sourceId&&r.version===current.version&&r.action==="inspect_original_attachment"&&((["ORIGINAL_RASTER_EVIDENCE","ORIGINAL_CELL_EVIDENCE"].includes(r.code??"")&&r.refs?.includes(a.id))||(r.code==="ORIGINAL_VERIFIED_DECORATION"&&r.refs?.length===3&&r.refs[0]===source.sourceId&&r.refs[1]===a.id&&r.refs[2]===a.sha256)))))throw Error("TRIAGE_ORIGINAL_INSPECTION_REQUIRED");
  }
- const quoteHash=hash(d.sourceQuote);
- if(mark.state!=="PENDING"){if(mark.state===d.disposition&&mark.quoteHash===quoteHash&&mark.sourceVersion===current.version)return {ok:true,code:"TRIAGE_"+mark.state};throw Error("TRIAGE_DISPOSITION_ALREADY_RECORDED");}
- const newMark={...mark,state:d.disposition,sourceVersion:current.version,quoteHash};
+ const quoteHash=hash(revisionEvidence??d.sourceQuote);
+ if(mark.state!=="PENDING"){if(mark.state===disposition&&mark.quoteHash===quoteHash&&mark.sourceVersion===current.version)return {ok:true,code:"TRIAGE_"+mark.state};throw Error("TRIAGE_DISPOSITION_ALREADY_RECORDED");}
+ const newMark={...mark,state:disposition,sourceVersion:current.version,quoteHash};
  await tx.appSetting.update({where:{organizationId_key:{organizationId:org,key:caseTriageKey(j.enquiryId)}},data:{value:JSON.stringify(newMark)}});
- const active=d.disposition==="DEMAND",neg=d.disposition==="NON_DEMAND";
- const updated=await tx.message.updateMany({where:{id:source.sourceId,enquiryId:j.enquiryId,organizationId:org,bodyRetained:true,processingStatus:"PROCESSING",classificationSource:null},data:{classification:active?"RFQ":neg?"BUSINESS_OTHER":"UNCLEAR",classificationSource:"ai",classificationReason:"Case source disposition: "+d.disposition,processingStatus:active?"PROCESSING":neg?"PROCESSED":"NEEDS_REVIEW"}});
+ const active=disposition==="DEMAND",neg=disposition==="NON_DEMAND";
+ const updated=await tx.message.updateMany({where:{id:source.sourceId,enquiryId:j.enquiryId,organizationId:org,bodyRetained:true,processingStatus:"PROCESSING",classificationSource:null},data:{classification:active?"RFQ":neg?"BUSINESS_OTHER":"UNCLEAR",classificationSource:"ai",classificationReason:revisionEvidence?"Current quotation revision has no verified existing quote link; retain current evidence for reconciliation before new demand.":"Case source disposition: "+disposition,processingStatus:active?"PROCESSING":neg?"PROCESSED":"NEEDS_REVIEW"}});
  if(updated.count!==1)throw Error("TRIAGE_OWNER_OR_SOURCE_CHANGED");
+ if(active){const enq=await tx.enquiry.findFirst({where:{id:j.enquiryId,organizationId:org},select:{publicRef:true,channel:true,status:true}});if(enq)await recordBillableEnquiryUsage({organizationId:org,enquiryId:j.enquiryId,publicRef:enq.publicRef,channel:enq.channel,sourceMessageId:source.sourceId,classification:"DEMAND",status:enq.status,demandKind:"DEMAND"},tx);}
  // Carry an existing buyer's address into the commercial lifecycle only after a real demand verdict.
  // Never copy a model argument, Reply-To, a thread participant, a supplier, or an unverified first contact.
  let verifiedCustomer:string|undefined;
+ let deliveryLocation:string|undefined,currency:string|undefined;
  if(active){
-  const m=await readSource(tx,org,source.sourceId),e=await tx.enquiry.findFirst({where:{id:j.enquiryId,organizationId:org},select:{contactId:true,customerEmail:true}});
+  const m=await readSource(tx,org,source.sourceId),e=await tx.enquiry.findFirst({where:{id:j.enquiryId,organizationId:org},select:{contactId:true,customerEmail:true,currency:true,deliveryLocation:true,...rfqCustomerTermSourceSelect}});
   if(m?.channel==="EMAIL"&&e?.contactId){
    const addr=parseEmailAddress(m.fromAddress);
    const contacts=addr?await tx.contact.findMany({where:{organizationId:org,email:{equals:addr,mode:"insensitive"}},select:{id:true,kind:true,email:true},take:2}):[];
    if(contacts.length===1&&contacts[0].kind==="CUSTOMER"&&contacts[0].id===e.contactId&&parseEmailAddress(contacts[0].email)===addr){
     if(e.customerEmail&&parseEmailAddress(e.customerEmail)!==addr)throw Error("TRIAGE_OWNER_OR_SOURCE_CHANGED");
     verifiedCustomer=addr;
+    const location=currentCustomerDeliveryLocation(e),requestedCurrency=currentCustomerQuoteCurrency(e);
+    if(location&&e.deliveryLocation&&e.deliveryLocation!==location||requestedCurrency&&e.currency&&e.currency!==requestedCurrency)throw Error("TRIAGE_COMMERCIAL_TERMS_CONFLICT");
+    deliveryLocation=location??undefined;currency=requestedCurrency??undefined;
    }
   }
  }
- await tx.enquiry.update({where:{id:j.enquiryId},data:{classification:active?"RFQ":neg?"BUSINESS_OTHER":"UNCLEAR",customerEmail:verifiedCustomer,status:active?"EXTRACTING":neg?"IGNORED":"NEEDS_REVIEW",requiresReview:!active&&!neg}});
- await tx.sourcingEvent.create({data:{organizationId:org,enquiryId:j.enquiryId,type:"PROC_CASE_DISPOSITION",payloadJson:JSON.stringify({sourceId:source.sourceId,sourceVersion:current.version,disposition:d.disposition,quoteHash})}});
- return {ok:true,code:"TRIAGE_"+d.disposition};
+ await tx.enquiry.update({where:{id:j.enquiryId},data:{classification:active?"RFQ":neg?"BUSINESS_OTHER":"UNCLEAR",customerEmail:verifiedCustomer,deliveryLocation,currency,status:active?"EXTRACTING":neg?"IGNORED":"NEEDS_REVIEW",requiresReview:!active&&!neg}});
+ await tx.sourcingEvent.create({data:{organizationId:org,enquiryId:j.enquiryId,type:"PROC_CASE_DISPOSITION",payloadJson:JSON.stringify({sourceId:source.sourceId,sourceVersion:current.version,disposition,quoteHash,...(deliveryLocation||currency?{authoredCommercialTerms:{deliveryLocation,currency}}:{}),...(revisionEvidence?{requestedDisposition:d.disposition,reason:"UNBOUND_AUTHORED_QUOTATION_REVISION"}:{})})}});
+ return {ok:true,code:"TRIAGE_"+disposition,...(revisionEvidence?{reason:"UNBOUND_AUTHORED_QUOTATION_REVISION"}:{})};
 }

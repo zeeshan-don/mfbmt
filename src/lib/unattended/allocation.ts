@@ -1,3 +1,4 @@
+import { parseIndustrialSpecJson } from "../catalog/industrialSpec";
 import { allocateLandedMinor, type CostBasket } from "./basketCost";
 import { priceStandardFreight, standardFreightFromVersion, type StandardFreightPrice } from "./standardFreight";
 import { expressFeeFromVersion, loadExpressConversions, priceExpressFee, type ExpressPriceEvidence } from "./expressFee";
@@ -349,6 +350,10 @@ export async function computeAllocationCandidate(
       quantity: line.item.quantity ?? 0,
       stockCovered: line.stockQty,
       currency: "AED",
+      mandatoryBrand:
+        (line.item as { brand?: string | null }).brand?.trim() ||
+        parseIndustrialSpecJson((line.item as { industrialSpecJson?: string | null }).industrialSpecJson)?.attributes.manufacturer?.trim() ||
+        null,
     }));
   const sourcingLineIds = new Set(
     planLines.filter((line) => line.toSource > 0).map((line) => line.item.id),

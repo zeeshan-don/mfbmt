@@ -108,6 +108,7 @@ const mock = vi.hoisted(() => ({
   review: vi.fn(),
   transport: vi.fn(),
   db: {
+    appSetting: { findFirst: vi.fn().mockResolvedValue(null) },
     sourcingPolicy: { findFirst: vi.fn() },
     sourcingMessage: { findMany: vi.fn(), findFirst: vi.fn(), updateMany: vi.fn(), update: vi.fn() },
     sourcingBatch: { findFirst: vi.fn(), updateMany: vi.fn() },

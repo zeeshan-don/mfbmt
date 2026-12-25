@@ -328,6 +328,30 @@ export async function ingestUnattendedSupplierReply(
       // Sales must continue to the customer intake paths.
       const knownSupplier = await findSupplierBySenderEmail(from);
       if (!knownSupplier) return null;
+      // A company can legitimately be both our customer and our supplier. A Sales
+      // message from its single, exact CUSTOMER contact is not a supplier reply
+      // merely because the address is in the supplier catalogue. Keep every
+      // positive / ambiguous supplier reference on the existing hold path.
+      const buyerContacts = await db.contact.findMany({
+        where: { email: { equals: from, mode: "insensitive" } },
+        select: { kind: true }, take: 2,
+      });
+      if (buyerContacts.length === 1 && buyerContacts[0].kind === "CUSTOMER" &&
+          !threadEvidence && !/ARGUS-RFQ\s*:/i.test((input.subject ?? "") + "\n" + (input.body ?? ""))) {
+        const refs = [input.inReplyTo, input.references]
+          .flatMap(value => (value ?? "").split(/[\s,<>]+/))
+          .map(value => value.trim()).filter(value => value.length > 3);
+        const [existingThread, existingSentRef] = await Promise.all([
+          input.providerThreadId ? db.supplierThread.findFirst({
+            where: { providerThreadId: input.providerThreadId }, select: { id: true },
+          }) : null,
+          refs.length ? db.sourcingMessage.findFirst({
+            where: { providerMessageId: { in: [...new Set(refs.flatMap(value => [value, "<" + value + ">"]))] }, status: "SENT", kind: { in: ["RFQ_INITIAL", "RFQ_AMENDMENT", "NEGOTIATION", "CLARIFICATION"] } },
+            select: { id: true },
+          }) : null,
+        ]);
+        if (!existingThread && !existingSentRef) return null;
+      }
       await supervise({
         subjectType: "SupplierReply",
         subjectId: input.externalMessageId,

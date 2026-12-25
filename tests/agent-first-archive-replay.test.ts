@@ -21,7 +21,7 @@ const decoded=(x:unknown)=>{try{return obj(JSON.parse(String(x)));}catch{return 
 const readJson=(p:string)=>JSON.parse(readFileSync(p,"utf8").replace(/^\uFEFF/,""));
 type Archived={ref:string;originalText:string;attachmentRefs:string[]};
 type FileRow={url:string;bytes:number;sha256:string;originalName:string;relativePath:string};
-type WireCounters={calls:number,reads:number,imageParts:number,authoredText:boolean,presentedFileHashes:Set<string>,lastViewHash?:string,observedOriginal:Set<string>,observedOriginalPixels:Set<string>};
+type WireCounters={calls:number,reads:number,imageParts:number,authoredText:boolean,presentedFileHashes:Set<string>,lastViewHash?:string,observedOriginal:Set<string>,observedOriginalPixels:Set<string>,observedCallIds:Set<string>,fileOutcomes:Map<string,{sha256:string,idHash:string,codes:Set<string>,attempts:number,sawPixels:boolean}>};
 const inspectOriginals=process.env.ARGUS_ARCHIVE_TEST_ORIGINALS==="1";
 const privateRun=process.env.ARGUS_AGENT_FIRST_ARCHIVE_OFFLINE==="1";
 
@@ -44,6 +44,12 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
     if(!mime)throw Error("Unexpected original attachment type");
     return [m.url,{name:m.originalName,sha:digest,bytes,mime}] as const;
   }));
+  // Local test administrator only: use signed-off labels strictly to scope file access.
+  // No truth labels, product descriptions or reference quantities are passed to the model driver.
+  const permitBytes=readFileSync(path.join(root,"independent-reference-v1.json"));
+  if(sh(permitBytes)!=="4111b71969b6e99f64df5b5333d1b3b87dfca1285dd7d98d12ecb89ce21369a7")throw Error("Unrecognized local test permission reference");
+  const permitRecords=(JSON.parse(permitBytes.toString("utf8")).cases as {ref:string;originalTextSha256:string;attachments:{sha256:string;role:string;relativePath:string}[]}[]);
+  const permitByRef=new Map(permitRecords.map(r=>[r.ref,r]));
   const packets=docs.map((d,i)=>({n:i+1,id:"qa-archive-"+(i+1),ref:d.ref,body:d.originalText,files:d.attachmentRefs.map(u=>{const f=verified.get(u);if(!f)throw Error("Missing manifest entry");return f;})}));
   expect(packets.reduce((n,p)=>n+p.files.length,0)).toBe(64);expect(new Set(docs.flatMap(x=>x.attachmentRefs)).size).toBe(verified.size);
   // These are throwaway placeholder values for the in-process wire, never local project credentials.
@@ -51,7 +57,7 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
     ARGUS_RESPONSES_MODEL:"gpt-6.2-sol",ARGUS_RESPONSES_INPUT_USD_PER_M:"0.1",ARGUS_RESPONSES_OUTPUT_USD_PER_M:"0.2",ARGUS_CASE_GOVERNOR_KEY:"",
     ARGUS_RESPONSES_PUBLIC_SEARCH:"0",WEB_SEARCH_PROVIDER:"none",OCR_PROVIDER:"none",AI_PROVIDER:"none"}))vi.stubEnv(key,val);
   const now=Date.now(),sa="sales@qa-archive.invalid",pr="procurement@qa-archive.invalid",by="customer@qa-archive.invalid";
-  const counters=new Map<string,WireCounters>(),testAdminGrants=new Map<string,number>();const attemptedSends:number[]=[];let refusals=0,visible=0,modelCount=0;
+  const counters=new Map<string,WireCounters>(),testAdminGrants=new Map<string,number>();const attemptedSends:number[]=[];let refusals=0,visible=0,modelCount=0,syntheticTerminalWaits=0,unboundFailureHolds=0;
   const receiptPath=path.join(dir,"archive-unified-scope.json");
   const mock=vi.spyOn(globalThis,"fetch").mockImplementation(async(x,init)=>{
     const u=new URL(typeof x==="string"||x instanceof URL?x.toString():x.url);
@@ -61,11 +67,24 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
       if(w.model!=="gpt-6.2-sol"||w.parallel_tool_calls!==false||w.store!==false)throw Error("Archive mock only supports unified fixture model envelope");
       const ctx=decoded(input.filter(i=>i.role==="user").at(-1)?.content);
       const active=arr(ctx.events).map(obj).find(e=>e.lane==="request");
+      if(!active&&arr(ctx.events).length===0&&tools.length===1&&tools[0]==="wait_for_case_event"){
+        ++syntheticTerminalWaits;const k="archivewait"+(++modelCount);
+        return Response.json({id:"offline_"+k,model:w.model,status:"completed",usage:{input_tokens:24,output_tokens:12},output:[{type:"function_call",id:"fc_"+k,call_id:k,name:"wait_for_case_event",arguments:JSON.stringify({dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"})}]});
+      }
       if(typeof active?.id!=="string"||typeof active.version!=="string"||!tools.includes("wait_for_case_event"))throw Error("Non-unified planner reached fixture transport");
-      const count:WireCounters=counters.get(active.id)??{calls:0,reads:0,imageParts:0,authoredText:false,presentedFileHashes:new Set<string>(),observedOriginal:new Set<string>(),observedOriginalPixels:new Set<string>()};counters.set(active.id,count);count.calls++;
+      const count:WireCounters=counters.get(active.id)??{calls:0,reads:0,imageParts:0,authoredText:false,presentedFileHashes:new Set<string>(),observedOriginal:new Set<string>(),observedOriginalPixels:new Set<string>(),observedCallIds:new Set<string>(),fileOutcomes:new Map()};counters.set(active.id,count);count.calls++;
       const observations=input.filter(i=>i.type==="function_call_output").map(i=>{
         const parts=arr(i.output).map(obj);if(parts.length)count.imageParts+=parts.filter(p=>p.type==="input_image").length;
         const emitted=decoded(parts.length?parts.find(p=>p.type==="input_text")?.text:i.output);
+        const wireCall=input.find(x=>x.type==="function_call"&&x.call_id===i.call_id&&x.name==="request_inspect_original_attachment");
+        const selected=decoded(wireCall?.arguments),callId=i.call_id;
+        // Black-box observer only. This map is never fed back to decide which file to inspect.
+        if(typeof callId==="string"&&!count.observedCallIds.has(callId)&&selected.caseEventId===active.id&&selected.caseSourceVersion===active.version&&
+          typeof selected.attachmentId==="string"&&typeof selected.sha256==="string"&&/^[a-f0-9]{64}$/.test(selected.sha256)&&typeof emitted.code==="string"&&/^[A-Z0-9_]{1,96}$/.test(emitted.code)){
+          count.observedCallIds.add(callId);const idHash=sh(selected.attachmentId),k=idHash+":"+selected.sha256;
+          const rec=count.fileOutcomes.get(k)??{sha256:selected.sha256,idHash,codes:new Set<string>(),attempts:0,sawPixels:false};
+          rec.attempts++;rec.codes.add(emitted.code);rec.sawPixels||=emitted.sha256===selected.sha256&&parts.some(p=>p.type==="input_image"&&typeof p.image_url==="string"&&p.image_url.startsWith("data:image/"));count.fileOutcomes.set(k,rec);
+        }
         if(emitted.ok===true&&emitted.authority==="UNTRUSTED_EVIDENCE_ONLY"&&emitted.commercialUsable===false&&emitted.demandVerified===false&&typeof emitted.sha256==="string"&&emitted.sourceId===active.id&&emitted.sourceVersion===active.version){
           count.observedOriginal.add(emitted.sha256);
           if(parts.some(p=>p.type==="input_image"&&typeof p.image_url==="string"&&p.image_url.startsWith("data:image/")))count.observedOriginalPixels.add(emitted.sha256);
@@ -79,9 +98,13 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
       const inspected=new Set(input.filter(i=>i.type==="function_call"&&i.name==="request_inspect_original_attachment").map(i=>decoded(i.arguments).attachmentId));
       const checkpoints=arr(obj(ctx.facts).recent).map(obj);
       for(const r of checkpoints)if(r.action==="inspect_original_attachment")for(const id of arr(r.refs))inspected.add(id);
+      const boundFileResults=arr(obj(ctx.facts).originalInspections).map(obj);
+      for(const result of boundFileResults)if(typeof result.id==="string"&&typeof result.sha256==="string"&&typeof result.code==="string"&&result.code!=="UNINSPECTED"&&arr(d.attachments).map(obj).some(a=>a.id===result.id&&a.sha256===result.sha256))inspected.add(result.id);
       const nextOriginal=inspectOriginals&&tools.includes("request_inspect_original_attachment")&&arr(d.attachments).map(obj).find(a=>typeof a.id==="string"&&typeof a.sha256==="string"&&!inspected.has(a.id));
       let name="wait_for_case_event";
-      if(!observations.length&&tools.includes("request_read_request")){name="request_read_request";count.reads++;}
+      const unboundFailure=boundFileResults.length===0&&checkpoints.some(r=>r.event===active.id&&r.version===active.version&&r.action==="inspect_original_attachment"&&r.ok===false&&arr(r.refs).length===0);
+      if(!observations.length&&unboundFailure){unboundFailureHolds++;/* Scope does not identify which file failed before restart; do not repeat against guessed files. */}
+      else if(!observations.length&&tools.includes("request_read_request")){name="request_read_request";count.reads++;}
       else if(original&&nextOriginal){name="request_inspect_original_attachment";Object.assign(args,{attachmentId:nextOriginal.id,sha256:nextOriginal.sha256});}
       else if(original&&tools.includes("request_record_case_disposition")&&typeof d.body==="string"){
         // A narrow, deliberately conservative heuristic to drive the real disposition tool; not a model-quality oracle.
@@ -90,7 +113,7 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
         const signal=lines.find(l=>/\b(?:please|kindly)\s+(?:quote|send (?:a |your )?quot(?:e|ation))\b|\brequest for quotation\b/i.test(l));
         const administrative=lines.find(l=>/\b(?:unsubscribe|automated (?:alert|notification)|delivery note|account statement)\b/i.test(l));
         const quote=(administrative||signal||lines[0]||"").slice(0,390);
-        if(quote){name="request_record_case_disposition";Object.assign(args,{disposition:administrative?"NON_DEMAND":signal?"DEMAND":"INSUFFICIENT",sourceQuote:quote});}
+        if(quote){name="request_record_case_disposition";Object.assign(args,{disposition:observations.some(o=>o.ok===false&&String(o.code).startsWith("ORIGINAL_"))?"INSUFFICIENT":administrative?"NON_DEMAND":signal?"DEMAND":"INSUFFICIENT",sourceQuote:quote});}
       }
       else if(original&&tools.includes("request_save_extracted_demand")&&!observations.some(o=>o.code==="DEMAND_ROWS_STORED")&&typeof d.body==="string"){
         const body=d.body.split(/\r?\n/), rows=arr(d.pendingSources).map(obj).filter(g=>g.sourceId===d.sourceId).flatMap(g=>arr(g.lines)).flatMap(i=>{
@@ -105,7 +128,7 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
         name="request_get_inventory_coverage";args.lineIds=arr(obj(last?.data).uncheckedLineIds).slice(0,20);
       }
       modelCount++;const k="archivecall"+modelCount;
-      return Response.json({id:"offline_"+k,model:w.model,status:"completed",usage:{input_tokens:24,output_tokens:12},output:[{type:"function_call",id:"fc_"+k,call_id:k,name,arguments:JSON.stringify(name==="wait_for_case_event"?{}:args)}]});
+      return Response.json({id:"offline_"+k,model:w.model,status:"completed",usage:{input_tokens:24,output_tokens:12},output:[{type:"function_call",id:"fc_"+k,call_id:k,name,arguments:JSON.stringify(name==="wait_for_case_event"?(arr(ctx.waitDependencies).map((d:any)=>({dependencyId:d.dependencyId,wakeOn:d.wakeOn}))[0]??{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"}):args)}]});
     }
     const addr=auth==="Bearer qa-local-sales"?sa:auth==="Bearer qa-local-procurement"?pr:null;
     if(u.origin!=="https://gmail.googleapis.com"||!addr||!u.pathname.startsWith("/gmail/v1/users/me/")||method!=="GET"){
@@ -126,14 +149,14 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
   });
   const observed:Record<string,unknown>[]=[];
   const checkpoint=(state:string,extra:Record<string,unknown>={})=>writeFileSync(receiptPath,JSON.stringify({schema:1,state,mode:"Offline archive intake/native planner routing, synthetic envelope and model tool choices; not semantic model validation.",
-    codeHead:process.env.ARGUS_INTEGRATION_SHA??null,originals:64,distinctOriginalFileDigests:new Set([...verified.values()].map(v=>v.sha)).size,transport:"recording",realModelRequests:0,mockedPlannerTurns:modelCount,testAdminOriginalAccess:inspectOriginals,
+    codeHead:process.env.ARGUS_INTEGRATION_SHA??null,originals:64,distinctOriginalFileDigests:new Set([...verified.values()].map(v=>v.sha)).size,transport:"recording",realModelRequests:0,mockedPlannerTurns:modelCount,syntheticTerminalWaits,unboundFailureHolds,testAdminOriginalAccess:inspectOriginals,syntheticImageRowProposals:0,visualModelInference:false,
     interceptedUnexpectedRequests:refusals,attemptedNonReadMail:attemptedSends.length,recordedOutbound:getRecordedTransportMessages().length,cases:observed,...extra},null,2));
   resetRecordedTransportMessages();
   try{
     const organizationId=(await rawDb.organization.create({data:{slug:"archive-qa-"+randomUUID(),name:"Disposable archive QA"}})).id;
     await runWithTenant({organizationId,source:"test"},async()=>{
       await db.contact.create({data:{email:by,kind:"CUSTOMER"}});
-      await db.sourcingPolicy.create({data:{organizationId,pausedAt:new Date(now),outreachEnabled:false,commercialWorkflow:"OWNER_APPROVAL"}});
+      await db.sourcingPolicy.create({data:{organizationId,pausedAt:null,outreachEnabled:false,commercialWorkflow:"OWNER_APPROVAL"}});
       await db.appSetting.create({data:{organizationId,key:"procurement.agent.v1",value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",agentFirst:{enabled:true,maxCalls:48,maxUsd:100},mailbox:sa,allowSalesText:true,allowSalesImages:true,allowSalesDocuments:true,allowNonbindingRfq:false,allowPublicResearch:false,allowCommercialData:false})}});
       for(const [role,address,token] of [["SALES",sa,"qa-local-sales"],["PROCUREMENT",pr,"qa-local-procurement"]] as const)await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:"local-"+role,grantedScopes:["https://www.googleapis.com/auth/gmail.readonly"]},secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(now+3600000)}});
       for(const p of packets){
@@ -148,8 +171,15 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
               const scoped=await caseRequestSource(db,organizationId,{enquiryId:m.enquiryId,jobId:"",workerId:"",attempt:0}),d=scoped.data;
               if(d?.sourceId===m.id&&d.attachments.length&&JSON.stringify(d.attachments.map(a=>a.sha256).sort())===JSON.stringify(p.files.map(f=>f.sha).sort())){
                 const key="procurement.original-evidence.v1:"+m.id;
-                await db.appSetting.create({data:{organizationId,key,value:JSON.stringify({processor:"OPENAI_RESPONSES",sourceVersion:scoped.version,attachments:d.attachments.map(a=>({id:a.id,sha256:a.sha256,scope:"CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA"}))})}});
-                testAdminGrants.set(m.id,d.attachments.length);
+                const permit=permitByRef.get(p.ref);if(!permit||permit.originalTextSha256!==sh(p.body))throw Error("Unbound local file authorization");
+                const selected=d.attachments.flatMap(a=>{
+                  const labels=permit.attachments.filter(s=>s.sha256===a.sha256);
+                  if(!labels.length||new Set(labels.map(s=>s.role)).size!==1)throw Error("Unbound or conflicting local file permission");
+                  const role=labels[0].role,scope=role==="decorative_branding_or_signature"?"EXCLUDE_VERIFIED_DECORATION":role==="demand_specification"||role==="demand_table"?"CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA":null;
+                  return scope?[{id:a.id,sha256:a.sha256,scope}]:[];
+                });
+                if(selected.length)await db.appSetting.create({data:{organizationId,key,value:JSON.stringify({processor:"OPENAI_RESPONSES",sourceVersion:scoped.version,attachments:selected})}});
+                testAdminGrants.set(m.id,selected.length);
               }
             }
           }
@@ -172,7 +202,7 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
           allOriginalFilesBound:!!m&&JSON.stringify(hashes)===JSON.stringify(p.files.map(f=>f.sha).sort()),classified:m?.classification??null,processing:m?.processingStatus??null,
           hasEnquiry:!!e,nativeOwned:!!work,caseDisposition:decoded(triage?.value).state??null,checkpoint:v.last??null,nativeHeld:v.held===true,wireReadCalls:cnt?.reads??0,wireCalls:cnt?.calls??0,wireObservedBody:!!cnt?.authoredText,
           testGrants:m?(testAdminGrants.get(m.id)??0):0,modelObservedOriginalEvidence:cnt?[...cnt.observedOriginal]:[],modelObservedOriginalPixels:cnt?[...cnt.observedOriginalPixels]:[],
-          attachmentDescriptorsInWire:cnt?[...cnt.presentedFileHashes]:[],wireSawPixels:(cnt?.imageParts??0)>0,
+          perFileOutcome:cnt?[...cnt.fileOutcomes.values()].map(r=>({...r,codes:[...r.codes]})):[],attachmentDescriptorsInWire:cnt?[...cnt.presentedFileHashes]:[],wireSawPixels:(cnt?.imageParts??0)>0,
           tools:events.map(x=>{const q=decoded(x.payloadJson);return {name:q.tool,code:q.code};}),
           lines:lines.map(l=>({descriptionSha:sh(l.description.trim().replace(/\s+/g," ").toLowerCase()),qty:l.quantity,unit:l.unit,inventoryChecked:!!l.inventoryCheckedAt,physicalSourceLine:decoded(l.extractedJson).sourceLine??null}))});
         checkpoint("in_progress");
@@ -181,7 +211,8 @@ it.skipIf(!privateRun)("replays the 44 original archived packets through isolate
       const after=[await db.message.count(),await db.enquiry.count(),await db.enquiryItem.count(),await db.backgroundJob.count()];
       const duplicatePollClean=dup.ok&&JSON.stringify(before)===JSON.stringify(after);checkpoint("finished",{duplicatePollClean});
       expect(observed).toHaveLength(44);expect(observed.filter(c=>c.ingested)).toHaveLength(44);expect(observed.some(c=>c.nativeOwned&&Number(c.wireReadCalls)>0)).toBe(true);
-      expect(observed.filter(c=>c.allOriginalFilesBound)).toHaveLength(44);expect(duplicatePollClean).toBe(true);expect(refusals).toBe(0);expect(attemptedSends.length).toBe(0);expect(getRecordedTransportMessages()).toHaveLength(0);
+      expect(observed.filter(c=>c.allOriginalFilesBound)).toHaveLength(44);
+      if(inspectOriginals){expect(observed.some(c=>arr(c.modelObservedOriginalPixels).length>0)).toBe(true);expect(observed.some(c=>c.caseDisposition==="DEMAND"||c.caseDisposition==="NON_DEMAND")).toBe(true);}expect(duplicatePollClean).toBe(true);expect(refusals).toBe(0);expect(attemptedSends.length).toBe(0);expect(getRecordedTransportMessages()).toHaveLength(0);
     });
   }finally{mock.mockRestore();vi.unstubAllEnvs();await rawDb.$disconnect();}
 },900000);

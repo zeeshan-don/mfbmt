@@ -31,7 +31,7 @@ async function fixture(f:(x:FixtureState)=>Promise<void>,grouped=false){
    direction:"INBOUND",fromAddress:x.buyer.email,bodyRetained:true,body:x.message.body,subject:x.message.subject,classification:"RFQ",processingStatus:"PROCESSED",
    bodyHash:createHash("sha256").update(x.message.body).digest("hex")}});
   // The current fixture is an independently parsed 3-column schedule.
-  const lines=await Promise.all(x.lines.map(async ({id:fixtureId,...line})=>{
+  const lines=await Promise.all(x.lines.map(async ({id:_fixtureId,...line})=>{
    const evidence=JSON.parse(line.extractedJson);evidence.procurementEvidence.sourceDocumentId=m.id;
    const key=JSON.parse(line.sourceKey);key[0]=m.id;
    return db.enquiryItem.create({data:{...line,organizationId:tenant.id,enquiryId:e.id,sourceKey:JSON.stringify(key),

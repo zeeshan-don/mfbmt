@@ -1,3 +1,4 @@
+import { recordBillableEnquiryUsage } from "../billing/enquiryMeter";
 import { db } from "../db";
 import { assertExactBodyReplay, EXACT_BODY_REPLAY_ACTION, exactBodySourceFingerprint, rejectExactBodyReplay, type ExactBodyReplayConfirmation } from "./exactBodyReplay";
 import { writeAudit } from "../audit";
@@ -687,6 +688,17 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
                   : null,
       },
     });
+    if (cls === "RFQ") {
+      await recordBillableEnquiryUsage({
+        enquiryId: enquiry.id,
+        publicRef: enquiry.publicRef,
+        channel: message.channel,
+        sourceMessageId: message.id,
+        classification: cls,
+        status: enquiry.status,
+        demandKind: "DEMAND",
+      }).catch(() => undefined);
+    }
 
     await db.message.update({
       where: { id: message.id },

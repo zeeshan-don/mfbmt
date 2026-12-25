@@ -1,0 +1,94 @@
+import {randomUUID,createHash} from "node:crypto";
+import {expect,it,vi} from "vitest";
+import {rawDb,db} from "../src/lib/db";
+import {runWithTenant} from "../src/lib/tenant";
+import {caseRequestSource} from "../src/lib/procurement/responsesAgent";
+import {buildPlanPayload,dispatchPendingForEnquiry} from "../src/lib/unattended/planning";
+import {inspectCaseShortlist,selectCaseShortlist,projectCaseShortlist} from "../src/lib/procurement/caseShortlist";
+import {sourcingCall,caseRfqPlanDigest} from "../src/lib/procurement/responsesSourcing";
+import {currentOutreachGrant} from "../src/lib/procurement/outreachGrant";
+import {STANDING_OUTREACH_POLICY_KEY} from "../src/lib/procurement/durableOutreachGrant";
+import {captureResponsesReply} from "../src/lib/procurement/responsesReply";
+import {queueProposalFollowup,dispatchProposalFollowup} from "../src/lib/procurement/responsesNegotiation";
+const send=vi.hoisted(()=>vi.fn());
+vi.mock("../src/lib/email/send",async importOriginal=>({...await importOriginal<typeof import("../src/lib/email/send")>(),sendEmail:send}));
+vi.mock("../src/lib/email/mailboxes",async importOriginal=>({...await importOriginal<typeof import("../src/lib/email/mailboxes")>(),mailboxSenderForRole:async()=> "proc@buyer.invalid",mailboxAddressForRole:async()=> "proc@buyer.invalid",resolveSendMailbox:async()=>({mode:"SPLIT",ok:true,role:"PROCUREMENT",provider:"gmail",providerKey:"GMAIL",address:"proc@buyer.invalid",token:"fixture",sendingEnabled:true})}));
+const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
+it.skipIf(process.env.ARGUS_DURABLE_OUTREACH_TEST!=="1").each([false,true])("pins real DB grant and dispatches exact verified operations (provider accepted=%s)",async accepted=>{
+ const u=new URL(process.env.DATABASE_URL??"invalid://none");if(u.hostname!=="127.0.0.1"||!/^\/argus_vt_[0-9a-f]{12}_test_/.test(u.pathname)||process.env.ARGUS_TRANSPORT!=="recording"||!process.env.NODE_OPTIONS?.includes("integration-net-fence.cjs"))throw Error("Fenced disposable DB required");
+ const fetch=vi.spyOn(globalThis,"fetch").mockImplementation(async()=>{throw Error("No network permitted")});
+ const org=(await rawDb.organization.create({data:{slug:"durable-"+randomUUID(),name:"Industrial fixture"}})).id;
+ const sender="proc@buyer.invalid",recipient="sales@supplier.invalid",sales="sales@buyer.invalid";
+ try{
+  vi.stubEnv("NODE_ENV","development");vi.stubEnv("ARGUS_TRANSPORT","live");vi.stubEnv("ARGUS_AGENT_FIRST_ENABLED","1");vi.stubEnv("ARGUS_RESPONSES_ENABLED","1");vi.stubEnv("ARGUS_RESPONSES_OUTREACH_GRANT",undefined);vi.stubEnv("ARGUS_CONTROLLED_MAIL_ROUTE",undefined);
+  send.mockReset();send.mockResolvedValue(accepted?{ok:true,providerIds:{messageId:"fixture-native-rfq",threadId:"fixture-native-thread"}}:{ok:false,uncertain:true,error:"Synthetic lost acknowledgement"});
+  await runWithTenant({organizationId:org,source:"test"},async()=>{
+   const mbox=await db.mailboxConnection.create({data:{organizationId:org,status:"CONNECTED",provider:"GMAIL",role:"SALES",address:sales}});
+   const proc=await db.mailboxConnection.create({data:{organizationId:org,status:"CONNECTED",provider:"GMAIL",role:"PROCUREMENT",address:sender}});
+   const owner=await db.user.create({data:{organizationId:org,email:"owner@buyer.invalid",name:"Fixture owner",passwordHash:"fixture",role:"OWNER"}});
+   const buyer=await db.contact.create({data:{email:"buyer@a.invalid",kind:"CUSTOMER"}});
+   await db.sourcingPolicy.create({data:{organizationId:org,outreachEnabled:true,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",followUpEnabled:true,negotiationEnabled:true,maxNegotiationRounds:2}});
+   await db.appSetting.create({data:{organizationId:org,key:"procurement.agent.v1",value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",allowSalesText:true,allowProcurementText:true,allowNonbindingRfq:true,mailbox:sales,procurementMailbox:sender,agentFirst:{enabled:true,maxCalls:20,maxUsd:2},receivingLocation:"Dubai",negotiationWindow:{startHour:0,endHour:24,minIntervalMinutes:1,maximumAgeHours:24}})}});
+   const body="Please quote 10 PCS gate valve DN25 SS316 and 10 PCS gate valve DN50 SS316.",subject="Price request";
+   const supplier=await db.supplier.create({data:{name:"Industrial equipment",email:recipient,status:"ACTIVE",identityStatus:"VERIFIED"}});
+   const conv=await db.conversation.create({data:{channel:"EMAIL",externalId:randomUUID(),contactId:buyer.id}});
+   const e=await db.enquiry.create({data:{publicRef:"ENQ-"+randomUUID(),channel:"EMAIL",conversationId:conv.id,contactId:buyer.id,customerEmail:buyer.email,rawText:body,status:"SOURCING",classification:"RFQ"}});
+   const m=await db.message.create({data:{conversationId:conv.id,channel:"EMAIL",externalMessageId:randomUUID(),fromAddress:buyer.email!,toAddress:sales,subject,body,bodyHash:hash(body),classification:"RFQ",enquiryId:e.id,rawMeta:JSON.stringify({nativeSalesOrigin:{address:sales,provider:"GMAIL",connectionId:mbox.id}})}});
+   const job=await db.backgroundJob.create({data:{organizationId:org,type:"EXTRACT_ENQUIRY",payloadJson:JSON.stringify({enquiryId:e.id}),status:"PROCESSING",attempts:1,lockedBy:"fixture",leaseExpiresAt:new Date(Date.now()+600000),idempotencyKey:randomUUID()}});
+   const j={enquiryId:e.id,jobId:job.id,attempt:1,workerId:"fixture"};
+   const fingerprint=hash(JSON.stringify([m.organizationId,m.id,m.conversationId,m.channel,m.externalMessageId,m.fromAddress,m.toPhoneNumberId,m.receivedAt.toISOString(),m.bodyHash,m.subject,m.rawMeta,[]]));
+   const initial=await db.$transaction(tx=>caseRequestSource(tx,org,j));expect(initial.data).not.toBeNull();const v=initial.version;
+   await db.appSetting.create({data:{organizationId:org,key:"procurement.case.triage.v1:"+e.id,value:JSON.stringify({v:1,sourceId:m.id,organizationId:org,enquiryId:e.id,fingerprint,state:"DEMAND",sourceVersion:v,quoteHash:hash(body)})}});
+   const source=await db.$transaction(tx=>caseRequestSource(tx,org,j));expect(source.data?.triage,source.code).toBe("DEMAND");
+   await db.appSetting.create({data:{organizationId:org,key:"procurement.case.v2:"+e.id,value:JSON.stringify({version:v})}});
+   const l=await db.enquiryItem.create({data:{enquiryId:e.id,lineNo:1,description:"Gate valve DN25",size:"DN25",material:"SS316",quantity:10,unit:"PCS",sourceKey:"responses:"+m.id+":1",matchedStockJson:JSON.stringify({engine:"RESPONSES",sourceVersion:v,coverage:{status:"UNAVAILABLE",toSource:10,checkedAt:new Date().toISOString()}})}});
+   const ev=await db.sourcingCandidateEvidence.create({data:{enquiryId:e.id,enquiryItemId:l.id,supplierId:supplier.id,supplierName:supplier.name,qualified:true,createdAt:new Date(Date.now()-60000),source:"INTERNAL_CATALOG",score:10,evidenceJson:JSON.stringify({capabilityText:"Gate valve DN25 SS316",compoundConfirmed:true,priceOnRequest:true})}});
+   await db.sourcingDiscoveryLine.create({data:{enquiryId:e.id,enquiryItemId:l.id,status:"DONE",resultJson:JSON.stringify({action:"DISCOVER",toSource:10,qualified:[{supplierId:supplier.id,supplierName:supplier.name,supplierEmail:recipient,vendorType:"APPROVED",score:10,sources:["INTERNAL_CATALOG"]}]})}});
+   expect((await db.$transaction(tx=>inspectCaseShortlist(tx,org,e.id,v))).code).toBe("SHORTLIST_OUTREACH_GRANT_REQUIRED");
+   const policy={enabled:true,generation:randomUUID(),mailboxConnectionId:proc.id,mailboxAddress:sender,kinds:["RFQ_INITIAL","NEGOTIATION"],maxRecipientsPerEnquiry:3,maxSendsPerEnquiry:3,maxSendsPerDay:10,issuedAt:new Date(Date.now()-1000).toISOString(),expiresAt:new Date(Date.now()+86400000).toISOString(),approvedBy:owner.id};
+   await db.appSetting.create({data:{organizationId:org,key:STANDING_OUTREACH_POLICY_KEY,value:JSON.stringify(policy)}});
+   const l2=await db.enquiryItem.create({data:{enquiryId:e.id,lineNo:2,description:"Gate valve DN50",size:"DN50",material:"SS316",quantity:10,unit:"PCS",sourceKey:"responses:"+m.id+":2",matchedStockJson:l.matchedStockJson}});
+   const ev2=await db.sourcingCandidateEvidence.create({data:{enquiryId:e.id,enquiryItemId:l2.id,supplierId:supplier.id,supplierName:supplier.name,qualified:true,createdAt:new Date(Date.now()-60000),source:"INTERNAL_CATALOG",score:10,evidenceJson:JSON.stringify({capabilityText:"Gate valve DN50 SS316",compoundConfirmed:true,priceOnRequest:true})}});
+   await db.sourcingDiscoveryLine.create({data:{enquiryId:e.id,enquiryItemId:l2.id,status:"DONE",resultJson:JSON.stringify({action:"DISCOVER",toSource:10,qualified:[{supplierId:supplier.id,supplierName:supplier.name,supplierEmail:recipient,vendorType:"APPROVED",score:10,sources:["INTERNAL_CATALOG"]}]})}});
+   const inspect=await db.$transaction(tx=>inspectCaseShortlist(tx,org,e.id,v));expect(inspect.ok,inspect.code).toBe(true);
+   const view=inspect.data!.lines as Array<{lineId:string;candidates:Array<{candidateId:string;evidenceIds:string[]}>}>;
+   expect(view[0].candidates).toHaveLength(1);
+   expect(await currentOutreachGrant(db,org,e.id,"RFQ_INITIAL",recipient,sender)).toBeNull();
+   const selection={evidenceVersion:inspect.data!.evidenceVersion,lines:view.map(line=>({lineId:line.lineId,choices:[{candidateId:line.candidates[0].candidateId,evidenceId:line.lineId===l.id?ev.id:ev2.id,reasonCodes:["INTERNAL_CATALOG","PRICE_NEEDS_RFQ","DELIVERY_NEEDS_RFQ"]}]}))};
+   expect((await db.$transaction(tx=>selectCaseShortlist(tx,org,e.id,v,selection))).ok).toBe(true);
+   expect(await currentOutreachGrant(db,org,e.id,"RFQ_INITIAL",recipient,sender)).toBeNull();expect(send).not.toHaveBeenCalled();
+   const initialPlan=await buildPlanPayload(e.id);const p=await db.$transaction(tx=>projectCaseShortlist(tx,org,e.id,v,initialPlan));const digest=caseRfqPlanDigest(p,v);
+   const result=await sourcingCall(org,j,source.data!,"prepare_and_queue_rfq",{planDigest:digest},digest);
+   expect(result.code,JSON.stringify(result)).toBe(accepted?"RFQ_ACCEPTED_BY_TRANSPORT":"RFQ_DISPATCH_PENDING");
+   const rows=await db.sourcingMessage.findMany({where:{enquiryId:e.id,kind:"RFQ_INITIAL"}});expect(rows).toHaveLength(1);
+   expect(rows[0].status).toBe(accepted?"SENT":"UNCERTAIN");expect(rows[0].body).toContain("DN25");expect(rows[0].body).toContain("DN50");expect(send).toHaveBeenCalledTimes(1);
+   const grant=JSON.parse(rows[0].decisionJson!).responsesOutreachGrant;expect(grant).toMatch(/^durable:/);expect(await currentOutreachGrant(db,org,e.id,"RFQ_INITIAL",recipient,sender)).toBe(grant);
+   expect(await currentOutreachGrant(db,org,e.id,"RFQ_INITIAL","other@fixture.invalid",sender)).toBeNull();
+   expect(await currentOutreachGrant(db,"other-org",e.id,"RFQ_INITIAL",recipient,sender)).toBeNull();
+   await dispatchPendingForEnquiry(e.id,{exactRfqMessageIds:[rows[0].id]});expect(send).toHaveBeenCalledTimes(1);
+   if(accepted){
+    const t=await db.supplierThread.findFirstOrThrow({where:{id:rows[0].threadId!}});
+    const at=new Date();expect(at.getTime()).toBeGreaterThan(rows[0].sentAt!.getTime());
+    const reply=await captureResponsesReply(t,{provider:"GMAIL",externalMessageId:randomUUID(),providerNativeReplyId:randomUUID(),nativeConnectionId:proc.id,from:recipient,subject:"Re: "+rows[0].subject,body:"Gate valve DN25 | 10 PCS | AED 20.00 each\nGate valve DN50 | 10 PCS | AED 30.00 each",receivedAt:at,providerReceivedAt:at,mailboxRole:"PROCUREMENT",mailboxAddress:sender,providerThreadId:rows[0].providerThreadId,inReplyTo:rows[0].providerMessageId},"PROVIDER_THREAD");
+    expect(reply.status).toBe("MATCHED");if(reply.status!=="MATCHED")throw Error("Verified native reply did not match");
+    const event=await db.sourcingMessage.findFirstOrThrow({where:{enquiryId:e.id,kind:"PROCUREMENT_AGENT_REPLY"}});
+    const d=JSON.parse(event.decisionJson);
+    const offers=[];for(const [item,price] of [[l,20],[l2,30]] as const){
+     offers.push(await db.sourcingOfferVersion.create({data:{enquiryId:e.id,enquiryItemId:item.id,threadId:t.id,supplierId:supplier.id,supplierName:supplier.name,version:1,status:"PROPOSED",responseStatus:"QUOTED",eligible:false,sourceReplyId:reply.replyId,unitPrice:price,currency:"AED",evidenceJson:JSON.stringify({sourceVersion:d.sourceVersion})}}));
+    }
+    const arg={org,enquiryId:e.id,threadId:t.id,eventId:event.id,offerIds:offers.map(o=>o.id)};
+    const id=await db.$transaction(tx=>queueProposalFollowup(tx,arg,t.correlationToken,sender));expect(id).toBeTruthy();
+    send.mockResolvedValue({ok:true,providerIds:{messageId:"fixture-native-negotiation",threadId:"fixture-native-thread"}});
+    expect(await dispatchProposalFollowup(e.id,id!)).toBe(true);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(await db.$transaction(tx=>queueProposalFollowup(tx,arg,t.correlationToken,sender))).toBe(id);
+    expect(await dispatchProposalFollowup(e.id,id!)).toBe(true);expect(send).toHaveBeenCalledTimes(2);
+    expect(await db.sourcingMessage.count({where:{enquiryId:e.id,kind:"NEGOTIATION",status:"SENT"}})).toBe(1);
+   }
+   await db.sourcingCandidateEvidence.update({where:{id:ev.id},data:{evidenceJson:"{}"}});expect(await currentOutreachGrant(db,org,e.id,"RFQ_INITIAL",recipient,sender)).toBeNull();
+   await db.appSetting.update({where:{organizationId_key:{organizationId:org,key:STANDING_OUTREACH_POLICY_KEY}},data:{value:JSON.stringify({...policy,enabled:false})}});expect(await currentOutreachGrant(db,org,e.id,"RFQ_INITIAL",recipient,sender)).toBeNull();
+   expect(await db.approval.count({where:{organizationId:org}})).toBe(0);
+  });
+  expect(fetch).not.toHaveBeenCalled();
+ }finally{vi.unstubAllEnvs();fetch.mockRestore();await rawDb.organization.delete({where:{id:org}})}
+},60000);

@@ -492,6 +492,20 @@ export const webSearchAdapter: SearchAdapter = {
   },
   async search(queries: string[], context: AdapterContext): Promise<AdapterResult> {
     const chain = getProviderChain();
+    const preferredSet = context.preferredProviders?.length
+      ? new Set(context.preferredProviders.map((name) => name.toLowerCase()))
+      : null;
+    const excludedSet = context.excludeProviders?.length
+      ? new Set(context.excludeProviders.map((name) => name.toLowerCase()))
+      : null;
+    const filteredChain = chain.filter((provider) => {
+      const name = provider.name.toLowerCase();
+      if (preferredSet && !preferredSet.has(name)) return false;
+      if (excludedSet && excludedSet.has(name)) return false;
+      return true;
+    });
+    chain.length = 0;
+    chain.push(...filteredChain);
     if (chain.length === 0) {
       return {
         adapter: webSearchAdapter.key,

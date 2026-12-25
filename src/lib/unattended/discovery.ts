@@ -17,6 +17,7 @@ import { getTenantId } from "../tenant";
 import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { applyInventoryCheck } from "../inventory/check";
+import { discoverySearchBudget } from "../sourcing/research/costs";
 import { buyerSpecificationGap } from "../workflow/buyerSpecificationGap";
 import { isRequestedOptionsCandidate } from "../workflow/sourceBackedOptions";
 import { collectSourceOptionsObservations, optionsDiscoveryAllowed, readSourceOptionForDiscovery } from "./vendorOptionsDiscovery";
@@ -27,6 +28,7 @@ import { enqueueOptionRecovery,optionRecoveryKey,optionRecoveryToken } from "./o
 import { inventoryCoverage } from "../inventory/coverage";
 import { currentInventoryCoverage } from "../inventory/currentCoverage";
 import { matchProduct } from "../inventory/matching";
+import { knownManufacturerLabels, mandatoryLineManufacturer, supplierCoversManufacturer, MANUFACTURER_NOT_COVERED_REASON } from "./manufacturerEligibility";
 import { parseFastenerSpecJson } from "../fasteners/spec";
 import { parseIndustrialSpecJson, withoutPackageValveMetadata } from "../catalog/industrialSpec";
 import { normalizeGrade, normalizeMaterial, normalizeSize } from "../catalog/normalize";
@@ -386,6 +388,8 @@ async function discoverForLine(input: {
   const secondarySize = typeof secondary === "string" && secondary.trim() ? secondary.trim() : null;
   const primarySize = industrial?.attributes.size ?? item.size;
   const bySupplier = new Map<string, QualifiedCandidate>();
+  const declaredBrandsOnly = (brands: string | null | undefined) => typeof brands === "string" && brands.trim() !== "" && brands.trim() !== "[]";
+  const lineManufacturer = await mandatoryLineManufacturer(db, item, await knownManufacturerLabels(db));
 
   const supplierSelect = {
     id: true,
@@ -398,6 +402,7 @@ async function discoverForLine(input: {
     notes: true,
     website: true,
     domain: true,
+    brands: true,
     contacts: { select: { email: true } },
   } as const;
 
@@ -412,6 +417,7 @@ async function discoverForLine(input: {
     notes: string | null;
     website: string | null;
     domain: string | null;
+    brands?: string | null;
     contacts: Array<{ email: string | null }>;
   };
 
@@ -445,6 +451,17 @@ async function discoverForLine(input: {
       return;
     }
     const capabilityText = args.capabilityText ?? args.detail;
+    // Manufacturer segregation: a supplier that declares its manufacturers/brands is
+    // never qualified for a line whose mandatory manufacturer it does not declare,
+    // even when a similar catalogue row of another manufacturer overlaps in wording.
+    if (declaredBrandsOnly(supplier.brands) && !supplierCoversManufacturer(supplier.brands, lineManufacturer)) {
+      evidenceOut.push({
+        supplierId: supplier.id, supplierName: supplier.name, source, qualified: false,
+        reason: MANUFACTURER_NOT_COVERED_REASON,
+        evidenceJson: { detail: args.detail, sourceUrl: args.sourceUrl ?? null, manufacturerNotCovered: true },
+      });
+      return;
+    }
     if (source === "SEARCH" || source === "SEARCH_CACHE") {
       const purpose = supplierSourcePurpose(args.sourceUrl, capabilityText);
       if (purpose !== "OTHER") {
@@ -1056,7 +1073,7 @@ async function discoverForLine(input: {
       });
       const reserveLast = maxSearchQueries >= 2 && queries.length >= 2 && !alreadyGoverned;
       const baselineQueries = reserveLast ? queries.slice(0, -1) : queries;
-      const baseline = input.hostedListings?.length ? await (await import("../procurement/hostedLeadBridge")).inspectHostedListings(input.hostedListings,context) : await webSearchAdapter.search(baselineQueries, context);
+      const baseline = input.hostedListings?.length ? await (await import("../procurement/hostedLeadBridge")).inspectHostedListings(input.hostedListings,context) : await webSearchAdapter.search(baselineQueries, { ...context, researchBudget: await discoverySearchBudget(policy.organizationId, input.enquiry.id, item.id) });
       const evidenceStart = evidenceOut.length;
       await qualifySearchResult(baseline);
       if (!input.hostedListings?.length && reserveLast && bySupplier.size < competitionTarget &&
@@ -1071,7 +1088,7 @@ async function discoverForLine(input: {
         const initialQualified = bySupplier.size;
         let outcome: GovernorOutcome | null = null;
         try {
-          const followup = await webSearchAdapter.search([nextQuery], context);
+          const followup = await webSearchAdapter.search([nextQuery], { ...context, researchBudget: await discoverySearchBudget(policy.organizationId, input.enquiry.id, item.id) });
           await qualifySearchResult(followup);
           if (plan?.status === "RECOVERY_SEARCH") {
             outcome = followup.budgetStopped ? "BUDGET_BLOCKED"
@@ -1294,7 +1311,14 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
 
     // Always recheck stock freshness and current reservations before deciding
     // whether a line needs sourcing at all.
-    if (item.inventoryStatus === "UNCHECKED" || item.stockIsStale || !item.inventoryCheckedAt || item.inventoryCheckedAt.getTime() < now.getTime() - 24 * 60 * 60 * 1000) {
+    // A native Responses stock observation owns matchedStockJson
+    // ({ engine: "RESPONSES", sourceVersion, coverage }). The legacy inventory
+    // check writes a different JSON shape and would erase that scoped coverage,
+    // so discovery leaves such lines to the Responses observation (whose own
+    // freshness window is enforced by the shortlist checks).
+    const responsesOwnedStock = Boolean(item.sourceKey?.startsWith("responses:")) &&
+      parseJson<{ engine?: string }>(item.matchedStockJson, {}).engine === "RESPONSES";
+    if (!responsesOwnedStock && (item.inventoryStatus === "UNCHECKED" || item.stockIsStale || !item.inventoryCheckedAt || item.inventoryCheckedAt.getTime() < now.getTime() - 24 * 60 * 60 * 1000)) {
       try {
         const checked = await applyInventoryCheck(item.id);
         if (checked?.item) item = { ...item, ...checked.item };

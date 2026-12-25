@@ -5,7 +5,8 @@ import {db} from "../db";
 import {parseJson} from "../json";
 import {discoverEnquiryLines} from "../unattended/discovery";
 import {buildPlanPayload,freezeOutreachPlan,dispatchPendingForEnquiry,type PlanPayload} from "../unattended/planning";
-import {currentOutreachGrant} from "./outreachGrant";
+import {currentOutreachGrant,outreachPlanningAllowed} from "./outreachGrant";
+import {issueDurableOutreachGrant} from "./durableOutreachGrant";
 type Tx=Prisma.TransactionClient;
 type Job={jobId:string;workerId:string;attempt:number;enquiryId:string};
 type Source={sourceId:string;sourceVersion:string;allowNonbindingRfq:boolean;allowPublicResearch?:boolean};
@@ -14,7 +15,7 @@ const no=(code:string,retryable=false):SourcingResult=>({ok:false,code,retryable
 const good=(code:string,data:unknown,recordIds:string[],evidenceRefs:string[]):SourcingResult=>({ok:true,code,data,recordIds,evidenceRefs,retryable:false});
 const ids=z.object({lineIds:z.array(z.string().min(1).max(180)).min(1).max(20)}).strict();
 const digestArg=z.object({planDigest:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
-const digest=(p:PlanPayload,sourceVersion:string)=>createHash("sha256").update(JSON.stringify([sourceVersion,p.policyVersion,p.lines.map(l=>[l.enquiryItemId,l.description,l.quantity,l.unit,l.fromStock,l.toSource,[...l.supplierIds].sort()]),p.suppliers.map(s=>[s.supplierId,s.supplierEmail,s.lines.map(l=>l.enquiryItemId).sort()])])).digest("hex");
+export const caseRfqPlanDigest=(p:PlanPayload,sourceVersion:string)=>createHash("sha256").update(JSON.stringify([sourceVersion,p.policyVersion,p.lines.map(l=>[l.enquiryItemId,l.description,l.quantity,l.unit,l.fromStock,l.toSource,[...l.supplierIds].sort()]),p.suppliers.map(s=>[s.supplierId,s.supplierEmail,s.lines.map(l=>l.enquiryItemId).sort()])])).digest("hex");
 async function active(client:Pick<Tx,"enquiryItem">,org:string,j:Job,src:Source){
  const rows=await client.enquiryItem.findMany({where:{organizationId:org,enquiryId:j.enquiryId,retiredAt:null},orderBy:{lineNo:"asc"}});
  return rows.map(r=>({r,coverage:parseJson<{engine?:string;sourceVersion?:string;coverage?:{status?:string;toSource?:number|null;checkedAt?:string;basis?:string}}>(r.matchedStockJson,{})})).filter(({r,coverage:c})=>r.sourceKey?.startsWith("responses:"+src.sourceId+":")&&c.engine==="RESPONSES"&&c.sourceVersion===src.sourceVersion&&c.coverage?.checkedAt&&Date.now()-Date.parse(c.coverage.checkedAt)>=0&&Date.now()-Date.parse(c.coverage.checkedAt)<15*60000);
@@ -41,21 +42,35 @@ export async function sourcingCall(org:string,j:Job,src:Source,name:string,args:
   }
   const p=await buildPlanPayload(j.enquiryId);if(!p.suppliers.length||!p.lines.length)return no("NO_ELIGIBLE_SUPPLIER");
   if(p.lines.some(l=>!selected.includes(l.enquiryItemId)||l.supplierIds.length>3||l.toSource!==lines.find(x=>x.r.id===l.enquiryItemId)?.coverage.coverage?.toSource))return no("PLAN_LINE_OR_QUANTITY_CHANGED");
-  const planDigest=digest(p,src.sourceVersion);
+  const planDigest=caseRfqPlanDigest(p,src.sourceVersion);
   return good("RANKED_ELIGIBLE_SUPPLIERS",{planDigest,lines:p.lines.map(l=>({lineId:l.enquiryItemId,supplierIds:l.supplierIds,toSource:l.toSource})),uncovered:p.uncovered.map(u=>u.enquiryItemId)},p.suppliers.map(s=>s.supplierId),[src.sourceId]);
  }
  if(name!=="prepare_and_queue_rfq")return no("TOOL_NOT_ALLOWED");
  const arg=digestArg.safeParse(args);if(!arg.success||arg.data.planDigest!==pinnedDigest)return no("RANKED_PLAN_VERSION_REQUIRED");
- const grant=await currentOutreachGrant(db,org,j.enquiryId,"RFQ_INITIAL");if(!grant)return no("CONTROLLED_DISPATCH_VERIFICATION_REQUIRED");
- const verify=async(c:Tx,p:PlanPayload)=>{
-  if(!await permission(c,org,j,src)||digest(p,src.sourceVersion)!==pinnedDigest||!p.suppliers.length||!p.lines.length)throw Error("AGENT_PLAN_OR_LEASE_CHANGED");
-  for(const s of p.suppliers)if(await currentOutreachGrant(c,org,j.enquiryId,"RFQ_INITIAL",s.supplierEmail)!==grant)throw Error("OUTREACH_GRANT_CHANGED");
+ const planningScope=await outreachPlanningAllowed(db,org,j.enquiryId,"RFQ_INITIAL");if(!planningScope)return no("CONTROLLED_DISPATCH_VERIFICATION_REQUIRED");
+ const caseOwner=await db.appSetting.findFirst({where:{organizationId:org,key:"procurement.case.v2:"+j.enquiryId},select:{key:true}});
+ const verify=async(c:Tx,p:PlanPayload,senderAddress:string|null)=>{
+  if(!await permission(c,org,j,src)||caseRfqPlanDigest(p,src.sourceVersion)!==pinnedDigest||!p.suppliers.length||!p.lines.length)throw Error("AGENT_PLAN_OR_LEASE_CHANGED");
+  if(await outreachPlanningAllowed(c,org,j.enquiryId,"RFQ_INITIAL",undefined,senderAddress)!==planningScope)throw Error("OUTREACH_GRANT_CHANGED");
+  for(const s of p.suppliers)if(await outreachPlanningAllowed(c,org,j.enquiryId,"RFQ_INITIAL",s.supplierEmail,senderAddress)!==planningScope)throw Error("OUTREACH_GRANT_CHANGED");
   const current=await active(c,org,j,src);
-  if(p.lines.some(l=>l.supplierIds.length>3||l.toSource<=0||!current.some(x=>x.r.id===l.enquiryItemId&&x.coverage.coverage?.toSource===l.toSource)))throw Error("AGENT_COVERAGE_CHANGED");
+  if(p.lines.some(l=>l.supplierIds.length>3||l.toSource<0||l.toSource===0&&(!caseOwner||l.supplierIds.length>0)||!current.some(x=>x.r.id===l.enquiryItemId&&x.coverage.coverage?.toSource===l.toSource)))throw Error("AGENT_COVERAGE_CHANGED");
+  if(planningScope.startsWith("standing:")){
+   // Only the native case's projected, already validated exact shortlist can issue
+   // a new durable live grant. Discovery/inspection cannot issue delivery permission.
+   if(!caseOwner||!senderAddress||!p.lines.some(l=>l.toSource>0)||p.lines.some(l=>l.toSource>0&&(l.supplierIds.length<1||new Set(l.supplierIds).size!==l.supplierIds.length)))throw Error("VERIFIED_NATIVE_SHORTLIST_REQUIRED");
+   const grant=await issueDurableOutreachGrant(c,{organizationId:org,enquiryId:j.enquiryId,jobId:j.jobId,workerId:j.workerId,attempt:j.attempt,sourceId:src.sourceId,sourceVersion:src.sourceVersion,planDigest:arg.data.planDigest,plan:p,senderAddress});
+   if(!grant)throw Error("DURABLE_OUTREACH_GRANT_REQUIRED");
+   return grant;
+  }
+  for(const s of p.suppliers)if(await currentOutreachGrant(c,org,j.enquiryId,"RFQ_INITIAL",s.supplierEmail,senderAddress)!==planningScope)throw Error("OUTREACH_GRANT_CHANGED");
+  return planningScope;
  };
- const frozen=await freezeOutreachPlan(j.enquiryId,null,verify,grant);
+ const frozen=await freezeOutreachPlan(j.enquiryId,null,verify,planningScope,caseOwner?src.sourceVersion:undefined);
+ const grant=frozen.outreachGrantId;if(!grant||grant.startsWith("standing:"))return no("CONTROLLED_DISPATCH_VERIFICATION_REQUIRED");
  const threadIds=frozen.supplierThreads.map(t=>t.threadId);
- const messages=await db.sourcingMessage.findMany({where:{organizationId:org,enquiryId:j.enquiryId,threadId:{in:threadIds},batchId:null,kind:"RFQ_INITIAL"},select:{id:true}});
+ const messages=await db.sourcingMessage.findMany({where:{organizationId:org,enquiryId:j.enquiryId,threadId:{in:threadIds},batchId:null,kind:"RFQ_INITIAL"},select:{id:true,decisionJson:true}});
+ if(messages.some(m=>parseJson<{responsesOutreachGrant?:string}>(m.decisionJson,{}).responsesOutreachGrant!==grant))return no("OUTREACH_GRANT_CHANGED");
  if(!messages.length)return no("NO_RFQ_QUEUED");
  const exactRfqMessageIds=messages.map(m=>m.id);
  const outcome=await dispatchPendingForEnquiry(j.enquiryId,{exactRfqMessageIds});

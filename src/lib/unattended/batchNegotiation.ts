@@ -1,3 +1,4 @@
+import { parseIndustrialSpecJson } from "../catalog/industrialSpec";
 import { companyQuantityOfferFence, quantityHoldReason, staleOfferReason } from "./company-quantity-offer-fence";
 import { db } from "../db";
 import { getMailboxConnection, isSplitMailboxMode } from "../email/mailboxes";
@@ -365,7 +366,7 @@ async function independentCompanyComparisons(
     const delivery = enquiry?.deliveryDate;
     const requiredDate = delivery ? new Date(Date.UTC(delivery.getUTCFullYear(), delivery.getUTCMonth(), delivery.getUTCDate(), 23, 59, 59)) : null;
     const solved = solveDeliveredBasket({
-      lines: [{ enquiryItemId: item.id, lineNo: item.lineNo, quantity: qty, currency: "AED" }],
+      lines: [{ enquiryItemId: item.id, lineNo: item.lineNo, quantity: qty, currency: "AED", mandatoryBrand: (item as { brand?: string | null }).brand?.trim() || parseIndustrialSpecJson((item as { industrialSpecJson?: string | null }).industrialSpecJson)?.attributes.manufacturer?.trim() || null }],
       offers: accepted.map(offer => ({
         id: offer.id, enquiryItemId: item.id, supplierId: offer.supplierId, supplierName: offer.supplierName,
         eligible: true, matchStatus: offer.matchStatus, priceBasis: offer.priceBasis, currency: "AED",

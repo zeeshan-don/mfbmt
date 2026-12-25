@@ -139,6 +139,8 @@ export async function sendEmail(input: {
   mailboxCheckId?: string;
   expectedMailboxCheckProvider?: "gmail" | "microsoft365";
 }): Promise<SendEmailResult> {
+  let providerSendStarted = false;
+  try {
   // In split mode the role's mailbox is resolved first; a disconnected role
   // blocks the send and never falls back to the other mailbox.
   const splitMailbox = await resolveSendMailbox(input.mailboxRole);
@@ -146,11 +148,12 @@ export async function sendEmail(input: {
     return { ok: false, error: splitMailbox.reason };
   }
   const trialOrg=splitMailbox.mode==="SPLIT"&&splitMailbox.ok?splitMailbox.row?.organizationId:getTenantId();
+  let dualGmailStage=false;
   if (trialOrg?.startsWith("argus-mailtrial-")||process.env.ARGUS_CONTROLLED_MAIL_ROUTE) {
     try { const r=trialRoute(trialOrg??""); if(r?.mode==="stage"&&!(splitMailbox.mode==="SPLIT"&&splitMailbox.ok&&splitMailbox.role===input.mailboxRole&&
       ((splitMailbox.role==="SALES"&&splitMailbox.provider==="gmail"&&splitMailbox.address===r.sales&&input.to===r.buyer)||
-      (splitMailbox.role==="PROCUREMENT"&&splitMailbox.provider==="microsoft365"&&splitMailbox.address===r.procurement&&input.to===r.supplier))&&
-      laneMarked(r,splitMailbox.role,input.subject)))return {ok:false,error:"Unmarked or unauthorized controlled trial envelope; no email sent."}; }
+      (splitMailbox.role==="PROCUREMENT"&&splitMailbox.provider===(r.procurementProvider==="GMAIL"?"gmail":"microsoft365")&&splitMailbox.address===r.procurement&&input.to===r.supplier))&&
+      laneMarked(r,splitMailbox.role,input.subject)))return {ok:false,error:"Unmarked or unauthorized controlled trial envelope; no email sent."}; dualGmailStage=r?.mode==="stage"&&r.procurementProvider==="GMAIL"; }
     catch {return {ok:false,error:"Controlled trial route unavailable; no email sent."};}
   }
   if (input.expectedSplitSender != null && (
@@ -194,7 +197,9 @@ export async function sendEmail(input: {
     return { ok: false, error: "The recipient email address is not valid." };
   }
 
-  try {
+  // Set immediately before the provider send request is issued. An exception raised
+  // before that point (token lookup, MIME build, local validation) proves the provider
+  // never received the message, so it is a safe failure rather than an uncertain send.
     if (provider === "gmail") {
       const token = splitToken ?? await getAccessToken("gmail");
       if (!token) return { ok: false, error: "Gmail needs to be reconnected in Settings." };
@@ -234,6 +239,7 @@ export async function sendEmail(input: {
       ).toString("base64url");
       const gmailBody: { raw: string; threadId?: string } = { raw };
       if (input.threadId && (!isRoleGmail || splitReplyTo)) gmailBody.threadId = input.threadId;
+      providerSendStarted = true;
       const response = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
@@ -250,6 +256,10 @@ export async function sendEmail(input: {
         };
       }
       const data = (await response.json().catch(() => ({}))) as { id?: string; threadId?: string };
+      if(dualGmailStage&&(!data||typeof data.id!=="string"||typeof data.threadId!=="string"||
+        !/^[A-Za-z0-9_+=-]{1,512}$/.test(data.id)||!/^[A-Za-z0-9_+=-]{1,512}$/.test(data.threadId))){
+        return {ok:false,uncertain:true,error:"Gmail may have accepted the controlled trial message, but its exact message and thread identifiers were not verified. Do not resend automatically."};
+      }
       return { ok: true, providerIds: { messageId: data.id, threadId: data.threadId } };
     }
 
@@ -302,6 +312,7 @@ export async function sendEmail(input: {
       references: input.references,
     });
     const base64Mime = Buffer.from(mime).toString("base64");
+    providerSendStarted = true;
     const response = await fetch("https://graph.microsoft.com/v1.0/me/sendMail", {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "text/plain" },
@@ -341,19 +352,13 @@ export async function sendEmail(input: {
     }
     if(mid){const ids=await (await import("./ownedSentItem")).confirmOwnedSentItem(token,mid,fromAddress,input.to,input.subject,input.text,started);return ids?{ok:true,providerIds:ids}:{ok:false,uncertain:true,error:"Outlook accepted the request but the exact Sent Item has not been observed. Do not resend automatically."};}
     return { ok: true };
-  } catch (error) {
-    return {
-      ok: false,
-      error: error instanceof Error ? error.message : "Email send failed.",
-      uncertain: true,
-    };
-  }
 
   if (provider === "zoho") {
     const token = splitToken ?? await getZohoAccessToken();
     if (!token) return { ok: false, error: "Zoho Mail needs to be reconnected in Settings." };
     const profile = await zohoMailboxProfile(token as string);
     if (!profile) return { ok: false, error: "Zoho Mail needs to be reconnected in Settings." };
+    providerSendStarted = true;
     const result = await zohoSendEmail({
       token: token as string,
       accountId: (profile as { accountId: string }).accountId,
@@ -366,6 +371,18 @@ export async function sendEmail(input: {
     });
     if (!result.ok) return { ok: false, error: (result as { error: string }).error, uncertain: (result as { uncertain?: boolean }).uncertain };
     return { ok: true, providerIds: { messageId: (result as { messageId?: string }).messageId } };
+  }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Email send failed.";
+    // A local guard that refused the request before any provider accepted it may
+    // mark its error with preProviderSendFailure = true; that is also a safe failure.
+    const preProvider = !providerSendStarted || (typeof error === "object" && error !== null && (error as { preProviderSendFailure?: unknown }).preProviderSendFailure === true);
+    if (preProvider) return { ok: false, error: message + " No email was sent." };
+    return {
+      ok: false,
+      error: message,
+      uncertain: true,
+    };
   }
 }
 

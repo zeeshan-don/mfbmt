@@ -374,7 +374,7 @@ export async function decideApproval(input: {
   if (approval.type === "CUSTOMER_QUOTATION") {
     const quotation = await db.customerQuotation.findUnique({
       where: { id: approval.entityId },
-      include: { items: true },
+      include: { items: {orderBy:{id:"asc"}} },
     });
     if (!quotation) return { ok: false, error: "The quotation no longer exists." };
     if (quotation.status === "APPROVED") return { ok: false, error: "This quotation was already approved." };

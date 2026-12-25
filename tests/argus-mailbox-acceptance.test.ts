@@ -1,21 +1,19 @@
-import { describe, expect, it, vi, beforeAll, afterAll, beforeEach } from "vitest";
+import { describe, expect, it, vi, beforeAll, afterAll } from "vitest";
 import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
-import { writeFileSync, mkdirSync } from "node:fs";
-import path from "node:path";
 import { rawDb, db } from "../src/lib/db";
 import { runWithTenant, getTenantId } from "../src/lib/tenant";
 import { setSourcingClock } from "../src/lib/unattended/clock";
 import { saveSourcingPolicy } from "../src/lib/unattended/policy";
-import { processJob } from "../src/lib/workflow/process";
+import { processJob as _processJob } from "../src/lib/workflow/process";
 import { drainScheduledWork, newScheduledInvocationId } from "../src/lib/workflow/scheduled";
 import { ensureRecurringJobs } from "../src/lib/workflow/recurring";
 import { syncEmailIntake } from "../src/lib/email/sync";
 import { sendEmail } from "../src/lib/email/send";
-import { ingestCustomerCounterofferReply } from "../src/lib/orders/customerCounteroffer";
+import { ingestCustomerCounterofferReply as _ingestCustomerCounterofferReply } from "../src/lib/orders/customerCounteroffer";
 import { saveIntegration } from "../src/lib/integrations/store";
-import { ingestSupplierReply } from "../src/lib/workflow/supplierReply";
-import { recordCustomerAcceptanceReview } from "../src/lib/orders/customerAcceptance";
+import { ingestSupplierReply as _ingestSupplierReply } from "../src/lib/workflow/supplierReply";
+import { recordCustomerAcceptanceReview as _recordCustomerAcceptanceReview } from "../src/lib/orders/customerAcceptance";
 import * as fixtures from "./fixtures/argus-unattended";
 
 // Mock AI customer PO extraction to avoid live model calls
@@ -133,7 +131,7 @@ async function drainAll(maxJobs = 1000, nowFn?: () => number) {
   return stats;
 }
 
-async function syncMailbox() {
+async function _syncMailbox() {
   return syncEmailIntake({ trigger: "poll" });
 }
 
@@ -292,7 +290,7 @@ describe("Argus mailbox-driven acceptance", () => {
       setSourcingClock(fixtures.FIXTURE_NOW);
       const items = await db.enquiryItem.findMany({ where: { enquiryId: enquiryId!, retiredAt: null }, orderBy: [{ lineNo: "asc" }] });
       expect(items).toHaveLength(50);
-      const plan = await db.sourcingAllocationPlan.findFirst({ where: { enquiryId: enquiryId! }, orderBy: { version: "desc" } });
+      await db.sourcingAllocationPlan.findFirst({ where: { enquiryId: enquiryId! }, orderBy: { version: "desc" } });
       // Plan may or may not be created yet depending on drain; just check items
       expect(items.length).toBe(50);
     });
@@ -597,7 +595,7 @@ describe("Argus mailbox-driven acceptance", () => {
       expect(Number(plan!.realizedSavings)).toBe(4800);
 
       // Digest
-      const digest = await (await import("../src/lib/unattended/orchestrator")).sendDailyDigestIfDue({ force: false });
+      await (await import("../src/lib/unattended/orchestrator")).sendDailyDigestIfDue({ force: false });
       // May or may not create depending on clock hour; just check no crash
     });
   }, 300_000);

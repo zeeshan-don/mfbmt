@@ -6,13 +6,20 @@ import {bodySha,verifyCompanyEvidence} from "./firmEvidenceWire";
 type Tx=Prisma.TransactionClient;
 const key=(address:string)=>"procurement.partner.buyer.v1:"+bodySha(address);
 type Receipt={proof:string;receivedAt:string;issued:number;importer:string};
-export async function currentBuyerCatalogue(tx:Pick<Tx,"appSetting">,org:string,address:string,before:Date){
+/** Only genuine absence permits separately verified ordinary native authority. */
+export async function buyerCatalogueState(tx:Pick<Tx,"appSetting">,org:string,address:string,before:Date){
  const m=address.trim().toLowerCase();
- if(!m||m!==address||await requireTenantId()!==org)return null;
+ if(!m||m!==address||await requireTenantId()!==org)return {kind:"INVALID"} as const;
  const row=await tx.appSetting.findFirst({where:{organizationId:org,key:key(m)}});
- const r=parseJson<Receipt|null>(row?.value??null,null);if(!r||new Date(r.receivedAt)>before)return null;
+ if(!row)return {kind:"ABSENT"} as const;
+ const r=parseJson<Receipt|null>(row.value,null);
+ if(!r||typeof r.proof!=="string"||!Number.isFinite(Date.parse(r.receivedAt))||new Date(r.receivedAt)>before)return {kind:"INVALID"} as const;
  const claim=verifyCompanyEvidence(r.proof,"BUYER_CATALOGUE",org,m,new Date(r.receivedAt));
- return claim?{claim,digest:bodySha(r.proof)}:null;
+ return claim?{kind:"VERIFIED",claim,digest:bodySha(r.proof)} as const:{kind:"INVALID"} as const;
+}
+export async function currentBuyerCatalogue(tx:Pick<Tx,"appSetting">,org:string,address:string,before:Date){
+ const state=await buyerCatalogueState(tx,org,address,before);
+ return state.kind==="VERIFIED"?{claim:state.claim,digest:state.digest}:null;
 }
 // Owner/ERP setup, not an agent write tool. Imported bytes must come from an
 // independently registered buyer authority; an Argus user cannot invent an alias.

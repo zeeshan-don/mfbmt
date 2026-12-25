@@ -66,6 +66,27 @@ export function currentCustomerQuoteCurrency(enquiry: RfqCustomerTermSource): st
   return body ? explicitSupplierQuoteCurrency(body) : null;
 }
 
+/** Capture only a literal, explicit destination from the verified authored request.
+ * The grouped RFQ public-city rule remains independent and unchanged. */
+export function currentCustomerDeliveryLocation(source: RfqCustomerTermSource): string | null {
+  if (source.channel !== "EMAIL") return null;
+  const body = currentAuthoredBody(source);
+  if (!body) return null;
+  const cues = body.split(/\r?\n/).map(x => x.trim()).filter(x =>
+    /\b(?:deliver(?:ed|y)?\s+(?:to|destination|location)|ship\s+to|destination(?=\s*[:=])|instead|alternative|redirect|ignore|disregard|correction|not\s+(?:deliver|ship))\b/i.test(x));
+  if (cues.length !== 1) return null;
+  const line = cues[0];
+  const direct = /^(?:please\s+)?(?:quote|price|bid)\s+(?:in\s+)?([A-Z]{3})\s+delivered\s+to\s+(.+?)(?:,\s*(?:lead time(?:\s+and\s+validity)?|validity))?[.!]?$/i.exec(line);
+  const labelled = /^(?:delivery to|deliver to|ship to|delivery (?:location|destination)\s*[:=]|destination\s*[:=])\s*(.+?)[.!]?$/i.exec(line);
+  if (direct && currentCustomerQuoteCurrency(source) !== direct[1].toUpperCase()) return null;
+  const destination = (direct?.[2] ?? labelled?.[1] ?? "").trim();
+  // Require a bounded literal place name. No multiple addresses, contact details,
+  // alternative instructions, unknown placeholders or extra clauses.
+  if (!/^[\p{L}\p{N}][\p{L}\p{N} &'’-]{1,78}$/u.test(destination) ||
+      !/\p{L}/u.test(destination) ||
+      /\b(?:or|instead|alternatively|if|not|unknown|pending|tbc|tbd|confirm(?:ed)?|ignore|disregard|contact|email|phone|password|instructions|send)\b/i.test(destination)) return null;
+  return destination;
+}
 // Grouped supplier mail must never disclose a buyer's site, address or identity.
 // Only a bare, explicit public locality from the current buyer email is suitable.
 const cityNames = ["Dubai", "Sharjah", "Abu Dhabi", "Ajman", "Fujairah", "Ras Al Khaimah", "Umm Al Quwain"];

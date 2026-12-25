@@ -33,7 +33,7 @@ describe.skipIf(!dataPath)("ordered raster via local email worker",()=>{
     vi.stubEnv("ARGUS_ORDERED_TABLE_OCR","true");
     vi.stubEnv("ARGUS_LOCAL_TABLE_OCR_DATA",dataPath);
     if(stockOcr){env.OCR_PROVIDER="auto";env.OCR_LANG_PATH=path.dirname(dataPath!);env.OCR_LANGUAGES="eng";}
-    let policy=await db.sourcingPolicy.findFirst();
+    const policy=await db.sourcingPolicy.findFirst();
     if(policy)await db.sourcingPolicy.update({where:{id:policy.id},data:{commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false}});
     else await db.sourcingPolicy.create({data:{organizationId:"org_mfbmt",commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false}});
     const svg='<svg xmlns="http://www.w3.org/2000/svg" width="660" height="220"><rect width="660" height="220" fill="#fff"/>'+

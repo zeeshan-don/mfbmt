@@ -4,6 +4,7 @@ import {parseJson} from "../json";
 import {enqueueUnattendedMessage,dispatchPendingForEnquiry} from "../unattended/planning";
 import {SUPPLIER_NEGOTIATION_TERMS} from "../unattended/commercialWording";
 import {currentOutreachGrant} from "./outreachGrant";
+import {durableOutreachPermittedEnvironment,isDurableOutreachGrant,renewDurableNegotiationGrant} from "./durableOutreachGrant";
 type Client=Pick<Prisma.TransactionClient,"sourcingOfferVersion"|"supplierThreadLine"|"sourcingMessage"|"sourcingPolicy"|"appSetting"|"organization"|"enquiry">;
 type R={org:string;enquiryId:string;threadId:string;eventId:string;offerIds:string[]};
 type Window={startHour:number;endHour:number;minIntervalMinutes:number;maximumAgeHours:number};
@@ -37,14 +38,34 @@ export async function verifiedProposalNegotiation(c:Client,r:R,now=new Date()){
  }
  return {lineNos:details.sort((a,b)=>a-b),enq,policy,window,event};
 }
-export async function queueProposalFollowup(tx:Prisma.TransactionClient,r:R,correlationToken:string,senderAddress:string|null){
+type ReplyLease={jobId:string;workerId:string;attempt:number};
+async function verifiedDurableInitial(tx:Prisma.TransactionClient,r:R,event:{decisionJson:string;recipient:string;senderAddress:string|null;receivedAt:Date|null},senderAddress:string){
+ const d=parseJson<{requestId?:string}>(event.decisionJson,{});
+ if(!d.requestId||!event.receivedAt||event.senderAddress!==senderAddress)return null;
+ const request=await tx.sourcingMessage.findFirst({where:{id:d.requestId,organizationId:r.org,enquiryId:r.enquiryId,threadId:r.threadId,kind:"RFQ_INITIAL",status:"SENT",recipient:event.recipient,senderAddress,mailboxRole:"PROCUREMENT",sentAt:{lt:event.receivedAt},providerMessageId:{not:null},providerThreadId:{not:null},outboundMessageId:{not:null}}});
+ if(!request?.providerMessageId||!request.providerThreadId||!request.outboundMessageId)return null;
+ const proof=parseJson<{responsesOutreachGrant?:string;providerSimulated?:boolean}>(request.decisionJson,{});
+ if(!proof.responsesOutreachGrant||!isDurableOutreachGrant(proof.responsesOutreachGrant)||proof.providerSimulated!==false)return null;
+ const [thread,outbound]=await Promise.all([
+  tx.supplierThread.findFirst({where:{id:r.threadId,organizationId:r.org,enquiryId:r.enquiryId,supplierEmail:event.recipient,providerThreadId:request.providerThreadId,firstSentAt:{not:null}},select:{id:true}}),
+  tx.outboundMessage.findFirst({where:{id:request.outboundMessageId,organizationId:r.org,operationKey:request.operationKey,kind:"SUPPLIER_RFQ",status:"SENT",recipient:event.recipient,providerMessageId:request.providerMessageId,providerThreadId:request.providerThreadId},select:{id:true}}),
+ ]);
+ return thread&&outbound?{requestId:request.id,grant:proof.responsesOutreachGrant}:null;
+}
+export async function queueProposalFollowup(tx:Prisma.TransactionClient,r:R,correlationToken:string,senderAddress:string|null,lease?:ReplyLease){
  if(!senderAddress)return null;
  const checked=await verifiedProposalNegotiation(tx,r);if(!checked)return null;
  const {event,policy,window,enq,lineNos}=checked;
- const grant=await currentOutreachGrant(tx,r.org,r.enquiryId,"NEGOTIATION",event.recipient,senderAddress);if(!grant)return null;
+ let grant=await currentOutreachGrant(tx,r.org,r.enquiryId,"NEGOTIATION",event.recipient,senderAddress);
  const previous=await tx.sourcingMessage.findMany({where:{organizationId:r.org,enquiryId:r.enquiryId,threadId:r.threadId,kind:"NEGOTIATION"},orderBy:{round:"desc"}});
  const duplicate=previous.find(v=>parseJson<{agentEventId?:string}>(v.decisionJson,{}).agentEventId===r.eventId);
- if(duplicate)return duplicate.id;
+ if(duplicate)return grant?duplicate.id:null;
+ if(durableOutreachPermittedEnvironment()){
+  const prior=await verifiedDurableInitial(tx,r,event,senderAddress);if(!prior)return null;
+  if(!grant&&lease)grant=await renewDurableNegotiationGrant(tx,{org:r.org,enquiryId:r.enquiryId,threadId:r.threadId,requestId:prior.requestId,eventId:r.eventId,jobId:lease.jobId,workerId:lease.workerId,attempt:lease.attempt,recipient:event.recipient,senderAddress});
+  if(!grant||!isDurableOutreachGrant(grant))return null;
+ }
+ if(!grant)return null;
  const round=(previous[0]?.round??0)+1;
  if(round>policy.maxNegotiationRounds||previous.some(v=>Date.now()-v.createdAt.getTime()<window.minIntervalMinutes*60000))return null;
  const queued=await enqueueUnattendedMessage({enquiryId:r.enquiryId,threadId:r.threadId,round,kind:"NEGOTIATION",operationKey:"negotiation:"+r.enquiryId+":"+r.threadId+":round:"+round,recipient:event.recipient,subject:"Negotiation RFQ "+enq.publicRef+" - round "+round+" - [ARGUS-RFQ:"+correlationToken+"]",body:["Dear Supplier,","","Thank you for your quotation for RFQ "+enq.publicRef+".","Please review your quotation and confirm your best and final unit price.","","Lines under review: "+lineNos.join(", "),"",SUPPLIER_NEGOTIATION_TERMS,"","Please reply to this email and keep the reference in the subject.","","Regards,","Procurement"].join("\n"),policyVersion:policy.version,decision:{responsesOutreachGrant:grant,round,quotedLineNos:lineNos,basis:"supplier_review",competingLineNos:[],competingEvidence:[],targetPriceStated:false,permission:"automatic_within_policy",policyVersion:policy.version,agentEventId:r.eventId,agentOfferIds:r.offerIds}}, {client:tx,senderAddress});

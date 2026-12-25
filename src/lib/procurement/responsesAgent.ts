@@ -141,7 +141,7 @@ export async function runResponsesExtraction(j:Job,step?:CaseStep):Promise<{ok:t
     if(src){
      let args:unknown;try{args=JSON.parse(call.arguments)}catch{}
      try{material.set(call.call_id,publicSearch?await researchPublicLeads(org,j,src,args):await sourcingCall(org,j,src,call.name,args,pre.ranked))}
-     catch{material.set(call.call_id,{ok:false,code:"SUPPLIER_SERVICE_RECHECK_REQUIRED",retryable:true,recordIds:[],evidenceRefs:[src.sourceId]})}
+     catch(e){const msg=e instanceof Error?e.message:"";const deterministic=/^(DURABLE_OUTREACH_[A-Z_]+|SHORTLIST_[A-Z_]+|OUTREACH_GRANT_CHANGED|AGENT_PLAN_OR_LEASE_CHANGED|AGENT_COVERAGE_CHANGED|VERIFIED_NATIVE_SHORTLIST_REQUIRED)$/.test(msg);material.set(call.call_id,{ok:false,code:deterministic?msg:"SUPPLIER_SERVICE_RECHECK_REQUIRED",retryable:!deterministic,recordIds:[],evidenceRefs:[src.sourceId]})}
     }
    }
   }
@@ -150,7 +150,7 @@ export async function runResponsesExtraction(j:Job,step?:CaseStep):Promise<{ok:t
    if(!s||s.calls!==pre.n||s.sourceVersion!==src.version||!src.data)throw Error("AGENT_SCOPE_CHANGED");
    s.lastResponseId=reply.id;
    const usage=reply.usage,estimated=usage?(usage.input_tokens*cfg.inputRate+usage.output_tokens*cfg.outputRate)/1e6:null;
-   if(!step)await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.responses",model:cfg.model,provider:cfg.provider??"openai",inputTokens:usage?.input_tokens??0,outputTokens:usage?.output_tokens??0,estimatedCostUsd:estimated,success:!reply.issue}});
+   if(!step)await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.responses",model:cfg.model,provider:cfg.provider??"openai",inputTokens:usage?.input_tokens??0,cachedInputTokens:usage?.input_tokens_details?.cached_tokens??0,outputTokens:usage?.output_tokens??0,estimatedCostUsd:estimated,success:!reply.issue}});
    const out:Record<string,unknown>[]=[];
    if(!reply.issue)for(const call of reply.calls){
     let args:unknown;try{args=JSON.parse(call.arguments)}catch{args=undefined}

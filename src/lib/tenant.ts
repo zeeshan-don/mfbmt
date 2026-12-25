@@ -94,6 +94,7 @@ export const TENANT_MODELS = new Set([
   "Notification",
   "ExchangeRate",
   "AiUsage",
+  "BillableEnquiryUsage",
   "SearchCache",
   "ApprovedSellingPrice",
   "WhatsAppPriceMessage",

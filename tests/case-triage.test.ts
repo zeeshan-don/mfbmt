@@ -22,7 +22,7 @@ it.skipIf(!enabled)("ingests real neutral rows before classification, scopes lat
   const pol={enabled:true,processor:"OPENAI_RESPONSES",allowSalesText:true,mailbox:address,agentFirst:{enabled:true,maxUsd:1,maxCalls:8}};
   await db.appSetting.create({data:{organizationId:tenant,key:"procurement.agent.v1",value:JSON.stringify(pol)}});
   const make=(body:string,origin=conn.id,headers?:Record<string,string>)=>ingestInboundMessage({channel:"EMAIL",externalMessageId:randomUUID(),conversationExternalId:"common-test-thread",from,to:address,subject:"Fixture",body,headers,nativeSalesOrigin:{provider:"GMAIL",address,connectionId:origin}});
-  const ask="We would like a price for 12 steel clamps.",offer="Our offer is AED 7 per clamp.",follow="Thanks for your earlier quotation.";
+  const ask="We would like a price for 12 steel clamps.\nPlease quote AED delivered to Central Warehouse, lead time and validity.",offer="Our offer is AED 7 per clamp.",follow="Thanks for your earlier quotation.";
   const list=await Promise.all([make(ask),make(offer),make(follow)]);
   const res=[];for(const msg of list)res.push(await processInboundMessage(msg.messageId));
   expect(res.map(v=>v.outcome)).toEqual(Array(3).fill("neutral_case_created"));
@@ -64,7 +64,7 @@ it.skipIf(!enabled)("ingests real neutral rows before classification, scopes lat
   await expect(invoke({...d,sourceQuote:offer})).rejects.toThrow("TRIAGE_EVIDENCE_NOT_CURRENT");
   await expect(invoke(d,{...source,sourceVersion:"old"})).rejects.toThrow("TRIAGE_EVIDENCE_NOT_CURRENT");
   await expect(invoke(d)).resolves.toMatchObject({ok:true,code:"TRIAGE_DEMAND"});
-  expect((await db.enquiry.findFirstOrThrow({where:{id:e}})).customerEmail).toBe(from);
+  expect(await db.enquiry.findFirstOrThrow({where:{id:e}})).toMatchObject({customerEmail:from,currency:"AED",deliveryLocation:"Central Warehouse"});
   await expect(invoke(d)).resolves.toMatchObject({ok:true,code:"TRIAGE_DEMAND"});
   await expect(invoke({...d,disposition:"MIXED"})).rejects.toThrow("TRIAGE_DISPOSITION_ALREADY_RECORDED");
   for(const [index,disposition] of [[1,"NON_DEMAND"],[2,"INSUFFICIENT"]] as const){
@@ -90,6 +90,36 @@ it.skipIf(!enabled)("ingests real neutral rows before classification, scopes lat
   await expect(invoke(d)).rejects.toThrow("TRIAGE_SOURCE_CHANGED_OR_REVOKED");
   await db.appSetting.update({where:{organizationId_key:{organizationId:tenant,key:"procurement.agent.v1"}},data:{value:JSON.stringify({...pol,agentFirst:{enabled:true}})}});
   const malformed=await make(ask);expect((await processInboundMessage(malformed.messageId)).outcome).toBe("agent_policy_held");expect((await db.message.findFirstOrThrow({where:{id:malformed.messageId}})).enquiryId).toBeNull();
+  // A synthetic unmatched revision reaches this neutral case only after the
+  // verified quote routing did not bind it. A wrong DEMAND proposal, even one
+  // quoting a real product row, must leave the original intact and close the
+  // demand gate. No model, external mail or pricing is used here.
+  await db.appSetting.update({where:{organizationId_key:{organizationId:tenant,key:"procurement.agent.v1"}},data:{value:JSON.stringify(pol)}});
+  const revision="Please check your price and revise quotation.";
+  const revisionBody=revision+"\nSteel clamp 12 PCS\nSteel washer 8 PCS";
+  const rev=await make(revisionBody),pending=await processInboundMessage(rev.messageId);
+  expect(pending.outcome).toBe("neutral_case_created");
+  const revJob=await db.backgroundJob.findFirstOrThrow({where:{idempotencyKey:"neutral-case:"+rev.messageId}});
+  const revClaim={...j,enquiryId:pending.enquiryId!,jobId:revJob.id};
+  await db.backgroundJob.update({where:{id:revJob.id},data:{status:"PROCESSING",lockedBy:j.workerId,attempts:1,leaseExpiresAt:new Date(Date.now()+60000)}});
+  const revSrc=(await db.$transaction(tx=>caseRequestSource(tx,tenant,revClaim))).data!;
+  const incorrect={disposition:"DEMAND",sourceQuote:"Steel clamp 12 PCS"};
+  await expect(db.$transaction(tx=>recordCaseDisposition(tx,tenant,revClaim,revSrc,incorrect))).resolves.toMatchObject({code:"TRIAGE_MIXED",reason:"UNBOUND_AUTHORED_QUOTATION_REVISION"});
+  await expect(db.$transaction(tx=>recordCaseDisposition(tx,tenant,revClaim,revSrc,incorrect))).resolves.toMatchObject({code:"TRIAGE_MIXED"});
+  const held=await db.enquiry.findFirstOrThrow({where:{id:revClaim.enquiryId}});
+  expect(held).toMatchObject({classification:"UNCLEAR",status:"NEEDS_REVIEW",requiresReview:true,rawText:revisionBody,customerEmail:null});
+  expect((await db.$transaction(tx=>readCaseTriage(tx,tenant,revClaim.enquiryId,rev.messageId)))?.state).toBe("MIXED");
+  const revisionEvents=await db.sourcingEvent.findMany({where:{enquiryId:revClaim.enquiryId,type:"PROC_CASE_DISPOSITION"}});
+  expect(revisionEvents).toHaveLength(1);expect(JSON.parse(revisionEvents[0].payloadJson)).toMatchObject({disposition:"MIXED",requestedDisposition:"DEMAND",reason:"UNBOUND_AUTHORED_QUOTATION_REVISION"});
+  expect(await db.enquiryItem.count({where:{enquiryId:revClaim.enquiryId}})).toBe(0);
+  expect(await db.supplierThread.count()).toBe(0);expect(await db.approval.count()).toBe(0);
+  const fresh=await make("Please quote 4 steel clamps.\n> Kindly revise quotation.");
+  const freshCase=await processInboundMessage(fresh.messageId),freshJob=await db.backgroundJob.findFirstOrThrow({where:{idempotencyKey:"neutral-case:"+fresh.messageId}});
+  const freshClaim={...j,enquiryId:freshCase.enquiryId!,jobId:freshJob.id};
+  await db.backgroundJob.update({where:{id:freshJob.id},data:{status:"PROCESSING",lockedBy:j.workerId,attempts:1,leaseExpiresAt:new Date(Date.now()+60000)}});
+  const freshSource=(await db.$transaction(tx=>caseRequestSource(tx,tenant,freshClaim))).data!;
+  await expect(db.$transaction(tx=>recordCaseDisposition(tx,tenant,freshClaim,freshSource,{disposition:"DEMAND",sourceQuote:"Please quote 4 steel clamps."}))).resolves.toMatchObject({code:"TRIAGE_DEMAND"});
+  expect(await db.enquiry.findFirstOrThrow({where:{id:freshClaim.enquiryId}})).toMatchObject({classification:"RFQ",status:"EXTRACTING"});
   vi.stubEnv("ARGUS_AGENT_FIRST_ENABLED","0");const old=await make("Thank you for the information.");expect((await processInboundMessage(old.messageId)).outcome).not.toBe("neutral_case_created");
   expect(wire).not.toHaveBeenCalled();
  });

@@ -19,7 +19,7 @@ function frame():CaseFrame {
     {eventId:supplier.id,spec:spec("inspect_offer"),effect:"read"},
     {eventId:buyer.id,spec:spec("inspect_need"),effect:"read"},
     {eventId:supplier.id,spec:spec("record_rfq",pairProps),effect:"outbound"},
-  ],facts:{comparison:"missing", actualsOnly:true}};
+  ],waits:[{dependencyId:"dep_qa_open_offer",wakeOn:"SUPPLIER_REPLY_RECEIVED"}],facts:{comparison:"missing", actualsOnly:true}};
 }
 const choose = (name:string, param:Record<string,unknown>, call_id=name):ModelChoice =>
   ({name,arguments:JSON.stringify(param),call_id});
@@ -27,7 +27,7 @@ const forRef=(ref:{id:string;version:string}, args:Record<string,unknown>={})=>
   ({caseEventId:ref.id,caseSourceVersion:ref.version,...args});
 const a=()=>choose("supplier_inspect_offer",forRef(supplier));
 const b=()=>choose("buyer_inspect_need",forRef(buyer));
-const wait=()=>choose("wait_for_case_event",{});
+const wait=()=>choose("wait_for_case_event",{dependencyId:"dep_qa_open_offer",wakeOn:"SUPPLIER_REPLY_RECEIVED"});
 type Script = (input:WireItem[],tools:ToolSpec[],turn:number)=>Promise<ModelChoice[]>|ModelChoice[];
 const receipt=(n:number):Receipt=>({ref:"receipt-"+n,outcome:{ok:true,code:"RECORDED",output:JSON.stringify({readEvidence:n}),refs:["proof-"+n]}});
 function harness(decide:Script, read:()=>CaseFrame|null=frame) {
@@ -80,7 +80,7 @@ describe("independent case-planner control and scope (real engine, synthetic por
     ["wait with arguments",choose(wait().name,forRef(buyer))],
   ] as const;
   it.each(invalid)("rejects %s without executing",async(_reason,call)=>{
-    const h=harness(()=>[call]);expect(await driveProcurementCase(caseA,h.ports)).toBe("INVALID_SELECTION");
+    const h=harness(()=>[call]);expect(await driveProcurementCase(caseA,h.ports)).toBe(call.name==="wait_for_case_event"?"INVALID_WAIT_REVIEW":"INVALID_SELECTION");
     expect(h.actions).toHaveLength(0);
   });
   it.each([[0],[2]])("rejects %s tool selections on one turn",async(n)=>{
@@ -146,3 +146,10 @@ describe("independent case-planner control and scope (real engine, synthetic por
   });
 });
 
+
+it("rejects an invented wait, permits one corrected decision, and never forces an action",async()=>{
+ const invalid=()=>choose("wait_for_case_event",{dependencyId:"dep_fabricated",wakeOn:"SUPPLIER_REPLY_RECEIVED"});
+ const h=harness((_,__,n)=>[n===0?invalid():wait()]);expect(await driveProcurementCase(caseA,h.ports)).toBe("WAITING");expect(h.actions).toHaveLength(0);expect(h.steps.filter(x=>x==="infer")).toHaveLength(2);expect(h.steps).toContain("UNSUPPORTED_WAIT");
+ const mismatch=harness(()=>[choose("wait_for_case_event",{dependencyId:"dep_qa_open_offer",wakeOn:"OWNER_DECISION_RECORDED"})]);expect(await driveProcurementCase(caseA,mismatch.ports)).toBe("INVALID_WAIT_REVIEW");expect(mismatch.actions).toHaveLength(0);expect(mismatch.seen).toHaveLength(2);
+ const unsafe=harness(()=>[choose("wait_for_case_event",{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"})]);expect(await driveProcurementCase(caseA,unsafe.ports)).toBe("SAFETY_REVIEW_REQUIRED");expect(unsafe.actions).toHaveLength(0);
+});

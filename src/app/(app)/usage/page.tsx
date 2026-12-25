@@ -51,13 +51,16 @@ export default async function UsagePage({ searchParams }: { searchParams: Promis
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {[
           ["Enquiries received", usage.enquiriesReceived],
+          ["Billable demand enquiries", usage.billableEnquiries],
           ["Supplier RFQs created", usage.rfqsCreated],
           ["Quotations sent", usage.quotationsSent],
           ["Search queries logged", usage.searchQueries],
-          ["AI calls", usage.aiCalls],
-          ["Input tokens", usage.aiInputTokens.toLocaleString("en-GB")],
+          ["AI calls / retries", `${usage.aiCalls} / ${usage.aiRetryCount}`],
+          ["Input / cached tokens", `${usage.aiInputTokens.toLocaleString("en-GB")} / ${usage.aiCachedInputTokens.toLocaleString("en-GB")}`],
           ["Output tokens", usage.aiOutputTokens.toLocaleString("en-GB")],
           ["Estimated AI cost", money(usage.aiCostAed)],
+          ["Research provider cost", money(usage.researchCostAed)],
+          ["Total estimated cost", money(usage.totalEstimatedCostAed)],
         ].map(([label, value]) => (
           <Card key={label} className="p-4">
             <p className="text-[11px] font-medium uppercase tracking-wide text-muted">{label}</p>
@@ -65,6 +68,38 @@ export default async function UsagePage({ searchParams }: { searchParams: Promis
           </Card>
         ))}
       </div>
+
+      {usage.perEnquiryCosts.length > 0 ? (
+        <Card>
+          <CardHeader title="Per-enquiry cost rollup" description="Combined AI model, cached token, retry, and search provider cost per enquiry." />
+          <div className="overflow-x-auto px-4 py-3">
+            <table className="w-full text-left text-xs text-soft">
+              <thead>
+                <tr className="border-b border-line text-[11px] uppercase text-muted">
+                  <th className="py-2 pr-3">Enquiry</th>
+                  <th className="py-2 pr-3">AI calls (retries)</th>
+                  <th className="py-2 pr-3">Tokens (in / cached / out)</th>
+                  <th className="py-2 pr-3">Search calls</th>
+                  <th className="py-2 pr-3">Total (AED)</th>
+                  <th className="py-2">Export</th>
+                </tr>
+              </thead>
+              <tbody>
+                {usage.perEnquiryCosts.map((row) => (
+                  <tr key={row.enquiryId} className="border-b border-line/60">
+                    <td className="py-2 pr-3 font-medium text-ink">{row.publicRef ?? row.enquiryId}</td>
+                    <td className="py-2 pr-3 tabular">{row.aiCalls} ({row.aiRetries})</td>
+                    <td className="py-2 pr-3 tabular">{row.aiInputTokens.toLocaleString("en-GB")} / {row.aiCachedInputTokens.toLocaleString("en-GB")} / {row.aiOutputTokens.toLocaleString("en-GB")}</td>
+                    <td className="py-2 pr-3 tabular">{row.researchProviderCalls}</td>
+                    <td className="py-2 pr-3 tabular">{money(row.totalEstimatedCostAed)}</td>
+                    <td className="py-2"><a className="underline hover:text-ink" href={`/api/usage/export?enquiryId=${row.enquiryId}`}>CSV</a></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      ) : null}
 
       <Card>
         <CardHeader title="Supplier options search" description="Recorded provider requests and cache reuse. These are counts, not provider charges." />

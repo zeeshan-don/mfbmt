@@ -314,7 +314,7 @@ export async function createQuotationDraft(input: {
       total,
       internalCostTotal: internalCost,
       internalCostComplete,
-      terms: buildQuoteTerms(org),
+      terms: buildQuoteTerms(org, validityDate),
       paymentTerms: input.paymentTerms?.trim() || null,
       deliveryTerms: input.deliveryTerms?.trim() || null,
       deliveryAddress: input.deliveryAddress?.trim() || null,

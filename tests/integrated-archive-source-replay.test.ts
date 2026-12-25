@@ -12,7 +12,7 @@ it.skipIf(!process.env.ARGUS_ARCHIVED_FIXTURE_ROOT)("observes a retained snapsho
  const manifest=(JSON.parse(readFileSync(path.join(root,"hamza-attachment-manifest.json"),"utf8").replace(/^\uFEFF/,"")) as {attachments:FileRow[]}).attachments;
  const refs=(process.env.ARGUS_ARCHIVED_CASE_REFS??"").split(",").map(s=>s.trim());if(refs.some(s=>!/^\d{4}$/.test(s))||refs.length>16)throw Error("Expected bounded list of archive references.");
  const cases=refs.map((code,i)=>{const match=docs.filter(x=>x.ref.endsWith("-"+code));if(match.length!==1)throw Error("No single source result");const row=match[0];const files=row.attachmentRefs.map(u=>{
- let m=manifest.find(x=>x.url===u)!;if(!m)throw Error("Absent original attachment record");let p=path.resolve(root,m.relativePath);if(!p.startsWith(path.join(root,"original-attachments")+path.sep))throw Error("Outside attachment scope");let bytes=readFileSync(p);if(bytes.length!==m.bytes||sha(bytes)!==m.sha256.toLowerCase())throw Error("Attachment evidence mismatch");return {sha:sha(bytes),bytes,filename:m.originalName};});return {n:i+1,ref:code,id:"archive-case-"+code,body:row.originalText,files};});
+ const m=manifest.find(x=>x.url===u)!;if(!m)throw Error("Absent original attachment record");const p=path.resolve(root,m.relativePath);if(!p.startsWith(path.join(root,"original-attachments")+path.sep))throw Error("Outside attachment scope");const bytes=readFileSync(p);if(bytes.length!==m.bytes||sha(bytes)!==m.sha256.toLowerCase())throw Error("Attachment evidence mismatch");return {sha:sha(bytes),bytes,filename:m.originalName};});return {n:i+1,ref:code,id:"archive-case-"+code,body:row.originalText,files};});
  const now=Date.now();let visible=1;const organizationId="org_mfbmt",sales="sales@archive-test.invalid",proc="proc@archive-test.invalid",buyer="known-buyer@archive-test.invalid";const failedRequests:string[]=[];
  const mock=vi.spyOn(globalThis,"fetch").mockImplementation(async(x,init)=>{
   const url=new URL(typeof x==="string"||x instanceof URL?x.toString():x.url);const a=new Headers(init?.headers).get("Authorization");const to=a==="Bearer archived-sales"?sales:a==="Bearer archived-proc"?proc:null;
@@ -34,7 +34,7 @@ it.skipIf(!process.env.ARGUS_ARCHIVED_FIXTURE_ROOT)("observes a retained snapsho
   const observed:unknown[]=[];
   for(const c of cases){
    visible=c.n;const poll=await syncEmailIntake({trigger:"poll"});
-   for(const type of ["INGEST_MESSAGE","EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH","SOURCING_ENQUIRY"] as const)for(let j=0;j<3;j++){let job=await runNextJob("archive-observer",{organizationId,types:[type]});if(!job.ran)break;}
+   for(const type of ["INGEST_MESSAGE","EXTRACT_ENQUIRY","CHECK_INVENTORY_BATCH","SOURCING_ENQUIRY"] as const)for(let j=0;j<3;j++){const job=await runNextJob("archive-observer",{organizationId,types:[type]});if(!job.ran)break;}
    const msg=await db.message.findFirst({where:{externalMessageId:"<"+c.id+"@archive-test.invalid>"}});const e=msg?.enquiryId?await db.enquiry.findUnique({where:{id:msg.enquiryId}}):null;
    const lines=e?await db.enquiryItem.findMany({where:{enquiryId:e.id,retiredAt:null},orderBy:{lineNo:"asc"}}):[];
    const queue=e?(await getOwnerWorkQueue({limit:120})).items.filter(x=>x.dealKey.includes(e.id)).map(x=>x.kind):[];

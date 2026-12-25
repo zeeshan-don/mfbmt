@@ -147,7 +147,16 @@ export async function aiBudgetStatus(limit?: OrgLimits): Promise<{
   // report it rather than allowing unbounded spending.
   const fallbackRate = Number.isFinite(env.FIXED_USD_AED) && env.FIXED_USD_AED > 0 ? env.FIXED_USD_AED : null;
   const effectiveRate = rate?.rate ?? fallbackRate;
-  const spentAed = effectiveRate == null ? null : usd * effectiveRate;
+  const researchRows = await db.researchCostReservation.groupBy({
+    by: ["status"],
+    where: { createdAt: { gte: start, lt: end }, monetaryCovered: true, status: { in: ["RESERVED", "SETTLED"] } },
+    _sum: { reservedCostAed: true, actualCostAed: true },
+  });
+  const researchAed = researchRows.reduce(
+    (acc, row) => acc + Number(row.status === "RESERVED" ? row._sum.reservedCostAed ?? 0 : row._sum.actualCostAed ?? 0),
+    0,
+  );
+  const spentAed = effectiveRate == null ? null : usd * effectiveRate + researchAed;
   if (spentAed == null) {
     return { allowed: false, spentAed: null, budgetAed: limits.monthlyAiBudgetAed, warning: "100", reason: "NO_FX" };
   }

@@ -1,5 +1,5 @@
 import { tableQuoteBasis, textQuoteBasis, type QuoteBasisEvidence } from "./quoted-quantity-basis";
-import ExcelJS from "exceljs";
+import { loadExcelJs } from "../exceljs";
 import { parseInboundBody } from "../email/inboundBody";
 import { combineExpressFees, readExpressFee, withoutExpressTerms, type ExpressFee } from "./expressFee";
 import { combineStandardChargeEvidence, readStandardChargeEvidence, withoutStandardChargeTerms, type StandardChargeEvidence } from "./standardChargeEvidence";
@@ -216,8 +216,9 @@ export function parseCustomerTextDemand(text: string, sourcePrefix = "Email body
 }
 
 export async function parseCustomerWorkbook(buffer: Buffer): Promise<CustomerDemandRow[]> {
+  const ExcelJS = await loadExcelJs();
   const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(buffer as unknown as ExcelJS.Buffer);
+  await workbook.xlsx.load(buffer as unknown as import("exceljs").Buffer);
   const rows: CustomerDemandRow[] = [];
   for (const worksheet of workbook.worksheets) {
     if (worksheet.state === "hidden" || worksheet.state === "veryHidden") continue;
@@ -820,8 +821,9 @@ export async function parseSupplierAttachment(
   const now = options.now;
   const name = file.filename.toLowerCase();
   if (name.endsWith(".xlsx") || name.endsWith(".xlsm")) {
+    const ExcelJS = await loadExcelJs();
     const workbook = new ExcelJS.Workbook();
-    await workbook.xlsx.load(file.buffer as unknown as ExcelJS.Buffer);
+    await workbook.xlsx.load(file.buffer as unknown as import("exceljs").Buffer);
     const tables: Array<{ header?: string[]; rows?: Array<{ cells?: string[] }> }> = [];
     for (const worksheet of workbook.worksheets) {
       if (worksheet.state === "hidden" || worksheet.state === "veryHidden") continue;

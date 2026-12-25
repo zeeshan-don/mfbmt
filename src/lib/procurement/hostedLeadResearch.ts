@@ -25,7 +25,7 @@ function publicFamily(original:string){const category=inferCategoryFromDescripti
 export async function researchPublicLeads(org:string,j:Job,src:Source,raw:unknown):Promise<SourcingResult>{
  const a=ids.safeParse(raw),cfg=configuredWire(),unit=Number(process.env.ARGUS_RESPONSES_SEARCH_FEE_USD);
  if(!a.success||new Set(a.data.lineIds).size!==a.data.lineIds.length)return no("INVALID_LINE_IDS");
- if(await requireTenantId()!==org||!src.allowPublicResearch||process.env.ARGUS_RESPONSES_PUBLIC_SEARCH!=="1"||!cfg||!Number.isFinite(unit)||unit<=0||unit>5)return no("PUBLIC_SEARCH_NOT_CONFIGURED");
+ if(await requireTenantId()!==org||!src.allowPublicResearch||process.env.ARGUS_RESPONSES_PUBLIC_SEARCH!=="1"||!cfg||!Number.isFinite(unit)||unit<=0||unit>5||!Number.isFinite(cfg.inputRate)||cfg.inputRate<=0||!Number.isFinite(cfg.outputRate)||cfg.outputRate<=0)return no("PUBLIC_SEARCH_NOT_CONFIGURED");
  const limits=await getOrgLimits();if(!limits.webSearchEnabled)return no("PUBLIC_SEARCH_NOT_PERMITTED");
  const rate=await getRate("USD","AED").catch(()=>null),fx=rate?.rate??env.FIXED_USD_AED;if(!Number.isFinite(fx)||fx<=0)return no("PUBLIC_SEARCH_BUDGET_NOT_VERIFIED");
  const query=await db.$transaction(async tx=>{
@@ -68,7 +68,7 @@ export async function researchPublicLeads(org:string,j:Job,src:Source,raw:unknow
   const p=parseJson<Policy>((await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}))?.value??null,{});if(!lease||!policy||policy.pausedAt||policy.commercialWorkflow!=="OWNER_APPROVAL"||!p.enabled||!p.allowPublicResearch||p.processor!=="OPENAI_RESPONSES"){sources=[];status="REVOKED";}
   await tx.appSetting.update({where:{organizationId_key:{organizationId:org,key}},data:{value:JSON.stringify({status,attempt,terms,lineIds,sources,usage,responseId,sourceVersion:src.sourceVersion,enquiryId:j.enquiryId})}});
   if(status==="OBSERVED")for(const id of lineIds){const k="procurement.web.line.v1:"+digest([j.enquiryId,src.sourceVersion,id]),value=JSON.stringify({key});await tx.appSetting.upsert({where:{organizationId_key:{organizationId:org,key:k}},create:{organizationId:org,key:k,value},update:{value}});}
-  if(token)await tx.aiUsage.updateMany({where:{id:usage,organizationId:org},data:{inputTokens:token.input_tokens,outputTokens:token.output_tokens,estimatedCostUsd:unit+(token.input_tokens*cfg.inputRate+token.output_tokens*cfg.outputRate)/1e6,success:status==="OBSERVED"}});
+  if(token)await tx.aiUsage.updateMany({where:{id:usage,organizationId:org},data:{inputTokens:token.input_tokens,cachedInputTokens:(token as { input_tokens_details?: { cached_tokens?: number } }).input_tokens_details?.cached_tokens??0,outputTokens:token.output_tokens,estimatedCostUsd:unit+(token.input_tokens*cfg.inputRate+token.output_tokens*cfg.outputRate)/1e6,success:status==="OBSERVED"}});
   return true;});
  return confirmed&&status==="OBSERVED"?data(sources,lineIds,false):no(confirmed?"PUBLIC_RESEARCH_"+status:"PUBLIC_RESEARCH_CHANGED",status==="RETRYABLE");
 }

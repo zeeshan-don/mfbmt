@@ -50,14 +50,16 @@ function known(value: string | null | undefined): string | null {
 export function explicitSupplierQuoteCurrency(sourceText: string | null | undefined): string | null {
   const original = (sourceText ?? "").split(/^\s*(?:>|On .+ wrote:|[- ]*(?:Original Message|Forwarded message)\b)/im, 1)[0];
   const pattern = /\b(?:(?:please\s+)?(?:quote|price|bid)\s+(?:all\s+items\s+)?in\s+|(?:requested|quote|quotation|pricing)\s+currency\s*[:=]\s*)([A-Z]{3})\b/gi;
-  const values = [...original.matchAll(pattern)];
+  const direct = /^\s*(?:please\s+)?(?:quote|price|bid)\s+([A-Z]{3})\s+(?=delivered\s+to\b)/gim;
+  const values = [...original.matchAll(pattern), ...original.matchAll(direct)];
   const allowed = new Set(Intl.supportedValuesOf("currency"));
   const found = new Set<string>();
   for (const match of values) {
     const currency = match[1].toUpperCase();
     const after = original.slice((match.index ?? 0) + match[0].length);
     if (/^\s*(?:\/|or\b|and\b)\s*[A-Z]{3}\b/i.test(after)) return null;
-    if (allowed.has(currency)) found.add(currency);
+    if (!allowed.has(currency)) return null;
+    found.add(currency);
   }
   return found.size === 1 ? [...found][0] : null;
 }

@@ -12,6 +12,8 @@ export type SolverLine = {
   quantity: number;
   stockCovered?: number;
   currency: string;
+  /** When set, silent EQUIVALENT brand substitution is blocked; only EXACT matches are eligible. */
+  mandatoryBrand?: string | null;
 };
 
 export type SolverOffer = {
@@ -163,6 +165,9 @@ function prepareOffer(
   }
   if (offer.matchStatus != null && !["EXACT","EQUIVALENT"].includes(offer.matchStatus))
     return { excluded: "No verified exact or approved-equivalent specification." };
+  if (line.mandatoryBrand?.trim() && offer.matchStatus === "EQUIVALENT") {
+    return { excluded: `Mandatory manufacturer/brand (${line.mandatoryBrand.trim()}) specified; equivalent substitution is not permitted.` };
+  }
   if (offer.priceBasis === "EX_WORKS") {
     if (offer.freightPerShipmentMinor == null || offer.freightPerShipmentMinor <= 0) {
       return { excluded: offer.standardFreightReason ?? "Ex-works offer has no stated freight per shipment." };

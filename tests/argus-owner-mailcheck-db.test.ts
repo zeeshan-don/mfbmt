@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
-import { useExactMockOutboundRecipients } from "./exact-mocked-outbound-fixture";
+import { useExactMockOutboundRecipients as setupExactMockOutboundRecipients } from "./exact-mocked-outbound-fixture";
 import { db, rawDb } from "../src/lib/db";
 import { runWithTenant } from "../src/lib/tenant";
 import { createMailboxDeliveryCheckPreview, sendMailboxDeliveryCheck } from "../src/lib/email/mailboxDeliveryCheck";
@@ -9,7 +9,7 @@ const send = vi.hoisted(() => vi.fn());
 vi.mock("../src/lib/email/send", () => ({ sendEmail: send }));
 
 const address = "check-only@example.test";
-useExactMockOutboundRecipients(address);
+setupExactMockOutboundRecipients(address);
 
 it("reserves one durable check for concurrent distinct previews, without attempting the replay", async () => {
   const suffix = randomUUID().slice(0, 8);

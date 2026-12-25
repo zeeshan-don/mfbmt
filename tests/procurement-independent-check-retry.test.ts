@@ -117,7 +117,7 @@ describe("independent check scheduled retry", () => {
       await runWithTenant({ organizationId, source: "test" }, () =>
         resumePendingIndependentChecks({ enquiryItemId: itemId, excludeSupplierId: supplierId }),
       );
-    } catch (error) {
+    } catch {
       thrown = true;
     }
     expect(thrown).toBe(true);

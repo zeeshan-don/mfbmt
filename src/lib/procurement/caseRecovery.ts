@@ -2,7 +2,7 @@ import type {Reply} from "./casePlanner";
 // Packet-free recovery data. Function arguments may contain tenant commercial facts and belong
 // only in the private per-case record; no body, conversation, raw auth, or chain of thought is journalled.
 export type Pending={job:string;attempt:number;stage:"RESERVED"|"MODEL_PENDING"|"SETTLED"|"EXECUTING"|"FINISHED";proof:string;
- decision?:{id:string;returnedModel?:string|null;calls:Reply["calls"];issue:string|null};receipt?:{targetLines?:string[];event:string;version:string;action:string;code:string;ok:boolean;refs:string[]}};
+ decision?:{id:string;returnedModel?:string|null;calls:Reply["calls"];issue:string|null};receipt?:{file?:import("./caseActions").FileObservation;targetLines?:string[];event:string;version:string;action:string;code:string;ok:boolean;refs:string[]}};
 export function recovery(p:Pending|undefined,alive:boolean):"BUSY"|"CLEAR"|"REUSE_DECISION"|"COMMIT_RECEIPT"|"HOLD_MODEL"|"HOLD_EFFECT"{
  if(alive)return "BUSY";
  if(!p)return "HOLD_EFFECT";

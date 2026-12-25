@@ -22,8 +22,10 @@ export async function fetchOriginalMime(provider:"GMAIL"|"MICROSOFT365",id:strin
 }
 type Context={org:string;sender:string;recipient:string;subject:string;internetId:string;rfqRef:string;threadRef:string;at:Date;body:string;attachments:{filename:string;buffer:Buffer}[];domain:string};
 const norm=(s:string)=>s.replace(/\r\n/g,"\n").trim();
-export async function verifyOrdinaryMail(bytes:Buffer,c:Context,fixtureResolver?:NonNullable<Parameters<typeof dkimVerify>[1]>["resolver"]){
- if(!bytes.length||bytes.length>512000||!c.subject.includes("[ARGUS-RFQ:"+c.threadRef+"]")||c.attachments.length>1)return null;
+// Validate ordinary provider-signed MIME through the existing verifier. This authenticates a domain message, not a human.
+type Envelope=Pick<Context,"sender"|"recipient"|"subject"|"internetId"|"body"|"attachments"|"domain">;
+async function alignedEnvelope(bytes:Buffer,c:Envelope,fixtureResolver?:NonNullable<Parameters<typeof dkimVerify>[1]>["resolver"]){
+ if(!bytes.length||bytes.length>512000||c.attachments.length>1||c.domain!==c.sender.split("@")[1]||!/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(c.domain))return null;
  try{
  const dns=new Resolver({timeout:1800,tries:1});const v=await dkimVerify(bytes,{strict:true,minBitLength:2048,maxSignatures:5,resolver:async(n,t)=>{
  if(t!=="TXT"||!n.toLowerCase().endsWith("._domainkey."+c.domain))throw Error("Out of scope");
@@ -33,6 +35,13 @@ export async function verifyOrdinaryMail(bytes:Buffer,c:Context,fixtureResolver?
  const heads=mail.headerLines.map(h=>h.key.toLowerCase()),must=["from","to","subject","date","message-id",...["mime-version","content-type","content-transfer-encoding","in-reply-to","references","reply-to"].filter(k=>heads.includes(k))];
  if(must.some(k=>heads.filter(h=>h===k).length!==1)||["sender","cc","bcc","resent-from","resent-to","resent-sender"].some(k=>heads.includes(k))||mail.html||mail.from?.value.length!==1||mail.from.value[0].address?.toLowerCase()!==c.sender||Array.isArray(mail.to)||mail.to?.value.length!==1||mail.to.value[0].address?.toLowerCase()!==c.recipient||mail.replyTo&&!(mail.replyTo.value.length===1&&mail.replyTo.value[0].address?.toLowerCase()===c.sender)||mail.subject!==c.subject||mail.messageId!==c.internetId||norm(mail.text??"")!==norm(c.body)||mail.attachments.length!==c.attachments.length)return null;
  if(!v.results.some(r=>r.status.result==="pass"&&r.signingDomain?.toLowerCase()===c.domain&&!r.status.testing&&!r.status.warnings?.length&&r.signatureTimeValid!==false&&!r.canonBodyLengthLimited&&r.canonBodyLength===r.canonBodyLengthTotal&&must.every(k=>r.signingHeaders?.keys.toLowerCase().split(/:\s*/).includes(k))))return null;
+ return mail;
+ }catch{return null}
+}
+export async function verifyBuyerDomainMail(bytes:Buffer,c:Envelope){if(c.attachments.length)return null;const m=await alignedEnvelope(bytes,c);return m?sha(bytes):null}
+export async function verifyOrdinaryMail(bytes:Buffer,c:Context,fixtureResolver?:NonNullable<Parameters<typeof dkimVerify>[1]>["resolver"]){
+ if(!c.subject.includes("[ARGUS-RFQ:"+c.threadRef+"]"))return null;
+ try{const mail=await alignedEnvelope(bytes,c,fixtureResolver);if(!mail)return null;
  let pdf:string[][]|undefined;
  if(mail.attachments.length){const f=mail.attachments[0];if(f.contentType!=="application/pdf"||f.content.length>131072||f.filename!==c.attachments[0].filename||!f.content.equals(c.attachments[0].buffer))return null;const read=await readOfficeOptionTable(f.content,"PDF");if(!read.ok)return null;pdf=read.matrix;}
  const rawDigest=sha(bytes),claim=parseOrdinaryQuote(c,pdf,rawDigest);
@@ -42,11 +51,58 @@ export async function verifyOrdinaryMail(bytes:Buffer,c:Context,fixtureResolver?
 type TermsContext=Pick<Context,"org"|"sender"|"rfqRef"|"threadRef"|"at"|"body">;
 // No inference from omissions. Recognize ordinary explicit terms and a complete offer table;
 // extra clauses, alternate units, duplicates, qualified freight or unsupported layouts stay proposals.
+// Gmail and other clients hard-wrap long plain-text lines (about 78 characters). A wrap inside the
+// pipe table splits one logical header or data row across physical lines, sometimes mid-cell and
+// sometimes beside a "|" delimiter. Rejoin only those continuations, and only while the current
+// logical row still has fewer than the 13 required columns. Every existing firm-offer check below
+// (labels, exact header names, exact column counts, terms, validity) still runs on the rejoined rows.
+// Prose, greetings, signatures, totals and quoted history are never absorbed as continuations.
+const ORDINARY_COLUMNS=13;
+const pipeCells=(s:string)=>{const t=s.trim();return t.split("|").length-(t.endsWith("|")?1:0);};
+const quotedHistory=/^(?:>|on\s.+\swrote:\s*$|-{2,}\s*(?:original|forwarded)\s+message\s*-{2,}$)/i;
+const labelLine=/^(quotation|quote no|revision|deliver to|payment terms|valid until|freight|duty|tax|lead time basis)\s*:/i;
+export type OrdinaryTableRow={text:string;start:number};
+export function ordinaryTableRows(body:string):{labels:string[];rows:OrdinaryTableRow[]}|null{
+ const physical=norm(body).split("\n"),labels:string[]=[],rows:OrdinaryTableRow[]=[];let open:{parts:string[];start:number}|null=null,table=false;
+ const joined=(o:{parts:string[]})=>o.parts.map(s=>s.trim()).join(" ");
+ for(let i=0;i<physical.length;i++){
+  const line=physical[i].trim();if(!line)continue;
+  if(quotedHistory.test(line))return null;
+  const pipes=line.includes("|");
+  if(!table){
+   if(pipes||line.includes("\t")){table=true;if(pipes&&pipeCells(line)<ORDINARY_COLUMNS)open={parts:[line],start:i+1};else rows.push({text:line,start:i+1});continue;}
+   labels.push(line);continue;
+  }
+  if(open){
+   // A continuation never begins a new numbered row and never carries a label.
+   if(/^\d{1,9}\s*\|/.test(line)||labelLine.test(line))return null;
+   // The fragment being continued must itself look hard-wrapped: it is long, or the break sits beside a delimiter.
+   const prev=open.parts.at(-1)!.trim();
+   if(prev.length<60&&!prev.endsWith("|")&&!line.startsWith("|"))return null;
+   open.parts.push(line);
+   const j=joined(open),n=pipeCells(j);if(n>ORDINARY_COLUMNS)return null;
+   if(n===ORDINARY_COLUMNS){rows.push({text:j,start:open.start});open=null;}
+   continue;
+  }
+  if(pipes&&pipeCells(line)<ORDINARY_COLUMNS){
+   if(!/^\d{1,9}\s*\|/.test(line))return null;
+   open={parts:[line],start:i+1};continue;
+  }
+  rows.push({text:line,start:i+1});
+ }
+ if(open)return null;
+ return {labels,rows};
+}
+// Physical 1-based start line of each data row (header excluded), matching rejoined logical rows.
+export function ordinaryDataRowStarts(body:string):number[]{const t=ordinaryTableRows(body);return t?t.rows.slice(1).map(r=>r.start):[];}
 export function parseOrdinaryQuote(c:TermsContext,pdf:string[][]|undefined,rawDigest:string){
- const values=new Map<string,string>(),lines=norm(c.body).split("\n").map(s=>s.trim()).filter(Boolean),table:string[][]=[];
- for(const line of lines){if(!pdf&&/[|\t]/.test(line)){table.push(line.split(line.includes("|")?"|":"\t").map(s=>s.trim()));continue;}
+ const values=new Map<string,string>(),table:string[][]=[];
+ let lines:string[];
+ if(pdf){lines=norm(c.body).split("\n").map(s=>s.trim()).filter(Boolean);}
+ else{const t=ordinaryTableRows(c.body);if(!t)return null;lines=t.labels;for(const r of t.rows)table.push(r.text.split(r.text.includes("|")?"|":"\t").map(s=>s.trim()));}
+ for(const line of lines){if(pdf&&/[|\t]/.test(line))return null;
  const m=/^(quotation|quote no|revision|deliver to|payment terms|valid until|freight|duty|tax|lead time basis)\s*:\s*(.{1,140})$/i.exec(line);
- if(!m||table.length)return null;const k=m[1].toLowerCase().replace("quote no","quotation");if(values.has(k))return null;values.set(k,m[2]);}
+  if(!m)return null;const k=m[1].toLowerCase().replace("quote no","quotation");if(values.has(k))return null;values.set(k,m[2]);}
  const m=pdf??table;if(m.length<2||m.length>51)return null;
  const cols=m[0].map(s=>s.trim().toLowerCase()),names=["line","description","sku","specification","qty","unit","available qty","moq","pack size","unit price","currency","lead time (days)","deviations"];
  if(cols.length!==names.length||names.some(n=>!cols.includes(n))||values.size!==9)return null;

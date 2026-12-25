@@ -1305,9 +1305,9 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   // Grouped supplier replies were checked above. Keep actual legacy-thread
   // candidates and verified suppliers on the supplier path.
   let salesBuyerWithoutVerifiedSupplier = false;
-  if (!supplier && input.mailboxRole === "SALES") {
-    const customer = await db.contact.findFirst({where:{email:from,kind:"CUSTOMER"},select:{id:true}});
-    if (customer) {
+  if (input.mailboxRole === "SALES") {
+    const contacts = await db.contact.findMany({where:{email:{equals:from,mode:"insensitive"}},select:{kind:true},take:2});
+    if (contacts.length === 1 && contacts[0].kind === "CUSTOMER") {
       const tokens = extractCorrelationTokens((input.subject ?? "") + "\n" + body);
       const referencedIds = [
         ...headerIds(input.inReplyTo),...headerIds(input.references),
@@ -1321,8 +1321,8 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
         where: { OR:contextSignals, sentAt:{not:null} },
         select:{id:true},
       });
-      if (!linked) return {handled:false,reason:"Known buyer in Sales without a matching supplier thread."};
-      salesBuyerWithoutVerifiedSupplier = true;
+      if (!linked && tokens.length === 0 && !/ARGUS-RFQ\s*:/i.test((input.subject ?? "") + "\n" + body)) return {handled:false,reason:"Known buyer in Sales without a matching supplier thread."};
+      salesBuyerWithoutVerifiedSupplier = !supplier;
     }
   }
 

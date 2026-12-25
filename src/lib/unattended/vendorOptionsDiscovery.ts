@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { db } from "../db";
+import { discoverySearchBudget } from "../sourcing/research/costs";
 import { getTenantId } from "../tenant";
 import { parseJson,stringifyJson } from "../json";
 import {findPublicOptionProspects,prospectKey} from "./optionProspects";
@@ -150,6 +151,7 @@ export async function collectSourceOptionsObservations(input:Input):Promise<Opti
   const history=await findOptionHistory(db,{...input,excluded:excludedFromResearch},brief.description,buyerAddress);
   const researchScope=digest(["seller-context-rank-v2",input.organizationId,input.enquiryId,brief.sourceMessageId,brief.sourceKey,brief.sourceBodyHash,
     brief.quantity,brief.unit,input.policy.version,input.policy.escalationJson,buyerAddress,[...excludedFromResearch].sort()]);
+  // eslint-disable-next-line prefer-const
   let providerUsage:OptionProviderUsage|undefined;
   function result(eligible:number,providerOutcome:string):OptionSearchResult{
     const same=previous?.researchScope===researchScope ? previous : null;
@@ -196,7 +198,8 @@ export async function collectSourceOptionsObservations(input:Input):Promise<Opti
     let measuredRequests:number|null=null, cachedResponses:number|null=null;
     try {
       const response=await webSearchAdapter.search([phrase],{request:{description:brief.description,quantity:brief.quantity,unit:brief.unit},
-        fetchPages:true,providerStrategy:"FALLBACK",searchCacheTtlDays:1,providerRequestLimit:remaining});
+        fetchPages:true,providerStrategy:"FALLBACK",searchCacheTtlDays:1,providerRequestLimit:remaining,
+        researchBudget:await discoverySearchBudget(input.organizationId,input.enquiryId,input.lineId)});
       const runs=response.providerRuns;
       if (!Array.isArray(runs) || runs.some(r=>!Number.isSafeInteger(r.requests)||(r.requests??-1)<0)) {
         usage.providerRequests=null;usage.reusedProviderResponses=null;

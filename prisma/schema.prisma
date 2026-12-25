@@ -172,6 +172,7 @@ model Organization {
   supplierPriceHistory       SupplierPriceHistory[]
   supervisorChecks           SupervisorCheck[]
   mailboxConnections         MailboxConnection[]
+  billableEnquiryUsages      BillableEnquiryUsage[]
 
   @@index([status])
 }
@@ -571,6 +572,7 @@ model Enquiry {
   decisionPackages           DecisionPackage[]
   researchRuns               ResearchRun[]
   Message                    Message?
+  billableUsage              BillableEnquiryUsage?
 
   @@unique([organizationId, publicRef])
   @@index([organizationId, status])
@@ -865,6 +867,7 @@ model ResearchCostReservation {
   id                    String   @id @default(cuid())
   organizationId       String
   runId                 String
+  enquiryId             String?
   operationKey         String
   provider             String
   service              String
@@ -891,6 +894,8 @@ model ResearchCostReservation {
   @@unique([runId, operationKey])
   @@index([organizationId, status, createdAt])
   @@index([runId, status, monetaryCovered])
+  @@index([organizationId, enquiryId])
+  @@index([enquiryId])
 }
 
 model ResearchQuery {
@@ -1883,6 +1888,7 @@ model AiUsage {
   provider         String
   model            String
   inputTokens      Int          @default(0)
+  cachedInputTokens Int         @default(0)
   outputTokens     Int          @default(0)
   estimatedCostUsd Float?
   enquiryId        String?
@@ -1898,6 +1904,8 @@ model AiUsage {
 
   @@index([organizationId, createdAt])
   @@index([organizationId, jobType])
+  @@index([organizationId, enquiryId])
+  @@index([enquiryId])
   @@index([traceId])
 }
 
@@ -3451,4 +3459,21 @@ model SupervisorCheck {
 
   @@index([organizationId, subjectType, subjectId, createdAt])
   @@index([organizationId, checkType, status, createdAt])
+}
+
+model BillableEnquiryUsage {
+  id              String       @id @default(cuid())
+  organizationId  String       @default("__unset__")
+  organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enquiryId       String       @unique
+  enquiry         Enquiry      @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  publicRef       String
+  sourceMessageId String?
+  channel         String
+  demandKind      String       @default("DEMAND")
+  billedAt        DateTime     @default(now())
+  createdAt       DateTime     @default(now())
+
+  @@unique([organizationId, enquiryId])
+  @@index([organizationId, billedAt])
 }

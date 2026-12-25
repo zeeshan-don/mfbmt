@@ -122,7 +122,7 @@ it("requires substantive-free native pixels for local structural exclusion. Opaq
  // Strip library-added resolution metadata from this synthetic fixture to produce only image chunks.
  const chunks=[raw.subarray(0,8)];for(let i=8;i+12<=raw.length;){const n=raw.readUInt32BE(i)+12,tag=raw.toString("ascii",i+4,i+8);if(["IHDR","IDAT","IEND"].includes(tag))chunks.push(raw.subarray(i,i+n));i+=n;}
  const t=await make(Buffer.concat(chunks));fake.grant.mockResolvedValue(null);
- let o=await t.run();expect(o.code).toBe("ORIGINAL_VERIFIED_DECORATION");expect(JSON.parse(o.output as string).proof).toBe("STRUCTURALLY_EMPTY_PIXEL");expect(o.output).not.toContain("base64");
+ const o=await t.run();expect(o.code).toBe("ORIGINAL_VERIFIED_DECORATION");expect(JSON.parse(o.output as string).proof).toBe("STRUCTURALLY_EMPTY_PIXEL");expect(o.output).not.toContain("base64");
  const swatch=await make(await sharp({create:{width:1,height:1,channels:4,background:"#ff0000"}}).png().toBuffer());fake.grant.mockResolvedValue(null);
  expect((await swatch.run()).ok).toBe(false);
  const meta=await make(await sharp(raw).withMetadata({density:99}).png().toBuffer());fake.grant.mockResolvedValue(null);

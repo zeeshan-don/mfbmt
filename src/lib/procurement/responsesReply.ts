@@ -108,7 +108,7 @@ async function authorized(tx:Tx,org:string,j:Job){
  const lines=refs.flatMap(r=>{const found=current.find(c=>c.id===r.enquiryItemId);return found?[{id:found.id,lineNo:r.lineNo,description:found.description,quantity:r.requestedQty,unit:r.unit,sourceKey:found.sourceKey}]:[]});
  let ordinaryRows:{sourceLine:number;lineNo:number;description:string;quantity:number;unit:string;price:string;currency:string}[]=[];
  if(d.ordinary&&d.proofDigest){const stored=(await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.partner.reply.v1:"+event.id}}))?.value;const q=stored&&hash(stored)===d.proofDigest?sellerQuote.safeParse(parseJson<{claim?:QuoteClaim}>(stored,{}).claim):null;
- if(q?.success){const physical=event.body.split(/\r?\n/).flatMap((s,i)=>/[|\t]/.test(s)?[i+1]:[]).slice(1);ordinaryRows=q.data.lines.map((l,i)=>({sourceLine:d.doc?i+2:physical[i]??0,lineNo:l.lineNo,description:l.wording,quantity:l.quantity,unit:l.unit,price:l.unitPrice,currency:l.currency}));}}
+ if(q?.success){const physical=(await import("./ordinaryMail")).ordinaryDataRowStarts(event.body);ordinaryRows=q.data.lines.map((l,i)=>({sourceLine:d.doc?i+2:physical[i]??0,lineNo:l.lineNo,description:l.wording,quantity:l.quantity,unit:l.unit,price:l.unitPrice,currency:l.currency}));}}
  return {event,d,thread,supplier,lines,ordinaryRows,allowCommercialData:p.allowCommercialData===true};
 }
 function currentReplyData(scope:NonNullable<Awaited<ReturnType<typeof authorized>>>,document:VerifiedOfferDocument|null){const {d,event,lines}=scope;return {sourceVersion:d.sourceVersion,...(scope.ordinaryRows.length?{verifiedRows:scope.ordinaryRows}:{}),body:event.body.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,"[contact withheld]"),lines:lines.map(({sourceKey,...l})=>l),...(document?{document:{id:document.ref.id,format:document.ref.format,sha256:document.ref.sha256,unbound:document.unbound,rows:document.rows.map(({sourceLine,lineNo,description,quotedQty,unit,unitPrice,currency,available,moq,pack,lead})=>({sourceLine,lineNo,description:description.replace(/[\w.+-]+@[\w.-]+/g,"[contact withheld]"),quotedQty,unit,unitPrice,currency,available,moq,pack,lead:lead&&/^\d{1,3}(?:\s*days?)?$/i.test(lead)?lead:null}))}}:{})}}
@@ -189,7 +189,7 @@ export async function runResponsesReply(j:Job,step?:CaseStep){
      const scope=await authorized(tx,org,j);if(!scope)return null;
      const receipt=parseJson<{recordIds?:string[]} | null>((await tx.appSetting.findFirst({where:{key:receiptKey}}))?.value??null,null);
      if(!receipt?.recordIds||pick.data.offerIds.some(id=>!receipt.recordIds!.includes(id)))return null;
-     return queueProposalFollowup(tx,{org,enquiryId:j.enquiryId,threadId:scope.thread.id,eventId:j.eventId,offerIds:pick.data.offerIds},scope.thread.correlationToken,scope.event.senderAddress);
+     return queueProposalFollowup(tx,{org,enquiryId:j.enquiryId,threadId:scope.thread.id,eventId:j.eventId,offerIds:pick.data.offerIds},scope.thread.correlationToken,scope.event.senderAddress,{jobId:j.jobId,workerId:j.workerId,attempt:j.attempt});
     });
     if(id)negotiation={id,sent:await dispatchProposalFollowup(j.enquiryId,id)};
    }
@@ -197,7 +197,7 @@ export async function runResponsesReply(j:Job,step?:CaseStep){
   const outputs=await db.$transaction(async tx=>{
    const scope=await authorized(tx,org,j);if(!scope)throw Error("REPLY_SCOPE_CHANGED");const {event,thread,d,lines,supplier}=scope;
    const usage=reply.usage;
-   if(!step)await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,provider:cfg.provider??"openai",model:cfg.model,jobType:"procurement.reply.responses",inputTokens:usage?.input_tokens??0,outputTokens:usage?.output_tokens??0,estimatedCostUsd:usage?(usage.input_tokens*cfg.inputRate+usage.output_tokens*cfg.outputRate)/1000000:null,success:!reply.issue}});
+   if(!step)await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,provider:cfg.provider??"openai",model:cfg.model,jobType:"procurement.reply.responses",inputTokens:usage?.input_tokens??0,cachedInputTokens:usage?.input_tokens_details?.cached_tokens??0,outputTokens:usage?.output_tokens??0,estimatedCostUsd:usage?(usage.input_tokens*cfg.inputRate+usage.output_tokens*cfg.outputRate)/1000000:null,success:!reply.issue}});
    if(claim){const s=await loadFence(tx,org,j.eventId);if(!s||s.phase!=="IN_FLIGHT"||s.source!==d.sourceVersion||s.claim!==claim.claim)throw Error("Supplier interpretation checkpoint changed");await storeFence(tx,{...s,phase:correcting?"CORRECTION_HELD":"SETTLED",reason:correcting?"CORRECTION_RECEIVED_NOT_ACCEPTED":"PROVIDER_RESPONSE_RECEIVED",at:new Date().toISOString()});}
    const list:Record<string,unknown>[]=[];if(reply.issue)return list;
    for(const c of reply.calls){

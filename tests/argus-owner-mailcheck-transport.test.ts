@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { sendEmail } from "../src/lib/email/send";
-import { useExactMockOutboundRecipients } from "./exact-mocked-outbound-fixture";
+import { useExactMockOutboundRecipients as setupExactMockOutboundRecipients } from "./exact-mocked-outbound-fixture";
 import { MAILBOX_CHECK_BODY, MAILBOX_CHECK_SUBJECT } from "../src/lib/email/mailboxCheckContent";
 
 const m = vi.hoisted(() => ({ resolve: vi.fn(), fetch: vi.fn(), save: vi.fn() }));
@@ -8,7 +8,7 @@ vi.mock("../src/lib/email/mailboxes", () => ({ resolveSendMailbox: m.resolve }))
 vi.mock("../src/lib/integrations/store", () => ({ getIntegration: vi.fn(), saveIntegration: m.save }));
 vi.mock("../src/lib/organization", () => ({ getCurrentOrganization: async () => null }));
 const address = "self@example.test";
-useExactMockOutboundRecipients(address);
+setupExactMockOutboundRecipients(address);
 const id = "00ff0000-0000-4000-8000-00000000ffee";
 const base = {
   to: address, subject: MAILBOX_CHECK_SUBJECT, text: MAILBOX_CHECK_BODY,
