@@ -7,3 +7,4 @@ docs/
 *.txt
 /playwright.config.ts
 /vitest.config.ts
+/vitest.historical.config.ts
