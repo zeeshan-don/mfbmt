@@ -58,7 +58,7 @@ export async function caseRequestSource(tx:Tx,org:string,j:Job){
  // Incremental rollout: the new path cannot own new business effects alongside an enabled legacy sender.
  if(commercial?.commercialWorkflow!=="OWNER_APPROVAL"||(commercial.outreachEnabled&&p.allowNonbindingRfq!==true))return hold("COMMERCIALLY_ISOLATED_POLICY_REQUIRED");
  let triage:Awaited<ReturnType<typeof readCaseTriage>>=null;if(marker){try{triage=await readCaseTriage(tx,org,j.enquiryId,m.id)}catch{return hold("TRIAGE_SOURCE_CHANGED_OR_REVOKED")}if(!triage)return hold("TRIAGE_SOURCE_CHANGED_OR_REVOKED");}
- if(!["EMAIL","WHATSAPP"].includes(m.channel)||m.direction!=="INBOUND"||m.skipReason||!m.bodyRetained||!m.body||m.bodyHash!==h(m.body)||m.body.length>48000||(!triage&&!["RFQ","AVAILABILITY"].includes(m.classification??"")))return hold("CURRENT_AUTHORIZED_REQUEST_NOT_PROVEN");
+ if(!["EMAIL","WHATSAPP"].includes(m.channel)||m.direction!=="INBOUND"||m.skipReason||!m.bodyRetained||m.body===null||(!m.body.trim()&&!m.attachments.length)||m.bodyHash!==h(m.body)||m.body.length>48000||(!triage&&!["RFQ","AVAILABILITY"].includes(m.classification??"")))return hold("CURRENT_AUTHORIZED_REQUEST_NOT_PROVEN");
  const meta=parseJson<{nativeSalesOrigin?:{connectionId:string;address:string;provider:string};excludedCategory?:unknown;emailHeaders?:Record<string,string>;attachmentFetchIncomplete?:boolean;authoredInlineAttachmentAmbiguous?:boolean;bodyTruncated?:boolean;htmlReplyScope?:StoredHtmlReplyScope}|null>(m.rawMeta,null);
  if(!meta||meta.excludedCategory||meta.attachmentFetchIncomplete||meta.authoredInlineAttachmentAmbiguous||meta.bodyTruncated||hasRecordedEmailAuthenticationFailure(meta.emailHeaders)||Object.entries(meta.emailHeaders??{}).some(([k,v])=>/^list-unsubscribe/i.test(k)||(/^auto-submitted$/i.test(k)&&v.trim().toLowerCase()!=="no")))return hold("SOURCE_SCOPE_NEEDS_RECHECK");
  const wa=m.channel==="WHATSAPP";
@@ -74,7 +74,8 @@ export async function caseRequestSource(tx:Tx,org:string,j:Job){
  if(!configured)return hold("UNVERIFIED_SALES_CHANNEL");
  }
  const authored=scopeRetainedCustomerEmail(m.body,m.subject,meta.htmlReplyScope);
- if(authored.ambiguousHtml||!authored.body.trim()||m.attachments.length>24)return hold("CURRENT_SCOPE_INCOMPLETE");
+ // An empty body with retained attachments (e.g. an attached RFQ workbook) is a complete scope.
+  if(authored.ambiguousHtml||(!authored.body.trim()&&!m.attachments.length)||m.attachments.length>24)return hold("CURRENT_SCOPE_INCOMPLETE");
  // Only a business channel explicitly authorized for this processor may release current authored text.
  // Sender/contact records, headers, URLs to private storage and prior correspondence are never returned.
  const redactContacts=(s:string)=>s.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,"[contact withheld]").replace(/\b(?:tel(?:ephone)?|mob(?:ile)?|fax)\s*[:.]\s*\+?[\d ()-]{6,}/gi,"[contact withheld]");

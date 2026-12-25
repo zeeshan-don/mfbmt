@@ -42,7 +42,9 @@ async function sourcePermitted(tx:Tx,org:string,m:Source,p:z.infer<typeof authSh
  if(!known){
   // A new correspondent may release text only, with a distinct tenant grant. Never
   // establish supplier identity, send rights, or a relationship from an inbound address.
-  if(!p.allowFirstContactTriage||m.attachments.length||(contact&&contact.kind!=="UNKNOWN"))return false;
+  // A new correspondent's email attachments are inspected like a known buyer's;
+  // WhatsApp media from a new correspondent keeps its existing receipt rules.
+  if(!p.allowFirstContactTriage||(m.attachments.length&&m.channel!=="EMAIL")||(contact&&contact.kind!=="UNKNOWN"))return false;
   const a=m.channel==="EMAIL"?parseEmailAddress(m.fromAddress):canonicalPhone(m.fromAddress);if(!a)return false;
   const rows=await tx.contact.findMany({where:m.channel==="EMAIL"?{organizationId:org,email:{equals:a,mode:"insensitive"}}:{organizationId:org,phone:a},select:{id:true},take:2});
   if(rows.length>1||(rows.length===1&&rows[0].id!==contactId))return false;

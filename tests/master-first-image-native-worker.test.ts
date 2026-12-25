@@ -54,7 +54,8 @@ it.runIf(process.env.ARGUS_QA_NEW_IMAGE==="1")("reads two quantities present onl
   const record={pin:process.env.ARGUS_INTEGRATION_SHA,sha256:h,classification:m.classification,contactKind:buyer.kind,owner,firstContactProducts:provisional,normalRows:e.items.map(x=>({description:x.description,quantity:x.quantity,unit:x.unit})),jobs,before,after,unsafeHttpRequests:unsimulated,elapsedMs:Date.now()-now};
   writeFileSync(join(dir,"independent-first-image.json"),JSON.stringify(record,null,2));
   expect(m.body).toBe(body);expect(e.attachments).toHaveLength(1);expect(e.attachments[0]).toMatchObject({sha256:h,filename:name,sizeBytes:bytes.length});
-  expect(buyer.kind).toBe("UNKNOWN");expect(unsimulated).toEqual([]);expect(owner).toEqual([]);expect(before).toEqual(after);expect(before.slice(3)).toEqual([0,0,0]);
+  expect(buyer.kind).toBe("UNKNOWN");expect(unsimulated).toEqual([]);// Updated: the image is read into product lines for an UNKNOWN sender, and the case stays an owner review item until the sender is confirmed. It is no longer a quiet passive hold.
+   expect(owner).toContain("ENQUIRY_REVIEW");expect(owner.every(kind=>kind==="ENQUIRY_REVIEW")).toBe(true);expect(before).toEqual(after);expect(before.slice(3)).toEqual([0,0,0]);
   // May be durable noncommercial rows because the sender is new; do not miscount these as active enquiry, supplier or offer rows.
   const products=e.items.length?e.items:provisional?.rows??[];
   expect(products.map((r:{description:string;quantity:number;unit:string})=>[r.description,r.quantity,r.unit.toUpperCase()])).toEqual(expected);

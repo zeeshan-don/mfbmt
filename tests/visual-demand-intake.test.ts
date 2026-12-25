@@ -237,15 +237,17 @@ describe("visual-only RFQ intake", () => {
     expect(await db.outboundMessage.count()).toBe(0);
   });
 
-  it("does not send first-time sender pixels to AI even on forced extraction", async () => {
+  // Updated: the former CUSTOMER-only reading restriction was removed, so a first-time
+  // (UNKNOWN) sender's image RFQ is read by AI like a known customer's. Outbound stays untouched.
+  it("sends first-time sender pixels to AI and extracts the product lines", async () => {
     const enquiryId = await intake(false);
-    const first = await extractEnquiryById(enquiryId);
-    const retry = await extractEnquiryById(enquiryId, {forceDocumentProcessing:true});
-    expect(visualCalls()).toHaveLength(0);
-    expect(first).toMatchObject({items:0, requiresReview:true});
-    expect(retry).toMatchObject({items:0, requiresReview:true});
+    await extractEnquiryById(enquiryId);
+    await extractEnquiryById(enquiryId, {forceDocumentProcessing:true});
+    expect(visualCalls().length).toBeGreaterThan(0);
+    expect(await db.enquiryItem.count({where:{enquiryId,retiredAt:null}})).toBeGreaterThan(0);
     const enquiry = await db.enquiry.findUniqueOrThrow({ where: {id:enquiryId} });
-    expect(enquiry.reviewReason).toMatch(/not a confirmed contact/i);
+    expect(enquiry.reviewReason ?? "").not.toMatch(/not a confirmed contact/i);
+    expect(await db.outboundMessage.count()).toBe(0);
   });
 
   it("does not create a line if the model cannot read the image", async () => {

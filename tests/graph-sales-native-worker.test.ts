@@ -74,8 +74,9 @@ it.skipIf(process.env.ARGUS_TEST_NATIVE_GRAPH_SALES!=="1")("reads Outlook Sales 
    const contact=await db.contact.findUniqueOrThrow({where:{id:r.contactId!},select:{id:true,kind:true}});
    const local=JSON.parse(r.extractedJson??"{}").firstContactOffice;
    const owner=(await getOwnerWorkQueue({limit:100})).items.filter(o=>o.dealKey.includes(r.id)).map(o=>o.kind);
-   const lines=id==="known"?r.items.map(x=>[x.description,x.quantity,x.unit]):local?.rows?.map((x:{description:string;quantity:number;unit:string})=>[x.description,x.quantity,x.unit]);
-   const source=id==="known"?r.items.map(x=>JSON.parse(x.extractedJson??"{}").procurementEvidence):local?.rows;
+   // Updated: a first-time UNKNOWN sender's workbook is now extracted into product lines like a known buyer's.
+    const lines=r.items.map(x=>[x.description,x.quantity,x.unit]);
+   const source=r.items.map(x=>JSON.parse(x.extractedJson??"{}").procurementEvidence);
    receipts.push({id,message:m.processingStatus,receivedAt:m.receivedAt,contact,lines,owner,reason:r.reviewReason,source,
      files:r.attachments.map(f=>({filename:f.filename,sha:f.sha256,size:f.sizeBytes,id:f.id})),headers:JSON.parse(m.rawMeta??"{}").emailHeaders});
    evidence({result});
@@ -88,8 +89,7 @@ it.skipIf(process.env.ARGUS_TEST_NATIVE_GRAPH_SALES!=="1")("reads Outlook Sales 
     expect(contact.id).toBe(known.id);expect(m.processingStatus).toBe("PROCESSED");
     expect(r.items.map(x=>x.inventoryStatus)).toEqual(["NOT_CONFIGURED","NOT_CONFIGURED"]);
    }else{
-    expect(r.items).toEqual([]);expect(owner).toEqual([]);expect(local.messageId).toBe(m.id);expect(m.processingStatus).toBe("NEEDS_REVIEW");
-    expect(local.rows.map((x:{catalogue:{available:number|null}})=>x.catalogue.available)).toEqual([null,null]);
+    expect(r.items).toHaveLength(2);expect(local ?? null).toBeNull();
    }
   }
   expect(await db.message.count({where:{externalMessageId:external("wrong")}})).toBe(0);

@@ -20,7 +20,7 @@ type Box={left:number;top:number;width:number;height:number};
 type CatalogueRead={state:"UNKNOWN"|"EXACT_NAME_AND_UNIT";available:number|null;observedAt:string};
 type LocalLine={ordinal:number;description:string;quantity:number;quantityLiteral:string;unit:string;bounds:Box[];
  catalogue:CatalogueRead};
-export type FirstContactProducts={kind:"FIRST_CONTACT_LOCAL_TABLE";version:1;sourceSha:string;attachmentId:string;messageId:string;bodySha:string;
+export type FirstContactProducts={demandRows?:Array<import("../intake/procurementTable").DemandRow & {sourceDocumentId:string;filename:string;tableId:string;key:string}>;kind:"FIRST_CONTACT_LOCAL_TABLE";version:1;sourceSha:string;attachmentId:string;messageId:string;bodySha:string;
  senderSha:string;enquiryId:string;contactId:string|null;imageFrame?:{displayWidth:number;displayHeight:number;orientation:number;ocrScale:number};quantityRechecks?:ResolvedImageCount[];rows:LocalLine[]};
 export const localProductsTitle="Products read locally";
 export const localProductsDetail="Argus read the product table locally and checked your catalogue. These are source readings, not approved order lines. No external service, stock reservation or supplier outreach was used.";
@@ -55,7 +55,7 @@ export async function readFirstContactLocalProducts(input:{anchor:Anchor;authore
  }
  const checks=await readLocalCatalogue(rows);
  rows.forEach((row,i)=>{row.catalogue=checks[i];});
- return {kind:"FIRST_CONTACT_LOCAL_TABLE",version:1,sourceSha:ref.sha256,attachmentId:f.id,messageId:anchor.messageId,bodySha:anchor.bodySha,
+ return {demandRows:table.rows.map((r,i)=>({...r,sourceDocumentId:ref.id,filename:ref.filename,tableId:"first-contact-local-table",key:JSON.stringify([ref.id,"first-contact-local-table",r.rowNumber])})),kind:"FIRST_CONTACT_LOCAL_TABLE",version:1,sourceSha:ref.sha256,attachmentId:f.id,messageId:anchor.messageId,bodySha:anchor.bodySha,
    senderSha:anchor.senderSha,enquiryId:anchor.enquiryId,contactId:anchor.contactId,imageFrame:{displayWidth:ref.width,displayHeight:ref.height,orientation:doc.orientation,ocrScale:doc.scale},quantityRechecks,rows};
 }
 

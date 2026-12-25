@@ -959,7 +959,7 @@ export default async function EnquiryDetailPage({
 
                 title="No products read yet"
 
-                description="The request has not been turned into product lines. You can run the reading again or add the products by hand."
+                description={enquiry.reviewReason?.trim() ? enquiry.reviewReason : "The request has not been turned into product lines. You can run the reading again or add the products by hand."}
 
                 action={
 

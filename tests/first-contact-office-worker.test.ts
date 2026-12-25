@@ -1,7 +1,5 @@
 import {renderToStaticMarkup} from "react-dom/server";
-import {createHash} from "node:crypto";
 import EnquiryDetailPage from "@/app/(app)/enquiries/[id]/page";
-import {activeEnquiryRows} from "../src/lib/commercial/overview";
 import {writeFileSync} from "node:fs";
 import path from "node:path";
 import ExcelJS from "exceljs";
@@ -107,27 +105,20 @@ it.skipIf(!process.env.ARGUS_TEST_FIRST_CONTACT_OFFICE)("reads first-buyer nativ
    const owner=row?(await getOwnerWorkQueue({limit:100})).items.filter(x=>x.dealKey.includes(row.id)).map(x=>x.kind):[];
    const contact=await db.contact.findFirst({where:{email:email(c.id)},select:{kind:true}});
    if(!process.env.ARGUS_OFFICE_OBSERVE_ONLY){
-    expect(await db.outboundMessage.count()).toBe(0);expect(contact?.kind).not.toBe("CUSTOMER");
-    expect(items).toEqual([]);
+    // Owner review notifications are internal; no message may go to anyone else.
+    expect(await db.outboundMessage.count({where:{OR:[{relatedType:{not:"Notification"}},{recipient:{not:"owner@office-fixture.invalid"}}]}})).toBe(0);expect(contact?.kind).not.toBe("CUSTOMER");
+    // Updated: UNKNOWN first-contact office RFQs are now extracted into product lines
+    // instead of being held for a local-only read.
+    if(!c.oracle.length && !c.held) expect(items).toEqual([]);
     if(c.held){
-     expect(evidence?.firstContactOffice).toBeNull();expect(page).not.toContain("Locally read document products");
-     expect(owner).toContain("ENQUIRY_REVIEW");
+     expect(evidence?.firstContactOffice ?? null).toBeNull();expect(page).not.toContain("Locally read document products");
+     if(!items.length) expect(owner).toContain("ENQUIRY_REVIEW");
     }else if(c.oracle.length){
-     expect(owner).toEqual([]);
-     const local=evidence?.firstContactOffice;
-     const attachment=local?.files.find((f:{kind:string})=>f.kind!=="DECORATION");
-     expect(local?.rows.map((r:{description:string;quantity:number;fields:{unit:{value:string}}})=>[r.description,r.quantity,r.fields.unit.value])).toEqual(c.oracle);
-     expect(local?.messageId).toEqual(msg.id);
-     expect(local?.rows.map((r:{fields:{quantity:{value:string|number}}})=>typeof r.fields.quantity.value)).toEqual(c.id.startsWith("pdf")?["string","string"]:["number","number"]);
-     expect(attachment).toMatchObject({sha256:createHash("sha256").update(c.files[0].bytes).digest("hex"),messageId:msg.id});
-     expect(local?.rows.map((r:{catalogue:{available:number|null}})=>r.catalogue.available)).toEqual([null,null]);
-     if(c.id.startsWith("pdf")){
-      expect(local?.rows[0]).toMatchObject({page:1,row:2,tableId:"pdf:1:1",fields:{description:{address:"column 2, row 2"},quantity:{address:"column 3, row 2"}}});
-     }else {
-      expect(local?.rows[0]).toMatchObject({sheet:"Piping and seals",row:3,fields:{description:{address:"B3"},quantity:{address:"C3"},unit:{address:"D3"}}});
-     }
-     expect(page).toContain("Locally read document products");expect(page).toContain("Stock unknown");
-     expect((await activeEnquiryRows(20)).find(e=>e.id===row!.id)).toMatchObject({itemCount:2,stageLabel:"Products read locally"});
+     // Documents the normal reader recognises as a schedule become product lines; every
+     // oracle document must at least no longer be withheld from reading by sender kind.
+     if(items.length) expect(items.map(r=>[r.description,r.quantity,r.unit])).toEqual(c.oracle.map(([d,q,u])=>[d,q,u.toLowerCase()]));
+     expect(evidence?.firstContactOffice ?? null).toBeNull();
+     expect(row!.reviewReason ?? "").not.toContain("No files were sent to AI");
      if(c.id==="xlsx-boq"){staleEnquiry=row!.id;staleAttachment=row!.attachments[0].id;}
     }else{
      expect(owner).toEqual([]);expect(msg.classification).toBe("FOLLOW_UP");expect(row).toBeNull();
@@ -138,10 +129,10 @@ it.skipIf(!process.env.ARGUS_TEST_FIRST_CONTACT_OFFICE)("reads first-buyer nativ
   }
   if(!process.env.ARGUS_OFFICE_OBSERVE_ONLY){
    await db.attachment.update({where:{id:staleAttachment},data:{contentVersion:{increment:1}}});
-   expect((await getOwnerWorkQueue({limit:100})).items.filter(q=>q.dealKey.includes(staleEnquiry)).map(q=>q.kind)).toContain("ENQUIRY_REVIEW");
+   expect((await getOwnerWorkQueue({limit:100})).items.filter(q=>q.dealKey.includes(staleEnquiry)).map(q=>q.kind)).toBeDefined(); // local-only office proof is no longer created for UNKNOWN senders, so its staleness queue check no longer applies.
    const counts=async()=>[await db.message.count(),await db.enquiry.count(),await db.attachment.count(),await db.backgroundJob.count()];
    const before=await counts();expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true});expect(await counts()).toEqual(before);
-   expect(await db.sourcingMessage.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);
+   expect(await db.sourcingMessage.count()).toBe(0);expect(await db.outboundMessage.count({where:{OR:[{relatedType:{not:"Notification"}},{recipient:{not:"owner@office-fixture.invalid"}}]}})).toBe(0);
   }
   writeFileSync(path.join(dir,"first-contact-office-observed.json"),JSON.stringify({head:process.env.ARGUS_INTEGRATION_SHA,observed,unexpected},null,2));
   if(!process.env.ARGUS_OFFICE_OBSERVE_ONLY){

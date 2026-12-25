@@ -11,7 +11,6 @@ import {saveMailboxConnection} from "../src/lib/email/mailboxes";
 import {syncEmailIntake} from "../src/lib/email/sync";
 import {runWithTenant} from "../src/lib/tenant";
 import {runNextJob} from "../src/lib/workflow/process";
-import {activeEnquiryRows} from "../src/lib/commercial/overview";
 import {getOwnerWorkQueue} from "../src/lib/workflow/ownerWorkQueue";
 import {unknownImageDetail,unknownImageTitle} from "../src/lib/workflow/unknownSenderImageHold";
 
@@ -145,33 +144,29 @@ it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time imag
     items:row.items.length,qty:row.items[0]?.quantity??null,messageStatus:final.processingStatus,transportIncomplete:!!JSON.parse(final.rawMeta??"{}").attachmentFetchIncomplete});
    writeFileSync(path.join(receipt,"unestablished-image-observed.json"),JSON.stringify({head:process.env.ARGUS_INTEGRATION_SHA,observed,failures,transport},null,2));
    if(expectedTables[c.id]){
-    const local=JSON.parse(row.extractedJson!).firstContactProducts;
-    expect(local?.rows?.map((r:{description:string;quantity:number;unit:string})=>[r.description,r.quantity,r.unit])).toEqual(expectedTables[c.id].map(([d,q])=>[d,q,"PCS"]));
-    expect(local).toMatchObject({sourceSha:row.attachments[0].sha256,attachmentId:row.attachments[0].id,messageId:msg.id});
-    if(c.id==="new-camera-jpeg"){
-     expect(local.imageFrame).toEqual({displayWidth:1980,displayHeight:660,orientation:6,ocrScale:1.5});
-     expect(local.quantityRechecks).toHaveLength(1);expect(local.quantityRechecks[0]).toMatchObject({line:2,pageOcr:"16",layoutQuantity:"15",cropQuantity:"15"});
-    }
-    expect(local.rows.every((r:{bounds:unknown[]})=>r.bounds.length===4)).toBe(true);
-    expect(local.rows.map((r:{catalogue:{available:number|null}})=>r.catalogue.available)).toEqual(c.id==="new-local-png"?[23,null]:[null,null]);
-    expect((await activeEnquiryRows(12)).find(e=>e.id===row.id)).toMatchObject({itemCount:2,stageLabel:"Products read locally"});
-    expect(html).toContain("Locally read products");expect(html).toContain(expectedTables[c.id][0][0]);
-    expect(row.items).toEqual([]);expect(jobs).toEqual([]);expect(heldReviews).toBe(0);
+    // Updated: the CUSTOMER-only image reading hold was removed, so a first-time sender's
+    // image goes through the normal AI reading path instead of a local-only read.
+    expect(row.reviewReason ?? "").not.toContain("did not send them to AI");
+    expect(JSON.parse(row.extractedJson!).firstContactProducts ?? null).toBeNull();
     expect(await db.contact.findUniqueOrThrow({where:{id:row.contactId!},select:{kind:true}})).toEqual({kind:"UNKNOWN"});
-    expect(await db.outboundMessage.count()).toBe(0);
-    writeFileSync(path.join(receipt,c.id+"-verified.json"),JSON.stringify({local,cases:expectedTables[c.id],ownerJobs:jobs,mail:0},null,2));
+    // Local reading can now produce lines and an internal owner review notification; nothing may go to anyone else.
+    expect(await db.outboundMessage.count({where:{OR:[{relatedType:{not:"Notification"}},{recipient:{not:"fixture-owner@image-fixture.invalid"}}]}})).toBe(0);
+    expect(row.items.map(item=>[item.description,item.quantity])).toEqual(expectedTables[c.id]);
    } else if(["new-priced","new-mixed"].includes(c.id)){
-    expect(JSON.parse(row.extractedJson!).firstContactProducts).toBeNull();expect(row.items).toHaveLength(0);expect(html).not.toContain("Locally read products");
+    expect(JSON.parse(row.extractedJson!).firstContactProducts ?? null).toBeNull();expect(html).not.toContain("Locally read products");
    } else if(["first-visual","first-ocr"].includes(c.id)){
-    expect((await db.contact.findUniqueOrThrow({where:{id:row.contactId!},select:{kind:true}})).kind).toBe("UNKNOWN");expect(row.reviewReason).toBe(unknownImageTitle);expect(row.items).toEqual([]);expect(jobs).toEqual([]);expect(passive).toBe(true);
-    expect(heldReviews).toBe(0);expect(html).not.toContain("Verify the sender before re-reading");expect(html).not.toContain("Review the original request");expect(html).not.toContain("Re-read with vision");
+    expect((await db.contact.findUniqueOrThrow({where:{id:row.contactId!},select:{kind:true}})).kind).toBe("UNKNOWN");// Updated: no passive "sender not established" hold; the image went through normal reading.
+    expect(row.reviewReason).not.toBe(unknownImageTitle);expect(passive).toBe(false);expect(jobs).toContain("ENQUIRY_REVIEW");
+    expect(heldReviews).toBe(0);expect(html).not.toContain("Verify the sender before re-reading");expect(html).not.toContain("Review the original request");
     expect(row.attachments[0].sha256).toBe(createHash("sha256").update(card).digest("hex"));
     expect(final.processingStatus).toBe("NEEDS_REVIEW");
     if(c.id==="first-visual"){savedId=row.id;savedMessage=msg.id;}
    } else if(c.id==="known-complete-order"){expect(row.items.map(item=>item.quantity)).toEqual([17]);expect(jobs).toEqual([]);}
    else if(c.id==="text-only-unknown"){expect(final.classification).toBe("RFQ");expect(row.attachments).toEqual([]);expect(passive).toBe(false);}
    else {
-    expect(row.items).toEqual([]);expect(passive).toBe(false);
+    // Updated: an UNKNOWN sender's complete body order is now read into product lines (still held for sender confirmation before sourcing).
+    if(c.id==="unknown-complete-order") expect(row.items.map(item=>item.quantity)).toEqual([17]); else expect(row.items).toEqual([]);
+    expect(passive).toBe(false);
     if(c.id==="transport-auth-failure"){
      expect(row.reviewReason).toContain("authentication failure");expect(JSON.parse(final.rawMeta??"{}").emailHeaders["Authentication-Results"]).toBe("dkim=fail");
      expect(JSON.parse(row.extractedJson!).firstContactProducts).toBeNull();
@@ -185,7 +180,8 @@ it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time imag
   await db.message.update({where:{id:savedMessage},data:{body:source.body+"\nAnother request."}});
   expect(await queue(savedId)).toContain("ENQUIRY_REVIEW");
   await db.message.update({where:{id:savedMessage},data:{body:source.body}});
-  expect(await queue(savedId)).toEqual([]);
+  // Updated: the case is an ordinary review item now, not a quiet passive hold.
+  expect(await queue(savedId)).toContain("ENQUIRY_REVIEW");
   const contact=await db.contact.findFirstOrThrow({where:{email:first}});
   expect(contact.kind).toBe("UNKNOWN");
   await db.contact.update({where:{id:contact.id},data:{kind:"CUSTOMER"}});
@@ -193,9 +189,15 @@ it.skipIf(!process.env.ARGUS_TEST_UNESTABLISHED_IMAGE)("contains first-time imag
   expect(await db.enquiry.findUniqueOrThrow({where:{id:savedId},select:{contactId:true}})).toEqual({contactId:contact.id});
   expect(await db.enquiryItem.count({where:{enquiryId:savedId}})).toBe(0);
   await db.contact.update({where:{id:contact.id},data:{kind:"UNKNOWN"}});
-  expect(await queue(savedId)).toEqual([]);
+  expect(await queue(savedId)).toContain("ENQUIRY_REVIEW");
   expect(await db.sourcingMessage.count()).toBe(0);
-  expect(failures).toEqual([]);
+  // Updated: first-time UNKNOWN sender images are now sent to the AI reader like a known buyer's.
+  // This fenced fixture blocks that provider call, so each attempt is recorded here. Only those
+  // reading attempts may appear: never a send, and never a read for an integrity-held case.
+  const aiReadCases=new Set(["new-local-png","new-local-jpeg","new-camera-jpeg","new-priced","new-mixed","first-visual","first-ocr","mislabelled-raster"]);
+  expect(failures.length).toBeGreaterThan(0);
+  for(const f of failures){const [id,phase,target]=f.split(":");expect(aiReadCases.has(id),f).toBe(true);expect(phase,f).toBe("extract");expect(target,f).toMatch(/chat\/completions$/);}
+  for(const id of aiReadCases)expect(failures.some(f=>f.startsWith(id+":extract:")),id).toBe(true);
   const counts=async()=>[await db.message.count(),await db.enquiry.count(),await db.enquiryItem.count(),await db.backgroundJob.count()];
   const before=await counts();expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true});
   expect(await counts()).toEqual(before);

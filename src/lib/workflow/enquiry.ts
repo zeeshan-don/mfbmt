@@ -556,15 +556,16 @@ export async function processInboundMessage(messageId: string): Promise<{ outcom
     email: emailFrom ? emailFrom.address : parseEmailAddress(contact?.email) || parseEmailAddress(message.fromAddress),
     contactKind: contact?.kind,
   });
-  // A text-classification opt-in does not authorize a provider read for an
-  // inbound image enquiry without an exact, currently established buyer.
+  // Sender identity (UNKNOWN or CUSTOMER) does not restrict reading. Only an
+  // unreliable sender record (contradictory, missing or failed authentication)
+  // keeps an inbound image/office email away from AI classification.
   const unestablishedImageSender=!!(emailFrom && message.attachments.some(a=>inboundImageAttachmentHint(a)||inboundOfficeAttachmentHint(a)) &&
-    (emailFrom.contradictory || !emailFrom.address || contact?.kind!=="CUSTOMER" || hasRecordedEmailAuthenticationFailure(senderHeaders)));
+    (emailFrom.contradictory || !emailFrom.address || hasRecordedEmailAuthenticationFailure(senderHeaders)));
   const unestablishedWaImage=message.channel==="WHATSAPP"&&unknownSender&&
     parseJson<{whatsappNativeImage?:boolean}>(message.rawMeta,{}).whatsappNativeImage===true;
   // Once a tenant selects the procurement processor, do not transmit the same source to a legacy classifier.
   const procurementAgent = await (await import("../procurement/responsesAgent")).hasResponsesPolicy();
-  const allowAi = !procurementAgent && !unestablishedWaImage && !unestablishedImageSender && !emailFrom?.contradictory && (!unknownSender || env.AI_FOR_UNKNOWN_SENDERS === "true");
+  const allowAi = !procurementAgent && !unestablishedWaImage && !unestablishedImageSender && !emailFrom?.contradictory;
 
   const authored=message.channel==="EMAIL" ? scopeRetainedCustomerEmail(message.body??"",message.subject,
     parseJson<{htmlReplyScope?:StoredHtmlReplyScope}>(message.rawMeta,{}).htmlReplyScope) : null;
@@ -939,13 +940,34 @@ export async function extractEnquiryById(
       return {items:enquiry.items.length,requiresReview:true};
     }
   }
+  let localFirstContactRows:NonNullable<Awaited<ReturnType<typeof readFirstContactLocalProducts>>>["demandRows"]|null=null;
   const inboundOfficeEmail=sourceMessage?.channel==="EMAIL" && sourceMessage.direction==="INBOUND" && enquiry.attachments.some(inboundOfficeAttachmentHint);
   let unidentifiedOfficeSender=false;
   if((inboundImageEmail || inboundOfficeEmail) && sourceMessage && sourceEmailFrom) {
     const authenticationFailure=hasRecordedEmailAuthenticationFailure(sourceMeta.emailHeaders);
     const linked=sourceEmailFrom.address && !sourceEmailFrom.contradictory && !authenticationFailure
       ? await exactInboundEmailContacts(sourceEmailFrom.address) : [];
-    const trusted=linked.length===1 && linked[0].kind==="CUSTOMER" && linked[0].id===enquiry.contactId;
+    // Reading is not limited to established CUSTOMER contacts: a new or UNKNOWN
+    // sender whose address reliably maps to this enquiry is read the same way.
+    // Contradictory From headers, authentication failures, ambiguous or mismatched
+    // contact links and non-buyer contact kinds keep the existing hold.
+    const reliableLink=(linked.length===0&&enquiry.contactId===null)||
+      (linked.length===1&&linked[0].id===enquiry.contactId&&["CUSTOMER","UNKNOWN"].includes(linked[0].kind));
+    const trusted=!!sourceEmailFrom.address && !sourceEmailFrom.contradictory && !authenticationFailure && reliableLink;
+    // A reliable UNKNOWN email sender now continues into normal reading. Keep the
+    // local single-image table reader as a fallback so its rows are not lost when
+    // AI vision is unavailable. Integrity holds above still return before this.
+    if(trusted && inboundImageEmail && !inboundOfficeEmail && updateEnquiryStatus && unattendedMode && !enquiry.items.length &&
+      enquiry.classification==="RFQ" && (enquiry.classificationConfidence??0)>=.65 &&
+      ((enquiry.contactId===null && linked.length===0)||(linked.length===1 && linked[0].id===enquiry.contactId && linked[0].kind==="UNKNOWN")) &&
+      !authenticationFailure && sourceEmailFrom.address && !sourceEmailFrom.contradictory && sourceMatches && !sourceIncomplete &&
+      !sourceHistoryHold && !authored?.hasHistoricalBody && !archivedBodyTables.length && packageResult && packageResult.documents.length===1 &&
+      (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL"){
+      const localAnchor=proveUnknownImageHold({enquiryId:enquiry.id,contactId:enquiry.contactId,source:sourceMessage,authoredBody:email.body,files:enquiry.attachments,readings:packageResult.documents});
+      const localProducts=localAnchor ? await readFirstContactLocalProducts({anchor:localAnchor,authored:email.body,files:enquiry.attachments,
+        text:packageResult.documents[0].analysis.text,readOriginal:readAttachment}) : null;
+      localFirstContactRows=localProducts?.demandRows?.length ? localProducts.demandRows : null;
+    }
     unidentifiedOfficeSender=inboundOfficeEmail&&!trusted;
     const officeMode = unidentifiedOfficeSender && unattendedMode &&
       (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL";
@@ -1143,7 +1165,7 @@ export async function extractEnquiryById(
   const orderedBuyers=orderedCandidate && sourceEmailFrom?.address
     ? await exactInboundEmailContacts(sourceEmailFrom.address) : [];
   const orderedTableProof = orderedCandidate && orderedBuyers.length===1 &&
-    orderedBuyers[0].kind==="CUSTOMER" && orderedBuyers[0].id===enquiry.contactId &&
+    ["CUSTOMER","UNKNOWN"].includes(orderedBuyers[0].kind) && orderedBuyers[0].id===enquiry.contactId &&
     sourceMessage?.body && enquiry.contactId && packageResult &&
     (await db.sourcingPolicy.findFirst({select:{commercialWorkflow:true}}).catch(()=>null))?.commercialWorkflow==="OWNER_APPROVAL"
     ? await readOrderedPngTable({enquiryId:enquiry.id,messageId:sourceMessage.id,body:sourceMessage.body,
@@ -1155,11 +1177,13 @@ export async function extractEnquiryById(
     packet.decisions[1]={...packet.decisions[1],role:"PROCUREMENT_DEMAND",decision:"EXTRACT_ROWS",confidence:0.96,
       rationale:"Current buyer named this sole original and stated its item count; both whole-table reads agreed on each numbered row."};
     packet.issues=[];
-    knownBodyCustomer=true;
+    // Reading an UNKNOWN sender's ordered table does not confirm the buyer.
+    if(orderedBuyers[0]?.kind==="CUSTOMER") knownBodyCustomer=true;
+    else if(!sourceEmailFrom?.contradictory) packet.issues.push("This email address is not a confirmed buyer for this workspace. Confirm the sender before sourcing.");
   }
 
   let bodyScheduleHeld = flatBody.kind!=="absent" && (!verifiedBody || packet.issues.length>0);
-  const structured = extractProcurementRows(packet, {
+  let structured = extractProcurementRows(packet, {
     verifiedAuthoredBodyDocumentId: verifiedBody ? sourceMessage?.id : undefined,
   });
 
@@ -1243,13 +1267,13 @@ export async function extractEnquiryById(
   const visualReviewDocuments = new Set(packet.visionReviewDocuments);
   const visualReviewOnly = visualReviewDocuments.size > 0;
   let mayReadVisualCandidates = !sourceEmailFrom?.contradictory &&
-    (!visualReviewOnly || enquiry.channel === "MANUAL" || env.AI_FOR_UNKNOWN_SENDERS === "true");
+    (!visualReviewOnly || enquiry.channel === "MANUAL");
   if (!mayReadVisualCandidates && !sourceEmailFrom?.contradictory && sourceMessage?.direction === "INBOUND" && enquiry.contactId) {
     const contact = await db.contact.findUnique({
       where: { id: enquiry.contactId }, select: { kind: true, email: true },
     });
-    mayReadVisualCandidates = contact?.kind === "CUSTOMER" &&
-      (!sourceEmailFrom || (Boolean(sourceEmailFrom.address) && parseEmailAddress(contact.email) === sourceEmailFrom.address));
+    mayReadVisualCandidates = ["CUSTOMER","UNKNOWN"].includes(contact?.kind ?? "") &&
+      (!sourceEmailFrom || (Boolean(sourceEmailFrom.address) && parseEmailAddress(contact?.email) === sourceEmailFrom.address));
   }
   const allowedDemandDocuments = packet.demandDocuments.filter((doc) =>
     !visualReviewDocuments.has(doc) || mayReadVisualCandidates,
@@ -1378,9 +1402,21 @@ export async function extractEnquiryById(
     if (keys.size !== exactReplay.scope.expectedRows || exactReplay.rowKeys.some(key => !keys.has(key)) ||
         structured.items.some(item => item.procurementEvidence.sourceDocumentId !== exactReplay.scope.messageId)) rejectExactBodyReplay();
   }
+  if(localFirstContactRows?.length && !extraction.items.length && !packet.rows.length){
+    packet.rows.push(...localFirstContactRows);
+    const imageDecision=packet.decisions.find(d=>d.sourceDocumentId===enquiry.attachments[0]?.id);
+    if(imageDecision) Object.assign(imageDecision,{role:"PROCUREMENT_DEMAND",decision:"EXTRACT_ROWS",confidence:0.9,
+      rationale:"The single attached image table was read locally from the retained original."});
+    packet.issues=packet.issues.filter(issue=>issue!==(enquiry.attachments[0]?.filename+": "+(imageDecision?.rationale??"")));
+    if(!sourceEmailFrom?.contradictory && !packet.issues.includes("This email address is not a confirmed buyer for this workspace. Confirm the sender before sourcing."))
+      packet.issues.push("This email address is not a confirmed buyer for this workspace. Confirm the sender before sourcing.");
+    structured=extractProcurementRows(packet,{verifiedAuthoredBodyDocumentId:verifiedBody ? sourceMessage?.id : undefined});
+    extraction.items=[...structured.items];
+    extraction.extraction.items=[...structured.items];
+  }
   const governor = await governExtraction({
     deterministicOnly: Boolean(exactReplay)||unidentifiedOfficeSender||Boolean(nativePacketScope),
-    enquiryId: enquiry.id, items: unidentifiedOfficeSender || sourceEmailFrom?.contradictory || verifiedVisual || (verifiedBody && !knownBodyCustomer && env.AI_FOR_UNKNOWN_SENDERS!=="true") ? [] : extraction.items,
+    enquiryId: enquiry.id, items: unidentifiedOfficeSender || sourceEmailFrom?.contradictory || verifiedVisual ? [] : extraction.items,
     sourceDocuments: extractionDocuments, body: directMessage ? email.body : "",
   });
   const packetEvidence = { governor, ...(nativePacketScope?{authoredPacketScope:nativePacketScope}:{}), cardDemandVerification:orderedCard && verifiedBody && structured.verification.length===0 ? orderedCard.card : null, bodyVerification:verifiedBody && flatBody.kind==="verified" ? {method:"original_body_cells",scope:"source_body_rows_only",headersOriginal:flatBody.headersOriginal,completeBody:!flatBody.unresolvedContext,spans:flatBody.spans,...(flatBody.technicalAppendix?.length?{technicalAppendix:flatBody.technicalAppendix}:{}),...(flatBody.referenceAppendix?{requisitionAppendixReconciled:true,referenceAppendix:flatBody.referenceAppendix}:{})} : null, visualVerification: verifiedVisual?.method ?? null, orderedRasterVerification:orderedTable?.proof ?? null,
