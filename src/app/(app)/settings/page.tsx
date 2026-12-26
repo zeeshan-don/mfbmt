@@ -295,9 +295,14 @@ export default async function SettingsPage({
         title="Settings"
         description="Connections, company details, inventory policy, pricing rules, excluded contacts and staff access."
         actions={
-          <Link href="/onboarding" className="inline-flex h-8 items-center rounded-control border border-line bg-surface px-2.5 text-xs text-ink hover:bg-elevated">
+          <div className="flex flex-wrap items-center gap-2">
+            <Link href="/settings/automation" className="inline-flex h-8 items-center rounded-control border border-accent/40 bg-accent/10 px-2.5 text-xs font-medium text-accent hover:bg-accent/15">
+              Automation controls
+            </Link>
+            <Link href="/onboarding" className="inline-flex h-8 items-center rounded-control border border-line bg-surface px-2.5 text-xs text-ink hover:bg-elevated">
             Setup checklist
-          </Link>
+            </Link>
+          </div>
         }
       />
 

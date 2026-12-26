@@ -1,0 +1,111 @@
+import type { Role } from "../constants";
+
+export type SourcingAutomationMode = "off" | "auto";
+export type WorkflowAutomationMode = "off" | "approval" | "auto";
+export type AutomationPreset = "manual" | "approval" | "full" | "custom";
+export type AutomationPillStatus = "active" | "approval" | "paused";
+
+export type WorkspaceAutomationConfig = {
+  globalPaused: boolean;
+  sourcing: SourcingAutomationMode;
+  mail: WorkflowAutomationMode;
+  negotiation: WorkflowAutomationMode;
+  updatedBy: string | null;
+  updatedAt: string | null;
+};
+
+export type WorkspaceAutomationUpdateInput = {
+  globalPaused?: boolean;
+  sourcing?: SourcingAutomationMode;
+  mail?: WorkflowAutomationMode;
+  negotiation?: WorkflowAutomationMode;
+};
+
+export type QueuedAutomationCounts = {
+  queuedEmails: number;
+  queuedNegotiations: number;
+  queuedSourcingJobs: number;
+  totalQueued: number;
+};
+
+export type HaltedAutomationCounts = {
+  haltedEmails: number;
+  haltedNegotiations: number;
+  haltedSourcingJobs: number;
+  totalHalted: number;
+};
+
+export type WorkspaceAutomationSaveResult = {
+  config: WorkspaceAutomationConfig;
+  preset: AutomationPreset;
+  halted: HaltedAutomationCounts;
+  queued: QueuedAutomationCounts;
+};
+
+export const PRESET_CONFIGS: Record<
+  Exclude<AutomationPreset, "custom">,
+  { sourcing: SourcingAutomationMode; mail: WorkflowAutomationMode; negotiation: WorkflowAutomationMode }
+> = {
+  manual: { sourcing: "off", mail: "off", negotiation: "off" },
+  approval: { sourcing: "auto", mail: "approval", negotiation: "approval" },
+  full: { sourcing: "auto", mail: "auto", negotiation: "auto" },
+};
+
+/**
+ * Only workspace owners can mutate workspace automation settings.
+ * Standard staff/buyers can read the active modes without modifying them.
+ */
+export function canManageWorkspaceAutomation(user: { role: Role | string } | null | undefined): boolean {
+  return user?.role === "OWNER";
+}
+
+export function deriveAutomationPreset(
+  config: Pick<WorkspaceAutomationConfig, "sourcing" | "mail" | "negotiation">,
+): AutomationPreset {
+  if (config.sourcing === "off" && config.mail === "off" && config.negotiation === "off") {
+    return "manual";
+  }
+  if (config.sourcing === "auto" && config.mail === "approval" && config.negotiation === "approval") {
+    return "approval";
+  }
+  if (config.sourcing === "auto" && config.mail === "auto" && config.negotiation === "auto") {
+    return "full";
+  }
+  return "custom";
+}
+
+export function applyAutomationPreset(
+  preset: Exclude<AutomationPreset, "custom">,
+  currentGlobalPaused: boolean,
+): Pick<WorkspaceAutomationConfig, "globalPaused" | "sourcing" | "mail" | "negotiation"> {
+  const target = PRESET_CONFIGS[preset];
+  return {
+    // Full autonomy explicitly clears globalPaused if currently paused.
+    globalPaused: preset === "full" ? false : currentGlobalPaused,
+    sourcing: target.sourcing,
+    mail: target.mail,
+    negotiation: target.negotiation,
+  };
+}
+
+export function deriveAutomationPillStatus(config: WorkspaceAutomationConfig): {
+  status: AutomationPillStatus;
+  label: "Automation: Active" | "Automation: Approval only" | "Automation: Paused";
+} {
+  if (config.globalPaused || (config.sourcing === "off" && config.mail === "off" && config.negotiation === "off")) {
+    return { status: "paused", label: "Automation: Paused" };
+  }
+  if (config.mail === "auto" || config.negotiation === "auto") {
+    return { status: "active", label: "Automation: Active" };
+  }
+  if (config.mail === "approval" || config.negotiation === "approval") {
+    return { status: "approval", label: "Automation: Approval only" };
+  }
+  return { status: "active", label: "Automation: Active" };
+}
+
+export function hasNegotiationMailDependencyWarning(
+  config: Pick<WorkspaceAutomationConfig, "mail" | "negotiation">,
+): boolean {
+  return config.negotiation === "auto" && config.mail === "off";
+}

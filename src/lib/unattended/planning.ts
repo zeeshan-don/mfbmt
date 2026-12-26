@@ -51,6 +51,7 @@ import {
   type PermissionDecision,
   type SourcingPolicyRecord,
 } from "./policy";
+import { evaluateWorkspaceDispatchMode, getWorkspaceAutomationConfig } from "../automation/workspaceControls";
 import { readBuffer } from "../storage";
 import {
   assertCommercialSendAllowed,
@@ -1997,6 +1998,7 @@ export async function dispatchPendingForEnquiry(
   if (restrictedIds && restrictedIds.length === 0) return { attempted: 0, sent: 0, failedSafe: 0, uncertain: 0, blocked: 0, skipped: 0 };
   const policyRow = await db.sourcingPolicy.findFirst();
   const policy = policyRow ? loadPolicy(policyRow) : null;
+  const workspaceControls = policy ? await getWorkspaceAutomationConfig(policy.organizationId) : null;
   const messages = await db.sourcingMessage.findMany({
     where: {
       enquiryId,
@@ -2130,13 +2132,20 @@ export async function dispatchPendingForEnquiry(
                 : message.kind === "CUSTOMER_INVOICE"
                   ? customerQuotingPermission(policy)
                   : outreachPermission(policy);
-    if (!messagePermission.allowed) {
+    const workspaceDispatchDecision =
+      !isCommercialKind && workspaceControls
+        ? evaluateWorkspaceDispatchMode(workspaceControls, message.kind)
+        : { allowed: true };
+    const effectivePermission: PermissionDecision = !workspaceDispatchDecision.allowed
+      ? workspaceDispatchDecision
+      : messagePermission;
+    if (!effectivePermission.allowed) {
       blocked += 1;
       await db.sourcingEvent.create({
         data: {
           enquiryId,
           type: "message.blocked_permission",
-          payloadJson: stringifyJson({ messageId: message.id, operationKey: message.operationKey, reason: messagePermission.reason }),
+          payloadJson: stringifyJson({ messageId: message.id, operationKey: message.operationKey, reason: effectivePermission.reason }),
         },
       }).catch(() => undefined);
       continue;

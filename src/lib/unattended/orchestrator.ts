@@ -4,6 +4,7 @@ import { db, rawDb } from "../db";
 import { requireTenantId } from "../tenant";
 import { parseJson, stringifyJson } from "../json";
 import { sourcingNow } from "./clock";
+import { evaluateWorkspaceSourcingMode, getWorkspaceAutomationConfig } from "../automation/workspaceControls";
 import { getSourcingPolicy, outreachPermission, followUpPermission, negotiationPermission, isCompanyRoundMode, isOwnerApprovalWorkflow, type SourcingPolicyRecord } from "./policy";
 import { discoverEnquiryLines, ensureDiscoveryRecords } from "./discovery";
 import {
@@ -367,6 +368,32 @@ export async function runUnattendedForEnquiry(
   if (!policyRow) throw new Error("Sourcing policy is not configured.");
   const policy = loadPolicy(policyRow);
   const now = sourcingNow();
+  const workspaceControls = await getWorkspaceAutomationConfig(policy.organizationId);
+  const sourcingDecision = evaluateWorkspaceSourcingMode(workspaceControls);
+  if (!sourcingDecision.allowed) {
+    return {
+      policyMode: true,
+      enquiryId,
+      clock: now.toISOString(),
+      discovery: { discovered: 0, stockCovered: 0, clarify: 0, hardCap: 0, qualifiedLines: 0 },
+      plan: { version: null, status: null, frozen: false },
+      messages: { initialQueuedOrSent: 0, amendments: 0, clarifications: 0, negotiations: 0, reminders: 0 },
+      allocation: {
+        planId: null,
+        version: null,
+        status: null,
+        standardTotal: null,
+        fasterTotal: null,
+        firstComparableTotal: null,
+        quotedReduction: null,
+        realizedSavings: null,
+        coverageComplete: null,
+        released: false,
+      },
+      acceptanceReviewsProcessed: [],
+      blockedReason: sourcingDecision.reason,
+    };
+  }
   const actorId = await resolveAutomationActorId(policy);
   const actorLabel = policy.updatedById ? `unattended-sourcing (policy v${policy.version})` : "unattended-sourcing (system)";
 
