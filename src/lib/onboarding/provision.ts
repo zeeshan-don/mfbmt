@@ -2,6 +2,7 @@ import { rawDb } from "../db-base";
 import { randomToken, sha256 } from "../crypto";
 import { env } from "../env";
 import { INVITATION_TTL_HOURS } from "./invite";
+import { DEFAULT_ACTIVE_SOURCING_POLICY } from "../unattended/policy";
 
 /**
  * Operator-only provisioning of a new organization and its first owner.
@@ -81,6 +82,13 @@ export async function provisionOrganizationAndOwner(input: {
           defaultCurrency: input.defaultCurrency ?? "AED",
           status: "ACTIVE",
         },
+      });
+
+      // New active organizations start with the app-wide supplier automation
+      // default (RFQs, follow-ups, negotiations automatic; customer quotation
+      // and supplier PO remain owner approvals).
+      await tx.sourcingPolicy.create({
+        data: { organizationId: organization.id, ...DEFAULT_ACTIVE_SOURCING_POLICY },
       });
 
       const token = randomToken(32);

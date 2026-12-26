@@ -7,6 +7,7 @@ import {readMailboxSetupState} from "../onboarding/readiness";
 import {getMailboxConfig} from "../email/mailboxes";
 import {tryDecryptSecret} from "../crypto";
 import {deriveIntakePolicy, upgradedIntakePolicy, nativeIntakeEnabled} from "./defaultIntakePolicy";
+import {DEFAULT_ACTIVE_SOURCING_POLICY} from "../unattended/policy";
 
 const POLICY="procurement.agent.v1";
 const LIMITS="commercial.limits";
@@ -207,7 +208,7 @@ export async function provisionNativeReading(actor:Actor,requestedStamp:string,c
    if(created.count!==1)throw Error("NATIVE_POLICY_CONCURRENT_CHANGE");
    // Existing organizations without a sourcing policy may need this ordinary
    // commercial mode for native processing. No existing policy is altered.
-   await tx.sourcingPolicy.createMany({data:[{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false}],skipDuplicates:true});
+   await tx.sourcingPolicy.createMany({data:[{organizationId:org,...DEFAULT_ACTIVE_SOURCING_POLICY}],skipDuplicates:true});
   }
   const meta={version:2,processor:"OPENAI_RESPONSES",scopeDigest:sha(c.replacement),permissionDigest:dataScope(c.replacement),channelDigest:c.channelDigest,planner:c.replacement.agentFirst,previousPolicy:c.oldValue?sha(c.oldValue):null,monthlyAed:c.monthlyAed,mode:c.status,actorId:actor.id,waitingSalesIntake:c.status==="AUTHORIZE"&&!!c.sales};
   await tx.appSetting.upsert({where:{organizationId_key:{organizationId:org,key:CONSENT}},create:{organizationId:org,key:CONSENT,value:JSON.stringify(meta)},update:{value:JSON.stringify(meta)}});

@@ -81,14 +81,61 @@ function normalizePolicy(row: SourcingPolicyRecord): SourcingPolicyRecord {
   };
 }
 
+/**
+ * App-wide default for an ACTIVE organization that has no sourcing policy row.
+ * Supplier discovery, RFQs, follow-ups and negotiations run automatically;
+ * customer quotations and supplier purchase orders stay behind owner approval
+ * (OWNER_APPROVAL workflow, quoting/purchasing standing permissions disabled).
+ * An existing policy row is never modified by this default.
+ */
+export const DEFAULT_ACTIVE_SOURCING_POLICY = {
+  outreachEnabled: true,
+  followUpEnabled: true,
+  negotiationEnabled: true,
+  customerQuotingEnabled: false,
+  purchasingEnabled: false,
+  resaleMode: false,
+  sourcingMode: "LEGACY_ENQUIRY",
+  commercialWorkflow: "OWNER_APPROVAL",
+} as const;
+
+/**
+ * Creates the default policy only when the current tenant is ACTIVE and has no
+ * policy row. Suspended or archived organizations, and any organization that
+ * already has a policy (including paused or explicitly disabled ones), are left
+ * exactly as they are.
+ */
+export async function ensureDefaultSourcingPolicyForActiveOrganization(): Promise<boolean> {
+  const organizationId = await requireTenantId();
+  if ((await db.sourcingPolicy.count()) > 0) return false;
+  const organization = await db.organization.findUnique({ where: { id: organizationId }, select: { status: true } });
+  if (organization?.status !== "ACTIVE") return false;
+  const created = await db.sourcingPolicy.createMany({
+    data: [{ organizationId, ...DEFAULT_ACTIVE_SOURCING_POLICY }],
+    skipDuplicates: true,
+  });
+  if (created.count === 1) {
+    await writeAudit({
+      actorLabel: "system",
+      action: "sourcing_policy.default_created",
+      entityType: "SourcingPolicy",
+      entityId: organizationId,
+      meta: { ...DEFAULT_ACTIVE_SOURCING_POLICY, reason: "Active organization had no sourcing policy." },
+    }).catch(() => undefined);
+  }
+  return created.count === 1;
+}
+
 export async function getSourcingPolicy(): Promise<SourcingPolicyRecord | null> {
-  const row = await db.sourcingPolicy.findFirst();
+  let row = await db.sourcingPolicy.findFirst();
+  if (!row && (await ensureDefaultSourcingPolicyForActiveOrganization())) row = await db.sourcingPolicy.findFirst();
   return row ? normalizePolicy(row as unknown as SourcingPolicyRecord) : null;
 }
 
 export async function hasUnattendedPolicy(): Promise<boolean> {
   const count = await db.sourcingPolicy.count();
-  return count > 0;
+  if (count > 0) return true;
+  return ensureDefaultSourcingPolicyForActiveOrganization();
 }
 
 const clampInt = (value: number | undefined, fallback: number, min: number, max: number) =>
@@ -99,19 +146,20 @@ export async function saveSourcingPolicy(
   actor: { id?: string | null; label?: string | null } = {},
 ): Promise<SourcingPolicyRecord> {
   const current = await getSourcingPolicy();
+  const tenantId = await requireTenantId();
+  const tenantActive =
+    (await db.organization.findUnique({ where: { id: tenantId }, select: { status: true } }))?.status === "ACTIVE";
   const base: SourcingPolicyRecord =
     current ??
     normalizePolicy((await db.sourcingPolicy.create({
       data: {
-        organizationId: await requireTenantId(),
-        commercialWorkflow: "OWNER_APPROVAL",
-        // Every consequential live permission starts disabled.
-        outreachEnabled: false,
-        followUpEnabled: false,
-        negotiationEnabled: false,
-        customerQuotingEnabled: false,
-        purchasingEnabled: false,
-        resaleMode: false,
+        organizationId: tenantId,
+        // First policy row for an active organization: app-wide supplier
+        // automation default. Customer quotations and supplier POs stay
+        // owner-approved. A non-active organization never gets automation here.
+        ...(tenantActive
+          ? DEFAULT_ACTIVE_SOURCING_POLICY
+          : { commercialWorkflow: "OWNER_APPROVAL", outreachEnabled: false, followUpEnabled: false, negotiationEnabled: false }),
       },
     })) as unknown as SourcingPolicyRecord);
 

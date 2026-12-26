@@ -53,6 +53,9 @@ async function main() {
         defaultCurrency: (process.env.ORG_CURRENCY ?? "AED").toUpperCase().slice(0, 3),
       },
     });
+    // App-wide supplier automation default for new active organizations.
+    const { DEFAULT_ACTIVE_SOURCING_POLICY } = await import("../lib/unattended/policy");
+    await rawDb.sourcingPolicy.create({ data: { organizationId: organization.id, ...DEFAULT_ACTIVE_SOURCING_POLICY } });
     console.log(`Created ${organization.id} (${organization.slug}). No users or business data were created.`);
     return;
   }

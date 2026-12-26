@@ -24,6 +24,13 @@ export async function ensureRecurringJobs(now = Date.now()): Promise<void> {
   // expired supplier requests are handled with that company's credentials.
   for (const organizationId of await activeTenantIds()) {
     await runWithTenant({ organizationId, source: "internal" }, async () => {
+      // App-wide default: an active organization without a sourcing policy gets
+      // full supplier automation (owner approvals for quotation and PO retained).
+      // Existing policies, including paused ones, are never changed here.
+      try {
+        const { ensureDefaultSourcingPolicyForActiveOrganization } = await import("../unattended/policy");
+        await ensureDefaultSourcingPolicyForActiveOrganization();
+      } catch {/* retried on the next scheduled run */}
       // The connected mailbox is the source of truth, not EMAIL_INTAKE_PROVIDER:
       // a mailbox connected through OAuth must be polled even when the env flag
       // still says "none".
