@@ -112,6 +112,7 @@ export type TransportAttachment = {
 
 export type TransportInput = {
   responsesGrant?:{id:string;org:string;enquiryId:string;operation:string};
+  nativeRfqOperation?:import("../procurement/nativeSupplierOperationGate").NativeRfqProviderScope;
   to: string;
   subject: string;
   text: string;
@@ -251,6 +252,7 @@ export async function deliverThroughTransport(input: TransportInput): Promise<Pr
     if(isRecordingTransport()&&!((preliminary||recordedReminder)&&durable.preliminaryRecordingEnvironment())||resolvedMailbox.mode!=="SPLIT"||!resolvedMailbox.ok||resolvedMailbox.role!=="PROCUREMENT"||!input.from||g.id!==await (await import("../procurement/outreachGrant")).currentOutreachGrant(client,g.org,g.enquiryId,input.kind,input.to,input.from))return {outcome:"FAILED_SAFE",error:"The pinned outreach permission or split Procurement mailbox changed."};
     if((preliminary||recordedReminder||durable.isDurableOutreachGrant(g.id))&&!await durable.claimDurableOutreachSend(client,{org:g.org,enquiryId:g.enquiryId,grantId:g.id,kind:input.kind,recipient:input.to,sender:input.from,operation:g.operation,subject:input.subject,body:input.text,providerThreadId:input.threadId,inReplyTo:input.inReplyTo,references:input.references}))return {outcome:"FAILED_SAFE",error:"The durable outreach quota, operation or verified recipient changed; no delivery attempted."};
   }
+  if(input.nativeRfqOperation&&(!await(await import("../procurement/nativeSupplierOperationGate")).verifyNativeRfqProviderScope(input.nativeRfqOperation,input.to,fromAddress,input.subject,input.text)))return {outcome:"FAILED_SAFE",error:"The exact native RFQ recipient or source evidence changed; no delivery attempted."};
   if (isRecordingTransport()) return recordTransport(sendInput);
 
   const attachments: OutgoingAttachment[] = (sendInput.attachments ?? []).map((attachment) => ({
@@ -260,6 +262,7 @@ export async function deliverThroughTransport(input: TransportInput): Promise<Pr
   }));
   const sent = await sendEmail({
     ...(input.responsesGrant?{controlledSupplierOperation:input.responsesGrant.operation}:{}),
+    ...(input.nativeRfqOperation?{nativeRfqOperation:input.nativeRfqOperation}:{}),
     to: sendInput.to,
     subject: sendInput.subject,
     text: sendInput.text,

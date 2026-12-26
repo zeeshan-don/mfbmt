@@ -3,17 +3,10 @@ import { db } from "@/lib/db";
 import { parseJson } from "@/lib/json";
 import { formatDateTime, formatMoney, timeAgo, truncate } from "@/lib/format";
 import { Badge, Button, Card, CardHeader, Notice, statusTone } from "@/components/ui";
-import {
-  approveResearchCandidateAction,
-  cancelDeepResearchAction,
-  createResearchRfqAction,
-  markResearchCandidateAction,
-  resumeDeepResearchAction,
-  startDeepResearchAction,
-} from "@/app/actions/research";
+import { cancelDeepResearchAction } from "@/app/actions/research";
 import type { CoverageEntry } from "@/lib/sourcing/types";
 import type { ResearchQualification } from "@/lib/validation/research";
-import { ExternalLink, FlaskConical, GitBranch, Globe2 } from "lucide-react";
+import { ExternalLink, GitBranch, Globe2 } from "lucide-react";
 import { FastenerAssembly } from "@/components/assistant/thinking-loader";
 
 const STATUS_LABEL: Record<string, string> = {
@@ -74,12 +67,7 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone, showAll }: 
         description="Quick Search returns leads. Deep Research follows evidence across supplier websites, catalogues and PDFs, then tells you why each supplier matches and what is still unknown."
         action={
           isOwner && !active ? (
-            <form action={startDeepResearchAction}>
-              <input type="hidden" name="itemId" value={itemId} />
-              <Button size="sm" variant="primary">
-                <FlaskConical size={14} aria-hidden /> {run ? "Research deeper" : "Start deep research"}
-              </Button>
-            </form>
+            <span className="text-xs text-muted">Historical evidence only</span>
           ) : undefined
         }
       />
@@ -87,8 +75,7 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone, showAll }: 
       {!run ? (
         <div className="space-y-3 px-4 py-4 text-sm text-soft">
           <p>
-            The existing quick search is still available from the supplier comparison below. Deep Research is
-            bounded and costs more because it opens supplier pages and reads catalogues.
+            Previous research results are retained. Current supplier discovery is performed by the native enquiry agent.
           </p>
           <p className="text-[11px] text-muted">
             It never treats a search-result snippet as a verified specification, never invents missing attributes and
@@ -148,10 +135,7 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone, showAll }: 
                     <Button size="sm" variant="ghost">Cancel research</Button>
                   </form>
                 ) : run.status === "PARTIAL" || run.status === "PARTIAL_BUDGET_EXHAUSTED" || run.status === "FAILED" ? (
-                  <form action={resumeDeepResearchAction}>
-                    <input type="hidden" name="runId" value={run.id} />
-                    <Button size="sm">{run.status === "PARTIAL_BUDGET_EXHAUSTED" ? "Resume after budget adjustment" : "Resume remaining research"}</Button>
-                  </form>
+                  <span className="text-xs text-muted">Historical evidence only</span>
                 ) : null}
               </div>
             ) : null}
@@ -360,29 +344,17 @@ export async function DeepResearchPanel({ itemId, isOwner, timeZone, showAll }: 
                         {isOwner ? (
                           <div className="flex flex-wrap gap-2 pt-1">
                             {candidate.status !== "APPROVED" ? (
-                              <form action={approveResearchCandidateAction}>
-                                <input type="hidden" name="candidateId" value={candidate.id} />
-                                <Button size="sm" variant="primary" disabled={!["EXACT", "COMPATIBLE"].includes(candidate.matchStatus)}>
-                                  Approve for supplier directory
-                                </Button>
-                              </form>
+                              <span className="text-xs text-muted">Historical evidence only</span>
                             ) : null}
                             {candidate.status === "APPROVED" ? (
-                              <form action={createResearchRfqAction}>
-                                <input type="hidden" name="candidateId" value={candidate.id} />
-                                <Button size="sm">Prepare RFQ draft</Button>
-                              </form>
+                              <span className="text-xs text-muted">Historical evidence only</span>
                             ) : null}
                             {candidate.status !== "IRRELEVANT" ? (
-                              <form action={markResearchCandidateAction}>
-                                <input type="hidden" name="candidateId" value={candidate.id} />
-                                <input type="hidden" name="decision" value="IRRELEVANT" />
-                                <Button size="sm" variant="ghost">Mark irrelevant</Button>
-                              </form>
+                              <span className="text-xs text-muted">Historical evidence only</span>
                             ) : null}
                           </div>
                         ) : (
-                          <p className="text-muted">Only the owner can approve a supplier or prepare an RFQ.</p>
+                          <p className="text-muted">Historical candidates cannot create a supplier offer or RFQ.</p>
                         )}
                       </div>
                     </details>

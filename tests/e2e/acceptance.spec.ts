@@ -3,26 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 
 /**
- * Live acceptance test for a local or staging deployment (see
- * playwright.acceptance.config.ts). Never production: this suite writes.
- *
- * Verifies that the deployed app is live and functional for a real user:
- * 1. Owner can sign in
- * 2. Can create an enquiry via UI
- * 3. Can walk it through the sourcing/approval flow
- * 4. Can create a quotation
- * 5. Can issue a PO
- * 6. Can receive supplier reply
- * 7. Can close the order
- *
- * Uses real credentials but creates test data via UI (no real messages).
+ * Current local browser acceptance: static demo accounts and original evidence.
+ * Never use real providers. Financial lifecycle is proved separately by native recording tests.
  */
 
-// Matches the password `src/scripts/seed.ts` writes for demo accounts, so the
-// suite runs against the isolated seeded database. Override only for staging.
 const OWNER = {
-  email: process.env.E2E_OWNER_EMAIL ?? "owner@mfbmt.local",
-  password: process.env.E2E_OWNER_PASSWORD ?? "ChangeMe123!",
+  email: "owner@mfbmt.local",
+  password: "ChangeMe123!",
 };
 
 const RUN_ID = process.env.E2E_RUN_ID ?? new Date().toISOString().replace(/[:.]/g, "-");
@@ -83,7 +70,7 @@ test.describe("Live app acceptance", () => {
     await screenshot(page, "signed-in-dashboard");
   });
 
-  test("can create a manual enquiry", async ({ page }) => {
+  test("retains a manual request as original evidence without starting unsupported native manual automation", async ({ page }) => {
     await login(page, OWNER);
 
     // Navigate to new enquiry page
@@ -97,14 +84,19 @@ test.describe("Live app acceptance", () => {
     await page.fill("textarea[name='text']", TEST_TEXT);
 
     // Submit
-    await page.getByRole("button", { name: "Add request" }).click();
+    await page.getByRole("button", { name: "Retain request" }).click();
 
-    // Should redirect to enquiries list with success
-    await page.waitForURL((url) => url.pathname === "/enquiries" && url.searchParams.get("created") === "1");
-    await page.waitForLoadState("networkidle");
-
-    // Verify the enquiry appears in the list
-    await expect(page.getByRole("link", { name: TEST_CUSTOMER, exact: true })).toBeVisible();
+    await page.waitForURL((url) => url.pathname === "/enquiries/new" && url.searchParams.has("retained"));
+    await expect(page.getByText("Original request retained", { exact: true })).toBeVisible();
+    await expect(page.getByText(/No enquiry automation, quotation, order or email was executed/)).toBeVisible();
+    await page.getByRole("link",{name:"View retained evidence"}).click();
+    const retained=page.locator("#retained-procurement-sources");
+    await expect(retained).toBeVisible();
+    const original=retained.locator("details").filter({hasText:TEST_CUSTOMER}).first();
+    await original.locator("summary").click();
+    await expect(original).toContainText(TEST_TEXT.split("\n")[0]);
+    await page.goto("/enquiries");
+    await expect(page.getByRole("link",{name:TEST_CUSTOMER,exact:true})).toHaveCount(0);
 
     await screenshot(page, "enquiry-created");
   });
@@ -115,16 +107,15 @@ test.describe("Live app acceptance", () => {
     await page.goto("/enquiries");
     await page.waitForLoadState("networkidle");
 
-    // Find and click on the enquiry
-    const enquiryRow = page.getByRole("link", { name: TEST_CUSTOMER, exact: true });
+    // The separate static demo record is a genuine enquiry already in the list; a retained manual request is not.
+    const enquiryRow = page.getByRole("link", { name: "Al Reem Mechanical (sample)", exact: true });
     await expect(enquiryRow).toBeVisible({ timeout: 10000 });
-
     await enquiryRow.click();
     await page.waitForLoadState("networkidle");
 
     // Should be on enquiry detail page
     await expect(page).not.toHaveURL(/enquiries$/);
-    await expect(page.getByRole("heading", { name: TEST_CUSTOMER, exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Al Reem Mechanical (sample)", exact: true })).toBeVisible();
 
     await screenshot(page, "enquiry-detail");
   });
@@ -136,14 +127,14 @@ test.describe("Live app acceptance", () => {
     await page.goto("/enquiries");
     await page.waitForLoadState("networkidle");
 
-    const enquiryRow = page.getByRole("link", { name: TEST_CUSTOMER, exact: true });
+    const enquiryRow = page.getByRole("link", { name: "Al Reem Mechanical (sample)", exact: true });
     await enquiryRow.click();
     await page.waitForLoadState("networkidle");
 
     await page.getByRole("navigation", { name: "Enquiry workspace" }).getByRole("link", { name: "Products" }).click();
     await expect(page.getByRole("heading", { name: "Requested products" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Check stock again" })).toBeVisible();
-    await page.getByRole("link", { name: "Sourcing", exact: true }).first().click();
+    // Navigation is available independently of historical execution authority.
+    await page.goto("/sourcing");
     await expect(page).toHaveURL(/\/sourcing(?:\?|$)/);
 
     await screenshot(page, "enquiry-workflow");

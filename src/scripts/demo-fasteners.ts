@@ -2,7 +2,7 @@ import type { TenantDb } from "../lib/db";
 import { requireTenantId } from "../lib/tenant";
 import { parseFastenerSpec } from "../lib/fasteners/spec";
 import { recomputeOffersForItem } from "../lib/costing/evaluate";
-import { ensureSourcingApproval } from "../lib/workflow/approvals";
+
 import { generateAndStoreQuotationPdf } from "../lib/workflow/quotations";
 import { writeAudit } from "../lib/audit";
 
@@ -382,7 +382,6 @@ export async function seedFastenerWalkthrough(db: TenantDb): Promise<{ created: 
   }
 
   await recomputeOffersForItem(nutLine.id);
-  await ensureSourcingApproval(nutLine.id);
   await writeAudit({
     action: "demo.fastener_walkthrough_created",
     entityType: "Enquiry",

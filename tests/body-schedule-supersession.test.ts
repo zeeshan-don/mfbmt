@@ -1,10 +1,12 @@
+import {parkHistoricalExtraction} from "./fixtures/parked-historical-extraction";
 import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { JOB_TYPES } from "../src/lib/constants";
 import { db } from "../src/lib/db";
-import { extractEnquiryById, ingestInboundMessage } from "../src/lib/workflow/enquiry";
-import { bodySupersessionIssue } from "../src/lib/workflow/verifiedBodySupersession";
+import { ingestInboundMessage } from "../src/lib/workflow/enquiry";
+import { runNextJob } from "../src/lib/workflow/process";
+import { verifyBodySchedule } from "../src/lib/intake/bodyScheduleProof";
 
 const source=[
   "Please quote these items.","PR","Code","Details","Additional details","Qty","Unit","Plant",
@@ -43,54 +45,41 @@ async function state(enquiryId:string) {
   return db.enquiryItem.findMany({where:{enquiryId},orderBy:{lineNo:"asc"}});
 }
 
-describe("pre-cutover classified enquiry: complete wrapped original replaces only untouched provisional AI lines",()=>{
-  it("atomically archives duplicate-prone fallback lines, preserves their history and yields stable proof IDs on retry",async()=>{
-    const {enquiryId,ids,rows}=await withEarlierAiRead();
-    expect(await extractEnquiryById(enquiryId)).toMatchObject({items:3,requiresReview:true});
-    const first=await state(enquiryId);
-    for(const old of rows) {
-      expect(first.find(r=>r.id===old.id)).toMatchObject({
-        retiredAt:expect.any(Date),quantity:old.quantity,description:old.description,sourceKey:old.sourceKey,extractedJson:old.extractedJson,
-      });
-    }
-    const active=first.filter(r=>!r.retiredAt);
-    expect(active.map(r=>[r.description,r.quantity,r.unit])).toEqual([
-      ["Bench clamp",5,"pcs"],["Guide bush",6,"XUQ"],["Table liner",14,"pcs"],
-    ]);
-    expect(first).toHaveLength(5);
-    expect(JSON.parse(active[1].extractedJson??"{}").procurementIssues).toContain("unit_missing_or_invalid");
-    expect(await db.auditLog.findMany({
-      where:{action:"enquiry_items.provisional_body_read_superseded",entityId:enquiryId},
-    })).toEqual([expect.objectContaining({metaJson:expect.stringContaining(ids[0])})]);
-    expect(await extractEnquiryById(enquiryId,{forceDocumentProcessing:true})).toMatchObject({items:3,requiresReview:true});
-    expect((await state(enquiryId)).map(r=>r.id)).toEqual(first.map(r=>r.id));
-    expect(await db.auditLog.count({where:{action:"enquiry_items.provisional_body_read_superseded",entityId:enquiryId}})).toBe(1);
-    expect(await db.backgroundJob.count({where:{type:JOB_TYPES.SOURCING_ENQUIRY,payloadJson:{contains:enquiryId}}})).toBe(0);
-    expect(await db.outboundMessage.count()).toBe(0);
-  });
 
-  it.each([
-    {messageId:"another-message"}, {reviewStatus:"CONFIRMED"}, {specSource:"MANUAL"}, {searched:true}, {queued:true},
-  ])("preserves every existing row and does not publish a duplicate set when any history blocks replacement: %j",async(overrides)=>{
-    const {enquiryId,rows}=await withEarlierAiRead(overrides);
-    expect(await extractEnquiryById(enquiryId,{forceDocumentProcessing:true})).toMatchObject({items:2,requiresReview:true});
-    expect(await state(enquiryId)).toEqual(rows);
-    expect((await db.enquiry.findUniqueOrThrow({where:{id:enquiryId}})).reviewReason).toContain(bodySupersessionIssue);
-    expect(await db.auditLog.count({where:{action:"enquiry_items.provisional_body_read_superseded",entityId:enquiryId}})).toBe(0);
-    expect(await db.backgroundJob.count({where:{type:JOB_TYPES.SOURCING_ENQUIRY,payloadJson:{contains:enquiryId}}})).toBe(overrides.queued?1:0);
-    expect(await db.outboundMessage.count()).toBe(0);
-  });
-
-  it("serializes competing rereads without publishing duplicate source rows",async()=>{
-    const {enquiryId}=await withEarlierAiRead();
-    const calls=await Promise.allSettled([
-      extractEnquiryById(enquiryId,{forceDocumentProcessing:true}),
-      extractEnquiryById(enquiryId,{forceDocumentProcessing:true}),
-    ]);
-    expect(calls.some(call=>call.status==="fulfilled")).toBe(true);
-    for(const call of calls) if(call.status==="rejected") expect(call.reason).toMatchObject({code:"P2034"});
-    expect(await extractEnquiryById(enquiryId)).toMatchObject({items:3,requiresReview:true});
-    expect((await state(enquiryId)).filter(r=>!r.retiredAt)).toHaveLength(3);
-    expect(await db.auditLog.count({where:{action:"enquiry_items.provisional_body_read_superseded",entityId:enquiryId}})).toBe(1);
-  });
+async function park(enquiryId:string){
+ const original=await db.enquiry.findUniqueOrThrow({where:{id:enquiryId}});
+ const job=await db.backgroundJob.findFirstOrThrow({where:{idempotencyKey:"extract:"+enquiryId}});
+ await parkHistoricalExtraction("org_mfbmt",job.id,"retired-supersession");
+ expect(await db.backgroundJob.findUniqueOrThrow({where:{id:job.id}})).toMatchObject({status:"PARKED"});
+ expect(await db.enquiry.findUniqueOrThrow({where:{id:enquiryId}})).toEqual(original);
+}
+describe("historical classified wrapped source keeps all earlier lines immutable",()=>{
+ it("retains the source proof without archiving or publishing historical rows",async()=>{
+  const {enquiryId,rows}=await withEarlierAiRead();
+  const proof=verifyBodySchedule(source);if(proof.kind!=="verified")throw Error("Expected source proof");
+  expect(proof.table.rows.map(r=>[r.cells[2],r.cells[4],r.cells[5]])).toEqual([["Bench clamp","5","PC"],["Guide bush","6","XUQ"],["Table liner","14","EA"]]);
+  await park(enquiryId);
+  expect(await state(enquiryId)).toEqual(rows);
+  expect(await db.auditLog.count({where:{action:"enquiry_items.provisional_body_read_superseded",entityId:enquiryId}})).toBe(0);
+  expect(await db.outboundMessage.count()).toBe(0);
+ });
+ it.each([{messageId:"another-message"},{reviewStatus:"CONFIRMED"},{specSource:"MANUAL"},{searched:true},{queued:true}])("preserves prior rows and parks historical work for %j",async(overrides)=>{
+  const {enquiryId,rows}=await withEarlierAiRead(overrides);
+  await park(enquiryId);expect(await state(enquiryId)).toEqual(rows);
+  if(overrides.queued){
+   const old=await db.backgroundJob.findFirstOrThrow({where:{idempotencyKey:enquiryId+"-queued"}});
+   expect(await runNextJob("retired-source",{organizationId:"org_mfbmt",types:[JOB_TYPES.SOURCING_ENQUIRY]})).toMatchObject({jobId:old.id,outcome:"parked"});
+  }
+  expect(await state(enquiryId)).toEqual(rows);
+  expect(await db.auditLog.count({where:{action:"enquiry_items.provisional_body_read_superseded",entityId:enquiryId}})).toBe(0);
+  expect(await db.outboundMessage.count()).toBe(0);
+ });
+ it("serializes racing jobs without creating duplicate source rows",async()=>{
+  const {enquiryId,rows}=await withEarlierAiRead();
+  const scope={organizationId:"org_mfbmt",types:[JOB_TYPES.EXTRACT_ENQUIRY] as const};
+  const jobs=await Promise.all([runNextJob("retired-one",scope),runNextJob("retired-two",scope)]);
+  expect(jobs.map(j=>j.outcome).sort()).toEqual(["none","parked"]);
+  expect(await state(enquiryId)).toEqual(rows);
+  expect(await db.outboundMessage.count()).toBe(0);
+ });
 });

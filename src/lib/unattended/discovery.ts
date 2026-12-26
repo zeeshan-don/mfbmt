@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type {CompletedHostedInspection} from "../procurement/hostedLeadBridge";
 import { currentOrderedPngScope,orderedPngTableId } from "../workflow/orderedPngTable";
 import {boundRodSpec,matchBoundRodListing} from "../sourcing/metricRodEvidence";
 import {anchorCapabilityMismatch} from "../sourcing/anchorCapability";
@@ -284,6 +285,7 @@ export type DiscoveredLine = {
   reason?: string;
   qualified: QualifiedCandidate[];
   evidenceCount: number;
+  completedHostedInspection?:CompletedHostedInspection;
 };
 
 export async function ensureDiscoveryRecords(enquiryId: string, lineIds?: readonly string[]): Promise<void> {
@@ -379,10 +381,11 @@ async function discoverForLine(input: {
     evidenceJson: string;
     createdAt?: Date;
   }>;
-}): Promise<{ qualified: QualifiedCandidate[]; evidence: Array<Record<string, unknown>>; ordinaryNoContact: OrdinaryNoContact|null }> {
+}): Promise<{ qualified: QualifiedCandidate[]; evidence: Array<Record<string, unknown>>; ordinaryNoContact: OrdinaryNoContact|null; completedHostedInspection?:CompletedHostedInspection }> {
   const { item, now, policy, excludedIdentifiers } = input;
   const catalogue = readBodyCatalogueIdentity(item, input.enquiry.extractedJson);
   const evidenceOut: Array<Record<string, unknown>> = [];
+  let completedHostedInspection:CompletedHostedInspection|undefined;
   const extracted = parseJson<{ secondarySize?: unknown; otherSpecs?: { secondarySize?: unknown } }>(item.extractedJson ?? "{}", {});
   const persistedIndustrial = parseIndustrialSpecJsonSafe(item.industrialSpecJson);
   const industrial = persistedIndustrial ? withoutPackageValveMetadata(persistedIndustrial, item.description) : null;
@@ -1088,6 +1091,7 @@ async function discoverForLine(input: {
       const baseline = input.hostedListings?.length ? await (await import("../procurement/hostedLeadBridge")).inspectHostedListings(input.hostedListings,context) : await webSearchAdapter.search(baselineQueries, { ...context, researchBudget: await discoverySearchBudget(policy.organizationId, input.enquiry.id, item.id) });
       const evidenceStart = evidenceOut.length;
       await qualifySearchResult(baseline);
+      if(input.hostedListings?.length){const checked=baseline as SearchResult & {completedHostedInspection?:CompletedHostedInspection};completedHostedInspection=checked.completedHostedInspection;}
       if (!input.hostedListings?.length && reserveLast && bySupplier.size < competitionTarget &&
           !baseline.budgetStopped && (baseline.status === "OK" || baseline.status === "PARTIAL")) {
         const reason = classifyGovernorNeed(baseline.candidates.length, evidenceOut.slice(evidenceStart));
@@ -1121,6 +1125,7 @@ async function discoverForLine(input: {
         ordinaryNoContact={version:1,scope:ordinaryScope,checkedAt:now.toISOString()};
       }
     } catch (error) {
+      completedHostedInspection=undefined;
       // Record the failure but don't block discovery
       evidenceOut.push({
         supplierId: null,
@@ -1184,7 +1189,7 @@ async function discoverForLine(input: {
     },
   }).catch(() => undefined);
   void policy;
-  return { qualified, evidence: evidenceOut, ordinaryNoContact: qualified.length?null:ordinaryNoContact };
+  return { qualified, evidence: evidenceOut, ordinaryNoContact: qualified.length?null:ordinaryNoContact, ...(!qualified.length&&completedHostedInspection?{completedHostedInspection}:{}) };
 }
 
 export async function discoverEnquiryLines(enquiryId: string, options: { maxItemsOverride?: number; lineIds?: readonly string[]; hostedListings?:ReadonlyMap<string,readonly string[]> } = {}): Promise<{
@@ -1526,6 +1531,7 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
     const resultPayload = {
       action: "DISCOVER",
       ordinaryNoContact:discovered.ordinaryNoContact,
+      ...(discovered.completedHostedInspection?{completedHostedInspection:discovered.completedHostedInspection}:{}),
       toSource,
       stockQty: coverage.fromStock,
       inventoryStatus: coverage.status,
@@ -1558,6 +1564,7 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       action: "DISCOVER",
       qualified: discovered.qualified,
       evidenceCount: discovered.evidence.length,
+      ...(discovered.completedHostedInspection?{completedHostedInspection:discovered.completedHostedInspection}:{}),
     });
   }
 

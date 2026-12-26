@@ -10,7 +10,42 @@ import {deriveIntakePolicy} from "../src/lib/procurement/defaultIntakePolicy";
 import {caseRequestSource} from "../src/lib/procurement/responsesAgent";
 import {parsePlaintextDemandTable} from "../src/lib/procurement/responsesPlaintextTable";
 import {saveBodyDemand} from "../src/lib/procurement/responsesDemand";
+import {inlineQuantifiedRequest} from "../src/lib/procurement/inlineQuantifiedDemand";
 
+const directCount="Could you quote 100 M12 x 50 mm fully threaded hex bolts, DIN 933, property class 8.8, zinc plated, for delivery to Dubai?";
+const countProduct="M12 x 50 mm fully threaded hex bolts, DIN 933, property class 8.8, zinc plated";
+const reversedRows=[
+ ["101","501","Bolt, hex head M10 x 30","Fastener dimensions per DIN 933","7","EA","1"],
+ ["102","502","Bolt, hex head M10 x 45","No design standard stated","4","EA","1"],
+ ["103","503","Bolt M10 x 35","DIN 933","8","EA","1"],
+ ["104","504","Bolt, hex head M10 x 60","DIN 933 or DIN 931","3","EA","1"],
+ ["105","505","Bolt, hex head M10 x 65","Reference only: DIN 933","2","EA","1"],
+ ["106","506","Bolt, hex head M10 x 70 with matching nut","DIN 933","5","EA","1"],
+];
+const reversed=["Please quote the following items.","Line","Item code","Description","Additional details","Quantity","Unit","Site",...reversedRows.flat(),"Thanks"].join("\n");
+
+it("binds exact direct count without inventing an order unit; alternative, dimensional and historical requests are not count evidence",()=>{
+ const proved=inlineQuantifiedRequest(directCount);
+ expect(proved).toMatchObject({kind:"verified",row:{sourceLine:1,description:countProduct,quantityText:"100",unitText:"",rawText:directCount}});
+ for(const text of [
+  "Could you quote 100 or 150 M12 hex bolts?",
+  "Could you quote 100 mm steel pipe?",
+  "Could you quote 100 M12 hex bolts or nuts?",
+  "Could you quote 100 M12 hex bolts instead of 50?",
+  "> "+directCount,
+ ])expect(inlineQuantifiedRequest(text)?.kind??null,text).not.toBe("verified");
+ expect(inlineQuantifiedRequest(directCount,true)?.kind??null).not.toBe("verified");
+ expect(inlineQuantifiedRequest("Please quote 100 PCS M12 hex bolts")).toMatchObject({kind:"verified",row:{quantityText:"100",unitText:"PCS",description:"M12 hex bolts"}});
+ const rows=parsePlaintextDemandTable(reversed);
+ expect(rows.scope).toBe("recognized");expect(rows.unresolved).toEqual([]);
+ expect(rows.rows.map(r=>[r.quantityText,r.unitText])).toEqual(reversedRows.map(r=>[r[4],r[5]]));
+ for(const [i,r] of rows.rows.entries()){
+  expect(r.rawText).toBe(reversedRows[i].join("\n"));
+  expect(r.description).toContain(reversedRows[i][2]);
+  expect(r.description).toContain(reversedRows[i][3]);
+ }
+ expect(parsePlaintextDemandTable(reversed,{hasQuotedHistory:true}).rows).toHaveLength(0);
+});
 it("proves native Gmail body-table admission and exact physical-row selection, including current HTML and contradictory technical notes, without sending",async()=>{
  const database=new URL(process.env.DATABASE_URL!);expect(database.hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
  const org=(await rawDb.organization.create({data:{name:"Native body recording fixture",slug:"native-body-"+randomUUID()}})).id;
@@ -31,9 +66,10 @@ it("proves native Gmail body-table admission and exact physical-row selection, i
  const largeRows=Array.from({length:27},(_,i)=>[String(782000+i),String(630000+i),["Abrasive sanding pad","Clamp guide bush","Mounting plate"][i%3]+" type N"+(i+1),i===20?"Machined shell with bearing seat and a replaceable outer sleeve, Retain key 7 mm and package label.":i%3===0?"":"Keep drawing mark GT"+i,String(i+1),({9:"Set",13:"EA",15:"ROL",24:"PAC"} as Record<number,string>)[i]??"PC","8500"]);
  const large=[intro,"PR","CODE","DETAILS","ADDITIONAL DETAILS","QTY","UNIT","PLANT",...largeRows.flatMap((r,i)=>i===20?[...r.slice(0,3),"Machined shell with bearing seat and a replaceable outer sleeve,","Retain key 7 mm and package label.",...r.slice(4)]:r),"Thanks,"].join("\n");
  const ambiguous=[intro,"Description","Quantity","Unit","Steel bracket","1,250","PCS","Small washer","40","PCS","Thanks"].join("\n");
- const fixture=[{id:"ambiguous",mime:"text/plain",body:ambiguous},{id:"vertical",mime:"text/plain",body:plain},{id:"wrapped",mime:"text/plain",body:wrapped},{id:"html",mime:"text/html",body:html},{id:"large",mime:"text/plain",body:large},{id:"mismatch",mime:"multipart/alternative",body:htmlMismatch}];
+ const unknownUom=[intro,"PR","Code","Details","Additional details","Qty","Unit","Plant","20","4889","M12 hex bolt DIN 933 A2-70","Keep original labelled package","2","XUQ","541","21","4890","M8 flat washer DIN 125","Retain package label","8","PCS","541","Thanks"].join("\n");
+ const fixture=[{id:"direct-count",mime:"text/plain",body:directCount},{id:"reversed",mime:"text/plain",body:reversed},{id:"unknown-uom",mime:"text/plain",body:unknownUom},{id:"ambiguous",mime:"text/plain",body:ambiguous},{id:"vertical",mime:"text/plain",body:plain},{id:"wrapped",mime:"text/plain",body:wrapped},{id:"html",mime:"text/html",body:html},{id:"large",mime:"text/plain",body:large},{id:"mismatch",mime:"multipart/alternative",body:htmlMismatch}];
  const bytes=(s:string)=>({data:Buffer.from(s).toString("base64url")});
- const expected=new Map<string,number[]>();const provider:string[]=[],models:string[]=[];const now=Date.now();
+ const expected=new Map<string,number[]>();const proseIds=new Set<string>();const provider:string[]=[],models:string[]=[];const now=Date.now();
  for(const [k,v] of Object.entries({ARGUS_RESPONSES_ENABLED:"1",ARGUS_RESPONSES_MODEL:"gpt-6.2-sol",ARGUS_RESPONSES_API_KEY:"fixture-only-openai",ARGUS_RESPONSES_INPUT_USD_PER_M:"2",ARGUS_RESPONSES_OUTPUT_USD_PER_M:"10",ARGUS_RESPONSES_MAX_TURNS:"8",ARGUS_RESPONSES_MAX_CALLS:"16",ARGUS_AGENT_FIRST_ENABLED:"1",ARGUS_RESPONSES_PUBLIC_SEARCH:"0",WEB_SEARCH_PROVIDER:"none"}))vi.stubEnv(k,v);
  vi.stubGlobal("fetch",async(input:RequestInfo|URL,init?:RequestInit)=>{
   const url=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);
@@ -55,8 +91,8 @@ it("proves native Gmail body-table admission and exact physical-row selection, i
    const name=next==="wait"?"wait_for_case_event":"request_"+next;
    expect(q.tools.some((t:{name:string})=>t.name===name)).toBe(true);
    const args:Record<string,unknown>=next==="wait"?{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"}:{caseEventId:request.id,caseSourceVersion:request.version};
-   if(next==="record_case_disposition")Object.assign(args,{disposition:"DEMAND",sourceQuote:intro});
-   if(next==="save_extracted_demand"){expect(q.tools.find((t:{name:string})=>t.name===name).parameters.properties.bodyRows).toBeTruthy();Object.assign(args,{sourceId:request.id,bodyRows:expected.get(request.id)!.slice(Math.max(0,expected.get(request.id)!.length-Number(frame.facts.remainingSourceRows||expected.get(request.id)!.length)),Math.max(0,expected.get(request.id)!.length-Number(frame.facts.remainingSourceRows||expected.get(request.id)!.length))+20)});}
+   if(next==="record_case_disposition")Object.assign(args,{disposition:"DEMAND",sourceQuote:proseIds.has(request.id)?directCount:intro});
+   if(next==="save_extracted_demand"){if(proseIds.has(request.id)){Object.assign(args,{sourceId:request.id,sourceVersion:request.version,rows:[{sourceLine:1,description:countProduct,quantityText:"100",unitText:""}]});}else{expect(q.tools.find((t:{name:string})=>t.name===name).parameters.properties.bodyRows).toBeTruthy();Object.assign(args,{sourceId:request.id,bodyRows:expected.get(request.id)!.slice(Math.max(0,expected.get(request.id)!.length-Number(frame.facts.remainingSourceRows||expected.get(request.id)!.length)),Math.max(0,expected.get(request.id)!.length-Number(frame.facts.remainingSourceRows||expected.get(request.id)!.length))+20)});}}
    if(next==="get_inventory_coverage")Object.assign(args,{lineIds:frame.facts.stockRows.filter((x:{status:string})=>x.status==="UNCHECKED").slice(0,20).map((x:{lineId:string})=>x.lineId)});
    models.push(request.id+":"+name);return Response.json({id:"fixture-"+models.length,model:q.model,status:"completed",output:[{type:"function_call",name,arguments:JSON.stringify(args),call_id:"call-"+models.length}],usage:{input_tokens:1,output_tokens:1}});
   }
@@ -68,20 +104,22 @@ it("proves native Gmail body-table admission and exact physical-row selection, i
   const policy=deriveIntakePolicy({sales,procurement:proc,whatsapp:null,caseCalls:24,monthlyAed:20,research:false,outreach:false})!;
   await db.appSetting.create({data:{organizationId:org,key:"procurement.agent.v1",value:JSON.stringify(policy)}});
   for(const [role,address,token] of [["SALES",sales,"fixture-sales"],["PROCUREMENT",proc,"fixture-procurement"]] as const){await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:"fixture-"+role,grantedScopes:["https://www.googleapis.com/auth/gmail.readonly"]},secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(now+3600000)}});}
-  expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true,processed:6,failed:0});
-  for(let n=0;n<6;n++)expect(await runNextJob("native-verified-gmail",{organizationId:org,types:["INGEST_MESSAGE"]})).toMatchObject({ran:true,outcome:"completed"});
+  expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true,processed:9,failed:0});
+  for(let n=0;n<9;n++)expect(await runNextJob("native-verified-gmail",{organizationId:org,types:["INGEST_MESSAGE"]})).toMatchObject({ran:true,outcome:"completed"});
   const messages=await db.message.findMany({where:{organizationId:org,direction:"INBOUND"},orderBy:{subject:"asc"}});
-  const by=(id:string)=>messages.find(m=>m.subject==="Request for quotation "+id)!;expect(messages).toHaveLength(6);
+  const by=(id:string)=>messages.find(m=>m.subject==="Request for quotation "+id)!;expect(messages).toHaveLength(9);
   const idOf=(id:string)=>{const key=by(id).enquiryId;if(!key)throw Error("Expected an admitted test case: "+id);return key;};
   const mismatch=by("mismatch");if(mismatch.enquiryId){const bad=await db.$transaction(tx=>caseRequestSource(tx,org,{enquiryId:mismatch.enquiryId!,jobId:"",workerId:"",attempt:0}));expect(bad.data).toBeNull();}else expect(mismatch.processingStatus).toBe("NEEDS_REVIEW");
-  for(const id of ["vertical","wrapped","html","large","ambiguous"]){
+  for(const id of ["vertical","wrapped","html","large","ambiguous","unknown-uom","reversed"]){
    const m=by(id);expect(m.enquiryId,id).toBeTruthy();
    const src=(await db.$transaction(tx=>caseRequestSource(tx,org,{enquiryId:m.enquiryId!,jobId:"",workerId:"",attempt:0}))).data;
    expect(src,id).not.toBeNull();expect(src!.nativeBodyTableVerified).toBe(id==="html");
-   const parsed=parsePlaintextDemandTable(src!.body,{nativeBodyTableVerified:src!.nativeBodyTableVerified});expect(parsed.scope,id).toBe("recognized");expect(parsed.rows).toHaveLength(id==="large"?27:id==="wrapped"?3:2);
+   const parsed=parsePlaintextDemandTable(src!.body,{nativeBodyTableVerified:src!.nativeBodyTableVerified});expect(parsed.scope,id).toBe("recognized");expect(parsed.rows).toHaveLength(id==="large"?27:id==="wrapped"?3:id==="reversed"?6:2);
    expected.set(src!.sourceId,parsed.rows.map(r=>r.sourceLine));
   }
-  for(let n=0;n<(mismatch.enquiryId?6:5);n++)expect(await runNextJob("native-verified-gmail",{organizationId:org,types:["EXTRACT_ENQUIRY"]})).toMatchObject({ran:true,outcome:"completed"});
+  const prose=(await db.$transaction(tx=>caseRequestSource(tx,org,{enquiryId:idOf("direct-count"),jobId:"",workerId:"",attempt:0}))).data!;
+  expect(prose.body.trim()).toBe(directCount);proseIds.add(prose.sourceId);expected.set(prose.sourceId,[1]);
+  for(let n=0;n<(mismatch.enquiryId?9:8);n++)expect(await runNextJob("native-verified-gmail",{organizationId:org,types:["EXTRACT_ENQUIRY"]})).toMatchObject({ran:true,outcome:"completed"});
   const vertical=await db.enquiryItem.findMany({where:{organizationId:org,enquiryId:idOf("vertical"),retiredAt:null},orderBy:{lineNo:"asc"}});
   expect(vertical.map(r=>[r.quantity,r.unit])).toEqual([[40,"pcs"],[4,"pack"]]);expect(new Set(vertical.map(r=>r.id)).size).toBe(2);
   const wrappedItems=await db.enquiryItem.findMany({where:{organizationId:org,enquiryId:idOf("wrapped"),retiredAt:null},orderBy:{lineNo:"asc"}});
@@ -101,6 +139,27 @@ it("proves native Gmail body-table admission and exact physical-row selection, i
   expect(JSON.parse(ambiguousItems[0].extractedJson!).quantityText).toBe("1,250");
   expect(ambiguousItems[0].reviewStatus).toBe("NEEDS_REVIEW");
   expect(JSON.parse(ambiguousItems[0].matchedStockJson!).coverage.status).toBe("UNKNOWN");
+  const reverseItems=await db.enquiryItem.findMany({where:{organizationId:org,enquiryId:idOf("reversed"),retiredAt:null},orderBy:{lineNo:"asc"}});
+  expect(reverseItems.map(r=>[r.quantity,r.unit])).toEqual(reversedRows.map(r=>[Number(r[4]),"pcs"]));
+  for(const [i,r] of reverseItems.entries()){
+   expect(r.rawText).toBe(reversedRows[i].join("\n"));
+   expect(r.description).toContain(reversedRows[i][2]);expect(r.description).toContain(reversedRows[i][3]);
+   expect(r.inventoryCheckedAt).not.toBeNull();
+   expect(JSON.parse(r.extractedJson!).bodyTableProof.rawText).toBe(r.rawText);
+  }
+  const countItems=await db.enquiryItem.findMany({where:{organizationId:org,enquiryId:idOf("direct-count"),retiredAt:null}});
+  expect(countItems).toHaveLength(1);expect(countItems[0]).toMatchObject({description:countProduct,quantity:100,unit:null,rawText:directCount});
+  expect(JSON.parse(countItems[0].extractedJson!).inlineRequestProof).toMatchObject({quantityText:"100",unitText:"",rawText:directCount});
+  expect(JSON.parse(countItems[0].matchedStockJson!).coverage.status).toBe("UNKNOWN");
+  const unknownItems=await db.enquiryItem.findMany({where:{organizationId:org,enquiryId:idOf("unknown-uom"),retiredAt:null},orderBy:{lineNo:"asc"}});
+  expect(unknownItems.map(r=>[r.quantity,r.unit])).toEqual([[2,null],[8,"pcs"]]);
+  const unknownProof=JSON.parse(unknownItems[0].extractedJson!);
+  expect(unknownProof.quantityText).toBe("2");expect(unknownProof.unitText).toBe("XUQ");expect(unknownItems[0].rawText).toContain("XUQ");
+  expect(JSON.parse(unknownItems[0].matchedStockJson!).coverage.status).toBe("UNKNOWN");
+  expect(unknownItems[1].rawText).toContain("M8 flat washer DIN 125");
+  expect(unknownItems[1].inventoryCheckedAt).not.toBeNull();
+  expect(JSON.parse(unknownItems[1].matchedStockJson!).coverage.status).toBeTruthy();
+  expect(await db.outboundMessage.count({where:{organizationId:org}})).toBe(0);expect(await db.approval.count({where:{organizationId:org}})).toBe(0);
   for(const r of [...vertical,...wrappedItems,...htmlItems]){const e=JSON.parse(r.extractedJson!);expect(e.bodyTableProof.rawText).toBe(r.rawText);expect(r.sourceRef).toContain("#L");}
   const verticalSrc=(await db.$transaction(tx=>caseRequestSource(tx,org,{enquiryId:idOf("vertical"),jobId:"",workerId:"",attempt:0}))).data!;
   const duplicate=await db.$transaction(tx=>saveBodyDemand(tx,org,idOf("vertical"),verticalSrc,{sourceId:verticalSrc.sourceId,bodyRows:expected.get(verticalSrc.sourceId)}));expect(duplicate.recordIds).toEqual(vertical.map(r=>r.id));

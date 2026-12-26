@@ -6,7 +6,6 @@ import { runWithTenant } from "../src/lib/tenant";
 import { enrichCandidatesWithPublicContacts, webSearchAdapter } from "../src/lib/sourcing/adapters/web";
 import { fetchPublicResource, setPublicPageFetcherForTests } from '../src/lib/sourcing/pages';
 import type { SourcingCandidate } from '../src/lib/sourcing/types';
-import { runDeepResearchForItem } from "../src/lib/sourcing/research/engine";
 import { productDiscoveryDescription } from "../src/lib/sourcing/productSearch";
 import { reuseSourcingWork, sourcingWorkKey } from "../src/lib/sourcing/sharedWork";
 import { compareSourcedSuppliers } from "../src/lib/sourcing/aiCompare";
@@ -138,44 +137,7 @@ describe("tenant-scoped supplier research reuse", () => {
       setPublicPageFetcherForTests(null);
     }
   });
-  it("shares paid search, page reading, and Gemini extraction across concurrent enquiries and a later order", async () => {
-    const http = mockProviders();
-    const makeLine = async (quantity: number) => {
-      const enquiry = await rawDb.enquiry.create({
-        data: { organizationId: org, channel: "MANUAL", publicRef: randomUUID(), rawText: "6 inch elbow", deliveryLocation: "Dubai, UAE" },
-      });
-      return rawDb.enquiryItem.create({
-        data: {
-          organizationId: org, enquiryId: enquiry.id, description: "Carbon steel long radius elbow",
-          category: "Pipe Fittings", size: "6 inch", material: "Carbon Steel", grade: "WPB",
-          schedule: "SCH 40", pressureRating: "Class 150", standard: "ASTM A234",
-          quantity, quantityToSource: quantity, unit: "pcs",
-        },
-      });
-    };
-    const [first, second, later] = await Promise.all([makeLine(10), makeLine(25), makeLine(5)]);
-    const research = (item: typeof first) => within(() =>
-      runDeepResearchForItem(item.id, { maxRounds: 1, maxQueries: 2, maxUrls: 1 }),
-    );
-    const [a, b] = await Promise.all([research(first), research(second)]);
-    const c = await research(later);
-    const ids = [a.runId!, b.runId!, c.runId!];
-    expect(new Set(ids).size).toBe(3);
-    expect([a, b, c].map((result) => result.exact)).toEqual([1, 1, 1]);
-    expect(http.mock.calls.filter(([url]) => String(url).includes("tavily.com"))).toHaveLength(2);
-    expect(http.mock.calls.filter(([url]) => String(url).includes("serper.dev"))).toHaveLength(2);
-    expect(http.mock.calls.filter(([url]) => String(url).includes("/chat/completions"))).toHaveLength(1);
-    expect(fetchPublicResource).toHaveBeenCalledTimes(1);
-    expect(c.coverage.find((row) => row.adapter === "PUBLIC_WEB")).toMatchObject({
-      providerRequests: 0, reusedProviderResponses: 4,
-    });
-    expect(await rawDb.researchCostReservation.count({ where: { runId: { in: ids } } })).toBe(6);
-    expect(await rawDb.researchPage.count({ where: { runId: { in: ids }, status: "FETCHED" } })).toBe(3);
-    const offers = await rawDb.supplierOffer.findMany({ where: { enquiryItemId: { in: [first.id, second.id, later.id] } } });
-    expect(new Set(offers.map((offer) => offer.enquiryItemId)).size).toBe(3);
-    expect(offers.every((offer) => offer.verificationStatus === "UNVERIFIED")).toBe(true);
-    expect(new Set(offers.map((offer) => offer.quotedAt?.getTime())).size).toBe(1);
-  });
+
 
   it("keeps provider depth, geography and tenants separate and still supports live diagnostics", async () => {
     const http = mockProviders();

@@ -5,8 +5,7 @@ import { formatDateTime, formatMoney, truncate } from "@/lib/format";
 import { parseJson } from "@/lib/json";
 import { supplierDailyUsage } from "@/lib/suppliers/sendGuard";
 import { Badge, ButtonLink, EmptyState, Notice } from "@/components/ui";
-import { approveSupplierDraftsAction } from "@/app/actions/supplierOutreach";
-import { PendingSubmitButton } from "@/components/pending-submit-button";
+
 import { Send } from "lucide-react";
 import { AgentQueue, AgentWorkspace } from "@/components/agent-workspace";
 
@@ -37,8 +36,8 @@ export default async function SupplierOutreachPage({
 
   return (
     <AgentWorkspace
-      title="RFQ Sending Agent"
-      description="Review prepared supplier requests and select which messages to approve and send."
+      title="Historical supplier requests"
+      description="Read-only supplier drafts from the previous workflow. Current supplier messages come from native enquiry cases."
       icon={Send}
       metrics={[
         { label: "Drafts shown", value: drafts.length, emphasis: true },
@@ -52,18 +51,18 @@ export default async function SupplierOutreachPage({
       {flags.sent ? <Notice tone="ok">{flags.sent} RFQ(s) sent. Replies will be matched to their reference automatically.</Notice> : null}
       {flags.delegated ? <Notice tone="ok">{flags.delegated} draft(s) handed off to grouped sourcing. No individual draft email was sent.</Notice> : null}
 
-      <Notice tone="info" title="Approval is recorded for every message">
-        Each selected message gets an approval record. The sender checks supplier contact restrictions, bounced addresses, and the daily limit.
+      <Notice tone="info" title="Historical drafts cannot be dispatched">
+        Original evidence is preserved. Open Enquiries to follow authorized current supplier outreach.
       </Notice>
 
-      <AgentQueue id="outreach-queue" title="Waiting to send" count={drafts.length}>
+      <AgentQueue id="outreach-queue" title="Historical drafts" count={drafts.length}>
         {drafts.length === 0 ? (
           <EmptyState
             title="No drafted RFQs"
-            description="Sourcing creates a draft when it finds a public supplier with a contact address but no usable public price."
+            description="No previous draft records are available."
           />
         ) : (
-          <form action={approveSupplierDraftsAction} className="divide-y divide-line">
+          <div className="divide-y divide-line">
             {drafts.map((draft) => {
               const blocked = draft.supplier.doNotContact || draft.supplier.status === "BLOCKED";
               const quality = parseJson<{ findings?: Array<{ severity: string; message: string }> }>(
@@ -71,17 +70,8 @@ export default async function SupplierOutreachPage({
                 {},
               );
               const qualityErrors = (quality.findings ?? []).filter((finding) => finding.severity === "error");
-              const disabled = blocked || qualityErrors.length > 0;
               return (
-                <label key={draft.id} className="flex cursor-pointer gap-4 px-5 py-4 hover:bg-elevated/50 sm:px-6">
-                  <input
-                    type="checkbox"
-                    name="quoteIds"
-                    value={draft.id}
-                    disabled={disabled}
-                    defaultChecked={!disabled}
-                    className="mt-1 h-4 w-4 shrink-0 accent-accent"
-                  />
+                <div key={draft.id} className="flex gap-4 px-5 py-4 sm:px-6">
                   <span className="min-w-0 flex-1">
                     <span className="flex flex-wrap items-center gap-2">
                       <span className="text-[15px] font-semibold text-ink">{draft.supplier.name}</span>
@@ -113,7 +103,7 @@ export default async function SupplierOutreachPage({
                       href={`/suppliers/outreach/${draft.id}`}
                       className="mt-2 inline-flex text-xs font-medium text-accent hover:underline"
                     >
-                      Inspect and edit this message
+                      View original draft
                     </Link>
                     {blocked ? (
                       <span className="mt-1 block text-[11px] text-warn">
@@ -121,16 +111,10 @@ export default async function SupplierOutreachPage({
                       </span>
                     ) : null}
                   </span>
-                </label>
+                </div>
               );
             })}
-            <div className="flex flex-wrap items-center justify-between gap-3 bg-elevated px-5 py-4 sm:px-6">
-              <p className="text-[11px] text-muted">
-                Approval applies only to the selected drafts. It does not approve a supplier price or place a purchase order.
-              </p>
-              <PendingSubmitButton variant="primary" pendingLabel="Sending…">Approve &amp; send selected</PendingSubmitButton>
-            </div>
-          </form>
+          </div>
         )}
       </AgentQueue>
     </AgentWorkspace>

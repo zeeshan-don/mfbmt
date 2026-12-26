@@ -6,7 +6,7 @@ import { detectDocumentFormat } from "@/lib/intake/formats";
 import { analyzeDocument } from "@/lib/intake/documentIntelligence";
 import { DOCUMENT_PARSER_VERSION, processDocumentPackage } from "@/lib/intake/documentPackage";
 import { saveAttachmentForOrganization } from "@/lib/storage";
-import { extractEnquiryById } from "@/lib/workflow/enquiry";
+import { processJob } from "@/lib/workflow/process";
 
 function makeTextPdf(pages: string[]): Promise<Buffer> {
   return new Promise(async (resolve, reject) => {
@@ -264,12 +264,14 @@ describe("document packages", () => {
       });
     }
 
-    const result = await extractEnquiryById(enquiry.id);
-    expect(result.items).toBeGreaterThanOrEqual(2);
-    const items = await db.enquiryItem.findMany({ where: { enquiryId: enquiry.id } });
-    expect(items.some((item) => /elbow/i.test(item.description))).toBe(true);
-    expect(items.some((item) => /gate valve/i.test(item.description))).toBe(true);
-
+    const originals=await db.attachment.findMany({where:{enquiryId:enquiry.id}});
+    const result=await processDocumentPackage({key:"mixed-test:"+enquiry.id,enquiryId:enquiry.id,attachments:originals.map(a=>({id:a.id,filename:a.filename,mimeType:a.mimeType,storagePath:a.storagePath,sha256:a.sha256,sizeBytes:a.sizeBytes}))});
+    expect(result.documents).toHaveLength(2);
+    expect(result.documents.find(d=>d.filename==="request.pdf")?.analysis.text).toMatch(/elbow/i);
+    expect(result.documents.find(d=>d.filename==="quantities.csv")?.analysis.text).toMatch(/gate valve/i);
+    const job=await db.backgroundJob.create({data:{type:"EXTRACT_ENQUIRY",payloadJson:JSON.stringify({enquiryId:enquiry.id}),idempotencyKey:"retired-mixed:"+enquiry.id}});
+    expect(await processJob(job.id,"document-history")).toMatchObject({parked:true});
+    expect(await db.enquiryItem.count({where:{enquiryId:enquiry.id}})).toBe(0);
     const pkg = await db.documentPackage.findFirstOrThrow({ where: { enquiryId: enquiry.id } });
     expect(pkg.summaryJson).toContain("\"formats\"");
     expect(pkg.summaryJson).toContain("PDF");

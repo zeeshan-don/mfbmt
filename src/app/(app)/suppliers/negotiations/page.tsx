@@ -1,9 +1,9 @@
 import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
 import { formatDateTime } from "@/lib/format";
-import { Badge, Button, ButtonLink, EmptyState, Notice } from "@/components/ui";
-import { AgentField, AgentQueue, AgentWorkspace, OfferAmount, PurchaseQueueLink, agentFieldClass, agentStatusLabel } from "@/components/agent-workspace";
-import { createNegotiationDraftAction } from "@/app/actions/supplierOutreach";
+import { Badge, ButtonLink, EmptyState, Notice } from "@/components/ui";
+import { AgentQueue, AgentWorkspace, OfferAmount, PurchaseQueueLink, agentStatusLabel } from "@/components/agent-workspace";
+
 import { MessagesSquare } from "lucide-react";
 
 export const dynamic = "force-dynamic";
@@ -34,19 +34,19 @@ export default async function NegotiationsPage({
 
   return (
     <AgentWorkspace
-      title="Negotiation drafts"
-      description="Draft a counteroffer against a supplier quote in its existing email thread. Drafts go to the outreach queue for approval."
+      title="Historical negotiation correspondence"
+      description="Read-only supplier quotation and thread evidence. Current supplier negotiations are managed through the enquiry case."
       icon={MessagesSquare}
       metrics={[
         { label: "Quotes with a thread", value: threaded.length },
         { label: "Supplier responses", value: threaded.filter((quote) => quote.status === "RESPONDED").length, emphasis: true },
       ]}
-      actions={<ButtonLink href="/suppliers/outreach">Open outreach queue</ButtonLink>}
+      actions={<ButtonLink href="/enquiries">Open enquiries</ButtonLink>}
     >
       {flags.error ? <Notice tone="danger">{flags.error}</Notice> : null}
-      <AgentQueue id="negotiation-quotes" title="Eligible supplier quotes" count={threaded.length}>
+      <AgentQueue id="negotiation-quotes" title="Historical supplier quotes" count={threaded.length}>
         {threaded.length === 0 ? (
-          <EmptyState icon={<MessagesSquare size={20} aria-hidden />} title="No eligible supplier quotes" description="Start with a sent RFQ or a supplier reply that has an email thread." />
+          <EmptyState icon={<MessagesSquare size={20} aria-hidden />} title="No historical supplier quotes" description="No previously recorded supplier RFQ threads are available here." />
         ) : (
           <ul className="divide-y divide-line">
             {threaded.map((quote) => {
@@ -74,31 +74,7 @@ export default async function NegotiationsPage({
                       <p className="mt-2 break-all font-mono">{quote.providerThreadId ?? quote.providerMessageId}</p>
                     </details>
                   </div>
-                  <form action={createNegotiationDraftAction} className="grid min-w-0 gap-3 rounded-lg border border-line bg-elevated p-4 sm:grid-cols-2 xl:grid-cols-3">
-                    <input type="hidden" name="sourceQuoteId" value={quote.id} />
-                    <AgentField label="Concession">
-                      <select name="concession" defaultValue="PRICE" className={agentFieldClass}>
-                        <option value="PRICE">Price</option>
-                        <option value="DELIVERY">Delivery</option>
-                        <option value="PAYMENT_TERMS">Payment terms</option>
-                      </select>
-                    </AgentField>
-                    <AgentField label="Target price">
-                      <input name="targetPrice" type="number" step="0.01" className={agentFieldClass} />
-                    </AgentField>
-                    <AgentField label="Currency">
-                      <input name="targetCurrency" className={agentFieldClass} placeholder="AED" />
-                    </AgentField>
-                    <AgentField label="Delivery days">
-                      <input name="targetDeliveryDays" type="number" className={agentFieldClass} />
-                    </AgentField>
-                    <AgentField label="Payment terms" className="sm:col-span-2">
-                      <input name="targetPaymentTerms" className={agentFieldClass} placeholder="Net 30" />
-                    </AgentField>
-                    <div className="border-t border-line pt-3 sm:col-span-2 xl:col-span-3">
-                      <Button variant="primary" type="submit">Draft counteroffer</Button>
-                    </div>
-                  </form>
+                  <div className="rounded-lg border border-line p-4 text-sm text-muted">Historical supplier quotation. Current follow-ups and negotiation are handled by the native enquiry case; no manual counteroffer can be sent from this record.</div>
                 </li>
               );
             })}

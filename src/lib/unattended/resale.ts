@@ -1,18 +1,13 @@
-import { allocateLandedMinor, priceFasterBasket, type CostRow, type CostBasket, type FasterQuoteRow } from "./basketCost";
-import type { PricingRuleLike } from "../pricing/rules";
 import { db } from "../db";
-import { writeAudit } from "../audit";
+import { isActiveV2Case } from "../procurement/activeCaseOwnership";
+import { requireTenantId } from "../tenant";
 import { parseJson, stringifyJson } from "../json";
-import { getCurrentOrganization } from "../organization";
-import { createQuotationDraft, generateAndStoreQuotationPdf, marginFloorProblem } from "../workflow/quotations";
-import { purchaseOrderBody, createSupplierPurchaseOrders, approveSupplierPurchaseOrder } from "../orders/purchaseOrders";
+import { createSupplierPurchaseOrders } from "../orders/purchaseOrders";
 import { convertAcceptanceReview, reviewComparison, reviewPurchaseOrder, acceptanceReviewById } from "../orders/customerAcceptance";
-import { correlationReference, correlationTokenFor } from "../orders/tokens";
 import { sourcingNow } from "./clock";
-import { getSourcingPolicy, customerQuotingPermission, purchasingPermission, isOwnerApprovalWorkflow, type SourcingPolicyRecord } from "./policy";
-import { bindQuotationApproval, bindPurchaseOrderApproval } from "../commercial/sendFlow";
-import { enqueueUnattendedMessage, dispatchPendingForEnquiry } from "./planning";
-import { checkReleasedPlanValidity, invalidatePlan } from "./allocation";
+import { getSourcingPolicy, isOwnerApprovalWorkflow, type SourcingPolicyRecord } from "./policy";
+import { bindPurchaseOrderApproval } from "../commercial/sendFlow";
+import { checkReleasedPlanValidity } from "./allocation";
 
 function addEvent(enquiryId: string | null, type: string, payload: Record<string, unknown>): Promise<unknown> {
   return db.sourcingEvent
@@ -28,354 +23,6 @@ function addEvent(enquiryId: string | null, type: string, payload: Record<string
 
 async function policyRow(): Promise<SourcingPolicyRecord | null> {
   return getSourcingPolicy();
-}
-
-export async function resolveAutomationActorId(policy: SourcingPolicyRecord | null): Promise<string | null> {
-  if (policy?.updatedById) {
-    const user = await db.user.findUnique({ where: { id: policy.updatedById }, select: { id: true } });
-    if (user) return user.id;
-  }
-  const owner = await db.user.findFirst({
-    where: { role: { in: ["OWNER", "ADMIN"] }, isActive: true },
-    orderBy: { createdAt: "asc" },
-    select: { id: true },
-  });
-  return owner?.id ?? null;
-}
-
-function deliveryDateLabel(date: Date | null): string {
-  if (!date) return "required date";
-  return date.toLocaleDateString("en-GB", { weekday: "long", day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
-}
-
-/** A faster price uses the actual alternative supplier baskets, never source order or the standard price. */
-async function fasterQuotationTotals(input: {
-  enquiryId: string;
-  plan: { id: string; standardTotal: unknown; fasterTotal: unknown; solverJson: string; currency: string };
-  quotationItems: FasterQuoteRow[];
-  rules: PricingRuleLike[];
-  customerTier: string; taxRatePct: number; minMarginPct: number; quotationCurrency: string;
-}) {
-  if (!input.plan.currency || input.plan.currency !== input.quotationCurrency || input.plan.fasterTotal == null) return null;
-  const faster = parseJson<{faster?: {lines?:CostRow[]; supplierTotals?:CostBasket[]}|null}|null>(input.plan.solverJson, null)?.faster;
-  if (!faster?.lines || !faster.supplierTotals) return null;
-  const costs = allocateLandedMinor(faster.lines, faster.supplierTotals);
-  if (!costs) return null;
-  const total = Number(input.plan.fasterTotal);
-  const ids = await db.enquiryItem.findMany({where:{enquiryId:input.enquiryId, retiredAt:null,reviewStatus:{not:"REJECTED"}},select:{id:true,category:true}});
-  if (ids.length !== input.quotationItems.length) return null;
-  return priceFasterBasket({lineCosts:costs,items:input.quotationItems,category:new Map(ids.map(i=>[i.id,i.category])),
-    totalMinor:Math.round(total*100),rules:input.rules,tier:input.customerTier,minimumMargin:input.minMarginPct,taxPct:input.taxRatePct});
-}
-
-/**
- * Create (or reuse) the customer-safe quotation for the released sourcing
- * result, auto-approve it under the standing customer-quoting permission,
- * generate its PDF and enqueue the customer email through the durable outbox.
- */
-export async function createAndSendCustomerQuotation(input: {
-  enquiryId: string;
-  actorId: string;
-  actorLabel: string;
-}): Promise<{
-  ok: boolean;
-  quotationId?: string;
-  quoteNumber?: string;
-  pdfPath?: string | null;
-  messageStatus?: string | null;
-  reason?: string;
-  unpricedLines?: string[];
-}> {
-  const policy = await policyRow();
-  const ownerWorkflow = isOwnerApprovalWorkflow(policy);
-  const permission = ownerWorkflow
-    ? { allowed: Boolean(policy && !policy.pausedAt), reason: policy?.pausedAt ? "Sourcing automation is paused." : undefined }
-    : customerQuotingPermission(policy);
-  if (!policy || !permission.allowed) {
-    await addEvent(input.enquiryId, "customer_quote.blocked", { reason: permission.reason, policyVersion: policy?.version ?? null });
-    return { ok: false, reason: permission.reason ?? "Customer quoting is not permitted." };
-  }
-  const plan = await db.sourcingAllocationPlan.findFirst({
-    where: { enquiryId: input.enquiryId, status: "RELEASED" },
-    orderBy: { version: "desc" },
-  });
-  if (!plan) {
-    const reason = "No released sourcing allocation plan exists.";
-    await addEvent(input.enquiryId, "customer_quote.blocked", { reason });
-    return { ok: false, reason };
-  }
-  const validity = await checkReleasedPlanValidity(input.enquiryId);
-  if (!validity.valid) {
-    const reason = `No current released plan: ${validity.reason ?? "unverified"}`;
-    await addEvent(input.enquiryId, "customer_quote.blocked", { reason, planId: plan.id });
-    return { ok: false, reason };
-  }
-
-  const existingQuotations = await db.customerQuotation.findMany({
-    where: { enquiryId: input.enquiryId },
-    orderBy: { version: "desc" },
-    include: { items: true },
-  });
-  const existing = existingQuotations.find((quotation) => ["APPROVED", "SENT"].includes(quotation.status)) ?? null;
-  if (ownerWorkflow && existing) {
-    // A scheduler tick is never an owner's Send click. In particular, leave a
-    // separately approved draft approved but unsent until explicit dispatch.
-    return {
-      ok: true,
-      quotationId: existing.id,
-      quoteNumber: existing.quoteNumber,
-      pdfPath: existing.pdfPath,
-      messageStatus: existing.status,
-      reason: existing.status === "APPROVED" ? "The owner must explicitly send the approved quotation." : undefined,
-    };
-  }
-  if (ownerWorkflow) {
-    const draft = existingQuotations.find((quote) => ["DRAFT", "AWAITING_APPROVAL"].includes(quote.status));
-    if (draft && draft.internalCostComplete && draft.items.length > 0 && draft.items.every(
-      line => !line.costIncomplete && line.priceStatus === "PRICED" && line.unitPrice != null && line.unitPrice > 0)) {
-      const currentIds = await db.enquiryItem.findMany({ where: { enquiryId: input.enquiryId, retiredAt: null, reviewStatus: { not: "REJECTED" } }, select: { id: true } });
-      const draftIds = new Set(draft.items.map(line => line.enquiryItemId));
-      if (currentIds.length !== draft.items.length || currentIds.some(line => !draftIds.has(line.id))) {
-        return { ok: false, reason: "The final draft does not cover every current product." };
-      }
-      const activeBinding = await db.approval.findFirst({
-        where: {
-          entityId: draft.id,
-          type: "CUSTOMER_QUOTATION",
-          status: "PENDING",
-          contentHash: { not: null },
-          invalidatedAt: null,
-          OR: [{ expiresAt: null }, { expiresAt: { gt: sourcingNow() } }],
-        },
-        select: { id: true },
-      });
-      if (activeBinding) {
-        return {
-          ok: true, quotationId: draft.id, quoteNumber: draft.quoteNumber, pdfPath: draft.pdfPath,
-          messageStatus: "AWAITING_APPROVAL", reason: "Owner approval is required before this quotation is sent.",
-        };
-      }
-    }
-  }
-  let quotation = existing;
-  if (!quotation) {
-    const draft = await createQuotationDraft({
-      enquiryId: input.enquiryId,
-      userId: input.actorId,
-      actorLabel: input.actorLabel,
-      notes: null,
-      paymentTerms: null,
-      deliveryTerms: null,
-      deliveryAddress: null,
-      requireCompleteCommercialPricing: ownerWorkflow,
-    });
-    if (!draft.ok) {
-      await addEvent(input.enquiryId, "customer_quote.blocked", { reason: draft.error, planId: plan.id });
-      return { ok: false, reason: draft.error };
-    }
-    quotation = await db.customerQuotation.findUnique({ where: { id: draft.quotationId }, include: { items: true } });
-    if (!quotation) return { ok: false, reason: "Quotation draft could not be loaded." };
-    if (draft.unpriced.length > 0 && !ownerWorkflow) {
-      const reason = `${draft.unpriced.length} line(s) could not be priced from a complete cost and an active pricing rule.`;
-      await addEvent(input.enquiryId, "customer_quote.blocked", {
-        reason,
-        planId: plan.id,
-        quotationId: quotation.id,
-        unpriced: draft.unpriced,
-      });
-      return { ok: false, quotationId: quotation.id, quoteNumber: quotation.quoteNumber, reason, unpricedLines: draft.unpriced };
-    }
-
-    // Optional faster alternative with its own selling price. The incremental
-    // delivery charge is allocated to the affected products and recalculated
-    // line by line with each line's applicable pricing rule. Customer-safe text
-    // only; internal cost figures never enter the quotation.
-    if (plan.fasterTotal != null && plan.standardTotal != null && quotation.items.length > 0) {
-      const org = await getCurrentOrganization();
-      const rules = await db.pricingRule.findMany();
-      const enquiry = await db.enquiry.findUnique({ where: { id: input.enquiryId }, select: { customerId: true } });
-      const customer = enquiry?.customerId ? await db.customer.findUnique({ where: { id: enquiry.customerId }, select: { tier: true } }) : null;
-      const taxRatePct = org?.taxEnabled ? org.taxRatePct ?? 0 : 0;
-      if (quotation.internalCostComplete && quotation.internalCostTotal != null) {
-        const faster = await fasterQuotationTotals({
-          enquiryId: input.enquiryId,
-          plan,
-          quotationItems: quotation.items,
-          quotationCurrency: quotation.currency,
-          rules,
-          customerTier: customer?.tier ?? "STANDARD",
-          taxRatePct,
-          minMarginPct: org?.minMarginPct ?? 0,
-        });
-        if (faster && faster.total > 0) {
-          const noteLine = `Optional faster alternative (delivery ${deliveryDateLabel(plan.fasterDeadline)}): ${quotation.currency} ${faster.total.toFixed(2)} total including tax. Valid on the same terms and validity as this quotation.`;
-          const notes = [quotation.notes, noteLine].filter(Boolean).join("\n");
-          await db.customerQuotation.update({ where: { id: quotation.id }, data: { notes } });
-          quotation = { ...quotation, notes };
-        }
-      }
-    }
-
-    const org = await getCurrentOrganization();
-    const floorProblem = marginFloorProblem({
-      quotation,
-      minMarginPct: org?.minMarginPct ?? 0,
-      exceptionReason: quotation.marginExceptionReason,
-    });
-    if (floorProblem && !ownerWorkflow) {
-      await addEvent(input.enquiryId, "customer_quote.blocked", { reason: floorProblem, planId: plan.id, quotationId: quotation.id });
-      return { ok: false, quotationId: quotation.id, quoteNumber: quotation.quoteNumber, reason: floorProblem };
-    }
-
-    if (ownerWorkflow) {
-      // Owner-controlled commercial workflow: prepare the draft and bind the
-      // approval to the exact document, recipient and financial values. No
-      // standing permission may auto-approve or send it.
-      const orgRow = await getCurrentOrganization();
-      const bound = await bindQuotationApproval(quotation.id);
-      if (!bound.ok) {
-        await addEvent(input.enquiryId, "customer_quote.blocked", { reason: bound.error, quotationId: quotation.id });
-        return { ok: false, quotationId: quotation.id, quoteNumber: quotation.quoteNumber, reason: bound.error };
-      }
-      const approval = await db.approval.findUnique({ where: { id: bound.approvalId! }, select: { payloadJson: true } });
-      if (approval) {
-        await db.sourcingEvent.create({
-          data: {
-            enquiryId: input.enquiryId,
-            type: "customer_quote.awaiting_approval",
-            payloadJson: approval.payloadJson,
-          },
-        }).catch(() => undefined);
-      }
-      await writeAudit({
-        action: "quotation.draft_prepared_for_owner",
-        entityType: "CustomerQuotation",
-        entityId: quotation.id,
-        actorLabel: input.actorLabel,
-        meta: { policyVersion: policy.version, planId: plan.id, quoteNumber: quotation.quoteNumber },
-      });
-      void orgRow;
-      return {
-        ok: true,
-        quotationId: quotation.id,
-        quoteNumber: quotation.quoteNumber,
-        pdfPath: null,
-        messageStatus: "AWAITING_APPROVAL",
-        reason: "Owner approval is required before this quotation is sent.",
-      };
-    }
-
-    const correlationToken = quotation.correlationToken ?? correlationTokenFor("QTN", quotation.id);
-    await db.$transaction(async (tx) => {
-      await tx.customerQuotation.update({
-        where: { id: quotation!.id },
-        data: { status: "APPROVED", approvedAt: sourcingNow(), approvedById: input.actorId, correlationToken },
-      });
-      await tx.approval.updateMany({
-        where: { type: "CUSTOMER_QUOTATION", entityId: quotation!.id, status: "PENDING" },
-        data: {
-          status: "APPROVED",
-          decidedById: input.actorId,
-          decidedAt: sourcingNow(),
-          reason: `Standing customer quoting permission (policy v${policy.version}).`,
-        },
-      });
-    });
-    quotation = { ...quotation, status: "APPROVED", approvedAt: sourcingNow(), correlationToken };
-    await writeAudit({
-      action: "quotation.auto_approved",
-      entityType: "CustomerQuotation",
-      entityId: quotation.id,
-      actorId: input.actorId,
-      actorLabel: input.actorLabel,
-      meta: { policyVersion: policy.version, planId: plan.id, quoteNumber: quotation.quoteNumber },
-    });
-  }
-  if (!quotation) return { ok: false, reason: "Quotation could not be loaded." };
-
-  if (!quotation.pdfPath) {
-    const generated = await generateAndStoreQuotationPdf(quotation.id);
-    if (!generated.ok) {
-      const reason = generated.error ?? "The quotation PDF could not be created.";
-      await addEvent(input.enquiryId, "customer_quote.blocked", { reason, quotationId: quotation.id });
-      return { ok: false, quotationId: quotation.id, quoteNumber: quotation.quoteNumber, reason };
-    }
-  }
-  const refreshed = await db.customerQuotation.findUniqueOrThrow({ where: { id: quotation.id } });
-  const token = refreshed.correlationToken ?? correlationTokenFor("QTN", refreshed.id);
-  if (!refreshed.correlationToken) {
-    await db.customerQuotation.update({ where: { id: refreshed.id }, data: { correlationToken: token } });
-  }
-  const reference = correlationReference("QTN", token);
-  const recipient = (refreshed.customerEmail ?? "").trim();
-  if (!recipient) {
-    await addEvent(input.enquiryId, "customer_quote.blocked", { reason: "Quotation has no customer email.", quotationId: quotation.id });
-    return { ok: false, quotationId: quotation.id, quoteNumber: refreshed.quoteNumber, reason: "Quotation has no customer email." };
-  }
-  const operationKey = `customer-quote:${refreshed.id}:v${refreshed.version}`;
-  const existingMessage = await db.sourcingMessage.findUnique({
-    where: { organizationId_operationKey: { organizationId: refreshed.organizationId, operationKey } },
-  });
-  const subject = `Quotation ${refreshed.quoteNumber} [${reference}]`;
-  const body = [
-    `Dear ${refreshed.customerName},`,
-    "",
-    `Please find our quotation ${refreshed.quoteNumber} attached.`,
-    `Total: ${refreshed.currency} ${refreshed.total.toFixed(2)}`,
-    `Reference: ${reference}`,
-    refreshed.notes ? `\n${refreshed.notes}` : "",
-    "",
-    "Thank you,",
-  ]
-    .filter((line) => line !== "")
-    .join("\n");
-  if (!existingMessage) {
-    await enqueueUnattendedMessage({
-      enquiryId: input.enquiryId,
-      threadId: null,
-      kind: "CUSTOMER_QUOTE",
-      round: refreshed.version,
-      operationKey,
-      recipient,
-      subject,
-      body,
-      policyVersion: policy.version,
-      decision: {
-        relatedId: refreshed.id,
-        correlationToken: token,
-        planId: plan.id,
-        version: refreshed.version,
-        permission: "standing_customer_quoting_permission",
-        policyVersion: policy.version,
-        pdfPath: refreshed.pdfPath,
-        simulatedClock: sourcingNow().toISOString(),
-      },
-      metadata: {
-        quotationId: refreshed.id,
-        quoteNumber: refreshed.quoteNumber,
-        pdfPath: refreshed.pdfPath,
-        correlationToken: token,
-      },
-    });
-    await addEvent(input.enquiryId, "customer_quote.queued", {
-      quotationId: refreshed.id,
-      quoteNumber: refreshed.quoteNumber,
-      version: refreshed.version,
-      pdfPath: refreshed.pdfPath,
-      planId: plan.id,
-    });
-  }
-  await dispatchPendingForEnquiry(input.enquiryId);
-  const message = await db.sourcingMessage.findUnique({
-    where: { organizationId_operationKey: { organizationId: refreshed.organizationId, operationKey } },
-  });
-  return {
-    ok: true,
-    quotationId: refreshed.id,
-    quoteNumber: refreshed.quoteNumber,
-    pdfPath: refreshed.pdfPath,
-    messageStatus: message?.status ?? null,
-  };
 }
 
 
@@ -399,14 +46,14 @@ export async function processAcceptanceReviewUnattended(input: {
 }> {
   const policy = await policyRow();
   const ownerWorkflow = isOwnerApprovalWorkflow(policy);
-  const permission = ownerWorkflow
-    ? { allowed: Boolean(policy && !policy.pausedAt), reason: policy?.pausedAt ? "Sourcing automation is paused." : undefined }
-    : purchasingPermission(policy);
-  if(input.draftOnly&&(!ownerWorkflow||policy?.pausedAt))return {ok:false,reason:"The procurement worker can only prepare owner-approved commercial documents."};
+  const permission = { allowed: Boolean(policy && !policy.pausedAt && ownerWorkflow), reason: policy?.pausedAt ? "Sourcing automation is paused." : undefined };
+  if(input.draftOnly!==true||!ownerWorkflow||!policy||policy.pausedAt)return {ok:false,reason:"The procurement worker can only prepare owner-approved commercial documents."};
   const review = await acceptanceReviewById(input.reviewId);
   if (!review) return { ok: false, reason: "Customer acceptance review not found." };
   const quotation = await db.customerQuotation.findUnique({ where: { id: review.quotationId }, include: { items: true } });
   const enquiryId = quotation?.enquiryId ?? null;
+  const org = await requireTenantId();
+  if (!quotation || quotation.organizationId !== org || !enquiryId || !await isActiveV2Case(db, org, enquiryId)) return { ok: false, reason: "Verified active native procurement ownership is required for new commercial drafts." };
   if (!policy || !permission.allowed) {
     await addEvent(enquiryId, "customer_acceptance.blocked", { reviewId: review.id, reason: permission.reason });
     return { ok: false, reason: permission.reason ?? "Purchasing permission is disabled." };
@@ -465,8 +112,8 @@ export async function processAcceptanceReviewUnattended(input: {
   const converted = await convertAcceptanceReview({
     reviewId: review.id,
     decision: "ACCEPT_ORIGINAL",
-    prepareCustomerConfirmation: ownerWorkflow,
-    reason: ownerWorkflow ? `Buyer accepted issued quotation ${quotation.quoteNumber} v${quotation.version}. Supplier purchase requires separate owner approval.` : `Standing purchasing permission (policy v${policy.version}); exact match to issued quotation ${quotation.quoteNumber} v${quotation.version}.`,
+    prepareCustomerConfirmation: true,
+    reason: `Buyer accepted issued quotation ${quotation.quoteNumber} v${quotation.version}. Supplier purchase requires separate owner approval.`,
     userId: input.actorId,
     actorLabel: input.actorLabel,
   });
@@ -499,16 +146,16 @@ export async function ensurePurchaseOrdersForSalesOrder(
 ): Promise<Array<{ id: string; poNumber: string; supplierName: string; status: string; messageStatus: string | null }>> {
   const policy = await policyRow();
   const ownerWorkflow = isOwnerApprovalWorkflow(policy);
-  const permission = ownerWorkflow
-    ? { allowed: Boolean(policy && !policy.pausedAt), reason: policy?.pausedAt ? "Sourcing automation is paused." : undefined }
-    : purchasingPermission(policy);
-  if(actor.draftOnly&&(!ownerWorkflow||policy?.pausedAt))return [];
+  const permission = { allowed: Boolean(policy && !policy.pausedAt && ownerWorkflow), reason: policy?.pausedAt ? "Sourcing automation is paused." : undefined };
+  if(actor.draftOnly!==true||!ownerWorkflow||!policy||policy.pausedAt)return [];
   const order = await db.salesOrder.findUnique({
     where: { id: salesOrderId },
     include: { lines: true, quotation: true },
   });
   if (!order) throw new Error("Sales order not found.");
   const enquiryId = order.enquiryId ?? order.quotation.enquiryId;
+  const org = await requireTenantId();
+  if (order.organizationId !== org || order.quotation.organizationId !== org || order.quotation.enquiryId !== enquiryId || !await isActiveV2Case(db, org, enquiryId)) return [];
   if (!policy || !permission.allowed) {
     await addEvent(enquiryId, "purchase_order.blocked", { salesOrderId, reason: permission.reason });
     return [];
@@ -661,169 +308,37 @@ export async function ensurePurchaseOrdersForSalesOrder(
     userId: actor.actorId,
     actorLabel: actor.actorLabel,
     idempotencyKey: baseKey,
-    internalNotes: `Unattended purchasing under policy v${policy.version}; verified customer acceptance ${review.id}.`,
+    internalNotes: `Native purchase draft under policy v${policy.version}; verified customer acceptance ${review.id}.`,
   });
   if (!created.ok) {
     await addEvent(enquiryId, "purchase_order.blocked", { salesOrderId, reason: created.error, planId: plan.id });
     return [];
   }
   const output: Array<{ id: string; poNumber: string; supplierName: string; status: string; messageStatus: string | null }> = [];
-  const org = await db.organization.findUnique({ where: { id: order.organizationId } });
   for (const poRef of created.purchaseOrders) {
-    let po = await db.purchaseOrder.findUnique({ where: { id: poRef.id }, include: { lines: true, supplier: true, salesOrder: true } });
+    const po = await db.purchaseOrder.findUnique({ where: { id: poRef.id }, include: { lines: true, supplier: true, salesOrder: true } });
     if (!po) continue;
-    if (ownerWorkflow) {
-      // Prepare supplier purchase draft and bind it to the exact PO. It is not
-      // approved or sent until the owner explicitly approves this document.
-      const bound = await bindPurchaseOrderApproval(po.id);
-      if (!bound.ok) {
-        await addEvent(enquiryId, "purchase_order.blocked", { purchaseOrderId: po.id, reason: bound.error });
-      }
-      const approval = bound.ok && bound.approvalId
-        ? await db.approval.findUnique({ where: { id: bound.approvalId }, select: { payloadJson: true } })
-        : null;
-      if (approval) {
-        await db.sourcingEvent.create({
-          data: {
-            enquiryId,
-            type: "purchase_order.awaiting_approval",
-            payloadJson: approval.payloadJson,
-          },
-        }).catch(() => undefined);
-      }
-      output.push({ id: po.id, poNumber: po.poNumber, supplierName: po.supplier.name, status: po.status, messageStatus: bound.ok ? "AWAITING_APPROVAL" : null });
-      continue;
+    // Prepare supplier purchase draft and bind it to the exact PO. It is not
+    // approved or sent until the owner explicitly approves this document.
+    const bound = await bindPurchaseOrderApproval(po.id);
+    if (!bound.ok) {
+      await addEvent(enquiryId, "purchase_order.blocked", { purchaseOrderId: po.id, reason: bound.error });
     }
-    if (po.status === "AWAITING_APPROVAL") {
-      const approved = await approveSupplierPurchaseOrder({
-        purchaseOrderId: po.id,
-        userId: actor.actorId,
-        actorLabel: actor.actorLabel,
-        reason: `Standing purchasing permission (policy v${policy.version}) with verified customer acceptance ${review.id}.`,
-      });
-      if (!approved.ok) {
-        await addEvent(enquiryId, "purchase_order.blocked", { purchaseOrderId: po.id, reason: approved.error });
-        continue;
-      }
-      po = await db.purchaseOrder.findUnique({ where: { id: po.id }, include: { lines: true, supplier: true, salesOrder: true } });
-      if (!po) continue;
-    }
-    if (!["APPROVED", "SENT"].includes(po.status)) {
-      output.push({ id: po.id, poNumber: po.poNumber, supplierName: po.supplier.name, status: po.status, messageStatus: null });
-      continue;
-    }
-    const token = po.correlationToken ?? correlationTokenFor("PO", po.id);
-    if (!po.correlationToken) await db.purchaseOrder.update({ where: { id: po.id }, data: { correlationToken: token } });
-    const reference = correlationReference("PO", token);
-    const operationKey = `supplier-po:${po.id}`;
-    const existingMessage = await db.sourcingMessage.findUnique({
-      where: { organizationId_operationKey: { organizationId: po.organizationId, operationKey } },
-    });
-    const recipient = (po.supplier.email ?? "").trim();
-    if (!recipient) {
-      await addEvent(enquiryId, "purchase_order.blocked", { purchaseOrderId: po.id, reason: "Supplier has no email address." });
-      output.push({ id: po.id, poNumber: po.poNumber, supplierName: po.supplier.name, status: po.status, messageStatus: null });
-      continue;
-    }
-    const subject = `Purchase Order ${po.poNumber} [${reference}]`;
-    const body = purchaseOrderBody({
-      organizationName: org?.name ?? "Procurement",
-      poNumber: po.poNumber,
-      supplierName: po.supplier.name,
-      salesOrderNumber: po.salesOrder.orderNumber,
-      currency: po.currency,
-      deliveryLocation: po.deliveryLocation,
-      expectedDeliveryDate: po.expectedDeliveryDate,
-      paymentTerms: po.paymentTerms,
-      lines: po.lines.map((line) => ({
-        description: line.description,
-        specs: line.specs,
-        quantity: Number(line.quantity),
-        unit: line.unit,
-        unitPrice: Number(line.unitPrice),
-        lineTotal: Number(line.lineTotal),
-      })),
-      subtotal: Number(po.subtotal),
-      taxAmount: Number(po.taxAmount),
-      total: Number(po.total),
-      supplierNotes: po.supplierNotes,
-      reference,
-    });
-    if (!existingMessage) {
-      await enqueueUnattendedMessage({
-        enquiryId,
-        threadId: null,
-        kind: "CUSTOMER_PO",
-        round: 1,
-        operationKey,
-        recipient,
-        subject,
-        body,
-        policyVersion: policy.version,
-        decision: {
-          relatedId: po.id,
-          correlationToken: token,
-          planId: plan.id,
-          salesOrderId: order.id,
-          customerAcceptanceReviewId: review.id,
-          permission: "standing_purchasing_permission",
-          policyVersion: policy.version,
-          simulatedClock: sourcingNow().toISOString(),
+    const approval = bound.ok && bound.approvalId
+      ? await db.approval.findUnique({ where: { id: bound.approvalId }, select: { payloadJson: true } })
+      : null;
+    if (approval) {
+      await db.sourcingEvent.create({
+        data: {
+          enquiryId,
+          type: "purchase_order.awaiting_approval",
+          payloadJson: approval.payloadJson,
         },
-        metadata: {
-          purchaseOrderId: po.id,
-          poNumber: po.poNumber,
-          supplierId: po.supplierId,
-          correlationToken: token,
-        },
-      });
-      await addEvent(enquiryId, "purchase_order.queued", {
-        purchaseOrderId: po.id,
-        poNumber: po.poNumber,
-        supplierId: po.supplierId,
-        planId: plan.id,
-      });
+      }).catch(() => undefined);
     }
-  }
-  await dispatchPendingForEnquiry(enquiryId);
-  const refreshedPos = await db.purchaseOrder.findMany({
-    where: { id: { in: created.purchaseOrders.map((entry) => entry.id) } },
-    include: { supplier: { select: { name: true } } },
-    orderBy: { poNumber: "asc" },
-  });
-  for (const po of refreshedPos) {
-    const message = await db.sourcingMessage.findUnique({
-      where: { organizationId_operationKey: { organizationId: po.organizationId, operationKey: `supplier-po:${po.id}` } },
-    });
-    output.push({
-      id: po.id,
-      poNumber: po.poNumber,
-      supplierName: po.supplier.name,
-      status: po.status,
-      messageStatus: message?.status ?? null,
-    });
-  }
-  // Realized savings are recognized only after purchase evidence exists.
-  const awardedForPlan = await db.sourcingAllocationLine.count({ where: { planId: plan.id, status: "AWARDED" } });
-  const poCoverage = await db.purchaseOrderLine.count({
-    where: {
-      purchaseOrder: { salesOrderId: order.id, status: { notIn: ["CANCELLED", "REJECTED"] } },
-    },
-  });
-  if (awardedForPlan > 0 && poCoverage >= awardedForPlan && plan.firstComparableTotal != null && plan.standardTotal != null) {
-    const realized = Math.max(0, Number(plan.firstComparableTotal) - Number(plan.standardTotal));
-    await db.sourcingAllocationPlan.update({ where: { id: plan.id }, data: { realizedSavings: realized } });
-    await addEvent(enquiryId, "savings.recognized", { planId: plan.id, realizedSavings: realized, purchaseOrderCount: refreshedPos.length });
+    output.push({ id: po.id, poNumber: po.poNumber, supplierName: po.supplier.name, status: po.status, messageStatus: bound.ok ? "AWAITING_APPROVAL" : null });
   }
   return output.sort((a, b) => a.poNumber.localeCompare(b.poNumber));
-}
-
-/** Owner-triggered invalidation for manual override; used by tests and UI. */
-export async function invalidateReleasedAllocation(enquiryId: string, reason: string): Promise<boolean> {
-  const plan = await db.sourcingAllocationPlan.findFirst({ where: { enquiryId, status: "RELEASED" }, orderBy: { version: "desc" } });
-  if (!plan) return false;
-  await invalidatePlan(plan.id, reason);
-  return true;
 }
 
 export { parseJson };

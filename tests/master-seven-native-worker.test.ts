@@ -13,7 +13,7 @@ import { procurementReadiness } from "../src/lib/workflow/procurementReadiness";
 import { buildPlanPayload } from "../src/lib/unattended/planning";
 import { getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
 import { webSearchAdapter } from "../src/lib/sourcing/adapters/web";
-import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
+import { assertIsolatedTestEnvironment } from "./acceptance/isolated-environment";
 import { readAttachment } from "../src/lib/storage";
 import {deriveIntakePolicy} from "../src/lib/procurement/defaultIntakePolicy";
 import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";

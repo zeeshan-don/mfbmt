@@ -274,7 +274,7 @@ type MupdfTasks = {
  * Page numbers survive, so an extracted line can cite "page 2" even when OCR
  * was required.
  */
-export async function extractPdf(buffer: Buffer, limits: { nativeTextOnly?: boolean; pageLimit?: number } = {}): Promise<DocumentText> {
+export async function extractPdf(buffer: Buffer, limits: { nativeTextOnly?: boolean; pageLimit?: number; allowSingleDataRow?: boolean } = {}): Promise<DocumentText> {
   const detection = detectDocumentFormat(buffer, "document.pdf");
   if (detection.encrypted) {
     return {
@@ -349,7 +349,7 @@ export async function extractPdf(buffer: Buffer, limits: { nativeTextOnly?: bool
             /^(?:\d+(?:\.\d+)*\s+|APPENDIX\s+\d+\s*[-–:]?\s+)[A-Z][A-Z /,&()\d-]{3,}$/.test(line));
           if (heading) section = heading;
           if (nativePage && layout && pageText.length >= MIN_CHARS_PER_PAGE) {
-            const result = readPdfTables(nativePage, pdf, layout.asJSON(), page);
+            const result = readPdfTables(nativePage, pdf, layout.asJSON(), page, limits.nativeTextOnly === true && limits.pageLimit === 1 && limits.allowSingleDataRow === true);
             for (const table of result.tables) {
               if (table.pdf) {
                 if (section) table.pdf.section = section;

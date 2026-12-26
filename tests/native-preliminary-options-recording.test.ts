@@ -1,3 +1,4 @@
+import {saveWorkspaceAutomationConfig} from "../src/lib/automation/workspaceControls";
 import {expect,it,vi} from "vitest";
 import {randomUUID,createHash} from "node:crypto";
 import ExcelJS from "exceljs";
@@ -24,6 +25,7 @@ it.each(["record","uncertain","old-consent","unverified","budget","revoked","pau
   const owner=await db.user.create({data:{name:"Fixture owner",email:randomUUID()+"@fixture.invalid",role:"OWNER",isActive:true,passwordHash:"fixture"}}),actor={id:owner.id,organizationId:org,role:"OWNER"};
   const boxes=[];for(const [role,address] of [["SALES",sales],["PROCUREMENT",proc]] as const)boxes.push(await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:"fixture-"+role,grantedScopes:["https://www.googleapis.com/auth/gmail.readonly",...(role==="PROCUREMENT"?["https://www.googleapis.com/auth/gmail.send"]:[])],sendingEnabled:role==="PROCUREMENT"},secrets:{ACCESS_TOKEN:"fixture-only",REFRESH_TOKEN:"fixture-only",EXPIRES_AT:String(Date.now()+3600000)}}));
   await db.sourcingPolicy.create({data:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:true}});await db.appSetting.create({data:{organizationId:org,key:"commercial.limits",value:JSON.stringify({monthlyAiBudgetAed:30,webSearchEnabled:false})}});
+  expect((await saveWorkspaceAutomationConfig({sourcing:"auto",mail:"auto",negotiation:"off"},{id:owner.id,label:"Fixture owner",role:"OWNER"},org)).config.mail).toBe("auto");
   const preview=await nativeReadingPreview(actor);expect(preview).toMatchObject({status:"AUTHORIZE"});expect(await provisionNativeReading(actor,preview!.stamp,true)).toBe("READY");
   const v={mode:"enable",mailboxConnectionId:boxes[1].id,maxRecipientsPerEnquiry:"3",maxSendsPerEnquiry:"3",maxSendsPerDay:"3",validDays:"1",confirm:"yes",negotiation:"no",...(mode==="old-consent"?{}:{preliminaryOptions:"yes"})};expect(await setVerifiedOutreachPolicy(actor,form(v))).toMatchObject({ok:true,enabled:true});
   const vendor=await db.supplier.create({data:{name:"Verified industrial supplier",email:recipient,status:"ACTIVE",identityStatus:mode==="unverified"?"UNVERIFIED":"VERIFIED",lastVerifiedAt:new Date(Date.now()-1000)}});
@@ -45,7 +47,7 @@ it.each(["record","uncertain","old-consent","unverified","budget","revoked","pau
   });
   const job=await runNextJob("native-preliminary",{organizationId:org,types:["EXTRACT_ENQUIRY"]});
   const lines=await db.enquiryItem.findMany({where:{organizationId:org,enquiryId:id},orderBy:{lineNo:"asc"}});expect(lines.map(r=>[r.quantity,r.unit,JSON.parse(r.matchedStockJson!).coverage.status])).toEqual([[10,null,"UNKNOWN"],[20,"pcs","UNKNOWN"]]);
-  const sends=getRecordedTransportMessages(),actual=await db.sourcingMessage.findMany({where:{organizationId:org,enquiryId:id}});expect(await db.supplierOffer.count()).toBe(0);expect(await db.sourcingOfferVersion.count()).toBe(0);expect(await db.approval.count()).toBe(0);expect(await db.supplierThread.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);
+  const sends=getRecordedTransportMessages(),actual=await db.sourcingMessage.findMany({where:{organizationId:org,enquiryId:id}});expect(await db.supplierOffer.count()).toBe(0);expect(await db.sourcingOfferVersion.count()).toBe(0);expect(await db.approval.count()).toBe(0);expect(await db.supplierThread.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);expect(await db.customerQuotation.count()).toBe(0);expect(await db.salesOrder.count()).toBe(0);
   if(mode==="record"||mode==="uncertain"){
    expect(sends,JSON.stringify({mode,job,calls,receipts,actual})).toHaveLength(1);expect(actual).toHaveLength(1);expect(actual[0]).toMatchObject({kind:"CLARIFICATION",status:mode==="record"?"SENT":"UNCERTAIN",recipient,threadId:null,batchId:null});expect(sends[0]).toMatchObject({from:proc,to:recipient,mailboxRole:"PROCUREMENT",kind:"CLARIFICATION",attachments:[]});expect(sends[0].text).toContain("M6 hex nut DIN 934 zinc-plated steel");expect(sends[0].text).toContain("M8 hex nut DIN 934 zinc-plated steel");expect(sends[0].text).toContain("10 (order unit not stated)");expect(sends[0].text).toContain("not a confirmed shortage or order");expect(sends[0].text).not.toContain(buyer);
    const ledger=await db.outboundMessage.findUniqueOrThrow({where:{id:actual[0].outboundMessageId!}});expect(ledger.attempts).toBe(1);

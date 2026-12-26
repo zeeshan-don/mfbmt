@@ -3,7 +3,7 @@ import {describe,expect,it} from "vitest";
 import {boundedBuyerWorkbook} from "../src/lib/procurement/buyerWorkbookCells";
 import {extractExcel} from "../src/lib/intake/documents-core";
 import {readDemandTable} from "../src/lib/intake/procurementTable";
-import {soleBuyerWorkbookCover} from "../src/lib/procurement/buyerOfficeRequestScope";
+import {soleBuyerWorkbookCover,standaloneBuyerOriginalFilenameAllowed} from "../src/lib/procurement/buyerOfficeRequestScope";
 
 import {formatRfqQuantity} from "../src/lib/unattended/rfqSpecs";
 
@@ -69,14 +69,23 @@ describe("Physical workbook demand scope",()=>{
  });
 });
 describe("Neutral current sole workbook cover",()=>{
+ it.each(["prior_quotation.xlsx","old_quote.xlsx","REFERENCE_MATERIAL.xlsx","purchase_order.xlsx","supplier-offer.xlsx","catalogue_2026.xlsx"])("rejects a reference filename even with underscore separators: %s",name=>expect(standaloneBuyerOriginalFilenameAllowed(name)).toBe(false));
+ it.each(["Request.xlsx","RFQ_material.xlsx","Material List (1).xlsx","Customer requirements.xlsx"])("does not reject generic current workbook name %s",name=>expect(standaloneBuyerOriginalFilenameAllowed(name)).toBe(true));
  const base={body:"Dear sir, please quote the following items at your best price",subject:"RFQ for materials",hasQuotedHistory:false,allowDocumentProcessing:true,attachments:[{mediaType:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}]};
- it("accepts a narrow generic current request but does not confer any processing rights",()=>expect(soleBuyerWorkbookCover(base)).toBe(true));
+ it.each([base.body,"Please quote the items at the best price","Kindly quote the products.","Please quote us the lines at your best price"])("accepts a narrow generic current request but does not confer any processing rights: %s",body=>expect(soleBuyerWorkbookCover({...base,body})).toBe(true));
  it.each([
   {...base,body:base.body+"\n1. Additional bolts 5 PCS"},
+  {...base,body:"Please quote the items at the best price\n1. Separate demand 5 PCS"},
+  {...base,body:"Please quote the items from our previous order"},
+  {...base,body:"Please quote the items except row 2."},
+  {...base,body:"Do not quote the items."},
   {...base,body:"Please quote the following items except row 2."},
   {...base,body:"Please quote the following items at AED 1.50"},
   {...base,body:"Please quote the following items from a previous offer"},
   {...base,subject:"Previous quotation reference"},
+  {...base,subject:"prior_quotation"},
+  {...base,subject:"reference_material"},
+  {...base,subject:"purchase_order"},
   {...base,subject:"Supplier quotation"},
   {...base,subject:"Purchase order"},
   {...base,hasQuotedHistory:true},{...base,allowDocumentProcessing:false},

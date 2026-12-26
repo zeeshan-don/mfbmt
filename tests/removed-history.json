@@ -1,0 +1,1715 @@
+{
+  "version": 1,
+  "revision": "a16953e4bc9f9321029300e19aa0d6ab575ae8fc",
+  "wholeFiles": {
+    "tests/argus-company-rounds.test.ts": {
+      "reason": "Requires tenant-wide autonomous COMPANY_ROUNDS mutation and cross-enquiry execution. Native supplier grouping is intentionally per enquiry; no historical run may acquire current authority.",
+      "successors": [
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/historical-workflow-display.test.ts"
+      ],
+      "sourceSha256": "47082fc146ba9cf6d02a56c3f0681f153381687e5c1886da73823f3a6ae42de0"
+    },
+    "tests/argus-paused-rfq-disposition.test.ts": {
+      "reason": "Asserts disposition of the retired unattended RFQ engine. Native pause, bounded text-only reading permission and no post-pause RFQ claim remain current.",
+      "successors": [
+        "tests/paused-consented-intake.test.ts",
+        "tests/native-public-research-recording.test.ts",
+        "tests/durable-outreach-grant.test.ts"
+      ],
+      "sourceSha256": "60655ee7496e6b4d4511a833dffff7232a25b25cf8cfea39fdb9792056f88620"
+    },
+    "tests/argus-unattended.test.ts": {
+      "reason": "Whole suite specifically invokes runUnattendedForEnquiry and legacy standing commercial authority; this is deliberately not a supported procurement runtime.",
+      "successors": [
+        "tests/native-approval-retirement.test.ts",
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "d4bc5a09346c9434419b4223ffaa86c8526c5ed0fdba416f1baa6896d03e5865"
+    },
+    "tests/exact-body-replay.test.ts": {
+      "reason": "Original body archive observations call the retired direct demand pipeline. Its results characterize that revision, not authority to invoke it in a new enquiry.",
+      "successors": [
+        "tests/native-body-schedule-parity.test.ts",
+        "tests/case-original-evidence.test.ts"
+      ],
+      "sourceSha256": "b5be0d94551d7df4da1ba75b81614b68c196b87bddea01b408d84e0638ff9363"
+    },
+    "tests/integrated-autonomy-mixed-observer.test.ts": {
+      "reason": "Exercises the former unattended orchestrator and its global observation callbacks as the entry engine, rather than separate source-owned native cases.",
+      "successors": [
+        "tests/procurement-responses-mixed-load.test.ts",
+        "tests/native-incident-entrypoint.test.ts"
+      ],
+      "sourceSha256": "27c245bf20c263a876fe9f65579affc82da2953e63bd65fa5514c0d93b47a630"
+    },
+    "tests/master-buyer-scope-native.test.ts": {
+      "reason": "Characterizes the old EXTRACT_ENQUIRY followed by unattended outreach for email buyer scope. Native source binding, ordinary sender identity and historical hold proofs are independently required.",
+      "successors": [
+        "tests/first-contact-provider-envelope.test.ts",
+        "tests/native-incident-entrypoint.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "31d967c0e7e2e268ab1029d59f8ca965b927c8d613c642b201a67272cc5054e9"
+    },
+    "tests/master-public-option-prospect.test.ts": {
+      "reason": "Drives the retired option prospect worker without the native case selection. Current provider usage, discovered contact qualification, selection and grouping have explicit native tests.",
+      "successors": [
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/native-public-research-recording.test.ts"
+      ],
+      "sourceSha256": "41e1569af949f3cb3f128554945cd55994c0372194c9d6fe57cc5cf2b1e14227"
+    },
+    "tests/master-solver-basket-worker.test.ts": {
+      "reason": "Requires old global fulfilment solver execution and owner-mode writes, not a current case action. Tested native landed-cost and separate approval rules remain current.",
+      "successors": [
+        "tests/native-ordinary-exw-evidence.test.ts",
+        "tests/native-margin-reservation.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "047f8504247454c62223aa4b84cef4287a29386f17ef92039413d88bf6dc2f76"
+    },
+    "tests/master-standard-delivered-charges-worker.test.ts": {
+      "reason": "Drives the retired LEGACY_STANDING solver and its automatic commercial steps. Current supplier-payable charges, current FX, per-enquiry pricing and separate document approvals are exercised on owned native cases.",
+      "successors": [
+        "tests/native-ordinary-exw-evidence.test.ts",
+        "tests/native-margin-reservation.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "81148642f1c4cd34dc299ca5ae619bcfb43b78487700a6d6299ee33ef5c2b556"
+    },
+    "tests/option-shortlist-ranking-worker.test.ts": {
+      "reason": "Asserts SOURCE_OPTIONS jobs run a separate unattended ranking engine. Native ranked options require verified source/contact evidence and a model-selected tool.",
+      "successors": [
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/native-public-research-recording.test.ts"
+      ],
+      "sourceSha256": "ec7f29ce8a712b6f3412fdffcd3ce61625824799f203279b0ace702d5d591459"
+    },
+    "tests/outlook-counteroffer-enqueue-recovery.test.ts": {
+      "reason": "Asserts enqueueing the old autonomous counteroffer follow-up after transaction failure. Historical replies can no longer grant that execution.",
+      "successors": [
+        "tests/native-rfq-transport-durability.test.ts",
+        "tests/historical-supplier-attachment-retention.test.ts"
+      ],
+      "sourceSha256": "7057d3fbab564f474a420b1a3cb19003ba02c3b2701ddc2f6a1f28c52670b66f"
+    },
+    "tests/outlook-counteroffer-sync-cursor.test.ts": {
+      "reason": "Requires an old automatic Outlook counteroffer job from an original with no native enquiry authority; read-only Graph retention and native sourced negotiation replace that effect.",
+      "successors": [
+        "tests/native-graph-sent-original-retention.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "f93f9e4b69a9a925ff29d094e10a5ca0e8e1e10d4d743ba623671d7fb2094145"
+    },
+    "tests/outlook-counteroffer-transaction-recovery.test.ts": {
+      "reason": "Asserts restarting the retired independent supplier counteroffer driver mutates transactions. Native transport interruption/replay must preserve immutable receipts and avoid new sends.",
+      "successors": [
+        "tests/native-rfq-transport-durability.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "fb9a383c91990d853ee8f50a30ca8929965594293b913663f60d392766ac00cd"
+    },
+    "tests/outlook-procurement-negotiation.test.ts": {
+      "reason": "Runs historical Outlook independent negotiation engine from old supplier rows/queue. Original mail is retained; current negotiations require a current eligible native case.",
+      "successors": [
+        "tests/native-orphan-procurement-original.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "caf2fb1e9785b41fb5459b0991408742b654242da6e16d3d6230c2bb79308c6b"
+    },
+    "tests/passive-product-routing-worker.test.ts": {
+      "reason": "Uses the retired inbound classifier-to-unattended worker sequence. Genuine native admission, retained unknown input and repeated provider polls are separate current controls.",
+      "successors": [
+        "tests/first-contact-provider-envelope.test.ts",
+        "tests/held-sales-reading.test.ts",
+        "tests/native-orphan-procurement-original.test.ts"
+      ],
+      "sourceSha256": "7b8866df8fa63ed845b4114151f721e0ec9f6703b7ed77b53445736990c73ba7"
+    },
+    "tests/supplier-outreach.test.ts": {
+      "reason": "Exercises independent historical supplier outreach/standing authority, not election by the active native procurement case; current bounded outreach is separately tested.",
+      "successors": [
+        "tests/durable-outreach-grant.test.ts",
+        "tests/native-rfq-transport-durability.test.ts",
+        "tests/native-public-contact-shortlist-recording.test.ts"
+      ],
+      "sourceSha256": "0e9e2c39fb1b43c34640022895d098667e053173eced22a3a86e7bd8d2e30021"
+    },
+    "tests/supplier-rfq-safety.test.ts": {
+      "reason": "Characterizes old one-row/standing RFQ jobs and their former delivery contract. Current bounded RFQs require a native selection, verified recipients, explicit grant and durable receipt.",
+      "successors": [
+        "tests/native-rfq-transport-durability.test.ts",
+        "tests/durable-outreach-grant.test.ts"
+      ],
+      "sourceSha256": "f98aaa9b9be754d12e52e0c536b3d359f6834d3d3cfaa023938b21b82af90e89"
+    },
+    "tests/argus-company-rounds-load.test.ts": {
+      "reason": "Tenant-wide cross-enquiry bundling was the old COMPANY_ROUNDS engine, intentionally not the supported per-enquiry native grouping. Preserve its source in the historical revision.",
+      "successors": [
+        "tests/procurement-responses-mixed-load.test.ts",
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/historical-executor-absence.test.ts"
+      ],
+      "sourceSha256": "3dfe30d663c8f8153a1610abfe2386e4fa67352c456e6efaa8951591d5cffda5",
+      "declarations": [
+        "consolidates 100 enquiries / 1,000 lines into 400 groups and sends each supplier one recorded RFQ"
+      ]
+    },
+    "tests/argus-front-half-acceptance.test.ts": {
+      "reason": "Optional old batch scheduler front-half run required an executable alternate engine and direct cross-case rounds. Current recording case load/entrypoint and RFQ journey are separate native receipts; no retired route is allowed.",
+      "successors": [
+        "tests/procurement-responses-mixed-load.test.ts",
+        "tests/procurement-responses-native.test.ts",
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/historical-executor-absence.test.ts"
+      ],
+      "sourceSha256": "810d200c96d65a653071a4704b3d097e84f96fc46da7d07a220abaa46fc265f4",
+      "declarations": [
+        "takes 100 Sales enquiries through extraction, stock check, supplier discovery and grouped Procurement RFQs"
+      ]
+    },
+    "tests/argus-company-round-shortlist.test.ts": {
+      "reason": "Old cross-enquiry merged product dispatch and stale batch permit effects are retired. Native shortlist proof selects at most three verified contacts for the case, with no stale proof or old recipient authority.",
+      "successors": [
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/case-shortlist.test.ts",
+        "tests/historical-executor-absence.test.ts"
+      ],
+      "sourceSha256": "87b9c0601129d155471b6f9189e8bb1a1b43f378b6c3df54718b03a3e5c7541a",
+      "declarations": [
+        "caps a merged product at three vetted mailboxes; keeps variants separate and never substitutes a changed recipient",
+        "cancels stale or missing proof before claim and sends only batches with live frozen proof"
+      ]
+    },
+    "tests/argus-company-dispatch-recovery.test.ts": {
+      "reason": "Old company mode and mode-switch tests explicitly required new legacy sends. Current native-only release instead proves no old queue, mode switch or direct dispatch mutates retained sent/unknown ledgers, and native lost-ack recovery remains scoped.",
+      "successors": [
+        "tests/historical-executor-absence.test.ts",
+        "tests/native-rfq-transport-durability.test.ts",
+        "tests/native-sales-quote-claim-binding.test.ts"
+      ],
+      "sourceSha256": "57c5aa736c516fdd019c14f37be7ed1a8489bf7a37a3dd886c937e752d481322",
+      "declarations": [
+        "cannot strand new batch demand if attachment preparation or atomic enqueue fails",
+        "dispatches only the exact due retry after a terminal round and does not retry while paused",
+        "recovers an expired attempt and exposes an unlinked legacy draft once while paused, without emailing",
+        "the scheduled legacy-mode tick repairs old company claims without dispatching or changing modes",
+        "does not claim or send if company policy changes during Governor: %s",
+        "legacy sends only the independent line after a company-mode switch: %s",
+        "a prequeued legacy grouped draft cannot claim company-held lines after returning to legacy",
+        "a company safe retry does not duplicate an accepted legacy RFQ after switching back",
+        "a newly queued company RFQ waits for an in-flight legacy permit and proceeds only after confirmed not sent",
+        "keeps exact current buyer quote obligations in %s and refuses a stale permit"
+      ]
+    },
+    "tests/company-amendment-net-quantity.test.ts": {
+      "reason": "Old global company round's cross-enquiry net-quantity amendments are retired. Retained historical rounds cannot create replacement operations. Native partial-stock exact deficiency, supplier revision binding and accepted receipt invariants are tested in current case paths.",
+      "successors": [
+        "tests/procurement-responses-native.test.ts",
+        "tests/native-source-quantity-basis.test.ts",
+        "tests/native-supplier-source-inspection.test.ts",
+        "tests/historical-executor-absence.test.ts"
+      ],
+      "sourceSha256": "1db90035ffe3ecbaa7c342dbebb441133fb2882221cad07c76a86139af0f2b55",
+      "declarations": [
+        "10 required and 4 verified in stock asks for six only, including later rounds",
+        "amends the entire consolidated 6+4 line to 7+4, advancing snapshots only after acceptance; overlapping rounds send once",
+        "reconciles a postponed, then accepted amendment before preparing any later transition",
+        "does not amend on a batch status flag if the original provider receipt is unresolved",
+        "flags a conflicting accepted snapshot exactly once without resending or overwriting it",
+        "holds the whole merged line if a member's %s no longer matches",
+        "preserves last confirmed quantities after %s and never opens a replacement operation"
+      ]
+    },
+    "tests/round-proof-refresh.test.ts": {
+      "reason": "Old canceled company proof was mutable by scheduled legacy refresh. Native case-scoped evidence/research retry and no-old-job effect supersede that executor.",
+      "successors": [
+        "tests/native-hosted-research-cache-scope.test.ts",
+        "tests/native-public-research-recording.test.ts",
+        "tests/historical-executor-absence.test.ts"
+      ],
+      "sourceSha256": "3418aa61f1357892192d19ddc812d63a1e701e113c53dface426cdf6785890b8",
+      "declarations": [
+        "claims exactly one bounded discovery attempt for a truly expired canceled proof, with no resend state",
+        "waits for backoff and skips fresh, non-proof, updated, accepted or uncertain sources"
+      ]
+    },
+    "tests/argus-owner-draft-gate.test.ts": {
+      "reason": "Pure predicate in deleted orchestration driver tested release only while unpaused, complete and negotiated; actual current independently verified owner-approved draft gates and both independent approvals receive native receipts.",
+      "successors": [
+        "tests/native-approval-retirement.test.ts",
+        "tests/native-independent-line-comparison.test.ts",
+        "tests/procurement-responses-native.test.ts"
+      ],
+      "sourceSha256": "e51834a733b9dc0adee45620e011d3c459548e4fadad201555c1b57ab7348d3e",
+      "declarations": [
+        "allows draft preparation only in owner-review mode",
+        "does not prepare a draft while paused, coverage is incomplete, or negotiation remains"
+      ]
+    },
+    "tests/argus-outreach-reservations.test.ts": {
+      "reason": "Old collector and amendment executor directly generated new RFQs from arbitrary historical cases. Current shortlist proof and native exact grouping/transport scopes replace old contact cap and duplicate-prevention effects.",
+      "successors": [
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/case-shortlist.test.ts",
+        "tests/native-rfq-transport-durability.test.ts",
+        "tests/historical-executor-absence.test.ts"
+      ],
+      "sourceSha256": "e9e2f7d7852ec366de1c48ec5936678ca77e55fb16944d41fc17e56ef9b63147",
+      "declarations": [
+        "ranks, groups, and reserves at most three automatic RFQ contacts per line under concurrent retries"
+      ],
+      "limitations": [
+        "Automatic replacement/amendment of a prior cross-case legacy batch is intentionally not supported; only current native source-authorized decisions may create a new draft."
+      ]
+    },
+    "tests/argus-scoped-rfq-recovery.test.ts": {
+      "reason": "Old force-recovery helper could create/dispatch a new grouped RFQ directly from pre-cutover manually seeded demand IDs. Current authority requires exact native case and selected source scope; historical attempts are parked.",
+      "successors": [
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/native-rfq-transport-durability.test.ts",
+        "tests/historical-executor-absence.test.ts"
+      ],
+      "sourceSha256": "a19d4a92c50cc9d5d9c1fef94695054d2d58d8e218d1008ad6434b93dbf87d6f",
+      "declarations": [
+        "recovers only qualified uncontacted selected lines, ignores pending sends, and is idempotent"
+      ],
+      "limitations": [
+        "A dedicated native re-sourcing test for newly selected uncovered lines after a prior sent RFQ remains to be proved; do not count the archived direct recovery effect as current functionality."
+      ]
+    },
+    "tests/source-options-durable-worker.test.ts": {
+      "reason": "Legacy recording-only option/reply rehearsal sent and mutated rows from old non-native case fixtures. Native preliminary options are exact source-bound, bounded, owner-authorized and explicitly noncommercial; unknown recipient/receipt and pause/revoke paths remain covered through the native transport and clarification tests.",
+      "successors": [
+        "tests/native-preliminary-options-recording.test.ts",
+        "tests/native-supplier-clarification.test.ts",
+        "tests/native-supplier-source-inspection.test.ts",
+        "tests/native-rfq-transport-durability.test.ts",
+        "tests/historical-executor-absence.test.ts"
+      ],
+      "sourceSha256": "27e0a7b1b61a1ae737b91a79fbeb416ac942ed1a7a9298f8e3133a6bc9da55de",
+      "declarations": [
+        "a normal enquiry run records one bounded options request and stores its exact reply as reference rather than an offer",
+        "concurrent workers leave one durable unknown claim unretried; changing opt-in, policy or official proof cannot open a route",
+        "matches explicit returned proposal quantities and one safe negotiation on real worker, with wrong sender, stale, wrong role and duplicate guards",
+        "binds a genuine provider-dated recorded supplier CSV to its original bytes; unrelated and partly parsed files never become exact offers",
+        "grouped reservation replacement is limited to untouched and positively stale holds: %s"
+      ],
+      "limitations": [
+        "Legacy synthetic rehearsal alternate replacement and negotiation is intentionally removed. No new version-specific preliminary-option alternate replacement is claimed from these archived tests."
+      ]
+    },
+    "tests/procurement-independent-check-recovery.test.ts": {
+      "sourceSha256": "9c9ea11dc74030c230f4b1e398aec756c6387ed2150d83274bf87e4306042ee1",
+      "reason": "Historical optional post-send independent RFQ engine (startIndependentPriceCheck/resumePendingIndependentChecks) is intentionally removed. New native behavior compares the actually authorized original shortlist only. Post-SENT additional independently sourced recipients/drafts and interruption recovery for that former mechanism remain UNSUPPORTED, not passed or replaced by denial tests. No extra recipient/grant quota, old scheduler or guessed authority may be introduced implicitly. These original positive assertions remain executable on the sealed historical checkout.",
+      "successors": [
+        "tests/native-independent-line-comparison.test.ts",
+        "tests/historical-executor-absence.test.ts",
+        "tests/native-rfq-transport-durability.test.ts"
+      ]
+    },
+    "tests/procurement-independent-check-retry.test.ts": {
+      "sourceSha256": "334988ab0021ec3eb0a1ae0953e47339d7653d972e53757b7e2538edf2d5c272",
+      "reason": "Historical optional post-send independent RFQ engine (startIndependentPriceCheck/resumePendingIndependentChecks) is intentionally removed. New native behavior compares the actually authorized original shortlist only. Post-SENT additional independently sourced recipients/drafts and interruption recovery for that former mechanism remain UNSUPPORTED, not passed or replaced by denial tests. No extra recipient/grant quota, old scheduler or guessed authority may be introduced implicitly. These original positive assertions remain executable on the sealed historical checkout.",
+      "successors": [
+        "tests/native-independent-line-comparison.test.ts",
+        "tests/historical-executor-absence.test.ts",
+        "tests/native-rfq-transport-durability.test.ts"
+      ]
+    },
+    "tests/deep-research-web.test.ts": {
+      "sourceSha256": "e360c1dd9d023f9a6a7614f571e7e82782177fff84d8cbc4cbfad302ca28a448",
+      "reason": "The entire file imports and drives old mutable ResearchRun, runDeepResearchForItem/resumeDeepResearchRun and promotes website leads into SupplierOffer (old engine semantics removed). Current owner-authorized native public records separately prove first-party page/contact qualification, bounded empty-search widening, verified supplier shortlist, exact same-case provider retry/cache and ordinary signed reply before firm offer. New six-supplier widened/tenant/source proofs still require current gate. Former site-specific missing-pressure-class query and direct resumable ResearchRun pending page cursor remain UNSUPPORTED old mechanics; current native follow-up/recovery must not be overstated. All five originals remain executable at the immutable historical checkout.",
+      "successors": [
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/native-hosted-research-alternative.test.ts",
+        "tests/native-widened-public-search.test.ts",
+        "tests/native-research-tenant-stock-scope.test.ts",
+        "tests/native-hosted-research-cache-scope.test.ts",
+        "tests/native-supplier-document-acceptance-parity.test.ts"
+      ]
+    }
+  },
+  "removedCases": {
+    "tests/argus-mailbox-acceptance.test.ts": {
+      "sourceSha256": "bd039c7584040811c58c2e3e819c66bfd2569ecc5a17497d81b9c251d715ceb0",
+      "cases": [
+        {
+          "test": "Argus mailbox-driven acceptance > verifies extraction",
+          "reason": "This sequential old single-mailbox setup expects extraction of a pre-cutover synthetic legacy item; current native authorized Sales worker and 19-row workbook are successful; old single mailbox remains retention-only.",
+          "successors": [
+            "tests/procurement-responses-native.test.ts",
+            "tests/native-incident-entrypoint.test.ts",
+            "tests/legacy-single-mailbox-retention.test.ts"
+          ]
+        },
+        {
+          "test": "Argus mailbox-driven acceptance > feeds supplier initial replies and processes negotiation",
+          "reason": "Old mailbox fixture feeds legacy planned RFQs; canonical native split Gmail recording completes supplier initial reply and counter/revised evidence; retired history is protected.",
+          "successors": [
+            "tests/procurement-responses-native.test.ts",
+            "tests/retired-inbound-reply.test.ts"
+          ]
+        },
+        {
+          "test": "Argus mailbox-driven acceptance > customer counteroffer recovery through scheduled mailbox processing",
+          "reason": "Scheduled legacy pricing/counteroffer path is retired; native buyer counteroffer and limit scenarios use bound issued quote, new native approval, and no unsafe send.",
+          "successors": [
+            "tests/procurement-responses-native.test.ts",
+            "tests/retired-procurement-queue.test.ts"
+          ]
+        },
+        {
+          "test": "Argus mailbox-driven acceptance > feeds customer acceptance through mailbox and verifies POs",
+          "reason": "Old single-mailbox legacy acceptance-to-PO chain is retired; canonical authenticated split native path reaches order and PO approval and explicitly approved recording send.",
+          "successors": [
+            "tests/procurement-responses-native.test.ts",
+            "tests/historical-buyer-original.test.ts"
+          ]
+        }
+      ]
+    },
+    "tests/argus-split-mailbox-acceptance.test.ts": {
+      "sourceSha256": "87f818df2efec86ef31f736ee68875dab623c912afef605f4ec2797bddd7df2c",
+      "cases": [
+        {
+          "test": "Argus split mailbox acceptance > verifies extraction",
+          "reason": "Prior-owned legacy extraction is not re-executed; native split Gmail extraction and 19-row XLSX actual worker replacement are green.",
+          "successors": [
+            "tests/procurement-responses-native.test.ts",
+            "tests/native-incident-entrypoint.test.ts"
+          ]
+        },
+        {
+          "test": "Argus split mailbox acceptance > feeds supplier initial replies and processes negotiation",
+          "reason": "Legacy split sequential fixture expects old rounds; current canonical actual Gmail native RFQs, revised supplier evidence and Procurement role are tested.",
+          "successors": [
+            "tests/procurement-responses-native.test.ts",
+            "tests/retired-inbound-reply.test.ts"
+          ]
+        },
+        {
+          "test": "Argus split mailbox acceptance > customer counteroffer recovery through scheduled mailbox processing",
+          "reason": "Retired scheduled counteroffer is replaced by the native buyer event and counteroffer limit/revocation scenarios.",
+          "successors": [
+            "tests/procurement-responses-native.test.ts",
+            "tests/retired-procurement-queue.test.ts"
+          ]
+        },
+        {
+          "test": "Argus split mailbox acceptance > feeds customer acceptance through mailbox and verifies POs",
+          "reason": "Legacy customer acceptance and purchase materialization no longer valid; canonical native accepted buyer evidence reaches two approvals and PO send.",
+          "successors": [
+            "tests/procurement-responses-native.test.ts",
+            "tests/historical-buyer-original.test.ts"
+          ]
+        },
+        {
+          "test": "Argus split mailbox acceptance > proves split mailbox identity, recording transport, dedupe, disconnect, wrong-inbox quarantine, and independent cursor recovery",
+          "reason": "Legacy three-RFQ/three-PO split lifecycle count no longer applies. Component replacements now executed: actual canonical native Sales and Procurement role-specific sends, exact replay/ack; actual Graph native Sales wrong-inbox source-only/dedup; V3 split role send-permission (9/9), mailbox worker CAS (7/7), split sync (17/17); new actual two-connector Graph cursor test proves Procurement 503 preserves its cursor/NEEDS_ATTENTION while Sales advances, resumes exact cursor, disconnected token unused. No need to revive direct old engine to prove these boundaries.",
+          "successors": [
+            "tests/procurement-responses-native.test.ts",
+            "tests/graph-sales-native-worker.test.ts",
+            "tests/argus-split-mailbox-sync.test.ts",
+            "tests/argus-split-mailbox-send-permission.test.ts",
+            "tests/argus-mailbox-worker-cas.test.ts",
+            "tests/native-split-mailbox-cursor-isolation.test.ts"
+          ]
+        }
+      ]
+    },
+    "tests/e2e-workflow.test.ts": {
+      "sourceSha256": "01f307bd3a82f10240a1935209160d2ed5618a685c7986590ce7744ea1e2a1d4",
+      "cases": [
+        {
+          "test": "end-to-end procurement workflow > keeps a pre-cutover classified WhatsApp RFQ's commercial approval and released quotation working",
+          "reason": "Old pre-cutover WhatsApp→email commercial approval path is intentionally retired. Current actual signed WhatsApp source case recognized two rows and verified current phone; editable paired contact email and synthetic stale enquiry email were both rejected by canonical native recipient authority (CUSTOMER_RECIPIENT_NOT_VERIFIED), zero quotation, approval, order, outbound. Current signed WhatsApp intake/extraction/research remains supported, but full email commercial lifecycle from WhatsApp is unsupported without verified buyer-email binding; exact release-scope safe hold, not parity.",
+          "successors": [
+            "tests/procurement-responses-whatsapp.test.ts",
+            "tests/native-approval-retirement.test.ts"
+          ]
+        }
+      ]
+    },
+    "tests/ogs-procurement-packet.test.ts": {
+      "sourceSha256": "89f3d85cf7d03933446eeb82e96a2b13e7b4a16182b92d9d963308d9eb00c4e8",
+      "cases": [
+        {
+          "test": "OGS packet persistence and readiness > persists 19 active lines, retires old candidates and preserves corrections across concurrent retries",
+          "reason": "This older worker asserted automatic retirement of an existing unmatched row. Native admission preserves historical candidates and will not adopt or delete them; the authorized native packet replay verifies all 19 recovered rows, technical evidence, original row IDs and a genuine correction during two independent concurrent worker claims. Separate explicit owner-bound repair is required for preexisting legacy rows.",
+          "successors": [
+            "tests/ogs-native-deterministic-packet.test.ts",
+            "tests/native-incident-entrypoint.test.ts"
+          ]
+        },
+        {
+          "test": "retains the exact complex original OGS packet without commercial effects when native binding cannot verify it",
+          "reason": "Negative originally asserted incapable native parser on exact OGS packet. Current native deterministically proves 19 rows and retains unresolved quantity/UOM/specification with no live effects; obsolete expected inability should not remain a current positive requirement.",
+          "successors": [
+            "tests/ogs-native-deterministic-packet.test.ts",
+            "tests/native-incident-entrypoint.test.ts"
+          ]
+        }
+      ]
+    },
+    "tests/argus-grouped-negotiation.test.ts": {
+      "sourceSha256": "cd71252aa0360805161ec15d1c7efd1bae969a0ddf4ab9346c0b4f55b87f8156",
+      "cases": [
+        {
+          "test": "grouped negotiations with separate inboxes > negotiates one verified batch at a time from Procurement, bounds rounds, and settles only after revision",
+          "reason": "Old company-round negotiation execution is retired; canonical V2 grouped RFQ/Procurement reply/negotiation/revision and bounded counter scenarios replace this route. No claim of cross-enquiry consolidation.",
+          "successors": [
+            "tests/procurement-responses-native.test.ts",
+            "tests/retired-procurement-queue.test.ts"
+          ]
+        },
+        {
+          "test": "independent company comparison > prepares only the exact, independently priced line when another requested line is unresolved",
+          "reason": "Legacy direct company-comparison authority is retired. The current native signed mailbox and RFQ event verified AED94 x 4 = AED376 for one independently priced line. The conflicting numbered sibling stays source-bound null/UNKNOWN; no sibling offer, complete allocation total, awarded line, release, quotation, PO, approval, sales order or extra mail. Current stock staleness, pause, caps, source digest change, evidence scope revocation, possible-match and price tampering all suppress the internal comparison. Original internal-comparison promise retained without partial customer quotation authority.",
+          "successors": [
+            "tests/native-independent-line-comparison.test.ts",
+            "tests/order-quantity-notation.test.ts"
+          ]
+        },
+        {
+          "test": "native legacy quote owner-task boundary > skips only a receipt-backed exact nonprovisional mirror without mutating it",
+          "reason": "The inactive legacy mirror/owner continuation expectation is replaced by explicitly parking historic ownership and retaining original without mutating records.",
+          "successors": [
+            "tests/retired-procurement-queue.test.ts",
+            "tests/native-approval-retirement.test.ts",
+            "tests/retired-inbound-reply.test.ts"
+          ]
+        }
+      ]
+    },
+    "tests/master-exw-standard-freight-worker.test.ts": {
+      "sourceSha256": "7d6f9333791d77e4dd3b88d4e4b1793b2252d0cb1b515cde44f617f02aa5eac4",
+      "cases": [
+        {
+          "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'current scoped USD'",
+          "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+          "successors": [
+            "tests/native-ordinary-exw-evidence.test.ts",
+            "tests/procurement-responses-native.test.ts",
+            "tests/master-basket-cost.test.ts"
+          ]
+        },
+        {
+          "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'explicit AED'",
+          "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+          "successors": [
+            "tests/native-ordinary-exw-evidence.test.ts",
+            "tests/procurement-responses-native.test.ts",
+            "tests/master-basket-cost.test.ts"
+          ]
+        },
+        {
+          "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'missing USD'",
+          "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+          "successors": [
+            "tests/native-ordinary-exw-evidence.test.ts",
+            "tests/procurement-responses-native.test.ts",
+            "tests/master-basket-cost.test.ts"
+          ]
+        },
+        {
+          "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'MOQ and whole pack / FX shared freigh…'",
+          "reason": "This standing-worker test expects the discontinued automatic surplus-purchase trade (buying more than the buyer requested). Native supplier evidence and owner approvals currently bind the exact requested quantity; an incompatible MOQ/pack remains a nonbinding option, not a purchase. The optional surplus plan itself is not a supported native capability.",
+          "successors": [
+            "tests/native-offer-quantity.test.ts",
+            "tests/native-ordinary-exw-evidence.test.ts",
+            "tests/unattended-solver.test.ts",
+            "tests/master-basket-cost.test.ts"
+          ]
+        },
+        {
+          "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'no stated single shipment'",
+          "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+          "successors": [
+            "tests/native-ordinary-exw-evidence.test.ts",
+            "tests/procurement-responses-native.test.ts",
+            "tests/master-basket-cost.test.ts"
+          ]
+        },
+        {
+          "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'stale USD'",
+          "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+          "successors": [
+            "tests/native-ordinary-exw-evidence.test.ts",
+            "tests/procurement-responses-native.test.ts",
+            "tests/master-basket-cost.test.ts"
+          ]
+        },
+        {
+          "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'supplier contradicts combined shipmen…'",
+          "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+          "successors": [
+            "tests/native-ordinary-exw-evidence.test.ts",
+            "tests/procurement-responses-native.test.ts",
+            "tests/master-basket-cost.test.ts"
+          ]
+        },
+        {
+          "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'two receipts with no shared shipment'",
+          "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+          "successors": [
+            "tests/native-ordinary-exw-evidence.test.ts",
+            "tests/procurement-responses-native.test.ts",
+            "tests/master-basket-cost.test.ts"
+          ]
+        },
+        {
+          "test": "uses only current, explicitly scoped standard freight in the recorded EXW trade: 'unwritten currency'",
+          "reason": "The pre-cutover staging driver is retired. Native authenticated multi-line offers validate explicit supplier-payable fees and their exact reply scope; the current solver distinguishes separate replies, absent or stale FX, contradictory/unscoped terms, exact-currency alternatives, and revalidates before owner-held commitments.",
+          "successors": [
+            "tests/native-ordinary-exw-evidence.test.ts",
+            "tests/procurement-responses-native.test.ts",
+            "tests/master-basket-cost.test.ts"
+          ]
+        }
+      ]
+    },
+    "tests/ordered-raster-intake.test.ts": {
+      "sourceSha256": "bfd3f55f4e4e48fea31add60aabf600af7e527f9063a7068bedc9673f988daaa",
+      "cases": [
+        {
+          "test": "ordered raster via local email worker > preserves ordered source cells and holds invalid cases (standard OCR false)",
+          "reason": "Legacy normal-stock OCR flags, forced legacy rerun and old first-contact-without-native-permission checks are intentionally retired; no former reader or queue should execute. Actual native exact count+named PNG 26/60, declared mismatch, wrong source, opaque extra, invalid trailing payload, original digest and changed raw source fence; exact same source no duplicate jobs, and current authorized first-time sender policy separately verified. Current local OCR proof independent of legacy provider flag.",
+          "successors": [
+            "tests/case-raster-rows.test.ts",
+            "tests/native-printed-pipe-layout.test.ts",
+            "tests/native-single-card-frozen-parity.test.ts",
+            "tests/native-declared-raster-count.test.ts",
+            "tests/native-visual-source-robustness.test.ts",
+            "tests/first-contact-native-wa-raster.test.ts"
+          ]
+        },
+        {
+          "test": "ordered raster via local email worker > preserves ordered source cells and holds invalid cases (standard OCR true)",
+          "reason": "Legacy normal-stock OCR flags, forced legacy rerun and old first-contact-without-native-permission checks are intentionally retired; no former reader or queue should execute. Actual native exact count+named PNG 26/60, declared mismatch, wrong source, opaque extra, invalid trailing payload, original digest and changed raw source fence; exact same source no duplicate jobs, and current authorized first-time sender policy separately verified. Current local OCR proof independent of legacy provider flag.",
+          "successors": [
+            "tests/case-raster-rows.test.ts",
+            "tests/native-printed-pipe-layout.test.ts",
+            "tests/native-single-card-frozen-parity.test.ts",
+            "tests/native-declared-raster-count.test.ts",
+            "tests/native-visual-source-robustness.test.ts",
+            "tests/first-contact-native-wa-raster.test.ts"
+          ]
+        }
+      ]
+    },
+    "tests/argus-adversarial.test.ts": {
+      "sourceSha256": "2967f891b5e19f4f8ba7a1b002f61ac297009fc24a817116188009c06159defc",
+      "cases": [
+        {
+          "test": "Argus standing permissions, outbox safety and revocation > creates a new policy with every consequential live permission disabled",
+          "reason": "Former default eligibility flags were false. Current explicit active-tenant sourcing, follow-up and negotiation eligibility defaults are true, but no live recipient authority exists before active owner mailbox and standing grant. Current regression checks actual absent policy/mailbox, null native durable/preliminary/reminder grants, zero outbox/commercial effects and both commercial approval gates.",
+          "successors": [
+            "tests/argus-adversarial.test.ts",
+            "tests/durable-outreach-grant.test.ts",
+            "tests/native-public-contact-shortlist-recording.test.ts"
+          ]
+        },
+        {
+          "test": "Argus adversarial resale and policy limits > issues the customer quotation but creates no order or PO when purchasing authority is disabled",
+          "reason": "The old LEGACY_STANDING purchasing flag authorized unattended purchases. Current production never admits that mode or sends a supplier order without the separate exact owner approval; an owner-authorized draft is not an unattended purchase.",
+          "successors": [
+            "tests/native-approval-retirement.test.ts",
+            "tests/procurement-responses-native.test.ts"
+          ]
+        },
+        {
+          "test": "Argus adversarial resale and policy limits > refuses to release or purchase a plan above the whole-order exposure cap",
+          "reason": "Old standing-release driver is retired. Current worker rebinds whole order exposure, including a separately evidenced freight charge, before accepting an owner-approved supplier commitment; the changed-cap native canonical case blocks before sending.",
+          "successors": [
+            "tests/procurement-responses-native.test.ts",
+            "tests/native-ordinary-exw-evidence.test.ts"
+          ]
+        },
+        {
+          "test": "Argus adversarial resale and policy limits > blocks a changed acceptance price without creating a sales order or POs",
+          "reason": "A changed buyer acceptance price cannot silently form a purchase. The signed native commercial fixture exercises changed price, different revision and conditional wording after the actual issued quote; no substitute purchase is created.",
+          "successors": [
+            "tests/procurement-responses-native.test.ts"
+          ]
+        },
+        {
+          "test": "Argus adversarial resale and policy limits > keeps sourcing-only mode free of customer quotations and purchase orders",
+          "reason": "Replaced legacy sourcing-only CLI fixture by actual recorded native preliminary-options and public-research scope, which assert zero customer quotation, sales order and supplier PO, including successful nonbinding supplier contact.",
+          "successors": [
+            "tests/native-preliminary-options-recording.test.ts",
+            "tests/native-public-research-recording.test.ts",
+            "tests/historical-executor-absence.test.ts"
+          ]
+        }
+      ]
+    },
+    "tests/master-compact-source-options.test.ts": {
+      "sourceSha256": "b228c296cfbae98bdc8139a68f725defb76c2b239ece2a45f609ec11b14c4835",
+      "cases": [
+        {
+          "test": "does not turn negative or unidentifiable wording into a request while separately handling an unseen, identifiable size",
+          "reason": "Actual authorized V2 worker preserves all three literal request lines but groups only unseen valid SS BOLT 18X65; explicit negated identity and unidentifiable drawing remain unmatched with no price/recipient/egress. Confirmed-short RFQ and local wording gates also reject explicit whole-row negation; affirmative qualifiers not zinc plated/no substitutes remain allowed. Retired direct legacy entry no longer required.",
+          "successors": [
+            "tests/native-compact-source-options.test.ts"
+          ]
+        },
+        {
+          "test": "re-proves all seven compact buyer rows as nonbinding sourcing briefs in the actual intake service without authorizing exact stock, commercial selection, or delivery",
+          "reason": "Retired direct legacy sourceBackedOptions/queue authority. Actual authorized V2 worker retains all seven exact descriptions and ordered NOS, observes UNKNOWN not zero stock, makes one nonbinding local capability group covering all seven without recipient/price or egress; the native source service validates body hash/current scope.",
+          "successors": [
+            "tests/native-compact-source-options.test.ts"
+          ]
+        }
+      ]
+    },
+    "tests/golden-rfq-msg-ingest.test.ts": {
+      "sourceSha256": "39904b1a7b92820912aba905da7684a460c650cd9695663bb401df64fcd6f890",
+      "cases": [
+        {
+          "test": "golden MOL Pakistan RFQ through the database ingestion path > retains the historical legacy .msg parser and full industrial identity assertions",
+          "reason": "Executable old parser removed; same source's exact two part numbers, manufacturer, compatible equipment, quantities and units are asserted by the remaining authorized native worker test in this file.",
+          "successors": [
+            "tests/golden-rfq-msg-ingest.test.ts",
+            "tests/native-msg-source-binding.test.ts"
+          ]
+        }
+      ]
+    },
+    "tests/supplier-ai-extraction.test.ts": {
+      "sourceSha256": "4f4b81731b928a396f3ec753c40332697561a447138fdc98b78cdd20a13d44fd",
+      "cases": [
+        {
+          "test": "AI-assisted supplier reply ingestion > lets the owner correct and confirm values without verifying the offer",
+          "reason": "Legacy owner-correct/confirm unverified offer action no longer authorizes procurement. Retained manual evidence remains note/source-only with authentic author, no materialized commitment.",
+          "successors": [
+            "tests/retired-manual-evidence-shadow.test.ts",
+            "tests/retired-procurement-review-note.test.ts",
+            "tests/retired-supplier-quote-entry.test.ts"
+          ]
+        },
+        {
+          "test": "supplier AI extraction schema and merge > passes supplier attachment page images to the configured vision model",
+          "reason": "Retired direct mocked provider vision extraction of supplier images did not establish independently verified commercial authority. Native scanned supplier PDF/JPEG/PNG images remain retained but unsupported for verified pricing; the current matched PNG regression establishes bounded nonbinding clarification, exact original bytes and no commercial effect, not OCR equivalence.",
+          "successors": [
+            "tests/supplier-ai-extraction.test.ts",
+            "tests/native-supplier-clarification.test.ts",
+            "tests/native-supplier-source-inspection.test.ts",
+            "tests/native-detached-original-retention.test.ts"
+          ]
+        },
+        {
+          "test": "supplier AI extraction schema and merge > falls back to text-only supplier extraction when a provider rejects vision input",
+          "reason": "Retired direct fallback provider calls are intentionally unavailable. Current test asserts no provider call and no fabricated result; unsupported scanned supplier evidence is retained for source-bound clarification and cannot become a firm quote without verified information.",
+          "successors": [
+            "tests/supplier-ai-extraction.test.ts",
+            "tests/native-supplier-clarification.test.ts",
+            "tests/native-supplier-source-inspection.test.ts"
+          ]
+        }
+      ]
+    },
+    "tests/sourcing-repeat-product.test.ts": {
+      "sourceSha256": "1911c61083b0147acbf1943681e51481dd6552034278e4629d3c18cd5eefd550",
+      "cases": [
+        {
+          "test": "tenant-scoped supplier research reuse > shares paid search, page reading, and Gemini extraction across concurrent enquiries and a later order",
+          "reason": "Former DeepResearchRun and shared Gemini extraction across separate enquiries are retired. User requires case-local native model lifecycle and no cross-enquiry commercial batching. Current native hosted tests prove independent metered charges and retained same-case cache, and this file retains all shared deterministic provider/page cache, depth, geography, lease and tenant-scope assertions.",
+          "successors": [
+            "tests/native-hosted-research-cache-scope.test.ts"
+          ]
+        }
+      ]
+    },
+    "tests/sourcing-discovery.test.ts": {
+      "sourceSha256": "8fa926e35f2c3d1fcda3e96848c00e72094f8000f702e4c6ba0a36d801526d6c",
+      "cases": [
+        {
+          "test": "risk-based sourcing for photographed fasteners > runs a threaded rod whose material still needs confirmation instead of leaving it queued",
+          "reason": "Retired direct runSourcingForItem effect replaced by actual native source-bound option tools. Parent priority recording gate native-compact-source-options 4/4 passed including exact rod 1600 NOS: unknown material/class remains explicit, native preliminary catalogue research succeeds, no invented source terms or supplier offer/approval.",
+          "successors": [
+            "tests/native-compact-source-options.test.ts"
+          ]
+        },
+        {
+          "test": "sourcing run reporting > counts suppliers with evidence and records exact matches truthfully",
+          "reason": "Old direct run creates SupplierOffer/SearchSession summary; current native item evidence remains RFQ-only until an authentic supplier response and has a real per-line discovery report. Current native internal catalogue evidence test uses exact old product and quantity, one same-company verified supplier, foreign exclusion and no fabricated offer, verified parent isolated recording gate 1/1 (6.299s). Existing pure matching and tenant tests remain in this file.",
+          "successors": [
+            "tests/native-internal-catalogue-evidence.test.ts"
+          ]
+        }
+      ]
+    },
+    "tests/deep-research-workflow.test.ts": {
+      "sourceSha256": "5aa664678e81f8a35a3b9a2ff83afda73e586b76fcb7c272f43fd548baf10809",
+      "cases": [
+        {
+          "test": "deep research workflow persistence > persists the run, executed queries, internal evidence and an exact candidate",
+          "reason": "Former ResearchRun query/source/evidence/candidate rows, activeKey and adapter coverage report are removed as an execution engine. Actual native internal per-line SourcingCandidateEvidence/discovery receipt/shortlist and tool history replace product evidence reporting; current internal catalogue recording test passed 1/1 exact evidence and no manufactured offer in parent isolated priority gate (6.299s).",
+          "successors": [
+            "tests/native-internal-catalogue-evidence.test.ts",
+            "tests/native-widened-public-search.test.ts"
+          ]
+        },
+        {
+          "test": "deep research workflow persistence > does not start a second active run for the same product",
+          "reason": "Old activeKey ResearchRun duplicate protection is replaced by exact native case claim, source-version receipt and bounded hosted idempotency; current cache/transport tests verify one authorized effect, not a legacy run row.",
+          "successors": [
+            "tests/native-hosted-research-cache-scope.test.ts",
+            "tests/native-rfq-transport-durability.test.ts"
+          ]
+        },
+        {
+          "test": "deep research workflow persistence > keeps research runs tenant-scoped in reads and writes",
+          "reason": "Historical ResearchRun no longer materializes. Current native case/source evidence remains tenant-scoped; actual independent case hosted cache and new separate-company candidate proof are the current contracts. Current native-research-tenant-stock-scope passed 1/1 (8.863s), exact tenant absence and two unique domain-qualified suppliers.",
+          "successors": [
+            "tests/native-hosted-research-cache-scope.test.ts",
+            "tests/native-research-tenant-stock-scope.test.ts"
+          ]
+        },
+        {
+          "test": "deep research workflow persistence > returns SKIPPED for a service line or an item covered by stock",
+          "reason": "Old synthetic service/covered item skipped a direct ResearchRun. Native actual covered stock cannot request paid public research; generic industrial service is excluded from public-family search. Current mixed-seven proof and new explicit rejected line-scope case verify this without claiming or inventing commercial data. Current native-research-tenant-stock-scope passed 1/1 exact covered and service scope denial without provider calls for those lines.",
+          "successors": [
+            "tests/native-mixed-seven-research-recording.test.ts",
+            "tests/native-research-tenant-stock-scope.test.ts"
+          ]
+        }
+      ]
+    },
+    "tests/e2e-supplier-documents.test.ts": {
+      "sourceSha256": "89c937d21ae3a098f1ec3e5e3d85a9f7f49f391b3d1fc4c46f67fd1a87243f5b",
+      "cases": [
+        {
+          "test": "supplier quotation request and response > requires an approval before a supplier RFQ can be transmitted",
+          "reason": "Former per-RFQ owner approval route deliberately retired; normal company-scoped verified outreach and exact immutable native case RFQ are the current workflow, both final commercial approvals preserved.",
+          "successors": [
+            "tests/native-supplier-document-acceptance-parity.test.ts",
+            "tests/retired-supplier-quote-entry.test.ts"
+          ]
+        },
+        {
+          "test": "supplier quotation request and response > does not infer taxes, extra fees or technical equivalence from a supplier selecting delivery included",
+          "reason": "Former supplier form effect semantics retained as historical. Current native authenticated supplier-document parser negatives preserve real commercial safety, no inferred tax/fees/equivalence/single unscoped price.",
+          "successors": [
+            "tests/native-supplier-document-acceptance-parity.test.ts",
+            "tests/retired-supplier-quote-entry.test.ts"
+          ]
+        },
+        {
+          "test": "supplier quotation request and response > never applies a single unscoped form price to a multiple-item RFQ",
+          "reason": "Former supplier form effect semantics retained as historical. Current native authenticated supplier-document parser negatives preserve real commercial safety, no inferred tax/fees/equivalence/single unscoped price.",
+          "successors": [
+            "tests/native-supplier-document-acceptance-parity.test.ts",
+            "tests/retired-supplier-quote-entry.test.ts"
+          ]
+        },
+        {
+          "test": "supplier quotation request and response > records a supplier response as unverified evidence and recomputes landed cost",
+          "reason": "Former hosted supplier form commits unverified evidence through retired executor; native exact supplier document path independently verifies identity, source terms, landed costs and final approvals; do not claim full current PDF run until verified.",
+          "successors": [
+            "tests/native-supplier-document-acceptance-parity.test.ts",
+            "tests/retired-supplier-quote-entry.test.ts"
+          ]
+        },
+        {
+          "test": "supplier quotation request and response > refuses a response on an expired link",
+          "reason": "Old supplier hosted form token route is retired; current ordinary authenticated message source requires independent identity, thread, terms and validity. Native wrong/expired evidence test must pass.",
+          "successors": [
+            "tests/native-supplier-document-acceptance-parity.test.ts",
+            "tests/retired-supplier-quote-entry.test.ts"
+          ]
+        }
+      ]
+    }
+  },
+  "helpers": {
+    "tests/acceptance/argus-flow.ts": {
+      "sourceSha256": "ac20bb4b1f8c65db12c6ef8127b3f6f57a33ce3c690f8c10b731a57b77c1b51e",
+      "reason": "Old unattended acceptance CLI; active tests use the standalone isolated-environment guard.",
+      "successor": "tests/acceptance/isolated-environment.ts"
+    },
+    "tests/acceptance/native-offer-scope.ts": {
+      "sourceSha256": "8f68aa2d6cac66c19bb9ad1b86080115039e3627211518fccc313e963146ea8c",
+      "reason": "Direct old unattended commercial execution CLI preserved in historical revision only",
+      "successor": "tests/procurement-responses-native.test.ts"
+    },
+    "tests/acceptance/owner-cycle-local.ts": {
+      "sourceSha256": "c75e1c2c47981f5b124569d03a073b9c5c55485714f0e250862ccc803c7af61a",
+      "reason": "Direct old unattended commercial execution CLI preserved in historical revision only",
+      "successor": "tests/procurement-responses-native.test.ts"
+    },
+    "scripts/run-acceptance.mjs": {
+      "sourceSha256": "e1ba377d882e34266f56fe33589103894a891fd4014133cdf29d6b86cdedf3eb",
+      "reason": "Former acceptance command ran deleted unattended engine fixtures, old company rounds and dependent visual browser data. Current acceptance uses the real isolated network-fenced native recording workflow and explicit current browser onboarding/evidence views; optional recording-only flag clearly reports browser not run.",
+      "successor": "tests/procurement-responses-native.test.ts"
+    },
+    "tests/e2e/seed-fixture.ts": {
+      "sourceSha256": "7717bf70c563d3a066a3ec861bf7cb5e3ad94eae336935f51740adedaa0e2cb8",
+      "reason": "Former direct legacy sourcing approval/effect browser clone fixtures intentionally retire; current browser uses static isolated seed and independent historical records with no old execution.",
+      "successor": "tests/e2e/release.spec.ts"
+    },
+    "package.json": {
+      "sourceSha256": "1a2f076692529423cd839c10230bf0672fb425b7d17afcf619e971aea4196a8c",
+      "reason": "Historical CLI/package command selection remains at pinned revision; current test:e2e invokes safe browser-only current acceptance, removed legacy fixture command no longer entrypoint.",
+      "successor": "scripts/run-acceptance.mjs"
+    }
+  },
+  "portedCases": {
+    "tests/supplier-reply-governor.test.ts": {
+      "reason": "The direct historical supplier verification executor is retired and cannot grant commercial authority even with a configured legacy Governor. All nine former evidence scenarios remain active deny/no-call tests, and current ordinary supplier term evidence separately tests exact price, currency and calendar lead time and fails closed for ambiguous, missing or quoted-only data. Actual native scoped supplier documentation, bounded clarification, Governor evidence/authorization and ordinary hard-wrap proof are separately exercised, not claimed as identical legacy middleware.",
+      "sourceSha256": "0446f15f2481c970a65e92ceca16ddeaf07e9da313a6d495104b64be00d8503d",
+      "historicalDeclarations": [
+        "supplier reply Governor > verifies an independent read grounded in verbatim supplier evidence",
+        "supplier reply Governor > holds an extraction conflict rather than correcting or promoting the value",
+        "supplier reply Governor > rejects fabricated evidence or a number absent from its cited text",
+        "supplier reply Governor > holds a quoted lead time without a matching explicit duration",
+        "supplier reply Governor > does not use a price merely repeated in quoted history",
+        "supplier reply Governor > uses the actual reply attachment as evidence",
+        "supplier reply Governor > holds if a configured reviewer cannot run",
+        "supplier reply Governor > holds if the document is incomplete or the currency is unknown",
+        "supplier reply Governor > keeps the pre-rollout path unchanged when switched off"
+      ],
+      "currentDeclarations": [
+        "retired supplier reply Governor executor > does not grant commercial authority even to a grounded successful historical reviewer result",
+        "retired supplier reply Governor executor > holds an extraction conflict rather than correcting or promoting the value",
+        "retired supplier reply Governor executor > rejects fabricated evidence or a number absent from its cited text",
+        "retired supplier reply Governor executor > holds a quoted lead time without a matching explicit duration",
+        "retired supplier reply Governor executor > does not grant retired review authority to prices in quoted history",
+        "retired supplier reply Governor executor > requires current native supplier document proof even when historical attachment text is provided",
+        "retired supplier reply Governor executor > holds if a configured reviewer cannot run",
+        "retired supplier reply Governor executor > holds if the document is incomplete or the currency is unknown",
+        "retired supplier reply Governor executor > denies the retired executor even when its old Governor flag is switched off",
+        "current ordinary supplier term evidence > reads exact current structured price, currency and calendar lead time but not ambiguous durations",
+        "current ordinary supplier term evidence > rejects missing price, unknown or missing currencies, and quoted-only source rather than promoting guessed terms"
+      ],
+      "successors": [
+        "tests/ordinary-supplier-progress.test.ts",
+        "tests/native-supplier-document-acceptance-parity.test.ts",
+        "tests/native-supplier-clarification.test.ts",
+        "tests/procurement-case-governor.test.ts",
+        "tests/ordinary-gmail-hardwrap.test.ts"
+      ]
+    },
+    "tests/classification-attachment.test.ts": {
+      "reason": "The historical observer no longer invokes either retired classification model. Current ambiguous message remains UNCLEAR and unapproved, and the actual authorized native triage rejects the identical invented statement before any disposition or commercial mutation; original Message, Enquiry, triage receipt and absence of product/RFQ/approval effects are asserted explicitly.",
+      "sourceSha256": "88300d196f0a41ef90d1469f599ae853fb8ca05eca309f69118ea9f337c74f01",
+      "historicalDeclarations": [
+        "attachment-backed classification > holds disputed routing when the second model cites a phrase that is not in the source"
+      ],
+      "currentDeclarations": [
+        "attachment-backed classification > keeps ambiguous historical observation unclear without invoking either retired model"
+      ],
+      "successors": [
+        "tests/case-triage.test.ts",
+        "tests/native-header-content-triage.test.ts"
+      ]
+    },
+    "tests/supplier-correspondence-timeline.test.ts": {
+      "reason": "The legacy pending-review list is deliberately not a procurement path. All tenant-owned recent matched, unlinked and historical held replies remain visible regardless of old/missing workflow policy, and explicit historical details retain original observations without review actions. Current owner authorization, same-tenant list/detail/attachment scope and foreign nested supplier/quote/file suppression are verified.",
+      "sourceSha256": "e4d2050cef5512c7c082f621862bd626d3918c64e488d436ee753be0859edefb",
+      "historicalDeclarations": [
+        "supplier correspondence landing page > retains legacy notification and review UI defaults"
+      ],
+      "currentDeclarations": [
+        "supplier correspondence landing page > keeps all correspondence visible independently of missing or historical company policy %j",
+        "supplier correspondence landing page > keeps explicitly requested historical details read-only and excludes a foreign nested supplier, quote or attachment",
+        "supplier correspondence landing page > does not access correspondence for an unauthorized owner"
+      ],
+      "successors": [
+        "tests/supplier-correspondence-timeline.test.ts",
+        "tests/native-detached-original-retention.test.ts",
+        "tests/native-supplier-source-inspection.test.ts"
+      ]
+    },
+    "tests/argus-commercial-proposal-fence.test.ts": {
+      "reason": "The remaining current assertion exercises the actual source-bound commercialProposalBlock gate directly. A currently provisional fastener without retained RFQ snapshot still returns the non-binding prohibition; unrelated provisional and independently complete fastener controls remain eligible for the other approval gates. Old generic mocked dispatch cannot release documents after native-only retirement; actual native approval/outbound stale-source checks remain independent recording tests.",
+      "sourceSha256": "a21b426b212ec674ff0d7025bacd3e48ba28dcec2d477a8bc142db6f614649e7",
+      "historicalDeclarations": [
+        "a previously materialized owner-approved draft rechecks its recorded native supplier source > rechecks a currently still-provisional fastener even when an older native RFQ lacks a snapshot"
+      ],
+      "currentDeclarations": [
+        "a previously materialized owner-approved draft rechecks its recorded native supplier source > rechecks a currently still-provisional fastener even when an older native RFQ lacks a snapshot"
+      ],
+      "successors": [
+        "tests/native-approval-retirement.test.ts",
+        "tests/procurement-responses-native.test.ts",
+        "tests/native-sales-quote-claim-binding.test.ts"
+      ]
+    },
+    "tests/buyer-clarification-draft.test.ts": {
+      "reason": "Preserved the four held rows/independently ready sibling pure eligibility assertions; unowned historical case freeze must now be denied instead of executing retired supplier dispatch. Actual native mixed-qualified RFQ verifies the independently eligible sibling can still progress through an authorized grouped RFQ without blocked products.",
+      "sourceSha256": "f1083bef123afa451ad7adf267a066fcd1a4a469ab88b46f1e03c447d22de821",
+      "historicalDeclarations": [
+        "skips supplier discovery for four held rows and freezes an RFQ for only the independently ready sibling"
+      ],
+      "currentDeclarations": [
+        "skips supplier discovery for four held rows and denies an unowned historical RFQ freeze even for the independently ready sibling"
+      ],
+      "successors": [
+        "tests/native-email-mixed-qualified-rfq.test.ts"
+      ]
+    },
+    "tests/whatsapp-price-replies.test.ts": {
+      "reason": "Owner-reviewed exact WhatsApp pricing send and duplicate suppression remain in the same current case. Only the post-send unprovisioned legacy formal quotation notification step was retired; the original incoming source remains retained with agent_policy_held and no duplicate notifications, quotation or send. Verified WhatsApp commercial delivery remains subject to separate identity proof.",
+      "sourceSha256": "3951129b6a874ed54b1a294b7730b91dfa1644ba3acf00701b596b7deb2e3255",
+      "historicalDeclarations": [
+        "approved WhatsApp pricing > prepares the requested message exactly and sends it once only after review"
+      ],
+      "currentDeclarations": [
+        "approved WhatsApp pricing > prepares the requested message exactly and sends it once only after review"
+      ],
+      "successors": [
+        "tests/whatsapp-price-replies.test.ts",
+        "tests/procurement-responses-whatsapp.test.ts"
+      ]
+    },
+    "tests/body-schedule-intake.test.ts": {
+      "sourceSha256": "8ac4dc44137966dfa444da8166489ed7b81fed4ab3ebca583ccbe48079bb3a88",
+      "reason": "Retain exact source table and park historical case; fresh native worker verifies valid/wrapped/HTML/conflicting rows. Unsupported explicit UOM, reversed aliases and prose count require separate current verification.",
+      "successors": [
+        "tests/native-body-schedule-parity.test.ts",
+        "tests/body-schedule-proof.test.ts"
+      ],
+      "historicalDeclarations": [
+        "historical classified body schedule retains downstream proof and safeguards > explains source-bound conflicts on the worker's persisted rows and sends nothing",
+        "historical classified body schedule retains downstream proof and safeguards > recovers the explicit units and order counts of a wrapped numbered schedule",
+        "historical classified body schedule retains downstream proof and safeguards > reads both records, including duplicate product names, without AI or owner edits",
+        "historical classified body schedule retains downstream proof and safeguards > does not queue supplier work for a truncated table even if another row was clear",
+        "historical classified body schedule retains downstream proof and safeguards > keeps missing provider sources held on forced reread and never queues sourcing",
+        "historical classified body schedule retains downstream proof and safeguards > traces an explicitly identified manufacturer's spare without requiring a category decision",
+        "historical classified body schedule retains downstream proof and safeguards > checks native HTML data against the complete retained body before advancing it",
+        "historical classified body schedule retains downstream proof and safeguards > holds an ambiguous mapped text quantity without guessing it (HTML=%s)",
+        "historical classified body schedule retains downstream proof and safeguards > holds only the superseded machine body read when a table quantity is ambiguous",
+        "historical classified body schedule retains downstream proof and safeguards > retains a written unfamiliar unit without converting it or releasing supplier work",
+        "historical classified body schedule retains downstream proof and safeguards > binds a reversed exact hex-bolt name to its own verified standard cell, never a neighboring or conflicting one"
+      ],
+      "currentDeclarations": [
+        "historical schedule parks; current source proof remains exact > explains source-bound conflicts on the worker's persisted rows and sends nothing",
+        "historical schedule parks; current source proof remains exact > recovers the explicit units and order counts of a wrapped numbered schedule",
+        "historical schedule parks; current source proof remains exact > reads both records, including duplicate product names, without AI or owner edits",
+        "historical schedule parks; current source proof remains exact > does not queue supplier work for a truncated table even if another row was clear",
+        "historical schedule parks; current source proof remains exact > keeps missing provider sources held on forced reread and never queues sourcing",
+        "historical schedule parks; current source proof remains exact > traces an explicitly identified manufacturer's spare without requiring a category decision",
+        "historical schedule parks; current source proof remains exact > checks native HTML data against the complete retained body before advancing it",
+        "historical schedule parks; current source proof remains exact > holds an ambiguous mapped text quantity without guessing it (HTML=%s)",
+        "historical schedule parks; current source proof remains exact > holds only the superseded machine body read when a table quantity is ambiguous",
+        "historical schedule parks; current source proof remains exact > retains a written unfamiliar unit without converting it or releasing supplier work",
+        "historical schedule parks; current source proof remains exact > binds a reversed exact hex-bolt name to its own verified standard cell, never a neighboring or conflicting one"
+      ]
+    },
+    "tests/body-schedule-supersession.test.ts": {
+      "sourceSha256": "60ebebd6485d6f702ebf8f010b955e904bf542beea971695a94dd8556c5bdcba",
+      "reason": "No automatic mutation of pre-cutover lines. Preserve immutable originals/earlier owner-edited rows and duplicate prevention.",
+      "successors": [
+        "tests/native-body-schedule-parity.test.ts",
+        "tests/historical-executor-absence.test.ts"
+      ],
+      "historicalDeclarations": [
+        "pre-cutover classified enquiry: complete wrapped original replaces only untouched provisional AI lines > atomically archives duplicate-prone fallback lines, preserves their history and yields stable proof IDs on retry",
+        "pre-cutover classified enquiry: complete wrapped original replaces only untouched provisional AI lines > preserves every existing row and does not publish a duplicate set when any history blocks replacement: %j",
+        "pre-cutover classified enquiry: complete wrapped original replaces only untouched provisional AI lines > serializes competing rereads without publishing duplicate source rows"
+      ],
+      "currentDeclarations": [
+        "historical classified wrapped source keeps all earlier lines immutable > retains the source proof without archiving or publishing historical rows",
+        "historical classified wrapped source keeps all earlier lines immutable > preserves prior rows and parks historical work for %j",
+        "historical classified wrapped source keeps all earlier lines immutable > serializes racing jobs without creating duplicate source rows"
+      ]
+    },
+    "tests/email-count-recovery.test.ts": {
+      "sourceSha256": "303ccfbe83359abed1ce5c25cde7563790b0b564a4143720c24c8781e11ba7a9",
+      "reason": "Old owner-edited row protected; pure source-bound count proof preserved, native prose count interpretation does not silently infer PCS and needs explicit current proof.",
+      "successors": [
+        "tests/email-count-evidence.test.ts",
+        "tests/native-body-schedule-parity.test.ts"
+      ],
+      "historicalDeclarations": [
+        "recovering a unit-blocked original email > repairs the same line, records evidence and queues exactly one new job on repeated reads",
+        "recovering a unit-blocked original email > never rewrites an owner-edited line or creates a second copy"
+      ],
+      "currentDeclarations": [
+        "historical unit-blocked email retains proof without old automated writes > parks a unit-blocked %s row rather than changing it or queuing a second sourcing job"
+      ]
+    },
+    "tests/customer-mail-authored-scope.test.ts": {
+      "sourceSha256": "b7a0441099600c2c1da9aedfa02b3e2f1d73b1cc92c2641ebd080499598a0867",
+      "reason": "Retain historical authored/quoted/attached source without re-extraction, current native scope/HTML cases retained.",
+      "successors": [
+        "tests/forward-native-office-binding.test.ts",
+        "tests/native-body-schedule-parity.test.ts"
+      ],
+      "historicalDeclarations": [
+        "current customer demand is separate from archived thread history > reads current authored body while preserving the archived quote and its metadata",
+        "current customer demand is separate from archived thread history > reads an explicitly requested new attachment on a forward without copying previous dates or rows",
+        "current customer demand is separate from archived thread history > ignores a marked historical HTML table while reading the known new text",
+        "current customer demand is separate from archived thread history > blocks a fresh unprovisioned message without legacy extraction",
+        "current customer demand is separate from archived thread history > holds a fresh authorized message before any AI reading when plain and formatted authored scopes disagree",
+        "current customer demand is separate from archived thread history > gives the elected native agent only current authored text, not earlier products or dates",
+        "current customer demand is separate from archived thread history > does not convert a historical schedule into new business demand when current sender only acknowledges it",
+        "current customer demand is separate from archived thread history > does not feed a quoted thread to the legacy pricing and stock shortcut"
+      ],
+      "currentDeclarations": [
+        "current customer demand is separate from archived thread history > preserves a historical authored body and quoted metadata without re-extracting it",
+        "current customer demand is separate from archived thread history > preserves an explicitly requested new attachment and does not write historical dates or rows",
+        "current customer demand is separate from archived thread history > preserves marked historical HTML without creating rows",
+        "current customer demand is separate from archived thread history > blocks a fresh unprovisioned message without legacy extraction",
+        "current customer demand is separate from archived thread history > holds a fresh authorized message before any AI reading when plain and formatted authored scopes disagree",
+        "current customer demand is separate from archived thread history > gives the elected native agent only current authored text, not earlier products or dates",
+        "current customer demand is separate from archived thread history > does not convert a historical schedule into new business demand when current sender only acknowledges it",
+        "current customer demand is separate from archived thread history > does not feed a quoted thread to the legacy pricing and stock shortcut"
+      ]
+    },
+    "tests/image-rehydration-fallback.test.ts": {
+      "sourceSha256": "e58c4cab4eca54358b51cfba973e969cc1835d083642721ec08f8ebee497bd06",
+      "reason": "Retain saved analysis but fail closed before creating products when original bytes unavailable; current source tool independently verifies original.",
+      "successors": [
+        "tests/native-visual-source-robustness.test.ts",
+        "tests/case-original-evidence.test.ts"
+      ],
+      "historicalDeclarations": [
+        "image rehydration fallback > preserves text and tables when image rehydration fails but a saved analysis exists",
+        "image rehydration fallback > still fails gracefully when no saved analysis exists",
+        "image rehydration fallback > extracts product lines from recovered text when image rehydration fails",
+        "image rehydration fallback > blocks automatic sourcing when text was recovered from saved analysis",
+        "image rehydration fallback > does not overwrite usable extracted content with empty values on rehydration failure"
+      ],
+      "currentDeclarations": [
+        "image rehydration fallback > preserves text and tables when image rehydration fails but a saved analysis exists",
+        "image rehydration fallback > still fails gracefully when no saved analysis exists",
+        "image rehydration fallback > retains recovered text but never creates new historical products when image rehydration fails",
+        "image rehydration fallback > blocks automatic sourcing when text was recovered from saved analysis",
+        "image rehydration fallback > does not overwrite usable extracted content with empty values on rehydration failure"
+      ]
+    },
+    "tests/document-intelligence.test.ts": {
+      "sourceSha256": "04864e971fe03e00013aa774489f80fc0538bfd5cf145866ce628878c8d571ee",
+      "reason": "Keep both actual source analysis records without historical product publication; fresh native document/packet acceptance independent.",
+      "successors": [
+        "tests/first-contact-office-v2-parity.test.ts",
+        "tests/packet-role-native-worker.test.ts"
+      ],
+      "historicalDeclarations": [
+        "document intelligence: format detection and parsers > detects real content rather than trusting a misleading extension",
+        "document intelligence: format detection and parsers > reads PPTX slide text and table rows",
+        "document intelligence: format detection and parsers > reads HTML body text and preserves a table",
+        "document intelligence: format detection and parsers > reads RTF text without executing control content",
+        "document intelligence: format detection and parsers > reads an EML body and a supported attachment",
+        "document intelligence: format detection and parsers > identifies TIFF content and keeps it for visual review when OCR is off",
+        "document intelligence: format detection and parsers > reports a password-protected PDF without guessing content",
+        "document intelligence: format detection and parsers > reads a PDF nested inside a ZIP instead of skipping it",
+        "document intelligence: format detection and parsers > flags garbled text as a quality caveat rather than a success",
+        "document packages > records a package, detects duplicate bytes, and accepts unsupported originals",
+        "document packages > processes a customer PDF and CSV together without losing either source"
+      ],
+      "currentDeclarations": [
+        "document intelligence: format detection and parsers > detects real content rather than trusting a misleading extension",
+        "document intelligence: format detection and parsers > reads PPTX slide text and table rows",
+        "document intelligence: format detection and parsers > reads HTML body text and preserves a table",
+        "document intelligence: format detection and parsers > reads RTF text without executing control content",
+        "document intelligence: format detection and parsers > reads an EML body and a supported attachment",
+        "document intelligence: format detection and parsers > identifies TIFF content and keeps it for visual review when OCR is off",
+        "document intelligence: format detection and parsers > reports a password-protected PDF without guessing content",
+        "document intelligence: format detection and parsers > reads a PDF nested inside a ZIP instead of skipping it",
+        "document intelligence: format detection and parsers > flags garbled text as a quality caveat rather than a success",
+        "document packages > records a package, detects duplicate bytes, and accepts unsupported originals",
+        "document packages > processes a customer PDF and CSV together without losing either source"
+      ]
+    },
+    "tests/procurement-originals.test.ts": {
+      "sourceSha256": "92b2228916426078792b340a0b45d8f9334612dda27f29cd89e7c9d9f1cc488d",
+      "reason": "Optional original combined attachment receipt remains immutable and duplicates detected; old 66-row multi-original writer replaced with per-original tests. Full native combined 66-row binding unverified; not a passed capability.",
+      "successors": [
+        "tests/native-workbook-47-resume.test.ts",
+        "tests/native-incident-entrypoint.test.ts"
+      ],
+      "historicalDeclarations": [
+        "original procurement documents > works through both original Excel workbooks and preserves every source row",
+        "original procurement documents > reads the original ADNOC PDF sections, tables and specification role",
+        "original procurement documents > persists the original attachments in an isolated enquiry and reprocesses without duplicate lines"
+      ],
+      "currentDeclarations": [
+        "original procurement documents > works through both original Excel workbooks and preserves every source row",
+        "original procurement documents > reads the original ADNOC PDF sections, tables and specification role",
+        "original procurement documents > persists the original attachments in an isolated held intake and duplicate delivery preserves every original"
+      ]
+    },
+    "tests/provider-authored-email.test.ts": {
+      "sourceSha256": "0bee869fe229604eb72201471b55527a39620e0fcb2fcbc192533bf8e67dd013",
+      "reason": "Retain duplicate-CID original and native held scope; stale old job parks instead of legacy extractor.",
+      "successors": [
+        "tests/native-gmail-incomplete-attachment-worker.test.ts",
+        "tests/historical-executor-absence.test.ts"
+      ],
+      "historicalDeclarations": [
+        "provider-shaped current email bodies > uses canonical Graph HTML across two authored BR lines and keeps an explicitly requested fresh file",
+        "provider-shaped current email bodies > uses HTML-only Gmail despite a quoted CID screenshot while keeping the new named schedule",
+        "provider-shaped current email bodies > does not authorize a supposedly fresh forward when its file digest is already retained on a prior source",
+        "provider-shaped current email bodies > keeps a current CID image, including directly supplied MIME image bytes",
+        "provider-shaped current email bodies > holds distinct Gmail MIME attachments that claim the same authored inline image",
+        "provider-shaped current email bodies > keeps an ambiguous quoted CID file instead of silently ignoring it",
+        "provider-shaped current email bodies > retains unscoped inline files and holds when the full CID scan is incomplete",
+        "provider-shaped current email bodies > holds when a current referenced CID is not present in the provider payload",
+        "provider-shaped current email bodies > preserves an actual matching text/plain alternate, with the ordinary forwarded divider intact",
+        "provider-shaped current email bodies > keeps a conflicting genuine plain alternate held before any extraction",
+        "provider-shaped current email bodies > retains the valid Gmail attachment but holds an incomplete %s set",
+        "provider-shaped current email bodies > retains a fresh provider message with absent tenant permission without a legacy enquiry",
+        "provider-shaped current email bodies > recognizes the same standalone divider in both plaintext parsers: %s"
+      ],
+      "currentDeclarations": [
+        "provider-shaped current email bodies > uses canonical Graph HTML across two authored BR lines and keeps an explicitly requested fresh file",
+        "provider-shaped current email bodies > uses HTML-only Gmail despite a quoted CID screenshot while keeping the new named schedule",
+        "provider-shaped current email bodies > does not authorize a supposedly fresh forward when its file digest is already retained on a prior source",
+        "provider-shaped current email bodies > keeps a current CID image, including directly supplied MIME image bytes",
+        "provider-shaped current email bodies > holds distinct Gmail MIME attachments that claim the same authored inline image",
+        "provider-shaped current email bodies > keeps an ambiguous quoted CID file instead of silently ignoring it",
+        "provider-shaped current email bodies > retains unscoped inline files and holds when the full CID scan is incomplete",
+        "provider-shaped current email bodies > holds when a current referenced CID is not present in the provider payload",
+        "provider-shaped current email bodies > preserves an actual matching text/plain alternate, with the ordinary forwarded divider intact",
+        "provider-shaped current email bodies > keeps a conflicting genuine plain alternate held before any extraction",
+        "provider-shaped current email bodies > retains the valid Gmail attachment but holds an incomplete %s set",
+        "provider-shaped current email bodies > retains a fresh provider message with absent tenant permission without a legacy enquiry",
+        "provider-shaped current email bodies > recognizes the same standalone divider in both plaintext parsers: %s"
+      ]
+    },
+    "tests/unknown-sender-excel-rfq.test.ts": {
+      "sourceSha256": "b58f2421969d7b4fcec33bb93e60879e6135861d4d73dbb615fe25e1807a7ec0",
+      "reason": "Unprovisioned source/old case held, current authorized first-contact physical row binding independently tested.",
+      "successors": [
+        "tests/native-workbook-47-resume.test.ts",
+        "tests/first-contact-office-v2-parity.test.ts"
+      ],
+      "historicalDeclarations": [
+        "unknown sender email with an Excel RFQ attachment is read > protects new unprovisioned mail and can still read an already-classified legacy Excel RFQ",
+        "agent-first intake reads unknown-sender email attachments > admits an UNKNOWN sender's empty-body email with an Excel RFQ and exposes it as a readable case source"
+      ],
+      "currentDeclarations": [
+        "unknown sender email with an Excel RFQ attachment is read > protects new unprovisioned mail and parks an already-classified historical Excel RFQ",
+        "agent-first intake reads unknown-sender email attachments > admits an UNKNOWN sender's empty-body email with an Excel RFQ and exposes it as a readable case source"
+      ]
+    },
+    "tests/workflow.test.ts": {
+      "sourceSha256": "347d7786f76a5e271097f158b96b7909034d82693b70ac84957ee4b22c5a6e6d",
+      "reason": "No old source-row recalc or owner mutation via retired workflow; other current workflow tests unchanged.",
+      "successors": [
+        "tests/native-body-schedule-parity.test.ts",
+        "tests/first-contact-office-v2-parity.test.ts"
+      ],
+      "historicalDeclarations": [
+        "inbound message de-duplication > processes a repeated webhook delivery only once",
+        "inbound message de-duplication > assigns distinct native case references to simultaneous signed availability requests and preserves them on retry",
+        "inbound message de-duplication > does not store the body of a family message or create an enquiry",
+        "retains prior-classified CSV source-row evidence through database retrieval and an owner subtype correction",
+        "inventory availability > fulfils a request entirely from stock when enough is available",
+        "inventory availability > sources only the missing quantity when stock is partial",
+        "inventory availability > sources everything when the matching product has zero stock",
+        "inventory availability > does not use a similar product with a different material",
+        "inventory availability > proceeds to inventory check when only an advisory industrial field is missing",
+        "inventory import > imports valid rows and reports invalid ones without stopping",
+        "approval transitions > records an owner decision once and unlocks the approved supplier",
+        "approval transitions > requires a reason to approve an ineligible offer"
+      ],
+      "currentDeclarations": [
+        "inbound message de-duplication > processes a repeated webhook delivery only once",
+        "inbound message de-duplication > assigns distinct native case references to simultaneous signed availability requests and preserves them on retry",
+        "inbound message de-duplication > does not store the body of a family message or create an enquiry",
+        "retains prior-classified CSV source-row evidence through database retrieval and an owner subtype correction",
+        "inventory availability > fulfils a request entirely from stock when enough is available",
+        "inventory availability > sources only the missing quantity when stock is partial",
+        "inventory availability > sources everything when the matching product has zero stock",
+        "inventory availability > does not use a similar product with a different material",
+        "inventory availability > proceeds to inventory check when only an advisory industrial field is missing",
+        "inventory import > imports valid rows and reports invalid ones without stopping",
+        "approval transitions > records an owner decision once and unlocks the approved supplier",
+        "approval transitions > requires a reason to approve an ineligible offer"
+      ]
+    },
+    "tests/visual-demand-intake.test.ts": {
+      "sourceSha256": "d91826ccc3ddf459de7f2d7de14646bedd2097fc2c9652df1211c5ce5c6f45c6",
+      "reason": "Old admitted visual case parks without provider calls; actual current original image proof and malformed evidence independently verified.",
+      "successors": [
+        "tests/native-multiple-original-images.test.ts",
+        "tests/native-visual-operational-fault.test.ts",
+        "tests/native-visual-source-robustness.test.ts"
+      ],
+      "historicalDeclarations": [
+        "historical admitted visual RFQ extraction and packet classification > routes a short current quote with two substantial unnamed files for reading, not acceptance",
+        "historical admitted visual RFQ extraction and packet classification > sends only a substantive image to reading for an expedited quote, keeping small companion roles unresolved",
+        "historical admitted visual RFQ extraction and packet classification > blind-reads an implicit two-image request without letting disagreement authorize supplier jobs",
+        "historical admitted visual RFQ extraction and packet classification > routes an explicitly requested schedule and not logos, reference files, or quoted history",
+        "historical admitted visual RFQ extraction and packet classification > continues a previously admitted image attachment and keeps vision-only lines out of unattended sourcing",
+        "historical admitted visual RFQ extraction and packet classification > requires an independent matching read before marking a visual enquiry ready (mismatch=%s)",
+        "historical admitted visual RFQ extraction and packet classification > advances a verified visual request through the background queue without owner input: %s",
+        "historical admitted visual RFQ extraction and packet classification > asks for a clean copy when a readable companion is not a verified whole original",
+        "historical admitted visual RFQ extraction and packet classification > preserves reading of a pre-cutover admitted UNKNOWN sender image and its product lines",
+        "historical admitted visual RFQ extraction and packet classification > does not create a line if the model cannot read the image"
+      ],
+      "currentDeclarations": [
+        "historical admitted visual RFQ extraction and packet classification > routes a short current quote with two substantial unnamed files for reading, not acceptance",
+        "historical admitted visual RFQ extraction and packet classification > sends only a substantive image to reading for an expedited quote, keeping small companion roles unresolved",
+        "historical admitted visual RFQ extraction and packet classification > blind-reads an implicit two-image request without letting disagreement authorize supplier jobs",
+        "historical admitted visual RFQ extraction and packet classification > routes an explicitly requested schedule and not logos, reference files, or quoted history",
+        "historical admitted visual RFQ extraction and packet classification > parks a previously admitted image attachment and keeps vision-only lines out of unattended sourcing",
+        "historical admitted visual RFQ extraction and packet classification > does not invoke either retired visual reader on historical work (mismatch=%s)",
+        "historical admitted visual RFQ extraction and packet classification > advances a verified visual request through the background queue without owner input: %s",
+        "historical admitted visual RFQ extraction and packet classification > retains a historical primary and unverified companion without claiming either is a demand",
+        "historical admitted visual RFQ extraction and packet classification > preserves a pre-cutover UNKNOWN sender's original image across repeated retired jobs",
+        "historical admitted visual RFQ extraction and packet classification > does not call a retired image model or create a historical product line"
+      ]
+    },
+    "tests/procurement-responses-native.test.ts": {
+      "sourceSha256": "284bdc198a69c32fc9fdc3c189fe2d2079d275a6b7077abb8550c945fdb6c692",
+      "reason": "Current native lifecycle unchanged; replace old in-process orchestrator denial with actual retired queue PARKED and exact no duplicate RFQ effects.",
+      "successors": [
+        "tests/historical-executor-absence.test.ts"
+      ],
+      "historicalDeclarations": [
+        "reaches a real scoped Responses tool from the Sales mailbox worker: %s"
+      ],
+      "currentDeclarations": [
+        "reaches a real scoped Responses tool from the Sales mailbox worker: %s"
+      ]
+    },
+    "tests/enquiry-permanent-delete.test.ts": {
+      "sourceSha256": "5dc9cc02f3503f78b5c211a1f1bf2b9bb081df4d09c663be5b83ad24e82e871b",
+      "reason": "Run existing real workers and exact stale retired queue, preserving source tombstone, commercial history and no deleted-enquiry send.",
+      "successors": [
+        "tests/historical-executor-absence.test.ts"
+      ],
+      "historicalDeclarations": [
+        "permanently deletes an enquiry with its queued supplier sends, jobs and dependent records, and unpausing automation sends nothing for it",
+        "refuses to permanently delete an enquiry that has a sales order or purchase order and leaves it untouched",
+        "does not delete an enquiry that belongs to another organization"
+      ],
+      "currentDeclarations": [
+        "permanently deletes an enquiry with its queued supplier sends, jobs and dependent records, and unpausing automation sends nothing for it",
+        "refuses to permanently delete an enquiry that has a sales order or purchase order and leaves it untouched",
+        "does not delete an enquiry that belongs to another organization"
+      ]
+    },
+    "tests/case-shortlist.test.ts": {
+      "sourceSha256": "ff9c58a910a337ce415f5986416298813c724cfaff14bf15623c69d736bf124f",
+      "reason": "Retain current exact shortlist selection/frozen digest and test old amendment job parks.",
+      "successors": [
+        "tests/native-public-contact-shortlist-recording.test.ts"
+      ],
+      "historicalDeclarations": [
+        "lets different explicit selections choose a verified subset beyond the original top three, freezes only the choice, and blocks stale or unauthorized choices"
+      ],
+      "currentDeclarations": [
+        "lets different explicit selections choose a verified subset beyond the original top three, freezes only the choice, and blocks stale or unauthorized choices"
+      ]
+    },
+    "tests/argus-unattended-discovery.test.ts": {
+      "sourceSha256": "103cd06a2d14d4d26108402bc03f0d631dfef586628781f2d1df6a8ba12a21f2",
+      "reason": "Retain shared contact evidence, eligibility, provider retry/qualification, no historical freeze/dispatch; actual current authorized native send tested separately.",
+      "successors": [
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/native-public-research-recording.test.ts"
+      ],
+      "historicalDeclarations": [
+        "Argus unattended fresh supplier discovery > verifies hosted search citations on the supplier's original pages and records only eligible grouped outreach",
+        "Argus unattended fresh supplier discovery > renews exact expired web proof append-only, rejects stale pages and requires proof for a changed email",
+        "Argus unattended fresh supplier discovery > avoids an external query when sufficient eligible supplier coverage exists",
+        "Argus unattended fresh supplier discovery > finds a spelled-out flange result via partial fallback and rejects wrong flange types",
+        "Argus unattended fresh supplier discovery > checks all returned bidders before taking three, rejecting a guessed email and unseen specifications",
+        "Argus unattended fresh supplier discovery > recovers a provider failure, qualifies a new prospect from partial results, and reuses evidence without duplicate prospects or RFQs",
+        "keeps ordinary sourcing quiet and does not search persistently when no first-party contact is verified"
+      ],
+      "currentDeclarations": [
+        "Argus unattended fresh supplier discovery > verifies hosted search citations on the supplier's original pages and records only eligible grouped outreach",
+        "Argus unattended fresh supplier discovery > renews exact expired web proof append-only, rejects stale pages and requires proof for a changed email",
+        "Argus unattended fresh supplier discovery > avoids an external query when sufficient eligible supplier coverage exists",
+        "Argus unattended fresh supplier discovery > finds a spelled-out flange result via partial fallback and rejects wrong flange types",
+        "Argus unattended fresh supplier discovery > checks all returned bidders before taking three, rejecting a guessed email and unseen specifications",
+        "Argus unattended fresh supplier discovery > recovers a provider failure, qualifies a new prospect from partial results, and reuses evidence without duplicate prospects or RFQs",
+        "keeps ordinary sourcing quiet and does not search persistently when no first-party contact is verified"
+      ]
+    },
+    "tests/argus-rfq-dispatch-durability.test.ts": {
+      "reason": "Original low-level historical enqueue fixture replaced with actual source-owned native case, verified shortlist and immutable grouped RFQ. Existing ledger rollback, reconciliation, claim and concurrency assertions remain; native test still required to pass.",
+      "successors": [
+        "tests/native-rfq-transport-durability.test.ts",
+        "tests/historical-executor-absence.test.ts"
+      ],
+      "sourceSha256": "c0152a50797f7d6b685a42cc8f06700f991c397da2fc13c00a212794452b4ba0",
+      "historicalDeclarations": [
+        "reconciles an accepted ledger left by a crash without re-sending",
+        "reconciles an exact quota rejection left by a crash without re-sending",
+        "does not let a late provider result overwrite owner reconciliation",
+        "does not claim a changed workbook manifest or allow a stale cancellation after claim",
+        "rolls back accepted ledger writes when the linked source persistence fails, with no blind retry",
+        "retains unproved legacy acceptance without labeling it a live automatic send",
+        "permits only one provider call when two RFQ workers race",
+        "does not overwrite an earlier owner decision when manual outcomes race"
+      ],
+      "currentDeclarations": [
+        "reconciles an accepted ledger left by a crash without re-sending",
+        "reconciles an exact quota rejection left by a crash without re-sending",
+        "does not let a late provider result overwrite owner reconciliation",
+        "does not claim a changed workbook manifest or allow a stale cancellation after claim",
+        "rolls back accepted ledger writes when the linked source persistence fails, with no blind retry",
+        "retains unproved legacy acceptance without labeling it a live automatic send",
+        "permits only one provider call when two RFQ workers race",
+        "does not overwrite an earlier owner decision when manual outcomes race"
+      ]
+    },
+    "tests/argus-outlook-quota-dispatch.test.ts": {
+      "reason": "Same original quota/failure-safe retry expectations with current source-owned native RFQ, authenticated owner retry and ledger-only rejection; no old unscoped effect path.",
+      "successors": [
+        "tests/native-rfq-definite-retry.test.ts",
+        "tests/native-rfq-transport-durability.test.ts"
+      ],
+      "sourceSha256": "7e4c6c3084839d95afac983c113f374f65ea68f4a4c22cc349cbe9e8e626a38d",
+      "historicalDeclarations": [
+        "holds a definite daily quota rejection until an explicit retry and never replays provider acceptance"
+      ],
+      "currentDeclarations": [
+        "holds a definite daily quota rejection until an explicit retry and never replays provider acceptance"
+      ]
+    },
+    "tests/argus-adversarial.test.ts": {
+      "reason": "Same current send-revocation, failed-safe, lost acknowledgment, receipt and concurrent claim assertions via actual native source-bound RFQ fixture; no historical effect authority.",
+      "successors": [
+        "tests/native-rfq-transport-durability.test.ts",
+        "tests/native-rfq-definite-retry.test.ts"
+      ],
+      "sourceSha256": "2967f891b5e19f4f8ba7a1b002f61ac297009fc24a817116188009c06159defc",
+      "historicalDeclarations": [
+        "Argus standing permissions, outbox safety and revocation > creates a new policy with every consequential live permission disabled",
+        "Argus standing permissions, outbox safety and revocation > rechecks permission at send time and does not send after policy revocation",
+        "Argus standing permissions, outbox safety and revocation > keeps FAILED_SAFE retryable and delivers once after the provider recovers",
+        "Argus standing permissions, outbox safety and revocation > treats an accepted-by-provider crash as UNCERTAIN and never resends it automatically",
+        "Argus standing permissions, outbox safety and revocation > keeps one outbound effect under concurrent dispatch of the same queued message",
+        "Argus adversarial resale and policy limits > holds newly received Sales mail without native reading authority instead of using the historical commercial fixture",
+        "Argus adversarial resale and policy limits > keeps sourcing-only mode free of customer quotations and purchase orders",
+        "Argus adversarial resale and policy limits > issues the customer quotation but creates no order or PO when purchasing authority is disabled",
+        "Argus adversarial resale and policy limits > refuses to release or purchase a plan above the whole-order exposure cap",
+        "Argus adversarial resale and policy limits > blocks a changed acceptance price without creating a sales order or POs"
+      ],
+      "currentDeclarations": [
+        "Argus standing permissions, outbox safety and revocation > defaults to eligible automation without a mailbox or owner outreach grant and keeps both commercial approvals",
+        "Argus standing permissions, outbox safety and revocation > rechecks permission at send time and does not send after policy revocation",
+        "Argus standing permissions, outbox safety and revocation > keeps FAILED_SAFE retryable and delivers once after the provider recovers",
+        "Argus standing permissions, outbox safety and revocation > treats an accepted-by-provider crash as UNCERTAIN and never resends it automatically",
+        "Argus standing permissions, outbox safety and revocation > keeps one outbound effect under concurrent dispatch of the same queued message",
+        "Argus adversarial resale and policy limits > holds newly received Sales mail without native reading authority instead of using the historical commercial fixture"
+      ]
+    },
+    "tests/order-lifecycle.test.ts": {
+      "reason": "Current verified commercial lifecycle retained; explicit draft-only historical attempts are denied as well as normal execution. Actual native supplier document, buyer acceptance and two approval path independently exercised.",
+      "successors": [
+        "tests/native-supplier-document-acceptance-parity.test.ts",
+        "tests/historical-executor-absence.test.ts"
+      ],
+      "sourceSha256": "47bc97a4d5e253d972bcf3478100e3ea8e4b46476cf9dfd4a348ffa335cdabf7",
+      "historicalDeclarations": [
+        "customer acceptance and sales order conversion > creates one sales order bound to the exact accepted quotation version",
+        "customer acceptance and sales order conversion > is idempotent when the same acceptance is processed twice",
+        "customer acceptance and sales order conversion > flags a changed price and only applies it with a recorded owner decision",
+        "customer acceptance and sales order conversion > rejects changed quantity and specification without an approval",
+        "customer acceptance and sales order conversion > compares a document against the sent version without mutating it",
+        "procurement, supplier commitments and receipts > covers stock first and creates one approved-then-sent PO for multiple lines",
+        "procurement, supplier commitments and receipts > refuses an unverified supplier offer as a purchase commitment",
+        "procurement, supplier commitments and receipts > supports split procurement across two suppliers for one sales-order line",
+        "procurement, supplier commitments and receipts > records partial acknowledgement and applies revised terms only after owner review",
+        "procurement, supplier commitments and receipts > posts partial receipts once, keeps rejected goods out of stock, and records discrepancies",
+        "delivery, invoicing, payments and closure > runs the full lifecycle from acceptance to verified closure",
+        "delivery, invoicing, payments and closure > records a payment reversal without losing its history",
+        "delivery, invoicing, payments and closure > requires a reason and the owner role for an override, and keeps the before/after state",
+        "delivery, invoicing, payments and closure > rejects a payment currency that does not match the invoice",
+        "isolation, concurrency and authorization > keeps every new lifecycle record inside its tenant",
+        "isolation, concurrency and authorization > does not double-post stock or over-allocate money under concurrent requests",
+        "isolation, concurrency and authorization > does not authorize an owner without an authenticated request",
+        "isolation, concurrency and authorization > raises in-app owner reminders for overdue commitments without sending supplier messages",
+        "pure acceptance comparison > treats an exact acceptance as having no blocking differences",
+        "Owner-controlled procurement and delivered invoice documents > prepares only eligible drafts and sends bound PDFs from separate roles only on explicit owner commands",
+        "Independent current billing and historical PO retirement > prepares the confirmed-stock-delivery invoice, binds its actual PDF to Sales, and enforces exact recipient at owner command: %s",
+        "Independent current billing and historical PO retirement > a historical non-V2 PO draft cannot be approved or dispatched in current owner mode"
+      ],
+      "currentDeclarations": [
+        "customer acceptance and sales order conversion > creates one sales order bound to the exact accepted quotation version",
+        "customer acceptance and sales order conversion > is idempotent when the same acceptance is processed twice",
+        "customer acceptance and sales order conversion > flags a changed price and only applies it with a recorded owner decision",
+        "customer acceptance and sales order conversion > rejects changed quantity and specification without an approval",
+        "customer acceptance and sales order conversion > compares a document against the sent version without mutating it",
+        "procurement, supplier commitments and receipts > covers stock first and creates one approved-then-sent PO for multiple lines",
+        "procurement, supplier commitments and receipts > refuses an unverified supplier offer as a purchase commitment",
+        "procurement, supplier commitments and receipts > supports split procurement across two suppliers for one sales-order line",
+        "procurement, supplier commitments and receipts > records partial acknowledgement and applies revised terms only after owner review",
+        "procurement, supplier commitments and receipts > posts partial receipts once, keeps rejected goods out of stock, and records discrepancies",
+        "delivery, invoicing, payments and closure > runs the full lifecycle from acceptance to verified closure",
+        "delivery, invoicing, payments and closure > records a payment reversal without losing its history",
+        "delivery, invoicing, payments and closure > requires a reason and the owner role for an override, and keeps the before/after state",
+        "delivery, invoicing, payments and closure > rejects a payment currency that does not match the invoice",
+        "isolation, concurrency and authorization > keeps every new lifecycle record inside its tenant",
+        "isolation, concurrency and authorization > does not double-post stock or over-allocate money under concurrent requests",
+        "isolation, concurrency and authorization > does not authorize an owner without an authenticated request",
+        "isolation, concurrency and authorization > raises in-app owner reminders for overdue commitments without sending supplier messages",
+        "pure acceptance comparison > treats an exact acceptance as having no blocking differences",
+        "Owner-controlled procurement and delivered invoice documents > prepares only eligible drafts and sends bound PDFs from separate roles only on explicit owner commands",
+        "Independent current billing and historical PO retirement > prepares the confirmed-stock-delivery invoice, binds its actual PDF to Sales, and enforces exact recipient at owner command: %s",
+        "Independent current billing and historical PO retirement > a historical non-V2 PO draft cannot be approved or dispatched in current owner mode"
+      ]
+    },
+    "tests/full-workflow-quality.test.ts": {
+      "sourceSha256": "ecbf0288346363d988c8f36c2a89f3187328c8bbfd040e0816d25f2f7f802905",
+      "reason": "Original read-only extraction/context assertions retained unchanged; former direct sourcing and supplier quote mutation are removed. Actual native urgent workbook recording test executed 2/2: exact 90/40 rows, source-derived requested 3-day target, grouped verified catalogue RFQ draft, no supplier lead promise or commercial effects. This is a native owner-authorized frozen enquiry, not the former per-item SupplierQuote draft engine.",
+      "successors": [
+        "tests/native-urgent-workbook-rfq.test.ts",
+        "tests/native-internal-catalogue-evidence.test.ts"
+      ],
+      "historicalDeclarations": [
+        "real-world enquiry to approved supplier RFQ > keeps context separate, sources against real specs and composes a clean RFQ"
+      ],
+      "currentDeclarations": [
+        "read-only communication context extraction > keeps greeting, urgency, buyer timeframe and request wording separate from the two original products"
+      ]
+    },
+    "tests/deep-research-workflow.test.ts": {
+      "sourceSha256": "5aa664678e81f8a35a3b9a2ff83afda73e586b76fcb7c272f43fd548baf10809",
+      "reason": "Original pure same-domain/different-domain researchCandidateKey assertions retained verbatim; only direct historic engine test declarations archived. Additional native evidence dedup/tenant/stock proof passed current isolated gate 1/1.",
+      "successors": [
+        "tests/native-research-tenant-stock-scope.test.ts"
+      ],
+      "historicalDeclarations": [
+        "deep research workflow persistence > persists the run, executed queries, internal evidence and an exact candidate",
+        "deep research workflow persistence > does not start a second active run for the same product",
+        "deep research workflow persistence > keeps research runs tenant-scoped in reads and writes",
+        "deep research workflow persistence > returns SKIPPED for a service line or an item covered by stock",
+        "deep research workflow persistence > keeps suppliers on different domains separate and deduplicates the same domain"
+      ],
+      "currentDeclarations": [
+        "retained deterministic supplier research identity > keeps suppliers on different domains separate and deduplicates the same domain"
+      ]
+    },
+    "tests/e2e-supplier-documents.test.ts": {
+      "sourceSha256": "89c937d21ae3a098f1ec3e5e3d85a9f7f49f391b3d1fc4c46f67fd1a87243f5b",
+      "reason": "Six original supplier document pure parsing and malicious data assertions retained unchanged. Five former direct legacy supplier form/individual draft-mutation assertions are sealed but not claimed current equivalent. Native actual owner-authorized grouped RFQ and ordinary signed document acceptance use source-specific totals, currency, quantity and both final approvals; full PDF path still requires current execution receipt, pure negatives already passed.",
+      "successors": [
+        "tests/native-supplier-document-acceptance-parity.test.ts",
+        "tests/native-ordinary-exw-evidence.test.ts",
+        "tests/native-public-contact-shortlist-recording.test.ts",
+        "tests/retired-supplier-quote-entry.test.ts"
+      ],
+      "historicalDeclarations": [
+        "document reading > reads a multi-page text PDF and keeps page text intact",
+        "document reading > reads a multi-sheet Excel workbook with row references",
+        "document reading > reads CSV rows with references",
+        "document reading > rejects legacy .xls with a conversion instruction instead of pretending to read it",
+        "document reading > reports an unreadable binary file instead of inventing content",
+        "document reading > treats prompt-injection text inside a document as data, not instructions",
+        "supplier quotation request and response > requires an approval before a supplier RFQ can be transmitted",
+        "supplier quotation request and response > does not infer taxes, extra fees or technical equivalence from a supplier selecting delivery included",
+        "supplier quotation request and response > never applies a single unscoped form price to a multiple-item RFQ",
+        "supplier quotation request and response > records a supplier response as unverified evidence and recomputes landed cost",
+        "supplier quotation request and response > refuses a response on an expired link"
+      ],
+      "currentDeclarations": [
+        "document reading > reads a multi-page text PDF and keeps page text intact",
+        "document reading > reads a multi-sheet Excel workbook with row references",
+        "document reading > reads CSV rows with references",
+        "document reading > rejects legacy .xls with a conversion instruction instead of pretending to read it",
+        "document reading > reports an unreadable binary file instead of inventing content",
+        "document reading > treats prompt-injection text inside a document as data, not instructions"
+      ]
+    }
+  },
+  "browserContracts": {
+    "tests/e2e/onboarding.spec.ts": {
+      "sourceSha256": "1c0ba690d91ed4f263b33ccf6fcb59d63fb7f21d7d5fb5b946881a7ec14077d2",
+      "reason": "Current browser onboarding preserves invitation, login failure/success, company edit and setup navigation. A generic Integration status is deliberately no longer sufficient to mark native setup complete; browser asserts business reading, bounded supplier permission, commercial preparation and disabled completion. Positive native owner provisioning/consent is exercised by current recording services; this does not establish browser test execution.",
+      "successor": "tests/existing-tenant-native-consent.test.ts",
+      "historicalCommand": "Run old npm run test:e2e -- tests/e2e/onboarding.spec.ts in the separately prepared, disposable local historical browser environment; never count a Vitest invocation as Playwright.",
+      "historicalDeclarations": [
+        "a new client owner can accept an invitation and reach their setup checklist"
+      ],
+      "currentDeclarations": [
+        "a new client owner can accept an invitation and reach their setup checklist"
+      ]
+    },
+    "tests/e2e/negotiation.spec.ts": {
+      "sourceSha256": "7b2f6e7709736668b3154ab1ecdd619dfe35f230625db97b8070a9063b3485f2",
+      "reason": "Former manually drafted/owner-approved supplier counteroffer UI and direct legacy createNegotiationCounteroffer effects are no longer normal procurement authority. Original seven browser cases stay sealed. Current native negotiation, immutable provider receipt and selected supplier response approval tests have separate actual recording evidence; browser historical owner/foreign read-only scopes are a current test, not a claimed equivalent old UI or passed browser run. The current browser file contains precisely the owner historical quotation/thread read-only view and a foreign tenant denial; no former counteroffer action.",
+      "successor": "tests/procurement-responses-native.test.ts",
+      "historicalCommand": "Run old npm run test:e2e -- tests/e2e/negotiation.spec.ts in the separately prepared, disposable local historical browser environment.",
+      "historicalDeclarations": [
+        "negotiation round: draft, approve, send, reply refreshes review",
+        "edge: retried send produces one delivery",
+        "edge: cross-tenant denied",
+        "edge: competing approved drafts do not both send",
+        "edge: material quote revision blocks outdated draft",
+        "edge: decline preserves last verified offer",
+        "edge: different tenant denied via actions"
+      ],
+      "currentDeclarations": [
+        "owner sees exact historical quotation and thread without any counteroffer action or duplicate delivery",
+        "foreign tenant owner sees neither historical supplier nor original thread evidence"
+      ]
+    },
+    "tests/e2e/acceptance.spec.ts": {
+      "sourceSha256": "e9bebd4e549d261eebd3d58b8186d7369fe2dc821b2d806aab9cbb907262d39c",
+      "reason": "Original browser landing/auth, actual navigation and static sample enquiry list/detail checks retained. Former active manual enquiry creation intentionally changed to source-only retained evidence, no active record/automation/egress; app currently does not support manual native procurement. Current native automated email lifecycle is independently recorded; current UI browser needs actual execution.",
+      "historicalCommand": "Run old isolated Playwright tests/e2e/acceptance.spec.ts at the sealed revision.",
+      "historicalDeclarations": [
+        "Live app acceptance > app is reachable and responds",
+        "Live app acceptance > owner can sign in",
+        "Live app acceptance > can create a manual enquiry",
+        "Live app acceptance > enquiry shows in list and can be opened",
+        "Live app acceptance > can navigate to sourcing/approval",
+        "Live app acceptance > dashboard shows meaningful content",
+        "Functional verification > navigation works across main sections",
+        "Functional verification > no application errors on key pages"
+      ],
+      "currentDeclarations": [
+        "Live app acceptance > app is reachable and responds",
+        "Live app acceptance > owner can sign in",
+        "Live app acceptance > retains a manual request as original evidence without starting unsupported native manual automation",
+        "Live app acceptance > enquiry shows in list and can be opened",
+        "Live app acceptance > can navigate to sourcing/approval",
+        "Live app acceptance > dashboard shows meaningful content",
+        "Functional verification > navigation works across main sections",
+        "Functional verification > no application errors on key pages"
+      ],
+      "successor": "tests/retired-manual-evidence-shadow.test.ts"
+    },
+    "tests/e2e/permission-check.spec.ts": {
+      "sourceSha256": "447c4496b77480acec69cf742579a63d49d1b757f0d8fad7e72cf89860f1de76",
+      "reason": "Browser staff restricted routes and current owner procurement setup retained. Obsolete save action removed; displays actual separate outreach and automation controls, not a legacy enabling button.",
+      "historicalCommand": "Run old isolated Playwright tests/e2e/permission-check.spec.ts at the sealed revision.",
+      "historicalDeclarations": [
+        "staff direct access to restricted pages",
+        "owner sees the procurement setup section"
+      ],
+      "currentDeclarations": [
+        "staff direct access to restricted pages",
+        "owner sees the procurement setup section"
+      ],
+      "successor": "tests/verified-outreach-owner.test.ts"
+    },
+    "tests/e2e/argus-drawer.spec.ts": {
+      "sourceSha256": "9130e5771fbf91d92c1ef1c18f7e36fa3b5bef9b228501a4d77516023856d541",
+      "reason": "All three existing browser drawer assertions retained. Fixture now reads static isolated demo owner/staff and historical record rather than missing retired unattended visual artifact. No browser execution claim.",
+      "historicalCommand": "Run old isolated Playwright tests/e2e/argus-drawer.spec.ts after its original fixture.",
+      "historicalDeclarations": [
+        "Ask Argus in-place drawer > owner asks on enquiry A, follows up, then asks on B without changing URL during the ask",
+        "Ask Argus in-place drawer > staff cannot open the owner drawer and write attempts are rejected",
+        "Ask Argus in-place drawer > owner write-like question is rejected as read-only"
+      ],
+      "currentDeclarations": [
+        "Ask Argus in-place drawer > owner asks on enquiry A, follows up, then asks on B without changing URL during the ask",
+        "Ask Argus in-place drawer > staff cannot open the owner drawer and write attempts are rejected",
+        "Ask Argus in-place drawer > owner write-like question is rejected as read-only"
+      ],
+      "successor": "tests/argus-drawer-scope.test.ts"
+    },
+    "tests/e2e/argus-approvals.spec.ts": {
+      "sourceSha256": "2879525708b7bc453d16a19dbba85536be50835326edaf7d045e04fdef2d1c4a",
+      "reason": "Current owner dashboard/approval category, commercial summary, PDF/email owner preview, detail and staff access retained using static isolated historical fixture. Fake historical bound-hash fixtures may not be selected for bulk or released; old positive fake approval/Approve & Send assertions are deliberately invalid. Real native document approval/release checked by recording lifecycle; current browser positive exact native bulk-control proof remains unverified.",
+      "historicalCommand": "Run old isolated Playwright tests/e2e/argus-approvals.spec.ts after its original historical visual fixture.",
+      "historicalDeclarations": [
+        "Argus approvals experience > owner sees primary Approvals nav with live count, sections, bulk selection, previews, detail, dashboard summary and staff is restricted"
+      ],
+      "currentDeclarations": [
+        "Argus approvals experience > owner sees separate commercial approval sections, historical previews and blocked historical bulk actions; staff is restricted"
+      ],
+      "successor": "tests/procurement-responses-native.test.ts"
+    },
+    "tests/e2e/release.spec.ts": {
+      "sourceSha256": "36713c3861fe2f91fb9bd5564746ef62d0155d1ed656f870295f526231bfd39d",
+      "reason": "Retain five actual browser login/navigation/mobile, static sample stock/spec/offer evidence, customer PDF content leakage and staff commercial/owner access assertions without the removed old ensureSourcingApproval clone fixture. Retired manual supplier approval -> prepare/send flow and direct staff replay of its obsolete owner action remain historical. Current native commercial approvals use distinct source-bound verified drafts; direct staff replay against that current browser action is unverified, not implied passed. Staff direct document preview denial also current.",
+      "historicalCommand": "Run old isolated Playwright tests/e2e/release.spec.ts at the sealed revision with original demo/clone fixture.",
+      "historicalDeclarations": [
+        "owner login, dashboard, navigation and logout",
+        "fastener demo walkthrough shows stock, missing details and excluded offers",
+        "owner downloads a customer PDF with no internal cost leakage",
+        "staff navigation and server-side guards deny owner-only pages and costs",
+        "staff cannot approve through a direct server-action request",
+        "complete approval, quotation approval and PDF flow on an isolated copy",
+        "mobile navigation, enquiry detail and sign-out"
+      ],
+      "currentDeclarations": [
+        "owner login, dashboard, navigation and logout",
+        "fastener demo walkthrough shows stock, missing details and excluded offers",
+        "owner downloads a customer PDF with no internal cost leakage",
+        "staff navigation and server-side guards deny owner-only pages and costs",
+        "mobile navigation, enquiry detail and sign-out"
+      ],
+      "successor": "tests/native-approval-retirement.test.ts"
+    },
+    "tests/e2e/argus-redesign-visual.spec.ts": {
+      "sourceSha256": "394c652756030e82e8ec1834da2d60c2c57ad4c8a502eb69c1b8b2f0e7ac91b1",
+      "reason": "Deleted solver-generated visual fixture included old exact commercial amounts and old Argus sourcing panel. Current browser navigation, narrow enquiry tabs, owner PDF/privacy, drawer read-only and staff restrictions remain explicitly tested on current static fixture. Older visual snapshot and exact fictitious calculator amounts are not an executed current browser proof.",
+      "successor": "tests/e2e/acceptance.spec.ts",
+      "historicalCommand": "Run old isolated Playwright tests/e2e/argus-redesign-visual.spec.ts at the sealed revision using its original preparer/fixture.",
+      "historicalDeclarations": [
+        "owner sees the redesigned homepage, inbox, workspace, suppliers, orders, inventory, assistant and settings",
+        "restricted staff experience stays legible and hides commercial costs"
+      ],
+      "currentDeclarations": []
+    },
+    "tests/e2e/argus-unattended.spec.ts": {
+      "sourceSha256": "97b293d02fecdfa6647dc949cb7ac29c111dd747d3af2f7b6766db066801267b",
+      "reason": "Former unattended grouped visual fixture and workflow panel are retired; old owner grouped supplier/cost and restricted staff browser assertions retained verbatim at the pinned revision. Current source-bound groupings are checked by native recording, current browser owner/foreign historical negotiation and evidence views and staff cost redaction retained.",
+      "successor": "tests/e2e/negotiation.spec.ts",
+      "historicalCommand": "Run old isolated Playwright tests/e2e/argus-unattended.spec.ts at the sealed revision using its original preparer/fixture.",
+      "historicalDeclarations": [
+        "owner sees grouped supplier threads, evidence and cost breakdown",
+        "restricted staff role cannot see supplier costs or policy controls"
+      ],
+      "currentDeclarations": []
+    },
+    "tests/e2e/owner-work-queue.spec.ts": {
+      "sourceSha256": "7bdbc38d55507624e9c418ef9ea7de20b2bd60e9e00c5f3544af60391e83aa63",
+      "reason": "Former dashboard next-actions queue and deleted manual-demo approval seeder are no longer current UI. Prior six queue/browser count and mobile assertions remain historical only; current approval categories, dashboard navigation, owner/staff separation, mobile checks are separate current browser contracts. The literal prior owner queue panel is an unsupported retired UI, not a current passed page.",
+      "successor": "tests/e2e/argus-approvals.spec.ts",
+      "historicalCommand": "Run old isolated Playwright tests/e2e/owner-work-queue.spec.ts at the sealed revision using its original preparer/fixture.",
+      "historicalDeclarations": [
+        "owner dashboard shows one live next action per deal",
+        "commercial counts reconcile with the database",
+        "each next action opens a working page for its own record",
+        "queue does not change on refresh",
+        "staff sees the team attention list, not the owner queue",
+        "owner queue stays usable at 390x844"
+      ],
+      "currentDeclarations": []
+    },
+    "tests/e2e/orchestrator-brief.spec.ts": {
+      "sourceSha256": "e04baec8af0bfc03e1693565477cee489d630c7b1cfb6d5c406269b3ecf7b245",
+      "reason": "Former owner decision package UI depends on the removed legacy orchestration. Current agent-native ordinary supplier evidence and customer/PO approvals tested in recording and separate browser historical originals. Old manual brief decision is no longer commercial release authority.",
+      "successor": "tests/procurement-responses-native.test.ts",
+      "historicalCommand": "Run old isolated Playwright tests/e2e/orchestrator-brief.spec.ts at the sealed revision using its original preparer/fixture.",
+      "historicalDeclarations": [
+        "owner sees one procurement brief and can decide"
+      ],
+      "currentDeclarations": []
+    },
+    "tests/e2e/procurement-email-flow.spec.ts": {
+      "sourceSha256": "d706ff348399ce4b1c01ffa3c830836f20ee87eff4cc7d4b2244f45c1d77cf62",
+      "reason": "Former buying/Assistant decision and legacy synthetic supplier conversation orchestration is retired. Current native original intake, verified grouped RFQ, ordinary source-bound offer/reply and both final approvals are separately tested by recording; existing decision/source history remains read-only.",
+      "successor": "tests/procurement-responses-native.test.ts",
+      "historicalCommand": "Run old isolated Playwright tests/e2e/procurement-email-flow.spec.ts at the sealed revision using its original preparer/fixture.",
+      "historicalDeclarations": [
+        "buyer email starts one purchase and the owner decides in Assistant"
+      ],
+      "currentDeclarations": []
+    },
+    "tests/e2e/verbal-confirmation.spec.ts": {
+      "sourceSha256": "3db03d1f0609c601d294cb6c494d62f8ef4302a2f3e22d84c23cf6a7efd82448",
+      "reason": "Former manual owner verbal deal promotion/legacy confirmation workflow is retired. Exact supplier authenticated document/ordinary reply and changed/old/partial terms rejection are native recording contracts. Original seven manual verbal exact and discrepancy assertions remain historical; native verbal promotion is unsupported, not equivalent or a current pass.",
+      "successor": "tests/native-supplier-document-acceptance-parity.test.ts",
+      "historicalCommand": "Run old isolated Playwright tests/e2e/verbal-confirmation.spec.ts at the sealed revision using its original preparer/fixture.",
+      "historicalDeclarations": [
+        "exact match confirms the verbal deal and shows written evidence in Assistant",
+        "changed quantity leaves the deal pending",
+        "changed price leaves the deal pending",
+        "missing currency leaves the deal pending",
+        "missing scope leaves the deal pending",
+        "a reply to an older offer cannot confirm a revised one",
+        "Assistant shows a verbal discrepancy reason in the browser"
+      ],
+      "currentDeclarations": []
+    }
+  }
+}

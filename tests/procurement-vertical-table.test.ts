@@ -24,8 +24,8 @@ describe("explicit vertical demand cells retain literal roles",()=>{
  it("retains an explicitly singular additional description without treating component count as ordered amount",()=>{
   const p=parsePlaintextDemandTable(spaced);expect(p.scope).toBe("recognized");expect(p.rows).toHaveLength(1);expect(p.rows[0]).toMatchObject({description:"A-300 Valve assembly Additional description - SS316 with 2 nuts",quantityText:"12",unitText:"PCS"});
  });
- it("holds unsupported units without dropping the independent row from pending scope",()=>{
-  const p=parsePlaintextDemandTable(fixed.replace("7\nPCS","7\nZZZ"));expect(p.scope).toBe("recognized");expect(p.rows).toHaveLength(1);expect(p.unresolved).toEqual([16]);expect(p.claimedLines).toContain(21);expect(p.ownerByLine).toContainEqual({sourceLine:21,owner:16});
+ it("retains exact unsupported unit wording on its independent row, without converting the unit",()=>{
+  const p=parsePlaintextDemandTable(fixed.replace("7\nPCS","7\nZZZ"));expect(p.scope).toBe("recognized");expect(p.rows).toHaveLength(2);expect(p.rows[1]).toMatchObject({sourceLine:16,quantityText:"7",unitText:"ZZZ",unitUnresolved:true});expect(procurementTableUnit(p.rows[1].unitText)).toBeNull();expect(p.unresolved).toEqual([]);expect(p.claimedLines).toContain(21);expect(p.ownerByLine).toContainEqual({sourceLine:21,owner:16});
  });
  it("retains opaque packaging codes only as exact typed units, no implicit factors or legacy promotion",()=>{
   const p=parsePlaintextDemandTable(fixed.replace("20\nPCS","20\nROL").replace("7\nPCS","7\nPAC"));expect(p.scope).toBe("recognized");expect(p.rows.map(r=>r.unitText)).toEqual(["ROL","PAC"]);
@@ -60,7 +60,7 @@ describe("explicit vertical demand cells retain literal roles",()=>{
   expect(parsePlaintextDemandTable("Please quote:\nClamp\n22\nPCS").scope).toBe("none");const separate=parsePlaintextDemandTable("Please quote:\nPR NO\nPR line item\nBPN\nQTY\nOUM\nDESCP\n110\n1\n102\n5\nPCS\nGasket\n\nGasket detail grade SS316");expect(separate.scope).toBe("ambiguous");expect(separate.unresolved).toEqual([2]);expect(separate.rows).toHaveLength(0);
  });
 });
-it.skipIf(process.env.ARGUS_VERTICAL_TABLE_PROOF!=="1")("persists exact independently proposed native rows without duplicate replay, and leaves unsupported row unresolved",async()=>{
+it.skipIf(process.env.ARGUS_VERTICAL_TABLE_PROOF!=="1")("persists exact independently proposed native rows without duplicate replay, and retains unsupported unit as unknown",async()=>{
  const u=new URL(process.env.DATABASE_URL??"invalid://none");if(u.hostname!=="127.0.0.1"||!/^\/argus_vt_[0-9a-f]{12}_test_/.test(u.pathname)||process.env.ARGUS_TRANSPORT!=="recording"||!process.env.NODE_OPTIONS?.includes("integration-net-fence.cjs"))throw Error("Fenced disposable DB required");
  const fetch=vi.spyOn(globalThis,"fetch").mockImplementation(async()=>{throw Error("No network permitted")});
  try{const org=(await rawDb.organization.create({data:{slug:"vertical-"+randomUUID(),name:"Synthetic exact rows"}})).id;
@@ -85,7 +85,12 @@ it.skipIf(process.env.ARGUS_VERTICAL_TABLE_PROOF!=="1")("persists exact independ
   await checkCore(part,8,"Valve assembly Includes 2 washers","Maker A PX-41 Valve assembly Includes 2 washers","30","PCS",["Valve assembly","Maker B PX-41 Valve assembly Includes 2 washers","PX-41 Valve assembly Includes 2 washers","Valve assembly Includes 2 washers EXTRA"]);
   await checkCore(spaced,16,"Valve assembly — SS316 with 2 nuts","A-300 Valve assembly Additional description - SS316 with 2 nuts","12","PCS",["Valve assembly — SS316","Valve assembly / SS316 with 2 nuts","A-301 Valve assembly Additional description - SS316 with 2 nuts"]);
   const duplicate=part.replace("Clamp 10 mm\n12 SET","Valve assembly\nIncludes 2 washers\n30 PCS");expect(parsePlaintextDemandTable(duplicate).rows.every(r=>!r.literalCoreAlternatives)).toBe(true);
-expect((await db.$transaction(tx=>sourceWorklist(tx,org,e.id,src,null))).pendingSourceLines).toEqual([16]);expect(await db.approval.count()).toBe(0);expect(await db.supplierThread.count()).toBe(0);
+expect((await db.$transaction(tx=>sourceWorklist(tx,org,e.id,src,null))).pendingSourceLines).toEqual([16]);
+  const proposal={sourceId:src.sourceId,sourceVersion:src.sourceVersion,rows:[{sourceLine:16,description:"A113 Anchor M12",quantityText:"7",unitText:"ZZZ"}]};
+  expect((await db.$transaction(tx=>saveBodyDemand(tx,org,e.id,src,{...proposal,rows:[{...proposal.rows[0],unitText:"PCS"}]}))).ok).toBe(false);
+  const unresolved=await db.$transaction(tx=>saveBodyDemand(tx,org,e.id,src,proposal));expect(unresolved.ok).toBe(true);expect((await db.$transaction(tx=>saveBodyDemand(tx,org,e.id,src,proposal))).recordIds).toEqual(unresolved.recordIds);
+  const unknown=await db.enquiryItem.findUniqueOrThrow({where:{id:unresolved.recordIds[0]}});expect(unknown).toMatchObject({quantity:7,unit:null,sourceRef:"message:"+src.sourceId+"#L16-L22"});expect(JSON.parse(unknown.extractedJson!).bodyTableProof).toMatchObject({unitText:"ZZZ",unitUnresolved:true});
+  expect((await db.$transaction(tx=>sourceWorklist(tx,org,e.id,src,null))).pendingSourceLines).toEqual([]);expect(await db.approval.count()).toBe(0);expect(await db.supplierThread.count()).toBe(0);
  });expect(fetch).not.toHaveBeenCalled();expect(getRecordedTransportMessages()).toHaveLength(0);
  }finally{fetch.mockRestore();await rawDb.$disconnect();}
 });

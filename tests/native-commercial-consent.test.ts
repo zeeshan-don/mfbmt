@@ -6,6 +6,7 @@ import {encryptSecret} from "../src/lib/crypto";
 import {nativeReadingPreview,provisionNativeReading,readVerifiedPausedSalesConsent,pausedSalesReadingPreview,provisionPausedSalesReading} from "../src/lib/procurement/existingTenantIntakePolicy";
 import {nativeCommercialConsentKey,nativeCommercialPreview,nativeCommercialTermsFromForm,provisionNativeCommercialConsent,readEffectiveNativePolicy,revokeNativeCommercialConsent} from "../src/lib/procurement/nativeCommercialConsent";
 import {saveSourcingPolicy} from "../src/lib/unattended/policy";
+import {readWorkspaceAutomationReadiness} from "../src/lib/automation/workspaceReadiness";
 import {setVerifiedOutreachPolicy,nativeSupplierOutreachSetup} from "../src/lib/procurement/durableOutreachOwner";
 import {STANDING_OUTREACH_POLICY_KEY,standingOutreachPolicySchema} from "../src/lib/procurement/durableOutreachGrant";
 
@@ -52,6 +53,19 @@ it("preserves independently audited reading/pause, binds commercial terms and ex
  expect(await tenant(org,()=>db.sourcingPolicy.findFirst({where:{organizationId:org}}))).toMatchObject({pausedAt:policy.pausedAt,outreachEnabled:false,purchasingEnabled:false,customerQuotingEnabled:false});
  expect(await tenant(org,()=>db.outboundMessage.count())).toBe(0);expect(await tenant(org,()=>db.approval.count())).toBe(0);expect(await tenant(org,()=>db.purchaseOrder.count())).toBe(0);
  expect(await tenant(org,()=>db.auditLog.count({where:{organizationId:org,action:"procurement.native_commercial_authorized"}}))).toBe(1);
+ // The normal owner can edit already-active defaults directly; no revoke or
+ // pause/unpause cycle, no widened mailbox or outreach permission.
+ const editPreview=await nativeCommercialPreview(actor);expect(editPreview?.status).toBe("READY");
+ const edit=form(editPreview!.stamp);edit.set("customerPayment","NET 45");edit.set("customerValidityDays","10");
+ expect(await provisionNativeCommercialConsent({...actor,role:"STAFF"},edit)).toBe("DENIED");
+ expect(await provisionNativeCommercialConsent(actor,edit)).toBe("READY");
+ expect(await read()).toMatchObject({allowCommercialData:true,customerQuoteTerms:{payment:"NET 45",validHours:240,extraDays:2}});
+ expect(await provisionNativeCommercialConsent(actor,form(editPreview!.stamp))).toBe("CHANGED");
+ expect(await read()).toMatchObject({customerQuoteTerms:{payment:"NET 45",validHours:240}});
+ expect(await tenant(org,()=>db.auditLog.count({where:{organizationId:org,action:"procurement.native_commercial_authorized"}}))).toBe(2);
+ expect(await tenant(org,()=>db.sourcingPolicy.findFirst({where:{organizationId:org}}))).toMatchObject({pausedAt:policy.pausedAt,outreachEnabled:false});
+ expect(await tenant(org,()=>db.outboundMessage.count())).toBe(0);
+ expect(await tenant(org,()=>db.approval.count())).toBe(0);
  await tenant(org,()=>db.pricingRule.update({where:{id:rule.id},data:{value:14}}));expect(await read()).toMatchObject({allowCommercialData:false,allowFirmCommercialEvidence:false,allowProcurementDocuments:false});
  expect(await nativeCommercialPreview(actor)).toMatchObject({status:"REVIEW"});
  expect(await revokeNativeCommercialConsent(actor)).toBe(true);expect(await read()).toMatchObject({allowCommercialData:false});
@@ -100,6 +114,10 @@ it("one normal owner confirmation activates only bounded nonbinding RFQs and sep
  expect(after).toMatchObject({outreachEnabled:true,followUpEnabled:true,negotiationEnabled:true,maxNegotiationRounds:1,customerQuotingEnabled:false,purchasingEnabled:false,commercialWorkflow:"OWNER_APPROVAL",pausedAt:null,version:before.version+1,maxEnquiryExposureAed:before.maxEnquiryExposureAed});
  expect(standingOutreachPolicySchema.parse(JSON.parse((await saved())!.value))).toMatchObject({enabled:true,mailboxConnectionId:proc.id,kinds:["RFQ_INITIAL","NEGOTIATION","REMINDER"],reminderDelayHours:3,maxRecipientsPerEnquiry:3,maxSendsPerEnquiry:6,maxSendsPerDay:30});
  expect(await nativeSupplierOutreachSetup(actor)).toMatchObject({status:"AUTHORIZED",negotiation:true,reminderDelayHours:3});
+ expect(await readWorkspaceAutomationReadiness(actor)).toEqual({supplierOutreach:true,supplierNegotiation:true,supplierReminder:true,commercialDrafts:true});
+ expect(await readWorkspaceAutomationReadiness({...actor,role:"STAFF"})).toBeNull();
+ await tenant(org,()=>db.pricingRule.updateMany({where:{organizationId:org,isActive:true},data:{isActive:false}}));
+ expect(await readWorkspaceAutomationReadiness(actor)).toEqual({supplierOutreach:true,supplierNegotiation:false,supplierReminder:true,commercialDrafts:false});
  const revoke=new FormData();revoke.set("mode","revoke");expect(await setVerifiedOutreachPolicy(actor,revoke)).toMatchObject({ok:true,enabled:false});
  const stopped=await saved();expect(JSON.parse(stopped!.value).enabled).toBe(false);
  expect(await nativeSupplierOutreachSetup(actor)).toMatchObject({status:"NEEDS_AUTHORIZATION"});

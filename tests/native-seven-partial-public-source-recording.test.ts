@@ -5,6 +5,7 @@ import {runWithTenant} from "../src/lib/tenant";
 import {nativeReadingPreview,provisionNativeReading} from "../src/lib/procurement/existingTenantIntakePolicy";
 import {setVerifiedOutreachPolicy} from "../src/lib/procurement/durableOutreachOwner";
 import {saveMailboxConnection} from "../src/lib/email/mailboxes";
+import {saveWorkspaceAutomationConfig} from "../src/lib/automation/workspaceControls";
 import {ingestInboundMessage} from "../src/lib/workflow/enquiry";
 import {runNextJob} from "../src/lib/workflow/process";
 import {enqueueJob} from "../src/lib/workflow/jobs";
@@ -43,6 +44,7 @@ it.each(["all-partial","generic-original","reference-only","inaccessible","wrong
   await db.sourcingPolicy.create({data:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",outreachEnabled:true,followUpEnabled:false,negotiationEnabled:false,escalationJson:JSON.stringify({allowFreshSearch:!positive,optionInventoryBindings:bindings})}});
   await db.appSetting.create({data:{organizationId:org,key:"commercial.limits",value:JSON.stringify({monthlyAiBudgetAed:100,webSearchEnabled:!positive})}});
   const boxes=[];for(const [role,address] of [["SALES",sales],["PROCUREMENT",proc]] as const)boxes.push(await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:"fixture-"+role,sendingEnabled:role==="PROCUREMENT",grantedScopes:["https://www.googleapis.com/auth/gmail.readonly",...(role==="PROCUREMENT"?["https://www.googleapis.com/auth/gmail.send"]:[])]},secrets:{ACCESS_TOKEN:"fixture-only",REFRESH_TOKEN:"fixture-only",EXPIRES_AT:String(Date.now()+3600000)}}));
+  if(positive)expect((await saveWorkspaceAutomationConfig({sourcing:"auto",mail:"auto",negotiation:"off"},{id:owner.id,label:"Fixture owner",role:"OWNER"},org)).config).toMatchObject({mail:"auto",negotiation:"off"});
   const preview=await nativeReadingPreview(actor);expect(preview).toMatchObject({status:"AUTHORIZE",webResearch:!positive});expect(await provisionNativeReading(actor,preview!.stamp,true)).toBe("READY");
   const form=new FormData();for(const [k,v] of Object.entries({mode:"enable",mailboxConnectionId:boxes[1].id,maxRecipientsPerEnquiry:"1",maxSendsPerEnquiry:"1",maxSendsPerDay:"5",validDays:"1",confirm:"yes",negotiation:"no",preliminaryOptions:"no"}))form.set(k,v);
   expect(await setVerifiedOutreachPolicy(actor,form)).toMatchObject({ok:true,enabled:true});
@@ -55,7 +57,9 @@ it.each(["all-partial","generic-original","reference-only","inaccessible","wrong
    if(q.tools.some((t:{type:string})=>t.type==="web_search")){expect(positive).toBe(false);hosted++;expect(q.input).not.toMatch(/16X70|M20X40|16X60|@/i);return Response.json({id:"hosted"+hosted,status:"completed",usage:{input_tokens:25,output_tokens:10},output:[{type:"web_search_call",status:"completed",action:{type:"search",sources:[{type:"url",url:listing}]}}]});}
    const frame=JSON.parse(q.input.filter((v:{role?:string;content?:string})=>v.role==="user"&&v.content?.startsWith('{"task"')).at(-1).content),event=frame.events[0],action=steps[actions.length];version=event.version;
    const prior=q.input.findLast((v:{type?:string})=>v.type==="function_call_output"),out=prior&&typeof prior.output==="string"?JSON.parse(prior.output):null;
-   const args:Record<string,unknown>=action==="wait"?(frame.waitDependencies[0]?{dependencyId:frame.waitDependencies[0].dependencyId,wakeOn:frame.waitDependencies[0].wakeOn}:{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"}):{caseEventId:event.id,caseSourceVersion:event.version};
+   const wait=action==="wait"&&positive?frame.waitDependencies?.find((d:{wakeOn:string})=>d.wakeOn==="SUPPLIER_REPLY_RECEIVED"):frame.waitDependencies?.[0];
+   if(action==="wait"&&positive)expect(wait,JSON.stringify(frame.waitDependencies)).toBeTruthy();
+   const args:Record<string,unknown>=action==="wait"?(wait?{dependencyId:wait.dependencyId,wakeOn:wait.wakeOn}:{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"}):{caseEventId:event.id,caseSourceVersion:event.version};
    if(action==="record_case_disposition")Object.assign(args,{disposition:"DEMAND",sourceQuote:intro});
    if(action==="save_extracted_demand")Object.assign(args,{sourceId:event.id,sourceVersion:event.version,rows:expected.map(([description,qty],i)=>({sourceLine:i+5,description,quantityText:String(qty),unitText:"NOS"}))});
    if(["get_inventory_coverage","research_public_supplier_leads","research_supplier_candidates"].includes(action))Object.assign(args,{lineIds:frame.facts.stockRows.map((r:{lineId:string})=>r.lineId)});

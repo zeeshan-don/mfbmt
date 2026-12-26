@@ -16,7 +16,7 @@ vi.mock("../src/lib/db", () => ({
     sourcingEvent: { create: mocks.event },
     $transaction: mocks.tx,
   },
-  rawDb: {},
+  rawDb: { sourcingPolicy: { findUnique: mocks.policy }, appSetting: { findUnique: async () => null } },
 }));
 vi.mock("../src/lib/email/mailboxes", async (original) => ({
   ...await original<typeof import("../src/lib/email/mailboxes")>(),
@@ -43,7 +43,7 @@ const fixture = (kind: string) => ({
 
 beforeEach(() => {
   vi.resetAllMocks();
-  mocks.policy.mockResolvedValue({ commercialWorkflow: "OWNER_APPROVAL", pausedAt: null });
+  mocks.policy.mockResolvedValue({ organizationId: "organization", commercialWorkflow: "OWNER_APPROVAL", pausedAt: null });
   mocks.event.mockResolvedValue(undefined);
 });
 
@@ -67,7 +67,7 @@ describe("commercial dispatch authoritative recipient", () => {
 
   it("uses the normalized accepted sales order address but rechecks it before claiming", async () => {
     const message = { ...fixture("CUSTOMER_INVOICE"), outboundMessageId: "invoice-outbound" };
-    mocks.messages.mockResolvedValue([message]);
+    mocks.messages.mockResolvedValueOnce([message]).mockResolvedValueOnce([]);
     mocks.invoice.mockResolvedValue({
       id: "document", status: "ISSUED", invoiceDate: new Date("2026-12-19"), lines: [], total: 10,
       salesOrder: { customerEmail: " " + queuedRecipient.toUpperCase() + " " },
@@ -84,9 +84,10 @@ describe("commercial dispatch authoritative recipient", () => {
       $queryRaw: mocks.claim,
     }));
 
-    await expect(dispatchPendingForEnquiry("enquiry")).resolves.toMatchObject({ blocked: 1, attempted: 0, sent: 0 });
+    await expect(dispatchPendingForEnquiry("enquiry", { exactCommercialOperationKey: message.operationKey })).resolves.toMatchObject({ blocked: 1, attempted: 0, sent: 0 });
     expect(mocks.approve).toHaveBeenCalledWith(expect.objectContaining({ type: "CUSTOMER_INVOICE", currentRecipient: queuedRecipient }));
     expect(readCurrentInvoice).toHaveBeenCalledOnce();
+    expect(mocks.messages).toHaveBeenNthCalledWith(1, expect.objectContaining({ where: expect.objectContaining({ enquiryId: "enquiry", operationKey: message.operationKey }) }));
     expect(updateOutbox).toHaveBeenCalledWith(expect.objectContaining({
       data: { status: "CANCELLED", lastError: expect.stringMatching(/recipient changed/i) },
     }));

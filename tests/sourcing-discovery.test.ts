@@ -11,9 +11,6 @@ import {
   supplierIdentity,
 } from "../src/lib/sourcing/classification";
 import { matchProduct } from "../src/lib/inventory/matching";
-import { runSourcingForItem } from "../src/lib/sourcing/engine";
-import { parseJson } from "../src/lib/json";
-import { parseFastenerSpec } from "../src/lib/fasteners/spec";
 
 const RUN = randomUUID().slice(0, 8);
 const organizationIds: string[] = [];
@@ -48,52 +45,7 @@ const context = {
   fetchPages: false,
 };
 
-describe("risk-based sourcing for photographed fasteners", () => {
-  it("runs a threaded rod whose material still needs confirmation instead of leaving it queued", async () => {
-    const org = await makeOrganization("rod");
-    const result = await runWithTenant({ organizationId: org, source: "test" }, async () => {
-      const description = "THREADED ROD PART NO: NT33008 SIZE 8 MM 3 METER LENGTH EG Finish";
-      const spec = parseFastenerSpec({ description });
-      const enquiry = await rawDb.enquiry.create({
-        data: {
-          organizationId: org,
-          publicRef: `ENQ-ROD-${RUN}`,
-          channel: "MANUAL",
-          rawText: description,
-          status: "SOURCING",
-        },
-      });
-      const item = await rawDb.enquiryItem.create({
-        data: {
-          organizationId: org,
-          enquiryId: enquiry.id,
-          description,
-          category: "Industrial Fasteners",
-          size: spec.diameter,
-          unit: "pcs",
-          quantity: 1600,
-          quantityToSource: 1600,
-          missingFields: JSON.stringify(["Material", "Property class"]),
-          reviewStatus: "NEEDS_CLARIFICATION",
-          fastenerSpecJson: JSON.stringify(spec),
-          fastenerType: spec.type,
-          diameter: spec.diameter,
-          threadSeries: spec.threadSeries,
-          lengthMm: spec.lengthMm,
-          finish: spec.finish,
-        },
-      });
-      const run = await runSourcingForItem(item.id);
-      const stored = await rawDb.enquiryItem.findUnique({ where: { id: item.id } });
-      return { run, stored };
-    });
 
-    expect(result.run.status).not.toBe("SKIPPED");
-    expect(result.run.message).not.toMatch(/more product details/i);
-    expect(result.stored?.sourcingStatus).not.toBe("NOT_STARTED");
-    expect(result.stored?.sourcingStatus).not.toBe("QUEUED");
-  });
-});
 
 afterAll(async () => {
   await rawDb.organization.deleteMany({ where: { id: { in: organizationIds } } });
@@ -260,62 +212,3 @@ describe("internal supplier directory", () => {
   });
 });
 
-describe("sourcing run reporting", () => {
-  it("counts suppliers with evidence and records exact matches truthfully", async () => {
-    const org = await makeOrganization("run");
-    const result = await runWithTenant({ organizationId: org, source: "test" }, async () => {
-      const supplier = await rawDb.supplier.create({
-        data: { organizationId: org, name: "Recorded Supplier", status: "ACTIVE" },
-      });
-      await rawDb.supplierProduct.create({
-        data: {
-          organizationId: org,
-          supplierId: supplier.id,
-          title: "Elbow 1 inch SS316",
-          specs: JSON.stringify({ material: "SS316", size: "1 inch" }),
-          unitPrice: 10,
-          currency: "AED",
-        },
-      });
-      const enquiry = await rawDb.enquiry.create({
-        data: {
-          organizationId: org,
-          publicRef: `ENQ-SRC-${RUN}`,
-          channel: "MANUAL",
-          rawText: "Elbow 1 inch SS316",
-          status: "SOURCING",
-        },
-      });
-      const item = await rawDb.enquiryItem.create({
-        data: {
-          organizationId: org,
-          enquiryId: enquiry.id,
-          description: "Elbow 1 inch SS316",
-          category: "Stainless Steel Fittings",
-          material: "SS316",
-          size: "1 inch",
-          unit: "pcs",
-          quantity: 5,
-          quantityToSource: 5,
-          missingFields: "[]",
-        },
-      });
-      const run = await runSourcingForItem(item.id);
-      const session = await rawDb.searchSession.findFirst({
-        where: { enquiryItemId: item.id },
-        orderBy: { startedAt: "desc" },
-      });
-      return { run, session };
-    });
-
-    expect(result.run.offers).toBeGreaterThan(0);
-    expect(result.run.suppliers).toBe(1);
-    const summary = parseJson<Record<string, number>>(result.session?.summaryJson ?? "{}", {});
-    expect(summary.suppliersWithEvidence).toBe(1);
-    expect(summary.supplierCandidates).toBe(1);
-    expect(summary.exactMatches).toBe(1);
-    expect(summary.existingSupplierRecords).toBe(1);
-    expect(summary.noMatchResults).toBe(0);
-    expect(result.session?.status).not.toBe("FAILED");
-  });
-});

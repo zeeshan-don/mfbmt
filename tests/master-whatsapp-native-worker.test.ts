@@ -11,7 +11,7 @@ import { runWithTenant } from "../src/lib/tenant";
 import { runNextJob } from "../src/lib/workflow/process";
 import { getOwnerWorkQueue } from "../src/lib/workflow/ownerWorkQueue";
 import { getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
-import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
+import { assertIsolatedTestEnvironment } from "./acceptance/isolated-environment";
 
 const path="http://127.0.0.1/api/webhooks/whatsapp";
 const phone="12025550107", accountA="100000000000001", accountB="100000000000002";

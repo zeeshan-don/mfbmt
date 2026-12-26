@@ -2,15 +2,16 @@ import { createHash, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { rawDb, db } from "../src/lib/db";
 import { runWithTenant } from "../src/lib/tenant";
-import { saveSourcingPolicy, getSourcingPolicy } from "../src/lib/unattended/policy";
+import { saveSourcingPolicy, getSourcingPolicy, customerQuotingPermission, purchasingPermission } from "../src/lib/unattended/policy";
+import { activePreliminaryPolicy, activeReminderPolicy, currentDurableOutreachGrant, durablePlanningScope, STANDING_OUTREACH_POLICY_KEY } from "../src/lib/procurement/durableOutreachGrant";
 import { setSourcingClock } from "../src/lib/unattended/clock";
-import { enqueueUnattendedMessage, dispatchPendingForEnquiry, retryFailedSafeMessage, reconcileUncertainSourcingMessage } from "../src/lib/unattended/planning";
+import { dispatchPendingForEnquiry, retryFailedSafeMessage, reconcileUncertainSourcingMessage } from "../src/lib/unattended/planning";
 import { configureRecordingTransport, getRecordedTransportMessages, getRecordingProviderReceipts, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
 import { ingestInboundMessage, processInboundMessage } from "../src/lib/workflow/enquiry";
 import { saveMailboxConnection } from "../src/lib/email/mailboxes";
-import { formatSupplierRfq } from "../src/lib/unattended/supplierRfq";
-import { runSourcingAcceptance, assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
-import { FIXTURE_NOW } from "./fixtures/argus-unattended";
+import {nativeFrozenRfqFixture} from "./fixtures/nativeRfqDraft";
+import { assertIsolatedTestEnvironment } from "./acceptance/isolated-environment";
+
 
 afterEach(() => {
   configureRecordingTransport(null);
@@ -36,116 +37,79 @@ async function newTenant(label: string) {
 async function seedingMessage(suffix: string, mode: "record" | "fail" | "uncertain" | "record_fail_after_zero") {
   const { org, runId } = await newTenant(`argus-adv-${suffix}`);
   return runWithTenant({ organizationId: org.id, source: "test" }, async () => {
-    setSourcingClock(FIXTURE_NOW);
-    configureRecordingTransport(mode === "record_fail_after_zero" ? { mode: "record", failAfter: 0 } : { mode });
-    const policy = await saveSourcingPolicy({
-      outreachEnabled: true,
-      followUpEnabled: true,
-      negotiationEnabled: true,
-      customerQuotingEnabled: false,
-      purchasingEnabled: false,
-      resaleMode: false,
-      maxItemsPerEnquiry: 50,
-      maxNegotiationRounds: 1,
-      paused: false,
-    });
-    if (suffix === "uncertain" || suffix === "fail") {
-      const fixtureMailboxes = [
-        {role:"SALES", provider:"GMAIL", address:"sales@native-rfq-fixture.test",
-          grantedScopes:["https://www.googleapis.com/auth/gmail.send"]},
-        {role:"PROCUREMENT", provider:"MICROSOFT365", address:"procurement@native-rfq-fixture.test",
-          grantedScopes:["Mail.Send"]},
-      ] as const;
-      for (const {role,provider,address,grantedScopes} of fixtureMailboxes) {
-        await saveMailboxConnection({role,provider,address,status:"CONNECTED",
-          config:{accountEmail:address,sendingEnabled:true,grantedScopes:[...grantedScopes]},
-          secrets:{ACCESS_TOKEN:"offline-fixture-" + role, EXPIRES_AT:String(Date.now()+600_000)}});
-      }
-    }
-    const supplier = await db.supplier.create({
-      data: { name: `Supplier ${suffix}`, email: `supplier-${suffix}-${runId}@example.test`, status: "ACTIVE", identityStatus: "VERIFIED" },
-    });
-    const enquiry = await db.enquiry.create({
-      data: {
-        publicRef: `ADV-${suffix}-${runId}`,
-        channel: "MANUAL",
-        rawText: "Adversarial test enquiry",
-        currency: "AED",
-        status: "READY",
-      },
-    });
-    const description = "2 inch Class 600 wafer check valve API 594, ASTM A351 CF3M";
-    const quantity = 4;
-    const unit = "pcs";
-    const item = await db.enquiryItem.create({
-      data: {
-        enquiryId: enquiry.id, lineNo: 1, description, quantity, unit,
-        quantityToSource: quantity, reviewStatus: "CONFIRMED",
-      },
-    });
-    const thread = await db.supplierThread.create({
-      data: {
-        enquiryId: enquiry.id,
-        supplierId: supplier.id,
-        supplierEmail: supplier.email!,
-        status: "OPEN",
-        token: `tok-${suffix}-${runId}`,
-        correlationToken: randomUUID().replaceAll("-", "").slice(0, 24),
-        lines: { create: { organizationId: org.id, enquiryItemId: item.id, lineNo: item.lineNo, requestedQty: quantity, unit } },
-      },
-    });
-    const draft = formatSupplierRfq({
-      supplierName: supplier.name, enquiryPublicRef: enquiry.publicRef, correlationToken: thread.correlationToken,
-      amendment: false, lines: [{ lineNo: item.lineNo, description, quantity, unit }],
-    });
-    const enqueued = await enqueueUnattendedMessage({
-      enquiryId: enquiry.id,
-      threadId: thread.id,
-      kind: "RFQ_INITIAL",
-      round: 1,
-      operationKey: `adv-${suffix}-${runId}:rfq`,
-      recipient: supplier.email!,
-      subject: draft.subject,
-      body: draft.body,
-      policyVersion: policy.version,
-      decision: { test: true, rfqLineSnapshot: [{
-        enquiryItemId: item.id, lineNo: item.lineNo, description, quantity, unit, toSource: quantity, fromStock: 0,
-      }] },
-    });
-    return { org, enquiry, supplier, thread, policy, enqueued, runId };
+    const native=await nativeFrozenRfqFixture(org.id);
+    const enquiry=await db.enquiry.findUniqueOrThrow({where:{id:native.enquiryId}}),supplier=await db.supplier.findUniqueOrThrow({where:{id:native.vendorId}}),message=await db.sourcingMessage.findUniqueOrThrow({where:{id:native.messageId}});
+    const policy=await db.sourcingPolicy.findUniqueOrThrow({where:{organizationId:org.id}});
+    const thread=await db.supplierThread.findUniqueOrThrow({where:{id:message.threadId!}});
+    configureRecordingTransport(mode === "record_fail_after_zero" ? {mode:"record",failAfter:0} : {mode});
+    return {org,enquiry,supplier,thread,policy,enqueued:{message},runId,operationKey:message.operationKey,procurement:native.procurement,ownerId:native.ownerId};
   });
 }
 
 describe("Argus standing permissions, outbox safety and revocation", () => {
-  it("creates a new policy with every consequential live permission disabled", async () => {
+  it("defaults to eligible automation without a mailbox or owner outreach grant and keeps both commercial approvals", async () => {
+    resetRecordedTransportMessages();
     const { org } = await newTenant("argus-defaults");
     await runWithTenant({ organizationId: org.id, source: "test" }, async () => {
       const policy = await saveSourcingPolicy({});
-      expect(policy.outreachEnabled).toBe(false);
-      expect(policy.followUpEnabled).toBe(false);
-      expect(policy.negotiationEnabled).toBe(false);
+      expect(policy.outreachEnabled).toBe(true);
+      expect(policy.followUpEnabled).toBe(true);
+      expect(policy.negotiationEnabled).toBe(true);
       expect(policy.customerQuotingEnabled).toBe(false);
       expect(policy.purchasingEnabled).toBe(false);
       expect(policy.resaleMode).toBe(false);
+      expect(policy.commercialWorkflow).toBe("OWNER_APPROVAL");
+      expect(customerQuotingPermission(policy)).toMatchObject({allowed:false});
+      expect(purchasingPermission(policy)).toMatchObject({allowed:false});
+      // Default business-policy eligibility is not owner-authorized mail.
+      // No live grant, mailbox, preliminary/follow-up authority, outbox or
+      // commercial effect may be fabricated by these default flags.
+      expect(await db.mailboxConnection.count({where:{organizationId:org.id}})).toBe(0);
+      expect(await db.appSetting.count({where:{organizationId:org.id,key:STANDING_OUTREACH_POLICY_KEY}})).toBe(0);
+      await expect(activePreliminaryPolicy(db,org.id)).resolves.toBeNull();
+      await expect(activeReminderPolicy(db,org.id)).resolves.toBeNull();
+      for(const kind of ["RFQ_INITIAL","NEGOTIATION","REMINDER"]){
+        await expect(currentDurableOutreachGrant(db,org.id,"no-case",kind,"supplier@fixture.invalid","procurement@fixture.invalid")).resolves.toBeNull();
+      }
+      await expect(durablePlanningScope(db,org.id,"no-case","RFQ_INITIAL")).resolves.toBeNull();
+      expect(await db.outboundMessage.count()).toBe(0);
+      expect(await db.sourcingMessage.count()).toBe(0);
+      expect(await db.customerQuotation.count()).toBe(0);
+      expect(await db.purchaseOrder.count()).toBe(0);
+      expect(getRecordedTransportMessages()).toEqual([]);
     });
   });
 
   it("rechecks permission at send time and does not send after policy revocation", async () => {
+    resetRecordedTransportMessages();
     const seeded = await seedingMessage("revoke", "record");
     await runWithTenant({ organizationId: seeded.org.id, source: "test" }, async () => {
-      await saveSourcingPolicy({ outreachEnabled: false });
-      const dispatched = await dispatchPendingForEnquiry(seeded.enquiry.id);
-      expect(dispatched.sent ?? 0).toBe(0);
-      const message = await db.sourcingMessage.findUniqueOrThrow({ where: { id: seeded.enqueued.message!.id } });
-      expect(message.status).toBe("QUEUED");
-      const outbound = await rawDb.outboundMessage.findFirstOrThrow({ where: { operationKey: `adv-revoke-${seeded.runId}:rfq` } });
-      expect(outbound.status).toBe("PENDING");
-      // Restoring permission lets the same queued row send exactly once.
-      await saveSourcingPolicy({ outreachEnabled: true });
-      const again = await dispatchPendingForEnquiry(seeded.enquiry.id);
-      expect(again.sent).toBe(1);
-      const sent = await db.sourcingMessage.findUniqueOrThrow({ where: { id: seeded.enqueued.message!.id } });
-      expect(sent.status).toBe("SENT");
+      const source = () => db.sourcingMessage.findUniqueOrThrow({where:{id:seeded.enqueued.message.id}});
+      const ledger = () => rawDb.outboundMessage.findFirstOrThrow({where:{organizationId:seeded.org.id,operationKey:seeded.operationKey}});
+      const initial = await source(), initialLedger = await ledger();
+      const exact = {exactRfqMessageIds:[initial.id]};
+      const assertUntouched = async () => {
+        expect(await source()).toMatchObject({id:initial.id,operationKey:initial.operationKey,
+          status:"QUEUED",providerMessageId:null,providerThreadId:null,sentAt:null,policyVersion:initial.policyVersion,
+          recipient:initial.recipient,subject:initial.subject,body:initial.body,attachmentsJson:initial.attachmentsJson,
+          outboundMessageId:initial.outboundMessageId});
+        expect(await ledger()).toMatchObject({id:initialLedger.id,status:"PENDING",attempts:0,claimToken:null,
+          providerMessageId:null,providerThreadId:null,sentAt:null,recipient:initialLedger.recipient,
+          subject:initialLedger.subject,body:initialLedger.body});
+        expect(getRecordedTransportMessages()).toEqual([]);
+        expect(getRecordingProviderReceipts("PROCUREMENT")).toEqual([]);
+        expect(getRecordingProviderReceipts("SALES")).toEqual([]);
+      };
+      const revoked = await saveSourcingPolicy({ outreachEnabled: false });
+      expect(revoked.version).toBeGreaterThan(seeded.policy.version);
+      await expect(dispatchPendingForEnquiry(seeded.enquiry.id,exact)).resolves.toMatchObject({attempted:0,sent:0});
+      await assertUntouched();
+      // A low-level eligibility flag is not renewed authority for a frozen
+      // recipient plan from an older policy epoch.
+      const reenabled = await saveSourcingPolicy({ outreachEnabled: true });
+      expect(reenabled.version).toBeGreaterThan(revoked.version);
+      await expect(dispatchPendingForEnquiry(seeded.enquiry.id,exact)).resolves.toMatchObject({attempted:0,sent:0});
+      await assertUntouched();
     });
   });
 
@@ -153,8 +117,10 @@ describe("Argus standing permissions, outbox safety and revocation", () => {
     resetRecordedTransportMessages();
     const seeded = await seedingMessage("fail", "fail");
     await runWithTenant({ organizationId: seeded.org.id, source: "test" }, async () => {
-      const source = () => db.sourcingMessage.findUniqueOrThrow({where:{id:seeded.enqueued.message!.id}});
-      const failed = await dispatchPendingForEnquiry(seeded.enquiry.id);
+      const source = () => db.sourcingMessage.findUniqueOrThrow({where:{id:seeded.enqueued.message.id}});
+      const ledger = () => rawDb.outboundMessage.findFirstOrThrow({where:{organizationId:seeded.org.id,operationKey:seeded.operationKey}});
+      const exact = {exactRfqMessageIds:[seeded.enqueued.message.id]};
+      const failed = await dispatchPendingForEnquiry(seeded.enquiry.id,exact);
       expect(failed).toMatchObject({attempted:1,sent:0,failedSafe:1,uncertain:0});
       expect(getRecordedTransportMessages()).toMatchObject([
         {kind:"RFQ_INITIAL",mailboxRole:"PROCUREMENT",outcome:"FAILED_SAFE",providerMessageId:null},
@@ -163,18 +129,53 @@ describe("Argus standing permissions, outbox safety and revocation", () => {
       expect(getRecordingProviderReceipts("SALES")).toEqual([]);
       const message = await source();
       expect(message.status).toBe("FAILED_SAFE");
-      await expect(retryFailedSafeMessage({messageId:message.id,actorLabel:"Offline fixture operator"})).resolves.toMatchObject({requeued:true});
-      await saveSourcingPolicy({paused:true});
+      await expect(ledger()).resolves.toMatchObject({status:"FAILED_SAFE",attempts:1,providerMessageId:null,sentAt:null});
+      await expect(retryFailedSafeMessage({messageId:message.id,actorLabel:"Offline fixture operator",actorId:seeded.ownerId})).resolves.toMatchObject({requeued:true});
+      await expect(ledger()).resolves.toMatchObject({status:"PENDING",attempts:1,providerMessageId:null});
+      expect((await db.sourcingPolicy.findUniqueOrThrow({where:{organizationId:seeded.org.id}})).version).toBe(seeded.policy.version);
       configureRecordingTransport({mode:"record"});
-      await expect(dispatchPendingForEnquiry(seeded.enquiry.id)).resolves.toMatchObject({attempted:0,sent:0});
-      await expect(source()).resolves.toMatchObject({status:"QUEUED",providerMessageId:null});
-      expect(getRecordedTransportMessages()).toHaveLength(1);
-      await saveSourcingPolicy({paused:false});
-      await expect(dispatchPendingForEnquiry(seeded.enquiry.id)).resolves.toMatchObject({attempted:1,sent:1});
-      await expect(source()).resolves.toMatchObject({status:"SENT",providerMessageId:expect.stringMatching(/^rec-/)});
+      await expect(dispatchPendingForEnquiry(seeded.enquiry.id,exact)).resolves.toMatchObject({attempted:1,sent:1});
+      await expect(source()).resolves.toMatchObject({status:"SENT",providerMessageId:expect.stringMatching(/^rec-/),operationKey:seeded.operationKey});
+      await expect(ledger()).resolves.toMatchObject({status:"SENT",attempts:2,providerMessageId:expect.stringMatching(/^rec-/)});
+      await expect(dispatchPendingForEnquiry(seeded.enquiry.id,exact)).resolves.toMatchObject({attempted:0,sent:0});
       expect(getRecordingProviderReceipts("PROCUREMENT")).toHaveLength(1);
       expect(getRecordingProviderReceipts("SALES")).toEqual([]);
       expect(getRecordedTransportMessages()).toHaveLength(2);
+    });
+  });
+
+  it("retains a requeued definite failure without resending after pause and stale-policy reenable", async () => {
+    resetRecordedTransportMessages();
+    const seeded = await seedingMessage("stale-retry", "fail");
+    await runWithTenant({ organizationId: seeded.org.id, source: "test" }, async () => {
+      const source = () => db.sourcingMessage.findUniqueOrThrow({where:{id:seeded.enqueued.message.id}});
+      const ledger = () => rawDb.outboundMessage.findFirstOrThrow({where:{organizationId:seeded.org.id,operationKey:seeded.operationKey}});
+      const exact = {exactRfqMessageIds:[seeded.enqueued.message.id]};
+      await expect(dispatchPendingForEnquiry(seeded.enquiry.id,exact)).resolves.toMatchObject({attempted:1,sent:0,failedSafe:1,uncertain:0});
+      const message = await source(), initialLedger = await ledger();
+      expect(message).toMatchObject({status:"FAILED_SAFE",providerMessageId:null});
+      expect(initialLedger).toMatchObject({status:"FAILED_SAFE",attempts:1,providerMessageId:null});
+      await expect(retryFailedSafeMessage({messageId:message.id,actorLabel:"Offline fixture operator",actorId:seeded.ownerId})).resolves.toMatchObject({requeued:true});
+      const attempts = getRecordedTransportMessages();
+      expect(attempts).toMatchObject([{outcome:"FAILED_SAFE",providerMessageId:null}]);
+      const assertHeld = async () => {
+        await expect(dispatchPendingForEnquiry(seeded.enquiry.id,exact)).resolves.toMatchObject({attempted:0,sent:0});
+        await expect(source()).resolves.toMatchObject({id:message.id,status:"QUEUED",operationKey:message.operationKey,
+          providerMessageId:null,providerThreadId:null,sentAt:null,policyVersion:message.policyVersion,
+          recipient:message.recipient,subject:message.subject,body:message.body,attachmentsJson:message.attachmentsJson});
+        await expect(ledger()).resolves.toMatchObject({id:initialLedger.id,status:"PENDING",attempts:1,
+          claimToken:null,providerMessageId:null,providerThreadId:null,sentAt:null});
+        expect(getRecordedTransportMessages()).toEqual(attempts);
+        expect(getRecordingProviderReceipts("PROCUREMENT")).toEqual([]);
+        expect(getRecordingProviderReceipts("SALES")).toEqual([]);
+      };
+      const paused = await saveSourcingPolicy({paused:true});
+      expect(paused.version).toBeGreaterThan(seeded.policy.version);
+      configureRecordingTransport({mode:"record"});
+      await assertHeld();
+      const resumed = await saveSourcingPolicy({paused:false});
+      expect(resumed.version).toBeGreaterThan(paused.version);
+      await assertHeld();
     });
   });
 
@@ -188,22 +189,22 @@ describe("Argus standing permissions, outbox safety and revocation", () => {
     await runWithTenant({ organizationId: seeded.org.id, source: "test" }, async () => {
       const source = () => db.sourcingMessage.findUniqueOrThrow({where:{id:seeded.enqueued.message!.id}});
       const ledger = () => rawDb.outboundMessage.findFirstOrThrow({where:{organizationId:seeded.org.id,
-        operationKey:`adv-uncertain-${seeded.runId}:rfq`}});
-      await expect(dispatchPendingForEnquiry(seeded.enquiry.id)).resolves.toMatchObject({attempted:1,sent:0,failedSafe:0,uncertain:1});
+        operationKey:seeded.operationKey}});
+      await expect(dispatchPendingForEnquiry(seeded.enquiry.id,{exactRfqMessageIds:[seeded.enqueued.message.id]})).resolves.toMatchObject({attempted:1,sent:0,failedSafe:0,uncertain:1});
       await expect(source()).resolves.toMatchObject({status:"UNCERTAIN",providerMessageId:null});
       await expect(ledger()).resolves.toMatchObject({status:"UNKNOWN",attempts:1,providerMessageId:null,
         lastError:expect.stringMatching(/response loss after provider acceptance/i)});
       const attempts = getRecordedTransportMessages();
       expect(attempts).toMatchObject([
-        {mailboxRole:"PROCUREMENT",from:"procurement@native-rfq-fixture.test",outcome:"UNKNOWN",providerMessageId:null},
+        {mailboxRole:"PROCUREMENT",from:seeded.procurement,outcome:"UNKNOWN",providerMessageId:null},
       ]);
 
       // A healthy recording transport after recovery is not permission to resend.
       configureRecordingTransport({mode:"record"});
       await saveSourcingPolicy({paused:true});
-      await expect(dispatchPendingForEnquiry(seeded.enquiry.id)).resolves.toMatchObject({attempted:0,sent:0});
+      await expect(dispatchPendingForEnquiry(seeded.enquiry.id,{exactRfqMessageIds:[seeded.enqueued.message.id]})).resolves.toMatchObject({attempted:0,sent:0});
       await saveSourcingPolicy({paused:false});
-      const repeated = await Promise.all([dispatchPendingForEnquiry(seeded.enquiry.id),dispatchPendingForEnquiry(seeded.enquiry.id)]);
+      const repeated = await Promise.all([dispatchPendingForEnquiry(seeded.enquiry.id,{exactRfqMessageIds:[seeded.enqueued.message.id]}),dispatchPendingForEnquiry(seeded.enquiry.id,{exactRfqMessageIds:[seeded.enqueued.message.id]})]);
       expect(repeated.every(x=>x.attempted===0&&x.sent===0)).toBe(true);
       await expect(ledger()).resolves.toMatchObject({status:"UNKNOWN",attempts:1});
       await expect(source()).resolves.toMatchObject({status:"UNCERTAIN",providerMessageId:null});
@@ -215,7 +216,7 @@ describe("Argus standing permissions, outbox safety and revocation", () => {
       expect(receipts).toHaveLength(1);
       const [receipt] = receipts;
       const current = await source();
-      expect(receipt).toMatchObject({attemptSequence:attempts[0].seq,from:"procurement@native-rfq-fixture.test",
+      expect(receipt).toMatchObject({attemptSequence:attempts[0].seq,from:seeded.procurement,
         to:current.recipient,subject:current.subject,bodyDigest:createHash("sha256").update(current.body).digest("hex"),
         providerMessageId:expect.stringMatching(/^rec-/)});
       await expect(reconcileUncertainSourcingMessage({messageId:current.id,resolution:"CONFIRMED_SENT",
@@ -223,7 +224,7 @@ describe("Argus standing permissions, outbox safety and revocation", () => {
       await expect(source()).resolves.toMatchObject({status:"SENT",providerMessageId:null});
       expect(JSON.parse((await source()).decisionJson).providerAcceptanceUnverified).toBe(true);
       await expect(ledger()).resolves.toMatchObject({status:"SENT",attempts:1,reconciledAt:expect.any(Date),providerMessageId:null});
-      await expect(dispatchPendingForEnquiry(seeded.enquiry.id)).resolves.toMatchObject({attempted:0,sent:0});
+      await expect(dispatchPendingForEnquiry(seeded.enquiry.id,{exactRfqMessageIds:[seeded.enqueued.message.id]})).resolves.toMatchObject({attempted:0,sent:0});
       expect(getRecordedTransportMessages()).toEqual(attempts);
       expect(getRecordingProviderReceipts("PROCUREMENT")).toEqual(receipts);
     });
@@ -234,13 +235,13 @@ describe("Argus standing permissions, outbox safety and revocation", () => {
     const seeded = await seedingMessage("concurrent", "record");
     await runWithTenant({ organizationId: seeded.org.id, source: "test" }, async () => {
       const results = await Promise.all([
-        dispatchPendingForEnquiry(seeded.enquiry.id),
-        dispatchPendingForEnquiry(seeded.enquiry.id),
-        dispatchPendingForEnquiry(seeded.enquiry.id),
+        dispatchPendingForEnquiry(seeded.enquiry.id,{exactRfqMessageIds:[seeded.enqueued.message.id]}),
+        dispatchPendingForEnquiry(seeded.enquiry.id,{exactRfqMessageIds:[seeded.enqueued.message.id]}),
+        dispatchPendingForEnquiry(seeded.enquiry.id,{exactRfqMessageIds:[seeded.enqueued.message.id]}),
       ]);
       const totalSent = results.reduce((sum, result) => sum + (result.sent ?? 0), 0);
       expect(totalSent).toBe(1);
-      const ledger = await rawDb.outboundMessage.findMany({ where: { operationKey: `adv-concurrent-${seeded.runId}:rfq` } });
+      const ledger = await rawDb.outboundMessage.findMany({ where: { operationKey: seeded.operationKey } });
       expect(ledger).toHaveLength(1);
       expect(ledger[0].status).toBe("SENT");
       const messages = await db.sourcingMessage.findMany({ where: { enquiryId: seeded.enquiry.id } });
@@ -267,65 +268,13 @@ describe("Argus adversarial resale and policy limits", () => {
     });
   });
 
-  it("keeps sourcing-only mode free of customer quotations and purchase orders", async () => {
-    const summary = await runSourcingAcceptance({ historicalCheckpoint: "precutover-classified", logPrefix: "sourcing-only" });
-    const resale = summary.resale as Record<string, unknown>;
-    expect(resale.enabled).toBe(false);
-    expect(resale.quotation).toBeUndefined();
-    const orgId = summary.orgId;
-    const quotes = await rawDb.customerQuotation.count({ where: { organizationId: orgId } });
-    const pos = await rawDb.purchaseOrder.count({ where: { organizationId: orgId } });
-    expect(quotes).toBe(0);
-    expect(pos).toBe(0);
-  }, 300_000);
+  
 
-  it("issues the customer quotation but creates no order or PO when purchasing authority is disabled", async () => {
-    const summary = await runSourcingAcceptance({
-      historicalCheckpoint: "precutover-classified",
-      logPrefix: "no-purchasing",
-      resale: true,
-      purchasingEnabled: false,
-    });
-    const info = summary.resale as Record<string, any>;
-    expect(info.quotation.status).toBe("SENT");
-    expect(info.purchaseOrdersBeforeAcceptance).toBe(0);
-    expect(info.acceptance.ok).toBe(true);
-    expect(info.acceptanceProcessed[0].ok).toBe(false);
-    expect(info.salesOrderCount).toBe(0);
-    expect(info.purchaseOrderCount).toBe(0);
-  }, 300_000);
+  
 
-  it("refuses to release or purchase a plan above the whole-order exposure cap", async () => {
-    const summary = await runSourcingAcceptance({
-      historicalCheckpoint: "precutover-classified",
-      logPrefix: "exposure-cap",
-      resale: true,
-      maxEnquiryExposureAed: 50_000,
-    });
-    const info = summary.resale as Record<string, any>;
-    expect(summary.plan?.status).toBe("CANDIDATE");
-    expect(summary.plan?.standardTotal).toBe(78400);
-    expect(summary.blockedReason ?? "").toContain("exceeds the configured maximum enquiry exposure");
-    expect(info.quotation).toBeNull();
-    expect(await rawDb.customerQuotation.count({ where: { organizationId: summary.orgId } })).toBe(0);
-    expect(await rawDb.salesOrder.count({ where: { organizationId: summary.orgId } })).toBe(0);
-    expect(await rawDb.purchaseOrder.count({ where: { organizationId: summary.orgId } })).toBe(0);
-  }, 300_000);
+  
 
-  it("blocks a changed acceptance price without creating a sales order or POs", async () => {
-    const summary = await runSourcingAcceptance({
-      historicalCheckpoint: "precutover-classified",
-      logPrefix: "changed-acceptance",
-      resale: true,
-      acceptanceOverrides: { priceDeltaOnFirst: -5 },
-    });
-    const info = summary.resale as Record<string, any>;
-    expect(info.acceptance.ok).toBe(true);
-    expect(info.acceptance.blocking).toBeGreaterThan(0);
-    expect(info.acceptanceProcessed[0].ok).toBe(false);
-    expect(info.salesOrderCount).toBe(0);
-    expect(info.purchaseOrderCount).toBe(0);
-  }, 300_000);
+  
 });
 
 // Keep the helper import used for type checking in case future edits remove a test.

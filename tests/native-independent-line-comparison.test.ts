@@ -3,6 +3,7 @@ import {expect,it,vi} from "vitest";
 import {db,rawDb} from "../src/lib/db";
 import {runWithTenant} from "../src/lib/tenant";
 import {saveMailboxConnection} from "../src/lib/email/mailboxes";
+import {saveWorkspaceAutomationConfig} from "../src/lib/automation/workspaceControls";
 import {syncEmailIntake} from "../src/lib/email/sync";
 import {deriveIntakePolicy} from "../src/lib/procurement/defaultIntakePolicy";
 import {ingestInboundMessage,processInboundMessage} from "../src/lib/workflow/enquiry";
@@ -28,7 +29,9 @@ it("compares one independently delivered native supplier line at AED376 while a 
    const v=q.input.filter((v:{type?:string})=>v.type==="function_call_output").at(-1)?.output,prev=typeof v==="string"?JSON.parse(v):Array.isArray(v)?JSON.parse(v.find((x:{type:string})=>x.type==="input_text").text):null;
    const name=(phase==="request"?actions[calls.length]:replyActions[turn])??"wait_for_case_event";
    expect(q.tools.some((t:{name:string})=>t.name===name),JSON.stringify({name,tools:q.tools.map((t:{name:string})=>t.name),facts:f.facts})).toBe(true);
-   const args:Record<string,unknown>=name==="wait_for_case_event"?{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"}:{caseEventId:e.id,caseSourceVersion:e.version};
+   const wait=phase==="request"&&name==="wait_for_case_event"?f.waitDependencies?.find((d:{wakeOn:string})=>d.wakeOn==="SUPPLIER_REPLY_RECEIVED"):null;
+   if(phase==="request"&&name==="wait_for_case_event")expect(wait,JSON.stringify(f.waitDependencies)).toBeTruthy();
+   const args:Record<string,unknown>=name==="wait_for_case_event"?(wait?{dependencyId:wait.dependencyId,wakeOn:wait.wakeOn}:{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"}):{caseEventId:e.id,caseSourceVersion:e.version};
    if(name==="request_record_case_disposition")Object.assign(args,{disposition:"DEMAND",sourceQuote:intro});
    if(name==="request_save_extracted_demand")Object.assign(args,{sourceId:e.id,sourceVersion:e.version,rows:[{sourceLine:2,description,quantityText:"4",unitText:"PCS"},{sourceLine:3,description:unresolvedDescription,quantityText:"1,250",unitText:"PCS"}]});
    if(name==="request_get_inventory_coverage")Object.assign(args,{lineIds:f.facts.stockRows.map((r:{lineId:string})=>r.lineId)});
@@ -62,6 +65,7 @@ it("compares one independently delivered native supplier line at AED376 while a 
   const policy={...deriveIntakePolicy({sales,procurement:proc,whatsapp:null,caseCalls:24,monthlyAed:30,research:false,outreach:true})!,agentFirst:{enabled:true,maxCalls:24,maxUsd:.75},allowCommercialData:true,allowFirmCommercialEvidence:true,receivingLocation:"Controlled warehouse",permittedSupplierPaymentTerms:["Net 30 days"],ordinaryOfferContacts:[{supplierId:vendor.id,address:supplier,domain:"independent-vendor.test",from:new Date(Date.now()-3600000).toISOString(),until:new Date(Date.now()+86400000).toISOString()}]};
   await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify(policy)}});
   const sourcing=await db.sourcingPolicy.create({data:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:true,sourcingMode:"LEGACY_ENQUIRY",escalationJson:JSON.stringify({allowFreshSearch:false,optionInventoryBindings:[{buyerAddress:buyer,description,orderUnit:"PCS",productId:product.id,sku:product.sku,validUntil:new Date(Date.now()+86400000).toISOString()}]})}});
+  expect((await saveWorkspaceAutomationConfig({sourcing:"auto",mail:"auto",negotiation:"off"},{id:owner.id,label:"Owner",role:"OWNER"},org)).config).toMatchObject({mail:"auto",negotiation:"off"});
   const msg=await ingestInboundMessage({channel:"EMAIL",externalMessageId:randomUUID(),from:buyer,to:sales,subject:"Request for quotation",body:request,nativeSalesOrigin:{provider:"GMAIL",address:sales,connectionId:salesId}});
   const t=await processInboundMessage(msg.messageId);expect(t.outcome).toBe("neutral_case_created");const enquiryId=t.enquiryId!;
   await runNextJob("independent-native-request",{organizationId:org,types:["EXTRACT_ENQUIRY"]});expect(calls.slice(0,8)).toEqual(actions);

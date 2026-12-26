@@ -6,11 +6,7 @@ import { getSettingJson } from "@/lib/settings";
 import { formatDateTime } from "@/lib/format";
 import { Button, ButtonLink, Card, CardHeader, inputClass, Notice, PageHeader } from "@/components/ui";
 import { HISTORY_SETTING } from "@/lib/pricing/whatsAppHistory";
-import { priceReplyMode, priceReplyReviewKey } from "@/lib/pricing/customerPriceReply";
-import {
-  addHistoricalPriceExcerptAction, disableApprovedSellingPrice, queuePriceHistoryReview, refreshPriceReplyAction, replyWithApprovedPrice, replyWithApprovedPriceEmail, requestPriceHistoryAction,
-  reviewPriceHistoryAction, saveApprovedSellingPrice, savePriceReplySettings,
-} from "@/app/actions/priceReplies";
+import { addHistoricalPriceExcerptAction, disableApprovedSellingPrice, queuePriceHistoryReview, requestPriceHistoryAction, reviewPriceHistoryAction, saveApprovedSellingPrice, savePriceReplySettings } from "@/app/actions/priceReplies";
 
 export const dynamic = "force-dynamic";
 
@@ -21,8 +17,7 @@ export default async function InventoryPriceRepliesPage({ searchParams }: {
 }) {
   const owner = await requireOwner();
   const params = await searchParams;
-  const [mode, history, prices, replies, historyRows] = await Promise.all([
-    priceReplyMode(),
+  const [history, prices, replies, historyRows] = await Promise.all([
     getSettingJson(HISTORY_SETTING, false),
     db.approvedSellingPrice.findMany({ include: { product: true }, orderBy: [{ active: "desc" }, { updatedAt: "desc" }], take: 40 }),
     db.customerPriceReply.findMany({
@@ -41,14 +36,10 @@ export default async function InventoryPriceRepliesPage({ searchParams }: {
       {params.saved && <Notice tone="ok">{params.saved}</Notice>}
 
       <Card>
-        <CardHeader title="Reply settings" description="Start in draft mode. Automatic replies require an exact request, an approved SKU and enough recently checked stock." />
+        <CardHeader title="Reply settings" description="Manage retention of historical price observations. Current customer quotations use the native case." />
         <form action={savePriceReplySettings} className="space-y-3 px-4 py-4">
-          <label className="block text-sm">Reply mode
-            <select name="mode" defaultValue={mode} className={`${inputClass} ml-3`}>
-              <option value="OFF">Off</option><option value="DRAFT">Draft for owner review</option><option value="AUTO">Auto-send for approved SKUs</option>
-            </select>
-          </label>
-          <label className="block text-sm"><input type="checkbox" name="confirmAuto" /> Allow live customer replies for SKUs marked for auto-send</label>
+          <input type="hidden" name="mode" value="OFF" />
+          <p className="text-xs text-muted">Historical instant price replies are off. Current customer quotations come from the native procurement case.</p>
           <label className="block text-sm"><input type="checkbox" name="history" defaultChecked={history} /> Capture eligible WhatsApp text for price review</label>
           <Button>Save settings</Button>
         </form>
@@ -82,7 +73,7 @@ export default async function InventoryPriceRepliesPage({ searchParams }: {
       </Card>
 
       <Card>
-        <CardHeader title="Recent price replies" description="Drafts appear here automatically after a customer price request. Review the original request and the exact outgoing text, then click Approve and send (WhatsApp) or Send price reply by email. A staff reply or newer request can block sending." />
+        <CardHeader title="Recent price replies" description="Retained previous price drafts and actual sending status. They cannot be sent or refreshed here." />
         <div className="space-y-4 px-4 py-4">
           {replies.length === 0 && <p className="text-sm text-soft">No price replies have been prepared yet.</p>}
           {replies.map((draft) => (
@@ -95,24 +86,14 @@ export default async function InventoryPriceRepliesPage({ searchParams }: {
               <pre className="whitespace-pre-wrap break-words rounded-control bg-bg p-3 font-sans text-sm">{draft.body}</pre>
               {draft.lastDetail && <p className="text-sm text-soft">{draft.lastDetail}</p>}
               {draft.status === "DRAFT" && <div className="space-y-2">
-                <p className="text-[11px] text-muted">Sending uses the exact text shown above. The draft is never sent automatically; you must click the button below.</p>
+                <p className="text-[11px] text-muted">Historical draft; review any active customer enquiry in Enquiries.</p>
                 <div className="flex flex-wrap gap-2">
                 {draft.message.channel === "EMAIL" ? (
-                  <form action={replyWithApprovedPriceEmail}>
-                    <input type="hidden" name="id" value={draft.id} />
-                    <input type="hidden" name="reviewKey" value={priceReplyReviewKey(draft)} />
-                    <Button size="sm" variant="primary">Send price reply by email</Button>
-                  </form>
+                  <span className="text-xs text-muted">Read only</span>
                 ) : (
-                  <form action={replyWithApprovedPrice}>
-                    <input type="hidden" name="id" value={draft.id} />
-                    <input type="hidden" name="reviewKey" value={priceReplyReviewKey(draft)} />
-                    <Button size="sm" variant="primary">Approve and send</Button>
-                  </form>
+                  <span className="text-xs text-muted">Read only</span>
                 )}
-                <form action={refreshPriceReplyAction}>
-                  <input type="hidden" name="id" value={draft.id} /><Button size="sm" variant="ghost">Refresh approved price</Button>
-                </form>
+                <span className="text-xs text-muted">Read only</span>
               </div>
               </div>}
             </article>

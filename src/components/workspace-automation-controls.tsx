@@ -7,12 +7,14 @@ import { AlertTriangle, CheckCircle2, Info, PauseCircle, PlayCircle, ShieldCheck
 import {
   applyAutomationPreset,
   deriveAutomationPreset,
+  deriveAutomationPillStatus,
   hasNegotiationMailDependencyWarning,
   type AutomationPreset,
   type QueuedAutomationCounts,
   type SourcingAutomationMode,
   type WorkflowAutomationMode,
   type WorkspaceAutomationConfig,
+  type WorkspaceAutomationReadiness,
   type WorkspaceAutomationUpdateInput,
 } from "@/lib/automation/workspaceControlsShared";
 import {
@@ -36,7 +38,7 @@ const PRESETS: Array<{
 }> = [
   { key: "manual", label: "Manual", hint: "All workflows off" },
   { key: "approval", label: "Approval mode", hint: "Auto sourcing; Mail & Negotiation require approval" },
-  { key: "full", label: "Full autonomy", hint: "Sourcing, Mail & Negotiation on Auto" },
+  { key: "full", label: "Full autonomy", hint: "Request Auto modes; separate verified permissions still apply" },
 ];
 
 function formatTimestamp(iso: string | null, timeZone?: string): string {
@@ -85,7 +87,7 @@ export function WorkspaceAutomationControls({
   canEdit: boolean;
   timeZone?: string;
   guardrails: {
-    verifiedOutreachActive: boolean;
+    readiness: WorkspaceAutomationReadiness | null;
     procurementMailboxAddress: string | null;
     ownerApprovalWorkflow: boolean;
   };
@@ -106,6 +108,7 @@ export function WorkspaceAutomationControls({
   }, [initialQueued]);
 
   const activePreset = deriveAutomationPreset(config);
+  const status = deriveAutomationPillStatus(config, guardrails.readiness);
   const showDependencyWarning = hasNegotiationMailDependencyWarning(config);
 
   function commitUpdate(patch: WorkspaceAutomationUpdateInput) {
@@ -175,7 +178,7 @@ export function WorkspaceAutomationControls({
     if (preset === "full") {
       setModal({
         title: "Enable Full autonomy?",
-        body: "Argus will source, email suppliers, and negotiate across all active RFQs without human review. Customer Quotations and Supplier POs still require owner approval.",
+        body: "Configure automatic sourcing, supplier emails and negotiation, and resume automation if paused. Live sending still requires current verified supplier authorization, commercial terms and limits. Customer quotations and supplier POs require separate owner approvals.",
         confirmLabel: "Enable Full autonomy",
         tone: "warn",
         patch,
@@ -254,7 +257,7 @@ export function WorkspaceAutomationControls({
     if (mode === "auto") {
       setModal({
         title: "Set Mail automation to Auto?",
-        body: "Argus will email suppliers across all active RFQs without human review. Customer Quotations and Supplier POs remain owner-approved.",
+        body: "Configure automatic supplier emails. Live dispatch still requires verified supplier authorization and limits. Customer quotations and supplier POs remain owner-approved.",
         confirmLabel: "Enable Mail Auto",
         tone: "warn",
         patch: { mail: "auto" },
@@ -287,7 +290,7 @@ export function WorkspaceAutomationControls({
     if (mode === "auto") {
       setModal({
         title: "Set Negotiation automation to Auto?",
-        body: "Argus will counter-offer suppliers across all active RFQs without human review within your configured negotiation rules.",
+        body: "Configure automatic nonbinding counteroffers. They require verified negotiation authorization, actual commercial terms, timing and limits.",
         confirmLabel: "Enable Negotiation Auto",
         tone: "warn",
         patch: { negotiation: "auto" },
@@ -334,8 +337,8 @@ export function WorkspaceAutomationControls({
           <div className="min-w-0 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-sm font-semibold text-ink">Workspace automation</h2>
-              <Badge tone={config.globalPaused ? "warn" : "ok"} dot>
-                {config.globalPaused ? "Paused" : "Running"}
+              <Badge tone={status.status === "active" ? "ok" : "warn"} dot>
+                {status.label.replace("Automation: ", "")}
               </Badge>
             </div>
             <p className="text-xs text-muted">
@@ -373,6 +376,15 @@ export function WorkspaceAutomationControls({
           ) : null}
         </div>
       </Card>
+
+      {canEdit && !config.globalPaused && status.status === "setup" ? (
+        <Notice tone="warn" title="Complete workspace setup">
+          Auto modes are configured, but some permissions or terms are missing. For reliable workflow, complete{" "}
+          <Link href="/settings#pricing" className="underline">your pricing rule</Link>,{" "}
+          <Link href="/onboarding#commercial-draft-preparation" className="underline">commercial terms and negotiation timing</Link>, then{" "}
+          <Link href="/settings#verified-outreach" className="underline">supplier email authorization</Link>.
+        </Notice>
+      ) : null}
 
       {/* 2. Preset bar + Single clean stacked list */}
       <Card>
@@ -581,10 +593,15 @@ export function WorkspaceAutomationControls({
                 ) : (
                   "Verified supplier outreach authorization"
                 )}{" "}
-                ({guardrails.verifiedOutreachActive ? "Active" : "Not authorized"}) and a connected Procurement mailbox (
+                ({guardrails.readiness ? (guardrails.readiness.supplierOutreach ? "Verified" : "Not currently authorized") : "Owner verification required"}) and a connected Procurement mailbox (
                 {guardrails.procurementMailboxAddress ?? "Not connected"}).
               </span>
             </li>
+            <li>Commercial draft preparation: {guardrails.readiness?.commercialDrafts ? "Authorized" : "Setup or owner verification required"}.{" "}
+              {canEdit ? <Link href="/onboarding#commercial-draft-preparation" className="text-accent underline">Review terms</Link> : null}
+            </li>
+            <li>Nonbinding negotiation: {guardrails.readiness?.supplierNegotiation ? "Authorized" : "Not currently verified"}.
+                Unanswered RFQ reminders: {guardrails.readiness?.supplierReminder ? "Authorized" : "Not currently verified"}.</li>
           </ul>
         </div>
       </Card>

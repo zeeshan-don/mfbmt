@@ -64,7 +64,7 @@ describe("attachment-backed classification", () => {
     expect(result.result.isQuotationRequest).toBe(true);
   });
 
-  it("holds disputed routing when the second model cites a phrase that is not in the source", async () => {
+  it("keeps ambiguous historical observation unclear without invoking either retired model", async () => {
     governorEnabled.mockReturnValue(true);
     completeJson.mockResolvedValue(aiResult({
       classification: "RFQ", isQuotationRequest: true, mentionsProducts: true,
@@ -73,8 +73,9 @@ describe("attachment-backed classification", () => {
     const result = await classifyMessage({
       channel: "EMAIL", hasAttachments: false, text: "Can you help with this project?",
     });
-    expect(result).toMatchObject({ result: { classification: "UNCLEAR" }, needsReview: true, governorHold: expect.any(String) });
-    expect(reviewWithGovernor).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ result: { classification: "UNCLEAR", isQuotationRequest:false }, source:"rule", needsReview: true });
+    expect(result.governorHold).toBeUndefined();
+    expect(completeJson).not.toHaveBeenCalled(); expect(reviewWithGovernor).not.toHaveBeenCalled();
   });
 
   it("does not send excluded contacts to either model", async () => {

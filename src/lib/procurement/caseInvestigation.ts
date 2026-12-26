@@ -56,8 +56,18 @@ export async function investigateCase(tx:Tx,sc:Scope,m:Memory,f:CaseFrame){
  // Save arguments refer to physical source lines, not persisted item IDs. A successful
  // partial batch is progress and stays with Sol; only a positively failed body save
  // can request one bounded, already-authorized re-read of the same event.
- const sourceFailure=(r:Memory["history"][number])=>!r.ok&&r.action==="save_extracted_demand"&&["SOURCE_ROWS_PARTIALLY_BOUND","INVALID_ARGUMENTS","DUPLICATE_SOURCE_LINE","WORKSHEET_ROW_NOT_BOUND"].includes(r.code)&&!(r.targetLines?.length)&&!r.refs.length;
+ const sourceFailure=(r:Memory["history"][number])=>!r.ok&&r.action==="save_extracted_demand"&&(["SOURCE_ROWS_PARTIALLY_BOUND","INVALID_ARGUMENTS","DUPLICATE_SOURCE_LINE","WORKSHEET_ROW_NOT_BOUND"].includes(r.code)||r.code==="ORIGINAL_ROW_PROOF_INSUFFICIENT"&&m.history.some(h=>h.event===r.event&&h.version===r.version&&h.action==="inspect_original_attachment"&&h.ok&&h.code==="ORIGINAL_CELL_EVIDENCE"))&&!(r.targetLines?.length)&&!r.refs.length;
 
+ // An explicitly confirmed one-time repair retains ALL old failed receipts and
+ // charges. They describe the previous implementation, not a fresh model decision.
+ // Skip the stale investigation only at the exact authenticated queued repair
+ // checkpoint, before another provider call has been made. No reset of attempts,
+ // history, grant, or safety decisions on a subsequent failure.
+ if(m.last==="SOURCE_RETRY_READY"&&sourceFailure(last)&&m.files?.length===0&&m.pending?.stage==="RESERVED"&&f.facts.triage==="DEMAND"){
+  const retry=parseJson<{digest?:string;actorId?:string;sourceId?:string;sourceVersion?:string;attachmentId?:string;originalSha?:string;jobId?:string;repairMode?:string;priorHistoryHash?:string;priorCalls?:number;priorCharge?:number}|null>((await tx.appSetting.findUnique({where:{organizationId_key:{organizationId:sc.tenant,key:"procurement.case.source-retry.v1:"+sc.enquiry}},select:{value:true}}))?.value??null,null);
+  const original=(f.facts.originalInspections as {id:string;sha256:string;code:string}[]|undefined)??[];
+  if(retry?.repairMode==="DEMAND_BINDING"&&/^[a-f0-9]{64}$/.test(retry.digest??"")&&retry.actorId&&retry.jobId===m.pending.job&&retry.sourceId===last.event&&retry.sourceVersion===last.version&&last.version===m.version&&retry.priorHistoryHash===hash(JSON.stringify(m.history))&&retry.priorCalls===m.calls&&retry.priorCharge===m.charge&&original.length===1&&original[0].id===retry.attachmentId&&original[0].sha256===retry.originalSha&&original[0].code==="UNINSPECTED"&&m.history.some(h=>h.ok&&h.event===last.event&&h.version===last.version&&h.action==="inspect_original_attachment"&&h.code==="ORIGINAL_CELL_EVIDENCE"&&h.file?.id===retry.attachmentId&&h.file?.sha===retry.originalSha&&h.file?.grant===f.facts.originalGrant)&&f.events.some(e=>e.id===last.event&&e.version===last.version&&e.lane==="request"))return null;
+ }
  if(sourceFailure(last)){
   const active=f.events.find(e=>e.id===last.event&&e.version===last.version&&e.lane==="request");
   if(!active||active.version!==m.version)return null;
@@ -95,6 +105,14 @@ export async function investigateCase(tx:Tx,sc:Scope,m:Memory,f:CaseFrame){
  // An explicitly paused Sales reading exception may only use the bounded current-source retry above.
  // Never enter the general inventory/supplier/commercial investigation branch from that lane.
  if(f.facts.pausedIntake===true)return null;
+ // A positively completed empty public search is not a source contradiction.
+ // Sol may choose the exact same line-set's one distinct bounded catalogue
+ // strategy. No generic Governor snapshot may preempt that known correction;
+ // exhausted, malformed, stale or unauthorized searches still use normal review.
+ if(!last.ok&&last.action==="research_public_supplier_leads"&&last.code==="PUBLIC_RESEARCH_NO_VERIFIED_SEARCH_RESULTS"&&last.targetLines?.length&&last.version===m.version&&f.events.some(e=>e.id===last.event&&e.version===last.version&&e.lane==="request")&&f.operations.some(o=>o.eventId===last.event&&o.spec.name==="research_public_supplier_leads")){
+  const original=await caseRequestSource(tx,sc.tenant,{enquiryId:sc.enquiry,jobId:"",workerId:"",attempt:0});
+  if(original.data&&original.version===last.version&&original.data.sourceId===last.event&&await(await import("./hostedLeadResearch")).canRetrySettledEmptyPublicResearch(tx,sc.tenant,sc.enquiry,original.data,last.targetLines))return null;
+ }
  // Known offer-evidence validation failure may have one factual clarification
  // as a safe corrective action. The service verifies the exact latest native
  // event and prior sent recipient, never replaying an uncertain model call or

@@ -5,6 +5,7 @@ import ExcelJS from "exceljs";
 import { expect,it,vi } from "vitest";
 import { db,rawDb } from "../src/lib/db";
 import { runWithTenant } from "../src/lib/tenant";
+import {saveWorkspaceAutomationConfig} from "../src/lib/automation/workspaceControls";
 import { saveMailboxConnection } from "../src/lib/email/mailboxes";
 import { deriveIntakePolicy } from "../src/lib/procurement/defaultIntakePolicy";
 import { ingestInboundMessage,processInboundMessage } from "../src/lib/workflow/enquiry";
@@ -41,6 +42,7 @@ it.each(["lost-ack","throw"] as const)("native grouped RFQ %s parks on unknown d
  });
  resetRecordedTransportMessages();configureRecordingTransport(mode==="lost-ack"?{mode:"record",failAfter:0}:{mode:"throw"});
  try{await runWithTenant({organizationId:org,source:"test"},async()=>{
+  const owner=await db.user.create({data:{organizationId:org,name:"Fixture owner",email:randomUUID()+"@fixture.test",role:"OWNER",isActive:true,passwordHash:"fixture"}});
   await db.contact.create({data:{email:buyer,kind:"CUSTOMER",name:"Fixture buyer"}});
   let mailboxId="";
   for(const [role,address] of [["SALES",sales],["PROCUREMENT",proc]] as const){const box=await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:"fixture-"+role,sendingEnabled:role==="PROCUREMENT",grantedScopes:["https://www.googleapis.com/auth/gmail.readonly",...(role==="PROCUREMENT"?["https://www.googleapis.com/auth/gmail.send"]:[])]},secrets:{ACCESS_TOKEN:"fixture-only",REFRESH_TOKEN:"fixture-only",EXPIRES_AT:String(Date.now()+3600000)}});if(role==="SALES")mailboxId=box.id;}
@@ -54,6 +56,7 @@ it.each(["lost-ack","throw"] as const)("native grouped RFQ %s parks on unknown d
   const policy={...deriveIntakePolicy({sales,procurement:proc,whatsapp:null,caseCalls:24,monthlyAed:30,research:false,outreach:true})!,agentFirst:{enabled:true,maxCalls:24,maxUsd:.75}};
   await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify(policy)}});
   await db.sourcingPolicy.create({data:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:true,sourcingMode:"LEGACY_ENQUIRY",escalationJson:JSON.stringify({allowFreshSearch:false,optionInventoryBindings:bindings})}});
+  expect((await saveWorkspaceAutomationConfig({sourcing:"auto",mail:"auto",negotiation:"off"},{id:owner.id,label:"Fixture owner",role:"OWNER"},org)).config.mail).toBe("auto");
   const intake=await ingestInboundMessage({channel:"EMAIL",externalMessageId:randomUUID(),from:buyer,to:sales,subject,body:"",nativeSalesOrigin:{provider:"GMAIL",address:sales,connectionId:mailboxId},attachments:[{filename:"request.xlsx",buffer:bytes}]});
   const admitted=await processInboundMessage(intake.messageId);expect(admitted.outcome).toBe("neutral_case_created");const id=admitted.enquiryId!;
   await runNextJob("native-rfq-original",{organizationId:org,types:["EXTRACT_ENQUIRY"]});

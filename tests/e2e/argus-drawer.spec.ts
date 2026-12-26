@@ -1,22 +1,14 @@
 import { test, expect, type Page } from "@playwright/test";
-import fs from "node:fs";
-import path from "node:path";
 import { PrismaClient } from "@prisma/client";
+import { requireE2eDatabaseUrl } from "./e2e-database";
 
-const FIXTURE_PATH = path.join(process.cwd(), "tmp-verify", "argus-overnight", "visual-fixture.json");
-
-type VisualFixture = {
-  email: string;
-  password: string;
-  staff: { email: string; password: string } | null;
-  enquiryId: string;
-  orgId: string;
-  runId: string;
-};
-
-function loadFixture(): VisualFixture {
-  if (!fs.existsSync(FIXTURE_PATH)) throw new Error("Run the Argus unattended fixture suite first.");
-  return JSON.parse(fs.readFileSync(FIXTURE_PATH, "utf8")) as VisualFixture;
+async function loadFixture(){
+  const db=new PrismaClient({datasourceUrl:requireE2eDatabaseUrl()});
+  try{
+    const orgId="org_mfbmt";
+    const enquiry=await db.enquiry.findFirstOrThrow({where:{organizationId:orgId,archivedAt:null},select:{id:true},orderBy:{createdAt:"desc"}});
+    return {orgId,enquiryId:enquiry.id,email:"owner@mfbmt.local",password:"ChangeMe123!",staff:{email:"staff@mfbmt.local",password:"ChangeMe123!"}};
+  }finally{await db.$disconnect();}
 }
 
 async function login(page: Page, account: { email: string; password: string }) {
@@ -34,8 +26,8 @@ async function login(page: Page, account: { email: string; password: string }) {
 test.describe("Ask Argus in-place drawer", () => {
   test("owner asks on enquiry A, follows up, then asks on B without changing URL during the ask", async ({ page }) => {
     test.setTimeout(180_000);
-    const fixture = loadFixture();
-    const db = new PrismaClient({ datasources: { db: { url: process.env.TEST_E2E_DATABASE_URL } } });
+    const fixture = await loadFixture();
+    const db = new PrismaClient({ datasources: { db: { url: requireE2eDatabaseUrl() } } });
     let first: { id: string; publicRef: string } | null = null;
     let second: { id: string; publicRef: string } | null = null;
     try {
@@ -123,7 +115,7 @@ test.describe("Ask Argus in-place drawer", () => {
 
   test("staff cannot open the owner drawer and write attempts are rejected", async ({ page }) => {
     test.setTimeout(180_000);
-    const fixture = loadFixture();
+    const fixture = await loadFixture();
     if (!fixture.staff) throw new Error("Visual fixture has no restricted staff account.");
     await login(page, fixture.staff);
     await page.goto(`/enquiries/${fixture.enquiryId}`);
@@ -139,7 +131,7 @@ test.describe("Ask Argus in-place drawer", () => {
 
   test("owner write-like question is rejected as read-only", async ({ page }) => {
     test.setTimeout(180_000);
-    const fixture = loadFixture();
+    const fixture = await loadFixture();
     await login(page, fixture);
     await page.goto(`/enquiries/${fixture.enquiryId}`);
     await page.waitForLoadState("networkidle");

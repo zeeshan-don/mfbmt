@@ -39,5 +39,7 @@ test("owner sees the procurement setup section", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Procurement setup" })).toBeVisible();
   await expect(page.getByText("Company mailbox and sender")).toBeVisible();
   await expect(page.getByText("What still needs setup")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Save procurement setup" })).toBeVisible();
+  await expect(page.getByText("Verified supplier outreach authorization", { exact:true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Automation Controls", exact:true }).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Save procurement setup" })).toHaveCount(0);
 });

@@ -1,7 +1,10 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import { db } from "../src/lib/db";
-import { extractEnquiryById, ingestInboundMessage, processInboundMessage } from "../src/lib/workflow/enquiry";
+import { ingestInboundMessage, processInboundMessage } from "../src/lib/workflow/enquiry";
+import { processJob } from "../src/lib/workflow/process";
+import { analyzeDocument } from "../src/lib/intake/documentIntelligence";
+import { readDemandTable } from "../src/lib/intake/procurementTable";
 import { updateEnquiryItemValues } from "../src/lib/workflow/itemEdit";
 import { checkInventoryForItem } from "../src/lib/inventory/check";
 import { importInventory } from "../src/lib/inventory/import";
@@ -171,16 +174,16 @@ it("retains prior-classified CSV source-row evidence through database retrieval 
   const {seedPreCutoverClassifiedEnquiryForRegression} = await import("./fixtures/preCutoverClassifiedEnquiry");
   const enquiryId = await seedPreCutoverClassifiedEnquiryForRegression("org_mfbmt", ingested.messageId, "previously-classified");
   expect(enquiryId).toBeTruthy();
-  expect(await extractEnquiryById(enquiryId!)).toMatchObject({ items: 1, requiresReview: true });
-
-  const item = await db.enquiryItem.findFirstOrThrow({ where: { enquiryId } });
-  expect(item).toMatchObject({ description, fastenerType: null, quantity: 2500, reviewStatus: "NEEDS_CLARIFICATION" });
-  expect(JSON.parse(item.extractedJson ?? "{}").sourceEvidence).toMatchObject({
-    originalDescription: expect.stringContaining(description),
-    rowRef: expect.stringMatching(/fasteners\.csv.*row \d+/),
-    productType: { ambiguous: true, reviewRequired: true },
-  });
-
+  const stored=await db.attachment.findFirstOrThrow({where:{enquiryId}});
+  const analyzed=await analyzeDocument(Buffer.from("DESCRIPTION,QTY,UOM\n"+description+",2500,PCS\n"),stored.filename);
+  const proof=readDemandTable(analyzed.tables![0],true).rows[0];
+  expect(proof).toMatchObject({description,quantity:2500,unit:"pcs"});
+  const evidence=JSON.stringify({sourceEvidence:{originalDescription:description,rowRef:stored.filename+" row "+proof.rowNumber,productType:{ambiguous:true,reviewRequired:true}}});
+  // This represents a previously persisted historical line, not a new engine write.
+  const item=await db.enquiryItem.create({data:{enquiryId,description,quantity:proof.quantity,unit:proof.unit,fastenerType:null,reviewStatus:"NEEDS_CLARIFICATION",extractedJson:evidence}});
+  const job=await db.backgroundJob.findFirstOrThrow({where:{idempotencyKey:"extract:"+enquiryId}});
+  expect(await processJob(job.id,"historical-csv")).toMatchObject({parked:true});
+  expect(await db.enquiryItem.findUniqueOrThrow({where:{id:item.id}})).toEqual(item);
   await updateEnquiryItemValues({ itemId: item.id, values: { fastenerSpec: { type: "HEX_NUT" } }, confirm: true });
   const updated = await db.enquiryItem.findUniqueOrThrow({ where: { id: item.id } });
   expect(updated.fastenerType).toBe("HEX_NUT");

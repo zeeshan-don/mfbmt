@@ -1,3 +1,4 @@
+import {saveWorkspaceAutomationConfig} from "../src/lib/automation/workspaceControls";
 import {randomUUID,createHash} from "node:crypto";
 import {expect,it,vi} from "vitest";
 import PDFDocument from "pdfkit";
@@ -62,6 +63,7 @@ it.each(["unavailable","timeout","malformed","misread"] as const)("retains nativ
   const policy={...deriveIntakePolicy({sales,procurement:proc,whatsapp:null,caseCalls:24,monthlyAed:30,research:false,outreach:true})!,agentFirst:{enabled:true,maxCalls:24,maxUsd:.75},allowProcurementDocuments:true};
   await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify(policy)}});
   await db.sourcingPolicy.create({data:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:true,sourcingMode:"LEGACY_ENQUIRY",escalationJson:JSON.stringify({allowFreshSearch:false,optionInventoryBindings:[{buyerAddress:buyer,description,orderUnit:"PCS",productId:product.id,sku:product.sku,validUntil:new Date(Date.now()+86400000).toISOString()}]})}});
+  expect((await saveWorkspaceAutomationConfig({sourcing:"auto",mail:"auto",negotiation:"off"},{id:owner.id,label:"Fixture owner",role:"OWNER"},org)).config.mail).toBe("auto");
   const msg=await ingestInboundMessage({channel:"EMAIL",externalMessageId:randomUUID(),from:buyer,to:sales,subject:"Request for quotation",body:request,nativeSalesOrigin:{provider:"GMAIL",address:sales,connectionId:salesId}});
   const opened=await processInboundMessage(msg.messageId);expect(opened.outcome).toBe("neutral_case_created");
   await runNextJob("source-inspection-native-request",{organizationId:org,types:["EXTRACT_ENQUIRY"]});

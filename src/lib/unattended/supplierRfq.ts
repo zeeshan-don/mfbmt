@@ -28,6 +28,7 @@ export type SupplierRfq = {
   enquiryPublicRef: string;
   deliveryLocation?: string | null;
   deliveryDate?: Date | null;
+  requestedDeliveryTimeframe?:string|null;
   requestedCurrency?: string | null;
   buyerRequirements?: readonly RfqRequirement[];
   lines: ReadonlyArray<{ lineNo: number; description: string; quantity: number; unit: string; gasketRfq?: GasketRfqSnapshot; exactRequestedQuantity?: number; provisionalQuoteFields?: readonly ProvisionalFastenerField[] }>;
@@ -147,6 +148,8 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
   const requirementLines = rfqRequirementLines(input.buyerRequirements);
   const deliveryLocation = exw ? null : known(input.deliveryLocation);
   const deliveryDate = exw ? null : formatDeliveryDate(input.deliveryDate);
+  const rawTimeframe=input.requestedDeliveryTimeframe?.trim()??"";
+  const requestedTimeframe=!exw&&/^(?:in|within)\s+[1-9]\d{0,2}\s+(?:calendar\s+)?days$/i.test(rawTimeframe)?rawTimeframe:null;
   const presentation = input.presentation;
   const deliveryEmphasis = deliveryDate ?? (deliveryLocation && deliveryLocation.length <= 40 ? deliveryLocation : null);
   const emphasis = rows.length && presentation?.subjectEmphasis === "DELIVERY" && deliveryEmphasis
@@ -173,6 +176,7 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
     ...(rows.length ? [
     exw ? null : deliveryLocation ? `Delivery destination: ${deliveryLocation}` : "Delivery location is to be confirmed. Please quote supply only and state the collection point.",
     deliveryDate ? `Required delivery date: ${deliveryDate}` : null,
+    requestedTimeframe ? `Buyer-requested delivery timeframe: ${requestedTimeframe} from the original request. Please confirm whether achievable.` : null,
     requestedCurrency ? `Requested quote currency: ${requestedCurrency}` : null,
     ].filter((value): value is string => value !== null) : []),
   ];

@@ -40,7 +40,7 @@ export async function nativeSupplierOutreachSetup(actor:OwnerActor){
   const audit=audits.length===1?parseJson<Record<string,unknown>>(audits[0].metaJson??"",{}):null;
   if(!box||!grantOwner||!audit||audit.generation!==g.generation||JSON.stringify(audit.kinds)!==JSON.stringify(g.kinds)||audit.mailboxConnectionId!==g.mailboxConnectionId||audit.expiresAt!==g.expiresAt||audit.maxRecipientsPerEnquiry!==g.maxRecipientsPerEnquiry||audit.maxSendsPerEnquiry!==g.maxSendsPerEnquiry||audit.maxSendsPerDay!==g.maxSendsPerDay||audit.reminderDelayHours!==g.reminderDelayHours||!(await readMailboxSetupState(box)).sendingEnabled)return {status:"NEEDS_AUTHORIZATION" as const};
   const effective=g.kinds.includes("NEGOTIATION")?await readEffectiveNativePolicy(tx,org):null;
-  return {status:"AUTHORIZED" as const,negotiation:g.kinds.includes("NEGOTIATION")&&policy.followUpEnabled&&policy.negotiationEnabled&&policy.maxNegotiationRounds>0&&!!effective?.negotiationWindow,reminderDelayHours:g.kinds.includes("REMINDER")&&policy.followUpEnabled?g.reminderDelayHours??null:null,expiresAt:g.expiresAt};
+  return {status:"AUTHORIZED" as const,negotiation:g.kinds.includes("NEGOTIATION")&&policy.followUpEnabled&&policy.negotiationEnabled&&policy.maxNegotiationRounds>0&&effective?.allowCommercialData===true&&!!effective?.negotiationWindow,reminderDelayHours:g.kinds.includes("REMINDER")&&policy.followUpEnabled?g.reminderDelayHours??null:null,expiresAt:g.expiresAt};
  }));
 }
 

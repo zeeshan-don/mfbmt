@@ -1,10 +1,11 @@
+import {parkHistoricalExtraction} from "./fixtures/parked-historical-extraction";
 import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
 
 import { randomUUID } from "node:crypto";
 import ExcelJS from "exceljs";
 import { describe, expect, it } from "vitest";
 import { db } from "../src/lib/db";
-import { extractEnquiryById, ingestInboundMessage, processInboundMessage } from "../src/lib/workflow/enquiry";
+import { ingestInboundMessage, processInboundMessage } from "../src/lib/workflow/enquiry";
 
 // Regression for ENQ-2026-0017: an UNKNOWN sender, empty body, subject-only request and an
 // Excel RFQ whose serial numbers are formulas, with more than four columns and empty
@@ -27,7 +28,7 @@ async function rfqWorkbook(rows: number) {
 }
 
 describe("unknown sender email with an Excel RFQ attachment is read", () => {
-  it("protects new unprovisioned mail and can still read an already-classified legacy Excel RFQ", async () => {
+  it("protects new unprovisioned mail and parks an already-classified historical Excel RFQ", async () => {
     if (!(await db.sourcingPolicy.count())) {
       await db.sourcingPolicy.create({ data: { organizationId: "org_mfbmt", outreachEnabled: false, commercialWorkflow: "OWNER_APPROVAL" } });
     }
@@ -43,14 +44,12 @@ describe("unknown sender email with an Excel RFQ attachment is read", () => {
     const contact = await db.contact.findFirst({ where: { email: from }, select: { kind: true } });
     expect(contact?.kind ?? "UNKNOWN").toBe("UNKNOWN");
 
-    await extractEnquiryById(enquiryId);
-    const enquiry = await db.enquiry.findUniqueOrThrow({ where: { id: enquiryId }, include: { items: { where: { retiredAt: null } }, attachments: true } });
-    expect(enquiry.attachments).toHaveLength(1);
-    expect(enquiry.reviewReason ?? "").not.toContain("No files were sent to AI");
-    expect(enquiry.reviewReason ?? "").not.toContain("could not be verified locally");
-    expect(enquiry.reviewReason ?? "").not.toContain("not sent to an AI service");
-    // The workbook rows must become product lines (deterministically or by AI reading).
-    expect(enquiry.items.length).toBeGreaterThan(0);
+    const job=await db.backgroundJob.findFirstOrThrow({where:{idempotencyKey:"extract:"+enquiryId}}), original=await db.enquiry.findUniqueOrThrow({where:{id:enquiryId},include:{attachments:true,items:true}});
+    expect(original.attachments).toHaveLength(1);
+    await parkHistoricalExtraction("org_mfbmt",job.id,"retired-unknown-excel");
+    const enquiry=await db.enquiry.findUniqueOrThrow({where:{id:enquiryId},include:{attachments:true,items:true}});
+    expect(enquiry).toEqual(original);
+    expect(enquiry.items).toHaveLength(0);
     expect(await db.outboundMessage.count({ where: { relatedId: enquiryId } })).toBe(0);
   });
 });

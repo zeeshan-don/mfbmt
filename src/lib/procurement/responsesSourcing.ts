@@ -1,3 +1,4 @@
+import {nativeSourcingEnabled} from "../automation/nativeSourcingControl";
 import {createHash} from "node:crypto";
 import {z} from "zod";
 import {negativeDemandIdentity,preliminarySupplierResearch} from "./preliminarySupplierResearch";
@@ -30,7 +31,7 @@ async function permission(c:Pick<Tx,"sourcingPolicy"|"appSetting"|"backgroundJob
  const [policy,feature,lease]=await Promise.all([c.sourcingPolicy.findFirst({where:{organizationId:org}}),c.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}),c.backgroundJob.findFirst({where:{id:j.jobId,organizationId:org,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}},select:{id:true}})]);
  const p=parseJson<{enabled?:boolean;allowNonbindingRfq?:boolean;allowPublicResearch?:boolean;processor?:string}>(feature?.value??null,{});
  const common=Boolean(p.enabled===true&&p.processor==="OPENAI_RESPONSES"&&policy?.commercialWorkflow==="OWNER_APPROVAL"&&!policy?.pausedAt&&lease);
- return {localRepair:common&&Boolean(src.repairResearchOnly&&p.allowPublicResearch===true),outreach:common&&Boolean(src.allowNonbindingRfq===true&&p.allowNonbindingRfq===true&&policy?.outreachEnabled===true&&policy.sourcingMode==="LEGACY_ENQUIRY"),publicRead:common&&Boolean(src.allowPublicResearch===true&&p.allowPublicResearch===true)};
+ return {research:common&&await nativeSourcingEnabled(c,org),localRepair:common&&Boolean(src.repairResearchOnly&&p.allowPublicResearch===true),outreach:common&&Boolean(src.allowNonbindingRfq===true&&p.allowNonbindingRfq===true&&policy?.outreachEnabled===true&&policy.sourcingMode==="LEGACY_ENQUIRY"),publicRead:common&&Boolean(src.allowPublicResearch===true&&p.allowPublicResearch===true)};
 }
 const verifiedShortage=(x:Awaited<ReturnType<typeof active>>[number])=>x.r.reviewStatus!=="REJECTED"&&!negativeDemandIdentity(x.r.description)&&!!x.r.unit&&safe(x.r.description)&&sourceExactCommercialQuantity(x.r)&&(!!x.sourceFirst||x.inventoryMode!=="SOURCING_FIRST"&&x.coverage.coverage?.basis!==SOURCE_FIRST_BASIS&&["CONFIRMED_SHORT","CONFIRMED_PARTIAL"].includes(x.coverage.coverage?.status??"")&&typeof x.coverage.coverage?.toSource==="number"&&Number.isFinite(x.coverage.coverage.toSource)&&x.coverage.coverage.toSource>0&&ordinaryQuantityValue(x.coverage.coverage.toSource,x.r.unit)&&typeof x.r.quantity==="number"&&x.coverage.coverage.toSource<=x.r.quantity);
 const requestedSourcing=(x:Awaited<ReturnType<typeof active>>[number]|undefined)=>x?.sourceFirst?.quantity??x?.coverage.coverage?.toSource;
@@ -42,19 +43,20 @@ async function localPreliminary(org:string,j:Job,src:Source,rows:Awaited<ReturnT
  const writtenWordingLeads=await db.$transaction(async tx=>{
   const {caseRequestSource}=await import("./responsesAgent");
   const current=(await caseRequestSource(tx,org,j)).data;
-  if(!current||current.sourceId!==src.sourceId||current.sourceVersion!==src.sourceVersion||(!current.allowPublicResearch&&!current.allowNonbindingRfq))return [];
+  if(!current||current.sourceId!==src.sourceId||current.sourceVersion!==src.sourceVersion||!current.sourcingResearchEnabled||(!current.allowPublicResearch&&!current.allowNonbindingRfq))return [];
   const {findNativeBuyerWordingResearch}=await import("../unattended/buyerWordingResearch");
   return findNativeBuyerWordingResearch(tx,org,j.enquiryId,current,rows.filter(r=>!negativeDemandIdentity(r.description)));
  });
  const latest=await permission(db,org,j,src);
  // No search, supplier contact, candidate persistence or pricing was performed.
  // Do not return cached source information after revocation or a company pause.
- if(!latest.outreach&&!latest.publicRead&&!latest.localRepair||cached.size&&(!latest.publicRead||!(await getOrgLimits()).webSearchEnabled))return null;
+ if(!latest.research||!latest.outreach&&!latest.publicRead&&!latest.localRepair||cached.size&&(!latest.publicRead||!(await getOrgLimits()).webSearchEnabled))return null;
  return {...result,writtenWordingLeads};
 }
 export async function sourcingCall(org:string,j:Job,src:Source,name:string,args:unknown,pinnedDigest?:string):Promise<SourcingResult>{
  if(await requireTenantId()!==org)return no("SUPPLIER_AUTOMATION_NOT_PERMITTED");
  const authority=await permission(db,org,j,src);
+ if(name==="research_supplier_candidates"&&!authority.research)return no("SUPPLIER_AUTOMATION_NOT_PERMITTED");
  if(!authority.outreach&&!(name==="research_supplier_candidates"&&(authority.publicRead||authority.localRepair)))return no("SUPPLIER_AUTOMATION_NOT_PERMITTED");
  if(src.repairResearchOnly){
   if(name!=="research_supplier_candidates")return no("SUPPLIER_AUTOMATION_NOT_PERMITTED");
@@ -71,11 +73,27 @@ export async function sourcingCall(org:string,j:Job,src:Source,name:string,args:
   if(name==="research_supplier_candidates"&&readRows.length&&!preliminary)return no("SUPPLIER_AUTOMATION_NOT_PERMITTED");
   if(!selected.length)return preliminary?good("PRELIMINARY_RESEARCH_ONLY",preliminary,[],[src.sourceId]):no("NO_VERIFIED_SHORTAGE_FOR_THIS_GROUP");
   if(name==="research_supplier_candidates"){
-   const linked=new Map<string,string[]>();if(src.allowPublicResearch&&process.env.ARGUS_RESPONSES_PUBLIC_SEARCH==="1"){const {linkedPublicCatalogues}=await import("./hostedLeadBridge");for(const id of selected){const urls=await linkedPublicCatalogues(db,org,j.enquiryId,src.sourceVersion,id);if(urls.length)linked.set(id,urls);}}
+   const linked=new Map<string,string[]>(),baseKeys=new Map<string,string>();if(src.allowPublicResearch&&process.env.ARGUS_RESPONSES_PUBLIC_SEARCH==="1"){const {linkedPublicCatalogueReceipt}=await import("./hostedLeadBridge");for(const id of selected){const proof=await linkedPublicCatalogueReceipt(db,org,j.enquiryId,src.sourceVersion,id);if(proof?.urls.length){linked.set(id,proof.urls);baseKeys.set(id,proof.key);}}}
    const actual=await discoverEnquiryLines(j.enquiryId,{lineIds:selected,hostedListings:linked});
+   if(!(await permission(db,org,j,src)).research)return no("SUPPLIER_AUTOMATION_NOT_PERMITTED");
    const evidence=await db.sourcingCandidateEvidence.findMany({where:{organizationId:org,enquiryId:j.enquiryId,enquiryItemId:{in:selected},qualified:true},select:{id:true,enquiryItemId:true,supplierId:true,source:true},orderBy:{id:"asc"}});
+   // Persist a completed independent negative only from the actual current
+   // discovery invocation, not a planner claim or a bare DONE row.
+   const candidates=actual.lines.filter(l=>l.completedHostedInspection&&baseKeys.has(l.enquiryItemId)&&l.qualified.length===0);
+   const settledHostedNegativeLineIds=candidates.length?await db.$transaction(async tx=>{
+    await tx.$queryRaw`SELECT id FROM "Organization" WHERE id=${org} FOR UPDATE`;
+    await tx.$queryRaw`SELECT "organizationId" FROM "SourcingPolicy" WHERE "organizationId"=${org} FOR UPDATE`;
+    await tx.$queryRaw`SELECT "key" FROM "AppSetting" WHERE "organizationId"=${org} AND "key" IN ('procurement.agent.v1','commercial.limits') FOR UPDATE`;
+    const latest=await permission(tx,org,j,src),current=await(await import("./responsesAgent")).caseRequestSource(tx,org,j);
+    if(!latest.research||!latest.publicRead||!latest.outreach||!current.data?.allowPublicResearch||current.version!==src.sourceVersion||current.data.sourceId!==src.sourceId||!await(await import("./activeCaseOwnership")).isActiveV2Case(tx,org,j.enquiryId)||(await getOrgLimits()).webSearchEnabled!==true)return [];
+    const state=parseJson<{claim?:string;held?:boolean;pending?:{stage?:string;job?:string;attempt?:number}}>((await tx.appSetting.findUnique({where:{organizationId_key:{organizationId:org,key:"procurement.case.v2:"+j.enquiryId}}}))?.value??null,{});
+    if(!state.claim||state.held||state.pending?.stage!=="EXECUTING"||state.pending.job!==j.jobId||state.pending.attempt!==j.attempt)return [];
+    const ids:string[]=[],{recordCompletedHostedNegative}=await import("./hostedLeadBridge");
+    for(const l of candidates)if(await recordCompletedHostedNegative(tx,org,j.enquiryId,src.sourceId,src.sourceVersion,l.enquiryItemId,l.completedHostedInspection!,baseKeys.get(l.enquiryItemId)!))ids.push(l.enquiryItemId);
+    return ids;
+   }):[];
    // Supplier IDs and receipt references suffice; never expose confidential buyer or supplier addresses to a model.
-   return good("SUPPLIER_RESEARCH_RECORDED",{lineIds:selected,lines:actual.lines.map(l=>({lineId:l.enquiryItemId,action:l.action,candidates:evidence.filter(e=>e.enquiryItemId===l.enquiryItemId).slice(0,10)})),unprocessed:actual.unprocessed.map(x=>x.enquiryItemId),...(preliminary?{preliminary}:{})},evidence.map(e=>e.id),[src.sourceId]);
+   return good("SUPPLIER_RESEARCH_RECORDED",{lineIds:selected,lines:actual.lines.map(l=>({lineId:l.enquiryItemId,action:l.action,candidates:evidence.filter(e=>e.enquiryItemId===l.enquiryItemId).slice(0,10)})),unprocessed:actual.unprocessed.map(x=>x.enquiryItemId),...(settledHostedNegativeLineIds.length?{settledHostedNegativeLineIds}:{}),...(preliminary?{preliminary}:{})},evidence.map(e=>e.id),[src.sourceId]);
   }
   const p=await buildPlanPayload(j.enquiryId);if(!p.suppliers.length||!p.lines.length)return no("NO_ELIGIBLE_SUPPLIER");
   if(p.lines.some(l=>!selected.includes(l.enquiryItemId)||l.supplierIds.length>3||l.toSource!==requestedSourcing(lines.find(x=>x.r.id===l.enquiryItemId))))return no("PLAN_LINE_OR_QUANTITY_CHANGED");

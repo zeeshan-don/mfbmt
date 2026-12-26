@@ -8,6 +8,7 @@ import {
   deriveAutomationPillStatus,
   type QueuedAutomationCounts,
   type WorkspaceAutomationConfig,
+  type WorkspaceAutomationReadiness,
 } from "@/lib/automation/workspaceControlsShared";
 import {
   getWorkspaceAutomationLiveCountsAction,
@@ -34,9 +35,11 @@ function formatQueuedSummary(counts: QueuedAutomationCounts): string {
 
 export function AutomationStatusPill({
   initialConfig,
+  readiness,
   canManage,
 }: {
   initialConfig: WorkspaceAutomationConfig;
+  readiness: WorkspaceAutomationReadiness | null;
   canManage: boolean;
 }) {
   const router = useRouter();
@@ -69,17 +72,17 @@ export function AutomationStatusPill({
     };
   }, [open]);
 
-  const pill = deriveAutomationPillStatus(config);
+  const pill = deriveAutomationPillStatus(config, readiness);
   const dotClass =
     pill.status === "active"
       ? "bg-ok"
-      : pill.status === "approval"
+      : (pill.status === "approval" || pill.status === "setup")
         ? "bg-warn"
         : "bg-muted";
   const pillBorderClass =
     pill.status === "active"
       ? "border-ok/30 bg-ok/10 text-ok hover:bg-ok/15"
-      : pill.status === "approval"
+      : (pill.status === "approval" || pill.status === "setup")
         ? "border-warn/30 bg-warn/10 text-warn hover:bg-warn/15"
         : "border-line bg-surface text-soft hover:bg-elevated hover:text-ink";
 
@@ -149,8 +152,8 @@ export function AutomationStatusPill({
                 Paused globally
               </span>
             ) : (
-              <span className="rounded-full border border-ok/30 bg-ok/10 px-2 py-0.5 text-[10px] font-medium text-ok">
-                Running
+              <span className="rounded-full border border-line px-2 py-0.5 text-[10px] font-medium text-soft">
+                {pill.label.replace("Automation: ", "")}
               </span>
             )}
           </div>

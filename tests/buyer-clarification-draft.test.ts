@@ -11,7 +11,7 @@ import { getRecordedTransportMessages, resetRecordedTransportMessages } from "..
 import { buyerSpecificationGap } from "../src/lib/workflow/buyerSpecificationGap";
 import { procurementReadiness } from "../src/lib/workflow/procurementReadiness";
 import { supplierSearchEligibility } from "../src/lib/workflow/supplierSearchEligibility";
-import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
+import { assertIsolatedTestEnvironment } from "./acceptance/isolated-environment";
 
 const buyerEmail="purchasing@buyer.example";
 const fixtureBody=[
@@ -126,7 +126,7 @@ it("does not turn optional terms, explicit identities, approved equivalents or u
   expect(supplierSearchEligibility({...x.lines[3],...coveredByEquivalent}).eligible).toBe(false);
 });
 
-it("skips supplier discovery for four held rows and freezes an RFQ for only the independently ready sibling",async()=>{
+it("skips supplier discovery for four held rows and denies an unowned historical RFQ freeze even for the independently ready sibling",async()=>{
   assertIsolatedTestEnvironment();
   const fetch = vi.fn().mockRejectedValue(new Error("External network denied in synthetic RFQ fixture"));
   vi.stubGlobal("fetch",fetch);
@@ -169,10 +169,13 @@ it("skips supplier discovery for four held rows and freezes an RFQ for only the 
     const plan=await buildPlanPayload(enquiry.id);
     expect(plan.lines.map(line=>line.enquiryItemId)).toEqual([ready.id]);
     expect(plan.uncovered.map(row=>row.enquiryItemId)).toEqual(held.map(line=>line.id));
-    await expect(freezeOutreachPlan(enquiry.id)).resolves.toMatchObject({createdMessages:1});
-    const only=await db.sourcingMessage.findFirstOrThrow({where:{enquiryId:enquiry.id}});
-    expect(only.body).toContain("SS316 ball valve");
-    expect(only.body).not.toMatch(/unifix|shellac|jute/i);
+    // The pure planner still isolates the exact ready sibling. An old unowned
+    // enquiry deliberately cannot freeze an actual native RFQ/outreach effect.
+    await expect(freezeOutreachPlan(enquiry.id)).rejects.toThrow("SHORTLIST_SOURCE_OR_POLICY_CHANGED");
+    expect(await db.sourcingMessage.count({where:{enquiryId:enquiry.id}})).toBe(0);
+    expect(await db.supplierThread.count({where:{enquiryId:enquiry.id}})).toBe(0);
+    expect(await db.sourcingOutreachPlan.count({where:{enquiryId:enquiry.id}})).toBe(0);
+    expect(await db.outboundMessage.count({where:{organizationId:tenant.id}})).toBe(0);
     await expect(dispatchPendingForEnquiry(enquiry.id)).resolves.toMatchObject({attempted:0,sent:0});
     expect(getRecordedTransportMessages()).toHaveLength(0);
     expect(fetch).not.toHaveBeenCalled();

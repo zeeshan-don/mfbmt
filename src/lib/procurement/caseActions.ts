@@ -33,7 +33,7 @@ const warehouseTimer:ToolSpec={type:"function",name:"schedule_warehouse_recheck"
 type Stored={calls?:number;nextAt?:string;boundMedia?:Record<string,string>;unknownStockCount?:number;probe?:unknown;probeRounds?:number;sourceVersion?:string;read?:boolean;demand?:boolean;stock?:boolean;pricedStock?:string;researched?:boolean;ranked?:string;rfq?:boolean;boundStockDraft?:string;uncheckedRows?:number;remainingInputs?:number};
 import {restrictToRevisedRead,type NewRevisionRead} from "./caseCommercialRevision";
 import {protectBoundQuote} from "./caseIssuedQuote";
-import {caseWaitProofs,parkForPendingOwnerDecision,parkForVerifiedCounterRevision} from "./caseWait";
+import {caseWaitProofs,parkForPendingOwnerDecision,parkForVerifiedCounterRevision,parkForBoundCustomerQuote} from "./caseWait";
 import {soleBuyerWorkbookCover} from "./buyerOfficeRequestScope";
 import {ordinaryOfferWorklist} from "./supplierOfferProgress";
 export const pausedIntakeActions=new Set(["read_request","inspect_original_attachment","record_case_disposition","save_extracted_demand"]);
@@ -96,7 +96,7 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
   if(triage==="PENDING"&&available&&intakePhase!=="EXCEPTION")add(src.data.sourceId,src.version,"request",[...procurementToolSpec,...inspect,...(s.read?[caseDispositionTool]:[])]);
  }else if(available&&intakePhase!=="EXCEPTION")add(src.data.sourceId,src.version,"request",!tableIncomplete&&["WAITING_SUPPLIER","AWAITING_QUOTATION_APPROVAL"].includes(intakePhase??"")?[...procurementToolSpec]:[...procurementToolSpec,...inspect,...(s.read?[save]:[]),...(s.demand&&!tableIncomplete?[intakeToolSpecs[1]]:[]),
   ...(canTime?[warehouseTimer]:[]),...(s.stock&&ready&&src.data.allowCommercialData?[stockCostTool]:[]),...(pinnedStockDraft&&s.stock&&ready&&src.data.stockDraftEnabled&&!s.boundStockDraft?[pinnedStockDraft]:[]),
-  ...(src.data.allowPublicResearch&&s.stock?[publicLeadTool]:[]),...((src.data.allowNonbindingRfq||src.data.allowPublicResearch)&&s.stock&&!s.rfq?[supplierTools[0]]:[]),
+  ...(src.data.allowPublicResearch&&s.stock?[publicLeadTool]:[]),...(src.data.sourcingResearchEnabled&&(src.data.allowNonbindingRfq||src.data.allowPublicResearch)&&s.stock&&!s.rfq?[supplierTools[0]]:[]),
   ...(src.data.allowNonbindingRfq&&s.researched&&!s.rfq?[caseInspectShortlistTool,caseChooseShortlistTool]:[]),...(src.data.allowNonbindingRfq&&s.ranked&&ready&&!s.rfq?[supplierTools[2]]:[])]);
  // With two substantive originals, no inventory or commercial work is
  // offered until both are independently bound (or a sibling is a verified
@@ -131,13 +131,13 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
   const pending=stockRows.filter(r=>["UNKNOWN","CONFIRMED_SHORT","CONFIRMED_PARTIAL"].includes(r.status??"")&&!seen.has(r.lineId)).map(r=>r.lineId);
   const lineIds=(unchecked.length?unchecked:pending).slice(0,20);
   f.operations=[];f.events=[];f.waits=[];
-  if(exact&&!failed&&lineIds.length)add(src.data.sourceId,src.version,"request",[unchecked.length?intakeToolSpecs[1]:supplierTools[0]]);
-  f.facts={triage,repairResearchOnly:true,repairResearchComplete:exact&&!failed&&!lineIds.length&&!unmatched.length,repairResearchUnmatched:unmatched,repairResearchFailed:failed,repairPromotionLineIds:lineIds,stockRows,unresolvedOriginals:pendingMedia};
-  f.authorizationStamp=hash(JSON.stringify([src.data.repairResearchOnly,src.version,lineIds,stockRows,exact,failed,unmatched]));
+  if(exact&&!failed&&lineIds.length&&(unchecked.length||src.data.sourcingResearchEnabled))add(src.data.sourceId,src.version,"request",[unchecked.length?intakeToolSpecs[1]:supplierTools[0]]);
+  f.facts={triage,repairResearchOnly:true,workspaceSourcingOff:!src.data.sourcingResearchEnabled,repairResearchComplete:exact&&!failed&&!lineIds.length&&!unmatched.length,repairResearchUnmatched:unmatched,repairResearchFailed:failed,repairPromotionLineIds:lineIds,stockRows,unresolvedOriginals:pendingMedia};
+  f.authorizationStamp=hash(JSON.stringify([src.data.repairResearchOnly,src.version,lineIds,stockRows,exact,failed,unmatched,src.data.sourcingResearchEnabled]));
   return f;
  }
- f.facts={...f.facts,triage:triage??"PRIOR_NATIVE_REQUEST",stockRows,originalInspections:files,originalGrant:grantSig,unresolvedOriginals:pendingMedia,additionalRows:rows.length>80,warehouseRecheckPending:!!s.probe};
- if(ready&&s.stock&&rows.length>0&&rows.length<=80&&att&&src.data.attachments.length===1&&files[0]?.code==="ORIGINAL_CELL_EVIDENCE"&&s.boundMedia?.[att.id]===att.sha256&&(src.data.allowNonbindingRfq||src.data.allowPublicResearch)&&stockRows.every(r=>typeof r.status==="string"&&r.status!=="UNCHECKED")){
+ f.facts={...f.facts,triage:triage??"PRIOR_NATIVE_REQUEST",workspaceSourcingOff:!src.data.sourcingResearchEnabled,stockRows,originalInspections:files,originalGrant:grantSig,unresolvedOriginals:pendingMedia,additionalRows:rows.length>80,warehouseRecheckPending:!!s.probe};
+ if(ready&&s.stock&&rows.length>0&&rows.length<=80&&att&&src.data.attachments.length===1&&files[0]?.code==="ORIGINAL_CELL_EVIDENCE"&&s.boundMedia?.[att.id]===att.sha256&&src.data.sourcingResearchEnabled&&(src.data.allowNonbindingRfq||src.data.allowPublicResearch)&&stockRows.every(r=>typeof r.status==="string"&&r.status!=="UNCHECKED")){
   const exact=rows.every(r=>{const x=parseJson<{sourceVersion?:string;office?:{attachmentId?:string;sha256?:string}}|null>(r.extractedJson,null);return x?.sourceVersion===src.version&&x.office?.attachmentId===att.id&&x.office.sha256===att.sha256;});
   if(exact)f.facts.currentWorkbookProgress=preliminaryWorkSummary(rows.map((r,i)=>({id:r.id,description:r.description,unit:r.unit,status:stockRows[i].status??"UNCHECKED"})),m.history,src.data.sourceId,src.version,!!s.probe);
  }
@@ -198,10 +198,10 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
   if(rfqs.length&&!rfqs.some(x=>["SENT","SIMULATED"].includes(x.status))&&!(await tx.sourcingMessage.count({where:{organizationId:tenant,enquiryId:enq,kind:{in:["PROCUREMENT_AGENT_REPLY","PROCUREMENT_AGENT_BUYER"]},status:"RECEIVED"}})))f.facts={...f.facts,rfqDispatchPending:true};
  }
 
- f.authorizationStamp=hash(JSON.stringify([originalGrant&&hash(originalGrant),src.data.allowCommercialData,src.data.commercialScopeDigest,src.data.allowImageProcessing,src.data.allowDocumentProcessing,src.data.allowNonbindingRfq,src.data.allowPublicResearch,f.events,...(reminders.length?[reminders,dueReminders.map(r=>r.requestId)]:[])]));
+ f.authorizationStamp=hash(JSON.stringify([originalGrant&&hash(originalGrant),src.data.allowCommercialData,src.data.commercialScopeDigest,src.data.allowImageProcessing,src.data.allowDocumentProcessing,src.data.allowNonbindingRfq,src.data.allowPublicResearch,src.data.sourcingResearchEnabled,f.events,...(reminders.length?[reminders,dueReminders.map(r=>r.requestId)]:[])]));
  // Consent and retained sources are unchanged when a recovery turn temporarily narrows only the action menu.
  await restrictToRevisedRead(tx,scope,j,m,f,revisions);
- await protectBoundQuote(tx,scope,j,m,f,buyerReads);if(!await parkForVerifiedCounterRevision(tx,tenant,enq,src.version,f,m.history.at(-1)))parkForPendingOwnerDecision(f,await tx.approval.count({where:{organizationId:tenant,enquiryId:enq,type:"SUPPLIER_PO",status:"PENDING",invalidatedAt:null,contentHash:{not:null},boundRecipient:{not:null}}}));return f;
+ await protectBoundQuote(tx,scope,j,m,f,buyerReads);if(!await parkForVerifiedCounterRevision(tx,tenant,enq,src.version,f,m.history.at(-1))&&!await parkForBoundCustomerQuote(tx,tenant,enq,src.version,f,m,ready&&(!triage||triage==="DEMAND")))parkForPendingOwnerDecision(f,await tx.approval.count({where:{organizationId:tenant,enquiryId:enq,type:"SUPPLIER_PO",status:"PENDING",invalidatedAt:null,contentHash:{not:null},boundRecipient:{not:null}}}));return f;
 }
 export async function executeNativeCaseAction(j:CaseJob,p:Pick,cfg:AgentWireConfig,reply:Reply,readProven:boolean,authorize?:(tx:Tx)=>Promise<void>,pausedReading=false):Promise<Receipt>{
  if(pausedReading&&(p.event.lane!=="request"||!pausedIntakeActions.has(p.operation.spec.name)))throw Error("PAUSED_INTAKE_ACTION_NOT_ALLOWED");

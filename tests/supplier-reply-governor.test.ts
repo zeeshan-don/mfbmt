@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { governorEnabled, reviewWithGovernor } from "../src/lib/ai/governor";
 import { verifySupplierReply } from "../src/lib/ai/supplierReplyGovernor";
+import { parseOrdinaryQuote } from "../src/lib/procurement/ordinaryMail";
 
 vi.mock("../src/lib/ai/governor", () => ({
   governorEnabled: vi.fn(),
@@ -27,15 +28,11 @@ beforeEach(() => {
   review.mockReset().mockResolvedValue({ ok: true, data: expectedRead });
 });
 
-describe("supplier reply Governor", () => {
-  it("verifies an independent read grounded in verbatim supplier evidence", async () => {
-    expect(await verifySupplierReply(input)).toEqual({
-      status: "VERIFIED",
-      evidence: { unitPrice: expectedRead.unitPrice, currency: expectedRead.currency, leadTimeDays: expectedRead.leadTimeDays },
-    });
-    const request = review.mock.calls[0][0];
-    expect(request.stage).toBe("supplier_reply");
-    expect(JSON.parse(request.user)).not.toHaveProperty("terms");
+afterEach(() => { expect(review).not.toHaveBeenCalled(); });
+
+describe("retired supplier reply Governor executor", () => {
+  it("does not grant commercial authority even to a grounded successful historical reviewer result", async () => {
+    expect(await verifySupplierReply(input)).toEqual({status:"HOLD",reason:expect.stringMatching(/historical supplier-review executor is retired/)});
   });
 
   it("holds an extraction conflict rather than correcting or promoting the value", async () => {
@@ -58,14 +55,12 @@ describe("supplier reply Governor", () => {
     }
   });
 
-  it("does not use a price merely repeated in quoted history", async () => {
+  it("does not grant retired review authority to prices in quoted history", async () => {
     expect(await verifySupplierReply({ ...input, body: `Thanks.\nOn Fri we wrote:\n${input.body}` })).toMatchObject({ status: "HOLD" });
-    expect(review.mock.calls[0][0].user).not.toContain("12.50");
   });
 
-  it("uses the actual reply attachment as evidence", async () => {
-    expect(await verifySupplierReply({ ...input, body: "", documents: [{ filename: "quote.pdf", text: input.body }] })).toMatchObject({ status: "VERIFIED" });
-    expect(review.mock.calls[0][0].user).toContain("quote.pdf");
+  it("requires current native supplier document proof even when historical attachment text is provided", async () => {
+    expect(await verifySupplierReply({ ...input, body: "", documents: [{ filename: "quote.pdf", text: input.body }] })).toMatchObject({ status: "HOLD" });
   });
 
   it("holds if a configured reviewer cannot run", async () => {
@@ -79,9 +74,39 @@ describe("supplier reply Governor", () => {
     expect(review).not.toHaveBeenCalled();
   });
 
-  it("keeps the pre-rollout path unchanged when switched off", async () => {
+  it("denies the retired executor even when its old Governor flag is switched off", async () => {
     enabled.mockReturnValue(false);
-    expect(await verifySupplierReply(input)).toEqual({ status: "OFF" });
+    expect(await verifySupplierReply(input)).toMatchObject({ status: "HOLD" });
     expect(review).not.toHaveBeenCalled();
+  });
+});
+
+// Current source parser constraints are exercised independently of retirement.
+// Durable signed attachment, identity and approval authority is verified by
+// native-supplier-document-acceptance-parity.test.ts.
+describe("current ordinary supplier term evidence", () => {
+  function source(currency="AED", lead="5", basis="calendar days from receipt of PO", price="12.50") {
+    const at=new Date(), until=new Date(at.valueOf()+7*86400000).toISOString().slice(0,10);
+    const body=["Quotation: QA-REF", "Revision: 1", "Deliver to: QA Warehouse", "Payment terms: NET 30", "Valid until: "+until,
+      "Freight: included in unit price", "Duty: included in unit price", "Tax: 0%", "Lead time basis: "+basis,
+      "Line | Description | SKU | Specification | Qty | Unit | Available qty | MOQ | Pack size | Unit price | Currency | Lead time (days) | Deviations",
+      `1 | 1 inch SS316 gate valve | QA-SKU | 1 inch SS316 gate valve | 10 | PCS | 50 | 1 | 1 | ${price} | ${currency} | ${lead} | none`].join("\n");
+    return {org:"fixture-org", sender:"quote@fixture.invalid", rfqRef:"QA-RFQ", threadRef:"QA-THREAD", at, body};
+  }
+  it("reads exact current structured price, currency and calendar lead time but not ambiguous durations",()=>{
+    expect(parseOrdinaryQuote(source(),undefined,"a".repeat(64))?.lines[0]).toMatchObject({unitPrice:"12.50",currency:"AED",leadDays:5});
+    for(const lead of ["2 to 5","5 business days", ""]){expect(parseOrdinaryQuote(source("AED",lead),undefined,"a".repeat(64))).toBeNull();}
+    expect(parseOrdinaryQuote(source("AED","5","business days from receipt of PO"),undefined,"a".repeat(64))).toBeNull();
+  });
+  it("retains literal unverified currency evidence and rejects missing price/currency or quoted-only source",()=>{
+    // Structural parsing preserves three-letter currency claims literally; it is
+    // not ISO validation or firm price authority. The current case's authorized
+    // currency must separately match in signedOfferAuthority/partnerQuote.
+    const claim=parseOrdinaryQuote(source("ZZZ"),undefined,"a".repeat(64));
+    expect(claim?.lines[0]).toMatchObject({currency:"ZZZ",unitPrice:"12.50"});
+    expect(claim?.lines[0].currency).not.toBe("AED");
+    for(const p of [source(""),source("AED","5",undefined,""),{...source(),body:"Thanks.\nOn Friday Procurement wrote:\n"+source().body}]) {
+      expect(parseOrdinaryQuote(p,undefined,"a".repeat(64))).toBeNull();
+    }
   });
 });

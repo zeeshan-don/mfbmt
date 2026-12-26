@@ -1,3 +1,4 @@
+import {saveWorkspaceAutomationConfig,getWorkspaceAutomationConfig} from "../src/lib/automation/workspaceControls";
 import {randomUUID} from "node:crypto";
 import {spawnSync} from "node:child_process";
 import {resolve} from "node:path";
@@ -26,13 +27,13 @@ import {cols as ordinaryColumns,terms as ordinaryTerms,fixtureMime} from "./fixt
 import {outreachPlanningAllowed,currentOutreachGrant} from "../src/lib/procurement/outreachGrant";
 import {getRecordedTransportMessages,resetRecordedTransportMessages} from "../src/lib/unattended/transport";
 
-it.each(["verified","no verified contacts","reference-only","source-first","public-commercial-contact","public-source-first-lifecycle"] as const)("native public supplier contact research: %s",async mode=>{
+it.each(["verified","retry-before-ranking","no verified contacts","reference-only","source-first","public-commercial-contact","public-source-first-lifecycle"] as const)("native public supplier contact research: %s",async mode=>{
  expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
- const lifecycle=mode==="public-source-first-lifecycle",sourceFirst=mode==="source-first"||lifecycle,publicCommercial=mode==="public-commercial-contact"||lifecycle,verified=mode==="verified"||sourceFirst||publicCommercial;
+ const retry=mode==="retry-before-ranking",lifecycle=mode==="public-source-first-lifecycle",sourceFirst=mode==="source-first"||lifecycle,publicCommercial=mode==="public-commercial-contact"||lifecycle||retry,verified=mode==="verified"||sourceFirst||publicCommercial;
  const org=(await rawDb.organization.create({data:{name:"Public contact QA",slug:"public-shortlist-"+randomUUID(),defaultCurrency:"AED",...(sourceFirst?{inventoryMode:"SOURCING_FIRST"}:{})}})).id;
  const sales=lifecycle?"sales@public-owner.test":"sales@public-owner.invalid",proc=lifecycle?"proc@public-owner.test":"proc@public-owner.invalid",buyer=lifecycle?"buyer@public-owner.test":"buyer@public-owner.invalid";
- const products=["Gate valve DN25 SS316 API 600","Gate valve DN50 SS316 API 600"],subject="Please quote attached workbook";
- const book=new ExcelJS.Workbook();book.addWorksheet("Request").addRows([["Line","Product description","Quantity","Unit"],[1,products[0],10,"PCS"],[2,products[1],20,"PCS"]]);
+ const products=retry?["Gate valve DN25 SS316 API 600"]:["Gate valve DN25 SS316 API 600","Gate valve DN50 SS316 API 600"],subject="Please quote attached workbook";
+ const book=new ExcelJS.Workbook();book.addWorksheet("Request").addRows([["Line","Product description","Quantity","Unit"],...products.map((d,i)=>[i+1,d,(i+1)*10,"PCS"])]);
  // Independent scenario tenants represent independent synthetic suppliers. The
  // worker's real global per-host inspection quota spans tests in this process;
  // sharing one fixture hostname across all six scenarios exhausts it by the
@@ -57,7 +58,8 @@ it.each(["verified","no verified contacts","reference-only","source-first","publ
   const url=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);expect(url.href).toBe("https://api.openai.com/v1/responses");expect(init?.method).toBe("POST");
   const q=JSON.parse(String(init?.body));expect(q.model).toBe("gpt-6.2-sol");expect(q.store).toBe(false);
   if(q.tools.some((x:{type:string})=>x.type==="web_search")){
-   const path=hosted++===0?"dn25":"dn50";expect(q.input).not.toMatch(/DN25|DN50|SS316|API 600|public-owner|@/i);
+   const path=hosted++===0||retry?"dn25":"dn50";expect(q.input).not.toMatch(/DN25|DN50|SS316|API 600|public-owner|@/i);
+   if(retry&&hosted===1){expect(await db.sourcingCandidateEvidence.count({where:{enquiryId:caseId}})).toBe(0);expect(await db.supplierOffer.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);return Response.json({error:"fixture upstream temporarily unavailable"},{status:503});}
    const urls=domains.map(d=>"https://"+d+"/catalogue/"+path);urls.splice(1,0,urls[0]+"?tracking=duplicate");
    return Response.json({id:"hosted-"+hosted,status:"completed",usage:{input_tokens:25,output_tokens:10},output:[{type:"web_search_call",status:"completed",action:{type:"search",sources:urls.map(url=>({type:"url",url}))}}]});
   }
@@ -89,12 +91,12 @@ it.each(["verified","no verified contacts","reference-only","source-first","publ
   const args:Record<string,unknown>={caseEventId:e.id,caseSourceVersion:e.version},att=f.facts.originalInspections[0];
   if(action==="inspect_original_attachment")Object.assign(args,{attachmentId:att.id,sha256:att.sha256});
   if(action==="record_case_disposition")Object.assign(args,{disposition:"DEMAND",sourceQuote:subject});
-  if(action==="save_extracted_demand")Object.assign(args,{sourceId:att.id,worksheetRows:[2,3]});
+  if(action==="save_extracted_demand")Object.assign(args,{sourceId:att.id,worksheetRows:products.map((_,i)=>i+2)});
   if(action==="get_inventory_coverage"||action==="research_supplier_candidates")Object.assign(args,{lineIds:f.facts.stockRows.map((r:{lineId:string})=>r.lineId)});
-  if(action==="research_public_supplier_leads")Object.assign(args,{lineIds:[f.facts.stockRows[hosted].lineId]});
+  if(action==="research_public_supplier_leads")Object.assign(args,{lineIds:[f.facts.stockRows[retry?0:hosted].lineId]});
   if(action==="prepare_and_queue_rfq"){const machine=JSON.parse((await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:"procurement.agent.run.v1:"+caseId}})).value);Object.assign(args,{planDigest:machine.ranked});}
   if(action==="choose_supplier_shortlist"){
-   const proof=JSON.parse(prior.output);expect(proof.code).toBe("SHORTLIST_CANDIDATES_INSPECTED");expect(proof.data.lines).toHaveLength(2);
+   const proof=JSON.parse(prior.output);expect(proof.code).toBe("SHORTLIST_CANDIDATES_INSPECTED");expect(proof.data.lines).toHaveLength(products.length);
    const baseline=await buildPlanPayload(caseId);selectedIds=baseline.lines.map(l=>l.supplierIds);
    expect(selectedIds.every(x=>x.length===3)).toBe(true);
    expect(new Set(selectedIds.flat()).size).toBe(3); // equal credible candidate sets are grouped across both lines
@@ -124,6 +126,8 @@ it.each(["verified","no verified contacts","reference-only","source-first","publ
     bindings.push({buyerAddress:buyer,description,orderUnit:"PCS",productId:product.id,sku:product.sku,validUntil:new Date(Date.now()+86400000).toISOString()});
   }
   await db.sourcingPolicy.create({data:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:true,sourcingMode:"LEGACY_ENQUIRY",escalationJson:JSON.stringify({allowFreshSearch:true,competitionTarget:4,maxContactsPerLine:3,optionInventoryBindings:bindings})}});
+  if(publicCommercial){const configured=await saveWorkspaceAutomationConfig({sourcing:"auto",mail:"auto",negotiation:"off"},{id:owner.id,label:"Fixture owner",role:"OWNER"},org);expect(configured.config.mail).toBe("auto");}
+  else expect((await getWorkspaceAutomationConfig(org)).mail).toBe("approval");
   await db.appSetting.create({data:{organizationId:org,key:"commercial.limits",value:JSON.stringify({monthlyAiBudgetAed:30,webSearchEnabled:true})}});
   const actor={id:owner.id,organizationId:org,role:"OWNER"};const preview=await nativeReadingPreview(actor);expect(preview).toMatchObject({status:"AUTHORIZE",webResearch:true,nonbindingToolEligible:true});expect(await provisionNativeReading(actor,preview!.stamp,true)).toBe("READY");
   if(publicCommercial){
@@ -154,7 +158,13 @@ it.each(["verified","no verified contacts","reference-only","source-first","publ
   if(lifecycle&&calls.length<actions.length){await new Promise(resolve=>setTimeout(resolve,1200));await runNextJob("native-hosted-shortlist-continuation",{organizationId:org,types:["EXTRACT_ENQUIRY"]});}
   expect(lifecycle?calls.slice(0,actions.length):calls,JSON.stringify({job,state,hosted,outcomes,pageReads})).toEqual(actions.map(a=>"request_"+a));expect(hosted).toBe(2);
   const lines=await db.enquiryItem.findMany({where:{enquiryId:caseId},orderBy:{lineNo:"asc"}});
-  expect(lines).toHaveLength(2);
+  expect(lines).toHaveLength(products.length);
+  if(retry){
+   expect(outcomes.map(x=>x.code)).toContain("PUBLIC_RESEARCH_RETRYABLE");
+   const searchUsage=await db.aiUsage.findMany({where:{organizationId:org,enquiryId:caseId,jobType:"procurement.web.responses"},orderBy:{createdAt:"asc"}});
+   expect(searchUsage.map(u=>u.success)).toEqual([false,true]);
+   expect(await db.supplierOffer.count()).toBe(0);expect(getRecordedTransportMessages()).toHaveLength(0);
+  }
   if(sourceFirst){
    const sourceId=JSON.parse(lines[0].extractedJson!).sourceId,scope={org,enquiryId:caseId,sourceId,sourceVersion:version,inventoryMode:"SOURCING_FIRST"};
    for(const [i,l] of lines.entries()){
@@ -212,7 +222,7 @@ it.each(["verified","no verified contacts","reference-only","source-first","publ
   const verify=async(c:Parameters<NonNullable<Parameters<typeof freezeOutreachPlan>[2]>>[0],p:PlanPayload,sender:string|null)=>{
    expect(caseRfqPlanDigest(p,version)).toBe(rankedDigest);expect(sender).toBe(proc);expect(p.suppliers).toHaveLength(3);
    if(sourceFirst){expect(p.lines.map(l=>[l.quantity,l.toSource,l.fromStock,l.sourceFirstDemandDigest])).toEqual(lines.map(l=>[l.quantity,l.quantity,0,JSON.parse(l.matchedStockJson!).coverage.sourceDemandDigest]));expect(await sourceFirstPlanCoverage(c,{org,enquiryId:caseId,sourceId:JSON.parse(lines[0].extractedJson!).sourceId,sourceVersion:version},p.lines)).toBe(true);}
-   for(const s of p.suppliers){expect(await currentOutreachGrant(c,org,caseId,"RFQ_INITIAL",s.supplierEmail,sender)).toBe("recording");expect(s.lines).toHaveLength(2);}
+   for(const s of p.suppliers){expect(await currentOutreachGrant(c,org,caseId,"RFQ_INITIAL",s.supplierEmail,sender)).toBe("recording");expect(s.lines).toHaveLength(products.length);}
    return "recording";
   };
   const frozen=await freezeOutreachPlan(caseId,null,verify,"recording",version);expect(frozen.createdMessages).toBe(3);
@@ -259,7 +269,7 @@ it.each(["verified","no verified contacts","reference-only","source-first","publ
   expect(finalRows.map(r=>({id:r.id,subject:r.subject,body:r.body,recipient:r.recipient,status:r.status,outboundMessageId:r.outboundMessageId}))).toEqual(rows.map(r=>({id:r.id,subject:r.subject,body:r.body,recipient:r.recipient,status:r.status,outboundMessageId:r.outboundMessageId})));
   expect(getRecordedTransportMessages()).toHaveLength(0);expect(await db.outboundMessage.count()).toBe(3);expect(await db.outboundMessage.count({where:{status:"PENDING",attempts:0,providerMessageId:null}})).toBe(3);expect(await db.supplierOffer.count()).toBe(0);expect(await db.approval.count()).toBe(0);
   if(publicCommercial){
-   for(const row of rows){const b=JSON.parse(row.decisionJson).ordinaryPublicSellerBindings as PublicOrdinarySellerBinding[];expect(b).toHaveLength(2);expect(b.map(x=>x.lineId).sort()).toEqual(lines.map(x=>x.id).sort());for(const x of b)expect(x).toMatchObject({recipient:row.recipient,domain:row.recipient.split("@")[1],grantId:"recording",sourceVersion:version});const a={org,enquiryId:caseId,supplierId:b[0].supplierId,sender:row.recipient,requestId:row.id,receivedAt:new Date()};expect(await publicOrdinaryContactForRequest(db,a)).toBeNull();}
+   for(const row of rows){const b=JSON.parse(row.decisionJson).ordinaryPublicSellerBindings as PublicOrdinarySellerBinding[];expect(b).toHaveLength(products.length);expect(b.map(x=>x.lineId).sort()).toEqual(lines.map(x=>x.id).sort());for(const x of b)expect(x).toMatchObject({recipient:row.recipient,domain:row.recipient.split("@")[1],grantId:"recording",sourceVersion:version});const a={org,enquiryId:caseId,supplierId:b[0].supplierId,sender:row.recipient,requestId:row.id,receivedAt:new Date()};expect(await publicOrdinaryContactForRequest(db,a)).toBeNull();}
    const dispatched=await dispatchPendingForEnquiry(caseId,{exactRfqMessageIds:rows.map(x=>x.id)});expect(dispatched.sent,JSON.stringify(dispatched)).toBe(3);expect(getRecordedTransportMessages()).toHaveLength(3);
    const sent=await db.sourcingMessage.findFirstOrThrow({where:{id:rows[0].id,kind:"RFQ_INITIAL",status:"SENT"}}),b=JSON.parse(sent.decisionJson).ordinaryPublicSellerBindings as PublicOrdinarySellerBinding[];
    const a={org,enquiryId:caseId,supplierId:b[0].supplierId,sender:sent.recipient,requestId:sent.id,receivedAt:new Date()};
@@ -285,7 +295,7 @@ it.each(["verified","no verified contacts","reference-only","source-first","publ
    expect(await db.stockReservation.count()).toBe(0);expect(await db.inventoryStock.count()).toBe(0);expect(await db.sourcingOfferVersion.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(3);
    console.log("NATIVE_SOURCE_FIRST_COVERAGE "+JSON.stringify({physicalStock:"UNKNOWN",demand:[10,20],grouped:3,queued:3,modeChangedDenied:denied.sent===0,reservations:0}));
   }
-  console.log("NATIVE_PUBLIC_CONTACT_ACCEPTANCE "+JSON.stringify({hosted,independentPageReads:pageReads.length,lines:lines.length,qualifiedPerLine:4,selectedPerLine:3,groups:rows.length,groupedLines:6,queuedUnsent:true,recordedTransport:0,restartDuplicateMessages:0,providerQuality:"scripted fixture only"}));
+  console.log("NATIVE_PUBLIC_CONTACT_ACCEPTANCE "+JSON.stringify({hosted,independentPageReads:pageReads.length,lines:lines.length,qualifiedPerLine:4,selectedPerLine:3,groups:rows.length,groupedLines:3*products.length,retryBeforeRanking:retry,queuedUnsent:!publicCommercial,recordedTransport:0,restartDuplicateMessages:0,providerQuality:"scripted fixture only"}));
  });}finally{fake.mockRestore();setPublicPageFetcherForTests(null);vi.unstubAllEnvs();}
 },360000);
 

@@ -4,18 +4,7 @@ import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
 import { formatDateTime, formatMoney, truncate } from "@/lib/format";
-import { Badge, Button, ButtonLink, EmptyState, Notice } from "@/components/ui";
-import {
-  assignSupplierReplyAction,
-  confirmSupplierReplyAction,
-  correctSupplierReplyFieldsAction,
-  dismissSupplierReplyAction,
-  linkSupplierReplySupplierAction,
-  markSupplierReplyItemIrrelevantAction,
-  reprocessSupplierReplyAction,
-  reprocessSupplierReplyDocumentsAction,
-  markSupplierDocumentPageUnreadableAction,
-} from "@/app/actions/supplierReplies";
+import { Badge, ButtonLink, EmptyState, Notice } from "@/components/ui";
 import { DocumentReviewCard } from "@/components/document-review";
 import { AgentQueue, AgentWorkspace } from "@/components/agent-workspace";
 import { Inbox } from "lucide-react";
@@ -188,10 +177,7 @@ export default async function SupplierRepliesPage({
   const user = await requireOwner();
   const tz = user.organizationTimezone;
   const flags = await searchParams;
-  const policy = await db.sourcingPolicy.findUnique({
-    where: { organizationId: user.organizationId }, select: { commercialWorkflow: true },
-  });
-  if (policy?.commercialWorkflow === "OWNER_APPROVAL" && flags.view !== "tools") {
+  if (flags.view !== "tools") {
     // This is a correspondence log, not a work queue. Include grouped/legacy
     // replies and unmatched evidence; matching a message never verifies a price.
     const timeline = await db.supplierEmailReply.findMany({
@@ -216,9 +202,9 @@ export default async function SupplierRepliesPage({
       <AgentWorkspace title="Supplier correspondence"
         description="Recent supplier replies and their links to requests. No product review is required here."
         icon={Inbox} metrics={[{ label: "Recent replies", value: timeline.length }, { label: "Linked", value: linked }]}
-        actions={<ButtonLink href="/suppliers/replies?view=tools">Optional correction tools</ButtonLink>}>
+        actions={<ButtonLink href="/suppliers/replies?view=tools">Historical document details</ButtonLink>}>
         {flags.error ? <Notice tone="danger" title="Action could not be completed">{flags.error}</Notice> : null}
-        {flags.saved ? <Notice tone="ok">Supplier reply updated.</Notice> : null}
+
         <AgentQueue id="supplier-correspondence-log" title="Latest 50 replies" count={timeline.length}>
           {timeline.length === 0 ? <p className="p-4 text-sm text-muted">No replies received yet.</p> : (
             <ul className="divide-y divide-line">{timeline.map((r) => (
@@ -240,13 +226,13 @@ export default async function SupplierRepliesPage({
   }
 
   const replies = await db.supplierEmailReply.findMany({
-    where: { reviewStatus: policy?.commercialWorkflow === "OWNER_APPROVAL" ? { in: ["PENDING", "RETAINED"] } : "PENDING" },
+    where: { organizationId: user.organizationId },
     orderBy: { receivedAt: "desc" },
     take: 50,
     include: {
-      supplier: { select: { name: true, email: true } },
-      supplierQuote: { select: { id: true } },
-      attachments: true,
+      supplier: { select: { organizationId: true, name: true, email: true } },
+      supplierQuote: { select: { id: true, organizationId: true } },
+      attachments: {where:{organizationId:user.organizationId}},
     },
   });
 
@@ -261,72 +247,28 @@ export default async function SupplierRepliesPage({
   ];
   const possibleQuotes = possibleQuoteIds.length
     ? await db.supplierQuote.findMany({
-        where: { id: { in: possibleQuoteIds } },
+        where: { organizationId: user.organizationId, id: { in: possibleQuoteIds } },
         select: {
           id: true,
           subject: true,
           status: true,
           supplierId: true,
           enquiryItem: {
-            select: { description: true, enquiry: { select: { publicRef: true } } },
+            select: { organizationId: true, description: true, enquiry: { select: { organizationId: true, publicRef: true } } },
           },
         },
       })
     : [];
-  const quoteById = new Map(possibleQuotes.map((quote) => [quote.id, quote]));
-
-  const supplierIds = [...new Set(replies.map((reply) => reply.supplierId).filter((id): id is string => Boolean(id)))];
-  const openQuotes = supplierIds.length
-    ? await db.supplierQuote.findMany({
-        where: {
-          supplierId: { in: supplierIds },
-          status: { in: ["SENT", "REQUESTED", "AWAITING_APPROVAL", "RESPONDED"] },
-        },
-        orderBy: { createdAt: "desc" },
-        select: {
-          id: true,
-          supplierId: true,
-          subject: true,
-          status: true,
-          enquiryItem: { select: { description: true, enquiry: { select: { publicRef: true } } } },
-        },
-        take: 100,
-      })
-    : [];
-
-  // Unknown senders need a supplier picker and, once associated, an RFQ picker.
-  const hasUnknownSender = replies.some((reply) => !reply.supplierId);
-  const [supplierDirectory, unmatchedQuoteOptions] = hasUnknownSender
-    ? await Promise.all([
-        db.supplier.findMany({
-          where: { status: { not: "BLOCKED" } },
-          select: { id: true, name: true, email: true },
-          orderBy: { name: "asc" },
-          take: 300,
-        }),
-        db.supplierQuote.findMany({
-          where: { status: { in: ["SENT", "REQUESTED", "AWAITING_APPROVAL", "RESPONDED"] } },
-          orderBy: { createdAt: "desc" },
-          select: {
-            id: true,
-            supplierId: true,
-            subject: true,
-            status: true,
-            enquiryItem: { select: { description: true, enquiry: { select: { publicRef: true } } } },
-          },
-          take: 100,
-        }),
-      ])
-    : [[], []];
+  const quoteById = new Map(possibleQuotes.filter(q=>!q.enquiryItem||(q.enquiryItem.organizationId===user.organizationId&&q.enquiryItem.enquiry.organizationId===user.organizationId)).map((quote) => [quote.id, quote]));
 
   return (
     <AgentWorkspace
-      title="Supplier Reply Receiving Agent"
-      description="Review supplier correspondence, confirm extracted terms, and resolve replies that need to be matched to an RFQ."
+      title="Historical supplier reply details"
+      description="Read-only historical correspondence, preserved source documents and earlier extraction evidence. Active procurement decisions remain in Enquiries."
       icon={Inbox}
       metrics={[
-        { label: "Replies to review", value: replies.length },
-        { label: "Need an RFQ match", value: replies.filter((reply) => reply.matchingStatus === "UNMATCHED" || reply.matchingStatus === "NEEDS_REVIEW").length, emphasis: true },
+        { label: "Historical replies", value: replies.length },
+        { label: "Unresolved legacy links", value: replies.filter((reply) => reply.matchingStatus === "UNMATCHED" || reply.matchingStatus === "NEEDS_REVIEW").length, emphasis: true },
         { label: "Unknown senders", value: replies.filter((reply) => !reply.supplierId).length },
       ]}
       actions={<ButtonLink href="/suppliers">Back to suppliers</ButtonLink>}
@@ -337,18 +279,18 @@ export default async function SupplierRepliesPage({
           {flags.error}
         </Notice>
       ) : null}
-      {flags.saved ? <Notice tone="ok">Supplier reply updated.</Notice> : null}
 
-      <Notice tone="info" title="Offers from email stay unverified">
-        Review extracted values here, then verify the supplier offer on the sourcing screen.
+
+      <Notice tone="info" title="Historical terms are read-only">
+        Original observations are retained as evidence; they cannot create an offer, RFQ, approval or purchase.
       </Notice>
 
       <AgentQueue id="supplier-reply-queue" title="Supplier email replies" count={replies.length}>
         {replies.length === 0 ? (
           <EmptyState
             icon={<Inbox size={20} aria-hidden />}
-            title="No supplier replies need review"
-            description="Matched replies and their draft offers appear on the related enquiry and sourcing screens."
+            title="No supplier replies received"
+            description="Historical supplier correspondence and its retained source details will appear here."
           />
         ) : (
           <ul className="divide-y divide-line">
@@ -366,11 +308,6 @@ export default async function SupplierRepliesPage({
               const candidates = (correlation.possible ?? [])
                 .map((entry) => ({ entry, quote: quoteById.get(entry.quoteId) }))
                 .filter((item) => item.quote);
-              const supplierQuotes =
-                reply.supplierId
-                  ? openQuotes.filter((quote) => quote.supplierId === reply.supplierId)
-                  : unmatchedQuoteOptions;
-
               return (
                 <li key={reply.id} className="px-5 py-5 sm:px-6">
                   <header className="mb-4 grid items-start gap-3 border-b border-line pb-4 lg:grid-cols-[minmax(0,1fr)_auto]">
@@ -378,7 +315,7 @@ export default async function SupplierRepliesPage({
                       <p className="text-xs font-medium text-muted">{formatDateTime(reply.receivedAt, tz)}</p>
                       <h3 className="mt-1 break-words font-serif text-2xl font-medium leading-tight tracking-tight text-ink">{reply.subject || "(no subject)"}</h3>
                       <p className="mt-1 break-words text-xs text-soft">
-                        {reply.supplier?.name ?? reply.fromName ?? "Unknown sender"} · {reply.fromAddress}
+                        {(reply.supplier&&reply.supplier.organizationId===user.organizationId?reply.supplier.name:null) ?? reply.fromName ?? "Unknown sender"} · {reply.fromAddress}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 lg:justify-end">
@@ -397,12 +334,12 @@ export default async function SupplierRepliesPage({
                     <RetainedOriginal source={originals.get(reply.id)??null}/>
 
                     <DocumentReviewCard
-                      attachments={reply.attachments}
+                      attachments={reply.attachments.filter(a=>a.organizationId===user.organizationId)}
                       summary={correlation.documentPackage ?? null}
-                      action={reprocessSupplierReplyDocumentsAction}
-                      pageFlagAction={markSupplierDocumentPageUnreadableAction}
-                      idField="replyId"
-                      idValue={reply.id}
+
+
+
+
                       title="Supplier documents"
                     />
 
@@ -412,7 +349,7 @@ export default async function SupplierRepliesPage({
                         {reply.matchingStatus === "MATCHED"
                           ? `strong evidence (${correlation.method?.replaceAll("_", " ") ?? "deterministic"})`
                           : reply.matchingStatus === "NEEDS_REVIEW"
-                            ? "weak or ambiguous evidence — you must choose the RFQ"
+                            ? "weak or ambiguous historical evidence; no confirmed RFQ link"
                             : "no deterministic identifier matched"}
                         {typeof correlation.confidence === "number"
                           ? ` · ${Math.round(correlation.confidence * 100)}%`
@@ -425,7 +362,7 @@ export default async function SupplierRepliesPage({
 
                     {aiStatus && aiStatus !== "OK" ? (
                       <Notice tone={aiStatus === "FAILED" ? "warn" : "info"} title="AI reading pass not available">
-                        {ai?.error ?? terms.aiError ?? "The built-in parser handled this reply. You can reprocess it after fixing the AI configuration."}
+                        {ai?.error ?? terms.aiError ?? "The earlier reading pass is retained; historical extraction is not rerun."}
                       </Notice>
                     ) : null}
 
@@ -517,15 +454,6 @@ export default async function SupplierRepliesPage({
                                   ))}
                                 </ul>
                               ) : null}
-                              {!item.irrelevant ? (
-                                <form action={markSupplierReplyItemIrrelevantAction}>
-                                  <input type="hidden" name="replyId" value={reply.id} />
-                                  <input type="hidden" name="itemIndex" value={index} />
-                                  <Button size="sm" variant="ghost">
-                                    Mark product irrelevant
-                                  </Button>
-                                </form>
-                              ) : null}
                             </div>
                           );
                         })}
@@ -582,130 +510,23 @@ export default async function SupplierRepliesPage({
 
                     {candidates.length > 0 ? (
                       <div className="space-y-2 rounded-control border border-line bg-elevated/40 p-2">
-                        <p className="text-[11px] font-medium text-soft">Possible RFQs</p>
+                        <p className="text-[11px] font-medium text-soft">Historical possible RFQs (not confirmed)</p>
                         {candidates.map(({ entry, quote }) => (
-                          <form key={entry.quoteId} action={assignSupplierReplyAction} className="flex flex-wrap items-center justify-between gap-2">
-                            <input type="hidden" name="replyId" value={reply.id} />
-                            <input type="hidden" name="supplierQuoteId" value={entry.quoteId} />
-                            <div className="min-w-0">
-                              <p className="truncate text-xs text-ink">
-                                {quote?.enquiryItem?.enquiry.publicRef ?? "RFQ"} · {quote?.enquiryItem?.description ?? quote?.subject ?? entry.quoteId}
-                              </p>
-                              <p className="text-[10px] text-muted">
-                                {Math.round(entry.confidence * 100)}% · {entry.method.replaceAll("_", " ")}
-                              </p>
-                            </div>
-                            <Button size="sm" variant="primary">
-                              Match this RFQ
-                            </Button>
-                          </form>
+                          <div key={entry.quoteId} className="min-w-0">
+                            <p className="truncate text-xs text-ink">{quote?.enquiryItem?.enquiry.publicRef ?? "RFQ"} · {quote?.enquiryItem?.description ?? quote?.subject ?? entry.quoteId}</p>
+                            <p className="text-[10px] text-muted">{Math.round(entry.confidence * 100)}% · {entry.method.replaceAll("_", " ")}</p>
+                          </div>
                         ))}
                       </div>
                     ) : null}
 
-                    {candidates.length === 0 && supplierQuotes.length > 0 ? (
-                      <form action={assignSupplierReplyAction} className="flex flex-wrap items-end gap-2">
-                        <input type="hidden" name="replyId" value={reply.id} />
-                        <label className="min-w-0 flex-1 text-[11px] text-soft">
-                          {reply.supplierId ? "Match to an outstanding RFQ" : "Match to an outstanding RFQ (check the supplier first)"}
-                          <select name="supplierQuoteId" className="mt-1 h-9 w-full rounded-control border border-line bg-surface px-2 text-xs text-ink" required>
-                            <option value="">Choose an RFQ</option>
-                            {supplierQuotes.map((quote) => (
-                              <option key={quote.id} value={quote.id}>
-                                {quote.enquiryItem?.enquiry.publicRef ?? "RFQ"} · {quote.enquiryItem?.description ?? quote.subject ?? quote.id}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                        <Button size="sm" variant="primary">
-                          Match
-                        </Button>
-                      </form>
-                    ) : null}
-
-                    {!reply.supplierId ? (
-                      <form action={linkSupplierReplySupplierAction} className="flex flex-wrap items-end gap-2 rounded-control border border-line bg-elevated/30 p-2">
-                        <input type="hidden" name="replyId" value={reply.id} />
-                        <label className="min-w-0 flex-1 text-[11px] text-soft">
-                          Unknown sender — link to an existing supplier after checking the identity
-                          <select name="supplierId" className="mt-1 h-9 w-full rounded-control border border-line bg-surface px-2 text-xs text-ink" required>
-                            <option value="">Choose a supplier</option>
-                            {supplierDirectory.map((supplier) => (
-                              <option key={supplier.id} value={supplier.id}>
-                                {supplier.name}
-                                {supplier.email ? ` · ${supplier.email}` : ""}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                        <Button size="sm" variant="primary">
-                          Link supplier
-                        </Button>
-                      </form>
-                    ) : null}
-
-                    <details className="rounded-control border border-line px-2 py-1.5">
-                      <summary className="cursor-pointer text-[11px] font-medium text-soft">
-                        Correct an extracted value
-                      </summary>
-                      <form action={correctSupplierReplyFieldsAction} className="mt-2 grid gap-2 sm:grid-cols-3">
-                        <input type="hidden" name="replyId" value={reply.id} />
-                        {[
-                          ["description", "Description", terms.description ?? ""],
-                          ["unitPrice", "Unit price", terms.unitPrice ?? ""],
-                          ["currency", "Currency", terms.currency ?? ""],
-                          ["moq", "MOQ", terms.moq ?? ""],
-                          ["leadTimeDays", "Lead time (days)", terms.leadTimeDays ?? ""],
-                          ["shippingCost", "Shipping", terms.shippingCost ?? ""],
-                          ["taxes", "Taxes", terms.taxes ?? ""],
-                          ["paymentTerms", "Payment terms", terms.paymentTerms ?? ""],
-                          ["validityDays", "Validity (days)", terms.validityDays ?? ""],
-                        ].map(([name, labelText, value]) => (
-                          <label key={name} className="text-[11px] text-soft">
-                            {labelText}
-                            <input
-                              name={String(name)}
-                              defaultValue={String(value)}
-                              className="mt-1 h-9 w-full rounded-control border border-line bg-surface px-2 text-xs text-ink"
-                            />
-                          </label>
-                        ))}
-                        <div className="sm:col-span-3">
-                          <Button size="sm">Save corrections</Button>
-                          <span className="ml-2 text-[10px] text-muted">Blank clears a value; the offer stays unverified.</span>
-                        </div>
-                      </form>
-                    </details>
-
-                    {reply.supplierQuoteId ? (
+                    {reply.supplierQuote?.organizationId===user.organizationId ? (
                       <p className="text-[11px] text-muted">
-                        Already attached to an RFQ. Open the sourcing screen to review and verify the draft offer.
+                        Historically attached to an RFQ. This record cannot establish current commercial authority.
                       </p>
                     ) : null}
 
                     <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2">
-                      <form action={confirmSupplierReplyAction}>
-                        <input type="hidden" name="replyId" value={reply.id} />
-                        <Button size="sm" variant="primary">
-                          Confirm extracted values
-                        </Button>
-                      </form>
-                      <form action={reprocessSupplierReplyAction}>
-                        <input type="hidden" name="replyId" value={reply.id} />
-                        <Button size="sm">Reprocess with AI</Button>
-                      </form>
-                      <form action={dismissSupplierReplyAction}>
-                        <input type="hidden" name="replyId" value={reply.id} />
-                        <input type="hidden" name="reviewStatus" value="REVIEWED" />
-                        <Button size="sm">Mark reviewed</Button>
-                      </form>
-                      <form action={dismissSupplierReplyAction}>
-                        <input type="hidden" name="replyId" value={reply.id} />
-                        <input type="hidden" name="reviewStatus" value="DISMISSED" />
-                        <Button size="sm" variant="ghost">
-                          Dismiss as irrelevant
-                        </Button>
-                      </form>
                       <span className="text-[10px] text-muted">
                         Attachments: {parseJson<Array<{ filename: string }>>(reply.attachmentsJson, []).length}
                         {correlation.offerIds && correlation.offerIds.length > 0 ? ` · Draft offers: ${correlation.offerIds.length}` : ""}

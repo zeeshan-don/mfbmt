@@ -1,12 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-const { findPolicy, findReplies, parents } = vi.hoisted(() => ({ findPolicy: vi.fn(), findReplies: vi.fn(), parents: vi.fn() }));
+const { findPolicy, findReplies, parents, owner } = vi.hoisted(() => ({ findPolicy: vi.fn(), findReplies: vi.fn(), parents: vi.fn(), owner: vi.fn() }));
 vi.mock("../src/lib/db", () => ({ db: {
   outboundMessage: {findMany:parents}, sourcingPolicy: { findUnique: findPolicy }, supplierEmailReply: { findMany: findReplies },
 } }));
-vi.mock("../src/lib/auth", () => ({ requireOwner: async () => ({ organizationId: "sample-org", organizationTimezone: "UTC" }) }));
+vi.mock("../src/lib/auth", () => ({ requireOwner: owner }));
 import Page from "../src/app/(app)/suppliers/replies/page";
-beforeEach(() => { findPolicy.mockReset(); findReplies.mockReset(); parents.mockReset(); });
+beforeEach(() => { findPolicy.mockReset(); findReplies.mockReset(); parents.mockReset(); owner.mockReset().mockResolvedValue({id:"owner",organizationId:"sample-org",organizationTimezone:"UTC"}); });
 describe("supplier correspondence landing page", () => {
   it("shows both grouped and unlinked messages in a read-only timeline without review prompts", async () => {
     findPolicy.mockResolvedValue({ commercialWorkflow: "OWNER_APPROVAL" });
@@ -15,18 +15,39 @@ describe("supplier correspondence landing page", () => {
       { id:"b", matchingStatus:"UNMATCHED", subject:"Unlinked quote", fromAddress:"b@example.test", receivedAt:new Date("2025-01-01") },
     ]);
     const html = renderToStaticMarkup(await Page({ searchParams:Promise.resolve({}) }));
-    expect(findPolicy).toHaveBeenCalledWith({ where:{ organizationId:"sample-org" }, select:{ commercialWorkflow:true } });
+    expect(findPolicy).not.toHaveBeenCalled();
     expect(findReplies.mock.calls[0][0].where).toEqual({ organizationId:"sample-org" });
     expect(html).toContain("Re: grouped RFQ"); expect(html).toContain("Unlinked quote");
     expect(html).toContain("Linked to request"); expect(html).toContain("Not linked");
     expect(html).not.toMatch(/<form|Replies to review|needs your approval|Verify offer/i);
     expect(html).toContain("/suppliers/replies?view=tools");
   });
-  it("retains legacy notification and review UI defaults", async () => {
-    findPolicy.mockResolvedValue(null); findReplies.mockResolvedValue([]);
-    const html = renderToStaticMarkup(await Page({ searchParams:Promise.resolve({}) }));
-    expect(findReplies.mock.calls[0][0].where).toEqual({ reviewStatus:"PENDING" });
-    expect(html).toContain("Replies to review");
+  it.each([null,{commercialWorkflow:"LEGACY_STANDING"}])("keeps all correspondence visible independently of missing or historical company policy %j", async (historicalPolicy) => {
+    findPolicy.mockResolvedValue(historicalPolicy);
+    findReplies.mockResolvedValue([
+      {id:"h",matchingStatus:"NEEDS_REVIEW",subject:"Retained earlier correspondence",fromAddress:"supplier@example.test",receivedAt:new Date("2025-01-02")},
+      {id:"m",matchingStatus:"MATCHED",subject:"Matched earlier RFQ",fromAddress:"matched@example.test",receivedAt:new Date("2025-01-01")},
+    ]);
+    const html=renderToStaticMarkup(await Page({searchParams:Promise.resolve({})}));
+    expect(findPolicy).not.toHaveBeenCalled();
+    expect(findReplies.mock.calls[0][0].where).toEqual({organizationId:"sample-org"});
+    expect(html).toContain("Supplier correspondence");expect(html).toContain("Retained earlier correspondence");expect(html).toContain("Matched earlier RFQ");expect(html).toContain("Linked to request");expect(html).toContain("Not linked");
+    expect(html).not.toMatch(/<form|Replies to review|needs your approval|Verify offer|you must choose the RFQ/i);
+  });
+  it("keeps explicitly requested historical details read-only and excludes a foreign nested supplier, quote or attachment",async()=>{
+    findReplies.mockResolvedValue([{
+      id:"retained",matchingStatus:"NEEDS_REVIEW",subject:"Retained historical supplier reply",fromAddress:"owned@example.test",fromName:"Current sender",receivedAt:new Date("2025-01-02"),bodySummary:"Retained source only",extractedJson:"{}",correlationJson:"{}",attachmentsJson:"[]",
+      supplierId:"foreign",supplier:{organizationId:"foreign-org",name:"SECRET FOREIGN SUPPLIER"},supplierQuoteId:"foreign-quote",supplierQuote:{organizationId:"foreign-org",id:"foreign-quote"},attachments:[{organizationId:"foreign-org",id:"foreign-file",filename:"SECRET FOREIGN FILE"}],
+    }]);
+    const html=renderToStaticMarkup(await Page({searchParams:Promise.resolve({view:"tools"})}));
+    expect(findReplies).toHaveBeenCalledWith(expect.objectContaining({where:{organizationId:"sample-org"},include:expect.objectContaining({attachments:{where:{organizationId:"sample-org"}}})}));
+    expect(html).toContain("Historical supplier reply details");expect(html).toContain("Retained historical supplier reply");expect(html).toContain("Retained source only");expect(html).toContain("Current sender");expect(html).toContain("Historical terms are read-only");
+    expect(html).not.toMatch(/SECRET FOREIGN|foreign-file|Historically attached to an RFQ|<form|you must choose the RFQ/i);
+  });
+  it("does not access correspondence for an unauthorized owner",async()=>{
+    owner.mockRejectedValueOnce(Error("Owner access required"));
+    await expect(Page({searchParams:Promise.resolve({})})).rejects.toThrow("Owner access required");
+    expect(findReplies).not.toHaveBeenCalled();expect(parents).not.toHaveBeenCalled();
   });
 });
 describe("provisional supplier correspondence", () => {

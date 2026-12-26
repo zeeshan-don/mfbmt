@@ -17,7 +17,6 @@ import {
   markSupplierReplyQuotedItemIrrelevant,
   mergeAiSupplierExtraction,
   selectPrimaryQuotedItem,
-  updateSupplierReplyExtractionFields,
 } from "../src/lib/workflow/supplierReply";
 
 /**
@@ -310,7 +309,7 @@ describe("supplier AI extraction schema and merge", () => {
     expect(collected).toHaveLength(6);
   });
 
-  it("passes supplier attachment page images to the configured vision model", async () => {
+  it("refuses the retired direct vision extraction of supplier attachment images without a provider call", async () => {
     installAi();
     const image = "data:image/jpeg;base64,c2Nhbm5lZC1xdW90YXRpb24=";
     const result = await extractSupplierQuotation({
@@ -319,40 +318,19 @@ describe("supplier AI extraction schema and merge", () => {
       documents: [{ filename: "supplier-quote.pdf", text: "", pageCount: 2, status: "PARTIAL", images: [image] }],
       rfqItems: [{ ref: "RFQ-ITEM-1", description: "Gate valve SS316" }],
     });
-
-    expect(result.status).toBe("OK");
-    expect(completeJsonMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        jobType: "supplier.reply.extraction",
-        images: [image],
-      }),
-      expect.anything(),
-    );
+    expect(result).toMatchObject({status:"NOT_CONFIGURED",error:expect.stringContaining("retired")});
+    expect(completeJsonMock).not.toHaveBeenCalled();
   });
 
-  it("falls back to text-only supplier extraction when a provider rejects vision input", async () => {
-    completeJsonMock.mockImplementation((async (callOptions: { images?: string[]; jobType?: string }) => {
-      if (callOptions.jobType !== "supplier.reply.extraction") {
-        return { ok: true as const, data: { intent: "QUOTATION", confidence: 0.9, reason: "Supplier offer." } };
-      }
-      if (callOptions.images?.length) {
-        return { ok: false as const, error: "Provider returned 400: image inputs are not supported" };
-      }
-      return { ok: true as const, data: extraction(), usage: { inputTokens: 100, outputTokens: 70, model: "test-model" } };
-    }) as unknown as typeof provider.completeJson);
-
-    const image = "data:image/png;base64,cXVvdGU=";
+  it("does not invoke the retired text fallback or fabricate supplier prices when an image is unsupported", async () => {
+    completeJsonMock.mockImplementation((async () => { throw new Error("Retired provider must not run"); }) as unknown as typeof provider.completeJson);
     const result = await extractSupplierQuotation({
       body: "Please find our quotation attached.",
-      documents: [{ filename: "quote.png", text: "Unit price: AED 12.50", images: [image] }],
+      documents: [{ filename: "quote.png", text: "Unit price: AED 12.50", images: ["data:image/png;base64,cXVvdGU="] }],
       rfqItems: [],
     });
-
-    expect(result.status).toBe("OK");
-    const extractionCalls = completeJsonMock.mock.calls.filter(([options]) => options.jobType === "supplier.reply.extraction");
-    expect(extractionCalls).toHaveLength(2);
-    expect(extractionCalls[0][0].images).toEqual([image]);
-    expect(extractionCalls[1][0].images).toBeUndefined();
+    expect(result).toMatchObject({status:"NOT_CONFIGURED",error:expect.stringContaining("retired")});
+    expect(result).not.toHaveProperty("data");expect(completeJsonMock).not.toHaveBeenCalled();
   });
 
   it("selects the RFQ line and keeps an alternative product separate", () => {
@@ -663,54 +641,7 @@ describe("AI-assisted supplier reply ingestion", () => {
     expect(await db.attachment.count({ where: { supplierReplyId: reply!.id } })).toBe(1);
   });
 
-  it("lets the owner correct and confirm values without verifying the offer", async () => {
-    const { supplier, item } = await setupQuote();
-    const owner = await db.user.findFirstOrThrow({ where: { role: "OWNER" } });
-    const result = await ingestSupplierReply({
-      provider: "GMAIL",
-      externalMessageId: `msg-${randomUUID()}`,
-      from: supplier.email!,
-      subject: "Re: [RFQ-ABCD1234]",
-      body: "Unit price: AED 20.00/pc\nMOQ: 10 pcs",
-    });
-
-    const corrected = await updateSupplierReplyExtractionFields({
-      replyId: result.replyId!,
-      userId: owner.id,
-      actorLabel: owner.name,
-      fields: { unitPrice: 25, currency: "usd", moq: 12, leadTimeDays: 9 },
-    });
-    expect(corrected.ok).toBe(true);
-
-    let offer = await db.supplierOffer.findFirst({ where: { enquiryItemId: item.id } });
-    expect(offer?.unitPrice).toBe(25);
-    expect(offer?.currency).toBe("USD");
-    expect(offer?.moq).toBe(12);
-    expect(offer?.leadTimeDays).toBe(9);
-    expect(offer?.verificationStatus).toBe("UNVERIFIED");
-
-    const confirmed = await confirmSupplierReplyExtraction({
-      replyId: result.replyId!,
-      userId: owner.id,
-      actorLabel: owner.name,
-    });
-    expect(confirmed.ok).toBe(true);
-    const reply = await db.supplierEmailReply.findUnique({ where: { id: result.replyId! } });
-    expect(reply?.reviewStatus).toBe("REVIEWED");
-    offer = await db.supplierOffer.findFirst({ where: { enquiryItemId: item.id } });
-    // Confirming the extracted values is not approving the supplier offer.
-    expect(offer?.verificationStatus).toBe("UNVERIFIED");
-
-    const marked = await markSupplierReplyQuotedItemIrrelevant({
-      replyId: result.replyId!,
-      itemIndex: 0,
-      userId: owner.id,
-      actorLabel: owner.name,
-    });
-    expect(marked.ok).toBe(true);
-    offer = await db.supplierOffer.findFirst({ where: { enquiryItemId: item.id } });
-    expect(offer?.verificationStatus).toBe("UNVERIFIED");
-  });
+  
 
   it("leaves an ordinary customer enquiry on the customer intake path", async () => {
     const result = await ingestSupplierReply({

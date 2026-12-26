@@ -85,8 +85,8 @@ function bodyScopes(body:string,hasQuotedHistory=false,nativeBodyTableVerified=f
  for(const line of table.unresolved)anchors.set(line,{qualifiers:[],ambiguous:true});
  for(const entry of table.ownerByLine)if(entry.sourceLine!==entry.owner){continuations.add(entry.sourceLine);continuationOwner.set(entry.sourceLine,entry.owner);}
  const scopedInline=table.scope==="none"?inlineAuthoredOrderRows(body):null;
- const single=table.scope==="none"&&!scopedInline?inlineQuantifiedRequest(body,hasQuotedHistory):null;
- for(const inline of scopedInline??(single?[single]:[])){const line=inline.kind==="verified"?inline.row.sourceLine:inline.sourceLine;anchors.set(line,{qualifiers:[],ambiguous:inline.kind!=="verified",...(inline.kind==="verified"?{inline:inline.row}:{})});}
+ const single=table.scope==="none"&&(!scopedInline||!hasQuotedHistory&&scopedInline.length===1&&scopedInline[0].kind==="unresolved")?inlineQuantifiedRequest(body,hasQuotedHistory):null;
+ for(const inline of single?.kind==="verified"?[single]:scopedInline??(single?[single]:[])){const line=inline.kind==="verified"?inline.row.sourceLine:inline.sourceLine;anchors.set(line,{qualifiers:[],ambiguous:inline.kind!=="verified",...(inline.kind==="verified"?{inline:inline.row}:{})});}
  // Claimed table headers, cells and continuation lines never fall back to the single-line binder.
 
  for(let i=0;i<lines.length;i++){
@@ -113,7 +113,7 @@ function bodyPositions(body:string,hasQuotedHistory=false,nativeBodyTableVerifie
 function validTableProof(scope:TableProof,proof:unknown){
  if(!proof||typeof proof!=="object")return false;
  const p=proof as Partial<TableProof>;
- return p.sourceLine===scope.sourceLine&&p.headerLine===scope.headerLine&&p.unitSpan?.sourceLine===scope.unitSpan.sourceLine&&p.unitSpan.from===scope.unitSpan.from&&p.unitSpan.to===scope.unitSpan.to&&p.quantitySpan?.sourceLine===scope.quantitySpan.sourceLine&&p.quantitySpan.from===scope.quantitySpan.from&&p.quantitySpan.to===scope.quantitySpan.to&&p.description===scope.description&&p.quantityText===scope.quantityText&&p.unitText===scope.unitText&&p.rawText===scope.rawText&&Array.isArray(p.sourceLines)&&p.sourceLines.length===scope.sourceLines.length&&scope.sourceLines.every((n,i)=>p.sourceLines![i]===n)&&p.orderDescription===scope.orderDescription&&p.technicalNote===scope.technicalNote&&p.quantityAmbiguous===scope.quantityAmbiguous&&JSON.stringify(p.originalColumns??[])===JSON.stringify(scope.originalColumns??[])&&JSON.stringify(p.technicalConflicts??[])===JSON.stringify(scope.technicalConflicts??[]);
+ return p.sourceLine===scope.sourceLine&&p.headerLine===scope.headerLine&&p.unitSpan?.sourceLine===scope.unitSpan.sourceLine&&p.unitSpan.from===scope.unitSpan.from&&p.unitSpan.to===scope.unitSpan.to&&p.quantitySpan?.sourceLine===scope.quantitySpan.sourceLine&&p.quantitySpan.from===scope.quantitySpan.from&&p.quantitySpan.to===scope.quantitySpan.to&&p.description===scope.description&&p.quantityText===scope.quantityText&&p.unitText===scope.unitText&&p.rawText===scope.rawText&&Array.isArray(p.sourceLines)&&p.sourceLines.length===scope.sourceLines.length&&scope.sourceLines.every((n,i)=>p.sourceLines![i]===n)&&p.orderDescription===scope.orderDescription&&p.technicalNote===scope.technicalNote&&p.quantityAmbiguous===scope.quantityAmbiguous&&p.unitUnresolved===scope.unitUnresolved&&JSON.stringify(p.originalColumns??[])===JSON.stringify(scope.originalColumns??[])&&JSON.stringify(p.technicalConflicts??[])===JSON.stringify(scope.technicalConflicts??[]);
 }
 function matchesTableValues(scope:BodyRowScope|undefined,row:{description:string;quantity:number|null;unit:string|null}){
  const table=scope?.table,inl=scope?.inline;
@@ -305,7 +305,7 @@ export async function saveBodyDemand(tx:Tx,org:string,enquiryId:string,src:Curre
  for(const r of p.data.rows){
   const officeRow=doc?.rows[r.sourceLine-1],cell=image?.rows[r.sourceLine-1];const original=doc?officeRow?.cells.join("\t")??null:image?(cell?.cells.join("\t")??null):source[r.sourceLine-1],q=r.quantityText,u=r.unitText,modelDescription=normalized(r.description);
   const explicitTable=!doc&&!image?bodyScope.anchors.get(r.sourceLine)?.table:undefined,explicitInline=!doc&&!image?bodyScope.anchors.get(r.sourceLine)?.inline:undefined,unit=explicitTable&&explicitTable.unitText===u?procurementTableUnit(u):procurementUnit(u);
-  const unitUnstated=!!officeRow&&officeRow.cells[3]===""&&u==="";
+  const unitUnstated=!!officeRow&&officeRow.cells[3]===""&&u===""||explicitTable?.unitUnresolved===true&&explicitTable.unitText===u&&!unit||explicitInline?.unitUnstated===true&&u===""&&!unit;
   const quantityUnstated=!!doc?.packetScoped&&officeRow?.quantityUnstated===true&&officeRow.cells[2]===""&&q==="";
   let d=modelDescription;
   const fail=(code:string)=>held.push({sourceLine:r.sourceLine,code});
@@ -373,8 +373,8 @@ export async function readStock(tx:Tx,org:string,enquiryId:string,src:Current,ar
  const lines=[];
  for(const r of rows){
   const source=JSON.parse(r.extractedJson??"{}"),t=scope.anchors.get(source.sourceLine)?.table,conflicts=[...(t?.technicalConflicts??[]),...((t?.quantityAmbiguous||scope.anchors.get(source.sourceLine)?.inline?.quantityAmbiguous||scope.anchors.get(source.sourceLine)?.numberedQuantity?.quantityAmbiguous)?[{field:"quantity"}]:[])];
-  if(r.quantity===null||!source.office&&!source.raster&&conflicts.length||source.office?.deterministicPacket&&source.rowReview?.flags?.length){
-   const evidence={id:r.id,status:"UNKNOWN",fromStock:null,toSource:null,productId:null,match:null,reason:r.quantity===null?"Ordered quantity is unresolved. No stock allocation or shortage was asserted.":"Conflicting or incomplete source specification. No stock was asserted.",checkedAt:new Date().toISOString(),basis:"UNKNOWN"};
+  if(r.quantity===null||r.unit===null||!source.office&&!source.raster&&conflicts.length||source.office?.deterministicPacket&&source.rowReview?.flags?.length){
+   const evidence={id:r.id,status:"UNKNOWN",fromStock:null,toSource:null,productId:null,match:null,reason:r.quantity===null?"Ordered quantity is unresolved. No stock allocation or shortage was asserted.":r.unit===null?"The order unit is not established. No stock allocation or shortage was asserted.":"Conflicting or incomplete source specification. No stock was asserted.",checkedAt:new Date().toISOString(),basis:"UNKNOWN"};
    await tx.enquiryItem.updateMany({where:{id:r.id,enquiryId,organizationId:org,retiredAt:null},data:{inventoryStatus:"UNCHECKED",inventoryCheckedAt:new Date(evidence.checkedAt),stockIsStale:false,stockMatchStatus:null,matchedProductId:null,quantityFromStock:0,quantityToSource:0,matchedStockJson:JSON.stringify({engine:"RESPONSES",sourceVersion:src.sourceVersion,coverage:evidence})}});
    lines.push(evidence);continue;
   }

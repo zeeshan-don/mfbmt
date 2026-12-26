@@ -6,9 +6,10 @@ import { analyzeDocument } from "../src/lib/intake/documentIntelligence";
 import { classifyProcurementPacket, extractProcurementRows } from "../src/lib/intake/procurementPacket";
 import type { SourceDocument } from "../src/lib/ai/extract";
 import { db, rawDb } from "../src/lib/db";
+import { createHash } from "node:crypto";
 import { deleteObject } from "../src/lib/storage";
 import { runWithTenant } from "../src/lib/tenant";
-import { extractEnquiryById, ingestInboundMessage, processInboundMessage } from "../src/lib/workflow/enquiry";
+import { ingestInboundMessage, processInboundMessage } from "../src/lib/workflow/enquiry";
 
 const fixtureRoot = process.env.MFBMT_PROCUREMENT_FIXTURES;
 const email = { id: "local-test", body: "" };
@@ -87,7 +88,7 @@ describe.skipIf(!fixtureRoot)("original procurement documents", () => {
       entry.documentNumber === "AGPS-SP-PI-003" && entry.revision === "00" && entry.page > 0)).toBe(true);
   });
 
-  it.skipIf(process.env.SKIP_TEST_DB === "1")("persists the original attachments in an isolated enquiry and reprocesses without duplicate lines", async () => {
+  it.skipIf(process.env.SKIP_TEST_DB === "1")("persists the original attachments in an isolated held intake and duplicate delivery preserves every original", async () => {
     const attachments = await Promise.all([...xlsx, technicalPdf].map(async (filename) => ({
       filename, buffer: await readFile(path.join(fixtureRoot!, filename)),
     })));
@@ -102,19 +103,15 @@ describe.skipIf(!fixtureRoot)("original procurement documents", () => {
           subject: "Request for quote", body: "Please quote the attached lists.", attachments,
         });
         const handled = await processInboundMessage(received.messageId);
-        expect(handled.enquiryId).toBeTruthy();
-        const enquiryId = handled.enquiryId!;
-        expect(await extractEnquiryById(enquiryId)).toMatchObject({ items: 66, requiresReview: true });
-        const getItems = () => db.enquiryItem.findMany({
-          where: { enquiryId, retiredAt: null }, orderBy: { lineNo: "asc" },
-          select: { id: true, sourceKey: true, quantity: true, unit: true },
-        });
-        const products = await getItems();
-        expect(products).toHaveLength(66);
-        expect(new Set(products.map(({ sourceKey }) => sourceKey)).size).toBe(66);
-        expect(products.filter(({ unit }) => unit === null).reduce((sum, item) => sum + (item.quantity ?? 0), 0)).toBe(107);
-        expect(await extractEnquiryById(enquiryId, { forceDocumentProcessing: true })).toMatchObject({ items: 66 });
-        expect(await getItems()).toEqual(products);
+        expect(handled.enquiryId).toBeFalsy();
+        const original=await db.message.findUniqueOrThrow({where:{id:received.messageId}});
+        const retained=await db.attachment.findMany({where:{messageId:received.messageId},orderBy:{filename:"asc"}});
+        expect(retained.map(a=>[a.filename,a.sha256])).toEqual(attachments.map(a=>[a.filename,createHash("sha256").update(a.buffer).digest("hex")]).sort((a,b)=>a[0].localeCompare(b[0])));
+        const again=await ingestInboundMessage({channel:"EMAIL",externalMessageId:testId,from:"fixture@example.test",subject:"Request for quote",body:"Please quote the attached lists.",attachments});
+        expect(again.duplicate).toBe(true);expect(again.messageId).toBe(received.messageId);
+        expect(await db.message.findUniqueOrThrow({where:{id:received.messageId}})).toEqual(original);
+        expect(await db.attachment.findMany({where:{messageId:received.messageId},orderBy:{filename:"asc"}})).toEqual(retained);
+        expect(await db.enquiryItem.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);
       });
     } finally {
       const originals = await rawDb.attachment.findMany({ where: { organizationId: organization.id },

@@ -60,7 +60,8 @@ export async function stockQuoteBlock(c:Tx,org:string,enquiryId:string,quoteId:s
  if(!marker){const partner=await c.appSetting.findFirst({where:{organizationId:org,key:"procurement.partner.quote.v1:"+quoteId},select:{key:true}});return partner?await(await import("./partnerQuote")).partnerQuoteBlock(c,org,enquiryId,quoteId):await c.customerQuotationItem.count({where:{organizationId:org,quotationId:quoteId,stockUnitCost:{not:null}}})?hold:null;}
  const a=parseJson<Anchor|null>(marker.value,null),p=await currentPolicy(c,org);
  if(!a||a.org!==org||a.enquiryId!==enquiryId||a.quoteId!==quoteId||!p||p.hash!==a.termsHash||p.box.id!==a.salesBoxId)return hold;
- const q=await c.customerQuotation.findFirst({where:{id:quoteId,organizationId:org,enquiryId},select:{currency:true,customerEmail:true,validityDate:true,subtotal:true,taxAmount:true,total:true,internalCostTotal:true,internalCostComplete:true,items:true,enquiry:{select:{customerEmail:true,contactId:true}}}});
+ const current=await c.customerQuotation.findFirst({where:{id:quoteId,organizationId:org,enquiryId},include:{items:true,enquiry:{select:{customerEmail:true,contactId:true}}}});
+ const q=current?await(await import("./ownerNativeQuoteEdit")).ownerQuoteBasis(c,current):null;
  if(!q||!q.validityDate||q.validityDate<=new Date()||!q.internalCostComplete||normalize(q.customerEmail)!==a.buyer||normalize(q.enquiry.customerEmail)!==a.buyer)return hold;
  const m=await c.message.findFirst({where:{id:a.sourceId,organizationId:org,enquiryId,direction:"INBOUND",channel:"EMAIL"},select:{id:true,body:true,bodyHash:true,subject:true,rawMeta:true,bodyTablesJson:true,fromAddress:true,attachments:{select:{id:true,sha256:true,sizeBytes:true,mimeType:true},orderBy:{id:"asc"}}}});
  if(!m||m.body===null||h(m.body)!==m.bodyHash||normalize(parseEmailAddress(m.fromAddress))!==a.buyer||procurementRequestSourceVersion(m)!==a.sourceVersion)return hold;

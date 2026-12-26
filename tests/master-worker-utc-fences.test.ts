@@ -3,7 +3,7 @@ import { expect,it } from "vitest";
 import { db,rawDb } from "../src/lib/db";
 import { runWithTenant } from "../src/lib/tenant";
 import { claimJob,completeJob,enqueueJob,failJob,heartbeatJob,releaseExpiredJobs } from "../src/lib/workflow/jobs";
-import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
+import { assertIsolatedTestEnvironment } from "./acceptance/isolated-environment";
 
 async function fixture(run:(id:string)=>Promise<void>){
  assertIsolatedTestEnvironment();

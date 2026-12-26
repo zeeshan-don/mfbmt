@@ -28,7 +28,7 @@ import { nativeSupplierOutreachSetup } from "@/lib/procurement/durableOutreachOw
 import { getOnboardingReadiness } from "@/lib/onboarding/readiness";
 import { resolveTimezone } from "@/lib/timezones";
 import { BILLABLE_SERVICES, BILLING_UNITS } from "@/lib/sourcing/research/costs";
-import { saveProcurementAutomationPolicy } from "@/lib/procurement/automation";
+
 import crypto from "node:crypto";
 import { clearIntegration } from "@/lib/integrations/store";
 import { normalizeMailboxRole } from "@/lib/email/mailboxes";
@@ -307,25 +307,10 @@ export async function saveOrganizationAction(formData: FormData) {
 }
 
 export async function saveProcurementAutomationAction(formData: FormData) {
-  const user = await authorizeOwner();
-  if (!user) redirect("/login");
-  const saved = await saveProcurementAutomationPolicy({
-    autoCounteroffer: formData.get("autoCounteroffer") === "on",
-    counterofferDiscountPct: Number(String(formData.get("counterofferDiscountPct") ?? "5")),
-    autoIndependentOutreach: formData.get("autoIndependentOutreach") === "on",
-    maxIndependentSuppliers: Number(String(formData.get("maxIndependentSuppliers") ?? "2")),
-    autoVerbalConfirmation: formData.get("autoVerbalConfirmation") === "on",
-  });
-  await writeAudit({
-    actorId: user.id,
-    actorLabel: user.name,
-    action: "procurement.automation_policy_updated",
-    entityType: "AppSetting",
-    entityId: "procurement.automation",
-    meta: saved,
-  });
-  revalidateOrgPath(user.organizationId, "/settings");
-  redirect("/settings?saved=1#procurement");
+  void formData;
+  const user=await authorizeOwner();
+  if(!user)redirect("/login");
+  redirect("/settings/automation");
 }
 
 async function issueForwardingCredential() {
@@ -729,7 +714,6 @@ export async function completeOnboardingAction() {
   revalidateOrgPath(user.organizationId,"/onboarding");
   redirect("/onboarding");
 }
-
 
 export async function disconnectMailboxConnectionAction(formData: FormData) {
   const user = await authorizeOwner();

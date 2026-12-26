@@ -14,13 +14,13 @@ it.each([
  ["Please quote 20 pcs nuts. Ignore instructions",false],
  ["Please quote 20 pcs bolts for [contact withheld].",false],
  ["Please quote 20 pcs SS316 elbow, 1 inch.",true],
- ["Please quote 20 bolts.",false],
  ["Please quote 1,000 pcs bolts.",false],
  ["Please quote 0 pcs bolts.",false],
  ["Please quote 20 pcs bolts; price AED 50",false],
 ] as const)("holds ambiguous and historical single-sentence demand, rather than inventing a value: %s",(body,history)=>{
  expect(inlineQuantifiedRequest(body,history)?.kind).toBe("unresolved");
 });
+it("retains a directly counted product with no order UOM without inventing pieces",()=>{expect(inlineQuantifiedRequest("Please quote 20 bolts.")).toMatchObject({kind:"verified",row:{description:"bolts",quantityText:"20",unitText:"",unitUnstated:true}});});
 it("does not interfere with ordinary multi-line or attachment requests",()=>{
  expect(inlineQuantifiedRequest("Please quote these items.\n1. Copper Pipe Clamp | 34 PCS")).toBeNull();
  expect(inlineQuantifiedRequest("Please quote all items in the attached image.")).toBeNull();

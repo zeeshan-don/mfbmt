@@ -8,18 +8,12 @@ import { getCurrentOrganization } from "@/lib/organization";
 import { requirePermission, canSeeSupplierCosts } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
 import { buildSpecSummary } from "@/lib/catalog/normalize";
-import {
-  INVENTORY_STATUS_LABELS,
-  MATCH_STATUS_LABELS,
-  SOURCING_STATUS_LABELS,
-  label,
-} from "@/lib/constants";
+import { INVENTORY_STATUS_LABELS, MATCH_STATUS_LABELS, SOURCING_STATUS_LABELS, label } from "@/lib/constants";
 import { formatDate, formatDateTime, formatMoney, formatQty, timeAgo, truncate } from "@/lib/format";
-import { Badge, Button, ButtonLink, Card, CardHeader, Notice, PageHeader, inputClass, statusTone, textareaClass } from "@/components/ui";
-import { approveOfferAction, createSupplierQuoteAction, recordManualOfferAction, requestMoreQuotesAction } from "@/app/actions/sourcing";
+import { Badge, ButtonLink, Card, CardHeader, Notice, PageHeader, statusTone } from "@/components/ui";
+
 import { DeepResearchPanel } from "./research-panel";
 import { priceMemoryForDescription } from "@/lib/pricing/memory";
-import { rankSuppliersForRequest } from "@/lib/suppliers/ranking";
 import { CheckCircle2, ExternalLink, Info } from "lucide-react";
 import { parseFastenerSpecJson } from "@/lib/fasteners/spec";
 import { evaluateFastenerReadiness } from "@/lib/fasteners/requirements";
@@ -88,10 +82,6 @@ export default async function SourcingDetailPage({
   const supplierSearch = supplierSearchEligibility(current);
 
   const org = await getCurrentOrganization();
-  const suppliers = await db.supplier.findMany({ where: { status: { not: "BLOCKED" } }, orderBy: { name: "asc" } });
-  const supplierOptions = rankSuppliersForRequest(suppliers, item.category)
-    .filter((entry) => entry.score >= 0)
-    .map((entry) => entry.supplier);
   const priceMemory = await priceMemoryForDescription(item.description, 6);
 
   const offers = item.offers
@@ -263,13 +253,7 @@ export default async function SourcingDetailPage({
               </ul>
             </div>
             {isOwner && !readiness?.purchaseBlocked ? (
-              <form action={approveOfferAction} className="shrink-0">
-                <input type="hidden" name="itemId" value={item.id} />
-                <input type="hidden" name="offerId" value={recommended.offer.id} />
-                <Button variant="primary" size="sm">
-                  Approve this supplier
-                </Button>
-              </form>
+              <p className="text-xs text-muted">Historical record; continue in the native enquiry case.</p>
             ) : isOwner ? (
               <p className="max-w-[220px] text-[11px] text-muted">
                 Confirm the unresolved specification details before approving a supplier for purchase.
@@ -293,10 +277,7 @@ export default async function SourcingDetailPage({
           description="Quick Search compares listings by total estimated landed cost, not the advertised unit price. Use Deep Research above when you need specification evidence from supplier pages and catalogues."
           action={
             isOwner ? (
-              <form action={requestMoreQuotesAction}>
-                <input type="hidden" name="itemId" value={item.id} />
-                <Button size="sm">Run Quick Search</Button>
-              </form>
+              <p className="text-xs text-muted">Historical record; continue in the native enquiry case.</p>
             ) : undefined
           }
         />
@@ -418,11 +399,7 @@ export default async function SourcingDetailPage({
                       </td>
                       <td className="border-b border-line/70 px-3 py-2.5 align-top">
                         {isOwner && offer.isEligible && !readiness?.purchaseBlocked ? (
-                          <form action={approveOfferAction}>
-                            <input type="hidden" name="itemId" value={item.id} />
-                            <input type="hidden" name="offerId" value={offer.id} />
-                            <Button size="sm">Approve</Button>
-                          </form>
+                          <p className="text-xs text-muted">Historical record; continue in the native enquiry case.</p>
                         ) : (
                           <span className="text-[11px] text-muted">—</span>
                         )}
@@ -605,48 +582,22 @@ export default async function SourcingDetailPage({
         </Card>
 
         <Card>
-          <CardHeader title="Ask a supplier" description="Sends only after your approval, from your connected company account." />
+          <CardHeader title="Historical supplier requests" description="Current RFQs are handled by the native enquiry. Previous per-line requests are preserved here." />
           <div className="space-y-4 px-4 py-3">
-            {!isOwner ? (
-              <p className="text-sm text-muted">Only the owner can request supplier quotations or record supplier prices.</p>
-            ) : suppliers.length === 0 ? (
-              <p className="text-sm text-muted">
-                No suppliers are saved yet. <Link href="/suppliers" className="text-accent hover:underline">Add a supplier</Link> with an email or WhatsApp number.
-              </p>
-            ) : (
-              <form action={createSupplierQuoteAction} className="space-y-2">
-                <input type="hidden" name="itemId" value={item.id} />
-                <label htmlFor="supplierId" className="block text-xs font-medium text-soft">
-                  Supplier
-                </label>
-                <select id="supplierId" name="supplierId" className={inputClass} required>
-                  <option value="">Choose a supplier…</option>
-                  {supplierOptions.map((supplier) => (
-                    <option key={supplier.id} value={supplier.id}>
-                      {supplier.name}
-                      {supplier.email ? ` — ${supplier.email}` : supplier.whatsapp ? ` — WhatsApp ${supplier.whatsapp}` : " — no contact saved"}
-                    </option>
-                  ))}
-                </select>
-                <p className="text-[11px] text-muted">
-                  A secure, expiring form link is included so the supplier can submit price, MOQ, lead time and validity without seeing your dashboard.
-                </p>
-                <Button size="sm">Prepare quotation request</Button>
-              </form>
-            )}
+            <p className="text-sm text-muted">Historical per-line supplier requests are read-only. <Link className="underline" href={"/enquiries/"+item.enquiryId}>Open enquiry</Link> for active procurement.</p>
 
             {item.supplierQuotes.length > 0 ? (
               <div className="space-y-1.5 border-t border-line pt-3">
                 <p className="text-[11px] font-medium uppercase tracking-wide text-muted">Requests for this product</p>
                 {item.supplierQuotes.map((quote) => (
                   <p key={quote.id} className="text-[11px] text-soft">
-                    {quote.supplier.name} — {quote.status === "RESPONDED" ? "replied" : quote.status === "SENT" ? "sent, waiting" : quote.status === "DRAFT" ? "drafted, waiting for your approval" : "waiting for your approval"}
+                    {quote.supplier.name} — {quote.status === "RESPONDED" ? "replied" : quote.status === "SENT" ? "sent, waiting" : quote.status === "DRAFT" ? "historical draft" : "historical request"}
                     {quote.expiresAt ? ` · link expires ${formatDate(quote.expiresAt, tz)}` : ""}
                   </p>
                 ))}
                 {item.supplierQuotes.some((quote) => quote.status === "AWAITING_APPROVAL") ? (
                   <Link href="/approvals" className="text-[11px] text-accent hover:underline">
-                    Approve the message before it is sent
+                    View historical approvals
                   </Link>
                 ) : null}
               </div>
@@ -662,132 +613,7 @@ export default async function SourcingDetailPage({
           <summary className="cursor-pointer list-none px-4 py-2.5 text-xs font-medium text-accent hover:underline">
             Add supplier offer
           </summary>
-          <form action={recordManualOfferAction} className="grid gap-3 border-t border-line px-4 py-4 sm:grid-cols-3">
-            <input type="hidden" name="itemId" value={item.id} />
-            <label className="block text-xs text-soft">
-              Supplier name *
-              <input name="supplierName" required className={`${inputClass} mt-1`} list="supplier-options" />
-              <datalist id="supplier-options">
-                {suppliers.map((supplier) => <option key={supplier.id} value={supplier.name} />)}
-              </datalist>
-            </label>
-            <label className="block text-xs text-soft">
-              Product as offered
-              <input name="productTitle" defaultValue={item.description} className={`${inputClass} mt-1`} />
-            </label>
-            <label className="block text-xs text-soft">
-              Reference (quote no. / email)
-              <input name="reference" className={`${inputClass} mt-1`} />
-            </label>
-            <label className="block text-xs text-soft">
-              Unit price *
-              <input name="unitPrice" required inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
-            </label>
-            <label className="block text-xs text-soft">
-              Currency
-              <input name="currency" defaultValue={currency} className={`${inputClass} mt-1`} maxLength={3} />
-            </label>
-            <label className="block text-xs text-soft">
-              Minimum order quantity
-              <input name="moq" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
-            </label>
-            <label className="block text-xs text-soft">
-              Price basis *
-              <select name="priceBasis" defaultValue="DELIVERED" className={`${inputClass} mt-1`}>
-                <option value="DELIVERED">Delivered — the price includes delivery</option>
-                <option value="EX_WORKS">Ex-works — freight is extra / not stated</option>
-              </select>
-            </label>
-            <label className="block text-xs text-soft">
-              Shipping cost (leave blank when included)
-              <input name="shippingCost" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
-            </label>
-            <label className="block text-xs text-soft">
-              Other charges (leave blank when included)
-              <input name="otherCharges" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
-            </label>
-            <label className="block text-xs text-soft">
-              Taxes (leave blank when included)
-              <input name="taxes" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
-            </label>
-            <label className="block text-xs text-soft">
-              Lead time (days)
-              <input name="leadTimeDays" inputMode="numeric" className={`${inputClass} mt-1 tabular`} />
-            </label>
-            <label className="block text-xs text-soft">
-              Quantity available
-              <input name="quantityAvailable" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
-            </label>
-            <label className="block text-xs text-soft">
-              Quote valid until
-              <input name="validityDate" type="date" className={`${inputClass} mt-1`} />
-            </label>
-            <div className="sm:col-span-3">
-              <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-muted">
-                Specification confirmed by the supplier
-              </p>
-              <div className="grid gap-2 sm:grid-cols-3">
-                <label className="block text-xs text-soft">
-                  Size offered
-                  <input name="offeredSize" defaultValue={item.size ?? ""} className={`${inputClass} mt-1`} />
-                </label>
-                <label className="block text-xs text-soft">
-                  Material offered
-                  <input name="offeredMaterial" defaultValue={item.material ?? ""} className={`${inputClass} mt-1`} />
-                </label>
-                <label className="block text-xs text-soft">
-                  Pressure rating offered
-                  <input name="offeredPressure" defaultValue={item.pressureRating ?? ""} className={`${inputClass} mt-1`} />
-                </label>
-                <label className="block text-xs text-soft">
-                  Grade offered
-                  <input name="offeredGrade" defaultValue={item.grade ?? ""} className={`${inputClass} mt-1`} />
-                </label>
-                <label className="block text-xs text-soft">
-                  Standard offered
-                  <input name="offeredStandard" defaultValue={item.standard ?? ""} className={`${inputClass} mt-1`} />
-                </label>
-                <label className="block text-xs text-soft">
-                  Brand offered
-                  <input name="offeredBrand" defaultValue={item.brand ?? ""} className={`${inputClass} mt-1`} />
-                </label>
-                <label className="block text-xs text-soft">
-                  Thread system offered
-                  <input name="offeredThread" className={`${inputClass} mt-1`} placeholder="METRIC_COARSE / UNC / UNF" />
-                </label>
-                <label className="block text-xs text-soft">
-                  Pitch offered (mm)
-                  <input name="offeredPitch" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
-                </label>
-                <label className="block text-xs text-soft">
-                  Length offered (mm)
-                  <input name="offeredLength" inputMode="decimal" className={`${inputClass} mt-1 tabular`} />
-                </label>
-                <label className="block text-xs text-soft">
-                  Fastener type offered
-                  <input name="offeredFastenerType" className={`${inputClass} mt-1`} placeholder="HEX_BOLT / HEX_NUT" />
-                </label>
-                <label className="block text-xs text-soft">
-                  Property class offered
-                  <input name="offeredPropertyClass" className={`${inputClass} mt-1`} placeholder="8.8 / 10.9 / A2-70" />
-                </label>
-                <label className="block text-xs text-soft">
-                  Finish offered
-                  <input name="offeredFinish" className={`${inputClass} mt-1`} placeholder="ZINC_PLATED / HOT_DIP_GALVANIZED" />
-                </label>
-              </div>
-              <p className="mt-1 text-[11px] text-muted">
-                Leave a field blank if the supplier did not confirm it. A blank required specification is never treated as an exact match.
-              </p>
-            </div>
-            <label className="block text-xs text-soft sm:col-span-3">
-              Payment terms / notes
-              <textarea name="paymentTerms" rows={2} className={`${textareaClass} mt-1`} />
-            </label>
-            <div className="sm:col-span-3">
-              <Button size="sm" variant="primary">Save supplier offer</Button>
-            </div>
-          </form>
+          <p className="text-xs text-muted">Historical record; continue in the native enquiry case.</p>
         </details>
       </Card>
       ) : null}

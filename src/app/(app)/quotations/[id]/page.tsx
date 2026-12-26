@@ -5,7 +5,7 @@ import { requirePermission } from "@/lib/auth";
 import { marginPct } from "@/lib/pricing/rules";
 import { formatDate, formatDateInput, formatDateTime, formatMoney } from "@/lib/format";
 import { Badge, Button, ButtonLink, Card, CardHeader, Notice, PageHeader, inputClass, statusTone } from "@/components/ui";
-import { generateQuotationPdfAction, sendQuotationAction, setQuotationOutcomeAction, updateQuotationPriceAction, updateQuotationTechnicalAction, updateQuotationTermsAction } from "@/app/actions/quotations";
+import { generateQuotationPdfAction, sendQuotationAction, setQuotationOutcomeAction, shortenNativeQuotationValidityAction, updateQuotationPriceAction, updateQuotationTechnicalAction, updateQuotationTermsAction } from "@/app/actions/quotations";
 import { PriceSaveForm } from "@/components/price-save-form";
 
 export const dynamic = "force-dynamic";
@@ -40,7 +40,8 @@ export default async function QuotationPage({
   const isOwner = user.role === "OWNER";
   // A new quotation is created AWAITING_APPROVAL, so prices must stay editable
   // until the approval is decided, not only in DRAFT.
-  const canPrice = isOwner && (quotation.status === "DRAFT" || quotation.status === "AWAITING_APPROVAL");
+  const nativeMarker=await (await import("@/lib/procurement/ownerNativeQuoteEdit")).nativeQuoteMarker(db,quotation.organizationId,quotation.id);
+  const canPrice = isOwner && (nativeMarker?quotation.status==="AWAITING_APPROVAL"&&approval?.status==="PENDING":quotation.status === "DRAFT" || quotation.status === "AWAITING_APPROVAL");
   const costKnown = quotation.internalCostComplete && quotation.internalCostTotal != null;
   const internalMargin = costKnown ? quotation.subtotal - (quotation.internalCostTotal ?? 0) : null;
   const totalQty = quotation.items.reduce((sum, line) => sum + line.quantity, 0);
@@ -147,6 +148,9 @@ export default async function QuotationPage({
                           <PriceSaveForm
                             action={updateQuotationPriceAction}
                             quotationId={quotation.id}
+                            quotationVersion={quotation.version}
+                            requiresReason={!!nativeMarker}
+                            approvalContentHash={approval?.contentHash??undefined}
                             itemId={line.id}
                             defaultValue={line.unitPrice ?? ""}
                           />
@@ -176,7 +180,8 @@ export default async function QuotationPage({
                 </tfoot>
               </table>
             </div>
-            {canPrice ? (
+            {canPrice&&nativeMarker&&quotation.validityDate&&<form action={shortenNativeQuotationValidityAction} className="flex flex-wrap items-center gap-3 border-t border-line p-3"><input type="hidden" name="quotationId" value={quotation.id}/><input type="hidden" name="quotationVersion" value={quotation.version}/><input type="hidden" name="approvalContentHash" value={approval?.contentHash??""}/><label className="text-xs">Shorten quotation validity <input required type="date" name="validityDate" max={quotation.validityDate.toISOString().slice(0,10)} className={inputClass}/></label><input required name="reason" maxLength={500} placeholder="Reason" className={inputClass}/><Button size="sm">Save revised validity</Button><span className="text-xs text-muted">Verified payment, delivery and technical terms are unchanged; company defaults require a new verified draft.</span></form>}
+            {canPrice && !nativeMarker ? (
               <details className="border-t border-line">
                 <summary className="cursor-pointer list-none px-4 py-2.5 text-xs font-medium text-soft hover:text-ink">
                   Payment terms, delivery terms and delivery address
@@ -202,7 +207,7 @@ export default async function QuotationPage({
                 </form>
               </details>
             ) : null}
-            <details className="border-t border-line">
+            {!nativeMarker&&<details className="border-t border-line">
               <summary className="cursor-pointer list-none px-4 py-2.5 text-xs font-medium text-soft hover:text-ink">
                 Per-line technical terms, origin, certification and delivery
               </summary>
@@ -222,7 +227,7 @@ export default async function QuotationPage({
                   </form>
                 ))}
               </div>
-            </details>
+            </details>}
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-4 py-3">
               <p className="text-[11px] text-muted">
                 Valid until {quotation.validityDate ? formatDate(quotation.validityDate, tz) : "not set"} · {totalQty} unit(s).

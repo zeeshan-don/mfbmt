@@ -2,7 +2,7 @@ import type {Prisma} from "@prisma/client";import type {CaseFrame,Scope} from ".
 type R={id:string;quote:string;version:string;exact:boolean};
 export async function protectBoundQuote(tx:Prisma.TransactionClient,s:Scope,j:CaseJob,m:Memory,f:CaseFrame,reads:R[]){
  const binding=m.history.findLast(x=>x.ok&&x.action==="prepare_customer_quotation"&&x.code==="CUSTOMER_DRAFT_BOUND_FOR_OWNER"&&x.refs.length===2);if(!binding)return;
- const [qid,aid]=binding.refs;
+ const [qid,originalAid]=binding.refs,aid=await(await import("./ownerNativeQuoteEdit")).currentOwnerQuoteApprovalId(tx,s.tenant,s.enquiry,qid,originalAid);if(!aid)return;
  const q=await tx.customerQuotation.findFirst({where:{id:qid,organizationId:s.tenant,enquiryId:s.enquiry,status:{in:["AWAITING_APPROVAL","SENT"]}},select:{id:true,version:true,status:true,sentAt:true,sentTo:true,providerMessageId:true}});if(!q)return;
  const a=await tx.approval.findFirst({where:{id:aid,organizationId:s.tenant,enquiryId:s.enquiry,entityId:qid,type:"CUSTOMER_QUOTATION",documentVersion:"v"+q.version,status:q.status==="SENT"?"APPROVED":"PENDING",boundMailboxRole:"SALES",boundRecipient:{not:null},contentHash:{not:null},invalidatedAt:null},select:{boundRecipient:true}});
  if(!a||q.status==="SENT"&&(!q.sentAt||!q.providerMessageId||a.boundRecipient!==q.sentTo))return;

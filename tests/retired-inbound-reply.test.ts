@@ -63,7 +63,12 @@ it("retains retired supplier originals but admits only verified V2 supplier repl
   expect(await db.sourcingMessage.count({where:{enquiryId:active,kind:"PROCUREMENT_AGENT_REPLY"}})).toBe(1);
   expect(await db.backgroundJob.count({where:{type:"PROCUREMENT_AGENT_REPLY"}})).toBe(1);
   expect(await db.message.count({where:{externalMessageId:native.externalMessageId}})).toBe(0);
-  const cfg=await db.sourcingPolicy.findFirstOrThrow(),retry={...native,externalMessageId:"<"+randomUUID()+"@fixture.test>",providerNativeReplyId:randomUUID()};
+  const cfg=await db.sourcingPolicy.findFirstOrThrow(),retryId="<"+randomUUID()+"@fixture.test>",retry={...native,externalMessageId:retryId,internetMessageId:retryId,providerNativeReplyId:randomUUID()};
+  // Existing ACTIVE tenants without a policy get ordinary default provisioning.
+  // Reproduce genuinely unavailable policy in a synthetic suspended company,
+  // which cannot be automatically provisioned or resumed by an inbound reply.
+  const company=await db.organization.findUniqueOrThrow({where:{id:org},select:{status:true}});expect(company.status).toBe("ACTIVE");
+  await db.organization.update({where:{id:org},data:{status:"SUSPENDED"}});
   await db.sourcingPolicy.delete({where:{id:cfg.id}});
   await expect(ingestSupplierReply(retry)).rejects.toThrow("NATIVE_REPLY_POLICY_UNAVAILABLE");
   const retained=await db.message.findFirstOrThrow({where:{externalMessageId:retry.externalMessageId}});
@@ -71,7 +76,9 @@ it("retains retired supplier originals but admits only verified V2 supplier repl
   expect(await db.supplierEmailReply.count({where:{externalMessageId:retry.externalMessageId}})).toBe(0);
   expect(await db.supplierOffer.count()+await db.purchaseOrder.count()).toBe(0);
   const priorCount=await db.sourcingMessage.count({where:{enquiryId:active,kind:"PROCUREMENT_AGENT_REPLY"}});
+  expect(await db.sourcingPolicy.count()).toBe(0);
   await db.sourcingPolicy.create({data:cfg});
+  await db.organization.update({where:{id:org},data:{status:company.status}});
   expect(await ingestSupplierReply(retry)).toMatchObject({handled:true,status:"MATCHED",enquiryId:active});
   expect(await ingestSupplierReply(retry)).toMatchObject({handled:true,status:"MATCHED",duplicate:true});
   expect(await db.sourcingMessage.count({where:{enquiryId:active,kind:"PROCUREMENT_AGENT_REPLY"}})).toBe(priorCount+1);

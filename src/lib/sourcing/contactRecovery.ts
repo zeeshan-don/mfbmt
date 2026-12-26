@@ -176,7 +176,9 @@ export async function recoverOfficialSupplierContacts(sourceUrl: string, fetchPa
   }
 
   if (initial) enqueue(initial, -1);
-  enqueue(origin + "/", 2);
+  // Prefer a discovered first-party Contact, Sales or About/Profile route
+  // to an unobserved homepage fallback within the same three-page budget.
+  enqueue(origin + "/", 4);
   if (options.firstPage) {
     if (initial) { seen.add(initial); pending.delete(initial); }
     inspect(options.firstPage);

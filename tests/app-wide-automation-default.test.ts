@@ -13,7 +13,7 @@ import {
 } from "../src/lib/unattended/policy";
 import { ensureRecurringJobs } from "../src/lib/workflow/recurring";
 import { provisionOrganizationAndOwner } from "../src/lib/onboarding/provision";
-import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
+import { assertIsolatedTestEnvironment } from "./acceptance/isolated-environment";
 
 async function makeOrg(status: string) {
   assertIsolatedTestEnvironment();

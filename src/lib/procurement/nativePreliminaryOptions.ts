@@ -20,11 +20,11 @@ const sha=(v:string|Buffer)=>createHash("sha256").update(v).digest("hex");
 const seal=(v:unknown)=>sha(JSON.stringify(v));
 const digest=z.string().regex(/^[0-9a-f]{64}$/),id=z.string().min(1).max(180);
 const groupShape=z.object({groupId:digest,supplierId:id,address:z.string().email(),lineIds:z.array(id).min(1).max(20),proof:digest,subject:z.string().max(300),body:z.string().max(15000)}).strict();
-const grantShape=z.object({v:z.literal(1),id:z.string().regex(/^durable-options:[a-f0-9-]{36}$/),organizationId:id,enquiryId:id,sourceId:id,sourceVersion:digest,generation:z.string().uuid(),policyVersion:z.number().int(),mailboxConnectionId:id,sender:z.string().email(),expires:z.string().datetime(),groups:z.array(groupShape).min(1).max(12)}).strict();
+const grantShape=z.object({v:z.literal(1),id:z.string().regex(/^durable-options:[a-f0-9-]{36}$/),organizationId:id,enquiryId:id,sourceId:id,sourceVersion:digest,generation:z.string().uuid(),policyVersion:z.number().int(),mailboxConnectionId:id,sender:z.string().email(),expires:z.string().datetime(),groups:z.array(groupShape).min(1).max(12),replaces:digest.optional()}).strict();
 type Grant=z.infer<typeof grantShape>;type Group=z.infer<typeof groupShape>;
 const receiptShape=z.object({v:z.literal(1),sourceId:id,sourceVersion:digest,kind:z.literal("UNSENT_CATALOGUE_CLARIFICATION"),sendAllowed:z.literal(false),commercialUse:z.literal(false),qualifiedRecipients:z.literal(0),lineIds:z.array(id).min(1).max(20),groups:z.array(z.object({supplierId:id,lines:z.array(z.object({lineId:id,catalogueEvidence:id,matchBasis:z.enum(["EXPLICIT_VALVE_TYPE","CATEGORY_TOKEN_ONLY"]),confirmOrderUnit:z.boolean()})).min(1).max(20)})).max(60)});
 const key=(enquiryId:string)=>"procurement.verified-outreach.options.v1:"+seal(enquiryId);
-const operation=(g:Grant,group:Group)=>"native-options:"+seal([g.organizationId,g.enquiryId,g.sourceVersion,group.supplierId]);
+const operation=(g:Grant,group:Group)=>"native-options:"+seal([g.organizationId,g.enquiryId,g.sourceVersion,group.supplierId,...(g.replaces?[g.id,g.replaces]:[])]);
 export const isPreliminaryGrantId=(x:string)=>/^durable-options:[a-f0-9-]{36}$/.test(x);
 export async function existingPreliminaryRecipients(c:Tx,org:string,enquiryId:string){
  const r=await c.appSetting.findFirst({where:{organizationId:org,key:key(enquiryId)},select:{value:true}});
@@ -97,13 +97,36 @@ async function currentGroups(c:Tx,org:string,enquiryId:string,src:{sourceId:stri
  }
  return [...candidates.values()].sort((a,b)=>a.groupId.localeCompare(b.groupId));
 }
+// Replacement is a one-time supersession of an entirely unattempted exact draft.
+// A missing/changed row, any consumed quota claim, prior provider evidence or
+// a changed authorization/source makes the whole old grant ineligible.
+async function replaceablePreliminary(c:Tx,org:string,enquiryId:string,src:{sourceId:string;sourceVersion:string},p:NonNullable<Awaited<ReturnType<typeof activePreliminaryPolicy>>>,groups:Group[],raw:string){
+ const parsed=grantShape.safeParse(parseJson(raw,null));if(!parsed.success)return null;const g=parsed.data;
+ if(g.replaces||g.organizationId!==org||g.enquiryId!==enquiryId||g.sourceId!==src.sourceId||g.sourceVersion!==src.sourceVersion||g.generation!==p.policy.generation||g.policyVersion!==p.policyVersion||g.mailboxConnectionId!==p.policy.mailboxConnectionId||g.sender!==p.policy.mailboxAddress||g.groups.every(old=>groups.some(next=>seal(next)===seal(old))))return null;
+ const pairs=[];
+ for(const old of g.groups){
+  const op=operation(g,old),decisionJson=JSON.stringify({responsesOutreachGrant:g.id,preliminaryOptions:true,groupId:old.groupId,commercialUse:false,mailboxRole:"PROCUREMENT"});
+  const m=await c.sourcingMessage.findFirst({where:{organizationId:org,enquiryId,operationKey:op,kind:"CLARIFICATION",threadId:null,batchId:null,recipient:old.address,senderAddress:g.sender,mailboxRole:"PROCUREMENT",subject:old.subject,body:old.body,attachmentsJson:"[]",attachmentStorageJson:"[]",status:"QUEUED",providerMessageId:null,providerThreadId:null,sentAt:null,decisionJson}});
+  if(!m?.outboundMessageId||await c.appSetting.findFirst({where:{organizationId:org,key:"procurement.verified-outreach.claim.v1:"+seal(m.id)},select:{key:true}}))return null;
+  const out=await c.outboundMessage.findFirst({where:{organizationId:org,id:m.outboundMessageId,operationKey:op,kind:"SUPPLIER_RFQ",channel:"EMAIL",relatedType:"Enquiry",relatedId:enquiryId,recipient:old.address,subject:old.subject,body:old.body,status:"PENDING",attempts:0,claimToken:null,claimedAt:null,leaseExpiresAt:null,providerMessageId:null,providerThreadId:null,sentAt:null,reconciledAt:null,lastError:null}});
+  if(!out)return null;
+  const meta=parseJson<{enquiryId?:string;groupId?:string;preliminaryOptions?:boolean;senderAddress?:string;mailboxRole?:string;attachments?:unknown[];attachmentStorage?:unknown[]}>(out.metadataJson,{});
+  if(meta.enquiryId!==enquiryId||meta.groupId!==old.groupId||meta.preliminaryOptions!==true||meta.senderAddress!==g.sender||meta.mailboxRole!=="PROCUREMENT"||JSON.stringify(meta.attachments)!=="[]"||JSON.stringify(meta.attachmentStorage)!=="[]")return null;
+  pairs.push({m,out});
+ }
+ if(new Set(pairs.map(x=>x.m.id)).size!==g.groups.length||new Set(pairs.map(x=>x.out.id)).size!==g.groups.length||await c.sourcingMessage.count({where:{organizationId:org,enquiryId,decisionJson:{contains:g.id}}})!==g.groups.length)return null;
+ return {g,pairs,stamp:seal([raw,pairs.map(({m,out})=>[m.id,m.updatedAt.toISOString(),out.id,out.updatedAt.toISOString(),out.metadataJson])])};
+}
+const optionsSnapshot=(src:{sourceVersion:string},p:NonNullable<Awaited<ReturnType<typeof activePreliminaryPolicy>>>,groups:Group[],replacement?:string)=>seal([src.sourceVersion,p.policy.generation,p.policyVersion,groups,...(replacement?[replacement]:[])]);
 export async function inspectPreliminaryOptions(c:Tx,org:string,enquiryId:string){
- if(await c.appSetting.findFirst({where:{organizationId:org,key:key(enquiryId)},select:{key:true}}))return null;
  const p=await activePreliminaryPolicy(c,org);if(!p||!await preliminaryQuotaAvailable(c,org,enquiryId,p.policy,1))return null;
  const src=await source(c,org,enquiryId);if(!src)return null;
  const groups=await currentGroups(c,org,enquiryId,src);if(!groups.length)return null;
- const snapshot=seal([src.sourceVersion,p.policy.generation,p.policyVersion,groups]);
- return {snapshot,groups:groups.map(g=>({groupId:g.groupId,supplierId:g.supplierId,lineIds:g.lineIds})),maxRecipients:p.policy.maxRecipientsPerEnquiry};
+ const old=await c.appSetting.findFirst({where:{organizationId:org,key:key(enquiryId)},select:{value:true}});
+ const replacement=old?await replaceablePreliminary(c,org,enquiryId,src,p,groups,old.value):null;
+ if(old&&!replacement)return null;
+ const snapshot=optionsSnapshot(src,p,groups,replacement?.stamp);
+ return {snapshot,groups:groups.map(g=>({groupId:g.groupId,supplierId:g.supplierId,lineIds:g.lineIds})),maxRecipients:p.policy.maxRecipientsPerEnquiry,...(replacement?{replacesUnattemptedStaleDraft:true}:{})};
 }
 const result=(ok:boolean,code:string,recordIds:string[]=[])=>({ok,code,recordIds,data:{commercialUse:false,confirmedShortage:false},retryable:false});
 export async function queuePreliminaryOptions(c:Tx,org:string,j:Job,version:string,args:unknown){
@@ -112,17 +135,31 @@ export async function queuePreliminaryOptions(c:Tx,org:string,j:Job,version:stri
  await c.$queryRaw`SELECT "key" FROM "AppSetting" WHERE "organizationId"=${org} AND "key"=${STANDING_OUTREACH_POLICY_KEY} FOR UPDATE`;
  const p=await activePreliminaryPolicy(c,org),src=await source(c,org,j.enquiryId);if(!p||!src||src.sourceVersion!==version)return result(false,"DURABLE_OUTREACH_OPTIONS_SCOPE_CHANGED");
  if(!await c.backgroundJob.findFirst({where:{organizationId:org,id:j.jobId,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}},select:{id:true}}))return result(false,"DURABLE_OUTREACH_OPTIONS_LEASE_CHANGED");
- if(await c.appSetting.findFirst({where:{organizationId:org,key:key(j.enquiryId)},select:{key:true}}))return result(false,"DURABLE_OUTREACH_OPTIONS_ALREADY_PINNED");
  const groups=await currentGroups(c,org,j.enquiryId,src);
- if(a.data.snapshot!==seal([src.sourceVersion,p.policy.generation,p.policyVersion,groups]))return result(false,"DURABLE_OUTREACH_OPTIONS_SCOPE_CHANGED");
+ const old=await c.appSetting.findFirst({where:{organizationId:org,key:key(j.enquiryId)},select:{value:true}});
+ const replacement=old?await replaceablePreliminary(c,org,j.enquiryId,src,p,groups,old.value):null;
+ if(old&&!replacement)return result(false,"DURABLE_OUTREACH_OPTIONS_ALREADY_PINNED");
+ if(a.data.snapshot!==optionsSnapshot(src,p,groups,replacement?.stamp))return result(false,"DURABLE_OUTREACH_OPTIONS_SCOPE_CHANGED");
  const chosen=groups.filter(g=>a.data.groupIds.includes(g.groupId));
  if(chosen.length!==a.data.groupIds.length||!await preliminaryQuotaAvailable(c,org,j.enquiryId,p.policy,chosen.length))return result(false,"DURABLE_OUTREACH_OPTIONS_QUOTA");
- const prior=await c.sourcingMessage.findMany({where:{organizationId:org,enquiryId:j.enquiryId,kind:{in:["RFQ_INITIAL","RFQ_AMENDMENT","CLARIFICATION","NEGOTIATION","REMINDER"]}},select:{recipient:true}});
+ const prior=await c.sourcingMessage.findMany({where:{organizationId:org,enquiryId:j.enquiryId,kind:{in:["RFQ_INITIAL","RFQ_AMENDMENT","CLARIFICATION","NEGOTIATION","REMINDER"]},...(replacement?{id:{notIn:replacement.pairs.map(x=>x.m.id)}}:{})},select:{recipient:true}});
  const threads=await c.supplierThreadLine.findMany({where:{organizationId:org,thread:{organizationId:org,enquiryId:j.enquiryId},state:{not:"REMOVED"}},select:{enquiryItemId:true,thread:{select:{supplierId:true}}}});
  if(new Set([...prior.map(x=>x.recipient),...chosen.map(x=>x.address)]).size>p.policy.maxRecipientsPerEnquiry||new Set(chosen.map(x=>x.address)).size!==chosen.length||chosen.some(g=>g.lineIds.some(l=>threads.some(t=>t.enquiryItemId===l&&t.thread.supplierId===g.supplierId)||new Set([...threads.filter(t=>t.enquiryItemId===l).map(t=>t.thread.supplierId),...chosen.filter(x=>x.lineIds.includes(l)).map(x=>x.supplierId)]).size>3)))return result(false,"DURABLE_OUTREACH_OPTIONS_RECIPIENT_CAP");
  const expires=new Date(Math.min(Date.parse(p.policy.expiresAt),Date.now()+15*60000,src.deadline?.getTime()??Infinity)).toISOString();
- const g=grantShape.parse({v:1,id:"durable-options:"+randomUUID(),organizationId:org,enquiryId:j.enquiryId,sourceId:src.sourceId,sourceVersion:src.sourceVersion,generation:p.policy.generation,policyVersion:p.policyVersion,mailboxConnectionId:p.policy.mailboxConnectionId,sender:p.policy.mailboxAddress,expires,groups:chosen});
- await c.appSetting.create({data:{organizationId:org,key:key(j.enquiryId),value:JSON.stringify(g)}});
+ const g=grantShape.parse({v:1,id:"durable-options:"+randomUUID(),organizationId:org,enquiryId:j.enquiryId,sourceId:src.sourceId,sourceVersion:src.sourceVersion,generation:p.policy.generation,policyVersion:p.policyVersion,mailboxConnectionId:p.policy.mailboxConnectionId,sender:p.policy.mailboxAddress,expires,groups:chosen,...(replacement?{replaces:replacement.stamp}:{})});
+ if(replacement&&old){
+  const reason="Superseded stale native preliminary evidence before any provider attempt.";
+  for(const {m,out} of replacement.pairs){
+   const outChanged=await c.outboundMessage.updateMany({where:{organizationId:org,id:out.id,operationKey:out.operationKey,updatedAt:out.updatedAt,status:"PENDING",attempts:0,claimToken:null,claimedAt:null,leaseExpiresAt:null,sentAt:null,providerMessageId:null,providerThreadId:null,reconciledAt:null,lastError:null,metadataJson:out.metadataJson},data:{status:"CANCELLED",lastError:reason,nextAttemptAt:null}});
+   if(outChanged.count!==1)throw Error("DURABLE_OUTREACH_OPTIONS_SCOPE_CHANGED");
+   const sourceChanged=await c.sourcingMessage.updateMany({where:{organizationId:org,enquiryId:j.enquiryId,id:m.id,outboundMessageId:out.id,operationKey:m.operationKey,updatedAt:m.updatedAt,status:"QUEUED",decisionJson:m.decisionJson,providerMessageId:null,providerThreadId:null,sentAt:null},data:{status:"CANCELLED",error:reason}});
+   if(sourceChanged.count!==1)throw Error("DURABLE_OUTREACH_OPTIONS_SCOPE_CHANGED");
+  }
+  const retired={v:1,oldGrant:replacement.g,stamp:replacement.stamp,newGrantId:g.id,pairs:replacement.pairs.map(({m,out})=>({sourceMessageId:m.id,outboundMessageId:out.id,operationKey:m.operationKey})),reason};
+  await c.appSetting.create({data:{organizationId:org,key:"procurement.verified-outreach.options-retired.v1:"+replacement.stamp,value:JSON.stringify(retired)}});
+  if((await c.appSetting.updateMany({where:{organizationId:org,key:key(j.enquiryId),value:old.value},data:{value:JSON.stringify(g)}})).count!==1)throw Error("DURABLE_OUTREACH_OPTIONS_SCOPE_CHANGED");
+  await c.sourcingEvent.create({data:{organizationId:org,enquiryId:j.enquiryId,type:"NATIVE_PRELIMINARY_UNATTEMPTED_REPLACEMENT",payloadJson:JSON.stringify({stamp:replacement.stamp,oldGrantId:replacement.g.id,newGrantId:g.id,sourceVersion:src.sourceVersion,generation:p.policy.generation,priorMessageIds:replacement.pairs.map(x=>x.m.id)})}});
+ }else await c.appSetting.create({data:{organizationId:org,key:key(j.enquiryId),value:JSON.stringify(g)}});
  const records=[];for(const x of chosen){const r=await enqueueUnattendedMessage({enquiryId:j.enquiryId,threadId:null,kind:"CLARIFICATION",round:0,recipient:x.address,operationKey:operation(g,x),subject:x.subject,body:x.body,policyVersion:g.policyVersion,decision:{responsesOutreachGrant:g.id,preliminaryOptions:true,groupId:x.groupId,commercialUse:false},metadata:{preliminaryOptions:true,groupId:x.groupId,supplierId:x.supplierId}},{client:c,senderAddress:g.sender});if(!r.created||!r.message?.id)throw Error("DURABLE_OUTREACH_OPTIONS_DUPLICATE");records.push(r.message.id);}
  return result(true,"PRELIMINARY_OPTIONS_QUEUED",records);
 }

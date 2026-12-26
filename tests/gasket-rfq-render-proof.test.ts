@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import ExcelJS from "exceljs";
 import { formatSupplierRfq } from "../src/lib/unattended/supplierRfq";
-import { buildRfqEmail, buildDeterministicRfqXlsx } from "../src/lib/unattended/rounds";
+import { buildRfqEmail, buildDeterministicRfqXlsx } from "../src/lib/unattended/historicalRfqRender";
 import { formatGasketRfqSpecification, gasketRfqPayloadMatches, readGasketRfqSnapshots,
   type GasketRfqRequirements, type GasketRfqSnapshot } from "../src/lib/unattended/gasketRfqPresentation";
 

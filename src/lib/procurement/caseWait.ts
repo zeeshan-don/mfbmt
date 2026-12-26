@@ -51,3 +51,49 @@ export async function parkForVerifiedCounterRevision(tx:Prisma.TransactionClient
  // The planner's zero-action branch selects the exact revision owner's proof.
  f.waits=[proof];return true;
 }
+
+/** A newly bound supplier-funded customer draft is ready for the owner's
+ * decision, not another model re-read. Reprove the exact durable receipt and
+ * current commercial facts; never erase a hold, approve, or remove live work. */
+export async function parkForBoundCustomerQuote(
+ tx:Prisma.TransactionClient,tenant:string,enquiry:string,version:string,
+ f:Parameters<typeof parkForPendingOwnerDecision>[0],
+ state:{held?:boolean;last:string;history:readonly {event:string;version:string;action:string;code:string;ok:boolean;refs:string[]}[]},
+ sourceComplete:boolean,
+){
+ const receipt=state.history.at(-1);
+ if(state.held||!sourceComplete||!receipt?.ok||state.last!=="CUSTOMER_DRAFT_BOUND_FOR_OWNER"||receipt.action!=="prepare_customer_quotation"||receipt.code!==state.last||receipt.refs.length!==2||!f.operations.every(o=>o.effect==="read"&&o.spec.name==="read_request"))return false;
+ const supplierProgress=f.facts.supplierOfferProgress;
+ if(Array.isArray(supplierProgress)&&supplierProgress.some(p=>!p||typeof p!=="object"||"code" in p||!Array.isArray(p.pending)||p.pending.length))return false;
+ const [qid,originalAid]=receipt.refs,aid=await(await import("./ownerNativeQuoteEdit")).currentOwnerQuoteApprovalId(tx,tenant,enquiry,qid,originalAid);if(!aid)return false;
+ const sha=(v:unknown):v is string=>typeof v==="string"&&/^[a-f0-9]{64}$/.test(v),now=Date.now();
+ const [q,a,marker,result,sources]=await Promise.all([
+  tx.customerQuotation.findFirst({where:{id:qid,organizationId:tenant,enquiryId:enquiry,status:"AWAITING_APPROVAL",sentAt:null},include:{items:{orderBy:{id:"asc"}}}}),
+  tx.approval.findFirst({where:{id:aid,organizationId:tenant,enquiryId:enquiry,type:"CUSTOMER_QUOTATION",entityType:"CustomerQuotation",entityId:qid,status:"PENDING",invalidatedAt:null,boundMailboxRole:"SALES"}}),
+  tx.appSetting.findFirst({where:{organizationId:tenant,key:"procurement.partner.quote.v1:"+qid},select:{value:true}}),
+  tx.appSetting.findFirst({where:{organizationId:tenant,key:"procurement.reply.result:"+receipt.event},select:{value:true}}),
+  tx.sourcingMessage.findMany({where:{organizationId:tenant,enquiryId:enquiry,kind:{in:["PROCUREMENT_AGENT_REPLY","PROCUREMENT_AGENT_BUYER"]},status:"RECEIVED"},select:{id:true,kind:true,decisionJson:true},take:33}),
+ ]);
+ if(!q||!a||!marker||!result||!sha(a.contentHash)||a.documentVersion!=="v"+q.version||!a.boundRecipient||!a.boundSender||a.boundRecipient!==q.customerEmail||!q.validityDate||!a.expiresAt||a.expiresAt.valueOf()!==q.validityDate.valueOf()||a.expiresAt.valueOf()<=now||sources.length>32)return false;
+ const {parseJson}=await import("../json");
+ const anchor=parseJson<{org?:string;enquiryId?:string;quoteId?:string;eventId?:string;boxId?:string;buyer?:string;revision?:unknown}|null>(marker.value,null);
+ const bound=parseJson<{sourceVersion?:string;boundQuote?:string;approvalId?:string}|null>(result.value,null);
+ if(!anchor||anchor.org!==tenant||anchor.enquiryId!==enquiry||anchor.quoteId!==qid||anchor.eventId!==receipt.event||!anchor.boxId||anchor.buyer!==a.boundRecipient||anchor.revision||bound?.sourceVersion!==receipt.version||bound.boundQuote!==qid||bound.approvalId!==originalAid)return false;
+ // Do not hide a new supplier or buyer packet even if its authorization or
+ // capture failure left it with no offered operations. Every other retained
+ // supplier packet must have an already successful current offer recording.
+ const event=sources.find(s=>s.id===receipt.event&&s.kind==="PROCUREMENT_AGENT_REPLY");
+ if(!event||parseJson<{sourceVersion?:string}>(event.decisionJson,{}).sourceVersion!==receipt.version||sources.some(s=>s.id!==event.id&&(s.kind!=="PROCUREMENT_AGENT_REPLY"||!state.history.some(h=>h.event===s.id&&h.version===parseJson<{sourceVersion?:string}>(s.decisionJson,{}).sourceVersion&&h.action==="record_supplier_offers"&&h.ok))))return false;
+ if(!await tx.mailboxConnection.findFirst({where:{organizationId:tenant,id:anchor.boxId,role:"SALES",status:"CONNECTED",address:{equals:a.boundSender,mode:"insensitive"}},select:{id:true}}))return false;
+ // Bind exact current document content against the original stored attachment
+ // digest. The ordinary final approval/send gate independently regenerates and
+ // checks the actual PDF; this read-only wait does not authorize any effect.
+ const payload=parseJson<{attachmentSha256?:string}>(a.payloadJson,{});
+ if(!sha(payload.attachmentSha256))return false;
+ const {quotationContentHash}=await import("../commercial/approvalBinding");
+ if(quotationContentHash({quotation:{...q,subtotal:Number(q.subtotal),taxAmount:Number(q.taxAmount),total:Number(q.total),internalCostTotal:q.internalCostTotal==null?null:Number(q.internalCostTotal),items:q.items.map(i=>({...i,unitPrice:i.unitPrice==null?null:Number(i.unitPrice),lineTotal:i.lineTotal==null?null:Number(i.lineTotal)}))},recipient:a.boundRecipient,sender:a.boundSender,mailboxRole:"SALES",attachmentHash:payload.attachmentSha256})!==a.contentHash)return false;
+ const proof=(f.waits??[]).find(w=>w.wakeOn==="OWNER_DECISION_RECORDED"&&w.dependencyId==="dep_"+hash(JSON.stringify([tenant,enquiry,version,"OWNER_DECISION_RECORDED",aid+":"+a.contentHash,null])).slice(0,24));
+ if(!proof||await(await import("./partnerQuote")).partnerQuoteBlock(tx,tenant,enquiry,qid))return false;
+ f.operations=[];f.waits=[proof];f.facts={...f.facts,pendingOwnerApproval:{status:"PENDING",next:"WAIT_FOR_OWNER_DECISION",dependencies:[proof.dependencyId]}};
+ return true;
+}

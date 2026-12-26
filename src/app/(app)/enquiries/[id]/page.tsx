@@ -200,7 +200,8 @@ export default async function EnquiryDetailPage({
   const repairLinkEligible=user.role==="OWNER"&&storedEnquiry.channel==="EMAIL"&&!storedEnquiry.archivedAt&&!storedEnquiry.isDemo&&storedEnquiry.status==="NEEDS_REVIEW"&&storedEnquiry.attachments.length===1&&storedEnquiry.attachments[0].mimeType==="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"&&storedEnquiry.items.length>0;
   const ownershipRows=await db.appSetting.findMany({where:{organizationId:user.organizationId,key:{in:["procurement.case.v2:"+id,"procurement.agent.run.v1:"+id,"procurement.case.triage.v1:"+id]}},select:{key:true}});
   const repairAlreadyNative=ownershipRows.length>0;
-  const nativeSourceRetry=productsTab&&user.role==="OWNER"&&ownershipRows.length===3&&storedEnquiry.items.length===0&&storedEnquiry.publicRef.startsWith("CASE-")&&storedEnquiry.attachments.length===1&&storedEnquiry.attachments[0].mimeType==="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"&&["NEW","NEEDS_REVIEW"].includes(storedEnquiry.status)
+  const nativeSourceHeld=ownershipRows.length===3&&storedEnquiry.status==="EXTRACTING"&&!storedEnquiry.items.length&&await db.message.count({where:{organizationId:user.organizationId,enquiryId:id,channel:"EMAIL",direction:"INBOUND",processingStatus:"NEEDS_REVIEW",classification:"RFQ",classificationSource:"ai",classificationReason:{startsWith:"Native source intake remains incomplete ("}}})===1;
+  const nativeSourceRetry=productsTab&&user.role==="OWNER"&&ownershipRows.length===3&&storedEnquiry.items.length===0&&storedEnquiry.publicRef.startsWith("CASE-")&&storedEnquiry.attachments.length===1&&storedEnquiry.attachments[0].mimeType==="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"&&(["NEW","NEEDS_REVIEW"].includes(storedEnquiry.status)||nativeSourceHeld)
     ? await (await import("@/lib/procurement/nativeWorkbookRetry")).previewNativeWorkbookRetry(id):null;
   const exactReplayCompleted = flags.extraction === "exact-completed" && user.role === "OWNER" &&
     await db.auditLog.count({ where: { entityType: "Enquiry", entityId: storedEnquiry.id, action: EXACT_BODY_REPLAY_ACTION } }) > 0;
@@ -583,7 +584,7 @@ export default async function EnquiryDetailPage({
         customerName={customerDisplayName ?? "Customer enquiry"}
         location={enquiry.deliveryLocation ?? null}
         deliveryLabel={deliveryLabelFor(workspaceDeliveryDate)}
-        statusLabel={historicalWorkflow?"Prior workflow — read only":localOffice?firstOfficeTitle:(unknownImage||waLocal)?attachmentTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
+        statusLabel={historicalWorkflow?"Prior workflow — read only":nativeSourceHeld?"Source reading needs attention":localOffice?firstOfficeTitle:(unknownImage||waLocal)?attachmentTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
         statusTone={(historicalWorkflow || passiveProducts || passiveImage || tablePending) ? "neutral" : statusTone(enquiry.status)}
         receivedLabel={formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
         enquiryId={enquiry.id}
@@ -993,7 +994,7 @@ export default async function EnquiryDetailPage({
 
                 title="No products read yet"
 
-                description={nativeSourceRetry?`The original workbook can now be read (${nativeSourceRetry.rowCount} source rows). Retry the same enquiry once without duplicating the original email. ${nativeSourceRetry.paused?"Supplier sending remains paused.":"Current company permissions still apply."} The existing AI spending limit is unchanged.`:enquiry.reviewReason?.trim() ? enquiry.reviewReason : "The request has not been turned into product lines."}
+                description={nativeSourceRetry?`The original workbook can now be read (${nativeSourceRetry.rowCount} source rows). Retry the same enquiry once without duplicating the original email. ${nativeSourceRetry.paused?"Supplier sending remains paused.":"Current company permissions still apply."} The existing AI spending limit is unchanged.`:enquiry.reviewReason?.trim() ? enquiry.reviewReason : nativeSourceHeld ? "The original request could not yet be bound to product rows." : "The request has not been turned into product lines."}
 
                 action={
 
@@ -1033,6 +1034,8 @@ export default async function EnquiryDetailPage({
               const readiness = fastener ? evaluateFastenerReadiness(fastener) : null;
 
               const sourceEvidence = parseJson<{ sourceEvidence?: RowSourceEvidence }>(item.extractedJson, {}).sourceEvidence;
+              const unitProof=parseJson<{engine?:string;unitText?:string;bodyTableProof?:{unitUnresolved?:boolean;unitText?:string}}>(item.extractedJson,{});
+              const writtenUnknownUnit=item.unit===null&&unitProof.engine==="RESPONSES"&&unitProof.bodyTableProof?.unitUnresolved===true&&unitProof.bodyTableProof.unitText===unitProof.unitText&&/^[a-z][a-z0-9./-]{1,11}$/i.test(unitProof.unitText??"")?unitProof.unitText:null;
 
               const persistedIndustrial = parseIndustrialSpecJson(item.industrialSpecJson);
               const industrial = persistedIndustrial ? withoutPackageValveMetadata(persistedIndustrial, item.description) : null;
@@ -1242,7 +1245,7 @@ export default async function EnquiryDetailPage({
 
                       <p className="text-[11px] text-muted">Customer needs</p>
 
-                      <p className="text-sm font-medium tabular text-ink">{formatQty(item.quantity, item.unit)}</p>
+                      <p className="text-sm font-medium tabular text-ink">{formatQty(item.quantity, item.unit)}{writtenUnknownUnit? <span className="ml-1 text-xs text-muted">Written unit: {writtenUnknownUnit} (unrecognized)</span>:null}</p>
 
                     </div>
 

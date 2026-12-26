@@ -3,13 +3,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import sharp from "sharp";
 import { classifyProcurementPacket } from "../src/lib/intake/procurementPacket";
-import { ingestInboundMessage, extractEnquiryById } from "../src/lib/workflow/enquiry";
-import { discoverEnquiryLines } from "../src/lib/unattended/discovery";
+import { ingestInboundMessage } from "../src/lib/workflow/enquiry";
 import { db } from "../src/lib/db";
 import { rawDb } from "../src/lib/db-base";
 import { runWithTenant } from "../src/lib/tenant";
 import { JOB_TYPES } from "../src/lib/constants";
-import { runNextJob } from "../src/lib/workflow/process";
+import { runNextJob, processJob } from "../src/lib/workflow/process";
 import { env } from "../src/lib/env";
 import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";
 
@@ -54,6 +53,18 @@ async function intake(customer: boolean, filename = "rfq-photo.png", mailBody = 
   // classified extraction job. They are not tests of newly received Sales
   // admission; the native image integration tests exercise that entry point.
   return seedPreCutoverClassifiedEnquiryForRegression("org_mfbmt",pending.messageId,"previously-classified");
+}
+
+async function assertVisualParked(enquiryId:string){
+ const enquiry=await db.enquiry.findUniqueOrThrow({where:{id:enquiryId}}), originals=await db.attachment.findMany({where:{enquiryId},orderBy:{id:"asc"}});
+ const job=await db.backgroundJob.findFirstOrThrow({where:{idempotencyKey:"extract:"+enquiryId}});
+ expect(await processJob(job.id,"retired-visual")).toMatchObject({parked:true});
+ expect(await db.enquiry.findUniqueOrThrow({where:{id:enquiryId}})).toEqual(enquiry);
+ expect(await db.attachment.findMany({where:{enquiryId},orderBy:{id:"asc"}})).toEqual(originals);
+ expect(visualCalls()).toHaveLength(0);
+ expect(await db.enquiryItem.count({where:{enquiryId}})).toBe(0);
+ expect(await db.backgroundJob.count({where:{type:JOB_TYPES.SOURCING_ENQUIRY,payloadJson:{contains:enquiryId}}})).toBe(0);
+ expect(await db.outboundMessage.count()).toBe(0);
 }
 
 describe("historical admitted visual RFQ extraction and packet classification", () => {
@@ -120,23 +131,13 @@ describe("historical admitted visual RFQ extraction and packet classification", 
     expect(classifyProcurementPacket([photo], { id: "test", body: "Thanks for your message.\n> " + body }).visionReviewDocuments).toHaveLength(0);
   });
 
-  it("continues a previously admitted image attachment and keeps vision-only lines out of unattended sourcing", async () => {
+  it("parks a previously admitted image attachment and keeps vision-only lines out of unattended sourcing", async () => {
     if (!(await db.sourcingPolicy.findFirst())) await db.sourcingPolicy.create({data:{organizationId:"org_mfbmt",outreachEnabled:true}});
     const enquiryId = await intake(true);
-    const initial = await extractEnquiryById(enquiryId, {forceDocumentProcessing:true});
-    expect(visualCalls()).toHaveLength(1);
-    expect(initial).toMatchObject({items:1, requiresReview:true});
-    const line = await db.enquiryItem.findFirstOrThrow({where:{enquiryId}});
-    expect(line).toMatchObject({quantity:1600, reviewStatus:"NEEDS_REVIEW"});
-    expect(line.sourceRef).toMatch(/^rfq-photo\.png image row 1$/i);
-    expect(line.extractedJson).toContain("governor_visual_source_needs_review");
-    expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:enquiryId}}})).toBe(0);
-    const discovery = await discoverEnquiryLines(enquiryId);
-    expect(discovery.lines[0]).toMatchObject({action:"CLARIFY",reason:expect.stringMatching(/original image/i)});
-    expect(await db.outboundMessage.count()).toBe(0);
+    await assertVisualParked(enquiryId);
   });
 
-  it.each([false,true])("requires an independent matching read before marking a visual enquiry ready (mismatch=%s)", async (mismatch) => {
+  it.each([false,true])("does not invoke either retired visual reader on historical work (mismatch=%s)", async (mismatch) => {
     env.AI_VISION_VERIFIER_MODEL = "second-test-reader";
     completeJson.mockImplementation(async (request) => {
       if (!request.images?.length) return {ok:false,error:"Use rules for email intent"};
@@ -148,17 +149,7 @@ describe("historical admitted visual RFQ extraction and packet classification", 
       }],unreadableParts:[],notes:null}};
     });
     const enquiryId=await intake(true, mismatch ? "rfq-conflicting.png" : "rfq-automatic.png", "Hello, please quote your best price.");
-    const result=await extractEnquiryById(enquiryId,{forceDocumentProcessing:true});
-    expect(visualCalls().map(([req])=>req.model)).toEqual(["first-test-reader","second-test-reader"]);
-    expect(visualCalls()[1][0].user).toContain("<ocr_text>(none)</ocr_text>");
-    expect(result).toMatchObject({items:1,requiresReview:mismatch});
-    const current=await db.enquiry.findUniqueOrThrow({where:{id:enquiryId}});
-    expect(current.status).toBe(mismatch ? "NEEDS_REVIEW" : "READY");
-    const line=await db.enquiryItem.findFirstOrThrow({where:{enquiryId}});
-    expect(line.quantity).toBe(46);
-    expect(line.reviewStatus).toBe(mismatch ? "NEEDS_REVIEW" : "PENDING");
-    expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:enquiryId}}})).toBe(0);
-    expect(await db.outboundMessage.count()).toBe(0);
+    await assertVisualParked(enquiryId);
   });
 
   it.each(["1 | M12 x 50 Hex Bolt DIN 933 A2-70 | 46 PCS","1 | 46 | PCS | M12 x 50 Hex Bolt DIN 933 A2-70"])("advances a verified visual request through the background queue without owner input: %s", async (printedRow) => {
@@ -206,7 +197,7 @@ describe("historical admitted visual RFQ extraction and packet classification", 
     });
   });
 
-  it("asks for a clean copy when a readable companion is not a verified whole original", async () => {
+  it("retains a historical primary and unverified companion without claiming either is a demand", async () => {
     env.AI_VISION_VERIFIER_MODEL = "second-test-reader";
     let read = 0;
     completeJson.mockImplementation(async (request) => {
@@ -233,34 +224,22 @@ describe("historical admitted visual RFQ extraction and packet classification", 
     });
     const enquiryId=await seedPreCutoverClassifiedEnquiryForRegression("org_mfbmt",pending.messageId,"previously-classified");
     expect(enquiryId).toBeTruthy();
-    expect(await extractEnquiryById(enquiryId!,{forceDocumentProcessing:true})).toMatchObject({items:1,requiresReview:true});
-    expect(visualCalls().map(([req])=>req.model)).toEqual(["first-test-reader","first-test-reader"]);
-    const enquiry=await db.enquiry.findUniqueOrThrow({where:{id:enquiryId!}});
-    expect(enquiry).toMatchObject({status:"NEEDS_REVIEW",reviewReason:expect.stringMatching(/frame count could not be verified as one\. Obtain a clean, complete copy/i)});
-    expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:enquiryId!}}})).toBe(0);
-    expect(await db.outboundMessage.count()).toBe(0);
+    await assertVisualParked(enquiryId!);
+    expect(await db.attachment.count({where:{enquiryId:enquiryId!}})).toBe(2);
   });
 
   // Historical positive permit was already bound to an UNKNOWN sender source;
   // no fresh mailbox or processor consent is inferred. Outbound stays untouched.
-  it("preserves reading of a pre-cutover admitted UNKNOWN sender image and its product lines", async () => {
+  it("preserves a pre-cutover UNKNOWN sender's original image across repeated retired jobs", async () => {
     const enquiryId = await intake(false);
-    await extractEnquiryById(enquiryId);
-    await extractEnquiryById(enquiryId, {forceDocumentProcessing:true});
-    expect(visualCalls().length).toBeGreaterThan(0);
-    expect(await db.enquiryItem.count({where:{enquiryId,retiredAt:null}})).toBeGreaterThan(0);
-    const enquiry = await db.enquiry.findUniqueOrThrow({ where: {id:enquiryId} });
-    expect(enquiry.reviewReason ?? "").not.toMatch(/not a confirmed contact/i);
-    expect(await db.outboundMessage.count()).toBe(0);
+    await assertVisualParked(enquiryId);
+    await assertVisualParked(enquiryId);
   });
 
-  it("does not create a line if the model cannot read the image", async () => {
+  it("does not call a retired image model or create a historical product line", async () => {
     completeJson.mockResolvedValue({ok:false,error:"Test provider unavailable"});
     const enquiryId = await intake(true, "unavailable-photo.png");
-    const result = await extractEnquiryById(enquiryId,{forceDocumentProcessing:true});
-    expect(visualCalls().length).toBeGreaterThan(0);
-    expect(result).toMatchObject({items:0,requiresReview:true});
-    expect(await db.enquiryItem.count({where:{enquiryId}})).toBe(0);
+    await assertVisualParked(enquiryId);
   });
 });
 

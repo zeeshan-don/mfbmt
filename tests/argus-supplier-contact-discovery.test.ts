@@ -8,7 +8,8 @@ vi.mock("../src/lib/db", () => ({ db: fakeDb }));
 
 import { buildSearchQueries, buildUnattendedSearchQueries, compoundDimensionEvidence, compoundFittingFamilyEvidence, compareSupplierSpecificationRoles, compareA352GradeEvidence, a333Grade, a333GradeEvidence, a333PipeNominalSizeMatches, a350Grade, a350GradeEvidence, jsFlangeModifierNeedsConfirmation, flangeNominalSizeEvidence, gateValveNominalSizeMatches, conflictingFlangeEvidence, supplierCatalogueSupportsReview, normalizeIndustrialSearchEvidence } from "../src/lib/sourcing/queries";
 import { extractPublicContacts, normalizeSupplierEmail } from "../src/lib/sourcing/contacts";
-import { enrichWithPageEvidence, matchSupplierListing, selectSupplierEvidenceTargets } from "../src/lib/sourcing/engine";
+import { matchSupplierListing, selectSupplierEvidenceTargets } from "../src/lib/sourcing/engine";
+import { enrichCandidatesWithPublicContacts } from "../src/lib/sourcing/adapters/web";
 import { setPublicPageFetcherForTests } from "../src/lib/sourcing/pages";
 import * as sharedWork from "../src/lib/sourcing/sharedWork";
 import type { SourcingCandidate } from "../src/lib/sourcing/types";
@@ -214,16 +215,16 @@ describe("quick supplier evidence", () => {
   it("rejects cached success from a cross-domain product redirect", async () => {
     const candidate = listing("M10 x 30 mm stainless steel hex bolts");
     candidate.evidence = { publicContacts: { emails: ["unconfirmed@thirdparty.example"] } };
-    vi.spyOn(sharedWork, "reuseSourcingWork").mockResolvedValueOnce({
+    vi.spyOn(sharedWork, "reuseSourcingWork").mockResolvedValue({
       reused: true,
       value: {
-        ok: true, text: candidate.title, retrievedAt: new Date().toISOString(),
-        publicContacts: { sourceUrl: "https://thirdparty.example/product", emails: ["other@thirdparty.example"], phones: [], contactLinks: [] },
+        page: {ok:true,status:"OK",finalUrl:"https://thirdparty.example/product",text:"other@thirdparty.example",html:"",links:[]},
+        observedAt: new Date().toISOString(),
       },
     });
-    await enrichWithPageEvidence([candidate], request, null);
-    expect(candidate.evidence).toMatchObject({ pageFetch: "FAILED" });
-    expect(candidate.evidence?.publicContacts).toBeUndefined();
+    await enrichCandidatesWithPublicContacts([candidate],{request:{description:request.description,category:request.category,quantity:1,unit:"PCS"},fetchPages:true});
+    expect(candidate.evidence?.contactProvenance).toEqual([]);
+    expect(candidate.evidence?.publicContacts).toMatchObject({emails:[]});
     expect(candidate.unitPrice).toBeUndefined();
   });
 
@@ -247,7 +248,7 @@ describe("quick supplier evidence", () => {
       };
       throw new Error("Unexpected provider request");
     });
-    await enrichWithPageEvidence([candidate], request, null);
+    await enrichCandidatesWithPublicContacts([candidate],{request:{description:request.description,category:request.category,quantity:1,unit:"PCS"},fetchPages:true,forceLiveSearch:true});
     expect(visited).toEqual([candidate.sourceUrl, site + "/contact", site + "/about"]);
     expect(candidate.evidence?.publicContacts).toMatchObject({
       emails: ["sales@parts.example"],

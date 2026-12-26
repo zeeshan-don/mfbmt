@@ -62,6 +62,19 @@ it.skipIf(!enabled)("ingests real neutral rows before classification, scopes lat
   const d={disposition:"DEMAND",sourceQuote:ask},invoke=(data:unknown,scope=source,lease=j)=>db.$transaction(tx=>recordCaseDisposition(tx,tenant,lease,scope,data));
   await expect(invoke(d,source,{...j,workerId:"other"})).rejects.toThrow("TRIAGE_LEASE_LOST");
   await expect(invoke({...d,sourceQuote:offer})).rejects.toThrow("TRIAGE_EVIDENCE_NOT_CURRENT");
+  // A planner or Governor cannot fabricate an RFQ citation. Even with a
+  // genuine authorized source, no invented phrase can write a disposition.
+  const originalMessage=await db.message.findFirstOrThrow({where:{organizationId:tenant,id}}),
+        originalCase=await db.enquiry.findFirstOrThrow({where:{organizationId:tenant,id:e}}),
+        originalMark=await db.$transaction(tx=>readCaseTriage(tx,tenant,e,id));
+  await expect(invoke({...d,sourceQuote:"invented statement"})).rejects.toThrow("TRIAGE_EVIDENCE_NOT_CURRENT");
+  expect(await db.message.findFirstOrThrow({where:{organizationId:tenant,id}})).toEqual(originalMessage);
+  expect(await db.enquiry.findFirstOrThrow({where:{organizationId:tenant,id:e}})).toEqual(originalCase);
+  expect(await db.$transaction(tx=>readCaseTriage(tx,tenant,e,id))).toEqual(originalMark);
+  expect(await db.sourcingEvent.count({where:{organizationId:tenant,enquiryId:e,type:"PROC_CASE_DISPOSITION"}})).toBe(0);
+  expect(await db.enquiryItem.count({where:{organizationId:tenant,enquiryId:e}})).toBe(0);
+  expect(await db.sourcingMessage.count({where:{organizationId:tenant,enquiryId:e}})).toBe(0);
+  expect(await db.approval.count({where:{organizationId:tenant,enquiryId:e}})).toBe(0);
   await expect(invoke(d,{...source,sourceVersion:"old"})).rejects.toThrow("TRIAGE_EVIDENCE_NOT_CURRENT");
   await expect(invoke(d)).resolves.toMatchObject({ok:true,code:"TRIAGE_DEMAND"});
   expect(await db.enquiry.findFirstOrThrow({where:{id:e}})).toMatchObject({customerEmail:from,currency:"AED",deliveryLocation:"Central Warehouse"});

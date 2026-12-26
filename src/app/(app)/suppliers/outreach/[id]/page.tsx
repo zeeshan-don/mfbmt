@@ -4,8 +4,7 @@ import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
 import { parseJson } from "@/lib/json";
 import { formatDateTime } from "@/lib/format";
-import { Badge, Button, Card, CardHeader, Notice, PageHeader, inputClass, textareaClass } from "@/components/ui";
-import { updateSupplierDraftAction } from "@/app/actions/supplierOutreach";
+import { Badge, Card, CardHeader, Notice, PageHeader } from "@/components/ui";
 
 export const dynamic = "force-dynamic";
 
@@ -54,7 +53,7 @@ export default async function SupplierDraftReviewPage({
         }
       />
 
-      {flags.saved ? <Notice tone="ok" title="Draft saved">Your edit was stored. Review any remaining notes before approving.</Notice> : null}
+      {flags.saved ? <Notice tone="ok" title="Draft saved">Historical status only. No current draft has been edited.</Notice> : null}
       {flags.error ? <Notice tone="danger" title="Draft not saved">{flags.error}</Notice> : null}
 
       {errors.length > 0 ? (
@@ -113,29 +112,13 @@ export default async function SupplierDraftReviewPage({
         <CardHeader
           title="Supplier-facing message"
           description={`To ${quote.supplier.email ?? quote.supplier.whatsapp ?? "the supplier"} · created ${formatDateTime(quote.createdAt, tz)}`}
-          action={<Badge tone={errors.length > 0 ? "danger" : "ok"}>{errors.length > 0 ? "Blocked" : "Ready"}</Badge>}
+          action={<Badge tone={errors.length > 0 ? "danger" : "ok"}>{errors.length > 0 ? "Historical issues" : "Read only"}</Badge>}
         />
-        <form action={updateSupplierDraftAction} className="space-y-3 px-4 py-4">
-          <input type="hidden" name="quoteId" value={quote.id} />
-          <label className="block text-xs text-soft">
-            Subject
-            <input name="subject" defaultValue={quote.subject ?? ""} maxLength={180} required className={`${inputClass} mt-1`} />
-          </label>
-          <label className="block text-xs text-soft">
-            Message
-            <textarea name="body" defaultValue={quote.messageBody ?? ""} rows={22} maxLength={12000} required className={`${textareaClass} mt-1 font-mono text-[12px]`} />
-          </label>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-[11px] text-muted">
-              Internal notes, catalogue references and unverified specifications must never appear in this message.
-            </p>
-            <Button variant="primary">Save draft</Button>
-          </div>
-        </form>
+        <div className="space-y-3 px-4 py-4"><p className="text-sm font-medium">{quote.subject ?? "(no subject)"}</p><pre className="whitespace-pre-wrap break-words rounded-control bg-bg p-3 font-sans text-sm">{quote.messageBody ?? ""}</pre><p className="text-xs text-muted">This historical draft is immutable and cannot be sent. Current procurement is handled in Enquiries.</p></div>
       </Card>
 
       <p className="text-[11px] text-muted">
-        Approval is recorded per message. Sending still checks do-not-contact, bounced and excluded suppliers and the daily cap.
+        This record is historical, not a current sending authorization.
       </p>
     </div>
   );

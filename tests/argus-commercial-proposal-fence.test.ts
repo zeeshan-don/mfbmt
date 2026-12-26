@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { db } from "../src/lib/db";
+import { commercialProposalBlock } from "../src/lib/commercial/proposalDispatchEvidence";
+import { provisionalOfferReason } from "../src/lib/unattended/nativeProposalScope";
 import { sendPurchaseOrderById, sendQuotationById } from "../src/lib/commercial/sendFlow";
 import { dispatchPendingForEnquiry } from "../src/lib/unattended/planning";
 const m = vi.hoisted(() => ({
@@ -101,12 +104,25 @@ describe("a previously materialized owner-approved draft rechecks its recorded n
     expect(m.enquiryItems).not.toHaveBeenCalled(); expect(m.transport).not.toHaveBeenCalled();
   });
   it("rechecks a currently still-provisional fastener even when an older native RFQ lacks a snapshot", async () => {
-    mockDispatch("CUSTOMER_QUOTE", []);
-    m.enquiryItems.mockResolvedValue([{ id: "item", fastenerSpecJson: JSON.stringify({
-      type: "HEX_BOLT", diameter: "M24", threadSeries: "METRIC_COARSE", lengthMm: 150,
-    }) }]);
-    await expect(dispatchPendingForEnquiry("enq")).resolves.toMatchObject({ blocked: 1, attempted: 0, sent: 0 });
-    expect(m.claim).not.toHaveBeenCalled(); expect(m.transport).not.toHaveBeenCalled();
+    // Exercise the real source-bound commercial gate, not the historical
+    // generic outbox claim path which can no longer release a document.
+    const spec={type:"HEX_BOLT",diameter:"M24",threadSeries:"METRIC_COARSE",lengthMm:150};
+    m.messages.mockResolvedValue([]);
+    m.tenantVersions.mockResolvedValue([{id:"version",enquiryItemId:"item",threadId:"thread",evidenceJson:"{}"}]);
+    m.enquiryItems.mockResolvedValue([{id:"item",fastenerSpecJson:JSON.stringify(spec)}]);
+    const input={organizationId:"org",enquiryId:"enq",ownerWorkflow:true,offerIds:["offer"],quoteId:"doc"};
+    await expect(commercialProposalBlock(db,input)).resolves.toBe(provisionalOfferReason);
+    expect(m.tenantOffers).toHaveBeenCalledWith(expect.objectContaining({where:{organizationId:"org",id:{in:["offer"]},sourcingOfferVersionId:{not:null}}}));
+    expect(m.tenantVersions).toHaveBeenCalledWith(expect.objectContaining({where:{organizationId:"org",enquiryId:"enq",id:{in:["version"]},batchId:null}}));
+    expect(m.messages).toHaveBeenCalledWith(expect.objectContaining({where:expect.objectContaining({enquiryId:"enq"})}));
+    expect(m.enquiryItems).toHaveBeenCalledWith(expect.objectContaining({where:{enquiryId:"enq",retiredAt:null}}));
+    // An unrelated provisional row does not poison the independently bound
+    // offer's own line; nor does a fully specified fastener become a proposal.
+    m.enquiryItems.mockResolvedValue([{id:"other-item",fastenerSpecJson:JSON.stringify(spec)}]);
+    await expect(commercialProposalBlock(db,input)).resolves.toBeNull();
+    m.enquiryItems.mockResolvedValue([{id:"item",fastenerSpecJson:JSON.stringify({...spec,material:"CARBON_STEEL",propertyClass:"8.8",finish:"ZINC_PLATED"})}]);
+    await expect(commercialProposalBlock(db,input)).resolves.toBeNull();
+    expect(m.claim).not.toHaveBeenCalled();expect(m.transport).not.toHaveBeenCalled();expect(m.tx).not.toHaveBeenCalled();
   });
   it.each(["stock only", "manual supplier offer", "company-batch offer", "different thread", "different line"] as const)(
     "leaves the ordinary approval/claim gate intact for %s", async (variant) => {

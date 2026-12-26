@@ -56,6 +56,9 @@ const nextConfig: NextConfig = {
   // Allows a production build to be produced and run beside a running `next dev`
   // without the two fighting over the same .next directory.
   distDir: process.env.NEXT_DIST_DIR || ".next",
+  // This single-app checkout must not trace a parent directory merely because
+  // a developer or local verification computer has another lockfile there.
+  outputFileTracingRoot: process.cwd(),
   serverExternalPackages: ["mailauth", "mailparser", "pdfkit", "pdf-parse", "exceljs", "tesseract.js", "sharp", "mupdf", "@kenjiuno/msgreader"],
   // Tesseract reads its WASM core and language data from disk rather than
   // through a JS import, so Next's file tracing does not see them. Without

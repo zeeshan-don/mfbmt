@@ -8,10 +8,11 @@ import {negativeDemandIdentity} from "../src/lib/procurement/preliminarySupplier
 import {runNextJob} from "../src/lib/workflow/process";
 const seven=[["SS BOLT 16X70",30],["SS SELF LOCKING NUT M16",50],["MS TAPPING BOLT FULL THREAD M20X40",50],["MS NUT&BOLT 20X70",80],["MS NUT&BOLT 16X60",50],["MS NUT&BOLT 12X50",50],["MS NUT&BOLT 18X80",12]] as const;
 const negative=[["SS BOLT 18X65",19],["Not a bolt M12",3],["Drawing 9876",5]] as const;
-it.each(["seven","negative"] as const)("native compact current buyer source and nonbinding research: %s",async mode=>{
+const rod=[["THREADED ROD PART NO: NT33008 SIZE 8 MM 3 METER LENGTH EG Finish",1600]] as const;
+it.each(["seven","negative","rod"] as const)("native compact current buyer source and nonbinding research: %s",async mode=>{
  expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
  const org=(await rawDb.organization.create({data:{name:"Compact source",slug:"compact-"+randomUUID()}})).id,sales=randomUUID()+"@fixture.invalid",from=randomUUID()+"@fixture.invalid";
- const rows=mode==="seven"?seven:negative,header=mode==="seven"?["DEAR SIR,","","PLEASE QUOTE U SBETS PRICE  FOR THE FOLLOWING ITEM.",""]:["Please quote the following items."],body=[...header,...rows.map(([s,q],i)=>`${i+1}.${s}-${q}NOS`)].join("\n");
+ const rows=mode==="seven"?seven:mode==="rod"?rod:negative,header=mode==="seven"?["DEAR SIR,","","PLEASE QUOTE U SBETS PRICE  FOR THE FOLLOWING ITEM.",""]:["Please quote the following items."],body=[...header,...rows.map(([s,q],i)=>`${i+1}.${s}-${q}NOS`)].join("\n");
  for(const [k,v] of Object.entries({ARGUS_AGENT_FIRST_ENABLED:"1",ARGUS_RESPONSES_ENABLED:"1",ARGUS_RESPONSES_API_KEY:"fixture-only",ARGUS_RESPONSES_MODEL:"gpt-6.2-sol",ARGUS_RESPONSES_INPUT_USD_PER_M:"2",ARGUS_RESPONSES_OUTPUT_USD_PER_M:"10",ARGUS_CASE_GOVERNOR_KEY:"fixture-only",ARGUS_CASE_GOVERNOR_INPUT_USD_PER_M:"8",ARGUS_CASE_GOVERNOR_OUTPUT_USD_PER_M:"40",ARGUS_RESPONSES_PUBLIC_SEARCH:"1",ARGUS_RESPONSES_SEARCH_FEE_USD:"0.01",WEB_SEARCH_PROVIDER:"none"}))vi.stubEnv(k,v);
  try{await runWithTenant({organizationId:org,source:"test"},async()=>{
  const box=await db.mailboxConnection.create({data:{organizationId:org,role:"SALES",provider:"GMAIL",status:"CONNECTED",address:sales}});
@@ -20,7 +21,7 @@ it.each(["seven","negative"] as const)("native compact current buyer source and 
  await db.appSetting.create({data:{organizationId:org,key:"procurement.agent.v1",value:JSON.stringify(p)}});
  await db.contact.create({data:{organizationId:org,kind:"CUSTOMER",email:from}});
  const seller=await db.supplier.create({data:{organizationId:org,name:"Local capability catalogue",status:"ACTIVE"}});
- await db.supplierProduct.create({data:{organizationId:org,supplierId:seller.id,title:"Stainless steel and mild steel bolt, nut and fastener capability"}});
+ await db.supplierProduct.create({data:{organizationId:org,supplierId:seller.id,title:mode==="rod"?"Threaded rod fastener capability":"Stainless steel and mild steel bolt, nut and fastener capability"}});
  const mail=await ingestInboundMessage({channel:"EMAIL",externalMessageId:randomUUID(),from,to:sales,subject:"Request for quotation",body,headers:{From:from},nativeSalesOrigin:{provider:"GMAIL",address:sales,connectionId:box.id}});
  const actions:string[]=[];let result:unknown;
  vi.stubGlobal("fetch",async(url:RequestInfo|URL,init?:RequestInit)=>{
@@ -43,8 +44,9 @@ it.each(["seven","negative"] as const)("native compact current buyer source and 
  expect(await db.outboundMessage.count()).toBe(0);expect(await db.approval.count()).toBe(0);expect(await db.customerQuotation.count()).toBe(0);expect(await db.supplierThread.count()).toBe(0);
  expect(stored.map(r=>[r.description,r.quantity,r.unit])).toEqual(rows.map(([d,q])=>[d,q,"pcs"]));
  expect(stored.every(r=>JSON.parse(r.matchedStockJson??"{}").coverage?.status==="UNKNOWN"&&r.sourceKey?.startsWith("responses:"+m.id+":")&&JSON.parse(r.extractedJson??"{}").unitText==="NOS")).toBe(true);
+ if(mode==="rod"){expect(stored[0].material).toBeNull();expect(stored[0].propertyClass).toBeNull();expect(stored[0].approvedOfferId).toBeNull();expect(await db.supplierOffer.count()).toBe(0);}
  expect(events).toHaveLength(1);const proof=JSON.parse(events[0].payloadJson);expect(proof).toMatchObject({kind:"UNSENT_CATALOGUE_CLARIFICATION",qualifiedRecipients:0,commercialUse:false,sendAllowed:false});
- expect(proof.groups.flatMap((g:{lines:{lineId:string}[]})=>g.lines.map(l=>stored.find(r=>r.id===l.lineId)?.description))).toEqual((mode==="seven"?seven:negative.slice(0,1)).map(([d])=>d));
+ expect(proof.groups.flatMap((g:{lines:{lineId:string}[]})=>g.lines.map(l=>stored.find(r=>r.id===l.lineId)?.description))).toEqual((mode==="negative"?negative.slice(0,1):rows).map(([d])=>d));
  });}finally{vi.unstubAllGlobals();vi.unstubAllEnvs();}
 },90000);
 

@@ -22,7 +22,7 @@ import {
   negotiationPermission,
   outreachPermission,
 } from "../src/lib/unattended/policy";
-import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
+import { assertIsolatedTestEnvironment } from "./acceptance/isolated-environment";
 
 async function makeOrg(status = "ACTIVE") {
   assertIsolatedTestEnvironment();
@@ -108,7 +108,14 @@ it("derives presets, custom state, pill status, and dependency warnings accurate
       updatedBy: null,
       updatedAt: null,
     }),
-  ).toEqual({ status: "active", label: "Automation: Active" });
+  ).toEqual({ status: "configured", label: "Automation: Configured" });
+  const full = {globalPaused:false,sourcing:"auto",mail:"auto",negotiation:"auto",updatedAt:null,updatedBy:null} as const;
+  const ready={supplierOutreach:true,supplierNegotiation:true,supplierReminder:true,commercialDrafts:true};
+  expect(deriveAutomationPillStatus(full,{...ready,supplierOutreach:false})).toEqual({status:"setup",label:"Automation: Setup required"});
+  expect(deriveAutomationPillStatus(full,{...ready,supplierNegotiation:false})).toMatchObject({status:"setup"});
+  expect(deriveAutomationPillStatus(full,{...ready,commercialDrafts:false})).toMatchObject({status:"setup"});
+  expect(deriveAutomationPillStatus(full,ready)).toEqual({status:"active",label:"Automation: Active"});
+  expect(deriveAutomationPillStatus({...full,globalPaused:true},ready)).toMatchObject({status:"paused"});
 
   // Dependency warning fires only when Negotiation is Auto while Mail is Off.
   expect(hasNegotiationMailDependencyWarning({ mail: "off", negotiation: "auto" })).toBe(true);

@@ -4,6 +4,8 @@ import { cookies } from "next/headers";
 import { createHash } from "node:crypto";
 import { redirect } from "next/navigation";
 import { getCurrentUser } from "@/lib/auth";
+import { rawDb } from "@/lib/db-base";
+import { authenticatedRoutingSelect,postAuthenticationDestination } from "@/lib/postAuthenticationDestination";
 import { changeOwnPassword, requestPasswordReset, resetPasswordWithToken } from "@/lib/account";
 import { encryptSecret } from "@/lib/crypto";
 import { beginMfaEnrollment, confirmMfaEnrollment, disableMfa } from "@/lib/mfa";
@@ -35,7 +37,8 @@ export async function changePasswordAction(formData: FormData) {
     actorLabel: user.name,
   });
   if (!result.ok) redirect(`/account?error=${encodeURIComponent(result.error)}`);
-  redirect("/account?saved=1");
+  const routingUser=await rawDb.user.findFirst({where:{id:user.id,organizationId:user.organizationId},select:authenticatedRoutingSelect});
+  redirect(postAuthenticationDestination(routingUser,"/account?saved=1"));
 }
 
 export async function startMfaAction(formData: FormData) {

@@ -22,6 +22,7 @@ export async function updateQuotationPriceAction(formData: FormData) {
     quotationId,
     itemId,
     unitPrice,
+    expectedVersion:Number(formData.get("quotationVersion")??0),expectedApprovalHash:String(formData.get("approvalContentHash")??""),
     reason: String(formData.get("reason") ?? "").trim() || null,
     userId: user.id,
     actorLabel: user.name,
@@ -110,4 +111,10 @@ export async function sendQuotationAction(_formData: FormData) {
   const owner=await authorizeOwner();
   if(!owner)redirect("/login");
   redirect("/approvals?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
+}
+
+export async function shortenNativeQuotationValidityAction(formData:FormData){
+ const user=await authorizeOwner();if(!user)redirect("/login");const quotationId=String(formData.get("quotationId")??""),raw=String(formData.get("validityDate")??"");
+ const validityDate=new Date(raw+"T00:00:00Z");if(!/^\d{4}-\d{2}-\d{2}$/.test(raw)||!Number.isFinite(validityDate.valueOf())||validityDate.toISOString().slice(0,10)!==raw)redirect("/quotations/"+quotationId+"?error="+encodeURIComponent("Enter a valid future date."));
+ const r=await(await import("@/lib/procurement/ownerNativeQuoteEdit")).editNativeQuotePrice({quotationId,validityDate,expectedVersion:Number(formData.get("quotationVersion")??0),expectedApprovalHash:String(formData.get("approvalContentHash")??""),userId:user.id,actorLabel:user.name,reason:String(formData.get("reason")??"")});revalidateOrgPath(user.organizationId,"/quotations/"+quotationId);redirect("/quotations/"+quotationId+(r.ok?"?saved=1":"?error="+encodeURIComponent(r.error??"Edit not completed.")));
 }

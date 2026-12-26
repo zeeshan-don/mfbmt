@@ -6,6 +6,7 @@ import { createSession } from "@/lib/auth";
 import { rawDb } from "@/lib/db-base";
 import { writeAudit } from "@/lib/audit";
 import { verifyMfaChallenge } from "@/lib/mfa";
+import { authenticatedRoutingSelect, postAuthenticationDestination } from "@/lib/postAuthenticationDestination";
 
 export async function verifyMfaAction(formData: FormData) {
   const token = String(formData.get("token") ?? "");
@@ -18,15 +19,17 @@ export async function verifyMfaAction(formData: FormData) {
     redirect(`/login/mfa?token=${encodeURIComponent(token)}&error=${encodeURIComponent(result.error)}`);
   }
 
+  const user = await rawDb.user.findFirst({
+    where: { id: result.userId, organizationId:result.organizationId },
+    select: { name: true, email: true, ...authenticatedRoutingSelect },
+  });
+  const destination=postAuthenticationDestination(user);
+  if(destination==="/login")redirect(destination);
   await createSession(
     { id: result.userId, organizationId: result.organizationId },
     { ip, userAgent: headerList.get("user-agent") ?? undefined },
   );
   await rawDb.user.update({ where: { id: result.userId }, data: { lastLoginAt: new Date() } });
-  const user = await rawDb.user.findUnique({
-    where: { id: result.userId },
-    select: { name: true, email: true, mustChangePassword: true },
-  });
   await writeAudit({
     organizationId: result.organizationId,
     actorId: result.userId,
@@ -36,5 +39,5 @@ export async function verifyMfaAction(formData: FormData) {
     entityId: result.userId,
     ip,
   });
-  redirect(user?.mustChangePassword ? "/account?first=1" : "/");
+  redirect(destination);
 }

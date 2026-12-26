@@ -30,7 +30,7 @@ it("only reads one exact issued historical quotation in its verified mailbox; no
    const owner=await db.user.create({data:{email:randomUUID()+"@owner.test",name:"Owner",role:"OWNER",passwordHash:"fixture"}});
    const staff=await db.user.create({data:{email:randomUUID()+"@staff.test",name:"Staff",role:"STAFF",passwordHash:"fixture"}});
    const {preserveExactHistoricalText,historicalTextForOwner}=await import("../src/lib/procurement/historicalTextCorrespondence");
-   const msg={...i,provider:"GMAIL" as const,subject:"Reply to previously issued quotation",body:role==="SALES"?"We accept quotation QT-TEST v1 in full as issued.":"Firm price: AED 1.90/PCS, tax not included.",attachmentFetchIncomplete:false};
+   const msg={...i,provider:"GMAIL" as const,subject:"Reply to previously issued quotation",body:role==="SALES"?"We accept quotation QT-TEST v1 in full as issued.":"Firm price: AED 1.90/PCS, tax not included.",attachmentFetchIncomplete:false,sourcePacketComplete:true};
    const retained=await preserveExactHistoricalText(msg);expect(retained).toMatchObject({duplicate:false,parent:{enquiryId:enq.id,quoteId}});
    expect((await preserveExactHistoricalText(msg))?.messageId).toBe(retained!.messageId);
    expect(await preserveExactHistoricalText({...msg,body:msg.body+" CHANGED"})).toBeNull();

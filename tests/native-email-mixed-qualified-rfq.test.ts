@@ -5,6 +5,7 @@ import {runWithTenant} from "../src/lib/tenant";
 import {deriveIntakePolicy} from "../src/lib/procurement/defaultIntakePolicy";
 import {setVerifiedOutreachPolicy} from "../src/lib/procurement/durableOutreachOwner";
 import {saveMailboxConnection} from "../src/lib/email/mailboxes";
+import {saveWorkspaceAutomationConfig} from "../src/lib/automation/workspaceControls";
 import {ingestInboundMessage} from "../src/lib/workflow/enquiry";
 import {runNextJob} from "../src/lib/workflow/process";
 import {enqueueJob} from "../src/lib/workflow/jobs";
@@ -29,6 +30,7 @@ it("current buyer clean shortage and deficient sibling retain exact evidence; on
   for(const [role,address,token] of [["SALES",sales,"sales-fixture"],["PROCUREMENT",proc,"proc-fixture"]] as const)await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:"fixture-"+role,sendingEnabled:role==="PROCUREMENT",grantedScopes:["https://www.googleapis.com/auth/gmail.readonly",...(role==="PROCUREMENT"?["https://www.googleapis.com/auth/gmail.send"]:[])]},secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(Date.now()+3600000)}});
   const salesBox=await db.mailboxConnection.findFirstOrThrow({where:{organizationId:org,role:"SALES"}}),procBox=await db.mailboxConnection.findFirstOrThrow({where:{organizationId:org,role:"PROCUREMENT"}}),p=deriveIntakePolicy({sales,procurement:proc,whatsapp:null,caseCalls:24,monthlyAed:100,research:false,outreach:true})!;
   await db.appSetting.create({data:{organizationId:org,key:"procurement.agent.v1",value:JSON.stringify(p)}});
+  expect((await saveWorkspaceAutomationConfig({sourcing:"auto",mail:"auto",negotiation:"off"},{id:owner.id,label:"Fixture owner",role:"OWNER"},org)).config).toMatchObject({mail:"auto",negotiation:"off"});
   const form=new FormData();for(const [k,v] of Object.entries({mode:"enable",mailboxConnectionId:procBox.id,maxRecipientsPerEnquiry:"1",maxSendsPerEnquiry:"1",maxSendsPerDay:"5",validDays:"1",confirm:"yes",negotiation:"no",preliminaryOptions:"no"}))form.set(k,v);
   expect(await setVerifiedOutreachPolicy({id:owner.id,organizationId:org,role:"OWNER"},form)).toMatchObject({ok:true,enabled:true});
   expect(await db.auditLog.count({where:{organizationId:org,actorId:owner.id,action:"procurement.verified_outreach_authorized"}})).toBe(1);
@@ -40,7 +42,9 @@ it("current buyer clean shortage and deficient sibling retain exact evidence; on
    const f=JSON.parse(q.input.filter((x:{role?:string;content?:string})=>x.role==="user"&&x.content?.startsWith('{"task"')).at(-1).content),event=f.events[0];
    const prior=q.input.findLast((v:{type?:string})=>v.type==="function_call_output"),out=prior&&typeof prior.output==="string"?JSON.parse(prior.output):null;
    const action=["read_request","record_case_disposition","save_extracted_demand","get_inventory_coverage","research_supplier_candidates","inspect_supplier_shortlist","choose_supplier_shortlist","prepare_and_queue_rfq","wait"][actions.length];
-   const args:Record<string,unknown>=action==="wait"?(f.waitDependencies[0]?{dependencyId:f.waitDependencies[0].dependencyId,wakeOn:f.waitDependencies[0].wakeOn}:{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"}):{caseEventId:event.id,caseSourceVersion:event.version};
+   const waiting=action==="wait"?f.waitDependencies?.find((d:{wakeOn:string})=>d.wakeOn==="SUPPLIER_REPLY_RECEIVED"):null;
+   if(action==="wait")expect(waiting,JSON.stringify(f.waitDependencies)).toBeTruthy();
+   const args:Record<string,unknown>=action==="wait"?{dependencyId:waiting.dependencyId,wakeOn:waiting.wakeOn}:{caseEventId:event.id,caseSourceVersion:event.version};
    if(action==="record_case_disposition")Object.assign(args,{disposition:"DEMAND",sourceQuote:intro});
    if(action==="save_extracted_demand")Object.assign(args,{sourceId:event.id,bodyRows:scope.rows.map(r=>r.sourceLine)});
    if(action==="get_inventory_coverage"||action==="research_supplier_candidates")Object.assign(args,{lineIds:f.facts.stockRows.map((r:{lineId:string})=>r.lineId)});

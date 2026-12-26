@@ -2,7 +2,7 @@ import {randomUUID} from "node:crypto";
 import {expect,it,vi} from "vitest";
 import {db,rawDb} from "../src/lib/db";
 import {runWithTenant} from "../src/lib/tenant";
-import {requestVerbalConfirmation} from "../src/lib/procurement/automation";
+import {runNextJob} from "../src/lib/workflow/process";
 import {RETIRED_PROCUREMENT_REASON} from "../src/lib/procurement/retiredWorkflow";
 const h=vi.hoisted(()=>({actor:null as null|{id:string;name:string;role:"OWNER"|"STAFF";organizationId:string;permissions:string[]},permission:vi.fn()}));
 vi.mock("@/lib/auth",()=>({requireUser:async()=>{if(!h.actor)throw Error("Unauthenticated");return h.actor;},requirePermission:async(permission:string)=>{h.permission(permission);if(!h.actor||h.actor.role!=="OWNER"&&!h.actor.permissions.includes(permission))throw Error("Not authorized");return h.actor;}}));
@@ -43,7 +43,9 @@ it("retains a permitted manual evidence note and historical explicit decisions w
   const retained=await db.buyerOffer.findFirstOrThrow({where:{source:"VERBAL",price:99}});
   expect(retained).toMatchObject({organizationId:org,enquiryId:enquiry.id,enquiryItemId:item.id,status:"AWAITING_CONFIRMATION",awaitingConfirmation:true,quantity:10,price:99,currency:"AED"});
   expect(JSON.parse(retained.evidenceJson)).toMatchObject({note:"Reviewer heard the supplier's verbal price",manualRecordedBy:{userId:reviewer.id,role:"STAFF"}});
-  expect(await requestVerbalConfirmation({buyerOfferId:retained.id})).toEqual({ok:false,sent:false,detail:RETIRED_PROCUREMENT_REASON});
+  const retiredJob=await db.backgroundJob.create({data:{organizationId:org,type:"REVIEW_PROCUREMENT",payloadJson:JSON.stringify({enquiryId:enquiry.id,offerId:retained.id}),idempotencyKey:"retired-verbal:"+retained.id,runAfter:new Date(Date.now()-1000)}});
+  expect(await runNextJob("retired-verbal",{organizationId:org,types:["REVIEW_PROCUREMENT"]})).toMatchObject({jobId:retiredJob.id,outcome:"parked"});
+  expect(await db.backgroundJob.findUniqueOrThrow({where:{id:retiredJob.id}})).toMatchObject({status:"PARKED",progress:RETIRED_PROCUREMENT_REASON});
   await expect(confirm(retained.id)).rejects.toThrow("Linked evidence is required");await confirm(historicVerbal.id);
   expect(await db.buyerOffer.findUniqueOrThrow({where:{id:historicVerbal.id}})).toMatchObject({status:"CONFIRMED",awaitingConfirmation:false,evidenceJson:historicVerbal.evidenceJson});
   await expect(recordDecisionAction(decision)).rejects.toThrow("Not authorized");
@@ -52,8 +54,8 @@ it("retains a permitted manual evidence note and historical explicit decisions w
   expect(await db.priceComparison.count()).toBe(1);expect(await db.priceComparison.findUniqueOrThrow({where:{id:cmp.id}})).toEqual(cmp);
   expect(await db.decisionPackage.count()).toBe(1);expect(await db.commercialFinding.count()).toBe(0);
   expect(await db.supplierQuote.count()).toBe(1);expect(await db.supplierQuote.findUniqueOrThrow({where:{id:historicQuote.id}})).toEqual(historicQuote);
-  expect(await db.supplierOffer.count()).toBe(1);expect(await db.approval.count()).toBe(0);expect(await db.backgroundJob.count()).toBe(0);expect(await db.customerQuotation.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);
+  expect(await db.supplierOffer.count()).toBe(1);expect(await db.approval.count()).toBe(0);expect(await db.backgroundJob.count()).toBe(1);expect(await db.backgroundJob.count({where:{status:{not:"PARKED"}}})).toBe(0);expect(await db.customerQuotation.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);
   expect(h.permission.mock.calls.every(([permission])=>permission==="enquiries.review")).toBe(true);
-  console.log("HISTORICAL_REVIEW_NOTE_RECEIPT "+JSON.stringify({manualNote:true,permissionDenied:true,foreignDenied:true,linkedConfirmation:true,ownerHistoricalDecision:true,newLegacyApprovals:0,outbound:0,jobs:0}));
+  console.log("HISTORICAL_REVIEW_NOTE_RECEIPT "+JSON.stringify({manualNote:true,permissionDenied:true,foreignDenied:true,linkedConfirmation:true,ownerHistoricalDecision:true,newLegacyApprovals:0,outbound:0,parkedJobs:1}));
  });expect(fetch).not.toHaveBeenCalled();}finally{h.actor=null;fetch.mockRestore();await rawDb.$disconnect();}
 },60000);

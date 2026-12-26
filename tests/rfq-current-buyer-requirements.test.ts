@@ -3,7 +3,7 @@ import type { Prisma } from "@prisma/client";
 import { currentCustomerRfqRequirements, readCurrentRfqRequirements } from "../src/lib/unattended/rfqCustomerTerms";
 import { authoredRfqRequirements, queuedRfqRequirementsMatch } from "../src/lib/unattended/rfqRequirements";
 import { formatSupplierRfq } from "../src/lib/unattended/supplierRfq";
-import { buildRfqEmail } from "../src/lib/unattended/rounds";
+import { buildRfqEmail } from "../src/lib/unattended/historicalRfqRender";
 
 const terms = "We would appreciate it if you could provide a quotation on ex-works terms at your earliest convenience. Additionally, please provide datasheets, packaging details, gross weight.";
 const expected = ["exw", "datasheet", "packaging", "grossWeight"] as const;

@@ -31,7 +31,11 @@ it("the 34 former execution form branches stop before any legacy service depende
   for(const name of names){
    const fn=source.statements.find((node):node is ts.FunctionDeclaration=>ts.isFunctionDeclaration(node)&&node.name?.text===name);
    if(!fn)throw Error("Missing action "+name);
-   const js=ts.transpileModule(fn.getText(source),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+   // The supplier-reply actions share a local denial helper. Compile its real
+   // source with the exported wrapper, never stub that authorization boundary.
+   const helper=file==="supplierReplies"?source.statements.find((node):node is ts.FunctionDeclaration=>ts.isFunctionDeclaration(node)&&node.name?.text==="historicalReplyOnly"):undefined;
+   if(file==="supplierReplies"&&!helper)throw Error("Missing historical reply authorization helper");
+   const js=ts.transpileModule((helper?helper.getText(source)+"\n":"")+fn.getText(source),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
    const body=(allowed:boolean)=>{
     const exports:Record<string,(data:FormData)=>Promise<unknown>>={};
     const auth=async()=>allowed?owner:null;
@@ -43,7 +47,7 @@ it("the 34 former execution form branches stop before any legacy service depende
     return exports[name];
    };
    await expect(body(true)(form),name).rejects.toThrow(encodeURIComponent(RETIRED_PROCUREMENT_REASON));
-   if(name==="runSourcingAction")await expect(body(false)(form)).rejects.toThrow("REDIRECT:/login");
+   if(name==="runSourcingAction"||file==="supplierReplies")await expect(body(false)(form),name).rejects.toThrow("REDIRECT:/login");
    executed++;
   }
  }

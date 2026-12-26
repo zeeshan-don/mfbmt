@@ -166,7 +166,7 @@ const covers = (group: { ranges: Rule[] }, start: number, end: number) =>
   group.ranges.some((rule) => rule.start <= start + tolerance * 2 && rule.end >= end - tolerance * 2);
 
 /** Extract visible ruled grids. Uncertain regions stay linked to their original page. */
-export function readPdfTables(page: PDFPage, pdf: typeof import("mupdf"), layoutJson: string, pageNumber: number) {
+export function readPdfTables(page: PDFPage, pdf: typeof import("mupdf"), layoutJson: string, pageNumber: number, allowSingleDataRow = false) {
   const layout = JSON.parse(layoutJson) as { blocks: Array<{ lines?: Line[] }> };
   const lines = layout.blocks.flatMap((block) => block.lines ?? []).filter((line) => line.text.trim());
   const captions = lines.filter((line) => captionPattern.test(line.text.trim()) && !/\.{3,}\s*\d+\s*$/.test(line.text));
@@ -180,7 +180,9 @@ export function readPdfTables(page: PDFPage, pdf: typeof import("mupdf"), layout
     if (previous == null) baselines.set(key, line.x);
     else if (Math.abs(previous - line.x) > 35) aligned.add(key);
   }
-  if (!captions.length && aligned.size < 3) return { tables: [], needsReview: false };
+  // Strict, bounded supplier quote readers may present a ruled header and one data row.
+  // Permit only the drawing inspection, never relax the complete grid proof below.
+  if (!captions.length && aligned.size < (allowSingleDataRow ? 2 : 3)) return { tables: [], needsReview: false };
 
   const rules = collectRules(page, pdf);
   const horizontal = groupRules(rules.horizontal);

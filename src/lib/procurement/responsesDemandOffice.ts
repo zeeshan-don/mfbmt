@@ -11,7 +11,7 @@ import {authorizeCaseOriginalSelection} from "./caseOriginalEvidence";
 import {parseJson} from "../json";
 import {parseEmailAddress} from "../intake/identity";
 import {readOfficeOptionTable} from "../unattended/sourceOptionsOfficeTable";
-import {buyerOfficeCover as cover,buyerDemandHeaderRole as fields,standaloneBuyerOfficeCover,soleBuyerWorkbookCover,isolatedBuyerPdfHeadingPermitted} from "./buyerOfficeRequestScope";
+import {buyerOfficeCover as cover,buyerDemandHeaderRole as fields,standaloneBuyerOfficeCover,soleBuyerWorkbookCover,isolatedBuyerPdfHeadingPermitted,standaloneBuyerOriginalFilenameAllowed} from "./buyerOfficeRequestScope";
 type Locator={row:number;sheet:string|null;page:number|null;addresses:string[];tableId:string};
 type CellRow={cells:[string,string,string,string];locator:Locator;digest:string;sourceQuantityText?:string;quantityUnstated?:boolean;technical?:import("./workbookTechnicalFields").WorkbookTechnicalFields;packetItem?:import("../intake/procurementPacket").PacketItem};
 export type OfficeDemand={mixed:boolean;packetScoped?:boolean;deterministicPacket?:boolean;packetContext?:import("../ai/extract").ExtractionOutput["extraction"];referenceDigest?:string;id:string;version:string;sha256:string;format:"CSV"|"TSV"|"XLSX"|"PDF"|"MSG";rows:CellRow[]};
@@ -53,7 +53,7 @@ export async function approvedOfficeDemand(org:string,enquiryId:string,src:Sourc
  const standaloneSchedule=verifiedOriginal&&!src.hasQuotedHistory&&(standaloneBuyerOfficeCover.test(src.body.trim())||soleBuyerWorkbookCover(src));
  if(!msg&&!mixed&&!cover.test(src.body.trim())&&!standaloneSchedule&&!(verifiedOriginal&&src.hasQuotedHistory&&freshCover.test(src.body.trim()))&&!(verifiedOriginal&&!src.body.trim()&&attachmentRequestSubject(src.subject)))return null;
  const a=src.attachments[0];if(!a.bytes||a.bytes>131072)return null;
- const f=await (tx??db).attachment.findFirst({where:{organizationId:org,enquiryId,messageId:src.sourceId,id:a.id,sha256:a.sha256,sizeBytes:a.bytes},select:{storagePath:true,filename:true}});if(!f||keyBelongsToOrganization(f.storagePath,org).ownership!=="owned"||standaloneSchedule&&/\b(?:reference|old|previous|sample|quotation|quote|offer|invoice|price|purchase[ _-]+order)\b/i.test(f.filename))return null;
+ const f=await (tx??db).attachment.findFirst({where:{organizationId:org,enquiryId,messageId:src.sourceId,id:a.id,sha256:a.sha256,sizeBytes:a.bytes},select:{storagePath:true,filename:true}});if(!f||keyBelongsToOrganization(f.storagePath,org).ownership!=="owned"||standaloneSchedule&&!standaloneBuyerOriginalFilenameAllowed(f.filename))return null;
  try{if(src.hasQuotedHistory&&!await verifiedForwardOffice(org,enquiryId,src,a,f.filename))return null;const b=await readAttachment(f.storagePath);if(b.length!==a.bytes||createHash("sha256").update(b).digest("hex")!==a.sha256)return null;const check=assertAllowedUpload(b,f.filename);if(!check.ok)return null;const format=check.detection?.format;if(check.detection?.extensionMismatch||!(format==="CSV"||format==="TSV"||format==="XLSX"||format==="PDF"||msg&&format==="MSG"))return null;
   if(msg){if(format!=="MSG"||!await authorizeCaseOriginalSelection(org,enquiryId,{...src,allowImageProcessing:src.allowImageProcessing===true},a))return null;const rows=await boundedMsgDemand(b);return rows?{id:a.id,version:src.sourceVersion,sha256:a.sha256,format,rows,mixed:false}:null;}
   if(verifiedOriginal&&format==="XLSX"){const structured=await boundedBuyerWorkbook(b);if(structured)return {id:a.id,version:src.sourceVersion,sha256:a.sha256,format,rows:structured,mixed};}

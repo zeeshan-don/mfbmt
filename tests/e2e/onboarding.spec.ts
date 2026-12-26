@@ -61,11 +61,13 @@ test("a new client owner can accept an invitation and reach their setup checklis
     });
     await db.workerHeartbeat.create({ data: { workerId: slug } });
     await page.getByRole("link", { name: "Setup checklist" }).click();
-    await expect(page.getByText("Required steps are complete")).toBeVisible();
-    await page.getByRole("button", { name: "Mark setup complete" }).click();
-    await expect(page.getByText("Setup marked complete", { exact: true })).toBeVisible();
-    const completed = await db.organization.findUniqueOrThrow({ where: { slug } });
-    expect(completed.onboardingCompletedAt).toBeInstanceOf(Date);
+    // A generic provider status alone is not native owner authorization.
+    await expect(page.getByText("One permission for the automatic procurement assistant, not a workflow or developer switch.", { exact:true })).toBeVisible();
+    await expect(page.getByText("Automatic supplier email permission", { exact:true })).toBeVisible();
+    await expect(page.getByText("Prepare customer quotations and purchase drafts", { exact:true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Mark setup complete" })).toBeDisabled();
+    const incomplete = await db.organization.findUniqueOrThrow({ where: { slug } });
+    expect(incomplete.onboardingCompletedAt).toBeNull();
   } finally {
     await db.$disconnect();
   }

@@ -1,5 +1,9 @@
-import {randomUUID} from "node:crypto";
+import {randomUUID,createHash} from "node:crypto";
 import ExcelJS from "exceljs";
+import sharp from "sharp";
+import {readAttachment} from "../src/lib/storage";
+import {readSupplierReplySourceInspection} from "../src/lib/procurement/supplierReplySourceInspection";
+import {saveWorkspaceAutomationConfig} from "../src/lib/automation/workspaceControls";
 import {expect,it,vi} from "vitest";
 import {db,rawDb} from "../src/lib/db";
 import {runWithTenant} from "../src/lib/tenant";
@@ -12,7 +16,7 @@ import {nativeSupplierClarificationCandidate} from "../src/lib/procurement/nativ
 import {getRecordedTransportMessages,resetRecordedTransportMessages} from "../src/lib/unattended/transport";
 import {dispatchPendingForEnquiry} from "../src/lib/unattended/planning";
 
-it.each([false,true])("asks one fixed nonbinding clarification for an exact incomplete reply (known validation checkpoint=%s)",async governor=>{
+async function runClarification(governor:boolean,unsupportedImage=false){
  expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
  const org=(await rawDb.organization.create({data:{name:"Clarification fixture",slug:"native-ask-"+randomUUID(),defaultCurrency:"AED",minMarginPct:0,taxEnabled:false}})).id;
  const sales="sales@buyer-fixture.test",buyer="buyer@customer-fixture.test",proc="proc@buyer-fixture.test",seller="quotes@supplier-fixture.test",description="M8 flat washer DIN 125 A zinc-plated steel",subject="Please quote attached workbook";
@@ -46,22 +50,34 @@ it.each([false,true])("asks one fixed nonbinding clarification for an exact inco
  });
  resetRecordedTransportMessages();
  try{await runWithTenant({organizationId:org,source:"test"},async()=>{
-  await db.user.create({data:{name:"Fixture owner",email:randomUUID()+"@fixture.test",role:"OWNER",isActive:true,passwordHash:"fixture"}});
+  const owner=await db.user.create({data:{name:"Fixture owner",email:randomUUID()+"@fixture.test",role:"OWNER",isActive:true,passwordHash:"fixture"}});
   await db.contact.create({data:{email:buyer,kind:"CUSTOMER",name:"Fixture buyer"}});
   let salesId="",procId="";for(const [role,address] of [["SALES",sales],["PROCUREMENT",proc]] as const){const box=await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:"fixture-"+role,sendingEnabled:true,grantedScopes:["https://www.googleapis.com/auth/gmail.readonly","https://www.googleapis.com/auth/gmail.send"]},secrets:{ACCESS_TOKEN:"fixture-only",REFRESH_TOKEN:"fixture-only",EXPIRES_AT:String(Date.now()+3600000)}});if(role==="SALES")salesId=box.id;else procId=box.id;}
   const supplier=await db.supplier.create({data:{name:"Fixture verified supplier",email:seller,domain:"supplier-fixture.test",status:"ACTIVE",identityStatus:"VERIFIED",lastVerifiedAt:new Date(Date.now()-1000)}});
   const loc=await db.inventoryLocation.create({data:{name:"Fixture warehouse",code:"QA"}}),product=await db.product.create({data:{name:description,sku:"QA-1",category:"fasteners",unit:"pcs"}});
   await db.inventoryStock.create({data:{productId:product.id,locationId:loc.id,quantityOnHand:0,quantityReserved:0,lastUpdatedAt:new Date(Date.now()-1000)}});
   await db.supplierProduct.create({data:{supplierId:supplier.id,productId:product.id,title:description,sku:"SELLER-1",lastSeenAt:new Date(Date.now()-1000),sourceUrl:"https://supplier-fixture.test/catalogue/1"}});
-  await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify({...deriveIntakePolicy({sales,procurement:proc,whatsapp:null,caseCalls:48,monthlyAed:30,research:false,outreach:true})!,agentFirst:{enabled:true,maxCalls:48,maxUsd:5,governor},negotiationWindow:{startHour:0,endHour:24,minIntervalMinutes:1,maximumAgeHours:48}})}});
+  await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify({...deriveIntakePolicy({sales,procurement:proc,whatsapp:null,caseCalls:48,monthlyAed:30,research:false,outreach:true})!,agentFirst:{enabled:true,maxCalls:48,maxUsd:5,governor},...(unsupportedImage?{allowProcurementDocuments:true}:{}),negotiationWindow:{startHour:0,endHour:24,minIntervalMinutes:1,maximumAgeHours:48}})}});
   await db.sourcingPolicy.create({data:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:true,followUpEnabled:true,negotiationEnabled:true,maxNegotiationRounds:2,sourcingMode:"LEGACY_ENQUIRY",maxItemsPerEnquiry:50,escalationJson:JSON.stringify({allowFreshSearch:false})}});
+  expect((await saveWorkspaceAutomationConfig({sourcing:"auto",mail:"auto",negotiation:"auto"},{id:owner.id,label:"Fixture owner",role:"OWNER"},org)).config).toMatchObject({mail:"auto",negotiation:"auto"});
   const incoming=await ingestInboundMessage({channel:"EMAIL",externalMessageId:randomUUID(),from:buyer,to:sales,subject,body:"",nativeSalesOrigin:{provider:"GMAIL",address:sales,connectionId:salesId},attachments:[{filename:"current-request.xlsx",buffer:bytes}]});
   const admitted=await processInboundMessage(incoming.messageId);expect(admitted.outcome).toBe("neutral_case_created");const id=admitted.enquiryId!;
   expect((await runNextJob("clarification-rfq",{organizationId:org,types:["EXTRACT_ENQUIRY"]})).outcome).toBe("completed");
   const rfq=await db.sourcingMessage.findFirstOrThrow({where:{enquiryId:id,kind:"RFQ_INITIAL"}}),thread=await db.supplierThread.findUniqueOrThrow({where:{id:rfq.threadId!}});expect(rfq.status).toBe("SENT");expect(getRecordedTransportMessages()).toHaveLength(1);
-  const at=new Date(),mid="<incomplete-"+randomUUID()+"@supplier-fixture.test>",body="Thank you. Please find attached; the quote file has not transferred completely. Please clarify if details are missing.";
-  const input={provider:"GMAIL" as const,externalMessageId:mid,providerNativeReplyId:"native-"+randomUUID(),nativeConnectionId:procId,from:seller,mailboxRole:"PROCUREMENT" as const,mailboxAddress:proc,subject:"Re: "+rfq.subject,internetMessageId:mid,body,receivedAt:at,providerReceivedAt:at,providerThreadId:rfq.providerThreadId!,inReplyTo:rfq.providerMessageId!,attachmentFetchIncomplete:true};
+  // An actual image-only synthetic price grid, not a missing attachment or an
+  // invented OCR result. Its authenticated current RFQ receipt is retained.
+  const png=unsupportedImage?await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="140"><rect width="640" height="140" fill="white"/><g font-size="17"><text x="12" y="30">Current quotation | Quantity | Unit price</text><text x="12" y="65">M8 flat washer DIN 125 A | 12 PCS | AED 12.50</text></g></svg>')).png().toBuffer():null;
+  const at=new Date(),mid="<incomplete-"+randomUUID()+"@supplier-fixture.test>",body=unsupportedImage?"Please find our current quotation attached.":"Thank you. Please find attached; the quote file has not transferred completely. Please clarify if details are missing.";
+  const input={provider:"GMAIL" as const,externalMessageId:mid,providerNativeReplyId:"native-"+randomUUID(),nativeConnectionId:procId,from:seller,mailboxRole:"PROCUREMENT" as const,mailboxAddress:proc,subject:"Re: "+rfq.subject,internetMessageId:mid,body,receivedAt:at,providerReceivedAt:at,providerThreadId:rfq.providerThreadId!,inReplyTo:rfq.providerMessageId!,attachmentFetchIncomplete:!unsupportedImage,...(png?{sourcePacketComplete:true,attachments:[{filename:"quotation.png",buffer:png}]}:{})};
   const captured=await captureResponsesReply(thread,input,"PROVIDER_THREAD");expect(captured.status).toBe("MATCHED");const evt=await db.sourcingMessage.findFirstOrThrow({where:{enquiryId:id,threadId:thread.id,kind:"PROCUREMENT_AGENT_REPLY"}});eventId=evt.id;const d=JSON.parse(evt.decisionJson);expect(d.complete).toBe(false);
+  if(png){
+   expect(d).not.toHaveProperty("ordinary");expect(d).not.toHaveProperty("doc");expect(d).not.toHaveProperty("proofDigest");
+   const original=await db.attachment.findFirstOrThrow({where:{organizationId:org,supplierReplyId:d.replyId}}),sha=createHash("sha256").update(png).digest("hex");
+   expect(original).toMatchObject({filename:"quotation.png",sha256:sha,sizeBytes:png.length});expect(await readAttachment(original.storagePath)).toEqual(png);
+   const view=await readSupplierReplySourceInspection(org,owner.id,d.replyId);expect(view).toMatchObject({complete:false,pricingEligible:false,files:[{attachmentId:original.id,sha256:sha,status:"UNSUPPORTED"}]});expect(view?.observations.filter(o=>o.source==="DOCUMENT")).toEqual([]);
+   expect(await captureResponsesReply(thread,input,"PROVIDER_THREAD")).toMatchObject({status:"MATCHED",duplicate:true});
+   expect(await db.attachment.count({where:{organizationId:org,supplierReplyId:d.replyId}})).toBe(1);expect(await db.sourcingMessage.count({where:{organizationId:org,enquiryId:id,kind:"PROCUREMENT_AGENT_REPLY"}})).toBe(1);
+  }
   const preview=()=>db.$transaction(tx=>nativeSupplierClarificationCandidate(tx,org,id,eventId));expect(await preview()).toMatchObject({eventId,sourceVersion:d.sourceVersion,reason:"SOURCE_PACKET_INCOMPLETE",supplierLineNos:[1]});
   await db.sourcingMessage.update({where:{id:evt.id},data:{body:"changed original"}});expect(await preview()).toBeNull();await db.sourcingMessage.update({where:{id:evt.id},data:{body:evt.body}});
   await db.sourcingPolicy.update({where:{organizationId:org},data:{pausedAt:new Date()}});expect(await preview()).toBeNull();await db.sourcingPolicy.update({where:{organizationId:org},data:{pausedAt:null}});
@@ -78,6 +94,8 @@ it.each([false,true])("asks one fixed nonbinding clarification for an exact inco
   const clarification=await db.sourcingMessage.findFirstOrThrow({where:{organizationId:org,enquiryId:id,kind:"NEGOTIATION"}});expect(clarification).toMatchObject({status:"SENT",recipient:seller,senderAddress:proc,round:1,threadId:thread.id});expect(JSON.parse(clarification.decisionJson)).toMatchObject({agentEventId:eventId,nativeClarification:{eventId,sourceVersion:d.sourceVersion,initialId:rfq.id},targetPriceStated:false,providerSimulated:true});
   expect(clarification.body).toContain("unit price and currency");expect(clarification.body).toContain("not an order or acceptance");expect(clarification.body).not.toContain(buyer);expect(getRecordedTransportMessages()).toHaveLength(2);
   expect(await preview()).toBeNull();await dispatchPendingForEnquiry(id,{exactNegotiationMessageIds:[clarification.id]});expect(getRecordedTransportMessages()).toHaveLength(2);
-  expect(await db.sourcingOfferVersion.count({where:{enquiryId:id}})).toBe(0);expect(await db.customerQuotation.count({where:{enquiryId:id}})).toBe(0);expect(await db.approval.count({where:{enquiryId:id}})).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);
+  expect(await db.sourcingOfferVersion.count({where:{enquiryId:id}})).toBe(0);expect(await db.customerQuotation.count({where:{enquiryId:id}})).toBe(0);expect(await db.approval.count({where:{enquiryId:id}})).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);expect(await db.salesOrder.count()).toBe(0);expect(await db.supplierOffer.count()).toBe(0);
  });}finally{vi.restoreAllMocks();vi.unstubAllGlobals();vi.unstubAllEnvs();await rawDb.$disconnect();}
-},240000);
+}
+it.each([false,true])("asks one fixed nonbinding clarification for an exact incomplete reply (known validation checkpoint=%s)",async governor=>runClarification(governor),240000);
+it("retains the exact matched unsupported supplier PNG and asks one bounded nonbinding same-thread clarification without commercial authority",async()=>runClarification(false,true),240000);

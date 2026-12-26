@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import { db } from "../src/lib/db";
 import { processDocumentPackage } from "../src/lib/intake/documentPackage";
-import { extractEnquiryById } from "../src/lib/workflow/enquiry";
+import { processJob } from "../src/lib/workflow/process";
 import { saveAttachmentForOrganization } from "../src/lib/storage";
 import { DOCUMENT_PARSER_VERSION } from "../src/lib/intake/documentPackage";
 import { env } from "../src/lib/env";
@@ -188,7 +188,7 @@ describe("image rehydration fallback", () => {
     expect(result.summary.status).toBe("FAILED");
   });
 
-  it("extracts product lines from recovered text when image rehydration fails", async () => {
+  it("retains recovered text but never creates new historical products when image rehydration fails", async () => {
     const enquiry = await db.enquiry.create({
       data: {
         publicRef: `RECOVER-${randomUUID().slice(0, 8)}`,
@@ -237,32 +237,14 @@ describe("image rehydration fallback", () => {
     // Delete the file to simulate storage failure.
     await deleteStoredFile(storagePath);
 
-    // Extract enquiry with rehydrateImages: true (the default for extractEnquiryById).
-    const extraction = await extractEnquiryById(enquiry.id);
-
-    // Product lines must be extracted from the recovered text.
-    expect(extraction.items).toBeGreaterThan(0);
-
-    const items = await db.enquiryItem.findMany({ where: { enquiryId: enquiry.id } });
-    // The text contains both products in one line, so at least one item should be extracted.
-    expect(items.length).toBeGreaterThan(0);
-    expect(items.some((item) => /gate valve/i.test(item.description) || /elbow/i.test(item.description))).toBe(true);
-
-    // The enquiry must be marked for human review because the image could not
-    // be reloaded and vision verification did not succeed.
-    const updatedEnquiry = await db.enquiry.findUnique({ where: { id: enquiry.id } });
-    expect(updatedEnquiry?.requiresReview).toBe(true);
-    expect(updatedEnquiry?.reviewReason ?? "").toMatch(/could not be reloaded/i);
-    expect(updatedEnquiry?.reviewReason ?? "").toMatch(/could not verify.*against the original/i);
-
-    // The extracted items must carry the recoveredFromSaved provenance.
-    const itemWithProvenance = items.find((item) =>
-      /gate valve/i.test(item.description)
-    );
-    if (itemWithProvenance?.extractedJson) {
-      const extractedJson = JSON.parse(itemWithProvenance.extractedJson);
-      expect(extractedJson.extractionQuality?.recoveredFromSaved).toBe(true);
-    }
+    const reread=await processDocumentPackage({key:"enquiry:"+enquiry.id,enquiryId:enquiry.id,rehydrateImages:true,attachments:[{id:attachment.id,filename:attachment.filename,mimeType:attachment.mimeType,storagePath,sha256:attachment.sha256,sizeBytes:attachment.sizeBytes}]});
+    expect(reread.summary.partialCount).toBe(1);
+    expect(reread.documents[0].analysis.text).toMatch(/gate valve/i);
+    expect(reread.documents[0].analysis.text).toMatch(/elbow/i);
+    const job=await db.backgroundJob.create({data:{type:"EXTRACT_ENQUIRY",payloadJson:JSON.stringify({enquiryId:enquiry.id}),idempotencyKey:"historical-reread:"+enquiry.id}});
+    expect(await processJob(job.id,"retired-image-reread")).toMatchObject({parked:true});
+    expect(await db.enquiryItem.count({where:{enquiryId:enquiry.id}})).toBe(0);
+    expect(await db.supplierThread.count({where:{enquiryId:enquiry.id}})).toBe(0);
   });
 
   it("blocks automatic sourcing when text was recovered from saved analysis", async () => {
@@ -310,17 +292,14 @@ describe("image rehydration fallback", () => {
     // Delete the file to simulate storage failure.
     await deleteStoredFile(stored.storagePath);
 
-    // Extract enquiry.
-    await extractEnquiryById(enquiry.id);
-
-    // The enquiry must be flagged for review and sourcing blocked.
-    const enquiryAfter = await db.enquiry.findUnique({ where: { id: enquiry.id } });
-    expect(enquiryAfter?.requiresReview).toBe(true);
-    expect(enquiryAfter?.status).toBe("NEEDS_REVIEW");
-
-    // Product lines should exist but sourcing should not have been triggered.
-    const items = await db.enquiryItem.findMany({ where: { enquiryId: enquiry.id } });
-    expect(items.length).toBeGreaterThan(0);
+    const reread=await processDocumentPackage({key:"enquiry:"+enquiry.id,enquiryId:enquiry.id,rehydrateImages:true,attachments:[{id:attachment.id,filename:attachment.filename,mimeType:attachment.mimeType,storagePath:attachment.storagePath,sha256:attachment.sha256,sizeBytes:attachment.sizeBytes}]});
+    expect(reread.summary.partialCount).toBe(1);
+    expect(reread.documents[0].analysis.text).toContain("gate valve");
+    const job=await db.backgroundJob.create({data:{type:"EXTRACT_ENQUIRY",payloadJson:JSON.stringify({enquiryId:enquiry.id}),idempotencyKey:"historical-nosource:"+enquiry.id}});
+    expect(await processJob(job.id,"retired-image-reread")).toMatchObject({parked:true});
+    expect(await db.enquiryItem.count({where:{enquiryId:enquiry.id}})).toBe(0);
+    expect(await db.backgroundJob.count({where:{type:"SOURCING_ENQUIRY",payloadJson:{contains:enquiry.id}}})).toBe(0);
+    expect(await db.outboundMessage.count()).toBe(0);
   });
 
   it("does not overwrite usable extracted content with empty values on rehydration failure", async () => {

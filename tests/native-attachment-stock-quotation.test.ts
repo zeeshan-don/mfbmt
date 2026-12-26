@@ -14,7 +14,8 @@ import {approveAndSendApproval} from "../src/lib/workflow/approvals";
 import {getRecordedTransportMessages,resetRecordedTransportMessages} from "../src/lib/unattended/transport";
 import {saveAttachmentForOrganization} from "../src/lib/storage";
 
-it("normal native attached-only complete stock schedule binds exact quotation, rejects changed bytes/blank quantity/stale observation, and sends once only after owner approval",async()=>{
+import {exerciseNativeOwnerRevision} from "./fixtures/nativeOwnerQuoteRevision";
+it.each([false,true])("normal native attached-only stock schedule binds exact quotation and sends only after owner approval; owner-revision=%s",async(revision)=>{
  expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
  const org=(await rawDb.organization.create({data:{name:"Attached stocked recording fixture",slug:"attached-stock-"+randomUUID(),defaultCurrency:"AED",taxEnabled:false,taxRatePct:0,minMarginPct:0}})).id;
  const wording="M8 flat washer DIN 125 A zinc-plated steel",sales="sales@attached-fixture.invalid",buyer="buyer@attached-fixture.invalid",subject="Please quote attached workbook";
@@ -65,9 +66,11 @@ it("normal native attached-only complete stock schedule binds exact quotation, r
   await db.enquiryItem.update({where:{id:row.id},data:{inventoryCheckedAt:new Date(Date.now()-20*60000)}});expect(await verify()).not.toBeNull();
   await db.enquiryItem.update({where:{id:row.id},data:{inventoryCheckedAt:row.inventoryCheckedAt}});expect(await verify()).toBeNull();
   expect(getRecordedTransportMessages()).toHaveLength(0);
-  const result=await approveAndSendApproval({approvalId:a.id,userId:owner.id,actorLabel:"Fixture owner"});expect(result,JSON.stringify(result)).toMatchObject({ok:true,messageStatus:"SENT"});
+  const edited=revision?await exerciseNativeOwnerRevision(org,q.id,owner,a.id):null;
+  const approvalId=edited?.a.id??a.id;expect(await verify()).toBeNull();
+  const result=await approveAndSendApproval({approvalId,userId:owner.id,actorLabel:"Fixture owner"});expect(result,JSON.stringify(result)).toMatchObject({ok:true,messageStatus:"SENT"});
   expect(getRecordedTransportMessages()).toHaveLength(1);expect(getRecordedTransportMessages()[0]).toMatchObject({to:buyer,from:sales,mailboxRole:"SALES"});
-  await approveAndSendApproval({approvalId:a.id,userId:owner.id,actorLabel:"Fixture owner"});expect(getRecordedTransportMessages()).toHaveLength(1);
+  await approveAndSendApproval({approvalId,userId:owner.id,actorLabel:"Fixture owner"});expect(getRecordedTransportMessages()).toHaveLength(1);if(edited)expect(getRecordedTransportMessages()[0].text).toContain(edited.final.total.toFixed(2));
   expect(await db.purchaseOrder.count({where:{organizationId:org}})).toBe(0);
   console.log("ATTACHMENT_STOCK_PROOF_RECEIPT "+JSON.stringify({originalRows:1,stockTotal:24,quotedTotal:28.8,changedBytesHeld:true,blankQuantityHeld:true,staleStockHeld:true,ownerAuthorizedRecordedSends:1,purchaseOrders:0}));
  });}finally{vi.unstubAllGlobals();vi.unstubAllEnvs();await rawDb.$disconnect();}

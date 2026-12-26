@@ -1,3 +1,4 @@
+import {saveWorkspaceAutomationConfig} from "../src/lib/automation/workspaceControls";
 import {randomUUID} from "node:crypto";
 import ExcelJS from "exceljs";
 import {expect,it,vi} from "vitest";
@@ -77,6 +78,7 @@ it.each([[1,false,false,false],[47,false,false,false],[1,true,false,false],[1,tr
   if(!sourceFirst)await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify(policy)}});
   await db.pricingRule.create({data:{type:"PERCENT_MARKUP",value:20,scope:"GLOBAL",isActive:true}});
   await db.sourcingPolicy.create({data:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:true,sourcingMode:"LEGACY_ENQUIRY",maxItemsPerEnquiry:50,escalationJson:JSON.stringify({allowFreshSearch:false})}});
+  expect((await saveWorkspaceAutomationConfig({sourcing:"auto",mail:"auto",negotiation:"off"},{id:owner.id,label:"Fixture owner",role:"OWNER"},org)).config.mail).toBe("auto");
   if(sourceFirst){
    const actor={id:owner.id,organizationId:org,role:"OWNER"},reading=await nativeReadingPreview(actor);expect(reading?.status).toBe("AUTHORIZE");expect(await provisionNativeReading(actor,reading!.stamp,true)).toBe("READY");
    const preview=await nativeCommercialPreview(actor);expect(preview?.status).toBe("AUTHORIZE");const form=new FormData();for(const [k,v] of Object.entries({commercialScope:preview!.stamp,authorizeCommercial:"yes",receivingLocation:"Controlled warehouse",supplierPayments:"Net 30 days",customerPayment:"Net 30 days",customerDelivery:"Delivered to agreed address",customerLocation:"Controlled warehouse",customerExtraDays:"1",customerValidityDays:"7",stockEnabled:"no",negotiationTiming:"no"}))form.set(k,v);

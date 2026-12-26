@@ -22,17 +22,41 @@ export async function GET(
   if (!approval) return NextResponse.json({ error: "Approval not found." }, { status: 404 });
 
   const url = new URL(request.url);
+  if(approval.type==="CUSTOMER_QUOTATION"&&approval.documentVersion){
+    const preview=await db.$transaction(async tx=>{
+      const current=await tx.approval.findFirst({where:{organizationId:user.organizationId,id:approval.id,invalidatedAt:null,status:{in:["PENDING","APPROVED"]}}});
+      const q=await tx.customerQuotation.findFirst({where:{organizationId:user.organizationId,id:approval.entityId,enquiryId:approval.enquiryId??""},include:{items:{orderBy:{id:"asc"}}}});
+      if(!current?.contentHash||!current.boundRecipient||!current.boundSender||current.boundMailboxRole!=="SALES"||!q||current.documentVersion!==("v"+q.version)||q.customerEmail?.trim().toLowerCase()!==current.boundRecipient.trim().toLowerCase())return null;
+      const pdf=await buildQuotationPdfBuffer(q.id,tx);if(!pdf.ok)return null;
+      const {quotationContentHash}=await import("@/lib/commercial/approvalBinding"),{bufferHash}=await import("@/lib/pdf/documents");
+      if(quotationContentHash({quotation:q,recipient:current.boundRecipient,sender:current.boundSender,mailboxRole:current.boundMailboxRole,attachmentHash:bufferHash(pdf.buffer)})!==current.contentHash)return null;
+      const {correlationReference,correlationTokenFor}=await import("@/lib/orders/tokens"),reference=correlationReference("QTN",q.correlationToken??correlationTokenFor("QTN",q.id));
+      const body=["Dear "+q.customerName+",","Please find our quotation "+q.quoteNumber+" attached.","Total: "+q.currency+" "+Number(q.total).toFixed(2),"Reference: "+reference,q.notes?"\n"+q.notes:"","Thank you,"].filter(Boolean).join("\n");
+      return {text:"To: "+current.boundRecipient+"\nFrom: "+current.boundSender+"\n\n"+body,buffer:pdf.buffer};
+    },{isolationLevel:"RepeatableRead",timeout:30000});
+    if(!preview)return NextResponse.json({error:"This quotation changed or was superseded. Open the current approval."},{status:409});
+    if(url.searchParams.get("format")==="email")return new NextResponse(preview.text,{status:200,headers:{"content-type":"text/plain; charset=utf-8","cache-control":"private, no-store"}});
+    return new NextResponse(new Uint8Array(preview.buffer),{status:200,headers:{"content-type":"application/pdf","content-disposition":"inline; filename=\"approval-preview.pdf\"","cache-control":"private, no-store"}});
+  }
+  if(approval.type==="SUPPLIER_PO"&&approval.documentVersion){
+    const preview=await db.$transaction(async tx=>{
+      const current=await tx.approval.findFirst({where:{organizationId:user.organizationId,id:approval.id,invalidatedAt:null}});
+      const po=await tx.purchaseOrder.findFirst({where:{organizationId:user.organizationId,id:approval.entityId},include:{lines:{orderBy:{lineNo:"asc"}},supplier:true,salesOrder:true}});
+      if(!current?.contentHash||!current.boundRecipient||!current.boundSender||current.boundMailboxRole!=="PROCUREMENT"||!po||current.documentVersion!==`v${po.version}`||po.supplier.email?.trim().toLowerCase()!==current.boundRecipient.trim().toLowerCase())return null;
+      const shipment=await(await import("@/lib/procurement/partnerPurchase")).currentPurchaseShipment(tx,po.organizationId,po);
+      const pdf=await buildPurchaseOrderPdfBuffer(po.id,tx);if(!shipment.ok||!pdf.ok)return null;
+      const {purchaseOrderContentHash}=await import("@/lib/commercial/approvalBinding"),{bufferHash}=await import("@/lib/pdf/documents");
+      if(purchaseOrderContentHash({po,recipient:current.boundRecipient,sender:current.boundSender,mailboxRole:current.boundMailboxRole,attachmentHash:bufferHash(pdf.buffer),shipmentAuthorityDigest:shipment.authorityDigest})!==current.contentHash)return null;
+      const org=await tx.organization.findUnique({where:{id:po.organizationId},select:{name:true}}),{purchaseOrderBody}=await import("@/lib/orders/purchaseOrders"),{correlationReference,correlationTokenFor}=await import("@/lib/orders/tokens");
+      const text=purchaseOrderBody({organizationName:org?.name??"Procurement",poNumber:po.poNumber,supplierName:po.supplier.name,salesOrderNumber:po.salesOrder.orderNumber,currency:po.currency,deliveryLocation:po.deliveryLocation,expectedDeliveryDate:po.expectedDeliveryDate,paymentTerms:po.paymentTerms,lines:po.lines.map(l=>({description:l.description,specs:l.specs,quantity:Number(l.quantity),unit:l.unit,unitPrice:Number(l.unitPrice),lineTotal:Number(l.lineTotal)})),subtotal:Number(po.subtotal),...(shipment.charge?{shipmentCharge:Number(shipment.charge.amount)}:{}),taxAmount:Number(po.taxAmount),total:Number(po.total),supplierNotes:po.supplierNotes,reference:correlationReference("PO",po.correlationToken??correlationTokenFor("PO",po.id))});
+      return {text:`To: ${current.boundRecipient}\nFrom: ${current.boundSender}\n\n${text}`,buffer:pdf.buffer};
+    },{isolationLevel:"RepeatableRead",timeout:30000});
+    if(!preview)return NextResponse.json({error:"This purchase draft changed or was superseded. Open the current approval."},{status:409});
+    if(url.searchParams.get("format")==="email")return new NextResponse(preview.text,{status:200,headers:{"content-type":"text/plain; charset=utf-8","cache-control":"private, no-store"}});
+    return new NextResponse(new Uint8Array(preview.buffer),{status:200,headers:{"content-type":"application/pdf","content-disposition":"inline; filename=\"approval-preview.pdf\"","cache-control":"private, no-store"}});
+  }
   if (url.searchParams.get("format") === "email") {
     const payload = parseJson<Record<string, unknown>>(approval.payloadJson, {});
-    if(approval.type==="SUPPLIER_PO"&&payload.supplierShipmentCharge){
-      const po=await db.purchaseOrder.findUnique({where:{id:approval.entityId},include:{lines:{orderBy:{lineNo:"asc"}},supplier:true,salesOrder:true}});
-      if(!po)return NextResponse.json({error:"Purchase order not found."},{status:404});
-      const shipment=await(await import("@/lib/procurement/partnerPurchase")).currentPurchaseShipment(db,po.organizationId,po);
-      if(!shipment.ok||!shipment.charge||shipment.authorityDigest!==payload.shipmentAuthorityDigest||po.supplier.email?.trim().toLowerCase()!==approval.boundRecipient?.trim().toLowerCase())return NextResponse.json({error:"The purchase shipment approval no longer matches the current document."},{status:409});
-      const org=await db.organization.findUnique({where:{id:po.organizationId},select:{name:true}}),{purchaseOrderBody}=await import("@/lib/orders/purchaseOrders"),{correlationReference,correlationTokenFor}=await import("@/lib/orders/tokens");
-      const text=purchaseOrderBody({organizationName:org?.name??"Procurement",poNumber:po.poNumber,supplierName:po.supplier.name,salesOrderNumber:po.salesOrder.orderNumber,currency:po.currency,deliveryLocation:po.deliveryLocation,expectedDeliveryDate:po.expectedDeliveryDate,paymentTerms:po.paymentTerms,lines:po.lines.map(l=>({description:l.description,specs:l.specs,quantity:Number(l.quantity),unit:l.unit,unitPrice:Number(l.unitPrice),lineTotal:Number(l.lineTotal)})),subtotal:Number(po.subtotal),shipmentCharge:Number(shipment.charge.amount),taxAmount:Number(po.taxAmount),total:Number(po.total),supplierNotes:po.supplierNotes,reference:correlationReference("PO",po.correlationToken??correlationTokenFor("PO",po.id))});
-      return new NextResponse(`To: ${approval.boundRecipient}\nFrom: ${approval.boundSender}\n\n${text}`,{status:200,headers:{"content-type":"text/plain; charset=utf-8","cache-control":"private, no-store"}});
-    }
     const lines = [
       `To: ${String(payload.recipient ?? "")}`,
       `From: ${String(payload.sender ?? "")}`,

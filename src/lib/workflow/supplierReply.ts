@@ -1,27 +1,8 @@
-import { db } from "../db";
-import { writeAudit } from "../audit";
 import { hasProductEvidence } from "../ai/segmentation";
-import { verifySupplierReply, type SupplierGovernorVerdict } from "../ai/supplierReplyGovernor";
-import { parseJson, stringifyJson } from "../json";
-import { matchProduct } from "../inventory/matching";
-import { parseFastenerSpec, parseFastenerSpecJson } from "../fasteners/spec";
-import { industrialSpecFromFields, parseIndustrialSpecJson } from "../catalog/industrialSpec";
-import {
-  readAttachment,
-} from "../storage";
-import { extractDocument, type DocumentText } from "../intake/documents";
-import { parseInboundBody } from "../email/inboundBody";
-import { recomputeOffersForItem } from "../costing/evaluate";
-import { ensureSourcingApproval } from "./approvals";
-import { OFFER_PROVENANCE_LABELS, classifyOfferProvenance, offerSourceFor } from "../procurement/provenance";
-import { enqueueJob } from "./jobs";
-import { JOB_TYPES } from "../constants";
-import {
-  extractSupplierQuotation,
-  type SupplierIntentDetection,
-  type SupplierQuotationExtraction,
-  type SupplierQuotedItem,
-} from "../ai/supplierExtraction";
+
+import { type DocumentText } from "../intake/documents";
+
+import { type SupplierQuotationExtraction, type SupplierQuotedItem } from "../ai/supplierExtraction";
 
 /**
  * Automatic supplier RFQ reply ingestion.
@@ -33,9 +14,8 @@ import {
  * unrelated email: those become NEEDS_REVIEW with possible matches for the
  * owner. Nothing is ever silently discarded.
  *
- * Offers created here are UNVERIFIED drafts. The supplier's price is evidence,
- * not an approved procurement decision, and unknown shipping/tax/other charges
- * stay null instead of becoming zero.
+ * Native offers require an independently verified case-bound receipt. Historical
+ * sources are retained without creating or changing offers.
  */
 
 const TOKEN_PATTERN = /\bRFQ-([A-Z0-9]{8,24})\b/i;
@@ -886,264 +866,23 @@ export type SupplierReplyResult = {
   enqueueFailed?: boolean;
 };
 
-type SupplierReplyEnquiryItem = {
-  id: string;
-  description: string;
-  category: string | null;
-  brand: string | null;
-  size: string | null;
-  material: string | null;
-  grade: string | null;
-  pressureRating: string | null;
-  schedule: string | null;
-  standard: string | null;
-  fastenerSpecJson: string | null;
-  industrialSpecJson: string | null;
-  enquiryId: string;
-};
-
-function matchSupplierReplyOffer(item: SupplierReplyEnquiryItem, terms: SupplierQuoteTerms) {
-  const description = terms.description ?? item.description;
-  const requestedIndustrial = parseIndustrialSpecJson(item.industrialSpecJson);
-  const offeredIndustrial = requestedIndustrial
-    ? industrialSpecFromFields(
-        requestedIndustrial.category,
-        {
-          description,
-          size: terms.size,
-          material: terms.material,
-          grade: terms.grade,
-          pressureRating: terms.pressureRating,
-          standard: terms.standard,
-          brand: terms.brand,
-        },
-        { source: "SUPPLIER_CONFIRMED" },
-      )
-    : null;
-
-  const offeredFastener = parseFastenerSpec({
-    description,
-    size: terms.size,
-    material: terms.material,
-    grade: terms.grade,
-    standard: terms.standard,
-  });
-
-  const match = matchProduct(
-    {
-      description: item.description,
-      category: item.category,
-      brand: item.brand,
-      size: item.size,
-      material: item.material,
-      grade: item.grade,
-      pressureRating: item.pressureRating,
-      schedule: item.schedule,
-      standard: item.standard,
-      fastenerSpec: parseFastenerSpecJson(item.fastenerSpecJson),
-      industrialSpec: requestedIndustrial,
-    },
-    {
-      description,
-      size: terms.size,
-      material: terms.material,
-      grade: terms.grade,
-      pressureRating: terms.pressureRating,
-      standard: terms.standard,
-      brand: terms.brand,
-      fastenerSpec: offeredFastener,
-      industrialSpec: offeredIndustrial,
-    },
-    { strictStandard: Boolean(item.standard) },
-  );
-  return { match, offeredFastener };
-}
-
-async function materializeOffer(input: {
-  replyId: string;
-  quote: {
-    id: string;
-    kind?: string | null;
-    supplierId: string;
-    enquiryItemId: string | null;
-    sourceOfferId?: string | null;
-    sourceQuoteId?: string | null;
-    items: Array<{ id: string }>;
-    supplier: { name: string };
-    enquiryItem: SupplierReplyEnquiryItem | null;
-  };
-  terms: SupplierQuoteTerms;
-  bodySummary: string;
-  attachmentNames: string[];
-  attachmentEvidence: SupplierAttachmentEvidence[];
-  attachmentProvenance: Record<string, string>;
-  fieldsFromAttachments: string[];
-  receivedAt: Date;
-  /** AI pass result, retained as review evidence. Never an approval. */
-  ai?: SupplierQuotationExtraction | null;
-  aiMerge?: SupplierAiMerge | null;
-  aiStatus?: string | null;
-  senderIntent?: SupplierIntentDetection | null;
-  governor?: SupplierGovernorVerdict;
-}): Promise<string | null> {
-  const { quote, terms } = input;
-  if (!quote.enquiryItem) return null;
-
-  const quoteItemId = quote.items[0]?.id ?? null;
-  if (quoteItemId) {
-    const existing = await db.supplierOffer.findFirst({ where: { quoteItemId } });
-    if (existing) {
-      const origin = parseJson<{ supplierReplyId?: string }>(existing.evidenceJson, {}).supplierReplyId;
-      // A new reply cannot borrow an earlier reply's offer or trigger follow-up
-      // against older commercial terms.
-      return input.governor?.status === "VERIFIED" && origin !== input.replyId ? null : existing.id;
-    }
-  }
-
-  // Provenance is decided before the offer is stored. A supplier's first
-  // written quote keeps its evidence as a candidate benchmark. A revision from
-  // the same supplier, a counteroffer reply or a repeat reply on the same line
-  // is linked to the earlier offer and is never labelled INDEPENDENT again.
-  // Only a prior *written* supplier quote makes this reply a revision. A
-  // catalogue listing or sourcing result from the same supplier is not a
-  // written quote, so it must not relabel the first live reply as a revision.
-  const earlierOffer = await db.supplierOffer.findFirst({
-    where: {
-      enquiryItemId: quote.enquiryItem.id,
-      supplierId: quote.supplierId,
-      sourceType: { notIn: ["INTERNAL_DB", "INTERNAL_SUPPLIER_RECORD", "INTERNAL", "PUBLIC_WEB", "MARKETPLACE", "SEARCH_RESULT", "PAGE", "SEARCH_SNIPPET"] },
-    },
-    orderBy: { createdAt: "asc" },
-    select: { id: true },
-  });
-  const provenance = classifyOfferProvenance({
-    offerSource: "INDEPENDENT",
-    supplierId: quote.supplierId,
-    supplierName: quote.supplier.name,
-    parentOfferId: quote.sourceOfferId ?? null,
-    hasEarlierSupplierOffer: Boolean(quote.sourceOfferId || quote.sourceQuoteId || earlierOffer),
-    quoteKind: quote.kind ?? null,
-  });
-  const offerSource = offerSourceFor(provenance);
-  const parentOfferId =
-    quote.sourceOfferId ?? (provenance === "SAME_SUPPLIER_REVISION" ? earlierOffer?.id ?? null : null);
-
-  const { match, offeredFastener } = matchSupplierReplyOffer(quote.enquiryItem, terms);
-
-  const validityDate =
-    terms.validityDays != null
-      ? new Date(input.receivedAt.getTime() + terms.validityDays * 24 * 60 * 60 * 1000)
-      : null;
-
-  const offer = await db.supplierOffer.create({
-    data: {
-      enquiryItemId: quote.enquiryItem.id,
-      supplierId: quote.supplierId,
-      supplierName: quote.supplier.name,
-      productTitle: (terms.description ?? quote.enquiryItem.description).slice(0, 300),
-      matchStatus: match.status,
-      unitPrice: terms.unitPrice != null && terms.unitPrice > 0 ? terms.unitPrice : null,
-      currency: terms.currency,
-      quantityAvailable: terms.quantityAvailable,
-      moq: terms.moq,
-      shippingCost: terms.shippingCost,
-      otherCharges: terms.otherCharges,
-      taxes: terms.taxes,
-      leadTimeDays: terms.leadTimeDays,
-      deliveryLocation: null,
-      validityDate,
-      paymentTerms: terms.paymentTerms,
-      status: "QUOTE_RECEIVED",
-      sourceType: "SUPPLIER_QUOTE",
-      offerSource,
-      quotedAt: input.receivedAt,
-      quoteRef: terms.quoteRef ?? input.ai?.supplier_reference ?? `email:${input.replyId}`,
-      // Every email/AI draft stays unverified until the owner approves the offer
-      // on the sourcing screen. This function has no approval path.
-      verificationStatus: "UNVERIFIED",
-      offeredSpecJson: stringifyJson(offeredFastener),
-      quoteItemId,
-      parentOfferId,
-      evidenceJson: stringifyJson({
-        source: "supplier_email_reply",
-        provenance,
-        provenanceLabel: OFFER_PROVENANCE_LABELS[provenance],
-        revisedFromOfferId: parentOfferId,
-        supplierReplyId: input.replyId,
-        originalWording: input.bodySummary.slice(0, 2000),
-        attachmentNames: input.attachmentNames,
-        attachmentEvidence: input.attachmentEvidence,
-        attachmentProvenance: input.attachmentProvenance,
-        fieldsFromAttachments: input.fieldsFromAttachments,
-        statedTerms: terms,
-        extractionConfidence: terms.confidence,
-        missingCommercial: terms.missingCommercial,
-        priceBasis: terms.priceBasis,
-        deliveryTerms: terms.deliveryTerms,
-        certifications: terms.certifications,
-        countryOfOrigin: terms.countryOfOrigin,
-        match: { status: match.status, reasons: match.reasons, mismatches: match.mismatches, missing: match.missing },
-        governor: input.governor ?? null,
-        aiExtraction: {
-          status: input.aiStatus ?? (input.ai ? "OK" : "NOT_RUN"),
-          intent: input.senderIntent?.intent ?? input.ai?.supplier_intent ?? null,
-          intentSource: input.senderIntent?.source ?? null,
-          intentConfidence: input.senderIntent?.confidence ?? null,
-          intentReason: input.senderIntent?.reason ?? null,
-          supplierName: input.ai?.supplier_name ?? null,
-          supplierReference: input.ai?.supplier_reference ?? null,
-          confidence: input.ai?.extraction_confidence ?? null,
-          clarificationsRequired: input.aiMerge?.clarifications ?? input.ai?.clarifications_required ?? [],
-          quotedItems: input.ai?.quoted_items ?? [],
-          generalTerms: input.ai?.general_terms ?? null,
-          primaryItem: input.aiMerge?.primaryItem ?? null,
-          provenance: input.aiMerge?.provenance ?? {},
-          fieldsFromAi: input.aiMerge?.fieldsFromAi ?? [],
-          conflicts: input.aiMerge?.conflicts ?? [],
-        },
-      }),
-    },
-  });
-
-  await db.supplierQuote.update({
-    where: { id: quote.id },
-    data: { status: "RESPONDED", respondedAt: input.receivedAt },
-  });
-  try {
-    await enqueueJob({
-      type: JOB_TYPES.REVIEW_PROCUREMENT,
-      payload: { enquiryId: quote.enquiryItem.enquiryId },
-      idempotencyKey: `procurement-review:${quote.enquiryItem.enquiryId}:${offer.id}`,
-    });
-  } catch (error) {
-    console.error("procurement review enqueue failed", error);
-  }
-  await recomputeOffersForItem(quote.enquiryItem.id);
-  await db.enquiryItem.update({
-    where: { id: quote.enquiryItem.id },
-    data: { sourcingStatus: "RESULTS_READY" },
-  });
-  await ensureSourcingApproval(quote.enquiryItem.id);
-  await writeAudit({
-    action: "supplier_reply.offer_drafted",
-    entityType: "SupplierEmailReply",
-    entityId: input.replyId,
-    actorLabel: "system",
-    meta: {
-      offerId: offer.id,
-      supplierQuoteId: quote.id,
-      matchStatus: match.status,
-      unitPrice: terms.unitPrice != null && terms.unitPrice > 0 ? terms.unitPrice : null,
-      currency: terms.currency,
-    },
-  });
-  return offer.id;
-}
-
 /** Records an inbound email as a supplier reply when its sender is a supplier. */
 export async function ingestSupplierReply(input: SupplierReplyInput): Promise<SupplierReplyResult> {
   const from = input.from.trim().toLowerCase();
   if (!from) return { handled: false, reason: "No sender address." };
+  // An unbound object naming a known supplier is not a provider delivery.
+  // In particular it must never reserve an arbitrary Sales Message-ID in the
+  // wrong-inbox retention path. The originating mailbox adapter still owns
+  // normal source retention for partial, unauthenticated or unlinked intake.
+  if(input.mailboxRole==="SALES"&&["GMAIL","MICROSOFT365"].includes(input.provider)){
+    const at=input.providerReceivedAt?.valueOf();
+    const next={handled:false,reason:"No exact authenticated Sales supplier receipt; continue originating mailbox source intake."};
+    if(!input.nativeConnectionId?.trim()||!input.providerNativeReplyId?.trim()||!input.providerThreadId?.trim()||!input.internetMessageId?.trim()||input.internetMessageId!==input.externalMessageId||!input.mailboxAddress?.trim()||input.providerAuthFailed||input.sourcePacketComplete!==true||input.attachmentFetchIncomplete!==false||at===undefined||!Number.isFinite(at)||at!==input.receivedAt?.valueOf()||at>Date.now())return next;
+    const organizationId=await (await import("../tenant")).requireTenantId();
+    const {db}=await import("../db");
+    const box=await db.mailboxConnection.findFirst({where:{organizationId,id:input.nativeConnectionId,provider:input.provider,role:"SALES",status:"CONNECTED",address:{equals:input.mailboxAddress,mode:"insensitive"}}});
+    if(!box||!(await(await import("../onboarding/readiness")).readMailboxSetupState(box)).connected)return next;
+  }
   // A provider resource that was already retained as an unrelated price list
   // cannot later be replayed as a case reply with different commercial meaning.
   const existingNativeOriginal=await(await import("../procurement/unlinkedSupplierReceipt")).retainProvenUnlinkedSupplier(input,true);
@@ -1159,17 +898,7 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   const prior=await(await import("../procurement/historicalTextCorrespondence")).routeExactHistoricalQuotationText(input);
   if(prior?.complete)return {handled:true,status:"NEEDS_REVIEW",duplicate:prior.duplicate,reason:"Original historical quotation correspondence is available on its enquiry. No offer, order or send was created."};
   if(prior)return {handled:true,status:"NEEDS_REVIEW",enqueueFailed:true,reason:"Exact historical correspondence changed or could not be retained completely. Delivery is not acknowledged."};
-  const inbound = await parseInboundBody({ plain: input.body, html: input.bodyHtml });
-  const body = inbound.text;
-
-  const { ingestRecordedOptionReply } = await import("../unattended/sourceOptionsDispatch");
-  const optionsReply = await ingestRecordedOptionReply(input, body);
-  if (optionsReply) return optionsReply;
-
-  // Grouped unattended sourcing: replies correlated to a supplier thread are
-  // handled by the thread-aware extractor and immutable offer versions. Other
-  // replies (including purchase-order acknowledgements) fall through to the
-  // existing legacy flow unchanged.
+  // Native RFQ receipt correlation is the only active supplier reply route.
   const { hasUnattendedPolicy } = await import("../unattended/policy");
   // A database outage is not evidence that this message belongs to an older
   // engine. Let the mailbox sync retry instead of entering commercial fallback.
@@ -1217,108 +946,14 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   return {handled:false,reason:"No authenticated Procurement event; retain the original using the originating mailbox adapter."};
 }
 
-/** Owner action: attach an ambiguous/unmatched reply to the correct RFQ. */
-export async function assignSupplierReplyToQuote(input: {
-  replyId: string;
-  supplierQuoteId: string;
-  userId: string;
-  actorLabel: string;
-}): Promise<{ ok: true; offerId: string | null } | { ok: false; error: string }> {
-  const reply = await db.supplierEmailReply.findUnique({ where: { id: input.replyId } });
-  if (!reply) return { ok: false, error: "Supplier reply not found." };
-
-  const quote = await db.supplierQuote.findUnique({
-    where: { id: input.supplierQuoteId },
-    include: {
-      supplier: { select: { name: true } },
-      items: { select: { id: true } },
-      enquiryItem: {
-        select: {
-          id: true,
-          description: true,
-          rawText: true,
-          category: true,
-          brand: true,
-          size: true,
-          material: true,
-          grade: true,
-          pressureRating: true,
-          schedule: true,
-          standard: true,
-          fastenerSpecJson: true,
-          industrialSpecJson: true,
-          enquiryId: true,
-        },
-      },
-    },
-  });
-  if (!quote) return { ok: false, error: "Supplier RFQ not found." };
-  // An unknown sender has no supplierId until the owner links one. Once linked,
-  // the RFQ must belong to that supplier.
-  if (reply.supplierId && quote.supplierId !== reply.supplierId) {
-    return { ok: false, error: "That RFQ was sent to a different supplier." };
-  }
-
-  const stored = parseJson<
-    (SupplierQuoteTerms & { ai?: SupplierQuotationExtraction | null; aiStatus?: string | null }) | null
-  >(reply.extractedJson, null);
-  const terms = stored ?? extractSupplierQuoteTerms(reply.bodySummary ?? "", reply.subject);
-
-  const offerId = await materializeOffer({
-    replyId: reply.id,
-    quote,
-    terms,
-    bodySummary: reply.bodySummary ?? "",
-    attachmentNames: parseJson<Array<{ filename: string }>>(reply.attachmentsJson, []).map(
-      (attachment) => attachment.filename,
-    ),
-    attachmentEvidence: [],
-    attachmentProvenance: {},
-    fieldsFromAttachments: [],
-    receivedAt: reply.receivedAt,
-    ai: stored?.ai ?? null,
-    aiStatus: stored?.aiStatus ?? "STORED",
-  });
-
-  await db.supplierEmailReply.update({
-    where: { id: reply.id },
-    data: {
-      supplierQuoteId: quote.id,
-      matchingStatus: "MATCHED",
-      reviewStatus: "REVIEWED",
-      correlationJson: stringifyJson({ method: "owner_assignment", assignedBy: input.actorLabel }),
-    },
-  });
-  await writeAudit({
-    actorId: input.userId,
-    actorLabel: input.actorLabel,
-    action: "supplier_reply.assigned",
-    entityType: "SupplierEmailReply",
-    entityId: reply.id,
-    meta: { supplierQuoteId: quote.id, offerId },
-  });
-  return { ok: true, offerId };
-}
-
 export async function setSupplierReplyReviewStatus(input: {
   replyId: string;
   reviewStatus: "REVIEWED" | "DISMISSED";
   userId: string;
   actorLabel: string;
 }): Promise<{ ok: true } | { ok: false; error: string }> {
-  const updated = await db.supplierEmailReply.updateMany({
-    where: { id: input.replyId },
-    data: { reviewStatus: input.reviewStatus },
-  });
-  if (updated.count === 0) return { ok: false, error: "Supplier reply not found." };
-  await writeAudit({
-    actorId: input.userId,
-    actorLabel: input.actorLabel,
-    action: `supplier_reply.${input.reviewStatus.toLowerCase()}`,
-    entityType: "SupplierEmailReply",
-    entityId: input.replyId,
-  });
-  return { ok: true };
+  void input;
+  return {ok:false,error:"Historical supplier correspondence is read-only."};
 }
 
 // ── Owner review, correction and reprocessing ──────────────────────────────
@@ -1336,397 +971,14 @@ export type SupplierReplyStored = SupplierQuoteTerms & {
   ownerCorrections?: Record<string, { value: string | number | null; at: string; by: string }>;
 };
 
-function parseStoredTerms(json: string | null, body: string | null, subject: string | null): SupplierReplyStored {
-  return (
-    parseJson<SupplierReplyStored | null>(json, null) ?? {
-      ...extractSupplierQuoteTerms(body ?? "", subject),
-      quotedItems: [],
-      offerIds: [],
-    }
-  );
-}
-
-/**
- * Re-runs the AI pass for a retained reply using the attachments already stored
- * on disk. It only fills gaps and refreshes evidence; existing offer values are
- * never overwritten and the offer remains UNVERIFIED. Throws on a transient
- * provider failure so the durable job can apply its bounded retry/backoff.
- */
-export async function enrichSupplierReplyAi(replyId: string): Promise<{
-  status: "OK" | "NOT_CONFIGURED" | "BUDGET_BLOCKED";
-  error?: string;
-}> {
-  const reply = await db.supplierEmailReply.findUnique({
-    where: { id: replyId },
-    include: {
-      attachments: true,
-      supplierQuote: { include: { enquiryItem: { select: { id: true, description: true } } } },
-    },
-  });
-  if (!reply) throw new Error("Supplier reply not found.");
-
-  const documents: Array<{ filename: string; text: string; pageCount: number | null; status: string; images?: string[] }> = [];
-  for (const attachment of reply.attachments) {
-    let text = attachment.textExtract ?? "";
-    let pageCount = attachment.pageCount;
-    let status = attachment.extractionStatus;
-    let images: string[] | undefined;
-    if (attachment.storagePath) {
-      try {
-        // Re-read on an explicit owner retry to regenerate transient vision
-        // payloads. Image data URLs are intentionally not stored in the DB.
-        const buffer = await readAttachment(attachment.storagePath);
-        const doc = await extractDocument(buffer, attachment.filename);
-        text = doc.text.trim() ? doc.text : text;
-        pageCount = doc.pageCount ?? pageCount;
-        status = doc.status;
-        images = doc.images;
-        await db.attachment.update({
-          where: { id: attachment.id },
-          data: {
-            ...(doc.text.trim() ? { textExtract: doc.text.slice(0, 80_000) } : {}),
-            pageCount,
-            extractionStatus: status,
-            extractionNote: doc.note,
-          },
-        });
-      } catch {
-        // Keep the original attachment record; a failed re-read is reviewable.
-      }
-    }
-    if (text.trim() || (images?.length ?? 0) > 0) {
-      documents.push({ filename: attachment.filename, text, pageCount, status, images });
-    }
-  }
-
-  const stored = parseStoredTerms(reply.extractedJson, reply.bodySummary, reply.subject);
-  const description = reply.supplierQuote?.enquiryItem?.description ?? null;
-  const correlation = parseJson<Record<string, unknown>>(reply.correlationJson, {});
-  const outcome = await extractSupplierQuotation({
-    subject: reply.subject,
-    body: reply.bodySummary ?? "",
-    fromName: reply.fromName,
-    fromAddress: reply.fromAddress,
-    documents,
-    rfqItems: description ? [{ ref: "RFQ-ITEM-1", description }] : [],
-  });
-
-  if (outcome.status !== "OK") {
-    await db.supplierEmailReply.update({
-      where: { id: reply.id },
-      data: {
-        correlationJson: stringifyJson({
-          ...correlation,
-          aiExtraction: {
-            ...(typeof correlation.aiExtraction === "object" && correlation.aiExtraction !== null
-              ? (correlation.aiExtraction as Record<string, unknown>)
-              : {}),
-            status: outcome.status,
-            error: outcome.error,
-            lastAttemptAt: new Date().toISOString(),
-          },
-        }),
-      },
-    });
-    if (outcome.status === "FAILED") throw new Error(outcome.error);
-    return { status: outcome.status, error: outcome.error };
-  }
-
-  const aiMerge = mergeAiSupplierExtraction(stored, outcome.data, {
-    rfqRef: description ? "RFQ-ITEM-1" : null,
-    rfqDescription: description,
-  });
-  const quotedItems = outcome.data.quoted_items;
-  const offerIds = Array.isArray(stored.offerIds) ? stored.offerIds : [];
-  const primaryQuotedItemIndex = aiMerge.primaryItem ? quotedItems.indexOf(aiMerge.primaryItem) : null;
-  const enrichmentGovernor = description && offerIds.length > 0
-    ? await verifySupplierReply({
-        body: reply.bodySummary ?? "",
-        bodyTables: parseJson(reply.bodyTablesJson, []),
-        documents,
-        terms: aiMerge.terms,
-        requestedItem: description,
-      })
-    : { status: "OFF" } as const;
-
-  await db.supplierEmailReply.update({
-    where: { id: reply.id },
-    data: {
-      extractedJson: stringifyJson({
-        ...aiMerge.terms,
-        governor: parseJson<{ governor?: SupplierGovernorVerdict }>(reply.extractedJson, {}).governor,
-        enrichmentGovernor,
-        ai: outcome.data,
-        aiStatus: "OK",
-        aiError: null,
-        aiIntent: outcome.data.supplier_intent,
-        aiConfidence: outcome.data.extraction_confidence ?? null,
-        quotedItems,
-        primaryQuotedItemIndex,
-        generalTerms: outcome.data.general_terms,
-        clarificationsRequired: aiMerge.clarifications,
-        conflicts: aiMerge.conflicts,
-        aiFields: aiMerge.fieldsFromAi,
-        provenance: { ...(stored.provenance ?? {}), ...aiMerge.provenance },
-        offerIds,
-        review: stored.review ?? null,
-        ownerCorrections: stored.ownerCorrections ?? {},
-      }),
-      extractionStatus: "EXTRACTED",
-      correlationJson: stringifyJson({
-        ...correlation,
-        aiExtraction: {
-          status: "OK",
-          error: null,
-          intent: outcome.data.supplier_intent,
-          supplierName: outcome.data.supplier_name,
-          supplierReference: outcome.data.supplier_reference,
-          currency: outcome.data.currency,
-          confidence: outcome.data.extraction_confidence ?? null,
-          generalTerms: outcome.data.general_terms,
-          clarificationsRequired: aiMerge.clarifications,
-          quotedItems,
-          primaryQuotedItemIndex,
-          conflicts: aiMerge.conflicts,
-          fieldsFromAi: aiMerge.fieldsFromAi,
-          provenance: aiMerge.provenance,
-          usage: outcome.usage ?? null,
-          lastAttemptAt: new Date().toISOString(),
-        },
-      }),
-      processedAt: new Date(),
-    },
-  });
-
-  for (const offerId of enrichmentGovernor.status === "HOLD" ? [] : offerIds) {
-    const offer = await db.supplierOffer.findUnique({ where: { id: offerId } });
-    if (!offer) continue;
-    const evidence = parseJson<Record<string, unknown>>(offer.evidenceJson, {});
-    await db.supplierOffer.update({
-      where: { id: offerId },
-      data: {
-        unitPrice: offer.unitPrice != null && offer.unitPrice > 0 ? offer.unitPrice : aiMerge.terms.unitPrice != null && aiMerge.terms.unitPrice > 0 ? aiMerge.terms.unitPrice : null,
-        currency: offer.currency ?? aiMerge.terms.currency,
-        quantityAvailable: offer.quantityAvailable ?? aiMerge.terms.quantityAvailable,
-        moq: offer.moq ?? aiMerge.terms.moq,
-        leadTimeDays: offer.leadTimeDays ?? aiMerge.terms.leadTimeDays,
-        shippingCost: offer.shippingCost ?? aiMerge.terms.shippingCost,
-        otherCharges: offer.otherCharges ?? aiMerge.terms.otherCharges,
-        taxes: offer.taxes ?? aiMerge.terms.taxes,
-        paymentTerms: offer.paymentTerms ?? aiMerge.terms.paymentTerms,
-        evidenceJson: stringifyJson({
-          ...evidence,
-          aiExtraction: {
-            ...(typeof evidence.aiExtraction === "object" && evidence.aiExtraction !== null
-              ? (evidence.aiExtraction as Record<string, unknown>)
-              : {}),
-            status: "OK",
-            intent: outcome.data.supplier_intent,
-            confidence: outcome.data.extraction_confidence ?? null,
-            quotedItems,
-            primaryItem: aiMerge.primaryItem,
-            provenance: aiMerge.provenance,
-            fieldsFromAi: aiMerge.fieldsFromAi,
-            conflicts: aiMerge.conflicts,
-            clarificationsRequired: aiMerge.clarifications,
-          },
-        }),
-      },
-    });
-    await recomputeOffersForItem(offer.enquiryItemId).catch(() => undefined);
-  }
-
-  await writeAudit({
-    action: "supplier_reply.ai_reprocessed",
-    entityType: "SupplierEmailReply",
-    entityId: reply.id,
-    actorLabel: "system",
-    meta: {
-      intent: outcome.data.supplier_intent,
-      quotedItems: quotedItems.length,
-      fieldsFilled: aiMerge.fieldsFromAi,
-      conflicts: aiMerge.conflicts.length,
-    },
-  });
-  return { status: "OK" };
-}
-
-export type SupplierReplyFieldCorrection = {
-  unitPrice?: number | null;
-  currency?: string | null;
-  moq?: number | null;
-  leadTimeDays?: number | null;
-  shippingCost?: number | null;
-  taxes?: number | null;
-  paymentTerms?: string | null;
-  validityDays?: number | null;
-  description?: string | null;
-};
-
-/**
- * Owner correction of individual extracted fields. This updates the draft offer
- * too, but deliberately leaves its verification status untouched: correcting a
- * value is not approving the offer.
- */
-export async function updateSupplierReplyExtractionFields(input: {
-  replyId: string;
-  fields: SupplierReplyFieldCorrection;
-  userId: string;
-  actorLabel: string;
-}): Promise<{ ok: true } | { ok: false; error: string }> {
-  const reply = await db.supplierEmailReply.findUnique({
-    where: { id: input.replyId },
-    include: { supplierQuote: { select: { enquiryItem: true, items: { select: { id: true } } } } },
-  });
-  if (!reply) return { ok: false, error: "Supplier reply not found." };
-
-  const stored = parseStoredTerms(reply.extractedJson, reply.bodySummary, reply.subject);
-  const updates: Record<string, string | number | null> = {};
-  const corrections = { ...(stored.ownerCorrections ?? {}) };
-  const at = new Date().toISOString();
-
-  const numericFields = ["unitPrice", "moq", "leadTimeDays", "shippingCost", "taxes", "validityDays"] as const;
-  for (const field of numericFields) {
-    const value = input.fields[field];
-    if (value === undefined) continue;
-    if (value === null) {
-      updates[field] = null;
-      corrections[field] = { value: null, at, by: input.actorLabel };
-      continue;
-    }
-    if (!Number.isFinite(value) || value < 0) {
-      return { ok: false, error: `${field} must be a positive number or left blank.` };
-    }
-    updates[field] = value;
-    corrections[field] = { value, at, by: input.actorLabel };
-  }
-
-  if (input.fields.currency !== undefined) {
-    const currency = (input.fields.currency ?? "").trim().toUpperCase();
-    if (currency && !/^[A-Z]{3}$/.test(currency)) {
-      return { ok: false, error: "Currency must be a three-letter code such as AED or USD." };
-    }
-    updates.currency = currency || null;
-    corrections.currency = { value: updates.currency, at, by: input.actorLabel };
-  }
-  if (input.fields.paymentTerms !== undefined) {
-    const value = (input.fields.paymentTerms ?? "").trim().slice(0, 160);
-    updates.paymentTerms = value || null;
-    corrections.paymentTerms = { value: updates.paymentTerms, at, by: input.actorLabel };
-  }
-  if (input.fields.description !== undefined) {
-    const value = (input.fields.description ?? "").trim().slice(0, 500);
-    updates.description = value || null;
-    corrections.description = { value: updates.description, at, by: input.actorLabel };
-  }
-  if (Object.keys(updates).length === 0) {
-    return { ok: false, error: "Enter at least one corrected value." };
-  }
-
-  const merged = { ...stored, ...updates };
-  merged.missingCommercial = missingCommercialFor(merged);
-  await db.supplierEmailReply.update({
-    where: { id: reply.id },
-    data: {
-      extractedJson: stringifyJson({ ...merged, ownerCorrections: corrections }),
-      reviewStatus: "REVIEWED",
-      processedAt: new Date(),
-    },
-  });
-
-  const offerIds = Array.isArray(stored.offerIds) ? stored.offerIds : [];
-  for (const offerId of offerIds) {
-    const offer = await db.supplierOffer.findUnique({ where: { id: offerId } });
-    if (!offer) continue;
-    const evidence = parseJson<Record<string, unknown>>(offer.evidenceJson, {});
-    const enquiryItem = reply.supplierQuote?.enquiryItem;
-    const correctionMatch =
-      updates.description && enquiryItem?.id === offer.enquiryItemId && evidence.supplierReplyId === reply.id &&
-      reply.supplierQuote?.items.some((item) => item.id === offer.quoteItemId)
-        ? matchSupplierReplyOffer(enquiryItem, merged)
-        : null;
-    const validityDays =
-      updates.validityDays === undefined ? undefined : (updates.validityDays as number | null);
-    await db.supplierOffer.update({
-      where: { id: offerId },
-      data: {
-        ...(updates.unitPrice !== undefined ? { unitPrice: updates.unitPrice as number | null } : {}),
-        ...(updates.currency !== undefined ? { currency: updates.currency as string | null } : {}),
-        ...(updates.moq !== undefined ? { moq: updates.moq as number | null } : {}),
-        ...(updates.leadTimeDays !== undefined
-          ? { leadTimeDays: updates.leadTimeDays == null ? null : Math.round(updates.leadTimeDays as number) }
-          : {}),
-        ...(updates.shippingCost !== undefined ? { shippingCost: updates.shippingCost as number | null } : {}),
-        ...(updates.taxes !== undefined ? { taxes: updates.taxes as number | null } : {}),
-        ...(updates.paymentTerms !== undefined ? { paymentTerms: updates.paymentTerms as string | null } : {}),
-        ...(updates.description !== undefined && updates.description !== null
-          ? { productTitle: updates.description as string }
-          : {}),
-        ...(correctionMatch ? {
-          matchStatus: correctionMatch.match.status,
-          offeredSpecJson: stringifyJson(correctionMatch.offeredFastener),
-        } : {}),
-        ...(validityDays !== undefined
-          ? {
-              validityDate:
-                validityDays == null
-                  ? null
-                  : new Date(reply.receivedAt.getTime() + validityDays * 24 * 60 * 60 * 1000),
-            }
-          : {}),
-        evidenceJson: stringifyJson({
-          ...evidence,
-          ...(correctionMatch ? { match: correctionMatch.match } : {}),
-          ownerCorrections: corrections,
-        }),
-      },
-    });
-    await recomputeOffersForItem(offer.enquiryItemId).catch(() => undefined);
-  }
-
-  await writeAudit({
-    actorId: input.userId,
-    actorLabel: input.actorLabel,
-    action: "supplier_reply.fields_corrected",
-    entityType: "SupplierEmailReply",
-    entityId: reply.id,
-    meta: { fields: Object.keys(updates) },
-  });
-  return { ok: true };
-}
-
 /** Confirms that the owner checked the extraction. It does not verify an offer. */
 export async function confirmSupplierReplyExtraction(input: {
   replyId: string;
   userId: string;
   actorLabel: string;
 }): Promise<{ ok: true } | { ok: false; error: string }> {
-  const reply = await db.supplierEmailReply.findUnique({ where: { id: input.replyId } });
-  if (!reply) return { ok: false, error: "Supplier reply not found." };
-  const stored = parseStoredTerms(reply.extractedJson, reply.bodySummary, reply.subject);
-  await db.supplierEmailReply.update({
-    where: { id: reply.id },
-    data: {
-      extractedJson: stringifyJson({
-        ...stored,
-        review: {
-          confirmedAt: new Date().toISOString(),
-          confirmedBy: input.actorLabel,
-          userId: input.userId,
-        },
-      }),
-      reviewStatus: "REVIEWED",
-    },
-  });
-  await writeAudit({
-    actorId: input.userId,
-    actorLabel: input.actorLabel,
-    action: "supplier_reply.extraction_confirmed",
-    entityType: "SupplierEmailReply",
-    entityId: reply.id,
-    meta: { offerIds: stored.offerIds ?? [], offerVerificationUnchanged: true },
-  });
-  return { ok: true };
+  void input;
+  return {ok:false,error:"Historical supplier extraction is read-only. Review the native case and original receipt."};
 }
 
 /** Marks one quoted product irrelevant without deleting it or approving anything. */
@@ -1737,42 +989,8 @@ export async function markSupplierReplyQuotedItemIrrelevant(input: {
   userId: string;
   actorLabel: string;
 }): Promise<{ ok: true } | { ok: false; error: string }> {
-  const reply = await db.supplierEmailReply.findUnique({ where: { id: input.replyId } });
-  if (!reply) return { ok: false, error: "Supplier reply not found." };
-  const stored = parseStoredTerms(reply.extractedJson, reply.bodySummary, reply.subject);
-  const items = [...(stored.quotedItems ?? [])];
-  if (!Number.isInteger(input.itemIndex) || input.itemIndex < 0 || input.itemIndex >= items.length) {
-    return { ok: false, error: "Quoted product not found." };
-  }
-  items[input.itemIndex] = {
-    ...items[input.itemIndex],
-    irrelevant: true,
-    irrelevantNote: input.note?.slice(0, 300) ?? null,
-  };
-  await db.supplierEmailReply.update({
-    where: { id: reply.id },
-    data: { extractedJson: stringifyJson({ ...stored, quotedItems: items }) },
-  });
-
-  if (stored.primaryQuotedItemIndex === input.itemIndex && (stored.offerIds?.length ?? 0) > 0) {
-    await db.supplierOffer.updateMany({
-      where: { id: { in: stored.offerIds } },
-      data: {
-        isEligible: false,
-        ineligibilityReason: "Owner marked the quoted product as irrelevant.",
-      },
-    });
-  }
-
-  await writeAudit({
-    actorId: input.userId,
-    actorLabel: input.actorLabel,
-    action: "supplier_reply.quoted_item_irrelevant",
-    entityType: "SupplierEmailReply",
-    entityId: reply.id,
-    meta: { itemIndex: input.itemIndex, note: input.note ?? null },
-  });
-  return { ok: true };
+  void input;
+  return {ok:false,error:"Historical supplier extraction is read-only. The original evidence and offers are unchanged."};
 }
 
 /** Links an unknown sender to an existing supplier after owner review. */
@@ -1782,30 +1000,6 @@ export async function linkSupplierReplyToSupplier(input: {
   userId: string;
   actorLabel: string;
 }): Promise<{ ok: true } | { ok: false; error: string }> {
-  const supplier = await db.supplier.findFirst({ where: { id: input.supplierId } });
-  if (!supplier) return { ok: false, error: "Supplier not found." };
-  const reply = await db.supplierEmailReply.findUnique({ where: { id: input.replyId } });
-  if (!reply) return { ok: false, error: "Supplier reply not found." };
-  if (reply.supplierId && reply.supplierId !== supplier.id) {
-    return { ok: false, error: "This reply is already linked to a different supplier." };
-  }
-  if (reply.supplierQuoteId) {
-    const quote = await db.supplierQuote.findUnique({ where: { id: reply.supplierQuoteId } });
-    if (quote && quote.supplierId !== supplier.id) {
-      return { ok: false, error: "The matched RFQ was sent to a different supplier." };
-    }
-  }
-  await db.supplierEmailReply.update({
-    where: { id: reply.id },
-    data: { supplierId: supplier.id },
-  });
-  await writeAudit({
-    actorId: input.userId,
-    actorLabel: input.actorLabel,
-    action: "supplier_reply.sender_linked",
-    entityType: "SupplierEmailReply",
-    entityId: reply.id,
-    meta: { supplierId: supplier.id, fromAddress: reply.fromAddress },
-  });
-  return { ok: true };
+  void input;
+  return {ok:false,error:"Historical supplier correspondence cannot create new supplier authority."};
 }

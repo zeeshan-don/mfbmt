@@ -1,4 +1,5 @@
 import {beforeEach,describe,expect,it,vi} from "vitest";
+import {createHash} from "node:crypto";
 import type {Prisma} from "@prisma/client";
 import type {CaseFrame,Scope} from "../src/lib/procurement/casePlanner";
 import type {Memory,Recent} from "../src/lib/procurement/caseActions";
@@ -6,6 +7,8 @@ import {investigateCase} from "../src/lib/procurement/caseInvestigation";
 import {reviewCaseWithGovernor} from "../src/lib/procurement/caseGovernor";
 const source=vi.hoisted(()=>vi.fn());
 const work=vi.hoisted(()=>vi.fn());
+const authorize=vi.hoisted(()=>vi.fn());
+vi.mock("../src/lib/procurement/caseOriginalEvidence",()=>({authorizeCaseOriginalSelection:authorize}));
 vi.mock("../src/lib/procurement/responsesAgent",()=>({caseRequestSource:source}));
 vi.mock("../src/lib/procurement/responsesDemand",()=>({sourceWorklist:work}));
 vi.mock("../src/lib/procurement/caseActions",async()=>{const {createHash}=await import("node:crypto");return {hash:(value:string)=>createHash("sha256").update(value).digest("hex")};});
@@ -17,7 +20,7 @@ const body="1. Synthetic washer 12 PCS\n2. Synthetic bolt 8 PCS";
 const original={code:"CURRENT_REQUEST",version:v,data:{sourceId:event.id,sourceVersion:v,triage:"DEMAND",body,attachments:[],hasQuotedHistory:false}};
 const receipt=(code="SOURCE_ROWS_PARTIALLY_BOUND",ok=false):Recent=>({event:event.id,version:v,action:"save_extracted_demand",code,ok,targetLines:[],refs:ok?["persisted-item"]:[]});
 const memory=(history:Recent[]):Memory=>({revision:3,version:v,calls:3,charge:0,last:history.at(-1)?.code??"",history});
-const item=vi.fn();const candidates=vi.fn();const tx={enquiryItem:{findMany:item},sourcingCandidateEvidence:{count:candidates}} as unknown as Prisma.TransactionClient;
+const item=vi.fn();const candidates=vi.fn();const retryReceipt=vi.fn();const tx={enquiryItem:{findMany:item},sourcingCandidateEvidence:{count:candidates},appSetting:{findUnique:retryReceipt}} as unknown as Prisma.TransactionClient;
 beforeEach(()=>{vi.clearAllMocks();source.mockResolvedValue(original);work.mockResolvedValue({remainingSourceLineCount:1,pendingSources:[{sourceId:event.id,lines:[2]}]});item.mockResolvedValue([]);candidates.mockResolvedValue(0);});
 describe("Governor request source validation recovery",()=>{
  it.each(["SOURCE_ROWS_PARTIALLY_BOUND","INVALID_ARGUMENTS","DUPLICATE_SOURCE_LINE"])("offers exactly one event-only read for %s",async code=>{
@@ -52,6 +55,28 @@ describe("Governor request source validation recovery",()=>{
  it.each(["stale frame","no read grant","write grant","mixed frame"])("never creates a correction for %s",async kind=>{const f:CaseFrame=kind==="stale frame"?{...frame,events:[{...event,version:other}]}:kind==="no read grant"?{...frame,operations:[]}:kind==="write grant"?{...frame,operations:[{...read,effect:"write"}]}:{...frame,facts:{triage:"MIXED"}};expect((await investigateCase(tx,scope,memory([receipt()]),f))?.options??[]).toEqual([]);expect(source).not.toHaveBeenCalled();});
  it.each(["wrong source","stale source","attachment","quoted history","mixed source","missing source"])("rejects %s",async kind=>{const data={...original.data,...(kind==="wrong source"?{sourceId:"foreign"}:kind==="stale source"?{sourceVersion:other}:kind==="attachment"?{attachments:[{id:"foreign-file"}]}:kind==="quoted history"?{hasQuotedHistory:true}:kind==="mixed source"?{triage:"MIXED"}:{})};source.mockResolvedValue({...original,data:kind==="missing source"?null:data});expect((await investigateCase(tx,scope,memory([receipt()]),frame))?.options).toEqual([]);expect(work).not.toHaveBeenCalled();});
  it.each([0,-1,NaN])("rejects an absent/invalid recomputed worklist (%s)",async n=>{work.mockResolvedValue({remainingSourceLineCount:n,pendingSources:[]});expect((await investigateCase(tx,scope,memory([receipt()]),frame))?.options).toEqual([]);});
+ it("recognizes a failed already-inspected workbook row proof and offers exactly one bounded source-only recovery",async()=>{
+  const a={id:"current-file",sha256:"a".repeat(64),mediaType:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},grant="b".repeat(64);
+  const inspected:Recent={...receipt("ORIGINAL_CELL_EVIDENCE",true),action:"inspect_original_attachment",refs:[a.id],file:{id:a.id,sha:a.sha256,grant,code:"ORIGINAL_CELL_EVIDENCE"}};
+  const failure=receipt("ORIGINAL_ROW_PROOF_INSUFFICIENT");
+  source.mockResolvedValue({...original,data:{...original.data,body:"Please quote the items at the best price",allowDocumentProcessing:true,attachments:[a]}});authorize.mockResolvedValue({mode:"CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA"});
+  const f={...frame,facts:{...frame.facts,originalGrant:grant}};
+  const plan=await investigateCase(tx,scope,memory([inspected,failure]),f);expect(plan?.trigger).toBe("SOURCE_VALIDATION_FAILED");expect(plan?.options).toEqual([expect.objectContaining({tool:"request_read_request",line:null,code:"RECHECK_SOURCE"})]);expect(authorize).toHaveBeenCalledWith(scope.tenant,scope.enquiry,expect.objectContaining({sourceId:event.id}),a,tx);expect(work).not.toHaveBeenCalled();
+  const exhausted=await investigateCase(tx,scope,memory([inspected,failure,failure]),f);expect(exhausted?.trigger).toBe("RECOVERY_EXHAUSTED");expect(exhausted?.options).toEqual([]);
+  const stale=await investigateCase(tx,scope,memory([inspected,failure]),{...f,facts:{...f.facts,originalGrant:"c".repeat(64)}});expect(stale?.options).toEqual([]);
+  authorize.mockResolvedValue(null);const revoked=await investigateCase(tx,scope,memory([inspected,failure]),f);expect(revoked?.options).toEqual([]);
+ });
+ it("permits only the exact fresh authenticated source-repair checkpoint without discarding old failed receipts",async()=>{
+  const att={id:"current-file",sha256:"a".repeat(64),mediaType:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},grant="b".repeat(64);
+  const inspected:Recent={...receipt("ORIGINAL_CELL_EVIDENCE",true),action:"inspect_original_attachment",refs:[att.id],file:{id:att.id,sha:att.sha256,grant,code:"ORIGINAL_CELL_EVIDENCE"}};
+  const failing=receipt("ORIGINAL_ROW_PROOF_INSUFFICIENT"),prior=[inspected,failing,inspected,failing];
+  const m={...memory(prior),last:"SOURCE_RETRY_READY",files:[],pending:{job:"repair-job",attempt:1,stage:"RESERVED" as const,proof:v}};
+  const f={...frame,facts:{...frame.facts,originalGrant:grant,originalInspections:[{id:att.id,sha256:att.sha256,code:"UNINSPECTED"}]}};
+  const signed={repairMode:"DEMAND_BINDING",digest:"e".repeat(64),actorId:"owner",sourceId:event.id,sourceVersion:v,attachmentId:att.id,originalSha:att.sha256,jobId:"repair-job",priorHistoryHash:createHash("sha256").update(JSON.stringify(prior)).digest("hex"),priorCalls:m.calls,priorCharge:m.charge};
+  retryReceipt.mockResolvedValue({value:JSON.stringify(signed)});expect(await investigateCase(tx,scope,m,f)).toBeNull();expect(m.history).toEqual(prior);
+  for(const changed of [{jobId:"other-job"},{priorHistoryHash:"0".repeat(64)},{priorCalls:m.calls+1},{priorCharge:m.charge+0.01},{originalSha:"0".repeat(64)}]){retryReceipt.mockResolvedValue({value:JSON.stringify({...signed,...changed})});expect((await investigateCase(tx,scope,m,f))?.trigger).toBe("RECOVERY_EXHAUSTED");}
+  retryReceipt.mockResolvedValue({value:JSON.stringify(signed)});expect((await investigateCase(tx,scope,{...m,last:"ORIGINAL_ROW_PROOF_INSUFFICIENT",history:[...prior,failing]},f))?.trigger).toBe("RECOVERY_EXHAUSTED");
+ });
  it("rejects a structurally ambiguous plaintext table without recheck authority",async()=>{source.mockResolvedValue({...original,data:{...original.data,body:"Please quote:\nPR NO\nPR line item\nBPN\nQTY\nOUM\nDESCP\n110\n1\n102\n5\nPCS\nGasket\n\nGasket detail grade SS316"}});expect((await investigateCase(tx,scope,memory([receipt()]),frame))?.options).toEqual([]);expect(work).not.toHaveBeenCalled();});
  it("rejects an unexpected attachment worklist",async()=>{work.mockResolvedValue({remainingSourceLineCount:1,pendingSources:[{sourceId:"file",lines:[1]}]});expect((await investigateCase(tx,scope,memory([receipt()]),frame))?.options).toEqual([]);});
  it("preserves the existing duplicate inventory line proof as line-scoped",async()=>{const line="existing-line";item.mockResolvedValue([{id:line,quantity:12,unit:"PCS",sourceRef:"message:"+event.id+"#L1",extractedJson:JSON.stringify({sourceVersion:v}),matchedStockJson:null}]);const failure:Recent={...receipt("INVALID_DUPLICATE_INVENTORY_LINE_ID"),action:"get_inventory_coverage",targetLines:[line]};const inventoryGrant={...read,spec:{...read.spec,name:"get_inventory_coverage",parameters:{properties:{lineIds:{type:"array"}}}}};const p=await investigateCase(tx,scope,memory([failure]),{...frame,operations:[inventoryGrant]});expect(p?.options).toEqual([expect.objectContaining({tool:"request_get_inventory_coverage",line})]);expect(p?.observations).toContainEqual(expect.objectContaining({field:"INPUT_FAILURE",value:"DUPLICATE_INVENTORY_LINE_ID"}));expect(work).not.toHaveBeenCalled();});

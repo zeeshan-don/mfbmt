@@ -85,10 +85,35 @@ it("independently verifies the original first-contact Office Gmail fixtures on c
  expect((await readOfficeOptionTable(supplierShaped,"PDF")).ok).toBe(false);
  expect((await readOfficeOptionTable(supplierShaped,"PDF","SUPPLIER_QUOTE",true)).ok).toBe(false);
  const hash=(x:Buffer|string)=>createHash("sha256").update(x).digest("hex");
- const unexpected:string[]=[],observed:Array<{id:string;rows:number;expected:number;codes:string[];status:string;caseId:string|null;ownerQueue:string[];caseState:string|null}>=[],modelCalls:Array<{id:string;tool:string;attachmentId?:string}>=[];let visible=1;const now=Date.now(),email=(id:string)=>id+"@office-fixture.invalid";
- for(const [k,v] of Object.entries({ARGUS_AGENT_FIRST_ENABLED:"1",ARGUS_RESPONSES_ENABLED:"1",ARGUS_RESPONSES_MODEL:"gpt-6.2-sol",ARGUS_RESPONSES_API_KEY:"fixture-only-office",ARGUS_RESPONSES_INPUT_USD_PER_M:"2",ARGUS_RESPONSES_OUTPUT_USD_PER_M:"10",ARGUS_RESPONSES_MAX_CALLS:"20",ARGUS_RESPONSES_PUBLIC_SEARCH:"0"}))vi.stubEnv(k,v);
+ const unexpected:string[]=[],observed:Array<{id:string;rows:number;expected:number;codes:string[];status:string;caseId:string|null;ownerQueue:string[];caseState:string|null}>=[],modelCalls:Array<{id:string;tool:string;attachmentId?:string}>=[];const governorCalls:string[]=[];let governorSnapshot="";let visible=1;const now=Date.now(),email=(id:string)=>id+"@office-fixture.invalid";
+ for(const [k,v] of Object.entries({ARGUS_AGENT_FIRST_ENABLED:"1",ARGUS_RESPONSES_ENABLED:"1",ARGUS_RESPONSES_MODEL:"gpt-6.2-sol",ARGUS_RESPONSES_API_KEY:"fixture-only-office",ARGUS_RESPONSES_INPUT_USD_PER_M:"2",ARGUS_RESPONSES_OUTPUT_USD_PER_M:"10",ARGUS_RESPONSES_MAX_CALLS:"20",ARGUS_RESPONSES_PUBLIC_SEARCH:"0",ARGUS_CASE_GOVERNOR_KEY:"fixture-only-office-governor",ARGUS_CASE_GOVERNOR_INPUT_USD_PER_M:"2",ARGUS_CASE_GOVERNOR_OUTPUT_USD_PER_M:"10"}))vi.stubEnv(k,v);
  const fetch=vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
   const url=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url),prefix="/gmail/v1/users/me/",auth=new Headers(init?.headers).get("Authorization");
+  if(url.href==="https://api.openai.com/v1/responses"&&auth==="Bearer fixture-only-office-governor"&&init?.method==="POST"){
+   try{
+    expect(samples[visible-1].id).toBe("price-mixed-workbook");
+    const q=JSON.parse(String(init.body));expect(q.model).toBe("gpt-6.3-astra");
+    const request=JSON.parse(q.input.find((v:{role?:string;content?:string})=>v.role==="user"&&v.content?.startsWith('{"task"')).content);
+    expect(request.trigger).toBe("SOURCE_VALIDATION_FAILED");expect(request.snapshotVersion).toMatch(/^[a-f0-9]{64}$/);
+    expect(request.corrections).toEqual([expect.objectContaining({code:"RECHECK_SOURCE"})]);
+    const evidence=request.evidenceIndex as {entity:string;kind:string;field:string}[];
+    expect(evidence.map(x=>x.field).sort()).toEqual(["ATTEMPT_COUNT","STATUS"]);expect(evidence.every(x=>x.kind==="TOOL_HISTORY")).toBe(true);
+    const entity=evidence[0].entity;expect(evidence.every(x=>x.entity===entity)).toBe(true);
+    let tool:string,args:Record<string,unknown>;
+    if(!governorCalls.length){
+     governorSnapshot=request.snapshotVersion;tool="inspect_evidence";args={entity};
+     expect(q.tools.find((t:{name:string})=>t.name===tool).parameters.properties.entity.enum).toEqual([entity]);
+    }else{
+     expect(governorCalls).toEqual(["inspect_evidence"]);expect(request.snapshotVersion).toBe(governorSnapshot);
+     const inspection=q.input.find((v:{type?:string})=>v.type==="function_call_output");
+     expect(JSON.parse(inspection.output)).toEqual(expect.arrayContaining([expect.objectContaining({field:"STATUS",value:"INCOMPLETE"}),expect.objectContaining({field:"ATTEMPT_COUNT",value:1})]));
+     tool="escalate_exception";args={code:"INSUFFICIENT_EVIDENCE"};
+     expect(q.tools.find((t:{name:string})=>t.name===tool).parameters.properties.code.enum).toContain("INSUFFICIENT_EVIDENCE");
+    }
+    governorCalls.push(tool);
+    return Response.json({id:"fixture-governor-"+governorCalls.length,model:q.model,status:"completed",output:[{type:"function_call",name:tool,arguments:JSON.stringify(args),call_id:"fixture-governor-"+governorCalls.length}],usage:{input_tokens:1,output_tokens:1}});
+   }catch(e){unexpected.push(e instanceof Error?e.message:String(e));throw e;}
+  }
   if(url.href==="https://api.openai.com/v1/responses"&&auth==="Bearer fixture-only-office"&&init?.method==="POST"){
    try{const q=JSON.parse(String(init.body));expect(q.model).toBe("gpt-6.2-sol");const frame=JSON.parse(q.input.filter((v:{role?:string;content?:string})=>v.role==="user"&&v.content?.startsWith('{"task"')).at(-1).content),event=frame.events[0],sample=samples[visible-1];
     const actions=modelCalls.filter(x=>x.id===sample.id),files=frame.facts.originalInspections as Array<{id:string;sha256:string;code:string}>,history=frame.facts.recent as Array<{action:string;ok:boolean;code:string}>;
@@ -145,6 +170,10 @@ it("independently verifies the original first-contact Office Gmail fixtures on c
     expect(codes).toContain("ORIGINAL_NO_SAFE_VIEW");expect(codes).toContain("TRIAGE_INSUFFICIENT");
    }else if(c.id==="price-mixed-workbook"){
     expect(items).toEqual([]);expect(codes).toContain("ORIGINAL_ROW_PROOF_INSUFFICIENT");expect(codes).not.toContain("DEMAND_ROWS_STORED");
+    expect(governorCalls).toEqual(["inspect_evidence","escalate_exception"]);expect(mem?.last).toBe("GOVERNOR_INSUFFICIENT_EVIDENCE");
+    const review=await db.sourcingEvent.findMany({where:{organizationId:org,enquiryId:row!.id,type:"PROC_CASE_GOVERNOR_DIRECTIVE"}});
+    expect(review).toHaveLength(1);expect(JSON.parse(review[0].payloadJson)).toMatchObject({snapshot:governorSnapshot,kind:"hold",code:"INSUFFICIENT_EVIDENCE"});
+    expect(await db.aiUsage.count({where:{jobType:"procurement.case.case_governor"}})).toBe(2);
    }else if(c.id.startsWith("pdf-")){
     expect(items).toEqual([]);expect(codes).toContain("ORIGINAL_NO_SAFE_VIEW");expect(codes).not.toContain("DEMAND_ROWS_STORED");expect(msg.processingStatus).toBe("NEEDS_REVIEW");
    }else if(c.id==="new-customer-po"){
@@ -153,7 +182,7 @@ it("independently verifies the original first-contact Office Gmail fixtures on c
     expect(c.id).toBe("historical-rfq");expect(items).toEqual([]);expect(msg.classification).toBe("BUSINESS_OTHER");expect(msg.processingStatus).toBe("PROCESSED");expect(codes).toContain("TRIAGE_NON_DEMAND");
    }
    expect(await db.sourcingMessage.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);expect(await db.approval.count()).toBe(0);
-   writeFileSync(path.join(dir,"native-first-contact-office-parity.json"),JSON.stringify({observed,modelCalls,unexpected},null,2));
+   writeFileSync(path.join(dir,"native-first-contact-office-parity.json"),JSON.stringify({observed,modelCalls,governorCalls,unexpected},null,2));
   }
   const counts=async()=>Promise.all([db.message.count(),db.enquiry.count(),db.attachment.count(),db.enquiryItem.count(),db.backgroundJob.count()]);const before=await counts();expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true,processed:0});expect(await counts()).toEqual(before);expect(unexpected).toEqual([]);expect(originalCount).toBe(7);expect(observed).toHaveLength(samples.length);expect(observed.reduce((n,r)=>n+r.rows,0)).toBe(6);expect(observed.reduce((n,r)=>n+r.expected,0)).toBe(8);
  });}finally{fetch.mockRestore();vi.unstubAllEnvs();await rawDb.$disconnect();}

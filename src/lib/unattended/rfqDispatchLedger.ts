@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { currentTenant } from "../tenant";
 import { Prisma } from "@prisma/client";
 import { db } from "../db";
 import { parseJson, stringifyJson } from "../json";
@@ -50,7 +51,7 @@ async function linkedTransaction<T>(run: (tx: Prisma.TransactionClient) => Promi
 
 /** Commit the exact reviewed sourcing row and the provider-call permit together. */
 export async function claimLinkedRfqDispatch(message: Rfq, attachmentHashes?: readonly {sha256:string}[]): Promise<string | null> {
-  if (!message.outboundMessageId || !isRfqDispatchKind(message.kind) ||
+  if (!message.outboundMessageId || message.kind!=="RFQ_INITIAL" || message.batchId ||
       !["QUEUED", "FAILED_SAFE"].includes(message.status)) return null;
   const token = randomUUID();
   return linkedTransaction(async (tx) => {
@@ -59,9 +60,12 @@ export async function claimLinkedRfqDispatch(message: Rfq, attachmentHashes?: re
     const mode = message.batchId ? "COMPANY_ROUNDS" : "LEGACY_ENQUIRY";
     const permission = await tx.$queryRaw<{allowed:number}[]>`SELECT 1 AS allowed
       FROM "SourcingPolicy" WHERE "organizationId" = ${message.organizationId}
-        AND "sourcingMode" = ${mode} AND "outreachEnabled" = true AND "pausedAt" IS NULL
+        AND "sourcingMode" = ${mode} AND "outreachEnabled" = true AND "pausedAt" IS NULL AND "commercialWorkflow" = 'OWNER_APPROVAL'
       FOR SHARE`;
     if (permission.length !== 1) return null;
+    const grant=parseJson<{responsesOutreachGrant?:string}>(message.decisionJson,{}).responsesOutreachGrant;
+    if(!grant||!await (await import("../procurement/activeCaseOwnership")).isActiveV2Case(tx,message.organizationId,message.enquiryId)||await (await import("../procurement/outreachGrant")).currentOutreachGrant(tx,message.organizationId,message.enquiryId,message.kind,message.recipient,message.senderAddress)!==grant)return null;
+    if(!await(await import("../procurement/nativeSupplierOperationGate")).verifyNativeRfqRecipient(tx,{org:message.organizationId,enquiryId:message.enquiryId,operation:message.id,grantId:grant,recipient:message.recipient,sender:message.senderAddress,subject:message.subject??"",body:message.body},"queued"))return null;
     if (!message.batchId && await legacyRfqOverlapsCompanySend(tx, message)) return null;
     if (message.batchId && !(await currentFrozenRoundProof(tx, { ...message, batchId: message.batchId }, sourcingNow()))) {
       const reason = "No supplier email was sent. The supplier evidence, exact address, source specs or net quantity no longer match this consolidated RFQ. Refresh sourcing and rebuild the draft.";
@@ -95,7 +99,7 @@ export async function claimLinkedRfqDispatch(message: Rfq, attachmentHashes?: re
     });
     if (source.count !== 1) throw new LinkedRfqChanged();
     return token;
-  }, message.batchId ? 30000 : undefined);
+  }, 30000);
 }
 
 /** Re-read current retained buyer source under the same permit transaction.
@@ -370,12 +374,27 @@ export async function reconcileLinkedRfqAfterOperatorCheck(
   })) ?? false;
 }
 
-export async function requeueLinkedRfqAfterOwnerRetry(message: Rfq): Promise<boolean> {
-  if (!message.outboundMessageId || message.status !== "FAILED_SAFE" || !isRfqDispatchKind(message.kind)) return false;
+export async function requeueLinkedRfqAfterOwnerRetry(message: Rfq, actorId?:string): Promise<boolean> {
+  const tenant=await currentTenant();
+  if(!tenant||tenant.organizationId!==message.organizationId||!actorId||
+    !(tenant.source==="session"&&tenant.userId===actorId||tenant.source==="test"&&process.env.NODE_ENV==="test"&&process.env.ARGUS_TRANSPORT==="recording"&&process.env.NODE_OPTIONS?.includes("integration-net-fence")))return false;
+  if (!message.outboundMessageId || message.status !== "FAILED_SAFE" || message.kind!=="RFQ_INITIAL" || message.batchId ||
+    message.sentAt||message.providerMessageId||message.providerThreadId) return false;
   return (await linkedTransaction(async (tx)=>{
+    await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id"=${message.organizationId} FOR UPDATE`;
+    if(!await tx.user.findFirst({where:{id:actorId,organizationId:message.organizationId,role:"OWNER",isActive:true},select:{id:true}}))return false;
+    const policy=await tx.sourcingPolicy.findFirst({where:{organizationId:message.organizationId},select:{pausedAt:true,outreachEnabled:true,commercialWorkflow:true,sourcingMode:true}});
+    if(!policy?.outreachEnabled||policy.pausedAt||policy.commercialWorkflow!=="OWNER_APPROVAL"||policy.sourcingMode!=="LEGACY_ENQUIRY")return false;
+    const grant=parseJson<{responsesOutreachGrant?:string}>(message.decisionJson,{}).responsesOutreachGrant;
+    if(!grant||!await (await import("../procurement/activeCaseOwnership")).isActiveV2Case(tx,message.organizationId,message.enquiryId)||await (await import("../procurement/outreachGrant")).currentOutreachGrant(tx,message.organizationId,message.enquiryId,message.kind,message.recipient,message.senderAddress)!==grant)return false;
+    // Never clear or consume a durable provider-call reservation a second time.
+    const priorClaim="procurement.verified-outreach.claim.v1:"+createHash("sha256").update(JSON.stringify(message.id)).digest("hex");
+    if(await tx.appSetting.findFirst({where:{organizationId:message.organizationId,key:priorClaim},select:{key:true}}))return false;
     const changed = await tx.$queryRaw<{id:string}[]>`UPDATE "OutboundMessage"
       SET status = 'PENDING', "nextAttemptAt" = now(), "lastError" = NULL, "updatedAt" = now()
-      WHERE ${ledgerLink(message)} AND status = 'FAILED_SAFE' AND attempts < "maxAttempts" RETURNING id`;
+      WHERE ${ledgerLink(message)} AND status = 'FAILED_SAFE' AND attempts > 0 AND attempts < "maxAttempts"
+        AND "lastError" IS NOT NULL AND "claimToken" IS NULL AND "leaseExpiresAt" IS NULL
+        AND "sentAt" IS NULL AND "providerMessageId" IS NULL AND "providerThreadId" IS NULL RETURNING id`;
     if (changed.length !== 1) return false;
     const updated = await tx.sourcingMessage.updateMany({
       where:sourceLink(message,"FAILED_SAFE"),data:{status:"QUEUED",error:null},

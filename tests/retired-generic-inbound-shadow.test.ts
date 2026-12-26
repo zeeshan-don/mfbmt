@@ -68,12 +68,25 @@ it("does not treat unbound Sales objects, named suppliers or copied option token
   await db.supplier.create({data:{name:"Fixture supplier",email:synthetic.from,status:"ACTIVE",identityStatus:"VERIFIED"}});
   const unknown={...synthetic,externalMessageId:randomUUID(),subject:"New RFQ",from:"new-buyer@retired-fixture.test",body:"Please quote M8 bolts 10 PCS"};
   expect((await ingestSupplierReply(unknown)).handled).toBe(false);
-  const vendor={...synthetic,externalMessageId:randomUUID(),attachments:[{filename:"offer.csv",buffer:original}]};
+  const vendor={...synthetic,externalMessageId:"<verified-later-"+randomUUID()+"@shadow-fixture.test>",attachments:[{filename:"offer.csv",buffer:original}]};
   expect(await ingestSupplierReply(vendor)).toMatchObject({handled:false});
   expect(await db.message.count({where:{externalMessageId:vendor.externalMessageId}})).toBe(0);
   const options={...unknown,externalMessageId:randomUUID(),subject:"Re: [ARGUS-OPTIONS:0123456789abcdef0123456789abcdef]"};
   expect(await ingestSupplierReply(options)).toMatchObject({handled:false});
   expect(await db.message.count({where:{externalMessageId:options.externalMessageId}})).toBe(0);
+  // Only the actual provider-shaped receipt may reserve the same previously
+  // rejected identifier. Wrong resource/tenant/RFC identity changes cannot.
+  const address=synthetic.mailboxAddress,native=randomUUID(),at=new Date(Date.now()-1000);
+  const salesBox=await saveMailboxConnection({role:"SALES",provider:"GMAIL",address,status:"CONNECTED",config:{accountEmail:address,googleSubject:"sales-"+native,grantedScopes:["https://www.googleapis.com/auth/gmail.readonly"]},secrets:{ACCESS_TOKEN:"fixture",EXPIRES_AT:String(Date.now()+3600000)}});
+  const packet={...vendor,nativeConnectionId:salesBox.id,providerNativeReplyId:native,providerThreadId:"thread-"+native,internetMessageId:vendor.externalMessageId,receivedAt:at,providerReceivedAt:at,sourcePacketComplete:true,attachmentFetchIncomplete:false};
+  for(const invalid of [{...packet,nativeConnectionId:"not-a-tenant-mailbox"},{...packet,providerAuthFailed:true},{...packet,internetMessageId:"<different@fixture.test>"},{...packet,sourcePacketComplete:false}]){
+   expect(await ingestSupplierReply(invalid)).toMatchObject({handled:false});expect(await db.message.count({where:{externalMessageId:vendor.externalMessageId}})).toBe(0);
+  }
+  expect(await ingestSupplierReply(packet)).toMatchObject({handled:true,status:"NEEDS_REVIEW"});
+  const held=await db.message.findFirstOrThrow({where:{organizationId:org,externalMessageId:vendor.externalMessageId},include:{attachments:true}});
+  expect(held).toMatchObject({body:vendor.body,enquiryId:null,processingStatus:"NEEDS_REVIEW"});expect(held.attachments.map(a=>a.sha256)).toEqual([createHash("sha256").update(original).digest("hex")]);
+  expect(JSON.parse(held.rawMeta??"{}").parkedProcurementReceipt).toMatchObject({connectionId:salesBox.id,nativeId:native,packetComplete:true,relatedEnquiryId:null});
+  expect(await ingestSupplierReply(packet)).toMatchObject({handled:true,status:"NEEDS_REVIEW",duplicate:true});expect(await db.message.count({where:{externalMessageId:vendor.externalMessageId}})).toBe(1);
   expect(await db.supplierEmailReply.count()).toBe(0);expect(await db.sourcingOfferVersion.count()).toBe(0);expect(await db.approval.count()).toBe(0);
   expect(await db.backgroundJob.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);
  });expect(fetch).not.toHaveBeenCalled();}finally{fetch.mockRestore();}

@@ -1210,6 +1210,7 @@ describe("Owner-controlled procurement and delivered invoice documents", () => {
       // An automated purchase isn't allowed from a sales order alone: its verified
       // converted review and released offer are separate requirements.
       expect(await ensurePurchaseOrdersForSalesOrder(orderId, { actorId: actor.userId, actorLabel: actor.actorLabel })).toEqual([]);
+      expect(await ensurePurchaseOrdersForSalesOrder(orderId, { actorId: actor.userId, actorLabel: actor.actorLabel,draftOnly:true })).toEqual([]);
       expect(await db.purchaseOrder.count({ where: { salesOrderId: orderId } })).toBe(0);
       expect(await issueCustomerInvoice({ salesOrderId: orderId, ...actor })).toMatchObject({ ok: false, error: /nothing delivered/i });
 
@@ -1407,6 +1408,7 @@ describe("Independent current billing and historical PO retirement",()=>{
       const accepted=await acceptedOrder(fixture);expect(accepted.ok).toBe(true);if(!accepted.ok)throw Error(accepted.error);
       const id=accepted.salesOrderId,buyer=fixture.customer.email!;
       expect(await ensurePurchaseOrdersForSalesOrder(id,{actorId:actor.userId,actorLabel:actor.actorLabel})).toEqual([]);
+      expect(await ensurePurchaseOrdersForSalesOrder(id,{actorId:actor.userId,actorLabel:actor.actorLabel,draftOnly:true})).toEqual([]);
       expect(await issueCustomerInvoice({salesOrderId:id,...actor})).toMatchObject({ok:false,error:/nothing delivered/i});
       const line=await db.salesOrderLine.findFirstOrThrow({where:{salesOrderId:id,enquiryItemId:fixture.itemA.id}});
       const metrics=await db.$transaction(tx=>orderMetrics(tx,id));expect(metrics.lines.find(x=>x.id===line.id)?.availableToDispatch.toString()).toBe("4");

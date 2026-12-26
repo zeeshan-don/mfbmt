@@ -4,13 +4,14 @@ import { parseJson } from "../json";
 import { explicitSupplierQuoteCurrency } from "./supplierRfq";
 import type { Prisma } from "@prisma/client";
 import { authoredRfqRequirements, mentionsRfqRequirements, type RfqRequirement } from "./rfqRequirements";
+import { authoredNeutralDeliveryWindow } from "../procurement/buyerOfficeRequestScope";
 
 export const rfqCustomerTermSourceSelect = {
   channel: true,
   organizationId: true,
   rawText: true,
   Message: { select: { organizationId: true, channel: true, direction: true, body: true,
-    bodyRetained: true, subject: true, rawMeta: true } },
+    bodyRetained: true, subject: true, rawMeta: true, receivedAt: true } },
 } as const;
 
 type RfqCustomerTermSource = {
@@ -18,7 +19,7 @@ type RfqCustomerTermSource = {
   organizationId: string;
   rawText: string;
   Message: { organizationId: string; channel: string; direction: string; body: string | null;
-    bodyRetained: boolean; subject: string | null; rawMeta: string | null } | null;
+    bodyRetained: boolean; subject: string | null; rawMeta: string | null; receivedAt?: Date } | null;
 };
 
 function currentAuthoredBody(enquiry: RfqCustomerTermSource): string | null {
@@ -45,6 +46,23 @@ function currentAuthoredBody(enquiry: RfqCustomerTermSource): string | null {
       html.authoredLineCount < 0 || html.authoredLineCount > original.body.split(/\r?\n/).length)) return null;
   const authored = scopeRetainedCustomerEmail(original.body, original.subject, html);
   return authored.body;
+}
+
+/** A relative buyer target is anchored to the original provider receipt, not
+ * the time of sourcing or a supplier promise. The literal wording is retained. */
+export function currentCustomerDeliveryTarget(source:RfqCustomerTermSource){
+ const body=currentAuthoredBody(source),received=source.Message?.receivedAt;
+ const window=body&&source.channel==="EMAIL"?authoredNeutralDeliveryWindow(body):null;
+ if(!window||!received||!Number.isFinite(received.getTime())||received.getTime()>Date.now())return null;
+ return {...window,date:new Date(received.getTime()+window.days*86400000)};
+}
+
+/** The frozen enquiry target must match its verified current request; an
+ * edited/absent copy cannot silently weaken the buyer requirement. */
+export function currentBoundCustomerDeliveryTimeframe(source:RfqCustomerTermSource&{deliveryDate:Date|null;requestedDeliveryTimeframe:string|null}){
+ const target=currentCustomerDeliveryTarget(source);if(!target)return null;
+ if(source.requestedDeliveryTimeframe!==target.phrase||source.deliveryDate?.getTime()!==target.date.getTime())throw Error("BUYER_DELIVERY_TARGET_CHANGED");
+ return target.phrase;
 }
 
 const statedRfqCurrency = /^\s*Requested quote currency\s*:\s*(\S+)\s*$/gim;

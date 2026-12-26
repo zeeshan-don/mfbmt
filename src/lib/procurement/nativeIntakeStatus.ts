@@ -28,5 +28,11 @@ export async function settleNativeIntakeStatus(tx:Prisma.TransactionClient,org:s
  // Keep the exact existing classification reason on successful intake. For an
  // incomplete terminal read the reason is specific and does not imply an owner
  // must confirm every item. The case's native operation history remains primary.
- await tx.message.updateMany({where:{organizationId:org,id:pending.id,enquiryId:j.enquiryId,direction:"INBOUND",processingStatus:"PROCESSING",classificationSource:pending.classificationSource,classificationReason:pending.classificationReason,bodyHash:pending.bodyHash,rawMeta:pending.rawMeta,bodyTablesJson:pending.bodyTablesJson,subject:pending.subject,bodyRetained:true,skipReason:null},data:complete?{processingStatus:"PROCESSED"}:{processingStatus:"NEEDS_REVIEW",classificationReason:"Native source intake remains incomplete ("+code+"). Review the case status for the outstanding evidence."}});
+ const settled=await tx.message.updateMany({where:{organizationId:org,id:pending.id,enquiryId:j.enquiryId,direction:"INBOUND",processingStatus:"PROCESSING",classificationSource:pending.classificationSource,classificationReason:pending.classificationReason,bodyHash:pending.bodyHash,rawMeta:pending.rawMeta,bodyTablesJson:pending.bodyTablesJson,subject:pending.subject,bodyRetained:true,skipReason:null},data:complete?{processingStatus:"PROCESSED"}:{processingStatus:"NEEDS_REVIEW",classificationReason:"Native source intake remains incomplete ("+code+"). Review the case status for the outstanding evidence."}});
+ // A known terminal source hold must not leave a demand falsely shown as actively
+ // extracting. Scope this to the current DEMAND before any product is stored;
+ // never overwrite a progressed case or create per-line approvals.
+ if(settled.count===1&&!complete&&mark.state==="DEMAND"&&!rows.length){
+  await tx.enquiry.updateMany({where:{organizationId:org,id:j.enquiryId,status:"EXTRACTING",classification:"RFQ",archivedAt:null,requiresReview:false},data:{status:"NEEDS_REVIEW",requiresReview:true,reviewReason:"The original request could not yet be bound to product rows ("+code+")."}});
+ }
 }

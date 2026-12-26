@@ -10,7 +10,7 @@ import { db } from "../src/lib/db";
 import { syncEmailIntake } from "../src/lib/email/sync";
 import { currentMessageScope } from "../src/lib/ai/currentMessageIntent";
 import { parseInboundBody } from "../src/lib/email/inboundBody";
-import { extractEnquiryById,processInboundMessage } from "../src/lib/workflow/enquiry";
+import { processInboundMessage } from "../src/lib/workflow/enquiry";
 
 const fixture=vi.hoisted(()=>({mailboxes:vi.fn(),supplier:vi.fn(async()=>({handled:false}))}));
 vi.mock("../src/lib/email/mailboxes",async(load)=>({...await load<typeof import("../src/lib/email/mailboxes")>(),
@@ -219,8 +219,11 @@ describe("provider-shaped current email bodies",()=>{
     // An independently created historical copy verifies the legacy stale-job
     // guard still stops before opening or choosing either ambiguous candidate.
     const old=await historicalSourceCopy(got.message.id);
-    expect(await extractEnquiryById(old,{forceDocumentProcessing:true})).toEqual({items:0,requiresReview:true});
-    expect((await db.enquiry.findUniqueOrThrow({where:{id:old}})).reviewReason).toMatch(/more than one attachment claims the same image/i);
+    const historical=await db.enquiry.findUniqueOrThrow({where:{id:old}}),job=await db.backgroundJob.findFirstOrThrow({where:{idempotencyKey:"extract:"+old}});
+    expect(await processJob(job.id,"historical-cid")).toMatchObject({parked:true});
+    expect(await db.enquiry.findUniqueOrThrow({where:{id:old}})).toEqual(historical);
+    const oldSource=await db.message.findFirstOrThrow({where:{enquiryId:old}});
+    expect(JSON.parse(oldSource.rawMeta??"{}").authoredInlineAttachmentAmbiguous).toBe(true);
     expect(await db.documentPackage.count({where:{enquiryId:old}})).toBe(0);
     expect(await db.enquiryItem.count({where:{enquiryId:old}})).toBe(0);
     expect(await db.outboundMessage.count()).toBe(0);

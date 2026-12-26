@@ -8,7 +8,7 @@ import { currentInventoryCoverage } from "../src/lib/inventory/currentCoverage";
 import { applyInventoryCheck } from "../src/lib/inventory/check";
 import { reserveQuotationStock } from "../src/lib/inventory/reservations";
 import { runWithTenant } from "../src/lib/tenant";
-import { runSourcingForItem } from "../src/lib/sourcing/engine";
+import { expectRetiredEffectParked } from "./fixtures/parked-legacy-effect";
 import { queueSupplierSearch } from "../src/lib/workflow/queueSupplierSearch";
 import { supplierSearchEligibility, type SupplierSearchLine } from "../src/lib/workflow/supplierSearchEligibility";
 
@@ -77,7 +77,7 @@ describe("ENQ-2026-0061 stock coverage and actual supplier control", () => {
 });
 
 describe.skipIf(process.env.SKIP_TEST_DB === "1")("inventory and sourcing service integration", () => {
-  it("checks reserved, stale and compatible stock, queues the uncovered line and prevents concurrent double reservation", async () => {
+  it("checks reserved, stale and compatible stock, denies retired sourcing and prevents concurrent double reservation", async () => {
     const organization = await rawDb.organization.create({ data: {
       slug: `stock-coverage-${randomUUID()}`, name: "Stock coverage regression", inventoryConfiguredAt: new Date(),
     }});
@@ -89,9 +89,9 @@ describe.skipIf(process.env.SKIP_TEST_DB === "1")("inventory and sourcing servic
           enquiryId: enquiry.id, description: data.description, category: data.category, size: data.size,
           material: data.material, standard: data.standard, grade: "WPB", quantity: 23, unit: "pcs",
         } });
-        expect(await queueSupplierSearch(demand.id)).toMatchObject({ ok: true });
-        expect((await db.enquiryItem.findUniqueOrThrow({ where: { id: demand.id } })).sourcingStatus).toBe("QUEUED");
-        expect((await runSourcingForItem(demand.id)).status).not.toBe("SKIPPED");
+        expect(await queueSupplierSearch(demand.id)).toMatchObject({ ok: false });
+        await expectRetiredEffectParked("RUN_SOURCING",{enquiryId:enquiry.id,enquiryItemId:demand.id});
+        expect(await db.enquiryItem.findUniqueOrThrow({where:{id:demand.id}})).toEqual(demand);
         expect(await applyInventoryCheck(demand.id)).toMatchObject({ outcome: { status: "NONE", fromStock: 0, toSource: 23 } });
         const product = await db.product.create({ data: {
           sku: "ELBOW-A234", name: data.description, category: "Pipe Fittings", size: data.size,

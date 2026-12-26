@@ -1,35 +1,58 @@
-import { execSync } from "node:child_process";
+import { existsSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const defaultDbUrl = "postgresql://postgres:postgres@127.0.0.1:5432/mfbmt_acceptance_e2e?schema=public";
-const dbUrl = process.env.ACCEPTANCE_DATABASE_URL?.trim() || defaultDbUrl;
-
-// Validate the disposable target before any suite can write. The default and
-// overrides must be local PostgreSQL and the database name must contain e2e.
-if (!/^postgres(ql)?:\/\/[^@]+@(127\.0\.0\.1|localhost)(:\d+)?\/[^?]*e2e[^?]*(\?|$)/i.test(dbUrl)) {
-  throw new Error("Acceptance must use a local disposable PostgreSQL database whose name contains e2e.");
+const root=dirname(dirname(fileURLToPath(import.meta.url)));
+const argumentsSet=new Set(process.argv.slice(2));
+if([...argumentsSet].some(arg=>!["--recording-only","--browser-only"].includes(arg))||argumentsSet.size>1)throw Error("Use npm run acceptance [-- --recording-only|--browser-only].");
+const browserOnly=argumentsSet.has("--browser-only");
+const recordingOnly=argumentsSet.has("--recording-only");
+const dbUrl=process.env.ACCEPTANCE_DATABASE_URL?.trim()||"postgresql://postgres:postgres@127.0.0.1:5432/mfbmt_test_acceptance_e2e?schema=public";
+const db=new URL(dbUrl);
+// Vitest uses isolated per-file databases derived from this local target. The
+// browser preparer recreates only the explicitly named disposable E2E database.
+if(!["postgresql:","postgres:"].includes(db.protocol)||!["127.0.0.1","localhost"].includes(db.hostname)||!/^\/[a-z0-9_]+$/i.test(db.pathname)||!/e2e/i.test(db.pathname)||!/test/i.test(db.pathname)||(db.searchParams.get("schema")??"public")!=="public")throw Error("Acceptance requires local PostgreSQL, public schema and a disposable database name containing test and e2e.");
+const fence=resolve(root,"integration-net-fence.cjs").replaceAll("\\","/");
+const env={...process.env,NODE_ENV:"test",TEST_DATABASE_URL:dbUrl,TEST_E2E_DATABASE_URL:dbUrl,ARGUS_TRANSPORT:"recording",
+  AI_PROVIDER:"none",AI_API_KEY:"",OPENAI_API_KEY:"",GEMINI_API_KEY:"",GOOGLE_API_KEY:"",WEB_SEARCH_PROVIDER:"none",TAVILY_API_KEY:"",SERPER_API_KEY:"",BRAVE_SEARCH_API_KEY:"",
+  ARGUS_RESPONSES_API_KEY:"",ARGUS_CASE_GOVERNOR_KEY:"",AI_GOVERNOR_OPENAI_API_KEY:"",ARGUS_TEST_GEMINI_LIVE:"",E2E_OUTBOUND_MODE:"deny",E2E_OUTBOUND_ALLOWLIST:"",
+  E2E_EVIDENCE_DIR:join(root,"tmp-verify","argus-native-acceptance","screenshots"),CHECKPOINT_DISABLE:"1"};
+env.ARGUS_INTEGRATION_RECEIPT_DIR ||= mkdtempSync(join(tmpdir(),"argus-acceptance-"));
+if(!(env.NODE_OPTIONS??"").includes(fence))env.NODE_OPTIONS=(env.NODE_OPTIONS?env.NODE_OPTIONS+" ":"")+'--require="'+fence+'"';
+function run(label,args,environment=env){
+  console.log("\n> "+label);
+  const result=spawnSync(process.execPath,args,{cwd:root,stdio:"inherit",env:environment});
+  if(result.error)throw result.error;
+  if(result.status!==0)process.exit(result.status??1);
 }
-
-process.env.TEST_DATABASE_URL = dbUrl;
-process.env.TEST_E2E_DATABASE_URL = dbUrl;
-process.env.ARGUS_TRANSPORT = "recording";
-process.env.E2E_EVIDENCE_DIR = "tmp-verify/argus-overnight/screenshots";
-
-function run(command) {
-  console.log(`\n> ${command}`);
-  execSync(command, { stdio: "inherit", env: process.env });
-}
-
-run("npm run typecheck");
-// Drop, recreate and seed the isolated E2E database before the suites run. The
-// fixture and visual suites then write to this freshly prepared database.
-run("npx tsx tests/e2e/prepare.ts");
-run(
-  "npx vitest run tests/unattended-solver.test.ts tests/argus-generalization.test.ts tests/argus-unattended.test.ts tests/argus-adversarial.test.ts tests/pricing-recommendation.test.ts tests/argus-company-rounds.test.ts --testTimeout=300000",
-);
-run(
-  "npx vitest run tests/outlook-rfq-capture.test.ts tests/outlook-sent-items-sync.test.ts tests/assistant-original-quotes-link.test.ts tests/procurement-interruption-recovery.test.ts tests/procurement-independent-check-recovery.test.ts tests/procurement-independent-check-retry.test.ts tests/scheduled-processor.test.ts tests/supplier-reply-correlation.test.ts tests/outlook-counteroffer-enqueue-recovery.test.ts tests/outlook-counteroffer-transaction-recovery.test.ts tests/outlook-counteroffer-sync-cursor.test.ts tests/argus-mailbox-acceptance.test.ts tests/argus-split-mailbox-acceptance.test.ts tests/argus-supplier-selection.test.ts tests/argus-unattended-discovery.test.ts",
-);
-run("npx vitest run tests/argus-mailbox-settings.test.ts tests/argus-inbox-cursor-identity.test.ts tests/argus-mailbox-worker-cas.test.ts tests/argus-owner-mode-legacy-send.test.ts tests/argus-owner-mode-counteroffer.test.ts tests/argus-recurring-mailboxes.test.ts tests/argus-split-mailbox-send-permission.test.ts tests/argus-split-mailbox-sync.test.ts tests/microsoft-split-oauth.test.ts tests/argus-drawer-scope.test.ts tests/argus-mailbox-onboarding.test.ts tests/argus-send-pinned-sender.test.ts tests/argus-transport-pinned-sender.test.ts");
-run("npx vitest run tests/argus-assistant-timeline.test.ts tests/argus-gmail-settings-markup.test.ts tests/argus-gmail-split-cursor.test.ts tests/argus-gmail-split-routing.test.ts tests/argus-grouped-negotiation.test.ts tests/argus-page-fetch-budget.test.ts tests/gmail-split-oauth-persistence.test.ts tests/gmail-split-oauth.test.ts tests/order-lifecycle.test.ts");
-run("npx playwright test tests/e2e/assistant-original-quotes.spec.ts tests/e2e/argus-unattended.spec.ts tests/e2e/argus-redesign-visual.spec.ts tests/e2e/argus-approvals.spec.ts tests/e2e/argus-drawer.spec.ts");
-console.log("\nAcceptance completed.");
+const current=[
+  // Current native case ownership, source binding, retry, real recording transport,
+  // public research, current reply/negotiation and both commercial approvals.
+  "tests/procurement-responses-native.test.ts","tests/procurement-responses-whatsapp.test.ts","tests/procurement-responses-mixed-load.test.ts",
+  "tests/native-urgent-workbook-rfq.test.ts","tests/native-workbook-47-resume.test.ts","tests/native-incident-entrypoint.test.ts",
+  "tests/native-public-contact-shortlist-recording.test.ts","tests/native-hosted-research-alternative.test.ts","tests/native-hosted-research-cache-scope.test.ts","tests/native-hosted-contact-alternative.test.ts",
+  "tests/native-widened-public-search.test.ts","tests/native-research-tenant-stock-scope.test.ts","tests/native-internal-catalogue-evidence.test.ts",
+  "tests/native-rfq-transport-durability.test.ts","tests/native-rfq-definite-retry.test.ts","tests/native-preliminary-replacement.test.ts",
+  "tests/native-supplier-document-acceptance-parity.test.ts","tests/native-ordinary-exw-evidence.test.ts","tests/native-supplier-clarification.test.ts",
+  "tests/historical-executor-absence.test.ts","tests/retired-inbound-reply.test.ts","tests/zoho-retired-receipt.test.ts",
+  "tests/first-contact-provider-envelope.test.ts","tests/graph-sales-native-worker.test.ts","tests/native-body-schedule-parity.test.ts",
+  "tests/argus-split-mailbox-sync.test.ts","tests/argus-gmail-split-routing.test.ts","tests/argus-gmail-exact-procurement-sync.test.ts",
+  "tests/existing-tenant-native-consent.test.ts","tests/verified-outreach-owner.test.ts","tests/durable-outreach-grant.test.ts",
+  "tests/argus-mailbox-onboarding.test.ts","tests/argus-split-mailbox-send-permission.test.ts","tests/order-lifecycle.test.ts",
+];
+const browsers=["tests/e2e/acceptance.spec.ts","tests/e2e/onboarding.spec.ts","tests/e2e/permission-check.spec.ts","tests/e2e/enquiry-workspace.spec.ts","tests/e2e/sourcing-shortlist.spec.ts","tests/e2e/assistant-original-quotes.spec.ts","tests/e2e/negotiation.spec.ts","tests/e2e/argus-drawer.spec.ts","tests/e2e/argus-approvals.spec.ts","tests/e2e/release.spec.ts"];
+for(const file of [...current,...browsers])if(!existsSync(join(root,file)))throw Error("Missing current acceptance contract: "+file);
+run("TypeScript current checkout",["node_modules/typescript/bin/tsc","--noEmit"]);
+if(!browserOnly){
+  run("Native recording acceptance (no real provider traffic)",["scripts/run-recording-tests.mjs",...current,"--testTimeout=300000"]);
+  console.log("\nRecording acceptance passed.");
+}else console.log("\nBrowser-only acceptance: recording tests were not run.");
+if(recordingOnly){console.log("Browser acceptance not run (--recording-only).");process.exit(0);}
+// Do not carry the React server condition into the Next browser server; it is
+// needed only while preparing the isolated fixture through the server imports.
+const prepareEnv={...env,NODE_OPTIONS:env.NODE_OPTIONS+" --conditions=react-server"};
+run("Prepare disposable browser fixture",["node_modules/tsx/dist/cli.mjs","tests/e2e/prepare.ts"],prepareEnv);
+run("Browser: current owner onboarding, navigation, privacy, access, approvals and original-evidence UI",["node_modules/@playwright/test/cli.js","test",...browsers],env);
+console.log(browserOnly?"\nSelected current browser acceptance passed (recording not run).":"\nNative recording and selected browser acceptance passed.");

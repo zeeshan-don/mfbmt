@@ -27,7 +27,7 @@ async function runFortySeven(bytes:Buffer){
  await tenant(()=>db.sourcingPolicy.create({data:{organizationId:org,pausedAt:pause,commercialWorkflow:"OWNER_APPROVAL",sourcingMode:"LEGACY_ENQUIRY",outreachEnabled:false}}));
  const consent=await nativeReadingPreview(actor);expect(consent?.status).toBe("AUTHORIZE");expect(await provisionNativeReading(actor,consent!.stamp,true)).toBe("READY");
  const paused=await pausedSalesReadingPreview(actor);expect(paused).not.toBeNull();expect(await provisionPausedSalesReading(actor,paused!.stamp,true)).toBe("READY");
- const cover="Dear sir, please quote the following items at your best price";
+ const cover="Please quote the items at the best price";
  const input=await tenant(()=>ingestInboundMessage({channel:"EMAIL",externalMessageId:randomUUID(),from:"first-buyer@fixture.invalid",to:sales,subject:"RFQ for materials",body:cover,nativeSalesOrigin:{provider:"GMAIL",address:sales,connectionId:con.id},attachments:[{filename:"request-material.xlsx",buffer:bytes}]}));
  const outcome=await tenant(()=>processInboundMessage(input.messageId));expect(outcome.outcome).toBe("neutral_case_created");const id=outcome.enquiryId!;
  const items=()=>tenant(()=>db.enquiryItem.findMany({where:{organizationId:org,enquiryId:id},orderBy:{lineNo:"asc"}}));

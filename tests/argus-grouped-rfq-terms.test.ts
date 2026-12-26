@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildRfqEmail } from "../src/lib/unattended/rounds";
+import { buildRfqEmail } from "../src/lib/unattended/historicalRfqRender";
 
 describe("grouped supplier RFQ with no confirmed destination", () => {
   it("asks for supply-only price, currency and lead time without making up delivery terms", () => {

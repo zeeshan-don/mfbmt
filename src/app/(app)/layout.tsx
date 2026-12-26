@@ -6,6 +6,7 @@ import { AppSidebar, MobileNav, MobileTabBar } from "@/components/nav";
 import { AskArgusLauncher } from "@/components/ask-argus-launcher";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { RealtimeRefresh } from "@/components/realtime-refresh";
+import { readWorkspaceAutomationReadiness } from "@/lib/automation/workspaceReadiness";
 import { AutomationStatusPill } from "@/components/automation-status-pill";
 import { canManageWorkspaceAutomation, getWorkspaceAutomationConfig } from "@/lib/automation/workspaceControls";
 import { isDemoMode } from "@/lib/env";
@@ -48,7 +49,7 @@ function AutomationStatus({
 
 export default async function AppLayout({ children, modal }: { children: React.ReactNode; modal: React.ReactNode }) {
   const user = await requireUser();
-  const [organization, unread, worker, beingSourced, pendingApprovals, automationConfig] = await Promise.all([
+  const [organization, unread, worker, beingSourced, pendingApprovals, automationConfig, automationReadiness] = await Promise.all([
     db.organization.findUnique({ where: { id: user.organizationId } }),
     db.notification.count({
       where: {
@@ -63,6 +64,7 @@ export default async function AppLayout({ children, modal }: { children: React.R
     }),
     user.role === "OWNER" ? db.approval.count({ where: { status: "PENDING" } }) : Promise.resolve(0),
     getWorkspaceAutomationConfig(user.organizationId),
+    readWorkspaceAutomationReadiness(user),
   ]);
 
   return (
@@ -91,7 +93,7 @@ export default async function AppLayout({ children, modal }: { children: React.R
               />
             </div>
             <div className="hidden min-w-0 items-center gap-3 lg:flex">
-              <AutomationStatusPill initialConfig={automationConfig} canManage={canManageWorkspaceAutomation(user)} />
+              <AutomationStatusPill initialConfig={automationConfig} readiness={automationReadiness} canManage={canManageWorkspaceAutomation(user)} />
               <AutomationStatus worker={worker} timeZone={user.organizationTimezone} beingSourced={beingSourced} />
             </div>
             <div className="flex shrink-0 items-center gap-2">
@@ -126,7 +128,7 @@ export default async function AppLayout({ children, modal }: { children: React.R
             </div>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-4 py-1.5 text-[11px] text-muted lg:hidden">
-            <AutomationStatusPill initialConfig={automationConfig} canManage={canManageWorkspaceAutomation(user)} />
+            <AutomationStatusPill initialConfig={automationConfig} readiness={automationReadiness} canManage={canManageWorkspaceAutomation(user)} />
             <AutomationStatus worker={worker} timeZone={user.organizationTimezone} beingSourced={beingSourced} />
           </div>
         </header>

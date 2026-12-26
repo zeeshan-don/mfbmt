@@ -1,3 +1,4 @@
+import {saveWorkspaceAutomationConfig} from "../src/lib/automation/workspaceControls";
 import {randomUUID} from "node:crypto";
 import {expect,it,vi} from "vitest";
 import {db,rawDb} from "../src/lib/db";
@@ -88,6 +89,7 @@ it.each(["AED","USD","missing-FX","stale-FX"] as const)("native V2 compares two 
   await db.appSetting.create({data:{key:"procurement.agent.v1",value:JSON.stringify(policy)}});
   await db.pricingRule.create({data:{type:"PERCENT_MARKUP",value:20,scope:"GLOBAL",isActive:true}});
   await db.sourcingPolicy.create({data:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:true,sourcingMode:"LEGACY_ENQUIRY",escalationJson:JSON.stringify({allowFreshSearch:false,optionInventoryBindings:bindings})}});
+  expect((await saveWorkspaceAutomationConfig({sourcing:"auto",mail:"auto",negotiation:"off"},{id:owner.id,label:"Fixture owner",role:"OWNER"},org)).config.mail).toBe("auto");
   if(scenario==="USD")await db.exchangeRate.create({data:{organizationId:org,base:"USD",quote:"AED",rate:3.7,source:"fixture rate",fetchedAt:new Date(Date.now()-1000)}});
   if(scenario==="stale-FX")await db.exchangeRate.create({data:{organizationId:org,base:"USD",quote:"AED",rate:3.7,source:"stale fixture rate",fetchedAt:new Date(Date.now()-25*3600000)}});
   const intake=await ingestInboundMessage({channel:"EMAIL",externalMessageId:randomUUID(),from:buyer,to:sales,subject:"Request for quotation",body:request,nativeSalesOrigin:{provider:"GMAIL",address:sales,connectionId:salesId}});

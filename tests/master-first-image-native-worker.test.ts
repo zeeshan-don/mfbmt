@@ -10,7 +10,7 @@ import {syncEmailIntake} from "../src/lib/email/sync";
 import {runWithTenant} from "../src/lib/tenant";
 import {runNextJob} from "../src/lib/workflow/process";
 import {getOwnerWorkQueue} from "../src/lib/workflow/ownerWorkQueue";
-import {assertIsolatedTestEnvironment} from "./acceptance/argus-flow";
+import { assertIsolatedTestEnvironment } from "./acceptance/isolated-environment";
 import {deriveIntakePolicy} from "../src/lib/procurement/defaultIntakePolicy";
 import {ingestInboundMessage} from "../src/lib/workflow/enquiry";
 import {seedPreCutoverClassifiedEnquiryForRegression} from "./fixtures/preCutoverClassifiedEnquiry";

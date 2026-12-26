@@ -159,13 +159,13 @@ function renderPdf(input: {
   });
 }
 
-export async function buildQuotationPdfBuffer(quotationId: string): Promise<{ ok: true; buffer: Buffer; recipient: string } | { ok: false; error: string }> {
-  const quotation = await db.customerQuotation.findUnique({
+export async function buildQuotationPdfBuffer(quotationId: string, client: import("@prisma/client").Prisma.TransactionClient = db): Promise<{ ok: true; buffer: Buffer; recipient: string } | { ok: false; error: string }> {
+  const quotation = await client.customerQuotation.findUnique({
     where: { id: quotationId },
     include: { items: {orderBy:{id:"asc"}}, enquiry: true },
   });
   if (!quotation) return { ok: false, error: "Quotation not found." };
-  const org = await db.organization.findUnique({ where: { id: quotation.organizationId } });
+  const org = await client.organization.findUnique({ where: { id: quotation.organizationId } });
   if (!org) return { ok: false, error: "Organization not found." };
   const { generateQuotationPdf } = await import("./quote");
   const buffer = await generateQuotationPdf({
@@ -217,14 +217,14 @@ export async function buildQuotationPdfBuffer(quotationId: string): Promise<{ ok
   return { ok: true, buffer, recipient: (quotation.customerEmail ?? "").trim() };
 }
 
-export async function buildPurchaseOrderPdfBuffer(purchaseOrderId: string): Promise<{ ok: true; buffer: Buffer; recipient: string } | { ok: false; error: string }> {
-  const po = await db.purchaseOrder.findUnique({
+export async function buildPurchaseOrderPdfBuffer(purchaseOrderId: string, client: import("@prisma/client").Prisma.TransactionClient = db): Promise<{ ok: true; buffer: Buffer; recipient: string } | { ok: false; error: string }> {
+  const po = await client.purchaseOrder.findUnique({
     where: { id: purchaseOrderId },
     include: { lines: { orderBy: { lineNo: "asc" } }, supplier: true, salesOrder: true },
   });
   if (!po) return { ok: false, error: "Purchase order not found." };
-  const shipment=await(await import("../procurement/partnerPurchase")).currentPurchaseShipment(db,po.organizationId,po);if(!shipment.ok)return {ok:false,error:shipment.error};
-  const org = await db.organization.findUnique({ where: { id: po.organizationId } });
+  const shipment=await(await import("../procurement/partnerPurchase")).currentPurchaseShipment(client,po.organizationId,po);if(!shipment.ok)return {ok:false,error:shipment.error};
+  const org = await client.organization.findUnique({ where: { id: po.organizationId } });
   if (!org) return { ok: false, error: "Organization not found." };
   const buffer = await renderPdf({
     title: "PURCHASE ORDER",

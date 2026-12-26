@@ -16,35 +16,15 @@ import { formatDate, formatDateInput, formatDateTime, timeAgo } from "@/lib/form
 import { TIMEZONE_OPTIONS } from "@/lib/timezones";
 import { Badge, Button, Card, CardHeader, Notice, PageHeader, inputClass, statusTone, textareaClass } from "@/components/ui";
 import { WhatsAppConnect } from "@/components/whatsapp-connect";
-import {
-  testIntegrationAction,
-  sendMailboxDeliveryCheckAction,
-  processPreviewJobsAction,
-  syncEmailNowAction,
-  saveOutlookPreferencesAction,
-  disconnectEmailAction,
-  saveOrganizationAction,
-  addExcludedContactAction,
-  removeExcludedContactAction,
-  savePricingRuleAction,
-  togglePricingRuleAction,
-  deletePricingRuleAction,
-  saveLimitsAction,
-  saveProcurementAutomationAction,
-  saveResearchBudgetPolicyAction,
-  saveProviderRateCardAction,
-  toggleProviderRateCardAction,
-  createUserAction,
-  toggleUserAction,
-  disconnectMailboxConnectionAction,
-} from "@/app/actions/settings";
+import { testIntegrationAction, sendMailboxDeliveryCheckAction, processPreviewJobsAction, syncEmailNowAction, saveOutlookPreferencesAction, disconnectEmailAction, saveOrganizationAction, addExcludedContactAction, removeExcludedContactAction, savePricingRuleAction, togglePricingRuleAction, deletePricingRuleAction, saveLimitsAction, saveResearchBudgetPolicyAction, saveProviderRateCardAction, toggleProviderRateCardAction, createUserAction, toggleUserAction, disconnectMailboxConnectionAction } from "@/app/actions/settings";
 import { CATEGORIES } from "@/lib/catalog/categories";
 import { storageDriver } from "@/lib/storage";
 import { getOrgLimits } from "@/lib/limits";
 import { BILLABLE_SERVICES, BILLING_UNITS } from "@/lib/sourcing/research/costs";
 import { ProfilesSection, type SavedProfile } from "@/components/profiles-section";
-import { getProcurementAutomationPolicy } from "@/lib/procurement/automation";
+
 import { ForwardingCredentialManager } from "@/components/forwarding-credential";
+import { nativeSupplierOutreachSetup } from "@/lib/procurement/durableOutreachOwner";
 import { saveVerifiedOutreachPolicyAction } from "@/app/actions/verified-outreach";
 import { STANDING_OUTREACH_POLICY_KEY, standingOutreachPolicySchema } from "@/lib/procurement/durableOutreachGrant";
 import { parseJson } from "@/lib/json";
@@ -107,7 +87,6 @@ export default async function SettingsPage({
     rateCards,
     profiles,
     customers,
-    automationPolicy,
   ] = await Promise.all([
       db.integration.findMany(),
       db.excludedContact.findMany({ orderBy: { createdAt: "desc" } }),
@@ -123,7 +102,6 @@ export default async function SettingsPage({
       db.providerRateCard.findMany({ orderBy: [{ active: "desc" }, { effectiveAt: "desc" }] }),
       db.savedProfile.findMany({ where: { organizationId: orgId }, orderBy: { createdAt: "desc" } }),
       db.customer.findMany({ where: { organizationId: orgId }, orderBy: { name: "asc" } }),
-      getProcurementAutomationPolicy(orgId),
         ]);
 
   // Text and image reading are separate capabilities. A stored text completion
@@ -149,7 +127,7 @@ export default async function SettingsPage({
   const verifiedPolicyRow=await db.appSetting.findUnique({where:{organizationId_key:{organizationId:orgId,key:STANDING_OUTREACH_POLICY_KEY}},select:{value:true}});
   const verifiedPolicy=standingOutreachPolicySchema.safeParse(parseJson(verifiedPolicyRow?.value??"",null));
   const verifiedProcurementMailbox=mailboxConnections.find(m=>m.organizationId===orgId&&m.role==="PROCUREMENT"&&m.status==="CONNECTED"&&["GMAIL","MICROSOFT365"].includes(m.provider));
-  const verifiedOutreachActive=verifiedPolicy.success&&verifiedPolicy.data.enabled&&Date.parse(verifiedPolicy.data.expiresAt)>Date.now();
+  const verifiedOutreachActive=(await nativeSupplierOutreachSetup(user)).status==="AUTHORIZED";
   const splitMailboxes = mailboxConnections.length > 0;
   const mailboxProviders = [
     { key: "GMAIL", label: "Gmail", route: "gmail", available: Boolean(env.GMAIL_CLIENT_ID && env.GMAIL_CLIENT_SECRET) },
@@ -302,6 +280,7 @@ export default async function SettingsPage({
             <Link href="/onboarding" className="inline-flex h-8 items-center rounded-control border border-line bg-surface px-2.5 text-xs text-ink hover:bg-elevated">
             Setup checklist
             </Link>
+            <Link href="/onboarding#commercial-draft-preparation" className="inline-flex h-8 items-center rounded-control border border-line bg-surface px-2.5 text-xs text-ink hover:bg-elevated">Edit commercial defaults</Link>
           </div>
         }
       />
@@ -794,8 +773,7 @@ export default async function SettingsPage({
       <section id="procurement" className="space-y-3">
         <h2 className="text-sm font-semibold text-ink">Procurement setup</h2>
         <p className="text-xs text-muted">
-          This section shows the configured supplier mailbox and which procurement actions may run without a
-          click. It reuses the company mailbox and the procurement automation policy.
+          This section shows the connected supplier mailbox. Current permission for automatic actions is managed by Automation Controls and verified outreach authorization.
         </p>
 
         <div className="grid gap-3 lg:grid-cols-2">
@@ -851,36 +829,7 @@ export default async function SettingsPage({
                       : "Connect a mailbox above before supplier email can be sent."}
                 </span>
               </li>
-              <li className="flex items-start gap-2">
-                <Badge tone={automationPolicy.autoCounteroffer ? "ok" : "neutral"}>
-                  {automationPolicy.autoCounteroffer ? "On" : "Off"}
-                </Badge>
-                <span>
-                  {automationPolicy.autoCounteroffer
-                    ? `One counteroffer is sent automatically with a ${automationPolicy.counterofferDiscountPct}% discount target.`
-                    : "Automatic counteroffers are off. You approve each counteroffer."}
-                </span>
-              </li>
-              <li className="flex items-start gap-2">
-                <Badge tone={automationPolicy.autoIndependentOutreach ? "ok" : "neutral"}>
-                  {automationPolicy.autoIndependentOutreach ? "On" : "Off"}
-                </Badge>
-                <span>
-                  {automationPolicy.autoIndependentOutreach
-                    ? `Independent price checks are sent automatically to up to ${automationPolicy.maxIndependentSuppliers} supplier(s).`
-                    : "Independent price checks are prepared but not sent automatically."}
-                </span>
-              </li>
-              <li className="flex items-start gap-2">
-                <Badge tone={automationPolicy.autoVerbalConfirmation ? "ok" : "neutral"}>
-                  {automationPolicy.autoVerbalConfirmation ? "On" : "Off"}
-                </Badge>
-                <span>
-                  {automationPolicy.autoVerbalConfirmation
-                    ? "A written confirmation request is sent automatically after a verbal deal is recorded."
-                    : "Written confirmation requests are prepared but you send each one."}
-                </span>
-              </li>
+              <li className="text-xs text-muted">See <Link href="/settings/automation" className="underline">Automation Controls</Link> and <a href="#verified-outreach" className="underline">verified supplier outreach authorization</a> for current permissions.</li>
             </ul>
           </Card>
         </div>
@@ -905,77 +854,6 @@ export default async function SettingsPage({
           </p>
         </Card>
 
-        <Card>
-          <CardHeader
-            title="Automatic actions"
-            description="These settings use the existing procurement policy. Approval is still required for anything not listed here."
-          />
-          <form action={saveProcurementAutomationAction} className="grid gap-4 px-4 py-4 sm:grid-cols-2">
-            <label className="flex items-start gap-2.5 rounded-lg border border-line bg-elevated px-3 py-3 text-xs leading-relaxed text-soft">
-              <input
-                type="checkbox"
-                name="autoCounteroffer"
-                defaultChecked={automationPolicy.autoCounteroffer}
-                className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
-              />
-              <span>
-                <span className="block font-semibold text-ink">Send one counteroffer automatically</span>
-                The counteroffer uses the discount target below and stays in the supplier thread.
-              </span>
-            </label>
-            <label className="block text-xs text-soft">
-              Counteroffer discount target (%)
-              <input
-                name="counterofferDiscountPct"
-                type="number"
-                min={0}
-                max={30}
-                defaultValue={automationPolicy.counterofferDiscountPct}
-                className={`${inputClass} mt-1 tabular`}
-              />
-            </label>
-            <label className="flex items-start gap-2.5 rounded-lg border border-line bg-elevated px-3 py-3 text-xs leading-relaxed text-soft">
-              <input
-                type="checkbox"
-                name="autoIndependentOutreach"
-                defaultChecked={automationPolicy.autoIndependentOutreach}
-                className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
-              />
-              <span>
-                <span className="block font-semibold text-ink">Send independent price checks automatically</span>
-                Ask other verified suppliers for a comparable price without a click.
-              </span>
-            </label>
-            <label className="block text-xs text-soft">
-              Maximum independent suppliers
-              <input
-                name="maxIndependentSuppliers"
-                type="number"
-                min={1}
-                max={5}
-                defaultValue={automationPolicy.maxIndependentSuppliers}
-                className={`${inputClass} mt-1 tabular`}
-              />
-            </label>
-            <label className="flex items-start gap-2.5 rounded-lg border border-line bg-elevated px-3 py-3 text-xs leading-relaxed text-soft sm:col-span-2">
-              <input
-                type="checkbox"
-                name="autoVerbalConfirmation"
-                defaultChecked={automationPolicy.autoVerbalConfirmation}
-                className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
-              />
-              <span>
-                <span className="block font-semibold text-ink">Request written confirmation automatically</span>
-                After a verbal deal is recorded, ask the verified supplier to confirm the terms in writing.
-              </span>
-            </label>
-            <div className="sm:col-span-2">
-              <Button size="sm" variant="primary">
-                Save procurement setup
-              </Button>
-            </div>
-          </form>
-        </Card>
       </section>
 
       <section id="verified-outreach" className="space-y-3">

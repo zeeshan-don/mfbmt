@@ -5,9 +5,9 @@ import {dkimSign} from "mailauth";
 import {vi} from "vitest";
 export const cols=["Line","Description","SKU","Specification","Qty","Unit","Available qty","MOQ","Pack size","Unit price","Currency","Lead time (days)","Deviations"];
 export const terms=()=>["Quotation: CONTROLLED-Q-111","Revision: 2","Deliver to: Controlled warehouse","Payment terms: Net 30 days","Valid until: "+new Date(Date.now()+7*86400000).toISOString().slice(0,10),"Freight: Included in unit price","Duty: Included in unit price","Tax: 0%","Lead time basis: Calendar days from receipt of PO"].join("\n");
-export async function fixtureQuotePdf(table:readonly(readonly string[])[]){
+export async function fixtureQuotePdf(table:readonly(readonly string[])[],ruled=true){
  const offsets=[30,80,350,520,1120,1190,1260,1370,1440,1530,1640,1720,1860,1980],doc=new PDFDocument({size:[2020,620],compress:false});const chunks:Buffer[]=[];const bytes=new Promise<Buffer>(resolve=>{doc.on("data",(v:Buffer)=>chunks.push(v));doc.on("end",()=>resolve(Buffer.concat(chunks)));});doc.fontSize(8).text("Quotation",30,25);
- const ys=Array.from({length:table.length+1},(_,i)=>65+i*38);for(const x of offsets)doc.moveTo(x,ys[0]).lineTo(x,ys.at(-1)!).stroke();for(const y of ys)doc.moveTo(offsets[0],y).lineTo(offsets.at(-1)!,y).stroke();
+ const ys=Array.from({length:table.length+1},(_,i)=>65+i*38);if(ruled){for(const x of offsets)doc.moveTo(x,ys[0]).lineTo(x,ys.at(-1)!).stroke();for(const y of ys)doc.moveTo(offsets[0],y).lineTo(offsets.at(-1)!,y).stroke();}
  for(const [i,r] of table.entries())for(const [k,v] of r.entries())doc.text(v,offsets[k]+4,ys[i]+8,{lineBreak:false});doc.end();return bytes;
 }
 const fixtureKeys=new Map<string,string>();

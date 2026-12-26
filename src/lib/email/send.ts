@@ -136,6 +136,7 @@ export async function sendEmail(input: {
   /** Split sender observed by the caller; this send must not change or drop it. */
   expectedSplitSender?: string;
   controlledSupplierOperation?:string;
+  nativeRfqOperation?:import("../procurement/nativeSupplierOperationGate").NativeRfqProviderScope;
   mailboxCheckId?: string;
   expectedMailboxCheckProvider?: "gmail" | "microsoft365";
 }): Promise<SendEmailResult> {
@@ -239,6 +240,7 @@ export async function sendEmail(input: {
       ).toString("base64url");
       const gmailBody: { raw: string; threadId?: string } = { raw };
       if (input.threadId && (!isRoleGmail || splitReplyTo)) gmailBody.threadId = input.threadId;
+      if(input.nativeRfqOperation&&!await(await import("../procurement/nativeSupplierOperationGate")).verifyNativeRfqProviderScope(input.nativeRfqOperation,input.to,fromAddress,input.subject,input.text))return {ok:false,error:"The native RFQ recipient or source evidence changed; no email was sent."};
       providerSendStarted = true;
       const response = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
         method: "POST",
@@ -312,6 +314,7 @@ export async function sendEmail(input: {
       references: input.references,
     });
     const base64Mime = Buffer.from(mime).toString("base64");
+    if(input.nativeRfqOperation&&!await(await import("../procurement/nativeSupplierOperationGate")).verifyNativeRfqProviderScope(input.nativeRfqOperation,input.to,fromAddress,input.subject,input.text))return {ok:false,error:"The native RFQ recipient or source evidence changed; no email was sent."};
     providerSendStarted = true;
     const response = await fetch("https://graph.microsoft.com/v1.0/me/sendMail", {
       method: "POST",
@@ -358,6 +361,8 @@ export async function sendEmail(input: {
     if (!token) return { ok: false, error: "Zoho Mail needs to be reconnected in Settings." };
     const profile = await zohoMailboxProfile(token as string);
     if (!profile) return { ok: false, error: "Zoho Mail needs to be reconnected in Settings." };
+    const nativeRfqOperation=input.nativeRfqOperation;
+    if(nativeRfqOperation&&!await(await import("../procurement/nativeSupplierOperationGate")).verifyNativeRfqProviderScope(nativeRfqOperation!,input.to,fromAddress,input.subject,input.text))return {ok:false,error:"The native RFQ recipient or source evidence changed; no email was sent."};
     providerSendStarted = true;
     const result = await zohoSendEmail({
       token: token as string,

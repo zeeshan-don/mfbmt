@@ -2,8 +2,9 @@ import {randomUUID,createHash} from "node:crypto";
 import {expect,it,vi} from "vitest";
 import {rawDb,db} from "../src/lib/db";
 import {runWithTenant} from "../src/lib/tenant";
+import {runNextJob} from "../src/lib/workflow/process";
 import {caseRequestSource} from "../src/lib/procurement/responsesAgent";
-import {buildPlanPayload,freezeOutreachPlan,queuePlanAmendments} from "../src/lib/unattended/planning";
+import {buildPlanPayload,freezeOutreachPlan} from "../src/lib/unattended/planning";
 import {inspectCaseShortlist,selectCaseShortlist,projectCaseShortlist} from "../src/lib/procurement/caseShortlist";
 const enabled=process.env.ARGUS_SHORTLIST_TEST==="1";
 it.skipIf(!enabled)("lets different explicit selections choose a verified subset beyond the original top three, freezes only the choice, and blocks stale or unauthorized choices",async()=>{
@@ -23,7 +24,8 @@ it.skipIf(!enabled)("lets different explicit selections choose a verified subset
    const e=await db.enquiry.create({data:{publicRef:"ENQ-"+randomUUID(),channel:"EMAIL",conversationId:conv.id,contactId:customer.id,customerEmail:from,rawText:body,status:"SOURCING",classification:"RFQ"}});
    const m=await db.message.create({data:{conversationId:conv.id,channel:"EMAIL",externalMessageId:randomUUID(),fromAddress:from,toAddress:address,subject,body,bodyHash,classification:"RFQ",enquiryId:e.id,rawMeta:JSON.stringify({nativeSalesOrigin:{address,provider:"GMAIL",connectionId:mailbox.id}})}});
    const j={enquiryId:e.id,jobId:"fixture",attempt:1,workerId:"fixture"};const scope=await db.$transaction(tx=>caseRequestSource(tx,org,j));expect(scope.data).not.toBeNull();const v=scope.version;
-   await db.appSetting.create({data:{organizationId:org,key:"procurement.case.v2:"+e.id,value:JSON.stringify({version:v})}});
+   await db.appSetting.create({data:{organizationId:org,key:"procurement.case.v2:"+e.id,value:JSON.stringify({version:v,revision:1,calls:0,charge:0,last:"FIXTURE_SCOPE",history:[]})}});
+   await db.appSetting.create({data:{organizationId:org,key:"procurement.agent.run.v1:"+e.id,value:JSON.stringify({version:1,engine:"RESPONSES",sourceVersion:v,phase:"READING",calls:0,read:true,demand:true,stock:true,lastCode:"AGENT_FIRST_OWNS_CASE"})}});
    let lineNo=0;const eids=new Map<string,string>();
    for(const size of ["DN25","DN50"]){
     const l=await db.enquiryItem.create({data:{enquiryId:e.id,lineNo:++lineNo,description:"Gate valve "+size,size,material:"SS316",quantity:10,unit:"pcs",sourceKey:"responses:"+m.id+":"+size,matchedStockJson:JSON.stringify({engine:"RESPONSES",sourceVersion:v,coverage:{toSource:10,checkedAt:new Date().toISOString()}})}});
@@ -57,7 +59,9 @@ it.skipIf(!enabled)("lets different explicit selections choose a verified subset
    if(attempt===0){
     const f=await freezeOutreachPlan(e.id,null,async(_,plan)=>{expect(plan.suppliers.map(x=>x.supplierId)).toEqual([sup[k].id])},"recording",v);expect(f.createdMessages).toBe(1);
     const out=await db.sourcingMessage.findMany({where:{enquiryId:e.id,kind:"RFQ_INITIAL"}});expect(out.map(x=>x.recipient)).toEqual([sup[k].email]);expect(out[0].status).toBe("QUEUED");expect(out[0].body).toContain("DN25");expect(out[0].body).toContain("DN50");
-    await expect(queuePlanAmendments(e.id)).rejects.toThrow("SHORTLIST_AMENDMENT_REQUIRES_NEW_DECISION");
+    const retired=await db.backgroundJob.create({data:{organizationId:org,type:"SOURCING_ENQUIRY",payloadJson:JSON.stringify({enquiryId:e.id}),idempotencyKey:"retired-amend-"+e.id}});
+    expect(await runNextJob("retired-amend",{organizationId:org,types:["SOURCING_ENQUIRY"]})).toMatchObject({jobId:retired.id,outcome:"parked"});
+    expect(await db.sourcingMessage.findMany({where:{enquiryId:e.id,kind:"RFQ_INITIAL"}})).toEqual(out);
    }else{
     const chosenId=eids.get(view[0].lineId+":"+k)!;await db.sourcingCandidateEvidence.update({where:{id:chosenId},data:{createdAt:new Date(Date.now()-60*60*1000*72)}});
     await expect(db.$transaction(tx=>projectCaseShortlist(tx,org,e.id,v,def))).rejects.toThrow("SHORTLIST_STALE");

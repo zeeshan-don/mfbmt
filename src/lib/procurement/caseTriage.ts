@@ -12,11 +12,12 @@ import {enqueueJob} from "../workflow/jobs";
 import {nextNumber} from "../workflow/sequences";
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
 import {authoredQuoteRevisionEvidence} from "./caseQuoteRevision";
-import {currentCustomerDeliveryLocation,currentCustomerQuoteCurrency,rfqCustomerTermSourceSelect} from "../unattended/rfqCustomerTerms";
+import {currentCustomerDeliveryLocation,currentCustomerQuoteCurrency,currentCustomerDeliveryTarget,rfqCustomerTermSourceSelect} from "../unattended/rfqCustomerTerms";
 
 import {nativeIntakeEnabled,attachmentRequestSubject} from "./defaultIntakePolicy";
 import {caseRequestSource} from "./responsesAgent";
 import {caseOriginalGrantKey} from "./caseOriginalEvidence";
+import {soleBuyerWorkbookCover} from "./buyerOfficeRequestScope";
 import {scopeRetainedCustomerEmail,type StoredHtmlReplyScope} from "../email/inboundBody";
 import {readMailboxSetupState} from "../onboarding/readiness";
 import {getMailboxConfig} from "../email/mailboxes";
@@ -260,9 +261,12 @@ export async function recordCaseDisposition(tx:Tx,org:string,j:Job,source:{sourc
  // Carry an existing buyer's address into the commercial lifecycle only after a real demand verdict.
  // Never copy a model argument, Reply-To, a thread participant, a supplier, or an unverified first contact.
  let verifiedCustomer:string|undefined;
- let deliveryLocation:string|undefined,currency:string|undefined;
+ let deliveryLocation:string|undefined,currency:string|undefined,requestedDeliveryTimeframe:string|undefined,deliveryDate:Date|undefined,urgency:string|undefined;
  if(active&&!mark.headerContentOnly){
-  const m=await readSource(tx,org,source.sourceId),e=await tx.enquiry.findFirst({where:{id:j.enquiryId,organizationId:org},select:{contactId:true,customerEmail:true,currency:true,deliveryLocation:true,...rfqCustomerTermSourceSelect}});
+  const m=await readSource(tx,org,source.sourceId),e=await tx.enquiry.findFirst({where:{id:j.enquiryId,organizationId:org},select:{contactId:true,customerEmail:true,currency:true,deliveryLocation:true,deliveryDate:true,requestedDeliveryTimeframe:true,urgency:true,...rfqCustomerTermSourceSelect}});
+  // This independently verified source requirement remains a nonbinding buyer
+  // target even for a first-time sender. It grants no buyer/send authority.
+  if(m?.channel==="EMAIL"&&e&&soleBuyerWorkbookCover(current.data)){const target=currentCustomerDeliveryTarget(e);if(target){if(e.deliveryDate&&e.deliveryDate.getTime()!==target.date.getTime()||e.requestedDeliveryTimeframe&&e.requestedDeliveryTimeframe!==target.phrase)throw Error("TRIAGE_COMMERCIAL_TERMS_CONFLICT");requestedDeliveryTimeframe=target.phrase;deliveryDate=target.date;urgency=target.urgent&&!e.urgency?"URGENT":undefined;}}
   if(m?.channel==="EMAIL"&&e?.contactId){
    const addr=parseEmailAddress(m.fromAddress);
    const contacts=addr?await tx.contact.findMany({where:{organizationId:org,email:{equals:addr,mode:"insensitive"}},select:{id:true,kind:true,email:true},take:2}):[];
@@ -275,8 +279,8 @@ export async function recordCaseDisposition(tx:Tx,org:string,j:Job,source:{sourc
    }
   }
  }
- await tx.enquiry.update({where:{id:j.enquiryId},data:{classification:active?"RFQ":neg?"BUSINESS_OTHER":"UNCLEAR",customerEmail:verifiedCustomer,deliveryLocation,currency,status:active?"EXTRACTING":neg?"IGNORED":"NEEDS_REVIEW",requiresReview:!active&&!neg}});
- await tx.sourcingEvent.create({data:{organizationId:org,enquiryId:j.enquiryId,type:"PROC_CASE_DISPOSITION",payloadJson:JSON.stringify({sourceId:source.sourceId,sourceVersion:current.version,disposition,quoteHash,...(deliveryLocation||currency?{authoredCommercialTerms:{deliveryLocation,currency}}:{}),...(revisionEvidence?{requestedDisposition:d.disposition,reason:"UNBOUND_AUTHORED_QUOTATION_REVISION"}:{})})}});
+ await tx.enquiry.update({where:{id:j.enquiryId},data:{classification:active?"RFQ":neg?"BUSINESS_OTHER":"UNCLEAR",customerEmail:verifiedCustomer,deliveryLocation,currency,requestedDeliveryTimeframe,deliveryDate,urgency,status:active?"EXTRACTING":neg?"IGNORED":"NEEDS_REVIEW",requiresReview:!active&&!neg}});
+ await tx.sourcingEvent.create({data:{organizationId:org,enquiryId:j.enquiryId,type:"PROC_CASE_DISPOSITION",payloadJson:JSON.stringify({sourceId:source.sourceId,sourceVersion:current.version,disposition,quoteHash,...(deliveryLocation||currency||requestedDeliveryTimeframe?{authoredCommercialTerms:{deliveryLocation,currency,requestedDeliveryTimeframe,deliveryDate}}:{}),...(revisionEvidence?{requestedDisposition:d.disposition,reason:"UNBOUND_AUTHORED_QUOTATION_REVISION"}:{})})}});
  return {ok:true,code:"TRIAGE_"+disposition,...(revisionEvidence?{reason:"UNBOUND_AUTHORED_QUOTATION_REVISION"}:{})};
 }
 // Only the reviewed workbook handoff service calls this inside its transaction after

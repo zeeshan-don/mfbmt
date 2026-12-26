@@ -8,8 +8,8 @@ import {ingestInboundMessage,processInboundMessage} from "../src/lib/workflow/en
 import {runNextJob} from "../src/lib/workflow/process";
 import {getRecordedTransportMessages,resetRecordedTransportMessages} from "../src/lib/unattended/transport";
 
-type Mode="retry"|"denied"|"paused"|"exhausted"|"revoked"|"case-exhausted"|"case-cumulative"|"provider-cap";
-it.each(["retry","denied","paused","exhausted","revoked","case-exhausted","case-cumulative","provider-cap"] as Mode[])("native public research recording via verified owner setup: %s",async mode=>{
+type Mode="retry"|"sourcing-off"|"denied"|"paused"|"exhausted"|"revoked"|"case-exhausted"|"case-cumulative"|"provider-cap";
+it.each(["retry","sourcing-off","denied","paused","exhausted","revoked","case-exhausted","case-cumulative","provider-cap"] as Mode[])("native public research recording via verified owner setup: %s",async mode=>{
  expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
  const org=(await rawDb.organization.create({data:{name:"Public research recording fixture",slug:"public-research-"+randomUUID()}})).id;
  const sales="sales@public-research.invalid",buyer="buyer@private-origin.invalid",intro="Please quote the following items.",body=[intro,"Description","Quantity","Unit","M12 x 50 hex bolt DIN 933 A2-70","40","PCS"].join("\n");
@@ -22,6 +22,7 @@ it.each(["retry","denied","paused","exhausted","revoked","case-exhausted","case-
  await db.sourcingPolicy.create({data:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false}});
  await db.appSetting.create({data:{organizationId:org,key:"commercial.limits",value:JSON.stringify({monthlyAiBudgetAed:30,webSearchEnabled:mode!=="denied"})}});
  const actor={id:owner.id,organizationId:org,role:"OWNER"};const preview=await nativeReadingPreview(actor);expect(preview).toMatchObject({status:"AUTHORIZE",webResearch:mode!=="denied"});expect(await provisionNativeReading(actor,preview!.stamp,true)).toBe("READY");
+ if(mode==="sourcing-off")await db.appSetting.create({data:{organizationId:org,key:"workspace.automation.controls.v1",value:JSON.stringify({sourcing:"off",mail:"auto",negotiation:"auto"})}});
  const policyRow=await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:"procurement.agent.v1"}}),originalPolicy=JSON.parse(policyRow.value);
  const caseCap=mode==="case-exhausted"?0.04:mode==="case-cumulative"?0.08:mode==="provider-cap"?0.12:null;
  if(caseCap!==null)await db.appSetting.update({where:{organizationId_key:{organizationId:org,key:policyRow.key}},data:{value:JSON.stringify({...originalPolicy,agentFirst:{...originalPolicy.agentFirst,maxUsd:caseCap}})}});
@@ -38,10 +39,10 @@ it.each(["retry","denied","paused","exhausted","revoked","case-exhausted","case-
   }
   const frame=JSON.parse(q.input.filter((v:{role?:string;content?:string})=>v.role==="user"&&v.content?.startsWith('{"task"')).at(-1).content),e=frame.events[0];
   const last=q.input.filter((v:{type?:string})=>v.type==="function_call_output").at(-1);if(last&&typeof last.output==="string")outcomes.push(JSON.parse(last.output));
-  const steps=["read_request","record_case_disposition","save_extracted_demand","get_inventory_coverage"],next=steps[calls.length]??((mode==="retry"||mode==="case-cumulative")&&hosted<2||restored&&hosted<1||mode!=="denied"&&calls.length===4||mode==="retry"&&calls.length===6?"research_public_supplier_leads":"wait");
+  const steps=["read_request","record_case_disposition","save_extracted_demand","get_inventory_coverage"],next=steps[calls.length]??((mode==="retry"||mode==="case-cumulative")&&hosted<2||restored&&hosted<1||!["denied","sourcing-off"].includes(mode)&&calls.length===4||mode==="retry"&&calls.length===6?"research_public_supplier_leads":"wait");
   const name=next==="wait"?"wait_for_case_event":"request_"+next;
   expect(q.tools.some((t:{name:string})=>t.name===name),JSON.stringify({next,calls,tools:q.tools.map((t:{name:string})=>t.name),recent:frame.facts.recent})).toBe(true);
-  if(mode==="denied"&&calls.length>=4)expect(q.tools.some((t:{name:string})=>t.name==="request_research_public_supplier_leads")).toBe(false);
+  if(["denied","sourcing-off"].includes(mode)&&calls.length>=4){expect(q.tools.some((t:{name:string})=>t.name==="request_research_public_supplier_leads")).toBe(false);expect(q.tools.some((t:{name:string})=>t.name==="request_research_supplier_candidates")).toBe(false);}
   const args:Record<string,unknown>=next==="wait"?{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"}:{caseEventId:e.id,caseSourceVersion:e.version};
   if(next==="record_case_disposition")Object.assign(args,{disposition:"DEMAND",sourceQuote:intro});
   if(next==="save_extracted_demand")Object.assign(args,{sourceId:e.id,bodyRows:[5]});
@@ -61,7 +62,7 @@ it.each(["retry","denied","paused","exhausted","revoked","case-exhausted","case-
  }
  const state=await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:"procurement.case.v2:"+id}}),events=await db.sourcingEvent.findMany({where:{organizationId:org,enquiryId:id},select:{type:true,payloadJson:true}}),usage=await db.aiUsage.findMany({where:{organizationId:org,enquiryId:id,jobType:"procurement.web.responses"},orderBy:{createdAt:"asc"}});
  console.log("NATIVE_PUBLIC_RESEARCH_RECEIPT "+JSON.stringify({mode,job:job.outcome,calls,hosted,outcomes:outcomes.map(x=>x.code),usage:usage.map(x=>({success:x.success,cost:x.estimatedCostUsd,input:x.inputTokens,output:x.outputTokens})),state:JSON.parse(state.value).last,events:events.filter(e=>e.type.includes("TOOL")).map(e=>JSON.parse(e.payloadJson))}));
- expect(await db.enquiryItem.count({where:{organizationId:org,enquiryId:id,retiredAt:null}})).toBe(1);expect(getRecordedTransportMessages()).toHaveLength(0);expect(await db.sourcingMessage.count({where:{organizationId:org,enquiryId:id}})).toBe(0);expect(await db.supplierOffer.count({where:{organizationId:org,enquiryItem:{enquiryId:id}}})).toBe(0);
+ expect(await db.enquiryItem.count({where:{organizationId:org,enquiryId:id,retiredAt:null}})).toBe(1);expect(getRecordedTransportMessages()).toHaveLength(0);expect(await db.customerQuotation.count()).toBe(0);expect(await db.salesOrder.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);expect(await db.sourcingMessage.count({where:{organizationId:org,enquiryId:id}})).toBe(0);expect(await db.supplierOffer.count({where:{organizationId:org,enquiryItem:{enquiryId:id}}})).toBe(0);
  expect(hosted).toBe(["retry","case-cumulative"].includes(mode)?2:["revoked","exhausted","case-exhausted","provider-cap"].includes(mode)?1:0);expect(usage).toHaveLength(hosted);
  if(mode==="retry"){expect(usage[0]).toMatchObject({success:false,inputTokens:0,outputTokens:0});expect(Number(usage[0].estimatedCostUsd)).toBeCloseTo(0.04456,8);expect(usage[1]).toMatchObject({success:true,inputTokens:45,outputTokens:11});expect(Number(usage[1].estimatedCostUsd)).toBeCloseTo(0.0102,8);expect(outcomes.filter(x=>x.code==="PUBLIC_CITATIONS_OBSERVED")).toHaveLength(2);expect(outcomes.filter(x=>x.code==="PUBLIC_CITATIONS_OBSERVED").map(x=>x.data)).toEqual([expect.objectContaining({cache:false,eligibility:"UNVERIFIED_RESEARCH_ONLY",recipientCount:0,sources:[expect.objectContaining({url:"https://catalogue-vendor.test/catalogue/metric"})]}),expect.objectContaining({cache:true})]);}
  if(mode==="provider-cap")expect(Number(usage[0].estimatedCostUsd)).toBeCloseTo(0.1002,8);

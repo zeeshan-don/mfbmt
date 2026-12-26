@@ -1,7 +1,7 @@
 import {setPublicPageFetcherForTests} from "../src/lib/sourcing/pages";
 import {linkedPublicCatalogues} from "../src/lib/procurement/hostedLeadBridge";
 import {createHash} from "node:crypto";
-import {freezeOutreachPlan,dispatchPendingForEnquiry} from "../src/lib/unattended/planning";
+import {freezeOutreachPlan} from "../src/lib/unattended/planning";
 import { enqueueJob } from "../src/lib/workflow/jobs";
 import { runNextJob } from "../src/lib/workflow/process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +12,7 @@ import { setSourcingClock } from "../src/lib/unattended/clock";
 import { saveSourcingPolicy } from "../src/lib/unattended/policy";
 import { discoverEnquiryLines } from "../src/lib/unattended/discovery";
 import { buildPlanPayload } from "../src/lib/unattended/planning";
-import { runUnattendedForEnquiry } from "../src/lib/unattended/orchestrator";
+
 import { webSearchAdapter } from "../src/lib/sourcing/adapters/web";
 import type { AdapterResult } from "../src/lib/sourcing/types";
 
@@ -152,7 +152,7 @@ describe("Argus unattended fresh supplier discovery", () => {
   try{await runWithTenant({organizationId:org,source:"test"},async()=>{await seedPolicy({allowFreshSearch:true});const {enquiry,item}=await seedEnquiry();const version="c".repeat(64),key="procurement.web.v1:"+"b".repeat(64),digest=createHash("sha256").update(JSON.stringify([enquiry.id,version,item.id])).digest("hex"),usage=await db.aiUsage.create({data:{organizationId:org,enquiryId:enquiry.id,jobType:"procurement.web.responses",model:"fixture",provider:"openai",success:true}});
    await db.appSetting.createMany({data:[{organizationId:org,key:"procurement.web.line.v1:"+digest,value:JSON.stringify({key})},{organizationId:org,key,value:JSON.stringify({status:"OBSERVED",enquiryId:enquiry.id,sourceVersion:version,lineIds:[item.id],usage:usage.id,sources:[url,bad].map(url=>({url,domain:new URL(url).hostname,retrievedAt:new Date().toISOString()}))})}]});
    const links=await linkedPublicCatalogues(db,org,enquiry.id,version,item.id);expect(links).toEqual([url,bad]);expect(await linkedPublicCatalogues(db,org,enquiry.id,"wrong",item.id)).toEqual([]);await discoverEnquiryLines(enquiry.id,{lineIds:[item.id],hostedListings:new Map([[item.id,links]])});
-   const plan=await buildPlanPayload(enquiry.id);expect(fetches).toContain(origin+"/contact");expect(plan.suppliers.map(s=>s.supplierEmail)).toEqual(["sales@gulfvalves.test"]);expect(searchSpy).not.toHaveBeenCalled();await freezeOutreachPlan(enquiry.id);await dispatchPendingForEnquiry(enquiry.id);const sends=await db.sourcingMessage.findMany({where:{enquiryId:enquiry.id,kind:"RFQ_INITIAL"}});expect(sends).toHaveLength(1);expect(sends[0]).toMatchObject({recipient:"sales@gulfvalves.test",status:"SENT"});expect(await db.supplierOffer.count()).toBe(0);});
+   const plan=await buildPlanPayload(enquiry.id);expect(fetches).toContain(origin+"/contact");expect(plan.suppliers.map(s=>s.supplierEmail)).toEqual(["sales@gulfvalves.test"]);expect(searchSpy).not.toHaveBeenCalled();await expect(freezeOutreachPlan(enquiry.id)).rejects.toThrow();expect(await db.sourcingMessage.count({where:{enquiryId:enquiry.id,kind:"RFQ_INITIAL"}})).toBe(0);expect(await db.supplierOffer.count()).toBe(0);});
   }finally{setPublicPageFetcherForTests(null);}
  });
 it("renews exact expired web proof append-only, rejects stale pages and requires proof for a changed email", async () => {
@@ -235,8 +235,8 @@ it("renews exact expired web proof append-only, rejects stale pages and requires
         });
       }
       const { enquiry } = await seedEnquiry();
-      const summary = await runUnattendedForEnquiry(enquiry.id);
-      expect(summary.discovery.qualifiedLines).toBe(1);
+      const summary = await discoverEnquiryLines(enquiry.id);
+      expect(summary.lines.filter(x=>x.qualified.length>0)).toHaveLength(1);
       expect(searchSpy).not.toHaveBeenCalled();
       const evidence = await rawDb.sourcingCandidateEvidence.findMany({ where: { enquiryId: enquiry.id } });
       expect(evidence.some((row) => row.source === "SEARCH")).toBe(false);
@@ -320,8 +320,8 @@ it("renews exact expired web proof append-only, rejects stale pages and requires
         }),
       );
 
-      const failedTick = await runUnattendedForEnquiry(enquiry.id);
-      expect(failedTick.discovery.qualifiedLines).toBe(0);
+      const failedTick = await discoverEnquiryLines(enquiry.id,{lineIds:[item.id]});
+      expect(failedTick.lines.filter(x=>x.qualified.length>0)).toHaveLength(0);
       expect(searchSpy).toHaveBeenCalledTimes(1);
       expect(searchSpy.mock.calls[0][0]).toHaveLength(1);
       expect((searchSpy.mock.calls[0][1] as { limits?: { maxSearchQueries?: number } }).limits?.maxSearchQueries).toBe(1);
@@ -397,8 +397,8 @@ it("renews exact expired web proof append-only, rejects stale pages and requires
         }),
       );
 
-      const recoveredTick = await runUnattendedForEnquiry(enquiry.id);
-      expect(recoveredTick.discovery.qualifiedLines).toBe(1);
+      const recoveredTick = await discoverEnquiryLines(enquiry.id,{lineIds:[item.id]});
+      expect(recoveredTick.lines.filter(x=>x.qualified.length>0)).toHaveLength(1);
       expect(searchSpy).toHaveBeenCalledTimes(2);
 
       const suppliers = await rawDb.supplier.findMany({ where: { organizationId: orgId } });
@@ -434,21 +434,12 @@ it("renews exact expired web proof append-only, rejects stale pages and requires
       expect(result.qualified[0]).toMatchObject({ supplierId: suppliers[0].id, supplierName: "Gulf Valve Works", vendorType: "PROSPECT" });
       expect(result.exclusionCount).toBeGreaterThanOrEqual(2);
 
-      const plan = await rawDb.sourcingOutreachPlan.findFirstOrThrow({ where: { enquiryId: enquiry.id } });
-      expect(plan.status).toBe("FROZEN");
-      const threads = await rawDb.supplierThread.findMany({ where: { enquiryId: enquiry.id } });
-      expect(threads).toHaveLength(1);
-      const messages = await rawDb.sourcingMessage.findMany({ where: { enquiryId: enquiry.id } });
-      expect(messages).toHaveLength(1);
-      expect(messages[0].threadId).toBe(threads[0].id);
-      expect(messages[0].recipient).toBe(suppliers[0].email);
-      expect(messages[0].status).toBe("SENT");
-
-      const tickWithExistingEvidence = await runUnattendedForEnquiry(enquiry.id);
-      expect(searchSpy).toHaveBeenCalledTimes(2);
-      expect(await rawDb.supplier.count({ where: { organizationId: orgId } })).toBe(1);
-      expect(await rawDb.supplierThread.count({ where: { enquiryId: enquiry.id } })).toBe(1);
-      expect(await rawDb.sourcingMessage.count({ where: { enquiryId: enquiry.id } })).toBe(1);
+      const plan = await buildPlanPayload(enquiry.id);
+      expect(plan.suppliers.map(s=>s.supplierEmail)).toEqual([suppliers[0].email]);
+      await expect(freezeOutreachPlan(enquiry.id)).rejects.toThrow();
+      expect(await rawDb.supplier.count({where:{organizationId:orgId}})).toBe(1);
+      expect(await rawDb.supplierThread.count({where:{enquiryId:enquiry.id}})).toBe(0);
+      expect(await rawDb.sourcingMessage.count({where:{enquiryId:enquiry.id}})).toBe(0);
     });
   }, 120_000);
 });

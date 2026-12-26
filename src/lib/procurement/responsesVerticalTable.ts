@@ -15,7 +15,7 @@ const named=(s:string)=>new RegExp("^(?:"+s+")$","i");
 const schemas:Schema[]=[
  {kind:"simple",stride:1,labels:[named("description|item description|product description|material description"),named("qty|quantity|order quantity|requested quantity"),named("unit|units|uom|unit of measure")]},
  {kind:"part-block",stride:1,labels:[named("manufacturer|make"),named("part number|part no\\.?|manufacturer part number"),named("description|item description|product description"),named("qty|quantity|order quantity")]},
- {kind:"fixed-code",stride:1,labels:[named("pr|purchase requisition|pr no\\.?"),named("code|item code|material code"),named("details|description|item description"),named("additional details|additional description|technical details"),named("qty|quantity|order quantity"),named("unit|uom|unit of measure"),named("plant|plant code|location")]},
+ {kind:"fixed-code",stride:1,labels:[named("pr|purchase requisition|pr no\\.?|line|line no\\.?|line number"),named("code|item code|material code"),named("details|description|item description"),named("additional details|additional description|technical details"),named("qty|quantity|order quantity"),named("unit|uom|unit of measure"),named("plant|plant code|location|site")]},
  {kind:"separate-specs",stride:1,labels:[named("pr no\\.?|purchase requisition number"),named("pr line item|purchase requisition line item"),named("bpn|buyer part number"),named("qty|quantity"),named("oum|uom|unit of measure"),named("descp|description|short description")]},
  {kind:"spaced-cost",stride:2,labels:[named("line|line no\\.?|line number"),named("item|item no\\.?|item number"),named("description|item description|product description"),named("order unit|unit of measure|uom"),named("order qty|order quantity"),named("unit cost|unit price"),named("line cost|line total")]}
 ];
@@ -63,8 +63,12 @@ export function parseVerticalDemandTable(body:string,options?:{hasQuotedHistory?
   if(!cleanProduct(description)||!qValid(quantity.text)||rows.length+unresolved.length>=80)return false;
   const sourceLines=[...new Set([...Array.from({length:end-start+1},(_,i)=>start+i+1),...extraLines.map(i=>i+1)])].sort((a,b)=>a-b);
   for(const i of extraLines)claim(i,i);
-  if(!procurementTableUnit(unit.text)){unresolved.push(sourceLine);for(const n of sourceLines)owners.push({sourceLine:n,owner:sourceLine});return true;}
-  rows.push({sourceLine,headerLine:first.index+1,quantitySpan:quantity.span,unitSpan:unit.span,description:normalize(description),quantityText:quantity.text,unitText:unit.text,sourceLines,rawText:sourceLines.map(n=>lines[n-1]).join("\n"),...(ambiguousTextOrderQuantityCell(quantity.text)?{quantityAmbiguous:true as const}:{}),...(identityFields&&literalCoreAlternatives?{identityFields,literalCoreAlternatives}:{} )});
+  const unitUnresolved=!procurementTableUnit(unit.text);
+  // A bounded literal code in an independently positioned dedicated UOM column
+  // is retained as unknown, not normalized. Inline/ambiguous tokens or
+  // commercial currencies/headers still cannot establish an order unit.
+  if(unitUnresolved&&!(first.schema.kind!=="part-block"&&unit.span.sourceLine!==quantity.span.sourceLine&&/^[A-Z][A-Z0-9./-]{1,11}$/.test(unit.text)&&!signature.test(unit.text)&&!footer.test(unit.text)&&!history.test(unit.text)&&!untrusted.test(unit.text)&&!administrative.test(unit.text)&&!/^(?:AED|USD|EUR|GBP|INR|SAR|OMR|QAR|BHD|KWD|CNY|JPY|MOQ|RFQ|PRICE|QTY|UNIT|TOTAL|TAX|VAT|UNKNOWN|MISSING|NONE|NULL|UNSET|PLEASE|REGARDS|DELIVERY|THANKS|TBD|TBC)$/i.test(unit.text))){unresolved.push(sourceLine);for(const n of sourceLines)owners.push({sourceLine:n,owner:sourceLine});return true;}
+  rows.push({sourceLine,headerLine:first.index+1,quantitySpan:quantity.span,unitSpan:unit.span,description:normalize(description),quantityText:quantity.text,unitText:unit.text,sourceLines,rawText:sourceLines.map(n=>lines[n-1]).join("\n"),...(unitUnresolved?{unitUnresolved:true as const}:{}),...(ambiguousTextOrderQuantityCell(quantity.text)?{quantityAmbiguous:true as const}:{}),...(identityFields&&literalCoreAlternatives?{identityFields,literalCoreAlternatives}:{} )});
   for(const n of sourceLines)owners.push({sourceLine:n,owner:sourceLine});
   return true;
  }

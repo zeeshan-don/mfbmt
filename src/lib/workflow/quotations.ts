@@ -410,6 +410,7 @@ export async function updateQuotationLineTechnical(input: {
 }): Promise<{ ok: boolean; error?: string }> {
   const quotation = await db.customerQuotation.findUnique({ where: { id: input.quotationId } });
   if (!quotation) return { ok: false, error: "Quotation not found." };
+  if(await db.appSetting.count({where:{organizationId:quotation.organizationId,key:{in:["procurement.stock.quote.v1:"+quotation.id,"procurement.partner.quote.v1:"+quotation.id,"procurement.case.v2:"+quotation.enquiryId]}}}))return {ok:false,error:"Verified native quotation terms are bound to source evidence. Update company terms and prepare a new verified draft instead."};
   if (quotation.status !== "DRAFT" && quotation.status !== "AWAITING_APPROVAL") {
     return { ok: false, error: "Technical terms can only be edited before approval. Create a new revision instead." };
   }
@@ -453,6 +454,7 @@ export async function updateQuotationCommercialTerms(input: {
 }): Promise<{ ok: boolean; error?: string }> {
   const quotation = await db.customerQuotation.findUnique({ where: { id: input.quotationId } });
   if (!quotation) return { ok: false, error: "Quotation not found." };
+  if(await db.appSetting.count({where:{organizationId:quotation.organizationId,key:{in:["procurement.stock.quote.v1:"+quotation.id,"procurement.partner.quote.v1:"+quotation.id,"procurement.case.v2:"+quotation.enquiryId]}}}))return {ok:false,error:"Verified native quotation terms are bound to source evidence. Update company terms and prepare a new verified draft instead."};
   if (quotation.status !== "DRAFT" && quotation.status !== "AWAITING_APPROVAL") {
     return { ok: false, error: "Commercial terms can only be changed before approval. Create a new revision instead." };
   }
@@ -548,12 +550,15 @@ export async function updateQuotationLinePrice(input: {
   reason?: string | null;
   userId: string;
   actorLabel: string;
+  expectedVersion?:number;
+  expectedApprovalHash?:string;
 }): Promise<{ ok: boolean; error?: string }> {
   const quotation = await db.customerQuotation.findUnique({
     where: { id: input.quotationId },
     include: { items: true },
   });
   if (!quotation) return { ok: false, error: "Quotation not found." };
+  if(await db.appSetting.count({where:{organizationId:quotation.organizationId,key:{in:["procurement.stock.quote.v1:"+quotation.id,"procurement.partner.quote.v1:"+quotation.id,"procurement.case.v2:"+quotation.enquiryId]}}}))return (await import("../procurement/ownerNativeQuoteEdit")).editNativeQuotePrice(input);
   if (quotation.status !== "DRAFT" && quotation.status !== "AWAITING_APPROVAL") {
     return { ok: false, error: "This quotation can no longer be edited. Create a new version instead." };
   }

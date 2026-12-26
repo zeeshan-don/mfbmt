@@ -51,27 +51,10 @@ export async function resumeDeepResearchAction(_formData: FormData) {
 }
 
 export async function markResearchCandidateAction(formData: FormData) {
-  const user = await authorizeOwner();
-  if (!user) redirect("/login");
-  const candidateId = str(formData.get("candidateId"));
-  const decision = str(formData.get("decision"));
-  const candidate = await db.researchCandidate.findUnique({ where: { id: candidateId }, include: { run: true } });
-  if (!candidate) redirect("/sourcing?error=Supplier+candidate+not+found");
-  // Approval must go through approveResearchCandidateAction, which enforces the
-  // technical qualification. This endpoint can only clear or apply the review
-  // marker, never bypass a failed/unknown match.
-  const status = decision === "IRRELEVANT" ? "IRRELEVANT" : "NEW";
-  await db.researchCandidate.update({ where: { id: candidate.id }, data: { status } });
-  await writeAudit({
-    actorId: user.id,
-    actorLabel: user.name,
-    action: "sourcing.deep_research.candidate_marked",
-    entityType: "ResearchCandidate",
-    entityId: candidate.id,
-    meta: { status, canonicalName: candidate.canonicalName },
-  });
-  revalidateOrgPath(user.organizationId, `/sourcing/${candidate.run.enquiryItemId ?? ""}`);
-  redirect(`/sourcing/${candidate.run.enquiryItemId ?? ""}?deepCandidate=${candidate.id}`);
+  void formData;
+  const owner=await authorizeOwner();
+  if(!owner)redirect("/login");
+  redirect("/sourcing?error="+encodeURIComponent(RETIRED_PROCUREMENT_REASON));
 }
 
 export async function approveResearchCandidateAction(_formData: FormData) {

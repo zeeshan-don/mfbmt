@@ -1,22 +1,8 @@
 import { test, expect, type Page } from "@playwright/test";
-import fs from "node:fs";
-import path from "node:path";
 import { PrismaClient } from "@prisma/client";
+import { requireE2eDatabaseUrl } from "./e2e-database";
 
-const FIXTURE_PATH = path.join(process.cwd(), "tmp-verify", "argus-overnight", "visual-fixture.json");
-type VisualFixture = {
-  email: string;
-  password: string;
-  staff: { email: string; password: string } | null;
-  enquiryId: string;
-  orgId: string;
-  runId: string;
-};
-
-function loadFixture(): VisualFixture {
-  if (!fs.existsSync(FIXTURE_PATH)) throw new Error("Run the Argus unattended fixture suite first.");
-  return JSON.parse(fs.readFileSync(FIXTURE_PATH, "utf8")) as VisualFixture;
-}
+const fixture={orgId:"org_mfbmt",runId:"HISTORICAL-QA", email:"owner@mfbmt.local",password:"ChangeMe123!",staff:{email:"staff@mfbmt.local",password:"ChangeMe123!"}};
 
 async function login(page: Page, account: { email: string; password: string }) {
   await page.goto("/login");
@@ -31,10 +17,9 @@ async function login(page: Page, account: { email: string; password: string }) {
 }
 
 test.describe("Argus approvals experience", () => {
-  test("owner sees primary Approvals nav with live count, sections, bulk selection, previews, detail, dashboard summary and staff is restricted", async ({ page, isMobile }) => {
+  test("owner sees separate commercial approval sections, historical previews and blocked historical bulk actions; staff is restricted", async ({ page, isMobile }) => {
     test.setTimeout(180_000);
-    const fixture = loadFixture();
-    const db = new PrismaClient({ datasources: { db: { url: process.env.TEST_E2E_DATABASE_URL } } });
+    const db = new PrismaClient({ datasources: { db: { url: requireE2eDatabaseUrl() } } });
     let approvalId = "";
     let excludedId = "";
     try {
@@ -154,11 +139,9 @@ test.describe("Argus approvals experience", () => {
     const eligibleCheckbox = page.locator(`input[type="checkbox"][aria-label="Select approval ${approvalId}"]`);
     const excludedCheckbox = page.locator(`input[type="checkbox"][aria-label="Select approval ${excludedId}"]`);
     await expect(excludedCheckbox).toBeDisabled();
-    await eligibleCheckbox.check();
-    await expect(page.getByText(/1 selected/).first()).toBeVisible();
-    await expect(page.getByRole("button", { name: /Approve & Send selected \(1\)/ }).first()).toBeEnabled();
-    await eligibleCheckbox.uncheck();
-
+    // Old approval rows without a native source/version receipt are read-only.
+    await expect(eligibleCheckbox).toBeDisabled();
+    await expect(page.getByText(/previous procurement workflow is retired/i).first()).toBeVisible();
     // Secure PDF preview returns exact document bytes.
     const preview = await page.context().request.get(`/api/approvals/${approvalId}/preview`);
     expect(preview.status()).toBe(200);
@@ -172,7 +155,8 @@ test.describe("Argus approvals experience", () => {
     await page.goto(`/approvals/${approvalId}`);
     await expect(page.getByRole("heading", { name: "Customer quotation approval" })).toBeVisible();
     await expect(page.getByText("Expandable item prices").first()).toBeVisible();
-    await expect(page.getByRole("button", { name: "Approve & Send" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Approve & Send" })).toHaveCount(0);
+    await expect(page.getByText(/previous procurement workflow is retired/i).first()).toBeVisible();
     await expect(page.getByRole("link", { name: "Open PDF preview" })).toBeVisible();
     await expect(page.getByRole("link", { name: "Open email preview" })).toBeVisible();
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
@@ -184,6 +168,8 @@ test.describe("Argus approvals experience", () => {
       await page.goto("/approvals");
       await expect(page.getByRole("heading", { name: "Approvals", exact: true })).toHaveCount(0);
       await expect(page.locator('a[href="/approvals"]')).toHaveCount(0);
+      const denied=await page.context().request.get(`/api/approvals/${approvalId}/preview`);
+      expect(denied.status()).toBe(403);
     }
   });
 });

@@ -7,8 +7,9 @@ import { beforeEach,describe,it,expect,vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { extractEnquiry,finalizeItems } from "../src/lib/ai/extract";
 import { correspondenceExtraction } from "../src/lib/intake/procurementPacket";
-import { ingestInboundMessage,processInboundMessage,extractEnquiryById } from "../src/lib/workflow/enquiry";
+import { ingestInboundMessage,processInboundMessage } from "../src/lib/workflow/enquiry";
 import { db } from "../src/lib/db";
+import { processJob } from "../src/lib/workflow/process";
 import { prepareCustomerPriceReply } from "../src/lib/pricing/customerPriceReply";
 import { getRelevantCustomerPriceHistory } from "../src/lib/pricing/customerPriceHistory";
 
@@ -65,38 +66,34 @@ async function freshNative(body:string,html?:string){
  const id=result.enquiryId!,source=await db.$transaction(tx=>caseRequestSource(tx,"org_mfbmt",{enquiryId:id,jobId:"",attempt:0,workerId:""}));
  return {messageId,id,source};
 }
-async function assertNewOnly(id:string,messageId:string){
-  const status=await extractEnquiryById(id,{skipAutoSourcing:true});
-  const rows=await db.enquiryItem.findMany({where:{enquiryId:id,retiredAt:null}});
-  expect(rows.map(({quantity,description})=>[quantity,description])).toEqual([[16,fresh]]);
-  const enquiry=await db.enquiry.findUniqueOrThrow({where:{id}});
-  expect(enquiry.deliveryDate).toBeNull();
-  expect(enquiry.responseDeadline).toBeNull();
-  expect(enquiry.rawText).toContain(historical);
-  expect((await db.message.findUniqueOrThrow({where:{id:messageId}})).body).toContain("999");
-  expect(status.items).toBe(1);
-  expect(await db.outboundMessage.count()).toBe(0);
+async function assertRetainedOnly(id:string,messageId:string){
+ const enquiry=await db.enquiry.findUniqueOrThrow({where:{id}}), message=await db.message.findUniqueOrThrow({where:{id:messageId}});
+ const job=await db.backgroundJob.findFirstOrThrow({where:{idempotencyKey:"extract:"+id}});
+ expect(await processJob(job.id,"historical-scope-regression")).toMatchObject({parked:true});
+ expect(await db.enquiry.findUniqueOrThrow({where:{id}})).toEqual(enquiry);
+ expect(await db.message.findUniqueOrThrow({where:{id:messageId}})).toEqual(message);
+ expect(await db.enquiryItem.count({where:{enquiryId:id}})).toBe(0);
+ expect(vi.mocked(extractEnquiry)).not.toHaveBeenCalled();
+ expect(await db.outboundMessage.count()).toBe(0);
 }
 describe("current customer demand is separate from archived thread history",()=>{
-  it("reads current authored body while preserving the archived quote and its metadata",async()=>{
+  it("preserves a historical authored body and quoted metadata without re-extracting it",async()=>{
     const {messageId,intake}=await historicalFixture(current+forwarded);
     expect(intake.enquiryId).toBeTruthy();
-    await assertNewOnly(intake.enquiryId!,messageId);
-    const extractionCalls=vi.mocked(extractEnquiry).mock.calls;
-    expect(extractionCalls[0][0].text).toContain(fresh);
-    expect(extractionCalls[0][0].text).not.toContain(historical);
+    await assertRetainedOnly(intake.enquiryId!,messageId);
+    expect((await db.message.findUniqueOrThrow({where:{id:messageId}})).body).toContain(historical);
   });
-  it("reads an explicitly requested new attachment on a forward without copying previous dates or rows",async()=>{
+  it("preserves an explicitly requested new attachment and does not write historical dates or rows",async()=>{
     const {messageId,intake}=await historicalFixture("Please quote only the attached new schedule."+forwarded,{csv:true,subject:"Fwd: purchase request"});
     expect(intake.enquiryId).toBeTruthy();
-    await assertNewOnly(intake.enquiryId!,messageId);
+    await assertRetainedOnly(intake.enquiryId!,messageId);
     expect((await db.attachment.findMany({where:{messageId}})).map(r=>r.filename)).toEqual(["new-demand.csv"]);
   });
-  it("ignores a marked historical HTML table while reading the known new text",async()=>{
+  it("preserves marked historical HTML without creating rows",async()=>{
     const {messageId,intake}=await historicalFixture("",{html:"<p>"+current+"</p>"+q});
     expect(intake.enquiryId).toBeTruthy();
-    await assertNewOnly(intake.enquiryId!,messageId);
-    expect(vi.mocked(extractEnquiry).mock.calls[0][0].documents).toEqual([]);
+    await assertRetainedOnly(intake.enquiryId!,messageId);
+    expect((await db.message.findUniqueOrThrow({where:{id:messageId}})).body).toContain(fresh);
   });
   it("blocks a fresh unprovisioned message without legacy extraction",async()=>{
     const key=randomUUID(),from=key+"@example.invalid";
@@ -117,7 +114,7 @@ describe("current customer demand is separate from archived thread history",()=>
     // A real previously classified copy of the conflict also remains held on
     // the old extraction path; it never invokes a model on ambiguous content.
     const legacy=await historicalFixture(plain,{html:"<p>"+current+"</p>"+q});
-    expect(await extractEnquiryById(legacy.intake.enquiryId,{forceDocumentProcessing:true})).toEqual({items:0,requiresReview:true});
+    await assertRetainedOnly(legacy.intake.enquiryId,legacy.messageId);
     expect(vi.mocked(extractEnquiry)).not.toHaveBeenCalled();
   });
   it("gives the elected native agent only current authored text, not earlier products or dates",async()=>{
@@ -144,8 +141,7 @@ describe("current customer demand is separate from archived thread history",()=>
     // Controlled extraction supplies one eligible current item. The legacy
     // fallback would pass that item's material into pricing history anyway,
     // and may schedule an unintended alternative supplier job on stock miss.
-    await extractEnquiryById(id,{skipAutoSourcing:true});
-    const previous=await db.enquiryItem.findFirstOrThrow({where:{enquiryId:id}});
+    const previous=await db.enquiryItem.create({data:{enquiryId:id,description:fresh,quantity:16,unit:"pcs",specSource:"EXTRACTED"}});
     expect(previous.quantity).toBe(16);
     expect(await prepareCustomerPriceReply(id,true)).toBeNull();
     expect(getRelevantCustomerPriceHistory).not.toHaveBeenCalled();

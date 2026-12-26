@@ -2,11 +2,8 @@ import { assertIsolatedDatabaseUrl } from "./safety";
 import bcrypt from "bcryptjs";
 import { db } from "../lib/db";
 import { rawDb } from "../lib/db-base";
-import { runWithTenant, requireTenantId } from "../lib/tenant";
-import { ingestInboundMessage, processInboundMessage, extractEnquiryById } from "../lib/workflow/enquiry";
-import { runNextJob } from "../lib/workflow/process";
+import { runWithTenant,requireTenantId } from "../lib/tenant";
 import { recomputeOffersForItem } from "../lib/costing/evaluate";
-import { ensureSourcingApproval } from "../lib/workflow/approvals";
 import { writeAudit } from "../lib/audit";
 import { seedFastenerWalkthrough } from "./demo-fasteners";
 import { demoSeedProblem } from "../lib/demo-guard";
@@ -222,32 +219,9 @@ async function seedInside() {
     },
   });
 
-  const classicMessageId = "demo-inbound-classic-1";
-  const classicEnquiryRef = `ENQ-${new Date().getFullYear()}-9002`;
+  const classicEnquiryRef = "ENQ-"+new Date().getFullYear()+"-9002";
   await writeAudit({ action: "demo.seed_started", entityType: "System", entityId: "seed", actorLabel: "seed" });
-
-  // Each classic demo record is checked by its stable identity, so re-running the
-  // seed never duplicates it and never skips one that is missing.
-  if (!(await db.message.findFirst({ where: { externalMessageId: classicMessageId } }))) {
-    // Enquiry A — the exact scenario from the brief (ambiguous hammer and valve).
-    const messageA = await ingestInboundMessage({
-      channel: "WHATSAPP",
-      externalMessageId: classicMessageId,
-      from: "+971500000010",
-      fromName: "Al Noor Contracting (sample)",
-      body: "Please quote:\n10 hammers\n20 pcs SS316 elbow 1 inch\n5 industrial valves",
-      receivedAt: new Date(Date.now() - 45 * 60 * 1000),
-    });
-    await processInboundMessage(messageA.messageId);
-    const enquiryA = await db.message.findFirst({ where: { id: messageA.messageId }, select: { enquiryId: true } });
-    if (enquiryA?.enquiryId) {
-      await db.enquiry.update({ where: { id: enquiryA.enquiryId }, data: { isDemo: true } });
-      await extractEnquiryById(enquiryA.enquiryId);
-      await db.enquiryItem.updateMany({ where: { enquiryId: enquiryA.enquiryId }, data: { reviewStatus: "NEEDS_CLARIFICATION" } });
-    }
-
-  }
-
+  // Static, marked demonstration records only. The removed workflow is never executed.
   if (!(await db.enquiry.findFirst({ where: { publicRef: classicEnquiryRef } }))) {
     // Enquiry B — a complete specification so the supplier comparison has data.
     const enquiryB = await db.enquiry.create({
@@ -367,7 +341,6 @@ async function seedInside() {
     });
 
     await recomputeOffersForItem(itemB.id);
-    await ensureSourcingApproval(itemB.id);
 
     await writeAudit({
       action: "demo.seed_completed",
@@ -380,12 +353,6 @@ async function seedInside() {
 
   // The fastener-owner walkthrough is separate from the original demo records.
   await seedFastenerWalkthrough(db);
-
-  // Drain any jobs queued by the demo pipeline so the demo state is complete.
-  for (let i = 0; i < 25; i += 1) {
-    const ran = await runNextJob("seed-worker");
-    if (!ran.ran) break;
-  }
 
   console.log("Seed complete.");
   console.log("Demo accounts: owner@mfbmt.local and staff@mfbmt.local (password is shown only on the demo sign-in page).");

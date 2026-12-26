@@ -6,6 +6,8 @@ import { parseJson } from "@/lib/json";
 import { formatMoney, timeAgo, truncate } from "@/lib/format";
 import { Badge, Button, ButtonLink, Card, CardHeader, Notice, PageHeader } from "@/components/ui";
 import { nativeApprovalBlock } from "@/lib/procurement/nativeApprovalGate";
+import { editSupplierDraftCoverNoteAction } from "@/app/actions/supplierDraftCoverNote";
+import { supplierCoverNote, supplierAcknowledgementNote, hasSupplierCoverNote } from "@/lib/commercial/supplierDraftCoverNote";
 import { approveAndSendAction, decideApprovalAction } from "@/app/actions/approvals";
 
 export const dynamic = "force-dynamic";
@@ -72,6 +74,7 @@ export default async function ApprovalDetailPage({
         description={`${String(payload.quoteNumber ?? payload.poNumber ?? payload.invoiceNumber ?? payload.description ?? approval.type)} · requested ${timeAgo(approval.createdAt, tz)}`}
       />
 
+      {po && approval.status==="PENDING" && !releaseBlock && approval.contentHash && !hasSupplierCoverNote(po.supplierNotes) ? <Card><CardHeader title="Edit supplier purchase draft" description="Add one standard administrative note. Verified recipient, products, quantities, prices and terms stay unchanged. A fresh approval is required. Material changes need newly verified supplier terms and a new purchase draft; requesting changes does not itself send anything."/><form action={editSupplierDraftCoverNoteAction} className="space-y-3 p-4"><input type="hidden" name="approvalId" value={approval.id}/><input type="hidden" name="contentHash" value={approval.contentHash}/><label className="block text-xs text-soft">Choose one administrative note<select name="note" className="block w-full rounded border border-line p-2" required><option value="THANK_YOU">{supplierCoverNote}</option><option value="ACKNOWLEDGE">{supplierAcknowledgementNote}</option></select></label><Button variant="secondary" type="submit">Add note and review new draft</Button></form></Card>:null}
       {flags.error ? <Notice tone="warn">{flags.error}</Notice> : null}
       {flags.sent ? <Notice tone="ok">Approved and sent. The recorded outbound payload and attachment are available in the outbound ledger.</Notice> : null}
 

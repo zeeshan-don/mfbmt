@@ -50,6 +50,10 @@ it.skipIf(process.env.ARGUS_INCIDENT_WORKER_TEST!=="1")("matches all exact workb
  await db.sourcingPolicy.update({where:{organizationId:org},data:{outreachEnabled:true}});
  await db.appSetting.update({where:{organizationId_key:{organizationId:org,key:"procurement.agent.v1"}},data:{value:JSON.stringify({enabled:true,processor:"OPENAI_RESPONSES",allowPublicResearch:true,allowNonbindingRfq:true})}});
  const outreach={...src,allowNonbindingRfq:true};
+ await db.appSetting.create({data:{organizationId:org,key:"workspace.automation.controls.v1",value:JSON.stringify({sourcing:"off",mail:"auto",negotiation:"auto"})}});
+ expect((await sourcingCall(org,j,outreach,"research_supplier_candidates",{lineIds:ids})).code).toBe("SUPPLIER_AUTOMATION_NOT_PERMITTED");
+ expect((await sourcingCall(org,j,src,"research_supplier_candidates",{lineIds:ids})).code).toBe("SUPPLIER_AUTOMATION_NOT_PERMITTED");
+ await db.appSetting.update({where:{organizationId_key:{organizationId:org,key:"workspace.automation.controls.v1"}},data:{value:JSON.stringify({sourcing:"auto",mail:"auto",negotiation:"auto"})}});
  expect((await sourcingCall(org,j,outreach,"research_supplier_candidates",{lineIds:ids})).code).toBe("PRELIMINARY_RESEARCH_ONLY");
  expect((await sourcingCall(org,j,outreach,"rank_supplier_candidates",{lineIds:ids})).code).toBe("NO_VERIFIED_SHORTAGE_FOR_THIS_GROUP");
  await db.sourcingPolicy.update({where:{organizationId:org},data:{pausedAt:new Date()}});

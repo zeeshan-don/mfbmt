@@ -8,6 +8,7 @@ import {saveSourcingPolicy} from "../src/lib/unattended/policy";
 import {discoverEnquiryLines} from "../src/lib/unattended/discovery";
 import {setPublicPageFetcherForTests} from "../src/lib/sourcing/pages";
 import {caseRequestSource} from "../src/lib/procurement/responsesAgent";
+import {isActiveV2Case} from "../src/lib/procurement/activeCaseOwnership";
 import {inspectCaseShortlist,selectCaseShortlist} from "../src/lib/procurement/caseShortlist";
 import type {AdapterResult} from "../src/lib/sourcing/types";
 import {getEnquiryCostRollup,enquiryCostCsv} from "../src/lib/usage";
@@ -120,7 +121,9 @@ describe("defect 3: multi-manufacturer shortlist above the standing recipient ca
     const fingerprint=createHash("sha256").update(JSON.stringify([m.organizationId,m.id,m.conversationId,m.channel,m.externalMessageId,m.fromAddress,m.toPhoneNumberId,m.receivedAt.toISOString(),m.bodyHash,m.subject,m.rawMeta,[]])).digest("hex");
     await db.appSetting.create({data:{organizationId:o,key:"procurement.case.triage.v1:"+e.id,value:JSON.stringify({v:1,sourceId:m.id,organizationId:o,enquiryId:e.id,fingerprint,state:"DEMAND",sourceVersion:(await db.$transaction(tx=>caseRequestSource(tx,o,j))).version,quoteHash:bh})}});
     const source=await db.$transaction(tx=>caseRequestSource(tx,o,j));expect(source.data?.triage,source.code).toBe("DEMAND");const v=source.version;
-    await db.appSetting.create({data:{organizationId:o,key:"procurement.case.v2:"+e.id,value:JSON.stringify({version:v})}});
+    await db.appSetting.create({data:{organizationId:o,key:"procurement.case.v2:"+e.id,value:JSON.stringify({version:v,revision:0,calls:0,charge:0,last:"READY",history:[]})}});
+    await db.appSetting.create({data:{organizationId:o,key:"procurement.agent.run.v1:"+e.id,value:JSON.stringify({version:1,engine:"RESPONSES",sourceVersion:v,phase:"READING",calls:0,read:true,lastCode:"AGENT_FIRST_OWNS_CASE"})}});
+    expect(await db.$transaction(tx=>isActiveV2Case(tx,o,e.id))).toBe(true);
     const sups=[];for(let i=0;i<13;i++)sups.push(await db.supplier.create({data:{name:"Industrial maker "+i,email:"sales@maker"+i+".invalid",status:"ACTIVE",identityStatus:"VERIFIED"}}));
     // 10 lines; supplier assignment chosen so the full selection uses 13 distinct suppliers, within-cap uses 12.
     const assign:number[][]=[[0,1],[2,3],[4,5],[6,7],[8,9],[10,11],[0,12],[1,2],[3,4],[5,6]];

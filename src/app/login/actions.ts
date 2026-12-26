@@ -4,6 +4,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { login } from "@/lib/auth";
 import { writeAudit } from "@/lib/audit";
+import { postAuthenticationDestination } from "@/lib/postAuthenticationDestination";
 
 export async function loginAction(formData: FormData) {
   const email = String(formData.get("email") ?? "").trim();
@@ -40,7 +41,5 @@ export async function loginAction(formData: FormData) {
     entityId: result.user.id,
   });
 
-  if (result.user.mustChangePassword) redirect("/account?first=1");
-  if (invited && result.user.role === "OWNER" && !result.user.organization.onboardingCompletedAt) redirect("/onboarding");
-  redirect("/");
+  redirect(postAuthenticationDestination(result.user));
 }

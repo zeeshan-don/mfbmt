@@ -11,7 +11,8 @@ import {
   resolveIndustrialCategory,
 } from "../src/lib/catalog/industrialSpec";
 import { parseFastenerSpec } from "../src/lib/fasteners/spec";
-import { runSourcingForItem } from "../src/lib/sourcing/engine";
+import { expectRetiredEffectParked } from "./fixtures/parked-legacy-effect";
+import { preliminarySupplierResearch } from "../src/lib/procurement/preliminarySupplierResearch";
 
 const ORG = "org_ogs";
 const created: string[] = [];
@@ -103,7 +104,7 @@ describe("bolting vocabulary and A194 nut grades", () => {
 });
 
 describe("service lines are not sourced", () => {
-  it("marks a service item as manual and does not create a search session", async () => {
+  it("parks historical service sourcing without changing the item or creating a search session", async () => {
     const result = await runWithTenant({ organizationId: ORG, source: "test" }, async () => {
       const enquiry = await db.enquiry.create({
         data: {
@@ -128,12 +129,14 @@ describe("service lines are not sourced", () => {
           missingFields: "[]",
         },
       });
-      const output = await runSourcingForItem(item.id);
+      const native=await preliminarySupplierResearch(db,ORG,[{id:item.id,description:item.description,quantity:item.quantity,unit:item.unit}]);
+      expect(native).toMatchObject({status:"PRELIMINARY_ONLY",groupedClarificationDrafts:[],qualifiedRecipients:0,sendAllowed:false,commercialUse:false});
+      expect(native.coverage).toEqual([expect.objectContaining({lineId:item.id,localCatalogueLeads:0,status:"PRODUCT_FAMILY_NOT_ESTABLISHED"})]);
+      await expectRetiredEffectParked("RUN_SOURCING",{enquiryId:enquiry.id,enquiryItemId:item.id});
       const stored = await db.enquiryItem.findUniqueOrThrow({ where: { id: item.id } });
-      return { output, stored, sessions: await db.searchSession.count({ where: { enquiryItemId: item.id } }) };
+      return { item, stored, sessions: await db.searchSession.count({ where: { enquiryItemId: item.id } }) };
     });
-    expect(result.output.status).toBe("SKIPPED");
-    expect(result.stored.sourcingStatus).toBe("NOT_REQUIRED");
+    expect(result.stored).toEqual(result.item);
     expect(result.sessions).toBe(0);
   });
 });

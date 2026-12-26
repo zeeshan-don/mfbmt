@@ -12,6 +12,7 @@ import { sourcingNow } from "../unattended/clock";
 import type { Role } from "../constants";
 import {
   canManageWorkspaceAutomation,
+  WORKSPACE_AUTOMATION_SETTING_KEY,
   deriveAutomationPreset,
   type WorkspaceAutomationConfig,
   type WorkspaceAutomationSaveResult,
@@ -20,8 +21,6 @@ import {
 } from "./workspaceControlsShared";
 
 export * from "./workspaceControlsShared";
-
-export const WORKSPACE_AUTOMATION_SETTING_KEY = "workspace.automation.controls.v1";
 
 const SUPPLIER_MAIL_KINDS = ["RFQ_INITIAL", "RFQ_AMENDMENT", "CLARIFICATION", "REMINDER"] as const;
 const SUPPLIER_NEGOTIATION_KINDS = ["NEGOTIATION"] as const;
@@ -224,6 +223,7 @@ export async function saveWorkspaceAutomationConfig(
   const haltSourcing = next.globalPaused || (previous.sourcing !== next.sourcing && next.sourcing === "off");
 
   const halted = await rawDb.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id"=${orgId} FOR UPDATE`;
     const org = await tx.organization.findUnique({ where: { id: orgId }, select: { status: true } });
     if (!org) throw new Error("Organization not found.");
     if (org.status !== "ACTIVE" && !next.globalPaused) {

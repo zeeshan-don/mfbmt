@@ -14,9 +14,10 @@ This record describes the local application, not a deployment. At admission the 
 
 ## Existing integration points
 
+- The native case worker (`src/lib/procurement/caseRuntime.ts`, `runAgentFirstCase`) owns current procurement execution. Its case frame and tools persist source versions, decisions, evidence and operations; the case Governor investigates bounded recoverable failures. The retired unattended, company-round and V1 executors do not run current cases. Historical identifiers, evidence and receipt reconciliation remain readable and auditable.
 - Source reconstruction: `src/lib/intake/bodyScheduleProof.ts`. It validates original body spans; compact numbered requests preserve printed serial, description, quantity and printed unit.
 - Row readiness for exact procurement: `src/lib/workflow/procurementReadiness.ts`. This is distinct from the narrow nonbinding lane in `src/lib/workflow/sourceBackedOptions.ts`.
 - Sourcing: `src/lib/unattended/vendorOptionsDiscovery.ts`, `discovery.ts`, `planning.ts`. Options-only evidence must not mark candidates exact-qualified.
-- Final request preparation checks: `src/lib/unattended/sourceOptionsHandoff.ts`; recorded-only dispatch: `sourceOptionsDispatch.ts`. Production dispatch, external receipt and delivery reconciliation require independent proof.
+- Native request preparation: `src/lib/procurement/responsesSourcing.ts` and `nativePreliminaryOptions.ts`. The exact native operation, active case ownership, current verified recipient and applicable owner grant are independently rechecked at dispatch. Production delivery and historical receipt reconciliation require independent proof.
 - Sales/purchase: `src/lib/workflow/quotations.ts`, `src/lib/unattended/resale.ts`. Preserve distinct approvals.
 - No production changes, credentials or real supplier contacts belong in the acceptance tests. Keep data-bearing replay records and provider traces out of public Git.

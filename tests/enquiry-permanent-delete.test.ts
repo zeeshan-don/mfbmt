@@ -3,12 +3,12 @@ import { afterEach, expect, it, vi } from "vitest";
 import { db, rawDb } from "../src/lib/db";
 import { runWithTenant } from "../src/lib/tenant";
 import { permanentlyDeleteEnquiry, ENQUIRY_DELETED_SKIP_REASON } from "../src/lib/enquiries/permanentDelete";
-import { runUnattendedTick } from "../src/lib/unattended/orchestrator";
-import { sweepCompanyRfqDispatch } from "../src/lib/unattended/companyDispatchRecovery";
+
+
 import { runNextJob } from "../src/lib/workflow/process";
 import { ingestInboundMessage } from "../src/lib/workflow/enquiry";
 import { configureRecordingTransport, getRecordedTransportMessages, resetRecordedTransportMessages } from "../src/lib/unattended/transport";
-import { assertIsolatedTestEnvironment } from "./acceptance/argus-flow";
+import { assertIsolatedTestEnvironment } from "./acceptance/isolated-environment";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -139,8 +139,8 @@ it("permanently deletes an enquiry with its queued supplier sends, jobs and depe
       const run = await runNextJob("perm-delete-test-worker");
       if (!run.ran) break;
     }
-    await sweepCompanyRfqDispatch({ allowOutbound: true });
-    await runUnattendedTick();
+    const stale=await db.backgroundJob.create({data:{type:"SOURCING_ENQUIRY",payloadJson:JSON.stringify({enquiryId:seeded.enquiryId}),idempotencyKey:"retired-deleted-"+seeded.enquiryId}});
+    expect(await runNextJob("deleted-retired-job",{organizationId,types:["SOURCING_ENQUIRY"]})).toMatchObject({jobId:stale.id,outcome:"parked"});
     const recorded = getRecordedTransportMessages().filter((m) => JSON.stringify(m).includes("DEL-1"));
     expect(recorded).toHaveLength(0);
     expect(await db.outboundMessage.count({ where: { relatedId: seeded.enquiryId, status: "SENT" } })).toBe(0);

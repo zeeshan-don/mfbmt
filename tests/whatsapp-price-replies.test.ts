@@ -160,9 +160,14 @@ describe("approved WhatsApp pricing", () => {
       },
     });
     const record = () => asOrg(() => processInboundMessage(followUp.id));
-    expect((await record()).outcome).toBe("formal_quotation_requested");
-    await record();
-    expect(await rawDb.notification.count({ where: { organizationId: org, type: "PRICE_REPLY_QUOTATION_REQUEST" } })).toBe(1);
+    const enquiriesBefore=await rawDb.enquiry.count({where:{organizationId:org}}),quotesBefore=await rawDb.customerQuotation.count({where:{organizationId:org}});
+    expect((await record()).outcome).toBe("agent_policy_held");
+    expect((await record()).outcome).toBe("agent_policy_held");
+    const retained=await rawDb.message.findUniqueOrThrow({where:{id:followUp.id}});
+    expect(retained).toMatchObject({organizationId:org,enquiryId:null,body:followUp.body,rawMeta:followUp.rawMeta,processingStatus:"NEEDS_REVIEW"});
+    expect(await rawDb.enquiry.count({where:{organizationId:org}})).toBe(enquiriesBefore);
+    expect(await rawDb.customerQuotation.count({where:{organizationId:org}})).toBe(quotesBefore);
+    expect(await rawDb.notification.count({ where: { organizationId: org, type: "PRICE_REPLY_QUOTATION_REQUEST" } })).toBe(0);
     expect(sendWhatsAppText).toHaveBeenCalledTimes(1);
   });
 

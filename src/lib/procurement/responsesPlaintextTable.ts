@@ -21,6 +21,8 @@ export type PlaintextTableRow = {
   /** Separate written short description and exact physical Item Text must survive the combined native display. */
   orderDescription?:string; technicalNote?:string; technicalConflicts?:Array<{field:string;reason:string}>; quantityAmbiguous?:true;
   originalColumns?:Array<{label:string;text:string;sourceLines:number[]}>;
+  /** Exact dedicated UOM cell was present, but not a recognized procurement unit. No normalized unit or firm offer is inferred. */
+  unitUnresolved?:true;
 };
 export type PlaintextDemandTable = {
   scope: "none" | "recognized" | "ambiguous";

@@ -30,18 +30,18 @@ import { mailboxAddressForRole, mailboxRoleForApprovalType } from "../email/mail
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
 
-export async function bindQuotationApproval(quotationId: string): Promise<{ ok: boolean; approvalId?: string; error?: string }> {
-  const quotation = await db.customerQuotation.findUnique({
+export async function bindQuotationApproval(quotationId: string, client: import("@prisma/client").Prisma.TransactionClient = db): Promise<{ ok: boolean; approvalId?: string; error?: string }> {
+  const quotation = await client.customerQuotation.findUnique({
     where: { id: quotationId },
     include: { items: {orderBy:{id:"asc"}}, enquiry: { select: { publicRef: true, organizationId: true } } },
   });
   if (!quotation) return { ok: false, error: "Quotation not found." };
-  const stockBlock=await stockQuoteBlock(db,quotation.organizationId,quotation.enquiryId,quotation.id);if(stockBlock)return {ok:false,error:stockBlock};
-  const org = await db.organization.findUnique({ where: { id: quotation.organizationId }, select: { email: true, name: true } });
+  const stockBlock=await stockQuoteBlock(client,quotation.organizationId,quotation.enquiryId,quotation.id);if(stockBlock)return {ok:false,error:stockBlock};
+  const org = await client.organization.findUnique({ where: { id: quotation.organizationId }, select: { email: true, name: true } });
   const recipient = (quotation.customerEmail ?? "").trim();
   const mailboxRole = mailboxRoleForApprovalType("CUSTOMER_QUOTATION");
-  const sender = (await mailboxAddressForRole(mailboxRole)) ?? (org?.email ?? "").trim();
-  const pdf = await buildQuotationPdfBuffer(quotation.id);
+  const sender = client===db ? (await mailboxAddressForRole(mailboxRole)) ?? (org?.email ?? "").trim() : (await client.mailboxConnection.findFirst({where:{organizationId:quotation.organizationId,role:"SALES",status:"CONNECTED"},select:{address:true}}))?.address ?? "";
+  const pdf = await buildQuotationPdfBuffer(quotation.id, client);
   if (!pdf.ok) return { ok: false, error: pdf.error };
   const attachmentHash = bufferHash(pdf.buffer);
   const hash = quotationContentHash({
@@ -141,12 +141,13 @@ export async function bindQuotationApproval(quotationId: string): Promise<{ ok: 
     expiresAt: quotation.validityDate,
     payload,
     riskNotes: warnings.join(" "),
+    client:client===db?undefined:client,
   });
   if (bound.created && quotation.status === "APPROVED") {
     // Approved content changed: the old approval was invalidated and a fresh
     // pending approval exists, so the quotation is no longer sendable until the
     // owner approves the new bound version.
-    await db.customerQuotation.update({
+    await client.customerQuotation.update({
       where: { id: quotation.id },
       data: { status: "AWAITING_APPROVAL", approvedAt: null, approvedById: null },
     });
@@ -160,22 +161,23 @@ export async function bindQuotationApproval(quotationId: string): Promise<{ ok: 
     organizationId: quotation.organizationId,
     buffer: pdf.buffer,
   });
-  await db.customerQuotation.update({ where: { id: quotation.id }, data: { pdfPath: stored.storagePath, pdfGeneratedAt: sourcingNow() } });
+  await client.customerQuotation.update({ where: { id: quotation.id }, data: { pdfPath: stored.storagePath, pdfGeneratedAt: sourcingNow() } });
   return { ok: true, approvalId: bound.id };
 }
 
-export async function bindPurchaseOrderApproval(poId: string): Promise<{ ok: boolean; approvalId?: string; error?: string }> {
-  const po = await db.purchaseOrder.findUnique({
+export async function bindPurchaseOrderApproval(poId: string, edit?: {client: import("@prisma/client").Prisma.TransactionClient; sender: string}): Promise<{ ok: boolean; approvalId?: string; error?: string }> {
+  const client=edit?.client??db;
+  const po = await client.purchaseOrder.findUnique({
     where: { id: poId },
     include: { lines: { orderBy: { lineNo: "asc" }, include: { supplierOffer: { select: { sourcingOfferVersionId: true } } } }, supplier: true, salesOrder: { include: { quotation: true } } },
   });
   if (!po) return { ok: false, error: "Purchase order not found." };
-  const shipment=await(await import("../procurement/partnerPurchase")).currentPurchaseShipment(db,po.organizationId,po);if(!shipment.ok)return {ok:false,error:shipment.error};if(shipment.charge&&po.supplier.email?.trim().toLowerCase()!==shipment.charge.supplierAddress.toLowerCase())return {ok:false,error:"Supplier shipment payee changed."};
-  const org = await db.organization.findUnique({ where: { id: po.organizationId }, select: { email: true, name: true } });
+  const shipment=await(await import("../procurement/partnerPurchase")).currentPurchaseShipment(client,po.organizationId,po);if(!shipment.ok)return {ok:false,error:shipment.error};if(shipment.charge&&po.supplier.email?.trim().toLowerCase()!==shipment.charge.supplierAddress.toLowerCase())return {ok:false,error:"Supplier shipment payee changed."};
+  const org = await client.organization.findUnique({ where: { id: po.organizationId }, select: { email: true, name: true } });
   const recipient = (po.supplier.email ?? "").trim();
   const mailboxRole = mailboxRoleForApprovalType("SUPPLIER_PO");
-  const sender = (await mailboxAddressForRole(mailboxRole)) ?? (org?.email ?? "").trim();
-  const pdf = await buildPurchaseOrderPdfBuffer(po.id);
+  const sender = edit?.sender ?? (await mailboxAddressForRole(mailboxRole)) ?? (org?.email ?? "").trim();
+  const pdf = await buildPurchaseOrderPdfBuffer(po.id,client);
   if (!pdf.ok) return { ok: false, error: pdf.error };
   const attachmentHash = bufferHash(pdf.buffer);
   const hash = purchaseOrderContentHash({
@@ -217,7 +219,7 @@ export async function bindPurchaseOrderApproval(poId: string): Promise<{ ok: boo
     po.lines.map(async (line) => {
       const versionId = line.supplierOffer?.sourcingOfferVersionId;
       const sourceLine = versionId
-        ? await db.sourcingOfferVersion.findFirst({
+        ? await client.sourcingOfferVersion.findFirst({
             where: { id: versionId, supplierId: po.supplierId, organizationId: po.organizationId },
           })
         : null;
@@ -234,7 +236,7 @@ export async function bindPurchaseOrderApproval(poId: string): Promise<{ ok: boo
       };
     }),
   );
-  const review = await db.customerAcceptanceReview.findFirst({
+  const review = await client.customerAcceptanceReview.findFirst({
     where: { salesOrderId: po.salesOrderId, status: "CONVERTED" },
     orderBy: { createdAt: "desc" },
   });
@@ -277,6 +279,7 @@ export async function bindPurchaseOrderApproval(poId: string): Promise<{ ok: boo
     evidenceLines: evidence,
   };
   const bound = await bindApproval({
+    ...(edit?{client}:{}),
     organizationId: po.organizationId,
     type: "SUPPLIER_PO",
     entityType: "PurchaseOrder",
@@ -291,11 +294,12 @@ export async function bindPurchaseOrderApproval(poId: string): Promise<{ ok: boo
     riskNotes: recipient ? null : "Supplier email address is missing.",
   });
   if (bound.created && po.status === "APPROVED") {
-    await db.purchaseOrder.update({
+    await client.purchaseOrder.update({
       where: { id: po.id },
       data: { status: "AWAITING_APPROVAL", approvedAt: null, approvedById: null },
     });
   }
+  if(edit)return {ok:true,approvalId:bound.id};
   const stored = await storeDeterministicPdf({
     kind: "purchase-order",
     number: po.poNumber,
@@ -303,7 +307,7 @@ export async function bindPurchaseOrderApproval(poId: string): Promise<{ ok: boo
     organizationId: po.organizationId,
     buffer: pdf.buffer,
   });
-  await db.purchaseOrder.update({ where: { id: po.id }, data: { pdfPath: stored.storagePath } });
+  await client.purchaseOrder.update({ where: { id: po.id }, data: { pdfPath: stored.storagePath } });
   return { ok: true, approvalId: bound.id };
 }
 
