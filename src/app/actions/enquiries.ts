@@ -1074,16 +1074,12 @@ export async function deleteEnquiryAction(formData: FormData) {
   if (!enquiryId) redirect("/enquiries?error=Missing+enquiry");
   if (String(formData.get("confirm") ?? "") !== "on") redirect(`/enquiries/${enquiryId}?error=Tick+the+confirmation+box+to+delete`);
 
-  const enquiry = await db.enquiry.findUnique({ where: { id: enquiryId }, select: { id: true, publicRef: true } });
-  if (!enquiry) redirect("/enquiries?error=Enquiry+not+found");
-
-  // Unlink records that do not cascade automatically, then delete the enquiry.
-  await db.message.updateMany({ where: { enquiryId }, data: { enquiryId: null } });
-  await db.attachment.updateMany({ where: { enquiryId }, data: { enquiryId: null } });
-  await db.approval.updateMany({ where: { enquiryId }, data: { enquiryId: null } });
-  await db.salesOrder.updateMany({ where: { enquiryId }, data: { enquiryId: null } });
-
-  await db.enquiry.delete({ where: { id: enquiryId } });
+  const { permanentlyDeleteEnquiry } = await import("@/lib/enquiries/permanentDelete");
+  const result = await permanentlyDeleteEnquiry({ organizationId: user.organizationId, enquiryId });
+  if (!result.ok) {
+    if (result.code === "NOT_FOUND") redirect("/enquiries?error=Enquiry+not+found");
+    redirect(`/enquiries/${enquiryId}?error=${encodeURIComponent(result.message)}`);
+  }
 
   await writeAudit({
     actorId: user.id,
@@ -1091,7 +1087,12 @@ export async function deleteEnquiryAction(formData: FormData) {
     action: "enquiry.deleted",
     entityType: "Enquiry",
     entityId: enquiryId,
-    meta: { publicRef: enquiry.publicRef },
+    meta: {
+      publicRef: result.publicRef,
+      cancelledOutbound: result.cancelledOutbound,
+      cancelledSourcingMessages: result.cancelledSourcingMessages,
+      removedJobs: result.removedJobs,
+    },
   });
 
   revalidateOrgPath(user.organizationId, "/enquiries");

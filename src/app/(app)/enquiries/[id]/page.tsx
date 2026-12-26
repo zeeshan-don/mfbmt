@@ -2353,7 +2353,7 @@ export default async function EnquiryDetailPage({
           <form action={deleteEnquiryAction} className="mt-2 flex flex-wrap items-center gap-3">
             <input type="hidden" name="enquiryId" value={enquiry.id} />
             <label className="flex items-center gap-2 text-xs text-soft">
-              <input type="checkbox" name="confirm" required /> Confirm delete
+              <input type="checkbox" name="confirm" required /> Confirm permanent delete. This cannot be undone and cancels any queued supplier RFQs and jobs for this enquiry. Enquiries with sales or purchase orders cannot be deleted.
             </label>
             <button type="submit" className="inline-flex items-center justify-center rounded-control border border-danger/40 px-3 py-1.5 text-xs font-medium text-danger hover:bg-danger/10">
               Delete enquiry
