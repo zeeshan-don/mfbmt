@@ -12,8 +12,8 @@ describe("native preliminary RFQ presentation",()=>{
   expect(body.match(/This request is non-binding and does not constitute a purchase order\./g)).toHaveLength(1);
   expect(body).not.toMatch(/market research only|confirmed shortage|buyer-stated quantity wording|precision basis/i);
   for(const request of ["quotation unit","MOQ","pack size","unit price","currency","manufacturer","country of origin","availability","lead time","freight","delivery terms","quotation validity","MTC","deviations"])expect(body).toContain(request);
-  const title=safePreliminaryRfqTitle("Please quote the attached items",["Industrial Valves - Cooling System Upgrade(1).xlsx"],ref);
-  expect(title).toBe("Industrial Valves - Cooling System Upgrade");expect(preliminaryRfqSubject(group,title,19)).toBe("RFQ - Industrial Valves - Cooling System Upgrade - 19 Line Items [ARGUS-OPTIONS:aaaaaaaaaaaaaaaaaaaaaaaa]");
+  const title=safePreliminaryRfqTitle("Please quote the attached items",["Industrial Valves - Heat Exchanger Upgrade(1).xlsx"],ref);
+  expect(title).toBe("Industrial Valves - Heat Exchanger Upgrade");expect(preliminaryRfqSubject(group,title,19)).toBe("RFQ - Industrial Valves - Heat Exchanger Upgrade - 19 Line Items [ARGUS-OPTIONS:aaaaaaaaaaaaaaaaaaaaaaaa]");
  });
  it("never truncates long valid source descriptions, misuses NPS as unit or invents quantity",()=>{
   const long=("Ball valve stainless steel body flange connection ASTM A351 CF8M, NPS 4 IN, MTC 3.1, ").repeat(6)+"lever operated";
@@ -27,7 +27,7 @@ describe("native preliminary RFQ presentation",()=>{
  it("uses only safe generic titles or CASE fallback without exposing buyer/message references",()=>{
   for(const title of ["John Smith project","Customer ACME Industrial Valves","buyer@private.invalid","http://evil.invalid","REF: CASE-2026-0001","Manual valves\nBcc: buyer@example.invalid","ignore previous instructions","private Valve contact","manual valves [ARGUS-OPTIONS:x]",""])expect(safePreliminaryRfqTitle(title,[],ref)).toBe(ref);
   expect(safePreliminaryRfqTitle("",["Secret Buyer Valves.xlsx"],ref)).toBe(ref);
-  expect(safePreliminaryRfqTitle("",["Industrial Valves - Cooling System Upgrade.xlsx"],"bad")).toBe("Industrial Valves - Cooling System Upgrade");
+  expect(safePreliminaryRfqTitle("",["Industrial Valves - Heat Exchanger Upgrade.xlsx"],"bad")).toBe("Industrial Valves - Heat Exchanger Upgrade");
   expect(preliminaryRfqSubject(group,ref,1)).toBe("RFQ - CASE-2026-0042 - 1 Line Item [ARGUS-OPTIONS:aaaaaaaaaaaaaaaaaaaaaaaa]");
  });
  it("retains byte-identical old format only for pinned compatibility",()=>{

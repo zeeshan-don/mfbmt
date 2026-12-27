@@ -114,7 +114,9 @@ it("derives presets, custom state, pill status, and dependency warnings accurate
   expect(deriveAutomationPillStatus(full,{...ready,supplierOutreach:false})).toEqual({status:"setup",label:"Automation: Setup required"});
   expect(deriveAutomationPillStatus(full,{...ready,supplierNegotiation:false})).toMatchObject({status:"setup"});
   expect(deriveAutomationPillStatus(full,{...ready,commercialDrafts:false})).toMatchObject({status:"setup"});
-  expect(deriveAutomationPillStatus(full,ready)).toEqual({status:"active",label:"Automation: Active"});
+  expect(deriveAutomationPillStatus(full,ready)).toEqual({status:"configured",label:"Automation: Configured"});
+  expect(deriveAutomationPillStatus(full,{...ready,modelConfigured:false})).toMatchObject({status:"setup"});
+  expect(deriveAutomationPillStatus(full,{...ready,reading:false})).toMatchObject({status:"setup"});
   expect(deriveAutomationPillStatus({...full,globalPaused:true},ready)).toMatchObject({status:"paused"});
 
   // Dependency warning fires only when Negotiation is Auto while Mail is Off.

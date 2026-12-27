@@ -1,5 +1,7 @@
 import {saveWorkspaceAutomationConfig} from "../src/lib/automation/workspaceControls";
 
+import PDFDocument from "pdfkit";
+import ExcelJS from "exceljs";
 import {randomUUID,createHash} from "node:crypto";
 import {expect,it,vi} from "vitest";
 import {db,rawDb} from "../src/lib/db";
@@ -23,6 +25,9 @@ import {cols,terms,fixtureMime,fixtureQuotePdf} from "./fixtures/ordinaryProcure
 const productName="Gate valve 1 inch SS316 Class 150";
 const freightTerms=()=>terms().replace("Freight: Included in unit price","Freight: AED 25 per shipment")+"\nPrice basis: EXW\nShipment: All quoted items will be shipped in one combined shipment.\nFreight scope: Applies to any subset of the quoted lines at their quoted quantities\nFreight payable to: supplier";
 const row=["1",productName,"QA-SELLER-VALVE",productName,"10","PCS","50","10","1","12.00","AED","3","None"];
+async function fixtureQuoteWorkbook(){const w=new ExcelJS.Workbook(),sheet=w.addWorksheet("Quotation");sheet.addRow(cols);sheet.addRow(row);return Buffer.from(await w.xlsx.writeBuffer());}
+async function fixtureBuyerPoPdf(lines:string[]){const d=new PDFDocument({size:"A4",compress:false}),parts:Buffer[]=[];const bytes=new Promise<Buffer>(resolve=>{d.on("data",p=>parts.push(p));d.on("end",()=>resolve(Buffer.concat(parts)));});d.fontSize(10);for(const [n,line] of lines.entries())d.text(line,40,35+n*19,{lineBreak:false});d.end();return bytes;}
+
 
 it("ordinary signed supplier document cannot infer missing charges, one unscoped price or expired offer",async()=>{
  const body=freightTerms(),context={org:"fixture",sender:"quotes@supplier-doc.test",recipient:"proc@buyer-doc.test",domain:"supplier-doc.test",subject:"Re: RFQ [ARGUS-RFQ:fixture-token]",internetId:"<fixture@supplier-doc.test>",rfqRef:"CASE-QA-01",threadRef:"fixture-token",at:new Date()};
@@ -47,14 +52,14 @@ it("ordinary signed supplier document cannot infer missing charges, one unscoped
  }finally{vi.restoreAllMocks();}
 });
 
-it.each(["correct","wrong-version"] as const)("native grouped RFQ, exact supplier PDF AED 145, both commercial approval gates (%s)",async scenario=>{
+it.each(["correct","wrong-version","excel-natural","natural-wrong-subject","attached-po"] as const)("native grouped RFQ, exact supplier PDF AED 145, both commercial approval gates (%s)",async scenario=>{
  const url=new URL(process.env.DATABASE_URL!);
  expect(url.hostname).toBe("127.0.0.1");expect(url.pathname).toMatch(/^\/argus_vt_[0-9a-f]{12}_test_/);expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
  const org=(await rawDb.organization.create({data:{name:"Native supplier document test",slug:"supplier-doc-"+randomUUID(),defaultCurrency:"AED",taxEnabled:false,minMarginPct:0}})).id;
  const sales="sales@buyer-doc.test",buyer="buyer@buyer-doc.test",proc="proc@buyer-doc.test",seller="quotes@supplier-doc.test",intro="Please quote:",request=intro+"\n1. "+productName+" - 10 PCS";
  const requestActions=["request_read_request","request_record_case_disposition","request_save_extracted_demand","request_get_inventory_coverage","request_research_supplier_candidates","request_inspect_supplier_shortlist","request_choose_supplier_shortlist","request_prepare_and_queue_rfq"];
  const supplierActions=["supplier_read_supplier_reply","supplier_record_supplier_offers","supplier_calculate_commercial_plan","supplier_prepare_customer_quotation"];
- const buyerActions=["buyer_read_customer_acceptance","buyer_record_issued_quote_acceptance",...(scenario==="correct"?["buyer_prepare_purchase_approval"]:[])];
+ const buyerActions=["buyer_read_customer_acceptance",scenario==="attached-po"?"buyer_record_customer_acceptance":"buyer_record_issued_quote_acceptance",...(!["wrong-version","natural-wrong-subject"].includes(scenario)?["buyer_prepare_purchase_approval"]:[])];
  let phase:"request"|"supplier"|"buyer"="request",turn=0;
  const calls:string[]=[];
  for(const [k,v] of Object.entries({ARGUS_RESPONSES_ENABLED:"1",ARGUS_AGENT_FIRST_ENABLED:"1",ARGUS_RESPONSES_MODEL:"gpt-6.2-sol",ARGUS_RESPONSES_API_KEY:"fixture-only",ARGUS_RESPONSES_INPUT_USD_PER_M:"2",ARGUS_RESPONSES_OUTPUT_USD_PER_M:"10",ARGUS_RESPONSES_MAX_TURNS:"16",ARGUS_RESPONSES_MAX_CALLS:"24",ARGUS_RESPONSES_PUBLIC_SEARCH:"0",WEB_SEARCH_PROVIDER:"none"}))vi.stubEnv(k,v);
@@ -68,8 +73,8 @@ it.each(["correct","wrong-version"] as const)("native grouped RFQ, exact supplie
   const names=phase==="request"?requestActions:phase==="supplier"?supplierActions:buyerActions;
   const name=names[turn++]??"wait_for_case_event";
   expect(q.tools.some((t:{name:string})=>t.name===name),JSON.stringify({phase,name,tools:q.tools.map((x:{name:string})=>x.name),facts:f.facts})).toBe(true);
-    const waiting=name==="wait_for_case_event"&&!(phase==="buyer"&&scenario==="wrong-version")?f.waitDependencies?.find((d:{wakeOn:string})=>d.wakeOn===(phase==="request"?"SUPPLIER_REPLY_RECEIVED":"OWNER_DECISION_RECORDED")):null;
-  if(name==="wait_for_case_event"&&!(phase==="buyer"&&scenario==="wrong-version"))expect(waiting,JSON.stringify({phase,dependencies:f.waitDependencies,facts:f.facts})).toBeTruthy();
+    const waiting=name==="wait_for_case_event"&&!(phase==="buyer"&&["wrong-version","natural-wrong-subject"].includes(scenario))?f.waitDependencies?.find((d:{wakeOn:string})=>d.wakeOn===(phase==="request"?"SUPPLIER_REPLY_RECEIVED":"OWNER_DECISION_RECORDED")):null;
+  if(name==="wait_for_case_event"&&!(phase==="buyer"&&["wrong-version","natural-wrong-subject"].includes(scenario)))expect(waiting,JSON.stringify({phase,dependencies:f.waitDependencies,facts:f.facts})).toBeTruthy();
   const args:Record<string,unknown>=name==="wait_for_case_event"?(waiting?{dependencyId:waiting.dependencyId,wakeOn:waiting.wakeOn}:{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"}):{caseEventId:e.id,caseSourceVersion:e.version};
   if(name==="request_record_case_disposition")Object.assign(args,{disposition:"DEMAND",sourceQuote:intro});
   if(name==="request_save_extracted_demand")Object.assign(args,{sourceId:e.id,sourceVersion:e.version,rows:[{sourceLine:2,description:productName,quantityText:"10",unitText:"PCS"}]});
@@ -82,9 +87,10 @@ it.each(["correct","wrong-version"] as const)("native grouped RFQ, exact supplie
   }
   if(name==="supplier_calculate_commercial_plan")Object.assign(args,{offerIds:prev.recordIds});
   if(name==="supplier_prepare_customer_quotation"){expect(prev).toMatchObject({ok:true,code:"COST_CANDIDATE_REQUIRES_RELEASE",data:{standardTotal:145,unresolvedLines:0}});Object.assign(args,{planId:prev.recordIds[0],inputHash:prev.data.inputHash});}
-  if(name==="buyer_record_issued_quote_acceptance")Object.assign(args,{sourceVersion:prev.data.sourceVersion,quoteNumber:prev.data.quote.number,quoteVersion:prev.data.quote.version});
+  if(name==="buyer_record_issued_quote_acceptance"){if(scenario==="excel-natural")expect(prev.data).toMatchObject({directQuoteParent:false,exactIssuedQuoteContext:true});if(scenario==="natural-wrong-subject")expect(prev.data).toMatchObject({directQuoteParent:false,exactIssuedQuoteContext:false});Object.assign(args,{sourceVersion:prev.data.sourceVersion,quoteNumber:prev.data.quote.number,quoteVersion:prev.data.quote.version});}
+  if(name==="buyer_record_customer_acceptance"){expect(prev.data.purchaseDocument).toBeTruthy();const q=prev.data.quote;Object.assign(args,{sourceVersion:prev.data.sourceVersion,poNumber:"FIXTURE-PO-123",quoteNumber:q.number,quoteVersion:q.version,currency:q.currency,payment:q.payment,delivery:q.delivery,address:q.address,taxAmount:q.tax,lines:q.lines.map((l:{ref:string;description:string;quantity:number;unit:string;unitPrice:number})=>({lineRef:l.ref,description:l.description,quantity:l.quantity,unit:l.unit,unitPrice:l.unitPrice}))});}
   if(name==="buyer_prepare_purchase_approval"){expect(prev.code).toBe("EXACT_BUYER_ACCEPTANCE_RECORDED");Object.assign(args,{reviewId:prev.recordIds[0]});}
-  if(name==="wait_for_case_event"&&phase==="buyer"&&scenario==="wrong-version")expect(prev).toMatchObject({ok:false,code:"TOOL_SCOPE_OR_SOURCE_INVALID"});
+  if(name==="wait_for_case_event"&&phase==="buyer"&&["wrong-version","natural-wrong-subject"].includes(scenario))expect(prev).toMatchObject({ok:false,code:"TOOL_SCOPE_OR_SOURCE_INVALID"});
   calls.push(name);
   return Response.json({id:"fixture-"+calls.length,model:q.model,status:"completed",output:[{type:"function_call",name,arguments:JSON.stringify(args),call_id:"call-"+calls.length}],usage:{input_tokens:1,output_tokens:1}});
  });
@@ -128,8 +134,8 @@ it.each(["correct","wrong-version"] as const)("native grouped RFQ, exact supplie
   // Actual original PDF is signed and provider/thread/recipient bound. No
   // bearer form, caller-supplied proof flag or direct offer insertion.
   phase="supplier";turn=0;
-  const pdf=await fixtureQuotePdf([cols,row]),subject="Re: "+rfq.subject,mid="<offer-"+randomUUID()+"@supplier-doc.test>",text=freightTerms(),bytes=await fixtureMime(seller,proc,subject,mid,text,pdf,rfq.providerMessageId!),at=new Date();
-  const mail={provider:"GMAIL" as const,externalMessageId:mid,providerNativeReplyId:"native-"+randomUUID(),nativeConnectionId:procId,from:seller,mailboxRole:"PROCUREMENT",mailboxAddress:proc,subject,internetMessageId:mid,body:text,receivedAt:at,providerReceivedAt:at,providerThreadId:rfq.providerThreadId!,inReplyTo:rfq.providerMessageId!,sourcePacketComplete:true,attachments:[{filename:"offer.pdf",buffer:pdf}],loadOriginalMime:async()=>bytes};
+  const excel=scenario==="excel-natural",pdf=excel?await fixtureQuoteWorkbook():await fixtureQuotePdf([cols,row]),filename=excel?"offer.xlsx":"offer.pdf",subject="Re: "+rfq.subject,mid="<offer-"+randomUUID()+"@supplier-doc.test>",text=freightTerms(),bytes=await fixtureMime(seller,proc,subject,mid,text,pdf,rfq.providerMessageId!,undefined,excel?{filename,contentType:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}:undefined),at=new Date();
+  const mail={provider:"GMAIL" as const,externalMessageId:mid,providerNativeReplyId:"native-"+randomUUID(),nativeConnectionId:procId,from:seller,mailboxRole:"PROCUREMENT",mailboxAddress:proc,subject,internetMessageId:mid,body:text,receivedAt:at,providerReceivedAt:at,providerThreadId:rfq.providerThreadId!,inReplyTo:rfq.providerMessageId!,sourcePacketComplete:true,attachments:[{filename,buffer:pdf}],loadOriginalMime:async()=>bytes};
   const captured=await ingestSupplierReply(mail);expect(captured.status,JSON.stringify(captured)).toBe("MATCHED");
   const reply=await db.sourcingMessage.findFirstOrThrow({where:{enquiryId:id,threadId:rfq.threadId,kind:"PROCUREMENT_AGENT_REPLY"}});
   expect(JSON.parse(reply.decisionJson)).toMatchObject({ordinary:true,complete:true});
@@ -151,12 +157,14 @@ it.each(["correct","wrong-version"] as const)("native grouped RFQ, exact supplie
   const sent=await db.customerQuotation.findUniqueOrThrow({where:{id:q.id}});
   expect(getRecordedTransportMessages()).toHaveLength(2);expect(await db.purchaseOrder.count()).toBe(0);
   phase="buyer";turn=0;
-  const acceptance="We accept quotation "+sent.quoteNumber+" v"+(scenario==="wrong-version"?sent.version+1:sent.version)+" in full as issued.";
-  const sentMail=getRecordedTransportMessages()[1],buyerSubject="Re: "+sentMail.subject,buyerMid="<accept-"+randomUUID()+"@buyer-doc.test>",buyerParent="<"+sent.providerMessageId+"@buyer-doc.test>",buyerMime=await fixtureMime(buyer,sales,buyerSubject,buyerMid,acceptance,undefined,buyerParent),buyerAt=new Date();
-  const replyInput={provider:"GMAIL" as const,externalMessageId:buyerMid,providerNativeReplyId:"native-"+randomUUID(),nativeConnectionId:salesId,from:buyer,mailboxRole:"SALES",mailboxAddress:sales,subject:buyerSubject,internetMessageId:buyerMid,body:acceptance,rawPlainBody:acceptance,receivedAt:buyerAt,providerReceivedAt:buyerAt,providerThreadId:sent.providerThreadId,inReplyTo:buyerParent,sourcePacketComplete:true,loadOriginalMime:async()=>buyerMime};
+  const acceptance=["excel-natural","natural-wrong-subject"].includes(scenario)?"Confirmed. Please proceed.":scenario==="attached-po"?"Please find our purchase order attached.":"We accept quotation "+sent.quoteNumber+" v"+(scenario==="wrong-version"?sent.version+1:sent.version)+" in full as issued.";
+  const qlines=await db.customerQuotationItem.findMany({where:{quotationId:sent.id},orderBy:{id:"asc"}});
+  const buyerPdf=scenario==="attached-po"?await fixtureBuyerPoPdf(["Purchase order","PO Number: FIXTURE-PO-123","Quotation: "+sent.quoteNumber+" v"+sent.version,"Currency: "+sent.currency,"Payment terms: "+sent.paymentTerms,"Delivery terms: "+sent.deliveryTerms,"Delivery address: "+sent.deliveryAddress,"Tax: "+sent.currency+" "+sent.taxAmount.toFixed(2),...qlines.flatMap(l=>["Item: "+l.description,"Quantity: "+l.quantity+" "+l.unit,"Unit price: "+sent.currency+" "+l.unitPrice!.toFixed(2)])]):undefined;
+  const sentMail=getRecordedTransportMessages()[1],buyerSubject=scenario==="natural-wrong-subject"?"Re: unrelated follow up":"Re: "+sentMail.subject,buyerMid="<accept-"+randomUUID()+"@buyer-doc.test>",buyerParent="<"+sent.providerMessageId+"@buyer-doc.test>",buyerMime=await fixtureMime(buyer,sales,buyerSubject,buyerMid,acceptance,buyerPdf,buyerParent,undefined,buyerPdf?{filename:"customer-po.pdf",contentType:"application/pdf"}:undefined),buyerAt=new Date();
+  const replyInput={provider:"GMAIL" as const,externalMessageId:buyerMid,providerNativeReplyId:"native-"+randomUUID(),nativeConnectionId:salesId,from:buyer,mailboxRole:"SALES",mailboxAddress:sales,subject:buyerSubject,internetMessageId:buyerMid,body:acceptance,rawPlainBody:acceptance,receivedAt:buyerAt,providerReceivedAt:buyerAt,providerThreadId:sent.providerThreadId,inReplyTo:buyerParent,sourcePacketComplete:true,...(buyerPdf?{attachments:[{filename:"customer-po.pdf",buffer:buyerPdf}]}:{}),loadOriginalMime:async()=>buyerMime};
   expect((await ingestCustomerAcceptanceReply(replyInput)).handled).toBe(true);
   await runNextJob("native-doc-buyer",{organizationId:org,types:["PROCUREMENT_AGENT_BUYER"]});
-  if(scenario==="wrong-version"){expect(await db.salesOrder.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);expect(await db.approval.count({where:{type:"SUPPLIER_PO"}})).toBe(0);expect(getRecordedTransportMessages()).toHaveLength(2);return;}
+  if(["wrong-version","natural-wrong-subject"].includes(scenario)){expect(await db.salesOrder.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);expect(await db.approval.count({where:{type:"SUPPLIER_PO"}})).toBe(0);expect(getRecordedTransportMessages()).toHaveLength(2);return;}
   expect(await db.salesOrder.count()).toBe(1);
   const po=await db.purchaseOrder.findFirstOrThrow({where:{status:"AWAITING_APPROVAL"}});
   const poApproval=await db.approval.findFirstOrThrow({where:{entityId:po.id,type:"SUPPLIER_PO",status:"PENDING"}});

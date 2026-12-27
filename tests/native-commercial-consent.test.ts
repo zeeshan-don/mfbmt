@@ -114,10 +114,10 @@ it("one normal owner confirmation activates only bounded nonbinding RFQs and sep
  expect(after).toMatchObject({outreachEnabled:true,followUpEnabled:true,negotiationEnabled:true,maxNegotiationRounds:1,customerQuotingEnabled:false,purchasingEnabled:false,commercialWorkflow:"OWNER_APPROVAL",pausedAt:null,version:before.version+1,maxEnquiryExposureAed:before.maxEnquiryExposureAed});
  expect(standingOutreachPolicySchema.parse(JSON.parse((await saved())!.value))).toMatchObject({enabled:true,mailboxConnectionId:proc.id,kinds:["RFQ_INITIAL","NEGOTIATION","REMINDER"],reminderDelayHours:3,maxRecipientsPerEnquiry:3,maxSendsPerEnquiry:6,maxSendsPerDay:30});
  expect(await nativeSupplierOutreachSetup(actor)).toMatchObject({status:"AUTHORIZED",negotiation:true,reminderDelayHours:3});
- expect(await readWorkspaceAutomationReadiness(actor)).toEqual({supplierOutreach:true,supplierNegotiation:true,supplierReminder:true,commercialDrafts:true});
+ expect(await readWorkspaceAutomationReadiness(actor)).toEqual({supplierOutreach:true,supplierNegotiation:true,supplierReminder:true,commercialDrafts:true,reading:true,modelConfigured:false});
  expect(await readWorkspaceAutomationReadiness({...actor,role:"STAFF"})).toBeNull();
  await tenant(org,()=>db.pricingRule.updateMany({where:{organizationId:org,isActive:true},data:{isActive:false}}));
- expect(await readWorkspaceAutomationReadiness(actor)).toEqual({supplierOutreach:true,supplierNegotiation:false,supplierReminder:true,commercialDrafts:false});
+ expect(await readWorkspaceAutomationReadiness(actor)).toEqual({supplierOutreach:true,supplierNegotiation:false,supplierReminder:true,commercialDrafts:false,reading:true,modelConfigured:false});
  const revoke=new FormData();revoke.set("mode","revoke");expect(await setVerifiedOutreachPolicy(actor,revoke)).toMatchObject({ok:true,enabled:false});
  const stopped=await saved();expect(JSON.parse(stopped!.value).enabled).toBe(false);
  expect(await nativeSupplierOutreachSetup(actor)).toMatchObject({status:"NEEDS_AUTHORIZATION"});

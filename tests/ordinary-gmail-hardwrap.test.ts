@@ -72,6 +72,6 @@ describe("ordinary firm quote: Gmail plain-text hard wrap",()=>{
   ["invalid tax",wrapped.replace("Tax: 0%","Tax: 5%")],
   ["qualified freight",wrapped.replace("Freight: included in unit price","Freight: extra")],
   ["deviation stated",wrapped.replace("| 3 | none","| 3 | material differs")],
-  ["short non-wrapped fragment",unwrapped+"\nThanks"],
+  ["unaccounted commercial condition",unwrapped+"\nOnly if ordered today"],
  ])("still rejects %s",(_name,body)=>{expect(parse(body)).toBeNull();});
 });

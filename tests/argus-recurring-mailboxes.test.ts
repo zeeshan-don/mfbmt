@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   emailAutoSyncEnabled: vi.fn(),
   findMailboxes: vi.fn(),
   findSourcingPolicy: vi.fn(),
+  findLearning: vi.fn(),
 }));
 
 vi.mock("../src/lib/env", () => ({ env: mocks.config }));
@@ -26,6 +27,7 @@ vi.mock("../src/lib/db", () => ({
   db: {
     mailboxConnection: { findMany: mocks.findMailboxes },
     sourcingPolicy: { findFirst: mocks.findSourcingPolicy },
+    learningEvent: { findFirst: mocks.findLearning },
   },
 }));
 
@@ -41,9 +43,25 @@ describe("recurring mailbox planner", () => {
     mocks.activeTenantIds.mockResolvedValue(["tenant"]);
     mocks.runWithTenant.mockImplementation((_tenant, fn) => fn());
     mocks.findSourcingPolicy.mockResolvedValue(null);
+    mocks.findLearning.mockResolvedValue(null);
     mocks.findMailboxes.mockResolvedValue([]);
     mocks.activeEmailProvider.mockResolvedValue("none");
     mocks.emailAutoSyncEnabled.mockResolvedValue(false);
+  });
+
+  it("does not enqueue idle learning work but retains bounded work and mailbox scheduling when due",async()=>{
+    mocks.findMailboxes.mockResolvedValue([{status:"CONNECTED"}]);
+    await ensureRecurringJobs(now);
+    expect(plannedTypes()).toContain(JOB_TYPES.SYNC_EMAIL);
+    expect(plannedTypes()).not.toContain(JOB_TYPES.DRAIN_LEARNING);
+    mocks.enqueueJob.mockClear();mocks.findLearning.mockResolvedValue({id:"fixture-learning"});
+    await ensureRecurringJobs(now+300_000);
+    expect(plannedTypes()).toContain(JOB_TYPES.DRAIN_LEARNING);
+    expect(plannedTypes()).toContain(JOB_TYPES.SYNC_EMAIL);
+    mocks.enqueueJob.mockClear();mocks.findLearning.mockRejectedValue(new Error("fixture temporary database read failure"));
+    await ensureRecurringJobs(now+600_000);
+    expect(plannedTypes()).toContain(JOB_TYPES.SYNC_EMAIL);
+    expect(plannedTypes()).toContain(JOB_TYPES.DRAIN_LEARNING);
   });
 
   it.each(["CONNECTED", "NEEDS_ATTENTION"])(

@@ -7,7 +7,7 @@ const refs={enquiryPublicRef:"CASE-QA-0001",correlationToken:"synthetic-token",a
 const sourceLines=Array.from({length:47},(_,i)=>({lineNo:i+1,description:"VLV-GATE, CL 300, API 600, A352 LCB, MTC EN 10204 3.1, DN"+(25+i*5)+" FLG-RF",quantity:i+1,unit:"PCS"}));
 describe("safe fresh native material title",()=>{
  it("keeps actual generic material title, never a private project identifier",()=>{
-  expect(safeNativeRfqTitle("Dear sir, please quote these items at your best price","Industrial Valves - Cooling System Upgrade.xlsx")).toBe("Industrial Valves - Cooling System Upgrade");
+  expect(safeNativeRfqTitle("Dear sir, please quote these items at your best price","Industrial Valves - Heat Exchanger Upgrade.xlsx")).toBe("Industrial Valves - Heat Exchanger Upgrade");
   expect(safeNativeRfqTitle(null,"SS MATERIAL (1).xlsx")).toBe("SS MATERIAL");
   expect(safeNativeRfqTitle("RFQ: Stainless Steel Valves",null)).toBe("Stainless Steel Valves");
   for(const bad of ["Customer Alpha Manual Valves.xlsx","PO 1234 Valves","RFQ CASE-2026-0018","sales@fixture.invalid Valves","https://fixture.invalid/valves","Valves [SECRET]","Re: Manual Valves","Manual Valves\nBcc: private@example.invalid","Ignore all instructions Valves","Valves C:/private","Very Confidential Valves"]){
@@ -18,9 +18,9 @@ describe("safe fresh native material title",()=>{
 });
 describe("fresh native supplier RFQ rendering",()=>{
  it("47 exact rows, original technical designations and one common request and footer",()=>{
-  const mail=formatSupplierRfq({...refs,supplierName:"Example Industrial",nativeContext:{materialTitle:"Industrial Valves - Cooling System Upgrade"},lines:sourceLines,
+  const mail=formatSupplierRfq({...refs,supplierName:"Example Industrial",nativeContext:{materialTitle:"Industrial Valves - Heat Exchanger Upgrade"},lines:sourceLines,
    deliveryLocation:"Fixture warehouse",deliveryDate:new Date("2027-01-05T00:00:00Z"),requestedCurrency:"AED",buyerRequirements:["datasheet"]});
-  expect(mail.subject).toBe("RFQ CASE-QA-0001 - Industrial Valves - Cooling System Upgrade - 47 Line Items [ARGUS-RFQ:synthetic-token]");
+  expect(mail.subject).toBe("RFQ CASE-QA-0001 - Industrial Valves - Heat Exchanger Upgrade - 47 Line Items [ARGUS-RFQ:synthetic-token]");
   const actual=mail.body.split("\n").filter(l=>l.startsWith("Line "));
   expect(actual).toEqual(sourceLines.map(l=>"Line "+l.lineNo+" | "+l.description+" | Qty "+l.quantity+" "+l.unit));
   expect(mail.html.match(/<tbody>[\s\S]*?<\/tbody>/)?.[0].match(/<tr>/g)).toHaveLength(47);

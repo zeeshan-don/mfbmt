@@ -8,7 +8,7 @@ import {readMailboxSetupState} from "../onboarding/readiness";
 import {isSenderExcluded} from "../workflow/enquiry";
 import {isActiveV2Case} from "./activeCaseOwnership";
 import {retainedSourceDigest} from "./retiredInbound";
-import {canonicalCommercialCurrency,commercialDecimal,ordinaryQuoteColumn} from "./commercialLiterals";
+import {canonicalCommercialCurrency,commercialPriceDecimal,ordinaryQuoteColumn} from "./commercialLiterals";
 import type {UnattendedReplyInput} from "../unattended/replies";
 
 type Tx=Prisma.TransactionClient;
@@ -25,7 +25,7 @@ type Input=UnattendedReplyInput&{sourcePacketComplete?:boolean};
 const ascii=(s:string)=>s.replace(/[٠-٩۰-۹]/g,c=>String(c.charCodeAt(0)-(c.charCodeAt(0)>=0x6f0?0x6f0:0x660))).replace(/٫/g,".");
 const currency=(s:string)=>{const x=s.trim().toUpperCase();return /^(AED|USD|EUR|GBP|SAR|QAR|OMR|KWD|BHD)$/.test(x)?x:/^(?:درهم إماراتي|د\.إ\.?|AED)$/.test(x)?"AED":null;};
 function amount(raw:string,c:string):LiteralAmount|null {
- const code=canonicalCommercialCurrency(c)??currency(c),n=commercialDecimal(ascii(raw.trim()))??ascii(raw.trim());
+ const code=canonicalCommercialCurrency(c)??currency(c),n=commercialPriceDecimal(ascii(raw.trim()))??ascii(raw.trim());
  if(!/^\d{1,10}(?:\.\d{1,6})?$/.test(n)||!Number.isFinite(Number(n))||Number(n)<=0)return null;
  if(!code&&c.trim()!=="درهم")return null;
  return {written:raw.trim(),normalized:n,currency:code,...(!code?{currencyWritten:c.trim()}: {})};

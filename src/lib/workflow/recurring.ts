@@ -76,7 +76,9 @@ export async function ensureRecurringJobs(now = Date.now()): Promise<void> {
       // idempotent drain. A backlog is worked off across successive runs, and a
       // failed pass simply leaves the events recorded for the next one.
       const learningSlot = Math.floor(now / 300_000);
-      if(await (await import("../learning/processor")).hasDueLearningEvents(organizationId,new Date(now)))await enqueueJob({
+      let learningDue=true;
+      try{learningDue=await (await import("../learning/processor")).hasDueLearningEvents(organizationId,new Date(now));}catch{/* A transient optional probe failure preserves the existing bounded drain and does not stop other tenants. */}
+      if(learningDue)await enqueueJob({
         type: JOB_TYPES.DRAIN_LEARNING,
         payload: {},
         idempotencyKey: `learning-drain:${learningSlot}`,

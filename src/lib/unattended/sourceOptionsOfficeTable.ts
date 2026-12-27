@@ -86,7 +86,14 @@ function workbookTable(t:ExtractedTable,heading:RegExp,min:number):Result {
 export async function readOfficeOptionTable(raw:Buffer,format:Format,purpose:"SUPPLIER_QUOTE"|"BUYER_RFQ"="SUPPLIER_QUOTE",allowIsolatedBuyerHeading=false):Promise<Result>{
  const heading=purpose==="BUYER_RFQ"?/^(?:request for quot(?:e|ation)|RFQ|bill of quantities|enquiry)$/i:quoteHeading,min=purpose==="BUYER_RFQ"?3:5;
  const a=format==="PDF"?await extractPdf(raw,{nativeTextOnly:true,pageLimit:1,allowSingleDataRow:purpose==="SUPPLIER_QUOTE"}):await extractExcel(raw);
- if(a.status!=="TEXT_OK"||a.unreadable||a.ocrUsed||a.encrypted||a.images?.length||a.imagePages?.length||
+ // A native two-row title-less supplier worksheet can have complete exact
+ // physical cells while the generic demand-oriented text projection reports
+ // no readable rows. Do not treat this particular projection failure as an
+ // absent document; the independent workbookTable proof below must still
+ // validate every original visible cell, row, shape and bound.
+ const exactWorkbookProjection=format==="XLSX"&&purpose==="SUPPLIER_QUOTE"&&a.status==="NEEDS_REVIEW"&&a.unreadable===true&&
+   a.note==="The spreadsheet was opened but no readable rows were found."&&a.metadata?.worksheets===1&&!!a.tables?.[0]?.workbook;
+ if((a.status!=="TEXT_OK"||a.unreadable)&&!exactWorkbookProjection||a.ocrUsed||a.encrypted||a.images?.length||a.imagePages?.length||
    a.pageCount!==1||a.metadata?.skippedPages||a.metadata?.skippedSheets||a.metadata?.skippedRows||a.metadata?.formulaCount||
    a.metadata?.tableReviewPages||a.metadata?.textFailurePages||(a.tables?.length??0)!==1)
    return no("The quotation is not one complete native PDF table or worksheet. The original remains attached; no terms were inferred.");

@@ -85,7 +85,7 @@ function Summary({ item }: { item: ApprovalItemView }) {
   return (
     <div className="grid gap-x-5 gap-y-1 text-xs sm:grid-cols-2">
       <span><span className="text-muted">Subject: </span>{text(p.description ?? p.quoteNumber ?? p.body ?? item.type)}</span>
-      {p.supplierName ? <span><span className="text-muted">Supplier: </span>{text(p.supplierName)}</span><span className="break-words"><span className="text-muted">Recipient: </span>{text(p.recipient)}</span> : null}
+      {p.supplierName ? <><span><span className="text-muted">Supplier: </span>{text(p.supplierName)}</span><span className="break-words"><span className="text-muted">Recipient: </span>{text(p.recipient)}</span></> : null}
     </div>
   );
 }

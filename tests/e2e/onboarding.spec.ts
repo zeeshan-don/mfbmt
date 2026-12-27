@@ -5,7 +5,7 @@ import { PrismaClient } from "@prisma/client";
 import { requireE2eDatabaseUrl } from "./e2e-database";
 import {encryptSecret} from "../../src/lib/crypto";
 
-test("a new client owner can accept an invitation and reach their setup checklist", async ({ page, baseURL }) => {
+test("a new client owner can accept an invitation and reach their setup checklist", async ({ page, baseURL, isMobile }) => {
   const slug = "client-" + randomUUID().slice(0, 8);
   const email = slug + "@example.com";
   const company = "Client " + slug;
@@ -99,6 +99,18 @@ test("a new client owner can accept an invitation and reach their setup checklis
       await expect(page.getByRole("button",{name:"Mark setup complete"})).toBeEnabled();
       await page.getByRole("button",{name:"Mark setup complete"}).click();
       await expect(page).toHaveURL(/\/$/);
+      // The normal owner has nine business destinations, not a developer menu.
+      const expectedNav=["/","/enquiries","/approvals","/orders","/inventory","/suppliers","/customers","/reports","/settings"];
+      if(isMobile){
+        const tabs=page.getByRole("navigation",{name:"Primary"});
+        await expect(tabs).toBeVisible();
+        expect(await tabs.locator("a").evaluateAll(links=>links.map(l=>l.getAttribute("href")))).toEqual(["/","/enquiries","/approvals","/orders"]);
+        await page.getByRole("button",{name:"Open navigation menu"}).click();
+      }
+      const nav=page.getByRole("navigation",{name:"Main"});
+      await expect(nav).toBeVisible();
+      expect(await nav.locator("a").evaluateAll(links=>links.map(l=>l.getAttribute("href")))).toEqual(expectedNav);
+      if(isMobile)await page.getByRole("button",{name:"Close navigation"}).click();
       expect((await db.organization.findUniqueOrThrow({where:{slug}})).onboardingCompletedAt).not.toBeNull();
       expect(await db.sourcingPolicy.findFirst({where:{organizationId}})).toMatchObject({outreachEnabled:true,followUpEnabled:true,negotiationEnabled:true,purchasingEnabled:false,customerQuotingEnabled:false});
       expect(await db.outboundMessage.count({where:{organizationId}})).toBe(0);

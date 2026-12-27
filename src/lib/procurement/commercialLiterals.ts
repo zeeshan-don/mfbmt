@@ -1,3 +1,5 @@
+import {procurementUnit} from "../catalog/procurementUnits";
+import {unitDimension} from "../catalog/units";
 // Deterministic literal normalization only. No inferred country, unit, tax,
  // quantity, price, or date. Unrecognized/ambiguous values remain unresolved.
 const isoCurrencies=new Set(Intl.supportedValuesOf("currency"));
@@ -11,6 +13,18 @@ export function commercialDecimal(raw:string):string|null{
  if(/^(?:0|[1-9]\d{0,8})(?:\.\d{1,4})?$/.test(v))return v;
  if(/^[1-9]\d{0,2}(?:,\d{3}){1,2}(?:\.\d{1,4})?$/.test(v))return v.replace(/,/g,"");
  return null;
+}
+// A naked decimal comma in a dimensional quantity or monetary amount can
+// have two commercially different meanings. Grouped count units (pieces,
+// sets, packs) cannot have a fractional count; decimal-point quantities with
+// explicit thousands grouping are also unambiguous.
+export function commercialQuantityDecimal(raw:string,unit:string):string|null{
+ const normalized=procurementUnit(unit);
+ if(!normalized||raw.includes(",")&&!raw.includes(".")&&unitDimension(normalized)!=="count")return null;
+ return commercialDecimal(raw);
+}
+export function commercialPriceDecimal(raw:string):string|null{
+ return raw.includes(",")&&!raw.includes(".")?null:commercialDecimal(raw);
 }
 const months=["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"];
 export function commercialCalendarDate(raw:string):string|null{

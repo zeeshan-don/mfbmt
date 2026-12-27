@@ -1,5 +1,5 @@
 import {describe,it,expect} from "vitest";
-import {canonicalCommercialCurrency,commercialDecimal,commercialCalendarDate,ordinaryQuoteColumn} from "../src/lib/procurement/commercialLiterals";
+import {canonicalCommercialCurrency,commercialDecimal,commercialQuantityDecimal,commercialPriceDecimal,commercialCalendarDate,ordinaryQuoteColumn} from "../src/lib/procurement/commercialLiterals";
 import {wholeIssuedQuoteAcceptance} from "../src/lib/procurement/buyerAcceptanceIntent";
 import {buyerPurchaseDeclarations} from "../src/lib/procurement/buyerPurchaseDeclarations";
 import {buyerPurchaseCover} from "../src/lib/procurement/buyerPurchaseDocument";
@@ -8,6 +8,10 @@ import {parseOrdinaryQuote,ordinaryDataRowStarts} from "../src/lib/procurement/o
 describe("native commercial source literal variations (no inferred commitment)",()=>{
  it("normalizes only explicit equivalent amounts and unambiguous currency/date",()=>{
   expect(commercialDecimal("50,000")).toBe("50000");
+  expect(commercialQuantityDecimal("50,000","SET")).toBe("50000");
+  expect(commercialQuantityDecimal("12,375","MTR")).toBeNull();
+  expect(commercialPriceDecimal("12,375")).toBeNull();
+  expect(commercialPriceDecimal("12,375.00")).toBe("12375.00");
   expect(commercialDecimal("0.4500")).toBe("0.4500");
   expect(commercialDecimal("50,00")).toBeNull();
   expect(commercialDecimal("50.000,50")).toBeNull();
@@ -29,6 +33,7 @@ describe("native commercial source literal variations (no inferred commitment)",
   const claim=parseOrdinaryQuote(c,undefined,"a".repeat(64));
   expect(claim?.tax).toBe("INCLUDED_IN_UNIT_PRICE");expect(claim?.lines[0]).toMatchObject({sellerSku:null,canonicalDescription:"M12 x 50 SS316 bolts",quantity:50000,unit:"pieces",currency:"AED",unitPrice:"0.45"});
   expect(ordinaryDataRowStarts(body)).toEqual([12]);
+  expect(parseOrdinaryQuote({...c,body:body+"\nThanks"},undefined,"a".repeat(64))?.lines).toHaveLength(1);
   expect(parseOrdinaryQuote({...c,body:body.replace("none","")},undefined,"a".repeat(64))).toBeNull();
   expect(parseOrdinaryQuote({...c,body:body+"\nOnly if ordered today"},undefined,"a".repeat(64))).toBeNull();
   expect(parseOrdinaryQuote({...c,body:body.replace("VAT: included in the unit price","VAT: 5% extra")},undefined,"a".repeat(64))).toBeNull();

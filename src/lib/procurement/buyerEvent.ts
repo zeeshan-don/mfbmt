@@ -11,6 +11,7 @@ import {requireTenantId} from "../tenant";
 import {parseJson} from "../json";
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
 import {enqueueJob} from "../workflow/jobs";
+import {extractCorrelationTokens} from "../orders/tokens";
 import {parseInboundBody} from "../email/inboundBody";
 import {mfbmtTrackOnly,nativeSpendTrackOnly,nativeBudgetAllows} from "./nativeSpend";
 import {aiBudgetStatus} from "../limits";
@@ -25,11 +26,12 @@ type Tx=Prisma.TransactionClient;
 const hash=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const key=(id:string)=>"procurement.buyer.action.v1:"+id;
 type Capture={providerAuthFailed?:boolean;loadOriginalMime?:()=>Promise<Buffer|null>;subject?:string|null;internetMessageId?:string|null;provider:"GMAIL"|"MICROSOFT365"|"ZOHO_MAIL";externalMessageId:string;providerThreadId?:string|null;inReplyTo?:string|null;from:string;body:string;bodyHtml?:string|null;rawPlainBody?:string|null;receivedAt?:Date;providerReceivedAt?:Date;sourcePacketComplete?:boolean;attachments?:{filename:string;buffer:Buffer}[];mailboxRole?:string|null;mailboxAddress?:string|null};
-type Source={domainProof?:string;sourcePacket?:string;directQuoteParent?:boolean;purchaseDocument?:BuyerPurchaseDocument;review:string;quote:string;version:number;box:string;provider:"GMAIL"|"MICROSOFT365";external:string;parent:string;thread:string|null;hash:string;tables:ExtractedTable[]};
+type IssuedQuoteContext={outboundId:string;subjectHash:string;token:string;providerThreadId:string};
+type Source={domainProof?:string;sourcePacket?:string;directQuoteParent?:boolean;issuedQuoteContext?:IssuedQuoteContext;purchaseDocument?:BuyerPurchaseDocument;review:string;quote:string;version:number;box:string;provider:"GMAIL"|"MICROSOFT365";external:string;parent:string;thread:string|null;hash:string;tables:ExtractedTable[]};
 /** Same immutable sender-evidence binding for the worker and final PO gate. */
 export function currentBuyerSenderProof(event:{decisionJson:string|null;receivedAt:Date|null;body:string}){
  const s=parseJson<Source|null>(event.decisionJson,null);
- return s&&event.receivedAt&&/^[a-f0-9]{64}$/.test(s.domainProof??"")&&/^[a-f0-9]{64}$/.test(s.sourcePacket??"")&&s.hash===hash([s.review,s.quote,s.version,s.external,event.receivedAt.toISOString(),event.body,s.tables,s.domainProof,s.sourcePacket,...(s.directQuoteParent!==undefined?[s.directQuoteParent]:[]),...(s.purchaseDocument?[s.purchaseDocument]:[])])?s:null;
+ return s&&event.receivedAt&&/^[a-f0-9]{64}$/.test(s.domainProof??"")&&/^[a-f0-9]{64}$/.test(s.sourcePacket??"")&&s.hash===hash([s.review,s.quote,s.version,s.external,event.receivedAt.toISOString(),event.body,s.tables,s.domainProof,s.sourcePacket,...(s.directQuoteParent!==undefined?[s.directQuoteParent]:[]),...(s.issuedQuoteContext?[s.issuedQuoteContext]:[]),...(s.purchaseDocument?[s.purchaseDocument]:[])])?s:null;
 }
 export const BUYER_DOMAIN_PROOF_REQUIRED="Positive aligned sender evidence is not established for this buyer response. Original evidence retained; no purchase or order was authorized.";
 const BUYER_COMMERCIAL_READING_HELD="Current procurement is paused or lacks commercial reading authority. Buyer source retained without progressing a purchase or order.";
@@ -72,7 +74,18 @@ export async function captureBuyerEvent(review:string,enquiry:string,quote:strin
   return false;
  }
  const directQuoteParent=oldEvent?oldSource?.directQuoteParent:!!i.inReplyTo&&i.inReplyTo===q.providerMessageId;
- const s:Source={domainProof,sourcePacket,directQuoteParent,...(document?{purchaseDocument:document}:{}),review,quote,version:q.version,box:box.id,provider:i.provider,external:i.externalMessageId,parent:q.providerMessageId,thread:q.providerThreadId,hash:hash([review,quote,q.version,i.externalMessageId,at.toISOString(),c.text,c.tables,domainProof,sourcePacket,...(directQuoteParent!==undefined?[directQuoteParent]:[]),...(document?[document]:[])]),tables:c.tables};
+ // Gmail/Graph native message IDs and the RFC In-Reply-To header need not be
+ // the same string. A signed response to the exact issued subject, unique
+ // per-version quotation token and same provider thread can independently
+ // establish the specific quote context, never a thread-only keyword match.
+ let issuedQuoteContext=oldEvent?oldSource?.issuedQuoteContext:undefined;
+ if(!oldEvent&&!directQuoteParent&&q.correlationToken&&q.providerThreadId&&i.providerThreadId===q.providerThreadId&&i.subject){
+  const sent=await db.outboundMessage.findFirst({where:{organizationId:org,relatedType:"Enquiry",relatedId:enquiry,operationKey:"customer-quote:"+q.id+":v"+q.version,kind:"CUSTOMER_QUOTATION",status:"SENT",providerMessageId:q.providerMessageId,providerThreadId:q.providerThreadId,recipient:addr},select:{id:true,subject:true}});
+  const tokens=extractCorrelationTokens("QTN",i.subject),sourceSubject=i.subject.trim().replace(/^(?:re:\s*)+/i,"");
+  if(sent?.subject&&tokens.length===1&&tokens[0]===q.correlationToken.toUpperCase()&&sourceSubject===sent.subject.trim()&&extractCorrelationTokens("QTN",sent.subject).length===1&&extractCorrelationTokens("QTN",sent.subject)[0]===tokens[0])
+   issuedQuoteContext={outboundId:sent.id,subjectHash:hash(sent.subject),token:tokens[0],providerThreadId:q.providerThreadId};
+ }
+ const s:Source={domainProof,sourcePacket,directQuoteParent,...(issuedQuoteContext?{issuedQuoteContext}:{}),...(document?{purchaseDocument:document}:{}),review,quote,version:q.version,box:box.id,provider:i.provider,external:i.externalMessageId,parent:q.providerMessageId,thread:q.providerThreadId,hash:hash([review,quote,q.version,i.externalMessageId,at.toISOString(),c.text,c.tables,domainProof,sourcePacket,...(directQuoteParent!==undefined?[directQuoteParent]:[]),...(issuedQuoteContext?[issuedQuoteContext]:[]),...(document?[document]:[])]),tables:c.tables};
  return db.$transaction(async tx=>{await lockCommercialEnquiry(tx,enquiry);if(!await (await import("./activeCaseOwnership")).isActiveV2Case(tx,org,enquiry))return false;const prev=await tx.sourcingMessage.findFirst({where:{organizationId:org,operationKey:op}});
  if(prev&&(prev.kind!=="PROCUREMENT_AGENT_BUYER"||parseJson<Source|null>(prev.decisionJson,null)?.hash!==s.hash))return false;
  if(!prev){const r=await tx.customerAcceptanceReview.findFirst({where:{organizationId:org,id:review,quotationId:quote,externalMessageId:i.externalMessageId}});if(!r)return false;
@@ -92,7 +105,7 @@ const spec=(name:string,description:string,properties:Record<string,unknown>)=>(
 const read=spec("read_customer_acceptance","Read this scoped current buyer reply and the exact issued quote version. Return source references only. Never approve or send an order.",{});
 const lineFields={lineRef:ss,description:ss,quantity:nn,unit:ss,unitPrice:nn};
 const save=spec("record_customer_acceptance","Record a buyer's current exact partial or full PO only with source-backed line quantities, unit prices, currency and terms. A reminder or counteroffer is not a confirmed order.",{sourceVersion:ss,poNumber:ss,quoteNumber:ss,quoteVersion:field("integer"),currency:ss,payment:ss,delivery:ss,address:ss,taxAmount:nn,lines:{type:"array",items:{type:"object",properties:lineFields,additionalProperties:false,required:Object.keys(lineFields)}}});
-const explicit=spec("record_issued_quote_acceptance","Record an unconditional full written acceptance of the exact issued quotation, not a buyer purchase order. A new condition, vague acknowledgement, or partial acceptance is not sufficient. If no quotation number/version is written, only a clear unconditional full response directly to the exact issued quotation can qualify; the server checks the complete authored response and parent.",{sourceVersion:ss,quoteNumber:ss,quoteVersion:field("integer")});
+const explicit=spec("record_issued_quote_acceptance","Record an unconditional full written acceptance of the exact issued quotation, not a buyer purchase order. A new condition, vague acknowledgement, or partial acceptance is not sufficient. If no quotation number/version is written, only a clear unconditional full response in the exact authenticated issued-quotation context can qualify; the server checks the complete authored response and the exact sent parent or subject/version token/thread receipt.",{sourceVersion:ss,quoteNumber:ss,quoteVersion:field("integer")});
 const counter=spec("prepare_counteroffer_revision","Evaluate a buyer-authored whole-quotation unit discount against verified current cost, explicit company limits and the issued version. Only a new approval-bound draft is possible. A counteroffer is not an order.",{sourceVersion:ss,quoteVersion:field("integer"),discountPct:field("integer")});
 const prepare=spec("prepare_purchase_approval","After verified acceptance, use the current accepted order and allocation to create only the required supplier purchase approval drafts. This cannot approve or send a purchase.",{reviewId:ss});
 const literal=z.string().min(1).max(600),args=z.object({sourceVersion:z.string().regex(/^[a-f0-9]{64}$/),poNumber:z.string().min(1).max(80),quoteNumber:literal,quoteVersion:z.number().int().positive(),currency:z.string().regex(/^[A-Z]{3}$/),payment:literal,delivery:literal,address:literal,taxAmount:z.number().nonnegative(),lines:z.array(z.object({lineRef:z.string().regex(/^QT-ITEM-[1-9]\d*$/),description:literal,quantity:z.number().positive(),unit:literal,unitPrice:z.number().positive()}).strict()).min(1).max(100)}).strict();
@@ -112,7 +125,7 @@ function nativePurchase(s:ValidScope,raw:unknown){
  const normalizedSource=buyerPurchaseDeclarations(body);if(!normalizedSource||!exactConfirmationSourceRows(normalizedSource.join("\n"),s.s.tables,po.lines,po.currency!))return null;
  return po;
 }
-function explicitWholeQuote(s:ValidScope){return s.q.internalCostComplete&&s.q.total>0&&Number.isFinite(s.q.taxAmount)&&s.q.taxAmount>=0&&!s.s.tables.length&&!s.s.purchaseDocument&&wholeIssuedQuoteAcceptance(s.event.body,s.q.quoteNumber,s.q.version,s.s.directQuoteParent===true);}
+function explicitWholeQuote(s:ValidScope){return s.q.internalCostComplete&&s.q.total>0&&Number.isFinite(s.q.taxAmount)&&s.q.taxAmount>=0&&!s.s.tables.length&&!s.s.purchaseDocument&&wholeIssuedQuoteAcceptance(s.event.body,s.q.quoteNumber,s.q.version,s.s.directQuoteParent===true||!!s.s.issuedQuoteContext);}
 // For reopening a stale commercial hold only. Reading this packet cannot attest anyone beyond the authenticated domain.
 export function exactRecoveryBuyerEvidence(s:ValidScope){
  if(!/^[a-f0-9]{64}$/.test(s.s.domainProof??"")||s.review.status!=="PENDING")return false;
@@ -156,7 +169,7 @@ export async function runResponsesBuyer(j:Job,step?:CaseStep){
   const c=turnOut.calls[0];let data:unknown;try{data=JSON.parse(c.arguments)}catch{}
   let result:{ok:boolean;code:string;data?:unknown;recordIds?:string[];}={ok:false,code:"TOOL_SCOPE_OR_SOURCE_INVALID"};
   if(c.name==="read_customer_acceptance"&&data&&typeof data==="object"&&!Array.isArray(data)&&Object.keys(data).length===0){
-   const packet=await leased(async(tx,s)=>({sourceVersion:s.s.hash,body:s.event.body.replace(/[\w.+-]+@[\w.-]+/g,"[contact withheld]"),directQuoteParent:s.s.directQuoteParent===true,...(s.purchaseDocument?{purchaseDocument:{filename:s.s.purchaseDocument?.filename,sourceDigest:s.s.purchaseDocument?.textDigest,text:s.purchaseDocument.text.replace(/[\w.+-]+@[\w.-]+/g,"[contact withheld]")}}:{}),quote:{number:s.q.quoteNumber,version:s.q.version,currency:s.q.currency,payment:s.q.paymentTerms,delivery:s.q.deliveryTerms,address:s.q.deliveryAddress,tax:s.q.taxAmount,lines:s.q.items.map((l,i)=>({ref:"QT-ITEM-"+(i+1),description:l.description,quantity:l.quantity,unit:l.unit,unitPrice:l.unitPrice}))}}));if(packet){readBefore=true;result={ok:true,code:"CURRENT_BUYER_RESPONSE",data:packet};}
+   const packet=await leased(async(tx,s)=>({sourceVersion:s.s.hash,body:s.event.body.replace(/[\w.+-]+@[\w.-]+/g,"[contact withheld]"),directQuoteParent:s.s.directQuoteParent===true,exactIssuedQuoteContext:s.s.directQuoteParent===true||!!s.s.issuedQuoteContext,...(s.purchaseDocument?{purchaseDocument:{filename:s.s.purchaseDocument?.filename,sourceDigest:s.s.purchaseDocument?.textDigest,text:s.purchaseDocument.text.replace(/[\w.+-]+@[\w.-]+/g,"[contact withheld]")}}:{}),quote:{number:s.q.quoteNumber,version:s.q.version,currency:s.q.currency,payment:s.q.paymentTerms,delivery:s.q.deliveryTerms,address:s.q.deliveryAddress,tax:s.q.taxAmount,lines:s.q.items.map((l,i)=>({ref:"QT-ITEM-"+(i+1),description:l.description,quantity:l.quantity,unit:l.unit,unitPrice:l.unitPrice}))}}));if(packet){readBefore=true;result={ok:true,code:"CURRENT_BUYER_RESPONSE",data:packet};}
   }else if(c.name==="record_customer_acceptance"&&readBefore&&pre.phase==="NEW"){
    const candidate=await leased(async(tx,s)=>{const po=nativePurchase(s,data);if(!po)return null;return {po,s:s.s,buyer:s.event.recipient,box:s.event.senderAddress!,body:s.event.body,at:s.event.receivedAt!,attachment:s.purchaseDocument?.attachment};});
    if(candidate){const x=candidate,n=x.s,receipt={version:1 as const,provider:n.provider,providerReceivedAt:x.at.toISOString(),externalMessageId:n.external,quotationId:n.quote,quotationVersion:n.version,quotationProviderMessageId:n.parent,buyer:x.buyer,mailboxAddress:x.box};
@@ -194,6 +207,17 @@ export async function runResponsesBuyer(j:Job,step?:CaseStep){
  return {ok:false,message:"Buyer turn budget exhausted; saved source and action state retained."};
 }
 
+/** Recheck the exact immutable issued subject/thread context, not a copied
+ * token in an unrelated thread. Existing direct-parent and explicit-version
+ * sources have no additional context field and retain their original proof. */
+export async function currentIssuedQuoteContext(tx:Tx,org:string,enquiryId:string,s:Source){
+ if(!s.issuedQuoteContext)return true;
+ const c=s.issuedQuoteContext;
+ const q=await tx.customerQuotation.findFirst({where:{organizationId:org,enquiryId,id:s.quote,version:s.version,status:"SENT",providerMessageId:s.parent,providerThreadId:c.providerThreadId},select:{correlationToken:true,sentTo:true}});
+ if(!q?.correlationToken||q.correlationToken.toUpperCase()!==c.token||!q.sentTo||c.providerThreadId!==s.thread)return false;
+ const sent=await tx.outboundMessage.findFirst({where:{organizationId:org,id:c.outboundId,relatedType:"Enquiry",relatedId:enquiryId,operationKey:"customer-quote:"+s.quote+":v"+s.version,kind:"CUSTOMER_QUOTATION",status:"SENT",providerMessageId:s.parent,providerThreadId:c.providerThreadId,recipient:q.sentTo},select:{subject:true}});
+ return !!sent?.subject&&hash(sent.subject)===c.subjectHash&&extractCorrelationTokens("QTN",sent.subject).length===1&&extractCorrelationTokens("QTN",sent.subject)[0]===c.token;
+}
 type Job={eventId:string;enquiryId:string;jobId:string;workerId:string;attempt:number;expectedVersion?:string};
 async function scope(tx:Tx,org:string,j:Job){
  await lockCommercialEnquiry(tx,j.enquiryId);const lease=await tx.backgroundJob.updateMany({where:{id:j.jobId,organizationId:org,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}},data:{lockedBy:j.workerId}});if(!lease.count)return null;
@@ -203,7 +227,7 @@ async function scope(tx:Tx,org:string,j:Job){
  const [a,review,box,p,policy]=await Promise.all([tx.approval.findFirst({where:{organizationId:org,enquiryId:j.enquiryId,entityId:q.id,type:"CUSTOMER_QUOTATION",status:"APPROVED",documentVersion:"v"+q.version,boundRecipient:event.recipient,boundSender:event.senderAddress,boundMailboxRole:"SALES",invalidatedAt:null,contentHash:{not:null}}}),tx.customerAcceptanceReview.findFirst({where:{id:s.review,organizationId:org,quotationId:q.id,quotationVersion:q.version,externalMessageId:s.external,fromAddress:event.recipient,mailboxRole:"SALES",mailboxAddress:event.senderAddress}}),tx.mailboxConnection.findFirst({where:{id:s.box,organizationId:org,role:"SALES",status:"CONNECTED",provider:s.provider,address:event.senderAddress}}),readEffectiveNativePolicyJson(tx,org),tx.sourcingPolicy.findFirst({where:{organizationId:org},select:{commercialWorkflow:true,pausedAt:true}})]);
  const sent=await tx.outboundMessage.findFirst({where:{organizationId:org,kind:"CUSTOMER_QUOTATION",status:"SENT",recipient:event.recipient,providerMessageId:s.parent,relatedType:"Enquiry",relatedId:j.enquiryId}});
  const settings=parseJson<{enabled?:boolean;processor?:string;mailbox?:string;allowSalesText?:boolean;allowCommercialData?:boolean;allowSalesDocuments?:boolean}|null>(p,null);
- if(!sent||!a||!review||!box||!settings?.enabled||settings.processor!=="OPENAI_RESPONSES"||!settings.allowSalesText||!settings.allowCommercialData||settings.mailbox?.toLowerCase()!==event.senderAddress.toLowerCase()||policy?.commercialWorkflow!=="OWNER_APPROVAL"||policy.pausedAt||await stockQuoteBlock(tx,org,j.enquiryId,q.id))return null;
+ if(!sent||!await currentIssuedQuoteContext(tx,org,j.enquiryId,s)||!a||!review||!box||!settings?.enabled||settings.processor!=="OPENAI_RESPONSES"||!settings.allowSalesText||!settings.allowCommercialData||settings.mailbox?.toLowerCase()!==event.senderAddress.toLowerCase()||policy?.commercialWorkflow!=="OWNER_APPROVAL"||policy.pausedAt||await stockQuoteBlock(tx,org,j.enquiryId,q.id))return null;
  const purchaseDocument=s.purchaseDocument&&settings.allowSalesDocuments===true&&buyerPurchaseCover(event.body)&&!s.tables.length?await readCurrentBuyerPurchaseDocument(tx,org,review.id,s.purchaseDocument):null;
  if(s.purchaseDocument&&!purchaseDocument)return null;
  return {event,s,q,review,purchaseDocument};

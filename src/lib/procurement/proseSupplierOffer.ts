@@ -1,5 +1,5 @@
 import {procurementUnit} from "../catalog/procurementUnits";
-import {canonicalCommercialCurrency,commercialDecimal} from "./commercialLiterals";
+import {canonicalCommercialCurrency,commercialQuantityDecimal,commercialPriceDecimal} from "./commercialLiterals";
 /** Exact literal nonbinding observation from a current, single-product reply.
  * Attribution requires an unambiguous original description and one complete
  * quantity/unit/rate sentence. No availability, price basis, tax, grade,
@@ -13,7 +13,7 @@ export function proseSupplierOffer(body:string,line:{description:string;quantity
  const rows=lines.flatMap((text,i)=>{
   const m=/^\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,4})?)\s+([a-z][a-z0-9 .]{0,18}?)\s+(?:at|@)\s+([a-z]{3}|UAE dirhams?)\s+([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,4})?)\s+(?:each|per (?:piece|unit|set|kg|metre|meter))[.!]?\s*$/i.exec(text);
   if(!m)return [];
-  const qty=commercialDecimal(m[1]),price=commercialDecimal(m[4]),currency=canonicalCommercialCurrency(m[3]);
+  const qty=commercialQuantityDecimal(m[1],m[2]),price=commercialPriceDecimal(m[4]),currency=canonicalCommercialCurrency(m[3]);
   if(qty===null||price===null||!currency||Number(price)<=0||Number(qty)!==line.quantity||procurementUnit(m[2])!==unit)return [];
   return [{sourceLine:i+1,quantityText:qty,priceText:price,currency,unitText:m[2],literal:text}];
  });

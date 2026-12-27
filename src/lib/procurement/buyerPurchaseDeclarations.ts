@@ -1,5 +1,5 @@
 import {procurementUnit} from "../catalog/procurementUnits";
-import {canonicalCommercialCurrency,commercialDecimal} from "./commercialLiterals";
+import {canonicalCommercialCurrency,commercialQuantityDecimal,commercialPriceDecimal} from "./commercialLiterals";
 const labels:Record<string,string>={
  "po number":"PO Number","po no":"PO Number","purchase order number":"PO Number","purchase order no":"PO Number",
  "quotation":"Quotation","quotation no":"Quotation","quotation number":"Quotation","quote reference":"Quotation",
@@ -22,12 +22,12 @@ export function buyerPurchaseDeclarations(body:string):string[]|null{
   const label=labels[key],v=m[2].trim();
   if(label==="Currency"){const currency=canonicalCommercialCurrency(v);if(!currency)return null;out.push(label+": "+currency);continue;}
   if(label==="Quantity"){
-   const q=/^([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,4})?)\s+(.+)$/.exec(v),n=q&&commercialDecimal(q[1]),u=q&&procurementUnit(q[2]);
+   const q=/^([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,4})?)\s+(.+)$/.exec(v),n=q&&commercialQuantityDecimal(q[1],q[2]),u=q&&procurementUnit(q[2]);
    if(!n||!u||Number(n)<=0)return null;out.push(label+": "+String(Number(n))+" "+u);continue;
   }
   if(label==="Tax"||label==="Unit price"){
    const amount=/^([a-z]{3}|UAE dirhams?)\s+([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,4})?)$/i.exec(v);
-   if(!amount)return null;const currency=canonicalCommercialCurrency(amount[1]),num=commercialDecimal(amount[2]);if(!currency||num===null||label==="Unit price"&&Number(num)<=0)return null;
+   if(!amount)return null;const currency=canonicalCommercialCurrency(amount[1]),num=commercialPriceDecimal(amount[2]);if(!currency||num===null||label==="Unit price"&&Number(num)<=0)return null;
    // Retain exact declared decimal value; the quotation comparison decides.
    out.push(label+": "+currency+" "+String(Number(num)));continue;
   }

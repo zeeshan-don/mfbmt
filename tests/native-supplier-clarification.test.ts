@@ -30,13 +30,14 @@ async function runClarification(governor:boolean,unsupportedImage=false){
   if(model==="gpt-6.3-astra"){
    expect(governor).toBe(true);const ctx=JSON.parse(q.input.find((v:{role?:string;content?:string})=>v.role==="user"&&v.content?.startsWith('{"task"')).content),c=ctx.corrections[0];
    expect(c.code).toBe("RECHECK_OFFER_TERMS");
+   expect(ctx.evidenceIndex.map((x:{field:string})=>x.field)).toEqual(expect.arrayContaining(["OFFER_REQUIRED_LINE_COUNT","OFFER_SOURCE_STATUS","OFFER_SOURCE_DIGEST"]));
    if(q.tools.some((t:{name:string})=>t.name==="direct_corrective_action")){govCalls.push("direct_corrective_action");return out("direct_corrective_action",{actionId:c.id,snapshotVersion:ctx.snapshotVersion,evidenceIds:c.observationIds});}
    govCalls.push("inspect_evidence");return out("inspect_evidence",{entity:ctx.evidenceIndex[0].entity});
   }
   expect(model).toBe("gpt-6.2-sol");
   const f=JSON.parse(q.input.filter((v:{role?:string;content?:string})=>v.role==="user"&&v.content?.startsWith('{"task"')).at(-1).content),e=phase==="request"?f.events.find((x:{lane:string})=>x.lane==="request"):f.events.find((x:{id:string})=>x.id===eventId),a=f.facts.originalInspections?.[0];
   const raw=q.input.filter((v:{type?:string})=>v.type==="function_call_output").at(-1)?.output,prev=typeof raw==="string"?JSON.parse(raw):null;
-  const n=phase==="request"?steps[calls.filter(x=>x.startsWith("request_")).length]:supplierTurns++===0?"ask_supplier_clarification":null,name=n?(phase==="request"?"request_":"supplier_")+n:"wait_for_case_event";
+  const n=phase==="request"?steps[calls.filter(x=>x.startsWith("request_")).length]:(unsupportedImage?["read_supplier_source_observations","ask_supplier_clarification"][supplierTurns++]:supplierTurns++===0?"ask_supplier_clarification":null),name=n?(phase==="request"?"request_":"supplier_")+n:"wait_for_case_event";
   expect(q.tools.some((t:{name:string})=>t.name===name),JSON.stringify({name,tools:q.tools.map((t:{name:string})=>t.name),facts:f.facts})).toBe(true);
   const wait=f.waitDependencies?.find((d:{wakeOn:string})=>d.wakeOn==="SUPPLIER_REPLY_RECEIVED"),args:Record<string,unknown>=n?{caseEventId:e.id,caseSourceVersion:e.version}:wait?{dependencyId:wait.dependencyId,wakeOn:wait.wakeOn}:{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"};
   if(n==="inspect_original_attachment")Object.assign(args,{attachmentId:a.id,sha256:a.sha256});
@@ -45,7 +46,7 @@ async function runClarification(governor:boolean,unsupportedImage=false){
   if(n==="get_inventory_coverage"||n==="research_supplier_candidates")Object.assign(args,{lineIds:f.facts.stockRows.map((r:{lineId:string})=>r.lineId)});
   if(n==="choose_supplier_shortlist")Object.assign(args,{evidenceVersion:prev.data.evidenceVersion,lines:prev.data.lines.map((l:{lineId:string;candidates:Array<{candidateId:string;evidence:Array<{evidenceId:string}>}>})=>({lineId:l.lineId,choices:l.candidates.map(c=>({candidateId:c.candidateId,evidenceId:c.evidence[0].evidenceId,reasonCodes:["PRODUCT_MATCH"]}))}))});
   if(n==="prepare_and_queue_rfq")Object.assign(args,{planDigest:prev.data.planDigest});
-  if(n==="ask_supplier_clarification"){const entry=f.facts.supplierOfferProgress.find((r:{eventId:string;reason?:string})=>r.eventId===eventId&&r.reason);expect(entry.reason).toBe("SOURCE_PACKET_INCOMPLETE");expect(Object.keys(args)).toEqual(["caseEventId","caseSourceVersion"]);}
+  if(n==="ask_supplier_clarification"){if(unsupportedImage)expect(prev).toMatchObject({ok:true,code:"SUPPLIER_SOURCE_OBSERVATIONS_READ",data:{commercialUse:false,complete:false}});const entry=f.facts.supplierOfferProgress.find((r:{eventId:string;reason?:string})=>r.eventId===eventId&&r.reason);expect(entry.reason).toBe("SOURCE_PACKET_INCOMPLETE");expect(Object.keys(args)).toEqual(["caseEventId","caseSourceVersion"]);}
   calls.push(name);return out(name,args);
  });
  resetRecordedTransportMessages();
@@ -74,7 +75,7 @@ async function runClarification(governor:boolean,unsupportedImage=false){
    expect(d).not.toHaveProperty("ordinary");expect(d).not.toHaveProperty("doc");expect(d).not.toHaveProperty("proofDigest");
    const original=await db.attachment.findFirstOrThrow({where:{organizationId:org,supplierReplyId:d.replyId}}),sha=createHash("sha256").update(png).digest("hex");
    expect(original).toMatchObject({filename:"quotation.png",sha256:sha,sizeBytes:png.length});expect(await readAttachment(original.storagePath)).toEqual(png);
-   const view=await readSupplierReplySourceInspection(org,owner.id,d.replyId);expect(view).toMatchObject({complete:false,pricingEligible:false,files:[{attachmentId:original.id,sha256:sha,status:"UNSUPPORTED"}]});expect(view?.observations.filter(o=>o.source==="DOCUMENT")).toEqual([]);
+   const view=await readSupplierReplySourceInspection(org,owner.id,d.replyId);expect(view).toMatchObject({complete:false,pricingEligible:false,files:[{attachmentId:original.id,sha256:sha,status:"UNREADABLE"}]});expect(view?.observations.filter(o=>o.source==="DOCUMENT")).toEqual([]);
    expect(await captureResponsesReply(thread,input,"PROVIDER_THREAD")).toMatchObject({status:"MATCHED",duplicate:true});
    expect(await db.attachment.count({where:{organizationId:org,supplierReplyId:d.replyId}})).toBe(1);expect(await db.sourcingMessage.count({where:{organizationId:org,enquiryId:id,kind:"PROCUREMENT_AGENT_REPLY"}})).toBe(1);
   }
@@ -90,7 +91,7 @@ async function runClarification(governor:boolean,unsupportedImage=false){
    await db.appSetting.update({where:{organizationId_key:{organizationId:org,key}},data:{value:JSON.stringify(m)}});
   }
   phase="reply";expect((await runNextJob("clarification-reply",{organizationId:org,types:["PROCUREMENT_AGENT_REPLY"]})).outcome).toBe("completed");
-  expect(calls.filter(c=>c==="supplier_ask_supplier_clarification")).toHaveLength(1);expect(govCalls).toEqual(governor?["inspect_evidence","direct_corrective_action"]:[]);
+  expect(calls.filter(c=>c==="supplier_ask_supplier_clarification")).toHaveLength(1);if(unsupportedImage)expect(calls.filter(c=>c==="supplier_read_supplier_source_observations")).toHaveLength(1);expect(govCalls).toEqual(governor?["inspect_evidence","direct_corrective_action"]:[]);
   const clarification=await db.sourcingMessage.findFirstOrThrow({where:{organizationId:org,enquiryId:id,kind:"NEGOTIATION"}});expect(clarification).toMatchObject({status:"SENT",recipient:seller,senderAddress:proc,round:1,threadId:thread.id});expect(JSON.parse(clarification.decisionJson)).toMatchObject({agentEventId:eventId,nativeClarification:{eventId,sourceVersion:d.sourceVersion,initialId:rfq.id},targetPriceStated:false,providerSimulated:true});
   expect(clarification.body).toContain("unit price and currency");expect(clarification.body).toContain("not an order or acceptance");expect(clarification.body).not.toContain(buyer);expect(getRecordedTransportMessages()).toHaveLength(2);
   expect(await preview()).toBeNull();await dispatchPendingForEnquiry(id,{exactNegotiationMessageIds:[clarification.id]});expect(getRecordedTransportMessages()).toHaveLength(2);
@@ -98,4 +99,4 @@ async function runClarification(governor:boolean,unsupportedImage=false){
  });}finally{vi.restoreAllMocks();vi.unstubAllGlobals();vi.unstubAllEnvs();await rawDb.$disconnect();}
 }
 it.each([false,true])("asks one fixed nonbinding clarification for an exact incomplete reply (known validation checkpoint=%s)",async governor=>runClarification(governor),240000);
-it("retains the exact matched unsupported supplier PNG and asks one bounded nonbinding same-thread clarification without commercial authority",async()=>runClarification(false,true),240000);
+it("retains the exact matched unreadable supplier PNG and asks one bounded nonbinding same-thread clarification without commercial authority",async()=>runClarification(false,true),240000);
