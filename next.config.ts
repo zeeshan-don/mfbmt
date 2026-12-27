@@ -31,7 +31,22 @@ const csp = [
 // Runtime mail/uploads, local verification databases and previous builds must not be packed into a server route.
 // Keep the two explicit OCR runtime assets below. Nothing in these private directories is application source.
 const localOnly = ["tmp-verify", ".next-verify", "backups", "storage", "storage-test", "test-results", ".cloud-attachments", ".freebuff", ".git", ".github", ".vercel", "eval", "tests", "docs"];
-const privateTraceFiles = [...localOnly.map(dir => `./${dir}/**/*`), "./.env*", "./.neon", "./*.md", "./*.zip", "**/mfbmt-tesseract/**"];
+// Next's webpack packs and TypeScript incremental file are build caches, not route
+// runtime. Keep .rscinfo/.previewinfo (Next uses persistent build/runtime keys),
+// real Prisma engines and every document/mail runtime asset. Prisma may leave
+// query_engine*.tmp* copies after interrupted local generation; no client loads
+// an engine under a temporary filename.
+const distDir = process.env.NEXT_DIST_DIR || ".next";
+const relativeDistDir = distDir.replaceAll(String.fromCharCode(92), "/").replace(/^\.\//, "").replace(/\/+$/, "");
+const traceCacheDirs = [...new Set([".next/cache", ...(
+  /^[A-Za-z0-9._/-]+$/.test(relativeDistDir) && relativeDistDir.split("/").every(p => p && p !== "." && p !== "..")
+    ? [relativeDistDir + "/cache"] : []
+)])];
+const generatedTraceFiles = [
+  ...traceCacheDirs.flatMap(dir => [`./${dir}/webpack/**/*`, `./${dir}/.tsbuildinfo`]),
+  "./node_modules/.prisma/client/query_engine*.tmp*",
+];
+const privateTraceFiles = [...localOnly.map(dir => `./${dir}/**/*`), "./.env*", "./.neon", "./*.md", "./*.zip", "**/mfbmt-tesseract/**", ...generatedTraceFiles];
 
 // Next 15 emits dynamic externals for these MIME libraries but omits them from
 // serverless manifests on this checkout. Include only their installed production
@@ -55,7 +70,7 @@ function ordinaryMailRuntimeFiles(){
 const nextConfig: NextConfig = {
   // Allows a production build to be produced and run beside a running `next dev`
   // without the two fighting over the same .next directory.
-  distDir: process.env.NEXT_DIST_DIR || ".next",
+  distDir,
   // This single-app checkout must not trace a parent directory merely because
   // a developer or local verification computer has another lockfile there.
   outputFileTracingRoot: process.cwd(),
@@ -70,7 +85,7 @@ const nextConfig: NextConfig = {
   webpack(config, { isServer, dev }) {
     if (isServer && !dev) for (const plugin of config.plugins ?? []) {
       if (plugin?.constructor?.name === "TraceEntryPointsPlugin" && Array.isArray(plugin.traceIgnores)) {
-        plugin.traceIgnores.push(...localOnly.map(dir => `**/${dir}/**`), "**/.env*", "**/.neon", "**/mfbmt-tesseract/**");
+        plugin.traceIgnores.push(...localOnly.map(dir => `**/${dir}/**`), "**/.env*", "**/.neon", "**/mfbmt-tesseract/**", ...generatedTraceFiles.map(file => "**/" + file.slice(2)));
       }
     }
     return config;
