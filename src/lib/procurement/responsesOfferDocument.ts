@@ -1,5 +1,5 @@
 import {createHash} from "node:crypto";
-import {parse} from "csv-parse/sync";
+import {readDelimitedOfferMatrix} from "./offerDocumentTable";
 import {db} from "../db";
 import {assertAllowedUpload,keyBelongsToOrganization,readAttachment} from "../storage";
 import {readOfficeOptionTable} from "../unattended/sourceOptionsOfficeTable";
@@ -22,7 +22,7 @@ export async function verifiedOfferDocument(org:string,replyId:string,r:Document
    const native=await readOfficeOptionTable(raw,r.format);if(!native.ok)return null;
    matrix=native.matrix;locators=native.rows.map(x=>({tableId:x.tableId,sheet:x.sheet,page:x.page,row:x.row,address:x.cells.map(c=>c.address)}));
   }else {
-   const text=new TextDecoder("utf-8",{fatal:true}).decode(raw);matrix=parse(text,{bom:true,delimiter:r.format==="CSV"?",":"\t",relax_column_count:false,skip_empty_lines:false,max_record_size:12000});
+   const cells=readDelimitedOfferMatrix(raw,r.format);if(!cells)return null;matrix=cells;
   }
   if(matrix.length<2||matrix.length>151||matrix[0].length<5||matrix[0].length>35||matrix.some(row=>row.length!==matrix[0].length||row.some(s=>typeof s!=="string"||s.length>500||/^[=+@]/.test(s.trim())||/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(s))))return null;
   const parsed=readOptionMatrices([matrix],lines.map(l=>({lineId:l.id,lineNo:l.lineNo,description:l.description,sourceLineKey:l.sourceKey!,requestedQuantity:l.quantity,requestUnit:l.unit})));

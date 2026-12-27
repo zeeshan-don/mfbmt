@@ -4,6 +4,8 @@ import {simpleParser,type ParsedMail} from "mailparser";
 import {dkimVerify} from "mailauth";
 import {z} from "zod";
 import {readOfficeOptionTable} from "../unattended/sourceOptionsOfficeTable";
+import {readDelimitedOfferMatrix} from "./offerDocumentTable";
+import {detectDocumentFormat} from "../intake/formats";
 import {ordinarySellerQuote,bodySha,type OrdinaryQuoteClaim} from "./firmEvidenceWire";
 import {parseOrdinaryQuantity} from "./ordinaryQuantity";
 import {readQuoteWideExw,readSingleShipmentDeclaration} from "../unattended/standardFreight";
@@ -116,7 +118,12 @@ export async function verifyOrdinaryMail(bytes:Buffer,c:Context,fixtureResolver?
  if(!c.subject.includes("[ARGUS-RFQ:"+c.threadRef+"]"))return null;
  try{const mail=await alignedEnvelope(bytes,c,fixtureResolver,false,true);if(!mail)return null;
  let pdf:string[][]|undefined;
- if(mail.attachments.length){const f=mail.attachments[0];const fmt=f.contentType==="application/pdf"?"PDF":f.contentType==="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"?"XLSX":null;if(!fmt||f.content.length>131072||f.filename!==c.attachments[0].filename||!f.content.equals(c.attachments[0].buffer))return null;const read=await readOfficeOptionTable(f.content,fmt);if(!read.ok)return null;pdf=read.matrix;}
+ if(mail.attachments.length){const f=mail.attachments[0];const fmt=f.contentType==="application/pdf"?"PDF":f.contentType==="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"?"XLSX":f.contentType==="text/csv"?"CSV":f.contentType==="text/tab-separated-values"?"TSV":null;
+  if(!fmt||f.content.length>131072||!f.filename||f.filename!==c.attachments[0].filename||!f.content.equals(c.attachments[0].buffer))return null;
+  const detected=detectDocumentFormat(f.content,f.filename);
+  if(detected.format!==fmt||detected.extensionMismatch||detected.encrypted)return null;
+  if(fmt==="CSV"||fmt==="TSV"){const matrix=readDelimitedOfferMatrix(f.content,fmt);if(!matrix)return null;pdf=matrix;}else{const read=await readOfficeOptionTable(f.content,fmt);if(!read.ok)return null;pdf=read.matrix;}
+ }
  const rawDigest=sha(bytes),claim=parseOrdinaryQuote(c,pdf,rawDigest);
  return claim?{kind:"ORDINARY_DOMAIN_MAIL_V1" as const,domain:c.domain,rawDigest,attachmentDigest:mail.attachments.length?sha(mail.attachments[0].content):null,claim}:null;
  }catch{return null;}
