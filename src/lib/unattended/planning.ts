@@ -158,7 +158,7 @@ function loadPolicy(row: NonNullable<Awaited<ReturnType<typeof db.sourcingPolicy
 export type ShortlistNativeEvidence={id:string;source:string;observed:number;digest:string;hasListedPrice:boolean;exactSpec:boolean};
 export type ShortlistNativeCandidate=OutreachCandidate & {supplierName:string;vendorType:string;sources:string[];originSupplierId:string;evidence:ShortlistNativeEvidence[]};
 type RankedSupplier=ShortlistNativeCandidate;
-type ShortlistFilter={observe?:(lineId:string,limit:number,candidates:ShortlistNativeCandidate[])=>void;choices?:ReadonlyMap<string,readonly string[]>};
+type ShortlistFilter={noVerifiedOptions?:ReadonlySet<string>;observe?:(lineId:string,limit:number,candidates:ShortlistNativeCandidate[])=>void;choices?:ReadonlyMap<string,readonly string[]>};
 type CapabilityEvidence = {
   capabilityText?: string;
   compoundConfirmed?: boolean;
@@ -442,7 +442,9 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
         enquiryItemId: item.id,
         lineNo: item.lineNo,
         description: item.description,
-        reason: reserved.length
+        reason: requested?.length===0 && shortlist?.noVerifiedOptions?.has(item.id) ? "No current verified supplier evidence for this line. It remains uncovered; no RFQ was queued for it."
+          : requested?.length===0 ? "Deferred: the approved distinct supplier limit is fully allocated. This line remains uncovered; no supplier was contacted for it."
+          : reserved.length
           ? "No further qualified automatic contacts are available; previous outreach slots remain reserved."
           : readOrdinaryNoContact(result.ordinaryNoContact) ? ordinaryNoContactDescription
             : "No vetted automatic outreach contact. Review supplier leads or confirm capability and contact details.",

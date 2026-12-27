@@ -16,14 +16,14 @@ const hex=z.string().regex(/^[a-f0-9]{64}$/),id=z.string().min(1).max(180);
 const codes=["QUALIFIED_CONTACT","PRODUCT_MATCH","DOCUMENTED_SPEC_MATCH","INTERNAL_CATALOG","COMPARABLE_PRIOR_QUOTE","VERIFIED_IDENTITY","FIRST_PARTY_LISTING","CATALOG_PRICE_RECORDED","PRICE_NEEDS_RFQ","DELIVERY_NEEDS_RFQ","AVAILABILITY_NEEDS_RFQ","QUALITY_NEEDS_RFQ"] as const;
 type Reason=typeof codes[number];
 const pick=z.object({candidateId:hex,evidenceId:id,reasonCodes:z.array(z.enum(codes)).min(1).max(8)}).strict();
-const selection=z.object({evidenceVersion:hex,lines:z.array(z.object({lineId:id,choices:z.array(pick).min(1).max(3)}).strict()).min(1).max(50)}).strict();
+const selection=z.object({evidenceVersion:hex,lines:z.array(z.object({lineId:id,choices:z.array(pick).max(3)}).strict()).min(1).max(50)}).strict();
 type Selection=z.infer<typeof selection>;
 const stored=z.object({organizationId:id,enquiryId:id,sourceVersion:hex,choice:selection,decisionDigest:hex,selectedReplayProof:hex.optional()}).strict();
-export const caseChooseShortlistTool={type:"function",name:"choose_supplier_shortlist",strict:true,description:"Choose 1–3 distinct actual suppliers for each listed line, using exact candidate and evidence IDs from the current inspection. Cite only reason codes offered for that exact evidence. Pre-RFQ price, quality certification, availability and delivery commitments are unknown unless explicitly evidenced. No addresses, free-text claims or purchases.",parameters:{type:"object",additionalProperties:false,properties:{evidenceVersion:{type:"string"},lines:{type:"array",items:{type:"object",additionalProperties:false,properties:{lineId:{type:"string"},choices:{type:"array",items:{type:"object",additionalProperties:false,properties:{candidateId:{type:"string"},evidenceId:{type:"string"},reasonCodes:{type:"array",items:{type:"string",enum:codes}}},required:["candidateId","evidenceId","reasonCodes"]}}},required:["lineId","choices"]}}},required:["evidenceVersion","lines"]}};
+export const caseChooseShortlistTool={type:"function",name:"choose_supplier_shortlist",strict:true,description:"Return every listed line exactly once. Use the same supplierGroup across lines when suitable; do not exceed maxDistinctRecipients across the whole enquiry. Choose 1–3 evidenced suppliers per line (prefer coverage over alternatives). Use empty choices for lines with no currently verified options or when no selected group can cover the line and the overall cap is full. Never omit or invent a line. Use exact candidate and evidence IDs. Cite only reason codes offered for that exact evidence. Pre-RFQ price, quality certification, availability and delivery commitments are unknown unless explicitly evidenced. No addresses, free-text claims or purchases.",parameters:{type:"object",additionalProperties:false,properties:{evidenceVersion:{type:"string"},lines:{type:"array",items:{type:"object",additionalProperties:false,properties:{lineId:{type:"string"},choices:{type:"array",items:{type:"object",additionalProperties:false,properties:{candidateId:{type:"string"},evidenceId:{type:"string"},reasonCodes:{type:"array",items:{type:"string",enum:codes}}},required:["candidateId","evidenceId","reasonCodes"]}}},required:["lineId","choices"]}}},required:["evidenceVersion","lines"]}};
 export const caseInspectShortlistTool={type:"function",name:"inspect_supplier_shortlist",strict:true,description:"Inspect scoped, fresh candidates eligible for a nonbinding RFQ, including comparable evidence and unverified commercial dimensions; then make your own selection.",parameters:{type:"object",properties:{},additionalProperties:false,required:[]}};
 type Option={candidateId:string;supplierId:string;address:string;matchedSpecificationCount:number;evidence:Array<{evidenceId:string;reasonCodes:Reason[];digest:string;observed:number}>};
 type Line={lineId:string;limit:number;options:Option[]};
-type Snap={version:string;scopeVersion:string;lines:Line[];grant:string};
+type Snap={version:string;scopeVersion:string;lines:Line[];grant:string;maxDistinctRecipients:number|null};
 function fail(code:string):never{throw Error(code)}
 const key=(org:string,enquiry:string,v:string)=>"procurement.case.shortlist.v1:"+hash([org,enquiry,v]);
 const reason=(c:ShortlistNativeCandidate,e:ShortlistNativeCandidate["evidence"][number]):Reason[]=>{
@@ -58,11 +58,18 @@ async function snapshot(tx:Tx,org:string,enquiry:string,v:string):Promise<Snap>{
    const candidateId=hash([org,enquiry,v,line.enquiryItemId,c.supplierId]);options.push({candidateId,supplierId:c.supplierId,address:c.email,matchedSpecificationCount:c.confirmedSpecCount,evidence:ev});
   }
   options.sort((a,b)=>a.candidateId.localeCompare(b.candidateId));
-  if(!options.length)fail("SHORTLIST_NO_SCOPED_CANDIDATES");
+  // An unverified line carries zero actionable candidates. Do not stop its independently verified neighbours.
   stamps.push([r.sourceKey,line.lineNo,line.description,line.sourceVariant,line.quantity,line.unit,line.fromStock,line.toSource,coverage.coverage?.checkedAt,...(policyDemand?[SOURCE_FIRST_BASIS,policyDemand.demandDigest]:[])]);lines.push({lineId:r.id,limit:group!.limit,options});
  }
+ if(lines.length&&!lines.some(l=>l.options.length))fail("SHORTLIST_NO_SCOPED_CANDIDATES");
  if(!lines.length||lines.length>50||lines.reduce((n,l)=>n+l.options.reduce((m,c)=>m+c.evidence.length,0),0)>512)fail("SHORTLIST_CANDIDATE_SCOPE_EMPTY_OR_TOO_LARGE");
- return {version:hash([org,enquiry,v,plan.policyVersion,grant,stamps,lines]),scopeVersion:hash([org,enquiry,v,plan.policyVersion,grant,stamps]),lines,grant};
+ let maxDistinctRecipients:number|null=null;
+ if(grant.startsWith("standing:")){
+  const g=standingOutreachPolicySchema.safeParse(parseJson((await tx.appSetting.findFirst({where:{organizationId:org,key:STANDING_OUTREACH_POLICY_KEY},select:{value:true}}))?.value??null,null));
+  if(!g.success)throw Error("SHORTLIST_OUTREACH_GRANT_REQUIRED");
+  maxDistinctRecipients=g.data.maxRecipientsPerEnquiry;
+ }
+ return {maxDistinctRecipients,version:hash([org,enquiry,v,plan.policyVersion,grant,stamps,lines]),scopeVersion:hash([org,enquiry,v,plan.policyVersion,grant,stamps]),lines,grant};
 }
 export function validateCaseChoice(s:Snap,input:unknown){
  const p=selection.safeParse(input);if(!p.success)throw Error("SHORTLIST_CHOICE_INVALID");
@@ -77,6 +84,11 @@ export function validateCaseChoice(s:Snap,input:unknown){
    accepted.push(c.supplierId);contacts.add(c.address);
   }chosen.set(line.lineId,accepted);
  }
+ const recipients=new Set([...chosen.values()].flat()), deferred=d.lines.filter(l=>l.choices.length===0&&s.lines.find(x=>x.lineId===l.lineId)!.options.length>0);
+ if(s.maxDistinctRecipients!==null&&recipients.size>s.maxDistinctRecipients)throw Error("SHORTLIST_RECIPIENT_CAP_EXCEEDED");
+ // A deferral is an explicit, persisted decision and never an authorization to
+ // contact an unselected party. Do not skip a line we can cover within the cap.
+ if(deferred.length&&(!s.maxDistinctRecipients||recipients.size!==s.maxDistinctRecipients||deferred.some(l=>s.lines.find(x=>x.lineId===l.lineId)!.options.some(o=>recipients.has(o.supplierId)))))throw Error("SHORTLIST_UNJUSTIFIED_DEFERRAL");
  return {choice:d,chosen};
 }
 // Bind only the explicitly selected, source-backed options in addition to
@@ -97,7 +109,7 @@ type Result={ok:boolean;code:string;data?:Record<string,unknown>;recordIds:strin
 const error=(e:unknown):Result=>({ok:false,code:e instanceof Error&&/^SHORTLIST_[A-Z_]+$/.test(e.message)?e.message:"SHORTLIST_RECHECK_REQUIRED",recordIds:[]});
 export async function inspectCaseShortlist(tx:Tx,org:string,enquiry:string,v:string):Promise<Result>{
  try{const s=await snapshot(tx,org,enquiry,v);
-  return {ok:true,code:"SHORTLIST_CANDIDATES_INSPECTED",data:{evidenceVersion:s.version,lines:s.lines.map(l=>({lineId:l.lineId,limit:l.limit,candidates:l.options.map(c=>({candidateId:c.candidateId,matchedSpecificationCount:c.matchedSpecificationCount,delivery:"NOT_VERIFIED",quantityAvailable:"NOT_VERIFIED",qualityCertification:"NOT_VERIFIED",evidenceIds:c.evidence.map(e=>e.evidenceId),evidence:c.evidence.map(e=>({evidenceId:e.evidenceId,reasonCodes:e.reasonCodes}))}))})),commercialStatus:"No verified comparable price, certification, availability or lead-time commitments at this stage."},recordIds:[]};
+  return {ok:true,code:"SHORTLIST_CANDIDATES_INSPECTED",data:{evidenceVersion:s.version,maxDistinctRecipients:s.maxDistinctRecipients,lines:s.lines.map(l=>({lineId:l.lineId,limit:l.limit,scope:l.options.length?"VERIFIED_OPTIONS":"NO_CURRENT_VERIFIED_OPTIONS",candidates:l.options.map(c=>({candidateId:c.candidateId,supplierGroup:hash(["shortlist-group-v1",org,enquiry,v,c.supplierId]),matchedSpecificationCount:c.matchedSpecificationCount,delivery:"NOT_VERIFIED",quantityAvailable:"NOT_VERIFIED",qualityCertification:"NOT_VERIFIED",evidenceIds:c.evidence.map(e=>e.evidenceId),evidence:c.evidence.map(e=>({evidenceId:e.evidenceId,reasonCodes:e.reasonCodes}))}))})),commercialStatus:"No verified comparable price, certification, availability or lead-time commitments at this stage."},recordIds:[]};
  }catch(e){return error(e);}
 }
 export async function selectCaseShortlist(tx:Tx,org:string,enquiry:string,v:string,args:unknown):Promise<Result>{
@@ -119,7 +131,7 @@ export async function selectCaseShortlist(tx:Tx,org:string,enquiry:string,v:stri
    if(await tx.sourcingOutreachPlan.count({where:{organizationId:org,enquiryId:enquiry,status:"FROZEN"}})||await tx.supplierThread.count({where:{organizationId:org,enquiryId:enquiry}}))throw Error("SHORTLIST_EXISTING_OUTREACH_HELD");
    await tx.appSetting.create({data:{organizationId:org,key:k,value:JSON.stringify({organizationId:org,enquiryId:enquiry,sourceVersion:v,choice,decisionDigest,selectedReplayProof:replayProof})}});
   }
-  return {ok:true,code:"SHORTLIST_SELECTED",data:{decisionDigest,lines:choice.lines.map(l=>({lineId:l.lineId,candidateIds:l.choices.map(c=>c.candidateId)}))},recordIds:[...new Set([...chosen.values()].flat())]};
+  return {ok:true,code:"SHORTLIST_SELECTED",data:{decisionDigest,deferredLineIds:choice.lines.filter(l=>!l.choices.length).map(l=>l.lineId),lines:choice.lines.map(l=>({lineId:l.lineId,candidateIds:l.choices.map(c=>c.candidateId)}))},recordIds:[...new Set([...chosen.values()].flat())]};
  }catch(e){return error(e);}
 }
 export async function projectCaseShortlist(tx:Tx,org:string,enquiry:string,v:string,_baseline:PlanPayload,frozenReplayPlanId?:string):Promise<PlanPayload>{
@@ -136,14 +148,16 @@ export async function projectCaseShortlist(tx:Tx,org:string,enquiry:string,v:str
  }
  const {chosen}=validateCaseChoice(s,choice);
  if(r.data.selectedReplayProof&&selectedReplayProof(s,r.data.choice)!==r.data.selectedReplayProof)throw Error("SHORTLIST_NATIVE_EVIDENCE_CHANGED");
- const p=await buildPlanPayload(enquiry,tx,{choices:chosen,observe:(lineId,_limit,candidates)=>{
+ const p=await buildPlanPayload(enquiry,tx,{choices:chosen,noVerifiedOptions:new Set(s.lines.filter(l=>!l.options.length).map(l=>l.lineId)),observe:(lineId,_limit,candidates)=>{
   const sels=r.data.choice.lines.find(l=>l.lineId===lineId);if(!sels)return;
   for(const picked of sels.choices){const old=s.lines.find(l=>l.lineId===lineId)?.options.find(c=>c.candidateId===picked.candidateId),ev=old?.evidence.find(e=>e.evidenceId===picked.evidenceId);
    const current=candidates.find(c=>c.supplierId===old?.supplierId&&c.email===old?.address),proof=current?.evidence.find(e=>e.id===ev?.evidenceId);
    if(!old||!ev||!proof||proof.digest!==ev.digest||proof.observed!==ev.observed||!picked.reasonCodes.every(code=>reason(current!,proof).includes(code)))throw Error("SHORTLIST_NATIVE_EVIDENCE_CHANGED");
   }
  }}),lines=p.lines.filter(l=>l.toSource>0);
- if(lines.length!==chosen.size||lines.some(l=>{const ids=chosen.get(l.enquiryItemId);return !ids||l.supplierIds.length!==ids.length||l.supplierIds.some(i=>!ids.includes(i));}))throw Error("SHORTLIST_NATIVE_ELIGIBILITY_CHANGED");
+ const deferred=[...chosen].filter(([,ids])=>!ids.length).map(([id])=>id);
+ if(deferred.some(id=>lines.some(l=>l.enquiryItemId===id)||p.uncovered.filter(u=>u.enquiryItemId===id).length!==1))throw Error("SHORTLIST_NATIVE_ELIGIBILITY_CHANGED");
+ if(lines.length!==chosen.size-deferred.length||lines.some(l=>{const ids=chosen.get(l.enquiryItemId);return !ids||l.supplierIds.length!==ids.length||l.supplierIds.some(i=>!ids.includes(i));}))throw Error("SHORTLIST_NATIVE_ELIGIBILITY_CHANGED");
  for(const x of p.suppliers){
   if(await outreachPlanningAllowed(tx,org,enquiry,"RFQ_INITIAL",x.supplierEmail)!==s.grant||x.lines.some(l=>!s.lines.find(y=>y.lineId===l.enquiryItemId)?.options.some(c=>c.supplierId===x.supplierId&&c.address===x.supplierEmail)))throw Error("SHORTLIST_RECIPIENT_CHANGED");
  }

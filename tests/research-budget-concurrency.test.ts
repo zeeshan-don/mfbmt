@@ -1,8 +1,8 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { rawDb } from "../src/lib/db-base";
 import {
-  reserveResearchOperation,
+  ensureDiscoveryMeteringRun, reserveResearchOperation,
   settleResearchReservation,
 } from "../src/lib/sourcing/research/costs";
 
@@ -60,6 +60,27 @@ afterAll(async () => {
 });
 
 describe("research provider budget reservations", () => {
+  it("tracks priced native MFBMT discovery despite numerical limits, not separate research, unattached runs or unpriced calls", async () => {
+    const organizationId="org_mfbmt";
+    vi.stubEnv("ARGUS_MFBMT_UNCAPPED_ORGANIZATION_ID",organizationId);vi.stubEnv("ARGUS_RESPONSES_OUTREACH_GRANT",undefined);vi.stubEnv("ARGUS_CONTROLLED_MAIL_ROUTE",undefined);
+    try {
+      const deep=await makeRun(organizationId,"native-only"),meter=await ensureDiscoveryMeteringRun(organizationId,deep.enquiryId!);
+      await rawDb.researchBudgetPolicy.create({data:{organizationId,perRunAed:1,dailyAed:1,monthlyAed:1,unpricedRequestCeiling:0}});
+      await rawDb.providerRateCard.create({data:{organizationId,provider:"fixture-price",service:"SEARCH",model:"*",billingUnit:"REQUEST",unitPrice:15,currency:"AED",effectiveAt:new Date(Date.now()-60000),sourceNote:"Scoped test rate"}});
+      const reserve=(runId:string,operationKey:string,provider="fixture-price")=>reserveResearchOperation({context:{runId,operationKey,service:"SEARCH"},provider,components:[{billingUnit:"REQUEST",units:1}]});
+      expect((await reserve(meter,"no-case")).allowed).toBe(false);
+      await rawDb.appSetting.create({data:{organizationId,key:"procurement.case.v2:"+deep.enquiryId,value:"{}"}});
+      expect((await reserve(deep.id,"separate-research")).allowed).toBe(false);
+      expect((await reserve(meter,"unknown","fixture-no-rate")).allowed).toBe(false);
+      const priced=await reserve(meter,"metered-once");expect(priced).toMatchObject({allowed:true,monetaryCovered:true,reservedCostAed:15});
+      if(!priced.allowed)throw Error("Expected priced reservation");
+      expect(await reserve(meter,"metered-once")).toMatchObject({allowed:true,reservationId:priced.reservationId,reservedCostAed:15});
+      await settleResearchReservation({reservationId:priced.reservationId,responseReceived:true,actualComponents:[{billingUnit:"REQUEST",units:1}]});
+      expect(await reserve(meter,"metered-once")).toMatchObject({allowed:true,replayed:true,reservedCostAed:0});
+      const settled=await rawDb.researchCostReservation.findUniqueOrThrow({where:{id:priced.reservationId}});expect(Number(settled.actualCostAed)).toBe(15);
+      expect(await rawDb.researchCostReservation.count({where:{runId:meter}})).toBe(1);
+    } finally {vi.unstubAllEnvs();}
+  });
   it("allows only one of two simultaneous workers to reserve the same organization daily balance", async () => {
     const organizationId = await makeOrganization("daily-race");
     await rawDb.researchBudgetPolicy.create({

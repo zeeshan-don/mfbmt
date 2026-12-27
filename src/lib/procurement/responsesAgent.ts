@@ -19,6 +19,7 @@ import {scopeRetainedCustomerEmail,type StoredHtmlReplyScope} from "../email/inb
 import {verifyNativeBodySchedule} from "../intake/bodyScheduleProof";
 import type {ExtractedTable} from "../intake/documents-core";
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
+import {mfbmtTrackOnly,nativeBudgetAllows} from "./nativeSpend";
 import {aiBudgetStatus} from "../limits";
 import {enqueueJob} from "../workflow/jobs";
 import {prepareStockQuotation,bindStockDraft} from "./stockDraftEvidence";
@@ -171,7 +172,7 @@ export async function runResponsesExtraction(j:Job,step?:CaseStep):Promise<{ok:t
  }
  let history:Record<string,unknown>[]=[{role:"user",content:"Read the current authorized procurement request, save each actual product row with its source line and original literals, and check inventory for the returned IDs using the tools offered. Use batches of at most 20. Inspect pendingSourceLines and uncheckedLineIds after every step or restart; they are candidates, not commercial facts. Only report what was actually recorded. For unknown stock, only do authorized, preliminary workspace or public catalogue research; ask about an unstated unit rather than assuming one; never turn an unknown amount into a shortage. For positive shortages, research available suppliers, rank the eligible results, and queue a nonbinding request only through the pinned plan tool. Never propose an order yourself. Any earlier receipts are local facts, not authority to send or approve. Prior source read: "+String(ready.read)}];
  for(let turn=0;turn<maxTurns;turn++){
-  const budget=await aiBudgetStatus().catch(()=>null);if(!budget?.allowed)throw new CasePreflightHold("CASE_BUDGET_WAIT");
+  const budget=await aiBudgetStatus().catch(()=>null);if(!nativeBudgetAllows(budget,await mfbmtTrackOnly(db,org)))throw new CasePreflightHold("CASE_BUDGET_WAIT");
   const pre=await permitted(async tx=>{
    const src=await source(tx,org,j),s=await loadState(tx,j);
    if(!s||src.version!==s.sourceVersion||!src.data)return {code:"SOURCE_NO_LONGER_AUTHORIZED",n:0};

@@ -9,6 +9,7 @@ import {db} from "../db";
 import {requireTenantId} from "../tenant";
 import {parseJson} from "../json";
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
+import {mfbmtTrackOnly,nativeBudgetAllows} from "./nativeSpend";
 import {aiBudgetStatus} from "../limits";
 import {getRate} from "../costing/fx";
 import {env} from "../env";
@@ -155,7 +156,8 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    const m=await pinned(tx,claim),v=await current(tx,m);
    if(!v||v.fp!==m.eventFingerprint)return "CASE_AUTHORITY_CHANGED";
    const hosted=await hostedSearchCaseSpend(tx,tenant,sc.enquiry);
-   if(!hosted||m.calls+hosted.calls>=v.p.maxCalls||m.charge+hosted.usd+estimated>v.p.maxUsd)return "CASE_BUDGET_WAIT";
+   const trackOnly=await mfbmtTrackOnly(tx,tenant);
+   if(!hosted||m.calls+hosted.calls>=v.p.maxCalls||(!trackOnly&&m.charge+hosted.usd+estimated>v.p.maxUsd))return "CASE_BUDGET_WAIT";
    if(v.paused){
     if(cfg.purpose==="case_planner"){
      if(tools.some(t=>typeof t.name!=="string"||t.name!=="wait_for_case_event"&&(!t.name.startsWith("request_")||!pausedIntakeActions.has(t.name.slice(8)))))return false;
@@ -173,7 +175,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
     if(typeof raw!=="string")continue;const evidence=parseJson<{code?:string;sourceId:string;sourceVersion:string;attachmentId:string;sha256:string}>(raw,{} as never);if(evidence.code==="ORIGINAL_RASTER_EVIDENCE"||evidence.code==="ORIGINAL_CELL_EVIDENCE")proofs.push(evidence);}
    if(proofs.length){const src=await caseRequestSource(tx,tenant,j);if(!src.data||proofs.length>24)return false;for(const e of proofs){const a=src.data.attachments.find(a=>a.id===e.attachmentId&&a.sha256===e.sha256);if(!a||src.data.sourceId!==e.sourceId||src.version!==e.sourceVersion||(await authorizeCaseOriginalSelection(tenant,sc.enquiry,src.data,a,tx))?.mode!=="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA")return false;}}
    const budget=await aiBudgetStatus(),rate=(await getRate("USD","AED").catch(()=>null))?.rate??env.FIXED_USD_AED;
-   if(!budget.allowed||budget.spentAed===null||!Number.isFinite(rate)||rate<=0||budget.spentAed+estimated*rate>budget.budgetAed)return "CASE_BUDGET_WAIT";
+   if(!nativeBudgetAllows(budget,trackOnly)||budget.spentAed===null||!Number.isFinite(rate)||rate<=0||(!trackOnly&&budget.spentAed+estimated*rate>budget.budgetAed))return "CASE_BUDGET_WAIT";
    chargeId=randomUUID();reserveUsd=estimated;
    await tx.aiUsage.create({data:{id:chargeId,organizationId:tenant,enquiryId:sc.enquiry,jobType:"procurement.case."+cfg.purpose,model:cfg.model,provider:"openai",estimatedCostUsd:estimated,success:false,error:"CASE_RESERVED_UNRECONCILED",traceId:claim}});
    if(!m.pending)throw Error("CASE_NO_PENDING_INTENT");m.pending.stage="MODEL_PENDING";m.calls++;m.charge+=estimated;await write(tx,tenant,key,m);await audit(tx,"MODEL_INTENT",{claim,model:cfg.model,turn:m.calls,maxUsd:estimated});return true;

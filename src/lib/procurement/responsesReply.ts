@@ -16,6 +16,7 @@ import {enqueueJob} from "../workflow/jobs";
 import {draftPartnerQuote,partnerQuoteBlock} from "./partnerQuote";
 import {ordinaryCaseSupplierContact,verifiedPartnerOffer} from "./signedOfferAuthority";
 import {splitFirmEnvelope,ordinarySellerQuote,type OrdinaryQuoteClaim} from "./firmEvidenceWire";
+import {mfbmtTrackOnly,nativeBudgetAllows} from "./nativeSpend";
 import {aiBudgetStatus} from "../limits";
 import {verifiedOfferDocument,isCover,type DocumentRef,type VerifiedOfferDocument} from "./responsesOfferDocument";
 import {computeAllocationCandidate,readNativeIndependentComparisons} from "../unattended/allocation";
@@ -206,7 +207,7 @@ export async function runResponsesReply(j:Job,step?:CaseStep){
   if(pre==="CORRECTION_UNCERTAIN")return interruptedCorrection();
   if(pre==="SCOPE"){const message="Supplier reply, source version or permission is no longer current; no further model request.";return {ok:false,message,failure:{kind:"POLICY_BLOCKED" as const,retry:false,message}}}
   if(pre!=="READY")return {ok:pre==="RECORDED",message:"Supplier reply checkpoint: "+pre};
-  if(!(await aiBudgetStatus()).allowed)return {ok:false,message:"Supplier interpretation budget unavailable."};
+  if(!nativeBudgetAllows(await aiBudgetStatus(),await mfbmtTrackOnly(db,org)))return {ok:false,message:"Supplier interpretation budget unavailable."};
   if(!document){const scoped=await db.$transaction(tx=>authorized(tx,org,j));if(scoped?.d.doc){document=await verifiedOfferDocument(org,scoped.d.replyId,scoped.d.doc,scoped.lines);if(!document)return {ok:false,message:"Stored supplier document could not be verified; no terms inferred."};}}
   let resumedData:unknown,claim:ReplyFence|undefined;
   const offeredWrite=(seen||!!restoreRead)&&!returningSaved;

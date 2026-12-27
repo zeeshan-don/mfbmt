@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { env } from "../../env";
+import { mfbmtTrackOnly } from "../../procurement/nativeSpend";
 import { rawDb } from "../../db-base";
 import { parseJson, stringifyJson } from "../../json";
 
@@ -337,7 +338,7 @@ export async function reserveResearchOperation(input: {
         organizationId: true,
         status: true,
         enquiryId: true,
-        budgetAed: true,
+        budgetAed: true, mode: true,
         reservedAt: true,
         policySnapshotJson: true,
       },
@@ -413,6 +414,8 @@ export async function reserveResearchOperation(input: {
     });
     const { daily, monthly } = starts(now);
     if (priced.covered) {
+      // Only the opted-in MFBMT native discovery meter is track-only; a separate research run retains its agreed limits.
+      const trackOnly = run.mode === "DISCOVERY_METER" && !!run.enquiryId && await mfbmtTrackOnly(tx, run.organizationId) && !!await tx.appSetting.findFirst({where:{organizationId:run.organizationId,key:"procurement.case.v2:"+run.enquiryId},select:{key:true}});
       // Aggregate the ledger in PostgreSQL. Each window returns at most two
       // rows even as the organization processes more enquiries.
       function committedByStatus(window: Prisma.ResearchCostReservationWhereInput) {
@@ -432,13 +435,13 @@ export async function reserveResearchOperation(input: {
       const dailyLimit = policy.dailyAed;
       const monthlyLimit = policy.monthlyAed;
       const amount = priced.knownEstimateAed;
-      if (committedCost(runSpent) + amount > perRunLimit) {
+      if (!trackOnly && committedCost(runSpent) + amount > perRunLimit) {
         return { allowed: false as const, reason: "Per-run research monetary limit reached before this provider call.", budgetKind: "PER_RUN" as const };
       }
-      if (committedCost(dailySpent) + amount > dailyLimit) {
+      if (!trackOnly && committedCost(dailySpent) + amount > dailyLimit) {
         return { allowed: false as const, reason: "Organization daily research monetary limit reached before this provider call.", budgetKind: "DAILY" as const };
       }
-      if (committedCost(monthlySpent) + amount > monthlyLimit) {
+      if (!trackOnly && committedCost(monthlySpent) + amount > monthlyLimit) {
         return { allowed: false as const, reason: "Organization monthly research monetary limit reached before this provider call.", budgetKind: "MONTHLY" as const };
       }
     } else {

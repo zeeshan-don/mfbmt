@@ -9,6 +9,7 @@ import {parseJson} from "../json";
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
 import {enqueueJob} from "../workflow/jobs";
 import {parseInboundBody} from "../email/inboundBody";
+import {mfbmtTrackOnly,nativeBudgetAllows} from "./nativeSpend";
 import {aiBudgetStatus} from "../limits";
 import {responsesTurn,AgentWireError} from "./responsesWire";
 import {exactConfirmationSourceRows} from "../orders/customerOrderConfirmationSource";
@@ -137,7 +138,7 @@ export async function runResponsesBuyer(j:Job,step?:CaseStep){
   if(pre.phase==="ACCEPTED"&&!readBefore&&!restored){restored=true;history=[{role:"user",content:"Resume the verified current buyer acceptance. Current review ID: "+pre.review}];}
   if(pre.counter){const t=pre.counter;history=[{role:"user",content:"Acknowledge this recorded counteroffer outcome. No actions are available."},{type:"function_call",id:t.id,call_id:t.call,name:"prepare_counteroffer_revision",arguments:t.args},{type:"function_call_output",call_id:t.call,output:JSON.stringify({ok:true,code:t.code,recordIds:pre.ids})}];}
   if(pre.terminal){const t=pre.terminal;history=[{role:"user",content:"Acknowledge the stored approved-draft preparation result. No actions are available."},{type:"function_call",id:t.id,call_id:t.call,name:"prepare_purchase_approval",arguments:JSON.stringify({reviewId:t.review})},{type:"function_call_output",call_id:t.call,output:JSON.stringify({ok:true,code:"ACCEPTED_ORDER_AND_PURCHASE_APPROVALS_PREPARED",recordIds:pre.ids})}];}
-  if(!(await aiBudgetStatus()).allowed)return {ok:false,message:"Buyer interpretation budget unavailable."};
+  if(!nativeBudgetAllows(await aiBudgetStatus(),await mfbmtTrackOnly(db,org)))return {ok:false,message:"Buyer interpretation budget unavailable."};
   let turnOut:Awaited<ReturnType<typeof responsesTurn>>;try{turnOut=await nativeTurn(step,responsesTurn,wire,history,pre.terminal||pre.counter?[]:[read,...(readBefore&&pre.phase==="NEW"?[save,counter,explicit]:[]),...(pre.phase==="ACCEPTED"?[prepare]:[])])}catch(e){return {ok:false,message:"Buyer interpretation provider unavailable.",failure:{kind:"TEMPORARY" as const,retry:e instanceof AgentWireError&&e.retryable,message:"Buyer provider unavailable before the next business effect."}};}
   if(pre.counter){if(turnOut.issue||turnOut.calls.length)return {ok:false,message:"Counteroffer disposition recorded; acknowledgement incomplete."};const ack=await leased(async(tx,s,state)=>{if(state.phase!=="COUNTER"||state.counter?.call!==pre.counter!.call)return false;delete state.counter;return true;});return {ok:!!ack,message:ack?"Buyer counteroffer recorded. No purchase was authorized.":"Counteroffer acknowledgement could not be recorded."};}
   if(pre.terminal){if(turnOut.issue||turnOut.calls.length)return {ok:false,message:"Drafts exist; final acknowledgement is incomplete."};
