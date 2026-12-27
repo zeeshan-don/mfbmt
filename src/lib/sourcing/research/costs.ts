@@ -1,6 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { env } from "../../env";
-import { mfbmtTrackOnly } from "../../procurement/nativeSpend";
+import { mfbmtTrackOnly, nativeSpendTrackOnly } from "../../procurement/nativeSpend";
 import { rawDb } from "../../db-base";
 import { parseJson, stringifyJson } from "../../json";
 
@@ -415,7 +415,8 @@ export async function reserveResearchOperation(input: {
     const { daily, monthly } = starts(now);
     if (priced.covered) {
       // Only the opted-in MFBMT native discovery meter is track-only; a separate research run retains its agreed limits.
-      const trackOnly = run.mode === "DISCOVERY_METER" && !!run.enquiryId && await mfbmtTrackOnly(tx, run.organizationId) && !!await tx.appSetting.findFirst({where:{organizationId:run.organizationId,key:"procurement.case.v2:"+run.enquiryId},select:{key:true}});
+      const nativeDiscovery = run.mode === "DISCOVERY_METER" && !!run.enquiryId && !!await tx.appSetting.findFirst({where:{organizationId:run.organizationId,key:"procurement.case.v2:"+run.enquiryId},select:{key:true}});
+      const trackOnly = nativeDiscovery && (nativeSpendTrackOnly(run.organizationId)||await mfbmtTrackOnly(tx, run.organizationId));
       // Aggregate the ledger in PostgreSQL. Each window returns at most two
       // rows even as the organization processes more enquiries.
       function committedByStatus(window: Prisma.ResearchCostReservationWhereInput) {

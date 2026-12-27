@@ -6,6 +6,7 @@ import { notifyOwner } from "./audit";
 import { sendEmail } from "./email/send";
 import { JOB_TYPES } from "./constants";
 import { aiBudgetStatus, enquiryAllowanceStatus } from "./limits";
+import { nativeSpendTrackOnly,mfbmtTrackOnly } from "./procurement/nativeSpend";
 import { env } from "./env";
 
 /**
@@ -167,15 +168,17 @@ export async function runOpsCheck(): Promise<{ alerted: string[] }> {
   }
 
   const [allowance, budget] = await Promise.all([enquiryAllowanceStatus(), aiBudgetStatus()]);
-  const warningKey = `${allowance.warning}:${budget.warning}:${budget.reason ?? "none"}`;
+  const org=getTenantId(),nativeMeteredOnly=!!org&&(nativeSpendTrackOnly(org)||await mfbmtTrackOnly(db,org));
+  const budgetWarning=nativeMeteredOnly&&budget.reason==="AT_LIMIT"?"NONE":budget.warning;
+  const warningKey = `${allowance.warning}:${budgetWarning}:${budgetWarning==="NONE"?"none":budget.reason ?? "none"}`;
   const lastLimitWarning = await getSettingJson<string>(LIMIT_WARNING_KEY, "");
-  if ((allowance.warning !== "NONE" || budget.warning !== "NONE") && lastLimitWarning !== warningKey) {
+  if ((allowance.warning !== "NONE" || budgetWarning !== "NONE") && lastLimitWarning !== warningKey) {
     await alertOwner({
       type: "OPS_LIMIT_WARNING",
-      title: budget.spentAed == null ? "AI spend cannot be verified" : allowance.warning === "100" || budget.warning === "100" ? "You have reached a monthly usage limit" : "A monthly usage limit is at 80%",
+      title: budget.spentAed == null ? "AI spend cannot be verified" : allowance.warning === "100" || budgetWarning === "100" ? "You have reached a monthly usage limit" : "A monthly usage limit is at 80%",
       body: [
         `Enquiries used: ${allowance.used} of ${allowance.allowance}.`,
-        `AI budget used: ${budget.spentAed == null ? "not available" : `${budget.spentAed.toFixed(2)} of ${budget.budgetAed} AED`}.`,
+        nativeMeteredOnly?`Recorded AI spend: ${budget.spentAed == null ? "not available" : budget.spentAed.toFixed(2)+" AED"}. Monthly amount does not pause native procurement.`:`AI budget used: ${budget.spentAed == null ? "not available" : `${budget.spentAed.toFixed(2)} of ${budget.budgetAed} AED`}.`,
         "You can raise limits in Settings → Cost and volume. Sourcing and AI keep working safely; no work is lost.",
       ].join("\n"),
       link: "/usage",

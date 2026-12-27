@@ -1,3 +1,4 @@
+import {nativeSpendTrackOnly} from "./nativeSpend";
 import "server-only";
 import {createHash} from "node:crypto";
 import type {Prisma} from "@prisma/client";
@@ -54,10 +55,10 @@ async function candidate(tx:ReadingClient,actor:Actor):Promise<Candidate|null>{
  if(!owner||workspace?.status!=="ACTIVE"||policy?.commercialWorkflow&&policy.commercialWorkflow!=="OWNER_APPROVAL")return null;
  const oldLimits=object(limits?.value??null);
  if(limits&&!oldLimits)return null; // corrupt configuration is no authority
- const selectedBudget=oldLimits?.monthlyAiBudgetAed;
- if(selectedBudget!==undefined&&(typeof selectedBudget!=="number"||!Number.isFinite(selectedBudget)||selectedBudget<=0))return null;
+ const selectedBudget=oldLimits?.monthlyAiBudgetAed,monthlyTrackOnly=nativeSpendTrackOnly(org);
+ if(selectedBudget!==undefined&&(typeof selectedBudget!=="number"||!Number.isFinite(selectedBudget)||selectedBudget<0||(!monthlyTrackOnly&&selectedBudget===0)))return null;
  const monthlyAed=Math.min(100_000,Math.max(0,Math.round(Number(selectedBudget??(workspace.procurementProfile==="INDUSTRIAL"?1500:500)))));
- if(monthlyAed<=0)return null;
+ if(monthlyAed<=0&&!monthlyTrackOnly)return null;
  const scoped=await Promise.all(mailboxes.filter(m=>["GMAIL","MICROSOFT365"].includes(m.provider)).map(async m=>{
   const verified=await readMailboxSetupState(m),config=await getMailboxConfig(m);
   return {role:m.role,id:m.id,provider:m.provider,address:verified.address,connected:verified.connected,sending:verified.sendingEnabled,identity:m.provider==="GMAIL"?text(config.googleSubject):text(config.graphUserId),tenant:m.provider==="MICROSOFT365"?text(config.tenantId):""};
@@ -77,7 +78,7 @@ async function candidate(tx:ReadingClient,actor:Actor):Promise<Candidate|null>{
   }
  }
  const allowResearch=oldLimits?.webSearchEnabled!==false; // existing research setting; displayed in consent
- const proposed=deriveIntakePolicy({sales:sales?.address??null,procurement:procurement?.address??null,whatsapp,caseCalls:Number(process.env.ARGUS_RESPONSES_MAX_CALLS??24),monthlyAed,research:allowResearch,outreach:!!procurement?.sending&&policy?.outreachEnabled===true});
+ const proposed=deriveIntakePolicy({sales:sales?.address??null,procurement:procurement?.address??null,whatsapp,caseCalls:Number(process.env.ARGUS_RESPONSES_MAX_CALLS??24),monthlyAed,monthlyTrackOnly,research:allowResearch,outreach:!!procurement?.sending&&policy?.outreachEnabled===true});
  if(!proposed)return null;
  const previous=object(old?.value??null),updated=previous?upgradedIntakePolicy(previous,proposed):null;
  // If a prior consent record exists but its policy was removed, deletion is revocation.

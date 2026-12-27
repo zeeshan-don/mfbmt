@@ -9,7 +9,7 @@ import { caseTriageKey, readCaseTriage } from "./caseTriage";
 import { caseOriginalGrantKey, inspectCaseOriginal } from "./caseOriginalEvidence";
 import { approvedOfficeDemand } from "./responsesDemandOffice";
 import { hash, pausedSalesScope, type Memory } from "./caseActions";
-import {mfbmtTrackOnly} from "./nativeSpend";
+import {mfbmtTrackOnly,nativeSpendTrackOnly} from "./nativeSpend";
 import { nativeIntakeEnabled } from "./defaultIntakePolicy";
 
 type Tx=Prisma.TransactionClient;
@@ -50,7 +50,7 @@ async function snapshot(tx:Tx,org:string,enquiryId:string){
  if(used)return fail("ALREADY_USED");
  if(!e?.publicRef.startsWith("CASE-")||e.channel!=="EMAIL"||e.archivedAt||e.isDemo||!["UNCLEAR","RFQ"].includes(e.classification)||!["NEW","NEEDS_REVIEW","EXTRACTING"].includes(e.status)||!own||!run||!triage||!policy||sourcing?.commercialWorkflow!=="OWNER_APPROVAL")return fail("NOT_NATIVE_UNREAD_CASE");
  if(!m||!s||s.sourceVersion!==m.version||!sha(m.version)||!Number.isSafeInteger(m.revision)||m.revision<0||!Number.isSafeInteger(m.calls)||m.calls<0||!Number.isFinite(m.charge)||m.charge<0||m.claim||m.pending||m.restore||m.held||m.eventFingerprint||m.modelRateLimit?.jobId||m.modelRateLimit?.exhausted||!Array.isArray(m.history)||!['SAFETY_REVIEW_REQUIRED','ADDITIONAL_EVIDENCE_REQUIRED'].includes(m.last))return fail("UNCERTAIN_OR_ACTIVE_CASE");
- if(spec?.enabled!==true||spec.governor!==true||!Number.isInteger(spec.maxCalls)||spec.maxCalls!<=m.calls||spec.maxCalls!>96||!Number.isFinite(spec.maxUsd)||spec.maxUsd!<=0||(spec.maxUsd!<=m.charge&&!await mfbmtTrackOnly(tx,org))||spec.maxUsd!>1000)return fail("EXISTING_BUDGET_OR_POLICY_REQUIRED");
+ if(spec?.enabled!==true||spec.governor!==true||!Number.isInteger(spec.maxCalls)||spec.maxCalls!<=m.calls||spec.maxCalls!>96||!Number.isFinite(spec.maxUsd)||spec.maxUsd!<=0||(spec.maxUsd!<=m.charge&&!nativeSpendTrackOnly(org)&&!await mfbmtTrackOnly(tx,org))||spec.maxUsd!>1000)return fail("EXISTING_BUDGET_OR_POLICY_REQUIRED");
  const maxNative=process.env.ARGUS_RESPONSES_MAX_CALLS,cap=maxNative&&/^\d+$/.test(maxNative)?Math.max(1,Math.min(96,Number(maxNative))):24;
  if(s.calls>=cap||s.phase!=="READING"||s.read!==true||s.demand||s.stock||s.probe||s.probeRounds||s.researched||s.ranked||s.rfq||s.rfqReceipt||s.pricedStock||s.pendingStockDraft||s.boundStockDraft||s.nextAt||Object.keys(s.boundMedia??{}).length||s.remainingInputs||s.uncheckedRows||s.unknownStockCount)return fail("EXISTING_MACHINE_PROGRESS");
  const j={enquiryId,jobId:"",workerId:"",attempt:0},sourceId=parseJson<{sourceId?:string}>(triage.value,{}).sourceId;

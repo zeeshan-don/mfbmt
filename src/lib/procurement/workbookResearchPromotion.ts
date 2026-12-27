@@ -12,7 +12,7 @@ import {procurementRequestSourceVersion} from "./requestSourceVersion";
 import {RETIRED_PROCUREMENT_REASON} from "./retiredWorkflow";
 import {readVerifiedWorkbookResearchConsent} from "./existingTenantIntakePolicy";
 import {enqueueJob} from "../workflow/jobs";
-import {mfbmtTrackOnly,nativeBudgetAllows} from "./nativeSpend";
+import {mfbmtTrackOnly,nativeSpendTrackOnly,nativeBudgetAllows} from "./nativeSpend";
 import {aiBudgetStatus} from "../limits";
 import {nativeModelPreflight} from "./modelReadiness";
 import {inertHistoricalAllocation} from "./inertHistoricalAllocation";
@@ -87,7 +87,7 @@ async function preview(tx:Tx,org:string,id:string,actorId:string){
  if(!job||v.resumeAt<job.updatedAt||m.last!=="INTAKE_READ_ONLY_COMPLETE"||m.lastWake!==job.id||m.held||m.claim||m.pending||m.restore||s.sourceVersion!==v.frozen.sourceVersion||!s.read||!s.demand||s.stock||s.remainingInputs!==0||s.uncheckedRows!==v.rows.length||s.boundMedia?.[v.frozen.attachmentId]!==v.frozen.originalSha||v.rows.some(r=>r.inventoryCheckedAt||r.matchedStockJson||r.quantityFromStock!==0||r.quantityToSource!==0||r.inventoryStatus!=="UNCHECKED"||r.matchedProductId||r.stockMatchStatus||r.stockIsStale)||!m.history?.some(h=>h.event===v.frozen.sourceId&&h.version===v.frozen.sourceVersion&&h.ok&&h.action==="inspect_original_attachment"&&h.code==="ORIGINAL_CELL_EVIDENCE")||!v.frozen.rowIds.every(id=>m.history?.some(h=>h.event===v.frozen.sourceId&&h.version===v.frozen.sourceVersion&&h.ok&&h.action==="save_extracted_demand"&&h.code==="DEMAND_ROWS_STORED"&&h.refs.includes(id))))return null;
  if(await tx.backgroundJob.count({where:{organizationId:org,status:{notIn:["COMPLETED","FAILED","CANCELLED"]},NOT:{status:"PARKED",type:{in:["EXTRACT_ENQUIRY","REPROCESS_DOCUMENTS","CHECK_INVENTORY","CHECK_INVENTORY_BATCH"]},attempts:1,progress:RETIRED_PROCUREMENT_REASON,lockedBy:null,leaseExpiresAt:null,lastError:null},OR:[{payloadJson:{contains:id}},{payloadJson:{contains:v.frozen.sourceId}}]}}))return null;
  const inventory=await tx.inventoryStock.findMany({where:{organizationId:org,source:{not:"DEMO"}},select:{id:true,productId:true,locationId:true,quantityOnHand:true,quantityReserved:true,lastUpdatedAt:true},orderBy:{id:"asc"},take:10001});if(inventory.length>10000)return null;
- const budget=await aiBudgetStatus();if(!nativeBudgetAllows(budget,await mfbmtTrackOnly(tx,org))||nativeModelPreflight("planner").length||nativeModelPreflight("governor").length)return null;
+ const budget=await aiBudgetStatus();if(!nativeBudgetAllows(budget,nativeSpendTrackOnly(org)||await mfbmtTrackOnly(tx,org))||nativeModelPreflight("planner").length||nativeModelPreflight("governor").length)return null;
  return {v,digest:hash([v.frozen,memory!.value,machine!.value,job.id,currentStock(v.rows),inventory])};
 }
 export async function previewWorkbookResearchPromotion(id:string){return db.$transaction(async tx=>{const a=await owner(tx);if(!a)return {status:"DENIED" as const};const exists=await key(tx,a.organizationId,workbookResearchPromotionKey(id));if(exists)return {status:"ALREADY_PROMOTED" as const};const p=await preview(tx,a.organizationId,id,a.id);return p?{status:"READY" as const,reviewedDigest:p.digest,rowCount:p.v.rows.length}:{status:"BLOCKED" as const};},{timeout:45000});}

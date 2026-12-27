@@ -7,7 +7,7 @@ import {z} from "zod";
 import {db} from "../db";
 import {parseJson} from "../json";
 import {requireTenantId} from "../tenant";
-import {mfbmtTrackOnly,nativeBudgetAllows} from "./nativeSpend";
+import {mfbmtTrackOnly,nativeSpendTrackOnly,nativeBudgetAllows} from "./nativeSpend";
 import {aiBudgetStatus,getOrgLimits,monthBounds} from "../limits";
 import {getRate} from "../costing/fx";
 import {env} from "../env";
@@ -45,7 +45,7 @@ export async function canRetrySettledEmptyPublicResearch(tx:Prisma.TransactionCl
  const scope=selection(org,enquiry,src,rows);if(!scope||scope.terms.length>4)return false;
  const receipt=await tx.appSetting.findFirst({where:{organizationId:org,key:scope.key}});
  if(!receipt||!await settledEmptyProof(tx,org,enquiry,src,parseJson<SearchReceipt>(receipt.value,{}),scope))return false;
- const trackOnly=await mfbmtTrackOnly(tx,org);
+ const trackOnly=nativeSpendTrackOnly(org)||await mfbmtTrackOnly(tx,org);
  const spent=await hostedSearchCaseSpend(tx,org,enquiry),reserve=unit+(cfg.inputRate*16000+cfg.outputRate*256)/1e6;
  if(!spent||spent.calls>=max||cap?.enabled!==true||typeof cap.maxUsd!=="number"||!Number.isFinite(cap.maxUsd)||cap.maxUsd<=0||!Number.isSafeInteger(cap.maxCalls)||!Number.isSafeInteger(m.calls)||typeof m.charge!=="number"||!Number.isFinite(m.charge)||m.charge<0||m.calls!+spent.calls>=cap.maxCalls!||(!trackOnly&&m.charge+spent.usd+reserve>cap.maxUsd))return false;
  const limits=await getOrgLimits();if(!limits.webSearchEnabled||(!trackOnly&&limits.monthlyAiBudgetAed<=0))return false;
@@ -97,7 +97,7 @@ export async function researchPublicLeads(org:string,j:Job,src:Source,raw:unknow
   const strategy=alternate?"distribution":cached.strategy??"catalogue";
   if(strategy!=="catalogue"&&strategy!=="distribution")return {code:"PUBLIC_RESEARCH_PREVIOUS_ATTEMPT_HELD"};
   const jobs=await tx.aiUsage.count({where:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.web.responses"}});if(jobs>=max)return {code:"PUBLIC_SEARCH_LIMIT"};
-  const trackOnly=await mfbmtTrackOnly(tx,org),budget=await aiBudgetStatus(limits);const reserve=unit+(cfg.inputRate*16000+cfg.outputRate*256)/1e6;
+  const trackOnly=nativeSpendTrackOnly(org)||await mfbmtTrackOnly(tx,org),budget=await aiBudgetStatus(limits);const reserve=unit+(cfg.inputRate*16000+cfg.outputRate*256)/1e6;
   if(!nativeBudgetAllows(budget,trackOnly)||budget.spentAed==null||(!trackOnly&&budget.spentAed+reserve*fx>budget.budgetAed))return {code:"PUBLIC_SEARCH_BUDGET_HELD"};
   const spent=await hostedSearchCaseSpend(tx,org,j.enquiryId),cap=p.agentFirst;
   if(!spent||cap?.enabled!==true||typeof cap.maxUsd!=="number"||!Number.isFinite(cap.maxUsd)||cap.maxUsd<=0||!Number.isSafeInteger(cap.maxCalls)||!Number.isSafeInteger(m.calls)||typeof m.charge!=="number"||!Number.isFinite(m.charge)||m.charge<0||m.calls!+spent.calls>=cap.maxCalls!||(!trackOnly&&m.charge+spent.usd+reserve>cap.maxUsd))return {code:"PUBLIC_CASE_BUDGET_HELD"};

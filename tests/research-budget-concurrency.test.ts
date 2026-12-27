@@ -81,6 +81,23 @@ describe("research provider budget reservations", () => {
       expect(await rawDb.researchCostReservation.count({where:{runId:meter}})).toBe(1);
     } finally {vi.unstubAllEnvs();}
   });
+  it("tracks ordinary native discovery across monetary caps without changing separate research",async()=>{
+    const organizationId=await makeOrganization("monthly-reporting");
+    vi.stubEnv("ARGUS_NATIVE_SPEND_TRACK_ONLY","1");vi.stubEnv("ARGUS_RESPONSES_OUTREACH_GRANT",undefined);vi.stubEnv("ARGUS_CONTROLLED_MAIL_ROUTE",undefined);vi.stubEnv("ARGUS_NATIVE_CAP_ORGANIZATION_IDS","org_ogs");
+    try{
+      const deep=await makeRun(organizationId,"ordinary-native"),meter=await ensureDiscoveryMeteringRun(organizationId,deep.enquiryId!);
+      await rawDb.researchBudgetPolicy.create({data:{organizationId,perRunAed:25,dailyAed:30,monthlyAed:1,unpricedRequestCeiling:0}});
+      await rawDb.providerRateCard.create({data:{organizationId,provider:"fixture-price",service:"SEARCH",model:"*",billingUnit:"REQUEST",unitPrice:15,currency:"AED",effectiveAt:new Date(Date.now()-60000),sourceNote:"Scoped test rate"}});
+      const reserve=(runId:string,operationKey:string)=>reserveResearchOperation({context:{runId,operationKey,service:"SEARCH"},provider:"fixture-price",components:[{billingUnit:"REQUEST",units:1}]});
+      expect((await reserve(deep.id,"separate")).allowed).toBe(false);
+      expect(await reserve(meter,"unbound")).toMatchObject({allowed:false,budgetKind:"MONTHLY"});
+      await rawDb.appSetting.create({data:{organizationId,key:"procurement.case.v2:"+deep.enquiryId,value:"{}"}});
+      expect(await reserve(meter,"bound")).toMatchObject({allowed:true,monetaryCovered:true,reservedCostAed:15});
+      expect(await reserve(meter,"over-run")).toMatchObject({allowed:true,monetaryCovered:true,reservedCostAed:15});
+      expect(await reserve(meter,"over-day")).toMatchObject({allowed:true,monetaryCovered:true,reservedCostAed:15});
+      expect(await reserve(deep.id,"separate-still-capped")).toMatchObject({allowed:false,budgetKind:"DAILY"});
+    }finally{vi.unstubAllEnvs()}
+  });
   it("allows only one of two simultaneous workers to reserve the same organization daily balance", async () => {
     const organizationId = await makeOrganization("daily-race");
     await rawDb.researchBudgetPolicy.create({

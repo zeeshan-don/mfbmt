@@ -6,7 +6,7 @@ export const nativeIntakeEnabled = () => {
 
 type Setup = {
   sales: string | null; procurement: string | null; whatsapp: string | null;
-  caseCalls: number; monthlyAed: number; research: boolean; outreach: boolean;
+  caseCalls: number; monthlyAed: number; monthlyTrackOnly?:boolean; research: boolean; outreach: boolean;
 };
 
 // Called by the authenticated owner setup action, never from sender-provided text.
@@ -16,11 +16,11 @@ export function deriveIntakePolicy(s: Setup) {
   const sales = validMail(s.sales) ? s.sales!.trim().toLowerCase() : null;
   const procurement = validMail(s.procurement) ? s.procurement!.trim().toLowerCase() : null;
   const wa = s.whatsapp && /^\d{5,30}$/.test(s.whatsapp) ? s.whatsapp : null;
-  if ((!sales && !wa) || (sales && procurement === sales) || !Number.isFinite(s.monthlyAed) || s.monthlyAed <= 0) return null;
+  if ((!sales && !wa) || (sales && procurement === sales) || !Number.isFinite(s.monthlyAed) || s.monthlyAed < 0 || (!s.monthlyTrackOnly && s.monthlyAed === 0)) return null;
   const maxCalls = Number.isInteger(s.caseCalls) && s.caseCalls >= 1 && s.caseCalls <= 96 ? s.caseCalls : 24;
   return {
     enabled: true, processor: "OPENAI_RESPONSES", allowFirstContactTriage: true,
-    agentFirst: {enabled: true, governor: true, maxCalls, maxUsd: Math.min(0.75, s.monthlyAed / 4)},
+    agentFirst: {enabled: true, governor: true, maxCalls, maxUsd: s.monthlyTrackOnly?0.75:Math.min(0.75, s.monthlyAed / 4)},
     mailbox: sales ?? undefined, allowSalesText: !!sales, allowSalesDocuments: !!sales, allowSalesImages: !!sales,
     whatsAppNumberId: wa ?? undefined, allowWhatsAppText: !!wa, allowWhatsAppImages: !!wa,
     scopedOriginalsAtIntake: true,

@@ -2,6 +2,8 @@ import { requirePlatformAdmin } from "@/lib/auth";
 import { getMonthlyUsage } from "@/lib/usage";
 import { getOrgLimits, aiBudgetStatus, enquiryAllowanceStatus } from "@/lib/limits";
 import { Badge, Card, CardHeader, PageHeader, Notice } from "@/components/ui";
+import { nativeSpendTrackOnly,mfbmtTrackOnly } from "@/lib/procurement/nativeSpend";
+import { db } from "@/lib/db";
 import { formatMoney } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
@@ -11,7 +13,8 @@ function money(value: number | null, currency = "AED") {
 }
 
 export default async function UsagePage({ searchParams }: { searchParams: Promise<{ month?: string }> }) {
-  await requirePlatformAdmin();
+  const actor=await requirePlatformAdmin();
+  const nativeMeteredOnly=nativeSpendTrackOnly(actor.organizationId)||await mfbmtTrackOnly(db,actor.organizationId);
   const { month } = await searchParams;
   const [usage, limits, budget, allowance] = await Promise.all([
     getMonthlyUsage(month),
@@ -35,7 +38,7 @@ export default async function UsagePage({ searchParams }: { searchParams: Promis
         <a className="h-9 rounded-control border border-line bg-surface px-3 pt-2 text-xs text-ink hover:bg-elevated" href={`/api/usage/export?month=${usage.month}&format=pdf`}>Export PDF</a>
       </form>
 
-      {budget.warning !== "NONE" ? (
+      {budget.warning !== "NONE" && (!nativeMeteredOnly||budget.spentAed==null) ? (
         <Notice tone={budget.warning === "100" ? "danger" : "warn"} title={budget.spentAed == null ? "AI spend could not be verified" : budget.warning === "100" ? "Monthly AI budget reached" : "80% of monthly AI budget used"}>
           {budget.warning === "100"
             ? "Metered AI is paused. The built-in parser remains available."
@@ -116,7 +119,7 @@ export default async function UsagePage({ searchParams }: { searchParams: Promis
         <div className="grid gap-3 px-4 py-4 text-xs text-soft sm:grid-cols-2">
           <p>AI estimates use recorded token counts and configured rates; they are not provider invoices. {usage.aiCostUnvaluedCalls > 0 ? `${usage.aiCostUnvaluedCalls} recorded calls lack an estimate. The known subtotal is USD ${usage.aiCostKnownSubtotalUsd.toFixed(4)}, not the total.` : "All recorded calls have an estimate."}</p>
           <p>FX: {usage.fxRate ? `1 USD = ${usage.fxRate.toFixed(6)} AED, recorded with the rate source.` : "No USD/AED rate is available, so the AED total is marked incomplete."}</p>
-          <p>AI budget: {money(budget.spentAed)} of {money(budget.budgetAed)} used.</p>
+          <p>{nativeMeteredOnly ? <>Native procurement spend: {money(budget.spentAed)} recorded. Monthly amount is not a native procurement cutoff.</> : <>AI budget: {money(budget.spentAed)} of {money(budget.budgetAed)} used.</>}</p>
           <p>Enquiry allowance: {allowance.used} of {allowance.allowance} used. Limits: {limits.maxItemsPerEnquiry} items/enquiry, {limits.maxSearchQueriesPerItem} searches/item, web search {limits.webSearchEnabled ? "on" : "off"}.</p>
         </div>
       </Card>

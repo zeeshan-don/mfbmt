@@ -9,7 +9,7 @@ import {db} from "../db";
 import {requireTenantId} from "../tenant";
 import {parseJson} from "../json";
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
-import {mfbmtTrackOnly,nativeBudgetAllows} from "./nativeSpend";
+import {mfbmtTrackOnly,nativeSpendTrackOnly,nativeBudgetAllows} from "./nativeSpend";
 import {aiBudgetStatus} from "../limits";
 import {getRate} from "../costing/fx";
 import {env} from "../env";
@@ -156,7 +156,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    const m=await pinned(tx,claim),v=await current(tx,m);
    if(!v||v.fp!==m.eventFingerprint)return "CASE_AUTHORITY_CHANGED";
    const hosted=await hostedSearchCaseSpend(tx,tenant,sc.enquiry);
-   const trackOnly=await mfbmtTrackOnly(tx,tenant);
+   const trackOnly=nativeSpendTrackOnly(tenant)||await mfbmtTrackOnly(tx,tenant);
    if(!hosted||m.calls+hosted.calls>=v.p.maxCalls||(!trackOnly&&m.charge+hosted.usd+estimated>v.p.maxUsd))return "CASE_BUDGET_WAIT";
    if(v.paused){
     if(cfg.purpose==="case_planner"){
