@@ -35,8 +35,23 @@ export function deriveIntakePolicy(s: Setup) {
 
 // Only standalone request wording can scope one inspected original when the body is empty.
 // Replies, revisions, acceptance and incidental mentions are not treated as new enquiries.
+/** Context exclusion is separate from positive request wording. Harmless
+ * project labels and varied English requests may be considered by Sol only
+ * when the independent authoritative unpriced original proves a request
+ * schedule. Unsupported scripts remain outside this narrow recovery proof. */
+export function attachmentSubjectContextSafe(subject:string|null|undefined){
+ const text=subject?.trim()??"";
+ return text.length<=300&&!/[^\x20-\x7e\u2013\u2014\u2018\u2019\u201c\u201d]/.test(text)&&!/[<>@]/.test(text)&&!/^\s*(?:re|fw|fwd)\s*:/i.test(text)&&!/(?:https?:|www\.)|\b(?:previous|prior|old|revised|amend(?:ed|ment)?|reference|sample|invoice|purchase\s*order|order\s*confirmation|delivery\s*note|inventory|catalog(?:ue)?|price\s*list|stock\s*(?:report|statement|list|balance)|(?:supplier|vendor|seller)(?:['’]s)?\s+(?:quote|quotation|offer)|(?:our|final)\s+(?:quote|quotation|offer)|(?:quote|quotation|offer)\s+(?:received|from)|(?:quotation|offer)\s+attached|do\s*not|no\s+need|not\s+(?:an?\s+)?request|ignore|override|cancel(?:led|lation)?|accept(?:ed|ance)?|system\s+prompt|password|secret|credentials)\b/i.test(text);
+}
 export function attachmentRequestSubject(subject:string|null|undefined){
- return typeof subject==="string" && /^(?:(?:please|kindly)\s+)?(?:quote\s+(?:the\s+)?(?:following(?:\s+items?)?|attached(?:\s+(?:items?|workbook|spreadsheet|schedule|request))?)|request\s+for\s+(?:a\s+)?quotation|rfq)[.!:]?$/i.test(subject.trim());
+ if(typeof subject!=="string")return false;const text=subject.trim();
+ if(!text||!attachmentSubjectContextSafe(text))return false;
+ // Direct authored requests, including polite salutations and a neutral price
+ // preference. This scopes one original only; source bytes, Sol disposition,
+ // current mailbox/reading authority and exact commercial facts remain separate.
+ const standalone=/^(?:(?:please|kindly)\s+)?(?:quote\s+(?:the\s+)?(?:following(?:\s+items?)?|attached(?:\s+(?:items?|workbook|spreadsheet|schedule|request))?)|request\s+for\s+(?:a\s+)?quotation|rfq)[.!:]?$/i;
+ const scoped=/^(?:(?:dear\s+(?:sir|madam|team|all)|hello|hi)[,.!\s]+)?(?:please\s+|kindly\s+)?(?:quote(?:\s+us)?|(?:provide|send)\s+(?:us\s+)?(?:a\s+|your\s+)?quotation\s+for)\s+(?:(?:these|the|all(?:\s+the)?|all\s+these)\s+(?:following\s+|attached\s+)?(?:items?|products?|materials?|lines?|requirements?)|(?:the\s+|our\s+)?attached\s+(?:workbook|spreadsheet|schedule|file|table|boq|items?|products?|materials?))(?:\s+(?:at\s+(?:your|the)\s+(?:best|most\s+competitive)\s+(?:prices?|rates?)|with\s+(?:your|the)\s+best\s+(?:prices?|rates?)))?[.!:?]?$/i;
+ return standalone.test(text)||scoped.test(text);
 }
 
 // Extend an old, affirmatively elected Responses policy only during authenticated normal

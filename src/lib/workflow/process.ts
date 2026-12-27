@@ -150,6 +150,7 @@ export async function runNextJob(workerId: string, scope?: JobScope, excludeRese
   // Bounded one-time recovery of verified unprocessed HTML-layout intake, on an
   // otherwise idle queue. Never repeat an already effected procurement case.
   if(!job&&await (await import("../procurement/neutralLayoutRecovery")).recoverNeutralLayoutCases(scope))job=await claimJob(workerId,scope,excludeResearch);
+  if(!job&&await (await import("../procurement/attachmentNeutralRecovery")).recoverAttachmentNeutralCases(scope))job=await claimJob(workerId,scope,excludeResearch);
   if(!job&&!excludeResearch&&await (await import("../procurement/preliminaryPublicWaitingRecovery")).recoverPreliminaryPublicWaitingCases(scope))job=await claimJob(workerId,scope,excludeResearch);
   if(!job&&!excludeResearch)await (await import("../procurement/preliminaryPendingDispatchRecovery")).resumePreliminaryPendingDispatch(scope);
   if (!job) return { ran: false, jobId: null, outcome: "none" };

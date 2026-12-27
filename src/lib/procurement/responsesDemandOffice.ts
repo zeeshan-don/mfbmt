@@ -44,6 +44,19 @@ export async function approvedOfficeDemand(org:string,enquiryId:string,src:Sourc
  if(verifiedOriginal&&src.allowDocumentProcessing&&authoredPacketScope(src.body).kind!=="absent"){const packet=await (await import("./authoredOfficePacket")).resolveAuthoredOfficePacket(org,enquiryId,{...src,allowImageProcessing:src.allowImageProcessing===true});if(packet.kind==="verified")return packet.office;if(packet.kind==="blocked")return null;}
  if(verifiedOriginal&&src.allowDocumentProcessing&&src.attachments.length===2&&authoredPacketScope(src.body).kind==="absent"){const packet=await (await import("./deterministicOfficePacket")).resolveDeterministicOfficePacket(org,enquiryId,{...src,allowImageProcessing:src.allowImageProcessing===true},tx);if(packet)return packet.office;}
  if(!src.allowDocumentProcessing||src.attachments.length!==1||src.hasQuotedHistory&&!verifiedOriginal||(!verifiedOriginal&&storageDriver!=="local"))return null;
+ // A wholly blank email may bind worksheet rows only after Sol has recorded a
+ // current attachment disposition backed by the independently verified original
+ // unpriced request schedule. Never manufacture an authored cover or rely on a
+ // filename/previous case. Reprove every source identity and row digest.
+ if(verifiedOriginal&&!src.body.trim()&&!attachmentRequestSubject(src.subject)){
+  const c=tx??db,keys=await import("./caseTriage");
+  const [r,t]=await Promise.all([c.appSetting.findFirst({where:{organizationId:org,key:keys.attachmentIntentKey(enquiryId)},select:{value:true}}),c.appSetting.findFirst({where:{organizationId:org,key:keys.caseTriageKey(enquiryId)},select:{value:true}})]);
+  const marker=parseJson<{v?:number;kind?:string;sourceId?:string;sourceVersion?:string;attachmentId?:string;sha256?:string;proofDigest?:string;rowCount?:number;disposition?:string;quoteHash?:string}>(r?.value??null,{}),triage=parseJson<{sourceId?:string;sourceVersion?:string;state?:string;quoteHash?:string}>(t?.value??null,{});
+  if(marker.v!==1||marker.kind!=="ATTACHMENT_ONLY_WORKBOOK_REQUEST"||marker.disposition!=="DEMAND"||marker.sourceId!==src.sourceId||marker.sourceVersion!==src.sourceVersion||triage.state!=="DEMAND"||triage.sourceId!==src.sourceId||triage.sourceVersion!==src.sourceVersion||triage.quoteHash!==marker.quoteHash||marker.quoteHash!==createHash("sha256").update("attachment-intent:"+marker.proofDigest).digest("hex"))return null;
+  const proof=await(await import("./attachmentOnlyWorkbookIntent")).proveAttachmentOnlyWorkbookIntent(c,org,enquiryId,{...src,hasQuotedHistory:src.hasQuotedHistory===true});
+  if(!proof||proof.attachmentId!==marker.attachmentId||proof.sha256!==marker.sha256||proof.proofDigest!==marker.proofDigest||proof.rowCount!==marker.rowCount)return null;
+  return {id:proof.attachmentId,version:proof.sourceVersion,sha256:proof.sha256,format:"XLSX",rows:proof.rows,mixed:false};
+ }
  const clauses=src.body.split(/\r?\n/).map(l=>l.trim()).filter(Boolean);
  // Only explicit additional scope may append another source. A reference copy, previous quotation or contradictory direction cannot turn into extra demand.
  const additional=(s:string)=>/^(?:please|kindly)\s+quote\s+(?:all\s+)?additional\s+(?:items|products|lines)\s+(?:in|on|from)\s+(?:the|our)\s+attached\s+(?:spreadsheet|worksheet|workbook|file|table|pdf|boq)[.!]?$/i.test(s);

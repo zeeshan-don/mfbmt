@@ -3,6 +3,7 @@ import {hash,type Memory} from "./caseActions";
 import type {CaseFrame,Scope} from "./casePlanner";
 import type {GovernorObservation,GovernorCandidate,GovernorTrigger} from "./caseGovernor";
 import {caseRequestSource} from "./responsesAgent";
+import {exactPriorAttachmentNeutralHistory} from "./attachmentNeutralRecovery";
 import {authorizeCaseOriginalSelection} from "./caseOriginalEvidence";
 import {parseJson} from "../json";
 import {sourceWorklist} from "./responsesDemand";
@@ -51,8 +52,47 @@ async function verifiedSupplierBatchProgress(tx:Tx,sc:Scope,m:Memory,f:CaseFrame
  const physical=rows.map(r=>parseJson<{sourceVersion?:string;sourceLine?:number}>(r.evidenceJson,{}));
  return new Set(physical.map(p=>p.sourceLine)).size===refs.length&&physical.every(p=>p.sourceVersion===active.version&&Number.isSafeInteger(p.sourceLine)&&progress.recordedSourceLines!.includes(p.sourceLine!));
 }
+/** Three successful *disjoint* native sourcing batches are not a loop. Prove
+ * each covered current source row and its actual qualified candidate receipt;
+ * unresolved/overlapping/unqualified repeated search still reaches Governor. */
+async function verifiedResearchBatchProgress(tx:Tx,sc:Scope,m:Memory,f:CaseFrame,prior:Memory["history"]){
+ const last=prior.at(-1),active=last&&f.events.find(e=>e.lane==="request"&&e.id===last.event&&e.version===last.version);
+ if(!last||!active||active.version!==m.version||f.facts.triage!=="DEMAND"||prior.length!==3||!prior.every(r=>r.ok&&r.action==="research_supplier_candidates"&&r.code==="SUPPLIER_RESEARCH_RECORDED"&&r.event===active.id&&r.version===active.version&&r.targetLines?.length&&r.targetLines.length<=20&&r.refs.length))return false;
+ const ids=prior.flatMap(r=>r.targetLines??[]),distinct=new Set(ids),refs=prior.flatMap(r=>r.refs);
+ if(distinct.size!==ids.length||new Set(refs).size!==refs.length||m.history.slice(0,-3).some(r=>r.event===active.id&&r.version===active.version&&r.action==="research_supplier_candidates"&&r.targetLines?.some(id=>distinct.has(id))))return false;
+ const original=await caseRequestSource(tx,sc.tenant,{enquiryId:sc.enquiry,jobId:"",workerId:"",attempt:0}),src=original.data;
+ if(!src||src.sourceId!==active.id||original.version!==active.version||src.triage!=="DEMAND"||!src.sourcingResearchEnabled||!src.allowNonbindingRfq)return false;
+ const rows=await tx.enquiryItem.findMany({where:{organizationId:sc.tenant,enquiryId:sc.enquiry,id:{in:ids},retiredAt:null,sourceKey:{startsWith:"responses:"+src.sourceId+":"}},select:{id:true,extractedJson:true,matchedStockJson:true}});
+ const now=Date.now();if(rows.length!==ids.length||rows.some(r=>{const e=parseJson<{engine?:string;sourceId?:string;sourceVersion?:string}>(r.extractedJson,{}),s=parseJson<{sourceVersion?:string;coverage?:{checkedAt?:string;status?:string;basis?:string}}>(r.matchedStockJson,{}),at=Date.parse(s.coverage?.checkedAt??"");return e.engine!=="RESPONSES"||e.sourceId!==active.id||e.sourceVersion!==active.version||s.sourceVersion!==active.version||!Number.isFinite(at)||at>now||now-at>=900000||!["CONFIRMED_SHORT","CONFIRMED_PARTIAL"].includes(s.coverage?.status??"")&&s.coverage?.basis!=="SOURCING_FIRST_POLICY";}))return false;
+ const evidence=await tx.sourcingCandidateEvidence.findMany({where:{organizationId:sc.tenant,enquiryId:sc.enquiry,id:{in:refs},qualified:true,supplierId:{not:null}},select:{id:true,enquiryItemId:true}});
+ if(evidence.length!==refs.length)return false;const map=new Map(evidence.map(x=>[x.id,x.enquiryItemId]));
+ return prior.every(r=>{const covered=new Set(r.refs.map(id=>map.get(id))),targets=new Set(r.targetLines);return covered.size===targets.size&&[...covered].every(id=>!!id&&targets.has(id));});
+}
 export async function investigateCase(tx:Tx,sc:Scope,m:Memory,f:CaseFrame){
  const last=m.history.at(-1);if(!last)return null;
+ // A previously inspected positive attachment-only schedule was held because
+ // the prior disposition contract required authored email text. A single
+ // durable no-effect recovery permits Astra to investigate a current,
+ // independently verified source observation, not to classify or write rows.
+ if(m.last==="ATTACHMENT_NEUTRAL_RECOVERY_READY"&&m.pending&&f.facts.triage==="PENDING"){
+  const [saved,source]=await Promise.all([
+   tx.appSetting.findUnique({where:{organizationId_key:{organizationId:sc.tenant,key:"procurement.attachment-neutral-recovery.v1:"+sc.enquiry}},select:{value:true}}),
+   caseRequestSource(tx,sc.tenant,{enquiryId:sc.enquiry,jobId:m.pending.job,workerId:"",attempt:m.pending.attempt})
+  ]);
+  const r=parseJson<{sourceId?:string;sourceVersion?:string;attachmentId?:string;sha256?:string;proofDigest?:string;recoveryJobId?:string;priorCalls?:number}|null>(saved?.value??null,null),proof=f.facts.attachmentOnlyIntent as {kind?:string;proofDigest?:string;attachmentId?:string;sha256?:string;rowCount?:number}|undefined;
+  const active=f.events.find(e=>e.lane==="request"&&e.id===r?.sourceId&&e.version===r.sourceVersion);
+  const valid=!!r&&!!active&&r.recoveryJobId===m.pending.job&&r.sourceVersion===m.version&&source.data?.sourceId===r.sourceId&&source.version===m.version&&proof?.kind==="ATTACHMENT_ONLY_WORKBOOK_REQUEST"&&proof.proofDigest===r.proofDigest&&proof.attachmentId===r.attachmentId&&proof.sha256===r.sha256&&Number.isSafeInteger(proof.rowCount)&&proof.rowCount!>0&&Number.isSafeInteger(r.priorCalls)&&m.calls>=r.priorCalls!&&m.calls-r.priorCalls!<=5&&exactPriorAttachmentNeutralHistory(m.history,active.id,active.version,source.data?.subject)&&f.operations.some(o=>o.eventId===active.id&&o.spec.name==="read_request"&&o.effect==="read");
+  if(valid){
+   const trigger="SOURCE_VALIDATION_FAILED" as const,entity="l"+hash(JSON.stringify([sc.tenant,sc.enquiry,active.id,active.version,"attachment-neutral-source"])).slice(0,16);
+   const observations:GovernorObservation[]=[
+    {id:"o"+hash(entity+"status").slice(0,16),entity,kind:"REQUEST",field:"STATUS",value:"COMPLETE",revision:m.revision,sourceVersion:active.version}
+   ];
+   const snapshotVersion=hash(JSON.stringify([sc.tenant,sc.enquiry,m.revision,active,r.proofDigest,observations])),id="a"+hash(snapshotVersion+"read_request").slice(0,16);
+   const candidates:GovernorCandidate[]=[{id,code:"RECHECK_SOURCE",snapshotVersion,observationIds:observations.map(o=>o.id)}];
+   return {snapshotVersion,trigger,observations,candidates,options:[{id,event:active.id,version:active.version,tool:"request_read_request",code:"RECHECK_SOURCE",line:null,observationIds:observations.map(o=>o.id)}]};
+  }
+  return {snapshotVersion:hash("attachment-neutral-held:"+m.revision),trigger:"SOURCE_VALIDATION_FAILED" as const,candidates:[],observations:[],options:[]};
+ }
  // Save arguments refer to physical source lines, not persisted item IDs. A successful
  // partial batch is progress and stays with Sol; only a positively failed body save
  // can request one bounded, already-authorized re-read of the same event.
@@ -139,6 +179,7 @@ export async function investigateCase(tx:Tx,sc:Scope,m:Memory,f:CaseFrame){
  else if(prior.length===3&&prior.every(a=>a.event===last.event&&a.action===last.action&&a.code===last.code)&&!/^get_inventory|^read_/.test(last.action)){
   if(last.action==="save_extracted_demand"&&await verifiedDemandBatchProgress(tx,sc,m,f,prior))return null;
   if(last.action==="record_supplier_offers"&&await verifiedSupplierBatchProgress(tx,sc,m,f,prior))return null;
+  if(last.action==="research_supplier_candidates"&&await verifiedResearchBatchProgress(tx,sc,m,f,prior))return null;
   trigger="REPEATED_NO_PROGRESS";
  }
  if(!trigger)return null;
