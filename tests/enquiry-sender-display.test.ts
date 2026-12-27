@@ -19,17 +19,17 @@ describe("display-only enquiry sender",()=>{
  });
  it("shows an exact first-contact name without creating buyer authority",()=>{
   const e=fixture();const before=JSON.stringify(e);
-  expect(enquirySenderDisplay(e,org,[match])).toBe("Fixture Sender (unverified sender)");
+  expect(enquirySenderDisplay(e,org,[match])).toBe("Fixture Sender");
   expect(JSON.stringify(e)).toBe(before);expect(e.customerEmail).toBeNull();
  });
  it("uses exact sender address if no safe name or names conflict",()=>{
   const e=fixture();e.contact!.name=null;e.Message!.fromName=null;
-  expect(enquirySenderDisplay(e,org,[match])).toBe("sender@example.invalid (unverified sender)");
-  e.contact!.name="Other display";e.Message!.fromName="Provider display";expect(enquirySenderDisplay(e,org,[match])).toBe("sender@example.invalid (unverified sender)");
+  expect(enquirySenderDisplay(e,org,[match])).toBe("sender@example.invalid");
+  e.contact!.name="Other display";e.Message!.fromName="Provider display";expect(enquirySenderDisplay(e,org,[match])).toBe("sender@example.invalid");
  });
  it("bounds display and strips control and bidi formatting",()=>{
   const e=fixture();e.contact!.name=null;e.Message!.fromName=" \u202E\u0000 "+"A".repeat(180);
-  expect(enquirySenderDisplay(e,org,[match])).toBe("A".repeat(100)+" (unverified sender)");
+  expect(enquirySenderDisplay(e,org,[match])).toBe("A".repeat(100)+"");
  });
  it.each(["different source","foreign source","foreign contact","foreign conversation","different conversation","different contact",
   "mismatched sender","missing source","missing contact","private contact","ignored source","outbound","wrong mailbox","contradictory header","missing provenance",
@@ -64,7 +64,7 @@ describe("display-only enquiry sender",()=>{
   const e=fixture();e.channel="WHATSAPP";const c=e.contact!,m=e.Message!;c.name="Fixture WhatsApp";c.email=null;c.phone="+971500000000";
   m.channel="WHATSAPP";m.conversation.channel="WHATSAPP";m.fromAddress="+971500000000";m.fromName="Fixture WhatsApp";m.toPhoneNumberId="fixture-number";
   m.rawMeta=JSON.stringify({whatsappProcurementReceipt:{version:1,number:"fixture-number",receivedAt:m.receivedAt.toISOString(),payloadSha:"a".repeat(64)}});
-  expect(enquirySenderDisplay(e,org,[{id:c.id,email:null,phone:c.phone}])).toBe("Fixture WhatsApp (unverified sender)");
+  expect(enquirySenderDisplay(e,org,[{id:c.id,email:null,phone:c.phone}])).toBe("Fixture WhatsApp");
   expect(e.customerEmail).toBeNull();
  });
 });

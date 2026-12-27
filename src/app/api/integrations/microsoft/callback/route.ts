@@ -68,6 +68,8 @@ export async function GET(request: Request) {
     return back(verified.error);
   }
 
+  const onboarding=verified.data.returnTo==="onboarding";
+  const fail=(error:string)=>onboarding?NextResponse.redirect(`${env.APP_URL}/onboarding?error=${encodeURIComponent(error)}#email`):back(error);
   const mailboxRole = verified.data.mailboxRole ?? null;
   const tenant = { organizationId: user.organizationId, userId: user.id, source: "internal" } as const;
   let result: Awaited<ReturnType<typeof exchangeMicrosoftCode>>;
@@ -79,7 +81,7 @@ export async function GET(request: Request) {
       mailboxRole,
     }));
   } catch {
-    return back("Microsoft could not be reached. Check the connection and try again.");
+    return fail("Microsoft could not be reached. Check the connection and try again.");
   }
 
   if (!result.ok) {
@@ -91,7 +93,7 @@ export async function GET(request: Request) {
       entityId: "MICROSOFT365",
       meta: { stage: "exchange", needsAdminConsent: result.needsAdminConsent ?? false },
     });
-    return back(result.error);
+    return fail(result.error);
   }
 
   if (mailboxRole) {
@@ -150,8 +152,8 @@ export async function GET(request: Request) {
   });
 
   return NextResponse.redirect(
-    `${env.APP_URL}/settings?saved=1&mailbox=${encodeURIComponent(result.accountEmail)}&${
+    `${env.APP_URL}${onboarding?"/onboarding":"/settings"}?saved=1&mailbox=${encodeURIComponent(result.accountEmail)}&${
       grantingSending ? "sending=1" : "connected=1"
-    }#integrations`,
+    }${onboarding?"#email":"#integrations"}`,
   );
 }

@@ -57,6 +57,7 @@ export type MicrosoftOAuthState = {
   intent: MicrosoftOAuthIntent;
   /** Set when connecting a specific Sales/Procurement mailbox role. */
   mailboxRole?: MailboxRole | null;
+  returnTo?: "onboarding";
 };
 
 export function pkceChallenge(verifier: string): string {
@@ -74,6 +75,7 @@ export function createMicrosoftOAuthState(input: {
   userId: string;
   intent: MicrosoftOAuthIntent;
   mailboxRole?: MailboxRole | null;
+  returnTo?: "onboarding";
 }): { state: string; cookieValue: string; verifier: string; challenge: string } {
   const { verifier, challenge } = createPkcePair();
   const nonce = crypto.randomBytes(24).toString("base64url");
@@ -85,6 +87,7 @@ export function createMicrosoftOAuthState(input: {
     verifier,
     intent: input.intent,
     ...(input.mailboxRole ? { mailboxRole: input.mailboxRole } : {}),
+    ...(input.returnTo === "onboarding" ? {returnTo:"onboarding" as const} : {}),
   };
   return {
     state: nonce,
@@ -183,6 +186,7 @@ export type GmailOAuthState = {
   mailboxRole: MailboxRole | null;
   expectedEmail: string | null;
   expectedBinding: string | null;
+  returnTo?: "onboarding";
 };
 
 export function gmailConfigured(): boolean {
@@ -215,6 +219,7 @@ export function createGmailOAuthState(input: {
   mailboxRole: MailboxRole | null;
   expectedEmail: string | null;
   expectedBinding?: string | null;
+  returnTo?: "onboarding";
 }): { state: string; cookieValue: string; challenge: string } {
   const { verifier, challenge } = createPkcePair();
   const nonce = crypto.randomBytes(24).toString("base64url");

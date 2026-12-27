@@ -15,12 +15,14 @@ const identifier=z.string().min(1).max(180);
 const digest=z.string().regex(/^[a-f0-9]{64}$/);
 const hash=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
 export const STANDING_OUTREACH_POLICY_KEY="procurement.verified-outreach.v1";
+// Explicit until-revoked grants use a sentinel only for existing expiry arithmetic. Case grants are still short-lived.
+export const UNTIL_REVOKED_EXPIRY="9999-12-31T00:00:00.000Z";
 export const standingOutreachPolicySchema=z.object({
  preliminaryOptions:z.boolean().optional(),enabled:z.boolean(),generation:z.string().uuid(),mailboxConnectionId:identifier,mailboxAddress:email,
  kinds:z.array(kind).min(1).max(3),reminderDelayHours:z.number().int().min(1).max(12).optional(),maxRecipientsPerEnquiry:z.number().int().min(1).max(12),
  maxSendsPerEnquiry:z.number().int().min(1).max(48),maxSendsPerDay:z.number().int().min(1).max(1000),
- issuedAt:z.string().datetime(),expiresAt:z.string().datetime(),approvedBy:identifier,
-}).strict().refine(p=>new Set(p.kinds).size===p.kinds.length&&p.kinds.includes("RFQ_INITIAL")&&(p.kinds.includes("REMINDER")===(p.reminderDelayHours!==undefined))&&p.maxSendsPerEnquiry>=p.maxRecipientsPerEnquiry&&p.maxSendsPerDay>=p.maxSendsPerEnquiry&&Date.parse(p.expiresAt)>Date.parse(p.issuedAt)&&Date.parse(p.expiresAt)-Date.parse(p.issuedAt)<=30*86400000);
+ issuedAt:z.string().datetime(),expiresAt:z.string().datetime(),approvedBy:identifier,untilRevoked:z.literal(true).optional(),
+}).strict().refine(p=>new Set(p.kinds).size===p.kinds.length&&p.kinds.includes("RFQ_INITIAL")&&(p.kinds.includes("REMINDER")===(p.reminderDelayHours!==undefined))&&p.maxSendsPerEnquiry>=p.maxRecipientsPerEnquiry&&p.maxSendsPerDay>=p.maxSendsPerEnquiry&&Date.parse(p.expiresAt)>Date.parse(p.issuedAt)&&(p.untilRevoked===true?p.expiresAt===UNTIL_REVOKED_EXPIRY:Date.parse(p.expiresAt)-Date.parse(p.issuedAt)<=30*86400000));
 const grantSchema=z.object({
  id:z.string().regex(/^durable:[a-f0-9-]{36}$/),organizationId:identifier,enquiryId:identifier,generation:z.string().uuid(),
  sourceId:identifier,sourceVersion:digest,planDigest:digest,planPayloadHash:digest,policyVersion:z.number().int(),
@@ -48,6 +50,13 @@ async function activePolicy(c:Tx,org:string,k:string,now=new Date(),recording=fa
  c.user.findFirst({where:{organizationId:org,id:p.data.approvedBy,role:"OWNER",isActive:true},select:{id:true}}),
  ]);
  if(!f.enabled||f.processor!=="OPENAI_RESPONSES"||!f.allowNonbindingRfq||f.procurementMailbox?.toLowerCase()!==p.data.mailboxAddress||f.agentFirst?.enabled!==true||!Number.isInteger(f.agentFirst.maxCalls)||!(f.agentFirst.maxCalls!>=1&&f.agentFirst.maxCalls!<=96)||!(typeof f.agentFirst.maxUsd==="number"&&f.agentFirst.maxUsd>0&&f.agentFirst.maxUsd<=1000)||!box||!owner||policy?.commercialWorkflow!=="OWNER_APPROVAL"||!policy.outreachEnabled||policy.pausedAt||policy.sourcingMode!=="LEGACY_ENQUIRY"||(k==="NEGOTIATION"&&(!f.allowProcurementText||!policy.followUpEnabled||!policy.negotiationEnabled))||(k==="REMINDER"&&(!f.allowProcurementText||!policy.followUpEnabled||p.data.reminderDelayHours===undefined)))return null;
+ if(p.data.untilRevoked===true){
+  const grant=p.data;
+  const audits=await c.auditLog.findMany({where:{organizationId:org,actorId:grant.approvedBy,action:"procurement.verified_outreach_authorized",entityType:"AppSetting",entityId:STANDING_OUTREACH_POLICY_KEY,metaJson:{contains:grant.generation}},select:{metaJson:true},take:2});
+  const expected={generation:grant.generation,untilRevoked:true,issuedAt:grant.issuedAt,kinds:grant.kinds,preliminaryOptions:grant.preliminaryOptions,reminderDelayHours:grant.reminderDelayHours,mailboxConnectionId:grant.mailboxConnectionId,mailboxAddress:grant.mailboxAddress,expiresAt:grant.expiresAt,maxRecipientsPerEnquiry:grant.maxRecipientsPerEnquiry,maxSendsPerEnquiry:grant.maxSendsPerEnquiry,maxSendsPerDay:grant.maxSendsPerDay};
+  const audit=audits.length===1?parseJson<Record<string,unknown>>(audits[0].metaJson,{}):null;
+  if(!audit||Object.entries(expected).some(([k,v])=>JSON.stringify(audit[k])!==JSON.stringify(v)))return null;
+ }
  return {policy:p.data,policyVersion:policy.version};
 }
 export function preliminaryRecordingEnvironment(){

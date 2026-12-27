@@ -27,6 +27,7 @@ import {calculateCoveredStockPlan} from "./responsesStockCost";
 import {researchPublicLeads} from "./hostedLeadResearch";
 import {sourcingCall,type SourcingResult} from "./responsesSourcing";
 import {hasRecordedEmailAuthenticationFailure} from "../workflow/unknownSenderImageHold";
+import {soleBuyerWorkbookCover} from "./buyerOfficeRequestScope";
 import {approvedOfficeDemand,type OfficeDemand} from "./responsesDemandOffice";
 import {waMediaOrigin} from "../workflow/whatsappImageReceipt";
 import {approvedRaster,type RasterProof} from "./responsesRaster";
@@ -36,7 +37,7 @@ import {responsesTurn,AgentWireError,procurementToolSpec,intakeToolSpecs,supplie
 const POLICY="procurement.agent.v1",promptVersion="procurement.v1.read";
 type Policy={enabled?:boolean;processor?:string;allowSalesText?:boolean;allowSalesImages?:boolean;allowSalesDocuments?:boolean;stockRecheckSeconds?:number;allowWhatsAppText?:boolean;allowWhatsAppImages?:boolean;whatsAppNumberId?:string;allowPublicResearch?:boolean;allowNonbindingRfq?:boolean;allowCommercialData?:boolean;stockQuotationTerms?:unknown;mailbox?:string};
 type Job={enquiryId:string;jobId:string;workerId:string;attempt:number};
-type State={boundMedia?:Record<string,string>;version:1;engine:"RESPONSES";sourceVersion:string;phase:string;calls:number;read:boolean;demand?:boolean;stock?:boolean;remainingInputs?:number;uncheckedRows?:number;unknownStockCount?:number;probe?:Probe;probeRounds?:number;retryTools?:string;researched?:boolean;ranked?:string;rfq?:boolean;rfqReceipt?:string;pricedStock?:string;pendingStockDraft?:string;boundStockDraft?:string;lastCode:string|null;nextAt?:string;lastResponseId?:string;model?:string};
+type State={boundMedia?:Record<string,string>;version:1;engine:"RESPONSES";sourceVersion:string;phase:string;calls:number;read:boolean;demand?:boolean;stock?:boolean;remainingInputs?:number;sourceAccountingUnverified?:boolean;uncheckedRows?:number;unknownStockCount?:number;probe?:Probe;probeRounds?:number;retryTools?:string;researched?:boolean;ranked?:string;rfq?:boolean;rfqReceipt?:string;pricedStock?:string;pendingStockDraft?:string;boundStockDraft?:string;lastCode:string|null;nextAt?:string;lastResponseId?:string;model?:string};
 type Tx=Prisma.TransactionClient;
 const h=(s:string)=>createHash("sha256").update(s).digest("hex");
 const key=(id:string)=>"procurement.agent.run.v1:"+id;
@@ -68,7 +69,7 @@ export async function caseRequestSource(tx:Tx,org:string,j:Job){
  // Incremental rollout: the new path cannot own new business effects alongside an enabled legacy sender.
  let triage:Awaited<ReturnType<typeof readCaseTriage>>=null;if(marker){try{triage=await readCaseTriage(tx,org,j.enquiryId,m.id)}catch{return hold("TRIAGE_SOURCE_CHANGED_OR_REVOKED")}if(!triage)return hold("TRIAGE_SOURCE_CHANGED_OR_REVOKED");}
  const headerContentOnly=triage?.headerContentOnly===true;
- const readOnlySource=!!(triage?.heldReplay||triage?.repairReadOnly||headerContentOnly);
+ let readOnlySource=!!(triage?.heldReplay||triage?.repairReadOnly||headerContentOnly);
  let repairResearchOnly:string|null=null;
  if(triage?.repairReadOnly){
   const promotion=await import("./workbookResearchPromotion");
@@ -102,19 +103,24 @@ export async function caseRequestSource(tx:Tx,org:string,j:Job){
  // Only a business channel explicitly authorized for this processor may release current authored text.
  // Sender/contact records, headers, URLs to private storage and prior correspondence are never returned.
  const redactContacts=(s:string)=>s.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,"[contact withheld]").replace(/\b(?:tel(?:ephone)?|mob(?:ile)?|fax)\s*[:.]\s*\+?[\d ()-]{6,}/gi,"[contact withheld]");
- let nativeBodyTableVerified=false;
+ let nativeBodyTableVerified=false,layoutContentOnly=false;
  if(!wa&&m.bodyTablesJson&&!authored.disregardArchivedTables){
   try{
    const tables=parseJson<ExtractedTable[]|null>(m.bodyTablesJson,null);
-   if(!Array.isArray(tables)||tables.length!==1)return hold("CURRENT_HTML_TABLE_NOT_VERIFIED");
-   const proof=verifyNativeBodySchedule(authored.body,tables,meta.simpleBodyTable===true);
-   if(proof.kind!=="verified"||proof.table.header.length!==3||proof.table.rows.some(r=>r.cells.some(c=>redactContacts(c)!==c)))return hold("CURRENT_HTML_TABLE_NOT_VERIFIED");
-   nativeBodyTableVerified=true;
-  }catch{return hold("CURRENT_HTML_TABLE_NOT_VERIFIED")}
+   if(Array.isArray(tables)&&tables.length===1){const proof=verifyNativeBodySchedule(authored.body,tables,meta.simpleBodyTable===true);
+    nativeBodyTableVerified=proof.kind==="verified"&&proof.table.header.length===3&&!proof.table.rows.some(r=>r.cells.some(c=>redactContacts(c)!==c));}
+  }catch{/* unverified layout remains source text only */}
+  if(!nativeBodyTableVerified){
+   // A newsletter, account notification or ordinary marketing layout may
+   // contain many presentation tables. It is still eligible for a scoped
+   // Sol disposition, but never for product binding from those tables.
+   if(!triage||triage.state==="DEMAND"||m.attachments.length||!authored.body.trim())return hold("CURRENT_HTML_TABLE_NOT_VERIFIED");
+   layoutContentOnly=true;readOnlySource=true;
+  }
  }
 
  const sourcingResearchEnabled=!commercial.pausedAt&&await nativeSourcingEnabled(tx,org);
- const result={code:"CURRENT_REQUEST",version:v,data:{sourceId:m.id,sourceVersion:v,triage:triage?.state??null,headerContentOnly,readOnlyHeldReplay:readOnlySource,repairResearchOnly,commercialScopeDigest:h(JSON.stringify(p)),body:redactContacts(authored.body),nativeBodyTableVerified,allowDocumentProcessing:!wa&&p.allowSalesDocuments===true,allowImageProcessing:wa?p.allowWhatsAppImages===true:p.allowSalesImages===true,allowCommercialData:!commercial.pausedAt&&!readOnlySource&&p.allowCommercialData===true,stockRecheckSeconds:Number.isInteger(p.stockRecheckSeconds)&&p.stockRecheckSeconds!>=30&&p.stockRecheckSeconds!<=86400?p.stockRecheckSeconds!:900,sourcingResearchEnabled,allowPublicResearch:sourcingResearchEnabled&&!readOnlySource&&p.allowPublicResearch===true,stockDraftEnabled:!commercial.pausedAt&&!readOnlySource&&Boolean(p.stockQuotationTerms)&&p.allowCommercialData===true,allowNonbindingRfq:!commercial.pausedAt&&!readOnlySource&&p.allowNonbindingRfq===true&&commercial.outreachEnabled,subject:wa?"":redactContacts(authored.subject??""),hasQuotedHistory:authored.hasHistoricalBody,attachments:m.attachments.map(a=>({id:a.id,sha256:a.sha256,bytes:a.sizeBytes,mediaType:a.mimeType,role:"NOT_YET_CLASSIFIED"}))}};
+ const result={code:"CURRENT_REQUEST",version:v,data:{sourceId:m.id,sourceVersion:v,triage:triage?.state??null,headerContentOnly,layoutContentOnly,readOnlyHeldReplay:readOnlySource,repairResearchOnly,commercialScopeDigest:h(JSON.stringify(p)),body:redactContacts(authored.body),nativeBodyTableVerified,allowDocumentProcessing:!wa&&p.allowSalesDocuments===true,allowImageProcessing:wa?p.allowWhatsAppImages===true:p.allowSalesImages===true,allowCommercialData:!commercial.pausedAt&&!readOnlySource&&p.allowCommercialData===true,stockRecheckSeconds:Number.isInteger(p.stockRecheckSeconds)&&p.stockRecheckSeconds!>=30&&p.stockRecheckSeconds!<=86400?p.stockRecheckSeconds!:900,sourcingResearchEnabled,allowPublicResearch:sourcingResearchEnabled&&!readOnlySource&&p.allowPublicResearch===true,stockDraftEnabled:!commercial.pausedAt&&!readOnlySource&&Boolean(p.stockQuotationTerms)&&p.allowCommercialData===true,allowNonbindingRfq:!commercial.pausedAt&&!readOnlySource&&p.allowNonbindingRfq===true&&commercial.outreachEnabled,subject:wa?"":redactContacts(authored.subject??""),hasQuotedHistory:authored.hasHistoricalBody,attachments:m.attachments.map(a=>({id:a.id,sha256:a.sha256,bytes:a.sizeBytes,mediaType:a.mimeType,role:"NOT_YET_CLASSIFIED"}))}};
  if(!await (await import("./caseRasterRows")).currentDeclaredRasterSource(tx,org,j.enquiryId,result.data))return hold("CURRENT_DECLARED_RASTER_CHANGED");
  if(!await currentNativeCardSource(tx,org,j.enquiryId,result.data))return hold("CURRENT_CARD_ORIGINAL_CHANGED");
  return result;
@@ -164,9 +170,9 @@ export async function runResponsesExtraction(j:Job,step?:CaseStep):Promise<{ok:t
  });
  if(!cfg)return stop("MODEL_PROJECT_CONFIGURATION_REQUIRED");
  let raster:RasterProof|null=null,office:OfficeDemand|null=null,card:NativeCardProof|null=null;
- if(step?.tool==="save_extracted_demand"||step?.tool==="read_request"){const current=await permitted(tx=>source(tx,org,j));if(!current.data||current.version!==step.expectedVersion)throw Error("CASE_SOURCE_CHANGED");const sourceId=step.args?.sourceId,att=step.tool==="read_request"&&current.data.attachments.length===1?current.data.attachments[0]:current.data.attachments.find(a=>a.id===sourceId);
+ if(step?.tool==="save_extracted_demand"||step?.tool==="read_request"||step?.tool==="get_inventory_coverage"){const current=await permitted(tx=>source(tx,org,j));if(!current.data||current.version!==step.expectedVersion)throw Error("CASE_SOURCE_CHANGED");const sourceId=step.args?.sourceId,att=(step.tool==="read_request"||step.tool==="get_inventory_coverage")&&current.data.attachments.length===1?current.data.attachments[0]:current.data.attachments.find(a=>a.id===sourceId);
   if(!current.data.triage&&step.tool==="save_extracted_demand"){raster=await approvedRaster(org,j.enquiryId,current.data);if(!raster)office=await approvedOfficeDemand(org,j.enquiryId,current.data);}
-  else if(current.data.triage==="DEMAND"&&step.tool==="read_request"&&current.data.attachments.length>1)office=await approvedOfficeDemand(org,j.enquiryId,current.data,true);
+  else if(current.data.triage==="DEMAND"&&(step.tool==="read_request"||step.tool==="get_inventory_coverage")&&current.data.attachments.length>1)office=await approvedOfficeDemand(org,j.enquiryId,current.data,true);
   else if(att&&current.data.triage==="DEMAND"){if(/^image\//.test(att.mediaType)){if(step.tool==="save_extracted_demand"){raster=await proveCaseRasterRows(org,j.enquiryId,current.data,att.id,step.args);if(!raster)card=await proveNativeNamedCard(org,j.enquiryId,current.data,att.id,step.args);}}
    else {const grant=await authorizeCaseOriginalSelection(org,j.enquiryId,current.data,att);if(grant?.mode==="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA")office=await approvedOfficeDemand(org,j.enquiryId,current.data,true);}}
  }
@@ -180,7 +186,7 @@ export async function runResponsesExtraction(j:Job,step?:CaseStep):Promise<{ok:t
    if(raster&&!src.data.allowImageProcessing)return {code:"IMAGE_PROCESSOR_PERMISSION_REVOKED",n:0};
    if(s.calls>=maxCalls)return {code:"WORKFLOW_CALL_LIMIT",n:0};
    s.calls++;s.model=cfg.model;if(!step||!["WAITING_SUPPLIER","AWAITING_QUOTATION_APPROVAL"].includes(s.phase))s.phase="READING";delete s.nextAt;await put(tx,org,j,s);
-   await append(tx,org,j,s,"model-intent:"+s.calls,"MODEL_INTENT",{ordinal:s.calls,model:cfg.model,effort:cfg.effort});return {code:"OK",n:s.calls,read:s.read,demand:s.demand,stock:s.stock,publicLeads:src.data.allowPublicResearch,researchEnabled:src.data.sourcingResearchEnabled,localRepairResearch:!!src.data.repairResearchOnly,commercial:src.data.allowCommercialData&&!s.remainingInputs&&!s.uncheckedRows,pricedStock:src.data.stockDraftEnabled&&!s.remainingInputs&&!s.uncheckedRows?s.pricedStock:undefined,researched:s.researched,ranked:s.ranked,rfq:src.data.allowNonbindingRfq};
+   await append(tx,org,j,s,"model-intent:"+s.calls,"MODEL_INTENT",{ordinal:s.calls,model:cfg.model,effort:cfg.effort});return {code:"OK",n:s.calls,read:s.read,demand:s.demand,stock:s.stock,publicLeads:src.data.allowPublicResearch,researchEnabled:src.data.sourcingResearchEnabled,localRepairResearch:!!src.data.repairResearchOnly,commercial:src.data.allowCommercialData&&!s.sourceAccountingUnverified&&!s.remainingInputs&&!s.uncheckedRows,pricedStock:src.data.stockDraftEnabled&&!s.sourceAccountingUnverified&&!s.remainingInputs&&!s.uncheckedRows?s.pricedStock:undefined,researched:s.researched,ranked:s.ranked,rfq:src.data.allowNonbindingRfq};
   });
   if(pre.code!=="OK")return stop(pre.code);
   let reply:Awaited<ReturnType<typeof responsesTurn>>;try{reply=await nativeTurn(step,responsesTurn,cfg,history,[...procurementToolSpec,...(pre.read?[intakeToolSpecs[0]]:[]),...(pre.demand?[intakeToolSpecs[1]]:[]),...(pre.commercial&&pre.stock?[stockCostTool]:[]),...(pre.pricedStock?[stockDraftTool]:[]),...(pre.publicLeads&&pre.stock?[publicLeadTool]:[]),...(pre.researchEnabled&&(pre.rfq||pre.publicLeads||pre.localRepairResearch)&&pre.stock?[supplierTools[0]]:[]),...(pre.rfq&&pre.researched?[supplierTools[1]]:[]),...(pre.rfq&&pre.ranked?[supplierTools[2]]:[])])}catch(e){const err=e instanceof AgentWireError?e:new AgentWireError("MODEL_RESPONSE_INVALID");return stop(err.code,err.retryable,err.retryAfterMs)}
@@ -232,8 +238,24 @@ export async function runResponsesExtraction(j:Job,step?:CaseStep):Promise<{ok:t
     }
     if(envelope.ok&&["read_request","save_extracted_demand","get_inventory_coverage"].includes(call.name)){
      const cursor=await sourceWorklist(tx,org,j.enquiryId,src.data,src.data.allowImageProcessing?raster:null,src.data.allowDocumentProcessing?office:null);
-     s.remainingInputs=cursor.remainingSourceLineCount;s.uncheckedRows=cursor.uncheckedLineCount;s.unknownStockCount=cursor.unknownStockCount;
-     envelope.data={...(envelope.data as Record<string,unknown>),...cursor,...(office&&src.data.allowDocumentProcessing&&call.name==="read_request"?{demandDocument:{id:office.id,format:office.format,sha256:office.sha256,rows:office.rows.map((r,i)=>({sourceLine:i+1,description:r.cells[1],quantityText:r.cells[2],unitText:r.cells[3],sourceRow:r.locator.row}))}}:{})};
+     // A body-only cursor cannot establish the count of unread attachment rows.
+     // Reconstruct the authorized workbook on inventory turns; if reconstruction
+     // is unavailable, preserve the last physical count instead of replacing it
+     // with zero. Unverified workbook evidence cannot become commercial readiness.
+     const attachmentEvidence=!!(office||raster||card),attachments=src.data.attachments;
+     const soleWorkbook=attachments.length===1&&attachments[0].mediaType==="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"&&(!src.data.body.trim()||soleBuyerWorkbookCover(src.data));
+     const coveredMedia=attachments.length>0&&attachments.every(a=>s.boundMedia?.[a.id]===a.sha256);
+     if(attachments.length&&!attachmentEvidence&&call.name==="get_inventory_coverage"){
+       if(soleWorkbook)s.sourceAccountingUnverified=true;
+       if(s.remainingInputs!==undefined)s.remainingInputs=Math.max(s.remainingInputs,cursor.remainingSourceLineCount);
+       else if(coveredMedia)s.remainingInputs=cursor.remainingSourceLineCount;
+     }else{
+       s.remainingInputs=cursor.remainingSourceLineCount;
+       if(soleWorkbook&&office)s.sourceAccountingUnverified=false;
+       else if(soleWorkbook&&!office)s.sourceAccountingUnverified=true;
+     }
+     s.uncheckedRows=cursor.uncheckedLineCount;s.unknownStockCount=cursor.unknownStockCount;
+     envelope.data={...(envelope.data as Record<string,unknown>),...cursor,remainingSourceLineCount:s.sourceAccountingUnverified?(s.remainingInputs||null):s.remainingInputs??null,sourceAccountingUnverified:!!s.sourceAccountingUnverified,...(office&&src.data.allowDocumentProcessing&&call.name==="read_request"?{demandDocument:{id:office.id,format:office.format,sha256:office.sha256,rows:office.rows.map((r,i)=>({sourceLine:i+1,description:r.cells[1],quantityText:r.cells[2],unitText:r.cells[3],sourceRow:r.locator.row}))}}:{})};
     }
     const good=envelope.ok;
     await append(tx,org,j,s,"call:"+pre.n+":"+call.call_id,"TOOL_RESULT",{callId:call.call_id,operation,tool:good?call.name:"rejected",recordIds:envelope.recordIds,code:envelope.code,sourceId:src.data.sourceId});
@@ -243,8 +265,8 @@ export async function runResponsesExtraction(j:Job,step?:CaseStep):Promise<{ok:t
     out.push({type:"function_call_output",call_id:call.call_id,output});
    }
    await append(tx,org,j,s,"model-result:"+pre.n,"MODEL_RESULT",{ordinal:pre.n,responseId:reply.id,model:cfg.model,inputTokens:usage?.input_tokens??null,outputTokens:usage?.output_tokens??null,issue:reply.issue});
-   if(!reply.issue&&!out.length){s.phase=s.boundStockDraft?"AWAITING_QUOTATION_APPROVAL":s.rfq?"WAITING_SUPPLIER":s.stock?"INVENTORY_OBSERVED":s.demand?"INVENTORY_PENDING":s.read?"READ_AWAITING_EXTRACTION":"EXCEPTION";s.lastCode=s.boundStockDraft?"CUSTOMER_DRAFT_BOUND_FOR_OWNER":s.rfq?(s.rfqReceipt==="RFQ_ACCEPTED_BY_TRANSPORT"?"RFQ_ACCEPTED_WAITING_REPLY":"RFQ_RECORDED_WAITING_REPLY"):s.stock?"INVENTORY_OBSERVED":s.demand?"INVENTORY_NOT_YET_CHECKED":s.read?"DEMAND_NOT_YET_PERSISTED":"NO_VALID_TOOL_ACTION";if(s.remainingInputs||s.uncheckedRows){s.phase="PARTIAL_WORKLIST";s.lastCode="SOURCE_OR_INVENTORY_ROWS_OUTSTANDING";}}
-   if(!step?.pausedReading&&!out.length&&!reply.issue&&s.unknownStockCount&&!s.remainingInputs&&!s.uncheckedRows)await planStockProbe(tx,org,j,s,src.data.stockRecheckSeconds);
+   if(!reply.issue&&!out.length){s.phase=s.boundStockDraft?"AWAITING_QUOTATION_APPROVAL":s.rfq?"WAITING_SUPPLIER":s.stock?"INVENTORY_OBSERVED":s.demand?"INVENTORY_PENDING":s.read?"READ_AWAITING_EXTRACTION":"EXCEPTION";s.lastCode=s.boundStockDraft?"CUSTOMER_DRAFT_BOUND_FOR_OWNER":s.rfq?(s.rfqReceipt==="RFQ_ACCEPTED_BY_TRANSPORT"?"RFQ_ACCEPTED_WAITING_REPLY":"RFQ_RECORDED_WAITING_REPLY"):s.stock?"INVENTORY_OBSERVED":s.demand?"INVENTORY_NOT_YET_CHECKED":s.read?"DEMAND_NOT_YET_PERSISTED":"NO_VALID_TOOL_ACTION";if(s.sourceAccountingUnverified||s.remainingInputs||s.uncheckedRows){s.phase="PARTIAL_WORKLIST";s.lastCode="SOURCE_OR_INVENTORY_ROWS_OUTSTANDING";}}
+   if(!step?.pausedReading&&!out.length&&!reply.issue&&s.unknownStockCount&&!s.sourceAccountingUnverified&&!s.remainingInputs&&!s.uncheckedRows)await planStockProbe(tx,org,j,s,src.data.stockRecheckSeconds);
    await put(tx,org,j,s);return out;
   });
   if(reply.issue)return stop(reply.issue);
@@ -278,7 +300,7 @@ async function planStockProbe(tx:Tx,org:string,j:Job,s:State,delaySeconds:number
 // This tool schedules a qualified warehouse read only; no outreach or commercial action follows from the timer itself.
 export async function caseScheduleWarehouseRead(tx:Tx,org:string,j:Job,version:string){
  const s=await loadState(tx,j),src=await source(tx,org,j);
- if(!src.data||!s||src.version!==version||s.sourceVersion!==version||!s.unknownStockCount||s.remainingInputs||s.uncheckedRows||s.boundStockDraft||s.probe||(s.probeRounds??0)>=2)return {ok:false,code:"WAREHOUSE_RECHECK_NOT_CURRENT"};
+ if(!src.data||!s||src.version!==version||s.sourceVersion!==version||!s.unknownStockCount||s.sourceAccountingUnverified||s.remainingInputs||s.uncheckedRows||s.boundStockDraft||s.probe||(s.probeRounds??0)>=2)return {ok:false,code:"WAREHOUSE_RECHECK_NOT_CURRENT"};
  await planStockProbe(tx,org,j,s,src.data.stockRecheckSeconds);if(!s.probe)return {ok:false,code:"WAREHOUSE_RECHECK_NOT_AUTHORIZED"};
  await put(tx,org,j,s);return {ok:true,code:"WAREHOUSE_RECHECK_SCHEDULED"};
 }

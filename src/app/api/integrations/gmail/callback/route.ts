@@ -11,8 +11,8 @@ import { enqueueJob } from "@/lib/workflow/jobs";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-function back(error: string, split = false) {
-  return NextResponse.redirect(`${env.APP_URL}/settings?error=${encodeURIComponent(error)}${split ? "#email" : "#integrations"}`);
+function back(error: string, split = false, onboarding = false) {
+  return NextResponse.redirect(`${env.APP_URL}${onboarding?"/onboarding":"/settings"}?error=${encodeURIComponent(error)}${onboarding||split?"#email":"#integrations"}`);
 }
 
 export async function GET(request: Request) {
@@ -33,8 +33,9 @@ export async function GET(request: Request) {
   if (!verified.ok) return back(verified.error);
   const { mailboxRole, verifier, intent, expectedEmail, expectedBinding, nonce } = verified.data;
   const split = Boolean(mailboxRole);
-  if (url.searchParams.has("error")) return back("Gmail permission was not granted. Try again from Settings.", split);
-  if (!code) return back("Google did not return an authorisation code. Please start again.", split);
+  const onboarding=verified.data.returnTo==="onboarding";
+  if (url.searchParams.has("error")) return back("Gmail permission was not granted. Try connecting again.", split, onboarding);
+  if (!code) return back("Google did not return an authorisation code. Please start again.", split, onboarding);
 
   const saved = await runWithTenant(
     { organizationId: user.organizationId, userId: user.id, source: "internal" },
@@ -68,6 +69,6 @@ export async function GET(request: Request) {
       return result;
     },
   );
-  if (!saved.ok) return back(saved.error, split);
-  return NextResponse.redirect(`${env.APP_URL}/settings?saved=1${split ? "#email" : "#integrations"}`);
+  if (!saved.ok) return back(saved.error, split, onboarding);
+  return NextResponse.redirect(`${env.APP_URL}${onboarding?"/onboarding":"/settings"}?saved=1${onboarding||split?"#email":"#integrations"}`);
 }

@@ -8,7 +8,7 @@ import {nativeCommercialConsentKey,nativeCommercialPreview,nativeCommercialTerms
 import {saveSourcingPolicy} from "../src/lib/unattended/policy";
 import {readWorkspaceAutomationReadiness} from "../src/lib/automation/workspaceReadiness";
 import {setVerifiedOutreachPolicy,nativeSupplierOutreachSetup} from "../src/lib/procurement/durableOutreachOwner";
-import {STANDING_OUTREACH_POLICY_KEY,standingOutreachPolicySchema} from "../src/lib/procurement/durableOutreachGrant";
+import {STANDING_OUTREACH_POLICY_KEY,standingOutreachPolicySchema,UNTIL_REVOKED_EXPIRY,activePreliminaryPolicy,activeReminderPolicy} from "../src/lib/procurement/durableOutreachGrant";
 
 const tenant=<T>(id:string,fn:()=>Promise<T>)=>runWithTenant({organizationId:id,source:"test"},fn);
 const fence=()=>{expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");};
@@ -126,4 +126,34 @@ it("one normal owner confirmation activates only bounded nonbinding RFQs and sep
  expect(await nativeSupplierOutreachSetup(actor)).toMatchObject({status:"PAUSED"});
  expect(await tenant(org,()=>db.sourcingPolicy.findFirstOrThrow({where:{organizationId:org}}))).toMatchObject({customerQuotingEnabled:false,purchasingEnabled:false});
  expect(await tenant(org,()=>db.outboundMessage.count())).toBe(0);expect(await tenant(org,()=>db.approval.count())).toBe(0);
+},60000);
+
+it("requires explicit owner choice and matching audit for until-revoked authority; revocation stops both initial and reminder grants",async()=>{
+ fence(); const actor=await workspace(),org=actor.organizationId;
+ await box(org,"SALES"); const proc=await box(org,"PROCUREMENT");
+ await tenant(org,()=>saveSourcingPolicy({outreachEnabled:true,negotiationEnabled:true,followUpEnabled:true,maxNegotiationRounds:1},{id:actor.id}));
+ await tenant(org,()=>db.pricingRule.create({data:{organizationId:org,scope:"GLOBAL",type:"PERCENT_MARKUP",value:12,isActive:true}}));
+ const reading=await nativeReadingPreview(actor);expect(await provisionNativeReading(actor,reading!.stamp,true)).toBe("READY");
+ const current=await nativeCommercialPreview(actor);expect(await provisionNativeCommercialConsent(actor,form(current!.stamp))).toBe("READY");
+ const request=new FormData();for(const [k,v] of Object.entries({mode:"enable",mailboxConnectionId:proc.id,maxRecipientsPerEnquiry:"12",maxSendsPerEnquiry:"48",maxSendsPerDay:"1000",validDays:"30",confirm:"yes",preliminaryOptions:"yes",negotiation:"yes",reminder:"yes",reminderDelayHours:"12",activateSupplierAutomation:"yes"}))request.set(k,v);
+ const saved=()=>tenant(org,()=>db.appSetting.findFirstOrThrow({where:{organizationId:org,key:STANDING_OUTREACH_POLICY_KEY}}));
+ const get=async()=>standingOutreachPolicySchema.parse(JSON.parse((await saved()).value));
+ const preliminary=()=>tenant(org,()=>db.$transaction(tx=>activePreliminaryPolicy(tx,org)));
+ const reminder=()=>tenant(org,()=>db.$transaction(tx=>activeReminderPolicy(tx,org)));
+ expect(await setVerifiedOutreachPolicy(actor,request)).toMatchObject({ok:true,enabled:true});
+ const fixed=await get();expect(fixed.untilRevoked).toBeUndefined();expect(Date.parse(fixed.expiresAt)-Date.parse(fixed.issuedAt)).toBe(30*86400000);
+ expect(standingOutreachPolicySchema.safeParse({...fixed,expiresAt:UNTIL_REVOKED_EXPIRY}).success).toBe(false);
+ // A database-only attempt to extend a timed grant cannot establish lifetime authority.
+ const forged={...fixed,expiresAt:UNTIL_REVOKED_EXPIRY,untilRevoked:true};
+ await tenant(org,()=>db.appSetting.updateMany({where:{organizationId:org,key:STANDING_OUTREACH_POLICY_KEY},data:{value:JSON.stringify(forged)}}));
+ expect(await preliminary()).toBeNull();expect(await reminder()).toBeNull();expect(await nativeSupplierOutreachSetup(actor)).toMatchObject({status:"NEEDS_AUTHORIZATION"});
+ request.set("duration","until-revoked");
+ expect(await setVerifiedOutreachPolicy({...actor,role:"STAFF"},request)).toMatchObject({ok:false});
+ expect(await setVerifiedOutreachPolicy(actor,request)).toMatchObject({ok:true,enabled:true});
+ const ongoing=await get();expect(ongoing).toMatchObject({untilRevoked:true,expiresAt:UNTIL_REVOKED_EXPIRY,maxRecipientsPerEnquiry:12,maxSendsPerEnquiry:48,maxSendsPerDay:1000});
+ expect(await preliminary()).not.toBeNull();expect(await reminder()).not.toBeNull();
+ expect(await nativeSupplierOutreachSetup(actor)).toMatchObject({status:"AUTHORIZED",untilRevoked:true,negotiation:true,reminderDelayHours:12});
+ const revoke=new FormData();revoke.set("mode","revoke");expect(await setVerifiedOutreachPolicy(actor,revoke)).toMatchObject({ok:true,enabled:false});
+ expect(await preliminary()).toBeNull();expect(await reminder()).toBeNull();expect(await nativeSupplierOutreachSetup(actor)).toMatchObject({status:"NEEDS_AUTHORIZATION"});
+ expect(await tenant(org,()=>db.outboundMessage.count())).toBe(0);
 },60000);

@@ -22,6 +22,11 @@ function validState() {
 }
 
 describe("Microsoft OAuth", () => {
+  it("preserves the fixed onboarding destination inside the signed owner-bound state",()=>{
+    const cookie=createMicrosoftOAuthState({...STATE_INPUT,mailboxRole:"PROCUREMENT",returnTo:"onboarding"});
+    expect(verifyMicrosoftOAuthState({...STATE_INPUT,cookieValue:cookie.cookieValue,returnedState:cookie.state})).toMatchObject({ok:true,data:{returnTo:"onboarding",mailboxRole:"PROCUREMENT"}});
+    expect(verifyMicrosoftOAuthState({...STATE_INPUT,cookieValue:cookie.cookieValue,returnedState:cookie.state,userId:"other"}).ok).toBe(false);
+  });
   it("requests read-only scopes initially and Mail.Send only when sending is enabled", () => {
     expect([...MICROSOFT_READ_SCOPES]).toEqual([
       "openid",

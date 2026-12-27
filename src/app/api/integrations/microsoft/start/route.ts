@@ -21,12 +21,13 @@ export const dynamic = "force-dynamic";
 export async function GET(request: Request) {
   const user = await requireOwner();
   const url = new URL(request.url);
+  const returnTo=url.searchParams.get("returnTo")==="onboarding"?"onboarding" as const:undefined;
 
   if (!microsoftConfigured()) {
     return NextResponse.redirect(
-      `${env.APP_URL}/settings?error=${encodeURIComponent(
+      `${env.APP_URL}${returnTo?"/onboarding":"/settings"}?error=${encodeURIComponent(
         "Outlook sign-in is not available yet. The platform administrator must configure the Microsoft application.",
-      )}#integrations`,
+      )}${returnTo?"#email":"#integrations"}`,
     );
   }
 
@@ -36,7 +37,7 @@ export async function GET(request: Request) {
   const mailboxRole = normalizedRole === "SALES" || normalizedRole === "PROCUREMENT" ? normalizedRole : null;
   if (mailboxParam !== null && !mailboxRole) {
     return NextResponse.redirect(
-      `${env.APP_URL}/settings?error=${encodeURIComponent("Choose Sales or Procurement for this Outlook connection.")}#integrations`,
+      `${env.APP_URL}${returnTo?"/onboarding":"/settings"}?error=${encodeURIComponent("Choose Sales or Procurement for this Outlook connection.")}${returnTo?"#email":"#integrations"}`,
     );
   }
   const { state, cookieValue, challenge } = createMicrosoftOAuthState({
@@ -44,6 +45,7 @@ export async function GET(request: Request) {
     userId: user.id,
     intent,
     mailboxRole,
+    ...(returnTo ? {returnTo} : {}),
   });
 
   const store = await cookies();

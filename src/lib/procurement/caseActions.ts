@@ -10,7 +10,8 @@ import {procurementToolSpec,intakeToolSpecs,stockCostTool,stockDraftTool,supplie
 import type {CaseFrame,Pick,Reply,Receipt,Scope,ToolSpec} from "./casePlanner";
 import {enrollNativeCaseStep,type CaseStep} from "./caseStep";
 import {parseJson} from "../json";
-import {caseOriginalGrantKey,caseOriginalEvidenceTool,inspectCaseOriginal} from "./caseOriginalEvidence";
+import {approvedOfficeDemand} from "./responsesDemandOffice";
+import {authorizeCaseOriginalSelection,caseOriginalGrantKey,caseOriginalEvidenceTool,inspectCaseOriginal} from "./caseOriginalEvidence";
 import {caseDispositionTool,recordCaseDisposition,caseTriageKey} from "./caseTriage";
 import {db} from "../db";
 import {readVerifiedPausedSalesConsent} from "./existingTenantIntakePolicy";
@@ -30,7 +31,7 @@ export type Recent={file?:FileObservation;targetLines?:string[];event:string;ver
 export type Memory={modelRateLimit?:{failures:number;jobId?:string;proof?:string;notBefore?:number;expiresAt?:number;exhausted?:boolean};files?:FileObservation[];pending?:import("./caseRecovery").Pending;restore?:import("./caseRecovery").Pending;revision:number;version:string;calls:number;charge:number;last:string;history:Recent[];claim?:string;held?:boolean;resultKey?:string;eventFingerprint?:string;lastWake?:string;lastProof?:string;reads?:Record<string,string>;lastGovernorVersion?:string};
 export const hash=(v:string)=>createHash("sha256").update(v).digest("hex");
 const warehouseTimer:ToolSpec={type:"function",name:"schedule_warehouse_recheck",description:"Schedule one delayed, source-bound warehouse recheck for lines with unknown stock. A warehouse timer does not authorize sourcing or sending.",strict:true,parameters:{type:"object",properties:{},required:[],additionalProperties:false}};
-type Stored={calls?:number;nextAt?:string;boundMedia?:Record<string,string>;unknownStockCount?:number;probe?:unknown;probeRounds?:number;sourceVersion?:string;read?:boolean;demand?:boolean;stock?:boolean;pricedStock?:string;researched?:boolean;ranked?:string;rfq?:boolean;boundStockDraft?:string;uncheckedRows?:number;remainingInputs?:number};
+type Stored={calls?:number;nextAt?:string;boundMedia?:Record<string,string>;unknownStockCount?:number;probe?:unknown;probeRounds?:number;sourceVersion?:string;read?:boolean;demand?:boolean;stock?:boolean;pricedStock?:string;researched?:boolean;ranked?:string;rfq?:boolean;boundStockDraft?:string;uncheckedRows?:number;remainingInputs?:number;sourceAccountingUnverified?:boolean};
 import {restrictToRevisedRead,type NewRevisionRead} from "./caseCommercialRevision";
 import {protectBoundQuote} from "./caseIssuedQuote";
 import {caseWaitProofs,parkForPendingOwnerDecision,parkForVerifiedCounterRevision,parkForBoundCustomerQuote} from "./caseWait";
@@ -65,7 +66,7 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
   if(tableIncomplete){s.stock=false;s.researched=false;s.ranked=undefined;s.pricedStock=undefined;}
  }
 
- const f:CaseFrame={revision:m.revision,events:[],operations:[],facts:{recent:m.history.slice(-18),waitCorrectionPending:m.last==="UNSUPPORTED_WAIT",remainingSourceRows:s.remainingInputs??null,uncheckedStock:s.uncheckedRows??null}};
+ const f:CaseFrame={revision:m.revision,events:[],operations:[],facts:{recent:m.history.slice(-18),waitCorrectionPending:m.last==="UNSUPPORTED_WAIT",remainingSourceRows:s.sourceAccountingUnverified?(s.remainingInputs||null):s.remainingInputs??null,sourceAccountingUnverified:!!s.sourceAccountingUnverified,uncheckedStock:s.uncheckedRows??null}};
  const add=(id:string,version:string,lane:"request"|"supplier"|"buyer",tools:Record<string,unknown>[])=>{
   if(!f.events.some(e=>e.id===id&&e.version===version&&e.lane===lane))f.events.push({id,version,lane});for(const spec of tools){const n=String(spec.name);
    f.operations.push({eventId:id,spec:spec as ToolSpec,effect:n==="prepare_and_queue_rfq"||n==="prepare_and_queue_preliminary_options"||n==="plan_and_queue_negotiation"||n==="ask_supplier_clarification"?"outbound":/^(read_|get_|inspect_)/.test(n)?"read":"write"});}
@@ -74,7 +75,18 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
  const originalGrant=src.data.attachments.length?(await tx.appSetting.findFirst({where:{organizationId:tenant,key:caseOriginalGrantKey(src.data.sourceId)},select:{value:true}}))?.value:null;
  const grantSig=hash(originalGrant??"NONE");
  const pendingMedia=src.data.triage==="DEMAND"?src.data.attachments.filter(a=>s.boundMedia?.[a.id]!==a.sha256&&!m.history.some(r=>r.event===src.data!.sourceId&&r.version===src.version&&r.action==="inspect_original_attachment"&&r.ok&&["ORIGINAL_VERIFIED_DECORATION","ORIGINAL_VERIFIED_REFERENCE"].includes(r.code??"")&&(r.code!=="ORIGINAL_VERIFIED_REFERENCE"||m.files?.some(f=>f.id===a.id&&f.sha===a.sha256&&f.grant===grantSig&&f.code===r.code))&&r.refs[0]===src.data!.sourceId&&r.refs[1]===a.id&&r.refs[2]===a.sha256)).map(a=>a.id):[];
- const ready=!tableIncomplete&&!s.uncheckedRows&&!s.remainingInputs&&!pendingMedia.length;
+ // Recover an old falsely cleared cursor (or an unavailable source proof)
+ // from the exact authorized sole workbook before exposing commercial tools.
+ const workbook=src.data.attachments.length===1?src.data.attachments[0]:null;
+ if(src.data.triage==="DEMAND"&&workbook?.mediaType==="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"&&(!src.data.body.trim()||soleBuyerWorkbookCover(src.data))&&s.read&&s.demand&&(s.sourceAccountingUnverified||pendingMedia.includes(workbook.id)&&!s.remainingInputs)){
+  const authority=await authorizeCaseOriginalSelection(tenant,enq,src.data,workbook,tx);
+  const office=authority?.mode==="CURRENT_ENQUIRY_ORIGINAL_WITH_EMBEDDED_DATA"?await approvedOfficeDemand(tenant,enq,src.data,true,tx):null;
+  if(office){const current=await sourceWorklist(tx,tenant,enq,src.data,null,office);s.remainingInputs=current.remainingSourceLineCount;s.uncheckedRows=current.uncheckedLineCount;s.sourceAccountingUnverified=false;}
+  else s.sourceAccountingUnverified=true;
+  f.facts.remainingSourceRows=s.sourceAccountingUnverified?(s.remainingInputs||null):s.remainingInputs??null;
+  f.facts.sourceAccountingUnverified=!!s.sourceAccountingUnverified;f.facts.uncheckedStock=s.uncheckedRows??null;
+ }
+ const ready=!tableIncomplete&&!s.sourceAccountingUnverified&&!s.uncheckedRows&&!s.remainingInputs&&!pendingMedia.length;
  const canTime=!!s.unknownStockCount&&ready&&!s.probe&&(s.probeRounds??0)<2&&!s.boundStockDraft;
  const files=src.data.attachments.map(a=>{const r=m.files?.find(x=>x.id===a.id&&x.sha===a.sha256&&x.grant===grantSig);return {id:a.id,sha256:a.sha256,code:r?.code??"UNINSPECTED"}});
  const retryableFiles=files.filter(a=>!["ORIGINAL_NO_SAFE_VIEW","ORIGINAL_FORMAT_MISMATCH","ORIGINAL_INTEGRITY_MISMATCH","ORIGINAL_FORMAT_NOT_SUPPORTED","ORIGINAL_SIZE_OUTSIDE_LIMIT"].includes(a.code));
@@ -103,24 +115,24 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
  // exclusion). A readable first page alone is not an accepted complete demand.
  const pairPending=src.data.attachments.length===2&&src.data.attachments.every(a=>["image/png","image/jpeg"].includes(a.mediaType))&&pendingMedia.length>0;
  if(pairPending)f.operations=f.operations.filter(o=>o.eventId===src.data!.sourceId&&pausedIntakeActions.has(o.spec.name));
- if(paused||src.data.headerContentOnly){
+ if(paused||src.data.headerContentOnly||src.data.layoutContentOnly){
   // Isolated source-only frame.  In particular, do not even query supplier/reply,
   // stock quantity, pricing, approval, outreach or scheduled warehouse facts.
   f.operations=f.operations.filter(o=>o.eventId===src.data!.sourceId&&pausedIntakeActions.has(o.spec.name));
   f.events=f.events.filter(e=>e.id===src.data!.sourceId&&e.lane==="request");
-  const complete=triage==="DEMAND"&&!!s.demand&&s.remainingInputs===0&&!tableIncomplete&&!pendingMedia.length;
-  f.facts={pausedIntake:!!paused,headerContentOnly:src.data.headerContentOnly,pausedIntakeComplete:complete,triage,remainingSourceRows:s.remainingInputs??null,
+  const complete=triage==="DEMAND"&&!!s.demand&&!s.sourceAccountingUnverified&&s.remainingInputs===0&&!tableIncomplete&&!pendingMedia.length;
+  f.facts={pausedIntake:!!paused,headerContentOnly:src.data.headerContentOnly,layoutContentOnly:src.data.layoutContentOnly,pausedIntakeComplete:complete,triage,remainingSourceRows:s.sourceAccountingUnverified?(s.remainingInputs||null):s.remainingInputs??null,sourceAccountingUnverified:!!s.sourceAccountingUnverified,
    originalInspections:files,originalGrant:grantSig,unresolvedOriginals:pendingMedia,
    recent:m.history.filter(h=>h.event===src.data!.sourceId&&h.version===src.version&&pausedIntakeActions.has(h.action)).slice(-18)};
   if(complete)f.operations=[];
   f.waits=[];
-  f.authorizationStamp=hash(JSON.stringify([paused?.consentDigest??"HEADER_CONTENT_ONLY",paused?.pausedAt??null,src.data.sourceId,src.version,grantSig,src.data.allowDocumentProcessing,src.data.allowImageProcessing,f.events,...(src.data.headerContentOnly?["HEADER_CONTENT_ONLY"]:[])]));
+  f.authorizationStamp=hash(JSON.stringify([paused?.consentDigest??"HEADER_CONTENT_ONLY",paused?.pausedAt??null,src.data.sourceId,src.version,grantSig,src.data.allowDocumentProcessing,src.data.allowImageProcessing,f.events,...(src.data.headerContentOnly?["HEADER_CONTENT_ONLY"]:[]),...(src.data.layoutContentOnly?["LAYOUT_CONTENT_ONLY"]:[])]));
   return f;
  }
  const rows=!tableIncomplete&&(!triage||triage==="DEMAND")&&s.demand?await tx.enquiryItem.findMany({where:{organizationId:tenant,enquiryId:enq,retiredAt:null,sourceKey:{startsWith:"responses:"+src.data.sourceId+":"}},select:{id:true,lineNo:true,description:true,unit:true,extractedJson:true,matchedStockJson:true},orderBy:{lineNo:"asc"},take:81}):[];
  const stockRows=rows.slice(0,80).map(r=>{const v=parseJson<{sourceVersion?:string;coverage?:{status?:string;fromStock?:number|null;toSource?:number|null;checkedAt?:string;basis?:string;requiredSourcingQty?:number}}>(r.matchedStockJson,{});return {lineId:r.id,lineNo:r.lineNo,...(v.sourceVersion===src.version&&v.coverage?{status:v.coverage.status,fromStock:v.coverage.fromStock,toSource:v.coverage.toSource,checkedAt:v.coverage.checkedAt,basis:v.coverage.basis,...(v.coverage.basis==="SOURCING_FIRST_POLICY"?{requiredSourcingQty:v.coverage.requiredSourcingQty}:{})}:{status:"UNCHECKED"})}});
  if(src.data.repairResearchOnly){
-  const exact=triage==="DEMAND"&&s.read&&s.demand&&s.remainingInputs===0&&!pendingMedia.length&&rows.length>0&&rows.length<=40&&rows.length===stockRows.length;
+  const exact=triage==="DEMAND"&&s.read&&s.demand&&!s.sourceAccountingUnverified&&s.remainingInputs===0&&!pendingMedia.length&&rows.length>0&&rows.length<=40&&rows.length===stockRows.length;
   const unchecked=stockRows.filter(r=>r.status==="UNCHECKED").map(r=>r.lineId);
   const history=m.history.filter(h=>h.event===src.data!.sourceId&&h.version===src.version&&["get_inventory_coverage","research_supplier_candidates"].includes(h.action));
   const researches=history.filter(h=>h.ok&&h.action==="research_supplier_candidates"&&h.code==="PRELIMINARY_RESEARCH_ONLY");

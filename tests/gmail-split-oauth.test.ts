@@ -82,6 +82,12 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Gmail role OAuth state", () => {
+  it("preserves the fixed onboarding destination only inside authenticated state",()=>{
+    const input={organizationId:"org-1",userId:"owner-1",intent:"read" as const,mailboxRole:"SALES" as const,expectedEmail:salesEmail,returnTo:"onboarding" as const};
+    const cookie=createGmailOAuthState(input);
+    expect(verifyGmailOAuthState({...input,cookieValue:cookie.cookieValue,returnedState:cookie.state})).toMatchObject({ok:true,data:{returnTo:"onboarding",mailboxRole:"SALES"}});
+    expect(verifyGmailOAuthState({...input,cookieValue:cookie.cookieValue,returnedState:cookie.state,userId:"owner-2"}).ok).toBe(false);
+  });
   it("ties role/address, owner, tenant and PKCE to a signed state", () => {
     const request = { organizationId: "org-1", userId: "owner-1" };
     const cookie = createGmailOAuthState({

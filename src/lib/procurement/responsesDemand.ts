@@ -148,9 +148,9 @@ export async function sourceWorklist(tx:Tx,org:string,enquiryId:string,src:Curre
   const claimed=bodyScope.claimed.has(e.sourceLine);
   const bodyProof=!legacyOwner&&!e.office&&!e.raster&&(!claimed||bodyScope.anchors.has(e.sourceLine))&&validStoredBodyProof(bodyScope.anchors.get(e.sourceLine),e.bodyContinuationLines,e.bodyTableProof,e.inlineRequestProof)&&matchesTableValues(bodyScope.anchors.get(e.sourceLine),row);
   if(bodyProof)bodyAssigned.add(e.sourceLine);
-  const packetRow=office?.packetScoped?office.rows[e.sourceLine-1]:null;
+  const officeRow=office?.rows[e.sourceLine-1],packetRow=office?.packetScoped?officeRow:null;
   const packetBound=!office?.packetScoped||!!packetRow&&e.office?.sha256===office.sha256&&e.office?.rowDigest===packetRow.digest&&row.description===(packetRow.packetItem?.description??packetRow.cells[1])&&row.quantity===(packetRow.quantityUnstated?null:Number(packetRow.cells[2]))&&row.unit===procurementUnit(packetRow.cells[3]);
-  if(office?e.office?.attachmentId===office.id&&packetBound:raster?e.raster?.attachmentId===raster.id:bodyProof)assigned.add(e.sourceLine);
+  if(office?!!officeRow&&e.office?.attachmentId===office.id&&e.office.sha256===office.sha256&&e.office.rowDigest===officeRow.digest&&packetBound:raster?e.raster?.attachmentId===raster.id:bodyProof)assigned.add(e.sourceLine);
   if(raster?.pair&&e.raster?.pairDigest===raster.pair.digest){
    const f=raster.pair.files.find(x=>x.id===e.raster?.attachmentId&&x.sha256===e.raster?.sha256),proof=f?.rows[e.sourceLine-1];
    if(f&&proof&&row.description===proof.cells[1]&&row.quantity===Number(proof.cells[2].replace(/,/g,""))&&row.unit===procurementUnit(proof.cells[3])){

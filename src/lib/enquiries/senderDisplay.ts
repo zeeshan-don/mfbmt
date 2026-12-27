@@ -57,7 +57,7 @@ export function enquirySenderDisplay(row:SenderDisplayRow,org:string,matches:Mat
  // A conflicting display-name string is not an alias decision. Show the exact
  // source address instead, never choose one of two different identities.
  const a=safeName(m.fromName),b=safeName(c.name),label=a&&b&&a!==b?from:(a||b||from);
- return label+" (unverified sender)";
+ return label;
 }
 export async function enquiryDisplayNames(rows:SenderDisplayRow[],org:string){
  const pending=rows.filter(r=>!safeName(r.customerName)&&!safeName(r.customerPhone)).map(r=>linkedSource(r,org)).filter((r):r is NonNullable<typeof r>=>!!r);

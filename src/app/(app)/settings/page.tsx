@@ -860,7 +860,7 @@ export default async function SettingsPage({
         <Card>
           <CardHeader title="Verified supplier outreach authorization" description="Separate owner permission for nonbinding price requests, optional preliminary clarification and negotiation only. Existing automatic actions never enable this permission." />
           <div className="space-y-3 px-4 py-3 text-xs text-soft">
-            <p><strong>{verifiedOutreachActive ? "Owner authorization active" : "Disabled"}</strong>{verifiedOutreachActive&&verifiedPolicy.success ? " until "+formatDateTime(verifiedPolicy.data.expiresAt,tz) : ""}. Actual sends still depend on current verified recipient, mailbox, source, case grant and budgets.</p>
+            <p><strong>{verifiedOutreachActive ? "Owner authorization active" : "Disabled"}</strong>{verifiedOutreachActive&&verifiedPolicy.success ? (verifiedPolicy.data.untilRevoked?" until you revoke it":" until "+formatDateTime(verifiedPolicy.data.expiresAt,tz)) : ""}. Actual sends still depend on current verified recipient, mailbox, source, case grant and budgets.</p>
             <p>Customer quotations, purchase orders and commitments still require independent approvals. This permission does not raise AI spending limits.</p>
             {verifiedOutreachActive&&verifiedPolicy.success ? <p>Authorized limits: {verifiedPolicy.data.maxRecipientsPerEnquiry} recipients per enquiry, {verifiedPolicy.data.maxSendsPerEnquiry} sends per enquiry, {verifiedPolicy.data.maxSendsPerDay} sends per day.</p> : null}
           </div>
@@ -881,7 +881,8 @@ export default async function SettingsPage({
             <label className="block text-xs text-soft">Sends per day (UTC)
               <input className={inputClass} type="number" min={1} max={1000} name="maxSendsPerDay" defaultValue={30} required />
             </label>
-            <label className="block text-xs text-soft">Authorization days
+            <label className="block text-xs text-soft">Authorization duration<select name="duration" defaultValue="fixed" className={inputClass}><option value="fixed">For a set number of days</option><option value="until-revoked">Until I turn it off</option></select></label>
+            <label className="block text-xs text-soft">Authorization days (for a fixed period only)
               <input className={inputClass} type="number" min={1} max={30} name="validDays" defaultValue={7} required />
             </label>
             <label className="flex items-start gap-2 text-xs text-soft sm:col-span-2"><input type="checkbox" name="preliminaryOptions" value="yes" className="mt-1" /> Also allow Argus to ask verified suppliers for nonbinding product options and missing details before stock or specifications are confirmed, without making a purchase or price commitment. The same sending limits apply.</label>

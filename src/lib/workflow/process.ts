@@ -146,7 +146,10 @@ export async function runNextJob(workerId: string, scope?: JobScope, excludeRese
   // both the long-running worker and the QStash watchdog make them visible for
   // human reconciliation instead of leaving them stuck forever.
   if (!scope) await recoverStaleOutboundClaims();
-  const job = await claimJob(workerId, scope, excludeResearch);
+  let job = await claimJob(workerId, scope, excludeResearch);
+  // Bounded one-time recovery of verified unprocessed HTML-layout intake, on an
+  // otherwise idle queue. Never repeat an already effected procurement case.
+  if(!job&&await (await import("../procurement/neutralLayoutRecovery")).recoverNeutralLayoutCases(scope))job=await claimJob(workerId,scope,excludeResearch);
   if (!job) return { ran: false, jobId: null, outcome: "none" };
   let outcome: JobRunOutcome = "completed";
   const payload = parseJson<Record<string, string>>(job.payloadJson, {});

@@ -223,7 +223,7 @@ export async function readCaseTriage(tx:Tx,org:string,enquiry:string,sourceId:st
  return mark;
 }
 const decisionSchema=z.object({disposition:z.enum(dispositions),sourceQuote:z.string().trim().min(1).max(400)}).strict();
-export const caseDispositionTool={type:"function",name:"record_case_disposition",description:"Classify this current message from its actual source and an exact authored quote. For an empty body and one inspected attachment, use the exact standalone subject requesting a quotation. DEMAND means a new request, not a supplier offer, a reminder or quoted history. MIXED or INSUFFICIENT keeps operations blocked. Never infer a request from an inherited table or signature.",strict:true,parameters:{type:"object",properties:{disposition:{type:"string",enum:dispositions},sourceQuote:{type:"string"}},required:["disposition","sourceQuote"],additionalProperties:false}};
+export const caseDispositionTool={type:"function",name:"record_case_disposition",description:"Classify this current message from its actual source and an exact authored quote. For an empty body and one inspected attachment, use the exact standalone subject requesting a quotation. DEMAND means a new request, not a supplier offer, a reminder or quoted history. MIXED or INSUFFICIENT keeps operations blocked. Never infer a request from an inherited table or signature. Unverified HTML layout content may be classified as NON_DEMAND when the authored text establishes that; possible demand from an unverified layout remains MIXED or INSUFFICIENT, not a product commitment.",strict:true,parameters:{type:"object",properties:{disposition:{type:"string",enum:dispositions},sourceQuote:{type:"string"}},required:["disposition","sourceQuote"],additionalProperties:false}};
 // Caller holds its native claim; the lease, source, existing owner state, consent, and
 // unchanged decision are independently checked. This action creates no commercial records.
 export async function recordCaseDisposition(tx:Tx,org:string,j:Job,source:{sourceId:string;sourceVersion:string;body:string},args:unknown){
@@ -239,7 +239,8 @@ export async function recordCaseDisposition(tx:Tx,org:string,j:Job,source:{sourc
  // a genuine product line must not promote the revision table. Retain the full
  // source for reconciliation, including any mixed/possibly new product rows.
  const revisionEvidence=d.disposition==="DEMAND"?authoredQuoteRevisionEvidence(current.data.body):null;
- const disposition=revisionEvidence?"MIXED":d.disposition;
+ const layoutDemand=current.data.layoutContentOnly&&d.disposition==="DEMAND";
+ const disposition=revisionEvidence||layoutDemand?"MIXED":d.disposition;
  if(current.data.attachments.length&&["DEMAND","NON_DEMAND"].includes(disposition)){
   const row=await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.case.v2:"+j.enquiryId},select:{value:true}});
   const memory=parseJson<{history?:Array<{event?:string;version?:string;action?:string;code?:string;ok?:boolean;refs?:string[]}>}>(row?.value??null,{});
@@ -280,8 +281,8 @@ export async function recordCaseDisposition(tx:Tx,org:string,j:Job,source:{sourc
   }
  }
  await tx.enquiry.update({where:{id:j.enquiryId},data:{classification:active?"RFQ":neg?"BUSINESS_OTHER":"UNCLEAR",customerEmail:verifiedCustomer,deliveryLocation,currency,requestedDeliveryTimeframe,deliveryDate,urgency,status:active?"EXTRACTING":neg?"IGNORED":"NEEDS_REVIEW",requiresReview:!active&&!neg}});
- await tx.sourcingEvent.create({data:{organizationId:org,enquiryId:j.enquiryId,type:"PROC_CASE_DISPOSITION",payloadJson:JSON.stringify({sourceId:source.sourceId,sourceVersion:current.version,disposition,quoteHash,...(deliveryLocation||currency||requestedDeliveryTimeframe?{authoredCommercialTerms:{deliveryLocation,currency,requestedDeliveryTimeframe,deliveryDate}}:{}),...(revisionEvidence?{requestedDisposition:d.disposition,reason:"UNBOUND_AUTHORED_QUOTATION_REVISION"}:{})})}});
- return {ok:true,code:"TRIAGE_"+disposition,...(revisionEvidence?{reason:"UNBOUND_AUTHORED_QUOTATION_REVISION"}:{})};
+ await tx.sourcingEvent.create({data:{organizationId:org,enquiryId:j.enquiryId,type:"PROC_CASE_DISPOSITION",payloadJson:JSON.stringify({sourceId:source.sourceId,sourceVersion:current.version,disposition,quoteHash,...(deliveryLocation||currency||requestedDeliveryTimeframe?{authoredCommercialTerms:{deliveryLocation,currency,requestedDeliveryTimeframe,deliveryDate}}:{}),...(revisionEvidence||layoutDemand?{requestedDisposition:d.disposition,reason:layoutDemand?"UNVERIFIED_CURRENT_HTML_SCHEDULE":"UNBOUND_AUTHORED_QUOTATION_REVISION"}:{})})}});
+ return {ok:true,code:"TRIAGE_"+disposition,...(revisionEvidence||layoutDemand?{reason:layoutDemand?"UNVERIFIED_CURRENT_HTML_SCHEDULE":"UNBOUND_AUTHORED_QUOTATION_REVISION"}:{})};
 }
 // Only the reviewed workbook handoff service calls this inside its transaction after
 // independently validating the existing row identities, pause, owner and no effects.

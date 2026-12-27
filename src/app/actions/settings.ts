@@ -261,11 +261,11 @@ export async function disconnectEmailAction(formData: FormData) {
   redirect("/settings?disconnected=1#integrations");
 }
 
-export async function saveOrganizationAction(formData: FormData) {
+async function saveOrganizationResult(formData: FormData, onboarding:boolean) {
   const user = await authorizeOwner();
-  if (!user) redirect("/login");
+  if (!user) return "/login";
   const existing = await db.organization.findUnique({ where: { id: user.organizationId } });
-  if (!existing) redirect("/settings?error=Your+company+workspace+could+not+be+found.#company");
+  if (!existing) return onboarding?"/onboarding?error=Your+company+workspace+could+not+be+found.":"/settings?error=Your+company+workspace+could+not+be+found.#company";
   const inventoryMode = String(formData.get("inventoryMode") ?? "STOCK_FIRST");
   const data = {
     name: str(formData.get("name")) ?? existing.name,
@@ -303,7 +303,14 @@ export async function saveOrganizationAction(formData: FormData) {
   });
   revalidateOrgPath(user.organizationId, "/settings");
   revalidateOrgPath(user.organizationId, "/onboarding");
-  redirect("/settings?saved=1#company");
+  return onboarding?"/onboarding?saved=company":"/settings?saved=1#company";
+}
+
+export async function saveOrganizationAction(formData:FormData){
+  redirect(await saveOrganizationResult(formData,formData.get("returnTo")==="onboarding"));
+}
+export async function saveOnboardingOrganizationAction(formData:FormData){
+  return saveOrganizationResult(formData,true);
 }
 
 export async function saveProcurementAutomationAction(formData: FormData) {
@@ -429,19 +436,20 @@ export async function removeExcludedContactAction(formData: FormData) {
   redirect("/settings?saved=1#contacts");
 }
 
-export async function savePricingRuleAction(formData: FormData) {
+async function savePricingRuleResult(formData: FormData,onboarding:boolean) {
   const user = await authorizeOwner();
-  if (!user) redirect("/login");
+  if (!user) return "/login";
+  const problem=(message:string)=>onboarding?"/onboarding?error="+encodeURIComponent(message):"/settings?error="+encodeURIComponent(message)+"#pricing";
   const scope = String(formData.get("scope") ?? "GLOBAL");
   const type = String(formData.get("type") ?? "PERCENT_MARKUP");
   const value = Number(String(formData.get("value") ?? "0"));
   if (type === "TARGET_MARGIN" && (!Number.isFinite(value) || value <= 0 || value >= 100)) {
-    redirect("/settings?error=Enter+a+gross+margin+above+0+and+below+100+percent#pricing");
+    return problem("Enter a gross margin above 0 and below 100 percent.");
   }
-  if (!Number.isFinite(value)) redirect("/settings?error=Enter+a+valid+pricing+value#pricing");
+  if (!Number.isFinite(value)) return problem("Enter a valid pricing value.");
   const category = scope === "CATEGORY" ? str(formData.get("category")) : null;
   const customerTier = str(formData.get("customerTier"))?.toUpperCase() ?? null;
-  if (scope === "CATEGORY" && !category) redirect("/settings?error=Choose+a+category+for+this+rule#pricing");
+  if (scope === "CATEGORY" && !category) return problem("Choose a category for this rule.");
 
   await db.pricingRule.create({
     data: {
@@ -462,7 +470,8 @@ export async function savePricingRuleAction(formData: FormData) {
     meta: { scope, type, value, category, customerTier },
   });
   revalidateOrgPath(user.organizationId, "/settings");
-  redirect("/settings?saved=1#pricing");
+  revalidateOrgPath(user.organizationId, "/onboarding");
+  return onboarding?"/onboarding?saved=pricing":"/settings?saved=1#pricing";
 }
 
 export async function togglePricingRuleAction(formData: FormData) {
@@ -475,6 +484,13 @@ export async function togglePricingRuleAction(formData: FormData) {
   }
   revalidateOrgPath(user.organizationId, "/settings");
   redirect("/settings#pricing");
+}
+
+export async function savePricingRuleAction(formData:FormData){
+  redirect(await savePricingRuleResult(formData,formData.get("returnTo")==="onboarding"));
+}
+export async function saveOnboardingPricingRuleAction(formData:FormData){
+  return savePricingRuleResult(formData,true);
 }
 
 export async function deletePricingRuleAction(formData: FormData) {
@@ -671,16 +687,23 @@ export async function retryJobAction(formData: FormData) {
 }
 
 /** Can also be used by an existing owner without changing setup, pause or outreach. */
-export async function authorizeNativeReadingAction(formData: FormData) {
+async function authorizeNativeReadingResult(formData:FormData) {
   const user = await authorizeOwner();
-  if (!user) redirect("/login");
+  if (!user) return "/login";
   const stamp=formData.getAll("readingScope"),confirmed=formData.getAll("authorizeReading");
   if(stamp.length!==1||confirmed.length!==1||typeof stamp[0]!=="string"||confirmed[0]!=="yes"){
-    redirect("/onboarding?reading=denied#business-enquiry-reading");
+    return "/onboarding?reading=denied";
   }
   const result=await provisionNativeReading(user,stamp[0],true);
   revalidateOrgPath(user.organizationId,"/onboarding");
-  redirect("/onboarding?reading="+result.toLowerCase()+"#business-enquiry-reading");
+  return "/onboarding?reading="+result.toLowerCase();
+}
+
+export async function authorizeNativeReadingAction(formData:FormData){
+  redirect(await authorizeNativeReadingResult(formData));
+}
+export async function authorizeOnboardingReadingAction(formData:FormData){
+  return authorizeNativeReadingResult(formData);
 }
 
 /** Separate owner authorization: reads incoming Sales enquiries during this exact pause only. */
@@ -699,20 +722,28 @@ export async function revokePausedSalesReadingAction(){
 
 /** Mark setup complete only after the distinct business-data permission has been resolved.
  * A generic setup submission must not create processor or attachment consent. */
-export async function completeOnboardingAction() {
+async function completeOnboardingResult() {
   const user = await authorizeOwner();
-  if (!user) redirect("/login");
+  if (!user) return "/login";
   const { org, canComplete, splitEmail } = await getOnboardingReadiness();
-  if (!org || !canComplete) redirect("/onboarding?incomplete=1");
+  if (!org || !canComplete || !splitEmail?.distinctIdentities || !splitEmail.intakeReady || !splitEmail.sendingReady) return "/onboarding?incomplete=1";
   const reading=await nativeReadingPreview(user);
-  if(reading?.status==="AUTO_UPGRADE"&&!await restoreVerifiedNativeReadingForSetup(user))redirect("/onboarding?reading=changed#business-enquiry-reading");
-  if(reading?.status!=="READY"&&reading?.status!=="AUTO_UPGRADE")redirect("/onboarding?reading=needed#business-enquiry-reading");
-  if(splitEmail&&(await nativeCommercialPreview(user))?.status!=="READY")redirect("/onboarding?commercial=needed#commercial-draft-preparation");
-  if(splitEmail&&(await nativeSupplierOutreachSetup(user)).status!=="AUTHORIZED")redirect("/onboarding#supplier-sending-permission");
+  if(reading?.status==="AUTO_UPGRADE"&&!await restoreVerifiedNativeReadingForSetup(user))return "/onboarding?reading=changed";
+  if(reading?.status!=="READY"&&reading?.status!=="AUTO_UPGRADE")return "/onboarding?reading=needed";
+  if(splitEmail&&(await nativeCommercialPreview(user))?.status!=="READY")return "/onboarding?commercial=needed";
+  const supplier=await nativeSupplierOutreachSetup(user);
+  if(supplier.status!=="AUTHORIZED"||!supplier.negotiation||!supplier.reminderDelayHours)return "/onboarding?outreach=needed";
   await db.organization.updateMany({where:{id:org.id,onboardingCompletedAt:null,status:"ACTIVE"},data:{onboardingCompletedAt:new Date()}});
   await writeAudit({actorId:user.id,actorLabel:user.name,action:"onboarding.completed",entityType:"Organization",entityId:org.id});
   revalidateOrgPath(user.organizationId,"/onboarding");
-  redirect("/onboarding");
+  return "/";
+}
+
+export async function completeOnboardingAction(){
+  redirect(await completeOnboardingResult());
+}
+export async function completeOnboardingSetupAction(){
+  return completeOnboardingResult();
 }
 
 export async function disconnectMailboxConnectionAction(formData: FormData) {
