@@ -47,12 +47,12 @@ describe("native commercial source literal variations (no inferred commitment)",
   expect(proseSupplierOffer(body+"\n50,000 pieces at AED 0.46 each.",line,3)).toBeNull();
  });
  it("requires exact issued quote or complete direct-parent acceptance with no extra terms",()=>{
-  for(const speech of ["Confirmed. Please proceed.","Approved.","We accept your quotation.","Please arrange delivery.","Kindly proceed with the order."]){
+  for(const speech of ["Confirmed. Please proceed.","Confirmed, please proceed.","Approved. Arrange delivery.","Approved; kindly arrange delivery.","Approved.","We accept your quotation.","We accept your quotation. Please arrange delivery.","Please arrange delivery.","Kindly proceed with the order."]){
    expect(wholeIssuedQuoteAcceptance(speech,"QT-2026-0001",1,true)).toBe(true);
    expect(wholeIssuedQuoteAcceptance(speech,"QT-2026-0001",1,false)).toBe(false);
   }
   expect(wholeIssuedQuoteAcceptance("We accept quotation QT-2026-0001 v1 in full as issued.","QT-2026-0001",1,false)).toBe(true);
-  for(const message of ["Approved subject to 10% discount.","Approved. Deliver tomorrow.","Not approved.","Please proceed with 5 pieces only.","We accept quotation QT-2026-0001 v2 in full as issued.","Please find our purchase order attached."])expect(wholeIssuedQuoteAcceptance(message,"QT-2026-0001",1,true)).toBe(false);
+  for(const message of ["Approved subject to 10% discount.","Approved. Deliver tomorrow.","Confirmed, please proceed if stock available.","Approved; arrange delivery by tomorrow.","Confirmed, please proceed with 5 pieces only.","Approved, arrange delivery free of charge.","Approved, pending payment confirmation.","Not approved.","Please proceed with 5 pieces only.","We accept quotation QT-2026-0001 v2 in full as issued.","Please find our purchase order attached."])expect(wholeIssuedQuoteAcceptance(message,"QT-2026-0001",1,true)).toBe(false);
   expect(buyerPurchaseCover("Please find our purchase order attached.")).toBe(true);
   expect(buyerPurchaseCover("Please find our purchase order attached, but deliver tomorrow.")).toBe(false);
  });

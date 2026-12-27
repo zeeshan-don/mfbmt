@@ -19,5 +19,10 @@ export function wholeIssuedQuoteAcceptance(body:string,quoteNumber:string,versio
  // A complete, unconditional speech act only: no arbitrary suffix is ignored.
  // No price, date, revised quantity, condition, or attachment is introduced.
  const accepted="(?:(?:we|i) (?:accept|approve) (?:your|the) (?:quotation|quote|offer)(?: in full| as issued)?|(?:confirmed|approved|accepted)|(?:please|kindly) (?:proceed(?: with (?:the|our) order)?|arrange delivery))";
- return new RegExp("^"+accepted+"[.!]?(?: +(?:please|kindly) proceed(?: with (?:the|our) order)?[.!]?)?$","i").test(plain);
+ // Permit equivalent punctuation between a complete acceptance and an
+ // ordinary execution request. The entire authored text must still match;
+ // a condition, changed quantity, price, date, or new delivery term cannot
+ // be silently discarded. The caller has already verified issued context.
+ const execution="(?:(?:please|kindly) )?(?:proceed(?: with (?:the|our) order)?|arrange delivery)";
+ return new RegExp("^"+accepted+"(?:[.!]?|[.!;,]? +"+execution+"[.!]?)$","i").test(plain);
 }
