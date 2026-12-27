@@ -151,6 +151,7 @@ export async function runNextJob(workerId: string, scope?: JobScope, excludeRese
   // otherwise idle queue. Never repeat an already effected procurement case.
   if(!job&&await (await import("../procurement/neutralLayoutRecovery")).recoverNeutralLayoutCases(scope))job=await claimJob(workerId,scope,excludeResearch);
   if(!job&&!excludeResearch&&await (await import("../procurement/preliminaryPublicWaitingRecovery")).recoverPreliminaryPublicWaitingCases(scope))job=await claimJob(workerId,scope,excludeResearch);
+  if(!job&&!excludeResearch)await (await import("../procurement/preliminaryPendingDispatchRecovery")).resumePreliminaryPendingDispatch(scope);
   if (!job) return { ran: false, jobId: null, outcome: "none" };
   let outcome: JobRunOutcome = "completed";
   const payload = parseJson<Record<string, string>>(job.payloadJson, {});

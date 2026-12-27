@@ -13,6 +13,7 @@ import {nativeReadingPreview,provisionNativeReading} from "../src/lib/procuremen
 import {setVerifiedOutreachPolicy} from "../src/lib/procurement/durableOutreachOwner";
 import {ingestInboundMessage,processInboundMessage} from "../src/lib/workflow/enquiry";
 import {runNextJob} from "../src/lib/workflow/process";
+import {enqueueJob} from "../src/lib/workflow/jobs";
 import {recoverPreliminaryPublicWaitingCases} from "../src/lib/procurement/preliminaryPublicWaitingRecovery";
 import {configureRecordingTransport,getRecordedTransportMessages,resetRecordedTransportMessages} from "../src/lib/unattended/transport";
 
@@ -23,7 +24,7 @@ it("production-shaped absent web flag, hosted flag disabled and missing fee: nat
  const sales="sales@waiting-recovery.invalid",proc="procurement@waiting-recovery.invalid",subject="Please quote attached workbook";
  const expected=Array.from({length:19},(_,i)=>[i+1,["Gate","Ball","Check","Globe","Butterfly"][i%5]+" valve DN"+(25+i*5)+" SS316 API 600",i+1,""]);
  const b=new ExcelJS.Workbook(),sheet=b.addWorksheet("Requested items");sheet.addRows([["Line","Product description","Quantity","Unit"],...expected]);const bytes=Buffer.from(await b.xlsx.writeBuffer());
- for(const [k,v] of Object.entries({ARGUS_RESPONSES_ENABLED:"1",ARGUS_AGENT_FIRST_ENABLED:"1",ARGUS_RESPONSES_MODEL:"gpt-6.2-sol",ARGUS_RESPONSES_API_KEY:"fixture-only",ARGUS_RESPONSES_INPUT_USD_PER_M:"2",ARGUS_RESPONSES_OUTPUT_USD_PER_M:"10",ARGUS_RESPONSES_MAX_TURNS:"16",ARGUS_RESPONSES_MAX_CALLS:"24",ARGUS_RESPONSES_PUBLIC_SEARCH:"0",ARGUS_RESPONSES_SEARCH_FEE_USD:"",WEB_SEARCH_PROVIDER:"tavily",TAVILY_API_KEY:""}))vi.stubEnv(k,v);
+ for(const [k,v] of Object.entries({ARGUS_RESPONSES_ENABLED:"1",ARGUS_AGENT_FIRST_ENABLED:"1",ARGUS_RESPONSES_MODEL:"gpt-6.2-sol",ARGUS_RESPONSES_API_KEY:"fixture-only",ARGUS_RESPONSES_INPUT_USD_PER_M:"2",ARGUS_RESPONSES_OUTPUT_USD_PER_M:"10",ARGUS_RESPONSES_MAX_TURNS:"16",ARGUS_RESPONSES_MAX_CALLS:"24",ARGUS_NATIVE_SPEND_TRACK_ONLY:"1",ARGUS_NATIVE_CAP_ORGANIZATION_IDS:",",ARGUS_RESPONSES_PUBLIC_SEARCH:"0",ARGUS_RESPONSES_SEARCH_FEE_USD:"",WEB_SEARCH_PROVIDER:"tavily",TAVILY_API_KEY:""}))vi.stubEnv(k,v);
  const prior={WEB_SEARCH_PROVIDER:env.WEB_SEARCH_PROVIDER,TAVILY_API_KEY:env.TAVILY_API_KEY,SERPER_API_KEY:env.SERPER_API_KEY,BRAVE_SEARCH_API_KEY:env.BRAVE_SEARCH_API_KEY};Object.assign(env,{WEB_SEARCH_PROVIDER:"tavily",TAVILY_API_KEY:"",SERPER_API_KEY:"",BRAVE_SEARCH_API_KEY:""});
  resetRecordedTransportMessages();configureRecordingTransport({mode:"record"});
  const steps=["read_request","inspect_original_attachment","record_case_disposition","save_extracted_demand","get_inventory_coverage","research_supplier_candidates","schedule_warehouse_recheck","research_public_supplier_leads","wait"];
@@ -113,7 +114,7 @@ it("production-shaped absent web flag, hosted flag disabled and missing fee: nat
   recoveryMode=true;
   const outcomes=await Promise.all([runNextJob("rollout-worker-one",scope),runNextJob("rollout-worker-two",scope)]);
   expect(outcomes.filter(x=>x.ran&&x.outcome==="completed")).toHaveLength(1);
-  expect(recoveryTurns).toBe(4);expect(paidSearches).toBe(1);
+  expect(recoveryTurns).toBe(3);expect(paidSearches).toBe(1);
   expect(await db.backgroundJob.count({where:{organizationId:org,idempotencyKey:{startsWith:"preliminary-public-waiting-recovery:v1:"}}})).toBe(1);
   const audit=await db.sourcingEvent.findFirstOrThrow({where:{organizationId:org,enquiryId:id,type:"PROC_CASE_PRELIMINARY_WAITING_RECOVERY"}});
   expect(JSON.parse(audit.payloadJson)).toMatchObject({priorCalls:mem.calls,priorCharge:mem.charge,inventoryRereadRequired:true,authorityExpanded:false,lineIds:expect.arrayContaining(beforeRows.map(r=>r.id))});
@@ -128,13 +129,31 @@ it("production-shaped absent web flag, hosted flag disabled and missing fee: nat
   expect(getRecordedTransportMessages()).toHaveLength(1);for(const r of fresh)expect(getRecordedTransportMessages()[0].text).toContain(r.description);
   expect(getRecordedTransportMessages()[0].text).toContain("(order unit not stated)");
   await dispatchPendingForEnquiry(id,{exactPreliminaryMessageIds:[sent.id]});expect(getRecordedTransportMessages()).toHaveLength(1);
+  // Seed a historical 24-call memory with matching conservative historical
+  // fixture usage rows; a normal scheduler wake cannot reset the counter.
+  const priorAtCap=JSON.parse((await setting(ownKey)).value),extra=24-priorAtCap.calls;
+  expect(extra).toBeGreaterThanOrEqual(0);
+  for(let n=0;n<extra;n++)await db.aiUsage.create({data:{organizationId:org,enquiryId:id,jobType:"procurement.case.case_planner",provider:"openai",model:"gpt-6.2-sol",estimatedCostUsd:0.001,inputTokens:1,outputTokens:1,success:true,traceId:"historical-fixture-"+n}});
+  await ownerState(JSON.stringify({...priorAtCap,calls:24,charge:priorAtCap.charge+extra*0.001}));
+  const beforeReplyCalls=calls.length,atCapCharge=priorAtCap.charge+extra*0.001;
+  const oldUsageCount=await db.aiUsage.count({where:{organizationId:org,enquiryId:id}});
+  await enqueueJob({type:"EXTRACT_ENQUIRY",payload:{enquiryId:id},idempotencyKey:"fixture-timer-wake-1"});
+  expect((await runNextJob("unchanged-case-at-ceiling",scope)).outcome).toBe("completed");
+  expect(calls.length).toBe(beforeReplyCalls);
+  expect(JSON.parse((await setting(ownKey)).value).calls).toBe(24);
   const at=new Date(Math.max(Date.now(),sent.sentAt!.valueOf()+1));if(at.getTime()>Date.now())await new Promise(r=>setTimeout(r,5));
   const incoming={provider:"GMAIL" as const,externalMessageId:"options-reply-"+randomUUID(),providerNativeReplyId:"native-options-"+randomUUID(),nativeConnectionId:boxes[1].id,providerThreadId:sent.providerThreadId,inReplyTo:sent.providerMessageId,from:recipient,mailboxRole:"PROCUREMENT",mailboxAddress:proc,subject:"Re: "+sent.subject,body:"We quote per valve, in PCS at AED 45, subject to exact specification and availability.",receivedAt:at,providerReceivedAt:at,sourcePacketComplete:true,attachmentFetchIncomplete:false,attachments:[]};
   expect(await ingestSupplierReply(incoming)).toMatchObject({handled:true,status:"MATCHED",enquiryId:id});
   expect(await ingestSupplierReply(incoming)).toMatchObject({handled:true,status:"MATCHED",duplicate:true,enquiryId:id});
   expect(await db.sourcingEvent.count({where:{organizationId:org,enquiryId:id,type:"NATIVE_PRELIMINARY_REPLY_SOURCE"}})).toBe(1);
   replyMode=true;expect((await runNextJob("rollout-reply-worker",scope)).outcome).toBe("completed");
-  const done=JSON.parse((await setting(ownKey)).value);expect(done.history).toEqual(expect.arrayContaining([expect.objectContaining({action:"read_preliminary_supplier_reply",code:"PRELIMINARY_REPLY_SOURCE_READ",ok:true})]));
+  const done=JSON.parse((await setting(ownKey)).value);
+  expect(done.calls).toBe(25);expect(done.charge).toBeGreaterThan(atCapCharge);expect(Object.values(done.eventContinuationCalls)).toEqual([1]);expect(calls.length).toBe(beforeReplyCalls+1);
+  expect(await db.aiUsage.count({where:{organizationId:org,enquiryId:id}})).toBe(oldUsageCount+1);
+  await enqueueJob({type:"EXTRACT_ENQUIRY",payload:{enquiryId:id},idempotencyKey:"fixture-timer-wake-2"});
+  expect((await runNextJob("same-reply-already-consumed",scope)).outcome).toBe("completed");
+  expect(calls.length).toBe(beforeReplyCalls+1);expect(JSON.parse((await setting(ownKey)).value).calls).toBe(25);
+  expect(done.history).toEqual(expect.arrayContaining([expect.objectContaining({action:"read_preliminary_supplier_reply",code:"PRELIMINARY_REPLY_SOURCE_READ",ok:true})]));
   expect(await bill()).toEqual(beforeBill);expect((await rows()).every(r=>r.unit===null)).toBe(true);
   expect(await db.outboundMessage.count()).toBe(1);expect(await db.approval.count()).toBe(0);expect(await db.sourcingOfferVersion.count()).toBe(0);expect(await db.customerQuotation.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);expect(getRecordedTransportMessages()).toHaveLength(1);
   expect(await recoverPreliminaryPublicWaitingCases(scope)).toBe(0);

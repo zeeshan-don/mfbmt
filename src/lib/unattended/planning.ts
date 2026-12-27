@@ -64,6 +64,7 @@ import { recordPurchasePriceHistory } from "./priceMemory";
 import { supervise } from "../supervisor";
 import { governorEnabled } from "../ai/governor";
 import { outboundGovernorDigest, verifyOutboundDraft, type OutboundGovernorInput, type DispatchReview } from "./outboundGovernor";
+import {nativeOutboundReviewRequired,nativeOutboundReviewer,nativeOutboundReviewerTag} from "../procurement/nativeOutboundGovernor";
 
 import { isRequestedOptionsCandidate, sourceBackedOptions, type RequestedOptions } from "../workflow/sourceBackedOptions";
 
@@ -1648,7 +1649,8 @@ async function holdRfqForSourceReview(message: DispatchMessage): Promise<void> {
 async function governorGateBeforeClaim(message: DispatchMessage, prepared: PreparedCommercialDispatch): Promise<
   { ok: true; reviewedDecision: string | null } | { ok: false }
 > {
-  if (!governorEnabled()) return { ok: true, reviewedDecision: null };
+  const native = await nativeOutboundReviewRequired(db,message.organizationId,message.enquiryId);
+  if (!native && !governorEnabled()) return { ok: true, reviewedDecision: null };
   const input: OutboundGovernorInput = {
     enquiryId: message.enquiryId, kind: message.kind, subject: message.subject, body: message.body,
     html: prepared.html, attachmentHashes: prepared.attachmentHashes,
@@ -1656,21 +1658,25 @@ async function governorGateBeforeClaim(message: DispatchMessage, prepared: Prepa
   };
   const digest = outboundGovernorDigest(input);
   const decision = parseJson<Record<string, unknown>>(message.decisionJson, {});
-  const cached = decision.outboundGovernor as { digest?: string; checkedAt?: number; result?: DispatchReview } | undefined;
+  const cached = decision.outboundGovernor as { digest?: string; checkedAt?: number; result?: DispatchReview; reviewer?: string } | undefined;
   const now = Date.now();
-  if (cached?.digest === digest && cached.result && typeof cached.checkedAt === "number" &&
+  if(native&&cached?.digest===digest&&cached.reviewer!==nativeOutboundReviewerTag&&cached.result&&!cached.result.ok&&!cached.result.retryable&&cached.result.reason!=="The Governor is not configured for this check. Nothing was sent.")return {ok:false};
+  if (cached?.digest === digest && (!native || cached.reviewer===nativeOutboundReviewerTag) && cached.result && typeof cached.checkedAt === "number" && now>=cached.checkedAt &&
       now - cached.checkedAt < (!cached.result.ok && cached.result.retryable ? 300_000 : 3_600_000)) {
     return cached.result.ok ? { ok: true, reviewedDecision: message.decisionJson } : { ok: false };
   }
 
-  let result = await verifyOutboundDraft(input);
+  let result = await verifyOutboundDraft(input,native?nativeOutboundReviewer(message,input):undefined);
+  // A concurrent reservation owns the model turn; do not overwrite its exact
+  // queued snapshot or cache an unrelated worker's temporary result.
+  if(native&&!result.ok&&result.diagnostic==="NATIVE_REVIEW_IN_FLIGHT")return {ok:false};
   if (result.ok && !prepared.governorEvidence) {
     const latestEvidence = await currentOutboundEvidence(message, prepared);
     if (outboundGovernorDigest({ ...input, evidence: latestEvidence }) !== digest) {
       result = { ok: false, reason: "The product or supplier changed during the Governor check. Nothing was sent.", retryable: true };
     }
   }
-  const reviewedDecision = stringifyJson({ ...decision, outboundGovernor: { digest, checkedAt: now, result } });
+  const reviewedDecision = stringifyJson({ ...decision, outboundGovernor: { digest, checkedAt: now, result,...(native?{reviewer:nativeOutboundReviewerTag}:{}) } });
   // Updating diagnostics must never overwrite an in-flight send or change the
   // outcome of an older snapshot edited while model verification was running.
   const persisted = await db.sourcingMessage.updateMany({
@@ -2118,7 +2124,7 @@ export async function dispatchPendingForEnquiry(
           providerThreadId: outcome.providerThreadId ?? null,
           error: null,
           decisionJson: stringifyJson({
-            ...parseJson<Record<string, unknown>>(message.decisionJson, {}),
+            ...parseJson<Record<string, unknown>>(reviewedMessage.decisionJson, {}),
             providerDetail: outcome.detail ?? null,
             providerSimulated: outcome.simulated === true,
             sentAt: sentAt.toISOString(),

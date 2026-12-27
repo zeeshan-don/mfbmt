@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { reviewWithGovernor } from "../ai/governor";
+import { reviewWithGovernor, type GovernorResult } from "../ai/governor";
 
 export type OutboundGovernorInput = {
   enquiryId: string;
@@ -13,13 +13,13 @@ export type OutboundGovernorInput = {
   evidence: Record<string, unknown> | null;
 };
 
-const verdict = z.object({
+export const outboundVerdict = z.object({
   decision: z.enum(["PASS", "BLOCK", "UNVERIFIED"]),
   issue: z.enum(["NONE", "WRONG_LINE", "WRONG_SPEC", "WRONG_TERMS", "DISCLOSURE", "COMMITMENT", "MISSING_SOURCE"]),
   draftExcerpt: z.string().max(300),
 }).strict();
 
-const issueText: Record<Exclude<z.infer<typeof verdict>["issue"], "NONE">, string> = {
+const issueText: Record<Exclude<z.infer<typeof outboundVerdict>["issue"], "NONE">, string> = {
   WRONG_LINE: "The message has a product line, quantity or unit that needs checking.",
   WRONG_SPEC: "The message has a product specification that needs checking.",
   WRONG_TERMS: "The message has a price, currency, date or delivery term that needs checking.",
@@ -28,7 +28,8 @@ const issueText: Record<Exclude<z.infer<typeof verdict>["issue"], "NONE">, strin
   MISSING_SOURCE: "The message could not be verified against its current source record.",
 };
 
-export type DispatchReview = { ok: true } | { ok: false; reason: string; retryable: boolean };
+export type DispatchReview = { ok: true } | { ok: false; reason: string; retryable: boolean; diagnostic?: string };
+export type NativeOutboundReviewer = (options: {system:string;user:string;enquiryId:string}) => Promise<GovernorResult<z.infer<typeof outboundVerdict>>>;
 
 export function outboundGovernorDigest(input: OutboundGovernorInput): string {
   return createHash("sha256").update(JSON.stringify(["outbound-governor-v1", input])).digest("hex");
@@ -39,7 +40,7 @@ const normalizeText = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim()
 // semantic review and must not be shared with a model provider.
 const redactReplyLink = (s: string) => s.replace(/(\/supplier-response\/)[A-Za-z0-9_-]{12,}/gi, "$1[reply-token-redacted]");
 
-export async function verifyOutboundDraft(input: OutboundGovernorInput): Promise<DispatchReview> {
+export async function verifyOutboundDraft(input: OutboundGovernorInput, nativeReview?: NativeOutboundReviewer): Promise<DispatchReview> {
   if (!input.evidence || !input.subject?.trim() || !input.body.trim()) {
     return { ok: false, reason: issueText.MISSING_SOURCE, retryable: false };
   }
@@ -49,7 +50,7 @@ export async function verifyOutboundDraft(input: OutboundGovernorInput): Promise
     return { ok: false, reason: "The message is too large to verify safely in one check.", retryable: false };
   }
 
-  const response = await reviewWithGovernor({
+  const options = {
     stage: (input.kind === "NEGOTIATION" || input.kind.includes("COUNTEROFFER")) ? "negotiation" : input.kind.startsWith("CUSTOMER_") ? "commercial" : "outbound",
     enquiryId,
     timeoutMs: 12_000,
@@ -69,16 +70,18 @@ export async function verifyOutboundDraft(input: OutboundGovernorInput): Promise
       "PASS only with issue NONE and empty draftExcerpt. For BLOCK, give one nontrivial verbatim excerpt from the actual message supporting the stated issue. If evidence is insufficient use UNVERIFIED, not a guess.",
     ].join(" "),
     user: serialized,
-  }, verdict).catch(() => ({ ok: false as const, reason: "unavailable" as const }));
+  } as const;
+  const response = await (nativeReview ? nativeReview(options) : reviewWithGovernor(options, outboundVerdict)).catch(() => ({ ok: false as const, reason: "unavailable" as const }));
 
   if (!response.ok) {
+    const diagnostic = nativeReview && "diagnostic" in response && response.diagnostic ? {diagnostic:response.diagnostic} : {};
     if (response.reason === "unconfigured") {
-      return { ok: false, reason: "The Governor is not configured for this check. Nothing was sent.", retryable: false };
+      return { ok: false, reason: "The Governor is not configured for this check. Nothing was sent.", retryable: false, ...diagnostic };
     }
     if (response.reason === "budget") {
-      return { ok: false, reason: "The Governor reached its review budget. Nothing was sent.", retryable: true };
+      return { ok: false, reason: "The Governor reached its review budget. Nothing was sent.", retryable: true, ...diagnostic };
     }
-    return { ok: false, reason: "The Governor could not finish checking this message. Nothing was sent.", retryable: true };
+    return { ok: false, reason: "The Governor could not finish checking this message. Nothing was sent.", retryable: !(nativeReview && "diagnostic" in response && ["NATIVE_REVIEW_LIMIT","NATIVE_REVIEW_SCOPE_CHANGED","MODEL_ACCESS_REJECTED"].includes(response.diagnostic??"")), ...diagnostic };
   }
 
   const finding = response.data;

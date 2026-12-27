@@ -28,7 +28,7 @@ type Tx=Prisma.TransactionClient;
 export type CaseJob={enquiryId:string;jobId:string;workerId:string;attempt:number};
 export type FileObservation={id:string;sha:string;grant:string;code:string};
 export type Recent={file?:FileObservation;targetLines?:string[];event:string;version:string;action:string;code:string;ok:boolean;refs:string[]};
-export type Memory={modelRateLimit?:{failures:number;jobId?:string;proof?:string;notBefore?:number;expiresAt?:number;exhausted?:boolean};files?:FileObservation[];pending?:import("./caseRecovery").Pending;restore?:import("./caseRecovery").Pending;revision:number;version:string;calls:number;charge:number;last:string;history:Recent[];claim?:string;held?:boolean;resultKey?:string;eventFingerprint?:string;lastWake?:string;lastProof?:string;reads?:Record<string,string>;lastGovernorVersion?:string};
+export type Memory={modelRateLimit?:{failures:number;jobId?:string;proof?:string;notBefore?:number;expiresAt?:number;exhausted?:boolean};files?:FileObservation[];pending?:import("./caseRecovery").Pending;restore?:import("./caseRecovery").Pending;revision:number;version:string;calls:number;charge:number;last:string;history:Recent[];claim?:string;held?:boolean;resultKey?:string;eventFingerprint?:string;lastWake?:string;lastProof?:string;reads?:Record<string,string>;lastGovernorVersion?:string;eventContinuationCalls?:Record<string,number>;activeEventContinuation?:string};
 export const hash=(v:string)=>createHash("sha256").update(v).digest("hex");
 const warehouseTimer:ToolSpec={type:"function",name:"schedule_warehouse_recheck",description:"Schedule one delayed, source-bound warehouse recheck for lines with unknown stock. A warehouse timer does not authorize sourcing or sending.",strict:true,parameters:{type:"object",properties:{},required:[],additionalProperties:false}};
 type Stored={calls?:number;nextAt?:string;boundMedia?:Record<string,string>;unknownStockCount?:number;probe?:unknown;probeRounds?:number;sourceVersion?:string;read?:boolean;demand?:boolean;stock?:boolean;pricedStock?:string;researched?:boolean;ranked?:string;rfq?:boolean;boundStockDraft?:string;uncheckedRows?:number;remainingInputs?:number;sourceAccountingUnverified?:boolean};
@@ -167,7 +167,10 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
   const options=await(await import("./nativePreliminaryOptions")).inspectPreliminaryOptions(tx,tenant,enq);if(options){f.facts.preliminaryOptions=options;f.operations.push({eventId:src.data.sourceId,effect:"outbound",spec:{type:"function",name:"prepare_and_queue_preliminary_options",description:"Choose one or more verified supplier groups from this current preliminary catalogue snapshot. Sends one grouped nonbinding request for options and missing information per chosen supplier under explicit owner permission; never assumes shortage, orders, price or unit. Use group IDs only.",strict:true,parameters:{type:"object",properties:{snapshot:{type:"string",enum:[options.snapshot]},groupIds:{type:"array",items:{type:"string",enum:options.groups.map(g=>g.groupId)}}},required:["snapshot","groupIds"],additionalProperties:false}}});}
  }
  const preliminaryReplies=ready&&available&&triage==="DEMAND"&&!pairPending&&!src.data.readOnlyHeldReplay?await tx.sourcingEvent.findMany({where:{organizationId:tenant,enquiryId:enq,type:"NATIVE_PRELIMINARY_REPLY_SOURCE"},select:{id:true,payloadJson:true},orderBy:{createdAt:"asc"},take:33}):[];
- const currentPreliminary=preliminaryReplies.filter(e=>parseJson<{sourceVersion?:string}>(e.payloadJson,{}).sourceVersion===src.version&&!m.history.some(h=>h.version===src.version&&h.action==="read_preliminary_supplier_reply"&&h.ok&&h.refs.includes(e.id))).slice(0,20);
+ const currentPreliminary=[];
+ for(const e of preliminaryReplies.filter(e=>parseJson<{sourceVersion?:string}>(e.payloadJson,{}).sourceVersion===src.version&&!m.history.some(h=>h.version===src.version&&h.action==="read_preliminary_supplier_reply"&&h.ok&&h.refs.includes(e.id))).slice(0,20)){
+  if(await(await import("./nativePreliminaryReply")).readNativePreliminaryReply(tx,tenant,enq,src.version,e.id))currentPreliminary.push(e);
+ }
  if(currentPreliminary.length&&f.events.some(e=>e.id===src.data!.sourceId&&e.lane==="request")){
   f.facts.preliminarySupplierReplies=currentPreliminary.map(e=>({receiptId:e.id,commercialUse:false,lineIds:parseJson<{lineIds?:string[]}>(e.payloadJson,{}).lineIds??[]}));
   f.operations.push({eventId:src.data.sourceId,effect:"read",spec:{type:"function",name:"read_preliminary_supplier_reply",description:"Inspect the exact original nonbinding supplier response bound to its sent options request. This is market research only: the supplier's offered quantity/unit/stock/price must never establish missing buyer unit, actual inventory or a firm offer. Select the listed receipt only.",strict:true,parameters:{type:"object",properties:{receiptId:{type:"string",enum:currentPreliminary.map(e=>e.id)}},required:["receiptId"],additionalProperties:false}}});
@@ -216,6 +219,26 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
  const dueReminders=reminders.filter(r=>Date.parse(r.dueAt)<=Date.now());
  if(dueReminders.length){f.operations.push({eventId:src.data.sourceId,effect:"outbound",spec:{type:"function",name:"send_supplier_followup",description:"Send the single authorized nonbinding reminder for an exact initially sent RFQ whose supplier has not replied and whose owner-confirmed reminder delay is due. Choose one request ID only. The server revalidates current source, thread, recipient, consent, quota and duplicate suppression; never send an order or contact a new supplier.",strict:true,parameters:{type:"object",properties:{requestId:{type:"string",enum:dueReminders.map(r=>r.requestId)}},required:["requestId"],additionalProperties:false}}});f.facts.dueSupplierReminders=dueReminders.map(r=>({requestId:r.requestId,dueAt:r.dueAt}));}
  f.waits=await caseWaitProofs(tx,tenant,enq,src.version,s.probe,reminders);
+ // A committed exact nonbinding options operation has independent dispatch/review.
+ // Once all its source lines have a durable selected group, do not spend planner
+ // turns revisiting the unchanged workbook merely because transport or reply is pending.
+ if(ready&&s.stock&&available&&triage==="DEMAND"&&!pairPending&&!src.data.readOnlyHeldReplay&&!src.data.repairResearchOnly&&!currentPreliminary.length&&!sources.length){
+  const ledger=await tx.appSetting.findFirst({where:{organizationId:tenant,key:"procurement.verified-outreach.options.v1:"+hash(JSON.stringify(enq))},select:{value:true}});
+  const grant=parseJson<{organizationId?:string;enquiryId?:string;sourceId?:string;sourceVersion?:string;id?:string;groups?:{groupId:string;address:string;subject:string;body:string;lineIds:string[]}[]}>(ledger?.value??null,{});
+  if(grant&&grant.organizationId===tenant&&grant.enquiryId===enq&&grant.sourceId===src.data.sourceId&&grant.sourceVersion===src.version&&typeof grant.id==="string"&&(await import("./nativePreliminaryOptions")).isPreliminaryGrantId(grant.id)&&Array.isArray(grant.groups)&&grant.groups.length>0&&grant.groups.length<=12&&grant.groups.every(g=>g&&Array.isArray(g.lineIds))&&rows.every(r=>grant.groups!.some(g=>g.lineIds.includes(r.id)))){
+   const queued=await tx.sourcingMessage.findMany({where:{organizationId:tenant,enquiryId:enq,kind:"CLARIFICATION",threadId:null,batchId:null,decisionJson:{contains:grant.id}},select:{id:true,status:true,recipient:true,subject:true,body:true,decisionJson:true}});
+   const valid=grant.groups.every(g=>queued.filter(q=>{
+    const d=parseJson<{responsesOutreachGrant?:string;preliminaryOptions?:boolean;groupId?:string;commercialUse?:boolean}>(q.decisionJson,{});
+    return d.responsesOutreachGrant===grant.id&&d.preliminaryOptions===true&&d.commercialUse===false&&d.groupId===g.groupId&&q.recipient===g.address&&q.subject===g.subject&&q.body===g.body&&m.history.some(h=>h.event===src.data!.sourceId&&h.version===src.version&&h.action==="prepare_and_queue_preliminary_options"&&h.ok&&h.refs.includes(q.id));
+   }).length===1);
+   if(valid&&queued.length===grant.groups.length&&!(f.facts.preliminaryOptions)){
+    const wait=f.waits.find(d=>d.wakeOn==="SUPPLIER_REPLY_RECEIVED"),pending=queued.some(q=>["QUEUED","FAILED_SAFE","SENDING"].includes(q.status));
+    f.operations=[];f.events=f.events.filter(e=>e.lane==="request");f.facts.preliminaryIdleCode=pending?"PRELIMINARY_DISPATCH_PENDING":wait?"WAITING":queued.every(q=>q.status==="SENT"||q.status==="SIMULATED")?"PRELIMINARY_SOURCE_RESEARCH_COMPLETE":"PRELIMINARY_DELIVERY_HELD";
+    if(wait&&!pending)f.waits=[wait];
+   }
+  }
+ }
+
  // RFQs were frozen and queued for this case but no initial RFQ has been accepted by
  // transport (dispatch pending, or every send failed safe, e.g. outbound disabled).
  // Nothing the planner can do progresses the case until delivery is resolved by the

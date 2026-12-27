@@ -17,7 +17,7 @@ import {enqueueJob} from "../workflow/jobs";
 import {caseRequestSource,decodeExistingResponsesState} from "./responsesAgent";
 import {configuredWire,responsesTurn,AgentWireError,type AgentWireConfig} from "./responsesWire";
 import {buildCaseFrame,executeNativeCaseAction,pausedSalesScope,pausedIntakeActions,hash,type Memory,type CaseJob} from "./caseActions";
-import {driveProcurementCase,type CaseFrame,type CasePorts,type Pick,type Reply,type Scope} from "./casePlanner";
+import {driveProcurementCase,scopeEventContinuation,MAX_LIFETIME_CASE_CALLS,type CaseFrame,type CasePorts,type Pick,type Reply,type Scope} from "./casePlanner";
 import {reviewCaseWithGovernor} from "./caseGovernor";
 import {investigateCase} from "./caseInvestigation";
 import {CasePreflightHold} from "./casePlanner";
@@ -70,7 +70,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
      if(action==="CLEAR"||action==="REUSE_DECISION"||action==="COMMIT_RECEIPT"){
       if(action==="REUSE_DECISION")m.restore=p;
       if(action==="COMMIT_RECEIPT"&&p?.receipt){rememberFile(m,p.receipt.file);m.history=[...m.history,p.receipt].slice(-96);m.last=p.receipt.code;if(p.receipt.ok&&p.receipt.action==="read_customer_acceptance"){m.reads??={};m.reads[p.receipt.event]=p.receipt.version}}
-      delete m.claim;delete m.pending;delete m.eventFingerprint;
+      delete m.claim;delete m.pending;delete m.eventFingerprint;delete m.activeEventContinuation;
      }else{m.held=true;m.last=action==="HOLD_MODEL"?"MODEL_RECONCILIATION_REQUIRED":"EFFECT_RECONCILIATION_REQUIRED";}
      m.revision++;await write(tx,tenant,key,m);await tx.sourcingEvent.create({data:{organizationId:tenant,enquiryId:sc.enquiry,type:"PROC_CASE_RECOVERY",payloadJson:JSON.stringify({action,revision:m.revision})}});
     }
@@ -115,8 +115,16 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
   const sourcing=await tx.sourcingPolicy.findFirst({where:{organizationId:tenant},select:{pausedAt:true}});
   const paused=sourcing?.pausedAt?kind==="EXTRACT_ENQUIRY"?await pausedSalesScope(tx,tenant,j):null:null;
   if(sourcing?.pausedAt&&!paused)return null;
-  const f=await buildCaseFrame(tx,sc,j,m,paused??undefined);
-  return f&&{f,p:p.data.agentFirst,paused,fp:hash(JSON.stringify([f.authorizationStamp,f.facts.stockRows,f.facts.warehouseRecheckPending,f.waits,f.events,f.operations.map(x=>[x.eventId,x.spec.name]),p.data,...(paused?[paused]:[])]))};
+  let f=await buildCaseFrame(tx,sc,j,m,paused??undefined);if(!f)return null;
+  // Preserve paid-test/contractual caps. Ordinary reporting-only native cases
+  // may continue an already authenticated immutable inbound event after the
+  // original request ceiling; the lifetime counter and spend are never reset.
+  const hosted=await hostedSearchCaseSpend(tx,tenant,sc.enquiry),trackOnly=nativeSpendTrackOnly(tenant)||await mfbmtTrackOnly(tx,tenant);
+  if(trackOnly&&!paused&&hosted&&(m.activeEventContinuation||!m.claim&&m.calls+hosted.calls>=p.data.agentFirst.maxCalls)){
+   f=scopeEventContinuation(f,m.eventContinuationCalls??{},m.activeEventContinuation);
+   if(!m.claim&&m.calls+hosted.calls>=MAX_LIFETIME_CASE_CALLS&&f.operations.length){f.operations=[];f.facts.eventContinuationExhausted=true;delete f.eventContinuation;}
+  }
+  return {f,p:p.data.agentFirst,paused,fp:hash(JSON.stringify([f.authorizationStamp,f.facts.stockRows,f.facts.warehouseRecheckPending,f.waits,f.events,f.operations.map(x=>[x.eventId,x.spec.name]),p.data,...(paused?[paused]:[]),...(f.facts.preliminaryIdleCode||f.facts.eventContinuationExhausted||f.eventContinuation?[[f.facts.preliminaryIdleCode,f.facts.eventContinuationExhausted,f.eventContinuation]]:[])]))};
  };
  // HTTP 429 proves that this specific model request was rejected. Only this
  // response may retry automatically, on its existing job and unchanged authority.
@@ -157,7 +165,9 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    if(!v||v.fp!==m.eventFingerprint)return "CASE_AUTHORITY_CHANGED";
    const hosted=await hostedSearchCaseSpend(tx,tenant,sc.enquiry);
    const trackOnly=nativeSpendTrackOnly(tenant)||await mfbmtTrackOnly(tx,tenant);
-   if(!hosted||m.calls+hosted.calls>=v.p.maxCalls||(!trackOnly&&m.charge+hosted.usd+estimated>v.p.maxUsd))return "CASE_BUDGET_WAIT";
+   const epoch=v.f.eventContinuation;
+   const eventAllowed=!!epoch&&trackOnly&&m.activeEventContinuation===epoch.key&&(m.eventContinuationCalls?.[epoch.key]??0)<epoch.maxCalls;
+   if(!hosted||m.calls+hosted.calls>=MAX_LIFETIME_CASE_CALLS||m.calls+hosted.calls>=v.p.maxCalls&&!eventAllowed||(!trackOnly&&m.charge+hosted.usd+estimated>v.p.maxUsd))return "CASE_BUDGET_WAIT";
    if(v.paused){
     if(cfg.purpose==="case_planner"){
      if(tools.some(t=>typeof t.name!=="string"||t.name!=="wait_for_case_event"&&(!t.name.startsWith("request_")||!pausedIntakeActions.has(t.name.slice(8)))))return false;
@@ -178,7 +188,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    if(!nativeBudgetAllows(budget,trackOnly)||budget.spentAed===null||!Number.isFinite(rate)||rate<=0||(!trackOnly&&budget.spentAed+estimated*rate>budget.budgetAed))return "CASE_BUDGET_WAIT";
    chargeId=randomUUID();reserveUsd=estimated;
    await tx.aiUsage.create({data:{id:chargeId,organizationId:tenant,enquiryId:sc.enquiry,jobType:"procurement.case."+cfg.purpose,model:cfg.model,provider:"openai",estimatedCostUsd:estimated,success:false,error:"CASE_RESERVED_UNRECONCILED",traceId:claim}});
-   if(!m.pending)throw Error("CASE_NO_PENDING_INTENT");m.pending.stage="MODEL_PENDING";m.calls++;m.charge+=estimated;await write(tx,tenant,key,m);await audit(tx,"MODEL_INTENT",{claim,model:cfg.model,turn:m.calls,maxUsd:estimated});return true;
+   if(!m.pending)throw Error("CASE_NO_PENDING_INTENT");m.pending.stage="MODEL_PENDING";m.calls++;m.charge+=estimated;if(eventAllowed&&epoch){m.eventContinuationCalls??={};m.eventContinuationCalls[epoch.key]=(m.eventContinuationCalls[epoch.key]??0)+1;}await write(tx,tenant,key,m);await audit(tx,"MODEL_INTENT",{claim,model:cfg.model,turn:m.calls,maxUsd:estimated,...(eventAllowed&&epoch?{eventContinuation:epoch.key,eventTurn:m.eventContinuationCalls?.[epoch.key]}:{})});return true;
   });if(outcome!==true)throw new CasePreflightHold(typeof outcome==="string"?outcome:"CASE_SCOPE_OR_BUDGET_HELD");
   let r:Awaited<ReturnType<typeof responsesTurn>>;
   try{r=await responsesTurn(cfg,input,tools);}catch(err){
@@ -215,7 +225,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
  const ports:CasePorts={
   snapshot:()=>locked(async tx=>{const m=await load(tx);if(m.held||m.claim)return null;const v=await current(tx,m);lastFrame=v?.f??null;return lastFrame}),
   reserve:(_,rev)=>locked(async tx=>{const m=await load(tx),v=await current(tx,m);if(!v||m.held||m.claim||m.revision!==rev||!lastFrame||JSON.stringify(v.f)!==JSON.stringify(lastFrame))return null;
-   lastToken=randomUUID();m.claim=lastToken;m.eventFingerprint=v.fp;m.pending={job:j.jobId,attempt:j.attempt,stage:"RESERVED",proof:v.fp};await write(tx,tenant,key,m);return lastToken}),
+   lastToken=randomUUID();m.claim=lastToken;m.eventFingerprint=v.fp;if(v.f.eventContinuation)m.activeEventContinuation=v.f.eventContinuation.key;else delete m.activeEventContinuation;m.pending={job:j.jobId,attempt:j.attempt,stage:"RESERVED",proof:v.fp};await write(tx,tenant,key,m);return lastToken}),
   infer:async(input,tools)=>{const claim=lastToken;if(!claim)throw Error("CASE_NO_CLAIM");
    const packet=()=>locked(async tx=>{const m=await pinned(tx,claim),v=await current(tx,m);if(!v||v.fp!==m.eventFingerprint)throw new CasePreflightHold("CASE_AUTHORITY_CHANGED");
     if(!v.p.governor)return null;
@@ -302,7 +312,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
     if(!cur.paused&&["SUPPLIER_REPLY_RECEIVED","SUPPLIER_FOLLOWUP_DUE"].includes(proof.wakeOn))for(const wake of cur.f.waits??[]){const due=Date.parse(wake.dueAt??"");if(wake.wakeOn==="SUPPLIER_FOLLOWUP_DUE"&&Number.isFinite(due)&&due>Date.now())await enqueueJob({type:"EXTRACT_ENQUIRY",payload:{enquiryId:j.enquiryId},idempotencyKey:"case-reminder-due:"+wake.dependencyId,runAfter:new Date(due)},tx);}
    }
    if(lastPick&&lastCode===code){const file=fileResult(lastFrame,lastPick,code);rememberFile(m,file);m.history.push({...(file?{file}:{}),targetLines:targets(lastPick),event:lastPick.event.id,version:lastPick.event.version,action:lastPick.operation.spec.name,code,ok:lastWasOk,refs:lastRefs});if(lastWasOk&&lastPick.operation.spec.name==="read_customer_acceptance"){m.reads??={};m.reads[lastPick.event.id]=lastPick.event.version}m.history=m.history.slice(-96)}
-   if(m.pending?.stage==="MODEL_PENDING"){m.held=true;m.last="MODEL_RECONCILIATION_REQUIRED";m.revision++;await settleNativeIntakeStatus(tx,tenant,j,m,m.last);await write(tx,tenant,key,m);await audit(tx,"HELD",{claim,why:m.last});return;}await settleNativeIntakeStatus(tx,tenant,j,m,code);if(["WAITING","SAFETY_REVIEW_REQUIRED","INVALID_WAIT_REVIEW"].includes(code))m.lastProof=m.eventFingerprint;else delete m.lastProof;delete m.claim;delete m.pending;delete m.eventFingerprint;m.revision++;m.last=code;m.lastWake=j.jobId;await write(tx,tenant,key,m);await audit(tx,"CHECKPOINT",{claim,code,rev:m.revision});lastPick=null;lastReply=null;lastToken=null;lastCode="";selectedGovernor=null;lastRefs=[];}),
+   if(m.pending?.stage==="MODEL_PENDING"){m.held=true;m.last="MODEL_RECONCILIATION_REQUIRED";m.revision++;await settleNativeIntakeStatus(tx,tenant,j,m,m.last);await write(tx,tenant,key,m);await audit(tx,"HELD",{claim,why:m.last});return;}await settleNativeIntakeStatus(tx,tenant,j,m,code);if(["WAITING","SAFETY_REVIEW_REQUIRED","INVALID_WAIT_REVIEW"].includes(code))m.lastProof=m.eventFingerprint;else delete m.lastProof;delete m.claim;delete m.pending;delete m.eventFingerprint;delete m.activeEventContinuation;m.revision++;m.last=code;m.lastWake=j.jobId;await write(tx,tenant,key,m);await audit(tx,"CHECKPOINT",{claim,code,rev:m.revision});lastPick=null;lastReply=null;lastToken=null;lastCode="";selectedGovernor=null;lastRefs=[];}),
  };
  const verdict=await driveProcurementCase(sc,ports,10);
  if(verdict==="GOVERNOR_CONFIGURATION_REQUIRED")return configurationHold("governor");

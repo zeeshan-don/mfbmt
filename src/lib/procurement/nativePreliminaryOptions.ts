@@ -13,6 +13,8 @@ import {enqueueUnattendedMessage} from "../unattended/planning";
 import {readAttachment,keyBelongsToOrganization} from "../storage";
 import {declaredSupplierBrands,knownManufacturerLabels,mandatoryLineManufacturer,supplierCoversManufacturer} from "../unattended/manufacturerEligibility";
 import {sourceFirstSourcingIntent,sourceExactCommercialQuantity} from "./sourceFirstCoverage";
+import type {Memory} from "./caseActions";
+import {lockCommercialEnquiry} from "../commercial/enquiryLock";
 
 type Tx=Prisma.TransactionClient;
 type Job={enquiryId:string;jobId:string;workerId:string;attempt:number};
@@ -205,10 +207,92 @@ export async function validatePreliminaryDispatch(c:Tx,a:{org:string;enquiryId:s
  const decision=parseJson<Record<string,unknown>>(m.decisionJson,{}),{outboundGovernor,...core}=decision;
  if(JSON.stringify(core)!==JSON.stringify({responsesOutreachGrant:v.id,preliminaryOptions:true,groupId:group.groupId,commercialUse:false,mailboxRole:"PROCUREMENT"}))return null;
  const evidence=await groupEvidence(c,a.org,a.enquiryId,group,v.sourceVersion);if(!evidence)return null;
- if(outboundGovernor!==undefined){const review=z.object({digest,checkedAt:z.number(),result:z.object({ok:z.literal(true)})}).safeParse(outboundGovernor);if(!review.success||Date.now()-review.data.checkedAt<0||Date.now()-review.data.checkedAt>=3600000||review.data.digest!==(await import("../unattended/outboundGovernor")).outboundGovernorDigest({enquiryId:a.enquiryId,kind:"CLARIFICATION",subject:group.subject,body:group.body,html:null,attachmentHashes:[],evidence}))return null;}
- const ledger=await c.outboundMessage.findFirst({where:{organizationId:a.org,id:m.outboundMessageId,operationKey:m.operationKey,kind:"SUPPLIER_RFQ",channel:"EMAIL",recipient:group.address,subject:group.subject,body:group.body,status:m.status==="QUEUED"?"PENDING":"SENDING",attempts:m.status==="QUEUED"?0:1,providerMessageId:null,providerThreadId:null,sentAt:null}});
- if(!ledger)return null;
+ const gov=await import("./nativeOutboundGovernor"),required=await gov.nativeOutboundReviewRequired(c,a.org,a.enquiryId),{outboundGovernorDigest}=await import("../unattended/outboundGovernor");
+ const review=checkedPreliminaryReview(outboundGovernor,outboundGovernorDigest({enquiryId:a.enquiryId,kind:"CLARIFICATION",subject:group.subject,body:group.body,html:null,attachmentHashes:[],evidence}));
+ if(review===false)return null;
+ // Preparation must be possible before a current review exists. Its cached
+ // retryable failure is evidence for re-review, never approval. The provider
+ // claim independently requires a fresh PASS from the native route.
+ if(m.status==="SENDING"){
+  if(required&&(!review||review.reviewer!==gov.nativeOutboundReviewerTag||!review.result.ok||Date.now()-review.checkedAt>=3600000)||review&&(!review.result.ok||Date.now()-review.checkedAt>=3600000))return null;
+ }else if(review&&!review.result.ok&&!review.result.retryable&&!(review.reviewer===undefined&&review.result.reason===legacyUnconfigured))return null;
+ const ledger=await c.outboundMessage.findFirst({where:{organizationId:a.org,id:m.outboundMessageId,operationKey:m.operationKey,relatedType:"Enquiry",relatedId:a.enquiryId,kind:"SUPPLIER_RFQ",channel:"EMAIL",recipient:group.address,subject:group.subject,body:group.body,status:m.status==="QUEUED"?"PENDING":"SENDING",attempts:m.status==="QUEUED"?0:1,providerMessageId:null,providerThreadId:null,sentAt:null,reconciledAt:null,...(m.status==="QUEUED"?{claimToken:null,claimedAt:null,leaseExpiresAt:null,lastError:null}:{claimToken:{not:null}})}});
+ if(!ledger||!exactPreliminaryLedger(ledger.metadataJson,a.enquiryId,v,group))return null;
  return {grant:v,policy:p.policy,evidence};
+}
+
+const legacyUnconfigured="The Governor is not configured for this check. Nothing was sent.";
+const reviewShape=z.object({reviewer:z.literal("NATIVE_ASTRA_RESPONSES_V1").optional(),digest,checkedAt:z.number().int().nonnegative(),result:z.union([z.object({ok:z.literal(true)}),z.object({ok:z.literal(false),reason:z.string().min(1).max(1000),retryable:z.boolean()})])});
+function checkedPreliminaryReview(raw:unknown,expected:string){
+ if(raw===undefined)return null;
+ const r=reviewShape.safeParse(raw);return r.success&&r.data.digest===expected&&r.data.checkedAt<=Date.now()?r.data:false;
+}
+function exactPreliminaryLedger(raw:string,enquiryId:string,g:Grant,group:Group){
+ const x=parseJson<Record<string,unknown>>(raw,{});
+ return x.enquiryId===enquiryId&&x.groupId===group.groupId&&x.supplierId===group.supplierId&&x.preliminaryOptions===true&&x.sourcingKind==="CLARIFICATION"&&x.threadId===null&&x.batchId===null&&x.senderAddress===g.sender&&x.mailboxRole==="PROCUREMENT"&&x.html===null&&JSON.stringify(x.attachments)==="[]"&&JSON.stringify(x.attachmentStorage)==="[]";
+}
+const dispatchRecoveryKey=(msg:string)=>"procurement.preliminary.dispatch-resume.v1:"+seal(msg);
+const renewedKey=(grant:string)=>"procurement.preliminary.technical-renewal.v1:"+seal(grant);
+/** The scheduler can finish only a model-selected exact zero-attempt request.
+ * An old advisory/configuration failure may be reviewed by the native Governor;
+ * a semantic hard block is never converted into permission. The existing
+ * provider claim still checks the current exact native PASS and quota. */
+export async function reservePreliminaryDispatchRecovery(c:Tx,org:string,enquiryId:string){
+ await lockCommercialEnquiry(c,enquiryId);
+ await c.$queryRaw`SELECT "key" FROM "AppSetting" WHERE "organizationId"=${org} AND "key"=${STANDING_OUTREACH_POLICY_KEY} FOR UPDATE`;
+ const gov=await import("./nativeOutboundGovernor"),{outboundGovernorDigest}=await import("../unattended/outboundGovernor");
+ if(!await gov.nativeOutboundReviewRequired(c,org,enquiryId))return [];
+ const p=await activePreliminaryPolicy(c,org),src=await source(c,org,enquiryId),raw=await c.appSetting.findFirst({where:{organizationId:org,key:key(enquiryId)},select:{value:true}}),parsed=grantShape.safeParse(parseJson(raw?.value??null,null));
+ if(!p||!src||!raw||!parsed.success)return [];
+ const g=parsed.data,now=Date.now();
+ if(g.organizationId!==org||g.enquiryId!==enquiryId||g.sourceId!==src.sourceId||g.sourceVersion!==src.sourceVersion||g.generation!==p.policy.generation||g.policyVersion!==p.policyVersion||g.mailboxConnectionId!==p.policy.mailboxConnectionId||g.sender!==p.policy.mailboxAddress||Date.parse(g.expires)>Date.parse(p.policy.expiresAt))return [];
+ const owner=await c.appSetting.findFirst({where:{organizationId:org,key:"procurement.case.v2:"+enquiryId},select:{value:true}}),m=parseJson<Memory|null>(owner?.value??null,null);
+ if(!m||m.held||m.claim||m.pending||m.restore||m.version!==g.sourceVersion||!Array.isArray(m.history)||!m.history.some(h=>h.event===g.sourceId&&h.version===g.sourceVersion&&h.action==="prepare_and_queue_preliminary_options"&&h.ok&&h.code==="PRELIMINARY_OPTIONS_QUEUED"))return [];
+ if(await c.backgroundJob.count({where:{organizationId:org,type:{in:["EXTRACT_ENQUIRY","PROCUREMENT_AGENT_REPLY","PROCUREMENT_AGENT_BUYER","PROCUREMENT_STOCK_RECHECK"]},payloadJson:{contains:enquiryId},status:"PROCESSING"}}))return [];
+ const box=await c.mailboxConnection.findFirst({where:{organizationId:org,id:g.mailboxConnectionId,role:"PROCUREMENT",status:"CONNECTED"}});if(!box||!(await readMailboxSetupState(box)).sendingEnabled)return [];
+ const pairs=[];
+ for(const group of g.groups){
+  const msg=await c.sourcingMessage.findFirst({where:{organizationId:org,enquiryId,operationKey:operation(g,group),kind:"CLARIFICATION",threadId:null,batchId:null,recipient:group.address,senderAddress:g.sender,mailboxRole:"PROCUREMENT",subject:group.subject,body:group.body,status:"QUEUED",attachmentsJson:"[]",attachmentStorageJson:"[]",providerMessageId:null,providerThreadId:null,sentAt:null}});
+  if(!msg?.outboundMessageId||!m.history.some(h=>h.event===g.sourceId&&h.version===g.sourceVersion&&h.action==="prepare_and_queue_preliminary_options"&&h.ok&&h.code==="PRELIMINARY_OPTIONS_QUEUED"&&h.refs.includes(msg.id))||await c.appSetting.findFirst({where:{organizationId:org,key:"procurement.verified-outreach.claim.v1:"+seal(msg.id)},select:{key:true}}))continue;
+  const {outboundGovernor,...core}=parseJson<Record<string,unknown>>(msg.decisionJson,{});if(JSON.stringify(core)!==JSON.stringify({responsesOutreachGrant:g.id,preliminaryOptions:true,groupId:group.groupId,commercialUse:false,mailboxRole:"PROCUREMENT"}))continue;
+  const out=await c.outboundMessage.findFirst({where:{organizationId:org,id:msg.outboundMessageId,operationKey:msg.operationKey,relatedType:"Enquiry",relatedId:enquiryId,kind:"SUPPLIER_RFQ",channel:"EMAIL",recipient:group.address,subject:group.subject,body:group.body,status:"PENDING",attempts:0,providerMessageId:null,providerThreadId:null,sentAt:null,reconciledAt:null,claimToken:null,claimedAt:null,leaseExpiresAt:null,lastError:null}});
+  if(!out||!exactPreliminaryLedger(out.metadataJson,enquiryId,g,group))continue;
+  const e=await groupEvidence(c,org,enquiryId,group,g.sourceVersion);if(!e)continue;
+  const r=checkedPreliminaryReview(outboundGovernor,outboundGovernorDigest({enquiryId,kind:"CLARIFICATION",subject:group.subject,body:group.body,html:null,attachmentHashes:[],evidence:e}));
+  if(r===false||r&&!r.result.ok&&!r.result.retryable&&!(r.reviewer===undefined&&r.result.reason===legacyUnconfigured))continue;
+  if(r&&r.reviewer===gov.nativeOutboundReviewerTag&&!r.result.ok&&now-r.checkedAt<300000)continue;
+  const retry=await c.appSetting.findFirst({where:{organizationId:org,key:dispatchRecoveryKey(msg.id)},select:{value:true}}),prev=parseJson<{attempts?:number;last?:number;reviewStamp?:string;priorReviews?:unknown[]}>(retry?.value??null,{}),stamp=seal([msg.id,msg.operationKey,out.id,msg.decisionJson]);
+  if(retry&&(!Number.isSafeInteger(prev.attempts)||prev.attempts!<1||prev.attempts!>=2||!Number.isFinite(prev.last)||now-prev.last!<300000||prev.reviewStamp===stamp||!Array.isArray(prev.priorReviews)||prev.priorReviews.length!==prev.attempts))continue;
+  pairs.push({group,msg,out,retry,prev,stamp,priorReview:outboundGovernor??null});
+ }
+ if(!pairs.length||!await preliminaryQuotaAvailable(c,org,enquiryId,p.policy,1))return [];
+ const limit=pairs.length>1&&await preliminaryQuotaAvailable(c,org,enquiryId,p.policy,2)?2:1;
+ let groups=await currentGroups(c,org,enquiryId,src);const expired=Date.parse(g.expires)<=now;
+ // The short pinned proof lifetime is not the standing owner authorization.
+ // A single technical re-pin of the same operation is allowed only when all
+ // original messages are still untouched. Re-read exact current local stock
+ // via the existing native tool and require bit-identical current group proof.
+ if(expired||pairs.some(x=>!groups.some(v=>seal(v)===seal(x.group)))){
+  if(pairs.length!==g.groups.length||await c.appSetting.findFirst({where:{organizationId:org,key:renewedKey(g.id)},select:{key:true}}))return [];
+  const request=await caseRequestSource(c,org,{enquiryId,jobId:"",workerId:"",attempt:0});if(!request.data?.allowNonbindingRfq||request.version!==g.sourceVersion)return [];
+  const ids=[...new Set(g.groups.flatMap(x=>x.lineIds))];if(ids.length>50)return [];
+  for(let i=0;i<ids.length;i+=20){const r=await(await import("./responsesDemand")).readStock(c,org,enquiryId,request.data,{lineIds:ids.slice(i,i+20)});if(!r.ok)throw Error("PRELIMINARY_DISPATCH_RECHECK_UNAVAILABLE");}
+  groups=await currentGroups(c,org,enquiryId,src);if(g.groups.some(x=>!groups.some(v=>seal(v)===seal(x))))throw Error("PRELIMINARY_DISPATCH_PROOF_CHANGED");
+  const expires=new Date(Math.min(Date.parse(p.policy.expiresAt),Date.now()+15*60000,src.deadline?.getTime()??Infinity)).toISOString();if(Date.parse(expires)<=Date.now())throw Error("PRELIMINARY_DISPATCH_AUTHORITY_EXPIRED");
+  const next={...g,expires};
+  await c.appSetting.create({data:{organizationId:org,key:renewedKey(g.id),value:JSON.stringify({v:1,oldGrant:g,priorDigest:seal(raw.value),newExpires:expires,messageIds:pairs.map(x=>x.msg.id),sameExactProof:true,renewedAt:new Date().toISOString()})}});
+  if((await c.appSetting.updateMany({where:{organizationId:org,key:key(enquiryId),value:raw.value},data:{value:JSON.stringify(next)}})).count!==1)throw Error("PRELIMINARY_DISPATCH_GRANT_CHANGED");
+  await c.sourcingEvent.create({data:{organizationId:org,enquiryId,type:"NATIVE_PRELIMINARY_TECHNICAL_RENEWAL",payloadJson:JSON.stringify({grantId:g.id,generation:g.generation,messageIds:pairs.map(x=>x.msg.id),oldExpiry:g.expires,newExpiry:expires,authorityExpanded:false,exactProof:true})}});
+ }
+ const chosen=pairs.slice(0,limit);
+ for(const x of chosen){
+  if(!await validatePreliminaryDispatch(c,{org,enquiryId,recipient:x.group.address,sender:g.sender}))throw Error("PRELIMINARY_DISPATCH_SCOPE_CHANGED");
+  const value=JSON.stringify({attempts:(x.prev.attempts??0)+1,last:now,reviewStamp:x.stamp,priorReviews:[...(x.prev.priorReviews??[]),x.priorReview],grantId:g.id,operation:x.msg.operationKey});
+  if(x.retry){if((await c.appSetting.updateMany({where:{organizationId:org,key:dispatchRecoveryKey(x.msg.id),value:x.retry.value},data:{value}})).count!==1)throw Error("PRELIMINARY_DISPATCH_RESUME_RACE");}
+  else await c.appSetting.create({data:{organizationId:org,key:dispatchRecoveryKey(x.msg.id),value}});
+  await c.sourcingEvent.create({data:{organizationId:org,enquiryId,type:"NATIVE_PRELIMINARY_DISPATCH_RESUME",payloadJson:JSON.stringify({messageId:x.msg.id,outboundId:x.out.id,grantId:g.id,sourceVersion:g.sourceVersion,attempt:(x.prev.attempts??0)+1,priorReviewDigest:x.stamp})}});
+ }
+ return chosen.map(x=>x.msg.id);
 }
 
 async function groupEvidence(c:Tx,org:string,enquiryId:string,group:Group,version:string){

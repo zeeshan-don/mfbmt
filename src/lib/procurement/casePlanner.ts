@@ -5,7 +5,7 @@ export type Scope={tenant:string;enquiry:string};
 export type Ref={id:string; version:string; lane:"request"|"supplier"|"buyer"|"timer"};
 export type ToolSpec={type:"function";name:string;description:string;strict:true;parameters:Record<string,unknown>};
 import type {WaitProof} from "./caseWait";
-export type CaseFrame={waits?:WaitProof[];
+export type CaseFrame={waits?:WaitProof[];eventContinuation?:{key:string;maxCalls:number};
   authorizationStamp?:string; revision:number; events:Ref[]; // Authorized, current native evidence only. Never assembled from model input.
   operations:{eventId:string;spec:ToolSpec;effect:"read"|"write"|"outbound"}[];
   facts:Record<string,unknown>; // Redacted identifiers/status from the tenant's ledger, not a new authority.
@@ -36,6 +36,35 @@ function canonical(x:unknown):unknown {
  return x;
 }
 const opKey=(event:Ref,spec:ToolSpec)=>event.lane+"_"+spec.name;
+export const MAX_LIFETIME_CASE_CALLS=96, MAX_EVENT_CONTINUATIONS=8;
+// The caller builds this frame from tenant/source/permission-verified immutable
+// inbound receipts and revalidates it inside the leased claim transaction. No
+// timer, original request, model-selected ID or duplicate receipt opens an epoch.
+export function scopeEventContinuation(frame:CaseFrame,used:Record<string,number>,pinned?:string):CaseFrame{
+ const next={...frame,operations:[...frame.operations],facts:{...frame.facts}};
+ if(!next.operations.length)return next;
+ const candidates:{key:string;maxCalls:number;operations:CaseFrame["operations"];events:Ref[]}[]=[];
+ for(const e of frame.events.filter(e=>e.lane==="supplier"||e.lane==="buyer")){
+  const operations=frame.operations.filter(o=>o.eventId===e.id);
+  if(operations.length)candidates.push({key:hash(JSON.stringify([e.lane,e.id,e.version])),maxCalls:8,operations,events:[e]});
+ }
+ // A preliminary reply has an original-request tool name but its own independently
+ // authenticated source receipt. Select only that exact receipt and no source action.
+ const receipts=next.facts.preliminarySupplierReplies;
+ if(Array.isArray(receipts))for(const r of receipts){
+  if(!r||typeof r.receiptId!=="string")continue;
+  const operation=frame.operations.find(o=>o.spec.name==="read_preliminary_supplier_reply");
+  const e=operation&&frame.events.find(e=>e.id===operation.eventId&&e.lane==="request");
+  const props=operation?.spec.parameters.properties as Record<string,{enum?:unknown[]}>|undefined;
+  if(!operation||!e||!props?.receiptId?.enum?.includes(r.receiptId))continue;
+  candidates.push({key:hash(JSON.stringify(["preliminary",r.receiptId,e.version])),maxCalls:2,events:[e],operations:[{...operation,spec:{...operation.spec,parameters:{...operation.spec.parameters,properties:{...props,receiptId:{...props.receiptId,enum:[r.receiptId]}}}}}]});
+ }
+ const valid=Object.entries(used).length<=MAX_EVENT_CONTINUATIONS&&Object.entries(used).every(([k,n])=>/^[a-f0-9]{64}$/.test(k)&&Number.isInteger(n)&&n>=0&&n<=8);
+ const chosen=valid?candidates.find(c=>pinned?c.key===pinned:(used[c.key]??0)<c.maxCalls&&(Object.hasOwn(used,c.key)||Object.keys(used).length<MAX_EVENT_CONTINUATIONS)):undefined;
+ if(!chosen){next.operations=[];next.facts.eventContinuationExhausted=true;return next;}
+ next.events=chosen.events;next.operations=chosen.operations;next.eventContinuation={key:chosen.key,maxCalls:chosen.maxCalls};next.facts.eventScopedContinuation=true;
+ return next;
+}
 export function catalogue(frame:CaseFrame):ToolSpec[]{
  const seen=new Map<string,ToolSpec>();
  for(const o of frame.operations){
@@ -76,6 +105,13 @@ export async function driveProcurementCase(scope:Scope,ports:CasePorts,limit=6){
   const claim=await ports.reserve(scope,frame.revision);if(!claim)return "CASE_BUSY_OR_LIMIT";
   if(!frame.operations.length&&frame.facts.pendingOwnerApproval){const owner=(frame.waits??[]).find(d=>d.wakeOn==="OWNER_DECISION_RECORDED");if(owner){try{await ports.close(scope,claim,"WAITING",owner);return "WAITING"}catch(e){if(!(e instanceof CasePreflightHold))throw e;await ports.close(scope,claim,e.code);return e.code}}}
   if(frame.facts.rfqDispatchPending===true){await ports.close(scope,claim,"RFQ_DISPATCH_PENDING");return "RFQ_DISPATCH_PENDING"}
+  if(!frame.operations.length&&typeof frame.facts.preliminaryIdleCode==="string"){
+   const code=frame.facts.preliminaryIdleCode;
+   const wait=code==="WAITING"?frame.waits?.find(d=>d.wakeOn==="SUPPLIER_REPLY_RECEIVED"):undefined;
+   if(wait){try{await ports.close(scope,claim,"WAITING",wait);return "WAITING"}catch(e){if(!(e instanceof CasePreflightHold))throw e;await ports.close(scope,claim,e.code);return e.code}}
+   if(["PRELIMINARY_DISPATCH_PENDING","PRELIMINARY_SOURCE_RESEARCH_COMPLETE","PRELIMINARY_DELIVERY_HELD"].includes(code)){await ports.close(scope,claim,code);return code}
+  }
+  if(!frame.operations.length&&frame.facts.eventContinuationExhausted===true){await ports.close(scope,claim,"CASE_EVENT_CALLS_EXHAUSTED");return "CASE_EVENT_CALLS_EXHAUSTED"}
   if(!frame.operations.length){const status=frame.facts.repairResearchOnly===true?(frame.facts.repairResearchComplete===true?"REPAIR_LOCAL_RESEARCH_COMPLETE":(Array.isArray(frame.facts.repairResearchUnmatched)&&frame.facts.repairResearchUnmatched.length?"REPAIR_LOCAL_RESEARCH_HELD_UNMATCHED":"REPAIR_LOCAL_RESEARCH_HELD")):frame.facts.pausedIntakeComplete===true?"INTAKE_READ_ONLY_COMPLETE":frame.facts.triage==="NON_DEMAND"?"NON_DEMAND_ARCHIVED":frame.facts.triage==="INSUFFICIENT"||frame.facts.triage==="MIXED"?"ADDITIONAL_EVIDENCE_REQUIRED":"NO_ELIGIBLE_CASE_ACTION";await ports.close(scope,claim,status);return status;}
   let reply:Reply;try{reply=await ports.infer([...history,ctx],tools)}catch(e){if(e instanceof CasePreflightHold){await ports.close(scope,claim,e.code);return e.code}await ports.interrupt(scope,claim,"MODEL_UNCERTAIN");return "MODEL_UNCERTAIN"}
   await ports.settle(scope,claim,reply);
