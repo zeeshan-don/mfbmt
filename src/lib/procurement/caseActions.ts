@@ -129,8 +129,18 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
   f.authorizationStamp=hash(JSON.stringify([paused?.consentDigest??"HEADER_CONTENT_ONLY",paused?.pausedAt??null,src.data.sourceId,src.version,grantSig,src.data.allowDocumentProcessing,src.data.allowImageProcessing,f.events,...(src.data.headerContentOnly?["HEADER_CONTENT_ONLY"]:[]),...(src.data.layoutContentOnly?["LAYOUT_CONTENT_ONLY"]:[])]));
   return f;
  }
- const rows=!tableIncomplete&&(!triage||triage==="DEMAND")&&s.demand?await tx.enquiryItem.findMany({where:{organizationId:tenant,enquiryId:enq,retiredAt:null,sourceKey:{startsWith:"responses:"+src.data.sourceId+":"}},select:{id:true,lineNo:true,description:true,unit:true,extractedJson:true,matchedStockJson:true},orderBy:{lineNo:"asc"},take:81}):[];
+ const rows=!tableIncomplete&&(!triage||triage==="DEMAND")&&s.demand?await tx.enquiryItem.findMany({where:{organizationId:tenant,enquiryId:enq,retiredAt:null,sourceKey:{startsWith:"responses:"+src.data.sourceId+":"}},select:{id:true,lineNo:true,sourceKey:true,quantity:true,description:true,unit:true,extractedJson:true,matchedStockJson:true},orderBy:{lineNo:"asc"},take:81}):[];
  const stockRows=rows.slice(0,80).map(r=>{const v=parseJson<{sourceVersion?:string;coverage?:{status?:string;fromStock?:number|null;toSource?:number|null;checkedAt?:string;basis?:string;requiredSourcingQty?:number}}>(r.matchedStockJson,{});return {lineId:r.id,lineNo:r.lineNo,...(v.sourceVersion===src.version&&v.coverage?{status:v.coverage.status,fromStock:v.coverage.fromStock,toSource:v.coverage.toSource,checkedAt:v.coverage.checkedAt,basis:v.coverage.basis,...(v.coverage.basis==="SOURCING_FIRST_POLICY"?{requiredSourcingQty:v.coverage.requiredSourcingQty}:{})}:{status:"UNCHECKED"})}});
+ const waitingRecovery=await (await import("./preliminaryPublicWaitingRecovery")).preliminaryWaitingRecoveryProgress(tx,tenant,enq,src.data,rows,m);
+ if(waitingRecovery&&(waitingRecovery.invalid||waitingRecovery.pendingLineIds.length)){
+  const pending=waitingRecovery.pendingLineIds.slice(0,20);
+  const current=f.operations.find(o=>o.eventId===src.data!.sourceId&&o.spec.name==="get_inventory_coverage");
+  f.operations=[];f.events=f.events.filter(e=>e.id===src.data!.sourceId&&e.lane==="request");f.waits=[];
+  if(!waitingRecovery.invalid&&current&&pending.length)f.operations.push({...current,spec:{...current.spec,description:"Refresh the exact recovered case's prior stale warehouse observations for these source-bound line IDs before any public research. Unknown remains unknown. Do not repeat completed IDs.",parameters:{type:"object",additionalProperties:false,required:["lineIds"],properties:{lineIds:{type:"array",items:{type:"string",enum:pending}}}}}});
+  f.facts={...f.facts,stockRows,preliminaryPublicRecovery:true,preliminaryPublicRecoveryInvalid:waitingRecovery.invalid,preliminaryRecoveryStockLineIds:pending,uncheckedStock:pending.length};
+  f.authorizationStamp=hash(JSON.stringify([src.version,"PRELIMINARY_PUBLIC_WAITING_RECOVERY",waitingRecovery,stockRows,f.events]));
+  return f;
+ }
  if(src.data.repairResearchOnly){
   const exact=triage==="DEMAND"&&s.read&&s.demand&&!s.sourceAccountingUnverified&&s.remainingInputs===0&&!pendingMedia.length&&rows.length>0&&rows.length<=40&&rows.length===stockRows.length;
   const unchecked=stockRows.filter(r=>r.status==="UNCHECKED").map(r=>r.lineId);
@@ -155,6 +165,12 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
  }
  if(ready&&s.stock&&available&&triage==="DEMAND"&&!pairPending&&!src.data.readOnlyHeldReplay&&src.data.allowNonbindingRfq&&intakePhase!=="EXCEPTION"&&!s.boundStockDraft){
   const options=await(await import("./nativePreliminaryOptions")).inspectPreliminaryOptions(tx,tenant,enq);if(options){f.facts.preliminaryOptions=options;f.operations.push({eventId:src.data.sourceId,effect:"outbound",spec:{type:"function",name:"prepare_and_queue_preliminary_options",description:"Choose one or more verified supplier groups from this current preliminary catalogue snapshot. Sends one grouped nonbinding request for options and missing information per chosen supplier under explicit owner permission; never assumes shortage, orders, price or unit. Use group IDs only.",strict:true,parameters:{type:"object",properties:{snapshot:{type:"string",enum:[options.snapshot]},groupIds:{type:"array",items:{type:"string",enum:options.groups.map(g=>g.groupId)}}},required:["snapshot","groupIds"],additionalProperties:false}}});}
+ }
+ const preliminaryReplies=ready&&available&&triage==="DEMAND"&&!pairPending&&!src.data.readOnlyHeldReplay?await tx.sourcingEvent.findMany({where:{organizationId:tenant,enquiryId:enq,type:"NATIVE_PRELIMINARY_REPLY_SOURCE"},select:{id:true,payloadJson:true},orderBy:{createdAt:"asc"},take:33}):[];
+ const currentPreliminary=preliminaryReplies.filter(e=>parseJson<{sourceVersion?:string}>(e.payloadJson,{}).sourceVersion===src.version&&!m.history.some(h=>h.version===src.version&&h.action==="read_preliminary_supplier_reply"&&h.ok&&h.refs.includes(e.id))).slice(0,20);
+ if(currentPreliminary.length&&f.events.some(e=>e.id===src.data!.sourceId&&e.lane==="request")){
+  f.facts.preliminarySupplierReplies=currentPreliminary.map(e=>({receiptId:e.id,commercialUse:false,lineIds:parseJson<{lineIds?:string[]}>(e.payloadJson,{}).lineIds??[]}));
+  f.operations.push({eventId:src.data.sourceId,effect:"read",spec:{type:"function",name:"read_preliminary_supplier_reply",description:"Inspect the exact original nonbinding supplier response bound to its sent options request. This is market research only: the supplier's offered quantity/unit/stock/price must never establish missing buyer unit, actual inventory or a firm offer. Select the listed receipt only.",strict:true,parameters:{type:"object",properties:{receiptId:{type:"string",enum:currentPreliminary.map(e=>e.id)}},required:["receiptId"],additionalProperties:false}}});
  }
  const sources=pairPending||src.data.readOnlyHeldReplay||tableIncomplete||triage&&triage!=="DEMAND"?[]:await tx.sourcingMessage.findMany({where:{organizationId:tenant,enquiryId:enq,kind:{in:["PROCUREMENT_AGENT_REPLY","PROCUREMENT_AGENT_BUYER"]},status:"RECEIVED"},select:{id:true,kind:true},orderBy:[{receivedAt:"desc"},{id:"asc"}],take:33});
  if(sources.length>32)throw Error("CASE_EVENT_CAPACITY_REACHED"); // don't silently discard unvisited evidence
@@ -210,7 +226,7 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
   if(rfqs.length&&!rfqs.some(x=>["SENT","SIMULATED"].includes(x.status))&&!(await tx.sourcingMessage.count({where:{organizationId:tenant,enquiryId:enq,kind:{in:["PROCUREMENT_AGENT_REPLY","PROCUREMENT_AGENT_BUYER"]},status:"RECEIVED"}})))f.facts={...f.facts,rfqDispatchPending:true};
  }
 
- f.authorizationStamp=hash(JSON.stringify([originalGrant&&hash(originalGrant),src.data.allowCommercialData,src.data.commercialScopeDigest,src.data.allowImageProcessing,src.data.allowDocumentProcessing,src.data.allowNonbindingRfq,src.data.allowPublicResearch,src.data.sourcingResearchEnabled,f.events,...(reminders.length?[reminders,dueReminders.map(r=>r.requestId)]:[])]));
+ f.authorizationStamp=hash(JSON.stringify([originalGrant&&hash(originalGrant),src.data.allowCommercialData,src.data.commercialScopeDigest,src.data.allowImageProcessing,src.data.allowDocumentProcessing,src.data.allowNonbindingRfq,src.data.allowPublicResearch,src.data.sourcingResearchEnabled,f.events,...(currentPreliminary.length?[currentPreliminary.map(x=>x.id)]:[]),...(reminders.length?[reminders,dueReminders.map(r=>r.requestId)]:[])]));
  // Consent and retained sources are unchanged when a recovery turn temporarily narrows only the action menu.
  await restrictToRevisedRead(tx,scope,j,m,f,revisions);
  await protectBoundQuote(tx,scope,j,m,f,buyerReads);if(!await parkForVerifiedCounterRevision(tx,tenant,enq,src.version,f,m.history.at(-1))&&!await parkForBoundCustomerQuote(tx,tenant,enq,src.version,f,m,ready&&(!triage||triage==="DEMAND")))parkForPendingOwnerDecision(f,await tx.approval.count({where:{organizationId:tenant,enquiryId:enq,type:"SUPPLIER_PO",status:"PENDING",invalidatedAt:null,contentHash:{not:null},boundRecipient:{not:null}}}));return f;
@@ -225,13 +241,18 @@ export async function executeNativeCaseAction(j:CaseJob,p:Pick,cfg:AgentWireConf
   const sent=id?await service.dispatchNativeSupplierClarification(j.enquiryId,id):false,code=sent?"NONBINDING_SUPPLIER_CLARIFICATION_RECORDED":id?"CLARIFICATION_DELIVERY_NOT_CONFIRMED":"DURABLE_OUTREACH_CLARIFICATION_NOT_AUTHORIZED";
   return {ref:p.intent,outcome:{ok:sent,code,output:JSON.stringify({ok:sent,code,recordIds:id?[id]:[]}),refs:id?[id]:[]}};
  }
- if(p.event.lane==="request"&&["inspect_original_attachment","record_case_disposition","schedule_warehouse_recheck","inspect_supplier_shortlist","choose_supplier_shortlist","prepare_and_queue_preliminary_options","send_supplier_followup"].includes(p.operation.spec.name)){
+ if(p.event.lane==="request"&&["inspect_original_attachment","record_case_disposition","schedule_warehouse_recheck","inspect_supplier_shortlist","choose_supplier_shortlist","prepare_and_queue_preliminary_options","send_supplier_followup","read_preliminary_supplier_reply"].includes(p.operation.spec.name)){
   const org=await requireTenantId();
   const checked=async(tx:Tx)=>{await lockCommercialEnquiry(tx,j.enquiryId);const lease=await tx.backgroundJob.count({where:{organizationId:org,id:j.jobId,lockedBy:j.workerId,attempts:j.attempt,status:"PROCESSING",leaseExpiresAt:{gt:new Date()}}});if(lease!==1)throw Error("CASE_JOB_LEASE_LOST");if(authorize)await authorize(tx);const original=await caseRequestSource(tx,org,j);if(!original.data||original.data.sourceId!==p.event.id||original.version!==p.event.version)throw Error("CASE_SOURCE_CHANGED");return original.data;};
   if(p.operation.spec.name==="send_supplier_followup"){
    const reminders=await import("./nativeSupplierReminder"),id=await db.$transaction(async tx=>reminders.queueNativeSupplierReminder(tx,org,j,await checked(tx),p.args.requestId),{timeout:45000});
    if(!id){const x={ok:false,code:"DURABLE_OUTREACH_REMINDER_SCOPE_CHANGED"};return {ref:p.intent,outcome:{...x,output:JSON.stringify(x),refs:[]}};}
    const x=await reminders.dispatchNativeSupplierReminder(j.enquiryId,id);return {ref:p.intent,outcome:{...x,output:JSON.stringify({...x,recordIds:[id]}),refs:[id]}};
+  }
+  if(p.operation.spec.name==="read_preliminary_supplier_reply"){
+   const x=await db.$transaction(async tx=>{const src=await checked(tx);return (await import("./nativePreliminaryReply")).readNativePreliminaryReply(tx,org,j.enquiryId,src.sourceVersion,String(p.args.receiptId??""));});
+   const r=x?{ok:true,code:"PRELIMINARY_REPLY_SOURCE_READ",recordIds:[x.receiptId],data:x}:{ok:false,code:"PRELIMINARY_REPLY_SCOPE_NOT_VERIFIED",recordIds:[]};
+   return {ref:p.intent,outcome:{ok:r.ok,code:r.code,output:JSON.stringify(r),refs:r.recordIds}};
   }
   if(p.operation.spec.name==="prepare_and_queue_preliminary_options"){
    const x=await db.$transaction(async tx=>{const src=await checked(tx);return (await import("./nativePreliminaryOptions")).queuePreliminaryOptions(tx,org,j,src.sourceVersion,p.args)},{timeout:45000});

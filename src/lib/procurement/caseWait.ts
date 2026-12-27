@@ -8,6 +8,12 @@ export async function caseWaitProofs(tx:Prisma.TransactionClient,tenant:string,e
  const approvals=await tx.approval.findMany({where:{organizationId:tenant,enquiryId:enquiry,type:{in:["CUSTOMER_QUOTATION","SUPPLIER_PO"]},status:"PENDING",invalidatedAt:null,contentHash:{not:null},boundRecipient:{not:null}},select:{id:true,contentHash:true},orderBy:{id:"asc"},take:4});for(const a of approvals)add("OWNER_DECISION_RECORDED",a.id+":"+a.contentHash);
  const latest=await tx.sourcingMessage.findFirst({where:{organizationId:tenant,enquiryId:enquiry,kind:{in:["RFQ_INITIAL","NEGOTIATION"]},status:"SENT",providerMessageId:{not:null},threadId:{not:null},sentAt:{not:null}},select:{id:true,sentAt:true},orderBy:[{sentAt:"desc"},{id:"asc"}]});
  if(latest?.sentAt){const reply=await tx.sourcingMessage.findFirst({where:{organizationId:tenant,enquiryId:enquiry,kind:"PROCUREMENT_AGENT_REPLY",status:"RECEIVED",receivedAt:{gte:latest.sentAt}},select:{id:true}});if(!reply&&!approvals.length)add("SUPPLIER_REPLY_RECEIVED",latest.id)}
+ if(!approvals.length){
+  const prelim=await tx.sourcingMessage.findMany({where:{organizationId:tenant,enquiryId:enquiry,kind:"CLARIFICATION",threadId:null,status:"SENT",providerMessageId:{not:null},sentAt:{not:null},decisionJson:{contains:'"preliminaryOptions":true'}},take:12});
+  const evidence=await tx.sourcingEvent.findMany({where:{organizationId:tenant,enquiryId:enquiry,type:"NATIVE_PRELIMINARY_REPLY_SOURCE"},select:{payloadJson:true},take:33});
+  const matched=new Set(evidence.flatMap(r=>{try{const v=JSON.parse(r.payloadJson);return v.sourceVersion===version&&typeof v.parentId==="string"?[v.parentId]:[];}catch{return []}}));
+  for(const r of prelim)if(!matched.has(r.id)&&(await (await import("./nativePreliminaryOptions")).sentPreliminaryParent(tx,tenant,r))?.grant.sourceVersion===version)add("SUPPLIER_REPLY_RECEIVED",r.id);
+ }
  if(!approvals.length)for(const r of reminders){const due=new Date(r.dueAt);if(Number.isFinite(+due)&&+due>Date.now())add("SUPPLIER_FOLLOWUP_DUE",r.requestId+":"+r.digest,due);}
  const q=await tx.customerQuotation.findFirst({where:{organizationId:tenant,enquiryId:enquiry,status:"SENT",providerMessageId:{not:null},sentAt:{not:null}},select:{id:true,version:true,sentAt:true},orderBy:{version:"desc"}});if(q?.sentAt&&!approvals.length){const b=await tx.sourcingMessage.findFirst({where:{organizationId:tenant,enquiryId:enquiry,kind:"PROCUREMENT_AGENT_BUYER",status:"RECEIVED",receivedAt:{gte:q.sentAt}},select:{id:true}});if(!b)add("CUSTOMER_ACCEPTANCE_RECEIVED",q.id+":"+q.version)}
  return out;

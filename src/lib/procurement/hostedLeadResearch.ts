@@ -60,6 +60,13 @@ function publicFamily(original:string){const category=inferCategoryFromDescripti
 // Never forward the user's raw product description, search suggestion, supplier/recipient,
 // dimensions, reference numbers, locations, original mail or commercial history to public search.
 export async function researchPublicLeads(org:string,j:Job,src:Source,raw:unknown):Promise<SourcingResult>{
+ const local=await import("./preliminaryPublicResearch"),preliminary=await local.researchPreliminaryPublic(org,j,src,raw);if(preliminary)return preliminary;
+ const hosted=await researchHostedPublicLeads(org,j,src,raw);
+ if(hosted.ok){const verified=await local.bindHostedPreliminaryPublic(org,j,src,raw);if(verified)return verified;}
+ return hosted;
+}
+async function researchHostedPublicLeads(org:string,j:Job,src:Source,raw:unknown):Promise<SourcingResult>{
+
  const a=ids.safeParse(raw),cfg=configuredWire(),unit=Number(process.env.ARGUS_RESPONSES_SEARCH_FEE_USD);
  if(!a.success||new Set(a.data.lineIds).size!==a.data.lineIds.length)return no("INVALID_LINE_IDS");
  if(await requireTenantId()!==org||!src.allowPublicResearch||process.env.ARGUS_RESPONSES_PUBLIC_SEARCH!=="1"||!cfg||!Number.isFinite(unit)||unit<=0||unit>5||!Number.isFinite(cfg.inputRate)||cfg.inputRate<=0||!Number.isFinite(cfg.outputRate)||cfg.outputRate<=0)return no("PUBLIC_SEARCH_NOT_CONFIGURED");
@@ -96,7 +103,7 @@ export async function researchPublicLeads(org:string,j:Job,src:Source,raw:unknow
   if(previous&&!alternate&&(cached.status!=="RETRYABLE"||(cached.attempt??0)>=2))return {code:"PUBLIC_RESEARCH_PREVIOUS_ATTEMPT_HELD"};
   const strategy=alternate?"distribution":cached.strategy??"catalogue";
   if(strategy!=="catalogue"&&strategy!=="distribution")return {code:"PUBLIC_RESEARCH_PREVIOUS_ATTEMPT_HELD"};
-  const jobs=await tx.aiUsage.count({where:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.web.responses"}});if(jobs>=max)return {code:"PUBLIC_SEARCH_LIMIT"};
+  const jobs=await tx.aiUsage.count({where:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.web.responses"}});if(jobs+await (await import("./preliminaryPublicResearch")).preliminaryTavilyAttempts(tx,org,j.enquiryId)>=max)return {code:"PUBLIC_SEARCH_LIMIT"};
   const trackOnly=nativeSpendTrackOnly(org)||await mfbmtTrackOnly(tx,org),budget=await aiBudgetStatus(limits);const reserve=unit+(cfg.inputRate*16000+cfg.outputRate*256)/1e6;
   if(!nativeBudgetAllows(budget,trackOnly)||budget.spentAed==null||(!trackOnly&&budget.spentAed+reserve*fx>budget.budgetAed))return {code:"PUBLIC_SEARCH_BUDGET_HELD"};
   const spent=await hostedSearchCaseSpend(tx,org,j.enquiryId),cap=p.agentFirst;

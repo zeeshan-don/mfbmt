@@ -885,6 +885,8 @@ export async function ingestSupplierReply(input: SupplierReplyInput): Promise<Su
   }
   // A provider resource that was already retained as an unrelated price list
   // cannot later be replayed as a case reply with different commercial meaning.
+  const preliminary=await(await import("../procurement/nativePreliminaryReply")).captureNativePreliminaryReply(input);
+  if(preliminary)return preliminary;
   const existingNativeOriginal=await(await import("../procurement/unlinkedSupplierReceipt")).retainProvenUnlinkedSupplier(input,true);
   if(existingNativeOriginal)return existingNativeOriginal;
   const nativePoAck=await(await import("../procurement/nativePoAcknowledgement")).captureNativePurchaseAcknowledgement(input);
