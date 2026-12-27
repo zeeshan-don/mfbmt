@@ -5,6 +5,7 @@ vi.mock("../src/lib/db", () => ({ db: {
   outboundMessage: {findMany:parents}, sourcingPolicy: { findUnique: findPolicy }, supplierEmailReply: { findMany: findReplies },
 } }));
 vi.mock("../src/lib/auth", () => ({ requireOwner: owner }));
+vi.mock("../src/lib/procurement/supplierCorrespondenceView",()=>({readNativePreliminaryCorrespondence:vi.fn().mockResolvedValue(null),readNativeOrdinaryCorrespondence:vi.fn().mockResolvedValue(null)}));
 import Page from "../src/app/(app)/suppliers/replies/page";
 beforeEach(() => { findPolicy.mockReset(); findReplies.mockReset(); parents.mockReset(); owner.mockReset().mockResolvedValue({id:"owner",organizationId:"sample-org",organizationTimezone:"UTC"}); });
 describe("supplier correspondence landing page", () => {

@@ -1,10 +1,10 @@
 import { parseInboundBody } from "../email/inboundBody";
 import { procurementUnit } from "../catalog/procurementUnits";
 import type { OptionMember } from "./sourceOptionsGroup";
+import {canonicalCommercialCurrency,commercialDecimal,ordinaryQuoteColumn} from "../procurement/commercialLiterals";
 
 const clean=(s:string)=>s.trim().replace(/\s+/g," ").toLowerCase();
-const positive=(s:string)=>s.trim()!==""&&/^(?:[1-9]\d*|0)(?:\.\d+)?$/.test(s.trim())&&Number.isFinite(Number(s))&&Number(s)>0?Number(s):null;
-const currencies=new Set(Intl.supportedValuesOf("currency"));
+const positive=(s:string)=>{const n=commercialDecimal(s)??(/^(?:[1-9]\d*|0)(?:\.\d+)?$/.test(s.trim())?s.trim():null);return n!==null&&Number.isFinite(Number(n))&&Number(n)>0?Number(n):null;};
 const columns:Record<string,string>={line:"line","line no":"line","rfq line":"line",item:"line",description:"description","offered description":"description","product description":"description",
  "quoted quantity":"quantity","quoted qty":"quantity",quantity:"quantity",qty:"quantity",currency:"currency",unit:"unit",uom:"unit","unit price":"price",
  "available qty":"available",availability:"available","available quantity":"available",moq:"moq","min order qty":"moq","pack size":"pack", "lead time":"lead","lead time (days)":"lead", "valid until":"valid","delivery terms":"terms","freight":"freight",deviations:"deviations",deviation:"deviations"};
@@ -26,7 +26,7 @@ export function readOptionMatrices(matrices:readonly string[][][],members:readon
  for(const [ti,matrix] of matrices.entries()){
   const [header,...rows]=matrix;
   if(!header||header.length>35)continue;
-  const keys=header.map(h=>columns[clean(h)]??"");
+  const keys=header.map(h=>columns[clean(h)]??columns[ordinaryQuoteColumn(h)]??"");
   const seen=keys.filter(Boolean);if(new Set(seen).size!==seen.length||!["line","description","price"].every(k=>keys.includes(k)))continue;
   for(const [idx,cells] of rows.entries()){
    if(idx>499||cells.length!==header.length||cells.some(c=>typeof c!=="string"||c.length>500)){unbound++;continue;}
@@ -34,7 +34,7 @@ export function readOptionMatrices(matrices:readonly string[][][],members:readon
    if(!/^\d{1,3}$/.test(get("line"))){unbound++;continue;}
    const lineNo=Number(get("line")),m=members.find(m=>m.lineNo===lineNo);
    if(!m||!get("description")){unbound++;continue;}
-   const qty=positive(get("quantity")),price=positive(get("price")),unit=procurementUnit(get("unit")),currency=currencies.has(get("currency").toUpperCase())?get("currency").toUpperCase():null;
+   const qty=positive(get("quantity")),price=positive(get("price")),unit=procurementUnit(get("unit")),currency=canonicalCommercialCurrency(get("currency"));
    const deviations=get("deviations"),same=clean(m.description)===clean(get("description"));
    const basis=unit!==null&&unit===procurementUnit(m.requestUnit)&&qty===m.requestedQuantity;
    const rawAvailable=get("available"),noStock=/^(?:out of stock|no stock|not available|unavailable|none)$/i.test(rawAvailable);

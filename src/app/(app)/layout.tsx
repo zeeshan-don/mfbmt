@@ -10,6 +10,7 @@ import { readWorkspaceAutomationReadiness } from "@/lib/automation/workspaceRead
 import { AutomationStatusPill } from "@/components/automation-status-pill";
 import { canManageWorkspaceAutomation, getWorkspaceAutomationConfig } from "@/lib/automation/workspaceControls";
 import { isDemoMode } from "@/lib/env";
+import { ownerPendingApprovals } from "@/lib/automation/ownerWorkspaceStatus";
 import { workerLiveness, type WorkerLiveness } from "@/lib/workflow/jobs";
 import { timeAgo } from "@/lib/format";
 import { LogOut } from "lucide-react";
@@ -36,7 +37,7 @@ function AutomationStatus({
           aria-hidden
         />
         <span className={active ? "text-soft" : stale ? "text-warn" : "text-muted"}>
-          {active ? "Automation active" : stale ? "Automation not responding" : "Automation not started"}
+          {active ? "Background worker responding" : stale ? "Background worker not responding" : "Background worker not started"}
         </span>
       </span>
       {worker.lastSeenAt ? (
@@ -62,7 +63,7 @@ export default async function AppLayout({ children, modal }: { children: React.R
     db.enquiryItem.count({
       where: { sourcingStatus: { in: ["QUEUED", "SEARCHING"] }, enquiry: { archivedAt: null } },
     }),
-    user.role === "OWNER" ? db.approval.count({ where: { status: "PENDING" } }) : Promise.resolve(0),
+    user.role === "OWNER" ? ownerPendingApprovals(user.organizationId).then(p=>p.total) : Promise.resolve(0),
     getWorkspaceAutomationConfig(user.organizationId),
     readWorkspaceAutomationReadiness(user),
   ]);
@@ -110,8 +111,8 @@ export default async function AppLayout({ children, modal }: { children: React.R
               </Link>
               <ThemeToggle />
               <div className="flex items-center gap-2 border-l border-line pl-2 sm:pl-3">
-                <Link href="/account" className="hidden text-right leading-tight hover:text-accent sm:block">
-                  <p className="text-xs font-medium text-ink">{user.name}</p>
+                <Link href="/account" className="text-right leading-tight hover:text-accent" aria-label="Profile and account">
+                  <p className="hidden text-xs font-medium text-ink sm:block">{user.name}</p>
                   <p className="text-[11px] text-muted">{user.role === "OWNER" ? "Owner" : "Staff"}</p>
                 </Link>
                 <form action={logoutAction}>
@@ -134,7 +135,7 @@ export default async function AppLayout({ children, modal }: { children: React.R
         </header>
         <main className="mx-auto w-full max-w-7xl flex-1 px-4 pb-24 pt-6 sm:px-6 lg:pb-10 lg:pt-8">{children}</main>
       </div>
-      <MobileTabBar role={user.role} />
+      <MobileTabBar role={user.role} pendingApprovals={pendingApprovals} />
       {modal}
       {user.role === "OWNER" ? <AskArgusLauncher /> : null}
     </div>

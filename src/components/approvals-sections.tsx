@@ -18,6 +18,7 @@ export type ApprovalItemView = {
 };
 
 function money(value: unknown, currency: unknown): string {
+  if(value==null||value==="")return "-";
   const amount = typeof value === "number" ? value : Number(value);
   const code = typeof currency === "string" && currency ? currency : "AED";
   if (!Number.isFinite(amount)) return "—";
@@ -41,7 +42,7 @@ function Summary({ item }: { item: ApprovalItemView }) {
   if (item.category === "CUSTOMER_QUOTATION") {
     return (
       <div className="grid gap-x-5 gap-y-1 text-xs sm:grid-cols-2 lg:grid-cols-3">
-        <span><span className="text-muted">Customer: </span>{text(p.customerName)}</span>
+        <span><span className="text-muted">Customer: </span>{text(p.customerName)}</span><span className="break-words"><span className="text-muted">Recipient: </span>{text(p.recipient)}</span>
         <span><span className="text-muted">Enquiry: </span>{text(p.enquiryRef)}</span>
         <span><span className="text-muted">Items: </span>{text(p.itemCount)}</span>
         <span><span className="text-muted">Recommended selling price: </span>{money(p.recommendedSellingPrice, p.currency)}</span>
@@ -56,7 +57,7 @@ function Summary({ item }: { item: ApprovalItemView }) {
   if (item.category === "SUPPLIER_PURCHASE") {
     return (
       <div className="grid gap-x-5 gap-y-1 text-xs sm:grid-cols-2 lg:grid-cols-3">
-        <span><span className="text-muted">Supplier: </span>{text(p.supplierName)}</span>
+        <span><span className="text-muted">Supplier: </span>{text(p.supplierName)}</span><span className="break-words"><span className="text-muted">Recipient: </span>{text(p.recipient)}</span>
         <span><span className="text-muted">Related customer orders: </span>{Array.isArray(p.relatedCustomerOrders) ? (p.relatedCustomerOrders as string[]).join(", ") : "—"}</span>
         <span><span className="text-muted">Items: </span>{text(p.itemCount)}</span>
         <span><span className="text-muted">Original comparable quotation: </span>{money(p.originalComparableQuotation, p.currency)}</span>
@@ -72,7 +73,7 @@ function Summary({ item }: { item: ApprovalItemView }) {
     return (
       <div className="grid gap-x-5 gap-y-1 text-xs sm:grid-cols-2 lg:grid-cols-3">
         <span><span className="text-muted">Invoice: </span>{text(p.invoiceNumber)}</span>
-        <span><span className="text-muted">Customer: </span>{text(p.customerName)}</span>
+        <span><span className="text-muted">Customer: </span>{text(p.customerName)}</span><span className="break-words"><span className="text-muted">Recipient: </span>{text(p.recipient)}</span>
         <span><span className="text-muted">Order: </span>{text(p.salesOrderNumber)}</span>
         <span><span className="text-muted">Items: </span>{text(p.itemCount)}</span>
         <span><span className="text-muted">Total: </span>{money(p.total, p.currency)}</span>
@@ -84,7 +85,7 @@ function Summary({ item }: { item: ApprovalItemView }) {
   return (
     <div className="grid gap-x-5 gap-y-1 text-xs sm:grid-cols-2">
       <span><span className="text-muted">Subject: </span>{text(p.description ?? p.quoteNumber ?? p.body ?? item.type)}</span>
-      {p.supplierName ? <span><span className="text-muted">Supplier: </span>{text(p.supplierName)}</span> : null}
+      {p.supplierName ? <span><span className="text-muted">Supplier: </span>{text(p.supplierName)}</span><span className="break-words"><span className="text-muted">Recipient: </span>{text(p.recipient)}</span> : null}
     </div>
   );
 }
@@ -216,6 +217,7 @@ function Section({
         <EmptyState icon={<BadgeCheck size={18} aria-hidden />} title={`No pending ${title.toLowerCase()}`} description="Nothing is waiting in this section." />
       ) : (
         <div className="space-y-3 px-4 pb-4">
+          <details className="rounded-control border border-line p-2"><summary className="cursor-pointer text-xs font-medium">Optional bulk approval controls</summary><div className="mt-2 space-y-2">
           {selectable.length > 0 ? (
             <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted">
               <label className="inline-flex items-center gap-1.5">
@@ -243,6 +245,7 @@ function Section({
               Approve &amp; Send selected ({selected.size})
             </Button>
           </form>
+</div></details>
           <ul className="space-y-2">
             {items.map((item) => {
               const eligible = !item.excludedReason && selectable.some((row) => row.id === item.id);
@@ -268,11 +271,11 @@ function Section({
                         </div>
                         <div className="flex items-center gap-2">
                           <a href={`/api/approvals/${item.id}/preview`} target="_blank" rel="noreferrer" className="text-[11px] text-accent hover:underline">PDF</a>
-                          <Link href={`/approvals/${item.id}`} className="rounded-control border border-line px-2 py-1 text-[11px] text-soft hover:bg-elevated">Review</Link>
+                          <Link href={`/approvals/${item.id}`} className="rounded-control border border-line px-2 py-1 text-[11px] text-soft hover:bg-elevated">Review and decide</Link>
                         </div>
                       </div>
                       <Summary item={item} />
-                      {item.excludedReason ? <p className="mt-1 text-[11px] text-warn">Excluded from bulk: {item.excludedReason}</p> : null}
+                      {item.excludedReason ? <p className="mt-1 text-[11px] text-warn">Not ready to send: {item.excludedReason}</p> : null}
                       <PriceDetails item={item} />
                     </div>
                   </div>
@@ -291,8 +294,7 @@ export function ApprovalSections({ items }: { items: ApprovalItemView[] }) {
     <div className="space-y-4">
       <Section title="Customer quotations" description="Recommended selling prices, purchasing cost, profit and margin." category="CUSTOMER_QUOTATION" items={items.filter((item) => item.category === "CUSTOMER_QUOTATION")} />
       <Section title="Supplier purchases" description="Purchase commitments after verified customer acceptance." category="SUPPLIER_PURCHASE" items={items.filter((item) => item.category === "SUPPLIER_PURCHASE")} />
-      <Section title="Customer invoices" description="Eligible invoice drafts for transmission." category="CUSTOMER_INVOICE" items={items.filter((item) => item.category === "CUSTOMER_INVOICE")} />
-      <Section title="Exceptions" description="Supplier options, clarifications and policy-blocked decisions." category="EXCEPTION" items={items.filter((item) => item.category === "EXCEPTION")} />
+      <details className="rounded-card border border-line bg-surface p-3"><summary className="cursor-pointer text-sm font-medium">Other accounting and exceptional decisions ({items.filter(i=>!["CUSTOMER_QUOTATION","SUPPLIER_PURCHASE"].includes(i.category)).length})</summary><div className="mt-3 space-y-3"><Section title="Customer invoices" description="Eligible invoice drafts for transmission." category="CUSTOMER_INVOICE" items={items.filter((item) => item.category === "CUSTOMER_INVOICE")} /><Section title="Exceptions" description="Policy-blocked or exceptional decisions." category="EXCEPTION" items={items.filter((item) => item.category === "EXCEPTION")} /></div></details>
     </div>
   );
 }

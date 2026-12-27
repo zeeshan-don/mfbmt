@@ -11,6 +11,8 @@ export type WorkspaceAutomationReadiness = {
   supplierNegotiation: boolean;
   supplierReminder: boolean;
   commercialDrafts: boolean;
+  reading?:boolean;
+  modelConfigured?:boolean;
 };
 
 
@@ -106,11 +108,12 @@ export function deriveAutomationPillStatus(config: WorkspaceAutomationConfig, re
   }
   if (config.mail === "auto" || config.negotiation === "auto") {
     if (!readiness) return { status: "configured", label: "Automation: Configured" };
-    if (!readiness.supplierOutreach || !readiness.commercialDrafts ||
+    if (!readiness.supplierOutreach || !readiness.commercialDrafts || readiness.reading===false || readiness.modelConfigured===false ||
         (config.negotiation === "auto" && (config.mail !== "auto" || !readiness.supplierNegotiation))) {
       return { status: "setup", label: "Automation: Setup required" };
     }
-    return { status: "active", label: "Automation: Active" };
+    // Stored permissions and configured model presence do not establish provider liveness.
+    return { status: "configured", label: "Automation: Configured" };
   }
   if (config.mail === "approval" || config.negotiation === "approval") {
     return { status: "approval", label: "Automation: Approval only" };

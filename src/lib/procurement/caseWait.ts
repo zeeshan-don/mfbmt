@@ -1,13 +1,49 @@
 import {createHash} from "node:crypto";
 import type {Prisma} from "@prisma/client";
+import {parseJson} from "../json";
 export type WaitProof={dependencyId:string;wakeOn:"WAREHOUSE_JOB_DUE"|"SUPPLIER_REPLY_RECEIVED"|"SUPPLIER_FOLLOWUP_DUE"|"OWNER_DECISION_RECORDED"|"CUSTOMER_ACCEPTANCE_RECEIVED";dueAt?:string};
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
+/** One dependency per actual outstanding supplier conversation. A reply from
+ * A never answers B/C merely because its timestamp follows their sends. Bind
+ * current provider receipt, unique thread, pinned recipient and underlying
+ * retained inbound identity; this is wait evidence only, not offer authority. */
+export async function outstandingNativeSupplierRequests(tx:Prisma.TransactionClient,tenant:string,enquiry:string):Promise<string[]>{
+ const latest=await tx.sourcingMessage.findMany({where:{organizationId:tenant,enquiryId:enquiry,kind:{in:["RFQ_INITIAL","RFQ_AMENDMENT","NEGOTIATION"]},status:"SENT",providerMessageId:{not:null},threadId:{not:null},sentAt:{not:null},mailboxRole:"PROCUREMENT",outboundMessageId:{not:null}},distinct:["threadId"],orderBy:[{sentAt:"desc"},{id:"asc"}],take:13});
+ if(latest.length>12)throw Error("CASE_SUPPLIER_WAIT_SCOPE_TOO_LARGE");
+ const outstanding:string[]=[];
+ for(const request of latest){
+  if(!request.threadId||!request.sentAt||!request.providerMessageId||!request.outboundMessageId||!request.senderAddress)continue;
+  const thread=await tx.supplierThread.findFirst({where:{organizationId:tenant,enquiryId:enquiry,id:request.threadId,supplierEmail:request.recipient,status:{notIn:["CANCELLED","CLOSED","REJECTED","DECLINED"]}},select:{id:true,supplierId:true,correlationToken:true}});
+  const ledger=await tx.outboundMessage.findFirst({where:{id:request.outboundMessageId,organizationId:tenant,operationKey:request.operationKey,kind:"SUPPLIER_RFQ",channel:"EMAIL",relatedType:"Enquiry",relatedId:enquiry,status:"SENT",recipient:request.recipient,providerMessageId:request.providerMessageId,providerThreadId:request.providerThreadId,sentAt:request.sentAt},select:{id:true}});
+  if(!thread||!ledger)continue;
+  const initial=request.kind!=="NEGOTIATION"?request:await tx.sourcingMessage.findFirst({where:{organizationId:tenant,enquiryId:enquiry,threadId:request.threadId,kind:{in:["RFQ_INITIAL","RFQ_AMENDMENT"]},status:"SENT",recipient:request.recipient,senderAddress:request.senderAddress,mailboxRole:"PROCUREMENT",sentAt:{lt:request.sentAt},providerMessageId:{not:null},outboundMessageId:{not:null}},orderBy:{sentAt:"desc"}});
+  if(!initial?.outboundMessageId||!initial.sentAt||!await tx.outboundMessage.findFirst({where:{organizationId:tenant,id:initial.outboundMessageId,operationKey:initial.operationKey,relatedType:"Enquiry",relatedId:enquiry,kind:"SUPPLIER_RFQ",channel:"EMAIL",status:"SENT",recipient:request.recipient,providerMessageId:initial.providerMessageId,providerThreadId:initial.providerThreadId,sentAt:initial.sentAt},select:{id:true}}))continue;
+  const replies=await tx.sourcingMessage.findMany({where:{organizationId:tenant,enquiryId:enquiry,threadId:request.threadId,kind:"PROCUREMENT_AGENT_REPLY",status:"RECEIVED",recipient:request.recipient,senderAddress:request.senderAddress,mailboxRole:"PROCUREMENT",receivedAt:{gt:request.sentAt}},select:{id:true,receivedAt:true,decisionJson:true},orderBy:[{receivedAt:"desc"},{id:"asc"}],take:33});
+  if(replies.length>32)throw Error("CASE_SUPPLIER_WAIT_REPLY_SCOPE_TOO_LARGE");
+  let answered=false;
+  for(const event of replies){
+   const d=parseJson<{threadId?:string;requestId?:string;replyId?:string;provider?:string;nativeId?:string;connectionId?:string;sourceVersion?:string}>(event.decisionJson,{});
+   if(d.threadId!==thread.id||d.requestId!==initial.id||!d.replyId||!d.nativeId||!d.connectionId||!d.sourceVersion||! /^[a-f0-9]{64}$/.test(d.sourceVersion)||!["GMAIL","MICROSOFT365"].includes(d.provider??"")||!event.receivedAt)continue;
+   const box=await tx.mailboxConnection.findFirst({where:{organizationId:tenant,id:d.connectionId,role:"PROCUREMENT",status:"CONNECTED",provider:d.provider,address:{equals:request.senderAddress,mode:"insensitive"}},select:{id:true}});if(!box)continue;
+   const r=await tx.supplierEmailReply.findFirst({where:{organizationId:tenant,id:d.replyId,supplierId:thread.supplierId,provider:d.provider,fromAddress:{equals:request.recipient,mode:"insensitive"},mailboxRole:"PROCUREMENT",mailboxAddress:{equals:request.senderAddress,mode:"insensitive"},receivedAt:event.receivedAt,matchingStatus:"MATCHED",purchaseOrderId:null},select:{providerThreadId:true,inReplyTo:true,referencesHeader:true,subject:true,externalMessageId:true}});if(!r?.externalMessageId)continue;
+   const refs=(r.referencesHeader??"").split(/\s+/),direct=r.inReplyTo===request.providerMessageId||refs.includes(request.providerMessageId),provider=!!request.providerThreadId&&r.providerThreadId===request.providerThreadId;
+   // Native reply capture's requestId always names the initial RFQ. A later
+   // negotiation needs the actual provider conversation/parent, not simply a
+   // newly received event carrying that same initial ID. Explicit reference to
+   // the old initial alone is not evidence of answering the latest negotiation.
+   const staleParent=request.kind==="NEGOTIATION"&&!!initial.providerMessageId&&r.inReplyTo===initial.providerMessageId&&!direct;
+   const token=request.kind==="RFQ_INITIAL"&&!!thread.correlationToken&&!!r.subject?.includes("[ARGUS-RFQ:"+thread.correlationToken+"]");
+   if(!staleParent&&(direct||provider||token)){answered=true;break;}
+  }
+  if(!answered)outstanding.push(request.id);
+ }
+ return outstanding;
+}
 export async function caseWaitProofs(tx:Prisma.TransactionClient,tenant:string,enquiry:string,version:string,probe:unknown,reminders:readonly {requestId:string;dueAt:string;digest:string}[]=[]):Promise<WaitProof[]>{
  const out:WaitProof[]=[];const add=(wakeOn:WaitProof["wakeOn"],id:string,due?:Date)=>out.push({dependencyId:"dep_"+hash(JSON.stringify([tenant,enquiry,version,wakeOn,id,due?.toISOString()])).slice(0,24),wakeOn,...(due?{dueAt:due.toISOString()}:{})});
  const p=probe as {round?:number;cursor?:string}|null;if(p&&Number.isSafeInteger(p.round)&&typeof p.cursor==="string"){const k="procurement.stock.recheck:"+hash([enquiry,version,p.round,p.cursor].join("|"));const job=await tx.backgroundJob.findFirst({where:{organizationId:tenant,idempotencyKey:k,type:"PROCUREMENT_STOCK_RECHECK",status:"QUEUED"},select:{id:true,runAfter:true}});if(job)add("WAREHOUSE_JOB_DUE",job.id,job.runAfter)}
  const approvals=await tx.approval.findMany({where:{organizationId:tenant,enquiryId:enquiry,type:{in:["CUSTOMER_QUOTATION","SUPPLIER_PO"]},status:"PENDING",invalidatedAt:null,contentHash:{not:null},boundRecipient:{not:null}},select:{id:true,contentHash:true},orderBy:{id:"asc"},take:4});for(const a of approvals)add("OWNER_DECISION_RECORDED",a.id+":"+a.contentHash);
- const latest=await tx.sourcingMessage.findFirst({where:{organizationId:tenant,enquiryId:enquiry,kind:{in:["RFQ_INITIAL","NEGOTIATION"]},status:"SENT",providerMessageId:{not:null},threadId:{not:null},sentAt:{not:null}},select:{id:true,sentAt:true},orderBy:[{sentAt:"desc"},{id:"asc"}]});
- if(latest?.sentAt){const reply=await tx.sourcingMessage.findFirst({where:{organizationId:tenant,enquiryId:enquiry,kind:"PROCUREMENT_AGENT_REPLY",status:"RECEIVED",receivedAt:{gte:latest.sentAt}},select:{id:true}});if(!reply&&!approvals.length)add("SUPPLIER_REPLY_RECEIVED",latest.id)}
+ if(!approvals.length)for(const request of await outstandingNativeSupplierRequests(tx,tenant,enquiry))add("SUPPLIER_REPLY_RECEIVED",request);
  if(!approvals.length){
   const prelim=await tx.sourcingMessage.findMany({where:{organizationId:tenant,enquiryId:enquiry,kind:"CLARIFICATION",threadId:null,status:"SENT",providerMessageId:{not:null},sentAt:{not:null},decisionJson:{contains:'"preliminaryOptions":true'}},take:12});
   const evidence=await tx.sourcingEvent.findMany({where:{organizationId:tenant,enquiryId:enquiry,type:"NATIVE_PRELIMINARY_REPLY_SOURCE"},select:{payloadJson:true},take:33});
@@ -89,7 +125,7 @@ export async function parkForBoundCustomerQuote(
  // capture failure left it with no offered operations. Every other retained
  // supplier packet must have an already successful current offer recording.
  const event=sources.find(s=>s.id===receipt.event&&s.kind==="PROCUREMENT_AGENT_REPLY");
- if(!event||parseJson<{sourceVersion?:string}>(event.decisionJson,{}).sourceVersion!==receipt.version||sources.some(s=>s.id!==event.id&&(s.kind!=="PROCUREMENT_AGENT_REPLY"||!state.history.some(h=>h.event===s.id&&h.version===parseJson<{sourceVersion?:string}>(s.decisionJson,{}).sourceVersion&&h.action==="record_supplier_offers"&&h.ok))))return false;
+ if(!event||parseJson<{sourceVersion?:string}>(event.decisionJson,{}).sourceVersion!==receipt.version||sources.some(s=>s.id!==event.id&&(s.kind!=="PROCUREMENT_AGENT_REPLY"||!state.history.some(h=>h.event===s.id&&h.version===parseJson<{sourceVersion?:string}>(s.decisionJson,{}).sourceVersion&&["record_supplier_offers","record_verified_supplier_offers"].includes(h.action)&&h.ok))))return false;
  if(!await tx.mailboxConnection.findFirst({where:{organizationId:tenant,id:anchor.boxId,role:"SALES",status:"CONNECTED",address:{equals:a.boundSender,mode:"insensitive"}},select:{id:true}}))return false;
  // Bind exact current document content against the original stored attachment
  // digest. The ordinary final approval/send gate independently regenerates and

@@ -3,6 +3,7 @@ import { parseFastenerSpecJson } from "../fasteners/spec";
 import type { RfqOptionalQuestion, RfqPresentation } from "./rfqPresentation";
 import { rfqRequirementLines, type RfqRequirement } from "./rfqRequirements";
 import { withGasketRfqSpecification, type GasketRfqSnapshot } from "./gasketRfqPresentation";
+import { safeNativeRfqTitle } from "./nativeRfqTitle";
 import { formatRfqQuantity, hasUnambiguousRfqNominalContext, isBareRfqNominalSize, labelRfqNominalSizes } from "./rfqSpecs";
 
 const provisionalFieldLabels = { material:"material", propertyClass:"strength grade", finish:"finish" } as const;
@@ -36,6 +37,8 @@ export type SupplierRfq = {
   amendment: boolean;
   removedLineNos?: readonly number[];
   presentation?: RfqPresentation | null;
+  /** Set only for freshly composed native RFQs with current source authority. */
+  nativeContext?: { materialTitle: string | null };
 };
 
 const plain = (value: string | null | undefined) => (value ?? "").replace(/[\u0000-\u001f\u007f\s]+/g, " ").trim();
@@ -127,21 +130,26 @@ function formatDeliveryDate(date: Date | null | undefined): string | null {
     : null;
 }
 
-function emailHtml(paragraphs: string[], rows: Array<{ lineNo: number; specification: string; quantity: string }>, terms: string[], requests: string[], reply: string): string {
+function emailHtml(paragraphs: string[], rows: Array<{ lineNo: number; specification: string; quantity: string }>, terms: string[], requests: string[], reply: string, disclaimer?:string): string {
   const paragraphsHtml = (values: string[]) => values.map((value) => `<p>${escape(value)}</p>`).join("");
   const cellStyle = "padding:8px;text-align:left;vertical-align:top;border-bottom:1px solid #cfd6dc";
   const table = rows.length
     ? `<table style="width:100%;border-collapse:collapse"><thead><tr>${["Line", "Product and specification", "Quantity"].map((title) => `<th scope="col" style="${cellStyle};background:#f2f5f7">${title}</th>`).join("")}</tr></thead><tbody>${rows.map((row) => `<tr><td style="${cellStyle}">${row.lineNo}</td><td style="${cellStyle}">${escape(row.specification)}</td><td style="${cellStyle}">${escape(row.quantity)}</td></tr>`).join("")}</tbody></table>`
     : "";
-  return `<div style="max-width:720px;font-family:Arial,sans-serif;font-size:15px;line-height:1.5;color:#202832">${paragraphsHtml(paragraphs)}${table}${paragraphsHtml(terms)}${requests.length ? `<p>Please include:</p><ul>${requests.map((request) => `<li>${escape(request)}</li>`).join("")}</ul>` : ""}${paragraphsHtml([reply])}<p>Kind regards,<br>Procurement</p></div>`;
+  return `<div style="max-width:720px;font-family:Arial,sans-serif;font-size:15px;line-height:1.5;color:#202832">${paragraphsHtml(paragraphs)}${table}${paragraphsHtml(terms)}${requests.length ? `<p>Please include:</p><ul>${requests.map((request) => `<li>${escape(request)}</li>`).join("")}</ul>` : ""}${paragraphsHtml([reply])}<p>Kind regards,<br>Procurement</p>${disclaimer?paragraphsHtml([disclaimer]):""}</div>`;
 }
 
+/** Same canonical subject function at fresh render and independent review. */
+export function nativeSupplierRfqSubject(reference:string,token:string,title:string|null,lineCount:number,amendment=false){
+ const safeTitle=safeNativeRfqTitle(title,null);
+ return `${amendment?"Amended RFQ":"RFQ"} ${plain(reference)}${safeTitle?" - "+safeTitle:""} - ${lineCount} ${lineCount===1?"Line Item":"Line Items"} [ARGUS-RFQ:${plain(token)}]`;
+}
 export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: string; html: string } {
   const reference = plain(input.enquiryPublicRef);
 
   const rows = input.lines.map((line) => ({
     lineNo: line.lineNo,
-    specification: withGasketRfqSpecification(formatRfqSpecification(line.description), line.gasketRfq),
+    specification: withGasketRfqSpecification(input.nativeContext?labelRfqNominalSizes(plain(line.description)):formatRfqSpecification(line.description), line.gasketRfq),
     quantity: `${formatRfqQuantity(line.quantity, line.exactRequestedQuantity)} ${plain(line.unit)}`.trimEnd(),
   }));
   const exw = input.buyerRequirements?.includes("exw") === true;
@@ -155,7 +163,7 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
   const emphasis = rows.length && presentation?.subjectEmphasis === "DELIVERY" && deliveryEmphasis
     ? `: delivery ${deliveryEmphasis}`
     : rows.length > 1 && presentation?.subjectEmphasis === "LINE_COUNT" ? `: ${rows.length} items` : "";
-  const subject = `${input.amendment ? "Amended RFQ" : "RFQ"} ${reference}${emphasis} [ARGUS-RFQ:${plain(input.correlationToken)}]`;
+  const subject = input.nativeContext?nativeSupplierRfqSubject(reference,input.correlationToken,input.nativeContext.materialTitle,rows.length,input.amendment):`${input.amendment ? "Amended RFQ" : "RFQ"} ${reference}${emphasis} [ARGUS-RFQ:${plain(input.correlationToken)}]`;
   const currency = known(input.requestedCurrency)?.toUpperCase();
   const requestedCurrency = currency && /^[A-Z]{3}$/.test(currency) ? currency : null;
   const removed = input.removedLineNos?.length
@@ -166,7 +174,9 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
   const intro = input.amendment
     ? rows.length ? `Please update your quotation for RFQ ${reference} to reflect the changes below.`
       : `Please note this change to RFQ ${reference}.`
-    : presentation?.introduction === "FORMAL"
+    : input.nativeContext
+      ? `Please quote the following ${rows.length} ${rows.length===1?"line item":"line items"} (RFQ ${reference}).`
+      : presentation?.introduction === "FORMAL"
       ? `Please provide a quotation for the ${rows.length === 1 ? "item" : "items"} below (RFQ ${reference}).`
       : presentation?.introduction === "DELIVERY_FOCUSED" && (deliveryDate || deliveryLocation)
         ? `Could you quote the ${rows.length === 1 ? "item" : "items"} below and confirm delivery availability for RFQ ${reference}?`
@@ -202,6 +212,29 @@ export function formatSupplierRfq(input: SupplierRfq): { subject: string; body: 
     : "Please reply to confirm the change.";
   const textItems = rows.length ? ["Items to quote", ...rows.map((row) =>
     `Line ${row.lineNo} | ${row.specification} | Qty ${row.quantity}`)].join("\n") : null;
+  if(input.nativeContext&&rows.length){
+    // Ask for common quote information once; these are requests, not
+    // inferred terms. Explicit source requirements above stay byte-for-byte
+    // unchanged for the independent dispatch guard.
+    const nativeQuestions=[
+      `Quoted unit of measure, unit price ${requestedCurrency?`in ${requestedCurrency}`:"and currency"}, available quantity, minimum order quantity (MOQ) and pack size.`,
+      "Manufacturer, country of origin, and standard lead time.",
+      ...(deliveryLocation?["Freight and delivery cost separately; include express lead time and cost if offered."]:[]),
+      exw?"Quotation validity date and payment terms.":"Quotation basis, validity date and payment terms.",
+      `Available material certificates (MTC if applicable)${input.buyerRequirements?.includes("datasheet")?"":" and technical datasheets"}, and any specification deviations. If unavailable or offering an alternative, identify it separately.`,
+    ];
+    const provisional=new Map<string,number[]>();
+    for(const line of input.lines){
+      const fields=[...new Set(line.provisionalQuoteFields??[])].filter(f=>Object.hasOwn(provisionalFieldLabels,f)).map(f=>provisionalFieldLabels[f]);
+      if(fields.length){const key=fields.join(", ");provisional.set(key,[...(provisional.get(key)??[]),line.lineNo]);}
+    }
+    for(const [fields,numbers] of provisional)nativeQuestions.push(`State proposed ${fields} separately for ${numbers.length===1?"line":"lines"} ${numbers.join(", ")}. Do not substitute stated specifications.`);
+    const response="Please reply to this email, retaining the RFQ reference in the subject and the original line numbers. Mark items you cannot supply.";
+    const disclaimer="This request is non-binding and does not constitute a purchase order.";
+    const requestBlock=["Please include:",...nativeQuestions.map(r=>"- "+r)].join("\n");
+    return {subject,body:[salutation,intro,textItems,removed,terms.length?terms.join("\n"):null,requestBlock,response,"Kind regards,\nProcurement",disclaimer].filter(Boolean).join("\n\n"),
+      html:emailHtml([salutation,intro],rows,[...(removed?[removed]:[]),...terms],nativeQuestions,response,disclaimer)};
+  }
   const requestText = requests.length ? ["Please include:", ...requests.map((request) => "- " + request)].join("\n") : null;
 
   return {

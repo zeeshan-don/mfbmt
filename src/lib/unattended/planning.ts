@@ -13,7 +13,8 @@ import { compareOutreachCandidates, hasOfficialOutreachContact, normalizeOutreac
 import { rfqLineDescription } from "./rfqSpecs";
 import { SOURCE_FIRST_BASIS,sourceFirstSourcingIntent,sourceFirstPlanCoverage,sourceExactCommercialQuantity } from "../procurement/sourceFirstCoverage";
 import { ordinaryQuantityValue } from "../procurement/ordinaryQuantity";
-import { formatSupplierRfq, provisionalFastenerQuoteFields, type ProvisionalFastenerField } from "./supplierRfq";
+import { formatSupplierRfq, nativeSupplierRfqSubject, provisionalFastenerQuoteFields, type ProvisionalFastenerField } from "./supplierRfq";
+import { safeNativeRfqTitle } from "./nativeRfqTitle";
 import { currentPublicRfqCity, currentCustomerQuoteCurrency, currentBoundCustomerDeliveryTimeframe, currentCustomerRfqRequirements, readCurrentRfqRequirements, queuedRfqCurrencies, queuedRfqCurrencyIsSupported, rfqCustomerTermSourceSelect } from "./rfqCustomerTerms";
 import { queuedRfqRequirementsMatch } from "./rfqRequirements";
 import { currentGasketRfqSnapshots } from "./gasketRfqGuard";
@@ -743,6 +744,28 @@ function frozenOutreachGrant(scope:string|undefined, verified:void|string):strin
   if(verified!==undefined&&verified!==scope)throw Error("OUTREACH_GRANT_CHANGED");
   return scope;
 }
+type NativeRfqPresentationMarker={v:1;sourceVersion:string;materialTitle:string|null;groupedLineCount:number};
+function readNativeRfqPresentation(value:unknown):NativeRfqPresentationMarker|null{
+ if(!value||typeof value!=="object")return null;
+ const p=value as Partial<NativeRfqPresentationMarker>;
+ if(Object.keys(p).length!==4||p.v!==1||typeof p.sourceVersion!=="string"||!/^([a-f0-9]{64})$/.test(p.sourceVersion)||!Number.isSafeInteger(p.groupedLineCount)||p.groupedLineCount!<1||p.groupedLineCount!>50||
+   p.materialTitle!==null&&(typeof p.materialTitle!=="string"||safeNativeRfqTitle(p.materialTitle,null)!==p.materialTitle))return null;
+ return p as NativeRfqPresentationMarker;
+}
+/** Presentation evidence only. Never forward the raw customer subject/file
+ * name. Recompute the same optional title from the exact current authorized
+ * source at freeze and independent semantic review. */
+async function currentNativeRfqMaterialTitle(c:Prisma.TransactionClient,org:string,enquiryId:string,sourceVersion:string){
+ const source=await (await import("../procurement/responsesAgent")).caseRequestSource(c,org,{enquiryId,jobId:"",workerId:"",attempt:0});
+ const src=source.data;if(!src||source.version!==sourceVersion||!src.allowNonbindingRfq)return null;
+ if(src.triage!=="DEMAND"||src.hasQuotedHistory)return {materialTitle:null};
+ let attachmentTitle:string|null=null;
+ if(src.attachments.length===1&&(src.allowDocumentProcessing||src.allowImageProcessing)){
+  const a=await (await import("../procurement/caseOriginalEvidence")).authorizeCaseOriginalSelection(org,enquiryId,src,src.attachments[0],c);
+  if(a)attachmentTitle=a.filename;
+ }
+ return {materialTitle:safeNativeRfqTitle(null,attachmentTitle)??safeNativeRfqTitle(src.subject,null)};
+}
 export const nativeFreezeReceiptKey=(id:string)=>"procurement.case.rfq.freeze.v1:"+id;
 export async function nativeFrozenDraftProof(c:Prisma.TransactionClient,org:string,enquiryId:string,planId:string,p:PlanPayload,planDigest:string,sourceVersion:string,senderAddress:string|null,grant:string,mode:"strict-status"|"content-only"="strict-status"){
  if(!senderAddress||!grant||p.suppliers.length<1||new Set(p.suppliers.map(x=>x.supplierId)).size!==p.suppliers.length)throw Error("NATIVE_FROZEN_DRAFT_CHANGED");
@@ -762,6 +785,8 @@ export async function nativeFrozenDraftProof(c:Prisma.TransactionClient,org:stri
   if(decision.planHash!==planDigest||decision.responsesOutreachGrant!==grant||JSON.stringify(decision.rfqLineSnapshot)!==JSON.stringify(selected)||
     metadata.planId!==planId||metadata.supplierId!==supplier.supplierId||metadata.enquiryId!==enquiryId||metadata.threadId!==thread.id||metadata.sourcingKind!=="RFQ_INITIAL"||metadata.mailboxRole!==m.mailboxRole||metadata.senderAddress!==senderAddress||
     (decision.html??null)!==(metadata.html??null)||JSON.stringify(metadata.attachmentStorage??[])!==m.attachmentStorageJson||JSON.stringify(metadata.attachments??[])!==m.attachmentsJson)throw Error("NATIVE_FROZEN_DRAFT_CHANGED");
+  const presentation=decision.nativeRfqPresentation===undefined?undefined:readNativeRfqPresentation(decision.nativeRfqPresentation);
+  if(presentation===null||presentation&&(presentation.sourceVersion!==sourceVersion||presentation.groupedLineCount!==selected.length))throw Error("NATIVE_FROZEN_DRAFT_CHANGED");
   // A retry returns an existing receipt; never reinterpret an uncertain send.
   const pending=m.status==="QUEUED"&&l.status==="PENDING"&&l.attempts===0&&!m.sentAt&&!l.sentAt&&!m.providerMessageId&&!l.providerMessageId&&!thread.firstSentAt&&!l.claimToken;
   const sent=["SENT","SIMULATED"].includes(m.status)&&l.status==="SENT"&&l.attempts>0&&!!m.sentAt&&!!l.sentAt&&!!m.providerMessageId&&m.providerMessageId===l.providerMessageId;
@@ -771,7 +796,7 @@ export async function nativeFrozenDraftProof(c:Prisma.TransactionClient,org:stri
   // sibling that is failed, claimed, uncertain or already sent.
   if(mode==="strict-status"&&!pending&&!sent)throw Error("NATIVE_FROZEN_DRAFT_STATUS_NEEDS_RECONCILIATION");
   proofs.push([m.id,l.id,m.operationKey,thread.id,thread.correlationToken,thread.token,thread.lines.map(y=>[y.id,y.enquiryItemId,y.lineNo,y.requestedQty,y.unit,y.state]),m.recipient,m.subject,m.body,m.attachmentsJson,m.attachmentStorageJson,
-    decision.planHash,decision.planVersion,decision.responsesOutreachGrant,decision.rfqLineSnapshot,decision.html??null,decision.ordinaryBuyerBindings??null,decision.gasketRfq??null,metadata.planId,metadata.supplierId,metadata.lineCount,l.relatedType,l.relatedId,...(decision.ordinaryPublicSellerBindings!==undefined?[decision.ordinaryPublicSellerBindings]:[])]);
+    decision.planHash,decision.planVersion,decision.responsesOutreachGrant,decision.rfqLineSnapshot,decision.html??null,decision.ordinaryBuyerBindings??null,decision.gasketRfq??null,metadata.planId,metadata.supplierId,metadata.lineCount,l.relatedType,l.relatedId,...(decision.ordinaryPublicSellerBindings!==undefined?[decision.ordinaryPublicSellerBindings]:[]),...(presentation?[presentation]:[])]);
  }
  return createHash("sha256").update(JSON.stringify([org,enquiryId,planId,sourceVersion,planDigest,p,grant,senderAddress,proofs])).digest("hex");
 }
@@ -855,6 +880,9 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
   const supplierThreads: Array<{ threadId: string; supplierId: string; lineCount: number }> = [];
   const buyerRequirements = currentCustomerRfqRequirements(enquiry);
   if (buyerRequirements === null) return { planId: plan.id, version: plan.version, createdMessages, supplierThreads,...(effectiveGrant?{outreachGrantId:effectiveGrant}:{}) };
+  // New packets only. Existing stored freeze proofs remain immutable.
+  const presentationSource=shortlistVersion?await currentNativeRfqMaterialTitle(client,enquiry.organizationId,enquiryId,shortlistVersion):null;
+  const materialTitle=presentationSource?.materialTitle??null;
   for (const supplier of payload.suppliers) {
     if (supplier.lines.length === 0) continue;
     const supplierRow = await client.supplier.findUnique({
@@ -924,6 +952,7 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
       requestedCurrency: currentCustomerQuoteCurrency(enquiry),
       buyerRequirements,
       presentation,
+      ...(shortlistVersion?{nativeContext:{materialTitle}}:{}),
       lines: lineItems.map((line) => ({ lineNo: line.lineNo, description: line.description, quantity: line.toSource, unit: line.unit, exactRequestedQuantity: line.fromStock === 0 ? line.quantity : undefined,
         gasketRfq:gasketRfq.find(snapshot=>snapshot.lineNo===line.lineNo),
         provisionalQuoteFields: policy?.commercialWorkflow === "OWNER_APPROVAL" ? line.provisionalQuoteFields : undefined })),
@@ -959,6 +988,7 @@ async function freezeOutreachPlanLocked(client: Prisma.TransactionClient, enquir
         planHash: plan.hash,
         ...(effectiveGrant?{responsesOutreachGrant:effectiveGrant}:{}),
         rfqLineSnapshot: lineItems,
+        ...(presentationSource&&shortlistVersion?{nativeRfqPresentation:{v:1,sourceVersion:shortlistVersion,materialTitle,groupedLineCount:lineItems.length} satisfies NativeRfqPresentationMarker}:{}),
         ...(ordinaryBuyerBindings.length?{ordinaryBuyerBindings}:{}),
         ...(ordinaryPublicSellerBindings.length?{ordinaryPublicSellerBindings}:{}),
         ...(gasketRfq.length?{gasketRfq}:{}),
@@ -1499,8 +1529,23 @@ async function currentOutboundEvidence(message: DispatchMessage, prepared: Prepa
   const removedLineNos = message.kind === "RFQ_AMENDMENT" ? thread.lines
     .filter((line) => line.state === "REMOVED").map((line) => line.lineNo) : [];
   if (!lines.length && !removedLineNos.length) return null;
+  let presentationEvidence:{sourceDerivedMaterialTitle:string|null;groupedLineCount:number}|null=null;
+  if(decision.nativeRfqPresentation!==undefined){
+    const marker=readNativeRfqPresentation(decision.nativeRfqPresentation);
+    if(!marker||message.kind!=="RFQ_INITIAL"||marker.groupedLineCount!==lines.length)return null;
+    const current=await currentNativeRfqMaterialTitle(db,message.organizationId,message.enquiryId,marker.sourceVersion);
+    if(!current||current.materialTitle!==marker.materialTitle)return null;
+    let subject=nativeSupplierRfqSubject(enquiry.publicRef,thread.correlationToken,current.materialTitle,lines.length);
+    if(message.organizationId.startsWith("argus-mailtrial-")){
+      const route=trialRoute(message.organizationId);if(!route)return null;
+      subject=stageSubject(route,"PROCUREMENT",message.senderAddress,message.recipient,subject);
+    }
+    if(message.subject!==subject)return null;
+    presentationEvidence={sourceDerivedMaterialTitle:current.materialTitle,groupedLineCount:lines.length};
+  }
   return {
     rfqReference: enquiry.publicRef, correlationToken: thread.correlationToken,
+    ...(presentationEvidence??{}),
     deliveryLocation: enquiry.deliveryLocation, deliveryDate: enquiry.deliveryDate,
     requestedDeliveryTimeframe:currentBoundCustomerDeliveryTimeframe(enquiry),
     requestedCurrency: currentCustomerQuoteCurrency(enquiry),

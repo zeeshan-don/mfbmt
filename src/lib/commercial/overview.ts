@@ -258,7 +258,7 @@ const EVENT_TEXT: Record<string, { text: string; detail: string }> = {
   "customer_quote.blocked": { text: "Quotation held for review", detail: "Customer quote" },
   "customer_acceptance.converted": { text: "Customer confirmed the order", detail: "Sales order created" },
   "customer_acceptance.blocked": { text: "Customer reply needs review", detail: "Acceptance" },
-  "purchase_order.queued": { text: "Purchase order sent to supplier", detail: "Supplier order" },
+  "purchase_order.queued": { text: "Purchase order prepared for dispatch", detail: "Supplier order" },
   "purchase_order.blocked": { text: "Purchase order held for review", detail: "Supplier order" },
   "savings.recognized": { text: "Procurement savings realised", detail: "Savings" },
   "plan.released": { text: "Supplier allocation released", detail: "Sourcing" },
@@ -267,6 +267,7 @@ const EVENT_TEXT: Record<string, { text: string; detail: string }> = {
 
 export async function recentActivityRows(limit = 5): Promise<ActivityRow[]> {
   const events = await db.sourcingEvent.findMany({
+    where:{type:{in:Object.keys(EVENT_TEXT)}},
     orderBy: { createdAt: "desc" },
     take: limit,
     select: { id: true, enquiryId: true, type: true, payloadJson: true, createdAt: true },
@@ -288,11 +289,12 @@ export async function recentActivityRows(limit = 5): Promise<ActivityRow[]> {
   });
 }
 
-export async function actionableProductCounts() {
+export async function actionableProductCounts(excludedNativeIds:readonly string[]=[]){
+  const nonNative=excludedNativeIds.length?{id:{notIn:[...excludedNativeIds]}}:{};
   const [reviewCount, clarificationCount] = await Promise.all([
-    db.enquiry.count({ where: { archivedAt: null, status: "NEEDS_REVIEW" } }),
+    db.enquiry.count({ where: { archivedAt: null, status: "NEEDS_REVIEW",...nonNative } }),
     db.enquiryItem.count({
-      where: { retiredAt: null, reviewStatus: "NEEDS_CLARIFICATION", enquiry: { archivedAt: null } },
+      where: { retiredAt: null, reviewStatus: "NEEDS_CLARIFICATION", enquiry: { archivedAt: null,...nonNative } },
     }),
   ]);
   let needsReview = reviewCount, clarifications = clarificationCount;
@@ -302,7 +304,7 @@ export async function actionableProductCounts() {
     let cursor: string | undefined;
     for (;;) {
       const candidates: (Parameters<typeof currentIntegrityOnlyEnquiryIds>[0][number] & {_count:{items:number}})[] =
-        await db.enquiry.findMany({ where: { archivedAt: null,
+        await db.enquiry.findMany({ where: { archivedAt: null,...nonNative,
           OR: [{status:"NEEDS_REVIEW",reviewReason:{in:[passiveProductReviewReason,passiveWhatsAppFirstContactReason,passiveImageReason,passiveCardReason,passiveCardExceptionReason,attachmentIntegrityDetail,unknownImageTitle,firstOfficeTitle,waImageTitle]}},
             {status:"READY",reviewReason:passiveProductReadyReason,
               items:{some:{retiredAt:null, reviewStatus:"NEEDS_CLARIFICATION"}}}] },
@@ -325,9 +327,9 @@ export async function actionableProductCounts() {
   return {needsReview: Math.max(0,needsReview), clarifications: Math.max(0,clarifications)};
 }
 
-export async function attentionRows(_overview: BusinessOverview): Promise<AttentionRow[]> {
+export async function attentionRows(_overview: BusinessOverview,excludedNativeIds:readonly string[]=[]): Promise<AttentionRow[]> {
   const [{needsReview,clarifications},lateDeliveries,blockedFindings] = await Promise.all([
-    actionableProductCounts(),
+    actionableProductCounts(excludedNativeIds),
     db.purchaseOrder.count({
       where: { expectedDeliveryDate: { lt: new Date() }, status: { notIn: ["RECEIVED", "COMPLETED", "CANCELLED"] } },
     }),

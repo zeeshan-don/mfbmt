@@ -1,3 +1,4 @@
+import {ownerNativeWorkStatus} from "@/lib/automation/ownerWorkspaceStatus";
 import { procurementWorkListScope } from "@/lib/enquiries/procurementListScope";
 import { currentIntegrityOnlyEnquiryIds } from "@/lib/enquiries/current-integrity-records";
 import { attachmentIntegrityTitle } from "@/lib/workflow/attachmentIntegrityDiagnostic";
@@ -38,6 +39,7 @@ export default async function EnquiriesPage({
   const query = params.q?.trim();
   const after = params.after?.trim();
 
+  const nativeAttention=user.role==="OWNER"&&(filter==="attention"||filter==="clarify"||status==="NEEDS_REVIEW")?await ownerNativeWorkStatus(user.organizationId):null;
   const filterWhere = (() => {
     switch (filter) {
       case "sourcing":
@@ -103,8 +105,8 @@ export default async function EnquiriesPage({
     where: {
       archivedAt: null,
       ...procurementWorkListScope,
-      ...(status ? { status } : {}),
-      AND: [filterWhere,
+      ...(status&&!nativeAttention ? { status } : {}),
+      AND: [nativeAttention?{OR:[{id:{in:nativeAttention.holds.map(h=>h.id)}},{id:{notIn:nativeAttention.nativeIds},AND:[filterWhere,...(status?[{status}]:[])]}]}:filterWhere,
       (query
         ? {
             OR: [
@@ -136,11 +138,12 @@ export default async function EnquiriesPage({
     },
   });
 
+  const native=nativeAttention??(user.role==="OWNER"?await ownerNativeWorkStatus(user.organizationId,pageRows.map(e=>e.id)):null);
   const displayNames=await enquiryDisplayNames(pageRows,user.organizationId);
   const attentionOnly = status === "NEEDS_REVIEW" || filter === "attention" || filter === "clarify";
   const integrityOnly = await currentIntegrityOnlyEnquiryIds(pageRows);
-  const enquiries = attentionOnly ? pageRows.filter(e => !hasPassiveProductRouting(e) &&
-    !hasPassiveImageIntake(e,e.items.length) && !integrityOnly.has(e.id)) : pageRows;
+  const enquiries = attentionOnly ? pageRows.filter(e => nativeAttention?.holds.some(h=>h.id===e.id)||(!hasPassiveProductRouting(e) &&
+    !hasPassiveImageIntake(e,e.items.length) && !integrityOnly.has(e.id))) : pageRows;
   return (
     <div className="space-y-5">
       <header className="flex flex-wrap items-end justify-between gap-3">
@@ -151,9 +154,10 @@ export default async function EnquiriesPage({
             {enquiries.length} enquir{enquiries.length === 1 ? "y" : "ies"} shown. Product details, sourcing progress and quotations are recorded here.
           </p>
         </div>
+        <div className="flex flex-wrap items-center gap-2">{user.role==="OWNER"?<Link href="/quote-tracking" className="text-xs text-accent hover:underline">Quotation history</Link>:null}{user.role==="OWNER"?<Link href="/sourcing" className="text-xs text-accent hover:underline">Sourcing history</Link>:null}
         <ButtonLink href="/enquiries/new" variant="primary">
           <Plus size={15} aria-hidden /> Add a request
-        </ButtonLink>
+        </ButtonLink></div>
       </header>
 
       <div className="flex flex-col gap-3 rounded-card border border-line bg-surface p-3 xl:flex-row xl:items-center xl:justify-between">
@@ -221,7 +225,7 @@ export default async function EnquiriesPage({
                   const order = enquiry.salesOrders[0] ?? null;
                   const first = enquiry.items[0]?.description ?? "Awaiting product lines";
                   const summary = enquiry.items.length > 1 ? `${first} +${enquiry.items.length - 1} more` : first;
-                  const stageLabel = order ? (order.status === "DELIVERED" || order.status === "CLOSED" ? "Delivery completed" : "Orders placed") : businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry), hasPassiveImageIntake(enquiry,enquiry.items.length), integrityOnly.has(enquiry.id));
+                  const stageLabel = order ? (order.status === "DELIVERED" || order.status === "CLOSED" ? "Delivery completed" : "Orders placed") : native?.stageById[enquiry.id]??businessStageLabel(enquiry.status, quotation, hasPassiveProductRouting(enquiry), hasPassiveImageIntake(enquiry,enquiry.items.length), integrityOnly.has(enquiry.id));
                   return (
                     <tr key={enquiry.id} className="border-t border-line/70 transition-colors hover:bg-elevated/40">
                       <td className="px-4 py-3">

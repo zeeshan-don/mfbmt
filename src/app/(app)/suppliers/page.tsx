@@ -38,7 +38,7 @@ export default async function SuppliersPage({
       <PageHeader
         title="Suppliers"
         description="The suppliers your company knows about. Saved suppliers are searched first for every shortage."
-        actions={<ButtonLink href="/suppliers/outreach" size="sm">Draft RFQs</ButtonLink>}
+        actions={isOwner?<div className="flex flex-wrap gap-2"><ButtonLink href="/suppliers/outreach" size="sm">Supplier outreach history</ButtonLink><ButtonLink href="/suppliers/replies" size="sm">Supplier replies</ButtonLink><ButtonLink href="/suppliers/negotiations" size="sm">Negotiations</ButtonLink></div>:undefined}
       />
 
       {params.error ? <Notice tone="danger" title="Could not save">{params.error}</Notice> : null}

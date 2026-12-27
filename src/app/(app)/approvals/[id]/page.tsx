@@ -105,7 +105,7 @@ export default async function ApprovalDetailPage({
                 <p><span className="text-muted">Gross margin: </span>{payload.grossMarginPct == null ? "—" : `${Number(payload.grossMarginPct).toFixed(2)}%`}</p>
                 <p><span className="text-muted">Delivery: </span>{text(payload.delivery)}</p>
                 <p><span className="text-muted">Validity: </span>{text(payload.validity)}</p>
-                <p><span className="text-muted">Recipient: </span>{text(payload.recipient)}</p>
+                <p><span className="text-muted">Recipient: </span>{text(approval.boundRecipient??payload.recipient)}</p>
               </>
             ) : null}
             {category === "SUPPLIER_PURCHASE" || approval.type === "SUPPLIER_PO" ? (
@@ -131,7 +131,7 @@ export default async function ApprovalDetailPage({
                 <p><span className="text-muted">Total: </span>{money(payload.total, payload.currency)}</p>
                 <p><span className="text-muted">Invoice date: </span>{text(payload.invoiceDate)}</p>
                 <p><span className="text-muted">Due date: </span>{text(payload.dueDate)}</p>
-                <p><span className="text-muted">Recipient: </span>{text(payload.recipient)}</p>
+                <p><span className="text-muted">Recipient: </span>{text(approval.boundRecipient??payload.recipient)}</p>
               </>
             ) : null}
             {!isCommercial ? (

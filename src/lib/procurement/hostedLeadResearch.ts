@@ -14,6 +14,8 @@ import {env} from "../env";
 import {CATEGORIES,inferCategoryFromDescription} from "../catalog/categories";
 import {publicLeadUrl} from "../workflow/sourcing-discovery-display";
 import {configuredWire} from "./responsesWire";
+import {canUseWorkloadHostedSearch} from "./caseWorkloadContinuation";
+import type {Memory} from "./caseActions";
 import type {SourcingResult} from "./responsesSourcing";
 type Job={enquiryId:string;jobId:string;workerId:string;attempt:number};
 type Source={sourceId:string;sourceVersion:string;allowPublicResearch:boolean};
@@ -107,7 +109,7 @@ async function researchHostedPublicLeads(org:string,j:Job,src:Source,raw:unknown
   const trackOnly=nativeSpendTrackOnly(org)||await mfbmtTrackOnly(tx,org),budget=await aiBudgetStatus(limits);const reserve=unit+(cfg.inputRate*16000+cfg.outputRate*256)/1e6;
   if(!nativeBudgetAllows(budget,trackOnly)||budget.spentAed==null||(!trackOnly&&budget.spentAed+reserve*fx>budget.budgetAed))return {code:"PUBLIC_SEARCH_BUDGET_HELD"};
   const spent=await hostedSearchCaseSpend(tx,org,j.enquiryId),cap=p.agentFirst;
-  if(!spent||cap?.enabled!==true||typeof cap.maxUsd!=="number"||!Number.isFinite(cap.maxUsd)||cap.maxUsd<=0||!Number.isSafeInteger(cap.maxCalls)||!Number.isSafeInteger(m.calls)||typeof m.charge!=="number"||!Number.isFinite(m.charge)||m.charge<0||m.calls!+spent.calls>=cap.maxCalls!||(!trackOnly&&m.charge+spent.usd+reserve>cap.maxUsd))return {code:"PUBLIC_CASE_BUDGET_HELD"};
+  if(!spent||cap?.enabled!==true||typeof cap.maxUsd!=="number"||!Number.isFinite(cap.maxUsd)||cap.maxUsd<=0||!Number.isSafeInteger(cap.maxCalls)||!Number.isSafeInteger(m.calls)||typeof m.charge!=="number"||!Number.isFinite(m.charge)||m.charge<0||m.calls!+spent.calls>=96||m.calls!+spent.calls>=cap.maxCalls!&&!(trackOnly&&await canUseWorkloadHostedSearch(tx,{tenant:org,enquiry:j.enquiryId},j,m as Memory,cap.maxCalls!,m.calls!+spent.calls,src.sourceId,src.sourceVersion,lineIds))||(!trackOnly&&m.charge+spent.usd+reserve>cap.maxUsd))return {code:"PUBLIC_CASE_BUDGET_HELD"};
   const usage=await tx.aiUsage.create({data:{organizationId:org,enquiryId:j.enquiryId,jobType:"procurement.web.responses",provider:"openai",model:cfg.model,inputTokens:0,outputTokens:0,estimatedCostUsd:reserve,success:false}});
   const attempt=(cached.attempt??0)+1,prior=previous?{status:cached.status,usage:cached.usage,responseId:cached.responseId,attempt:cached.attempt,strategy:cached.strategy,settledEmpty:cached.settledEmpty,...(completedNegative?{baseKey:scope.key,baseDigest:digest(previous.value)}:{})}:null,value=JSON.stringify({status:"IN_FLIGHT",usage:usage.id,attempt,lineIds,terms,strategy,prior,sourceVersion:src.sourceVersion,enquiryId:j.enquiryId});
   await tx.appSetting.upsert({where:{organizationId_key:{organizationId:org,key}},create:{organizationId:org,key,value},update:{value}});return {code:"AUTHORIZED",key,terms,lineIds,usage:usage.id,attempt,strategy};

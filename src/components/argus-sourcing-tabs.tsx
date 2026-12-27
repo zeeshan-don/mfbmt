@@ -4,11 +4,7 @@ import { useMemo, useState } from "react";
 import {
   saveArgusPolicyAction,
   toggleArgusPausedAction,
-  releaseArgusPlanAction,
   reconcileArgusMessageAction,
-  retryArgusMessageAction,
-  runArgusAction,
-  recomputeArgusAllocationAction,
   selectArgusOfferAction,
 } from "@/app/actions/unattended";
 
@@ -458,15 +454,7 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
               <div className="rounded-xl border border-danger/30 bg-danger/5 p-4 text-sm text-danger">
                 <p className="font-medium">This released plan was invalidated.</p>
                 <p className="mt-1">{overview.invalidatedReason}</p>
-                {canManage ? (
-                  <form action={releaseArgusPlanAction} className="mt-3">
-                    <input type="hidden" name="enquiryId" value={enquiryId} />
-                    <input type="hidden" name="returnTo" value={returnTo} />
-                    <button className="rounded-lg border border-danger/40 bg-elevated px-3 py-1.5 text-xs font-medium text-danger" type="submit">
-                      Re-approve current plan
-                    </button>
-                  </form>
-                ) : null}
+                <p className="mt-2 text-xs">The invalidated plan remains read-only; current procurement must revalidate the evidence.</p>
               </div>
             ) : null}
 
@@ -611,13 +599,6 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
                       <input type="hidden" name="paused" value={policy?.paused ? "false" : "true"} />
                       <button type="submit" className="rounded-lg border border-line bg-elevated px-2.5 py-1.5 text-xs font-medium text-ink hover:bg-elevated">
                         {policy?.paused ? "Resume automation" : "Pause automation"}
-                      </button>
-                    </form>
-                    <form action={runArgusAction}>
-                      <input type="hidden" name="enquiryId" value={enquiryId} />
-                      <input type="hidden" name="returnTo" value={returnTo} />
-                      <button type="submit" className="rounded-lg border border-line bg-elevated px-2.5 py-1.5 text-xs font-medium text-ink hover:bg-elevated">
-                        Run check now
                       </button>
                     </form>
                   </div>
@@ -775,16 +756,7 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
                                             ))}
                                           </div>
                                         ) : null}
-                                        {canManage && message.status === "FAILED_SAFE" ? (
-                                          <form action={retryArgusMessageAction} className="mt-2">
-                                            <input type="hidden" name="messageId" value={message.id} />
-                                            <input type="hidden" name="enquiryId" value={enquiryId} />
-                                            <input type="hidden" name="returnTo" value={returnTo} />
-                                            <button type="submit" className="rounded-lg border border-line bg-elevated px-2 py-1 text-[11px] font-medium text-ink">
-                                              Retry safe failure
-                                            </button>
-                                          </form>
-                                        ) : null}
+                                        {message.status==="FAILED_SAFE"?<p className="text-xs text-muted">Safe failure recorded. The case worker handles authorized recovery; no duplicate send is requested here.</p>:null}
                                       </div>
                                     ) : null}
                                   </li>
@@ -854,15 +826,7 @@ export function ArgusSourcingTabs(props: ArgusSourcingTabsProps) {
               <div>
                 <h3 className="text-sm font-semibold text-ink">Compare delivery options</h3>
                 <p className="mt-0.5 text-xs text-soft">Viewing an option recalculates the display only. Nothing is sent or committed.</p>
-                {canManage ? (
-                  <form action={recomputeArgusAllocationAction} className="mt-2">
-                    <input type="hidden" name="enquiryId" value={enquiryId} />
-                    <input type="hidden" name="returnTo" value={returnTo} />
-                    <button type="submit" className="rounded-lg border border-line bg-elevated px-2.5 py-1.5 text-xs font-medium text-ink hover:bg-elevated">
-                      Recalculate recommended basket
-                    </button>
-                  </form>
-                ) : null}
+                
               </div>
               <div className="inline-flex rounded-full border border-line bg-elevated p-0.5" role="group" aria-label="Delivery option">
                 {(["STANDARD", "FASTER"] as const).map((entry) => (

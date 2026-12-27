@@ -261,7 +261,11 @@ export async function ensurePurchaseOrdersForSalesOrder(
   if(actor.draftOnly){
     const partner=await import("../procurement/partnerPurchase");
     for(const group of newGroups.values()){
-      const facts=await Promise.all(group.lines.map(s=>partner.purchaseFact(db,order.organizationId,enquiryId,s.supplierOfferId,group.supplierId,order.quotationId)));
+      const facts=await(await import("../procurement/ordinaryWorkbookSource")).withOrdinaryWorkbookRead(db,async tx=>{
+       const list:Array<Awaited<ReturnType<typeof partner.purchaseFact>>>=[];
+       for(const line of group.lines)list.push(await partner.purchaseFact(tx,order.organizationId,enquiryId,line.supplierOfferId,group.supplierId,order.quotationId));
+       return list;
+      });
       if(facts.some(f=>f?.currency!=="AED"))foreignProposed=true;
       if(facts.some(f=>!f)){await addEvent(enquiryId,"purchase_order.blocked",{salesOrderId,reason:"Current supplier price and shipment evidence could not be verified."});return [];}
       try{const charge=partner.supplierShipmentCharge(facts.filter(f=>f!==null));if(charge){anySupplierShipment=true;group.total+=Number(charge.amount);}}

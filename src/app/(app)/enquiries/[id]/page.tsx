@@ -37,7 +37,6 @@ import {
 import { currentInventoryCoverage } from "@/lib/inventory/currentCoverage";
 import { inventoryCoverage } from "@/lib/inventory/coverage";
 import { supplierSearchEligibility } from "@/lib/workflow/supplierSearchEligibility";
-import { SupplierSearchControl } from "@/components/supplier-search-control";
 import { activeProcurementLines, procurementReadiness, procurementSummary } from "@/lib/workflow/procurementReadiness";
 import type { PacketItem, classifyProcurementPacket } from "@/lib/intake/procurementPacket";
 import { formatDate, formatDateTime, formatMoney, formatQty, timeAgo, truncate } from "@/lib/format";
@@ -49,7 +48,6 @@ import { loadOptionProviderUsage } from "@/lib/unattended/optionUsage";
 import { publicSourcingEvidence } from "@/lib/workflow/sourcing-discovery-evidence";
 import { ArgusSourcingPanel } from "@/components/argus-sourcing-panel";
 import { previewOfferSelection } from "@/lib/unattended/selection";
-import { selectArgusOfferAction } from "@/app/actions/unattended";
 import { ArgusWorkspaceHeader } from "@/components/argus-workspace-header";
 import { EnquiryWorkspaceOverview } from "@/components/enquiry-workspace-overview";
 import { priorWorkflowReadOnly, priorWorkflowDetail } from "@/lib/enquiries/historical-workflow-display";
@@ -76,31 +74,19 @@ import { buildBuyerClarificationDraft } from "@/lib/enquiries/buyerClarification
 import { SellingPriceSimulator } from "@/components/selling-price-simulator";
 import { businessStageLabel } from "@/lib/commercial/overview";
 import { supplierReplyEvidenceId } from "@/lib/procurement/evidence";
-import { EXACT_BODY_REPLAY_ACTION, previewExactBodyReplay } from "@/lib/workflow/exactBodyReplay";
+import { EXACT_BODY_REPLAY_ACTION } from "@/lib/workflow/exactBodyReplay";
 
 import {
 
   updateItemAction,
-
-  recheckStockAction,
-
-  runSourcingAction,
-
   cancelSourcingAction,
 
   retryNativeWorkbookSourceAction,
-  exactBodyReplayAction,
-
-  reprocessEnquiryDocumentsAction,
-
   markDocumentPageUnreadableAction,
 
   markAsRfqAction,
 
   closeEnquiryAction,
-
-  buildQuotationAction,
-
   deleteEnquiryAction,
 
 } from "@/app/actions/enquiries";
@@ -205,9 +191,6 @@ export default async function EnquiryDetailPage({
     ? await (await import("@/lib/procurement/nativeWorkbookRetry")).previewNativeWorkbookRetry(id):null;
   const exactReplayCompleted = flags.extraction === "exact-completed" && user.role === "OWNER" &&
     await db.auditLog.count({ where: { entityType: "Enquiry", entityId: storedEnquiry.id, action: EXACT_BODY_REPLAY_ACTION } }) > 0;
-  const exactReplayPreview = productsTab && user.role === "OWNER"
-    ? await previewExactBodyReplay(user.organizationId, storedEnquiry.id, user.id)
-    : null;
   const org = sellingTab && canViewCosts
     ? await db.organization.findUnique({ where: { id: user.organizationId }, select: { minMarginPct: true } })
     : null;
@@ -584,7 +567,7 @@ export default async function EnquiryDetailPage({
         customerName={customerDisplayName ?? "Customer enquiry"}
         location={enquiry.deliveryLocation ?? null}
         deliveryLabel={deliveryLabelFor(workspaceDeliveryDate)}
-        statusLabel={historicalWorkflow?"Prior workflow — read only":nativeSourceHeld?"Source reading needs attention":localOffice?firstOfficeTitle:(unknownImage||waLocal)?attachmentTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
+        statusLabel={historicalWorkflow?"Prior workflow — read only":procurementProgress?procurementProgress.stage:nativeSourceHeld?"Source reading needs attention":localOffice?firstOfficeTitle:(unknownImage||waLocal)?attachmentTitle:attachmentIntegrity?attachmentIntegrityTitle:tablePending?orderedTablePendingTitle:partialCard?cardTitle:businessStageLabel(enquiry.status, latestQuote, passiveProducts, passiveImage)}
         statusTone={(historicalWorkflow || passiveProducts || passiveImage || tablePending) ? "neutral" : statusTone(enquiry.status)}
         receivedLabel={formatDateTime(messages[0]?.receivedAt ?? enquiry.createdAt, tz)}
         enquiryId={enquiry.id}
@@ -622,26 +605,7 @@ export default async function EnquiryDetailPage({
       ) : flags.extraction === "exact-blocked" ? (
         <Notice tone="warn">The exact re-read was blocked or could not be confirmed. Check this enquiry before retrying.</Notice>
       ) : flags.extraction && flags.extraction !== "exact-completed" ? <Notice tone="info">Request reading restarted.</Notice> : null}
-      {exactReplayPreview ? (
-        <details className="rounded-xl border p-4">
-          <summary className="cursor-pointer font-medium">Review the one-time re-read without sending</summary>
-          <p className="mt-2 text-sm text-soft">
-            {storedEnquiry.publicRef}: re-read the same {exactReplayPreview.expectedRows} source-bound product rows
-            from the original stored email. Keep the original email and product row IDs.
-            Do not run inventory, sourcing, pricing, notifications, or any delivery.
-          </p>
-          <form action={exactBodyReplayAction} className="mt-3 space-y-3">
-            <input type="hidden" name="enquiryId" value={storedEnquiry.id} />
-            <input type="hidden" name="snapshot" value={exactReplayPreview.snapshot} />
-            <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" name="confirmExactReplay" value="yes" required />
-              Re-read only this enquiry from the displayed original source.
-            </label>
-            <Button type="submit" size="sm" variant="primary">Confirm exact re-read</Button>
-          </form>
-        </details>
-      ) : null}
-      {flags.documents ? <Notice tone="info">Documents queued for review.</Notice> : null}
+{flags.documents ? <Notice tone="info">Documents queued for review.</Notice> : null}
       {flags.page ? <Notice tone="info">The page was marked unreadable.</Notice> : null}
       {flags.bulk || flags.profile ? <Notice tone="ok">Product changes applied.</Notice> : null}
       {overviewTab ? (
@@ -699,18 +663,6 @@ export default async function EnquiryDetailPage({
           <div className="flex flex-wrap items-center justify-between gap-2">
 
             <h2 id="products-title" className="text-sm font-semibold text-ink">Requested products</h2>
-
-            <div className="flex items-center gap-2">
-
-              <form action={recheckStockAction}>
-
-                <input type="hidden" name="enquiryId" value={enquiry.id} />
-
-                <Button size="sm">Check stock again</Button>
-
-              </form>
-
-            </div>
 
           </div>
             {buyerClarification ? (
@@ -998,7 +950,7 @@ export default async function EnquiryDetailPage({
 
                 action={
 
-                  nativeSourceRetry?<form action={retryNativeWorkbookSourceAction}>
+                  nativeSourceRetry?<details><summary className="cursor-pointer text-xs font-medium">Advanced: one-time source recovery</summary><form action={retryNativeWorkbookSourceAction}>
 
                     <input type="hidden" name="enquiryId" value={enquiry.id} />
                     <input type="hidden" name="reviewedDigest" value={nativeSourceRetry.digest} />
@@ -1010,7 +962,7 @@ export default async function EnquiryDetailPage({
 
                     </Button>
 
-                  </form>:undefined
+                  </form></details>:undefined
 
                 }
 
@@ -1594,9 +1546,6 @@ export default async function EnquiryDetailPage({
             summary={documentSummary}
 
             productCount={enquiry.items.length + catalogEntries.length}
-
-            action={reprocessEnquiryDocumentsAction}
-
             pageFlagAction={markDocumentPageUnreadableAction}
 
             idField="enquiryId"
@@ -1866,6 +1815,7 @@ export default async function EnquiryDetailPage({
       {suppliersTab ? (
         <section id="supplier-quotes" aria-labelledby="supplier-quotes-title" className="min-w-0 space-y-4">
           <h2 id="supplier-quotes-title" className="text-sm font-semibold text-ink">Compare suppliers</h2>
+          {user.role==="OWNER"?<div className="flex flex-wrap gap-3 text-xs text-accent"><Link className="underline" href={`/suppliers/outreach?enquiry=${encodeURIComponent(enquiry.id)}`}>Sent RFQs and negotiation history for this enquiry</Link><Link className="underline" href={`/suppliers/replies?enquiry=${encodeURIComponent(enquiry.id)}`}>Supplier replies and original documents</Link></div>:null}
           {approvalList()}
       <section id="compare-suppliers" aria-label="Sourcing and outreach" className="space-y-3">
 
@@ -1886,7 +1836,7 @@ export default async function EnquiryDetailPage({
               <>
                 <h3 className="text-sm font-semibold text-ink">Preview: apply selected offer version</h3>
                 <p className="mt-1 text-xs text-soft">
-                  The whole basket was recalculated with offer {offerPreview.offerVersionId.slice(0, 8)} pinned to line {offerPreview.enquiryItemId.slice(0, 8)}. Nothing is saved, sent, or committed until you confirm.
+                  The whole basket was recalculated with offer {offerPreview.offerVersionId.slice(0, 8)} pinned to line {offerPreview.enquiryItemId.slice(0, 8)}. This comparison is read-only; nothing is saved, sent, or committed here.
                 </p>
                 <div className="mt-3 grid gap-3 text-xs sm:grid-cols-2">
                   <div className="rounded-lg border border-line bg-surface2 p-3">
@@ -1905,15 +1855,7 @@ export default async function EnquiryDetailPage({
                   </div>
                 </div>
                 <div className="mt-3 flex flex-wrap gap-2">
-                  <form action={selectArgusOfferAction}>
-                    <input type="hidden" name="enquiryId" value={enquiry.id} />
-                    <input type="hidden" name="offerVersionId" value={offerPreview.offerVersionId} />
-                    <input type="hidden" name="confirm" value="1" />
-                    <input type="hidden" name="returnTo" value={suppliersHref} />
-                    <button type="submit" className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-[color:rgb(var(--gold-ink))]">
-                      Confirm selection (draft only)
-                    </button>
-                  </form>
+                  <p className="text-xs text-muted">This is a read-only comparison. Argus records the selected evidence through the authorized procurement workflow.</p>
                   <Link href={suppliersHref + "#compare-suppliers"} className="rounded-lg border border-line bg-elevated px-3 py-1.5 text-xs font-medium text-ink">
                     Cancel
                   </Link>
@@ -1956,7 +1898,7 @@ export default async function EnquiryDetailPage({
                 {optionsUsage.incomplete ? <p>Some activity could not be measured or verified. Recorded counts are not a total.</p> : null}
               </div> : null}
               {enquiry.items.map((item) => {
-                const supplierSearch = supplierSearchEligibility(item);
+                
                 const automatic = discoveryDisplay(discoveryByItem.get(item.id));
                 const optionsResearch=optionResearchDisplay(discoveryByItem.get(item.id));
                 const publicLeads = [...(leadsByItem.get(item.id)?.values() ?? [])];
@@ -2081,14 +2023,7 @@ export default async function EnquiryDetailPage({
 
                     ) : null}
 
-                    {!passiveProducts && <SupplierSearchControl
-                      state={supplierSearch}
-                      enquiryId={enquiry.id}
-                      itemId={item.id}
-                      leadsAvailable={item.sourcingStatus === "LEADS_READY"}
-                      action={runSourcingAction}
-                      cancelAction={cancelSourcingAction}
-                    />}
+                    {!passiveProducts&&user.role==="OWNER"&&["QUEUED","SEARCHING"].includes(item.sourcingStatus)?<details className="text-xs text-muted"><summary className="cursor-pointer">Advanced: existing search recovery</summary><form action={cancelSourcingAction}><input type="hidden" name="enquiryId" value={enquiry.id}/><input type="hidden" name="itemId" value={item.id}/><Button size="sm">Cancel existing search</Button></form></details>:null}
 
                   </div>
                   </Card>
@@ -2172,25 +2107,7 @@ export default async function EnquiryDetailPage({
 
               ) : null}
 
-              {user.role === "OWNER" && enquiry.items.length > 0 ? (
-
-                <form action={buildQuotationAction}>
-
-                  <input type="hidden" name="enquiryId" value={enquiry.id} />
-
-                  <Button size="sm" variant="primary">
-
-                    Prepare customer quotation
-
-                  </Button>
-
-                </form>
-
-              ) : user.role !== "OWNER" ? (
-
-                <p className="text-xs text-muted">Only an owner can prepare a customer quotation.</p>
-
-              ) : null}
+              <p className="text-xs text-muted">Argus prepares the customer quotation automatically when the required commercial evidence is complete. Final sending requires owner approval.</p>
 
               {!allCovered && enquiry.items.length > 0 ? (
 
@@ -2270,7 +2187,8 @@ export default async function EnquiryDetailPage({
 
       {activityTab ? (
         <section id="activity" aria-labelledby="activity-title" className="min-w-0 space-y-4">
-          <h2 id="activity-title" className="text-sm font-semibold text-ink">Activity</h2>
+          <h2 id="activity-title" className="text-sm font-semibold text-ink">Procurement timeline</h2>
+          {user.role==="OWNER"?<div className="flex flex-wrap gap-3 text-xs text-accent"><Link className="underline" href={`/suppliers/outreach?enquiry=${encodeURIComponent(enquiry.id)}`}>Outgoing supplier correspondence</Link><Link className="underline" href={`/suppliers/replies?enquiry=${encodeURIComponent(enquiry.id)}`}>Received supplier replies and evidence</Link></div>:null}
       {progress.length > 0 ? (
 
         <section aria-label="Processing progress" className="scroll-mt-20 rounded-control border border-line bg-elevated/40 px-4 py-3">

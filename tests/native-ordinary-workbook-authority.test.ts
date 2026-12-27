@@ -36,7 +36,7 @@ it.each([[1,false,false,false],[47,false,false,false],[1,true,false,false],[1,tr
   const q=JSON.parse(String(init.body));expect(q.model).toBe("gpt-6.2-sol");
   const f=JSON.parse(q.input.filter((v:{role?:string;content?:string})=>v.role==="user"&&v.content?.startsWith('{"task"')).at(-1).content),e=phase==="request"?f.events[0]:f.events.find((x:{id:string})=>x.id===eventId),att=f.facts.originalInspections?.[0];
   const raw=q.input.filter((v:{type?:string})=>v.type==="function_call_output").at(-1)?.output,prev=typeof raw==="string"?JSON.parse(raw):null;
- const next=phase==="request"?steps[calls.length]:phase==="reply"?["read_supplier_reply",...Array(batches).fill("record_supplier_offers"),"calculate_commercial_plan",...(fractional?["prepare_customer_quotation"]:[])][replyStep++]:["read_customer_acceptance","record_issued_quote_acceptance","prepare_purchase_approval"][buyerStep++];
+ const next=phase==="request"?steps[calls.length]:phase==="reply"?["read_supplier_reply",...Array(batches).fill(count>20?"record_verified_supplier_offers":"record_supplier_offers"),"calculate_commercial_plan",...(fractional?["prepare_customer_quotation"]:[])][replyStep++]:["read_customer_acceptance","record_issued_quote_acceptance","prepare_purchase_approval"][buyerStep++];
   const name=next?(phase==="request"?"request_":phase==="reply"?"supplier_":"buyer_")+next:"wait_for_case_event";
   expect(q.tools.some((t:{name:string})=>t.name===name),JSON.stringify({phase,name,tools:q.tools.map((x:{name:string})=>x.name),facts:f.facts})).toBe(true);
   const ownerWait=!next&&fractional?f.waitDependencies?.find((d:{wakeOn:string})=>d.wakeOn==="OWNER_DECISION_RECORDED"):null;
@@ -46,13 +46,13 @@ it.each([[1,false,false,false],[47,false,false,false],[1,true,false,false],[1,tr
   const batch=steps.slice(0,calls.length).filter(s=>s===next).length;
   if(next==="save_extracted_demand")Object.assign(args,{sourceId:att.id,worksheetRows:descriptions.slice(batch*20,(batch+1)*20).map((_,i)=>batch*20+i+2)});
   if(next==="get_inventory_coverage"||next==="research_supplier_candidates")Object.assign(args,{lineIds:f.facts.stockRows.slice(batch*20,(batch+1)*20).map((r:{lineId:string})=>r.lineId)});
-  if(next==="choose_supplier_shortlist")Object.assign(args,{evidenceVersion:prev.data.evidenceVersion,lines:prev.data.lines.map((l:{lineId:string;candidates:Array<{candidateId:string;evidence:Array<{evidenceId:string}>}>})=>({lineId:l.lineId,choices:l.candidates.map(c=>({candidateId:c.candidateId,evidenceId:c.evidence[0].evidenceId,reasonCodes:["PRODUCT_MATCH"]}))}))});
+  if(next==="choose_supplier_shortlist")Object.assign(args,{evidenceVersion:prev.data.evidenceVersion,...(count>20?{lineChoices:prev.data.lines.map((l:{candidates:Array<{candidateOrdinal:number;evidence:Array<{evidenceOrdinal:number;reasonCodes:string[]}>}>})=>l.candidates.map(c=>`${c.candidateOrdinal}/${c.evidence[0].evidenceOrdinal}/${c.evidence[0].reasonCodes.indexOf("PRODUCT_MATCH")+1}`).join(";")||"-")}:{lines:prev.data.lines.map((l:{lineId:string;candidates:Array<{candidateId:string;evidence:Array<{evidenceId:string}>}>})=>({lineId:l.lineId,choices:l.candidates.map(c=>({candidateId:c.candidateId,evidenceId:c.evidence[0].evidenceId,reasonCodes:["PRODUCT_MATCH"]}))}))})});
   if(next==="prepare_and_queue_rfq")Object.assign(args,{planDigest:prev.data.planDigest});
-  if(next==="record_supplier_offers"){
+  if(next==="record_supplier_offers"||next==="record_verified_supplier_offers"){
    if(!readEvidence){expect(prev.data.verifiedRows).toHaveLength(count);readEvidence=prev.data;}
    const progress=f.facts.supplierOfferProgress?.find((p:{eventId:string})=>p.eventId===eventId),pending=new Set<number>(progress?.pending.map((p:{sourceLine:number})=>p.sourceLine)??readEvidence!.verifiedRows.map(r=>r.sourceLine));
    const selected=readEvidence!.verifiedRows.filter(r=>pending.has(r.sourceLine)).slice(0,20);expect(selected.length).toBeGreaterThan(0);
-   Object.assign(args,{sourceVersion:e.version,rows:selected.map(r=>({lineId:readEvidence!.lines.find(l=>l.lineNo===r.lineNo)!.id,description:r.description,quantityText:String(r.quantity),unitText:r.unit,priceText:r.price,currency:r.currency,sourceLine:r.sourceLine}))});
+   Object.assign(args,{sourceVersion:e.version,...(next==="record_verified_supplier_offers"?{sourceLines:selected.map(r=>r.sourceLine)}:{rows:selected.map(r=>({lineId:readEvidence!.lines.find(l=>l.lineNo===r.lineNo)!.id,description:r.description,quantityText:String(r.quantity),unitText:r.unit,priceText:r.price,currency:r.currency,sourceLine:r.sourceLine}))})});
   }
   if(next==="calculate_commercial_plan"){
    const rows=await db.sourcingOfferVersion.findMany({where:{organizationId:org,status:"VALID",eligible:true},select:{id:true}});expect(rows).toHaveLength(count);Object.assign(args,{offerIds:rows.map(r=>r.id)});

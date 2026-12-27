@@ -54,7 +54,7 @@ export default async function ReportsPage() {
       <PageHeader
         title="Quotation report"
         description="Built only from quotations and outcomes recorded in this workspace. No forecast or invented benchmark."
-        actions={<Link href="/enquiries" className="text-xs text-accent hover:underline">Enquiries</Link>}
+        actions={<div className="flex flex-wrap gap-3 text-xs text-accent"><Link href="/enquiries" className="hover:underline">Enquiries</Link><Link href="/anti-commission" className="hover:underline">Integrity checks</Link><Link href="/activity" className="hover:underline">Audit history</Link></div>}
       />
 
       <div className="grid gap-4 sm:grid-cols-4">

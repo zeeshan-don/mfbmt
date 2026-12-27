@@ -145,6 +145,19 @@ afterEach(async () => {
 });
 
 describe("Argus unattended fresh supplier discovery", () => {
+ it("native evidence research obeys actual public scope and never invokes the obsolete advisory model",async()=>{
+  const org=await makeTenant("native-public-scope"),legacy=vi.spyOn(await import("../src/lib/unattended/sourcingGovernor"),"planGovernorRecovery").mockResolvedValue({status:"MODEL_DECLINED"});
+  try{await runWithTenant({organizationId:org,source:"test"},async()=>{
+   await seedPolicy({allowFreshSearch:true,competitionTarget:3,maxSearchQueries:2});
+   const a=await seedEnquiry();searchSpy.mockResolvedValue(searchResult());
+   await discoverEnquiryLines(a.enquiry.id,{lineIds:[a.item.id],nativeResearch:{allowPublic:false}});
+   expect(searchSpy).not.toHaveBeenCalled();expect(legacy).not.toHaveBeenCalled();
+   const b=await seedEnquiry(),tail=await db.enquiryItem.create({data:{enquiryId:b.enquiry.id,lineNo:2,description:"Gate valve DN50 SS316 API 600",category:"Valves",material:"SS316",size:"DN50",standard:"API 600",quantity:10,unit:"pcs",quantityToSource:10,missingFields:"[]",reviewStatus:"CONFIRMED",inventoryStatus:"NONE",inventoryCheckedAt:new Date(),stockIsStale:false,quantityFromStock:0,stockMatchStatus:"NO_MATCH"}});
+   const researched=await discoverEnquiryLines(b.enquiry.id,{lineIds:[b.item.id,tail.id],nativeResearch:{allowPublic:true,deadlineAt:0}});
+   expect(researched.lines).toHaveLength(1);expect(researched.lines[0].qualified).toEqual([]);expect(researched.unprocessed.map(r=>r.enquiryItemId)).toEqual([tail.id]);expect(await db.sourcingDiscoveryLine.findFirst({where:{enquiryItemId:tail.id},select:{completedAt:true}})).toEqual({completedAt:null});expect(searchSpy).toHaveBeenCalled();expect(searchSpy.mock.calls.length).toBeLessThanOrEqual(2);expect(legacy).not.toHaveBeenCalled();
+   expect(await db.sourcingMessage.count({where:{enquiryId:b.enquiry.id}})).toBe(0);
+  });}finally{legacy.mockRestore();}
+ });
  it("verifies hosted search citations on the supplier's original pages and records only eligible grouped outreach",async()=>{
   const org=await makeTenant("hosted"),origin="https://gulfvalves.test",url=origin+"/gate-valve",bad="https://badvalves.test/gate-valve";setSourcingClock(new Date(Date.now()+1500));availableSpy.mockReturnValue(false);
   const fetches:string[]=[];setPublicPageFetcherForTests(async href=>{fetches.push(href);const u=new URL(href),email=u.hostname==="gulfvalves.test"?"sales@gulfvalves.test":"no-reply@badvalves.test";const text=u.pathname==="/gate-valve"?"We manufacture and supply "+ITEM_DESCRIPTION+". Request a quote.":"Sales: "+email;

@@ -20,6 +20,8 @@ import {buildCaseFrame,executeNativeCaseAction,pausedSalesScope,pausedIntakeActi
 import {driveProcurementCase,scopeEventContinuation,MAX_LIFETIME_CASE_CALLS,type CaseFrame,type CasePorts,type Pick,type Reply,type Scope} from "./casePlanner";
 import {reviewCaseWithGovernor} from "./caseGovernor";
 import {investigateCase} from "./caseInvestigation";
+import {currentVerifiedWorkload,verifiedWorkloadChoice} from "./caseWorkloadContinuation";
+import {effectiveStructuredOutputConfig} from "./responsesWire";
 import {CasePreflightHold} from "./casePlanner";
 import {authorizeCaseOriginalSelection} from "./caseOriginalEvidence";
 import {caseTriageKey} from "./caseTriage";
@@ -44,6 +46,16 @@ const memory=(v:string|null|undefined)=>{if(!v)return null;const m=parseJson<Mem
 const rememberFile=(m:Memory,x:import("./caseActions").FileObservation|undefined)=>{if(x)m.files=[...(m.files??[]).filter(y=>y.id!==x.id),x].slice(-24)};
 const fileResult=(f:CaseFrame|null,p:Pick,code:string)=>{if(p.operation.spec.name!=="inspect_original_attachment"||!f||typeof f.facts.originalGrant!=="string")return undefined;const a=(f.facts.originalInspections as {id:string;sha256:string}[]|undefined)?.find(a=>a.id===p.args.attachmentId&&a.sha256===p.args.sha256);return a?{id:a.id,sha:a.sha256,grant:f.facts.originalGrant,code}:undefined};
 const targets=(p:Pick)=>[...new Set([...((Array.isArray(p.args.lineIds)?p.args.lineIds:[])),...(Array.isArray(p.args.rows)?p.args.rows.map((r:unknown)=>r&&typeof r==="object"&&"lineId" in r?r.lineId:null):[])].filter((id):id is string=>typeof id==="string"&&/^[A-Za-z0-9_.:-]{1,180}$/.test(id)))].slice(0,20);
+/** The native tool may time-slice between completed research lines. Persist
+ * only actually attempted scope; untouched tail remains in the original worklist.
+ * A malformed/unrecognized output may not fabricate an expanded target set. */
+function completedTargets(pick:Pick,outcome:import("./casePlanner").Outcome){
+ const ids=targets(pick);
+ if(pick.operation.spec.name!=="research_supplier_candidates"||!outcome.ok||outcome.code!=="SUPPLIER_RESEARCH_RECORDED"||typeof outcome.output!=="string")return ids;
+ const unprocessed=parseJson<{data?:{unprocessed?:unknown}}>(outcome.output,{}).data?.unprocessed;
+ if(!Array.isArray(unprocessed)||!unprocessed.every(id=>typeof id==="string"&&ids.includes(id)))return ids;
+ return ids.filter(id=>!unprocessed.includes(id));
+}
 const modelMatch=(expected:string,actual?:string|null)=>actual===expected||!!actual&&actual.startsWith(expected+"-")&&/^\d{4}-\d{2}-\d{2}$/.test(actual.slice(expected.length+1));
 const enabled=nativeIntakeEnabled;
 // Fail closed when an elected case loses its switch/consent. Existing v1/legacy cases are never adopted.
@@ -121,7 +133,8 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
   // original request ceiling; the lifetime counter and spend are never reset.
   const hosted=await hostedSearchCaseSpend(tx,tenant,sc.enquiry),trackOnly=nativeSpendTrackOnly(tenant)||await mfbmtTrackOnly(tx,tenant);
   if(trackOnly&&!paused&&hosted&&(m.activeEventContinuation||!m.claim&&m.calls+hosted.calls>=p.data.agentFirst.maxCalls)){
-   f=scopeEventContinuation(f,m.eventContinuationCalls??{},m.activeEventContinuation);
+   const workload=await currentVerifiedWorkload(tx,sc,j,m,f,p.data.agentFirst.maxCalls,m.calls+hosted.calls);
+   f=workload??scopeEventContinuation(f,m.eventContinuationCalls??{},m.activeEventContinuation);
    if(!m.claim&&m.calls+hosted.calls>=MAX_LIFETIME_CASE_CALLS&&f.operations.length){f.operations=[];f.facts.eventContinuationExhausted=true;delete f.eventContinuation;}
   }
   return {f,p:p.data.agentFirst,paused,fp:hash(JSON.stringify([f.authorizationStamp,f.facts.stockRows,f.facts.warehouseRecheckPending,f.waits,f.events,f.operations.map(x=>[x.eventId,x.spec.name]),p.data,...(paused?[paused]:[]),...(f.facts.preliminaryIdleCode||f.facts.eventContinuationExhausted||f.eventContinuation?[[f.facts.preliminaryIdleCode,f.facts.eventContinuationExhausted,f.eventContinuation]]:[])]))};
@@ -153,6 +166,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
   if(mayResume){const resumed=await resumeQueuedNegotiation(tenant,j.enquiryId);if(resumed)await locked(async tx=>{await audit(tx,"QUEUED_NEGOTIATION_RESUME",{negotiationId:resumed.id,sent:resumed.sent});});}
  }catch{/* dispatch guards record their own outcome; the case continues on current evidence */}}
  async function billed(cfg:AgentWireConfig,input:Record<string,unknown>[],tools:Record<string,unknown>[],claim:string):Promise<Reply>{
+  cfg=effectiveStructuredOutputConfig(cfg,lastFrame,tools);
   const size=Buffer.byteLength(JSON.stringify([input,tools]));if(size>500000)throw new CasePreflightHold("CASE_CONTEXT_LIMIT");
   const estimated=(Math.max(4096,size+4096)*cfg.inputRate+cfg.maxOutput*cfg.outputRate)/1e6; // bounded UTF-8 bytes incl. source image payload + protocol overhead
   if(!(estimated>0&&Number.isFinite(estimated)))throw Error("CASE_INVALID_RATES");
@@ -167,7 +181,8 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    const trackOnly=nativeSpendTrackOnly(tenant)||await mfbmtTrackOnly(tx,tenant);
    const epoch=v.f.eventContinuation;
    const eventAllowed=!!epoch&&trackOnly&&m.activeEventContinuation===epoch.key&&(m.eventContinuationCalls?.[epoch.key]??0)<epoch.maxCalls;
-   if(!hosted||m.calls+hosted.calls>=MAX_LIFETIME_CASE_CALLS||m.calls+hosted.calls>=v.p.maxCalls&&!eventAllowed||(!trackOnly&&m.charge+hosted.usd+estimated>v.p.maxUsd))return "CASE_BUDGET_WAIT";
+   const workload=v.f.facts.verifiedWorkloadContinuation;
+   if(!hosted||m.calls+hosted.calls>=MAX_LIFETIME_CASE_CALLS||m.calls+hosted.calls>=v.p.maxCalls&&!eventAllowed||workload&&epoch&&m.calls+hosted.calls>=v.p.maxCalls+epoch.maxCalls||(!trackOnly&&m.charge+hosted.usd+estimated>v.p.maxUsd))return "CASE_BUDGET_WAIT";
    if(v.paused){
     if(cfg.purpose==="case_planner"){
      if(tools.some(t=>typeof t.name!=="string"||t.name!=="wait_for_case_event"&&(!t.name.startsWith("request_")||!pausedIntakeActions.has(t.name.slice(8)))))return false;
@@ -188,7 +203,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    if(!nativeBudgetAllows(budget,trackOnly)||budget.spentAed===null||!Number.isFinite(rate)||rate<=0||(!trackOnly&&budget.spentAed+estimated*rate>budget.budgetAed))return "CASE_BUDGET_WAIT";
    chargeId=randomUUID();reserveUsd=estimated;
    await tx.aiUsage.create({data:{id:chargeId,organizationId:tenant,enquiryId:sc.enquiry,jobType:"procurement.case."+cfg.purpose,model:cfg.model,provider:"openai",estimatedCostUsd:estimated,success:false,error:"CASE_RESERVED_UNRECONCILED",traceId:claim}});
-   if(!m.pending)throw Error("CASE_NO_PENDING_INTENT");m.pending.stage="MODEL_PENDING";m.calls++;m.charge+=estimated;if(eventAllowed&&epoch){m.eventContinuationCalls??={};m.eventContinuationCalls[epoch.key]=(m.eventContinuationCalls[epoch.key]??0)+1;}await write(tx,tenant,key,m);await audit(tx,"MODEL_INTENT",{claim,model:cfg.model,turn:m.calls,maxUsd:estimated,...(eventAllowed&&epoch?{eventContinuation:epoch.key,eventTurn:m.eventContinuationCalls?.[epoch.key]}:{})});return true;
+   if(!m.pending)throw Error("CASE_NO_PENDING_INTENT");m.pending.stage="MODEL_PENDING";m.calls++;m.charge+=estimated;if(eventAllowed&&epoch){m.eventContinuationCalls??={};m.eventContinuationCalls[epoch.key]=(m.eventContinuationCalls[epoch.key]??0)+1;}await write(tx,tenant,key,m);await audit(tx,"MODEL_INTENT",{claim,model:cfg.model,turn:m.calls,maxUsd:estimated,maxOutput:cfg.maxOutput,...(workload?{verifiedWorkload:true}:{}),...(eventAllowed&&epoch?{eventContinuation:epoch.key,eventTurn:m.eventContinuationCalls?.[epoch.key]}:{})});return true;
   });if(outcome!==true)throw new CasePreflightHold(typeof outcome==="string"?outcome:"CASE_SCOPE_OR_BUDGET_HELD");
   let r:Awaited<ReturnType<typeof responsesTurn>>;
   try{r=await responsesTurn(cfg,input,tools);}catch(err){
@@ -265,6 +280,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
   execute:async(_,claim,rev,pick)=>{
    const ck="procurement.case.effect.v2:"+pick.intent;
    const pre=await locked(async tx=>{const m=await pinned(tx,claim),v=await current(tx,m);if(!v||v.fp!==m.eventFingerprint||m.revision!==rev||!v.f.operations.some(x=>x.eventId===pick.event.id&&x.spec.name===pick.operation.spec.name))throw new CasePreflightHold("CASE_SNAPSHOT_SUPERSEDED");
+    if(!verifiedWorkloadChoice(v.f,pick))throw new CasePreflightHold("WORKLOAD_CURRENT_SOURCE_SCOPE_CHANGED");
     if(v.f.facts.repairResearchOnly===true){
      const args=parseJson<{lineIds?:string[]}>(pick.call.arguments,{}),allowed=v.f.facts.repairPromotionLineIds as string[];
      if(!["get_inventory_coverage","research_supplier_candidates"].includes(pick.operation.spec.name)||!Array.isArray(args.lineIds)||!args.lineIds.length||args.lineIds.length>20||new Set(args.lineIds).size!==args.lineIds.length||args.lineIds.some(id=>!allowed.includes(id)))throw new CasePreflightHold("WORKBOOK_RESEARCH_LINE_SCOPE_CHANGED");
@@ -297,7 +313,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    }:undefined;
    const result=await executeNativeCaseAction(j,pick,main,lastReply,pre.read,authorize,!!pre.paused);
    await locked(async tx=>{const m=await pinned(tx,claim);if(!m.pending)throw Error("CASE_RESULT_NO_CLAIM");
-    m.pending.stage="FINISHED";m.pending.receipt={file:fileResult(lastFrame,pick,result.outcome.code),targetLines:targets(pick),event:pick.event.id,version:pick.event.version,action:pick.operation.spec.name,code:result.outcome.code,ok:result.outcome.ok,refs:result.outcome.refs};await write(tx,tenant,key,m);if(pre.repeat&&result.outcome.ok)await write(tx,tenant,ck,{done:true,code:result.outcome.code,refs:result.outcome.refs});
+    m.pending.stage="FINISHED";m.pending.receipt={file:fileResult(lastFrame,pick,result.outcome.code),targetLines:completedTargets(pick,result.outcome),event:pick.event.id,version:pick.event.version,action:pick.operation.spec.name,code:result.outcome.code,ok:result.outcome.ok,refs:result.outcome.refs};await write(tx,tenant,key,m);if(pre.repeat&&result.outcome.ok)await write(tx,tenant,ck,{done:true,code:result.outcome.code,refs:result.outcome.refs});
      // A deterministic pre-dispatch refusal (for example an outreach recipient cap or
      // shortlist scope refusal) committed no external effect, so it is a known outcome,
      // not an uncertain one. Clear the pending marker so a repeat is re-evaluated and
@@ -311,10 +327,10 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
     // source- and consent-bound outbound action may queue a reminder.
     if(!cur.paused&&["SUPPLIER_REPLY_RECEIVED","SUPPLIER_FOLLOWUP_DUE"].includes(proof.wakeOn))for(const wake of cur.f.waits??[]){const due=Date.parse(wake.dueAt??"");if(wake.wakeOn==="SUPPLIER_FOLLOWUP_DUE"&&Number.isFinite(due)&&due>Date.now())await enqueueJob({type:"EXTRACT_ENQUIRY",payload:{enquiryId:j.enquiryId},idempotencyKey:"case-reminder-due:"+wake.dependencyId,runAfter:new Date(due)},tx);}
    }
-   if(lastPick&&lastCode===code){const file=fileResult(lastFrame,lastPick,code);rememberFile(m,file);m.history.push({...(file?{file}:{}),targetLines:targets(lastPick),event:lastPick.event.id,version:lastPick.event.version,action:lastPick.operation.spec.name,code,ok:lastWasOk,refs:lastRefs});if(lastWasOk&&lastPick.operation.spec.name==="read_customer_acceptance"){m.reads??={};m.reads[lastPick.event.id]=lastPick.event.version}m.history=m.history.slice(-96)}
+   if(lastPick&&lastCode===code){const file=fileResult(lastFrame,lastPick,code);rememberFile(m,file);m.history.push({...(file?{file}:{}),targetLines:m.pending?.receipt?.targetLines??targets(lastPick),event:lastPick.event.id,version:lastPick.event.version,action:lastPick.operation.spec.name,code,ok:lastWasOk,refs:lastRefs});if(lastWasOk&&lastPick.operation.spec.name==="read_customer_acceptance"){m.reads??={};m.reads[lastPick.event.id]=lastPick.event.version}m.history=m.history.slice(-96)}
    if(m.pending?.stage==="MODEL_PENDING"){m.held=true;m.last="MODEL_RECONCILIATION_REQUIRED";m.revision++;await settleNativeIntakeStatus(tx,tenant,j,m,m.last);await write(tx,tenant,key,m);await audit(tx,"HELD",{claim,why:m.last});return;}await settleNativeIntakeStatus(tx,tenant,j,m,code);if(["WAITING","SAFETY_REVIEW_REQUIRED","INVALID_WAIT_REVIEW"].includes(code))m.lastProof=m.eventFingerprint;else delete m.lastProof;delete m.claim;delete m.pending;delete m.eventFingerprint;delete m.activeEventContinuation;m.revision++;m.last=code;m.lastWake=j.jobId;await write(tx,tenant,key,m);await audit(tx,"CHECKPOINT",{claim,code,rev:m.revision});lastPick=null;lastReply=null;lastToken=null;lastCode="";selectedGovernor=null;lastRefs=[];}),
  };
- const verdict=await driveProcurementCase(sc,ports,10);
+ const verdict=await driveProcurementCase(sc,ports,10,Date.now()+120000);
  if(verdict==="GOVERNOR_CONFIGURATION_REQUIRED")return configurationHold("governor");
  if(verdict==="CASE_MODEL_RATE_LIMIT_RETRY"){const m=await locked(load);return rateLimitRetry(m.modelRateLimit?.notBefore??Date.now());}
  if(verdict==="CASE_MODEL_RATE_LIMIT_EXHAUSTED"){const message="Unified procurement case: CASE_MODEL_RATE_LIMIT_EXHAUSTED";return {ok:false as const,message,failure:{kind:"TEMPORARY" as const,retry:false,message}};}

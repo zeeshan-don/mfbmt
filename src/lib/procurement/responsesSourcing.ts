@@ -74,7 +74,8 @@ export async function sourcingCall(org:string,j:Job,src:Source,name:string,args:
   if(!selected.length)return preliminary?good("PRELIMINARY_RESEARCH_ONLY",preliminary,[],[src.sourceId]):no("NO_VERIFIED_SHORTAGE_FOR_THIS_GROUP");
   if(name==="research_supplier_candidates"){
    const linked=new Map<string,string[]>(),baseKeys=new Map<string,string>();if(src.allowPublicResearch&&process.env.ARGUS_RESPONSES_PUBLIC_SEARCH==="1"){const {linkedPublicCatalogueReceipt}=await import("./hostedLeadBridge");for(const id of selected){const proof=await linkedPublicCatalogueReceipt(db,org,j.enquiryId,src.sourceVersion,id);if(proof?.urls.length){linked.set(id,proof.urls);baseKeys.set(id,proof.key);}}}
-   const actual=await discoverEnquiryLines(j.enquiryId,{lineIds:selected,hostedListings:linked});
+   const allowPublic=authority.publicRead&&src.allowPublicResearch===true&&(await getOrgLimits()).webSearchEnabled;
+   const actual=await discoverEnquiryLines(j.enquiryId,{lineIds:selected,hostedListings:allowPublic?linked:undefined,nativeResearch:{allowPublic,sourceId:src.sourceId,sourceVersion:src.sourceVersion,deadlineAt:Date.now()+60000}});
    if(!(await permission(db,org,j,src)).research)return no("SUPPLIER_AUTOMATION_NOT_PERMITTED");
    const evidence=await db.sourcingCandidateEvidence.findMany({where:{organizationId:org,enquiryId:j.enquiryId,enquiryItemId:{in:selected},qualified:true},select:{id:true,enquiryItemId:true,supplierId:true,source:true},orderBy:{id:"asc"}});
    // Persist a completed independent negative only from the actual current
@@ -92,8 +93,13 @@ export async function sourcingCall(org:string,j:Job,src:Source,name:string,args:
     for(const l of candidates)if(await recordCompletedHostedNegative(tx,org,j.enquiryId,src.sourceId,src.sourceVersion,l.enquiryItemId,l.completedHostedInspection!,baseKeys.get(l.enquiryItemId)!))ids.push(l.enquiryItemId);
     return ids;
    }):[];
+   const receipts=await db.sourcingDiscoveryLine.findMany({where:{organizationId:org,enquiryId:j.enquiryId,enquiryItemId:{in:actual.lines.map(x=>x.enquiryItemId)},status:"DONE"},select:{id:true,resultJson:true}});
+   const receiptIds=receipts.filter(r=>{const x=parseJson<{nativeReceipt?:{sourceId?:string;sourceVersion?:string;complete?:boolean}}>(r.resultJson,{}).nativeReceipt;return x?.sourceId===src.sourceId&&x.sourceVersion===src.sourceVersion&&x.complete===true;}).map(r=>r.id);
+   // Source-bound per-line completion receipts are independent of whether a
+   // usable supplier was found. Retain these first even if many evidence IDs
+   // exceed the history projection; empty/uncertain results are not candidates.
    // Supplier IDs and receipt references suffice; never expose confidential buyer or supplier addresses to a model.
-   return good("SUPPLIER_RESEARCH_RECORDED",{lineIds:selected,lines:actual.lines.map(l=>({lineId:l.enquiryItemId,action:l.action,candidates:evidence.filter(e=>e.enquiryItemId===l.enquiryItemId).slice(0,10)})),unprocessed:actual.unprocessed.map(x=>x.enquiryItemId),...(settledHostedNegativeLineIds.length?{settledHostedNegativeLineIds}:{}),...(preliminary?{preliminary}:{})},evidence.map(e=>e.id),[src.sourceId]);
+   return good("SUPPLIER_RESEARCH_RECORDED",{lineIds:selected,lines:actual.lines.map(l=>({lineId:l.enquiryItemId,action:l.action,candidates:evidence.filter(e=>e.enquiryItemId===l.enquiryItemId).slice(0,10)})),unprocessed:actual.unprocessed.map(x=>x.enquiryItemId),...(settledHostedNegativeLineIds.length?{settledHostedNegativeLineIds}:{}),...(preliminary?{preliminary}:{})},[...receiptIds,...evidence.map(e=>e.id)],[src.sourceId]);
   }
   const p=await buildPlanPayload(j.enquiryId);if(!p.suppliers.length||!p.lines.length)return no("NO_ELIGIBLE_SUPPLIER");
   if(p.lines.some(l=>!selected.includes(l.enquiryItemId)||l.supplierIds.length>3||l.toSource!==requestedSourcing(lines.find(x=>x.r.id===l.enquiryItemId))))return no("PLAN_LINE_OR_QUANTITY_CHANGED");

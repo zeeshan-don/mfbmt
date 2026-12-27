@@ -1,5 +1,6 @@
 import {partnerAuthorityState,type FirmClient} from "../procurement/signedOfferAuthority";
 import type { Prisma } from "@prisma/client";
+import {withOrdinaryWorkbookRead} from "../procurement/ordinaryWorkbookSource";
 import { loadNativeProposalScope, provisionalOfferReason } from "../unattended/nativeProposalScope";
 
 type EvidenceClient = FirmClient & Pick<Prisma.TransactionClient, "supplierOffer" | "sourcingOfferVersion" | "sourcingMessage" | "enquiryItem">;
@@ -17,6 +18,9 @@ export async function commercialProposalBlock(
   client: EvidenceClient,
   input: { organizationId: string; enquiryId: string; ownerWorkflow: boolean; offerIds: readonly (string | null)[];quoteId?:string },
 ): Promise<string | null> {
+  return withOrdinaryWorkbookRead(client,c=>commercialProposalBlockInner(c,input));
+}
+async function commercialProposalBlockInner(client:EvidenceClient,input:{organizationId:string;enquiryId:string;ownerWorkflow:boolean;offerIds:readonly (string|null)[];quoteId?:string}):Promise<string|null>{
   const ids = [...new Set(input.offerIds.filter((id): id is string => Boolean(id)))];
   if (!ids.length) return null;
   const offers = await client.supplierOffer.findMany({

@@ -336,7 +336,7 @@ export function WorkspaceAutomationControls({
         <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
           <div className="min-w-0 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-sm font-semibold text-ink">Workspace automation</h2>
+              <h2 className="text-sm font-semibold text-ink">Procurement automation</h2>
               <Badge tone={status.status === "active" ? "ok" : "warn"} dot>
                 {status.label.replace("Automation: ", "")}
               </Badge>
@@ -379,7 +379,7 @@ export function WorkspaceAutomationControls({
 
       {canEdit && !config.globalPaused && status.status === "setup" ? (
         <Notice tone="warn" title="Complete workspace setup">
-          Auto modes are configured, but some permissions or terms are missing. For reliable workflow, complete{" "}
+          Argus is not ready for all automated work. Check connected mailboxes, processing permissions and commercial defaults. Complete{" "}
           <Link href="/settings#pricing" className="underline">your pricing rule</Link>,{" "}
           <Link href="/onboarding#commercial-draft-preparation" className="underline">commercial terms and negotiation timing</Link>, then{" "}
           <Link href="/settings#verified-outreach" className="underline">supplier email authorization</Link>.
@@ -388,6 +388,7 @@ export function WorkspaceAutomationControls({
 
       {/* 2. Preset bar + Single clean stacked list */}
       <Card>
+        <details className="border-b border-line px-5 py-3"><summary className="cursor-pointer text-xs font-semibold text-ink">Advanced operating presets (optional)</summary>
         {/* One-click preset bar directly above the 3 workflow rows */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-elevated/40 px-5 py-3.5">
           <div className="flex items-center gap-2">
@@ -424,6 +425,7 @@ export function WorkspaceAutomationControls({
           </div>
         </div>
 
+        </details>
         {/* Single clean stacked list for Sourcing, Mail, Negotiation */}
         <div className={`divide-y divide-line transition-opacity ${config.globalPaused ? "opacity-60" : ""}`}>
           {/* Row 1: Sourcing */}
@@ -572,9 +574,10 @@ export function WorkspaceAutomationControls({
         <div className="space-y-2.5 px-5 py-4 text-xs text-soft">
           <div className="flex items-center gap-2 font-medium text-ink">
             <ShieldCheck size={15} className="text-accent" aria-hidden />
-            Safety gates &amp; mailbox prerequisites
+            Permission and setup checks
           </div>
           <ul className="space-y-1.5">
+            <li>Reading authorization: {guardrails.readiness?.reading===true?"Verified":"Not established"}. Model configuration: {guardrails.readiness?.modelConfigured===true?"Present (provider availability not confirmed)":"Incomplete or not verified"}.</li>
             <li className="flex items-start gap-2">
               <CheckCircle2 size={13} className="mt-0.5 shrink-0 text-ok" aria-hidden />
               <span>

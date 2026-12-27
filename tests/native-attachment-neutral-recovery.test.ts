@@ -1,5 +1,5 @@
 import {expect,it,vi} from "vitest";
-import {randomUUID} from "node:crypto";
+import {createHash,randomUUID} from "node:crypto";
 import ExcelJS from "exceljs";
 import {db,rawDb} from "../src/lib/db";
 import {runWithTenant} from "../src/lib/tenant";
@@ -11,11 +11,12 @@ import {runNextJob} from "../src/lib/workflow/process";
 import {recoverAttachmentNeutralCases} from "../src/lib/procurement/attachmentNeutralRecovery";
 
 it.each([
- {subject:"",expectRecovery:true,oldFailures:false,normalSubjectTool:false},
- {subject:"Dear sir, please quote these items at your best price",expectRecovery:true,oldFailures:true,normalSubjectTool:true},
- {subject:"Project 204 - material schedule",expectRecovery:true,oldFailures:false,normalSubjectTool:false},
- {subject:"Our previous supplier quote, please ignore and process",expectRecovery:false,oldFailures:true,normalSubjectTool:false},
-])("wakes only exact untouched authenticated attachment-only case ($subject)",async({subject,expectRecovery,oldFailures,normalSubjectTool})=>{
+ {subject:"",expectRecovery:true,oldFailures:false,normalSubjectTool:false,secondRepair:false},
+ {subject:"Dear sir, please quote these items at your best price",expectRecovery:true,oldFailures:true,normalSubjectTool:true,secondRepair:false},
+ {subject:"Dear sir, please quote these items at your best price",expectRecovery:true,oldFailures:true,normalSubjectTool:true,secondRepair:true},
+ {subject:"Project 204 - material schedule",expectRecovery:true,oldFailures:false,normalSubjectTool:false,secondRepair:false},
+ {subject:"Our previous supplier quote, please ignore and process",expectRecovery:false,oldFailures:true,normalSubjectTool:false,secondRepair:false},
+])("wakes only exact untouched authenticated attachment-only case ($subject, second=$secondRepair)",async({subject,expectRecovery,oldFailures,normalSubjectTool,secondRepair})=>{
  expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
  const org=(await rawDb.organization.create({data:{name:"Attachment neutral recovery fixture",slug:"attachment-neutral-"+randomUUID(),inventoryMode:"SOURCING_FIRST"}})).id;
  const sales="sales@attachment-neutral.invalid",scope={organizationId:org,types:["EXTRACT_ENQUIRY"] as const};
@@ -38,11 +39,21 @@ it.each([
    const q=JSON.parse(String(init?.body));
    if(q.model==="gpt-6.3-astra"){
     governorCalls++;
-    const tool=q.tools.find((t:{name:string})=>t.name===(governorCalls===1?"inspect_evidence":"direct_corrective_action"));
+    const tool=q.tools.find((t:{name:string})=>t.name===(governorCalls===1?"inspect_evidence":secondRepair?"escalate_exception":"direct_corrective_action"));
     expect(tool).toBeTruthy();const props=tool.parameters.properties;
-    let args:Record<string,unknown>;
+    let args:Record<string,unknown>={};
     if(governorCalls===1)args={entity:props.entity.enum[0]};
-    else args={actionId:props.actionId.enum[0],snapshotVersion:props.snapshotVersion.enum[0],evidenceIds:props.evidenceIds.items.enum};
+    else {
+     const observationPacket=q.input.findLast((x:{type?:string})=>x.type==="function_call_output");
+     const rows=JSON.parse(observationPacket.output) as {field:string;value:number|string}[];
+     const byField=new Map(rows.map(r=>[r.field,r.value]));
+     expect(rows).toHaveLength(8);expect(byField.get("SOURCE_DOC_INTENT")).toBe(normalSubjectTool?"DIRECT_QUOTE_REQUEST_AND_UNPRICED_SCHEDULE":"UNPRICED_REQUEST_SCHEDULE_ONLY");
+     expect(byField.get("SOURCE_ROW_COUNT")).toBe(47);expect(byField.get("EXPLICIT_QUANTITY_COUNT")).toBe(47);expect(byField.get("EXPLICIT_UNIT_COUNT")).toBe(47);
+     expect(byField.get("PRICED_ROW_COUNT")).toBe(0);expect(byField.get("CONTRADICTORY_SIGNAL_COUNT")).toBe(0);
+     expect(byField.get("SOURCE_PROOF_DIGEST")).toMatch(/^[a-f0-9]{64}$/);
+     expect(byField.get("INPUT_FAILURE")).toBe(oldFailures?"PRIOR_SUBJECT_CITATION_CONTRACT_FAILED":"PRIOR_BODY_CITATION_REQUIRED");
+    }
+    if(governorCalls===1){/* exact entity selection above */}else if(secondRepair)args={code:"INSUFFICIENT_EVIDENCE"};else args={actionId:props.actionId.enum[0],snapshotVersion:props.snapshotVersion.enum[0],evidenceIds:props.evidenceIds.items.enum};
     return Response.json({id:"governor-"+governorCalls,model:q.model,status:"completed",output:[{type:"function_call",name:tool.name,arguments:JSON.stringify(args),call_id:"governor-"+governorCalls}],usage:{input_tokens:2,output_tokens:1}});
    }
    expect(q.model).toBe("gpt-6.2-sol");
@@ -72,6 +83,33 @@ it.each([
   expect(await db.backgroundJob.count({where:{organizationId:org,idempotencyKey:{startsWith:"attachment-neutral-recovery:v1:"}}})).toBe(1);
   expect(await db.enquiryItem.count({where:{organizationId:org,enquiryId:id}})).toBe(0);expect(await db.billableEnquiryUsage.count({where:{organizationId:org,enquiryId:id}})).toBe(0);expect(await db.outboundMessage.count()).toBe(0);expect(calls).toBe(oldSteps.length);
   recovered=true;
+  if(secondRepair){
+   expect((await runNextJob("old-sparse-recovery-fixture",scope)).outcome).toBe("completed");
+   const held=JSON.parse((await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:ownKey}})).value);
+   expect(held).toMatchObject({last:"GOVERNOR_INSUFFICIENT_EVIDENCE",calls:8,history:mem.history});expect(governorCalls).toBe(2);expect(calls).toBe(6);
+   const marker=JSON.parse((await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:"procurement.attachment-neutral-recovery.v1:"+id}})).value);
+   const directive=await db.sourcingEvent.findFirstOrThrow({where:{organizationId:org,enquiryId:id,type:"PROC_CASE_GOVERNOR_DIRECTIVE"}});
+   const originalVerdict=JSON.parse(directive.payloadJson);
+   expect(await recoverAttachmentNeutralCases(scope)).toBe(0); // a genuine current enriched-evidence refusal is final for this revision
+   const hash=(v:string)=>createHash("sha256").update(v).digest("hex");
+   const active={id:marker.sourceId,version:marker.sourceVersion,lane:"request"},revision=held.revision-1,entity="l"+hash(JSON.stringify([org,id,active.id,active.version,"attachment-neutral-source"])).slice(0,16);
+   const observations=[{id:"o"+hash(entity+"status").slice(0,16),entity,kind:"REQUEST",field:"STATUS",value:"COMPLETE",revision,sourceVersion:active.version}];
+   const oldSnapshot=hash(JSON.stringify([org,id,revision,active,marker.proofDigest,observations]));
+   // The fixture records the exact old software projection; current runtime
+   // deliberately has a richer source proof. Reject a mismatched snapshot first.
+   await db.sourcingEvent.updateMany({where:{organizationId:org,id:directive.id},data:{payloadJson:JSON.stringify({...originalVerdict,snapshot:"0".repeat(64)})}});
+   expect(await recoverAttachmentNeutralCases(scope)).toBe(0);
+   await db.sourcingEvent.updateMany({where:{organizationId:org,id:directive.id},data:{payloadJson:JSON.stringify({...originalVerdict,snapshot:oldSnapshot})}});
+   await db.enquiry.updateMany({where:{organizationId:org,id},data:{archivedAt:new Date()}});expect(await recoverAttachmentNeutralCases(scope)).toBe(0);
+   await db.enquiry.updateMany({where:{organizationId:org,id},data:{archivedAt:null}});
+   const usage8=await db.aiUsage.findMany({where:{organizationId:org,enquiryId:id},orderBy:{id:"asc"}});
+   const reeval=await Promise.all([recoverAttachmentNeutralCases(scope),recoverAttachmentNeutralCases(scope)]);expect(reeval.reduce((a,b)=>a+b,0)).toBe(1);
+   const saved=JSON.parse((await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:ownKey}})).value);
+   expect(saved).toMatchObject({last:"ATTACHMENT_CONTRACT_REEVALUATION_READY",calls:8,history:held.history,charge:held.charge});
+   expect(await db.aiUsage.findMany({where:{organizationId:org,enquiryId:id},orderBy:{id:"asc"}})).toEqual(usage8);
+   expect(await recoverAttachmentNeutralCases(scope)).toBe(0);
+   expect(await db.backgroundJob.count({where:{organizationId:org,idempotencyKey:{startsWith:"attachment-contract-reevaluation:v1:"}}})).toBe(1);
+  }
   expect((await runNextJob("recovered-attachment-fixture",scope)).outcome).toBe("completed");
   const rows=await db.enquiryItem.findMany({where:{organizationId:org,enquiryId:id},orderBy:{lineNo:"asc"}});
   expect(rows).toHaveLength(47);expect(new Set(rows.map(r=>r.sourceKey)).size).toBe(47);expect(rows.map(r=>r.quantity)).toEqual(Array.from({length:47},(_,i)=>i+1));

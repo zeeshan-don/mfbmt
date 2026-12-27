@@ -26,6 +26,7 @@ export async function GET(
     return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
   }
 
+  let verifyNativeOriginalBytes=false;
   // Supplemental unmatched originals have narrower owner-only authority than
   // general tenant attachments. A signed URL cannot bypass current mailbox or
   // sender privacy revocation for this specific parked source.
@@ -51,11 +52,14 @@ export async function GET(
       if(!allowed?.attachments.some(a=>a.id===attachment.id))return NextResponse.json({error:"Not found."},{status:404});
     }else if(meta.parkedProcurementReceipt&&!meta.parkedProcurementReceipt.legacySingleMailboxV1){
       if(!user||user.role!=="OWNER"||user.organizationId!==attachment.organizationId)return NextResponse.json({error:"Unauthorized."},{status:401});
-      const reply=await rawDb.supplierEmailReply.findFirst({where:{organizationId:attachment.organizationId,externalMessageId:source!.externalMessageId,provider:meta.parkedProcurementReceipt.provider??"",matchingStatus:"UNMATCHED"},select:{id:true}});
+      const reply=await rawDb.supplierEmailReply.findFirst({where:{organizationId:attachment.organizationId,externalMessageId:source!.externalMessageId,provider:meta.parkedProcurementReceipt.provider??"",matchingStatus:{in:["UNMATCHED","MATCHED"]}},select:{id:true,matchingStatus:true}});
       if(!reply)return NextResponse.json({error:"Not found."},{status:404});
-      const {runWithTenant}=await import("@/lib/tenant"),{readRetainedUnmatchedSupplierSource}=await import("@/lib/procurement/retainedSupplierSourceView");
-      const allowed=await runWithTenant({organizationId:user.organizationId,source:"explicit"},()=>readRetainedUnmatchedSupplierSource(user.organizationId,user.id,reply.id));
+      const {runWithTenant}=await import("@/lib/tenant");
+      const allowed=await runWithTenant({organizationId:user.organizationId,source:"explicit"},async()=>reply.matchingStatus==="UNMATCHED"
+        ?(await import("@/lib/procurement/retainedSupplierSourceView")).readRetainedUnmatchedSupplierSource(user.organizationId,user.id,reply.id)
+        :(await import("@/lib/procurement/supplierCorrespondenceView")).readNativePreliminaryCorrespondence(user.organizationId,user.id,reply.id));
       if(!allowed?.attachments.some(a=>a.id===attachment.id))return NextResponse.json({error:"Not found."},{status:404});
+      if(reply.matchingStatus==="MATCHED")verifyNativeOriginalBytes=true;
     }
   }
 
@@ -63,12 +67,13 @@ export async function GET(
   // organization prefix. Legacy keys have no tenant prefix, so their ownership
   // is established by the database row checked above.
   const keyOwnership = keyBelongsToOrganization(attachment.storagePath, attachment.organizationId);
-  if (!keyOwnership.ok) {
+  if (!keyOwnership.ok || (verifyNativeOriginalBytes && keyOwnership.ownership !== "owned")) {
     return NextResponse.json({ error: "Not found." }, { status: 404 });
   }
 
   try {
     const buffer = await readAttachment(attachment.storagePath);
+    if(verifyNativeOriginalBytes&&(buffer.length!==attachment.sizeBytes||(await import("node:crypto")).createHash("sha256").update(buffer).digest("hex")!==attachment.sha256))return NextResponse.json({error:"Not found."},{status:404});
     const inline = attachment.mimeType.startsWith("image/") || attachment.mimeType === "application/pdf";
     return new NextResponse(new Uint8Array(buffer), {
       headers: {

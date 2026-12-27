@@ -1,3 +1,4 @@
+import {ownerPendingApprovals} from "@/lib/automation/ownerWorkspaceStatus";
 import Link from "next/link";
 import { db } from "@/lib/db";
 import { requireOwner } from "@/lib/auth";
@@ -25,6 +26,8 @@ export default async function ApprovalsPage({
   const tz = user.organizationTimezone;
   const flags = await searchParams;
 
+  const current=await ownerPendingApprovals(user.organizationId);
+  const currentIds=new Set(current.ids);
   const approvals = await db.approval.findMany({
     where: { status: "PENDING" },
     orderBy: { createdAt: "asc" },
@@ -62,6 +65,8 @@ export default async function ApprovalsPage({
       enquiryRef: approval.enquiry?.publicRef ?? (typeof payload.enquiryRef === "string" ? payload.enquiryRef : null),
       payload: {
         ...payload,
+        recipient:approval.boundRecipient??payload.recipient,
+        sender:approval.boundSender??payload.sender,
         customerName: payload.customerName ?? approval.enquiry?.customerName ?? null,
       },
       excludedReason,
@@ -72,7 +77,8 @@ export default async function ApprovalsPage({
     <div className="space-y-5">
       <PageHeader
         title="Approvals"
-        description="Owner-controlled customer quotations, supplier purchase commitments, invoice transmission and exceptions."
+        description="Review and send the customer quotation first. Approve supplier purchases only after the customer has accepted."
+        actions={<Link href="/price-review" className="text-xs text-accent hover:underline">Commercial comparison history</Link>}
       />
 
       {flags.error ? <Notice tone="warn">{flags.error}</Notice> : null}
@@ -90,7 +96,8 @@ export default async function ApprovalsPage({
         supplier purchase; approving a supplier purchase never sends a customer document. Bulk actions never mix categories.
       </Notice>
 
-      <ApprovalSections items={items} />
+      <ApprovalSections items={items.filter(i=>currentIds.has(i.id))} />
+      {items.some(i=>!currentIds.has(i.id))?<details className="rounded-card border border-line bg-surface p-4"><summary className="cursor-pointer text-sm font-medium">Held, expired or previous-workflow approval records</summary><p className="mt-2 text-xs text-muted">These records are not counted as current pending decisions. Their evidence remains available; a changing document still needs fresh approval.</p><ul className="mt-2 divide-y divide-line">{items.filter(i=>!currentIds.has(i.id)).map(i=><li key={i.id} className="py-2 text-xs"><Link className="text-accent hover:underline" href={`/approvals/${i.id}`}>{i.enquiryRef??"Approval record"} | {i.type.replaceAll("_"," ").toLowerCase()}</Link>{i.excludedReason?<p className="text-muted">{i.excludedReason}</p>:null}</li>)}</ul></details>:null}
 
       <Card>
         <CardHeader title="History" description="Permanent record of decisions, invalidations and who decided what and why." />

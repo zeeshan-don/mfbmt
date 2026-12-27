@@ -1,3 +1,5 @@
+import Link from "next/link";
+import {readNativePreliminaryCorrespondence,readNativeOrdinaryCorrespondence} from "@/lib/procurement/supplierCorrespondenceView";
 import {readRetainedUnmatchedSupplierSource} from "@/lib/procurement/retainedSupplierSourceView";
 import { optionCorrespondenceKinds, optionReceipt, scopedOptionAttachmentReceipt, verifiedOptionAttachmentStatus, verifiedOptionCorrespondence } from "@/lib/commercial/optionCorrespondence";
 import { db } from "@/lib/db";
@@ -172,7 +174,7 @@ function NativeSourceObservations({source}:{source:import("@/lib/procurement/sup
 export default async function SupplierRepliesPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; saved?: string; view?: string }>;
+  searchParams: Promise<{ error?: string; saved?: string; view?: string; after?: string; enquiry?:string }>;
 }) {
   const user = await requireOwner();
   const tz = user.organizationTimezone;
@@ -180,9 +182,19 @@ export default async function SupplierRepliesPage({
   if (flags.view !== "tools") {
     // This is a correspondence log, not a work queue. Include grouped/legacy
     // replies and unmatched evidence; matching a message never verifies a price.
+    const scope=flags.enquiry?await db.enquiry.findFirst({where:{organizationId:user.organizationId,id:flags.enquiry},select:{id:true}}):null;
+    let scopedReplyIds:string[]|null=flags.enquiry?[]:null;
+    if(scope){
+      const [normal,preliminary]=await Promise.all([
+        db.sourcingMessage.findMany({where:{organizationId:user.organizationId,enquiryId:scope.id,kind:"PROCUREMENT_AGENT_REPLY",status:"RECEIVED"},select:{decisionJson:true},take:200,orderBy:{receivedAt:"desc"}}),
+        db.sourcingEvent.findMany({where:{organizationId:user.organizationId,enquiryId:scope.id,type:"NATIVE_PRELIMINARY_REPLY_SOURCE"},select:{payloadJson:true},take:200,orderBy:{createdAt:"desc"}})
+      ]);
+      scopedReplyIds=[...new Set([...normal.map(r=>r.decisionJson),...preliminary.map(r=>r.payloadJson)].flatMap(raw=>{const p=parseJson<{replyId?:string}>(raw,{});return typeof p.replyId==="string"?[p.replyId]:[]}))];
+    }
+    const cursor=flags.after&&flags.after.length<=180?await db.supplierEmailReply.findFirst({where:{organizationId:user.organizationId,id:flags.after,...(scopedReplyIds?{AND:[{id:{in:scopedReplyIds}}]}:{})},select:{id:true}}):null;
     const timeline = await db.supplierEmailReply.findMany({
-      where: { organizationId: user.organizationId },
-      orderBy: [{ receivedAt: "desc" }, { id: "desc" }], take: 50,
+      where: { organizationId: user.organizationId,...(scopedReplyIds?{id:{in:scopedReplyIds}}:{}) },
+      orderBy: [{ receivedAt: "desc" }, { id: "desc" }], take: 50,...(cursor?{cursor:{id:cursor.id},skip:1}:{}),
       select: { id: true, receivedAt: true, fromAddress: true, subject: true, matchingStatus: true, inReplyTo:true,correlationJson:true,mailboxRole:true,mailboxAddress:true,extractedJson:true },
     });
     // An options reply is linked to a nonbinding research request, not a priced RFQ.
@@ -196,30 +208,39 @@ export default async function SupplierRepliesPage({
     const attachmentStates=new Map(timeline.flatMap(reply=>{const state=records.map(out=>verifiedOptionAttachmentStatus(reply,out)).find(Boolean);return state?[[reply.id,state] as const]:[];}));
     const {readSupplierReplySourceInspection}=await import("@/lib/procurement/supplierReplySourceInspection");
     const matchedInspections=new Map(await Promise.all(timeline.filter(r=>r.matchingStatus==="MATCHED"&&r.extractedJson?.includes('"nativeSourceInspection"')).map(async r=>[r.id,await readSupplierReplySourceInspection(user.organizationId,user.id,r.id)] as const)));
-    const linked = timeline.filter((r) => r.matchingStatus === "MATCHED" || optionReplies.has(r.id)).length;
+    const nativeSources = new Map(await Promise.all(timeline.filter(r=>r.matchingStatus==="MATCHED"&&r.mailboxRole==="PROCUREMENT").map(async r=>[r.id,parseJson<{purpose?:string}>(r.correlationJson,{}).purpose==="NATIVE_PRELIMINARY_OPTIONS_ONLY"?await readNativePreliminaryCorrespondence(user.organizationId,user.id,r.id):await readNativeOrdinaryCorrespondence(user.organizationId,user.id,r.id)] as const)));
+    const visibleTimeline=flags.enquiry?timeline.filter(r=>nativeSources.get(r.id)?.enquiryId===scope?.id):timeline;
+    const linked = visibleTimeline.filter((r) => r.matchingStatus === "MATCHED" || optionReplies.has(r.id)).length;
     const originals=new Map(await Promise.all(timeline.filter(r=>r.matchingStatus==="UNMATCHED").map(async r=>[r.id,await readRetainedUnmatchedSupplierSource(user.organizationId,user.id,r.id)] as const)));
     return (
       <AgentWorkspace title="Supplier correspondence"
         description="Recent supplier replies and their links to requests. No product review is required here."
-        icon={Inbox} metrics={[{ label: "Recent replies", value: timeline.length }, { label: "Linked", value: linked }]}
+        icon={Inbox} metrics={[{ label: "Recent replies", value: visibleTimeline.length }, { label: "Linked", value: linked }]}
         actions={<ButtonLink href="/suppliers/replies?view=tools">Historical document details</ButtonLink>}>
         {flags.error ? <Notice tone="danger" title="Action could not be completed">{flags.error}</Notice> : null}
 
-        <AgentQueue id="supplier-correspondence-log" title="Latest 50 replies" count={timeline.length}>
-          {timeline.length === 0 ? <p className="p-4 text-sm text-muted">No replies received yet.</p> : (
-            <ul className="divide-y divide-line">{timeline.map((r) => (
+        <AgentQueue id="supplier-correspondence-log" title={flags.enquiry?"Supplier replies for this enquiry":flags.after?"Earlier supplier replies":"Latest 50 replies"} count={visibleTimeline.length}>
+          {visibleTimeline.length === 0 ? <p className="p-4 text-sm text-muted">No replies received yet.</p> : (
+            <ul className="divide-y divide-line">{visibleTimeline.map((r) => (
               <li key={r.id} className="px-4 py-3">
                 <p className="text-sm font-medium">{r.subject || "No subject"}</p>
                 <p className="text-xs text-muted">{r.fromAddress} · {formatDateTime(r.receivedAt, tz)}</p>
                 <Badge>{attachmentStates.get(r.id)==="UNRESOLVED"?"Supplier attachment not read":
                   attachmentStates.get(r.id)==="PARTIAL"?"Some attachment rows read":
-                  optionReplies.has(r.id)?"Supplier options (not an exact quote)":r.matchingStatus === "MATCHED" ? "Linked to request" : "Not linked"}</Badge>
+                  nativeSources.has(r.id)&&nativeSources.get(r.id)&&parseJson<{purpose?:string}>(r.correlationJson,{}).purpose==="NATIVE_PRELIMINARY_OPTIONS_ONLY"?"Supplier options (not an exact quote)":optionReplies.has(r.id)?"Supplier options (not an exact quote)":r.matchingStatus === "MATCHED" ? "Linked to request" : "Not linked"}</Badge>
                 {attachmentStates.has(r.id)?<p className="mt-1 text-xs text-muted">This reply was not used for pricing.</p>:null}
+                {(() => {const source=nativeSources.get(r.id);if(!source)return null;return <details className="my-2 rounded-control border border-line p-3 text-xs">
+                  <summary className="cursor-pointer font-medium">View retained supplier reply</summary>
+                  <p className="mt-2"><Link className="text-accent hover:underline" href={`/enquiries/${source.enquiryId}`}>{source.caseRef}</Link> | Original supplier evidence; matching does not establish a firm price.</p>
+                  <pre className="mt-2 whitespace-pre-wrap break-words font-sans">{source.body||"No retained body"}</pre>
+                  {source.attachments.length?<ul className="mt-2 space-y-1">{source.attachments.map(a=><li key={a.id}><Link className="underline" href={`/api/files/${encodeURIComponent(a.id)}`}>{a.filename}</Link> | {a.sizeBytes} bytes</li>)}</ul>:null}
+                </details>})()}
                 <RetainedOriginal source={originals.get(r.id)??null}/>
                 <NativeSourceObservations source={matchedInspections.get(r.id)??null}/>
               </li>
             ))}</ul>
           )}
+          <div className="flex gap-4 px-4 py-3 text-xs">{flags.after?<Link className="text-accent underline" href={flags.enquiry?`/suppliers/replies?enquiry=${encodeURIComponent(flags.enquiry)}`:"/suppliers/replies"}>Latest replies</Link>:null}{timeline.length===50?<Link className="text-accent underline" href={`/suppliers/replies?after=${encodeURIComponent(timeline[timeline.length-1].id)}${flags.enquiry?"&enquiry="+encodeURIComponent(flags.enquiry):""}`}>Older replies</Link>:null}</div>
         </AgentQueue>
       </AgentWorkspace>
     );

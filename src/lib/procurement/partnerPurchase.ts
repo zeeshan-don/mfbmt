@@ -2,7 +2,8 @@ import {createHash} from "node:crypto";
 import {Prisma} from "@prisma/client";
 import {db} from "../db";
 import {parseJson} from "../json";
-import {partnerAuthorityState,verifiedPartnerOffer} from "./signedOfferAuthority";
+import {verifiedPartnerOfferVersion} from "./signedOfferAuthority";
+import {withOrdinaryWorkbookRead} from "./ordinaryWorkbookSource";
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
 import {parseFastenerSpec,parseFastenerSpecJson} from "../fasteners/spec";
 import {evaluateFastenerReadiness,specFieldValue,type SpecFieldKey} from "../fasteners/requirements";
@@ -29,14 +30,13 @@ export function confirmedPurchaseFastener(raw:string|null,canonical:string):bool
 type Tx=Prisma.TransactionClient;
 export const partnerPoKey=(id:string)=>"procurement.partner.po.v1:"+id;
 export type SupplierShipmentCharge={kind:"SUPPLIER_PAYABLE_SHIPMENT";amount:string;currency:string;quoteScope:string;proofDigest:string;supplierId:string;supplierAddress:string};
-export type PurchaseFact={offerId:string;versionId:string;itemId:string;proof:string;catalogue:string;sku:string;description:string;qty:number;unit:string;price:string;currency:string;destination:string;payment:string;tax:string;lead:number;expires:string;quote:string;deliveryBasis?:"EXW_SUPPLIER_FREIGHT";shipmentCharge?:SupplierShipmentCharge};
+export type PurchaseFact={offerId:string;versionId:string;itemId:string;proof:string;catalogue:string;sku:string|null;description:string;qty:number;unit:string;price:string;currency:string;destination:string;payment:string;tax:string;lead:number;expires:string;quote:string;deliveryBasis?:"EXW_SUPPLIER_FREIGHT";shipmentCharge?:SupplierShipmentCharge};
 export async function purchaseFact(tx:Tx,org:string,enquiryId:string,offerId:string,supplierId:string,quoteId?:string):Promise<PurchaseFact|null>{
  const o=await tx.supplierOffer.findFirst({where:{id:offerId,organizationId:org,supplierId,isEligible:true,verificationStatus:"VERIFIED",sourcingOfferVersionId:{not:null}}});
  if(!o?.sourcingOfferVersionId)return null;
  const v=await tx.sourcingOfferVersion.findFirst({where:{id:o.sourcingOfferVersionId,organizationId:org,enquiryId,supplierId,enquiryItemId:o.enquiryItemId,status:"VALID",eligible:true}});
- if(!v?.sourceReplyId||!v.unitPrice||!v.currency||await partnerAuthorityState(tx,v,quoteId)!=="VERIFIED")return null;
- const ref=parseJson<{partner?:{eventId:string}}>(v.evidenceJson,{}).partner;if(!ref)return null;
- const a=await verifiedPartnerOffer(tx,{org,enquiryId,threadId:v.threadId,itemId:v.enquiryItemId,replyId:v.sourceReplyId,eventId:ref.eventId,price:String(v.unitPrice),currency:v.currency,offerVersionId:v.id},quoteId);
+ if(!v?.sourceReplyId||!v.unitPrice||!v.currency)return null;
+ const a=await verifiedPartnerOfferVersion(tx,v,quoteId);
  if(!a)return null;
  const technical=await tx.enquiryItem.findFirst({where:{id:v.enquiryItemId,organizationId:org,enquiryId,retiredAt:null},select:{fastenerSpecJson:true}});
  if(!technical||!confirmedPurchaseFastener(technical.fastenerSpecJson,a.offer.canonicalDescription))return null;
@@ -67,10 +67,13 @@ export async function currentPurchaseShipment(tx:Tx,org:string,po:ChargedOrder):
  if(!version||!same(parseJson(version.snapshotJson,null),snapshot))return {ok:false,error:"Exact purchase shipment version is missing or changed."};
  return {ok:true,charge:c,authorityDigest:digest(snapshot),authoritySnapshot:snapshot};
 }
-export const lineSpec=(v:PurchaseFact)=>"Seller SKU: "+v.sku+"; "+v.description+". Supplier quotation: "+v.quote+". Tax: "+(v.tax==="EXPLICITLY_ZERO"?"explicitly zero":"included in unit price")+". Lead: "+v.lead+" calendar days from receipt of our PO.";
+export const lineSpec=(v:PurchaseFact) =>(v.sku?"Seller SKU: "+v.sku+"; ":"")+v.description+". Supplier quotation: "+v.quote+". Tax: "+(v.tax==="EXPLICITLY_ZERO"?"explicitly zero":"included in unit price")+". Lead: "+v.lead+" calendar days from receipt of our PO.";
 type Anchor={org:string;enquiryId:string;purchaseId:string;salesOrderId:string;facts:PurchaseFact[]};
 const hold="The supplier terms, accepted order, stock or exact offer changed. This purchase needs a fresh allocation and approval.";
 export async function partnerPurchaseBlock(tx:Tx,org:string,enquiryId:string,id:string):Promise<string|null>{
+ return withOrdinaryWorkbookRead(tx,c=>partnerPurchaseBlockInner(c,org,enquiryId,id));
+}
+async function partnerPurchaseBlockInner(tx:Tx,org:string,enquiryId:string,id:string):Promise<string|null>{
  const marker=await tx.appSetting.findFirst({where:{organizationId:org,key:partnerPoKey(id)}});if(!marker)return null;
  const a=parseJson<Anchor|null>(marker.value,null);if(!a||a.org!==org||a.purchaseId!==id||a.enquiryId!==enquiryId||!a.facts.length)return hold;
  const po=await tx.purchaseOrder.findFirst({where:{id,organizationId:org,salesOrderId:a.salesOrderId},include:{lines:true,salesOrder:true,supplier:true}});

@@ -12,6 +12,7 @@ import {partnerAuthorityState} from "./signedOfferAuthority";
 import {exactBlendedPrice,exactMixedAllocation,mixedStockValuation} from "./mixedStockValuation";
 import {resolvePricingRule} from "../pricing/rules";
 import {releaseQuotationReservationsInTransaction} from "../inventory/reservations";
+import {withOrdinaryWorkbookSnapshot,withOrdinaryWorkbookRead} from "./ordinaryWorkbookSource";
 type Tx=Prisma.TransactionClient;
 const h=(s:unknown)=>createHash("sha256").update(JSON.stringify(s)).digest("hex");
 const clause=z.string().min(3).max(280).regex(/^[^\x00-\x1f<>@]+$/);
@@ -35,6 +36,9 @@ async function readTerms(tx:Tx,org:string,enquiryId:string){
  return {buyer,name:contact?.companyName||contact?.name||buyer,box,terms:t.data,termsKey:h([t.data,m.id,m.bodyHash,contact,...(firstContact?["CASE_SCOPED_AUTHENTICATED_SENDER",buyer]:[])]),priceKey:h([rules,enq.organization,enq.customer?.tier??"STANDARD"])};
 }
 export async function draftPartnerQuote(tx:Tx,org:string,enquiryId:string,eventId:string,planId:string,planHash:string){
+ return withOrdinaryWorkbookSnapshot(tx,()=>draftPartnerQuoteInner(tx,org,enquiryId,eventId,planId,planHash));
+}
+async function draftPartnerQuoteInner(tx:Tx,org:string,enquiryId:string,eventId:string,planId:string,planHash:string){
  const t=await readTerms(tx,org,enquiryId);if(!t)return null;
  const plan=await tx.sourcingAllocationPlan.findFirst({where:{id:planId,organizationId:org,enquiryId,inputHash:planHash,status:{in:["CANDIDATE","RELEASED"]}},include:{lines:true}});
  if(!plan||!plan.standardTotal||plan.currency!=="AED"||!plan.lines.length)return null;
@@ -91,6 +95,9 @@ export async function invalidatePartnerQuote(org:string,enquiryId:string,quoteId
 }
 
 export async function partnerQuoteBlock(tx:Tx,org:string,enquiryId:string,quoteId:string){
+ return withOrdinaryWorkbookRead(tx,c=>partnerQuoteBlockInner(c,org,enquiryId,quoteId));
+}
+async function partnerQuoteBlockInner(tx:Tx,org:string,enquiryId:string,quoteId:string):Promise<string|null>{
  const marker=await tx.appSetting.findFirst({where:{organizationId:org,key:key(quoteId)}});if(!marker)return null;
  const a=parseJson<Anchor|null>(marker.value,null),t=await readTerms(tx,org,enquiryId);
  if(!a||!t||a.org!==org||a.enquiryId!==enquiryId||a.quoteId!==quoteId||t.box.id!==a.boxId||t.buyer!==a.buyer||t.termsKey!==a.policyHash||t.priceKey!==a.priceKey)return hold;

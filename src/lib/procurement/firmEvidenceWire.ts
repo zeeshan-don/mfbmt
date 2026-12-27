@@ -21,7 +21,7 @@ const ordinaryExwFee=z.object({amount:z.string().regex(/^(?:0|[1-9]\d{0,8})(?:\.
 // Keep the separately signed V1 contract immutable. Only ordinary verified
 // MIME can carry authored dimensional quantities with up to 4 decimal places.
 const ordinaryAmount=z.number().finite().positive().max(999_999_999);
-const ordinaryLine=quoteLine.extend({quantity:ordinaryAmount,available:ordinaryAmount,moq:ordinaryAmount,pack:ordinaryAmount}).superRefine((line,ctx)=>{
+const ordinaryLine=quoteLine.extend({sellerSku:sku.nullable(),quantity:ordinaryAmount,available:ordinaryAmount,moq:ordinaryAmount,pack:ordinaryAmount}).superRefine((line,ctx)=>{
  for(const field of ["quantity","available","moq","pack"] as const)if(!ordinaryQuantityValue(line[field],line.unit))ctx.addIssue({code:z.ZodIssueCode.custom,path:[field],message:"An exact supported dimensional quantity is required"});
 });
 const ordinaryDeliveredQuote=sellerQuote.extend({lines:z.array(ordinaryLine).min(1).max(50)}).strict();

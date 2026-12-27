@@ -42,9 +42,9 @@ export default async function OrdersPage({
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Sales orders and deal closure"
+        title="Orders"
         eyebrow="Customer acceptance → procurement → delivery → cash"
-        description="Every order here is bound to one exact quotation version. Purchases, receipts, dispatches, invoices and receipts are separate records, and nothing closes until its obligations are accounted for."
+        description="Confirmed sales, supplier purchases, deliveries and invoices tied to the exact accepted customer quotation."
       />
 
       {flags.error ? (

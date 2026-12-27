@@ -11,6 +11,7 @@ import {STANDING_OUTREACH_POLICY_KEY} from "../src/lib/procurement/durableOutrea
 import {ingestInboundMessage,processInboundMessage} from "../src/lib/workflow/enquiry";
 import {runNextJob} from "../src/lib/workflow/process";
 import {dispatchPendingForEnquiry} from "../src/lib/unattended/planning";
+import {preliminaryRfqBody,preliminaryRfqRow,preliminaryRfqSubject,sentPreliminaryParent,validatePreliminaryDispatch,inspectPreliminaryOptions} from "../src/lib/procurement/nativePreliminaryOptions";
 import {configureRecordingTransport,getRecordedTransportMessages,resetRecordedTransportMessages} from "../src/lib/unattended/transport";
 const form=(v:Record<string,string>)=>{const f=new FormData();for(const [k,x] of Object.entries(v))f.set(k,x);return f;};
 it.each(["record","uncertain","old-consent","unverified","budget","revoked","paused"] as const)("native grouped preliminary options under explicit owner consent: %s",async mode=>{
@@ -49,9 +50,36 @@ it.each(["record","uncertain","old-consent","unverified","budget","revoked","pau
   const lines=await db.enquiryItem.findMany({where:{organizationId:org,enquiryId:id},orderBy:{lineNo:"asc"}});expect(lines.map(r=>[r.quantity,r.unit,JSON.parse(r.matchedStockJson!).coverage.status])).toEqual([[10,null,"UNKNOWN"],[20,"pcs","UNKNOWN"]]);
   const sends=getRecordedTransportMessages(),actual=await db.sourcingMessage.findMany({where:{organizationId:org,enquiryId:id}});expect(await db.supplierOffer.count()).toBe(0);expect(await db.sourcingOfferVersion.count()).toBe(0);expect(await db.approval.count()).toBe(0);expect(await db.supplierThread.count()).toBe(0);expect(await db.purchaseOrder.count()).toBe(0);expect(await db.customerQuotation.count()).toBe(0);expect(await db.salesOrder.count()).toBe(0);
   if(mode==="record"||mode==="uncertain"){
-   expect(sends,JSON.stringify({mode,job,calls,receipts,actual})).toHaveLength(1);expect(actual).toHaveLength(1);expect(actual[0]).toMatchObject({kind:"CLARIFICATION",status:mode==="record"?"SENT":"UNCERTAIN",recipient,threadId:null,batchId:null});expect(sends[0]).toMatchObject({from:proc,to:recipient,mailboxRole:"PROCUREMENT",kind:"CLARIFICATION",attachments:[]});expect(sends[0].text).toContain("M6 hex nut DIN 934 zinc-plated steel");expect(sends[0].text).toContain("M8 hex nut DIN 934 zinc-plated steel");expect(sends[0].text).toContain("10 (order unit not stated)");expect(sends[0].text).toContain("not a confirmed shortage or order");expect(sends[0].text).not.toContain(buyer);
+   expect(sends,JSON.stringify({mode,job,calls,receipts,actual})).toHaveLength(1);expect(actual).toHaveLength(1);expect(actual[0]).toMatchObject({kind:"CLARIFICATION",status:mode==="record"?"SENT":"UNCERTAIN",recipient,threadId:null,batchId:null});expect(sends[0]).toMatchObject({from:proc,to:recipient,mailboxRole:"PROCUREMENT",kind:"CLARIFICATION",attachments:[]});expect(sends[0].text).toContain("M6 hex nut DIN 934 zinc-plated steel");expect(sends[0].text).toContain("M8 hex nut DIN 934 zinc-plated steel");expect(sends[0].text).toContain("1 | 10 | Not stated | M6 hex nut DIN 934 zinc-plated steel");expect(sends[0].text).toContain("2 | 20 | PCS | M8 hex nut DIN 934 zinc-plated steel");expect(sends[0].text.match(/This request is non-binding and does not constitute a purchase order\./g)).toHaveLength(1);expect(sends[0].text).not.toContain(buyer);
    const ledger=await db.outboundMessage.findUniqueOrThrow({where:{id:actual[0].outboundMessageId!}});expect(ledger.attempts).toBe(1);
    await dispatchPendingForEnquiry(id,{exactPreliminaryMessageIds:[actual[0].id]});expect(getRecordedTransportMessages()).toHaveLength(1);expect(await db.outboundMessage.count()).toBe(1);expect((await db.outboundMessage.findUniqueOrThrow({where:{id:ledger.id}})).attempts).toBe(1);
+   if(mode==="record"){
+    // Historical legacy format fixture: restore exactly the prior immutable
+    // version, not arbitrary text. Both historical reply correlation and
+    // zero-attempt pending verification must continue using that format.
+    const grantKey="procurement.verified-outreach.options.v1:"+createHash("sha256").update(JSON.stringify(id)).digest("hex");
+    const grantRow=await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:grantKey}});
+    const grant=JSON.parse(grantRow.value);expect(grant.formatVersion).toBe("RFQ_V2");
+    const g=grant.groups[0],legacyLines=lines.map(row=>{const ev=JSON.parse(row.extractedJson!);return preliminaryRfqRow({lineNo:row.lineNo,description:row.description,quantityText:ev.quantityText,unitText:ev.unitText},"legacy")});
+    const oldSubject=preliminaryRfqSubject(g.groupId,"",2,"legacy"),oldBody=preliminaryRfqBody(legacyLines,"legacy");
+    delete grant.formatVersion;Object.assign(g,{subject:oldSubject,body:oldBody});
+    await db.appSetting.updateMany({where:{organizationId:org,key:grantKey},data:{value:JSON.stringify(grant)}});
+    const decision=JSON.parse(actual[0].decisionJson!);delete decision.outboundGovernor;
+    await db.sourcingMessage.updateMany({where:{organizationId:org,id:actual[0].id},data:{subject:oldSubject,body:oldBody,decisionJson:JSON.stringify(decision)}});
+    await db.outboundMessage.updateMany({where:{organizationId:org,id:ledger.id},data:{subject:oldSubject,body:oldBody}});
+    const legacySent=await db.sourcingMessage.findFirstOrThrow({where:{organizationId:org,id:actual[0].id}});
+    expect(await sentPreliminaryParent(db,org,legacySent)).toBeTruthy();
+    await dispatchPendingForEnquiry(id,{exactPreliminaryMessageIds:[legacySent.id]});expect(getRecordedTransportMessages()).toHaveLength(1);
+    // Even an apparent zero-attempt reset of a formerly sent fixture must
+    // not restore dispatch authority. Durable effects survive status edits.
+    await db.sourcingMessage.updateMany({where:{organizationId:org,id:legacySent.id},data:{status:"QUEUED",providerMessageId:null,providerThreadId:null,sentAt:null,error:null}});
+    await db.outboundMessage.updateMany({where:{organizationId:org,id:ledger.id},data:{status:"PENDING",attempts:0,claimToken:null,claimedAt:null,leaseExpiresAt:null,providerMessageId:null,providerThreadId:null,sentAt:null,reconciledAt:null,lastError:null}});
+    expect(await validatePreliminaryDispatch(db,{org,enquiryId:id,recipient,sender:proc})).toBeNull();
+    expect(await inspectPreliminaryOptions(db,org,id)).toBeNull(); // no formatting-only replacement
+    await db.sourcingMessage.updateMany({where:{organizationId:org,id:legacySent.id},data:{body:oldBody+"\nChanged terms"}});
+    expect(await validatePreliminaryDispatch(db,{org,enquiryId:id,recipient,sender:proc})).toBeNull();
+    expect(await db.outboundMessage.count()).toBe(1);expect(getRecordedTransportMessages()).toHaveLength(1);
+   }
   }else{expect(sends,JSON.stringify({mode,job,calls,receipts,actual})).toHaveLength(0);expect(await db.outboundMessage.count()).toBe(0);expect(actual).toHaveLength(0);}
   console.log("NATIVE_PRELIMINARY_OPTIONS_RECEIPT "+JSON.stringify({mode,job:job.outcome,calls,groups:actual.length,recorded:sends.length,status:actual.map(x=>x.status),commercialOffers:0,unknownStock:2,unstatedUnit:1}));
   if(mode==="revoked")expect(JSON.parse((await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:STANDING_OUTREACH_POLICY_KEY}})).value).enabled).toBe(false);

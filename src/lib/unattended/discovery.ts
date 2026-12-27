@@ -336,6 +336,7 @@ function searchCacheCandidates(payloadJson: string): Array<{
 
 async function discoverForLine(input: {
   hostedListings?:readonly string[];
+  nativeResearch?: { allowPublic: boolean; sourceId?: string; sourceVersion?: string; deadlineAt?:number };
   enquiry: { id: string; publicRef: string; rawText: string; currency: string | null; deliveryLocation: string | null; deliveryDate: Date | null;
     responseDeadline: Date | null; extractedJson?: string | null };
   item: {
@@ -381,7 +382,7 @@ async function discoverForLine(input: {
     evidenceJson: string;
     createdAt?: Date;
   }>;
-}): Promise<{ qualified: QualifiedCandidate[]; evidence: Array<Record<string, unknown>>; ordinaryNoContact: OrdinaryNoContact|null; completedHostedInspection?:CompletedHostedInspection }> {
+}): Promise<{ qualified: QualifiedCandidate[]; evidence: Array<Record<string, unknown>>; ordinaryNoContact: OrdinaryNoContact|null; nativeResearchComplete:boolean; completedHostedInspection?:CompletedHostedInspection }> {
   const { item, now, policy, excludedIdentifiers } = input;
   const catalogue = readBodyCatalogueIdentity(item, input.enquiry.extractedJson);
   const evidenceOut: Array<Record<string, unknown>> = [];
@@ -736,6 +737,7 @@ async function discoverForLine(input: {
   if(!ordinaryNoContact||ordinaryNoContact.scope!==ordinaryScope||new Date(ordinaryNoContact.checkedAt)>now)ordinaryNoContact=null;
   const { webSearchAdapter } = await import("../sourcing/adapters/web");
   const freshAllowed =
+    (!input.nativeResearch || input.nativeResearch.allowPublic) &&
     (!ordinaryNoContact || !!input.hostedListings?.length) &&
     policy.outreachEnabled === true &&
     policy.pausedAt == null &&
@@ -744,6 +746,7 @@ async function discoverForLine(input: {
     ![...bySupplier.values()].some(candidate => candidate.sources.includes("SEARCH")) &&
     (!catalogue || catalogue.makers.length > 0) && (!!input.hostedListings?.length || webSearchAdapter.available());
 
+  let nativeResearchComplete=!freshAllowed;
   if (freshAllowed) {
     try {
       const country = freshConfig.country ?? "AE";
@@ -1095,7 +1098,12 @@ async function discoverForLine(input: {
       if (!input.hostedListings?.length && reserveLast && bySupplier.size < competitionTarget &&
           !baseline.budgetStopped && (baseline.status === "OK" || baseline.status === "PARTIAL")) {
         const reason = classifyGovernorNeed(baseline.candidates.length, evidenceOut.slice(evidenceStart));
-        let plan: GovernorPlan | null = reason ? await planGovernorRecovery({ item: { ...item, size: primarySize, secondarySize }, country, reason, enquiryId: input.enquiry.id, runBudget: input.governorBudget }) : null;
+        // Native Sol chose this bounded evidence-research tool. Its own Astra
+        // exception investigator is the decision-maker; this shared adapter
+        // must not invoke the obsolete independent advisory/gateway model.
+        // Existing deterministic alternate query remains within the same
+        // authorized public search budget and does not create any authority.
+        let plan: GovernorPlan | null = reason && !input.nativeResearch ? await planGovernorRecovery({ item: { ...item, size: primarySize, secondarySize }, country, reason, enquiryId: input.enquiry.id, runBudget: input.governorBudget }) : null;
         const queryKey = (query: string) => query.toLowerCase().replace(/\s+/g, " ").trim();
         if (plan?.status === "RECOVERY_SEARCH" && baselineQueries.map(queryKey).includes(queryKey(plan.query))) {
           plan = { status: "MODEL_DECLINED" };
@@ -1124,6 +1132,7 @@ async function discoverForLine(input: {
       if(completeFreshChecks&&checkedProductWithoutContact&&!contactNeedsRecheck&&bySupplier.size===0){
         ordinaryNoContact={version:1,scope:ordinaryScope,checkedAt:now.toISOString()};
       }
+      nativeResearchComplete=completeFreshChecks&&!contactNeedsRecheck;
     } catch (error) {
       completedHostedInspection=undefined;
       // Record the failure but don't block discovery
@@ -1189,10 +1198,13 @@ async function discoverForLine(input: {
     },
   }).catch(() => undefined);
   void policy;
-  return { qualified, evidence: evidenceOut, ordinaryNoContact: qualified.length?null:ordinaryNoContact, ...(!qualified.length&&completedHostedInspection?{completedHostedInspection}:{}) };
+  return { qualified, evidence: evidenceOut, ordinaryNoContact: qualified.length?null:ordinaryNoContact, nativeResearchComplete:nativeResearchComplete||qualified.length>0, ...(!qualified.length&&completedHostedInspection?{completedHostedInspection}:{}) };
 }
 
-export async function discoverEnquiryLines(enquiryId: string, options: { maxItemsOverride?: number; lineIds?: readonly string[]; hostedListings?:ReadonlyMap<string,readonly string[]> } = {}): Promise<{
+export function nativeDiscoveryScopeDigest(r:{id:string;sourceKey:string|null;sourceRef:string|null;description:string;quantity:number|null;unit:string|null;extractedJson:string|null;matchedStockJson:string|null},sourceId:string,sourceVersion:string){
+  return createHash("sha256").update(JSON.stringify(["native-discovery-row:v1",sourceId,sourceVersion,r.id,r.sourceKey,r.sourceRef,r.description,r.quantity,r.unit,r.extractedJson,r.matchedStockJson])).digest("hex");
+}
+export async function discoverEnquiryLines(enquiryId: string, options: { maxItemsOverride?: number; lineIds?: readonly string[]; hostedListings?:ReadonlyMap<string,readonly string[]>; nativeResearch?: { allowPublic: boolean; sourceId?: string; sourceVersion?: string; deadlineAt?:number } } = {}): Promise<{
   lines: DiscoveredLine[];
   capBound: boolean;
   unprocessed: Array<{ enquiryItemId: string; lineNo: number; reason: string }>;
@@ -1256,7 +1268,14 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
   const governorBudget = createGovernorRunBudget();
   const rasterFor=(row:{extractedJson:string|null})=>parseJson<{procurementEvidence?:{tableId?:string;raster?:{sha256:string;cells?:[string,string,string,string]};rowNumber:number;sourceDocumentId:string}}>(row.extractedJson,{})?.procurementEvidence;
   const orderedRaster=withinCap.some(row=>rasterFor(row)?.tableId===orderedPngTableId) ? await currentOrderedPngScope(enquiry).catch(()=>null) : null;
-  for (const rawItem of withinCap) {
+  for (const [offset,rawItem] of withinCap.entries()) {
+    // Return a durable completed-prefix result before another potentially slow
+    // native public provider call. A line already in flight is never aborted or
+    // automatically replayed here; remaining physical IDs are explicitly pending.
+    if(options.nativeResearch?.allowPublic&&offset>0&&Number.isFinite(options.nativeResearch.deadlineAt)&&Date.now()>=options.nativeResearch.deadlineAt!){
+      for(const pending of withinCap.slice(offset))unprocessed.push({enquiryItemId:pending.id,lineNo:pending.lineNo,reason:"Native research checkpoint; not attempted in this batch."});
+      break;
+    }
     let item = rawItem;
     const unit = procurementUnit(item.unit);
     const readinessMissing = parseJson<string[]>(item.missingFields, []);
@@ -1447,6 +1466,7 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
     ]);
     const discovered = await discoverForLine({
       hostedListings: options.hostedListings?.get(item.id),
+      nativeResearch: options.nativeResearch,
       enquiry: {
         id: enquiry.id,
         publicRef: enquiry.publicRef,
@@ -1528,8 +1548,14 @@ export async function discoverEnquiryLines(enquiryId: string, options: { maxItem
       await db.sourcingCandidateEvidence.create({ data });
     }
 
+    const ns=options.nativeResearch,ex=parseJson<{engine?:string;sourceVersion?:string;sourceId?:string}>(item.extractedJson,{});
+    const nativeReceipt=ns?.sourceId&&ns.sourceVersion&&ex.engine==="RESPONSES"&&ex.sourceId===ns.sourceId&&ex.sourceVersion===ns.sourceVersion&&item.sourceKey?.startsWith("responses:"+ns.sourceId+":")?{
+      sourceId:ns.sourceId,sourceVersion:ns.sourceVersion,complete:discovered.nativeResearchComplete,
+      scopeDigest:nativeDiscoveryScopeDigest(item,ns.sourceId,ns.sourceVersion),checkedAt:new Date().toISOString()
+    }:undefined;
     const resultPayload = {
       action: "DISCOVER",
+      ...(nativeReceipt?{nativeReceipt}:{}),
       ordinaryNoContact:discovered.ordinaryNoContact,
       ...(discovered.completedHostedInspection?{completedHostedInspection:discovered.completedHostedInspection}:{}),
       toSource,

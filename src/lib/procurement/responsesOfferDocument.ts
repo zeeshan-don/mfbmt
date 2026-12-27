@@ -1,7 +1,7 @@
 import {createHash} from "node:crypto";
 import {parse} from "csv-parse/sync";
 import {db} from "../db";
-import {assertAllowedUpload,keyBelongsToOrganization,readAttachment,storageDriver} from "../storage";
+import {assertAllowedUpload,keyBelongsToOrganization,readAttachment} from "../storage";
 import {readOfficeOptionTable} from "../unattended/sourceOptionsOfficeTable";
 import {readOptionMatrices} from "../unattended/sourceOptionsReplyRows";
 
@@ -10,7 +10,7 @@ type Line={id:string;lineNo:number;description:string;quantity:number;unit:strin
 export const isCover=(body:string)=>/^(?:(?:please|kindly)\s+)?(?:find (?:our |the )?(?:quotation|offer|quote) attached|(?:see|find) attached (?:our |the )?(?:quotation|quote|offer)|(?:our |the )?(?:quotation|quote|offer) (?:is )?attached)[.!\s]*$/i.test(body.trim());
 // Only read an original attached to the matched supplier event. The model has no path or URL tool.
 export async function verifiedOfferDocument(org:string,replyId:string,r:DocumentRef,lines:Line[]){
- if(storageDriver!=="local"||r.size<1||r.size>131072||!lines.length||lines.some(l=>!l.sourceKey))return null;
+ if(r.size<1||r.size>131072||!lines.length||lines.some(l=>!l.sourceKey))return null;
  const f=await db.attachment.findFirst({where:{id:r.id,organizationId:org,supplierReplyId:replyId,sha256:r.sha256,sizeBytes:r.size},select:{storagePath:true,filename:true}});
  if(!f||keyBelongsToOrganization(f.storagePath,org).ownership!=="owned")return null;
  try{

@@ -417,7 +417,7 @@ export async function createSupplierPurchaseOrders(input: {
     const poNumber = await nextNumber("PO");
 
     try {
-      const created = await db.$transaction(async (tx) => {
+      const created = await db.$transaction(async (tx) => (await import("../procurement/ordinaryWorkbookSource")).withOrdinaryWorkbookSnapshot(tx,async()=> {
         // Serialize against every other obligation change for this order. The
         // procurement plan was calculated before the transaction and may be
         // stale, so remaining quantities are recomputed from locked rows here.
@@ -562,7 +562,7 @@ export async function createSupplierPurchaseOrders(input: {
           meta: { salesOrderId: order.id },
         });
         return po;
-      },input.partnerPurchaseSource?{timeout:30000}:undefined);
+      }),input.partnerPurchaseSource?{timeout:30000}:undefined);
 
       await writeAudit({
         actorId: input.userId,

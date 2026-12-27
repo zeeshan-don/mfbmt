@@ -127,7 +127,7 @@ it("production-shaped absent web flag, hosted flag disabled and missing fee: nat
   const sent=await db.sourcingMessage.findFirstOrThrow({where:{organizationId:org,enquiryId:id,kind:"CLARIFICATION",status:"SENT"}});
   expect(sent).toMatchObject({recipient,threadId:null,batchId:null});expect(sent.providerMessageId).toBeTruthy();expect(sent.providerThreadId).toBeTruthy();
   expect(getRecordedTransportMessages()).toHaveLength(1);for(const r of fresh)expect(getRecordedTransportMessages()[0].text).toContain(r.description);
-  expect(getRecordedTransportMessages()[0].text).toContain("(order unit not stated)");
+  expect(getRecordedTransportMessages()[0].text).toContain("Line | Qty | Order unit | Product / Specification");expect(getRecordedTransportMessages()[0].text.split("\n").filter(x=>/^\d+ \| \d+ \| Not stated \|/.test(x))).toHaveLength(19);expect(getRecordedTransportMessages()[0].text.match(/This request is non-binding and does not constitute a purchase order\./g)).toHaveLength(1);
   await dispatchPendingForEnquiry(id,{exactPreliminaryMessageIds:[sent.id]});expect(getRecordedTransportMessages()).toHaveLength(1);
   // Seed a historical 24-call memory with matching conservative historical
   // fixture usage rows; a normal scheduler wake cannot reset the counter.

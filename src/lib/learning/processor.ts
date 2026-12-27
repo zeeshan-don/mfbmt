@@ -42,6 +42,18 @@ export interface DrainResult {
   remaining: number;
 }
 
+// Shared due predicate prevents idle scheduled jobs while retaining the
+// exact expired-lease and failure-backoff eligibility of the actual drain.
+function dueLearningWhere(organizationId:string,now:Date){
+ return {organizationId,OR:[
+  {status:"RECORDED",lockedUntil:null},
+  {status:"RECORDED",lockedUntil:{lt:now}},
+  {status:"FAILED",attempts:{lt:MAX_LEARNING_ATTEMPTS},processedAt:{lt:new Date(now.valueOf()-RETRY_BACKOFF_MS)},OR:[{lockedUntil:null},{lockedUntil:{lt:now}}]},
+ ]};
+}
+export async function hasDueLearningEvents(organizationId:string,now=new Date()){
+ return !!await db.learningEvent.findFirst({where:dueLearningWhere(organizationId,now),select:{id:true}});
+}
 export async function drainLearningEvents({
   organizationId,
   limit = LEARNING_DRAIN_BATCH,
@@ -50,26 +62,9 @@ export async function drainLearningEvents({
   limit?: number;
 }): Promise<DrainResult> {
   return runWithTenant({ organizationId, source: "internal" }, async () => {
-    const retryBefore = new Date(Date.now() - RETRY_BACKOFF_MS);
     const now = new Date();
-
-    // Candidates: never-attempted events, retryable failures past backoff, and
-    // events whose worker lease expired (crash recovery). Terminal statuses are
-    // excluded by construction.
     const candidates = await db.learningEvent.findMany({
-      where: {
-        organizationId,
-        OR: [
-          { status: "RECORDED", lockedUntil: null },
-          { status: "RECORDED", lockedUntil: { lt: now } },
-          {
-            status: "FAILED",
-            attempts: { lt: MAX_LEARNING_ATTEMPTS },
-            processedAt: { lt: retryBefore },
-            OR: [{ lockedUntil: null }, { lockedUntil: { lt: now } }],
-          },
-        ],
-      },
+      where:dueLearningWhere(organizationId,now),
       orderBy: { createdAt: "asc" },
       take: limit,
       select: { id: true },

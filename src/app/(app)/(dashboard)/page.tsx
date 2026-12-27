@@ -1,10 +1,10 @@
-import { procurementWorkListScope } from "@/lib/enquiries/procurementListScope";
+import { ownerNativeWorkStatus,ownerPendingApprovals } from "@/lib/automation/ownerWorkspaceStatus";
 import Link from "next/link";
 import { attachmentIntegrityTitle } from "@/lib/workflow/attachmentIntegrityDiagnostic";
 import { ArrowRight, ArrowUpRight, BadgeCheck, Inbox, Plus, Sparkles } from "lucide-react";
 import { Badge, Card, EmptyState } from "@/components/ui";
 import { requireUser } from "@/lib/auth";
-import { db } from "@/lib/db";
+
 import { timeAgo } from "@/lib/format";
 import {
   activeEnquiryRows,
@@ -23,57 +23,30 @@ function money(currency: string, value: number | null): string {
 export default async function OverviewPage() {
   const user = await requireUser();
   const tz = user.organizationTimezone;
-  const [overview, enquiries, activity] = await Promise.all([
+  const [overview, enquiries, activity,native,pending] = await Promise.all([
     buildBusinessOverview(),
     activeEnquiryRows(6),
     recentActivityRows(5),
+    ownerNativeWorkStatus(user.organizationId),
+    user.role==="OWNER"?ownerPendingApprovals(user.organizationId):Promise.resolve(null),
   ]);
-  const attention = await attentionRows(overview);
+  const attention = await attentionRows(overview,native.nativeIds);
   const today = new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: tz });
   const firstName = user.name?.split(" ")[0] ?? "";
-  const dayStart = new Date();
-  dayStart.setUTCHours(0, 0, 0, 0);
-  const [
-    enquiriesToday,
-    demandsToday,
-    rfqsSentToday,
-    repliesToday,
-    revisedQuotesToday,
-    pendingQuotationApprovals,
-    pendingPurchaseApprovals,
-    pendingExceptions,
-    reductionAggregate,
-  ] = await Promise.all([
-    db.enquiry.count({ where: { createdAt: { gte: dayStart }, ...procurementWorkListScope } }),
-    db.sourcingDemand.findMany({ where: { createdAt: { gte: dayStart } }, select: { canonicalKey: true } }),
-    db.sourcingBatch.count({ where: { sentAt: { gte: dayStart }, status: { in: ["SENT", "RESPONDING", "CLOSED"] } } }),
-    db.sourcingMessage.count({ where: { kind: "REPLY", receivedAt: { gte: dayStart } } }),
-    db.sourcingOfferVersion.count({ where: { version: { gt: 1 }, receivedAt: { gte: dayStart } } }),
-    db.approval.count({ where: { status: "PENDING", type: "CUSTOMER_QUOTATION" } }),
-    db.approval.count({ where: { status: "PENDING", type: "SUPPLIER_PO" } }),
-    db.approval.count({ where: { status: "PENDING", type: { notIn: ["CUSTOMER_QUOTATION", "SUPPLIER_PO", "CUSTOMER_INVOICE"] } } }),
-    db.sourcingAllocationPlan.aggregate({ _sum: { quotedReduction: true }, where: { createdAt: { gte: dayStart } } }),
-  ]);
-  const uniqueProductsToday = new Set(demandsToday.map((demand) => demand.canonicalKey)).size;
-  const quotedReductionsToday = Number(reductionAggregate._sum?.quotedReduction ?? 0);
   const dailySummary = [
-    { label: "Customer enquiries", value: String(enquiriesToday), href: "/enquiries" },
-    { label: "Unique products", value: String(uniqueProductsToday), href: "/sourcing" },
-    { label: "Supplier RFQs sent", value: String(rfqsSentToday), href: "/suppliers/outreach" },
-    { label: "Supplier replies", value: String(repliesToday), href: "/suppliers/replies" },
-    { label: "Negotiations revised", value: String(revisedQuotesToday), href: "/suppliers/negotiations" },
-    { label: "Quoted reductions", value: money(overview.currency, quotedReductionsToday), href: "/sourcing" },
-    { label: "Expected gross profit", value: overview.hasData.quoted ? money(overview.currency, overview.expectedGrossProfit) : "—", href: "/enquiries?filter=quoted" },
-    { label: "Quotations awaiting approval", value: String(pendingQuotationApprovals), href: "/approvals" },
-    { label: "Purchases awaiting approval", value: String(pendingPurchaseApprovals), href: "/approvals" },
-    { label: "Genuine exceptions", value: String(pendingExceptions), href: "/approvals" },
+    ...(pending?[{label:"Customer quotations awaiting approval",value:String(pending.quotation),href:"/approvals"},{label:"Supplier purchases awaiting approval",value:String(pending.purchase),href:"/approvals"}]:[]),
+    {label:"Active enquiries",value:String(overview.activeEnquiryCount),href:"/enquiries"},
+    {label:"Waiting for supplier replies",value:String(native.supplier),href:"/enquiries"},
+    {label:"Waiting for customer replies",value:String(native.buyer),href:"/enquiries"},
+    {label:"Scheduled stock rechecks",value:String(native.rechecking),href:"/enquiries"},
+    {label:"Other work in progress or awaiting next step",value:String(native.processing),href:"/enquiries"},
+    {label:"Cases held for attention (native)",value:String(native.holds.length),href:"#attention-heading"},
   ];
-
   const hasAny = overview.hasData.quoted || overview.hasData.confirmed || enquiries.length > 0;
 
   return (
     <div className="space-y-6">
-      <header className="flex flex-flex-wrap items-end justify-between gap-3">
+      <header className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <p className="argus-eyebrow">Business overview</p>
           <h1 className="argus-serif mt-1 text-3xl text-ink sm:text-[34px]">Good day{firstName ? `, ${firstName}` : ""}.</h1>
@@ -88,12 +61,12 @@ export default async function OverviewPage() {
       </header>
 
       {/* Daily business summary */}
-      <section aria-label="Today at a glance" className="argus-card overflow-hidden">
+      <section aria-label="Procurement status" className="argus-card overflow-hidden">
         <div className="border-b border-line px-5 py-3 sm:px-6">
-          <h2 className="text-sm font-semibold text-ink">Today at a glance</h2>
-          <p className="mt-0.5 text-xs text-muted">Daily business summary in plain terms.</p>
+          <h2 className="text-sm font-semibold text-ink">Needs your decision and current work</h2>
+          <p className="mt-0.5 text-xs text-muted">Current recorded work and ordinary waits. A waiting enquiry is not an owner problem. Automation setup and worker status are shown above.</p>
         </div>
-        <dl className="grid grid-cols-2 gap-px bg-line sm:grid-cols-3 lg:grid-cols-5">
+        <dl className="grid grid-cols-2 gap-px bg-line sm:grid-cols-3 lg:grid-cols-4">
           {dailySummary.map((entry) => (
             <Link key={entry.label} href={entry.href} className="bg-surface px-4 py-3 transition-colors hover:bg-elevated/60 sm:px-5">
               <dt className="text-[11px] text-muted">{entry.label}</dt>
@@ -215,8 +188,8 @@ export default async function OverviewPage() {
                         {enquiry.value == null ? "—" : money(enquiry.currency, enquiry.value)}
                       </td>
                       <td className="px-4 py-3">
-                        <Badge tone={enquiry.stageLabel === attachmentIntegrityTitle || enquiry.stageLabel === "Needs attention" ? "warn" : enquiry.stage === "QUOTED" ? "ok" : "neutral"} dot>
-                          {enquiry.stageLabel}
+                        <Badge tone={(native.stageById[enquiry.id]??enquiry.stageLabel) === attachmentIntegrityTitle || (native.stageById[enquiry.id]??enquiry.stageLabel) === "Needs attention" ? "warn" : enquiry.stage === "QUOTED" ? "ok" : "neutral"} dot>
+                          {native.stageById[enquiry.id]??enquiry.stageLabel}
                         </Badge>
                       </td>
                       <td className="argus-money px-4 py-3 text-right text-xs text-soft">{enquiry.dueLabel}</td>
@@ -274,15 +247,20 @@ export default async function OverviewPage() {
             <h2 id="attention-heading" className="argus-serif text-xl text-ink">Needs attention</h2>
           </div>
           <Card>
-            {attention.length === 0 ? (
+            {attention.length === 0 && native.holds.length===0 ? (
               <div className="flex items-center gap-3 px-4 py-5 text-sm text-soft">
                 <span className="grid h-8 w-8 place-items-center rounded-full border border-ok/30 bg-ok/10 text-ok">
                   <BadgeCheck size={16} aria-hidden />
                 </span>
-                Nothing needs your attention. Argus is handling routine work.
+                No unresolved holds or listed delivery risks in the current records. Check the automation status above.
               </div>
             ) : (
               <ul className="divide-y divide-line/70">
+                {native.holds.slice(0,12).map(h=><li key={h.id} className="px-4 py-3">
+                  <Link href={`/enquiries/${h.id}`} className="text-sm font-semibold text-accent hover:underline">{h.ref}</Link>
+                  <p className="mt-1 text-xs text-soft">{h.detail} Open the enquiry for the retained source and last recorded activity.</p>
+                </li>)}
+                {native.holds.length>12?<li className="px-4 py-2 text-xs text-muted"><Link href="/enquiries?status=NEEDS_REVIEW" className="underline">See remaining held work</Link></li>:null}
                 {attention.map((row) => (
                   <li key={row.label}>
                     <Link href={row.href} className="group flex items-center justify-between gap-3 px-4 py-3">

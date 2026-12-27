@@ -78,6 +78,7 @@ const contextualItems: NavEntry[] = [
 ];
 
 const items: NavEntry[] = [overview, ...primaryItems, ...secondaryItems, ...contextualItems];
+const ownerParents:Record<string,string>={"/sourcing":"/enquiries","/suppliers/outreach":"/suppliers","/suppliers/replies":"/suppliers","/suppliers/negotiations":"/suppliers","/quote-tracking":"/enquiries","/price-review":"/approvals","/anti-commission":"/reports","/learning":"/settings","/activity":"/","/account":"/settings"};
 
 export function visibleNavItems(role: string, isDemo = false, platformAdmin = false) {
   return items.filter(
@@ -86,7 +87,8 @@ export function visibleNavItems(role: string, isDemo = false, platformAdmin = fa
 }
 
 function visibleEntries(role: string, isDemo = false, platformAdmin = false) {
-  return visibleNavItems(role, isDemo, platformAdmin) as NavEntry[];
+  const entries=visibleNavItems(role,isDemo,platformAdmin) as NavEntry[];
+  return role==="OWNER"?entries.filter(item=>!!item.group||item.platformOnly||item.demoOnly):entries;
 }
 
 function activeItem(pathname: string) {
@@ -172,7 +174,8 @@ export function AppSidebar({
 }) {
   const pathname = usePathname();
   const navItems = visibleEntries(role, isDemo, platformAdmin);
-  const current = activeItem(pathname)?.href;
+  const matched=activeItem(pathname)?.href;
+  const current = role==="OWNER"&&matched?ownerParents[matched]??matched:matched;
   const primary = navItems.filter((item) => item.group === "primary" || item.group === "secondary");
   const contextual = navItems.filter((item) => !item.group);
   const currentLabel = navItems.find((item) => item.href === current)?.label ?? "Menu";
@@ -256,14 +259,14 @@ export function AppSidebar({
       ) : (
         <div className="flex flex-1 flex-col gap-5 overflow-y-auto">
           <NavLinks navItems={primary} current={current} pendingApprovals={pendingApprovals} />
-          <details className="group">
+          {contextual.length>0?<details className="group">
             <summary className="cursor-pointer list-none px-1.5 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-muted hover:text-soft">
               {currentLabel === "Menu" ? "More" : "More · " + currentLabel}
             </summary>
             <div className="mt-1">
               <NavLinks navItems={contextual} current={current} />
             </div>
-          </details>
+          </details>:null}
           {isDemo ? <Badge tone="warn">Demo mode — sample data</Badge> : null}
         </div>
       )}
@@ -275,7 +278,8 @@ export function AppSidebar({
 export function MobileNav({ role, isDemo = false, platformAdmin = false, pendingApprovals = 0 }: { role: string; isDemo?: boolean; platformAdmin?: boolean; pendingApprovals?: number }) {
   const pathname = usePathname();
   const navItems = visibleEntries(role, isDemo, platformAdmin);
-  const current = activeItem(pathname)?.href;
+  const matched=activeItem(pathname)?.href;
+  const current = role==="OWNER"&&matched?ownerParents[matched]??matched:matched;
   const currentLabel = navItems.find((item) => item.href === current)?.label ?? "Menu";
   const [open, setOpen] = useState(false);
 
@@ -352,13 +356,12 @@ export function MobileNav({ role, isDemo = false, platformAdmin = false, pending
 }
 
 /** Compact bottom navigation for phones. */
-export function MobileTabBar({ role: _role }: { role: string }) {
+export function MobileTabBar({ role,pendingApprovals=0 }: { role: string;pendingApprovals?:number }) {
   const pathname = usePathname();
   const tabs: Array<{ href: string; label: string; icon: LucideIcon }> = [
     { href: "/", label: "Home", icon: LayoutDashboard },
     { href: "/enquiries", label: "Enquiries", icon: Inbox },
-    { href: "/orders", label: "Orders", icon: PackageCheck },
-    { href: "/activity", label: "Activity", icon: Activity },
+    ...(role==="OWNER"?[{href:"/approvals",label:"Approvals",icon:BadgeCheck},{href:"/orders",label:"Orders",icon:PackageCheck}]:[{href:"/orders",label:"Orders",icon:PackageCheck},{href:"/activity",label:"Activity",icon:Activity}]),
   ];
   const isActive = (href: string) =>
     href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(`${href}/`);
@@ -379,7 +382,7 @@ export function MobileTabBar({ role: _role }: { role: string }) {
               active ? "text-accent" : "text-muted hover:text-ink",
             )}
           >
-            <tab.icon size={18} aria-hidden />
+            <span className="relative"><tab.icon size={18} aria-hidden />{tab.href==="/approvals"&&pendingApprovals>0?<span aria-label={`${pendingApprovals} pending approvals`} className="absolute -right-3 -top-1 min-w-4 rounded-full bg-accent px-1 text-[9px] font-semibold text-[color:rgb(var(--gold-ink))]">{pendingApprovals}</span>:null}</span>
             {tab.label}
           </Link>
         );
@@ -392,6 +395,7 @@ export function MobileTabBar({ role: _role }: { role: string }) {
 export function SideNav(props: { role: string; isDemo?: boolean; platformAdmin?: boolean }) {
   const pathname = usePathname();
   const navItems = visibleEntries(props.role, props.isDemo, props.platformAdmin);
-  const current = activeItem(pathname)?.href;
+  const matched=activeItem(pathname)?.href;
+  const current = props.role==="OWNER"&&matched?ownerParents[matched]??matched:matched;
   return <NavLinks navItems={navItems} current={current} />;
 }

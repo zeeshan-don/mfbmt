@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { db } from "@/lib/db";
 import { getCurrentOrganization } from "@/lib/organization";
-import { requireOwner } from "@/lib/auth";
+import { canViewPlatformCosts,requireOwner } from "@/lib/auth";
 import { env, integrationEnv, whatsAppSignupConfig, MAX_UPLOAD_MB } from "@/lib/env";
 import { getWhatsAppConnection } from "@/lib/integrations/whatsapp";
 import { emailSyncState } from "@/lib/email/sync";
@@ -63,6 +63,7 @@ export default async function SettingsPage({
   }>;
 }) {
   const user = await requireOwner();
+  const platformAdmin=canViewPlatformCosts(user);
   const tz = user.organizationTimezone;
   const flags = await searchParams;
   await ensureIntegrations();
@@ -99,7 +100,7 @@ export default async function SettingsPage({
       db.integration.findFirst({ where: { key: "WEB_SEARCH" } }),
       getOrgLimits(),
       db.researchBudgetPolicy.findFirst(),
-      db.providerRateCard.findMany({ orderBy: [{ active: "desc" }, { effectiveAt: "desc" }] }),
+      platformAdmin?db.providerRateCard.findMany({ orderBy: [{ active: "desc" }, { effectiveAt: "desc" }] }):Promise.resolve([]),
       db.savedProfile.findMany({ where: { organizationId: orgId }, orderBy: { createdAt: "desc" } }),
       db.customer.findMany({ where: { organizationId: orgId }, orderBy: { name: "asc" } }),
         ]);
@@ -271,7 +272,7 @@ export default async function SettingsPage({
     <div className="space-y-6">
       <PageHeader
         title="Settings"
-        description="Connections, company details, inventory policy, pricing rules, excluded contacts and staff access."
+        description="Set up your company once, then review automation permissions and business rules here."
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <Link href="/settings/automation" className="inline-flex h-8 items-center rounded-control border border-accent/40 bg-accent/10 px-2.5 text-xs font-medium text-accent hover:bg-accent/15">
@@ -285,7 +286,24 @@ export default async function SettingsPage({
         }
       />
 
-      {env.VERCEL_ENV === "preview" ? (
+      <nav aria-label="Business settings" className="grid gap-2 rounded-card border border-line bg-surface p-4 sm:grid-cols-2 lg:grid-cols-4">
+        {[
+          {href:"#company",label:"Company profile and inventory"},
+          {href:"#email",label:"Email connections"},{href:"#whatsapp",label:"WhatsApp connection"},
+          {href:"/settings/automation",label:"Procurement automation and pause"},
+          {href:"#verified-outreach",label:"Supplier communication permissions"},
+          {href:"#pricing",label:"Pricing and profit rules"},{href:"#limits",label:"Spending limits"},
+          {href:"#research-billing",label:"Research spending limits"},{href:"#team",label:"People and permissions"},
+          {href:"#contacts",label:"Privacy exclusions"},{href:"#advanced-settings",label:"Advanced settings"}
+        ].map(item=><Link key={item.href} href={item.href} className="rounded-control border border-line p-2 text-xs font-medium text-ink hover:border-accent hover:text-accent">{item.label}</Link>)}
+      </nav>
+      <details id="advanced-settings" className="rounded-card border border-line bg-surface p-4">
+        <summary className="cursor-pointer text-sm font-medium">Advanced settings and audit</summary>
+        <div className="mt-3 flex flex-wrap gap-4 text-xs text-accent">
+          <Link href="#profiles" className="underline">Saved product profiles</Link><Link href="/learning" className="underline">Learning administration</Link><Link href="/activity" className="underline">Audit history</Link><Link href="/account" className="underline">My profile</Link>{platformAdmin?<><Link href="/integrations" className="underline">Platform diagnostics</Link><Link href="/usage" className="underline">Platform usage</Link><Link href="#integrations" className="underline">Technical connections</Link></>:null}
+        </div>
+      </details>
+      {platformAdmin&&env.VERCEL_ENV === "preview" ? (
         <Card>
           <CardHeader title="Preview worker" description="Process queued intake, inventory and sourcing jobs for this workspace." />
           {flags.previewDrain ? <Notice tone="info">Worker run accepted. Check the job status for results.</Notice> : null}
@@ -547,7 +565,7 @@ export default async function SettingsPage({
             <span>Single-mailbox Outlook, Gmail, and Zoho settings are inactive in split mode.</span>
             {Array.from(mailboxByRole.values()).some((state) => state.connected) ? (
               <form action={syncEmailNowAction}>
-                <Button size="sm">Check split mailboxes now</Button>
+                <Button size="sm" variant="secondary">Advanced: check mailboxes now</Button>
               </form>
             ) : null}
           </div>
@@ -612,7 +630,7 @@ export default async function SettingsPage({
                 {row.status === "CONNECTED" ? (
                   <>
                     <form action={syncEmailNowAction}>
-                      <Button size="sm">Check now</Button>
+                      <Button size="sm" variant="secondary">Advanced: check now</Button>
                     </form>
                     <form action={disconnectEmailAction}>
                       <input type="hidden" name="provider" value={row.provider} />
@@ -901,7 +919,7 @@ export default async function SettingsPage({
         </Card>
       </section>
 
-      <section id="integrations" className="space-y-3">
+      {platformAdmin?<section id="integrations" className="space-y-3">
         <h2 className="text-sm font-semibold text-ink">Other connections</h2>
         <p className="text-xs text-muted">
           A connection is only shown as connected after a real provider request succeeds. Saving a key alone never marks it active.
@@ -933,7 +951,7 @@ export default async function SettingsPage({
             </Card>
           ))}
         </div>
-      </section>
+      </section>:null}
 
       <section id="company" className="space-y-3">
         <h2 className="text-sm font-semibold text-ink">Company, inventory policy and quotation defaults</h2>
@@ -1280,7 +1298,7 @@ Off by default. When enabled, the best supplier option is approved automatically
             <div className="sm:col-span-4"><Button size="sm" variant="primary">Save research limits</Button></div>
           </form>
         </Card>
-        <Card>
+        {platformAdmin?<Card>
           <CardHeader title="Provider rate cards" description="Enter only contracted/current provider rates and a source or verification note. A missing card or FX record deliberately falls back to the request ceiling." />
           {rateCards.length ? (
             <ul className="divide-y divide-line">
@@ -1312,7 +1330,7 @@ Off by default. When enabled, the best supplier option is approved automatically
               <div className="sm:col-span-4"><Button size="sm">Save rate card</Button></div>
             </form>
           </details>
-        </Card>
+        </Card>:null}
       </section>
 
       <section id="profiles" className="space-y-3">

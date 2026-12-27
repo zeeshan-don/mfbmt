@@ -4,6 +4,7 @@ import type {CaseFrame,Scope} from "./casePlanner";
 import type {GovernorObservation,GovernorCandidate,GovernorTrigger} from "./caseGovernor";
 import {caseRequestSource} from "./responsesAgent";
 import {exactPriorAttachmentNeutralHistory} from "./attachmentNeutralRecovery";
+import {attachmentRequestSubject} from "./defaultIntakePolicy";
 import {authorizeCaseOriginalSelection} from "./caseOriginalEvidence";
 import {parseJson} from "../json";
 import {sourceWorklist} from "./responsesDemand";
@@ -38,9 +39,9 @@ async function verifiedDemandBatchProgress(tx:Tx,sc:Scope,m:Memory,f:CaseFrame,p
  * disjoint persisted rows of the same immutable authenticated reply prove it. */
 async function verifiedSupplierBatchProgress(tx:Tx,sc:Scope,m:Memory,f:CaseFrame,prior:Memory["history"]){
  const last=prior.at(-1),active=last&&f.events.find(e=>e.lane==="supplier"&&e.id===last.event&&e.version===last.version);
- if(!last||!active||prior.length!==3||!prior.every(r=>r.ok&&r.action==="record_supplier_offers"&&r.code==="SOURCE_ROWS_PARTIALLY_RECORDED"&&r.event===active.id&&r.version===active.version&&r.refs.length>0&&r.refs.length<=20))return false;
+ if(!last||!active||prior.length!==3||!prior.every(r=>r.ok&&["record_supplier_offers","record_verified_supplier_offers"].includes(r.action)&&r.code==="SOURCE_ROWS_PARTIALLY_RECORDED"&&r.event===active.id&&r.version===active.version&&r.refs.length>0&&r.refs.length<=20))return false;
  const refs=prior.flatMap(r=>r.refs),unique=new Set(refs);
- if(unique.size!==refs.length||m.history.slice(0,-3).some(r=>r.event===active.id&&r.version===active.version&&r.action==="record_supplier_offers"&&r.refs.some(id=>unique.has(id))))return false;
+ if(unique.size!==refs.length||m.history.slice(0,-3).some(r=>r.event===active.id&&r.version===active.version&&["record_supplier_offers","record_verified_supplier_offers"].includes(r.action)&&r.refs.some(id=>unique.has(id))))return false;
  // Frame's progress was independently rebuilt under this case lease from the
  // current reply proof and actual persisted rows, rather than a model claim.
  const event=await tx.sourcingMessage.findFirst({where:{organizationId:sc.tenant,enquiryId:sc.enquiry,id:active.id,kind:"PROCUREMENT_AGENT_REPLY",status:"RECEIVED"},select:{threadId:true,decisionJson:true}});
@@ -62,14 +63,31 @@ async function verifiedResearchBatchProgress(tx:Tx,sc:Scope,m:Memory,f:CaseFrame
  if(distinct.size!==ids.length||new Set(refs).size!==refs.length||m.history.slice(0,-3).some(r=>r.event===active.id&&r.version===active.version&&r.action==="research_supplier_candidates"&&r.targetLines?.some(id=>distinct.has(id))))return false;
  const original=await caseRequestSource(tx,sc.tenant,{enquiryId:sc.enquiry,jobId:"",workerId:"",attempt:0}),src=original.data;
  if(!src||src.sourceId!==active.id||original.version!==active.version||src.triage!=="DEMAND"||!src.sourcingResearchEnabled||!src.allowNonbindingRfq)return false;
- const rows=await tx.enquiryItem.findMany({where:{organizationId:sc.tenant,enquiryId:sc.enquiry,id:{in:ids},retiredAt:null,sourceKey:{startsWith:"responses:"+src.sourceId+":"}},select:{id:true,extractedJson:true,matchedStockJson:true}});
+ const rows=await tx.enquiryItem.findMany({where:{organizationId:sc.tenant,enquiryId:sc.enquiry,id:{in:ids},retiredAt:null,sourceKey:{startsWith:"responses:"+src.sourceId+":"}},select:{id:true,sourceKey:true,sourceRef:true,description:true,quantity:true,unit:true,extractedJson:true,matchedStockJson:true}});
  const now=Date.now();if(rows.length!==ids.length||rows.some(r=>{const e=parseJson<{engine?:string;sourceId?:string;sourceVersion?:string}>(r.extractedJson,{}),s=parseJson<{sourceVersion?:string;coverage?:{checkedAt?:string;status?:string;basis?:string}}>(r.matchedStockJson,{}),at=Date.parse(s.coverage?.checkedAt??"");return e.engine!=="RESPONSES"||e.sourceId!==active.id||e.sourceVersion!==active.version||s.sourceVersion!==active.version||!Number.isFinite(at)||at>now||now-at>=900000||!["CONFIRMED_SHORT","CONFIRMED_PARTIAL"].includes(s.coverage?.status??"")&&s.coverage?.basis!=="SOURCING_FIRST_POLICY";}))return false;
+ // New native discovery receipts prove disjoint, current-row completed
+ // investigations even if no verified contact was found. This is only progress
+ // accounting, never positive supplier or offer eligibility. Do not treat a
+ // provider-outage or uncertain/changed stock receipt as completed evidence.
+ const receipts=await tx.sourcingDiscoveryLine.findMany({where:{organizationId:sc.tenant,enquiryId:sc.enquiry,id:{in:refs},status:"DONE"},select:{id:true,enquiryItemId:true,resultJson:true}});
+ if(receipts.length){
+  const {nativeDiscoveryScopeDigest}=await import("../unattended/discovery"),rowMap=new Map(rows.map(x=>[x.id,x]));
+  return receipts.length===ids.length&&prior.every(h=>h.targetLines!.every(line=>{
+   const r=rowMap.get(line),receipt=receipts.find(q=>q.enquiryItemId===line&&h.refs.includes(q.id)),x=parseJson<{action?:string;nativeReceipt?:{sourceId?:string;sourceVersion?:string;complete?:boolean;scopeDigest?:string;checkedAt?:string}}>(receipt?.resultJson??null,{});
+   const n=x.nativeReceipt,age=now-Date.parse(n?.checkedAt??"");
+   return !!r&&x.action==="DISCOVER"&&n?.complete===true&&n.sourceId===src.sourceId&&n.sourceVersion===src.sourceVersion&&n.scopeDigest===nativeDiscoveryScopeDigest(r,src.sourceId,src.sourceVersion)&&Number.isFinite(age)&&age>=0&&age<900000;
+  }));
+ }
  const evidence=await tx.sourcingCandidateEvidence.findMany({where:{organizationId:sc.tenant,enquiryId:sc.enquiry,id:{in:refs},qualified:true,supplierId:{not:null}},select:{id:true,enquiryItemId:true}});
  if(evidence.length!==refs.length)return false;const map=new Map(evidence.map(x=>[x.id,x.enquiryItemId]));
  return prior.every(r=>{const covered=new Set(r.refs.map(id=>map.get(id))),targets=new Set(r.targetLines);return covered.size===targets.size&&[...covered].every(id=>!!id&&targets.has(id));});
 }
 export async function investigateCase(tx:Tx,sc:Scope,m:Memory,f:CaseFrame){
  const last=m.history.at(-1);if(!last)return null;
+ // The scoped frame is independently revalidated from the exact marker and
+ // current original. This is a fresh read-only software-contract reevaluation,
+ // not a reversal of any substantive Governor decision.
+ if(m.last==="ATTACHMENT_CONTRACT_REEVALUATION_READY"&&f.facts.contractReevaluationReadOnly===true)return null;
  // A previously inspected positive attachment-only schedule was held because
  // the prior disposition contract required authored email text. A single
  // durable no-effect recovery permits Astra to investigate a current,
@@ -84,9 +102,18 @@ export async function investigateCase(tx:Tx,sc:Scope,m:Memory,f:CaseFrame){
   const valid=!!r&&!!active&&r.recoveryJobId===m.pending.job&&r.sourceVersion===m.version&&source.data?.sourceId===r.sourceId&&source.version===m.version&&proof?.kind==="ATTACHMENT_ONLY_WORKBOOK_REQUEST"&&proof.proofDigest===r.proofDigest&&proof.attachmentId===r.attachmentId&&proof.sha256===r.sha256&&Number.isSafeInteger(proof.rowCount)&&proof.rowCount!>0&&Number.isSafeInteger(r.priorCalls)&&m.calls>=r.priorCalls!&&m.calls-r.priorCalls!<=5&&exactPriorAttachmentNeutralHistory(m.history,active.id,active.version,source.data?.subject)&&f.operations.some(o=>o.eventId===active.id&&o.spec.name==="read_request"&&o.effect==="read");
   if(valid){
    const trigger="SOURCE_VALIDATION_FAILED" as const,entity="l"+hash(JSON.stringify([sc.tenant,sc.enquiry,active.id,active.version,"attachment-neutral-source"])).slice(0,16);
-   const observations:GovernorObservation[]=[
-    {id:"o"+hash(entity+"status").slice(0,16),entity,kind:"REQUEST",field:"STATUS",value:"COMPLETE",revision:m.revision,sourceVersion:active.version}
+   // Project the actual independently verified original schedule facts. The proof
+   // contract guarantees every counted physical row has a literal positive quantity
+   // and explicit unit, all price/total/reply columns are blank, and contradictory
+   // document/subject context was rejected. Do not give Astra buyer text or identities.
+   const count=proof.rowCount!;
+   const sourceFacts:ReadonlyArray<readonly [GovernorObservation["kind"],GovernorObservation["field"],string|number]>=[
+    ["REQUEST","SOURCE_DOC_INTENT",attachmentRequestSubject(source.data?.subject)?"DIRECT_QUOTE_REQUEST_AND_UNPRICED_SCHEDULE":"UNPRICED_REQUEST_SCHEDULE_ONLY"],
+    ["REQUEST","SOURCE_ROW_COUNT",count],["REQUEST","EXPLICIT_QUANTITY_COUNT",count],["REQUEST","EXPLICIT_UNIT_COUNT",count],
+    ["REQUEST","PRICED_ROW_COUNT",0],["REQUEST","CONTRADICTORY_SIGNAL_COUNT",0],["REQUEST","SOURCE_PROOF_DIGEST",r.proofDigest!],
+    ["TOOL_HISTORY","INPUT_FAILURE",m.history.some(h=>!h.ok&&h.code==="TRIAGE_EVIDENCE_NOT_CURRENT")?"PRIOR_SUBJECT_CITATION_CONTRACT_FAILED":"PRIOR_BODY_CITATION_REQUIRED"]
    ];
+   const observations:GovernorObservation[]=sourceFacts.map(([kind,field,value])=>({id:"o"+hash(JSON.stringify([entity,kind,field,value])).slice(0,16),entity,kind,field,value,revision:m.revision,sourceVersion:active.version}));
    const snapshotVersion=hash(JSON.stringify([sc.tenant,sc.enquiry,m.revision,active,r.proofDigest,observations])),id="a"+hash(snapshotVersion+"read_request").slice(0,16);
    const candidates:GovernorCandidate[]=[{id,code:"RECHECK_SOURCE",snapshotVersion,observationIds:observations.map(o=>o.id)}];
    return {snapshotVersion,trigger,observations,candidates,options:[{id,event:active.id,version:active.version,tool:"request_read_request",code:"RECHECK_SOURCE",line:null,observationIds:observations.map(o=>o.id)}]};
@@ -157,13 +184,21 @@ export async function investigateCase(tx:Tx,sc:Scope,m:Memory,f:CaseFrame){
  // as a safe corrective action. The service verifies the exact latest native
  // event and prior sent recipient, never replaying an uncertain model call or
  // deriving a price from the earlier failed extraction.
- if(!last.ok&&["read_supplier_reply","record_supplier_offers","calculate_commercial_plan"].includes(last.action)&&/INCOMPLETE|MISSING|INVALID|NO_ELIGIBLE|NO_VERIFIED|CORRECTION|UNRESOLVED/.test(last.code)){
+ if(!last.ok&&["read_supplier_reply","record_supplier_offers","record_verified_supplier_offers","calculate_commercial_plan"].includes(last.action)&&/INCOMPLETE|MISSING|INVALID|NO_ELIGIBLE|NO_VERIFIED|CORRECTION|UNRESOLVED/.test(last.code)){
   const active=f.events.find(e=>e.id===last.event&&e.version===last.version&&e.lane==="supplier");
   if(active&&f.operations.some(o=>o.eventId===active.id&&o.spec.name==="ask_supplier_clarification"&&o.effect==="outbound"&&!Object.keys(o.spec.parameters.properties??{}).length)){
-   const verified=await(await import("./nativeSupplierClarification")).nativeSupplierClarificationCandidate(tx,sc.tenant,sc.enquiry,active.id);
+   const verified=await(await import("./nativeSupplierClarification")).nativeSupplierClarificationCandidate(tx,sc.tenant,sc.enquiry,active.id,true);
    if(verified?.sourceVersion===active.version){
     const entity="l"+hash(JSON.stringify([sc.tenant,sc.enquiry,active.id,active.version,"supplier-source-clarification"])).slice(0,16),attempts=m.history.filter(r=>r.event===active.id&&r.version===active.version&&r.action===last.action&&!r.ok).length;
     const observations:GovernorObservation[]=([["STATUS","INCOMPLETE"],["ATTEMPT_COUNT",attempts]] as const).map(([field,value])=>({id:"o"+hash(JSON.stringify([entity,field,value,m.revision,verified.digest])).slice(0,16),entity,kind:"TOOL_HISTORY",field,value,revision:m.revision,sourceVersion:active.version}));
+    const evidence=verified.sourceInterpretation;
+    const extra:Array<[GovernorObservation["field"],string|number]>=[
+     ["OFFER_REQUIRED_LINE_COUNT",verified.supplierLineNos.length],
+     ["OFFER_SOURCE_STATUS",evidence?.warnings.some(w=>/different|conflict/i.test(w))?"CONFLICT":evidence?.complete?"OBSERVATIONS_ONLY":evidence?"INCOMPLETE":"UNVERIFIED"],
+     ["OFFER_SOURCE_DIGEST",verified.digest],
+     ...(evidence?([["OFFER_OBSERVED_RATE_COUNT",evidence.observations.filter(o=>!!o.amount).length],["OFFER_DOCUMENT_COUNT",new Set(evidence.fragments.filter(x=>x.source==="DOCUMENT").map(x=>x.locator.replace(/ line \d+$/,""))).size]] as Array<[GovernorObservation["field"],number]>):[]),
+    ];
+    for(const [field,value] of extra)observations.push({id:"o"+hash(JSON.stringify([entity,field,value,m.revision,verified.digest])).slice(0,16),entity,kind:"OFFER",field,value,revision:m.revision,sourceVersion:active.version});
     const observationIds=observations.map(o=>o.id),id="a"+hash(JSON.stringify([entity,m.revision,verified.digest,"supplier_ask_supplier_clarification"])).slice(0,16);
     const options=[{id,event:active.id,version:active.version,tool:"supplier_ask_supplier_clarification",code:"RECHECK_OFFER_TERMS",line:null,observationIds}];
     const snapshotVersion=hash(JSON.stringify([sc.tenant,sc.enquiry,m.revision,active,verified.digest,observations,options]));
@@ -178,7 +213,7 @@ export async function investigateCase(tx:Tx,sc:Scope,m:Memory,f:CaseFrame){
  else if(!last.ok&&/INCOMPLETE|MISSING|INVALID|NO_ELIGIBLE|NO_VERIFIED|CORRECTION/.test(last.code))trigger="SOURCE_VALIDATION_FAILED";
  else if(prior.length===3&&prior.every(a=>a.event===last.event&&a.action===last.action&&a.code===last.code)&&!/^get_inventory|^read_/.test(last.action)){
   if(last.action==="save_extracted_demand"&&await verifiedDemandBatchProgress(tx,sc,m,f,prior))return null;
-  if(last.action==="record_supplier_offers"&&await verifiedSupplierBatchProgress(tx,sc,m,f,prior))return null;
+  if(["record_supplier_offers","record_verified_supplier_offers"].includes(last.action)&&await verifiedSupplierBatchProgress(tx,sc,m,f,prior))return null;
   if(last.action==="research_supplier_candidates"&&await verifiedResearchBatchProgress(tx,sc,m,f,prior))return null;
   trigger="REPEATED_NO_PROGRESS";
  }

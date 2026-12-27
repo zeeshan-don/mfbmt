@@ -184,7 +184,12 @@ export async function runResponsesExtraction(j:Job,step?:CaseStep):Promise<{ok:t
    if(!s||src.version!==s.sourceVersion||!src.data)return {code:"SOURCE_NO_LONGER_AUTHORIZED",n:0};
    if(office&&!src.data.allowDocumentProcessing)return {code:"DOCUMENT_PROCESSOR_PERMISSION_REVOKED",n:0};
    if(raster&&!src.data.allowImageProcessing)return {code:"IMAGE_PROCESSOR_PERMISSION_REVOKED",n:0};
-   if(s.calls>=maxCalls)return {code:"WORKFLOW_CALL_LIMIT",n:0};
+   if(s.calls>=maxCalls){
+    const feature=parseJson<{agentFirst?:{maxCalls?:number}}>((await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"},select:{value:true}}))?.value??null,{});
+    const m=parseJson<import("./caseActions").Memory|null>((await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.case.v2:"+j.enquiryId},select:{value:true}}))?.value??null,null);
+    const hosted=await (await import("./hostedSearchCaseSpend")).hostedSearchCaseSpend(tx,org,j.enquiryId);
+    if(!step||step.pausedReading||!m||!hosted||maxCalls!==24||feature.agentFirst?.maxCalls!==24||!(nativeSpendTrackOnly(org)||await mfbmtTrackOnly(tx,org))||!await (await import("./caseWorkloadContinuation")).canUseWorkloadNativeStep(tx,{tenant:org,enquiry:j.enquiryId},j,m,maxCalls,m.calls+hosted.calls,step.tool,step.args??{}))return {code:"WORKFLOW_CALL_LIMIT",n:0};
+   }
    s.calls++;s.model=cfg.model;if(!step||!["WAITING_SUPPLIER","AWAITING_QUOTATION_APPROVAL"].includes(s.phase))s.phase="READING";delete s.nextAt;await put(tx,org,j,s);
    await append(tx,org,j,s,"model-intent:"+s.calls,"MODEL_INTENT",{ordinal:s.calls,model:cfg.model,effort:cfg.effort});return {code:"OK",n:s.calls,read:s.read,demand:s.demand,stock:s.stock,publicLeads:src.data.allowPublicResearch,researchEnabled:src.data.sourcingResearchEnabled,localRepairResearch:!!src.data.repairResearchOnly,commercial:src.data.allowCommercialData&&!s.sourceAccountingUnverified&&!s.remainingInputs&&!s.uncheckedRows,pricedStock:src.data.stockDraftEnabled&&!s.sourceAccountingUnverified&&!s.remainingInputs&&!s.uncheckedRows?s.pricedStock:undefined,researched:s.researched,ranked:s.ranked,rfq:src.data.allowNonbindingRfq};
   });

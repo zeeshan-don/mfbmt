@@ -70,14 +70,20 @@ export async function ordinaryCaseSupplierContact(tx:FirmClient,x:{org:string;en
 }
 type OfferRow={id:string;organizationId:string;enquiryId:string;enquiryItemId:string;threadId:string;supplierId:string;sourceReplyId:string|null;status:string;evidenceJson:string;eligible:boolean;matchStatus:string;unitPrice:unknown;currency:string|null;priceBasis:string;quantityAvailable:number|null;moq:number|null;packSize:number|null;leadTimeDays:number|null;freightPerShipment:unknown;validityDate:Date|null;paymentTerms:string|null};
 export async function partnerAuthorityState(tx:FirmClient & Pick<Prisma.TransactionClient,"sourcingOfferVersion">,v:OfferRow,quoteId?:string):Promise<"OTHER"|"VERIFIED"|"BLOCKED">{
+ if(!parseJson<{partner?:unknown}>(v.evidenceJson,{}).partner)return "OTHER";
+ return await verifiedPartnerOfferVersion(tx,v,quoteId)?"VERIFIED":"BLOCKED";
+}
+/** Reuse the exact verified offer snapshot for native purchase facts instead
+ * of re-running the entire physical/recipient/fee verification twice. */
+export async function verifiedPartnerOfferVersion(tx:FirmClient,v:OfferRow,quoteId?:string){
  const a=parseJson<{partner?:{eventId?:string;digest?:string;catalogueDigest?:string;sourceId?:string;quoteNumber?:string;revision?:number}}>(v.evidenceJson,{}).partner;
- if(!a)return "OTHER";
- if(!a.eventId||v.status!=="VALID"||!v.eligible||v.matchStatus!=="EXACT"||!v.sourceReplyId||v.unitPrice==null||!v.currency)return "BLOCKED";
+ if(!a)return null;
+ if(!a.eventId||v.status!=="VALID"||!v.eligible||v.matchStatus!=="EXACT"||!v.sourceReplyId||v.unitPrice==null||!v.currency)return null;
  const latest=await tx.sourcingOfferVersion.findFirst({where:{organizationId:v.organizationId,threadId:v.threadId,enquiryItemId:v.enquiryItemId},orderBy:{version:"desc"},select:{id:true}});
- if(latest?.id!==v.id)return "BLOCKED";
+ if(latest?.id!==v.id)return null;
  const snap=await verifiedPartnerOffer(tx,{org:v.organizationId,enquiryId:v.enquiryId,threadId:v.threadId,itemId:v.enquiryItemId,replyId:v.sourceReplyId,eventId:a.eventId,price:String(v.unitPrice),currency:v.currency,offerVersionId:v.id},quoteId);
- if(!snap||snap.supplierId!==v.supplierId||snap.sourceId!==a.sourceId||snap.proofDigest!==a.digest||snap.catalogueDigest!==a.catalogueDigest||snap.quoteNumber!==a.quoteNumber||snap.revision!==a.revision||!v.validityDate||snap.validUntil.valueOf()!==v.validityDate.valueOf()||v.paymentTerms!==snap.paymentTerms||v.priceBasis!==(snap.shipmentCharge?"EX_WORKS":"DELIVERED")||String(v.freightPerShipment)!==String(snap.shipmentCharge?new Prisma.Decimal(snap.shipmentCharge.amount):0)||!freightEvidenceMatches(v.evidenceJson,snap.freightEvidence)||snap.shipmentCharge&&(snap.shipmentCharge.supplierId!==v.supplierId||JSON.stringify(parseJson<{shipmentCharge?:unknown}>(v.evidenceJson,{}).shipmentCharge)!==JSON.stringify(snap.shipmentCharge))||v.quantityAvailable!==snap.offer.available||v.moq!==snap.offer.moq||v.packSize!==snap.offer.pack||v.leadTimeDays!==snap.offer.leadDays)return "BLOCKED";
- return "VERIFIED";
+ if(!snap||snap.supplierId!==v.supplierId||snap.sourceId!==a.sourceId||snap.proofDigest!==a.digest||snap.catalogueDigest!==a.catalogueDigest||snap.quoteNumber!==a.quoteNumber||snap.revision!==a.revision||!v.validityDate||snap.validUntil.valueOf()!==v.validityDate.valueOf()||v.paymentTerms!==snap.paymentTerms||v.priceBasis!==(snap.shipmentCharge?"EX_WORKS":"DELIVERED")||String(v.freightPerShipment)!==String(snap.shipmentCharge?new Prisma.Decimal(snap.shipmentCharge.amount):0)||!freightEvidenceMatches(v.evidenceJson,snap.freightEvidence)||snap.shipmentCharge&&(snap.shipmentCharge.supplierId!==v.supplierId||JSON.stringify(parseJson<{shipmentCharge?:unknown}>(v.evidenceJson,{}).shipmentCharge)!==JSON.stringify(snap.shipmentCharge))||v.quantityAvailable!==snap.offer.available||v.moq!==snap.offer.moq||v.packSize!==snap.offer.pack||v.leadTimeDays!==snap.offer.leadDays)return null;
+ return snap;
 }
 type FreightEvidence=NonNullable<ReturnType<typeof import("./ordinaryMail").ordinaryExwFreightEvidence>>;
 function freightEvidenceMatches(json:string,expected:FreightEvidence|null){

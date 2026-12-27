@@ -12,9 +12,11 @@ import {setVerifiedOutreachPolicy} from "../src/lib/procurement/durableOutreachO
 import {STANDING_OUTREACH_POLICY_KEY} from "../src/lib/procurement/durableOutreachGrant";
 import {ingestInboundMessage,processInboundMessage} from "../src/lib/workflow/enquiry";
 import {runNextJob} from "../src/lib/workflow/process";
+import {preliminaryRfqBody,preliminaryRfqRow,preliminaryRfqSubject,validatePreliminaryDispatch,inspectPreliminaryOptions} from "../src/lib/procurement/nativePreliminaryOptions";
+import {outboundGovernorDigest} from "../src/lib/unattended/outboundGovernor";
 import {configureRecordingTransport,getRecordedTransportMessages,resetRecordedTransportMessages} from "../src/lib/unattended/transport";
 const form=(v:Record<string,string>)=>{const f=new FormData();for(const [k,x] of Object.entries(v))f.set(k,x);return f;};
-it("resumes one exact expired zero-attempt preliminary pair through native Astra without a Sol wake",async()=>{
+it.each([false,true])("resumes one exact expired zero-attempt preliminary pair through native Astra without a Sol wake (legacy format=%s)",async legacy=>{
  const mode:string="resume";
  expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
  const org=(await rawDb.organization.create({data:{name:"Native preliminary fixture",slug:"native-preliminary-public-"+randomUUID()}})).id;
@@ -48,7 +50,7 @@ it("resumes one exact expired zero-attempt preliminary pair through native Astra
   vi.stubGlobal("fetch",async(input:RequestInfo|URL,init?:RequestInit)=>{
    const url=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);
    if(url.href==="https://api.tavily.com/search"){paidSearches++;const query=JSON.parse(String(init?.body)).query;expect(query).not.toMatch(/DN25|SS316|API 600|private-fixture|@/i);const hits=mode==="adverse"?listings.slice(1):listings;return Response.json({results:hits.map(url=>({url,title:"Supplier industrial valve catalogue",content:"Industrial gate, check, ball valves"}))});}
-   expect(url.href).toBe("https://api.openai.com/v1/responses");expect(init?.method).toBe("POST");const q=JSON.parse(String(init?.body));if(q.model==="gpt-6.3-astra") { nativeReviews++;expect(q.tools.map((x:{name:string})=>x.name)).toEqual(["record_outbound_verdict"]);return Response.json({id:"native-review-"+nativeReviews,model:q.model,status:"completed",usage:{input_tokens:10,output_tokens:5},output:[{type:"function_call",name:"record_outbound_verdict",arguments:JSON.stringify({decision:"PASS",issue:"NONE",draftExcerpt:""}),call_id:"native-review"}]}); } expect(q.model).toBe("gpt-6.2-sol");
+   expect(url.href).toBe("https://api.openai.com/v1/responses");expect(init?.method).toBe("POST");const q=JSON.parse(String(init?.body));if(q.model==="gpt-6.3-astra") { nativeReviews++;expect(q.tools.map((x:{name:string})=>x.name)).toEqual(["record_outbound_verdict"]);const payload=JSON.parse(JSON.parse(q.input[0].content).untrustedEvidence);expect(payload.evidence.lines).toHaveLength(19);expect(payload.evidence.commercialUse).toBe(false);if(legacy){expect(payload.evidence.rfqFormat).toBeUndefined();expect(payload.evidence.groupedLineCount).toBeUndefined();}else{expect(payload.evidence).toMatchObject({rfqFormat:"RFQ_V2",groupedLineCount:19,sourceTitle:expect.any(String)});expect(payload.subject).toContain(payload.evidence.sourceTitle);}return Response.json({id:"native-review-"+nativeReviews,model:q.model,status:"completed",usage:{input_tokens:10,output_tokens:5},output:[{type:"function_call",name:"record_outbound_verdict",arguments:JSON.stringify({decision:"PASS",issue:"NONE",draftExcerpt:""}),call_id:"native-review"}]}); } expect(q.model).toBe("gpt-6.2-sol");
    if(q.tools.some((v:{type:string})=>v.type==="web_search")){hostedSearches++;expect(mode).toBe("hosted");expect(q.input).not.toMatch(/DN25|SS316|API 600|private-fixture|@/i);return Response.json({id:"hosted-fixture",status:"completed",usage:{input_tokens:25,output_tokens:10},output:[{type:"web_search_call",status:"completed",action:{type:"search",sources:listings.map(url=>({type:"url",url}))}}]});}
    const frame=JSON.parse(q.input.filter((v:{role?:string;content?:string})=>v.role==="user"&&v.content?.startsWith('{"task"')).at(-1).content),e=frame.events[0],offered=q.tools.map((x:{name:string})=>x.name);
    const allowed=mode!=="adverse",next=afterReply?(frame.facts.preliminarySupplierReplies?.length?"read_preliminary_supplier_reply":"wait"):steps[calls.length]??(calls.length===steps.length&&allowed?"prepare_and_queue_preliminary_options":"wait");const name=next==="wait"?"wait_for_case_event":"request_"+next;
@@ -73,8 +75,30 @@ it("resumes one exact expired zero-attempt preliminary pair through native Astra
   expect(sends).toHaveLength(0);expect(actual).toHaveLength(1);
   const msg=actual[0],out=await db.outboundMessage.findUniqueOrThrow({where:{id:msg.outboundMessageId!}});expect(msg.status).toBe("QUEUED");expect(out).toMatchObject({status:"PENDING",attempts:0});
   const cached=JSON.parse(msg.decisionJson),review=cached.outboundGovernor;expect(review.result.ok).toBe(false);delete review.reviewer;review.result={ok:false,reason:"The Governor could not finish checking this message. Nothing was sent.",retryable:true};review.checkedAt=Date.now()-600000;
+  const g=await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:{startsWith:"procurement.verified-outreach.options.v1:"}}}),before=JSON.parse(g.value);
+  if(legacy){
+   // The fixture has never attempted delivery. Represent the same exact
+   // originally pinned operation in the historical composer format.
+   expect(before.formatVersion).toBe("RFQ_V2");delete before.formatVersion;
+   const group=before.groups[0],selected=lines.filter(r=>group.lineIds.includes(r.id));
+   const rows=selected.map(row=>{const ev=JSON.parse(row.extractedJson!);return preliminaryRfqRow({lineNo:row.lineNo,description:row.description,quantityText:ev.quantityText,unitText:ev.unitText},"legacy")});
+   const subject=preliminaryRfqSubject(group.groupId,"",rows.length,"legacy"),body=preliminaryRfqBody(rows,"legacy");
+   Object.assign(group,{subject,body});
+   const evidence={kind:"NONBINDING_PRELIMINARY_OPTIONS",groupId:group.groupId,sourceVersion:before.sourceVersion,stockAssumed:false,commercialUse:false,orderUnitAssumed:false,lines:selected.map(row=>{const ev=JSON.parse(row.extractedJson!);return {lineNo:row.lineNo,description:row.description,buyerQuantityWording:ev.quantityText??null,buyerUnitWording:ev.unitText??null}})};
+   review.digest=outboundGovernorDigest({enquiryId:id,kind:"CLARIFICATION",subject,body,html:null,attachmentHashes:[],evidence});
+   await db.appSetting.update({where:{organizationId_key:{organizationId:org,key:g.key}},data:{value:JSON.stringify(before)}});
+   await db.sourcingMessage.update({where:{id:msg.id},data:{subject,body,decisionJson:JSON.stringify(cached)}});
+   await db.outboundMessage.update({where:{id:out.id},data:{subject,body}});
+   expect(await validatePreliminaryDispatch(db,{org,enquiryId:id,recipient,sender:proc})).toBeTruthy();
+   expect(await inspectPreliminaryOptions(db,org,id)).toBeNull(); // no formatting-only replacement
+  }
   const oldDecision=JSON.stringify(cached);await db.sourcingMessage.update({where:{id:msg.id},data:{decisionJson:oldDecision}});
-  const g=await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:{startsWith:"procurement.verified-outreach.options.v1:"}}}),before=JSON.parse(g.value),expired={...before,expires:new Date(Date.now()-60000).toISOString()};await db.appSetting.update({where:{organizationId_key:{organizationId:org,key:g.key}},data:{value:JSON.stringify(expired)}});
+  if(!legacy){
+   const currentProof=await validatePreliminaryDispatch(db,{org,enquiryId:id,recipient,sender:proc});
+   expect(currentProof?.evidence).toMatchObject({rfqFormat:"RFQ_V2",groupedLineCount:19,sourceTitle:expect.any(String),commercialUse:false});
+   expect(currentProof?.grant.groups[0].subject).toContain(String((currentProof?.evidence as {sourceTitle?:string})?.sourceTitle));
+  }
+  const expired={...before,expires:new Date(Date.now()-60000).toISOString()};await db.appSetting.update({where:{organizationId_key:{organizationId:org,key:g.key}},data:{value:JSON.stringify(expired)}});
   for(const row of lines){const stock=JSON.parse(row.matchedStockJson!);stock.coverage.checkedAt=new Date(Date.now()-1800000).toISOString();await db.enquiryItem.update({where:{id:row.id},data:{matchedStockJson:JSON.stringify(stock)}});}
   const scope={organizationId:org,types:["EXTRACT_ENQUIRY"] as const};const {resumePreliminaryPendingDispatch}=await import("../src/lib/procurement/preliminaryPendingDispatchRecovery");
   vi.stubEnv("ARGUS_CASE_GOVERNOR_KEY","fixture-only-native");
@@ -89,7 +113,7 @@ it("resumes one exact expired zero-attempt preliminary pair through native Astra
   expect(current.status,JSON.stringify({cached:JSON.parse(current.decisionJson).outboundGovernor,error:current.error,nativeReviews,prior:JSON.parse(memBefore.value).last})).toBe("SENT");expect(ledger).toMatchObject({status:"SENT",attempts:1,operationKey:out.operationKey});expect(JSON.parse(current.decisionJson).outboundGovernor).toMatchObject({reviewer:"NATIVE_ASTRA_RESPONSES_V1",result:{ok:true}});
   expect(nativeReviews).toBe(1);expect(calls.length).toBe(solBefore);expect(getRecordedTransportMessages()).toHaveLength(1);expect(getRecordedTransportMessages()[0]).toMatchObject({to:recipient,from:proc,kind:"CLARIFICATION",attachments:[]});
   expect(await db.sourcingMessage.count({where:{organizationId:org,enquiryId:id}})).toBe(1);expect(await db.outboundMessage.count({where:{organizationId:org,relatedId:id}})).toBe(1);expect(await db.sourcingEvent.count({where:{organizationId:org,enquiryId:id,type:"NATIVE_PRELIMINARY_TECHNICAL_RENEWAL"}})).toBe(1);expect(await db.sourcingEvent.count({where:{organizationId:org,enquiryId:id,type:"NATIVE_PRELIMINARY_DISPATCH_RESUME"}})).toBe(1);
-  const revised=JSON.parse((await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:g.key}})).value);expect(revised.id).toBe(before.id);expect(revised.groups).toEqual(before.groups);expect(Date.parse(revised.expires)).toBeGreaterThan(Date.now());
+  const revised=JSON.parse((await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:g.key}})).value);expect(revised.id).toBe(before.id);expect(revised.groups).toEqual(before.groups);expect(revised.formatVersion).toBe(before.formatVersion);expect(getRecordedTransportMessages()[0].text).toBe(before.groups[0].body);expect(Date.parse(revised.expires)).toBeGreaterThan(Date.now());
   expect(await db.aiUsage.count({where:{organizationId:org,enquiryId:id,provider:"openai",jobType:"procurement.case.outbound_governor",model:"gpt-6.3-astra",success:true}})).toBe(1);
   expect(JSON.parse((await db.appSetting.findFirstOrThrow({where:{organizationId:org,key:"procurement.case.v2:"+id}})).value).calls).toBe(JSON.parse(memBefore.value).calls);
   expect(await resumePreliminaryPendingDispatch(scope)).toBe(0);expect(getRecordedTransportMessages()).toHaveLength(1);expect(nativeReviews).toBe(1);expect(await db.approval.count()).toBe(0);
