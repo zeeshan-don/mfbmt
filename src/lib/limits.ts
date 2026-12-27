@@ -65,9 +65,17 @@ function clampNumber(value: unknown, fallback: number, min: number, max: number)
   return Math.min(max, Math.max(min, Math.round(number)));
 }
 
+export function defaultLimitsForProfile(profile?: string | null): OrgLimits {
+  return profile === "INDUSTRIAL" ? OGS_DEFAULTS : GENERAL_DEFAULTS;
+}
+/** All transactional readers must resolve the same existing stored/default
+ * rule. An explicit owner false is always authoritative. */
+export function effectiveWebSearchEnabled(value: unknown, defaults: Pick<OrgLimits,"webSearchEnabled">) {
+  return typeof value === "boolean" ? value : defaults.webSearchEnabled;
+}
 export async function getDefaultLimits(): Promise<OrgLimits> {
   const organization = await getCurrentOrganization().catch(() => null);
-  return organization?.procurementProfile === "INDUSTRIAL" ? OGS_DEFAULTS : GENERAL_DEFAULTS;
+  return defaultLimitsForProfile(organization?.procurementProfile);
 }
 
 export async function getOrgLimits(): Promise<OrgLimits> {
@@ -80,7 +88,7 @@ export async function getOrgLimits(): Promise<OrgLimits> {
     maxSearchQueriesPerItem: clampNumber(stored.maxSearchQueriesPerItem, defaults.maxSearchQueriesPerItem, 1, 20),
     sourcingMode: stored.sourcingMode === "QUICK" ? "QUICK" : "DEEP",
     maxDraftRfqsPerItem: clampNumber(stored.maxDraftRfqsPerItem, defaults.maxDraftRfqsPerItem, 0, 20),
-    webSearchEnabled: typeof stored.webSearchEnabled === "boolean" ? stored.webSearchEnabled : defaults.webSearchEnabled,
+    webSearchEnabled: effectiveWebSearchEnabled(stored.webSearchEnabled, defaults),
     monthlyAiBudgetAed: clampNumber(stored.monthlyAiBudgetAed, defaults.monthlyAiBudgetAed, 0, 100_000),
     monthlyEnquiryAllowance: clampNumber(stored.monthlyEnquiryAllowance, defaults.monthlyEnquiryAllowance, 0, 100_000),
     slaOverdueHours: clampNumber(stored.slaOverdueHours, defaults.slaOverdueHours, 1, 720),

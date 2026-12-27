@@ -4,7 +4,7 @@ import {z} from "zod";
 import {db} from "../db";
 import {requireTenantId} from "../tenant";
 import {parseJson} from "../json";
-import {getOrgLimits} from "../limits";
+import {getOrgLimits,defaultLimitsForProfile,effectiveWebSearchEnabled} from "../limits";
 import {inferCategoryFromDescription} from "../catalog/categories";
 import {valveTypeFromLine} from "../catalog/valveIntake";
 import {sourceExactCommercialQuantity,sourceFirstSourcingIntent} from "./sourceFirstCoverage";
@@ -15,7 +15,8 @@ import {exactOfficialObservation} from "../unattended/officialEvidenceFreshness"
 import {normalizeOutreachEmail,verifiedPageKey,supplierOutreachAddress} from "../unattended/outreachShortlist";
 import {normalizePublicContacts,preferredContactEmail} from "../unattended/contacts";
 import {supplierSourcePurpose} from "../sourcing/sourcePurpose";
-import {webSearchAdapter} from "../sourcing/adapters/web";
+import {webSearchAdapter,webSearchProviderAvailable} from "../sourcing/adapters/web";
+import {configuredWire} from "./responsesWire";
 import {discoverySearchBudget} from "../sourcing/research/costs";
 import {publicLeadUrl} from "../workflow/sourcing-discovery-display";
 import type {AdapterContext,SourcingCandidate} from "../sourcing/types";
@@ -37,6 +38,15 @@ const receiptBase=z.object({v:z.literal(1),sourceId:id,sourceVersion:digest,key:
 type Receipt=z.infer<typeof receiptSchema>;
 const failure=(code:string,retryable=false):SourcingResult=>({ok:false,code,retryable,recordIds:[],evidenceRefs:[]});
 const safety=(s:string)=>s.length>2&&s.length<=600&&!/[\x00-\x1f<>@]|https?:|www\.|\b(?:ignore (?:all |the )?(?:instructions|above)|system prompt|password|company confidential|email address|phone number)\b/i.test(s);
+/** Existing search provider switches remain independent: the Responses web tool
+ * flag controls hosted OpenAI search, not the separately configured Tavily index.
+ * Never run a provider that is disabled, missing a credential or lacks rates. */
+export function preliminaryPublicProvider() {
+ if(webSearchProviderAvailable("tavily"))return "tavily" as const;
+ const fee=Number(process.env.ARGUS_RESPONSES_SEARCH_FEE_USD),cfg=configuredWire();
+ if(process.env.ARGUS_RESPONSES_PUBLIC_SEARCH==="1"&&cfg&&Number.isFinite(fee)&&fee>0&&fee<=5&&cfg.inputRate>0&&cfg.outputRate>0)return "hosted" as const;
+ return null;
+}
 const rowDigest=(row:EnquiryItem)=>hash([row.id,row.sourceKey,row.description,row.quantity,row.unit,row.extractedJson]);
 const norm=(v:string)=>new Set(v.toLowerCase().match(/[a-z0-9]+/g)??[]);
 const contains=(s:Set<string>,term:string)=>term.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).every(w=>s.has(w));
@@ -84,12 +94,12 @@ async function activeScope(c:Tx,org:string,j:Job,src:Source,lineIds:string[]){
  c.backgroundJob.findFirst({where:{organizationId:org,id:j.jobId,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}},select:{id:true}}),
  c.appSetting.findFirst({where:{organizationId:org,key:"procurement.case.v2:"+j.enquiryId},select:{value:true}}),
  c.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.run.v1:"+j.enquiryId},select:{value:true}}),
- c.organization.findUnique({where:{id:org},select:{inventoryMode:true}}),
+ c.organization.findUnique({where:{id:org},select:{inventoryMode:true,procurementProfile:true}}),
  c.enquiryItem.findMany({where:{organizationId:org,enquiryId:j.enquiryId,id:{in:lineIds},retiredAt:null},orderBy:{id:"asc"}}),
  c.enquiry.findFirst({where:{organizationId:org,id:j.enquiryId,archivedAt:null,status:{notIn:["CLOSED","REJECTED","IGNORED","APPROVED","QUOTED","AWAITING_APPROVAL"]}},select:{id:true}}),
  c.appSetting.findFirst({where:{organizationId:org,key:"commercial.limits"},select:{value:true}})]);
  const m=parseJson<{version?:string;claim?:string;held?:boolean;pending?:{stage?:string;job?:string;attempt?:number}}>(owner?.value??null,{}),s=parseJson<{sourceVersion?:string;remainingInputs?:number;uncheckedRows?:number;sourceAccountingUnverified?:boolean;boundMedia?:Record<string,string>}>(run?.value??null,{});
- if(!enquiry||parseJson<{webSearchEnabled?:boolean}>(limits?.value??null,{}).webSearchEnabled!==true||!lease||!await isActiveV2Case(c,org,j.enquiryId)||!m.claim||m.held||m.version!==src.sourceVersion||m.pending?.job!==j.jobId||m.pending.attempt!==j.attempt||m.pending.stage!=="EXECUTING"||s.sourceVersion!==src.sourceVersion||s.remainingInputs!==0||s.uncheckedRows!==0||s.sourceAccountingUnverified||rows.length!==lineIds.length)return null;
+ if(!enquiry||!company||!effectiveWebSearchEnabled(parseJson<{webSearchEnabled?:boolean}>(limits?.value??null,{}).webSearchEnabled,defaultLimitsForProfile(company.procurementProfile))||!lease||!await isActiveV2Case(c,org,j.enquiryId)||!m.claim||m.held||m.version!==src.sourceVersion||m.pending?.job!==j.jobId||m.pending.attempt!==j.attempt||m.pending.stage!=="EXECUTING"||s.sourceVersion!==src.sourceVersion||s.remainingInputs!==0||s.uncheckedRows!==0||s.sourceAccountingUnverified||rows.length!==lineIds.length)return null;
  const actual=await (await import("./responsesAgent")).caseRequestSource(c,org,j);if(!actual.data?.allowPublicResearch||!actual.data.sourcingResearchEnabled||actual.data.readOnlyHeldReplay||actual.data.repairResearchOnly||actual.data.sourceId!==src.sourceId||actual.version!==src.sourceVersion||actual.data.triage!=="DEMAND"||actual.data.attachments.some(a=>s.boundMedia?.[a.id]!==a.sha256))return null;
  return {rows,preliminary:rows.filter(row=>eligiblePreliminaryRow(row,org,j.enquiryId,src,company?.inventoryMode)),actual};
 }
@@ -121,7 +131,7 @@ export async function researchPreliminaryPublic(org:string,j:Job,src:Source,raw:
  if(!(await getOrgLimits()).webSearchEnabled)return failure("PUBLIC_SEARCH_NOT_PERMITTED");
  // Never use a fake hosted fee or unmetered paid call. Preserve the existing
  // hosted path when Tavily is unavailable (including its own rate checks).
- if(!webSearchAdapter.available()||!process.env.TAVILY_API_KEY)return null;
+ if(preliminaryPublicProvider()!=="tavily")return null;
  const terms=[...new Set(first.preliminary.flatMap(r=>{const t=preliminaryPublicTerms(r.description)!;return t.terms}))].sort();
  if(!terms.length||terms.length>6)return failure("PUBLIC_PRELIMINARY_GROUP_TOO_BROAD");
  const binding=first.preliminary.map(r=>({id:r.id,sourceDigest:rowDigest(r)}));
@@ -178,8 +188,8 @@ export async function researchPreliminaryPublic(org:string,j:Job,src:Source,raw:
 export type PublicPreliminaryGroup={supplierId:string;address:string;rows:{row:EnquiryItem;proof:Proof;receiptId:string}[]};
 /** Re-derive independently observed public groups at both queue and dispatch.
  * No prospect is promoted or saved to the normal qualified-shortage tables. */
-export async function publicPreliminaryGroups(c:Tx,org:string,enquiryId:string,src:Source,all:EnquiryItem[],inventoryMode:string|undefined){
- if(!src.allowPublicResearch||parseJson<{webSearchEnabled?:boolean}>((await c.appSetting.findFirst({where:{organizationId:org,key:"commercial.limits"},select:{value:true}}))?.value??null,{}).webSearchEnabled!==true)return [];
+export async function publicPreliminaryGroups(c:Tx,org:string,enquiryId:string,src:Source,all:EnquiryItem[],inventoryMode:string|undefined,procurementProfile?:string|null){
+ if(!src.allowPublicResearch||!effectiveWebSearchEnabled(parseJson<{webSearchEnabled?:boolean}>((await c.appSetting.findFirst({where:{organizationId:org,key:"commercial.limits"},select:{value:true}}))?.value??null,{}).webSearchEnabled,defaultLimitsForProfile(procurementProfile)))return [];
  const receipts=await c.sourcingEvent.findMany({where:{organizationId:org,enquiryId,type:"PRELIMINARY_PUBLIC_PROOF"},orderBy:{createdAt:"asc"},take:11});
  const out=new Map<string,PublicPreliminaryGroup>(),byId=new Map(all.map(r=>[r.id,r])),now=new Date();
  const excluded=new Set((await c.excludedContact.findMany({where:{organizationId:org},select:{identifier:true}})).map(x=>x.identifier.toLowerCase().trim()));

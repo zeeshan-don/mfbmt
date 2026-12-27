@@ -476,6 +476,11 @@ function priceFields(hit: SearchHit) {
   };
 }
 
+/** Non-network provider routing check: respects the existing configured provider
+ * chain, including WEB_SEARCH_PROVIDER=none. Never exposes API keys. */
+export function webSearchProviderAvailable(provider: string): boolean {
+  return getProviderChain().some(candidate=>candidate.name===provider);
+}
 export const webSearchAdapter: SearchAdapter = {
   key: "PUBLIC_WEB",
   label: "Public web search",

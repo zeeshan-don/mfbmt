@@ -56,7 +56,7 @@ async function source(c:Tx,org:string,enquiryId:string){
 async function currentGroups(c:Tx,org:string,enquiryId:string,src:{sourceId:string;sourceVersion:string;allowPublicResearch?:boolean}){
  const receipts=await c.sourcingEvent.findMany({where:{organizationId:org,enquiryId,type:"PRELIMINARY_CLARIFICATION_DRAFT"},orderBy:[{createdAt:"desc"},{id:"asc"}],take:8});
  const all=await c.enquiryItem.findMany({where:{organizationId:org,enquiryId,retiredAt:null,sourceKey:{startsWith:"responses:"+src.sourceId+":"},reviewStatus:{not:"REJECTED"}},take:51,orderBy:[{lineNo:"asc"},{id:"asc"}]});
- const company=await c.organization.findUnique({where:{id:org},select:{inventoryMode:true}});
+ const company=await c.organization.findUnique({where:{id:org},select:{inventoryMode:true,procurementProfile:true}});
  if(all.length>50)return [];
  const byId=new Map(all.map(r=>[r.id,r]));const excluded=new Set((await c.excludedContact.findMany({where:{organizationId:org},select:{identifier:true}})).map(r=>r.identifier.trim().toLowerCase()));
  const now=Date.now(),fresh=(d:Date|null,age:number)=>!!d&&d.getTime()<=now&&now-d.getTime()<age;
@@ -108,7 +108,7 @@ async function currentGroups(c:Tx,org:string,enquiryId:string,src:{sourceId:stri
  }
  // Public evidence is independently derived from the exact source and priced
  // public search receipts, not a promoted supplier or ordinary shortage candidate.
- const publicGroups=src.allowPublicResearch?await (await import("./preliminaryPublicResearch")).publicPreliminaryGroups(c,org,enquiryId,{...src,allowPublicResearch:true},all,company?.inventoryMode):[];
+ const publicGroups=src.allowPublicResearch?await (await import("./preliminaryPublicResearch")).publicPreliminaryGroups(c,org,enquiryId,{...src,allowPublicResearch:true},all,company?.inventoryMode,company?.procurementProfile):[];
  for(const g of publicGroups){
   const rows=g.rows; // source-bound public eligibility already checks complete description (up to 600 chars).
   if(!rows.length)continue;
