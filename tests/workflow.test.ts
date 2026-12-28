@@ -121,10 +121,22 @@ describe("inbound message de-duplication", () => {
       const body=JSON.stringify({object:"whatsapp_business_account",entry:[{id:"fixture-waba",changes:[{field:"messages",value:{messaging_product:"whatsapp",metadata:{phone_number_id:number},messages:[{id:f.id,from:"971500000301",timestamp:now,type:"text",text:{body:f.body}}]}}]}]});
       return POST(new Request("http://127.0.0.1/api/webhooks/whatsapp",{method:"POST",body,headers:{"content-type":"application/json","x-hub-signature-256":hmacSignature("test-app-secret",body)}}));
     };
+    // A slow real INSERT forces the read-before-create overlap that previously
+    // produced four ambiguous contacts on faster CI workers. Only a disposable
+    // recording database may install this synthetic timing trigger.
+    const fixtureUrl=new URL(process.env.DATABASE_URL!);
+    expect(fixtureUrl.hostname).toBe("127.0.0.1");
+    expect(fixtureUrl.pathname).toMatch(/^\/argus_vt_[0-9a-f]{12}_test_[0-9a-f]{16}$/);
+    expect(process.env.ARGUS_TRANSPORT).toBe("recording");
+    expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
+    await db.$executeRaw`CREATE FUNCTION fixture_slow_new_contact() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW."organizationId" = 'org_mfbmt' AND NEW.phone = '+971500000301' THEN PERFORM pg_sleep(0.8); END IF; RETURN NEW; END $$`;
+    await db.$executeRaw`CREATE TRIGGER fixture_slow_new_contact BEFORE INSERT ON "Contact" FOR EACH ROW EXECUTE FUNCTION fixture_slow_new_contact()`;
     try{
       const delivered=await Promise.all(fixtures.map(delivery));expect(delivered.every(r=>r.status===200)).toBe(true);
       const raw=await Promise.all(fixtures.map(f=>db.message.findFirstOrThrow({where:{externalMessageId:f.id}})));
       const results=await Promise.all(raw.map(({id})=>processInboundMessage(id)));
+      expect(await db.contact.count({where:{phone:"+971500000301"}})).toBe(1);
+      expect(new Set(raw.map(m=>m.conversationId)).size).toBe(1);
       expect(results.map(({outcome})=>outcome)).toEqual(fixtures.map(()=>"neutral_case_created"));
       const planner=recordingNativeWaPlanner(new Map(fixtures.map(f=>[f.body,{body:f.body,disposition:"INSUFFICIENT" as const}])));
       try{await planner.run(org,fixtures.length);}finally{planner.restore();}
@@ -136,9 +148,71 @@ describe("inbound message de-duplication", () => {
       expect(new Set(enquiries.map(({publicRef})=>publicRef)).size).toBe(fixtures.length);
       expect(planner.trace.filter(x=>x.tool==="request_record_case_disposition")).toHaveLength(fixtures.length);
       expect(await db.enquiryItem.count()).toBe(0);expect(await db.outboundMessage.count()).toBe(0);expect(await db.approval.count()).toBe(0);
-    }finally{await db.appSetting.deleteMany({where:{organizationId:org,key:"procurement.agent.v1"}});}
+    }finally{
+      await db.$executeRaw`DROP TRIGGER IF EXISTS fixture_slow_new_contact ON "Contact"`;
+      await db.$executeRaw`DROP FUNCTION IF EXISTS fixture_slow_new_contact()`;
+      await db.appSetting.deleteMany({where:{organizationId:org,key:"procurement.agent.v1"}});
+    }
   });
 
+  it("keeps concurrent inbound contact identities tenant-local and still holds ambiguous or unauthenticated sources",async()=>{
+    const {POST}=await import("../src/app/api/webhooks/whatsapp/route");
+    const {hmacSignature}=await import("../src/lib/crypto");
+    const {saveIntegration}=await import("../src/lib/integrations/store");
+    const {authorizedNativeWhatsAppFixture}=await import("./fixtures/nativeWaRecording");
+    const {runWithTenant}=await import("../src/lib/tenant");
+    const orgs=[{id:"org_mfbmt",number:"100000000000915"},{id:"org_ogs",number:"100000000000916"}];
+    const same="971500000391",different="971500000392",ambiguous="971500000393",unsigned="971500000394";
+    const scoped=<T>(org:string,run:()=>Promise<T>)=>runWithTenant({organizationId:org,source:"test"},run);
+    try{
+      for(const {id,number} of orgs)await scoped(id,async()=>{
+        await saveIntegration({key:"WHATSAPP",status:"CONNECTED",secrets:{ACCESS_TOKEN:"fixture-token",WABA_ID:"fixture-waba",PHONE_NUMBER_ID:number}});
+        await authorizedNativeWhatsAppFixture(id,number);
+      });
+      const duplicates=await scoped(orgs[0].id,()=>Promise.all([1,2].map(()=>db.contact.create({data:{phone:"+"+ambiguous,kind:"UNKNOWN"}}))));
+      const legacy=await scoped(orgs[0].id,()=>db.conversation.create({data:{channel:"WHATSAPP",externalId:"",contactId:duplicates[0].id}}));
+      const send=async (org:{id:string;number:string},sender:string)=>{
+        const id="wa-identity-"+randomUUID(),body=JSON.stringify({object:"whatsapp_business_account",entry:[{id:"fixture-waba",changes:[{field:"messages",value:{messaging_product:"whatsapp",metadata:{phone_number_id:org.number},messages:[{id,from:sender,timestamp:String(Math.floor(Date.now()/1000)),type:"text",text:{body:"Do you have washers in stock?"}}]}}]}]});
+        expect((await POST(new Request("http://127.0.0.1/api/webhooks/whatsapp",{method:"POST",body,headers:{"content-type":"application/json","x-hub-signature-256":hmacSignature("test-app-secret",body)}}))).status).toBe(200);
+        return scoped(org.id,async()=>{const raw=await db.message.findFirstOrThrow({where:{externalMessageId:id},include:{conversation:true}});return {raw,result:await processInboundMessage(raw.id)};});
+      };
+      const [a,b,c,d]=await Promise.all([send(orgs[0],same),send(orgs[1],same),send(orgs[0],different),send(orgs[0],ambiguous)]);
+      expect([a.result.outcome,b.result.outcome,c.result.outcome]).toEqual(["neutral_case_created","neutral_case_created","neutral_case_created"]);
+      expect(new Set([a.raw.conversation.contactId,b.raw.conversation.contactId,c.raw.conversation.contactId]).size).toBe(3);
+      expect(a.raw.organizationId).toBe(orgs[0].id);expect(b.raw.organizationId).toBe(orgs[1].id);
+      expect([a,b,c,d].map(x=>x.raw.conversation.externalId)).toEqual(["+"+same,"+"+same,"+"+different,"+"+ambiguous]);
+      expect([a,b,c,d].every(x=>x.raw.conversationId!==legacy.id)).toBe(true);
+      expect(d.result.outcome).toBe("agent_source_held");
+      await scoped(orgs[0].id,async()=>{
+        expect((await db.contact.findMany({where:{phone:"+"+same}})).map(x=>x.id)).toEqual([a.raw.conversation.contactId]);
+        expect((await db.contact.findMany({where:{phone:"+"+different}})).map(x=>x.id)).toEqual([c.raw.conversation.contactId]);
+        expect((await db.contact.findMany({where:{phone:"+"+ambiguous},orderBy:{id:"asc"}})).map(x=>x.id)).toEqual(duplicates.map(x=>x.id).sort());
+        expect(await db.conversation.findUniqueOrThrow({where:{id:legacy.id}})).toEqual(legacy);
+        const u=await ingestInboundMessage({channel:"WHATSAPP",externalMessageId:"wa-unsigned-"+randomUUID(),from:"+"+unsigned,toPhoneNumberId:orgs[0].number,body:"Please quote washers"});
+        expect(await processInboundMessage(u.messageId)).toEqual({outcome:"agent_source_held"});
+        expect(await db.enquiry.count()).toBe(2);expect(await db.outboundMessage.count()).toBe(0);expect(await db.approval.count()).toBe(0);
+      });
+      await scoped(orgs[1].id,async()=>{
+        expect((await db.contact.findMany({where:{phone:"+"+same}})).map(x=>x.id)).toEqual([b.raw.conversation.contactId]);
+        expect(await db.contact.count({where:{phone:"+"+different}})).toBe(0);
+        expect(await db.enquiry.count()).toBe(1);expect(await db.outboundMessage.count()).toBe(0);expect(await db.approval.count()).toBe(0);
+      });
+    }finally{for(const {id} of orgs)await scoped(id,()=>db.appSetting.deleteMany({where:{organizationId:id,key:"procurement.agent.v1"}}));}
+  });
+  it("retains explicit provider email threads and uses nonempty canonical sender fallbacks",async()=>{
+    const incoming=async(from:string,conversationExternalId?:string)=>{
+      const r=await ingestInboundMessage({channel:"EMAIL",externalMessageId:randomUUID(),from,body:"Please quote washers",conversationExternalId});
+      return db.message.findUniqueOrThrow({where:{id:r.messageId},include:{conversation:true}});
+    };
+    const explicit=await incoming("First@buyer-fixture.test","Provider-Thread-Id-123");
+    const reply=await incoming("Second@buyer-fixture.test","Provider-Thread-Id-123");
+    expect(explicit.conversation.externalId).toBe("Provider-Thread-Id-123");expect(reply.conversationId).toBe(explicit.conversationId);
+    const first=await incoming("FIRST@buyer-fixture.test"," ");const again=await incoming("first@buyer-fixture.test");
+    expect(first.conversation.externalId).toBe("first@buyer-fixture.test");expect(again.conversationId).toBe(first.conversationId);expect(first.conversationId).not.toBe(explicit.conversationId);
+    const second=await incoming("second@buyer-fixture.test");expect(second.conversation.externalId).toBe("second@buyer-fixture.test");expect(second.conversationId).not.toBe(first.conversationId);
+    expect(await db.contact.count({where:{email:"first@buyer-fixture.test"}})).toBe(1);
+    const count=await db.contact.count();await expect(incoming(" ")).rejects.toThrow("Inbound conversation identity is missing");expect(await db.contact.count()).toBe(count);
+  });
   it("does not store the body of a family message or create an enquiry", async () => {
     const identifier = `+9715000002${String(Math.floor(Math.random() * 90) + 10)}`;
     await db.excludedContact.create({
