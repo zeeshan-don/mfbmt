@@ -3,12 +3,12 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const db = vi.hoisted(()=>({enquiry:{count:vi.fn(),findMany:vi.fn()},enquiryItem:{count:vi.fn()},
-  approval:{count:vi.fn()},backgroundJob:{count:vi.fn()},purchaseOrder:{count:vi.fn(),groupBy:vi.fn()},commercialFinding:{count:vi.fn()},
+  approval:{count:vi.fn(),findMany:vi.fn()},appSetting:{findMany:vi.fn()},backgroundJob:{count:vi.fn()},purchaseOrder:{count:vi.fn(),findMany:vi.fn(),groupBy:vi.fn()},commercialFinding:{count:vi.fn()},
   customerQuotation:{findMany:vi.fn()},salesOrder:{findMany:vi.fn()},sourcingAllocationPlan:{findMany:vi.fn(),aggregate:vi.fn()},
   sourcingEvent:{findMany:vi.fn()},sourcingDemand:{findMany:vi.fn()},sourcingBatch:{count:vi.fn()},sourcingMessage:{count:vi.fn()},
   sourcingOfferVersion:{count:vi.fn()},sourcingPolicy:{findFirst:vi.fn()}}));
 vi.mock("@/lib/db",()=>({db}));
-vi.mock("@/lib/auth",()=>({requireUser:async()=>({organizationTimezone:"Asia/Dubai",name:"Test owner"}),requireOwner:async()=>({organizationTimezone:"Asia/Dubai"}),requirePermission:async()=>({organizationId:"o",organizationTimezone:"Asia/Dubai"})}));
+vi.mock("@/lib/auth",()=>({requireUser:async()=>({organizationId:"o",role:"OWNER",organizationTimezone:"Asia/Dubai",name:"Test owner"}),requireOwner:async()=>({organizationTimezone:"Asia/Dubai"}),requirePermission:async()=>({organizationId:"o",role:"OWNER",organizationTimezone:"Asia/Dubai"})}));
 vi.mock("@/lib/integrations/health",()=>({getIntegrationHealth:async()=>[]}));
 vi.mock("@/lib/outbound/messages",()=>({recentOutboundMessages:async()=>[]}));
 vi.mock("@/app/(app)/observability/outbound-actions",()=>({reconcileOutboundAction:vi.fn()}));
@@ -26,7 +26,7 @@ const held = {id:"enq",status:"NEEDS_REVIEW", reviewReason:passiveProductReviewR
   extractedJson:JSON.stringify({argusProductRouting:{version:1,enquiryId:"enq",messageId:"m",lineCount:2,status:"NEEDS_REVIEW"}}), _count:{items:2}};
 const step = {status:"NEEDS_REVIEW", productCount:2,productBlockers:2,sourcingBlockers:0, hasProspectiveSuppliers:false, searchPending:false, allCovered:false};
 describe("passive products at owner-facing entry points",()=>{
-  beforeEach(()=>vi.resetAllMocks());
+  beforeEach(()=>{vi.resetAllMocks();db.appSetting.findMany.mockResolvedValue([]);});
   it("renders both the clear line and original conflicting length without forms, owner review or an invented exact offer",()=>{
     const html=renderToStaticMarkup(createElement(PassiveProductEvidence,{lines:[
       {id:"1",lineNo:1,description:"Plain nut",quantity:300,unit:"EA",source:"Plain nut"},
@@ -104,6 +104,7 @@ describe("passive products at owner-facing entry points",()=>{
     db.enquiry.findMany.mockImplementation(async (args)=>{
       if(args.select?.attachments) return [{...source,Message:{...source.Message,rawMeta:valid?"{}":'{"attachmentFetchIncomplete":true}'}}];
       if(args.take===64) return [row,expired,malformed];
+      if(args.take===128) return [row,manual,...currentQuoteCases].filter(c=>!args.where.id||args.where.id.in.includes(c.id));
       return [row,manual];
     });
     db.sourcingPolicy.findFirst.mockResolvedValue({commercialWorkflow:"OWNER_APPROVAL"});
@@ -111,6 +112,19 @@ describe("passive products at owner-facing entry points",()=>{
     db.enquiryItem.count.mockResolvedValue(0);db.purchaseOrder.count.mockResolvedValue(1);db.commercialFinding.count.mockResolvedValue(2);
     db.approval.count.mockResolvedValue(3);db.backgroundJob.count.mockResolvedValue(4);
     for(const m of [db.customerQuotation,db.salesOrder,db.sourcingAllocationPlan,db.sourcingEvent,db.sourcingDemand])m.findMany.mockResolvedValue([]);
+    // Current owner counters read exact native document/approval bindings, not raw pending counts.
+    const currentQuoteCases=Array.from({length:3},(_,i)=>({id:`quote-case-${i}`,publicRef:`QUOTE-${i}`}));
+    const quotes=currentQuoteCases.map((c,i)=>({id:`quote-${i}`,enquiryId:c.id,version:1,customerEmail:`buyer${i}@example.test`}));
+    const proof="c".repeat(64);
+    const settings=currentQuoteCases.flatMap(c=>[
+      {key:`procurement.case.v2:${c.id}`,value:JSON.stringify({version:proof,history:[],revision:1,last:"WAITING",lastProof:proof})},
+      {key:`procurement.agent.run.v1:${c.id}`,value:JSON.stringify({sourceVersion:proof,engine:"RESPONSES"})},
+    ]);
+    db.approval.findMany.mockResolvedValue(quotes.map((q,i)=>({id:`approval-${i}`,type:"CUSTOMER_QUOTATION",entityId:q.id,enquiryId:q.enquiryId,contentHash:proof,boundRecipient:q.customerEmail,boundSender:"sales@example.test",boundMailboxRole:"SALES",documentVersion:"v1",enquiry:{archivedAt:null,organizationId:"o"}})));
+    db.customerQuotation.findMany.mockImplementation(async args=>args.where.status==="AWAITING_APPROVAL"?quotes:[]);
+    db.purchaseOrder.findMany.mockResolvedValue([]);
+    db.appSetting.findMany.mockImplementation(async args=>settings.filter(s=>args.where.key.in.includes(s.key)));
+    db.sourcingEvent.findMany.mockImplementation(async args=>args.where.type==="PROC_CASE_WAIT_DEPENDENCY"?currentQuoteCases.map(c=>({enquiryId:c.id,payloadJson:JSON.stringify({wakeOn:"OWNER_DECISION_RECORDED"})})):[]);
     db.purchaseOrder.groupBy.mockResolvedValue([]);db.sourcingAllocationPlan.aggregate.mockResolvedValue({_sum:{quotedReduction:0}});
     for(const m of [db.sourcingBatch,db.sourcingMessage,db.sourcingOfferVersion])m.count.mockResolvedValue(0);
 
@@ -118,7 +132,7 @@ describe("passive products at owner-facing entry points",()=>{
     expect(dashboard).toContain(attachmentIntegrityTitle);expect(dashboard).toContain("ENQ-2026-0028");
     expect(dashboard).toMatch(/>3<\/span><span[^>]*><span[^>]*>Enquiries need review/);
     expect(dashboard).toContain("Delivery risk");expect(dashboard).toContain("Integrity checks");
-    expect(dashboard).toMatch(/Quotations awaiting approval<\/dt><dd[^>]*>3<\/dd>/);
+    expect(dashboard).toMatch(/Customer quotations awaiting approval<\/dt><dd[^>]*>3<\/dd>/);
     const overview=renderToStaticMarkup(await ObservabilityPage());
     expect(overview).toMatch(/Enquiries needing owner review<\/p><p[^>]*>3<\/p>/);
     expect(overview).toMatch(/Failed jobs<\/p><p[^>]*>4<\/p>/);
