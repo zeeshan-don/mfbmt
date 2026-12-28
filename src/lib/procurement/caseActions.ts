@@ -251,7 +251,7 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
    if(clarification){supplierProgress.push(clarification);add(x.id,clarification.sourceVersion,"supplier",[(await import("./nativeSupplierClarification")).nativeClarificationTool]);}
    const nativeCount=Number((await tx.appSetting.findFirst({where:{organizationId:tenant,key:"procurement.reply.budget:"+x.id},select:{value:true}}))?.value??0);if(!Number.isInteger(nativeCount)||nativeCount>=12)continue;
    const p=await caseSupplierScope(tx,tenant,ej);if(!p)continue;
-   if(!p.d.proofDigest&&p.d.ordinary&&!p.ordinaryRows.length&&await clarificationCoversUnverifiedEvent(tx,tenant,enq,x,m.history,p.lines.map(l=>l.id)))continue;
+   if(!p.d.proofDigest&&!p.ordinaryRows.length&&await clarificationCoversUnverifiedEvent(tx,tenant,enq,x,m.history,p.lines.map(l=>l.id)))continue;
    const st=await tx.appSetting.findFirst({where:{organizationId:tenant,key:"procurement.reply.result:"+x.id}});
    const receipt=parseJson<{sourceVersion?:string;phase?:string;recordIds?:string[];plan?:unknown;boundQuote?:string;negotiationId?:string}>(st?.value??null,{});
    const accepted=p.d.ordinary?await tx.sourcingOfferVersion.findMany({where:{organizationId:tenant,enquiryId:enq,threadId:p.thread.id,sourceReplyId:p.d.replyId},select:{id:true,enquiryItemId:true,evidenceJson:true,offeredDescription:true,unitPrice:true,currency:true}}):[];

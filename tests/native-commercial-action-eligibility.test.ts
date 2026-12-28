@@ -27,7 +27,7 @@ it("allows a complete alternative basket, gates missing coverage, no usable tota
  plan.mockResolvedValue({id:"plan",inputHash:"hash",status:"RELEASED"});stub.allocator.mockClear();expect(await currentSupplierCommercialPreview(tx,org,enquiryId)).toBeNull();expect(stub.allocator).not.toHaveBeenCalled();expect(create).not.toHaveBeenCalled();
 });
 it("requires exact clarification history and sent provider ledger before hiding old incomplete source read",async()=>{
- const v="a".repeat(64),original={id:"event",kind:"PROCUREMENT_AGENT_REPLY",decisionJson:JSON.stringify({sourceVersion:v,threadId,replyId,requestId:"rfq",ordinary:true})};
+ const v="a".repeat(64),original={id:"event",kind:"PROCUREMENT_AGENT_REPLY",decisionJson:JSON.stringify({sourceVersion:v,threadId,replyId,requestId:"rfq"})};
  const history=[{event:"event",version:v,action:"ask_supplier_clarification",ok:true,code:"NONBINDING_SUPPLIER_CLARIFICATION_RECORDED",refs:["sent"]}];
  const sent={id:"sent",sentAt:new Date(),providerMessageId:"provider",providerThreadId:"providerThread",outboundMessageId:"out",senderAddress:"proc@fixture.test",recipient:"supplier@fixture.test",operationKey:"op",decisionJson:JSON.stringify({agentEventId:"event",nativeClarification:{eventId:"event",sourceVersion:v,initialId:"rfq"},quotedLineNos:[2]})};
  const ledger=vi.fn().mockResolvedValue({id:"out"}),message=vi.fn().mockResolvedValue(sent),tx={sourcingMessage:{findFirst:message},outboundMessage:{findFirst:ledger},supplierThread:{findFirst:vi.fn().mockResolvedValue({supplierId:"supplier",lines:[{lineNo:2,enquiryItemId:"line"}]})},sourcingOfferVersion:{findFirst:vi.fn().mockResolvedValue(null)}} as unknown as Prisma.TransactionClient;
