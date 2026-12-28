@@ -17,7 +17,7 @@ async function login(page: Page, email: string) {
   await page.goto("/login");
   await page.fill("#email", email);
   await page.fill("#password", "ChangeMe123!");
-  await Promise.all([page.waitForURL(/\/(\?denied=1)?$/), page.getByRole("button", { name: "Sign in" }).click()]);
+  await Promise.all([page.waitForURL(url => url.pathname === "/" || (email === "owner@mfbmt.local" && url.pathname === "/onboarding")), page.getByRole("button", { name: "Sign in" }).click()]);
   await page.waitForLoadState("networkidle");
 }
 

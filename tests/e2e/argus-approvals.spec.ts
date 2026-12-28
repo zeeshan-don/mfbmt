@@ -102,10 +102,13 @@ test.describe("Argus approvals experience", () => {
 
     await login(page, fixture);
     await page.goto("/");
-    await expect(page.getByRole("heading", { name: "Today at a glance" })).toBeVisible();
-    await expect(page.getByText("Customer enquiries").first()).toBeVisible();
-    await expect(page.getByText("Quotations awaiting approval").first()).toBeVisible();
-    await expect(page.getByText("Genuine exceptions").first()).toBeVisible();
+    const decisionStatus = page.getByRole("region", { name: "Procurement status" });
+    await expect(decisionStatus.getByRole("heading", { name: "Needs your decision and current work" })).toBeVisible();
+    await expect(decisionStatus.getByRole("link", { name: "Customer quotations awaiting approval 0" })).toBeVisible();
+    await expect(decisionStatus.getByRole("link", { name: "Supplier purchases awaiting approval 0" })).toBeVisible();
+    await expect(decisionStatus.getByRole("link", { name: /Active enquiries/ })).toBeVisible();
+    await expect(decisionStatus.getByRole("link", { name: /Cases held for attention/ })).toBeVisible();
+    await expect(decisionStatus.getByText("A waiting enquiry is not an owner problem.", { exact: false })).toBeVisible();
 
     const primaryNav = page.locator('nav[aria-label="Main"]').first();
     if (!isMobile) {
@@ -116,32 +119,31 @@ test.describe("Argus approvals experience", () => {
       const approvalsLink = primaryNav.locator('a[href="/approvals"]');
       await expect(approvalsLink).toBeVisible();
       await expect(approvalsLink).toContainText("Approvals");
-      await expect(approvalsLink.locator('[data-testid="approvals-pending-count"], span').filter({ hasText: /^\d+$/ }).first()).toBeVisible();
+      // Historical records must not inflate the current pending decision count.
+      await expect(approvalsLink.getByTestId("approvals-pending-count")).toHaveCount(0);
     }
 
     await page.goto("/approvals");
     await expect(page.getByRole("heading", { name: "Approvals", exact: true })).toBeVisible();
-    for (const section of ["Customer quotations", "Supplier purchases", "Customer invoices", "Exceptions"]) {
-      await expect(page.getByText(section, { exact: false }).first()).toBeVisible();
+    for (const section of ["Customer quotations", "Supplier purchases"]) {
+      await expect(page.getByRole("heading", { name: `${section} (0)`, exact: true })).toBeVisible();
+    }
+    await expect(page.getByText(/Approving a quotation never authorises a supplier purchase/)).toBeVisible();
+    // Accounting and exception categories are intentionally collapsed by default.
+    await page.getByText(/Other accounting and exceptional decisions/).click();
+    for (const section of ["Customer invoices", "Exceptions"]) {
+      await expect(page.getByRole("heading", { name: `${section} (0)`, exact: true })).toBeVisible();
     }
     await expect(page.getByRole("heading", { name: "History" })).toBeVisible();
-    await expect(page.getByText("Recommended selling price:").first()).toBeVisible();
-    await expect(page.getByText("Expected gross profit:").first()).toBeVisible();
-    await expect(page.getByText("Gross margin:").first()).toBeVisible();
-    await expect(page.getByText("Excluded from bulk:").first()).toBeVisible();
-
-    // Expand item price breakdown and previews.
-    await page.getByText("Item prices, email and document preview").first().click();
-    await expect(page.getByText("Email preview").first()).toBeVisible();
-    await expect(page.getByRole("link", { name: "Open secure PDF preview" }).first()).toBeVisible();
-
-    // Bulk selection shows aggregate summary and excludes blocked items.
-    const eligibleCheckbox = page.locator(`input[type="checkbox"][aria-label="Select approval ${approvalId}"]`);
-    const excludedCheckbox = page.locator(`input[type="checkbox"][aria-label="Select approval ${excludedId}"]`);
-    await expect(excludedCheckbox).toBeDisabled();
-    // Old approval rows without a native source/version receipt are read-only.
-    await expect(eligibleCheckbox).toBeDisabled();
-    await expect(page.getByText(/previous procurement workflow is retired/i).first()).toBeVisible();
+    // Old approval rows without native source/version receipts are excluded
+    // entirely from pending/bulk decisions but their linked evidence remains.
+    await page.getByText("Held, expired or previous-workflow approval records", { exact: true }).click();
+    const held = page.locator("details").filter({ has: page.getByText("Held, expired or previous-workflow approval records", { exact: true }) });
+    await expect(held.locator(`a[href="/approvals/${approvalId}"]`)).toBeVisible();
+    await expect(held.locator(`a[href="/approvals/${excludedId}"]`)).toBeVisible();
+    await expect(page.locator(`input[type="checkbox"][aria-label="Select approval ${approvalId}"]`)).toHaveCount(0);
+    await expect(page.locator(`input[type="checkbox"][aria-label="Select approval ${excludedId}"]`)).toHaveCount(0);
+    await expect(held.getByText(/previous procurement workflow is retired/i).first()).toBeVisible();
     // Secure PDF preview returns exact document bytes.
     const preview = await page.context().request.get(`/api/approvals/${approvalId}/preview`);
     expect(preview.status()).toBe(200);
@@ -154,6 +156,9 @@ test.describe("Argus approvals experience", () => {
     // Detail page shows commercial breakdown, evidence/preview links and Approve & Send.
     await page.goto(`/approvals/${approvalId}`);
     await expect(page.getByRole("heading", { name: "Customer quotation approval" })).toBeVisible();
+    await expect(page.getByText("Recommended selling price:").first()).toBeVisible();
+    await expect(page.getByText("Expected gross profit:").first()).toBeVisible();
+    await expect(page.getByText("Gross margin:").first()).toBeVisible();
     await expect(page.getByText("Expandable item prices").first()).toBeVisible();
     await expect(page.getByRole("button", { name: "Approve & Send" })).toHaveCount(0);
     await expect(page.getByText(/previous procurement workflow is retired/i).first()).toBeVisible();

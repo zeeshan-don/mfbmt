@@ -2,7 +2,9 @@
 const fs = require("node:fs");
 const pdfParse = require("pdf-parse");
 const file = process.argv[2];
-const buffer = fs.readFileSync(file);
+// pdf.js may read against the backing ArrayBuffer; a pooled Node Buffer can
+// have a nonzero byteOffset under instrumentation. Copy only the actual file bytes.
+const buffer = Uint8Array.from(fs.readFileSync(file));
 pdfParse(buffer)
   .then((data) => {
     process.stdout.write(JSON.stringify({ pages: data.numpages, text: data.text }));

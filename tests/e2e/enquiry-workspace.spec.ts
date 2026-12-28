@@ -5,7 +5,8 @@ test("enquiry tabs only render their own content, including on a narrow screen",
   await page.goto("/login");
   await page.locator("#email").fill("owner@mfbmt.local");
   await page.locator("#password").fill("ChangeMe123!");
-  await Promise.all([page.waitForURL("/"), page.getByRole("button", { name: "Sign in" }).click()]);
+  // The sample-owner fixture is intentionally not configured for live automation.
+  await Promise.all([page.waitForURL(url => ["/", "/onboarding"].includes(url.pathname)), page.getByRole("button", { name: "Sign in" }).click()]);
   await page.goto("/demo");
   const href = await page.getByRole("link", { name: "Enquiry with 3 lines" }).getAttribute("href");
   expect(href).toMatch(/^\/enquiries\//);

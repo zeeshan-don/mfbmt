@@ -27,7 +27,10 @@ async function login(page: Page, account: { email: string; password: string }) {
   await page.goto("/login");
   await page.fill("#email", account.email);
   await page.fill("#password", account.password);
-  await Promise.all([page.waitForURL("/"), page.getByRole("button", { name: "Sign in" }).click()]);
+  await Promise.all([page.waitForURL(url => url.pathname === "/" || (account.email === OWNER.email && url.pathname === "/onboarding")), page.getByRole("button", { name: "Sign in" }).click()]);
+  // This existing sample workspace is not granted live automation permissions;
+  // browsing the owner dashboard is distinct from completing real onboarding.
+  if (new URL(page.url()).pathname === "/onboarding") await page.goto("/");
 }
 
 async function followInternalLink(page: Page, link: Locator) {
@@ -79,29 +82,26 @@ test("owner login, dashboard, navigation and logout", async ({ page }) => {
   await login(page, OWNER);
   await expect(page).toHaveURL("/");
   await expect(page.getByText("Good day, MFBMT")).toBeVisible();
-  await expect(page.getByText(/^Automation (active|not responding|not started)$/).filter({ visible: true }).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Automation:/ })).toBeVisible();
+  await expect(page.getByText(/^Background worker (responding|not responding|not started)$/).filter({ visible: true }).first()).toBeVisible();
   await shot(page, "desktop-dashboard");
 
   for (const [label, heading] of [
     ["Enquiries", "Enquiries"],
-    ["Sourcing", "Sourcing Agent"],
+    ["Approvals", "Approvals"],
+    ["Orders", "Orders"],
     ["Inventory", "Inventory"],
     ["Suppliers", "Suppliers"],
-    ["Approvals", "Approvals"],
-    ["Activity history", "Activity"],
+    ["Customers", "Customers"],
+    ["Reports", "Quotation report"],
     ["Settings", "Settings"],
   ] as const) {
     const mobileMenu = page.getByRole("button", { name: "Open navigation menu" });
     const mobile = await mobileMenu.isVisible();
     if (mobile) await mobileMenu.click();
-    let nav = mobile
+    const nav = mobile
       ? page.getByRole("dialog", { name: "Navigation" }).getByRole("navigation", { name: "Main" })
       : page.getByRole("navigation", { name: "Main", exact: true }).filter({ visible: true });
-    if (!mobile && ["Sourcing", "Activity history"].includes(label)) {
-      const more = page.locator("aside details").filter({ has: page.locator("summary", { hasText: /^More\b/ }) });
-      if (!(await more.evaluate((el) => (el as HTMLDetailsElement).open))) await more.locator("summary").click();
-      nav = more.getByRole("navigation", { name: "Main" });
-    }
     const link = nav.getByRole("link", label === "Approvals" ? { name: /^Approvals\b/ } : { name: label, exact: true });
     const target = await link.getAttribute("href");
     expect(target).toMatch(/^\/(?!\/)/);
