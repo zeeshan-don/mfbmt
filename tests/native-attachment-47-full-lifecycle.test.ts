@@ -54,7 +54,7 @@ it.each([false,true])("47-line verified attachment complete lifecycle with indep
   await db.pricingRule.create({data:{organizationId:org,type:"PERCENT_MARKUP",value:20,scope:"GLOBAL",isActive:true}});
   const commercial=await nativeCommercialPreview(actor);expect(commercial?.status).toBe("AUTHORIZE");const cf=new FormData();for(const [k,v] of Object.entries({commercialScope:commercial!.stamp,authorizeCommercial:"yes",receivingLocation:"Fixture warehouse",supplierPayments:"NET 30",customerPayment:"NET 30",customerDelivery:"Delivery calendar days",customerLocation:"Fixture warehouse",customerExtraDays:"1",customerValidityDays:"7",stockEnabled:"no",negotiationTiming:informational?"no":"yes",...(informational?{}:{negotiationStart:"0",negotiationEnd:"24",negotiationInterval:"1",negotiationMaxAge:"168"})}))cf.set(k,v);expect(await provisionNativeCommercialConsent(actor,cf)).toBe("READY");
   const f=new FormData();for(const [k,v] of Object.entries({mode:"enable",mailboxConnectionId:boxes[1].id,maxRecipientsPerEnquiry:"3",maxSendsPerEnquiry:"6",maxSendsPerDay:"30",validDays:"1",confirm:"yes",negotiation:informational?"no":"yes",reminder:informational?"no":"yes",...(informational?{}:{reminderDelayHours:"12",activateSupplierAutomation:"yes"}),preliminaryOptions:"yes"}))f.set(k,v);expect(await setVerifiedOutreachPolicy(actor,f)).toMatchObject({ok:true,enabled:true});
-  vi.stubGlobal("fetch",async(input:RequestInfo|URL,init?:RequestInit)=>{
+  vi.stubGlobal("fetch",async(input:RequestInfo|URL,init?:RequestInit)=>{try{
    const url=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);expect(url.href).toBe("https://api.openai.com/v1/responses");
    const q=JSON.parse(String(init?.body));const response=(name:string,args:Record<string,unknown>)=>Response.json({id:"fixture-"+randomUUID(),model:q.model,status:"completed",output:[{type:"function_call",name,arguments:JSON.stringify(args),call_id:randomUUID()}],usage:{input_tokens:10,output_tokens:10}});
    if(q.model==="gpt-6.3-astra"){expect(q.tools.map((t:{name:string})=>t.name)).toEqual(["record_outbound_verdict"]);reviewCalls++;expect(JSON.stringify(q.input)).toContain("RFQ");if(reviewCalls===1){
@@ -64,15 +64,22 @@ it.each([false,true])("47-line verified attachment complete lifecycle with indep
     }return response("record_outbound_verdict",{decision:"PASS",issue:"NONE",draftExcerpt:""});}
    expect(q.model).toBe("gpt-6.2-sol");
    const frame=JSON.parse(q.input.filter((v:{role?:string;content?:string})=>v.role==="user"&&v.content?.startsWith('{"task"')).at(-1).content);const prior=q.input.filter((v:{type?:string})=>v.type==="function_call_output").at(-1),output=prior?.output?JSON.parse(prior.output):null;
+   const draftPacket=frame.facts.currentSupplierCommercialPlans?.find((p:{eventId:string;sourceVersion:string})=>p.eventId===replyId&&frame.events.some((e:{id:string;version:string})=>e.id===p.eventId&&e.version===p.sourceVersion));
+   const draftEligible=q.tools.some((t:{name:string})=>t.name==="supplier_prepare_customer_quotation");
+   if(phase==="supplier")expect(!!draftPacket).toBe(draftEligible);
+   const buyerPacket=frame.facts.currentBuyerPackets?.find((p:{eventId:string})=>p.eventId===buyerEventId);
    let action=phase==="request"?actions[calls.length]??"hold":phase==="supplier"?supplierActions[supplierStep++]??"wait":buyerActions[buyerStep++]??"wait";
    // A normal sliced/restarted case does not preserve transient model context.
    // Choose the existing exact source read again when its packet is absent;
    // do not invent an acceptance or a previous commercial calculation.
-   if(phase==="buyer"&&action==="record_issued_quote_acceptance"&&!output?.data?.sourceVersion){buyerStep--;action="read_customer_acceptance";}
+   if(phase==="buyer"&&action==="record_issued_quote_acceptance"&&!output?.data?.sourceVersion&&!buyerPacket?.packet){buyerStep--;action="read_customer_acceptance";}
    if(phase==="supplier"&&action==="record_verified_supplier_offers"&&!evidence&&!output?.data?.verifiedRows){supplierStep--;action="read_supplier_reply";}
-   if(phase==="supplier"&&action==="prepare_customer_quotation"&&output?.code!=="COST_CANDIDATE_REQUIRES_RELEASE"){supplierStep--;action="calculate_commercial_plan";}
-   const name=action==="wait"||action==="hold"?"wait_for_case_event":phase+"_"+action;
-   expect(q.tools.some((t:{name:string})=>t.name===name),JSON.stringify({action,calls,tools:q.tools.map((t:{name:string})=>t.name),recent:frame.facts.recent})).toBe(true);
+   // On a worker continuation the previous tool output is absent. The
+   // independently revalidated same-event packet provides the exact candidate;
+   // do not regenerate a current cost plan or use internal fixture DB IDs as inputs.
+   if(phase==="supplier"&&action==="prepare_customer_quotation")expect(draftPacket).toBeTruthy();
+   const name=action==="wait"||action==="hold"?"wait_for_case_event":phase+"_"+action;if(phase!=="request")console.log("ATTACH47_FIXTURE_MENU",JSON.stringify({phase,action,calls:calls.length,supplierStep,buyerStep,output:output?.code??null,tools:q.tools.map((t:{name:string})=>t.name)}));
+   expect(q.tools.some((t:{name:string})=>t.name===name),JSON.stringify({action,calls,tools:q.tools.map((t:{name:string})=>t.name),recent:frame.facts.recent?.slice(-3).map((r:{action:string;code:string})=>[r.action,r.code])})).toBe(true);
    const e=phase==="request"?frame.events[0]:frame.events.find((x:{id:string})=>x.id===(phase==="supplier"?replyId:buyerEventId)),a=frame.facts.originalInspections[0];const args:Record<string,unknown>={caseEventId:e.id,caseSourceVersion:e.version};
    if(action==="inspect_original_attachment")Object.assign(args,{attachmentId:a.id,sha256:a.sha256});
    if(action==="record_attachment_disposition"){expect(frame.facts.attachmentOnlyIntent.rowCount).toBe(47);Object.assign(args,{disposition:"DEMAND",evidenceDigest:frame.facts.attachmentOnlyIntent.proofDigest,sourceQuote:""});}
@@ -91,14 +98,21 @@ it.each([false,true])("47-line verified attachment complete lifecycle with indep
     const offers=await db.sourcingOfferVersion.findMany({where:{organizationId:org,enquiryId:id,status:"VALID",eligible:true},select:{id:true}});expect(offers).toHaveLength(47);
     Object.assign(args,{offerIds:offers.map(o=>o.id)});
    }
-   if(action==="prepare_customer_quotation"){expect(output).toMatchObject({ok:true,code:"COST_CANDIDATE_REQUIRES_RELEASE",data:{standardTotal:2256,unresolvedLines:0}});Object.assign(args,{planId:output.recordIds[0],inputHash:output.data.inputHash});}
-   if(action==="record_issued_quote_acceptance")Object.assign(args,{sourceVersion:output.data.sourceVersion,quoteNumber:output.data.quote.number,quoteVersion:output.data.quote.version});
+   if(action==="prepare_customer_quotation"){
+    expect(draftPacket).toMatchObject({eventId:e.id,sourceVersion:e.version,planId:expect.any(String),inputHash:expect.stringMatching(/^[0-9a-f]{64}$/)});
+    if(output?.code==="COST_CANDIDATE_REQUIRES_RELEASE")expect(output).toMatchObject({ok:true,recordIds:[draftPacket.planId],data:{inputHash:draftPacket.inputHash,standardTotal:2256,unresolvedLines:0}});
+    const candidate=await db.sourcingAllocationPlan.findFirstOrThrow({where:{organizationId:org,enquiryId:id,id:draftPacket.planId,inputHash:draftPacket.inputHash,status:"CANDIDATE"}});
+    expect(Number(candidate.standardTotal)).toBe(2256);expect(calls.filter(c=>c==="supplier_calculate_commercial_plan")).toHaveLength(1);
+    console.log("ATTACH47_DURABLE_CURRENT_PLAN",JSON.stringify({priorToolOutputPresent:!!output,exactCurrentCandidate:true,cost:2256,calculationCalls:1}));
+    Object.assign(args,{planId:draftPacket.planId,inputHash:draftPacket.inputHash});
+   }
+   if(action==="record_issued_quote_acceptance"){const source=output?.data?.sourceVersion?output.data:buyerPacket?.packet;expect(source?.sourceVersion).toBeTruthy();Object.assign(args,{sourceVersion:source.sourceVersion,quoteNumber:source.quote.number,quoteVersion:source.quote.version});}
    if(action==="prepare_purchase_approval"){
-    const receipt=output?.code==="EXACT_BUYER_ACCEPTANCE_RECORDED"?output.recordIds[0]:frame.facts.recent?.find((h:{event:string;action:string;code:string;ok:boolean})=>h.event===buyerEventId&&h.action==="record_issued_quote_acceptance"&&h.ok&&h.code==="EXACT_BUYER_ACCEPTANCE_RECORDED")?.refs[0];
+    const receipt=output?.code==="EXACT_BUYER_ACCEPTANCE_RECORDED"?output.recordIds[0]:buyerPacket?.acceptedReviewId??frame.facts.recent?.find((h:{event:string;action:string;code:string;ok:boolean})=>h.event===buyerEventId&&h.action==="record_issued_quote_acceptance"&&h.ok&&h.code==="EXACT_BUYER_ACCEPTANCE_RECORDED")?.refs[0];
     expect(receipt).toBeTruthy();Object.assign(args,{reviewId:receipt});
    }
    if(action==="wait"||action==="hold"){const dep=frame.waitDependencies?.find((x:{wakeOn:string})=>x.wakeOn===(phase==="request"?"SUPPLIER_REPLY_RECEIVED":"OWNER_DECISION_RECORDED"));calls.push(name);return response(name,dep?{dependencyId:dep.dependencyId,wakeOn:dep.wakeOn}:{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"});}
-   calls.push(name);return response(name,args);
+   calls.push(name);return response(name,args);}catch(error){console.error("ATTACH47_FIXTURE_SCRIPT_ERROR",error instanceof Error?error.message:String(error));throw error;}
   });
   const input=await ingestInboundMessage({channel:"EMAIL",externalMessageId:randomUUID(),from:buyer,to:sales,subject:"",body:"",nativeSalesOrigin:{provider:"GMAIL",address:sales,connectionId:boxes[0].id},attachments:[{filename:"Material Schedule.xlsx",buffer:bytes}]});
   const admitted=await processInboundMessage(input.messageId);expect(admitted.outcome).toBe("neutral_case_created");id=admitted.enquiryId!;

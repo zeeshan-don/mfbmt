@@ -3,7 +3,7 @@ import type {Prisma} from "@prisma/client";
 const stub=vi.hoisted(()=>({allocator:vi.fn(),authority:vi.fn()}));
 vi.mock("../src/lib/unattended/allocation",()=>({computeAllocationCandidate:stub.allocator}));
 vi.mock("../src/lib/procurement/signedOfferAuthority",()=>({partnerAuthorityState:stub.authority}));
-import {currentSupplierCommercialPreview,currentSupplierCostOfferIds} from "../src/lib/procurement/supplierCommercialEligibility";
+import {currentSupplierCommercialPreview,currentSupplierCostOfferIds,currentSupplierDraftPlanPacket} from "../src/lib/procurement/supplierCommercialEligibility";
 import {clarificationSent,clarificationCoversUnverifiedEvent} from "../src/lib/procurement/caseWait";
 import {currentBuyerSourcePacket} from "../src/lib/procurement/buyerEvent";
 const org="tenant",enquiryId="case",threadId="thread",replyId="reply";
@@ -25,6 +25,18 @@ it("allows a complete alternative basket, gates missing coverage, no usable tota
  plan.mockResolvedValue({id:"plan",inputHash:"hash",status:"CANDIDATE"});expect(await currentSupplierCommercialPreview(tx,org,enquiryId)).toEqual({inputHash:"hash",plan:{id:"plan",hash:"hash"}});
  plan.mockResolvedValue({id:"plan",inputHash:"old",status:"CANDIDATE"});expect(await currentSupplierCommercialPreview(tx,org,enquiryId)).toEqual({inputHash:"hash",plan:null});
  plan.mockResolvedValue({id:"plan",inputHash:"hash",status:"RELEASED"});stub.allocator.mockClear();expect(await currentSupplierCommercialPreview(tx,org,enquiryId)).toBeNull();expect(stub.allocator).not.toHaveBeenCalled();expect(create).not.toHaveBeenCalled();
+});
+it("reprojects the exact same-event current allocation after a lease restart, and never projects stale or already-bound plans",()=>{
+ const id="plan",hash="a".repeat(64),sourceVersion="b".repeat(64),eventId="supplier-event",currentPlan={id,hash},input={eventId,sourceVersion,receiptPlan:{id,hash},currentPlan,hasCurrentOffers:true};
+ expect(currentSupplierDraftPlanPacket(input)).toEqual({eventId,sourceVersion,planId:id,inputHash:hash});
+ // No ephemeral response or prior model history is required; only the exact
+ // current preview and durable same-event receipt can yield the packet.
+ expect(currentSupplierDraftPlanPacket({...input,receiptPlan:undefined})).toBeNull();
+ expect(currentSupplierDraftPlanPacket({...input,receiptPlan:{id,hash:"c".repeat(64)}})).toBeNull();
+ expect(currentSupplierDraftPlanPacket({...input,currentPlan:{id:"new-plan",hash}})).toBeNull();
+ expect(currentSupplierDraftPlanPacket({...input,currentPlan:null})).toBeNull();
+ expect(currentSupplierDraftPlanPacket({...input,hasCurrentOffers:false})).toBeNull();
+ expect(currentSupplierDraftPlanPacket({...input,boundQuote:"already-bound"})).toBeNull();
 });
 it("requires exact clarification history and sent provider ledger before hiding old incomplete source read",async()=>{
  const v="a".repeat(64),original={id:"event",kind:"PROCUREMENT_AGENT_REPLY",decisionJson:JSON.stringify({sourceVersion:v,threadId,replyId,requestId:"rfq"})};
