@@ -1,6 +1,6 @@
 import {createHash,randomUUID} from "node:crypto";
 import {resolve} from "node:path";
-import sharp from "sharp";
+import {pinnedRaster} from "./fixtures/pinned-raster/read";
 import {expect,it,vi} from "vitest";
 import {db,rawDb} from "../src/lib/db";
 import {runWithTenant} from "../src/lib/tenant";
@@ -20,9 +20,7 @@ const cardBody="Please quote the following:\nMaterial No: MW123\nDescription: "+
 type Fixture={id:string;body:string;files:{name:string;bytes:Buffer;missing?:boolean}[];positive?:"card"|"table";holdBeforeCase?:boolean;technicalConflict?:boolean};
 it("native one-poll named card and declared-count PNG table, exact separate rows; count and source ambiguity remain held",async()=>{
  expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
- const card=await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1750" height="440"><rect width="1750" height="440" fill="#fff"/>'+["Material No. MW123 Material List. "+title,"Description: "+title,"Unit: EA","End of material card."].map((l,i)=>'<text x="25" y="'+(68+96*i)+'" fill="#000" font-family="Arial" font-size="40">'+l+'</text>').join("")+'</svg>')).png().toBuffer();
- const make=async(second:string=rows[1][0])=>sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="660" height="220"><rect width="660" height="220" fill="#fff"/><g font-family="Arial" font-size="19" fill="#151515"><text y="42"><tspan x="24">Line</tspan><tspan x="98">Description</tspan><tspan x="504">Qty</tspan><tspan x="580">Unit</tspan></text><text y="101"><tspan x="26">1</tspan><tspan x="98">'+rows[0][0]+'</tspan><tspan x="505">26</tspan><tspan x="581">PCS</tspan></text><text y="159"><tspan x="26">2</tspan><tspan x="98">'+second+'</tspan><tspan x="505">60</tspan><tspan x="581">PCS</tspan></text></g></svg>')).png().toBuffer();
- const png=await make(),conflictDesc="M12 Hex Nut DIN 934 A4-80 or A2-70",conflict=await make(conflictDesc);
+ const card=pinnedRaster("card.png"),png=pinnedRaster("declared-table.png"),conflictDesc="M12 Hex Nut DIN 934 A4-80 or A2-70",conflict=pinnedRaster("declared-conflict.png");
  const cases:Fixture[]=[{id:"card",body:cardBody,files:[{name:"item-card.png",bytes:card}],positive:"card"},{id:"table",body:declare(2),files:[{name:"materials.png",bytes:png}],positive:"table"},{id:"count-high",body:declare(3),files:[{name:"materials.png",bytes:png}]},{id:"count-low",body:declare(1),files:[{name:"materials.png",bytes:png}]},{id:"wrong-name",body:declare(2),files:[{name:"other.png",bytes:png}]},{id:"extra-file",body:declare(2),files:[{name:"materials.png",bytes:png},{name:"item-card.png",bytes:card}]},{id:"missing-file",body:declare(2),files:[{name:"materials.png",bytes:png,missing:true}],holdBeforeCase:true},{id:"technical-conflict",body:declare(2),files:[{name:"materials.png",bytes:conflict}],technicalConflict:true}];
  const org=(await rawDb.organization.create({data:{slug:"native-count-"+randomUUID(),name:"Synthetic declared raster fixture"}})).id,sales="sales@count-fixture.invalid",proc="proc@count-fixture.invalid",buyer="buyer@count-fixture.invalid",now=Date.now();
  const byEvent=new Map<string,Fixture>(),actions=new Map<string,string[]>(),unexpected:string[]=[],returned:unknown[]=[];

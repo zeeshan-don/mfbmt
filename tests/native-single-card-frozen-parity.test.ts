@@ -1,6 +1,6 @@
 import {createHash,randomUUID} from "node:crypto";
 import {resolve} from "node:path";
-import sharp from "sharp";
+import {pinnedRaster} from "./fixtures/pinned-raster/read";
 import {expect,it,vi} from "vitest";
 import {db,rawDb} from "../src/lib/db";
 import {runWithTenant} from "../src/lib/tenant";
@@ -17,8 +17,8 @@ const sha=(b:Buffer)=>createHash("sha256").update(b).digest("hex");
 // integrated-single-card-demand suite, without invoking its retired worker.
 it.each(["positive","missing-quantity","spec-conflict"] as const)("native signed Sales named material-card evidence parity: %s",async mode=>{
  expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
- const title="Hex Bolt M8X18MM SS316 DIN 933",material=mode==="spec-conflict"?"Hex Bolt M9X18MM SS316 DIN 933":title;
- const bytes=await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1750" height="440"><rect width="1750" height="440" fill="#fff"/>'+["Material No. MW123 Material List. "+title,"Description: "+material,"Unit: EA","End of material card."].map((line,i)=>'<text x="25" y="'+(68+96*i)+'" fill="#000" font-family="Arial" font-size="40">'+line+'</text>').join("")+'</svg>')).png().toBuffer();
+ const title="Hex Bolt M8X18MM SS316 DIN 933";
+ const bytes=pinnedRaster(mode==="spec-conflict"?"card-conflict.png":"card.png");
  const body="Please quote the following:\nMaterial No: MW123\nDescription: "+title+"\n"+(mode==="missing-quantity"?"":"Qty: 17 Nos\n")+"Attachment: item-card.png",digest=sha(bytes),filename="item-card.png";
  const org=(await rawDb.organization.create({data:{slug:"single-card-native-"+randomUUID(),name:"Synthetic card fixture"}})).id;
  const sales="sales@native-card.invalid",buyer="known-buyer@native-card.invalid",mid="<"+mode+"@native-card.invalid>",id="card-"+mode,now=Date.now();

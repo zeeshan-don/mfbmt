@@ -1,6 +1,6 @@
 import {randomUUID,createHash} from "node:crypto";
 import {resolve} from "node:path";
-import sharp from "sharp";
+import {pinnedRaster} from "./fixtures/pinned-raster/read";
 import {expect,it,vi} from "vitest";
 import {db,rawDb} from "../src/lib/db";
 import {runWithTenant} from "../src/lib/tenant";
@@ -16,7 +16,6 @@ import {getRecordedTransportMessages,resetRecordedTransportMessages} from "../sr
 const sha=(b:Buffer)=>createHash("sha256").update(b).digest("hex");
 const cover="Hello, please quote your best price for the attached items.";
 const desc="M12 x 50 Hex Bolt DIN 933 A2-70";
-const layouts=["1 | "+desc+" | 46 PCS","1 | 46 | PCS | "+desc];
 
 it("recognizes only the authored short attached-items quote request",()=>{
  expect(explicitSingleRasterRequest(cover)).toBe(true);
@@ -37,12 +36,10 @@ it("authorizes the exact sole original from current Sales intake, then accepts o
    await db.sourcingPolicy.create({data:{organizationId:org,commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:false}});
    const policy=deriveIntakePolicy({sales,procurement:null,whatsapp:null,caseCalls:24,monthlyAed:50,research:false,outreach:false})!;
    await db.appSetting.create({data:{organizationId:org,key:"procurement.agent.v1",value:JSON.stringify({...policy,agentFirst:{...policy.agentFirst,governor:false}})}});
-   for(const [index,layout,spaced,mode] of [[0,layouts[0],true,"default"],[0,layouts[0],false,"default"],[1,layouts[1],true,"default"],[1,layouts[1],false,"default"],[0,layouts[0],true,"disabled"],[0,layouts[0],true,"invalid"]] as const){
+   for(const [index,spaced,mode] of [[0,true,"default"],[0,false,"default"],[1,true,"default"],[1,false,"default"],[0,true,"disabled"],[0,true,"invalid"]] as const){
     vi.stubEnv("OCR_PROVIDER",mode==="disabled"?"none":"auto");vi.stubEnv("OCR_LANG_PATH",undefined);vi.stubEnv("ARGUS_LOCAL_TABLE_OCR_DATA",mode==="invalid"?"https://example.invalid/eng.traineddata":undefined);
     const success=spaced&&mode==="default";expect(nativeTableLanguagePath()).toBe(mode==="default"?resolve("eng.traineddata"):undefined);
-    const cells=layout.split(" | "),x=cells.length===3?[40,178,890]:[40,178,315,540],pipes=cells.length===3?[120,830]:[120,250,450];
-    const content=spaced?'<svg xmlns="http://www.w3.org/2000/svg" width="1300" height="240"><rect width="1300" height="240" fill="white"/><g font-family="Arial" font-size="34" fill="black">'+cells.map((t,i)=>'<text x="'+x[i]+'" y="125">'+t+'</text>').join("")+pipes.map(v=>'<text x="'+v+'" y="125">|</text>').join("")+"</g></svg>":'<svg width="850" height="500"><rect width="850" height="500" fill="white"/><text x="25" y="100" font-size="20">'+layout+'</text></svg>';
-    const bytes=await sharp(Buffer.from(content)).png().toBuffer(),externalMessageId=randomUUID();
+    const bytes=pinnedRaster(spaced?`pipe-${index}.png`:`cramped-${index}.png`),externalMessageId=randomUUID();
     const packet={channel:"EMAIL" as const,externalMessageId,from:buyer,to:sales,subject:"RFQ",body:cover,nativeSalesOrigin:{provider:"GMAIL" as const,address:sales,connectionId:route.id},attachments:[{filename:"attached-rfq-schedule.png",buffer:bytes}]};
     const msg=await ingestInboundMessage(packet),made=await processInboundMessage(msg.messageId);
     expect(made.outcome).toBe("neutral_case_created");const id=made.enquiryId!;

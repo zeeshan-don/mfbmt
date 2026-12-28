@@ -1,5 +1,6 @@
 import {createHash,randomUUID} from "node:crypto";
 import {resolve} from "node:path";
+import {pinnedRaster} from "./fixtures/pinned-raster/read";
 import sharp from "sharp";
 import {expect,it,vi} from "vitest";
 import {db,rawDb} from "../src/lib/db";
@@ -20,15 +21,13 @@ const cardBody="Please quote the following:\nMaterial No: MW123\nDescription: "+
 type Fixture={id:string;body:string;files:{name:string;bytes:Buffer;missing?:boolean}[];positive?:"card"|"table";maybeNoCase?:boolean;card?:boolean;qty?:number;second?:string;amount?:string;unit?:string};
 it("native visual source robustness corpus retains exact known card and table, rejects unsafe literal/geometry/transport variants",async()=>{
  expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.ARGUS_TRANSPORT).toBe("recording");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");
- const makeCard=async(material:string=title)=>sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1750" height="440"><rect width="1750" height="440" fill="#fff"/>'+["Material No. MW123 Material List. "+title,"Description: "+material,"Unit: EA","End of material card."].map((l,i)=>'<text x="25" y="'+(68+96*i)+'" fill="#000" font-family="Arial" font-size="40">'+l+'</text>').join("")+'</svg>')).png().toBuffer();
- const make=async(second:string=rows[1][0],amount="60",unit="PCS")=>sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="700" height="220"><rect width="700" height="220" fill="#fff"/><g font-family="Arial" font-size="19" fill="#151515"><text y="42"><tspan x="24">Line</tspan><tspan x="98">Description</tspan><tspan x="557">Qty</tspan><tspan x="621">Unit</tspan></text><text y="101"><tspan x="26">1</tspan><tspan x="98">'+rows[0][0]+'</tspan><tspan x="557">26</tspan><tspan x="621">PCS</tspan></text><text y="159"><tspan x="26">2</tspan><tspan x="98">'+second+'</tspan><tspan x="557">'+amount+'</tspan><tspan x="621">'+unit+'</tspan></text></g></svg>')).png().toBuffer();
- const png=await make(),conflictDesc="M12 Hex Nut DIN 934 A4-80 or A2-70",card=await makeCard(),different=await makeCard("Hex Bolt M9X18MM SS316 DIN 933"),cardFile={name:"item-card.png",bytes:card},table=(bytes:Buffer)=>[{name:"materials.png",bytes}];
+ const png=pinnedRaster("robust-table.png"),conflictDesc="M12 Hex Nut DIN 934 A4-80 or A2-70",card=pinnedRaster("card.png"),different=pinnedRaster("card-conflict.png"),cardFile={name:"item-card.png",bytes:card},table=(bytes:Buffer)=>[{name:"materials.png",bytes}];
  const cases:Fixture[]=[
  {id:"table-clear",body:declare(2),files:table(png),positive:"table"},
  {id:"count-high",body:declare(3),files:table(png)},{id:"count-low",body:declare(1),files:table(png)},
- {id:"unknown-unit",body:declare(2),files:table(await make(rows[1][0],"60","BTLX")),unit:"BTLX"},
- {id:"quantity-range",body:declare(2),files:table(await make(rows[1][0],"6-9")),amount:"6-9"},
- {id:"technical-conflict",body:declare(2),files:table(await make(conflictDesc)),second:conflictDesc},
+ {id:"unknown-unit",body:declare(2),files:table(pinnedRaster("robust-unknown-unit.png")),unit:"BTLX"},
+ {id:"quantity-range",body:declare(2),files:table(pinnedRaster("robust-quantity-range.png")),amount:"6-9"},
+ {id:"technical-conflict",body:declare(2),files:table(pinnedRaster("robust-conflict.png")),second:conflictDesc},
  {id:"soft-focus",body:declare(2),files:table(await sharp(png).blur(4.7).png().toBuffer())},
  {id:"crop-final-row",body:declare(2),files:table(await sharp(png).extract({left:0,top:0,width:700,height:118}).png().toBuffer())},
  {id:"sideways",body:declare(2),files:table(await sharp(png).rotate(90).png().toBuffer())},

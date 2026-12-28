@@ -1,0 +1,5 @@
+# Synthetic raster originals
+
+These files preserve the exact pre-existing test SVG renders (Windows, sharp 0.34.5/libvips 8.17.3, Arial) used by the named-card, printed separators, paired-image and declared-table regressions. They contain only the existing fictional product names, not customer material. The Linux font substitution changed source pixels for identical SVG text, so tests now read the same immutable bytes on every host. Expected OCR results and production proof rules are unchanged. See `manifest.json` for source SHA-256 and byte lengths. The `card.png` SHA is identical to the previously passing recorded Windows source receipt.
+
+`pipe-0/1` preserve both spaced three/four-field layouts; the worker variant rendered the same bytes. `cramped-0/1` and `compact-negative` preserve the existing ambiguous separator negatives. The mixed/incorrect card, pair duplicate, declared/robust conflict, unknown unit and quantity range cases retain their exact separate input bytes. Blur, crop, rotation, JPEG mislabeled and trailing-byte negatives still transform the original robust table in the tests. Do not regenerate per platform or use OCR output as source evidence.

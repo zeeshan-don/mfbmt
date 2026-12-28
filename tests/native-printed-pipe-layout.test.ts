@@ -1,6 +1,6 @@
 import {createHash} from "node:crypto";
 import {resolve} from "node:path";
-import sharp from "sharp";
+import {pinnedRaster} from "./fixtures/pinned-raster/read";
 import {expect,it} from "vitest";
 import {bindCaseRasterRows} from "../src/lib/procurement/caseRasterRows";
 import {readIntactLocalRaster} from "../src/lib/workflow/retainedTableObservation";
@@ -41,23 +41,20 @@ it("rejects OCR pass disagreement, low confidence and false model quantity even 
  expect(bind(layouts[1],layouts[1],96,{...proposal,rows:[{...proposal.rows[0],quantityText:"48"}]})).toBeNull();
 });
 it.each(layouts)("reads both explicitly separated layouts from actual original raster bytes with independent local OCR: %s",async text=>{
- const fields=text.split(" | "),cells=fields.length===3?[{x:40,text:fields[0]},{x:120,text:"|"},{x:178,text:fields[1]},{x:830,text:"|"},{x:890,text:fields[2]}]:[{x:40,text:fields[0]},{x:120,text:"|"},{x:178,text:fields[1]},{x:250,text:"|"},{x:315,text:fields[2]},{x:450,text:"|"},{x:540,text:fields[3]}];
- const words=cells.map(c=>'<text x="'+c.x+'" y="125">'+c.text+'</text>').join("");
- const raw=await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1300" height="240"><rect width="1300" height="240" fill="white"/><g font-family="Arial" font-size="34" fill="black">'+words+'</g></svg>')).png().toBuffer();
+ const raw=pinnedRaster(text===layouts[0]?"pipe-0.png":"pipe-1.png");
  const data=await readIntactLocalRaster({id,messageId:"m",sha256:sha(raw),sizeBytes:raw.length,storagePath:"sole-local-test"},async()=>raw,"PNG",resolve("eng.traineddata"),true);
  expect(data).toBeTruthy();const r=bindCaseRasterRows(data!.passes,{width:data!.receipt.width,height:data!.receipt.height,scale:data!.scale},id,v,proposal);
  expect(r,data!.passes.map(p=>p.tsv.split("\n").filter(l=>l.startsWith("5\t")).map(l=>l.split("\t").slice(-2).join(":")).join(" ")).join(" / ")).toHaveLength(1);
  expect(r?.[0].cells).toEqual(["1",description,"46","PCS"]);
 },85000);
 it("keeps a cramped original whose separator merges into other glyphs safely held",async()=>{
- const text=layouts[1];
- const raw=await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1300" height="240"><rect width="1300" height="240" fill="white"/><text x="40" y="125" font-family="Arial" font-size="32" fill="black">'+text+'</text></svg>')).png().toBuffer();
+ const raw=pinnedRaster("compact-negative.png");
  const data=await readIntactLocalRaster({id,messageId:"m",sha256:sha(raw),sizeBytes:raw.length,storagePath:"sole-local-test"},async()=>raw,"PNG",resolve("eng.traineddata"),true);
  expect(data).toBeTruthy();
  expect(bindCaseRasterRows(data!.passes,{width:data!.receipt.width,height:data!.receipt.height,scale:data!.scale},id,v,proposal)).toBeNull();
 },85000);
 it.each(layouts)("records the original cramped 850x500 fixture without inventing separators: %s",async text=>{
- const raw=await sharp(Buffer.from(`<svg width="850" height="500"><rect width="850" height="500" fill="white"/><text x="25" y="100" font-size="20">${text}</text></svg>`)).png().toBuffer();
+ const raw=pinnedRaster(text===layouts[0]?"cramped-0.png":"cramped-1.png");
  const data=await readIntactLocalRaster({id,messageId:"m",sha256:sha(raw),sizeBytes:raw.length,storagePath:"sole-local-test"},async()=>raw,"PNG",resolve("eng.traineddata"),true);
  expect(data).toBeTruthy();
  const tokens=data!.passes.map(p=>p.tsv.split("\n").filter(l=>l.startsWith("5\t")).map(l=>l.split("\t").slice(-2).join(":")).join(" "));

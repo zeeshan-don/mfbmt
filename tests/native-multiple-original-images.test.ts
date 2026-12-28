@@ -1,5 +1,6 @@
 import {createHash,randomUUID} from "node:crypto";
 import {resolve} from "node:path";
+import {pinnedRaster} from "./fixtures/pinned-raster/read";
 import sharp from "sharp";
 import {expect,it,vi} from "vitest";
 import {db,rawDb} from "../src/lib/db";
@@ -8,18 +9,13 @@ import {saveMailboxConnection} from "../src/lib/email/mailboxes";
 import {syncEmailIntake} from "../src/lib/email/sync";
 import {runNextJob} from "../src/lib/workflow/process";
 const hash=(b:Buffer)=>createHash("sha256").update(b).digest("hex");
-type Product=readonly [string,string,string];
-const make=async(rows:readonly Product[])=>{
- const content=[["Line","Description","Qty","Unit"],...rows.map((r,i)=>[String(i+1),...r])];
- const svg='<svg xmlns="http://www.w3.org/2000/svg" width="680" height="210"><rect width="680" height="210" fill="#fff"/><g fill="#111" font-family="Arial" font-size="20">'+content.map((r,i)=>'<text y="'+(40+60*i)+'">'+r.map((v,k)=>'<tspan x="'+[22,98,528,605][k]+'">'+v+'</tspan>').join("")+'</text>').join("")+'</g></svg>';
- return sharp(Buffer.from(svg)).jpeg({quality:96,chromaSubsampling:"4:4:4"}).toBuffer();
-};
+
 it("real Gmail adapter and native model tool menu accept only two explicitly requested independent locally verified image tables; overlap and reference remain held",async()=>{
  expect(new URL(process.env.DATABASE_URL!).hostname).toBe("127.0.0.1");expect(process.env.NODE_OPTIONS).toContain("integration-net-fence");expect(process.env.ARGUS_TRANSPORT).toBe("recording");
  const productsA=[["Copper Pipe Clamp","34","PCS"],["Rubber Flat Washer","72","PCS"]] as const;
  const productsB=[["Steel Gate Valve","12","PCS"],["Brass Hose Nipple","27","PCS"]] as const;
  const productsDup=[["Copper Pipe Clamp","35","PCS"],["Brass Hose Nipple","27","PCS"]] as const;
- const a=await make(productsA),b=await make(productsB),duplicate=await make(productsDup);
+ const a=pinnedRaster("pair-A.jpg"),b=pinnedRaster("pair-B.jpg"),duplicate=pinnedRaster("pair-duplicate.jpg");
  const names=["schedule-one.jpg","schedule-two.jpg"];
  const blankA=await sharp({create:{width:550,height:220,channels:3,background:"#fff"}}).png().toBuffer(),blankB=await sharp({create:{width:350,height:330,channels:3,background:"#ddd"}}).png().toBuffer();
  const now=Date.now();
