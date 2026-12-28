@@ -1,5 +1,4 @@
 import {createHash} from "node:crypto";
-import {Prisma} from "@prisma/client";
 import {db} from "../../src/lib/db";
 import {lockCommercialEnquiry} from "../../src/lib/commercial/enquiryLock";
 const sha=(b:Buffer|string)=>createHash("sha256").update(b).digest("hex");
@@ -49,7 +48,7 @@ export async function reconcileRealContinuationDeniedReservation(a:{org:string;i
   const outboundPasses=pe.filter(x=>x.type==="NATIVE_OUTBOUND_GOVERNOR_RESULT"&&x.ok===true&&x.decision==="PASS"&&x.model==="gpt-6.3-astra"&&x.usageReconciled===true);
   if(outboundPasses.length!==5||new Set(outboundPasses.map(x=>x.digest)).size!==5)return false;
   const [quote,approvals,stock,bills,orders,purchases,messages]=await Promise.all([
-   tx.customerQuotation.findMany({where:{organizationId:org,enquiryId:id},include:{items:true}}),tx.approval.findMany({where:{organizationId:org,enquiryId:id}}),tx.stockReservation.findMany({where:{organizationId:org,enquiryItem:{enquiryId:id}}}),tx.billableEnquiryUsage.count({where:{organizationId:org,enquiryId:id}}),tx.salesOrder.count({where:{organizationId:org,enquiryId:id}}),tx.purchaseOrder.count({where:{organizationId:org,enquiryId:id}}),tx.sourcingMessage.findMany({where:{organizationId:org,enquiryId:id}})
+   tx.customerQuotation.findMany({where:{organizationId:org,enquiryId:id},include:{items:true}}),tx.approval.findMany({where:{organizationId:org,enquiryId:id}}),tx.stockReservation.findMany({where:{organizationId:org,quotationId:sealed.quotations[0].id}}),tx.billableEnquiryUsage.count({where:{organizationId:org,enquiryId:id}}),tx.salesOrder.count({where:{organizationId:org,enquiryId:id}}),tx.purchaseOrder.count({where:{organizationId:org,salesOrder:{enquiryId:id}}}),tx.sourcingMessage.findMany({where:{organizationId:org,enquiryId:id}})
   ]);
   if(quote.length!==1||quote[0].status!=="SENT"||quote[0].id!==sealed.quotations[0].id||quote[0].providerMessageId!==sealed.quotations[0].providerMessageId||quote[0].items.length!==7||!near(Number(quote[0].total),471.24)||approvals.length!==1||approvals[0].type!=="CUSTOMER_QUOTATION"||approvals[0].status!=="APPROVED"||stock.length!==3||stock.some(r=>r.status!=="ACTIVE")||bills!==1||orders!==0||purchases!==0||messages.length!==sealed.outbound.length||messages.filter(x=>x.kind==="PROCUREMENT_AGENT_BUYER"&&x.status==="RECEIVED").length!==1||messages.filter(x=>x.status==="SENT").length!==5)return false;
   if(await tx.outboundMessage.count({where:{organizationId:org,status:{in:["UNKNOWN","SENDING"]}}}))return false;
