@@ -98,6 +98,28 @@ export async function dispatchBuyerClarification(org:string,enquiryId:string,mes
 
 
 
+/** Reconcile only an authoritative, claim-settled delivery for the exact saved intent.
+ * This never invokes a transport, reissues a review or widens a permission. */
+export async function recoverConfirmedBuyerClarification(tx:Tx,org:string,enquiryId:string,sourceId:string,version:string,snapshot:string){
+ const out=await tx.outboundMessage.findFirst({where:{organizationId:org,operationKey:op(enquiryId),kind:"BUYER_CLARIFICATION",channel:"EMAIL",relatedType:"Enquiry",relatedId:enquiryId}});
+ if(!out||out.status!=="SENT"||out.attempts!==1||out.maxAttempts!==1||out.claimToken||out.leaseExpiresAt||out.reconciledAt||out.lastError||!out.providerMessageId?.trim()||!out.providerThreadId?.trim()||!out.sentAt)return null;
+ const msg=await tx.sourcingMessage.findFirst({where:{organizationId:org,enquiryId,kind:"BUYER_CLARIFICATION",operationKey:op(enquiryId),outboundMessageId:out.id}});
+ if(!msg||!["BUYER_CLARIFICATION_PENDING","SENT"].includes(msg.status))return null;
+ const c=await current(tx,{org,enquiryId,outboundId:out.id,messageId:msg.id});
+ if(!c||c.r.sourceId!==sourceId||c.r.sourceVersion!==version||snapshot!==hash([sourceId,version,c.p.generation,out.recipient,c.r.lines]))return null;
+ const token=hash([org,enquiryId,sourceId,version,snapshot]).slice(0,32);
+ if(out.subject!=="Clarification needed for your quotation request [ARGUS-CLARIFY:"+token+"]"||out.sentAt<out.createdAt||out.sentAt>=new Date(c.r.expiresAt))return null;
+ const d=parseJson<typeof c.meta & {outboundGovernor?:{digest:string;reviewer:string;result:{ok:boolean}}}>(msg.decisionJson,{});
+ if(JSON.stringify(d.buyerClarification)!==JSON.stringify(c.r)||d.senderAddress!==c.p.mailboxAddress||d.mailboxRole!=="SALES"||d.outboundGovernor?.reviewer!==nativeOutboundReviewerTag||d.outboundGovernor.result?.ok!==true||d.outboundGovernor.digest!==outboundGovernorDigest(reviewInput(c)))return null;
+ if(await tx.outboundMessage.count({where:{organizationId:org,providerMessageId:out.providerMessageId,id:{not:out.id}}}))return null;
+ if(msg.status==="SENT"&&(msg.providerMessageId!==out.providerMessageId||msg.providerThreadId!==out.providerThreadId||msg.sentAt?.getTime()!==out.sentAt.getTime()))return null;
+ if(msg.status==="BUYER_CLARIFICATION_PENDING"){
+  if(msg.providerMessageId||msg.providerThreadId||msg.sentAt)return null;
+  const changed=await tx.sourcingMessage.updateMany({where:{organizationId:org,enquiryId,id:msg.id,status:"BUYER_CLARIFICATION_PENDING",updatedAt:msg.updatedAt},data:{status:"SENT",providerMessageId:out.providerMessageId,providerThreadId:out.providerThreadId,sentAt:out.sentAt}});
+  if(changed.count!==1)throw Error("BUYER_CLARIFICATION_RECOVERY_CHANGED");
+ }
+ return msg.id;
+}
 /** Waiting proof does not authorize transmission. Partial authenticated evidence
  * leaves only unresolved fields pending until the original deadline. */
 export async function buyerClarificationWaitState(tx:Tx,org:string,enquiryId:string,sourceVersion:string){

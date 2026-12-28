@@ -78,7 +78,24 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    const v1=decodeExistingResponsesState((await setting(tx,tenant,machineKey(j.enquiryId)))?.value);
    if(!m||!v1||v1.sourceVersion!==m.version)return "CORRUPT_OWNERSHIP" as const;
    if(m.claim&&!m.held){const p=m.pending;const live=p?await tx.backgroundJob.count({where:{id:p.job,organizationId:tenant,status:"PROCESSING",attempts:p.attempt,leaseExpiresAt:{gt:new Date()}}}):0;
-    const action=recovery(p,!!live);if(action!=="BUSY"){
+    let action=recovery(p,!!live);
+    // The only effect auto-reconciled here is an exact already-confirmed buyer clarification.
+    // An unfinished, unknown or mismatched delivery remains on the existing safety hold.
+    if(action==="HOLD_EFFECT"&&p?.stage==="EXECUTING"&&p.decision?.issue===null&&p.decision.calls.length===1&&modelMatch("gpt-6.2-sol",p.decision.returnedModel)){
+     const call=p.decision.calls[0],args=z.object({caseEventId:z.string(),caseSourceVersion:z.string(),snapshot:z.string().regex(/^[a-f0-9]{64}$/)}).strict().safeParse(parseJson(call.arguments,null));
+     if(call.name==="request_send_buyer_clarification"&&args.success&&args.data.caseSourceVersion===m.version){
+      const a=args.data,intent=hash(JSON.stringify([tenant,j.enquiryId,a.caseEventId,a.caseSourceVersion,call.name,{snapshot:a.snapshot}])),ck="procurement.case.effect.v2:"+intent;
+      const marker=parseJson<{claim?:string;done?:boolean}>((await setting(tx,tenant,ck))?.value??null,{});
+      if(marker.done===false&&marker.claim===m.claim){
+       const service=await import("./nativeBuyerClarification"),id=await service.recoverConfirmedBuyerClarification(tx,tenant,j.enquiryId,a.caseEventId,a.caseSourceVersion,a.snapshot);
+       if(id){p.stage="FINISHED";p.receipt={event:a.caseEventId,version:a.caseSourceVersion,action:"send_buyer_clarification",code:"BUYER_CLARIFICATION_SENT",ok:true,refs:[id]};await write(tx,tenant,ck,{done:true,code:p.receipt.code,refs:[id]});
+        const wait=await service.buyerClarificationWaitState(tx,tenant,j.enquiryId,m.version);if(wait?.dependency&&Date.parse(wait.dependency.dueAt??"")>Date.now())await enqueueJob({type:"EXTRACT_ENQUIRY",payload:{enquiryId:j.enquiryId},idempotencyKey:"case-buyer-clarification-deadline:"+wait.dependency.dependencyId,runAfter:new Date(wait.dependency.dueAt!)},tx);
+        action="COMMIT_RECEIPT";
+       }
+      }
+     }
+    }
+    if(action!=="BUSY"){
      if(action==="CLEAR"||action==="REUSE_DECISION"||action==="COMMIT_RECEIPT"){
       if(action==="REUSE_DECISION")m.restore=p;
       if(action==="COMMIT_RECEIPT"&&p?.receipt){rememberFile(m,p.receipt.file);m.history=[...m.history,p.receipt].slice(-96);m.last=p.receipt.code;if(p.receipt.ok&&p.receipt.action==="read_customer_acceptance"){m.reads??={};m.reads[p.receipt.event]=p.receipt.version}}
