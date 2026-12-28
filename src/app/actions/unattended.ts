@@ -90,13 +90,19 @@ export async function reconcileArgusMessageAction(formData: FormData) {
   if (!messageId || (resolution !== "CONFIRMED_SENT" && resolution !== "CONFIRMED_NOT_SENT")) {
     redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}error=invalid-reconcile`);
   }
-  await reconcileUncertainSourcingMessage({
-    messageId,
-    resolution,
-    actorId: user.id,
-    actorLabel: user.name ?? user.email ?? "Owner",
-    note: "Reconciled from the enquiry page.",
-  });
+  try {
+    await reconcileUncertainSourcingMessage({
+      messageId,
+      resolution,
+      actorId: user.id,
+      actorLabel: user.name ?? user.email ?? "Owner",
+      note: "Reconciled from the enquiry page.",
+    });
+  } catch (error) {
+    const held = error instanceof Error && error.message.startsWith("The exact provider receipt for this purchase is not independently available.");
+    if (!held) throw error;
+    redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}error=${encodeURIComponent("The purchase delivery is still uncertain. Its exact provider receipt is required; nothing was resent or marked sent.")}`);
+  }
   revalidateOrgPath(user.organizationId, returnTo.split(/[?#]/, 1)[0]);
   redirect(`${returnTo}${returnTo.includes("?") ? "&" : "?"}saved=reconciled`);
 }

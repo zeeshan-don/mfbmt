@@ -73,6 +73,13 @@ export async function recoverModelUncertainCase(input: OwnerRecoveryInput): Prom
     const row = await tx.appSetting.findUnique({ where: { organizationId_key: { organizationId, key: caseKey(input.enquiryId) } }, select: { value: true } });
     const memory = parseJson<CaseMemory | null>(row?.value ?? null, null);
     if (!memory) return { ok: false, code: "NOT_AGENT_CASE", error: "This enquiry is not an agent-first case." };
+    // Check all listed messages before any reconciliation write. The generic
+    // owner recovery cannot turn an uncertain native supplier purchase into a
+    // commitment or release it for another send on an attestation alone.
+    if(reconciliations.length){
+      const ids=reconciliations.map(r=>r.outboundMessageId),nativePurchase=await tx.outboundMessage.findFirst({where:{organizationId,id:{in:ids},operationKey:{startsWith:"supplier-po:"}},select:{id:true}}),linked=await tx.sourcingMessage.findFirst({where:{organizationId,enquiryId:input.enquiryId,outboundMessageId:{in:ids},kind:"CUSTOMER_PO"},select:{id:true}});
+      if(nativePurchase||linked)return {ok:false,code:"EXACT_PURCHASE_RECEIPT_REQUIRED",error:"The exact provider receipt for the uncertain supplier purchase is required. No commitment was marked sent or released for retry."};
+    }
     const priorHold = memory.held ? String(memory.last ?? "HELD") : "NOT_HELD";
     if (!memory.held || !RELEASABLE_HOLDS.has(priorHold)) return { ok: false, code: "NOT_MODEL_UNCERTAIN", error: "Only a case held as MODEL_UNCERTAIN can be released here (current: " + priorHold + ")." };
 

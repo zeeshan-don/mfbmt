@@ -311,6 +311,9 @@ export async function reconcileOutbound(input: {
   const organizationId = await requireTenantId();
   const row = await rawDb.outboundMessage.findFirst({ where: { id: input.id, organizationId } });
   if (!row) return { ok: false, error: "Outbound message not found in this organization." };
+  // Native supplier commitments require the exact machine-owned PO receipt.
+  // A typed provider ID or operator note never authorizes this generic path.
+  if(row.operationKey.startsWith("supplier-po:")||await rawDb.sourcingMessage.count({where:{organizationId,outboundMessageId:row.id,kind:"CUSTOMER_PO"}}))return {ok:false,error:"The exact provider receipt for this purchase is required. The uncertain purchase remains held."};
   // A live SENDING claim may still have a provider request in flight. Letting a
   // human mark it NOT_SENT here would allow a second worker to transmit while
   // the first call is still running. Only an UNKNOWN (lease already expired or

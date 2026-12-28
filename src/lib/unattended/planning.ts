@@ -66,6 +66,7 @@ import { supervise } from "../supervisor";
 import { governorEnabled } from "../ai/governor";
 import { outboundGovernorDigest, verifyOutboundDraft, type OutboundGovernorInput, type DispatchReview } from "./outboundGovernor";
 import {nativeOutboundReviewRequired,nativeOutboundReviewer,nativeOutboundReviewerTag} from "../procurement/nativeOutboundGovernor";
+import {nativePoReviewProof,nativePoTransportOnlyFixture,settleNativePurchaseReceipt,type NativePurchasePreparedReceipt} from "../procurement/nativePoSettlement";
 
 import { isRequestedOptionsCandidate, sourceBackedOptions, type RequestedOptions } from "../workflow/sourceBackedOptions";
 
@@ -1109,6 +1110,22 @@ type PreparedCommercialDispatch = {
   issuedShipmentAuthority?:{digest:string;snapshot:unknown};
 };
 
+function nativePurchasePrepared(p:PreparedCommercialDispatch):NativePurchasePreparedReceipt|null{
+  return p.approval?.type==="SUPPLIER_PO"&&p.governorEvidence?{approval:p.approval,html:p.html,attachmentHashes:p.attachmentHashes,governorEvidence:p.governorEvidence,...(p.issuedShipmentAuthority?{issuedShipmentAuthority:p.issuedShipmentAuthority}:{})}:null;
+}
+/** Legacy interruption recovery: no provider access and no new review. The
+ * existing owned SENT ledger must already hold a complete provider receipt;
+ * the exact approved document and independent original review must still bind. */
+async function recoverOwnedNativePurchaseReceipt(message:DispatchMessage,policy:SourcingPolicyRecord|null,actor?:{id:string;label:string}){
+  if(message.kind!=="CUSTOMER_PO"||!["SENDING","UNCERTAIN"].includes(message.status)||!message.outboundMessageId)return false;
+  const ledger=await db.outboundMessage.findFirst({where:{organizationId:message.organizationId,id:message.outboundMessageId,operationKey:message.operationKey,kind:"PURCHASE_ORDER",channel:"EMAIL",relatedType:"Enquiry",relatedId:message.enquiryId,status:"SENT",sentAt:{not:null},providerMessageId:{not:null},providerThreadId:{not:null},reconciledAt:null,claimToken:null,leaseExpiresAt:null,lastError:null}});
+  if(!ledger?.providerMessageId||!ledger.providerThreadId||!ledger.sentAt)return false;
+  const prepared=await prepareCommercialDispatch(message,policy),p=prepared.ok?nativePurchasePrepared(prepared):null;if(!p)return false;
+  const simulated=(await import("../procurement/durableOutreachGrant")).preliminaryRecordingEnvironment()&&[message.senderAddress,message.recipient].every(a=>a?.endsWith(".test"));
+  const result=await settleNativePurchaseReceipt({message,prepared:p,receipt:{providerMessageId:ledger.providerMessageId,providerThreadId:ledger.providerThreadId,sentAt:ledger.sentAt,simulated,detail:"Recovered from the exact existing machine-owned SENT ledger."},recover:true,...(actor?{actorId:actor.id,actorLabel:actor.label}:{})}).catch(()=>false);
+  if(result)await recordPurchasePriceHistory({organizationId:message.organizationId,purchaseOrderId:p.approval.entityId}).catch(()=>undefined);
+  return result;
+}
 const changedCommercialRecipient = "The document recipient changed or was removed. Review the document and approve again.";
 
 function matchesCommercialRecipient(queued: string, current: string | null | undefined): boolean {
@@ -1811,6 +1828,7 @@ export async function dispatchPendingForEnquiry(
            WHERE id = ${message.outboundMessageId} AND "organizationId" = ${message.organizationId} LIMIT 1
         `
       : [];
+    if(message.kind==="CUSTOMER_PO"&&outbound[0]?.status==="SENT"&&await recoverOwnedNativePurchaseReceipt(message,policy)){skipped+=1;continue;}
     const lease = outbound[0]?.leaseExpiresAt;
     let outcomeUncertain = outbound[0]?.status === "UNKNOWN";
     if (!outcomeUncertain && outbound[0]?.status === "SENDING" && lease && lease.getTime() <= Date.now()) {
@@ -2158,6 +2176,17 @@ export async function dispatchPendingForEnquiry(
       else uncertain += 1;
       continue;
     }
+    if(message.kind==="CUSTOMER_PO"&&outcome.outcome==="SENT"){
+      const p=nativePurchasePrepared(prepared),poClaim="poClaim" in claim?claim.poClaim:undefined;
+      if(p&&poClaim&&outcome.providerMessageId&&outcome.providerThreadId){
+        const ok=await settleNativePurchaseReceipt({message:reviewedMessage,prepared:p,claimToken:poClaim.token,claimAttempt:poClaim.attempt,receipt:{providerMessageId:outcome.providerMessageId,providerThreadId:outcome.providerThreadId,sentAt:sourcingNow(),simulated:outcome.simulated===true,detail:outcome.detail}}).catch(()=>false);
+        if(ok){await recordPurchasePriceHistory({organizationId:message.organizationId,purchaseOrderId:p.approval.entityId}).catch(()=>undefined);sent++;continue;}
+      }
+      // A provider may have accepted this exact purchase. Never downgrade to a
+      // retryable failure or overwrite a newer claim. The existing lease watchdog
+      // will hold any still-SENDING record for exact receipt reconciliation.
+      uncertain++;continue;
+    }
     if (outcome.outcome === "SENT") {
       const sentAt = sourcingNow();
       await rawDb.$executeRaw`
@@ -2243,19 +2272,6 @@ export async function dispatchPendingForEnquiry(
         });
         const quote = await db.customerQuotation.findUnique({ where: { id: relatedId }, select: { enquiryId: true } });
         if (quote) await db.enquiry.update({ where: { id: quote.enquiryId }, data: { status: "QUOTED" } });
-      }
-      if (message.kind === "CUSTOMER_PO" && relatedId) {
-        await db.$transaction(async tx=>{
-          const delivery={status:"SENT",sentAt,sentChannel:outcome.simulated?"DEMO":"EMAIL",sentTo:message.recipient,sentSubject:message.subject,providerMessageId:outcome.providerMessageId??null,providerThreadId:outcome.providerThreadId??null,lastError:null};
-          if(prepared.issuedShipmentAuthority&&prepared.approval){
-            // Provider acceptance is already recorded; preserve the exact approved
-            // snapshot and send receipt once, together with PO status. Never rebuild
-            // changed source or replace the first historical receipt on replay.
-            const issued={kind:"NATIVE_SUPPLIER_SHIPMENT_ISSUED_V1",authority:prepared.issuedShipmentAuthority,approvalId:prepared.approval.id,contentHash:prepared.approval.hash,attachments:prepared.attachmentHashes,recipient:message.recipient,sender:message.senderAddress,subject:message.subject,sentAt:sentAt.toISOString(),providerMessageId:outcome.providerMessageId??null,providerThreadId:outcome.providerThreadId??null};
-            await tx.purchaseOrder.updateMany({where:{organizationId:message.organizationId,id:relatedId,status:{in:["APPROVED","SENT"]},sentDocumentJson:null},data:{...delivery,sentDocumentJson:JSON.stringify(issued)}});
-          }else await tx.purchaseOrder.updateMany({where:{id:relatedId,status:{in:["APPROVED","SENT"]}},data:delivery});
-        });
-        await recordPurchasePriceHistory({ organizationId: message.organizationId, purchaseOrderId: relatedId }).catch(() => undefined);
       }
       if (message.kind === "CUSTOMER_INVOICE" && relatedId) {
         await db.$transaction(async (tx) => {
@@ -2344,7 +2360,7 @@ async function claimCommercialDispatch(
   prepared: PreparedCommercialDispatch,
   ownerWorkflow: boolean,
   governorReviewed: boolean,
-): Promise<{ ok: boolean; reason?: string }> {
+): Promise<{ ok: boolean; reason?: string; poClaim?:{token:string;attempt:number} }> {
   return db.$transaction(async (tx) => {
     // PDF generation and the provider call stay outside the transaction.
     if(prepared.issuedShipmentAuthority){await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id"=${message.organizationId} FOR UPDATE`;await tx.$queryRaw`SELECT "organizationId" FROM "SourcingPolicy" WHERE "organizationId"=${message.organizationId} FOR UPDATE`;}
@@ -2385,6 +2401,7 @@ async function claimCommercialDispatch(
         const a=prepared.approval,h=prepared.attachmentHashes;
         const currentEvidence=a?.id&&h.length===1&&message.senderAddress?await(await import("../procurement/partnerPurchase")).currentPurchaseGovernorEvidence(tx,{org:message.organizationId,enquiryId:message.enquiryId,purchaseId:documentId,recipient:message.recipient,sender:message.senderAddress,approvalId:a.id,contentHash:a.hash,attachmentHash:h[0].sha256}):null;
         if(!currentEvidence||!prepared.governorEvidence||JSON.stringify(currentEvidence)!==JSON.stringify(prepared.governorEvidence))reason="The approved purchase or supplier evidence changed during Governor review. No purchase was dispatched.";
+        const p=nativePurchasePrepared(prepared);if(!reason&&(!p||!nativePoTransportOnlyFixture(message)&&(!governorReviewed||!await nativePoReviewProof(tx,message,p,Date.now()))))reason="The exact independent purchase review was not retained. No purchase was dispatched.";
         offerIds=po.lines.map(line=>line.supplierOfferId);quoteId=po.salesOrder.quotationId;
       }
     } else if (documentId) {
@@ -2433,6 +2450,11 @@ async function claimCommercialDispatch(
     }
     if (!(await claimOutboundMessage(message, tx, governorReviewed))) return { ok: false };
     await tx.sourcingMessage.update({ where: { id: message.id }, data: { status: "SENDING", error: null } });
+    if(message.kind==="CUSTOMER_PO"){
+      const out=await tx.outboundMessage.findFirst({where:{organizationId:message.organizationId,id:message.outboundMessageId!,status:"SENDING",claimToken:{not:null}},select:{claimToken:true,attempts:true}});
+      if(!out?.claimToken)throw Error("NATIVE_PO_CLAIM_RECEIPT_MISSING");
+      return {ok:true,poClaim:{token:out.claimToken,attempt:out.attempts}};
+    }
     return { ok: true };
   });
 }
@@ -2483,6 +2505,13 @@ export async function reconcileUncertainSourcingMessage(input: {
   const message = await db.sourcingMessage.findUnique({ where: { id: input.messageId } });
   if (!message) throw new Error("Sourcing message not found.");
   if (message.status !== "UNCERTAIN") throw new Error("Only UNCERTAIN messages can be reconciled.");
+  if(message.kind==="CUSTOMER_PO"){
+    // An owner note is not evidence of a confirmed supplier commitment, nor
+    // proof that an uncertain commitment was not sent. Do not release either.
+    const owner=input.actorId&&await db.user.findFirst({where:{organizationId:message.organizationId,id:input.actorId,role:"OWNER",isActive:true},select:{id:true}}),row=await db.sourcingPolicy.findFirst();
+    if(input.resolution==="CONFIRMED_SENT"&&owner&&await recoverOwnedNativePurchaseReceipt(message,row?loadPolicy(row):null,{id:owner.id,label:input.actorLabel}))return {status:"SENT"};
+    throw Error("The exact provider receipt for this purchase is not independently available. The uncertain purchase remains held; no resend or commercial status change was made.");
+  }
   const now = sourcingNow();
   if (isRfqDispatchKind(message.kind)) {
     if (!await reconcileLinkedRfqAfterOperatorCheck(message, input.resolution)) {
