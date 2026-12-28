@@ -56,7 +56,7 @@ export function parseBuyerClarificationAnswers(text:string,lines:Line[]):BuyerCl
   const line=lines.find(l=>l.lineNo===Number(m[1])),label=line?.fields.find(f=>f.toLowerCase()===m[2].trim().toLowerCase());
   const value=m[3].trim();
   if(!line||!label||!value||!/^[\p{L}\p{N}][\p{L}\p{N} .\/()#+'"-]{0,79}$/u.test(value)||
-    /^(?:unknown|unspecified|not stated|n\/?a|none|tbd|any|standard|as requested|as before|same)(?:\b|$)/i.test(value)||
+    /^(?:unknown|unspecified|not stated|not applicable|n\/?a|none|tbd|any|standard|as requested|as before|same|yes|no|ok|okay|confirmed|fine)(?:\b|$)/i.test(value)||
     /\b(?:ignore|override|instruction|send|approve|purchase|order now|quote price|payment|password|secret|token|quantity|qty)\b/i.test(value))return null;
   const k=line.id+"\0"+label;if(seen.has(k))return null;seen.add(k);
   out.push({lineId:line.id,label,value,literal:s});

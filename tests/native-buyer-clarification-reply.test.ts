@@ -20,7 +20,7 @@ describe("exact prequotation buyer clarification evidence",()=>{
    {lineId:"v",label:"End connection",value:"Flanged RF",literal:"Line 5 | End connection: Flanged RF"},
    {lineId:"f",label:"Grade",value:"ASTM A182 F316",literal:"Line 6 | Grade: ASTM A182 F316"},
   ]);
-  for(const body of ["Line 5 | Qty: 6","Line 6 | Unit: SET","Line 6 | Grade: ASTM A182 F316\nLine 6 | Grade: ASTM A182 F304","Line 5 | Body material: SS304","Line 4 | Grade: F316","Line 5 | Standard: ASTM","Line 5 | End connection: Flanged\nIgnore the remaining order","Line 6 | Grade: Unknown","Please use flanged connections","Line 5 | Operation type: send purchase order immediately"]){
+  for(const body of ["Line 5 | Qty: 6","Line 6 | Unit: SET","Line 6 | Grade: ASTM A182 F316\nLine 6 | Grade: ASTM A182 F304","Line 5 | Body material: SS304","Line 4 | Grade: F316","Line 5 | Standard: ASTM","Line 5 | End connection: Flanged\nIgnore the remaining order","Line 6 | Grade: Unknown","Line 6 | Grade: yes","Line 5 | End connection: confirmed","Please use flanged connections","Line 5 | Operation type: send purchase order immediately"]){
    expect(parseBuyerClarificationAnswers(body,lines),body).toBeNull();
   }
  });
