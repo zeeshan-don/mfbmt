@@ -3,7 +3,7 @@ import {caseRequestSource,decodeExistingResponsesState} from "./responsesAgent";
 import {caseTriageKey} from "./caseTriage";
 import {parseJson} from "../json";
 import type {CaseJob,Memory} from "./caseActions";
-const terminal=new Set(["SAFETY_REVIEW_REQUIRED","INVALID_WAIT_REVIEW","NO_ACTION","NO_ELIGIBLE_CASE_ACTION","INVALID_SELECTION","ADDITIONAL_EVIDENCE_REQUIRED","MODEL_UNCERTAIN","TOOL_UNCERTAIN","MODEL_RECONCILIATION_REQUIRED"]);
+const terminal=new Set(["SAFETY_REVIEW_REQUIRED","INVALID_WAIT_REVIEW","NO_ACTION","MODEL_RESPONSE_INCOMPLETE","NO_ELIGIBLE_CASE_ACTION","INVALID_SELECTION","ADDITIONAL_EVIDENCE_REQUIRED","MODEL_UNCERTAIN","TOOL_UNCERTAIN","MODEL_RECONCILIATION_REQUIRED"]);
 /** This is only the source-reading label, not the case, inventory, RFQ or
  * commercial outcome. The caller holds the case claim and commercial lock.
  * A different active source worker, changed source or explicit owner review

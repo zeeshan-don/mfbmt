@@ -67,6 +67,13 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
   if(tableIncomplete){s.stock=false;s.researched=false;s.ranked=undefined;s.pricedStock=undefined;}
  }
 
+ // An ordinary authored body can be partially bound even though its save
+ // returned useful row IDs. Until the current physical worklist is complete,
+ // Sol sees only source read/bind tools: no speculative research of a subset.
+ const ordinaryBody=tableScope.scope==="none"&&src.data.triage==="DEMAND"&&!src.data.attachments.length&&!!s.read;
+ const bodyWork=ordinaryBody?await sourceWorklist(tx,tenant,enq,src.data,null):null;
+ const bodyIncomplete=!!bodyWork&&bodyWork.remainingSourceLineCount>0;
+ if(bodyWork){s.remainingInputs=bodyWork.remainingSourceLineCount;s.uncheckedRows=bodyWork.uncheckedLineCount;}
  const f:CaseFrame={revision:m.revision,events:[],operations:[],facts:{recent:m.history.slice(-18),waitCorrectionPending:m.last==="UNSUPPORTED_WAIT",remainingSourceRows:s.sourceAccountingUnverified?(s.remainingInputs||null):s.remainingInputs??null,sourceAccountingUnverified:!!s.sourceAccountingUnverified,uncheckedStock:s.uncheckedRows??null}};
  const add=(id:string,version:string,lane:"request"|"supplier"|"buyer",tools:Record<string,unknown>[])=>{
   if(!f.events.some(e=>e.id===id&&e.version===version&&e.lane===lane))f.events.push({id,version,lane});for(const spec of tools){const n=String(spec.name);
@@ -157,6 +164,13 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
   if(complete)f.operations=[];
   f.waits=[];
   f.authorizationStamp=hash(JSON.stringify([paused?.consentDigest??"HEADER_CONTENT_ONLY",paused?.pausedAt??null,src.data.sourceId,src.version,grantSig,src.data.allowDocumentProcessing,src.data.allowImageProcessing,f.events,...(src.data.headerContentOnly?["HEADER_CONTENT_ONLY"]:[]),...(src.data.layoutContentOnly?["LAYOUT_CONTENT_ONLY"]:[])]));
+  return f;
+ }
+ if(bodyIncomplete&&!src.data.repairResearchOnly&&!src.data.readOnlyHeldReplay){
+  f.operations=f.operations.filter(o=>o.eventId===src.data!.sourceId&&["read_request","save_extracted_demand"].includes(o.spec.name));
+  f.events=f.events.filter(e=>e.id===src.data!.sourceId&&e.lane==="request");f.waits=[];
+  f.facts={...f.facts,triage,remainingSourceRows:bodyWork!.remainingSourceLineCount,pendingSourceLines:bodyWork!.pendingSourceLines,sourceBindingIncomplete:true};
+  f.authorizationStamp=hash(JSON.stringify([originalGrant&&hash(originalGrant),src.data.allowCommercialData,src.data.commercialScopeDigest,src.data.allowImageProcessing,src.data.allowDocumentProcessing,src.data.allowNonbindingRfq,src.data.allowPublicResearch,src.data.sourcingResearchEnabled,f.events]));
   return f;
  }
  const rows=!tableIncomplete&&(!triage||triage==="DEMAND")&&s.demand?await tx.enquiryItem.findMany({where:{organizationId:tenant,enquiryId:enq,retiredAt:null,sourceKey:{startsWith:"responses:"+src.data.sourceId+":"}},select:{id:true,lineNo:true,sourceKey:true,quantity:true,description:true,unit:true,extractedJson:true,matchedStockJson:true},orderBy:{lineNo:"asc"},take:81}):[];

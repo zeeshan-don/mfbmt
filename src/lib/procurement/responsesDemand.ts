@@ -56,7 +56,7 @@ function bodyCandidate(line:string){
  * these independently delimited amount/unit tokens may lend locale evidence
  * to another such row; dimensions, prices and qualifiers cannot. */
 function numberedTrailingQuantity(line:string):GenericQuantity|undefined{
- const prefix=/^\s*\d{1,4}[.)]\s*(?=[\p{L}])/u.exec(line);if(!prefix)return;
+ const prefix=/^\s*\d{1,4}[.)](?:\s+(?=\S)|(?=[\p{L}]))/u.exec(line);if(!prefix)return;
  const authored=line.slice(prefix[0].length),found:GenericQuantity[]=[];
  for(const m of authored.matchAll(/\d(?:[\d,.]*\d)?/g)){
   const before=authored.slice(0,m.index),unitText=authored.slice(m.index!+m[0].length).trim().replace(/[.;]$/,"");
@@ -97,7 +97,7 @@ function bodyScopes(body:string,hasQuotedHistory=false,nativeBodyTableVerified=f
   if(!candidate)continue;
   const scope:BodyRowScope={qualifiers:[],ambiguous:false,...(table.scope==="none"?{numberedQuantity:numberedTrailingQuantity(lines[i])}:{})};
   for(let j=i+1;j<lines.length;j++){
-   const q=lines[j].trim();if(claimed.has(j+1)||!q||/^\d{1,4}[.)]\s*[\p{L}]/u.test(q)||!bodyQualifier.test(q)||bodyBoundary.test(q))break;
+   const q=lines[j].trim();if(claimed.has(j+1)||!q||/^\d{1,4}[.)](?:\s+\S|[\p{L}])/u.test(q)||!bodyQualifier.test(q)||bodyBoundary.test(q))break;
    continuations.add(j+1);continuationOwner.set(j+1,i+1);
    if(scope.qualifiers.length>=8||q.length>600||qualifierAmbiguous(q)){scope.ambiguous=true;break;}
    scope.qualifiers.push({sourceLine:j+1,text:normalized(q)});
@@ -321,7 +321,7 @@ export async function saveBodyDemand(tx:Tx,org:string,enquiryId:string,src:Curre
   const exactQualifiers=scope?.qualifiers??[],suffix=exactQualifiers.map(q=>q.text).join(" "),baseDescription=suffix&&d.endsWith(" "+suffix)?d.slice(0,-suffix.length-1):suffix?"":d;
   if(suffix&&!baseDescription){fail("ROW_CONTINUATION_LITERAL_NOT_BOUND");continue}
   const physical=normalized(original);const quoted=rx(baseDescription),amount=rx(q)+"\\s*"+rx(u);
-  const numbered="(?:\\d{1,4}[.)]\\s*(?=[^0-9])|[-•]\\s+)?";
+  const numbered="(?:\\d{1,4}[.)](?:\\s+|(?=[\\p{L}]))|[-•]\\s+)?";
   const trailing=new RegExp("^"+numbered+quoted+"(?:\\s*[-:|;\\u2013\\u2014]\\s*|\\s+)"+amount+"[.;]?$","u");
   const leading=new RegExp("^"+numbered+amount+"(?:\\s*[-:|;\\u2013\\u2014]\\s*|\\s+)"+quoted+"[.;]?$","u");
   const inline=scope?.inline;
@@ -334,8 +334,8 @@ export async function saveBodyDemand(tx:Tx,org:string,enquiryId:string,src:Curre
   // Never replace a separately persisted read or a human confirmation merely
   // because the new table parser now recognizes a wider original row span.
   if(table&&priorBodyRows.some(old=>{const ex=JSON.parse(old.extractedJson??"{}");return old.sourceKey!==sourceKey&&!ex.office&&!ex.raster&&table.sourceLines.includes(ex.sourceLine);})){fail("EXISTING_SOURCE_SCOPE_CONFLICT");continue}
-  const label=!image&&!doc?original.trim().match(/^(\d{1,4})[.)](?=\s*[A-Za-z])/):null;
-  const bodyMax=doc?.mixed?bodyPositions(src.body,src.hasQuotedHistory,src.nativeBodyTableVerified).reduce((n,i)=>{const x=/^(\d{1,4})[.)]\s*(?=[A-Za-z])/.exec(source[i-1].trim());return Math.max(n,x&&Number(x[1])>0?Number(x[1]):i);},0):0;
+  const label=!image&&!doc?original.trim().match(/^(\d{1,4})[.)](?=\s+\S|[\p{L}])/u):null;
+  const bodyMax=doc?.mixed?bodyPositions(src.body,src.hasQuotedHistory,src.nativeBodyTableVerified).reduce((n,i)=>{const x=/^(\d{1,4})[.)](?=\s+\S|[\p{L}])/u.exec(source[i-1].trim());return Math.max(n,x&&Number(x[1])>0?Number(x[1]):i);},0):0;
   const lineNo=image?.pair?image.pair.offset+r.sourceLine:doc?.mixed?bodyMax+r.sourceLine:label&&Number(label[1])>0?Number(label[1]):r.sourceLine;
   const prior=await tx.enquiryItem.findFirst({where:{organizationId:org,enquiryId,sourceKey}});
   if(prior){if(!doc&&!image&&inline?.quantityAmbiguous&&prior.quantity!==null&&await repairInlineAmount(tx,org,enquiryId,src,prior,inline)){out.push(prior.id);accepted.push(r.sourceLine);continue} if(prior.retiredAt||doc?.packetScoped&&JSON.parse(prior.extractedJson??"{}").office?.rowDigest!==officeRow?.digest||prior.description!==(officeRow?.packetItem?.description??d)||(doc?.format==="XLSX"&&officeRow?!(JSON.parse(prior.extractedJson??"{}").quantityText===q&&JSON.parse(prior.extractedJson??"{}").office?.rowDigest===officeRow.digest&&JSON.parse(prior.extractedJson??"{}").office?.sha256===doc.sha256&&JSON.parse(prior.extractedJson??"{}").office?.attachmentId===doc.id&&await storedWorkbookQuantityMatches(tx,org,enquiryId,prior.id,quantity)):prior.quantity!==quantity)||prior.unit!==unit||JSON.parse(prior.extractedJson??"{}").sourceVersion!==src.sourceVersion||(!doc&&!image&&!validStoredBodyProof(scope,JSON.parse(prior.extractedJson??"{}").bodyContinuationLines,JSON.parse(prior.extractedJson??"{}").bodyTableProof,JSON.parse(prior.extractedJson??"{}").inlineRequestProof))){fail("ROW_VERSION_CONFLICT");continue}out.push(prior.id);accepted.push(r.sourceLine);continue}
