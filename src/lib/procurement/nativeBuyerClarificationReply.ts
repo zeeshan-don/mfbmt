@@ -181,6 +181,9 @@ export async function captureNativeBuyerClarificationReply(i:NativeBuyerClarific
       receipt.changes.push(...adds);
       // Historical research remains retained but can no longer qualify the
       // changed demand. New research is required for the amended fields.
+      const staleCandidates=await tx.sourcingCandidateEvidence.findMany({where:{organizationId:org,enquiryId,enquiryItemId:row.id,qualified:true},select:{id:true,qualified:true,reason:true}});
+      const staleDiscovery=await tx.sourcingDiscoveryLine.findFirst({where:{organizationId:org,enquiryId,enquiryItemId:row.id},select:{id:true,status:true,resultJson:true,completedAt:true}});
+      await tx.sourcingEvent.create({data:{organizationId:org,enquiryId,type:"NATIVE_BUYER_CLARIFICATION_INVALIDATED_EVIDENCE",payloadJson:JSON.stringify({receiptId:eventId,lineId:row.id,priorCandidates:staleCandidates,priorDiscovery:staleDiscovery})}});
       await tx.sourcingCandidateEvidence.updateMany({where:{organizationId:org,enquiryId,enquiryItemId:row.id,qualified:true},data:{qualified:false,reason:"Buyer clarification superseded prior demand specification"}});
       await tx.sourcingDiscoveryLine.updateMany({where:{organizationId:org,enquiryId,enquiryItemId:row.id},data:{status:"PENDING",completedAt:null,resultJson:"{}"}});
      }
