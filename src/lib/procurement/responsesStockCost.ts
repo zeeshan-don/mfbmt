@@ -50,7 +50,11 @@ export async function calculateCoveredStockPlan(tx:Tx,org:string,enquiryId:strin
  const currency=(enq.currency||enq.organization.defaultCurrency||"").toUpperCase();if(!Intl.supportedValuesOf("currency").includes(currency))return no("COST_CURRENCY_UNVERIFIED");
  const inputs=await tx.enquiryItem.findMany({where:{organizationId:org,enquiryId,retiredAt:null},orderBy:{lineNo:"asc"}});
  if(!inputs.length||inputs.length!==p.data.lineIds.length||inputs.some(x=>!p.data.lineIds.includes(x.id)||!x.sourceKey?.startsWith("responses:"+src.sourceId+":")||parseJson<{sourceVersion?:string}>(x.extractedJson,{}).sourceVersion!==src.sourceVersion))return no("ACTIVE_LINES_CHANGED");
- const currentScope=await eligibleStockOnlyLineIds(tx,org,enquiryId,src,quoteId);if(!currentScope)return no("STOCK_VALUATION_INCOMPLETE");
+ const currentScope=await eligibleStockOnlyLineIds(tx,org,enquiryId,src,quoteId);
+ // Preserve exact independently identifiable source-quantity failures even when
+ // the earlier whole-basket eligibility gate rejects the plan. Unknown causes
+ // remain unspecified; this diagnostic neither admits nor prices any line.
+ if(!currentScope)return no("STOCK_VALUATION_INCOMPLETE",inputs.filter(r=>!sourceExactCommercialQuantity(r)).map(r=>r.id));
  const rules=await tx.pricingRule.findMany({where:{organizationId:org,isActive:true}});
  const rows=await currentInventoryCoverage(inputs,tx),now=new Date(),issued=await issuedStockObservationRows(tx,org,enquiryId,quoteId,now),lines=[],missing=[],refs:string[]=[];let total=new Prisma.Decimal(0),sale=new Prisma.Decimal(0),pricesReady=true;
  for(const r of rows){
