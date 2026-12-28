@@ -51,8 +51,11 @@ export function ArgusWorkspaceHeader({
         </header>
 
         <nav className="flex flex-wrap gap-x-1 border-t border-line px-2 sm:px-4" aria-label="Enquiry workspace">
+          {/* These server-rendered query tabs are distinct document views of the same
+              canonical enquiry. A normal href guarantees a fresh actual navigation
+              rather than a stale same-segment client router payload. */}
           {ENQUIRY_TABS.map(({ key, label }) => (
-            <Link
+            <a
               key={key}
               href={enquiryTabHref(enquiryId, key)}
               className="argus-tab argus-focus min-h-11"
@@ -60,7 +63,7 @@ export function ArgusWorkspaceHeader({
               data-active={activeTab === key}
             >
               {label}
-            </Link>
+            </a>
           ))}
         </nav>
       </div>
