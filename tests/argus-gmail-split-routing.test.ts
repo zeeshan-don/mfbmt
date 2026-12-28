@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const m = vi.hoisted(() => ({
-  inbound: vi.fn(), supplier: vi.fn(), acceptance: vi.fn(), counteroffer: vi.fn(), audit: vi.fn(),
+  inbound: vi.fn(), supplier: vi.fn(), acceptance: vi.fn(), counteroffer: vi.fn(), clarification: vi.fn(), audit: vi.fn(),
   rows: vi.fn(), token: vi.fn(), persist: vi.fn(), active: vi.fn(), isolatedRead:vi.fn(),
 }));
 vi.mock("../src/lib/workflow/enquiry", () => ({ ingestInboundMessage: m.inbound, isSenderExcluded: vi.fn() }));
 vi.mock("../src/lib/email/terminalResetRouting",()=>({routeTerminalResetPacket:async()=>"none"}));
+vi.mock("../src/lib/procurement/nativeBuyerClarificationReply",()=>({captureNativeBuyerClarificationReply:m.clarification}));
 vi.mock("../src/lib/workflow/supplierReply", () => ({ ingestSupplierReply: m.supplier }));
 vi.mock("../src/lib/orders/customerAcceptance", () => ({ ingestCustomerAcceptanceReply: m.acceptance }));
 vi.mock("../src/lib/orders/customerCounteroffer", () => ({ ingestCustomerCounterofferReply: m.counteroffer }));
@@ -45,6 +46,8 @@ beforeEach(() => {
   m.inbound.mockResolvedValue({ duplicate: false });
   m.acceptance.mockResolvedValue({ handled: false });
   m.counteroffer.mockResolvedValue({ handled: false });
+  // These are unrelated ordinary messages, not a reply to a bound clarification.
+  m.clarification.mockResolvedValue(null);
   m.supplier.mockImplementation(async (value) => ({ handled: value.from === "vendor@example.test", duplicate: false }));
   m.token.mockImplementation(async (v) => v.role);
   m.rows.mockResolvedValue([tables.SALES[0], tables.PROCUREMENT[0]]);
@@ -77,7 +80,9 @@ afterEach(() => vi.unstubAllGlobals());
 
 it("uses distinct Gmail tokens, routes Sales intake and Procurement replies, and persists separate cursors", async () => {
   const result = await syncEmailIntake({ trigger: "poll" });
-  expect(result).toMatchObject({ ok: true, processed: 2, skipped: 1 });
+  expect(result,JSON.stringify(result)).toMatchObject({ ok: true, processed: 2, skipped: 1 });
+  expect(m.clarification).toHaveBeenCalledTimes(1);
+  expect(m.clarification).toHaveBeenCalledWith(expect.objectContaining({mailboxRole:"SALES",mailboxAddress:sales,providerNativeReplyId:"customer1",from:"buyer@example.test"}));
   expect(m.inbound).toHaveBeenCalledTimes(1);
   expect(m.inbound).toHaveBeenCalledWith(expect.objectContaining({ externalMessageId: "<customer1@example.test>" }));
   expect(m.supplier).toHaveBeenCalledWith(expect.objectContaining({
@@ -120,7 +125,7 @@ it("ingests new Sales history through the real sync entry point while old pages 
     }
     return original(input, init);
   });
-  expect(await syncEmailIntake({ trigger: "poll" })).toMatchObject({ ok: false, processed: 1 });
+  const result=await syncEmailIntake({ trigger: "poll" });expect(result,JSON.stringify(result)).toMatchObject({ ok: false, processed: 1 });
   expect(m.inbound).toHaveBeenCalledWith(expect.objectContaining({ externalMessageId: "<customer1@example.test>" }));
   expect(m.persist).toHaveBeenCalledWith(expect.objectContaining({
     config: expect.objectContaining({ initialSyncCompleted: false, gmailSplitContinuation: expect.objectContaining({

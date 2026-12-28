@@ -1,4 +1,5 @@
-import { renderToStaticMarkup } from "react-dom/server";
+import { renderToPipeableStream } from "react-dom/server";
+import { PassThrough } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
@@ -13,7 +14,10 @@ const state = vi.hoisted(() => ({
   mailboxStatus: vi.fn(),
   outlookConfigured: vi.fn(),
 }));
-vi.mock("@/lib/auth", () => ({ requireOwner: async () => ({ organizationTimezone: "Asia/Dubai" }) }));
+// Ordinary workspace-owner settings never imply deployment-managed platform cost access.
+vi.mock("@/lib/auth", () => ({ requireOwner: async () => ({ id:"fixture-owner",organizationId:"fixture-tenant",role:"OWNER",organizationTimezone: "Asia/Dubai" }),canViewPlatformCosts:()=>false }));
+vi.mock("@/lib/procurement/durableOutreachOwner",()=>({nativeSupplierOutreachSetup:async()=>({status:"NEEDS_AUTHORIZATION"})}));
+vi.mock("@/lib/procurement/buyerClarificationPermission",async(importOriginal)=>({...(await importOriginal<typeof import("@/lib/procurement/buyerClarificationPermission")>()),buyerClarificationPreview:async()=>null}));
 vi.mock("@/lib/db", () => ({
   db: new Proxy({}, { get: () => ({ findFirst: async () => null, findUnique: async () => null, findMany: async () => [], count: async () => 0 }) }),
 }));
@@ -51,7 +55,15 @@ vi.mock("@/app/actions/settings", () => Object.fromEntries([
 import SettingsPage from "../src/app/(app)/settings/page";
 
 async function settingsMarkup() {
-  return renderToStaticMarkup(await SettingsPage({ searchParams: Promise.resolve({}) }));
+  const page=await SettingsPage({ searchParams: Promise.resolve({}) });
+  // Settings includes an async Server Component for independent buyer consent.
+  // Render completion, not a synchronous Suspense fallback or mocked section.
+  return new Promise<string>((resolve,reject)=>{
+    const stream=new PassThrough();const chunks:Buffer[]=[];
+    stream.on("data",chunk=>chunks.push(Buffer.from(chunk)));
+    stream.once("error",reject);stream.once("end",()=>resolve(Buffer.concat(chunks).toString("utf8").replace(/<!-- -->/g,""))); // React text separators do not change visible labels.
+    const render=renderToPipeableStream(page,{onAllReady(){render.pipe(stream);},onError:reject,onShellError:reject});
+  });
 }
 
 function gmailForms(markup: string) {
@@ -85,6 +97,8 @@ describe("Settings: separate Gmail mailbox controls", () => {
       expect(markup).toContain("Add " + label + " Outlook");
     }
     expect(markup).toContain("One mailbox is not enough");
+    expect(markup).not.toContain("Platform diagnostics");
+    expect(markup).toContain("Automatic buyer clarification is off.");
   });
 
   it("shows both Gmail controls disabled until the Gmail OAuth configuration is complete", async () => {
