@@ -1,3 +1,4 @@
+import {issuedStockObservationRows} from "./issuedQuoteStock";
 import {createHash} from "node:crypto";
 import {Prisma,type SourcingAllocationLine} from "@prisma/client";
 import {procurementUnit} from "../catalog/procurementUnits";
@@ -58,8 +59,9 @@ export async function mixedStockValuation(tx:Tx,org:string,enquiryId:string,curr
  if(!enq||!source||source.body===null||(enq.currency||enq.organization.defaultCurrency).toUpperCase()!==currency||inputs.length!==lines.length||inputs.some(r=>!sourceExactCommercialQuantity(r)||!lines.some(l=>l.enquiryItemId===r.id&&sameQty(l.requestedQty,r.quantity??NaN)&&procurementUnit(l.unit)===procurementUnit(r.unit??""))||!r.sourceKey?.startsWith("responses:"+src.sourceId+":")||parseJson<{engine?:string;sourceVersion?:string}>(r.extractedJson,{}).engine!=="RESPONSES"||parseJson<{sourceVersion?:string}>(r.extractedJson,{}).sourceVersion!==src.sourceVersion))return null;
  if(requiresStandaloneWorkbookStockProof(source.body,source.subject,source.attachments)&&!await verifiedAttachmentOnlyStockSource(tx,org,enquiryId,src.sourceId,src.sourceVersion))return null;
  const rows=await currentInventoryCoverage(inputs,tx),now=new Date(),stockLines=lines.filter(l=>l.stockQty>0);
+ const issued=quote?.status==="SENT"?await issuedStockObservationRows(tx,org,enquiryId,quote.id,now):new Set<string>();
  const stocks=stockLines.map(l=>({l,r:rows.find(r=>r.id===l.enquiryItemId)!}));
- if(stocks.some(({l,r})=>!r||!r.matchedProductId||!r.unit||r.inventoryStatus!==(l.purchaseQty===0?"AVAILABLE":"PARTIAL")||r.stockMatchStatus!=="EXACT"||r.stockIsStale||!sameQty(r.quantityFromStock,l.stockQty)||!r.inventoryCheckedAt||r.inventoryCheckedAt>now||now.valueOf()-r.inventoryCheckedAt.valueOf()>15*60*1000))return null;
+ if(stocks.some(({l,r})=>!r||!r.matchedProductId||!r.unit||r.inventoryStatus!==(l.purchaseQty===0?"AVAILABLE":"PARTIAL")||r.stockMatchStatus!=="EXACT"||r.stockIsStale||!sameQty(r.quantityFromStock,l.stockQty)||!r.inventoryCheckedAt||r.inventoryCheckedAt>now||now.valueOf()-r.inventoryCheckedAt.valueOf()>15*60*1000&&!issued.has(r.id)))return null;
  const productIds=[...new Set(stocks.map(x=>x.r.matchedProductId!))],itemIds=stocks.map(x=>x.r.id);
  const [physical,holds]=await Promise.all([
   tx.inventoryStock.findMany({where:{organizationId:org,productId:{in:productIds}},orderBy:{id:"asc"},select:{id:true,productId:true,locationId:true,quantityOnHand:true,quantityReserved:true,lastUpdatedAt:true,product:{select:{organizationId:true,unit:true,isDemo:true}}}}),

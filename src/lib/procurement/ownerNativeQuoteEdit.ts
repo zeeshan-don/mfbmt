@@ -40,14 +40,14 @@ function amounts(q:Quote,org:{taxEnabled:boolean;taxRatePct:number;minMarginPct:
 }
 /** Validate latest explicit immutable owner revision, then supply original prices
  * to the existing independently reconstructed stock/allocation evidence gate. */
-export async function ownerQuoteBasis<T extends Quote>(tx:Tx,q:T):Promise<T|null>{
+export async function ownerQuoteBasis<T extends Quote>(tx:Tx,q:T,acceptedAt?:Date):Promise<T|null>{
  const marker=await nativeQuoteMarker(tx,q.organizationId,q.id);const s=await sealFor(tx,q);
  if(!s){const any=await tx.appSetting.count({where:{organizationId:q.organizationId,key:{startsWith:"procurement.owner-quote-edit.v1:"+q.id+":"}}});return any?null:q;}
  if(!marker||s.org!==q.organizationId||s.enquiryId!==q.enquiryId||s.quoteId!==q.id||s.anchorHash!==hash(marker)||s.fixedHash!==fixed(q)||hash(s.after)!==hash(priced(q))||s.before.version+1!==s.after.version||s.base.version>=q.version)return null;
  if(!await tx.auditLog.findFirst({where:{organizationId:q.organizationId,actorId:s.actor,action:"quotation.native_owner_revision_sealed",entityType:"CustomerQuotation",entityId:q.id,metaJson:JSON.stringify({version:q.version,previousApprovalId:s.previousApprovalId,sealHash:hash(s)})},select:{id:true}}))return null;
  const org=await tx.organization.findUnique({where:{id:q.organizationId},select:{taxEnabled:true,taxRatePct:true,minMarginPct:true}});
  const totals=org&&amounts(q,org);
- if(!q.validityDate||q.validityDate<=new Date()||!s.base.validityDate||q.validityDate.valueOf()>Date.parse(s.base.validityDate)||!totals||totals.subtotal!==q.subtotal||totals.taxAmount!==q.taxAmount||totals.total!==q.total)return null;
+ if(!q.validityDate||(acceptedAt?q.validityDate<acceptedAt:q.validityDate<=new Date())||!s.base.validityDate||q.validityDate.valueOf()>Date.parse(s.base.validityDate)||!totals||totals.subtotal!==q.subtotal||totals.taxAmount!==q.taxAmount||totals.total!==q.total)return null;
  const prior=await tx.approval.findFirst({where:{id:s.previousApprovalId,organizationId:q.organizationId,enquiryId:q.enquiryId,entityId:q.id,type:"CUSTOMER_QUOTATION",documentVersion:"v"+s.before.version,status:"INVALIDATED",invalidatedAt:{not:null}},select:{id:true}});
  if(!prior||!await tx.user.findFirst({where:{organizationId:q.organizationId,id:s.actor,role:"OWNER"},select:{id:true}}))return null;
  if(s.base.version!==s.before.version){const p=await tx.appSetting.findUnique({where:{organizationId_key:{organizationId:q.organizationId,key:key(q.id,s.before.version)}}});const prev=parseJson<Seal|null>(p?.value??null,null);if(!prev||hash(prev.base)!==hash(s.base)||prev.originalApprovalId!==s.originalApprovalId||hash(prev.after)!==hash(s.before)||prev.fixedHash!==s.fixedHash||prev.anchorHash!==s.anchorHash)return null;}

@@ -54,21 +54,21 @@ export async function prepareStockQuotation(tx:Tx,org:string,enquiryId:string,sr
  await tx.appSetting.create({data:{organizationId:org,key:sourceKey(result.quotationId),value:JSON.stringify(a)}});
  return {ok:true,code:"STOCK_DRAFT_NEEDS_BINDING",recordIds:[result.quotationId],evidenceRefs:[src.sourceId,...plan.evidenceRefs],data:{status:"AWAITING_APPROVAL"},retryable:false};
 }
-export async function stockQuoteBlock(c:Tx,org:string,enquiryId:string,quoteId:string){
+export async function stockQuoteBlock(c:Tx,org:string,enquiryId:string,quoteId:string,acceptedAt?:Date){
  const hold="The stock valuation, available quantity, commercial terms or recipient changed. Prepare a current quotation before sending.";
  const marker=await c.appSetting.findFirst({where:{organizationId:org,key:sourceKey(quoteId)}});
- if(!marker){const partner=await c.appSetting.findFirst({where:{organizationId:org,key:"procurement.partner.quote.v1:"+quoteId},select:{key:true}});return partner?await(await import("./partnerQuote")).partnerQuoteBlock(c,org,enquiryId,quoteId):await c.customerQuotationItem.count({where:{organizationId:org,quotationId:quoteId,stockUnitCost:{not:null}}})?hold:null;}
+ if(!marker){const partner=await c.appSetting.findFirst({where:{organizationId:org,key:"procurement.partner.quote.v1:"+quoteId},select:{key:true}});return partner?await(await import("./partnerQuote")).partnerQuoteBlock(c,org,enquiryId,quoteId,acceptedAt):await c.customerQuotationItem.count({where:{organizationId:org,quotationId:quoteId,stockUnitCost:{not:null}}})?hold:null;}
  const a=parseJson<Anchor|null>(marker.value,null),p=await currentPolicy(c,org);
  if(!a||a.org!==org||a.enquiryId!==enquiryId||a.quoteId!==quoteId||!p||p.hash!==a.termsHash||p.box.id!==a.salesBoxId)return hold;
  const current=await c.customerQuotation.findFirst({where:{id:quoteId,organizationId:org,enquiryId},include:{items:true,enquiry:{select:{customerEmail:true,contactId:true}}}});
- const q=current?await(await import("./ownerNativeQuoteEdit")).ownerQuoteBasis(c,current):null;
- if(!q||!q.validityDate||q.validityDate<=new Date()||!q.internalCostComplete||normalize(q.customerEmail)!==a.buyer||normalize(q.enquiry.customerEmail)!==a.buyer)return hold;
+ const q=current?await(await import("./ownerNativeQuoteEdit")).ownerQuoteBasis(c,current,acceptedAt):null;
+ if(!q||!q.validityDate||(acceptedAt?q.validityDate<acceptedAt:q.validityDate<=new Date())||!q.internalCostComplete||normalize(q.customerEmail)!==a.buyer||normalize(q.enquiry.customerEmail)!==a.buyer)return hold;
  const m=await c.message.findFirst({where:{id:a.sourceId,organizationId:org,enquiryId,direction:"INBOUND",channel:"EMAIL"},select:{id:true,body:true,bodyHash:true,subject:true,rawMeta:true,bodyTablesJson:true,fromAddress:true,attachments:{select:{id:true,sha256:true,sizeBytes:true,mimeType:true},orderBy:{id:"asc"}}}});
  if(!m||m.body===null||h(m.body)!==m.bodyHash||normalize(parseEmailAddress(m.fromAddress))!==a.buyer||procurementRequestSourceVersion(m)!==a.sourceVersion)return hold;
  const known=q.enquiry.contactId&&await c.contact.findFirst({where:{organizationId:org,id:q.enquiry.contactId,kind:"CUSTOMER",email:{equals:a.buyer,mode:"insensitive"}},select:{id:true}});
  if(!known&&await readCurrentNativeBuyerRecipient(c,org,enquiryId,a.sourceId)!==a.buyer)return hold;
  if(requiresStandaloneWorkbookStockProof(m.body,m.subject,m.attachments)&&!await verifiedAttachmentOnlyStockSource(c,org,enquiryId,a.sourceId,a.sourceVersion))return hold;
- const v=await calculateCoveredStockPlan(c,org,enquiryId,{sourceId:a.sourceId,sourceVersion:a.sourceVersion,allowCommercialData:true},{lineIds:a.lineIds},false);
+ const v=await calculateCoveredStockPlan(c,org,enquiryId,{sourceId:a.sourceId,sourceVersion:a.sourceVersion,allowCommercialData:true},{lineIds:a.lineIds},false,q.status==="SENT"?q.id:undefined);
  if(!v.ok||!("digest" in v.data)||v.data.digest!==a.planDigest||v.data.currency!==q.currency||v.data.sellingSubtotal!==Number(q.subtotal).toFixed(2)||v.data.tax!==Number(q.taxAmount).toFixed(2)||v.data.sellingTotal!==Number(q.total).toFixed(2)||v.data.costTotal!==Number(q.internalCostTotal).toFixed(2)||v.data.lines.length!==q.items.length)return hold;
  for(const l of v.data.lines){const row=q.items.find(i=>i.enquiryItemId===l.id);if(!row||row.quantity!==l.quantity||row.stockQuantity!==l.quantity||row.procureQuantity!==0||Number(row.stockUnitCost).toFixed(4)!==l.unitCost||Number(row.unitPrice).toFixed(2)!==l.unitSellingPrice)return hold;}
  return null;

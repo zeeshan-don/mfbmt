@@ -95,16 +95,16 @@ export async function invalidatePartnerQuote(org:string,enquiryId:string,quoteId
  },{timeout:25000});
 }
 
-export async function partnerQuoteBlock(tx:Tx,org:string,enquiryId:string,quoteId:string){
- return withOrdinaryWorkbookRead(tx,c=>partnerQuoteBlockInner(c,org,enquiryId,quoteId));
+export async function partnerQuoteBlock(tx:Tx,org:string,enquiryId:string,quoteId:string,acceptedAt?:Date){
+ return withOrdinaryWorkbookRead(tx,c=>partnerQuoteBlockInner(c,org,enquiryId,quoteId,acceptedAt));
 }
-async function partnerQuoteBlockInner(tx:Tx,org:string,enquiryId:string,quoteId:string):Promise<string|null>{
+async function partnerQuoteBlockInner(tx:Tx,org:string,enquiryId:string,quoteId:string,acceptedAt?:Date):Promise<string|null>{
  const marker=await tx.appSetting.findFirst({where:{organizationId:org,key:key(quoteId)}});if(!marker)return null;
  const a=parseJson<Anchor|null>(marker.value,null),t=await readTerms(tx,org,enquiryId);
  if(!a||!t||a.org!==org||a.enquiryId!==enquiryId||a.quoteId!==quoteId||t.box.id!==a.boxId||t.buyer!==a.buyer||t.termsKey!==a.policyHash||t.priceKey!==a.priceKey)return hold;
  const [current,plan]=await Promise.all([tx.customerQuotation.findFirst({where:{organizationId:org,id:quoteId,enquiryId},include:{items:true}}),tx.sourcingAllocationPlan.findFirst({where:{organizationId:org,id:a.planId,enquiryId,status:"RELEASED",inputHash:a.planHash},include:{lines:true}})]);
- const q=current?await(await import("./ownerNativeQuoteEdit")).ownerQuoteBasis(tx,current):null;
- if(!q||!plan||!plan.standardTotal||!a.amountDigest||a.amountDigest!==financial(q)||!q.validityDate||q.validityDate<=new Date()||normalize(q.customerEmail)!==t.buyer||q.paymentTerms!==t.terms.payment||q.deliveryTerms!==buyerDelivery(t.terms.delivery,!!a.mixed)||q.deliveryAddress!==t.terms.location||q.items.length!==plan.lines.length||plan.lines.filter(l=>l.status==="AWARDED").length!==a.versions.length||!q.internalCostComplete||q.internalCostTotal==null)return hold;
+ const q=current?await(await import("./ownerNativeQuoteEdit")).ownerQuoteBasis(tx,current,acceptedAt):null;
+ if(!q||!plan||!plan.standardTotal||!a.amountDigest||a.amountDigest!==financial(q)||!q.validityDate||(acceptedAt?q.validityDate<acceptedAt:q.validityDate<=new Date())||normalize(q.customerEmail)!==t.buyer||q.paymentTerms!==t.terms.payment||q.deliveryTerms!==buyerDelivery(t.terms.delivery,!!a.mixed)||q.deliveryAddress!==t.terms.location||q.items.length!==plan.lines.length||plan.lines.filter(l=>l.status==="AWARDED").length!==a.versions.length||!q.internalCostComplete||q.internalCostTotal==null)return hold;
  let stock:Awaited<ReturnType<typeof mixedStockValuation>>=null;
  if(a.mixed){
   if(!a.mixed.proofDigest||a.mixed.amountDigest!==mixedFinancial(q)||!exactMixedAllocation(plan.lines)||await tx.stockReservation.count({where:{organizationId:org,idempotencyKey:{startsWith:"sourcing:plan:"+plan.id+":"}}}))return hold;
