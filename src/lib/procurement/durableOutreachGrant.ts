@@ -18,11 +18,11 @@ export const STANDING_OUTREACH_POLICY_KEY="procurement.verified-outreach.v1";
 // Explicit until-revoked grants use a sentinel only for existing expiry arithmetic. Case grants are still short-lived.
 export const UNTIL_REVOKED_EXPIRY="9999-12-31T00:00:00.000Z";
 export const standingOutreachPolicySchema=z.object({
- preliminaryOptions:z.boolean().optional(),enabled:z.boolean(),generation:z.string().uuid(),mailboxConnectionId:identifier,mailboxAddress:email,
+ preliminaryOptions:z.boolean().optional(),preliminaryReminder:z.literal(true).optional(),enabled:z.boolean(),generation:z.string().uuid(),mailboxConnectionId:identifier,mailboxAddress:email,
  kinds:z.array(kind).min(1).max(3),reminderDelayHours:z.number().int().min(1).max(12).optional(),maxRecipientsPerEnquiry:z.number().int().min(1).max(12),
  maxSendsPerEnquiry:z.number().int().min(1).max(48),maxSendsPerDay:z.number().int().min(1).max(1000),
  issuedAt:z.string().datetime(),expiresAt:z.string().datetime(),approvedBy:identifier,untilRevoked:z.literal(true).optional(),
-}).strict().refine(p=>new Set(p.kinds).size===p.kinds.length&&p.kinds.includes("RFQ_INITIAL")&&(p.kinds.includes("REMINDER")===(p.reminderDelayHours!==undefined))&&p.maxSendsPerEnquiry>=p.maxRecipientsPerEnquiry&&p.maxSendsPerDay>=p.maxSendsPerEnquiry&&Date.parse(p.expiresAt)>Date.parse(p.issuedAt)&&(p.untilRevoked===true?p.expiresAt===UNTIL_REVOKED_EXPIRY:Date.parse(p.expiresAt)-Date.parse(p.issuedAt)<=30*86400000));
+}).strict().refine(p=>new Set(p.kinds).size===p.kinds.length&&p.kinds.includes("RFQ_INITIAL")&&(!p.preliminaryReminder||p.preliminaryOptions===true&&p.kinds.includes("REMINDER"))&&(p.kinds.includes("REMINDER")===(p.reminderDelayHours!==undefined))&&p.maxSendsPerEnquiry>=p.maxRecipientsPerEnquiry&&p.maxSendsPerDay>=p.maxSendsPerEnquiry&&Date.parse(p.expiresAt)>Date.parse(p.issuedAt)&&(p.untilRevoked===true?p.expiresAt===UNTIL_REVOKED_EXPIRY:Date.parse(p.expiresAt)-Date.parse(p.issuedAt)<=30*86400000));
 const grantSchema=z.object({
  id:z.string().regex(/^durable:[a-f0-9-]{36}$/),organizationId:identifier,enquiryId:identifier,generation:z.string().uuid(),
  sourceId:identifier,sourceVersion:digest,planDigest:digest,planPayloadHash:digest,policyVersion:z.number().int(),
@@ -53,7 +53,7 @@ async function activePolicy(c:Tx,org:string,k:string,now=new Date(),recording=fa
  if(p.data.untilRevoked===true){
   const grant=p.data;
   const audits=await c.auditLog.findMany({where:{organizationId:org,actorId:grant.approvedBy,action:"procurement.verified_outreach_authorized",entityType:"AppSetting",entityId:STANDING_OUTREACH_POLICY_KEY,metaJson:{contains:grant.generation}},select:{metaJson:true},take:2});
-  const expected={generation:grant.generation,untilRevoked:true,issuedAt:grant.issuedAt,kinds:grant.kinds,preliminaryOptions:grant.preliminaryOptions,reminderDelayHours:grant.reminderDelayHours,mailboxConnectionId:grant.mailboxConnectionId,mailboxAddress:grant.mailboxAddress,expiresAt:grant.expiresAt,maxRecipientsPerEnquiry:grant.maxRecipientsPerEnquiry,maxSendsPerEnquiry:grant.maxSendsPerEnquiry,maxSendsPerDay:grant.maxSendsPerDay};
+  const expected={generation:grant.generation,untilRevoked:true,issuedAt:grant.issuedAt,kinds:grant.kinds,preliminaryOptions:grant.preliminaryOptions,preliminaryReminder:grant.preliminaryReminder,reminderDelayHours:grant.reminderDelayHours,mailboxConnectionId:grant.mailboxConnectionId,mailboxAddress:grant.mailboxAddress,expiresAt:grant.expiresAt,maxRecipientsPerEnquiry:grant.maxRecipientsPerEnquiry,maxSendsPerEnquiry:grant.maxSendsPerEnquiry,maxSendsPerDay:grant.maxSendsPerDay};
   const audit=audits.length===1?parseJson<Record<string,unknown>>(audits[0].metaJson,{}):null;
   if(!audit||Object.entries(expected).some(([k,v])=>JSON.stringify(audit[k])!==JSON.stringify(v)))return null;
  }
@@ -74,7 +74,7 @@ export async function activeReminderPolicy(c:Tx,org:string){
  const policy=p.policy,delayHours=policy.reminderDelayHours;if(delayHours===undefined)return null;
  const audits=await c.auditLog.findMany({where:{organizationId:org,actorId:policy.approvedBy,action:"procurement.verified_outreach_authorized",entityType:"AppSetting",entityId:STANDING_OUTREACH_POLICY_KEY,metaJson:{contains:policy.generation}},select:{metaJson:true},take:2});
  if(audits.length!==1)return null;
- const expected={generation:policy.generation,kinds:policy.kinds,reminderDelayHours:policy.reminderDelayHours,mailboxConnectionId:policy.mailboxConnectionId,expiresAt:policy.expiresAt,maxRecipientsPerEnquiry:policy.maxRecipientsPerEnquiry,maxSendsPerEnquiry:policy.maxSendsPerEnquiry,maxSendsPerDay:policy.maxSendsPerDay};
+ const expected={generation:policy.generation,kinds:policy.kinds,preliminaryReminder:policy.preliminaryReminder,reminderDelayHours:policy.reminderDelayHours,mailboxConnectionId:policy.mailboxConnectionId,expiresAt:policy.expiresAt,maxRecipientsPerEnquiry:policy.maxRecipientsPerEnquiry,maxSendsPerEnquiry:policy.maxSendsPerEnquiry,maxSendsPerDay:policy.maxSendsPerDay};
  const audit=parseJson<Record<string,unknown>>(audits[0].metaJson,{});if(Object.entries(expected).some(([k,v])=>JSON.stringify(audit[k])!==JSON.stringify(v)))return null;
  return {...p,delayHours};
 }

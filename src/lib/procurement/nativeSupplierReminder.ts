@@ -12,17 +12,44 @@ import {sourceFirstPlanCoverage} from "./sourceFirstCoverage";
 import {isActiveV2Case} from "./activeCaseOwnership";
 
 type Tx=Prisma.TransactionClient;
-type Candidate={requestId:string;dueAt:string;digest:string;grantId:string;policy:NonNullable<Awaited<ReturnType<typeof activeReminderPolicy>>>;initial:SourcingMessage;sender:string;threadId:string;providerThreadId:string;parent:string;subject:string;body:string;sourceId:string;sourceVersion:string;operationKey:string};
+type Candidate={requestId:string;dueAt:string;digest:string;grantId:string;policy:NonNullable<Awaited<ReturnType<typeof activeReminderPolicy>>>;initial:SourcingMessage;sender:string;threadId:string|null;providerThreadId:string;parent:string;subject:string;body:string;sourceId:string;sourceVersion:string;operationKey:string};
 type Claim={org:string;enquiryId:string;grantId:string;kind:string;recipient?:string;sender?:string|null;operation:string;subject?:string;body?:string;providerThreadId?:string|null;inReplyTo?:string|null;references?:string|null};
 const sha=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const operationKey=(initial:string)=>"native-reminder:"+sha(initial);
 const recordingGrant=(generation:string)=>"recording-reminder:"+generation;
 export const isRecordedReminderGrant=(id:string)=>/^recording-reminder:[a-f0-9-]{36}$/.test(id);
 
+/** Preliminary reminders require their own owner opt-in. Historical grant
+ * expiry is sending authority only; a fresh same-generation standing owner
+ * authorization determines reminder authority, not the expired first send. */
+async function preliminaryCandidate(c:Tx,org:string,enquiryId:string,initial:SourcingMessage,sourceId?:string,sourceVersion?:string,pendingId?:string):Promise<Candidate|null>{
+ if(await requireTenantId()!==org||initial.organizationId!==org||initial.enquiryId!==enquiryId||initial.kind!=="CLARIFICATION"||initial.threadId||!initial.sentAt||!initial.providerMessageId||!initial.providerThreadId||!initial.senderAddress)return null;
+ const [p,proof]=await Promise.all([activeReminderPolicy(c,org),(await import("./nativePreliminaryOptions")).sentPreliminaryParent(c,org,initial)]),now=Date.now();
+ if(!p||p.policy.preliminaryReminder!==true||p.policy.preliminaryOptions!==true||!proof||proof.grant.generation!==p.policy.generation||proof.grant.mailboxConnectionId!==p.policy.mailboxConnectionId||proof.grant.sender!==p.policy.mailboxAddress||p.policyVersion!==initial.policyVersion||initial.sentAt.getTime()<Date.parse(p.policy.issuedAt)||initial.sentAt.getTime()>now||!await isActiveV2Case(c,org,enquiryId))return null;
+ const current=await(await import("./responsesAgent")).caseRequestSource(c,org,{enquiryId,jobId:"",workerId:"",attempt:0});
+ if(!current.data||current.data.sourceId!==proof.grant.sourceId||current.version!==proof.grant.sourceVersion||current.data.triage!=="DEMAND"||!current.data.allowNonbindingRfq||current.data.readOnlyHeldReplay||current.data.repairResearchOnly||sourceId!==undefined&&sourceId!==current.data.sourceId||sourceVersion!==undefined&&sourceVersion!==current.version)return null;
+ sourceId=current.data.sourceId;sourceVersion=current.version;
+ const enquiry=await c.enquiry.findFirst({where:{organizationId:org,id:enquiryId,archivedAt:null,isDemo:false,status:{notIn:["CLOSED","REJECTED","IGNORED","APPROVED","QUOTED","AWAITING_APPROVAL"]}},select:{responseDeadline:true}});if(!enquiry)return null;
+ const due=new Date(initial.sentAt.getTime()+p.delayHours*3600000),deadline=(await import("./caseWait")).boundedSupplierResponseDeadline(initial.sentAt,enquiry.responseDeadline),expiry=Math.min(+deadline,Date.parse(p.policy.expiresAt));if(+due>=expiry||now>=expiry||!await preliminaryQuotaAvailable(c,org,enquiryId,p.policy,1))return null;
+ const supplier=await c.supplier.findFirst({where:{organizationId:org,id:proof.group.supplierId,status:"ACTIVE",identityStatus:"VERIFIED",isDemo:false,doNotContact:false,bouncedAt:null},select:{name:true,notes:true,email:true,lastVerifiedAt:true,contacts:{select:{email:true}}}});
+ if(!supplier||!supplier.lastVerifiedAt||+supplier.lastVerifiedAt>now||now-+supplier.lastVerifiedAt>=30*86400000||/sample|test only|do not use/i.test(supplier.name+" "+(supplier.notes??""))||supplierOutreachAddress(supplier.email,supplier.contacts)!==initial.recipient||await c.excludedContact.findFirst({where:{organizationId:org,identifier:{in:[initial.recipient,...[supplier.email,...supplier.contacts.map(x=>x.email)].filter((x):x is string=>typeof x==="string").map(x=>x.trim().toLowerCase())]}}}))return null;
+ const ref=initial.subject?.match(/\[ARGUS-OPTIONS:[a-f0-9]{24}\]/i)?.[0];if(!ref||!proof.group.lineIds.length)return null;
+ const rows=await c.enquiryItem.findMany({where:{organizationId:org,enquiryId,retiredAt:null,id:{in:proof.group.lineIds}}});if(rows.length!==proof.group.lineIds.length||rows.some(r=>{const e=parseJson<{sourceId?:string;sourceVersion?:string;descriptionEvidence?:string}>(r.extractedJson,{});return e.sourceId!==sourceId||e.sourceVersion!==sourceVersion||e.descriptionEvidence!==r.description;}))return null;
+ const [reply,retained,other,quote,po]=await Promise.all([
+  c.supplierEmailReply.findFirst({where:{organizationId:org,receivedAt:{gte:initial.sentAt},OR:[{providerThreadId:initial.providerThreadId},{inReplyTo:{contains:initial.providerMessageId}},{referencesHeader:{contains:initial.providerMessageId}},{subject:{contains:ref}},{correlationJson:{contains:initial.id}}]},select:{id:true}}),
+  c.message.findFirst({where:{organizationId:org,channel:"EMAIL",direction:"INBOUND",receivedAt:{gte:initial.sentAt},OR:[{subject:{contains:ref}},{rawMeta:{contains:initial.providerThreadId}},{rawMeta:{contains:initial.providerMessageId}}]},select:{id:true}}),
+  c.sourcingMessage.findFirst({where:{organizationId:org,enquiryId,recipient:initial.recipient,id:{notIn:[initial.id,...(pendingId?[pendingId]:[])]},kind:{in:["RFQ_INITIAL","RFQ_AMENDMENT","NEGOTIATION","REMINDER","CLARIFICATION"]}},select:{id:true}}),
+  c.customerQuotation.findFirst({where:{organizationId:org,enquiryId},select:{id:true}}),c.approval.findFirst({where:{organizationId:org,enquiryId,type:{in:["CUSTOMER_QUOTATION","SUPPLIER_PO"]}},select:{id:true}})
+ ]);if(reply||retained||other||quote||po)return null;
+ const subject="Reminder - "+initial.subject,body=["Dear Supplier,","","Please let us know whether you can provide the information requested in our preliminary product-options email and retain the reference "+ref+" in your reply.","This is a nonbinding request for information; no purchase or price commitment is made.","","Regards,","Procurement"].join("\n");
+ const digest=sha([org,enquiryId,sourceId,sourceVersion,initial.id,proof.outboundId,proof.group.groupId,proof.group.proof,initial.sentAt.toISOString(),initial.providerThreadId,initial.providerMessageId,initial.recipient,initial.senderAddress,p.policy.generation,p.policyVersion,p.delayHours,due.toISOString(),subject,body]);
+ return {requestId:initial.id,dueAt:due.toISOString(),digest,grantId:proof.grant.id,policy:p,initial,sender:initial.senderAddress,threadId:null,providerThreadId:initial.providerThreadId,parent:initial.providerMessageId,subject,body,sourceId,sourceVersion,operationKey:operationKey(initial.id)};
+}
 /** Only the same exact, current, initially sent native RFQ may receive a
  * reminder. Neither a recipient in the model's text nor any prior negotiation
  * is authority. Retained matched and unmatched replies are both suppressors. */
 async function candidate(c:Tx,org:string,enquiryId:string,initial:SourcingMessage,sourceId?:string,sourceVersion?:string,pendingId?:string):Promise<Candidate|null>{
+ if(initial.kind==="CLARIFICATION")return preliminaryCandidate(c,org,enquiryId,initial,sourceId,sourceVersion,pendingId);
  if(await requireTenantId()!==org||initial.organizationId!==org||initial.enquiryId!==enquiryId||initial.kind!=="RFQ_INITIAL"||initial.status!=="SENT"||initial.round!==1||initial.batchId||initial.mailboxRole!=="PROCUREMENT"||!initial.senderAddress||!initial.threadId||!initial.providerThreadId||!initial.providerMessageId||!initial.outboundMessageId||!initial.sentAt)return null;
  const p=await activeReminderPolicy(c,org),now=new Date();if(!p||!await isActiveV2Case(c,org,enquiryId)||initial.senderAddress!==p.policy.mailboxAddress||initial.policyVersion!==p.policyVersion||initial.sentAt>now||initial.sentAt.getTime()<Date.parse(p.policy.issuedAt))return null;
  const current=await(await import("./responsesAgent")).caseRequestSource(c,org,{enquiryId,jobId:"",workerId:"",attempt:0});
@@ -68,7 +95,7 @@ async function candidate(c:Tx,org:string,enquiryId:string,initial:SourcingMessag
 
 export async function nativeReminderCandidates(c:Tx,org:string,enquiryId:string,sourceId:string,sourceVersion:string){
  if(!await activeReminderPolicy(c,org))return [];
- const initials=await c.sourcingMessage.findMany({where:{organizationId:org,enquiryId,kind:"RFQ_INITIAL",status:"SENT",batchId:null},orderBy:{id:"asc"},take:13});if(initials.length>12)return [];
+ const initials=await c.sourcingMessage.findMany({where:{organizationId:org,enquiryId,kind:{in:["RFQ_INITIAL","CLARIFICATION"]},status:"SENT",batchId:null},orderBy:{id:"asc"},take:13});if(initials.length>12)return [];
  const result=[];for(const i of initials){const x=await candidate(c,org,enquiryId,i,sourceId,sourceVersion);if(x)result.push({requestId:x.requestId,dueAt:x.dueAt,digest:x.digest});}return result;
 }
 
@@ -115,6 +142,13 @@ export async function currentNativeReminderGrant(c:Tx,org:string,enquiryId:strin
  return x&&x.digest===d.digest&&x.grantId===grant&&Date.parse(x.dueAt)<=Date.now()?grant:null;
 }
 
+/** Resolve the original, threadless options provider parent for fixed reminder transport. */
+export async function prepareNativePreliminaryReminder(c:Tx,a:Claim){
+ const m=await c.sourcingMessage.findFirst({where:{organizationId:a.org,enquiryId:a.enquiryId,id:a.operation,kind:"REMINDER",threadId:null,status:"QUEUED"}}),d=parseJson<{nativeReminder?:{requestId:string;sourceId:string;sourceVersion:string;digest:string}}>(m?.decisionJson??null,{}).nativeReminder;
+ if(!m||!d||!await validateNativeReminderDispatch(c,a,"queued"))return null;
+ const initial=await c.sourcingMessage.findFirst({where:{organizationId:a.org,enquiryId:a.enquiryId,id:d.requestId,kind:"CLARIFICATION"}}),x=initial&&await preliminaryCandidate(c,a.org,a.enquiryId,initial,d.sourceId,d.sourceVersion,m.id);
+ return x&&x.digest===d.digest?{providerThreadId:x.providerThreadId,parent:x.parent,evidence:{kind:"NONBINDING_PRELIMINARY_OPTIONS_REMINDER",commercialUse:false,originalRequestId:x.requestId,sourceVersion:x.sourceVersion,previouslyIssuedOptions:true,oneReminderOnly:true}}:null;
+}
 export async function dispatchNativeSupplierReminder(enquiryId:string,id:string){
  await dispatchPendingForEnquiry(enquiryId,{exactReminderMessageIds:[id]});
  const m=await db.sourcingMessage.findFirst({where:{organizationId:await requireTenantId(),id,enquiryId,kind:"REMINDER"},select:{status:true,providerMessageId:true}});

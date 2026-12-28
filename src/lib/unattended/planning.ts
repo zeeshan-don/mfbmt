@@ -1394,6 +1394,14 @@ async function prepareCommercialDispatch(
     if(!checked)return {ok:false,reason:"The preliminary options evidence or verified recipient changed."};
     return {ok:true,attachments:[],attachmentHashes:[],threadId:null,inReplyTo:null,references:null,html:null,governorEvidence:checked.evidence};
   }
+  // An opted-in preliminary reminder remains threadless in Argus, but is
+  // sent as a reply to the independently verified original provider parent.
+  if(message.kind==="REMINDER"&&!message.threadId){
+    const grantId=parseJson<{responsesOutreachGrant?:string}>(message.decisionJson,{}).responsesOutreachGrant;
+    const checked=grantId&&await(await import("../procurement/nativeSupplierReminder")).prepareNativePreliminaryReminder(db,{org:message.organizationId,enquiryId:message.enquiryId,grantId,kind:"REMINDER",recipient:message.recipient,sender:message.senderAddress,operation:message.id,subject:message.subject??undefined,body:message.body});
+    if(!checked)return {ok:false,reason:"The preliminary reminder parent or separate owner permission changed."};
+    return {ok:true,attachments:[],attachmentHashes:[],threadId:checked.providerThreadId,inReplyTo:checked.parent,references:checked.parent,html:null,governorEvidence:checked.evidence};
+  }
   // Supplier messages: real binary attachments + correct thread headers.
   const verified = await verifiedSupplierDispatchAttachments({
     attachmentsJson: message.attachmentsJson,
