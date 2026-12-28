@@ -362,6 +362,7 @@ export async function readStock(tx:Tx,org:string,enquiryId:string,src:Current,ar
   if(!proof)return reject("PACKET_ORIGINAL_UNAVAILABLE");
   if(rows.some(r=>{const e=JSON.parse(r.extractedJson??"{}"),p=proof.office.rows[e.sourceLine-1];return !p||!e.office?.deterministicPacket||e.office.rowDigest!==p.digest||e.office.referenceDigest!==proof.office.referenceDigest||r.description!==p.packetItem?.description||r.quantity!==p.packetItem?.quantity||r.unit!==p.packetItem?.unit||r.specConfirmedAt||r.specSource!=="EXTRACTED";}))return reject("PACKET_ROW_PROOF_REQUIRED");
  }
+ await (await import("./signedOfferAuthority")).preserveLegacyOrdinaryIssueStockProof(tx,org,enquiryId,rows.map(r=>r.id));
  const organization=await tx.organization.findUnique({where:{id:org},select:{inventoryMode:true}});
  const message=await tx.message.findFirst({where:{id:src.sourceId,organizationId:org,enquiryId},select:{fromAddress:true,enquiry:{select:{contactId:true}}}});
  const addr=parseEmailAddress(message?.fromAddress??"");

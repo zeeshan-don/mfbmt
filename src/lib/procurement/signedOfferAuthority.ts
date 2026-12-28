@@ -12,6 +12,7 @@ import {hasRecordedEmailAuthenticationFailure} from "../workflow/unknownSenderIm
 import {readEffectiveNativePolicyJson,nativeCommercialConsentKey} from "./nativeCommercialConsent";
 import {ordinaryFullQuantityCompatible} from "./ordinaryQuantity";
 import {sourceFirstSourcingIntent} from "./sourceFirstCoverage";
+import {z} from "zod";
 export type FirmClient=Prisma.TransactionClient;
 type Keys={org:string;enquiryId:string;threadId:string;itemId:string;replyId:string;eventId:string;price:string;currency:string;offerVersionId?:string};
 type EventProof={ordinary?:boolean;doc?:{sha256:string};proofDigest?:string;nativeId:string;connectionId:string;provider:string;replyId:string;requestId:string;complete:boolean};
@@ -19,7 +20,9 @@ type Frozen={enquiryItemId:string;lineNo:number;description:string;quantity:numb
 type Policy={enabled?:boolean;processor?:string;allowCommercialData?:boolean;allowProcurementText?:boolean;allowFirmCommercialEvidence?:boolean;procurementMailbox?:string;mailbox?:string;allowSalesText?:boolean;receivingLocation?:string;permittedSupplierPaymentTerms?:string[]};
 type VerifiedCaseSeller={kind:"VERIFIED_CASE_SELLER_V1";domain:string;sender:string;supplierId:string;verifiedAt:string;commercialConsentDigest:string};
 type CaseSellerProof=VerifiedCaseSeller|{kind:"PUBLIC_FIRST_PARTY_V1";domain:string;proofDigest:string};
-type OrdinaryBuyerBinding={lineId:string;boundAt:string;sourceVersion:string;sellerSku:string|null;digest:string;caseSeller?:CaseSellerProof};
+const issueStockSchema=z.discriminatedUnion("basis",[z.object({v:z.literal(1),basis:z.literal("PHYSICAL_MATCH"),checkedAt:z.string().datetime(),productId:z.string().min(1),fromStock:z.number().nonnegative(),toSource:z.number().positive(),status:z.enum(["CONFIRMED_SHORT","CONFIRMED_PARTIAL"])}).strict(),z.object({v:z.literal(1),basis:z.literal("SOURCING_FIRST_POLICY"),checkedAt:z.string().datetime(),sourceDemandDigest:z.string().regex(/^[0-9a-f]{64}$/)}).strict()]);
+type IssueStockProof=z.infer<typeof issueStockSchema>;
+type OrdinaryBuyerBinding={lineId:string;boundAt:string;sourceVersion:string;sellerSku:string|null;digest:string;caseSeller?:CaseSellerProof;issueStockProof?:IssueStockProof};
 type OrdinaryRequest=Pick<SourcingMessage,"id"|"organizationId"|"enquiryId"|"threadId"|"recipient"|"senderAddress"|"kind"|"status"|"sentAt"|"createdAt"|"operationKey"|"outboundMessageId"|"providerMessageId"|"decisionJson">;
 const ordinaryPolicyReady=(p:Policy|null)=>!!p?.enabled&&p.processor==="OPENAI_RESPONSES"&&p.allowCommercialData===true&&p.allowFirmCommercialEvidence===true&&p.allowProcurementText===true;
 const recentVerification=(d:Date|null,at:Date)=>d instanceof Date&&Number.isFinite(d.valueOf())&&d<=at&&at.valueOf()-d.valueOf()<=30*86400000;
@@ -101,7 +104,7 @@ function nativeTerms(enq:{deliveryLocation:string|null;deliveryDate:Date|null;cu
 // Static pinned authority keeps its required pre-existing SKU relation. New
 // owner-consented case seller proof freezes exact source demand and seller;
 // an authenticated later statement may supply its SKU, never create a Product.
-async function ordinaryNativeAuthority(tx:FirmClient,a:{org:string;enquiryId:string;itemId:string;buyerSourceId:string;buyer:string;customerContactId:string;terms:NativeTerms;policy:Policy;supplierId:string;sender:string;verifiedAt:Date|null;supplierIsDemo:boolean;sentAt:Date;wording:string;unit:string;frozen:Frozen;expectedSourceVersion:string;expectedSellerSku?:string|null;caseSeller?:CaseSellerProof}){
+async function ordinaryNativeAuthority(tx:FirmClient,a:{org:string;enquiryId:string;itemId:string;buyerSourceId:string;buyer:string;customerContactId:string;terms:NativeTerms;policy:Policy;supplierId:string;sender:string;verifiedAt:Date|null;supplierIsDemo:boolean;sentAt:Date;wording:string;unit:string;frozen:Frozen;expectedSourceVersion:string;expectedSellerSku?:string|null;caseSeller?:CaseSellerProof;issueStockProof?:unknown}){
  const {org,enquiryId,itemId,buyerSourceId,policy,unit,frozen,sentAt}=a;
  const pin=(await import("./ordinaryMail")).ordinaryContact(policy,a.supplierId,a.sender,sentAt);
  const age=(d:Date|null)=>d instanceof Date&&Number.isFinite(d.valueOf())&&d<=sentAt&&sentAt.valueOf()-d.valueOf()<=30*86400000;
@@ -133,18 +136,28 @@ async function ordinaryNativeAuthority(tx:FirmClient,a:{org:string;enquiryId:str
  const prefix="(?:\\d{1,4}[.)](?:\\s+(?=\\S)|(?=[\\p{L}]))|-\\s+)?",sep="(?:\\s*[-:|;\\u2013\\u2014]\\s*|\\s+)";
  if(!new RegExp("^"+prefix+"(?:"+wording+sep+amount+"|"+amount+sep+wording+")[.;]?$","u").test(normal(raw)))return null;
  }
- const checked=Date.parse(cov?.checkedAt??"");
- let firstDemand:string|null=null;
- if(frozen.sourceFirstDemandDigest!==undefined||cov?.basis==="SOURCING_FIRST_POLICY"){
+ const issued=a.issueStockProof===undefined?null:issueStockSchema.safeParse(a.issueStockProof);
+ if(issued&&!issued.success)return null;
+ const issue=issued?.success?issued.data:null;
+ const checked=Date.parse(issue?.checkedAt??cov?.checkedAt??"");
+ if(!Number.isFinite(checked)||checked<m.receivedAt.valueOf()||checked>sentAt.valueOf()||sentAt.valueOf()-checked>=15*60000)return null;
+ let firstDemand:string|null=null,issueProof:IssueStockProof;
+ if(frozen.sourceFirstDemandDigest!==undefined||issue?.basis==="SOURCING_FIRST_POLICY"||!issue&&cov?.basis==="SOURCING_FIRST_POLICY"){
   const [o,row]=await Promise.all([tx.organization.findUnique({where:{id:org},select:{inventoryMode:true}}),tx.enquiryItem.findFirst({where:{organizationId:org,enquiryId,id:itemId,retiredAt:null}})]);
-  const intent=row&&sourceFirstSourcingIntent(row,{org,enquiryId,sourceId:m.id,sourceVersion:sv,inventoryMode:o?.inventoryMode},sentAt.valueOf());
-  if(!intent||intent.demandDigest!==frozen.sourceFirstDemandDigest||intent.quantity!==frozen.quantity||intent.unit!==unit||frozen.fromStock!==0||frozen.toSource!==intent.quantity||checked<m.receivedAt.valueOf())return null;
-  firstDemand=intent.demandDigest;
- }else if(c.engine!=="RESPONSES"||c.sourceVersion!==sv||cov?.id!==i.id||cov.basis!=="PHYSICAL_MATCH"||cov.match!=="EXACT"||!cov.productId||i.matchedProductId!==cov.productId||i.stockMatchStatus!=="EXACT"||i.stockIsStale||!i.inventoryCheckedAt||i.inventoryCheckedAt.valueOf()!==checked||!Number.isFinite(checked)||checked<m.receivedAt.valueOf()||checked>sentAt.valueOf()||sentAt.valueOf()-checked>=15*60000||!["CONFIRMED_SHORT","CONFIRMED_PARTIAL"].includes(cov.status??"")||cov.fromStock!==frozen.fromStock||cov.toSource!==frozen.toSource||i.quantityFromStock!==frozen.fromStock||i.quantityToSource!==frozen.toSource)return null;
+  const intent=row&&sourceFirstSourcingIntent(row,{org,enquiryId,sourceId:m.id,sourceVersion:sv,inventoryMode:o?.inventoryMode},issue?Date.now():sentAt.valueOf(),issue?null:900000);
+  if(!intent||intent.demandDigest!==frozen.sourceFirstDemandDigest||intent.quantity!==frozen.quantity||intent.unit!==unit||frozen.fromStock!==0||frozen.toSource!==intent.quantity||issue&&(issue.basis!=="SOURCING_FIRST_POLICY"||issue.sourceDemandDigest!==intent.demandDigest))return null;
+  firstDemand=intent.demandDigest;issueProof={v:1,basis:"SOURCING_FIRST_POLICY",checkedAt:new Date(checked).toISOString(),sourceDemandDigest:firstDemand};
+ }else{
+  if(issue){const currentChecked=Date.parse(cov?.checkedAt??"");if(issue.basis!=="PHYSICAL_MATCH"||issue.fromStock!==frozen.fromStock||issue.toSource!==frozen.toSource||issue.status!==(frozen.fromStock>0?"CONFIRMED_PARTIAL":"CONFIRMED_SHORT")||c.engine!=="RESPONSES"||c.sourceVersion!==sv||cov?.id!==i.id||cov.basis!=="PHYSICAL_MATCH"||cov.match!=="EXACT"||cov.productId!==issue.productId||i.matchedProductId!==issue.productId||i.stockMatchStatus!=="EXACT"||i.stockIsStale||!i.inventoryCheckedAt||i.inventoryCheckedAt.valueOf()!==currentChecked||!Number.isFinite(currentChecked)||currentChecked<checked||currentChecked>Date.now())return null;issueProof=issue;}
+  else{
+   if(c.engine!=="RESPONSES"||c.sourceVersion!==sv||cov?.id!==i.id||cov.basis!=="PHYSICAL_MATCH"||cov.match!=="EXACT"||!cov.productId||i.matchedProductId!==cov.productId||i.stockMatchStatus!=="EXACT"||i.stockIsStale||!i.inventoryCheckedAt||i.inventoryCheckedAt.valueOf()!==checked||!["CONFIRMED_SHORT","CONFIRMED_PARTIAL"].includes(cov.status??"")||cov.fromStock!==frozen.fromStock||cov.toSource!==frozen.toSource||i.quantityFromStock!==frozen.fromStock||i.quantityToSource!==frozen.toSource)return null;
+   issueProof={v:1,basis:"PHYSICAL_MATCH",checkedAt:new Date(checked).toISOString(),productId:cov.productId,fromStock:frozen.fromStock,toSource:frozen.toSource,status:cov.status as "CONFIRMED_SHORT"|"CONFIRMED_PARTIAL"};
+  }
+ }
  const sourceOnly=!!firstDemand&&!!a.caseSeller;
  const products=sourceOnly?[]:await tx.product.findMany({where:{organizationId:org,name:{equals:i.description,mode:"insensitive"}},select:{id:true,sku:true,name:true,unit:true,category:true,brand:true,material:true,grade:true,size:true,pressureRating:true,schedule:true,standard:true,specs:true,fastenerSpecJson:true,industrialSpecJson:true,isDemo:true,createdAt:true,updatedAt:true},take:2});
  const p=products[0]??null;
- if(!sourceOnly&&(products.length!==1||!p||(!firstDemand&&p.id!==cov?.productId)||p.isDemo||!p.sku||p.name!==i.description||procurementUnit(p.unit)!==unit||p.createdAt>sentAt||p.updatedAt>sentAt||(!firstDemand&&await tx.enquiryItem.count({where:{organizationId:org,enquiryId,retiredAt:null,matchedProductId:p.id}})!==1)))return null;
+ if(!sourceOnly&&(products.length!==1||!p||(!firstDemand&&(issueProof.basis!=="PHYSICAL_MATCH"||p.id!==issueProof.productId))||p.isDemo||!p.sku||p.name!==i.description||procurementUnit(p.unit)!==unit||p.createdAt>sentAt||p.updatedAt>sentAt||(!firstDemand&&await tx.enquiryItem.count({where:{organizationId:org,enquiryId,retiredAt:null,matchedProductId:p.id}})!==1)))return null;
  const relationSelect={id:true,productId:true,sku:true,title:true,description:true,specs:true,isDemo:true,lastSeenAt:true,sourceUrl:true} as const;
  let sellerSku:string|null=null,rel:Prisma.SupplierProductGetPayload<{select:typeof relationSelect}>|null=null;
  if(!a.caseSeller){if(!p)return null;
@@ -158,7 +171,45 @@ async function ordinaryNativeAuthority(tx:FirmClient,a:{org:string;enquiryId:str
  }else if(a.expectedSellerSku!==undefined&&a.expectedSellerSku!==null)return null;
  // Existing downstream catalogueDigest binding revalidates this authority at every approval.
  const digest=(a.caseSeller?"ordinary-case-seller-v1:":firstDemand?"ordinary-source-first-v1:":workbook?"ordinary-workbook-v1:":"ordinary-native-v1:")+bodySha(JSON.stringify([org,enquiryId,itemId,a.buyer,a.customerContactId,m.fromAddress,m.receivedAt.toISOString(),a.terms,sv,workbook??raw,ln,i.description,...(clarified.length?[clarified]:[]),i.quantity,unit,checked,p,rel,a.caseSeller??pin,a.caseSeller?null:a.verifiedAt?.toISOString(),sentAt.toISOString(),[frozen.enquiryItemId,frozen.lineNo,frozen.description,frozen.quantity,frozen.unit,frozen.fromStock,frozen.toSource,[...frozen.supplierIds].sort()],...(firstDemand?[firstDemand]:[])]));
- return {productId:p?.id??null,digest,sellerSku,sourceVersion:sv,sourceFirst:!!firstDemand};
+ return {productId:p?.id??null,digest,sellerSku,sourceVersion:sv,sourceFirst:!!firstDemand,issueStockProof:issueProof};
+}
+const legacyIssueKey=(org:string,enquiryId:string,requestId:string,b:OrdinaryBuyerBinding)=>"procurement.ordinary.issue-stock.v1:"+bodySha(JSON.stringify([org,enquiryId,requestId,b.lineId,b.digest]));
+async function exactFrozenProof(tx:FirmClient,org:string,enquiryId:string,request:OrdinaryRequest,sourceVersion:string){
+ try{
+  if(request.organizationId!==org||request.enquiryId!==enquiryId||request.kind!=="RFQ_INITIAL"||request.status!=="SENT"||!request.providerMessageId||!request.outboundMessageId||!request.sentAt||!request.senderAddress)return null;
+  const d=parseJson<{planHash?:string;responsesOutreachGrant?:string}>(request.decisionJson,{}),k=/^rfq-initial:([^:]+):([^:]+)$/.exec(request.operationKey);if(!k||!d.planHash||!d.responsesOutreachGrant)return null;
+  const plan=await tx.sourcingOutreachPlan.findFirst({where:{organizationId:org,enquiryId,id:k[1],status:"FROZEN",hash:d.planHash}});if(!plan)return null;
+  const frozen=parseJson<import("../unattended/planning").PlanPayload|null>(plan.planJson,null);if(!frozen||bodySha(JSON.stringify(frozen))!==plan.hash)return null;
+  const {nativeFreezeReceiptKey,nativeFrozenDraftProof}=await import("../unattended/planning"),receipt=await tx.appSetting.findFirst({where:{organizationId:org,key:nativeFreezeReceiptKey(plan.id)},select:{value:true}});
+  return receipt&&receipt.value===await nativeFrozenDraftProof(tx,org,enquiryId,plan.id,frozen,plan.hash,sourceVersion,request.senderAddress,d.responsesOutreachGrant)?{digest:receipt.value,supplierId:k[2]}:null;
+ }catch{return null;}
+}
+function legacyReceipt(org:string,enquiryId:string,request:OrdinaryRequest,b:OrdinaryBuyerBinding,freezeDigest:string,proof:IssueStockProof){return {v:1,org,enquiryId,requestId:request.id,lineId:b.lineId,bindingDigest:b.digest,sourceVersion:b.sourceVersion,freezeDigest,proof};}
+/** Preserve only an independently verified original binding BEFORE native stock
+ * observations are overwritten. Existing messages/freeze receipts remain immutable. */
+export async function preserveLegacyOrdinaryIssueStockProof(tx:FirmClient,org:string,enquiryId:string,lineIds:string[]){
+ if(await requireTenantId()!==org||!lineIds.length)return;
+ const messages=await tx.sourcingMessage.findMany({where:{organizationId:org,enquiryId,kind:"RFQ_INITIAL",status:"SENT",decisionJson:{contains:"ordinaryBuyerBindings"}}});
+ for(const request of messages){
+  const d=parseJson<{ordinaryBuyerBindings?:OrdinaryBuyerBinding[];rfqLineSnapshot?:Frozen[];ordinaryPublicSellerBindings?:import("./publicOrdinarySellerAuthority").PublicOrdinarySellerBinding[]}>(request.decisionJson,{});
+  if(!Array.isArray(d.ordinaryBuyerBindings)||!Array.isArray(d.rfqLineSnapshot))continue;
+  for(const b of d.ordinaryBuyerBindings.filter(b=>b&&lineIds.includes(b.lineId)&&b.issueStockProof===undefined)){
+   const key=legacyIssueKey(org,enquiryId,request.id,b);if(await tx.appSetting.findFirst({where:{organizationId:org,key},select:{key:true}}))continue;
+   const freeze=await exactFrozenProof(tx,org,enquiryId,request,b.sourceVersion),boundAt=new Date(b.boundAt);if(!freeze||!Number.isFinite(boundAt.valueOf())||boundAt>request.createdAt||request.createdAt>request.sentAt!)continue;
+   const fresh=await captureOrdinaryBuyerBindings(tx,{org,enquiryId,supplierId:freeze.supplierId,sender:request.recipient,sourceVersion:b.sourceVersion,lines:d.rfqLineSnapshot.filter(l=>l.enquiryItemId===b.lineId),boundAt,publicBindings:d.ordinaryPublicSellerBindings});
+   if(fresh.length!==1||!fresh[0].issueStockProof)continue;
+   const {issueStockProof:proof,...prior}=fresh[0];if(JSON.stringify(prior)!==JSON.stringify(b))continue;
+   await tx.appSetting.create({data:{organizationId:org,key,value:JSON.stringify(legacyReceipt(org,enquiryId,request,b,freeze.digest,proof))}});
+  }
+ }
+}
+async function issuedStockProof(tx:FirmClient,org:string,enquiryId:string,request:OrdinaryRequest,b:OrdinaryBuyerBinding):Promise<{ok:true;proof?:IssueStockProof}|{ok:false}>{
+ const stored=b.issueStockProof===undefined?await tx.appSetting.findFirst({where:{organizationId:org,key:legacyIssueKey(org,enquiryId,request.id,b)},select:{value:true}}):null;
+ if(b.issueStockProof===undefined&&!stored)return {ok:true}; // old binding remains strict against the intact original row
+ const freeze=await exactFrozenProof(tx,org,enquiryId,request,b.sourceVersion);if(!freeze)return {ok:false};
+ const p=issueStockSchema.safeParse(b.issueStockProof??parseJson<{proof?:unknown}>(stored?.value??null,{}).proof);if(!p.success)return {ok:false};
+ if(stored&&stored.value!==JSON.stringify(legacyReceipt(org,enquiryId,request,b,freeze.digest,p.data)))return {ok:false};
+ return {ok:true,proof:p.data};
 }
 // Capture positive authority only during the native RFQ freeze transaction. Existing
 // RFQs or legacy outreach cannot acquire a binding retroactively on receipt of a quote.
@@ -189,7 +240,7 @@ export async function captureOrdinaryBuyerBindings(tx:FirmClient,a:{org:string;e
   const caseSeller:CaseSellerProof|undefined=pub?{kind:"PUBLIC_FIRST_PARTY_V1",domain:pub.domain,proofDigest:bodySha(JSON.stringify(pub))}:known??undefined;
   if(!pin&&!caseSeller)continue;
   const authority=await ordinaryNativeAuthority(tx,{org,enquiryId,itemId:line.enquiryItemId,buyerSourceId:source[1],buyer,customerContactId:enq.contactId,terms,policy,supplierId,sender,verifiedAt:supplier?.lastVerifiedAt??null,supplierIsDemo:supplier?.isDemo??false,sentAt:boundAt,wording:line.description,unit,frozen:line,expectedSourceVersion:sourceVersion,caseSeller});
-  if(authority)bindings.push({lineId:line.enquiryItemId,boundAt:boundAt.toISOString(),sourceVersion,sellerSku:authority.sellerSku,digest:authority.digest,...(caseSeller?{caseSeller}:{})});
+  if(authority)bindings.push({lineId:line.enquiryItemId,boundAt:boundAt.toISOString(),sourceVersion,sellerSku:authority.sellerSku,digest:authority.digest,issueStockProof:authority.issueStockProof,...(caseSeller?{caseSeller}:{})});
  }
  return bindings;
 }
@@ -271,7 +322,8 @@ export async function verifiedPartnerOffer(tx:FirmClient,k:Keys,quoteId?:string)
   }
   if(b.caseSeller&&!caseSeller||!caseSeller&&(b.sellerSku===null||!(await import("./ordinaryMail")).ordinaryContact(policy,supplier.id,seller,request.sentAt)))return null;
   const terms=nativeTerms(enq,policy);if(!terms)return null;
-  const authority=await ordinaryNativeAuthority(tx,{org,enquiryId,itemId,buyerSourceId:buyerMail.id,buyer,customerContactId:enq.contactId,terms,policy,supplierId:supplier.id,sender:seller,verifiedAt:supplier.lastVerifiedAt,supplierIsDemo:supplier.isDemo,sentAt:boundAt,wording:fullWording,unit,frozen:match[0],expectedSourceVersion:b.sourceVersion,expectedSellerSku:b.sellerSku,caseSeller});
+  const issue=await issuedStockProof(tx,org,enquiryId,request,b);if(!issue.ok)return null;
+  const authority=await ordinaryNativeAuthority(tx,{org,enquiryId,itemId,buyerSourceId:buyerMail.id,buyer,customerContactId:enq.contactId,terms,policy,supplierId:supplier.id,sender:seller,verifiedAt:supplier.lastVerifiedAt,supplierIsDemo:supplier.isDemo,sentAt:boundAt,wording:fullWording,unit,frozen:match[0],expectedSourceVersion:b.sourceVersion,expectedSellerSku:b.sellerSku,caseSeller,issueStockProof:issue.proof});
   if(!authority||authority.digest!==b.digest)return null;
   productId=authority.productId;catalogueDigest=authority.digest;sourceFirst=authority.sourceFirst;
  }
