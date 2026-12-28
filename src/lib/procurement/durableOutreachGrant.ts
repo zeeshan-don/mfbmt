@@ -207,7 +207,8 @@ export async function claimDurableOutreachSend(c:Pick<PrismaClient,"$transaction
 
 
 /** A delayed verified reply may renew negotiation only, never initial RFQ. */
-export async function renewDurableNegotiationGrant(c:Tx,a:{org:string;enquiryId:string;threadId:string;requestId:string;eventId:string;jobId:string;workerId:string;attempt:number;recipient:string;senderAddress:string|null}):Promise<string|null>{
+type NegotiationRenewalScope={org:string;enquiryId:string;threadId:string;requestId:string;eventId:string;jobId:string;workerId:string;attempt:number;recipient:string;senderAddress:string|null};
+async function validatedNegotiationRenewal(c:Tx,a:NegotiationRenewalScope){
  const now=new Date(),p=await activePolicy(c,a.org,"NEGOTIATION",now);
  const old=grantSchema.safeParse(parseJson(await read(c,a.org,key(a.enquiryId)),null));
  if(!p||!old.success)return null;
@@ -227,6 +228,12 @@ export async function renewDurableNegotiationGrant(c:Tx,a:{org:string;enquiryId:
  if(await c.sourcingMessage.findFirst({where:{organizationId:a.org,enquiryId:a.enquiryId,threadId:a.threadId,kind:"NEGOTIATION",status:{in:["QUEUED","SENDING","UNCERTAIN","FAILED_SAFE"]}},select:{id:true}}))return null;
  const expires=new Date(Math.min(Date.parse(p.policy.expiresAt),now.getTime()+86400000,enq.responseDeadline?.getTime()??Infinity));
  if(expires<=now)return null;
+ return {g,r,expires};
+}
+/** Read-only admission; never pins or renews authority. */
+export async function canRenewDurableNegotiationGrant(c:Tx,a:NegotiationRenewalScope){return !!await validatedNegotiationRenewal(c,a);}
+export async function renewDurableNegotiationGrant(c:Tx,a:NegotiationRenewalScope):Promise<string|null>{
+ const v=await validatedNegotiationRenewal(c,a);if(!v)return null;const {g,r,expires}=v;
  const existing=await activeGrant(c,a.org,a.enquiryId,"NEGOTIATION",a.recipient,a.senderAddress);
  if(existing)return existing.grant.id;
  const next=grantSchema.parse({...g,id:"durable:"+randomUUID(),kinds:["NEGOTIATION"],recipients:[r],expires:expires.toISOString()});

@@ -1,0 +1,23 @@
+import {expect,it,vi} from "vitest";
+import type {Prisma} from "@prisma/client";
+const grants=vi.hoisted(()=>({current:vi.fn(),durable:vi.fn()}));
+vi.mock("../src/lib/procurement/outreachGrant",()=>({currentOutreachGrant:grants.current}));
+vi.mock("../src/lib/procurement/durableOutreachGrant",()=>({durableOutreachPermittedEnvironment:grants.durable,isDurableOutreachGrant:vi.fn(),renewDurableNegotiationGrant:vi.fn(),canRenewDurableNegotiationGrant:vi.fn()}));
+vi.mock("../src/lib/procurement/nativeCommercialConsent",()=>({readEffectiveNativePolicyJson:vi.fn().mockResolvedValue(JSON.stringify({enabled:true,allowNonbindingRfq:true,allowProcurementText:true,negotiationWindow:{startHour:0,endHour:24,minIntervalMinutes:1,maximumAgeHours:72}}))}));
+import {negotiationEligibleOfferIds} from "../src/lib/procurement/responsesNegotiation";
+it("exposes exact current proposals only when negotiation is allowed, without creating a message or grant",async()=>{
+ grants.current.mockResolvedValue("recording");grants.durable.mockReturnValue(false);
+ const event={receivedAt:new Date(Date.now()-1000),recipient:"supplier@fixture.test",senderAddress:"proc@fixture.test",decisionJson:JSON.stringify({replyId:"reply",sourceVersion:"source"})};
+ const policy={commercialWorkflow:"OWNER_APPROVAL",outreachEnabled:true,followUpEnabled:true,negotiationEnabled:true,maxNegotiationRounds:1,pausedAt:null};
+ const proposal={id:"offer",enquiryItemId:"line",unitPrice:2,currency:"AED",status:"PROPOSED",evidenceJson:JSON.stringify({sourceVersion:"source"})};
+ const prior=vi.fn().mockResolvedValue([]),create=vi.fn();
+ const db={sourcingMessage:{findFirst:vi.fn().mockResolvedValue(event),findMany:prior,create},sourcingPolicy:{findFirst:vi.fn().mockResolvedValue(policy)},organization:{findFirst:vi.fn().mockResolvedValue({timezone:"UTC"})},enquiry:{findFirst:vi.fn().mockResolvedValue({publicRef:"CASE-2026-0001",responseDeadline:null})},customerQuotation:{findFirst:vi.fn().mockResolvedValue(null)},sourcingOfferVersion:{findMany:vi.fn().mockImplementation(async q=>q.where.id.in.includes("offer")?[proposal]:[]),findFirst:vi.fn().mockResolvedValue({id:"offer"})},supplierThreadLine:{findFirst:vi.fn().mockResolvedValue({lineNo:1})}} as unknown as Prisma.TransactionClient;
+ const scope={org:"org",enquiryId:"case",threadId:"thread",eventId:"event",offerIds:["offer","stale"]},lease={jobId:"job",workerId:"worker",attempt:1};
+ const eligible=()=>negotiationEligibleOfferIds(db,scope,event.senderAddress,lease);
+ expect(await eligible()).toEqual(["offer"]);
+ policy.negotiationEnabled=false;expect(await eligible()).toEqual([]);policy.negotiationEnabled=true;
+ grants.current.mockResolvedValue(null);expect(await eligible()).toEqual([]);grants.current.mockResolvedValue("recording");
+ prior.mockResolvedValue([{decisionJson:"{}",round:1,createdAt:new Date(Date.now()-120000)}]);expect(await eligible()).toEqual([]);
+ prior.mockResolvedValue([{decisionJson:JSON.stringify({agentEventId:"event"}),round:0,createdAt:new Date(Date.now()-120000)}]);expect(await eligible()).toEqual([]);
+ expect(create).not.toHaveBeenCalled();
+});

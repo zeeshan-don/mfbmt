@@ -6,7 +6,7 @@ import {parseJson} from "../json";
 import {enqueueUnattendedMessage,dispatchPendingForEnquiry} from "../unattended/planning";
 import {SUPPLIER_NEGOTIATION_TERMS} from "../unattended/commercialWording";
 import {currentOutreachGrant} from "./outreachGrant";
-import {durableOutreachPermittedEnvironment,isDurableOutreachGrant,renewDurableNegotiationGrant} from "./durableOutreachGrant";
+import {durableOutreachPermittedEnvironment,isDurableOutreachGrant,renewDurableNegotiationGrant,canRenewDurableNegotiationGrant} from "./durableOutreachGrant";
 type Client=Prisma.TransactionClient;
 type R={org:string;enquiryId:string;threadId:string;eventId:string;offerIds:string[]};
 type Window={startHour:number;endHour:number;minIntervalMinutes:number;maximumAgeHours:number};
@@ -53,6 +53,22 @@ export async function verifiedDurableInitial(tx:Prisma.TransactionClient,r:R,eve
   tx.outboundMessage.findFirst({where:{id:request.outboundMessageId,organizationId:r.org,operationKey:request.operationKey,kind:"SUPPLIER_RFQ",status:"SENT",recipient:event.recipient,providerMessageId:request.providerMessageId,providerThreadId:request.providerThreadId},select:{id:true}}),
  ]);
  return thread&&outbound?{requestId:request.id,grant:proof.responsesOutreachGrant}:null;
+}
+/** Pin only currently admissible offer IDs for the planner. Read-only; queueProposalFollowup still revalidates all authority and quotas. */
+export async function negotiationEligibleOfferIds(tx:Client,r:R,senderAddress:string|null,lease:ReplyLease){
+ if(!senderAddress||!r.offerIds.length)return [];
+ const checked=await verifiedProposalNegotiation(tx,r);let ids=r.offerIds;
+ if(!checked){ids=[];for(const id of r.offerIds)if(await verifiedProposalNegotiation(tx,{...r,offerIds:[id]}))ids.push(id);}
+ if(!ids.length)return [];
+ const v=checked??await verifiedProposalNegotiation(tx,{...r,offerIds:ids.slice(0,50)});if(!v)return [];
+ const {event,policy,window}=v;
+ const previous=await tx.sourcingMessage.findMany({where:{organizationId:r.org,enquiryId:r.enquiryId,threadId:r.threadId,kind:"NEGOTIATION"},orderBy:{round:"desc"}});
+ if(previous.some(m=>parseJson<{agentEventId?:string}>(m.decisionJson,{}).agentEventId===r.eventId)||(previous[0]?.round??0)+1>policy.maxNegotiationRounds||previous.some(m=>Date.now()-m.createdAt.getTime()<window.minIntervalMinutes*60000))return [];
+ const grant=await currentOutreachGrant(tx,r.org,r.enquiryId,"NEGOTIATION",event.recipient,senderAddress);
+ if(!durableOutreachPermittedEnvironment())return grant?ids.slice(0,50):[];
+ const prior=await verifiedDurableInitial(tx,r,event,senderAddress);if(!prior)return [];
+ if(grant)return isDurableOutreachGrant(grant)?ids.slice(0,50):[];
+ return await canRenewDurableNegotiationGrant(tx,{org:r.org,enquiryId:r.enquiryId,threadId:r.threadId,requestId:prior.requestId,eventId:r.eventId,...lease,recipient:event.recipient,senderAddress})?ids.slice(0,50):[];
 }
 export async function queueProposalFollowup(tx:Prisma.TransactionClient,r:R,correlationToken:string,senderAddress:string|null,lease?:ReplyLease){
  if(!senderAddress)return null;

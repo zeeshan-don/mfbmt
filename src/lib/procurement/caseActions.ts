@@ -95,7 +95,8 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
   f.facts.remainingSourceRows=s.sourceAccountingUnverified?(s.remainingInputs||null):s.remainingInputs??null;
   f.facts.sourceAccountingUnverified=!!s.sourceAccountingUnverified;f.facts.uncheckedStock=s.uncheckedRows??null;
  }
- const ready=!tableIncomplete&&!s.sourceAccountingUnverified&&!s.uncheckedRows&&!s.remainingInputs&&!pendingMedia.length;
+ const sourceBound=!tableIncomplete&&!s.sourceAccountingUnverified&&!s.remainingInputs&&!pendingMedia.length;
+ const ready=sourceBound&&!s.uncheckedRows;
  const canTime=!!s.unknownStockCount&&ready&&!s.probe&&(s.probeRounds??0)<2&&!s.boundStockDraft;
  const files=src.data.attachments.map(a=>{const r=m.files?.find(x=>x.id===a.id&&x.sha===a.sha256&&x.grant===grantSig);return {id:a.id,sha256:a.sha256,code:r?.code??"UNINSPECTED"}});
  const retryableFiles=files.filter(a=>!["ORIGINAL_NO_SAFE_VIEW","ORIGINAL_FORMAT_MISMATCH","ORIGINAL_INTEGRITY_MISMATCH","ORIGINAL_FORMAT_NOT_SUPPORTED","ORIGINAL_SIZE_OUTSIDE_LIMIT"].includes(a.code));
@@ -135,8 +136,8 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
   if(triage==="PENDING"&&available&&intakePhase!=="EXCEPTION")add(src.data.sourceId,src.version,"request",[...procurementToolSpec,...inspect,...(s.read?(blankAttachmentRequest?(attachmentIntent?[attachmentDispositionTool(attachmentIntent.proofDigest)]:[]):[caseDispositionTool]):[])]);
  }else if(available&&intakePhase!=="EXCEPTION")add(src.data.sourceId,src.version,"request",!tableIncomplete&&["WAITING_SUPPLIER","AWAITING_QUOTATION_APPROVAL"].includes(intakePhase??"")?[...procurementToolSpec]:[...procurementToolSpec,...inspect,...(s.read?[save]:[]),...(s.demand&&!tableIncomplete?[intakeToolSpecs[1]]:[]),
   ...(canTime?[warehouseTimer]:[]),...(stockCost?[stockCost]:[]),...(pinnedStockDraft&&s.stock&&ready&&src.data.stockDraftEnabled&&!s.boundStockDraft?[pinnedStockDraft]:[]),
-  ...(src.data.allowPublicResearch&&s.stock?[publicLeadTool]:[]),...(src.data.sourcingResearchEnabled&&(src.data.allowNonbindingRfq||src.data.allowPublicResearch)&&s.stock&&!s.rfq?[supplierTools[0]]:[]),
-  ...(src.data.allowNonbindingRfq&&s.researched&&!s.rfq?[caseInspectShortlistTool,compactShortlist?caseChooseCompactShortlistTool:caseChooseShortlistTool]:[]),...(src.data.allowNonbindingRfq&&s.ranked&&ready&&!s.rfq?[supplierTools[2]]:[])]);
+  ...(src.data.allowPublicResearch&&s.stock&&ready?[publicLeadTool]:[]),...(src.data.sourcingResearchEnabled&&(src.data.allowNonbindingRfq||src.data.allowPublicResearch)&&s.stock&&sourceBound&&!s.rfq?[supplierTools[0]]:[]),
+  ...(src.data.allowNonbindingRfq&&s.researched&&sourceBound&&!s.rfq?[caseInspectShortlistTool,compactShortlist?caseChooseCompactShortlistTool:caseChooseShortlistTool]:[]),...(src.data.allowNonbindingRfq&&s.ranked&&ready&&!s.rfq?[supplierTools[2]]:[])]);
  // With two substantive originals, no inventory or commercial work is
  // offered until both are independently bound (or a sibling is a verified
  // exclusion). A readable first page alone is not an accepted complete demand.
@@ -262,7 +263,9 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
    const safeRead=!fence||(!recorded&&(fence.phase==="SETTLED"||fence.phase==="READ_OK"&&(!fence.resumes||fence.job===j.jobId))),safeWrite=!!fence&&fence.source===p.d.sourceVersion&&(fence.phase==="READ_OK"||fence.phase==="CORRECTION_PENDING"&&fence.job===j.jobId&&!fence.corrections);
    if(safeRead&&!read&&p.allowCommercialData&&p.d.ordinary&&p.d.proofDigest&&p.event.receivedAt&&p.event.senderAddress&&p.ordinaryRows.length&&p.lines.length===p.ordinaryRows.length&&p.lines.every(l=>p.ordinaryRows.filter(r=>r.lineNo===l.lineNo&&r.sourceLine>0).length===1))revisions.push({id:x.id,version:p.d.sourceVersion,thread:p.thread.id,reply:p.d.replyId,native:p.d.nativeId,request:p.d.requestId,at:p.event.receivedAt,recipient:p.event.recipient,box:p.event.senderAddress,supplier:p.supplier.id,completeRows:true});
    const [get,save,negotiate,cost,draft]=caseSupplierTools,exactSave=p.d.ordinary&&p.d.proofDigest&&p.ordinaryRows.length>20&&progress?caseVerifiedSupplierOfferSelectionTool:save;
-   add(x.id,p.d.sourceVersion,"supplier",[...(safeRead?[get]:[]),...(!recorded&&safeWrite?[exactSave]:[]),...(recorded&&!receipt.negotiationId?[negotiate]:[]),...(recorded&&p.allowCommercialData?[cost]:[]),...(recorded&&p.allowCommercialData&&receipt.plan&&!receipt.boundQuote?[draft]:[])]);
+   const negotiationIds=recorded&&!receipt.negotiationId?await(await import("./responsesNegotiation")).negotiationEligibleOfferIds(tx,{org:tenant,enquiryId:enq,threadId:p.thread.id,eventId:x.id,offerIds:receipt.recordIds??[]},p.event.senderAddress,{jobId:j.jobId,workerId:j.workerId,attempt:j.attempt}):[];
+   if(negotiationIds.length)supplierProgress.push({eventId:x.id,negotiationEligibleOfferIds:negotiationIds});
+   add(x.id,p.d.sourceVersion,"supplier",[...(safeRead?[get]:[]),...(!recorded&&safeWrite?[exactSave]:[]),...(negotiationIds.length?[negotiate]:[]),...(recorded&&p.allowCommercialData?[cost]:[]),...(recorded&&p.allowCommercialData&&receipt.plan&&!receipt.boundQuote?[draft]:[])]);
   }else{
    const p=await caseBuyerScope(tx,tenant,ej);if(!p)continue;const [get,po,explicit,counter,prepare]=caseBuyerTools;
    const native=parseJson<{calls?:number;phase?:string;terminal?:unknown;counter?:unknown}>((await tx.appSetting.findFirst({where:{organizationId:tenant,key:"procurement.buyer.action.v1:"+x.id}}))?.value??null,{});
