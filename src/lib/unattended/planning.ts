@@ -1227,7 +1227,7 @@ async function prepareCommercialDispatch(
       where: { id: relatedId },
       include: { lines: { orderBy: { lineNo: "asc" } }, supplier: true, salesOrder: true },
     });
-    if (!po) return { ok: false, reason: "Purchase order not found at dispatch." };
+    if (!po||po.organizationId!==message.organizationId||po.salesOrder.enquiryId!==message.enquiryId) return { ok: false, reason: "Purchase order not found at dispatch." };
     const shipment=await(await import("../procurement/partnerPurchase")).currentPurchaseShipment(db,po.organizationId,po);if(!shipment.ok)return {ok:false,reason:shipment.error};
     if (!matchesCommercialRecipient(message.recipient, po.supplier.email)) {
       return { ok: false, reason: changedCommercialRecipient };
@@ -1290,7 +1290,9 @@ async function prepareCommercialDispatch(
       currentSender: sender,
       currentMailboxRole: mailboxRole,
     });
-    if (!allowed.ok) return { ok: false, reason: allowed.reason ?? "Purchase order approval is not valid at dispatch." };
+    if (!allowed.ok||!allowed.approvalId) return { ok: false, reason: allowed.reason ?? "Purchase order approval is not valid at dispatch." };
+    const governorEvidence=await(await import("../procurement/partnerPurchase")).currentPurchaseGovernorEvidence(db,{org:message.organizationId,enquiryId:message.enquiryId,purchaseId:po.id,recipient:message.recipient,sender,approvalId:allowed.approvalId,contentHash,attachmentHash});
+    if(!governorEvidence)return {ok:false,reason:"Current approved purchase and authenticated supplier evidence changed. No purchase was released."};
     return {
       ok: true,
       approval: { id: allowed.approvalId ?? null, type: "SUPPLIER_PO", entityId: po.id, hash: contentHash },
@@ -1301,13 +1303,7 @@ async function prepareCommercialDispatch(
       references: null,
       html,
       attachmentHashes: [{ filename: `${po.poNumber}.pdf`, sha256: attachmentHash, size: attachmentBuffer.length }],
-      governorEvidence: {
-        documentNumber: po.poNumber, currency: po.currency, total: po.total.toString(),
-        ...(shipment.charge?{goodsSubtotal:po.subtotal.toString(),supplierShipmentCharge:shipment.charge,taxAmount:po.taxAmount.toString(),shipmentAuthorityDigest:shipment.authorityDigest}:{}),
-        terms: { payment: po.paymentTerms, delivery: po.deliveryTerms, location: po.deliveryLocation, expectedDeliveryDate: po.expectedDeliveryDate },
-        lines: po.lines.map(({ lineNo, description, quantity, unit, unitPrice, lineTotal }) =>
-          ({ lineNo, description, quantity, unit, unitPrice: unitPrice.toString(), lineTotal: lineTotal.toString() })),
-      },
+      governorEvidence,
     };
   }
   if (message.kind === "CUSTOMER_INVOICE") {
@@ -2385,8 +2381,12 @@ async function claimCommercialDispatch(
         supplier: { select: { email: true } }, lines: { select: { supplierOfferId: true } },salesOrder:{select:{quotationId:true}},
       } });
       liveRecipient = po?.supplier.email;
-      if(po)reason=(await(await import("../procurement/partnerPurchase")).partnerPurchaseBlock(tx,message.organizationId,message.enquiryId,documentId))??undefined;
-      if (po) {offerIds = po.lines.map(line => line.supplierOfferId);quoteId=po.salesOrder.quotationId;}
+      if(po){
+        const a=prepared.approval,h=prepared.attachmentHashes;
+        const currentEvidence=a?.id&&h.length===1&&message.senderAddress?await(await import("../procurement/partnerPurchase")).currentPurchaseGovernorEvidence(tx,{org:message.organizationId,enquiryId:message.enquiryId,purchaseId:documentId,recipient:message.recipient,sender:message.senderAddress,approvalId:a.id,contentHash:a.hash,attachmentHash:h[0].sha256}):null;
+        if(!currentEvidence||!prepared.governorEvidence||JSON.stringify(currentEvidence)!==JSON.stringify(prepared.governorEvidence))reason="The approved purchase or supplier evidence changed during Governor review. No purchase was dispatched.";
+        offerIds=po.lines.map(line=>line.supplierOfferId);quoteId=po.salesOrder.quotationId;
+      }
     } else if (documentId) {
       liveRecipient = (await tx.customerInvoice.findUnique({ where: { id: documentId },
         select: { salesOrder: { select: { customerEmail: true } } } }))?.salesOrder.customerEmail;
