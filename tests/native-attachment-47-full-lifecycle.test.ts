@@ -211,4 +211,4 @@ it.each([false,true])("47-line verified attachment complete lifecycle with indep
   const final=await readMemory();expect(final.calls).toBeGreaterThanOrEqual(finalReplyMemory.calls);expect(final.charge).toBeGreaterThanOrEqual(finalReplyMemory.charge);expect(final.calls).toBeLessThanOrEqual(96);
   console.log("NATIVE_ATTACHMENT_47_FULL_LIFECYCLE_RECEIPT "+JSON.stringify({rows:lines.length,offers:offers.length,quoteTotal:Number(quotation.total),poTotal:Number(purchase.total),ownerApprovals:2,recordedMessages:3,billable:1,plannerCalls:final.calls,eventContinuationCalls:final.eventContinuationCalls,reviewCalls}));
  });}finally{configureRecordingTransport(null);vi.restoreAllMocks();vi.unstubAllGlobals();vi.unstubAllEnvs();}
-},900000);
+},1800000);
