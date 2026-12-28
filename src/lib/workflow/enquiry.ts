@@ -159,6 +159,12 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
   }
 
   const identity = identify({ channel: input.channel, from: input.from });
+  // An explicit provider thread remains authoritative. Otherwise bind the
+  // conversation to a nonempty canonical sender (WhatsApp has email="").
+  const conversationKey = input.conversationExternalId?.trim()
+    ? input.conversationExternalId
+    : (identity.email || identity.phone || input.from.trim()).toLowerCase();
+  if (!conversationKey) throw new Error("Inbound conversation identity is missing.");
   const exclusion = await findExclusion(identity.candidates);
   const excluded = Boolean(exclusion && isPrivateCategory(exclusion.category));
 
@@ -177,11 +183,6 @@ export async function ingestInboundMessage(input: IngestInput): Promise<IngestRe
   if (exclusion && contact.kind !== exclusion.category) {
     await db.contact.update({ where: { id: contact.id }, data: { kind: exclusion.category } });
   }
-
-  const conversationKey =
-    input.conversationExternalId ??
-    identity.email ??
-    (identity.phone || input.from).toLowerCase();
 
   // Concurrent messages from the same sender must share one conversation. A
   // read-then-create is not safe under a burst (two workers both see nothing),
