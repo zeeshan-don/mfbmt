@@ -24,6 +24,7 @@ import {preliminaryWorkSummary} from "./preliminarySupplierResearch";
 import {caseRfqPlanDigest} from "./responsesSourcing";
 import {buildPlanPayload} from "../unattended/planning";
 import {loadFence} from "./replyTurnFence";
+import {eligibleStockOnlyLineIds,calculateCoveredStockPlan} from "./responsesStockCost";
 
 type Tx=Prisma.TransactionClient;
 export type CaseJob={enquiryId:string;jobId:string;workerId:string;attempt:number};
@@ -126,11 +127,14 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
  // planner context. No previous model/tool history is required to cite it;
  // prepareStockQuotation still recalculates and verifies the complete plan.
  const compactShortlist=triage==="DEMAND"&&s.researched===true&&(smallOutputCompactShortlistEnabled()||await tx.enquiryItem.count({where:{organizationId:tenant,enquiryId:enq,retiredAt:null,sourceKey:{startsWith:"responses:"+src.data.sourceId+":"}}})>20);
- const pinnedStockDraft=typeof s.pricedStock==="string"&&/^[a-f0-9]{64}$/.test(s.pricedStock)?{...stockDraftTool,parameters:{...stockDraftTool.parameters,properties:{planDigest:{type:"string",enum:[s.pricedStock]}}}}:null;
+ const allStockIds=triage==="DEMAND"&&available&&s.stock&&ready&&src.data.allowCommercialData?await eligibleStockOnlyLineIds(tx,tenant,enq,src.data):null;
+ const stockCost=allStockIds?{...stockCostTool,description:"Calculate the current exact stock-only plan for every required active line. All line IDs must be included once; no purchase, reservation or approval is authorized.",parameters:{...stockCostTool.parameters,properties:{lineIds:{type:"array",items:{type:"string",enum:allStockIds}}}}}:null;
+ const currentStockPlan=allStockIds&&typeof s.pricedStock==="string"&&src.data.stockDraftEnabled&&!s.boundStockDraft?await calculateCoveredStockPlan(tx,tenant,enq,src.data,{lineIds:allStockIds},false):null;
+ const pinnedStockDraft=currentStockPlan?.ok&&"digest" in currentStockPlan.data&&currentStockPlan.data.digest===s.pricedStock&&currentStockPlan.data.pricingState==="PRICED"&&typeof s.pricedStock==="string"&&/^[a-f0-9]{64}$/.test(s.pricedStock)?{...stockDraftTool,parameters:{...stockDraftTool.parameters,properties:{planDigest:{type:"string",enum:[s.pricedStock]}}}}:null;
  if(triage&&triage!=="DEMAND"){
   if(triage==="PENDING"&&available&&intakePhase!=="EXCEPTION")add(src.data.sourceId,src.version,"request",[...procurementToolSpec,...inspect,...(s.read?(blankAttachmentRequest?(attachmentIntent?[attachmentDispositionTool(attachmentIntent.proofDigest)]:[]):[caseDispositionTool]):[])]);
  }else if(available&&intakePhase!=="EXCEPTION")add(src.data.sourceId,src.version,"request",!tableIncomplete&&["WAITING_SUPPLIER","AWAITING_QUOTATION_APPROVAL"].includes(intakePhase??"")?[...procurementToolSpec]:[...procurementToolSpec,...inspect,...(s.read?[save]:[]),...(s.demand&&!tableIncomplete?[intakeToolSpecs[1]]:[]),
-  ...(canTime?[warehouseTimer]:[]),...(s.stock&&ready&&src.data.allowCommercialData?[stockCostTool]:[]),...(pinnedStockDraft&&s.stock&&ready&&src.data.stockDraftEnabled&&!s.boundStockDraft?[pinnedStockDraft]:[]),
+  ...(canTime?[warehouseTimer]:[]),...(stockCost?[stockCost]:[]),...(pinnedStockDraft&&s.stock&&ready&&src.data.stockDraftEnabled&&!s.boundStockDraft?[pinnedStockDraft]:[]),
   ...(src.data.allowPublicResearch&&s.stock?[publicLeadTool]:[]),...(src.data.sourcingResearchEnabled&&(src.data.allowNonbindingRfq||src.data.allowPublicResearch)&&s.stock&&!s.rfq?[supplierTools[0]]:[]),
   ...(src.data.allowNonbindingRfq&&s.researched&&!s.rfq?[caseInspectShortlistTool,compactShortlist?caseChooseCompactShortlistTool:caseChooseShortlistTool]:[]),...(src.data.allowNonbindingRfq&&s.ranked&&ready&&!s.rfq?[supplierTools[2]]:[])]);
  // With two substantive originals, no inventory or commercial work is

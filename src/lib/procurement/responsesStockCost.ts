@@ -4,6 +4,9 @@ import {z} from "zod";
 import {resolvePricingRule,priceForMargin,belowMarginFloor} from "../pricing/rules";
 import {currentStockValuation} from "../inventory/valuation";
 import {currentInventoryCoverage} from "../inventory/currentCoverage";
+import {availableQuantity,isStockStale} from "../inventory/matching";
+import {procurementUnit} from "../catalog/procurementUnits";
+import {convertQuantity} from "../catalog/units";
 import {parseJson} from "../json";
 import {requireTenantId} from "../tenant";
 import {readEffectiveNativePolicyJson} from "./nativeCommercialConsent";
@@ -14,6 +17,28 @@ type Tx=Prisma.TransactionClient;
 // native case frame (80), retaining full-set/version and live-stock checks.
 const batch=z.object({lineIds:z.array(z.string().min(1).max(180)).min(1).max(80)}).strict();
 const hash=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
+/** Exact current source and physical capacity, not only completion of inventory observation.
+ * A single stock pool cannot independently satisfy several lines by counting the same free stock twice. */
+export async function eligibleStockOnlyLineIds(tx:Tx,org:string,enquiryId:string,src:{sourceId:string;sourceVersion:string;allowCommercialData:boolean}){
+ if(!src.allowCommercialData||await requireTenantId()!==org)return null;
+ const inputs=await tx.enquiryItem.findMany({where:{organizationId:org,enquiryId,retiredAt:null},orderBy:{lineNo:"asc"},take:81});
+ if(!inputs.length||inputs.length>80)return null;
+ const now=new Date();
+ for(const r of inputs){const e=parseJson<{engine?:string;sourceVersion?:string;coverage?:{id?:string;status?:string;basis?:string;productId?:string;match?:string;fromStock?:number;toSource?:number;checkedAt?:string}}>(r.matchedStockJson,{}),c=e.coverage;
+  if(!r.sourceKey?.startsWith("responses:"+src.sourceId+":")||parseJson<{sourceVersion?:string}>(r.extractedJson,{}).sourceVersion!==src.sourceVersion||!sourceExactCommercialQuantity(r)||e.engine!=="RESPONSES"||e.sourceVersion!==src.sourceVersion||!c||c.id!==r.id||c.status!=="CONFIRMED_COVERED"||c.basis!=="PHYSICAL_MATCH"||c.match!=="EXACT"||!r.matchedProductId||c.productId!==r.matchedProductId||c.fromStock!==r.quantity||c.toSource!==0||!r.inventoryCheckedAt||Date.parse(c.checkedAt??"")!==r.inventoryCheckedAt.getTime()||r.inventoryCheckedAt>now||now.valueOf()-r.inventoryCheckedAt.valueOf()>15*60*1000)return null;
+ }
+ const rows=await currentInventoryCoverage(inputs,tx);
+ if(rows.some(r=>!r.unit||!r.quantity||r.quantity<=0||r.inventoryStatus!=="AVAILABLE"||r.stockMatchStatus!=="EXACT"||r.stockIsStale||r.quantityFromStock!==r.quantity||!r.matchedProductId))return null;
+ const groups=new Map<string,typeof rows>();for(const r of rows){const id=r.matchedProductId!;groups.set(id,[...(groups.get(id)??[]),r]);}
+ for(const [productId,lines] of groups){if(lines.length===1)continue;
+  const [stocks,holds]=await Promise.all([tx.inventoryStock.findMany({where:{organizationId:org,productId},select:{locationId:true,quantityOnHand:true,quantityReserved:true,lastUpdatedAt:true,product:{select:{unit:true}}}}),tx.stockReservation.findMany({where:{organizationId:org,productId,enquiryItemId:{in:lines.map(r=>r.id)},OR:[{status:"COMMITTED"},{status:"ACTIVE",expiresAt:{gt:now}}]},select:{allocationsJson:true}})]);
+  const usable=stocks.filter(x=>!isStockStale(x.lastUpdatedAt,now)),unit=procurementUnit(usable[0]?.product.unit);if(!unit)return null;
+  const byLocation=new Map<string,number>();for(const h of holds)for(const entry of parseJson<Array<{locationId:string;quantity:number}>>(h.allocationsJson,[])){if(!Number.isFinite(entry.quantity)||entry.quantity<=0)return null;byLocation.set(entry.locationId,(byLocation.get(entry.locationId)??0)+entry.quantity);}
+  let requested=0;for(const row of lines){const q=convertQuantity(row.quantity!,row.unit!,unit);if(q===null||!Number.isFinite(q)||q<=0)return null;requested+=q;}
+  const available=usable.reduce((sum,row)=>sum+availableQuantity(row.quantityOnHand,row.quantityReserved-Math.min(row.quantityReserved,byLocation.get(row.locationId)??0)),0);if(available<requested)return null;
+ }
+ return rows.map(r=>r.id);
+}
 export async function calculateCoveredStockPlan(tx:Tx,org:string,enquiryId:string,src:{sourceId:string;sourceVersion:string;allowCommercialData:boolean},input:unknown,persist=true){
  const no=(code:string,missing:string[]=[])=>({ok:false,code,data:{costTotal:null,missing},recordIds:[] as string[],evidenceRefs:[] as string[],retryable:false});
  const p=batch.safeParse(input);if(!src.allowCommercialData||!p.success||await requireTenantId()!==org||new Set(p.data.lineIds).size!==p.data.lineIds.length)return no("COST_SCOPE_REQUIRED");
@@ -24,6 +49,7 @@ export async function calculateCoveredStockPlan(tx:Tx,org:string,enquiryId:strin
  const currency=(enq.currency||enq.organization.defaultCurrency||"").toUpperCase();if(!Intl.supportedValuesOf("currency").includes(currency))return no("COST_CURRENCY_UNVERIFIED");
  const inputs=await tx.enquiryItem.findMany({where:{organizationId:org,enquiryId,retiredAt:null},orderBy:{lineNo:"asc"}});
  if(!inputs.length||inputs.length!==p.data.lineIds.length||inputs.some(x=>!p.data.lineIds.includes(x.id)||!x.sourceKey?.startsWith("responses:"+src.sourceId+":")||parseJson<{sourceVersion?:string}>(x.extractedJson,{}).sourceVersion!==src.sourceVersion))return no("ACTIVE_LINES_CHANGED");
+ const currentScope=await eligibleStockOnlyLineIds(tx,org,enquiryId,src);if(!currentScope)return no("STOCK_VALUATION_INCOMPLETE");
  const rules=await tx.pricingRule.findMany({where:{organizationId:org,isActive:true}});
  const rows=await currentInventoryCoverage(inputs,tx),now=new Date(),lines=[],missing=[],refs:string[]=[];let total=new Prisma.Decimal(0),sale=new Prisma.Decimal(0),pricesReady=true;
  for(const r of rows){
