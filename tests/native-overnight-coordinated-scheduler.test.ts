@@ -47,7 +47,7 @@ it("owner away: scheduled Gmail first contacts, seven-line two-supplier RFQ, mis
    }
    expect(q.model).toBe("gpt-6.2-sol");const f=JSON.parse(q.input.filter((x:{role?:string;content?:string})=>x.role==="user"&&x.content?.startsWith('{"task"')).at(-1).content),menu=q.tools.map((t:{name:string})=>t.name);
    const request=f.events.find((e:{lane:string})=>e.lane==="request"),latest=q.input.filter((x:{type?:string})=>x.type==="function_call_output").at(-1),out=latest?.output?JSON.parse(latest.output):null;
-   const dep=f.waitDependencies?.find((d:{wakeOn:string})=>["SUPPLIER_REPLY_RECEIVED","SUPPLIER_FOLLOWUP_DUE","WAREHOUSE_RECHECK_DUE","OWNER_DECISION_RECORDED"].includes(d.wakeOn));
+   const dep=f.waitDependencies?.find((d:{wakeOn:string})=>["SUPPLIER_REPLY_RECEIVED","SUPPLIER_FOLLOWUP_DUE","WAREHOUSE_JOB_DUE","OWNER_DECISION_RECORDED"].includes(d.wakeOn));
    let picked:Choice={name:"wait_for_case_event",args:dep?{dependencyId:dep.dependencyId,wakeOn:dep.wakeOn}:{dependencyId:"HOLD",wakeOn:"SAFETY_REVIEW"}};
    const acceptanceEvent=f.events.find((e:{id:string;lane:string})=>e.lane==="buyer"&&e.id===buyerEventId);
    if(acceptanceEvent){
@@ -90,7 +90,14 @@ it("owner away: scheduled Gmail first contacts, seven-line two-supplier RFQ, mis
     }else if(menu.includes("request_get_inventory_coverage")&&f.facts.stockRows?.some((l:{status:string})=>l.status==="UNCHECKED"))picked=choose(request,"get_inventory_coverage",{lineIds:f.facts.stockRows.filter((l:{status:string})=>l.status==="UNCHECKED").map((l:{lineId:string})=>l.lineId)});
     else if(sample.id==="seven"&&menu.includes("request_research_supplier_candidates")&&!t.includes("request_research_supplier_candidates"))picked=choose(request,"research_supplier_candidates",{lineIds:f.facts.stockRows.map((l:{lineId:string})=>l.lineId)});
     else if(sample.id==="seven"&&menu.includes("request_inspect_supplier_shortlist")&&(!t.includes("request_inspect_supplier_shortlist")||!out&& !t.includes("request_choose_supplier_shortlist")))picked=choose(request,"inspect_supplier_shortlist");
-    else if(sample.id==="seven"&&out?.code==="SHORTLIST_CANDIDATES_INSPECTED"&&menu.includes("request_choose_supplier_shortlist"))picked=choose(request,"choose_supplier_shortlist",{evidenceVersion:out.data.evidenceVersion,lines:out.data.lines.map((l:{lineId:string;candidates:Array<{candidateId:string;evidence:Array<{evidenceId:string}>}>})=>({lineId:l.lineId,choices:l.candidates.map(c=>({candidateId:c.candidateId,evidenceId:c.evidence[0].evidenceId,reasonCodes:["PRODUCT_MATCH"]}))}))});
+    else if(sample.id==="seven"&&out?.code==="SHORTLIST_CANDIDATES_INSPECTED"&&menu.includes("request_choose_supplier_shortlist")){
+     expect(q.tools.find((t:{name:string})=>t.name==="request_choose_supplier_shortlist").parameters.properties.lineChoices).toBeTruthy();
+     expect(out.data.lines).toHaveLength(products.length);expect(out.data.uncovered).toEqual([]);
+     const lineChoices=out.data.lines.map((l:{lineOrdinal:number;candidates:{candidateOrdinal:number;evidence:{evidenceOrdinal:number;reasonCodes:string[];untrustedCapabilityExcerpt:string}[]}[]})=>{
+      const product=products[l.lineOrdinal-1];expect(product).toBeTruthy();expect(l.candidates).toHaveLength(vendors.length);
+      return l.candidates.map(c=>{const e=c.evidence.find(e=>e.reasonCodes.includes("PRODUCT_MATCH")&&e.untrustedCapabilityExcerpt.toLowerCase().includes(product.description.toLowerCase()));expect(e).toBeTruthy();return `${c.candidateOrdinal}/${e!.evidenceOrdinal}/${e!.reasonCodes.indexOf("PRODUCT_MATCH")+1}`;}).join(";");
+     });picked=choose(request,"choose_supplier_shortlist",{evidenceVersion:out.data.evidenceVersion,lineChoices});
+    }
     else if(sample.id==="seven"&&menu.includes("request_prepare_and_queue_rfq")&&!t.includes("request_prepare_and_queue_rfq")){
      const state=JSON.parse((await db.appSetting.findFirstOrThrow({where:{key:"procurement.agent.run.v1:"+original.enquiryId}})).value);picked=choose(request,"prepare_and_queue_rfq",{planDigest:state.ranked});
     }else if(sample.id==="unknown-unit"&&menu.includes("request_schedule_warehouse_recheck")&&!t.includes("request_schedule_warehouse_recheck"))picked=choose(request,"schedule_warehouse_recheck");
