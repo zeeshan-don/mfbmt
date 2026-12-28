@@ -113,7 +113,7 @@ export async function driveProcurementCase(scope:Scope,ports:CasePorts,limit=6,d
    const code=frame.facts.preliminaryIdleCode;
    const wait=code==="WAITING"?frame.waits?.find(d=>d.wakeOn==="SUPPLIER_REPLY_RECEIVED"||d.wakeOn==="BUYER_CLARIFICATION_RECEIVED"):undefined;
    if(wait){try{await ports.close(scope,claim,"WAITING",wait);return "WAITING"}catch(e){if(!(e instanceof CasePreflightHold))throw e;await ports.close(scope,claim,e.code);return e.code}}
-   if(["PRELIMINARY_DISPATCH_PENDING","PRELIMINARY_SOURCE_RESEARCH_COMPLETE","PRELIMINARY_DELIVERY_HELD","SUPPLIER_RESPONSE_EXPIRED"].includes(code)){await ports.close(scope,claim,code);return code}
+   if(["PRELIMINARY_DISPATCH_PENDING","PRELIMINARY_SOURCE_RESEARCH_COMPLETE","PRELIMINARY_DELIVERY_HELD","SUPPLIER_RESPONSE_EXPIRED","BUYER_CLARIFICATION_EXPIRED"].includes(code)){await ports.close(scope,claim,code);return code}
   }
   if(!frame.operations.length&&frame.facts.eventContinuationExhausted===true){await ports.close(scope,claim,"CASE_EVENT_CALLS_EXHAUSTED");return "CASE_EVENT_CALLS_EXHAUSTED"}
   if(!frame.operations.length){const status=frame.facts.repairResearchOnly===true?(frame.facts.repairResearchComplete===true?"REPAIR_LOCAL_RESEARCH_COMPLETE":(Array.isArray(frame.facts.repairResearchUnmatched)&&frame.facts.repairResearchUnmatched.length?"REPAIR_LOCAL_RESEARCH_HELD_UNMATCHED":"REPAIR_LOCAL_RESEARCH_HELD")):frame.facts.pausedIntakeComplete===true?"INTAKE_READ_ONLY_COMPLETE":frame.facts.triage==="NON_DEMAND"?"NON_DEMAND_ARCHIVED":frame.facts.triage==="INSUFFICIENT"||frame.facts.triage==="MIXED"?"ADDITIONAL_EVIDENCE_REQUIRED":"NO_ELIGIBLE_CASE_ACTION";await ports.close(scope,claim,status);return status;}
