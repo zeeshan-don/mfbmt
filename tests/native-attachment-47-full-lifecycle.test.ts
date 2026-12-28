@@ -177,6 +177,18 @@ it.each([false,true])("47-line verified attachment complete lifecycle with indep
   // A replay of the same immutable provider reply cannot create a second offer set, quote, billing or email.
   const again=await captureResponsesReply(thread,{provider:"GMAIL",externalMessageId:mid,providerNativeReplyId:"fixture-47-reply",nativeConnectionId:boxes[1].id,from:seller,mailboxRole:"PROCUREMENT",mailboxAddress:proc,subject:replySubject,internetMessageId:mid,body:replyBody,receivedAt:at,providerReceivedAt:at,providerThreadId:rfq.providerThreadId!,inReplyTo:rfq.providerMessageId!,loadOriginalMime:async()=>mime},"PROVIDER_THREAD");
   expect(again.status).toBe("MATCHED");expect(await db.sourcingOfferVersion.count({where:{enquiryId:id}})).toBe(47);expect(await db.customerQuotation.count({where:{enquiryId:id}})).toBe(1);
+  // Exact partner dispatch proof is obtained under this transaction, never
+  // supplied by the caller. A changed linked offer must hold, with no effect.
+  const {partnerQuoteDispatchBlock}=await import("../src/lib/procurement/partnerQuote");
+  const dispatchInput={organizationId:org,enquiryId:id,quoteId:quotation.id,ownerWorkflow:true,offerIds:quotation.items.map(l=>l.supplierOfferId)};
+  const firstLink=quotation.items[0].supplierOfferId!;
+  await expect(db.$transaction(async tx=>{
+   await tx.supplierOffer.update({where:{id:firstLink},data:{isEligible:false}});
+   expect(await partnerQuoteDispatchBlock(tx,dispatchInput)).not.toBeNull();
+   throw Error("FIXTURE_ROLLBACK_TAMPERED_LINK");
+  },{timeout:30000})).rejects.toThrow("FIXTURE_ROLLBACK_TAMPERED_LINK");
+  expect(await db.supplierOffer.findUnique({where:{id:firstLink},select:{isEligible:true}})).toEqual({isEligible:true});
+  expect(getRecordedTransportMessages()).toHaveLength(1);
   const approved=await approveAndSendApproval({approvalId:quoteApproval.id,userId:owner.id,actorLabel:"Fixture owner"});
   expect(approved,JSON.stringify(approved)).toMatchObject({ok:true,messageStatus:"SENT"});expect(getRecordedTransportMessages()).toHaveLength(2);expect(await db.purchaseOrder.count()).toBe(0);
   const issued=await db.customerQuotation.findUniqueOrThrow({where:{id:quotation.id}});
