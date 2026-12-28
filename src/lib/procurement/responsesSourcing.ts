@@ -26,6 +26,12 @@ async function active(client:Pick<Tx,"enquiryItem"|"organization">,org:string,j:
  const [rows,company]=await Promise.all([client.enquiryItem.findMany({where:{organizationId:org,enquiryId:j.enquiryId,retiredAt:null},orderBy:{lineNo:"asc"}}),client.organization.findUnique({where:{id:org},select:{inventoryMode:true}})]);
  return rows.map(r=>({r,sourceFirst:sourceFirstSourcingIntent(r,{org,enquiryId:j.enquiryId,sourceId:src.sourceId,sourceVersion:src.sourceVersion,inventoryMode:company?.inventoryMode}),inventoryMode:company?.inventoryMode,coverage:parseJson<{engine?:string;sourceVersion?:string;coverage?:{status?:string;toSource?:number|null;checkedAt?:string;basis?:string}}>(r.matchedStockJson,{})})).filter(({r,coverage:c})=>r.sourceKey?.startsWith("responses:"+src.sourceId+":")&&c.engine==="RESPONSES"&&c.sourceVersion===src.sourceVersion&&c.coverage?.checkedAt&&Date.now()-Date.parse(c.coverage.checkedAt)>=0&&Date.now()-Date.parse(c.coverage.checkedAt)<15*60000);
 }
+/** Read-only menu scope uses exactly the executor's source/version and age filter.
+ * A stale observation is still visible as history, never as current sourcing authority. */
+export async function currentSourcingObservationIds(tx:Pick<Tx,"enquiryItem"|"organization">,org:string,j:Job,src:Source){
+ const lines=await active(tx,org,j,src);
+ return lines.filter(x=>["UNKNOWN","CONFIRMED_SHORT","CONFIRMED_PARTIAL"].includes(x.coverage.coverage?.status??"")&&x.r.reviewStatus!=="REJECTED").map(x=>x.r.id);
+}
 const safe=(s:string)=>s.length<=320&&!/@|https?:|www\.|\b(?:ignore|password|recipient|email address|phone number|instruction|company confidential)\b/i.test(s);
 async function permission(c:Pick<Tx,"sourcingPolicy"|"appSetting"|"backgroundJob">,org:string,j:Job,src:Source){
  const [policy,feature,lease]=await Promise.all([c.sourcingPolicy.findFirst({where:{organizationId:org}}),c.appSetting.findFirst({where:{organizationId:org,key:"procurement.agent.v1"}}),c.backgroundJob.findFirst({where:{id:j.jobId,organizationId:org,status:"PROCESSING",lockedBy:j.workerId,attempts:j.attempt,leaseExpiresAt:{gt:new Date()}},select:{id:true}})]);

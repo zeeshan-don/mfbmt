@@ -21,7 +21,7 @@ import {requireTenantId} from "../tenant";
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
 import {caseInspectShortlistTool,caseChooseShortlistTool,caseChooseCompactShortlistTool,inspectCaseShortlist,selectCaseShortlist,projectCaseShortlist,smallOutputCompactShortlistEnabled} from "./caseShortlist";
 import {preliminaryWorkSummary} from "./preliminarySupplierResearch";
-import {caseRfqPlanDigest} from "./responsesSourcing";
+import {caseRfqPlanDigest,currentSourcingObservationIds} from "./responsesSourcing";
 import {buildPlanPayload} from "../unattended/planning";
 import {loadFence} from "./replyTurnFence";
 import {eligibleStockOnlyLineIds,calculateCoveredStockPlan} from "./responsesStockCost";
@@ -129,6 +129,8 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
  // prepareStockQuotation still recalculates and verifies the complete plan.
  const compactShortlist=triage==="DEMAND"&&s.researched===true&&(smallOutputCompactShortlistEnabled()||await tx.enquiryItem.count({where:{organizationId:tenant,enquiryId:enq,retiredAt:null,sourceKey:{startsWith:"responses:"+src.data.sourceId+":"}}})>20);
  const allStockIds=triage==="DEMAND"&&available&&s.stock&&ready&&src.data.allowCommercialData?await eligibleStockOnlyLineIds(tx,tenant,enq,src.data):null;
+ const currentResearchIds=triage==="DEMAND"&&available&&s.stock&&sourceBound&&src.data.sourcingResearchEnabled&&(src.data.allowNonbindingRfq||src.data.allowPublicResearch)?await currentSourcingObservationIds(tx,tenant,j,src.data):[];
+ const scopedResearch=(tool:typeof supplierTools[number])=>({...tool,parameters:{...tool.parameters,properties:{lineIds:{type:"array",items:{type:"string",enum:currentResearchIds}}}}});
  const stockCost=allStockIds?{...stockCostTool,description:"Calculate the current exact stock-only plan for every required active line. All line IDs must be included once; no purchase, reservation or approval is authorized.",parameters:{...stockCostTool.parameters,properties:{lineIds:{type:"array",items:{type:"string",enum:allStockIds}}}}}:null;
  const currentStockPlan=allStockIds&&typeof s.pricedStock==="string"&&src.data.stockDraftEnabled&&!s.boundStockDraft?await calculateCoveredStockPlan(tx,tenant,enq,src.data,{lineIds:allStockIds},false):null;
  const pinnedStockDraft=currentStockPlan?.ok&&"digest" in currentStockPlan.data&&currentStockPlan.data.digest===s.pricedStock&&currentStockPlan.data.pricingState==="PRICED"&&typeof s.pricedStock==="string"&&/^[a-f0-9]{64}$/.test(s.pricedStock)?{...stockDraftTool,parameters:{...stockDraftTool.parameters,properties:{planDigest:{type:"string",enum:[s.pricedStock]}}}}:null;
@@ -136,7 +138,7 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
   if(triage==="PENDING"&&available&&intakePhase!=="EXCEPTION")add(src.data.sourceId,src.version,"request",[...procurementToolSpec,...inspect,...(s.read?(blankAttachmentRequest?(attachmentIntent?[attachmentDispositionTool(attachmentIntent.proofDigest)]:[]):[caseDispositionTool]):[])]);
  }else if(available&&intakePhase!=="EXCEPTION")add(src.data.sourceId,src.version,"request",!tableIncomplete&&["WAITING_SUPPLIER","AWAITING_QUOTATION_APPROVAL"].includes(intakePhase??"")?[...procurementToolSpec]:[...procurementToolSpec,...inspect,...(s.read?[save]:[]),...(s.demand&&!tableIncomplete?[intakeToolSpecs[1]]:[]),
   ...(canTime?[warehouseTimer]:[]),...(stockCost?[stockCost]:[]),...(pinnedStockDraft&&s.stock&&ready&&src.data.stockDraftEnabled&&!s.boundStockDraft?[pinnedStockDraft]:[]),
-  ...(src.data.allowPublicResearch&&s.stock&&ready?[publicLeadTool]:[]),...(src.data.sourcingResearchEnabled&&(src.data.allowNonbindingRfq||src.data.allowPublicResearch)&&s.stock&&sourceBound&&!s.rfq?[supplierTools[0]]:[]),
+  ...(src.data.allowPublicResearch&&s.stock&&ready&&currentResearchIds.length?[scopedResearch(publicLeadTool)]:[]),...(src.data.sourcingResearchEnabled&&(src.data.allowNonbindingRfq||src.data.allowPublicResearch)&&s.stock&&sourceBound&&!s.rfq&&currentResearchIds.length?[scopedResearch(supplierTools[0])]:[]),
   ...(src.data.allowNonbindingRfq&&s.researched&&sourceBound&&!s.rfq?[caseInspectShortlistTool,compactShortlist?caseChooseCompactShortlistTool:caseChooseShortlistTool]:[]),...(src.data.allowNonbindingRfq&&s.ranked&&ready&&!s.rfq?[supplierTools[2]]:[])]);
  // With two substantive originals, no inventory or commercial work is
  // offered until both are independently bound (or a sibling is a verified
@@ -180,6 +182,8 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
  }
  const rows=!tableIncomplete&&(!triage||triage==="DEMAND")&&s.demand?await tx.enquiryItem.findMany({where:{organizationId:tenant,enquiryId:enq,retiredAt:null,sourceKey:{startsWith:"responses:"+src.data.sourceId+":"}},select:{id:true,lineNo:true,sourceKey:true,quantity:true,description:true,unit:true,extractedJson:true,matchedStockJson:true},orderBy:{lineNo:"asc"},take:81}):[];
  const stockRows=rows.slice(0,80).map(r=>{const v=parseJson<{sourceVersion?:string;coverage?:{status?:string;fromStock?:number|null;toSource?:number|null;checkedAt?:string;basis?:string;requiredSourcingQty?:number}}>(r.matchedStockJson,{});return {lineId:r.id,lineNo:r.lineNo,...(v.sourceVersion===src.version&&v.coverage?{status:v.coverage.status,fromStock:v.coverage.fromStock,toSource:v.coverage.toSource,checkedAt:v.coverage.checkedAt,basis:v.coverage.basis,...(v.coverage.basis==="SOURCING_FIRST_POLICY"?{requiredSourcingQty:v.coverage.requiredSourcingQty}:{})}:{status:"UNCHECKED"})}});
+ const staleStockLineIds=stockRows.filter(r=>r.status!=="UNCHECKED"&&(!r.checkedAt||!Number.isFinite(Date.parse(r.checkedAt))||Date.now()<Date.parse(r.checkedAt)||Date.now()-Date.parse(r.checkedAt)>=900000)).map(r=>r.lineId);
+ if(staleStockLineIds.length)f.facts.staleStockLineIds=staleStockLineIds;
  const waitingRecovery=await (await import("./preliminaryPublicWaitingRecovery")).preliminaryWaitingRecoveryProgress(tx,tenant,enq,src.data,rows,m);
  if(waitingRecovery&&(waitingRecovery.invalid||waitingRecovery.pendingLineIds.length)){
   const pending=waitingRecovery.pendingLineIds.slice(0,20);
