@@ -18,6 +18,14 @@ it("waits separately for three actual supplier conversations; wrong thread, dupl
   const pending=async()=>db.$transaction(tx=>outstandingNativeSupplierRequests(tx,org,enq.id));
   const dependencies=async()=>db.$transaction(tx=>caseWaitProofs(tx,org,enq.id,version,null));
   expect(new Set(await pending())).toEqual(new Set(suppliers.map(x=>x.request.id)));expect((await dependencies()).filter(x=>x.wakeOn==="SUPPLIER_REPLY_RECEIVED")).toHaveLength(3);
+  // A supplier response deadline is a bounded, scheduler-visible wait, not
+  // a fabricated refusal and never a commercial action. Late verified replies
+  // remain eligible for the same thread even after the waiting exception.
+  const deadlines=(await dependencies()).filter(x=>x.wakeOn==="SUPPLIER_REPLY_RECEIVED");expect(deadlines.map(x=>x.dueAt).sort()).toEqual(suppliers.map(x=>new Date(x.request.sentAt!.getTime()+72*3600000).toISOString()).sort());
+  const explicit=new Date(now+5000);await db.enquiry.update({where:{id:enq.id},data:{responseDeadline:explicit}});expect((await dependencies()).filter(x=>x.wakeOn==="SUPPLIER_REPLY_RECEIVED").every(x=>x.dueAt===explicit.toISOString())).toBe(true);
+  await db.enquiry.update({where:{id:enq.id},data:{responseDeadline:new Date(now-1000)}});const expired:string[]=[];
+  expect(await db.$transaction(tx=>caseWaitProofs(tx,org,enq.id,version,null,[],expired))).toEqual([]);expect(new Set(expired)).toEqual(new Set(suppliers.map(x=>x.request.id)));expect(new Set(await pending())).toEqual(new Set(suppliers.map(x=>x.request.id)));
+  await db.enquiry.update({where:{id:enq.id},data:{responseDeadline:null}});
   let counter=0;
   const reply=async(x:typeof a,when:Date,opts:{wrongThread?:string;parent?:string;duplicateOf?:string;providerThread?:string}={})=>{
    const r=opts.duplicateOf?await db.supplierEmailReply.findUniqueOrThrow({where:{id:opts.duplicateOf}}):await db.supplierEmailReply.create({data:{supplierId:x.s.id,externalMessageId:"fixture-reply-"+counter,provider:"GMAIL",providerThreadId:opts.providerThread??x.request.providerThreadId,inReplyTo:opts.parent??x.request.providerMessageId,fromAddress:x.request.recipient,mailboxRole:"PROCUREMENT",mailboxAddress:mail,receivedAt:when,matchingStatus:"MATCHED"}});

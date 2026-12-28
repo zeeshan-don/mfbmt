@@ -1,7 +1,13 @@
 import {createHash} from "node:crypto";
 import type {Prisma} from "@prisma/client";
 import {parseJson} from "../json";
-export type WaitProof={dependencyId:string;wakeOn:"WAREHOUSE_JOB_DUE"|"SUPPLIER_REPLY_RECEIVED"|"SUPPLIER_FOLLOWUP_DUE"|"OWNER_DECISION_RECORDED"|"CUSTOMER_ACCEPTANCE_RECEIVED";dueAt?:string};
+export type WaitProof={dependencyId:string;wakeOn:"WAREHOUSE_JOB_DUE"|"SUPPLIER_REPLY_RECEIVED"|"SUPPLIER_FOLLOWUP_DUE"|"OWNER_DECISION_RECORDED"|"CUSTOMER_ACCEPTANCE_RECEIVED"|"BUYER_CLARIFICATION_RECEIVED";dueAt?:string};
+/** A timestamp bound is a wake/review policy, not a rejection of late evidence or permission to send. */
+export const SUPPLIER_RESPONSE_WAIT_MS=72*3600000;
+export function boundedSupplierResponseDeadline(sentAt:Date,caseDeadline?:Date|null){
+ const sent=sentAt.getTime(),explicit=caseDeadline?.getTime();if(!Number.isFinite(sent)||explicit!==undefined&&!Number.isFinite(explicit))throw Error("CASE_SUPPLIER_WAIT_INVALID_DEADLINE");
+ return new Date(Math.min(sent+SUPPLIER_RESPONSE_WAIT_MS,explicit??Infinity));
+}
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
 /** One dependency per actual outstanding supplier conversation. A reply from
  * A never answers B/C merely because its timestamp follows their sends. Bind
@@ -39,16 +45,19 @@ export async function outstandingNativeSupplierRequests(tx:Prisma.TransactionCli
  }
  return outstanding;
 }
-export async function caseWaitProofs(tx:Prisma.TransactionClient,tenant:string,enquiry:string,version:string,probe:unknown,reminders:readonly {requestId:string;dueAt:string;digest:string}[]=[]):Promise<WaitProof[]>{
+export async function caseWaitProofs(tx:Prisma.TransactionClient,tenant:string,enquiry:string,version:string,probe:unknown,reminders:readonly {requestId:string;dueAt:string;digest:string}[]=[],expiredSupplierRequestIds:string[]=[]):Promise<WaitProof[]>{
  const out:WaitProof[]=[];const add=(wakeOn:WaitProof["wakeOn"],id:string,due?:Date)=>out.push({dependencyId:"dep_"+hash(JSON.stringify([tenant,enquiry,version,wakeOn,id,due?.toISOString()])).slice(0,24),wakeOn,...(due?{dueAt:due.toISOString()}:{})});
  const p=probe as {round?:number;cursor?:string}|null;if(p&&Number.isSafeInteger(p.round)&&typeof p.cursor==="string"){const k="procurement.stock.recheck:"+hash([enquiry,version,p.round,p.cursor].join("|"));const job=await tx.backgroundJob.findFirst({where:{organizationId:tenant,idempotencyKey:k,type:"PROCUREMENT_STOCK_RECHECK",status:"QUEUED"},select:{id:true,runAfter:true}});if(job)add("WAREHOUSE_JOB_DUE",job.id,job.runAfter)}
  const approvals=await tx.approval.findMany({where:{organizationId:tenant,enquiryId:enquiry,type:{in:["CUSTOMER_QUOTATION","SUPPLIER_PO"]},status:"PENDING",invalidatedAt:null,contentHash:{not:null},boundRecipient:{not:null}},select:{id:true,contentHash:true},orderBy:{id:"asc"},take:4});for(const a of approvals)add("OWNER_DECISION_RECORDED",a.id+":"+a.contentHash);
- if(!approvals.length)for(const request of await outstandingNativeSupplierRequests(tx,tenant,enquiry))add("SUPPLIER_REPLY_RECEIVED",request);
+ if(!approvals.length){const ids=await outstandingNativeSupplierRequests(tx,tenant,enquiry),enq=await tx.enquiry.findFirst({where:{organizationId:tenant,id:enquiry,archivedAt:null},select:{responseDeadline:true}}),now=Date.now();
+  for(const request of await tx.sourcingMessage.findMany({where:{organizationId:tenant,enquiryId:enquiry,id:{in:ids},status:"SENT",sentAt:{not:null}},select:{id:true,sentAt:true}})){const deadline=boundedSupplierResponseDeadline(request.sentAt!,enq?.responseDeadline);if(+deadline<=now)expiredSupplierRequestIds.push(request.id);else add("SUPPLIER_REPLY_RECEIVED",request.id,deadline);}
+ }
  if(!approvals.length){
   const prelim=await tx.sourcingMessage.findMany({where:{organizationId:tenant,enquiryId:enquiry,kind:"CLARIFICATION",threadId:null,status:"SENT",providerMessageId:{not:null},sentAt:{not:null},decisionJson:{contains:'"preliminaryOptions":true'}},take:12});
   const evidence=await tx.sourcingEvent.findMany({where:{organizationId:tenant,enquiryId:enquiry,type:"NATIVE_PRELIMINARY_REPLY_SOURCE"},select:{payloadJson:true},take:33});
   const matched=new Set(evidence.flatMap(r=>{try{const v=JSON.parse(r.payloadJson);return v.sourceVersion===version&&typeof v.parentId==="string"?[v.parentId]:[];}catch{return []}}));
-  for(const r of prelim)if(!matched.has(r.id)&&(await (await import("./nativePreliminaryOptions")).sentPreliminaryParent(tx,tenant,r))?.grant.sourceVersion===version)add("SUPPLIER_REPLY_RECEIVED",r.id);
+  const enq=await tx.enquiry.findFirst({where:{organizationId:tenant,id:enquiry,archivedAt:null},select:{responseDeadline:true}}),now=Date.now();
+  for(const r of prelim)if(!matched.has(r.id)&&(await (await import("./nativePreliminaryOptions")).sentPreliminaryParent(tx,tenant,r))?.grant.sourceVersion===version){const deadline=boundedSupplierResponseDeadline(r.sentAt!,enq?.responseDeadline);if(+deadline<=now)expiredSupplierRequestIds.push(r.id);else add("SUPPLIER_REPLY_RECEIVED",r.id,deadline);}
  }
  if(!approvals.length)for(const r of reminders){const due=new Date(r.dueAt);if(Number.isFinite(+due)&&+due>Date.now())add("SUPPLIER_FOLLOWUP_DUE",r.requestId+":"+r.digest,due);}
  const q=await tx.customerQuotation.findFirst({where:{organizationId:tenant,enquiryId:enquiry,status:"SENT",providerMessageId:{not:null},sentAt:{not:null}},select:{id:true,version:true,sentAt:true},orderBy:{version:"desc"}});if(q?.sentAt&&!approvals.length){const b=await tx.sourcingMessage.findFirst({where:{organizationId:tenant,enquiryId:enquiry,kind:"PROCUREMENT_AGENT_BUYER",status:"RECEIVED",receivedAt:{gte:q.sentAt}},select:{id:true}});if(!b)add("CUSTOMER_ACCEPTANCE_RECEIVED",q.id+":"+q.version)}
@@ -94,6 +103,29 @@ export async function parkForVerifiedCounterRevision(tx:Prisma.TransactionClient
  f.waits=[proof];return true;
 }
 
+/** A real, exactly parented successor may discharge an old incomplete packet.
+ * This is a read-only park proof; it does not change or promote any offer. */
+async function clarificationAnswered(tx:Prisma.TransactionClient,org:string,enquiry:string,original:{id:string;kind:string;decisionJson:string},sources:readonly {id:string;kind:string;decisionJson:string}[],history:readonly {event:string;version:string;action:string;code:string;ok:boolean;refs:string[]}[]){
+ const d=parseJson<{sourceVersion?:string;threadId?:string;replyId?:string;requestId?:string}>(original.decisionJson,{});
+ if(original.kind!=="PROCUREMENT_AGENT_REPLY"||!d.sourceVersion||!d.threadId||!d.replyId||!d.requestId)return false;
+ const receipt=history.find(h=>h.event===original.id&&h.version===d.sourceVersion&&h.action==="ask_supplier_clarification"&&h.ok&&h.code==="NONBINDING_SUPPLIER_CLARIFICATION_RECORDED"&&h.refs.length===1);if(!receipt)return false;
+ const sent=await tx.sourcingMessage.findFirst({where:{organizationId:org,enquiryId:enquiry,id:receipt.refs[0],threadId:d.threadId,kind:"NEGOTIATION",status:"SENT",providerMessageId:{not:null},providerThreadId:{not:null},sentAt:{not:null},outboundMessageId:{not:null},mailboxRole:"PROCUREMENT"}});if(!sent?.sentAt||!sent.providerMessageId||!sent.providerThreadId||!sent.outboundMessageId||!sent.senderAddress)return false;
+ const proof=parseJson<{agentEventId?:string;nativeClarification?:{eventId?:string;sourceVersion?:string;initialId?:string};quotedLineNos?:number[]}>(sent.decisionJson,{});
+ if(proof.agentEventId!==original.id||proof.nativeClarification?.eventId!==original.id||proof.nativeClarification.sourceVersion!==d.sourceVersion||proof.nativeClarification.initialId!==d.requestId||!proof.quotedLineNos?.length)return false;
+ const ledger=await tx.outboundMessage.findFirst({where:{organizationId:org,id:sent.outboundMessageId,operationKey:sent.operationKey,relatedType:"Enquiry",relatedId:enquiry,kind:"SUPPLIER_RFQ",status:"SENT",providerMessageId:sent.providerMessageId,providerThreadId:sent.providerThreadId,sentAt:sent.sentAt,recipient:sent.recipient},select:{id:true}});if(!ledger)return false;
+ const thread=await tx.supplierThread.findFirst({where:{organizationId:org,enquiryId:enquiry,id:d.threadId,supplierEmail:sent.recipient},select:{supplierId:true,lines:{select:{lineNo:true,enquiryItemId:true}}}});if(!thread)return false;
+ const required=thread.lines.filter(l=>proof.quotedLineNos!.includes(l.lineNo)).map(l=>l.enquiryItemId);if(required.length!==new Set(proof.quotedLineNos).size)return false;
+ const parent=(v:string|null|undefined)=>v?.trim().replace(/^<|>$/g,"");
+ for(const s of sources){if(s.id===original.id||s.kind!=="PROCUREMENT_AGENT_REPLY")continue;const e=parseJson<{sourceVersion?:string;threadId?:string;requestId?:string;replyId?:string;provider?:string;connectionId?:string}>(s.decisionJson,{});if(!e.sourceVersion||e.threadId!==d.threadId||e.requestId!==d.requestId||!e.replyId||!e.provider||!e.connectionId)continue;
+  const h=history.find(h=>h.event===s.id&&h.version===e.sourceVersion&&h.ok&&["record_supplier_offers","record_verified_supplier_offers"].includes(h.action)&&h.refs.length);if(!h)continue;
+  const box=await tx.mailboxConnection.findFirst({where:{organizationId:org,id:e.connectionId,role:"PROCUREMENT",status:"CONNECTED",provider:e.provider,address:{equals:sent.senderAddress,mode:"insensitive"}},select:{id:true}});if(!box)continue;
+  const reply=await tx.supplierEmailReply.findFirst({where:{organizationId:org,id:e.replyId,supplierId:thread.supplierId,provider:e.provider,providerThreadId:sent.providerThreadId,fromAddress:{equals:sent.recipient,mode:"insensitive"},mailboxAddress:{equals:sent.senderAddress,mode:"insensitive"},mailboxRole:"PROCUREMENT",matchingStatus:"MATCHED",receivedAt:{gt:sent.sentAt}},select:{inReplyTo:true,referencesHeader:true}});if(!reply||parent(reply.inReplyTo)!==parent(sent.providerMessageId)&&!(reply.referencesHeader??"").split(/\s+/).map(parent).includes(parent(sent.providerMessageId)))continue;
+  const value=await tx.appSetting.findFirst({where:{organizationId:org,key:"procurement.reply.result:"+s.id},select:{value:true}}),saved=parseJson<{sourceVersion?:string;recordIds?:string[];unansweredLineIds?:string[]}>(value?.value??null,{});if(saved.sourceVersion!==e.sourceVersion||!saved.recordIds?.length||saved.unansweredLineIds?.some(id=>required.includes(id)))continue;
+  const current=await tx.sourcingOfferVersion.findMany({where:{organizationId:org,enquiryId:enquiry,threadId:d.threadId,supplierId:thread.supplierId,sourceReplyId:e.replyId,id:{in:saved.recordIds},eligible:true,status:"VALID"},select:{enquiryItemId:true}});
+  if(required.every(id=>current.some(v=>v.enquiryItemId===id)))return true;
+ }
+ return false;
+}
 /** A newly bound supplier-funded customer draft is ready for the owner's
  * decision, not another model re-read. Reprove the exact durable receipt and
  * current commercial facts; never erase a hold, approve, or remove live work. */
@@ -106,7 +138,7 @@ export async function parkForBoundCustomerQuote(
  const receipt=state.history.at(-1);
  if(state.held||!sourceComplete||!receipt?.ok||state.last!=="CUSTOMER_DRAFT_BOUND_FOR_OWNER"||receipt.action!=="prepare_customer_quotation"||receipt.code!==state.last||receipt.refs.length!==2||!f.operations.every(o=>o.effect==="read"&&o.spec.name==="read_request"))return false;
  const supplierProgress=f.facts.supplierOfferProgress;
- if(Array.isArray(supplierProgress)&&supplierProgress.some(p=>!p||typeof p!=="object"||"code" in p||!Array.isArray(p.pending)||p.pending.length))return false;
+
  const [qid,originalAid]=receipt.refs,aid=await(await import("./ownerNativeQuoteEdit")).currentOwnerQuoteApprovalId(tx,tenant,enquiry,qid,originalAid);if(!aid)return false;
  const sha=(v:unknown):v is string=>typeof v==="string"&&/^[a-f0-9]{64}$/.test(v),now=Date.now();
  const [q,a,marker,result,sources]=await Promise.all([
@@ -125,7 +157,10 @@ export async function parkForBoundCustomerQuote(
  // capture failure left it with no offered operations. Every other retained
  // supplier packet must have an already successful current offer recording.
  const event=sources.find(s=>s.id===receipt.event&&s.kind==="PROCUREMENT_AGENT_REPLY");
- if(!event||parseJson<{sourceVersion?:string}>(event.decisionJson,{}).sourceVersion!==receipt.version||sources.some(s=>s.id!==event.id&&(s.kind!=="PROCUREMENT_AGENT_REPLY"||!state.history.some(h=>h.event===s.id&&h.version===parseJson<{sourceVersion?:string}>(s.decisionJson,{}).sourceVersion&&["record_supplier_offers","record_verified_supplier_offers"].includes(h.action)&&h.ok))))return false;
+ if(!event||parseJson<{sourceVersion?:string}>(event.decisionJson,{}).sourceVersion!==receipt.version)return false;
+ const discharged=new Set<string>();
+ for(const s of sources){if(s.kind!=="PROCUREMENT_AGENT_REPLY")return false;if(s.id===event.id||state.history.some(h=>h.event===s.id&&h.version===parseJson<{sourceVersion?:string}>(s.decisionJson,{}).sourceVersion&&["record_supplier_offers","record_verified_supplier_offers"].includes(h.action)&&h.ok))continue;if(!await clarificationAnswered(tx,tenant,enquiry,s,sources,state.history))return false;discharged.add(s.id);}
+ if(Array.isArray(supplierProgress)&&supplierProgress.some(p=>!p||typeof p!=="object"||(("code" in p||!Array.isArray(p.pending)||p.pending.length)&&!(typeof p.eventId==="string"&&discharged.has(p.eventId)))))return false;
  if(!await tx.mailboxConnection.findFirst({where:{organizationId:tenant,id:anchor.boxId,role:"SALES",status:"CONNECTED",address:{equals:a.boundSender,mode:"insensitive"}},select:{id:true}}))return false;
  // Bind exact current document content against the original stored attachment
  // digest. The ordinary final approval/send gate independently regenerates and

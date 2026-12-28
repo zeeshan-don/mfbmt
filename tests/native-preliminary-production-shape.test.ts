@@ -129,6 +129,14 @@ it("production-shaped absent web flag, hosted flag disabled and missing fee: nat
   expect(getRecordedTransportMessages()).toHaveLength(1);for(const r of fresh)expect(getRecordedTransportMessages()[0].text).toContain(r.description);
   expect(getRecordedTransportMessages()[0].text).toContain("Line | Qty | Order unit | Product / Specification");expect(getRecordedTransportMessages()[0].text.split("\n").filter(x=>/^\d+ \| \d+ \| Not stated \|/.test(x))).toHaveLength(19);expect(getRecordedTransportMessages()[0].text.match(/This request is non-binding and does not constitute a purchase order\./g)).toHaveLength(1);
   await dispatchPendingForEnquiry(id,{exactPreliminaryMessageIds:[sent.id]});expect(getRecordedTransportMessages()).toHaveLength(1);
+  // The same exact issued preliminary request has a durable response timer;
+  // timeout never manufactures a supplier refusal or authorizes another send.
+  const sentDeadline=await db.backgroundJob.findMany({where:{organizationId:org,type:"EXTRACT_ENQUIRY",idempotencyKey:{startsWith:"case-supplier-response-deadline:"},status:"QUEUED"}});
+  expect(sentDeadline).toHaveLength(1);expect(sentDeadline[0].runAfter.valueOf()).toBe(sent.sentAt!.valueOf()+72*3600000);
+  const {caseWaitProofs}=await import("../src/lib/procurement/caseWait"),caseVersion=JSON.parse((await setting(ownKey)).value).version;
+  await db.enquiry.update({where:{id},data:{responseDeadline:new Date(Date.now()-1000)}});const timedOut:string[]=[];
+  expect((await db.$transaction(tx=>caseWaitProofs(tx,org,id,caseVersion,null,[],timedOut))).filter(x=>x.wakeOn==="SUPPLIER_REPLY_RECEIVED")).toHaveLength(0);expect(timedOut).toContain(sent.id);expect(getRecordedTransportMessages()).toHaveLength(1);
+  await db.enquiry.update({where:{id},data:{responseDeadline:null}});
   // Seed a historical 24-call memory with matching conservative historical
   // fixture usage rows; a normal scheduler wake cannot reset the counter.
   const priorAtCap=JSON.parse((await setting(ownKey)).value),extra=24-priorAtCap.calls;

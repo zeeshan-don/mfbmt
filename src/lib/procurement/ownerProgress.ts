@@ -19,7 +19,7 @@ export async function readProcurementProgress(org:string,enquiryId:string){
  db.sourcingEvent.count({where:{organizationId:org,enquiryId,type:"NATIVE_PRELIMINARY_REPLY_SOURCE"}})]);
 
  const record=await db.appSetting.findFirst({where:{organizationId:org,key:"procurement.case.v2:"+enquiryId},select:{value:true}});
- const c=parseJson<{held?:boolean;last?:string}>(record?.value??null,{});const heldReason=c.held||c.last&&/SAFETY_REVIEW_REQUIRED|INVALID_WAIT_REVIEW|RECONCILIATION_REQUIRED|CASE_CONTEXT_LIMIT|CONFIGURATION_REQUIRED/.test(c.last)?ownerHoldDescription(c.last):null;
+ const c=parseJson<{held?:boolean;last?:string}>(record?.value??null,{});const heldReason=c.held||c.last&&/SAFETY_REVIEW_REQUIRED|INVALID_WAIT_REVIEW|RECONCILIATION_REQUIRED|CASE_CONTEXT_LIMIT|CONFIGURATION_REQUIRED|SUPPLIER_RESPONSE_EXPIRED/.test(c.last)?ownerHoldDescription(c.last):null;
  // Older snapshots can have a body-only zero after checking inventory.
  // Do not display this as complete for an unbound current buyer workbook.
  const triage=parseJson<{sourceVersion?:string;sourceId?:string;state?:string}>((await db.appSetting.findFirst({where:{organizationId:org,key:"procurement.case.triage.v1:"+enquiryId},select:{value:true}}))?.value??null,{});
